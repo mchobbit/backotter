@@ -1,0 +1,17 @@
+# testvm/ksm/README.md; installed by ksm-setup.sh
+[Unit]
+Description=BackOtter: kernel same-page merging for the QEMU guests (fixed rate, always on)
+ConditionPathExists=/sys/kernel/mm/ksm
+# Debian's ksmtuned turns KSM off whenever free memory is over 20%; setup masks it
+Conflicts=ksmtuned.service
+After=ksm.service ksmtuned.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bko-ksm start
+# leave merged pages merged at stop (run=0); "bko-ksm unmerge" undoes them
+ExecStop=/usr/local/sbin/bko-ksm stop
+
+[Install]
+WantedBy=multi-user.target

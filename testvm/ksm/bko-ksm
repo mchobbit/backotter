@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# bko-ksm: kernel same-page merging for a farm host's QEMU guests
+# (testvm/ksm/README.md).  Installed as /usr/local/sbin/bko-ksm by
+# ksm-setup.sh; bko-ksm.service runs "bko-ksm start" at boot.
+#
+#   bko-ksm start            write /etc/default/bko-ksm's settings, then run=1
+#   bko-ksm stop             run=0 (merged pages stay merged until written)
+#   bko-ksm unmerge          run=2: unmerge every page (needs the RAM back)
+#   bko-ksm status [SECS]    the counters, the saving in GiB, and ksmd's CPU
+#                            (% of one core) over SECS seconds (default 10)
+#   bko-ksm status --line [SECS]   the same as one key=value line
+#
+# start and stop need root; status reads /sys and /proc only.
+set -u
+KSM=/sys/kernel/mm/ksm
+CONF=/etc/default/bko-ksm
+
+# The defaults; /etc/default/bko-ksm overrides them.
+KSM_PAGES_TO_SCAN=1000       # pages per wake-up
+KSM_SLEEP_MSEC=20            # sleep between wake-ups: 50,000 pages/s, ~195 MiB/s
+KSM_USE_ZERO_PAGES=1         # empty pages map the kernel's zero page
+KSM_SMART_SCAN=1             # skip pages that never merged on earlier scans
+[ -r "$CONF" ] && . "$CONF"
+
+die() { printf 'bko-ksm: %s\n' "$*" >&2; exit 1; }
+put() {  # KNOB VALUE: write one knob if the kernel has it
+    [ -e "$KSM/$1" ] || { echo "bko-ksm: no $KSM/$1, left alone"; return 0; }
+    printf '%s\n' "$2" >"$KSM/$1" || die "can't write $2 to $KSM/$1"
+}
+num() { case $1 in ''|*[!0-9]*) die "$2=$1 is not a number ($CONF)" ;; esac; }
+get() { cat "$KSM/$1" 2>/dev/null || echo 0; }
+ksmd_ticks() {
+    local p
+    p=$(pgrep -x ksmd | head -n 1)
+    [ -n "$p" ] && awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null || echo 0
+}
+
+[ -d "$KSM" ] || die "this kernel has no $KSM (CONFIG_KSM)"
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case $cmd in
+    start)
+        num "$KSM_PAGES_TO_SCAN" KSM_PAGES_TO_SCAN
+        num "$KSM_SLEEP_MSEC" KSM_SLEEP_MSEC
+        num "$KSM_USE_ZERO_PAGES" KSM_USE_ZERO_PAGES
+        num "$KSM_SMART_SCAN" KSM_SMART_SCAN
+        # the fixed rate below, not the scan-time advisor (it may take up to
+        # advisor_max_cpu, 70% of a core by default)
+        [ -e "$KSM/advisor_mode" ] && put advisor_mode none
+        put pages_to_scan "$KSM_PAGES_TO_SCAN"
+        put sleep_millisecs "$KSM_SLEEP_MSEC"
+        put use_zero_pages "$KSM_USE_ZERO_PAGES"
+        put smart_scan "$KSM_SMART_SCAN"
+        put run 1
+        echo "bko-ksm: run=1 pages_to_scan=$(get pages_to_scan) sleep_millisecs=$(get sleep_millisecs) use_zero_pages=$(get use_zero_pages) smart_scan=$(get smart_scan)"
+        ;;
+    stop) put run 0; echo "bko-ksm: run=0" ;;
+    unmerge) put run 2; echo "bko-ksm: run=2 (unmerging)" ;;
+    status)
+        line=0
+        [ "${1:-}" = --line ] && { line=1; shift; }
+        secs=${1:-10}
+        num "$secs" SECS
+        hz=$(getconf CLK_TCK)
+        t0=$(ksmd_ticks); s0=$(get pages_scanned)
+        [ "$secs" -gt 0 ] && sleep "$secs"
+        t1=$(ksmd_ticks); s1=$(get pages_scanned)
+        cpu=$(awk -v a="$t0" -v b="$t1" -v hz="$hz" -v s="$secs" \
+            'BEGIN { if (s > 0) printf "%.1f", (b - a) * 100 / hz / s; else print "-" }')
+        rate=$(awk -v a="$s0" -v b="$s1" -v s="$secs" \
+            'BEGIN { if (s > 0) printf "%d", (b - a) / s; else print "-" }')
+        pg=$(getconf PAGESIZE)
+        shared=$(get pages_shared) sharing=$(get pages_sharing) zero=$(get ksm_zero_pages)
+        profit=$(get general_profit)
+        gib=$(awk -v p="$profit" 'BEGIN { printf "%.2f", p / 1073741824 }')
+        merged=$(awk -v n="$sharing" -v z="$zero" -v pg="$pg" 'BEGIN { printf "%.2f", (n + z) * pg / 1073741824 }')
+        guests=$(pgrep -c -f '^qemu-system' || true)
+        host=$(uname -n); host=${host%%.*}
+        if [ "$line" = 1 ]; then
+            echo "host=$host time=$(date +%FT%T%z) run=$(get run) guests=$guests pages_shared=$shared pages_sharing=$sharing ksm_zero_pages=$zero general_profit=$profit saved_gib=$gib full_scans=$(get full_scans) ksmd_cpu_pct=$cpu scan_pages_per_s=$rate"
+        else
+            echo "host $host, run=$(get run) (1 merging, 0 stopped), $guests QEMU guest(s)"
+            echo "settings: pages_to_scan=$(get pages_to_scan) sleep_millisecs=$(get sleep_millisecs) use_zero_pages=$(get use_zero_pages) smart_scan=$(get smart_scan) advisor_mode=$(get advisor_mode)"
+            echo "pages_shared=$shared pages_sharing=$sharing ksm_zero_pages=$zero full_scans=$(get full_scans)"
+            echo "saved: general_profit $profit bytes = $gib GiB (pages merged $merged GiB, less KSM's own metadata)"
+            echo "ksmd: $cpu% of one core over ${secs}s, $rate pages/s scanned"
+        fi
+        ;;
+    -h|--help) sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0" | sed '$d' ;;
+    *) die "unknown command $cmd (see --help)" ;;
+esac

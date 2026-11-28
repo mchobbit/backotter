@@ -548,6 +548,10 @@ other sessions' runs.
      2026-11-23 (HoltTest2 t2h-20261123T1801-d49a: anduinos2+reformat-ext4
      FAIL at "MOK signature", the first MOK line it ever took).
    - jq isn't needed.
+   - KSM, always on at a low fixed rate: `testvm/ksm/ksm-setup.sh NAME` from
+     the Mac (installs bko-ksm.service and masks ksmtuned, which keeps KSM
+     off while memory is free; testvm/ksm/README.md). All six hosts since
+     2026-11-28.
    - `hostname -s` must print the row's name.
 2. **SSH.**
    - The Mac to `m@NAME.local`, with BatchMode.

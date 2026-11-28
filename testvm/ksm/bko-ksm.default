@@ -1,0 +1,7 @@
+# /etc/default/bko-ksm: settings for /usr/local/sbin/bko-ksm (testvm/ksm/README.md).
+# ksm-setup.sh writes this once and leaves it alone after; the values here are
+# the script's own defaults.  After a change: sudo systemctl restart bko-ksm
+KSM_PAGES_TO_SCAN=1000   # pages per wake-up
+KSM_SLEEP_MSEC=20        # ms between wake-ups (1000/20 ms = 50,000 pages/s)
+KSM_USE_ZERO_PAGES=1     # empty guest pages map the kernel's zero page
+KSM_SMART_SCAN=1         # skip pages that never merged on earlier scans

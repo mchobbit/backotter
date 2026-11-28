@@ -28,8 +28,10 @@ def bash_major():
 
 
 STUBS = {
-    "qemu-img": '#!/bin/bash\ncase $1 in info) echo \'{"format": "qcow2"}\' ;; create) for a; do last=$a; done; : >"$last" ;;'
-                ' map) echo "[]" ;; esac\n',
+    # info --backing-chain: FAKE_CHAIN, else the image alone (as qemu-img: the top first)
+    "qemu-img": '#!/bin/bash\nfor a; do last=$a; done\ncase $1 in info) if [[ " $* " == *" --backing-chain "* ]]; then '
+                'one="[{\\"filename\\": \\"$last\\"}]"; echo "${FAKE_CHAIN:-$one}"; else echo \'{"format": "qcow2"}\'; fi ;; '
+                'create) : >"$last" ;; map) echo "[]" ;; esac\n',
     "uname": '#!/bin/bash\n[[ ${1:-} == -m ]] && { echo "$FAKE_M"; exit 0; }\nexec /usr/bin/uname "$@"\n',
     "hostname": '#!/bin/bash\necho "$FAKE_HOST"\n',
     "swtpm": '#!/bin/bash\nwhile [[ $# -gt 0 ]]; do [[ $1 == --pid ]] && { sleep 30 </dev/null >/dev/null 2>&1 & '
@@ -249,6 +251,88 @@ class VmRun(unittest.TestCase):
         r, _ = self.run_vm("--uefi", "--guest-tpm", "none.tpm", "sub/b.qcow2", m="x86_64")
         self.assertEqual(r.returncode, 1)
         self.assertIn("--guest-tpm: no none.tpm here", r.stderr)
+
+    BALLOON = "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on,addr=0x1e"
+
+    def spec(self):
+        """A guest table (test2/guest/spec.json) beside the copy of vm-run, and guest folders."""
+        os.makedirs(os.path.join(self.w, "vm", "test2", "guest"))
+        rows = {"deb": {"plat": "linux"}, "deb-luks": {"plat": "linux"}, "fbsd": {"plat": "freebsd"},
+                "slackware15": {"plat": "linux"}, "ubuntu26-uefi": {"plat": "linux"}, "armdeb": {"plat": "linux-arm64"},
+                "oi": {"plat": "illumos"}}
+        with open(os.path.join(self.w, "vm", "test2", "guest", "spec.json"), "w") as f:
+            json.dump({"v": 1, "entries": rows}, f)
+        for g in rows:
+            os.makedirs(os.path.join(self.w, "imgs", g))
+            self.put(f"imgs/{g}/{g}.qcow2", "")
+
+    def balloons(self, q):
+        return [d for d in self.opt(q, "-device") if d.startswith("virtio-balloon")]
+
+    def test_balloon_by_guest(self):
+        """Free page reporting: a Linux guest of spec.json gets the balloon, pinned to slot 30 and appended
+        to the command line as before; others (another plat, no row, slackware15, a TPM, no spec.json) don't."""
+        img = os.path.join(self.w, "imgs", "deb", "deb.qcow2")
+        self.spec()
+        spec = os.path.join(self.w, "vm", "test2", "guest", "spec.json")
+        os.rename(spec, spec + ".off")
+        r, before = self.run_vm("deb/deb.qcow2", m="x86_64")   # no spec.json: as ever
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.balloons(before), [])
+        os.rename(spec + ".off", spec)
+        r, q = self.run_vm("deb/deb.qcow2", m="x86_64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        i = q.index(self.BALLOON)
+        self.assertEqual(q[i - 1], "-device")
+        self.assertEqual(q[:i - 1] + q[i + 1:], before)   # the one device more, nothing else changed
+        self.assertEqual(q[:12], ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "2048", "-drive",
+                                  f"file={img},format=qcow2,if=virtio", "-nic",
+                                  "user,ipv6=off,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:3201-:22"])
+        for args, want in ((["deb-luks/deb-luks.qcow2"], 1), (["armdeb/armdeb.qcow2"], 1), (["fbsd/fbsd.qcow2"], 0),
+                           (["oi/oi.qcow2"], 0), (["a.qcow2"], 0), (["slackware15/slackware15.qcow2"], 0),
+                           (["--tpm", "t", "deb/deb.qcow2"], 0), (["--uefi", "--guest-tpm", "t", "deb/deb.qcow2"], 0)):
+            if "--guest-tpm" in args:
+                os.makedirs(os.path.join(self.w, "imgs", "t"), exist_ok=True)
+            r, q = self.run_vm(*args, m="x86_64")
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertEqual(len(self.balloons(q)), want, args)
+        r, q = self.run_vm("--snapshot", "deb/deb.qcow2")   # aarch64's virt too
+        self.assertEqual(self.balloons(q), [self.BALLOON])
+
+    def test_balloon_overrides(self):
+        self.spec()
+        for env, image, want in (({"BKO_BALLOON": "0"}, "deb/deb.qcow2", 0), ({"BKO_BALLOON": "1"}, "a.qcow2", 1),
+                                 ({"BKO_BALLOON": "1"}, "fbsd/fbsd.qcow2", 1), ({"BKO_GUEST": "fbsd"}, "deb/deb.qcow2", 0),
+                                 ({"BKO_GUEST": "deb"}, "a.qcow2", 1), ({"BKO_GUEST": "nosuch"}, "deb/deb.qcow2", 0)):
+            r, q = self.run_vm(image, m="x86_64", env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(self.balloons(q)), want, (env, image))
+
+    def test_balloon_backing_chain_and_slot(self):
+        """The base of the chain first: a run folder's overlay of fbsd's disk is fbsd's, whatever the
+        folder is called; a blank disk in a run folder GUEST-VARIANT is GUEST's; make-rescuer.sh's copies
+        are their Linux guests'.  Slot 30 taken by --disk-ports: 29."""
+        self.spec()
+        os.makedirs(os.path.join(self.w, "imgs", "deb-img"))
+        os.makedirs(os.path.join(self.w, "imgs", "rescuer"))
+        for f in ("deb-img/src-0.qcow2", "deb-img/dst-0.qcow2", "deb-img/rescuer.qcow2", "rescuer/rescuer-uefi.qcow2"):
+            self.put(f"imgs/{f}", "")
+        top = os.path.join(self.w, "imgs", "deb-img")
+        chain = lambda *fs: json.dumps([{"filename": f} for f in fs])
+        for image, fake, want in (
+                ("deb-img/src-0.qcow2", chain(f"{top}/src-0.qcow2", f"{self.w}/imgs/fbsd/fbsd.qcow2"), 0),
+                ("deb-img/dst-0.qcow2", None, 1),
+                ("deb-img/rescuer.qcow2", chain(f"{top}/rescuer.qcow2", f"{self.w}/imgs/rescuer/rescuer-uefi.qcow2"), 1),
+                ("deb-img/rescuer.qcow2", chain(f"{top}/rescuer.qcow2", f"{self.w}/imgs/fbsd/fbsd.qcow2"), 0),
+                ("deb-img/src-0.qcow2", "not json", 1)):   # no chain: the image alone (its folder deb-img)
+            r, q = self.run_vm(image, m="x86_64", env={"FAKE_CHAIN": fake} if fake else None)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(self.balloons(q)), want, (image, fake))
+        r, q = self.run_vm("--uefi", "--disk-ports", "30,5", "--disk", "a.qcow2", "deb/deb.qcow2", m="x86_64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.balloons(q), [self.BALLOON.replace("0x1e", "0x1d")])
+        r, q = self.run_vm("--disk-slots", "30,29", "--disk", "a.qcow2", "deb/deb.qcow2", m="x86_64")
+        self.assertEqual(self.balloons(q), [self.BALLOON.replace("0x1e", "0x1c")])
 
     def test_job_slice(self):
         row = next(r for r in self.table["hosts"] if r["name"] == "bigfoot")

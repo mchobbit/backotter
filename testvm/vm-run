@@ -208,6 +208,27 @@
 #   among those it may use, unless they are of one kind already (as in
 #   bko.slice): -cpu host must not see its CPU change under it.
 #
+# Free page reporting: a guest whose kernel hands the pages it frees back to
+# the host (Linux 5.7 and newer: virtio_balloon's VIRTIO_BALLOON_F_REPORTING)
+# gets a virtio-balloon device with free-page-reporting=on and
+# deflate-on-oom=on, so QEMU's RSS falls when the guest frees memory.  It
+# never sets a balloon target: the guest keeps all its --memory.  It sits in
+# PCI slot 30 (0x1e; 29 or lower when --disk-slots or --disk-ports take 30),
+# pinned, so no disk or network card moves (an unpinned device would take a
+# slot before the if=virtio disks, which QEMU adds after every -device).
+# Which guests: the plat of the guest's row in test2/guest/spec.json, for
+# linux and linux-arm64 only (FreeBSD, DragonFly, NetBSD, OpenBSD and
+# Haiku's balloon drivers have no free page reporting; illumos, Genode,
+# Redox have no balloon driver), and never slackware15*.  The guest is
+# BKO_GUEST, else found by name: each image of IMAGE's backing chain, the
+# base first, by its name and then its folder's (vms/GUEST/GUEST.qcow2, a
+# run folder named GUEST or GUEST-VARIANT), and make-rescuer.sh's
+# rescuer/rescuer{,-uefi,-arm64}.qcow2 as the Linux guests they are copies
+# of.  No row (an unknown name), a TPM (--tpm, --guest-tpm: a disk's key
+# sealed to its PCRs must not see other firmware tables) or no spec.json:
+# no device, the command line as before.  BKO_BALLOON=0 never adds it,
+# BKO_BALLOON=1 always does.
+#
 # A host whose row in testvm/hosts.json has a job_slice (Bigfoot's
 # bko.slice) runs vm-run in that slice: outside it, vm-run starts itself
 # again through hosts.py job-prefix (sudo -n systemd-run --scope
@@ -477,6 +498,58 @@ args=(
     "${vga[@]}"
     "${snapshot[@]}"
 )
+# Free page reporting (above): the guest's plat from test2/guest/spec.json.
+balloon_guest() {
+    python3 -I -B - "${self%/*}/test2/guest/spec.json" "$image_arg" "${BKO_GUEST:-}" <<'PY' 2>/dev/null || true
+import json, os, subprocess, sys
+spec, image, guest = sys.argv[1:4]
+try:
+    with open(spec) as f:
+        rows = json.load(f)["entries"]
+except (OSError, ValueError, KeyError):
+    sys.exit(0)
+RESCUERS = {"rescuer": "debian13", "rescuer-uefi": "ubuntu26-uefi", "rescuer-arm64": "ubuntu26-arm64"}
+def known(name):
+    while name:
+        if name in rows:
+            return name
+        name = name.rpartition("-")[0]
+    return None
+names = [guest] if guest else []
+if not guest:
+    try:
+        chain = json.loads(subprocess.run(["qemu-img", "info", "-U", "--backing-chain", "--output=json", image],
+                                          capture_output=True, text=True, timeout=60).stdout)
+        files = [i["filename"] for i in reversed(chain)]
+    except Exception:
+        files = [image]
+    for f in files:
+        stem, folder = os.path.splitext(os.path.basename(f))[0], os.path.basename(os.path.dirname(os.path.abspath(f)))
+        if folder == "rescuer" and stem in RESCUERS:
+            names.append(RESCUERS[stem])
+        names += [stem, folder]
+for n in names:
+    g = (n if n in rows else None) if guest else known(n)
+    if g:
+        print(g, rows[g].get("plat", ""))
+        break
+PY
+}
+balloon=no
+case ${BKO_BALLOON:-} in
+    0) ;;
+    1) balloon=yes ;;
+    *) if [[ -z $tpm && -z $guest_tpm ]]; then
+           bguest="" bplat=""
+           read -r bguest bplat < <(balloon_guest) || true
+           if [[ ($bplat == linux || $bplat == linux-arm64) && $bguest != slackware15* ]]; then balloon=yes; fi
+       fi ;;
+esac
+if [[ $balloon == yes ]]; then
+    bslot=30
+    while [[ " ${slots[*]} ${ports[*]} " == *" $bslot "* ]]; do bslot=$((bslot - 1)); done
+    args+=(-device "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on,addr=$(printf '0x%x' "$bslot")")
+fi
 if [[ -z $tpm && -n $guest_tpm ]]; then
     gt=$guest_tpm
     if [[ $gt != /* && ! -d $gt ]]; then

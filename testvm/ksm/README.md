@@ -33,12 +33,15 @@ QEMU marks guest RAM mergeable on its own (`MADV_MERGEABLE`; `-machine`
 | `advisor_mode` | none | the fixed rate above; the scan-time advisor may take up to `advisor_max_cpu` (70% of a core by default) |
 
 First measurements (2026-11-28, BackShot2All tier-0/1 guests of 1-4 GiB,
-one or two per host, each living minutes): ksmd took 1-20% of one core
-while guests ran (about 5% scanning alone, more while merging; 0.1-1.2% of
-a 12- or 16-core host), and the saving peaked at 0.3-0.4 GiB per host,
-mostly pages inside one guest (zero-filled and duplicate pages), since
-short-lived guests of different OSes share little. It takes nothing with
-no guests (and no other mergeable memory). To change the rate on one host,
+one to four per host, each living minutes; an hour of 5-minute samples):
+ksmd took 10-25% of one core while guests ran (about 5% scanning alone,
+more while merging; at most 2% of a 12- or 16-core host), and the saving
+peaked at 0.33-0.45 GiB per host (Chopin: 0.45 GiB of 10.6 GiB guest RSS,
+about 4%), mostly pages inside one guest (zero-filled and duplicate pages),
+since short-lived guests of different OSes share little. It takes nothing
+with no guests (and no other mergeable memory). The rate is fixed, so ksmd
+keeps scanning at it while any guest is up; halving `pages_to_scan` halves
+that cost and only slows the merging of short-lived guests. To change the rate on one host,
 edit its `/etc/default/bko-ksm` and `sudo systemctl restart bko-ksm`; to
 change it farm-wide, change `bko-ksm.default` and the script's defaults
 together, commit, and rewrite each host's file (the setup leaves an existing

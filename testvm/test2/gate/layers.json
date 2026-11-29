@@ -475,7 +475,7 @@
     "t2-self-test",
     "drive-self-test"
    ],
-   "notes": "Its key is the self-tests' code, the specs they read and the unit tests' fixtures (which leakscan scans), not every repo file the spec checker reads through them (a row holds at most 64 KiB); the unit tests and their fixtures are two tree: inputs (keys.py), so a test file added grows no row, and so is testvm/backshot2/** (the self-test runs its unit tests too: t2 UNIT_DIRS); holt/tests/corpus/** is gate:holt's (one tree: input there, so a dump added grows no row either)",
+   "notes": "Its key is the self-tests' code, the specs they read and the unit tests' fixtures (which leakscan scans), not every repo file the spec checker reads through them (a row holds at most 64 KiB); the unit tests and their fixtures are two tree: inputs (keys.py), and the host table they model (tests/farm/hosts.json, 2026-11-29) a third, so a test file added grows no row, and so is testvm/backshot2/** (the self-test runs its unit tests too: t2 UNIT_DIRS); holt/tests/corpus/** is gate:holt's (one tree: input there, so a dump added grows no row either)",
    "harness": [
     "testvm/test2/t2",
     "testvm/test2/t2-host",
@@ -487,6 +487,7 @@
     "?testvm/test2/*/*.py",
     "testvm/stictest1/drive.py",
     "tree:testvm/test2/tests/fixtures/**",
+    "tree:testvm/test2/tests/farm/**",
     "tree:testvm/backshot2/**"
    ],
    "judge": [

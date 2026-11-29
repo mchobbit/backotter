@@ -21,6 +21,12 @@ import types
 import unittest
 from unittest import mock
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
@@ -73,7 +79,7 @@ class AltTable:
     """A changed copy of testvm/hosts.json (BKO_HOSTS_JSON)."""
 
     def __init__(self, change):
-        with open(os.path.join(TESTVM, "hosts.json"), encoding="utf-8") as f:
+        with open(FARM_HOSTS, encoding="utf-8") as f:
             t = json.load(f)
         change(t)
         self.d = tempfile.TemporaryDirectory()
@@ -114,7 +120,7 @@ class RunAllSplit(unittest.TestCase):
     def run_all(self, host, env=None, args=()):
         e = {k: v for k, v in os.environ.items()
              if k not in ("LINUX_FS", "SPARSE_FS", "PORT_BASE", "MAX_GUESTS", "COUNT_OTHERS", "GUEST_PORTS", "SPLIT",
-                          "ANY_HOST", "STEP_TIMEOUT", "HOST_JOBS", "SPARSE_JOBS", "JOBS_CAP", "ALLOW_SKIP", H.ENV)}
+                          "ANY_HOST", "STEP_TIMEOUT", "HOST_JOBS", "SPARSE_JOBS", "JOBS_CAP", "ALLOW_SKIP")}
         e.update(BKO_WORK=os.path.join(self.d, "work"), OLD_BIN="none", UNCHECKED_BINARIES="1", SPLIT_CAPS=caps())
         e.update(env or {})
         return subprocess.run(["bash", RUN_ALL, "--host", host, "--dry-run", *args, os.path.join(self.d, "bin"),
@@ -676,7 +682,7 @@ class RamSizeClass(unittest.TestCase):
 
     def size(self, host, *names, env=None, table=None):
         e = dict(os.environ)
-        e.pop(H.ENV, None)
+        e[H.ENV] = FARM_HOSTS   # the farm these tests model, not the live table
         e.update(env or {})
         r = subprocess.run(["bash", RAM_SIZE, "--table", table or self.t, "--peaks", "/dev/null", "--host", host,
                             *names], capture_output=True, text=True, env=e, timeout=60)

@@ -1764,9 +1764,10 @@ def self_test():
           f"HOSTS' slot ranges are guest-slot.sh's slot_range_here ({here_ranges})")
     check(all(int(HOSTS[h]["slot_range"].split("-")[0]) <= HOSTS[h]["ports"][0] <= HOSTS[h]["ports"][1]
               <= int(HOSTS[h]["slot_range"].split("-")[1]) for h in HOSTS), "every host's ports are in its slot range")
-    check(set(DEFAULT_HOSTS) <= set(HOSTS) and {"copland", "cage", "czerny", "choubox"} <= set(DEFAULT_HOSTS)
-          and all(HOSTS_TABLE.host_arch(h) == "amd64" for h in DEFAULT_HOSTS),
-          "every default host is an amd64 host of HOSTS, copland, cage, czerny and choubox among them")
+    # copland is out of the table's hosts from 2026-11-29 (enabled false: its RAM went to cage).
+    check(set(DEFAULT_HOSTS) <= set(HOSTS) and {"cage", "czerny", "choubox"} <= set(DEFAULT_HOSTS)
+          and "copland" not in HOSTS and all(HOSTS_TABLE.host_arch(h) == "amd64" for h in DEFAULT_HOSTS),
+          "every default host is an amd64 host of HOSTS, cage, czerny and choubox among them (copland out)")
     check(HOSTS["cage"] == dict(ssh="m@cage.local", slot_range="3000-3099", ports=(3080, 3099)),
           "cage: m@cage.local, slots 3000-3099, ports 3080-3099")
     rd = readme_estimates()
@@ -1884,7 +1885,7 @@ def self_test():
           and slots_words(3, []) == "3", "slots_words")
     check(all(guest_slots(h) == GUEST_SLOTS for h in HOSTS) and guest_slots("nosuch") == GUEST_SLOTS,
           "guest_slots: 3 on every host with the table as it is")
-    check([host_rank(h) for h in ("chopin", "cinqcent", "copland", "cage", "nosuch")] == [0, 0, 1, 1, 0],
+    check([host_rank(h) for h in ("chopin", "cinqcent", "czerny", "cage", "nosuch")] == [0, 0, 1, 1, 0],
           "host_rank: big 0, small 1, a name in no row 0")
     ranks2 = {"big1": 0, "small1": 1}
     ab = {"big": ["big1"], "long": ["big1", "small1"], "short": ["big1", "small1"]}
@@ -2182,36 +2183,37 @@ def self_test():
                   "row writer: the row id, the tool's last line")
             drv.logf.close()
 
-            # A guest over every host's ceiling (ubuntu24's 13 6 on copland and cage): never
+            # A guest over every host's ceiling (ubuntu24's 13 6 on czerny and cage; copland
+            # until 2026-11-29, out of the table since): never
             # started, named, and the round ends when the rest has (it used to poll for ever).
             polls["n"] = 0
 
             def small_status(host, full, mark, guests):
                 polls["n"] += 1
                 done = polls["n"] >= 3   # the second poll's reads (two hosts a poll)
-                jobs = {"short": dict(start=1000, exit=0 if done else None, end=1100 if done else None, ports=[2880],
-                                      alive=not done)} if host == "copland" else {}
+                jobs = {"short": dict(start=1000, exit=0 if done else None, end=1100 if done else None, ports=[3180],
+                                      alive=not done)} if host == "czerny" else {}
                 return dict(full=full, temp=50.0, nvme=[], budget=None, room=(9.0, 18.2, 0, 0), ceil=small,
                             noram=False, ledger=[], waits=[], slots_other=0, slots_ours=[], qemu=[], listen=set(),
                             jobs=jobs, slotwait=[])
             globals().update(status=small_status)
             answer.update(rc=0, out="NOTOOL\n")
-            a.stop_file, a.hosts = None, ["copland", "cage"]
+            a.stop_file, a.hosts = None, ["czerny", "cage"]
             with contextlib.suppress(FileNotFoundError):   # the last round's: other jobs
                 os.remove(os.path.join(tmp, "state.json"))
             drv = quiet_driver()
             said = []
             drv.log = lambda *x: said.append(" ".join(str(y) for y in x))
-            drv.jobs()["short"] = drv.new_job("copland", [2880], time.time())
+            drv.jobs()["short"] = drv.new_job("czerny", [3180], time.time())
             drv.loop()
             check(polls["n"] == 4 and drv.remaining() == [] and not drv.running() and "big" not in drv.jobs(),
                   f"too big for every host: never started, the round ends ({polls['n']} reads, jobs {sorted(drv.jobs())})")
-            check(drv.state["too_big"] == {"big": {"needs": [13, 6], "ceilings": {"copland": [9.0, 9.2], "cage": [9.0, 9.2]}}},
+            check(drv.state["too_big"] == {"big": {"needs": [13, 6], "ceilings": {"czerny": [9.0, 9.2], "cage": [9.0, 9.2]}}},
                   f"too big: in state.json, its needs and each host's ceiling ({drv.state['too_big']})")
-            check(any(x.startswith("TOO BIG big") and x.endswith("needs 13 6; copland 9.0 9.2, cage 9.0 9.2") for x in said),
+            check(any(x.startswith("TOO BIG big") and x.endswith("needs 13 6; czerny 9.0 9.2, cage 9.0 9.2") for x in said),
                   "too big: the log names it, its needs and the ceilings")
-            ok_sum = drv.summary([["short", "copland", "0", "5", "0", "0", "100", "-"]])
-            check(ok_sum and any("too big for every host, not started: big (needs 13 6; copland 9.0 9.2, cage 9.0 9.2)"
+            ok_sum = drv.summary([["short", "czerny", "0", "5", "0", "0", "100", "-"]])
+            check(ok_sum and any("too big for every host, not started: big (needs 13 6; czerny 9.0 9.2, cage 9.0 9.2)"
                                  in x for x in said) and not any("no result for" in x or "skip or stop" in x for x in said),
                   "too big: the summary names it apart, no missing result, the exit SticTest1's")
             drv.logf.close()
@@ -2221,40 +2223,40 @@ def self_test():
             polls["n"] = 0
             os.remove(os.path.join(tmp, "state.json"))
             two_l = dict(long=sp["long"], short=sp["short"])
-            nvp = {h: dict(have=have, vms={"short"}) for h in ("copland", "cage")}
+            nvp = {h: dict(have=have, vms={"short"}) for h in ("czerny", "cage")}
             with contextlib.redirect_stdout(io.StringIO()):
                 drv = Driver(a, ["long", "short"], two_l, dict(long=800, short=100), nvp, WT_SYNCED)
             said = []
             drv.log = lambda *x: said.append(" ".join(str(y) for y in x))
-            drv.jobs()["short"] = drv.new_job("copland", [2880], time.time())
+            drv.jobs()["short"] = drv.new_job("czerny", [3180], time.time())
             drv.loop()
             check(polls["n"] == 4 and drv.remaining() == [] and not drv.running() and "long" not in drv.jobs(),
                   f"novm: never started, the round ends ({polls['n']} reads, jobs {sorted(drv.jobs())})")
-            check(drv.state["novm"] == {"long": {"hosts": ["copland", "cage"]}} and drv.state["too_big"] == {},
+            check(drv.state["novm"] == {"long": {"hosts": ["czerny", "cage"]}} and drv.state["too_big"] == {},
                   f"novm: in state.json, the hosts that lack it ({drv.state['novm']})")
-            check(sum(x.startswith("NOVM long") and x.endswith("never started: copland, cage") for x in said) == 1,
+            check(sum(x.startswith("NOVM long") and x.endswith("never started: czerny, cage") for x in said) == 1,
                   "novm: the log names it once, and the hosts")
-            ok_sum = drv.summary([["short", "copland", "0", "5", "0", "0", "100", "-"]])
-            check(not ok_sum and any("no image on any host with its binaries, not started: long (not on copland, cage)" in x
+            ok_sum = drv.summary([["short", "czerny", "0", "5", "0", "0", "100", "-"]])
+            check(not ok_sum and any("no image on any host with its binaries, not started: long (not on czerny, cage)" in x
                                  for x in said) and not any("no result for" in x or "skip or stop" in x for x in said),
                   "novm: the summary names it apart, no missing result, and the round fails")
             drv.logf.close()
 
             # TOO BIG counts the hosts that could run it only: big fits chopin's ceiling, but
-            # chopin hasn't its image here, so it is too big for copland, the one with it.
+            # chopin hasn't its image here, so it is too big for czerny, the one with it.
             os.remove(os.path.join(tmp, "state.json"))
-            a.hosts = ["copland", "chopin"]
-            tbp = {"copland": dict(have=have, vms={"big", "short"}), "chopin": dict(have=have, vms={"short"})}
+            a.hosts = ["czerny", "chopin"]
+            tbp = {"czerny": dict(have=have, vms={"big", "short"}), "chopin": dict(have=have, vms={"short"})}
             with contextlib.redirect_stdout(io.StringIO()):
                 drv = Driver(a, ["big", "short"], two, dict(big=900, short=100), tbp, WT_SYNCED)
             drv.log = lambda *x: None
-            drv.ceils = {"copland": small, "chopin": (29.0, 20.1)}
+            drv.ceils = {"czerny": small, "chopin": (29.0, 20.1)}
             drv.mark_novm()
             drv.mark_too_big()
-            check(drv.state["too_big"] == {"big": {"needs": [13, 6], "ceilings": {"copland": [9.0, 9.2]}}}
+            check(drv.state["too_big"] == {"big": {"needs": [13, 6], "ceilings": {"czerny": [9.0, 9.2]}}}
                   and drv.state["novm"] == {} and drv.remaining() == ["short"],
                   f"too big: over the ceiling of every host with its image ({drv.state['too_big']})")
-            drv.ceils = {"copland": small}
+            drv.ceils = {"czerny": small}
             drv.state["too_big"] = {}
             drv.mark_too_big()
             check(drv.state["too_big"] == {}, "too big: not before every host's ceiling is known")

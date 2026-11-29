@@ -22,6 +22,12 @@ import types
 import unittest
 from unittest import mock
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
@@ -32,7 +38,7 @@ sys.path.insert(0, HERE)
 from t2lib import estimates, holt, plan  # noqa: E402
 from t2lib import hosts as H  # noqa: E402
 
-TABLE = os.path.join(TESTVM, "hosts.json")
+TABLE = FARM_HOSTS
 HOSTS_PY = os.path.join(T2, "t2lib", "hosts.py")
 HOSTS_SH = os.path.join(TESTVM, "hosts.sh")
 CMP_RUN = os.path.join(TESTVM, "compare", "cmp-run.sh")
@@ -117,40 +123,48 @@ class Limits(AltTable):
         stays as it was: scratch_mode ram, 1 holt job, in its row.
         Slots (the user's choice, 2026-11-23 evening): a big host has 2 RAM slots and 4 SSD
         slots (holt_jobs 4), a small one 1 and 2 (holt_jobs 2; the SSD slots equal holt_jobs since later that evening); choubox's holt_jobs 1 is one
-        job, a RAM job or an SSD job (its class's slot of each); bigfoot's mode ram counts none."""
+        job, a RAM job or an SSD job (its class's slot of each); bigfoot's mode ram counts none.
+        Cage (2026-11-29: 64 GB, copland's SO-DIMM too, a 30G RAM disk) keeps its class, small,
+        and sets the big hosts' RAM-driven limits in its row: stic_slots 3, holt_jobs 4, base_gib 6,
+        bs2_slots 5, 2 RAM and 4 SSD slots.  The live table, testvm/hosts.json, not FARM_HOSTS
+        (copland out from 2026-11-29: its row kept, enabled and default false)."""
+        t = H.load(os.path.join(TESTVM, "hosts.json"))
         small = dict(DEFAULTS, stic_slots=2, holt_jobs=2, base_gib=4, bs2_slots=2, scratch_mode="overflow",
                      holt_ram_slots=1, holt_ssd_slots=2)
         big = dict(DEFAULTS, bs2_slots=5, holt_disk_mode=True, holt_jobs=4, scratch_mode="overflow",
                    holt_ram_slots=2, holt_ssd_slots=4)
         choubox = dict(small, stic_slots=1, holt_jobs=1, base_gib=3, bs2_slots=1, max_wall_x=2)
         bigfoot = dict(small, holt_jobs=1, scratch_mode="ram")
+        cage = dict(small, stic_slots=3, holt_jobs=4, base_gib=6, bs2_slots=5, holt_ram_slots=2, holt_ssd_slots=4)
         own = {"chopin": {"holt_disk_mode", "heat", "hot_max", "xz_threads"}, "cinqcent": {"holt_disk_mode"},
                "choubox": {"stic_slots", "holt_jobs", "base_gib", "bs2_slots", "max_wall_x"},
-               "bigfoot": {"holt_jobs", "scratch_mode"}}
+               "bigfoot": {"holt_jobs", "scratch_mode"},
+               "cage": {"stic_slots", "holt_jobs", "base_gib", "bs2_slots", "holt_ram_slots", "holt_ssd_slots"}}
         self.assertEqual(H.LIMITS, DEFAULTS)
-        self.assertEqual([h for h in H.names(all_=True) if H.limit(h, "scratch_mode") == "overflow"],
-                         ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox"], "the six test hosts")
-        self.assertEqual({h: H.limit(h, "holt_jobs") for h in H.names(all_=True)},
-                         {"chopin": 4, "cinqcent": 4, "copland": 2, "cage": 2, "czerny": 2, "choubox": 1, "bigfoot": 1})
-        self.assertEqual({h: (H.holt_scratch(h),) + H.holt_slots(h) for h in H.names(all_=True)},
+        self.assertEqual([h for h in H.names(all_=True, table=t) if H.limit(h, "scratch_mode", table=t) == "overflow"],
+                         ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox"], "the six test hosts' rows")
+        self.assertFalse(H.find("copland", table=t), "copland: out from 2026-11-29")
+        self.assertEqual({h: H.limit(h, "holt_jobs", table=t) for h in H.names(all_=True, table=t)},
+                         {"chopin": 4, "cinqcent": 4, "copland": 2, "cage": 4, "czerny": 2, "choubox": 1, "bigfoot": 1})
+        self.assertEqual({h: (H.holt_scratch(h, table=t),) + H.holt_slots(h, table=t) for h in H.names(all_=True, table=t)},
                          {"chopin": ("overflow", 2, 4), "cinqcent": ("overflow", 2, 4), "copland": ("overflow", 1, 2),
-                          "cage": ("overflow", 1, 2), "czerny": ("overflow", 1, 2), "choubox": ("overflow", 1, 1),
+                          "cage": ("overflow", 2, 4), "czerny": ("overflow", 1, 2), "choubox": ("overflow", 1, 1),
                           "bigfoot": ("ram", 1, 1)}, "MODE, RAM slots, SSD slots, as ht1-queue.sh reads them")
-        for h in H.names(all_=True):   # (never more of a kind than the total; the six can run a job of either kind)
-            self.assertLessEqual(max(H.holt_slots(h)), H.limit(h, "holt_jobs"), h)
-        for r in H.rows(all_=True):
-            want = {"choubox": choubox, "bigfoot": bigfoot, "chopin": dict(big, heat=1, hot_max=95, xz_threads=2)}.get(
+        for h in H.names(all_=True, table=t):   # (never more of a kind than the total; the six can run a job of either kind)
+            self.assertLessEqual(max(H.holt_slots(h, table=t)), H.limit(h, "holt_jobs", table=t), h)
+        for r in H.rows(all_=True, table=t):
+            want = {"choubox": choubox, "bigfoot": bigfoot, "cage": cage, "chopin": dict(big, heat=1, hot_max=95, xz_threads=2)}.get(
                 r["name"], small if r["class"] == "small" else big)
-            self.assertEqual(H.limits(r["name"]), want, r["name"])
+            self.assertEqual(H.limits(r["name"], table=t), want, r["name"])
             self.assertEqual(set(H.LIMITS) & set(r), own.get(r["name"], set()),
                              f"{r['name']}: a limit set in its row")
-        self.assertEqual(H.limits("nosuch"), DEFAULTS)
-        self.assertEqual(H.load()["class_limits"],
+        self.assertEqual(H.limits("nosuch", table=t), DEFAULTS)
+        self.assertEqual(t["class_limits"],
                          {"big": {"bs2_slots": 5, "holt_jobs": 4, "scratch_mode": "overflow", "holt_ram_slots": 2,
                                   "holt_ssd_slots": 4},
                           "small": {"stic_slots": 2, "holt_jobs": 2, "base_gib": 4, "bs2_slots": 2, "scratch_mode": "overflow",
                                     "holt_ram_slots": 1, "holt_ssd_slots": 2}})
-        self.assertEqual(set(H.load()["limits"]), set(H.LIMITS), "hosts.json's limits describe each one")
+        self.assertEqual(set(t["limits"]), set(H.LIMITS), "hosts.json's limits describe each one")
 
     def test_row_then_class_then_default(self):
         self.use_table(table(class_limits={"small": {"stic_slots": 2, "holt_jobs": 1, "base_gib": 4}},

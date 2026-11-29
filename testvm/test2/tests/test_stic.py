@@ -17,6 +17,12 @@ import time
 import unittest
 from unittest import mock
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 TESTS = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(TESTS)
 REPO = os.path.dirname(os.path.dirname(T2))
@@ -107,7 +113,7 @@ class TestManifests(unittest.TestCase):
         os.makedirs(os.path.join(tmp, "testvm", "test2", "stic"))
         shutil.copy(os.path.join(REPO, "testvm", "stictest1", "drive.py"), os.path.join(tmp, "testvm", "stictest1"))
         os.makedirs(os.path.join(tmp, "testvm", "test2", "t2lib"))   # drive.py's host table
-        shutil.copy(os.path.join(REPO, "testvm", "hosts.json"), os.path.join(tmp, "testvm"))
+        shutil.copy(FARM_HOSTS, os.path.join(tmp, "testvm", "hosts.json"))
         shutil.copy(os.path.join(REPO, "testvm", "test2", "t2lib", "hosts.py"), os.path.join(tmp, "testvm", "test2", "t2lib"))
         for p, t in dict({"testvm/stictest1/g1/check.sh": check_sh, "testvm/compare/helper.sh": "#!/bin/sh\necho\n",
                           "testvm/compare/other.sh": "#!/bin/sh\n", "testvm/vm-lib.sh": "# lib\n",
@@ -258,8 +264,10 @@ class TestLint(unittest.TestCase):
 
 class TestDriveSelfTest(unittest.TestCase):
     def test_self_test(self):
+        # drive.py's self-test checks the live table (testvm/hosts.json), not FARM_HOSTS
         r = subprocess.run([sys.executable, "-B", os.path.join(REPO, "testvm", "stictest1", "drive.py"), "--self-test"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if k != "BKO_HOSTS_JSON"})
         self.assertEqual(r.returncode, 0, r.stdout[-3000:])
         self.assertIn("self-test: all ok", r.stdout)
         for want in ("stop file: start_some starts nothing", "skip file: skipped guests", "row writer: its command line",

@@ -15,6 +15,12 @@ import types
 import unittest
 from unittest import mock
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
@@ -27,7 +33,7 @@ from t2lib import img  # noqa: E402
 import test_gate as tgate  # noqa: E402
 from test_host_limits import DRIVE  # noqa: E402
 
-TABLE = os.path.join(TESTVM, "hosts.json")
+TABLE = FARM_HOSTS
 
 
 def setUpModule():
@@ -64,17 +70,19 @@ def cool_chopin(t):
 class TieKey(unittest.TestCase):
     def test_the_real_table(self):
         """chopin's heat 1 (its faulty cooler) puts cinqcent first among the big hosts; the
-        small ones keep the table's order; the table's own order is unchanged."""
-        self.assertEqual(H.limit("chopin", "heat"), 1)
-        self.assertEqual({h: H.limit(h, "heat") for h in H.names() if h != "chopin"},
-                         {h: 0 for h in H.names() if h != "chopin"})
-        self.assertEqual(H.defaults(), ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox"))
-        self.assertEqual(H.tie_order(H.defaults()), ["cinqcent", "chopin", "copland", "cage", "czerny", "choubox"])
-        self.assertEqual(H.tie_first(["chopin", "cinqcent"]), "cinqcent")
-        self.assertEqual(H.tie_first(["copland", "chopin"]), "chopin", "class before heat")
-        self.assertEqual(H.tie_first(["cage", "copland"]), "copland", "then the table's order")
-        self.assertIsNone(H.tie_first([]))
-        self.assertEqual(H.tie_order(["zz", "chopin", "aa", "mac"]), ["chopin", "aa", "mac", "zz"],
+        small ones keep the table's order; the table's own order is unchanged.  The live
+        table, testvm/hosts.json (copland out from 2026-11-29), not FARM_HOSTS."""
+        t = H.load(os.path.join(TESTVM, "hosts.json"))
+        self.assertEqual(H.limit("chopin", "heat", table=t), 1)
+        self.assertEqual({h: H.limit(h, "heat", table=t) for h in H.names(table=t) if h != "chopin"},
+                         {h: 0 for h in H.names(table=t) if h != "chopin"})
+        self.assertEqual(H.defaults(table=t), ("chopin", "cinqcent", "cage", "czerny", "choubox"))
+        self.assertEqual(H.tie_order(H.defaults(table=t), table=t), ["cinqcent", "chopin", "cage", "czerny", "choubox"])
+        self.assertEqual(H.tie_first(["chopin", "cinqcent"], table=t), "cinqcent")
+        self.assertEqual(H.tie_first(["czerny", "chopin"], table=t), "chopin", "class before heat")
+        self.assertEqual(H.tie_first(["czerny", "cage"], table=t), "cage", "then the table's order")
+        self.assertIsNone(H.tie_first([], table=t))
+        self.assertEqual(H.tie_order(["zz", "chopin", "aa", "mac"], table=t), ["chopin", "aa", "mac", "zz"],
                          "a name in no row: after every row, by name")
 
     def test_class_then_heat_then_order(self):

@@ -1,6 +1,7 @@
 """The host table, testvm/hosts.json (t2lib/hosts.py, testvm/hosts.sh): it checks, and every
 list, range and profile derived from it equals the constants the scripts had before it
-(chopin and cinqcent the default hosts, copland and cage known), with
+(chopin and cinqcent the default hosts, copland and cage known), copland out of the farm
+from 2026-11-29 (its RAM went to cage: its row kept, enabled and default false), with
 bigfoot, the arm64 host, known since 2026-11-14 (an amd64-only list leaves it out),
 choubox, a small amd64 cache host, known and default since 2026-11-17, and czerny, a small
 amd64 build and cache host, known and default since 2026-11-19.
@@ -41,10 +42,12 @@ BEFORE_DRIVE = {   # drive.py's HOSTS before the table
 CZERNY_DRIVE = dict(ssh="m@czerny.local", slot_range="3100-3199", ports=(3180, 3199))
 CHOUBOX_DRIVE = dict(ssh="m@choubox.local", slot_range="3300-3399", ports=(3380, 3399))
 BIGFOOT_DRIVE = dict(ssh="m@bigfoot.local", slot_range="3200-3299", ports=(3280, 3299))
-KNOWN = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot")
-# The default hosts: copland and cage since 2026-11-14, choubox since 2026-11-17 and czerny
-# since 2026-11-19 (bigfoot waits for HostTest2: docs/design/arm64.md A6, testvm/HOSTS.md).
-DEFAULTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox")
+KNOWN = ("chopin", "cinqcent", "cage", "czerny", "choubox", "bigfoot")   # copland out from 2026-11-29
+ROWS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot")   # every row, reserved ones too
+# The default hosts: copland and cage since 2026-11-14 (copland out from 2026-11-29), choubox
+# since 2026-11-17 and czerny since 2026-11-19 (bigfoot waits for HostTest2: docs/design/arm64.md
+# A6, testvm/HOSTS.md).
+DEFAULTS = ("chopin", "cinqcent", "cage", "czerny", "choubox")
 BEFORE_GATE_FALLBACK = (("holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
                          "bin:static", "bin:version")
                         + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in DEFAULTS) + ("selftest",))
@@ -105,20 +108,20 @@ class Table(unittest.TestCase):
         self.assertEqual(os.path.dirname(H.TABLE), TESTVM)   # found beside testvm/, wherever the tree is
 
     def test_names_and_order(self):
-        self.assertEqual(H.names(all_=True),
-                         ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot"))
+        self.assertEqual(H.names(all_=True), ROWS)
         self.assertEqual(H.known(), KNOWN)
         self.assertEqual(H.defaults(), DEFAULTS)
-        self.assertEqual(H.names(cls="small"), ("copland", "cage", "czerny", "choubox", "bigfoot"))
-        self.assertEqual(H.names(arch="amd64"), ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox"))
+        self.assertEqual(H.names(cls="small"), ("cage", "czerny", "choubox", "bigfoot"))
+        self.assertEqual(H.names(arch="amd64"), ("chopin", "cinqcent", "cage", "czerny", "choubox"))
         self.assertEqual(H.names(arch="arm64"), ("bigfoot",))
         self.assertEqual(H.names(cls="big"), ("chopin", "cinqcent"))
         # all four amd64 hosts build a round's units since 2026-11-14, czerny since 2026-11-19
-        self.assertEqual(H.with_role("build"), ("chopin", "cinqcent", "copland", "cage", "czerny"))
+        # (copland out from 2026-11-29)
+        self.assertEqual(H.with_role("build"), ("chopin", "cinqcent", "cage", "czerny"))
         self.assertEqual(H.with_role("fleet"), ("chopin",))
         self.assertEqual(H.with_role("store-mirror"), ("chopin",))
         self.assertEqual(H.with_role("bigfoot-link"), ("chopin",))
-        self.assertEqual(H.with_role("cache"), ("cinqcent", "copland", "cage", "czerny", "choubox"))
+        self.assertEqual(H.with_role("cache"), ("cinqcent", "cage", "czerny", "choubox"))
 
     def test_czerny_is_a_default_host(self):
         """Enabled 2026-11-19 with cage's roles, and default the same day (the user's choice)."""
@@ -127,9 +130,10 @@ class Table(unittest.TestCase):
                          ("3100-3199", [3180, 3199], "small", ["build", "cache"], True, True))
         self.assertEqual(H.host_class("czerny"), "small")
         self.assertIn("czerny", H.defaults())
-        self.assertEqual(H.limits("czerny"), H.limits("cage"))   # the small class's, no limits of its own
+        # the small class's, no limits of its own (cage has the big hosts' RAM ones since 2026-11-29)
+        self.assertEqual(H.limits("czerny"), H.limits("copland"))
         with self.assertRaisesRegex(H.HostsError,
-                                    r"no such host chopin2 \(known: chopin, cinqcent, copland, cage, czerny, "
+                                    r"no such host chopin2 \(known: chopin, cinqcent, cage, czerny, "
                                     r"choubox, bigfoot\)"):
             H.row("chopin2")
 
@@ -146,28 +150,41 @@ class Table(unittest.TestCase):
         finally:
             alt.close()
 
+    def test_copland_is_out(self):
+        """2026-11-29: its 32 GB SO-DIMM went to cage; out for at least a week, its row kept."""
+        r = H.row("copland.local", all_=True)
+        self.assertEqual((r["slot_range"], r["stic_ports"], r["class"], r["default"], r["enabled"]),
+                         ("2800-2899", [2880, 2899], "small", False, False))
+        self.assertIsNone(H.find("copland"))
+        self.assertIsNone(H.host_class("copland"))
+        with self.assertRaisesRegex(H.HostsError, "copland is not enabled"):
+            H.row("copland")
+        self.assertEqual(H.limits("cage"), dict(H.limits("czerny"), stic_slots=3, holt_jobs=4, base_gib=6,
+                                                bs2_slots=5, holt_ram_slots=2, holt_ssd_slots=4))
+        self.assertEqual(H.host_class("cage"), "small")
+
     def test_lookups(self):
-        self.assertEqual(H.row("copland.local")["name"], "copland")
+        self.assertEqual(H.row("czerny.local")["name"], "czerny")
         self.assertEqual(H.short("cage.local"), "cage")
         self.assertEqual(H.ssh("cage"), "m@cage.local")
         self.assertEqual(H.addr("chopin"), "chopin.local")
         self.assertEqual(H.slot_range("cinqcent"), (2900, 2999))
         self.assertEqual(H.slot_range("czerny"), (3100, 3199))
-        self.assertEqual(H.stic_ports("copland"), (2880, 2899))
+        self.assertEqual(H.stic_ports("czerny"), (3180, 3199))
         self.assertEqual([H.host_class(h) for h in ("chopin", "cinqcent", "copland", "cage", "nope", None)],
-                         ["big", "big", "small", "small", None, None])
+                         ["big", "big", None, "small", None, None])   # copland: out from 2026-11-29
         self.assertEqual(H.phrase(["a", "b", "c"]), "a, b or c")
         self.assertEqual(H.phrase(["a"]), "a")
-        self.assertEqual(H.ssh_fallback("chopin"), ["-o", "HostKeyAlias=chopin.local", "m@192.168.68.194"])   # F10
+        self.assertEqual(H.ssh_fallback("chopin"), ["-o", "HostKeyAlias=chopin.local", "m@192.168.68.184"])   # F10
         self.assertIsNone(H.ssh_fallback("cinqcent"))   # no ip known yet
         self.assertEqual(H.ssh_fallback("bigfoot"), ["-o", "HostKeyAlias=bigfoot.local", "m@192.168.68.197"])
 
     def test_ssh_fallback(self):
         t = table()
-        row_of(t, "copland")["ip"] = "192.0.2.7"
-        self.assertEqual(H.ssh_fallback("copland", table=t), ["-o", "HostKeyAlias=copland.local", "m@192.0.2.7"])
-        row_of(t, "copland")["host_key_alias"] = None
-        self.assertEqual(H.ssh_fallback("copland", table=t), ["-o", "HostKeyAlias=copland.local", "m@192.0.2.7"])
+        row_of(t, "czerny")["ip"] = "192.0.2.7"
+        self.assertEqual(H.ssh_fallback("czerny", table=t), ["-o", "HostKeyAlias=czerny.local", "m@192.0.2.7"])
+        row_of(t, "czerny")["host_key_alias"] = None
+        self.assertEqual(H.ssh_fallback("czerny", table=t), ["-o", "HostKeyAlias=czerny.local", "m@192.0.2.7"])
 
     def test_bad_tables(self):
         def errs(change):
@@ -246,28 +263,30 @@ class Table(unittest.TestCase):
             e.pop(H.ENV, None)
             r = subprocess.run([sys.executable, "-I", "-B", py] + list(args), capture_output=True, text=True, env=e)
             return r.returncode, r.stdout, r.stderr
-        self.assertEqual(run("names"), (0, "chopin\ncinqcent\ncopland\ncage\nczerny\nchoubox\nbigfoot\n", ""))
+        self.assertEqual(run("names"), (0, "chopin\ncinqcent\ncage\nczerny\nchoubox\nbigfoot\n", ""))
         self.assertEqual(run("names", "--default"), (0, "".join(h + "\n" for h in DEFAULTS), ""))
-        self.assertEqual(run("names", "--all")[1].split(),
-                         ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot"])
+        self.assertEqual(run("names", "--all")[1].split(), list(ROWS))
         self.assertEqual(run("names", "--role", "fleet", "--field", "ssh"), (0, "m@chopin.local\n", ""))
         self.assertEqual(run("names", "--class", "small", "--field", "slot_range"),
-                         (0, "2800-2899\n3000-3099\n3100-3199\n3300-3399\n3200-3299\n", ""))
-        self.assertEqual(run("get", "copland.local", "slot_range"), (0, "2800-2899\n", ""))
+                         (0, "3000-3099\n3100-3199\n3300-3399\n3200-3299\n", ""))
+        self.assertEqual(run("get", "copland.local", "slot_range", "--all"), (0, "2800-2899\n", ""))
+        rc, out, err = run("get", "copland.local", "slot_range")   # out from 2026-11-29
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("copland is not enabled", err)
         self.assertEqual(run("get", "chopin", "roles"), (0, "build fleet store-mirror bigfoot-link\n", ""))
-        self.assertEqual(run("get", "chopin", "ip"), (0, "192.168.68.194\n", ""))
+        self.assertEqual(run("get", "chopin", "ip"), (0, "192.168.68.184\n", ""))
         self.assertEqual(run("get", "cinqcent", "ip"), (0, "\n", ""))
         self.assertEqual(run("get", "chopin", "default"), (0, "true\n", ""))
         self.assertEqual(run("get", "czerny", "slot_range"), (0, "3100-3199\n", ""))
         self.assertEqual(run("get", "czerny", "roles"), (0, "build cache\n", ""))
         rc, out, err = run("get", "nope", "ssh")
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("no such host nope (known: chopin, cinqcent, copland, cage, czerny, choubox, bigfoot)", err)
+        self.assertIn("no such host nope (known: chopin, cinqcent, cage, czerny, choubox, bigfoot)", err)
         self.assertEqual(run("get", "chopin", "bogus")[0], 2)
         self.assertEqual(run("names", "--role")[0], 2)
         self.assertEqual(run("frob")[0], 2)
         self.assertEqual(run("phrase"),
-                         (0, "chopin, cinqcent, copland, cage, czerny, choubox or bigfoot\n", ""))
+                         (0, "chopin, cinqcent, cage, czerny, choubox or bigfoot\n", ""))
         self.assertEqual(run("check"), (0, TABLE + "\n", ""))
 
 
@@ -285,8 +304,8 @@ class DerivedEqualsBefore(unittest.TestCase):
 
     def test_drive(self):
         drive = load("ht_drive", os.path.join(TESTVM, "stictest1", "drive.py"), {H.ENV: TABLE})
-        self.assertEqual(drive.HOSTS,
-                         dict(BEFORE_DRIVE, czerny=CZERNY_DRIVE, choubox=CHOUBOX_DRIVE, bigfoot=BIGFOOT_DRIVE))
+        before = {h: v for h, v in BEFORE_DRIVE.items() if h != "copland"}   # out from 2026-11-29
+        self.assertEqual(drive.HOSTS, dict(before, czerny=CZERNY_DRIVE, choubox=CHOUBOX_DRIVE, bigfoot=BIGFOOT_DRIVE))
         self.assertEqual(list(drive.HOSTS), list(KNOWN))
         self.assertEqual(drive.DEFAULT_HOSTS, DEFAULTS)
 
@@ -299,14 +318,14 @@ class DerivedEqualsBefore(unittest.TestCase):
         # (Since 2026-11-13 a run's hosts are every enabled amd64 one; HOME's leads stay chopin and cinqcent.)
         self.assertEqual(bs2.RUN_HOSTS,
                          {h: f"m@{h}.local"
-                          for h in ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox")})
+                          for h in ("chopin", "cinqcent", "cage", "czerny", "choubox")})   # copland out 2026-11-29
         self.assertEqual(list(dict.fromkeys(bs2.HOME.values())), ["chopin", "cinqcent"])
 
     def test_guest_slot(self):
         got = {h: bash('. "$1"; slot_range_here "$2"', GUEST_SLOT, h).stdout.strip()
                for h in ("chopin", "cinqcent", "copland", "cage", "czerny", "chopin.local", "cinqcent.local",
                          "bigfoot")}
-        self.assertEqual(got, {"chopin": "2700-2799", "cinqcent": "2900-2999", "copland": "2800-2899",
+        self.assertEqual(got, {"chopin": "2700-2799", "cinqcent": "2900-2999", "copland": "",   # out from 2026-11-29
                                "cage": "3000-3099", "czerny": "3100-3199",
                                "chopin.local": "2700-2799", "cinqcent.local": "2900-2999",
                                "bigfoot": "3200-3299"})
@@ -329,8 +348,9 @@ class DerivedEqualsBefore(unittest.TestCase):
             self.assertEqual(set(layers[n]["host_reserve"]), {"small"})
             for h in ("chopin", "cinqcent"):
                 self.assertEqual(gate.base_reserve(layers[n], f"gate:{n}@{h}"), big, (n, h))
-            for h in ("copland", "cage", "czerny"):
+            for h in ("cage", "czerny"):
                 self.assertEqual(gate.base_reserve(layers[n], f"gate:{n}@{h}"), small, (n, h))
+            self.assertEqual(gate.base_reserve(layers[n], f"gate:{n}@copland"), big)   # out from 2026-11-29
             self.assertEqual(gate.base_reserve(layers[n], f"gate:{n}@nosuch"), big)   # not a known host
             self.assertEqual(gate.base_reserve(layers[n], f"gate:{n}"), big)
 
@@ -366,8 +386,6 @@ class DerivedEqualsBefore(unittest.TestCase):
                       "bkora; OLD_BIN none; linux: zfs zfs-onto-ext4 bcachefs xfs btrfs nonroot; sparse: xfs btrfs",
             "cinqcent": "ports 2900+, at most 3 guests (others counted: 1, 2900-2999), 4 host jobs, 2 sparse jobs; prefix "
                         "bkora; OLD_BIN none; linux: ext4 f2fs tmpfs jfs; sparse: zfs zfs-nocomp ext4",
-            "copland": "ports 2800+, at most 3 guests (others counted: 1, 2800-2899), 1 host jobs, 1 sparse jobs; prefix "
-                       "bkora; OLD_BIN none; linux: ext4 xfs btrfs f2fs tmpfs jfs; sparse: ext4 xfs btrfs",
             "cage": "ports 3000+, at most 3 guests (others counted: 1, 3000-3099), 1 host jobs, 1 sparse jobs; prefix "
                     "bkora; OLD_BIN none; linux: ext4 xfs btrfs f2fs tmpfs jfs; sparse: ext4 xfs btrfs",
             "czerny": "ports 3100+, at most 3 guests (others counted: 1, 3100-3199), 1 host jobs, 1 sparse jobs; "
@@ -385,8 +403,11 @@ class DerivedEqualsBefore(unittest.TestCase):
         for h in ("nosuch", "chopin2", "cinqcentx"):   # once: chopin* and cinqcent* matched by prefix
             r, _ = self.run_all(h)
             self.assertEqual(r.returncode, 2, h)
-            self.assertIn(f"no such host: {h} (--host chopin, cinqcent, copland, cage, czerny, choubox or bigfoot)",
+            self.assertIn(f"no such host: {h} (--host chopin, cinqcent, cage, czerny, choubox or bigfoot)",
                           r.stderr)
+        r, _ = self.run_all("copland")   # out from 2026-11-29
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no such host: copland", r.stderr)
         # Bigfoot, an arm64 host: its profile (A6) runs the host steps only, on linux-arm64's binaries
         r, head = self.run_all("bigfoot")
         self.assertEqual(r.returncode, 2)
@@ -414,7 +435,7 @@ class DerivedEqualsBefore(unittest.TestCase):
                 return [x.split()[3] for x in f if x.startswith("ssh ")]
 
     def test_sync_hosts_default(self):
-        self.assertEqual(self.sync_hosts(), ["m@chopin.local", "m@cinqcent.local", "m@copland.local", "m@cage.local",
+        self.assertEqual(self.sync_hosts(), ["m@chopin.local", "m@cinqcent.local", "m@cage.local",   # copland out
                                              "m@czerny.local", "m@choubox.local",
                                              "m@bigfoot.local"])   # code only: the arm64 host gets it too
 
@@ -434,7 +455,7 @@ class FollowsTheTable(unittest.TestCase):
         self.assertNotIn("czerny", drive.HOSTS)
         self.assertEqual(drive.DEFAULT_HOSTS, tuple(h for h in DEFAULTS if h != "czerny"))
         self.assertEqual(H.known(H.load(self.alt.path)),
-                         ("chopin", "cinqcent", "copland", "cage", "choubox", "bigfoot"))
+                         ("chopin", "cinqcent", "cage", "choubox", "bigfoot"))
         with mock.patch.dict(os.environ, self.alt.env()):
             self.assertIsNone(H.host_class("czerny"))
             e = {"reserve": [14, 4], "host_reserve": {"small": [8.5, 4]}}

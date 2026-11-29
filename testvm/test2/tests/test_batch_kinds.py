@@ -13,6 +13,12 @@ import tempfile
 import time
 import unittest
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
@@ -34,7 +40,7 @@ class Kinds(unittest.TestCase):
         self.edir = os.path.join(self.tmp, "entry")
         os.makedirs(self.edir)
         tbl = os.path.join(self.tmp, "hosts.json")
-        shutil.copy(os.path.join(TESTVM, "hosts.json"), tbl)
+        shutil.copy(FARM_HOSTS, tbl)
         self.env = dict(os.environ, T2_MAC_ROOT=self.root, BKO_HOSTS_JSON=tbl, T2_SSH=os.path.join(FIX, "fake-ssh"),
                         FAKE_SSH_LOG=os.path.join(self.tmp, "ssh.log"), PYTHONDONTWRITEBYTECODE="1",
                         T2_BATCH_HT1_ROOT=os.path.join(self.tmp, "ht1"), T2_BATCH_BS2_ROOT=os.path.join(self.tmp, "bs2"),

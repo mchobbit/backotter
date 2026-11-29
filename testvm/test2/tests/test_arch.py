@@ -17,6 +17,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
@@ -29,7 +35,7 @@ from t2lib import holt, plan  # noqa: E402
 from t2lib import hosts as H  # noqa: E402
 import world  # noqa: E402
 
-TABLE = os.path.join(TESTVM, "hosts.json")
+TABLE = FARM_HOSTS
 HOSTS_PY = os.path.join(T2, "t2lib", "hosts.py")
 HOSTS_SH = os.path.join(TESTVM, "hosts.sh")
 FACTS = os.path.join(T2, "t2lib", "facts_host.py")
@@ -57,7 +63,7 @@ def row_of(t, name):
 
 def clean_env(**extra):
     e = dict(os.environ)
-    e.pop(H.ENV, None)
+    e[H.ENV] = FARM_HOSTS   # the farm these tests model, not the live table
     e.update(extra)
     return e
 

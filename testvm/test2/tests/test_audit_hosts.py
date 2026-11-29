@@ -242,7 +242,7 @@ class HeatFields(unittest.TestCase):
             if h != "chopin":
                 self.assertIsNone(H.limit(h, "hot_max"), h)
                 self.assertEqual(H.limit(h, "xz_threads"), 4, h)
-        self.assertEqual(H.ssh_fallback("chopin"), ["-o", "HostKeyAlias=chopin.local", "m@192.168.68.194"])
+        self.assertEqual(H.ssh_fallback("chopin"), ["-o", "HostKeyAlias=chopin.local", "m@192.168.68.184"])   # its lease since 2026-11-28
 
     def test_bad_values_refused(self):
         for bad in (49, 111, 95.5, "95", True):

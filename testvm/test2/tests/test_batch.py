@@ -9,6 +9,12 @@ import sys
 import tempfile
 import unittest
 
+# The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
+# farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
+# from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
+FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
+os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
@@ -17,7 +23,7 @@ sys.path.insert(0, T2)
 from t2lib import batch as B          # noqa: E402
 from t2lib import batchfile as bf     # noqa: E402
 
-with open(os.path.join(TESTVM, "hosts.json")) as _f:
+with open(FARM_HOSTS) as _f:
     REAL = json.load(_f)
 
 

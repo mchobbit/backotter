@@ -497,6 +497,11 @@ Tests set all of them; `t2 ledger seed-current` refuses the default MAC_ROOT.
     cd testvm/test2 && python3 -B -m unittest tests.test_words tests.test_plan tests.test_carry tests.test_report
 
 They need no host, and run under `/usr/bin/python3` (3.9) and `python3` (3.14).
+The tests that model the farm read `tests/farm/hosts.json`, the host table as it was on
+2026-11-28 (copland a small default host), as BKO_HOSTS_JSON (each sets it before it imports
+t2lib), so a host leaving or joining testvm/hosts.json changes nothing they test; the live
+table's own checks (test_host_table, the real-table tests of test_host_limits, test_ties and
+test_audit_hosts, drive.py --self-test) read testvm/hosts.json (copland out since 2026-11-29).
 `t2 self-test` runs each test file in a process of its own, 6 at once (`T2_SELFTEST_JOBS`,
 never more than the CPUs), the biggest files first, each with a TMPDIR of its own: ~110 s
 rather than 688 s one after another.  The tests in `UNIT_SERIAL` (t2) leave the pool and

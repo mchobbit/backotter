@@ -91,7 +91,9 @@ sample() {  # CGROUP_DIR: SU, anon + shmem + swap, and SSH, shmem, bytes now (no
 }
 sampler() {  # CGROUP_DIR FILE SECS: the running maxima "UPEAK RDPEAK" in FILE, until TERM
     # (or until this script is gone), with a last sample on TERM.  It sleeps in the
-    # background and waits, so that a TERM is taken at once.
+    # background and waits, so that a TERM is taken at once.  (bash 5.2.37 can
+    # drop a trapped TERM, ht1-lib.sh's ht_sampler says when: not seen with this
+    # loop, which forks no substitution, but stop() bounds the stop.)
     local cg=$1 f=$2 secs=$3 up=0 rp=0 sl="" top=$$
     peak() {
         sample "$cg"
@@ -105,6 +107,31 @@ sampler() {  # CGROUP_DIR FILE SECS: the running maxima "UPEAK RDPEAK" in FILE, 
         sleep "$secs" & sl=$!
         wait "$sl"; sl=""
     done
+}
+# PID: the sampler's stop: TERM, again each second (one can be lost), a KILL
+# with a note on stderr if it is still there after 15 s (its last sample
+# lost, the maxima so far kept); then reaped.  A lone TERM and a wait with no
+# end can hang the job's end for good (ht1-lib.sh's ht_end did, cage 2026-11-30).
+stop() {
+    local p=$1 i
+    kill -TERM "$p" 2>/dev/null
+    for ((i = 1; i <= 150; i++)); do
+        live "$p" || break
+        sleep 0.1
+        ((i % 10)) || kill -TERM "$p" 2>/dev/null
+    done
+    if live "$p"; then
+        echo "${0##*/}: note: the sampler (pid $p) didn't end within 15 s of TERM: KILLed" >&2
+        kill -KILL "$p" 2>/dev/null
+    fi
+    wait "$p" 2>/dev/null
+    return 0
+}
+live() {  # PID: there, and not a zombie
+    local l=""
+    read -r l 2>/dev/null <"/proc/$1/stat" || return 1
+    l=${l##*) }
+    [ "${l%% *}" != Z ]
 }
 
 wbytes() {  # CGROUP_DIR -> DISK=BYTES,...: what the cgroup has written, every device io.stat names
@@ -131,7 +158,7 @@ line() {  # CGROUP_DIR RC SECONDS WHAT
     # The sampler's maxima, once it has taken its last sample (first, whatever
     # is logged: it is never left running).
     if [ -n "$samp" ]; then
-        kill -TERM "$samp" 2>/dev/null; wait "$samp" 2>/dev/null; samp=""
+        stop "$samp"; samp=""
         read -r pu pr 2>/dev/null <"$peakf"
     fi
     [ "$log" = off ] && return 0

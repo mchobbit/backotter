@@ -103,6 +103,8 @@ if [[ ${1:-} == run ]]; then
         [[ ${T1_REDIR:-} != "$1" ]] || t1_wait >"$R/logs/redir.out" 2>"$R/logs/redir.err" <"$R/logs/source-bootstate.txt"
         # shellcheck disable=SC2154  # unset on purpose: set -u ends the driver here
         [[ ${T1_UNBOUND:-} != "$1" ]] || echo "$t1_unset"
+        # A sampler that won't act on ht_end's TERM (case 58), as one that lost it (cage 2026-11-30).
+        [[ ${T1_STOPSAMP:-} != "$1" ]] || kill -STOP "$HT_SAMPLER"
     }
     t1_wait() { sleep 120; }
     t1_hang() { echo "$HT_STARTED"; sleep 120; }   # a load stage's ssh that started and hangs
@@ -347,7 +349,7 @@ verdict() {  # N TITLE [LOG...]
 }
 drive() {  # RUN [PHASE...]: one fake run, with the caller's env; rc, out
     nrun=$((nrun + 1)) out=$FX/out-$1.$nrun
-    timeout -k 10 300 "$0" run "$@" >"$out" 2>&1; rc=$?
+    timeout -k 10 "${T1_DRIVE_T:-300}" "$0" run "$@" >"$out" 2>&1; rc=$?
 }
 same() { [[ $1 == "$2" ]]; }
 has() { grep -qxF -- "$2" "$1"; }      # FILE LINE
@@ -380,7 +382,8 @@ kept_ls="dst-meta.json.zst dumps logs report.txt src-meta.json.zst "
 # files (a run from source on /bkoscratch refuses); 46 a vm-mount someone else made of a file in R stays up;
 # 47-49 Test2's ledger rows (ht_t2_row): which runs get one and what it says, a missing, failing or hanging
 # t2-host changing nothing, and none in the default ledger; 50-52 the variant names, ht1-bsd-test.sh and
-# ht_load_try; 53-56 the no-progress watchdog; 57 records the driver wrote compressed (HT_ZIP's .zst).
+# ht_load_try; 53-56 the no-progress watchdog; 57 records the driver wrote compressed (HT_ZIP's .zst);
+# 58 the sampler's stop (ht_stop), bounded.
 
 drive c1 source bogus
 chk "exit 2, not $rc" same "$rc" 2
@@ -1426,6 +1429,44 @@ chk "K is the kept set, not $(ls_of "$k")" same "$(ls_of "$k")" "$kept_ls"
 chk "kept.txt: pass, zstd naming both" hasre "$k/logs/kept.txt" '^pass: records only, [0-9TZ:-]+; deleted share src-\*\.qcow2 .* tmp; zstd src-meta.json dst-meta.json$'
 chk "each record decompresses, once, to the original" eval 'cmp -s <(zstd -dc "$k/src-meta.json.zst") "$FX/meta.json" && cmp -s <(zstd -dc "$k/dst-meta.json.zst") "$FX/meta.json"'
 verdict 57 "records written compressed are kept as they are, named in kept.txt" "$out"
+
+# 58: the sampler's stop (ht_stop).  cage 2026-11-30: a run's end hung 2 h
+# in ht_end's wait for a sampler that never took its TERM (bash 5.2.37 drops
+# a trapped TERM that comes as wait returns before a command substitution).
+# A sampler that is SIGSTOPped is one that won't act on a TERM, every time:
+# ht_end's old kill-and-wait waited for it for ever.  ht_stop TERMs it again
+# each second, KILLs it after HT_STOP_SEC with a note, and the run ends; a
+# sampler that takes its TERM ends at once, mid-nap, with no note.
+samp58() {  # MODE (live|stopped): ht_sampler on a scratch R, then ht_stop; "SECONDS_x100 LEFT" on stdout, ht_stop's stderr in FX/c58.err
+    (. "$HERE/ht1-lib.sh"
+     # shellcheck disable=SC2034  # ht1-lib.sh's
+     R=$FX/c58r RESERVED=1 HT_MODE=disk HT_LOCKER="" HT_STOP_SEC=3
+     mkdir -p "$R/.ht" "$R/logs"
+     ht_sampler </dev/null >/dev/null 2>&1 &
+     p=$!
+     sleep 1.5   # into its first 5 s nap
+     [[ $1 != stopped ]] || kill -STOP "$p"
+     t=$(date +%s%N)
+     ht_stop "$p" "the sampler" 2>"$FX/c58.err"
+     t=$((($(date +%s%N) - t) / 10000000))
+     if [[ -e /proc/$p ]]; then echo "$t up"; kill -9 "$p" 2>/dev/null; else echo "$t gone"; fi)
+}
+# shellcheck disable=SC2034  # l58: read in chk's eval
+read -r t58 l58 < <(timeout 30 bash -c "$(declare -f samp58); HERE='$HERE' FX='$FX'; samp58 live")
+chk "a sampler mid-nap ends on its TERM in under 1 s ($t58 cs), gone" eval '[[ $l58 == gone && $t58 =~ ^[0-9]+$ ]] && ((t58 < 100))'
+chk "  with no note" eval '[[ ! -s $FX/c58.err ]]'
+# shellcheck disable=SC2034  # l58: read in chk's eval
+read -r t58 l58 < <(timeout 30 bash -c "$(declare -f samp58); HERE='$HERE' FX='$FX'; samp58 stopped")
+chk "a sampler that won't take its TERM is KILLed after HT_STOP_SEC=3 ($t58 cs), gone" eval '[[ $l58 == gone && $t58 =~ ^[0-9]+$ ]] && ((t58 >= 300 && t58 < 600))'
+chk "  with a note saying so" hasre "$FX/c58.err" '^[^ ]+: note: the sampler \(pid [0-9]+\) didn.t end within 3 s of TERM: KILLed$'
+# The whole run: its sampler stopped in verify, ht_end still ends it, a PASS.
+T1_DRIVE_T=90 HT_STOP_SEC=4 T1_STOPSAMP=verify drive c58
+k=$HT_RECORDS/c58/fake
+chk "a run whose sampler won't take its TERM ends (exit 0, not $rc; 124: ht_end hung)" same "$rc" 0
+chk "  RESULT: PASS" same "$(tail -n 1 "$k/report.txt")" "RESULT: PASS"
+chk "  ht_end's note on the driver's stderr" hasre "$out" ': note: the sampler \(pid [0-9]+\) didn.t end within 4 s of TERM: KILLed$'
+chk "  the run lock is free, R gone" eval 'unlocked c58 && gone "$HT_WORK/c58"'
+verdict 58 "the sampler's stop: a TERM ends it at once; one that won't take it is KILLed after HT_STOP_SEC, the run ends" "$FX/c58.err" "$out"
 
 if ((nfail == 0)); then echo "ht1-lib-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-lib-test: $nfail of $ncase cases FAIL"

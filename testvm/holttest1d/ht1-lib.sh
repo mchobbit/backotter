@@ -641,17 +641,25 @@ ht_cpu_ticks() {  # PID [SKIP...]
 # its size less 1 GiB, and runs may pass theirs by the limit's margin), with
 # R/.ht/lowfree for ht_summary's note: line; should the disk fill, its
 # ENOSPC is an ordinary FAIL.  HT_FREE_KIB (tests) stands in for df's free.
+# It traps no TERM: ht_end's ends it as the kernel's default, at once.
+# bash 5.2.37 can drop a trapped TERM, its trap never run: one that comes as
+# a wait or a read -t returns, when a command or process substitution comes
+# next (as here); measured 2026-11-30 on cinqcent, about 1 TERM in 200 at a
+# 20 ms nap, a second TERM always taken; cage 2026-11-30, a run's end hung
+# 2 h on it, the old trap's.  So its 5 s naps are a read -t on a pipe no one
+# writes: no child to reap or leave behind.  ht_end's ht_stop bounds the
+# stop all the same (a TERM ignored from the driver's start, say).
 ht_sampler() {
-    local k a s="" lim rk free why miss=0 me=$BASHPID
+    local k a lim rk free why miss=0 me=$BASHPID nap=""
     local hz tick=$((10#${HT_STALL_TICK:-60})) cpus=$((10#${HT_STALL_CPU:-10})) now next=0 mark=0 st ph wf=() st0="" cpu cpu0=0 last="" stall="" sl l
-    trap '[[ -z ${s:-} ]] || kill "$s" 2>/dev/null; exit 0' TERM
+    trap - TERM
     cd / || :
+    exec {nap}<> <(:) || nap=""
     lim=$(ht_limit_kib "$RESERVED")
     rk=$(awk -v r="$RESERVED" 'BEGIN { printf "%d", r * 1048576 }')   # the reservation itself, KiB (RESERVED may be 2.5)
     hz=$(getconf CLK_TCK 2>/dev/null); [[ $hz =~ ^[1-9][0-9]*$ ]] || hz=100
     while kill -0 $$ 2>/dev/null; do
-        sleep 5 & s=$!
-        wait "$s"; s=""
+        if [[ -n $nap ]]; then read -r -t 5 -u "$nap" _ 2>/dev/null || :; else sleep 5; fi
         read -r k a < <(ht_measure)
         ht_max "$R/.ht/peak" "$k"
         [[ $a == - ]] || ht_max "$R/.ht/peak-anon" "$a"
@@ -703,6 +711,8 @@ ht_sampler() {
             { cat "$R/.ht/stalled"; echo; ps -ww -o pid,ppid,etimes,time,stat,args -p "$(ht_tree $$ "$me" | paste -sd, -)"
               [[ -z $l ]] || { echo; ps -ww -o pid,etimes,time,stat,args -p "$l"; }; } >"$R/logs/stalled.txt" 2>&1
         fi
+        # (Its stop to its end: ht_end's TERM, should the driver get there first, waits.)
+        trap '' TERM
         # shellcheck disable=SC2046  # PIDs
         kill $(ht_qemus "$R") 2>/dev/null
         kill -TERM $$
@@ -710,6 +720,32 @@ ht_sampler() {
         kill $(ht_desc $$ "$me" "$HT_LOCKER") 2>/dev/null
         exit 0
     done
+}
+# A helper's stop (the sampler's, ht_end's): TERM, again each second (a
+# trapped TERM can be lost: ht_sampler's note), and a KILL with a note on
+# stderr if it is still there after HT_STOP_SEC (15) s; then reaped.
+# One TERM and a wait with no end hung a run's end for good once (cage
+# 2026-11-30, 2 h after its RESULT line).
+ht_stop() {  # PID WHAT
+    local p=$1 i n=$((10#${HT_STOP_SEC:-15} * 10))
+    kill -TERM "$p" 2>/dev/null
+    for ((i = 1; i <= n; i++)); do
+        ht_live "$p" || break
+        sleep 0.1
+        ((i % 10)) || kill -TERM "$p" 2>/dev/null
+    done
+    if ht_live "$p"; then
+        echo "${0##*/}: note: $2 (pid $p) didn't end within $((n / 10)) s of TERM: KILLed" >&2
+        kill -KILL "$p" 2>/dev/null
+    fi
+    wait "$p" 2>/dev/null
+    return 0
+}
+ht_live() {  # PID: there, and not a zombie
+    local l=""
+    read -r l 2>/dev/null </proc/"$1"/stat || return 1
+    l=${l##*) }
+    [[ ${l%% *} != Z ]]
 }
 ht_tree() {  # PID [SKIP...]: PID and all below it, less the SKIPs and theirs
     local c s
@@ -1091,7 +1127,7 @@ ht_end() {  # RC
         exec </dev/null 1>&"$HT_FD1" 2>&"$HT_FD2"
         exec {HT_FD1}>&- {HT_FD2}>&-; HT_FD1="" HT_FD2=""
     fi
-    if [[ -n $HT_SAMPLER ]]; then kill "$HT_SAMPLER" 2>/dev/null; wait "$HT_SAMPLER" 2>/dev/null; fi
+    [[ -z $HT_SAMPLER ]] || { ht_stop "$HT_SAMPLER" "the sampler"; HT_SAMPLER=""; }
     # (A phase cut short has its peak in the files only.)
     read -r m 2>/dev/null <"$R/.ht/peak"; [[ $m =~ ^[0-9]+$ ]] && ((m > HT_PEAK)) && HT_PEAK=$m
     m=""; read -r m 2>/dev/null <"$R/.ht/peak-anon"

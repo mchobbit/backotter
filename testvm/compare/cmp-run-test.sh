@@ -55,6 +55,8 @@
 #     memory.events' high count over 0, no oom_kill, swap held and its peak
 #     within the max (skipped on a host with under 2 GiB of swap free).  Case
 #     3 checks its queue job's scope too.
+#   8 iolog.sh's sampler stop: a TERM ends it mid-nap; one that won't take
+#     its TERM (SIGSTOPped) is KILLed after 15 s, and the job still ends.
 # Each case also checks that nothing went to stderr, the files are the same
 # inodes with the same owner, and no temporary file was left. One ok or FAIL
 # line per check; exit 1 if any FAILs.
@@ -424,5 +426,33 @@ fi
 check "7: nothing on stderr" quiet "$T/err.7"
 check "7: the same files, still m's" same_files
 check "7: no temporary files left" no_leftovers
+
+# 8: iolog.sh's sampler stop (run directly, no reservation: the sampler needs
+# only memory.stat).  A TERM ends it at once, mid-nap: a 2 s job under a 5 s
+# nap is done in under 5 s.  One that won't take its TERM (SIGSTOPped by the
+# job, as one whose TERM bash dropped: ht1-lib.sh's ht_sampler says when) is
+# KILLed after 15 s with a note, and the job still ends; the old lone TERM
+# and wait hung for ever (ht1-lib.sh's did, cage 2026-11-30).
+IOLOG=$(dirname "$CMP_RUN")/iolog.sh
+cg8=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+if [[ ! -r $cg8/memory.stat ]]; then
+    ok "8: (no memory.stat in this cgroup: iolog.sh starts no sampler here, case 8 skipped)"
+else
+    s8=$(date +%s%N)
+    WEAR_LOG="$T/jobs8.log" WEAR_SAMPLE_S=5 timeout 60 "$IOLOG" t8a -- sleep 2 2>"$T/err.8"
+    r8=$? d8=$((($(date +%s%N) - s8) / 1000000))
+    check "8: a 2 s job under a 5 s nap: exit 0 ($r8), done in under 4 s ($d8 ms)" test "$r8/$((d8 < 4000))" = 0/1
+    check "8: nothing on stderr" quiet "$T/err.8"
+    job8='for p in $(pgrep -P "$PPID"); do [ "$p" = $$ ] || kill -STOP "$p"; done; sleep 1'
+    s8=$SECONDS
+    WEAR_LOG="$T/jobs8.log" WEAR_SAMPLE_S=1 timeout 60 "$IOLOG" t8b -- bash -c "$job8" 2>"$T/err.8b"
+    r8=$? d8=$((SECONDS - s8))
+    check "8: a job whose sampler won't take its TERM ends: exit 0, not $r8 (124: hung), in 15-30 s ($d8 s)" \
+        test "$r8/$((d8 >= 15 && d8 < 30))" = 0/1
+    check "8: a note says the sampler was KILLed" \
+        grep -Eq '^iolog.sh: note: the sampler \(pid [0-9]+\) didn.t end within 15 s of TERM: KILLed$' "$T/err.8b"
+    check "8: no iolog-keep folder left" test -z "$(find /tmp -maxdepth 1 -name 'iolog-keep.*' -user "$(id -un)" -newer "$T/err.8" 2>/dev/null)"
+fi
+
 ((fails == 0)) && echo "cmp-run-test: all passed" || echo "cmp-run-test: $fails FAILed"
 ((fails == 0))

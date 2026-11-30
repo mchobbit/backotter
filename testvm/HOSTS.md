@@ -552,6 +552,15 @@ other sessions' runs.
      the Mac (installs bko-ksm.service and masks ksmtuned, which keeps KSM
      off while memory is free; testvm/ksm/README.md). All six hosts since
      2026-11-28.
+   - Swap: zram ahead of the disk swap, from systemd-zram-generator
+     (`/etc/systemd/zram-generator.conf`: `[zram0]`, `zram-size` 16384 on a
+     big host, 8192 on a small one, `compression-algorithm = zstd`,
+     `swap-priority = 100`). cmp-run.sh's jobs have MemoryHigh and MemoryMax
+     but no swap cap, so what a job swaps goes to zram until it is full
+     (testvm/compare/README.md, "Memory limits"). Leave zswap off (it would
+     compress again what goes to zram) and MGLRU's `min_ttl_ms` at 0 (it
+     OOM-kills; the hosts don't thrash). Choubox has no zram (2026-11-30):
+     its swap is the disk's.
    - `hostname -s` must print the row's name.
 2. **SSH.**
    - The Mac to `m@NAME.local`, with BatchMode.

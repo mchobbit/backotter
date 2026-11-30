@@ -46,6 +46,15 @@
 #     that leaves it just 2 GiB, and a 0.5 GiB --reserve that comes then
 #     (first, as a waiter polling before the head would) waits; the head runs
 #     first, and the small one only once the head has ended.
+#   7 the memory limits and the wear line's memory fields (its own WEAR_LOG):
+#     a --reserve 0.5 0.5 whose CMD holds 300 MiB in the RAM disk and 200 MiB
+#     of anon logs res=0.5,0.5, mhigh= 1 GiB (D + M), mmax= 2 GiB (+1 GiB at
+#     least), an rdpeak of the 300 MiB and an upeak of both; CMP_MEM_LIMITS=off
+#     sets no limit; and a job twice over its MemoryMax (MEM_*_MIN_GIB=0: high
+#     0.4 GiB, max 0.48) is throttled and swapped, not killed: exit 0, with
+#     memory.events' high count over 0, no oom_kill, swap held and its peak
+#     within the max (skipped on a host with under 2 GiB of swap free).  Case
+#     3 checks its queue job's scope too.
 # Each case also checks that nothing went to stderr, the files are the same
 # inodes with the same owner, and no temporary file was left. One ok or FAIL
 # line per check; exit 1 if any FAILs.
@@ -273,6 +282,8 @@ cat >"$T/job.sh" <<'EOF'
 #!/bin/sh
 # D OUT GUEST DISK MEM SLOT: each ledger row with its holder's comm
 while read -r p rest; do echo "$p $(cat /proc/$p/comm 2>/dev/null) $rest"; done <"$1/.reserve" >"$2"
+cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+echo "limits $(cat "$cg/memory.high") $(cat "$cg/memory.max")" >>"$2"
 EOF
 chmod 755 "$T/job.sh"
 (cd ~/backotter-work && CMP_LEDGER_DIR="$D" WEAR_LOG=off CMP_CMD="$T/job.sh $D $T/job.out" \
@@ -280,6 +291,8 @@ chmod 755 "$T/job.sh"
 check "3: the job ran (exit 0)" grep -qx "fakeguest 0 $(hostname -s)" ~/backotter-work/cmp-logs/"$TAG"/done
 check "3: the job's row was its sudo's" awk -v t="$TAG" '$2 == "sudo" && $3 == "0.1" && $4 == "0.1" && $6 == t { f = 1 } END { exit !f }' "$T/job.out"
 check "3: the row pruned once the job ended" test ! -s "$D/.reserve"
+check "3: the job's scope had MemoryHigh 1 GiB (D + M, at least 1) and MemoryMax 2 GiB" \
+    grep -qx "limits 1073741824 2147483648" "$T/job.out"
 check "3: nothing on stderr" quiet "$T/err.3"
 check "3: the same files, still root's" same_files
 check "3: no temporary files left" no_leftovers
@@ -363,5 +376,53 @@ else
     check "6: the same files, still m's" same_files
     check "6: no temporary files left" no_leftovers
 fi
+
+# 7: the scope's memory limits and the wear line's memory fields.
+B7=(env BASE_GIB=0 HOT_C=200 NVME_C=200 CMP_LEDGER_DIR="$D" WEAR_LOG="$T/jobs.log" WEAR_SAMPLE_S=1)
+fresh m
+field() {  # TAG KEY: KEY's value on TAG's line in the test's wear log
+    awk -F'\t' -v t="tag=$1" -v k="$2=" '{ f = 0; for (i = 8; i <= NF; i++) if ($i == t) f = 1
+        if (f) for (i = 8; i <= NF; i++) if (index($i, k) == 1) v = substr($i, length(k) + 1) } END { print v }' "$T/jobs.log"
+}
+mem7=$("${B7[@]}" "$CMP_RUN" --free 2>/dev/null | awk 'NR == 1 { print ($1 >= 1 && $2 >= 1.5) ? 1 : 0 }')
+if [[ $mem7 != 1 ]]; then
+    ok "7: (no room here for a --reserve 0.5 0.5 even with BASE_GIB=0: the memory-limit cases are skipped)"
+else
+    job7='head -c 300M /dev/zero >"$1/rd7" && python3 -c "import time; b = b\"x\" * (200 << 20); time.sleep(3)"; r=$?; rm -f "$1/rd7"; exit $r'
+    WEAR_TAG=cmprt:t7:a timeout 100 "${B7[@]}" "$CMP_RUN" --reserve 0.5 0.5 sh -c "$job7" sh "$D" 2>"$T/err.7"
+    check "7: the job ran (exit 0)" test $? = 0
+    check "7: its line has res=0.5,0.5" test "$(field cmprt:t7:a res)" = 0.5,0.5
+    check "7: mhigh is D + M, 1 GiB" test "$(field cmprt:t7:a mhigh)" = 1073741824
+    check "7: mmax is 1 GiB more (20 % is less)" test "$(field cmprt:t7:a mmax)" = 2147483648
+    check "7: rdpeak has the 300 MiB in the RAM disk" \
+        awk -v v="$(field cmprt:t7:a rdpeak)" 'BEGIN { exit !(v >= 300 * 1048576 && v < 400 * 1048576) }'
+    check "7: upeak has them and the 200 MiB of anon" \
+        awk -v v="$(field cmprt:t7:a upeak)" 'BEGIN { exit !(v >= 500 * 1048576 && v < 900 * 1048576) }'
+    check "7: mpeak is there, at least upeak's" \
+        awk -v m="$(field cmprt:t7:a mpeak)" -v u="$(field cmprt:t7:a upeak)" 'BEGIN { exit !(m + 0 >= u + 0 && u + 0 > 0) }'
+    check "7: mev, with no oom_kill" grep -Eqx '[0-9]+,[0-9]+,0' <<<"$(field cmprt:t7:a mev)"
+    WEAR_TAG=cmprt:t7:b CMP_MEM_LIMITS=off timeout 100 "${B7[@]}" "$CMP_RUN" --reserve 0.5 0.5 true 2>>"$T/err.7"
+    check "7: CMP_MEM_LIMITS=off: no mhigh, no mmax" \
+        test "$(field cmprt:t7:b res)/$(field cmprt:t7:b mhigh)/$(field cmprt:t7:b mmax)" = 0.5,0.5//
+    swfree=$(awk '$1 == "SwapFree:" { print int($2 / 1024) }' /proc/meminfo)
+    if ((swfree < 2048)); then
+        ok "7: (under 2 GiB of swap free here: the over-the-limit case is skipped)"
+    else
+        WEAR_TAG=cmprt:t7:c MEM_HIGH_MIN_GIB=0 MEM_MAX_MIN_GIB=0 timeout 100 "${B7[@]}" "$CMP_RUN" --reserve 0.2 0.2 \
+            python3 -c 'b = b"x" * (1000 << 20); print(len(b))' >"$T/out.7c" 2>>"$T/err.7"
+        check "7: a job twice over its MemoryMax ends well (exit 0), swapped, not killed" test $? = 0
+        check "7: its limits: high 0.4 GiB, max 20 % more" \
+            test "$(field cmprt:t7:c mhigh)/$(field cmprt:t7:c mmax)" = 429916160/515899392
+        # (memory.high's reclaim keeps it under memory.max: max's count may stay 0.)
+        check "7: memory.events counted it over memory.high, and no oom_kill" \
+            awk -v e="$(field cmprt:t7:c mev)" 'BEGIN { exit !(split(e, x, ",") == 3 && x[1] > 0 && x[3] == 0) }'
+        check "7: its cgroup's peak stayed within MemoryMax" \
+            awk -v p="$(field cmprt:t7:c mpeak)" 'BEGIN { exit !(p > 0 && p <= 515899392) }'
+        check "7: and it held swap (swpeak)" awk -v s="$(field cmprt:t7:c swpeak)" 'BEGIN { exit !(s > 0) }'
+    fi
+fi
+check "7: nothing on stderr" quiet "$T/err.7"
+check "7: the same files, still m's" same_files
+check "7: no temporary files left" no_leftovers
 ((fails == 0)) && echo "cmp-run-test: all passed" || echo "cmp-run-test: $fails FAILed"
 ((fails == 0))

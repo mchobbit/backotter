@@ -24,6 +24,17 @@ never summed).
 The end has the wear line of each host's disks per day: SMART's figure,
 what logged jobs wrote to the disk (all of them, whatever --tag says),
 and the rest, written outside them.
+
+--mem prints instead the jobs' memory, reserved against used, per job type
+(the tag cut to --depth parts, default 1 with --mem: the family), all hosts
+together: jobs, the reservation (res=: D and M GiB, median and largest; "-"
+for jobs logged without one), and p50/p95/max of mpeak (the cgroup's peak,
+page cache included), upeak (anon + shmem + swap: what can't be dropped,
+the figure a D + M must cover) and rdpeak (its tmpfs pages: the RAM disk it
+used), GiB; then how many jobs had an upeak over their D + M, were over
+memory.high at all (mev's HIGH), hit memory.max, and were OOM-killed.  The
+fields come from iolog.sh (its header); lines from before 2026-11-30 have
+mpeak only.  --host keeps one host's jobs.
 """
 import argparse
 import bisect
@@ -35,7 +46,8 @@ from pathlib import Path
 GB = 1e9
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 VIRTUAL = re.compile(r"(zram|loop|nbd|md|ram|sr|zd)\d+|dm-\d+")
-EXTRA = {"tag", "serial", "swpeak", "mpeak", "host_dswap", "host_zram", "scratch"}
+EXTRA = {"tag", "serial", "swpeak", "mpeak", "host_dswap", "host_zram", "scratch",
+         "res", "mhigh", "mmax", "upeak", "rdpeak", "mev"}
 # A --reserve job's WHAT is "reserve CMD...": its wrappers, options, numbers
 # and VAR=VALUE words are skipped, and the command's name gives the family.
 WRAP = {"sudo", "env", "timeout", "nice", "ionice", "setsid", "setpriv", "bash", "sh", "python3", "stdbuf", "exec"}
@@ -247,16 +259,74 @@ def wear_lines(rows, since, per_disk):
             print(f"    after its last reading ({t0}): jobs {gb(j)}")
 
 
+def pct(v, p):
+    """The P-th centile of V (sorted), nearest rank."""
+    return v[min(len(v) - 1, max(0, int(round(p / 100 * len(v) + 0.5)) - 1))]
+
+
+def reservation(x):
+    """res=D,M[,S] as (D, M), or None."""
+    r = x.get("res", "").split(",")
+    try:
+        return (float(r[0]), float(r[1])) if len(r) in (2, 3) else None
+    except ValueError:
+        return None
+
+
+def mem_report(lines, since, depth, prefix, host):
+    """Per job type: reserved against used (--mem)."""
+    G = 2 ** 30
+    by = collections.defaultdict(list)
+    for f, x, _ in lines:
+        if (since and f[0][:10] < since) or (host and f[1] != host) or num(x.get("mpeak")) is None:
+            continue
+        tag = x.get("tag") or guessed_tag(f[6])
+        if prefix and not under(tag, prefix):
+            continue
+        by[":".join(tag.split(":")[:depth]) if depth else tag].append(x)
+    if not by:
+        print("No jobs logged with a memory peak" + (f" on {host}" if host else "")
+              + (f" with a tag under {prefix}" if prefix else "") + (f" since {since}" if since else "") + ".")
+        return
+
+    def three(v):
+        v = sorted(v)
+        return f"{pct(v, 50) / G:5.1f} {pct(v, 95) / G:5.1f} {v[-1] / G:5.1f}" if v else f"{'-':>5} {'-':>5} {'-':>5}"
+    print("Memory per job type, GiB (reserved D and M: median/largest; peaks: p50 p95 max;"
+          " over: upeak > D + M; high, max, oom: jobs over memory.high, at memory.max, OOM-killed):")
+    print(f"  {'type':<32} {'jobs':>5}  {'res D':>9} {'res M':>9}  {'mpeak':^17}  {'upeak':^17}  {'rdpeak':^17}"
+          f"  {'over':>4} {'high':>4} {'max':>4} {'oom':>4}")
+    for t, xs in sorted(by.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        res = [r for r in map(reservation, xs) if r]
+        rd = sorted(r[0] for r in res)
+        rm = sorted(r[1] for r in res)
+        rcol = (f"{pct(rd, 50):4.1f}/{rd[-1]:<4.1f} {pct(rm, 50):4.1f}/{rm[-1]:<4.1f}" if res else f"{'-':>9} {'-':>9}")
+        over = sum(1 for x in xs if reservation(x) and num(x.get("upeak")) is not None
+                   and num(x["upeak"]) > sum(reservation(x)) * G)
+        ev = [[num(e) or 0 for e in x["mev"].split(",")] for x in xs if x.get("mev", "").count(",") == 2]
+        print(f"  {t[:32]:<32} {len(xs):>5}  {rcol}  {three([num(x['mpeak']) for x in xs])}"
+              f"  {three([num(x['upeak']) for x in xs if num(x.get('upeak')) is not None])}"
+              f"  {three([num(x['rdpeak']) for x in xs if num(x.get('rdpeak')) is not None])}"
+              f"  {over:>4} {sum(e[0] > 0 for e in ev):>4} {sum(e[1] > 0 for e in ev):>4} {sum(e[2] > 0 for e in ev):>4}")
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     a.add_argument("--since", help="only jobs and days from YYYY-MM-DD on")
     a.add_argument("--top", type=int, default=10, help="list the N jobs that wrote most (default 10)")
-    a.add_argument("--depth", type=int, default=2, help="tag parts to group by (default 2; 0: the whole tag)")
+    a.add_argument("--depth", type=int, default=None, help="tag parts to group by (default 2, 1 with --mem; 0: the whole tag)")
+    a.add_argument("--mem", action="store_true", help="the jobs' memory, reserved against used, per job type")
+    a.add_argument("--host", help="with --mem: only this host's jobs")
     a.add_argument("--tag", help="only jobs whose tag starts with these parts (ht1, ht1:r4all), guessed ~ tags too")
     a.add_argument("dirs", nargs="*", default=["/bkoscratch/wear"])
     o = a.parse_args()
+    if o.depth is None:
+        o.depth = 1 if o.mem else 2
     if o.depth < 0:
         a.error("--depth: 0 or more")
+    if o.mem:
+        mem_report(read_jobs(o.dirs), o.since, o.depth, o.tag, o.host)
+        return
     rows, names = read_smart(o.dirs)
     per_disk = jobs(read_jobs(o.dirs), o.since, o.top, o.depth, o.tag, names)
     print()

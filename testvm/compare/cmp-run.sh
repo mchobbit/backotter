@@ -160,13 +160,36 @@
 # ceiling() out of this file one at a time (sed) and run them on their own, so
 # each carries its own copy of whatever it needs, fl() included, and may lean
 # on nothing defined around it.
-# Each queue job runs in a systemd scope with MemoryHigh = DISK + MEM GiB
-# (its tmpfs pages count there too): past that it is slowed and reclaimed
-# into zram, never killed. A --reserve's scope has no MemoryHigh. zram
-# (16 GiB on the big hosts, 8 on the small ones) is the cushion under all of it.
+# Every job, a queue's and a --reserve's (since 2026-11-30; until then only
+# a queue's had MemoryHigh, and a --reserve's scope no limit at all), runs in
+# a systemd scope with MemoryAccounting=yes and mem_limits()'s figures:
+#   MemoryHigh = DISK + MEM GiB, the job's reservation (at least
+#     MEM_HIGH_MIN_GIB, default 1).  DISK counts because tmpfs pages are
+#     charged to the cgroup that wrote them: the job's RAM disk is in its
+#     memory.current, as admission charges it (D + M, above).  A
+#     --reserve-ssd's DISK is 0 (its scratch is on the SSD): MEM alone, its
+#     page cache over that reclaimed first.  Past it the job is reclaimed
+#     (page cache dropped, anon and tmpfs pages swapped: zram first, at
+#     priority 100) and slowed, never killed, so it can't take what others
+#     reserved;
+#   MemoryMax = MemoryHigh + MEM_MAX_PCT (default 20) % of it, at least
+#     MEM_MAX_MIN_GIB (default 1) more: the hard stop for a job that outruns
+#     the throttling.  No MemorySwapMax: cgroup v2 can't tell zram from the
+#     disk swap behind it, so a swap cap would also cut off zram, and with
+#     swap left nothing at memory.max is OOM-killed, only swapped out.
+#   Why these figures, and what the history and the first runs showed:
+#   testvm/compare/README.md, "Memory limits".  A job whose reservation is
+#   too low is slowed, not killed: SticTest's guix15 check (--reserve 4 6)
+#   held 13.2 GiB it couldn't drop on 2026-11-30, was over memory.high 11,409
+#   times, swapped 3.2 GiB to zram, never reached memory.max, and passed.
+#   CMP_MEM_LIMITS=off sets neither (the scope as before, but MemoryAccounting).
+# zram (16 GiB on the big hosts, 8 on the small ones) is the cushion under
+# all of it.  A WEAR_LOG=off --reserve has no scope, so no limits either.
 # Every job, a --reserve's CMD too, runs under iolog.sh, which logs what it
 # wrote to disk in /bkoscratch/wear/jobs.log, with WEAR_TAG (wear-report.py
-# sums it up).
+# sums it up), its reservation (WEAR_RES: res=), the scope's limits, its
+# memory peaks (mpeak, upeak: anon + shmem + swap, rdpeak: its tmpfs pages)
+# and memory.events (wear-report.py --mem: reserved against used, per job type).
 # On a host whose row in the host table has a job_slice (Bigfoot's
 # bko.slice; hosts.py job_prefix), every job's scope, a --reserve's too, is in
 # that slice (systemd-run --slice), and a WEAR_LOG=off --reserve's CMD runs
@@ -440,6 +463,13 @@ fits() { awk -v a="$1" -v b="$2" -v c="$3" -v e="$4" 'BEGIN { exit !(b + 0 <= a 
 # memory is for D + M (the header's "memory, charged D + M"); fits() is for
 # the ceiling's figures, each a limit of its own, and the SSD's.
 fits_room() { fits "$1" "$2" "$3" "$(awk -v d="$2" -v m="$4" 'BEGIN { print d + m }')"; }
+mem_limits() {  # DISK MEM -> "-p ... -p ...": the scope's MemoryHigh and MemoryMax (the header), MiB
+    [ "${CMP_MEM_LIMITS:-on}" != off ] || return 0
+    awk -v d="$1" -v m="$2" -v lo="${MEM_HIGH_MIN_GIB:-1}" -v pct="${MEM_MAX_PCT:-20}" -v add="${MEM_MAX_MIN_GIB:-1}" '
+        BEGIN { h = d + m; if (h < lo + 0) h = lo + 0; h = int(h * 1024 + 0.999)
+                x = h * pct / 100; if (x < add * 1024) x = add * 1024
+                printf "-p MemoryHigh=%dM -p MemoryMax=%dM\n", h, int(h + x + 0.999) }'
+}
 parse() {  # LINE -> globals g grow ondisk d m (suffixes only at the end, in order); rc 1: a ':' in g
     local s=$1
     m=5 d=8 grow=0 ondisk=""
@@ -572,9 +602,11 @@ if [ "${1:-}" = --reserve ] || [ "${1:-}" = --reserve-ssd ]; then
         [ ${#pre[@]} -gt 0 ] || { echo "no job-prefix for $H's job_slice $JOB_SLICE" >&2; exit 1; }
         exec "${pre[@]}" env -i "${envs[@]}" "$@"
     fi
+    # shellcheck disable=SC2046  # mem_limits' words are meant to split
     exec sudo -E systemd-run --quiet --scope --collect ${JOB_SLICE:+--slice="$JOB_SLICE"} -p IOAccounting=yes \
+        -p MemoryAccounting=yes $(mem_limits "$d" "$m") \
         setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
-        env PATH="$PATH" WEAR_TAG="${WEAR_TAG:-}" WEAR_SCRATCH="$ws" "$IOLOG" "reserve $*" -- "$@"
+        env PATH="$PATH" WEAR_TAG="${WEAR_TAG:-}" WEAR_RES="$d,$m${s:+,$s}" WEAR_SCRATCH="$ws" "$IOLOG" "reserve $*" -- "$@"
 fi
 
 tag=$1 slots=$2; shift 2
@@ -637,7 +669,7 @@ nodisk_wait() {  # "! N K" (cmp-pop.sh nodisk, only "!" lines left) -> rc 1: giv
 }
 
 worker() {  # SLOT
-    local slot=$1 line rc g bad grow ondisk d m lk maxd maxm ahead hotc jp scope args why hi dd wt waiting="" me=$BASHPID
+    local slot=$1 line rc g bad grow ondisk d m lk maxd maxm ahead hotc jp scope args why lim dd wt waiting="" me=$BASHPID
     local bangs=0 bangn="" gaveup=""
     while :; do
         if [ -e cmp-logs/$tag/stop ]; then
@@ -701,19 +733,20 @@ worker() {  # SLOT
             dd="COMPARE_DISKS_DIR=$DISKS_DIR"
         fi
         log "$g (reserved ${d}G RAM disk, ${m}G memory${dd:+, restored disks in $DISKS_DIR}; budget was ${maxd}G/${maxm}G)"
-        hi=$(awk -v d="$d" -v m="$m" 'BEGIN { printf "%d", (d + m) * 1024 }')
+        # (mem_limits: MemoryHigh and MemoryMax, from the job's D + M)
+        read -r -a lim <<<"$(mem_limits "$d" "$m")"
         # The job's wear tag (and WEAR_LOG, when set): sudo resets the
         # environment, so env sets them.
         wt=${WEAR_TAG:-cmp:$tag}:$g
         # CMP_CMD: a command run in compare.py's place, the same way, with
         # GUEST DISK MEM SLOT [ARGS] (rebuild-one.sh, or a stand-in for tests).
         if [ -n "${CMP_CMD:-}" ]; then
-            sudo systemd-run --quiet --scope --unit=${scope%.scope} ${JOB_SLICE:+--slice="$JOB_SLICE"} -p MemoryHigh=${hi}M -p IOAccounting=yes \
-                env WEAR_TAG="$wt" ${WEAR_LOG:+WEAR_LOG="$WEAR_LOG"} "$IOLOG" "$tag $g" -- env COMPARE_SLOT=$slot COMPARE_GROW_GIB=$grow $dd $E $CMP_CMD "$g" "$d" "$m" "$slot" "${args[@]}" \
+            sudo systemd-run --quiet --scope --unit=${scope%.scope} ${JOB_SLICE:+--slice="$JOB_SLICE"} -p IOAccounting=yes -p MemoryAccounting=yes "${lim[@]}" \
+                env WEAR_TAG="$wt" WEAR_RES="$d,$m" ${WEAR_LOG:+WEAR_LOG="$WEAR_LOG"} "$IOLOG" "$tag $g" -- env COMPARE_SLOT=$slot COMPARE_GROW_GIB=$grow $dd $E $CMP_CMD "$g" "$d" "$m" "$slot" "${args[@]}" \
                 >cmp-logs/$tag/$g.log 2>&1 &
         else
-            sudo systemd-run --quiet --scope --unit=${scope%.scope} ${JOB_SLICE:+--slice="$JOB_SLICE"} -p MemoryHigh=${hi}M -p IOAccounting=yes \
-                env WEAR_TAG="$wt" ${WEAR_LOG:+WEAR_LOG="$WEAR_LOG"} "$IOLOG" "$tag $g" -- env COMPARE_SLOT=$slot COMPARE_GROW_GIB=$grow $dd $E python3 testvm/compare/compare.py "${args[@]}" "$g" \
+            sudo systemd-run --quiet --scope --unit=${scope%.scope} ${JOB_SLICE:+--slice="$JOB_SLICE"} -p IOAccounting=yes -p MemoryAccounting=yes "${lim[@]}" \
+                env WEAR_TAG="$wt" WEAR_RES="$d,$m" ${WEAR_LOG:+WEAR_LOG="$WEAR_LOG"} "$IOLOG" "$tag $g" -- env COMPARE_SLOT=$slot COMPARE_GROW_GIB=$grow $dd $E python3 testvm/compare/compare.py "${args[@]}" "$g" \
                 restic-bko rustic-bko restic-to-rustic rustic-to-restic >cmp-logs/$tag/$g.log 2>&1 &
         fi
         jp=$!

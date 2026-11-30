@@ -367,3 +367,67 @@ directory, for a session of its own), so e.g.
 
     printf '%s\n' zfs ext4 xfs btrfs f2fs tmpfs bcachefs 'zfs --onto ext4' |
         xargs -P 8 -I{} sh -c 'python3 testvm/compare/fs_roundtrip.py {} >logs/$(echo {} | tr " " _).log 2>&1'
+
+### Memory limits, and what jobs really use
+
+Every cmp-run.sh job, a queue's and a `--reserve`'s (not a `WEAR_LOG=off`
+one, which has no scope), runs in a systemd scope with `MemoryAccounting=yes`,
+`MemoryHigh` at its reservation, D + M GiB (at least 1), and `MemoryMax`
+20 % above that, at least 1 GiB more (cmp-run.sh's header, `mem_limits`;
+`CMP_MEM_LIMITS=off` sets neither).  Until 2026-11-30 only a queue's jobs
+had a `MemoryHigh`, and a `--reserve` had no limit at all, so a job past
+its reservation took the room admission had given others.
+
+- **D counts.**  tmpfs pages are charged to the cgroup that wrote them, so a
+  job's RAM disk is in its `memory.current`, as admission charges it (D + M).
+  A `--reserve-ssd` holds no RAM disk: its `MemoryHigh` is M, and the page
+  cache of its SSD scratch over that is reclaimed first.
+- **Past `MemoryHigh` the job is slowed, not killed.**  The kernel reclaims
+  it, page cache first, then swaps its anon and tmpfs pages (zram first, at
+  priority 100), and throttles its allocations.  `MemoryMax` is the hard
+  stop for one that outruns that.  With swap left, nothing at `memory.max`
+  is OOM-killed; it is swapped out.
+- **No `MemorySwapMax`.**  cgroup v2 can't tell zram from the disk swap
+  behind it, so a cap on swap would cut off zram too, and make `MemoryMax`
+  an OOM limit.  zram's priority 100 already keeps swapped pages off the
+  disk until zram is full.  The wear logs (since 2026-11-07) record host disk
+  swap during 3 jobs on chopin (2026-11-27 23:30Z, the same writes logged
+  three times: 2.81 GB summed) and 181 on choubox, which has no zram (2.28 GB
+  summed, 2026-11-17 to 11-27).  Chopin's nvme0n1p3 had written nothing to
+  swap in 44 h of uptime on 2026-11-30.
+- **No zswap, no MGLRU `min_ttl_ms`.**  zswap would compress again what goes
+  to zram (choubox, without zram, is the one host where it would help: it
+  needs zram or zswap set up, which is the user's call).  `min_ttl_ms`
+  OOM-kills when the working set can't stay in memory that long, and the
+  hosts don't thrash: memory PSI "full" since boot on 2026-11-30 was 56 s
+  on chopin and 75 s on czerny in about 44 h, near 0 on the others, with
+  `oom_kill` 0 on all five.
+
+The history behind the figures (the wear log's mpeak counts page cache,
+which reclaim just drops, so it bounds use from above): Test2's ledger
+rows joined to jobs.log by wear tag.  HoltTest: 1,643 rows with a
+reservation; in the RAM disk the peak was at most 1.10 x D (2 of 1,387 over
+D), anon at most 3.95 GiB (p99 3.31), and ram-size.sh's M is 1.10 x the
+anon + 0.25.  SticTest: 1,087 checks, mpeak over 1.2 x (D + M) in 55, all
+of guix15, guix15-bios, guix15-luks, nixos2605, qubes43 and pikaos4.  The
+first runs under the limits (2026-11-30, guix15's check under `--reserve 4
+6`, on cage and cinqcent) showed that those are not all page cache: upeak
+13.2 and 12.8 GiB, rdpeak 6.2 and 6.3 GiB against D 4; over `memory.high`
+11,409 and 15,740 times, 3.2 and 2.9 GiB of swap held, `memory.max` never
+reached, no OOM kill, 23 PASS and no FAIL each, 182 and 230 s (its earlier
+checks: 171-211 s).  Those checks' reservations are too low; `wear-report.py
+--mem` shows which others are.
+
+iolog.sh logs each job's memory beside its writes (its header has the
+fields): `res=D,M[,S]` (its reservation), `mhigh=` and `mmax=` (the
+scope's limits), `mpeak=`, `upeak=` (the most anon + shmem + swap in one
+5-s sample: what D + M must cover), `rdpeak=` (its tmpfs pages: the RAM disk
+it used) and `mev=HIGH,MAX,OOMKILL` (memory.events).  On a host, or on the
+Mac over copies of the hosts' wear logs:
+
+    python3 testvm/compare/wear-report.py --mem [--since 2026-11-30] [--depth N] [--tag PREFIX] [--host H] [DIR ...]
+
+prints per job type (the tag's first `--depth` parts, default 1, the family)
+the jobs, the reservations, mpeak, upeak and rdpeak at p50, p95 and max,
+and how many jobs had an upeak over D + M, went over `memory.high`, hit
+`memory.max` or were OOM-killed.

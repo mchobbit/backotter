@@ -14,7 +14,8 @@
 #       bytes out, the wear figures keep them.  With no WEAR_KEEP (no iolog.sh
 #       above the job, or WEAR_LOG=off) --keep-since adds nothing.
 #
-# cmp-run.sh runs every job this way, in a systemd scope of its own with
+# cmp-run.sh runs every job this way, in a systemd scope of its own (with
+# MemoryAccounting, MemoryHigh and MemoryMax: cmp-run.sh's mem_limits) and
 # IOAccounting=yes: cgroup v2 then counts the writes of everything in the
 # scope, the guest's QEMU and the page cache's writeback for it included.
 # io.stat names whole disks, and also the zram, nbd, loop, md, dm and zd (ZFS
@@ -46,14 +47,65 @@
 #                     neither per cgroup); not with --cgroup
 #   keep=DISK=BYTES,...  the part of DISK=BYTES a failed run's kept state
 #                     wrote (--keep-since); every total still counts it
+#   res=D,M[,S]       the job's reservation, GiB (WEAR_RES, from cmp-run.sh):
+#                     D of the RAM disk, M of memory, and S of the SSD for a
+#                     --reserve-ssd (its D is 0); none: not known (a job from
+#                     before 2026-11-30, or not started by cmp-run.sh)
+#   mhigh=BYTES       the scope's memory.high and memory.max at the end, as
+#   mmax=BYTES        cmp-run.sh set them (none: no limit, "max")
+#   upeak=BYTES       the most anon + shmem + swap the cgroup held in one
+#                     sample: the memory it can't just drop (page cache it can,
+#                     and mpeak counts that too), so the figure to size a
+#                     reservation's D + M by
+#   rdpeak=BYTES      the most shmem (tmpfs pages charged to it) in one sample:
+#                     the job's RAM disk use, /mnt/bko-ram's mostly, its /tmp
+#                     and /dev/shm too (resident only: what went to swap is in
+#                     upeak and swpeak, not here)
+#   mev=HIGH,MAX,OOMKILL  memory.events' high, max and oom_kill counts at the
+#                     end: how often it was over memory.high (throttled and
+#                     reclaimed), hit memory.max, and was OOM-killed
+#   The sampler behind upeak and rdpeak reads memory.stat and
+#   memory.swap.current every WEAR_SAMPLE_S (default 5) seconds, a final
+#   sample at the end too, so a spike shorter than that can be missed;
+#   upeak and rdpeak need a sample (a job of under WEAR_SAMPLE_S has the
+#   final one only).  WEAR_SAMPLE_S=0: no sampler, no upeak or rdpeak.
 # The job gets WEAR_KEEP (the file --keep-since appends DISK=BYTES lines to,
 # read and removed by the line) and WEAR_IOLOG (this script).
 # A qemu-nbd scope's line has SCOPE its own and WHAT "nbd for JOB_SCOPE";
 # wear-report.py adds it to its job's.  WEAR_LOG=off logs nothing.
 set -u
-tag=${WEAR_TAG:-}; tag=${tag//[!A-Za-z0-9._:+@-]/_}; tag=${tag:0:160}; s0="" keepf="" keepd=""
+tag=${WEAR_TAG:-}; tag=${tag//[!A-Za-z0-9._:+@-]/_}; tag=${tag:0:160}; s0="" keepf="" keepd="" samp="" peakf=""
 # This job's alone: CMD and what it starts (a --reserve of its own) don't inherit it.
 scratch=${WEAR_SCRATCH:-}; unset WEAR_SCRATCH
+res=${WEAR_RES:-}; unset WEAR_RES
+[[ $res =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){1,2}$ ]] || res=""
+
+sample() {  # CGROUP_DIR: SU, anon + shmem + swap, and SSH, shmem, bytes now (no fork)
+    local k v an=0 sh=0 sw=0
+    while read -r k v; do
+        case $k in anon) an=$v ;; shmem) sh=$v ;; esac
+    done 2>/dev/null <"$1/memory.stat"
+    read -r sw 2>/dev/null <"$1/memory.swap.current"
+    [[ $an =~ ^[0-9]+$ ]] || an=0; [[ $sh =~ ^[0-9]+$ ]] || sh=0; [[ $sw =~ ^[0-9]+$ ]] || sw=0
+    SU=$((an + sh + sw)) SSH=$sh
+}
+sampler() {  # CGROUP_DIR FILE SECS: the running maxima "UPEAK RDPEAK" in FILE, until TERM
+    # (or until this script is gone), with a last sample on TERM.  It sleeps in the
+    # background and waits, so that a TERM is taken at once.
+    local cg=$1 f=$2 secs=$3 up=0 rp=0 sl="" top=$$
+    peak() {
+        sample "$cg"
+        ((SU > up || SSH > rp)) || return 0
+        ((SU > up)) && up=$SU; ((SSH > rp)) && rp=$SSH
+        printf '%s %s\n' "$up" "$rp" >"$f"
+    }
+    trap '[ -z "$sl" ] || kill "$sl" 2>/dev/null; peak; exit 0' TERM
+    while kill -0 "$top" 2>/dev/null; do
+        peak
+        sleep "$secs" & sl=$!
+        wait "$sl"; sl=""
+    done
+}
 
 wbytes() {  # CGROUP_DIR -> DISK=BYTES,...: what the cgroup has written, every device io.stat names
     local mm rest w dev out=""
@@ -75,7 +127,13 @@ swapw() {  # -> "DISK ZRAM": bytes the host has written to its swap devices (/pr
 
 line() {  # CGROUP_DIR RC SECONDS WHAT
     local cg=$1 rc=$2 secs=$3 what=$4 log=${WEAR_LOG:-/bkoscratch/wear/jobs.log} out="" ser="" x="" \
-        mm rest w name dev
+        mm rest w name dev pu="" pr=""
+    # The sampler's maxima, once it has taken its last sample (first, whatever
+    # is logged: it is never left running).
+    if [ -n "$samp" ]; then
+        kill -TERM "$samp" 2>/dev/null; wait "$samp" 2>/dev/null; samp=""
+        read -r pu pr 2>/dev/null <"$peakf"
+    fi
     [ "$log" = off ] && return 0
     [ -r "$cg/io.stat" ] || return 0
     sync
@@ -99,6 +157,13 @@ line() {  # CGROUP_DIR RC SECONDS WHAT
     fi
     w=$(cat "$cg/memory.swap.peak" 2>/dev/null); [[ $w =~ ^[0-9]+$ ]] && x+=$'\t'"swpeak=$w"
     w=$(cat "$cg/memory.peak" 2>/dev/null); [[ $w =~ ^[0-9]+$ ]] && x+=$'\t'"mpeak=$w"
+    [[ $pu =~ ^[0-9]+$ && $pr =~ ^[0-9]+$ ]] && x+=$'\t'"upeak=$pu"$'\t'"rdpeak=$pr"
+    [ -n "$res" ] && x+=$'\t'"res=$res"
+    w=$(cat "$cg/memory.high" 2>/dev/null); [[ $w =~ ^[0-9]+$ ]] && x+=$'\t'"mhigh=$w"
+    w=$(cat "$cg/memory.max" 2>/dev/null); [[ $w =~ ^[0-9]+$ ]] && x+=$'\t'"mmax=$w"
+    w=$(awk '$1 == "high" { h = $2 } $1 == "max" { m = $2 } $1 == "oom_kill" { k = $2 }
+             END { if (h != "") printf "%d,%d,%d", h, m, k }' "$cg/memory.events" 2>/dev/null)
+    [ -n "$w" ] && x+=$'\t'"mev=$w"
     # The host's swap writes since the start (s0; a --cgroup line has none).
     if [ -n "$s0" ] && [[ "$s0 $(swapw)" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
         w=$((10#${BASH_REMATCH[3]} - 10#${BASH_REMATCH[1]})); [ "$w" -ge 0 ] && x+=$'\t'"host_dswap=$w"
@@ -155,6 +220,15 @@ else
     keepf=""; unset WEAR_KEEP
 fi
 WEAR_IOLOG=$(readlink -f "$0" 2>/dev/null || echo "$0"); export WEAR_IOLOG
+# The memory sampler (upeak, rdpeak): in the job's cgroup, as this script is,
+# its maxima in keepd.  Not without keepd (WEAR_LOG=off logs nothing anyway).
+ss=${WEAR_SAMPLE_S:-5}; [[ $ss =~ ^[0-9]+$ ]] || ss=5
+if [ -n "$keepf" ] && [ "$ss" -gt 0 ] && [ -r "$cg/memory.stat" ] && peakf=$keepd/peak && : >"$peakf"; then
+    sampler "$cg" "$peakf" "$ss" </dev/null >/dev/null 2>&1 &
+    samp=$!
+else
+    peakf=""
+fi
 # In the background, so that a TERM (a reservation ended with kill) still
 # gets its line: passed on to CMD, then logged with CMD's own status (143
 # when the TERM ended it) once CMD has ended, and not before: else the end

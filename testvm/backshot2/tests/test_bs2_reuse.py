@@ -114,7 +114,7 @@ class TestRescuerKey(unittest.TestCase):
     F = {"image": "/r/rescuer-uefi.qcow2", "image_stamp": "1:2:3", "image_sha": "abc", "rfw": ["--uefi", "--no-secure-boot",
          "--uefi-vars", "/mnt/bko-ram/x/vars.fd"], "memory": "3072", "qemu": "QEMU 10.0.13", "qemu_stamp": "4:5:6",
          "kernel": "6.12", "cpu": "cpu microcode 0x1", "extra": "-virtfs local,path=SHARE", "ovmf": {"/o/CODE": "7:8:9"},
-         "drivers": {"vm-run": "d1"}}
+         "debs": {"/b/jfsutils_1.1.15-6_amd64.deb": "e1"}, "drivers": {"vm-run": "d1"}}
 
     def test_the_cases_nvram_file_isnt_part_of_it(self):
         self.assertEqual(RU.normalize_rfw(["--uefi", "--uefi-vars", "/a", "--no-secure-boot"]),
@@ -130,8 +130,14 @@ class TestRescuerKey(unittest.TestCase):
         k = RU.key_hash(RU.rescuer_key(self.F))
         for field, v in (("image_stamp", "1:2:4"), ("image_sha", "abd"), ("memory", "4096"), ("qemu", "QEMU 10.1"),
                          ("qemu_stamp", "x"), ("kernel", "6.13"), ("cpu", "cpu microcode 0x2"), ("extra", "-device x"),
-                         ("ovmf", {"/o/CODE": "x"}), ("drivers", {"vm-run": "d2"}), ("rfw", ["--uefi"])):
+                         ("ovmf", {"/o/CODE": "x"}), ("drivers", {"vm-run": "d2"}), ("rfw", ["--uefi"]),
+                         # The tools installed in it at the save: another deb, or none.
+                         ("debs", {"/b/jfsutils_1.1.15-6_amd64.deb": "e2"}), ("debs", {})):
             self.assertNotEqual(RU.key_hash(RU.rescuer_key(dict(self.F, **{field: v}))), k, field)
+        self.assertIn("deb /b/jfsutils_1.1.15-6_amd64.deb e1\n", RU.rescuer_key(self.F))
+        self.assertTrue(RU.rescuer_key(self.F).startswith("bs2-rescuer-state 2\n"))
+        # A newer deb is a newer state of the same kind (it supersedes the older).
+        self.assertEqual(RU.rescuer_kind(dict(self.F, debs={})), RU.rescuer_kind(self.F))
         # Tier 1's Secure Boot rescuer and tier 2's are different kinds; a newer QEMU isn't.
         self.assertNotEqual(RU.rescuer_kind(dict(self.F, rfw=["--uefi"])), RU.rescuer_kind(self.F))
         self.assertEqual(RU.rescuer_kind(dict(self.F, qemu="QEMU 11")), RU.rescuer_kind(self.F))
@@ -157,6 +163,17 @@ class TestRescuerKey(unittest.TestCase):
             self.assertRegex(h1, r"^[0-9a-f]{16}$")
             self.assertIn("image " + os.path.realpath(img), key("--rfw=")[1])
             self.assertIn("sha256-file feed", key("--rfw=")[1])
+            # --debs: each by its SHA-256; its bytes changed, another key; none given, no deb line.
+            deb = f"{t}/jfsutils_1.1.15-6_amd64.deb"
+            with open(deb, "w") as f:
+                f.write("deb 1")
+            (h4, _), text = key("--rfw=", f"--debs={deb} ")
+            self.assertIn(f"deb {deb} {RU.sha256_file(deb)}\n", text)
+            with open(deb, "w") as f:
+                f.write("deb 2")
+            self.assertNotEqual(key("--rfw=", f"--debs={deb}")[0][0], h4)
+            self.assertNotIn("\ndeb ", key("--rfw=")[1])
+            self.assertIn(f"deb {t}/gone.deb missing\n", key("--rfw=", f"--debs={t}/gone.deb")[1])
 
 
 class PrepFixture(unittest.TestCase):
@@ -317,6 +334,110 @@ class TestHt1Bs2(unittest.TestCase):
         self.assertEqual(lines[:4], ["/w/vars.fd", "--uefi --no-secure-boot --uefi-vars /w/vars.fd ",
                                      "/w/rescuer-vars.fd", "--uefi --uefi-vars /w/rescuer-vars.fd "])
         self.assertEqual(lines[4].strip(), "0")   # a BIOS rescuer: no option at all, not an empty one
+
+    def test_the_debs_installed_in_the_state(self):
+        # BS2_RS_TOOLS' debs in $BIN, in its order; any other deb stays out.
+        with tempfile.TemporaryDirectory() as t:
+            for n in ("jfsutils_1.1.15-6_amd64.deb", "f2fs-tools_1.16.0-1.1+b1_amd64.deb", "bcachefs-deps-libaio1t64_0.3_amd64.deb"):
+                open(f"{t}/{n}", "w").close()
+            r = bash(f'BIN={t}; bs2_rs_debs')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.split(), [f"{t}/f2fs-tools_1.16.0-1.1+b1_amd64.deb", f"{t}/jfsutils_1.1.15-6_amd64.deb"])
+            self.assertEqual(bash(f'BIN={t}/none; bs2_rs_debs').stdout, "")
+
+    APT_STUB = """#!/bin/sh
+echo "$NEEDRESTART_SUSPEND $DEBIAN_FRONTEND $*" >>"$LOG"
+[ -z "$FAIL" ] || exit 1
+for a; do
+    case $a in */jfsutils_*.deb) printf '#!/bin/sh\\n' >"$BINS/mkfs.jfs"; chmod +x "$BINS/mkfs.jfs";; esac
+done
+"""
+
+    def test_the_install_in_the_rescuer(self):
+        # BS2_RS_INSTALL as the rescuer runs it, with apt-get a stub that "installs" a
+        # package's command: a tool it has stays as it is; one it lacks, from its deb, by
+        # the apt-get call ht1.sh's setup makes; one with no deb is left to each case; a
+        # failed install fails the save; the debs go.
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(f"{t}/bin")
+            os.makedirs(f"{t}/d")
+            open(f"{t}/d/jfsutils_1.1.15-6_amd64.deb", "w").close()
+            for n, text in (("mkfs.f2fs", "#!/bin/sh\n"), ("apt-get", self.APT_STUB)):
+                with open(f"{t}/bin/{n}", "w") as f:
+                    f.write(text)
+                os.chmod(f"{t}/bin/{n}", 0o755)
+            run = (f'export LOG={t}/apt.log BINS={t}/bin FAIL=$FAIL; PATH={t}/bin:/usr/bin:/bin; '
+                   f'TOOLS="mkfs.f2fs:f2fs-tools mkfs.jfs:jfsutils mkfs.nothing:nothing" D={t}/d; eval "$BS2_RS_INSTALL"')
+            r = bash(run, FAIL="")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ["tools: mkfs.f2fs: the rescuer has it",
+                                                     "tools: mkfs.jfs: installed: jfsutils_1.1.15-6_amd64.deb",
+                                                     "tools: mkfs.nothing: no nothing deb here (each case installs it, as ever)"])
+            with open(f"{t}/apt.log") as f:
+                self.assertEqual(f.read(), f"1 noninteractive install -y -q -o DPkg::Lock::Timeout=600 {t}/d/jfsutils_1.1.15-6_amd64.deb\n")
+            self.assertFalse(os.path.exists(f"{t}/d"))
+            # The install fails: so does the save (exit 1), saying which.
+            os.remove(f"{t}/bin/mkfs.jfs")
+            os.makedirs(f"{t}/d")
+            open(f"{t}/d/jfsutils_1.1.15-6_amd64.deb", "w").close()
+            r = bash(run, FAIL="1")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertEqual(r.stdout.splitlines()[-1], "tools: mkfs.jfs: installing jfsutils failed")
+
+    QEMU_IMG_STUB = """#!/bin/sh
+echo "$*" >>"$LOG"
+case $1 in
+    info) printf '{"backing-filename": "%s"}\\n' "$(cat "$BACK")";;
+    rebase) [ -z "$FAIL" ];;
+esac
+"""
+
+    def test_a_kept_rescuer_disk_is_rebased_off_the_state(self):
+        # bs2_rescuer_keep, with qemu-img a stub: a disk on a saved state is rebased onto
+        # RESCUER_IMG (safe mode: the state's clusters copied in); a disk on anything else,
+        # no disk, or one a QEMU of the run has open, is left alone.
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(f"{t}/bin")
+            os.makedirs(f"{t}/R/logs")
+            with open(f"{t}/bin/qemu-img", "w") as f:
+                f.write(self.QEMU_IMG_STUB)
+            os.chmod(f"{t}/bin/qemu-img", 0o755)
+
+            def keep(back, qemus="", fail="", disk=True):
+                with open(f"{t}/back", "w") as f:
+                    f.write(back)
+                if disk:
+                    open(f"{t}/R/rescuer.qcow2", "a").close()
+                for x in (f"{t}/log", f"{t}/R/logs/rescuer-keep.log"):
+                    if os.path.exists(x):
+                        os.remove(x)
+                r = bash(f'export LOG={t}/log BACK={t}/back FAIL="{fail}"; PATH={t}/bin:$PATH; R={t}/R; BS2_RS_ROOT=/s/rescuer-state; '
+                         f'RESCUER_IMG=/h/rescuer-uefi.qcow2; ht_qemus() {{ echo "{qemus}"; }}; bs2_rescuer_keep; echo "rc=$?"')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), "rc=0")
+                out = []
+                for x in (f"{t}/log", f"{t}/R/logs/rescuer-keep.log"):
+                    if os.path.exists(x):
+                        with open(x) as f:
+                            out.append(f.read())
+                    else:
+                        out.append("")
+                return tuple(out)
+            state = "/s/rescuer-state/0123456789abcdef/rescuer.qcow2"
+            log, klog = keep(state)
+            self.assertIn(f"rebase -f qcow2 -F qcow2 -b /h/rescuer-uefi.qcow2 {t}/R/rescuer.qcow2\n", log)
+            self.assertNotIn(" -u ", log)
+            self.assertIn(f"rebased from {state} onto /h/rescuer-uefi.qcow2", klog)
+            self.assertIn("the rebase onto /h/rescuer-uefi.qcow2 failed", keep(state, fail="1")[1])
+            # A cold boot's disk, on the image itself: nothing to do.
+            log, klog = keep("/h/rescuer-uefi.qcow2")
+            self.assertNotIn("rebase", log)
+            self.assertEqual(klog, "")
+            log, klog = keep(state, qemus="4242")
+            self.assertEqual(log, "")
+            self.assertIn("a QEMU of this run has it open", klog)
+            os.remove(f"{t}/R/rescuer.qcow2")
+            self.assertEqual(keep(state, disk=False), ("", ""))
 
     def test_the_snapshot_load_restores(self):
         with tempfile.TemporaryDirectory() as t:

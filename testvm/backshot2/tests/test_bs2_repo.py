@@ -366,7 +366,9 @@ class Ht1Glue(unittest.TestCase):
 
     def test_release_and_rebind(self):
         rel = re.search(r"^ht_release\(\) \{(.*)\}$", self.ht1, re.M).group(1)
-        self.assertTrue(rel.strip().startswith("[[ $VARIANT != bs2 ]] || bs2_repo_release;"), rel)
+        # (bs2: the bind released, and a rescuer disk kept with the run rebased off its
+        # saved state: ht1-bs2.sh bs2_rescuer_keep.)
+        self.assertTrue(rel.strip().startswith("[[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; };"), rel)
         reb = self.ht1[self.ht1.index("phase_rebuild() {"):]
         reb = reb[:reb.index("\n}\n")]
         self.assertIn("bs2_repo_again || return; bs2_share_readable", reb)

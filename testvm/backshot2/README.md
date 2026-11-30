@@ -181,12 +181,15 @@ and a case that can't take it does its own, with a `note:` line saying why:
   full room copies as before, with its note.
 - **The rescuer's state**: the first case on a host that finds none for its
   key (`bs2-host rescuer-key`: rescuer image and its .sha256, firmware
-  options, memory, QEMU, OVMF, host kernel and CPU microcode, vm-run,
-  ht1-bs2.sh, bs2-qmp.py) boots the rescuer with no disk of a case's and a
+  options, memory, QEMU, OVMF, host kernel and CPU microcode, the debs it
+  installs, vm-run, ht1-bs2.sh, bs2-qmp.py) boots the rescuer with no disk of a case's and a
   vmgenid device (and on q35 six PCIe root ports, in tier 2's slots 3-8,
   a blank stand-in behind each at the boot, so that the firmware makes the
   options a cold boot makes for the targets there, unplugged once it is
-  up), waits for its boot to settle, stops its timers (a resume jumps its clock: they would fire
+  up), installs the tools ht1.sh's setup would install from the share when
+  the rescuer lacks them (`BS2_RS_TOOLS`: f2fs-tools and jfsutils, from
+  `/bkoscratch/holttest1d/bin/`'s debs, by the same apt-get call), waits
+  for its boot to settle, stops its timers (a resume jumps its clock: they would fire
   mid-load), and saves RAM and devices with QMP `migrate` to
   `/bkoscratch/backshot2/rescuer-state/HASH/` (its disk as an overlay, its
   NVRAM beside it); a newer state of the same rescuer and firmware replaces
@@ -197,6 +200,19 @@ and a case that can't take it does its own, with a `note:` line saying why:
   kernel named them vdb.. with the sizes a cold boot would show.  The share
   isn't mounted when saved (9p blocks migration while mounted) and is
   mounted by the setup as ever.  The leftovers set always boots cold.
+  A case's rescuer disk is a thin overlay in RAM on the state's disk
+  (read-only once saved), itself an overlay on the rescuer image on
+  /bkoscratch; neither is ever a copy.  What a case's overlay held was its
+  own writes, mostly the setup's install of jfsutils, which both rescuers
+  lack: apt's two caches, man-db's index and, on the Ubuntu 26 UEFI
+  rescuer, a new initramfs.  With the install in the state (2026-11-30,
+  RAM cut B), a case's overlay peaked at 22-82 MiB instead of 243-296 MiB
+  (BIOS rescuer, 5 cases) and 543-798 MiB (UEFI rescuer, 7 cases), and its
+  rebuild took up to 28 s less; the state's own disk on /bkoscratch grew
+  to 0.20-0.25 GiB (BIOS) and 0.70-0.75 GiB (UEFI), once per host and key.  A rescuer disk
+  kept with a failed run (a rebuild stopped in a stage) is rebased onto
+  the image as the run ends (`bs2_rescuer_keep`: the state's clusters
+  copied in), so it still opens once a newer state has replaced its own.
 - **Quitting**: after load's close, if no target or the decoy has a holder,
   mount, swap or imported pool, the guest syncs and QEMU gets TERM, its own
   clean exit, which drains and flushes its disks (qcow2's metadata too)

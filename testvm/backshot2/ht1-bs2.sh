@@ -42,7 +42,9 @@
 #                      rescuer, firmware, QEMU and host (ROOT/rescuer-state/),
 #                      the case's targets and decoy hot-plugged after, as
 #                      vdb.. as a cold boot names them; its clock set and RNG
-#                      reseeded.  Not for the leftovers set (the rescuer must
+#                      reseeded; the tools ht1.sh's setup would install
+#                      (f2fs-tools, jfsutils) installed in it once, at the
+#                      save.  Not for the leftovers set (the rescuer must
 #                      meet its disk at boot)
 #   BS2_FAST_DOWN      once load closed and nothing holds the targets, the
 #                      guest syncs and QEMU is told to quit (it flushes and
@@ -598,6 +600,9 @@ bs2_restored_probe() {
 # the host's, and the RNG fed the host's bytes and reseeded (vmgenid also
 # tells the kernel it is a copy).  Anything short of that: the resumed QEMU
 # goes, the targets and decoy are made anew, and the rescuer boots cold.
+# Each case's disk is a thin overlay (in R) on the state's disk, itself an
+# overlay on RESCUER_IMG: the chain is image (SSD, shared) <- state's disk
+# (SSD, one per key, read-only once ready) <- the case's (RAM).
 BS2_RS_ROOT=${BS2_ROOT:-/bkoscratch/backshot2}/rescuer-state
 BS2_RS_PORTS=6     # q35: PCIe root ports for hot-plugged disks (targets and the decoy)
 BS2_RS_MEM=3072    # (phase_rebuild's --memory)
@@ -614,6 +619,41 @@ echo "quiet: timers stopped: $(echo $t)"'
 # (Run as "T=SECONDS; $BS2_RS_FRESH" with 64 of the host's random bytes on stdin.
 # RNDRESEEDCRNG is _IO('R', 0x07).)
 BS2_RS_FRESH='cat >/dev/urandom && perl -e '"'"'open(my $f, ">", "/dev/urandom") or die "urandom: $!\n"; ioctl($f, 0x5207, 0) or die "RNDRESEEDCRNG: $!\n"'"'"' && date -u -s "@$T" >/dev/null && echo "clock $(date -u +%FT%TZ), RNG reseeded"'
+
+# The tools ht1.sh's rescuer setup installs from the share when the rescuer
+# lacks them (COMMAND:PACKAGE, its deb $BIN/PACKAGE_*.deb), installed into the
+# saved state instead: each case's setup then finds them, and its disk in RAM
+# never holds the install.  (The Ubuntu 26 UEFI rescuer lacks jfsutils: its
+# install rewrote apt's two caches, man-db's index and the initramfs, ~0.6 GB
+# of each case's overlay and 17 s, cutb-explore3-20261130 on cinqcent.)  The
+# same debs a cold boot's setup installs; their SHA-256s are in the key.
+BS2_RS_TOOLS=(mkfs.f2fs:f2fs-tools mkfs.jfs:jfsutils)
+bs2_rs_debs() {  # the debs of BS2_RS_TOOLS in $BIN, a line each
+    local t d
+    for t in "${BS2_RS_TOOLS[@]}"; do
+        for d in "$BIN/${t#*:}"_*.deb; do [[ ! -f $d ]] || echo "$d"; done
+    done
+}
+# In the rescuer being saved: each tool it lacks, from its deb (copied in by
+# scp, as ht1.sh's setup installs it from the share, with needrestart held off).
+BS2_RS_INSTALL='export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
+for t in $TOOLS; do
+    c=${t%%:*} p=${t#*:}
+    if command -v "$c" >/dev/null; then echo "tools: $c: the rescuer has it"; continue; fi
+    set -- "$D/${p}"_*.deb
+    [ -f "$1" ] || { echo "tools: $c: no $p deb here (each case installs it, as ever)"; continue; }
+    apt-get install -y -q -o DPkg::Lock::Timeout=600 "$@" >/dev/null && command -v "$c" >/dev/null ||
+        { echo "tools: $c: installing $p failed"; exit 1; }
+    echo "tools: $c: installed:$(for f; do printf " %s" "${f##*/}"; done)"
+done
+rm -rf "$D"; sync'
+bs2_rs_tools() {
+    local d=/var/tmp/bs2-tools debs=()
+    mapfile -t debs < <(bs2_rs_debs)
+    TMO=60 sshk "$rkey" "rm -rf $d && mkdir -p $d" || { echo "tools: no $d in the rescuer"; return 1; }
+    ((${#debs[@]} == 0)) || scpk "$rkey" "${debs[@]}" "root@127.0.0.1:$d/" || { echo "tools: copying ${debs[*]##*/} in failed"; return 1; }
+    TMO=600 sshk "$rkey" "TOOLS='${BS2_RS_TOOLS[*]}' D=$d; $BS2_RS_INSTALL"
+}
 
 bs2_rs_uefi() { [[ " ${rfw[*]} " == *" --uefi "* ]]; }
 # An image's virtual size in 512-byte sectors (-U: never a lock, and so never
@@ -707,6 +747,8 @@ bs2_rs_build() {  # DIR KEYTEXT KIND
     elif ((${#sdev[@]})) && ! { python3 "$BS2_QMP_PY" "$BS2_QMP" unplug 120 "${sdev[@]}" >>"$R/logs/rescuer-state-save.log" 2>&1 &&
         TMO=60 sshk "$rkey" 'v() { ls /sys/block | grep "^vd" | tr "\n" " "; }; i=0; while [ "$(v)" != "vda " ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; echo "the rescuer sees: $(v)"; [ "$(v)" = "vda " ]' >>"$R/logs/rescuer-state-save.log" 2>&1; }; then
         BS2_RS_WHY="unplugging the stand-ins (logs/rescuer-state-save.log): $(tail -n 1 "$R/logs/rescuer-state-save.log")"
+    elif ! bs2_rs_tools >>"$R/logs/rescuer-state-save.log" 2>&1; then
+        BS2_RS_WHY="installing its tools (logs/rescuer-state-save.log): $(tail -n 1 "$R/logs/rescuer-state-save.log")"
     elif ! TMO=300 sshk "$rkey" "$BS2_RS_QUIET" >>"$R/logs/rescuer-state-save.log" 2>&1; then
         BS2_RS_WHY="quietening it (logs/rescuer-state-save.log)"
     elif ! python3 "$BS2_QMP_PY" "$BS2_QMP" save "$part/state" 300 >>"$R/logs/rescuer-state-save.log" 2>&1; then
@@ -721,7 +763,9 @@ bs2_rs_build() {  # DIR KEYTEXT KIND
     if [[ -n $BS2_RS_WHY ]]; then rm -rf "$part"; exec {lk}>&-; return 1; fi
     printf '%s\n' "$key" >"$part/key.txt"; echo "$kind" >"$part/kind"
     cp "$R/logs/rescuer-state-serial.log" "$part/boot-serial.log"
-    chmod -R a+rX "$part"; : >"$part/ready"
+    # (Never written again: each case's disk is an overlay on it, and QEMU opens
+    # a backing file read-only.)
+    chmod -R a+rX "$part"; chmod a-w "$part/rescuer.qcow2" "$part/state"; : >"$part/ready"
     if ! mv -T "$part" "$sd"; then rm -rf "$part"; exec {lk}>&-; BS2_RS_WHY="can't rename $part"; return 1; fi
     # An older state of the same rescuer and firmware is superseded (a case
     # resuming it now has its files open still).
@@ -767,7 +811,8 @@ bs2_rescuer_resume() {
         secs[i]=$(bs2_rs_sectors "${devs[i]}") || { say "note: rescuer: a cold boot (no size for ${devs[i]##*/})"; return 1; }
     done
     out=$(python3 "$BS2_HOST" rescuer-key --image "$RESCUER_IMG" --memory "$BS2_RS_MEM" --rfw="${rfw[*]}" \
-        --extra="$(bs2_rs_extra SHARE QMP | tr '\n' ' ')" 2>&1) || { say "note: rescuer: a cold boot (rescuer-key: $(tail -n 1 <<<"$out"))"; return 1; }
+        --extra="$(bs2_rs_extra SHARE QMP | tr '\n' ' ')" --debs="$(bs2_rs_debs | tr '\n' ' ')" 2>&1) ||
+        { say "note: rescuer: a cold boot (rescuer-key: $(tail -n 1 <<<"$out"))"; return 1; }
     read -r hash kind <<<"$(head -n 1 <<<"$out")"; key=$(tail -n +2 <<<"$out")
     [[ $hash =~ ^[0-9a-f]{16}$ ]] || { say "note: rescuer: a cold boot (rescuer-key: $(head -n 1 <<<"$out"))"; return 1; }
     sd=$BS2_RS_ROOT/$hash BS2_RS_WHY=""
@@ -803,6 +848,28 @@ bs2_rescuer_resume() {
     [[ $got == "$want" ]] || { bs2_rs_fallback "the rescuer sees ${got:-nothing}, a cold boot would $want"; return 1; }
     echo "rescuer-state $sd $hash" >>"$R/logs/manifest.txt"
     say "note: rescuer: resumed from its saved state ${sd##*/} (saved $(date -u -r "$sd/ready" +%FT%TZ)); $(grep '^clock ' "$L" | tail -n 1); ${want#vda } hot-plugged"
+}
+
+# At the run's end (ht1.sh's ht_release), a rescuer disk still in R (a
+# rebuild that stopped in a stage keeps everything) that backs onto a saved
+# state: rebased onto RESCUER_IMG, the state's own backing, the state's
+# clusters copied in, so that K's copy still opens once a newer state of
+# the same kind has superseded (deleted) that one.  (cage's
+# corpus-20261114-1654-t1/fail-003-removable-force-extra backed onto a state
+# deleted since: qemu-img couldn't open it.)  Not while a QEMU has it open;
+# any failure leaves it as it was, logged in logs/rescuer-keep.log.
+bs2_rescuer_keep() {
+    local f=$R/rescuer.qcow2 b
+    [[ -f $f && -z ${BS2_PREPARE:-} ]] || return 0
+    [[ -z $(ht_qemus "$R") ]] || { echo "rescuer.qcow2 left as it is: a QEMU of this run has it open" >>"$R/logs/rescuer-keep.log"; return 0; }
+    b=$(qemu-img info -U --output=json "$f" 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("backing-filename", ""))' 2>/dev/null)
+    [[ $b == "$BS2_RS_ROOT/"* ]] || return 0
+    if qemu-img rebase -f qcow2 -F qcow2 -b "$RESCUER_IMG" "$f" >>"$R/logs/rescuer-keep.log" 2>&1; then
+        echo "rescuer.qcow2 rebased from $b onto $RESCUER_IMG (the state's clusters copied in): $(du -k "$f" | cut -f1) KiB" >>"$R/logs/rescuer-keep.log"
+    else
+        echo "rescuer.qcow2 left on $b: the rebase onto $RESCUER_IMG failed" >>"$R/logs/rescuer-keep.log"
+    fi
+    return 0
 }
 
 # At rebuild's end: once nothing holds a target or the decoy (no holder, mount,

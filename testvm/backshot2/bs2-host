@@ -12,7 +12,7 @@ never the shared ~/backotter-work/testvm.
                                          tools here, as JSON (bs2's space preflight)
   bs2-host prepared SOURCE --holt FILE --tier T [--rustic-sha SHA]
                                          (ht1-bs2.sh) what a case may take from the preparation, as shell
-  bs2-host rescuer-key --image IMG --memory M --rfw=... --extra=...
+  bs2-host rescuer-key --image IMG --memory M --rfw=... --extra=... [--debs=...]
                                          (ht1-bs2.sh) the key of the rescuer's saved state
   bs2-host tier0 SOURCE N [--from SEED] [--run RUN] [--keep-passes K]
                                          N new cases from SOURCE, through tier 0
@@ -798,7 +798,7 @@ def cmd_prepared(a):
 def cmd_rescuer_key(a):
     """The saved rescuer's key: a line "HASH KIND", then the key text (bs2lib/reuse.py)."""
     from bs2lib import reuse as RU
-    f = RU.rescuer_fields_now(TESTVM, a.image, a.rfw.split(), a.memory, a.extra.strip())
+    f = RU.rescuer_fields_now(TESTVM, a.image, a.rfw.split(), a.memory, a.extra.strip(), a.debs.split())
     text = RU.rescuer_key(f)
     sys.stdout.write(f"{RU.key_hash(text)} {RU.rescuer_kind(f)}\n{text}")
 
@@ -1770,6 +1770,7 @@ def main():
     x.add_argument("--memory", default="3072")
     x.add_argument("--rfw", default="", help="the rescuer's vm-run firmware options, one word (--rfw='--uefi ...')")
     x.add_argument("--extra", default="", help="its other QEMU args, with SHARE and QMP for their paths")
+    x.add_argument("--debs", default="", help="the debs installed in it at the save, one word (ht1-bs2.sh bs2_rs_debs)")
     x = s.add_parser("tier0")
     x.add_argument("source")
     x.add_argument("n", type=int)

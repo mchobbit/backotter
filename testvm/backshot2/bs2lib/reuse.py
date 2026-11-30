@@ -16,9 +16,10 @@ backshot2.md, "Tiers"): the rules for when a case may take it.
   carries changes what is backed up), when the case's source is the
   prepared one and the rustic-bko is the one that made it (backup_stale()).
 - The rescuer's saved state: rescuer_key() names one per rescuer image,
-  firmware mode, memory, QEMU, OVMF, host kernel and CPU, and the scripts
-  that make and resume it (vm-run, ht1-bs2.sh, bs2-qmp.py); any change is
-  another key, so a stale state is never found, only rebuilt.
+  firmware mode, memory, QEMU, OVMF, host kernel and CPU, the debs of the
+  tools installed in it at the save, and the scripts that make and resume
+  it (vm-run, ht1-bs2.sh, bs2-qmp.py); any change is another key, so a
+  stale state is never found, only rebuilt.
 
 Pure functions here, plus the collectors that read the files (fields_now()
 and rescuer_fields_now()); bs2-host's "prepared" and "rescuer-key" print
@@ -38,7 +39,9 @@ PREP_VERSION = 2
 # What made a preparation's records, by path under testvm/.
 DRIVERS = ("holttest1d/ht1.sh", "holttest1d/ht1-lib.sh", "backshot2/ht1-bs2.sh", "vm-run", "vm-mount", "compare/fsmeta.py")
 # The rescuer's saved state: its own format, and what makes and resumes it.
-RESCUER_VERSION = 1
+# 2: the tools ht1.sh's setup would install (ht1-bs2.sh BS2_RS_TOOLS) installed
+# in it at the save, their debs in the key (2026-11-30, BackShot2 RAM cut B).
+RESCUER_VERSION = 2
 RESCUER_DRIVERS = ("vm-run", "backshot2/ht1-bs2.sh", "backshot2/bs2-qmp.py")
 # Files a preparation must hold (besides its src-I.qcow2 per disk).
 PREP_FILES = ("dumps/src.json", "logs/source-bootstate.txt", "logs/source-health.txt", "logs/source-lvmid.txt")
@@ -196,6 +199,7 @@ def rescuer_key(f):
              f"host {f['kernel']} {f['cpu']}",
              f"extra {f['extra']}"]
     lines += [f"ovmf {p} {s}" for p, s in sorted((f.get("ovmf") or {}).items())]
+    lines += [f"deb {p} {s}" for p, s in sorted((f.get("debs") or {}).items())]
     lines += [f"driver {p} {s}" for p, s in sorted((f.get("drivers") or {}).items())]
     return "\n".join(lines) + "\n"
 
@@ -228,7 +232,10 @@ def _cpu():
     return f"{model or platform.processor() or '?'} microcode {micro or '?'}"
 
 
-def rescuer_fields_now(testvm, image, rfw, memory, extra):
+def rescuer_fields_now(testvm, image, rfw, memory, extra, debs=()):
+    """The fields of rescuer_key() as they stand here.  DEBS: the deb files installed in
+    the state at its save (ht1-bs2.sh bs2_rs_debs), each by its SHA-256 ("missing" when
+    it can't be read)."""
     try:
         with open(image + ".sha256") as f:
             image_sha = (f.readline().split() or ["none"])[0]
@@ -252,6 +259,7 @@ def rescuer_fields_now(testvm, image, rfw, memory, extra):
     return {"image": os.path.realpath(image), "image_stamp": stamp(image), "image_sha": image_sha, "rfw": list(rfw),
             "memory": str(memory), "qemu": qemu, "qemu_stamp": stamp(qbin) if qbin else "missing",
             "kernel": platform.release(), "cpu": _cpu(), "extra": extra, "ovmf": ovmf,
+            "debs": {p: sha256_file(p) for p in debs},
             "drivers": {p: sha256_file(os.path.join(testvm, p)) for p in RESCUER_DRIVERS}}
 
 

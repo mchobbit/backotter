@@ -830,6 +830,25 @@ class TestJudgeExpect(unittest.TestCase):
             dump(dst, b)
             self.assertEqual(self.judge("--expect", "--grow", "0", "--removable", "--nvram-kept", a, b).returncode, 1)
 
+    def test_nvram_kept_drops_firmware_booted(self):
+        # bs2a-20261130-1342 elementary8 --removable (cage, czerny): the source came in by the
+        # fallback path on a blank NVRAM, the restored machine by the entry load made.
+        uefi = corpus("ubuntu26-uefi")
+        src, dst = copy.deepcopy(uefi), copy.deepcopy(uefi)
+        ev = ["LoaderInfo says \"GRUB 2.12\"", "shim's MOK variables are set"]
+        src["boot"]["loader"]["evidence"] = list(ev)
+        dst["boot"]["loader"]["evidence"] = ["firmware booted \\EFI\\ubuntu\\shimx64.efi"] + ev
+        r = self.judge_dumps(src, dst, "--grow", "0")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        # Without --nvram-kept it counts, and so does the rest of the evidence.
+        with tempfile.TemporaryDirectory() as t:
+            a, b = os.path.join(t, "a.json"), os.path.join(t, "b.json")
+            dump(src, a)
+            dump(dst, b)
+            self.assertEqual(self.judge("--expect", "--grow", "0", a, b).returncode, 1)
+        dst["boot"]["loader"]["evidence"] = dst["boot"]["loader"]["evidence"][:2]
+        self.assertEqual(self.judge_dumps(src, dst, "--grow", "0").returncode, 1)
+
     @staticmethod
     def moved(d, moves):
         """D's by-path links with each PCI address in MOVES {old: new} replaced, as tier 2's root ports leave them."""

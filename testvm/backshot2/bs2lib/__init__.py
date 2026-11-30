@@ -53,4 +53,9 @@ test hosts.  Stdlib only; Python 3.9 or newer.
 # --new-uuids, from a stream of its own ("SOURCE:SEED:reformat"): a case
 # that draws one is GENERATOR 8's with "--reformat MOUNT=TYPE" after its
 # other options, every other case is GENERATOR 8's but for the field.
-GENERATOR = "9"
+# 10 (2026-11-30): fitcalc.pct_needed takes load's cap on the LV a fit
+# shrinks (judge.py fit_vg: at most PCT of the LV's own extents, not only of
+# its partition), so an LVM case on a smaller target draws a PCT load takes
+# (rocky10-lvm-5736d0f794b5dc46 drew 3 for a 3.03% LV shrink); every other
+# case is GENERATOR 9's but for the field.
+GENERATOR = "10"

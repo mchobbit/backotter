@@ -48,6 +48,11 @@ def pct_needed(drifted, targets):
             if dd.get("holds") not in judge().FIT_FS + ("crypto_LUKS", "LVM2_member"):
                 return None
             need = max(need, -(-(-dd["amount"]) * 100 // dd["bytes"]))
+    # load's second cap: the LV a shrink falls on loses at most PCT of its own
+    # extents (judge.py fit_vg; holt/src/load/fit.rs FitOverPct).
+    for vg in p["vgs"].values():
+        if vg.get("need_extents") and vg.get("lv_extents"):
+            need = max(need, -(-vg["need_extents"] * 100 // vg["lv_extents"]))
     return need if need <= 50 else None
 
 

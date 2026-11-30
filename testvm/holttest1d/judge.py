@@ -1301,7 +1301,7 @@ def fit_plan(src, delta, pct):
     partitions that move with it, and the dm, LUKS and LVM objects whose sizes
     follow.  What load would refuse outright is a problem here, not a guess:
     the run should not have reached the judging."""
-    plan = {"delta": delta, "disks": {}, "dm": {}, "vgs": {}, "problems": []}
+    plan = {"delta": delta, "pct": pct, "disks": {}, "dm": {}, "vgs": {}, "problems": []}
     st = src.get("storage") or {}
     for i, disk in enumerate(st.get("disks") or []):
         who = disk.get("name")
@@ -1437,7 +1437,7 @@ def fit_vg(plan, st, pv_content, holder, amount, who):
     used = sum(_int(s.get("extent_count")) or 0 for lv in lvs for s in lv.get("segments") or [])
     free = pe_count - used
     lost = pe_count - new_count
-    shrink, lv, need = 0, None, 0
+    shrink, lv, need, lv_ext = 0, None, 0, 0
     if lost > free:
         # The largest LV gives up the rest, and must be one load can remake.
         big = max(lvs, key=lambda x: _int(x.get("size_bytes")) or 0, default=None)
@@ -1450,6 +1450,16 @@ def fit_vg(plan, st, pv_content, holder, amount, who):
             plan["problems"].append(f"disk {who}: LV {big.get('name')} isn't linear, which load refuses to shrink")
             return
         need = lost - free
+        # load caps the LV's shrink by PCT too, of the LV's own extents
+        # (holt/src/load/fit.rs, FitOverPct "would have to shrink by"), not
+        # only the partition's: a PCT that covers the partition's loss may
+        # still be too small for the LV, which is smaller than its PV.
+        lv_ext = sum(_int(s.get("extent_count")) or 0 for s in segs) or (_int(big.get("size_bytes")) or 0) // extent
+        pct = plan.get("pct")
+        if pct is not None and need * 100 > pct * lv_ext:
+            plan["problems"].append(f"disk {who}: LV {big.get('name')} would shrink by {need * extent}, more than {pct}% "
+                                    f"of its {lv_ext * extent}, which load refuses: nothing to judge")
+            return
         shrink = need * extent
         lv = lvs.index(big)
         dm = _dm_of(st, lambda m: m.get("target") == "lvm" and m.get("vg") == vg.get("name") and m.get("lv") == big.get("name"))
@@ -1459,7 +1469,8 @@ def fit_vg(plan, st, pv_content, holder, amount, who):
     if lost > 0:
         segments = fit_segments(plan, lvs, pe_count, lost, lv, need, f"disk {who}: volume group {vg.get('name')}")
     plan["vgs"][v] = {"amount": amount, "extent": extent, "dev_size": dev_size + amount,
-                      "pe_count": new_count, "lv": lv, "shrink": shrink, "segments": segments}
+                      "pe_count": new_count, "lv": lv, "shrink": shrink, "segments": segments,
+                      "need_extents": need, "lv_extents": lv_ext}
 
 
 def _stripe_runs(seg):

@@ -119,7 +119,8 @@ if [[ ${1:-} == run ]]; then
     phase_backup() {
         say "== backup (fake)"
         mkdir -p "$S/repo"; echo pack >"$S/repo/pack"; echo pw >"$S/repo-password"
-        cp "$FX/meta.json" "$R/src-meta.json"
+        # T1_ZST=1: written compressed, as fsmeta.py writes ht1.sh's .zst (case 57).
+        if [[ ${T1_ZST:-} == 1 ]]; then zstd -q -c "$FX/meta.json" >"$R/src-meta.json.zst"; else cp "$FX/meta.json" "$R/src-meta.json"; fi
         t1_load backup
         ok "backup (fake)"
     }
@@ -150,10 +151,11 @@ if [[ ${1:-} == run ]]; then
         local f
         say "== verify (fake)"
         (cd "$R" && find . -mindepth 1 ! -path ./.ht ! -path './.ht/*' | sed 's|^\./||' | LC_ALL=C sort) >"$R/logs/verify-saw.txt"
-        for f in dst-0.qcow2 src-meta.json dumps/src.json logs/source-bootstate.txt; do
+        local z=""; [[ ${T1_ZST:-} != 1 ]] || z=.zst
+        for f in dst-0.qcow2 "src-meta.json$z" dumps/src.json logs/source-bootstate.txt; do
             [[ -e $R/$f ]] || bad "verify's input $f"
         done
-        cp "$R/src-meta.json" "$R/dst-meta.json"; echo '{"storage": {"disks": []}}' >"$R/dumps/dst.json"
+        cp "$R/src-meta.json$z" "$R/dst-meta.json$z"; echo '{"storage": {"disks": []}}' >"$R/dumps/dst.json"
         [[ -z ${T1_INPLACE:-} ]] || echo "rewritten in place" >"$S/layout.json"   # as > and cp onto a file do
         t1_load verify
         ok "verify (fake)"
@@ -378,7 +380,7 @@ kept_ls="dst-meta.json.zst dumps logs report.txt src-meta.json.zst "
 # files (a run from source on /bkoscratch refuses); 46 a vm-mount someone else made of a file in R stays up;
 # 47-49 Test2's ledger rows (ht_t2_row): which runs get one and what it says, a missing, failing or hanging
 # t2-host changing nothing, and none in the default ledger; 50-52 the variant names, ht1-bsd-test.sh and
-# ht_load_try; 53-56 the no-progress watchdog.
+# ht_load_try; 53-56 the no-progress watchdog; 57 records the driver wrote compressed (HT_ZIP's .zst).
 
 drive c1 source bogus
 chk "exit 2, not $rc" same "$rc" 2
@@ -1414,6 +1416,16 @@ chk "  the .part was written" eval '[[ $(wc -l <"$FX/prep.part") == 10 ]]'
 HT_STALL_SEC=12 HT_STALL_TICK=2 T1_PREP=backup T1_PREPS=0 drive c56b source backup; rcb=$rc ob=$out
 chk "a prep that writes nothing: exit 1, not $rcb, the FAIL names the stage prep" eval 'same "$rcb" 1 && hasre "$HT_RECORDS/c56b/fake/report.txt" "^FAIL stage prep made no progress for 12 s \(.*\): the run was stopped in its backup phase\$"'
 verdict 56 "the watchdog and ht1-bsd.sh's prep: the wait for its lock is never stopped, its .part outside R counts" "$oa" "$ob"
+
+# 57: fsmeta.py's records written compressed (src-meta.json.zst, dst-meta.json.zst, as
+# ht1.sh writes them since 2026-11-30): a pass keeps them as they are, once compressed,
+# and kept.txt names them as HT_ZIP's, as it did when the pass compressed them.
+T1_ZST=1 drive c57; k=$HT_RECORDS/c57/fake
+chk "exit 0, not $rc" same "$rc" 0
+chk "K is the kept set, not $(ls_of "$k")" same "$(ls_of "$k")" "$kept_ls"
+chk "kept.txt: pass, zstd naming both" hasre "$k/logs/kept.txt" '^pass: records only, [0-9TZ:-]+; deleted share src-\*\.qcow2 .* tmp; zstd src-meta.json dst-meta.json$'
+chk "each record decompresses, once, to the original" eval 'cmp -s <(zstd -dc "$k/src-meta.json.zst") "$FX/meta.json" && cmp -s <(zstd -dc "$k/dst-meta.json.zst") "$FX/meta.json"'
+verdict 57 "records written compressed are kept as they are, named in kept.txt" "$out"
 
 if ((nfail == 0)); then echo "ht1-lib-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-lib-test: $nfail of $ncase cases FAIL"

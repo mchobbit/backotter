@@ -107,7 +107,8 @@ json_swap_out() {
         rm -rf "${R:?}/$d" && mv "$R/$d.text" "$R/$d"
     done
     for f in "${JROOT[@]}"; do
-        [[ ! -e $R/$f ]] || mv -f "$R/$f" "$R/${f%.*}-json.${f##*.}"
+        # (dst-meta.json.zst -> dst-meta-json.json.zst, dst.listing -> dst-json.listing)
+        [[ ! -e $R/$f ]] || mv -f "$R/$f" "$R/${f%%.*}-json.${f#*.}"
         [[ ! -e $R/$f.text ]] || mv -f "$R/$f.text" "$R/$f"
     done
 }

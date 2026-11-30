@@ -2,10 +2,10 @@
 """Record and compare file metadata, to check backup-and-restore round trips.
 
 Usage:
-  fsmeta.py record ROOT OUT.json [--skip PATH]...
+  fsmeta.py record ROOT OUT.json[.zst|.gz] [--skip PATH]...
                                        record every file under ROOT (as root),
                                        but PATH (relative to ROOT) and below
-  fsmeta.py compare BEFORE.json AFTER.json [--json OUT.json]
+  fsmeta.py compare BEFORE AFTER [--json OUT.json]
 
 A record holds, per path: type, permission bits, owner, mtime and atime,
 size and SHA-256 of regular files, symlink target, device number, hard-link
@@ -17,6 +17,14 @@ Record a restored tree on a file system mounted noatime: reading it would
 change the atimes being recorded.  ROOT may span several filesystems
 (e.g. / and /boot): the walk crosses into whatever is mounted below it.
 
+A record OUT ending in .zst is written zstd-compressed (-3: the zstd command,
+or Python 3.14's compression.zstd), .gz gzip-compressed, else plain JSON,
+streamed to the compressor as it is encoded: kinoite44's 1.40 GB record
+was 0.056 GB as .zst, microos's 87 MB 8.2 MB (BackShot2 RAM cut A,
+2026-11-30, chopin and cage).  compare (and
+load_record(), which judge.py's load_json mirrors) reads any of the three,
+by the file's magic, whatever its name.
+
 compare prints, per kind of metadata, how many paths differ, with examples.
 An m (no-compress) that a restore onto Btrfs gains, and nothing else, isn't
 a difference: Btrfs sets it itself (FS_NOCOMP_FL); --json names those paths.
@@ -27,12 +35,14 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import io
 import itertools
 import json
 import os
 import re
 import stat
 import struct
+import subprocess
 import sys
 
 FS_IOC_GETFLAGS = 0x80086601
@@ -475,6 +485,75 @@ def coverage(before: dict[str, dict]) -> dict[str, int]:
     return c
 
 
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+def load_record(path: str) -> dict:
+    """A record, plain JSON or zstd- or gzip-compressed, by its magic (a
+    record written .zst, or one a pass kept compressed, or a plain one)."""
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        f.seek(0)
+        if magic[:2] == GZIP_MAGIC:
+            import gzip
+            with gzip.open(f) as g:
+                return json.load(g)
+        if magic != ZSTD_MAGIC:
+            return json.load(f)
+    try:
+        from compression import zstd    # Python 3.14
+    except ImportError:                 # the hosts' 3.13: the zstd command
+        p = subprocess.Popen(["zstd", "-dcq", "--", path], stdout=subprocess.PIPE)
+        try:
+            data = json.load(p.stdout)
+        finally:
+            p.stdout.close()
+            rc = p.wait()
+        if rc != 0:
+            raise OSError(f"zstd -d {path}: exit {rc}")
+        return data
+    with zstd.open(path) as z:
+        return json.load(z)
+
+
+def write_record(entries: dict, out: str) -> None:
+    """ENTRIES as JSON into OUT, compressed by its name (.zst, .gz), encoded
+    in chunks straight into the compressor: never the whole text in memory."""
+    try:
+        if out.endswith(".gz"):
+            import gzip
+            with gzip.open(out, "wt", compresslevel=6, encoding="ascii") as f:
+                json.dump(entries, f)
+            return
+        if not out.endswith(".zst"):
+            with open(out, "w") as f:
+                json.dump(entries, f)
+            return
+        try:
+            from compression import zstd    # Python 3.14
+        except ImportError:
+            zstd = None
+        if zstd is not None:
+            with zstd.open(out, "wt", level=3, encoding="ascii") as f:
+                json.dump(entries, f)
+            return
+        p = subprocess.Popen(["zstd", "-q", "-f", "-3", "-T2", "-o", out], stdin=subprocess.PIPE)
+        try:
+            with io.TextIOWrapper(p.stdin, encoding="ascii") as f:
+                json.dump(entries, f)
+        finally:
+            rc = p.wait()
+        if rc != 0:
+            raise OSError(f"zstd -o {out}: exit {rc}")
+    except BaseException:
+        try:
+            os.unlink(out)              # no half a record left for a reader
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -489,14 +568,19 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.cmd == "record":
-        with open(args.out, "w") as f:
-            json.dump(record(args.root, args.skip), f)
+        import time
+        t0 = time.monotonic()
+        entries = record(args.root, args.skip)
+        t1 = time.monotonic()
+        write_record(entries, args.out)
+        t2 = time.monotonic()
+        # (The harness's logs/fsmeta-*.log: what the record cost, walk and write.)
+        print(f"fsmeta.py record: {len(entries)} paths, walk {t1 - t0:.1f} s, write {t2 - t1:.1f} s, "
+              f"{os.path.getsize(args.out)} bytes in {args.out}", file=sys.stderr)
         return 0
 
-    with open(args.before) as f:
-        before = json.load(f)
-    with open(args.after) as f:
-        after = json.load(f)
+    before = load_record(args.before)
+    after = load_record(args.after)
     diff = differences(before, after)
     if args.json:
         out = {"paths": len(before), "coverage": coverage(before),

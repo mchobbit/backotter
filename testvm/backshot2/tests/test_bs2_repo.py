@@ -128,7 +128,7 @@ class RepoBind(TR.PrepFixture):
         self.assertIn("-rw-r--r--", out)
         self.assertEqual(stat.S_IMODE(os.stat(f"{self.k}/backup/repo/config").st_mode), 0o600)
         self.assert_prep_intact()
-        for f in ("share/repo-password", "src-meta.json", "bs2-snapshots.json", "bs2-snap-path"):
+        for f in ("share/repo-password", self.META, "bs2-snapshots.json", "bs2-snap-path"):
             self.assertTrue(os.path.exists(f"{R}/{f}"), f)
         with open(f"{R}/logs/manifest.txt") as f:
             self.assertIn(f"repo-bind {self.repo()} config ", f.read())
@@ -293,8 +293,8 @@ class CopyRoom(RepoBind):
                 self.assertNotIn("REPO", out)
                 self.assertNotIn("MOUNTED", out)
                 self.assertFalse(self.note(out), out)
-                for p in ("share/repo", "share/repo-password", "src-meta.json", "bs2-snapshots.json", "bs2-snap-path",
-                          "bs2-repo-from"):
+                for p in ("share/repo", "share/repo-password", "src-meta.json", "src-meta.json.zst", "bs2-snapshots.json",
+                          "bs2-snap-path", "bs2-repo-from"):
                     self.assertFalse(os.path.lexists(f"{R}/{p}"), p)
                 self.assertEqual(self.mnttab(), "")
                 self.assert_prep_intact()

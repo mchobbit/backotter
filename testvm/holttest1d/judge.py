@@ -90,15 +90,31 @@ import sys
 
 
 def load_json(path):
-    """A record, plain or zstd-compressed (a pass keeps fsmeta.py's as .zst)."""
-    if not str(path).endswith(".zst"):
-        with open(path) as f:
+    """A record, plain JSON or zstd- or gzip-compressed, by its magic whatever
+    its name: fsmeta.py writes its records .zst (load_record, which this
+    mirrors), a pass keeps them so, and an older run's are plain."""
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        f.seek(0)
+        if magic[:2] == b"\x1f\x8b":
+            import gzip
+            with gzip.open(f) as g:
+                return json.load(g)
+        if magic != b"\x28\xb5\x2f\xfd":
             return json.load(f)
     try:
         from compression import zstd  # Python 3.14
-    except ImportError:  # the hosts' 3.13: the zstd command
+    except ImportError:  # the hosts' 3.13: the zstd command, streamed
         import subprocess
-        return json.loads(subprocess.run(["zstd", "-dc", path], check=True, capture_output=True).stdout)
+        p = subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdout=subprocess.PIPE)
+        try:
+            data = json.load(p.stdout)
+        finally:
+            p.stdout.close()
+            rc = p.wait()
+        if rc != 0:
+            raise OSError(f"zstd -d {path}: exit {rc}")
+        return data
     with zstd.open(path) as f:
         return json.load(f)
 

@@ -160,7 +160,9 @@ class TestRescuerKey(unittest.TestCase):
 
 
 class PrepFixture(unittest.TestCase):
-    """A preparation laid out as bs2-host source leaves it, in a temporary BS2_ROOT."""
+    """A preparation laid out as bs2-host source leaves it, in a temporary BS2_ROOT.
+    META: its fsmeta record's name (src-meta.json.zst since 2026-11-30; plain before)."""
+    META = "src-meta.json.zst"
 
     def setUp(self):
         self.t = tempfile.mkdtemp()
@@ -177,7 +179,7 @@ class PrepFixture(unittest.TestCase):
         name = "p-20261113-120000-1"
         self.k = k = f"{self.root}/sources/alpine324/preps/{name}"
         for p in ("dumps/src.json", "logs/source-bootstate.txt", "logs/source-health.txt", "logs/source-lvmid.txt",
-                  "src-0.qcow2", "backup/repo/config", "backup/repo-password", "src-meta.json", "bs2-snapshots.json"):
+                  "src-0.qcow2", "backup/repo/config", "backup/repo-password", self.META, "bs2-snapshots.json"):
             os.makedirs(os.path.dirname(f"{k}/{p}"), exist_ok=True)
             with open(f"{k}/{p}", "w") as f:
                 f.write("{}")
@@ -367,8 +369,13 @@ class TestReuseGlue(PrepFixture):
             self.assertEqual(f.read().split(), ["qemu-img", "create", "-q", "-f", "qcow2", "-b",
                                                 os.path.realpath(self.k) + "/src-0.qcow2", "-F", "qcow2", f"{R}/src-0.qcow2"])
         for f in ("dumps/src.json", "logs/source-health.txt", "logs/source-bootstate.txt", "logs/source-lvmid.txt",
-                  "src-meta.json", "bs2-snapshots.json", "share/repo/config", "share/repo-password", "bs2-snap-path"):
+                  self.META, "bs2-snapshots.json", "share/repo/config", "share/repo-password", "bs2-snap-path"):
             self.assertTrue(os.path.exists(f"{R}/{f}"), f)
+        # The record as the preparation holds it, under its own name only.
+        other = "src-meta.json" if self.META.endswith(".zst") else "src-meta.json.zst"
+        self.assertFalse(os.path.exists(f"{R}/{other}"), other)
+        with open(f"{R}/{self.META}") as f:
+            self.assertEqual(f.read(), "{}")
         with open(f"{R}/logs/manifest.txt") as f:
             self.assertTrue(f.read().startswith("prepared " + os.path.realpath(self.k) + " prep.json "))
 
@@ -392,6 +399,23 @@ class TestReuseGlue(PrepFixture):
         r, R = self.run_hooks("bs2_source_reuse || echo BOOT")
         self.assertEqual(r.stdout.splitlines()[-1], "BOOT")
         self.assertIn("a boot of its own, not the prepared one (the preparation has no dumps/src.json)", r.stdout)
+
+
+class TestReuseGlueOldPrep(TestReuseGlue):
+    """The same against a preparation from before 2026-11-30, its record plain."""
+    META = "src-meta.json"
+
+
+class TestBackupFiles(unittest.TestCase):
+    def test_the_record_in_either_form(self):
+        saved = {"backup": {"snapshot_path": "/mnt/ht1-src-p-1", "rustic": "r1"}}
+        for have in ("src-meta.json.zst", "src-meta.json", None):
+            with tempfile.TemporaryDirectory() as t:
+                for p in ("backup/repo/config", "backup/repo-password", "bs2-snapshots.json") + ((have,) if have else ()):
+                    os.makedirs(os.path.dirname(f"{t}/{p}"), exist_ok=True)
+                    open(f"{t}/{p}", "w").close()
+                why = RU.backup_stale(saved, "r1", t)
+                self.assertEqual(why, [] if have else ["the preparation has no src-meta.json.zst"], have)
 
 
 class TestBs2Switches(unittest.TestCase):

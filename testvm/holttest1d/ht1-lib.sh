@@ -106,6 +106,15 @@ ht_gib()  { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }   # KiB -> G
 ht_ge()   { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'; }   # A >= B (GiB figures: 2.5 too)
 ht_lockfile() { echo "$HT_LOCKS/$(tr / % <<<"$1").lock"; }   # K -> its run lock
 ht_kept() { local m=""; read -r m 2>/dev/null <"$1/logs/kept.txt"; echo "${m%%:*}"; }   # DIR -> pass, fail, ...
+# fsmeta.py's record NAME (src, dst) in R.  Since 2026-11-30 (BackShot2 RAM cut
+# A) the drivers write it zstd-compressed, NAME-meta.json.zst (kinoite44's
+# 1.40 GB record is 0.056 GB, microos's 87 MB 8.2 MB); fsmeta.py compare and judge.py
+# read either form by its magic.  ht_meta NAME: the one to read, the .zst, or
+# the plain NAME-meta.json of a state from before (a rerun's from an older K, a
+# prepared source's).  ht_meta_new NAME: the one to write, the .zst, with a
+# plain one of an older state removed (it would be the stale record).
+ht_meta() { local f=$R/$1-meta.json; if [[ -f $f && ! -f $f.zst ]]; then echo "$f"; else echo "$f.zst"; fi; }
+ht_meta_new() { rm -f "$R/$1-meta.json"; echo "$R/$1-meta.json.zst"; }
 # SSH_CTO: the drivers' sshk (and ht1-bsd.sh's shk) ConnectTimeout, which
 # covers the TCP connect, the banner and the key exchange.  5 s was too short
 # for a rescuer's sshd busy just after a big write (copland 2026-11-19,
@@ -1175,7 +1184,10 @@ ht_end() {  # RC
             for f in "$R"/$pat; do rm -rf --one-file-system -- "$f"; done
         done
         for f in "${HT_ZIP[@]}"; do
-            [[ -f $R/$f ]] && zstd -q -f -3 -T2 --rm "$R/$f" && zipped+=("$f")
+            # (Written compressed already, F.zst: fsmeta.py's records, since 2026-11-30.
+            # Never compressed over by a plain F beside it.)
+            if [[ -f $R/$f.zst ]]; then zipped+=("$f")
+            elif [[ -f $R/$f ]] && zstd -q -f -3 -T2 --rm "$R/$f"; then zipped+=("$f"); fi
         done
         shopt -u nullglob
         kept="pass: records only, $(date -u +%FT%TZ)"

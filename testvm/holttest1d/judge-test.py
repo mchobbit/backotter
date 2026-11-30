@@ -1030,6 +1030,111 @@ class Fs(unittest.TestCase):
 
 
 
+def _have_zstd():
+    try:
+        return subprocess.run(["zstd", "--version"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(_have_zstd(), "the zstd command (the hosts have it)")
+class Records(unittest.TestCase):
+    """fsmeta.py's records written compressed (BackShot2 RAM cut A, 2026-11-30): .zst,
+    .gz or plain by the name written; read back in any form by the magic, whatever the
+    name, by fsmeta.py compare and judge.py alike; a judge's output the same for each."""
+
+    REC = {".": meta("dir"), "etc/x": meta("file"), "usr/bin": meta("symlink"),
+           "caf\udce9": meta("file", sha256="cd")}           # (a non-UTF-8 name, as os.walk gives it)
+    AFTER = {".": meta("dir"), "etc/x": meta("file", mode=0o600), "usr/bin": meta("symlink"),
+             "caf\udce9": meta("file", sha256="cd"), "etc/new": meta("file")}
+
+    def fsmeta(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fsmeta", FSMETA)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def write_all(self, tmp, d, stem):
+        fm = self.fsmeta()
+        out = {}
+        for ext in ("", ".zst", ".gz"):
+            out[ext] = os.path.join(tmp, f"{stem}.json{ext}")
+            fm.write_record(d, out[ext])
+        return out
+
+    def test_written_by_name_read_by_magic(self):
+        fm = self.fsmeta()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self.write_all(tmp, self.REC, "src-meta")
+            with open(p[""], "rb") as f:
+                plain = f.read()
+            self.assertEqual(plain, json.dumps(self.REC).encode())       # as before: json.dump's bytes
+            with open(p[".zst"], "rb") as f:
+                self.assertEqual(f.read(4), fm.ZSTD_MAGIC)
+            with open(p[".gz"], "rb") as f:
+                self.assertEqual(f.read(2), fm.GZIP_MAGIC)
+            # The .zst decompresses to the very bytes of the plain record.
+            self.assertEqual(subprocess.run(["zstd", "-dcq", p[".zst"]], capture_output=True, check=True).stdout, plain)
+            # A name that lies (zstd as .json, plain as .zst) is read by its magic.
+            os.rename(p[".zst"], os.path.join(tmp, "z.json"))
+            os.rename(p[""], os.path.join(tmp, "plain.zst"))
+            for q in (os.path.join(tmp, "z.json"), os.path.join(tmp, "plain.zst"), p[".gz"]):
+                self.assertEqual(fm.load_record(q), self.REC, q)
+                r = subprocess.run([sys.executable, "-I", "-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import judge; "
+                                    "print(json.dumps(judge.load_json(sys.argv[2])))", HERE, q], capture_output=True, text=True)
+                self.assertEqual((r.returncode, json.loads(r.stdout)), (0, self.REC), r.stderr)
+
+    def test_judges_say_the_same_whatever_the_form(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t = self.write_all(tmp, self.REC, "src-meta"), self.write_all(tmp, self.AFTER, "dst-meta")
+            outs = set()
+            for se in s:
+                for te in t:
+                    j = subprocess.run([sys.executable, "-I", JUDGE, "fs", FSMETA, s[se], t[te]], capture_output=True, text=True)
+                    c = subprocess.run([sys.executable, "-I", FSMETA, "compare", s[se], t[te]], capture_output=True, text=True)
+                    outs.add((j.returncode, j.stdout, c.returncode, c.stdout))
+            self.assertEqual(len(outs), 1, outs)
+            jrc, jout, crc, cout = outs.pop()
+            self.assertEqual((jrc, crc), (1, 1), jout + cout)
+            self.assertIn("DIFF ", jout)
+            self.assertIn("extra", cout)
+
+    def test_a_failed_write_leaves_nothing(self):
+        fm = self.fsmeta()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "no-such-dir", "src-meta.json.zst")
+            with self.assertRaises(OSError):
+                fm.write_record(self.REC, out)
+            self.assertFalse(os.path.exists(out))
+            # A record that can't be encoded: the half-written .zst is removed.
+            out = os.path.join(tmp, "src-meta.json.zst")
+            with self.assertRaises(TypeError):
+                fm.write_record({"x": object()}, out)
+            self.assertFalse(os.path.exists(out))
+
+    @unittest.skipUnless(os.path.exists("/proc/self/mounts"), "fsmeta.py records on Linux")
+    def test_record_cli_writes_zst(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            os.makedirs(os.path.join(root, "etc"))
+            with open(os.path.join(root, "etc", "x"), "w") as f:
+                f.write("abc")
+            outs = {}
+            for ext in ("", ".zst"):
+                outs[ext] = os.path.join(tmp, f"src-meta.json{ext}")
+                r = subprocess.run([sys.executable, "-I", FSMETA, "record", root, outs[ext]], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertRegex(r.stderr, r"^fsmeta\.py record: 3 paths, walk [0-9.]+ s, write [0-9.]+ s, [0-9]+ bytes in ")
+            fm = self.fsmeta()
+            a, b = fm.load_record(outs[""]), fm.load_record(outs[".zst"])
+            for d in (a, b):        # (the walk's atimes: read by the first record, perhaps)
+                for e in d.values():
+                    e.pop("atime", None)
+            self.assertEqual(a, b)
+            self.assertEqual(sorted(b), [".", "etc", "etc/x"])
+
+
 class FsBkoHoltDirs(unittest.TestCase):
     """The backup tool's staging under /.bko-holt (oq12 review): a source
     backed up with the LUKS2 headers' mount point has its bare directories,

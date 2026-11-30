@@ -295,7 +295,7 @@ hfails=0 HARNESS_WHY=""
 harness() { bad "$*"; hfails=$((hfails + 1)); HARNESS_WHY=${HARNESS_WHY:-$*}; }
 # t2-only: json
 if [[ -n $JSON_RUN ]]; then
-    JDRV=linux JLAYOUT=/mnt/share/layout.json JKEYS=/run/ht1-keys JREPO_PW=/mnt/share/repo-password JROOT=(dst-meta.json)
+    JDRV=linux JLAYOUT=/mnt/share/layout.json JKEYS=/run/ht1-keys JREPO_PW=/mnt/share/repo-password JROOT=(dst-meta.json.zst dst-meta.json)
     # shellcheck source=ht1-json.sh
     . "$HERE/ht1-json.sh"
 fi
@@ -1893,7 +1893,7 @@ phase_backup() {
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
-    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$R/src-meta.json" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
     (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
@@ -2260,7 +2260,7 @@ phase_verify() {
     # (As in backup: vm-mount and vm-umount ignore TERM, INT and HUP.)
     if (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_dst[@]}" "${key[@]}" "${dst[0]}" "$DST_MP") > "$R/logs/verify-mount.log" 2>&1; then
         HT_MOUNTED=$DST_MP
-        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$R/dst-meta.json" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-dst.log" 2>&1
+        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-dst.log" 2>&1
         [[ $VARIANT != bs2 ]] || bs2_after_dst_record
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
@@ -2268,8 +2268,8 @@ phase_verify() {
         elilo_check "$DST_MP"
         tu_record_dst "$DST_MP"
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/verify-mount.log" 2>&1; HT_MOUNTED=
-        python3 "$T/compare/fsmeta.py" compare "$R/src-meta.json" "$R/dst-meta.json" > "$R/logs/fsmeta-compare.txt" 2>&1
-        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$R/src-meta.json" "$R/dst-meta.json" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
+        python3 "$T/compare/fsmeta.py" compare "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsmeta-compare.txt" 2>&1
+        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
             bad "fsmeta: $(grep '^DIFF' "$R/logs/fsjudge.txt" | head -5 | tr '\n' ' ')"
@@ -2383,7 +2383,7 @@ phase_verify() {
     fi
     # ZFSBootMenu: its images, every BE, the pool's properties and the key settings.
     if [[ -f $R/logs/source-zbm.tsv ]]; then
-        if python3 "$HERE/judge.py" zbm "$jsrc" "$R/dumps/dst.json" "$R/src-meta.json" "$R/dst-meta.json" > "$R/logs/zbmjudge.txt" 2>&1; then
+        if python3 "$HERE/judge.py" zbm "$jsrc" "$R/dumps/dst.json" "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/zbmjudge.txt" 2>&1; then
             ok "ZFSBootMenu: images, boot environments, pool and ZBM properties as the source's ($(tail -1 "$R/logs/zbmjudge.txt"); logs/zbmjudge.txt)"
         else
             bad "ZFSBootMenu: $(grep '^DIFF' "$R/logs/zbmjudge.txt" | head -4 | tr '

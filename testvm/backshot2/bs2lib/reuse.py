@@ -6,7 +6,7 @@ backshot2.md, "Tiers"): the rules for when a case may take it.
   BS2_PREPARE=1), kept in ROOT/sources/SOURCE/preps/NAME with prep.json:
   the overlays the source booted from (src-*.qcow2, shut down as ever), its
   dump, boot state, lvmid, health and serial log (logs/), and one backup of
-  that tree (backup/repo) with its fsmeta record (src-meta.json).  A case
+  that tree (backup/repo) with its fsmeta record (src-meta.json.zst).  A case
   takes them when source_stale() finds nothing: the same generation, the
   same bko-holt (the dump is bko-holt's), the same ht1.sh, ht1-lib.sh,
   ht1-bs2.sh, vm-run, vm-mount and fsmeta.py (what made the records), the
@@ -42,7 +42,16 @@ RESCUER_VERSION = 1
 RESCUER_DRIVERS = ("vm-run", "backshot2/ht1-bs2.sh", "backshot2/bs2-qmp.py")
 # Files a preparation must hold (besides its src-I.qcow2 per disk).
 PREP_FILES = ("dumps/src.json", "logs/source-bootstate.txt", "logs/source-health.txt", "logs/source-lvmid.txt")
-BACKUP_FILES = ("backup/repo/config", "backup/repo-password", "src-meta.json", "bs2-snapshots.json")
+# (src-meta.json.zst: fsmeta.py's record, zstd since 2026-11-30; a preparation from before
+# holds it plain, src-meta.json, which ht1-bs2.sh takes too: has_file().)
+BACKUP_FILES = ("backup/repo/config", "backup/repo-password", "src-meta.json.zst", "bs2-snapshots.json")
+# A file of BACKUP_FILES that an older preparation holds under another name.
+OLD_NAMES = {"src-meta.json.zst": "src-meta.json"}
+
+
+def has_file(prep_dir, f):
+    """Whether PREP_DIR holds F (or F's older name, OLD_NAMES)."""
+    return any(os.path.exists(os.path.join(prep_dir, g)) for g in (f, OLD_NAMES.get(f)) if g)
 
 
 def sha256_file(path):
@@ -147,7 +156,7 @@ def backup_stale(saved, rustic_sha, prep_dir=None):
     if b.get("rustic") != rustic_sha:
         why.append(f"rustic-bko: the backup's {str(b.get('rustic'))[:12]}, the case's {str(rustic_sha)[:12]}")
     if prep_dir:
-        why += [f"the preparation has no {f}" for f in BACKUP_FILES if not os.path.exists(os.path.join(prep_dir, f))]
+        why += [f"the preparation has no {f}" for f in BACKUP_FILES if not has_file(prep_dir, f)]
     return why
 
 

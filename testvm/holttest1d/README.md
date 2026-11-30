@@ -1201,7 +1201,16 @@ All three drivers write the same way, through `ht1-lib.sh`:
   | `ht1-offline.sh` | `report.txt`, `logs/`, `dumps/src.json`, `dumps/dst.json`, `check-*/` (the screenshot, vm-run-options) | `share/`, `src-0.qcow2`, `dst-0.qcow2`, `decoy.qcow2`, `rescuer*.qcow2`, `boot-*.qcow2`, `console-*.sock`, `tmp-*`, `check-*/sculpt-check.qcow2`, `rustic-bko`, `tmp/` | `src-meta.json`, `dst-meta.json` |
 
   That is about 0.3 GiB for a whole HoltTest1All.  `judge.py` reads the
-  `.zst` files as they are, for a re-judge.  load's plans stay in logs/
+  `.zst` files as they are, for a re-judge.  Since 2026-11-30 (BackShot2
+  RAM cut A) `ht1.sh` and `ht1-offline.sh` write the fsmeta records
+  compressed from the start (`fsmeta.py record ... src-meta.json.zst`,
+  zstd -3 streamed as it is encoded; `ht_meta`/`ht_meta_new` in
+  ht1-lib.sh), so a run holds 1/10 to 1/25 of their bytes in the RAM disk
+  too (microos 176 MB -> 16 MB, kinoite44 2.10 GB -> 0.10 GB); a
+  pass keeps them as they are, and kept.txt names them as before.
+  `fsmeta.py compare`, `judge.py` and BackShot2's preparations take either
+  form (by the file's magic), so an older K's plain records still re-judge
+  and seed a rerun.  load's plans stay in logs/
   (`rebuild-refuse-*.out`, `rebuild-dry-partition.out`), and the plan with
   the real mapping can be made again offline from `dumps/src.json`.
 - **The overrun stop.** In RAM the run's use is checked against its

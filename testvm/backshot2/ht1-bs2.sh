@@ -215,10 +215,13 @@ bs2_backup_reuse() {
     [[ -n $BS2_PREP_DIR ]] || { say "note: backup: one of its own (its source isn't the prepared one)"; return 1; }
     [[ -n $BS2_PREP_SNAP ]] || { say "note: backup: one of its own (${BS2_PREP_BACKUP_WHY:-the preparation's backup doesn't serve})"; return 1; }
     bs2_repo_clear || { say "note: backup: one of its own (share/repo is a mount it can't release: logs/bs2-repo.log)"; return 1; }
-    local from=$BS2_PREP_DIR/backup/repo how
+    local from=$BS2_PREP_DIR/backup/repo how meta=src-meta.json.zst
+    # (A preparation from before 2026-11-30 holds its record plain: ht_meta reads either.)
+    [[ -f $BS2_PREP_DIR/$meta || ! -f $BS2_PREP_DIR/src-meta.json ]] || meta=src-meta.json
+    rm -f "$R/src-meta.json" "$R/src-meta.json.zst"
     if ! { cp "$BS2_PREP_DIR/backup/repo-password" "$S/repo-password" &&
-           cp "$BS2_PREP_DIR/src-meta.json" "$R/src-meta.json" && cp "$BS2_PREP_DIR/bs2-snapshots.json" "$R/bs2-snapshots.json"; }; then
-        rm -f "$R/src-meta.json"
+           cp "$BS2_PREP_DIR/$meta" "$R/$meta" && cp "$BS2_PREP_DIR/bs2-snapshots.json" "$R/bs2-snapshots.json"; }; then
+        rm -f "$R/src-meta.json" "$R/src-meta.json.zst"
         say "note: backup: one of its own (copying the preparation's records failed)"; return 1
     fi
     if bs2_repo_bind "$from"; then
@@ -227,9 +230,9 @@ bs2_backup_reuse() {
         local rc=0
         bs2_repo_copy "$from" "not bound" || rc=$?
         if ((rc == 2)); then
-            rm -f "$R/src-meta.json" "$R/bs2-snapshots.json" "$S/repo-password"; return 2
+            rm -f "$R/src-meta.json" "$R/src-meta.json.zst" "$R/bs2-snapshots.json" "$S/repo-password"; return 2
         elif ((rc != 0)); then
-            rm -f "$R/src-meta.json"
+            rm -f "$R/src-meta.json" "$R/src-meta.json.zst"
             say "note: backup: one of its own (copying the preparation's failed)"; return 1
         fi
         how="copied, $(du -sh "$S/repo" | cut -f1)"
@@ -443,7 +446,7 @@ bs2_backup_own() {
             bad "rustic-bko backup $((r + 1)) (logs/backup.log)"; bs2_umount; return 1
         fi
         if ((r == BS2_RESTORE)); then
-            python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$R/src-meta.json" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+            python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
             if [[ $BS2_CONTENT == 1 ]]; then
                 python3 "$BS2_HOST" deep record "$SRC_MP" "$R/src-deep.json" > "$R/logs/bs2-deep-src.log" 2>&1 || bad "the deep tree's record of the source (logs/bs2-deep-src.log)"
             fi

@@ -435,7 +435,7 @@ phase_backup() {
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
-    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$R/src-meta.json" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     host_umount "$SRC_MP" >> "$R/logs/backup-mount.log" 2>&1
     cp "$RUSTIC" "$S/rustic-bko"
 }
@@ -451,7 +451,7 @@ qubes_backup() {
     rm -f "$bk"; qemu-img create -q -f qcow2 -b "$SRC" -F qcow2 "$bk"
     qubes_mount "$bk" "$SRC_MP" rw > "$R/logs/backup-mount.log" 2>&1 || { bad "mount the source here (vm-mount --key: logs/backup-mount.log)"; return; }
     mkdir -p "$SRC_MP/.bko-holt/raw" "$R/raw"
-    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$R/src-meta.json" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     mount --bind "$R/raw" "$SRC_MP/.bko-holt/raw"
     if qubes_raw_pass "$R/dumps/src.json" "$SRC_MP" "$R/dumps/src-raw.txt" "$R/raw" > "$R/logs/backup-raw.log" 2>&1; then
         ok "raw volumes copied: $(wc -l < "$R/dumps/src-raw.txt") ($(du -sh "$R/raw" | cut -f1) sparse)"
@@ -599,11 +599,11 @@ phase_verify() {
     [[ $KIND != qubes ]] || { qubes_verify; return; }
     say "== verify"
     if host_mount "$DST" "$R/dumps/src.json" "$DST_MP" > "$R/logs/verify-mount.log" 2>&1; then
-        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$R/dst-meta.json" > "$R/logs/fsmeta-dst.log" 2>&1
+        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" > "$R/logs/fsmeta-dst.log" 2>&1
         host_umount "$DST_MP" >> "$R/logs/verify-mount.log" 2>&1
-        python3 "$T/compare/fsmeta.py" compare "$R/src-meta.json" "$R/dst-meta.json" > "$R/logs/fsmeta-compare.txt" 2>&1
+        python3 "$T/compare/fsmeta.py" compare "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsmeta-compare.txt" 2>&1
         local na=(); [[ $KIND == redox ]] && na=(--no-atime)
-        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$R/src-meta.json" "$R/dst-meta.json" "${na[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
+        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${na[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
             bad "fsmeta: $(grep '^DIFF' "$R/logs/fsjudge.txt" | head -5 | tr '\n' ' ')"
@@ -630,11 +630,11 @@ phase_verify() {
 qubes_verify() {
     say "== verify"
     if qubes_mount "$DST" "$DST_MP" > "$R/logs/verify-mount.log" 2>&1; then
-        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$R/dst-meta.json" > "$R/logs/fsmeta-dst.log" 2>&1
+        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" > "$R/logs/fsmeta-dst.log" 2>&1
         qubes_raw_pass "$R/dumps/src.json" "$DST_MP" "$R/dumps/dst-raw.txt" > "$R/logs/verify-raw.log" 2>&1 ||
             bad "raw volumes of the restored disk: $(tail -1 "$R/logs/verify-raw.log")"
         qubes_umount "$DST_MP" >> "$R/logs/verify-mount.log" 2>&1
-        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$R/src-meta.json" "$R/dst-meta.json" > "$R/logs/fsjudge.txt" 2>&1; then
+        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
             bad "fsmeta: $(grep '^DIFF' "$R/logs/fsjudge.txt" | head -5 | tr '\n' ' ')"

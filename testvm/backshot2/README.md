@@ -93,7 +93,7 @@ and a case that can't take it does its own, with a `note:` line saying why:
 | Variable | What | Saves (est.) |
 |---|---|---|
 | `BS2_REUSE_SOURCE` | the source phase takes the preparation: an overlay on its shut-down overlays, its dump, boot state, lvmid, health and serial log | ~19 s |
-| `BS2_REUSE_BACKUP` | a case with no content drift and one snapshot takes the preparation's backup (and fsmeta record): its repository bound read-only into its share where it is on /bkoscratch | ~3.5 s and 1.6-3.4 GiB of RAM disk on ~27% of cases |
+| `BS2_REUSE_BACKUP` | a case with no content drift and one snapshot takes the preparation's backup (and fsmeta record, `src-meta.json.zst`, or a plain `src-meta.json` from before 2026-11-30): its repository bound read-only into its share where it is on /bkoscratch | ~3.5 s and 1.6-3.4 GiB of RAM disk on ~27% of cases |
 | `BS2_REPO_BIND` | (with `BS2_REUSE_BACKUP`) that repository bound, not copied; 0: copied into the RAM disk, as before | the copy |
 | `BS2_RESCUER_STATE` | the rescuer resumes from a saved state; targets and decoy hot-plugged | ~13 s |
 | `BS2_FAST_DOWN` | QEMU quits once synced, not a guest poweroff waited for (the rescuer, and the restored boot) | ~8 s + ~2.5 s |

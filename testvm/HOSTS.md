@@ -564,7 +564,10 @@ other sessions' runs.
      compress again what goes to zram) and MGLRU's `min_ttl_ms` at 0 (it
      OOM-kills; the hosts don't thrash). Choubox got its zram on 2026-11-30
      (8192, zstd; before that 181 jobs had written ~2.3 GB to its disk
-     swap). Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
+     swap). Cage, 64 GB since 2026-11-29, went to the big hosts' 16384 on
+     2026-11-30 and got their ZFS ARC cap too (`/etc/modprobe.d/zfs-arc.conf`:
+     `options zfs zfs_arc_max=2147483648`, set live and in the initramfs;
+     before that it had none, so the ARC could take half its RAM). Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
      (swappiness 100, page-cluster 0, watermark_boost 0, watermark_scale
      125, min_free_kbytes 1048576), Choubox since 2026-11-30.
    - Rust from rustup, with rustfmt and clippy in every toolchain

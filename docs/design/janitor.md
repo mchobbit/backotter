@@ -1,0 +1,137 @@
+# The farm janitor
+
+On 2026-11-30 the user said "nothing on the farm is ever cleaned up automatically" and asked
+for that to be fixed. That day chopin was at 93%, cage at 90% and czerny at 89%. The biggest
+users were run records (a BackShot2All leaves about 140 GB of kept case dirs on each host),
+holt-warm's cargo dirs, leftovers of finished work, and parked work.
+`testvm/janitor` is a retention pass that each host runs every night. The rules for it are
+in a table.
+
+## Rules: `testvm/janitor-rules.tsv`
+
+The table has one row per path glob: `glob kind keep action dest [hosts] [note]`. Each
+directory that matches is a *unit*. The first rule that matches a path decides what
+happens to it.
+
+- **kind**: one of
+  - `record`: a run's evidence
+  - `cache`: something that can be rebuilt
+  - `leftover`: finished work
+  - `parked`: paused work
+  - `infra`: needed, and documented here only so that the plan's *unclassified* list
+    means something
+- **keep**: the unit stays while any of these holds:
+  - `days=N`: something in the unit changed in the last N days
+  - `hours=N`
+  - `newest=N`: the unit is one of the N most recently changed units of this rule
+  - `fails`: the unit is a BackShot2 case whose newest row in its run, in
+    `runs/RUN/*.jsonl`, is not PASS. The hold ends when a later PASS of the same case
+    (a replay) arrives, or on `janitor release PATH`. A case with no row at all is held
+    too.
+- **action**: one of
+  - `archive-then-delete`
+  - `archive-only`
+  - `delete`: allowed only for `kind cache`; the loader refuses it for anything else
+  - `keep`
+  - `report`
+- **dest**: `results` (DantePool/backotter-results, for records) or `attic`
+  (DantePool/backotter-attic, for everything else). Both are outside bt, so they are not
+  in the gmk backups.
+
+The defaults, as asked:
+
+| What | Rule |
+|---|---|
+| Records | Kept 7 days. BackShot2 cases also stay while they FAIL. |
+| `test2/failed` | Kept 14 days |
+| Named leftovers (imgspeed, bs2fix, prepog-*, imgspeed*-wt) | Kept 3 days |
+| Leftovers known by their name's shape (`*-wt`, rel-*, *-holt, …) | Kept 14 to 21 days |
+| holt-warm tags | Deleted after 14 idle days (a cold build brings them back) |
+| bko-audit's target and gocache | Deleted after 14 idle days |
+| kdl-k1 (KDE Linux, paused to 2027-01-11) | Archived after 2 idle days, then deleted |
+
+## Guards (in the script, whatever the rules say)
+
+A unit is never touched while any of these is true:
+
+- It is a protected path, is inside one, or holds one (`PROTECTED`). The protected paths
+  are:
+  - guest bases: `vms`, `bko-store`, `bko-cache` (vm-store's own LRU), `vms-sata`, `fast`
+  - BackShot2's `sources`, `rescuer-state` and `runs`
+  - test2's `img-pin`, `ledger` and `runs`
+  - holttest1d's `rescuer`, `bin` and `queue`
+  - `rebuild-inputs` and `imgbuild` (the shared slim path)
+  - `~/backotter-work/{vms,images,testvm,stick}`; images keep their own D6 rule,
+    `stick/img-retain.sh`, which the janitor does not duplicate
+  - `/mnt/bko-ram`
+- A mount point is inside it.
+- A process has a file, cwd or root in it (one `lsof` per pass, plus /proc).
+- A process's command line names its path, or its basename when that is 8 characters or
+  longer. t2 and bs2 jobs, and the cmp-run.sh jobs behind them, name their run.
+- It, or anything in it, changed in the last 6 hours.
+- It has a `.janitor-hold` file, or it matches `janitor hold` (`/bkoscratch/janitor/hold.txt`),
+  which is the triage list.
+
+## Archives
+
+The host half runs as root and does three things:
+
+1. **Pack.** Each unit due for archiving is packed with `tar --sparse --one-file-system |
+   zstd -3`. Its sha256 is summed on the way, with a rate cap (`BKO_JANITOR_BWLIMIT`,
+   30000 KiB/s).
+2. **Stage.** The archive goes to Chopin's stage at `/bkoscratch/janitor/stage/HOST/`,
+   along with `ID.sha256` and `ID.json`. Small hosts write there over ssh, as m, so only
+   Chopin ever talks to Bigfoot (D2). The archive is summed again where it lands. Packing
+   stops at the night's `--max-gib` (150), or when the stage would fall under 60 GiB free.
+3. **Forward.** On Chopin, the bigfoot-link host, `forward` rsyncs each staged archive with
+   `--bwlimit` to `Bigfoot:/media/DantePool/backotter-{results,attic}/janitor/HOST/YYYYMM/`.
+   It sha256-checks the copy on Bigfoot and appends it to `SHA256SUMS` there. Then it
+   writes a receipt (`/bkoscratch/janitor/receipts/HOST/ID.json`), logs the archive in
+   `/bkoscratch/janitor/archived.tsv` and drops the staged copy. It stops starting new
+   files after 07:30, because Bigfoot is the user's daily machine.
+
+The local copy is deleted only by `finish`, and only when all of these hold:
+
+- there is a receipt whose sum is the packed sum
+- the unit's file count and newest mtime are unchanged since packing; otherwise it is
+  packed again
+- no guard holds it now
+
+The timer (`bko-janitor.timer`) runs `host nightly` at 00:30 and again at 05:45. The steps
+are finish, run, and on Chopin forward then finish again, then report. A small host's units
+are deleted the first night after Chopin's forward has verified them.
+
+## Report and alarm
+
+`janitor host report`, and the end of every nightly pass, prints one line:
+
+    bko-janitor: ALARM|ok HOST /bkoscratch P% used, F GiB free
+
+It says ALARM at 85% use, or when less than 80 GiB is free. The line goes to the journal,
+so the farm telemetry push (testvm/telemetry, every 15 min) carries it to Bigfoot, where
+`telemetry-read HOST --grep bko-janitor` finds it. The same figures are in
+`/run/bko-janitor/alarm`, as `ALARM PCT FREE_GIB`. The report also lists held units (FAIL
+holds, triage) and the backlog.
+
+**Refusing to start runs.** Making t2 and bs2 refuse to start below a free-space floor is
+**not wired** yet, because it does not fit cleanly. t2 starts on the Mac, which would need
+an ssh read of every host's alarm file inside t2's planner; that is t2's code, not the
+janitor's. cmp-run.sh's `ssd_floor_gib` already keeps SSD scratch off a short disk. The
+simplest hook later is for `t2 run` and `bs2` to read `/run/bko-janitor/alarm` over the ssh
+they already make.
+
+## Use
+
+    testvm/janitor farm install [--timer]       # copy to /usr/local/lib/bko-janitor on each host
+    testvm/janitor farm plan --save ~/backotter-work/janitor   # dry run: dryrun-HOST.txt
+    testvm/janitor farm report
+    testvm/janitor farm run | forward | finish  # one pass by hand
+    ssh HOST sudo /usr/local/lib/bko-janitor/janitor hold /bkoscratch/backshot2/RUN-t1/CASE
+
+`farm install` must be run again after the rules change, because the hosts run the
+installed copy, not the synced one. That is the same as the telemetry. To fetch an
+archive back, unpack it on the host from Chopin:
+
+    ssh bigfoot.local cat …/ID.tar.zst | zstd -dc | tar -x
+
+Tests: `testvm/test2/tests/test_janitor.py`, which runs in `t2 self-test`.

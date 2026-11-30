@@ -1,0 +1,123 @@
+# testvm/janitor's rules (docs/design/janitor.md).  Tab-separated:
+#   glob    kind    keep    action  dest    [hosts] [note]
+# glob: each matching directory is a unit (~ and {HOME} are the hosts' /home/m).  The FIRST
+#   rule that matches a path decides it, so exceptions go above the general rule.
+# kind: record (a run's evidence), cache (rebuildable), leftover (finished work), parked
+#   (paused work), infra (needed, never cleaned: action keep).
+# keep: comma-separated, the unit stays while ANY holds: days=N (changed in the last N days),
+#   hours=N, newest=N (the N most recently changed of this rule's units), fails (a
+#   BackShot2 case whose newest row in its run is not PASS, until a later PASS of the case or
+#   `janitor release`); "-" for none.  Always, whatever the rule: protected paths (the
+#   script's PROTECTED), mounts inside, open files, processes naming it, the hold list and
+#   .janitor-hold, anything changed in the last 6 h.
+# action: archive-then-delete (to Bigfoot DEST, the local copy deleted once Bigfoot's copy is
+#   sha256-verified), archive-only, delete (kind cache only), keep, report.
+# dest: results (DantePool/backotter-results) or attic (DantePool/backotter-attic); - otherwise.
+# hosts: comma-separated globs of host names (default *).
+
+# ---- infrastructure: never cleaned (documents them, so the plan's "unclassified" means something)
+/bkoscratch/work	infra	-	keep	-	*	~/backotter-work (bind-mounted on chopin)
+/bkoscratch/tools	infra	-	keep	-
+/bkoscratch/build-cache	infra	-	keep	-
+/bkoscratch/dragonfly-cross	infra	-	keep	-
+/bkoscratch/holt-ref	infra	-	keep	-
+/bkoscratch/compare-disks	infra	-	keep	-
+/bkoscratch/compare-freebsd	infra	-	keep	-
+/bkoscratch/rescue-build	infra	-	keep	-
+/bkoscratch/wear	infra	-	keep	-
+/bkoscratch/tmp	infra	-	keep	-
+/bkoscratch/vms-bko-build	infra	-	keep	-
+/bkoscratch/sculpt-update	infra	-	keep	-
+/bkoscratch/archive	infra	-	keep	-
+/bkoscratch/cutover-*	infra	-	keep	-	*	the Cutover lane's
+/bkoscratch/relink-*	infra	-	keep	-	*	vm-store relink asides (the Cutover lane decides)
+/bkoscratch/bs2slim	infra	-	keep	-
+/bkoscratch/rebuild	infra	-	keep	-
+/bkoscratch/rebuild-inputs	infra	-	keep	-	*	installer ISOs; chopin's is the source the others copy from
+/bkoscratch/holttest1d/rescuer	infra	-	keep	-
+/bkoscratch/holttest1d/bin	infra	-	keep	-
+/bkoscratch/holttest1d/queue	infra	-	keep	-
+/bkoscratch/zfsimg-*	infra	-	keep	-
+/bkoscratch/backshot2/bin*	infra	-	keep	-	*	small; bs2's own binaries
+/bkoscratch/backshot2/logs	infra	-	keep	-
+/bkoscratch/test2/cache	infra	-	keep	-
+/bkoscratch/test2/holt-bin	infra	-	keep	-
+{HOME}/backotter-work/bs2all-wt	infra	-	keep	-	*	BS2_WT of BackShot2All
+{HOME}/backotter-work/bs2-wt	infra	-	keep	-
+{HOME}/backotter-work/bko-bin	infra	-	keep	-
+{HOME}/backotter-work/holt-bin	infra	-	keep	-
+{HOME}/backotter-work/cmp-bin	infra	-	keep	-
+{HOME}/backotter-work/img-media	infra	-	keep	-
+{HOME}/backotter-work/tools	infra	-	keep	-
+{HOME}/backotter-work/t2	infra	-	keep	-
+{HOME}/backotter-work/logs	infra	-	keep	-
+{HOME}/backotter-work/server	infra	-	keep	-
+{HOME}/backotter-work/stictest1	infra	-	keep	-
+{HOME}/backotter-work/netbsd-tools	infra	-	keep	-
+{HOME}/backotter-work/holt-cross	infra	-	keep	-
+{HOME}/backotter-work/dragonfly-cross	infra	-	keep	-
+{HOME}/backotter-work/build-cache	infra	-	keep	-
+{HOME}/backotter-work/test2	infra	-	keep	-
+{HOME}/backotter-work/tmp	infra	-	keep	-
+
+# ---- records: a run's evidence, archived after 7 days, a BackShot2 case kept while it FAILs
+/bkoscratch/backshot2/*-t[0-9]/*	record	days=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs)
+/bkoscratch/holttest1d/*-bin	leftover	days=7	archive-then-delete	attic	*	a run's own bko-holt build
+/bkoscratch/holttest1d/build-holt-*	leftover	days=7	archive-then-delete	attic
+/bkoscratch/holttest1d/*	record	days=7	archive-then-delete	results	*	t2h-* and hand runs
+/bkoscratch/test2/failed/*	record	days=14	archive-then-delete	results
+/bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
+/bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results
+/bkoscratch/test2/h1-raw-*	record	days=7	archive-then-delete	results
+
+# ---- rebuildable caches: deleted
+/bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold
+/bkoscratch/bko-audit/cache/target	cache	days=14	delete	-	*	cargo build output
+/bkoscratch/bko-audit/cache/gocache	cache	days=14	delete	-	*	go build cache
+/bkoscratch/bko-audit/cache/*	infra	-	keep	-	*	downloads (cargo-home, gomod)
+/bkoscratch/bko-audit/src	infra	-	keep	-
+
+# ---- parked work: archived, then deleted (fetch back from the attic to resume)
+/bkoscratch/kdl-k1	parked	days=2	archive-then-delete	attic	*	KDE Linux, paused to 2027-01-11
+{HOME}/backotter-work/kdl-k1-*	parked	days=2	archive-then-delete	attic
+
+# ---- leftovers of finished work: archived after 3 days (named) or 14-21 days (by shape)
+/bkoscratch/imgspeed*	leftover	days=3	archive-then-delete	attic
+/bkoscratch/bs2fix*	leftover	days=3	archive-then-delete	attic
+/bkoscratch/prepog-*	leftover	days=3	archive-then-delete	attic
+/bkoscratch/prep-og-*	leftover	days=3	archive-then-delete	attic
+{HOME}/backotter-work/imgspeed*-wt	leftover	days=3	archive-then-delete	attic
+{HOME}/backotter-work/*-wt	leftover	days=21	archive-then-delete	attic	*	a branch's run copy
+{HOME}/backotter-work/*-scratch	leftover	days=14	archive-then-delete	attic
+{HOME}/backotter-work/roundrel*	leftover	newest=2,days=14	archive-then-delete	attic	*	a release round's outputs
+{HOME}/backotter-work/holt-bin.prev-*	leftover	newest=2,days=14	archive-then-delete	attic
+{HOME}/backotter-work/bko-bin.*	leftover	days=14	archive-then-delete	attic
+{HOME}/backotter-work/rel[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/rel[0-9]*-s[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/bko-rel*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/forkpush-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/forkaudit-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/push-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/holtpromote-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/*-holt	leftover	days=14	archive-then-delete	attic	*	a fix's bko-holt build
+/bkoscratch/*-holt[0-9]	leftover	days=14	archive-then-delete	attic
+/bkoscratch/holt-guix	leftover	days=14	archive-then-delete	attic
+/bkoscratch/rebuild-*	leftover	days=14	archive-then-delete	attic	*	a guest rebuild's scratch (not rebuild-inputs: protected)
+/bkoscratch/zbm-z[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/u[0-9]-ubuntu-core	leftover	days=14	archive-then-delete	attic
+/bkoscratch/uc-u[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/pve-p[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/pika-p[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/slk-s[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/steamos-s[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/pclos-pc[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/anduinos-a[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/o6-scratch	leftover	days=14	archive-then-delete	attic
+/bkoscratch/aeon-plumb	leftover	days=14	archive-then-delete	attic
+/bkoscratch/ra7-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/freeze-rel*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/sparse-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/zfs244-t2	leftover	days=14	archive-then-delete	attic
+/bkoscratch/rt10j-t2	leftover	days=14	archive-then-delete	attic
+/bkoscratch/geli2-build	leftover	days=14	archive-then-delete	attic
+/bkoscratch/*-wt	leftover	days=21	archive-then-delete	attic

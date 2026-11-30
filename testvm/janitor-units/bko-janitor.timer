@@ -1,0 +1,13 @@
+# testvm/janitor's nightly timer (docs/design/janitor.md): 00:30 packs and forwards, 05:45
+# finishes what Bigfoot verified overnight (deletes the local copies) and forwards the rest.
+[Unit]
+Description=BackOtter retention janitor, twice a night
+
+[Timer]
+OnCalendar=*-*-* 00:30
+OnCalendar=*-*-* 05:45
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

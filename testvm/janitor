@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""The farm's retention janitor (docs/design/janitor.md).  Rules in janitor-rules.tsv
+beside this script (BKO_JANITOR_RULES) say what each path is and how long it stays.
+
+On a host (as root; the nightly bko-janitor.timer runs `host nightly`):
+  janitor host plan     [--json]        what this host would archive and delete, with sizes,
+                                        and what no rule covers (a dry run: changes nothing)
+  janitor host run      [--max-gib N]   finish, then pack, then delete rebuildable caches
+  janitor host finish                   delete the units whose archive Bigfoot has verified
+  janitor host forward  [--until HH:MM] (the bigfoot-link host) staged archives to Bigfoot
+  janitor host nightly                  finish, run, forward (bigfoot-link host), finish, report
+  janitor host report                   disk use against the alarm, holds, backlog
+  janitor hold PATH... | release PATH...  triage list: hold keeps a path (glob) whatever its age;
+                                        release lets a FAIL-held record go
+On the Mac:
+  janitor farm plan|report|run|finish|forward|nightly [--hosts a,b] [--save DIR]
+  janitor farm install [--timer]        copy the janitor to every host (/usr/local/lib/bko-janitor)
+
+A unit is never touched while: it is (or holds, or sits inside) a protected path; a mount
+point is inside it; a process has a file, cwd or root in it (lsof) or names it on its
+command line; anything in it changed in the last --min-idle-hours (6); it is on the hold
+list or has a .janitor-hold file; or the rule's keep says so.  Archives are tar --sparse |
+zstd, sha256 summed on the way; the local copy goes only after Bigfoot's copy is verified
+(a receipt from the forwarder) and the unit is unchanged since it was packed.  `delete`
+is for rebuildable caches alone.  Exit 0, 1 when something failed, 2 on bad usage."""
+
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("BKO_JANITOR_HOME", "/home/m")
+ROOT = os.environ.get("BKO_JANITOR_ROOT", "/bkoscratch/janitor")
+RULES = os.environ.get("BKO_JANITOR_RULES", os.path.join(HERE, "janitor-rules.tsv"))
+HOSTNAME = os.environ.get("BKO_JANITOR_HOST") or os.uname().nodename.split(".")[0]
+# Where archives are staged: a local path on the bigfoot-link host, SSH:PATH elsewhere (D2).
+STAGE = os.environ.get("BKO_JANITOR_STAGE", "m@chopin.local:/bkoscratch/janitor/stage")
+RECEIPTS = os.environ.get("BKO_JANITOR_RECEIPTS", "m@chopin.local:/bkoscratch/janitor/receipts")
+# Bigfoot's archive datasets (outside bt, so not in the gmk backups); SSH:PATH or a local path.
+BIGFOOT = os.environ.get("BKO_JANITOR_BIGFOOT", "m@bigfoot.local:/media/DantePool")
+NETUSER = os.environ.get("BKO_JANITOR_NETUSER", "m")   # ssh and rsync run as this user
+BWLIMIT_KB = int(os.environ.get("BKO_JANITOR_BWLIMIT", "30000"))   # KiB/s, both hops
+ALARM_PCT = int(os.environ.get("BKO_JANITOR_ALARM_PCT", "85"))
+FLOOR_GIB = int(os.environ.get("BKO_JANITOR_FLOOR_GIB", "80"))     # free GiB the alarm also wants
+STAGE_FLOOR_GIB = int(os.environ.get("BKO_JANITOR_STAGE_FLOOR_GIB", "60"))
+DEST_SETS = {"results": "backotter-results", "attic": "backotter-attic"}
+KINDS = ("record", "cache", "leftover", "parked", "infra")
+ACTIONS = ("archive-then-delete", "delete", "archive-only", "keep", "report")
+GIB = 1 << 30
+
+# Never a unit, never inside one, never holding one: whatever the rules say.
+PROTECTED = [
+    "/bkoscratch/vms", "/bkoscratch/bko-store", "/bkoscratch/bko-cache", "/bkoscratch/vms-sata",
+    "/bkoscratch/fast", "/bkoscratch/backshot2/sources", "/bkoscratch/backshot2/rescuer-state",
+    "/bkoscratch/backshot2/runs", "/bkoscratch/test2/img-pin", "/bkoscratch/test2/ledger",
+    "/bkoscratch/test2/runs", "/bkoscratch/holttest1d/rescuer", "/bkoscratch/holttest1d/bin",
+    "/bkoscratch/holttest1d/queue", "/bkoscratch/rebuild-inputs", "/bkoscratch/imgbuild",
+    "/bkoscratch/work/vms", "/bkoscratch/work/images", "/bkoscratch/janitor", "/mnt/bko-ram",
+    "{HOME}/backotter-work/vms", "{HOME}/backotter-work/images", "{HOME}/backotter-work/testvm",
+    "{HOME}/backotter-work/stick", "{HOME}/backotter-work/janitor",
+]
+
+
+class Usage(Exception):
+    pass
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def expand(p):
+    p = p.replace("{HOME}", HOME)
+    return HOME + p[1:] if p == "~" or p.startswith("~/") else p
+
+
+def protected():
+    return [os.path.normpath(expand(p)) for p in PROTECTED + os.environ.get("BKO_JANITOR_PROTECT", "").split(":") if p]
+
+
+def related(a, b):
+    """a equals b, or one is inside the other."""
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+# ---- rules -------------------------------------------------------------------------------
+
+def parse_keep(s):
+    keep = {}
+    for part in filter(None, (x.strip() for x in s.split(","))):
+        if part == "-":
+            continue
+        if part == "fails":
+            keep["fails"] = True
+            continue
+        k, _, v = part.partition("=")
+        if k not in ("days", "newest", "hours") or not v.isdigit():
+            raise Usage(f"bad keep {part!r}: days=N, hours=N, newest=N or fails")
+        keep[k] = int(v)
+    return keep
+
+
+def load_rules(path=None):
+    rules = []
+    with open(path or RULES) as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) < 5:
+                raise Usage(f"{path or RULES}:{n}: want glob kind keep action dest [hosts] [note]")
+            g, kind, keep, action, dest = (c.strip() for c in cols[:5])
+            hosts = cols[5].strip() if len(cols) > 5 else "*"
+            if kind not in KINDS or action not in ACTIONS:
+                raise Usage(f"{path or RULES}:{n}: kind {kind!r} or action {action!r} unknown")
+            if action.startswith("archive") and dest not in DEST_SETS:
+                raise Usage(f"{path or RULES}:{n}: an archive needs dest results or attic")
+            if action == "delete" and kind != "cache":
+                raise Usage(f"{path or RULES}:{n}: delete is for rebuildable caches (kind cache) only")
+            rules.append({"line": n, "glob": expand(g), "kind": kind, "keep": parse_keep(keep),
+                          "action": action, "dest": dest, "hosts": hosts,
+                          "note": cols[6].strip() if len(cols) > 6 else ""})
+    return rules
+
+
+def host_ok(rule, host):
+    return any(fnmatch.fnmatch(host, h.strip()) for h in rule["hosts"].split(","))
+
+
+def static_prefix(g):
+    out = []
+    for c in g.split("/"):
+        if any(ch in c for ch in "*?["):
+            break
+        out.append(c)
+    return "/".join(out) or "/"
+
+
+# ---- facts about the host ----------------------------------------------------------------
+
+def mounts():
+    out = []
+    try:
+        with open(os.environ.get("BKO_JANITOR_MOUNTS_FILE", "/proc/self/mounts")) as f:
+            for line in f:
+                out.append(line.split()[1].replace("\\040", " "))
+    except OSError:
+        pass
+    return out
+
+
+def open_paths():
+    """Every path a process has open, as its cwd, root or a file (lsof), plus /proc's cwds."""
+    paths = set()
+    if os.environ.get("BKO_JANITOR_OPEN_FILE"):          # tests
+        with open(os.environ["BKO_JANITOR_OPEN_FILE"]) as f:
+            return {l.strip() for l in f if l.strip()}
+    try:
+        r = subprocess.run(["lsof", "-nP", "-w", "-Fn"], capture_output=True, text=True, timeout=600)
+        paths.update(l[1:] for l in r.stdout.splitlines() if l.startswith("n/"))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for p in glob.glob("/proc/[0-9]*"):
+        for k in ("cwd", "root"):
+            try:
+                t = os.readlink(f"{p}/{k}")
+                if t != "/":
+                    paths.add(t)
+            except OSError:
+                pass
+    return paths
+
+
+def cmdlines():
+    if os.environ.get("BKO_JANITOR_CMDLINE_FILE"):       # tests
+        with open(os.environ["BKO_JANITOR_CMDLINE_FILE"]) as f:
+            return [l.strip() for l in f if l.strip()]
+    out = []
+    me = os.getpid()
+    for p in glob.glob("/proc/[0-9]*"):
+        if p.endswith(f"/{me}"):
+            continue
+        try:
+            with open(f"{p}/cmdline", "rb") as f:
+                out.append(f.read().replace(b"\0", b" ").decode(errors="replace"))
+        except OSError:
+            pass
+    return out
+
+
+def scan(path):
+    """(bytes on disk, files, newest mtime) of a tree, one filesystem, inodes once."""
+    seen, used, n, newest = set(), 0, 0, 0.0
+    try:
+        dev = os.lstat(path).st_dev
+    except OSError:
+        return 0, 0, 0.0
+    stack = [path]
+    while stack:
+        d = stack.pop()
+        try:
+            st = os.lstat(d)
+        except OSError:
+            continue
+        newest = max(newest, st.st_mtime)
+        if (st.st_dev, st.st_ino) not in seen:
+            seen.add((st.st_dev, st.st_ino))
+            used += st.st_blocks * 512
+        n += 1
+        if os.path.isdir(d) and not os.path.islink(d) and st.st_dev == dev:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        stack.append(e.path)
+            except OSError:
+                pass
+    return used, n, newest
+
+
+def read_list(name):
+    try:
+        with open(os.path.join(ROOT, name)) as f:
+            return [expand(l.strip()) for l in f if l.strip() and not l.startswith("#")]
+    except OSError:
+        return []
+
+
+_VERDICTS = {}
+
+
+def verdict_index(base):
+    """{case: [(run, t, verdict)]} of every row in BASE/runs/*/*.jsonl, read once."""
+    if base not in _VERDICTS:
+        idx = {}
+        for f in glob.glob(os.path.join(base, "runs", "*", "*.jsonl")):
+            run = os.path.basename(os.path.dirname(f))
+            try:
+                with open(f) as fh:
+                    for line in fh:
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(r, dict) and r.get("case") and r.get("verdict"):
+                            idx.setdefault(r["case"], []).append((run, str(r.get("t", "")), r["verdict"]))
+            except OSError:
+                pass
+        _VERDICTS[base] = idx
+    return _VERDICTS[base]
+
+
+def bs2_verdict(unit):
+    """A BackShot2 case dir RUN-tN/CASE: its verdict from runs/RUN/*.jsonl (the newest row),
+    FIXED when a later PASS of the same case (a replay, any run) followed a FAIL.  None when
+    no row of RUN names it."""
+    case, parent = os.path.basename(unit), os.path.basename(os.path.dirname(unit))
+    base = os.path.dirname(os.path.dirname(unit))
+    run = parent.rsplit("-t", 1)[0] if "-t" in parent else parent
+    rows = [(r == run, t, v) for r, t, v in verdict_index(base).get(case, [])]
+    own = [r for r in rows if r[0]]
+    if not own:
+        return None
+    v = sorted(own, key=lambda r: r[1])[-1][2]
+    if v != "PASS":
+        last = max(r[1] for r in own)
+        if any(r[2] == "PASS" and r[1] > last for r in rows):
+            return "FIXED"
+    return v
+
+
+# ---- the plan ----------------------------------------------------------------------------
+
+def plan(rules, host=HOSTNAME, now=None, min_idle_hours=6, sizes=True):
+    """Every unit the rules match on this host, with its decision.  A path goes to the first
+    rule that matches it."""
+    now = now or time.time()
+    prot = protected()
+    mts = [m for m in mounts() if m != "/"]
+    opened = open_paths()
+    cmds = cmdlines()
+    holds = read_list("hold.txt")
+    releases = read_list("release.txt")
+    taken, units = set(), []
+    for rule in rules:
+        if not host_ok(rule, host):
+            continue
+        matched = sorted(p for p in glob.glob(rule["glob"]) if os.path.isdir(p) and not os.path.islink(p))
+        per = []
+        for p in matched:
+            p = os.path.normpath(p)
+            if p in taken:
+                continue
+            taken.add(p)
+            u = {"path": p, "rule": rule["line"], "kind": rule["kind"], "action": rule["action"],
+                 "dest": rule["dest"], "keep": None}
+            used, n, newest = scan(p) if sizes or rule["action"] not in ("keep", "report") else (0, 0, 0.0)
+            u.update(bytes=used, files=n, newest=newest, idle_days=round((now - newest) / 86400, 1) if newest else None)
+            per.append(u)
+        # newest=N: the N most recently changed of the rule's units stay
+        if "newest" in rule["keep"]:
+            for u in sorted(per, key=lambda u: u["newest"], reverse=True)[:rule["keep"]["newest"]]:
+                u["keep"] = f"one of the newest {rule['keep']['newest']}"
+        for u in per:
+            p = u["path"]
+            why = u["keep"]
+            if rule["action"] in ("keep", "report"):
+                why = why or rule["action"]
+            elif any(related(p, q) for q in prot):
+                why = "protected path"
+            elif any(m.startswith(p + "/") or m == p for m in mts):
+                why = "a mount point is inside it"
+            elif any(o == p or o.startswith(p + "/") for o in opened):
+                why = "in use: a process has a file in it"
+            elif any(p in c or (len(os.path.basename(p)) >= 8 and os.path.basename(p) in c) for c in cmds):
+                why = "in use: a process names it"
+            elif os.path.exists(os.path.join(p, ".janitor-hold")) or any(fnmatch.fnmatch(p, h) for h in holds):
+                why = "held (triage list or .janitor-hold)"
+            elif u["newest"] and now - u["newest"] < min_idle_hours * 3600:
+                why = f"changed in the last {min_idle_hours} h"
+            elif "days" in rule["keep"] and u["newest"] and now - u["newest"] < rule["keep"]["days"] * 86400:
+                why = f"younger than {rule['keep']['days']} days"
+            elif "hours" in rule["keep"] and u["newest"] and now - u["newest"] < rule["keep"]["hours"] * 3600:
+                why = f"younger than {rule['keep']['hours']} h"
+            elif rule["keep"].get("fails") and not (os.path.exists(os.path.join(p, ".janitor-release"))
+                                                    or any(fnmatch.fnmatch(p, h) for h in releases)):
+                v = bs2_verdict(p)
+                if v is None:
+                    why = "no verdict found for it (held as triage)"
+                elif v not in ("PASS", "FIXED"):
+                    why = f"verdict {v}, not fixed (held as triage)"
+            u["keep"] = why
+            units.append(u)
+    return units, taken
+
+
+def unclassified(taken, rules, tops=None):
+    """Top-level dirs no rule reaches and no protected path covers (report only)."""
+    out = []
+    tops = tops or os.environ.get("BKO_JANITOR_TOPS", "/bkoscratch:{HOME}/backotter-work").split(":")
+    for t in tops:
+        t = expand(t)
+        for p in sorted(glob.glob(t + "/*")):
+            if not os.path.isdir(p) or os.path.islink(p):
+                continue
+            if any(related(p, q) for q in taken) or any(related(p, q) for q in protected()):
+                continue
+            if any(fnmatch.fnmatch(p, r["glob"]) or related(p, static_prefix(r["glob"])) and static_prefix(r["glob"]) != t
+                   for r in rules):
+                continue
+            out.append(p)
+    return out
+
+
+def gib(b):
+    return f"{b / GIB:7.1f}G"
+
+
+def show_plan(units, extra, as_json=False):
+    if as_json:
+        print(json.dumps({"host": HOSTNAME, "units": units, "unclassified": extra}, indent=1))
+        return
+    tot = {}
+    say(f"# janitor plan on {HOSTNAME}, {time.strftime('%Y-%m-%d %H:%M')}: action, size, idle days, path (rule line)")
+    for u in sorted(units, key=lambda u: (u["keep"] is not None, u["action"], -u["bytes"])):
+        verb = ("keep: " + u["keep"]) if u["keep"] else ("would " + u["action"] + (" -> " + u["dest"] if u["action"].startswith("archive") else ""))
+        say(f"{gib(u['bytes'])} {str(u['idle_days']):>6}d  {u['path']}  [{u['kind']} r{u['rule']}]  {verb}")
+        k = "kept" if u["keep"] else u["action"]
+        tot[k] = tot.get(k, 0) + u["bytes"]
+    for p in extra:
+        say(f"      ?        {p}  [unclassified: no rule, left alone]")
+    say("# totals: " + ", ".join(f"{k} {v / GIB:.1f} GiB" for k, v in sorted(tot.items())))
+
+
+# ---- transport -----------------------------------------------------------------------------
+
+def remote(spec):
+    """(ssh target or None, path) of SSH:PATH or a local path."""
+    if ":" in spec and not spec.startswith("/"):
+        h, _, p = spec.partition(":")
+        return h, p
+    return None, spec
+
+
+def as_net(cmd):
+    if os.geteuid() == 0 and NETUSER and NETUSER != "root":
+        return ["runuser", "-u", NETUSER, "--"] + cmd
+    return cmd
+
+
+def sh_at(target, script, **kw):
+    if target is None:
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, **kw)
+    return subprocess.run(as_net(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", target, script]),
+                          capture_output=True, text=True, **kw)
+
+
+def free_gib(spec):
+    t, p = remote(spec)
+    if t is None:
+        os.makedirs(p, exist_ok=True)
+        st = os.statvfs(p)
+        return st.f_bavail * st.f_frsize / GIB
+    r = sh_at(t, f"mkdir -p {shlex.quote(p)} && df -Pk {shlex.quote(p)} | tail -1")
+    try:
+        return int(r.stdout.split()[3]) / (1 << 20)
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def sha_of(target, path):
+    """The sha256 of PATH where it lies (hex, or '' when unreadable)."""
+    if target is None:
+        h = hashlib.sha256()
+        try:
+            with open(path, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+        except OSError:
+            return ""
+        return h.hexdigest()
+    r = sh_at(target, f"nice -n 19 sha256sum {shlex.quote(path)}")
+    return r.stdout.split()[0] if r.returncode == 0 and r.stdout else ""
+
+
+GNU_TAR = b"GNU" in subprocess.run(["tar", "--version"], capture_output=True).stdout
+
+
+def unit_id(path, stamp):
+    return stamp + "-" + path.strip("/").replace("/", "_")
+
+
+def pack(u, stamp, stage=None):
+    """tar | zstd of the unit into STAGE/HOST/ID.tar.zst with ID.sha256 and ID.json; the sum
+    taken on the way and checked again where it landed.  Returns the pending record or None."""
+    stage = stage or STAGE
+    t, sp = remote(stage)
+    d = f"{sp}/{HOSTNAME}"
+    uid = unit_id(u["path"], stamp)
+    part, final = f"{d}/.{uid}.tar.zst.part", f"{d}/{uid}.tar.zst"
+    parent, name = os.path.split(u["path"])
+    flags = ["--sparse", "--one-file-system", "--warning=no-file-ignored"] if GNU_TAR else ["--one-file-system"]
+    tar = subprocess.Popen(["tar"] + flags + ["-C", parent, "-cf", "-", name], stdout=subprocess.PIPE)
+    zst = subprocess.Popen(["zstd", "-q", "-T2", "-3", "-c"], stdin=tar.stdout, stdout=subprocess.PIPE)
+    tar.stdout.close()
+    if t is None:
+        os.makedirs(d, exist_ok=True)
+        sink = subprocess.Popen(["dd", f"of={part}", "bs=1M", "status=none"], stdin=subprocess.PIPE)
+    else:
+        sink = subprocess.Popen(as_net(["ssh", "-o", "BatchMode=yes", t,
+                                        f"mkdir -p {shlex.quote(d)} && cat > {shlex.quote(part)}"]),
+                                stdin=subprocess.PIPE)
+    h, n, t0 = hashlib.sha256(), 0, time.time()
+    ok = True
+    try:
+        while True:
+            b = zst.stdout.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+            sink.stdin.write(b)
+            n += len(b)
+            ahead = n / (BWLIMIT_KB * 1024) - (time.time() - t0)
+            if ahead > 0:
+                time.sleep(ahead)
+    except BrokenPipeError:
+        ok = False
+    sink.stdin.close()
+    rc = (tar.wait(), zst.wait(), sink.wait())
+    sha = h.hexdigest()
+    meta = {"host": HOSTNAME, "path": u["path"], "kind": u["kind"], "dest": u["dest"], "rule": u["rule"],
+            "bytes_on_disk": u["bytes"], "files": u["files"], "newest": u["newest"], "sha256": sha,
+            "archive_bytes": n, "id": uid, "stamp": stamp, "action": u["action"]}
+    q = shlex.quote
+    if not ok or any(rc):
+        sh_at(t, f"rm -f {q(part)}")
+        say(f"pack FAILED {u['path']}: tar/zstd/sink exit {rc}")
+        return None
+    got = sha_of(t, part)
+    if got != sha:
+        sh_at(t, f"rm -f {q(part)}")
+        say(f"pack FAILED {u['path']}: the staged copy's sum differs ({got[:16]} != {sha[:16]})")
+        return None
+    js = json.dumps(meta)
+    r = sh_at(t, f"cd {q(d)} && printf '%s  %s\\n' {q(sha)} {q(uid + '.tar.zst')} > {q(uid + '.sha256')} && "
+                 f"printf '%s\\n' {q(js)} > {q(uid + '.json')} && mv {q(part)} {q(final)}")
+    if r.returncode:
+        say(f"pack FAILED {u['path']}: {r.stderr.strip()}")
+        return None
+    return meta
+
+
+def pending_dir():
+    return os.path.join(ROOT, "pending")
+
+
+# ---- the host half -----------------------------------------------------------------------
+
+def lock():
+    import fcntl
+    os.makedirs(ROOT, exist_ok=True)
+    f = open(os.path.join(ROOT, ".lock"), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Usage("another janitor holds " + os.path.join(ROOT, ".lock"))
+    return f
+
+
+GNU_RM = subprocess.run(["rm", "--one-file-system", "-f", "/nonexistent-janitor-probe"],
+                        capture_output=True).returncode == 0
+
+
+def rm_tree(p):
+    if any(m.startswith(p + "/") for m in mounts()):
+        return False
+    if GNU_RM:
+        r = subprocess.run(["rm", "-rf", "--one-file-system", "--", p], capture_output=True, text=True)
+    else:
+        shutil.rmtree(p, ignore_errors=True)
+    return not os.path.exists(p)
+
+
+def tidy_parent(p, rules):
+    """rmdir the unit's parent when it is now empty and below its rule's fixed prefix."""
+    par = os.path.dirname(p)
+    if par in protected():
+        return
+    for r in rules:
+        sp = static_prefix(r["glob"])
+        if fnmatch.fnmatch(p, r["glob"]) and par != sp and par.startswith(sp + "/"):
+            try:
+                os.rmdir(par)
+            except OSError:
+                pass
+            return
+
+
+def do_run(rules, max_gib=150, min_idle_hours=6, dry=False):
+    units, _ = plan(rules, min_idle_hours=min_idle_hours)
+    os.makedirs(pending_dir(), exist_ok=True)
+    pend = {json.load(open(f))["path"] for f in glob.glob(pending_dir() + "/*.json")}
+    only = load_only()
+    stamp = time.strftime("%Y%m%d")
+    budget, bad, freed, packed = max_gib * GIB, 0, 0, 0
+    for u in sorted((u for u in units if not u["keep"]), key=lambda u: u["newest"]):
+        if u["action"] == "delete":
+            if dry:
+                say(f"would delete {u['path']} ({u['bytes'] / GIB:.1f} GiB)")
+                continue
+            if rm_tree(u["path"]):
+                freed += u["bytes"]
+                say(f"deleted {u['path']} ({u['bytes'] / GIB:.1f} GiB, rebuildable {u['kind']})")
+                tidy_parent(u["path"], rules)
+            else:
+                bad += 1
+                say(f"delete FAILED {u['path']}")
+            continue
+        if not u["action"].startswith("archive") or u["path"] in pend:
+            continue
+        if u["action"] == "archive-only" and only.get(u["path"]) == u["newest"]:
+            continue
+        if packed + u["bytes"] > budget:
+            say(f"later: {u['path']} ({u['bytes'] / GIB:.1f} GiB): over tonight's --max-gib {max_gib}")
+            continue
+        room = free_gib(STAGE)
+        if room - u["bytes"] / GIB < STAGE_FLOOR_GIB:
+            say(f"later: {u['path']}: staging has {room:.0f} GiB free, floor {STAGE_FLOOR_GIB}")
+            continue
+        if dry:
+            say(f"would pack {u['path']} ({u['bytes'] / GIB:.1f} GiB) -> {u['dest']}")
+            continue
+        m = pack(u, stamp)
+        if not m:
+            bad += 1
+            continue
+        packed += u["bytes"]
+        say(f"packed {u['path']} ({u['bytes'] / GIB:.1f} GiB -> {m['archive_bytes'] / GIB:.1f} GiB staged, sha256 {m['sha256'][:12]})")
+        with open(os.path.join(pending_dir(), m["id"] + ".json"), "w") as f:
+            json.dump(m, f)
+    say(f"run: freed {freed / GIB:.1f} GiB by deletes, packed {packed / GIB:.1f} GiB, {bad} failed")
+    return 1 if bad else 0
+
+
+def load_only():
+    try:
+        with open(os.path.join(ROOT, "archived-only.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def receipt(uid):
+    t, p = remote(RECEIPTS)
+    r = sh_at(t, f"cat {shlex.quote(p + '/' + HOSTNAME + '/' + uid + '.json')}")
+    if r.returncode:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def do_finish(rules, dry=False):
+    bad, freed = 0, 0
+    units = None
+    for f in sorted(glob.glob(pending_dir() + "/*.json")):
+        m = json.load(open(f))
+        rc = receipt(m["id"])
+        if not rc:
+            say(f"waiting: {m['path']}: Bigfoot has no verified copy yet")
+            continue
+        if rc.get("sha256") != m["sha256"] or not rc.get("verified"):
+            say(f"NOT deleting {m['path']}: the receipt's sum {rc.get('sha256', '')[:12]} isn't the packed {m['sha256'][:12]}")
+            bad += 1
+            continue
+        if m.get("action") == "archive-only":
+            only = load_only()
+            only[m["path"]] = m["newest"]
+            with open(os.path.join(ROOT, "archived-only.json"), "w") as fh:
+                json.dump(only, fh)
+            say(f"archived (kept here): {m['path']} at {rc.get('where')}")
+            os.unlink(f)
+            continue
+        if not os.path.exists(m["path"]):
+            os.unlink(f)
+            continue
+        used, n, newest = scan(m["path"])
+        if n != m["files"] or newest > m["newest"] + 1:
+            say(f"changed since packing, kept (packs again next run): {m['path']}")
+            os.unlink(f)
+            continue
+        if units is None:
+            units, _ = plan(rules, sizes=False, min_idle_hours=0)
+        live = [u for u in units if u["path"] == m["path"] and u["keep"] and u["keep"].startswith(("in use", "held", "changed"))]
+        if live:
+            say(f"kept for now: {m['path']}: {live[0]['keep']}")
+            continue
+        if dry:
+            say(f"would delete {m['path']} (archived at {rc.get('where')})")
+            continue
+        if rm_tree(m["path"]):
+            freed += used
+            say(f"deleted {m['path']} ({used / GIB:.1f} GiB): archived at {rc.get('where')}, sha256 verified")
+            tidy_parent(m["path"], rules)
+            os.unlink(f)
+        else:
+            bad += 1
+            say(f"delete FAILED {m['path']}")
+    say(f"finish: freed {freed / GIB:.1f} GiB")
+    return 1 if bad else 0
+
+
+def do_forward(until=None, dry=False):
+    """On the bigfoot-link host: every staged archive to Bigfoot, its sum checked there,
+    a receipt written, then the staged copy removed."""
+    t, sp = remote(STAGE)
+    if t is not None:
+        raise Usage("forward runs on the host that holds the stage (BKO_JANITOR_STAGE a local path)")
+    _, rp = remote(RECEIPTS)
+    bt, bp = remote(BIGFOOT)
+    q = shlex.quote
+    bad = sent = 0
+    for js in sorted(glob.glob(f"{sp}/*/*.json")):
+        if until and time.strftime("%H:%M") >= until and time.strftime("%H:%M") < "12:00":
+            say(f"forward: past {until}, the rest waits for the next night")
+            break
+        m = json.load(open(js))
+        f = js[:-5] + ".tar.zst"
+        if not os.path.exists(f):
+            continue
+        dest = f"{bp}/{DEST_SETS[m['dest']]}/janitor/{m['host']}/{m['stamp'][:6]}"
+        if dry:
+            say(f"would forward {f} -> {dest}")
+            continue
+        if bt is None:
+            os.makedirs(dest, exist_ok=True)
+            r = subprocess.run(["rsync", "-a", f"--bwlimit={BWLIMIT_KB}", f, js, dest + "/"], capture_output=True, text=True)
+        else:
+            sh_at(bt, f"mkdir -p {q(dest)}")
+            r = subprocess.run(as_net(["rsync", "-a", "--partial-dir=.rsync-partial", f"--bwlimit={BWLIMIT_KB}",
+                                       "-e", "ssh -o BatchMode=yes", f, js, f"{bt}:{dest}/"]), capture_output=True, text=True)
+        if r.returncode:
+            say(f"forward FAILED {f}: rsync {r.returncode} {r.stderr.strip()[:200]}")
+            bad += 1
+            continue
+        name = os.path.basename(f)
+        got = sha_of(bt, f"{dest}/{name}")
+        if got != m["sha256"]:
+            say(f"forward FAILED {f}: Bigfoot's copy sums {got[:16]!r}, want {m['sha256'][:16]}")
+            bad += 1
+            continue
+        sh_at(bt, f"cd {q(dest)} && printf '%s  %s\\n' {q(m['sha256'])} {q(name)} >> SHA256SUMS")
+        where = f"{bt + ':' if bt else ''}{dest}/{name}"
+        os.makedirs(f"{rp}/{m['host']}", exist_ok=True)
+        with open(f"{rp}/{m['host']}/{m['id']}.json.tmp", "w") as fh:
+            json.dump({"sha256": m["sha256"], "verified": True, "where": where, "t": time.strftime("%Y-%m-%dT%H:%M:%S")}, fh)
+        os.rename(f"{rp}/{m['host']}/{m['id']}.json.tmp", f"{rp}/{m['host']}/{m['id']}.json")
+        with open(os.path.join(ROOT, "archived.tsv"), "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M')}\t{m['host']}\t{m['path']}\t{m['bytes_on_disk']}\t{m['archive_bytes']}\t{where}\t{m['sha256']}\n")
+        for x in (f, js, js[:-5] + ".sha256"):
+            try:
+                os.unlink(x)
+            except OSError:
+                pass
+        sent += 1
+        say(f"forwarded {m['host']}:{m['path']} -> {where} (sha256 verified on Bigfoot)")
+    say(f"forward: {sent} archives to Bigfoot, {bad} failed")
+    return 1 if bad else 0
+
+
+def disk_use(paths=None):
+    paths = paths or os.environ.get("BKO_JANITOR_DISKS", "/bkoscratch").split(":")
+    out = []
+    for p in paths:
+        p = expand(p)
+        if not os.path.isdir(p):
+            continue
+        st = os.statvfs(p)
+        size, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        pct = round(100 * (size - free) / size) if size else 0
+        out.append({"path": p, "size_gib": round(size / GIB), "free_gib": round(free / GIB), "pct": pct})
+    return out
+
+
+def do_report(rules=None):
+    rc = 0
+    for d in disk_use():
+        alarm = d["pct"] >= ALARM_PCT or d["free_gib"] < FLOOR_GIB
+        say(f"bko-janitor: {'ALARM' if alarm else 'ok'} {HOSTNAME} {d['path']} {d['pct']}% used, "
+            f"{d['free_gib']} GiB free of {d['size_gib']} (alarm at {ALARM_PCT}% or under {FLOOR_GIB} GiB free)")
+        try:   # read by whoever wants it: "ALARM PCT FREE_GIB"
+            os.makedirs("/run/bko-janitor", exist_ok=True)
+            with open("/run/bko-janitor/alarm", "w") as f:
+                f.write(f"{int(alarm)} {d['pct']} {d['free_gib']}\n")
+        except OSError:
+            pass
+        rc = rc or int(alarm)
+    pend = glob.glob(pending_dir() + "/*.json")
+    if pend:
+        say(f"bko-janitor: {len(pend)} archives wait for Bigfoot's receipt")
+    t, sp = remote(STAGE)
+    if t is None and os.path.isdir(sp):
+        staged = glob.glob(f"{sp}/*/*.tar.zst")
+        say(f"bko-janitor: staging holds {len(staged)} archives, {sum(os.path.getsize(x) for x in staged) / GIB:.1f} GiB")
+    if rules is not None:
+        units, _ = plan(rules, sizes=False)
+        held = [u for u in units if u["keep"] and ("held" in u["keep"] or "verdict" in u["keep"])]
+        for u in held:
+            say(f"bko-janitor: held {u['path']}: {u['keep']}")
+    return rc
+
+
+def do_hold(paths, name):
+    os.makedirs(ROOT, exist_ok=True)
+    with open(os.path.join(ROOT, name), "a") as f:
+        for p in paths:
+            f.write(os.path.abspath(expand(p)) + "\n")
+    say(f"{name}: " + " ".join(paths))
+    return 0
+
+
+# ---- the Mac half --------------------------------------------------------------------------
+
+def farm_hosts(only=None):
+    with open(os.path.join(HERE, "hosts.json")) as f:
+        rows = json.load(f)["hosts"]
+    hs = [h for h in rows if h.get("enabled") and h.get("arch", "amd64") == "amd64" and h["name"] != "bigfoot"]
+    if only:
+        want = only.split(",")
+        hs = [h for h in hs if h["name"] in want]
+    return hs
+
+
+LIB = "/usr/local/lib/bko-janitor"
+UNITS = os.path.join(HERE, "janitor-units")
+
+
+def env_for(h):
+    link = "bigfoot-link" in h.get("roles", [])
+    stage = "/bkoscratch/janitor/stage" if link else "m@chopin.local:/bkoscratch/janitor/stage"
+    rec = "/bkoscratch/janitor/receipts" if link else "m@chopin.local:/bkoscratch/janitor/receipts"
+    return (f"BKO_JANITOR_HOST={h['name']}\nBKO_JANITOR_STAGE={stage}\nBKO_JANITOR_RECEIPTS={rec}\n"
+            f"BKO_JANITOR_LINK={'1' if link else '0'}\n")
+
+
+def farm(args):
+    if not args:
+        raise Usage("farm plan|report|run|finish|forward|nightly|install")
+    verb, rest = args[0], args[1:]
+    only = save = None
+    timer = False
+    extra = []
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--hosts":
+            only = rest[i + 1]; i += 2
+        elif rest[i] == "--save":
+            save = rest[i + 1]; i += 2
+        elif rest[i] == "--timer":
+            timer = True; i += 1
+        else:
+            extra.append(rest[i]); i += 1
+    hosts = farm_hosts(only)
+    if verb == "forward":
+        hosts = [h for h in hosts if "bigfoot-link" in h.get("roles", [])]
+    procs = {}
+    for h in hosts:
+        if verb == "install":
+            env = env_for(h)
+            files = [os.path.join(HERE, "janitor"), os.path.join(HERE, "janitor-rules.tsv")] + \
+                sorted(glob.glob(os.path.join(UNITS, "*")))
+            tmp = f"/tmp/bko-janitor-install-{os.getpid()}"
+            subprocess.run(["ssh", h["ssh"], f"mkdir -p {tmp}"], check=True)
+            subprocess.run(["scp", "-q"] + files + [f"{h['ssh']}:{tmp}/"], check=True)
+            script = (f"set -e; sudo -n install -d {LIB} /bkoscratch/janitor; sudo -n chown m:m /bkoscratch/janitor; "
+                      f"sudo -n install -m 755 {tmp}/janitor {LIB}/janitor; sudo -n install -m 644 {tmp}/janitor-rules.tsv {LIB}/; "
+                      f"printf %s {shlex.quote(env)} | sudo -n tee /etc/default/bko-janitor >/dev/null; "
+                      f"sudo -n install -m 644 {tmp}/bko-janitor.service {tmp}/bko-janitor.timer /etc/systemd/system/; "
+                      f"sudo -n systemctl daemon-reload; rm -rf {tmp}; ")
+            if timer:
+                script += "sudo -n systemctl enable --now bko-janitor.timer; systemctl list-timers bko-janitor.timer --no-pager | head -2"
+            procs[h["name"]] = subprocess.Popen(["ssh", h["ssh"], script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            continue
+        cmd = f"sudo -n env $(grep -v '^#' /etc/default/bko-janitor | xargs) nice -n 19 ionice -c3 {LIB}/janitor host {verb} " + \
+            " ".join(shlex.quote(x) for x in extra)
+        procs[h["name"]] = subprocess.Popen(["ssh", h["ssh"], cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    rc = 0
+    for name, p in procs.items():
+        out = p.communicate()[0]
+        rc = rc or p.returncode
+        if save:
+            os.makedirs(save, exist_ok=True)
+            with open(os.path.join(save, f"{'dryrun' if verb == 'plan' else verb}-{name}.txt"), "w") as f:
+                f.write(out)
+        say(f"===== {name} (exit {p.returncode})")
+        sys.stdout.write(out)
+    return rc
+
+
+# ---- main ----------------------------------------------------------------------------------
+
+def opt(rest, name, default, conv=str):
+    if name in rest:
+        i = rest.index(name)
+        v = conv(rest[i + 1])
+        del rest[i:i + 2]
+        return v
+    return default
+
+
+def main(argv):
+    if not argv:
+        raise Usage(__doc__)
+    if argv[0] == "farm":
+        return farm(argv[1:])
+    if argv[0] in ("hold", "release"):
+        return do_hold(argv[1:], "hold.txt" if argv[0] == "hold" else "release.txt")
+    if argv[0] != "host" or len(argv) < 2:
+        raise Usage(__doc__)
+    verb, rest = argv[1], list(argv[2:])
+    dry = "--dry-run" in rest
+    rest = [x for x in rest if x != "--dry-run"]
+    max_gib = opt(rest, "--max-gib", 150, int)
+    idle = opt(rest, "--min-idle-hours", 6, int)
+    until = opt(rest, "--until", None)
+    rules = load_rules(opt(rest, "--rules", None))
+    if verb == "plan":
+        units, taken = plan(rules, min_idle_hours=idle)
+        show_plan(units, unclassified(taken, rules), "--json" in rest)
+        return 0
+    if verb == "report":
+        return do_report(rules)
+    lk = lock()
+    try:
+        if verb == "run":
+            return do_run(rules, max_gib, idle, dry)
+        if verb == "finish":
+            return do_finish(rules, dry)
+        if verb == "forward":
+            return do_forward(until, dry)
+        if verb == "nightly":
+            rc = do_finish(rules, dry)
+            rc |= do_run(rules, max_gib, idle, dry)
+            if os.environ.get("BKO_JANITOR_LINK") == "1":
+                rc |= do_forward(until or "07:30", dry)
+                rc |= do_finish(rules, dry)
+            do_report(rules)
+            return rc
+    finally:
+        lk.close()
+    raise Usage(f"unknown host verb {verb}")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Usage as e:
+        print(f"janitor: {e}", file=sys.stderr)
+        sys.exit(2)

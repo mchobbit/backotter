@@ -24,7 +24,13 @@
 # QEMU writes a pid file (-pidfile), and a shutdown that doesn't end it
 # stops that one PID; the default PORT is 3279 (Bigfoot's slot range).
 # BKO_TESTVM names another testvm/ whose vm-run boots it (a private copy's;
-# default ~/backotter-work/testvm, the synced one).
+# default ~/backotter-work/testvm, the synced one).  RESCUER_DIR=DIR writes
+# the image, its .sha256 and logs in DIR instead of /bkoscratch/holttest1d/
+# rescuer: a new build to try (ht1.sh's HT_RESCUER_IMG, HT_RESCUER_UEFI_IMG)
+# before it replaces the one every run uses (README "Rebuilding the
+# rescuers").  The build fails, keeping NAME.new.qcow2 for a look, when the
+# rebuilt rescuer lacks one of the tools ht1.sh's setup would otherwise
+# install (mkfs.f2fs, mkfs.jfs) or any other it checks for.
 set -euo pipefail
 
 ARCH=amd64
@@ -37,7 +43,7 @@ if [[ $ARCH == arm64 ]]; then
     UEFI=1 PORT=${1:-3279}
 fi
 W=/home/m/backotter-work
-D=/bkoscratch/holttest1d/rescuer
+D=${RESCUER_DIR:-/bkoscratch/holttest1d/rescuer}
 if ((UEFI)); then BASE=ubuntu26-uefi NAME=rescuer-uefi FW=(--uefi); else BASE=debian13 NAME=rescuer FW=(); fi
 [[ $ARCH != arm64 ]] || BASE=ubuntu26-arm64 NAME=rescuer-arm64
 KEY=$W/vms/$BASE/id_ed25519
@@ -141,7 +147,12 @@ REST
 ssh_r reboot || true
 sleep 10
 up
-ssh_r 'modprobe zfs && modprobe 9pnet_virtio && modprobe 9p && echo "kernel $(uname -r), $(zfs version | head -2 | tr "\n" " ")"; for t in mkfs.f2fs mkfs.nilfs2 mdadm cryptsetup lvm mkfs.xfs mkfs.btrfs mkfs.vfat efibootmgr zpool; do command -v $t >/dev/null || echo "MISSING $t"; done' | tee -a "$D/$NAME-build.log"
+check=$(ssh_r 'modprobe zfs && modprobe 9pnet_virtio && modprobe 9p && echo "kernel $(uname -r), $(zfs version | head -2 | tr "\n" " ")"; for t in mkfs.f2fs mkfs.nilfs2 mkfs.jfs mdadm cryptsetup lvm mkfs.xfs mkfs.btrfs mkfs.vfat sgdisk efibootmgr zpool; do command -v $t >/dev/null || echo "MISSING $t"; done; for p in f2fs-tools jfsutils nilfs-tools xfsprogs btrfs-progs zfsutils-linux; do dpkg-query -W -f "\${Package} \${Version}\n" $p; done' 2>&1) || check+=$'\nMISSING (the check itself failed)'
+echo "$check" | tee -a "$D/$NAME-build.log"
+if grep -q '^MISSING' <<<"$check"; then
+    echo "rescuer: a tool is missing: $D/$NAME.new.qcow2 kept, not made $NAME.qcow2 (see $D/$NAME-build.log)" >&2
+    down; exit 1
+fi
 down
 mv "$D/$NAME.new.qcow2" "$D/$NAME.qcow2"
 sha256sum "$D/$NAME.qcow2" | tee "$D/$NAME.qcow2.sha256"

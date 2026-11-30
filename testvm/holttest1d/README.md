@@ -816,7 +816,7 @@ It differs from the plan above in these ways:
   (UEFI; Ubuntu's OpenZFS 2.4).  A UEFI source is rebuilt from the UEFI
   one, as the stick boots in the machine's firmware mode: grub-mkconfig
   writes a UEFI grub.cfg only there.  Build them on one host, copy them
-  to the other.  `HT_VARIANT=img` rebuilds from BackOtter's rescue `.img`
+  to the others ("Rebuilding the rescuers", below).  `HT_VARIANT=img` rebuilds from BackOtter's rescue `.img`
   instead, its `--test` build driven through its serial console: see "The
   rescue image as rescuer: +img".
 - **The share** is 9p, read-only, mounted at `/mnt/share` in the rescuer.
@@ -839,6 +839,44 @@ It differs from the plan above in these ways:
   device UUIDs, LVM's last-writer fields, mount order, usage, zram.
 - `vm-run` takes its SSH port from `SSH_PORT`; `ht1.sh` sets it from
   `HT_PORT`.
+
+### Rebuilding the rescuers
+
+Each rescuer is built once, on one host, and copied to the others, so every
+host runs the same bytes.  The images of 2026-11-05 lacked jfsutils (they
+predate its line in `make-rescuer.sh`), so every run's setup installed it
+from bin/'s deb; the rebuild of 2026-11-30 has every tool the setup checks.
+
+1. Build both into a directory of their own, as root under a reservation
+   (`pick-host --needs rescuer --needs rescuer-uefi --guest debian13
+   --guest ubuntu26-uefi`; ports from the by-hand range):
+
+       cd ~/backotter-work && N=/bkoscratch/holttest1d/rescuer-new-YYYYMMDD &&
+         ./cmp-run.sh --reserve-ssd 16 5 sudo -E env RESCUER_DIR=$N bash testvm/holttest1d/make-rescuer.sh 2697 &&
+         ./cmp-run.sh --reserve-ssd 16 5 sudo -E env RESCUER_DIR=$N bash testvm/holttest1d/make-rescuer.sh --uefi 2696
+
+   Each build log ends with the kernel, OpenZFS and the mkfs packages'
+   versions; a missing tool fails the build.
+2. Try them before anything uses them: HoltTest1 runs with
+   `HT_RESCUER_IMG=$N/rescuer.qcow2` (a BIOS source) and
+   `HT_RESCUER_UEFI_IMG=$N/rescuer-uefi.qcow2` (a UEFI one), and BackShot2
+   tier 1 cases the same way with `BS2_RS_ROOT` a directory of the trial's
+   own, each beside the same run on the current images.  The verdicts and
+   judge outputs should match; `logs/rescuer-setup.log` names every deb the
+   setup installed (none, with both tools in the rescuer).
+3. Promote, host by host, once no QEMU there has a rescuer open (`pgrep -af
+   qemu-system` naming `rescuer`, `t2 batch status`): copy each image in as
+   `NAME.qcow2.new` beside the old one, check its SHA-256, move the old one
+   to `NAME.qcow2.YYYYMMDD` (its build date: not `*.qcow2`, which
+   facts_host.py would list as a rescuer) and the new one into place
+   (`mv`, atomic on the one file system), and write `NAME.qcow2.sha256`
+   with the canonical path, owned by m.
+
+A new rescuer's SHA-256 is in Test2's holt keys (`rescuer/rescuer.qcow2`,
+`rescuer/rescuer-uefi.qcow2`: keys.py `_rescuer_inputs`), so every Linux
+holt cell is re-keyed and runs again; BackShot2's saved rescuer states key on
+the image (its stat and `.sha256`), so each host saves a new one at its next
+case (`ROOT/rescuer-state/`; the old states are left unused).
 
 ## The fitting variants
 

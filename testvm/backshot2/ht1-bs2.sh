@@ -732,9 +732,11 @@ BS2_RS_FRESH='cat >/dev/urandom && perl -e '"'"'open(my $f, ">", "/dev/urandom")
 # The tools ht1.sh's rescuer setup installs from the share when the rescuer
 # lacks them (COMMAND:PACKAGE, its deb $BIN/PACKAGE_*.deb), installed into the
 # saved state instead: each case's setup then finds them, and its disk in RAM
-# never holds the install.  (The Ubuntu 26 UEFI rescuer lacks jfsutils: its
-# install rewrote apt's two caches, man-db's index and the initramfs, ~0.6 GB
-# of each case's overlay and 17 s, cutb-explore3-20261130 on cinqcent.)  The
+# never holds the install.  (The rescuers of 2026-11-05 lacked jfsutils: on
+# the Ubuntu 26 UEFI one its install rewrote apt's two caches, man-db's index
+# and the initramfs, ~0.6 GB of each case's overlay and 17 s,
+# cutb-explore3-20261130 on cinqcent.  make-rescuer.sh's rebuild of
+# 2026-11-30 has both tools, so this installs nothing there.)  The
 # same debs a cold boot's setup installs; their SHA-256s are in the key.
 BS2_RS_TOOLS=(mkfs.f2fs:f2fs-tools mkfs.jfs:jfsutils)
 bs2_rs_debs() {  # the debs of BS2_RS_TOOLS in $BIN, a line each

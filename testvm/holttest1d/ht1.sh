@@ -336,6 +336,9 @@ fi
 # A UEFI source is rebuilt from a UEFI-booted rescuer (make-rescuer.sh
 # --uefi, from ubuntu26-uefi), as BackOtter's stick boots in the machine's
 # own firmware mode: grub-mkconfig writes UEFI's grub.cfg only there.
+# HT_RESCUER_UEFI_IMG names another such image (a new build's, tried before
+# it is promoted); HT_RESCUER_IMG, as ever, takes its image for every source.
+RESCUER_UEFI_IMG=${HT_RESCUER_UEFI_IMG:-/bkoscratch/holttest1d/rescuer/rescuer-uefi.qcow2}
 rfw=()
 if [[ $VARIANT == img ]]; then
     # The image boots in the source's firmware mode, as a stick would.  (Its shim and
@@ -346,8 +349,8 @@ if [[ $VARIANT == img ]]; then
 elif [[ $GARCH == arm64 ]]; then
     rfw=(--uefi)   # (on an aarch64 host UEFI is always on: --uefi is Secure Boot, as ubuntu26-arm64's own)
     rkey=$W/vms/$RESCUER/id_ed25519
-elif ((uefi)) && [[ -z ${HT_RESCUER_IMG:-} && -f /bkoscratch/holttest1d/rescuer/rescuer-uefi.qcow2 ]]; then
-    RESCUER=ubuntu26-uefi RESCUER_IMG=/bkoscratch/holttest1d/rescuer/rescuer-uefi.qcow2 rfw=(--uefi)
+elif ((uefi)) && [[ -z ${HT_RESCUER_IMG:-} && -f $RESCUER_UEFI_IMG ]]; then
+    RESCUER=ubuntu26-uefi RESCUER_IMG=$RESCUER_UEFI_IMG rfw=(--uefi)
     rkey=$W/vms/$RESCUER/id_ed25519
 fi
 [[ $VARIANT != bs2 ]] || bs2_setup
@@ -442,7 +445,7 @@ HT_ZIP=(src-meta.json dst-meta.json)
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
-dbg=""; for v in HT_QUICK HT_THROUGH HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
+dbg=""; for v in HT_QUICK HT_THROUGH HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -2075,14 +2078,17 @@ phase_rebuild() {
             > "$R/logs/rescuer-setup.log" 2>&1 || { bad "rescue image: share and tools ($(tail -n 1 "$R/logs/rescuer-setup.log"))"; vm_down "$rkey"; return; }
     else
     # The share, and what the rescuer lacks: f2fs-tools and jfsutils (the
-    # rescuers have both), and bcachefs (make-bcachefs-tools.sh's, built on
-    # Debian 13) only when the layout has a bcachefs.  Its deps go in in one
+    # rescuers have both since their rebuild of 2026-11-30; those of
+    # 2026-11-05 lacked jfsutils, which every run installed: apt's caches,
+    # man-db and, on Ubuntu 26, the initramfs), and bcachefs (make-bcachefs-tools.sh's, built on
+    # Debian 13) only when the layout has a bcachefs.  The log names each deb
+    # installed.  Its deps go in in one
     # apt call, only those the rescuer has no version of (the Ubuntu 26
     # rescuer's own libblkid1, libudev1 and the rest stay as they are), with
     # needrestart held off (it restarted udev, journald and ssh mid-run), and
     # bcachefs must then run, or the setup fails.
     local bch=0; ! layout_has "$S/layout.json" bcachefs || bch=1
-    sshk "$rkey" "BCH=$bch"'; mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share && export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l && inst() { apt-get install -y -q -o DPkg::Lock::Timeout=600 "$@" >/dev/null; } && { command -v mkfs.f2fs >/dev/null || inst /mnt/share/f2fs-tools_*.deb; } && { command -v mkfs.jfs >/dev/null || inst /mnt/share/jfsutils_*.deb; } && { [ "$BCH" = 0 ] || command -v bcachefs >/dev/null || { [ -f /mnt/share/bcachefs ] || { echo "the layout has a bcachefs, and neither the rescuer nor the share has bcachefs (make-bcachefs-tools.sh)"; exit 1; }; want=; for d in /mnt/share/bcachefs-deps-*.deb; do [ -f "$d" ] || continue; p=$(dpkg-deb -f "$d" Package) || exit 1; dpkg-query -W -f "\${Status}" "$p" 2>/dev/null | grep -q " installed$" || want="$want $d"; done; { [ -z "$want" ] || inst $want; } && install -m 755 /mnt/share/bcachefs /usr/local/sbin/bcachefs && LD_BIND_NOW=1 bcachefs version >/dev/null || { echo "bcachefs: its deps or the binary failed (deps:${want:- none})"; exit 1; }; echo "bcachefs installed (deps:${want:- none})"; }; }' \
+    sshk "$rkey" "BCH=$bch"'; mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share && export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l && inst() { echo "setup: installing $*"; apt-get install -y -q -o DPkg::Lock::Timeout=600 "$@" >/dev/null; } && { command -v mkfs.f2fs >/dev/null || inst /mnt/share/f2fs-tools_*.deb; } && { command -v mkfs.jfs >/dev/null || inst /mnt/share/jfsutils_*.deb; } && { [ "$BCH" = 0 ] || command -v bcachefs >/dev/null || { [ -f /mnt/share/bcachefs ] || { echo "the layout has a bcachefs, and neither the rescuer nor the share has bcachefs (make-bcachefs-tools.sh)"; exit 1; }; want=; for d in /mnt/share/bcachefs-deps-*.deb; do [ -f "$d" ] || continue; p=$(dpkg-deb -f "$d" Package) || exit 1; dpkg-query -W -f "\${Status}" "$p" 2>/dev/null | grep -q " installed$" || want="$want $d"; done; { [ -z "$want" ] || inst $want; } && install -m 755 /mnt/share/bcachefs /usr/local/sbin/bcachefs && LD_BIND_NOW=1 bcachefs version >/dev/null || { echo "bcachefs: its deps or the binary failed (deps:${want:- none})"; exit 1; }; echo "bcachefs installed (deps:${want:- none})"; }; }' \
         > "$R/logs/rescuer-setup.log" 2>&1 || { bad "rescuer setup (share, f2fs-tools, jfsutils$( ((bch)) && echo ", bcachefs")): $(tail -n 1 "$R/logs/rescuer-setup.log")"; vm_down "$rkey"; return; }
     fi
     sshk "$rkey" "mkfs.ext4 -q -F -L ht1decoy $decoy" >> "$R/logs/rescuer-setup.log" 2>&1 || { bad "rescuer setup (the decoy's filesystem)"; vm_down "$rkey"; return; }

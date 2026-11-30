@@ -1809,15 +1809,49 @@ class TestShare(StoreTest):
             fcntl.flock(f, fcntl.LOCK_SH)
             self.assertEqual(self.run_vs("share", "held")[0], 3)
 
-    def test_dry_run_hashes_nothing_and_changes_nothing(self):
+    def test_dry_run_changes_nothing(self):
         calls = self.fake_fs()
         self.guest("debian13")
         self.assertEqual(self.run_vs("publish", "debian13")[0], 0)
-        with mock.patch.object(vs, "sha256_file", side_effect=AssertionError("hashed")):
-            rc, out, err = self.run_vs("share", "--all", "--dry-run")
+        rc, out, err = self.run_vs("share", "--all", "--dry-run")
         self.assertEqual(rc, 0, err)
-        self.assertIn("would-share", out)
+        self.assertIn("debian13 ", out)
+        self.assertIn(" would-share ", out)
         self.assertEqual(calls, [])
+
+    def test_dry_run_counts_a_same_size_other_bytes_disk_as_differs(self):
+        # Chopin 2026-11-30: a size-only dry run promised 58.51 GiB the real run refused
+        calls = self.fake_fs()
+        g = self.guest("changed")
+        self.assertEqual(self.run_vs("publish", "changed")[0], 0)
+        with open(g / "changed.qcow2", "r+b") as f:
+            f.seek(600)
+            f.write(b"\x5a" * 16)
+        rc, out, err = self.run_vs("share", "changed", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("differs", out)
+        self.assertIn("would free 0.00 GiB in 0 guests", err)
+        rc, out, err = self.run_vs("share", "changed", "--dry-run", "--blocks")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would-share-blocks", out)
+        self.assertEqual(calls, [])
+
+    def test_verify_takes_a_blocks_shared_disk_its_record_vouches_for(self):
+        self.fake_fs()
+        g = self.guest("moved")
+        self.assertEqual(self.run_vs("publish", "moved")[0], 0)
+        with open(g / "moved.qcow2", "r+b") as f:       # other bytes, all in the object's extents
+            f.seek(600)
+            f.write(b"\x5a" * 16)
+        with mock.patch.object(vs, "unshared", lambda a, b: 0):
+            rc, out, err = self.run_vs("share", "moved", "--verify")
+            self.assertEqual(rc, 5, err)                # its image-state doesn't vouch: a mismatch
+            st = json.loads((g / "image-state").read_text())
+            st["sha256"]["moved.qcow2"] = vs.sha256_file(g / "moved.qcow2")
+            (g / "image-state").write_text(json.dumps(st))
+            rc, out, err = self.run_vs("share", "moved", "--verify")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("already", out)
 
     def test_mismatch_stops_the_run(self):
         self.fake_fs()

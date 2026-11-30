@@ -2484,22 +2484,25 @@ def share_one(cfg: Config, store: Store, guest: str, dry_run: bool, verify: bool
         if not todo:
             res["result"] = "already"
             if verify:
-                bad = [n for n in disks if sha256_file(gdir / n) != sha_of(want[n])]
+                # a disk shared by --blocks lies in its object's extents in another
+                # order: its own record (image-state) vouches for those bytes
+                own = (read_state(gdir) or {}).get("sha256", {})
+                bad = [n for n in disks if (h := sha256_file(gdir / n)) != sha_of(want[n]) and h != own.get(n)]
                 if bad:
                     raise Mismatch(f"{', '.join(bad)} share the object's blocks but hash otherwise")
             return res
         whole = {}
         for n, src, dst, _ in todo:            # the sha first: a newer disk is no error
-            if dry_run:
-                whole[n] = os.path.getsize(dst) == os.path.getsize(src)
-            else:
-                whole[n] = sha256_file(dst)
-                whole[n] = whole[n] if whole[n] == sha_of(want[n]) else None
+            # a dry run hashes too: a disk of the object's size with other bytes
+            # would otherwise be counted as a whole share the real run refuses
+            h = sha256_file(dst) if os.path.getsize(dst) == os.path.getsize(src) else None
+            whole[n] = h if h == sha_of(want[n]) else None
             if not whole[n] and not blocks:
                 res["result"], res["why"] = "differs", f"{n} isn't {vid}'s bytes (share --blocks shares what they have in common)"
                 return res
         if dry_run:
-            res["result"], res["freed"] = "would-share", sum(t[3] for t in todo if whole[t[0]])
+            res["result"] = "would-share" if all(whole.values()) else "would-share-blocks"
+            res["freed"] = sum(t[3] for t in todo if whole[t[0]])
             return res
         part = False
         for n, src, dst, left in todo:
@@ -2559,7 +2562,8 @@ def cmd_share(cfg: Config, a) -> int:
     if a.json:
         print(json.dumps({"guests": results, "freed": total}, indent=1))
     else:
-        say(f"{'would free' if a.dry_run else 'freed'} {gib(total)} in {sum(r['result'] in ('shared', 'shared-blocks', 'would-share') for r in results)} guests")
+        say(f"{'would free' if a.dry_run else 'freed'} {gib(total)} in {sum(r['result'] in ('shared', 'shared-blocks', 'would-share', 'would-share-blocks') for r in results)} guests"
+        + (" (and what --blocks shares, unknown until it runs)" if a.dry_run and a.blocks else ""))
     return rc
 
 

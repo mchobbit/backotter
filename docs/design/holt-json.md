@@ -1394,7 +1394,7 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 | `not_done_after` | a stage ran but the disks don't show it done | report |
 | `no_restored_tree` | `boot` with no restored system in the tree (`--commit`) | Try again from Restore |
 | `commit_refused` | `--commit` under `--sysroot` or not as root | internal |
-| `write_failed` | a file load writes (a record, `boot.done`, a step's file) | report |
+| `write_failed` | a file load writes (a record, `boot.done`, a step's file), or a stage's writes not on the disks: a syncfs or fsync error, a file system the kernel made read-only, a ZFS pool suspended (holt/src/load/settle.rs) | report |
 | `lock_held` | another load holds the lock (J8); a `start`, then this, then `end` | wait, or the shell |
 | `internal` | a panic | report |
 

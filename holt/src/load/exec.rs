@@ -819,6 +819,8 @@ fn run_core(
     // The copy marks' text (status::restore_mark_text), and the options
     // the restore's read-back reads the tree with.
     let mark = status::restore_mark_text(layout, &p.mapping);
+    // The target disks, by kernel name, for settle.rs's fsync.
+    let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
     let mut tree_opts = opts.clone();
     tree_opts.json = false;
     for &s in stages {
@@ -959,6 +961,33 @@ fn run_core(
                 let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
             }
         }
+        // Close's commands take the mounts down, and umount reports no
+        // writeback error: the file systems are synced and checked first
+        // (settle.rs), the devices after its commands too.
+        if s == Stage::Close {
+            if let Err(e) = settle_stage(sys, opts, &disks, true, &mut log) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (
+                    EXIT_FAILED,
+                    out,
+                    format!(
+                        "bko-holt load: close: {e}\nbko-holt load: the log is {RUN_DIR}/log/load.log\n"
+                    ),
+                );
+            }
+        }
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
@@ -1036,6 +1065,27 @@ fn run_core(
             }
         }
         hook::note(|h| h.n = None);
+        // What the stage wrote, on the disks (settle.rs): a write the disk
+        // refused in the kernel's writeback fails the stage here, not a
+        // later one, before its records and marks say it's done.
+        if let Err(e) = settle_stage(sys, opts, &disks, s != Stage::Close, &mut log) {
+            log_line(&mut log, &format!("FAILED: {e}"));
+            ev.fail(
+                jsonout::failed_event(
+                    Some(s.name()),
+                    None,
+                    FailureCode::WriteFailed,
+                    None,
+                    &FailFacts::default(),
+                    &e,
+                    log_at,
+                ),
+                t0,
+            );
+            err += &format!("bko-holt load: {}: {e}\n", s.name());
+            err += &format!("bko-holt load: the log is {RUN_DIR}/log/load.log\n");
+            return (EXIT_FAILED, out, err);
+        }
         if s == Stage::Partition {
             if let Err(e) = write_records(sys, &p.mapping.records) {
                 log_line(&mut log, &format!("FAILED: {e}"));
@@ -1561,6 +1611,39 @@ fn write_file(path: &str, text: &str, private: bool) -> Result<(), String> {
         std::fs::write(path, text)
     };
     written.map_err(|e| format!("{path}: {e}"))
+}
+
+/// `settle::check` of the target OPTS names and the target disks DISKS
+/// (kernel names), its file systems too unless not MOUNTS: what it did to
+/// the log, and Err its failure's text.
+fn settle_stage(
+    sys: &Sys,
+    opts: &Options,
+    disks: &[String],
+    mounts: bool,
+    log: &mut Option<std::fs::File>,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let r = super::settle::check(
+        sys,
+        &opts.target,
+        disks,
+        mounts,
+        super::settle::for_sys(sys),
+    );
+    match r {
+        Ok(lines) => {
+            for l in lines {
+                log_line(log, &format!("# settle: {l}"));
+            }
+            log_line(
+                log,
+                &format!("# settle: done in {:.1} s", t0.elapsed().as_secs_f64()),
+            );
+            Ok(())
+        }
+        Err(e) => Err(super::settle::failed_text(&e)),
+    }
 }
 
 /// A copy mark (`status::restore_started_marker`) at PATH, through SYS (the
@@ -2195,6 +2278,73 @@ mod tests {
         assert_eq!((row(false), row(true)), (State::Done, State::Partly));
         // RUN_DIR's own files are SYS's: the log is the test's tree's.
         assert!(t.p(&format!("{RUN_DIR}/log/load.log")).exists());
+    }
+
+    /// A restore whose writes the disk refused in the kernel's writeback
+    /// (here: the kernel made the target's btrfs read-only while the
+    /// archiver ran, as it does on a failed write) fails at the restore,
+    /// exit 1, naming the device, with no complete mark, though every
+    /// command exited 0; under --json its `failed` is `write_failed`.
+    #[test]
+    fn a_restore_whose_writes_failed_fails_there() {
+        let (t, s, l) = restored("load-exec-settle", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let ok_info = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "restore",
+            "--commit",
+        ];
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.shell().contains("rustic-bko --repository /srv/r") {
+                t.file(
+                    "/proc/self/mountinfo",
+                    ok_info.replace("btrfs /dev/vdb3 rw", "btrfs /dev/vdb3 ro"),
+                );
+            }
+            Ok(Vec::new())
+        };
+        t.file("/proc/self/mountinfo", ok_info.as_str());
+        let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &[Stage::Restore], &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(
+            err.starts_with(
+                "bko-holt load: restore: what the stage wrote didn't all reach the disks"
+            ) && err.contains("/dev/vdb3 (btrfs at /mnt/bko-target): the kernel made it read-only"),
+            "{err}"
+        );
+        assert!(!t.p(&status::restore_done_marker()).exists());
+        // The same tree, nothing gone read-only: done.
+        t.file("/proc/self/mountinfo", ok_info.as_str());
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &[Stage::Restore], &fine);
+        assert_eq!(code, EXIT_OK, "{err}");
+        // Under --json.
+        let never = || false;
+        let mut j = a.to_vec();
+        j.push("--json");
+        let jstep =
+            |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+                step(c, &mut None, &s).map_err(StepFail::of_text)
+            };
+        t.file("/proc/self/mountinfo", ok_info.as_str());
+        let (code, evs, _) = events_with(&lay, &j, &s, &[Stage::Restore], &jstep, &never);
+        assert_eq!(code, EXIT_FAILED);
+        let f = evs
+            .iter()
+            .find(|e| e.get_str("event") == Some("failed"))
+            .unwrap();
+        assert_eq!(
+            (f.get_str("code"), f.get_str("stage")),
+            (Some("write_failed"), Some("restore"))
+        );
     }
 
     /// (restore.started, restore.done, boot.done).

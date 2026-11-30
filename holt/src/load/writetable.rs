@@ -471,7 +471,7 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
 /// floor build fails on it.  Its writes are done (`write_all_at` returned),
 /// so that one is let go; any other error (EIO) is the table not reaching
 /// the disk.
-fn sync_unsupported(e: &std::io::Error) -> bool {
+pub(crate) fn sync_unsupported(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported

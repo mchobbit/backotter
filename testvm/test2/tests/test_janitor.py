@@ -69,7 +69,9 @@ class Janitor(unittest.TestCase):
                         BKO_JANITOR_OPEN_FILE=self.openf, BKO_JANITOR_CMDLINE_FILE=self.cmdf,
                         BKO_JANITOR_MOUNTS_FILE=self.mountf, BKO_JANITOR_TOPS=self.b,
                         BKO_JANITOR_DISKS=self.t, BKO_JANITOR_BWLIMIT="1000000",
-                        BKO_JANITOR_STAGE_FLOOR_GIB="0", BKO_JANITOR_PROTECT="")
+                        BKO_JANITOR_STAGE_FLOOR_GIB="0", BKO_JANITOR_PROTECT="",
+                        # a test can't age a ctime; the ctime tests turn it back on
+                        BKO_JANITOR_CTIME="0", BKO_JANITOR_REQUIRE_MOUNT="0")
 
     def tearDown(self):
         shutil.rmtree(self.t, ignore_errors=True)
@@ -276,6 +278,69 @@ class Janitor(unittest.TestCase):
         self.assertEqual(glob.glob(f"{self.receipts}/testhost/*.json"), [])
         self.run_j("host", "finish")
         self.assertTrue(os.path.isdir(d))
+
+    # ---- review fixes
+
+    def test_symlinked_component_not_followed(self):
+        """A glob reaching a dir through a symlinked path component (here a run dir that is
+        a link to a protected tree) is never a unit to act on: the string guards can't see
+        where it really is."""
+        prot = mk(f"{self.b}/vms/caseP", files=("disk.qcow2",))
+        os.makedirs(f"{self.b}/backshot2/runs/evil")
+        with open(f"{self.b}/backshot2/runs/evil/tier1.jsonl", "w") as f:
+            f.write(json.dumps({"case": "caseP", "verdict": "PASS", "t": "x"}) + "\n")
+        os.symlink(f"{self.b}/vms", f"{self.b}/backshot2/evil-t1")
+        env = dict(self.env, BKO_JANITOR_PROTECT=f"{self.b}/vms")
+        u = f"{self.b}/backshot2/evil-t1/caseP"
+        self.assertIn("symlink", self.plan(env=env)[u]["keep"])
+        self.run_j("host", "run", env=env)
+        self.assertEqual(glob.glob(f"{self.stage}/*/*.tar.zst"), [])
+        self.assertTrue(os.path.isfile(f"{prot}/disk.qcow2"))
+
+    def test_literal_rule_not_called_a_symlink(self):
+        self.write_rules([f"{self.b}/lit\tleftover\tdays=3\tarchive-then-delete\tattic"])
+        d = mk(f"{self.b}/lit")
+        self.assertIsNone(self.plan()[d]["keep"])
+
+    def test_copied_in_with_old_mtimes_is_not_idle(self):
+        """rsync -a / cp -a / tar x keep the source's mtimes: a dir copied in an hour ago
+        looks weeks idle by mtime.  Its ctime says when it arrived."""
+        d = mk(f"{self.b}/holttest1d/t2h-copied")          # old mtimes, ctime now
+        env = dict(self.env, BKO_JANITOR_CTIME="1")
+        self.assertIn("last 6 h", self.plan(env=env)[d]["keep"])
+        self.run_j("host", "run", env=env)
+        self.assertEqual(glob.glob(f"{self.stage}/*/*.tar.zst"), [])
+
+    def hhmm(self, minutes):
+        return time.strftime("%H:%M", time.localtime(time.time() + minutes * 60))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_forward_only_in_the_night_window(self):
+        """--until ends a window that starts at BKO_JANITOR_FORWARD_FROM (22:00): a catch-up
+        run in the afternoon (Persistent=true after a boot) must not forward."""
+        mk(f"{self.b}/holttest1d/t2h-w")
+        self.run_j("host", "run")
+        out = self.run_j("host", "forward", "--until", self.hhmm(120),
+                         env=dict(self.env, BKO_JANITOR_FORWARD_FROM=self.hhmm(60)))
+        self.assertNotIn("forwarded", out)
+        self.assertEqual(glob.glob(f"{self.bigfoot}/*/janitor/*/*/*.tar.zst"), [])
+        out = self.run_j("host", "forward", "--until", self.hhmm(60),
+                         env=dict(self.env, BKO_JANITOR_FORWARD_FROM=self.hhmm(-60)))
+        self.assertIn("forwarded", out)
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_forward_refuses_an_unmounted_dataset(self):
+        """When the archive dataset isn't mounted (DantePool suspended), its dir is a plain
+        dir on Bigfoot's system disk: nothing goes there, no receipt, nothing deleted."""
+        d = mk(f"{self.b}/holttest1d/t2h-m")
+        self.run_j("host", "run")
+        out = self.run_j("host", "forward", env=dict(self.env, BKO_JANITOR_REQUIRE_MOUNT="1"), rc=1)
+        self.assertIn("not mounted", out)
+        self.assertEqual(glob.glob(f"{self.bigfoot}/*/janitor/*/*/*.tar.zst"), [])
+        self.assertEqual(glob.glob(f"{self.receipts}/*/*.json"), [])
+        self.run_j("host", "finish")
+        self.assertTrue(os.path.isdir(d))
+        self.assertEqual(len(glob.glob(f"{self.stage}/testhost/*.tar.zst")), 1, "the staged copy stays")
 
     def test_report_alarm(self):
         out = self.run_j("host", "report", env=dict(self.env, BKO_JANITOR_ALARM_PCT="0"), rc=1)

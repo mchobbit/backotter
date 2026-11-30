@@ -7,7 +7,9 @@ On a host (as root; the nightly bko-janitor.timer runs `host nightly`):
                                         and what no rule covers (a dry run: changes nothing)
   janitor host run      [--max-gib N]   finish, then pack, then delete rebuildable caches
   janitor host finish                   delete the units whose archive Bigfoot has verified
-  janitor host forward  [--until HH:MM] (the bigfoot-link host) staged archives to Bigfoot
+  janitor host forward  [--until HH:MM] (the bigfoot-link host) staged archives to Bigfoot; with
+                                        --until only inside the night window FORWARD_FROM (22:00)
+                                        to HH:MM, and only into a mounted archive dataset
   janitor host nightly                  finish, run, forward (bigfoot-link host), finish, report
   janitor host report                   disk use against the alarm, holds, backlog
   janitor hold PATH... | release PATH...  triage list: hold keeps a path (glob) whatever its age;
@@ -18,8 +20,9 @@ On the Mac:
 
 A unit is never touched while: it is (or holds, or sits inside) a protected path; a mount
 point is inside it; a process has a file, cwd or root in it (lsof) or names it on its
-command line; anything in it changed in the last --min-idle-hours (6); it is on the hold
-list or has a .janitor-hold file; or the rule's keep says so.  Archives are tar --sparse |
+command line; anything in it changed (mtime or ctime: a copy keeps old mtimes) in the last
+--min-idle-hours (6); it is on the hold list or has a .janitor-hold file; the glob reached it
+through a symlink below the rule's fixed prefix; or the rule's keep says so.  Archives are tar --sparse |
 zstd, sha256 summed on the way; the local copy goes only after Bigfoot's copy is verified
 (a receipt from the forwarder) and the unit is unchanged since it was packed.  `delete`
 is for rebuildable caches alone.  Exit 0, 1 when something failed, 2 on bad usage."""
@@ -49,7 +52,14 @@ NETUSER = os.environ.get("BKO_JANITOR_NETUSER", "m")   # ssh and rsync run as th
 BWLIMIT_KB = int(os.environ.get("BKO_JANITOR_BWLIMIT", "30000"))   # KiB/s, both hops
 ALARM_PCT = int(os.environ.get("BKO_JANITOR_ALARM_PCT", "85"))
 FLOOR_GIB = int(os.environ.get("BKO_JANITOR_FLOOR_GIB", "80"))     # free GiB the alarm also wants
-STAGE_FLOOR_GIB = int(os.environ.get("BKO_JANITOR_STAGE_FLOOR_GIB", "60"))
+# Chopin's own runs need room too: four hosts pack at once, so leave well above its 80 GiB floor.
+STAGE_FLOOR_GIB = int(os.environ.get("BKO_JANITOR_STAGE_FLOOR_GIB", "150"))
+FORWARD_FROM = os.environ.get("BKO_JANITOR_FORWARD_FROM", "22:00")   # the night window's start
+# Idleness counts ctimes (a dir rsynced in today keeps its source's old mtimes); tests turn it off.
+USE_CTIME = os.environ.get("BKO_JANITOR_CTIME", "1") != "0"
+# forward writes only into a mounted dataset (an unmounted pool leaves a plain dir on Bigfoot's
+# system disk); tests turn it off.
+REQUIRE_MOUNT = os.environ.get("BKO_JANITOR_REQUIRE_MOUNT", "1") != "0"
 DEST_SETS = {"results": "backotter-results", "attic": "backotter-attic"}
 KINDS = ("record", "cache", "leftover", "parked", "infra")
 ACTIONS = ("archive-then-delete", "delete", "archive-only", "keep", "report")
@@ -169,6 +179,16 @@ def open_paths():
     except (OSError, subprocess.TimeoutExpired):
         pass
     for p in glob.glob("/proc/[0-9]*"):
+        try:   # every open fd, so a failed or slow lsof can't hide one
+            for fd in os.listdir(f"{p}/fd"):
+                try:
+                    t = os.readlink(f"{p}/fd/{fd}")
+                    if t.startswith("/"):
+                        paths.add(t[:-10] if t.endswith(" (deleted)") else t)
+                except OSError:
+                    pass
+        except OSError:
+            pass
         for k in ("cwd", "root"):
             try:
                 t = os.readlink(f"{p}/{k}")
@@ -197,12 +217,13 @@ def cmdlines():
 
 
 def scan(path):
-    """(bytes on disk, files, newest mtime) of a tree, one filesystem, inodes once."""
-    seen, used, n, newest = set(), 0, 0, 0.0
+    """(bytes on disk, files, newest mtime, newest of mtime and ctime) of a tree, one
+    filesystem, inodes once."""
+    seen, used, n, newest, changed = set(), 0, 0, 0.0, 0.0
     try:
         dev = os.lstat(path).st_dev
     except OSError:
-        return 0, 0, 0.0
+        return 0, 0, 0.0, 0.0
     stack = [path]
     while stack:
         d = stack.pop()
@@ -211,6 +232,7 @@ def scan(path):
         except OSError:
             continue
         newest = max(newest, st.st_mtime)
+        changed = max(changed, st.st_mtime, st.st_ctime)
         if (st.st_dev, st.st_ino) not in seen:
             seen.add((st.st_dev, st.st_ino))
             used += st.st_blocks * 512
@@ -222,7 +244,14 @@ def scan(path):
                         stack.append(e.path)
             except OSError:
                 pass
-    return used, n, newest
+    return used, n, newest, changed if USE_CTIME else newest
+
+
+def through_symlink(p, g):
+    """p, matched by glob g, lies somewhere else than it reads: a component below g's fixed
+    prefix is a symlink (glob follows them, the string guards can't see where it lands)."""
+    sp = static_prefix(g)
+    return os.path.realpath(p) != os.path.normpath(os.path.join(os.path.realpath(sp), os.path.relpath(p, sp)))
 
 
 def read_list(name):
@@ -301,19 +330,22 @@ def plan(rules, host=HOSTNAME, now=None, min_idle_hours=6, sizes=True):
             taken.add(p)
             u = {"path": p, "rule": rule["line"], "kind": rule["kind"], "action": rule["action"],
                  "dest": rule["dest"], "keep": None}
-            used, n, newest = scan(p) if sizes or rule["action"] not in ("keep", "report") else (0, 0, 0.0)
-            u.update(bytes=used, files=n, newest=newest, idle_days=round((now - newest) / 86400, 1) if newest else None)
+            used, n, newest, changed = scan(p) if sizes or rule["action"] not in ("keep", "report") else (0, 0, 0.0, 0.0)
+            u.update(bytes=used, files=n, newest=newest, changed=changed,
+                     idle_days=round((now - changed) / 86400, 1) if changed else None)
             per.append(u)
         # newest=N: the N most recently changed of the rule's units stay
         if "newest" in rule["keep"]:
-            for u in sorted(per, key=lambda u: u["newest"], reverse=True)[:rule["keep"]["newest"]]:
+            for u in sorted(per, key=lambda u: u["changed"], reverse=True)[:rule["keep"]["newest"]]:
                 u["keep"] = f"one of the newest {rule['keep']['newest']}"
         for u in per:
             p = u["path"]
             why = u["keep"]
             if rule["action"] in ("keep", "report"):
                 why = why or rule["action"]
-            elif any(related(p, q) for q in prot):
+            elif through_symlink(p, rule["glob"]):
+                why = f"reached through a symlink (really {os.path.realpath(p)})"
+            elif any(related(p, q) or related(os.path.realpath(p), q) for q in prot):
                 why = "protected path"
             elif any(m.startswith(p + "/") or m == p for m in mts):
                 why = "a mount point is inside it"
@@ -323,11 +355,11 @@ def plan(rules, host=HOSTNAME, now=None, min_idle_hours=6, sizes=True):
                 why = "in use: a process names it"
             elif os.path.exists(os.path.join(p, ".janitor-hold")) or any(fnmatch.fnmatch(p, h) for h in holds):
                 why = "held (triage list or .janitor-hold)"
-            elif u["newest"] and now - u["newest"] < min_idle_hours * 3600:
+            elif u["changed"] and now - u["changed"] < min_idle_hours * 3600:
                 why = f"changed in the last {min_idle_hours} h"
-            elif "days" in rule["keep"] and u["newest"] and now - u["newest"] < rule["keep"]["days"] * 86400:
+            elif "days" in rule["keep"] and u["changed"] and now - u["changed"] < rule["keep"]["days"] * 86400:
                 why = f"younger than {rule['keep']['days']} days"
-            elif "hours" in rule["keep"] and u["newest"] and now - u["newest"] < rule["keep"]["hours"] * 3600:
+            elif "hours" in rule["keep"] and u["changed"] and now - u["changed"] < rule["keep"]["hours"] * 3600:
                 why = f"younger than {rule['keep']['hours']} h"
             elif rule["keep"].get("fails") and not (os.path.exists(os.path.join(p, ".janitor-release"))
                                                     or any(fnmatch.fnmatch(p, h) for h in releases)):
@@ -481,7 +513,8 @@ def pack(u, stamp, stage=None):
     rc = (tar.wait(), zst.wait(), sink.wait())
     sha = h.hexdigest()
     meta = {"host": HOSTNAME, "path": u["path"], "kind": u["kind"], "dest": u["dest"], "rule": u["rule"],
-            "bytes_on_disk": u["bytes"], "files": u["files"], "newest": u["newest"], "sha256": sha,
+            "bytes_on_disk": u["bytes"], "files": u["files"], "newest": u["newest"],
+            "changed": u["changed"], "sha256": sha,
             "archive_bytes": n, "id": uid, "stamp": stamp, "action": u["action"]}
     q = shlex.quote
     if not ok or any(rc):
@@ -555,7 +588,7 @@ def do_run(rules, max_gib=150, min_idle_hours=6, dry=False):
     only = load_only()
     stamp = time.strftime("%Y%m%d")
     budget, bad, freed, packed = max_gib * GIB, 0, 0, 0
-    for u in sorted((u for u in units if not u["keep"]), key=lambda u: u["newest"]):
+    for u in sorted((u for u in units if not u["keep"]), key=lambda u: u["changed"]):
         if u["action"] == "delete":
             if dry:
                 say(f"would delete {u['path']} ({u['bytes'] / GIB:.1f} GiB)")
@@ -637,8 +670,8 @@ def do_finish(rules, dry=False):
         if not os.path.exists(m["path"]):
             os.unlink(f)
             continue
-        used, n, newest = scan(m["path"])
-        if n != m["files"] or newest > m["newest"] + 1:
+        used, n, newest, changed = scan(m["path"])
+        if n != m["files"] or newest > m["newest"] + 1 or ("changed" in m and changed > m["changed"] + 1):
             say(f"changed since packing, kept (packs again next run): {m['path']}")
             os.unlink(f)
             continue
@@ -673,15 +706,25 @@ def do_forward(until=None, dry=False):
     bt, bp = remote(BIGFOOT)
     q = shlex.quote
     bad = sent = 0
+    mounted = {}
     for js in sorted(glob.glob(f"{sp}/*/*.json")):
-        if until and time.strftime("%H:%M") >= until and time.strftime("%H:%M") < "12:00":
-            say(f"forward: past {until}, the rest waits for the next night")
+        if until and not in_window(time.strftime("%H:%M"), FORWARD_FROM, until):
+            say(f"forward: outside the night window {FORWARD_FROM}-{until}, the rest waits for the next night")
             break
         m = json.load(open(js))
         f = js[:-5] + ".tar.zst"
         if not os.path.exists(f):
             continue
-        dest = f"{bp}/{DEST_SETS[m['dest']]}/janitor/{m['host']}/{m['stamp'][:6]}"
+        ds = f"{bp}/{DEST_SETS[m['dest']]}"
+        if ds not in mounted:
+            mounted[ds] = not REQUIRE_MOUNT or (os.path.ismount(ds) if bt is None else
+                                                sh_at(bt, f"mountpoint -q {q(ds)}").returncode == 0)
+            if not mounted[ds]:
+                say(f"forward: {ds} is not mounted (or Bigfoot is away): its archives wait")
+                bad += 1
+        if not mounted[ds]:
+            continue
+        dest = f"{ds}/janitor/{m['host']}/{m['stamp'][:6]}"
         if dry:
             say(f"would forward {f} -> {dest}")
             continue
@@ -720,6 +763,13 @@ def do_forward(until=None, dry=False):
         say(f"forwarded {m['host']}:{m['path']} -> {where} (sha256 verified on Bigfoot)")
     say(f"forward: {sent} archives to Bigfoot, {bad} failed")
     return 1 if bad else 0
+
+
+def in_window(now, start, until):
+    """HH:MM now inside [start, until), a window that may wrap midnight."""
+    if start <= until:
+        return start <= now < until
+    return now >= start or now < until
 
 
 def disk_use(paths=None):

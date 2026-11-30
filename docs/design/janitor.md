@@ -21,7 +21,8 @@ happens to it.
   - `infra`: needed, and documented here only so that the plan's *unclassified* list
     means something
 - **keep**: the unit stays while any of these holds:
-  - `days=N`: something in the unit changed in the last N days
+  - `days=N`: something in the unit changed in the last N days (its mtime or ctime: a copy
+    made with rsync -a keeps the source's old mtimes, its ctime says when it arrived)
   - `hours=N`
   - `newest=N`: the unit is one of the N most recently changed units of this rule
   - `fails`: the unit is a BackShot2 case whose newest row in its run, in
@@ -54,6 +55,8 @@ The defaults, as asked:
 
 A unit is never touched while any of these is true:
 
+- The glob reached it through a symlink below the rule's fixed prefix (glob follows
+  them; the guards below compare path strings, so they could not see where it lands).
 - It is a protected path, is inside one, or holds one (`PROTECTED`). The protected paths
   are:
   - guest bases: `vms`, `bko-store`, `bko-cache` (vm-store's own LRU), `vms-sata`, `fast`
@@ -82,18 +85,22 @@ The host half runs as root and does three things:
 2. **Stage.** The archive goes to Chopin's stage at `/bkoscratch/janitor/stage/HOST/`,
    along with `ID.sha256` and `ID.json`. Small hosts write there over ssh, as m, so only
    Chopin ever talks to Bigfoot (D2). The archive is summed again where it lands. Packing
-   stops at the night's `--max-gib` (150), or when the stage would fall under 60 GiB free.
+   stops at the night's `--max-gib` (150), or when the stage would fall under 150 GiB free
+   (Chopin's own runs need the room; four hosts pack at once).
 3. **Forward.** On Chopin, the bigfoot-link host, `forward` rsyncs each staged archive with
    `--bwlimit` to `Bigfoot:/media/DantePool/backotter-{results,attic}/janitor/HOST/YYYYMM/`.
    It sha256-checks the copy on Bigfoot and appends it to `SHA256SUMS` there. Then it
    writes a receipt (`/bkoscratch/janitor/receipts/HOST/ID.json`), logs the archive in
-   `/bkoscratch/janitor/archived.tsv` and drops the staged copy. It stops starting new
-   files after 07:30, because Bigfoot is the user's daily machine.
+   `/bkoscratch/janitor/archived.tsv` and drops the staged copy. It forwards only in the
+   night window 22:00-07:30 (`BKO_JANITOR_FORWARD_FROM`, `--until`), so a catch-up run after
+   a daytime boot waits, because Bigfoot is the user's daily machine. It writes only into a
+   dataset that is mounted (`mountpoint -q`); with the pool away the dir would be a plain dir
+   on Bigfoot's system disk.
 
 The local copy is deleted only by `finish`, and only when all of these hold:
 
 - there is a receipt whose sum is the packed sum
-- the unit's file count and newest mtime are unchanged since packing; otherwise it is
+- the unit's file count, newest mtime and newest ctime are unchanged since packing; otherwise it is
   packed again
 - no guard holds it now
 

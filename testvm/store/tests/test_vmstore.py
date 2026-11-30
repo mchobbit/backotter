@@ -3677,7 +3677,8 @@ class TestForms(StoreTest):
         self.assertEqual(self.run_vs("compress", "ad")[0], 0, self.last_err)
         rec = json.loads((self.mirror / "forms" / f"{o.name}.json").read_text())
         n = len(self.rsync_calls())
-        rc, out, err = self.run_vs("compress", "--all", root=self.cache)
+        with mock.patch.dict(os.environ, {"VM_STORE_FLOOR": "1000T"}):   # below its floor: compress gives room back
+            rc, out, err = self.run_vs("compress", "--all", root=self.cache)
         self.assertEqual(rc, 0, err)
         self.assertIn(" compressed ", out)
         self.assertEqual(len(self.rsync_calls()), n)                  # the same bytes, encoded here

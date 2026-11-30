@@ -2651,7 +2651,7 @@ def cmd_share(cfg: Config, a) -> int:
 #    the same, else the mirror's bytes).
 
 FORM = "zstd"
-FORM_CHECK_MARGIN = 1 << 30                   # free space a form's encoding leaves, beyond the floor
+FORM_CHECK_MARGIN = 1 << 30                   # free space an encoding leaves, beyond its form (compress)
 L1_MASK = 0x00FFFFFFFFFFFE00                  # an L1 entry's L2 table offset (not its COPIED bit)
 QCOW2_REFUSE = 0x1 | 0x2 | 0x4 | 0x10         # dirty, corrupt, an external data file, extended L2
 
@@ -2958,10 +2958,11 @@ def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
         return done("snapshots", why)
     if qemu_holds(p):
         return done("busy", "a QEMU program has it open")
+    # Not the floor: a cache at 90 % is already below it, and compress only gives space
+    # back.  Room for the one form it holds at a time (at most the object), and a margin.
     need = res["before"] + FORM_CHECK_MARGIN
-    if store.free() - need < store.floor:
-        return done("no-room", f"{gib(store.free())} free; its encoding may take {gib(need)} above the floor "
-                               f"of {gib(store.floor)}")
+    if store.free() < need:
+        return done("no-room", f"{gib(store.free())} free; its encoding may take {gib(need)}")
     if ctx["dry"]:
         return done("would-compress")
     t = time.monotonic()

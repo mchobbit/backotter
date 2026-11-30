@@ -559,8 +559,11 @@ other sessions' runs.
      but no swap cap, so what a job swaps goes to zram until it is full
      (testvm/compare/README.md, "Memory limits"). Leave zswap off (it would
      compress again what goes to zram) and MGLRU's `min_ttl_ms` at 0 (it
-     OOM-kills; the hosts don't thrash). Choubox has no zram (2026-11-30):
-     its swap is the disk's.
+     OOM-kills; the hosts don't thrash). Choubox got its zram on 2026-11-30
+     (8192, zstd; before that 181 jobs had written ~2.3 GB to its disk
+     swap). Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
+     (swappiness 100, page-cluster 0, watermark_boost 0, watermark_scale
+     125, min_free_kbytes 1048576), Choubox since 2026-11-30.
    - `hostname -s` must print the row's name.
 2. **SSH.**
    - The Mac to `m@NAME.local`, with BatchMode.

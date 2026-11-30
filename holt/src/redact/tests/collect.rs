@@ -11,8 +11,7 @@ fn stripped_strings() {
     assert!(c.learn_strip("attic"));
     assert!(!c.learn_strip("ab") && !c.learn_strip("   "));
     let r = c.seal();
-    let t =
-        r.text("hint: Mittens the cat; in the atticroom; Grandma's attic; host alice-laptop\n");
+    let t = r.text("hint: Mittens the cat; in the atticroom; Grandma's attic; host alice-laptop\n");
     assert_eq!(
         t,
         format!(
@@ -298,9 +297,7 @@ fn spans() {
         vec!["QM00003"]
     );
     assert_eq!(
-        link_serials(
-            "/dev/disk/by-id/nvme-Samsung_SSD_970_EVO_Plus_1TB_S4EWNX0N123456_1-part2"
-        ),
+        link_serials("/dev/disk/by-id/nvme-Samsung_SSD_970_EVO_Plus_1TB_S4EWNX0N123456_1-part2"),
         vec!["S4EWNX0N123456"]
     );
     assert_eq!(

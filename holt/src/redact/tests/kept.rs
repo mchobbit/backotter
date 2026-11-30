@@ -105,9 +105,8 @@ fn image_labels_and_build_paths_are_kept() {
     let (r, red) = redact(&d);
     assert_eq!(r.pretty(), d.pretty(), "{}", red.summary(true));
     // A home directory is still a user's.
-    let d =
-        parse(r#"{"os": {"id": "debian"}, "x": "/home/alice/notes", "y": "HOME=/home/alice"}"#)
-            .unwrap();
+    let d = parse(r#"{"os": {"id": "debian"}, "x": "/home/alice/notes", "y": "HOME=/home/alice"}"#)
+        .unwrap();
     let (r, _) = redact(&d);
     assert!(!r.pretty().contains("alice"), "{}", r.pretty());
 }

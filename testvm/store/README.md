@@ -54,9 +54,13 @@ vm-store status
 vm-store status --farm [--json]      # Chopin: each cache host's vms/ against latest
 vm-store verify [--where local|bigfoot]
 vm-store bigfoot-health [--pool-only] [--json]   # Chopin: is Bigfoot fit to write to? exit 0 yes, 1 no
+vm-store share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]
+                                     # Chopin: vms/'s disks share the mirror objects' blocks (spec 3.0a);
+                                     # --blocks: also the blocks a differently laid-out disk has in common
 ```
 
-Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later), 4 no room.
+Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later), 4 no room,
+5 share found a disk that differs from its object (it stops there).
 Progress goes to stderr; stdout carries only the result.
 
 ## Bigfoot's health gate

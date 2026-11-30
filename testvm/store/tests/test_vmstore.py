@@ -1743,6 +1743,162 @@ HOSTS_ROWS = [
 ]
 
 
+# --- share: Chopin's full vms/ onto the mirror's objects (section 3.0a) -------------
+
+def can_dedupe(d):
+    """Whether D's file system takes FIDEDUPERANGE (XFS with reflink, btrfs)."""
+    if not LINUX:
+        return False
+    a, b = Path(d) / ".dedupe-probe-a", Path(d) / ".dedupe-probe-b"
+    try:
+        data = os.urandom(65536)
+        a.write_bytes(data)
+        b.write_bytes(data)
+        vs.dedupe(a, b)
+        return True
+    except (OSError, vs.StoreError):
+        return False
+    finally:
+        for p in (a, b):
+            with contextlib.suppress(OSError):
+                p.unlink()
+
+
+class TestShare(StoreTest):
+    def setUp(self):
+        super().setUp()
+        self.env_plain = mock.patch.dict(os.environ, {"VM_STORE_COPY": "plain"})
+        self.env_plain.start()
+        self.addCleanup(self.env_plain.stop)
+
+    def fake_fs(self):
+        """Where the kernel calls can't run (the Mac, tmpfs): every disk unshared, and
+        dedupe a no-op that records its calls."""
+        calls = []
+        for p in (mock.patch.object(vs.sys, "platform", "linux"),
+                  mock.patch.object(vs, "unshared", lambda a, b: 0 if calls else os.path.getsize(a)),
+                  mock.patch.object(vs, "dedupe", lambda a, b: calls.append((str(a), str(b))))):
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def test_not_stored_differs_busy(self):
+        self.fake_fs()
+        self.guest("unpub")
+        g = self.guest("changed")
+        self.assertEqual(self.run_vs("publish", "changed")[0], 0)
+        with open(g / "changed.qcow2", "r+b") as f:     # same size, other bytes, same image-state
+            f.seek(600)
+            f.write(b"\x5a" * 16)
+        rc, out, err = self.run_vs("share", "unpub", "changed")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("unpub - not-stored", out)
+        self.assertIn("differs", out.splitlines()[1])
+        self.guest("held")
+        self.assertEqual(self.run_vs("publish", "held")[0], 0)
+        with open(self.vms / "held" / ".vm-update.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            rc, out, err = self.run_vs("share", "held")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("busy", out)
+        release = self.hold(self.vms / "held" / "held.qcow2", 100)   # a QEMU reader
+        rc, out, _ = self.run_vs("share", "held")
+        self.assertEqual((rc, "busy" in out), (3, True))
+        release()
+        with open(self.vms / ".vm-update.fleet.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.assertEqual(self.run_vs("share", "held")[0], 3)
+
+    def test_dry_run_hashes_nothing_and_changes_nothing(self):
+        calls = self.fake_fs()
+        self.guest("debian13")
+        self.assertEqual(self.run_vs("publish", "debian13")[0], 0)
+        with mock.patch.object(vs, "sha256_file", side_effect=AssertionError("hashed")):
+            rc, out, err = self.run_vs("share", "--all", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would-share", out)
+        self.assertEqual(calls, [])
+
+    def test_mismatch_stops_the_run(self):
+        self.fake_fs()
+        for n in ("a1", "b2"):
+            self.guest(n)
+            self.assertEqual(self.run_vs("publish", n)[0], 0)
+        with mock.patch.object(vs, "dedupe", side_effect=vs.Mismatch("bytes differ")):
+            rc, out, err = self.run_vs("share", "a1", "b2")
+        self.assertEqual(rc, 5)
+        self.assertIn("MISMATCH", err)
+        self.assertNotIn("b2", out + err)
+
+    def test_refuses_off_linux_and_needs_a_choice(self):
+        self.assertEqual(self.run_vs("share")[0], 2)
+        if not LINUX:
+            rc, _, err = self.run_vs("share", "--all")
+            self.assertEqual(rc, 1)
+            self.assertIn("Linux", err)
+
+    def test_real_dedupe(self):
+        if not can_dedupe(self.tmp):
+            self.skipTest("this file system can't dedupe (run on the hosts' XFS: TMPDIR=/bkoscratch/...)")
+        g = self.guest("debian13", disks=["debian13.qcow2", "zroot-b.qcow2"])
+        (g / "notes.iso").write_bytes(os.urandom(4096))
+        self.assertEqual(self.run_vs("publish", "debian13")[0], 0)
+        m = self.manifest(self.mirror, "debian13")
+        for d in m["disks"]:                       # cp (coreutils 9) reflinks even a "plain" copy:
+            with open(g / d["name"], "r+b") as f:  # rewriting in place un-shares it, as a restore would
+                data = f.read()
+                f.seek(0)
+                f.write(data)
+        os.sync()                                  # FIEMAP sees no blocks until they're allocated
+        keep = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, stat_mode(p), sha(p)) for p in g.iterdir()}
+        for d in m["disks"]:
+            self.assertGreater(vs.unshared(g / d["name"], self.mirror / "objects" / d["chain"][0]), 0)
+        rc, out, err = self.run_vs("share", "debian13", "--json")
+        self.assertEqual(rc, 0, err)
+        r = json.loads(out)
+        self.assertEqual(r["guests"][0]["result"], "shared")
+        self.assertGreater(r["freed"], 0)
+        for d in m["disks"]:
+            self.assertEqual(vs.unshared(g / d["name"], self.mirror / "objects" / d["chain"][0]), 0)
+        self.assertEqual({p.name: (p.stat().st_ino, p.stat().st_mtime_ns, stat_mode(p), sha(p)) for p in g.iterdir()}, keep)
+        rc, out, err = self.run_vs("share", "debian13", "--verify")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("already", out)
+        # A write after sharing un-shares only the guest's copy: the object keeps its bytes.
+        obj = self.mirror / "objects" / m["disks"][0]["chain"][0]
+        osum = sha(obj)
+        with open(g / "debian13.qcow2", "r+b") as f:
+            f.seek(4096)
+            f.write(b"\x11" * 4096)
+        self.assertEqual(sha(obj), osum)
+
+    def test_real_blocks(self):
+        """Another layout of the same blocks (as another host's commit leaves it):
+        share --blocks maps the blocks in common and changes no byte."""
+        if not can_dedupe(self.tmp):
+            self.skipTest("this file system can't dedupe")
+        g = self.guest("arch")
+        disk = g / "arch.qcow2"
+        with open(disk, "ab") as f:
+            f.write(os.urandom(8 * 65536))         # blocks of data to share
+        write_state(g, ["arch.qcow2"])
+        self.assertEqual(self.run_vs("publish", "arch")[0], 0)
+        data = disk.read_bytes()
+        with open(disk, "r+b") as f:               # one new block first: every other block moves
+            f.write(os.urandom(65536) + data[:-65536])
+        os.sync()
+        want, ino = sha(disk), disk.stat().st_ino
+        rc, out, err = self.run_vs("share", "arch")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("differs", out)
+        rc, out, err = self.run_vs("share", "arch", "--blocks", "--json")
+        self.assertEqual(rc, 0, err)
+        r = json.loads(out)
+        self.assertEqual(r["guests"][0]["result"], "shared-blocks")
+        self.assertGreaterEqual(r["freed"], 7 * 65536)
+        self.assertEqual((sha(disk), disk.stat().st_ino), (want, ino))
+
+
 class TestCacheHosts(StoreTest):
     """Where relink-caches and status --farm take the cache hosts from."""
 

@@ -208,6 +208,7 @@ vm-store list [GUEST] [--source NAME] [--json]
 vm-store status [--json]                      # role, use/cap/free/floor, in-use objects and why, unpushed (Chopin)
 vm-store verify [--where local|bigfoot] [GUEST...] [--json]
 vm-store bigfoot-health [--pool-only] [--json]  # Chopin: exit 0 healthy, 1 not (§2.10)
+vm-store share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]  # a full vms/ onto the objects (§3.0a)
 ```
 
 | Exit | Meaning |
@@ -217,6 +218,7 @@ vm-store bigfoot-health [--pool-only] [--json]  # Chopin: exit 0 healthy, 1 not 
 | 2 | usage |
 | 3 | busy (try later) |
 | 4 | no room (cache full of in-use objects, or below the floor) |
+| 5 | share: a disk's bytes differ from the object it was matched to (the run stops) |
 
 ### 2.4 `publish` (Chopin only; it refuses unless the root's role is `mirror`)
 
@@ -391,6 +393,20 @@ The M900s (cage, copland) run the test scripts unchanged on a `vms/` of links: `
 - **After a publish** run `link --all` on each cache host. Nothing schedules it yet.
 - **State-less guests** reach the caches once published: by name, or weekly with `publish --changed --stateless G,...` (opt-in, §1.6).
 - When the pins land, `link` stays for the hosts whose test scripts read `vms/` directly.
+
+### 3.0a Chopin's full `vms/`: `share` (the cutover, 2026-11-30)
+
+Chopin can't run from links: vm-update commits overlays into the base disks in its `vms/`, and an object is 0444 behind the write guard (§2.9). So Chopin keeps real files, and the cutover makes them share their blocks with the mirror's objects instead of holding a second copy.
+
+- **`share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]`**, on any root on the same file system as `vms/` (Linux, XFS with reflink or btrfs). For each real `vms/G` folder (links are skipped):
+  - **Version:** `image-state`'s VID, or `latest` for a state-less guest. No manifest: `not-stored` (publish it first). A chain (M2 delta): `differs`.
+  - **Busy (exit 3, nothing touched):** the fleet lock or an existing `.vm-update.lock` is held (both taken `LOCK_NB` for the guest's turn), an unfinished update's files, a QEMU program holding a disk (bytes 100-299), or a comparison of G.
+  - **Already:** a disk whose extents (FIEMAP) all lie in its object's is left alone; `--verify` hashes it anyway.
+  - **Differs:** a disk whose size, or sha256, isn't its object's. This is not an error: the guest changed without a new generation, or another host's bytes of the same generation were published. Publish can't fix it (the VID is taken, first bytes win); a new generation can.
+  - **`--blocks`** shares what a differing disk has in common with its object instead: each 64 KiB-aligned block of the disk whose bytes (blake2b, then the kernel's own compare) match some block of the object, at any offset, runs merged; all-zero blocks are left alone. The disk's sha256 must be the same before and after. Found 2026-11-30: 35 of Chopin's guests hold the same generation as the store with other bytes. Most likely Chopin's `vms/` was copied back from another host after its 2026-11-13 reinstall (mtimes kept); either way `qemu-img compare` finds the guest content identical (alpinebsd, ubuntu24, freebsd15); only the qcow2 layout differs, so most clusters match.
+  - **Share:** under the writer fence (§2.4 step 3), `FIDEDUPERANGE` from the object onto the disk in 64 MiB steps. The kernel compares the bytes and remaps only where they're equal, so a wrong match can't change a byte. The disk opens read-only (its owner may dedupe into it): it keeps its inode, mode, mtime and contents. Then its stat must be unchanged and its sha256 the object's, or exit 5 and stop the run.
+  - **Kept as is:** everything in `vms/G` but the disks (overlays, keys, state, logs, install media, locks).
+- **Afterwards** vm-update's next merge un-shares only the clusters it rewrites, and the publish after it reflinks them again, so the mirror and `vms/` stay mostly one copy. Re-run `share --all` after a restore or a copy that un-shared them.
 
 1. **Resolve once, prefetch outside the slot.**
    - The m-side driver (the caller of cmp-run.sh, ht1-queue.sh, mark/stic) runs `vm-store fetch G...` **before** `cmp-run.sh`. A fetch never holds a slot or a RAM reservation.

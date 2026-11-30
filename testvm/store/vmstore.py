@@ -2278,6 +2278,291 @@ def cmd_link(cfg: Config, a) -> int:
     return next((c for c in (1, 4, 3, 2) if c in rcs), 0)
 
 
+# --- share: a full vms/ shares its disks' blocks with the store's objects ---------------
+# Section 3.0a.  Chopin keeps a full vms/, because vm-update commits into the base
+# disks there and a link into objects/ (0444, the write guard) can't take that.  The
+# cutover is FIDEDUPERANGE instead: the kernel compares the bytes and maps vms/G's disk
+# onto the object's extents, so the file keeps its inode, mode, mtime and contents,
+# and vm-update's next merge un-shares only what it rewrites.
+
+FIEMAP = 0xC020660B
+FIDEDUPERANGE = 0xC0189436
+DEDUPE_CHUNK = 64 << 20
+
+
+class Mismatch(StoreError):
+    rc = 5
+
+
+def extents(path: Path | str) -> list[tuple[int, int]]:
+    """[(physical start, end)] of PATH's written extents, merged (Linux FIEMAP)."""
+    hdr, ext, n = "=QQLLLL", "=QQQQQLLLL", 512
+    hs, es = struct.calcsize(hdr), struct.calcsize(ext)
+    out, start = [], 0
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        while True:
+            buf = bytearray(struct.pack(hdr, start, (1 << 64) - 1, 1, 0, n, 0) + bytes(es * n))
+            fcntl.ioctl(fd, FIEMAP, buf)
+            mapped, last = struct.unpack_from(hdr, buf)[3], False
+            for i in range(mapped):
+                lo, ph, ln, _, _, fl, *_ = struct.unpack_from(ext, buf, hs + i * es)
+                if not fl & 0x802:             # neither UNKNOWN nor UNWRITTEN
+                    out.append((ph, ph + ln))
+                start, last = lo + ln, last or bool(fl & 1)
+            if not mapped or last:
+                break
+    finally:
+        os.close(fd)
+    merged: list[list[int]] = []
+    for s, e in sorted(out):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [(s, e) for s, e in merged]
+
+
+def unshared(path: Path | str, other: Path | str) -> int:
+    """Bytes of PATH's extents that OTHER's don't cover."""
+    a, b = extents(path), extents(other)
+    i = j = both = 0
+    while i < len(a) and j < len(b):
+        s, e = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        both += max(0, e - s)
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return sum(e - s for s, e in a) - both
+
+
+def dedupe_range(sfd: int, soff: int, dfd: int, doff: int, ln: int, what: str) -> None:
+    """FIDEDUPERANGE of LN bytes, SFD at SOFF onto DFD at DOFF, in DEDUPE_CHUNK steps."""
+    done_all = 0
+    while done_all < ln:
+        step = min(DEDUPE_CHUNK, ln - done_all)
+        buf = bytearray(struct.pack("=QQHHL", soff + done_all, step, 1, 0, 0)
+                        + struct.pack("=qQQiL", dfd, doff + done_all, 0, 0, 0))
+        try:
+            fcntl.ioctl(sfd, FIDEDUPERANGE, buf)
+        except OSError as e:
+            raise StoreError(f"can't dedupe {what}: {e.strerror}")
+        done, status = struct.unpack_from("=Qi", buf, 24 + 16)
+        if status == 1:
+            raise Mismatch(f"{what}: bytes {doff + done_all}..{doff + done_all + step} differ")
+        if status < 0:
+            raise StoreError(f"can't dedupe {what}: {os.strerror(-status)}")
+        if done == 0:
+            raise StoreError(f"can't dedupe {what}: the kernel took 0 bytes at {doff + done_all}")
+        done_all += done
+
+
+def dedupe(src: Path | str, dst: Path | str) -> None:
+    """Map all of DST onto SRC's extents (same size), or raise: Mismatch where a byte
+    differs, StoreError where the file system can't.  DST opens read-only: the kernel
+    lets a file's owner dedupe into it, and nothing could write through this fd."""
+    size = os.path.getsize(src)
+    if os.path.getsize(dst) != size:
+        raise Mismatch(f"{dst} is {os.path.getsize(dst)} bytes, {src} {size}")
+    sfd, dfd = os.open(src, os.O_RDONLY), os.open(dst, os.O_RDONLY)
+    try:
+        dedupe_range(sfd, 0, dfd, 0, size, f"{dst} onto {src}")
+    finally:
+        os.close(sfd)
+        os.close(dfd)
+
+
+SHARE_BLOCK = 64 << 10                         # qcow2's default cluster, a multiple of XFS's block
+
+
+def dedupe_blocks(src: Path | str, dst: Path | str) -> int:
+    """Where DST's bytes aren't SRC's as a whole (the same guest content laid out by
+    another host's qcow2-img commit): map each SHARE_BLOCK-aligned block of DST onto a
+    block of SRC with the same bytes, at whatever offset, runs merged.  The kernel
+    compares every byte, so DST's contents can't change.  All-zero blocks are left
+    alone.  Returns the bytes deduped."""
+    index: dict[bytes, int] = {}
+    zero = bytes(SHARE_BLOCK)
+    with open(src, "rb", buffering=0) as f:
+        off = 0
+        while len(b := f.read(SHARE_BLOCK)) == SHARE_BLOCK:
+            if b != zero:
+                index.setdefault(hashlib.blake2b(b, digest_size=16).digest(), off)
+            off += SHARE_BLOCK
+    runs: list[list[int]] = []                 # [dst offset, src offset, length]
+    with open(dst, "rb", buffering=0) as f:
+        off = 0
+        while len(b := f.read(SHARE_BLOCK)) == SHARE_BLOCK:
+            so = index.get(hashlib.blake2b(b, digest_size=16).digest()) if b != zero else None
+            if so is not None:
+                if runs and runs[-1][0] + runs[-1][2] == off and runs[-1][1] + runs[-1][2] == so:
+                    runs[-1][2] += SHARE_BLOCK
+                else:
+                    runs.append([off, so, SHARE_BLOCK])
+            off += SHARE_BLOCK
+    sfd, dfd = os.open(src, os.O_RDONLY), os.open(dst, os.O_RDONLY)
+    try:
+        for doff, soff, ln in runs:
+            dedupe_range(sfd, soff, dfd, doff, ln, f"{dst} onto {src}'s blocks")
+    finally:
+        os.close(sfd)
+        os.close(dfd)
+    return sum(r[2] for r in runs)
+
+
+def sha_of(obj: str) -> str:
+    return obj[len("sha256-"):].split(".")[0]
+
+
+def share_version(store: Store, guest: str, gdir: Path) -> tuple[str, dict] | None:
+    """(VID, manifest) that vms/GUEST should equal: image-state's generation, or the
+    latest for a state-less guest (its disks' sha256s decide).  None: not stored."""
+    state = read_state(gdir)
+    if state:
+        vid = vid_of_generation(state["generation"])
+    else:
+        got = store.latest(guest)
+        if not got:
+            return None
+        vid = got[0]
+    got = store.manifest(guest, vid)
+    return (vid, got[0]) if got else None
+
+
+def share_one(cfg: Config, store: Store, guest: str, dry_run: bool, verify: bool = False,
+              blocks: bool = False) -> dict:
+    """One guest: {"guest","vid","result","freed","disks"}.  RESULT is shared,
+    shared-blocks (BLOCKS: a disk whose bytes aren't its object's shares the blocks
+    they have in common), already, would-share, not-stored, differs or busy;
+    Mismatch and other StoreErrors propagate."""
+    gdir = cfg.vms / guest
+    res = {"guest": guest, "vid": None, "result": None, "freed": 0, "disks": []}
+    if not GUEST_RE.fullmatch(guest) or gdir.is_symlink() or not gdir.is_dir():
+        raise StoreError(f"{gdir} is not a guest folder of its own")
+    got = share_version(store, guest, gdir)
+    if not got:
+        res["result"] = "not-stored"
+        return res
+    vid = res["vid"] = got[0]
+    want = {}
+    for d in got[1]["disks"]:
+        if len(d["chain"]) != 1:
+            res["result"] = "differs"          # a delta isn't the whole disk (M2)
+            res["why"] = f"{d['name']} is a chain"
+            return res
+        want[d["name"]] = d["chain"][0]
+    fleet = cfg.vms / FLEET_LOCK
+    with contextlib.ExitStack() as stack:
+        try:
+            if fleet.exists():
+                stack.enter_context(flocked(fleet, block=False, busy="the fleet lock is held"))
+            if (gdir / ".vm-update.lock").exists():   # made by vm-update, never here
+                stack.enter_context(flocked(gdir / ".vm-update.lock", block=False, busy="its .vm-update.lock is held"))
+        except Busy as e:
+            res["result"], res["why"] = "busy", str(e)
+            return res
+        odd = [p.name for p in gdir.iterdir() if p.name == ".vm-update.pending"
+               or fnmatch.fnmatch(p.name, ".vm-update.*.qcow2") or fnmatch.fnmatch(p.name, "*.merging*")]
+        disks = [n for n, _ in guest_disks(gdir)]
+        held = [n for n in disks if qemu_holds(gdir / n)] + runs_on(guest, gdir)
+        if odd or held:
+            res["result"], res["why"] = "busy", ", ".join(sorted(odd) + held)
+            return res
+        if sorted(disks) != sorted(want):
+            res["result"], res["why"] = "differs", f"disks {sorted(disks)}, {vid} has {sorted(want)}"
+            return res
+        todo = []
+        for n in disks:
+            src, dst = store.obj(want[n]), gdir / n
+            if not src.is_file():
+                raise StoreError(f"{guest}: {vid}'s object {want[n]} is missing here")
+            left = unshared(dst, src)
+            res["disks"].append({"name": n, "object": want[n], "unshared": left})
+            if left:
+                todo.append((n, src, dst, left))
+        if not todo:
+            res["result"] = "already"
+            if verify:
+                bad = [n for n in disks if sha256_file(gdir / n) != sha_of(want[n])]
+                if bad:
+                    raise Mismatch(f"{', '.join(bad)} share the object's blocks but hash otherwise")
+            return res
+        whole = {}
+        for n, src, dst, _ in todo:            # the sha first: a newer disk is no error
+            if dry_run:
+                whole[n] = os.path.getsize(dst) == os.path.getsize(src)
+            else:
+                whole[n] = sha256_file(dst)
+                whole[n] = whole[n] if whole[n] == sha_of(want[n]) else None
+            if not whole[n] and not blocks:
+                res["result"], res["why"] = "differs", f"{n} isn't {vid}'s bytes (share --blocks shares what they have in common)"
+                return res
+        if dry_run:
+            res["result"], res["freed"] = "would-share", sum(t[3] for t in todo if whole[t[0]])
+            return res
+        part = False
+        for n, src, dst, left in todo:
+            before_sha = whole[n] or sha256_file(dst)
+            fence = Fence(dst)                 # no new QEMU writer meanwhile
+            try:
+                before = stat_key(dst)
+                if whole[n]:
+                    dedupe(src, dst)
+                else:
+                    part = True
+                    dedupe_blocks(src, dst)
+                if stat_key(dst) != before:
+                    raise Mismatch(f"{dst} changed while it was shared")
+            finally:
+                fence.close()
+            if sha256_file(dst) != before_sha:
+                raise Mismatch(f"{dst}'s sha256 changed while it was shared")
+            after = unshared(dst, src)
+            res["freed"] += left - after
+            for d in res["disks"]:
+                if d["name"] == n:
+                    d["unshared_after"] = after
+                    d["whole"] = bool(whole[n])
+        res["result"] = "shared-blocks" if part else "shared"
+        return res
+
+
+def cmd_share(cfg: Config, a) -> int:
+    store = Store(cfg.root, cfg)
+    if a.all == bool(a.guests):
+        raise Usage("share GUEST... | --all")
+    if not sys.platform.startswith("linux"):
+        raise StoreError("share needs Linux (FIEMAP, FIDEDUPERANGE)")
+    guests = a.guests or sorted(e.name for e in os.scandir(cfg.vms)
+                                if e.is_dir(follow_symlinks=False) and GUEST_RE.fullmatch(e.name))
+    results, rc = [], 0
+    for g in guests:
+        try:
+            r = share_one(cfg, store, g, a.dry_run, a.verify, a.blocks)
+        except Mismatch as e:
+            say(f"{g}: MISMATCH: {e}; stopping")
+            results.append({"guest": g, "result": "mismatch", "why": str(e)})
+            rc = e.rc
+            break
+        except StoreError as e:
+            say(f"{g}: {e}")
+            results.append({"guest": g, "result": "error", "why": str(e)})
+            rc = max(rc, 1)
+            continue
+        results.append(r)
+        if r["result"] == "busy" and rc == 0:
+            rc = 3
+        if not a.json:
+            print(f"{g} {r['vid'] or '-'} {r['result']} {gib(r['freed'])}" + (f" ({r['why']})" if r.get("why") else ""))
+    total = sum(r.get("freed", 0) for r in results)
+    if a.json:
+        print(json.dumps({"guests": results, "freed": total}, indent=1))
+    else:
+        say(f"{'would free' if a.dry_run else 'freed'} {gib(total)} in {sum(r['result'] in ('shared', 'shared-blocks', 'would-share') for r in results)} guests")
+    return rc
+
+
 # --- the farm: every cache host's vms/, from the mirror ------------------------------
 
 def latest_vid(store: Store, guest: str) -> str | None:
@@ -3585,6 +3870,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--all", action="store_true")
     s.add_argument("--offline", action="store_true")
     s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("share", help="map a full vms/'s disks onto the store's objects (Chopin's cutover)")
+    s.add_argument("guests", nargs="*", metavar="GUEST")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--verify", action="store_true", help="hash the disks that already share, too")
+    s.add_argument("--blocks", action="store_true", help="a disk whose bytes aren't its object's: share the blocks in common")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("relink-caches", help="run link on every cache host (Chopin)")
     s.add_argument("guests", nargs="*", metavar="GUEST")
     s.add_argument("--hosts", action="append", default=[], metavar="NAME[,NAME...]")
@@ -3613,7 +3905,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"init": cmd_init, "publish": cmd_publish, "push": cmd_push, "ensure": cmd_ensure, "fetch": cmd_fetch,
-            "link": cmd_link, "relink-caches": cmd_relink_caches, "gc": cmd_gc, "list": cmd_list, "status": cmd_status, "verify": cmd_verify,
+            "link": cmd_link, "share": cmd_share, "relink-caches": cmd_relink_caches, "gc": cmd_gc, "list": cmd_list, "status": cmd_status, "verify": cmd_verify,
             "bigfoot-health": cmd_bigfoot_health}
 
 

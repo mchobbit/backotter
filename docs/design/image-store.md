@@ -54,6 +54,7 @@ ROOT/
   live/<G>/<VID>/objects -> ../../../objects     (not on Bigfoot)
   live/<G>/<VID>/<G>/            materialized guest dir (not on Bigfoot)
   used/<object>                  empty stamp; mtime = last ensure (caches only)
+  forms/<object>.json            the object holds its zstd form in its place (§3.0b; not on Bigfoot)
   lock                           flock: fetch, materialize, gc
   .publish.lock  .push.lock      Chopin only
 ```
@@ -209,6 +210,7 @@ vm-store status [--json]                      # role, use/cap/free/floor, in-use
 vm-store verify [--where local|bigfoot] [GUEST...] [--json]
 vm-store bigfoot-health [--pool-only] [--json]  # Chopin: exit 0 healthy, 1 not (§2.10)
 vm-store share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]  # a full vms/ onto the objects (§3.0a)
+vm-store compress GUEST... | --all [--stateless] [--dry-run] [--json]       # the disks as zstd forms (§3.0b)
 ```
 
 | Exit | Meaning |
@@ -218,7 +220,7 @@ vm-store share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]  # a 
 | 2 | usage |
 | 3 | busy (try later) |
 | 4 | no room (cache full of in-use objects, or below the floor) |
-| 5 | share: a disk's bytes differ from the object it was matched to (the run stops) |
+| 5 | share: a disk's bytes differ from the object it was matched to; compress: a form's content isn't its source's (the run stops, nothing of it replaced) |
 
 ### 2.4 `publish` (Chopin only; it refuses unless the root's role is `mirror`)
 
@@ -238,6 +240,7 @@ It works on one guest at a time. `--changed` means every `vms/G` with an `image-
    3. Probe `F_OFD_GETLK F_WRLCK` on byte 101. If something holds it (a running writable boot, a vm-mount without `--ro`), release everything and exit 3.
    - Readers (`--snapshot`, `--ram`, compare, ht1) are not affected.
 4. **Copy**, while holding the fences: `stat` (size, mtime_ns, ino), then copy into `objects/.incoming/tmp.<rand>` with `cp --reflink=always`, falling back to `cp --sparse=always`. Record which one ran in the manifest.
+   - **Since 2026-11-30 (§3.0b)** a guest with `image-state` is encoded instead: its zstd form is made in `.incoming`, proven against the disk and the disk hashed, all under the fence (`copy: "zstd"`; the manifest's disk gets `"encoding": {"form", "from_sha256", "from_size"}` of the disk it was made from). Step 7 checks `from_sha256` against `image-state`; the object is named by the form's own sha256, so Bigfoot gets the form. A disk whose snapshots a form can't carry, a state-less guest, `VM_STORE_COMPRESS=0`, or no qemu-img: the copy as before. After step 9 publish re-encodes `vms/G` onto the forms (§3.0b, 3); when that is busy it says so and `compress G` does it later.
 5. **Release** the fences and the fleet lock. With reflink they are held for seconds; with a plain copy, about a minute for 10 GiB.
 6. **Re-stat the source.** Size, mtime_ns and ino must be unchanged, or it discards the copy and exits 1.
 7. **Hash the copy** (`nice -n19 sha256sum`, no second read of the source).
@@ -293,7 +296,7 @@ Bigfoot being down never blocks publishing or fetching from Chopin. It only dela
    2. **Fetch:** `rsync -t --fsync --no-whole-file --sparse --partial-dir=.partial [--bwlimit] [--compress…] SRC:objects/X objects/.incoming/`, under `nice -n19`.
       - For a Bigfoot source, add the `--bwlimit`, zstd and the `flock xfer.lock` `--rsync-path` from §2.5.
       - Chopin needs none of that.
-   3. **Verify.** sha256 of `.incoming/X` must equal X. On a mismatch, delete it and try the next source. The fetch fails if no source gives good bytes, and names the object with "run `vm-store verify` on chopin".
+   3. **Verify.** sha256 of `.incoming/X` must equal X, or (§3.0b) the source's `forms/X.json` record, then installed before the object. On a mismatch, delete it and try the next source. The fetch fails if no source gives good bytes, and names the object with "run `vm-store verify` on chopin".
    4. **Install.** `chmod` by kind, `rename` into `objects/`, then `fsync` the dir. **An object is visible only after its hash is verified.**
 5. **Materialize** under `lock`, if absent (§1.7). Every file and directory is fsynced before the rename makes it visible.
 6. **Cache `latest`** only now, once the whole version is here: a failed fetch leaves the cached `latest` naming the last version that is, so `--offline` keeps working.
@@ -333,7 +336,7 @@ It runs under `lock` EX, both from ensure and by hand. An object is **in use**, 
 ### 2.8 `verify`
 
 - **`--where local`:**
-  - re-hash every object (`nice -n19`) and compare it with its name;
+  - re-hash every object (`nice -n19`) and compare it with its name, or with its form record (§3.0b; a manifest's `file_size` is then the record's `from_size`), and every record in `forms/` names an object;
   - each manifest matches its `.sha256` and schema 1;
   - every object it names exists, at its `file_size`. On a cache, which keeps manifests after gc evicts their objects, an absent object is counted as not cached, not as a problem;
   - `qemu-img info -U --backing-chain` of each disk object matches `chain`;
@@ -408,6 +411,42 @@ Chopin can't run from links: vm-update commits overlays into the base disks in i
   - **Share:** under the writer fence (§2.4 step 3), `FIDEDUPERANGE` from the object onto the disk in 64 MiB steps. The kernel compares the bytes and remaps only where they're equal, so a wrong match can't change a byte. The disk opens read-only (its owner may dedupe into it): it keeps its inode, mode, mtime and contents. Then its stat must be unchanged and its sha256 the object's, or exit 5 and stop the run.
   - **Kept as is:** everything in `vms/G` but the disks (overlays, keys, state, logs, install media, locks).
 - **Afterwards** vm-update's next merge un-shares only the clusters it rewrites, and the publish after it reflinks them again, so the mirror and `vms/` stay mostly one copy. Re-run `share --all` after a restore or a copy that un-shared them.
+
+### 3.0b The disks as zstd forms: `compress` (2026-11-30)
+
+The farm's disks were filling (Cage 90 %, Czerny 88 %, mostly `bko-cache`; Chopin 83 %). Most of a guest's allocated clusters compress well, so the store keeps its disks as compressed qcow2 files, decided by the user on 2026-11-30 ("compressed qcow2, a fast algorithm", on every farm host).
+
+**A form.** A disk's zstd form is the same guest content re-encoded: `qemu-img convert -c -O qcow2 -o compression_type=zstd,cluster_size=<the source's>`, every cluster compressed where that gains (the rest stored as they are). convert drops internal snapshots, so the one snapshot (`fresh-install`) is taken again in the form and its table entry given the source's date, VM clock and icount. convert writes in order, so one source always encodes to the same bytes (two encodings on QEMU 11.1.2 gave one sha256): a cache that encodes an object gets the mirror's bytes.
+
+- **Why zstd:** ubuntu24's object (3.8 GiB allocated, 2.6 GiB of data) took 8.7 s with zstd and 70.7 s with zlib, both 1.9 GiB. freebsd15 0.86 to 0.43 GiB, openbsd8 2.7 to 0.83, a LUKS disk (ubuntu24-luks) 4.38 to 4.34. qcow2's zstd needs QEMU 5.1 or newer; the farm runs 11.1.
+- **Which disks:** qcow2 v3, no backing file, not encrypted qcow2, not dirty, corrupt, with an external data file or extended L2, and no snapshot or exactly one with no VM state whose L1 table names the same L2 tables as the active one's (so its content is the active content). On Chopin 124 of 126 disk objects have that one `fresh-install`, two have none; anything else is left as it is (`snapshots`).
+- **Proof**, before a form replaces anything: `qemu-img compare` of the source and the form ("identical": the active content), `qemu-img check` of the form, the same virtual size and snapshot names, and the form's snapshot is its active content. A failed compare is a mismatch: exit 5, nothing of it replaced, the run stops.
+- **Writes** (a writable boot, vm-update's commit) land uncompressed in a form, as in any qcow2; qcow2-punch.py works on refcounts and is unchanged. The next publish encodes the whole disk again.
+
+**Where the forms are.**
+
+1. **New versions.** Publish stores a `g` version's disks as forms (§2.4 step 4), named by the forms' own sha256. A state-less guest's (an `i` version) are stored as they are: its t2 key is `img:`, the sha256 of its disks' bytes.
+2. **Objects stored before.** `compress` puts each one's form in its place under the same name: manifests, Bigfoot's masters, VIDs and generations don't change. `forms/<object>.json` (0444) records `{object, form, sha256, size, from_size, virtual_size, snapshots, proof, made, host, qemu_img}`, written before the form is renamed over the object, so a crash between them leaves the raw bytes and a record that doesn't fit them. The object's bytes are good when they hash to its name, or to its record (and are the record's size, the header's compression type zstd).
+   - **The mirror** compresses only objects Bigfoot holds at their size (`bigfoot_listing` under the pool gate): a form under the raw bytes' name must never be pushed. The others are `unpushed` until the next push (exit 3); push refuses to send a form in place.
+   - **State-less guests** (an object of the `latest` of a guest whose latest is an `i` version) are left as they are (`stateless`): compressing them changes their t2 `img:` keys (and bs2's), so t2 would test them again. `--stateless` takes them too; that is the user's call.
+   - **A guest as a whole** on a root with its full `vms/G` (Chopin): its versions' objects and `vms/G` share most of their blocks (publish reflinks each version from `vms/G`, and vm-update rewrites only some clusters), so a form made of one of them while another stays raw frees nothing and adds the form. Its objects are compressed only when none of them waits (unpushed, state-less) and `vms/G`'s generation is stored; else each says `waits` and why (exit 3). Found in the first run, 2026-11-30: pop24's, zorin18's, haiku6's, alpine324's and void-musl's older objects, compressed while the newer ones waited for push, took 10.7 GiB more; that comes back once the newer ones are pushed and compressed. A cache's objects are fetched one by one and share nothing, so there each goes alone.
+3. **Chopin's `vms/`.** For a real `vms/G` whose version (§3.0a) has forms: under the fleet lock, the guest's `.vm-update.lock` (both `LOCK_NB`) and a writer fence, each disk not yet the form's bytes is copied by `cp --reflink=always` of the object into `vms/G/.vm-store-compress.<disk>.<pid>.tmp`, proven against the disk, given its mode and times, and renamed over it; then `image-state`'s sha256 of that disk becomes the form's (generation and updates unchanged) and `image-stat.json` its new stat. A disk already the form's bytes is deduped onto the object and only recorded. A disk that isn't what `image-state` records is left (`differs`). So `vms/` and the mirror share their blocks again, which keeps the cutover's 81 GiB.
+4. **Caches** hold what the mirror holds. `ensure` fetches an object as the mirror has it; bytes that aren't its name's are taken when the mirror's `forms/` record (read after the rsync) gives them, and that record is installed first. `compress` on a cache adopts the mirror's forms: it encodes the object here, keeps that when it is the record's sha256 ("encoded here"), else fetches the mirror's bytes ("fetched"); an object the mirror keeps raw stays raw (`mirror-raw`). Each live dir's synthesized `image-state` names its disks' bytes (the form's), rewritten by `compress`. A Bigfoot source has no forms: what it gives stays raw.
+
+**Busy (skipped, exit 3):** the fleet lock or the guest's `.vm-update.lock` held, an unfinished update's files, a QEMU program holding the object or a `vms/` disk (bytes 100-299), a comparison of the guest. **No room (exit 4):** an encoding may need the object's allocated size plus 1 GiB above the floor.
+
+**Keys and checks.**
+- `gen:` keys (every guest with `image-state`): unchanged, the generation is.
+- `image-state.sha256` follows the bytes on every host, as vm-update's merge (its `sha256sum == want`), `--ship`'s check of a cache's base and t2's identity check compare it with the disks. Once Chopin and a cache both hold the form, their `state_sha256` are equal again (img-speed F1); until a cache compresses, F1 keeps that cache off `--ship` for the guest, as it already did for the 35 guests whose `vms/` bytes differed from the store's.
+- `image-stat.json` is rewritten, so t2 notes no "disk differs from its merge record".
+- `img:` keys (state-less guests): untouched unless `--stateless`.
+- holt-cross's sysroot cache (keyed by the image's size and mtime) is made again once, from the same files.
+
+**Commands.** `vm-store compress GUEST... | --all [--stateless] [--dry-run] [--json]` on a mirror or cache root: per guest, its versions' disk objects (`compressed`, `already`, `would-compress`, `absent`, `stateless`, `chain`, `unpushed`, `waits`, `mirror-raw`, `snapshots`, `busy`, `no-room`), then on a root with a full `vms/` its folder (`reencoded`, `recorded`, `already`, `would-reencode`, `object-raw`, `differs`, `not-stored`, `stateless`, `no-reflink`, `busy`). `--all` takes every guest with a manifest, and every real `vms/G`. `VM_STORE_COMPRESS=0` makes publish store raw copies again. `verify` counts the forms it checked; `status` the objects held as forms.
+
+**Chopin's run, 2026-11-30/12-01** (19 min, after a canary of ubuntu24, freebsd15 and openbsd8): 42 disk objects compressed in place, 142.5 GiB allocated to 60.8 GiB; 35 `vms/` guests re-encoded onto them (`vm-update --status` ok and `qemu-img check` clean on all 35); `verify` 0 problems over 721 objects (42 forms), `verify --where bigfoot` 0 problems. The written extents of the objects and `vms/` disks together went from 524.6 to 482.9 GiB, and the file system's use from 1596.0 to 1475.3 GB (free 311.4 to 423.8 GiB, 83 % to 77 %). Boot to ssh with `--snapshot`, before and after: ubuntu24 12.8-13.5 s and 13.1 s, freebsd15 19.4 s and 19.4 s, openbsd8 27.4-27.5 s and 27.4 s. Left raw: 84 objects, 371.6 GiB allocated (43 state-less, 41 not on Bigfoot yet, with the rest of their guests waiting).
+
+**Not done here:** compressing stateless guests (the user's call), the caches' run (Cinqcent, Cage, Czerny, Choubox: `compress --all` on each, after Chopin's and a push), and the objects Bigfoot doesn't hold yet (after the next push, `compress --all` again).
 
 1. **Resolve once, prefetch outside the slot.**
    - The m-side driver (the caller of cmp-run.sh, ht1-queue.sh, mark/stic) runs `vm-store fetch G...` **before** `cmp-run.sh`. A fetch never holds a slot or a RAM reservation.
@@ -533,7 +572,8 @@ Cases:
 9. `qcow2_backing()` on hand-built v2 and v3 headers.
 10. Push command lines: `--rsync-path` flock, bwlimit, zstd, `--no-whole-file`, `--fsync`; nothing is ever written under `$BF_ROOT` except by `mv`.
     - The health gate (§2.10), with a fake `zpool` and `sudo` on PATH: probe parsing (ONLINE, SUSPENDED, DEGRADED, scrub, resilver, USB resets in the window, sudo unavailable is a warning, no answer in time is unhealthy); push refuses when unhealthy, `--now` doesn't bypass it, `--dry-run` doesn't fail and `VM_STORE_BF_GATE=0` bypasses it; readers gate only on the pool; `--timeout` in every Bigfoot rsync; a failed rsync's message carries the probe's verdict; `bigfoot-health`'s exit codes; a probe that times out keeps what it read, and a signal kills its ssh; the `xfer.lock` wait fits in `--timeout` and is retried on 99; a busy lock is named after a failed rsync.
-11. `tests/vm-run-guard.sh` with fake `qemu-img` and `qemu-system-x86_64` on PATH:
+11. Forms (§3.0b; `TestForms` with stand-ins for convert and compare on the Mac, `TestFormsReal` with qemu-img on the hosts): compress in place with its record, the live dirs' and `vms/`'s `image-state` and `image-stat.json` following, verify and Bigfoot's listing still clean; unpushed, state-less and busy objects left; a failed compare stops with nothing replaced; a crash after the record leaves good raw bytes; push refuses a form in place; a cache fetches a form with its record, refuses bytes the record doesn't give, gc drops a record with its object; a cache adopts the mirror's form (encoded here, or fetched when its own encoding differs); publish stores forms and re-encodes `vms/`, a state-less guest raw; the first `g` version over an `i` one moves `latest` through `from_sha256`; snapshot shapes; with qemu-img: one source gives one form with its snapshot's date, a disk laid out otherwise is re-encoded, a changed one isn't.
+12. `tests/vm-run-guard.sh` with fake `qemu-img` and `qemu-system-x86_64` on PATH:
     - a store object without `--ram`/`--snapshot` is refused, including when run as root (`in_store` doesn't use `-w`);
     - `--ram` is allowed;
     - a `vms/` image is unchanged.

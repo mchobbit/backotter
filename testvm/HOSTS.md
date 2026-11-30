@@ -604,6 +604,11 @@ other sessions' runs.
      shows a host that is behind, and `vm-store relink-caches --hosts NAME`
      catches it up. See `testvm/store/README.md`, "Publish relinks the
      caches".
+   - The store keeps disks as zstd forms (compressed qcow2, spec section
+     3.0b): a new cache fetches Chopin's forms as they are. On a cache that
+     holds raw objects, `vm-store compress --all` adopts Chopin's forms (run
+     it after Chopin's own `compress --all`); it skips what a QEMU or a run
+     holds, so run it again later for those.
 5. **HoltTest inputs.** Copy `/bkoscratch/holttest1d/bin/` from Chopin:
    bko-holt, the f2fs-tools and jfsutils debs, and bcachefs. Copy
    `rescuer/rescuer.qcow2` and its `.sha256` from Chopin or Cinqcent. Copy

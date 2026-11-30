@@ -22,6 +22,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -202,6 +203,7 @@ class StoreTest(unittest.TestCase):
                     "VM_STORE_BIGFOOT_STAGE": str(self.bf_stage), "VM_STORE_BIGFOOT_HOST": "",
                     "VM_STORE_SCAN": str(self.scan), "VM_STORE_SCAN_SKIP": "", "VM_STORE_FLOOR": "0", "VM_STORE_MIN_AGE": "24h",
                     "VM_STORE_SUDO": "0",                  # gc's sudo -n look: only as a test asks
+                    "VM_STORE_COMPRESS": "0",              # raw copies: TestForms turns zstd forms on
                     "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE_RSYNC_LOG": str(self.log),
                     "FAKE_RSYNC_BYTES": str(self.bytes_log)}
         for k in ("VM_STORE_CAP", "VM_STORE_WINDOW", "VM_STORE_COPY", "VM_STORE_FLOOR_REFLINK",
@@ -3395,6 +3397,444 @@ class TestGuards(StoreTest):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("is a vm-store object", r.stderr)
         self.assertEqual(sha(o), before)
+
+
+# --- 3.0b: zstd forms (compress, publish's forms, a cache's fetch) -----------------------
+
+FORM_MAGIC = b"FAKEFORM"
+
+
+def fake_content(p):
+    """A disk's "guest content" as the fake form tools see it: its first 64 KiB with the
+    header's length and compression type cleared, and the rest (a fake form's unpacked)."""
+    data = Path(p).read_bytes()
+    head, body = bytearray(data[:65536]), data[65536:]
+    head[100:105] = bytes(5)
+    if body.startswith(FORM_MAGIC):
+        body = zlib.decompress(body[len(FORM_MAGIC):])
+    return bytes(head), body
+
+
+def fake_encode(src, dst, snap):
+    """qemu-img convert -c's stand-in: other bytes, the same content, zstd in the header."""
+    data = Path(src).read_bytes()
+    head, body = bytearray(data[:65536]), data[65536:]
+    head[100:104] = struct.pack(">I", 112)
+    head[104] = 1
+    Path(dst).write_bytes(bytes(head) + FORM_MAGIC + zlib.compress(body, 9))
+
+
+def fake_prove(src, dst, snap):
+    if fake_content(src) != fake_content(dst):
+        raise vs.Mismatch(f"fake compare: {dst}'s content isn't {src}'s")
+
+
+class TestForms(StoreTest):
+    """Section 3.0b with stand-ins for qemu-img convert/compare (TestFormsReal: the real ones)."""
+
+    REAL = False
+
+    def setUp(self):
+        if HAVE_QEMU and not self.REAL:
+            self.skipTest("the stand-ins need hand-built disks: TestFormsReal runs these with qemu-img")
+        super().setUp()
+        self.bf_stage.mkdir(parents=True)
+        rc, _, err = self.run_vs("init", "--bigfoot")
+        self.assertEqual(rc, 0, err)
+        if not self.REAL:
+            for p in (mock.patch.object(vs, "form_encode", fake_encode), mock.patch.object(vs, "form_prove", fake_prove),
+                      mock.patch.object(vs, "form_tools", lambda: True)):
+                p.start()
+                self.addCleanup(p.stop)
+        orig = vs.copy_file
+
+        def copy(src, dst, how="auto"):         # tmpfs, the Mac: a copy stands in for the reflink
+            if how == "reflink":
+                try:
+                    return orig(src, dst, how)
+                except vs.ReflinkFailed:
+                    shutil.copyfile(src, dst)
+                    return "reflink"
+            return orig(src, dst, how)
+        p = mock.patch.object(vs, "copy_file", copy)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def published(self, name, push=True, **kw):
+        g = self.guest(name, **kw)
+        self.assertEqual(self.run_vs("publish", name)[0], 0, self.last_err)
+        if push:
+            self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        return g
+
+    def obj_of(self, root, guest, i=0):
+        return root / "objects" / self.manifest(root, guest)["disks"][i]["chain"][0]
+
+    def stat_record(self, g, disk):
+        st = os.stat(g / disk)
+        gen = json.loads((g / "image-state").read_text())["generation"]
+        (g / "image-stat.json").write_text(json.dumps({"disks": {disk: {"inode": st.st_ino, "mtime_ns": st.st_mtime_ns,
+                                                                        "size": st.st_size}}, "generation": gen}))
+
+    def test_compress_in_place_and_vms_follow(self):
+        g = self.published("deb")
+        self.stat_record(g, "deb.qcow2")
+        state0 = json.loads((g / "image-state").read_text())
+        mode0 = stat_mode(g / "deb.qcow2")
+        o = self.obj_of(self.mirror, "deb")
+        raw_sha, raw_size = sha(o), o.stat().st_size
+        rc, out, err = self.run_vs("ensure", "deb")                # a live dir on the mirror too
+        self.assertEqual(rc, 0, err)
+        leaf = Path(out.strip())
+        rc, out, err = self.run_vs("compress", "--all", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" would-compress ", out)
+        self.assertEqual(sha(o), raw_sha)
+        rc, out, err = self.run_vs("compress", "deb")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" compressed ", out)
+        rec = json.loads((self.mirror / "forms" / f"{o.name}.json").read_text())
+        self.assertEqual((rec["object"], rec["form"], rec["from_size"]), (o.name, "zstd", raw_size))
+        self.assertEqual(sha(o), rec["sha256"])
+        self.assertNotEqual(rec["sha256"], raw_sha)
+        self.assertEqual(stat_mode(o), 0o444)
+        # the live dir's image-state names the bytes now; vms/ is the form, image-state following
+        self.assertEqual(json.loads((leaf / "image-state").read_text())["sha256"]["deb.qcow2"], rec["sha256"])
+        self.assertEqual(sha(g / "deb.qcow2"), rec["sha256"])
+        state = json.loads((g / "image-state").read_text())
+        self.assertEqual((state["generation"], state["updates"]), (state0["generation"], state0["updates"]))
+        self.assertEqual(state["sha256"]["deb.qcow2"], rec["sha256"])
+        st = os.stat(g / "deb.qcow2")
+        self.assertEqual(json.loads((g / "image-stat.json").read_text())["disks"]["deb.qcow2"],
+                         {"inode": st.st_ino, "mtime_ns": st.st_mtime_ns, "size": st.st_size})
+        self.assertEqual(stat_mode(g / "deb.qcow2"), mode0)
+        # the store still checks out, Bigfoot still matches, and again is a no-op
+        rc, out, err = self.run_vs("verify")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.run_vs("verify", "--where", "bigfoot")[0], 0, self.last_err)
+        self.assertEqual(vs.local_listing(vs.Store(self.mirror, vs.Config()))["objects"][o.name], raw_size)
+        rc, out, err = self.run_vs("compress", "--all")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" already ", out)
+        self.assertIn("vms deb ", out)
+        self.assertNotIn("reencoded", out)
+        rc, out, _ = self.run_vs("status")
+        self.assertIn("(1 disk(s) as zstd forms)", out)
+
+    def test_unpushed_stateless_and_busy_are_left(self):
+        self.published("unp", push=False)
+        o = self.obj_of(self.mirror, "unp")
+        before = sha(o)
+        rc, out, err = self.run_vs("compress", "unp")
+        self.assertEqual(rc, 3, err)
+        self.assertIn(" waits ", out)                        # with its vms/: the guest as a whole
+        self.assertIn("isn't on Bigfoot yet", out)
+        self.assertEqual(sha(o), before)
+        self.assertFalse((self.mirror / "forms" / f"{o.name}.json").exists())
+        self.published("sl", state=False)                     # a state-less guest: an i latest
+        rc, out, err = self.run_vs("compress", "sl")
+        self.assertIn(" waits ", out)
+        self.assertIn("vms sl - stateless", out)
+        self.published("held")
+        oh = self.obj_of(self.mirror, "held")
+        release = self.hold(oh, 100)                            # a QEMU reader of the object
+        rc, out, err = self.run_vs("compress", "held")
+        self.assertEqual(rc, 3, err)
+        self.assertIn(" busy ", out)
+        release()
+        with open(self.vms / ".vm-update.fleet.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            rc, out, err = self.run_vs("compress", "held")
+        self.assertEqual(rc, 3, err)
+        self.assertIn(" compressed ", out)                     # the object; vms/ waits for the lock
+        self.assertIn("vms held ", out)
+        self.assertIn(" busy ", out.splitlines()[-1])
+        rc, out, err = self.run_vs("compress", "held", "sl", "--stateless")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("vms held ", out)
+        self.assertIn("reencoded", out)
+        self.assertIn(" compressed ", out)
+
+    def test_an_object_alone_waits_for_its_guests_others(self):
+        # Chopin 2026-11-30: an older version compressed while the newer one (sharing its
+        # blocks with it and vms/) waited for push took 10.7 GiB more, freeing nothing
+        g = self.published("two")
+        old = self.obj_of(self.mirror, "two")
+        make_disk(g / "two.qcow2", 77)
+        write_state(g, ["two.qcow2"], updates=1)
+        self.assertEqual(self.run_vs("publish", "two")[0], 0, self.last_err)   # not pushed
+        before = sha(old)
+        rc, out, err = self.run_vs("compress", "two")
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(out.count(" waits "), 2, out)
+        self.assertEqual(sha(old), before)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        rc, out, err = self.run_vs("compress", "two")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count(" compressed "), 2, out)
+        self.assertIn("reencoded", out)
+        # a dry run says so too
+        self.published("solo", push=False)
+        self.assertEqual(self.run_vs("compress", "solo", "--dry-run")[0], 3)
+        self.assertIn(" waits ", self.run_vs("compress", "solo", "--dry-run")[1])
+
+    def test_mismatch_stops_and_replaces_nothing(self):
+        self.published("bad")
+        o = self.obj_of(self.mirror, "bad")
+        before = sha(o)
+
+        enc = vs.form_encode
+
+        def wrong(src, dst, snap):
+            enc(src, dst, snap)
+            if self.REAL:
+                subprocess.run(["qemu-io", "-c", "write -P 0x5a 0 64k", str(dst)], check=True, capture_output=True)
+            else:
+                data = Path(dst).read_bytes()
+                Path(dst).write_bytes(data[:65536] + FORM_MAGIC + zlib.compress(fake_content(src)[1] + b"x"))
+        with mock.patch.object(vs, "form_encode", wrong):
+            rc, out, err = self.run_vs("compress", "--all")
+        self.assertEqual(rc, 5, err)
+        self.assertIn("MISMATCH", err)
+        self.assertEqual(sha(o), before)
+        self.assertEqual(list((self.mirror / "forms").iterdir()), [])
+        self.assertEqual([p for p in (self.mirror / "objects" / ".incoming").iterdir() if p.is_file()], [])
+
+    def test_crash_after_the_record_leaves_a_good_object(self):
+        self.published("cr")
+        o = self.obj_of(self.mirror, "cr")
+        raw = sha(o)
+        with mock.patch.dict(os.environ, {"VM_STORE_TEST_CRASH": "after-form-record"}), \
+                mock.patch.object(vs, "crash_point", lambda name: (_ for _ in ()).throw(SystemExit(70))
+                                  if name == "after-form-record" else None):
+            with self.assertRaises(SystemExit):
+                self.run_vs("compress", "cr")
+        self.assertTrue((self.mirror / "forms" / f"{o.name}.json").exists())
+        self.assertEqual(sha(o), raw)                           # the raw bytes, still good
+        self.assertEqual(vs.bytes_sha(vs.Store(self.mirror, vs.Config()), o.name), raw)
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+        rc, out, err = self.run_vs("compress", "cr")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" compressed ", out)
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+
+    def test_push_refuses_a_form_in_place(self):
+        self.published("pf", push=False)
+        o = self.obj_of(self.mirror, "pf")
+        tmp = self.tmp / "form"
+        fake_encode(o, tmp, None)
+        store = vs.Store(self.mirror, vs.Config())
+        vs.install_record(store, {"schema": 1, "object": o.name, "form": "zstd", "sha256": sha(tmp),
+                                  "size": tmp.stat().st_size, "from_size": o.stat().st_size})
+        os.chmod(tmp, 0o444)
+        os.rename(tmp, o)
+        rc, _, err = self.run_vs("push", "--now")
+        self.assertEqual(rc, 1)
+        self.assertIn("zstd form", err)
+        self.assertEqual(list((self.bf_root / "objects").iterdir()), [])
+
+    def test_cache_fetches_the_form_with_its_record(self):
+        self.published("fc")
+        self.assertEqual(self.run_vs("compress", "fc")[0], 0, self.last_err)
+        o = self.obj_of(self.mirror, "fc")
+        rec = json.loads((self.mirror / "forms" / f"{o.name}.json").read_text())
+        self.init_cache()
+        rc, out, err = self.run_vs("ensure", "fc", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        leaf = Path(out.strip())
+        co = self.cache / "objects" / o.name
+        self.assertEqual(sha(co), rec["sha256"])
+        self.assertEqual(json.loads((self.cache / "forms" / f"{o.name}.json").read_text())["sha256"], rec["sha256"])
+        self.assertEqual(json.loads((leaf / "image-state").read_text())["sha256"]["fc.qcow2"], rec["sha256"])
+        self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+        # bytes the record doesn't vouch for are refused
+        (self.cache / "objects" / o.name).unlink()
+        (self.cache / "forms" / f"{o.name}.json").unlink()
+        (self.mirror / "forms" / f"{o.name}.json").chmod(0o644)
+        (self.mirror / "forms" / f"{o.name}.json").write_text(json.dumps(dict(rec, sha256="0" * 64)))
+        rc, _, err = self.run_vs("fetch", "fc", root=self.cache)
+        self.assertEqual(rc, 1)
+        self.assertIn("other bytes", err)
+        # gc takes a record with its object
+        (self.mirror / "forms" / f"{o.name}.json").write_text(json.dumps(rec))
+        self.assertEqual(self.run_vs("fetch", "fc", root=self.cache)[0], 0, self.last_err)
+        (self.cache / "live").rename(self.tmp / "live-gone")
+        with mock.patch.dict(os.environ, {"VM_STORE_MIN_AGE": "0s", "VM_STORE_CAP": "1"}):
+            self.run_vs("gc", root=self.cache)
+        self.assertFalse((self.cache / "objects" / o.name).exists())
+        self.assertFalse((self.cache / "forms" / f"{o.name}.json").exists())
+
+    def test_cache_adopts_the_mirrors_form(self):
+        self.published("ad")
+        self.init_cache()
+        rc, out, err = self.run_vs("ensure", "ad", root=self.cache)   # raw, before the mirror compresses
+        self.assertEqual(rc, 0, err)
+        leaf = Path(out.strip())
+        o = self.obj_of(self.mirror, "ad")
+        rc, out, err = self.run_vs("compress", "--all", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" mirror-raw ", out)
+        self.assertEqual(self.run_vs("compress", "ad")[0], 0, self.last_err)
+        rec = json.loads((self.mirror / "forms" / f"{o.name}.json").read_text())
+        n = len(self.rsync_calls())
+        rc, out, err = self.run_vs("compress", "--all", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" compressed ", out)
+        self.assertEqual(len(self.rsync_calls()), n)                  # the same bytes, encoded here
+        co = self.cache / "objects" / o.name
+        self.assertEqual(sha(co), rec["sha256"])
+        self.assertEqual(json.loads((self.cache / "forms" / f"{o.name}.json").read_text())["adopted"], "encoded here")
+        self.assertEqual(json.loads((leaf / "image-state").read_text())["sha256"]["ad.qcow2"], rec["sha256"])
+        # another guest whose encoding here differs: the mirror's bytes are fetched
+        self.published("ad2")
+        self.assertEqual(self.run_vs("ensure", "ad2", root=self.cache)[0], 0)
+        self.assertEqual(self.run_vs("compress", "ad2")[0], 0, self.last_err)
+        o2 = self.obj_of(self.mirror, "ad2")
+
+        enc = vs.form_encode
+
+        def other(src, dst, snap):
+            enc(src, dst, snap)
+            with open(dst, "ab") as f:         # past the stream: the same content, other bytes
+                f.write(b"pad")
+        with mock.patch.object(vs, "form_encode", other):
+            rc, out, err = self.run_vs("compress", "ad2", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("taking the mirror's", err)
+        self.assertEqual(sha(self.cache / "objects" / o2.name), sha(o2))
+        self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+
+    def test_publish_stores_forms_and_vms_follows(self):
+        g = self.guest("np")
+        before, size = sha(g / "np.qcow2"), os.path.getsize(g / "np.qcow2")
+        gen = json.loads((g / "image-state").read_text())["generation"]
+        with mock.patch.dict(os.environ, {"VM_STORE_COMPRESS": "zstd"}):
+            rc, out, err = self.run_vs("publish", "np")
+        self.assertEqual(rc, 0, err)
+        d = self.manifest(self.mirror, "np")["disks"][0]
+        o = self.mirror / "objects" / d["chain"][0]
+        self.assertEqual(d["encoding"], {"form": "zstd", "from_sha256": before, "from_size": size})
+        self.assertEqual(sha(o), d["chain"][0][7:71])                  # named by its own bytes
+        self.assertEqual(vs.qcow2_layout(o)["compression"], 1)
+        self.assertEqual(sha(g / "np.qcow2"), sha(o))                  # vms/ re-encoded onto it
+        st = json.loads((g / "image-state").read_text())
+        self.assertEqual((st["generation"], st["sha256"]["np.qcow2"]), (gen, sha(o)))
+        self.assertFalse((self.mirror / "forms" / f"{o.name}.json").exists())
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+        rc, out, _ = self.run_vs("compress", "np")
+        self.assertIn(" already ", out)
+        # a state-less guest is published as it is
+        sl = self.guest("npsl", state=False)
+        with mock.patch.dict(os.environ, {"VM_STORE_COMPRESS": "zstd"}):
+            self.assertEqual(self.run_vs("publish", "npsl")[0], 0, self.last_err)
+        self.assertEqual(sha(self.obj_of(self.mirror, "npsl")), sha(sl / "npsl.qcow2"))
+
+    def test_first_g_version_over_an_i_one_moves_latest_through_its_form(self):
+        g = self.guest("mv", state=False)
+        self.assertEqual(self.run_vs("publish", "mv")[0], 0, self.last_err)
+        ivid = self.latest(self.mirror, "mv")
+        write_state(g, ["mv.qcow2"])
+        with mock.patch.dict(os.environ, {"VM_STORE_COMPRESS": "zstd"}):
+            rc, _, err = self.run_vs("publish", "mv")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("vm-update's first state", err)
+        self.assertNotEqual(self.latest(self.mirror, "mv"), ivid)
+
+    def test_snapshot_shapes(self):
+        p = self.tmp / "s.qcow2"
+        make_qcow2(p, snapshots=["fresh-install"])
+        snap, why = vs.snapshot_shape(p)
+        self.assertEqual((snap["name"], why), ("fresh-install", None))
+        make_qcow2(p, snapshots=["fresh-install", "builder-ready"])
+        self.assertEqual(vs.snapshot_shape(p), (None, "2 snapshots"))
+        make_qcow2(p)
+        self.assertEqual(vs.snapshot_shape(p), (None, None))
+        make_qcow2(p, version=2)
+        self.assertEqual(vs.snapshot_shape(p)[1], "qcow2 version 2")
+        make_qcow2(p, backing="/b.qcow2")
+        self.assertEqual(vs.snapshot_shape(p)[1], "it has a backing file")
+        self.assertTrue(vs.l1_same(struct.pack(">2Q", 1 << 63 | 0x10000, 0), struct.pack(">Q", 0x10000)))
+        self.assertFalse(vs.l1_same(struct.pack(">Q", 0x20000), struct.pack(">Q", 0x10000)))
+
+
+@unittest.skipUnless(HAVE_QEMU and LINUX, "needs qemu-img (the hosts)")
+class TestFormsReal(TestForms):
+    """TestForms again with qemu-img itself, plus what only it can show."""
+
+    REAL = True
+
+    def data_disk(self, path, seed):
+        """A qcow2 with some data (a raw image of text, converted), its snapshot taken."""
+        raw = self.tmp / f"raw.{seed}"
+        with open(raw, "wb") as f:
+            f.truncate(32 * MiB)
+            for i in range(64):
+                f.seek(i * 256 * 1024)
+                f.write((f"guest data {seed} block {i} " * 300).encode())
+        subprocess.run(["qemu-img", "convert", "-q", "-O", "qcow2", str(raw), str(path)], check=True)
+        subprocess.run(["qemu-img", "snapshot", "-c", "fresh-install", str(path)], check=True)
+        raw.unlink()
+
+    def test_real_form_is_deterministic_proven_and_keeps_the_snapshot(self):
+        src = self.tmp / "d.qcow2"
+        self.data_disk(src, 1)
+        snap, why = vs.snapshot_shape(src)
+        self.assertIsNone(why)
+        a, b = self.tmp / "a.qcow2", self.tmp / "b.qcow2"
+        vs.form_encode(src, a, snap)
+        time.sleep(1.1)                                          # another second: the date is the source's
+        vs.form_encode(src, b, snap)
+        self.assertEqual(sha(a), sha(b))
+        vs.form_prove(src, a, snap)
+        lay, la = vs.qcow2_layout(src), vs.qcow2_layout(a)
+        self.assertEqual(la["compression"], 1)
+        self.assertEqual([(s["name"], s["date_sec"], s["date_nsec"]) for s in la["snapshots"]],
+                         [(s["name"], s["date_sec"], s["date_nsec"]) for s in lay["snapshots"]])
+        self.assertLess(os.path.getsize(a), os.path.getsize(src))
+        info = json.loads(subprocess.run(["qemu-img", "info", "--output=json", str(a)], capture_output=True,
+                                         text=True, check=True).stdout)
+        self.assertEqual(info["format-specific"]["data"]["compression-type"], "zstd")
+        # another content is caught
+        other = self.tmp / "o.qcow2"
+        self.data_disk(other, 2)
+        with self.assertRaises(vs.Mismatch):
+            vs.form_prove(src, other, snap)
+        # a snapshot that isn't the active content is refused
+        subprocess.run(["qemu-io", "-c", "write -P 0x5a 0 64k", str(src)], check=True, capture_output=True)
+        self.assertEqual(vs.snapshot_shape(src)[1], "snapshot fresh-install isn't the active content")
+
+    def test_a_vms_disk_laid_out_otherwise_is_reencoded(self):
+        # Chopin 2026-11-30: 35 guests' vms/ disks hold their generation's content in other
+        # bytes than the object (image-state records those): compress re-encodes them anyway
+        g = self.guest("lay", files=False)
+        self.data_disk(g / "lay.qcow2", 3)
+        write_state(g, ["lay.qcow2"])
+        self.assertEqual(self.run_vs("publish", "lay")[0], 0, self.last_err)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        other = self.tmp / "other.qcow2"
+        subprocess.run(["qemu-img", "convert", "-q", "-O", "qcow2", "-o", "cluster_size=65536",
+                        str(g / "lay.qcow2"), str(other)], check=True)
+        subprocess.run(["qemu-img", "snapshot", "-c", "fresh-install", str(other)], check=True)
+        os.rename(other, g / "lay.qcow2")
+        st = json.loads((g / "image-state").read_text())
+        st["sha256"]["lay.qcow2"] = sha(g / "lay.qcow2")
+        (g / "image-state").write_text(json.dumps(st, indent=1))
+        o = self.obj_of(self.mirror, "lay")
+        self.assertNotEqual(sha(o), st["sha256"]["lay.qcow2"])
+        rc, out, err = self.run_vs("compress", "lay")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("reencoded", out)
+        self.assertEqual(sha(g / "lay.qcow2"), sha(o))
+        self.assertEqual(json.loads((g / "image-state").read_text())["sha256"]["lay.qcow2"], sha(o))
+        r = subprocess.run(["qemu-img", "compare", "-q", str(g / "lay.qcow2"), str(o)])
+        self.assertEqual(r.returncode, 0)
+        # a disk whose content isn't its generation's is left alone
+        subprocess.run(["qemu-io", "-c", "write -P 0x5a 0 64k", str(g / "lay.qcow2")], check=True, capture_output=True)
+        st["sha256"]["lay.qcow2"] = sha(g / "lay.qcow2")
+        (g / "image-state").write_text(json.dumps(st, indent=1))
+        rc, out, err = self.run_vs("compress", "lay")
+        self.assertNotIn("reencoded", out)
+        self.assertNotEqual(sha(g / "lay.qcow2"), sha(o))
 
 
 if __name__ == "__main__":

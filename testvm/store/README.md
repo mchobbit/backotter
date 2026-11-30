@@ -57,10 +57,51 @@ vm-store bigfoot-health [--pool-only] [--json]   # Chopin: is Bigfoot fit to wri
 vm-store share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]
                                      # Chopin: vms/'s disks share the mirror objects' blocks (spec 3.0a);
                                      # --blocks: also the blocks a differently laid-out disk has in common
+vm-store compress GUEST... | --all [--stateless] [--dry-run] [--json]
+                                     # the disks as zstd forms (spec 3.0b): objects in place, Chopin's
+                                     # vms/ re-encoded onto them; on a cache, the mirror's forms
 ```
 
-Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later), 4 no room,
-5 share found a disk that differs from its object (it stops there).
+Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later; compress: also
+unpushed objects), 4 no room, 5 share found a disk that differs from its
+object, or compress a form whose content isn't its source's (it stops there,
+nothing of it replaced).
+
+## Compressed disks (zstd forms)
+
+Since 2026-11-30 the store keeps its disks compressed (spec section 3.0b).
+A disk's *form* is `qemu-img convert -c -o compression_type=zstd` of it
+(zstd: 8.7 s for ubuntu24 where zlib took 70.7 s, the same 1.9 GiB), its
+`fresh-install` snapshot taken again with the source's date, so one disk
+always gives the same bytes.  It replaces nothing before `qemu-img compare`
+and `qemu-img check` pass.  Guests boot from it as before (ubuntu24,
+freebsd15, openbsd8: the same boot-to-ssh time); writes land uncompressed.
+
+- **publish** stores a guest with `image-state` as forms (named by their own
+  bytes; the manifest's `encoding` names the disk they were made from), then
+  re-encodes `vms/G` onto them.  `VM_STORE_COMPRESS=0`: raw copies.
+- **compress** on Chopin: each object stored raw gets its form in its place
+  under the same name, recorded in `forms/OBJECT.json` (manifests, Bigfoot,
+  VIDs and generations unchanged), but only when Bigfoot holds it already
+  (else `unpushed`: push, then compress again), and a guest's objects only
+  together, with its `vms/G` stored (else `waits`: they share their blocks).  Then each real `vms/G` of a
+  stored generation: its disks become reflinks of the forms (proven first),
+  `image-state`'s sha256 and `image-stat.json` follow, and `vms/` shares the
+  mirror's blocks again.
+- **compress** on a cache: adopts the mirror's forms (encodes here when that
+  gives the mirror's bytes, else fetches them); `ensure` fetches a form with
+  its record.  So every host holds the same bytes, and the live dirs'
+  `image-state` names them.
+- **Left as they are:** state-less guests (t2 keys them by their bytes:
+  `--stateless` takes them, and t2 tests them again), busy guests (a QEMU on
+  the disk, the fleet or guest lock, an unfinished update), disks with other
+  snapshots than one `fresh-install` that is the active content.
+
+```
+vm-store compress --all --dry-run     # what it would do
+vm-store compress --all               # Chopin first, then each cache host
+vm-store verify                       # forms check against their records
+```
 Progress goes to stderr; stdout carries only the result.
 
 ## Bigfoot's health gate
@@ -307,6 +348,7 @@ per-job pins (`VM_STORE_PIN`, `vm_store_dir`) are not built.
 | `VM_STORE_BF_RESET_WINDOW` | `6h` (the gate's look-back for USB resets in Bigfoot's kernel log; `0` skips that check) |
 | `VM_STORE_BF_GATE` | `1`; `0` skips Bigfoot's health gate (with a warning) |
 | `VM_STORE_COPY` | `auto` (reflink, else a sparse copy); `plain` |
+| `VM_STORE_COMPRESS` | `zstd` (publish stores a guest with `image-state` as zstd forms); `0` stores raw copies |
 | `VM_STORE_FLOOR_REFLINK` | `0` (publish counts every copy's allocated size against the floor); `1` counts a reflinked copy as no new space |
 | `VM_STORE_SCAN` | `/mnt/bko-ram /dev/shm /bkoscratch` (gc's search for overlays) |
 | `VM_STORE_SCAN_SKIP` | `/bkoscratch/tools` (trees that search never walks: tool trees and chroots with no overlays) |

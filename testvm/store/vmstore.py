@@ -12,6 +12,7 @@ contract).  One tree shape serves every role:
     ROOT/guests/G/latest                "VID MANIFEST-SHA256"
     ROOT/live/G/VID/G/                  a version made into a guest folder
     ROOT/used/OBJECT                    a stamp: its mtime is the last ensure
+    ROOT/forms/OBJECT.json              OBJECT holds its zstd form in its place (compress, section 3.0b)
     $BKO_WORK/vms/G -> ROOT/live/G/VID/G   a cache host's guest, made by link (gc rule f)
     ROOT/lock                           fetch, materialize and gc, one at a time
 
@@ -29,6 +30,11 @@ enabled amd64 rows with the cache role; never Bigfoot):
         each host's own `vm-store link G` (publish does it for what it moved, unless --no-relink)
     vm-store status --farm [--json]
         each host's vms/G against latest; `skew: N` (exit 0 none, 1 some, 3 a host down)
+
+Disks are stored as zstd forms (section 3.0b): publish stores a g version's that way,
+and `vm-store compress GUEST... | --all [--stateless] [--dry-run] [--json]` puts the forms
+of raw objects in their place (on the mirror only those Bigfoot holds), re-encodes a full
+vms/ onto them (Chopin), and on a cache adopts the mirror's forms.
 """
 
 from __future__ import annotations
@@ -620,6 +626,10 @@ class Config:
         if gate not in ("0", "1"):
             raise Usage(f"VM_STORE_BF_GATE is 0 or 1, not {gate!r}")
         self.bf_gate = gate == "1"
+        # Section 3.0b: publish stores a g version's disks as zstd forms; 0 copies them as they are.
+        self.compress = env.get("VM_STORE_COMPRESS") or FORM
+        if self.compress not in (FORM, "0"):
+            raise Usage(f"VM_STORE_COMPRESS is {FORM} or 0, not {self.compress!r}")
         self.copy = env.get("VM_STORE_COPY") or "auto"
         if self.copy not in ("auto", "plain"):
             raise Usage(f"VM_STORE_COPY is auto or plain, not {self.copy!r}")
@@ -729,7 +739,8 @@ class Store:
         self.guests = self.root / "guests"
         self.live = self.root / "live"
         self.used = self.root / "used"
-        for d in (self.incoming, self.guests, self.live, self.used):
+        self.forms = self.root / "forms"            # zstd forms' records (section 3.0b)
+        for d in (self.incoming, self.guests, self.live, self.used, self.forms):
             d.mkdir(parents=True, exist_ok=True)
 
     def lock(self):
@@ -1188,8 +1199,11 @@ def latest_rule(cur: tuple[str, dict | None] | None, new: dict, set_latest: bool
             return True, f"update {new['updates']} over {old.get('updates')}"
         return False, (f"{new['version']} is update {new['updates']}, latest {vid} is update {old.get('updates')}: "
                        f"latest stays; --set-latest moves it")
-    shas = {d["name"]: d["chain"][-1] for d in new["disks"]}
-    if shas == {d["name"]: d["chain"][-1] for d in old.get("disks", [])}:
+    olds = {d["name"]: d["chain"][-1] for d in old.get("disks", [])}
+    # a disk published as its zstd form (section 3.0b) is the same disk when it was made from those bytes
+    if set(olds) == {d["name"] for d in new["disks"]} and all(
+            d["chain"][-1] == olds[d["name"]] or f"sha256-{(d.get('encoding') or {}).get('from_sha256')}.qcow2"
+            == olds[d["name"]] for d in new["disks"]):
         return True, f"vm-update's first state of {vid}'s disks"
     return False, f"{new['version']}'s disks differ from {vid}'s: latest stays; --set-latest moves it"
 
@@ -1292,16 +1306,20 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
         return 0
     disks = guest_disks(gdir)
     full = sum(allocated(gdir / n) for n, _ in disks)
+    # Section 3.0b: a g version's disks are stored as their zstd forms (VM_STORE_COMPRESS);
+    # a state-less guest's as they are (t2's img: key is its bytes).  Each written anew: the
+    # room it needs is counted as the whole disk.
+    encode = bool(cfg.compress == FORM and state and form_tools())
     # Opt-in (VM_STORE_FLOOR_REFLINK=1): a reflinked copy shares the guest's blocks and
     # writes none of its own, so it needs no new space now.  vm-update's next merge into
     # vms/G unshares what it rewrites, and nothing checks that space against the floor.
-    reflink = (cfg.floor_reflink and cfg.copy == "auto"
+    reflink = (not encode and cfg.floor_reflink and cfg.copy == "auto"
                and all(reflink_ok(os.path.realpath(gdir / n), store.incoming) for n, _ in disks))
     need = 0 if reflink else full
     publish_room(store, guest, need, reflinked=reflink)
     if a.dry_run:
         say(f"{guest}: would publish {', '.join(n for n, _ in disks)} ({gib(full)} allocated, {gib(need)} new"
-            + (", reflinked" if reflink else "") + ")"
+            + (", reflinked" if reflink else "") + (", as zstd forms" if encode else "") + ")"
             + (f" as {vid_of_generation(state['generation'])}" if state else ""))
         sidecar_files(gdir, {n for n, _ in disks})
         return 0
@@ -1336,7 +1354,15 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
                 if info["corrupt"]:
                     raise StoreError(f"{guest}: {name} is marked corrupt")
                 infos[name] = info
+            snaps = {}
+            if encode:
+                for name, _ in disks:
+                    snaps[name], why = snapshot_shape(Path(os.path.realpath(gdir / name)))
+                    if why:
+                        say(f"{guest}: {name} can't be stored as a zstd form ({why}); storing it as it is")
+                        encode = False
             fences = []
+            src_sums: dict[str, str] = {}
             try:
                 for name, _ in disks:
                     fences.append(Fence(Path(os.path.realpath(gdir / name))))
@@ -1346,7 +1372,13 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
                     before[name] = stat_key(src)
                     copies[name] = stage_tmp()
                     t = time.monotonic()
-                    if reflink:
+                    if encode:
+                        # the form, proven while the fence holds; image-state is checked against the source
+                        form_encode(src, copies[name], snaps[name])
+                        form_prove(src, copies[name], snaps[name])
+                        src_sums[name] = sha256_file(src)
+                        how.add(FORM)
+                    elif reflink:
                         try:
                             how.add(copy_file(src, copies[name], "reflink"))
                         except ReflinkFailed as e:
@@ -1371,9 +1403,10 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
         sums = {}
         for name, _ in disks:
             sums[name] = sha256_file(copies[name])
-            if state and state["sha256"].get(name) != sums[name]:
+            was = src_sums.get(name, sums[name])     # the disk's own bytes (a form's source)
+            if state and state["sha256"].get(name) != was:
                 raise StoreError(f"{guest}: {name} changed since vm-update recorded it in image-state "
-                                 f"({sums[name][:12]}, image-state says {str(state['sha256'].get(name))[:12]})")
+                                 f"({was[:12]}, image-state says {str(state['sha256'].get(name))[:12]})")
             staged.append((copies[name], f"sha256-{sums[name]}.qcow2"))
         files = {}
         for rel, (tmp, mode) in side_copies.items():
@@ -1386,15 +1419,27 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
              "updates": state["updates"] if state else None, "parent": None, "published": utc_now(),
              "publisher": {"host": os.uname().nodename.split(".")[0], "from": str(gdir.resolve()),
                            "testvm_commit": testvm_commit(), "tool": TOOL,
-                           "copy": "reflink" if how == {"reflink"} else "plain"},
+                           "copy": FORM if how == {FORM} else "reflink" if how == {"reflink"} else "plain"},
              "note": a.note or "",
              "disks": [{"name": n, "role": r, "virtual_size": infos[n]["virtual_size"],
                         "file_size": os.path.getsize(copies[n]), "chain": [f"sha256-{sums[n]}.qcow2"],
                         "snapshots": infos[n]["snapshots"]} for n, r in disks],
              "files": files}
+        for d in m["disks"]:
+            if d["name"] in src_sums:
+                d["encoding"] = {"form": FORM, "from_sha256": src_sums[d["name"]],
+                                 "from_size": before[d["name"]][0]}
         done, what = commit_version(store, guest, vid, m, staged, a.set_latest or follow)
         tmps.clear()
         say(f"{guest}: {vid} {'published; ' + what if done else what}")
+        if src_sums and gdir.resolve() == (cfg.vms / guest).resolve() and not gdir.is_symlink():
+            # vms/G's disks become reflinks of the forms, image-state following (section 3.0b)
+            try:
+                r = reencode_vms(cfg, store, guest, dry=False, allow_stateless=False)
+                say(f"{guest}: vms/{guest}: {r['result']}" + (f" ({r['why']})" if r.get("why") else "")
+                    + ("; vm-store compress it later" if r["result"] in ("busy", "no-reflink") else ""))
+            except StoreError as e:
+                say(f"{guest}: vms/{guest} keeps its bytes ({e}); vm-store compress {guest} later")
         print(f"{guest} {vid}")
         return 0
     finally:
@@ -1792,7 +1837,7 @@ def local_listing(store: Store) -> dict:
     matching its .sha256: a lone .json is an unfinished publish), each latest."""
     out = {"objects": {}, "meta": {}, "sha256": {}, "json_sha": {}, "latest": {}}
     for n in store.object_names():
-        out["objects"][n] = os.path.getsize(store.obj(n))
+        out["objects"][n] = canonical_size(store, n)   # a form in place: the size Bigfoot holds
     for g in sorted(p.name for p in store.guests.iterdir() if p.is_dir()):
         lp = store.guests / g / "latest"
         if lp.is_file():
@@ -1888,6 +1933,10 @@ def push(cfg: Config, store: Store, now: bool, dry: bool) -> dict:
         here = local_listing(store)
         todo = unpushed(here, there)
         bad = differs(here, there)
+        formed = [n for n in todo["objects"] if bytes_sha(store, n) != sha_of(n)]
+        if formed:                             # its bytes aren't its name's: never to Bigfoot
+            raise StoreError(f"push: {len(formed)} unpushed object(s) hold their zstd form here, not the bytes "
+                             f"their names say ({formed[0]}): nothing sent")
         sizes = sum(os.path.getsize(store.obj(n)) for n in todo["objects"])
         say(f"push: {len(todo['objects'])} object(s), {gib(sizes)}; {len(todo['meta'])} manifest file(s); "
             f"{len(todo['latest'])} latest")
@@ -2023,10 +2072,23 @@ def fetch_object(store: Store, name: str, srcs: list[Source]) -> None:
             verdict = s.after_failure() if rc != 0 else ""
             say(f"{s.name}: rsync of {name} failed (exit status {rc})" + (f"; {verdict}" if verdict else ""))
             continue
-        if sha256_file(got) != hexd:
+        h, rec = sha256_file(got), None
+        if h != hexd and name.endswith(".qcow2"):
+            # the source holds its zstd form in its place (section 3.0b): good when its
+            # record (fetched now, after the bytes) gives these bytes
+            try:
+                data = s.read(f"forms/{name}.json")
+                rec = check_record(json.loads(data), name) if data else None
+            except (Unreachable, ValueError, StoreError) as e:
+                say(f"{s.name}: forms/{name}.json: {e}")
+            if rec and (rec["sha256"], rec["size"]) != (h, os.path.getsize(got)):
+                rec = None
+        if h != hexd and rec is None:
             say(f"{s.name}: {name} arrived with other bytes; trying the next source")
             got.unlink()
             continue
+        if rec is not None:
+            install_record(store, rec)         # before the bytes it vouches for are visible
         os.chmod(got, 0o444 if name.endswith(".qcow2") else 0o400)
         os.rename(got, store.obj(name))
         fsync_dir(store.objects)
@@ -2066,7 +2128,7 @@ def materialize(store: Store, guest: str, vid: str, m: dict, sha: str) -> Path:
         fsync_file(p)
         os.chmod(p, int(f["mode"], 8))
     state = {"generation": m.get("generation"), "updates": m.get("updates"),
-             "sha256": {d["name"]: OBJ_RE.fullmatch(d["chain"][-1])[1] for d in m["disks"]}}
+             "sha256": {d["name"]: bytes_sha(store, d["chain"][-1]) for d in m["disks"]}}   # its bytes' (a form's)
     (tmp / guest / "image-state").write_text(json.dumps(state, indent=1) + "\n")
     fsync_file(tmp / guest / "image-state")
     (tmp / guest / ".vm-store.json").write_text(json.dumps(
@@ -2487,7 +2549,8 @@ def share_one(cfg: Config, store: Store, guest: str, dry_run: bool, verify: bool
                 # a disk shared by --blocks lies in its object's extents in another
                 # order: its own record (image-state) vouches for those bytes
                 own = (read_state(gdir) or {}).get("sha256", {})
-                bad = [n for n in disks if (h := sha256_file(gdir / n)) != sha_of(want[n]) and h != own.get(n)]
+                bad = [n for n in disks if (h := sha256_file(gdir / n)) not in (sha_of(want[n]), bytes_sha(store, want[n]))
+                       and h != own.get(n)]
                 if bad:
                     raise Mismatch(f"{', '.join(bad)} share the object's blocks but hash otherwise")
             return res
@@ -2496,7 +2559,7 @@ def share_one(cfg: Config, store: Store, guest: str, dry_run: bool, verify: bool
             # a dry run hashes too: a disk of the object's size with other bytes
             # would otherwise be counted as a whole share the real run refuses
             h = sha256_file(dst) if os.path.getsize(dst) == os.path.getsize(src) else None
-            whole[n] = h if h == sha_of(want[n]) else None
+            whole[n] = h if h == bytes_sha(store, want[n]) else None   # a form in place: its record's bytes
             if not whole[n] and not blocks:
                 res["result"], res["why"] = "differs", f"{n} isn't {vid}'s bytes (share --blocks shares what they have in common)"
                 return res
@@ -2564,6 +2627,697 @@ def cmd_share(cfg: Config, a) -> int:
     else:
         say(f"{'would free' if a.dry_run else 'freed'} {gib(total)} in {sum(r['result'] in ('shared', 'shared-blocks', 'would-share', 'would-share-blocks') for r in results)} guests"
         + (" (and what --blocks shares, unknown until it runs)" if a.dry_run and a.blocks else ""))
+    return rc
+
+
+# --- zstd forms: the disks stored compressed (section 3.0b) ---------------------------
+# A form of a qcow2 disk is the same guest content re-encoded by `qemu-img convert -c`
+# with zstd: every cluster compressed where that gains, its one snapshot (fresh-install)
+# taken again and given the source's date, VM clock and icount, so that one source
+# always encodes to the same bytes (convert writes in order; QEMU 11.1.2 gave equal
+# sha256s twice).  A form is proven before it replaces anything: qemu-img compare (the
+# active content), qemu-img check, the same virtual size and snapshot names, and the
+# source's snapshot is its active content (their L1 tables are the same clusters).
+#
+# Where forms are:
+#  - a new g version's disk objects are forms from publish on (named by their own bytes);
+#  - an object stored raw keeps its name (manifests, Bigfoot, VIDs) and `compress` puts
+#    its form in its place: forms/OBJECT.json records the form's sha256 and size, so
+#    the object's bytes are good when they hash to its name or to its record;
+#  - Chopin's vms/G disks are replaced by reflinks of their version's form (image-state's
+#    sha256 and image-stat.json follow), so vms/ and the mirror share their blocks;
+#  - caches hold what the mirror holds: ensure fetches the form with its record, and
+#    `compress` there adopts the mirror's records (its own encoding when the bytes are
+#    the same, else the mirror's bytes).
+
+FORM = "zstd"
+FORM_CHECK_MARGIN = 1 << 30                   # free space a form's encoding leaves, beyond the floor
+L1_MASK = 0x00FFFFFFFFFFFE00                  # an L1 entry's L2 table offset (not its COPIED bit)
+QCOW2_REFUSE = 0x1 | 0x2 | 0x4 | 0x10         # dirty, corrupt, an external data file, extended L2
+
+
+def qcow2_layout(path: Path | str) -> dict | None:
+    """What a form needs of a qcow2 file's header and snapshot table, or None (not qcow2)."""
+    with open(path, "rb") as f:
+        h = f.read(112)
+        if len(h) < 72 or h[:4] != b"QFI\xfb":
+            return None
+        version, b_off, b_len, cbits, size, crypt, l1n, l1o = struct.unpack(">IQIIQIIQ", h[4:48])
+        nsnap, soff = struct.unpack(">IQ", h[60:72])
+        incompat = struct.unpack(">Q", h[72:80])[0] if version >= 3 and len(h) >= 80 else 0
+        hlen = struct.unpack(">I", h[100:104])[0] if version >= 3 and len(h) >= 104 else 72
+        ctype = h[104] if hlen > 104 and len(h) > 104 else 0
+        f.seek(l1o)
+        l1 = f.read(l1n * 8) if l1o else b""
+        snaps = []
+        if nsnap and soff:
+            f.seek(soff)
+        for _ in range(min(nsnap, 1024) if soff else 0):
+            pos = f.tell()
+            fx = f.read(40)
+            if len(fx) < 40:
+                break
+            so, sn, il, nl, ds, dn, vc, vstate, ex = struct.unpack(">QIHHIIQII", fx)
+            extra = f.read(ex)
+            sid = f.read(il).decode("utf-8", "replace")
+            name = f.read(nl).decode("utf-8", "replace")
+            used = 40 + ex + il + nl
+            f.read((8 - used % 8) % 8)
+            here = f.tell()
+            f.seek(so)
+            sl1 = f.read(sn * 8) if so else b""
+            f.seek(here)
+            snaps.append({"pos": pos, "l1": sl1, "id": sid, "name": name, "date_sec": ds, "date_nsec": dn,
+                          "vm_clock_nsec": vc, "vm_state_size": vstate, "extra": extra})
+    return {"version": version, "backing": bool(b_off and b_len), "cluster_bits": cbits, "size": size,
+            "crypt": crypt, "incompat": incompat, "compression": ctype, "l1": l1, "snapshots": snaps}
+
+
+def l1_same(a: bytes, b: bytes) -> bool:
+    """Whether two L1 tables name the same L2 tables (the COPIED bit aside; missing tail entries are 0)."""
+    n = max(len(a), len(b)) // 8
+    a, b = a.ljust(n * 8, b"\0"), b.ljust(n * 8, b"\0")
+    return all((x & L1_MASK) == (y & L1_MASK) for x, y in zip(struct.unpack(f">{n}Q", a), struct.unpack(f">{n}Q", b)))
+
+
+def snapshot_shape(path: Path | str) -> tuple[dict | None, str | None]:
+    """(the one snapshot to take again in the form, or None; why PATH can't be encoded, or None).
+    A form keeps no snapshot qemu-img convert can't carry: only none, or one with no VM state
+    whose L1 table is the active one's (its content is the active content)."""
+    lay = qcow2_layout(path)
+    if lay is None:
+        return None, "not qcow2"
+    if lay["version"] < 3:
+        return None, "qcow2 version 2"
+    if lay["backing"]:
+        return None, "it has a backing file"
+    if lay["crypt"]:
+        return None, "an encrypted qcow2"
+    if lay["incompat"] & QCOW2_REFUSE:
+        return None, f"incompatible features {lay['incompat']:#x}"
+    snaps = lay["snapshots"]
+    if not snaps:
+        return None, None
+    if len(snaps) > 1:
+        return None, f"{len(snaps)} snapshots"
+    s = snaps[0]
+    if s["vm_state_size"] or (len(s["extra"]) >= 8 and struct.unpack(">Q", s["extra"][:8])[0]):
+        return None, f"snapshot {s['name']} holds a VM state"
+    if len(s["extra"]) >= 16 and struct.unpack(">Q", s["extra"][8:16])[0] != lay["size"]:
+        return None, f"snapshot {s['name']} is of another size"
+    if not l1_same(s["l1"], lay["l1"]):
+        return None, f"snapshot {s['name']} isn't the active content"
+    return s, None
+
+
+def form_tools() -> bool:
+    """Whether forms can be made here (qemu-img; the tests' fakes say so too)."""
+    return shutil.which("qemu-img") is not None
+
+
+def qemu_img(*args: str, what: str) -> subprocess.CompletedProcess:
+    r = subprocess.run(["qemu-img", *args], capture_output=True, text=True)
+    if r.returncode not in (0, 1) or (r.returncode == 1 and args[0] != "compare"):
+        raise StoreError(f"qemu-img {args[0]} {what}: {(r.stderr or r.stdout).strip() or f'exit {r.returncode}'}")
+    return r
+
+
+def form_encode(src: Path, dst: Path, snap: dict | None) -> None:
+    """SRC's zstd form at DST (a new file): convert, then SNAP taken again with SRC's metadata."""
+    lay = qcow2_layout(src)
+    r = subprocess.run(["nice", "-n19", "qemu-img", "convert", "-U", "-q", "-f", "qcow2", "-c", "-O", "qcow2",
+                        "-o", f"compression_type={FORM},cluster_size={1 << lay['cluster_bits']}", str(src), str(dst)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise StoreError(f"qemu-img convert {src}: {r.stderr.strip() or f'exit {r.returncode}'}")
+    if snap is None:
+        return
+    qemu_img("snapshot", "-f", "qcow2", "-c", snap["name"], str(dst), what=str(dst))
+    got = (qcow2_layout(dst) or {}).get("snapshots") or []
+    if len(got) != 1 or got[0]["name"] != snap["name"]:
+        raise StoreError(f"{dst}: snapshot {snap['name']} wasn't taken again ({[s['name'] for s in got]})")
+    # The source's date, VM clock and icount (fixed-size fields, in place): one source
+    # gives one form, whenever and wherever it is encoded.
+    with open(dst, "r+b") as f:
+        f.seek(got[0]["pos"] + 16)
+        f.write(struct.pack(">IIQ", snap["date_sec"], snap["date_nsec"], snap["vm_clock_nsec"]))
+        if len(got[0]["extra"]) >= 24 and len(snap["extra"]) >= 24:
+            f.seek(got[0]["pos"] + 40 + 16)
+            f.write(snap["extra"][16:24])
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def form_prove(src: Path, dst: Path, snap: dict | None) -> None:
+    """DST holds SRC's guest content: Mismatch (nothing may be replaced) or StoreError if not."""
+    a, b = qcow2_layout(src), qcow2_layout(dst)
+    if not a or not b or a["size"] != b["size"]:
+        raise Mismatch(f"{dst}: not a qcow2 of {src}'s virtual size")
+    if [s["name"] for s in a["snapshots"]] != [s["name"] for s in b["snapshots"]]:
+        raise Mismatch(f"{dst}: snapshots {[s['name'] for s in b['snapshots']]}, {src} has "
+                       f"{[s['name'] for s in a['snapshots']]}")
+    if b["snapshots"] and not l1_same(b["snapshots"][0]["l1"], b["l1"]):
+        raise Mismatch(f"{dst}: its snapshot isn't its active content")
+    r = qemu_img("compare", "-U", "-q", "-f", "qcow2", "-F", "qcow2", str(src), str(dst), what=f"{src} {dst}")
+    if r.returncode != 0:
+        raise Mismatch(f"qemu-img compare: {dst}'s guest content isn't {src}'s")
+    qemu_img("check", "-q", "-f", "qcow2", str(dst), what=str(dst))
+
+
+def form_record(store: Store, name: str) -> dict | None:
+    """forms/NAME.json, if it is one: the zstd form NAME's bytes are (or were to be) replaced by."""
+    try:
+        r = json.loads((store.forms / f"{name}.json").read_text())
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return None
+    if not isinstance(r, dict) or r.get("object") != name or not HEX64.fullmatch(str(r.get("sha256"))) \
+            or not isinstance(r.get("size"), int) or not isinstance(r.get("from_size"), int):
+        return None
+    return r
+
+
+def check_record(rec: dict, name: str) -> dict:
+    if not isinstance(rec, dict) or rec.get("object") != name or not HEX64.fullmatch(str(rec.get("sha256"))) \
+            or not isinstance(rec.get("size"), int) or not isinstance(rec.get("from_size"), int):
+        raise StoreError(f"not a form record of {name}")
+    return rec
+
+
+def bytes_sha(store: Store, name: str) -> str:
+    """The sha256 NAME's bytes have here: its record's when it holds a form of the record's
+    size (a crash between the record and the rename leaves the raw bytes), else its name's."""
+    r = form_record(store, name)
+    if r:
+        try:
+            if os.path.getsize(store.obj(name)) == r["size"] and (qcow2_layout(store.obj(name)) or {}).get("compression") == 1:
+                return r["sha256"]
+        except OSError:
+            pass
+    return sha_of(name)
+
+
+def is_form(store: Store, name: str) -> bool:
+    """Whether the object here is compressed: a form by its record, or stored as one (a
+    publish's object: its header's compression type is zstd)."""
+    if bytes_sha(store, name) != sha_of(name):
+        return True
+    try:
+        lay = qcow2_layout(store.obj(name))
+    except OSError:
+        return False
+    return bool(lay and lay["compression"] == 1)
+
+
+def canonical_size(store: Store, name: str) -> int:
+    """The object's size as published (Bigfoot's): its record's from_size for a form in place."""
+    r = form_record(store, name)
+    size = os.path.getsize(store.obj(name))
+    return r["from_size"] if r and bytes_sha(store, name) == r["sha256"] else size
+
+
+def make_record(name: str, form: Path, src_size: int, lay: dict) -> dict:
+    return {"schema": SCHEMA, "object": name, "form": FORM, "sha256": sha256_file(form),
+            "size": os.path.getsize(form), "from_size": src_size, "virtual_size": lay["size"],
+            "snapshots": [s["name"] for s in lay["snapshots"]],
+            "proof": "qemu-img compare, qemu-img check, snapshot L1 = active L1",
+            "made": utc_now(), "host": os.uname().nodename.split(".")[0], "qemu_img": qemu_img_version()}
+
+
+_QEMU_IMG_VERSION: list[str] = []
+
+
+def qemu_img_version() -> str | None:
+    if not _QEMU_IMG_VERSION:
+        try:
+            r = subprocess.run(["qemu-img", "--version"], capture_output=True, text=True)
+            m = re.search(r"version (\S+)", r.stdout)
+            _QEMU_IMG_VERSION.append(m[1] if m else "")
+        except OSError:
+            _QEMU_IMG_VERSION.append("")
+    return _QEMU_IMG_VERSION[0] or None
+
+
+def relive(store: Store, name: str, sha: str) -> int:
+    """Each live dir's synthesized image-state that names NAME: the sha256 of its bytes now
+    (vm-update --ship and t2 compare that with the disk).  Returns how many were rewritten."""
+    n = 0
+    for gd in sorted(store.live.iterdir()) if store.live.is_dir() else []:
+        for vd in sorted(gd.iterdir()):
+            if vd.name.startswith(".") or not VID_RE.fullmatch(vd.name):
+                continue
+            got = store.manifest(gd.name, vd.name)
+            disks = [d["name"] for d in (got[0]["disks"] if got else []) if d.get("chain") and d["chain"][-1] == name]
+            p = vd / gd.name / "image-state"
+            if not disks or not p.is_file():
+                continue
+            try:
+                st = json.loads(p.read_text())
+            except ValueError:
+                continue
+            if all(st.get("sha256", {}).get(d) == sha for d in disks):
+                continue
+            st.setdefault("sha256", {}).update({d: sha for d in disks})
+            write_atomic(p, json.dumps(st, indent=1) + "\n", stat.S_IMODE(os.stat(p).st_mode))
+            n += 1
+    return n
+
+
+def source_form(srcs: list[Source], name: str) -> tuple[tuple[dict, Source] | None, str]:
+    """(the first answering source's record of NAME and that source, or None; why not)."""
+    for s in srcs:
+        if s.down:
+            continue
+        try:
+            data = s.read(f"forms/{name}.json")
+        except Unreachable as e:
+            say(f"{e}")
+            continue
+        if data is None:
+            return None, f"{s.name} holds it raw"
+        try:
+            return (check_record(json.loads(data), name), s), ""
+        except (ValueError, StoreError) as e:
+            return None, f"{s.name}: forms/{name}.json: {e}"
+    return None, "no source answered"
+
+
+def fetch_form(store: Store, name: str, rec: dict, s: Source) -> Path:
+    """The source's form of NAME into .incoming, its sha256 the record's: the path."""
+    got = store.incoming / name
+    with contextlib.suppress(FileNotFoundError):
+        got.unlink()
+    say(f"fetching {name[:19]}…'s form from {s.name}")
+    rc = (run_xfer if s.bigfoot else run_child)(s.rsync_cmd(f"objects/{name}", f"{store.incoming}/"))
+    if rc != 0 or not got.is_file():
+        raise StoreError(f"{s.name}: rsync of {name}'s form failed (exit status {rc})")
+    if os.path.getsize(got) != rec["size"] or sha256_file(got) != rec["sha256"]:
+        got.unlink()
+        raise StoreError(f"{s.name}: {name} arrived with other bytes than its form record")
+    return got
+
+
+def install_record(store: Store, rec: dict) -> None:
+    store.forms.mkdir(exist_ok=True)
+    write_atomic(store.forms / f"{rec['object']}.json", json.dumps(rec, indent=1, sort_keys=True) + "\n", 0o444)
+
+
+def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
+    """One disk object in place: {"object","result","before","after",...}.  RESULT:
+    compressed, already, would-compress, absent, stateless, chain, unpushed, mirror-raw,
+    snapshots, busy or no-room.  Mismatch (exit 5, the run stops) and StoreError propagate."""
+    p = store.obj(name)
+    res = {"object": name, "result": None, "versions": ctx["users"].get(name, []), "before": 0, "after": 0}
+
+    def done(result: str, why: str | None = None) -> dict:
+        res["result"] = result
+        if why:
+            res["why"] = why
+        return res
+    if not p.is_file():
+        return done("absent")
+    res["before"] = res["after"] = allocated(p)
+    if is_form(store, name):
+        return done("already")
+    if name in ctx["chained"]:
+        return done("chain", "a delta's base or top (M2)")
+    if name in ctx["stateless"] and not ctx["allow_stateless"]:
+        return done("stateless", "a state-less guest's latest: t2's img: key is its bytes (compress --stateless)")
+    src_rec = None
+    if store.role == "mirror":
+        pushed = ctx["pushed"]
+        if pushed is None:
+            return done("unpushed", ctx["pushed_why"])
+        if pushed.get(name) != os.path.getsize(p):
+            return done("unpushed", "Bigfoot doesn't hold it yet: push first (its form may never go there)")
+    else:
+        src_rec, why = source_form(ctx["srcs"], name)
+        if src_rec is None:
+            return done("mirror-raw", why)
+    snap, why = snapshot_shape(p)
+    if why:
+        return done("snapshots", why)
+    if qemu_holds(p):
+        return done("busy", "a QEMU program has it open")
+    need = res["before"] + FORM_CHECK_MARGIN
+    if store.free() - need < store.floor:
+        return done("no-room", f"{gib(store.free())} free; its encoding may take {gib(need)} above the floor "
+                               f"of {gib(store.floor)}")
+    if ctx["dry"]:
+        return done("would-compress")
+    t = time.monotonic()
+    with store.lock():
+        before, size = stat_key(p), os.path.getsize(p)
+        tmp = store.incoming / f"form.{sha_of(name)[:16]}.{os.getpid()}"
+        try:
+            form_encode(p, tmp, snap)
+            form_prove(p, tmp, snap)
+            rec = make_record(name, tmp, size, qcow2_layout(tmp))
+            if src_rec is not None and (rec["sha256"], rec["size"]) != (src_rec[0]["sha256"], src_rec[0]["size"]):
+                say(f"{name[:19]}…: encoded here as {rec['sha256'][:12]}, the mirror's form is "
+                    f"{src_rec[0]['sha256'][:12]}: taking the mirror's")
+                tmp.unlink()
+                tmp = fetch_form(store, name, *src_rec)
+                form_prove(p, tmp, snap)
+                rec = dict(src_rec[0], adopted="fetched")
+            elif src_rec is not None:
+                rec = dict(src_rec[0], adopted="encoded here")
+            os.chmod(tmp, 0o444)
+            fsync_file(tmp)
+            if stat_key(p) != before or qemu_holds(p):
+                raise Busy(f"{name} changed or came into use while it was encoded")
+            install_record(store, rec)             # first: a crash after it leaves the raw bytes, still good
+            crash_point("after-form-record")
+            os.rename(tmp, p)
+            fsync_dir(store.objects)
+        except Busy as e:
+            return done("busy", str(e))
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+        res["lives"] = relive(store, name, rec["sha256"])
+    res["after"] = allocated(p)
+    res["sha256"] = rec["sha256"]
+    res["secs"] = round(time.monotonic() - t, 1)
+    return done("compressed")
+
+
+def write_stat(gdir: Path, state: dict, names: list[str]) -> None:
+    """image-stat.json's record of NAMES' new stat (vm-update's merge record, t2's "disk differs
+    from its merge record"), when it is the record of image-state's generation."""
+    p = gdir / "image-stat.json"
+    try:
+        doc = json.loads(p.read_text())
+    except (FileNotFoundError, ValueError):
+        return
+    if not isinstance(doc, dict) or doc.get("generation") != state.get("generation") \
+            or not isinstance(doc.get("disks"), dict):
+        return
+    for n in names:
+        st = os.stat(gdir / n)
+        doc["disks"][n] = {"inode": st.st_ino, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    write_atomic(p, json.dumps(doc, indent=1, sort_keys=True) + "\n", stat.S_IMODE(os.stat(p).st_mode))
+
+
+def record_state(gdir: Path, state: dict | None, n: str, sha: str) -> bool:
+    """image-state's sha256 of disk N: SHA (generation and the rest kept).  Whether it changed."""
+    if not state or state["sha256"].get(n) == sha:
+        return False
+    p = gdir / "image-state"
+    state["sha256"][n] = sha
+    write_atomic(p, json.dumps(state, indent=1) + "\n", stat.S_IMODE(os.stat(p).st_mode))
+    return True
+
+
+def reencode_vms(cfg: Config, store: Store, guest: str, dry: bool, allow_stateless: bool,
+                 would: frozenset = frozenset()) -> dict:
+    """A full vms/GUEST whose version's objects are forms: each disk becomes a reflink of its
+    form (proven by qemu-img compare first), image-state and image-stat.json following.
+    {"guest","vid","result","disks","before","after"}; RESULT reencoded, already, recorded,
+    would-reencode, link, stateless, not-stored, differs, object-raw, no-reflink or busy.  WOULD:
+    objects a dry run's compress would make forms (counted as forms here)."""
+    gdir = cfg.vms / guest
+    res = {"guest": guest, "vid": None, "result": None, "disks": [], "before": 0, "after": 0}
+
+    def done(result: str, why: str | None = None) -> dict:
+        res["result"] = result
+        if why:
+            res["why"] = why
+        return res
+    if gdir.is_symlink() or not gdir.is_dir():
+        return done("link")
+    state = read_state(gdir)
+    if not state and not allow_stateless:
+        return done("stateless", "no image-state: t2's img: key is its bytes (compress --stateless)")
+    got = share_version(store, guest, gdir)
+    if not got:
+        return done("not-stored")
+    res["vid"], m = got
+    if any(len(d["chain"]) != 1 for d in m["disks"]):
+        return done("differs", "a chain (M2)")
+    want = {d["name"]: d["chain"][0] for d in m["disks"]}
+    fleet = cfg.vms / FLEET_LOCK
+    with contextlib.ExitStack() as stack:
+        try:
+            if fleet.exists():
+                stack.enter_context(flocked(fleet, block=False, busy="the fleet lock is held"))
+            if (gdir / ".vm-update.lock").exists():
+                stack.enter_context(flocked(gdir / ".vm-update.lock", block=False, busy="its .vm-update.lock is held"))
+        except Busy as e:
+            return done("busy", str(e))
+        state = read_state(gdir)               # again, under the locks
+        odd = [p.name for p in gdir.iterdir() if p.name == ".vm-update.pending"
+               or fnmatch.fnmatch(p.name, ".vm-update.*.qcow2") or fnmatch.fnmatch(p.name, "*.merging*")]
+        disks = [n for n, _ in guest_disks(gdir)]
+        held = [n for n in disks if qemu_holds(gdir / n)] + runs_on(guest, gdir)
+        if odd or held:
+            return done("busy", ", ".join(sorted(odd) + held))
+        if sorted(disks) != sorted(want):
+            return done("differs", f"disks {sorted(disks)}, {res['vid']} has {sorted(want)}")
+        stat_rec = {}
+        with contextlib.suppress(OSError, ValueError):
+            sr = json.loads((gdir / "image-stat.json").read_text())
+            if state and sr.get("generation") == state["generation"]:
+                stat_rec = sr.get("disks") or {}
+        results = []
+        for n in disks:
+            obj, dst = store.obj(want[n]), gdir / n
+            d = {"name": n, "object": want[n], "before": allocated(dst)}
+            res["disks"].append(d)
+            res["before"] += d["before"]
+            if not obj.is_file():
+                raise StoreError(f"{guest}: {res['vid']}'s object {want[n]} is missing here")
+            if not is_form(store, want[n]):
+                d["result"] = "would-reencode" if dry and want[n] in would else "object-raw"
+                d["after"] = d["before"]
+                res["after"] += d["after"]
+                results.append(d["result"])
+                continue
+            cur = bytes_sha(store, want[n])
+            st = os.stat(dst)
+            rec = stat_rec.get(n) or {}
+            if state and state["sha256"].get(n) == cur and \
+                    (rec.get("size"), rec.get("mtime_ns"), rec.get("inode")) == (st.st_size, st.st_mtime_ns, st.st_ino):
+                h = cur                        # its merge record vouches for the bytes, as t2's does
+            else:
+                h = sha256_file(dst)
+            if h == cur:
+                # its bytes are the form's: share what isn't shared yet, and record them
+                try:
+                    left = unshared(dst, obj) if not dry and sys.platform.startswith("linux") else 0
+                except OSError:                # no FIEMAP here (tmpfs): nothing to tell
+                    left = 0
+                if left:
+                    fence = Fence(dst)
+                    try:
+                        dedupe(obj, dst)
+                    finally:
+                        fence.close()
+                changed = not dry and record_state(gdir, state, n, cur)
+                if changed:
+                    write_stat(gdir, state, [n])
+                d["result"] = "recorded" if changed else "already"
+            elif state and state["sha256"].get(n) != h:
+                d["result"], d["why"] = "differs", (f"{n} isn't what image-state records ({h[:12]}, image-state "
+                                                    f"says {str(state['sha256'].get(n))[:12]})")
+            else:
+                snap, why = snapshot_shape(dst)
+                lay = qcow2_layout(obj)
+                if why or [s["name"] for s in lay["snapshots"]] != ([snap["name"]] if snap else []):
+                    d["result"], d["why"] = "differs", why or "its snapshots aren't the form's"
+                elif dry:
+                    d["result"] = "would-reencode"
+                else:
+                    d["result"] = replace_with_form(gdir, n, obj, snap)
+                    if d["result"] == "reencoded":
+                        record_state(gdir, state, n, cur)
+                        write_stat(gdir, state, [n])
+            d["after"] = allocated(dst)
+            res["after"] += d["after"]
+            results.append(d["result"])
+        for r in ("differs", "no-reflink", "would-reencode", "reencoded", "recorded", "already", "object-raw"):
+            if r in results:
+                res["result"] = r
+                break
+        whys = [f"{d['name']}: {d['why']}" for d in res["disks"] if d.get("why")]
+        if whys:
+            res["why"] = "; ".join(whys)
+        return res
+
+
+def replace_with_form(gdir: Path, n: str, obj: Path, snap: dict | None) -> str:
+    """vms/G/N becomes a reflink of OBJ (its form), by rename, once qemu-img compare proves the
+    contents equal; mode and times kept.  "reencoded" or "no-reflink"; Mismatch stops the run."""
+    dst = gdir / n
+    tmp = gdir / f".vm-store-compress.{n}.{os.getpid()}.tmp"
+    fence = Fence(dst)                         # no new QEMU writer meanwhile
+    try:
+        st, before = os.stat(dst), stat_key(dst)
+        try:
+            copy_file(obj, tmp, "reflink")
+        except ReflinkFailed as e:
+            say(f"{dst}: {e}: left as it is")
+            return "no-reflink"
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        form_prove(dst, tmp, snap)
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        fsync_file(tmp)
+        if stat_key(dst) != before:
+            raise Mismatch(f"{dst} changed while it was compared")
+        os.rename(tmp, dst)
+        fsync_dir(gdir)
+        return "reencoded"
+    finally:
+        fence.close()
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+
+
+def compress_context(cfg: Config, store: Store, a) -> dict:
+    """What compress_object needs to know of the whole store: which versions use each object,
+    which are a chain's, which a state-less guest's latest; on the mirror what Bigfoot holds;
+    on a cache its sources."""
+    users: dict[str, list[str]] = {}
+    by_guest: dict[str, list[str]] = {}
+    chained, stateless = set(), set()
+    for g, v, m, _ in store.manifests():
+        for d in m.get("disks", []):
+            for o in d.get("chain", []):
+                users.setdefault(o, []).append(f"{g}@{v}")
+                if o not in by_guest.setdefault(g, []):
+                    by_guest[g].append(o)
+            if len(d.get("chain", [])) != 1:
+                chained.update(d.get("chain", []))
+    for gd in sorted(store.guests.iterdir()):
+        try:
+            cur = store.latest(gd.name)
+        except StoreError:
+            continue
+        if cur and cur[0][0] == "i":
+            got = store.manifest(gd.name, cur[0])
+            for d in (got[0]["disks"] if got else []):
+                stateless.update(d.get("chain", []))
+    ctx = {"users": users, "by_guest": by_guest, "chained": chained, "stateless": stateless, "allow_stateless": a.stateless,
+           "dry": a.dry_run, "pushed": None, "pushed_why": "", "srcs": []}
+    if store.role == "mirror":
+        try:
+            bigfoot_gate(cfg, "compress", "not listing it", pool_only=True)
+            ctx["pushed"] = bigfoot_listing(cfg)["objects"]
+        except StoreError as e:
+            ctx["pushed_why"] = f"can't tell whether Bigfoot holds it ({e})"
+            say(f"compress: {ctx['pushed_why']}: no object is compressed in place")
+    elif store.role == "cache":
+        ctx["srcs"] = [s for s in cfg.sources if not (s.host is None and
+                                                      os.path.realpath(s.path) == os.path.realpath(store.root))]
+    return ctx
+
+
+def guest_waits(cfg: Config, store: Store, guest: str, ctx: dict) -> str | None:
+    """Why GUEST's objects wait, on a root with its full vms/GUEST (Chopin), or None.  Its
+    versions' objects and vms/GUEST share most of their blocks (publish reflinks them from
+    vms/G, vm-update rewrites only some clusters), so a form made of one of them while
+    another stays raw frees nothing and adds the form: they go together or not at all.
+    Found on Chopin 2026-11-30: pop24's, zorin18's, haiku6's, alpine324's and void-musl's
+    older objects, compressed while their newer ones waited for push, took 10.7 GiB more."""
+    gdir = cfg.vms / guest
+    state = read_state(gdir)
+    if not state and not ctx["allow_stateless"]:
+        return "vms/ is state-less (compress --stateless)"
+    if not share_version(store, guest, gdir):
+        return "vms/'s generation isn't stored: publish it first"
+    for o in ctx["by_guest"].get(guest, []):
+        p = store.obj(o)
+        if not o.endswith(".qcow2") or not p.is_file() or is_form(store, o):
+            continue
+        if o in ctx["stateless"] and not ctx["allow_stateless"]:
+            return f"{o[:19]}… is a state-less guest's latest (compress --stateless)"
+        if store.role == "mirror" and (ctx["pushed"] or {}).get(o) != os.path.getsize(p):
+            return f"{o[:19]}… isn't on Bigfoot yet: push, then compress again"
+    return None
+
+
+def cmd_compress(cfg: Config, a) -> int:
+    store = Store(cfg.root, cfg)
+    if store.role == "master":
+        raise StoreError("compress doesn't run on the master (Bigfoot)")
+    if a.all == bool(a.guests):
+        raise Usage("compress GUEST... | --all")
+    for g in a.guests:
+        if not GUEST_RE.fullmatch(g):
+            raise Usage(f"not a guest name: {g!r}")
+    if not form_tools():
+        raise StoreError("compress needs qemu-img")
+    ctx = compress_context(cfg, store, a)
+    stored = sorted(p.name for p in store.guests.iterdir() if p.is_dir())
+    full = sorted(e.name for e in os.scandir(cfg.vms) if e.is_dir(follow_symlinks=False)
+                  and GUEST_RE.fullmatch(e.name)) if cfg.vms.is_dir() and store.role != "cache" else []
+    guests = a.guests or sorted(set(stored) | set(full))
+    objects, vms, seen, rc = [], [], set(), 0
+    stop = None
+    for g in guests:
+        try:
+            waits = guest_waits(cfg, store, g, ctx) if g in full else None
+        except StoreError as e:
+            waits = str(e)
+        for o in ctx["by_guest"].get(g, []):
+            if o in seen:
+                continue
+            seen.add(o)
+            try:
+                if waits and o.endswith(".qcow2") and store.obj(o).is_file() and not is_form(store, o):
+                    r = {"object": o, "result": "waits", "why": waits, "versions": ctx["users"].get(o, []),
+                         "before": allocated(store.obj(o)), "after": allocated(store.obj(o))}
+                else:
+                    r = compress_object(cfg, store, o, ctx)
+            except Mismatch as e:
+                stop = f"{o}: MISMATCH: {e}"
+                objects.append({"object": o, "result": "mismatch", "why": str(e)})
+                rc = e.rc
+                break
+            except StoreError as e:
+                say(f"{o}: {e}")
+                objects.append({"object": o, "result": "error", "why": str(e)})
+                rc = max(rc, 1)
+                continue
+            objects.append(r)
+            if r["result"] in ("busy", "unpushed", "waits") and rc == 0:
+                rc = 3
+            if r["result"] == "no-room" and rc in (0, 3):
+                rc = 4
+            if not a.json and r["result"] != "absent":
+                print(f"object {o[:23]}… {r['result']} {gib(r['before'])} -> {gib(r['after'])}"
+                      + (f" ({r['why']})" if r.get("why") else "") + f"  {g}")
+        if stop:
+            break
+        if g in full:
+            try:
+                r = reencode_vms(cfg, store, g, a.dry_run, a.stateless,
+                                 frozenset(o["object"] for o in objects if o["result"] == "would-compress"))
+            except Mismatch as e:
+                stop = f"vms/{g}: MISMATCH: {e}"
+                vms.append({"guest": g, "result": "mismatch", "why": str(e)})
+                rc = e.rc
+                break
+            except StoreError as e:
+                say(f"vms/{g}: {e}")
+                vms.append({"guest": g, "result": "error", "why": str(e)})
+                rc = max(rc, 1)
+                continue
+            vms.append(r)
+            if r["result"] == "busy" and rc == 0:
+                rc = 3
+            if not a.json:
+                print(f"vms {g} {r['vid'] or '-'} {r['result']} {gib(r['before'])} -> {gib(r['after'])}"
+                      + (f" ({r['why']})" if r.get("why") else ""))
+    if stop:
+        say(f"{stop}; stopping (nothing of it was replaced)")
+    freed = sum(r.get("before", 0) - r.get("after", 0) for r in objects + vms)
+    if a.json:
+        print(json.dumps({"objects": objects, "vms": vms, "allocated_freed": freed}, indent=1))
+    else:
+        n = sum(r["result"] in ("compressed", "would-compress") for r in objects)
+        v = sum(r["result"] in ("reencoded", "would-reencode") for r in vms)
+        say(f"{'would compress' if a.dry_run else 'compressed'} {n} object(s), {'would re-encode' if a.dry_run else 're-encoded'} "
+            f"{v} vms/ guest(s); allocated {gib(freed)} less (blocks vms/ and the objects share count in each)")
     return rc
 
 
@@ -3524,6 +4278,8 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
             store.obj(n).unlink()
             with contextlib.suppress(FileNotFoundError):
                 (store.used / n).unlink()
+            with contextlib.suppress(FileNotFoundError):
+                (store.forms / f"{n}.json").unlink()
             use, free = store.use(), store.free()
         plan["evicted"].append(n)
         say(f"gc: {'would evict' if dry else 'evicted'} {n} ({gib(size)})")
@@ -3642,6 +4398,7 @@ def cmd_status(cfg: Config, a) -> int:
     st = {"root": str(store.root), "role": store.role, "objects": len(names), "use": store.use(),
           "cap": store.cap, "free": store.free(), "floor": store.floor,
           "guests": len([p for p in store.guests.iterdir() if (p / "latest").is_file()]),
+          "forms": sum(1 for n in names if n.endswith(".qcow2") and is_form(store, n)),
           "versions": sum(1 for _ in store.manifests())}
     if store.role == "cache":
         why, blind = in_use(cfg, store)
@@ -3659,7 +4416,8 @@ def cmd_status(cfg: Config, a) -> int:
         print(json.dumps(st, indent=1))
         return 0
     cap = gib(st["cap"]) if st["cap"] is not None else "none"
-    print(f"{st['root']}: role {st['role']}, {st['objects']} objects, {st['guests']} guests, {st['versions']} versions")
+    print(f"{st['root']}: role {st['role']}, {st['objects']} objects ({st['forms']} disk(s) as zstd forms), "
+          f"{st['guests']} guests, {st['versions']} versions")
     print(f"use {gib(st['use'])} of cap {cap}; free {gib(st['free'])}, floor {gib(st['floor'])}")
     for n, w in sorted(st.get("in_use", {}).items()):
         print(f"in use {n}: {w}")
@@ -3714,7 +4472,7 @@ def verify_local(store: Store, only: list[str]) -> dict:
                     else:
                         problems.append(f"{gd.name}@{vid}: {d['name']}'s object {d['chain'][-1]} is missing")
                     continue
-                if os.path.getsize(top) != d["file_size"]:
+                if canonical_size(store, d["chain"][-1]) != d["file_size"]:
                     problems.append(f"{gd.name}@{vid}: {d['chain'][-1]} is {os.path.getsize(top)} bytes, "
                                     f"the manifest says {d['file_size']}")
                 gone = [o for o in d["chain"][:-1] if not store.obj(o).is_file()]
@@ -3751,11 +4509,20 @@ def verify_local(store: Store, only: list[str]) -> dict:
         mode = stat.S_IMODE(os.stat(p).st_mode)
         if mode != (0o444 if n.endswith(".qcow2") else 0o400):
             problems.append(f"{n}: mode {mode:04o}")
-        if sha256_file(p) != OBJ_RE.fullmatch(n)[1]:
-            problems.append(f"{n}: its bytes don't match its name")
+        h, rec = sha256_file(p), form_record(store, n)
+        if h != OBJ_RE.fullmatch(n)[1] and not (rec and h == rec["sha256"] and os.path.getsize(p) == rec["size"]):
+            problems.append(f"{n}: its bytes don't match its name" + (" nor its form record" if rec else ""))
+        elif rec:
+            checked["forms"] = checked.get("forms", 0) + (h == rec["sha256"])
     for e in os.scandir(store.objects):
         if e.name != ".incoming" and not OBJ_RE.fullmatch(e.name):
             problems.append(f"objects/{e.name}: not an object name")
+    for e in os.scandir(store.forms) if store.forms.is_dir() else []:
+        n = e.name[:-len(".json")] if e.name.endswith(".json") else ""
+        if not OBJ_RE.fullmatch(n) or form_record(store, n) is None:
+            problems.append(f"forms/{e.name}: not a form record")
+        elif not cache and not store.obj(n).is_file():
+            problems.append(f"forms/{e.name}: no object {n}")
     if cache:
         checked["absent"] = len(absent)
     return {"where": "local", "root": str(store.root), "checked": checked, "problems": problems}
@@ -3881,6 +4648,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--verify", action="store_true", help="hash the disks that already share, too")
     s.add_argument("--blocks", action="store_true", help="a disk whose bytes aren't its object's: share the blocks in common")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("compress", help="store the disks as zstd forms: objects in place, a full vms/ re-shared")
+    s.add_argument("guests", nargs="*", metavar="GUEST")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--stateless", action="store_true", help="state-less guests too (their t2 img: keys change)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("relink-caches", help="run link on every cache host (Chopin)")
     s.add_argument("guests", nargs="*", metavar="GUEST")
     s.add_argument("--hosts", action="append", default=[], metavar="NAME[,NAME...]")
@@ -3909,7 +4682,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"init": cmd_init, "publish": cmd_publish, "push": cmd_push, "ensure": cmd_ensure, "fetch": cmd_fetch,
-            "link": cmd_link, "share": cmd_share, "relink-caches": cmd_relink_caches, "gc": cmd_gc, "list": cmd_list, "status": cmd_status, "verify": cmd_verify,
+            "link": cmd_link, "share": cmd_share, "compress": cmd_compress, "relink-caches": cmd_relink_caches, "gc": cmd_gc, "list": cmd_list, "status": cmd_status, "verify": cmd_verify,
             "bigfoot-health": cmd_bigfoot_health}
 
 

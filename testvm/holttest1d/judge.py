@@ -70,8 +70,8 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
                its shim's fallback adds one), and the boot order and current
-               entry (and the loader's "firmware booted" evidence, its file)
-               are the rescue session's; the entries on the machine's
+               entry (and the loader's evidence, which follows from it; its
+               name, shim and packages still count) are the rescue session's; the entries on the machine's
                disks (HD(), a partition the dump found) are compared, as a set
 --disk-ports   tier 2's restored boot put each disk behind a PCIe root port of
                its own (vm-run --disk-ports), where the source's boot had it on
@@ -252,14 +252,17 @@ def nvram_kept(d):
                             key=lambda e: json.dumps(e, sort_keys=True))
     for k in ("boot_order", "boot_current", "boot_next"):
         efi.pop(k, None)
-    # The loader's "firmware booted FILE" is BootCurrent's file, the rescue
-    # session's too: the source's boot on a blank NVRAM came in by the
-    # fallback path (shim's fallback then adds the machine's entry), and the
-    # restored one by the entry load made (bs2a-20261130-1342 elementary8,
-    # --removable without --no-nvram).  The loader it names is still compared.
+    # The loader's evidence is the rescue session's too: its "firmware booted
+    # FILE" is BootCurrent's file, and the lines after it follow from that
+    # (with no LoaderInfo, "an ESP holds grubx64.efi" only when the booted file
+    # named no loader).  Tier 2's source boots a blank NVRAM by the fallback
+    # path (shim's fallback then adds the machine's entry), the restored machine
+    # by the entry load made (--removable without --no-nvram: bs2a-20261130-1342
+    # elementary8, bs2all-20261128-101037 ubuntu26-uefi).  What it decides
+    # (name, via_shim, the packages) is still compared.
     ld = d["boot"].get("loader")
-    if isinstance(ld, dict) and isinstance(ld.get("evidence"), list):
-        ld["evidence"] = [e for e in ld["evidence"] if not (isinstance(e, str) and e.startswith("firmware booted "))]
+    if isinstance(ld, dict):
+        ld.pop("evidence", None)
 
 
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.

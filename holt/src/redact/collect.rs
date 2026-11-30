@@ -1,0 +1,380 @@
+use crate::json::Value;
+use std::collections::BTreeSet;
+
+use super::spans::{
+    hex_bytes, is_alnum, is_hex, link_serials, load_option_macs, lvm_spans, mac_spans, md_spans,
+    pattern_spans, user_like, uuid_spans,
+};
+use super::tables::{
+    GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS, STRIP_MIN, TYPE_KEYS,
+    generic_qube, is_blob_key, is_mbr_partuuid,
+};
+use super::{Ident, Kind, Redactor, Sealer};
+
+/// Learns what to redact.
+#[derive(Default)]
+pub struct Collector {
+    pub(super) idents: Vec<Ident>,
+    /// UUID-shaped values that name a type (partition types, EFI vendors).
+    pub(super) types: BTreeSet<String>,
+    /// Lower-case words the OS calls itself: never pseudonyms.
+    pub(super) os_words: BTreeSet<String>,
+    /// Every object key and its '_'/'-' parts: a name that is also one of
+    /// these can't be replaced as a word.
+    pub(super) vocab: BTreeSet<String>,
+    /// `zfs_member` labels: pool names, part of the topology.
+    pub(super) pool_labels: BTreeSet<String>,
+    /// md's array names, "host:name": the labels whose colon is md's.
+    pub(super) md_labels: BTreeSet<String>,
+    pub(super) corpus: String,
+}
+
+impl Collector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn add(&mut self, id: Ident) {
+        if !self.idents.contains(&id) {
+            self.idents.push(id);
+        }
+    }
+
+    /// Everything in `v` that identifies the machine.
+    pub fn learn(&mut self, v: &Value) {
+        self.corpus.push_str(&v.compact());
+        self.corpus.push('\n');
+        if let Some(os) = v.get("os") {
+            for k in ["id", "id_like", "name", "version_codename", "variant_id"] {
+                if let Some(s) = os.get(k).and_then(Value::as_str) {
+                    for w in s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+                        self.os_words.insert(w.to_ascii_lowercase());
+                        for part in w.split('-') {
+                            self.os_words.insert(part.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        self.walk(v, "", "");
+    }
+
+    /// A value given on the command line or found outside a dump (a
+    /// repository URL, a password file): replaced wherever it appears.
+    pub fn learn_secret(&mut self, s: &str) {
+        if s.len() >= 3 {
+            self.corpus.push_str(s);
+            self.corpus.push('\n');
+            self.add(Ident::Path(Kind::Secret, s.to_string()));
+        }
+    }
+
+    /// A key file named on the command line (--key-file NAME=FILE).
+    pub fn learn_key_file(&mut self, path: &str) {
+        self.key_path(path);
+    }
+
+    /// A string to strip (report-bug's `--strip-file`: a password hint,
+    /// a place's name the user typed): replaced wherever it appears, as an
+    /// other identifier, its original never printed.  False for one under
+    /// `STRIP_MIN` characters (after trimming), which is left as it is:
+    /// replacing it everywhere would take it out of words.
+    pub fn learn_strip(&mut self, s: &str) -> bool {
+        let t = s.trim();
+        if t.chars().count() < STRIP_MIN {
+            return false;
+        }
+        self.see_text(t);
+        self.add(Ident::Strip(t.to_string()));
+        true
+    }
+
+    /// Text that will be redacted too: pseudonyms must not collide with it.
+    pub fn see_text(&mut self, s: &str) {
+        self.corpus.push_str(s);
+        self.corpus.push('\n');
+    }
+
+    /// Free text that goes into a report (error output, a log, a path):
+    /// `see_text`, and the identifiers a dump's strings are scanned for
+    /// (user names in /home paths and USERDATA datasets, UUIDs, LVM and md
+    /// UUIDs, MACs, by-id serials).  A bare name with nothing around it to
+    /// say what it is stays as it is (`RustAudit1` H5-01).
+    pub fn learn_text(&mut self, s: &str) {
+        self.see_text(s);
+        self.scan(s);
+    }
+
+    fn walk(&mut self, v: &Value, key: &str, parent: &str) {
+        match v {
+            Value::Obj(kv) => {
+                // A GPT disk's protective MBR: its disk signature is only in
+                // its entry's PARTUUID (SIGNATURE-01, which string() leaves
+                // for a disk_signature key that a GPT dump hasn't), and load
+                // writes it back (load::commands::pmbr_signature).  KIWI's
+                // images have one (microos, docs/design/aeon.md M3).
+                if key == "protective_mbr" {
+                    if let Some(u) = v.at(&["entries", "0", "uuid"]).and_then(Value::as_str) {
+                        if is_mbr_partuuid(u.trim()) {
+                            self.hex(&u.trim()[..8], Kind::Id);
+                        }
+                    }
+                }
+                if v.get("type").and_then(Value::as_str) == Some("zfs_member") {
+                    if let Some(l) = v.get("label").and_then(Value::as_str) {
+                        self.pool_labels.insert(l.to_string());
+                    }
+                }
+                if key == "md_arrays"
+                    || v.get("type").and_then(Value::as_str) == Some("linux_raid_member")
+                {
+                    if let Some(l) = v.get("label").and_then(Value::as_str) {
+                        self.md_labels.insert(l.to_string());
+                    }
+                }
+                for (k, x) in kv {
+                    // Not the topology's keys ("vda2 (partition, 1 GiB) ext4
+                    // \"photos\""): those are text, holding names.
+                    if !k.contains([' ', '"']) {
+                        self.vocab.insert(k.clone());
+                        for part in k.split(['_', '-', '.', ':', '/']) {
+                            self.vocab.insert(part.to_string());
+                        }
+                    }
+                    self.scan(k);
+                    self.walk(x, k, key);
+                }
+            }
+            Value::Arr(a) => {
+                for x in a {
+                    self.walk(x, key, parent);
+                }
+            }
+            Value::Str(s) => self.string(s, key, parent),
+            Value::UInt(n) => self.number(*n, key, parent),
+            Value::Int(n) if *n > 0 => self.number(*n as u64, key, parent),
+            _ => {}
+        }
+    }
+
+    fn number(&mut self, n: u64, key: &str, parent: &str) {
+        if key == "hostid" || (key == "value" && parent == "hostid") {
+            if n != 0 {
+                self.add(Ident::Dec(n, 8));
+            }
+        } else if (GUID_KEYS.contains(&key) || (key == "value" && GUID_KEYS.contains(&parent)))
+            && n >= 10_000_000
+        {
+            self.add(Ident::Dec(n, 16));
+        }
+    }
+
+    fn string(&mut self, s: &str, key: &str, parent: &str) {
+        // A PXE entry names its NIC by a MAC() node in its device path,
+        // which only some firmware also puts in the description (QEMU's
+        // "MAC:5254..."; the Lenovo A100's says only "Realtek PCIe GBE
+        // Family Controller"): learned from the load option itself.
+        if key == "load_option_hex" {
+            for d in load_option_macs(s) {
+                if !self
+                    .idents
+                    .iter()
+                    .any(|i| matches!(i, Ident::Hex(x, _, _) if *x == d))
+                {
+                    self.add(Ident::Hex(d.clone(), d, Kind::Mac));
+                }
+            }
+        }
+        if is_blob_key(key) {
+            return;
+        }
+        if TYPE_KEYS.contains(&key) {
+            for (a, b) in uuid_spans(s) {
+                self.types.insert(s[a..b].to_ascii_lowercase());
+            }
+            return;
+        }
+        self.scan(s);
+        let t = s.trim();
+        // An LVM UUID as the whole value of its own key, whatever its
+        // letters: scan's lvm_spans wants a digit and a letter so that words
+        // don't pass, and vanilla3's lvol0_pmspare had a UUID of letters only
+        // (V8, docs/design/vanillaos.md).
+        if (key == "id" || key.ends_with("uuid"))
+            && pattern_spans(t, &[6, 4, 4, 4, 4, 4, 6], b'-', is_alnum) == [(0, t.len())]
+        {
+            self.add(Ident::Lvm(t.replace('-', "")));
+        }
+        // A qube the user named (storage.qubes): redacted as a hostname is,
+        // in the LV names made from it too; the stock ones are kept.
+        if key == "qube" && parent != "raw_volume" && !t.is_empty() && !generic_qube(t) {
+            self.add(Ident::Name(Kind::Hostname, t.to_string()));
+        }
+        if HOST_KEYS.contains(&key) && !t.is_empty() {
+            self.add(Ident::Name(Kind::Hostname, t.to_string()));
+            if let Some((short, _)) = t.split_once('.') {
+                self.add(Ident::Name(Kind::Hostname, short.to_string()));
+            }
+        } else if key == "machine_id" {
+            if t.len() == 32 && t.bytes().all(is_hex) {
+                if let Ok(arr) = <[u8; 16]>::try_from(hex_bytes(&t.to_ascii_lowercase())) {
+                    self.add(Ident::Uuid(arr, Kind::MachineId));
+                }
+            }
+        } else if SERIAL_KEYS.contains(&key) && !t.is_empty() {
+            self.add(Ident::Name(Kind::Serial, t.to_string()));
+            // naa.5002538e..., eui.0025...: the hex also names wwn-0x... links.
+            if let Some((_, h)) = t.split_once('.') {
+                if h.len() >= 8 && h.bytes().all(is_hex) {
+                    self.hex(h, Kind::Id);
+                }
+            }
+        } else if LABEL_KEYS.contains(&key) && !t.is_empty() {
+            // md names its arrays "host:N" after the host that made them.
+            if let Some((h, n)) = t.rsplit_once(':') {
+                if !h.is_empty()
+                    && !n.is_empty()
+                    && n.bytes().all(|c| c.is_ascii_digit())
+                    && !h.contains(['/', ' '])
+                {
+                    self.add(Ident::Name(Kind::Hostname, h.to_string()));
+                }
+            }
+            self.add(Ident::Name(Kind::Label, s.to_string()));
+        } else if ["key_file", "keyfile", "key", "keyfiles"].contains(&key) {
+            self.key_path(t);
+        } else if key == "keylocation" || (key == "value" && parent == "keylocation") {
+            if let Some(p) = t.strip_prefix("file://") {
+                self.key_path(p);
+            }
+        } else if HEX_KEYS.contains(&key) || (key == "value" && HEX_KEYS.contains(&parent)) {
+            let h = t.trim_start_matches("0x");
+            if h.len() >= 8 && h.bytes().all(|c| is_hex(c) || c == b'-') {
+                self.hex(h, Kind::Id);
+            }
+        } else if GUID_KEYS.contains(&key) || (key == "value" && GUID_KEYS.contains(&parent)) {
+            if let Ok(n) = t.parse::<u64>() {
+                self.number(n, key, parent);
+            }
+        } else if key.ends_with("uuid") || key.ends_with("guid") || key == "uuid" {
+            // What isn't canonical (scan has those): FAT's 3051-B739, NTFS's
+            // 16 digits, ZFS's decimal pool GUID.  Not an MBR PARTUUID
+            // (signature-NN): the signature itself is learned.
+            if t.len() >= 8 && t.bytes().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = t.parse::<u64>() {
+                    self.add(Ident::Dec(n, 16));
+                }
+            } else if t.bytes().all(|c| is_hex(c) || c == b'-')
+                && t.bytes().filter(|&c| is_hex(c)).count() >= 8
+                && uuid_spans(t).is_empty()
+                && !is_mbr_partuuid(t)
+            {
+                self.hex(t, Kind::Id);
+            }
+        }
+    }
+
+    fn hex(&mut self, form: &str, kind: Kind) {
+        let digits: String = form
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if digits.len() >= 8 && digits.bytes().any(|c| c != b'0') {
+            if !self
+                .idents
+                .iter()
+                .any(|i| matches!(i, Ident::Hex(d, _, _) if *d == digits))
+            {
+                self.add(Ident::Hex(digits, form.to_string(), kind));
+            }
+        }
+    }
+
+    fn key_path(&mut self, t: &str) {
+        // crypttab's "path:device" form; a device isn't a key file.
+        let p = t.split(':').next().unwrap_or("");
+        if p.starts_with('/') && !p.starts_with("/dev/") && p.len() > 1 && !p.ends_with('/') {
+            self.add(Ident::Path(Kind::KeyFile, p.to_string()));
+        }
+    }
+
+    /// Identifiers inside any text: UUIDs, LVM UUIDs, md UUIDs, MACs, and
+    /// user names in home directories.
+    fn scan(&mut self, s: &str) {
+        if !s.bytes().any(|c| c == b'-' || c == b':' || c == b'/') {
+            return;
+        }
+        for (a, b) in uuid_spans(s) {
+            let u = s[a..b].to_ascii_lowercase();
+            if let Ok(arr) = <[u8; 16]>::try_from(hex_bytes(&u.replace('-', ""))) {
+                self.add(Ident::Uuid(arr, Kind::Uuid));
+            }
+        }
+        for (a, b) in md_spans(s) {
+            let u = s[a..b].to_ascii_lowercase().replace(':', "");
+            if let Ok(arr) = <[u8; 16]>::try_from(hex_bytes(&u)) {
+                self.add(Ident::Uuid(arr, Kind::Uuid));
+            }
+        }
+        for (a, b) in lvm_spans(s) {
+            self.add(Ident::Lvm(s[a..b].replace('-', "")));
+        }
+        for (a, b) in mac_spans(s) {
+            let d = s[a..b].replace(':', "").to_ascii_lowercase();
+            if d.bytes().any(|c| c != b'0') && d != "ffffffffffff" {
+                if !self
+                    .idents
+                    .iter()
+                    .any(|i| matches!(i, Ident::Hex(x, _, _) if *x == d))
+                {
+                    self.add(Ident::Hex(d, s[a..b].to_string(), Kind::Mac));
+                }
+            }
+        }
+        for ser in link_serials(s) {
+            self.add(Ident::Name(Kind::Serial, ser));
+        }
+        for pre in ["/home/", "USERDATA/"] {
+            let mut from = 0;
+            while let Some(i) = s[from..].find(pre) {
+                let st = from + i + pre.len();
+                // A path that starts there, not one inside another
+                // (DragonFly's kernel names its build's /usr/obj/home/USER/),
+                // but for the homes of systems whose /home is a link:
+                // ostree's /var/home (Silverblue, Kinoite, Bazzite) and
+                // FreeBSD 13's /usr/home, themselves where a path starts
+                // (RustAudit1 HD4-01).
+                let head = &s[..from + i];
+                let path_char = |c: char| c.is_alphanumeric() || "/_-.".contains(c);
+                let linked_home = ["/var", "/usr"].iter().any(|p| {
+                    head.strip_suffix(p)
+                        .is_some_and(|h| !h.chars().next_back().is_some_and(path_char))
+                });
+                if pre == "/home/"
+                    && head.chars().next_back().is_some_and(path_char)
+                    && !linked_home
+                {
+                    from = st;
+                    continue;
+                }
+                let rest = &s[st..];
+                let end = rest
+                    .find(|c: char| {
+                        "/\"' \t\n:,;)]}".contains(c) || (pre == "USERDATA/" && c == '_')
+                    })
+                    .unwrap_or(rest.len());
+                let u = &rest[..end];
+                if user_like(u) && !GENERIC_USERS.contains(&u) {
+                    self.add(Ident::Name(Kind::User, u.to_string()));
+                }
+                from = st;
+            }
+        }
+    }
+
+    /// The pseudonyms, and what's left as it is.
+    pub fn seal(self) -> Redactor {
+        Sealer::new(self).run()
+    }
+}

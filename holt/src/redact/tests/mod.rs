@@ -1,6 +1,11 @@
 use super::*;
 use crate::json::parse;
 
+use super::spans::{
+    link_serials, load_option_macs, lvm_spans, mac_spans, md_spans, user_like, uuid_spans,
+};
+use super::tables::{generic_qube, is_mbr_partuuid};
+
 fn dump() -> Value {
     parse(
         r#"{

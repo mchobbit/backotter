@@ -247,9 +247,11 @@ class Locks(unittest.TestCase):
     def kill_lanes(self, p, run="r1"):
         """A failed test's lanes and their shell, gone: a stub that outlives its test holds the
         test runner's pipes open, and t2 self-test waits on them for ever (2026-11-27)."""
+        x = os.path.join(self.t, "images", f".round-{run}")
         try:
-            pid = int(rd(os.path.join(self.t, "images", f".round-{run}.pid")).strip())
-            os.kill(pid, 9)
+            # (not once .exit is there: the stub was reaped, and its pid may be another's by now)
+            if not os.path.exists(x + ".exit"):
+                os.kill(int(rd(x + ".pid").strip()), 9)
         except (OSError, ValueError):
             pass
         if p.poll() is None:

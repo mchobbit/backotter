@@ -61,8 +61,10 @@ grep -q "^$1 " "$MNTTAB" 2>/dev/null
 for a; do m=$a; done
 awk -v m="$m" '$1 == m { print $3 }' "$MNTTAB" 2>/dev/null
 ''',
-    # (The Mac's rm: -x is GNU's --one-file-system.)
+    # (The Mac's rm: -x is GNU's --one-file-system.  Only there: GNU rm has no -x, and on
+    # the Linux hosts every test that cleared share/repo failed so, 2026-11-25 to 11-30.)
     "rm": r'''#!/bin/sh
+[ "$(uname)" = Darwin ] || exec /bin/rm "$@"
 for a; do shift; if [ "$a" = --one-file-system ]; then set -- "$@" -x; else set -- "$@" "$a"; fi; done
 exec /bin/rm "$@"
 ''',

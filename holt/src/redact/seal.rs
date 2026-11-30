@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use super::collect::Collector;
+use super::redactor::Redactor;
 use super::tables::GENERIC_HOSTS;
-use super::{Edge, Entry, Ident, Kind, Redactor, Sub};
+use super::{Edge, Entry, Ident, Kind, Sub};
 
 pub(super) struct Sealer {
     pub(super) c: Collector,

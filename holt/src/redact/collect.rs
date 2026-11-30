@@ -1,6 +1,7 @@
 use crate::json::Value;
 use std::collections::BTreeSet;
 
+use super::redactor::Redactor;
 use super::seal::Sealer;
 use super::spans::{
     hex_bytes, is_alnum, is_hex, link_serials, load_option_macs, lvm_spans, mac_spans, md_spans,
@@ -10,7 +11,7 @@ use super::tables::{
     GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS, STRIP_MIN, TYPE_KEYS,
     generic_qube, is_blob_key, is_mbr_partuuid,
 };
-use super::{Ident, Kind, Redactor};
+use super::{Ident, Kind};
 
 /// Learns what to redact.
 #[derive(Default)]

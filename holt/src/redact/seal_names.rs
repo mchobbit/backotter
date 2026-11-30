@@ -1,7 +1,8 @@
+use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
 use super::tables::{GENERIC_LABELS, release_label};
-use super::{Edge, Kind, Redactor, Sub};
+use super::{Edge, Kind, Sub};
 
 impl Sealer {
     pub(super) fn label(&mut self, l: &str, hosts: &[String]) {

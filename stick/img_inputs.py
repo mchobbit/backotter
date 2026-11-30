@@ -317,7 +317,8 @@ def read_json(path):
 
 def identity(platform, cache=None):
     """The builder's identity: a test guest's generation (while its qcow2 is still the one
-    image-stat.json recorded at that generation, else the qcow2's SHA-256), or the FreeBSD
+    image-stat.json recorded at that generation, or while its SHA-256 is the one image-state
+    recorded at it, else the qcow2's SHA-256), or the FreeBSD
     builder's fingerprint file's SHA-256.  None for Linux."""
     if platform == "linux":
         return None
@@ -349,7 +350,14 @@ def identity(platform, cache=None):
         out.update(kind="generation", generation=gen)
         return out
     cache = cache or Cache()
-    out.update(kind="qcow2", sha256=cache.sha256(disk))
+    sha = cache.sha256(disk)
+    if gen and sha and (((state or {}).get("sha256") or {}).get(conf["image"]) == sha):
+        # The stat is stale (a cache copied to another disk has new inodes, 2026-11-28 on
+        # cinqcent) but the bytes are the generation's own, as image-state recorded them:
+        # still that generation (t2-host tool guest --backfill's rule), not another builder.
+        out.update(kind="generation", generation=gen)
+        return out
+    out.update(kind="qcow2", sha256=sha)
     return out
 
 

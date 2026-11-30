@@ -6,6 +6,7 @@ No host, no VM.  Run from the worktree: python3 -m unittest discover testvm/test
 """
 
 import fcntl
+import hashlib
 import importlib.util
 import io
 import json
@@ -181,6 +182,26 @@ class Digests(EnvCase):
             with open(os.path.join(self.w, "vms", "netbsd11", "netbsd11.qcow2"), "a") as f:
                 f.write("written by a boot\n")
         self.assert_moves("netbsd", touched, "base")
+        self.assertEqual(II.identity("netbsd")["kind"], "qcow2")
+
+    def test_a_disk_copied_with_the_generations_bytes_keeps_its_generation(self):
+        # A cache copied to another disk (cinqcent, 2026-11-28): new inodes, so image-stat.json
+        # is stale, but the bytes are the ones image-state recorded at the generation.
+        gdir = os.path.join(self.w, "vms", "netbsd11")
+        disk = os.path.join(gdir, "netbsd11.qcow2")
+        st = json.loads(rd(os.path.join(gdir, "image-state")))
+        with open(disk, "rb") as f:
+            st["sha256"] = {"netbsd11.qcow2": hashlib.sha256(f.read()).hexdigest()}
+        wr(os.path.join(gdir, "image-state"), json.dumps(st))
+        before = II.identity("netbsd")
+        self.assertEqual(before, {"vm": "netbsd11", "kind": "generation", "generation": "ab" * 32})
+        three = self.three("netbsd")
+        shutil.copy2(disk, disk + ".new")
+        os.replace(disk + ".new", disk)    # (the same bytes, another inode)
+        self.assertEqual(II.identity("netbsd"), before)
+        self.assertEqual(self.three("netbsd"), three)
+        with open(disk, "a") as f:         # bytes that are not the generation's: the qcow2's sum
+            f.write("written by a boot\n")
         self.assertEqual(II.identity("netbsd")["kind"], "qcow2")
 
     def test_host_tools_move_base_only(self):

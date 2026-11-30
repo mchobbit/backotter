@@ -434,7 +434,12 @@ none. I4's refresh reuses the attach code. The swap list (§1.3) is
   falls back to its qcow2's SHA-256, cached by (size, mtime, inode)
   (`BKO_DIGEST_CACHE`, default `BKO_WORK/.img-digest-cache.json`, which
   also caches the media, the ISO and slim's files), because hashing a
-  multi-GB qcow2 per plan is slow. **FreeBSD's
+  multi-GB qcow2 per plan is slow. *As fixed 2026-11-30:* a disk whose
+  SHA-256 is still the one `image-state` recorded at the generation keeps
+  the generation (`t2-host tool guest --backfill`'s rule): cinqcent's
+  caches, copied to a new disk on 2026-11-28, had new inodes and stale
+  stats, so `plan` refused cinqcent for all six VM platforms as another
+  builder. **FreeBSD's
   freebsd15-builder has neither**: it is a per-host folder written at every
   boot, so its qcow2 hash would change every build and differ on every
   host, and FreeBSD would never refresh or build off its first host. Its

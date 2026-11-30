@@ -231,6 +231,20 @@ they are.  oi2610's golden plan makes the dump volume empty, mounts
 /var after /, and runs only `bootadm update-archive` at boot (the ESP came
 back with the table); oi2610-bios's mounts its legacy boot environment
 with `mount -F zfs` and puts back gptzfsboot with `installboot`.
+omnios60 and omnios60-mirror (`make-omnios.sh r151060` and
+`--rpool-mirror r151060`: OmniOS r151060's cloud image, BIOS, as omnios58
+and omnios58-mirror but a release with illumos 18322's virtio notify fix;
+plan (b) of 2026-11-27), built on 2026-11-27, were added on 2026-11-30 from
+their first HoltTest2 PASS, run `t2h-20261127T2230-6abb` on chopin, dumped
+by bko-holt 0.2.6, the images the same as the run recorded.  Their golden
+plans differ from omnios58's and omnios58-mirror's in the boot
+environments: the booted `omnios-r151060` has mountpoint=legacy (the first
+vm-update's `pkg update` left `omnios-r151060-backup-1` beside it, an
+empty plain dataset in the plan), so it is mounted with `mount -F zfs`, as
+oi2610-bios's is.  (A first build failed with "left in the redacted dump's
+plan": its CARGO_TARGET_DIR held the guest's name, which the plan's
+write-table line names; build into a directory named after no guest.)
+omnios58 and omnios58-mirror stay as fixtures.
 proxmox9 (`make-proxmox.sh proxmox9`: Proxmox VE 9.2 from
 `proxmox-ve_9.2-1.iso` by its automated installer, ZFS `raid0`; UEFI with
 Secure Boot off, GPT with a BIOS boot partition, a 512 MiB ESP that nothing

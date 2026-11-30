@@ -179,9 +179,10 @@
 #     swap left nothing at memory.max is OOM-killed, only swapped out.
 #   Why these figures, and what the history and the first runs showed:
 #   testvm/compare/README.md, "Memory limits".  A job whose reservation is
-#   too low is slowed, not killed: SticTest's guix15 check (--reserve 4 6)
-#   held 13.2 GiB it couldn't drop on 2026-11-30, was over memory.high 11,409
-#   times, swapped 3.2 GiB to zram, never reached memory.max, and passed.
+#   too low is slowed, not killed: SticTest's guix15 check, then under
+#   --reserve 4 6, held 13.2 GiB it couldn't drop on 2026-11-30, was over
+#   memory.high 11,409 times, swapped 3.2 GiB to zram, never reached
+#   memory.max, and passed (it reserves 10.5 5 since b10527d8).
 #   CMP_MEM_LIMITS=off sets neither (the scope as before, but MemoryAccounting).
 # zram (16 GiB on the big hosts, 8 on the small ones) is the cushion under
 # all of it.  A WEAR_LOG=off --reserve has no scope, so no limits either.

@@ -64,8 +64,8 @@ gets the defaults):
                            ht1-queue.sh's DISK_OVER), and placement checks its memory only
                            (not a +img line: ht1.sh runs +img only in the RAM disk)
     bs2_slots        3     BackShot2's tier 1 and 2 cases at once there (bs2-host queue
-                           --slots), 1-6: its queue's ports are 2943-2948 (2949 is a by-hand
-                           tier 1's)
+                           --slots), 1-6: each case claims a free port of 2943-2949
+                           (bs2lib/ports.py), one of the seven left for a run by hand
     max_wall_x       null  a number, 0.5 to 10, or null (no cap): t2's planner keeps a
                            HoltTest2 or GuestTest2 cell off the host when its wall elsewhere
                            (the median of its last measured walls on the other hosts, else its
@@ -205,7 +205,7 @@ def limit_error(k, v):
     if k == "guest_slots":
         return None if type(v) is int and 1 <= v <= 3 else "1 to 3 (every check.sh's slot_take 3)"
     if k == "bs2_slots":
-        return None if type(v) is int and 1 <= v <= 6 else "1 to 6 (bs2-host queue's ports 2943-2948)"
+        return None if type(v) is int and 1 <= v <= 6 else "1 to 6 (BackShot2's seven ports 2943-2949, one left for a run by hand)"
     if k == "heat":
         return None if type(v) is int and 0 <= v <= 9 else "a whole number, 0 (cool) to 9"
     if k == "hot_max":

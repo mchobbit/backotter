@@ -97,7 +97,18 @@ What the script does:
   and page cache included) from 2026-11-20 on was within D + M.  guix15,
   guix15-bios, nixos2605 and pikaos4 kept theirs (their peaks were over D + M,
   page cache most likely, and that bound proves nothing there), and so did the
-  arm64 guests and slackware15, with no runs to measure.
+  arm64 guests and slackware15, with no runs to measure.  Since 2026-11-30 a
+  job's D + M is its cgroup's memory.high (cmp-run.sh), so a D + M under what
+  the check can't drop (iolog.sh's upeak) throttles it and swaps it out:
+  guix15's `4 6` did (upeak 12.8-13.2 GiB, 11-16k memory.high events, ~3 GiB
+  to zram), and unthrottled its RAM disk (rdpeak) was 9.0-9.5 GiB, not the
+  6.3 resident under the limit.  guix15, guix15-bios and guix15-luks (one
+  check) went to `10.5 5` and nixos2605 (upeak 11.7-12.0, rdpeak 7.9-8.2) to
+  `9.5 5`, each D about 1.1 x rdpeak and D + M over 1.1 x upeak, with no
+  memory.high event in their proving runs; pikaos4's `3 6` covers its upeak
+  (4.2 GiB; its 13.6 GiB peaks were page cache).  Their D is over Czerny's and
+  Choubox's RAM-disk ceilings (9.0 and 3.0), so they run on Chopin, Cinqcent
+  and Cage only.
 - It boots a throwaway `vm-run --snapshot` overlay, so it never writes the
   guest's own disk image.
 - It prints one line per checklist item: `PASS need: detail`, `FAIL need: detail`,

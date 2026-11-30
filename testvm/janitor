@@ -389,6 +389,11 @@ def remote(spec):
     return None, spec
 
 
+# One ssh connection per target for a whole pass (forward makes four calls an archive).
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ControlMaster=auto",
+            "-o", "ControlPath=/tmp/bko-janitor-%r@%h:%p", "-o", "ControlPersist=120"]
+
+
 def as_net(cmd):
     if os.geteuid() == 0 and NETUSER and NETUSER != "root":
         return ["runuser", "-u", NETUSER, "--"] + cmd
@@ -398,7 +403,7 @@ def as_net(cmd):
 def sh_at(target, script, **kw):
     if target is None:
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, **kw)
-    return subprocess.run(as_net(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", target, script]),
+    return subprocess.run(as_net(["ssh"] + SSH_OPTS + [target, script]),
                           capture_output=True, text=True, **kw)
 
 
@@ -454,7 +459,7 @@ def pack(u, stamp, stage=None):
         os.makedirs(d, exist_ok=True)
         sink = subprocess.Popen(["dd", f"of={part}", "bs=1M", "status=none"], stdin=subprocess.PIPE)
     else:
-        sink = subprocess.Popen(as_net(["ssh", "-o", "BatchMode=yes", t,
+        sink = subprocess.Popen(as_net(["ssh"] + SSH_OPTS + [t,
                                         f"mkdir -p {shlex.quote(d)} && cat > {shlex.quote(part)}"]),
                                 stdin=subprocess.PIPE)
     h, n, t0 = hashlib.sha256(), 0, time.time()
@@ -686,7 +691,8 @@ def do_forward(until=None, dry=False):
         else:
             sh_at(bt, f"mkdir -p {q(dest)}")
             r = subprocess.run(as_net(["rsync", "-a", "--partial-dir=.rsync-partial", f"--bwlimit={BWLIMIT_KB}",
-                                       "-e", "ssh -o BatchMode=yes", f, js, f"{bt}:{dest}/"]), capture_output=True, text=True)
+                                       "-e", shlex.join(["ssh"] + SSH_OPTS), f, js, f"{bt}:{dest}/"]),
+                               capture_output=True, text=True)
         if r.returncode:
             say(f"forward FAILED {f}: rsync {r.returncode} {r.stderr.strip()[:200]}")
             bad += 1

@@ -514,16 +514,125 @@ bs2_target_size() {  # I: target disk I's bytes
 BS2_SEED=() BS2_EXPECT=()
 BS2_PROBE=$(dirname "$BS2_HOST")/leftovers-probe.sh
 
+# (PATH is R/dst-I.qcow2, dst[I] as ht1.sh names it, which this sets again: an
+# attempt before may have made dst[I] a zram device's link, bs2_zram_target.)
 bs2_target_make() {  # I PATH: target disk I, new or the step before's
+    local p=$R/dst-$1.qcow2 rc=0
+    dst[$1]=$p; bs2_dst_extra
     if (($1 == 0)) && [[ -n ${BS2_CHAIN_IN:-} ]]; then
         [[ -f $BS2_CHAIN_IN ]] || { bad "leftovers: no disk $BS2_CHAIN_IN from the step before"; return 1; }
-        cp --sparse=always "$BS2_CHAIN_IN" "$2" || { bad "leftovers: copy $BS2_CHAIN_IN"; return 1; }
-        local have; have=$(size_of "$2")
+        cp --sparse=always "$BS2_CHAIN_IN" "$p" || { bad "leftovers: copy $BS2_CHAIN_IN"; return 1; }
+        local have; have=$(size_of "$p")
         [[ $have == "$(bs2_target_size 0)" ]] || { bad "leftovers: the step before's disk is $have bytes, this step's target $(bs2_target_size 0)"; return 1; }
         say "note: leftovers: the target is the disk the step before left, as it left it"
-    else
-        qemu-img create -q -f qcow2 "$2" "$(bs2_target_size "$1")"
+        return 0
     fi
+    bs2_zram_target "$1" || rc=$?
+    case $rc in
+        0) ;;
+        1) qemu-img create -q -f qcow2 "$p" "$(bs2_target_size "$1")" ;;
+        *) return 1 ;;
+    esac
+}
+# ht1.sh's extra_dst (the restored boot's other disks) from dst[1..].
+bs2_dst_extra() { local j; extra_dst=(); for ((j = 1; j < n; j++)); do extra_dst+=(--disk "${dst[j]}"); done; }
+
+# ---- Trial C: the restore target in zram (README "The restore target in zram") ----
+# BS2_DST_ZRAM=1 (default 0, off): each target a raw zram device of its own,
+# hot-added for the case (bs2lib/zram.py), not dst-I.qcow2 in the RAM disk.  A
+# fresh device reads as zeros and has no backing file: as blank a disk as the
+# qcow2.  zstd; its mem_limit BS2_DST_ZRAM_LIMIT (a size) when set, else from
+# the source's measured RAM-disk peaks (zram.py limit).  dst[I] becomes
+# R/dst-I.zram, a link to /dev/zramN: vm-run and vm-mount take a block device
+# raw, with discard passed on, as the hot-plug does (bs2-qmp.py).  A target that refused writes (its mem_limit
+# hit) is a FAIL "zram target: ... full" after the phase, which tier1.py takes
+# as HARNESS.  At the run's end (ht_release, bs2_dst_release) a run that keeps
+# everything gets each device copied to R/dst-I.qcow2 first (qemu-img
+# convert), as the qcow2 path would leave it; then every device is reset and
+# hot-removed, PASS, FAIL or signal; one a SIGKILL'd driver left is reclaimed
+# by the next add (zram.py reclaim).  Never zram0 (the swap device) or any
+# device without zram.py's record.  logs/bs2-zram.txt: each device's life and
+# its mm_stat after each phase.
+BS2_ZRAM_PY=$(dirname "$BS2_HOST")/bs2lib/zram.py
+BS2_ZDEV=()       # target I's device (zramN) while this run has it
+BS2_ZRAM_FULL=0   # the full target's FAIL said
+bs2_zram_log() { echo "$(date -u +%FT%TZ) $*" >> "$R/logs/bs2-zram.txt"; }
+bs2_zram_stat() { bs2_zram_log "stat $2 $(python3 "$BS2_ZRAM_PY" stat "$1" 2>&1)"; }   # DEV WHEN
+# Exit 0: target I is a new zram device, dst[I] its link; 1: not (a qcow2 as
+# ever, with a note: saying why when BS2_DST_ZRAM=1); 2: failed (bad said).
+bs2_zram_target() {  # I
+    [[ ${BS2_DST_ZRAM:-0} == 1 ]] || return 1
+    local size why="" dev lim lwhy out vd=vd${letters[$1 + 1]}
+    size=$(bs2_target_size "$1")
+    if [[ -n ${BS2_CHAIN_IN:-}${BS2_CHAIN_OUT:-} ]]; then why="the leftovers set keeps its disk from step to step"
+    elif [[ ${HT_KEEP:-} == 1 || ${HT_CLEAN:-1} == 0 ]]; then why="HT_KEEP=1 or HT_CLEAN=0: the run's disks outlive it"
+    elif ((EUID != 0)); then why="not root"
+    elif [[ ! -w /sys/class/zram-control/hot_add ]]; then why="no /sys/class/zram-control"
+    elif ! [[ $size =~ ^[1-9][0-9]*$ ]] || ((size % 4096)); then why="its size $size isn't whole 4 KiB pages, as a zram disksize is"
+    fi
+    [[ -z $why ]] || { say "note: zram target: $vd a qcow2 as ever, not a zram device ($why)"; return 1; }
+    # (An attempt before's device for it goes first: a run from rebuild again, a resume's fallback.)
+    bs2_zram_free "$1" || { say "note: zram target: $vd a qcow2 (the attempt before's device couldn't be freed: logs/bs2-zram.txt)"; return 1; }
+    read -r lim lwhy < <(python3 "$BS2_ZRAM_PY" limit --source "$G" --size "$size" --peaks "${HT_RECORDS:-/bkoscratch/backshot2}/peaks.tsv" \
+        --explicit "${BS2_DST_ZRAM_LIMIT:-}" 2>>"$R/logs/bs2-zram.txt")
+    [[ $lim =~ ^[0-9]+$ ]] || { say "note: zram target: $vd a qcow2 (no mem_limit: logs/bs2-zram.txt)"; return 1; }
+    if ! out=$(python3 "$BS2_ZRAM_PY" add --size "$size" --limit "$lim" --owner $$ --dir "$R" --algo zstd 2>&1) || ! [[ $out =~ ^zram[1-9][0-9]*$ ]]; then
+        bs2_zram_log "add: $out"; say "note: zram target: $vd a qcow2 (no device: $(tail -n 1 <<<"$out"))"; return 1
+    fi
+    dev=$out BS2_ZDEV[$1]=$out
+    rm -f "$R/dst-$1.qcow2" "$R/dst-$1.zram"
+    ln -s "/dev/$dev" "$R/dst-$1.zram" || { bad "zram target: link $R/dst-$1.zram to /dev/$dev"; return 2; }
+    dst[$1]=$R/dst-$1.zram; bs2_dst_extra
+    bs2_zram_log "add $dev disk $1 size $size mem_limit $lim ($lwhy) owner $$"
+    say "note: zram target: $vd is /dev/$dev, raw ($size bytes, zstd, mem_limit $lim: $lwhy; BS2_DST_ZRAM=1)"
+}
+bs2_zram_free() {  # I: target I's device, if it has one, reset and hot-removed; exit 1 when it couldn't be
+    local dev=${BS2_ZDEV[$1]:-} out
+    [[ -n $dev ]] || return 0
+    bs2_zram_stat "$dev" free
+    rm -f "$R/dst-$1.zram"
+    if out=$(python3 "$BS2_ZRAM_PY" free "$dev" --owner $$ 2>&1); then
+        bs2_zram_log "free $dev"; unset "BS2_ZDEV[$1]"; return 0
+    fi
+    bs2_zram_log "free $dev failed: $out"
+    return 1
+}
+# After each phase (ht1.sh's loop): each device's figures, and a full one's FAIL.
+bs2_phase_after() {  # P
+    ((${#BS2_ZDEV[@]})) || return 0
+    local j dev line
+    for j in "${!BS2_ZDEV[@]}"; do
+        dev=${BS2_ZDEV[j]}
+        bs2_zram_stat "$dev" "after-$1"
+        ((BS2_ZRAM_FULL == 0)) && line=$(python3 "$BS2_ZRAM_PY" full "$dev" 2>/dev/null) || continue
+        BS2_ZRAM_FULL=1
+        bad "zram target: vd${letters[j + 1]} (/dev/$dev) was full: $line: the restore target ran out of room, not bko-holt (a larger BS2_DST_ZRAM_LIMIT, or BS2_DST_ZRAM=0)"
+    done
+}
+# At the run's end (ht1.sh's ht_release, inside ht_end): ht_end's own rule
+# (its locals code and over) says what is kept: a pass of its last phase, or
+# an overrun, its records only; anything else everything, so each device is
+# copied to R/dst-I.qcow2 first.  Nothing of the run's may hold a device: its
+# QEMU and qemu-nbd go now (ht_free, as ht_end does next).  Then each is freed.
+bs2_dst_release() {
+    ((${#BS2_ZDEV[@]})) || return 0
+    local j dev keep=1 out
+    if [[ -n ${over:-} ]] || { [[ ${code:-1} == 0 ]] && [[ " ${PHASES[*]} " == *" ${HT_DONE_PHASE:-verify} "* ]]; }; then keep=0; fi
+    ht_free "$R" "$GV" "$HT_MODE" || bs2_zram_log "release: ht_free: R is still held"
+    for j in "${!BS2_ZDEV[@]}"; do
+        dev=${BS2_ZDEV[j]}
+        if ((keep)); then
+            rm -f "$R/dst-$j.qcow2.part"
+            if out=$(qemu-img convert -f raw -O qcow2 -T none "/dev/$dev" "$R/dst-$j.qcow2.part" 2>&1) && mv -f "$R/dst-$j.qcow2.part" "$R/dst-$j.qcow2"; then
+                bs2_zram_log "kept /dev/$dev as dst-$j.qcow2 ($(du -k "$R/dst-$j.qcow2" | cut -f1) KiB): the run keeps everything"
+            else
+                rm -f "$R/dst-$j.qcow2.part"
+                bs2_zram_log "keep /dev/$dev as dst-$j.qcow2 FAILED: $out"
+                echo "ht1-bs2: the restored disk vd${letters[j + 1]} (/dev/$dev) couldn't be kept as dst-$j.qcow2: $(tail -n 1 <<<"$out")" >&2
+            fi
+        fi
+        bs2_zram_free "$j" || echo "ht1-bs2: /dev/$dev couldn't be freed (logs/bs2-zram.txt): zram.py reclaim frees it once this driver is gone" >&2
+    done
 }
 
 # In the rescuer, before the refusals and load: this step's seed (a stale
@@ -603,7 +712,7 @@ bs2_restored_probe() {
 # Each case's disk is a thin overlay (in R) on the state's disk, itself an
 # overlay on RESCUER_IMG: the chain is image (SSD, shared) <- state's disk
 # (SSD, one per key, read-only once ready) <- the case's (RAM).
-BS2_RS_ROOT=${BS2_ROOT:-/bkoscratch/backshot2}/rescuer-state
+BS2_RS_ROOT=${BS2_RS_ROOT:-${BS2_ROOT:-/bkoscratch/backshot2}/rescuer-state}   # (BS2_RS_ROOT: a trial's own, apart from the host's cases)
 BS2_RS_PORTS=6     # q35: PCIe root ports for hot-plugged disks (targets and the decoy)
 BS2_RS_MEM=3072    # (phase_rebuild's --memory)
 BS2_QMP="" BS2_RS_WHY=""

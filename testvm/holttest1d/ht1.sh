@@ -466,7 +466,7 @@ ht_rustic_take "$PLAT"
 # dumps and the load are one build's.
 cp --remove-destination "$HOLT" "$S/bko-holt"
 HT_MOUNTED=""
-ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; }
+ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
 
 # ConnectTimeout is SSH_CTO (ht1-lib.sh, 30 s: a rescuer's sshd busy after a
 # big write can take longer than 5 s to answer); vm_wait's polls keep their
@@ -898,7 +898,8 @@ slack_mbr_check() {  # the restored disk's MBR holds LILO's first stage (slackwa
     ((slack && !uefi)) || return 0
     local f=$R/tmp/restored-mbr.bin sig
     mkdir -p "$R/tmp"; rm -f "$f"
-    if ! qemu-img dd -f qcow2 -O raw bs=512 count=1 if="${dst[0]}" of="$f" > "$R/logs/restored-mbr.txt" 2>&1; then
+    # (dst-0 a block device: bs2's zram target, ht1-bs2.sh bs2_zram_target.)
+    if ! qemu-img dd -f "$([[ -b ${dst[0]} ]] && echo raw || echo qcow2)" -O raw bs=512 count=1 if="${dst[0]}" of="$f" > "$R/logs/restored-mbr.txt" 2>&1; then
         bad "slackware: read the restored disk's MBR: $(tail -1 "$R/logs/restored-mbr.txt")"; return
     fi
     sig=$(dd if="$f" bs=1 skip=6 count=4 status=none)
@@ -2408,7 +2409,7 @@ say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ht_manifest "$RESCUER_IMG" "$BIN/bcachefs" "$BIN"/*.deb "$S/bko-holt"
 # Each phase needs the one before it: stop at the first that fails.
 for p in "${PHASES[@]}"; do
-    ht_phase_start "$p"; "phase_$p"; ht_phase_end "$p"
+    ht_phase_start "$p"; "phase_$p"; [[ $VARIANT != bs2 ]] || bs2_phase_after "$p"; ht_phase_end "$p"
     [[ $fails == 0 ]] || { say "stopped after $p"; break; }
 done
 # t2-only: json

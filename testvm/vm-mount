@@ -116,7 +116,8 @@ image=$(realpath "$1")
 images=("$image" "${images[@]}")
 mkdir -p "$2"
 mp=$(realpath "$2")
-for i in "${images[@]}"; do [[ -f $i ]] || die "no such image: $i"; done
+# (A block device is a raw disk: BackShot2's zram restore target, ht1-bs2.sh bs2_zram_target.)
+for i in "${images[@]}"; do [[ -f $i || -b $i ]] || die "no such image: $i"; done
 [[ -z $key || -f $key ]] || die "no such key file: $key"
 mountpoint -q "$mp" && die "$mp is already a mount point"
 state=$STATE_DIR/$(systemd-escape --path "$mp")
@@ -148,6 +149,7 @@ for i in "${images[@]}"; do
     info=$(qemu-img info --output=json "$i" 2>&1) ||
         { flock -u 9; undo; die "can't open $i (is the VM running?): $(head -n 1 <<<"$info")"; }
     format=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["format"])' <<<"$info")
+    [[ ! -b $i ]] || format=raw   # (never probed: what a restore wrote there is its content)
     nbd_opts=(--format="$format")
     [[ $ro == yes ]] && nbd_opts+=(--read-only)
     qemu-nbd --connect="$dev" "${nbd_opts[@]}" "$i" ||

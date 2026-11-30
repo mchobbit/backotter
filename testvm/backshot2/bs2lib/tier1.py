@@ -44,6 +44,8 @@ def check_of(line):
     return re.sub(r"\d+", "N", t)[:80]
 
 
+ZRAM_FULL = r"^FAIL zram target: .* was full: "   # (ht1-bs2.sh bs2_phase_after)
+
 SUMMARY = re.compile(r"^(RAM disk: |disk \()")   # ht1-lib's ht_summary: the line before RESULT
 
 
@@ -88,6 +90,11 @@ def verdict_of(report, phases_tsv=None, log=None):
         return "HARNESS", "no RESULT line", fails
     if not fails:
         return "HARNESS", res, []
+    # (A zram restore target that refused writes, BS2_DST_ZRAM's trial: the rig's, whichever FAIL
+    # came first; its own line, said after the phase, follows load's failure that it caused.)
+    full = next((l for l in fails if re.search(ZRAM_FULL, l)), None)
+    if full:
+        return "HARNESS", check_of(full), [full] + [l for l in fails if l is not full]
     first = fails[0]
     if any(re.search(p, first) for p in HARNESS):
         return "HARNESS", check_of(first), fails

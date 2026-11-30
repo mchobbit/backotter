@@ -222,6 +222,81 @@ A first run should compare: the same cases with all four at 0 and at 1
 (identical verdicts expected), the `note: rescuer:` and `note: source:`
 lines (how often each falls back), and phases.tsv's seconds.
 
+## The restore target in zram (Trial C, opt-in, off by default)
+
+    BS2_DST_ZRAM=1 [BS2_DST_ZRAM_LIMIT=SIZE] bs2-host tier1 CASE --tier N ...
+
+Ordered 2026-11-28 as a trial: each target a raw zram device of its own
+instead of `dst-I.qcow2` in the RAM disk.  Without `BS2_DST_ZRAM=1` (every
+queue, word and corpus run) nothing changes.  A fresh zram device reads as
+zeros and has no backing file, so the target is as blank as the qcow2.
+
+- **Its life** (`bs2lib/zram.py`, as root; `ht1-bs2.sh` bs2_zram_target):
+  in the rebuild, for each target, `hot_add` a device, zstd, its
+  `mem_limit`, then `disksize` the target's bytes; its record (the driver's
+  pid and start time, R) in `/run/bs2/zram/zramN.json`.  `dst[I]` becomes
+  `R/dst-I.zram`, a link to `/dev/zramN`.  At the run's end (ht1.sh's
+  ht_release: PASS, FAIL or signal) the run's QEMU and qemu-nbd go first
+  (ht_free), a run that keeps everything gets each device copied to
+  `R/dst-I.qcow2` (`qemu-img convert`), as the qcow2 path would leave it,
+  and every device is reset and hot-removed.  A rebuild again (a resume's
+  fallback) frees the device before it adds the next.  A device a SIGKILL'd
+  driver left is freed by the next `add` (`zram.py reclaim`: a record
+  whose owner is dead).  Never `zram0` (the hosts' swap) nor any device
+  without a record.  `logs/bs2-zram.txt`: each device's life and its
+  `mm_stat`/`io_stat` after each phase.
+- **Its limit**: `BS2_DST_ZRAM_LIMIT` (a size) when set, else 1.1 x the
+  largest RAM-disk peak of the source's last 20 passing cases in
+  `ROOT/peaks.tsv` + 256 MiB (the whole case's peak, so it bounds the
+  restored data), never more than the target could hold; none measured:
+  the target's size.  zram's memory isn't charged to the job's cgroup, so
+  this limit is what bounds it.
+- **Full**: a write past the limit fails (EIO to the guest: the drive has
+  `werror=report`, never a paused VM), load fails, and after the phase
+  `FAIL zram target: vdX (/dev/zramN) was full: ...` says so; tier1.py
+  takes that line, wherever it is, as HARNESS.
+- **QEMU**: vm-run and the hot-plug (bs2-qmp.py) take a block device raw,
+  never probed, with `discard=unmap,detect-zeroes=unmap` (a discard frees
+  zram pages).  Not `cache=none`: through O_DIRECT, OVMF's GRUB read the
+  restored zram disk wrong ("alloc magic is broken"; QEMU 11.1.2, OVMF
+  2025.02), where the same bytes as a qcow2, or the device with the
+  default cache, boot.  vm-mount attaches a block device raw.
+- **Not for**: the leftovers set (its disk goes from step to step),
+  `HT_KEEP=1` or `HT_CLEAN=0` (the disks outlive the run), a target size
+  that isn't whole 4 KiB pages (zram rounds up), non-root: each a qcow2 as
+  ever, with a `note: zram target:` line.
+- `BS2_RS_ROOT`: the saved rescuer's directory (default
+  `ROOT/rescuer-state`), so a trial with changed drivers keeps its states
+  apart from the host's cases (a new state supersedes the older of its kind).
+
+Results (cage, 2026-11-30, alpine324-uefi, each case run both ways in
+turn; records `/bkoscratch/speedups/trialC/results*.jsonl`):
+
+- Verdicts: 13 pairs, 11 of them on zram (7 tier 1, 4 tier 2): verdict,
+  check, every PASS/FAIL line and judge.txt, fsjudge.txt,
+  fsmeta-compare.txt, bs2-deep.txt and the restored boot's records the
+  same; dumps/dst.json differs only where two qcow2 runs of one case
+  differ too (the live root's used bytes, mkfs times, initramfs size).
+  The old-holt FAIL (corpus fail-005, bin-dbdb5ae) FAILs alike both ways,
+  but its target (16715033600 bytes) isn't whole pages: a qcow2 both
+  times.  70 of the 249 targets of bs2all-20261128-101037 aren't whole
+  pages either.
+- Memory: the restored disk took 1.28-1.80x less as zram (mem_used_max
+  193-213 MiB) than as dst-0.qcow2 (271-415 MiB allocated); the content
+  drift's random files don't compress (huge_pages ~40000).  The RAM disk's
+  peak fell ~270-390 MiB a case (1172-1361 to 888-985 MiB).
+- Time and CPU (qcow2 vs zram): wall 637 s vs 678 s and job CPU 693 s vs
+  749 s for the 9 pairs of the first set, but two zram-side runs built
+  the trial's new rescuer states (tier 1 and 2: +16 s, +13 s); without
+  them 499 s vs 511 s.  The second set, warm: 283 s vs 289 s wall, 308 s
+  vs 316 s CPU for 4 pairs.  About 2-3 % more with zram (zstd in QEMU's
+  writes); host CPU over the runs within noise (other jobs on cage).
+- A full device (`BS2_DST_ZRAM_LIMIT=64M`): `FAIL zram target: ... full`,
+  HARNESS, both attempts in ~32 s of rebuild, no hang; each kept as
+  dst-0.qcow2 and freed.  A SIGTERM in the restored boot: the QEMU
+  killed, the device kept as dst-0.qcow2 in K and freed.  No device left
+  after any run (zramctl).
+
 ## The leftovers set
 
     testvm/backshot2/bs2 leftovers [SET] [plan]

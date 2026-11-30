@@ -394,8 +394,19 @@ cleanup() {
 trap cleanup EXIT
 
 # One disk's -drive options: the image itself, or with --ram an overlay on it.
+# A block device (BackShot2's zram restore target, ht1-bs2.sh bs2_zram_target)
+# is raw, never probed, discard and zero writes passed on (a zram device frees
+# what is discarded), and a write or read it refuses reported to the guest
+# (werror=report: a full device fails the guest's I/O, never pauses it).  Not
+# cache=none: on a zram device (4 KiB logical blocks) OVMF's GRUB read it
+# wrong through O_DIRECT ("alloc magic is broken", QEMU 11.1.2, OVMF
+# 2025.02; cage 2026-11-30), where the default cache boots it.
 drive_opts() {
     local image=$1 info format overlay
+    if [[ -b $image && $ram == no ]]; then
+        echo "file=$image,format=raw,discard=unmap,detect-zeroes=unmap,werror=report,rerror=report"
+        return
+    fi
     [[ -f $image ]] || die "no such image: $image"
     # A store object is never written: only an overlay or QEMU's temporary file is.
     if [[ $ram == no && ${#snapshot[@]} -eq 0 ]] && in_store "$image"; then

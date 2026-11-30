@@ -5,7 +5,7 @@
                                             (migrate file:), waiting till that is done
   bs2-qmp.py SOCK resume [TIMEOUT]          wait for -incoming's state to load, then cont
   bs2-qmp.py SOCK hotplug NODE FILE DEV [BUS]
-                                            FILE (qcow2) as block node NODE, then a
+                                            FILE (qcow2; a block device raw) as block node NODE, then a
                                             virtio-blk-pci DEV on it (on BUS, a PCIe root
                                             port; none: the PC machine's bus)
   bs2-qmp.py SOCK unplug TIMEOUT DEV...     device_del each DEV, waiting till QEMU
@@ -16,7 +16,9 @@ Exit 0 done, 1 not (why on stderr).  SOCK: QEMU's -qmp unix:SOCK,server=on,wait=
 """
 
 import json
+import os
 import socket
+import stat
 import sys
 import time
 
@@ -101,8 +103,16 @@ def resume(q, timeout):
 
 
 def hotplug(q, node, path, dev, bus=None):
-    q.cmd("blockdev-add", **{"driver": "qcow2", "node-name": node, "file": {"driver": "file", "filename": path}})
-    a = {"driver": "virtio-blk-pci", "drive": node, "id": dev}
+    if stat.S_ISBLK(os.stat(path).st_mode):
+        # A block device (the zram restore target, ht1-bs2.sh bs2_zram_target): raw, as
+        # vm-run gives one: discard and zero writes passed on, errors reported (no O_DIRECT:
+        # vm-run says why).
+        q.cmd("blockdev-add", **{"driver": "raw", "node-name": node, "discard": "unmap", "detect-zeroes": "unmap",
+                                 "file": {"driver": "host_device", "filename": path}})
+        a = {"driver": "virtio-blk-pci", "drive": node, "id": dev, "werror": "report", "rerror": "report"}
+    else:
+        q.cmd("blockdev-add", **{"driver": "qcow2", "node-name": node, "file": {"driver": "file", "filename": path}})
+        a = {"driver": "virtio-blk-pci", "drive": node, "id": dev}
     if bus:
         a["bus"] = bus
     q.cmd("device_add", **a)

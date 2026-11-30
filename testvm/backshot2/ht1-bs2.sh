@@ -861,6 +861,14 @@ bs2_rescuer_resume() {
 bs2_rescuer_keep() {
     local f=$R/rescuer.qcow2 b
     [[ -f $f && -z ${BS2_PREPARE:-} ]] || return 0
+    # Not for a run that keeps its records only (ht_end's own test, its code and
+    # over: a pass that ran verify, or an overrun), whose HT_BULK deletes
+    # rescuer.qcow2 right after this: a safe rebase copies every cluster of the
+    # state's disk into it, in RAM (all of the state's tools install, ~0.6 GiB on
+    # the UEFI rescuer), only for it to go.
+    if [[ -n ${over:-} ]] || { [[ ${code:-1} == 0 ]] && [[ " ${PHASES[*]:-} " == *" ${HT_DONE_PHASE:-verify} "* ]]; }; then
+        return 0
+    fi
     [[ -z $(ht_qemus "$R") ]] || { echo "rescuer.qcow2 left as it is: a QEMU of this run has it open" >>"$R/logs/rescuer-keep.log"; return 0; }
     b=$(qemu-img info -U --output=json "$f" 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("backing-filename", ""))' 2>/dev/null)
     [[ $b == "$BS2_RS_ROOT/"* ]] || return 0

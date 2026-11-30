@@ -403,7 +403,7 @@ esac
                 f.write(self.QEMU_IMG_STUB)
             os.chmod(f"{t}/bin/qemu-img", 0o755)
 
-            def keep(back, qemus="", fail="", disk=True):
+            def keep(back, qemus="", fail="", disk=True, end=""):
                 with open(f"{t}/back", "w") as f:
                     f.write(back)
                 if disk:
@@ -412,7 +412,7 @@ esac
                     if os.path.exists(x):
                         os.remove(x)
                 r = bash(f'export LOG={t}/log BACK={t}/back FAIL="{fail}"; PATH={t}/bin:$PATH; R={t}/R; BS2_RS_ROOT=/s/rescuer-state; '
-                         f'RESCUER_IMG=/h/rescuer-uefi.qcow2; ht_qemus() {{ echo "{qemus}"; }}; bs2_rescuer_keep; echo "rc=$?"')
+                         f'RESCUER_IMG=/h/rescuer-uefi.qcow2; ht_qemus() {{ echo "{qemus}"; }}; {end} bs2_rescuer_keep; echo "rc=$?"')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), "rc=0")
                 out = []
@@ -436,6 +436,14 @@ esac
             log, klog = keep(state, qemus="4242")
             self.assertEqual(log, "")
             self.assertIn("a QEMU of this run has it open", klog)
+            # A run that keeps its records only (ht_end's code and over): its rescuer.qcow2 is
+            # deleted next, so it is not rebased (the state's clusters copied into RAM for nothing).
+            self.assertEqual(keep(state, end="code=0; PHASES=(source backup rebuild verify);"), ("", ""))
+            self.assertEqual(keep(state, end="code=1; over='over its reservation';"), ("", ""))
+            self.assertEqual(keep(state, end="code=0; PHASES=(rebuild); HT_DONE_PHASE=rebuild;"), ("", ""))
+            # A failed run, or a pass that stopped before verify, keeps everything: rebased.
+            self.assertIn("rebase ", keep(state, end="code=1; PHASES=(source backup rebuild verify);")[0])
+            self.assertIn("rebase ", keep(state, end="code=0; PHASES=(source backup rebuild);")[0])
             os.remove(f"{t}/R/rescuer.qcow2")
             self.assertEqual(keep(state, disk=False), ("", ""))
 

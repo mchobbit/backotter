@@ -567,6 +567,10 @@ other sessions' runs.
      swap). Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
      (swappiness 100, page-cluster 0, watermark_boost 0, watermark_scale
      125, min_free_kbytes 1048576), Choubox since 2026-11-30.
+   - Rust from rustup, with rustfmt and clippy in every toolchain
+     (`for t in $(rustup toolchain list | cut -d' ' -f1); do rustup
+     component add rustfmt clippy --toolchain $t; done`). Only Chopin had
+     rustfmt until 2026-11-30, when all five hosts got it.
    - `hostname -s` must print the row's name.
 2. **SSH.**
    - The Mac to `m@NAME.local`, with BatchMode.

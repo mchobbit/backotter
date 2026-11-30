@@ -1,3 +1,5 @@
 # Commits that only reformat code (git config blame.ignoreRevsFile .git-blame-ignore-revs)
 # holt: cargo fmt, the default style (RustAudit1 RA6.1)
 7b05c32996fe2de15d3e11b5fba528ca343bcc38
+# holt: cargo fmt of the moved redact tests (redact-split)
+713812119dc717122abb7cbf1248fd56d065b248

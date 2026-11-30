@@ -663,7 +663,7 @@ class U52Todo(unittest.TestCase):
 
     def test_platforms(self):
         sf = keys.Specs(keys.TreeSource(WT)).get("holt")
-        cells = ["holt:debian13", "holt:redox", "holt:freebsd15", "holt:alpinebsd", "holt:omnios58-mirror",
+        cells = ["holt:debian13", "holt:redox", "holt:freebsd15", "holt:alpinebsd", "holt:omnios60-mirror",
                  "holt:haiku6", "holt:debian13+oneshot"]
         self.assertEqual(holt.needed_platforms(sf, cells), ["freebsd", "haiku", "illumos", "linux", "netbsd"])
         self.assertEqual(holt.holt_rel("linux"), "bko-holt")
@@ -1693,18 +1693,18 @@ class U53HoltRun(unittest.TestCase):
     OM = "/bkoscratch/holttest1d/rescuer/omnios60-reguid.qcow2"
 
     def illumos_copy(self, remote=None, other=False):
-        """omnios58-mirror and omnios58 on cinqcent, which has no omnios60-reguid.qcow2 yet:
-        the mirror's attempt 1 makes it (the todo's order: it starts first), and omnios58
+        """omnios60-mirror and omnios60 on cinqcent, which has no omnios60-reguid.qcow2 yet:
+        the mirror's attempt 1 makes it (the todo's order: it starts first), and omnios60
         boots it.  The re-plan keys both at the facts' sum, with real inputs (OTHER: another
         input changes too)."""
         name = "rescuer/omnios60-reguid.qcow2"
 
         def inp(cell, v):
             out = {"rescuer": {name: v}}
-            if other and v != "missing" and cell == "holt:omnios58":
+            if other and v != "missing" and cell == "holt:omnios60":
                 out["host"] = {"kernel": "ver:changed"}
             return out
-        for c in ("holt:omnios58-mirror", "holt:omnios58"):
+        for c in ("holt:omnios60-mirror", "holt:omnios60"):
             self.cells.append(self.PC(c, "holt:code", keys_={"cinqcent": keys.key(c, inp(c, "missing"))}))
         self.ctx.facts = {h: {"guests": {}, "rescuers": {"images": {"rescuer.qcow2": {"sha256": RESCUER, "imgsum": None}}}}
                           for h in ("chopin", "cinqcent")}
@@ -1716,7 +1716,7 @@ class U53HoltRun(unittest.TestCase):
             if im.get("imgsum"):
                 cells = []
                 for pc in self.rs.plan.cells:
-                    if pc.cell in ("holt:omnios58-mirror", "holt:omnios58"):
+                    if pc.cell in ("holt:omnios60-mirror", "holt:omnios60"):
                         n = self.PC(pc.cell, pc.rule, pc.reasons, {"cinqcent": keys.key(pc.cell, inp(pc.cell, im["imgsum"]))})
                         n.inp = {"cinqcent": inp(pc.cell, im["imgsum"])}
                         cells.append(n)
@@ -1726,25 +1726,25 @@ class U53HoltRun(unittest.TestCase):
             return self.rs.plan, [], []
         self.rs.replan = replan
         r = remote or FakeRemote({})
-        r.made = {"omnios58-mirror": [self.OM]}
+        r.made = {"omnios60-mirror": [self.OM]}
         s = "img:" + hashlib.sha256(self.OM.encode()).hexdigest()
-        r.boots = {"omnios58": ("omnios60-reguid.qcow2", keys.key("holt:omnios58", inp("holt:omnios58", s)))}
-        r.hold = {"omnios58": 50}
+        r.boots = {"omnios60": ("omnios60-reguid.qcow2", keys.key("holt:omnios60", inp("holt:omnios60", s)))}
+        r.hold = {"omnios60": 50}
         return r
 
     def test_a_cell_that_boots_a_copy_made_on_its_host_is_keyed_at_its_sum(self):
         r = self.illumos_copy()
         res = self.go({}, r)
         cj = json.loads(r.files["cinqcent"]["/bkoscratch/t2test/runs/t2h-20261108T0300-abcd/cells.json"])
-        self.assertEqual(cj["cells"]["omnios58"]["planned_key"], r.boots["omnios58"][1])
-        self.assertEqual(jload(os.path.join(self.tmp, "cells-cinqcent.json"))["cells"]["omnios58"]["planned_key"],
-                         r.boots["omnios58"][1])
+        self.assertEqual(cj["cells"]["omnios60"]["planned_key"], r.boots["omnios60"][1])
+        self.assertEqual(jload(os.path.join(self.tmp, "cells-cinqcent.json"))["cells"]["omnios60"]["planned_key"],
+                         r.boots["omnios60"][1])
         by = {c["cell"]: c for c in res["cells"]}
-        self.assertEqual((by["holt:omnios58"]["verdict"], by["holt:omnios58"]["attempts"]), ("PASS", 1))
+        self.assertEqual((by["holt:omnios60"]["verdict"], by["holt:omnios60"]["attempts"]), ("PASS", 1))
         # (the maker reruns at the sum, as before; the cell that booted its copy doesn't)
-        self.assertEqual(set(self.rs.cells_written[1][1]), {"holt:omnios58-mirror"})
-        self.assertTrue(any(n.startswith("keyed at the one-time rescuer holt:omnios58-mirror made on cinqcent")
-                            and "holt:omnios58" in n for n in res["notes"]), res["notes"])
+        self.assertEqual(set(self.rs.cells_written[1][1]), {"holt:omnios60-mirror"})
+        self.assertTrue(any(n.startswith("keyed at the one-time rescuer holt:omnios60-mirror made on cinqcent")
+                            and "holt:omnios60" in n for n in res["notes"]), res["notes"])
         self.assertEqual(res["exit"], 0, res)
 
     def test_a_cell_whose_row_landed_at_a_copy_made_on_its_host_reruns(self):
@@ -1756,18 +1756,18 @@ class U53HoltRun(unittest.TestCase):
         r = self.illumos_copy(NoWrite({}))
         res = self.go({}, r)
         rr = self.rs.cells_written[1][1]
-        self.assertEqual(set(rr), {"holt:omnios58-mirror", "holt:omnios58"})
-        self.assertEqual(rr["holt:omnios58"]["rerun_why"], "rescuer-made")
+        self.assertEqual(set(rr), {"holt:omnios60-mirror", "holt:omnios60"})
+        self.assertEqual(rr["holt:omnios60"]["rerun_why"], "rescuer-made")
         self.assertEqual(r.imgsums, [("cinqcent", [self.OM])])   # (summed once, for both)
         by = {c["cell"]: c for c in res["cells"]}
-        self.assertEqual((by["holt:omnios58"]["verdict"], by["holt:omnios58"]["attempts"]), ("PASS", 2))
+        self.assertEqual((by["holt:omnios60"]["verdict"], by["holt:omnios60"]["attempts"]), ("PASS", 2))
         self.assertEqual(res["exit"], 0, res)
 
     def test_a_key_that_changes_by_more_than_the_copy_isnt_taken(self):
         r = self.illumos_copy(other=True)
         res = self.go({}, r)
         self.assertNotIn("/bkoscratch/t2test/runs/t2h-20261108T0300-abcd/cells.json", r.files["cinqcent"])
-        self.assertEqual(set(self.rs.cells_written[1][1]), {"holt:omnios58-mirror", "holt:omnios58"})
+        self.assertEqual(set(self.rs.cells_written[1][1]), {"holt:omnios60-mirror", "holt:omnios60"})
         self.assertFalse(any(n.startswith("keyed at the one-time rescuer") for n in res["notes"]), res["notes"])
 
     def test_no_rerun_after_stop_starts(self):

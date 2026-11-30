@@ -433,7 +433,7 @@ class Holt(WorldCase):
         p = self.w.plan("HoltTest2 plan", self.r_holt, facts=f)
         self.assertEqual({c.cell for c in p.due()},
                          {f"holt:{g}" for g in ("omarchy", "nixos2605", "freebsd15", "netbsd11", "openbsd8",
-                                                "dragonfly6", "omnios58", "haiku6")})
+                                                "dragonfly6", "omnios60", "haiku6")})
         self.assertEqual(by(p)[("carried", "carry:rustic-panel")], N_HOLT - 8)
 
     def test_rescuer_panel_and_soft_stale(self):
@@ -469,7 +469,7 @@ class Holt(WorldCase):
     def test_pins_and_uefi_rescuer(self):
         # F11 (docs/design/img-speed.md): no pins; a one-time rescuer prep places by its file
         p = self.w.plan("HoltTest2 plan")
-        for g in ("holt:openbsd8", "holt:dragonfly6", "holt:redox", "holt:omnios58"):
+        for g in ("holt:openbsd8", "holt:dragonfly6", "holt:redox", "holt:omnios60"):
             self.assertEqual(sorted(p.cell(g).keys), ["chopin", "cinqcent"], g)
         f = self.w.facts()
         del f["chopin"]["rescuers"]["images"]["openbsd8-newduid.qcow2"]
@@ -478,7 +478,7 @@ class Holt(WorldCase):
         self.assertEqual((p.cell("holt:openbsd8").host, sorted(p.cell("holt:openbsd8").keys)), ("cinqcent", ["cinqcent"]))
         self.assertEqual((p.cell("holt:dragonfly6").host, sorted(p.cell("holt:dragonfly6").keys)), ("chopin", ["chopin"]))
         self.assertIn("one-time rescuer: only cinqcent have openbsd8-newduid.qcow2", p.cell("holt:openbsd8").reasons)
-        self.assertEqual(sorted(p.cell("holt:omnios58").keys), ["chopin", "cinqcent"])
+        self.assertEqual(sorted(p.cell("holt:omnios60").keys), ["chopin", "cinqcent"])
         # no host has it: anywhere, the first run makes it (ht1-bsd.sh), and a note says so
         del f["cinqcent"]["rescuers"]["images"]["openbsd8-newduid.qcow2"]
         p = self.w.plan("HoltTest2 plan", facts=f)
@@ -694,7 +694,7 @@ class Estimates(unittest.TestCase):
         with open(os.path.join(data, "ht_rows.json")) as f:
             r3 = {r["guest"]: r for r in json.load(f) if r["run"] == "r3all"}
         for g, r in r3.items():
-            self.assertAlmostEqual(tsv[f"holt:{g}"]["gm"], round(r["sec"] / 60, 2), places=2)
+            self.assertAlmostEqual(tsv[f"holt:{renamed.get(g, g)}"]["gm"], round(r["sec"] / 60, 2), places=2)
         fam = collections.defaultdict(float)
         for c, e in tsv.items():
             if not c.endswith("+img") and "+reformat-" not in c and c not in ("holt:endeavouros", "holt:endeavouros-grub", "holt:manjaro",
@@ -1160,12 +1160,10 @@ class ImgCase(WorldCase):
         im = (images or self.w.images())[plat]
         os_ = "omnios" if plat == "illumos" else plat
         g = guest or {"netbsd": "netbsd11", "illumos": "omnios60", "haiku": "haiku6"}.get(plat, "debian12")
-        # (illumos' HoltTest2 source stays omnios58 until omnios60's corpus dumps land)
-        hg = guest or {"illumos": "omnios58"}.get(plat, g)
         code = "code:" + keys.holt_code(keys.GitSource(self.w.repo, im["holt_commit"], scope=("holt",)))
         rows = [self.bin_row(f"stic:{g}", f"{os_}/{n}", "sha256:" + h) for n, h in im["bins"].items()
                 if n != "bko-holt" and n not in skip]
-        rows.append(self.bin_row(f"holt:{hg}", f"{plat}/bko-holt", code))
+        rows.append(self.bin_row(f"holt:{g}", f"{plat}/bko-holt", code))
         return rows
 
     def plan_img(self, rows=(), text="ImgTest2 netbsd plan", **kw):

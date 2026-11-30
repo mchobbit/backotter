@@ -78,27 +78,22 @@ SECTION = {"rpm-ostree": "ostree"}          # in-guest.sh's Linux.NAME, where it
 BSD_PLAT = {"freebsd15": "freebsd", "freebsd15-mirror": "freebsd", "freebsd15-geli": "freebsd",
             "freebsd15-geli-bios": "freebsd", "freebsd15-geli-ufs": "freebsd", "freebsd14": "freebsd", "ghostbsd26": "freebsd",
             "ghostbsd26-zfs": "freebsd", "hardenedbsd15": "freebsd", "hardenedbsd15-zfs": "freebsd", "netbsd11": "netbsd", "alpinebsd": "netbsd",
-            "openbsd8": "openbsd", "dragonfly6": "dragonfly", "omnios58": "illumos", "omnios58-mirror": "illumos",
+            "openbsd8": "openbsd", "dragonfly6": "dragonfly", "omnios60": "illumos", "omnios60-mirror": "illumos",
             "oi2610": "illumos", "oi2610-bios": "illumos", "haiku6": "haiku"}
 BSD_RESCUER = {"freebsd15": "freebsd15-ufs", "freebsd15-mirror": "freebsd15-ufs", "freebsd15-geli": "freebsd15-ufs",
                "freebsd15-geli-bios": "freebsd15-ufs", "freebsd15-geli-ufs": "freebsd15-ufs", "freebsd14": "freebsd15-ufs",
                "ghostbsd26": "freebsd15-ufs", "ghostbsd26-zfs": "freebsd15-ufs", "hardenedbsd15": "freebsd15-ufs", "hardenedbsd15-zfs": "freebsd15-ufs",
                "netbsd11": "netbsd11", "alpinebsd": "netbsd11", "openbsd8": "openbsd8-newduid.qcow2",
-               "dragonfly6": "dragonfly6-newfsid.qcow2", "omnios58": "omnios60-reguid.qcow2",
-               "omnios58-mirror": "omnios60-reguid.qcow2", "oi2610": "omnios60-reguid.qcow2",
+               "dragonfly6": "dragonfly6-newfsid.qcow2", "omnios60": "omnios60-reguid.qcow2",
+               "omnios60-mirror": "omnios60-reguid.qcow2", "oi2610": "omnios60-reguid.qcow2",
                "oi2610-bios": "omnios60-reguid.qcow2", "haiku6": "haiku6"}
 BSD_PLAT["openbsd8-crypt"] = "openbsd"      # (a guest only: GUEST_ONLY)
 BSD_RESCUER["openbsd8-crypt"] = "openbsd8-newduid.qcow2"
-# OmniOS r151060 (2026-11-27, plan (b)): omnios60 and omnios60-mirror are GuestTest2's and
-# SticTest2's, and omnios60's copy is every illumos source's rescuer; omnios58 and
-# omnios58-mirror stay HoltTest2's sources (HOLT_ONLY: no guest/spec.json entry, no SticTest
-# check) until omnios60's corpus dumps land.
-OMNIOS60 = ("omnios60", "omnios60-mirror")
-HOLT_ONLY = ("omnios58", "omnios58-mirror")
-BSD_PLAT.update({g: "illumos" for g in OMNIOS60})
-BSD_RESCUER.update({g: "omnios60-reguid.qcow2" for g in OMNIOS60})
-GUEST_ONLY += OMNIOS60
-GUESTS += list(HOLT_ONLY)
+# OmniOS r151060 (2026-11-27, plan (b)): omnios60 and omnios60-mirror took omnios58's and
+# omnios58-mirror's places in every family (HoltTest2's too since their corpus dumps,
+# 1cf4eb38), and omnios60's copy is every illumos source's rescuer.  The r151058 two are
+# guest/spec.json "excluded" only (RETIRED: in no family, not in the world's vms/).
+RETIRED = ("omnios58", "omnios58-mirror")
 LINUX_PMS += ("snap",)                      # uc24's Linux.snapcore
 SECTION["snap"] = "snapcore"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
@@ -271,7 +266,7 @@ class World:
                             "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": True}}   # sculpt-update
         entries = {}
         for g in GUESTS:
-            if g == "freebsd15-builder" or g in HOLT_ONLY:
+            if g == "freebsd15-builder":
                 continue
             pm = PM_OF[g]
             e = {"kind": "ssh", "plat": BSD_PLAT.get(g, "linux"), "checks": {"pm": pm, "fw": "uefi" if g in UEFI else "bios",
@@ -293,7 +288,7 @@ class World:
                 e["kind"], e["update"], e["harness"] = "probe", False, ["testvm/compare/boot-state.sh"]
             entries[g] = e
         return {"v": 1, "family": "guest", "kinds": kinds, "entries": entries,
-                "excluded": {"freebsd15-builder": "a build helper", **{g: "HoltTest2 only" for g in HOLT_ONLY}},
+                "excluded": {"freebsd15-builder": "a build helper", **{g: "OmniOS r151058, retired for omnios60" for g in RETIRED}},
                 "plumbing": ["testvm/vm-run", "testvm/vm-lib.sh", "shared:cmp-run.sh", "shared:testvm/compare/iolog.sh"]}
 
     @staticmethod

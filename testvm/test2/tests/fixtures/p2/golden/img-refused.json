@@ -268,8 +268,8 @@
   {
    "binaries": {
     "bko-holt": {
-     "canary": "holt:omnios58",
-     "command": "t2 HoltTest2 omnios58",
+     "canary": "holt:omnios60",
+     "command": "t2 HoltTest2 omnios60",
      "digest": "9f334a07f8e86c70f862ee0cde57e97bfcfa0e15a7905bf1ee561628fedd1fe4",
      "state": "none",
      "why": "no PASS at its digest"
@@ -307,7 +307,7 @@
    "last_pass": null,
    "part": null,
    "reasons": [
-    "illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios58",
+    "illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60",
     "illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60",
     "illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60"
    ],

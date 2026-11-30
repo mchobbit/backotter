@@ -244,15 +244,33 @@ class Locks(unittest.TestCase):
         a.release()
         R.MacLock(self.t, "r3").release()
 
+    def kill_lanes(self, p, run="r1"):
+        """A failed test's lanes and their shell, gone: a stub that outlives its test holds the
+        test runner's pipes open, and t2 self-test waits on them for ever (2026-11-27)."""
+        try:
+            pid = int(rd(os.path.join(self.t, "images", f".round-{run}.pid")).strip())
+            os.kill(pid, 9)
+        except (OSError, ValueError):
+            pass
+        if p.poll() is None:
+            p.kill()
+
     def test_the_lanes_get_a_hup_when_the_round_lets_go(self):
         s = os.path.join(self.t, "stick")
+        ready = os.path.join(self.t, "ready")
         wr(os.path.join(s, "img-lanes.sh"), f"#!/usr/bin/env bash\ntrap 'echo hup >{self.t}/hup; exit 129' HUP\n"
-                                            "while :; do sleep 0.2; done\n", 0o755)
+                                            f": >{ready}\nwhile :; do sleep 0.2; done\n", 0o755)
         script = R.lanes_script([("S", s), ("BKO_IMG_DIR", os.path.join(self.t, "images"))], "r1", {"lanes": [["netbsd"]], "env": []})
         p = subprocess.Popen([BASH, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.done, p)
+        self.addCleanup(self.kill_lanes, p)
         self.assertIn("img-round: start ", p.stdout.readline())
-        time.sleep(0.5)
+        # (the stop only once the stub has its trap: a new script's first exec takes ~0.6 s on
+        # the Mac, and a HUP before the trap, or between the fork and the exec, is not the trap's)
+        end = time.time() + 30
+        while not os.path.exists(ready) and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(ready), "the stub lanes never started")
         p.stdin.write("stop\n")
         p.stdin.flush()
         self.assertEqual(p.wait(20), 129)

@@ -56,6 +56,7 @@ all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
 -	stick/img-swap.tsv	none	the swap list, read by the provenance; not by any build
 -	stick/slim-base-layer.sh	none	makes slim, which enters by its own files (base.slim)
 -	stick/add-ssh-key.sh	none	run by the user on a written stick, not by a build
+-	stick/key-login-test.py	none	FreeBSD's key-login case (freebsd-bs1.md F1), run by hand on a built image; no build or boot test runs it
 -	stick/build-round.sh	none	builds bko-bin, which the bins digest covers
 -	stick/build-rustic-native.sh	none	sourced by build-rustic.sh: bko-bin
 -	stick/prep-rustic-src.sh	none	prepares rustic's source: bko-bin

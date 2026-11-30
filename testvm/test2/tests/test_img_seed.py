@@ -8,6 +8,7 @@ No real host, no network, no sudo.  Run from the worktree: python3 -m unittest d
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,8 +49,11 @@ exec env BKO_SEED_ROOT="$root" BKO_SEED_WORK="$root/work" BKO_SEED_SUDO= BKO_SEE
     BKO_SEED_CURL=$curl BKO_SEED_MARGIN_KIB=1024 BKO_IMG_HOST_TOOLS="$tools" BKO_DIGEST_CACHE="$root/cache.json" \
     FAKE_LOCKED=$locked PATH="$SEED_BIN:$PATH" bash -c "$*"
 """
+# (always in front of a real flock, which it then runs: with only the real one on PATH, as on the
+# Linux hosts, a held lock could not be shown, and test_builder_refused_while_locked failed there)
 FAKE_FLOCK = """#!/bin/sh
-[ -z "$FAKE_LOCKED" ]
+[ -z "$FAKE_LOCKED" ] || exit 1
+%s
 """
 
 
@@ -72,8 +76,8 @@ class Farm(unittest.TestCase):
         self.farm = os.path.join(self.d, "farm")
         self.bin = os.path.join(self.d, "bin")
         wr(os.path.join(self.bin, "ssh"), FAKE_SSH, 0o755)
-        if not shutil.which("flock"):
-            wr(os.path.join(self.bin, "flock"), FAKE_FLOCK, 0o755)
+        real = shutil.which("flock")
+        wr(os.path.join(self.bin, "flock"), FAKE_FLOCK % (f'exec {shlex.quote(real)} "$@"' if real else "exit 0"), 0o755)
         self.env = dict(os.environ, SEED_FARM=self.farm, SEED_BIN=self.bin, SEED_TOOLS=json.dumps(TOOLS),
                         BKO_SEED_SSH=os.path.join(self.bin, "ssh"), PYTHONDONTWRITEBYTECODE="1")
         for h in ("chopin", "cinqcent", "copland", "cage", "czerny"):

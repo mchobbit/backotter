@@ -1,0 +1,253 @@
+use super::scrub::contains_word;
+use super::seal::Sealer;
+use super::tables::{GENERIC_LABELS, release_label};
+use super::{Edge, Kind, Redactor, Sub};
+
+impl Sealer {
+    pub(super) fn label(&mut self, l: &str, hosts: &[String]) {
+        let low = l.to_ascii_lowercase();
+        let stem = low.trim_end_matches(|c: char| c.is_ascii_digit() || c == '*');
+        // md's array name, "host:0": named through its host.
+        let host_part = l
+            .rsplit_once(':')
+            .filter(|(_, n)| n.bytes().all(|c| c.is_ascii_digit()))
+            .map(|(h, _)| h);
+        if let Some(h) = host_part {
+            if hosts.iter().any(|x| x == h) && self.word_sub(h) {
+                return;
+            }
+            if self.generic_host(h) {
+                self.kept(Kind::Label, l, "an md array named after a default hostname");
+                return;
+            }
+        }
+        // md's array name, "host:name" with a name that isn't a number
+        // (Anaconda's localhost.localdomain:pv00): load gives md the two
+        // parts apart (--homehost, --name), so the pseudonym keeps them
+        // apart.  The name after the host is a label like any other.
+        let parts = l
+            .split_once(':')
+            .filter(|_| self.c.md_labels.contains(l))
+            .filter(|(h, n)| {
+                let host_like = h.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && h.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'));
+                let name_like = !n.is_empty()
+                    && n.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'));
+                host_like
+                    && name_like
+                    && !n.bytes().all(|c| c.is_ascii_digit())
+                    && !hosts.iter().any(|x| contains_word(n, x))
+            });
+        if let Some((h, n)) = parts {
+            if !self.generic_host(h) {
+                self.name(Kind::Hostname, h, "host");
+            }
+            self.label(n, hosts);
+            let pseudo = |r: &Redactor, k: Kind, o: &str| {
+                r.entries
+                    .iter()
+                    .find(|e| e.kind == k && e.original == o)
+                    .map_or(o.to_string(), |e| e.pseudonym.clone())
+            };
+            let to = format!(
+                "{}:{}",
+                pseudo(&self.r, Kind::Hostname, h),
+                pseudo(&self.r, Kind::Label, n)
+            );
+            self.whole(Kind::Label, l, &to);
+            return;
+        }
+        if hosts
+            .iter()
+            .any(|h| contains_word(l, h) && self.word_sub(h))
+        {
+            return;
+        }
+        if GENERIC_LABELS.contains(&stem)
+            || GENERIC_LABELS.contains(&low.as_str())
+            || self.c.os_words.contains(stem)
+            || release_label(&low)
+        {
+            self.kept(Kind::Label, l, "a default name");
+            return;
+        }
+        if self.c.pool_labels.contains(l) {
+            self.kept(Kind::Label, l, "a ZFS pool's name, part of the layout");
+            return;
+        }
+        self.name(Kind::Label, l, "label");
+    }
+
+    /// A name: hostname, label, user or serial.  As a word where it's long
+    /// enough to be safe and isn't a word the dump uses for itself; else
+    /// only as a whole value and in the places such names go (LABEL=,
+    /// by-label/, /home/).
+    pub(super) fn name(&mut self, kind: Kind, orig: &str, tag: &'static str) {
+        if self
+            .r
+            .entries
+            .iter()
+            .any(|e| e.kind == kind && e.original == orig)
+        {
+            return;
+        }
+        if kind == Kind::Serial && orig.trim().len() < 4 {
+            self.kept(kind, orig, "too short to identify anything");
+            return;
+        }
+        let upper = !orig.bytes().any(|c| c.is_ascii_lowercase())
+            && orig.bytes().any(|c| c.is_ascii_uppercase());
+        let dash = orig.contains('-');
+        let p = self.next(tag, |n| {
+            let base = if dash {
+                format!("{tag}-{n}")
+            } else {
+                format!("{tag}{n}")
+            };
+            vec![if upper {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            }]
+        });
+        let pseudo = p[0].clone();
+        self.entry(kind, orig, &pseudo);
+        let min = if kind == Kind::Hostname { 3 } else { 4 };
+        let wordy = orig.len() >= min
+            && !self.c.vocab.contains(orig)
+            && !self.c.os_words.contains(&orig.to_ascii_lowercase());
+        if wordy {
+            self.sub(orig, &pseudo, Edge::Word);
+        } else {
+            self.whole(kind, orig, &pseudo);
+        }
+        if kind == Kind::Serial && wordy {
+            let trimmed = orig.trim();
+            self.sub(trimmed, &pseudo, Edge::Word);
+            self.sub(trimmed, &pseudo, Edge::Left);
+            if orig.contains(' ') {
+                self.sub(
+                    orig.trim().replace(' ', "_"),
+                    pseudo.replace(' ', "_"),
+                    Edge::Word,
+                );
+            }
+        }
+        if dash && wordy {
+            // device-mapper doubles a name's dashes: vg-name--x becomes vg--name--x.
+            self.sub(
+                orig.replace('-', "--"),
+                pseudo.replace('-', "--"),
+                Edge::Word,
+            );
+        }
+        match kind {
+            Kind::Label => {
+                let esc = |s: &str| {
+                    s.replace('\\', "\\x5c")
+                        .replace(' ', "\\x20")
+                        .replace('/', "\\x2f")
+                };
+                for pre in [
+                    "LABEL=",
+                    "PARTLABEL=",
+                    "by-label/",
+                    "by-partlabel/",
+                    "label=",
+                    "partlabel=",
+                ] {
+                    let (f, t) = if pre.starts_with("by-") {
+                        (esc(orig), esc(&pseudo))
+                    } else {
+                        (orig.to_string(), pseudo.clone())
+                    };
+                    self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
+                    self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                }
+            }
+            Kind::User => {
+                // Edge::Right: a home directory inside another path too (a
+                // ZFS dataset rpool/home/USER or zroot/home/USER, FreeBSD's
+                // /usr/home/USER), where a name too short to be wordy has
+                // no other sub (RustAudit1 H5-02).
+                self.sub(
+                    format!("/home/{orig}"),
+                    format!("/home/{pseudo}"),
+                    Edge::Right,
+                );
+                self.sub(
+                    format!("USERDATA/{orig}_"),
+                    format!("USERDATA/{pseudo}_"),
+                    Edge::Any,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn path(&mut self, kind: Kind, orig: &str) {
+        if self
+            .r
+            .entries
+            .iter()
+            .any(|e| e.kind == kind && e.original == orig)
+        {
+            return;
+        }
+        if kind == Kind::KeyFile && orig.starts_with("/run/keystore/") {
+            self.kept(
+                kind,
+                orig,
+                "Ubuntu's ZFS keystore, the same on every install",
+            );
+            return;
+        }
+        let pseudo = if kind == Kind::KeyFile {
+            // The directory stays (it says where a key lives: in the
+            // restored tree, or on a stick); the file's name goes, wherever
+            // load puts the file.
+            let (dir, base) = orig.rsplit_once('/').unwrap_or(("", orig));
+            let ext = base
+                .rsplit_once('.')
+                .map(|(_, e)| format!(".{e}"))
+                .filter(|e| e.len() <= 5)
+                .unwrap_or_default();
+            let p = self.next("keyfile", |n| vec![format!("keyfile{n}{ext}")]);
+            if base.len() >= 3 {
+                self.sub(format!("/{base}"), format!("/{}", p[0]), Edge::Right);
+            }
+            format!("{dir}/{}", p[0])
+        } else {
+            self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone()
+        };
+        self.entry(kind, orig, &pseudo);
+        self.sub(orig, &pseudo, Edge::Any);
+    }
+
+    /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
+    pub(super) fn strip(&mut self, orig: &str) {
+        if self
+            .r
+            .entries
+            .iter()
+            .any(|e| e.kind == Kind::Id && e.original == orig)
+        {
+            return;
+        }
+        let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
+        self.entry(Kind::Id, orig, &p);
+        self.r.stripped.push(p.clone());
+        // In values and text wherever it is, but never in an object key:
+        // bko-holt's keys are its own words, not the user's.
+        if !self.r.subs.iter().any(|s| s.from == orig) {
+            self.r.subs.push(Sub {
+                from: orig.to_string(),
+                to: p,
+                edge: Edge::Any,
+                in_keys: false,
+            });
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Splitting `holt/src/redact.rs`
 
-Status: approved 2026-11-30; in progress.
+Status: done 2026-11-30 (bc093c8e..30d1445e).
 
 ## Why
 

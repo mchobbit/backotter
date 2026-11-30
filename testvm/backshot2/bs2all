@@ -27,6 +27,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bs2=$here/bs2
 export BS2_WT=${BS2_WT:-bs2all-wt}
+export PYTHONUNBUFFERED=1   # bs2's lines through tee as they come, not in one block at its end
 POLL=${POLL:-300}
 last=$HOME/backotter-work/bs2all-last
 die() { echo "bs2all: $*" >&2; exit 2; }

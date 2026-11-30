@@ -159,7 +159,7 @@ class Table(unittest.TestCase):
         self.assertIsNone(H.host_class("copland"))
         with self.assertRaisesRegex(H.HostsError, "copland is not enabled"):
             H.row("copland")
-        self.assertEqual(H.limits("cage"), dict(H.limits("czerny"), stic_slots=3, holt_jobs=4, base_gib=6,
+        self.assertEqual(H.limits("cage"), dict(H.limits("czerny"), stic_slots=3, holt_jobs=4, base_gib=5,
                                                 bs2_slots=5, holt_ram_slots=2, holt_ssd_slots=4))
         self.assertEqual(H.host_class("cage"), "small")
 

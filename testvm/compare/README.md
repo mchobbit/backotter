@@ -431,3 +431,82 @@ prints per job type (the tag's first `--depth` parts, default 1, the family)
 the jobs, the reservations, mpeak, upeak and rdpeak at p50, p95 and max,
 and how many jobs had an upeak over D + M, went over `memory.high`, hit
 `memory.max` or were OOM-killed.
+
+### Reservations, measured 2026-11-30
+
+Units GiB.  D is a job's RAM disk, M its memory; each job's scope has
+`MemoryHigh` = D + M and `MemoryMax` 20 % (at least 1 GiB) above that
+("Memory limits" above).  The measurements are the farm speedups' item 1
+(~/backotter-work/speedups-20261130/item1-measurements.md on the Mac: Test2's
+ledgers since 2026-11-14, bs2's peaks.tsv, the wear logs, telemetry and a
+10-s sampler on all five hosts).  Peaks are p50 / p95 / max (n).  "Anon" is
+anonymous memory, the part of a job's memory that reclaim can't just drop.
+
+| job type | D | M | RAM disk peak | anon peak | what was done |
+|---|---|---|---|---|---|
+| HoltTest (ht1-queue.sh) | per cell, ram-size.sh | per cell, at least 3.5 | 4.08 / 16.50 / 26.72 (1462) | 2.71 / 3.07 / 5.28 (1462) | nothing: ram-size.sh already sizes both as 1.1 x max(last 3) + 0.25 |
+| SticTest (check.sh) | 2-23 | 4 (23 checks), 5 (59), 6 (9), 7 (1) | 1.23 / 9.28 / 9.45 (9, sampled) | 3.74 / 3.92 / 3.92 (9, sampled) | nothing: too few anon figures, and a check.sh is its cell's harness |
+| GuestTest | 1.1 x max(last 3) + 0.25 | 3 | 1.03 / 8.05 / 10.25 (1415) | 1.16 (1) | nothing: D already follows the rule |
+| BackShot2 tier 1 | per source | 3-4 | 1.32 / 5.67 / 16.75 (4112) | 1.83 / 2.74 / 3.89 (4112) | nothing: room.py takes HoltTest's figures |
+| BackShot2 corpus | 2-7 | 3 | 1.24 / 5.22 / 5.26 (56) | 1.83 / 3.05 / 3.05 (56) | nothing: 7 of 56 are over M by 0.05 at most, inside MemoryHigh |
+| BackShot2 tier 0 | none | none | sparse files | mpeak at most 0.24 GB | sweeps now run 4 at once (bs2's sweeps_at_once()) |
+| image round (img-one.sh) | 1.4-4.8 | 10 | 0.07-4.10 by platform | 1.95 (1, linux) | nothing: one anon figure |
+| GateTest loop layers | 2.0-13.7 | 4 | 2.23 / 11.72 / 12.23 (10) | 0.53 / 1.71 / 1.79 (10) | nothing: ten runs, and few gate jobs a run |
+
+Backtest of the margin on 1835 HoltTest and 6017 BackShot2 runs.  The
+reservation is taken from the previous 3 runs' peaks, and the table counts
+how often the next run went over it:
+
+| rule | RAM disk | anon |
+|---|---|---|
+| 1.0 x max | 26.9 % | 23.8 % |
+| 1.1 x max + 0.25 | 0.8 % (bs2 1.6 %) | 0.5 % (bs2 0.2 %) |
+
+The 1.1 x max + 0.25 rule leaves a median 0.5-0.7 GiB of slack a job.
+HoltTest's M floor is 3.5.  Taking it down to 3.2 would cut the mean M of
+the cells with peaks by 0.14 GiB, from 3.57 to 3.43 on chopin (102 cells;
+ram-size.sh run with each host's peaks.tsv, 0.13-0.19 on the others).  That
+is not enough to be worth re-keying every holt cell.
+
+`base_gib`, the GiB cmp-run.sh keeps for the system.  Two figures per host:
+- idle use: MemTotal - MemAvailable with no jobs, p50 of 14 days of
+  telemetry;
+- hard floor: idle anon + the kernel's largest + vmalloc + memory no
+  counter accounts for (drivers) + the min watermark + a page-cache floor.
+
+| host | idle use | hard floor | `base_gib` |
+|---|---|---|---|
+| chopin | 7.90 | 6.5 | 6 |
+| cinqcent | 7.76 | 6.7 | 6 |
+| cage | 4.39 | 4.6 | 6, now 5 |
+| czerny | 5.44 | 4.3 | 4 |
+| choubox | 0.80 | 0.95 | 3, now 2 |
+
+On chopin, cinqcent and czerny, `base_gib` sits under the idle use.  It
+doesn't matter there: budget()'s live rule (MemAvailable less 2 GiB, the ARC's
+room, swap in use, and what reservations haven't touched yet) is the one that
+binds, so their figures stay as they are.  In a reading at 07:25Z on 2026-11-30,
+the live rule bound on all five hosts, busy or idle.  So the lower `base_gib` on Cage and Choubox
+raises their ceilings (`cmp-run.sh --ceiling`'s MEM: cage 19.6 -> 20.6,
+choubox 6.0 -> 7.0) more than it raises the number of jobs running at once.
+On Choubox, at base 3, a `--reserve 0.5 6.5` was refused ("can never fit
+here").  At base 2 the same job ran, holding 5.5 GiB under a MemoryHigh of
+7 GiB, with no memory events, no host disk swap and `oom_kill` 0.
+
+Stale ledger rows.  A `--reserve`'s row is the PID of the cmp-run.sh that
+exec'd its job, so nothing removes the row when the job ends.  `prune`
+drops it on the next `--reserve` or queue worker's turn on that host.
+Until then every reader skips it:
+- budget() and `--free` (live_rows);
+- ht1-queue.sh's host_runs;
+- after_line, through the pruned file.
+
+The rows of the dead 2026-11-28 BackShot2All corpus run lasted because their
+hosts ran nothing.  On chopin, the row of fail-004 (PID 2765062) outlived
+its job's end at 2026-11-29T03:00:42Z: jobs.log has no job ending between
+then and 2026-11-30T05:23Z.  Telemetry still showed the row at 05:15:51Z and
+no longer at 05:30:56Z, after the first job of the morning.  A dead row
+could only count again if its PID were reused before that next run.  Chopin
+went from PID 2765062 to 3752371 between 2026-11-29T03:00Z and
+2026-11-30T07:10Z, about 1 M in 28 h, and pid_max is 4,194,304, so
+that would take days of steady work with no cmp-run.sh call at all.

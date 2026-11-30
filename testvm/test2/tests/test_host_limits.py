@@ -114,7 +114,8 @@ class Limits(AltTable):
         BASE_GIB of 4; the big hosts keep the defaults. bs2 runs 5 cases at once on a big host,
         2 on a small one. The rows that set a limit of their own: chopin's and cinqcent's
         holt_disk_mode (the user's choice, 2026-11-14, for vanilla3's 30 GiB disk) and
-        choubox's smaller own four (2026-11-17: the smallest host, 1 of each and BASE_GIB 3) and
+        choubox's smaller own four (2026-11-17: the smallest host, 1 of each and BASE_GIB 3, 2 since
+        2026-11-30: its idle use measured 0.80 GiB) and
         its max_wall_x 2 (2026-11-18: the long and the slow cells left to the other hosts).
         RAM first, the SSD for overflow (the user's choice, 2026-11-23): both classes set
         scratch_mode overflow, the floor at its default (80 GiB; no size cutoff: RAM first), and
@@ -125,7 +126,8 @@ class Limits(AltTable):
         slots (holt_jobs 4), a small one 1 and 2 (holt_jobs 2; the SSD slots equal holt_jobs since later that evening); choubox's holt_jobs 1 is one
         job, a RAM job or an SSD job (its class's slot of each); bigfoot's mode ram counts none.
         Cage (2026-11-29: 64 GB, copland's SO-DIMM too, a 30G RAM disk) keeps its class, small,
-        and sets the big hosts' RAM-driven limits in its row: stic_slots 3, holt_jobs 4, base_gib 6,
+        and sets the big hosts' RAM-driven limits in its row: stic_slots 3, holt_jobs 4, base_gib 6 (5
+        since 2026-11-30: its idle use measured 4.39 GiB),
         bs2_slots 5, 2 RAM and 4 SSD slots.  The live table, testvm/hosts.json, not FARM_HOSTS
         (copland out from 2026-11-29: its row kept, enabled and default false)."""
         t = H.load(os.path.join(TESTVM, "hosts.json"))
@@ -133,9 +135,9 @@ class Limits(AltTable):
                      holt_ram_slots=1, holt_ssd_slots=2)
         big = dict(DEFAULTS, bs2_slots=5, holt_disk_mode=True, holt_jobs=4, scratch_mode="overflow",
                    holt_ram_slots=2, holt_ssd_slots=4)
-        choubox = dict(small, stic_slots=1, holt_jobs=1, base_gib=3, bs2_slots=1, max_wall_x=2)
+        choubox = dict(small, stic_slots=1, holt_jobs=1, base_gib=2, bs2_slots=1, max_wall_x=2)
         bigfoot = dict(small, holt_jobs=1, scratch_mode="ram")
-        cage = dict(small, stic_slots=3, holt_jobs=4, base_gib=6, bs2_slots=5, holt_ram_slots=2, holt_ssd_slots=4)
+        cage = dict(small, stic_slots=3, holt_jobs=4, base_gib=5, bs2_slots=5, holt_ram_slots=2, holt_ssd_slots=4)
         own = {"chopin": {"holt_disk_mode", "heat", "hot_max", "xz_threads"}, "cinqcent": {"holt_disk_mode"},
                "choubox": {"stic_slots", "holt_jobs", "base_gib", "bs2_slots", "max_wall_x"},
                "bigfoot": {"holt_jobs", "scratch_mode"},

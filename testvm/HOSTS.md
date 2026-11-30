@@ -18,9 +18,10 @@ aerynos checks PASS, and its other 12 stic checks never started (the rounding
 stall fixed in 3b00344). Its two HostTest2 loop cells can never fit its
 3.0 GiB disk ceiling. The user waived the rest. It is small
 class with limits of its own in its row: 1 SticTest slot, 1 HoltTest job,
-1 BackShot2 slot and `base_gib` 3, with a 4G RAM disk and the ZFS ARC capped at
-512 MiB (`/etc/modprobe.d/zfs-bko.conf`), so its `cmp-run.sh --ceiling` is
-3.0 6.0. That fits the `--reserve 3 6` SticTest guests and the HoltTest sources
+1 BackShot2 slot and `base_gib` 2 (3 until 2026-11-30: its idle use measured
+0.80 GiB, testvm/compare/README.md "Reservations, measured 2026-11-30"), with a 4G
+RAM disk and the ZFS ARC capped at 512 MiB (`/etc/modprobe.d/zfs-bko.conf`), so
+its `cmp-run.sh --ceiling` is 3.0 7.0 (3.0 6.0 with `base_gib` 3). That fits the `--reserve 3 6` SticTest guests and the HoltTest sources
 of D 3 or less; nothing else is placed there. Since 2026-11-18 its row also sets
 `max_wall_x` 2: t2 leaves to the other hosts the HoltTest2 and GuestTest2 cells longer than
 twice their family's median cell elsewhere, and those it ran over twice as long as elsewhere
@@ -340,7 +341,9 @@ stictest1/README.md), and a HoltTest line's M from its peaks is 1.10 x its anon
 filled beside one another (on an M900, two SticTest checks and a HoltTest job
 on the SSD: 2 x (3 + 5) + 3.6 = 19.6 of 22.1, where before 2 x 6 + 4 was over
 its 12.1), not more of them. Watch the swap rule's holds the first rounds after
-a sync: if they grow on a host, raise its `base_gib`.
+a sync: if they grow on a host, raise its `base_gib`. On 2026-11-30 Cage's went
+from 6 to 5 and Choubox's from 3 to 2, from their measured idle use
+(testvm/compare/README.md, "Reservations, measured 2026-11-30").
 
 Test2's write stop rule leaves an SSD job's bytes out (its wear line says
 `scratch=ssd`; a RAM-disk job's says `scratch=ram` and is held to the budget as

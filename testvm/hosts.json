@@ -86,7 +86,7 @@
    "roles": ["build", "cache"],
    "stic_slots": 3,
    "holt_jobs": 4,
-   "base_gib": 6,
+   "base_gib": 5,
    "bs2_slots": 5,
    "holt_ram_slots": 2,
    "holt_ssd_slots": 4,
@@ -118,7 +118,7 @@
    "stic_slots": 1,
    "holt_jobs": 1,
    "bs2_slots": 1,
-   "base_gib": 3,
+   "base_gib": 2,
    "max_wall_x": 2,
    "default": true,
    "enabled": true

@@ -420,7 +420,7 @@ class Leftovers(unittest.TestCase):
         h, c = got[0]
         self.assertEqual(h, "chopin")
         self.assertRegex(c, r"BS2_HOLT=/x/bko-holt BS2_WORD=BackShot2All PYTHONUNBUFFERED=1 setsid -f \S+/bs2-host "
-                            r"leftovers leftovers --run bs2all-x-lo --port 2949 > /bkoscratch/backshot2/logs/bs2all-x-lo.log")
+                            r"leftovers leftovers --run bs2all-x-lo > /bkoscratch/backshot2/logs/bs2all-x-lo.log")
 
     def test_all_leftovers_on_the_manifests_host_as_run_lo(self):
         got = {}
@@ -468,7 +468,7 @@ class Corpus(unittest.TestCase):
             B.all_corpus("bs2all-20261124-150000")
         self.assertEqual(got, {"plan": False, "tier": 1, "stamp": "bs2all-20261124-150000-corpus",
                                "hosts": ["chopin", "cage"], "only": {c[0] for c in cs}})
-        # (and corpus() sends each case to a host of those that holds its source, at port 2949)
+        # (and corpus() sends each case to a host of those that holds its source, on a port its tier1 claims: none passed)
         sent = []
         with mock.patch.object(B, "RUN_HOSTS", {"chopin": "m@chopin.local", "cage": "m@cage.local"}), \
                 mock.patch.object(B, "sync", lambda hs: None), \
@@ -476,7 +476,7 @@ class Corpus(unittest.TestCase):
             B.corpus(False, 1, stamp="bs2all-x-corpus", have=have, only={cs[0][0]})
         self.assertEqual(len(sent), 1)
         self.assertIn(sent[0][0], [h for h in have if cs[0][2] in have[h]])
-        self.assertRegex(sent[0][1], r"tier1 \S+/cases/" + re.escape(cs[0][0]) + r" --tier 1 --run bs2all-x-corpus --port 2949")
+        self.assertRegex(sent[0][1], r"tier1 \S+/cases/" + re.escape(cs[0][0]) + r" --tier 1 --run bs2all-x-corpus$")
 
 
 class Manifest(unittest.TestCase):

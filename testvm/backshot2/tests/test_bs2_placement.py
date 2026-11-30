@@ -301,7 +301,7 @@ class HostReservation(unittest.TestCase):
             calls.append((cmd, kw.get("env") or {}))
             kws.append(kw)
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        args = type("A", (), {"run": "r", "ports": "2943-2948", "slots": 1, "disk": "2", "mem": "3"})()
+        args = type("A", (), {"run": "r", "slots": 1, "disk": "2", "mem": "3"})()
         with mock.patch.object(H, "ROOT", self.d), mock.patch.object(H, "ceiling", lambda: (29.0, 23.2)), \
                 mock.patch.object(H, "disk_ok", lambda: True), mock.patch.object(H, "ssd_reserve", lambda: "--reserve-ssd"), \
                 mock.patch.object(H.subprocess, "run", run), mock.patch.object(H.time, "sleep", lambda s: None), \
@@ -310,6 +310,7 @@ class HostReservation(unittest.TestCase):
         (c1, e1), (c2, e2) = calls
         self.assertEqual(c1[1:4], ["--reserve-ssd", "30", "4"])
         self.assertEqual(c1[-2:], ["--scratch", "ssd"])
+        self.assertNotIn("--port", c1 + c2)   # (each case's tier1 claims a free port itself: bs2lib/ports.py)
         self.assertEqual((e1.get("WEAR_SCRATCH"), e1.get("BS2_SSD_HELD")), ("ssd", "1"))
         self.assertEqual(len(kws[0]["pass_fds"]), 1)   # (the lane's fd: held by the case, should the queue die)
         self.assertEqual(kws[1]["pass_fds"], ())
@@ -393,7 +394,7 @@ class HostReservation(unittest.TestCase):
             with lock:
                 live.remove(path)
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        args = type("A", (), {"run": "r", "ports": "2943-2948", "slots": 2, "disk": "2", "mem": "3"})()
+        args = type("A", (), {"run": "r", "slots": 2, "disk": "2", "mem": "3"})()
         with mock.patch.object(H, "ROOT", self.d), mock.patch.object(H, "ceiling", lambda: (29.0, 23.2)), \
                 mock.patch.object(H, "disk_ok", lambda: True), mock.patch.object(H, "ssd_reserve", lambda: "--reserve-ssd"), \
                 mock.patch.object(H.subprocess, "run", run), mock.patch.object(H.time, "sleep", lambda s: None), \

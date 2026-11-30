@@ -166,8 +166,9 @@ class ToolsWhere(unittest.TestCase):
 
     def test_prep_cmd_copies_the_led_and_drops_the_rest(self):
         c = B.prep_cmd("chopin", ["alpine324", "alpine324-uefi"], "r1", {"alpine324"})
-        self.assertIn("source alpine324 --port 2949 --tools", c)
-        self.assertIn("source alpine324-uefi --port 2949 --drop-tools", c)
+        self.assertIn("source alpine324 --tools", c)
+        self.assertIn("source alpine324-uefi --drop-tools", c)
+        self.assertNotIn("--port", c)   # (each claims a free port on the host: bs2lib/ports.py)
         self.assertNotIn("--tools --", c)
 
     def test_start_hosts_passes_the_led_ones(self):

@@ -49,7 +49,7 @@ Before the cases are drawn, bs2 checks each host (the rescuers and their
 keys, ht1.sh's debs, rustic-bko, and `/bkoscratch/backshot2/bin/` alike on
 every host; it stops, naming what is missing).  Then each host goes on by
 itself (`start_hosts()`): it prepares the sources it holds (`bs2-host
-source`, as root under `cmp-run.sh --reserve 2 3`, port 2949; nothing to do
+source`, as root under `cmp-run.sh --reserve 2 3`, on a free port; nothing to do
 when ready); a lead draws its sources' cases; and the host starts its queue
 as soon as the cases it will run are drawn and copied to it, not once every
 lead has drawn every source's.  Its share is the split of the planned cases
@@ -65,8 +65,22 @@ differs from the lead's, or that anything else fails for (its preparing, a
 lead's preparing or drawing, the copy), isn't started; the others run, and
 bs2 exits 1 naming it and why.
 
-Ports 2943-2949 on each host: the queue's slots 2943-2948 (at most 6), a
-source's preparing and a tier 1 by hand 2949.
+Ports 2943-2949 on each host, BackShot2's (keep them free of anything
+else).  Every run that boots a VM (`bs2-host tier1`: a queue's case, a
+corpus, replay, soak, shrink or leftovers step, or one by hand; `bs2-host
+source` when it prepares) claims a free one for as long as it runs
+(`bs2lib/ports.py`): an exclusive flock on its file in
+`/mnt/bko-ram/.bs2-ports`, which the kernel drops when the run exits,
+however it ends, so no claim outlives its run; a port that a QEMU
+forwards to a guest's 22, or that something listens on, is passed by
+too.  `--port P` is taken when it is free, else the first free port (it
+says so on stderr); with none given, the first free.  When all seven are
+busy the run waits for one (`BS2_PORT_WAIT_S`, 1800 s), then gives up.
+Runs at once on one host, the queue's (at most 6 workers, so one port
+stays for a run by hand) and any by hand, so never meet on a port.  Only
+`--force-port` (with `--port P`) takes P busy or not: then ht1.sh refuses
+a genuine clash ("port P in use (QEMU pid ..., not this run's)",
+HARNESS), as every by-hand run on a fixed port did until 2026-11-30.
 
 Each host needs, once:
 
@@ -195,7 +209,7 @@ lines (how often each falls back), and phases.tsv's seconds.
 ## The leftovers set
 
     testvm/backshot2/bs2 leftovers [SET] [plan]
-    bs2-host leftovers [SET] --run RUN [--port P] [--from N] [--keep] [--plan]   # on a host, as m
+    bs2-host leftovers [SET] --run RUN [--port P [--force-port]] [--from N] [--keep] [--plan]   # on a host, as m
 
 Restores in a fixed order onto ONE disk (spec: "Leftovers"): the user's
 trio first (alpine324-uefi, alpine324-lvm, alpine324-uefi), then LUKS,
@@ -407,8 +421,8 @@ tier 0, 20 tier 1 and 5 tier 2 (UEFI) a source, Alpine's four as
 BackShot2Alpine (200 tier 1, 30 tier 2 shared); `RUN/bs2all.json` on each
 host records what it planned and SKIPPED.  Unbuilt sources and tier 3 are
 SKIPPED by piece; a built source no host of the run holds is SKIPPED "not
-on any host in this run".  The corpus and the leftovers set aren't chained
-(both take port 2949): once the queues are done, run `bs2 BackShot2All
+on any host in this run".  The corpus and the leftovers set aren't chained:
+once the queues are done, run `bs2 BackShot2All
 corpus RUN` (RUN-corpus), then `bs2 BackShot2All leftovers RUN` (RUN-lo).
 `bs2 BackShot2All report RUN [--json]` gathers every host's rows and says
 FAIL (any FAIL, the corpus's and leftovers' too), INCOMPLETE (rows short of

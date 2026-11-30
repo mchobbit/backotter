@@ -74,7 +74,7 @@ finish it soonest for its slots (hosts.json's bs2_slots: big 5, small 2), so the
 finish about together, and copies each case file from the lead to its host.  Each host
 gets its own queue.txt and runs it.  First every host is checked (bin/ alike everywhere,
 the rescuers, ht1.sh's debs).  Then each host, on its own (start_hosts()): prepares the
-sources it holds (bs2-host source, as root under cmp-run.sh --reserve 2 3, port 2949;
+sources it holds (bs2-host source, as root under cmp-run.sh --reserve 2 3, on a free port;
 nothing to do when ready); if it leads, draws its sources' cases, as root outside the
 reservations (light(): tier 0 is planning, no VM); and starts its queue (a lead after its
 sweeps, also outside them) as soon as the cases it will run are drawn and copied, not
@@ -94,9 +94,10 @@ each off on the hosts.
 Results: each host's /bkoscratch/backshot2/runs/RUN/ and Test2's ledger
 (family bs2, word the run's: BS2_WORD; a case by hand on a host, with no word, writes
 none unless BS2_LEDGER=1: bs2lib/ledger.py).  "plan" prints the cases, tiers, each host's share and time, and runs nothing.
-bs2-host takes ports 2943-2949 on whichever host runs it (the queue's slots the
-first of 2943-2948, a source's preparing and a tier 1 by hand 2949): keep them free on
-every host.
+bs2-host takes ports 2943-2949 on whichever host runs it: each run that boots a VM (a
+queue's case, a source's preparing, a corpus, replay, soak or leftovers step, a tier 1 by
+hand) claims a free one of them for as long as it runs (bs2lib/ports.py), so runs at once
+on one host never meet on a port; keep them free of anything else on every host.
 """
 
 import importlib.util
@@ -174,7 +175,7 @@ HOST_WT = f"~/backotter-work/{WT}"
 HOST_BS2 = f"{HOST_WT}/testvm/backshot2/bs2-host"
 HOST_IOLOG = f"{HOST_WT}/testvm/compare/iolog.sh"   # (light()'s wear-log line)
 ROOT_SBIN = "/usr/local/sbin:/usr/sbin:/sbin"   # (light()'s PATH: root's, before m's)
-MAX_SLOTS = 6     # bs2-host queue's ports, 2943-2948 (2949: by hand)
+MAX_SLOTS = 6     # bs2-host queue's workers at most (its MAX_SLOTS: the seven ports 2943-2949 less one for a run by hand)
 SWEEP = 5         # tier 0's sweep: N * SWEEP new cases a source, on its lead
 TIER2 = 30        # Alpine's tier 2 cases in all, shared by its UEFI sources (BackShot2Alpine's 30)
 TIER2_EACH = 5    # every other UEFI source's (docs/design/bs2-all.md "What it runs")
@@ -875,7 +876,7 @@ def prep_cmd(h, ss, run, tools=(), serve=()):
     # (The RAM disk's dir as m: made first by a root job after a reboot, it was
     # root's, and tier 0, which runs as m, couldn't write there.)
     c = [f"mkdir -p {ROOT}/logs {ROOT}/runs /mnt/bko-ram/backshot2"]
-    c += [root(f"{HOST_BS2} source {s} --port 2949 {'--tools' if s in tools else '--drop-tools'}", prep_room(s),
+    c += [root(f"{HOST_BS2} source {s} {'--tools' if s in tools else '--drop-tools'}", prep_room(s),
                f"bs2:{run}:source-{s}") for s in ss]
     c += [f'echo "gen {s} $(cat {ROOT}/sources/{s}/gen)"' for s in ss]
     if serve:
@@ -1294,7 +1295,7 @@ def corpus(plan, tier, stamp=None, have=None, only=None):
             ssh(h, root(f"{HOST_BS2} tier0-cases {' '.join(fs)} --run {stamp}"))
         else:
             for f in fs:
-                ssh(h, f"cd ~/backotter-work && {reserve_tier1(f)} --tier {tier} --run {stamp} --port 2949", check=False)
+                ssh(h, f"cd ~/backotter-work && {reserve_tier1(f)} --tier {tier} --run {stamp}", check=False)
 
 
 def leftovers_start(h, name, run):
@@ -1303,7 +1304,7 @@ def leftovers_start(h, name, run):
     bko-holt under test, the reuse switches, the word) as every other case has them."""
     log = f"/bkoscratch/backshot2/logs/{run}.log"
     ssh(h, f"mkdir -p /bkoscratch/backshot2/logs && cd ~/backotter-work && {reuse_env()}PYTHONUNBUFFERED=1 setsid -f "
-           f"{HOST_BS2} leftovers {name} --run {run} --port 2949 > {log} 2>&1 < /dev/null")
+           f"{HOST_BS2} leftovers {name} --run {run} > {log} 2>&1 < /dev/null")
     print(f"{h}: started the {name} set as {run} (log {log}; rows /bkoscratch/backshot2/runs/{run}/leftovers.jsonl)")
 
 
@@ -1415,8 +1416,8 @@ def leftovers_host(need, have, order=None):
 
 def all_then(run):
     """The commands an All run leaves to run once its queues finish (bs2 runs the corpus in
-    series from the Mac and the leftovers set detached on one host, both at port 2949: one
-    after the other)."""
+    series from the Mac and the leftovers set detached on one host: one after the other,
+    as the plan counts them)."""
     hs = f" --hosts {','.join(RUN_HOSTS)}" if CHOSEN else ""
     return [f"then, once every queue is done (bs2 BackShot2All report {run} says when none is left), one after the other:",
             f"  bs2 BackShot2All corpus {run}{hs}",
@@ -1452,7 +1453,7 @@ def all_plan():
     for line in AR.skipped_words(sk):
         print(line)
     print(f"in all: ~{(longest + c_s + lo_s) / 3600:.1f} h est. (the queues ~{longest / 3600:.1f} h, then the corpus "
-          f"and the leftovers set one after the other: both take port 2949)")
+          f"and the leftovers set one after the other)")
     for line in all_then("RUN")[1:]:
         print(f"  (later) {line.strip()}")
     print(f"verdict: {AR.best(sk)}")
@@ -1689,7 +1690,7 @@ def main():
         if w == "replay" and tier == 0:
             ssh(h, root(f"{HOST_BS2} tier0-cases {rp} --run {stamp}"))
         elif w == "replay":
-            ssh(h, f"cd ~/backotter-work && {reserve_tier1(rp)} --tier {tier} --run {stamp} --port 2949", check=False)
+            ssh(h, f"cd ~/backotter-work && {reserve_tier1(rp)} --tier {tier} --run {stamp}", check=False)
         elif w == "shrink":
             if tier == 0:
                 ssh(h, root(f"{HOST_BS2} shrink {rp} --tier 0"))
@@ -1699,7 +1700,7 @@ def main():
             n = int(a[2])
             ok = 0
             for i in range(n):
-                r = ssh(h, f"cd ~/backotter-work && {reserve_tier1(rp)} --tier 1 --run {stamp} --port 2949", check=False)
+                r = ssh(h, f"cd ~/backotter-work && {reserve_tier1(rp)} --tier 1 --run {stamp}", check=False)
                 ok += r.returncode == 0
             print(f"soak: {ok} of {n} passed (N of {n} bounds a race below ~{300 // max(1, n)}% only)")
     else:

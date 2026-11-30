@@ -430,13 +430,13 @@ class QueueRows(unittest.TestCase):
 
 
 class QueueSlots(unittest.TestCase):
-    def test_queue_refuses_more_slots_than_ports(self):
+    def test_queue_refuses_more_slots_than_six(self):
         with tempfile.TemporaryDirectory() as d:
             for n in ("7", "0"):
                 r = subprocess.run([sys.executable, os.path.join(BS2_DIR, "bs2-host"), "queue", "r", "--slots", n],
                                    env=dict(os.environ, BS2_ROOT=d), capture_output=True, text=True)
                 self.assertEqual(r.returncode, 2, r.stderr)
-                self.assertIn("2943-2948", r.stderr)
+                self.assertIn("1 to 6", r.stderr)
 
 
 if __name__ == "__main__":

@@ -294,7 +294,7 @@ class Deal(unittest.TestCase):
 class Commands(unittest.TestCase):
     def test_prep_cmd_asks_whether_the_preparation_serves(self):
         c = B.prep_cmd("copland", ["debian12", "mint22"], "r1", (), ["mint22"])
-        self.assertIn("source mint22 --port 2949 --drop-tools", c)
+        self.assertIn("source mint22 --drop-tools", c)
         self.assertIn("shared --source mint22 || true; }", c)
         self.assertLess(c.index('echo "gen mint22'), c.index("shared --source mint22"))
         self.assertNotIn(" shared ", B.prep_cmd("copland", ["debian12"], "r1"))

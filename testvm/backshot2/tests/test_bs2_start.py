@@ -11,6 +11,7 @@ ssh steps are stood in for):
 
 import contextlib
 import io
+import json
 import os
 import sys
 import threading
@@ -155,6 +156,78 @@ class Commands(unittest.TestCase):
         self.assertEqual(cmd.count(f"WEAR_TAG=bs2:{RUN}:tier0"), 2)
         self.assertIn(f"tier0 alpine324-uefi {N * B.SWEEP} --run {RUN}-t0", cmd)
         self.assertLess(cmd.index("tier0 alpine324-uefi"), cmd.index(f"queue {RUN} --slots 5"))
+
+    def test_sweeps_at_once(self):
+        """A lead's sweeps run sweeps_at_once() at once: its bs2_slots, at most
+        SWEEPS_AT_ONCE (chopin 5 -> 4, czerny 2, choubox 1), BS2_SWEEPS over both; dealt in
+        turn to that many lanes, a source with no sweep left out, no empty lane."""
+        with mock.patch.dict(os.environ, {"BS2_SWEEPS": ""}):
+            self.assertEqual(B.sweeps_at_once("chopin"), B.SWEEPS_AT_ONCE)
+            self.assertEqual(B.sweeps_at_once("czerny"), 2)
+            self.assertEqual(B.sweeps_at_once("choubox"), 1)
+            ss = [f"s{i}" for i in range(11)]
+            self.assertEqual(B.sweep_lanes("chopin", ss, N),
+                             [["s0", "s4", "s8"], ["s1", "s5", "s9"], ["s2", "s6", "s10"], ["s3", "s7"]])
+            self.assertEqual(B.sweep_lanes("chopin", ss[:2], N), [["s0"], ["s1"]])
+            self.assertEqual(B.sweep_lanes("choubox", ss[:3], N), [["s0", "s1", "s2"]])
+            self.assertEqual(B.sweep_lanes("chopin", [], N), [])
+            with mock.patch.object(B, "sweep_n", lambda n, s=None: 0 if s == "s1" else 5):
+                self.assertEqual(B.sweep_lanes("czerny", ss[:4], N), [["s0", "s3"], ["s2"]])
+        with mock.patch.dict(os.environ, {"BS2_SWEEPS": "7"}):
+            self.assertEqual(B.sweeps_at_once("choubox"), 7)
+        with mock.patch.dict(os.environ, {"BS2_SWEEPS": "0"}):
+            self.assertEqual(B.sweeps_at_once("czerny"), 2)
+
+    def test_sweep_secs_is_the_longest_lane(self):
+        """The plan's start of a lead's queue is its longest lane of sweeps, not their sum."""
+        with mock.patch.dict(os.environ, {"BS2_SWEEPS": ""}):
+            one = B.sweep_n(N, "alpine324") * B.secs("alpine324", 0)
+            lead = {s: "chopin" for s in B.ALPINE}
+            self.assertEqual(B.sweep_secs(B.ALPINE, N, lead), {"chopin": one})   # four sources, four lanes
+            with mock.patch.dict(os.environ, {"BS2_SWEEPS": "1"}):
+                self.assertEqual(B.sweep_secs(B.ALPINE, N, lead), {"chopin": 4 * one})   # as before 2026-11-30
+            lead = {s: "czerny" for s in B.ALPINE}
+            self.assertEqual(B.sweep_secs(B.ALPINE, N, lead), {"czerny": 2 * one})
+
+    def test_launched_chain_runs_the_lanes_at_once_then_the_queue(self):
+        """The chain launch() sends, run by a real bash with stand-ins for the sweeps and the
+        queue (no ssh, no root): the lanes overlap, each lane's sweeps one after the other,
+        and the queue starts only once every sweep has ended."""
+        import shutil
+        import subprocess
+        import tempfile
+        if not shutil.which("bash"):
+            self.skipTest("no bash")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        log = os.path.join(d, "log")
+        sent = []
+        with mock.patch.dict(os.environ, {"BS2_SWEEPS": "2"}), \
+                mock.patch.object(B, "light", lambda h, cmd, tag: f"sh {d}/sweep.sh {cmd.split()[2]}"), \
+                mock.patch.object(B, "ssh", lambda h, cmd, check=True, capture=False, input=None:
+                                  sent.append(cmd) or mock.Mock(returncode=0)):
+            self.assertTrue(B.launch("chopin", [("alpine324", 1, "/r/a.case")], list(B.ALPINE[:3]), N, RUN))
+        chain = json.loads(sent[0].split("bash -c ", 1)[1].split(" > ", 1)[0])
+        with mock.patch.dict(os.environ, {"BS2_SWEEPS": "2"}), \
+                mock.patch.object(B, "ssh", lambda h, cmd, check=True, capture=False, input=None:
+                                  sent.append(cmd) or mock.Mock(returncode=0)):
+            B.launch("chopin", [], list(B.ALPINE[:3]), N, RUN)
+        # (The chain goes through the ssh shell's double quotes: light()'s "$PATH" is the one "$" meant for it.)
+        self.assertNotIn("$", sent[1].replace("$PATH", ""))
+        with open(f"{d}/sweep.sh", "w") as f:
+            f.write(f'echo "start $1 $(date +%s.%N)" >> {log}; sleep 0.4; echo "end $1 $(date +%s.%N)" >> {log}\n')
+        chain = chain.replace("sudo chown", "true").replace(f"{B.reuse_env()}{B.HOST_BS2} queue",
+                                                            f"echo queue $(date +%s.%N) >> {log}; : queue")
+        subprocess.run(["bash", "-c", chain], check=True, timeout=30)
+        ev = {}
+        with open(log) as f:
+            for line in f:
+                w = line.split()
+                ev[(w[0], w[1] if len(w) == 3 else "")] = float(w[-1])
+        a, b, c = B.ALPINE[:3]   # lanes [a, c] and [b]
+        self.assertLess(ev[("start", b)], ev[("end", a)], "the two lanes at once")
+        self.assertGreaterEqual(ev[("start", c)], ev[("end", a)], "a lane's sweeps one after the other")
+        self.assertGreaterEqual(ev[("queue", "")], max(ev[("end", s)] for s in (a, b, c)), "the queue after them all")
 
 
 class Start(unittest.TestCase):

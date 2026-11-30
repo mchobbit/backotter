@@ -77,7 +77,7 @@ the rescuers, ht1.sh's debs).  Then each host, on its own (start_hosts()): prepa
 sources it holds (bs2-host source, as root under cmp-run.sh --reserve 2 3, on a free port;
 nothing to do when ready); if it leads, draws its sources' cases, as root outside the
 reservations (light(): tier 0 is planning, no VM); and starts its queue (a lead after its
-sweeps, also outside them) as soon as the cases it will run are drawn and copied, not
+sweeps, also outside them, sweeps_at_once() of them at once) as soon as the cases it will run are drawn and copied, not
 once every lead has drawn.  Its share is the split of the planned cases, as plan prints
 it, each filled with the drawn case of its place in its list (fill()): the split the run
 made after every draw before.  A host whose generation of a source differs from the
@@ -177,6 +177,7 @@ HOST_IOLOG = f"{HOST_WT}/testvm/compare/iolog.sh"   # (light()'s wear-log line)
 ROOT_SBIN = "/usr/local/sbin:/usr/sbin:/sbin"   # (light()'s PATH: root's, before m's)
 MAX_SLOTS = 6     # bs2-host queue's workers at most (its MAX_SLOTS: the seven ports 2943-2949 less one for a run by hand)
 SWEEP = 5         # tier 0's sweep: N * SWEEP new cases a source, on its lead
+SWEEPS_AT_ONCE = 4   # a lead's tier 0 sweeps at once, at most (sweeps_at_once())
 TIER2 = 30        # Alpine's tier 2 cases in all, shared by its UEFI sources (BackShot2Alpine's 30)
 TIER2_EACH = 5    # every other UEFI source's (docs/design/bs2-all.md "What it runs")
 COUNTS = {}       # --sweep N (tier 0 cases a source), --tier2 N (tier 2 cases a UEFI source): main()
@@ -236,6 +237,32 @@ def use_hosts(arg):
 def slots(h):
     """H's queue slots: hosts.json's bs2_slots (big 5, small 2), at most MAX_SLOTS."""
     return min(MAX_SLOTS, HOSTS_TABLE.limit(h, "bs2_slots"))
+
+
+def sweeps_at_once(h):
+    """How many of H's tier 0 sweeps run at once (launch(), sweep_lanes()): BS2_SWEEPS (a
+    whole number, 1 or more), else its queue slots (slots(): big 5, small 2, Choubox 1), at
+    most SWEEPS_AT_ONCE.  A sweep is light (light()): one CPU, a memory peak of at most
+    0.24 GB (the wear log's mpeak over every tier 0 sweep on chopin, cinqcent, cage and
+    czerny to 2026-11-30), a few sparse files in the RAM disk, its own scratch and chroot
+    (bs2-host tier0_cases, tier0.Tools) and the source's tools held shared.  A lead's sweeps
+    are of different sources, each with its own sweep-SOURCE.txt; they share RUN-t0's
+    tier0.jsonl, which each appends to (O_APPEND) in whole lines.  Until 2026-11-30 they ran
+    one after the other while the lead's queue waited for them: bs2all-20261128-101037's 11
+    on chopin took 74 min (394-415 s each), cage's 11 56 min, czerny's 10 51 min."""
+    v = os.environ.get("BS2_SWEEPS", "")
+    if v.isdigit() and int(v) >= 1:
+        return int(v)
+    return max(1, min(SWEEPS_AT_ONCE, slots(h)))
+
+
+def sweep_lanes(h, ss, n):
+    """H's sweeps of SS (the sources it leads, in the run's order) with any cases
+    (sweep_n()), dealt in turn to sweeps_at_once(h) lanes: [[source...]...], each lane's run
+    one after the other, the lanes at once (launch()); no empty lane."""
+    ss = [s for s in ss if sweep_n(n, s)]
+    k = min(sweeps_at_once(h), len(ss))
+    return [ss[i::k] for i in range(k)]
 
 
 def held(sources, hosts=None):
@@ -406,11 +433,13 @@ def jobs_of(sources, n):
 
 
 def sweep_secs(sources, n, lead):
-    """{host: seconds}: the tier 0 sweeps each lead runs before its queue."""
-    out = {}
+    """{host: seconds}: the tier 0 sweeps each lead runs before its queue, its longest lane's
+    (sweep_lanes(): sweeps_at_once() of them at once, as launch() runs them)."""
+    led = {}
     for s in sources:
-        out[lead[s]] = out.get(lead[s], 0) + sweep_n(n, s) * secs(s, 0)
-    return out
+        led.setdefault(lead[s], []).append(s)
+    return {h: max([0] + [sum(sweep_n(n, s) * secs(s, 0) for s in lane) for lane in sweep_lanes(h, ss, n)])
+            for h, ss in led.items()}
 
 
 def split(jobs, can, nslots, start=None, wide=None):
@@ -1031,11 +1060,17 @@ def ship(h, js, lead, run):
 
 def launch(h, js, sweeps, n, run):
     """H's chain, detached: the tier 0 sweeps (N * SWEEP cases each, outside the
-    reservations) of SWEEPS, the sources it leads, then its queue of JS.  (A sweep that
-    fails is in the log; the host's cases run regardless.)  False: nothing to start."""
+    reservations) of SWEEPS, the sources it leads, sweeps_at_once(h) at once (sweep_lanes():
+    each lane's one after the other in the background, all of them waited for), then its
+    queue of JS.  (A sweep that fails is in the log; the host's cases run regardless.)
+    False: nothing to start."""
     rd = f"{ROOT}/runs/{run}"
-    c = [f"{{ {light(h, f'{HOST_BS2} tier0 {s} {sweep_n(n, s)} --run {run}-t0 --keep-passes 50', f'bs2:{run}:tier0')}; }}"
-         for s in sweeps if sweep_n(n, s)]
+
+    def one(s):
+        return f"{{ {light(h, f'{HOST_BS2} tier0 {s} {sweep_n(n, s)} --run {run}-t0 --keep-passes 50', f'bs2:{run}:tier0')}; }}"
+    # (No "$" of its own: the chain goes through the ssh shell's double quotes.)
+    lanes = sweep_lanes(h, sweeps, n)
+    c = ["".join("{ " + "; ".join(one(s) for s in lane) + "; } & " for lane in lanes) + "wait"] if lanes else []
     if sweeps:
         c.append(f"sudo chown -R m: {rd}-t0")
     if js:

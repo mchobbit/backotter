@@ -15175,7 +15175,14 @@ fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
         &GptSpec {
             disk_guid: "7a1c2c3d-0000-4000-8000-000000000de1",
             parts: vec![
-                (ESP, "1b5f04ed-e731-4ac6-933e-83ff25657722", 2048, 73727, 0, "ESP"),
+                (
+                    ESP,
+                    "1b5f04ed-e731-4ac6-933e-83ff25657722",
+                    2048,
+                    73727,
+                    0,
+                    "ESP",
+                ),
                 (
                     "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
                     "21112222-3333-4444-5555-666677778888",
@@ -15206,7 +15213,11 @@ fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
     };
     let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{LOADER}");
     kde::kde_files(&t);
-    let root = if luks { "/dev/mapper/root" } else { "/dev/nvme0n1p2" };
+    let root = if luks {
+        "/dev/mapper/root"
+    } else {
+        "/dev/nvme0n1p2"
+    };
     let mountinfo = if esp_mounted {
         kde::KDE_MOUNTINFO.replace("/dev/mapper/root", root)
     } else {
@@ -15230,10 +15241,16 @@ fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
         )
         .file("/sys/firmware/efi/fw_platform_size", "64\n")
         .file(&var("LoaderInfo"), utf16("systemd-boot 262.1"))
-        .file(&var("LoaderEntrySelected"), utf16(&format!("kde-linux_{}.efi", kde::V2)))
+        .file(
+            &var("LoaderEntrySelected"),
+            utf16(&format!("kde-linux_{}.efi", kde::V2)),
+        )
         .file(&var("LoaderConfigTimeout"), utf16("0"))
         .file(&var("LoaderSystemToken"), [6u8, 0, 0, 0, 1, 2, 3])
-        .symlink("/dev/disk/by-partuuid/1b5f04ed-e731-4ac6-933e-83ff25657722", "../../nvme0n1p1")
+        .symlink(
+            "/dev/disk/by-partuuid/1b5f04ed-e731-4ac6-933e-83ff25657722",
+            "../../nvme0n1p1",
+        )
         .file("/proc/self/mountinfo", mountinfo);
     if luks {
         t.file("/sys/block/nvme0n1/nvme0n1p2/holders/dm-0", "")
@@ -15263,18 +15280,30 @@ fn kdelinux_guest() {
         .map(|x| (s(x, &["path"]), s(x, &["from"])))
         .collect();
     assert_eq!(paths, [("/", "/system"), ("/@system/boot", "/boot")]);
-    assert!(!src.iter().any(|x| x.get("subvol").and_then(Value::as_str) == Some("/@system")));
+    assert!(
+        !src.iter()
+            .any(|x| x.get("subvol").and_then(Value::as_str) == Some("/@system"))
+    );
     assert_eq!(s(&v, &["storage", "physical_root"]), "/system");
     // erofs is pseudo: /usr is no layout mount; the overlay neither.
     let targets: Vec<&str> = arr(&v, &["storage", "mounts"])
         .iter()
         .map(|m| s(m, &["target"]))
         .collect();
-    assert!(!targets.contains(&"/usr") && !targets.contains(&"/etc"), "{targets:?}");
+    assert!(
+        !targets.contains(&"/usr") && !targets.contains(&"/etc"),
+        "{targets:?}"
+    );
     // boot.sysupdate, the prebuilt initramfs, systemd-boot's Type #2 UKIs.
-    assert_eq!(s(&v, &["boot", "sysupdate", "booted_version"]), crate::sysupdate::tests::V2);
+    assert_eq!(
+        s(&v, &["boot", "sysupdate", "booted_version"]),
+        crate::sysupdate::tests::V2
+    );
     assert_eq!(arr(&v, &["boot", "sysupdate", "ukis"]).len(), 2);
-    assert_eq!(s(&v, &["boot", "sysupdate", "kdelinux", "layout"]), "rootfsv3-etc-mstack");
+    assert_eq!(
+        s(&v, &["boot", "sysupdate", "kdelinux", "layout"]),
+        "rootfsv3-etc-mstack"
+    );
     assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "prebuilt");
     assert_eq!(s(&v, &["boot", "initramfs", "in"]), "uki");
     assert_eq!(s(&v, &["boot", "loader", "name"]), "systemd-boot");
@@ -15285,7 +15314,12 @@ fn kdelinux_guest() {
     assert_eq!(li.get("loader_system_token"), Some(&Value::Bool(true)));
     assert!(li.get("loader_entry_oneshot").is_none());
     let w = arr(&v, &["warnings"]);
-    assert!(!w.iter().filter_map(Value::as_str).any(|w| w.contains("automount") || w.contains("KDE Linux")), "{w:?}");
+    assert!(
+        !w.iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("automount") || w.contains("KDE Linux")),
+        "{w:?}"
+    );
 }
 
 /// The ESP's automount expired and listing /boot didn't mount it: warned
@@ -15307,7 +15341,11 @@ fn kdelinux_autofs_only_boot() {
         crate::sysupdate::refusal(&v)
     );
     // Not KDE Linux's tree: the generic sources stay.
-    assert!(arr(&v, &["storage", "backup_sources"]).iter().any(|x| s(x, &["path"]) == "/"));
+    assert!(
+        arr(&v, &["storage", "backup_sources"])
+            .iter()
+            .any(|x| s(x, &["path"]) == "/")
+    );
 }
 
 /// A loop mount of a file on another mount is that file's: an alias, not
@@ -15400,7 +15438,10 @@ fn erofs_view_and_erofs_on_a_disk() {
         .iter()
         .map(|m| s(m, &["target"]))
         .collect();
-    assert!(!targets.contains(&"/opt/os") && !targets.contains(&"/usr"), "{targets:?}");
+    assert!(
+        !targets.contains(&"/opt/os") && !targets.contains(&"/usr"),
+        "{targets:?}"
+    );
     assert!(targets.contains(&"/srv/ro"), "{targets:?}");
     let paths: Vec<&str> = arr(&v, &["storage", "backup_sources"])
         .iter()
@@ -15438,7 +15479,9 @@ fn automount_without_an_esp_device_isnt_listed() {
     let v = run(&t, true, FakeRunner::default());
     let w = arr(&v, &["warnings"]);
     assert!(
-        !w.iter().filter_map(Value::as_str).any(|w| w.contains("automount")),
+        !w.iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("automount")),
         "{w:?}"
     );
 }
@@ -15705,11 +15748,29 @@ fn kdelinux_runner() -> FakeRunner {
         line(259, 21, 256, Some(257), "@system/.etc.1763990000"),
         line(260, 30, 256, None, "@system/home/tester"),
         line(261, 31, 260, None, "@system/home/tester/.snapshots"),
-        line(262, 32, 261, Some(260), "@system/home/tester/.snapshots/1/snapshot"),
-        line(263, 40, 5, Some(258), &format!("etc.mstack.v/etc_{v2}.mstack")),
+        line(
+            262,
+            32,
+            261,
+            Some(260),
+            "@system/home/tester/.snapshots/1/snapshot",
+        ),
+        line(
+            263,
+            40,
+            5,
+            Some(258),
+            &format!("etc.mstack.v/etc_{v2}.mstack"),
+        ),
     ]
     .concat();
-    let ro = line(262, 32, 261, Some(260), "@system/home/tester/.snapshots/1/snapshot");
+    let ro = line(
+        262,
+        32,
+        261,
+        Some(260),
+        "@system/home/tester/.snapshots/1/snapshot",
+    );
     FakeRunner::default()
         .with("btrfs subvolume list -a -p -u -q /", &list)
         .with("btrfs subvolume list -a -r /", &ro)
@@ -15752,7 +15813,9 @@ fn kdelinux_plan(v: &Value, extra: &[&str]) -> crate::load::commands::Built {
 }
 
 fn kdelinux_set(v: &mut Value, path: &[&str], key: &str, x: Value) {
-    v.at_mut(path).unwrap_or_else(|| panic!("{path:?}")).put(key, x);
+    v.at_mut(path)
+        .unwrap_or_else(|| panic!("{path:?}"))
+        .put(key, x);
 }
 
 /// KDE Linux planned (K3): mkfs keeps simple quotas and nothing turns on
@@ -15784,12 +15847,24 @@ fn kdelinux_load_plan() {
     // Simple quotas: snapper's 1/0 and its limit in format; the home's
     // qgroup assigned there, the shared snapshot's after the restore.
     assert!(format.contains("btrfs qgroup create 1/0 "), "{format}");
-    assert!(format.contains("btrfs qgroup assign --no-rescan 0/260 1/0 "), "{format}");
-    assert!(format.contains("btrfs qgroup limit 1073741824 1/0 "), "{format}");
+    assert!(
+        format.contains("btrfs qgroup assign --no-rescan 0/260 1/0 "),
+        "{format}"
+    );
+    assert!(
+        format.contains("btrfs qgroup limit 1073741824 1/0 "),
+        "{format}"
+    );
     assert!(!format.contains("0/262"), "{format}");
     let restore = text(Stage::Restore);
-    assert!(restore.contains("btrfs qgroup assign --no-rescan 0/262 1/0 "), "{restore}");
-    assert!(!restore.contains("quota enable") && !restore.contains("quota rescan"), "{restore}");
+    assert!(
+        restore.contains("btrfs qgroup assign --no-rescan 0/262 1/0 "),
+        "{restore}"
+    );
+    assert!(
+        !restore.contains("quota enable") && !restore.contains("quota rescan"),
+        "{restore}"
+    );
     assert!(!restore.contains("qgroup create"), "{restore}");
     // Subvolumes in ID order, each parent before what is nested in it;
     // the snapshots of another (the /etc layers' and snapper's) shared,
@@ -15815,9 +15890,17 @@ fn kdelinux_load_plan() {
     // directory the /etc layers' subvolumes are in), so that can't be it.
     let marker = crate::load::kdelinux::MARKER;
     assert!(format.contains(&format!("{top}/etc.mstack.v")), "{format}");
-    for st in [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Mount] {
+    for st in [
+        Stage::Partition,
+        Stage::Assemble,
+        Stage::Format,
+        Stage::Mount,
+    ] {
         let x = text(st);
-        assert!(!x.contains("machine-id") && !x.contains(marker), "{st:?}: {x}");
+        assert!(
+            !x.contains("machine-id") && !x.contains(marker),
+            "{st:?}: {x}"
+        );
     }
     for p in [
         "@system/.etc.1763990000",
@@ -15836,15 +15919,24 @@ fn kdelinux_load_plan() {
         .find("mount -t vfat -o ")
         .unwrap_or_else(|| panic!("{mount}"));
     assert!(top < esp, "{mount}");
-    assert!(mount.contains("/dev/vdb1 /mnt/bko-target/@system/boot"), "{mount}");
-    assert!(mount.contains("mkdir -p /mnt/bko-target/@system/boot"), "{mount}");
+    assert!(
+        mount.contains("/dev/vdb1 /mnt/bko-target/@system/boot"),
+        "{mount}"
+    );
+    assert!(
+        mount.contains("mkdir -p /mnt/bko-target/@system/boot"),
+        "{mount}"
+    );
     // Boot: nothing regenerated; the check; the log in @system.
     let boot = text(Stage::Boot);
     for no in ["chroot ", "bootctl ", "mkinitcpio", "dracut", "grub-"] {
         assert!(!boot.lines().any(|l| l.starts_with(no)), "{no}: {boot}");
     }
     assert!(boot.contains("kdelinux: $nuki UKIs"), "{boot}");
-    assert!(boot.contains("mkdir -p /mnt/bko-target/@system/var/log/bko-holt"), "{boot}");
+    assert!(
+        boot.contains("mkdir -p /mnt/bko-target/@system/var/log/bko-holt"),
+        "{boot}"
+    );
     // Snapper's snapshot read-only again, by the restore stage that made it.
     assert!(restore.contains("snapshot ro true"), "{restore}");
     for n in [
@@ -15854,8 +15946,16 @@ fn kdelinux_load_plan() {
     ] {
         assert!(b.notes.iter().any(|x| x.contains(n)), "{n}: {:?}", b.notes);
     }
-    assert!(!b.notes.iter().any(|x| x.contains("LoaderEntryDefault")), "{:?}", b.notes);
-    assert!(!b.notes.iter().any(|x| x.contains("with a boot counter")), "{:?}", b.notes);
+    assert!(
+        !b.notes.iter().any(|x| x.contains("LoaderEntryDefault")),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        !b.notes.iter().any(|x| x.contains("with a boot counter")),
+        "{:?}",
+        b.notes
+    );
 }
 
 /// The plan problems of version 1 (spec, "Plan problems on KDE Linux"),
@@ -15866,25 +15966,53 @@ fn kdelinux_load_problems() {
     let k = ["boot", "sysupdate", "kdelinux"];
     let has = |b: &crate::load::commands::Built, w: &str| b.problems.iter().any(|p| p.contains(w));
     let b = kdelinux_plan(&base, &["--new-uuids"]);
-    assert!(has(&b, "KDE Linux with --new-uuids isn't restored"), "{:?}", b.problems);
+    assert!(
+        has(&b, "KDE Linux with --new-uuids isn't restored"),
+        "{:?}",
+        b.problems
+    );
     let b = kdelinux_plan(&base, &["--fit-largest", "50"]);
-    assert!(has(&b, "KDE Linux with --fit-largest isn't restored"), "{:?}", b.problems);
+    assert!(
+        has(&b, "KDE Linux with --fit-largest isn't restored"),
+        "{:?}",
+        b.problems
+    );
     let mut v = base.clone();
     kdelinux_set(&mut v, &k, "variant_id", Value::from("stable"));
-    assert!(has(&kdelinux_plan(&v, &[]), "restores the testing edition only; this is \"stable\""));
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "restores the testing edition only; this is \"stable\""
+    ));
     let mut v = base.clone();
     kdelinux_set(&mut v, &k, "restored_marker_present", Value::Bool(false));
-    assert!(has(&kdelinux_plan(&v, &[]), "the source has no @system/etc/machine-id"));
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "the source has no @system/etc/machine-id"
+    ));
     let mut v = base.clone();
     kdelinux_set(&mut v, &k, "layout", Value::Null);
-    assert!(has(&kdelinux_plan(&v, &[]), "RootFSv3 layout with etc-mstack only"));
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "RootFSv3 layout with etc-mstack only"
+    ));
     let mut v = base.clone();
-    kdelinux_set(&mut v, &k, "refusals", Value::Arr(vec![Value::from("an older layout")]));
-    assert!(has(&kdelinux_plan(&v, &[]), "the dump refused this system: an older layout"));
+    kdelinux_set(
+        &mut v,
+        &k,
+        "refusals",
+        Value::Arr(vec![Value::from("an older layout")]),
+    );
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "the dump refused this system: an older layout"
+    ));
     let mut v = base.clone();
     kdelinux_set(&mut v, &["firmware"], "mode", Value::from("bios"));
     kdelinux_set(&mut v, &["boot", "loader"], "firmware", Value::from("bios"));
-    assert!(has(&kdelinux_plan(&v, &[]), "KDE Linux with BIOS boot isn't restored"));
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "KDE Linux with BIOS boot isn't restored"
+    ));
     // A half version: the booted one is a problem, another a note.
     let half = |booted: bool| {
         crate::json::parse(&format!(
@@ -15895,32 +16023,71 @@ fn kdelinux_load_problems() {
     };
     let mut v = base.clone();
     kdelinux_set(&mut v, &k, "half_versions", half(true));
-    assert!(has(&kdelinux_plan(&v, &[]), "the booted version 202611240254 was half there"));
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "the booted version 202611240254 was half there"
+    ));
     let mut v = base.clone();
     kdelinux_set(&mut v, &k, "half_versions", half(false));
     let b = kdelinux_plan(&v, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert!(b.notes.iter().any(|n| n.contains("version 202611240254 was half there on the source")), "{:?}", b.notes);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("version 202611240254 was half there on the source")),
+        "{:?}",
+        b.notes
+    );
     // An image bigger than the btrfs's partition.
     let mut v = base.clone();
-    kdelinux_set(&mut v, &["boot", "sysupdate", "kdelinux", "images", "1"], "size", Value::UInt(1 << 40));
+    kdelinux_set(
+        &mut v,
+        &["boot", "sysupdate", "kdelinux", "images", "1"],
+        "size",
+        Value::UInt(1 << 40),
+    );
     assert!(has(&kdelinux_plan(&v, &[]), "the image files take"));
     // An active systemd-homed home.
     let mut v = base.clone();
     let mut ms = arr(&v, &["storage", "mounts"]).to_vec();
     ms.push(crate::json::parse(r#"{"target": "/home/alice", "source": "/dev/mapper/home-alice", "fstype": "btrfs", "root": "/"}"#).unwrap());
     kdelinux_set(&mut v, &["storage"], "mounts", Value::Arr(ms));
-    assert!(has(&kdelinux_plan(&v, &[]), "/home/alice is an active systemd-homed home"));
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        "/home/alice is an active systemd-homed home"
+    ));
     // LoaderEntryDefault: a note, not restored.
     let mut v = base.clone();
-    kdelinux_set(&mut v, &["boot", "efi", "loader_interface"], "loader_entry_default", Value::from("kde-linux_202611240254.efi"));
+    kdelinux_set(
+        &mut v,
+        &["boot", "efi", "loader_interface"],
+        "loader_entry_default",
+        Value::from("kde-linux_202611240254.efi"),
+    );
     let b = kdelinux_plan(&v, &[]);
-    assert!(b.notes.iter().any(|n| n.contains("systemd-boot default was set to kde-linux_202611240254.efi (LoaderEntryDefault")), "{:?}", b.notes);
+    assert!(
+        b.notes.iter().any(|n| n.contains(
+            "systemd-boot default was set to kde-linux_202611240254.efi (LoaderEntryDefault"
+        )),
+        "{:?}",
+        b.notes
+    );
     // The booted version's UKI still counted: a note.
     let mut v = base.clone();
-    kdelinux_set(&mut v, &k, "booted_version", Value::from(crate::sysupdate::tests::V1));
+    kdelinux_set(
+        &mut v,
+        &k,
+        "booted_version",
+        Value::from(crate::sysupdate::tests::V1),
+    );
     let b = kdelinux_plan(&v, &[]);
-    assert!(b.notes.iter().any(|n| n.contains("the booted version's UKI is still kde-linux_202611240254+3.efi, with a boot counter")), "{:?}", b.notes);
+    assert!(
+        b.notes.iter().any(|n| n.contains(
+            "the booted version's UKI is still kde-linux_202611240254+3.efi, with a boot counter"
+        )),
+        "{:?}",
+        b.notes
+    );
 }
 
 /// KDE Linux in LUKS2 (spec, "LUKS"): no crypttab; the generic LUKS path
@@ -15932,19 +16099,39 @@ fn kdelinux_luks_plan() {
     let t = kdelinux_tree_with(true, true);
     let v = run(&t, true, kdelinux_runner());
     assert_eq!(crate::sysupdate::refusal(&v), None);
-    assert!(v.at(&["storage", "crypttab"]).is_none_or(|c| c.is_null() || c.as_array().is_some_and(Vec::is_empty)));
-    assert_eq!(s(&v, &["boot", "sysupdate", "kdelinux", "top_device"]), "dm-0");
+    assert!(
+        v.at(&["storage", "crypttab"])
+            .is_none_or(|c| c.is_null() || c.as_array().is_some_and(Vec::is_empty))
+    );
+    assert_eq!(
+        s(&v, &["boot", "sysupdate", "kdelinux", "top_device"]),
+        "dm-0"
+    );
     let b = kdelinux_plan(&v, &["--key-file", "root=/k", "--repo", "/r"]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let text = |st: Stage| b.stage(st).iter().map(Cmd::shell).collect::<String>();
     let asm = text(Stage::Assemble);
     assert!(asm.contains("cryptsetup luksFormat"), "{asm}");
-    assert!(asm.contains("--uuid=5d1e0000-0000-4000-8000-00000000c0de"), "{asm}");
+    assert!(
+        asm.contains("--uuid=5d1e0000-0000-4000-8000-00000000c0de"),
+        "{asm}"
+    );
     assert!(asm.contains("--sector-size=4096"), "{asm}");
     assert!(asm.contains(" root"), "{asm}");
     let mount = text(Stage::Mount);
-    assert!(mount.contains("mount -t btrfs -o subvol=/,compress=zstd:-4 /dev/mapper/root /mnt/bko-target\n"), "{mount}");
-    assert!(b.notes.iter().any(|n| n.contains("KDE Linux: the LUKS volume (gpt-auto's root, no crypttab)")), "{:?}", b.notes);
+    assert!(
+        mount.contains(
+            "mount -t btrfs -o subvol=/,compress=zstd:-4 /dev/mapper/root /mnt/bko-target\n"
+        ),
+        "{mount}"
+    );
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("KDE Linux: the LUKS volume (gpt-auto's root, no crypttab)")),
+        "{:?}",
+        b.notes
+    );
     // The shared snapshots are planned by the backup's tree on LUKS too
     // (the btrfs's device and the top level's named alike): made after
     // the restore, sharing their extents, not full copies by format.
@@ -15962,7 +16149,12 @@ fn kdelinux_luks_plan() {
     // The top level's device named otherwise than the btrfs's devices
     // (review of K3, finding 4): still the same device, sharing kept.
     let mut w = v.clone();
-    kdelinux_set(&mut w, &["boot", "sysupdate", "kdelinux"], "top_device", Value::from("/dev/mapper/root"));
+    kdelinux_set(
+        &mut w,
+        &["boot", "sysupdate", "kdelinux"],
+        "top_device",
+        Value::from("/dev/mapper/root"),
+    );
     let b2 = kdelinux_plan(&w, &["--key-file", "root=/k", "--repo", "/r"]);
     assert!(b2.problems.is_empty(), "{:?}", b2.problems);
     let text2 = |st: Stage| b2.stage(st).iter().map(Cmd::shell).collect::<String>();
@@ -15997,7 +16189,9 @@ fn kdelinux_fstab_line_ignored() {
     }
     assert!(!text(&b, Stage::Mount).contains("/mnt/top"));
     assert!(
-        b.notes.iter().any(|n| n.contains("KDE Linux: fstab's /mnt/top is not mounted for the restore")),
+        b.notes
+            .iter()
+            .any(|n| n.contains("KDE Linux: fstab's /mnt/top is not mounted for the restore")),
         "{:?}",
         b.notes
     );
@@ -16018,9 +16212,18 @@ fn nested_subvolume_older_than_its_parent() {
     )
     .unwrap();
     kdelinux_set(&mut v, &["storage", "btrfs", "0"], "subvolumes", subs);
-    kdelinux_set(&mut v, &["storage", "btrfs", "0"], "qgroups", Value::Arr(vec![]));
+    kdelinux_set(
+        &mut v,
+        &["storage", "btrfs", "0"],
+        "qgroups",
+        Value::Arr(vec![]),
+    );
     let b = kdelinux_plan(&v, &[]);
-    let f = b.stage(Stage::Format).iter().map(Cmd::shell).collect::<String>();
+    let f = b
+        .stage(Stage::Format)
+        .iter()
+        .map(Cmd::shell)
+        .collect::<String>();
     let top = format!("{RUN_DIR}/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
     let want = [
         format!("btrfs subvolume create {top}/@system\n"),
@@ -16034,5 +16237,8 @@ fn nested_subvolume_older_than_its_parent() {
         .map(|w| f.find(w.as_str()).unwrap_or_else(|| panic!("{w}: {f}")))
         .collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}: {f}");
-    assert!(!f.contains(&format!("mkdir -p {top}/@system/srv/a\n")), "{f}");
+    assert!(
+        !f.contains(&format!("mkdir -p {top}/@system/srv/a\n")),
+        "{f}"
+    );
 }

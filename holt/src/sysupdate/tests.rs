@@ -50,7 +50,10 @@ pub(crate) fn pe(secs: &[(&str, Vec<u8>)]) -> Vec<u8> {
 /// A command-line addon (`ukify build --stub addonx64.efi.stub`).
 pub(crate) fn addon(cmdline: &str) -> Vec<u8> {
     pe(&[
-        (".sdmagic", b"#### LoaderInfo: systemd-addon 262.1 ####\0".to_vec()),
+        (
+            ".sdmagic",
+            b"#### LoaderInfo: systemd-addon 262.1 ####\0".to_vec(),
+        ),
         (".cmdline", cmdline.as_bytes().to_vec()),
     ])
 }
@@ -58,7 +61,12 @@ pub(crate) fn addon(cmdline: &str) -> Vec<u8> {
 pub(crate) const KDE_CMDLINE: &str = "rw rootflags=subvol=@system,compress=zstd:-4,lazytime quiet splash plymouth.ignore-serial-consoles loglevel=3";
 
 pub(crate) fn kde_uki(v: &str) -> Vec<u8> {
-    sample::uki(&kde_osrel(v, "testing"), KDE_CMDLINE, "7.2.11-arch1-1", true)
+    sample::uki(
+        &kde_osrel(v, "testing"),
+        KDE_CMDLINE,
+        "7.2.11-arch1-1",
+        true,
+    )
 }
 
 /// The tree a running KDE Linux shows (RootFSv3 with etc-mstack): V1 and
@@ -68,17 +76,32 @@ pub(crate) fn kde_files(t: &Tree) {
     t.file("/usr/lib/os-release", kde_osrel(V2, "testing"))
         .symlink("/etc/os-release", "../usr/lib/os-release")
         .file("/usr/lib/sysupdate.d/60-esp.transfer", KDE_ESP)
-        .file("/usr/lib/sysupdate.d/50-root-x86-64-erofs.transfer", KDE_EROFS)
-        .file("/usr/lib/sysupdate.d/50-root-x86-64-caibx.transfer", KDE_CAIBX)
+        .file(
+            "/usr/lib/sysupdate.d/50-root-x86-64-erofs.transfer",
+            KDE_EROFS,
+        )
+        .file(
+            "/usr/lib/sysupdate.d/50-root-x86-64-caibx.transfer",
+            KDE_CAIBX,
+        )
         .file(
             "/etc/sysupdate.d/50-root-x86-64-erofs.transfer",
             KDE_EROFS.replace("InstancesMax=4", "InstancesMax=2"),
         )
         .file(&format!("/system/kde-linux_{V1}.erofs"), vec![1u8; 4096])
         .file(&format!("/system/kde-linux_{V2}.erofs"), vec![2u8; 8192])
-        .file(&format!("/system/kde-linux_{V1}.erofs.caibx"), vec![3u8; 64])
-        .file(&format!("/system/kde-linux_{V2}.erofs.caibx"), vec![4u8; 64])
-        .file("/system/@system/etc/machine-id", "0123456789abcdef0123456789abcdef\n")
+        .file(
+            &format!("/system/kde-linux_{V1}.erofs.caibx"),
+            vec![3u8; 64],
+        )
+        .file(
+            &format!("/system/kde-linux_{V2}.erofs.caibx"),
+            vec![4u8; 64],
+        )
+        .file(
+            "/system/@system/etc/machine-id",
+            "0123456789abcdef0123456789abcdef\n",
+        )
         .dir("/system/@system/.etc.1763990000")
         .dir("/system/@system/home/tester/.snapshots/1/snapshot")
         .dir(&format!("/system/etc.mstack.v/etc_{V1}.mstack/rw/data"))
@@ -91,7 +114,10 @@ pub(crate) fn kde_files(t: &Tree) {
             &format!("/system/etc.mstack.v/origin-for_{V2}.os-release"),
             kde_osrel(V1, "testing"),
         )
-        .file(&format!("/boot/EFI/Linux/kde-linux_{V1}+3.efi"), kde_uki(V1))
+        .file(
+            &format!("/boot/EFI/Linux/kde-linux_{V1}+3.efi"),
+            kde_uki(V1),
+        )
         .file(&format!("/boot/EFI/Linux/kde-linux_{V2}.efi"), kde_uki(V2))
         .dir(&format!("/boot/EFI/Linux/kde-linux_{V1}.efi.extra.d"))
         .file(
@@ -99,8 +125,14 @@ pub(crate) fn kde_files(t: &Tree) {
             addon("console=ttyS0,115200n8"),
         )
         .file("/boot/loader/loader.conf", "timeout 7\n")
-        .file("/boot/EFI/systemd/systemd-bootx64.efi", sample::uki("NAME=x\n", "", "", false))
-        .file("/boot/EFI/BOOT/BOOTX64.EFI", sample::uki("NAME=x\n", "", "", false));
+        .file(
+            "/boot/EFI/systemd/systemd-bootx64.efi",
+            sample::uki("NAME=x\n", "", "", false),
+        )
+        .file(
+            "/boot/EFI/BOOT/BOOTX64.EFI",
+            sample::uki("NAME=x\n", "", "", false),
+        );
     use std::os::unix::fs::PermissionsExt;
     for v in [V1, V2] {
         std::fs::set_permissions(
@@ -137,9 +169,8 @@ fn kde_input_read(t: &Tree, mountinfo: &str, esp: bool) -> Option<Dump> {
         "/dev/nvme0n1p1" => Some("nvme0n1p1".to_string()),
         _ => None,
     };
-    let backing = |m: &Mount| {
-        (m.source == "/dev/loop0").then(|| format!("/system/kde-linux_{V2}.erofs"))
-    };
+    let backing =
+        |m: &Mount| (m.source == "/dev/loop0").then(|| format!("/system/kde-linux_{V2}.erofs"));
     read(
         &sys,
         &Input {
@@ -199,7 +230,10 @@ fn patterns_match_as_sysupdate_does() {
         (V2, Some(2), Some(0))
     );
     let m = match_any(&pats, &format!("kde-linux_{V1}+3.efi")).unwrap();
-    assert_eq!((m.version.as_str(), m.tries_left, m.tries_done), (V1, Some(3), None));
+    assert_eq!(
+        (m.version.as_str(), m.tries_left, m.tries_done),
+        (V1, Some(3), None)
+    );
     let m = match_any(&pats, &format!("kde-linux_{V2}.efi")).unwrap();
     assert_eq!((m.version.as_str(), m.tries_left), (V2, None));
     assert_eq!(
@@ -256,7 +290,10 @@ fn counters_in_uki_names() {
         counter("kde-linux_202611270255+0-3.efi"),
         ("kde-linux_202611270255.efi".into(), Some((0, 3)))
     );
-    assert_eq!(counter("kde-linux_202611270255.efi"), ("kde-linux_202611270255.efi".into(), None));
+    assert_eq!(
+        counter("kde-linux_202611270255.efi"),
+        ("kde-linux_202611270255.efi".into(), None)
+    );
     assert_eq!(counter("aeon+1-2.conf"), ("aeon.conf".into(), Some((1, 2))));
     assert_eq!(counter("v1.0+git.efi"), ("v1.0+git.efi".into(), None));
     assert_eq!(counter("+3.efi"), ("+3.efi".into(), None));
@@ -344,7 +381,12 @@ fn kdelinux_running_system() {
         st(&tr[1], &["path"]),
         Some("/etc/sysupdate.d/50-root-x86-64-erofs.transfer")
     );
-    assert_eq!(tr[1].at(&["target", "instances_max"]).and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        tr[1]
+            .at(&["target", "instances_max"])
+            .and_then(Value::as_u64),
+        Some(2)
+    );
     assert_eq!(tr[1].at(&["target", "read_only"]), Some(&Value::Bool(true)));
     assert_eq!(st(&tr[2], &["target", "dir"]), Some("/boot/EFI/Linux"));
     assert_eq!(st(&tr[1], &["protect_version_resolved"]), Some(V2));
@@ -363,7 +405,10 @@ fn kdelinux_running_system() {
     );
     assert!(!u1.selected && d.ukis[1].selected);
     let uj = &j.get("ukis").and_then(Value::as_array).unwrap()[1];
-    assert_eq!(st(uj, &["path"]), Some(format!("EFI/Linux/kde-linux_{V2}.efi").as_str()));
+    assert_eq!(
+        st(uj, &["path"]),
+        Some(format!("EFI/Linux/kde-linux_{V2}.efi").as_str())
+    );
     assert_eq!(st(uj, &["osrel", "image_version"]), Some(V2));
     assert_eq!(st(uj, &["cmdline"]), Some(KDE_CMDLINE));
     assert_eq!(uj.get("usrhash"), Some(&Value::Null));
@@ -374,25 +419,40 @@ fn kdelinux_running_system() {
     );
     let ga = j.get("global_addons").and_then(Value::as_array).unwrap();
     assert_eq!(ga.len(), 1);
-    assert_eq!(st(&ga[0], &["path"]), Some("loader/addons/bko-console.addon.efi"));
+    assert_eq!(
+        st(&ga[0], &["path"]),
+        Some("loader/addons/bko-console.addon.efi")
+    );
     assert_eq!(st(&ga[0], &["cmdline"]), Some("console=ttyS0,115200n8"));
     let vs = j.get("versions").and_then(Value::as_array).unwrap();
     assert_eq!(st(&vs[0], &["version"]), Some(V2));
     assert_eq!(vs[0].get("booted"), Some(&Value::Bool(true)));
     assert_eq!(vs[0].get("protected"), Some(&Value::Bool(true)));
-    assert_eq!(vs[1].get("missing_from").and_then(Value::as_array).map(Vec::len), Some(0));
+    assert_eq!(
+        vs[1]
+            .get("missing_from")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
     // The KDE Linux part.
     let k = d.kdelinux.as_ref().unwrap();
     assert!(k.refusals.is_empty(), "{:?}", k.refusals);
     assert!(k.warnings.is_empty(), "{:?}", k.warnings);
     assert_eq!(st(&k.json, &["layout"]), Some("rootfsv3-etc-mstack"));
     assert_eq!(st(&k.json, &["top"]), Some("/system"));
-    assert_eq!(st(&k.json, &["layer0"]), Some("/sysusr/usr/share/factory/etc"));
+    assert_eq!(
+        st(&k.json, &["layer0"]),
+        Some("/sysusr/usr/share/factory/etc")
+    );
     let im = k.json.get("images").and_then(Value::as_array).unwrap();
     assert_eq!(im.len(), 2);
     assert_eq!(im[1].get("read_only"), Some(&Value::Bool(true)));
     assert_eq!(im[1].get("size").and_then(Value::as_u64), Some(8192));
-    assert_eq!(st(&im[1], &["caibx", "file"]), Some(format!("kde-linux_{V2}.erofs.caibx").as_str()));
+    assert_eq!(
+        st(&im[1], &["caibx", "file"]),
+        Some(format!("kde-linux_{V2}.erofs.caibx").as_str())
+    );
     assert_eq!(im[1].get("etc_mstack_rw_data"), Some(&Value::Bool(true)));
     assert_eq!(st(&im[1], &["origin"]), Some(V1));
     assert_eq!(im[0].get("origin_file"), Some(&Value::Bool(false)));
@@ -415,7 +475,14 @@ fn kdelinux_running_system() {
     );
     assert_eq!(src[0].subvol.as_deref(), Some("/"));
     assert!(src[0].note.as_deref().unwrap().contains("btrfs top level"));
-    assert_eq!(refusal(&Obj::new().set("boot", Obj::new().set("sysupdate", d.json.clone())).build()), None);
+    assert_eq!(
+        refusal(
+            &Obj::new()
+                .set("boot", Obj::new().set("sysupdate", d.json.clone()))
+                .build()
+        ),
+        None
+    );
 }
 
 #[test]
@@ -425,10 +492,17 @@ fn kdelinux_half_versions() {
     // V1's image is gone (an interrupted vacuum); a V3 UKI came first (an
     // interrupted update writes the image, then the UKI: here the other way).
     std::fs::remove_file(t.p(&format!("/system/kde-linux_{V1}.erofs"))).unwrap();
-    t.file("/boot/EFI/Linux/kde-linux_202611280255+2-0.efi", kde_uki("202611280255"));
+    t.file(
+        "/boot/EFI/Linux/kde-linux_202611280255+2-0.efi",
+        kde_uki("202611280255"),
+    );
     let d = kde_input_read(&t, KDE_MOUNTINFO, true).unwrap();
     let k = d.kdelinux.as_ref().unwrap();
-    let h = k.json.get("half_versions").and_then(Value::as_array).unwrap();
+    let h = k
+        .json
+        .get("half_versions")
+        .and_then(Value::as_array)
+        .unwrap();
     let got: Vec<(&str, &str, bool)> = h
         .iter()
         .map(|x| {
@@ -447,26 +521,44 @@ fn kdelinux_half_versions() {
     std::fs::remove_file(t.p(&format!("/boot/EFI/Linux/kde-linux_{V2}.efi"))).unwrap();
     let d = kde_input_read(&t, KDE_MOUNTINFO, true).unwrap();
     let k = d.kdelinux.as_ref().unwrap();
-    assert!(k.warnings.iter().any(|w| w.contains(V2) && w.contains("load refuses")), "{:?}", k.warnings);
+    assert!(
+        k.warnings
+            .iter()
+            .any(|w| w.contains(V2) && w.contains("load refuses")),
+        "{:?}",
+        k.warnings
+    );
 }
 
 #[test]
 fn kdelinux_refusals() {
     let refused = |t: &Tree, mi: &str, esp: bool| -> Vec<String> {
-        kde_input_read(t, mi, esp).unwrap().kdelinux.unwrap().refusals
+        kde_input_read(t, mi, esp)
+            .unwrap()
+            .kdelinux
+            .unwrap()
+            .refusals
     };
     // Another edition.
     let t = Tree::new("sysupdate-kde-variant");
     kde_files(&t);
     t.file("/usr/lib/os-release", kde_osrel(V2, "testing-buildstream"));
     let r = refused(&t, KDE_MOUNTINFO, true);
-    assert!(r.len() == 1 && r[0].contains("testing-buildstream"), "{r:?}");
+    assert!(
+        r.len() == 1 && r[0].contains("testing-buildstream"),
+        "{r:?}"
+    );
     // An older layout (RootFSv2's per-version subvolumes, @home).
     let t = Tree::new("sysupdate-kde-v2");
     kde_files(&t);
-    t.dir(&format!("/system/@kde-linux_{V1}")).dir("/system/@home");
+    t.dir(&format!("/system/@kde-linux_{V1}"))
+        .dir("/system/@home");
     let r = refused(&t, KDE_MOUNTINFO, true);
-    assert!(r.iter().any(|x| x.contains("RootFSv1 or v2") && x.contains("@home")), "{r:?}");
+    assert!(
+        r.iter()
+            .any(|x| x.contains("RootFSv1 or v2") && x.contains("@home")),
+        "{r:?}"
+    );
     // The debug subvolume is not an older layout.
     let t = Tree::new("sysupdate-kde-debug");
     kde_files(&t);
@@ -492,23 +584,41 @@ fn kdelinux_refusals() {
     // /usr not the erofs loop mount.
     let mi = KDE_MOUNTINFO.replace(" erofs /dev/loop0", " ext4 /dev/vda3");
     let r = refused(&t, &mi, true);
-    assert!(r.iter().any(|x| x.contains("/usr is not an erofs mount")), "{r:?}");
+    assert!(
+        r.iter().any(|x| x.contains("/usr is not an erofs mount")),
+        "{r:?}"
+    );
     // The top level not mounted at /system.
     let mi = KDE_MOUNTINFO.replace("27 26 0:30 / /system", "27 26 0:30 /@x /system");
     let r = refused(&t, &mi, true);
-    assert!(r.iter().any(|x| x.contains("isn't the btrfs top level")), "{r:?}");
+    assert!(
+        r.iter().any(|x| x.contains("isn't the btrfs top level")),
+        "{r:?}"
+    );
     // The marker without the ID, and the ID without the marker.
     let t = Tree::new("sysupdate-kde-id");
     kde_files(&t);
-    t.file("/usr/lib/os-release", "ID=arch\nIMAGE_VERSION=202611270255\nVARIANT_ID=testing\n");
+    t.file(
+        "/usr/lib/os-release",
+        "ID=arch\nIMAGE_VERSION=202611270255\nVARIANT_ID=testing\n",
+    );
     let r = refused(&t, KDE_MOUNTINFO, true);
     assert!(r.iter().any(|x| x.contains("ID=arch")), "{r:?}");
     let t = Tree::new("sysupdate-kde-nomarker");
     kde_files(&t);
-    t.file("/etc/sysupdate.d/50-root-x86-64-erofs.transfer", KDE_EROFS.replace("kde-linux_@v.erofs\n", "kde-linux_@v.img\n"));
+    t.file(
+        "/etc/sysupdate.d/50-root-x86-64-erofs.transfer",
+        KDE_EROFS.replace("kde-linux_@v.erofs\n", "kde-linux_@v.img\n"),
+    );
     let d = kde_input_read(&t, KDE_MOUNTINFO, true).unwrap();
-    let v = Obj::new().set("boot", Obj::new().set("sysupdate", d.json.clone())).build();
-    assert!(refusal(&v).is_some_and(|r| r.contains("MatchPattern=kde-linux_@v.erofs")), "{:?}", refusal(&v));
+    let v = Obj::new()
+        .set("boot", Obj::new().set("sysupdate", d.json.clone()))
+        .build();
+    assert!(
+        refusal(&v).is_some_and(|r| r.contains("MatchPattern=kde-linux_@v.erofs")),
+        "{:?}",
+        refusal(&v)
+    );
     // No transfers at all: nothing.
     let t = Tree::new("sysupdate-none");
     t.file("/etc/os-release", "ID=debian\nVERSION_ID=13\n");
@@ -526,26 +636,52 @@ fn partition_targets_and_usrhash() {
     let kernel = "[Source]\nType=url-file\nPath=x\nMatchPattern=gnomeos_@v.efi\n[Target]\nType=regular-file\nPath=/EFI/Linux\nPathRelativeTo=boot\nMatchPattern=gnomeos_@v+@l-@d.efi gnomeos_@v+@l.efi gnomeos_@v.efi\nTriesLeft=3\nInstancesMax=2\n";
     let hash = "a".repeat(64);
     let safe = pe(&[
-        (".sdmagic", b"#### LoaderInfo: systemd-stub 258.1 ####\0".to_vec()),
+        (
+            ".sdmagic",
+            b"#### LoaderInfo: systemd-stub 258.1 ####\0".to_vec(),
+        ),
         (".osrel", b"ID=org.gnome.os\nIMAGE_VERSION=51.1\n".to_vec()),
         (".cmdline", format!("rw quiet usrhash={hash}").into_bytes()),
         (".initrd", vec![0x28, 0xb5, 0x2f, 0xfd]),
         (".linux", vec![0u8; 0x400]),
         (".profile", b"ID=safe\nTITLE=Safe mode\n".to_vec()),
-        (".cmdline", format!("rw nomodeset usrhash={hash}").into_bytes()),
+        (
+            ".cmdline",
+            format!("rw nomodeset usrhash={hash}").into_bytes(),
+        ),
     ]);
-    t.file("/usr/lib/os-release", "ID=org.gnome.os\nVERSION_ID=51\nIMAGE_ID=gnomeos\nIMAGE_VERSION=51.1\n")
-        .file("/usr/lib/sysupdate.d/81-gnomeos-usr.transfer", usr)
-        .file("/usr/lib/sysupdate.d/80-gnomeos-usr-verity.transfer", verity)
-        .file("/usr/lib/sysupdate.d/90-gnomeos-kernel.transfer", kernel)
-        .file("/efi/EFI/Linux/gnomeos_51.1.efi", &safe)
-        .file("/efi/EFI/Linux/gnomeos_51.2+3-0.efi", sample::uki("ID=org.gnome.os\nIMAGE_VERSION=51.2\n", "rw usrhash=bb", "6.18.1", true))
-        .file("/efi/EFI/Linux/gnomeos_51.1.efi.extra.d/nvidia.addon.efi", addon("nvidia-drm.modeset=1"));
+    t.file(
+        "/usr/lib/os-release",
+        "ID=org.gnome.os\nVERSION_ID=51\nIMAGE_ID=gnomeos\nIMAGE_VERSION=51.1\n",
+    )
+    .file("/usr/lib/sysupdate.d/81-gnomeos-usr.transfer", usr)
+    .file(
+        "/usr/lib/sysupdate.d/80-gnomeos-usr-verity.transfer",
+        verity,
+    )
+    .file("/usr/lib/sysupdate.d/90-gnomeos-kernel.transfer", kernel)
+    .file("/efi/EFI/Linux/gnomeos_51.1.efi", &safe)
+    .file(
+        "/efi/EFI/Linux/gnomeos_51.2+3-0.efi",
+        sample::uki(
+            "ID=org.gnome.os\nIMAGE_VERSION=51.2\n",
+            "rw usrhash=bb",
+            "6.18.1",
+            true,
+        ),
+    )
+    .file(
+        "/efi/EFI/Linux/gnomeos_51.1.efi.extra.d/nvidia.addon.efi",
+        addon("nvidia-drm.modeset=1"),
+    );
     let usr_t = "8484680c-9521-48c6-9c11-b0720656f69e";
     let ver_t = "77ff5f63-e7b6-4633-acf4-1565b864c0e6";
     let part = |dev: &str, label: &str, ty: &str, ro: bool| Part {
         device: dev.into(),
-        partuuid: Some(format!("0000000{}-0000-4000-8000-000000000000", &dev[dev.len() - 1..])),
+        partuuid: Some(format!(
+            "0000000{}-0000-4000-8000-000000000000",
+            &dev[dev.len() - 1..]
+        )),
         partlabel: label.into(),
         type_guid: ty.into(),
         size_bytes: Some(1 << 30),
@@ -557,7 +693,12 @@ fn partition_targets_and_usrhash() {
         part("vda3", "gnomeos_usr_51.1", usr_t, true),
         part("vda4", "_empty", ver_t, false),
         part("vda5", "gnomeos_usr_empty", usr_t, false),
-        part("vda6", "root", "4f68bce3-e8cd-4db1-96e7-fbcaf984b709", false),
+        part(
+            "vda6",
+            "root",
+            "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+            false,
+        ),
     ];
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let os = crate::osrel::read(&sys);
@@ -580,12 +721,24 @@ fn partition_targets_and_usrhash() {
     .unwrap();
     assert!(d.kdelinux.is_none());
     let tr = d.json.get("transfers").and_then(Value::as_array).unwrap();
-    let inst = |i: usize| tr[i].get("instances").and_then(Value::as_array).unwrap().clone();
+    let inst = |i: usize| {
+        tr[i]
+            .get("instances")
+            .and_then(Value::as_array)
+            .unwrap()
+            .clone()
+    };
     // usr-verity: vda2 (51.1) and the empty slot vda4.
     let v = inst(0);
     let got: Vec<(&str, Option<&str>, bool)> = v
         .iter()
-        .map(|x| (st(x, &["device"]).unwrap(), st(x, &["version"]), x.get("empty") == Some(&Value::Bool(true))))
+        .map(|x| {
+            (
+                st(x, &["device"]).unwrap(),
+                st(x, &["version"]),
+                x.get("empty") == Some(&Value::Bool(true)),
+            )
+        })
         .collect();
     assert_eq!(got, [("vda2", Some("51.1"), false), ("vda4", None, true)]);
     assert_eq!(st(&tr[0], &["target", "partition_type_guid"]), Some(ver_t));
@@ -599,22 +752,45 @@ fn partition_targets_and_usrhash() {
         .collect();
     assert_eq!(got, [("vda3", Some("51.1")), ("vda5", Some("empty"))]);
     assert_eq!(u[0].get("read_only"), Some(&Value::Bool(true)));
-    assert_eq!(st(&u[0], &["partuuid"]), Some("00000003-0000-4000-8000-000000000000"));
+    assert_eq!(
+        st(&u[0], &["partuuid"]),
+        Some("00000003-0000-4000-8000-000000000000")
+    );
     // The UKIs on /efi (PathRelativeTo=boot, no XBOOTLDR): usrhash per UKI
     // and per profile; the addon in extra.d.
     let ukis = d.json.get("ukis").and_then(Value::as_array).unwrap();
     assert_eq!(ukis.len(), 2);
     assert_eq!(st(&ukis[0], &["usrhash"]), Some(hash.as_str()));
-    assert_eq!(st(&ukis[0], &["profiles", "0", "profile"]), Some("ID=safe\nTITLE=Safe mode"));
-    assert_eq!(st(&ukis[0], &["profiles", "0", "cmdline"]), Some(format!("rw nomodeset usrhash={hash}").as_str()));
-    assert_eq!(st(&ukis[0], &["profiles", "0", "usrhash"]), Some(hash.as_str()));
-    assert_eq!(st(&ukis[0], &["extra_d", "files", "0", "cmdline"]), Some("nvidia-drm.modeset=1"));
+    assert_eq!(
+        st(&ukis[0], &["profiles", "0", "profile"]),
+        Some("ID=safe\nTITLE=Safe mode")
+    );
+    assert_eq!(
+        st(&ukis[0], &["profiles", "0", "cmdline"]),
+        Some(format!("rw nomodeset usrhash={hash}").as_str())
+    );
+    assert_eq!(
+        st(&ukis[0], &["profiles", "0", "usrhash"]),
+        Some(hash.as_str())
+    );
+    assert_eq!(
+        st(&ukis[0], &["extra_d", "files", "0", "cmdline"]),
+        Some("nvidia-drm.modeset=1")
+    );
     assert_eq!(st(&ukis[1], &["usrhash"]), Some("bb"));
     assert_eq!(ukis[1].get("tries_left").and_then(Value::as_u64), Some(3));
     // 51.2's UKI came before its usr slots: missing from both.
     let vs = d.json.get("versions").and_then(Value::as_array).unwrap();
-    let v512 = vs.iter().find(|v| st(v, &["version"]) == Some("51.2")).unwrap();
-    assert_eq!(v512.get("missing_from").and_then(Value::as_array).map(Vec::len), Some(2));
+    let v512 = vs
+        .iter()
+        .find(|v| st(v, &["version"]) == Some("51.2"))
+        .unwrap();
+    assert_eq!(
+        v512.get("missing_from")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
 }
 
 #[test]
@@ -630,7 +806,10 @@ fn add_to_boot_marks_prebuilt_and_type2() {
     assert_eq!(st(&b, &["initramfs", "generator"]), Some("prebuilt"));
     assert_eq!(st(&b, &["initramfs", "in"]), Some("uki"));
     assert_eq!(b.at(&["loader", "type2"]), Some(&Value::Bool(true)));
-    assert_eq!(st(&b, &["loader", "ukis", "1"]), Some(format!("EFI/Linux/kde-linux_{V2}.efi").as_str()));
+    assert_eq!(
+        st(&b, &["loader", "ukis", "1"]),
+        Some(format!("EFI/Linux/kde-linux_{V2}.efi").as_str())
+    );
     assert!(b.get("sysupdate").is_some());
     let plain = Obj::new().set("x", 1u64).build();
     assert_eq!(add_to_boot(plain.clone(), None), plain);

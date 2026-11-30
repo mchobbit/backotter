@@ -43,7 +43,10 @@ fn tree() -> Tree {
         .dir(&format!("/etc.mstack.v/etc_{V2}.mstack/rw/data"))
         .symlink(&format!("/etc.mstack.v/etc_{V2}.mstack/layer@0"), LAYER0)
         .dir("/@system/.etc.1763990000")
-        .file(&format!("/@system/boot/EFI/Linux/kde-linux_{V1}+3.efi"), "u")
+        .file(
+            &format!("/@system/boot/EFI/Linux/kde-linux_{V1}+3.efi"),
+            "u",
+        )
         .file(&format!("/@system/boot/EFI/Linux/kde-linux_{V2}.efi"), "u")
         .file("/@system/boot/EFI/BOOT/BOOTX64.EFI", "b")
         .file("/@system/boot/EFI/systemd/systemd-bootx64.efi", "b");
@@ -54,7 +57,9 @@ fn tree() -> Tree {
 /// for a subvolume root's 256 (a test can't make a subvolume).
 fn script(t: &Tree, w: &Want) -> String {
     use std::os::unix::fs::MetadataExt;
-    let ino = std::fs::metadata(t.p("/@system/.etc.1763990000")).unwrap().ino();
+    let ino = std::fs::metadata(t.p("/@system/.etc.1763990000"))
+        .unwrap()
+        .ino();
     check_script(&t.p("/").to_string_lossy(), w).replace("\nsv=256\n", &format!("\nsv={ino}\n"))
 }
 
@@ -63,7 +68,12 @@ fn check_passes_on_a_whole_tree() {
     let t = tree();
     let (ok, out, err) = run(&script(&t, &want()));
     assert!(ok, "{out}{err}");
-    assert!(out.contains(&format!("2 UKIs, each with its image file; the booted version {V2}")), "{out}");
+    assert!(
+        out.contains(&format!(
+            "2 UKIs, each with its image file; the booted version {V2}"
+        )),
+        "{out}"
+    );
     // The real script asks for inode 256.
     assert!(check_script("/t", &want()).contains("\nsv=256\n"));
 }
@@ -90,7 +100,8 @@ fn check_fails_on_each_mismatch() {
         (
             "the booted version 202611270255 has no UKI on the restored ESP",
             Box::new(|t: &Tree| {
-                std::fs::remove_file(t.p(&format!("/@system/boot/EFI/Linux/kde-linux_{V2}.efi"))).unwrap();
+                std::fs::remove_file(t.p(&format!("/@system/boot/EFI/Linux/kde-linux_{V2}.efi")))
+                    .unwrap();
             }),
             Box::new(|_: &mut Want| {}),
         ),
@@ -156,7 +167,10 @@ fn check_fails_on_a_plain_directory_for_a_subvolume() {
     let t = tree();
     let (ok, _, err) = run(&check_script(&t.p("/").to_string_lossy(), &want()));
     assert!(!ok);
-    assert!(err.contains("@system/.etc.1763990000 isn't a subvolume"), "{err}");
+    assert!(
+        err.contains("@system/.etc.1763990000 isn't a subvolume"),
+        "{err}"
+    );
 }
 
 /// A half version the dump had (not the booted one): a warning, kept.
@@ -169,15 +183,32 @@ fn check_warns_on_a_known_half_version() {
     w.halves = vec![V1.into()];
     let (ok, out, err) = run(&script(&t, &w));
     assert!(ok, "{out}{err}");
-    assert!(err.contains(&format!("kdelinux: warning: kde-linux_{V1}+3.efi: version {V1} has no kde-linux_{V1}.erofs")), "{err}");
+    assert!(
+        err.contains(&format!(
+            "kdelinux: warning: kde-linux_{V1}+3.efi: version {V1} has no kde-linux_{V1}.erofs"
+        )),
+        "{err}"
+    );
 }
 
 #[test]
 fn uki_versions() {
-    assert_eq!(uki_version(&format!("EFI/Linux/kde-linux_{V1}+3.efi")).as_deref(), Some(V1));
-    assert_eq!(uki_version(&format!("kde-linux_{V2}+2-0.efi")).as_deref(), Some(V2));
-    assert_eq!(uki_version(&format!("kde-linux_{V2}+0-3.efi")).as_deref(), Some(V2));
-    assert_eq!(uki_version(&format!("kde-linux_{V2}.efi")).as_deref(), Some(V2));
+    assert_eq!(
+        uki_version(&format!("EFI/Linux/kde-linux_{V1}+3.efi")).as_deref(),
+        Some(V1)
+    );
+    assert_eq!(
+        uki_version(&format!("kde-linux_{V2}+2-0.efi")).as_deref(),
+        Some(V2)
+    );
+    assert_eq!(
+        uki_version(&format!("kde-linux_{V2}+0-3.efi")).as_deref(),
+        Some(V2)
+    );
+    assert_eq!(
+        uki_version(&format!("kde-linux_{V2}.efi")).as_deref(),
+        Some(V2)
+    );
     assert_eq!(uki_version("kde-linux_.efi"), None);
     assert_eq!(uki_version("other_1.efi"), None);
     assert_eq!(uki_version(&format!("kde-linux_{V2}.conf")), None);

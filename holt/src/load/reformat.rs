@@ -1517,7 +1517,11 @@ mod tests {
         ))
         .unwrap();
         let p = &work_out(&kde, &re(&[("/", "xfs")])).problems[0];
-        assert!(p.text.contains("--reformat isn't built for KDE Linux"), "{}", p.text);
+        assert!(
+            p.text.contains("--reformat isn't built for KDE Linux"),
+            "{}",
+            p.text
+        );
         // Not about one mount: mount and type are there, null.
         let p = &work_out(&nixos, &re(&[("/", "xfs")])).problems[0];
         assert_eq!(

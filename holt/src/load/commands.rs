@@ -7197,8 +7197,8 @@ impl Builder<'_> {
                         .map(|(p, ss)| p.sectors * ss)
                 })
                 .collect();
-            let part = (parts.len() == devs.len() && !parts.is_empty())
-                .then(|| parts.iter().sum::<u64>());
+            let part =
+                (parts.len() == devs.len() && !parts.is_empty()).then(|| parts.iter().sum::<u64>());
             let fs_total = if devs.len() > 1 {
                 sb.get("total_bytes").and_then(Value::as_u64)
             } else {

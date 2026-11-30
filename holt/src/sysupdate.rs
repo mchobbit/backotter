@@ -274,8 +274,7 @@ fn tokens(pat: &str) -> Vec<Tok> {
 /// Whether V is a version sysupdate takes: letters, digits and `.,_-+`.
 fn valid_version(v: &str) -> bool {
     !v.is_empty()
-        && v
-            .bytes()
+        && v.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b".,_-+".contains(&c))
 }
 
@@ -413,14 +412,26 @@ pub(crate) fn dps_type(name: &str, arch: &str) -> Option<String> {
         ("usr-x86-64", "8484680c-9521-48c6-9c11-b0720656f69e"),
         ("root-x86-64-verity", "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5"),
         ("usr-x86-64-verity", "77ff5f63-e7b6-4633-acf4-1565b864c0e6"),
-        ("root-x86-64-verity-sig", "41092b05-9fc8-4523-994f-2def0408b176"),
-        ("usr-x86-64-verity-sig", "e7bb33fb-06cf-4e81-8273-e543b413e2e2"),
+        (
+            "root-x86-64-verity-sig",
+            "41092b05-9fc8-4523-994f-2def0408b176",
+        ),
+        (
+            "usr-x86-64-verity-sig",
+            "e7bb33fb-06cf-4e81-8273-e543b413e2e2",
+        ),
         ("root-arm64", "b921b045-1df0-41c3-af44-4c6f280d3fae"),
         ("usr-arm64", "b0e01050-ee5f-4390-949a-9101b17104e9"),
         ("root-arm64-verity", "df3300ce-d69f-4c92-978c-9bfb0f38d820"),
         ("usr-arm64-verity", "6e11a4e7-fbca-4ded-b9e9-e1a512bb664e"),
-        ("root-arm64-verity-sig", "6db69de6-29f4-4758-a7a5-962190f00ce3"),
-        ("usr-arm64-verity-sig", "c23ce4ff-44bd-4b00-b2d4-b41b3419e02a"),
+        (
+            "root-arm64-verity-sig",
+            "6db69de6-29f4-4758-a7a5-962190f00ce3",
+        ),
+        (
+            "usr-arm64-verity-sig",
+            "c23ce4ff-44bd-4b00-b2d4-b41b3419e02a",
+        ),
         ("esp", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
         ("xbootldr", "bc13c2ff-59e6-4262-a352-b275fd6f7172"),
         ("linux-generic", "0fc63daf-8483-4772-8e79-3d69d8477de4"),
@@ -486,9 +497,17 @@ impl Input<'_> {
                 .or_else(|| self.esps.first().map(|e| e.1.clone()))?,
             _ => return None,
         };
-        let joined = format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'));
+        let joined = format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        );
         let joined = joined.trim_end_matches('/').to_string();
-        Some(if joined.is_empty() { "/".into() } else { joined })
+        Some(if joined.is_empty() {
+            "/".into()
+        } else {
+            joined
+        })
     }
 
     /// Whether DIR is on an ESP or the XBOOTLDR (where UKIs are).
@@ -654,7 +673,9 @@ impl Addon {
             .set("cmdline", self.cmdline.clone())
             .set(
                 "usrhash",
-                self.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash")),
+                self.cmdline
+                    .as_deref()
+                    .and_then(|c| cmdline_arg(c, "usrhash")),
             )
             .set("stub", self.stub.clone())
             .build()
@@ -768,8 +789,14 @@ impl UkiFile {
                     .set("variant_id", os("VARIANT_ID")),
             )
             .set("cmdline", self.cmdline())
-            .set("usrhash", self.cmdline().and_then(|c| cmdline_arg(c, "usrhash")))
-            .set("roothash", self.cmdline().and_then(|c| cmdline_arg(c, "roothash")))
+            .set(
+                "usrhash",
+                self.cmdline().and_then(|c| cmdline_arg(c, "usrhash")),
+            )
+            .set(
+                "roothash",
+                self.cmdline().and_then(|c| cmdline_arg(c, "roothash")),
+            )
             .set("kernel", u.and_then(|u| u.kernel.clone()))
             .set("stub", u.and_then(|u| u.stub.clone()))
             .set(
@@ -898,7 +925,10 @@ fn transfer_json(r: &Read, os: Option<&OsRelease>, arch: &str) -> Value {
                 .set("path_relative_to", t.get("Target", "PathRelativeTo"))
                 .set("dir", r.dir.clone())
                 .set("match_pattern", t.target_patterns())
-                .set("match_partition_type", t.get("Target", "MatchPartitionType"))
+                .set(
+                    "match_partition_type",
+                    t.get("Target", "MatchPartitionType"),
+                )
                 .set(
                     "partition_type_guid",
                     t.get("Target", "MatchPartitionType")
@@ -1004,7 +1034,10 @@ pub(crate) fn read(sys: &Sys, inp: &Input<'_>) -> Option<Dump> {
                 .set("booted", booted.as_deref() == Some(v.as_str()))
                 .set("newest", versions.first() == Some(v))
                 .set("protected", protected.iter().any(|p| p == v))
-                .set("in", inn.iter().map(|r| r.t.file.as_str()).collect::<Vec<_>>())
+                .set(
+                    "in",
+                    inn.iter().map(|r| r.t.file.as_str()).collect::<Vec<_>>(),
+                )
                 // A transfer that has instances but not this version's.
                 .set(
                     "missing_from",
@@ -1257,7 +1290,11 @@ fn kdelinux_read(
     let image_versions: Vec<String> = images.iter().map(|i| version_of(i)).collect();
     let mut halves: Vec<Value> = Vec::new();
     for u in ukis {
-        if !image_versions.contains(&u.m.version) && !halves.iter().any(|h| h.get("version").and_then(Value::as_str) == Some(u.m.version.as_str())) {
+        if !image_versions.contains(&u.m.version)
+            && !halves
+                .iter()
+                .any(|h| h.get("version").and_then(Value::as_str) == Some(u.m.version.as_str()))
+        {
             halves.push(
                 Obj::new()
                     .set("version", u.m.version.as_str())
@@ -1307,7 +1344,8 @@ fn kdelinux_read(
         .filter(|e| e.starts_with("@kde-linux_debug_"))
         .cloned()
         .collect();
-    let layer0 = booted.and_then(|v| sys.readlink(&at(&format!("{MSTACK_DIR}/etc_{v}.mstack/layer@0"))));
+    let layer0 =
+        booted.and_then(|v| sys.readlink(&at(&format!("{MSTACK_DIR}/etc_{v}.mstack/layer@0"))));
     let top_dev = top_mount.and_then(|m| (inp.device)(m));
     let esp_mount = esp.as_ref().and_then(|(_, at_)| {
         inp.mounts

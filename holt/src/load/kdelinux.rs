@@ -296,7 +296,10 @@ impl Builder<'_> {
     pub(crate) fn kdelinux_source_at(&self, at: &str) -> Option<String> {
         let k = of(&self.layout.v)?;
         if at == ESP_AT {
-            return k.at(&["esp", "mounted_at"]).and_then(Value::as_str).map(str::to_string);
+            return k
+                .at(&["esp", "mounted_at"])
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
         if at == "/" {
             return s(k, "top");
@@ -316,8 +319,17 @@ impl Builder<'_> {
             .arr(&["storage", "mounts"])
             .iter()
             .rev()
-            .find(|m| s(m, "target").as_deref() == Some(top.as_str()) && s(m, "fstype").as_deref() == Some("btrfs"))
-            .map(|m| format!("{},{}", s(m, "options").unwrap_or_default(), s(m, "super_options").unwrap_or_default()))
+            .find(|m| {
+                s(m, "target").as_deref() == Some(top.as_str())
+                    && s(m, "fstype").as_deref() == Some("btrfs")
+            })
+            .map(|m| {
+                format!(
+                    "{},{}",
+                    s(m, "options").unwrap_or_default(),
+                    s(m, "super_options").unwrap_or_default()
+                )
+            })
             .unwrap_or_default();
         let compress: Vec<&str> = src_opts
             .split(',')
@@ -338,7 +350,10 @@ impl Builder<'_> {
                 s(k, "top_device").unwrap_or_else(|| "a device the dump doesn't name".into())
             )),
         }
-        let esp = k.at(&["esp", "device"]).and_then(Value::as_str).map(str::to_string);
+        let esp = k
+            .at(&["esp", "device"])
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let ty = esp
             .as_deref()
             .and_then(|d| self.layout.content(d))
@@ -359,7 +374,8 @@ impl Builder<'_> {
     /// what the plan should say (notes).
     fn kdelinux_problems(&mut self, k: &Value) {
         for r in strs(k.get("refusals")) {
-            self.problems.push(format!("the dump refused this system: {r}"));
+            self.problems
+                .push(format!("the dump refused this system: {r}"));
         }
         if k.get("restored_marker_present") == Some(&Value::Bool(false)) {
             self.problems.push(format!(
@@ -389,7 +405,8 @@ impl Builder<'_> {
             }
         }
         if !self.layout.uefi() {
-            self.problems.push("KDE Linux with BIOS boot isn't restored: it boots UEFI only".into());
+            self.problems
+                .push("KDE Linux with BIOS boot isn't restored: it boots UEFI only".into());
         }
         if self.opts.new_uuids {
             self.problems.push("KDE Linux with --new-uuids isn't restored in version 1: nothing names a UUID (gpt-auto finds the root and the ESP by partition type), but no test has tried it yet".into());
@@ -409,7 +426,9 @@ impl Builder<'_> {
         }
         self.kdelinux_fit(k);
         if let Some(fs) = self.kdelinux_fs(k) {
-            if !self.btrfs_squota(&fs) && fs.get("quota_enabled").and_then(Value::as_bool) == Some(true) {
+            if !self.btrfs_squota(&fs)
+                && fs.get("quota_enabled").and_then(Value::as_bool) == Some(true)
+            {
                 self.notes.push("KDE Linux: the source's btrfs has full qgroups, not simple quotas (kde-linux-btrfs.service turns simple quotas on at every boot): restored as the source had them".into());
             }
         }
@@ -420,7 +439,10 @@ impl Builder<'_> {
                 if d.at(&["dm", "target"]).and_then(Value::as_str) != Some("crypt") {
                     continue;
                 }
-                let name = d.at(&["dm", "dm_name"]).and_then(Value::as_str).unwrap_or_default();
+                let name = d
+                    .at(&["dm", "dm_name"])
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let g = checks::GPT_AUTO_LUKS_NAME;
                 if name == g {
                     self.notes.push(format!("KDE Linux: the LUKS volume (gpt-auto's {g}, no crypttab) gets a new header with the source's UUID, label and parameters, and is opened as {g} for the restore; its passphrase is asked for anew (no TPM2 or FIDO2 token is lost: the installer enrols none)"));
@@ -430,7 +452,12 @@ impl Builder<'_> {
             }
         }
         // The loader's variables load doesn't restore (efi.rs records them).
-        let li = self.layout.v.at(&["boot", "efi", "loader_interface"]).cloned().unwrap_or(Value::Null);
+        let li = self
+            .layout
+            .v
+            .at(&["boot", "efi", "loader_interface"])
+            .cloned()
+            .unwrap_or(Value::Null);
         if let Some(d) = s(&li, "loader_entry_default").filter(|d| !d.is_empty()) {
             self.notes.push(format!("KDE Linux: the source's systemd-boot default was set to {d} (LoaderEntryDefault, `bootctl set-default`), which isn't restored: the restored machine boots the newest version until it's set again"));
         }
@@ -449,9 +476,16 @@ impl Builder<'_> {
             .iter()
             .filter_map(|i| i.get("size").and_then(Value::as_u64))
             .sum();
-        let Some(mut dev) = s(k, "top_device").map(|d| self.kname(&d)) else { return };
+        let Some(mut dev) = s(k, "top_device").map(|d| self.kname(&d)) else {
+            return;
+        };
         for _ in 0..4 {
-            if self.layout.disks.iter().any(|d| d.parts.iter().any(|p| p.name == dev)) {
+            if self
+                .layout
+                .disks
+                .iter()
+                .any(|d| d.parts.iter().any(|p| p.name == dev))
+            {
                 break;
             }
             match self.layout.slaves(&dev).first() {

@@ -550,7 +550,9 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(kde))).is_ok());
         assert!(check_supported(Some(&parse("ID=kde-linux\nVERSION_ID=202701010255\n"))).is_ok());
         // Not KDE neon, nor a derivative by its ID_LIKE.
-        assert!(check_supported(Some(&parse("ID=kdeos\nID_LIKE=kde-linux\nVERSION_ID=1\n"))).is_err());
+        assert!(
+            check_supported(Some(&parse("ID=kdeos\nID_LIKE=kde-linux\nVERSION_ID=1\n"))).is_err()
+        );
         // Linux Mint 22.x; not 21, and not Mint's Debian edition (LMDE).
         let mint = parse("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.3\"\n");
         assert!(check_supported(Some(&mint)).is_ok());

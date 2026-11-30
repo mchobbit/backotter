@@ -1189,11 +1189,7 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// such as /dev/shm, which is pseudo): those mounts stay sources of their
 /// own.  The path is the kernel's (`d_path`, no symlinks); of several
 /// mounts at one target, the later (the one on top) holds it.
-fn loop_holder<'a>(
-    ctx: &Ctx<'_>,
-    m: &Mount,
-    layout: &[&'a Mount],
-) -> Option<(&'a Mount, String)> {
+fn loop_holder<'a>(ctx: &Ctx<'_>, m: &Mount, layout: &[&'a Mount]) -> Option<(&'a Mount, String)> {
     let d = ctx.by_devno(&m.devno)?;
     if d.b.kind != Kind::Loop {
         return None;
@@ -1220,10 +1216,7 @@ fn loop_holder<'a>(
 /// kept as a file, whose bytes a backup of the filesystem holding it
 /// already has.  (KDE Linux's /usr is one, though an erofs view isn't a
 /// layout mount anyway, `erofs_view`.)
-fn loop_aliases<'a>(
-    ctx: &Ctx<'_>,
-    mounts: &[&'a Mount],
-) -> Vec<(&'a Mount, &'a Mount, String)> {
+fn loop_aliases<'a>(ctx: &Ctx<'_>, mounts: &[&'a Mount]) -> Vec<(&'a Mount, &'a Mount, String)> {
     mounts
         .iter()
         .filter_map(|m| {

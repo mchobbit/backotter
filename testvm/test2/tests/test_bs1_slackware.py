@@ -523,7 +523,7 @@ class Common(Base):
 
 @unittest.skipUnless(BASH, "needs bash")
 class RcM(Base):
-    """bs1-verify waits for rc.M, which goes on after sshd is up."""
+    """bs1-verify and bs1-backup wait for rc.M, which goes on after sshd is up."""
 
     def setUp(self):
         super().setUp()
@@ -539,9 +539,10 @@ class RcM(Base):
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
 
     def lib(self):
-        v = BS1 / "bs1-verify"
+        # bs1-common's, which bs1-backup's baseline waits for too.
+        v = BS1 / "bs1-common"
         rc = function(v, "rc_m_running", [("/proc/[0-9]*", f"{self.proc}/[0-9]*")])
-        return f'FREEBSD=\nRC_M="{self.rc_m}"\n{rc}\n{function(v, "system_settled")}\n'
+        return f'RC_M="{self.rc_m}"\n{rc}\n{function(v, "system_settled")}\n'
 
     def test_running(self):
         self.ps(40, ["/bin/sh", str(self.rc_m), "multi"])

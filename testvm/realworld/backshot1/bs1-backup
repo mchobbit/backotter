@@ -453,6 +453,18 @@ else
 fi
 
 step "the baseline"
+# Once the boot is over, as bs1-verify's checks are (system_settled in
+# bs1-common): a unit that fails late in the boot, as
+# systemd-networkd-wait-online does at its 120 s timeout, is then in both
+# boots' failed units, not only the restored one's, and the manifest misses
+# no churn of the boot's last minutes (vanilla-3.0-20261201-160009).  A boot
+# that doesn't finish in 5 min is said and the backup goes on: bs1-verify's
+# comparison then shows what failed after.
+if state=$(system_settled); then
+    say "the boot is over: $state"
+else
+    say "the boot hadn't finished after 5 min (${state}): the baseline's failed units are this moment's"
+fi
 B=$RUN/baseline
 package_list >"$B/packages.txt"
 # AerynOS has no efibootmgr: bs1-efi reads the same entries from efivarfs.

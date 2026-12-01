@@ -542,6 +542,54 @@ swap_names() {
     done | LC_ALL=C sort
 }
 
+# system_settled: wait, up to 5 min, for the boot to finish, and say how
+# it ended: systemd's is-system-running once it's running or degraded (no
+# job left: a unit that times out, such as systemd-networkd-wait-online's
+# 120 s, has failed by then), FreeBSD's /etc/rc or Slackware's rc.M once
+# it's done; no-systemd at once on any other init.  "unknown" (or the state
+# it was still in) and false if the boot didn't finish by then.  bs1-backup
+# waits for it before its baseline, bs1-verify before its checks, so both
+# boots' failed units and churn are counted at the same point: a baseline
+# taken while the source was still "starting" missed a unit that failed a
+# minute later, and the restored boot had it (vanilla-3.0-20261201-160009).
+#
+# Slackware's sshd starts (rc.inet2) before rc.M is through, and rc.M goes
+# on to write files the manifest compares: the boot is finished when no
+# rc.M runs.  Its dots escaped, so that grep's own command line, with the
+# pattern in it, doesn't match.
+rc_m_running() { grep -qsE -e "${RC_M//./\\.}" /proc/[0-9]*/cmdline; }
+RC_M=/etc/rc.d/rc.M
+# FreeBSD: /etc/rc runs every rc.d script at boot (sshd among them, so the
+# controller can get in before the rest), as "/bin/sh /etc/rc autoboot".
+bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 == "/etc/rc" { f = 1 } END { exit !f }'; }
+system_settled() {
+    local s=''
+    if [[ $OSTYPE == freebsd* ]]; then
+        for _ in $(seq 60); do
+            bsd_rc_running || { echo rc-finished; return 0; }
+            sleep 5
+        done
+        echo unknown
+        return 1
+    fi
+    if ! command -v systemctl >/dev/null && [[ -e $RC_M ]]; then
+        for _ in $(seq 60); do
+            rc_m_running || { echo rc.M-finished; return 0; }
+            sleep 5
+        done
+        echo unknown
+        return 1
+    fi
+    command -v systemctl >/dev/null || { echo no-systemd; return 0; }
+    for _ in $(seq 60); do
+        s=$(systemctl is-system-running 2>/dev/null)
+        [[ $s == running || $s == degraded ]] && { echo "$s"; return 0; }
+        sleep 5
+    done
+    echo "${s:-unknown}"
+    return 1
+}
+
 failed_units() {
     if command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort

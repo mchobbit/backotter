@@ -95,42 +95,6 @@ check() {       # check WHAT COMMAND...
 }
 trap drop_tree EXIT
 
-# Slackware's sshd starts (rc.inet2) before rc.M is through, and rc.M goes
-# on to write files the manifest compares: the boot is finished when no
-# rc.M runs.  Its dots escaped, so that grep's own command line, with the
-# pattern in it, doesn't match.
-rc_m_running() { grep -qsE -e "${RC_M//./\\.}" /proc/[0-9]*/cmdline; }
-RC_M=/etc/rc.d/rc.M
-# FreeBSD: /etc/rc runs every rc.d script at boot (sshd among them, so the
-# controller can get in before the rest), as "/bin/sh /etc/rc autoboot".
-bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 == "/etc/rc" { f = 1 } END { exit !f }'; }
-system_settled() {
-    local s= i
-    if [[ -n $FREEBSD ]]; then
-        for i in $(seq 60); do
-            bsd_rc_running || { echo rc-finished; return 0; }
-            sleep 5
-        done
-        echo unknown
-        return 1
-    fi
-    if ! command -v systemctl >/dev/null && [[ -e $RC_M ]]; then
-        for i in $(seq 60); do
-            rc_m_running || { echo rc.M-finished; return 0; }
-            sleep 5
-        done
-        echo unknown
-        return 1
-    fi
-    command -v systemctl >/dev/null || { echo no-systemd; return 0; }
-    for i in $(seq 60); do
-        s=$(systemctl is-system-running 2>/dev/null)
-        [[ $s == running || $s == degraded ]] && { echo "$s"; return 0; }
-        sleep 5
-    done
-    echo "${s:-unknown}"
-    return 1
-}
 # The updaters stopped for this boot, then: did one run since it started?
 hold_updates() {
     local u t
@@ -313,6 +277,8 @@ check "this isn't the rescue stick" test ! -f "$MARKER"
 check "the boot finished" test "$state" != unknown
 [[ -z $cron_at_boot ]] || check "cron was running at this boot (rc started it; a held cron came back)" test "$cron_at_boot" = running
 failed_units >"$ATTEMPT/failed-units-after.txt"
+# Only those failing now that didn't before: a unit that failed at both
+# boots isn't the restore's.
 new_failed=$(comm -13 "$RUN/baseline/failed-units.txt" "$ATTEMPT/failed-units-after.txt")
 [[ -z $new_failed ]] || say "failed since the backup: $new_failed"
 check "no unit fails that didn't before the backup" test -z "$new_failed"

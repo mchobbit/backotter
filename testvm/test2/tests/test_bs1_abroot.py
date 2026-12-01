@@ -455,6 +455,45 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertNotIn("Proxmox VE", out)
 
+    def test_session_vlogs_are_expected(self):
+        # vso's checks of its pico container log to the home's .vlogs/ID/
+        # each minute: a new log.HH:MM:SS.json, log.json rewritten
+        # (vanilla-3.0-20261201-160009).
+        put(self.root, "var/home/m/.vlogs/7f3a/log.json", '{"level":"error","message":"container not found"}\n')
+        put(self.root, "var/home/m/.vlogs/7f3a/log.16:59:49.json", "{}\n")
+        a = self.manifest("a.tsv")
+        put(self.root, "var/home/m/.vlogs/7f3a/log.17:00:49.json", "{}\n")
+        put(self.root, "var/home/m/.vlogs/7f3a/log.17:01:49.json", "{}\n")
+        put(self.root, "var/home/m/.vlogs/9b2c/log.json", "{}\n")
+        self.touch("var/home/m/.vlogs/7f3a/log.json", '{"level":"error","message":"container not found"}\n' * 3)
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ABRoot: added or changed by the session's tooling: var/home/*/.vlogs/*", out)
+        self.assertIn("added: 4, of which unexpected: 0", out)
+        # One gone after the restore is still the restore's loss.
+        (self.root / "var/home/m/.vlogs/7f3a/log.16:59:49.json").unlink()
+        rc, out = self.compare(a, self.manifest("c.tsv"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: var/home/m/.vlogs/7f3a/log.16:59:49.json", out)
+        # Only under .vlogs/: another file of the home's is compared as before.
+        put(self.root, "var/home/m/.vlogs/7f3a/log.16:59:49.json", "{}\n")
+        put(self.root, "var/home/m/vlogs.json", "{}\n")
+        rc, out = self.after(("var/home/m/vlogs.json", "x\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: var/home/m/vlogs.json", out)
+
+    def test_session_vlogs_only_on_abroot(self):
+        (self.root / "usr/share/abroot/abroot.json").unlink()
+        put(self.root, "var/home/m/.vlogs/7f3a/log.json", "{}\n")
+        a = self.manifest("a.tsv")
+        put(self.root, "var/home/m/.vlogs/7f3a/log.17:00:49.json", "{}\n")
+        self.touch("var/home/m/.vlogs/7f3a/log.json", "{}\n{}\n")
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("session's tooling", out)
+        self.assertIn("added: var/home/m/.vlogs/7f3a/log.17:00:49.json", out)
+        self.assertIn("changed: var/home/m/.vlogs/7f3a/log.json", out)
+
     def test_logical(self):
         L = M.abroot_logical
         self.assertEqual(L("var/lib/abroot/etc/vos-b/ssh/x", "vos-b"), "etc/ssh/x")
@@ -480,6 +519,66 @@ def bash_functions(path, *names):
 def exe(path, text):
     Path(path).write_text(text)
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+
+class TestSettled(unittest.TestCase):
+    """bs1-common's system_settled, which bs1-backup now waits for before
+    its baseline as bs1-verify does before its checks: a baseline taken
+    while the source was still "starting" had no failed units, and
+    systemd-networkd-wait-online failed at its 120 s timeout a minute later,
+    so only the restored boot had it (vanilla-3.0-20261201-160009)."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        for tool in ("cat", "seq", "rm"):
+            os.symlink(shutil.which(tool), self.bin / tool)
+        exe(self.bin / "sleep", "#!/bin/sh\n")
+        self.states = self.t / "states"
+
+    def settled(self, states):
+        # One state a call, the last again once they run out.
+        self.states.write_text("\n".join(states) + "\n")
+        exe(self.bin / "systemctl", f"""#!/bin/sh
+[ "$1" = is-system-running ] || exit 2
+s=$(head -n 1 "{self.states}")
+[ "$(wc -l <"{self.states}")" -gt 1 ] && sed -i.bak 1d "{self.states}"
+echo "$s"
+""")
+        for tool in ("head", "wc", "sed"):
+            if not (self.bin / tool).exists():
+                os.symlink(shutil.which(tool), self.bin / tool)
+        lib = bash_functions(BS1 / "bs1-common", "system_settled")
+        return subprocess.run([shutil.which("bash"), "-c", f'RC_M=/nonexistent\n{lib}\nsystem_settled'],
+                              capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/bin:/usr/bin", "LC_ALL": "C", "OSTYPE": "linux-gnu"})
+
+    def test_waits_out_starting(self):
+        r = self.settled(["starting", "starting", "starting", "degraded"])
+        self.assertEqual((r.returncode, r.stdout), (0, "degraded\n"), r.stderr)
+        self.assertEqual(self.states.read_text(), "degraded\n")
+
+    def test_running(self):
+        r = self.settled(["running"])
+        self.assertEqual((r.returncode, r.stdout), (0, "running\n"), r.stderr)
+
+    def test_never_finishes(self):
+        r = self.settled(["starting"])
+        self.assertEqual((r.returncode, r.stdout), (1, "starting\n"), r.stderr)
+
+    def test_backup_waits_before_its_baseline(self):
+        b = (BS1 / "bs1-backup").read_text()
+        base = b.index('step "the baseline"')
+        wait = b.index("state=$(system_settled)", base)
+        self.assertLess(wait, b.index('failed_units >"$B/failed-units.txt"', base))
+        self.assertLess(wait, b.index('bs1-manifest" "$TREE" "$B/manifest.tsv"', base))
+        self.assertLess(wait, b.index('package_list >"$B/packages.txt"', base))
+        # The one helper, for both phases.
+        self.assertNotIn("system_settled() {", b)
+        self.assertNotIn("system_settled() {", (BS1 / "bs1-verify").read_text())
+        self.assertIn("system_settled() {", (BS1 / "bs1-common").read_text())
 
 
 class TestTree(unittest.TestCase):

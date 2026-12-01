@@ -435,6 +435,13 @@ ABROOT_KEPT = ["boot/grub/grub.cfg", "boot/grub/grub.cfg.future", "boot/efi/EFI/
 # Vanilla OS's first-setup writes its (empty) command list again at every
 # boot, the same bytes (Thinkpad vanilla-3.0-20261117-132713).
 ABROOT_REMADE = ["etc/fstab", "etc/fstab.old", "etc/org.vanillaos.FirstSetup.commands"]
+# Vanilla OS's user-session tooling (vso checking its pico container, apx)
+# logs to each home's .vlogs/ID/, a new log.HH:MM:SS.json each minute it
+# runs and log.json rewritten, as /var/vlogs is for the system's: three
+# such files came or changed during phase 1 (vanilla-3.0-20261201-160009,
+# "container not found" lines).  Added or changed only, on an ABRoot
+# baseline; one missing after the restore stays unexpected.
+ABROOT_EXPECTED = ["var/home/*/.vlogs/*"]
 ABROOT_LINKS = (("var/home", "home"), ("var/root", "root"), ("var/mnt", "mnt"))
 # A prefix no list's pattern matches: the other root's upper and work dir.
 ABROOT_HELD = "//abroot-held/"
@@ -1087,6 +1094,9 @@ def compare(old_path, new_path, reformatted=False):
         held = held + ABROOT_KEPT
         n = sum(1 for p in old if any(fnmatch.fnmatch(p, pat) for pat in ABROOT_KEPT))
         print(f"ABRoot: {n} paths of the master grub.cfg, grub.cfg.future, EFI/vanilla and EFI/BOOT held to the baseline's bytes")
+    abroot_expected = ABROOT_EXPECTED if apre else []
+    if abroot_expected:
+        print(f"ABRoot: added or changed by the session's tooling: {' '.join(abroot_expected)}")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -1133,6 +1143,7 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + tn_expected + bsd)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
+                       and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed))]

@@ -293,6 +293,18 @@ SLACKWARE_REMADE = ["usr/share/mime/*", "usr/share/glib-2.0/schemas/gschemas.com
 SLACKWARE_EXPECTED = ["etc/adjtime", "etc/resolv.conf.bak", "boot/initrd.gz"]
 SLACKWARE_BY_WRITER = {"lib/dhcpcd/dhcpcd-hooks/50-ntp.conf": ["etc/ntp.conf"]}
 
+# Mageia 10 (docs/design/mageia.md; a baseline with etc/mageia-release), by
+# a plain reboot of the restored mageia10 guest (bs1-qemu.py,
+# mageia-10-20261201-082101, 2026-12-01: the restore's first boot and the
+# reboot after it changed the same five paths).  The same bytes again, new
+# mtimes: mandriva-everytime writes etc/issue and etc/issue.net at every
+# boot (msec's level below 4 and 3), and harddrake's service its kernel and
+# xorg stamps.  Other bytes each time: harddrake2/previous_hw, its record of
+# the hardware it saw at that boot.
+MAGEIA_SOURCE = "etc/mageia-release"
+MAGEIA_REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel", "etc/sysconfig/harddrake2/xorg"]
+MAGEIA_EXPECTED = ["etc/sysconfig/harddrake2/previous_hw"]
+
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with
 # the middleware's client and its configuration database).  Its middleware
 # writes part of /etc from that database at every boot, whether it changed
@@ -1082,6 +1094,11 @@ def compare(old_path, new_path, reformatted=False):
         slk_expected = slk_expected + [pat for src, pats in SLACKWARE_BY_WRITER.items() if src in old for pat in pats]
         print(f"Slackware: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(slk_remade)}; "
               f"other bytes expected: {' '.join(slk_expected)}")
+    mga = MAGEIA_SOURCE in old
+    mga_remade, mga_expected = (MAGEIA_REMADE, MAGEIA_EXPECTED) if mga else ([], [])
+    if mga:
+        print(f"Mageia: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(mga_remade)}; "
+              f"other bytes expected: {' '.join(mga_expected)}")
     tn = all(p in old for p in TRUENAS_SOURCE)
     tn_remade, tn_changed, tn_expected = (TRUENAS_REMADE, TRUENAS_CHANGED, TRUENAS_EXPECTED) if tn else ([], [], [])
     if tn:
@@ -1091,7 +1108,7 @@ def compare(old_path, new_path, reformatted=False):
     bsd = FREEBSD_EXPECTED if FREEBSD_SOURCE in old else []
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}")
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + tn_remade))
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + tn_remade))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -1109,7 +1126,7 @@ def compare(old_path, new_path, reformatted=False):
         unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present)]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label]) and p not in snapper
                        and p not in qol
-                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + tn_expected + bsd)
+                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + tn_expected + bsd)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not gcov_ok(label, p, old, new)
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))

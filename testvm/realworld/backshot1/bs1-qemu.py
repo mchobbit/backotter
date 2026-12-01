@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
-Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--reformat MOUNT=TYPE]...
+Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]...
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -64,6 +64,10 @@ own first boot (and an attended run's restored boots) on the serial console
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the Thinkpad.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
+
+--nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
+where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
+its card: mageia10's shorewall (docs/design/mageia.md, Rehearsed).
 
 --reformat goes to bs1-restore, and so to bko-holt load: the restore makes
 that filesystem as TYPE, and bs1-verify checks it is.
@@ -313,6 +317,7 @@ def main():
     ap.add_argument("--port", type=int, default=2977)
     ap.add_argument("--virtio", action="store_true", help="the internal disk is virtio, for a guest whose initramfs has no NVMe driver")
     ap.add_argument("--bios", action="store_true", help="SeaBIOS, not OVMF")
+    ap.add_argument("--nic-slot2", action="store_true", help="the network card in PCI slot 2 (enp0s2), as vm-run puts it, for a guest whose firewall names its card (mageia10's shorewall)")
     ap.add_argument("--smaller", action="store_true", help="restore onto a blank disk 1 GiB smaller, with --fit-largest 10%%")
     ap.add_argument("--discard-on-pass", action="store_true", help="delete the disk images if it passes")
     ap.add_argument("--restores", type=int, default=1, help="how many times to restore the one backup")
@@ -345,6 +350,16 @@ def main():
             disks = [[x + ",bootindex=9" if x.startswith("usb-storage,") and f"serial={LABEL}" in x and "bootindex=" not in x else x for x in d]
                      for d in disks]
         cmd = rw1a.qemu(a.work, name, f"{a.work}/vars.fd", disks, a.port)
+        if a.nic_slot2:
+            # The card in slot 2, ahead of the USB controller, as vm-run has
+            # it (enp0s2, not enp0s4): mageia10's shorewall names its card
+            # in interfaces, and any other card is in no zone (SSH refused).
+            i = cmd.index("-netdev")
+            nic = cmd[i:i + 4]
+            del cmd[i:i + 4]
+            nic[3] += ",addr=0x2"
+            j = cmd.index("qemu-xhci,id=usb") - 1
+            cmd[j:j] = nic
         if not a.bios:
             return cmd
         out, i = [], 0

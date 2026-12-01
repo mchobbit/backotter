@@ -237,6 +237,54 @@ class SlackwareChurn(unittest.TestCase):
         self.assertIn("added: etc/adjtime", out)
 
 
+class MageiaChurn(unittest.TestCase):
+    """Mageia's boot (the restored mageia10 guest and a plain reboot of it,
+    2026-12-01): mandriva-everytime's etc/issue and issue.net and harddrake's
+    stamps written again with the same bytes, its previous_hw with other
+    bytes; only on a Mageia baseline (etc/mageia-release)."""
+
+    REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel", "etc/sysconfig/harddrake2/xorg"]
+    HW = "etc/sysconfig/harddrake2/previous_hw"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/mageia-release", "Mageia release 10 (Official) for x86_64\n")
+        for rel in self.REMADE + [self.HW, "etc/sysconfig/harddrake2/service.conf"]:
+            put(self.root, rel, f"{rel}\n")
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def boot(self):
+        for rel in self.REMADE:
+            self.touch(rel)
+        self.touch(self.HW, "$VAR1 = { other hardware };\n")
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Mageia: written again at every boot", out)
+
+    def test_remade_must_keep_its_bytes(self):
+        rc, out = self.compare(lambda: self.touch("etc/issue", "other\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/issue", out)
+
+    def test_the_rest_is_held(self):
+        rc, out = self.compare(lambda: self.touch("etc/sysconfig/harddrake2/service.conf", "AUTORECONFIGURE_RIGHT_XORG_DRIVER=no\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/sysconfig/harddrake2/service.conf", out)
+
+    def test_not_mageia(self):
+        (self.root / "etc/mageia-release").unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("Mageia", out)
+        self.assertIn("changed: etc/sysconfig/harddrake2/previous_hw", out)
+
+
 class FreeBsdChurn(unittest.TestCase):
     """FreeBSD's boot (docs/design/freebsd-bs1.md): /var/run on the root file
     system, the saved entropy, dhclient's leases, root's sh history; only on

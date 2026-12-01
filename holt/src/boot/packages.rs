@@ -614,6 +614,15 @@ pub(crate) const PACKAGES: &[&str] = &[
     "kernel-latest",
     "qubes-core-dom0",
     "qubes-release",
+    // Mageia's ("grub2", "grub2-common", "dracut", "efibootmgr" and the rest
+    // are above): its UEFI GRUB, the tools whose detectloader and
+    // installkernel drive GRUB and dracut after updates, and its kernels by
+    // their -latest metapackages (the kernel packages carry the version in
+    // their names).  Names no other guest has (docs/design/mageia.md).
+    "grub2-efi",
+    "bootloader-utils",
+    "kernel-desktop-latest",
+    "kernel-server-latest",
 ];
 
 /// debconf answers from /var/cache/debconf/config.dat whose names start with

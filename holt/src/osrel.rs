@@ -225,6 +225,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (docs/design/leap16.md, decision 2).
     ("opensuse-leap", "16", "openSUSE Leap 16"),
     ("rocky", "10", "Rocky Linux 10"),
+    // Mageia 10 (DrakX's installer): urpmi and rpm, dracut writing
+    // /boot/initrd-K.img, GRUB 2 in /boot/grub2 without shim
+    // (docs/design/mageia.md).  VERSION_ID="10", by the major; not 9 (EOL,
+    // its repositories frozen) nor an 11 until a guest shows it.  Never by
+    // ID_LIKE ("mandriva fedora"): OpenMandriva and the rest aren't it.
+    ("mageia", "10", "Mageia 10"),
     // dom0 on Fedora 41 (ID=qubes, no ID_LIKE), booting Xen through GRUB 2
     // without shim, its qubes' volumes thin LVs taken as raw images
     // (crate::qubes).  VERSION_ID="4.3": by the major here, and 4.2 or older
@@ -505,7 +511,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS or Ubuntu Core 24"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS or Ubuntu Core 24"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1192,6 +1198,52 @@ pub(crate) mod tests {
             .replace("NAME=\"Solus\"", "NAME=\"Remix\"");
         assert!(check_supported(Some(&parse(&remix))).is_err());
         assert!(check_supported(Some(&parse("ID=solusos\nVERSION_ID=\"4.9\"\n"))).is_err());
+    }
+
+    /// Mageia 10's /etc/os-release (the mageia10 guest, docs/design/mageia.md,
+    /// "What M2 found").
+    const MAGEIA: &str = "NAME=\"Mageia\"\nVERSION=\"10\"\nID=mageia\nVERSION_ID=10\nID_LIKE=\"mandriva fedora\"\nPRETTY_NAME=\"Mageia 10\"\nANSI_COLOR=\"1;36\"\nHOME_URL=\"https://www.mageia.org/\"\nSUPPORT_URL=\"https://www.mageia.org/support/\"\nBUG_REPORT_URL=\"https://bugs.mageia.org/\"\nPRIVACY_POLICY_URL=\"https://wiki.mageia.org/en/Privacy_policy\"\n";
+
+    #[test]
+    fn mageia() {
+        let o = parse(MAGEIA);
+        assert_eq!(
+            (o.get("ID"), o.get("VERSION_ID"), o.get("ID_LIKE")),
+            (Some("mageia"), Some("10"), Some("mandriva fedora"))
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("Rocky Linux 10, Mageia 10, "));
+        // 9 (EOL) and an 11 are refused by their own VERSION_ID.
+        for v in ["9", "11"] {
+            let e = check_supported(Some(&parse(
+                &MAGEIA.replace("VERSION_ID=10", &format!("VERSION_ID={v}")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=mageia, VERSION_ID={v})")) && e.contains("Mageia 10,"),
+                "{e}"
+            );
+        }
+        // Not by likeness: OpenMandriva, and a system that only says it's
+        // like Mageia (ID_LIKE names fedora too, which never counts).
+        assert!(
+            check_supported(Some(&parse(
+                "ID=openmandriva\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=10\n"
+            )))
+            .is_err()
+        );
+        assert!(
+            check_supported(Some(&parse(
+                "ID=mageia-remix\nID_LIKE=mageia\nVERSION_ID=10\n"
+            )))
+            .is_err()
+        );
+        assert!(
+            check_supported(Some(&parse(
+                "ID=remix\nID_LIKE=\"mageia mandriva fedora\"\nVERSION_ID=44\n"
+            )))
+            .is_err()
+        );
     }
 
     #[test]

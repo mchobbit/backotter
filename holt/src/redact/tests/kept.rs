@@ -155,6 +155,16 @@ fn solus_host_and_release_are_kept() {
     assert!(!release_label("solus-desktop"));
 }
 
+/// Mageia's ISO volume labels (the classic DVD's and the Live ISOs') are
+/// release labels; a bare "mageia" or a label without an architecture isn't.
+#[test]
+fn mageia_release_labels_are_kept() {
+    assert!(release_label("mageia-10-x86_64"));
+    assert!(release_label("mageia-10-live-xfce-x86_64"));
+    assert!(!release_label("mageia-desktop"));
+    assert!(!release_label("mageia10"));
+}
+
 /// Proxmox VE: its installer's default hostname kept (os-release says
 /// Debian, so "proxmox" isn't an os word), and its ISO's names as
 /// release labels.

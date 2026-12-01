@@ -416,6 +416,76 @@ was thrown away: the published image is still the fresh install.
 **The Live Xfce ISO's root squashfs** (for M8's mageia-bootstrap.sh) is
 `/loopbacks/distrib.sqfs` (What M1 found), not `distrib-lzma.sqfs`.
 
+## What M3 did (2026-12-01, bko-holt)
+
+All in `holt/`, tested by `testvm/holt-warm test mageia-m3` (pick-host gave
+Chopin): every test passes and no golden plan moved
+(tests/golden_plans.rs, the corpus untouched).
+
+- **`SUPPORTED`:** `("mageia", "10", "Mageia 10")` after Rocky, by the
+  major; osrel's `mageia` test takes the guest's os-release and refuses 9,
+  11, `ID=openmandriva` (ID_LIKE `mandriva fedora`), `ID=mageia-remix` with
+  `ID_LIKE=mageia`, and any ID whose ID_LIKE names mageia. README's list
+  names it.
+- **`kernels_json` (Decision 6):** a `vmlinuz-X` or `kernel-X` that is a
+  symlink to another listed kernel's `vmlinuz-W` isn't a kernel (generic:
+  Slackware's `vmlinuz-huge` and `vmlinuz-generic` go too, in new dumps;
+  its scenarios read `boot.slackware.kernels`, which is unchanged); then
+  `/boot/initrd-{v}.img` is looked up last, after Debian's, Fedora's and
+  booster's names. `initrd-` is not a source of versions (its
+  `initrd-desktop.img` link would name a flavour). M2's guest has no
+  `vmlinuz-desktop` link at all (only `vmlinuz` and `initrd.img`, which
+  were never versions), so on mageia10 the lookup is what changes:
+  `initrd_bytes` is set. Slackware -current's `initrd-K.img` gets its
+  size too; nothing in load reads it there (only Gentoo's arm does).
+- **UEFI (Decision 5):** keyed on `os.id == mageia` without shim, Mageia
+  skips Fedora's keep-the-ESP arm and takes the generic `("grub", true)`
+  arm, whose `grub-install` is now `grub_tool("install")` (`grub2-install`
+  for `/boot/grub2`; only Mageia reaches that arm with `/boot/grub2`, so
+  no other plan changes): `chroot T grub2-install --target=x86_64-efi
+  --efi-directory=/boot/EFI --bootloader-id=mageia --no-nvram`, the
+  fallback `cp` when the dump's ESP inventory says `EFI/BOOT/BOOTX64.EFI`
+  is a copy of `EFI/mageia/grubx64.efi` (and the `--reformat` renewal and
+  `--removable` copy as for Alpine/Arch), `grub2-mkconfig -o
+  /boot/grub2/grub.cfg`, then efi_entries' "mageia" entry. Its note:
+  "Mageia: GRUB 2 without shim, so grub2-install writes
+  EFI/mageia/grubx64.efi again (…); the boot entry is made by efibootmgr".
+  Fedora's shim note no longer shows for Mageia. install.sh isn't touched
+  on UEFI.
+- **BIOS install.sh (Decision 11):** after `grub2-install --target=i386-pc
+  DISK`, `mageia_install_sh` (load/commands.rs) rewrites
+  `/boot/grub2/install.sh` to `grub2-install DISK` only when it is the
+  one-line `grub2-install /dev/…` form and names another device; GNU
+  `sed -i` on line 1, so a missing final newline stays missing. UEFI's plain
+  `grub2-install`, a `--removable` form, more than one line, the same disk,
+  or no file are left alone (`mageia_install_sh_rewrite_runs` runs the
+  command on each). DISK is the name load installed GRUB on (`/dev/vdb`,
+  `/dev/nvme0n1`), the rescue system's: the same machine's own name for it
+  unless the rescue's disks take an earlier letter, which the plan note
+  says ("a disk the restored machine names otherwise needs it edited").
+  *Check* for whoever first runs a BIOS Mageia: that detectloader reads the
+  rewritten line (M3 couldn't, no BIOS guest, Decision 10).
+- **`grub2-efi`** in `grub_efi_packages` (so `loader.package` is
+  `grub2-efi` on UEFI; `grub2` stays out of the BIOS list), and
+  `grub2-efi`, `bootloader-utils`, `kernel-desktop-latest` and
+  `kernel-server-latest` in `PACKAGES`.
+- **`mageia`** in `release_label`'s SYSTEMS (`mageia-10-x86_64`,
+  `mageia-10-live-xfce-x86_64` kept; `mageia10` and `mageia-desktop` not).
+- **Scenarios** (holt/src/scenarios/mageia.rs): `mageia_uefi` (the guest's
+  layout: ESP at /boot/EFI with the `/boot/efi -> EFI` link and an empty
+  `EFI/BOOT/`, two kernels with `initrd-K.img`, the flavour-less links and
+  a `vmlinuz-desktop` link; the plan's order dracut, grub2-install,
+  grub2-mkconfig, efibootmgr; no `grub-install`, `initramfs-`, `i386-pc`,
+  `install.sh`; and the fallback copy when BOOTX64.EFI is GRUB's),
+  `mageia_bios` (MBR with GRUB's boot.img, install.sh `grub2-install
+  /dev/sda` rewritten to `/dev/vdb`, between grub2-install and
+  grub2-mkconfig), `mageia_install_sh_rewrite_runs` (Linux only) and
+  `mageia_luks_plain_boot` (ESP, ext4 /boot, LUKS2 `crypt_vda3` holding /:
+  luksFormat with the UUID, open, then the same boot stage; the crypttab
+  name is a stand-in until M7 shows DrakX's).
+- Not settled here: whether Mageia's boot.img is classed `grub2` (the
+  scenario's MBR is the shared sample; no BIOS guest).
+
 ## Why
 
 - **DistroWatch #32** (*Check*: not from Mageia's sources), and the largest

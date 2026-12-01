@@ -267,7 +267,7 @@ pub const STRIP_MIN: usize = 3;
 /// A release medium's volume label: a system's name, its version and an
 /// architecture ("Ubuntu-Server 26.04.1 LTS amd64", "Fedora-S-dvd-x86_64-44").
 pub(super) fn release_label(low: &str) -> bool {
-    const SYSTEMS: [&str; 21] = [
+    const SYSTEMS: [&str; 22] = [
         "ubuntu",
         "debian",
         "fedora",
@@ -289,6 +289,7 @@ pub(super) fn release_label(low: &str) -> bool {
         "elementaryos",
         "solus",
         "qubes",
+        "mageia",
     ];
     const ARCHES: [&str; 5] = ["amd64", "x86_64", "x86-64", "arm64", "aarch64"];
     let first = low

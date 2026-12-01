@@ -779,8 +779,9 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
             old_copies.push(f);
             continue;
         }
-        // Debian's initrd.img-V, Arch's and Fedora's initramfs-V.img.
-        // Alpine's are vmlinuz-FLAVOR and initramfs-FLAVOR, with no .img;
+        // Debian's initrd.img-V, Arch's and Fedora's initramfs-V.img
+        // (Mageia's initrd-V.img isn't a source of versions: its
+        // initrd-desktop.img links would name flavours).  Alpine's are vmlinuz-FLAVOR and initramfs-FLAVOR, with no .img;
         // booster's (PikaOS) booster.img-V.
         let initramfs = f
             .strip_prefix("initramfs-")
@@ -807,6 +808,26 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
             }
         }
     }
+    // A vmlinuz-X that is a symlink to another listed kernel's image is a
+    // name for that kernel, not one of its own: Slackware's vmlinuz-huge
+    // (to vmlinuz-huge-V), a flavour link (vmlinuz-desktop to
+    // vmlinuz-V-desktop-1.mga10).  Its X would otherwise be a kernel with
+    // an image and no modules (docs/design/mageia.md, decision 6).
+    let alias_of = |x: &str| -> Option<String> {
+        ["vmlinuz-", "kernel-"].iter().find_map(|p| {
+            let target = sys.readlink(&format!("/boot/{p}{x}"))?;
+            let name = target.rsplit('/').next().unwrap_or(&target).to_string();
+            ["vmlinuz-", "kernel-"]
+                .iter()
+                .find_map(|q| name.strip_prefix(q).map(str::to_string))
+        })
+    };
+    let aliases: Vec<String> = versions
+        .iter()
+        .filter(|x| alias_of(x).is_some_and(|w| w != **x && versions.contains(&w)))
+        .cloned()
+        .collect();
+    versions.retain(|v| !aliases.contains(v));
     versions.sort_by(|a, b| crate::sys::natural_cmp(a, b));
     let mut list: Vec<Value> = versions
         .iter()
@@ -818,7 +839,10 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
                 .file_size(&format!("/boot/initrd.img-{v}"))
                 .or_else(|| sys.file_size(&format!("/boot/initramfs-{v}.img")))
                 .or_else(|| sys.file_size(&format!("/boot/initramfs-{v}")))
-                .or_else(|| sys.file_size(&format!("/boot/booster.img-{v}")));
+                .or_else(|| sys.file_size(&format!("/boot/booster.img-{v}")))
+                // Mageia's (dracut's own name there, and Slackware's
+                // mkinitrd's under -current's installer).
+                .or_else(|| sys.file_size(&format!("/boot/initrd-{v}.img")));
             kernel_obj(
                 sys,
                 v,
@@ -2543,6 +2567,59 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 .get("generator")
                 .and_then(Value::as_str),
             Some("mkinitfs")
+        );
+    }
+
+    /// Mageia's /boot (docs/design/mageia.md, "What M2 found"): dracut's
+    /// initrd-K.img, the flavour-less vmlinuz and initrd.img links, and a
+    /// flavour link (vmlinuz-desktop, as kernel-desktop's older %post made
+    /// it), which names a kernel and isn't one; Slackware's vmlinuz-huge
+    /// likewise.  A link to a file that isn't a listed kernel's stays.
+    #[test]
+    fn mageia_kernels_and_flavour_links() {
+        let (k, old) = ("6.18.60-desktop-1.mga10", "6.18.35-desktop-1.mga10");
+        let t = Tree::new("kernels-mageia");
+        for (v, n) in [(old, 10), (k, 20)] {
+            t.file(&format!("/boot/vmlinuz-{v}"), vec![0u8; n])
+                .file(&format!("/boot/initrd-{v}.img"), vec![0u8; n + 1])
+                .file(&format!("/boot/config-{v}"), "")
+                .file(&format!("/boot/System.map-{v}"), "")
+                .dir(&format!("/lib/modules/{v}"));
+        }
+        t.symlink("/boot/vmlinuz", &format!("vmlinuz-{k}"))
+            .symlink("/boot/initrd.img", &format!("initrd-{k}.img"))
+            .symlink("/boot/vmlinuz-desktop", &format!("vmlinuz-{k}"))
+            .symlink("/boot/initrd-desktop.img", &format!("initrd-{k}.img"))
+            .symlink("/boot/vmlinuz-huge", "/boot/vmlinuz-huge-7.3.5")
+            .file("/boot/vmlinuz-huge-7.3.5", "huge")
+            .symlink("/boot/vmlinuz-stray", "/opt/vmlinuz-9.9");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let kj = kernels_json(&s, Some(k));
+        let list = kj.get("installed").unwrap().as_array().unwrap();
+        let got: Vec<(&str, Option<u64>, Option<u64>, bool)> = list
+            .iter()
+            .map(|x| {
+                (
+                    x.get("version").and_then(Value::as_str).unwrap(),
+                    x.get("vmlinuz_bytes").and_then(Value::as_u64),
+                    x.get("initrd_bytes").and_then(Value::as_u64),
+                    x.get("running") == Some(&Value::Bool(true)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (old, Some(10), Some(11), false),
+                (k, Some(20), Some(21), true),
+                ("huge-7.3.5", Some(4), None, false),
+                ("stray", None, None, false),
+            ]
+        );
+        assert_eq!(
+            kj.at(&["symlinks", "/boot/initrd.img"])
+                .and_then(Value::as_str),
+            Some(format!("initrd-{k}.img").as_str())
         );
     }
 

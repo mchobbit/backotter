@@ -1030,6 +1030,28 @@ put() { printf \"$1\" | dd of=\"$d\" bs=1 seek=\"$o\" count=2 conv=notrunc,fsync
 echo \"$d: its last 4 KiB is a NILFS2 superblock (the last partition's, which ends at the disk's end): its magic cleared while GRUB looks at the whole disk\"; \
 put '\\000\\000' || exit; trap 'put 44; exit 1' HUP INT TERM; \"$@\"; r=$?; trap - HUP INT TERM; put 44 || r=1; exit \"$r\"";
 
+/// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
+/// BIOS GRUB was just installed (docs/design/mageia.md, decision 11).
+/// `DrakX` writes it as the one line `grub2-install /dev/X`, and
+/// grub2-common's %posttrans runs it again after each GRUB update, when
+/// detectloader finds GRUB in X's MBR: restored as it was, it names the
+/// source's disk, so on renamed hardware the update leaves the MBR's GRUB
+/// old (or puts GRUB on whichever disk has that name now).  Only that
+/// one-line form is touched, and only when it names another device;
+/// UEFI's plain `grub2-install`, a missing file or anything else stays.
+fn mageia_install_sh(t: &str, disk: &str) -> Cmd {
+    let (f, d) = (
+        shell_quote(&format!("{t}/boot/grub2/install.sh")),
+        shell_quote(disk),
+    );
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!("f={f}; d={d}; [ -f \"$f\" ] && [ \"$(wc -l < \"$f\")\" -le 1 ] && grep -qx 'grub2-install /dev/[^ ]*' \"$f\" || exit 0; grep -qxF \"grub2-install $d\" \"$f\" || sed -i \"1s|^grub2-install /dev/[^ ]*\\$|grub2-install $d|\" \"$f\""),
+    ])
+    .why(format!("Mageia: /boot/grub2/install.sh, which grub2-common's updates run, made to name {disk}, where GRUB is now, not the source's disk"))
+}
+
 /// `dd` writing COUNT blocks of BS zero bytes to DEV, SEEK blocks in.
 fn zero(dev: &str, bs: u64, seek: u64, count: u64) -> Cmd {
     let mut a = vec![
@@ -6342,6 +6364,7 @@ impl Builder<'_> {
         let store = crate::store::system(self.layout.str_at(&["os", "id"]));
         let gentoo = self.layout.str_at(&["os", "id"]) == Some("gentoo");
         let slackware = self.layout.str_at(&["os", "id"]) == Some("slackware");
+        let mageia = self.layout.str_at(&["os", "id"]) == Some("mageia");
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
         if truenas {
@@ -6515,6 +6538,12 @@ impl Builder<'_> {
                 {
                     self.notes.push("debconf's grub-pc/install_devices still names the source's disks; `dpkg-reconfigure grub-pc` on the restored system fixes it".into());
                 }
+                if mageia {
+                    if let Some(d) = self.grub_bios_devices().first() {
+                        out.push(mageia_install_sh(&t, d));
+                        self.notes.push(format!("Mageia: /boot/grub2/install.sh, which grub2-common's update runs again, names the disk GRUB went on, {d} as this system calls it (decision 11 of docs/design/mageia.md); a disk the restored machine names otherwise needs it edited"));
+                    }
+                }
                 self.remake_grub_cfg(&t, &mut out);
             }
             // AnduinOS's own GRUB, signed on the machine with its MOK, behind
@@ -6540,7 +6569,7 @@ impl Builder<'_> {
                 let cmds = self.qubes_boot_cmds(&t, via_shim);
                 out.extend(cmds);
             }
-            ("grub", true) if self.grub_dir() == "/boot/grub2" => {
+            ("grub", true) if self.grub_dir() == "/boot/grub2" && (via_shim || !mageia) => {
                 // GRUB 2 through shim (Fedora, Rocky, openSUSE Tumbleweed
                 // and Leap): grub2-install refuses EFI on Fedora (it can't
                 // keep Secure Boot), and openSUSE's shim-install would
@@ -6583,10 +6612,19 @@ impl Builder<'_> {
                     .to_string();
                 let id = self.bootloader_id();
                 let n = self.boot_names();
+                // Mageia's GRUB 2 (no shim; its grubx64.efi is grub2-install's
+                // own image, whose prefix names /boot's partition by number,
+                // docs/design/mageia.md, decision 5) comes here too, by its
+                // grub2-* names.  --no-nvram: the entry is made below, and
+                // install.sh's plain grub2-install, run again by
+                // grub2-common's next update, makes it on the machine.
+                if mageia {
+                    self.notes.push(format!("Mageia: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one's prefix names /boot's partition by its old number); the boot entry is made by efibootmgr", n.grub));
+                }
                 let a = vec![
                     "chroot".to_string(),
                     t.clone(),
-                    "grub-install".into(),
+                    self.grub_tool("install").into(),
                     format!("--target={}", n.grub_efi_target),
                     format!("--efi-directory={esp}"),
                     format!("--bootloader-id={id}"),

@@ -103,7 +103,7 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 11] = [
+const WRITING_HELPERS: [&str; 12] = [
     "snapcore-boot-areas",
     "md-lbs",
     "umount-tree",
@@ -115,6 +115,7 @@ const WRITING_HELPERS: [&str; 11] = [
     "rewrite",
     "fat-set",
     "clear-restricting-flags",
+    "log-copy",
 ];
 
 /// The flags dump takes a value after, for `--json`'s first pass.
@@ -172,6 +173,7 @@ fn main() -> ExitCode {
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),
         Some("fat-set") => ExitCode::from(bko_holt::load::fatset::main(&args[1..])),
         Some("clear-restricting-flags") => ExitCode::from(bko_holt::load::unflag::main(&args[1..])),
+        Some("log-copy") => ExitCode::from(bko_holt::load::logcopy::main(&args[1..])),
         Some("-h" | "--help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS

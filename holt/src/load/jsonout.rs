@@ -1723,6 +1723,7 @@ mod tests {
         for p in TOOLS.iter().chain(["rustic-bko"].iter()) {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         t
     }
 

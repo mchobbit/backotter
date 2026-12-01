@@ -83,9 +83,8 @@ sh -c 'd=$1; shift; blockdev --flushbufs "$d" && n=$(blockdev --getsize64 "$d") 
 sh -c '[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober'
 chroot /mnt/bko-target env LANG=C update-grub
 sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinfo || umount /mnt/bko-target/usr/bin/os-prober'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # SELinux labels for the files the boot stage wrote
 chroot /mnt/bko-target sh -c '[ -f /etc/selinux/config ] || exit 0; . /etc/selinux/config; [ "${SELINUX:-disabled}" != disabled ] || exit 0; f=/etc/selinux/${SELINUXTYPE:-targeted}/contexts/files/file_contexts; [ ! -f "$f" ] || ! command -v setfiles >/dev/null || { [ ! -d /etc/kernel ] || set -- /etc/kernel; setfiles "$f" /boot /var/log/bko-holt "$@"; }'
 # SELinux labels for the mount points load made, which the mounts hide from the restore

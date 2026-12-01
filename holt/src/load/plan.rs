@@ -899,6 +899,7 @@ mod tests {
         ) {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         t
     }
 

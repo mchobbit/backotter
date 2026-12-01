@@ -19,7 +19,7 @@
 //! `SELinux` label; and ends as every Linux boot stage does, the read-only
 //! flags last.
 
-use super::commands::{Builder, Cmd, atimes_cmd, btrfs_top};
+use super::commands::{Builder, Cmd, atimes_cmd, btrfs_top, log_copy};
 use super::layout::all_devices;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
@@ -883,13 +883,9 @@ else echo \"transactional: neither the source nor the rescue system has a grub-b
             out.extend(self.efi_entries());
         }
         let log = format!("{t}/var/log/bko-holt");
-        out.push(Cmd::new(&["mkdir", "-p", &log]));
+        out.push(log_copy(&t, &log).why("this restore's log, on the restored system (in @/var)"));
         out.push(
-            Cmd::new(&["cp", "-a", &format!("{RUN_DIR}/log/."), &format!("{log}/")])
-                .why("this restore's log, on the restored system (in @/var)"),
-        );
-        out.push(
-            Cmd::new(&["python3", "-c", super::ostree::LABEL_PY, "security.selinux", &format!("{t}/var/log"), &log])
+            Cmd::new(&["python3", "-c", super::ostree::LABEL_PY, "security.selinux", &format!("{t}/var/log"), &log, &t])
                 .why("the log's SELinux label: /var/log's (every other file kept its own from the backup; nothing in a snapshot is relabelled)"),
         );
         out.extend(self.boot_tail(&t));
@@ -1087,11 +1083,11 @@ mod tests {
         assert!(hc < label_mps && label_mps < umount, "{bt}");
         let log = pos(
             &bt,
-            &format!("cp -a {RUN_DIR}/log/. /mnt/bko-target/var/log/bko-holt/\n"),
+            " log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n",
         );
         let label = pos(
             &bt,
-            "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt\n",
+            "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target\n",
         );
         let back = pos(&bt, "atimes.after");
         let ro = pos(

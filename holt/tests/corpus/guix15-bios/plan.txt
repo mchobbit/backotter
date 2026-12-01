@@ -82,9 +82,8 @@ mount --rbind --make-rslave /sys /mnt/bko-target/sys
 mount --rbind --make-rslave /run /mnt/bko-target/run
 # Guix System's own boot.img and core.img, restored in /boot/grub/i386-pc; the rescue's grub-bios-setup writes them to the new disk
 sh -c 'd=/mnt/bko-target/boot/grub/i386-pc; [ -f "$d/boot.img" ] && [ -f "$d/core.img" ] || { echo "$d: no boot.img or core.img (the source'\''s, restored with /boot/grub) to write to /dev/sdq" >&2; exit 1; }; grub-bios-setup --directory="$d" /dev/sdq'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 umount --recursive /mnt/bko-target/run
 umount --recursive /mnt/bko-target/sys
 umount --recursive /mnt/bko-target/proc

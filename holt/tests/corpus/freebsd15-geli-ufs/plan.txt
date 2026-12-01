@@ -62,9 +62,8 @@ geli setkey -n 0 -K /mnt/bko-target/etc/geli/keyfile1.key -P /dev/sdqp4
 rm -f /run/bko-holt/keys/vtbd0p4.key
 # vtbd0p4: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)
 sh -c 'f=; for n in vtbd0p4; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f=1; done; [ -z "$f" ] || { (umask 077; geli backup /dev/sdqp4 /mnt/bko-target/var/backups/sdqp4.eli) && for n in vtbd0p4; do [ $n = sdqp4 ] || rm -f /mnt/bko-target/var/backups/$n.eli; done; }'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -Rp /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 
 # ---- close ----
 # everything under the target, deepest first

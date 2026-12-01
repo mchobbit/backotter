@@ -2045,6 +2045,7 @@ mod tests {
         ] {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
         let o = match parse_args(&[
@@ -2118,6 +2119,7 @@ mod tests {
         ] {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         t
     }
 
@@ -2804,6 +2806,7 @@ mod tests {
         ] {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         private_pw(&t);
         let s = Sys::new(
             t.root(),

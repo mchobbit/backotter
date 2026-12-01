@@ -15,8 +15,7 @@
 //! and BIOS Boot core.img back, and with --new-machine points the seed's
 //! grubenv at recover mode (Decision 2b).
 
-use super::RUN_DIR;
-use super::commands::{Builder, Cmd};
+use super::commands::{Builder, Cmd, log_copy};
 use crate::json::Value;
 use crate::snapcore::ROLES;
 
@@ -362,9 +361,7 @@ impl Builder<'_> {
                 );
             }
         }
-        let log = format!("{t}/{LOG}");
-        out.push(Cmd::new(&["mkdir", "-p", &log]));
-        out.push(Cmd::new(&["cp", "-a", &format!("{RUN_DIR}/log/."), &format!("{log}/")]).why("this restore's log, on the restored system (/var/log is ubuntu-data's system-data/var/log)"));
+        out.push(log_copy(&format!("{t}/run/mnt/data/system-data"), &format!("{t}/{LOG}")).why("this restore's log, on the restored system (/var/log is ubuntu-data's system-data/var/log)"));
         out.extend(self.boot_tail(&t));
         out
     }
@@ -645,6 +642,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn atimes_cover_run_mnt() {
+        use crate::load::RUN_DIR;
         let t = Tree::new("snapcore-atimes");
         t.file("/run/mnt/data/system-data/var/lib/snapd/modeenv", "m")
             .file("/run/other/x", "x")

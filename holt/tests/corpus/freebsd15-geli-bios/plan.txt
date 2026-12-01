@@ -66,9 +66,8 @@ RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress rest
 sh -c 'f=; for n in vtbd0p3; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f=1; done; [ -z "$f" ] || { (umask 077; geli backup /dev/sdqp3 /mnt/bko-target/var/backups/sdqp3.eli) && for n in vtbd0p3; do [ $n = sdqp3 ] || rm -f /mnt/bko-target/var/backups/$n.eli; done; }'
 # the restored system's zpool.cache names the new pool
 sh -c 'for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && zpool set cachefile=/mnt/bko-target$c zroot; done; true'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -Rp /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 
 # ---- close ----
 # everything under the target, deepest first

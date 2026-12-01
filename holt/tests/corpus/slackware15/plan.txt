@@ -106,9 +106,8 @@ chroot /mnt/bko-target lilo -C /etc/lilo.conf.bko-holt -S /dev/null -t -v
 chroot /mnt/bko-target lilo -C /etc/lilo.conf.bko-holt -S /dev/null -v
 # LILO: /etc/lilo.conf.bko-holt removed; the map is written
 rm -f /mnt/bko-target/etc/lilo.conf.bko-holt
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # SELinux labels for the files the boot stage wrote
 chroot /mnt/bko-target sh -c '[ -f /etc/selinux/config ] || exit 0; . /etc/selinux/config; [ "${SELINUX:-disabled}" != disabled ] || exit 0; f=/etc/selinux/${SELINUXTYPE:-targeted}/contexts/files/file_contexts; [ ! -f "$f" ] || ! command -v setfiles >/dev/null || { [ ! -d /etc/kernel ] || set -- /etc/kernel; setfiles "$f" /boot /var/log/bko-holt "$@"; }'
 umount --recursive /mnt/bko-target/run

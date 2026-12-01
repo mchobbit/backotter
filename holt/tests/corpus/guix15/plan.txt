@@ -83,9 +83,8 @@ bko-holt grub-prefix gpt3 /mnt/bko-target/boot/efi/EFI/Guix/grubx64.efi /mnt/bko
 # NVRAM's entries for this partition and loader, from an earlier restore here, deleted
 bko-holt efi-dedupe /dev/sdq 1 '\EFI\Guix\grubx64.efi'
 efibootmgr --quiet --create --disk /dev/sdq --part 1 --label Guix --loader '\EFI\Guix\grubx64.efi'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 umount --recursive /mnt/bko-target/run
 umount --recursive /mnt/bko-target/sys
 umount --recursive /mnt/bko-target/proc

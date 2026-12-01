@@ -23,6 +23,7 @@ pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod layout;
+pub mod logcopy;
 pub mod luks1digest;
 pub mod ostree;
 pub mod plan;
@@ -870,6 +871,7 @@ mod tests {
         ] {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         let (_, out, err) = run_of(&["--only", "boot"]);
         shown("the dry run", &out, &err);
         assert!(

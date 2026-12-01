@@ -106,9 +106,8 @@ touch -r /mnt/bko-target/boot/initrd.gz /mnt/bko-target/boot/efi/EFI/Slackware/i
 bko-holt efi-dedupe /dev/sdq 1 '\EFI\Slackware\elilo.efi'
 # ELILO: the boot entry eliloconfig makes (the source's NVRAM had none for it)
 efibootmgr --quiet --create --disk /dev/sdq --part 1 --label Slackware --loader '\EFI\Slackware\elilo.efi'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # SELinux labels for the files the boot stage wrote
 chroot /mnt/bko-target sh -c '[ -f /etc/selinux/config ] || exit 0; . /etc/selinux/config; [ "${SELINUX:-disabled}" != disabled ] || exit 0; f=/etc/selinux/${SELINUXTYPE:-targeted}/contexts/files/file_contexts; [ ! -f "$f" ] || ! command -v setfiles >/dev/null || { [ ! -d /etc/kernel ] || set -- /etc/kernel; setfiles "$f" /boot /var/log/bko-holt "$@"; }'
 # SELinux labels for the mount points load made, which the mounts hide from the restore

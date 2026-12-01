@@ -76,9 +76,8 @@ mount --rbind --make-rslave /sys /mnt/bko-target/sys
 mount --rbind --make-rslave /run /mnt/bko-target/run
 # the Nix store's GRUB; the restored grub.cfg stays
 sh -c 'g=$(for d in /mnt/bko-target/nix/store/*-grub-2.*/lib/grub/i386-pc; do d=${d%/lib/grub/i386-pc}; echo "${d#*-} ${d#/mnt/bko-target}"; done | sort -V | tail -n 1 | cut -d'\'' '\'' -f2); [ -n "$g" ] || { echo '\''no BIOS GRUB in the Nix store'\'' >&2; exit 1; }; chroot /mnt/bko-target "$g/bin/grub-install" --target=i386-pc --boot-directory=/boot /dev/sdq'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 umount --recursive /mnt/bko-target/run
 umount --recursive /mnt/bko-target/sys
 umount --recursive /mnt/bko-target/proc

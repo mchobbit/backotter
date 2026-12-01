@@ -93,7 +93,8 @@ Read from the code, so the protocol is built on what's there.
 - `main.rs`: `dump`, `load`, `report-bug`, `recovery-key-file`, `-V`,
   `--license`, and hidden helpers the stages run (`snapcore-boot-areas`,
   `md-lbs`, `umount-tree`, `efi-dedupe`, `grub-prefix`, `luks1-digest`,
-  `raw-write`, `write-table`, `rewrite`, `fat-set`, `clear-restricting-flags`).  It dispatches on the first argument alone
+  `raw-write`, `write-table`, `rewrite`, `fat-set`, `clear-restricting-flags`,
+  `log-copy`).  It dispatches on the first argument alone
   (`-V|--version` included).  `dump` already writes JSON (`format`
   `bko-holt`, `schema` 1, `report.rs`); its exit 3 means unsupported.
 - `load/mod.rs`: `Options`, `parse_args`, `Stage` (plan, status, partition,
@@ -125,7 +126,7 @@ Read from the code, so the protocol is built on what's there.
   its environment, in load's own process group, the terminal's stdin when
   the step gives none), its stdout and stderr collected and logged to
   `RUN_DIR/log/load.log`, which `boot` copies into the restored tree's
-  `/var/log/bko-holt`; a failure ends the run with the last 5 lines of the
+  `/var/log/bko-holt` (`log-copy`); a failure ends the run with the last 5 lines of the
   command's stderr.  After each stage the disks are read back and must
   show it done; a dry run's stages aren't read back.
 - `plan::run` prints every stage's commands even when there are problems;
@@ -307,7 +308,13 @@ RUN_DIR.
    name is one word under `/dev/md` or `/dev/mapper`, never an option; a
    file a step writes is absolute, without `..`, and regular),
    and a write from outside the chroot refuses a symbolic link at the file
-   or its directory (a link higher up is followed).  That is the line the
+   or its directory (a link higher up is followed).  The log's copy into
+   the restored `/var/log/bko-holt` (`log-copy`) follows each link on the
+   way inside the target, as a chroot would (`/var/log -> /persist/log` is
+   the target's `/persist/log`), and replaces whatever is in the place of
+   that directory or of a file of the log, never writing through it; its
+   `SELinux` labeller leaves the log alone when the path leaves the target.
+   That is the line the
    fixes for the external audit of 2026-12-01 hold to (ext-audit 001-003).
 
 ### What differs under `--json`
@@ -1674,7 +1681,8 @@ shared with running work.)
   (the value as found replaces `1`; the run is still recorded in
   `RUN_DIR/last-load.json`, in RAM, hence "to any disk").  The hidden
   helpers that write (`raw-write`, `write-table`, `rewrite`, `md-lbs`,
-  `snapcore-boot-areas`, `umount-tree`, `efi-dedupe`, `grub-prefix`)
+  `snapcore-boot-areas`, `umount-tree`, `efi-dedupe`, `grub-prefix`,
+  `luks1-digest`, `fat-set`, `clear-restricting-flags`, `log-copy`)
   refuse to run at all under it, exit 2, `bko-holt HELPER:
   BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written`: load
   never runs them without `--commit`, so only a bug or a hand would.

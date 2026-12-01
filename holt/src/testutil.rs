@@ -100,6 +100,13 @@ impl Tree {
         std::fs::create_dir_all(self.p(abs)).unwrap();
         self
     }
+    /// This test's binary at its own path: load runs itself (a hidden
+    /// helper such as the boot stage's `log-copy`) as
+    /// `std::env::current_exe()`, which a rescue system has installed.
+    pub fn bko_holt(&self) -> &Self {
+        let exe = std::env::current_exe().unwrap();
+        self.file(&exe.to_string_lossy(), "")
+    }
     pub fn symlink(&self, abs: &str, target: &str) -> &Self {
         let p = self.p(abs);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();

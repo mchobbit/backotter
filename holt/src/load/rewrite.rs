@@ -471,7 +471,7 @@ const MAX_LINKS: u32 = 40;
 /// component on the way isn't a directory.  Refused: a `..` in PATH
 /// itself, and a loop.  The rescue system's own files are never reached
 /// through the restored tree.
-fn resolve_in_target(target: &str, path: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn resolve_in_target(target: &str, path: &Path) -> Result<Option<PathBuf>, String> {
     use std::ffi::OsString;
     use std::path::Component;
     let root = Path::new(target);

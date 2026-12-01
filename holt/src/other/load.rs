@@ -1085,15 +1085,9 @@ impl Builder<'_> {
         } else {
             format!("{t}/var/log/bko-holt")
         };
-        out.push(Cmd::new(&["mkdir", "-p", &logdir]));
         out.push(
-            Cmd::new(&[
-                "cp",
-                "-Rp",
-                &format!("{RUN_DIR}/log/."),
-                &format!("{logdir}/"),
-            ])
-            .why("this restore's log, on the restored system"),
+            crate::load::commands::log_copy(&t, &logdir)
+                .why("this restore's log, on the restored system"),
         );
         out
     }

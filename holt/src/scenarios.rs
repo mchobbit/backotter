@@ -2083,8 +2083,9 @@ fn vanilla_guest() {
     let nvram = pos(
         "efibootmgr --quiet --create --disk /dev/vdb --part 2 --label vanilla --loader '\\EFI\\vanilla\\shimx64.efi'\n",
     );
-    let log = pos("mkdir -p /mnt/bko-target/var/log/bko-holt\n");
+    let log = pos(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n");
     let back = pos("atimes.after");
+    assert!(!bt.contains("cp -a"), "{bt}");
     assert!(
         listed < check && check < nvram && nvram < log && log < back,
         "{bt}"
@@ -10718,7 +10719,9 @@ fn openindiana_guest() {
     let gone = bt
         .find("rm -f /mnt/bko-target/etc/versions/build.bko-holt")
         .expect(&bt);
-    let log = bt.find("cp -Rp ").expect(&bt);
+    let log = bt
+        .find(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n")
+        .expect(&bt);
     assert!(
         frag < ns && ns < archive && archive < back && back < gone && gone < log,
         "{bt}"
@@ -13876,7 +13879,9 @@ fn snapcore_guest() {
     let pos = |x: &str| bt.find(x).unwrap_or_else(|| panic!("{x}: {bt}"));
     let check = pos("wk=pc-kernel_3908.snap; ws=");
     let areas = pos(" snapcore-boot-areas /run/x/l.json vda /dev/vdb");
-    let log = pos("mkdir -p /mnt/bko-target/run/mnt/data/system-data/var/log/bko-holt\n");
+    let log = pos(
+        " log-copy /mnt/bko-target/run/mnt/data/system-data /mnt/bko-target/run/mnt/data/system-data/var/log/bko-holt\n",
+    );
     let back = pos("atimes.after");
     assert!(check < areas && areas < log && log < back, "{bt}");
     // --new-machine is for FDE; --new-uuids isn't restored.
@@ -15943,7 +15948,9 @@ fn kdelinux_load_plan() {
     }
     assert!(boot.contains("kdelinux: $nuki UKIs"), "{boot}");
     assert!(
-        boot.contains("mkdir -p /mnt/bko-target/@system/var/log/bko-holt"),
+        boot.contains(
+            " log-copy /mnt/bko-target/@system /mnt/bko-target/@system/var/log/bko-holt\n"
+        ),
         "{boot}"
     );
     // Snapper's snapshot read-only again, by the restore stage that made it.

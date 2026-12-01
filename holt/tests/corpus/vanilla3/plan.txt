@@ -260,9 +260,8 @@ chk vos-b 0 bc000000-0000-4000-8000-00000000000e vos--root-root--b /dev/vos-root
 [ -z "$errs" ] || { printf %s "$errs" >&2; echo "abroot: $nbad mismatches between grub.cfg, the init LV and the roots in the restored tree (a backup taken across an upgrade?)" >&2; exit 1; }
 echo "abroot: grub.cfg boots $dl by default; each root'\''s abroot.cfg leads to its kernel, initramfs and filesystem"
 '
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system (/var is the vos-var filesystem)
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # the atimes this stage's reads changed, put back
 bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | \
              while IFS=$'\''\t'\'' read -r -d '\'''\'' a p; do [ -L "$p" ] || [ -e "$p" ] || continue; touch -a -h -d "@$a" -- "$p" 2>/dev/null || { [ ! -L "$p" ] && lsattr -d -- "$p" 2>/dev/null | cut -d'\'' '\'' -f1 | grep -q i && { chattr -i -- "$p"; touch -a -h -d "@$a" -- "$p"; chattr +i -- "$p"; }; }; done'

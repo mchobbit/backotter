@@ -11,8 +11,7 @@
 //! checks the restored loader entries against the deployments, makes the
 //! UEFI entries, writes its log, and ends as every Linux boot stage does.
 
-use super::RUN_DIR;
-use super::commands::{Builder, Cmd, atimes_cmd};
+use super::commands::{Builder, Cmd, atimes_cmd, log_copy};
 use super::layout::{Layout, all_devices};
 use crate::json::Value;
 
@@ -84,13 +83,19 @@ echo "ostree: $found loader entries, each with its kernel, initramfs and deploym
     )
 }
 
-/// `python3 -c LABEL_PY NAME SRC TOP`: the extended attribute NAME
+/// `python3 -c LABEL_PY NAME SRC TOP ROOT`: the extended attribute NAME
 /// (security.selinux) of SRC (the restored /var/log) copied onto TOP (the
-/// log directory) and everything below it.  SRC without it (`SELinux`
-/// unused): nothing to do.  The rescue system has python3, but not attr's
-/// setfattr.
+/// log directory) and everything below it, no link followed.  SRC without
+/// it (`SELinux` unused): nothing to do.  Nor when TOP is a link, or the
+/// rescue system's path to it leaves ROOT (the restored system's root, or
+/// its stateroot): an absolute link on the way, which `log-copy` followed
+/// inside ROOT, would name the rescue system's own files here, so the log
+/// keeps the label it was made with (ext-audit 003).  The rescue system
+/// has python3, but not attr's setfattr.
 pub const LABEL_PY: &str = "import os, sys
-name, src, top = sys.argv[1:4]
+name, src, top, root = sys.argv[1:5]
+if os.path.islink(top) or not os.path.realpath(top).startswith(os.path.realpath(root) + os.sep):
+    sys.exit(0)
 try:
     v = os.getxattr(src, name, follow_symlinks=False)
 except OSError:
@@ -230,13 +235,12 @@ impl Builder<'_> {
             out.extend(self.efi_entries());
         }
         if let Some(var) = self.ostree_var(o) {
+            // /var's links followed from its parent: the stateroot (or the
+            // target, with fstab's /var).
+            let root = var.strip_suffix("/var").unwrap_or(&t);
             let log = format!("{var}/log/bko-holt");
-            out.push(Cmd::new(&["mkdir", "-p", &log]));
-            out.push(
-                Cmd::new(&["cp", "-a", &format!("{RUN_DIR}/log/."), &format!("{log}/")])
-                    .why("this restore's log, on the restored system"),
-            );
-            out.push(Cmd::new(&["python3", "-c", LABEL_PY, "security.selinux", &format!("{var}/log"), &log]).why("the log's SELinux label: /var/log's (every other file kept its own from the backup; no relabel)"));
+            out.push(log_copy(root, &log).why("this restore's log, on the restored system"));
+            out.push(Cmd::new(&["python3", "-c", LABEL_PY, "security.selinux", &format!("{var}/log"), &log, root]).why("the log's SELinux label: /var/log's (every other file kept its own from the backup; no relabel)"));
         }
         out.extend(self.boot_tail(&t));
         out
@@ -371,9 +375,10 @@ mod tests {
             bt.contains("--label Fedora --loader '\\EFI\\fedora\\SHIMX64.EFI'\n"),
             "{bt}"
         );
-        let log = pos("mkdir -p /mnt/bko-target/var/log/bko-holt\n");
-        let label =
-            pos("security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt\n");
+        let log = pos(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n");
+        let label = pos(
+            "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target\n",
+        );
         let back = pos("atimes.after");
         assert!(
             listed < check && check < nvram && nvram < log && log < label && label < back,
@@ -404,10 +409,10 @@ mod tests {
         assert!(b.problems.is_empty(), "{:?}", b.problems);
         let bt = text(b.stage(Stage::Boot));
         assert!(
-            bt.contains("mkdir -p /mnt/bko-target/ostree/deploy/default/var/log/bko-holt\n"),
+            bt.contains(" log-copy /mnt/bko-target/ostree/deploy/default /mnt/bko-target/ostree/deploy/default/var/log/bko-holt\n"),
             "{bt}"
         );
-        assert!(bt.contains("security.selinux /mnt/bko-target/ostree/deploy/default/var/log /mnt/bko-target/ostree/deploy/default/var/log/bko-holt\n"), "{bt}");
+        assert!(bt.contains("security.selinux /mnt/bko-target/ostree/deploy/default/var/log /mnt/bko-target/ostree/deploy/default/var/log/bko-holt /mnt/bko-target/ostree/deploy/default\n"), "{bt}");
         let v = with(&v, &["boot", "ostree", "stateroot"], Value::Null);
         let v = with(&v, &["boot", "ostree", "deployments"], Value::Arr(vec![]));
         let b = plan(&v, &[]);
@@ -782,7 +787,7 @@ mod tests {
         let log = format!("{r}/var/log");
         let py = |src: &str| {
             std::process::Command::new("python3")
-                .args(["-c", LABEL_PY, "user.bko_test", src, top.as_str()])
+                .args(["-c", LABEL_PY, "user.bko_test", src, top.as_str(), r])
                 .output()
                 .unwrap()
         };
@@ -822,6 +827,76 @@ mod tests {
             "system_u:object_r:var_log_t:s0\n".repeat(4),
             "{}",
             String::from_utf8_lossy(&get.stderr)
+        );
+    }
+
+    /// The labeller leaves alone a TOP that is a link, or one whose path
+    /// on the rescue system leaves ROOT (an absolute /var/log link), and
+    /// follows a relative /var/log link that stays inside (ext-audit 003).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn label_stays_inside_root() {
+        use std::os::unix::fs::symlink;
+        let d = crate::testutil::TempDir::new("ostree-label-root");
+        let base = d.path().to_str().unwrap();
+        let r = format!("{base}/root");
+        let out = format!("{base}/out");
+        let src = format!("{r}/src");
+        for x in [
+            &src,
+            &format!("{r}/var"),
+            &format!("{r}/persist/log/bko-holt"),
+            &format!("{out}/bko-holt"),
+        ] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        std::fs::write(format!("{out}/bko-holt/f"), "x").unwrap();
+        std::fs::write(format!("{r}/persist/log/bko-holt/f"), "x").unwrap();
+        let py = |args: &[&str]| {
+            std::process::Command::new("python3")
+                .args(["-c"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let set = py(&[
+            "import os, sys; os.setxattr(sys.argv[1], 'user.bko_test', b'var_log_t')",
+            &src,
+        ]);
+        if !set.status.success() {
+            eprintln!(
+                "SKIP: no user xattrs here: {}",
+                String::from_utf8_lossy(&set.stderr)
+            );
+            return;
+        }
+        let label = |top: &str| {
+            let o = py(&[LABEL_PY, "user.bko_test", &src, top, &r]);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        let has = |p: &str| {
+            py(&[
+                "import os, sys; os.getxattr(sys.argv[1], 'user.bko_test')",
+                p,
+            ])
+            .status
+            .success()
+        };
+        // TOP a link out of ROOT.
+        let top = format!("{r}/var/log-top");
+        symlink(format!("{out}/bko-holt"), &top).unwrap();
+        label(&top);
+        // An absolute /var/log link: the host's path leaves ROOT.
+        symlink(&out, format!("{r}/var/log")).unwrap();
+        label(&format!("{r}/var/log/bko-holt"));
+        assert!(!has(&format!("{out}/bko-holt")) && !has(&format!("{out}/bko-holt/f")));
+        // A relative one stays inside: labelled.
+        std::fs::remove_file(format!("{r}/var/log")).unwrap();
+        symlink("../persist/log", format!("{r}/var/log")).unwrap();
+        label(&format!("{r}/var/log/bko-holt"));
+        assert!(
+            has(&format!("{r}/persist/log/bko-holt"))
+                && has(&format!("{r}/persist/log/bko-holt/f"))
         );
     }
 }

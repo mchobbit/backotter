@@ -6877,15 +6877,9 @@ impl Builder<'_> {
             }
         }
         out.extend(self.rewrite_cmd(true));
-        out.push(Cmd::new(&["mkdir", "-p", &format!("{t}/var/log/bko-holt")]));
         out.push(
-            Cmd::new(&[
-                "cp",
-                "-a",
-                &format!("{RUN_DIR}/log/."),
-                &format!("{t}/var/log/bko-holt/"),
-            ])
-            .why("this restore's log, on the restored system"),
+            log_copy(&t, &format!("{t}/var/log/bko-holt"))
+                .why("this restore's log, on the restored system"),
         );
         if store.is_none() {
             // The restore kept every file's SELinux label; what this stage
@@ -8884,6 +8878,17 @@ impl Builder<'_> {
         }
         out
     }
+}
+
+/// `bko-holt log-copy ROOT DIR` (logcopy.rs): this restore's log, from
+/// `RUN_DIR/log`, into DIR (`/var/log/bko-holt`) of the restored system
+/// whose root is ROOT, made from outside the chroot by bko-holt itself: a
+/// link on the way is followed inside ROOT, as a chroot would, and what is
+/// in the log's place is replaced, never written through (ext-audit 003).
+pub(crate) fn log_copy(root: &str, dir: &str) -> Cmd {
+    let exe = std::env::current_exe()
+        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+    Cmd::new(&[exe.as_str(), "log-copy", root, dir])
 }
 
 /// `bko-holt efi-dedupe DEV PART LOADER` (efidedupe.rs), just before

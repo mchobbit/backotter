@@ -60,9 +60,8 @@ sh -c '[ ! -f /run/bko-holt/versref ] || { /usr/gnu/bin/touch -m -r /mnt/bko-tar
 installboot -f -b /mnt/bko-target/boot /dev/rdsk/sdqs1
 # illumos' gptzfsboot, in the pool's boot area
 installboot -f -b /mnt/bko-target/boot /dev/rdsk/sdrs1
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -Rp /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 
 # ---- close ----
 # everything under the target, deepest first

@@ -123,12 +123,13 @@ echo "ostree: $found loader entries, each with its kernel, initramfs and deploym
 # NVRAM's entries for this partition and loader, from an earlier restore here, deleted
 bko-holt efi-dedupe /dev/sdq 1 '\EFI\fedora\shimx64.efi'
 efibootmgr --quiet --create --disk /dev/sdq --part 1 --label Fedora --loader '\EFI\fedora\shimx64.efi'
-mkdir -p /mnt/bko-target/var/log/bko-holt
 # this restore's log, on the restored system
-cp -a /run/bko-holt/log/. /mnt/bko-target/var/log/bko-holt/
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # the log's SELinux label: /var/log's (every other file kept its own from the backup; no relabel)
 python3 -c 'import os, sys
-name, src, top = sys.argv[1:4]
+name, src, top, root = sys.argv[1:5]
+if os.path.islink(top) or not os.path.realpath(top).startswith(os.path.realpath(root) + os.sep):
+    sys.exit(0)
 try:
     v = os.getxattr(src, name, follow_symlinks=False)
 except OSError:
@@ -136,7 +137,7 @@ except OSError:
 for d, _, files in os.walk(top):
     for p in [d] + [os.path.join(d, f) for f in files]:
         os.setxattr(p, name, v, follow_symlinks=False)
-' security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt
+' security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target
 # the atimes this stage's reads changed, put back
 bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | \
              while IFS=$'\''\t'\'' read -r -d '\'''\'' a p; do [ -L "$p" ] || [ -e "$p" ] || continue; touch -a -h -d "@$a" -- "$p" 2>/dev/null || { [ ! -L "$p" ] && lsattr -d -- "$p" 2>/dev/null | cut -d'\'' '\'' -f1 | grep -q i && { chattr -i -- "$p"; touch -a -h -d "@$a" -- "$p"; chattr +i -- "$p"; }; }; done'

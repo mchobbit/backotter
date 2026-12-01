@@ -17,8 +17,7 @@
 //! that systemd-boot is on the ESP; makes the UEFI entries; writes its log;
 //! and ends as every Linux boot stage does.
 
-use super::RUN_DIR;
-use super::commands::{Builder, Cmd, atimes_cmd};
+use super::commands::{Builder, Cmd, atimes_cmd, log_copy};
 use super::shared::{Mount, Sub};
 use crate::json::Value;
 
@@ -578,10 +577,8 @@ impl Builder<'_> {
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }
-        let log = format!("{t}/{LOG}");
-        out.push(Cmd::new(&["mkdir", "-p", &log]));
         out.push(
-            Cmd::new(&["cp", "-a", &format!("{RUN_DIR}/log/."), &format!("{log}/")])
+            log_copy(&format!("{t}/@system"), &format!("{t}/{LOG}"))
                 .why("this restore's log, on the restored system (@system's /var/log)"),
         );
         out.extend(self.boot_tail(&t));

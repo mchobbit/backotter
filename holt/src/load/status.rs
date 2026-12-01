@@ -1170,6 +1170,7 @@ mod tests {
         for p in TOOLS {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
+        t.bko_holt();
         use std::os::unix::fs::PermissionsExt;
         t.file("/k/pw", "pw");
         std::fs::set_permissions(t.p("/k/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();

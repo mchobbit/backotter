@@ -799,6 +799,108 @@ files, `bs1-verify` PASS (273,211 files compared, nothing unexpected),
 the restored system booted from NVRAM and unlocked by the drive
 (`UNLOCK=drive`), and asked without it.  Not yet run on the A100.
 
+## Mageia: DrakX, msec and shorewall
+
+Mageia 10 (docs/design/mageia.md) installs with DrakX: GPT, a 300 MiB ESP
+at `/boot/EFI` (not `/boot/efi`; `/boot/efi` is a symlink to it), ext4 `/`,
+swap, GRUB at `EFI/mageia/grubx64.efi` with its NVRAM entry `mageia` and no
+`EFI/BOOT` fallback, its prefix by partition number (`(,gpt2)/boot/grub2`),
+dracut's `/boot/initrd-K.img`.  Secure Boot must be off.  `bs1-adopt`
+knows it by os-release (`ID=mageia`):
+
+- **Packages by urpmi** (`pkg_install`'s 12th column, `urpmi_add`;
+  efibootmgr by its own `mageia)` arm), never dnf (dnf5 is installed with
+  no repos of its own).  First it wants an online medium: a DVD install
+  made offline has only its `(Installer)` media, and adopt stops and says
+  `urpmi.addmedia --distrib --mirrorlist '$MIRRORLIST'`.  A failed install
+  is tried once more after `urpmi.update -a`.
+- **Root's login:** msec (security level standard) appends `PermitRootLogin
+  without-password` to the main `sshd_config` when no line there has a
+  value it knows, and `prohibit-password` isn't one.  So on Mageia adopt
+  writes msec's own value, `without-password`, at the top of the main file
+  (above its `Include`, marked `# BackShot1`), which msec leaves alone and
+  OpenSSH 10 still takes.
+- **shorewall:** drakx-net turns it on with `net all DROP` and opens only
+  the ports drakfirewall was given (`rules.drakx`).  When shorewall (or
+  shorewall6) runs, adopt writes `/etc/shorewall/rules.backshot1`
+  (`ACCEPT ZONE FW tcp 22` and `udp 5353`, for each zone of `interfaces`,
+  the firewall zone read from `zones`), `INCLUDE`s it from `rules`, then
+  `shorewall check` and `restart`, only when that changed anything.
+  drakx-net rewrites `rules.drakx` but keeps every other line of `rules`,
+  so the INCLUDE survives drakfirewall; adopt never touches `rules.drakx`.
+- **Host name:** `hostnamectl`, and an old `/etc/sysconfig/network`
+  `HOSTNAME=` line, if there is one, gets the same name.
+- **LUKS:** Mageia's own dracut leaves systemd out of the initramfs
+  (`omit_dracutmodules+=" network systemd "`), so a DrakX LUKS install is
+  family A (attended).  `mageia-bootstrap.sh --luks` (below) puts systemd
+  back with a dracut drop-in, and then it is family S: `bs1-luks` finds
+  `/boot/initrd-K.img`, which `lk_current_image` now knows.
+
+**The install, from the stick.**  `testvm/realworld/mageia-bootstrap.sh
+[--luks] [--detach] SERIAL INPUTS_DIR KEYS_DIR HOSTNAME` lays out the disk
+as DrakX does and installs with Mageia's own urpmi, run from the Live Xfce
+ISO's root (`loopbacks/distrib.sqfs`, chrooted into under a tmpfs overlay):
+`urpmi --urpmi-root` from Mageia's online media (GPG checks on), so the
+stick needs its wired network.  Its header says all it does.  INPUTS_DIR
+(on the drive, `backshot1/mageia/`) holds the ISO, which it pins by
+SHA-512; urpmi's downloads are kept in `backshot1/mageia/urpmi-cache` for
+a rerun, each run's log in `install-DATE-exitRC.log`.  The ISO and its
+signed sum are in Chopin's `/bkoscratch/rebuild-inputs/mageia10`
+(4,584,060,928 bytes):
+
+    11ffc1b21ca684fbd0ab42b6da69aee92c1fff65f89f317d9202d7d0f590aabd2b48e65ae6551f0e8009261e8152b3d797b47db07bbe0e865b3af58a10ca24d1  Mageia-10-Live-Xfce-x86_64.iso
+
+With the drive mounted at `/mnt/bs1-backup` on the stick (`STICK` the
+address `find-rescue` saved), from the Mac's checkout:
+
+    ssh m@chopin.local 'cat /bkoscratch/rebuild-inputs/mageia10/Mageia-10-Live-Xfce-x86_64.iso' |
+      ssh backotter@STICK 'sudo mkdir -p /mnt/bs1-backup/backshot1/mageia && sudo sh -c "cat >/mnt/bs1-backup/backshot1/mageia/Mageia-10-Live-Xfce-x86_64.iso"'
+    ssh backotter@STICK 'sudo tee /mnt/bs1-backup/backshot1/mageia/mageia-bootstrap.sh >/dev/null' <testvm/realworld/mageia-bootstrap.sh
+
+Then on the stick, detached:
+
+    sudo bash /mnt/bs1-backup/backshot1/mageia/mageia-bootstrap.sh --luks --detach SERIAL \
+      /mnt/bs1-backup/backshot1/mageia /mnt/bs1-backup/backshot1/keys thinkpad
+
+It refuses a SERIAL that isn't exactly one whole disk, a USB disk, the
+stick's or the one INPUTS_DIR or KEYS_DIR is on; a stick booted without
+UEFI or with Secure Boot on; an ISO that isn't the pinned one; a stick with
+no wired interface or no DNS for the mirror; with `--luks`, a passphrase
+file that isn't 8 to 512 printable ASCII bytes with no newline.
+Everything it mounts is under `/run/bko-mageia/mnt` (a private tmpfs),
+never `/mnt`.  The passphrase is read only by the stick's `cryptsetup
+--key-file`, by its path on the drive.  Wait for `/run/bko-mageia/exit`:
+`0`, and `BKO-MAGEIA-INSTALL-OK` last in `/run/bko-mageia/install.log`.
+One run at a time (`/run/bko-mageia/lock`); a failed run can just be run
+again, from the wipe.  It deletes NVRAM entries labelled `mageia` or
+naming the wiped disk's old partitions (kept in
+`backshot1/mageia/old-partuuids` until a run gets that far), and leaves
+`mageia` first in BootOrder.
+
+What it sets for adopt: the host name, root's `authorized_keys` (root's
+password locked, `*`), the fixed host key, sshd and avahi-daemon enabled,
+`# BackShot1` / `PermitRootLogin without-password` at the top of
+`sshd_config`, shorewall as drakx-net writes it (each wired interface the
+stick sees in `net`, `rules.drakx` opening 22/tcp and 5353/udp), DrakX's
+`ifcfg-NAME` (DHCP) for those interfaces, the time zone UTC, the US
+keymap.  With `--luks`: a 1 GiB plain ext4 `/boot`, `/` ext4 on LUKS2
+(`crypt_root`, crypttab's key field `none`, `rd.luks.uuid` on GRUB's
+line), the swap plain, and `/etc/dracut.conf.d/99-bko-mageia-systemd.conf`
+(systemd and crypt in the initramfs).  **The person types the passphrase
+once**, at the first boot (systemd's `Please enter passphrase for disk`,
+US layout); then `backshot1 wait-host`, `adopt` (family S), reboot with
+`mybig512` and nothing typed, `unlock` (it must say `drive`), and the run.
+
+`testvm/realworld/mageia-bootstrap-qemu.sh [--luks] TEST_IMG INPUTS_DIR
+WORK_DIR` rehearses it in QEMU: the drive (a fake XFS `mybig512`) staged
+over SSH as above, the same command line with the rehearsal's serial
+(`BKOMGATEST`) and host name, a seeded stale NVRAM entry, the teardown,
+then the disk from NVRAM: plain, one boot with `bs1-adopt` twice; `--luks`,
+a typed boot with adopt twice, a boot with the drive and nothing typed
+(`UNLOCK=drive`) and one without it.  urpmi's downloads are kept between
+rehearsals in `URPMI_CACHE`.  Not yet rehearsed; not yet run on the A100.
+`bs1-qemu.py` on the `mageia10` guest needs no option of its own.
+
 ## BigLinux: Timeshift's snapshots and systemd-swap
 
 BigLinux (Manjaro stable underneath; docs/design/biglinux.md) installs with

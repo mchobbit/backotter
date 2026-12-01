@@ -150,15 +150,16 @@ case $1 in restart) exit {restart_rc} ;; start) exit {start_rc} ;; esac
 
 @unittest.skipUnless(BASH, "needs bash")
 class PkgInstallArgs(unittest.TestCase):
-    """Every pkg_install call names Slackware's packages too, the 11th."""
+    """Every pkg_install call names Slackware's packages too, the 11th (and
+    Mageia's, the 12th: test_bs1_mageia)."""
 
-    def test_each_call_has_eleven(self):
+    def test_each_call_has_twelve(self):
         text = ADOPT.read_text().replace("\\\n", " ")
         calls = [l for l in text.splitlines() if re.search(r"(^\s*|\|\| *|; *)pkg_install ", l) and "pkg_install()" not in l]
         self.assertGreaterEqual(len(calls), 4)
         for l in calls:
             words = shlex.split(l[l.index("pkg_install ") + len("pkg_install "):].split(";")[0])
-            self.assertEqual(len(words), 11, l)
+            self.assertEqual(len(words), 12, l)
 
     def test_slackware_goes_to_slk_install(self):
         lib = function(ADOPT, "pkg_install")

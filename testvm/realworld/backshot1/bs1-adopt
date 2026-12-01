@@ -181,7 +181,7 @@ no_sleep
 # Artix packages each service's init script apart, per init system.
 with_script() { if [[ $distro == artix ]]; then echo "$1 $1-$init"; else echo "$1"; fi; }
 
-pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CHIMERA GENTOO SOLUS SLACKWARE, each one or more names
+pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CHIMERA GENTOO SOLUS SLACKWARE MAGEIA, each one or more names
     # An ostree system's /usr is its image's, read-only: nothing is installed
     # here.  Everything this installs is something BackShot1 needs, so it
     # stops and names it (Fedora's names: Bazzite, Silverblue and Kinoite
@@ -201,6 +201,9 @@ pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CH
     elif [[ $distro == solus ]]; then eopkg_add ${10}
     # Slackware by os-release too: it ships rpm, as a tool.
     elif [[ $distro == slackware ]]; then slk_install ${11}
+    # Mageia by os-release too: it has dnf5 beside urpmi, with no repos of
+    # its own; urpmi is what the install uses (docs/design/mageia.md).
+    elif [[ $distro == mageia ]]; then urpmi_add ${12}
     elif command -v apt-get >/dev/null; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get install -y $1 || { apt-get update && apt-get install -y $1; }
@@ -236,6 +239,28 @@ eopkg_add() {
     eopkg it -y "$@" && return 0
     echo "bs1-adopt: eopkg couldn't install $*; updating the index and the whole system first" >&2
     eopkg ur && eopkg up -y && eopkg it -y "$@"
+}
+
+# Mageia (docs/design/mageia.md): urpmi, from an online medium.  A DVD
+# install made offline has only the DVD's "(Installer)" media, cdrom://
+# ones, and then adopt stops and says how to add Mageia's mirrors.  An
+# install older than its media may want their index first.
+mageia_media() {
+    local m online=no
+    while IFS= read -r m; do
+        [[ -n $m && $m != *"(Installer)" ]] && online=yes
+    done < <(urpmq --list-media active 2>/dev/null)
+    [[ $online == yes ]] && return 0
+    echo "bs1-adopt: urpmi has no online medium (only the install's, or none): add Mageia's with" >&2
+    echo "bs1-adopt:   urpmi.addmedia --distrib --mirrorlist '\$MIRRORLIST'" >&2
+    echo "bs1-adopt: and run bs1-adopt again." >&2
+    return 1
+}
+urpmi_add() {
+    mageia_media || return 1
+    urpmi --auto "$@" && return 0
+    echo "bs1-adopt: urpmi couldn't install $*; updating the media's index first" >&2
+    urpmi.update -a && urpmi --auto "$@"
 }
 
 # Solus's presets end with "disable *" (99-default.preset), and usysconf
@@ -536,6 +561,7 @@ set_hostname() {
     fi
     if [[ $init == systemd ]] && command -v hostnamectl >/dev/null; then
         hostnamectl set-hostname "$SOURCE_HOST"
+        mageia_hostname
         return
     fi
     if [[ $distro == slackware ]]; then
@@ -553,6 +579,20 @@ set_hostname() {
     echo "$SOURCE_HOST" >/proc/sys/kernel/hostname
     # OpenRC's own place for it, on Artix.
     if [[ -f /etc/conf.d/hostname ]]; then sed -i "s/^hostname=.*/hostname=\"$SOURCE_HOST\"/" /etc/conf.d/hostname; fi
+}
+
+# Mageia: DrakX's install keeps the name in /etc/hostname, and hostnamectl's
+# holds across reboots (docs/design/mageia.md, What M2 found).  An older
+# install's /etc/sysconfig/network may still carry a HOSTNAME= that
+# initscripts would apply: it gets the same name, written back into the file.
+SYSCONFIG_NETWORK=/etc/sysconfig/network
+mageia_hostname() {
+    local f=$SYSCONFIG_NETWORK
+    [[ $distro == mageia && -f $f ]] && grep -q '^HOSTNAME=' "$f" || return 0
+    awk -v h="$SOURCE_HOST" '/^HOSTNAME=/ { $0 = "HOSTNAME=" h } { print }' "$f" >"$f.bs1"
+    cat "$f.bs1" >"$f"
+    rm -f "$f.bs1"
+    echo "$f: HOSTNAME=$SOURCE_HOST"
 }
 
 # Slackware's rc.M sets the host name from /etc/HOSTNAME, a fully qualified
@@ -728,7 +768,7 @@ bsd_esp_check() {
 install_tools() {
     if [[ $init == bsd ]]; then bsd_tools; return; fi
     command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]] ||
-        pkg_install openssh-server openssh-server openssh "$(with_script openssh)" openssh openssh openssh-server openssh net-misc/openssh openssh-server openssh
+        pkg_install openssh-server openssh-server openssh "$(with_script openssh)" openssh openssh openssh-server openssh net-misc/openssh openssh-server openssh openssh-server
     # BusyBox's df, umount and blkid lack options the scripts use, and it has no
     # findmnt, lsblk or sfdisk.  Alpine's names; Chimera has no BusyBox, and
     # an apk on Gentoo is a tool, not its package manager.
@@ -741,9 +781,9 @@ install_tools() {
         grep -qx xfs /etc/modules 2>/dev/null || echo xfs >>/etc/modules
     fi
     # Chimera's python package gives the python3 command; it has no python3 package.
-    command -v python3 >/dev/null || pkg_install python3 python3 python3 python python3 python3 python python dev-lang/python python3 python3
+    command -v python3 >/dev/null || pkg_install python3 python3 python3 python python3 python3 python python dev-lang/python python3 python3 python3
     if ! command -v findmnt >/dev/null || ! command -v lsblk >/dev/null; then
-        pkg_install util-linux util-linux util-linux util-linux util-linux-misc util-linux util-linux util-linux sys-apps/util-linux util-linux util-linux
+        pkg_install util-linux util-linux util-linux util-linux util-linux-misc util-linux util-linux util-linux sys-apps/util-linux util-linux util-linux util-linux
     fi
     # bs1-to-stick's BootNext needs it, and a Chimera install with systemd-boot
     # (bootctl) can lack it, as can a Gentoo one (it is no part of @system).
@@ -753,6 +793,7 @@ install_tools() {
     # PikaOS's installer leaves it (rEFInd's refind-mkdefault uses it), but
     # it isn't held by anything there: apt's, if it was removed.  Solus's
     # clr-boot-manager writes NVRAM through libefivar and needs none.
+    # Mageia's DrakX installs it with grub2-efi (urpmi's, if it went).
     if [[ -d /sys/firmware/efi ]] && ! command -v efibootmgr >/dev/null; then
         case $distro in
             alpine|chimera) apk_add efibootmgr ;;
@@ -760,6 +801,7 @@ install_tools() {
             pika) DEBIAN_FRONTEND=noninteractive apt-get install -y efibootmgr ;;
             solus) eopkg_add efibootmgr ;;
             slackware) slk_install efibootmgr efivar popt ;;
+            mageia) urpmi_add efibootmgr ;;
         esac
     fi
     # Solus 4.9 ships without diffutils (no cmp or diff; comm is coreutils').
@@ -769,9 +811,16 @@ install_tools() {
 }
 
 allow_root_key_login() {
-    local conf=/etc/ssh/sshd_config
+    local conf=/etc/ssh/sshd_config value=prohibit-password
+    # Mageia: msec (security level standard) appends "PermitRootLogin
+    # without-password" to the main file when no line there has a value its
+    # regex knows, and prohibit-password isn't one.  So there it's msec's
+    # own value, in the main file, which msec then leaves alone; OpenSSH 10
+    # takes the old alias (docs/design/mageia.md, What M2 found).
+    # Written above the file's Include, so it is still the first sshd reads.
+    [[ $distro != mageia || ! -e $conf ]] || value=without-password
     # AerynOS keeps the file itself in /usr, and reads /etc/ssh/sshd_config.d.
-    if [[ ! -e $conf ]] || grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$conf"; then
+    if [[ $value == prohibit-password ]] && { [[ ! -e $conf ]] || grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$conf"; }; then
         mkdir -p /etc/ssh/sshd_config.d
         echo 'PermitRootLogin prohibit-password' >/etc/ssh/sshd_config.d/00-backshot1.conf
     elif ! grep -q 'BackShot1' "$conf"; then
@@ -779,7 +828,7 @@ allow_root_key_login() {
         # takes that, and FreeBSD's (Chimera's) -i wants a suffix.  Written
         # back into the file itself, so its mode, owner and label stay.
         # Three commands, not an && list, so set -e stops at a failing one.
-        { printf '# BackShot1\nPermitRootLogin prohibit-password\n'; cat "$conf"; } >"$conf.bs1"
+        { printf '# BackShot1\nPermitRootLogin %s\n' "$value"; cat "$conf"; } >"$conf.bs1"
         cat "$conf.bs1" >"$conf"
         rm -f "$conf.bs1"
     fi
@@ -795,7 +844,7 @@ start_mdns() {
     fi
     command -v avahi-daemon >/dev/null || [[ -x /usr/sbin/avahi-daemon ]] ||
         pkg_install avahi-daemon avahi avahi "$(with_script avahi)" "avahi dbus" "avahi dbus" avahi avahi "net-dns/avahi sys-apps/dbus" avahi \
-            "avahi libdaemon nss-mdns dbus"
+            "avahi libdaemon nss-mdns dbus" avahi
     [[ $distro != slackware ]] || slk_mdns
     if [[ $init == s6 ]]; then
         s6 repository sync
@@ -857,6 +906,51 @@ open_firewall() {
     if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
         ufw allow 22/tcp >/dev/null && ufw allow 5353/udp >/dev/null && echo "ufw: 22/tcp and 5353/udp allowed"
     fi
+    # Mageia's drakx-net (shorewall: docs/design/mageia.md).
+    for f in shorewall shorewall6; do
+        command -v "$f" >/dev/null || continue
+        { [[ $init == systemd ]] && systemctl is-active -q "$f.service"; } || "$f" status >/dev/null 2>&1 || continue
+        shorewall_open "$f" || return 1
+    done
+}
+
+# shorewall_open shorewall|shorewall6: 22/tcp and 5353/udp from each zone of
+# its interfaces to the firewall's own, in a rules file of BackShot1's that
+# the rules file INCLUDEs; then check and restart, when that changed
+# anything.  drakx-net (Mageia) writes zones, interfaces, policy (net all
+# DROP) and rules.drakx (the ports drakfirewall opens), and adds to rules
+# only its "INCLUDE rules.drakx" when that is missing, keeping every other
+# line: so this INCLUDE survives drakfirewall, and rules.drakx is never
+# touched here.
+SHOREWALL_ETC=/etc
+shorewall_open() {
+    local n=$1 d=$SHOREWALL_ETC/$1 fw zones z content changed=no
+    fw=$(awk '!/^[[:space:]]*([#?]|$)/ && $2 == "firewall" { print $1; exit }' "$d/zones" 2>/dev/null)
+    [[ -n $fw ]] || fw=fw
+    zones=$(awk '!/^[[:space:]]*([#?]|$)/ && $1 != "-" { print $1 }' "$d/interfaces" 2>/dev/null | sort -u | paste -sd ' ' -)
+    [[ -n $zones ]] || zones=net
+    content="# BackShot1 (bs1-adopt): ssh, and the mDNS answers for $SOURCE_HOST.local"
+    for z in $zones; do
+        content+=$'\n'"ACCEPT $z $fw tcp 22"$'\n'"ACCEPT $z $fw udp 5353"
+    done
+    if [[ ! -f $d/rules.backshot1 || $(cat "$d/rules.backshot1") != "$content" ]]; then
+        (umask 077 && printf '%s\n' "$content" >"$d/rules.backshot1")
+        changed=yes
+    fi
+    if ! grep -qE '^[[:space:]]*INCLUDE[[:space:]]+rules\.backshot1([[:space:]]|$)' "$d/rules" 2>/dev/null; then
+        # Written back into the file itself, as allow_root_key_login does.
+        { [[ ! -f $d/rules ]] || awk 1 "$d/rules"; echo "INCLUDE rules.backshot1"; } >"$d/rules.bs1"
+        cat "$d/rules.bs1" >"$d/rules"
+        rm -f "$d/rules.bs1"
+        changed=yes
+    fi
+    if [[ $changed == no ]]; then
+        echo "$n: 22/tcp and 5353/udp allowed already ($d/rules.backshot1)"
+        return 0
+    fi
+    "$n" check >/dev/null || { echo "bs1-adopt: \"$n check\" fails with $d/rules.backshot1: see its output" >&2; return 1; }
+    "$n" restart >/dev/null || { echo "bs1-adopt: \"$n restart\" failed" >&2; return 1; }
+    echo "$n: 22/tcp and 5353/udp allowed from $zones to $fw ($d/rules.backshot1)"
 }
 
 # NixOS builds /etc from its configuration, so all of that goes in there.

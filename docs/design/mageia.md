@@ -486,6 +486,62 @@ Chopin): every test passes and no golden plan moved
 - Not settled here: whether Mageia's boot.img is classed `grub2` (the
   scenario's MBR is the shared sample; no BIOS guest).
 
+## What M8 built (2026-12-01, code only; rehearsals pending)
+
+- **bs1-adopt:** the 12th `pkg_install` column (MAGEIA: openssh-server,
+  python3, util-linux, avahi) and its `mageia` arm ahead of apt and dnf;
+  `urpmi_add` (`mageia_media` first: an active medium not named
+  `… (Installer)`, else it stops and names `urpmi.addmedia --distrib
+  --mirrorlist '$MIRRORLIST'`; `urpmi --auto`, again after `urpmi.update
+  -a`); efibootmgr's `mageia)` arm; `shorewall_open` for shorewall and
+  shorewall6 when running (`rules.backshot1`, 0600, ACCEPT ZONE FW tcp 22 /
+  udp 5353 for each zone of `interfaces`, the firewall zone from `zones`;
+  `INCLUDE rules.backshot1` appended to `rules`; check and restart only on
+  a change); `PermitRootLogin without-password` at the top of the main
+  sshd_config on Mageia, above its Include (msec's value).
+- **The hostname *Check*:** M2 saw `hostnamectl`'s name hold across
+  reboots, so no fix is needed; whether `/etc/sysconfig/network` has a
+  `HOSTNAME=` line wasn't recorded. adopt rewrites such a line when there
+  is one (`mageia_hostname`), which costs nothing.
+- **bs1-luks:** `/boot/initrd-K.img` in `lk_current_image`.
+- **The LUKS family, redone after M2:** Mageia's dracut omits systemd, so a
+  DrakX LUKS install is family A (bs1-luks: "dracut without its systemd
+  module"). `mageia-bootstrap.sh --luks` keeps family S by writing
+  `/etc/dracut.conf.d/99-bko-mageia-systemd.conf` (`omit_dracutmodules`
+  without systemd, `add_dracutmodules+=" systemd crypt "`), checks that
+  each `initrd-K.img` has both modules, and puts `rd.luks.uuid=` in
+  `GRUB_CMDLINE_LINUX`. The prompt is then systemd's. `mageia10-luks` (M7,
+  DrakX's own initrd) stays family A unless M7 adds the same drop-in;
+  console-boot.py's PROMPT there is dracut's.
+- **mageia-bootstrap.sh** `[--luks] [--detach] SERIAL INPUTS_DIR KEYS_DIR
+  HOSTNAME`, on gentoo-bootstrap.sh's frame (flock, detach, on_exit
+  cleanup, `old-partuuids`, NVRAM by the stick's efibootmgr): the Live ISO
+  pinned by SHA-512, its root under a tmpfs overlay in a private
+  `/run/bko-mageia/mnt`, file systems made by the live root's mkfs, `urpmi
+  --urpmi-root /target` from the mirror list (Core Release and Updates;
+  `BKO_MAGEIA_MIRROR` takes one mirror instead), the cache bound from
+  `INPUTS_DIR/urpmi-cache`, then the target's media swapped for
+  `$MIRRORLIST` as make-mageia.sh's first boot does. Choices that differ
+  from the bullets above: GRUB by `grub2-install --no-nvram` and the entry
+  made with the stick's efibootmgr (same result, no efivarfs needed in the
+  chroot); `GRUB_DISABLE_OS_PROBER=true` (os-prober would scan the stick
+  and the drive); no `nokmsboot` (DrakX adds it for QEMU's card); the
+  swap plain beside a LUKS `/`; cryptsetup's own defaults
+  (aes-xts-plain64), not DrakX's `aes-xts-benbi`; network by DrakX's
+  `ifcfg-NAME` for each wired interface the stick sees, with initscripts'
+  `network` and dhcpcd (the DVD has no dhcp-client); Xfce by `task-xfce`
+  (on the mirror, not the DVD). Package names checked against the DVD's
+  RPMs and the mirror's `core/release` synthesis (avahi and task-xfce are
+  only on the mirror).
+- **mageia-bootstrap-qemu.sh** `[--luks] TEST_IMG INPUTS_DIR WORK_DIR
+  [PORT]`, on gentoo-bootstrap-qemu.sh's frame; the plain mode also runs
+  bs1-adopt twice (shorewall, sshd -T). lm_sensors and mdmonitor failing
+  are noted, not counted (DrakX's install fails them too).
+- **Tests:** testvm/test2/tests/test_bs1_mageia.py (28: the arms above on
+  fakes, the passphrase file's checks, the wired-interface filter, the
+  usage, the ISO pin, the key read only by path; the dracut drop-in on bash
+  4); test_bs1_slackware's column count is 12 now.
+
 ## Why
 
 - **DistroWatch #32** (*Check*: not from Mageia's sources), and the largest
@@ -1031,13 +1087,13 @@ put back afterwards for the other BackShot1All rows that need it.
   recognises and leaves alone (M2: OpenSSH 10.0 takes the alias;
   `sshd -T` prints `without-password`). The alternative is to accept the one-time append, but before the
   backup.
-- **Hostname: a *Check*.** `hostnamectl` (:499-500) may be undone if
-  initscripts or drakx-net still apply `HOSTNAME=` from
-  `/etc/sysconfig/network`. If so, adopt sets that file too.
+- **Hostname: settled (M2, M8).** `hostnamectl`'s name holds across
+  reboots; adopt also rewrites a `HOSTNAME=` line in
+  `/etc/sysconfig/network` if one is there (What M8 built).
 
 **LUKS: family S** (bs1-luks; [[bs1-luks-unattended]]). `lk_generator`
 gives `dracut` (bs1-luks:207-222), and `lk_dracut_systemd` gives S
-(:1389-1397) if the initrd has systemd (M2: it has **not**; Mageia omits dracut's systemd module, What M2 found, so this family-S plan needs redoing in M7/M8). That means a
+(:1389-1397) if the initrd has systemd (M2: it has **not**; Mageia omits dracut's systemd module, What M2 found; M8 keeps family S for the bootstrap's install with a dracut drop-in: What M8 built). That means a
 crypttab key field `/backshot1/keys/disk-passphrase:LABEL=mybig512` with
 `keyfile-timeout=30s`, and the drop-in `/etc/dracut.conf.d/90-backshot1.conf`
 (:1727-1733). Gaps:

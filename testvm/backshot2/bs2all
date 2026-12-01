@@ -19,10 +19,16 @@
 # RUN, when not given: the name `bs2all start` saved, else the newest
 # /bkoscratch/backshot2/runs/bs2all-* on chopin.  BS2_WT (default bs2all-wt) is
 # passed on to bs2, as every other BS2_ variable is.  POLL (default 300) is the
-# seconds between checks.  A host's work for RUN is "live" while any process of
-# m there has "bs2-host" and RUN in its command line: the tier 0 sweeps (RUN-t0),
-# the queue (queue RUN) and the leftovers set (RUN-lo).  Exit: the report's
-# (0 PASS or PARTIAL PASS, 1 FAIL or INCOMPLETE); 2 for a usage or setup error.
+# seconds between checks.  The waits are bs2 BackShot2All wait (bs2lib/allwait.py): a
+# host's work for RUN is live while a process there has "bs2-host" and RUN in its
+# command line (the tier 0 sweeps, RUN-t0; the queue; the leftovers set, RUN-lo); a
+# host that doesn't answer (by name, then ip) is busy, an hour at most
+# (BS2_UNANSWERED_S); a host with nothing running but queued lines never taken (its
+# queue killed, as by a reboot) has its queue restarted, twice at most; queued cases
+# that can't run (killed while running, RUN/stop) end the wait "not done".  Exit: the
+# report's (0 PASS or PARTIAL PASS, 1 FAIL or INCOMPLETE); 2 for a usage or setup
+# error; 3 when finish stopped before the corpus (a host unanswered past the cap, or
+# a queue that kept dying).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bs2=$here/bs2
@@ -51,24 +57,8 @@ resolve() {   # resolve [RUN]: prints the run to use
     echo "$r"
 }
 
-live() {   # live RUN [SUFFIX]: prints "host N" for each host with live bs2-host work of RUN
-    local run=$1 sfx=${2:-} h n
-    # [b]s2-host: the pattern doesn't match the bash -c that carries it.
-    for h in $(hosts); do
-        n=$(ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$h" "pgrep -u m -f -- '[b]s2-host.*$run$sfx' | wc -l" 2>/dev/null) ||
-            { echo "bs2all: $h didn't answer: not counted as busy" >&2; continue; }
-        if [[ ${n:-0} -gt 0 ]]; then echo "$h $n"; fi
-    done
-    return 0
-}
-
-wait_for() {   # wait_for RUN [SUFFIX] WHAT
-    local run=$1 sfx=$2 what=$3 busy
-    while busy=$(live "$run" "$sfx") && [[ -n $busy ]]; do
-        echo "$(date +%H:%M) $what still running: $(echo "$busy" | tr '\n' ';' | sed 's/;$//')"
-        sleep "$POLL"
-    done
-    echo "$(date +%H:%M) $what: done"
+wait_for() {   # wait_for RUN [--lo]: bs2 BackShot2All wait (bs2lib/allwait.py); its exit
+    "$bs2" BackShot2All wait "$@"
 }
 
 start() {
@@ -98,13 +88,22 @@ finish() {
     run=$(resolve "${1:-}") || exit 2
     started "$run" || die "$run never started (no host has its bs2all.json): nothing to finish"
     echo "bs2all: finishing $run"
-    wait_for "$run" "" "the queues"
+    wait_for "$run"
+    local rc=$?
+    # 0 done, 1 through with queued cases unrun (killed while running, or RUN/stop: the report
+    # counts them INCOMPLETE); anything else (3: a host unanswered past the cap, or a queue
+    # that kept dying) stops here, before the corpus, never as "done".
+    if [[ $rc -gt 1 ]]; then
+        echo "bs2all: $run's queues aren't through (wait exited $rc, why above): stopping before the corpus;" \
+            "bs2all finish $run again to go on, bs2all report $run for now" >&2
+        exit 3
+    fi
     echo "$(date +%H:%M) the corpus"
     "$bs2" BackShot2All corpus "$run" || echo "bs2all: corpus exited $?: going on (the report says)" >&2
     echo "$(date +%H:%M) the leftovers set"
     if "$bs2" BackShot2All leftovers "$run"; then
         sleep 30
-        wait_for "$run" "-lo" "the leftovers set"
+        wait_for "$run" --lo || echo "bs2all: the leftovers set's wait exited $?: going on to the report (it says)" >&2
     else
         echo "bs2all: leftovers exited $?: going on (the report says)" >&2
     fi
@@ -158,7 +157,7 @@ case ${1:-} in
     finish) finish "${2:-}" ;;
     all) shift; start "$@" && finish "$(<"$last")" ;;
     name) resolve "${2:-}" ;;
-    wait) run=$(resolve "${2:-}") || exit 2; wait_for "$run" "" "the queues" ;;
+    wait) run=$(resolve "${2:-}") || exit 2; wait_for "$run" ;;
     report) run=$(resolve "${2:-}") || exit 2; "$bs2" BackShot2All report "$run" ;;
-    *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

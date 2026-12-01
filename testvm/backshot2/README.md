@@ -525,10 +525,19 @@ BackShot2's say `BackShot2`.
 
 `bs2all` wraps the words above so you never type the run's name: `bs2all
 start` runs `bs2 BackShot2All` and saves the name in
-`~/backotter-work/bs2all-last`; `bs2all finish [RUN]` waits until no host has
-`bs2-host` work of RUN left (polling every `POLL` s, 300), runs the corpus, starts
-the leftovers set and waits for it, then prints the report; `bs2all all` does
-both.  RUN defaults to the saved name, else chopin's newest `bs2all-*` run.
+`~/backotter-work/bs2all-last`; `bs2all finish [RUN]` waits until every host's
+queue is through (`bs2 BackShot2All wait RUN`, `bs2lib/allwait.py`, polling
+every `POLL` s, 300), runs the corpus, starts the leftovers set and waits for
+it, then prints the report; `bs2all all` does both.  Through means nothing of
+RUN runs there and every queue.txt line has a row.  A host that doesn't answer
+(by name, then hosts.json's ip) counts as busy for an hour
+(`BS2_UNANSWERED_S`), then finish stops (exit 3) before the corpus; a host
+with nothing running but lines never taken (its queue killed, as by a reboot)
+has its queue restarted with the run's word, twice at most, then finish stops;
+lines taken but rowless (killed while running) or held by RUN/stop end the
+wait "not done", named, and finish goes on (the report says INCOMPLETE).
+bs2all-20261128-101037 said "the queues: done" with cinqcent's 619 cases unrun
+after its reboot.  RUN defaults to the saved name, else chopin's newest `bs2all-*` run.
 
 First runs (2026-11-24, `BS2_WT=bs2all-wt`): bs2a-20261124-1738, nine
 sources on five hosts (debian13, fedora44-uefi, arch, rocky10, mint22,

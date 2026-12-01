@@ -26,6 +26,10 @@ names another, so two sessions' runs never share a copy).
                                     (--sweep and --tier2 refused: decision 5's sizes are the word's)
   bs2 BackShot2All corpus RUN       ... the corpus at tier 1 as RUN-corpus, once RUN's queues finish
   bs2 BackShot2All leftovers RUN    ... then the leftovers set as RUN-lo on one host, detached
+  bs2 BackShot2All wait RUN [--lo]  wait until RUN's queues (--lo: its leftovers set) are through:
+                                    a host unanswered counts as busy (an hour at most), a queue
+                                    that died is restarted (bs2lib/allwait.py); exit 0 done, 1
+                                    ended with queued cases unrun, 3 stopped (bs2all finish's wait)
   bs2 BackShot2All report RUN [--json]   RUN's verdict: PASS, FAIL, HARNESS, INVALID per source and
                                     tier, the FAILs and their checks, the SKIPPED list, and FAIL,
                                     INCOMPLETE (a planned case, the corpus or the leftovers set with
@@ -113,7 +117,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:   # bs2lib, for a bs2 loaded as a module (Test2's tests), last: it shadows nothing
     sys.path.append(HERE)
 REPO = os.path.dirname(os.path.dirname(HERE))
-from bs2lib import allrun as AR, case as C, room as RM, sources as SRC, space as SP  # noqa: E402
+from bs2lib import allrun as AR, allwait as AW, case as C, room as RM, sources as SRC, space as SP  # noqa: E402
 # BackShot2's sources (bs2lib/sources.py, A2): BackShot2Alpine's four, Guix System's
 # (bs2lib/families/guix.py), then every other built one of the corpus (one disk, Linux, no
 # ZFS or md: OTHER_SOURCES, sorted; sources.classify() says why the rest are skipped and
@@ -1616,6 +1620,56 @@ def all_report(run, as_json=False):
     return 0 if sm["verdict"] in ("PASS", "PARTIAL PASS") else 1
 
 
+def ask_state(h, target, tries=2):
+    """H's allwait.PROBE state for TARGET (a run, or RUN-lo), or None: ssh by its name, then by
+    hosts.json's ip (HostKeyAlias), TRIES rounds, each bounded."""
+    tgts = [[RUN_HOSTS.get(h) or HOSTS_TABLE.ssh(h)]]
+    try:
+        fb = HOSTS_TABLE.ssh_fallback(h)
+    except Exception:   # (a host not in the table, or reserved: by name alone)
+        fb = None
+    if fb:
+        tgts.append(fb)
+    for i in range(tries):
+        for t in tgts:
+            try:
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+                                    "-o", "ServerAliveCountMax=4"] + t + [f"python3 -I - {ROOT} {shlex.quote(target)}"],
+                                   input=AW.PROBE, capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                continue
+            st = AW.state_of(r.stdout) if r.returncode == 0 else None
+            if st is not None:
+                return st
+        if i + 1 < tries:
+            time.sleep(10)
+    return None
+
+
+def queue_restart(h, run):
+    """H's queue of RUN started again, detached (launch()'s queue, as t2 batch's resume does):
+    from its queue.taken, with the run's word (reuse_env(): BS2_WORD) so its rows are written."""
+    log = f"{ROOT}/logs/{run}-resume-{h}.log"
+    c = f"{reuse_env()}{HOST_BS2} queue {run} --slots {slots(h)}"
+    r = ssh(h, f"mkdir -p {ROOT}/logs && setsid -f bash -c {shlex.quote(c)} >> {log} 2>&1 < /dev/null", check=False)
+    return r.returncode == 0
+
+
+def all_wait(run, lo=False):
+    """Wait for the All run RUN's queues (LO: its leftovers set, RUN-lo, on its host) to be
+    through: bs2lib/allwait.py (a host unanswered is busy to a cap; a queue that died is
+    restarted; never "done" with queued cases unrun).  Exit 0 done, 1 ended with cases
+    unrun, 3 stopped (POLL: seconds between polls, default 300; BS2_UNANSWERED_S: the cap)."""
+    m = read_manifest(run)
+    hosts = list(RUN_HOSTS)
+    if lo and (m.get("leftovers") or {}).get("host") in RUN_HOSTS:
+        hosts = [m["leftovers"]["host"]]
+    target = f"{run}-lo" if lo else run
+    return AW.wait(hosts, lambda h: ask_state(h, target), lambda h: queue_restart(h, run), start=AW.run_start(run),
+                   poll=int(os.environ.get("POLL") or 300), cap=int(os.environ.get("BS2_UNANSWERED_S") or AW.CAP_S),
+                   what="the leftovers set" if lo else "the queues", say=lambda s: print(s, flush=True))
+
+
 def main():
     a = sys.argv[1:]
     if "--hosts" in a:
@@ -1681,6 +1735,12 @@ def main():
         os.environ["BS2_WORD"] = w   # (its cases' ledger rows' word: PASS_VARS)
         COUNTS["sweep"] = AR.T0
         rest = a[1:]
+        if rest[:1] == ["wait"]:
+            lo = "--lo" in rest
+            rest = [x for x in rest if x != "--lo"]
+            if len(rest) != 2 or not RUN_NAME.fullmatch(rest[1]):
+                sys.exit("bs2: BackShot2All wait RUN [--lo] (a run's name, bs2all-YYYYMMDD-HHMMSS)")
+            sys.exit(all_wait(rest[1], lo))
         if rest[:1] and rest[0] in ("corpus", "leftovers", "report"):
             if len(rest) != 2 or not RUN_NAME.fullmatch(rest[1]):
                 sys.exit(f"bs2: BackShot2All {rest[0]} RUN (a run's name, bs2all-YYYYMMDD-HHMMSS)")

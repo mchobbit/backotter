@@ -1,0 +1,222 @@
+"""bs2 BackShot2All wait (bs2lib/allwait.py): when an All run's queues are finished.
+
+bs2all-20261128-101037 said "the queues: done" while cinqcent, rebooted, had 619 queued
+cases with no row and nothing running (its queue died with the reboot), and it skipped
+chopin, which didn't answer one poll, while its 6 workers ran.  A host that doesn't
+answer is busy (to a cap), and a host with nothing running but queued cases with no row
+is never done: its queue restarted, or the wait ends saying so.  The probe runs here on
+a fake run directory (no host is reached):
+
+    python3 -m unittest discover -s testvm/backshot2/tests
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from bs2lib import allwait as AW  # noqa: E402
+
+RUN = "bs2all-20261128-101037"
+START = AW.run_start(RUN)
+
+
+def st(alive=0, lines=0, taken=0, untaken=0, unrowed=0, stop=False, boot=0):
+    return {"alive": alive, "lines": lines, "taken": taken, "untaken": untaken, "unrowed": unrowed,
+            "stop": stop, "boot": boot, "unrowed_names": []}
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def run_wait(script, hosts=("chopin", "cinqcent"), restart_ok=True, **kw):
+    """wait() over SCRIPT ({host: [state or None per poll]}, the last repeated): (exit, said, restarts)."""
+    said, restarts, polls, c = [], [], {}, Clock()
+
+    def ask(h):
+        i = polls.get(h, 0)
+        polls[h] = i + 1
+        seq = script[h]
+        return seq[min(i, len(seq) - 1)]
+
+    def restart(h):
+        restarts.append(h)
+        return restart_ok
+
+    rc = AW.wait(list(hosts), ask, restart, start=START, poll=300, now=c.now, sleep=c.sleep, say=said.append, **kw)
+    return rc, said, restarts
+
+
+class Decide(unittest.TestCase):
+    def test_cinqcent_rebooted_never_done(self):
+        # The run's cinqcent: 619 lines (562 tier 1 + 57 tier 2), no queue.taken, no rows,
+        # no process of the run, booted after the run's start.
+        kind, words = AW.decide(st(lines=619, untaken=619, boot=START + 3600), START)
+        self.assertEqual(kind, "restart")
+        self.assertIn("0 of 619", words)
+        self.assertIn("rebooted", words)
+
+    def test_live_is_busy(self):
+        self.assertEqual(AW.decide(st(alive=6, lines=100, taken=40, untaken=60), START)[0], "busy")
+
+    def test_all_rowed_is_done(self):
+        self.assertEqual(AW.decide(st(lines=100, taken=100), START), ("done", ""))
+        self.assertEqual(AW.decide(st(), START), ("done", ""))   # no queue here (a host that ran none)
+
+    def test_killed_in_flight_is_unrun(self):
+        kind, words = AW.decide(st(lines=100, taken=100, unrowed=3, boot=START + 60), START)
+        self.assertEqual(kind, "unrun")
+        self.assertIn("3 started but wrote no row", words)
+        self.assertIn("rebooted", words)
+
+    def test_stop_file_is_unrun_not_restarted(self):
+        kind, words = AW.decide(st(lines=100, taken=40, untaken=60, stop=True), START)
+        self.assertEqual(kind, "unrun")
+        self.assertIn("60 never started", words)
+
+
+class Wait(unittest.TestCase):
+    def test_replay_bs2all_20261128_101037(self):
+        # Chopin's 6 workers, one poll unanswered; cinqcent dead after its reboot.  The old
+        # wait said "done" once the others finished; now cinqcent's queue is restarted and the
+        # wait goes on until its cases have rows.
+        script = {"chopin": [st(alive=6, lines=50, taken=20, untaken=30), None, st(alive=6, lines=50, taken=30, untaken=20),
+                             st(lines=50, taken=50)],
+                  "cinqcent": [st(lines=619, untaken=619, boot=START + 7200), st(alive=5, lines=619, taken=5, untaken=614),
+                               st(lines=619, taken=619)]}
+        rc, said, restarts = run_wait(script)
+        self.assertEqual(rc, 0)
+        self.assertEqual(restarts, ["cinqcent"])
+        self.assertTrue(any("chopin didn't answer" in s and "busy" in s for s in said), said)
+        self.assertTrue(said[-1].endswith("the queues: done"), said)
+        # Never "done" while chopin was unanswered or cinqcent's queue was down.
+        done_at = next(i for i, s in enumerate(said) if s.endswith("done"))
+        self.assertEqual(done_at, len(said) - 1)
+
+    def test_unanswered_past_the_cap_stops(self):
+        rc, said, _ = run_wait({"chopin": [None], "cinqcent": [st(lines=10, taken=10)]}, cap=900)
+        self.assertEqual(rc, 3)
+        self.assertIn("chopin hasn't answered", said[-1])
+        self.assertFalse(any(s.endswith("done") for s in said))
+
+    def test_queue_that_keeps_dying_stops(self):
+        rc, said, restarts = run_wait({"chopin": [st(lines=10, taken=2, untaken=8)], "cinqcent": [st()]}, restarts_max=2)
+        self.assertEqual(rc, 3)
+        self.assertEqual(restarts, ["chopin", "chopin"])
+        self.assertIn("chopin's queue died: 8 cases unrun", said[-1])
+
+    def test_killed_in_flight_ends_not_done(self):
+        rc, said, restarts = run_wait({"chopin": [st(lines=10, taken=10, unrowed=2)], "cinqcent": [st()]})
+        self.assertEqual(rc, 1)
+        self.assertEqual(restarts, [])
+        self.assertIn("ended, not done: 2 queued cases unrun on chopin", said[-1])
+
+
+class Probe(unittest.TestCase):
+    """PROBE on a fake ROOT/runs/RUN (as on a host)."""
+
+    def probe(self, files, run=RUN):
+        with tempfile.TemporaryDirectory() as root:
+            rd = os.path.join(root, "runs", run)
+            os.makedirs(rd)
+            for k, v in files.items():
+                with open(os.path.join(rd, k), "w") as f:
+                    f.write(v)
+            r = subprocess.run([sys.executable, "-I", "-", root, run], input=AW.PROBE, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return AW.state_of(r.stdout)
+
+    def q(self, n, tier=1):
+        return "".join(f"{tier} /bkoscratch/backshot2/runs/{RUN}/cases/c{i}.case\n" for i in range(n))
+
+    def test_never_started(self):
+        s = self.probe({"queue.txt": self.q(5) + self.q(2, 2).replace("/c", "/d")})
+        self.assertEqual((s["alive"], s["lines"], s["taken"], s["untaken"], s["unrowed"]), (0, 7, 0, 7, 0))
+
+    def test_taken_rowed_and_not(self):
+        rows = "".join(json.dumps({"case": f"c{i}", "tier": 1, "verdict": "PASS"}) + "\n" for i in (0, 1))
+        s = self.probe({"queue.txt": self.q(5), "queue.taken": "0 1 2\n", "queue.next": "3",
+                        "tier1.jsonl": rows, "tier1-queue.jsonl": json.dumps({"case": "c2", "tier": 1}) + "\n"})
+        self.assertEqual((s["taken"], s["untaken"], s["unrowed"]), (3, 2, 0))
+        s = self.probe({"queue.txt": self.q(5), "queue.taken": "0 1 2 3 4\n", "tier1.jsonl": rows})
+        self.assertEqual((s["taken"], s["untaken"], s["unrowed"]), (5, 0, 3))
+        self.assertEqual(s["unrowed_names"], ["c2", "c3", "c4"])
+
+    def test_older_queue_next_only(self):
+        s = self.probe({"queue.txt": self.q(4), "queue.next": "2"})
+        self.assertEqual((s["taken"], s["untaken"]), (2, 2))
+
+    def test_stop_and_no_queue(self):
+        self.assertTrue(self.probe({"queue.txt": self.q(1), "stop": ""})["stop"])
+        s = self.probe({})
+        self.assertEqual((s["lines"], s["alive"]), (0, 0))
+        self.assertEqual(AW.decide(s, START), ("done", ""))
+
+
+def load_bs2():
+    loader = importlib.machinery.SourceFileLoader("bs2_allwait_cli", os.path.join(os.path.dirname(HERE), "bs2"))
+    spec = importlib.util.spec_from_loader("bs2_allwait_cli", loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+class Bs2Wiring(unittest.TestCase):
+    """bs2's side: the restart is launch()'s queue with the run's word; the wait asks the
+    manifest's hosts; an unanswered host is None (busy), never idle."""
+
+    def setUp(self):
+        self.B = load_bs2()
+
+    def test_restart_command(self):
+        got = []
+        with mock.patch.dict(os.environ, {"BS2_WORD": "BackShot2All"}), \
+                mock.patch.object(self.B, "ssh", side_effect=lambda h, c, **k: got.append((h, c)) or mock.Mock(returncode=0)):
+            self.assertTrue(self.B.queue_restart("cinqcent", RUN))
+        h, c = got[0]
+        self.assertEqual(h, "cinqcent")
+        self.assertRegex(c, r"setsid -f bash -c '[^']*BS2_WORD=BackShot2All \S+/bs2-host queue " + RUN +
+                         r" --slots \d'")
+        self.assertIn(f"/logs/{RUN}-resume-cinqcent.log", c)
+
+    def test_unanswered_is_none(self):
+        r = mock.Mock(returncode=255, stdout="")
+        with mock.patch.object(self.B.subprocess, "run", return_value=r) as run, mock.patch.object(self.B.time, "sleep"):
+            self.assertIsNone(self.B.ask_state("chopin", RUN))
+        # By name, then by chopin's ip (hosts.json), in each of two rounds.
+        self.assertEqual(run.call_count, 4)
+        self.assertTrue(any("HostKeyAlias=chopin.local" in a[0][0] for a in run.call_args_list))
+
+    def test_wait_word(self):
+        with mock.patch.object(self.B, "all_wait", return_value=0) as w, mock.patch.dict(os.environ), \
+                mock.patch.object(sys, "argv", ["bs2", "BackShot2All", "wait", RUN, "--lo"]):   # (main() sets BS2_WORD)
+            with self.assertRaises(SystemExit) as e:
+                self.B.main()
+        self.assertEqual(e.exception.code, 0)
+        w.assert_called_once_with(RUN, True)
+
+
+class RunStart(unittest.TestCase):
+    def test_name(self):
+        self.assertEqual(time.strftime("%Y%m%d-%H%M%S", time.localtime(AW.run_start(RUN))), "20261128-101037")
+        self.assertIsNone(AW.run_start("bs2a-20261128-1010"))
+
+
+if __name__ == "__main__":
+    unittest.main()

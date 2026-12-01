@@ -278,7 +278,7 @@ class HostTest2(unittest.TestCase):
         self.assertNotIn("nonroot", re.sub(r"(?m)^== .*$", "", out).split("== binaries")[-1].split("linux:")[0])
 
     def test_amd64_profiles_take_linux(self):
-        for h in ("chopin", "cinqcent", "copland"):
+        for h in ("chopin", "cinqcent", "cage"):
             rc, out, err = self.run_all(h)
             self.assertIn("D/bin/linux/restic-bko", out, h)
             self.assertNotIn("linux-arm64", out, h)
@@ -288,7 +288,7 @@ class HostTest2(unittest.TestCase):
         rc, out, err = self.run_all("bigfoot")
         self.assertIn("SPARSE_DISK_WORK=D/log/sparse/zfs.work ", out)
         self.assertIn("SPARSE_DISK_WORK=D/log/sparse/zfs-nocomp.work ", out)
-        for h in ("chopin", "cinqcent", "copland"):
+        for h in ("chopin", "cinqcent", "cage"):
             self.assertNotIn("SPARSE_DISK_WORK", self.run_all(h)[1], h)
         t = rd(TESTVM, "compare", "sparse-rt.sh")
         self.assertIn('[ -z "${SPARSE_DISK_WORK:-}" ] || DISK_W=$SPARSE_DISK_WORK', t)

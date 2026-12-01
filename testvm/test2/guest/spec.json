@@ -140,6 +140,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh"
@@ -166,6 +167,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh",
@@ -194,6 +196,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh",
@@ -222,6 +225,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh",
@@ -250,6 +254,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh",
@@ -355,6 +360,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.pacman",
     "testvm/compare/boot-state.sh"
@@ -381,6 +387,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.pacman",
     "testvm/compare/boot-state.sh"
@@ -488,6 +495,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh",
@@ -515,6 +523,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.apk",
     "testvm/compare/boot-state.sh",
@@ -1195,6 +1204,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.portage",
     "testvm/compare/boot-state.sh",
     "testvm/test2/guest/new-guest.sh"
@@ -1221,6 +1231,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.portage",
     "testvm/compare/boot-state.sh",
     "testvm/test2/guest/new-guest.sh"
@@ -1689,6 +1700,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#NixOS",
     "testvm/compare/boot-state.sh"
    ],
@@ -2188,6 +2200,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.slackpkg",
     "testvm/compare/boot-state.sh",
     "testvm/test2/guest/new-guest.sh"
@@ -2214,6 +2227,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.slackpkg",
     "testvm/compare/boot-state.sh",
     "testvm/test2/guest/new-guest.sh"
@@ -2617,6 +2631,7 @@
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
     "testvm/update/in-guest.sh#Linux.common",
     "testvm/update/in-guest.sh#Linux.xbps",
     "testvm/compare/boot-state.sh"

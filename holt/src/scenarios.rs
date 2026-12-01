@@ -14786,6 +14786,46 @@ fn qubes_plan(v: &Value) -> crate::load::commands::Built {
     )
 }
 
+/// The pools' use from one bare `dmsetup status` (ext-audit 014): the same
+/// numbers as `dmsetup status NAME` for each gives `qubes_guest`, with
+/// another device (a LUKS one) among them and no name asked on its own.
+#[test]
+fn qubes_thin_usage_from_one_dmsetup() {
+    let (t, mut r) = qubes_tree();
+    let mut all = String::from("luks-bc000000-0000-4000-8000-000000000003: 0 8388608 crypt\n");
+    for n in [
+        "qubes_dom0-root--pool-tpool",
+        "qubes_dom0-vm--pool-tpool",
+        "qubes_dom0-vm--work--private",
+    ] {
+        let one = r.answers.remove(&format!("dmsetup status {n}")).unwrap();
+        all.extend([n, ": ", one.as_str()]);
+    }
+    let r = r.with("dmsetup status", &all);
+    let calls = r.calls.clone();
+    let v = run(&t, true, r);
+    let lvs = arr(
+        &v,
+        &["storage", "lvm", "volume_groups", "0", "logical_volumes"],
+    );
+    let lv = |n: &str| {
+        lvs.iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(n))
+            .unwrap()
+    };
+    assert_eq!(u(lv("root-pool"), &["data_used_bytes"]), 89_000 * 65536);
+    assert_eq!(u(lv("vm-pool"), &["data_used_bytes"]), 190_000 * 65536);
+    assert_eq!(u(lv("vm-pool"), &["metadata_used_bytes"]), 4100 * 4096);
+    assert_eq!(u(lv("vm-work-private"), &["mapped_bytes"]), 524_288 * 512);
+    let dmsetup: Vec<String> = calls
+        .borrow()
+        .iter()
+        .filter(|c| c.starts_with("dmsetup "))
+        .cloned()
+        .collect();
+    assert_eq!(dmsetup, vec!["dmsetup status"]);
+}
+
 /// Qubes OS 4.3 (docs/design/qubes.md, Q2-Q4): dump records qubes.xml, Xen,
 /// the pools' use and the raw volumes; load makes both pools and their
 /// thin LVs without an origin in assemble, leaves the raw volumes

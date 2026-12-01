@@ -421,10 +421,36 @@ pub(crate) fn parse_thin_status(line: &str) -> Option<u64> {
     f.get(at + 1)?.parse().ok()
 }
 
+/// Bare `dmsetup status`, every device's line `NAME: STATUS`, as NAME to
+/// STATUS.  Split at the first `": "`: a device-mapper name may hold a `:`
+/// (an LVM one can't).  A name's first line is kept: a thin or thin-pool
+/// target has one segment.
+fn parse_all_status(out: &str) -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    for (name, status) in out.lines().filter_map(|l| l.split_once(": ")) {
+        m.entry(name.to_string())
+            .or_insert_with(|| status.to_string());
+    }
+    m
+}
+
 /// Adds `data_used_bytes` and `metadata_used_bytes` to each thin pool LV of
 /// storage.lvm and `mapped_bytes` to each thin LV, from `dmsetup status` of
-/// their device-mapper devices (the pool's -tpool layer).
+/// their device-mapper devices (the pool's -tpool layer).  One bare
+/// `dmsetup status` for them all (a Qubes dom0 has a hundred thin LVs),
+/// run at the first one, so a system without thin LVs runs none; when it
+/// fails, `dmsetup status NAME` for each, as before (ext-audit 014).
 pub(crate) fn thin_usage(sys: &Sys, lvm: &mut Value, dm: &[Value]) {
+    let all = std::cell::OnceCell::new();
+    let status = |name: &str| -> Option<String> {
+        match all.get_or_init(|| {
+            sys.run("dmsetup", &["status"])
+                .map(|o| parse_all_status(&o))
+        }) {
+            Some(m) => m.get(name).cloned(),
+            None => sys.run("dmsetup", &["status", name]),
+        }
+    };
     // By the LV's UUID (a pool's -tpool layer is named VG-POOL-tpool).
     let dm_name = |id: &str, layer: Option<&str>| -> Option<String> {
         dm.iter()
@@ -466,10 +492,7 @@ pub(crate) fn thin_usage(sys: &Sys, lvm: &mut Value, dm: &[Value]) {
                 let Some(n) = dm_name(&id, Some("tpool")) else {
                     continue;
                 };
-                if let Some(((mu, _), (du, _))) = sys
-                    .run("dmsetup", &["status", &n])
-                    .as_deref()
-                    .and_then(parse_pool_status)
+                if let Some(((mu, _), (du, _))) = status(&n).as_deref().and_then(parse_pool_status)
                 {
                     l.put("data_used_bytes", Value::UInt(du * chunk));
                     l.put("metadata_used_bytes", Value::UInt(mu * 4096));
@@ -478,11 +501,7 @@ pub(crate) fn thin_usage(sys: &Sys, lvm: &mut Value, dm: &[Value]) {
                 let Some(n) = dm_name(&id, None) else {
                     continue;
                 };
-                if let Some(m) = sys
-                    .run("dmsetup", &["status", &n])
-                    .as_deref()
-                    .and_then(parse_thin_status)
-                {
+                if let Some(m) = status(&n).as_deref().and_then(parse_thin_status) {
                     l.put("mapped_bytes", Value::UInt(m * 512));
                 }
             }
@@ -947,5 +966,84 @@ mod tests {
         );
         assert_eq!(parse_thin_status("0 41943040 thin Fail"), None);
         assert_eq!(parse_pool_status("0 8 linear"), None);
+    }
+
+    /// `dmsetup status` runs only when there is a thin or thin-pool LV,
+    /// once for them all (ext-audit 014).
+    #[test]
+    fn thin_usage_runs_dmsetup_once_or_never() {
+        use crate::sys::FakeRunner;
+        let lv = |name: &str, id: &str, ty: &str| {
+            crate::json::parse(&format!(
+                r#"{{"name":"{name}","id":"{id}","segments":[{{"type":"{ty}","chunk_size":128}}]}}"#
+            ))
+            .unwrap()
+        };
+        let dm = |name: &str, id: &str, layer: Option<&str>| {
+            let layer = layer.map_or("null".to_string(), |l| format!("\"{l}\""));
+            crate::json::parse(&format!(
+                r#"{{"dm":{{"dm_name":"{name}","lv_uuid":"{id}","lv_layer":{layer}}}}}"#
+            ))
+            .unwrap()
+        };
+        let lvm = |lvs: Vec<Value>| {
+            Obj::new()
+                .set(
+                    "volume_groups",
+                    vec![Obj::new().set("logical_volumes", lvs).build()],
+                )
+                .build()
+        };
+        let bulk = "vg-pool-tpool: 0 2048 thin-pool 1 10/100 20/200 - rw - 1024\n\
+                    vg-pool: 0 2048 linear\n\
+                    vg-thin1: 0 1024 thin 300 1023\n\
+                    luks-1234: 0 4096 crypt\n";
+        // A plain LV (and a pool's dm layer with no pool LV): no dmsetup.
+        let r = FakeRunner::default().with("dmsetup status", bulk);
+        let calls = r.calls.clone();
+        let sys = Sys::new("/nonexistent", Box::new(r), true);
+        let mut v = lvm(vec![lv("root", "R", "linear")]);
+        thin_usage(
+            &sys,
+            &mut v,
+            &[
+                dm("vg-root", "R", None),
+                dm("vg-pool-tpool", "P", Some("tpool")),
+            ],
+        );
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        assert!(
+            v.at(&["volume_groups", "0", "logical_volumes", "0", "mapped_bytes"])
+                .is_none()
+        );
+        // A pool and a thin LV: one bare dmsetup status, nothing per name.
+        let r = FakeRunner::default().with("dmsetup status", bulk);
+        let calls = r.calls.clone();
+        let sys = Sys::new("/nonexistent", Box::new(r), true);
+        let mut v = lvm(vec![lv("pool", "P", "thin-pool"), lv("thin1", "T", "thin")]);
+        let dms = [
+            dm("vg-pool-tpool", "P", Some("tpool")),
+            dm("vg-thin1", "T", None),
+        ];
+        thin_usage(&sys, &mut v, &dms);
+        assert_eq!(*calls.borrow(), vec!["dmsetup status"]);
+        let at = |i: &str, k: &str| {
+            v.at(&["volume_groups", "0", "logical_volumes", i, k])
+                .and_then(Value::as_u64)
+        };
+        assert_eq!(at("0", "data_used_bytes"), Some(20 * 128 * 512));
+        assert_eq!(at("0", "metadata_used_bytes"), Some(10 * 4096));
+        assert_eq!(at("1", "mapped_bytes"), Some(300 * 512));
+    }
+
+    /// Bare `dmsetup status`: split at `": "`, the first line of a name kept.
+    #[test]
+    fn all_status_lines() {
+        let m = parse_all_status(
+            "a:b: 0 8 linear\nvg-thin: 0 8 thin 4 7\nvg-thin: 8 8 thin 9 7\nNo devices found\n",
+        );
+        assert_eq!(m.get("a:b").map(String::as_str), Some("0 8 linear"));
+        assert_eq!(m.get("vg-thin").map(String::as_str), Some("0 8 thin 4 7"));
+        assert_eq!(m.len(), 2);
     }
 }

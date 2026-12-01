@@ -586,6 +586,164 @@ fn run_tool(argv: &[String]) -> Result<(), String> {
     }
 }
 
+/// What `remake_swapfile` makes a swap file again with: its size, its
+/// header's page size, UUID and label, and the access and modification
+/// times the restore gave it (seconds and nanoseconds, as stat has them).
+/// Kept in `STATE/swapfile-DEV-INO.json` (on the rescue host, `RUN_DIR`) before
+/// the file is emptied, so that a boot stage run again (`--only boot`) after a
+/// step failed (fallocate out of space on the new btrfs) finds the file
+/// emptied, or fallocated with no header, and still makes it as the
+/// restore wrote it (ext-audit 008).  Nothing is kept in the restored system.
+struct SwapKept {
+    size: u64,
+    page: u64,
+    uuid: Option<String>,
+    label: Option<String>,
+    atime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+impl SwapKept {
+    /// Where the swap file M's state is kept under STATE, named by its
+    /// device and inode.
+    fn path(state: &Path, m: &std::fs::Metadata) -> PathBuf {
+        use std::os::unix::fs::MetadataExt;
+        state.join(format!("swapfile-{}-{}.json", m.dev(), m.ino()))
+    }
+
+    /// What the swap file FILE, at REAL (M its metadata), is made again
+    /// with: its swap header's, with its size and times; or, when it has
+    /// none, what an earlier run kept at AT for it (`read`), true then.
+    /// Err when it has neither.
+    fn of(
+        file: &str,
+        real: &Path,
+        m: &std::fs::Metadata,
+        at: &Path,
+    ) -> Result<(Self, bool), String> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let mut head = Vec::new();
+        std::fs::File::open(real)
+            .and_then(|f| f.take(1 << 16).read_to_end(&mut head))
+            .map_err(|e| format!("{file}: {e}"))?;
+        if let Some(sw) = crate::probe::misc::swap(&crate::bytes::MemSource(head)) {
+            let page = sw.details.build().get("page_size").and_then(Value::as_u64);
+            return Ok((
+                Self {
+                    size: m.len(),
+                    page: page.unwrap_or(4096),
+                    uuid: sw.uuid,
+                    label: sw.label,
+                    atime: (m.atime(), m.atime_nsec()),
+                    mtime: (m.mtime(), m.mtime_nsec()),
+                },
+                false,
+            ));
+        }
+        match Self::read(at, file, m) {
+            Some(k) => Ok((k, true)),
+            None => Err(format!(
+                "{file}: the restore wrote {} bytes without a swap header, so it isn't made again, and btrfs won't swap on it",
+                m.len()
+            )),
+        }
+    }
+
+    /// The state kept at AT, in STATE (made private), before the file FILE
+    /// (M its metadata) is emptied.
+    fn keep(
+        &self,
+        file: &str,
+        m: &std::fs::Metadata,
+        state: &Path,
+        at: &Path,
+    ) -> Result<(), String> {
+        let why = |e: &dyn std::fmt::Display| {
+            format!(
+                "{file}: what it is made again with can't be kept in {}, so it isn't made again: {e}",
+                at.display()
+            )
+        };
+        let at_str = at.to_str().ok_or_else(|| why(&"not UTF-8"))?;
+        super::exec::mkdir_private(state)
+            .and_then(|()| super::exec::write_regular(at_str, &self.json(file, m), true))
+            .map_err(|e| why(&e))
+    }
+
+    /// The state as JSON, with FILE and M's device and inode.
+    fn json(&self, file: &str, m: &std::fs::Metadata) -> String {
+        use std::os::unix::fs::MetadataExt;
+        crate::json::Obj::new()
+            .set("file", file)
+            .set("dev", m.dev())
+            .set("ino", m.ino())
+            .set("size", self.size)
+            .set("page_size", self.page)
+            .set_some("uuid", self.uuid.as_deref())
+            .set_some("label", self.label.as_deref())
+            .set("atime", self.atime.0)
+            .set("atime_nsec", self.atime.1)
+            .set("mtime", self.mtime.0)
+            .set("mtime_nsec", self.mtime.1)
+            .build()
+            .compact()
+    }
+
+    /// The state kept at PATH for FILE, when it is the file M's (its device
+    /// and inode) and M is as a failed run left it: emptied (0 bytes) or
+    /// fallocated (the kept size).  None otherwise, or when there's none.
+    fn read(path: &Path, file: &str, m: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let v = crate::bytes::read_to_string_bounded(path, 4096)
+            .ok()
+            .and_then(|t| crate::json::parse(&t).ok())?;
+        if v.get_str("file") != Some(file)
+            || v.get_u64("dev") != Some(m.dev())
+            || v.get_u64("ino") != Some(m.ino())
+        {
+            return None;
+        }
+        let size = v.get_u64("size")?;
+        if m.len() != 0 && m.len() != size {
+            return None;
+        }
+        let int = |k: &str| v.get(k).and_then(Value::as_i64);
+        Some(Self {
+            size,
+            page: v.get_u64("page_size")?,
+            uuid: v.get_str("uuid").map(str::to_string),
+            label: v.get_str("label").map(str::to_string),
+            atime: (int("atime")?, int("atime_nsec")?),
+            mtime: (int("mtime")?, int("mtime_nsec")?),
+        })
+    }
+
+    /// The kept access and modification times, None when one is out of
+    /// range.
+    fn times(&self) -> Option<std::fs::FileTimes> {
+        Some(
+            std::fs::FileTimes::new()
+                .set_accessed(unix_time(self.atime)?)
+                .set_modified(unix_time(self.mtime)?),
+        )
+    }
+}
+
+/// The time stat gives as seconds and nanoseconds since the epoch (the
+/// seconds negative before it).
+fn unix_time((s, ns): (i64, i64)) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    let ns = u64::try_from(ns).ok().filter(|n| *n < 1_000_000_000)?;
+    let whole = Duration::from_secs(s.unsigned_abs());
+    let at = if s >= 0 {
+        UNIX_EPOCH.checked_add(whole)?
+    } else {
+        UNIX_EPOCH.checked_sub(whole)?
+    };
+    at.checked_add(Duration::from_nanos(ns))
+}
+
 /// The swap file FILE of the restored system under TARGET, on a filesystem
 /// --reformat made btrfs (`reformat::remakes_swapfiles`), made again in
 /// place: btrfs swaps only on a file without copy-on-write (the kernel
@@ -596,11 +754,21 @@ fn run_tool(argv: &[String]) -> Result<(), String> {
 /// refuses both at once), fallocated to the size the restore gave it (the
 /// source's), and mkswap'd with the UUID, label and page size of the swap
 /// header the restore wrote; then its access and modification times are
-/// set back to the restore's.  Ok with the log's lines; a file the restore didn't
-/// write is logged, not an error.  Err: it isn't a regular file, or has no
-/// swap header (nothing is changed then), or a step failed.
-fn remake_swapfile(target: &str, file: &str, tool: Tool<'_>) -> Result<String, String> {
-    use std::io::Read;
+/// set back to the restore's.  Before it is emptied, what that needs is
+/// kept under STATE (`SwapKept`; `RUN_DIR/rewrite` on the rescue host,
+/// never the restored system), and removed when the file is made: a file
+/// a failed run left emptied or without its header is made again from it
+/// when it is the same file (device and inode) and 0 bytes or the kept
+/// size.  Ok with the log's lines; a file the restore didn't write is
+/// logged, not an error.  Err: it isn't a regular file, or has no swap
+/// header and nothing kept for it, or its state can't be kept (nothing is
+/// changed then), or a step failed.
+fn remake_swapfile(
+    target: &str,
+    file: &str,
+    state: &Path,
+    tool: Tool<'_>,
+) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let full = PathBuf::from(format!("{target}{file}"));
     let Some(real) = resolve_in_target(target, &full)? else {
@@ -608,32 +776,34 @@ fn remake_swapfile(target: &str, file: &str, tool: Tool<'_>) -> Result<String, S
             "bko-holt rewrite: the swap file {file} isn't in the restored system: not made again\n"
         ));
     };
-    let Some(p) = real.to_str().filter(|p| p.starts_with('/')).map(str::to_string) else {
-        return Err(format!("{file}: its path {} can't be given to chattr", real.display()));
+    let Some(p) = real
+        .to_str()
+        .filter(|p| p.starts_with('/'))
+        .map(str::to_string)
+    else {
+        return Err(format!(
+            "{file}: its path {} can't be given to chattr",
+            real.display()
+        ));
     };
     let err = |e: std::io::Error| format!("{file}: {e}");
     let before = std::fs::symlink_metadata(&real).map_err(err)?;
     if !before.is_file() {
-        return Err(format!("{file}: not a regular file, so not made again as a swap file for btrfs"));
+        return Err(format!(
+            "{file}: not a regular file, so not made again as a swap file for btrfs"
+        ));
     }
-    let size = before.len();
-    let mut head = Vec::new();
-    std::fs::File::open(&real)
-        .and_then(|f| f.take(1 << 16).read_to_end(&mut head))
+    let kept_at = SwapKept::path(state, &before);
+    let (kept, resumed) = SwapKept::of(file, &real, &before, &kept_at)?;
+    let size = kept.size;
+    let times = kept
+        .times()
+        .ok_or_else(|| format!("{file}: its times can't be set back, so it isn't made again"))?;
+    kept.keep(file, &before, state, &kept_at)?;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&real)
         .map_err(err)?;
-    let Some(sw) = crate::probe::misc::swap(&crate::bytes::MemSource(head)) else {
-        return Err(format!("{file}: the restore wrote {size} bytes without a swap header, so it isn't made again, and btrfs won't swap on it"));
-    };
-    let page = sw
-        .details
-        .build()
-        .get("page_size")
-        .and_then(Value::as_u64)
-        .unwrap_or(4096);
-    let times = std::fs::FileTimes::new()
-        .set_accessed(before.accessed().map_err(err)?)
-        .set_modified(before.modified().map_err(err)?);
-    let f = std::fs::OpenOptions::new().write(true).open(&real).map_err(err)?;
     let opened = f.metadata().map_err(err)?;
     if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
         return Err(format!("{file}: changed while it was being made again"));
@@ -641,20 +811,33 @@ fn remake_swapfile(target: &str, file: &str, tool: Tool<'_>) -> Result<String, S
     f.set_len(0).map_err(err)?;
     drop(f);
     let mut mk = vec!["mkswap".to_string()];
-    if let Some(u) = &sw.uuid {
+    if let Some(u) = &kept.uuid {
         mk.extend(["-U".into(), u.clone()]);
     }
-    if let Some(l) = &sw.label {
+    if let Some(l) = &kept.label {
         mk.extend(["-L".into(), l.clone()]);
     }
-    mk.extend(["--pagesize".into(), page.to_string(), p.clone()]);
+    mk.extend(["--pagesize".into(), kept.page.to_string(), p.clone()]);
     let steps = [
         vec!["chattr".to_string(), "-c".into(), "+C".into(), p.clone()],
-        vec!["fallocate".to_string(), "-l".into(), size.to_string(), p.clone()],
+        vec![
+            "fallocate".to_string(),
+            "-l".into(),
+            size.to_string(),
+            p.clone(),
+        ],
         mk,
     ];
+    let resumed = if resumed {
+        format!(
+            "bko-holt rewrite: the swap file {file} has no swap header, as an earlier run left it: made again as {} kept it\n",
+            kept_at.display()
+        )
+    } else {
+        String::new()
+    };
     let mut log = format!(
-        "bko-holt rewrite: the swap file {file} made again for btrfs (no copy-on-write), {size} bytes:\n"
+        "{resumed}bko-holt rewrite: the swap file {file} made again for btrfs (no copy-on-write), {size} bytes:\n"
     );
     for a in &steps {
         tool(a)?;
@@ -665,6 +848,7 @@ fn remake_swapfile(target: &str, file: &str, tool: Tool<'_>) -> Result<String, S
         .open(&real)
         .and_then(|f| f.set_times(times))
         .map_err(err)?;
+    let _ = std::fs::remove_file(&kept_at);
     Ok(log)
 }
 
@@ -922,8 +1106,9 @@ impl Run<'_> {
             self.edit(&u, |t| Ok(mount_unit(t, c)));
         }
         if reformat::remakes_swapfiles(c) {
+            let state = PathBuf::from(format!("{}/rewrite", super::RUN_DIR));
             for f in reformat::swap_files(layout, c) {
-                match remake_swapfile(self.t, &f, &mut run_tool) {
+                match remake_swapfile(self.t, &f, &state, &mut run_tool) {
                     Ok(l) => self.log += &l,
                     Err(e) => self.errors.push(e),
                 }
@@ -2413,6 +2598,7 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
     fn swap_file_made_again_for_btrfs() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let t = crate::testutil::TempDir::new("rewrite-swap");
+        let state = crate::testutil::TempDir::new("rewrite-swap-state");
         let root = t.path().to_str().unwrap().to_string();
         let uuid = *b"\x5e\x5e\x5e\x5e\x00\x00\x40\x00\x80\x00\x00\x00\x00\x00\x00\x07";
         let f = t.path().join("swap.img");
@@ -2437,7 +2623,7 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             }
             Ok(())
         };
-        let log = remake_swapfile(&root, "/swap.img", &mut tool).unwrap();
+        let log = remake_swapfile(&root, "/swap.img", state.path(), &mut tool).unwrap();
         let want: Vec<Vec<String>> = [
             vec!["chattr", "-c", "+C", &p],
             vec!["fallocate", "-l", "40960", &p],
@@ -2453,9 +2639,11 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         assert_eq!((m.ino(), m.mode() & 0o7777, m.len()), (ino, 0o600, 40960));
         assert_eq!((m.modified().unwrap(), m.accessed().unwrap()), (then, then));
         assert!(log.starts_with("bko-holt rewrite: the swap file /swap.img made again for btrfs (no copy-on-write), 40960 bytes:\n    chattr -c +C "), "{log}");
+        // What it was made with was kept, and is gone once it is made.
+        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
         // A failing step is an error.
         std::fs::write(&f, swap_image(10, &uuid, "")).unwrap();
-        let e = remake_swapfile(&root, "/swap.img", &mut |a: &[String]| {
+        let e = remake_swapfile(&root, "/swap.img", state.path(), &mut |a: &[String]| {
             if a[0] == "chattr" { Err("chattr: Operation not supported".into()) } else { Ok(()) }
         })
         .unwrap_err();
@@ -2468,11 +2656,12 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
     #[test]
     fn swap_file_not_made_again() {
         let t = crate::testutil::TempDir::new("rewrite-swap-not");
+        let state = crate::testutil::TempDir::new("rewrite-swap-not-state");
         let root = t.path().to_str().unwrap().to_string();
         let f = t.path().join("swapfile");
         let mut ran = Vec::new();
         std::fs::write(&f, swap_image(4, &[0x11; 16], "")).unwrap();
-        remake_swapfile(&root, "/swapfile", &mut |a: &[String]| {
+        remake_swapfile(&root, "/swapfile", state.path(), &mut |a: &[String]| {
             ran.push(a.to_vec());
             Ok(())
         })
@@ -2481,13 +2670,254 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         assert_eq!(&ran[2][3..5], ["--pagesize", "4096"]);
         std::fs::write(&f, vec![0u8; 8192]).unwrap();
         let mut none = |_: &[String]| -> Result<(), String> { panic!("nothing runs") };
-        let e = remake_swapfile(&root, "/swapfile", &mut none).unwrap_err();
+        let e = remake_swapfile(&root, "/swapfile", state.path(), &mut none).unwrap_err();
         assert!(e.contains("without a swap header"), "{e}");
         assert_eq!(std::fs::metadata(&f).unwrap().len(), 8192);
-        let log = remake_swapfile(&root, "/gone.img", &mut none).unwrap();
-        assert_eq!(log, "bko-holt rewrite: the swap file /gone.img isn't in the restored system: not made again\n");
+        let log = remake_swapfile(&root, "/gone.img", state.path(), &mut none).unwrap();
+        assert_eq!(
+            log,
+            "bko-holt rewrite: the swap file /gone.img isn't in the restored system: not made again\n"
+        );
         std::fs::create_dir(t.path().join("d")).unwrap();
-        let e = remake_swapfile(&root, "/d", &mut none).unwrap_err();
+        let e = remake_swapfile(&root, "/d", state.path(), &mut none).unwrap_err();
         assert!(e.contains("not a regular file"), "{e}");
+    }
+
+    /// A swap file of 10 pages under a new target, its header with UUID and
+    /// label `swaplbl`, mode 0600, accessed and modified at 1,700,000,000:
+    /// the target, the file and its time.
+    fn swap_target(name: &str) -> (crate::testutil::TempDir, PathBuf, std::time::SystemTime) {
+        use std::os::unix::fs::PermissionsExt;
+        let tgt = crate::testutil::TempDir::new(name);
+        let swap = tgt.path().join("swap.img");
+        let uuid = *b"\x5e\x5e\x5e\x5e\x00\x00\x40\x00\x80\x00\x00\x00\x00\x00\x00\x07";
+        std::fs::write(&swap, swap_image(10, &uuid, "swaplbl")).unwrap();
+        std::fs::set_permissions(&swap, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let then =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&swap)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(then)
+                    .set_modified(then),
+            )
+            .unwrap();
+        (tgt, swap, then)
+    }
+
+    /// ext-audit 008: fallocate failing (out of space on the new btrfs)
+    /// leaves the swap file emptied, without its header; the boot stage run
+    /// again (`--only boot`) makes it from what was kept in the state
+    /// directory: chattr, fallocate to the restored size, mkswap with the
+    /// header's UUID, label and page size, the same inode and mode, the
+    /// restore's times.  The same after mkswap failed on the fallocated
+    /// file, all zeros.
+    #[test]
+    fn swap_file_made_again_after_a_failed_run() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (tgt, swap, then) = swap_target("rewrite-swap-retry");
+        let state = crate::testutil::TempDir::new("rewrite-swap-retry-state");
+        let root = tgt.path().to_str().unwrap().to_string();
+        let path = swap.to_str().unwrap().to_string();
+        let ino = std::fs::metadata(&swap).unwrap().ino();
+        let want: Vec<Vec<String>> = [
+            vec!["chattr", "-c", "+C", &path],
+            vec!["fallocate", "-l", "40960", &path],
+            vec![
+                "mkswap",
+                "-U",
+                "5e5e5e5e-0000-4000-8000-000000000007",
+                "-L",
+                "swaplbl",
+                "--pagesize",
+                "4096",
+                &path,
+            ],
+        ]
+        .iter()
+        .map(|a| a.iter().map(|x| (*x).to_string()).collect())
+        .collect();
+        for failing in ["fallocate", "mkswap"] {
+            let err = remake_swapfile(&root, "/swap.img", state.path(), &mut |a: &[String]| {
+                if a[0] == "fallocate" && failing == "mkswap" {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&swap)
+                        .unwrap()
+                        .set_len(40960)
+                        .unwrap();
+                }
+                if a[0] == failing {
+                    Err(format!("{failing}: No space left on device"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err, format!("{failing}: No space left on device"));
+            let meta = std::fs::metadata(&swap).unwrap();
+            assert_eq!(meta.len(), if failing == "fallocate" { 0 } else { 40960 });
+            assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 1);
+            let mut ran: Vec<Vec<String>> = Vec::new();
+            let log = remake_swapfile(&root, "/swap.img", state.path(), &mut |a: &[String]| {
+                ran.push(a.to_vec());
+                if a[0] == "fallocate" {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&swap)
+                        .unwrap()
+                        .set_len(40960)
+                        .unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ran, want, "after {failing} failed");
+            assert!(log.starts_with("bko-holt rewrite: the swap file /swap.img has no swap header, as an earlier run left it: made again as "), "{log}");
+            assert!(log.contains("\nbko-holt rewrite: the swap file /swap.img made again for btrfs (no copy-on-write), 40960 bytes:\n"), "{log}");
+            let meta = std::fs::metadata(&swap).unwrap();
+            assert_eq!(
+                (meta.ino(), meta.mode() & 0o7777, meta.len()),
+                (ino, 0o600, 40960)
+            );
+            assert_eq!(
+                (meta.modified().unwrap(), meta.accessed().unwrap()),
+                (then, then)
+            );
+            assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
+            // The test's mkswap wrote no header: put the restore's back.
+            let uuid = *b"\x5e\x5e\x5e\x5e\x00\x00\x40\x00\x80\x00\x00\x00\x00\x00\x00\x07";
+            std::fs::write(&swap, swap_image(10, &uuid, "swaplbl")).unwrap();
+            std::fs::set_permissions(&swap, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&swap)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_accessed(then)
+                        .set_modified(then),
+                )
+                .unwrap();
+        }
+    }
+
+    /// What was kept for one swap file isn't used for another: a file a new
+    /// restore made (another inode) without a header, the same inode at
+    /// another size than 0 or the kept one, or another name; each is an
+    /// error, nothing run, the file as it was.
+    #[test]
+    fn a_stale_kept_swap_state_is_not_used() {
+        use std::os::unix::fs::MetadataExt;
+        let (tgt, swap, _) = swap_target("rewrite-swap-stale");
+        let state = crate::testutil::TempDir::new("rewrite-swap-stale-state");
+        let root = tgt.path().to_str().unwrap().to_string();
+        remake_swapfile(&root, "/swap.img", state.path(), &mut |a: &[String]| {
+            if a[0] == "chattr" {
+                Err("chattr: Operation not supported".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        let old_ino = std::fs::metadata(&swap).unwrap().ino();
+        let mut none = |_: &[String]| -> Result<(), String> { panic!("nothing runs") };
+        // The same inode, at a size no failed run leaves.
+        std::fs::File::options()
+            .write(true)
+            .open(&swap)
+            .unwrap()
+            .set_len(8192)
+            .unwrap();
+        let err = remake_swapfile(&root, "/swap.img", state.path(), &mut none).unwrap_err();
+        assert!(err.contains("8192 bytes without a swap header"), "{err}");
+        // The same inode by another name.
+        std::fs::File::options()
+            .write(true)
+            .open(&swap)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        std::fs::hard_link(&swap, tgt.path().join("other.img")).unwrap();
+        let err = remake_swapfile(&root, "/other.img", state.path(), &mut none).unwrap_err();
+        assert!(err.contains("without a swap header"), "{err}");
+        std::fs::remove_file(tgt.path().join("other.img")).unwrap();
+        // A new restore's file: another inode (the old one kept alive
+        // meanwhile, so the number isn't reused), no header.
+        let new = tgt.path().join("swap.new");
+        std::fs::write(&new, vec![0u8; 8192]).unwrap();
+        std::fs::rename(&swap, tgt.path().join("swap.old")).unwrap();
+        std::fs::rename(&new, &swap).unwrap();
+        assert_ne!(std::fs::metadata(&swap).unwrap().ino(), old_ino);
+        std::fs::File::options()
+            .write(true)
+            .open(&swap)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let err = remake_swapfile(&root, "/swap.img", state.path(), &mut none).unwrap_err();
+        assert!(err.contains("0 bytes without a swap header"), "{err}");
+        assert_eq!(std::fs::metadata(&swap).unwrap().len(), 0);
+        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 1);
+    }
+
+    /// The state is kept on the rescue host, not in the restored system: a
+    /// run that fails and one that makes the file leave the swap file's
+    /// directory with the same entries and modification time.  Times
+    /// before the epoch come back as stat gave them.
+    #[test]
+    fn swap_state_is_not_in_the_target() {
+        let (tgt, _f, _) = swap_target("rewrite-swap-target");
+        let state = crate::testutil::TempDir::new("rewrite-swap-target-state");
+        let root = tgt.path().to_str().unwrap().to_string();
+        let names = || {
+            let mut v: Vec<_> = std::fs::read_dir(tgt.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            v.sort();
+            v
+        };
+        let (entries, mtime) = (
+            names(),
+            std::fs::metadata(tgt.path()).unwrap().modified().unwrap(),
+        );
+        remake_swapfile(&root, "/swap.img", state.path(), &mut |a: &[String]| {
+            if a[0] == "fallocate" {
+                Err("fallocate: No space left on device".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            (
+                names(),
+                std::fs::metadata(tgt.path()).unwrap().modified().unwrap()
+            ),
+            (entries.clone(), mtime)
+        );
+        remake_swapfile(&root, "/swap.img", state.path(), &mut |_: &[String]| Ok(())).unwrap();
+        assert_eq!(
+            (
+                names(),
+                std::fs::metadata(tgt.path()).unwrap().modified().unwrap()
+            ),
+            (entries, mtime)
+        );
+        let epoch = std::time::UNIX_EPOCH;
+        assert_eq!(
+            unix_time((-1, 500_000_000)),
+            Some(epoch - std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            unix_time((1, 5)),
+            Some(epoch + std::time::Duration::new(1, 5))
+        );
+        assert_eq!(unix_time((0, 1_000_000_000)), None);
+        assert_eq!(unix_time((0, -1)), None);
     }
 }

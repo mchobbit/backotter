@@ -1188,7 +1188,7 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
     }
     if remakes_swapfiles(c) {
         for f in swap_files(v, c) {
-            n.push(format!("reformat {}: the swap file {f} is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size; its owner, mode, xattrs and times stay", c.src));
+            n.push(format!("reformat {}: the swap file {f} is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size, kept first in {}/rewrite so that a boot run again after a failed step makes it too; its owner, mode, xattrs and times stay", c.src, super::RUN_DIR));
         }
     }
     if c.mount == "/" {

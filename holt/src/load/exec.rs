@@ -1568,7 +1568,7 @@ fn unsafe_path(p: &std::path::Path) -> bool {
 /// DIR and the directories up to it made 0700 where missing; DIR itself made
 /// 0700 when it is under `RUN_DIR`.  A relative DIR, or one with a `..`, is
 /// refused (`unsafe_path`).
-fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if unsafe_path(dir) {
         return Err(std::io::Error::new(
@@ -1592,7 +1592,7 @@ fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
 /// made 0600 when PRIVATE).  Refused with nothing written: PATH a symbolic
 /// link, anything else but a regular file (a FIFO, whose open would wait
 /// for a reader; a device node), or another file by the time it is opened.
-fn write_regular(path: &str, text: &str, private: bool) -> std::io::Result<()> {
+pub(super) fn write_regular(path: &str, text: &str, private: bool) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let refused = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
     let mut new = std::fs::OpenOptions::new();

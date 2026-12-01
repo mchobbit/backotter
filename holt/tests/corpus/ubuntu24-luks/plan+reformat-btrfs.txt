@@ -7,7 +7,7 @@
 # Notes:
 #   - reformat dm-1: ext4 bc000000-0000-4000-8000-000000000008 -> btrfs (same UUID); its features: mkfs.btrfs's defaults, for a 6.8 kernel
 #   - fstab's /: btrfs with defaults (pass 0)
-#   - reformat dm-1: the swap file /swap.img is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size; its owner, mode, xattrs and times stay
+#   - reformat dm-1: the swap file /swap.img is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size, kept first in /run/bko-holt/rewrite so that a boot run again after a failed step makes it too; its owner, mode, xattrs and times stay
 #   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module
 
 # ---- partition ----

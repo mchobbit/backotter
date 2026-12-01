@@ -2171,21 +2171,36 @@ impl Builder<'_> {
                 .flatten()
                 .filter_map(|p| s(p, "device"))
                 .collect();
-            let outputs: Vec<(String, String)> = self
-                .layout
-                .arr(&["storage", "dm_devices"])
-                .iter()
-                .filter(|d| d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(vgname.as_str()))
-                .filter_map(|d| {
-                    Some((
-                        s(d, "name")?,
-                        format!(
-                            "/dev/mapper/{}",
-                            d.at(&["dm", "dm_name"]).and_then(Value::as_str)?
-                        ),
-                    ))
-                })
-                .collect();
+            // An LV's node is `/dev/mapper/{dm_name}`: one word under
+            // /dev/mapper that LVM's own VG-LV split gives back as this VG,
+            // so the layout can't name a host node such as `../sda` or
+            // another VG's LV for format and mount (ext-audit 002).
+            let mut outputs: Vec<(String, String)> = Vec::new();
+            let mut bad = false;
+            for d in self.layout.arr(&["storage", "dm_devices"]) {
+                if d.at(&["dm", "vg"]).and_then(Value::as_str) != Some(vgname.as_str()) {
+                    continue;
+                }
+                let (Some(name), Some(dm_name)) = (
+                    s(d, "name"),
+                    d.at(&["dm", "dm_name"]).and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let ours =
+                    crate::blockdev::split_lvm_dm_name(dm_name).is_some_and(|(v, _)| v == vgname);
+                if !crate::sys::safe_dev_name(dm_name) || !ours {
+                    self.problems.push(format!(
+                        "logical volume {name}: {dm_name:?} can't be its name under /dev/mapper (not a name LVM gives an LV of volume group {vgname:?}: empty, . or .., a / or control character, a leading -, or over 127 bytes)"
+                    ));
+                    bad = true;
+                    continue;
+                }
+                outputs.push((name, format!("/dev/mapper/{dm_name}")));
+            }
+            if bad {
+                continue;
+            }
             items.push((Item::Vg(vg.clone()), inputs, outputs));
         }
         let pools = self
@@ -11454,6 +11469,55 @@ mod tests {
             )
             .replace(r#""dm_name": "cryptdata""#, r#""dm_name": "-x""#);
         assert!(refused(&built_from(&j, &[]), "LUKS device dm-0"));
+    }
+
+    /// An LV's node under /dev/mapper is its dm name only when that is one
+    /// word LVM's split gives back as its own VG: never `../sda` or another
+    /// VG's LV for mkfs and mount (ext-audit 002).
+    #[test]
+    fn lv_nodes_are_their_vgs_mapper_names() {
+        let all = |b: &Built| {
+            [Stage::Assemble, Stage::Format, Stage::Mount, Stage::Boot]
+                .iter()
+                .map(|st| text(b.stage(*st)))
+                .collect::<String>()
+        };
+        let lvm = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/rocky10-lvm/src.json"
+        ))
+        .unwrap();
+        let good = r#""dm_name": "rl_host--1-root""#;
+        assert_eq!(lvm.matches(good).count(), 1);
+        let b = built_from(&lvm, &[]);
+        assert!(
+            !b.problems.iter().any(|p| p.contains("logical volume")),
+            "{:?}",
+            b.problems
+        );
+        assert!(
+            all(&b).contains("/dev/mapper/rl_host--1-root"),
+            "the corpus changed"
+        );
+        for bad in [
+            "../sda",
+            "rl_host--1-../../sda",
+            "-x",
+            "rl-root",
+            "rl_host-1-root",
+            ".",
+        ] {
+            let j = lvm.replace(good, &format!(r#""dm_name": "{bad}""#));
+            let b = built_from(&j, &[]);
+            assert!(
+                b.problems
+                    .iter()
+                    .any(|p| p.contains("logical volume dm-0") && p.contains("can't be its name")),
+                "{bad}: {:?}",
+                b.problems
+            );
+            assert!(!all(&b).contains(&format!("/dev/mapper/{bad}")), "{bad}");
+        }
     }
 
     #[test]

@@ -304,9 +304,10 @@ RUN_DIR.
    from the restored system (transactional, Ubuntu Core, ostree, KDE
    Linux, ABRoot, Guix): a name from the layout must never make a host
    path outside `RUN_DIR` or the target (an LVM name must be one LVM
-   makes; a btrfs UUID is one word under `RUN_DIR/btrfs`; an md or LUKS
-   name is one word under `/dev/md` or `/dev/mapper`, never an option; a
-   file a step writes is absolute, without `..`, and regular),
+   makes, and an LV's node one `/dev/mapper` name LVM gives its own VG; a
+   btrfs UUID is one word under `RUN_DIR/btrfs`; an md or LUKS name is one
+   word under `/dev/md` or `/dev/mapper`, never an option; a file a step
+   writes is absolute, without `..`, and regular),
    and a write from outside the chroot refuses a symbolic link at the file
    or its directory (a link higher up is followed).  The log's copy into
    the restored `/var/log/bko-holt` (`log-copy`) follows each link on the

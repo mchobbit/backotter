@@ -29,13 +29,17 @@ use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// TEXT into the log, a password= item's value as <password>
-/// (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf), whatever the
-/// mode: the log goes to the restored /var/log/bko-holt and into
-/// report-bug's bundle (`RustAudit1` HD1-01).
+/// TEXT into the log, whatever the mode: a password= item's value as
+/// <password> (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf,
+/// `RustAudit1` HD1-01), and the password of every repository URL in it as
+/// `REDACTED` (`plan::text_repo_redacted`: text mode takes `--repo
+/// rest:https://user:pass@host/`, and the URL is in the run's arguments, the
+/// archiver's command and maybe its stderr, ext-audit 006).  The log goes
+/// to the restored /var/log/bko-holt and into report-bug's bundle.
 fn log_line(log: &mut Option<std::fs::File>, text: &str) {
     if let Some(f) = log {
-        let text = crate::redact::scrub_passwords(text);
+        let text = plan::text_repo_redacted(text);
+        let text = crate::redact::scrub_passwords(&text);
         let _ = f.write_all(text.as_bytes());
         if !text.ends_with('\n') {
             let _ = f.write_all(b"\n");
@@ -2159,6 +2163,57 @@ mod tests {
             "{logged}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// The password in a repository's URL never reaches the log: not in the
+    /// run's header line, the archiver's command, or its stderr however
+    /// often the URL is there, a password= item's still scrubbed
+    /// (ext-audit 006).
+    #[test]
+    fn a_repository_password_is_not_logged() {
+        let t = Tree::new("load-exec-log-repo-password");
+        let log_path = t.p("/load.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let url = "rest:https://me:pw@nas/r";
+        let args: Vec<String> = ["bko-holt", "load", "l.json", "--repo", url, "--commit"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
+        let restore = Cmd::new(&[
+            "restic-bko",
+            "--repository",
+            url,
+            "restore",
+            "latest",
+            "--target",
+            "/mnt/bko-target",
+        ])
+        .archiver();
+        log_line(&mut log, &restore.shell());
+        log_line(
+            &mut log,
+            &format!("Fatal: {url}: unreachable\nretrying {url} and sftp://u:pw@h:/r\n"),
+        );
+        log_line(
+            &mut log,
+            &format!("Fatal: https://mirror.example/x tried before {url}"),
+        );
+        log_line(&mut log, "password=pw\n");
+        drop(log);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!logged.contains("pw"), "{logged}");
+        assert_eq!(
+            logged.matches("rest:https://me:REDACTED@nas/r").count(),
+            5,
+            "{logged}"
+        );
+        assert!(logged.contains("sftp://u:REDACTED@h:/r\n"), "{logged}");
+        assert!(
+            logged.contains("https://mirror.example/x tried"),
+            "{logged}"
+        );
+        assert!(logged.ends_with("password=<password>\n"), "{logged}");
     }
 
     fn opts_of(a: &[&str]) -> Options {

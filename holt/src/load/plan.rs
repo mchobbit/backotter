@@ -427,6 +427,43 @@ pub fn repo_redacted(repo: &str) -> String {
     format!("{scheme}://{user}:REDACTED@{host}{path}")
 }
 
+/// TEXT with the password of every repository URL in it as `REDACTED`:
+/// `repo_redacted`'s rule for each `SCHEME://`, not only the first (a
+/// load.log line, a command as `Cmd::shell` writes it, an archiver's
+/// stderr: ext-audit 006).  In text a URL's authority ends at its first
+/// `/`, white space or `"` (`{:?}`'s quote), none of which restic's URL
+/// parser takes in a password.  TEXT with no such URL is given back as it
+/// is.
+pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    // TEXT's bytes before DONE are in OUT; the next `://` is looked for
+    // from AT.
+    let mut done = 0;
+    let mut at = 0;
+    while let Some(i) = text[at..].find("://") {
+        let start = at + i + 3;
+        let rest = &text[start..];
+        let end = rest
+            .find(|c: char| c == '/' || c == '"' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let userinfo = rest[..end].rsplit_once('@').map(|(u, _)| u);
+        if let Some((userinfo, user)) =
+            userinfo.and_then(|u| u.split_once(':').map(|(user, _)| (u, user)))
+        {
+            // Up to and with the colon after the user name.
+            out.push_str(&text[done..=start + user.len()]);
+            out.push_str("REDACTED");
+            done = start + userinfo.len();
+        }
+        at = start + end;
+    }
+    if done == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// ARGS with each that holds a repository URL's password redacted
 /// (`repo_redacted)`: a --json run's `args` and its last-load.json.
 pub fn args_redacted(args: &[String]) -> Vec<String> {
@@ -1659,5 +1696,49 @@ mod tests {
             args_redacted(&a),
             ["l", "--repo", "rest:https://me:REDACTED@nas/r", "--json"]
         );
+    }
+
+    /// Every URL in a text has its password redacted, not only the first
+    /// (ext-audit 006); a whole URL as `repo_redacted` gives it.
+    #[test]
+    fn text_repo_redacted_every_url() {
+        for r in [
+            "rest:https://me:pw@nas:8000/r",
+            "sftp://u:p:q@h/x",
+            "sftp://u:p@ss@h",
+            "rest:https://u@h/",
+            "/srv/r",
+        ] {
+            assert_eq!(text_repo_redacted(r), repo_redacted(r), "{r}");
+        }
+        for (t, want) in [
+            (
+                "a rest:https://me:pw@nas/r b rest:https://me:pw@nas/r\n",
+                "a rest:https://me:REDACTED@nas/r b rest:https://me:REDACTED@nas/r\n",
+            ),
+            (
+                "Fatal: https://plain.example/x then sftp://u:pw@h:/r failed",
+                "Fatal: https://plain.example/x then sftp://u:REDACTED@h:/r failed",
+            ),
+            (
+                "[\"bko-holt\", \"--repo\", \"rest:https://me:pw@nas\", \"--commit\"]",
+                "[\"bko-holt\", \"--repo\", \"rest:https://me:REDACTED@nas\", \"--commit\"]",
+            ),
+            (
+                "--repository 'sftp://u:p@ss@h' x\nrest:http://v:w@h2/",
+                "--repository 'sftp://u:REDACTED@h' x\nrest:http://v:REDACTED@h2/",
+            ),
+            (
+                "https://u@h:1/ :// ://x@y ://",
+                "https://u@h:1/ :// ://x@y ://",
+            ),
+            ("ends with ://", "ends with ://"),
+        ] {
+            assert_eq!(text_repo_redacted(t), want, "{t}");
+        }
+        assert!(matches!(
+            text_repo_redacted("no URL: u:p@h"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

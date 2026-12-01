@@ -1305,6 +1305,10 @@ in the environment, in a document or in an event.  Only their paths do.
 9. **The repository URL:** a `--repo` with a password in it
    (`rest:https://user:pass@…`, `sftp://user:pass@…`) is refused under
    `--json`, `repo_has_password`: the password goes in the password file.
+   Text mode takes one; its load.log has every such URL's password as
+   `REDACTED`, in the run's arguments, the commands and their output
+   (`text_repo_redacted`, ext-audit 006), so neither the log nor its copy
+   in the restored /var/log/bko-holt holds it.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.

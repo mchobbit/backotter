@@ -51,19 +51,6 @@ def read(*parts):
         return f.read()
 
 
-def bash_major(bash="bash"):
-    try:
-        out = subprocess.run([bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10).stdout
-        return int(out.strip() or 0)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 0
-
-
-# run-all.sh's binaries check (${t^^}) needs bash 4: under the Mac's /bin/bash 3.2 it ends
-# the loop unchecked, so a dry run there says nothing about the binaries (test_arm64_a6.py).
-BASH4 = bash_major() >= 4
-
-
 def write_bins(d, oses=("linux",)):
     """BIN for a run-all.sh dry run: each OS's restic-bko and rustic-bko, and the commit files
     run-all.sh refuses to run without (restic's source digest, rustic's rustic_core line)."""
@@ -164,7 +151,6 @@ class Hosts(unittest.TestCase):
                                    os.path.join(d, "bin"), os.path.join(d, "log")],
                                   capture_output=True, text=True, env=env, timeout=120)
 
-    @unittest.skipUnless(BASH4, "run-all.sh needs bash 4 (run on a Linux host)")
     def test_run_all_small_profiles(self):
         for host, base, ports in (("copland", 2800, "2800-2899"), ("cage", 3000, "3000-3099"),
                                   ("czerny", 3100, "3100-3199"), ("choubox", 3300, "3300-3399")):

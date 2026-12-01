@@ -80,19 +80,6 @@ def fresh(expr):
     return json.loads(r.stdout)
 
 
-def bash_major(bash="bash"):
-    try:
-        out = subprocess.run([bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10).stdout
-        return int(out.strip() or 0)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 0
-
-
-# run-all.sh's binaries check (${t^^}) needs bash 4: under the Mac's /bin/bash 3.2 it ends
-# the loop unchecked, so a dry run there says nothing about the binaries (test_arm64_a6.py).
-BASH4 = bash_major() >= 4
-
-
 def load(name, path, env=None):
     with mock.patch.dict(os.environ, env or {}):
         loader = importlib.machinery.SourceFileLoader(name, path)
@@ -421,7 +408,6 @@ class DerivedEqualsBefore(unittest.TestCase):
             head = [x for x in r.stdout.splitlines() if x.startswith(f"== {host.split('.')[0]}: ")]
             return r, head
 
-    @unittest.skipUnless(BASH4, "run-all.sh needs bash 4 (run on a Linux host)")
     def test_run_all_profiles(self):
         want = {
             "chopin": "ports 2700+, at most 6 guests (others counted: 0, 2700-2799), 4 host jobs, 2 sparse jobs; prefix "

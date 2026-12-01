@@ -98,22 +98,8 @@ def row_of(t, name):
     return next(r for r in t["hosts"] if r["name"] == name)
 
 
-def bash_major(bash="bash"):
-    try:
-        out = subprocess.run([bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10).stdout
-        return int(out.strip() or 0)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 0
-
-
-# run-all.sh's binaries check (${t^^}) needs bash 4: under the Mac's /bin/bash 3.2 it ends
-# the loop unchecked, so a dry run there says nothing about the binaries (test_arm64_a6.py).
-BASH4 = bash_major() >= 4
-
-
 # --- run-all.sh SPLIT (P16) ----------------------------------------------------------------
 
-@unittest.skipUnless(BASH4, "run-all.sh needs bash 4 (run on a Linux host)")
 class RunAllSplit(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()

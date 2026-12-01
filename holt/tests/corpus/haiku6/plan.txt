@@ -14,7 +14,7 @@ sh -c 'bko-holt write-table layout.json scsi_2_0_0 /dev/disk/sdq/raw auto'
 
 # ---- format ----
 # scsi_2_0_0_0: BFS, as the source's
-mkfs -t bfs -q -o 'block_size 2048' /dev/disk/sdq/0 Haiku
+mkfs -t bfs -q -o 'block_size 2048' -- /dev/disk/sdq/0 Haiku
 
 # ---- mount ----
 mkdir -p /mnt/bko-target

@@ -914,14 +914,16 @@ impl Builder<'_> {
         }]
     }
 
-    /// BFS (Haiku) with the source's block size and volume name.
+    /// BFS (Haiku) with the source's block size and volume name.  `--`
+    /// before DEV: mkfs reads its options by `getopt_long`, which would take
+    /// a name starting with `-` for one (ext-audit 005).
     pub(crate) fn other_mkbfs(&mut self, src: &str, dev: &str, c: &Value) -> Vec<Cmd> {
         let name = s(c, "label").unwrap_or_else(|| "Haiku".into());
         let mut a = vec!["mkfs".to_string(), "-t".into(), "bfs".into(), "-q".into()];
         if let Some(b) = c.get("block_size").and_then(Value::as_u64) {
             a.extend(["-o".into(), format!("block_size {b}")]);
         }
-        a.extend([dev.to_string(), name]);
+        a.extend(["--".into(), dev.to_string(), name]);
         vec![Cmd {
             argv: a,
             why: Some(format!("{src}: BFS, as the source's")),
@@ -1612,7 +1614,8 @@ fn mkfs_haiku_fat(dev: &str, c: &Value, part: &Value) -> Result<FatMake, String>
     if let Some(b) = num(c, "fat_bits") {
         argv.extend(["-o".into(), format!("fat {b}")]);
     }
-    argv.extend([dev.to_string(), label]);
+    // `--` before DEV, as other_mkbfs's: the label may start with `-`.
+    argv.extend(["--".into(), dev.to_string(), label]);
     Ok(FatMake {
         tool: TOOL,
         mkfs: Cmd {
@@ -2411,6 +2414,68 @@ mod tests {
         }
     }
 
+    /// A Haiku volume name or FAT label starting with `-` is the source's,
+    /// kept; `--` before DEV stops mkfs's `getopt_long` reading it as an
+    /// option (ext-audit 005).
+    #[test]
+    fn haiku_mkfs_names_after_double_dash() {
+        use crate::load::layout::Layout;
+        use crate::load::target::Mapping;
+        let part = crate::json::parse(r#"{"sectors": 524288, "size_bytes": 268435456}"#).unwrap();
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "1A2B-3C4D", "label": "-X", "bytes_per_sector": 512, "sectors_per_cluster": 1, "reserved_sectors": 32, "fats": 2, "total_sectors": 524288}"#).unwrap();
+        let f = mkfs_haiku_fat("/dev/disk/scsi/0/0/0/1", &c, &part).unwrap();
+        assert_eq!(
+            f.mkfs.argv,
+            [
+                "mkfs",
+                "-t",
+                "fat",
+                "-q",
+                "-o",
+                "fat 32",
+                "--",
+                "/dev/disk/scsi/0/0/0/1",
+                "-X"
+            ]
+        );
+        let src = include_str!("../../tests/corpus/haiku6/src.json")
+            .replace(r#""label": "Haiku","#, r#""label": "-q","#);
+        assert!(src.contains(r#""label": "-q","#));
+        let l = Layout::from_json(crate::json::parse(&src).unwrap()).unwrap();
+        let b = crate::load::commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: vec![("scsi_2_0_0".into(), "scsi_3_0_0".into())],
+                ..Mapping::default()
+            },
+        );
+        let mkfs: Vec<&Vec<String>> = b
+            .stages
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|c| &c.argv))
+            .filter(|a| a.first().map(String::as_str) == Some("mkfs"))
+            .collect();
+        assert_eq!(
+            mkfs,
+            [&[
+                "mkfs",
+                "-t",
+                "bfs",
+                "-q",
+                "-o",
+                "block_size 2048",
+                "--",
+                "/dev/disk/scsi/3/0/0/0",
+                "-q"
+            ]
+            .map(String::from)
+            .to_vec()],
+            "{:?}",
+            b.problems
+        );
+    }
+
     /// haiku6's dump with a 256 MiB ESP after its BFS volume, unimaged
     /// (as the dump leaves a mounted one): the format stage makes it with Haiku's
     /// mkfs -t fat, then fat-set gives it the source's volume ID, media
@@ -2450,7 +2515,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(
-            format.contains(&"mkfs -t fat -q -o fat 32 /dev/disk/scsi/3/0/0/1 EFI".to_string()),
+            format.contains(&"mkfs -t fat -q -o fat 32 -- /dev/disk/scsi/3/0/0/1 EFI".to_string()),
             "{format:?}"
         );
         assert!(format.contains(&format!("{exe} fat-set /dev/disk/scsi/3/0/0/1 --id 1A2B-3C4D --media 0xf8 --oem mkfs.fat --hidden {esp_start}")), "{format:?}");

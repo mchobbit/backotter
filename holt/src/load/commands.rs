@@ -801,8 +801,40 @@ pub fn gpt_attrs(a: u64) -> Result<String, u32> {
     Ok(out.join(" "))
 }
 
-fn sfdisk_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+/// S as an sfdisk script's quoted value.  A newline, carriage return or
+/// NUL would end the script's line (or its string) early: an error (ext-audit
+/// 005).  Any other byte is the source's and is kept.
+fn sfdisk_quote(s: &str) -> Result<String, String> {
+    if s.contains(['\n', '\r', '\0']) {
+        return Err(format!(
+            "{s:?} has a newline, carriage return or NUL, which an sfdisk script can't hold"
+        ));
+    }
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// An MBR partition type as sfdisk's script takes it: the hex byte without
+/// its 0x ("0x83": "83"), else an error (ext-audit 005).
+fn mbr_type(t: &str) -> Result<&str, String> {
+    let h = t.trim_start_matches("0x");
+    if h.bytes().all(|c| c.is_ascii_hexdigit()) && u8::from_str_radix(h, 16).is_ok() {
+        Ok(h)
+    } else {
+        Err(format!("MBR partition type {t:?} isn't a hex byte"))
+    }
+}
+
+/// G when it is a GUID (`stick::is_uuid`), else an error naming WHAT
+/// (ext-audit 005): the dump's GPT GUIDs go into the script as they are.
+fn gpt_guid<'a>(g: &'a str, what: &str) -> Result<&'a str, String> {
+    if crate::stick::is_uuid(g) {
+        Ok(g)
+    } else {
+        Err(format!("{what} {g:?} isn't a GUID"))
+    }
 }
 
 /// The sfdisk script that makes `d`'s table on `target` (a kernel name).
@@ -813,7 +845,7 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
         TableKind::Gpt => {
             out += "label: gpt\n";
             if let Some(id) = &t.id {
-                out += &format!("label-id: {id}\n");
+                out += &format!("label-id: {}\n", gpt_guid(id, "the disk GUID")?);
             }
         }
         TableKind::Mbr => {
@@ -850,12 +882,16 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
         ];
         match t.kind {
             TableKind::Gpt => {
-                f.push(format!("type={}", p.ptype.to_ascii_uppercase()));
+                let num = p.number;
+                let ty = gpt_guid(&p.ptype, &format!("partition {num}'s type"))?;
+                f.push(format!("type={}", ty.to_ascii_uppercase()));
                 if let Some(u) = &p.uuid {
-                    f.push(format!("uuid={}", u.to_ascii_uppercase()));
+                    let guid = gpt_guid(u, &format!("partition {num}'s GUID"))?;
+                    f.push(format!("uuid={}", guid.to_ascii_uppercase()));
                 }
                 if let Some(l) = &p.label {
-                    f.push(format!("name={}", sfdisk_quote(l)));
+                    let q = sfdisk_quote(l).map_err(|e| format!("partition {num}'s name {e}"))?;
+                    f.push(format!("name={q}"));
                 }
                 let a = gpt_attrs(p.attributes).map_err(|bit| {
                     format!(
@@ -864,11 +900,12 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
                     )
                 })?;
                 if !a.is_empty() {
-                    f.push(format!("attrs={}", sfdisk_quote(&a)));
+                    f.push(format!("attrs={}", sfdisk_quote(&a)?));
                 }
             }
             TableKind::Mbr => {
-                f.push(format!("type={}", p.ptype.trim_start_matches("0x")));
+                let ty = mbr_type(&p.ptype).map_err(|e| format!("partition {}: {e}", p.number))?;
+                f.push(format!("type={ty}"));
                 if p.bootable {
                     f.push("bootable".into());
                 }
@@ -14340,6 +14377,86 @@ mod tests {
             mkfs_f2fs("/dev/vdb3", &c).join(" "),
             "mkfs.f2fs -f -q -U 84cf3639-67d8-4237-9980-8dc6392e778c -O extra_attr,inode_checksum,sb_checksum /dev/vdb3"
         );
+    }
+
+    /// The dump's GPT GUIDs, MBR type bytes and partition names go into the
+    /// sfdisk script as they are: one that could add a line to it (or isn't
+    /// what sfdisk reads there) is an error, not a script (ext-audit 005).
+    #[test]
+    fn sfdisk_script_refuses_what_would_break_a_line() {
+        const G: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        let part = |ptype: &str| Part {
+            number: 1,
+            name: "vdb1".into(),
+            start_lba: 2048,
+            sectors: 2048,
+            ptype: ptype.into(),
+            uuid: Some("5e5e5e5e-0000-4000-8000-000000000001".into()),
+            label: Some("a \"b\" \\ c\t".into()),
+            attributes: 0,
+            bootable: false,
+            extended: false,
+            logical: false,
+            content: Value::Null,
+        };
+        let disk = |kind: TableKind, id: Option<&str>, p: Part| Disk {
+            name: "vdb".into(),
+            size_bytes: 1 << 30,
+            sector_size: 512,
+            model: None,
+            serial: None,
+            wwid: None,
+            table: Some(super::super::layout::Table {
+                kind,
+                id: id.map(str::to_string),
+                first_usable_lba: None,
+                last_usable_lba: None,
+                entry_count: None,
+            }),
+            parts: vec![p],
+            content: Value::Null,
+            used: true,
+        };
+        let id = Some("BC000000-0000-4000-8000-000000000001");
+        let ok = sfdisk_script(&disk(TableKind::Gpt, id, part(G)), "vda", true).unwrap();
+        assert_eq!(
+            ok,
+            "label: gpt\nlabel-id: BC000000-0000-4000-8000-000000000001\nunit: sectors\nsector-size: 512\n\n\
+             /dev/vda1 : start=2048, size=2048, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, \
+             uuid=5E5E5E5E-0000-4000-8000-000000000001, name=\"a \\\"b\\\" \\\\ c\t\"\n"
+        );
+        let bad = "0fc63daf-8483-4772-8e79-3d69d8477de4\nlabel: dos";
+        assert!(sfdisk_script(&disk(TableKind::Gpt, Some(bad), part(G)), "vda", true).is_err());
+        assert!(sfdisk_script(&disk(TableKind::Gpt, id, part(bad)), "vda", true).is_err());
+        assert!(sfdisk_script(&disk(TableKind::Gpt, id, part("L")), "vda", true).is_err());
+        for guid in [bad, "5e5e5e5e-0000-4000-8000-00000000000", ""] {
+            let mut p = part(G);
+            p.uuid = Some(guid.into());
+            assert!(
+                sfdisk_script(&disk(TableKind::Gpt, id, p), "vda", true).is_err(),
+                "{guid:?}"
+            );
+        }
+        for name in ["a\nb", "a\rb", "a\0b"] {
+            let mut p = part(G);
+            p.label = Some(name.into());
+            let err = sfdisk_script(&disk(TableKind::Gpt, id, p), "vda", true).unwrap_err();
+            assert!(err.starts_with("partition 1's name "), "{err}");
+        }
+        // MBR: a type is a hex byte, with or without its 0x.
+        for (ty, want) in [("0x83", "type=83"), ("0x0c", "type=0c"), ("ee", "type=ee")] {
+            let script = sfdisk_script(&disk(TableKind::Mbr, None, part(ty)), "vda", true).unwrap();
+            assert!(
+                script.ends_with(&format!("/dev/vda1 : start=2048, size=2048, {want}\n")),
+                "{script}"
+            );
+        }
+        for ty in ["0x83\nlabel: gpt", "0x100", "0x", "+8", "0x-1", G] {
+            assert!(
+                sfdisk_script(&disk(TableKind::Mbr, None, part(ty)), "vda", true).is_err(),
+                "{ty:?}"
+            );
+        }
     }
 
     #[test]

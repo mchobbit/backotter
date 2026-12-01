@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -5500,13 +5501,22 @@ sys.exit(VU.main())
 
 
 class TestStopSignals(unittest.TestCase):
-    def go(self, *signals, gap=0.1):
+    def go(self, *signals, gap=0.1, seen=None):
+        """SIGNALS to the driver, GAP apart; with SEEN, each but the last only once stderr has a
+        line starting SEEN (the handler ran: two signals before it runs are one to Python)."""
         p = subprocess.Popen([sys.executable, "-c", STOP_DRIVER, str(TESTVM / "vm-update")], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, env=dict(os.environ, BKO_WORK=tempfile.gettempdir()))
         self.addCleanup(p.kill)
         self.assertEqual(p.stdout.readline().strip(), "started")
-        for s in signals:
+        for i, s in enumerate(signals):
             p.send_signal(s)
+            if seen and i < len(signals) - 1:
+                deadline = time.monotonic() + 20
+                while True:
+                    left = deadline - time.monotonic()
+                    self.assertGreater(left, 0, f"no {seen!r} on stderr")
+                    if select.select([p.stderr], [], [], left)[0] and p.stderr.readline().startswith(seen):
+                        break
             time.sleep(gap)
         out, err = p.communicate(timeout=30)
         p.stdout.close()
@@ -5530,7 +5540,9 @@ class TestStopSignals(unittest.TestCase):
         self.assertEqual(rc, 1, err)
 
     def test_a_second_ctrl_c_stops_at_once(self):
-        rc, out, err = self.go(signal.SIGINT, signal.SIGINT)
+        # The second once vm-update says "Ctrl-C again", as a human's: on a loaded host the two
+        # could otherwise both land before Python runs the handler, and count as one.
+        rc, out, err = self.go(signal.SIGINT, signal.SIGINT, seen="vm-update: stopping:")
         self.assertEqual(rc, 130, err)
         self.assertIn("stopped at once", err)
 

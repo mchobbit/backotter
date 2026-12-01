@@ -168,8 +168,12 @@ pub fn parse_mbr(sector0: &[u8]) -> Option<Mbr> {
 const MAX_LOGICAL: usize = 256;
 
 /// The MBR with its logical partitions, followed through each extended
-/// partition's chain of EBRs.
+/// partition's chain of EBRs.  None for a sector size under 512 (the local
+/// OS's tool said 0, say: ext-audit 013), as `read_gpt`.
 pub fn read_mbr(src: &dyn ByteSource, ss: u64) -> Option<Mbr> {
+    if ss < 512 {
+        return None;
+    }
     let mut mbr = parse_mbr(&src.read_at(0, 512))?;
     let extended: Vec<MbrPart> = mbr
         .parts
@@ -296,9 +300,14 @@ fn header_valid(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
 }
 
 /// The GPT, from the primary header, or the backup when the primary is bad.
-/// None when neither header is there.
+/// None when neither header is there, or for a sector size under 512: a
+/// 0 from the local OS's tool (`RawDisk.sector`) must not divide (ext-audit
+/// 013).
 pub fn read_gpt(src: &dyn ByteSource, ss: u64) -> Option<Gpt> {
-    let total = src.size() / ss;
+    if ss < 512 {
+        return None;
+    }
+    let total = src.size().checked_div(ss)?;
     if total < 3 {
         return None;
     }
@@ -942,6 +951,19 @@ mod tests {
             read_table(&MemSource(img), 512),
             Some(Table::Mbr(_)) | None
         ));
+    }
+
+    /// A sector size the local OS's tool got wrong (0, or under 512) is no
+    /// table, never a division by zero (ext-audit 013).
+    #[test]
+    fn sector_size_under_512_is_no_table() {
+        let img = gpt_disk(512, 8192);
+        for ss in [0, 1, 511] {
+            assert!(read_gpt(&MemSource(img.clone()), ss).is_none(), "{ss}");
+            assert!(read_mbr(&MemSource(img.clone()), ss).is_none(), "{ss}");
+            assert!(read_table(&MemSource(img.clone()), ss).is_none(), "{ss}");
+        }
+        assert!(read_table(&MemSource(img), 512).is_some());
     }
 
     #[test]

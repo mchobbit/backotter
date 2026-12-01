@@ -2689,3 +2689,22 @@ fn disks_gives_the_advice_for_the_reason_the_stick_said() {
         assert!(!p.contains("If bko-holt's words say") && !p.contains(never), "{row}: {p}");
     }
 }
+
+/// bko-holt refuses a NAME given again with another file (ext-audit 013):
+/// a name in two key groups goes once, with the first group's file.
+#[test]
+fn full_load_gives_each_key_name_once() {
+    let mut t = tt("stick-three", "lovelace");
+    let dir = t.base.0.clone();
+    let (a, b) = (dir.join("k0"), dir.join("k1"));
+    t.app.layout = Some(dir.join("system.json"));
+    t.app.keys = vec![
+        ("cryptroot".into(), vec!["ubuntu-data-enc".into(), "cryptroot".into()], a.clone()),
+        ("cryptsrv".into(), vec!["cryptsrv".into(), "ubuntu-data-enc".into()], b.clone()),
+    ];
+    let l = t.app.full_load(holt_args::Stage::Plan, true).unwrap();
+    assert_eq!(
+        l.key_files,
+        vec![("ubuntu-data-enc".to_string(), a.clone()), ("cryptroot".to_string(), a), ("cryptsrv".to_string(), b)]
+    );
+}

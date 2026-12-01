@@ -300,7 +300,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     unlocks, that key file.  On OpenBSD, a softraid CRYPTO
                     volume's new passphrase (NAME its device in the dump,
                     sd1, or its DUID); bioctl takes the file's first line
-                    (load adds the final newline bioctl wants, if missing)
+                    (load adds the final newline bioctl wants, if missing).
+                    A NAME given twice must name the same FILE
   --no-nvram        boot writes no UEFI variables
   --removable       boot also installs the loader to EFI/BOOT/BOOTX64.EFI
   --luks-header-dir DIR
@@ -458,7 +459,20 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--key-file" => {
                 let v = value(&mut it, a)?;
-                o.key_files.push(pair(a, &v)?);
+                let (name, file) = pair(a, &v)?;
+                // One file per NAME: a second one would be ignored
+                // (`key_file` takes the first), so it is refused; the same
+                // pair again (bko-rescue's groups can share a name) is
+                // the same key (ext-audit 013).
+                match o.key_files.iter().find(|(n, _)| *n == name) {
+                    Some((_, f)) if *f == file => {}
+                    Some((_, f)) => {
+                        return Err(format!(
+                            "--key-file {name}=...: {name} is given twice, as {f} and {file}"
+                        ));
+                    }
+                    None => o.key_files.push((name, file)),
+                }
             }
             "--no-nvram" => o.no_nvram = true,
             "--removable" => o.removable = true,
@@ -1147,6 +1161,38 @@ mod tests {
         assert!(
             err(&["l", "--reformat", "/=xfs", "--reformat", "/=ext4"]).contains("/ is given twice")
         );
+    }
+
+    /// One key file per NAME: another FILE for it is refused, the same
+    /// pair again kept once (ext-audit 013).
+    #[test]
+    fn key_file_arguments() {
+        let o = opts(&[
+            "l",
+            "--key-file",
+            "root=/k/a",
+            "--key-file",
+            "srv=/k/a",
+            "--key-file",
+            "root=/k/a",
+        ]);
+        assert_eq!(
+            o.key_files,
+            vec![
+                ("root".to_string(), "/k/a".to_string()),
+                ("srv".to_string(), "/k/a".to_string())
+            ]
+        );
+        assert_eq!(o.key_file("root"), Some("/k/a"));
+        let e = parse_args(&args(&[
+            "l",
+            "--key-file",
+            "root=/k/a",
+            "--key-file",
+            "root=/k/b",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("root is given twice, as /k/a and /k/b"), "{e}");
     }
 
     #[test]

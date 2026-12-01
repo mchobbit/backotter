@@ -154,10 +154,14 @@ impl App {
         l.password_file = self.password.clone();
         l.snapshot = self.snap.clone();
         l.luks_header_dir = self.headers.as_ref().filter(|(_, from)| *from == self.snap).map(|(d, _)| d.clone());
-        for (group, names, path) in &self.keys {
-            let _ = group;
+        // Each NAME once: bko-holt refuses a NAME given again with another
+        // file (ext-audit 013).  A name in two groups takes the first
+        // group's file, as bko-holt itself did before it refused.
+        for (_, names, path) in &self.keys {
             for n in names {
-                l.key_files.push((n.clone(), path.clone()));
+                if !l.key_files.iter().any(|(m, _)| m == n) {
+                    l.key_files.push((n.clone(), path.clone()));
+                }
             }
         }
         for (src, _, arg) in &self.map {

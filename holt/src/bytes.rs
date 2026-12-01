@@ -585,22 +585,45 @@ pub fn base64(b: &[u8]) -> String {
     out
 }
 
-/// Standard base64 back to bytes; None on anything else.
+/// Standard base64 (RFC 4648, as `base64` writes it) back to bytes.  ASCII
+/// white space anywhere is skipped; the padding is optional, but when there
+/// is any it is one or two `=` that end the last group of four, with
+/// nothing but white space after them.  None on a byte outside the
+/// alphabet, data after a `=`, a last group of one character, padding that
+/// doesn't end a group of four, or unused bits that aren't zero (ext-audit
+/// 013): a truncated or damaged blob in a dump is an error, never shorter
+/// bytes.
 pub fn unbase64(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut out = Vec::with_capacity(s.len().saturating_mul(3).checked_div(4).unwrap_or(0));
     let (mut acc, mut bits) = (0u32, 0u32);
+    // Characters of the alphabet, and `=`s, seen: their sum mod 4 is where
+    // the last group stops.
+    let (mut chars, mut pads) = (0usize, 0usize);
     for ch in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
         if ch == b'=' {
-            break;
+            pads = pads.checked_add(1)?;
+            if pads > 2 {
+                return None;
+            }
+            continue;
         }
-        let v = B64.iter().position(|&x| x == ch)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
+        if pads > 0 {
+            return None;
         }
+        let v = u32::try_from(B64.iter().position(|&x| x == ch)?).ok()?;
+        chars = chars.wrapping_add(1);
+        acc = acc.checked_shl(6)? | v;
+        bits = bits.checked_add(6)?;
+        if let Some(left) = bits.checked_sub(8) {
+            bits = left;
+            out.push(u8::try_from(acc.checked_shr(bits)?).ok()?);
+            acc &= 1u32.checked_shl(bits)?.wrapping_sub(1);
+        }
+    }
+    let last = chars % 4;
+    let padded = last.wrapping_add(pads) % 4 == 0;
+    if last == 1 || (pads > 0 && !padded) || acc != 0 {
+        return None;
     }
     Some(out)
 }
@@ -624,6 +647,36 @@ mod base64_tests {
         assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(super::base64(b"fo"), "Zm8=");
         assert!(super::unbase64("a!b").is_none());
+    }
+
+    /// What `base64` never writes is refused, not read as shorter bytes
+    /// (ext-audit 013); white space and missing padding are still fine.
+    #[test]
+    fn strict() {
+        let un = super::unbase64;
+        assert_eq!(un("").unwrap(), b"");
+        assert_eq!(un("Zm8").unwrap(), b"fo");
+        assert_eq!(un("Zg").unwrap(), b"f");
+        assert_eq!(un("Zm9v\nYmFy\n").unwrap(), b"foobar");
+        assert_eq!(un(" Zm8= \n").unwrap(), b"fo");
+        assert_eq!(un("Zg==").unwrap(), b"f");
+        for bad in [
+            "A",        // a last group of one character
+            "Zm9vY",    // the same, after a whole group
+            "Zm8=x",    // data after the padding
+            "Zm8=Zm8=", // two blobs run together
+            "Zm8===",   // three `=`
+            "Zm8==",    // padding past the group of four
+            "Zg=",      // padding short of it
+            "=",
+            "==",
+            "Zh==", // unused bits not zero
+            "Zm9=",
+            "AB==",
+            "Zm8=junk!",
+        ] {
+            assert!(un(bad).is_none(), "{bad}");
+        }
     }
 }
 

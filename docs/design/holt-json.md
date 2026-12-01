@@ -1266,7 +1266,10 @@ in the environment, in a document or in an event.  Only their paths do.
    empty.  One file per group; the group's names all point to it
    (`--key-file cryptroot=/run/bko-rescue/k/0 --key-file
    cryptsrv=/run/bko-rescue/k/0`).
-3. bko-rescue passes `--key-file NAME=PATH` and `--password-file PATH`.
+3. bko-rescue passes `--key-file NAME=PATH` and `--password-file PATH`,
+   each NAME once (a name in two groups takes the first group's file).
+   bko-holt refuses a NAME given again with another PATH as an argument
+   error; the same NAME=PATH again is accepted (ext-audit 013).
 4. **Under `--json`, bko-holt checks each such file** among the plan's
    checks (after the arguments and the layout are read, before any
    command): an absolute path, a regular file (lstat, not a symlink),

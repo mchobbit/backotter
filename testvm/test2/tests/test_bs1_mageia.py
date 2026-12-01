@@ -400,6 +400,13 @@ class Bootstrap(Base):
         self.assertIn('mount --make-private "$MNT"', text)
         self.assertNotRegex(text, r'mount[^\n]* /mnt(/|\s|$)')
 
+    def test_host_keys_made_at_install(self):
+        # The fixed ed25519 key first, then ssh-keygen -A for the rest, so no
+        # sshd-keygen@ instance runs at the first boot (they race on Mageia).
+        text = BOOTSTRAP.read_text()
+        fixed = text.index('install -m 644 "$KEYS/ssh_host_ed25519_key.pub"')
+        self.assertGreater(text.index("in_target ssh-keygen -A"), fixed)
+
     def test_rehearsal_runs_the_thinkpad_line(self):
         text = REHEARSAL.read_text()
         self.assertIn('bash $G/mageia-bootstrap.sh $lflag --detach $SERIAL $G $KD $HOST', text)
@@ -417,9 +424,11 @@ class BootstrapDropin(Base):
         f = self.t / "99.conf"
         f.write_text(body + "\n")
         r = self.bash(f'omit_dracutmodules+=" network systemd "\nadd_dracutmodules=""\n. "{f}"\n'
-                      'echo "omit=[$(echo $omit_dracutmodules)] add=[$(echo $add_dracutmodules)]"\n', shell=BASH4)
+                      'echo "omit=[$(echo $omit_dracutmodules)] add=[$(echo $add_dracutmodules)] items=[$(echo $install_items)]"\n',
+                      shell=BASH4)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "omit=[network] add=[systemd crypt]")
+        # crypttab by name: Mageia's dracut isn't host-only (rehearsed 2026-12-01).
+        self.assertEqual(r.stdout.strip(), "omit=[network] add=[systemd crypt] items=[/etc/crypttab]")
 
 
 if __name__ == "__main__":

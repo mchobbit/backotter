@@ -183,11 +183,23 @@ vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only
     kill "$qemu_pid" 2>/dev/null; sleep 3; kill -9 "$qemu_pid" 2>/dev/null || true
 }
 # typer NAME DELAY...: the passphrase typed on the keyboard after each DELAY
-# s (blind: systemd asks on the screen); typer_stop ends it.
+# s (blind: systemd asks on the screen), until the serial console shows
+# crypt_root opened; typer_stop ends it.  Not a round after that: the keys
+# would land in lightdm's greeter, which logs what it is given as a user
+# name, the passphrase in /var/log/lightdm/lightdm.log (rehearsed
+# 2026-12-01; a person types it once, at the prompt).
 typer_pid=
 typer() {
+    local py
     python3 "$HERE/../omarchy/type-luks-passphrase.py" "$W/monitor-$1.sock" "$PASS" "${@:2}" >"$W/typer-$1.log" 2>&1 &
-    typer_pid=$!
+    py=$!
+    ( while kill -0 "$py" 2>/dev/null; do
+          if grep -aqE 'Finished .*Cryptography Setup for .*crypt_root' "$W/console-$1.log" 2>/dev/null; then
+              kill "$py" 2>/dev/null; echo "typer: stopped, crypt_root is open" >>"$W/typer-$1.log"; break
+          fi
+          sleep 0.5
+      done ) &
+    typer_pid=$py
 }
 typer_stop() { [[ -z $typer_pid ]] || kill "$typer_pid" 2>/dev/null || true; typer_pid=; }
 # shot NAME TAG: the screen as WORK_DIR/screen-NAME-TAG.png, through QMP;

@@ -55,8 +55,8 @@
 #   attended (bs1-luks: "dracut without its systemd module").  So --luks
 #   writes /etc/dracut.conf.d/99-bko-mageia-systemd.conf, which takes
 #   systemd out of that omit and adds systemd and crypt: systemd-cryptsetup
-#   opens crypt_root (rd.luks.uuid on GRUB's command line, crypttab in the
-#   host-only image), asking "Please enter passphrase for disk ..." on the
+#   opens crypt_root (rd.luks.uuid on GRUB's command line, crypttab put in
+#   the image by install_items: Mageia's isn't host-only), asking "Please enter passphrase for disk ..." on the
 #   screen until bs1-adopt's family S gives it the drive's key.  The
 #   passphrase is KEYS_DIR/disk-passphrase's bytes (printf '%s', no final
 #   newline; 8 to 512 printable ASCII, since it is typed at the first boot),
@@ -481,6 +481,11 @@ install -d -m 700 "$T/root/.ssh"
 install -m 600 "$KEYS/authorized_keys" "$T/root/.ssh/authorized_keys"
 install -m 600 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key"
 install -m 644 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
+# The other host keys now, as DrakX's install has them: left to the first
+# boot, sshd-keygen@rsa and @ecdsa start at once, and Mageia's sshd-keygen
+# makes every missing type in each, so one of them fails (rehearsed
+# 2026-12-01: sshd-keygen@rsa.service failed).
+in_target ssh-keygen -A >/dev/null
 conf=$T/etc/ssh/sshd_config
 if ! grep -q 'BackShot1' "$conf"; then
     { printf '# BackShot1\nPermitRootLogin without-password\n'; cat "$conf"; } >"$conf.bko"
@@ -519,8 +524,11 @@ if [[ $luks == yes ]]; then
 # mageia-bootstrap.sh --luks: systemd in the initramfs, which Mageia's dracut
 # configuration omits, so that systemd-cryptsetup opens / and BackShot1's
 # family S (crypttab's key field) can unlock it from the backup drive.
+# Mageia's dracut isn't host-only, so crypttab goes in by name: without it
+# rd.luks.uuid opens / as luks-UUID, and crypt_root's unit fails after.
 omit_dracutmodules=" ${omit_dracutmodules//systemd/} "
 add_dracutmodules+=" systemd crypt "
+install_items+=" /etc/crypttab "
 EOF
 fi
 for k in "${KVERS[@]}"; do
@@ -531,7 +539,9 @@ for k in "${KVERS[@]}"; do
     echo "initrd-$k.img: $mods"
     if [[ $luks == yes ]]; then
         [[ " $mods " == *" systemd "* && " $mods " == *" crypt "* ]] || die "initrd-$k.img lacks dracut's systemd or crypt module"
-        in_target lsinitrd -f etc/crypttab "/boot/initrd-$k.img" | sed 's/^/  its crypttab: /'
+        ct=$(in_target lsinitrd -f etc/crypttab "/boot/initrd-$k.img" || true)
+        awk '{ print "  its crypttab: " $0 }' <<<"$ct"
+        grep -qE "^${MAP}[[:space:]]+UUID=${luks_uuid}[[:space:]]" <<<"$ct" || die "initrd-$k.img has no crypttab line for $MAP"
     fi
 done
 

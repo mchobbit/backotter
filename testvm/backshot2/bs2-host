@@ -62,7 +62,8 @@ Paths (ROOT=/bkoscratch/backshot2, BS2_ROOT overrides):
 Work goes in /mnt/bko-ram/backshot2/ (RAM), deleted on a pass; a case whose source's
 room is over this host's RAM-disk ceiling, on a host that takes SSD cases (hosts.py
 disk_scratch(): scratch_mode overflow, every amd64 host; bs2lib/room.py scratch(): the
-large desktop sources on the small hosts, vanilla3 on the big ones), works on /bkoscratch
+large desktop sources on the small hosts, vanilla3 on the big ones), or whose own room is
+(its inode tables on LUKS: over_ram()), works on /bkoscratch
 instead (HT_RAM=0, cmp-run.sh --reserve-ssd, WEAR_SCRATCH=ssd in the wear log), one such
 case at a time (ssd_token()).
 
@@ -1272,12 +1273,48 @@ def case_scratch(path):
     """Where the case at PATH works here: "ssd" (/bkoscratch, HT_RAM=0, under --reserve-ssd)
     when its source's room is over this host's RAM-disk ceiling and this host takes SSD
     cases (disk_ok(): disk_scratch) (bs2lib/room.py scratch(), as bs2 placed it: split() weighs
-    this host's one-at-a-time SSD lane against the other hosts' slots); else "ram", as before."""
+    this host's one-at-a-time SSD lane against the other hosts' slots), or when the case's own
+    room is (over_ram()); else "ram", as before."""
     from bs2lib import room as RM
     try:
-        return RM.scratch(C.source_name(C.read(path)), ceiling(), disk_ok()) or RM.RAM
+        c = C.read(path)
+        s = RM.scratch(C.source_name(c), ceiling(), disk_ok()) or RM.RAM
+        if s == RM.RAM and disk_ok() and over_ram(path, c):
+            return RM.SSD
+        return s
     except Exception:   # (an estimate: never what stops a case)
         return RM.RAM
+
+
+_GROWTH = {}
+
+
+def over_ram(path, c=None):
+    """Whether the case at PATH needs more RAM disk than this host's cmp-run.sh --ceiling
+    holds: its source's room fits, but the ext inode tables it writes on LUKS past the
+    source's (case.itable_growth) take it over (case_disk unclamped).  Clamped to the
+    ceiling in the RAM disk it overran its reservation and was stopped (bs2all-20261128-101037
+    chimera-uefi-aceaefe152ccb7f6 on a 9.0 GiB host: 6 GiB of room and 4.8 of tables,
+    9 reserved, 9.13 at its stop); on a host that takes SSD cases it works there instead,
+    reserved in full.  bs2's placement goes by source and never sees it: a rare case,
+    on the SSD lane one at a time.  False when the ceiling or the growth can't be read."""
+    from bs2lib import room as RM
+    ceil = ceiling()
+    if not ceil:
+        return False
+    if path not in _GROWTH:
+        c = c or C.read(path)
+        _GROWTH[path] = C.itable_growth(c, source_dump(C.source_name(c)))
+    if not _GROWTH[path]:
+        return False   # (no tables past the source's: its room, which RM.scratch weighed)
+    return case_disk(path, clamp=False) > ceil[0] + RM.EPS
+
+
+def source_dump(src):
+    """SRC's dump here (ROOT/sources/SRC/src.json), read once."""
+    if src not in _DUMPS:
+        _DUMPS[src] = dumpx.load(f"{source_dir(src)}/src.json")
+    return _DUMPS[src]
 
 
 # What steers a case to a preparation or a rustic-bko other than bs2-host's own: with any
@@ -1362,7 +1399,7 @@ def cmd_shared(a):
             print(f"@serves {s} {t} {int(ok)}")
 
 
-def case_disk(path, base=C.DISK_GIB, ssd=False, tier=None, shared=True):
+def case_disk(path, base=C.DISK_GIB, ssd=False, tier=None, shared=True, clamp=True):
     """The RAM disk (GiB) the case at PATH reserves: C.disk_gib on its source's
     dump, from BASE or the source's own room if more (bs2lib/room.py: Alpine's
     bs2's own, the others HoltTest1's), within this host's cmp-run.sh --ceiling;
@@ -1370,7 +1407,8 @@ def case_disk(path, base=C.DISK_GIB, ssd=False, tier=None, shared=True):
     (SHARED and repo_shared(PATH, TIER)), the source's room without its repository
     (room.py shared_of()).  BASE when either can't be read (a warning on stderr):
     the case still runs, and its row says if it went over.  SSD: the same of the
-    SSD, with no ceiling."""
+    SSD, with no ceiling.  CLAMP false: the RAM disk it needs, past the ceiling too
+    (over_ram())."""
     from bs2lib import room as RM
     base = int(float(base))
     try:
@@ -1383,9 +1421,7 @@ def case_disk(path, base=C.DISK_GIB, ssd=False, tier=None, shared=True):
                   file=sys.stderr)
             sh = None
         base = max(base, RM.shared_of(src, sh[1]) if sh else RM.of(src)[0])
-        if src not in _DUMPS:
-            _DUMPS[src] = dumpx.load(f"{source_dir(src)}/src.json")
-        return C.disk_gib(c, _DUMPS[src], base, None if ssd else (ceiling() or (None,))[0])
+        return C.disk_gib(c, source_dump(src), base, None if ssd or not clamp else (ceiling() or (None,))[0])
     except Exception as e:   # (an estimate: never what stops a case)
         print(f"bs2-host: {path}: its reservation as {base} GiB, the estimate failed: {e}", file=sys.stderr)
         return base

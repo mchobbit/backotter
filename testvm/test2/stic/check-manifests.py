@@ -65,7 +65,7 @@ WATCH_DEFAULT = {
 }
 IGNORE_DEFAULT = ["**/*.md", "testvm/test2/**", "testvm/compare/affected.sh", "testvm/compare/wear-report.py",
                   "testvm/holttest1d/make-*.sh", "testvm/holttest1d/build-holt.sh", "testvm/holttest1d/ht1-debug.sh",
-                  "testvm/holttest1d/ht1-lib-test.sh"]
+                  "testvm/holttest1d/ht1-lib-test.sh", "testvm/holttest1d/ht1-snap-test.sh"]
 SKIP_NAMES = ("__pycache__", ".DS_Store")
 
 sys.path.insert(0, os.path.dirname(HERE))   # testvm/test2: t2lib

@@ -515,6 +515,74 @@ image `20261126.d66770a`; the tree of `Fri, 27 Nov 2026 00:45:00 +0000`):
   scratch in `$GENTOO_TMP`.  The rehearsal, with checks for each, PASSED
   again on Chopin (install 1162 s; the same tree and kernel).
 
+## OpenRC on btrfs on the A100
+
+2026-12-01.  The user asked for the next BackShot1 on the A100 to be
+Gentoo with OpenRC on btrfs: UEFI, GRUB, OpenRC, glibc, profile
+`default/linux/amd64/23.0`, `gentoo-kernel-bin` + `installkernel[dracut,grub]`,
+a 1 GiB ESP at `/efi`, 4 GiB swap, `/` and `/home` in btrfs subvolumes `@`
+and `@home`, no LUKS, no LVM, a hands-free round.  That is the `gentoo`
+guest's install (the first Thinkpad's) with btrfs in place of its LVM, so
+`gentoo-bootstrap.sh --init openrc --layout btrfs` runs gentoo.sh with
+`GENTOO_INIT=openrc`, `GENTOO_METAL=yes` and a new `LAYOUT=efi-btrfs`, which
+only the bootstrap sets.
+
+- **gentoo-bootstrap.sh:** `--init systemd|openrc` and `--layout
+  luks-esp|btrfs` (each init's own layout is its default; the other pairs
+  are refused, and both go to the detached run).  The OpenRC stage3 of the
+  same date, the guest's (`OPENRC_STAGE3`, pinned by SHA-256 and checked
+  by `gpgv`, from `/bkoscratch/rebuild-inputs/gentoo`).  The disk: `p1` the
+  ESP (mounted at `/efi`), `p2` swap (`size=4GiB, type=swap`), `p3` btrfs
+  (`mkfs.btrfs -f`); no passphrase is read (`keys/disk-passphrase` may be
+  there, as on mybig512, and is left alone) and nothing is closed but swap.
+  It prints the subvolume list and the target's mounts.  Everything on the
+  default path (`--init systemd`) is as it was.
+- **gentoo.sh, `LAYOUT=efi-btrfs`:** `@` and `@home` made at the top level,
+  then mounted `noatime,subvol=@` and `noatime,subvol=@home` before the
+  stage3 is unpacked; fstab `UUID=… / btrfs defaults,noatime,subvol=@ 0 0`
+  and the same for `/home` with `@home` (no compression: the handbook sets
+  none, and the other layouts are `defaults,noatime`); `PACKAGES` with
+  `sys-fs/btrfs-progs` in place of `lvm2` and `xfsprogs`, plus the metal
+  path's `linux-firmware`, `dbus` and `avahi`; no `lvm` boot service and no
+  `agetty.ttyS0` (the A100 has no serial port); the initramfs must have
+  dracut's `btrfs` module (not `lvm`); grub.cfg's linux line must be
+  `/@/boot/vmlinuz-K` with `rootflags=subvol=@`, which grub-mkconfig
+  writes for a root in a subvolume.  `GENTOO_METAL=yes` takes `systemd` on
+  `luks-esp` and `openrc` on `efi-btrfs` only.
+- **The guests are unchanged.**  Every new line is behind `LAYOUT ==
+  efi-btrfs` or `GENTOO_INIT`/`GENTOO_METAL`, and test2's
+  `test_gentoo_bootstrap.py` now runs gentoo.sh whole under stand-ins for
+  every command that touches a disk, the network or a chroot
+  (`run_gentoo_sh`).  gentoo.sh at 684f03e9 and now, run so for `gentoo`
+  (OpenRC, efi-lvm), `gentoo-systemd` (luks-esp) and the systemd metal
+  path, made the same stand-in calls (33, 33 and 36), the same files under
+  the target (66, 72 and 77 paths) and the same exit status: identical.
+  So `make-bootstrap.sh`'s fill of them runs as before, and no guest was
+  rebuilt.
+- **bko-holt:** no change.  Its Gentoo arms (dracut from installkernel's
+  `install.conf`, `grub-install --efi-directory=/efi`, `grub-mkconfig`) and
+  its btrfs subvolume restore already cover it, as the rehearsal shows.
+- **bs1-adopt, bs1-verify, bs1-manifest:** no change (adopt's OpenRC and
+  Gentoo arms are the first Thinkpad's).
+
+**Rehearsed (2026-12-01, QEMU only, Cinqcent by `pick-host`).**
+`gentoo-bootstrap-qemu.sh --openrc` (the rescue image `20261201.bf65165`'s
+test build): PASS, 39 checks; the install 705 s with 4 CPUs (gentoo.sh 681
+s; tree 2026-12-01 00:45, gentoo-kernel-bin 6.18.65, ping setuid root);
+source builds avahi, grub 2.16-r2, lvm2 (pulled in by grub's
+`device-mapper`, all in `SOURCE_OK`), installkernel 70-r1, the kernel,
+`virtual/dist-kernel` and linux-firmware 20261019, every other package
+binary (btrfs-progs too); SSH 27 s after power-on, OpenRC's default runlevel with nothing
+crashed or failed, adopt twice with nothing changed.  Then `bs1-qemu.py` on
+that disk (its NVRAM, `--no-secure-boot`; `holt-bin`'s bko-holt 0.2.6,
+rustic-bko rel16): run `gentoo-2.18-20261201-094538` PASS, 25 checks, 4.2
+GiB of 231,402 files backed up, restored, booted by its `gentoo` NVRAM
+entry, `bs1-verify` 268,180 files compared, nothing unexpected.  And the
+systemd path again (`gentoo-bootstrap-qemu.sh` with no `--openrc`, the
+same host and image): PASS, the same 59 checks as at 94a1522 (install 1010
+s, the typed, drive and no-drive boots 41 s, 20 s and 71 s).  Not yet run
+on the A100.
+
 ## Pieces to build (ordered, est.)
 
 | # | Piece | Effort |

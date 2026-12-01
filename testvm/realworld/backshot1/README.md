@@ -799,6 +799,71 @@ files, `bs1-verify` PASS (273,211 files compared, nothing unexpected),
 the restored system booted from NVRAM and unlocked by the drive
 (`UNLOCK=drive`), and asked without it.  Not yet run on the A100.
 
+### OpenRC on btrfs (`--init openrc --layout btrfs`)
+
+The same script installs the `gentoo` guest's system instead, with btrfs
+in place of its LVM (docs/design/gentoo.md, "OpenRC on btrfs on the A100"):
+UEFI, GPT, `p1` a 1 GiB ESP at `/efi` (GRUB in `EFI/gentoo`, the NVRAM
+entry `gentoo` first in BootOrder, and `EFI/BOOT/BOOTX64.EFI`), `p2` 4 GiB
+swap, `p3` the rest one btrfs whose subvolume `@` is `/` (`/boot` with the
+kernels and dracut's initramfs in it) and `@home` is `/home`, both
+`defaults,noatime` (no compression: Gentoo's handbook sets none, and
+gentoo.sh's other layouts say `defaults,noatime`).  OpenRC, glibc,
+profile `default/linux/amd64/23.0`, `gentoo-kernel-bin` by
+`installkernel[dracut,grub]`; GRUB's linux line is `/@/boot/vmlinuz-K
+... rootflags=subvol=@`.  No LUKS, no LVM: nothing is typed at boot,
+`keys/disk-passphrase` isn't read, and adopt has no LUKS step to take.
+sshd, dhcpcd, dbus and avahi-daemon are in OpenRC's default runlevel; no
+getty on ttyS0 (the A100 has no serial port).
+
+The drive's `backshot1/gentoo/` needs the OpenRC stage3 of the same date
+beside the systemd one, from Chopin's `/bkoscratch/rebuild-inputs/gentoo `
+(266,535,188 and 525 bytes; the key is the same file):
+
+    fe50987651f7c116c2403571d4ba364b81c6dd9552c3a9a1d1380ba62f408b2c  stage3-amd64-openrc-20261108T170107Z.tar.xz
+    6dfe4645fa1284c53b2bf2c3ccb921c73615e63a717a97cba30a02c4ca6799ab  stage3-amd64-openrc-20261108T170107Z.tar.xz.asc
+    af00969b4ed25c80615c023d6228721a02cf630383a4f959d3950a1815db333e  gentoo-release-key.gpg
+
+Staged as above, from the Mac's checkout:
+
+    ssh m@chopin.local 'tar -C /bkoscratch/rebuild-inputs/gentoo -cf - stage3-amd64-openrc-20261108T170107Z.tar.xz{,.asc} gentoo-release-key.gpg' |
+      ssh backotter@STICK 'sudo mkdir -p /mnt/bs1-backup/backshot1/gentoo && sudo tar --no-same-owner -C /mnt/bs1-backup/backshot1/gentoo -xf -'
+    COPYFILE_DISABLE=1 tar -cf - -C testvm/realworld gentoo-bootstrap.sh -C ../bootstrap gentoo.sh |
+      ssh backotter@STICK 'sudo tar --no-same-owner -C /mnt/bs1-backup/backshot1/gentoo -xf - && cd /mnt/bs1-backup/backshot1/gentoo && sha256sum * && sync'
+
+Then on the stick:
+
+    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 thinkpad
+
+Wait for `/run/bko-gentoo/exit` as above.  Then reboot (the `gentoo`
+entry is first), `backshot1 wait-host`, `stage`, `adopt`, `preflight`,
+`phase1` and `cycle NAME 1 --erase-serial S7XMNF0Y787118`: there is no
+LUKS reboot to make.
+
+`gentoo-bootstrap-qemu.sh --openrc TEST_IMG INPUTS_DIR WORK_DIR` rehearses
+it: the same rescue part (a second `--detach` refused, the seeded `oldos`
+entry deleted, nothing left mounted), fstab's and GRUB's btrfs lines and
+both subvolumes, then one boot with the drive and nothing typed (OpenRC's
+default runlevel with nothing crashed or failed; `/` on `@`, `/home` on
+`@home`, swap on `p2`, `/efi` the ESP, `rootflags=subvol=@`, dracut's
+`btrfs` module, the `gentoo` entry booted), adopt twice (nothing changed),
+and a GUEST_DIR for `bs1-qemu.py` in `WORK_DIR/guest`.  PASS on Cinqcent
+2026-12-01 (placed by `pick-host`; rescue image
+`20261201.bf65165`'s test build; under `cmp-run.sh --reserve 1 10`, the disk
+on `/bkoscratch`): the install 705 s with 4 CPUs (gentoo.sh 681 s; tree
+2026-12-01, gentoo-kernel-bin 6.18.65; source builds only the allowlist's:
+avahi, grub 2.16-r2, lvm2 (grub's `device-mapper` pulls it in; no lvm
+service), installkernel, the kernel and `virtual/dist-kernel`,
+linux-firmware), SSH 27 s after power-on, 39 checks.  Then `bs1-qemu.py`
+on that GUEST_DIR (`holt-bin`'s bko-holt 0.2.6 at bf65165, `bko-bin`'s
+rustic-bko rel16, under `cmp-run.sh --reserve 14 6`): run
+`gentoo-2.18-20261201-094538`, 25 checks ok, the backup 4.2 GiB of 231,402
+files, bko-holt's boot stage `dracut --force`, `grub-install
+--efi-directory=/efi` and `grub-mkconfig`, the restored system booted by its
+`gentoo` NVRAM entry, `bs1-verify` PASS (268,180 files compared, nothing
+unexpected).  The systemd rehearsal (no `--openrc`) passed again the same
+day on the same host, its 59 checks.  Not yet run on the A100.
+
 ## Mageia: DrakX, msec and shorewall
 
 Mageia 10 (docs/design/mageia.md) installs with DrakX: GPT, a 300 MiB ESP

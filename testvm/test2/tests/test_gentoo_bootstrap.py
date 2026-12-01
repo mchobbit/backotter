@@ -77,11 +77,32 @@ class Arguments(unittest.TestCase):
         self.accepted("--detach", "S7XMNF0Y787118", "thinkpad")
         self.accepted("--inputs", "/mnt/bs1-backup/backshot1/gentoo", "BKOGENTOOTEST", "gentootest")
         self.accepted("BKOGENTOOTEST", "gentootest", env={"BKO_GENTOO_CMDLINE": "console=ttyS0,115200n8 console=tty0"})
+        # OpenRC on btrfs (--layout btrfs is --init openrc's own, and its default).
+        self.accepted("--init", "openrc", "--layout", "btrfs", "S7XMNF0Y787118", "thinkpad")
+        self.accepted("--detach", "--init", "openrc", "--layout", "btrfs", "S7XMNF0Y787118", "thinkpad")
+        self.accepted("--init", "openrc", "S7XMNF0Y787118")
+        self.accepted("--init", "systemd", "--layout", "luks-esp", "S7XMNF0Y787118")
+        self.accepted("--layout", "luks-esp", "S7XMNF0Y787118")
 
     def test_usage(self):
-        for args in ((), ("a", "b", "c"), ("--bogus", "S1"), ("-n", "S1"), ("--inputs",), ("S1", "--inputs")):
+        for args in ((), ("a", "b", "c"), ("--bogus", "S1"), ("-n", "S1"), ("--inputs",), ("S1", "--inputs"),
+                     ("--init",), ("--layout",), ("S1", "--init"), ("--init", "runit", "S1"), ("--init", "OpenRC", "S1"),
+                     ("--layout", "lvm", "S1"), ("--layout", "efi-btrfs", "S1"), ("--layout", "", "S1")):
             with self.subTest(args=args):
                 self.refused("usage: gentoo-bootstrap.sh", *args)
+
+    def test_init_and_layout_go_together(self):
+        """systemd is LUKS2 + LVM (luks-esp), OpenRC is btrfs: no other pairs."""
+        self.refused("--init openrc takes --layout btrfs", "--init", "openrc", "--layout", "luks-esp", "S1")
+        self.refused("--init systemd takes --layout luks-esp", "--init", "systemd", "--layout", "btrfs", "S1")
+        self.refused("--init systemd takes --layout luks-esp", "--layout", "btrfs", "S1")
+
+    def test_detached_run_gets_init_and_layout(self):
+        """The detached run is handed --init and --layout again (args), not
+        left to its defaults."""
+        for opt in ("--init", "--layout"):
+            with self.subTest(opt=opt):
+                self.assertRegex(TEXT, rf'(?m)^ +{opt}\) .*args\+=\("\$1" "\$2"\); shift 2 ;;$')
 
     def test_serial_is_plain(self):
         for s in ("", "a b", "../S1", "S1;reboot", "S1$(x)", "S1/2", "*"):
@@ -260,23 +281,42 @@ class Pins(unittest.TestCase):
         date = re.search(r"^GENTOO_STAGE3=(\S+)$", mb, re.M)[1]
         self.assertEqual(pinned("STAGE3"), f"stage3-amd64-systemd-{date}.tar.xz")
 
+    def test_openrc_stage3_is_make_bootstraps(self):
+        """--init openrc's stage3 is the gentoo guest's (make-bootstrap.sh's
+        GENTOO_STAGE3, the OpenRC one), staged from rebuild-inputs/gentoo."""
+        mb = (TESTVM / "make-bootstrap.sh").read_text()
+        date = re.search(r"^GENTOO_STAGE3=(\S+)$", mb, re.M)[1]
+        self.assertEqual(pinned("OPENRC_STAGE3"), f"stage3-amd64-openrc-{date}.tar.xz")
+        for name in ("STAGE3_SHA256", "STAGE3_ASC_SHA256"):
+            with self.subTest(name=name):
+                self.assertRegex(pinned("OPENRC_" + name), r"^[0-9a-f]{64}$")
+                self.assertNotEqual(pinned("OPENRC_" + name), pinned(name))
+
     def test_readme_names_the_pins(self):
         """backshot1/README.md's staging list has each pinned file with its SHA-256."""
         readme = README.read_text()
         sec = readme[readme.index("## Gentoo on the A100"):]
         sec = sec[:sec.index("\n## ", 1)]
-        stage3 = pinned("STAGE3")
+        stage3, openrc = pinned("STAGE3"), pinned("OPENRC_STAGE3")
         for name, sha in ((stage3, pinned("STAGE3_SHA256")), (stage3 + ".asc", pinned("STAGE3_ASC_SHA256")),
+                          (openrc, pinned("OPENRC_STAGE3_SHA256")), (openrc + ".asc", pinned("OPENRC_STAGE3_ASC_SHA256")),
                           (pinned("RELEASE_KEY"), pinned("RELEASE_KEY_SHA256"))):
             with self.subTest(name=name):
                 self.assertRegex(sec, rf"{re.escape(sha)}\s+{re.escape(name)}")
         self.assertIn("gentoo-bootstrap.sh --detach S7XMNF0Y787118 thinkpad", sec)
+        self.assertIn("gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 thinkpad", sec)
+        self.assertIn("/bkoscratch/rebuild-inputs/gentoo ", sec)
 
     def test_rehearsal_stages_what_readme_says(self):
         q = QEMU.read_text()
         self.assertIn('put "$HERE/../bootstrap/gentoo.sh" "$G/gentoo.sh"', q)
         self.assertIn('for f in "$STAGE3" "$STAGE3.asc" gentoo-release-key.gpg', q)
         self.assertIn("gentoo-bootstrap.sh --detach $SERIAL $HOST", q)
+        # --openrc: the OpenRC stage3 and the command line with --init openrc --layout btrfs.
+        for want in ("sed -n 's/^OPENRC_STAGE3=\\(stage3-.*\\.tar\\.xz\\)$/\\1/p'",
+                     'MODE_ARGS="--init openrc --layout btrfs"', "gentoo-bootstrap.sh --detach $MODE_ARGS $SERIAL $HOST"):
+            with self.subTest(want=want):
+                self.assertTrue(want in q, f"{want} isn't in gentoo-bootstrap-qemu.sh")
 
 
 class GentooSh(unittest.TestCase):
@@ -304,12 +344,29 @@ class GentooSh(unittest.TestCase):
             r = subprocess.run(["grep", "-q", pat, str(GENTOO_SH)])
             self.assertEqual(r.returncode, 0, pat)
 
+    def test_the_bootstraps_btrfs_check_of_gentoo_sh(self):
+        """--layout btrfs also wants a gentoo.sh that knows efi-btrfs."""
+        m = re.search(r"^\[\[ \$layout != btrfs \]\] \|\| grep -q '(.*?)' \"\$GENTOO_SH\" \|\|$", TEXT, re.M)
+        self.assertIsNotNone(m)
+        r = subprocess.run(["grep", "-q", m.group(1), str(GENTOO_SH)])
+        self.assertEqual(r.returncode, 0, m.group(1))
+
     def test_metal_fill(self):
         """The script's fill of gentoo.sh leaves no placeholder, and parses."""
-        filled = GENTOO_SH.read_text().replace("@GENTOO_INIT@", "systemd")
-        self.assertEqual(re.findall(r"@[A-Z_]+@", filled), [])
-        r = subprocess.run([BASH, "-n"], input=filled, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('sed "s/@GENTOO_INIT@/$init/" "$GENTOO_SH"', TEXT)
+        for init in ("systemd", "openrc"):
+            with self.subTest(init=init):
+                filled = GENTOO_SH.read_text().replace("@GENTOO_INIT@", init)
+                self.assertEqual(re.findall(r"@[A-Z_]+@", filled), [])
+                r = subprocess.run([BASH, "-n"], input=filled, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_bootstrap_settings_per_layout(self):
+        """What gentoo-bootstrap.sh gives gentoo.sh for each layout."""
+        self.assertIn('gentoo_layout=luks-esp root_fs=ext4\n[[ $layout != btrfs ]] || gentoo_layout=efi-btrfs root_fs=btrfs', TEXT)
+        self.assertIn("ROOT_FS=$root_fs FIRMWARE=uefi LAYOUT=$gentoo_layout", TEXT)
+        self.assertIn("btrfs) mkfs.btrfs -q -f \"$1\" ;;", function("mkfs_root"))
+        self.assertIn('mount -t vfat --mkdir "$ESP_PART" "$ROOT_MNT$ESP_DIR"', function("mount_boot"))
 
     def test_guest_fill_unchanged_where_it_matters(self):
         """make-bootstrap.sh's fill (common.sh + gentoo.sh) still parses, and
@@ -349,6 +406,250 @@ class GentooSh(unittest.TestCase):
                 self.assertEqual(conf.splitlines()[1:3], [
                     "# BackOtter's gentoo test guest (testvm/bootstrap/gentoo.sh), as the",
                     "# BackShot1 Thinkpad: binary packages first, UEFI."])
+
+
+# run_gentoo_sh's stand-ins: every command of gentoo.sh's that touches a
+# disk, the network or a chroot is a function that logs its arguments (the
+# scratch directory as @T) and, where gentoo.sh reads what it made, makes
+# that under the fake ROOT_MNT: the stage3's few files, Portage's plans and
+# vdb entries, the kernel and grub.cfg (its linux line as grub-mkconfig
+# writes it, from fstab and /etc/default/grub), lsinitrd's lists.
+HARNESS = r'''
+set -euo pipefail
+T=$1
+ROOT_MNT=$T/root GENTOO_TMP=$T/tmp LOG=$T/log
+mkdir -p "$ROOT_MNT" "$GENTOO_TMP"
+log() { local a=("$@"); a=("${a[@]//$T/@T}"); printf '%s\n' "${a[*]}" >>"$LOG"; }
+mount() { log mount "$@"; [[ " $* " != *" --mkdir "* ]] || mkdir -p "${@: -1}"; }
+umount() { log umount "$@"; }
+btrfs() { log btrfs "$@"; }
+mkfs_root() { log mkfs_root "$@"; }
+mount_boot() { log mount_boot; }
+check_root_module() { log check_root_module "$@"; }
+install_ssh_key() { log install_ssh_key "$@"; }
+finish() { log finish; }
+blkid() { local d=${*: -1}; echo "uuid-${d##*/}"; }
+cp() { log cp "$@"; : >"${*: -1}"; }
+getcap() { echo "$1 cap_net_raw=ep"; }
+nproc() { echo 7; }
+sleep() { :; }
+kill() { log kill "$@"; }
+stage3() {
+    local r=$ROOT_MNT
+    mkdir -p "$r/etc/portage" "$r/etc/conf.d" "$r/etc/init.d" "$r/usr/bin" "$r/sbin" "$r/usr/lib/systemd"
+    echo "ID='gentoo'" >"$r/etc/os-release"
+    echo 'COMMON_FLAGS="-O2 -pipe"' >"$r/etc/portage/make.conf"
+    echo 'hostname="localhost"' >"$r/etc/conf.d/hostname"
+    if [[ $STUB_INIT == openrc ]]; then : >"$r/sbin/openrc"; chmod 755 "$r/sbin/openrc"
+    else : >"$r/usr/lib/systemd/systemd"; chmod 755 "$r/usr/lib/systemd/systemd"; fi
+    : >"$r/usr/bin/ping"
+}
+curl() { log curl "$@"; }
+bsdtar() { log bsdtar "$@"; stage3; }
+tar() { log tar "$@"; stage3; }
+KV=6.18.65-gentoo-dist
+kernel() {
+    local r=$ROOT_MNT image=vmlinuz prefix=/boot cmd
+    [[ ! -e $r/etc/kernel/install.conf ]] || image=kernel
+    cmd=$(sed -n 's/^GRUB_CMDLINE_LINUX="\(.*\)"$/\1/p' "$r/etc/default/grub" | tail -n 1)
+    if grep -q 'subvol=@[[:space:]]' "$r/etc/fstab"; then
+        prefix=/@/boot
+        [[ -n ${STUB_NO_ROOTFLAGS:-} ]] || cmd="rootflags=subvol=@ $cmd"
+    elif grep -Eq '[[:space:]]/boot[[:space:]]+vfat' "$r/etc/fstab"; then prefix=""
+    fi
+    mkdir -p "$r/lib/modules/$KV" "$r/boot/grub"
+    echo k >"$r/boot/$image-$KV"
+    echo i >"$r/boot/initramfs-$KV.img"
+    printf 'menuentry gentoo {\n\tlinux\t%s/%s-%s root=UUID=uuid-root ro %s\n}\n' "$prefix" "$image" "$KV" "$cmd" >"$r/boot/grub/grub.cfg"
+}
+chroot() {
+    local r=$1 a
+    shift 3          # ROOT /usr/bin/env -i
+    while [[ $1 == [A-Z]*=* ]]; do shift; done
+    log in_gentoo "$@"
+    case $1 in
+    emerge-webrsync) mkdir -p "$r/var/db/repos/gentoo/metadata"; echo "Tue, 01 Dec 2026 00:45:00 +0000" >"$r/var/db/repos/gentoo/metadata/timestamp.chk" ;;
+    emerge)
+        shift
+        if [[ $1 == -p ]]; then
+            for a in "$@"; do [[ $a == -* ]] || echo "[binary   N    ] $a-1.0::gentoo"; done
+        else
+            for a in "$@"; do
+                [[ $a != -* ]] || continue
+                mkdir -p "$r/var/db/pkg/$a-1.0"; : >"$r/var/db/pkg/$a-1.0/BINPKGMD5"
+                [[ $a != sys-boot/grub ]] || { mkdir -p "$r/etc/default"; echo 'GRUB_DISTRIBUTOR="Gentoo"' >"$r/etc/default/grub"; }
+                [[ $a != sys-kernel/gentoo-kernel-bin ]] || kernel
+            done
+        fi ;;
+    lsinitrd)
+        if [[ $2 == -m ]]; then
+            if [[ -n ${STUB_MODULES:-} ]]; then printf '%s\n' $STUB_MODULES
+            else
+                echo base
+                if grep -q 'btrfs' "$r/etc/fstab"; then echo btrfs; else echo lvm; fi
+                [[ ! -e $r/etc/crypttab ]] || printf 'crypt\nsystemd\n'
+            fi
+        elif [[ $2 == -f ]]; then cat "$r/etc/crypttab"
+        else
+            echo "-rw-r--r-- 1 root root 1 Jan  1 00:00 etc/crypttab"
+            echo "-rwxr-xr-x 1 root root 1 Jan  1 00:00 usr/lib/systemd/systemd-cryptsetup"
+            [[ ! -e $r/etc/cryptsetup-keys.d ]] || echo "-r-------- 1 root root 1 Jan  1 00:00 etc/cryptsetup-keys.d/cryptroot.key"
+        fi ;;
+    grub-install)
+        for a in "$@"; do case $a in --efi-directory=*) mkdir -p "$r${a#*=}/EFI/gentoo" "$r${a#*=}/EFI/BOOT" ;; esac; done ;;
+    systemd-machine-id-setup) echo 0123456789abcdef0123456789abcdef >"$r/etc/machine-id" ;;
+    systemctl) case $2 in is-enabled) echo disabled ;; --version) echo "systemd 258" ;; esac ;;
+    chpasswd) cat >/dev/null ;;
+    dracut) echo "dracut 112" ;;
+    esac
+}
+'''
+
+
+def run_gentoo_sh(text, mode, **stub):
+    """gentoo.sh's TEXT (@GENTOO_INIT@ unfilled) run by bash under HARNESS's
+    stand-ins, as MODE sets it up (guest-openrc, guest-systemd: what
+    make-bootstrap.sh's common.sh gives it; metal-systemd, metal-openrc:
+    what gentoo-bootstrap.sh does).  Returns (exit status, the stand-ins'
+    log, {path: text} of every file and link under ROOT_MNT, the output)."""
+    init = "openrc" if mode.endswith("openrc") else "systemd"
+    settings = {
+        "guest-openrc": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-lvm LUKS_KEY='' GUEST_NAME=gentoo "
+                        "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vg0/root HOME_PART=/dev/vg0/home LUKS_PART='' BOOT_PART=''",
+        "guest-systemd": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=luks-esp LUKS_KEY=k3y GUEST_NAME=gentoo-systemd "
+                         "ESP_PART=/dev/vda1 SWAP_PART=/dev/vg0/swap ROOT_PART=/dev/vg0/root HOME_PART='' LUKS_PART=/dev/vda2 BOOT_PART=''",
+        "metal-systemd": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=luks-esp LUKS_KEY='' GUEST_NAME=thinkpad GENTOO_METAL=yes "
+                         "ESP_PART=/dev/nvme0n1p1 SWAP_PART=/dev/vg0/swap ROOT_PART=/dev/vg0/root HOME_PART='' LUKS_PART=/dev/nvme0n1p2 BOOT_PART=''",
+        "metal-openrc": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-btrfs LUKS_KEY='' GUEST_NAME=thinkpad GENTOO_METAL=yes "
+                        "ESP_PART=/dev/nvme0n1p1 SWAP_PART=/dev/nvme0n1p2 ROOT_PART=/dev/nvme0n1p3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
+    }[mode]
+    if mode.startswith("guest"):
+        settings += " SERVER=http://10.0.2.2:1 SERIAL_CMDLINE='console=tty0 console=ttyS0,115200n8' ROOT_PASSWORD_HASH=h"
+    else:
+        settings += " SERVER='' SERIAL_CMDLINE='' ROOT_PASSWORD_HASH='*' STAGE3=/inputs/stage3.tar.xz"
+    stubs = "".join(f"{k}={v}\n" for k, v in stub.items())
+    script = (HARNESS + f"STUB_INIT={init}\n{stubs}{settings}\n"
+              + text.replace("@GENTOO_INIT@", init))
+    with tempfile.TemporaryDirectory(prefix="gentoo-sh-") as t:
+        r = subprocess.run([BASH, "-c", script, "harness", t], capture_output=True, text=True, timeout=60,
+                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"})
+        log = Path(t, "log").read_text() if Path(t, "log").exists() else ""
+        files = {}
+        root = Path(t, "root")
+        for p in sorted(root.rglob("*")):
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                files[rel] = "-> " + os.readlink(p)
+            elif p.is_file():
+                files[rel] = p.read_text(errors="replace").replace(t, "@T")
+            else:
+                files[rel] = "/"
+    return r.returncode, log, files, (r.stdout + r.stderr).replace(t, "@T")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "GNU sed -i and stat -c")
+class GentooShRun(unittest.TestCase):
+    """gentoo.sh run whole, under run_gentoo_sh's stand-ins: the A100's
+    OpenRC-on-btrfs path, and the guests' and the systemd metal path."""
+
+    def run_mode(self, mode, **stub):
+        rc, log, files, out = run_gentoo_sh(GENTOO_SH.read_text(), mode, **stub)
+        return rc, log, files, out
+
+    def ok(self, mode, **stub):
+        rc, log, files, out = self.run_mode(mode, **stub)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertTrue(log.endswith("finish\n"), log[-500:])
+        return log, files, out
+
+    def test_every_mode_reaches_finish(self):
+        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc"):
+            with self.subTest(mode=mode):
+                self.ok(mode)
+
+    def test_btrfs_subvolumes_mounted_before_the_stage3(self):
+        log, _, _ = self.ok("metal-openrc")
+        lines = log.splitlines()
+        want = ["mkfs_root /dev/nvme0n1p3",
+                "mount -t btrfs /dev/nvme0n1p3 @T/root",
+                "btrfs subvolume create @T/root/@",
+                "btrfs subvolume create @T/root/@home",
+                "umount @T/root",
+                "mount -t btrfs -o noatime,subvol=@ /dev/nvme0n1p3 @T/root",
+                "mount -t btrfs --mkdir -o noatime,subvol=@home /dev/nvme0n1p3 @T/root/home",
+                "mount_boot"]
+        self.assertEqual(lines[:len(want)], want)
+        self.assertTrue(lines[len(want)].startswith("tar -xpJf /inputs/stage3.tar.xz "), lines[len(want)])
+
+    def test_btrfs_fstab(self):
+        _, files, _ = self.ok("metal-openrc")
+        self.assertEqual(files["etc/fstab"],
+                         "UUID=uuid-nvme0n1p1  /efi   vfat  umask=0077          0 2\n"
+                         "UUID=uuid-nvme0n1p2  none   swap  sw                  0 0\n"
+                         "UUID=uuid-nvme0n1p3  /      btrfs  defaults,noatime,subvol=@      0 0\n"
+                         "UUID=uuid-nvme0n1p3  /home  btrfs  defaults,noatime,subvol=@home  0 0\n")
+        self.assertNotIn("etc/crypttab", files)
+
+    def test_btrfs_packages_and_services(self):
+        log, files, _ = self.ok("metal-openrc")
+        merge = [ln for ln in log.splitlines() if ln.startswith("in_gentoo emerge --noreplace ") and "gentoo-kernel-bin" not in ln]
+        self.assertEqual(merge, ["in_gentoo emerge --noreplace sys-fs/btrfs-progs sys-fs/dosfstools sys-boot/grub "
+                                 "sys-boot/efibootmgr net-misc/dhcpcd sys-kernel/installkernel sys-kernel/linux-firmware "
+                                 "sys-apps/dbus net-dns/avahi"])
+        self.assertNotIn("lvm2", log)
+        self.assertNotIn("xfsprogs", log)
+        rc = [ln for ln in log.splitlines() if ln.startswith("in_gentoo rc-update")]
+        self.assertEqual(rc, [f"in_gentoo rc-update add {s} default" for s in ("sshd", "dhcpcd", "dbus", "avahi-daemon")] +
+                         ["in_gentoo rc-update show"])
+        self.assertNotIn("etc/init.d/agetty.ttyS0", files)
+        self.assertIn('hostname="thinkpad"', files["etc/conf.d/hostname"])
+        self.assertIn("in_gentoo grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram", log)
+        self.assertIn("# BackOtter's gentoo-bootstrap.sh (testvm/realworld), as its gentoo\n# test guest on btrfs:", files["etc/portage/make.conf"])
+        self.assertIn('MAKEOPTS="-j7 -l7"', files["etc/portage/make.conf"])
+        self.assertNotIn("etc/kernel/install.conf", files)
+        self.assertNotIn("sys-apps/systemd", files["etc/portage/package.use/gentoo-guest"])
+        self.assertNotIn("etc/resolv.conf", files)
+
+    def test_btrfs_boot_checks(self):
+        """grub.cfg's linux line must be /@/boot/vmlinuz-K with
+        rootflags=subvol=@, and the initramfs must have dracut's btrfs module."""
+        _, files, _ = self.ok("metal-openrc")
+        self.assertIn("\tlinux\t/@/boot/vmlinuz-6.18.65-gentoo-dist root=UUID=uuid-root ro rootflags=subvol=@ \n", files["boot/grub/grub.cfg"])
+        rc, _, _, out = self.run_mode("metal-openrc", STUB_NO_ROOTFLAGS=1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("grub.cfg's linux line has no rootflags=subvol=@", out)
+        rc, _, _, out = self.run_mode("metal-openrc", STUB_MODULES="'base lvm'")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("has no btrfs module", out)
+
+    def test_metal_pairs(self):
+        """GENTOO_METAL=yes takes systemd on luks-esp and OpenRC on efi-btrfs only."""
+        text = GENTOO_SH.read_text()
+        for init, layout in (("openrc", "luks-esp"), ("systemd", "efi-btrfs"), ("openrc", "efi-lvm")):
+            with self.subTest(init=init, layout=layout):
+                # The mode's own LAYOUT, replaced as gentoo.sh starts.
+                t = text.replace("GENTOO_METAL=${GENTOO_METAL:-no}", f"GENTOO_METAL=${{GENTOO_METAL:-no}}; LAYOUT={layout}")
+                rc, log, _, out = run_gentoo_sh(t, "metal-openrc" if init == "openrc" else "metal-systemd")
+                self.assertNotEqual(rc, 0)
+                self.assertIn(f"not {init} on {layout}", out)
+                self.assertEqual(log, "")
+
+    def test_guests_as_before(self):
+        """The guests' paths: the gentoo guest's LVM, /home on XFS, lvm in
+        boot and the serial getty; gentoo-systemd's key file; no btrfs."""
+        log, files, _ = self.ok("guest-openrc")
+        self.assertIn("mount -t ext4 /dev/vg0/root @T/root\nmount_boot\n", log)
+        self.assertIn("UUID=uuid-home  /home  xfs   defaults,noatime    0 2\n", files["etc/fstab"])
+        self.assertIn("in_gentoo rc-update add lvm boot", log)
+        self.assertIn("in_gentoo rc-update add agetty.ttyS0 default", log)
+        self.assertEqual(files["etc/init.d/agetty.ttyS0"], "-> agetty")
+        self.assertIn("in_gentoo emerge --noreplace sys-fs/lvm2 sys-fs/xfsprogs sys-fs/dosfstools sys-boot/grub "
+                      "sys-boot/efibootmgr net-misc/dhcpcd net-dns/avahi sys-kernel/installkernel\n", log)
+        self.assertNotIn("btrfs", log)
+        log, files, _ = self.ok("guest-systemd")
+        self.assertIn("mount -t ext4 /dev/vg0/root @T/root\nmount_boot\n", log)
+        self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
+        self.assertNotIn("btrfs", log)
 
 
 class Lifecycle(unittest.TestCase):

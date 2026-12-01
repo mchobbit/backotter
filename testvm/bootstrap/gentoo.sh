@@ -28,6 +28,16 @@
 # stick after this.  The part before this one (the disk, mkfs_root,
 # mount_boot, install_ssh_key, check_root_module, finish) is
 # gentoo-bootstrap.sh's, not bootstrap/common.sh's.
+# GENTOO_METAL=yes with GENTOO_INIT=openrc and LAYOUT efi-btrfs
+# (gentoo-bootstrap.sh --init openrc --layout btrfs; no guest has it): the
+# OpenRC stage3 on a real machine, the gentoo guest's install with btrfs in
+# place of LVM: a 1 GiB ESP at /efi, a swap partition, and one btrfs whose
+# subvolume @ is / and @home /home (fstab's subvol=@ and subvol=@home, with
+# the other layouts' defaults,noatime; no compression, as Gentoo's
+# handbook leaves it).  sys-fs/btrfs-progs in place of lvm2 and xfsprogs,
+# dracut's btrfs module in place of lvm, no lvm service and no getty on
+# ttyS0 (a real machine may have no serial port); grub-mkconfig names the
+# kernel /@/boot/... and puts rootflags=subvol=@ on its command line.
 #
 # Every input is checked: the stage3 by make-bootstrap.sh (gpgv), the tree's
 # snapshot by emerge-webrsync (the gentoo-release key the stage3 ships), the
@@ -90,7 +100,13 @@ allowed=$SOURCE_OK
 case $GENTOO_METAL in
 no) ;;
 yes)
-    [[ $GENTOO_INIT == systemd ]] || { echo "GENTOO_METAL=yes is gentoo-systemd's install, not $GENTOO_INIT's"; false; }
+    case $GENTOO_INIT/$LAYOUT in
+    systemd/luks-esp) ;;
+    openrc/efi-btrfs)
+        # No LVM and no XFS: btrfs-progs instead (avahi comes below).
+        PACKAGES="sys-fs/btrfs-progs sys-fs/dosfstools sys-boot/grub sys-boot/efibootmgr net-misc/dhcpcd sys-kernel/installkernel" ;;
+    *) echo "GENTOO_METAL=yes is gentoo-systemd's install (luks-esp) or OpenRC on btrfs (efi-btrfs), not $GENTOO_INIT on $LAYOUT"; false ;;
+    esac
     PACKAGES="$PACKAGES sys-kernel/linux-firmware sys-apps/dbus net-dns/avahi"
     allowed="$allowed $METAL_SOURCE_OK"
     ;;
@@ -98,7 +114,17 @@ yes)
 esac
 
 mkfs_root "$ROOT_PART"
-mount -t "$ROOT_FS" "$ROOT_PART" "$ROOT_MNT"
+if [[ $LAYOUT == efi-btrfs ]]; then
+    # The subvolumes made at the top level, then each mounted where it goes.
+    mount -t btrfs "$ROOT_PART" "$ROOT_MNT"
+    btrfs subvolume create "$ROOT_MNT/@"
+    btrfs subvolume create "$ROOT_MNT/@home"
+    umount "$ROOT_MNT"
+    mount -t btrfs -o noatime,subvol=@ "$ROOT_PART" "$ROOT_MNT"
+    mount -t btrfs --mkdir -o noatime,subvol=@home "$ROOT_PART" "$ROOT_MNT/home"
+else
+    mount -t "$ROOT_FS" "$ROOT_PART" "$ROOT_MNT"
+fi
 mount_boot
 if [[ $GENTOO_METAL == no ]]; then
     curl -fsS "$SERVER/rootfs.tar.xz" | bsdtar -xpf - --numeric-owner -C "$ROOT_MNT"
@@ -140,6 +166,8 @@ if [[ $GENTOO_METAL == no ]]; then
 else
     made_by="BackOtter's gentoo-bootstrap.sh (testvm/realworld), as its gentoo-systemd
 # test guest: binary packages first, UEFI."
+    [[ $GENTOO_INIT == systemd ]] || made_by="BackOtter's gentoo-bootstrap.sh (testvm/realworld), as its gentoo
+# test guest on btrfs: binary packages first, UEFI."
     make_jobs=$(nproc)
 fi
 cat >>"$ROOT_MNT/etc/portage/make.conf" <<EOF
@@ -196,6 +224,13 @@ UUID=$(uuid "$SWAP_PART")  none   swap  sw                  0 0
 UUID=$(uuid "$ROOT_PART")  /      $ROOT_FS  defaults,noatime    0 1
 UUID=$(uuid "$HOME_PART")  /home  xfs   defaults,noatime    0 2
 EOF
+elif [[ $LAYOUT == efi-btrfs ]]; then
+    cat >"$ROOT_MNT/etc/fstab" <<EOF
+UUID=$(uuid "$ESP_PART")  /efi   vfat  umask=0077          0 2
+UUID=$(uuid "$SWAP_PART")  none   swap  sw                  0 0
+UUID=$(uuid "$ROOT_PART")  /      btrfs  defaults,noatime,subvol=@      0 0
+UUID=$(uuid "$ROOT_PART")  /home  btrfs  defaults,noatime,subvol=@home  0 0
+EOF
 else
     cat >"$ROOT_MNT/etc/fstab" <<EOF
 UUID=$(uuid "$ESP_PART")  /boot  vfat  umask=0077          0 2
@@ -231,11 +266,15 @@ printf 'root:%s\n' "$ROOT_PASSWORD_HASH" | in_gentoo chpasswd -e
 
 if [[ $GENTOO_INIT == openrc ]]; then
     # OpenRC: the Thinkpad's services (lvm in boot, for lvm2[lvm]), and a
-    # getty on the serial console.
-    ln -sfn agetty "$ROOT_MNT/etc/init.d/agetty.ttyS0"
-    printf 'baud="115200"\nterm_type="vt100"\n' >"$ROOT_MNT/etc/conf.d/agetty.ttyS0"
-    in_gentoo rc-update add lvm boot
-    for s in sshd dhcpcd dbus avahi-daemon agetty.ttyS0; do in_gentoo rc-update add $s default; done
+    # getty on the serial console.  efi-btrfs: neither.
+    services="sshd dhcpcd dbus avahi-daemon"
+    if [[ $LAYOUT != efi-btrfs ]]; then
+        ln -sfn agetty "$ROOT_MNT/etc/init.d/agetty.ttyS0"
+        printf 'baud="115200"\nterm_type="vt100"\n' >"$ROOT_MNT/etc/conf.d/agetty.ttyS0"
+        in_gentoo rc-update add lvm boot
+        services="$services agetty.ttyS0"
+    fi
+    for s in $services; do in_gentoo rc-update add $s default; done
 else
     # systemd: sshd, DHCP on the wired NIC by networkd, DNS by resolved (its
     # stub resolv.conf, linked at the end); the serial getty comes from
@@ -272,7 +311,7 @@ cat >>"$ROOT_MNT/etc/default/grub" <<EOF
 GRUB_CMDLINE_LINUX="$SERIAL_CMDLINE$LUKS_CMDLINE"
 GRUB_TIMEOUT=2
 EOF
-efi=/efi; [[ $LAYOUT == efi-lvm ]] || efi=/boot
+case $LAYOUT in efi-lvm|efi-btrfs) efi=/efi ;; *) efi=/boot ;; esac
 if [[ $GENTOO_INIT == systemd ]]; then
     mkdir -p "$ROOT_MNT/etc/kernel"
     printf 'layout=grub\ninitrd_generator=dracut\nuki_generator=none\n' >"$ROOT_MNT/etc/kernel/install.conf"
@@ -287,13 +326,21 @@ kv=${mods[0]##*/}
 # The kernel's name in /boot: installkernel's own script calls it
 # vmlinuz-KV; under systemd's kernel-install, its 90-compat.install plugin
 # (layout grub) calls it kernel-KV, which grub-mkconfig finds as well.  On
-# an ESP that is /boot, grub.cfg's paths are the ESP's own (/kernel-KV).
+# an ESP that is /boot, grub.cfg's paths are the ESP's own (/kernel-KV);
+# with / in btrfs's @, the filesystem's (/@/boot/vmlinuz-KV), and
+# rootflags=subvol=@ on the command line.
 image=vmlinuz; [[ $GENTOO_INIT == openrc ]] || image=kernel
+boot_path='(/boot)?' root_module=lvm
+[[ $LAYOUT != efi-btrfs ]] || boot_path=/@/boot root_module=btrfs
 for f in $image-$kv initramfs-$kv.img; do [[ -s $ROOT_MNT/boot/$f ]] || { echo "no /boot/$f"; false; }; done
-grep -Eq "^[[:space:]]*linux[[:space:]]+(/boot)?/$image-$kv " "$ROOT_MNT/boot/grub/grub.cfg" || { echo "grub.cfg has no $kv"; false; }
+grep -Eq "^[[:space:]]*linux[[:space:]]+$boot_path/$image-$kv " "$ROOT_MNT/boot/grub/grub.cfg" || { echo "grub.cfg has no $kv"; false; }
+if [[ $LAYOUT == efi-btrfs ]]; then
+    grep -Eq "^[[:space:]]*linux[[:space:]].* rootflags=subvol=@( |\$)" "$ROOT_MNT/boot/grub/grub.cfg" ||
+        { echo "grub.cfg's linux line has no rootflags=subvol=@"; false; }
+fi
 # Not grep -q: lsinitrd, cut off by its exit, would fail the pipe.
 in_gentoo lsinitrd -m "/boot/initramfs-$kv.img" >"$GENTOO_TMP/modules"
-grep -x lvm "$GENTOO_TMP/modules" >/dev/null || { echo "initramfs-$kv.img has no lvm module"; false; }
+grep -x $root_module "$GENTOO_TMP/modules" >/dev/null || { echo "initramfs-$kv.img has no $root_module module"; false; }
 if [[ -n $LUKS_PART ]]; then
     for m in crypt systemd; do
         grep -x $m "$GENTOO_TMP/modules" >/dev/null || { echo "initramfs-$kv.img has no $m module"; false; }

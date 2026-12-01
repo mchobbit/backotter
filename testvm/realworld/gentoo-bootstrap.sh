@@ -8,13 +8,19 @@
 # NVRAM entry of its own, gentoo-kernel-bin by installkernel[dracut,grub],
 # binary packages from Gentoo's 23.0 binhost.  bs1-adopt's family S
 # (bs1-luks) then makes it unlock from the backup drive, with no unlock code
-# of its own.  As root, on the stick (never on an installed system):
+# of its own.  Or, with --init openrc --layout btrfs, the gentoo guest's
+# OpenRC install with btrfs in place of LVM (LAYOUT efi-btrfs in gentoo.sh;
+# below).  As root, on the stick (never on an installed system):
 #
-#   gentoo-bootstrap.sh [--detach] [--inputs DIR] SERIAL [HOSTNAME]
+#   gentoo-bootstrap.sh [--detach] [--init systemd|openrc] [--layout luks-esp|btrfs]
+#                       [--inputs DIR] SERIAL [HOSTNAME]
 #
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the stick's, not the backup drive's
 #   HOSTNAME  the installed system's host name, default thinkpad
+#   --init    systemd (the default: LUKS2 holding LVM, --layout luks-esp)
+#             or openrc (btrfs, --layout btrfs); --layout is the init's own
+#             and may be left out
 #   --inputs  the directory with the stage3 (default <drive>/backshot1/gentoo)
 #   --detach  in the background, past a dropped SSH connection: the log, pid
 #             and exit status in /run/bko-gentoo/ (install.log, pid, exit;
@@ -69,6 +75,21 @@
 # in DIR/old-partuuids until a run gets that far, so a run that wiped the
 # disk and then failed leaves the earlier system's entries to the next.
 #
+# --init openrc --layout btrfs: the gentoo guest's OpenRC stage3 (the same
+# date, OPENRC_STAGE3 below, from /bkoscratch/rebuild-inputs/gentoo) and its
+# packages, with btrfs-progs in place of lvm2 and xfsprogs, and for the
+# hardware and BackShot1 linux-firmware and dbus beside its avahi; dhcpcd,
+# sshd and avahi-daemon in OpenRC's default runlevel.  No LUKS and no
+# passphrase (keys/disk-passphrase isn't read).  The disk:
+#   p1  1 GiB ESP, FAT32 labelled EFI, /efi (umask=0077): GRUB
+#       (EFI/gentoo/grubx64.efi, the NVRAM entry "gentoo" first in
+#       BootOrder; and EFI/BOOT/BOOTX64.EFI)
+#   p2  4 GiB swap
+#   p3  the rest, btrfs, its subvolume @ the root (/boot with the kernels
+#       and dracut's initramfs in it) and @home /home, both
+#       defaults,noatime (no compression); GRUB's linux line
+#       /@/boot/vmlinuz-K ... rootflags=subvol=@
+#
 # BKO_GENTOO_CMDLINE (unset on a real machine): kernel arguments before
 # rd.luks.uuid on GRUB's line.  The QEMU rehearsal sets "console=ttyS0,115200n8
 # console=tty0": the kernel's log on its serial port, and the passphrase
@@ -83,18 +104,23 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-USAGE="usage: gentoo-bootstrap.sh [--detach] [--inputs DIR] SERIAL [HOSTNAME]"
+USAGE="usage: gentoo-bootstrap.sh [--detach] [--init systemd|openrc] [--layout luks-esp|btrfs] [--inputs DIR] SERIAL [HOSTNAME]"
 BACKUP_LABEL=mybig512
 # make-bootstrap.sh's GENTOO_STAGE3, the systemd one (test2's
 # test_gentoo_bootstrap.py checks that they agree).
 STAGE3=stage3-amd64-systemd-20261108T170107Z.tar.xz
 STAGE3_SHA256=8007e84c9190485a25f79f93d0c9438edbdc63d7b76d4462cb80ab9672af72ef
 STAGE3_ASC_SHA256=c77d8b28093f8bb05bb8ab9ce9cdf584828b5fe57511b16c5b433aff098edcb4
+# --init openrc: the OpenRC one of the same date, the gentoo guest's.
+OPENRC_STAGE3=stage3-amd64-openrc-20261108T170107Z.tar.xz
+OPENRC_STAGE3_SHA256=fe50987651f7c116c2403571d4ba364b81c6dd9552c3a9a1d1380ba62f408b2c
+OPENRC_STAGE3_ASC_SHA256=6dfe4645fa1284c53b2bf2c3ccb921c73615e63a717a97cba30a02c4ca6799ab
 RELEASE_KEY=gentoo-release-key.gpg
 RELEASE_KEY_SHA256=af00969b4ed25c80615c023d6228721a02cf630383a4f959d3950a1815db333e
 ESP_SIZE=1GiB
 ROOT_SIZE=64G
 SWAP_SIZE=4G
+SWAP_PART_SIZE=4GiB             # --layout btrfs: the swap partition
 STATE=/run/bko-gentoo
 MNT=$STATE/mnt                  # a private tmpfs: nothing under it reaches other namespaces
 ROOT_MNT=$MNT/root              # the new system, as gentoo.sh's ROOT_MNT
@@ -138,17 +164,32 @@ part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
 # --- Arguments ------------------------------------------------------------------------
 detach=no
 inputs=""
+init=systemd
+layout=""
 pos=()
 args=()       # the arguments but --detach, for the detached run
 while [[ $# -gt 0 ]]; do
     case $1 in
         --detach) detach=yes; shift ;;
         --inputs) [[ $# -ge 2 ]] || die "$USAGE"; inputs=$2; args+=("$1" "$2"); shift 2 ;;
+        --init) [[ $# -ge 2 && -n $2 ]] || die "$USAGE"; init=$2; args+=("$1" "$2"); shift 2 ;;
+        --layout) [[ $# -ge 2 && -n $2 ]] || die "$USAGE"; layout=$2; args+=("$1" "$2"); shift 2 ;;
         -*) die "$USAGE" ;;
         *) pos+=("$1"); args+=("$1"); shift ;;
     esac
 done
 [[ ${#pos[@]} -ge 1 && ${#pos[@]} -le 2 ]] || die "$USAGE"
+case $init in systemd|openrc) ;; *) die "$USAGE" ;; esac
+case $layout in ""|luks-esp|btrfs) ;; *) die "$USAGE" ;; esac
+if [[ $init == systemd ]]; then
+    [[ ${layout:=luks-esp} == luks-esp ]] || die "--init systemd takes --layout luks-esp (LUKS2 holding LVM), not $layout"
+else
+    [[ ${layout:=btrfs} == btrfs ]] || die "--init openrc takes --layout btrfs, not $layout"
+    STAGE3=$OPENRC_STAGE3 STAGE3_SHA256=$OPENRC_STAGE3_SHA256 STAGE3_ASC_SHA256=$OPENRC_STAGE3_ASC_SHA256
+fi
+# What gentoo.sh is given: its LAYOUT and ROOT_FS.
+gentoo_layout=luks-esp root_fs=ext4
+[[ $layout != btrfs ]] || gentoo_layout=efi-btrfs root_fs=btrfs
 SERIAL=${pos[0]}
 HOSTNAME_=${pos[1]:-thinkpad}
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
@@ -277,6 +318,9 @@ for t in sha256sum gpgv tar xz cryptsetup pvcreate vgcreate lvcreate vgchange pv
     mkfs.ext4 mkfs.vfat mkswap swapon blkid lsblk findmnt efibootmgr chroot udevadm nproc getent; do
     command -v "$t" >/dev/null || die "the stick has no $t"
 done
+if [[ $layout == btrfs ]]; then
+    for t in mkfs.btrfs btrfs; do command -v "$t" >/dev/null || die "the stick has no $t"; done
+fi
 say "stick: kernel $(uname -r), $(nproc) CPUs"
 getent ahosts distfiles.gentoo.org >/dev/null || die "distfiles.gentoo.org doesn't resolve: the install needs the stick's wired network (the tree, the binhost)"
 
@@ -290,10 +334,13 @@ if [[ -z $drive ]]; then
 fi
 KEYS=$drive/backshot1/keys
 KEY=$KEYS/disk-passphrase
-for f in "$KEY" "$KEYS/authorized_keys" "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub"; do
+# --layout btrfs has no LUKS: no passphrase to read.
+keyfiles=("$KEY")
+[[ $layout == luks-esp ]] || keyfiles=()
+for f in "${keyfiles[@]}" "$KEYS/authorized_keys" "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub"; do
     [[ -s $f ]] || die "no $f"
 done
-check_passphrase "$KEY"
+[[ $layout != luks-esp ]] || check_passphrase "$KEY"
 [[ -n $inputs ]] || inputs=$drive/backshot1/gentoo
 for f in "$STAGE3" "$STAGE3.asc" "$RELEASE_KEY"; do [[ -f $inputs/$f ]] || die "no $inputs/$f"; done
 [[ -f $GENTOO_SH ]] || die "no $GENTOO_SH (testvm/bootstrap/gentoo.sh) beside this script"
@@ -301,6 +348,8 @@ for f in "$STAGE3" "$STAGE3.asc" "$RELEASE_KEY"; do [[ -f $inputs/$f ]] || die "
 if ! grep -q '^GENTOO_METAL=\${GENTOO_METAL:-no}' "$GENTOO_SH" || ! grep -q "^GENTOO_INIT='@GENTOO_INIT@'" "$GENTOO_SH"; then
     die "$GENTOO_SH isn't a bootstrap/gentoo.sh that knows GENTOO_METAL"
 fi
+[[ $layout != btrfs ]] || grep -q '^    openrc/efi-btrfs)$' "$GENTOO_SH" ||
+    die "$GENTOO_SH isn't a bootstrap/gentoo.sh that knows LAYOUT efi-btrfs (--layout btrfs)"
 sha256_is() { [[ $(sha256sum <"$1" | cut -d' ' -f1) == "$2" ]] || die "$1 doesn't have the pinned SHA-256 $2"; }
 sha256_is "$inputs/$STAGE3" "$STAGE3_SHA256"
 sha256_is "$inputs/$STAGE3.asc" "$STAGE3_ASC_SHA256"
@@ -310,7 +359,11 @@ gpgv --keyring "$inputs/$RELEASE_KEY" "$inputs/$STAGE3.asc" "$inputs/$STAGE3" 2>
 say "inputs verified in $inputs; the drive at $drive"
 
 DISK=$(find_disk "$SERIAL" "$drive") || exit 1
-ESP_PART=$(part 1) LUKS_PART=$(part 2)
+if [[ $layout == luks-esp ]]; then
+    ESP_PART=$(part 1) LUKS_PART=$(part 2)
+else
+    ESP_PART=$(part 1) SWAP_PART=$(part 2) ROOT_PART=$(part 3) LUKS_PART=""
+fi
 say "target: $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
 
 # --- Wipe -----------------------------------------------------------------------------
@@ -318,7 +371,7 @@ unmount_all
 release_disk || die "can't release what's open on $DISK"
 mounted=$(lsblk -lnpo NAME,MOUNTPOINTS "$DISK" | awk 'NF > 1' || true)
 [[ -z $mounted ]] || die "something on $DISK is still mounted: $(paste -sd ';' - <<<"$mounted")"
-! [[ -e /dev/mapper/$MAP ]] || die "/dev/mapper/$MAP is open, and not on $DISK"
+[[ $layout != luks-esp ]] || ! [[ -e /dev/mapper/$MAP ]] || die "/dev/mapper/$MAP is open, and not on $DISK"
 say "erasing $DISK"
 lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL "$DISK"
 # The old partitions' GUIDs: firmware entries that name them go below.  On
@@ -337,6 +390,7 @@ dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors - 2048)) count=2048 conv=fsync
 blockdev --rereadpt "$DISK" 2>/dev/null || true
 udevadm settle
 
+if [[ $layout == luks-esp ]]; then
 say "partitioning: ESP $ESP_SIZE, LUKS2 the rest"
 sfdisk -q "$DISK" <<EOF
 label: gpt
@@ -361,6 +415,19 @@ lvcreate -q -y -L "$SWAP_SIZE" -n swap "$VG"
 udevadm settle
 # shellcheck disable=SC2034  # ROOT_PART: read by gentoo.sh
 ROOT_PART=/dev/$VG/root SWAP_PART=/dev/$VG/swap
+else
+say "partitioning: ESP $ESP_SIZE, swap $SWAP_PART_SIZE, btrfs the rest"
+sfdisk -q "$DISK" <<EOF
+label: gpt
+size=$ESP_SIZE, type=uefi
+size=$SWAP_PART_SIZE, type=swap
+type=linux
+EOF
+udevadm settle
+for _ in $(seq 20); do [[ -b $ESP_PART && -b $SWAP_PART && -b $ROOT_PART ]] && break; sleep 1; udevadm settle; done
+[[ -b $ESP_PART && -b $SWAP_PART && -b $ROOT_PART ]] || die "no $ESP_PART, $SWAP_PART and $ROOT_PART after partitioning"
+for p in "$ESP_PART" "$SWAP_PART" "$ROOT_PART"; do dd if=/dev/zero of="$p" bs=1M count=4 conv=fsync status=none; done
+fi
 mkswap -q "$SWAP_PART"
 swapon "$SWAP_PART"
 
@@ -369,7 +436,7 @@ swapon "$SWAP_PART"
 # the functions, for this disk and ROOT_MNT.
 # shellcheck disable=SC2034  # read by gentoo.sh
 {
-ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=luks-esp
+ROOT_FS=$root_fs FIRMWARE=uefi LAYOUT=$gentoo_layout
 LUKS_KEY=""                    # the guest's key file; none here
 GUEST_NAME=$HOSTNAME_
 ROOT_PASSWORD_HASH='*'         # root's password locked: SSH by key only
@@ -380,10 +447,18 @@ STAGE3=$inputs/$STAGE3
 GENTOO_METAL=yes
 GENTOO_TMP=$STATE/tmp          # emerge -p's plans, lsinitrd's lists: not the stick's /tmp
 }
-mkfs_root() { mkfs.ext4 -q -F "$1"; }
+mkfs_root() {
+    case $ROOT_FS in
+        ext4) mkfs.ext4 -q -F "$1" ;;
+        btrfs) mkfs.btrfs -q -f "$1" ;;
+    esac
+}
+# The ESP: /boot over LUKS (luks-esp), /efi beside btrfs (efi-btrfs).
+ESP_DIR=/boot
+[[ $layout != btrfs ]] || ESP_DIR=/efi
 mount_boot() {
     mkfs.vfat -F 32 -n EFI "$ESP_PART" >/dev/null
-    mount -t vfat --mkdir "$ESP_PART" "$ROOT_MNT/boot"
+    mount -t vfat --mkdir "$ESP_PART" "$ROOT_MNT$ESP_DIR"
 }
 check_root_module() {
     compgen -G "$1/kernel/fs/$ROOT_FS/$ROOT_FS.ko*" >/dev/null ||
@@ -410,9 +485,13 @@ mount --make-private "$MNT"
 mkdir "$ROOT_MNT"
 rm -rf "$GENTOO_TMP"
 mkdir -m 700 "$GENTOO_TMP"
-sed "s/@GENTOO_INIT@/systemd/" "$GENTOO_SH" >"$STATE/gentoo-filled.sh"
+sed "s/@GENTOO_INIT@/$init/" "$GENTOO_SH" >"$STATE/gentoo-filled.sh"
 ! grep -n '@[A-Z_][A-Z_]*@' "$STATE/gentoo-filled.sh" || die "gentoo.sh has placeholders left unfilled"
-say "gentoo.sh (GENTOO_INIT=systemd, GENTOO_METAL=yes) into $ROOT_MNT"
+if [[ $layout == luks-esp ]]; then
+    say "gentoo.sh (GENTOO_INIT=$init, GENTOO_METAL=yes) into $ROOT_MNT"
+else
+    say "gentoo.sh (GENTOO_INIT=$init, LAYOUT=$gentoo_layout, GENTOO_METAL=yes) into $ROOT_MNT"
+fi
 t0=$SECONDS
 # shellcheck source=/dev/null  # testvm/bootstrap/gentoo.sh, filled in
 source "$STATE/gentoo-filled.sh"
@@ -421,21 +500,29 @@ say "gentoo.sh took $(( SECONDS - t0 )) s"
 
 # --- What it made, then the target closed -------------------------------------------
 say "the installed system"
-echo "crypttab: $(cat "$ROOT_MNT/etc/crypttab")"
+[[ $layout != luks-esp ]] || echo "crypttab: $(cat "$ROOT_MNT/etc/crypttab")"
 echo "fstab:"; sed 's/^/  /' "$ROOT_MNT/etc/fstab"
 grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$ROOT_MNT/boot/grub/grub.cfg" | sed 's/^[[:space:]]*/grub.cfg: /'
-ls "$ROOT_MNT/boot" "$ROOT_MNT/boot/EFI"
+ls "$ROOT_MNT/boot" "$ROOT_MNT$ESP_DIR/EFI"
 echo "hostname: $(cat "$ROOT_MNT/etc/hostname")"
 [[ ! -e $ROOT_MNT/etc/cryptsetup-keys.d ]] || die "the system has /etc/cryptsetup-keys.d"
+if [[ $layout == luks-esp ]]; then
 # The passphrase in no file of the new system's /etc, /root or /boot (read
 # by grep from the key file: never a command line).
 leaks=$(grep -rlaF -f "$KEY" "$ROOT_MNT/etc" "$ROOT_MNT/root" "$ROOT_MNT/boot" 2>/dev/null || true)
 [[ -z $leaks ]] || die "the passphrase is in $(paste -sd ' ' - <<<"$leaks")"
+else
+    # The btrfs: its subvolumes, and what each mount is.
+    btrfs subvolume list "$ROOT_MNT"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS -R "$ROOT_MNT" | sed 's/^/mount: /'
+fi
 sync
 unmount_all
 swapoff "$SWAP_PART"
+if [[ $layout == luks-esp ]]; then
 vgchange -q -a n "$VG" >/dev/null
 cryptsetup close "$MAP"
+fi
 rmdir "$MNT"
 
 # --- NVRAM ----------------------------------------------------------------------------
@@ -477,7 +564,12 @@ mline=$(grep -E "^Boot$main" <<<"$ev" | tr 'A-F' 'a-f' || true)
 rm -f "$ledger"
 sync
 
+if [[ $layout == luks-esp ]]; then
 say "Gentoo is on $DISK: $BOOT_LABEL is Boot$main, first in BootOrder; $MAP and $VG are closed"
 echo "At the first boot, systemd asks for $MAP's passphrase on the screen (the US layout);"
 echo "then bs1-adopt (family S) makes the next ones unlock from $BACKUP_LABEL."
+else
+say "Gentoo (OpenRC, btrfs @ and @home) is on $DISK: $BOOT_LABEL is Boot$main, first in BootOrder"
+echo "It boots with nothing typed: then bs1-adopt, as for any other system."
+fi
 echo "BKO-GENTOO-INSTALL-OK"

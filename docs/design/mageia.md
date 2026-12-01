@@ -558,6 +558,62 @@ Chopin): every test passes and no golden plan moved
   usage, the ISO pin, the key read only by path; the dracut drop-in on bash
   4); test_bs1_slackware's column count is 12 now.
 
+## Rehearsed (2026-12-01, QEMU only)
+
+All three rehearsals PASS, after four fixes found by them. Nothing ran on
+the A100, mybig512 or the rescue stick. Placed by `testvm/pick-host`
+(chopin, cinqcent, cage), each under `cmp-run.sh --reserve`; TEST_IMG
+`backotter-live-linux-dev.20261201.bf65165-amd64.img`; bko-holt M3's
+static build (`bko-holt 0.2.6`, sha256 `dbed9368…c9c0a5`: bda2080d only
+touches BIOS) beside holt-bin's rustic-bko (rel16).
+
+| Rehearsal | Host | Result |
+|---|---|---|
+| `mageia-bootstrap-qemu.sh` (plain) | chopin | run 1 FAIL (`sshd-keygen@rsa` failed), run 2 **PASS**: install 246 s (urpmi 106 s from the cache; 795 s and 664 s uncached), 1345 packages, NVRAM boot, adopt twice ("allowed already", no file changed) |
+| `mageia-bootstrap-qemu.sh --luks` | cinqcent | run 1 FAIL (`/` opened as `luks-UUID`), run 2 FAIL (the passphrase in lightdm.log), run 3 **PASS**: typed boot, adopt family S twice, drive boot UNLOCK=drive 35 s after power-on, no-drive boot typed (attended), the passphrase in no argv/environ, log or file |
+| `bs1-qemu.py --nic-slot2` on `mageia10` | cage | run 1 FAIL (source never answered), run 2 FAIL (5 unexpected files), run 3 **PASS** (`mageia-10-20261201-082958`, verify 0 unexpected), then a plain reboot of the restored guest: 0 unexpected |
+
+What the rehearsals settled and fixed:
+
+- **The NIC *Check* (Risks, "harddrake and shorewall on new hardware"):
+  settled, SSH is refused.** bs1-qemu.py's q35 puts the card in slot 4
+  (`enp0s4`, after its USB controller and NVMe), vm-run's in slot 2
+  (`enp0s2`, the name the guest's shorewall `interfaces` has). The card was
+  in no zone and shorewall's `all all REJECT` answered every SYN to 22 with
+  a RST. bs1-qemu.py has `--nic-slot2` now (the card first, `addr=0x2`), for
+  this guest only; the A100 keeps its card, and the bootstrap writes the
+  name the stick sees.
+- **sshd-keygen raced at the first boot.** `sshd-keygen@rsa` and `@ecdsa`
+  start together and Mageia's `sshd-keygen` makes every missing type in
+  each, so one failed ("Generating SSH2 RSA host key: [FAILED]"), a failed
+  unit. mageia-bootstrap.sh now runs `ssh-keygen -A` in the target after
+  the fixed ed25519 key, as DrakX's install has its keys.
+- **Mageia's dracut isn't host-only, so crypttab wasn't in the initrd**
+  (M8 assumed it was). `rd.luks.uuid` then opened `/` as `luks-UUID`,
+  `systemd-cryptsetup@crypt_root` failed after the switch, and adopt
+  recorded `luks-UUID`. The drop-in now adds `install_items+="
+  /etc/crypttab "`, and the script stops if an initrd has no `crypt_root`
+  line. With it the volume is `crypt_root` throughout, as the brief wants.
+- **The rehearsal typed into lightdm.** type-luks-passphrase.py's later
+  rounds landed in the greeter, which logs what it is given as a user name,
+  so the passphrase was in `/var/log/lightdm/lightdm.log`. A rehearsal
+  artifact (a person types once, at the prompt), fixed in
+  mageia-bootstrap-qemu.sh: the typer stops when the serial console shows
+  `Finished Cryptography Setup for crypt_root`.
+- **bs1-manifest (the spec's list, by a reboot):** the restore's first boot
+  and a plain reboot of the restored guest changed the same five paths.
+  `etc/issue`, `etc/issue.net` (mandriva-everytime), `harddrake2/kernel`
+  and `harddrake2/xorg` come back with the same bytes and new mtimes
+  (`MAGEIA_REMADE`); `harddrake2/previous_hw` has other bytes at each boot
+  (`MAGEIA_EXPECTED`). Only on a baseline with `etc/mageia-release`. No
+  msec file, no sshd_config append, no resolv.conf.
+- **The M8 risks:** `urpmi --urpmi-root` in the live chroot imported
+  mageia-repos-keys and chose defaults without asking; `shorewall check`
+  in the chroot passed; initscripts' `network` with dhcpcd brought the NIC
+  up at the first boot; lightdm left no failed unit; `mdmonitor` failed at
+  every boot (noted, as on DrakX's install), `lm_sensors` didn't. The
+  mirror list answered every time.
+
 ## Why
 
 - **DistroWatch #32** (*Check*: not from Mageia's sources), and the largest
@@ -1216,10 +1272,10 @@ LUKS passphrase (install/any.pm:948-953; fs/dmcrypt.pm:106-109), but
 
 **QEMU rehearsals, before the A100:**
 
-- `bs1-qemu.py --virtio` on `mageia10`, and `--luks-typed --luks-off` on
-  `mageia10-luks` (testvm/realworld/backshot1/bs1-qemu.py:44-57, 309-324).
-  It has no guest list, so no change is needed. `--virtio` only if the
-  generic initrd lacks NVMe, which it shouldn't.
+- `bs1-qemu.py --nic-slot2` on `mageia10` (PASS 2026-12-01: NVMe was
+  fine, so no `--virtio`; `--nic-slot2` because shorewall names the card:
+  Rehearsed), and `--luks-typed --luks-off` on `mageia10-luks`
+  (testvm/realworld/backshot1/bs1-qemu.py:44-57, 309-324).
 - `mageia-bootstrap-qemu.sh [--luks]`, modelled on pika-bootstrap-qemu.sh.
   It boots the rescue image with a blank NVMe (serial BKOMGATEST), a USB
   drive holding the inputs and keys, and fresh OVMF vars without Secure
@@ -1286,7 +1342,7 @@ commit ([[work-on-main]]). Nothing is pushed until the user says so.
   may reconfigure X, KMS and the kernel command line at its first boot, and
   show 25 s dialogs. And shorewall's `interfaces` names the source's NIC
   (`net enp1s0 detect`, drakx-net shorewall.pm): a NIC with another name is
-  in no zone, so SSH is probably blocked (*Check*). bko-holt doesn't change
+  in no zone, so SSH is blocked (settled 2026-12-01: Rehearsed). bko-holt doesn't change
   either, since that is Mageia's own behaviour ([[restore-fidelity-first]]);
   load's plan notes both. BackShot1 restores onto the same A100, so it
   should find nothing.

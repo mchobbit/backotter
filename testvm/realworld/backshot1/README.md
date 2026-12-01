@@ -846,13 +846,16 @@ stick needs its wired network.  Its header says all it does.  INPUTS_DIR
 SHA-512; urpmi's downloads are kept in `backshot1/mageia/urpmi-cache` for
 a rerun, each run's log in `install-DATE-exitRC.log`.  The ISO and its
 signed sum are in Chopin's `/bkoscratch/rebuild-inputs/mageia10`
-(4,584,060,928 bytes):
+(4,584,060,928 bytes), and on the Mac in `~/Downloads` (its signed
+`.sha512.gpg` checked there 2026-12-01 with Mageia's release key, B210 76A0
+CBE4 D93D 66A9 D08D 835E 41F4 EDCA 7A90):
 
     11ffc1b21ca684fbd0ab42b6da69aee92c1fff65f89f317d9202d7d0f590aabd2b48e65ae6551f0e8009261e8152b3d797b47db07bbe0e865b3af58a10ca24d1  Mageia-10-Live-Xfce-x86_64.iso
 
 With the drive mounted at `/mnt/bs1-backup` on the stick (`STICK` the
 address `find-rescue` saved), from the Mac's checkout:
 
+    # or: cat ~/Downloads/Mageia-10-Live-Xfce-x86_64.iso | ssh backotter@STICK ... (the same sh -c "cat >...")
     ssh m@chopin.local 'cat /bkoscratch/rebuild-inputs/mageia10/Mageia-10-Live-Xfce-x86_64.iso' |
       ssh backotter@STICK 'sudo mkdir -p /mnt/bs1-backup/backshot1/mageia && sudo sh -c "cat >/mnt/bs1-backup/backshot1/mageia/Mageia-10-Live-Xfce-x86_64.iso"'
     ssh backotter@STICK 'sudo tee /mnt/bs1-backup/backshot1/mageia/mageia-bootstrap.sh >/dev/null' <testvm/realworld/mageia-bootstrap.sh
@@ -898,8 +901,23 @@ over SSH as above, the same command line with the rehearsal's serial
 then the disk from NVRAM: plain, one boot with `bs1-adopt` twice; `--luks`,
 a typed boot with adopt twice, a boot with the drive and nothing typed
 (`UNLOCK=drive`) and one without it.  urpmi's downloads are kept between
-rehearsals in `URPMI_CACHE`.  Not yet rehearsed; not yet run on the A100.
-`bs1-qemu.py` on the `mageia10` guest needs no option of its own.
+rehearsals in `URPMI_CACHE`.  Rehearsed 2026-12-01, both PASS (plain on
+Chopin, `--luks` on Cinqcent; an install takes about 4 min with urpmi's
+cache, 13 without); not yet run on the A100.  The rehearsals added
+`ssh-keygen -A` to the install (sshd-keygen's instances race at the first
+boot) and crypttab to the initrd by `install_items` (Mageia's dracut isn't
+host-only; without it `/` opens as `luks-UUID`).  The rehearsal's typer
+stops once the console shows crypt_root open, since later rounds land in
+lightdm's greeter, which logs them.
+
+`bs1-qemu.py --nic-slot2` on the `mageia10` guest: PASS 2026-12-01 on Cage
+(`--reserve 12 6`), and a plain reboot of the restored guest after it
+changed nothing unexpected.  `--nic-slot2` puts the card where vm-run has it
+(`enp0s2`): the guest's shorewall names its card, and as `enp0s4` it is in no
+zone and SSH is refused.  bs1-manifest knows Mageia's boot churn (a baseline
+with `etc/mageia-release`): `etc/issue`, `etc/issue.net`,
+`harddrake2/kernel` and `harddrake2/xorg` written again with the same
+bytes, `harddrake2/previous_hw` with other bytes.
 
 ## BigLinux: Timeshift's snapshots and systemd-swap
 
@@ -1604,7 +1622,9 @@ baseline taken before this has no attributes, and only the rest is compared.
 
 `bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR` runs these same scripts on a
 test guest, as three boots: source, rescue, restored.  `--bios` is for a guest
-that doesn't boot by UEFI, `--virtio` for one whose initramfs has no NVMe driver.
+that doesn't boot by UEFI, `--virtio` for one whose initramfs has no NVMe driver,
+`--nic-slot2` for one whose firewall names its network card as vm-run's slot
+2 gives it (`enp0s2`: mageia10's shorewall).
 
 **Where to run one.**  On any amd64 farm host that caches the guest, not
 just Chopin and Cinqcent, where the rehearsals below ran by habit.  Place it

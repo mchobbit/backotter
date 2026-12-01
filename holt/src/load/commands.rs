@@ -2678,8 +2678,8 @@ impl Builder<'_> {
         let offset = num(&seg, "offset").unwrap_or(0);
         if let Some(have) = self.layout.device(under).and_then(|v| num(v, "size_bytes")) {
             match num(&seg, "size") {
-                Some(size) if have < offset + size => {
-                    self.problems.push(format!("{under}: its kept LUKS2 header's data segment needs {} bytes, and the partition here has {have}", offset + size));
+                Some(size) if have < offset.saturating_add(size) => {
+                    self.problems.push(format!("{under}: its kept LUKS2 header's data segment needs {} bytes, and the partition here has {have}", offset.saturating_add(size)));
                 }
                 None if have <= offset => {
                     self.problems.push(format!("{under}: its kept LUKS2 header's data segment starts at {offset} bytes, past the partition here ({have} bytes)"));
@@ -3459,8 +3459,9 @@ pub(crate) const EXT_SETTABLE: [&str; 30] = [
 /// per block) descriptor blocks, less the ceil(ceil(blocks / bpg) / per
 /// block) the filesystem itself has, both counting groups from block 0, not
 /// from the first data block (1 with 1 KiB blocks).  None without
-/// `resize_inode`, and for 0 reserved: mke2fs takes a resize= that reserves
-/// none as no request, and refuses one that isn't past the size.
+/// `resize_inode`, for 0 reserved (mke2fs takes a resize= that reserves
+/// none as no request, and refuses one that isn't past the size), and for
+/// figures whose BLOCKS would be past 2^64 (a crafted dump's).
 pub(crate) fn resize_for(c: &Value) -> Option<u64> {
     let has = |f: &str| {
         c.get("features")
@@ -3482,7 +3483,7 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
         return None;
     }
     let d = n.div_ceil(bpg).div_ceil(gdpb);
-    Some((d + r) * gdpb * bpg)
+    d.checked_add(r)?.checked_mul(gdpb)?.checked_mul(bpg)
 }
 
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
@@ -3550,7 +3551,8 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     }
     if let (Some(b), Some(n)) = (num(c, "block_size"), num(c, "blocks")) {
         a.push(dev.to_string());
-        a.push(format!("{}k", b * n / 1024));
+        // In u128: a crafted dump's blocks times block size can't wrap.
+        a.push(format!("{}k", u128::from(b) * u128::from(n) / 1024));
     } else {
         a.push(dev.to_string());
     }
@@ -11249,6 +11251,17 @@ mod tests {
         assert_eq!(resize_for(&none), None);
         let off = crate::json::parse(r#"{"block_size": 4096, "blocks": 32768, "blocks_per_group": 32768, "reserved_gdt_blocks": 7, "features": []}"#).unwrap();
         assert_eq!(resize_for(&off), None);
+        // ext-audit 011: a crafted dump's blocks near 2^64: no resize= past
+        // 2^64 blocks, and the size argument not wrapped round.
+        let huge = crate::json::parse(&format!(
+            r#"{{"type": "ext4", "block_size": 4096, "blocks": {}, "blocks_per_group": 32768, "reserved_gdt_blocks": 1024, "features": ["resize_inode"]}}"#,
+            u64::MAX
+        ))
+        .unwrap();
+        assert_eq!(resize_for(&huge), None);
+        let a = mke2fs("/dev/x", &huge);
+        assert!(!a.iter().any(|x| x.contains("resize=")), "{a:?}");
+        assert_eq!(a.last().map(String::as_str), Some("73786976294838206460k"));
     }
 
     #[test]

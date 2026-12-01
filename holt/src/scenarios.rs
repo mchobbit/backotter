@@ -14002,6 +14002,21 @@ fn snapcore_fde_guest() {
             .starts_with("vda5: its kept LUKS2 header's data segment needs 1000016777215 bytes")),
         "{p:?}"
     );
+    // ext-audit 011: an offset and size past 2^64 bytes is the most
+    // there is, still too big, not wrapped round to a small need.
+    let huge = crate::json::parse(&v.compact().replace(
+        "\"size\":\"dynamic\"",
+        &format!("\"size\":\"{}\"", u64::MAX),
+    ))
+    .unwrap();
+    let p = snapcore_plan(&huge, &kf).problems;
+    assert!(
+        p.iter().any(|x| x.starts_with(&format!(
+            "vda5: its kept LUKS2 header's data segment needs {} bytes",
+            u64::MAX
+        ))),
+        "{p:?}"
+    );
     let text = |b: &crate::load::commands::Built, st: Stage| {
         b.stage(st).iter().map(Cmd::shell).collect::<String>()
     };
@@ -16063,6 +16078,24 @@ fn kdelinux_load_problems() {
         Value::UInt(1 << 40),
     );
     assert!(has(&kdelinux_plan(&v, &[]), "the image files take"));
+    // ext-audit 011: image sizes summing past 2^64 bytes are the most
+    // there is, still too big, not wrapped round to a small total.
+    let mut v = base.clone();
+    for i in ["0", "1"] {
+        kdelinux_set(
+            &mut v,
+            &["boot", "sysupdate", "kdelinux", "images", i],
+            "size",
+            Value::UInt(u64::MAX),
+        );
+    }
+    assert!(has(
+        &kdelinux_plan(&v, &[]),
+        &format!(
+            "the image files take 16 EiB ({} bytes), more than",
+            u64::MAX
+        )
+    ));
     // An active systemd-homed home.
     let mut v = base.clone();
     let mut ms = arr(&v, &["storage", "mounts"]).to_vec();

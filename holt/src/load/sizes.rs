@@ -50,11 +50,11 @@ fn needs(c: &Value) -> Option<(u64, String)> {
                 .or_else(|| u(c, "data_offset_bytes"))?;
             match seg.and_then(|s| u(s, "size")) {
                 Some(n) => Some((
-                    off + n,
+                    off.saturating_add(n),
                     format!("LUKS container (payload {} at {})", human(n), human(off)),
                 )),
                 None => Some((
-                    off + 512,
+                    off.saturating_add(512),
                     format!("LUKS container (payload at {})", human(off)),
                 )),
             }
@@ -63,7 +63,7 @@ fn needs(c: &Value) -> Option<(u64, String)> {
         // device smaller); 0.90's: the size each member gives the array.
         "linux_raid_member" => match (u(c, "data_offset_bytes"), u(c, "data_size_bytes")) {
             (Some(off), Some(n)) if n > 0 => Some((
-                off + n,
+                off.saturating_add(n),
                 format!("md member (data {} at {})", human(n), human(off)),
             )),
             _ => u(c, "component_size_bytes")
@@ -77,7 +77,8 @@ fn needs(c: &Value) -> Option<(u64, String)> {
         "iso9660" => None,
         "" => None,
         k => {
-            let b = u(c, "size_bytes").or_else(|| Some(u(c, "blocks")? * u(c, "block_size")?))?;
+            let b = u(c, "size_bytes")
+                .or_else(|| Some(u(c, "blocks")?.saturating_mul(u(c, "block_size")?)))?;
             Some((b, k.to_string()))
         }
     }
@@ -142,7 +143,8 @@ pub fn problems(v: &Value) -> Vec<Problem> {
             geli(&mut out, d);
             for k in ["partitions", "label_partitions"] {
                 for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
-                    let size = u(p, "size_bytes").or_else(|| u(p, "sectors").map(|n| n * sector));
+                    let size = u(p, "size_bytes")
+                        .or_else(|| u(p, "sectors").map(|n| n.saturating_mul(sector)));
                     check(
                         &mut out,
                         p.get("name").and_then(Value::as_str).unwrap_or("?"),
@@ -429,6 +431,49 @@ mod tests {
         .unwrap();
         assert!(problems(&v).is_empty());
         let v = parse(&format!(r#"{{"storage": {{"disks": [{{"name": "ram0", "kind": "ram", "size_bytes": 4096, "content": {}}}]}}}}"#, ext4(4096))).unwrap();
+        assert!(problems(&v).is_empty());
+    }
+
+    /// ext-audit 011: a crafted dump whose sizes add or multiply past
+    /// 2^64 bytes (a LUKS2 segment's offset and size, an md member's data
+    /// offset and size, blocks times block size, a partition's sectors)
+    /// is held to the largest size there is, so it is reported, not
+    /// wrapped round to a small one (nor a panic in a debug build).
+    #[test]
+    fn sizes_past_u64_are_too_big() {
+        let max = u64::MAX;
+        for c in [
+            format!(
+                r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "16777216", "size": "{max}"}}]}}"#
+            ),
+            format!(r#"{{"type": "crypto_LUKS", "data_offset_bytes": {max}}}"#),
+            format!(
+                r#"{{"type": "linux_raid_member", "metadata": "1.2", "data_offset_bytes": 1048576, "data_size_bytes": {max}}}"#
+            ),
+            format!(
+                r#"{{"type": "ext4", "block_size": 4096, "blocks": {}}}"#,
+                max / 2
+            ),
+        ] {
+            let p = problems(&dump(28 * M, &c, ""));
+            assert_eq!(p.len(), 1, "{c}: {p:?}");
+            assert_eq!(p[0].code, ProblemCode::LayoutInconsistent, "{c}");
+            assert!(
+                p[0].contains(&format!("({max} bytes), bigger than vda1 itself")),
+                "{}",
+                p[0]
+            );
+        }
+        // A partition of more sectors than bytes there are: the largest
+        // size, so what it holds fits.
+        let v = parse(&format!(
+            r#"{{"storage": {{"disks": [{{"name": "vda", "size_bytes": {}, "logical_sector_size": 4096, "content": null,
+                "partitions": [{{"name": "vda1", "sectors": {}, "content": {}}}]}}]}}}}"#,
+            32 * M,
+            max / 2,
+            ext4(4096)
+        ))
+        .unwrap();
         assert!(problems(&v).is_empty());
     }
 }

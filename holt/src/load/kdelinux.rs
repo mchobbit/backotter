@@ -470,11 +470,13 @@ impl Builder<'_> {
 
     /// The image files against the btrfs's partition: an image that
     /// can't fit is a problem (the generic fit check counts bytes used).
+    /// Sizes past 2^64 bytes (a crafted dump's) are the most there is, not
+    /// wrapped round.
     fn kdelinux_fit(&mut self, k: &Value) {
         let total: u64 = objs(k.get("images"))
             .iter()
             .filter_map(|i| i.get("size").and_then(Value::as_u64))
-            .sum();
+            .fold(0, u64::saturating_add);
         let Some(mut dev) = s(k, "top_device").map(|d| self.kname(&d)) else {
             return;
         };
@@ -496,7 +498,7 @@ impl Builder<'_> {
             d.parts
                 .iter()
                 .find(|p| p.name == dev)
-                .map(|p| p.sectors * d.sector_size.max(512))
+                .map(|p| p.sectors.saturating_mul(d.sector_size.max(512)))
         });
         if let Some(p) = part.filter(|&p| total > p) {
             self.problems.push(format!(

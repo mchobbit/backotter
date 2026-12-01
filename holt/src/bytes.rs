@@ -850,8 +850,9 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     sha256_read(&mut File::open(path)?)
 }
 
-/// `sha256_file`'s reading: R to its end, a MiB at a time.
-fn sha256_read(r: &mut impl Read) -> std::io::Result<String> {
+/// `sha256_file`'s reading: R to its end, a MiB at a time (EINTR
+/// retried).
+pub(crate) fn sha256_read(r: &mut impl Read) -> std::io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {

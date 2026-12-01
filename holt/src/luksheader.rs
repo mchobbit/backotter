@@ -293,16 +293,38 @@ fn luks_magic(p: &std::path::Path) -> bool {
 
 /// Whether the file at PATH is the header the dump kept (its SHA-256):
 /// None when it is, else why not.  Hashed a MiB at a time, never held
-/// whole (ext-audit 015); a link at PATH is followed, as ever.
+/// whole (ext-audit 015); a link at PATH is followed, as ever.  Only a
+/// regular file: PATH comes from the dump's `file`, and a device or FIFO
+/// (`../../dev/zero`, a link to a disk) reports no size and never ends,
+/// so it is refused before it is opened; and no more than `HEADER_MAX`
+/// bytes are read whatever happens to the file meanwhile.
 pub fn check_file(path: &str, h: &Value) -> Option<String> {
+    use std::io::Read;
     let want = h.get("sha256").and_then(Value::as_str).unwrap_or("");
     let p = std::path::Path::new(path);
+    let size = |m: &std::fs::Metadata| {
+        if !m.is_file() {
+            Some(format!("{path}: not a regular file"))
+        } else if m.len() > HEADER_MAX {
+            Some(format!("{path}: more than {HEADER_MAX} bytes"))
+        } else {
+            None
+        }
+    };
     let sha = match std::fs::metadata(p) {
         Err(e) => return Some(format!("{path}: {e}")),
-        Ok(m) if m.len() > HEADER_MAX => {
-            return Some(format!("{path}: more than {HEADER_MAX} bytes"));
+        Ok(m) => {
+            if let Some(why) = size(&m) {
+                return Some(why);
+            }
+            std::fs::File::open(p).and_then(|f| {
+                let m = f.metadata()?;
+                if let Some(why) = size(&m) {
+                    return Err(std::io::Error::other(why));
+                }
+                crate::bytes::sha256_read(&mut f.take(HEADER_MAX))
+            })
         }
-        Ok(_) => crate::bytes::sha256_file(p),
     };
     match sha {
         Err(e) => Some(format!("{path}: {e}")),
@@ -596,5 +618,35 @@ mod tests {
             sys.warnings()
         );
         assert!(!std::path::Path::new(&path).exists());
+    }
+
+    /// A device or FIFO (the dump's `file` as `../../dev/zero`, or a link
+    /// to one) or a directory: refused before it is read, so plan building
+    /// never hangs on it or reads a disk (ext-audit 015).
+    #[test]
+    fn check_file_reads_regular_files_only() {
+        let t = Tree::new("luksheader-notfile");
+        let h = crate::json::parse(r#"{"sha256": "00"}"#).unwrap();
+        let fifo = t.p("/fifo.img").to_string_lossy().into_owned();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let zero = t.p("/zero.img").to_string_lossy().into_owned();
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let dir = t.p("/hdr").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [&fifo, &zero, &"/dev/zero".to_string(), &dir] {
+            assert_eq!(
+                check_file(f, &h),
+                Some(format!("{f}: not a regular file")),
+                "{f}"
+            );
+        }
+        // A regular file still gets as far as its hash.
+        let file = t.p("/h.img").to_string_lossy().into_owned();
+        std::fs::write(&file, b"x").unwrap();
+        assert!(check_file(&file, &h).unwrap().contains("SHA-256 differs"));
     }
 }

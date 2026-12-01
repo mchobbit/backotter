@@ -70,16 +70,20 @@ def qemu_on(port, proc="/proc"):
 
 
 def listening(port):
-    """True when something listens on PORT (a bind to it fails; TIME_WAIT doesn't count)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("0.0.0.0", port))
-        return False
-    except OSError:
-        return True
-    finally:
-        s.close()
+    """True when something listens on PORT (a bind to it fails; TIME_WAIT doesn't count).
+    Both 0.0.0.0 and 127.0.0.1 are tried: on Linux the first fails for a listener on
+    any address, but BSD/macOS SO_REUSEADDR lets a wildcard bind past a listener on
+    127.0.0.1 alone."""
+    for addr in ("0.0.0.0", "127.0.0.1"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((addr, port))
+        except OSError:
+            return True
+        finally:
+            s.close()
+    return False
 
 
 def busy(port):

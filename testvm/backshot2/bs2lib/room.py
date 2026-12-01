@@ -11,8 +11,9 @@ its peak is at most HoltTest1's.  A source with no row: bs2's figures.
 A slimmed source (bs2lib/slim.py: its full room is over the small hosts'
 ceiling) takes its own measured room, SLIM_SIZES (testvm/backshot2/
 slim-sizes.tsv: a real tier 1 case's peak on the slimmed source, measured on
-the hosts), when the row's recipe is slim.RECIPE; else the full guest's, as
-before.  So it lands on whichever hosts its slimmed room allows.
+the hosts), when the row's recipe is slim.RECIPE or one whose room stands for
+it (slim.ROOM_RECIPES); else the full guest's, as before.  So it lands on
+whichever hosts its slimmed room allows.
 
 A source's room is its largest case's: one that backs up its own tree (content
 drift, or N snapshots) into the share in its RAM disk.  A case whose backup is
@@ -106,12 +107,12 @@ def full_of(source, path=SIZES):
 
 def slim_row(source, slim_path=None):
     """SOURCE's slim-sizes.tsv row when bs2 slims it and the row was measured on this
-    recipe (slim.RECIPE), else None."""
+    recipe (slim.RECIPE) or one whose room stands for it (slim.ROOM_RECIPES), else None."""
     from . import slim as SL
     if not SL.slimmed(source):
         return None
     row = slim_table(slim_path).get(source)
-    return row if row and row["recipe"] == SL.RECIPE else None
+    return row if row and row["recipe"] in SL.ROOM_RECIPES else None
 
 
 def of(source, path=SIZES, slim_path=None):

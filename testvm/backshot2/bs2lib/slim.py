@@ -32,19 +32,41 @@ remount of its read-only root for the step, put back after), the boot chain (/bo
 /efi, the ESP, /usr/share/grub, plymouth's theme, the kernels and their modules and
 initramfs: old kernels stay, see OLD_KERNELS), /etc, /home, /root, /srv (where the A7
 content recipes plant), /var/srv and /var/home (ABRoot's), /var/lib/abroot/etc (each
-root's /etc), and bko-holt's own logs.  One exception, made by a distro tool and not
-by a path: `snap remove` deletes the removed snaps' own mount and service units in
-/etc/systemd/system (snapd's state, not configuration; SNAP_ETC_UNITS).
+root's /etc), and bko-holt's own logs.  Two exceptions, each made by a distro tool and
+not by a path: `snap remove` deletes the removed snaps' own mount and service units in
+/etc/systemd/system (snapd's state, not configuration; SNAP_ETC_UNITS), and `systemctl
+mask` masks the maintenance timers of MASKED that are enabled (a link to /dev/null in
+/etc/systemd/system each, on the root it boots; slim.json's masked).
+
+Masked timers (MASKED, recipe 2).  A Persistent timer that the guest's image left
+overdue fires within its RandomizedDelaySec of every boot: of the prepared source and
+of every restored disk drawn from it (the preparation's boots end before it fires, so
+its backup keeps the image's stale stamp).  pikaos4's xfs_scrub_all.timer (stamp
+2026-11-14, a minute's delay) scrubs the root, and xfs_scrub exits 1 on a warning: a
+case with content drift plants a name with a newline (/srv/bs2/c, content.py), which
+xfs_scrub warns of ("Unicode name ... contains control characters"), so its restored
+disk's scrub fails (xfs_scrub_media@-.service), as the source's would with that content,
+and whether its boot state caught it was timing: case pikaos4-2da6440cc5e9c84b's,
+read 12 s after its login prompt, did (bs2all-20261128-101037 H3-pikaos-scrub; read
+100 s after, every time).  Masked in the preparation, it runs on no boot of the source
+or of a case, and the mask is part of the source each case backs up and restores.  It
+frees nothing, so the room measured on recipe 1 stands (ROOM_RECIPES).
 
 RECIPE is the step's version: it is part of a slimmed source's generation (SUFFIX), so
 a change here re-prepares every slimmed source, and rows of slim-sizes.tsv measured on
-another recipe aren't taken (room.py)."""
+a recipe not in ROOM_RECIPES aren't taken (room.py)."""
 
 import json
 import re
 
-RECIPE = 1
+RECIPE = 2
 SUFFIX = f"+slim{RECIPE}"
+# The recipes whose measured room (slim-sizes.tsv's recipe column) stands for RECIPE's:
+# recipe 2 only masks timers (MASKED), which frees nothing.
+ROOM_RECIPES = (1, 2)
+# Maintenance timers masked when enabled ("Masked timers" above): overdue in the image,
+# each runs a job within a minute of every boot that a case's content can fail.
+MASKED = ("xfs_scrub_all.timer",)
 FULL_FAT = ("ubuntu26-luks", "kinoite44", "garuda")
 # copland's, cage's and czerny's cmp-run.sh --ceiling (DISK MEM, GiB) on 2026-11-24/25.
 SMALL_CEILING = (9.0, 10.1)
@@ -355,6 +377,15 @@ fonts() {
     how "CJK and Noto's script and display families"
     if [ -z "$R" ] && command -v fc-cache >/dev/null; then fc-cache -f >/dev/null 2>&1 && how "fc-cache -f"; fi
 }
+# The timers of MASKED that are enabled: masked (systemctl mask), from the next boot on.
+masked() {
+    local t
+    command -v systemctl >/dev/null || return 0
+    for t in $MASKED; do
+        [ "$(systemctl is-enabled "$t" 2>/dev/null)" = enabled ] || continue
+        if systemctl mask "$t" >/dev/null 2>&1; then say "note masked $t"; else err "mask $t"; fi
+    done
+}
 firmware() {
     local d rd
     for d in "$R/usr/lib/firmware" "$R/lib/firmware"; do
@@ -413,6 +444,7 @@ for R in "" ${OTHER:+"$OTHER"}; do
     FWDONE=""; MEASURE="/usr/lib/firmware /lib/firmware"; run firmware firmware
 done
 R=""
+MASKED="@MASKED@"; masked
 sync
 rm -f "$PICKS"
 if [ -n "$OTHER" ]; then umount "$OTHER" || err "abroot: umount $OTHER"; rmdir "$OTHER" "${OTHER%/*}" 2>/dev/null; fi
@@ -435,7 +467,7 @@ def script(source):
     """The slim step's sh script for SOURCE (ht1.sh's HT_SOURCE_PREP)."""
     return (SCRIPT.replace("@RECIPE@", str(RECIPE)).replace("@SOURCE@", source)
             .replace("@NEVER_CASE@", _never_case()).replace("@SNAP_ETC_UNITS@", SNAP_ETC_UNITS)
-            .replace("@DU_FS@", ",".join(DU_FS)))
+            .replace("@DU_FS@", ",".join(DU_FS)).replace("@MASKED@", " ".join(MASKED)))
 
 
 def full_over_small(source, path=None):
@@ -465,7 +497,7 @@ _LINE = re.compile(r"^SLIM (\S+) (.*)$")
 def parse(text):
     """slim.json's body from the script's output (ht1.sh's logs/source-prep.txt)."""
     out = {"recipe": None, "source": None, "state_before": None, "failed_before": [], "used_before": None,
-           "used_after": None, "used_du": [], "steps": [], "notes": [], "errors": [], "refused": []}
+           "used_after": None, "used_du": [], "steps": [], "notes": [], "errors": [], "refused": [], "masked": []}
     for line in text.splitlines():
         m = _LINE.match(line.rstrip())
         if not m:
@@ -494,6 +526,8 @@ def parse(text):
             out["steps"].append({"step": w[0], "root": w[1], "freed": freed, "how": " ".join(w[3:])})
         elif kind == "note":
             out["notes"].append(rest)
+            if w[:1] == ["masked"] and len(w) == 2:
+                out["masked"].append(w[1])
         elif kind == "error":
             out["errors"].append(rest)
         elif kind == "refused":

@@ -251,6 +251,62 @@ class Output(unittest.TestCase):
         self.assertEqual(r["state_after"], "degraded")
 
 
+class Masked(unittest.TestCase):
+    """The maintenance timers the step masks (MASKED), bs2all-20261128-101037 H3-pikaos-scrub:
+    pikaos4's image leaves xfs_scrub_all.timer (Persistent, RandomizedDelaySec=60) overdue,
+    so it fires within a minute of every boot of the prepared source and of the restored
+    disk, and xfs_scrub fails on a content case's newline name (a warning, exit 1);
+    whether the boot state caught it was timing (pikaos4-2da6440cc5e9c84b "restored
+    degraded xfs_scrub_all.service ...")."""
+
+    def setUp(self):
+        self.text = SL.script("pikaos4")
+
+    def test_xfs_scrub_all_is_masked(self):
+        self.assertIn("xfs_scrub_all.timer", SL.MASKED)
+        self.assertGreaterEqual(SL.RECIPE, 2)           # a slimmed source masked is another source
+        self.assertIn("masked", self.text.split("say \"used after")[0])
+        self.assertNotIn("@MASKED@", self.text)
+
+    @unittest.skipUnless(shutil.which("sh"), "no sh")
+    def test_only_an_enabled_timer_is_masked_by_systemctl(self):
+        with tempfile.TemporaryDirectory() as t:
+            log = f"{t}/calls"
+            with open(f"{t}/systemctl", "w") as f:
+                f.write(f"""#!/bin/sh
+echo "$*" >> {log}
+case "$1 $2" in
+    "is-enabled xfs_scrub_all.timer") echo enabled ;;
+    "is-enabled "*) echo disabled; exit 1 ;;
+esac
+exit 0
+""")
+            os.chmod(f"{t}/systemctl", 0o755)
+            prelude = "\n".join(l for l in self.text.splitlines() if l.startswith(("say()", "err()")))
+            prog = f"""set -u
+ERR=0
+{prelude}
+{function(self.text, "masked")}
+MASKED="xfs_scrub_all.timer e2scrub_all.timer"
+masked
+echo "ERR=$ERR"
+"""
+            out = subprocess.run(["sh", "-c", prog], text=True, capture_output=True,
+                                 env=dict(os.environ, PATH=f"{t}:{os.environ['PATH']}"))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("SLIM note masked xfs_scrub_all.timer", out.stdout)
+            self.assertNotIn("masked e2scrub_all.timer", out.stdout)
+            self.assertIn("ERR=0", out.stdout)
+            with open(log) as f:
+                calls = f.read().splitlines()
+            self.assertIn("mask xfs_scrub_all.timer", calls)
+            self.assertNotIn("mask e2scrub_all.timer", calls)
+
+    def test_record_keeps_what_was_masked(self):
+        text = OUT.format(r=SL.RECIPE) + "SLIM note masked xfs_scrub_all.timer\n"
+        self.assertEqual(SL.record(text, "running\n", "anduinos2")["masked"], ["xfs_scrub_all.timer"])
+
+
 ROWS = ("source\trecipe\td\tmem\tt1_s\tused_before_mib\tused_after_mib\tprep_mib\ttools_mib\tmeasured\n"
         f"vanilla3\t{SL.RECIPE}\t12\t4\t400\t20000\t9000\t2000\t2000\tx\n"
         f"anduinos2\t{SL.RECIPE + 1}\t5\t4\t200\t-\t-\t-\t-\tanother recipe\n"
@@ -274,6 +330,11 @@ class Room(unittest.TestCase):
         self.assertEqual(RM.of("vanilla3"), (12, 4))           # its measured, slimmed room
         self.assertEqual(RM.full_of("vanilla3"), (30, 4))      # HoltTest1's
         self.assertEqual(RM.of("anduinos2"), RM.full_of("anduinos2"))   # measured on another recipe
+        # A recipe that frees no more (ROOM_RECIPES) keeps an earlier recipe's rows.
+        r = SL.RECIPE
+        with mock.patch.object(SL, "RECIPE", r + 2), mock.patch.object(SL, "ROOM_RECIPES", (r + 1, r + 2)):
+            self.assertEqual(RM.of("vanilla3"), RM.full_of("vanilla3"))   # its row's recipe isn't one of them
+            self.assertEqual(RM.of("anduinos2"), (5, 4))                    # its row's is
         self.assertEqual(RM.of("garuda"), (20, 4))             # full fat: ram-sizes.tsv's
         self.assertEqual(RM.of("mint22"), (17, 4))             # not measured yet: the full guest's
         self.assertEqual(RM.need("vanilla3"), (12, 4))
@@ -292,7 +353,7 @@ class Room(unittest.TestCase):
             rows = RM.slim_table()
             for s, row in rows.items():
                 self.assertTrue(SL.slimmed(s), s)
-                self.assertEqual(row["recipe"], SL.RECIPE, s)
+                self.assertIn(row["recipe"], SL.ROOM_RECIPES, s)
                 self.assertGreaterEqual(row["d"], 2, s)
                 self.assertGreaterEqual(row["mem"], 4, s)
                 self.assertTrue(row["measured"], s)

@@ -196,12 +196,21 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         let path = format!("{}/{file}", dir.trim_end_matches('/'));
         let made = {
             use std::os::unix::fs::DirBuilderExt;
-            let p = sys.p(&dir);
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&p)
-                .and_then(|()| own_private_dir(&p))
+            // Without its trailing '/': "DIR/" would have the lstat follow
+            // a link at DIR.
+            let d = dir.trim_end_matches('/');
+            let p = sys.p(d);
+            if matches!(d.rsplit('/').next(), Some("" | "." | "..") | None) {
+                Err(std::io::Error::other(
+                    "its last part isn't a directory's name (/, . or ..)",
+                ))
+            } else {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&p)
+                    .and_then(|()| own_private_dir(&p))
+            }
         };
         if let Err(e) = made {
             sys.warn(format!(
@@ -570,10 +579,15 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&real, t.p("/hdrlink")).unwrap();
-        let mut dirs = vec![(
-            "/hdrlink",
-            "not a directory (a symbolic link is refused)".to_string(),
-        )];
+        let link = "not a directory (a symbolic link is refused)".to_string();
+        let name = "its last part isn't a directory's name (/, . or ..)".to_string();
+        let mut dirs = vec![
+            ("/hdrlink", link.clone()),
+            // A trailing '/' doesn't get a link past the lstat.
+            ("/hdrlink/", link.clone()),
+            ("/hdrlink//", link),
+            ("/hdrlink/.", name),
+        ];
         if crate::sys::euid() == 0 {
             let other = t.p("/other");
             std::fs::create_dir(&other).unwrap();

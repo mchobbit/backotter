@@ -195,13 +195,13 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         let file = file_name(uuid, &n);
         let path = format!("{}/{file}", dir.trim_end_matches('/'));
         let made = {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            use std::os::unix::fs::DirBuilderExt;
             let p = sys.p(&dir);
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&p)
-                .and_then(|()| std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)))
+                .and_then(|()| own_private_dir(&p))
         };
         if let Err(e) = made {
             sys.warn(format!(
@@ -253,6 +253,34 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         }
     }
     out
+}
+
+/// P, made or there already, as the header files' directory: a real
+/// directory (not a link) of bko-holt's effective user, made 0700 through
+/// its own descriptor, which must be the lstat's (dev, ino): nothing is
+/// chmodded through a link, and no header lands where another user can
+/// read it (ext-audit 004).
+fn own_private_dir(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let l = std::fs::symlink_metadata(p)?;
+    if !l.file_type().is_dir() {
+        return Err(std::io::Error::other(
+            "not a directory (a symbolic link is refused)",
+        ));
+    }
+    let me = crate::sys::euid();
+    if l.uid() != me {
+        return Err(std::io::Error::other(format!(
+            "owned by uid {}, not bko-holt's {me}",
+            l.uid()
+        )));
+    }
+    let f = std::fs::File::open(p)?;
+    let m = f.metadata()?;
+    if (m.dev(), m.ino()) != (l.dev(), l.ino()) {
+        return Err(std::io::Error::other("it changed while being checked"));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(0o700))
 }
 
 /// `storage.luks_headers`' entry for the device DEV, when its header is kept.
@@ -509,6 +537,80 @@ mod tests {
             "{:?}",
             sys.warnings()
         );
+    }
+
+    /// A --luks-header-dir that is a link, or another user's directory:
+    /// said, nothing chmodded, no header (ext-audit 004).
+    #[test]
+    fn header_dir_must_be_our_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("luksheader-dir");
+        let img = crate::probe::luks::sample::luks2(
+            "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a",
+            "ubuntu-data-enc",
+        );
+        t.file("/dev/vda5", &img);
+        let c = crate::probe::probe_all(&crate::bytes::MemSource(img.clone()))[0].to_json();
+        let disks = vec![
+            Obj::new()
+                .set("name", "vda")
+                .set(
+                    "partitions",
+                    vec![
+                        Obj::new()
+                            .set("name", "vda5")
+                            .set("path", "/dev/vda5")
+                            .set("content", c)
+                            .build(),
+                    ],
+                )
+                .build(),
+        ];
+        let real = t.p("/real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&real, t.p("/hdrlink")).unwrap();
+        let mut dirs = vec![(
+            "/hdrlink",
+            "not a directory (a symbolic link is refused)".to_string(),
+        )];
+        if crate::sys::euid() == 0 {
+            let other = t.p("/other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::chown(&other, Some(65534), Some(65534)).unwrap();
+            dirs.push(("/other", "owned by uid 65534, not bko-holt's 0".to_string()));
+        } else {
+            eprintln!("header_dir_must_be_our_own: not root, another user's directory not tried");
+        }
+        for (d, why) in dirs {
+            let sys = Sys::new(
+                t.root(),
+                Box::new(Backup {
+                    root: t.root().to_path_buf(),
+                }),
+                true,
+            );
+            let opts = Options {
+                keep: vec!["vda5".into()],
+                dir: Some(d.into()),
+            };
+            assert!(capture(&sys, &[&disks], &[], &opts).is_empty(), "{d}");
+            assert_eq!(
+                sys.warnings(),
+                [format!(
+                    "vda5: can't make {d} for its LUKS2 header ({why}): load can't keep it"
+                )],
+                "{d}"
+            );
+            let target = std::fs::canonicalize(t.p(d)).unwrap();
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "{d}");
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{d}"
+            );
+        }
     }
 
     /// A header past `sha256_file`'s MiB reads is kept with its size and

@@ -10,7 +10,7 @@ Usage: vm-store init ROOT --role mirror|cache [--cap SIZE --floor SIZE]
        vm-store fetch GUEST[@VID]...
        vm-store link GUEST[@VID]... | --all [--offline] [--dry-run]
        vm-store relink-caches [GUEST...] [--hosts NAME,...] [--existing] [--offline] [--dry-run] [--json]
-       vm-store gc [--dry-run] [--json]
+       vm-store gc [--keep N|all] [--prune-only] [--dry-run] [--json]
        vm-store list [GUEST] [--source NAME] [--json]
        vm-store status [--farm] [--json]
        vm-store verify [--where local|bigfoot] [GUEST...] [--json]

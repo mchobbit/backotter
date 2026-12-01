@@ -51,8 +51,9 @@ vm-store relink-caches [GUEST...] [--hosts NAME,...] [--existing] [--offline] [-
 vm-store ensure GUEST[@VID]          # prints the guest folder made of that version
 vm-store fetch GUEST...              # the same, printing nothing (prefetch)
 vm-store link GUEST[@VID]... | --all # caches: point vms/GUEST at that version (default latest)
-vm-store gc [--keep N|all] [--dry-run]   # drop old versions (VM_STORE_KEEP); caches: then make room,
-                                     # least recently ensured first; the mirror: only what Bigfoot holds
+vm-store gc [--keep N|all] [--prune-only] [--dry-run]   # drop old versions (VM_STORE_KEEP); caches:
+                                     # then make room, least recently ensured first (not with
+                                     # --prune-only); the mirror: only what Bigfoot holds
 vm-store list [GUEST] [--source chopin]
 vm-store status
 vm-store status --farm [--json]      # Chopin: each cache host's vms/ against latest
@@ -237,15 +238,18 @@ An object a kept version also names never goes.  On the mirror the
 manifests stay (the history; `list` says `pruned here`), each with a
 `VID.pruned` record written before its objects go: `verify` then counts
 those objects as `pruned`, `verify --where bigfoot` doesn't call Bigfoot's
-copies extra, and `latest` never moves to such a version (`--set-latest`
-of it is refused: publish a new generation instead).  A cache keeps its
-manifests anyway.
+copies extra but does report one of their objects Bigfoot no longer
+holds (the only copy is gone), and `latest` never moves to such a version
+(`--set-latest` of it is refused: publish a new generation instead).  A
+cache keeps its manifests anyway.
 
 It runs by itself: `push` prunes the mirror after a push; `publish` prunes
 the guests whose `latest` moved (when Bigfoot already holds what it
-supersedes, else the next push does); `link` (so `relink-caches` and
-publish's relink) prunes the cache it ran on; a cache's `gc` prunes first,
-then evicts to its cap.  `vm-store gc [--keep N|all] [--dry-run]` runs it by
+supersedes, else the next push does); `link` prunes the cache it ran on;
+`relink-caches` (and publish's relink) runs each guest's `link` with
+`VM_STORE_LINK_PRUNE=0` and then `gc --prune-only` once per host (one
+in-use scan, about 15 s on a cache host, not one per guest); a cache's
+`gc` prunes first, then evicts to its cap.  `vm-store gc [--keep N|all] [--dry-run]` runs it by
 hand on either role, saying what each kept version waits for.  Since every
 new zstd version is a full copy that shares no blocks with the one before,
 this is what stops the mirror from growing by a guest's size per publish.

@@ -2430,6 +2430,35 @@ class TestRelinkScript(StoreTest):
         v2 = out.split()[1]
         self.assertEqual(os.readlink(self.cvms / "g1"), str(self.cache / "live" / "g1" / v2 / "g1"))
 
+    def test_relink_prunes_the_host_once_after_every_link(self):
+        """relink-caches' links leave retention to one prune per host, after them all: one
+        whole in_use scan, not one per guest (each ~15 s on a cache host)."""
+        olds = {}
+        for g in ("p1", "p2"):
+            self.guest(g)
+            self.assertEqual(self.run_vs("publish", g)[0], 0, self.last_err)
+            olds[g] = self.cache / "objects" / self.manifest(self.mirror, g)["disks"][0]["chain"][0]
+            self.assertTrue(olds[g].exists())
+        for o in os.listdir(self.cache / "used"):
+            t = time.time() - 30 * 86400
+            os.utime(self.cache / "used" / o, (t, t))
+        for g in ("p1", "p2"):
+            d = self.vms / g
+            (d / f"{g}.qcow2").unlink()
+            make_disk(d / f"{g}.qcow2", 950)
+            write_state(d, [f"{g}.qcow2"], updates=1)
+        rc, out, err = self.run_vs("publish", "p1", "p2")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("relink: box: 2 linked", err)
+        for g in ("p1", "p2"):
+            self.assertFalse(olds[g].exists(), err)
+        pruned = [l for l in err.splitlines() if "[box] prune: pruned" in l]
+        self.assertEqual(len(pruned), 1, err)
+        self.assertIn("2 version(s)", pruned[0])
+        # a dry run prunes nothing
+        rc, out, err = self.run_vs("relink-caches", "--dry-run")
+        self.assertNotIn("prune", err)
+
     def test_no_vm_store_there(self):
         self.guest("g1")
         self.assertEqual(self.run_vs("publish", "g1", "--no-relink")[0], 0)
@@ -3555,6 +3584,33 @@ class TestForms(StoreTest):
         self.assertIn("reencoded", out)
         self.assertIn(" compressed ", out)
 
+    def test_an_object_pruned_while_compress_waits_is_absent(self):
+        """Retention (a link's, a push's) deletes an object while compress waits for the
+        store's lock: compress finds it gone under the lock and goes on, no traceback."""
+        with mock.patch.dict(os.environ, {"VM_STORE_KEEP": "all"}):
+            g = self.published("old")
+            o1 = self.obj_of(self.mirror, "old")
+            (g / "old.qcow2").unlink()
+            make_disk(g / "old.qcow2", 977)
+            write_state(g, ["old.qcow2"], updates=1)
+            self.assertEqual(self.run_vs("publish", "old")[0], 0, self.last_err)
+            self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        o2 = self.obj_of(self.mirror, "old")
+        self.assertNotEqual(o1, o2)
+        orig = vs.qemu_holds
+
+        def holds(p):                           # the last look before the lock
+            r = orig(p)
+            if Path(p).name == o1.name and o1.exists():
+                o1.unlink()                     # retention's, while compress waits for the lock
+            return r
+        with mock.patch.object(vs, "qemu_holds", holds):
+            rc, out, err = self.run_vs("compress", "--all")
+        self.assertFalse(o1.exists())
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(" compressed ", out)          # the latest's object, after it
+        self.assertTrue(vs.is_form(vs.Store(self.mirror, vs.Config()), o2.name))
+
     def test_stateless_disk_sha256_sidecar_follows(self):
         # pclinuxos, pclinuxos-bios: vms/G/DISK.sha256 (sha256sum's line) names the disk's bytes
         g = self.guest("sc", state=False)
@@ -4133,6 +4189,50 @@ class TestRetention(StoreTest):
                 os.utime(self.cache / "used" / o, (t, t))
             self.assertEqual(self.run_vs("gc", root=self.cache)[0], 0, self.last_err)
         self.assertTrue(o1.exists())                              # keep=all: under the cap, all stay
+
+    def test_cache_prune_only_never_evicts_and_link_can_leave_it(self):
+        self.init_cache(cap="10G")
+        cwork = self.tmp / "cwork"
+        (cwork / "vms").mkdir(parents=True)
+        for g in ("c1", "c2"):
+            self.guest(g)
+            self.publish(g)
+        v1 = self.latest(self.mirror, "c1")
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork)}):
+            self.assertEqual(self.run_vs("link", "c1", root=self.cache)[0], 0, self.last_err)
+        self.assertEqual(self.run_vs("ensure", "c2", root=self.cache)[0], 0, self.last_err)   # cached, no link
+        o1 = self.cache / "objects" / self.disk_obj(self.mirror, "c1", v1).name
+        oc2 = self.cache / "objects" / self.disk_obj(self.mirror, "c2", self.latest(self.mirror, "c2")).name
+        for o in os.listdir(self.cache / "used"):
+            t = time.time() - 30 * 86400
+            os.utime(self.cache / "used" / o, (t, t))
+        self.update("c1", 1)
+        self.publish("c1")
+        # relink-caches' per-guest link: no prune of its own (the host prunes once after all)
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork), "VM_STORE_LINK_PRUNE": "0"}):
+            rc, out, err = self.run_vs("link", "c1", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(o1.exists(), err)
+        # gc --prune-only: retention, and nothing evicted though far over the cap
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork), "VM_STORE_CAP": "1M"}):
+            rc, out, err = self.run_vs("gc", "--prune-only", root=self.cache)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"pruned c1@{v1}", out)
+        self.assertFalse(o1.exists())
+        self.assertTrue(oc2.exists())                             # the latest, unlinked: kept
+        self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+
+    def test_verify_bigfoot_finds_a_pruned_object_lost_there(self):
+        v1, v2 = self.two_versions()
+        o1 = self.disk_obj(self.mirror, "r1", v1)
+        self.assertFalse(o1.exists())
+        rc, out, err = self.run_vs("verify", "--where", "bigfoot")
+        self.assertEqual(rc, 0, out + err)
+        (self.bf_root / "objects" / o1.name).unlink()             # Bigfoot lost the only copy
+        rc, out, err = self.run_vs("verify", "--where", "bigfoot")
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn(o1.name, out + err)
+        self.assertIn(f"r1@{v1}", out + err)
 
 
 if __name__ == "__main__":

@@ -2389,8 +2389,10 @@ def cmd_link(cfg: Config, a) -> int:
         except StoreError as e:
             say(f"{ref}: {e}")
             rcs.append(e.rc)
-    if refs and not a.dry_run and 0 in rcs:
-        auto_prune(cfg, store, "link")         # the versions no link needs any more
+    # The versions no link needs any more.  relink-caches' RELINK_PY sets VM_STORE_LINK_PRUNE=0
+    # for its one link per guest and runs `gc --prune-only` once after them all.
+    if refs and not a.dry_run and 0 in rcs and cfg.env.get("VM_STORE_LINK_PRUNE") != "0":
+        auto_prune(cfg, store, "link")
     return next((c for c in (1, 4, 3, 2) if c in rcs), 0)
 
 
@@ -3052,7 +3054,7 @@ def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
     if why:
         return done("snapshots", why)
     if qemu_holds(p):
-        return done("busy", "a QEMU program has it open")
+        return done("absent") if not p.is_file() else done("busy", "a QEMU program has it open")
     # Not the floor: a cache at 90 % is already below it, and compress only gives space
     # back.  Room for the one form it holds at a time (at most the object), and a margin.
     need = res["before"] + FORM_CHECK_MARGIN
@@ -3076,6 +3078,8 @@ def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
         return done("would-compress")
     t = time.monotonic()
     with guard, store.lock():
+        if not p.is_file():
+            return done("absent")              # retention or gc took it while we waited for the lock
         before, size = stat_key(p), os.path.getsize(p)
         tmp = store.incoming / f"form.{sha_of(name)[:16]}.{os.getpid()}"
         try:
@@ -3652,6 +3656,8 @@ def folder_vid(g):
     except (OSError, ValueError):
         return None
     return "g" + gen[:16] if re.fullmatch(r"[0-9a-f]{64}", gen) else None
+env = dict(os.environ, VM_STORE_LINK_PRUNE="0")   # each link's own prune: once below instead
+linked = False
 for g in ARGS["guests"]:
     fv = folder_vid(g)
     if fv is not None and fv == ARGS.get("latest", {}).get(g):
@@ -3662,10 +3668,20 @@ for g in ARGS["guests"]:
         continue
     out("@@begin " + g)
     p = subprocess.Popen([vs, "link"] + ARGS["flags"] + [g], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, env=env)
+    for line in p.stdout:
+        out(line.decode("utf-8", "replace").rstrip("\n"))
+    rc = p.wait()
+    linked = linked or rc == 0
+    out("@@rc %s %d" % (g, rc))
+if linked and "--dry-run" not in ARGS["flags"]:
+    # Retention once for the host, after every link: one in_use scan, not one per guest.
+    out("@@prune")
+    p = subprocess.Popen([vs, "gc", "--prune-only"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
     for line in p.stdout:
         out(line.decode("utf-8", "replace").rstrip("\n"))
-    out("@@rc %s %d" % (g, p.wait()))
+    out("@@prune-rc %d" % p.wait())
 out("@@end")
 """
 
@@ -4597,7 +4613,9 @@ def need_room(cfg: Config, store: Store, need: int, protect: set[str]) -> None:
 def cmd_gc(cfg: Config, a) -> int:
     store = Store(cfg.root, cfg)
     keep = store.keep(a.keep) if a.keep else ""
-    if store.role == "mirror":                 # nothing is evicted there: only retention
+    if store.role not in ("mirror", "cache"):
+        raise StoreError(f"gc doesn't run on the {store.role}: Bigfoot keeps every version")
+    if store.role == "mirror" or a.prune_only:  # nothing is evicted: only retention
         plan = prune(cfg, store, dry=a.dry_run, keep=keep)
         if a.json:
             print(json.dumps(plan, indent=1))
@@ -4611,8 +4629,6 @@ def cmd_gc(cfg: Config, a) -> int:
         print(f"keep={plan['keep'] or 'all'}: {gib(plan['freed'])} {'to free' if a.dry_run else 'freed'}"
               + (f"; not pruned: {plan['skipped']}" if plan["skipped"] else ""))
         return 1 if plan["skipped"] else 0
-    if store.role != "cache":
-        raise StoreError(f"gc doesn't run on the {store.role}: Bigfoot keeps every version")
     with store.lock():
         try:
             plan = gc(cfg, store, dry=a.dry_run, keep=keep)
@@ -4876,6 +4892,19 @@ def verify_bigfoot(cfg: Config, store: Store, only: list[str]) -> dict:
     for n in there["objects"]:
         if n not in here["objects"] and n not in gone:
             problems.append(f"objects/{n}: on bigfoot, not here")
+    # Bigfoot holds the only copy of what retention pruned here: it must still be there.
+    for g, v, m, _ in store.manifests():
+        if not store.is_pruned(g, v) or not keep(f"{g}/"):
+            continue
+        sizes = object_sizes(m)
+        for n in manifest_objects(m):
+            if n in here["objects"]:
+                continue
+            if n not in there["objects"]:
+                problems.append(f"objects/{n}: pruned here with {g}@{v}, and not on bigfoot: no copy left")
+            elif sizes.get(n) and there["objects"][n] != sizes[n]:
+                problems.append(f"objects/{n}: pruned here with {g}@{v}; {there['objects'][n]} bytes on bigfoot, "
+                                f"the manifest says {sizes[n]}")
     pool = None
     if cfg.bf_host:
         try:
@@ -4961,6 +4990,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("gc", help="drop old versions (VM_STORE_KEEP) and make room in a cache; prune the mirror")
     s.add_argument("--keep", metavar="N|all", help="versions of each guest to keep (default VM_STORE_KEEP, 1)")
+    s.add_argument("--prune-only", action="store_true",
+                   help="only drop old versions: a cache evicts nothing for room (relink-caches' step)")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("list", help="the versions here or at a source")

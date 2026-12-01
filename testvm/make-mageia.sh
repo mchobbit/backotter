@@ -269,7 +269,14 @@ boot first-boot-serial.log --uefi --no-secure-boot --guest-vars uefi-vars.fd --d
     lsinitrd -m; ls /etc/dracut.conf.d; cat /etc/dracut.conf.d/*.conf
     ls -la /root/drakx; cat /etc/urpmi/urpmi.cfg; urpmq --list-media active
     ls -l /usr/bin/dnf; rpm -q urpmi dnf5 remove-old-kernels kernel-desktop-latest grub2 grub2-efi grub2-common dracut msec shorewall openssh-server task-xfce
-    rpm -qa | wc -l; df -h /; free -m; id tester; grep -E "^(root|tester):" /etc/shadow | cut -c1-12' </dev/null >first-boot.txt || :
+    rpm -qa | wc -l; df -h /; free -m; id tester; grep -E "^(root|tester):" /etc/shadow | cut -c1-12
+    rpm -q xfce4-session xfwm4 lightdm x11-server-xorg plymouth; systemctl get-default; systemctl is-enabled lightdm
+    grep -A12 compssUsersChoice /root/drakx/auto_inst.cfg.pl; cat /root/drakx/README
+    cat /boot/grub2/grubenv; journalctl -b -o cat -u "sshd-keygen@*" | tail -20; ls -la /etc/ssh/ssh_host_*
+    grep -rhE "^[^#]*(omit_dracutmodules|add_dracutmodules|hostonly)" /etc/dracut.conf /etc/dracut.conf.d /usr/lib/dracut/dracut.conf.d
+    ls -l /etc/issue /etc/issue.net; grep -h SECURE_LEVEL /etc/sysconfig/msec 2>/dev/null; systemctl is-enabled mandriva-everytime
+    ls /etc/sysconfig/harddrake2; journalctl -b -p err -o short-monotonic --no-pager | tail -30' </dev/null >first-boot.txt || :
+grep -q '^xfce4-session-' first-boot.txt || die "no Xfce (xfce4-session) in the install; see first-boot.txt"
 grep -q '^BACKOTTER-INSTALL-OK$' first-boot.txt || die "post-install didn't finish; see first-boot.txt"
 grep -q '^== post-install log end$' first-boot.txt || die "no post-install log; see first-boot.txt"
 echo "Swapping the DVD's urpmi media for the online ones"

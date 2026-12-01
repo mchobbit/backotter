@@ -286,6 +286,136 @@ symlink; bash):
   target from that medium (urpmi's `--media 'Live Core'`) or from the
   online mirror.
 
+## What M2 found (2026-12-01, the mageia10 guest)
+
+**The build.** `rebuild-on build mageia10 --reserve 16 4` (pick-host gave
+Chopin; `--dir /bkoscratch/rebuild-mageia10`, since a root-owned
+`__pycache__` in Chopin's `/bkoscratch/rebuild/testvm` stops rebuild-on's
+`rm -rf`). DrakX's auto install took **141 s** (not 30-45 min: the DVD is in
+the page cache, and the install is ~1,320 packages), the whole build 4 min.
+The disk is 2.7 GiB, `/` uses 2.6 GB. Two earlier builds (2026-11-28) failed
+on the profile and were fixed there: auto_allocate without `partitions`
+makes no ESP ("You must have a ESP FAT32 partition mounted in /boot/EFI"),
+and without `enabled_media` every medium stays ignored ("no choosen
+media"). Published from Chopin as **`mageia10 i602bf118391ffdc9`** (latest),
+relinked on cinqcent, cage, czerny and choubox; Chopin's full copy is
+`vms/mageia10` (shared with the store's objects). make-mageia.sh's check
+boot runs alone on vm-run-options (`--uefi --no-secure-boot --guest-vars
+uefi-vars.fd`, `--snapshot`) and came up through `Boot0001* mageia`
+(BootCurrent 0001); rebuild-one.sh's own boot check agreed.
+
+**Install facts the earlier sections left as *Check*:**
+
+- **Serial install and the USB key work.** `console=ttyS0,115200n8` without
+  `text` runs `steps_auto_install_non_interactive` with "Entering step …"
+  on the serial console; `kickstart=floppy` found `auto_inst.cfg.pl` on the
+  qemu-xhci usb-storage key (debugfs is mounted in time). No `isa-fdc`
+  needed, and no HTTP profile.
+- **Package selection** (`compssListLevel => 5` + `compssUsersChoice`):
+  Xfce is in (xfce4-session 4.21.1, xfwm4, lightdm enabled,
+  x11-server-xorg, plymouth), `task-xfce` isn't (rpmsrate picks packages,
+  not the task). `grub2` (the BIOS package) isn't installed, only
+  `grub2-efi` and `grub2-common` 2.12-15. The written template
+  `/root/drakx/auto_inst.cfg.pl` drops `compssUsersChoice`.
+- **os-release:** `ID=mageia`, `VERSION_ID=10`, `ID_LIKE="mandriva fedora"`,
+  `NAME="Mageia"`, `PRETTY_NAME="Mageia 10"`. Kernel
+  `6.18.35-desktop-1.mga10`.
+- **`/boot`'s names:** `vmlinuz-6.18.35-desktop-1.mga10`,
+  `initrd-6.18.35-desktop-1.mga10.img` (mode 600), `config-`, `System.map-`,
+  `symvers-K.xz`, and the flavour-less symlinks **`vmlinuz ->
+  vmlinuz-K`** and **`initrd.img -> initrd-K.img`** (not `vmlinuz-desktop`),
+  plus `/boot/dracut/` (empty) and **`/boot/efi -> EFI`**.
+- **`lsinitrd -m`: no systemd.** dracut-109, host-only
+  (`hostonly="yes"`, `hostonly_cmdline="yes"`), and Mageia's dracut config
+  has **`omit_dracutmodules+=" network systemd "`**. Modules: bash fips
+  fips-crypto-policies i18n drm plymouth fs-lib kernel-modules
+  kernel-modules-extra qemu qemu-net rootfs-block terminfo udev-rules
+  virtiofs initqueue usrmount base shell-interpreter shutdown. So
+  **BackShot1's LUKS family is not S** (`lk_dracut_systemd` is false):
+  M7/M8 must take the non-systemd dracut family (dracut's `crypt` module,
+  `cryptroot-ask`), and `console-boot.py`'s PROMPT for mageia10-luks is
+  dracut's "Enter passphrase for …", not systemd's. The resume drop-in is
+  `/etc/dracut.conf.d/51-mageia-resume.conf` (`add_device+=" UUID=SWAP "`),
+  and the command line carries `resume=UUID=SWAP`.
+- **Layout:** GPT; `vda1` 299 MiB **ESP, type C12A7328-F81F-11D2-BA4B-00A0C93EC93B**
+  (EFI System; `pt_type 0xef` maps to it), vfat at `/boot/EFI`
+  (`iocharset=utf8`); `vda2` 27.7 GiB ext4 `/` (`relatime,acl`); `vda3` 4 GiB
+  swap; no `/home`. fstab by UUID, with "# Entry for /dev/vdaN :" comments
+  and a `none /proc proc` line.
+- **The ESP's tree:** `EFI/mageia/grubx64.efi` (163840 B) only, and an
+  **empty `EFI/BOOT/`** (dated 2025-06-27, from a package). **No
+  `EFI/BOOT/BOOTX64.EFI`** and **no `EFI/mageia/grub.cfg` stub**
+  (`gen_grub_cfgstub` isn't run). The NVRAM entry is `Boot0001* mageia
+  HD(1,GPT,PARTUUID,…)/File(\EFI\mageia\grubx64.efi)`, first in BootOrder.
+- **grubx64.efi's prefix is by partition number: `(,gpt2)/boot/grub2`**, no
+  `search.fs_uuid`. So a restore that renumbers `/`'s partition breaks it
+  until grub2-install reruns (M3's UEFI arm runs it, `--no-nvram`); a
+  `--reformat` (new UUID) doesn't.
+- **install.sh** is the 13 bytes `grub2-install` (no newline, no device: the
+  UEFI form); no `install.sh.old` on a fresh install.
+- **grubenv** is 1024 bytes: the two header lines,
+  `saved_entry=gnulinux-simple-ROOTUUID`, `boot_success=0`, then `#` padding
+  (`GRUB_SAVEDEFAULT=true` rewrites saved_entry at each boot, with the same
+  bytes when the same entry boots; `grubenv.old` beside it).
+  `/etc/default/grub`: DrakX writes `GRUB_CMDLINE_LINUX_DEFAULT="nokmsboot
+  noiswmd resume=UUID=… console=ttyS0,115200n8 audit=0"` (the installer's
+  console carried over), `GRUB_DEFAULT=saved`, `GRUB_SAVEDEFAULT=true`,
+  `GRUB_ENABLE_CRYPTODISK=y`, `GRUB_DISABLE_OS_PROBER=false`,
+  `GRUB_TIMEOUT=10`, `GRUB_DISTRIBUTOR=Mageia`. grub.cfg's entries `search
+  --fs-uuid` root and `linux /boot/vmlinuz-K`, `initrd /boot/initrd-K.img`.
+- **shorewall:** enabled and active; `interfaces` `net enp0s2 detect`;
+  zones `net ipv4`, `fw firewall`; policy `fw net ACCEPT`, `net all DROP
+  info`, `all all REJECT info`; `rules.drakx` `ACCEPT net fw tcp 22 -` (from
+  `firewall_ports => '22/tcp'`). Without that key SSH would be dropped.
+- **msec:** `BASE_LEVEL=standard` in `/etc/security/msec/security.conf`.
+  **msec's append happened during the install**: sshd_config ends with
+  `PermitRootLogin without-password` (line 123, after the stock
+  commented `#PermitRootLogin prohibit-password`). `sshd -T` prints
+  `permitrootlogin without-password`, so **OpenSSH 10.0 still takes the
+  alias** (adopt's fix stands). `/etc/ssh/sshd_config.d/` has
+  `20-systemd-userdb.conf` and `50-mageia.conf`; `passwordauthentication
+  yes`.
+- **Network:** initscripts `network` service (enabled), no
+  NetworkManager; `ifcfg-enp0s2` (`BOOTPROTO=dhcp ONBOOT=yes METRIC=10`).
+  The card is `enp0s2` both in the installer and installed.
+- **Hostname:** `/etc/hostname` `mageia10` (no newline), from the profile's
+  `network.HOSTNAME`; `hostnamectl` agrees after reboots. DrakX's own
+  default is not seen (the profile sets it).
+- **urpmi media:** the install leaves `Core Release (Installer)` and
+  `Nonfree Release (Installer)` (ignored), both `cdrom://`. make-mageia.sh's
+  first boot replaces them by `urpmi.addmedia --distrib --mirrorlist
+  '$MIRRORLIST'`: active **`Core Release`** and **`Core Updates`**, 45 media
+  in all (the rest `ignore`), key id 80420f66, `mirrorlist: $MIRRORLIST` (the
+  literal, expanded by urpmi).
+- **`/root/drakx`** (mode 700): `README`, `auto_inst.cfg.pl` (9.2 KB, with
+  the password hashes), `ddebug.log` (~1 MB), `install.log`,
+  `package_list.pl`, `report.bug` (~1.2 MB), `stage1.log`, and our
+  `bko-post-install.log`.
+- **Boot noise:** every boot leaves `lm_sensors.service` and
+  `mdmonitor.service` failed (state `degraded`); the first boot also fails
+  `sshd-keygen@rsa` and `sshd-keygen@ed25519` (the three instances race on
+  one script; all six host keys exist after it). `mandriva-everytime` is
+  enabled; `/etc/sysconfig/msec` doesn't set `SECURE_LEVEL`; whether
+  `/etc/issue.net` is rewritten per boot stays open for M6 (both files were
+  written at the install's first boot). `/etc/sysconfig/harddrake2` has
+  `kernel kernels previous_hw service.conf xorg`.
+- **dnf:** `/usr/bin/dnf -> dnf5` is installed; urpmi 8.136,
+  remove-old-kernels 1.0.6, kernel-desktop-latest.
+
+**vm-update --try** (on Chopin, `--hosts chopin`): **ok** in 22 min.
+Linux.urpmi took 248 packages from Core Updates (urpmi restarts itself
+after its own update, 8.136 to 8.137), among them kernel-desktop
+6.18.60-1, openssh 10.0p1-4.1, drakxtools 18.87 and **grub2-efi and
+grub2-common 2.12-15.1**, so grub2-common's %posttrans ran install.sh
+(Decision 11) on UEFI; the guest rebooted on its NVRAM entry into
+`6.18.60-desktop-1.mga10`, and the host mounts its overlay (ext4 `/`, vfat
+`/boot/EFI`). remove-old-kernels kept both kernels (two, its minimum).
+Test2 ledger row `chopin-20261201T073341Z-1233ef2b`. The overlay (1766 MiB)
+was thrown away: the published image is still the fresh install.
+
+**The Live Xfce ISO's root squashfs** (for M8's mageia-bootstrap.sh) is
+`/loopbacks/distrib.sqfs` (What M1 found), not `distrib-lzma.sqfs`.
+
 ## Why
 
 - **DistroWatch #32** (*Check*: not from Mageia's sources), and the largest
@@ -357,7 +487,7 @@ symlink; bash):
   `grub2`.
 - **ESP at `/boot/EFI`: works.** drakx makes it with `pt_type => 0xef`
   (fsedit.pm:61); that this maps to the GPT ESP GUID on a GPT disk is nearly
-  certain, still a *Check* from an install. `mounted_esps` takes any vfat
+  certain; M2 confirmed it (C12A7328-…, What M2 found). `mounted_esps` takes any vfat
   mount of an ESP-type partition (holt/src/report.rs:1097-1110).
 - **`loader.package`: cosmetic.** It comes out null, because Mageia's
   `grub2-efi` isn't in `grub_efi_packages` (holt/src/arch.rs:89-97) and
@@ -447,11 +577,11 @@ symlink; bash):
   openSUSE)", which is wrong for Mageia. Mageia's grubx64.efi is
   grub2-install's own core image, so:
   - (a) its embedded prefix names /boot by UUID (grub2-install's strings
-    include `search.fs_uuid %s root`, *Check*) or by partition number, the
+    include `search.fs_uuid %s root`) or by partition number (M2: by partition, `(,gpt2)/boot/grub2`), the
     Guix problem that `bko-holt grub-prefix` fixes
     (holt/src/load/grubprefix.rs:1-24). A `--reformat` (new UUID) or a
     layout that renumbers /boot breaks it. If DrakX writes a
-    `gen_grub_cfgstub` stub `EFI/mageia/grub.cfg` (*Check*, M2), the stub's
+    `gen_grub_cfgstub` stub `EFI/mageia/grub.cfg` (M2: it doesn't), the stub's
     UUID is what goes stale instead;
   - (b) it embeds only the module for the source /boot's file system, so a
     `--reformat` of /boot to another type leaves GRUB unable to read
@@ -828,8 +958,8 @@ put back afterwards for the other BackShot1All rows that need it.
   sshd's first match keeps adopt's value, but sshd_config differs from
   adopt's. Fix: on Mageia, adopt (and mageia-bootstrap) writes
   `PermitRootLogin without-password` in the main file, a value msec
-  recognises and leaves alone (*Check* that OpenSSH 10.0 still takes the
-  alias). The alternative is to accept the one-time append, but before the
+  recognises and leaves alone (M2: OpenSSH 10.0 takes the alias;
+  `sshd -T` prints `without-password`). The alternative is to accept the one-time append, but before the
   backup.
 - **Hostname: a *Check*.** `hostnamectl` (:499-500) may be undone if
   initscripts or drakx-net still apply `HOSTNAME=` from
@@ -837,7 +967,7 @@ put back afterwards for the other BackShot1All rows that need it.
 
 **LUKS: family S** (bs1-luks; [[bs1-luks-unattended]]). `lk_generator`
 gives `dracut` (bs1-luks:207-222), and `lk_dracut_systemd` gives S
-(:1389-1397) if the initrd has systemd (*Check*: `lsinitrd -m`). That means a
+(:1389-1397) if the initrd has systemd (M2: it has **not**; Mageia omits dracut's systemd module, What M2 found, so this family-S plan needs redoing in M7/M8). That means a
 crypttab key field `/backshot1/keys/disk-passphrase:LABEL=mybig512` with
 `keyfile-timeout=30s`, and the drop-in `/etc/dracut.conf.d/90-backshot1.conf`
 (:1727-1733). Gaps:
@@ -891,7 +1021,7 @@ recommendation is `testvm/realworld/mageia-bootstrap.sh [--luks] [--detach]
 SERIAL INPUTS_DIR KEYS_DIR HOSTNAME`, modelled on pika-bootstrap.sh:
 
 - **Where it runs.** It loop-mounts the Mageia Live Xfce ISO and chroots
-  into its squashfs (path *Check*, e.g. `loopbacks/distrib-lzma.sqfs`),
+  into its squashfs `/loopbacks/distrib.sqfs` (What M1 found),
   overlaid on a tmpfs. Everything is mounted under a private
   `/run/bko-mageia` made `--make-private` (pika-bootstrap.sh:112-138), never
   on `/mnt` itself (the d9c9f0e lesson; slackware-bootstrap.sh:144-152). The

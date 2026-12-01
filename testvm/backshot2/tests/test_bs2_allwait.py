@@ -103,7 +103,7 @@ class Wait(unittest.TestCase):
         rc, said, restarts = run_wait(script)
         self.assertEqual(rc, 0)
         self.assertEqual(restarts, ["cinqcent"])
-        self.assertTrue(any("chopin didn't answer" in s and "busy" in s for s in said), said)
+        self.assertTrue(any("chopin: didn't answer" in s and "busy" in s for s in said), said)
         self.assertTrue(said[-1].endswith("the queues: done"), said)
         # Never "done" while chopin was unanswered or cinqcent's queue was down.
         done_at = next(i for i, s in enumerate(said) if s.endswith("done"))
@@ -112,7 +112,7 @@ class Wait(unittest.TestCase):
     def test_unanswered_past_the_cap_stops(self):
         rc, said, _ = run_wait({"chopin": [None], "cinqcent": [st(lines=10, taken=10)]}, cap=900)
         self.assertEqual(rc, 3)
-        self.assertIn("chopin hasn't answered", said[-1])
+        self.assertIn("chopin: didn't answer (by name or ip), for 15 min", said[-1])
         self.assertFalse(any(s.endswith("done") for s in said))
 
     def test_queue_that_keeps_dying_stops(self):
@@ -121,9 +121,25 @@ class Wait(unittest.TestCase):
         self.assertEqual(restarts, ["chopin", "chopin"])
         self.assertIn("chopin's queue died: 8 cases unrun", said[-1])
 
+    def test_run_dir_gone_is_unknown_to_the_cap(self):
+        # cinqcent rebooted with its /bkoscratch unmounted: its run directory isn't there.  Busy
+        # (unknown) to the cap, then stop: never "done".
+        gone = dict(st(boot=START + 60), dir=False)
+        rc, said, restarts = run_wait({"chopin": [st(lines=10, taken=10)], "cinqcent": [gone]}, cap=900,
+                                      need=("chopin", "cinqcent"))
+        self.assertEqual(rc, 3)
+        self.assertEqual(restarts, [])
+        self.assertIn("cinqcent", said[-1])
+        self.assertIn("run directory", said[-1])
+        self.assertFalse(any(s.endswith("done") for s in said), said)
+        # It comes back (mounted): done once its lines have rows.
+        rc, said, _ = run_wait({"chopin": [st(lines=10, taken=10)],
+                                "cinqcent": [gone, dict(st(lines=5, taken=5), dir=True)]}, need=("chopin", "cinqcent"))
+        self.assertEqual(rc, 0)
+
     def test_killed_in_flight_ends_not_done(self):
         rc, said, restarts = run_wait({"chopin": [st(lines=10, taken=10, unrowed=2)], "cinqcent": [st()]})
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, AW.ENDED)
         self.assertEqual(restarts, [])
         self.assertIn("ended, not done: 2 queued cases unrun on chopin", said[-1])
 
@@ -161,6 +177,18 @@ class Probe(unittest.TestCase):
     def test_older_queue_next_only(self):
         s = self.probe({"queue.txt": self.q(4), "queue.next": "2"})
         self.assertEqual((s["taken"], s["untaken"]), (2, 2))
+
+    def test_run_dir_gone(self):
+        # A host of the run whose ROOT/runs/RUN isn't there (its disk not mounted after a
+        # reboot, say): no queue.txt to read, so lines 0, but never "done" for a host the
+        # manifest names; a host not of the run (no dir needed) still is.
+        with tempfile.TemporaryDirectory() as root:
+            r = subprocess.run([sys.executable, "-I", "-", root, RUN], input=AW.PROBE, capture_output=True, text=True)
+        s = AW.state_of(r.stdout)
+        self.assertEqual((s["lines"], s["dir"]), (0, False))
+        self.assertEqual(AW.decide(s, START, need_dir=True)[0], "gone")
+        self.assertEqual(AW.decide(s, START), ("done", ""))
+        self.assertTrue(self.probe({})["dir"])
 
     def test_stop_and_no_queue(self):
         self.assertTrue(self.probe({"queue.txt": self.q(1), "stop": ""})["stop"])
@@ -210,6 +238,51 @@ class Bs2Wiring(unittest.TestCase):
                 self.B.main()
         self.assertEqual(e.exception.code, 0)
         w.assert_called_once_with(RUN, True)
+
+
+class FinishGoesOn(unittest.TestCase):
+    """bs2all finish after the wait: on to the corpus only when the wait said done (0) or
+    ended with queued cases unrun (AW.ENDED); any other exit, a usage or setup error
+    included (bs2's sys.exit(message) is 1: read_manifest()'s "--hosts: no such host
+    copland" for bs2all-20261128-101037, whose manifest names a host since disabled),
+    stops before the corpus, exit 3: the wait never ran, so the queues may still run."""
+
+    def finish(self, wait_rc):
+        with tempfile.TemporaryDirectory() as d:
+            bs = os.path.join(d, "backshot2")
+            os.makedirs(bs)
+            os.makedirs(os.path.join(d, "bin"))
+            with open(os.path.join(os.path.dirname(HERE), "bs2all")) as f, open(os.path.join(bs, "bs2all"), "w") as g:
+                g.write(f.read())
+            with open(os.path.join(d, "hosts.json"), "w") as f:
+                json.dump({"hosts": [{"ssh": "m@chopin.local", "enabled": True}]}, f)
+            log = os.path.join(d, "calls")
+            with open(os.path.join(bs, "bs2"), "w") as f:   # (bs2: logs its words; wait exits WAIT_RC; leftovers 1: no sleep 30)
+                f.write(f'#!/bin/sh\necho "$*" >> {log}\n[ "$2" = wait ] && exit {wait_rc}\n[ "$2" = leftovers ] && exit 1\nexit 0\n')
+            with open(os.path.join(d, "bin", "ssh"), "w") as f:   # (started(): the manifest is there)
+                f.write("#!/bin/sh\nexit 0\n")
+            for x in ("backshot2/bs2all", "backshot2/bs2", "bin/ssh"):
+                os.chmod(os.path.join(d, x), 0o755)
+            env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", HOME=d)
+            r = subprocess.run(["bash", os.path.join(bs, "bs2all"), "finish", RUN], env=env, capture_output=True, text=True)
+            calls = open(log).read().split("\n") if os.path.exists(log) else []
+            return r.returncode, [c.split()[1] for c in calls if c.strip()], r.stderr
+
+    def test_setup_error_stops(self):
+        rc, calls, err = self.finish(1)
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(calls, ["wait"])
+        self.assertIn("aren't through", err)
+
+    def test_done_and_ended_go_on(self):
+        for code in (0, AW.ENDED):
+            rc, calls, err = self.finish(code)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(calls[:3], ["wait", "corpus", "leftovers"], err)
+            self.assertEqual(calls[-1], "report")
+
+    def test_stopped_stops(self):
+        self.assertEqual(self.finish(3)[:2], (3, ["wait"]))
 
 
 class RunStart(unittest.TestCase):

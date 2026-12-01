@@ -28,7 +28,7 @@ names another, so two sessions' runs never share a copy).
   bs2 BackShot2All leftovers RUN    ... then the leftovers set as RUN-lo on one host, detached
   bs2 BackShot2All wait RUN [--lo]  wait until RUN's queues (--lo: its leftovers set) are through:
                                     a host unanswered counts as busy (an hour at most), a queue
-                                    that died is restarted (bs2lib/allwait.py); exit 0 done, 1
+                                    that died is restarted (bs2lib/allwait.py); exit 0 done, 4
                                     ended with queued cases unrun, 3 stopped (bs2all finish's wait)
   bs2 BackShot2All report RUN [--json]   RUN's verdict: PASS, FAIL, HARNESS, INVALID per source and
                                     tier, the FAILs and their checks, the SKIPPED list, and FAIL,
@@ -1658,14 +1658,16 @@ def queue_restart(h, run):
 def all_wait(run, lo=False):
     """Wait for the All run RUN's queues (LO: its leftovers set, RUN-lo, on its host) to be
     through: bs2lib/allwait.py (a host unanswered is busy to a cap; a queue that died is
-    restarted; never "done" with queued cases unrun).  Exit 0 done, 1 ended with cases
+    restarted; never "done" with queued cases unrun).  Exit 0 done, 4 ended with cases
     unrun, 3 stopped (POLL: seconds between polls, default 300; BS2_UNANSWERED_S: the cap)."""
     m = read_manifest(run)
     hosts = list(RUN_HOSTS)
     if lo and (m.get("leftovers") or {}).get("host") in RUN_HOSTS:
         hosts = [m["leftovers"]["host"]]
     target = f"{run}-lo" if lo else run
-    return AW.wait(hosts, lambda h: ask_state(h, target), lambda h: queue_restart(h, run), start=AW.run_start(run),
+    # (The manifest's hosts each have RUN's directory, bs2all.json: one without it is unknown, not done.)
+    need = () if lo else set(m.get("hosts") or ())
+    return AW.wait(hosts, lambda h: ask_state(h, target), lambda h: queue_restart(h, run), start=AW.run_start(run), need=need,
                    poll=int(os.environ.get("POLL") or 300), cap=int(os.environ.get("BS2_UNANSWERED_S") or AW.CAP_S),
                    what="the leftovers set" if lo else "the queues", say=lambda s: print(s, flush=True))
 

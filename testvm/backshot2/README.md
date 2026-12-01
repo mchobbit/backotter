@@ -530,12 +530,15 @@ queue is through (`bs2 BackShot2All wait RUN`, `bs2lib/allwait.py`, polling
 every `POLL` s, 300), runs the corpus, starts the leftovers set and waits for
 it, then prints the report; `bs2all all` does both.  Through means nothing of
 RUN runs there and every queue.txt line has a row.  A host that doesn't answer
-(by name, then hosts.json's ip) counts as busy for an hour
+(by name, then hosts.json's ip), or a host of the run without RUN's directory
+(its disk not mounted after a reboot), counts as busy for an hour
 (`BS2_UNANSWERED_S`), then finish stops (exit 3) before the corpus; a host
 with nothing running but lines never taken (its queue killed, as by a reboot)
 has its queue restarted with the run's word, twice at most, then finish stops;
 lines taken but rowless (killed while running) or held by RUN/stop end the
-wait "not done", named, and finish goes on (the report says INCOMPLETE).
+wait "not done" (exit 4), named, and finish goes on (the report says INCOMPLETE);
+any other exit of the wait (bs2's 1 or 2 for a usage or setup error) stops finish
+too.
 bs2all-20261128-101037 said "the queues: done" with cinqcent's 619 cases unrun
 after its reboot.  RUN defaults to the saved name, else chopin's newest `bs2all-*` run.
 

@@ -27,8 +27,9 @@
 # queue killed, as by a reboot) has its queue restarted, twice at most; queued cases
 # that can't run (killed while running, RUN/stop) end the wait "not done".  Exit: the
 # report's (0 PASS or PARTIAL PASS, 1 FAIL or INCOMPLETE); 2 for a usage or setup
-# error; 3 when finish stopped before the corpus (a host unanswered past the cap, or
-# a queue that kept dying).
+# error; 3 when finish stopped before the corpus (a host unanswered past the cap, a
+# queue that kept dying, or the wait itself failing, as bs2 does on a run whose
+# manifest names a host no longer enabled).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bs2=$here/bs2
@@ -90,10 +91,11 @@ finish() {
     echo "bs2all: finishing $run"
     wait_for "$run"
     local rc=$?
-    # 0 done, 1 through with queued cases unrun (killed while running, or RUN/stop: the report
+    # 0 done, 4 through with queued cases unrun (killed while running, or RUN/stop: the report
     # counts them INCOMPLETE); anything else (3: a host unanswered past the cap, or a queue
-    # that kept dying) stops here, before the corpus, never as "done".
-    if [[ $rc -gt 1 ]]; then
+    # that kept dying; 1 or 2: bs2's usage or setup error, the wait never ran) stops here,
+    # before the corpus, never as "done".
+    if [[ $rc -ne 0 && $rc -ne 4 ]]; then
         echo "bs2all: $run's queues aren't through (wait exited $rc, why above): stopping before the corpus;" \
             "bs2all finish $run again to go on, bs2all report $run for now" >&2
         exit 3
@@ -159,5 +161,5 @@ case ${1:-} in
     name) resolve "${2:-}" ;;
     wait) run=$(resolve "${2:-}") || exit 2; wait_for "$run" ;;
     report) run=$(resolve "${2:-}") || exit 2; "$bs2" BackShot2All report "$run" ;;
-    *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

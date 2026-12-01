@@ -3,16 +3,19 @@ wait RUN [--lo], which bs2all finish runs before the corpus.
 
 A host is done when nothing of the run runs there and every line of its queue.txt has a
 row (tier1/tier2.jsonl, or the queue's tierN-queue.jsonl HARNESS row).  Otherwise:
-  - a host that doesn't answer (ssh by name, then by hosts.json's ip) is busy, for CAP
-    seconds at most; then the wait stops (exit 3): its state is unknown, never "done";
+  - a host that doesn't answer (ssh by name, then by hosts.json's ip), or a host of the
+    run (the manifest's) whose ROOT/runs/RUN isn't there (its disk not mounted after a
+    reboot, say), is busy, for CAP seconds at most; then the wait stops (exit 3): its
+    state is unknown, never "done";
   - nothing of the run runs and lines were never taken (a queue killed, as by a reboot):
     its queue is restarted, bs2-host queue RUN with the run's word (t2 batch's resume
     path), at most RESTARTS times; past that the wait stops (exit 3);
   - nothing runs, every line was taken but some have no row (killed while running), or
     RUN/stop stopped the queue: no queue can run them, so once every host is through
-    the wait ends with exit 1, naming them ("ended, not done"), never "done".
-Exit 0: done.  bs2all goes on to the corpus after 0 or 1 (the report says INCOMPLETE),
-not after 3.  bs2all-20261128-101037 said "the queues: done" with cinqcent's 619 cases
+    the wait ends with exit 4 (ENDED), naming them ("ended, not done"), never "done".
+Exit 0: done.  bs2all goes on to the corpus after 0 or 4 (the report says INCOMPLETE),
+after nothing else: not after 3, nor after bs2's 1 for a usage or setup error (its
+sys.exit(message): the wait never ran).  bs2all-20261128-101037 said "the queues: done" with cinqcent's 619 cases
 unrun after its reboot, and skipped chopin for a poll while its 6 workers ran.
 
 PROBE runs on a host (python3 -I - ROOT RUN) and prints one JSON line; decide() and
@@ -69,11 +72,12 @@ for n in ("tier1.jsonl", "tier2.jsonl", "tier1-queue.jsonl", "tier2-queue.jsonl"
         if isinstance(r, dict):
             rows.add((r.get("tier"), r.get("case")))
 unrowed = [lines[i][1] for i in sorted(taken) if lines[i] not in rows]
-print(json.dumps({"alive": alive, "boot": boot, "stop": os.path.exists(os.path.join(rd, "stop")),
+print(json.dumps({"alive": alive, "boot": boot, "dir": os.path.isdir(rd), "stop": os.path.exists(os.path.join(rd, "stop")),
                   "lines": len(lines), "taken": len(taken), "untaken": len(lines) - len(taken),
                   "unrowed": len(unrowed), "unrowed_names": unrowed[:5]}))
 '''
 
+ENDED = 4       # the wait's exit when it ended with queued cases unrun (not 1: bs2's sys.exit(message))
 CAP_S = 3600     # a host unanswered this long stops the wait (BS2_UNANSWERED_S)
 RESTARTS = 2     # a host's queue restarted at most this often in one wait
 
@@ -98,12 +102,15 @@ def run_start(run):
         return None
 
 
-def decide(st, start=None):
-    """(kind, words) for a host's PROBE state: busy (its count of live processes), done,
-    restart (its queue died with lines never taken) or unrun (nothing can run its unrowed
-    lines: taken but rowless, or RUN/stop)."""
+def decide(st, start=None, need_dir=False):
+    """(kind, words) for a host's PROBE state: busy (its count of live processes), gone
+    (NEED_DIR, a host of the run, and its run directory isn't there: unknown, not done),
+    done, restart (its queue died with lines never taken) or unrun (nothing can run its
+    unrowed lines: taken but rowless, or RUN/stop)."""
     if st.get("alive"):
         return "busy", str(st["alive"])
+    if need_dir and not st.get("dir", True):
+        return "gone", "its run directory isn't there (its disk not mounted?)"
     if not st.get("lines"):
         return "done", ""
     boot = st.get("boot") or 0
@@ -124,29 +131,30 @@ def decide(st, start=None):
 
 
 def wait(hosts, ask, restart, start=None, poll=300, cap=CAP_S, restarts_max=RESTARTS, what="the queues",
-         now=time.time, sleep=time.sleep, say=print):
+         now=time.time, sleep=time.sleep, say=print, need=()):
     """Poll HOSTS until they're through (module doc).  ASK(h): its PROBE state, or None when
-    it didn't answer; RESTART(h): start its queue again, True when it started.  Exit 0
-    done, 1 ended with queued cases unrun, 3 stopped (a host unanswered CAP seconds, or a
+    it didn't answer; RESTART(h): start its queue again, True when it started; NEED: the
+    hosts whose run directory must be there (the manifest's: its gone is unknown).  Exit 0
+    done, ENDED (4) ended with queued cases unrun, 3 stopped (a host unanswered CAP seconds, or a
     queue that died again after RESTARTS_MAX restarts)."""
     silent, restarts = {}, {}
     while True:
         busy, unrun = [], {}
         for h in hosts:
             st = ask(h)
-            if st is None:
+            kind, words = ("gone", None) if st is None else decide(st, start, h in need)
+            if kind == "gone":   # (unanswered, or its run directory not there: unknown)
                 t0 = silent.setdefault(h, now())
                 gone = now() - t0
+                why = words or "didn't answer (by name or ip)"
                 if gone >= cap:
-                    say(f"bs2: {h} hasn't answered for {int(gone // 60)} min: {what} there are in an unknown state, "
-                        "so not finished: stopping (once it answers, bs2all finish again; bs2all report for now)")
+                    say(f"bs2: {h}: {why}, for {int(gone // 60)} min: {what} there are in an unknown state, so not "
+                        "finished: stopping (once it answers, bs2all finish again; bs2all report for now)")
                     return 3
-                say(f"bs2: {h} didn't answer (by name or ip): counted as busy, stopping in {int((cap - gone) // 60)} min "
-                    "if it still doesn't")
+                say(f"bs2: {h}: {why}: counted as busy, stopping in {int((cap - gone) // 60)} min if it still is so")
                 busy.append(f"{h} ?")
                 continue
             silent.pop(h, None)
-            kind, words = decide(st, start)
             if kind == "busy":
                 busy.append(f"{h} {words}")
             elif kind == "restart":
@@ -172,6 +180,6 @@ def wait(hosts, ask, restart, start=None, poll=300, cap=CAP_S, restarts_max=REST
         if unrun:
             say(f"{when} {what}: ended, not done: {sum(n for _, n in unrun.values())} queued cases unrun on "
                 f"{', '.join(unrun)} (the report counts them INCOMPLETE)")
-            return 1
+            return ENDED
         say(f"{when} {what}: done")
         return 0

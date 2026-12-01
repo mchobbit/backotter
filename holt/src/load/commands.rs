@@ -2396,15 +2396,22 @@ impl Builder<'_> {
         // sets its own (1000 when the keyslot's count is forced, below), so
         // load gives it a volume key of its own and then sets the count and
         // the digest to match (`bko-holt luks1-digest`, load/luks1digest.rs),
-        // for SHA-256 headers.  (path, key bytes, iterations.)
+        // for SHA-256 headers.  (path, key bytes, iterations.)  A count
+        // past `luks1digest::ITERATIONS_MAX` is refused here, not left to
+        // take hours in the assemble stage after luksFormat (ext-audit 013).
         let mut vk: Option<(String, u64, u64)> = None;
         if version == "1" {
-            let mk = num(&c, "mk_iterations").filter(|&m| m >= 1000 && m <= u64::from(u32::MAX));
+            let mk = num(&c, "mk_iterations").filter(|&m| m >= 1000);
             let bytes = num(&c, "key_bits")
                 .filter(|&k| k > 0 && k % 8 == 0 && k <= 4096)
                 .map(|k| k / 8);
+            let sha256 = s(&c, "hash").as_deref() == Some("sha256");
+            let max = super::luks1digest::ITERATIONS_MAX;
             match (mk, bytes, temp_key_name(&open_as)) {
-                (Some(m), Some(n), Some(t)) if s(&c, "hash").as_deref() == Some("sha256") => {
+                (Some(m), _, _) if sha256 && m > u64::from(max) => self.problems.push(format!(
+                    "LUKS1 on {dev}: the dump gives its volume key digest {m} PBKDF2 iterations, more than the {max} bko-holt makes one with (cryptsetup's own are about 100000 to 1000000): a damaged or crafted dump"
+                )),
+                (Some(m), Some(n), Some(t)) if sha256 => {
                     let path = format!("{RUN_DIR}/keys/{t}.volume-key");
                     out.push(Cmd::new(&["mkdir", "-p", "-m", "700", &format!("{RUN_DIR}/keys")]));
                     out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={path}"), &format!("bs={n}"), "count=1", "status=none"]).why(format!(
@@ -12479,6 +12486,49 @@ mod tests {
                 );
             }
         }
+        // A digest count past luks1digest::ITERATIONS_MAX: the plan refuses
+        // it, before luksFormat, with no digest step; at the cap, it's set
+        // (ext-audit 013).  Another hash's count isn't used: a note.
+        let at_cap = |m: &str| {
+            layout(r#", "keyslot_iterations": 6297752"#).replace(
+                r#""mk_iterations": 394795"#,
+                &format!(r#""mk_iterations": {m}"#),
+            )
+        };
+        for m in ["10000001", "4294967296"] {
+            let b = built_from(&at_cap(m), &["--key-file", "cryptswap=/root/k"]);
+            assert!(
+                b.problems.iter().any(|p| p.contains(&format!(
+                    "LUKS1 on /dev/vdb2: the dump gives its volume key digest {m} PBKDF2 iterations, more than the 10000000"
+                ))),
+                "{:?}",
+                b.problems
+            );
+            let asm = text(b.stage(Stage::Assemble));
+            assert!(
+                !asm.contains("luks1-digest") && !asm.contains("--volume-key-file"),
+                "{asm}"
+            );
+            let sha1 = at_cap(m).replace(r#""hash": "sha256""#, r#""hash": "sha1""#);
+            let b = built_from(&sha1, &["--key-file", "cryptswap=/root/k"]);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert!(
+                b.notes
+                    .iter()
+                    .any(|n| n.contains(&format!("not the source's {m}"))),
+                "{:?}",
+                b.notes
+            );
+        }
+        let b = built_from(&at_cap("10000000"), &["--key-file", "cryptswap=/root/k"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let asm = text(b.stage(Stage::Assemble));
+        assert!(
+            asm.contains(&format!(
+                " luks1-digest /dev/vdb2 {RUN_DIR}/keys/cryptswap.volume-key 10000000\n"
+            )),
+            "{asm}"
+        );
     }
 
     /// NixOS's graphical installer (`BackShot1`'s Thinkpad, NixOS 26.05): /

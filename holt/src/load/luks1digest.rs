@@ -33,6 +33,13 @@ const ITER: usize = 164;
 const KEY_BYTES: usize = 108;
 const HASH: usize = 72;
 
+/// The most iterations a digest is made with: cryptsetup benchmarks its
+/// own to an eighth of a second, about 100000 to 1000000 (Guix's 394795).
+/// load's plan refuses a dump with more (commands.rs `luks()`), and
+/// `redigest` too, so a damaged or crafted count can't hold the assemble
+/// stage for hours (ext-audit 013).
+pub const ITERATIONS_MAX: u32 = 10_000_000;
+
 /// Key material, wiped (`crate::recovery::zeroize_bytes`) when it goes,
 /// however its function returns (ext-audit 006): the volume key as read,
 /// an HMAC key's block and its pads.  As luksfetch.rs wipes its buffers.
@@ -138,6 +145,11 @@ pub fn redigest(header: &[u8], key: &[u8], iterations: u32) -> Result<Option<Vec
     if iterations < 1000 {
         return Err(format!(
             "{iterations} iterations: cryptsetup's least is 1000"
+        ));
+    }
+    if iterations > ITERATIONS_MAX {
+        return Err(format!(
+            "{iterations} iterations: more than bko-holt's most, {ITERATIONS_MAX}"
         ));
     }
     let salt = &header[SALT..SALT + SALT_LEN];
@@ -340,6 +352,11 @@ mod tests {
             redigest(&h, &key, 999)
                 .unwrap_err()
                 .contains("least is 1000")
+        );
+        assert!(
+            redigest(&h, &key, ITERATIONS_MAX + 1)
+                .unwrap_err()
+                .contains("most, 10000000")
         );
         assert!(
             redigest(&header(&key, 1000, "sha1"), &key, 2345)

@@ -380,7 +380,10 @@ our other guests have):
   and a digest to match (PBKDF2-HMAC-SHA-256, the header's salt), checks
   the key against the header first, and the key file goes (HoltTest1
   glk3/glk4 found the 1000; SHA-256 headers only, another hash keeps
-  cryptsetup's count with a note).
+  cryptsetup's count with a note).  A SHA-256 count past 10,000,000
+  (`luks1digest::ITERATIONS_MAX`; cryptsetup's own are about 1e5 to 1e6)
+  is a plan problem, so a damaged or crafted dump can't hold the
+  assemble stage for hours after luksFormat (ext-audit 013).
 - **GRUB:** nothing to remake. `grubx64.efi`'s prefix names the volume
   (`(cryptouuid/HEX)/@/boot/grub`, HEX the LUKS UUID without dashes, read
   in the built guest's image), not a partition number, so

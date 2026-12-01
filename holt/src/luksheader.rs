@@ -218,34 +218,39 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             "cryptsetup",
             &["luksHeaderBackup", node, "--header-backup-file", &path],
         );
-        let bytes = match crate::bytes::read_bounded(&sys.p(&path), HEADER_MAX) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                let _ = std::fs::remove_file(sys.p(&path));
+        // What cryptsetup wrote, read a MiB at a time and never held whole
+        // (ext-audit 015): its size, LUKS's magic at its start, its SHA-256.
+        let dst = sys.p(&path);
+        let facts = match std::fs::metadata(&dst) {
+            Ok(m) if m.len() > HEADER_MAX => {
+                let _ = std::fs::remove_file(&dst);
                 sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote more than {HEADER_MAX} bytes, more than a LUKS2 header can be: not kept, so load can't restore this layout"));
                 continue;
             }
+            Ok(m) => crate::bytes::sha256_file(&dst)
+                .ok()
+                .map(|sha| (m.len(), luks_magic(&dst), sha)),
             Err(_) => None,
         };
-        let ok = |b: &Vec<u8>| {
-            b.starts_with(b"LUKS\xba\xbe")
-                && hdr_and_areas(c).is_none_or(|need| b.len() as u64 >= need)
-        };
-        match (ran, bytes) {
-            (Some(_), Some(b)) if ok(&b) => out.push(
-                Obj::new()
-                    .set("device", n.as_str())
-                    .set("luks_uuid", uuid.map(str::to_string))
-                    .set("label", c.get("label").cloned().unwrap_or(Value::Null))
-                    .set("file", file.as_str())
-                    .set("written_to", path.as_str())
-                    .set("bytes", b.len())
-                    .set("sha256", crate::bytes::sha256_hex(&b))
-                    .build(),
-            ),
-            (Some(_), Some(b)) => {
-                let _ = std::fs::remove_file(sys.p(&path));
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {} bytes that aren't a whole LUKS2 header: not kept, so load can't restore this layout", b.len()));
+        match (ran, facts) {
+            (Some(_), Some((len, true, sha)))
+                if hdr_and_areas(c).is_none_or(|need| len >= need) =>
+            {
+                out.push(
+                    Obj::new()
+                        .set("device", n.as_str())
+                        .set("luks_uuid", uuid.map(str::to_string))
+                        .set("label", c.get("label").cloned().unwrap_or(Value::Null))
+                        .set("file", file.as_str())
+                        .set("written_to", path.as_str())
+                        .set("bytes", len)
+                        .set("sha256", sha)
+                        .build(),
+                );
+            }
+            (Some(_), Some((len, _, _))) => {
+                let _ = std::fs::remove_file(&dst);
+                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {len} bytes that aren't a whole LUKS2 header: not kept, so load can't restore this layout"));
             }
             _ => sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout")),
         }
@@ -278,13 +283,33 @@ pub fn path_at_load(dir: Option<&str>, layout_path: &str, file: &str) -> String 
     format!("{base}/{file}")
 }
 
+/// Whether the file at P starts with LUKS's magic (`LUKS\xba\xbe`, either
+/// version's).
+fn luks_magic(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 6];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"LUKS\xba\xbe"
+}
+
 /// Whether the file at PATH is the header the dump kept (its SHA-256):
-/// None when it is, else why not.
+/// None when it is, else why not.  Hashed a MiB at a time, never held
+/// whole (ext-audit 015); a link at PATH is followed, as ever.
 pub fn check_file(path: &str, h: &Value) -> Option<String> {
     let want = h.get("sha256").and_then(Value::as_str).unwrap_or("");
-    match crate::bytes::read_bounded(std::path::Path::new(path), HEADER_MAX) {
+    let p = std::path::Path::new(path);
+    let sha = match std::fs::metadata(p) {
+        Err(e) => return Some(format!("{path}: {e}")),
+        Ok(m) if m.len() > HEADER_MAX => {
+            return Some(format!("{path}: more than {HEADER_MAX} bytes"));
+        }
+        Ok(_) => crate::bytes::sha256_file(p),
+    };
+    match sha {
         Err(e) => Some(format!("{path}: {e}")),
-        Ok(b) if crate::bytes::sha256_hex(&b) != want => Some(format!(
+        Ok(s) if s != want => Some(format!(
             "{path} isn't the header the dump kept (its SHA-256 differs)"
         )),
         Ok(_) => None,
@@ -465,5 +490,114 @@ mod tests {
             "{:?}",
             sys.warnings()
         );
+    }
+
+    /// A header past `sha256_file`'s MiB reads is kept with its size and
+    /// SHA-256 as cryptsetup wrote it, never read whole; load's check
+    /// hashes it the same way, follows a link to it, and tells it from an
+    /// empty, a cut-short or a missing file (ext-audit 015).
+    #[test]
+    fn big_headers_are_streamed() {
+        let t = Tree::new("luksheader-big");
+        let mut img = crate::probe::luks::sample::luks2(
+            "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a",
+            "ubuntu-data-enc",
+        );
+        img.resize((3 << 20) + 7, 0x5a);
+        t.file("/dev/vda5", &img);
+        let mut c = crate::probe::probe_all(&crate::bytes::MemSource(img.clone()))[0].to_json();
+        let hs = c
+            .get("header_size")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap();
+        let keyslots = img.len() as u64 - 2 * hs;
+        if let Value::Obj(o) = &mut c {
+            for (k, v) in o.iter_mut() {
+                if k == "keyslots_size" {
+                    *v = Value::from(keyslots.to_string());
+                }
+            }
+        }
+        let disks = vec![
+            Obj::new()
+                .set("name", "vda")
+                .set(
+                    "partitions",
+                    vec![
+                        Obj::new()
+                            .set("name", "vda5")
+                            .set("path", "/dev/vda5")
+                            .set("content", c)
+                            .build(),
+                    ],
+                )
+                .build(),
+        ];
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Backup {
+                root: t.root().to_path_buf(),
+            }),
+            true,
+        );
+        let opts = Options {
+            keep: vec!["vda5".into()],
+            dir: Some("/hdr".into()),
+        };
+        let h = capture(&sys, &[&disks], &[], &opts);
+        assert_eq!(h.len(), 1, "{:?}", sys.warnings());
+        assert_eq!(
+            h[0].get("bytes").and_then(Value::as_u64),
+            Some(img.len() as u64)
+        );
+        assert_eq!(
+            h[0].get("sha256").and_then(Value::as_str),
+            Some(crate::bytes::sha256_hex(&img).as_str())
+        );
+        let path = t
+            .p("/hdr/luks2-header-6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a.img")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(check_file(&path, &h[0]), None);
+        let link = t.p("/link.img").to_string_lossy().into_owned();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(check_file(&link, &h[0]), None);
+        let short = t.p("/short.img").to_string_lossy().into_owned();
+        std::fs::write(&short, &img[..img.len() - 1]).unwrap();
+        let empty = t.p("/empty.img").to_string_lossy().into_owned();
+        std::fs::write(&empty, b"").unwrap();
+        for f in [&short, &empty] {
+            assert!(
+                check_file(f, &h[0]).unwrap().contains("SHA-256 differs"),
+                "{f}"
+            );
+        }
+        let missing = t.p("/missing.img").to_string_lossy().into_owned();
+        assert!(
+            check_file(&missing, &h[0])
+                .unwrap()
+                .starts_with(&format!("{missing}: "))
+        );
+        // Not LUKS's magic at the start, though long enough: not kept.
+        let mut not = img.clone();
+        not[0] = b'X';
+        t.file("/dev/vda5", &not);
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Backup {
+                root: t.root().to_path_buf(),
+            }),
+            true,
+        );
+        assert!(capture(&sys, &[&disks], &[], &opts).is_empty());
+        assert!(
+            sys.warnings()[0].contains(&format!(
+                "wrote {} bytes that aren't a whole LUKS2 header",
+                img.len()
+            )),
+            "{:?}",
+            sys.warnings()
+        );
+        assert!(!std::path::Path::new(&path).exists());
     }
 }

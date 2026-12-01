@@ -2764,7 +2764,7 @@ impl Builder<'_> {
         let text = match vg_metadata(vg) {
             Ok(t) => t,
             Err(e) => {
-                self.problems.push(format!("volume group {name}: {e}"));
+                self.problems.push(format!("volume group {name:?}: {e}"));
                 return;
             }
         };
@@ -10415,18 +10415,13 @@ impl Builder<'_> {
         };
         let conf = s(&lilo, "conf").unwrap_or_else(|| crate::boot::LILO_CONF.into());
         // The copy is written, and removed, at {t}{conf}.bko-holt from
-        // outside the chroot: CONF must name a file inside the target
-        // (ext-audit 001).  The dump's is always /etc/lilo.conf.
-        let in_target = conf.starts_with('/')
-            && std::path::Path::new(&conf).components().all(|c| {
-                matches!(
-                    c,
-                    std::path::Component::RootDir | std::path::Component::Normal(_)
-                )
-            });
-        if !in_target {
+        // outside the chroot, while the host's /dev, /proc, /sys and /run
+        // are bound onto the target's: CONF must be the one file the dump
+        // ever keeps, /etc/lilo.conf (ext-audit 001).
+        if conf != crate::boot::LILO_CONF {
             self.problems.push(format!(
-                "LILO: the dump's boot.lilo.conf {conf:?} isn't an absolute path without .., so it doesn't name a file in the restored system"
+                "LILO: the dump's boot.lilo.conf {conf:?} isn't {}, the only one bko-holt dump keeps, so bko-holt won't write a copy of it in the restored system",
+                crate::boot::LILO_CONF
             ));
             return Vec::new();
         }
@@ -14792,10 +14787,11 @@ mod tests {
         }
     }
 
-    /// boot.lilo.conf must name a file in the restored system: the copy
-    /// lilo runs on is written, and removed, at `{t}{conf}.bko-holt` from
-    /// outside the chroot.  A relative one, or one with a `..`, is a plan
-    /// problem, and no LILO step is built (ext-audit 001).
+    /// boot.lilo.conf must be /etc/lilo.conf, the dump's: the copy lilo
+    /// runs on is written, and removed, at `{t}{conf}.bko-holt` from
+    /// outside the chroot, while the host's /run and /dev are bound in.
+    /// Any other (relative, with a `..`, or in /run) is a plan problem, and
+    /// no LILO step is built (ext-audit 001).
     #[test]
     fn a_lilo_conf_outside_the_target_is_a_problem() {
         let j = std::fs::read_to_string(concat!(
@@ -14812,12 +14808,19 @@ mod tests {
             "{:?}",
             good.problems
         );
-        for conf in ["/etc/../../../root/x", "etc/lilo.conf", "../x"] {
+        for conf in [
+            "/etc/../../../root/x",
+            "etc/lilo.conf",
+            "../x",
+            "/run/a/b",
+            "/dev/lilo-x",
+            "/etc/lilo.conf/",
+        ] {
             let changed = j.replacen(from, &format!("\"conf\": \"{conf}\""), 1);
             assert_ne!(changed, j, "{from}");
             let b = built_from(&changed, &[]);
             let want = format!(
-                "LILO: the dump's boot.lilo.conf {conf:?} isn't an absolute path without .., so it doesn't name a file in the restored system"
+                "LILO: the dump's boot.lilo.conf {conf:?} isn't /etc/lilo.conf, the only one bko-holt dump keeps, so bko-holt won't write a copy of it in the restored system"
             );
             assert!(b.problems.contains(&want), "{conf}: {:?}", b.problems);
             let t = text(b.stage(Stage::Boot));

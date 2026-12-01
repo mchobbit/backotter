@@ -1551,8 +1551,27 @@ mod hook {
     }
 }
 
+/// Whether P is no path bko-holt writes or makes private: relative, or with
+/// a `..` in it.  Asked before whether P is under `RUN_DIR`, which
+/// `Path::starts_with` answers by P's words alone (`RUN_DIR/lvm/../../etc`
+/// would be; ext-audit 001).
+fn unsafe_path(p: &std::path::Path) -> bool {
+    !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// DIR and the directories up to it made 0700 where missing; DIR itself made
+/// 0700 when it is under `RUN_DIR`.  A relative DIR, or one with a `..`, is
+/// refused (`unsafe_path`).
 fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if unsafe_path(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an absolute path without ..",
+        ));
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1563,29 +1582,72 @@ fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_private(path: &str, text: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    f.write_all(text.as_bytes())
+/// TEXT into PATH, which must be a regular file: a new one made (0600 when
+/// PRIVATE, else under the umask), an existing one written in place, so it
+/// keeps its inode, owner, mode, xattrs and hard links as restored (but
+/// made 0600 when PRIVATE).  Refused with nothing written: PATH a symbolic
+/// link, anything else but a regular file (a FIFO, whose open would wait
+/// for a reader; a device node), or another file by the time it is opened.
+fn write_regular(path: &str, text: &str, private: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let refused = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    if private {
+        new.mode(0o600);
+    }
+    // O_EXCL: a symbolic link there, dangling or not, is "already there".
+    let mut f = match new.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let before = std::fs::symlink_metadata(path)?;
+            if before.file_type().is_symlink() {
+                return Err(refused(
+                    "a symbolic link, which bko-holt doesn't write through",
+                ));
+            }
+            if !before.is_file() {
+                return Err(refused("not a regular file"));
+            }
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            let opened = f.metadata()?;
+            if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+                return Err(refused("changed while it was being opened"));
+            }
+            f
+        }
+        Err(e) => return Err(e),
+    };
+    if private {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(text.as_bytes())?;
+    f.set_len(text.len() as u64)
 }
 
-/// A file a step writes.  Under `RUN_DIR` (bko-holt's own: keys, LVM
+/// A file a step writes.  PATH must be absolute, without `..`, or it is
+/// refused before anything else (`unsafe_path`), so that "under `RUN_DIR`"
+/// says where the file is.  Under `RUN_DIR` (bko-holt's own: keys, LVM
 /// metadata, lists) it's private, 0600 in 0700 directories.  Anywhere else
 /// it's the restored system's (Proxmox's /etc/kernel/proxmox-boot-uuids):
-/// written as before, an existing file keeping its mode and owner, a new
+/// an existing file written in place, keeping its mode and owner, a new
 /// one and its directories made under the umask; but one the step says is
 /// PRIVATE (LILO's copy of lilo.conf, which can hold password=) is 0600,
 /// in directories made under the umask.  There the file, or its
 /// directory, being a symbolic link is refused: bko-holt writes from
 /// outside the chroot, where the link would name a rescue system's file.
+/// Only those two are looked at: a link higher up (`{t}/etc` to `/etc`) is
+/// followed, as the boot stage, which chroots into the restored system,
+/// trusts it anyway (holt-json.md, "A hostile backup").  Anywhere, the file
+/// must be a regular one (`write_regular`): a symbolic link, a FIFO or a
+/// device node there is refused, nothing written.
 fn write_file(path: &str, text: &str, private: bool) -> Result<(), String> {
     let p = std::path::Path::new(path);
+    if unsafe_path(p) {
+        return Err(format!(
+            "{path}: not an absolute path without `..`, so bko-holt doesn't write it"
+        ));
+    }
     let ours = p.starts_with(RUN_DIR);
     if !ours {
         for q in [p, p.parent().unwrap_or(p)] {
@@ -1605,12 +1667,7 @@ fn write_file(path: &str, text: &str, private: bool) -> Result<(), String> {
         };
         made.map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let written = if ours || private {
-        write_private(path, text)
-    } else {
-        std::fs::write(path, text)
-    };
-    written.map_err(|e| format!("{path}: {e}"))
+    write_regular(path, text, ours || private).map_err(|e| format!("{path}: {e}"))
 }
 
 /// `settle::check` of the target OPTS names and the target disks DISKS
@@ -1781,6 +1838,112 @@ mod tests {
             "HOST\n"
         );
         assert!(!host.join("proxmox-boot-uuids").exists());
+    }
+
+    /// A step's file named with a `..`, or relative, is refused before
+    /// anything is made or written: `RUN_DIR/lvm/../../..` is under `RUN_DIR`
+    /// by its words only, and once was written as bko-holt's own, its
+    /// directory made 0700 (ext-audit 001).  So too a target path with a
+    /// `..` (a layout's LILO conf).
+    #[test]
+    fn write_file_refuses_dotdot_and_relative_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("load-exec-write-dotdot");
+        t.dir("/etc");
+        let etc = t.p("/etc");
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // RUN_DIR/lvm/../../.. is /: this names the tree's etc/x.vg.
+        let lexical = format!("{RUN_DIR}/lvm/../../..{}", etc.join("x.vg").display());
+        assert!(std::path::Path::new(&lexical).starts_with(RUN_DIR));
+        let target = format!(
+            "{}/etc/../../outside/lilo.conf.bko-holt",
+            t.p("/t").display()
+        );
+        for path in [lexical.as_str(), target.as_str(), "etc/x", "x.vg"] {
+            for c in [
+                Cmd::write_file(path, "x\n".to_string()),
+                Cmd::write_file(path, "x\n".to_string()).private(),
+            ] {
+                let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+                assert_eq!(
+                    e,
+                    format!(
+                        "{path}: not an absolute path without `..`, so bko-holt doesn't write it"
+                    )
+                );
+            }
+        }
+        assert!(!etc.join("x.vg").exists());
+        assert!(!t.p("/outside").exists() && !t.p("/t").exists());
+        assert_eq!(
+            std::fs::metadata(&etc).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        for dir in [
+            format!("{RUN_DIR}/lvm/../../..{}", etc.display()),
+            "rel/dir".to_string(),
+        ] {
+            let e = mkdir_private(std::path::Path::new(&dir)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{dir}");
+        }
+        assert_eq!(
+            std::fs::metadata(&etc).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+    }
+
+    /// Only a regular file is written: a FIFO at the file's place is
+    /// refused at once (its open would wait for a reader), a directory too,
+    /// and a symbolic link, even a dangling one, is never written through
+    /// nor made.  An existing file is written in place: its hard links see
+    /// the new text (ext-audit 001).
+    #[test]
+    fn write_file_writes_regular_files_only() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = Tree::new("load-exec-write-regular");
+        tree.dir("/etc");
+        let fifo = tree.p("/etc/lilo.conf.bko-holt");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let path = fifo.to_string_lossy().into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cmd = Cmd::write_file(&path, "password=x\n".to_string()).private();
+            let _ = tx.send(run_cmd(&cmd, &mut None, &Sys::host()));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a write to a FIFO waited for a reader")
+            .unwrap_err();
+        assert_eq!(err, format!("{}: not a regular file", fifo.display()));
+        tree.dir("/etc/d");
+        let dir = tree.p("/etc/d");
+        let err = write_regular(&dir.to_string_lossy(), "x", false).unwrap_err();
+        assert_eq!(err.to_string(), "not a regular file");
+        // A dangling link: write_file refuses it as a link in the restored
+        // system; write_regular (RUN_DIR's files too) as a link.
+        let gone = tree.p("/gone");
+        let link = tree.p("/etc/l");
+        std::os::unix::fs::symlink(&gone, &link).unwrap();
+        for private in [false, true] {
+            let err = write_regular(&link.to_string_lossy(), "x", private).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "a symbolic link, which bko-holt doesn't write through"
+            );
+        }
+        assert!(!gone.exists());
+        // In place: the restored file's hard link sees the new text, and
+        // the inode is the same.
+        tree.file("/etc/kernel/proxmox-boot-uuids", "OLD-OLD-OLD\n");
+        let file = tree.p("/etc/kernel/proxmox-boot-uuids");
+        let hard = tree.p("/etc/kernel/hard");
+        std::fs::hard_link(&file, &hard).unwrap();
+        let ino = std::fs::metadata(&file).unwrap().ino();
+        let cmd = Cmd::write_file(&file.to_string_lossy(), "1234-ABCD\n".to_string());
+        assert_eq!(run_cmd(&cmd, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(std::fs::read_to_string(&hard).unwrap(), "1234-ABCD\n");
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino);
     }
 
     /// A command that `warns` gives back its stderr's warning lines when it

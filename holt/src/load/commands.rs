@@ -1820,10 +1820,24 @@ pub(crate) fn lvm_size(bytes: u64) -> String {
 
 /// The volume group as `vgcfgrestore` reads it, from the dump's view of it:
 /// without its thin pools and thin LVs (`thin_of`'s `dropped`), which
-/// lvcreate makes after it.
+/// lvcreate makes after it.  Err when the group's, a PV's or an LV's name
+/// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
+/// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
     use crate::json::Obj;
-    let name = s(vg, "name").ok_or("a volume group without a name")?;
+    let lvm_name = |what: &str, n: String| {
+        if crate::sys::safe_lvm_name(&n) {
+            Ok(n)
+        } else {
+            Err(format!(
+                "{what} {n:?} isn't a name LVM makes (1 to 127 of A-Z a-z 0-9 + _ . -, not . or .., no leading -)"
+            ))
+        }
+    };
+    let name = lvm_name(
+        "the name",
+        s(vg, "name").ok_or("a volume group without a name")?,
+    )?;
     let ext = num(vg, "extent_size_bytes").ok_or("no extent size")? / 512;
     let thin = thin_of(vg)?;
     let mut pvs = Obj::new();
@@ -1833,7 +1847,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
         .into_iter()
         .flatten()
     {
-        let pn = s(pv, "name").ok_or("a PV without a name")?;
+        let pn = lvm_name("PV", s(pv, "name").ok_or("a PV without a name")?)?;
         pvs.put(
             &pn,
             Obj::new()
@@ -1860,7 +1874,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
         .into_iter()
         .flatten()
     {
-        let ln = s(lv, "name").ok_or("an LV without a name")?;
+        let ln = lvm_name("LV", s(lv, "name").ok_or("an LV without a name")?)?;
         if thin.dropped.contains(&ln) {
             continue;
         }
@@ -10316,6 +10330,22 @@ impl Builder<'_> {
             return Vec::new();
         };
         let conf = s(&lilo, "conf").unwrap_or_else(|| crate::boot::LILO_CONF.into());
+        // The copy is written, and removed, at {t}{conf}.bko-holt from
+        // outside the chroot: CONF must name a file inside the target
+        // (ext-audit 001).  The dump's is always /etc/lilo.conf.
+        let in_target = conf.starts_with('/')
+            && std::path::Path::new(&conf).components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            });
+        if !in_target {
+            self.problems.push(format!(
+                "LILO: the dump's boot.lilo.conf {conf:?} isn't an absolute path without .., so it doesn't name a file in the restored system"
+            ));
+            return Vec::new();
+        }
         match s(&lilo, "boot") {
             None => self.problems.push(format!("LILO: {conf} has no boot=, so lilo would write to the root partition's boot sector; bko-holt load supports LILO in a disk's MBR only (boot=/dev/DISK)")),
             Some(b) => match self.names.src_of_path(&b) {
@@ -14300,6 +14330,97 @@ mod tests {
         // A writable LV without the flag: no lvchange.
         let cl = closers(&vg);
         assert!(!cl.iter().any(|c| c.contains("lvchange")), "{cl:?}");
+    }
+
+    /// A volume group name LVM wouldn't make (a `..` in it would put its
+    /// metadata file outside `RUN_DIR/lvm`), or such a PV or LV name, is a
+    /// plan problem, and the group gets no step: no metadata written, no
+    /// vgcfgrestore (ext-audit 001).
+    #[test]
+    fn names_lvm_wouldnt_make_are_problems() {
+        let j = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/rocky10-lvm/src.json"
+        ))
+        .unwrap();
+        let good = built_from(&j, &[]);
+        let t = text(good.stage(Stage::Assemble));
+        assert!(
+            t.contains(&format!("cat > {RUN_DIR}/lvm/rl_host-1.vg <<"))
+                && t.contains("vgcfgrestore"),
+            "{t}"
+        );
+        assert!(
+            !good.problems.iter().any(|p| p.starts_with("volume group ")),
+            "{:?}",
+            good.problems
+        );
+        for (from, to, what) in [
+            (
+                "\"name\": \"rl_host-1\"",
+                "\"name\": \"../../../etc/bko\"",
+                "the name \"../../../etc/bko\"",
+            ),
+            (
+                "\"name\": \"rl_host-1\"",
+                "\"name\": \"-vg\"",
+                "the name \"-vg\"",
+            ),
+            ("\"name\": \"pv0\"", "\"name\": \"a/b\"", "PV \"a/b\""),
+            (
+                "\"name\": \"root\"",
+                "\"name\": \"[root]\"",
+                "LV \"[root]\"",
+            ),
+        ] {
+            let changed = j.replacen(from, to, 1);
+            assert_ne!(changed, j, "{from}");
+            let b = built_from(&changed, &[]);
+            assert!(
+                b.problems.iter().any(|p| p.starts_with("volume group ")
+                    && p.contains(&format!("{what} isn't a name LVM makes"))),
+                "{to}: {:?}",
+                b.problems
+            );
+            let t = text(b.stage(Stage::Assemble));
+            assert!(
+                !t.contains(".vg <<") && !t.contains("vgcfgrestore") && !t.contains("/etc/bko"),
+                "{to}: {t}"
+            );
+        }
+    }
+
+    /// boot.lilo.conf must name a file in the restored system: the copy
+    /// lilo runs on is written, and removed, at `{t}{conf}.bko-holt` from
+    /// outside the chroot.  A relative one, or one with a `..`, is a plan
+    /// problem, and no LILO step is built (ext-audit 001).
+    #[test]
+    fn a_lilo_conf_outside_the_target_is_a_problem() {
+        let j = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/slackware15/src.json"
+        ))
+        .unwrap();
+        let from = "\"conf\": \"/etc/lilo.conf\"";
+        let good = built_from(&j, &[]);
+        let t = text(good.stage(Stage::Boot));
+        assert!(t.contains(" lilo "), "{t}");
+        assert!(
+            !good.problems.iter().any(|p| p.contains("boot.lilo.conf")),
+            "{:?}",
+            good.problems
+        );
+        for conf in ["/etc/../../../root/x", "etc/lilo.conf", "../x"] {
+            let changed = j.replacen(from, &format!("\"conf\": \"{conf}\""), 1);
+            assert_ne!(changed, j, "{from}");
+            let b = built_from(&changed, &[]);
+            let want = format!(
+                "LILO: the dump's boot.lilo.conf {conf:?} isn't an absolute path without .., so it doesn't name a file in the restored system"
+            );
+            assert!(b.problems.contains(&want), "{conf}: {:?}", b.problems);
+            let t = text(b.stage(Stage::Boot));
+            assert!(!t.contains(" lilo ") && !t.contains(conf), "{conf}: {t}");
+        }
     }
 
     /// Vanilla OS's vos-root: vgcfgrestore's file has the PV, the group and

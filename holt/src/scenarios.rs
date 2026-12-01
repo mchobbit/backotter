@@ -4968,6 +4968,64 @@ fn garuda_runner() -> FakeRunner {
     r
 }
 
+/// A subvolume's ro property comes from `btrfs subvolume list -r`, the
+/// list the dump runs anyway: one `btrfs property get` per subvolume (the
+/// inode's), not two, and the same properties `property get -t s` gives
+/// (ext-audit 014).  When that list fails, `-t s` is asked as before.
+#[test]
+fn btrfs_ro_from_the_read_only_list() {
+    let dump = |inner: FakeRunner| {
+        let (t, calls) = (garuda(), inner.calls.clone());
+        let sys = Sys::new(t.root(), Box::new(inner), true);
+        let os = crate::osrel::read(&sys);
+        let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+        let subvols = v
+            .at(&["storage", "btrfs", "0", "subvolumes"])
+            .cloned()
+            .unwrap();
+        let calls = calls.borrow().clone();
+        (subvols, calls)
+    };
+    let props = |subvols: &Value| -> Vec<(String, String)> {
+        subvols
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                (
+                    s(x, &["path"]).to_string(),
+                    x.get("properties").unwrap().compact(),
+                )
+            })
+            .collect()
+    };
+    let gets = |calls: &[String], kind: &str| {
+        let p = format!("btrfs property get -t {kind} ");
+        calls.iter().filter(|c| c.starts_with(&p)).count()
+    };
+    let (listed, calls) = dump(garuda_runner());
+    let n = GARUDA_SUBVOLS.len() + GARUDA_SNAPSHOTS.len() + 1;
+    assert_eq!(gets(&calls, "s"), 0, "{calls:#?}");
+    assert_eq!(gets(&calls, "i"), n, "{calls:#?}");
+    for x in listed.as_array().unwrap() {
+        let snap = s(x, &["path"]).ends_with("/snapshot");
+        assert_eq!(
+            x.get("readonly"),
+            Some(&Value::Bool(snap)),
+            "{}",
+            x.compact()
+        );
+        let ro = if snap { "true" } else { "false" };
+        assert_eq!(s(x, &["properties", "ro"]), ro, "{}", x.compact());
+    }
+    // Without the read-only list: -t s per subvolume, the same properties.
+    let mut r = garuda_runner();
+    r.answers.remove("btrfs subvolume list -a -r /").unwrap();
+    let (asked, calls) = dump(r);
+    assert_eq!(gets(&calls, "s"), n, "{calls:#?}");
+    assert_eq!(props(&asked), props(&listed));
+}
+
 /// Garuda read back and planned (docs/design/garuda.md, "What GA2 found"
 /// and "What GA4 found"; holt/tests/corpus/garuda/plan.txt): supported by
 /// its ID; GRUB from `LoaderInfo`, dracut as the generator through

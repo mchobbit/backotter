@@ -271,10 +271,12 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
 /// has no answer for fails; a program named by `without` isn't installed.
+/// `calls`, every command asked, is shared: a test keeps a clone of it to
+/// read once the runner is boxed in a `Sys`.
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
-    pub calls: RefCell<Vec<String>>,
+    pub calls: std::rc::Rc<RefCell<Vec<String>>>,
     pub missing: Vec<String>,
 }
 

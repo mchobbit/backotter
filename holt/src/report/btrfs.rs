@@ -34,7 +34,8 @@ pub(crate) fn btrfs_allocation(sys: &Sys, uuid: &str) -> Option<Value> {
 /// with zstd, what its own files take uncompressed (du's apparent size, the
 /// subvolumes under it not counted): load's doesn't-fit check.
 pub(crate) fn top_level_json(sys: &Sys, path: &str, features: Option<&[String]>) -> Value {
-    let props = btrfs_properties(sys, path).build();
+    // Subvolume 5 is never in `subvolume list -r`: its ro is asked.
+    let props = btrfs_properties(sys, path, None).build();
     let ro = props.get("ro").and_then(Value::as_str) == Some("true");
     let zstd = features.is_some_and(|f| f.iter().any(|x| x == "compress_zstd"));
     let uncompressed = zstd
@@ -121,26 +122,27 @@ pub(super) fn btrfs_json(
                 "btrfs",
                 &["subvolume", "list", "-a", "-p", "-u", "-q", &m.target],
             ) {
-                let ro: Vec<u64> = sys
+                // The read-only subvolumes' IDs; None when the list failed.
+                let ro: Option<std::collections::HashSet<u64>> = sys
                     .run("btrfs", &["subvolume", "list", "-a", "-r", &m.target])
                     .map(|o| {
                         o.lines()
                             .filter_map(parse_btrfs_subvol_line)
                             .filter_map(|v| v.get("id").and_then(Value::as_u64))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 let list = out
                     .lines()
                     .filter_map(parse_btrfs_subvol_line)
                     .map(|mut v| {
                         let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let is_ro = ro.as_ref().map(|r| r.contains(&id));
                         let path = v.get("path").and_then(Value::as_str).map(str::to_string);
                         let props = path
                             .and_then(|p| btrfs_reachable_path(&mounts, &p))
-                            .map(|p| btrfs_properties(sys, &p));
+                            .map(|p| btrfs_properties(sys, &p, is_ro));
                         if let Value::Obj(o) = &mut v {
-                            o.push(("readonly".into(), Value::Bool(ro.contains(&id))));
+                            o.push(("readonly".into(), Value::Bool(is_ro.unwrap_or(false))));
                             o.push(("properties".into(), props.map_or(Value::Null, Obj::build)));
                         }
                         v
@@ -236,10 +238,19 @@ pub fn btrfs_reachable_path(mounts: &[&Mount], path: &str) -> Option<String> {
 }
 
 /// A subvolume's properties: `btrfs property get` for the subvolume (ro)
-/// and for its root directory's inode (compression).
-fn btrfs_properties(sys: &Sys, path: &str) -> Obj {
+/// and for its root directory's inode (compression).  RO is the subvolume's
+/// flag from `btrfs subvolume list -r` when that answered: the same flag
+/// `property get -t s` reads, without a run per subvolume (ext-audit 014).
+fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>) -> Obj {
     let mut o = Obj::new();
-    for t in ["s", "i"] {
+    let kinds: &[&str] = match ro {
+        Some(r) => {
+            o.put("ro", if r { "true" } else { "false" });
+            &["i"]
+        }
+        None => &["s", "i"],
+    };
+    for &t in kinds {
         if let Some(out) = sys.run("btrfs", &["property", "get", "-t", t, path]) {
             for (k, v) in out.lines().filter_map(|l| l.trim().split_once('=')) {
                 o.put(k, v);

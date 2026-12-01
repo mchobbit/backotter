@@ -1161,9 +1161,6 @@ mod tests {
         );
     }
 
-    /// The image's protective MBR has a disk signature (KIWI's), which
-    /// sfdisk leaves zero: written after it, as the source's.  A zero one
-    /// (sfdisk's, parted's) writes nothing.
     /// boot.transactional's filesystem is one word under `RUN_DIR/btrfs`:
     /// a `..` in a layout's UUID can't mount the top level outside it
     /// (ext-audit 002).
@@ -1179,6 +1176,9 @@ mod tests {
         assert!(!bt.contains("/btrfs/../"), "{bt}");
     }
 
+    /// The image's protective MBR has a disk signature (KIWI's), which
+    /// sfdisk leaves zero: written after it, as the source's.  A zero one
+    /// (sfdisk's, parted's) writes nothing.
     #[test]
     fn microos_pmbr_signature() {
         let p = text(plan(&microos(), &["--repo", "/srv/repo"]).stage(Stage::Partition));

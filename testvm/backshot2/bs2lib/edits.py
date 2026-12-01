@@ -883,17 +883,30 @@ def build(d, op, params):
 
 # ---- what a resize does to what's on a device ---------------------------------
 
-def propagate(d, dev, new_bytes, grow_fs=True, grow_pv=True, sector=None):
+def physical_sector(d, dev):
+    """DEV's physical sector size: its own record's, or a partition's disk's."""
+    if dev.get("physical_sector_size"):
+        return dev["physical_sector_size"]
+    dk = dumpx.disk_of_part(d, dev["name"]) if dev.get("name") else None
+    return (dk or {}).get("physical_sector_size")
+
+
+def propagate(d, dev, new_bytes, grow_fs=True, grow_pv=True, sector=None, below=None):
     """The sets for what DEV holds once DEV is NEW_BYTES (DEV's own record
     already says so in D), and, with SECTOR, once its logical sectors are
-    SECTOR bytes.  Invalid when what's on it can't follow."""
+    SECTOR bytes.  BELOW is then the physical sector size of the device DEV
+    is built on: a dm device's physical sector is max(its logical, BELOW),
+    never the max with DEV's own record, which an earlier edit may have
+    raised (bs2all-20261128-101037's chimera-uefi-7a5946a2: luks_geometry to
+    4096, then to 512, left the dm devices 512/4096 where load makes 512/512).
+    Invalid when what's on it can't follow."""
     c = dev.get("content") or {}
     t = c.get("type")
     loc = dumpx.locator(d, dev)
     sets = {}
     if sector and (dev.get("logical_sector_size") or 512) != sector and dev.get("start_lba") is None:
         dev["logical_sector_size"] = sector
-        dev["physical_sector_size"] = max(sector, dev.get("physical_sector_size") or sector)
+        dev["physical_sector_size"] = max(sector, (below if below else dev.get("physical_sector_size")) or sector)
         sets[loc] = {"dev": {"logical_sector_size": sector, "physical_sector_size": dev["physical_sector_size"]}}
     if t is None:
         return sets
@@ -906,14 +919,14 @@ def propagate(d, dev, new_bytes, grow_fs=True, grow_pv=True, sector=None):
         f = luks_fields(c)
         for k in dumpx.children(d, dev["name"]):
             if new_bytes is None:
-                sets = merge_sets(sets, propagate(d, k, None, grow_fs, grow_pv, sector))
+                sets = merge_sets(sets, propagate(d, k, None, grow_fs, grow_pv, sector, physical_sector(d, dev)))
                 continue
             payload = new_bytes - f["offset"]
             if payload <= 0 or payload % f["sector_size"]:
                 raise Invalid("LUKS payload no longer fits its sectors")
             k["size_bytes"] = payload
             sets = merge_sets(sets, {k["name"]: {"dev": {"size_bytes": payload}}})
-            sets = merge_sets(sets, propagate(d, k, payload, grow_fs, grow_pv, sector))
+            sets = merge_sets(sets, propagate(d, k, payload, grow_fs, grow_pv, sector, physical_sector(d, dev)))
         return sets
     if t == "LVM2_member":
         rec = vgr = None
@@ -939,7 +952,7 @@ def propagate(d, dev, new_bytes, grow_fs=True, grow_pv=True, sector=None):
             for x in vgr.get("logical_volumes") or []:
                 kid = dumpx.lv_device(d, vgr["name"], x["name"])
                 if kid is not None and rec["name"] in [s["stripes"][0] for s in x.get("segments") or [] if s.get("stripes")]:
-                    sets = merge_sets(sets, propagate(d, kid, None, grow_fs, grow_pv, sector))
+                    sets = merge_sets(sets, propagate(d, kid, None, grow_fs, grow_pv, sector, physical_sector(d, dev)))
         return sets
     if t in ("ext2", "ext3", "ext4"):
         if sector and c["block_size"] < sector:

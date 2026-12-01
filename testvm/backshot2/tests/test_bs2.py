@@ -114,6 +114,29 @@ class TestApply(unittest.TestCase):
         with self.assertRaises(Invalid):
             E.build(LUKS, "luks_geometry", {"dev": dev, "header_size": 12345, "keyslots_size": f["keyslots_size"], "offset": f["offset"], "sector_size": 512})
 
+    def test_stacked_luks_sector_sizes_go_back(self):
+        # bs2all-20261128-101037's chimera-uefi-7a5946a2: luks_geometry to
+        # 4096-byte sectors, then back to 512.  dm-crypt's physical sector is
+        # max(its crypt sector, the disk's), so the dm devices are 512/512
+        # again, not 512/4096 from the first edit's record.
+        dev = "vda3"
+        f = E.luks_fields(dumpx.devices(LUKS)[dev]["content"])
+        p = {"dev": dev, "header_size": f["header_size"], "keyslots_size": f["keyslots_size"], "offset": f["offset"]}
+        d = E.apply(LUKS, [E.build(LUKS, "luks_geometry", {**p, "sector_size": 4096})])
+        self.assertEqual((dumpx.devices(d)["dm-1"]["logical_sector_size"], dumpx.devices(d)["dm-1"]["physical_sector_size"]), (4096, 4096))
+        d = E.apply(d, [E.build(d, "luks_geometry", {**p, "sector_size": 512})])
+        for n in ("dm-0", "dm-1"):
+            k = dumpx.devices(d)[n]
+            self.assertEqual((k["logical_sector_size"], k["physical_sector_size"]), (512, 512), n)
+        # A 4096-byte physical disk keeps 4096 beneath 512-byte crypt sectors.
+        big = copy.deepcopy(LUKS)
+        dumpx.disk(big)["physical_sector_size"] = 4096
+        d = E.apply(big, [E.build(big, "luks_geometry", {**p, "sector_size": 4096})])
+        d = E.apply(d, [E.build(d, "luks_geometry", {**p, "sector_size": 512})])
+        for n in ("dm-0", "dm-1"):
+            k = dumpx.devices(d)[n]
+            self.assertEqual((k["logical_sector_size"], k["physical_sector_size"]), (512, 4096), n)
+
     def test_renumber_keeps_partitions_in_number_order(self):
         # bko-holt's dump lists partitions by number (natural name order), and
         # judge.py compares them by index: vda2 renumbered to 4 comes last.

@@ -57,5 +57,10 @@ test hosts.  Stdlib only; Python 3.9 or newer.
 # shrinks (judge.py fit_vg: at most PCT of the LV's own extents, not only of
 # its partition), so an LVM case on a smaller target draws a PCT load takes
 # (rocky10-lvm-5736d0f794b5dc46 drew 3 for a 3.03% LV shrink); every other
-# case is GENERATOR 9's but for the field.
-GENERATOR = "10"
+# case is GENERATOR 9's but for the field.  11 (2026-12-01): a second
+# luks_geometry on a device sets its dm devices' physical sector from the
+# device beneath (edits.propagate's BELOW), not the max with the first edit's
+# record, so 4096 then 512 leaves them 512/512 as load makes them
+# (bs2all-20261128-101037 chimera-uefi-7a5946a2e154e816; ubuntu24-luks seed
+# 184); every other case is GENERATOR 10's but for the field.
+GENERATOR = "11"

@@ -2271,6 +2271,52 @@ kept_or_down() {
     fi
 }
 
+# The restored boot's journal, when it never answered SSH (the console shows
+# only a login prompt): its disks' writes, snap_hold's before vm_down, mounted
+# read-only over the restored disks, and the boot's journal (its console's
+# boot ID, else the last one there) into logs/restored-journal.txt.  For
+# phase_verify (its key and DST_MP); what the FAIL line names in RJ_NOTE.
+# (Not in a subshell: snap_save closes snap_hold's fds, and HT_MOUNTED.)
+restored_journal() {
+    RJ_NOTE=""
+    local d=$R/tmp/restored-boot out=$R/logs/restored-journal.txt f i main="" others=() id j
+    rm -rf "$d"; mkdir -p "$d"
+    snap_save "$d"
+    # Each restored disk's overlay: the next one of its size, in QEMU's order
+    # (its disks' on vm-run's command line; a UEFI variable store's is smaller),
+    # named its backing file (a zram target's raw, as vm-run boots it).
+    local used=() vs fmt
+    for ((i = 0; i < n; i++)); do
+        vs=$(size_of "${dst[i]}" 2>/dev/null) || continue
+        for f in "${SNAP_FILES[@]}"; do
+            [[ " ${used[*]} " != *" $f "* && $(size_of "$f" 2>/dev/null) == "$vs" ]] || continue
+            fmt=raw; [[ -b ${dst[i]} ]] || fmt=$(qemu-img info --output=json "${dst[i]}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["format"])') || break
+            qemu-img rebase -u -F "$fmt" -b "$(realpath "${dst[i]}")" "$f" || break
+            used+=("$f")
+            if ((i == 0)); then main=$f; else others+=(--disk "$f"); fi
+            break
+        done
+    done
+    if [[ -z $main ]]; then rm -rf "$d"; RJ_NOTE="no journal: QEMU's -snapshot file of ${dst[0]} not found"; return; fi
+    if ! (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${others[@]}" "${key[@]}" "$main" "$DST_MP") > "$R/logs/restored-journal-mount.log" 2>&1; then
+        rm -rf "$d"; RJ_NOTE="no journal: its disks don't mount, logs/restored-journal-mount.log"; return
+    fi
+    HT_MOUNTED=$DST_MP
+    j=$DST_MP/var/log/journal
+    id=$(grep -aoE 'bootid=[0-9a-f]{32}' "$R/logs/restored-serial.log" | tail -n 1 | cut -d= -f2)
+    if [[ ! -d $j ]]; then
+        RJ_NOTE="no journal: no /var/log/journal on the restored root"
+    elif [[ -n $id ]] && journalctl -D "$j" -b "$id" -o short-monotonic --no-pager > "$out" 2>&1; then
+        RJ_NOTE="logs/restored-journal.txt"
+    elif journalctl -D "$j" -b 0 -o short-monotonic --no-pager > "$out" 2>&1; then
+        RJ_NOTE="logs/restored-journal.txt: the journal's last boot, not the console's ${id:-(no boot ID there)}"
+    else
+        RJ_NOTE="no journal: journalctl failed, logs/restored-journal.txt"
+    fi
+    (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/restored-journal-mount.log" 2>&1; HT_MOUNTED=
+    rm -rf "$d"
+}
+
 phase_verify() {
     say "== verify"
     pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
@@ -2316,7 +2362,10 @@ phase_verify() {
     [[ -z $GTPM ]] || { rm -rf "$R/restored.tpm"; mkdir -m 700 "$R/restored.tpm"; }
     gvars restored; local dvfw=("${VFW[@]}")
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
-    if ! vm_wait "$gkey"; then bad "the restored disk boots by itself (no SSH; logs/restored-serial.log)"; vm_down "$gkey"; return; fi
+    if ! vm_wait "$gkey"; then
+        snap_hold "$R"; vm_down "$gkey"; restored_journal
+        bad "the restored disk boots by itself (no SSH; logs/restored-serial.log; $RJ_NOTE)"; return
+    fi
     ok "the restored disk boots by itself, SSH with the guest's key"
     # GRUB's environment block (grubenv's env_block=512+1, in btrfs's
     # reserved area, which mkfs.btrfs zeroes): load's format stage writes

@@ -325,6 +325,38 @@ ht_qemus() {  # R: the PIDs of the run's own QEMU (ht_own) with a file in R (its
     done
     return 0
 }
+# A --snapshot boot's disk writes, for a look after QEMU is gone (a restored
+# boot without SSH: its journal, ht1.sh restored_journal).  QEMU keeps them in
+# temporary files it unlinks at once (TMPDIR/vl.XXXXXX, deleted), one a disk.
+# snap_hold R opens those of the run's QEMU (ht_qemus R) here too, so they
+# outlive QEMU: vm_down's TERM then ends it cleanly, its qcow2 caches written
+# back.  Their fds in SNAP_FDS.
+snap_hold() {
+    local q f fd
+    SNAP_FDS=()
+    for q in $(ht_qemus "$1"); do
+        # (In the order QEMU opened them, its disks': fd numbers, not the glob's 10 before 9.)
+        for f in $(ls /proc/"$q"/fd 2>/dev/null | sort -n); do
+            [[ $(readlink "/proc/$q/fd/$f" 2>/dev/null) =~ /vl\.[A-Za-z0-9]{6}\ \(deleted\)$ ]] || continue
+            exec {fd}<"/proc/$q/fd/$f" && SNAP_FDS+=("$fd")
+        done
+    done
+    return 0
+}
+# snap_save DIR: snap_hold's files copied into DIR (snap-0.qcow2 on) and
+# closed, the copies' paths in SNAP_FILES, in snap_hold's order: qcow2 overlays
+# that name no backing file (QEMU gives each its disk at run time: qemu-img
+# rebase -u names it).  (Not in a subshell: it closes the fds snap_hold opened.)
+snap_save() {
+    local fd i=0
+    SNAP_FILES=()
+    for fd in "${SNAP_FDS[@]}"; do
+        cp --sparse=always "/proc/self/fd/$fd" "$1/snap-$i.qcow2" && SNAP_FILES+=("$1/snap-$i.qcow2")
+        exec {fd}<&-
+        i=$((i + 1))
+    done
+    SNAP_FDS=()
+}
 
 # The refusals, before anything is made: the run lock, the port, an earlier
 # attempt's VM (on /bkoscratch), the RAM disk.

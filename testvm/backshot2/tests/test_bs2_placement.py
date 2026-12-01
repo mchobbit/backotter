@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 import corpus_cases as K
-from bs2lib import case as C, dumpx, room as RM, sources as S, tier1 as T1
+from bs2lib import case as C, dumpx, edits as E, room as RM, sources as S, tier1 as T1
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BS2_DIR = os.path.dirname(HERE)
@@ -262,19 +262,32 @@ class HostReservation(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
-        for s in ("vanilla3", "alpine324"):
+        for s in ("vanilla3", "alpine324", "chimera-uefi"):
             os.makedirs(f"{self.d}/sources/{s}")
             shutil.copy(os.path.join(K.CORPUS, s, "src.json"), f"{self.d}/sources/{s}/src.json")
         self.cases = {}
-        for s in ("vanilla3", "alpine324"):
+        for s in ("vanilla3", "alpine324", "chimera-uefi"):
             p = f"{self.d}/{s}.case"
             C.write(p, {"name": f"{s}-x", "source": f"{s}@g", "seed": 1, "edits": [], "load_options": []})
             self.cases[s] = p
+        # chimera-uefi-aceaefe152ccb7f6 (bs2all-20261128-101037 G3-clamp): 512-byte inodes, 16x as
+        # many, on vg0/root on LUKS: 4.84 GiB of inode table past the source's, which dm-crypt writes out.
+        dump = dumpx.load(f"{self.d}/sources/chimera-uefi/src.json")
+        e1 = E.build(dump, "ext4_geometry", {"fs": "vg0/root", "inode_size": 512, "inodes_per_group": 8192,
+                                             "flex_bg_size": 4})
+        e2 = E.build(E.apply(dump, [e1]), "ext4_geometry", {"fs": "vg0/root", "block_size": 1024, "inodes_per_group": 8192,
+                                                            "reserved_gdt_blocks": 173})
+        p = f"{self.d}/chimera-uefi-itable.case"
+        C.write(p, {"name": "chimera-uefi-itable", "source": "chimera-uefi@g", "seed": 1, "edits": [e1, e2],
+                    "load_options": []})
+        self.cases["chimera-uefi-itable"] = p
         H._DUMPS.clear()
+        H._GROWTH.clear()
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
         H._DUMPS.clear()
+        H._GROWTH.clear()
 
     def words(self, s, ceil=(29.0, 23.2), ok=True, how="--reserve-ssd"):
         with mock.patch.object(H, "ROOT", self.d), mock.patch.object(H, "ceiling", lambda: ceil), \
@@ -287,6 +300,22 @@ class HostReservation(unittest.TestCase):
         self.assertEqual(self.words("vanilla3", ok=False), ((["--reserve", "30", "4"], "ram"), "ram"))   # as before: cmp-run.sh refuses it
         self.assertEqual(self.words("alpine324"), ((["--reserve", "2", "3"], "ram"), "ram"))
         self.assertEqual(self.words("alpine324", ok=False), ((["--reserve", "2", "3"], "ram"), "ram"))
+
+    def test_a_case_over_the_ram_disk_goes_to_the_ssd(self):
+        """A case whose own room (its source's, and the inode tables it writes on LUKS: case.disk_gib)
+        is over this host's RAM-disk ceiling works on the SSD, reserved in full, where the host
+        takes SSD cases; never clamped to the ceiling in the RAM disk, where it overran
+        (bs2all-20261128-101037 chimera-uefi-aceaefe152ccb7f6 on a 9.0 GiB host: 11 GiB of room,
+        9 reserved, stopped at 9.13 in its rebuild)."""
+        small = (9.0, 10.1)
+        self.assertEqual(self.words("chimera-uefi-itable", small), ((["--reserve-ssd", "11", "4"], "ssd"), "ssd"))
+        self.assertEqual(self.words("chimera-uefi-itable", small, how="--reserve 0"), ((["--reserve", "0", "4"], "ssd"), "ssd"))
+        # Within the ceiling: the RAM disk, in full, as before.
+        self.assertEqual(self.words("chimera-uefi-itable"), ((["--reserve", "11", "4"], "ram"), "ram"))
+        # The source's own cases, no tables written: the RAM disk, the source's room.
+        self.assertEqual(self.words("chimera-uefi", small), ((["--reserve", "6", "4"], "ram"), "ram"))
+        # A host with no SSD lane: the RAM disk at its ceiling, as before (bs2 runs on amd64 hosts, all disk_ok).
+        self.assertEqual(self.words("chimera-uefi-itable", small, ok=False), ((["--reserve", "9", "4"], "ram"), "ram"))
 
     def test_the_queue_passes_its_scratch(self):
         rd = f"{self.d}/runs/r"

@@ -1051,6 +1051,97 @@ history; on a terminal they aren't echoed.  It prints only the first 12
 hex digits of the key file's SHA-256, to tell two keys apart.
 ";
 
+/// What `recovery-key-file` finds at OUT (or where its link points).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OutKind {
+    Missing,
+    File,
+    Block,
+    Other,
+}
+
+fn out_kind(m: &std::fs::Metadata) -> OutKind {
+    use std::os::unix::fs::FileTypeExt;
+    let t = m.file_type();
+    if t.is_file() {
+        OutKind::File
+    } else if t.is_block_device() {
+        OutKind::Block
+    } else {
+        OutKind::Other
+    }
+}
+
+/// Why `recovery-key-file` won't write OUT (ext-audit 004): a block device,
+/// itself or through a link, or a symbolic link (LINK) to a regular file or
+/// to nothing, which would make one through it.  None: written as it is.
+fn out_refusal(link: bool, target: OutKind) -> Option<&'static str> {
+    match (link, target) {
+        (_, OutKind::Block) => {
+            Some("a block device: the key is never written onto a disk (give a file)")
+        }
+        (true, OutKind::File) => {
+            Some("a symbolic link to a regular file: not written through (give the file itself)")
+        }
+        (true, OutKind::Missing) => {
+            Some("a symbolic link to nothing: no file is made through it (give the file itself)")
+        }
+        _ => None,
+    }
+}
+
+/// What is at OUT, as its (dev, ino), or None when nothing is; Err when it
+/// is refused (`out_refusal`).
+fn out_seen(out: &str) -> Result<Option<(u64, u64)>, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let l = std::fs::symlink_metadata(out).ok();
+    let link = l.as_ref().is_some_and(|m| m.file_type().is_symlink());
+    let target = if link { std::fs::metadata(out).ok() } else { l };
+    match out_refusal(link, target.as_ref().map_or(OutKind::Missing, out_kind)) {
+        Some(why) => Err(why),
+        None => Ok(target.map(|m| (m.dev(), m.ino()))),
+    }
+}
+
+/// The KEY at OUT, where SEEN is what `out_seen` found there (None: nothing,
+/// or a dry run's new file).
+fn write_key(out: &str, seen: Option<(u64, u64)>, key: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).mode(0o600);
+    // Nothing there (or a dry run): O_EXCL, which follows no link.
+    // Something there: opened without O_TRUNC, checked, then emptied.
+    if seen.is_none() {
+        o.create_new(true);
+    }
+    let mut f = o.open(out)?;
+    let m = f.metadata()?;
+    if let Some(was) = seen {
+        let kind = out_kind(&m);
+        // A regular file only as OUT itself, never through a link.
+        let own = kind != OutKind::File
+            || std::fs::symlink_metadata(out)
+                .is_ok_and(|l| !l.file_type().is_symlink() && (l.dev(), l.ino()) == was);
+        if (m.dev(), m.ino()) != was || !own || kind == OutKind::Block {
+            return Err(std::io::Error::other(
+                "it changed while being opened: not written",
+            ));
+        }
+    }
+    // A device or pipe keeps its mode, and has nothing to sync.
+    let file = m.is_file();
+    if file {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.set_len(0)?;
+    }
+    f.write_all(key)?;
+    if file {
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
 /// `bko-holt recovery-key-file OUT`.
 pub fn recovery_key_main(args: &[String]) -> u8 {
     use std::io::{IsTerminal, Read, Write};
@@ -1086,6 +1177,22 @@ pub fn recovery_key_main(args: &[String]) -> u8 {
         );
         return 2;
     }
+    // Otherwise OUT is written as it is (a new or existing file, a pipe,
+    // /dev/stdout, /dev/null), except a symbolic link to a regular file or
+    // to nothing, and a block device (a typo like /dev/sda would take the
+    // key in the disk's first sector): refused before the key is read, and
+    // what is opened is checked against what was looked at (ext-audit 004).
+    let seen = if new_only {
+        None
+    } else {
+        match out_seen(&out) {
+            Ok(seen) => seen,
+            Err(why) => {
+                eprintln!("bko-holt recovery-key-file: {out}: {why}");
+                return 1;
+            }
+        }
+    };
     let tty = std::io::stdin().is_terminal();
     let mut text = String::new();
     if tty {
@@ -1133,21 +1240,7 @@ pub fn recovery_key_main(args: &[String]) -> u8 {
         }
     };
     crate::recovery::zeroize_string(&mut text);
-    let write = || -> std::io::Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).mode(0o600);
-        if new_only {
-            o.create_new(true);
-        } else {
-            o.create(true).truncate(true);
-        }
-        let mut f = o.open(&out)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&key)?;
-        f.sync_all()
-    };
-    if let Err(e) = write() {
+    if let Err(e) = write_key(&out, seen, &key) {
         crate::recovery::zeroize_bytes(&mut key);
         eprintln!("bko-holt recovery-key-file: {out}: {e}");
         return 1;
@@ -1284,6 +1377,40 @@ pub(crate) mod tests {
             assert_eq!(recovery_key_main(&[out.to_string()]), 2);
             assert!(!std::path::Path::new(out).exists());
         }
+    }
+
+    /// OUT's refusals (ext-audit 004); the block device's is tried here,
+    /// never on a real disk.
+    #[test]
+    fn recovery_key_file_out_refusals() {
+        for (link, kind, refused) in [
+            (false, OutKind::Missing, None),
+            (false, OutKind::File, None),
+            (false, OutKind::Other, None),
+            (true, OutKind::Other, None),
+            (false, OutKind::Block, Some("a block device")),
+            (true, OutKind::Block, Some("a block device")),
+            (
+                true,
+                OutKind::File,
+                Some("a symbolic link to a regular file"),
+            ),
+            (true, OutKind::Missing, Some("a symbolic link to nothing")),
+        ] {
+            let why = out_refusal(link, kind);
+            assert_eq!(why.is_some(), refused.is_some(), "{link} {kind:?}: {why:?}");
+            if let (Some(w), Some(r)) = (why, refused) {
+                assert!(w.starts_with(r), "{w}");
+            }
+        }
+        let t = crate::testutil::Tree::new("recovery-key-out");
+        let f = t.p("/f");
+        std::fs::write(&f, "x").unwrap();
+        assert_eq!(out_kind(&std::fs::metadata(&f).unwrap()), OutKind::File);
+        assert_eq!(
+            out_kind(&std::fs::metadata("/dev/null").unwrap()),
+            OutKind::Other
+        );
     }
 
     #[test]

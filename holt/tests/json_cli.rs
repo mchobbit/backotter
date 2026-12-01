@@ -834,6 +834,69 @@ fn no_commit_writes_only_new_files() {
     assert_eq!(std::fs::read_to_string(&rep).unwrap(), "an old report");
 }
 
+/// recovery-key-file OUT without the lock (ext-audit 004): a link to a
+/// regular file or to nothing is refused before the key is read, the target
+/// untouched; a regular file is rewritten at 0600; /dev/null and a pipe
+/// (/dev/stdout) are written to.  A block device's refusal is
+/// `snapcore::tests::recovery_key_file_out_refusals`'s: never a real disk.
+#[test]
+fn recovery_key_file_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new("json-cli-keyout");
+    let key = "00001-00002-65535-00256-12345-00000-54321-00010\n";
+    let keep = t.p("/keep.txt").to_string_lossy().into_owned();
+    std::fs::write(&keep, "keep").unwrap();
+    std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = t.p("/link.key").to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(&keep, &link).unwrap();
+    let gone = t.p("/gone.key").to_string_lossy().into_owned();
+    let dangling = t.p("/dangling.key").to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(&gone, &dangling).unwrap();
+    for (o_path, why) in [
+        (&link, "a symbolic link to a regular file"),
+        (&dangling, "a symbolic link to nothing"),
+    ] {
+        let (o, read) = run_in(&["recovery-key-file", o_path], &[], Some(key));
+        assert_eq!(o.status.code(), Some(1), "{o_path}: {}", err(&o));
+        assert_eq!(read, 0, "{o_path}");
+        assert!(
+            err(&o).starts_with(&format!("bko-holt recovery-key-file: {o_path}: {why}")),
+            "{}",
+            err(&o)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+    assert_eq!(
+        std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(std::fs::symlink_metadata(&gone).is_err());
+    // A regular file: rewritten, 0600.
+    let o = run(&["recovery-key-file", &keep], &[], Some(key));
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(std::fs::read(&keep).unwrap().len(), 16);
+    assert_eq!(
+        std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // A device that isn't a disk, and a pipe: written to, modes left alone.
+    let before = std::fs::metadata("/dev/null").unwrap().permissions().mode();
+    let o = run(&["recovery-key-file", "/dev/null"], &[], Some(key));
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(
+        std::fs::metadata("/dev/null").unwrap().permissions().mode(),
+        before
+    );
+    if std::path::Path::new("/dev/stdout").exists() {
+        let o = run(&["recovery-key-file", "/dev/stdout"], &[], Some(key));
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert_eq!(
+            o.stdout.get(..16),
+            Some(&bko_holt::snapcore::recovery_key_bytes(key).unwrap()[..])
+        );
+    }
+}
+
 /// `bko-holt stick --json` (`RT10k`) on a Linux tree booted from a stick
 /// (`bko_holt::stick::sample`), as a program: one document, its exit.
 #[test]

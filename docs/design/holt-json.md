@@ -207,7 +207,9 @@ Read from the code, so the protocol is built on what's there.
 - **Found: two commands write wherever they're told.**
   `recovery-key-file OUT` opens OUT with create and truncate, so OUT a
   device would take the key's 32 bytes; `report-bug -o DEV` writes a
-  device as it is, by design.  Neither is a `--commit`.
+  device as it is, by design.  Neither is a `--commit`.  Since ext-audit
+  004 both refuse a symbolic link to a regular file, and
+  `recovery-key-file` a block device too (below, item 11).
 
 ### What the dump records that the screens want
 
@@ -1326,7 +1328,13 @@ in the environment, in a document or in an event.  Only their paths do.
     `report-bug -o OUT`): bko-rescue always names a new file in its `k/`
     or its run directory; under `BKO_HOLT_NO_COMMIT` both refuse an OUT
     that exists (`O_EXCL` only), so a device can't be one.  Without the
-    variable, text mode is as today.
+    variable, text mode is as today with two refusals (ext-audit 004):
+    `recovery-key-file` refuses an OUT that is a symbolic link to a
+    regular file (or to nothing) and one that is, or links to, a block
+    device, before it reads the key, and checks the file it opened is the
+    one it looked at; `report-bug -o` refuses a link to a regular file.  A
+    new or existing regular file, a pipe, /dev/stdout and /dev/null are
+    written as before.
 12. **The LUKS2 headers a dump kept** are key material too: with an old
     passphrase, a header opens its volume.  `luks-headers` writes them
     only to a new 0700 DIR, each 0600 (open question 12); bko-rescue's DIR

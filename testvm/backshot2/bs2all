@@ -40,18 +40,31 @@ POLL=${POLL:-300}
 last=$HOME/backotter-work/bs2all-last
 die() { echo "bs2all: $*" >&2; exit 2; }
 
-# The enabled amd64 hosts' ssh targets, from testvm/hosts.json (as bs2's RUN_HOSTS).
+# The enabled amd64 hosts' ssh targets, from testvm/hosts.json (BKO_HOSTS_JSON, as hosts.py;
+# as bs2's RUN_HOSTS).
 hosts() {
     python3 -I -c 'import json,sys
 for h in json.load(open(sys.argv[1]))["hosts"]:
-    if h.get("enabled") and h.get("arch", "amd64") == "amd64": print(h["ssh"])' "$here/../hosts.json"
+    if h.get("enabled") and h.get("arch", "amd64") == "amd64": print(h["ssh"])' "${BKO_HOSTS_JSON:-$here/../hosts.json}"
+}
+
+# sshx HOST|USER@HOST [SSH-OPTION...] -- COMMAND...: ssh to a host with keepalives, by its
+# name, or by the host table's ip when the name doesn't resolve (bs2lib/reach.py, as bs2).
+sshx() {
+    local t=$1 d=() o=() l
+    shift
+    while [[ $# -gt 0 && $1 != -- ]]; do o+=("$1"); shift; done
+    shift
+    while IFS= read -r l; do d+=("$l"); done < <(python3 -I "$here/bs2lib/reach.py" "$t" 2>/dev/null)
+    [[ ${#d[@]} -gt 0 ]] || d=("$t")
+    ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "${o[@]+"${o[@]}"}" "${d[@]}" "$@"
 }
 
 resolve() {   # resolve [RUN]: prints the run to use
     local r=${1:-}
     if [[ -z $r && -s $last ]]; then r=$(<"$last"); fi
     if [[ -z $r ]]; then
-        r=$(ssh -o BatchMode=yes -o ConnectTimeout=8 m@chopin.local \
+        r=$(sshx chopin -o BatchMode=yes -o ConnectTimeout=8 -- \
             'ls -dt /bkoscratch/backshot2/runs/bs2all-* 2>/dev/null | grep -E "/bs2all-[0-9]{8}-[0-9]{6}$" | head -1' |
             xargs -r basename)
     fi
@@ -80,7 +93,7 @@ start() {
 started() {   # started RUN: true when some host has RUN's manifest (bs2 writes it before any host starts)
     local h
     for h in $(hosts); do
-        ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$h" "test -s /bkoscratch/backshot2/runs/$1/bs2all.json" 2>/dev/null && return 0
+        sshx "$h" -n -o BatchMode=yes -o ConnectTimeout=8 -- "test -s /bkoscratch/backshot2/runs/$1/bs2all.json" 2>/dev/null && return 0
     done
     return 1
 }
@@ -125,7 +138,7 @@ build() {   # build [HOST]
     echo "$(date +%H:%M) bs2 sync"
     "$bs2" sync || die "bs2 sync failed"
     echo "$(date +%H:%M) building on $h from $(git -C "$here" rev-parse --short HEAD)$(git -C "$here" diff --quiet HEAD -- ../../holt || echo ' (holt/ has uncommitted changes)')"
-    ssh "$ssh_h" "BS2_WT=$BS2_WT bash -s" <<'EOF' || die "build on $h failed (its log: /bkoscratch/backshot2/build-log)"
+    sshx "$ssh_h" -- "BS2_WT=$BS2_WT bash -s" <<'EOF' || die "build on $h failed (its log: /bkoscratch/backshot2/build-log)"
 set -euo pipefail
 export PATH=$HOME/.cargo/bin:$PATH
 B=/mnt/bko-ram/bs2all-build W=$HOME/backotter-work/$BS2_WT D=/bkoscratch/backshot2

@@ -117,7 +117,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:   # bs2lib, for a bs2 loaded as a module (Test2's tests), last: it shadows nothing
     sys.path.append(HERE)
 REPO = os.path.dirname(os.path.dirname(HERE))
-from bs2lib import allrun as AR, allwait as AW, case as C, room as RM, sources as SRC, space as SP  # noqa: E402
+from bs2lib import allrun as AR, allwait as AW, case as C, reach as REACH, room as RM, sources as SRC, space as SP  # noqa: E402
 # BackShot2's sources (bs2lib/sources.py, A2): BackShot2Alpine's four, Guix System's
 # (bs2lib/families/guix.py), then every other built one of the corpus (one disk, Linux, no
 # ZFS or md: OTHER_SOURCES, sorted; sources.classify() says why the rest are skipped and
@@ -558,9 +558,23 @@ def wall(jobs, nslots, start=0, host=None):
     return start + prep + max(sum(xs) / nslots, max(xs, default=0), lane)
 
 
+# Every ssh to a host: bounded to connect, with keepalives (bs2lib/reach.py: a LAN blip of up
+# to 3 minutes doesn't cut it, a stalled path is noticed).
+SSH = ["ssh", "-o", "ConnectTimeout=10"] + REACH.KEEPALIVE
+
+
+def ssh_dest(h):
+    """The ssh arguments that reach H: its name from the host table, or, when that doesn't
+    resolve (an mDNS name conflict), its row's ip (hosts.py ssh_fallback(), reach.dest())."""
+    try:
+        fb = HOSTS_TABLE.ssh_fallback(h)
+    except Exception:   # (a host not in the table, or reserved: by name alone)
+        fb = None
+    return REACH.dest(RUN_HOSTS.get(h) or HOSTS_TABLE.ssh(h), fb)
+
+
 def ssh(host, cmd, check=True, capture=False, input=None):
-    r = subprocess.run(["ssh", "-o", "ConnectTimeout=10", RUN_HOSTS.get(host) or HOSTS_TABLE.ssh(host), cmd], text=True,
-                       capture_output=capture, input=input)
+    r = subprocess.run(SSH + ssh_dest(host) + [cmd], text=True, capture_output=capture, input=input)
     if check and r.returncode:
         sys.exit(f"bs2: {host}: {cmd[:80]}... exit {r.returncode}{(': ' + r.stderr[-400:]) if capture else ''}")
     return r
@@ -572,8 +586,7 @@ def par(cmds):
     out = {}
 
     def one(h, c):
-        r = subprocess.run(["ssh", "-o", "ConnectTimeout=10", RUN_HOSTS.get(h) or HOSTS_TABLE.ssh(h), c], text=True,
-                           capture_output=True, stdin=subprocess.DEVNULL)
+        r = subprocess.run(SSH + ssh_dest(h) + [c], text=True, capture_output=True, stdin=subprocess.DEVNULL)
         out[h] = (r.returncode, r.stdout, r.stderr)
 
     ts = [threading.Thread(target=one, args=(h, c)) for h, c in cmds.items()]
@@ -586,8 +599,9 @@ def par(cmds):
 
 def sync(hosts=None):
     for h in hosts or RUN_HOSTS:
+        d = ssh_dest(h)
         subprocess.run(["rsync", "-a", "--delete", "--exclude", "target", "--exclude", "__pycache__",
-                        f"{REPO}/holt", f"{REPO}/testvm", f"{RUN_HOSTS.get(h) or HOSTS_TABLE.ssh(h)}:backotter-work/{WT}/"],
+                        "-e", shlex.join(SSH + d[:-1]), f"{REPO}/holt", f"{REPO}/testvm", f"{d[-1]}:backotter-work/{WT}/"],
                        check=True)
 
 
@@ -1051,8 +1065,8 @@ def ship(h, js, lead, run):
     rd = f"{ROOT}/runs/{run}"
     for L in sorted({lead[s] for s, _, _ in js} - {h}):
         names = sorted({os.path.basename(p) for s, _, p in js if lead[s] == L})
-        src = subprocess.Popen(["ssh", RUN_HOSTS[L], f"cd {rd}/cases && tar -cf - {' '.join(names)}"], stdout=subprocess.PIPE)
-        dst = subprocess.run(["ssh", RUN_HOSTS[h], f"mkdir -p {rd}/cases && tar -C {rd}/cases -xf -"], stdin=src.stdout)
+        src = subprocess.Popen(SSH + ssh_dest(L) + [f"cd {rd}/cases && tar -cf - {' '.join(names)}"], stdout=subprocess.PIPE)
+        dst = subprocess.run(SSH + ssh_dest(h) + [f"mkdir -p {rd}/cases && tar -C {rd}/cases -xf -"], stdin=src.stdout)
         src.stdout.close()
         if src.wait() or dst.returncode:
             raise RuntimeError(f"copying {len(names)} cases from {L} failed")
@@ -1293,9 +1307,9 @@ def bin_words(frm):
     for h in RUN_HOSTS:
         if h == frm:
             continue
-        src = subprocess.Popen(["ssh", HOSTS_TABLE.ssh(frm), f"tar -C {ROOT}/bin -cf - bko-holt bs2_plan caps.json"],
+        src = subprocess.Popen(SSH + ssh_dest(frm) + [f"tar -C {ROOT}/bin -cf - bko-holt bs2_plan caps.json"],
                                stdout=subprocess.PIPE)
-        dst = subprocess.run(["ssh", RUN_HOSTS[h], f"mkdir -p {ROOT}/bin && tar -C {ROOT}/bin -xf -"], stdin=src.stdout)
+        dst = subprocess.run(SSH + ssh_dest(h) + [f"mkdir -p {ROOT}/bin && tar -C {ROOT}/bin -xf -"], stdin=src.stdout)
         src.stdout.close()
         if src.wait() or dst.returncode:
             sys.exit(f"bs2: bin: from {frm} to {h} failed")

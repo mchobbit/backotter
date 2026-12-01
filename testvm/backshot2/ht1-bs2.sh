@@ -184,6 +184,9 @@ bs2_reformat() {
 bs2_mount() {  # rw|ro
     local ro=(); [[ $1 == ro ]] && ro=(--ro)
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
+    # (A transactional source with an update pending: / is its booted slot, as the
+    # live system's and ht1.sh's phase_backup: what's planted, backed up and recorded.)
+    local -x VM_MOUNT_BTRFS_ROOT; VM_MOUNT_BTRFS_ROOT=$(tu_mount_root)
     (trap '' TERM INT HUP; exec "$T/vm-mount" "${ro[@]}" "${extra_src[@]}" "${key[@]}" "${src[0]}" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1 || return 1
     HT_MOUNTED=$SRC_MP
 }

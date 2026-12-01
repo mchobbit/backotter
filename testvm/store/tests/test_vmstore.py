@@ -206,7 +206,7 @@ class StoreTest(unittest.TestCase):
                     "VM_STORE_COMPRESS": "0",              # raw copies: TestForms turns zstd forms on
                     "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE_RSYNC_LOG": str(self.log),
                     "FAKE_RSYNC_BYTES": str(self.bytes_log)}
-        for k in ("VM_STORE_CAP", "VM_STORE_WINDOW", "VM_STORE_COPY", "VM_STORE_FLOOR_REFLINK",
+        for k in ("VM_STORE_CAP", "VM_STORE_KEEP", "VM_STORE_WINDOW", "VM_STORE_COPY", "VM_STORE_FLOOR_REFLINK",
                   "VM_STORE_TEST_CRASH", "FAKE_RSYNC_SLEEP",
                   "FAKE_RSYNC_STOP_ONCE", "FAKE_RSYNC_FAIL", "FAKE_RSYNC_SNOOP", "VM_STORE_RELINK_TIMEOUT",
                   "VM_STORE_CACHE_HOSTS", *FAKE_BF_ENV):
@@ -1445,16 +1445,16 @@ class TestGc(StoreTest):
         self.assertEqual(plan["evicted"], [a, b])
         self.assertEqual(self.left(), {c})
 
-    def test_refuses_on_mirror_and_master(self):
-        rc, _, err = self.run_vs("gc")
-        self.assertEqual(rc, 1)
-        self.assertIn("caches only", err)
+    def test_mirror_prunes_only_and_master_refuses(self):
+        rc, out, err = self.run_vs("gc")                   # the mirror: retention, no eviction
+        self.assertEqual(rc, 0, err)
+        self.assertIn("keep=1", out)
         master = self.tmp / "master"
         (master / "objects").mkdir(parents=True)
         (master / "store.json").write_text('{"schema": 1, "role": "master"}')
         rc, _, err = self.run_vs("gc", root=master)
         self.assertEqual(rc, 1)
-        self.assertIn("caches only", err)
+        self.assertIn("Bigfoot keeps every version", err)
 
     def test_everything_in_use_is_no_room(self):
         self.obj(1), self.obj(2)
@@ -3555,9 +3555,37 @@ class TestForms(StoreTest):
         self.assertIn("reencoded", out)
         self.assertIn(" compressed ", out)
 
+    def test_stateless_disk_sha256_sidecar_follows(self):
+        # pclinuxos, pclinuxos-bios: vms/G/DISK.sha256 (sha256sum's line) names the disk's bytes
+        g = self.guest("sc", state=False)
+        (g / "sc.qcow2.sha256").write_text(f"{sha(g / 'sc.qcow2')}  sc.qcow2\n")
+        (g / "sc.qcow2.sha256").chmod(0o664)
+        self.assertEqual(self.run_vs("publish", "sc")[0], 0, self.last_err)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.init_cache()
+        rc, out, err = self.run_vs("ensure", "sc", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        leaf = Path(out.strip())
+        rc, out, err = self.run_vs("compress", "sc", "--stateless")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("reencoded", out)
+        self.assertEqual((g / "sc.qcow2.sha256").read_text(), f"{sha(g / 'sc.qcow2')}  sc.qcow2\n")
+        self.assertEqual(stat_mode(g / "sc.qcow2.sha256"), 0o664)
+        rc, out, err = self.run_vs("compress", "--all", "--stateless", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((leaf / "sc.qcow2.sha256").read_text().split()[0], sha(leaf / "sc.qcow2"))
+        # a sidecar naming other bytes (not the disk's before) is left as it is
+        (g / "sc.qcow2.sha256").write_text("0" * 64 + "  sc.qcow2\n")
+        self.assertEqual(self.run_vs("compress", "sc", "--stateless")[0], 0, self.last_err)
+        self.assertEqual((g / "sc.qcow2.sha256").read_text().split()[0], "0" * 64)
+
     def test_an_object_alone_waits_for_its_guests_others(self):
         # Chopin 2026-11-30: an older version compressed while the newer one (sharing its
         # blocks with it and vms/) waited for push took 10.7 GiB more, freeing nothing
+        # (with VM_STORE_KEEP=1, the default, publish drops the pushed older one instead)
+        p = mock.patch.dict(os.environ, {"VM_STORE_KEEP": "all"})
+        p.start()
+        self.addCleanup(p.stop)
         g = self.published("two")
         old = self.obj_of(self.mirror, "two")
         make_disk(g / "two.qcow2", 77)
@@ -3926,6 +3954,185 @@ class TestFormsReal(TestForms):
         rc, out, err = self.run_vs("compress", "lay")
         self.assertNotIn("reencoded", out)
         self.assertNotEqual(sha(g / "lay.qcow2"), sha(o))
+
+
+# --- retention: keep only each guest's latest version on the local hosts ------------
+
+class TestRetention(StoreTest):
+    """VM_STORE_KEEP (default 1): the mirror drops a superseded version's objects once Bigfoot
+    holds it (its masters keep the history), and a cache drops what no kept version needs."""
+
+    def setUp(self):
+        super().setUp()
+        self.bf_stage.mkdir(parents=True)
+        rc, _, err = self.run_vs("init", "--bigfoot")
+        self.assertEqual(rc, 0, err)
+
+    def update(self, name, updates, gdir=None):
+        g = gdir or self.vms / name
+        (g / f"{name}.qcow2").unlink()
+        make_disk(g / f"{name}.qcow2", 900 + updates)
+        write_state(g, [f"{name}.qcow2"], updates=updates)
+        return g
+
+    def publish(self, *argv):
+        rc, out, err = self.run_vs("publish", *argv)
+        self.assertEqual(rc, 0, err)
+        return out.split()[1] if out.split() else None
+
+    def disk_obj(self, root, guest, vid):
+        return root / "objects" / self.manifest(root, guest, vid)["disks"][0]["chain"][0]
+
+    def two_versions(self, name="r1", push_first=True):
+        """NAME@v1, pushed (if PUSH_FIRST), then NAME@v2 published over it (latest)."""
+        self.guest(name)
+        v1 = self.publish(name)
+        if push_first:
+            self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.update(name, 1)
+        v2 = self.publish(name)
+        self.assertEqual(self.latest(self.mirror, name), v2)
+        return v1, v2
+
+    def test_publish_drops_the_superseded_pushed_version(self):
+        v1, v2 = self.two_versions()
+        o1, o2 = self.disk_obj(self.mirror, "r1", v1), self.disk_obj(self.mirror, "r1", v2)
+        self.assertFalse(o1.exists(), self.last_err)          # Bigfoot holds v1: gone here
+        self.assertTrue(o2.exists())
+        self.assertIn("pruned", self.last_err)
+        vd = self.mirror / "guests" / "r1" / "versions"
+        self.assertTrue((vd / f"{v1}.json").exists())           # the manifest stays: the history
+        self.assertTrue((vd / f"{v1}.pruned").exists())
+        self.assertTrue((self.bf_root / "objects" / o1.name).exists())   # never deleted there
+        # v2's sidecars (the same key as v1's) are kept
+        for o in vs.manifest_objects(self.manifest(self.mirror, "r1", v2)):
+            self.assertTrue((self.mirror / "objects" / o).exists(), o)
+        rc, out, err = self.run_vs("verify")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        rc, out, err = self.run_vs("verify", "--where", "bigfoot")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("not here", out)
+        rc, out, _ = self.run_vs("list", "r1")
+        self.assertIn("pruned", [l for l in out.splitlines() if v1 in l][0])
+
+    def test_an_unpushed_version_is_kept_until_push(self):
+        v1, v2 = self.two_versions(push_first=False)
+        o1 = self.disk_obj(self.mirror, "r1", v1)
+        self.assertTrue(o1.exists())                            # Bigfoot hasn't it: kept
+        rc, out, err = self.run_vs("gc", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("unpushed", out)
+        self.assertTrue(o1.exists())
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)   # push prunes
+        self.assertFalse(o1.exists(), self.last_err)
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v2).exists())
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+
+    def test_bigfoot_down_prunes_nothing(self):
+        self.guest("r1")
+        v1 = self.publish("r1")
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.update("r1", 1)
+        with mock.patch.dict(os.environ, {"FAKE_ZPOOL_HEALTH": "SUSPENDED"}):
+            self.publish("r1")
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v1).exists())
+        self.assertIn("not pruning", self.last_err)
+
+    def test_keep_setting(self):
+        with mock.patch.dict(os.environ, {"VM_STORE_KEEP": "all"}):
+            v1, v2 = self.two_versions()
+            self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v1).exists())
+        with mock.patch.dict(os.environ, {"VM_STORE_KEEP": "2"}):
+            self.update("r1", 2)
+            v3 = self.publish("r1")
+            self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.assertFalse(self.disk_obj(self.mirror, "r1", v1).exists())
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v2).exists())
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v3).exists())
+        rc, out, err = self.run_vs("gc", "--keep", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(self.disk_obj(self.mirror, "r1", v2).exists())
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v3).exists())
+        for bad in ("0", "x", "-1"):
+            with mock.patch.dict(os.environ, {"VM_STORE_KEEP": bad}):
+                self.assertEqual(self.run_vs("gc")[0], 2, bad)
+
+    def test_vms_version_overlay_and_set_latest_are_kept(self):
+        # vms/G at an older version than latest (publish --from with an update): kept
+        self.guest("r1")
+        v1 = self.publish("r1")
+        other = self.tmp / "from" / "r1"
+        shutil.copytree(self.vms / "r1", other)
+        self.update("r1", 1, gdir=other)
+        v2 = self.publish("r1", "--from", str(other))
+        self.assertEqual(self.latest(self.mirror, "r1"), v2)
+        # an overlay on another guest's old version: kept
+        self.guest("r2")
+        w1 = self.publish("r2")
+        make_qcow2(self.scan / "ov.qcow2", backing=str(self.disk_obj(self.mirror, "r2", w1)))
+        self.update("r2", 1)
+        self.publish("r2")
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.assertTrue(self.disk_obj(self.mirror, "r1", v1).exists(), self.last_err)
+        self.assertTrue(self.disk_obj(self.mirror, "r2", w1).exists(), self.last_err)
+        rc, out, err = self.run_vs("gc", "--dry-run")
+        self.assertIn(f"r1@{v1}", out)
+        self.assertIn("vms/", out)
+        self.assertIn("overlay", out)
+        # once the overlay is gone, the next prune takes w1
+        (self.scan / "ov.qcow2").unlink()
+        self.assertEqual(self.run_vs("gc")[0], 0, self.last_err)
+        self.assertFalse(self.disk_obj(self.mirror, "r2", w1).exists())
+
+    def test_latest_never_moves_to_a_pruned_version(self):
+        self.guest("r1")
+        keep = self.tmp / "old" / "r1"
+        shutil.copytree(self.vms / "r1", keep)
+        v1 = self.publish("r1")
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        self.update("r1", 1)
+        v2 = self.publish("r1")
+        self.assertFalse(self.disk_obj(self.mirror, "r1", v1).exists())
+        rc, out, err = self.run_vs("publish", "r1", "--from", str(keep), "--set-latest")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("pruned", err)
+        self.assertEqual(self.latest(self.mirror, "r1"), v2)
+
+    def test_cache_drops_versions_no_link_needs(self):
+        self.init_cache(cap="10G")
+        cwork = self.tmp / "cwork"
+        (cwork / "vms").mkdir(parents=True)
+        self.guest("c1")
+        v1 = self.publish("c1")
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork)}):
+            self.assertEqual(self.run_vs("link", "c1", root=self.cache)[0], 0, self.last_err)
+        o1 = self.cache / "objects" / self.disk_obj(self.mirror, "c1", v1).name
+        self.assertTrue(o1.exists())
+        for o in os.listdir(self.cache / "used"):                # long unused
+            t = time.time() - 30 * 86400
+            os.utime(self.cache / "used" / o, (t, t))
+        self.update("c1", 1)
+        v2 = self.publish("c1")
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork)}):
+            rc, out, err = self.run_vs("link", "c1", root=self.cache)   # relink-caches' step
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(o1.exists(), err)                        # far under the cap, yet gone
+        self.assertFalse((self.cache / "live" / "c1" / v1).exists())
+        self.assertTrue((cwork / "vms" / "c1" / "c1.qcow2").is_file())
+        self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+        # an old version ensured just now (a job's pin) is kept by its stamp
+        self.assertEqual(self.run_vs("ensure", f"c1@{v1}", root=self.cache)[0], 0, self.last_err)
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork)}):
+            self.assertEqual(self.run_vs("gc", root=self.cache)[0], 0, self.last_err)
+        self.assertTrue(o1.exists())
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork), "VM_STORE_KEEP": "all"}):
+            for o in os.listdir(self.cache / "used"):
+                t = time.time() - 30 * 86400
+                os.utime(self.cache / "used" / o, (t, t))
+            self.assertEqual(self.run_vs("gc", root=self.cache)[0], 0, self.last_err)
+        self.assertTrue(o1.exists())                              # keep=all: under the cap, all stay
 
 
 if __name__ == "__main__":

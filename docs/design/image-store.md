@@ -333,6 +333,16 @@ It runs under `lock` EX, both from ensure and by hand. An object is **in use**, 
 
 `--dry-run` prints the plan, with a reason for each kept object (`qemu lock`, `overlay /mnt/bko-ram/…/src-0.qcow2`, `used 3h ago`). Leases and `release` are dropped.
 
+### 2.7a Retention: the latest only, on the mirror and the caches (2026-12-01)
+
+Decided by the user on 2026-12-01 ("don't keep old versions"): Chopin's mirror and every cache keep only each guest's latest version; Bigfoot's masters keep every version (the archive), and nothing deletes there. It replaces M2's planned `gc --keep 2` on the mirror. Since publish stores a `g` version as fresh zstd forms (§3.0b), a new version shares no blocks with the one before, so without this the mirror would grow by a guest's size at every publish.
+
+- **Setting:** `VM_STORE_KEEP`, else the root's `store.json` `"keep"`, else 1: the latest plus the KEEP-1 newest others (by `published`); `all` keeps every version.
+- **Kept whole, besides:** a version a `vms/G` link points into (rule f) or, on the mirror, the one Chopin's real `vms/G` is at (§3.0a's version); a version with an object of its own in use (rules a-e: a QEMU, an overlay, a stamp younger than `VM_STORE_MIN_AGE`, the 7-day blind rule); on the mirror, a version Bigfoot doesn't hold whole (its manifest pair by sha256, each object at its canonical size, read under the pool gate; Bigfoot unreadable: nothing is pruned). An object any kept version names never goes.
+- **The mirror** keeps the manifests, and writes `guests/G/versions/VID.pruned` (0444: when, where, which objects) before it deletes a version's objects. `verify` counts those objects as `pruned`, `verify --where bigfoot` doesn't call Bigfoot's copies extra, `list` says `pruned here`, and latest never moves to a pruned version (publish refuses `--set-latest` of it). A cache keeps its manifests anyway (§1.3).
+- **Locks:** `lock`, and on the mirror `.publish.lock` too, so a publish never dedupes against an object being deleted.
+- **When:** after a push (the mirror); after a publish that moved latest (its guests, when Bigfoot holds what they supersede; else the next push); after `link` on a cache (so `relink-caches`); a cache's `gc` first, then the cap eviction; `gc [--keep N|all] [--dry-run]` by hand on either role (on the mirror gc only prunes). A failed prune never fails the command it follows.
+
 ### 2.8 `verify`
 
 - **`--where local`:**
@@ -439,7 +449,7 @@ The farm's disks were filling (Cage 90 %, Czerny 88 %, mostly `bko-cache`; Chopi
 - `gen:` keys (every guest with `image-state`): unchanged, the generation is.
 - `image-state.sha256` follows the bytes on every host, as vm-update's merge (its `sha256sum == want`), `--ship`'s check of a cache's base and t2's identity check compare it with the disks. Once Chopin and a cache both hold the form, their `state_sha256` are equal again (img-speed F1); until a cache compresses, F1 keeps that cache off `--ship` for the guest, as it already did for the 35 guests whose `vms/` bytes differed from the store's.
 - `image-stat.json` is rewritten, so t2 notes no "disk differs from its merge record".
-- `img:` keys (state-less guests): untouched unless `--stateless`. After `--stateless`, the latest rule (§1.6) takes a first `g` version whose disks are the bytes an `i` object holds in place (its record's sha256) as vm-update's first state of it, as it takes the raw bytes.
+- `img:` keys (state-less guests): untouched unless `--stateless`. A `DISK.sha256` sidecar (sha256sum's line, as pclinuxos's build writes it) naming the disk's old bytes follows the form, in Chopin's `vms/G` and in a cache's live dirs; one naming other bytes is left. After `--stateless`, the latest rule (§1.6) takes a first `g` version whose disks are the bytes an `i` object holds in place (its record's sha256) as vm-update's first state of it, as it takes the raw bytes.
 - holt-cross's sysroot cache (keyed by the image's size and mtime) is made again once, from the same files.
 
 **Commands.** `vm-store compress GUEST... | --all [--stateless] [--dry-run] [--json]` on a mirror or cache root: per guest, its versions' disk objects (`compressed`, `already`, `would-compress`, `absent`, `stateless`, `chain`, `unpushed`, `waits`, `mirror-raw`, `snapshots`, `busy`, `no-room`), then on a root with a full `vms/` its folder (`reencoded`, `recorded`, `already`, `would-reencode`, `object-raw`, `differs`, `not-stored`, `stateless`, `no-reflink`, `busy`). `--all` takes every guest with a manifest, and every real `vms/G`. `VM_STORE_COMPRESS=0` makes publish store raw copies again. `verify` counts the forms it checked; `status` the objects held as forms.
@@ -602,7 +612,7 @@ Common to all steps:
 | | Contents |
 |---|---|
 | **M1** (about a day) | `vmstore.py` and `vm-store`: init, publish, push, ensure, fetch, gc, list, status, verify; the write guard in vm-run, vm-mount and qcow2-punch; the unit tests |
-| M2 | H1-H8, then S0-S2 (each with user approval). Deltas: vm-update keeps a copy of the overlay it shipped (opt-in env) on Chopin, and publish stores it as a chain part when the store's latest generation equals the overlay's pre-merge generation; `qemu-img convert` flattens past 4 links. Mirror prune (`gc --keep 2` on the mirror; Bigfoot keeps everything). `verify --repair` on Chopin (re-pull from Bigfoot). `publish --from-host H` (the remote runs the same fence-and-copy step into its own `.incoming`, and Chopin pulls and verifies it) |
+| M2 | H1-H8, then S0-S2 (each with user approval). Deltas: vm-update keeps a copy of the overlay it shipped (opt-in env) on Chopin, and publish stores it as a chain part when the store's latest generation equals the overlay's pre-merge generation; `qemu-img convert` flattens past 4 links. Mirror prune: done 2026-12-01 as retention, keep=1 on the mirror and the caches (§2.7a). `verify --repair` on Chopin (re-pull from Bigfoot). `publish --from-host H` (the remote runs the same fence-and-copy step into its own `.incoming`, and Chopin pulls and verifies it) |
 | M3 | Consumer wiring and rescuer publishing (§3), when the first M900 arrives |
 | Later | Install media as `.media` objects; replacing `swap-guests.sh`; M900s in vm-update's `ALL_HOSTS`; retiring full `vms/` copies; read-only restricted keys for fetchers |
 

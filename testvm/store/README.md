@@ -13,6 +13,9 @@ this is how to use it.  The logic is `vmstore.py`; the tests are in `tests/`.
 | master | Bigfoot, `/media/DantePool/bt/BkoStore` (`VM_STORE_BIGFOOT`) | the copy of record; written only by Chopin's push, by rename from `/media/DantePool/bt/.bko-staging`; vm-store never runs there |
 | cache | Cinqcent, Copland, Cage and Choubox (Czerny once racked), `/bkoscratch/bko-cache` | fetches from Chopin with `ensure`, evicts with `gc` |
 
+Bigfoot keeps every version; Chopin and the caches keep only each guest's
+latest (`VM_STORE_KEEP`, below: "Retention").
+
 A root's role is its `store.json`'s, set by `init`.  `testvm/hosts.json`
 records the same split as host roles (`store-mirror` on Chopin, `cache` on
 the others; testvm/HOSTS.md), for the test scripts.  vm-store goes by
@@ -48,7 +51,8 @@ vm-store relink-caches [GUEST...] [--hosts NAME,...] [--existing] [--offline] [-
 vm-store ensure GUEST[@VID]          # prints the guest folder made of that version
 vm-store fetch GUEST...              # the same, printing nothing (prefetch)
 vm-store link GUEST[@VID]... | --all # caches: point vms/GUEST at that version (default latest)
-vm-store gc [--dry-run]              # caches: make room, least recently ensured first
+vm-store gc [--keep N|all] [--dry-run]   # drop old versions (VM_STORE_KEEP); caches: then make room,
+                                     # least recently ensured first; the mirror: only what Bigfoot holds
 vm-store list [GUEST] [--source chopin]
 vm-store status
 vm-store status --farm [--json]      # Chopin: each cache host's vms/ against latest
@@ -92,6 +96,8 @@ freebsd15, openbsd8: the same boot-to-ssh time); writes land uncompressed.
   gives the mirror's bytes, else fetches them); `ensure` fetches a form with
   its record.  So every host holds the same bytes, and the live dirs'
   `image-state` names them.
+- **Sidecars:** a `DISK.sha256` (sha256sum's line, pclinuxos's) naming the
+  disk's old bytes follows the form, in `vms/G` and in the caches' live dirs.
 - **Left as they are:** state-less guests (t2 keys them by their bytes:
   `--stateless` takes them, and t2 tests them again), busy guests (a QEMU on
   the disk, the fleet or guest lock, an unfinished update), disks with other
@@ -208,6 +214,41 @@ Publish takes vm-update's fleet lock (exit 3 while a round or update runs),
 and refuses a guest with an unfinished update, a disk with a backing file,
 or one open for writing (a writable boot, vm-mount without `--ro`).  Readers
 (`--ram`, `--snapshot`, compare, ht1) don't stop it.
+
+## Retention: the latest version only, on the local hosts
+
+Decided 2026-12-01 ("don't keep old versions"): Chopin's mirror and each
+cache keep only each guest's latest version; Bigfoot's masters keep the
+whole history and nothing ever deletes there.  `VM_STORE_KEEP` (else the
+root's `store.json` `"keep"`, else 1) is how many versions of a guest stay:
+the latest and the KEEP-1 newest others; `all` keeps everything (the old
+behaviour).  Besides those, a version stays whole while:
+
+- a `vms/G` link points into it, or Chopin's real `vms/G` is at it (its
+  `image-state` generation; `latest` for a state-less guest);
+- one of its own objects is in use by gc's rules: a QEMU holding it, an
+  overlay on it (a t2/bs2 job's, an ht1 R dir), a `used/` stamp younger
+  than `VM_STORE_MIN_AGE` (a job's ensure of an old version), with the
+  same 7-day rule for unreadable dirs;
+- on the mirror, Bigfoot doesn't hold it whole (its manifest pair, and each
+  object at its canonical size): it goes after the next push.
+
+An object a kept version also names never goes.  On the mirror the
+manifests stay (the history; `list` says `pruned here`), each with a
+`VID.pruned` record written before its objects go: `verify` then counts
+those objects as `pruned`, `verify --where bigfoot` doesn't call Bigfoot's
+copies extra, and `latest` never moves to such a version (`--set-latest`
+of it is refused: publish a new generation instead).  A cache keeps its
+manifests anyway.
+
+It runs by itself: `push` prunes the mirror after a push; `publish` prunes
+the guests whose `latest` moved (when Bigfoot already holds what it
+supersedes, else the next push does); `link` (so `relink-caches` and
+publish's relink) prunes the cache it ran on; a cache's `gc` prunes first,
+then evicts to its cap.  `vm-store gc [--keep N|all] [--dry-run]` runs it by
+hand on either role, saying what each kept version waits for.  Since every
+new zstd version is a full copy that shares no blocks with the one before,
+this is what stops the mirror from growing by a guest's size per publish.
 
 ## The guest folder
 
@@ -354,6 +395,7 @@ per-job pins (`VM_STORE_PIN`, `vm_store_dir`) are not built.
 | `VM_STORE_SCAN_SKIP` | `/bkoscratch/tools` (trees that search never walks: tool trees and chroots with no overlays) |
 | `VM_STORE_SUDO` | `auto` (gc reads what it can't read with `sudo -n`, when that works); `0` never runs sudo |
 | `VM_STORE_MIN_AGE` | `24h` (gc keeps what was ensured more recently) |
+| `VM_STORE_KEEP` | the root's `store.json` `"keep"`, else `1`: versions of each guest the mirror and a cache keep (the latest and the newest others); `all` keeps every one |
 | `VM_STORE_CACHE_HOSTS` | unset: hosts.json's enabled amd64 hosts with the `cache` role; else `name=ssh` tokens (`cage=m@cage.local copland=m@copland.local`; empty: none); never Bigfoot |
 | `VM_STORE_RELINK_TIMEOUT` | `7200` (seconds; one cache host's whole relink, fetches included) |
 | `VM_STORE_CAP`, `VM_STORE_FLOOR` | the root's `store.json` |

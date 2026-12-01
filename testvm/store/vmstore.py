@@ -792,6 +792,32 @@ class Store:
                 if got:
                     yield g, f.stem, got[0], got[1]
 
+    def keep(self, override: str | None = None) -> int | None:
+        """How many versions of each guest this root keeps (VM_STORE_KEEP, else store.json's
+        "keep", else 1): the latest and the newest others; None: all of them ("all")."""
+        text = str(override or self.cfg.env.get("VM_STORE_KEEP") or self.meta.get("keep") or "1")
+        if text == "all":
+            return None
+        if not text.isdigit() or int(text) < 1:
+            raise Usage(f"VM_STORE_KEEP (or gc --keep) is a count of versions (>= 1) or all, not {text!r}")
+        return int(text)
+
+    def pruned_marker(self, guest: str, vid: str) -> Path:
+        """Written by retention on the mirror before it deletes a version's objects: their
+        absence here is then no problem (Bigfoot holds them), and latest never moves there."""
+        return self.vdir(guest) / f"{vid}.pruned"
+
+    def is_pruned(self, guest: str, vid: str) -> bool:
+        return self.pruned_marker(guest, vid).exists()
+
+    def pruned_objects(self) -> set[str]:
+        """The objects of every version pruned here."""
+        out: set[str] = set()
+        for g, v, m, _ in self.manifests():
+            if self.is_pruned(g, v):
+                out.update(manifest_objects(m))
+        return out
+
     def stamp(self, name: str) -> None:
         p = self.used / name
         p.touch()
@@ -1274,6 +1300,9 @@ def relatest(store: Store, guest: str, vid: str, set_latest: bool) -> str:
     move, why = latest_rule((cur[0], cur_m) if cur else None, got[0], set_latest, store)
     if not move:
         return f"latest stays {cur[0]}: {why}"
+    if store.is_pruned(guest, vid):
+        raise StoreError(f"{guest}@{vid}: its objects were pruned here (VM_STORE_KEEP; Bigfoot holds them): "
+                         f"latest stays {cur[0] if cur else 'unset'}")
     write_atomic(store.guests / guest / "latest", f"{vid} {got[1]}\n")
     return f"latest is now {vid} ({why})"
 
@@ -1536,14 +1565,19 @@ def cmd_publish(cfg: Config, a) -> int:
         bg = threading.Thread(target=relink_bg, daemon=True)
         bg.start()
     try:
+        pushed = False
         if a.push and not a.dry_run:
             try:
                 push(cfg, store, now=False, dry=False)
+                pushed = True                  # it pruned too
             except Busy as e:
                 say(f"push not done: {e}")
             except StoreError as e:
                 say(f"push failed (the publish stands; status shows what is unpushed): {e}")
                 rc = rc or e.rc
+        if moved and not pushed and not a.dry_run:
+            # the version it superseded goes here once Bigfoot holds it (else at the next push)
+            auto_prune(cfg, store, "publish", guests=set(moved))
         if bg:
             bg.join()
     finally:
@@ -1959,6 +1993,7 @@ def push(cfg: Config, store: Store, now: bool, dry: bool) -> dict:
         if not any(todo.values()):
             if bad:
                 raise StoreError(f"push: {len(bad)} file(s) differ on bigfoot; fix them there by hand")
+            auto_prune(cfg, store, "push")
             return todo
         failed, verdict = [], None
         for what, src, names, dest in (("objects", store.objects, todo["objects"], ""),
@@ -1992,7 +2027,17 @@ def push(cfg: Config, store: Store, now: bool, dry: bool) -> dict:
             raise StoreError(f"push: {len(bad)} file(s) differ on bigfoot; fix them there by hand")
         if done["skipped"]:
             raise StoreError("push: bigfoot skipped some files; run push again (vm-store verify --where bigfoot)")
+        auto_prune(cfg, store, "push")
         return todo
+
+
+def auto_prune(cfg: Config, store: Store, what: str, guests: set[str] | None = None) -> None:
+    """Retention after WHAT (push, publish, link) moved or sent a version: the superseded
+    versions here go (VM_STORE_KEEP, default 1).  Its failure never fails WHAT."""
+    try:
+        prune(cfg, store, guests=guests)
+    except StoreError as e:
+        say(f"{what}: not pruned ({e}); vm-store gc prunes later")
 
 
 def cmd_push(cfg: Config, a) -> int:
@@ -2344,6 +2389,8 @@ def cmd_link(cfg: Config, a) -> int:
         except StoreError as e:
             say(f"{ref}: {e}")
             rcs.append(e.rc)
+    if refs and not a.dry_run and 0 in rcs:
+        auto_prune(cfg, store, "link")         # the versions no link needs any more
     return next((c for c in (1, 4, 3, 2) if c in rcs), 0)
 
 
@@ -2891,6 +2938,8 @@ def relive(store: Store, name: str, sha: str) -> int:
     image-states were rewritten."""
     n = 0
     for leaf, disks in live_leaves(store, name):
+        for d in disks:                        # a copied DISK.sha256 sidecar names its bytes too
+            follow_sidecar(leaf, d, {sha_of(name)}, sha)
         p = leaf / "image-state"
         if not p.is_file():
             continue
@@ -3096,6 +3145,24 @@ def record_state(gdir: Path, state: dict | None, n: str, sha: str) -> bool:
     return True
 
 
+def follow_sidecar(gdir: Path, n: str, olds: set[str], sha: str) -> bool:
+    """GDIR/N.sha256 (sha256sum's line, as pclinuxos's build writes it) naming one of OLDS,
+    the disk's bytes before: SHA, its mode kept.  One naming other bytes is left.  Whether
+    it changed."""
+    p = gdir / f"{n}.sha256"
+    if p.is_symlink() or not p.is_file():
+        return False
+    try:
+        text = p.read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    word = first_word(text)
+    if not word or word == sha or word not in olds:
+        return False
+    write_atomic(p, text.replace(word, sha, 1), stat.S_IMODE(os.stat(p).st_mode))
+    return True
+
+
 def reencode_vms(cfg: Config, store: Store, guest: str, dry: bool, allow_stateless: bool,
                  would: frozenset = frozenset()) -> dict:
     """A full vms/GUEST whose version's objects are forms: each disk becomes a reflink of its
@@ -3177,6 +3244,8 @@ def reencode_vms(cfg: Config, store: Store, guest: str, dry: bool, allow_statele
                 changed = not dry and record_state(gdir, state, n, cur)
                 if changed:
                     write_stat(gdir, state, [n])
+                if not dry:
+                    follow_sidecar(gdir, n, {sha_of(want[n])}, cur)
                 d["result"] = "recorded" if changed else "already"
             elif state and state["sha256"].get(n) != h:
                 d["result"], d["why"] = "differs", (f"{n} isn't what image-state records ({h[:12]}, image-state "
@@ -3193,6 +3262,7 @@ def reencode_vms(cfg: Config, store: Store, guest: str, dry: bool, allow_statele
                     if d["result"] == "reencoded":
                         record_state(gdir, state, n, cur)
                         write_stat(gdir, state, [n])
+                        follow_sidecar(gdir, n, {h, sha_of(want[n])}, cur)
             d["after"] = allocated(dst)
             res["after"] += d["after"]
             results.append(d["result"])
@@ -4301,11 +4371,14 @@ def in_use(cfg: Config, store: Store, protect: set[str] = frozenset(),
     return why, blind
 
 
-def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset(), dry: bool = False) -> dict:
-    """Section 2.7: evict unused objects, least recently ensured first, until use+NEED <= cap
-    and free-NEED >= floor.  NoRoom if that can't be reached."""
+def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset(), dry: bool = False,
+       keep: int | None | str = "") -> dict:
+    """Section 2.7: first the versions retention drops (VM_STORE_KEEP, KEEP ""), then evict
+    unused objects, least recently ensured first, until use+NEED <= cap and free-NEED >= floor.
+    NoRoom if that can't be reached.  Under lock, on a cache (the mirror's gc is prune)."""
     if store.role != "cache":
-        raise StoreError(f"gc runs on caches only in this version; {store.root} is a {store.role}")
+        raise StoreError(f"gc evicts on caches only; on {store.root} (a {store.role}) it prunes")
+    k = store.keep() if keep == "" else keep
     os_dirs: list[str] = []
     why, blind = in_use(cfg, store, protect, os_dirs)
     if cfg.priv.read:
@@ -4321,11 +4394,19 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
     use, free = store.use(), store.free()
     plan = {"use": use, "free": free, "cap": store.cap, "floor": store.floor, "need": need, "kept": why,
             "evicted": [], "blind": blind}
+    ret = retention(cfg, store, k, why, dry=dry)
+    plan["evicted"] += ret["evicted"]
+    plan["retention"] = {x: ret[x] for x in ("keep", "pruned", "kept", "freed")}
+    if dry:
+        use, free = use - ret["freed"], free + ret["freed"]
+    else:
+        use, free = store.use(), store.free()
 
     def fits() -> bool:
         return use + need <= cap and free - need >= store.floor
 
-    candidates = sorted((n for n in store.object_names() if n not in why), key=store.stamp_time)
+    candidates = sorted((n for n in store.object_names() if n not in why and n not in ret["evicted"]),
+                        key=store.stamp_time)
     for n in candidates:
         if fits():
             break
@@ -4384,6 +4465,127 @@ def gc_live(store: Store, keep: set[tuple[str, str]] = frozenset()) -> None:
                 say(f"gc: removed {vd}")
 
 
+def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], dry: bool = False,
+              guests: set[str] | None = None, there: dict | None = None) -> dict:
+    """Keep only each guest's latest version (and KEEP-1 newest others) here: the objects of
+    the other versions go, under lock (and .publish.lock on the mirror, which the caller
+    holds).  Never one a kept version also names, nor one in WHY (in_use: a QEMU, an
+    overlay, a recent ensure, a vms/ link), and never a version linked from vms/, Chopin's
+    real vms/G's, or (on the mirror) one Bigfoot doesn't hold whole at its size: Bigfoot's
+    masters are the history.  The mirror keeps the manifests, marked VID.pruned before an
+    object goes; a cache keeps its manifests anyway.  GUESTS: only theirs.  THERE: Bigfoot's
+    listing (the mirror lists it when None).  Returns {"keep","pruned","evicted","kept",
+    "freed","skipped"}; kept is {GUEST@VID: why} for each version besides the latest."""
+    plan = {"keep": keep, "pruned": [], "evicted": [], "kept": {}, "freed": 0, "skipped": None}
+    if keep is None:
+        return plan
+    vers: dict[str, list[tuple[str, dict, str]]] = {}
+    for g, v, m, sha in store.manifests():
+        vers.setdefault(g, []).append((v, m, sha))
+    kept: dict[tuple[str, str], str] = {}
+    for (g, v), p in vms_links(cfg, store)[0].items():
+        kept[(g, v)] = f"linked from {p}"
+    if store.role == "mirror" and cfg.vms.is_dir():
+        for e in sorted(os.scandir(cfg.vms), key=lambda e: e.name):
+            if e.is_dir(follow_symlinks=False) and GUEST_RE.fullmatch(e.name) and e.name in vers:
+                try:
+                    got = share_version(store, e.name, Path(e.path))
+                except StoreError:
+                    got = None
+                if got:
+                    kept.setdefault((e.name, got[0]), f"vms/{e.name} is at it")
+    owners: dict[str, int] = {}
+    for g in vers:
+        for _, m, _ in vers[g]:
+            for o in manifest_objects(m):
+                owners[o] = owners.get(o, 0) + 1
+    for g in sorted(vers):
+        lat = latest_vid(store, g)
+        if lat:
+            kept.setdefault((g, lat), "latest")
+        if guests is not None and g not in guests:
+            for v, _, _ in vers[g]:
+                kept.setdefault((g, v), "not this run's guest")
+            continue
+        newest = sorted((x for x in vers[g] if x[0] != lat and not store.is_pruned(g, x[0])),
+                        key=lambda x: (x[1].get("published") or "", x[1].get("updates") or 0), reverse=True)
+        for v, _, _ in newest[:keep - 1]:
+            kept.setdefault((g, v), f"keep={keep}")
+        for v, m, _ in vers[g]:
+            hit = next((o for o in manifest_objects(m) if o in why and owners.get(o) == 1), None)
+            if hit and (g, v) not in kept:
+                kept[(g, v)] = f"in use ({hit[:19]}…: {why[hit]})"
+    cands = [(g, v, m, sha) for g in sorted(vers) for v, m, sha in vers[g] if (g, v) not in kept]
+    if cands and store.role == "mirror":
+        if there is None:
+            try:
+                bigfoot_gate(cfg, "prune", "not pruning", pool_only=True)
+                there = bigfoot_listing(cfg)
+            except StoreError as e:
+                plan["skipped"] = str(e)
+                say(f"prune: can't tell what Bigfoot holds ({e}); not pruning")
+                cands = []
+        for g, v, m, sha in cands:
+            jr = f"{g}/versions/{v}.json"
+            if there["json_sha"].get(jr) != sha or first_word(there["sha256"].get(jr + ".sha256")) != sha:
+                kept[(g, v)] = "unpushed: Bigfoot hasn't its manifest"
+                continue
+            miss = next((o for o in manifest_objects(m) if store.obj(o).is_file()
+                         and there["objects"].get(o) != canonical_size(store, o)), None)
+            if miss:
+                kept[(g, v)] = f"unpushed: Bigfoot hasn't {miss[:19]}… at its size"
+        cands = [c for c in cands if (c[0], c[1]) not in kept]
+    keep_objs = {o for g in vers for v, m, _ in vers[g] if (g, v) in kept for o in manifest_objects(m)}
+    gone = sorted({o for _, _, m, _ in cands for o in manifest_objects(m)} - keep_objs - set(why))
+    gone = [o for o in gone if store.obj(o).is_file()]
+    for (g, v), w in sorted(kept.items()):
+        if w != "latest" and w != "not this run's guest":
+            plan["kept"][f"{g}@{v}"] = w
+    for g, v, m, _ in cands:
+        mine = [o for o in manifest_objects(m) if o in gone]
+        if not mine:
+            continue
+        plan["pruned"].append(f"{g}@{v}")
+        if not dry and store.role == "mirror":
+            write_atomic(store.pruned_marker(g, v), json.dumps(
+                {"pruned": utc_now(), "host": here(), "keep": keep, "objects": mine}, indent=1) + "\n", 0o444)
+    for o in gone:
+        size = allocated(store.obj(o))
+        plan["freed"] += size
+        plan["evicted"].append(o)
+        if not dry:
+            store.obj(o).unlink()
+            with contextlib.suppress(FileNotFoundError):
+                (store.used / o).unlink()
+            with contextlib.suppress(FileNotFoundError):
+                (store.forms / f"{o}.json").unlink()
+        say(f"prune: {'would delete' if dry else 'deleted'} {o} ({gib(size)})")
+    if gone and not dry:
+        fsync_dir(store.objects)
+        gc_live(store, keep=set(vms_links(cfg, store)[0]))
+    if plan["pruned"]:
+        say(f"prune: {'would prune' if dry else 'pruned'} {len(plan['pruned'])} version(s) (keep={keep}), "
+            f"{gib(plan['freed'])}: {' '.join(plan['pruned'])}")
+    return plan
+
+
+def prune(cfg: Config, store: Store, dry: bool = False, guests: set[str] | None = None,
+          there: dict | None = None, keep: int | None | str = "") -> dict:
+    """retention() under the store's locks, with in_use's reasons: what publish, push and
+    link run after they move a version, and gc on the mirror.  KEEP "": the root's setting."""
+    k = store.keep() if keep == "" else keep
+    if k is None:
+        return {"keep": None, "pruned": [], "evicted": [], "kept": {}, "freed": 0, "skipped": None}
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(store.lock())
+        if store.role == "mirror":
+            stack.enter_context(flocked(store.root / ".publish.lock"))
+        why, blind = in_use(cfg, store)
+        for d in blind:
+            say(f"prune: can't read {d}: objects stamped in the last 7 days are kept")
+        return retention(cfg, store, k, why, dry=dry, guests=guests, there=there)
+
+
 def need_room(cfg: Config, store: Store, need: int, protect: set[str]) -> None:
     cap = store.cap if store.cap is not None else float("inf")
     if store.use() + need <= cap and store.free() - need >= store.floor:
@@ -4393,9 +4595,26 @@ def need_room(cfg: Config, store: Store, need: int, protect: set[str]) -> None:
 
 def cmd_gc(cfg: Config, a) -> int:
     store = Store(cfg.root, cfg)
+    keep = store.keep(a.keep) if a.keep else ""
+    if store.role == "mirror":                 # nothing is evicted there: only retention
+        plan = prune(cfg, store, dry=a.dry_run, keep=keep)
+        if a.json:
+            print(json.dumps(plan, indent=1))
+            return 1 if plan["skipped"] else 0
+        for v in plan["pruned"]:
+            print(f"{'would prune' if a.dry_run else 'pruned'} {v}")
+        for n in plan["evicted"]:
+            print(f"{'would delete' if a.dry_run else 'deleted'} {n}")
+        for v, w in sorted(plan["kept"].items()):
+            print(f"kept {v}: {w}")
+        print(f"keep={plan['keep'] or 'all'}: {gib(plan['freed'])} {'to free' if a.dry_run else 'freed'}"
+              + (f"; not pruned: {plan['skipped']}" if plan["skipped"] else ""))
+        return 1 if plan["skipped"] else 0
+    if store.role != "cache":
+        raise StoreError(f"gc doesn't run on the {store.role}: Bigfoot keeps every version")
     with store.lock():
         try:
-            plan = gc(cfg, store, dry=a.dry_run)
+            plan = gc(cfg, store, dry=a.dry_run, keep=keep)
             rc = 0
         except NoRoom as e:
             if a.json:
@@ -4404,6 +4623,10 @@ def cmd_gc(cfg: Config, a) -> int:
     if a.json:
         print(json.dumps(plan, indent=1))
     else:
+        for v in plan["retention"]["pruned"]:
+            print(f"{'would prune' if a.dry_run else 'pruned'} {v}")
+        for v, w in sorted(plan["retention"]["kept"].items()):
+            print(f"kept {v}: {w}")
         for n in plan["evicted"]:
             print(f"{'would evict' if a.dry_run else 'evicted'} {n}")
         for n, w in sorted(plan["kept"].items()):
@@ -4421,9 +4644,11 @@ def cmd_list(cfg: Config, a) -> int:
         lst = remote_py(s.host, LIST_PY, {"root": s.path, "full": True})
     else:
         store = Store(cfg.root, cfg)
-        lst = {"latest": {}, "manifests": {}}
+        lst = {"latest": {}, "manifests": {}, "pruned": []}
         for g, v, m, _ in store.manifests():
             lst["manifests"][f"{g}/versions/{v}.json"] = json.dumps(m)
+            if store.is_pruned(g, v):
+                lst["pruned"].append(f"{g}/versions/{v}.json")
         for g in sorted(p.name for p in store.guests.iterdir() if (p / "latest").is_file()):
             lst["latest"][g] = (store.guests / g / "latest").read_text()
     out = {}
@@ -4439,6 +4664,7 @@ def cmd_list(cfg: Config, a) -> int:
         out.setdefault(g, []).append({"version": m.get("version"), "latest": latest == [m.get("version")],
                                       "published": m.get("published"), "updates": m.get("updates"),
                                       "parent": m.get("parent"), "note": m.get("note"),
+                                      "pruned": rel in lst.get("pruned", ()),
                                       "bytes": sum(d.get("file_size") or 0 for d in m.get("disks", []))})
     for g in out:
         out[g].sort(key=lambda r: (r["published"] or "", r["updates"] if r["updates"] is not None else -1))
@@ -4448,7 +4674,8 @@ def cmd_list(cfg: Config, a) -> int:
         for g in sorted(out):
             for r in out[g]:
                 print(f"{g:<24} {r['version']} {'latest' if r['latest'] else '      '} {r['published']} "
-                      f"updates={r['updates']} {gib(r['bytes'])}" + (f"  {r['note']}" if r["note"] else ""))
+                      f"updates={r['updates']} {gib(r['bytes'])}" + ("  pruned here" if r["pruned"] else "")
+                      + (f"  {r['note']}" if r["note"] else ""))
     return 0
 
 
@@ -4501,6 +4728,10 @@ def verify_local(store: Store, only: list[str]) -> dict:
     absent: set[str] = set()
     if cache:
         checked["absent"] = 0
+    # The mirror's versions pruned by retention (VID.pruned): Bigfoot holds their objects,
+    # so one absent here is "pruned", counted, not a problem.
+    gone_ok = cache
+    pruned: set[str] = set()
     want_objs: set[str] | None = None
     if only:
         want_objs = set()
@@ -4519,6 +4750,7 @@ def verify_local(store: Store, only: list[str]) -> dict:
                 continue
             m, _ = got
             checked["manifests"] += 1
+            gone_ok = cache or store.is_pruned(gd.name, vid)
             try:
                 check_manifest(m, gd.name, vid)
             except StoreError as e:
@@ -4529,8 +4761,8 @@ def verify_local(store: Store, only: list[str]) -> dict:
             for d in m["disks"]:
                 top = store.obj(d["chain"][-1])
                 if not top.is_file():
-                    if cache:
-                        absent.add(d["chain"][-1])
+                    if gone_ok:
+                        (absent if cache else pruned).add(d["chain"][-1])
                     else:
                         problems.append(f"{gd.name}@{vid}: {d['name']}'s object {d['chain'][-1]} is missing")
                     continue
@@ -4538,8 +4770,8 @@ def verify_local(store: Store, only: list[str]) -> dict:
                     problems.append(f"{gd.name}@{vid}: {d['chain'][-1]} is {os.path.getsize(top)} bytes, "
                                     f"the manifest says {d['file_size']}")
                 gone = [o for o in d["chain"][:-1] if not store.obj(o).is_file()]
-                if cache and gone:
-                    absent.update(gone)        # its base was evicted: no chain to follow here
+                if gone_ok and gone:
+                    (absent if cache else pruned).update(gone)   # its base was evicted: no chain to follow
                     continue
                 chain = backing_chain(top)
                 if chain != d["chain"]:
@@ -4547,8 +4779,8 @@ def verify_local(store: Store, only: list[str]) -> dict:
             for rel, f2 in m.get("files", {}).items():
                 p = store.obj(f2["object"])
                 if not p.is_file():
-                    if cache:
-                        absent.add(f2["object"])
+                    if gone_ok:
+                        (absent if cache else pruned).add(f2["object"])
                     else:
                         problems.append(f"{gd.name}@{vid}: {rel}'s object {f2['object']} is missing")
                 elif os.path.getsize(p) != f2["size"]:
@@ -4587,6 +4819,8 @@ def verify_local(store: Store, only: list[str]) -> dict:
             problems.append(f"forms/{e.name}: no object {n}")
     if cache:
         checked["absent"] = len(absent)
+    if pruned:
+        checked["pruned"] = len(pruned)
     return {"where": "local", "root": str(store.root), "checked": checked, "problems": problems}
 
 
@@ -4637,8 +4871,9 @@ def verify_bigfoot(cfg: Config, store: Store, only: list[str]) -> dict:
             unpushed_.append(f"guests/{g}/latest")
         elif there["latest"][g] != text:
             unpushed_.append(f"guests/{g}/latest (bigfoot: {there['latest'][g].split()[0]})")
+    gone = store.pruned_objects()              # retention's: Bigfoot keeps the history
     for n in there["objects"]:
-        if n not in here["objects"]:
+        if n not in here["objects"] and n not in gone:
             problems.append(f"objects/{n}: on bigfoot, not here")
     pool = None
     if cfg.bf_host:
@@ -4723,7 +4958,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--offline", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--json", action="store_true")
-    s = sub.add_parser("gc", help="make room in a cache")
+    s = sub.add_parser("gc", help="drop old versions (VM_STORE_KEEP) and make room in a cache; prune the mirror")
+    s.add_argument("--keep", metavar="N|all", help="versions of each guest to keep (default VM_STORE_KEEP, 1)")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("list", help="the versions here or at a source")

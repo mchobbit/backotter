@@ -50,7 +50,7 @@ RECEIPTS = os.environ.get("BKO_JANITOR_RECEIPTS", "m@chopin.local:/bkoscratch/ja
 BIGFOOT = os.environ.get("BKO_JANITOR_BIGFOOT", "m@bigfoot.local:/media/DantePool")
 NETUSER = os.environ.get("BKO_JANITOR_NETUSER", "m")   # ssh and rsync run as this user
 BWLIMIT_KB = int(os.environ.get("BKO_JANITOR_BWLIMIT", "30000"))   # KiB/s, both hops
-ALARM_PCT = int(os.environ.get("BKO_JANITOR_ALARM_PCT", "85"))
+ALARM_PCT = int(os.environ.get("BKO_JANITOR_ALARM_PCT", "90"))
 FLOOR_GIB = int(os.environ.get("BKO_JANITOR_FLOOR_GIB", "80"))     # free GiB the alarm also wants
 # Chopin's own runs need room too: four hosts pack at once, so leave well above its 80 GiB floor.
 STAGE_FLOOR_GIB = int(os.environ.get("BKO_JANITOR_STAGE_FLOOR_GIB", "150"))

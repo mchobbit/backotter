@@ -114,7 +114,7 @@ are deleted the first night after Chopin's forward has verified them.
 
     bko-janitor: ALARM|ok HOST /bkoscratch P% used, F GiB free
 
-It says ALARM at 85% use, or when less than 80 GiB is free. The line goes to the journal,
+It says ALARM at 90% use, or when less than 80 GiB is free. The line goes to the journal,
 so the farm telemetry push (testvm/telemetry, every 15 min) carries it to Bigfoot, where
 `telemetry-read HOST --grep bko-janitor` finds it. The same figures are in
 `/run/bko-janitor/alarm`, as `ALARM PCT FREE_GIB`. The report also lists held units (FAIL

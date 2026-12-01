@@ -289,6 +289,24 @@ RUN_DIR.
    the plan hash, the dry-run lock, the key-file checks) are there so a
    bug in bko-rescue can't turn into a wiped disk, not to stop a front end
    that means harm.
+8. **A hostile backup owns the rescue host (known, open question 25).**
+   For most families the boot stage chroots into the restored system,
+   with the rescue host's `/dev`, `/proc`, `/sys` and `/run` bind-mounted
+   into it, and runs the restored system's own programs there as root
+   (`update-initramfs`, `grub-install`, `dracut`, `lilo`,
+   `proxmox-boot-tool`, ...).  So it trusts the restored system: a backup
+   made on a compromised machine (root there can change both the dump and
+   the files) gets root on the rescue host by design, and no check in
+   bko-holt takes that away.  Restore a backup only on a rescue host you
+   would trust that machine with.  bko-holt's own steps still mustn't be
+   the way out, above all for the families whose boot stage runs nothing
+   from the restored system (transactional, Ubuntu Core, ostree, KDE
+   Linux, ABRoot, Guix): a name from the layout must never make a host
+   path outside `RUN_DIR` or the target (an LVM name must be one LVM
+   makes; a file a step writes is absolute, without `..`, and regular),
+   and a write from outside the chroot refuses a symbolic link at the file
+   or its directory (a link higher up is followed).  That is the line the
+   fixes for the external audit of 2026-12-01 hold to (ext-audit 001-003).
 
 ### What differs under `--json`
 
@@ -3878,3 +3896,11 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     fidelity first); `body` beside them only when even that fails.  Or
     keep today's order (open question 19's, as approved): the older
     copies stay whenever `body` fits beside them.
+25. **Isolating the boot stage** (from the external audit of
+    2026-12-01; open, no design yet).  Principle 8: the boot stage's
+    chroot, with the host's `/dev` and `/run` in it, gives a hostile
+    backup root on the rescue host.  To decide: whether the restored
+    system's programs could run in something narrower (a mount namespace
+    with only the target disks' device nodes and no host `/run`, a
+    container, a VM), on which platforms, and what that costs the families
+    that need the host's devices today.  Not started.

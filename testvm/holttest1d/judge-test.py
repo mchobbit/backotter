@@ -733,6 +733,53 @@ class Fit(unittest.TestCase):
                  part("vda8", 8, 4196352, 1048576, None, gpt=True)]
         self.alpine_case(parts, 1, -600576, 11, 14147585, 4075)
 
+    # An XFS of whole allocation groups that a fit grows by less than the
+    # least group mkfs.xfs makes (XFS_AG_MIN_BYTES, 16 MiB): load leaves the
+    # stub out and keeps the groups it had (holt/src/load/fit.rs, its "xfs"
+    # arm).  BackShot2All bs2all-20261128-101037's pikaos4-519d7c2c29b8fe54,
+    # numbers as dumped: four groups of 2001088 blocks filling vda3, the
+    # target 216576 bytes bigger, so 1 MiB onto vda3.
+
+    @staticmethod
+    def pikaos_guest():
+        x = xfs(8004352 * 4096)
+        x["ag_blocks"] = 2001088
+        return dump([disk("vda", 32 * GIB, [
+            part("vda2", 2, 2068, 2047998, swap(2047998 * 512), gpt=True),
+            part("vda3", 3, 2050066, 64034816, x, gpt=True),
+            part("vda1", 1, 66084882, 1021952, None, gpt=True)], gpt=True)])
+
+    def pikaos_case(self, delta, grow, blocks):
+        """The target DELTA bytes bigger, vda3 GROW bytes, its XFS remade on
+        BLOCKS blocks: judge.py's rc and output."""
+        src = self.pikaos_guest()
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, delta)
+        c = fit_part(x, 1, grow)["content"]
+        c["blocks"], c["size_bytes"] = blocks, blocks * 4096
+        c["ag_count"] = -(-blocks // 2001088)
+        return self.judge(src, dst, "--expect", "--fit", str(delta), "--fit-pct", "1")
+
+    def test_xfs_stub_group_left_out(self):
+        """1 MiB onto four whole groups would be a fifth of 256 blocks: the
+        XFS keeps its 8004352; one that took the stub is a DIFF."""
+        rc, out = self.pikaos_case(216576, MIB, 8004352)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.pikaos_case(216576, MIB, 8004352 + 256)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("partitions.1.content.blocks: 8004352 should have been fitted to 8004352, "
+                      "and is 8004608", out)
+
+    def test_xfs_group_enough_kept(self):
+        """65 MiB onto them is a fifth group of 16640 blocks, over the least:
+        the XFS fills vda3; one that kept four groups is a DIFF."""
+        rc, out = self.pikaos_case(64 * MIB + 216576, 65 * MIB, 8004352 + 16640)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.pikaos_case(64 * MIB + 216576, 65 * MIB, 8004352)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("partitions.1.content.blocks: 8004352 should have been fitted to 8020992, "
+                      "and is 8004352", out)
+
     # What load refuses: judge.py says so rather than judging it.
 
     def test_tie_refused(self):

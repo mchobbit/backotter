@@ -1580,8 +1580,8 @@ def fit_fs_expect(want, flat, at, container, amount):
     """What the fit decides about the sizes of the filesystem (or LVM PV) whose
     fields start at AT, inside a CONTAINER that changed by AMOUNT bytes: one
     that filled its container goes on filling it, with the block count that
-    follows (an ext's less a last group too small to be made,
-    ext_fit_blocks).  One the source left short of its end is its mkfs's business, not
+    follows (an ext's or an XFS's less a last group too small to be made,
+    ext_fit_blocks, xfs_fit_blocks).  One the source left short of its end is its mkfs's business, not
     the fit's (JFS's aggregate is 52 MiB under its partition), so nothing is
     expected of it; fit_may_differ lets it move."""
     kind = flat.get(at + "type")
@@ -1601,11 +1601,32 @@ def fit_fs_expect(want, flat, at, container, amount):
     blocks = _int(flat.get(at + "blocks"))
     if block and blocks is not None and amount % block == 0:
         n = blocks + amount // block
-        if kind in ("ext2", "ext3", "ext4") and amount:
-            n = ext_fit_blocks(flat, at, n)
+        if kind in ("ext2", "ext3", "ext4", "xfs") and amount:
+            n = (xfs_fit_blocks if kind == "xfs" else ext_fit_blocks)(flat, at, n)
             if fields == ("size_bytes",):
                 want[at + "size_bytes"] = n * block
         want[at + "blocks"] = n
+
+
+# xfsprogs' XFS_AG_MIN_BYTES: the least a last allocation group may be.
+XFS_AG_MIN_BYTES = 16 << 20
+
+
+def xfs_fit_blocks(flat, at, n):
+    """The blocks an XFS whose fields start at AT has once remade on N blocks:
+    a last allocation group under XFS_AG_MIN_BYTES (and the log too, where
+    that group is the second of two, mkfs.xfs's log group agcount/2) is left
+    out, by mkfs.xfs and so by load (holt/src/load/fit.rs, its "xfs" arm),
+    which keeps the groups whole.  N itself where the dump doesn't give the
+    group size, or one group is more than N (load refuses that)."""
+    bs, ag = _int(flat.get(at + "block_size")), _int(flat.get(at + "ag_blocks"))
+    if not bs or not ag or ag > n:
+        return n
+    least = max(XFS_AG_MIN_BYTES // bs, 1)
+    if -(-n // ag) == 2:
+        least += _int(flat.get(at + "log_blocks")) or 0
+    rem = n % ag
+    return n - rem if n > ag and rem and rem < least else n
 
 
 def _ext_has_super(g, feats):

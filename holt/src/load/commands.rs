@@ -2070,6 +2070,14 @@ impl Builder<'_> {
                         .map(|n| n.rsplit(':').next().unwrap_or(n).to_string())
                 })
                 .unwrap_or_else(|| name.clone());
+            // `/dev/md/NAME` and mdadm's argv: one path word, never an
+            // option (ext-audit 002, 005).  Nothing in the plan names it.
+            if !crate::sys::safe_dev_name(&short) {
+                self.problems.push(format!(
+                    "md array {name}: {short:?} can't be its name under /dev/md (empty, . or .., a / or control character, a leading -, or over 127 bytes)"
+                ));
+                continue;
+            }
             items.push((
                 Item::Md(md.clone()),
                 inputs,
@@ -2103,6 +2111,14 @@ impl Builder<'_> {
                 )
                 .and_then(|e| s(e, "name"))
                 .unwrap_or(dm_name);
+            // `/dev/mapper/NAME` and cryptsetup's argv: one path word, never
+            // an option (ext-audit 002, 005).  Nothing in the plan names it.
+            if !crate::sys::safe_dev_name(&open_as) {
+                self.problems.push(format!(
+                    "LUKS device {name}: {open_as:?} can't be its name under /dev/mapper (empty, . or .., a / or control character, a leading -, or over 127 bytes)"
+                ));
+                continue;
+            }
             items.push((
                 Item::Luks(dm.clone()),
                 self.layout.slaves(&name),
@@ -11317,6 +11333,79 @@ mod tests {
             r.contains(&format!("--clone-from /mnt/src={safe}/")) && !outside(&r),
             "{r}"
         );
+    }
+
+    /// An md or LUKS name the layout gives is one word under /dev/md or
+    /// /dev/mapper and never an option: anything else is a problem, and no
+    /// step names its node (ext-audit 002, 005).
+    #[test]
+    fn md_and_luks_names_are_device_names() {
+        let all = |b: &Built| {
+            [
+                Stage::Partition,
+                Stage::Assemble,
+                Stage::Format,
+                Stage::Mount,
+                Stage::Restore,
+                Stage::Boot,
+                Stage::Close,
+            ]
+            .iter()
+            .map(|st| text(b.stage(*st)))
+            .collect::<String>()
+        };
+        let raid = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/ubuntu26-raid/src.json"
+        ))
+        .unwrap();
+        let refused = |b: &Built, what: &str| {
+            b.problems
+                .iter()
+                .any(|p| p.contains(what) && p.contains("can't be its name"))
+        };
+        assert!(!refused(&built_from(&raid, &[]), "md array"));
+        assert_eq!(raid.matches(r#""devname": null"#).count(), 1);
+        for bad in ["../sda", "-x", "a/b", "."] {
+            let j = raid.replace(r#""devname": null"#, &format!(r#""devname": "{bad}""#));
+            let b = built_from(&j, &[]);
+            assert!(refused(&b, "md array md0"), "{bad}: {:?}", b.problems);
+            assert!(!all(&b).contains(&format!("/dev/md/{bad}")), "{bad}");
+        }
+        // Its homehost:name's tail when udev gave no MD_DEVNAME.
+        let j = raid.replace("ubuntu-server:0", "ubuntu-server:-x");
+        assert!(refused(&built_from(&j, &[]), "md array md0"));
+
+        let luks = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/elementary8-luks/src.json"
+        ))
+        .unwrap();
+        let b = built_from(&luks, &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(all(&b).contains("cryptsetup open "), "the corpus changed");
+        assert_eq!(luks.matches(r#""name": "cryptdata""#).count(), 1);
+        for bad in ["-x", "a/b", "..", "--type=plain"] {
+            let j = luks.replace(r#""name": "cryptdata""#, &format!(r#""name": "{bad}""#));
+            let b = built_from(&j, &[]);
+            assert!(refused(&b, "LUKS device dm-0"), "{bad}: {:?}", b.problems);
+            let t = all(&b);
+            assert!(
+                !t.contains(&format!("/dev/mapper/{bad}"))
+                    && !t.contains(&format!(" {bad}\n"))
+                    && !t.contains("cryptsetup open "),
+                "{bad}: {t}"
+            );
+        }
+        // The dm name when crypttab has no entry for it.
+        let j = luks
+            .replace(r#""name": "cryptdata""#, r#""name": "other""#)
+            .replace(
+                r#""device": "UUID=bc000000-0000-4000-8000-000000000007""#,
+                r#""device": "UUID=00000000-0000-4000-8000-000000000000""#,
+            )
+            .replace(r#""dm_name": "cryptdata""#, r#""dm_name": "-x""#);
+        assert!(refused(&built_from(&j, &[]), "LUKS device dm-0"));
     }
 
     #[test]

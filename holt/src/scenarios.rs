@@ -6830,10 +6830,11 @@ fn luks_restored_key_file_with_and_without_key_file() {
 }
 
 /// A LUKS name bko-holt can't keep a temporary key under (`..`) and a
-/// crypttab key file, no --key-file: refused, `key_name_unusable` with the
-/// name, and no temporary key made; at the format stage (the container's
-/// own name) and at boot's restored key files (crypttab's name for it)
-/// alike.  With --key-file, no problem.
+/// crypttab key file: `..` can't be a name under /dev/mapper either, so
+/// the plan refuses it (ext-audit 002) whether it is the container's own
+/// name or crypttab's for it, with or without --key-file, and nothing
+/// opens or keys it.  Boot's restored key file still says
+/// `key_name_unusable` with the name.
 #[test]
 fn luks_name_without_a_temporary_key_is_refused() {
     use crate::load::{
@@ -6866,25 +6867,30 @@ fn luks_name_without_a_temporary_key_is_refused() {
     );
     let v = run(&t, true, FakeRunner::default());
     let want = "..: a LUKS name bko-holt can't keep a temporary key under: give --key-file ..=FILE";
+    let refused = "LUKS device dm-0: \"..\" can't be its name under /dev/mapper (empty, . or .., a / or control character, a leading -, or over 127 bytes)";
     let check = |problems: &[crate::load::codes::Problem]| {
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(
-            (
-                problems[0].code,
-                problems[0].text.as_str(),
-                problems[0].str_field("name")
-            ),
-            (ProblemCode::KeyNameUnusable, want, Some(".."))
+        assert!(problems.iter().any(|p| p.text == refused), "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| (p.code, p.text.as_str(), p.str_field("name"))
+                    == (ProblemCode::KeyNameUnusable, want, Some(".."))),
+            "{problems:?}"
+        );
+    };
+    let unopened = |asm: &str| {
+        assert!(
+            !asm.contains("cryptsetup ")
+                && !asm.contains("/dev/urandom")
+                && !asm.contains(&format!("{RUN_DIR}/keys/")),
+            "nothing opened, no temporary key: {asm}"
         );
     };
     // The container opened as `..`: the format stage refuses its temporary key.
     let dotdot = crate::json::parse(&v.compact().replace("cryptdata", "..")).unwrap();
     let (problems, asm) = plan(&dotdot, &[]);
     check(&problems);
-    assert!(
-        !asm.contains("/dev/urandom") && !asm.contains(&format!("{RUN_DIR}/keys/")),
-        "no temporary key: {asm}"
-    );
+    unopened(&asm);
     // crypttab's name for it `..` (found by its UUID): boot's restored key
     // file can't be added in the temporary key's place.
     let mut tab = v.clone();
@@ -6893,12 +6899,14 @@ fn luks_name_without_a_temporary_key_is_refused() {
         &["storage", "crypttab", "0", "name"],
         Value::from(".."),
     );
-    let (problems, _) = plan(&tab, &[]);
+    let (problems, asm) = plan(&tab, &[]);
     check(&problems);
-    // --key-file: nothing temporary, nothing refused.
+    unopened(&asm);
+    // --key-file doesn't make `..` a device name: still refused, nothing
+    // opened.
     let (problems, asm) = plan(&dotdot, &["--key-file", "..=/root/disk-passphrase"]);
-    assert!(problems.is_empty(), "{problems:?}");
-    assert!(asm.contains(" --key-file=/root/disk-passphrase "), "{asm}");
+    assert!(problems.iter().any(|p| p.text == refused), "{problems:?}");
+    unopened(&asm);
 }
 
 /// A crypttab key the restore doesn't bring back (systemd's path:device

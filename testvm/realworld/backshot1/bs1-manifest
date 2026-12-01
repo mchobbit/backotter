@@ -299,10 +299,15 @@ SLACKWARE_BY_WRITER = {"lib/dhcpcd/dhcpcd-hooks/50-ntp.conf": ["etc/ntp.conf"]}
 # reboot after it changed the same five paths).  The same bytes again, new
 # mtimes: mandriva-everytime writes etc/issue and etc/issue.net at every
 # boot (msec's level below 4 and 3), and harddrake's service its kernel and
-# xorg stamps.  Other bytes each time: harddrake2/previous_hw, its record of
+# xorg stamps.  msec.service (msec -q, then msecperms -q; enabled by
+# DrakX and draklive-install) rewrites
+# etc/security/msec/perms.conf and security.conf at every boot, seen on the
+# A100 (mageia-10-20261201-102000: same bytes, mtime = msec's run in the
+# journal).  Other bytes each time: harddrake2/previous_hw, its record of
 # the hardware it saw at that boot.
 MAGEIA_SOURCE = "etc/mageia-release"
-MAGEIA_REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel", "etc/sysconfig/harddrake2/xorg"]
+MAGEIA_REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel", "etc/sysconfig/harddrake2/xorg",
+                 "etc/security/msec/perms.conf", "etc/security/msec/security.conf"]
 MAGEIA_EXPECTED = ["etc/sysconfig/harddrake2/previous_hw"]
 
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with

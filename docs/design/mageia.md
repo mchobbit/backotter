@@ -607,6 +607,11 @@ What the rehearsals settled and fixed:
   (`MAGEIA_REMADE`); `harddrake2/previous_hw` has other bytes at each boot
   (`MAGEIA_EXPECTED`). Only on a baseline with `etc/mageia-release`. No
   msec file, no sshd_config append, no resolv.conf.
+- **msec on the A100 (M9, `mageia-10-20261201-102000`):** verify failed
+  only on `etc/security/msec/perms.conf` and `security.conf`, same bytes
+  with new mtimes: msec.service (`msec -q`, `msecperms -q`) rewrites both
+  at every boot. The QEMU rehearsal didn't see it; the A100, hand-installed
+  from the Live ISO by the user via draklive-install, did. Both are in `MAGEIA_REMADE` now.
 - **The M8 risks:** `urpmi --urpmi-root` in the live chroot imported
   mageia-repos-keys and chose defaults without asking; `shorewall check`
   in the chroot passed; initscripts' `network` with dhcpcd brought the NIC

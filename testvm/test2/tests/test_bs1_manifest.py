@@ -241,9 +241,12 @@ class MageiaChurn(unittest.TestCase):
     """Mageia's boot (the restored mageia10 guest and a plain reboot of it,
     2026-12-01): mandriva-everytime's etc/issue and issue.net and harddrake's
     stamps written again with the same bytes, its previous_hw with other
-    bytes; only on a Mageia baseline (etc/mageia-release)."""
+    bytes; msec.service's perms.conf and security.conf too (the A100,
+    mageia-10-20261201-102000); only on a Mageia baseline
+    (etc/mageia-release)."""
 
-    REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel", "etc/sysconfig/harddrake2/xorg"]
+    REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel", "etc/sysconfig/harddrake2/xorg",
+              "etc/security/msec/perms.conf", "etc/security/msec/security.conf"]
     HW = "etc/sysconfig/harddrake2/previous_hw"
 
     def setUp(self):
@@ -271,6 +274,17 @@ class MageiaChurn(unittest.TestCase):
         rc, out = self.compare(lambda: self.touch("etc/issue", "other\n"))
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/issue", out)
+
+    def test_msec_same_bytes(self):
+        rc, out = self.compare(lambda: [self.touch("etc/security/msec/perms.conf"),
+                                        self.touch("etc/security/msec/security.conf")])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Mageia: written again at every boot", out)
+
+    def test_msec_security_conf_must_keep_its_bytes(self):
+        rc, out = self.compare(lambda: self.touch("etc/security/msec/security.conf", "BASE_LEVEL=secure\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/security/msec/security.conf", out)
 
     def test_the_rest_is_held(self):
         rc, out = self.compare(lambda: self.touch("etc/sysconfig/harddrake2/service.conf", "AUTORECONFIGURE_RIGHT_XORG_DRIVER=no\n"))

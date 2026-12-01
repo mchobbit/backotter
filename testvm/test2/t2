@@ -144,13 +144,9 @@ def harness_stop_opt(opts):
 
 
 def mirror_hosts():
-    """The hosts with a mirror in MAC_ROOT/ledger (HOST.jsonl), for pulls."""
-    try:
-        names = os.listdir(ledger.ledger_dir())
-    except OSError:
-        return []
-    return sorted(n[:-len(".jsonl")] for n in names
-                  if n.endswith(".jsonl") and not n.endswith(".lost.jsonl") and n != "mac.jsonl")
+    """The hosts with a mirror in MAC_ROOT/ledger (HOST.jsonl), for pulls (ledger.mirror_hosts:
+    not a host out of the farm)."""
+    return ledger.mirror_hosts()
 
 
 # --- facts and the ledger ----------------------------------------------------------------------

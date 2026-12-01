@@ -2095,7 +2095,7 @@ def fetch_object(store: Store, name: str, srcs: list[Source]) -> None:
             got.unlink()
             continue
         if rec is not None:
-            install_record(store, rec)         # before the bytes it vouches for are visible
+            install_record(store, dict(rec, adopted="fetched", adopted_on=here()))   # before the bytes it vouches for are visible
         os.chmod(got, 0o444 if name.endswith(".qcow2") else 0o400)
         os.rename(got, store.obj(name))
         fsync_dir(store.objects)
@@ -2847,7 +2847,7 @@ def make_record(name: str, form: Path, src_size: int, lay: dict) -> dict:
             "size": os.path.getsize(form), "from_size": src_size, "virtual_size": lay["size"],
             "snapshots": [s["name"] for s in lay["snapshots"]],
             "proof": "qemu-img compare, qemu-img check, snapshot L1 = active L1",
-            "made": utc_now(), "host": os.uname().nodename.split(".")[0], "qemu_img": qemu_img_version()}
+            "made": utc_now(), "host": here(), "qemu_img": qemu_img_version()}
 
 
 _QEMU_IMG_VERSION: list[str] = []
@@ -2864,29 +2864,68 @@ def qemu_img_version() -> str | None:
     return _QEMU_IMG_VERSION[0] or None
 
 
-def relive(store: Store, name: str, sha: str) -> int:
-    """Each live dir's synthesized image-state that names NAME: the sha256 of its bytes now
-    (vm-update --ship and t2 compare that with the disk).  Returns how many were rewritten."""
-    n = 0
+def here() -> str:
+    """This host's short name (a form record's "host", "encoded_on", "adopted_on")."""
+    return os.uname().nodename.split(".")[0]
+
+
+def live_leaves(store: Store, name: str) -> list[tuple[Path, list[str]]]:
+    """Each live dir (live/G/VID/G) whose version has a disk of NAME, with those disks' names."""
+    out = []
     for gd in sorted(store.live.iterdir()) if store.live.is_dir() else []:
         for vd in sorted(gd.iterdir()):
             if vd.name.startswith(".") or not VID_RE.fullmatch(vd.name):
                 continue
             got = store.manifest(gd.name, vd.name)
             disks = [d["name"] for d in (got[0]["disks"] if got else []) if d.get("chain") and d["chain"][-1] == name]
-            p = vd / gd.name / "image-state"
-            if not disks or not p.is_file():
-                continue
-            try:
-                st = json.loads(p.read_text())
-            except ValueError:
-                continue
-            if all(st.get("sha256", {}).get(d) == sha for d in disks):
-                continue
+            if disks and (vd / gd.name).is_dir():
+                out.append((vd / gd.name, disks))
+    return out
+
+
+def relive(store: Store, name: str, sha: str) -> int:
+    """Each live dir's synthesized image-state that names NAME: the sha256 of its bytes now
+    (vm-update --ship and t2 compare that with the disk), and its image-stat.json (t2's
+    backfill, through a cache's vms/G link) their new stat, as reencode_vms does for vms/G
+    on Chopin: else t2 notes "disk differs from its merge record".  Returns how many
+    image-states were rewritten."""
+    n = 0
+    for leaf, disks in live_leaves(store, name):
+        p = leaf / "image-state"
+        if not p.is_file():
+            continue
+        try:
+            st = json.loads(p.read_text())
+        except ValueError:
+            continue
+        if not isinstance(st, dict):
+            continue
+        if not all((st.get("sha256") or {}).get(d) == sha for d in disks):
             st.setdefault("sha256", {}).update({d: sha for d in disks})
             write_atomic(p, json.dumps(st, indent=1) + "\n", stat.S_IMODE(os.stat(p).st_mode))
             n += 1
+        write_stat(leaf, st, disks)
     return n
+
+
+def guest_busy(stack: contextlib.ExitStack, cfg: Config, guests: list[tuple[str, Path]]) -> list[str]:
+    """What keeps GUESTS' folders ((guest, folder) pairs) from being changed, the way
+    reencode_vms has it on Chopin: the fleet lock and each folder's .vm-update.lock are
+    taken (LOCK_NB, held by STACK until it closes; Busy when one is held), then an
+    unfinished update's files and what runs_on finds.  [] when nothing does."""
+    fleet = cfg.vms / FLEET_LOCK
+    if fleet.exists():
+        stack.enter_context(flocked(fleet, block=False, busy="the fleet lock is held"))
+    for g, gdir in guests:
+        if (gdir / ".vm-update.lock").exists():   # made by vm-update, never here
+            stack.enter_context(flocked(gdir / ".vm-update.lock", block=False, busy=f"{g}'s .vm-update.lock is held"))
+    why = []
+    for g, gdir in guests:
+        why += [f"{g}: {n}" for n in sorted(p.name for p in gdir.iterdir() if p.name == ".vm-update.pending"
+                                            or fnmatch.fnmatch(p.name, ".vm-update.*.qcow2")
+                                            or fnmatch.fnmatch(p.name, "*.merging*"))]
+        why += runs_on(g, gdir)
+    return why
 
 
 def source_form(srcs: list[Source], name: str) -> tuple[tuple[dict, Source] | None, str]:
@@ -2970,10 +3009,24 @@ def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
     need = res["before"] + FORM_CHECK_MARGIN
     if store.free() < need:
         return done("no-room", f"{gib(store.free())} free; its encoding may take {gib(need)}")
+    # On a cache its live dirs are its guests' vms/G (links into them): vm-update --ship
+    # works on them, its overlay over this object, and checks the base's sha256 with
+    # image-state.  So the locks and checks reencode_vms takes on Chopin, held to the end.
+    guard = contextlib.ExitStack()
+    if store.role == "cache":
+        try:
+            why = guest_busy(guard, cfg, [(leaf.name, leaf) for leaf, _ in live_leaves(store, name)])
+        except Busy as e:
+            guard.close()
+            return done("busy", str(e))
+        if why:
+            guard.close()
+            return done("busy", ", ".join(why))
     if ctx["dry"]:
+        guard.close()
         return done("would-compress")
     t = time.monotonic()
-    with store.lock():
+    with guard, store.lock():
         before, size = stat_key(p), os.path.getsize(p)
         tmp = store.incoming / f"form.{sha_of(name)[:16]}.{os.getpid()}"
         try:
@@ -2986,9 +3039,10 @@ def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
                 tmp.unlink()
                 tmp = fetch_form(store, name, *src_rec)
                 form_prove(p, tmp, snap)
-                rec = dict(src_rec[0], adopted="fetched")
+                rec = dict(src_rec[0], adopted="fetched", adopted_on=here())
             elif src_rec is not None:
-                rec = dict(src_rec[0], adopted="encoded here")
+                # the mirror's record (its "host" made the form), and this host's encoding of it
+                rec = dict(src_rec[0], adopted="encoded here", adopted_on=here(), encoded_on=here())
             os.chmod(tmp, 0o444)
             fsync_file(tmp)
             if stat_key(p) != before or qemu_holds(p):
@@ -3022,9 +3076,13 @@ def write_stat(gdir: Path, state: dict, names: list[str]) -> None:
     if not isinstance(doc, dict) or doc.get("generation") != state.get("generation") \
             or not isinstance(doc.get("disks"), dict):
         return
+    new = {}
     for n in names:
-        st = os.stat(gdir / n)
-        doc["disks"][n] = {"inode": st.st_ino, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+        st = os.stat(gdir / n)                 # through a cache's link: its object's, as t2 and vm-update stat it
+        new[n] = {"inode": st.st_ino, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    if all(doc["disks"].get(n) == v for n, v in new.items()):
+        return
+    doc["disks"].update(new)
     write_atomic(p, json.dumps(doc, indent=1, sort_keys=True) + "\n", stat.S_IMODE(os.stat(p).st_mode))
 
 
@@ -3065,22 +3123,16 @@ def reencode_vms(cfg: Config, store: Store, guest: str, dry: bool, allow_statele
     if any(len(d["chain"]) != 1 for d in m["disks"]):
         return done("differs", "a chain (M2)")
     want = {d["name"]: d["chain"][0] for d in m["disks"]}
-    fleet = cfg.vms / FLEET_LOCK
     with contextlib.ExitStack() as stack:
         try:
-            if fleet.exists():
-                stack.enter_context(flocked(fleet, block=False, busy="the fleet lock is held"))
-            if (gdir / ".vm-update.lock").exists():
-                stack.enter_context(flocked(gdir / ".vm-update.lock", block=False, busy="its .vm-update.lock is held"))
+            busy = guest_busy(stack, cfg, [(guest, gdir)])
         except Busy as e:
             return done("busy", str(e))
         state = read_state(gdir)               # again, under the locks
-        odd = [p.name for p in gdir.iterdir() if p.name == ".vm-update.pending"
-               or fnmatch.fnmatch(p.name, ".vm-update.*.qcow2") or fnmatch.fnmatch(p.name, "*.merging*")]
         disks = [n for n, _ in guest_disks(gdir)]
-        held = [n for n in disks if qemu_holds(gdir / n)] + runs_on(guest, gdir)
-        if odd or held:
-            return done("busy", ", ".join(sorted(odd) + held))
+        held = [n for n in disks if qemu_holds(gdir / n)]
+        if busy or held:
+            return done("busy", ", ".join(busy + held))
         if sorted(disks) != sorted(want):
             return done("differs", f"disks {sorted(disks)}, {res['vid']} has {sorted(want)}")
         stat_rec = {}

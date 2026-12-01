@@ -3644,7 +3644,9 @@ class TestForms(StoreTest):
         leaf = Path(out.strip())
         co = self.cache / "objects" / o.name
         self.assertEqual(sha(co), rec["sha256"])
-        self.assertEqual(json.loads((self.cache / "forms" / f"{o.name}.json").read_text())["sha256"], rec["sha256"])
+        crec = json.loads((self.cache / "forms" / f"{o.name}.json").read_text())
+        self.assertEqual((crec["sha256"], crec["host"]), (rec["sha256"], rec["host"]))
+        self.assertEqual((crec["adopted"], crec["adopted_on"]), ("fetched", vs.here()))
         self.assertEqual(json.loads((leaf / "image-state").read_text())["sha256"]["fc.qcow2"], rec["sha256"])
         self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
         # bytes the record doesn't vouch for are refused
@@ -3703,7 +3705,75 @@ class TestForms(StoreTest):
         self.assertEqual(rc, 0, err)
         self.assertIn("taking the mirror's", err)
         self.assertEqual(sha(self.cache / "objects" / o2.name), sha(o2))
+        rec2 = json.loads((self.cache / "forms" / f"{o2.name}.json").read_text())
+        self.assertEqual((rec2["adopted"], rec2["adopted_on"]), ("fetched", vs.here()))
+        self.assertNotIn("encoded_on", rec2)
         self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+
+    def test_cache_compress_follows_stat_and_waits_for_updates(self):
+        # Cage, 2026-12-01: a cache's compress rewrote each live dir's image-state but not
+        # its image-stat.json (t2's backfill, through vms/G's link), so t2 noted "disk differs
+        # from its merge record: debian13, freebsd15, ubuntu24"; and it looked only at QEMU's
+        # locks, not at the fleet lock, the guest's .vm-update.lock or an unfinished update
+        self.published("cs")
+        self.init_cache()
+        rc, out, err = self.run_vs("ensure", "cs", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        leaf = Path(out.strip())
+        self.stat_record(leaf, "cs.qcow2")                         # t2's backfill: the object's stat
+        gen = json.loads((leaf / "image-state").read_text())["generation"]
+        self.assertEqual(self.run_vs("compress", "cs")[0], 0, self.last_err)
+        o = self.obj_of(self.mirror, "cs")
+        co = self.cache / "objects" / o.name
+        raw = sha(co)
+
+        def left(why):
+            self.assertEqual(sha(co), raw)
+            self.assertFalse((self.cache / "forms" / f"{o.name}.json").exists())
+            self.assertIn(why, out)
+        lock = leaf / ".vm-update.lock"
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            for dry in ((), ("--dry-run",)):
+                rc, out, err = self.run_vs("compress", "cs", *dry, root=self.cache)
+                self.assertEqual(rc, 3, err)
+                left(" busy ")
+                left("cs's .vm-update.lock is held")
+        with open(self.vms / ".vm-update.fleet.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)                           # a round's job
+            rc, out, err = self.run_vs("compress", "cs", root=self.cache)
+        self.assertEqual(rc, 3, err)
+        left("the fleet lock is held")
+        for odd in (".vm-update.pending", ".vm-update.cs.qcow2", "cs.qcow2.merging"):
+            (leaf / odd).write_text("")
+            rc, out, err = self.run_vs("compress", "cs", root=self.cache)
+            (leaf / odd).unlink()
+            self.assertEqual(rc, 3, err)
+            left(f"cs: {odd}")
+        # free: compressed, the locks taken and let go; image-state and image-stat.json follow
+        rc, out, err = self.run_vs("compress", "cs", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" compressed ", out)
+        rec = json.loads((self.cache / "forms" / f"{o.name}.json").read_text())
+        mrec = json.loads((self.mirror / "forms" / f"{o.name}.json").read_text())
+        self.assertEqual(sha(co), rec["sha256"])
+        self.assertEqual((rec["sha256"], rec["size"]), (mrec["sha256"], mrec["size"]))
+        # the mirror's record, its maker kept, and this host's encoding
+        self.assertEqual((rec["host"], rec["adopted"], rec["adopted_on"], rec["encoded_on"]),
+                         (mrec["host"], "encoded here", vs.here(), vs.here()))
+        state = json.loads((leaf / "image-state").read_text())
+        self.assertEqual((state["generation"], state["sha256"]["cs.qcow2"]), (gen, rec["sha256"]))
+        st = os.stat(leaf / "cs.qcow2")
+        self.assertEqual(json.loads((leaf / "image-stat.json").read_text()),
+                         {"generation": gen, "disks": {"cs.qcow2": {"inode": st.st_ino, "mtime_ns": st.st_mtime_ns,
+                                                                    "size": st.st_size}}})
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)          # let go
+        self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+        # an image-stat.json of another generation is no merge record of these bytes: left
+        (leaf / "image-stat.json").write_text(json.dumps({"generation": "0" * 64, "disks": {}}))
+        vs.relive(vs.Store(self.cache, vs.Config()), o.name, rec["sha256"])
+        self.assertEqual(json.loads((leaf / "image-stat.json").read_text())["disks"], {})
 
     def test_publish_stores_forms_and_vms_follows(self):
         g = self.guest("np")

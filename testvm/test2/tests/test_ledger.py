@@ -334,6 +334,24 @@ class Files(unittest.TestCase):
 class Merge(unittest.TestCase):
     """U1.3, pull and the wear fill."""
 
+    def test_mirror_hosts_skip_hosts_out_of_the_farm(self):
+        # copland, enabled false from 2026-11-29, kept its mirror: t2 tried to pull it on
+        # every plan ("Could not resolve hostname copland.local")
+        root = tmpdir("mirrors")
+        os.makedirs(os.path.join(root, "ledger"))
+        for n in ("chopin.jsonl", "copland.jsonl", "cage.jsonl", "cage.lost.jsonl", "mac.jsonl", "elsewhere.jsonl"):
+            open(os.path.join(root, "ledger", n), "w").close()
+        table = {"hosts": [{"name": "chopin", "enabled": True}, {"name": "cage", "enabled": True},
+                           {"name": "copland", "enabled": False}]}
+        self.assertEqual(ledger.mirror_hosts(root, table=table), ["cage", "chopin", "elsewhere"])
+        table["hosts"][2]["enabled"] = True
+        self.assertEqual(ledger.mirror_hosts(root, table=table), ["cage", "chopin", "copland", "elsewhere"])
+        self.assertEqual(ledger.mirror_hosts(os.path.join(root, "none"), table=table), [])
+        # and the real table: copland is out of the farm while its row says so
+        from t2lib import hosts as hosts_table
+        out = {r["name"] for r in hosts_table.rows(all_=True) if not r["enabled"]}
+        self.assertEqual(set(ledger.mirror_hosts(root)) & out, set())
+
     def test_merge_dedupe(self):
         a = [ledger.complete(run_row(i, t=f"2026-11-08T0{i}:00:00Z"), host="chopin") for i in (3, 1)]
         b = [a[0], ledger.complete(run_row(2, t="2026-11-08T02:00:00Z"), host="cinqcent")]

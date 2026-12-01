@@ -238,12 +238,7 @@ class Env:
     # pull and facts (t2's full_ctx, for every family at once)
     def mirror_hosts(self):
         from . import ledger
-        try:
-            names = os.listdir(ledger.ledger_dir())
-        except OSError:
-            return []
-        return sorted(n[:-len(".jsonl")] for n in names
-                      if n.endswith(".jsonl") and not n.endswith(".lost.jsonl") and n != "mac.jsonl")
+        return ledger.mirror_hosts()
 
     def pull_rows(self, do_pull=True, log=None):
         """(rows, pulled): every host with a mirror pulled (a stale one would hide its FAILs)."""

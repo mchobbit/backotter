@@ -604,6 +604,25 @@ def ledger_dir(root=None):
     return os.path.join(root or mac_root(), "ledger")
 
 
+def mirror_hosts(root=None, table=None):
+    """The hosts with a mirror in ROOT/ledger (HOST.jsonl), for pulls: but a host whose row
+    in testvm/hosts.json is enabled false (out of the farm, e.g. copland from 2026-11-29),
+    which no script treats as a host.  Its mirror stays as last pulled, and the view still
+    merges it.  A name with no row at all is kept (as before)."""
+    from . import hosts as hosts_table
+    try:
+        names = os.listdir(ledger_dir(root))
+    except OSError:
+        return []
+    try:
+        out_of_farm = {r["name"] for r in hosts_table.rows(all_=True, table=table) if not r["enabled"]}
+    except Exception:   # noqa: BLE001 - no table: every mirror, as before
+        out_of_farm = set()
+    return sorted(h for h in (n[:-len(".jsonl")] for n in names
+                              if n.endswith(".jsonl") and not n.endswith(".lost.jsonl") and n != "mac.jsonl")
+                  if h not in out_of_farm)
+
+
 def _read_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:

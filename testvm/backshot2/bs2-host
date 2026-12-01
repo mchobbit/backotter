@@ -100,6 +100,31 @@ def die(msg, code=2):
     sys.exit(code)
 
 
+def ram_dir():
+    """RAM, there and the invoking user's (m's).  bs2-host works in it as m (tier 0, the
+    leftovers set, caps) and as root under sudo (tier 1, whose ht1.sh's mkdir -p of HT_WORK
+    would make it root's, and the preparation).  After a reboot empties the RAM disk,
+    whichever comes first makes it: as root, SUDO_UID's (a root-owned one too); as m, a
+    root-owned one is repaired (sudo -n chown).  bs2all-20261128-101037-lo died so: a corpus
+    case's tier 1 made it root:root 755 after cinqcent's reboot, and the set's tier 0, as m,
+    couldn't make its work directory (PermissionError)."""
+    if os.geteuid() == 0:
+        os.makedirs(RAM, mode=0o755, exist_ok=True)
+        su, sg = os.environ.get("SUDO_UID") or "", os.environ.get("SUDO_GID") or ""
+        if su.isdigit() and int(su) != 0 and os.stat(RAM).st_uid == 0:
+            os.chown(RAM, int(su), int(sg) if sg.isdigit() else -1)
+        return RAM
+    if not os.path.isdir(RAM):
+        os.makedirs(RAM, mode=0o755, exist_ok=True)
+    elif not os.access(RAM, os.W_OK | os.X_OK):
+        me = f"{os.geteuid()}:{os.getegid()}"
+        r = subprocess.run(["sudo", "-n", "chown", me, RAM], capture_output=True, text=True)
+        if r.returncode or not os.access(RAM, os.W_OK | os.X_OK):
+            die(f"{RAM} isn't writable by {me} (made by root after a reboot?) and sudo -n chown {me} failed: "
+                f"{(r.stderr or r.stdout).strip()[-200:]}")
+    return RAM
+
+
 def sh(cmd, **kw):
     return subprocess.run(cmd, check=True, **kw)
 
@@ -220,7 +245,7 @@ def prepare_with_ht1(src, port, d, gen):
     k = f"{d}/preps/{name}"
     os.makedirs(f"{d}/preps", mode=0o755, exist_ok=True)
     env = dict(os.environ, HT_VARIANT="bs2", BS2_PREPARE="1", BS2_NAME=name, BS2_TIER="1", BS2_HOST=os.path.join(HERE, "bs2-host"),
-               HT_RAM="0", HT_CLEAN="0", HT_RECORDS=d, HT_WORK=f"{RAM}/prep", HT_HOLT=holt_bin(), HT_PORT=str(port))
+               HT_RAM="0", HT_CLEAN="0", HT_RECORDS=d, HT_WORK=f"{ram_dir()}/prep", HT_HOLT=holt_bin(), HT_PORT=str(port))
     for v in ("BS2_CASE", "BS2_CHAIN_IN", "BS2_CHAIN_OUT", "HT_KEEP", "HT_QUICK", "HT_THROUGH", "HT_FAIL_AT", "HT_SOURCE_PREP",
               "HT_RESCUER", "HT_RESCUER_IMG", "HT_RESERVE_PID", "HT_HOLT_BIN"):
         env.pop(v, None)
@@ -475,7 +500,7 @@ def copy_tools(src, k, d, gen, dest=None):
     """The tools: the guest's root (an ostree source's default deployment: vm-mount says
     which), copied out of a read-only mount of the preparation K's overlay, to DEST
     (default D/tools, its record D/tools.json).  Returns their bytes."""
-    w = f"{RAM}/source-{src}"
+    w = f"{ram_dir()}/source-{src}"
     shutil.rmtree(w, ignore_errors=True)
     os.makedirs(w)
     env = dict(os.environ, TMPDIR=w)
@@ -836,7 +861,7 @@ def run_dir(run):
 def tier0_cases(source, gen, dump, cases, run, keep_passes=0):
     """CASES: [(name, case)].  Runs them, writes the run's rows and the cases that didn't pass."""
     rd = run_dir(run)
-    w = f"{RAM}/t0-{run}-{source}-{os.getpid()}"
+    w = f"{ram_dir()}/t0-{run}-{source}-{os.getpid()}"
     os.makedirs(w, exist_ok=True)
     d = source_dir(source)
     tools, lk = None, None
@@ -938,7 +963,7 @@ def cmd_gen(a):
 def cmd_caps(a):
     """Whether the bko-holt under test plans --new-uuids (it refused, "isn't built yet", until it does)."""
     gen, dump = load_source(a.source)
-    w = f"{RAM}/caps-{os.getpid()}"
+    w = f"{ram_dir()}/caps-{os.getpid()}"
     os.makedirs(w, exist_ok=True)
     c = {"source": a.source, "edits": [], "load_options": ["--new-uuids"]}
     res, plans = T0.run(dump, [("caps", c)], w, planner(), None, {})
@@ -1092,6 +1117,8 @@ def cmd_tier1(a):
     src = C.source_name(c)
     gen, dump = load_source(src)
     scratch = case_scratch(a.case) if a.scratch == "auto" else a.scratch
+    if scratch != "ssd":
+        ram_dir()   # (SUDO_UID's, before ht1.sh's mkdir -p under it would make it root's)
     # (The SSD lane is taken outside cmp-run.sh, before its reservation: by the queue's worker, shrink, or
     # bs2-host lane for a tier1 by hand, each saying so with BS2_SSD_HELD.  A tier1 without it tries the lane
     # once, never waiting under a reservation, held until it exits.)
@@ -1449,7 +1476,7 @@ def cmd_leftovers(a):
     if a.plan:
         print(f"{len(cases)} steps, ~{len(cases) * 3} min at tier 1, one after another")
         return
-    chain = f"{RAM}/leftovers-{a.run}"
+    chain = f"{ram_dir()}/leftovers-{a.run}"
     os.makedirs(chain, exist_ok=True)
     prev = f"{chain}/{cases[a.start - 2]['chain']['id']}.qcow2" if a.start > 1 else ""
     if prev and not os.path.exists(prev):

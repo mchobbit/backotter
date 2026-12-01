@@ -517,7 +517,11 @@ partition's.
 the dump LAYOUT sparse (4 KiB zero blocks become holes) from
 `/dev/disk/by-partuuid/<partuuid>` (or `--dev-dir`) to
 `DIR/<partuuid>.img`. Each image is checked against the dump's size and
-SHA-256; a partition that changed since the dump fails with exit 1. It
+SHA-256; a partition that changed since the dump fails with exit 1, and
+its image is removed. A PARTUUID that isn't one file-name word (ASCII
+letters, digits and `-`), or a partition with no SHA-256 in the dump,
+fails before anything is copied. DIR is made 0700 (a symbolic link is
+refused) and each image 0600, made anew (ext-audit 002, 009). It
 removes DIR's other `.img` files and prints "PARTUUID BYTES SHA256" for
 each image. The caller does the rest:
 

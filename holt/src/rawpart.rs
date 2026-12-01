@@ -359,12 +359,25 @@ pub struct Staged {
 }
 
 /// Copies DEV (SIZE bytes) to OUT, sparse: a 4 KiB block of zeros is a
-/// hole.  Returns its SHA-256.
+/// hole.  Whatever OUT was (a file, a symbolic link) is unlinked first and
+/// OUT is made anew, 0600, so nothing is written through a link.  Returns
+/// its SHA-256.
 fn copy_sparse(dev: &std::path::Path, out: &std::path::Path, size: u64) -> Result<String, String> {
     use std::io::Read;
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     let mut f = std::fs::File::open(dev).map_err(|e| format!("{}: {e}", dev.display()))?;
-    let o = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    match std::fs::remove_file(out) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {err}", out.display()));
+        }
+        _ => {}
+    }
+    let o = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     let mut h = crate::bytes::Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut at = 0u64;
@@ -407,12 +420,39 @@ fn copy_sparse(dev: &std::path::Path, out: &std::path::Path, size: u64) -> Resul
     Ok(h.hex())
 }
 
-/// Stages LAYOUT's raw partitions' images in DIR (made if it isn't there):
-/// each read from `DEV_DIR/<PARTUUID>` (`/dev/disk/by-partuuid` on a
-/// running system), copied sparse to `DIR/<PARTUUID>.img`, its size the
-/// dump's and its SHA-256 the dump's, else an error (the partition
-/// changed since the dump: dump again).  Other `*.img` files in DIR are
-/// removed, so a reused DIR holds this layout's images only.
+/// DIR made if it isn't there, and 0700: a directory, not a symbolic link
+/// to one, chmodded through the directory it checked (its device and inode
+/// the same as the lstat's).
+fn private_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let l = std::fs::symlink_metadata(dir).map_err(err)?;
+    if !l.is_dir() {
+        return Err(format!(
+            "{}: not a directory (a symbolic link is refused)",
+            dir.display()
+        ));
+    }
+    let d = std::fs::File::open(dir).map_err(err)?;
+    let m = d.metadata().map_err(err)?;
+    if (m.dev(), m.ino()) != (l.dev(), l.ino()) {
+        return Err(format!("{}: changed while it was checked", dir.display()));
+    }
+    d.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(err)
+}
+
+/// Stages LAYOUT's raw partitions' images in DIR (made if it isn't there,
+/// and 0700 either way; a symbolic link is refused): each read from
+/// `DEV_DIR/<PARTUUID>` (`/dev/disk/by-partuuid` on a running system),
+/// copied sparse to `DIR/<PARTUUID>.img` (0600), its size the dump's and
+/// its SHA-256 the dump's, else an error (the partition changed since the
+/// dump: dump again) and the image removed.  A PARTUUID that isn't one
+/// file-name word (ASCII letters, digits and `-`), or a partition without
+/// the dump's SHA-256, is refused before anything is written.  Other
+/// `*.img` files in DIR are removed, so a reused DIR holds this layout's
+/// images only.
 pub fn stage(
     layout: &Value,
     dir: &std::path::Path,
@@ -422,7 +462,26 @@ pub fn stage(
         .into_iter()
         .filter(|(_, _, r)| r.get("empty").and_then(Value::as_bool) != Some(true))
         .collect();
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, uuid, r) in &raws {
+        if uuid.is_empty() {
+            return Err(format!("{name}: a raw partition without a PARTUUID"));
+        }
+        // ext-audit 002: one word under DEV_DIR and DIR.
+        if !crate::sys::safe_name(uuid, b"-") {
+            return Err(format!(
+                "{name}: its PARTUUID {uuid:?} isn't one (ASCII letters, digits and -)"
+            ));
+        }
+        if r.get("sha256")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(format!(
+                "{name} ({uuid}): the dump has no SHA-256 for it (dump as root)"
+            ));
+        }
+    }
+    private_dir(dir)?;
     let want: Vec<String> = raws.iter().map(|(_, u, _)| format!("{u}.img")).collect();
     for e in std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -435,25 +494,20 @@ pub fn stage(
     }
     let mut out = Vec::new();
     for (name, uuid, r) in raws {
-        if uuid.is_empty() {
-            return Err(format!("{name}: a raw partition without a PARTUUID"));
-        }
+        let want_sha = r.get("sha256").and_then(Value::as_str).unwrap_or_default();
         let size = r.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
         let dev = dev_dir.join(&uuid);
         let file = dir.join(format!("{uuid}.img"));
-        let sha = copy_sparse(&dev, &file, size).map_err(|e| format!("{name}: {e}"))?;
-        match r.get("sha256").and_then(Value::as_str) {
-            Some(want) if want != sha => {
-                return Err(format!(
-                    "{name} ({uuid}): its SHA-256 is {sha} now, {want} in the dump: it changed since, so dump again"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "{name} ({uuid}): the dump has no SHA-256 for it (dump as root)"
-                ));
-            }
-            Some(_) => {}
+        // ext-audit 009: no image is left that isn't the dump's.
+        let sha = copy_sparse(&dev, &file, size).map_err(|e| {
+            let _ = std::fs::remove_file(&file);
+            format!("{name}: {e}")
+        })?;
+        if sha != want_sha {
+            let _ = std::fs::remove_file(&file);
+            return Err(format!(
+                "{name} ({uuid}): its SHA-256 is {sha} now, {want_sha} in the dump: it changed since, so dump again"
+            ));
         }
         out.push(Staged {
             partuuid: uuid,
@@ -501,16 +555,17 @@ pub fn main(args: &[String]) -> u8 {
         eprintln!("{usage}");
         return 2;
     };
-    let v = match std::fs::read_to_string(layout)
-        .map_err(|e| e.to_string())
-        .and_then(|t| crate::json::parse(&t).map_err(|e| e.to_string()))
-    {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("bko-holt rawpart-stage: {layout}: {e}");
-            return 1;
-        }
-    };
+    let v =
+        match crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
+            .map_err(|e| e.to_string())
+            .and_then(|t| crate::json::parse(&t).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("bko-holt rawpart-stage: {layout}: {e}");
+                return 1;
+            }
+        };
     match stage(&v, std::path::Path::new(dir), &dev_dir) {
         Ok(st) => {
             for s in &st {
@@ -661,10 +716,12 @@ mod tests {
         std::fs::write(dir.join("old.img"), b"x").unwrap();
         let st = stage(&layout, &dir, &devs).unwrap();
         assert_eq!(st.len(), 1);
-        assert_eq!(std::fs::read(dir.join(format!("{ua}.img"))).unwrap(), img);
+        let file = dir.join(format!("{ua}.img"));
+        assert_eq!(std::fs::read(&file).unwrap(), img);
         assert!(!dir.join("old.img").exists());
         assert_eq!(st[0].sha256, crate::bytes::sha256_hex(&img));
-        // Changed since the dump: refused.
+        // Changed since the dump: refused, and no image left (ext-audit
+        // 009).
         let mut changed = img.clone();
         changed[100] = 1;
         std::fs::write(devs.join(ua), &changed).unwrap();
@@ -673,13 +730,95 @@ mod tests {
                 .unwrap_err()
                 .contains("changed since")
         );
-        // Shorter than the dump's size: refused.
+        assert!(!file.exists());
+        // Shorter than the dump's size: refused, no image left.
         std::fs::write(devs.join(ua), &img[..1000]).unwrap();
         assert!(
             stage(&layout, &dir, &devs)
                 .unwrap_err()
                 .contains("ended after 1000")
         );
+        assert!(!file.exists());
+    }
+
+    /// Staging writes only its own files (ext-audit 002, 009): DIR 0700
+    /// and each image 0600, made anew in place of a symbolic link; a
+    /// symbolic link for DIR, a PARTUUID that isn't one file-name word, or
+    /// a partition without the dump's SHA-256 refused before anything is
+    /// made.
+    #[test]
+    fn stage_writes_only_its_own_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("rawpart-own");
+        let img: Vec<u8> = (0..9000u32).map(|i| (i % 7) as u8).collect();
+        t.file("/dev/vda3", &img);
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let ua = "11111111-2222-4333-8444-555555555555";
+        let mut disks = vec![
+            crate::json::parse(&format!(
+                r#"{{"name": "vda", "partition_table": {{"type": "gpt"}}, "partitions": [{}]}}"#,
+                part("vda3", USR, ua, "gnomeos_usr_51", 9000, Some("erofs")).compact(),
+            ))
+            .unwrap(),
+        ];
+        assert_eq!(mark(&sys, &mut disks, &[], &Rule::GENERIC).len(), 1);
+        let text = format!(r#"{{"storage": {{"disks": [{}]}}}}"#, disks[0].compact());
+        let layout = crate::json::parse(&text).unwrap();
+        let devs = t.p("/by-partuuid");
+        std::fs::create_dir_all(&devs).unwrap();
+        std::fs::write(devs.join(ua), &img).unwrap();
+        let mode = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+        };
+
+        // A DIR that is there is made 0700, its image 0600.
+        let dir = t.p("/stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stage(&layout, &dir, &devs).unwrap();
+        let file = dir.join(format!("{ua}.img"));
+        assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
+        // A symbolic link where the image goes is replaced, not written
+        // through.
+        let outside = t.p("/outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        stage(&layout, &dir, &devs).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+        assert_eq!(std::fs::read(&file).unwrap(), img);
+        assert_eq!(mode(&file), 0o600);
+
+        // No SHA-256 in the dump: refused before DIR is made.
+        let sha = format!("\"{}\"", crate::bytes::sha256_hex(&img));
+        assert!(text.contains(&sha));
+        let fresh = t.p("/fresh");
+        for no in ["null", "\"\""] {
+            let l = crate::json::parse(&text.replace(&sha, no)).unwrap();
+            let e = stage(&l, &fresh, &devs).unwrap_err();
+            assert!(e.contains("no SHA-256"), "{no}: {e}");
+            assert!(!fresh.exists(), "{no}");
+        }
+        // A PARTUUID that isn't one file-name word: refused, nothing made.
+        assert!(text.contains(ua));
+        for bad in ["../x", "a/b", "..", "a b"] {
+            let l = crate::json::parse(&text.replace(ua, bad)).unwrap();
+            let e = stage(&l, &fresh, &devs).unwrap_err();
+            assert!(e.contains("PARTUUID"), "{bad}: {e}");
+            assert!(!fresh.exists(), "{bad}");
+        }
+        // DIR a symbolic link to a directory: refused, nothing copied.
+        let real = t.p("/real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.p("/link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let e = stage(&layout, &link, &devs).unwrap_err();
+        assert!(e.contains("symbolic link"), "{e}");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        // A new DIR is made 0700.
+        stage(&layout, &fresh, &devs).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
     }
 
     /// Without root, dump can't read the device: no SHA-256, and a warning.

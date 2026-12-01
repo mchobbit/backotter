@@ -98,8 +98,22 @@ def row_of(t, name):
     return next(r for r in t["hosts"] if r["name"] == name)
 
 
+def bash_major(bash="bash"):
+    try:
+        out = subprocess.run([bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10).stdout
+        return int(out.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+# run-all.sh's binaries check (${t^^}) needs bash 4: under the Mac's /bin/bash 3.2 it ends
+# the loop unchecked, so a dry run there says nothing about the binaries (test_arm64_a6.py).
+BASH4 = bash_major() >= 4
+
+
 # --- run-all.sh SPLIT (P16) ----------------------------------------------------------------
 
+@unittest.skipUnless(BASH4, "run-all.sh needs bash 4 (run on a Linux host)")
 class RunAllSplit(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -109,6 +123,8 @@ class RunAllSplit(unittest.TestCase):
             for t in ("restic", "rustic"):
                 with open(os.path.join(self.d, "bin", o, f"{t}-bko"), "w") as f:
                     f.write("x\n")
+                with open(os.path.join(self.d, "bin", o, f"{t}-commit"), "w") as f:   # run-all.sh refuses without
+                    f.write("a" * 40 + "\n" + ("source digest x\n" if t == "restic" else "rustic_core " + "b" * 40 + "\n"))
 
     def tearDown(self):
         shutil.rmtree(self.d)

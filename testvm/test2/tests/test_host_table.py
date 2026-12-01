@@ -53,6 +53,46 @@ BEFORE_GATE_FALLBACK = (("holt", "fork:restic", "fork:rustic_core", "fork:rustic
                         + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in DEFAULTS) + ("selftest",))
 
 
+# The live table, whatever else set BKO_HOSTS_JSON: a one-process discover imports the modules
+# that point it at tests/farm/hosts.json (test_hosts.py, test_split_hosts.py) before these run.
+_live_env = mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _live_env.start()
+    os.environ.pop(H.ENV, None)
+
+
+def tearDownModule():
+    _live_env.stop()
+
+
+def fresh(expr):
+    """EXPR (JSON) in a fresh python that imports t2lib under the live table: t2lib's host
+    constants are set at its first import, which another test module may have made."""
+    e = dict(os.environ)
+    e.pop(H.ENV, None)
+    r = subprocess.run([sys.executable, "-I", "-B", "-c",
+                        "import json, sys; sys.path.insert(0, sys.argv[1]); import t2lib; from t2lib import plan; "
+                        f"print(json.dumps({expr}))", T2], capture_output=True, text=True, env=e, timeout=60)
+    if r.returncode:
+        raise AssertionError(r.stderr)
+    return json.loads(r.stdout)
+
+
+def bash_major(bash="bash"):
+    try:
+        out = subprocess.run([bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10).stdout
+        return int(out.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+# run-all.sh's binaries check (${t^^}) needs bash 4: under the Mac's /bin/bash 3.2 it ends
+# the loop unchecked, so a dry run there says nothing about the binaries (test_arm64_a6.py).
+BASH4 = bash_major() >= 4
+
+
 def load(name, path, env=None):
     with mock.patch.dict(os.environ, env or {}):
         loader = importlib.machinery.SourceFileLoader(name, path)
@@ -294,13 +334,12 @@ class DerivedEqualsBefore(unittest.TestCase):
     """What each consumer derives from the table is what it had as constants before."""
 
     def test_t2lib(self):
-        self.assertEqual(t2lib.KNOWN_HOSTS, KNOWN)
-        self.assertEqual(t2lib.DEFAULT_HOSTS, DEFAULTS)
-        self.assertEqual(t2lib.gate_hosts(), DEFAULTS)
+        self.assertEqual(fresh("[t2lib.KNOWN_HOSTS, t2lib.DEFAULT_HOSTS, t2lib.gate_hosts()]"),
+                         [list(KNOWN), list(DEFAULTS), list(DEFAULTS)])
         self.assertEqual(t2lib.host_class("cage"), "small")
 
     def test_plan_gate_fallback(self):
-        self.assertEqual(plan.GATE_FALLBACK, BEFORE_GATE_FALLBACK)
+        self.assertEqual(fresh("plan.GATE_FALLBACK"), list(BEFORE_GATE_FALLBACK))
 
     def test_drive(self):
         drive = load("ht_drive", os.path.join(TESTVM, "stictest1", "drive.py"), {H.ENV: TABLE})
@@ -370,6 +409,8 @@ class DerivedEqualsBefore(unittest.TestCase):
                 for t in ("restic", "rustic"):
                     with open(os.path.join(d, "bin", o, f"{t}-bko"), "w") as f:
                         f.write("x\n")
+                    with open(os.path.join(d, "bin", o, f"{t}-commit"), "w") as f:   # run-all.sh refuses without
+                        f.write("a" * 40 + "\n" + ("source digest x\n" if t == "restic" else "rustic_core " + "b" * 40 + "\n"))
             e = {k: v for k, v in os.environ.items()
                  if k not in ("LINUX_FS", "SPARSE_FS", "PORT_BASE", "MAX_GUESTS", "COUNT_OTHERS", "GUEST_PORTS",
                               "ANY_HOST", "STEP_TIMEOUT", "HOST_JOBS", "SPARSE_JOBS", "JOBS_CAP", H.ENV)}
@@ -380,6 +421,7 @@ class DerivedEqualsBefore(unittest.TestCase):
             head = [x for x in r.stdout.splitlines() if x.startswith(f"== {host.split('.')[0]}: ")]
             return r, head
 
+    @unittest.skipUnless(BASH4, "run-all.sh needs bash 4 (run on a Linux host)")
     def test_run_all_profiles(self):
         want = {
             "chopin": "ports 2700+, at most 6 guests (others counted: 0, 2700-2799), 4 host jobs, 2 sparse jobs; prefix "

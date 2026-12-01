@@ -51,6 +51,31 @@ def read(*parts):
         return f.read()
 
 
+def bash_major(bash="bash"):
+    try:
+        out = subprocess.run([bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10).stdout
+        return int(out.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+# run-all.sh's binaries check (${t^^}) needs bash 4: under the Mac's /bin/bash 3.2 it ends
+# the loop unchecked, so a dry run there says nothing about the binaries (test_arm64_a6.py).
+BASH4 = bash_major() >= 4
+
+
+def write_bins(d, oses=("linux",)):
+    """BIN for a run-all.sh dry run: each OS's restic-bko and rustic-bko, and the commit files
+    run-all.sh refuses to run without (restic's source digest, rustic's rustic_core line)."""
+    for o in oses:
+        os.makedirs(os.path.join(d, o), exist_ok=True)
+        for t in ("restic", "rustic"):
+            with open(os.path.join(d, o, f"{t}-bko"), "w") as f:
+                f.write("x\n")
+            with open(os.path.join(d, o, f"{t}-commit"), "w") as f:
+                f.write("a" * 40 + "\n" + ("source digest x\n" if t == "restic" else "rustic_core " + "b" * 40 + "\n"))
+
+
 class Hosts(unittest.TestCase):
     def test_known_and_default(self):
         self.assertEqual(t2lib.KNOWN_HOSTS,
@@ -129,11 +154,8 @@ class Hosts(unittest.TestCase):
 
     def run_all_dry(self, host, extra_env=None):
         with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, "bin", "linux"))
             os.makedirs(os.path.join(d, "work", "vms"))
-            for t in ("restic", "rustic"):
-                with open(os.path.join(d, "bin", "linux", f"{t}-bko"), "w") as f:
-                    f.write("x\n")
+            write_bins(os.path.join(d, "bin"))
             env = {k: v for k, v in os.environ.items()
                    if k not in ("LINUX_FS", "SPARSE_FS", "PORT_BASE", "MAX_GUESTS", "COUNT_OTHERS", "GUEST_PORTS",
                                 "ANY_HOST", "STEP_TIMEOUT", "HOST_JOBS", "SPARSE_JOBS", "JOBS_CAP")}
@@ -142,6 +164,7 @@ class Hosts(unittest.TestCase):
                                    os.path.join(d, "bin"), os.path.join(d, "log")],
                                   capture_output=True, text=True, env=env, timeout=120)
 
+    @unittest.skipUnless(BASH4, "run-all.sh needs bash 4 (run on a Linux host)")
     def test_run_all_small_profiles(self):
         for host, base, ports in (("copland", 2800, "2800-2899"), ("cage", 3000, "3000-3099"),
                                   ("czerny", 3100, "3100-3199"), ("choubox", 3300, "3300-3399")):
@@ -161,6 +184,8 @@ class Hosts(unittest.TestCase):
         r = self.run_all_dry("cinqcent")   # the big hosts: no cap
         self.assertIn("4 host jobs, 2 sparse jobs", r.stdout)
         self.assertNotIn("JOBS_CAP", r.stdout)
+
+    def test_run_all_refuses_an_unknown_host(self):   # before its binaries check: any bash
         r = subprocess.run(["bash", os.path.join(TESTVM, "compare", "run-all.sh"), "--host", "liszt", "--dry-run",
                             REPO, "x"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2)

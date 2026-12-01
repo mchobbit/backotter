@@ -84,9 +84,11 @@ fn vfat(src: &dyn ByteSource, b: &[u8]) -> Option<Content> {
     // The label people see is the root directory's volume-label entry; the
     // boot sector's copy is often stale.  FAT32's root directory is a
     // cluster chain: read only its first cluster, where mkfs.fat and fatlabel
-    // put the label.
+    // put the label.  `BPB_RootClus`'s top 4 bits are reserved, as in every
+    // FAT32 entry, and masked off as the kernel and fatfs.rs do.
+    let root_cluster = le32(b, 44) & 0x0fff_ffff;
     let root_dir_offset = if bits == 32 {
-        let root_cluster = u64::from(le32(b, 44));
+        let root_cluster = u64::from(root_cluster);
         (reserved + fats * fatsz + root_cluster.saturating_sub(2) * spc) * bps
     } else {
         (reserved + fats * fatsz) * bps
@@ -114,7 +116,7 @@ fn vfat(src: &dyn ByteSource, b: &[u8]) -> Option<Content> {
     if bits != 32 {
         d.put("root_entries", root_entries);
     } else {
-        d.put("root_cluster", le32(b, 44));
+        d.put("root_cluster", root_cluster);
         d.put("fsinfo_sector", le16(b, 48));
         d.put("backup_boot_sector", le16(b, 50));
     }
@@ -317,6 +319,27 @@ mod tests {
                 .get("boot_sector_label")
                 .and_then(Value::as_str),
             Some("OLD")
+        );
+    }
+
+    /// ext-audit 011: `BPB_RootClus`'s reserved top 4 bits set: the root
+    /// directory is still cluster 2's, its label read there, and the dump
+    /// says 2.
+    #[test]
+    fn root_cluster_reserved_bits_masked() {
+        let mut img = fat32(1_048_576, 1, "OLD");
+        let fatsz = 1_048_576 / 128 + 1;
+        let root = (32 + 2 * fatsz) * 512;
+        img[root..root + 11].copy_from_slice(b"NEWLABEL   ");
+        img[44..48].copy_from_slice(&0xf000_0002_u32.to_le_bytes());
+        let c = probe(&MemSource(img)).unwrap();
+        assert_eq!(c.label.as_deref(), Some("NEWLABEL"));
+        assert_eq!(
+            c.details
+                .build()
+                .get("root_cluster")
+                .and_then(Value::as_u64),
+            Some(2)
         );
     }
 

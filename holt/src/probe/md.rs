@@ -62,8 +62,9 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
             continue;
         }
         // A 1.x superblock records its own offset (in sectors); one found
-        // at the wrong place is a stale copy or another format's data.
-        if le32(&b, 4) != 1 || le64(&b, 144) * 512 != off {
+        // at the wrong place is a stale copy or another format's data (an
+        // offset past 2^64 bytes too: it can't wrap round to this one).
+        if le32(&b, 4) != 1 || le64(&b, 144).checked_mul(512) != Some(off) {
             continue;
         }
         return Some(v1(&b, version));
@@ -93,11 +94,14 @@ fn v1(b: &[u8], version: &str) -> Content {
         .set("level", level_name(level))
         .set("raid_disks", le32(b, 92))
         .set("layout", le32(b, 76))
-        .set("chunk_size", u64::from(le32(b, 88)) * 512)
-        .set("component_size_bytes", le64(b, 80) * 512)
-        .set("data_offset_bytes", le64(b, 128) * 512)
-        .set("data_size_bytes", le64(b, 136) * 512)
-        .set("super_offset_bytes", le64(b, 144) * 512)
+        // Sectors past 2^64 bytes (a crafted or damaged member's) are the
+        // most there is, not wrapped round: load's size checks then report
+        // the member, which stays in the dump.
+        .set("chunk_size", u64::from(le32(b, 88)).saturating_mul(512))
+        .set("component_size_bytes", le64(b, 80).saturating_mul(512))
+        .set("data_offset_bytes", le64(b, 128).saturating_mul(512))
+        .set("data_size_bytes", le64(b, 136).saturating_mul(512))
+        .set("super_offset_bytes", le64(b, 144).saturating_mul(512))
         .set("mdadm_uuid", mdadm_uuid(sub(b, 16, 16)))
         .set("device_uuid", uuid(sub(b, 168, 16)))
         .set("device_number", dev_number)
@@ -269,6 +273,32 @@ mod tests {
         assert!(probe(&MemSource(img)).is_none());
         assert!(probe(&MemSource(vec![0u8; 1 << 16])).is_none());
         assert!(probe(&MemSource(vec![0u8; 100])).is_none());
+    }
+
+    /// ext-audit 011: a 1.2 superblock whose own offset, times 512, wraps
+    /// round to 4096 (2^55 + 8 sectors) is no 1.2 one; sizes in sectors
+    /// past 2^64 bytes are the most there is, and the member stays.
+    #[test]
+    fn sector_counts_past_u64() {
+        let mut img = sample::v1(1 << 20, 4096, "x", 1, 0, 0);
+        img[4096 + 144..4096 + 152].copy_from_slice(&((1u64 << 55) + 8).to_le_bytes());
+        assert!(probe(&MemSource(img)).is_none());
+        let mut img = sample::v1(1 << 20, 4096, "x", 1, 0, 0);
+        for at in [80, 128, 136] {
+            img[4096 + at..4096 + at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+        let d = probe(&MemSource(img)).unwrap().details.build();
+        for k in [
+            "component_size_bytes",
+            "data_offset_bytes",
+            "data_size_bytes",
+        ] {
+            assert_eq!(d.get(k).and_then(Value::as_u64), Some(u64::MAX), "{k}");
+        }
+        assert_eq!(
+            d.get("super_offset_bytes").and_then(Value::as_u64),
+            Some(4096)
+        );
     }
 
     #[test]

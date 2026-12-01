@@ -4538,8 +4538,9 @@ def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], 
     keep_objs = {o for g in vers for v, m, _ in vers[g] if (g, v) in kept for o in manifest_objects(m)}
     gone = sorted({o for _, _, m, _ in cands for o in manifest_objects(m)} - keep_objs - set(why))
     gone = [o for o in gone if store.obj(o).is_file()]
+    lats = {(g, latest_vid(store, g)) for g in vers}
     for (g, v), w in sorted(kept.items()):
-        if w != "latest" and w != "not this run's guest":
+        if (g, v) not in lats and w != "not this run's guest":
             plan["kept"][f"{g}@{v}"] = w
     for g, v, m, _ in cands:
         mine = [o for o in manifest_objects(m) if o in gone]

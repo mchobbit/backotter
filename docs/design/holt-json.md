@@ -303,7 +303,8 @@ RUN_DIR.
    from the restored system (transactional, Ubuntu Core, ostree, KDE
    Linux, ABRoot, Guix): a name from the layout must never make a host
    path outside `RUN_DIR` or the target (an LVM name must be one LVM
-   makes; a file a step writes is absolute, without `..`, and regular),
+   makes; a btrfs UUID is one word under `RUN_DIR/btrfs`; a file a step
+   writes is absolute, without `..`, and regular),
    and a write from outside the chroot refuses a symbolic link at the file
    or its directory (a link higher up is followed).  That is the line the
    fixes for the external audit of 2026-12-01 hold to (ext-audit 001-003).

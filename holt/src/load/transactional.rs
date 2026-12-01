@@ -19,7 +19,7 @@
 //! `SELinux` label; and ends as every Linux boot stage does, the read-only
 //! flags last.
 
-use super::commands::{Builder, Cmd, atimes_cmd};
+use super::commands::{Builder, Cmd, atimes_cmd, btrfs_top};
 use super::layout::all_devices;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
@@ -778,7 +778,7 @@ impl Builder<'_> {
         let Some(dev) = self.btrfs_dev(&uuid, fs.as_ref()) else {
             return out;
         };
-        let top = format!("{RUN_DIR}/btrfs/{uuid}");
+        let top = btrfs_top(&uuid);
         out.push(Cmd::new(&["mkdir", "-p", &top]));
         out.push(
             Cmd::new(&[
@@ -1168,6 +1168,21 @@ mod tests {
     /// The image's protective MBR has a disk signature (KIWI's), which
     /// sfdisk leaves zero: written after it, as the source's.  A zero one
     /// (sfdisk's, parted's) writes nothing.
+    /// boot.transactional's filesystem is one word under `RUN_DIR/btrfs`:
+    /// a `..` in a layout's UUID can't mount the top level outside it
+    /// (ext-audit 002).
+    #[test]
+    fn microos_btrfs_top_stays_under_run_dir() {
+        let raw = include_str!("../../tests/fixtures/microos-fresh.json");
+        assert!(raw.contains(UUID));
+        let v = crate::json::parse(&raw.replace(UUID, "../../../etc")).unwrap();
+        let bt = text(plan(&v, &["--repo", "/srv/repo"]).stage(Stage::Boot));
+        let safe = format!("{RUN_DIR}/btrfs/.._.._.._etc");
+        assert!(bt.contains(&format!("mkdir -p {safe}\n")), "{bt}");
+        assert!(bt.contains(&format!(" {safe}\n")), "{bt}");
+        assert!(!bt.contains("/btrfs/../"), "{bt}");
+    }
+
     #[test]
     fn microos_pmbr_signature() {
         let p = text(plan(&microos(), &["--repo", "/srv/repo"]).stage(Stage::Partition));

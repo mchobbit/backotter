@@ -274,6 +274,19 @@ pub(crate) fn temp_key_name(open_as: &str) -> Option<String> {
     (!n.is_empty() && !matches!(n.as_str(), "." | "..") && !n.contains('\0')).then_some(n)
 }
 
+/// Where load mounts the top level (subvolid 5) of the btrfs UUID:
+/// `RUN_DIR/btrfs/UUID`, the UUID made one file-name word by
+/// `other::safe_run_token`.  A real fsid stays as it is; a layout's `/` or
+/// `..` can't take the mount out of `RUN_DIR/btrfs` (ext-audit 002).  Every
+/// stage's TOP comes from here, so the format, restore and boot stages
+/// agree on it.
+pub(crate) fn btrfs_top(uuid: &str) -> String {
+    format!(
+        "{RUN_DIR}/btrfs/{}",
+        crate::other::safe_run_token(uuid, "fs")
+    )
+}
+
 fn valid_env_key(k: &str) -> bool {
     let mut b = k.bytes();
     b.next()
@@ -4586,7 +4599,7 @@ impl Builder<'_> {
         if subs.is_empty() && !quota && default_id == 5 && !flag_only {
             return;
         }
-        let top = format!("{RUN_DIR}/btrfs/{uuid}");
+        let top = btrfs_top(uuid);
         out.push(Cmd::new(&["mkdir", "-p", &top]));
         out.push(
             Cmd::new(&["mount", "-t", "btrfs", "-o", "subvolid=5", dev, &top])
@@ -5989,7 +6002,7 @@ impl Builder<'_> {
             let Some(dev) = self.btrfs_dev(&uuid, Some(&fs)) else {
                 continue;
             };
-            let top = format!("{RUN_DIR}/btrfs/{uuid}");
+            let top = btrfs_top(&uuid);
             out.push(Cmd::new(&["mkdir", "-p", &top]));
             out.push(
                 Cmd::new(&[
@@ -7333,7 +7346,7 @@ impl Builder<'_> {
             let Some(dev) = self.btrfs_dev(&uuid, Some(&fs)) else {
                 continue;
             };
-            let top = format!("{RUN_DIR}/btrfs/{uuid}");
+            let top = btrfs_top(&uuid);
             // The format stage makes TOP only for a btrfs with subvolumes
             // (SteamOS's rootfs has none), and a fresh rescue boot before
             // --only boot has none of it.
@@ -11240,6 +11253,68 @@ mod tests {
         assert!(r.contains("latest:/mnt/src/.snapshots/2/snapshot "), "{r}");
         assert!(
             r.contains(&format!("--clone-from /mnt/src={RUN_DIR}/btrfs/")),
+            "{r}"
+        );
+    }
+
+    /// A layout's btrfs UUID is one word under `RUN_DIR/btrfs` in every
+    /// stage that mounts its top level: a `..` or `/` in it can't take the
+    /// mount out (ext-audit 002).  A real fsid stays as it is.
+    #[test]
+    fn btrfs_top_stays_under_run_dir() {
+        assert_eq!(
+            btrfs_top("b7b7b7b7-0000-4000-8000-000000000003"),
+            format!("{RUN_DIR}/btrfs/b7b7b7b7-0000-4000-8000-000000000003")
+        );
+        assert_eq!(
+            btrfs_top("B7B7B7B7-0000-4000-8000-000000000003"),
+            format!("{RUN_DIR}/btrfs/B7B7B7B7-0000-4000-8000-000000000003")
+        );
+        assert_eq!(btrfs_top("../../x"), format!("{RUN_DIR}/btrfs/.._.._x"));
+        assert_eq!(btrfs_top(".."), format!("{RUN_DIR}/btrfs/fs"));
+        assert_eq!(btrfs_top(""), format!("{RUN_DIR}/btrfs/fs"));
+        let bad = "../../../etc";
+        let safe = format!("{RUN_DIR}/btrfs/.._.._.._etc");
+        let outside = |t: &str| t.contains("/btrfs/../") || t.contains(" /etc\n");
+        // The format stage (its subvolumes) and the boot stage (the
+        // top level's read-only flag, also under --only boot).
+        let j = sample::bios_mbr()
+            .replace("b7b7b7b7-0000-4000-8000-000000000003", bad)
+            .replace(
+                r#""path": "<FS_TREE>/@rootfs", "readonly": false"#,
+                r#""path": "<FS_TREE>/@rootfs", "readonly": true"#,
+            )
+            .replace(
+                r#""default_subvolume": {"id": 5}"#,
+                r#""top_level": {"readonly": true}, "default_subvolume": {"id": 5}"#,
+            );
+        assert!(j.contains(r#""top_level": {"readonly": true}"#));
+        for extra in [&[][..], &["--only", "boot"][..]] {
+            let b = built_from(&j, extra);
+            let f = text(b.stage(Stage::Format));
+            assert!(
+                f.contains(&format!("mkdir -p {safe}\n")) && !outside(&f),
+                "{f}"
+            );
+            let bt = text(b.stage(Stage::Boot));
+            assert!(
+                bt.contains(&format!("btrfs property set -ts {safe} ro true")) && !outside(&bt),
+                "{bt}"
+            );
+        }
+        // The restore stage (shared snapshots).
+        let j = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/tumbleweed/src.json"
+        ))
+        .unwrap()
+        .replace("bc000000-0000-4000-8000-000000000004", bad);
+        let r = text(
+            built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"])
+                .stage(Stage::Restore),
+        );
+        assert!(
+            r.contains(&format!("--clone-from /mnt/src={safe}/")) && !outside(&r),
             "{r}"
         );
     }

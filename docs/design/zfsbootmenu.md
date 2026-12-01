@@ -167,7 +167,9 @@ gets a `fresh-install` snapshot.
     ZFS BE and its command line has no `root=`, or it is a byte copy of
     one (`holt/src/zfsbootmenu.rs`);
   - a new **`boot.zfsbootmenu`** object holding:
-    - each ZBM image's ESP path, size, SHA-256, version (from `.osrel`,
+    - each ZBM image's ESP path, size, SHA-256 (of the whole file, read
+      a MiB at a time; null when it can't be read, and load's note says
+      "not recorded"), version (from `.osrel`,
       so none for the release image: its SHA-256, kernel `6.12.63_1` and
       stub identify it) and embedded command line (read from the PE
       section in Rust, no `objcopy`);

@@ -137,7 +137,11 @@ impl Builder<'_> {
             let kernel = s(i, "kernel")
                 .map(|k| format!(", kernel {k}"))
                 .unwrap_or_default();
-            let sha = s(i, "sha256").unwrap_or_else(|| "not recorded".into());
+            // Null when the dump couldn't read it ("" from a dump before
+            // ext-audit 007).
+            let sha = s(i, "sha256")
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| "not recorded".into());
             self.notes.push(format!("ZFSBootMenu: its image {path} on the ESP at {esp} ({version}{kernel}, SHA-256 {sha}) comes back with the ESP; nothing is installed"));
         }
         // The refusals.
@@ -225,6 +229,42 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::key_file_check;
+
+    /// An image the dump couldn't hash (null, or "" from an older dump):
+    /// its note says the SHA-256 was not recorded (ext-audit 007).
+    #[test]
+    fn unhashed_image_sha256_not_recorded() {
+        use crate::load::layout::Layout;
+        use crate::load::target::Mapping;
+        let h = r#""sha256": "d4c2af93db661730e74d923c712a699c3d9f05681329c4db4d3ca2bfb6cdf84b""#;
+        let src = include_str!("../../tests/corpus/void-zbm/src.json");
+        assert_eq!(src.matches(h).count(), 2);
+        let src = src
+            .replacen(h, r#""sha256": null"#, 1)
+            .replacen(h, r#""sha256": """#, 1);
+        let l = Layout::from_json(crate::json::parse(&src).unwrap()).unwrap();
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()])
+        else {
+            unreachable!()
+        };
+        let b = crate::load::commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs: vec![("vda".into(), "sdq".into())],
+                ..Mapping::default()
+            },
+        );
+        let zbm: Vec<&String> = b
+            .notes
+            .iter()
+            .filter(|n| n.starts_with("ZFSBootMenu: its image "))
+            .collect();
+        assert_eq!(zbm.len(), 2, "{:?}", b.notes);
+        for n in zbm {
+            assert!(n.contains(", SHA-256 not recorded) comes back"), "{n}");
+        }
+    }
 
     /// The key file check run by sh on real files: the same key passes, and
     /// so does one '\n' more at the end of either file (what libzfs drops

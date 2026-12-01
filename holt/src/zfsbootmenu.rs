@@ -24,8 +24,9 @@
 //! - it is a byte copy (`esp_inventory`'s `same_as`) of one of the above.
 //!
 //! Its version is recorded only when its `.osrel` names `ZFSBootMenu`; the
-//! release image's identity is its SHA-256, with its kernel's version (the
-//! bzImage's own string) and stub beside it.
+//! release image's identity is its SHA-256 (the whole file streamed, null
+//! when it can't be read), with its kernel's version (the bzImage's own
+//! string) and stub beside it.
 //!
 //! The boot environments are `crate::zfs_be::list`'s, `ZFSBootMenu`'s rule;
 //! for each, the kernels and initramfs files in its own /boot, which
@@ -60,8 +61,13 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// The most sections a PE image may have: Windows' loader's limit, and
+/// all `pe_sections` reads (a real unified image has 6 to 15).
+const PE_MAX_SECTIONS: usize = 96;
+
 /// The section table of a PE image from its first bytes (`head`, which
-/// must reach the end of the table): None when it isn't one.
+/// must reach the end of the table): None when it isn't one, has more
+/// than `PE_MAX_SECTIONS` sections, or `head` stops short of its table.
 pub(crate) fn pe_sections(head: &[u8]) -> Option<Vec<Section>> {
     if head.get(0..2)? != b"MZ" {
         return None;
@@ -71,6 +77,9 @@ pub(crate) fn pe_sections(head: &[u8]) -> Option<Vec<Section>> {
         return None;
     }
     let n = le16(head, pe + 6)? as usize;
+    if n > PE_MAX_SECTIONS {
+        return None;
+    }
     let opt = le16(head, pe + 20)? as usize;
     let table = pe + 24 + opt;
     let mut out = Vec::with_capacity(n);
@@ -176,9 +185,10 @@ impl Pe {
         }
         // The section table can lie beyond the first 4 KiB.
         let hdr = read_at(&mut f, pe, 24)?;
-        let n = u64::from(le16(&hdr, 6)?);
+        // No more than `pe_sections` takes (which refuses a longer table).
+        let n = u64::from(le16(&hdr, 6)?).min(PE_MAX_SECTIONS as u64);
         let opt = u64::from(le16(&hdr, 20)?);
-        let end = pe + 24 + opt + 40 * n.min(96);
+        let end = pe + 24 + opt + 40 * n;
         if end > head.len() as u64 {
             head = read_at(&mut f, 0, end)?;
         }
@@ -261,7 +271,9 @@ pub(crate) struct Image {
     /// Its path on the ESP, as `esp_inventory` lists it (`EFI/ZBM/VMLINUZ.EFI`).
     pub path: String,
     pub size: u64,
-    pub sha256: String,
+    /// Read to its end, a MiB at a time (`bytes::sha256_file`): None when
+    /// it can't be read, which the dump records as null.
+    pub sha256: Option<String>,
     pub uki: Uki,
     pub why: String,
 }
@@ -273,7 +285,7 @@ impl Image {
             .set("esp_mount", self.esp_mount.as_str())
             .set("path", self.path.as_str())
             .set("size", self.size)
-            .set("sha256", self.sha256.as_str())
+            .set("sha256", self.sha256.clone())
             .set("version", self.uki.version())
             .set("osrel", self.uki.osrel_name())
             .set("kernel", self.uki.kernel.clone())
@@ -372,10 +384,9 @@ pub(crate) fn find_images(
         };
         found.sort_by_key(|(p, ..)| order(p));
         for (path, size, uki, why) in found {
-            let sha256 = sys
-                .read_bytes(&format!("{mnt}/{path}"))
-                .map(|b| crate::bytes::sha256_hex(&b))
-                .unwrap_or_default();
+            // Streamed, as sysupdate's: a 64 MiB release image isn't held
+            // whole (ext-audit 007).
+            let sha256 = crate::bytes::sha256_file(&sys.p(&format!("{mnt}/{path}"))).ok();
             out.push(Image {
                 esp_device: dev.clone(),
                 esp_mount: mnt.clone(),
@@ -609,6 +620,28 @@ mod tests {
     use super::*;
     use crate::testutil::Tree;
 
+    /// More sections than `PE_MAX_SECTIONS`: not a PE, however much of the
+    /// file is given or read (ext-audit 007).
+    #[test]
+    fn pe_sections_capped() {
+        let img = sample::uki(
+            sample::RELEASE_OSREL,
+            sample::RELEASE_CMDLINE,
+            sample::RELEASE_KERNEL,
+            true,
+        );
+        let pe = le32(&img, 0x3c).unwrap() as usize;
+        assert_eq!(pe_sections(&img).map(|v| v.len()), Some(6));
+        let mut many = img.clone();
+        many[pe + 6..pe + 8].copy_from_slice(&97u16.to_le_bytes());
+        many.resize(many.len() + 40 * 97, 0);
+        assert!(pe_sections(&many).is_none());
+        let t = Tree::new("zbm-pe-many");
+        t.file("/esp/EFI/many.efi", &many);
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        assert!(Pe::open(&sys, "/esp/EFI/many.efi").is_none());
+    }
+
     #[test]
     fn pe_sections_and_uki() {
         let img = sample::uki(
@@ -692,16 +725,21 @@ mod tests {
             ]
         );
         let img = find_images(&sys, &esps, false).remove(0);
-        assert_eq!(
-            img.sha256,
-            crate::bytes::sha256_hex(&sample::uki(
-                sample::RELEASE_OSREL,
-                sample::RELEASE_CMDLINE,
-                sample::RELEASE_KERNEL,
-                true
-            ))
-        );
+        let want = crate::bytes::sha256_hex(&sample::uki(
+            sample::RELEASE_OSREL,
+            sample::RELEASE_CMDLINE,
+            sample::RELEASE_KERNEL,
+            true,
+        ));
+        assert_eq!(img.sha256.as_deref(), Some(want.as_str()));
+        assert_eq!(img.json().get("sha256"), Some(&Value::from(want)));
         assert_eq!(img.json().get("version"), Some(&Value::Null));
+        // One that can't be read: null, not "" (ext-audit 007).
+        let unread = Image {
+            sha256: None,
+            ..img
+        };
+        assert_eq!(unread.json().get("sha256"), Some(&Value::Null));
         let u = Uki {
             cmdline: Some("zbm.prefer=zroot".into()),
             ..Uki::default()

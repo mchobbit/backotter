@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -4233,9 +4234,18 @@ class TestJournal(TempDir):
                      "TZ=UTC", f"| tail -n {VU.JOURNAL_LINES}"):
             self.assertIn(want, s)
 
+    def journal(self, bin_):
+        """journal_script(5) run with BIN_'s stub journalctl.  The script sets PATH itself (SBIN: the
+        system directories first, as a guest wants), so the stub goes in after that, or a Linux
+        host's own /usr/bin/journalctl would answer in its place."""
+        script = VU.journal_script(5)
+        self.assertTrue(script.startswith(VU.SBIN))
+        stub_first = f"PATH={shlex.quote(str(bin_))}:$PATH; export PATH\n"
+        return self.sh(VU.SBIN + stub_first + script[len(VU.SBIN):], bin_)
+
     def test_the_journal_command_runs(self):
         bin_ = self.stub("journalctl", 'echo "2026-11-18T10:00:00+00:00 kernel: args $*"\necho "x: two"\nexit 0\n')
-        r = self.sh(VU.journal_script(5), bin_)
+        r = self.journal(bin_)
         self.assertEqual(r.stdout.splitlines()[0],
                          "2026-11-18T10:00:00+00:00 kernel: args --no-pager --quiet --no-hostname --output=short-iso"
                          " --priority=warning --since=@5")
@@ -4243,7 +4253,7 @@ class TestJournal(TempDir):
 
     def test_journalctls_failure_is_on_stderr(self):
         bin_ = self.stub("journalctl", 'echo "journalctl: unrecognized option" >&2\nexit 1\n')
-        r = self.sh(VU.journal_script(5), bin_)
+        r = self.journal(bin_)
         self.assertEqual(r.returncode, 0)                  # tail's
         self.assertEqual(VU.JOURNAL_RC.findall(r.stderr), ["1"])
 

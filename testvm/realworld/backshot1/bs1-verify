@@ -221,7 +221,26 @@ fstype_at() {
     else findmnt -nro FSTYPE -M "$1"; fi
 }
 
-state=$(system_settled)
+# boot_finished STATE RC: whether system_settled (bs1-common), which said
+# STATE and returned RC, saw the boot finish: systemd running or degraded
+# (degraded's failed units are judged by "no unit fails that didn't before
+# the backup"), FreeBSD's rc or Slackware's rc.M done, or no-systemd, an init
+# it can't judge.  Not a boot still "starting" or "initializing" after its
+# 5 min, nor one in "maintenance", "stopping" or "offline": until 2026-12-01
+# only "unknown" failed, and those passed.
+boot_finished() {
+    if [[ $2 -eq 0 ]]; then
+        case $1 in
+            running|degraded|rc-finished|rc.M-finished|no-systemd) return 0 ;;
+        esac
+    fi
+    if [[ $2 -ne 0 ]]; then echo "the boot hadn't finished after 5 min: it was still \"$1\""
+    else echo "system_settled said \"$1\", not a finished boot's state"; fi
+    return 1
+}
+
+settled=0
+state=$(system_settled) || settled=$?
 say "system state: $state"
 
 if [[ $BOOT_CHECK == yes ]]; then
@@ -274,7 +293,7 @@ fi
 check "hostname is $SOURCE_HOST" test "$(this_host)" == "$SOURCE_HOST"
 check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
 check "this isn't the rescue stick" test ! -f "$MARKER"
-check "the boot finished" test "$state" != unknown
+check "the boot finished (system state: $state)" boot_finished "$state" "$settled"
 [[ -z $cron_at_boot ]] || check "cron was running at this boot (rc started it; a held cron came back)" test "$cron_at_boot" = running
 failed_units >"$ATTEMPT/failed-units-after.txt"
 # Only those failing now that didn't before: a unit that failed at both

@@ -581,6 +581,79 @@ echo "$s"
         self.assertIn("system_settled() {", (BS1 / "bs1-common").read_text())
 
 
+class TestBootFinished(unittest.TestCase):
+    """bs1-verify's "the boot finished" on system_settled's exit status and
+    state, with TestSettled's fake systemctl: until 2026-12-01 it failed only
+    on "unknown", so a restored boot still "starting" after the 5 min, or in
+    "maintenance", passed."""
+
+    setUp = TestSettled.setUp
+
+    def verify(self, states, systemctl=True):
+        if states is not None:
+            self.states.write_text("\n".join(states) + "\n")
+            exe(self.bin / "systemctl", f"""#!/bin/sh
+[ "$1" = is-system-running ] || exit 2
+s=$(head -n 1 "{self.states}")
+[ "$(wc -l <"{self.states}")" -gt 1 ] && sed -i.bak 1d "{self.states}"
+echo "$s"
+""")
+        for tool in ("head", "wc", "sed"):
+            if not (self.bin / tool).exists():
+                os.symlink(shutil.which(tool), self.bin / tool)
+        lib = bash_functions(BS1 / "bs1-common", "system_settled") + "\n" + bash_functions(BS1 / "bs1-verify", "boot_finished")
+        # bs1-verify's own lines, with check() as it is less its log.
+        script = (f'RC_M=/nonexistent\nfails=0\nsay() {{ echo "SAY: $*"; }}\n'
+                  'check() { local what=$1; shift; if "$@"; then say "  ok    $what"; else say "  FAIL  $what"; fails=$((fails + 1)); fi; }\n'
+                  f'{lib}\nsettled=0\nstate=$(system_settled) || settled=$?\n'
+                  'check "the boot finished (system state: $state)" boot_finished "$state" "$settled"\necho "fails=$fails"\n')
+        return subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": str(self.bin) if not systemctl else f"{self.bin}:/bin:/usr/bin",
+                                   "LC_ALL": "C", "OSTYPE": "linux-gnu"})
+
+    def test_running_and_degraded_pass(self):
+        for s in ("running", "degraded"):
+            with self.subTest(s):
+                r = self.verify(["starting", s])
+                self.assertIn(f"  ok    the boot finished (system state: {s})", r.stdout, r.stderr)
+                self.assertIn("fails=0", r.stdout)
+
+    def test_timeout_starting_fails(self):
+        r = self.verify(["starting"])
+        self.assertIn("  FAIL  the boot finished (system state: starting)", r.stdout, r.stderr)
+        self.assertIn('the boot hadn\'t finished after 5 min: it was still "starting"', r.stdout)
+        self.assertIn("fails=1", r.stdout)
+
+    def test_bad_states_fail(self):
+        for s in ("maintenance", "initializing", "stopping", "offline", ""):
+            with self.subTest(s):
+                r = self.verify([s])
+                shown = s or "unknown"
+                self.assertIn(f"  FAIL  the boot finished (system state: {shown})", r.stdout, r.stderr)
+                self.assertIn("fails=1", r.stdout)
+
+    def test_no_systemd_unchanged(self):
+        # No systemctl on PATH, no rc.M, not FreeBSD: passed at once, as before.
+        r = self.verify(None, systemctl=False)
+        self.assertIn("  ok    the boot finished (system state: no-systemd)", r.stdout, r.stderr)
+        self.assertIn("fails=0", r.stdout)
+
+    def test_a_zero_with_a_strange_state_fails(self):
+        lib = bash_functions(BS1 / "bs1-verify", "boot_finished")
+        r = subprocess.run(["bash", "-c", f'{lib}\nboot_finished starting 0; echo "rc=$?"'], capture_output=True, text=True)
+        self.assertIn("rc=1", r.stdout)
+
+    def test_verify_and_backup_wiring(self):
+        v = (BS1 / "bs1-verify").read_text()
+        self.assertIn("settled=0\nstate=$(system_settled) || settled=$?\n", v)
+        self.assertIn('check "the boot finished (system state: $state)" boot_finished "$state" "$settled"\n', v)
+        self.assertNotIn('test "$state" != unknown', v)
+        # bs1-backup: a boot that doesn't finish is said and the baseline goes on.
+        b = (BS1 / "bs1-backup").read_text()
+        self.assertIn('if state=$(system_settled); then\n    say "the boot is over: $state"\nelse\n', b)
+        self.assertNotIn("boot_finished", b)
+
+
 class TestTree(unittest.TestCase):
     """bs1-common's internal_mounts, check_coverage and mount_hints on the
     vanilla3 dump, with fake findmnt, lsblk and mount."""

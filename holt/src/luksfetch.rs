@@ -227,7 +227,8 @@ fn last_line(err: &[u8]) -> String {
                 .find(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("backtrace"))
         });
     let l = said.copied().unwrap_or("").to_string();
-    let l = crate::load::plan::repo_redacted(&l);
+    // Every URL's password, not only the first's (ext-audit 006).
+    let l = crate::load::plan::text_repo_redacted(&l).into_owned();
     if l.chars().count() > 300 {
         l.chars().take(300).collect::<String>() + "…"
     } else {
@@ -1082,6 +1083,10 @@ mod tests {
         assert_eq!(
             last_line(b"x sftp://u:secret@h/r y"),
             "x sftp://u:REDACTED@h/r y"
+        );
+        assert_eq!(
+            last_line(b"error at https://mirror/x then rest:https://u:p@h/r"),
+            "error at https://mirror/x then rest:https://u:REDACTED@h/r"
         );
         assert!(last_line(&[b'a'; 400]).chars().count() == 301);
     }

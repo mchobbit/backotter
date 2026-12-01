@@ -727,7 +727,8 @@ lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
 }
 # A guest whose vm-run-options enroll a MOK (--mok: AnduinOS's GRUB, signed
 # on the machine with its own key) boots with Secure Boot on, the source and
-# the restored disk alike (both take the guest's options).  Its MOK
+# the restored disk alike (both take the guest's options; BackShot2's tier 2
+# adds --no-secure-boot to both, see sboff).  Its MOK
 # certificate is vms/GUEST/GUEST-mok.der (the source's MOK.der).
 mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1
 # openSUSE Leap 16 (leap16: --uefi, SUSE's Microsoft-signed shim, no MOK of
@@ -736,10 +737,25 @@ mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1
 sbreq=0; case $G in leap16*) [[ $uefi == 1 && " ${fw[*]} " != *" --no-secure-boot "* ]] && sbreq=1 ;; esac
 MOKCERT=$W/vms/$G/$G-mok.der
 SBSTATE='mokutil --sb-state 2>&1; [ -f /var/lib/shim-signed/mok/MOK.der ] && mokutil --test-key /var/lib/shim-signed/mok/MOK.der 2>&1; true'
+# BackShot2's tier 2 (ht1-bs2.sh's bs2_setup) boots every guest, a --mok one
+# too, with --no-secure-boot (the firmware without Secure Boot): there the
+# restored boot's --sb-state must be the source's, not "SecureBoot enabled",
+# and the MOK's enrollment is not judged (vm-run --mok enrolls it in a fresh
+# variable store only; the restored boot carries $R/vars.fd).
+sboff=0; [[ " ${fw[*]} " == *" --no-secure-boot "* ]] && sboff=1
 sb_check() {  # the restored guest's Secure Boot state, against the source's
     ((mok || sbreq)) || return 0
     sshk "$1" "$SBSTATE" > "$R/logs/restored-sbstate.txt" 2>&1
-    if grep -q '^SecureBoot enabled' "$R/logs/restored-sbstate.txt"; then
+    if ((sboff)); then
+        local src got
+        src=$(grep -vF /var/lib/shim-signed/mok/MOK.der "$R/logs/source-sbstate.txt" 2>/dev/null)
+        got=$(grep -vF /var/lib/shim-signed/mok/MOK.der "$R/logs/restored-sbstate.txt")
+        if [[ -n $src && $got == "$src" ]]; then
+            ok "the restored disk's Secure Boot state is the source's (both booted with Secure Boot off, --no-secure-boot): $(echo $got)"
+        else
+            bad "mokutil --sb-state on the restored guest (Secure Boot off, --no-secure-boot): $(echo ${got:-nothing}) (the source's: $(echo ${src:-nothing}))"
+        fi
+    elif grep -q '^SecureBoot enabled' "$R/logs/restored-sbstate.txt"; then
         ok "the restored disk booted under Secure Boot$( ((mok)) && echo " with the MOK enrolled by vm-run --mok"): $(tr '\n' ' ' < "$R/logs/restored-sbstate.txt")"
     else
         bad "mokutil --sb-state on the restored guest: $(tr '\n' ' ' < "$R/logs/restored-sbstate.txt") (the source's: $(tr '\n' ' ' < "$R/logs/source-sbstate.txt" 2>/dev/null))"

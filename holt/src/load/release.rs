@@ -60,11 +60,9 @@ pub struct Release {
 /// device-mapper (its slaves, all the way down).
 pub fn bases(all: &[BlockDev], name: &str) -> Vec<String> {
     fn walk(all: &[BlockDev], name: &str, depth: usize, out: &mut Vec<String>) {
-        // Bug: under mdev (/dev/mapper/<dm_name> not symlinked to dm-N),
-        // resolve_name returns dm_name while sysfs names the block device dm-N.
-        // Match dm_name in bases() and plan() so --erase catches ZFS-on-LUKS
-        // pools, active mapper swap or mounts, dm open counts, and multi-disk
-        // stacks instead of closing live containers.
+        // Match both the sysfs kernel name (`dm-N`) and `dm_name` so mdev
+        // systems where `/dev/mapper/<dm_name>` is a standalone block node
+        // still trace through device-mapper slaves.
         let Some(b) = all
             .iter()
             .find(|b| b.name == name || b.dm_name.as_deref() == Some(name))

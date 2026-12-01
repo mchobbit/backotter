@@ -456,10 +456,9 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 }
             }
         }
-        // Bug: NetBSD GPT partitions attach as dkN wedges not prefixed with the
-        // parent disk name, and scan() never ran dkctl listwedges. Consequently
-        // mine() missed every GPT wedge, leaving holds_root false and in_use
-        // empty on NetBSD disks with mounted GPT filesystems, ZFS vdevs, or swap.
+        // NetBSD GPT partitions attach as dkN wedges not prefixed with the
+        // parent disk's name: list them via dkctl so holds_root and in_use
+        // account for mounted GPT filesystems, ZFS vdevs, and swap.
         let wedges: Vec<String> = if fam == Family::NetBsd {
             super::labelled::parse_wedges(
                 &sys.run("dkctl", &[&d.name, "listwedges"])

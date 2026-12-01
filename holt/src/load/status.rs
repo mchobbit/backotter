@@ -450,13 +450,9 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
                 && sys.exists(&crate::other::node_path(sys, n))
         })
         || built.pools.iter().any(|p| imported.contains(p));
-    // Bug: status::rows checked only partitioned disks (`d.parts`), skipped
-    // whole-disk filesystems/containers (`table: null`) and non-UUID leaves, and
-    // required Stage::Partition == Done for Stage::Close. On whole-disk layouts,
-    // `--erase` reported every stage done right after partition wiped the disk,
-    // while without `--erase` Partition is Nothing so Close stayed NotDone
-    // forever and failed exec's post-stage check. Probe whole-disk and non-UUID
-    // leaves too, and accept Partition == Nothing once signatures are verified.
+    // Probe whole-disk (`table: null`) and non-UUID leaves alongside
+    // partitioned disks, and treat `Partition == Nothing` as satisfied for
+    // `Close` once on-disk signatures match.
     let mut unsigned = vec![];
     let mut checked = 0usize;
     let illumos = fam == Some(Family::Illumos);

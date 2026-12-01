@@ -372,11 +372,9 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
                 boot_medium = true;
             }
         }
-        // Bug: scan checked mounts, boot-medium labels, and ZFS root pools only
-        // on the raw disk and its partitions, missing md, LUKS, and LVM holders
-        // above them (plus mdev /dev/mapper/<dm_name> nodes). A disk backing /
-        // or the live medium through LVM, LUKS, md, or ZFS-on-LUKS left
-        // holds_root and boot_medium false instead of refusing the disk.
+        // Walk stacked md, LUKS, and LVM holders above the disk (matching both
+        // kernel names and mdev `dm_name` nodes) so disks backing `/` or the
+        // boot medium are always marked busy.
         for name in super::release::stack(&all, &b.name) {
             let Some(d) = all.iter().find(|x| x.name == name) else {
                 continue;
@@ -914,11 +912,11 @@ pub(crate) fn partition_runs(
 /// stage's), or one of the layout's pools imported there (assemble's).
 /// Neither let go of nor refused (layload.md, "Safety", rule 4).
 fn loads_own(sys: &Sys, system: &System, opts: &Options, pools: &[String], disk: &str) -> bool {
-    // Bug: under mdev (Alpine), /dev/mapper/<dm_name> is a standalone block node
-    // rather than a symlink to /dev/dm-N, while `stack` stores kernel names
-    // (dm-N) and btrfs mounts report anonymous 0:N devnos. loads_own missed
-    // active mounts and ZFS-on-LUKS pools under --target, allowing --erase to
-    // wipe open target stacks without requiring `--only close` first.
+    // A mount under --target is matched by its devno or by its source's
+    // name (a btrfs mount reports an anonymous `0:N` devno, so only its
+    // source matches), and a name in the stack by its kernel name (`dm-N`)
+    // or its `dm_name` (mdev's /dev/mapper/<dm_name> is a block node of its
+    // own, no link to dm-N); a pool by its devices' names the same way.
     let stack = super::release::stack(&system.devs, disk);
     let in_stack = |x: &str| {
         stack.iter().any(|n| {

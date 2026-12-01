@@ -1394,12 +1394,9 @@ impl One<'_> {
         if s(&c, "type").as_deref() != Some("crypto_LUKS") {
             return self.resize_content(&p.name, &c, &at, old, new, pct);
         }
-        // Bug: resize_inside resized LUKS2 containers even when the dump kept
-        // the raw LUKS2 header (luksHeaderRestore). A restored header with a
-        // fixed (non-"dynamic") segment size ignores the new partition size,
-        // desynchronizing dm_devices.size_bytes and inner filesystems or failing
-        // assemble; shrinking into 2*header_size + keyslots_size also corrupts
-        // dynamic kept headers. Guard both when luksheader::kept() is present.
+        // A kept LUKS2 header (`luksHeaderRestore`) preserves its recorded
+        // segment geometry: only `dynamic` segments can resize, and then
+        // only to a size larger than the header and keyslots area.
         if crate::luksheader::kept(self.v, &p.name).is_some() {
             if c.at(&["segments", "0"])
                 .and_then(|x| s(x, "size"))

@@ -73,7 +73,9 @@ fn hd_disk(args: &str) -> Option<Disk> {
 /// The loader path just after a hard-drive node, from what follows its
 /// `)`: `/File(\EFI\x.efi)...` or `/\EFI\x.efi...`.  The optional data
 /// efibootmgr prints straight after an unwrapped path (18's hex) is cut off
-/// at the end of its first `.efi`; a path without one ends at white space.
+/// at the end of the last `.efi` in its file name (a directory's `.efi`, as
+/// in `\EFI\systemd.efi.d\`, isn't one); a path without one ends at white
+/// space.
 fn path_after(rest: &str) -> Option<String> {
     let rest = rest.strip_prefix('/')?;
     if let Some(r) = rest.strip_prefix("File(") {
@@ -85,11 +87,8 @@ fn path_after(rest: &str) -> Option<String> {
     if !rest.starts_with(['\\', '/']) {
         return None;
     }
-    // Bug: path_after() used `low.find(".efi")` across the full unwrapped UEFI
-    // path, so a directory containing `.efi` (e.g. `\EFI\systemd.efi.d\...`)
-    // truncated at the directory instead of the loader filename's `.efi`
-    // extension, preventing efi-dedupe from deleting duplicate NVRAM entries.
-    // Match the last `.efi` inside the final path component only.
+    // Match the last `.efi` inside the final path component so directories
+    // containing `.efi` (such as `\EFI\systemd.efi.d\...`) aren't truncated.
     let tok = rest.split(char::is_whitespace).next().unwrap_or("");
     let base = tok.rfind(['\\', '/']).map_or(0, |i| i + 1);
     let low = tok[base..].to_ascii_lowercase();

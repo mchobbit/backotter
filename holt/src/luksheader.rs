@@ -117,11 +117,8 @@ fn luks_devices(sections: &[&[Value]]) -> Vec<(String, String, Vec<String>, Valu
 /// their JSON areas, and the keyslots area (cryptsetup's
 /// `LUKS2_hdr_and_areas_size`).
 fn hdr_and_areas(c: &Value) -> Option<u64> {
-    // Bug: capture() matched --keep-luks-header arguments only against bare
-    // kernel names, rejecting /dev/disk/by-*, /dev/mapper/*, /dev/vg/lv, and
-    // symlinked device paths; hdr_and_areas() also computed 2 * header_size +
-    // keyslots_size without checked arithmetic, risking u64 overflow. Match
-    // layout aliases and canonicalized paths, and use checked_mul/checked_add.
+    // Checked arithmetic guards against corrupt on-disk header_size or
+    // keyslots_size values overflowing u64.
     let n = |k: &str| {
         c.get(k).and_then(|v| {
             v.as_u64()

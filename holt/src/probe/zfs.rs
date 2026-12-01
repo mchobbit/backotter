@@ -209,11 +209,8 @@ impl Native<'_> {
             let name_len = self.u16(start + 4)? as usize;
             let nelem = self.u32(start + 8)?;
             let typ = self.u32(start + 12)? as i32;
-            // Bug: Native::list neither checked that 8-byte value alignment (v)
-            // stayed within start + size nor bounded strings and 1-byte reads
-            // (u8_at returns 0 out of bounds) to the nvpair, reading past pair
-            // boundaries or fabricating up to MAX_ELEMENTS zero bytes on corrupt
-            // zpool.cache inputs. Bound every field, string, and array to end.
+            // Bound every nvpair header, aligned value offset, string, and
+            // element array strictly within `start..end`.
             let end = start
                 .checked_add(size)
                 .filter(|&e| e <= self.b.len())

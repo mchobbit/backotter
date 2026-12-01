@@ -4135,10 +4135,9 @@ impl Builder<'_> {
                 .layout
                 .device(&src)
                 .is_some_and(|v| v.get("esp_image").is_some());
-            // Bug: format() omitted bcachefs from self.filesystems (so status
-            // ignored bcachefs and --through skipped formatting BIOS bcachefs
-            // roots) and pushed before checking rejected bcachefs/jfs options
-            // or unformatted non-Linux swap. Push only for formatted targets.
+            // Record only targets that format() actually formats (including
+            // supported bcachefs, and excluding unformatted non-Linux swap or
+            // unsupported bcachefs/jfs configurations).
             let non_linux_swap = ty == "swap" && self.fam.is_some_and(|f| !f.on_linux());
             let bad_fs = (ty == "bcachefs"
                 && (c.get("encrypted").and_then(Value::as_bool) == Some(true)
@@ -4418,13 +4417,9 @@ impl Builder<'_> {
     /// key then needs --key-file (refuse), and a given key or passphrase
     /// comes back with the restore, as backed up.
     fn keystores(&mut self, out: &mut Vec<Cmd>) {
-        // Bug: keystores() missed /run keystores mounted via /dev/vg/lv,
-        // /dev/md/NAME, /dev/zvol/..., /dev/disk/by-*, or mounts[].device, did
-        // not normalize trailing slashes on fstab/mount targets, and silently
-        // skipped installing --key-file onto an unmapped or unformatted block
-        // keystore while boot still set keylocation=file:///run/..., leaving the
-        // restored pool unbootable. Resolve via mounts[].device and src_of_path,
-        // normalize slashes, and require the keystore block device to be formatted.
+        // Resolve /run keystores through mounts[].device and src_of_path,
+        // normalize trailing slashes, and require the keystore block device
+        // to be formatted whenever boot points keylocation at it.
         fn trim(p: &str) -> &str {
             if p == "/" {
                 "/"
@@ -6014,16 +6009,12 @@ impl Builder<'_> {
         ]
     }
 
-    /// Each btrfs's shared snapshots, once the main restore is done: in the
-    /// source's ID order, each a snapshot of its base, then made exact from
-    /// the backup (rustic-bko restore --exact); then the read-only flags,
-    /// the default subvolume if it's one, and quotas.
-    // Bug: unlike format(), shared_snapshots(), boot_tail(), and
-    // transactional_boot() read only storage.btrfs[].devices[0] with
-    // unwrap_or_default(). When that array is empty/missing (dumps without btrfs
-    // tools) or its disk is unmapped, they emitted `mount -t btrfs ... '' ...`
-    // with an empty device argument instead of falling back to btrfs leaves or
-    // reporting a layout problem.
+    /// The target device of the btrfs UUID (FS its storage.btrfs entry):
+    /// the first of its `devices` this load maps, else a leaf whose content
+    /// is that btrfs (a dump without the btrfs tools lists no devices), else
+    /// a layout problem and None, never an empty device argument.  For
+    /// `shared_snapshots`, `boot_tail` and `transactional_boot`, which mount
+    /// a btrfs `format` made from its own devices.
     pub(crate) fn btrfs_dev(&mut self, uuid: &str, fs: Option<&Value>) -> Option<String> {
         if let Some(dev) = fs
             .and_then(|f| f.get("devices"))
@@ -6050,6 +6041,10 @@ impl Builder<'_> {
         None
     }
 
+    /// Each btrfs's shared snapshots, once the main restore is done: in the
+    /// source's ID order, each a snapshot of its base, then made exact from
+    /// the backup (rustic-bko restore --exact); then the read-only flags,
+    /// the default subvolume if it's one, and quotas.
     fn shared_snapshots(&mut self, prefix: &[String], out: &mut Vec<Cmd>) {
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let uuid = s(&fs, "uuid").unwrap_or_default();
@@ -6381,12 +6376,9 @@ impl Builder<'_> {
         // A key file inside the restored tree must be the key the pool was
         // made with (load/zfsbootmenu.rs).
         out.extend(self.zfs_key_file_checks(&t));
-        // Bug: when the rescue host already imports a same-named ZFS pool,
-        // assemble creates the restored pool under self.zname() (e.g. rpool_bko),
-        // yet zvol nodes, zvol parent checks, keylocation, and cachefile still
-        // used the untranslated source name. That formatted host zvols, mutated
-        // the host pool's keylocation and cachefile, and left the restored pool
-        // unable to unlock or import at boot. Translate via self.zname().
+        // Translate dataset pool prefixes through self.zname() so a renamed
+        // target pool (when the rescue host already has a pool of the same
+        // name) never touches the host pool's keylocation or cachefile.
         for ds in self
             .layout
             .v
@@ -8810,12 +8802,6 @@ impl Builder<'_> {
         // Core: the four partitions under run/mnt), `umount --recursive`
         // of it fails, "not mounted": umount-tree (umounttree.rs) takes
         // each mount under it off instead, read from mountinfo.
-        // Bug: when nothing is mounted at target t itself (Ubuntu Core mounts
-        // partitions under t/run/mnt/...), close() used umount-tree locally, but
-        // its cross-namespace sweep matched only mount points equal to or ending
-        // in t. Submounts like t/run/mnt/data in udevd or snapd namespaces were
-        // skipped, leaving LUKS devices busy so cryptsetup close failed. When
-        // !rooted, match submounts under t/ too, sorted deepest first.
         let rooted = self.mount_points.iter().any(|p| p == t);
         let mut out = vec![if rooted {
             Cmd::new(&["umount", "--recursive", t])

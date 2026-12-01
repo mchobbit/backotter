@@ -1225,10 +1225,8 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
 impl Reformat {
     /// The restore's exclusions, as --glob-file lines (`shared::Plan::globs`).
     pub fn restore_globs(&self) -> Vec<String> {
-        // Bug: restore_globs() and left_out_pool_globs() wrote raw paths into
-        // rustic-bko --glob-file without glob_literal() escaping. Paths with
-        // [, ], *, ?, {, }, or \ broke globset parsing or acted as wildcards,
-        // failing to exclude snapshots/pools and silently skipping user files.
+        // Escape literal paths with `shared::glob_literal` so metacharacters
+        // (`[`, `]`, `*`, `?`, `{`, `}`, `\`) aren't parsed as wildcards.
         let mut g = Vec::new();
         for c in &self.changes {
             g.extend(

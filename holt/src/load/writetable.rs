@@ -290,10 +290,9 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
                 .and_then(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok())
                 .unwrap_or(0);
             mbr[440..444].copy_from_slice(&sig.to_le_bytes());
-            // Bug: MBR write-table never checked start_lba == 0, zero sectors,
-            // duplicate/overlapping primary slots, target disk bounds, or >32-bit
-            // LBA values that mbr_entry silently clamped to u32::MAX, writing
-            // corrupt or truncated partition tables. Validate every MBR entry.
+            // Validate primary slot numbers, non-zero 32-bit LBAs and sector
+            // counts, target disk bounds, and non-overlapping spans before
+            // encoding MBR entries.
             let mut spans: Vec<(usize, u64, u64)> = Vec::new();
             for p in &parts {
                 if p.get("logical").and_then(Value::as_bool) == Some(true)

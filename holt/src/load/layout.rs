@@ -540,11 +540,10 @@ impl Layout {
         let mut out_disks: Vec<String> = Vec::new();
         let mut on: Vec<(String, Vec<String>)> =
             left.iter().map(|n| (n.clone(), Vec::new())).collect();
-        // Bug: only_pools (--pools) missed GELI-backed ZFS vdevs and kept
-        // storage.md_arrays, dm_devices, lvm.volume_groups, btrfs, and
-        // xfs_external_logs referencing out_disks, making assemble() and
-        // format() fail with missing-device errors on partial pool restores.
-        // Inspect GELI inner content, refuse split containers, and prune them.
+        // Inspect GELI inner content as well as direct partition content when
+        // selecting disks for `--pools`, refuse stacked md/dm/LVM/btrfs/XFS
+        // structures that span kept and excluded disks, and prune those
+        // sitting on excluded disks only.
         for d in &self.disks {
             let geli_c = std::iter::once(d.name.as_str())
                 .chain(d.parts.iter().map(|p| p.name.as_str()))

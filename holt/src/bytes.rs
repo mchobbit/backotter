@@ -824,6 +824,17 @@ pub struct Sha256 {
     total: u64,
 }
 
+/// A hasher's state is wiped when it goes (`crate::recovery::wipe`), as
+/// `finish`'s padding is: an HMAC's keyed state stands for its key
+/// (`load::luks1digest`, ext-audit 006).
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        crate::recovery::wipe(&mut self.h);
+        crate::recovery::wipe(&mut self.w);
+        crate::recovery::wipe(&mut self.buf);
+    }
+}
+
 impl Default for Sha256 {
     fn default() -> Self {
         Self::new()
@@ -897,6 +908,7 @@ impl Sha256 {
         for block in tail.chunks_exact(64).take(blocks) {
             sha256_compress(&mut self.h, block, &mut self.w);
         }
+        crate::recovery::zeroize_bytes(&mut tail);
         sha256_digest(self.h)
     }
 

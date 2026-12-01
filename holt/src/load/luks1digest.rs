@@ -19,6 +19,7 @@
 //! as it is.  SHA-256 headers only (cryptsetup's LUKS1 default since 1.7);
 //! load doesn't run it for another hash.
 
+use crate::bytes::Sha256;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -32,35 +33,80 @@ const ITER: usize = 164;
 const KEY_BYTES: usize = 108;
 const HASH: usize = 72;
 
+/// Key material, wiped (`crate::recovery::zeroize_bytes`) when it goes,
+/// however its function returns (ext-audit 006): the volume key as read,
+/// an HMAC key's block and its pads.  As luksfetch.rs wipes its buffers.
+struct Wiped<T: AsMut<[u8]>>(T);
+
+impl<T: AsMut<[u8]>> Drop for Wiped<T> {
+    fn drop(&mut self) {
+        crate::recovery::zeroize_bytes(self.0.as_mut());
+    }
+}
+
+/// HMAC-SHA-256 (RFC 2104) keyed once: the inner and the outer hash with
+/// the key's pads taken in, cloned for each message, so a PBKDF2
+/// iteration hashes two blocks, not four, and allocates nothing
+/// (ext-audit 015).  Both states stand for the key: `Sha256` wipes itself
+/// when it goes.
+struct Hmac {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl Hmac {
+    fn new(key: &[u8]) -> Self {
+        let mut k = Wiped([0u8; 64]);
+        if key.len() > 64 {
+            let mut h = Sha256::new();
+            h.update(key);
+            let d = Wiped(h.finish());
+            k.0[..32].copy_from_slice(&d.0);
+        } else {
+            k.0[..key.len()].copy_from_slice(key);
+        }
+        let mut pad = Wiped([0u8; 64]);
+        let mut keyed = |x: u8| {
+            for (p, b) in pad.0.iter_mut().zip(k.0.iter()) {
+                *p = b ^ x;
+            }
+            let mut h = Sha256::new();
+            h.update(&pad.0);
+            h
+        };
+        Self {
+            inner: keyed(0x36),
+            outer: keyed(0x5c),
+        }
+    }
+
+    fn mac(&self, msg: &[u8]) -> [u8; 32] {
+        let mut h = self.inner.clone();
+        h.update(msg);
+        let ih = h.finish();
+        let mut h = self.outer.clone();
+        h.update(&ih);
+        h.finish()
+    }
+}
+
 /// HMAC-SHA-256 (RFC 2104) of MSG with KEY.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&crate::bytes::sha256(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    inner.extend(k.iter().map(|b| b ^ 0x36));
-    inner.extend_from_slice(msg);
-    let ih = crate::bytes::sha256(&inner);
-    let mut outer = Vec::with_capacity(96);
-    outer.extend(k.iter().map(|b| b ^ 0x5c));
-    outer.extend_from_slice(&ih);
-    crate::bytes::sha256(&outer)
+    Hmac::new(key).mac(msg)
 }
 
 /// PBKDF2-HMAC-SHA-256 (RFC 8018), LEN bytes.
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
+    let mac = Hmac::new(password);
     let mut out = Vec::with_capacity(len);
     let mut block = 1u32;
     while out.len() < len {
         let mut m = salt.to_vec();
         m.extend(block.to_be_bytes());
-        let mut u = hmac_sha256(password, &m);
+        let mut u = mac.mac(&m);
         let mut t = u;
         for _ in 1..iterations.max(1) {
-            u = hmac_sha256(password, &u);
+            u = mac.mac(&u);
             for (x, y) in t.iter_mut().zip(u) {
                 *x ^= y;
             }
@@ -109,9 +155,22 @@ pub fn redigest(header: &[u8], key: &[u8], iterations: u32) -> Result<Option<Vec
     Ok(Some(h))
 }
 
-fn one(dev: &str, key_file: &str, iterations: u32) -> Result<String, String> {
-    let key = crate::bytes::read_bounded(std::path::Path::new(key_file), 1024)
+/// The volume key in the file named, at most 1024 bytes, read straight into
+/// room made for that much and wiped when it goes: no regrowth leaves a
+/// copy behind (ext-audit 006).
+fn read_key(key_file: &str) -> Result<Wiped<Vec<u8>>, String> {
+    let mut key = Wiped(Vec::with_capacity(1025));
+    std::fs::File::open(key_file)
+        .and_then(|f| f.take(1025).read_to_end(&mut key.0))
         .map_err(|e| format!("{key_file}: {e}"))?;
+    if key.0.len() > 1024 {
+        return Err(format!("{key_file}: more than 1024 bytes"));
+    }
+    Ok(key)
+}
+
+fn one(dev: &str, key_file: &str, iterations: u32) -> Result<String, String> {
+    let key = read_key(key_file)?;
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -121,7 +180,8 @@ fn one(dev: &str, key_file: &str, iterations: u32) -> Result<String, String> {
     f.read_exact(&mut header)
         .map_err(|e| format!("{dev}: reading its header: {e}"))?;
     let from = crate::bytes::be32(&header, ITER);
-    let Some(new) = redigest(&header, &key, iterations).map_err(|e| format!("{dev}: {e}"))? else {
+    let Some(new) = redigest(&header, &key.0, iterations).map_err(|e| format!("{dev}: {e}"))?
+    else {
         return Ok(format!(
             "{dev}: volume key digest at {iterations} iterations already"
         ));
@@ -152,6 +212,8 @@ pub fn main(args: &[String]) -> u8 {
         eprintln!("usage: bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS");
         return 2;
     };
+    // No core dump: this process holds the volume key (Secrets, item 10).
+    crate::sys::no_core_dumps();
     match one(dev, key, iterations) {
         Ok(m) => {
             println!("luks1-digest: {m}");
@@ -288,6 +350,24 @@ mod tests {
         two[6..8].copy_from_slice(&[0, 2]);
         assert!(redigest(&two, &key, 2345).unwrap_err().contains("no LUKS1"));
         assert!(redigest(&h[..100], &key, 2345).is_err());
+    }
+
+    /// The volume key file: read whole up to 1024 bytes, refused past
+    /// that, its open error said with its name (ext-audit 006).
+    #[test]
+    fn read_key_takes_at_most_1024_bytes() {
+        let t = crate::testutil::Tree::new("luks1-digest-key");
+        let f = |n: usize| {
+            let p = t.p(&format!("/k{n}"));
+            std::fs::write(&p, vec![0x42u8; n]).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        for n in [0, 32, 64, 1024] {
+            assert_eq!(read_key(&f(n)).unwrap().0, vec![0x42u8; n], "{n}");
+        }
+        assert!(read_key(&f(1025)).is_err_and(|e| e.ends_with("more than 1024 bytes")));
+        let missing = t.p("/none").to_string_lossy().into_owned();
+        assert!(read_key(&missing).is_err_and(|e| e.starts_with(&format!("{missing}: "))));
     }
 
     #[test]

@@ -58,7 +58,7 @@ fn list() -> &'static [&'static str] {
 /// Zeroes BUF with volatile writes and a compiler fence, so the compiler
 /// can't leave the writes out (std's optimisation hint promises nothing of
 /// the kind: its documentation says so).
-fn wipe<T: Copy + Default>(buf: &mut [T]) {
+pub(crate) fn wipe<T: Copy + Default>(buf: &mut [T]) {
     for x in buf.iter_mut() {
         // SAFETY: `x` is a unique reference to one initialised element of
         // `buf`, so the pointer is valid, aligned and writable.

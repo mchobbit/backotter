@@ -1311,7 +1311,9 @@ in the environment, in a document or in an event.  Only their paths do.
    in the restored /var/log/bko-holt holds it.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and
-    bko-rescue's unit has `-p LimitCORE=0`.
+    bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,
+    which reads a LUKS1 volume key, sets it in either mode, and wipes the
+    key and its HMAC states when done (ext-audit 006).
 11. **Files written where they're told** (`recovery-key-file OUT`,
     `report-bug -o OUT`): bko-rescue always names a new file in its `k/`
     or its run directory; under `BKO_HOLT_NO_COMMIT` both refuse an OUT

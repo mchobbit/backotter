@@ -205,9 +205,9 @@ Read from the code, so the protocol is built on what's there.
   again" with `--through close` would skip `restore` and boot a partial
   tree (J10).
 - **Found: two commands write wherever they're told.**
-  `recovery-key-file OUT` opens OUT with create and truncate, so OUT a
-  device would take the key's 32 bytes; `report-bug -o DEV` writes a
-  device as it is, by design.  Neither is a `--commit`.  Since ext-audit
+  `recovery-key-file OUT` opened OUT with create and truncate (before
+  ext-audit 004), so OUT a device took the key's 16 bytes; `report-bug
+  -o DEV` writes a device as it is, by design.  Neither is a `--commit`.  Since ext-audit
   004 both refuse a symbolic link to a regular file, and
   `recovery-key-file` a block device too (below, item 11).
 
@@ -1332,9 +1332,17 @@ in the environment, in a document or in an event.  Only their paths do.
     `recovery-key-file` refuses an OUT that is a symbolic link to a
     regular file (or to nothing) and one that is, or links to, a block
     device, before it reads the key, and checks the file it opened is the
-    one it looked at; `report-bug -o` refuses a link to a regular file.  A
-    new or existing regular file, a pipe, /dev/stdout and /dev/null are
-    written as before.
+    one it looked at; `report-bug -o` refuses a link to a regular file.
+    Both check what they opened: a regular file only as OUT's own (not a
+    link, the same dev and ino), anything else as it is.  A new or
+    existing regular file, a pipe, /dev/null, and /dev/stdout while
+    standard output is a pipe or a terminal are written as before;
+    /dev/stdout redirected to a file is refused (on Linux a link to that
+    file; on the BSDs and illumos its open gives that file, not the
+    name's own).  The block-device refusal doesn't see a disk that is a
+    character device (every disk on FreeBSD and DragonFly, the raw
+    /dev/rsd0c or /dev/rdsk/* nodes elsewhere): such an OUT is written as
+    any other character device is.
 12. **The LUKS2 headers a dump kept** are key material too: with an old
     passphrase, a header opens its volume.  `luks-headers` writes them
     only to a new 0700 DIR, each 0600 (open question 12); bko-rescue's DIR

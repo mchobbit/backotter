@@ -223,6 +223,33 @@ pub fn safe_name(name: &str, extra: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
 
+/// Whether NAME is a name LVM itself would give a volume group, logical
+/// volume or physical volume (lvm2's `validate_name`, without its reserved
+/// words): 1 to 127 bytes of ASCII letters, digits and `+_.-`, not `.` or
+/// `..`, and not starting with `-`.  So it is one path component under
+/// `RUN_DIR`, and never read as an option.
+pub fn safe_lvm_name(name: &str) -> bool {
+    name.len() <= 127
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && safe_name(name, b"+_.-")
+}
+
+/// Whether NAME can be a device-mapper or md name bko-holt puts in a path
+/// (`/dev/mapper/NAME`, `/dev/md/NAME`) and in argv: 1 to 127 bytes (the
+/// kernel's `DM_NAME_LEN` with its NUL), not `.` or `..`, no `/` or control
+/// byte, and not starting with `-`.  Any other byte (`:`, a space, UTF-8) is
+/// the source's and stays.
+pub fn safe_dev_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 127
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.bytes().any(|b| b == b'/' || b.is_ascii_control())
+}
+
 /// BUF filled from R as far as it goes; how much was read (less only at
 /// the end).
 fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -1143,6 +1170,84 @@ mod tests {
         assert!(!safe_name("", b"-_.+"));
         assert!(!safe_name("a/b", b"-_.+"));
         assert!(!safe_name("..", b"-_"));
+    }
+
+    /// LVM's own names pass (thin pool metadata, the pool spare, RAID
+    /// images, `+`), anything that could leave `RUN_DIR/lvm` or be read as
+    /// an option doesn't (ext-audit 001).
+    #[test]
+    fn lvm_names() {
+        let long = "v".repeat(127);
+        for ok in [
+            "vg0",
+            "vos-root",
+            "a+b",
+            "_x",
+            "pool_tmeta",
+            "lvol0_pmspare",
+            "lv_rimage_0",
+            ".x",
+            "x.",
+            "...",
+            long.as_str(),
+        ] {
+            assert!(safe_lvm_name(ok), "{ok}");
+        }
+        let too_long = "v".repeat(128);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "-vg",
+            "a/b",
+            "../x",
+            "../../../etc/x",
+            "a b",
+            "[lv_tmeta]",
+            "a\nb",
+            "a\0b",
+            "\u{e9}t\u{e9}",
+            too_long.as_str(),
+        ] {
+            assert!(!safe_lvm_name(bad), "{bad:?}");
+        }
+    }
+
+    /// Device-mapper and md names keep the source's bytes, `:` and spaces
+    /// too; a `/`, a control byte, `.`/`..` or a leading `-` don't pass.
+    #[test]
+    fn dev_names() {
+        let long = "d".repeat(127);
+        for ok in [
+            "cryptroot",
+            "luks-0f3c2a1e-6b1d-4c8e-9f00-123456789abc",
+            "vg0-root",
+            "host:0",
+            "my disk",
+            "\u{e9}t\u{e9}",
+            "a-",
+            ".x",
+            long.as_str(),
+        ] {
+            assert!(safe_dev_name(ok), "{ok}");
+        }
+        let too_long = "d".repeat(128);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "-x",
+            "--key-file=/x",
+            "a/b",
+            "../sda",
+            "a\nb",
+            "a\tb",
+            "a\0b",
+            "a\u{7f}",
+            too_long.as_str(),
+        ] {
+            assert!(!safe_dev_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

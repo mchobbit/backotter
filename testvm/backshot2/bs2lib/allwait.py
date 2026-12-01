@@ -106,7 +106,11 @@ if run.endswith("-lo"):   # (the leftovers set: its steps' rows, its tier 0's (R
             tail = [l[:240] for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()][-3:]
     except OSError:
         pass
-    out.update(lo_rows=[r.get("verdict") for r in rows_of(os.path.join(rd, "leftovers.jsonl"))],
+    lo = {}
+    for r in rows_of(os.path.join(rd, "leftovers.jsonl")):
+        if "id" in r:
+            lo[r["id"]] = r.get("verdict")   # (a step's last row: a set started again appends, as allrun's lrows reads it)
+    out.update(lo_rows=list(lo.values()),
                lo_t0_bad=sum(1 for v in t0.values() if v != "PASS"), log_tail=tail)
 print(json.dumps(out))
 '''

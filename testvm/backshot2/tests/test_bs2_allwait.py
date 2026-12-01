@@ -352,6 +352,26 @@ class LeftoversDied(unittest.TestCase):
             r = subprocess.run([sys.executable, "-I", "-", root, RUN], input=AW.PROBE, capture_output=True, text=True)
             self.assertNotIn("lo_rows", AW.state_of(r.stdout))
 
+    def test_probe_rerun_keys_rows_by_step(self):
+        """A set started again as the same RUN-lo (bs2 BackShot2All leftovers RUN twice)
+        appends: a step's last row is its verdict, as the report reads them (allrun's lrows
+        by id), so an earlier attempt's FAIL or rows can't make a set that died "done"."""
+        lo = RUN + "-lo"
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "runs", lo))
+            rows = [("L1", "FAIL")] + [(f"L{i}", "PASS") for i in (1, 2, 3)]
+            with open(os.path.join(root, "runs", lo, "leftovers.jsonl"), "w") as f:
+                f.write("".join(json.dumps({"id": i, "verdict": v}) + "\n" for i, v in rows))
+            r = subprocess.run([sys.executable, "-I", "-", root, lo], input=AW.PROBE, capture_output=True, text=True)
+            s = AW.state_of(r.stdout)
+            self.assertEqual(s["lo_rows"], ["PASS", "PASS", "PASS"])
+            self.assertEqual(AW.decide_lo(s, 9)[0], "died")
+            # Two attempts' rows of the first 5 steps are still 5 of 9.
+            with open(os.path.join(root, "runs", lo, "leftovers.jsonl"), "w") as f:
+                f.write("".join(json.dumps({"id": f"L{i}", "verdict": "PASS"}) + "\n" for i in list(range(1, 6)) * 2))
+            r = subprocess.run([sys.executable, "-I", "-", root, lo], input=AW.PROBE, capture_output=True, text=True)
+            self.assertEqual(AW.decide_lo(AW.state_of(r.stdout), 9)[0], "died")
+
 
 class RunStart(unittest.TestCase):
     def test_name(self):

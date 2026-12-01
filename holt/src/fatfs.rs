@@ -293,12 +293,22 @@ impl<'a> Volume<'a> {
     }
 
     /// The entries of directory DIR (the root when None), without `.`,
-    /// `..`, deleted entries and the volume label.
+    /// `..`, deleted entries and the volume label.  Err when DIR isn't a
+    /// directory, or is one at cluster 0 or 1 (damaged), or its chain is
+    /// broken.
     pub fn read_dir(&self, dir: Option<&Entry>) -> Result<Vec<Entry>, String> {
         let raw = match dir {
             None => self.root_bytes()?,
             Some(e) if !e.dir => return Err(format!("{} isn't a directory", e.name)),
-            Some(e) if e.cluster == 0 => self.root_bytes()?,
+            // Only `..` of a directory in the root says cluster 0, and
+            // `..` is skipped below: any other directory there is damaged,
+            // not the root again (ext-audit 012).
+            Some(e) if e.cluster < 2 => {
+                return Err(format!(
+                    "{}: a directory at cluster {}, which no directory has",
+                    e.name, e.cluster
+                ));
+            }
             Some(e) => self.read_chain(
                 e.cluster,
                 (DIR_ENTRIES_MAX as u64 * 32).div_ceil(self.cluster_bytes) + 1,
@@ -914,6 +924,62 @@ mod tests {
         // A first cluster the volume hasn't.
         e.cluster = 60_000;
         assert!(v.read_file(&e, 1 << 20).unwrap_err().contains("hasn't"));
+    }
+
+    /// ext-audit 012: a directory entry damaged to say cluster 0 (or 1)
+    /// is an error, not the root's entries again; its siblings still list
+    /// and read.
+    #[test]
+    fn a_directory_at_cluster_0_is_damaged() {
+        let base = fat16(
+            32768,
+            1,
+            "BACKOTTER",
+            &[dir(
+                "machines",
+                vec![
+                    dir("bad machine", vec![file("system.json", b"bad")]),
+                    dir("good machine", vec![file("system.json", b"good")]),
+                ],
+            )],
+        );
+        let src = MemSource(base.clone());
+        let vol = Volume::open(&src).unwrap();
+        let machines_dir = vol.find("machines").unwrap().unwrap();
+        let bad = vol.find("machines/bad machine").unwrap().unwrap();
+        let at = usize::try_from(vol.cluster_offset(machines_dir.cluster)).unwrap();
+        drop(vol);
+        for cluster in [0u16, 1] {
+            let mut img = base.clone();
+            // The short entry of "bad machine" in machines' cluster.
+            let off = (at..at + 512)
+                .step_by(32)
+                .find(|&off| {
+                    img[off + 11] == 0x10 && u32::from(le16(&img, off + 26)) == bad.cluster
+                })
+                .unwrap();
+            img[off + 26..off + 28].copy_from_slice(&cluster.to_le_bytes());
+            let src = MemSource(img);
+            let vol = Volume::open(&src).unwrap();
+            let machines_dir = vol.find("machines").unwrap().unwrap();
+            let names: Vec<String> = vol
+                .read_dir(Some(&machines_dir))
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            assert_eq!(names, ["bad machine", "good machine"]);
+            let entry = vol.find("machines/bad machine").unwrap().unwrap();
+            assert_eq!((entry.dir, entry.cluster), (true, u32::from(cluster)));
+            let err = vol.read_dir(Some(&entry)).unwrap_err();
+            assert!(err.contains("which no directory has"), "{cluster}: {err}");
+            assert!(vol.find("machines/bad machine/system.json").is_err());
+            let good = vol
+                .find("machines/good machine/system.json")
+                .unwrap()
+                .unwrap();
+            assert_eq!(vol.read_file(&good, 100).unwrap(), b"good");
+        }
     }
 
     /// The tree `img` holds, plus N more files in the root.

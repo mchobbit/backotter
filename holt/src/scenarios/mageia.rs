@@ -464,12 +464,17 @@ fn mageia_bios() {
 }
 
 /// The install.sh rewrite, run: `DrakX`'s one line naming another disk is
-/// made to name the new one, keeping its missing newline (or its newline);
-/// one naming it already, UEFI's plain grub2-install, something else, and
-/// no file at all are left alone (not even rewritten in place).
+/// made to name the new one by its /dev/disk/by-id link (a model-and-serial
+/// one before `wwn-`, never NVMe's `nvme-eui.` while another exists),
+/// keeping its missing newline (or its newline); one naming that link
+/// already, UEFI's plain grub2-install, something else, no file at all, a
+/// USB disk and a disk with no by-id link are left alone (not even
+/// rewritten in place).  The rescue's /dev/disk/by-id and the disk are
+/// stand-ins in a tree.
 #[cfg(target_os = "linux")]
 #[test]
 fn mageia_install_sh_rewrite_runs() {
+    use std::os::unix::fs::symlink;
     let b = mageia_plan(Kind::Bios).1;
     let cmd = b
         .stage(Stage::Boot)
@@ -479,9 +484,22 @@ fn mageia_install_sh_rewrite_runs() {
         .clone();
     let t = Tree::new("scn-mageia-install-sh");
     let target = t.p("/mnt/bko-target");
-    let script = cmd.argv[2].replace("/mnt/bko-target", &target.to_string_lossy());
+    let byid = t.p("/dev/disk/by-id");
+    let (vdb, other) = (t.p("/dev/vdb"), t.p("/dev/vda"));
+    t.file("/dev/vdb", "").file("/dev/vda", "");
+    let script = cmd.argv[2]
+        .replace("/mnt/bko-target", &target.to_string_lossy())
+        .replace("/dev/disk/by-id", &byid.to_string_lossy())
+        .replace("d=/dev/vdb;", &format!("d={};", vdb.to_string_lossy()));
+    assert!(script.contains(&*vdb.to_string_lossy()), "{script}");
     let f = t.p("/mnt/bko-target/boot/grub2/install.sh");
-    let run_on = |before: Option<&str>| -> Option<String> {
+    // LINKS: by-id names and whether each points at the disk (or another).
+    let run_on = |links: &[(&str, bool)], before: Option<&str>| -> Option<String> {
+        let _ = std::fs::remove_dir_all(&byid);
+        t.dir("/dev/disk/by-id");
+        for (n, ours) in links {
+            symlink(if *ours { &vdb } else { &other }, byid.join(n)).unwrap();
+        }
         let _ = std::fs::remove_file(&f);
         if let Some(b) = before {
             t.file("/mnt/bko-target/boot/grub2/install.sh", b);
@@ -495,24 +513,58 @@ fn mageia_install_sh_rewrite_runs() {
         assert!(st.success(), "{before:?}");
         std::fs::read_to_string(&f).ok()
     };
+    let link = |n: &str| format!("grub2-install {}", byid.join(n).to_string_lossy());
+    let qemu = [
+        ("virtio-bko-target", true),
+        ("virtio-bko-rescue", false),
+        ("wwn-0x5000c500deadbeef", true),
+    ];
     assert_eq!(
-        run_on(Some("grub2-install /dev/sda")).as_deref(),
-        Some("grub2-install /dev/vdb")
+        run_on(&qemu, Some("grub2-install /dev/sda")),
+        Some(link("virtio-bko-target"))
     );
     assert_eq!(
-        run_on(Some("grub2-install /dev/sda\n")).as_deref(),
-        Some("grub2-install /dev/vdb\n")
+        run_on(&qemu, Some("grub2-install /dev/sda\n")),
+        Some(link("virtio-bko-target") + "\n")
     );
-    for same in [
-        "grub2-install /dev/vdb",
-        "grub2-install",
-        "grub2-install --removable",
-        "grub2-install /dev/sda\ngrub2-install /dev/sdb\n",
-        "#!/bin/sh\ngrub2-install /dev/sda\n",
+    // The disk's own name now (the rescue's /dev/vdb) is no stable name.
+    assert_eq!(
+        run_on(&qemu, Some("grub2-install /dev/vdb")),
+        Some(link("virtio-bko-target"))
+    );
+    let nvme = [
+        ("nvme-eui.0025388b91b2c0a1", true),
+        ("nvme-nvme.144d-53333", true),
+        ("nvme-Samsung_SSD_980_S64DNX0R123456", true),
+        ("nvme-Samsung_SSD_980_S64DNX0R123456-part1", false),
+    ];
+    assert_eq!(
+        run_on(&nvme, Some("grub2-install /dev/nvme0n1")),
+        Some(link("nvme-Samsung_SSD_980_S64DNX0R123456"))
+    );
+    assert_eq!(
+        run_on(&[("nvme-eui.0025388b91b2c0a1", true), ("wwn-0x1", true)], Some("grub2-install /dev/sda")),
+        Some(link("wwn-0x1"))
+    );
+    assert_eq!(
+        run_on(&[("nvme-eui.0025388b91b2c0a1", true)], Some("grub2-install /dev/sda")),
+        Some(link("nvme-eui.0025388b91b2c0a1"))
+    );
+    let already = link("virtio-bko-target");
+    let usb = [("usb-SanDisk_Ultra_0101-0:0", true), ("ata-WDC_X", true)];
+    for (links, same) in [
+        (&qemu[..], already.as_str()),
+        (&qemu[..], "grub2-install"),
+        (&qemu[..], "grub2-install --removable"),
+        (&qemu[..], "grub2-install /dev/sda\ngrub2-install /dev/sdb\n"),
+        (&qemu[..], "#!/bin/sh\ngrub2-install /dev/sda\n"),
+        (&usb[..], "grub2-install /dev/sda"),
+        (&[("virtio-bko-rescue", false)][..], "grub2-install /dev/sda"),
+        (&[][..], "grub2-install /dev/sda"),
     ] {
-        assert_eq!(run_on(Some(same)).as_deref(), Some(same));
+        assert_eq!(run_on(links, Some(same)).as_deref(), Some(same), "{links:?}");
     }
-    assert_eq!(run_on(None), None);
+    assert_eq!(run_on(&qemu, None), None);
 }
 
 /// LUKS2 with a plain /boot (`DrakX`'s encrypted layout, and `BackShot1`'s on

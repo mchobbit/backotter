@@ -454,17 +454,33 @@ Chopin): every test passes and no golden plan moved
   on UEFI.
 - **BIOS install.sh (Decision 11):** after `grub2-install --target=i386-pc
   DISK`, `mageia_install_sh` (load/commands.rs) rewrites
-  `/boot/grub2/install.sh` to `grub2-install DISK` only when it is the
-  one-line `grub2-install /dev/…` form and names another device; GNU
-  `sed -i` on line 1, so a missing final newline stays missing. UEFI's plain
-  `grub2-install`, a `--removable` form, more than one line, the same disk,
-  or no file are left alone (`mageia_install_sh_rewrite_runs` runs the
-  command on each). DISK is the name load installed GRUB on (`/dev/vdb`,
-  `/dev/nvme0n1`), the rescue system's: the same machine's own name for it
-  unless the rescue's disks take an earlier letter, which the plan note
-  says ("a disk the restored machine names otherwise needs it edited").
-  *Check* for whoever first runs a BIOS Mageia: that detectloader reads the
-  rewritten line (M3 couldn't, no BIOS guest, Decision 10).
+  `/boot/grub2/install.sh` to `grub2-install LINK` only when it is the
+  one-line `grub2-install /dev/…` form; GNU `sed -i` on line 1, so a
+  missing final newline stays missing. DISK is the rescue system's name
+  (`/dev/vdb`, `/dev/sdb`), which the restored machine can give another
+  disk or none (the stick and the backup drive enumerate beside the
+  internal disk in the rescue; both reviews of M3/M8 found M3's bare DISK
+  could point a later GRUB update at the stick), so LINK is DISK's
+  `/dev/disk/by-id/` link, read in the rescue when the command runs: a
+  model-and-serial one (`ata-`, `scsi-`, `virtio-`, `nvme-` other than
+  `nvme-eui.`/`nvme-nvme.`) first, then `wwn-`, then `nvme-eui.`. A USB
+  disk (any `usb-` link), a disk with no such link, UEFI's plain
+  `grub2-install`, a `--removable` form, more than one line, a line naming
+  LINK already, or no file are left alone, with a log line saying why
+  (`mageia_install_sh_rewrite_runs` runs the command on each, against a
+  stand-in by-id directory). Left alone, the line names the source's disk,
+  which is right when the restore goes back to the same machine; the plan
+  note says so.
+- **detectloader takes a by-id path (*Check* settled from the DVD's
+  drakxtools-backend-18.80-1.mga10, 2026-12-01):** `read_grub2_install_sh`
+  (bootloader.pm:414-423) takes the first `m!(/dev/\S+)!`, so the whole
+  link; `bootloader::read` hands it to `partition_table::raw::typeOfMBR`
+  (bootloader.pm:316; raw.pm:60), which opens `devices::make($dev)`, and
+  `make` (devices.pm:136-144) returns an existing path as it is (it only
+  `mknod`s missing names), so the open follows the symlink to the disk's
+  MBR. grub2-install itself resolves the link. Still to see on a running
+  BIOS Mageia: a GRUB update with `updtrans` re-running the rewritten line
+  (no BIOS guest, Decision 10).
 - **`grub2-efi`** in `grub_efi_packages` (so `loader.package` is
   `grub2-efi` on UEFI; `grub2` stays out of the BIOS list), and
   `grub2-efi`, `bootloader-utils`, `kernel-desktop-latest` and

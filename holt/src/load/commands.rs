@@ -1031,14 +1031,23 @@ echo \"$d: its last 4 KiB is a NILFS2 superblock (the last partition's, which en
 put '\\000\\000' || exit; trap 'put 44; exit 1' HUP INT TERM; \"$@\"; r=$?; trap - HUP INT TERM; put 44 || r=1; exit \"$r\"";
 
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
-/// BIOS GRUB was just installed (docs/design/mageia.md, decision 11).
-/// `DrakX` writes it as the one line `grub2-install /dev/X`, and
-/// grub2-common's %posttrans runs it again after each GRUB update, when
-/// detectloader finds GRUB in X's MBR: restored as it was, it names the
-/// source's disk, so on renamed hardware the update leaves the MBR's GRUB
-/// old (or puts GRUB on whichever disk has that name now).  Only that
-/// one-line form is touched, and only when it names another device;
-/// UEFI's plain `grub2-install`, a missing file or anything else stays.
+/// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by
+/// a name the restored machine gives it too.  `DrakX` writes it as the one
+/// line `grub2-install /dev/X`, and grub2-common's %posttrans runs it again
+/// after each GRUB update, when detectloader finds GRUB in X's MBR:
+/// restored as it was, it names the source's disk, so on renamed hardware
+/// the update leaves the MBR's GRUB old (or puts GRUB on whichever disk has
+/// that name now).  DISK itself is the rescue system's name, which the
+/// restored machine can give another disk (the stick or the backup drive
+/// took an earlier letter here), so what's written is DISK's
+/// `/dev/disk/by-id/` link, read when this runs: a model-and-serial one
+/// (`ata-`, `scsi-`, `virtio-`, `nvme-`) first, then `wwn-`, then NVMe's
+/// `nvme-eui.`.  A USB disk (a `usb-` link), or one with no such link, is
+/// left alone, as are all but that one-line form (UEFI's plain
+/// `grub2-install`, a missing file) and a line naming that link already.
+/// detectloader takes the link: `read_grub2_install_sh` takes any
+/// `/dev/\S+`, and `typeOfMBR` opens it through `devices::make`, which
+/// returns an existing path as it is.
 fn mageia_install_sh(t: &str, disk: &str) -> Cmd {
     let (f, d) = (
         shell_quote(&format!("{t}/boot/grub2/install.sh")),
@@ -1047,9 +1056,15 @@ fn mageia_install_sh(t: &str, disk: &str) -> Cmd {
     Cmd::new(&[
         "sh",
         "-c",
-        &format!("f={f}; d={d}; [ -f \"$f\" ] && [ \"$(wc -l < \"$f\")\" -le 1 ] && grep -qx 'grub2-install /dev/[^ ]*' \"$f\" || exit 0; grep -qxF \"grub2-install $d\" \"$f\" || sed -i \"1s|^grub2-install /dev/[^ ]*\\$|grub2-install $d|\" \"$f\""),
+        &format!("f={f}; d={d}; [ -f \"$f\" ] && [ \"$(wc -l < \"$f\")\" -le 1 ] && grep -qx 'grub2-install /dev/[^ ]*' \"$f\" || exit 0; \
+r=$(readlink -f \"$d\") && [ -n \"$r\" ] || exit 0; b=/dev/disk/by-id; s=; \
+for l in \"$b\"/usb-*; do [ -L \"$l\" ] && [ \"$(readlink -f \"$l\")\" = \"$r\" ] || continue; echo \"$d is a USB disk: $f left naming the source's disk\"; exit 0; done; \
+for g in 'ata-*' 'scsi-*' 'virtio-*' 'nvme-*' 'wwn-*' 'nvme-eui.*'; do for l in \"$b\"/$g; do [ -L \"$l\" ] && [ \"$(readlink -f \"$l\")\" = \"$r\" ] || continue; \
+case $g:${{l##*/}} in nvme-\\*:nvme-eui.*|nvme-\\*:nvme-nvme.*) continue;; esac; case $l in *[!A-Za-z0-9._:+/-]*) continue;; esac; s=$l; break 2; done; done; \
+[ -n \"$s\" ] || {{ echo \"$d has no /dev/disk/by-id name: $f left naming the source's disk\"; exit 0; }}; \
+grep -qxF \"grub2-install $s\" \"$f\" || sed -i \"1s|^grub2-install /dev/[^ ]*\\$|grub2-install $s|\" \"$f\""),
     ])
-    .why(format!("Mageia: /boot/grub2/install.sh, which grub2-common's updates run, made to name {disk}, where GRUB is now, not the source's disk"))
+    .why(format!("Mageia: /boot/grub2/install.sh, which grub2-common's updates run, made to name {disk}, where GRUB is now, by its /dev/disk/by-id name, not the source's disk"))
 }
 
 /// `dd` writing COUNT blocks of BS zero bytes to DEV, SEEK blocks in.
@@ -6541,7 +6556,7 @@ impl Builder<'_> {
                 if mageia {
                     if let Some(d) = self.grub_bios_devices().first() {
                         out.push(mageia_install_sh(&t, d));
-                        self.notes.push(format!("Mageia: /boot/grub2/install.sh, which grub2-common's update runs again, names the disk GRUB went on, {d} as this system calls it (decision 11 of docs/design/mageia.md); a disk the restored machine names otherwise needs it edited"));
+                        self.notes.push(format!("Mageia: /boot/grub2/install.sh, which grub2-common's update runs again, names the disk GRUB went on, {d} here, by its /dev/disk/by-id name (decision 11 of docs/design/mageia.md); a USB disk, or one with no such name, leaves it naming the source's disk, which needs editing if the restored machine names that disk otherwise"));
                     }
                 }
                 self.remake_grub_cfg(&t, &mut out);

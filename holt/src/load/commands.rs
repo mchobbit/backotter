@@ -8932,6 +8932,9 @@ impl Builder<'_> {
 /// whose root is ROOT, made from outside the chroot by bko-holt itself: a
 /// link on the way is followed inside ROOT, as a chroot would, and what is
 /// in the log's place is replaced, never written through (ext-audit 003).
+/// A ROOT with a link on its way is refused, and a DIR that leads into
+/// ROOT's /dev, /proc, /sys or /run (the rescue host's own while this
+/// stage binds them in) gets no copy.
 pub(crate) fn log_copy(root: &str, dir: &str) -> Cmd {
     let exe = std::env::current_exe()
         .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());

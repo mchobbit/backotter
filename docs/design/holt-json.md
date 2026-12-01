@@ -307,14 +307,18 @@ RUN_DIR.
    makes, and an LV's node one `/dev/mapper` name LVM gives its own VG; a
    btrfs UUID is one word under `RUN_DIR/btrfs`; an md or LUKS name is one
    word under `/dev/md` or `/dev/mapper`, never an option; a file a step
-   writes is absolute, without `..`, and regular),
-   and a write from outside the chroot refuses a symbolic link at the file
-   or its directory (a link higher up is followed).  The log's copy into
+   writes is absolute, without `..`, and regular), and a file a step
+   writes from outside the chroot refuses a symbolic link at the file or
+   its directory (a link higher up is followed).  The log's copy into
    the restored `/var/log/bko-holt` (`log-copy`) follows each link on the
    way inside the target, as a chroot would (`/var/log -> /persist/log` is
    the target's `/persist/log`), and replaces whatever is in the place of
-   that directory or of a file of the log, never writing through it; its
-   `SELinux` labeller leaves the log alone when the path leaves the target.
+   that directory or of a file of the log, never writing through it; the
+   root it starts from (an ostree stateroot, Ubuntu Core's `system-data`)
+   must have no link on its way, and a link into the target's `/dev`,
+   `/proc`, `/sys` or `/run` (the host's own while the boot stage binds
+   them in) gets no copy, only a line saying so; its `SELinux` labeller
+   leaves the log alone when the path leaves the target.
    That is the line the
    fixes for the external audit of 2026-12-01 hold to (ext-audit 001-003).
 

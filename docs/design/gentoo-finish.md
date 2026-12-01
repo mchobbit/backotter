@@ -1,0 +1,412 @@
+# Gentoo support: the finishing plan
+
+2026-12-01. Not yet approved. docs/design/gentoo.md (approved 2026-11-12)
+built G1-G7, and BackShot1 has since passed twice on the A100: systemd with
+LVM on LUKS2, run `gentoo-2.18-20261127-203852`, and OpenRC on btrfs, run
+`gentoo-2.18-20261201-140722`. This plan covers what that spec left out or
+left untested, ranked by what Gentoo users actually run and by the risk to
+restore fidelity ([[restore-fidelity-first]]). It also fixes the
+bookkeeping that has gone stale.
+
+**Conventions.** est. marks an estimate. *Check* marks a fact to settle
+before the code that depends on it. Code references are to local `main` at
+8172f8fe. "Refused" means `load` stops with a message naming the setup.
+"Untested" means it is claimed, but only a unit test or scenario covers it.
+"Missing" means there is no refusal and no test: the generic path runs
+silently. GF1-GF11 are the milestones and D1-D12 the decisions. The
+estimates use gentoo.md's scale: its 4.75 d (est.) of G1-G7 were all done
+on 2026-11-12, so a day here is a unit of work, not a calendar day.
+
+## Summary
+
+- **First, four ways a Gentoo restore can come back wrong without failing.**
+  - The initramfs comes back 0600 where the source had 0644. That is excused
+    in the judges, not fixed.
+  - The no-install.conf fallback picks dracut without checking that dracut
+    is installed.
+  - Secure Boot with the owner's own keys gets an unsigned GRUB and no word
+    about it.
+  - The ESP falls back to `/boot/efi` on a system whose fstab says `/efi`,
+    when /efi wasn't mounted at the dump (only a warning today).
+
+  Each becomes a fix or a refusal (GF1).
+- **Then the boot setups the handbook teaches that bko-holt refuses, or
+  has never run:**
+  - systemd-boot (`layout=bls`), the handbook's Alternative 1 (GF5);
+  - OpenRC with LUKS, the common hand-encrypted install: not refused, but
+    non-systemd dracut over LUKS has no guest anywhere (GF6a), and BackShot1
+    can only run it attended (GF6b);
+  - ugrd, the other generator that satisfies the dist-kernel's `+initramfs`
+    (GF7);
+  - the prebuilt `generic-uki`, which needs no rebuild at all (GF8).
+
+  Each one gets a guest, joins HoltTest1 1G, and gets a SticTest1 entry.
+- **Close the coverage hole of the 2026-12-01 run.** OpenRC on btrfs exists
+  only as that one A100 run. It gets a golden corpus row from the run's own
+  dump (GF2) and a `gentoo-btrfs` guest (GF4). The guest also carries what
+  every long-lived Gentoo has and no guest has: several kernels, installkernel's
+  `.old` copies, `intel-microcode`'s early image, and the default `compat`
+  layout. The first Thinkpad had the `.old` copies and microcode when it
+  passed on 2026-11-12, but that machine is gone.
+- **BackShot1's hand-run workaround becomes a feature.** The detached
+  phase 1 becomes `phase1 --detach`, and the btrfs subvolume set gets
+  checked (GF3). The two A100 backups rejoin BackShot1All (GF9).
+- **Out of scope, as before:** ZFS, shim, genkernel, efistub, split-usr,
+  `ID_LIKE=gentoo`, and dracut-built UKIs. ZFS and split-usr are now refused
+  at plan time instead of failing silently or at run time (D4).
+- ~9.25 d in all (est.), with ~5 d of it a core set (D1). The user's
+  hands are needed only for GF9's BackShot1All rows and the optional A100
+  installs (D8).
+
+## Where it stands
+
+| Variant | Real boot covered by | Status |
+|---|---|---|
+| OpenRC, LVM (ext4 / + XFS /home), ESP /efi, dracut, `gentoo-kernel-bin`, installkernel `grub` | guest `gentoo` (1G, SticTest1, corpus, GuestTest2, BS2); first Thinkpad 2026-11-12 | tested |
+| systemd, LUKS2 > LVM, ESP as /boot, `kernel-KV` names | guest `gentoo-systemd` (same families); A100 2026-11-27 | tested; the A100 run is recorded only in memory |
+| OpenRC, btrfs `@`/`@home`, ESP /efi | A100 2026-12-01 and its QEMU rehearsal only | no guest, no 1G, no SticTest1, no corpus row |
+| `.old` copies, `*-uc.img` microcode | the first Thinkpad's BackShot1 only (`gentoo-2.18-20261112-185749`; gentoo.md:250-251, 263), a machine since gone; scenario tree scenarios.rs:3649-3654, 3825 | real boot once; no regression guest |
+| `compat` layout; no install.conf; several kernels; a kernel with no `/lib/modules`; `kernel-KV.old`; `none` | scenarios only (scenarios.rs:3864-3906, 3939-4160) | untested |
+| `gentoo-kernel` (source-built), `gentoo-sources`, OpenRC+LUKS (non-systemd dracut's `crypt`: no guest of any distribution has it), BIOS GRUB | nothing | missing |
+| systemd-boot `bls`, ugrd, UKIs, shim, genkernel, `/lib/modules/K/initrd` | load refusals, asserted at scenarios.rs:3839-3888 | refused |
+| ZFS root, musl, split-usr | nothing refuses them | out of scope by the spec, but not enforced |
+
+## What's left
+
+### Restore fidelity: things load gets wrong quietly
+
+1. **The initramfs mode.**
+   - `DRACUT_ONE_IMAGE` (holt/src/load/commands.rs:1015-1023) runs
+     `dracut --force` with dracut's umask 077, so the image comes back 0600
+     where installkernel left 0644. Nothing records or puts back the old
+     mode or owner.
+   - It is excused instead of fixed: `testvm/holttest1d/judge.py:283-285`
+     allows it by the regex `^boot/initramfs-[^/]*-gentoo[^/]*\.img$`
+     (judge-test.py's `FsGentoo`, :1427-1440, pins it), and
+     BackShot1's `bs1-manifest:74` already treats every `boot/initramfs-*`
+     as expected to change.
+   - So a hand-built kernel whose LOCALVERSION lacks `-gentoo` would show
+     up as an fsmeta FAIL.
+2. **The dracut fallback doesn't check for dracut.** With no install.conf,
+   initramfs-* in /boot and no genkernel, dump says `dracut`
+   (holt/src/boot.rs:1005-1007). Then:
+   - if dracut is installed but the image came from something else (a
+     hand-made cpio, better-initramfs, ugrd without installkernel), load
+     replaces the owner's image with a host-only dracut one
+     (commands.rs:7863-7882);
+   - if dracut isn't installed, the boot stage fails at run time.
+3. **Secure Boot without shim.**
+   - The Gentoo Secure Boot wiki leads with the owner's own keys (sbctl,
+     `SECUREBOOT_SIGN_KEY`). *Check* the wiki's current order before D3.
+   - `firmware.secure_boot` is read (holt/src/efi.rs:336), but nothing in
+     holt/src/load/ reads it.
+   - Such a system gets an unsigned `grub-install` with no refusal and no
+     note, and won't boot under Secure Boot. Only `via_shim` is refused
+     (commands.rs:6559-6561).
+   - The same holds for every other Linux whose dump has `secure_boot` true
+     and no shim (Arch with sbctl, say): a generic gap that GF1 closes on
+     Gentoo only, unless D3 says otherwise.
+4. **The ESP fallback.**
+   - With no ESP in the dump (only warned at report.rs:1427), the UEFI GRUB
+     arm falls back to `--efi-directory=/boot/efi` (commands.rs:6717-6723),
+     whatever fstab says.
+   - On a Gentoo whose fstab says `/efi`, the plan names the wrong place and
+     the backup lacks the ESP's files.
+   - The dump warning at report.rs:1421-1433 doesn't cover an unmounted
+     vfat `/boot`, which is `gentoo-systemd`'s layout.
+5. **A false note.** `initrd_generator=none` notes that "the kernels boot
+   without one" (commands.rs:7887) even when /boot still has initramfs-*
+   images that grub.cfg names.
+6. **Out of scope, but not enforced.**
+   - A ZFS root on Gentoo plans dracut plus the generic ZFS path; no Gentoo
+     arm refuses it.
+   - split-usr fails at run time at the os-prober bind (gentoo.md:658).
+   - musl has no marker in the plan at all.
+7. **genkernel leftovers.** `kernel-genkernel-x86_64-K` and
+   `initramfs-genkernel-x86_64-K` match `kernels_json`'s prefixes
+   (boot.rs:766-797) and parse as a kernel `genkernel-x86_64-K`. Low
+   severity; this goes into GF1 only if it is a one-line skip.
+
+### Coverage: claimed, but never on a real boot
+
+8. **OpenRC on btrfs.**
+   - `gentoo.sh:100-114` lets only `GENTOO_METAL=yes` take `efi-btrfs`, and
+     no make-bootstrap case or `rebuild-one.sh` line has it.
+   - Nothing in Test2 regresses grub.cfg's `/@/boot/vmlinuz-K` with
+     `rootflags=subvol=@`, the initramfs's `btrfs` module, or the missing
+     OpenRC `lvm` service.
+9. **What a long-lived Gentoo carries.**
+   - Several kernels: the dist-kernel keeps old slots until depclean.
+   - `.old` copies. The first Thinkpad had them (`emerge --config`,
+     gentoo.md:250-251) and its BackShot1 passed, but that machine is gone,
+     and neither A100 install nor any guest has them.
+   - `intel-uc.img` and `amd-uc.img`. The first Thinkpad had microcode too
+     (gentoo.md:263). They are in the scenario tree
+     (scenarios.rs:3649-3654) but nothing asserts on them, and the guests
+     and the metal path leave microcode out (`testvm/bootstrap/gentoo.sh:90`,
+     :110).
+   - The `compat` layout, which a bare `installkernel` writes (70-r1: no USE
+     flag on by default).
+   - No install.conf.
+
+   Both guests are fresh installs with one kernel and installkernel `grub`.
+10. **Kernels other than `gentoo-kernel-bin`.** `gentoo-kernel` and
+    `gentoo-sources` have never been on a guest. `gentoo-sources` gets no
+    USE clue (boot.rs:1017), which is only evidence text. `gentoo-kernel`
+    installs the same files through the same installkernel as `-bin`; a
+    hand-built `gentoo-sources` kernel (`make install`) with dracut is the
+    handbook's manual path and differs only in its KV (`-gentoo`, no
+    `-dist`) and its modules. Neither gets a milestone: D11 decides.
+11. **OpenRC with LUKS.**
+    - Missing in holt: no guest, and no reader for `/etc/conf.d/dmcrypt`.
+      No guest of any distribution has dracut's non-systemd `crypt` module
+      over a LUKS root (Void's are plain or ZFS), so load's host-only
+      dracut in a chroot over LUKS is untested on that path everywhere.
+    - Missing in BackShot1: dracut without its systemd module is family A,
+      attended (`bs1-luks`:1446-1453; bs1-luks-unattended.md:80), and
+      `gentoo-bootstrap.sh:184-188` refuses OpenRC with LUKS.
+    - The only plan for it is the contingency `rd.luks.key=PATH:LABEL=…` in
+      /etc/default/grub (bs1-luks-unattended.md:356-358), which would serve
+      Void too.
+
+### Refused, though the handbook teaches them
+
+12. **systemd-boot, `layout=bls`** (commands.rs:7846-7850).
+    - The generic `bootctl install --no-variables` arm exists
+      (commands.rs:6826-6836), and EndeavourOS runs it.
+    - Built already: dump reads loader.conf and the entries
+      (`systemd_boot_json`, boot.rs:458-470) and lists the kernels and
+      initrds the entries name under `/MACHINE-ID/KVER/` (`esp_inventory`,
+      boot.rs:308-350), as Aeon's and EndeavourOS's need.
+    - Missing: the kernels there aren't in `boot.kernels.installed`, which
+      `gentoo_initramfs`'s dracut loop walks (commands.rs:7870-7882), and no
+      arm writes dracut's image to `ESP/MACHINE-ID/K/initrd`.
+13. **ugrd** (commands.rs:7888). It is stable on amd64 (2.2.0; *check*
+    the tree's version on GF7's guest), one of the
+    two generators that satisfy the dist-kernel's `+initramfs`, and built
+    for LUKS and btrfs. It is detected (boot.rs:950-1006) and named in
+    `PACKAGES` (holt/src/boot/packages.rs:547), but has never been run.
+14. **UKIs** (commands.rs:7842-7845).
+    - `generic-uki` is pre-signed and host-agnostic: keeping the restored
+      UKI and making the entry is enough, which is KDE Linux's shape
+      (holt/src/load/kdelinux.rs:175-213). That arm is built but KDE Linux's
+      guest still waits for its K1 rebuild, so it is no proven precedent yet.
+    - dracut- and ukify-built UKIs are host-only, but host-only UKIs are not
+      new: Arch's mkinitcpio UKIs (command line from `/etc/kernel/cmdline`)
+      are remade by load's mkinitcpio arm and passed BackShot1 on the A100
+      2026-11-18 (memory arch-backshot1).
+
+### Bookkeeping that has gone stale
+
+15. **Run records.**
+    - The A100's systemd PASS (`gentoo-2.18-20261127-203852`) isn't in the
+      repo: backshot1/README.md:800 still says "Not yet run on the A100",
+      and gentoo.md's "Gentoo on the A100" (:419-516) has only the
+      rehearsal. gentoo.md:583-584 says the same of OpenRC on btrfs, stale
+      since its 2026-12-01 PASS (README.md:867-870 has it).
+    - gentoo.md:3-8 and 40-41, Decision 7 and holt/README.md:126-128 still
+      say "the Thinkpad runs it". The A100 now runs Vanilla OS.
+    - Memory `gentoo-support.md` is stale the same way.
+16. **BackShot2.** gentoo.md:660 says BackShot2 on Gentoo comes "later", but
+    bs2-all.md:69 lists `gentoo` and `gentoo-systemd`, and
+    `bs2all-20261128-101037` ran their tier 1 and 2 cases. *Check* their
+    results from the run's own report (not found under ~/backotter-work on
+    the Mac); that run's fixes are paused and a full rerun is approved
+    (memory img-speedups), so the write-up should take the rerun's.
+17. **BackShot1All.** bs1-all.md:264-270 still lists Gentoo as a dropped row.
+    mybig512 now holds both A100 backups.
+18. **Test2.**
+    - `testvm/test2/estimates.tsv:126,128` (holt) and :187-188 (guest) are
+      G2b-era placeholders.
+    - The corpus rows (`holt/tests/corpus/index.tsv:39-40`) are holt-0.2.4
+      dumps.
+    - Neither guest has a recorded image-state.
+    - Whether `ping` gained its file capability after the first real update
+      (gentoo.md:318-320) is unchecked.
+19. **BackShot1 tooling.**
+    - Phase 1 on the A100 had to be run by hand (`systemd-run`, or `setsid
+      nohup` on OpenRC) because the controller runs it in the foreground
+      over SSH (`backshot1:262-264`).
+    - The first OpenRC try failed because its ad-hoc log was in /root
+      (README.md:870-872).
+    - Nothing compares btrfs subvolume sets. bs1-verify's only btrfs check,
+      space (bs1-verify:402), runs inside its ostree branch, so a plain
+      btrfs system gets none; the 2026-12-01 run's notes flag a nested
+      `/srv` subvolume nothing checked (memory gentoo-a100-backshot1).
+    - `gentoo-bootstrap-qemu.sh`'s two rehearsals run only on demand. The
+      binhost moves daily (gentoo.md's Risks), so the metal path can break
+      between A100 installs with nothing to say so.
+
+## Pieces to build (ordered, est.)
+
+Changes to bko-holt source go through High subagents, one per milestone
+([[effort-max-when-it-pays]]). Every run goes through `testvm/pick-host`.
+
+| # | Piece | Done when | Effort |
+|---|---|---|---|
+| GF1 | **bko-holt fidelity fixes.** (a) `DRACUT_ONE_IMAGE` reads the image's mode and owner (`stat -c '%a %u:%g'`) before dracut and puts them back after, then the judge.py:283-285 rule and its judge-test.py:1427-1440 cases go (D2). (b) The fallback says `dracut` only if dracut is installed (`has("dracut")`), else `unknown` and a refusal naming it. (c) A Gentoo dump with `firmware.secure_boot` true and not `via_shim` is refused (D3). (d) On Gentoo, a missing ESP whose fstab names one is a problem, not a fallback to /boot/efi; the dump warning also covers an unmounted vfat `/boot`. (e) The `none` note says what it saw when /boot still has images. (f) Plan-time refusals on Gentoo for a ZFS root and for split-usr (`/bin` not a link into /usr); a musl CHOST gets a note "untested" (D4). Scenario tests for each; re-bless `gentoo` and `gentoo-systemd`'s golden plans | `cargo test` passes; the scenario's plan chmods back to the source's mode; HoltTest1 1G (`gentoo`, `gentoo-systemd`) PASSes on two hosts with the judge rule gone and 0 fsmeta differences; no other system's golden plan changes | 0.75 d |
+| GF2 | **Corpus and scenarios from the A100 runs.** `bs1-gentoo-btrfs` and `bs1-gentoo-luks` corpus rows from the two runs' bs1-backup dumps, as `bs1-slackware-current` was (corpus README:590-611). A btrfs-subvolume Gentoo scenario in scenarios.rs (`kernel-KV` already has one, scenarios.rs:4010-4033). Re-dump `gentoo` and `gentoo-systemd` at the current holt. *Check* whether the run directories on the Mac hold the dumps, or whether mybig512 must be read | two corpus builds give the same sha256; leak scans are 0 on both hosts and the Mac; the btrfs plan has `/@/boot` and `rootflags=subvol=@` through grub-mkconfig, dracut's `btrfs` module and the `/efi` grub-install | 0.3 d |
+| GF3 | **BackShot1 tooling.** `phase1 --detach` in `backshot1` and `bs1-backup`, on bs1-restore's pattern (:60-76: `setsid -f`, or `daemon` on FreeBSD; output and exit file in `/run/backotter/`), polled by the controller, which prints `RUN=`; then `cycle` uses it. bs1-backup records `btrfs subvolume list -a /` (nested ones too) and bs1-verify compares the set (paths and read-only flags, not IDs) outside the ostree branch, and skips it when the baseline has no record (every backup on mybig512 predates it). This changes verify for every btrfs BackShot1, not only Gentoo's. README notes beside phase 2's. *Check* whether `bs1-qemu.py` drives phase 1 through `backshot1` or calls bs1-backup itself | `test_bs1_*.py` pass, with a case for a baseline without the record; `bs1-qemu.py` on `gentoo` (OpenRC) and `ubuntu26-uefi` (systemd) PASS with `--detach` and an SSH drop forced mid-phase 1; one on a btrfs guest (`fedora44-uefi`; *check* its layout) PASSes with the subvolume check, and a deliberately missing subvolume fails verify | 0.6 d |
+| GF4 | **`gentoo-btrfs` guest** (D5). OpenRC, `efi-btrfs` (open gentoo.sh:100-114's gate to `GENTOO_METAL=no`, plus the layout in `bootstrap/common.sh`), installkernel with `dracut` only, so `layout=compat` with grub-mkconfig run by the build; two `gentoo-kernel-bin` slots (*check* that the pinned tree has two versions with binary packages); `emerge --config` for `.old` copies; `sys-firmware/intel-microcode[initramfs]`. `make-bootstrap.sh` case, `rebuild-one.sh`, rebuild-inputs, `classes.json` (G, uefi), `holt/spec.json`, `guest/spec.json`, `ram-sizes.tsv`, `estimates.tsv`, golden corpus, `stictest1/gentoo-btrfs` with a btrfs fixture (`stic/manifests.json`, `limits.json`, check-manifests' count), the vm-store, a GuestTest1 grade | built on one host and matching on a second by SHA-256; boots alone; `vm-update --try` ok; SticTest1 0 FAIL on two hosts for both archivers; HoltTest1 1G PASS on two hosts, with both kernels' images remade, the `.old` note, `intel-uc.img` unchanged and listed by the restored grub.cfg; `bs1-qemu.py` PASS with GF3's subvolume check | 1.25 d |
+| GF5 | **systemd-boot (`layout=bls`).** dump: the entries and the `/MACHINE-ID/KVER/` files they name are read already (boot.rs:308-350, 458-470); what is new is Gentoo's kernel list from them (version, `modules_installed`, the initrd's path), so `gentoo_initramfs` can walk it. load: a `bls` arm in `gentoo_initramfs` that runs `DRACUT_ONE_IMAGE` onto `ESP/MACHINE-ID/K/initrd`, then the generic `bootctl install --no-variables` (commands.rs:6826-6836) and the NVRAM entry; a source whose `/etc/machine-id` isn't the ESP directory's name is refused; `grub` stays as now. Guest **`gentoo-sdboot`**: systemd, `installkernel[dracut,systemd,systemd-boot]`, ESP at /efi, ext4 root, no LVM. The same registrations as GF4 | as GF4 (no bs1-qemu); the restored ESP's entries and images have the source's names; firmware boots `systemd-bootx64.efi`; the machine-id refusal has a scenario | 1.25 d |
+| GF6a | **OpenRC with LUKS, by dracut: holt and the guest.** Guest **`gentoo-luks`**: OpenRC, LUKS2 holding vg0 (ext4 /, XFS /home), ESP /efi, dracut's `crypt` without systemd, `rd.luks.uuid` in /etc/default/grub, key file in the initramfs, plus a second LUKS volume opened by OpenRC's `dmcrypt` from `/etc/conf.d/dmcrypt` (its key file on /). holt: a dump reader for `/etc/conf.d/dmcrypt`, so load checks that every device and key file it names is in the restored layout and backup | as GF4; after HoltTest1's restore the remade image has dracut's `crypt` module and no `systemd`, unlocks / by its key file, and OpenRC's `dmcrypt` opens the second volume; a scenario refuses a dmcrypt line naming a device the layout lacks | 1 d |
+| GF6b | **OpenRC with LUKS: BackShot1.** A non-systemd dracut drive-unlock family in `bs1-luks` (`rd.luks.key=PATH:LABEL=mybig512` through /etc/default/grub and grub-mkconfig, for Void too; bs1-luks-unattended.md's contingency). *Check* first how verify can tell the drive's key opened it: OpenRC has no journal, so likely a dracut hook writing `/run/backshot1-unlock`, as families D and E do. `gentoo-bootstrap.sh --layout luks-efi` and its rehearsal only with D8's second option (+0.25 d) | `test_bs1_luks.py` cases for the family; `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS, the restored system opened by the drive and asking without it; bs1-adopt run twice changes nothing | 0.75 d |
+| GF7 | **ugrd.** A load arm in the chroot, once per kernel: `ugrd --kver K /boot/initramfs-K.img`. *Check* first, on the guest, how ugrd validates against the running system from a rescue chroot (its host-only checks read mounts and `/proc/cmdline`), and which of its options keep the source's config. Guest **`gentoo-ugrd`** (D6): OpenRC, LUKS2 holding btrfs `@`/`@home`, ESP /efi, installkernel `[ugrd,grub]` | as GF4; the image that ugrd remade unlocks the restored LUKS by key file and mounts `@` | 1.5 d |
+| GF8 | **UKIs** (D7). The `uki` layout with `uki_generator=none` and `gentoo-kernel-bin[generic-uki]`: keep the restored `ESP/EFI/Linux/*.efi` and make the NVRAM or systemd-boot entry, as KDE Linux's load does; `dracut` and `ukify` stay refused. Guest **`gentoo-uki`** (systemd-boot + generic-uki), built from GF5's build with a different USE | as GF5; the UKI is byte-identical after the restore, no `bootctl install` or `grub-install` is planned over it unless the source had that loader, and the firmware boots it by the restored entry | 1 d |
+| GF9 | **BackShot1 rows.** Two Gentoo rows rejoin bs1-all.md, restoring the A100 backups `20261127-203852` (family S) and `20261201-140722` (OpenRC/btrfs) in the next BackShot1All. New A100 installs only per D8 | the rows are in bs1-all.md with estimates; both PASS in the next BackShot1All | 0.25 d |
+| GF10 | **Test2 bookkeeping.** `testvm/test2/estimates.tsv` (holt and guest rows) from measured runs; the GuestTest2 image-state of every Gentoo guest and ping's capability after the first real update; Gentoo's BackShot2 results written into bs2-all.md, from `bs2all-20261128-101037` or its approved rerun, and the new guests as BS2 sources in its "Other Linux" lane once they have corpus rows; `holttest1all.batch` (h1g, :22) and README's 1G row; `gentoo-bootstrap-qemu.sh`'s two rehearsals made recurring per D12 | `t2` estimates match runs within 25%; GuestTest2 solid for every Gentoo guest; bs2-all.md has Gentoo results; both rehearsals PASS once from where D12 puts them | 0.4 d |
+| GF11 | **Docs and memory.** gentoo.md: a variant status table, the A100 systemd run in "Gentoo on the A100", fix :583-584, Out of scope's BS2 line, a pointer here; the A100 run in backshot1/README.md:800; holt/README.md:126-128; layload.md's Gentoo arms (bls, ugrd, UKI, mode); memory `gentoo-support.md` and the HoltTest1 1G line | each reference names the guests and runs that test it | 0.2 d |
+| | *≈ 9.25 d in all; the core (GF1-GF5, GF9-GF11) ≈ 5 d* | | |
+
+Order: GF1 and GF3 in parallel, then GF2. GF4 needs GF1, and needs GF3 for
+its rehearsal. GF5 comes next, and GF8 needs GF5's kernel list and guest
+build. GF6a and GF7 are independent of GF5; GF6b needs GF6a's guest and
+GF3. GF9 needs GF3, GF10 comes after the guests, and GF11
+comes last. Each piece is committed on main when its tests pass, and
+nothing is pushed until the user says so.
+
+## Costs (est.)
+
+| # | Host time | Disk | The user's time |
+|---|---|---|---|
+| GF1, GF2 | HoltTest1 1G on two hosts, ~1 h of queue a host | none | none |
+| GF3, GF6b | three `bs1-qemu.py` rehearsals for GF3, one or two for GF6b, ~15 min each | none | none |
+| GF4-GF8 | a build of 10-20 min each (579-707 s measured for the first two); source builds of dracut, grub, installkernel and the kernel package; systemd with USE=cryptsetup for GF5/GF8; ugrd's Python deps for GF7. Per guest: SticTest1 ~5 min and HoltTest1 ~5 min a host, then GuestTest2 nightly | ~7 GiB qcow2 a guest, 4-5 new guests: ~35 GiB of masters in the Bigfoot vm-store plus a cached copy on each host that runs them; stage3 inputs ~0.3 GiB a guest in rebuild-inputs | none |
+| GF9 | two rows in BackShot1All, ~25-30 min each on the A100 (bs1-all.md's average row; the 2026-12-01 round itself took 5 min) | the backups already on mybig512 | BackShot1All's usual (the stick, Done clicks) |
+| D8's optional A100 installs | `gentoo-bootstrap.sh` ~20 min each, then a cycle | a backup each on mybig512 (~6 GiB) | F12 to the stick, about 10 min each; the first boot of a LUKS install asks for the passphrase on screen |
+
+## Risks
+
+- **ugrd in a rescue chroot.** It is host-only by default and checks the
+  system it builds on. In a chroot from the rescue stick it may read the
+  stick's mounts and command line, and refuse or build the wrong image.
+  GF7's *check* comes before any code. The fallback is to keep the restored
+  image with a note, which is D6's alternative.
+- **The binhost moves.** Each new guest adds source builds (systemd-boot's
+  USE, ugrd, microcode) and can stop on a package the allowlist lacks. That
+  stops by name, as gentoo.md's Risks describe; `SOURCE_OK` grows.
+- **GF1 changes plans.** The mode fix and the refusals change only Gentoo's
+  golden plans if they stay in `gentoo_initramfs`. Moving the mode fix into
+  the generic dracut loop (D2's alternative) would re-bless Fedora's,
+  Void's and others' plans and needs their HoltTest1 runs again.
+- **The Secure Boot refusal can't be tried on a real boot.** The A100's
+  Secure Boot stays off ([[a100-secure-boot-off]]), and a Gentoo guest
+  booted under OVMF with Secure Boot on would need the owner's keys
+  enrolled and a signed GRUB, which is D10's guest. So the refusal is
+  tested by a scenario only (`firmware.secure_boot` set in the dump), and
+  says so.
+- **systemd-boot's machine-id.** The `bls` arm depends on the restored
+  `/etc/machine-id` matching the ESP's directory name. A source whose two
+  differ (a reinstalled ESP) must be refused, not given a fresh directory.
+- **Four or five new guests add to the nightly queue.** GuestTest2 grows by
+  about 20 min a night (est.).
+- **GF3's subvolume check reaches every btrfs BackShot1.** CachyOS, NixOS,
+  Void, Leap and the rest gain a check they have never had; a source with
+  a snapshotter that makes subvolumes between phase 1 and verify would
+  fail it. Snapper's and the other `SNAPSHOTTERS` (bs1-common:198) are
+  held during a run, but the check must ignore what they own
+  (`.snapshots/*`) or GF3 re-runs those rows' rehearsals first.
+- **GF8 leans on an unproven arm.** KDE Linux's keep-the-UKI load is built
+  but its guest still waits for a rebuild (memory kde-linux-support), so
+  `gentoo-uki` may be the first real boot of that shape.
+
+## Out of scope
+
+- **ZFS root:** not on the binhost (a ~15 min source build on every rebuild
+  and update), and no user setup asks for it. GF1 refuses it on Gentoo
+  instead of planning blind. A `gentoo-zfs` with ZFSBootMenu stays its own
+  piece (D9).
+- **shim:** Gentoo ships no signed GRUB; the owner signs it with a MOK.
+  Refused as now (D10). GF1 adds the own-keys refusal beside it.
+- **genkernel:** upstream calls it unmaintained. Refused, no guest.
+- **efistub:** experimental by installkernel's own account (*check* its
+  current status before D1). Refused by the layout refusal
+  (commands.rs:7846-7850).
+- **dracut- and ukify-built UKIs:** host-only images with the command line
+  baked in. Refused (D7).
+- **`/lib/modules/K/initrd`:** refused, as now.
+- **split-usr:** 23.0 profiles are merged-usr. Refused at plan time by GF1.
+- **musl:** the wiki still calls the profiles experimental, and Void and
+  Chimera cover musl. A note, no guest.
+- **`ID_LIKE=gentoo` (Funtoo, Calculate):** refused (osrel.rs:609-628).
+- **BIOS GRUB on Gentoo:** the generic BIOS arm, run by other guests. No
+  Gentoo guest.
+- **Hand-built kernels with no initramfs (`none`):** still a scenario only
+  (D11). The note says "untested on a real boot".
+- **The +img panel:** no Gentoo guest (classes.json `holt.img_panel`).
+  Its dracut sources are `rocky10-raid5` and `aerynos`; `guix15-luks`
+  covers LUKS from the stick but not dracut (Guix's initrd is its own).
+  Adding a Gentoo cell costs every image round.
+- **`gentoo-kernel` (source-built dist-kernel):** the same files and
+  installkernel path as `-bin`, only built locally; a guest would add a
+  kernel build of an hour or more to every rebuild and update. No guest.
+- **ARM64 Gentoo:** not in docs/design/arm64.md's set; no guest.
+
+## Decisions for the user
+
+1. **Scope.** All of GF1-GF11, ~9.25 d (recommended: the handbook's
+   setups, OpenRC+LUKS among them, are what Gentoo users run, and each
+   comes with a guest). Or the core only (GF1-GF5, GF9-GF11, ~5 d), with
+   OpenRC+LUKS still untested and attended, and ugrd and UKIs still
+   refused. Or GF1-GF3 and the
+   bookkeeping (GF9-GF11) only, ~2.5 d: the fidelity fixes and btrfs
+   coverage through the corpus row alone, with no new guests and no
+   new boot setups.
+2. **The initramfs mode fix.** Only in `DRACUT_ONE_IMAGE`, Gentoo's arm
+   (recommended: the only arm with a judge excuse; changes only Gentoo's
+   plans). Or in every dracut arm too, which is safer for later sources but
+   re-blesses every dracut system's golden plan and reruns their HoltTest1
+   groups (+0.5 d).
+3. **Secure Boot with own keys (no shim).** A refusal on Gentoo
+   (recommended: a restore that won't boot under Secure Boot shouldn't
+   plan). Or a note only, so the owner re-signs after the restore. Or a
+   refusal on every Linux, which is broader and checks every UEFI golden
+   plan (+0.25 d). Or skip `grub-install` and keep the restored, owner-signed
+   `grubx64.efi`, as Solus and AnduinOS keep theirs: it boots if its
+   embedded prefix still resolves (lvmid and filesystem UUIDs are kept),
+   but untested without D10's guest (+0.5 d with it).
+4. **Out-of-scope enforcement.** Refuse a ZFS root and split-usr on Gentoo
+   at plan time, with a musl note (recommended: no silent unclaimed
+   paths). Or leave them silent, as now.
+5. **`gentoo-btrfs`'s shape.** `compat` layout, two kernels, `.old` copies
+   and microcode, on the A100 run's btrfs layout (recommended: one guest
+   covers five untested paths, and GF2's corpus row pins the A100's exact
+   `grub` layout). Or an exact copy of the A100 install, which leaves
+   `compat`, `.old` and microcode untested.
+6. **ugrd.** Supported, with a guest on LUKS and btrfs, ugrd's main use
+   (recommended). Or keep the restored ugrd image with a note and no guest
+   (0.25 d, untested). Or keep refusing it.
+7. **UKIs.** Keep the restored `generic-uki` and make its entry
+   (recommended: no rebuild, the same shape as KDE Linux). Or also remake
+   dracut-built UKIs with `dracut --uefi` in the chroot (+0.5 d, host-only,
+   with the command line read from `/etc/kernel/cmdline`, as load already
+   does for Arch's mkinitcpio UKIs, which passed BackShot1 on the A100).
+   Or keep refusing all UKIs (−1 d).
+8. **The A100.** Only GF9's two rows, restoring backups already on mybig512
+   (recommended: no reinstall and no hands beyond BackShot1All's). Or also
+   install and run `gentoo-luks` (OpenRC, drive unlock) and `gentoo-sdboot`
+   on the A100 after their rehearsals, about 1 h of the user's time and
+   ~1 d: `gentoo-bootstrap.sh` gains `--layout luks-efi` and an sdboot
+   layout, each with a `gentoo-bootstrap-qemu.sh` rehearsal (0.25 d each),
+   then the two runs. The A100 currently runs Vanilla OS, so it would
+   first need a backup of that.
+9. **ZFS.** Stays out (recommended). Or a `gentoo-zfs` guest with dracut
+   and ZFSBootMenu, reusing the void-zbm load arm (+1 d, and a zfs source
+   build on every update).
+10. **shim.** Stays refused (recommended: untestable on the A100 with
+    Secure Boot off, and rare on Gentoo). Or keep the restored MOK-signed
+    `grubx64.efi` and skip grub-install, as Solus and AnduinOS do (+0.5 d,
+    a guest with OVMF Secure Boot and an enrolled MOK).
+11. **Hand-built kernels.** `none` stays a scenario, with the note saying
+    it is untested, and a hand-built kernel with dracut rides on the
+    dist-kernel's path untested (recommended). Or a `gentoo-handbuilt`
+    guest with `gentoo-sources`, `make install` through
+    `installkernel[dracut,grub]` for one kernel and a second with virtio
+    and ext4 built in and no initramfs, which covers both arms and the
+    `-gentoo` KV that the judge's mode excuse keyed on (+0.75 d, plus a
+    ~20-30 min kernel build on each rebuild and update).
+12. **The metal-path rehearsals.** `gentoo-bootstrap-qemu.sh` (systemd and
+    `--openrc`) monthly in CarpetBeater (recommended: the binhost moves,
+    and a broken metal path otherwise shows only at the next A100 install;
+    ~40 min of host time a month). Or on demand before an A100 install, as
+    now.

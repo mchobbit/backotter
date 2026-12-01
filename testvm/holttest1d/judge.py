@@ -6,6 +6,7 @@ exits 1 if any field outside IGNORED differs.
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
                 [--grow BYTES | --fit BYTES [--fit-pct PCT] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
+               [--swap-files-of SRC.json]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -65,7 +66,9 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                command lines must be as load rewrites them (reformat_expect).
                The fs form allows the files the rewrite edits, mke2fs's
                lost+found, btrfs's inode flags gone, the snapshots left out,
-               and XFS's copies of the ACLs (reformat_why)
+               and XFS's copies of the ACLs (reformat_why); onto btrfs, with
+               --swap-files-of the source's dump, its swap files' no-copy-on-
+               write flag, which load's rewrite sets as it makes them again
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -1068,7 +1071,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
     return live
 
 
-def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=()):
+def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=()):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -1196,7 +1199,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             if not why:
                 why = snapshot_holes_why(kind, p, before, after)
             if not why and reforms:
-                why = reformat_why(kind, p, before, after, reforms)
+                why = reformat_why(kind, p, before, after, reforms, swaps)
             (allowed.setdefault(why, []) if why else real.setdefault(kind, [])).append(p)
     for kind, paths in sorted(real.items()):
         print(f"DIFF {kind}: {len(paths)}: {', '.join(paths[:5])}{' ...' if len(paths) > 5 else ''}")
@@ -2320,8 +2323,28 @@ LEFT_OUT_SNAPSHOT = re.compile(r"(^|/)\.snapshots/(\d+/snapshot|anduinos-btrfs-s
 XFS_ACL_COPY = {"trusted.SGI_ACL_FILE": "system.posix_acl_access", "trusted.SGI_ACL_DEFAULT": "system.posix_acl_default"}
 
 
-def reformat_why(kind, p, before, after, reforms):
-    """Why the difference KIND at path P is a --reformat's, or None."""
+# FS_NOCOW_FL, chattr's C.
+NOCOW = 0x00800000
+
+
+def swap_files_of(path):
+    """The swap files of the source's dump at PATH, as fsmeta.py's paths
+    (no leading /): reformat.rs's swap_files, its storage.swaps files and
+    fstab's swap entries naming a file; none without a dump."""
+    if not path:
+        return set()
+    d = load_json(path)
+    st = d.get("storage") or {}
+    on = [s.get("file") for s in st.get("swaps") or [] if s.get("type") == "file"]
+    listed = [e.get("spec") for e in st.get("fstab") or []
+              if e.get("type") == "swap" and e.get("resolves_to") is None]
+    return {f.lstrip("/") for f in on + listed
+            if isinstance(f, str) and f.startswith("/") and not f.startswith("/dev/")}
+
+
+def reformat_why(kind, p, before, after, reforms, swaps=()):
+    """Why the difference KIND at path P is a --reformat's, or None.  SWAPS:
+    the source's swap files (swap_files_of)."""
     for mount, to in reforms:
         rel = mount.strip("/")
         inside = not rel or p == rel or p.startswith(rel + "/")
@@ -2344,6 +2367,13 @@ def reformat_why(kind, p, before, after, reforms):
             # (Less ext4's hashed-directory index, which fsmeta.py doesn't compare.)
             if isinstance(af, int) and isinstance(bf, int) and not (bf & ~af & ~0x1000) and not ((af ^ bf) & ~(BTRFS_ONLY_FLAGS | 0x1000)):
                 return "--reformat off btrfs: its no-copy-on-write and compression flags, which no other type keeps"
+            # Onto btrfs from another type: load's rewrite makes a swap file
+            # again with chattr +C (rewrite.rs remake_swapfile), as btrfs
+            # swaps on no copy-on-write file; that flag alone, on a swap file.
+            b, a = before.get(p, {}), after.get(p, {})
+            if (to == "btrfs" and p in swaps and b.get("type") == "file" and not b.get("btrfs") and a.get("btrfs")
+                    and isinstance(af, int) and isinstance(bf, int) and (af ^ bf) & ~0x1000 == NOCOW and bf & NOCOW):
+                return "--reformat onto btrfs: a swap file made again without copy-on-write (chattr +C), as btrfs swaps on no other"
         if kind == "trusted-xattr" and to == "xfs":
             bx, ax = before.get(p, {}).get("xattrs") or {}, after.get(p, {}).get("xattrs") or {}
             names = {n for n in set(bx) | set(ax) if n.startswith("trusted.") and bx.get(n) != ax.get(n)}
@@ -2862,8 +2892,10 @@ def main():
     if sys.argv[1] == "qubes-check":
         judge_qubes_check(*sys.argv[2:4])
     if sys.argv[1] == "fs":
-        judge_fs(*sys.argv[2:5], no_atime="--no-atime" in sys.argv[5:], new_uuids="--new-uuids" in sys.argv[5:],
-                 reforms=reformat_args(sys.argv[5:]))
+        rest = sys.argv[5:]
+        swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None
+        judge_fs(*sys.argv[2:5], no_atime="--no-atime" in rest, new_uuids="--new-uuids" in rest,
+                 reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump))
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []

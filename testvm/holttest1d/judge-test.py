@@ -2892,6 +2892,42 @@ class FsReformat(unittest.TestCase):
         before[f"{m}/deployments/e707f13a/state.json"] = meta("file")
         self.assertIn(f"DIFF missing: 1: {m}/deployments/e707f13a/state.json", self.judge(before, after, "--reformat", "/=ext4")[1])
 
+    def test_swap_file_nocow_onto_btrfs(self):
+        """ubuntu24-luks /=btrfs (bs2all-20261128-101037 B1-swapbtrfs): load's
+        rewrite makes /swap.img again with chattr +C, the swap file of the
+        source's dump (--swap-files-of); C gained on anything else, or with
+        another flag, or without the dump, onto another type, still counts."""
+        before = {"etc": meta("dir"), "swap.img": meta("file", flags=0), "srv/big": meta("file", flags=0)}
+        after = copy.deepcopy(before)
+        for p in after:
+            after[p]["btrfs"] = True
+        after["swap.img"]["flags"] = 0x00800000
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = os.path.join(tmp, "src.json")
+            with open(dump, "w") as f:
+                json.dump({"storage": {"swaps": [{"file": "/swap.img", "type": "file"}],
+                                       "fstab": [{"spec": "/dev/mapper/sw", "file": "none", "type": "swap", "resolves_to": "dm-1"}]}}, f)
+            sw = ("--swap-files-of", dump)
+            rc, out = self.judge(before, after, "--reformat", "/=btrfs", *sw)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("a swap file made again without copy-on-write", out)
+            self.assertIn("DIFF inode flags: 1: swap.img", self.judge(before, after, "--reformat", "/=btrfs")[1])
+            self.assertIn("DIFF inode flags: 1: swap.img", self.judge(before, after, "--reformat", "/=xfs", *sw)[1])
+            self.assertIn("DIFF inode flags: 1: swap.img", self.judge(before, after, *sw)[1])
+            other = copy.deepcopy(after)
+            other["srv/big"]["flags"] = 0x00800000
+            self.assertIn("DIFF inode flags: 1: srv/big", self.judge(before, other, "--reformat", "/=btrfs", *sw)[1])
+            more = copy.deepcopy(after)
+            more["swap.img"]["flags"] = 0x00800000 | 0x10
+            self.assertIn("DIFF inode flags: 1: swap.img", self.judge(before, more, "--reformat", "/=btrfs", *sw)[1])
+            # Made again, but its bytes not the source's: still a difference.
+            lost = copy.deepcopy(after)
+            lost["swap.img"]["sha256"] = "ef"
+            self.assertIn("DIFF content: 1: swap.img", self.judge(before, lost, "--reformat", "/=btrfs", *sw)[1])
+            # From btrfs (C kept by the restore) there's nothing to excuse.
+            src = copy.deepcopy(before)
+            src["swap.img"]["btrfs"] = True
+            self.assertIn("DIFF inode flags: 1: swap.img", self.judge(src, after, "--reformat", "/=btrfs", *sw)[1])
 
 
 class TimeshiftLeftOut(unittest.TestCase):

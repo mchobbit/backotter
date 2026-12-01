@@ -1616,11 +1616,20 @@ class TestSticScratch(unittest.TestCase):
         with open(self.cmp, "w") as f:
             f.write(FAKE_CMP_RUN_F9)
         os.chmod(self.cmp, 0o755)
+        # SCRATCH_MODE "" makes scratch.sh ask hosts.py for this host's scratch_mode, and
+        # FARM_HOSTS has rows for the farm hosts (cage's class says overflow): a table whose
+        # one row is no host's, so every host (the Mac, a farm host) gets the default, ram
+        with open(FARM_HOSTS, encoding="utf-8") as f:
+            t = json.load(f)
+        t["hosts"] = [dict(t["hosts"][0], name="t2-no-such-host")]
+        self.hosts = os.path.join(self.d, "hosts.json")
+        with open(self.hosts, "w", encoding="utf-8") as f:
+            json.dump(t, f)
 
     def place(self, mode, d, m, ceil="9.0 10.1", ssd="300.0", after="9.0 19.1", cmp=None):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("FAKE_", "STIC_"))}
         e.update({"SCRATCH_MODE": mode, "STIC_CMP_RUN": cmp or self.cmp, "STIC_RAM_ROOT": "/r",
-                  "STIC_SSD_ROOT": "/s"})
+                  "STIC_SSD_ROOT": "/s", "BKO_HOSTS_JSON": self.hosts})
         for k, v in (("FAKE_CEIL", ceil), ("FAKE_SSD", ssd), ("FAKE_AFTER", after)):
             if v is not None:
                 e[k] = v

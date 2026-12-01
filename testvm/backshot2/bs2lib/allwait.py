@@ -13,6 +13,11 @@ row (tier1/tier2.jsonl, or the queue's tierN-queue.jsonl HARNESS row).  Otherwis
   - nothing runs, every line was taken but some have no row (killed while running), or
     RUN/stop stopped the queue: no queue can run them, so once every host is through
     the wait ends with exit 4 (ENDED), naming them ("ended, not done"), never "done".
+The leftovers set (--lo: RUN-lo on its host, STEPS from the manifest) is done once
+nothing of it runs and every step has a row, or a step (or its tier 0) didn't pass: the
+set stops there.  Else it died (exit 5, DIED, its log's last lines named), never "done":
+bs2all-20261128-101037-lo died on its first tier 0 step (PermissionError in a root-owned
+RAM directory) and the wait said "the leftovers set: done" 30 s after its start.
 Exit 0: done.  bs2all goes on to the corpus after 0 or 4 (the report says INCOMPLETE),
 after nothing else: not after 3, nor after bs2's 1 for a usage or setup error (its
 sys.exit(message): the wait never ran).  bs2all-20261128-101037 said "the queues: done" with cinqcent's 619 cases
@@ -72,11 +77,41 @@ for n in ("tier1.jsonl", "tier2.jsonl", "tier1-queue.jsonl", "tier2-queue.jsonl"
         if isinstance(r, dict):
             rows.add((r.get("tier"), r.get("case")))
 unrowed = [lines[i][1] for i in sorted(taken) if lines[i] not in rows]
-print(json.dumps({"alive": alive, "boot": boot, "dir": os.path.isdir(rd), "stop": os.path.exists(os.path.join(rd, "stop")),
-                  "lines": len(lines), "taken": len(taken), "untaken": len(lines) - len(taken),
-                  "unrowed": len(unrowed), "unrowed_names": unrowed[:5]}))
+out = {"alive": alive, "boot": boot, "dir": os.path.isdir(rd), "stop": os.path.exists(os.path.join(rd, "stop")),
+       "lines": len(lines), "taken": len(taken), "untaken": len(lines) - len(taken),
+       "unrowed": len(unrowed), "unrowed_names": unrowed[:5]}
+if run.endswith("-lo"):   # (the leftovers set: its steps' rows, its tier 0's (RUN-lo-t0), its log's end)
+    def rows_of(p):
+        out = []
+        try:
+            with open(p) as f:
+                for l in f:
+                    try:
+                        r = json.loads(l)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict):
+                        out.append(r)
+        except OSError:
+            pass
+        return out
+    t0 = {}
+    for r in rows_of(os.path.join(root, "runs", run + "-t0", "tier0.jsonl")):
+        t0[r.get("case")] = r.get("verdict")   # (a case's last row)
+    tail = []
+    try:
+        with open(os.path.join(root, "logs", run + ".log"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            tail = [l[:240] for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()][-3:]
+    except OSError:
+        pass
+    out.update(lo_rows=[r.get("verdict") for r in rows_of(os.path.join(rd, "leftovers.jsonl"))],
+               lo_t0_bad=sum(1 for v in t0.values() if v != "PASS"), log_tail=tail)
+print(json.dumps(out))
 '''
 
+DIED = 5        # the leftovers set's wait when nothing of it runs, short of its steps, none failed
 ENDED = 4       # the wait's exit when it ended with queued cases unrun (not 1: bs2's sys.exit(message))
 CAP_S = 3600     # a host unanswered this long stops the wait (BS2_UNANSWERED_S)
 RESTARTS = 2     # a host's queue restarted at most this often in one wait
@@ -130,16 +165,29 @@ def decide(st, start=None, need_dir=False):
     return "done", ""
 
 
+def decide_lo(st, steps):
+    """("done", "") or ("died", words) for the leftovers set's host, nothing of it running:
+    done when each of its STEPS has a row, or a step or a tier 0 step didn't pass (the set
+    stops there; the report says how); else it died."""
+    rows = st.get("lo_rows") or []
+    if len(rows) >= steps or any(v != "PASS" for v in rows) or st.get("lo_t0_bad"):
+        return "done", ""
+    tail = st.get("log_tail") or []
+    return "died", (f"the set ended with {len(rows)} of {steps} steps run, none failed, and nothing of it running"
+                    + (f"; its log ends: {' | '.join(tail)}" if tail else "; its log is empty"))
+
+
 def wait(hosts, ask, restart, start=None, poll=300, cap=CAP_S, restarts_max=RESTARTS, what="the queues",
-         now=time.time, sleep=time.sleep, say=print, need=()):
+         now=time.time, sleep=time.sleep, say=print, need=(), steps=0):
     """Poll HOSTS until they're through (module doc).  ASK(h): its PROBE state, or None when
     it didn't answer; RESTART(h): start its queue again, True when it started; NEED: the
     hosts whose run directory must be there (the manifest's: its gone is unknown).  Exit 0
     done, ENDED (4) ended with queued cases unrun, 3 stopped (a host unanswered CAP seconds, or a
-    queue that died again after RESTARTS_MAX restarts)."""
+    queue that died again after RESTARTS_MAX restarts); with STEPS (the leftovers set's),
+    DIED (5) when it ended short of them (decide_lo())."""
     silent, restarts = {}, {}
     while True:
-        busy, unrun = [], {}
+        busy, unrun, died = [], {}, {}
         for h in hosts:
             st = ask(h)
             kind, words = ("gone", None) if st is None else decide(st, start, h in need)
@@ -155,7 +203,11 @@ def wait(hosts, ask, restart, start=None, poll=300, cap=CAP_S, restarts_max=REST
                 busy.append(f"{h} ?")
                 continue
             silent.pop(h, None)
-            if kind == "busy":
+            if kind == "done" and steps:
+                kind, words = decide_lo(st, steps)
+            if kind == "died":
+                died[h] = words
+            elif kind == "busy":
                 busy.append(f"{h} {words}")
             elif kind == "restart":
                 n = restarts.get(h, 0)
@@ -177,6 +229,11 @@ def wait(hosts, ask, restart, start=None, poll=300, cap=CAP_S, restarts_max=REST
         for h, (words, _) in unrun.items():
             say(f"bs2: {h}: {words}")
         when = time.strftime('%H:%M', time.localtime(now()))
+        for h, words in died.items():
+            say(f"bs2: {h}: {words}")
+        if died:
+            say(f"{when} {what}: died, not done (the report counts its steps without a row INCOMPLETE)")
+            return DIED
         if unrun:
             say(f"{when} {what}: ended, not done: {sum(n for _, n in unrun.values())} queued cases unrun on "
                 f"{', '.join(unrun)} (the report counts them INCOMPLETE)")

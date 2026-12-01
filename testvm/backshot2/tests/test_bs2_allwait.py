@@ -247,7 +247,7 @@ class FinishGoesOn(unittest.TestCase):
     copland" for bs2all-20261128-101037, whose manifest names a host since disabled),
     stops before the corpus, exit 3: the wait never ran, so the queues may still run."""
 
-    def finish(self, wait_rc):
+    def finish(self, wait_rc, leftovers_rc=1, lo_wait_rc=0):
         with tempfile.TemporaryDirectory() as d:
             bs = os.path.join(d, "backshot2")
             os.makedirs(bs)
@@ -258,12 +258,17 @@ class FinishGoesOn(unittest.TestCase):
                 json.dump({"hosts": [{"ssh": "m@chopin.local", "enabled": True}]}, f)
             log = os.path.join(d, "calls")
             with open(os.path.join(bs, "bs2"), "w") as f:   # (bs2: logs its words; wait exits WAIT_RC; leftovers 1: no sleep 30)
-                f.write(f'#!/bin/sh\necho "$*" >> {log}\n[ "$2" = wait ] && exit {wait_rc}\n[ "$2" = leftovers ] && exit 1\nexit 0\n')
+                f.write(f'#!/bin/sh\necho "$*" >> {log}\n[ "$2 $4" = "wait --lo" ] && exit {lo_wait_rc}\n'
+                        f'[ "$2" = wait ] && exit {wait_rc}\n[ "$2" = leftovers ] && exit {leftovers_rc}\nexit 0\n')
             with open(os.path.join(d, "bin", "ssh"), "w") as f:   # (started(): the manifest is there)
                 f.write("#!/bin/sh\nexit 0\n")
             for x in ("backshot2/bs2all", "backshot2/bs2", "bin/ssh"):
                 os.chmod(os.path.join(d, x), 0o755)
-            env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", HOME=d)
+            os.makedirs(os.path.join(d, "bin2"))
+            with open(os.path.join(d, "bin2", "sleep"), "w") as f:   # (finish's sleep 30 before the set's wait)
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(os.path.join(d, "bin2", "sleep"), 0o755)
+            env = dict(os.environ, PATH=f"{d}/bin:{d}/bin2:{os.environ['PATH']}", HOME=d)
             r = subprocess.run(["bash", os.path.join(bs, "bs2all"), "finish", RUN], env=env, capture_output=True, text=True)
             calls = open(log).read().split("\n") if os.path.exists(log) else []
             return r.returncode, [c.split()[1] for c in calls if c.strip()], r.stderr
@@ -283,6 +288,69 @@ class FinishGoesOn(unittest.TestCase):
 
     def test_stopped_stops(self):
         self.assertEqual(self.finish(3)[:2], (3, ["wait"]))
+
+    def test_leftovers_wait_says_died(self):
+        # The leftovers set started (bs2 leftovers 0) and its wait said it died (AW.DIED):
+        # finish says so, never "done", and goes on to the report.
+        rc, calls, err = self.finish(0, leftovers_rc=0, lo_wait_rc=AW.DIED)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls, ["wait", "corpus", "leftovers", "wait", "report"])
+        self.assertIn(f"the leftovers set died (its wait exited {AW.DIED};", err)
+
+
+class LeftoversDied(unittest.TestCase):
+    """bs2all-20261128-101037-lo: the set died on its first tier 0 step (bs2-host's
+    makedirs in a root-owned /mnt/bko-ram/backshot2: PermissionError), 30 s after its
+    start, and the wait said "the leftovers set: done" with no row of its 9 steps.  With
+    STEPS (the manifest's), a set with nothing of it running is done only when every
+    step has a row, a step didn't pass (the set stops there) or a tier 0 step didn't."""
+
+    TRACE = ["    os.makedirs(w, exist_ok=True)",
+             "PermissionError: [Errno 13] Permission denied: '/mnt/bko-ram/backshot2/t0-bs2all-20261128-101037-lo-t0-alpine324-uefi-165138'"]
+
+    def test_replay_died_never_done(self):
+        dead = dict(st(), lo_rows=[], lo_t0_bad=0, log_tail=self.TRACE)
+        rc, said, restarts = run_wait({"cinqcent": [dict(dead, alive=1), dead]}, hosts=("cinqcent",), steps=9,
+                                      what="the leftovers set")
+        self.assertEqual(rc, AW.DIED)
+        self.assertEqual(restarts, [])
+        self.assertFalse(any(s.endswith("done") for s in said), said)
+        self.assertTrue(any("0 of 9 steps" in s and "PermissionError" in s for s in said), said)
+        self.assertIn("the leftovers set: died, not done", said[-1])
+
+    def test_ends_done(self):
+        for lo in ({"lo_rows": ["PASS"] * 9}, {"lo_rows": ["PASS", "FAIL"]}, {"lo_rows": ["PASS", "HARNESS"]},
+                   {"lo_rows": [], "lo_t0_bad": 1}):
+            rc, said, _ = run_wait({"cinqcent": [dict(st(), **lo)]}, hosts=("cinqcent",), steps=9, what="the leftovers set")
+            self.assertEqual(rc, 0, (lo, said))
+            self.assertTrue(said[-1].endswith("the leftovers set: done"), said)
+        # Without STEPS (the queues' wait) nothing changes.
+        self.assertEqual(run_wait({"cinqcent": [dict(st(), lo_rows=[])]}, hosts=("cinqcent",))[0], 0)
+
+    def test_probe_reads_the_set(self):
+        lo = RUN + "-lo"
+        with tempfile.TemporaryDirectory() as root:
+            for d in ("runs/" + lo, "runs/" + lo + "-t0", "logs"):
+                os.makedirs(os.path.join(root, d))
+            with open(os.path.join(root, "logs", lo + ".log"), "w") as f:
+                f.write("1/9 L1-x: y\nTraceback (most recent call last):\n" + "\n".join(self.TRACE) + "\n\n")
+            r = subprocess.run([sys.executable, "-I", "-", root, lo], input=AW.PROBE, capture_output=True, text=True)
+            s = AW.state_of(r.stdout)
+            self.assertEqual((s["lo_rows"], s["lo_t0_bad"]), ([], 0))
+            self.assertEqual(s["log_tail"][-1][:15], "PermissionError")
+            self.assertEqual(AW.decide_lo(s, 9)[0], "died")
+            with open(os.path.join(root, "runs", lo, "leftovers.jsonl"), "w") as f:
+                f.write("".join(json.dumps({"id": f"L{i}", "verdict": v}) + "\n" for i, v in ((1, "PASS"), (2, "FAIL"))))
+            with open(os.path.join(root, "runs", lo + "-t0", "tier0.jsonl"), "w") as f:
+                f.write(json.dumps({"case": "a", "verdict": "FAIL"}) + "\n" + json.dumps({"case": "a", "verdict": "PASS"}) + "\n"
+                        + json.dumps({"case": "b", "verdict": "PASS"}) + "\n")
+            r = subprocess.run([sys.executable, "-I", "-", root, lo], input=AW.PROBE, capture_output=True, text=True)
+            s = AW.state_of(r.stdout)
+            self.assertEqual((s["lo_rows"], s["lo_t0_bad"]), (["PASS", "FAIL"], 0))   # (a's last row passed)
+            self.assertEqual(AW.decide_lo(s, 9), ("done", ""))
+            # A queues' probe (not RUN-lo) doesn't read them.
+            r = subprocess.run([sys.executable, "-I", "-", root, RUN], input=AW.PROBE, capture_output=True, text=True)
+            self.assertNotIn("lo_rows", AW.state_of(r.stdout))
 
 
 class RunStart(unittest.TestCase):

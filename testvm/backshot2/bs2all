@@ -25,7 +25,8 @@
 # host that doesn't answer (by name, then ip) is busy, an hour at most
 # (BS2_UNANSWERED_S); a host with nothing running but queued lines never taken (its
 # queue killed, as by a reboot) has its queue restarted, twice at most; queued cases
-# that can't run (killed while running, RUN/stop) end the wait "not done".  Exit: the
+# that can't run (killed while running, RUN/stop) end the wait "not done"; a leftovers
+# set with nothing running, short of its steps and none failed, "died" (5).  Exit: the
 # report's (0 PASS or PARTIAL PASS, 1 FAIL or INCOMPLETE); 2 for a usage or setup
 # error; 3 when finish stopped before the corpus (a host unanswered past the cap, a
 # queue that kept dying, or the wait itself failing, as bs2 does on a run whose
@@ -105,7 +106,13 @@ finish() {
     echo "$(date +%H:%M) the leftovers set"
     if "$bs2" BackShot2All leftovers "$run"; then
         sleep 30
-        wait_for "$run" --lo || echo "bs2all: the leftovers set's wait exited $?: going on to the report (it says)" >&2
+        wait_for "$run" --lo
+        local lrc=$?
+        if [[ $lrc -eq 5 ]]; then   # (allwait.DIED: nothing of it runs, short of its steps, none failed)
+            echo "bs2all: the leftovers set died (its wait exited 5; its log's end above): going on to the report (it says)" >&2
+        elif [[ $lrc -ne 0 ]]; then
+            echo "bs2all: the leftovers set's wait exited $lrc: going on to the report (it says)" >&2
+        fi
     else
         echo "bs2all: leftovers exited $?: going on (the report says)" >&2
     fi

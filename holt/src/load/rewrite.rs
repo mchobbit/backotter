@@ -560,6 +560,114 @@ fn write_in_place(path: &Path, content: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// A tool run for `remake_swapfile`: its argv, Err with what it said when it
+/// fails.
+type Tool<'a> = &'a mut dyn FnMut(&[String]) -> Result<(), String>;
+
+/// ARGV run, its output kept; Err when it can't start or fails.
+fn run_tool(argv: &[String]) -> Result<(), String> {
+    let Some((cmd, args)) = argv.split_first() else {
+        return Err("no command".into());
+    };
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: {}: {}",
+            argv.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// The swap file FILE of the restored system under TARGET, on a filesystem
+/// --reformat made btrfs (`reformat::remakes_swapfiles`), made again in
+/// place: btrfs swaps only on a file without copy-on-write (the kernel
+/// says "swapfile must not be copy-on-write"), and a restore writes an
+/// ordinary one, which can't be switched over once it has data.  The same
+/// inode, so its owner, mode and xattrs (an `SELinux` label) stay: emptied,
+/// `chattr -c +C` (no copy-on-write, so no compression either: btrfs
+/// refuses both at once), fallocated to the size the restore gave it (the
+/// source's), and mkswap'd with the UUID, label and page size of the swap
+/// header the restore wrote; then its access and modification times are
+/// set back to the restore's.  Ok with the log's lines; a file the restore didn't
+/// write is logged, not an error.  Err: it isn't a regular file, or has no
+/// swap header (nothing is changed then), or a step failed.
+fn remake_swapfile(target: &str, file: &str, tool: Tool<'_>) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let full = PathBuf::from(format!("{target}{file}"));
+    let Some(real) = resolve_in_target(target, &full)? else {
+        return Ok(format!(
+            "bko-holt rewrite: the swap file {file} isn't in the restored system: not made again\n"
+        ));
+    };
+    let Some(p) = real.to_str().filter(|p| p.starts_with('/')).map(str::to_string) else {
+        return Err(format!("{file}: its path {} can't be given to chattr", real.display()));
+    };
+    let err = |e: std::io::Error| format!("{file}: {e}");
+    let before = std::fs::symlink_metadata(&real).map_err(err)?;
+    if !before.is_file() {
+        return Err(format!("{file}: not a regular file, so not made again as a swap file for btrfs"));
+    }
+    let size = before.len();
+    let mut head = Vec::new();
+    std::fs::File::open(&real)
+        .and_then(|f| f.take(1 << 16).read_to_end(&mut head))
+        .map_err(err)?;
+    let Some(sw) = crate::probe::misc::swap(&crate::bytes::MemSource(head)) else {
+        return Err(format!("{file}: the restore wrote {size} bytes without a swap header, so it isn't made again, and btrfs won't swap on it"));
+    };
+    let page = sw
+        .details
+        .build()
+        .get("page_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(4096);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(before.accessed().map_err(err)?)
+        .set_modified(before.modified().map_err(err)?);
+    let f = std::fs::OpenOptions::new().write(true).open(&real).map_err(err)?;
+    let opened = f.metadata().map_err(err)?;
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return Err(format!("{file}: changed while it was being made again"));
+    }
+    f.set_len(0).map_err(err)?;
+    drop(f);
+    let mut mk = vec!["mkswap".to_string()];
+    if let Some(u) = &sw.uuid {
+        mk.extend(["-U".into(), u.clone()]);
+    }
+    if let Some(l) = &sw.label {
+        mk.extend(["-L".into(), l.clone()]);
+    }
+    mk.extend(["--pagesize".into(), page.to_string(), p.clone()]);
+    let steps = [
+        vec!["chattr".to_string(), "-c".into(), "+C".into(), p.clone()],
+        vec!["fallocate".to_string(), "-l".into(), size.to_string(), p.clone()],
+        mk,
+    ];
+    let mut log = format!(
+        "bko-holt rewrite: the swap file {file} made again for btrfs (no copy-on-write), {size} bytes:\n"
+    );
+    for a in &steps {
+        tool(a)?;
+        log += &format!("    {}\n", a.join(" "));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&real)
+        .and_then(|f| f.set_times(times))
+        .map_err(err)?;
+    Ok(log)
+}
+
 /// The lines OLD has that NEW doesn't, then the reverse, for the log.
 fn changed_lines(old: &str, new: &str) -> String {
     let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
@@ -812,6 +920,14 @@ impl Run<'_> {
             .filter(|p| is_file(p) && p.extension().is_some_and(|x| x == "mount"))
         {
             self.edit(&u, |t| Ok(mount_unit(t, c)));
+        }
+        if reformat::remakes_swapfiles(c) {
+            for f in reformat::swap_files(layout, c) {
+                match remake_swapfile(self.t, &f, &mut run_tool) {
+                    Ok(l) => self.log += &l,
+                    Err(e) => self.errors.push(e),
+                }
+            }
         }
         if c.from == "btrfs" && !btrfs_left {
             let mut confs = vec![self.at("/etc/mkinitcpio.conf")];
@@ -2237,5 +2353,141 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         }
         // No temporary file left beside it.
         assert_eq!(std::fs::read_dir(format!("{root}/etc")).unwrap().count(), 1);
+    }
+
+    /// Change C as --reformat /=btrfs of an ext4 / makes it (Ubuntu's, with
+    /// /swap.img on it).
+    fn to_btrfs() -> Change {
+        Change {
+            from: "ext4".into(),
+            to: "btrfs".into(),
+            folded: vec![],
+            options: "errors=remount-ro".into(),
+            ..change()
+        }
+    }
+
+    /// The swap files --reformat /=btrfs makes again: the dump's swapped-on
+    /// file and fstab's, once; not a swap device, nor a file on another
+    /// filesystem (/home here), nor one of a reformat that isn't onto btrfs
+    /// from another type.
+    #[test]
+    fn swap_files_on_the_reformatted_filesystem() {
+        let v = crate::json::parse(
+            r#"{"storage": {
+              "swaps": [{"file": "/swap.img", "type": "file"}, {"file": "/dev/dm-2", "type": "partition"},
+                        {"file": "/home/swapfile", "type": "file"}],
+              "fstab": [{"spec": "UUID=x", "file": "/", "type": "ext4", "resolves_to": "vda2"},
+                        {"spec": "UUID=y", "file": "/home", "type": "ext4", "resolves_to": "vda3"},
+                        {"spec": "/swap.img", "file": "none", "type": "swap", "resolves_to": null},
+                        {"spec": "/var/swap2", "file": "none", "type": "swap", "resolves_to": null},
+                        {"spec": "/dev/mapper/swap", "file": "none", "type": "swap", "resolves_to": "dm-2"},
+                        {"spec": "/home/swapfile", "file": "none", "type": "swap", "resolves_to": null}]}}"#,
+        )
+        .unwrap();
+        let c = to_btrfs();
+        assert_eq!(reformat::swap_files(&v, &c), ["/swap.img", "/var/swap2"]);
+        assert!(reformat::remakes_swapfiles(&c));
+        assert!(!reformat::remakes_swapfiles(&change()));
+        assert!(!reformat::remakes_swapfiles(&Change { to: "ext4".into(), ..to_btrfs() }));
+    }
+
+    /// A swap file of N pages of 4 KiB, its header mkswap's (v1, UUID, label).
+    fn swap_image(pages: u32, uuid: &[u8; 16], label: &str) -> Vec<u8> {
+        let mut b = vec![0u8; pages as usize * 4096];
+        b[1024..1028].copy_from_slice(&1u32.to_le_bytes());
+        b[1028..1032].copy_from_slice(&(pages - 1).to_le_bytes());
+        b[1036..1052].copy_from_slice(uuid);
+        b[1052..1052 + label.len()].copy_from_slice(label.as_bytes());
+        b[4086..4096].copy_from_slice(b"SWAPSPACE2");
+        b
+    }
+
+    /// BackShot2's ubuntu24-luks --reformat /=btrfs (bs2all-20261128-101037):
+    /// the restored /swap.img was an ordinary btrfs file, and the kernel
+    /// refused it ("swapfile must not be copy-on-write").  The rewrite makes
+    /// it again in place, the same inode emptied, then chattr -c +C,
+    /// fallocate to its restored size and mkswap with its header's UUID,
+    /// label and page size; its mode and times are the restore's.
+    #[test]
+    fn swap_file_made_again_for_btrfs() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = crate::testutil::TempDir::new("rewrite-swap");
+        let root = t.path().to_str().unwrap().to_string();
+        let uuid = *b"\x5e\x5e\x5e\x5e\x00\x00\x40\x00\x80\x00\x00\x00\x00\x00\x00\x07";
+        let f = t.path().join("swap.img");
+        std::fs::write(&f, swap_image(10, &uuid, "swaplbl")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_accessed(then).set_modified(then))
+            .unwrap();
+        let ino = std::fs::metadata(&f).unwrap().ino();
+        let p = f.to_str().unwrap().to_string();
+        let mut ran: Vec<Vec<String>> = Vec::new();
+        let mut sizes = Vec::new();
+        let mut tool = |a: &[String]| -> Result<(), String> {
+            sizes.push(std::fs::metadata(&f).unwrap().len());
+            ran.push(a.to_vec());
+            if a[0] == "fallocate" {
+                std::fs::File::options().write(true).open(&f).unwrap().set_len(40960).unwrap();
+            }
+            Ok(())
+        };
+        let log = remake_swapfile(&root, "/swap.img", &mut tool).unwrap();
+        let want: Vec<Vec<String>> = [
+            vec!["chattr", "-c", "+C", &p],
+            vec!["fallocate", "-l", "40960", &p],
+            vec!["mkswap", "-U", "5e5e5e5e-0000-4000-8000-000000000007", "-L", "swaplbl", "--pagesize", "4096", &p],
+        ]
+        .iter()
+        .map(|a| a.iter().map(|x| (*x).to_string()).collect())
+        .collect();
+        assert_eq!(ran, want);
+        // chattr +C found it empty: btrfs takes the flag only then.
+        assert_eq!(sizes, [0, 0, 40960]);
+        let m = std::fs::metadata(&f).unwrap();
+        assert_eq!((m.ino(), m.mode() & 0o7777, m.len()), (ino, 0o600, 40960));
+        assert_eq!((m.modified().unwrap(), m.accessed().unwrap()), (then, then));
+        assert!(log.starts_with("bko-holt rewrite: the swap file /swap.img made again for btrfs (no copy-on-write), 40960 bytes:\n    chattr -c +C "), "{log}");
+        // A failing step is an error.
+        std::fs::write(&f, swap_image(10, &uuid, "")).unwrap();
+        let e = remake_swapfile(&root, "/swap.img", &mut |a: &[String]| {
+            if a[0] == "chattr" { Err("chattr: Operation not supported".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(e, "chattr: Operation not supported");
+    }
+
+    /// No label: no -L.  A file without a swap header is left as the restore
+    /// wrote it, an error; one the restore didn't write is only logged; a
+    /// directory is an error.
+    #[test]
+    fn swap_file_not_made_again() {
+        let t = crate::testutil::TempDir::new("rewrite-swap-not");
+        let root = t.path().to_str().unwrap().to_string();
+        let f = t.path().join("swapfile");
+        let mut ran = Vec::new();
+        std::fs::write(&f, swap_image(4, &[0x11; 16], "")).unwrap();
+        remake_swapfile(&root, "/swapfile", &mut |a: &[String]| {
+            ran.push(a.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&ran[2][..3], ["mkswap", "-U", "11111111-1111-1111-1111-111111111111"]);
+        assert_eq!(&ran[2][3..5], ["--pagesize", "4096"]);
+        std::fs::write(&f, vec![0u8; 8192]).unwrap();
+        let mut none = |_: &[String]| -> Result<(), String> { panic!("nothing runs") };
+        let e = remake_swapfile(&root, "/swapfile", &mut none).unwrap_err();
+        assert!(e.contains("without a swap header"), "{e}");
+        assert_eq!(std::fs::metadata(&f).unwrap().len(), 8192);
+        let log = remake_swapfile(&root, "/gone.img", &mut none).unwrap();
+        assert_eq!(log, "bko-holt rewrite: the swap file /gone.img isn't in the restored system: not made again\n");
+        std::fs::create_dir(t.path().join("d")).unwrap();
+        let e = remake_swapfile(&root, "/d", &mut none).unwrap_err();
+        assert!(e.contains("not a regular file"), "{e}");
     }
 }

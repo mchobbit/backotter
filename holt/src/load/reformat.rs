@@ -303,6 +303,39 @@ pub fn holds(v: &Value, c: &Change, path: &str) -> bool {
     owner.is_some_and(|o| o == c.mount || c.folded.contains(&o))
 }
 
+/// The swap files on C's filesystem (`holds`): those swapped on when the
+/// dump was made (`storage.swaps`), then fstab's swap entries that name a
+/// file (not a device), each once.
+pub fn swap_files(v: &Value, c: &Change) -> Vec<String> {
+    let on = arr(v, &["storage", "swaps"])
+        .iter()
+        .filter(|sw| s(sw, "type").as_deref() == Some("file"))
+        .filter_map(|sw| s(sw, "file"));
+    let listed = arr(v, &["storage", "fstab"])
+        .iter()
+        .filter(|e| {
+            s(e, "type").as_deref() == Some("swap")
+                && e.get("resolves_to").is_none_or(Value::is_null)
+        })
+        .filter_map(|e| s(e, "spec"))
+        .filter(|p| p.starts_with('/') && !p.starts_with("/dev/"));
+    let mut out: Vec<String> = Vec::new();
+    for f in on.chain(listed) {
+        if holds(v, c, &f) && !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// Whether --reformat's C makes its swap files again (`swap_files`;
+/// `rewrite::remake_swapfile`): onto btrfs from another type, as btrfs
+/// swaps only on a file without copy-on-write, which a restore doesn't
+/// make.
+pub fn remakes_swapfiles(c: &Change) -> bool {
+    c.to == "btrfs" && c.from != "btrfs"
+}
+
 /// Where GRUB's PATH on C's old btrfs is on the new filesystem, from its
 /// root; None when it's the same there, or isn't in what the restore
 /// brings back.  GRUB names a btrfs path from the top level, subvolume
@@ -953,7 +986,8 @@ fn swap_refused(v: &Value, mount: &str, to: &str, what: &str, r: &mut Reformat) 
             if resume_offset {
                 r.problems.push(refused("hibernation", Some(mount), Some(to), format!("{what}: the system hibernates into the swap file {file} on it, and resume_offset= would no longer match")));
                 bad = true;
-            } else {
+            } else if to != "btrfs" {
+                // (Onto btrfs, change_notes says it's made again.)
                 r.notes
                     .push(format!("{what}: the swap file {file} is on it"));
             }
@@ -1151,6 +1185,11 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
             vars.join(" ")
         };
         n.push(format!("reformat {}: GRUB's environment block in btrfs's reserved area ({vars}) has no place on {}: boot moves its variables into grubenv and takes out grubenv's env_block=", c.src, c.to));
+    }
+    if remakes_swapfiles(c) {
+        for f in swap_files(v, c) {
+            n.push(format!("reformat {}: the swap file {f} is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size; its owner, mode, xattrs and times stay", c.src));
+        }
     }
     if c.mount == "/" {
         n.push("reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module".into());

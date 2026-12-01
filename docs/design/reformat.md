@@ -63,7 +63,9 @@ Out, refused by `plan` with a reason:
   the FAT ESP, so for them the root filesystem is free;
 - hibernation into a swap file on the reformatted filesystem: the file would
   move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
-  partition, is fine;
+  partition, is fine.  Onto btrfs a swap file on the reformatted
+  filesystem is made again by the rewrite (below): btrfs swaps only on a
+  file without copy-on-write;
 - a `--reformat` whose mount point isn't in the layout's `fstab`, or whose
   type the filesystem already has.
 
@@ -177,6 +179,7 @@ by guesswork.
 | `limine.conf` on the ESP | The same on each `cmdline:`/`kernel_cmdline:` line |
 | `/etc/systemd/system/*.mount` | `Type=` and `Options=` of a unit for a reformatted filesystem, by the same rules as fstab |
 | `/etc/mkinitcpio.conf`, `/etc/mkinitcpio.conf.d/*` | `btrfs` dropped from `MODULES=` and `BINARIES=` when no btrfs is left.  The new type's module needs no entry, since `autodetect` finds it from the mounted root |
+| A swap file on a filesystem reformatted onto btrfs from another type (the dump's `storage.swaps` files and fstab's swap entries naming a file, on it by fstab's mounts) | Made again in place: a restore writes an ordinary copy-on-write file, and the kernel refuses it ("swapfile must not be copy-on-write"; BackShot2's ubuntu24-luks, bs2all-20261128-101037).  The same inode (owner, mode, xattrs and an SELinux label stay) is emptied, given `chattr -c +C` (no copy-on-write, so no compression), fallocated to the restored size (the source's) and `mkswap`'d with the UUID, label and page size of the header the restore wrote; its access and modification times are set back.  A file with no swap header, or not a regular file, stops the stage; one the restore didn't write is only logged.  The plan notes each |
 
 Then, as now, the boot stage remakes the initramfs and the boot loader's
 configuration: `grub-mkconfig`, `bootctl install`, and so on.

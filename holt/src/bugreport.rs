@@ -369,13 +369,14 @@ fn write_private_file(path: &str, text: &str) -> std::io::Result<()> {
 /// regular file already there is made 0600 but keeps its owner: handing
 /// root's existing files to the sudo user (--output /etc/passwd) would be
 /// a way past sudo's rules.  A PATH that isn't a regular file (a device,
-/// a FIFO) is written to as it is.
+/// a FIFO, or a link to one) is written to as it is; a symbolic link to a
+/// regular file is refused (HD4-03).
 /// `NEW_ONLY` (a dry run): only a file this run makes is written, never one
 /// that was there.
 fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    // O_EXCL first, which also refuses a symlink in PATH's last place:
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // O_EXCL first, which never follows a link in PATH's last place:
     // whether this run made the file decides whether it may be chowned.
     let (mut f, created) = match std::fs::OpenOptions::new()
         .write(true)
@@ -384,17 +385,39 @@ fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
         .open(path)
     {
         Ok(f) => (f, true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !new_only => (
-            std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)?,
-            false,
-        ),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !new_only => {
+            // Something is there.  A link to a regular file (a name planted
+            // in a shared directory, or a link to a shared file) is refused,
+            // never truncated or made 0600 (HD4-03); a link to a device or
+            // pipe (/dev/stdout -> /proc/self/fd/1, /dev/null) is written to
+            // as before.  Opened without O_TRUNC: what was opened is checked
+            // first, so a swap between the two looks is refused untouched.
+            let l = std::fs::symlink_metadata(path)?;
+            if l.file_type().is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                return Err(link_refusal());
+            }
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            let m = f.metadata()?;
+            let now = std::fs::metadata(path)?;
+            if (m.dev(), m.ino()) != (now.dev(), now.ino()) {
+                return Err(std::io::Error::other(
+                    "it changed while being opened: not written",
+                ));
+            }
+            if m.is_file() {
+                // A regular file only as PATH itself, never through a link.
+                if l.file_type().is_symlink() || (m.dev(), m.ino()) != (l.dev(), l.ino()) {
+                    return Err(link_refusal());
+                }
+                f.set_len(0)?;
+            }
+            (f, false)
+        }
         Err(e) => return Err(e),
     };
     if f.metadata()?.is_file() {
-        // Someone else's file, writable by us: it keeps its mode.
+        // Made by this run or PATH's own regular file: 0600 either way (the
+        // report may hold what redaction would hide).  A device keeps its mode.
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
         let (uid, gid) = (
             std::env::var("SUDO_UID").ok(),
@@ -411,6 +434,13 @@ fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
         }
     }
     f.write_all(text.as_bytes())
+}
+
+/// `write_report`'s refusal of a symbolic link to a regular file.
+fn link_refusal() -> std::io::Error {
+    std::io::Error::other(
+        "a symbolic link to a regular file: not written through (give the file itself, or a new name)",
+    )
 }
 
 /// Who a report file is handed to: under sudo (root, `SUDO_UID` a user's
@@ -1401,6 +1431,32 @@ mod tests {
         assert_eq!(
             std::fs::metadata("/dev/null").unwrap().permissions().mode(),
             before
+        );
+        // A link to a regular file: refused, the file untouched, its mode
+        // kept (HD4-03).  A link to a device is written through as before.
+        let keep = t.root().join("keep.txt");
+        std::fs::write(&keep, "keep").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = t.root().join("link.txt");
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
+        let e = write_report(link.to_str().unwrap(), "seven", false).unwrap_err();
+        assert!(
+            e.to_string().contains("symbolic link to a regular file"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let null = t.root().join("null");
+        std::os::unix::fs::symlink("/dev/null", &null).unwrap();
+        write_report(null.to_str().unwrap(), "eight", false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&null)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
         // A dry run's (BKO_HOLT_NO_COMMIT): a new file only.
         let dry = t.root().join("dry.txt");

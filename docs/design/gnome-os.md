@@ -980,6 +980,34 @@ restore breaks TPM unlock with or without bko (https://os.gnome.org/docs/using.h
 - `redact.rs` lists, `classes.json`, the holttest1d README row and
   check-manifests.py's count: one session at a time.
 
+## Finishing plan (2026-12-01)
+
+Where it stands:
+
+- **GN3 is done.** a14c3e3, with ext-audit fixes 06a9a59. Its review never ran.
+- **GN1 is part done.** In git: `make-gnomeos.sh` (dae5943), `testvm/gnomeos/` (3b1ac58) and the `rebuild-one.sh` lines. On Chopin: the 51.1 ISO and its SHA-256, and the `sysupdate-51.1-66` feed in `rebuild-inputs/gnomeos51`.
+  - **Blocker:** `gnomeos51` boots to SSH, but `updatectl update host@51.1-66` fails with "No available partition of a suitable size found". `repart.raw.d` makes only 3 partitions: the ESP, `usr-verity-A` and `usr-A`. There are no B slots and no root. Three earlier failed builds and a `dbg.qcow2` are still in `/bkoscratch/vms/gnomeos51*`.
+  - **Not started:** `-tpm`, the second-host copy, and "What GN1 found".
+- **KDE Linux is paused until 2027-01-11.** Its shared dump `sysupdate.rs` (K2, K3, d8faaa9) is in. The shared pieces it was to build later have not been built: `Linux.sysupdate`, `K-uki` and the UKI-aware L rule, `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename manifest rule. Under "Shared lines" ("whichever session lands first builds them"), **GNOME OS builds them now**, generic. KDE reuses them on resume. A note goes into the shared folder.
+
+Order (S = serial, P = runs in parallel with the line above):
+
+| Step | Work | Needs | Est. |
+|---|---|---|---|
+| F1 | GN1 rest: add the B slots (`usr-verity-B`, `usr-B` as `gnomeos_usr_empty`) and the btrfs root to `repart.raw.d` at upstream's sizes. Rebuild `gnomeos51` and update into B. Build `-tpm` (swtpm, pcrlock, unattended twice). Boot both slots. Copy to a second host. Settle every *check*. Write "What GN1 found". Commit. Delete `.failed1-3` and `dbg.*` | — | 1 d |
+| F2 (P) | GN3 review at High, then the fix. Diff a14c3e3 + 06a9a59 | — | 0.3 d |
+| F3 (S) | GN2 dump from F1's real dumps. Settle the two open checks: erofs-on-verity by `CRYPT-VERITY-`, and that `gnomeos_usr_empty` does not rank as newest | F1 | 1.5 d |
+| F4 (S) | GN4 load | F2, F3 | 1.25 d |
+| F5 (P) | GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
+| F6 (P) | GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
+| F7 (S) | GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
+| F8 (P) | GN8 golden plan, corpus, Test2 registration | F4 | 0.4 d |
+| F9 (S) | GN10 BackShot1 plumbing, including the shared `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename rule. QEMU rehearsal on both guests | F7 | 2 d |
+| F10 (P) | GN9 docs and memory | F7 | 0.2 d |
+| F11 | GN11 on the A100: the user's hand install (Secure Boot stays off), adopt, cycle, verify, older-slot boot. **Waits for the user** | F9 | 0.75 d + install |
+
+About 10 working days to F10. F11 is then the user's slot. Each step's code goes through a High subagent and the session stays at Medium (memory "Effort: Medium, code at High"). Commits go on main by path. Nothing is pushed unless asked.
+
 ## Pieces to build (ordered, est.)
 
 | # | Piece | Effort |

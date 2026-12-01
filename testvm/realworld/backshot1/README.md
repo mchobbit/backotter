@@ -862,7 +862,15 @@ files, bko-holt's boot stage `dracut --force`, `grub-install
 --efi-directory=/efi` and `grub-mkconfig`, the restored system booted by its
 `gentoo` NVRAM entry, `bs1-verify` PASS (268,180 files compared, nothing
 unexpected).  The systemd rehearsal (no `--openrc`) passed again the same
-day on the same host, its 59 checks.  Not yet run on the A100.
+day on the same host, its 59 checks.
+
+On the A100, 2026-12-01: installed in about 13 min from the stick
+(BKO-GENTOO-INSTALL-OK 13:58), booted with nothing typed, adopt and
+preflight ok; run `gentoo-2.18-20261201-140722` PASS hands-free (268,178
+files compared, nothing unexpected; the round 5 min).  The run before it,
+`gentoo-2.18-20261201-135939`, failed only on `root/bs1-phase1.log`, a log
+the controller had the detached backup write into `/` while it was backed
+up: keep such a log in `/run`.
 
 ## Mageia: DrakX, msec and shorewall
 

@@ -304,6 +304,28 @@ impl DumpFailed {
     }
 }
 
+/// What R gives to its end, the last 16 KiB of it kept (an archiver's
+/// standard error); a read `EINTR` broke off is retried (ext-audit 010), any
+/// other read error ends it.
+fn tail_of(r: &mut impl Read) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                all.extend_from_slice(&buf[..n]);
+                if all.len() > 16384 {
+                    all.drain(..all.len() - 16384);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    all
+}
+
 /// Runs ARGV and reads at most MAX bytes of its standard output: the
 /// bytes, or why not.  ASKS: its standard error is the terminal's (it may
 /// ask for the password there), not read.
@@ -332,22 +354,7 @@ pub(crate) fn run_dump(
     let mut err_pipe = child.stderr.take();
     // Standard error in a thread of its own, so a full pipe there can't
     // stop the dump (its last 16 KiB kept).
-    let errs = std::thread::spawn(move || {
-        let mut all = Vec::new();
-        if let Some(p) = err_pipe.as_mut() {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = p.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                all.extend_from_slice(&buf[..n]);
-                if all.len() > 16384 {
-                    all.drain(..all.len() - 16384);
-                }
-            }
-        }
-        all
-    });
+    let errs = std::thread::spawn(move || err_pipe.as_mut().map(tail_of).unwrap_or_default());
     let read = match child.stdout.take() {
         Some(mut o) => read_capped(&mut o, max),
         None => Ok(Vec::new()),
@@ -668,6 +675,38 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The archiver's standard error is read to its end through `EINTR`
+    /// (ext-audit 010), its last 16 KiB kept; another read error ends it.
+    #[test]
+    fn tail_of_retries_eintr() {
+        struct R(Vec<std::io::Result<Vec<u8>>>);
+        impl Read for R {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop() {
+                    None => Ok(0),
+                    Some(Ok(b)) => {
+                        buf[..b.len()].copy_from_slice(&b);
+                        Ok(b.len())
+                    }
+                    Some(Err(e)) => Err(e),
+                }
+            }
+        }
+        let eintr = || Err(std::io::ErrorKind::Interrupted.into());
+        let mut r = R(vec![
+            Ok(b"cd".to_vec()),
+            eintr(),
+            eintr(),
+            Ok(b"ab".to_vec()),
+        ]);
+        assert_eq!(tail_of(&mut r), b"abcd");
+        let other = Err(std::io::ErrorKind::BrokenPipe.into());
+        let mut r = R(vec![Ok(b"cd".to_vec()), other, Ok(b"ab".to_vec())]);
+        assert_eq!(tail_of(&mut r), b"ab");
+        let mut r = R((0..5).map(|_| Ok(vec![b'x'; 4096])).collect());
+        assert_eq!(tail_of(&mut r).len(), 16384);
+    }
 
     fn h(file: &str, body: &[u8]) -> Value {
         Obj::new()

@@ -788,21 +788,26 @@ fn sha256_compress(h: &mut [u32; 8], block: &[u8], w: &mut [u32; 64]) {
 
 /// SHA-256 of the file at PATH, as `sha256sum` prints it, read a MiB at a
 /// time whatever its size (a 250 MB unified kernel image: `sha256_hex`
-/// would hold it whole).
+/// would hold it whole), a read `EINTR` broke off retried (ext-audit 010).
 ///
 /// # Errors
 ///
 /// The file's open or read error.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = File::open(path)?;
+    sha256_read(&mut File::open(path)?)
+}
+
+/// `sha256_file`'s reading: R to its end, a MiB at a time.
+fn sha256_read(r: &mut impl Read) -> std::io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
-        h.update(&buf[..n]);
     }
     Ok(h.hex())
 }
@@ -897,7 +902,42 @@ fn sha256_digest(h: [u32; 8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod sha256_tests {
-    use super::{hex, sha256, sha256_file, sha256_hex, sha256_short};
+    use super::{hex, sha256, sha256_file, sha256_hex, sha256_read, sha256_short};
+
+    /// A reader whose every other read is broken off by a signal (`EINTR`)
+    /// and the rest give one byte at most.
+    struct Interrupted<'a> {
+        b: &'a [u8],
+        stop: bool,
+    }
+
+    impl std::io::Read for Interrupted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.stop = !self.stop;
+            if self.stop {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let n = self.b.len().min(buf.len()).min(1);
+            buf[..n].copy_from_slice(&self.b[..n]);
+            self.b = &self.b[n..];
+            Ok(n)
+        }
+    }
+
+    /// `EINTR` is retried, not taken for the end or an error (ext-audit 010).
+    #[test]
+    fn sha256_read_retries_eintr() {
+        let mut r = Interrupted {
+            b: b"abc",
+            stop: false,
+        };
+        assert_eq!(sha256_read(&mut r).unwrap(), sha256_hex(b"abc"));
+        let mut r = Interrupted {
+            b: b"",
+            stop: false,
+        };
+        assert_eq!(sha256_read(&mut r).unwrap(), sha256_hex(b""));
+    }
 
     /// The streaming hasher agrees with the one-shot one whatever the
     /// pieces it's given.

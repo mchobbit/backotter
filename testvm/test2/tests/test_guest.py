@@ -3026,6 +3026,24 @@ class RunnerBlocks(unittest.TestCase):
         self.assertIn("WEAR_TAG=guest:", calls[0])
         self.assertIn("debian12", calls[0])
 
+    def test_cmd_fingerprints_sync_runs_vm_updates_sync_on_the_first_host(self):
+        from t2lib import facts as factsmod
+        calls = []
+
+        class IO:
+            def sh(self, host, cmd, timeout=60, input=None):
+                calls.append((host, cmd))
+                return 0, "g1: written", ""
+        with mock.patch.object(factsmod, "probe", lambda *a, **k: self.fail("--sync probes nothing")):
+            self.assertEqual(guest.cmd_fingerprints(["--sync"], out=lambda x: None, io=IO()), 0)
+            self.assertEqual(guest.cmd_fingerprints(["debian12", "--sync"], out=lambda x: None, io=IO()), 0)
+            self.assertEqual(guest.cmd_fingerprints(["--sync", "--reproject"], out=lambda x: None, io=IO()), 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({h for h, _ in calls}, {guest.first_host()})
+        self.assertTrue(calls[0][1].endswith("/testvm/vm-update --sync-fingerprints"), calls[0][1])
+        self.assertTrue(calls[1][1].endswith("--sync-fingerprints debian12"), calls[1][1])
+        self.assertNotIn("--probe", calls[0][1])
+
     def test_a_worlds_other_host_path_reaches_every_vm_update(self):
         # (vm-update refuses a world with no VM_UPDATE_REMOTE_VMS: the other host's default is the real fleet)
         from t2lib import facts as factsmod

@@ -3150,7 +3150,9 @@ class World(TempDir):
         self.vms = self.work / "vms"
         self.vms.mkdir(parents=True)
         self.root = self.tmp / "state"
-        for name, value in (("WORK", self.work), ("VMS", self.vms), ("RAM_BASE", self.tmp / "ram"), ("say", lambda *a: None)):
+        # CACHES fresh and empty: a main() run by another test on the real tree may have filled it
+        for name, value in (("WORK", self.work), ("VMS", self.vms), ("RAM_BASE", self.tmp / "ram"), ("say", lambda *a: None),
+                            ("CACHES", []), ("caches_down", set())):
             p = mock.patch.object(VU, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -3212,6 +3214,203 @@ class TestSidecarsAndReproject(World):
         self.assertEqual(stat.S_IMODE(d.parent.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((d / "gen1.json").stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE((d / "gen1.pkgset").stat().st_mode), 0o600)
+
+
+class TestCaches(World):
+    """The sidecar on the vm-store caches (2026-12-01: vm-store never carries image-fingerprint.json,
+    so Chopin keyed t2's cells by its digest and every cache by the generation).  Each cache is a
+    home of its own, its vms/g1 a link into a live dir, as vm-store link makes it."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.guest_dir()
+        (self.d / VU.STATE_FILE).write_text(json.dumps({"generation": "gen1"}))
+        self.homes, self.ssh = {}, []
+        for host, gen in (("cache1", "gen1"), ("cache2", "gen2"), ("cache3", None)):
+            home = self.tmp / host
+            (home / "backotter-work" / "vms").mkdir(parents=True)
+            if gen:
+                live = home / "bko-cache" / "live" / "g1" / "v1" / "g1"
+                live.mkdir(parents=True)
+                (live / VU.STATE_FILE).write_text(json.dumps({"generation": gen}))
+                (home / "backotter-work" / "vms" / "g1").symlink_to(live)
+            self.homes[host] = home
+        real = VU.on_host
+
+        def on_host(host, script, *args, input=None):
+            if host is None:
+                return real(None, script, *args, input=input)
+            self.ssh.append(host)
+            if host not in self.homes:
+                e = VU.Failed(f"on {host}: ssh: connect to host {host}: No route to host")
+                e.status = 255
+                raise e
+            r = subprocess.run(["bash", "-c", script, "bash", *args], input=input, capture_output=True, text=True,
+                               cwd=self.homes[host])
+            if r.returncode:
+                raise VU.Failed(r.stderr)
+            return r.stdout
+        for name, value in (("on_host", on_host), ("REMOTE_VMS", "backotter-work/vms"),
+                            ("CACHES", ["cache1", "cache2", "cache3", "down4"]), ("caches_down", set())):
+            x = mock.patch.object(VU, name, value)
+            x.start()
+            self.addCleanup(x.stop)
+        self.g = FakeGuest(d=self.d)
+
+    def side_on(self, host):
+        p = self.homes[host] / "bko-cache" / "live" / "g1" / "v1" / "g1" / VU.FP_FILE
+        return json.loads(p.read_text()) if p.exists() else None
+
+    def test_a_probes_sidecar_reaches_the_cache_at_its_generation_alone(self):
+        VU.write_sidecars(self.g, [None], build("debian12"), "gen1", "probe")
+        here = json.loads((self.d / VU.FP_FILE).read_text())
+        self.assertEqual(self.side_on("cache1"), here)
+        self.assertIsNone(self.side_on("cache2"))
+        self.assertFalse((self.homes["cache3"] / "backotter-work" / "vms" / "g1").exists())
+        note = self.g.notes[-1]
+        self.assertIn("written on cache(s) cache1", note)
+        for why in ("cache2 (at gen2)", "cache3 (no copy)", "down4 (", "No route to host"):
+            self.assertIn(why, note)
+
+    def test_a_cache_down_is_asked_once_a_run(self):
+        VU.write_sidecars(self.g, [None], build("debian12"), "gen1", "probe")
+        VU.write_sidecars(self.g, [None], build("debian12"), "gen1", "probe")
+        self.assertEqual(self.ssh.count("down4"), 1)
+        self.assertEqual(self.ssh.count("cache2"), 2)
+
+    def test_no_caches_no_ssh(self):
+        with mock.patch.object(VU, "CACHES", []):
+            VU.write_sidecars(self.g, [None], build("debian12"), "gen1", "probe")
+        self.assertEqual(self.ssh, [])
+        self.assertEqual(self.g.notes, [])
+
+    def stored(self, listing):
+        VU.write_json(None, "g1", VU.FP_FILE, FP.sidecar(build("debian12"), "gen1", "update", "t"))
+        VU.save_dump(self.g, "gen1", json.dumps(dump_of("debian12")).encode(), listing)
+        for host, gen in (("cache1", "gen1"), ("cache2", "gen2")):
+            VU.write_json(host, "g1", VU.FP_FILE, {"generation": gen})
+
+    def test_reproject_reaches_the_caches(self):
+        self.stored(pkgset_of("debian12"))
+        VU.reproject(self.g, [None])
+        self.assertEqual(self.side_on("cache1"), json.loads((self.d / VU.FP_FILE).read_text()))
+        self.assertEqual(self.side_on("cache2"), {"generation": "gen2"})
+
+    def test_reprojects_removal_reaches_the_caches(self):
+        self.stored("unknown\n")
+        self.assertIn("generation stands in", VU.reproject(self.g, [None]))
+        self.assertIsNone(self.side_on("cache1"))
+        self.assertEqual(self.side_on("cache2"), {"generation": "gen2"}, "another generation's is left alone")
+        self.assertIn("removed on cache(s) cache1", self.g.notes[-1])
+
+    def test_sync(self):
+        side = FP.sidecar(build("debian12"), "gen1", "probe", "t")
+        VU.write_json(None, "g1", VU.FP_FILE, side)
+        self.assertIn("written on cache(s) cache1", VU.sync_fingerprints(self.g))
+        self.assertEqual(self.side_on("cache1"), side)
+        self.assertEqual(VU.current_sidecars(), ["g1"])
+
+    def test_sync_of_a_sidecar_of_another_generation_copies_nothing(self):
+        VU.write_json(None, "g1", VU.FP_FILE, FP.sidecar(build("debian12"), "gen0", "probe", "t"))
+        self.assertIn("nothing to sync", VU.sync_fingerprints(self.g))
+        self.assertEqual(self.ssh, [])
+        self.assertEqual(VU.current_sidecars(), [])
+
+    def test_finish_carries_its_pendings_fingerprint(self):
+        side = {"generation": "gen1", "holt": {"digest": "d"}}
+        VU.write_json(None, "g1", VU.PENDING_FILE, {"overlays": {}, "fingerprint": side})
+        state = {None: {"updates": 2, "generation": "gen1"}}
+        with mock.patch.object(VU, "busy", lambda *a: []), mock.patch.object(VU, "merge_on", lambda g, h, p: None), \
+                mock.patch.object(VU, "check_hosts", lambda g, h, start: state):
+            VU.finish(self.g, [None])
+        self.assertEqual(self.side_on("cache1"), side)
+
+    def test_a_merge_carries_its_fingerprint(self):
+        # ship_and_commit's success: the same sidecar its pending carried, at the new generation
+        got = []
+        overlay = self.d / "o"
+        overlay.write_text("overlay")
+        self.g.path = lambda img: "/orig"
+        states = {None: {"generation": "a" * 64, "updates": 1, "sha256": {"g1.qcow2": "s"}}}
+        with mock.patch.object(VU, "to_caches", lambda g, side, gen: got.append((side, gen))), \
+                mock.patch.object(VU, "sha256_on", lambda h, p: "sum"), \
+                mock.patch.object(VU, "check_hosts", lambda g, h, start, exclude=None, ref=None: states), \
+                mock.patch.object(VU, "merge_on", lambda g, h, p: None), \
+                mock.patch.object(VU, "fingerprint_mod", lambda: FP):
+            gen = VU.ship_and_commit(self.g, [None], {"/orig": str(overlay)}, states, build("debian12"), None, None)
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0][0]["generation"], got[0][1]), (gen, gen))
+
+
+class TestCacheHosts(TempDir):
+    TABLE = types.SimpleNamespace(with_role=lambda role: {"cache": ("cinqcent", "cage", "czerny")}.get(role, ()),
+                                  addr=lambda h: f"{h}.local")
+
+    def caches(self, named, others=(), me="cage"):
+        with mock.patch.object(VU, "HOSTS_TABLE", self.TABLE), mock.patch.object(VU, "real_tree", lambda w: True), \
+                mock.patch.object(VU.socket, "gethostname", lambda: me):
+            return VU.cache_hosts(named, list(others))
+
+    def test_the_enabled_caches_but_this_host_and_the_others(self):
+        self.assertEqual(self.caches(False, me="chopin"), ["cinqcent.local", "cage.local", "czerny.local"])
+        self.assertEqual(self.caches(False, ["czerny.local"], me="cage.local"), ["cinqcent.local"])
+
+    def test_none_with_hosts_named(self):
+        self.assertEqual(self.caches(True), [])
+
+    def test_none_in_a_world(self):
+        with mock.patch.object(VU, "HOSTS_TABLE", self.TABLE), mock.patch.object(VU, "WORK", self.tmp):
+            self.assertEqual(VU.cache_hosts(False, []), [])
+
+    def main(self, *argv, real=True, first=True):
+        seen = []
+
+        def update(name, args, hosts):
+            seen.append((name, list(VU.CACHES)))
+            return "ok"
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["vm-update", *argv]), mock.patch.object(VU, "update", update), \
+                mock.patch.object(VU, "HOSTS_TABLE", self.TABLE), mock.patch.object(VU, "real_tree", lambda w: real), \
+                mock.patch.object(VU, "on_first_host", lambda: first), mock.patch.object(VU, "CACHES", []), \
+                mock.patch.object(VU.socket, "gethostname", lambda: "chopin"), \
+                mock.patch.object(VU, "VMS", self.tmp / "vms"), mock.patch.dict(os.environ, {"VM_UPDATE_REMOTE_VMS": "w/vms"}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            for v in ("T2_HOST_ROOT", "T2_WORK"):
+                os.environ.pop(v, None)
+            try:
+                rc = VU.main()
+            except SystemExit as e:
+                rc = e.code
+        return rc, seen, out.getvalue()
+
+    def test_main_adds_the_caches_on_the_real_tree_alone(self):
+        rc, seen, _ = self.main("--reproject", "g1")
+        self.assertEqual((rc, seen), (0, [("g1", ["cinqcent.local", "cage.local", "czerny.local"])]))
+        rc, seen, _ = self.main("--hosts", "", "--reproject", "g1")
+        self.assertEqual((rc, seen), (0, [("g1", [])]))
+        rc, seen, _ = self.main("--reproject", "g1", real=False)
+        self.assertEqual((rc, seen), (0, [("g1", [])]))
+
+    def test_sync_defaults_to_the_current_sidecars(self):
+        for name, gen in (("a", "x"), ("b", "y"), ("c", None)):
+            (self.tmp / "vms" / name).mkdir(parents=True)
+            (self.tmp / "vms" / name / VU.STATE_FILE).write_text(json.dumps({"generation": "x"}))
+            if gen:
+                (self.tmp / "vms" / name / VU.FP_FILE).write_text(json.dumps({"generation": gen}))
+        rc, seen, _ = self.main("--sync-fingerprints")
+        self.assertEqual((rc, [n for n, _ in seen]), (0, ["a"]))
+        rc, seen, _ = self.main("--sync-fingerprints", "b", "c")
+        self.assertEqual([n for n, _ in seen], ["b", "c"])
+
+    def test_sync_is_refused_off_the_real_tree_and_elsewhere_and_with_hosts(self):
+        for kw in ({"real": False}, {"first": False}):
+            rc, seen, out = self.main("--sync-fingerprints", "g1", **kw)
+            self.assertEqual((rc, seen), (1, []), kw)
+            self.assertIn("only on the real tree", out)
+        rc, seen, out = self.main("--hosts", "", "--sync-fingerprints", "g1")
+        self.assertEqual((rc, seen), (2, []))
+        rc, seen, out = self.main("--reproject", "--sync-fingerprints", "g1")
+        self.assertEqual(rc, 2)
 
 
 # --- the fleet lock ----------------------------------------------------------------------------
@@ -4652,7 +4851,7 @@ class TestArguments(unittest.TestCase):
         rc, text = self.main("--help")
         self.assertEqual(rc, 0)
         for opt in ("--try", "--probe", "--hosts", "--jobs", "--cpus", "--memory", "--out", "--hook", "--push", "--write-fingerprint",
-                    "--merge-gate", "--keep-failed", "--status", "--finish", "--reproject", "--hold-fleet-lock", "VM_UPDATE_RAM",
+                    "--merge-gate", "--keep-failed", "--status", "--finish", "--reproject", "--sync-fingerprints", "--hold-fleet-lock", "VM_UPDATE_RAM",
                     "VM_UPDATE_ROUND", "BKO_WORK", "VM_UPDATE_REMOTE_VMS", "VM_UPDATE_HOLT_BIN"):
             self.assertIn(opt, text, opt)
 

@@ -152,7 +152,7 @@ Every regular file in the guest dir, recursively, is stored, except:
 - install media: `*.iso`, `*.iso.*`, `*.img`, `*.img.*`, `*.raw*`, `*.tar*`, `*.tgz`, `*.xz`, `*.bz2`, `*.zst`
 - any other non-disk file over 64 MiB
 
-Each skip prints one line. `image-state` is read and checked but not stored; the materialized dir gets the synthesized one. Test-guest secrets are stored 0400 and go to the gmk backups with the rest of the store **[D3]**.
+Each skip prints one line. `image-state` is read and checked but not stored; the materialized dir gets the synthesized one. `image-fingerprint.json` reaches a cache through vm-update, not the store (2026-12-01): every sidecar vm-update writes or removes also goes to each enabled cache whose `vms/G` (its live dir) is at the sidecar's generation, and `vm-update --sync-fingerprints` (`t2 guest-fingerprints --sync`) copies Chopin's current ones to caches that linked a generation since. verify, gc, compress and relink ignore that extra file in a live dir. Test-guest secrets are stored 0400 and go to the gmk backups with the rest of the store **[D3]**.
 
 ## 2. The tool
 

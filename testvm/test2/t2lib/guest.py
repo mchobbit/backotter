@@ -2092,16 +2092,31 @@ def cmd_lines(argv, out=print):
 # --- t2 guest-fingerprints -----------------------------------------------------------------------------
 
 def cmd_fingerprints(argv, out=print, io=None):
-    """t2 guest-fingerprints [GUEST...] [--reproject]: serial vm-update --probe --write-fingerprint on
+    """t2 guest-fingerprints [GUEST...] [--reproject | --sync]: serial vm-update --probe --write-fingerprint on
     Chopin for guests with image-state and no fingerprint at their generation (--reproject: for those
-    with a sidecar).  Never inside BkoTest2: a write during a run invalidates rows."""
+    with a sidecar; --sync: vm-update --sync-fingerprints, Chopin's current sidecars copied to the
+    vm-store caches at their generation, no boot).  Never inside BkoTest2: a write during a run
+    invalidates rows."""
     from . import facts as factsmod
     from . import run as runmod
     args = list(argv)
     reproject = "--reproject" in args
-    args = [a for a in args if a != "--reproject"]
+    sync = "--sync" in args
+    args = [a for a in args if a not in ("--reproject", "--sync")]
+    if reproject and sync:
+        out("--reproject and --sync don't combine")
+        return 2
     io = io or hostjob.HostIO()
     host = first_host()
+    if sync:
+        work = hostrun.host_path(os.environ.get("T2_WORK") or "~/backotter-work")
+        envs = " ".join(f"{k}={hostrun.rq(v)}" for k, v in sorted(vm_update_env().items()))
+        rc, text, err = io.sh(host, f"env {envs} BKO_WORK={hostrun.rq(work)} {hostrun.rq(work.rstrip('/') + '/testvm/vm-update')}"
+                              " --sync-fingerprints" + "".join(" " + shlex.quote(g) for g in args), timeout=3600)
+        out((text or "").rstrip())
+        if rc:
+            out(f"--sync-fingerprints exit {rc}: {str(err).strip()[-300:]}")
+        return 1 if rc else 0
     f = factsmod.probe(host, {}, save=False)
     if not f.get("ok"):
         out(f"{host}: no facts: {f.get('error')}")

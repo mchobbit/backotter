@@ -6,6 +6,7 @@ Usage: vm-update [--try | --probe | --ship] [--hosts H,...] [--jobs N] [--cpus N
                  [--write-fingerprint] [--merge-gate CMD] [--keep-failed] GUEST...
        vm-update --status|--finish [--hosts H,...] GUEST...
        vm-update --reproject [--hosts H,...] GUEST...
+       vm-update --sync-fingerprints [GUEST...]
        vm-update --hold-fleet-lock RUN
 
 Run on the host that has the guests (Chopin), from anywhere: GUEST is a
@@ -82,7 +83,8 @@ update (NetBSD: a release's base sets) is reported and left alone.
   --probe       boot the guest and run its hooks only: no update, no reboot.
                 With --write-fingerprint also its listing and dump, which
                 make its image-fingerprint.json on every host (the hosts must
-                be at one generation)
+                be at one generation), and on each vm-store cache at that
+                generation (below)
   --hosts HOST,...
                 the other hosts (default: the fleet, testvm/hosts.json's
                 hosts with the role fleet, chopin and cinqcent, but this
@@ -140,6 +142,22 @@ update (NetBSD: a release's base sets) is reported and left alone.
                 (HOST_ROOT/guest-dumps/GUEST/GEN.*), with no boot, after
                 fingerprint.py or holttest1d/judge.py changed.  A digest that
                 moved goes in the sidecar's `was`
+  --sync-fingerprints
+                on the first fleet host, with no boot: copy each GUEST's
+                image-fingerprint.json (default: every guest here whose
+                sidecar is of its generation) to the vm-store caches at that
+                generation, for a cache that linked it since the sidecar was
+                written.  The real tree only
+
+The caches: vm-store never stores image-fingerprint.json (docs/design/
+image-store.md 1.8), so every sidecar written or removed (--probe
+--write-fingerprint, a real update's or --finish's merge, --ship's,
+--reproject) also goes to each enabled host with the role cache in
+testvm/hosts.json that isn't this one or in the hosts: there vms/GUEST is a
+link into its cache's live dir, written only when its image-state names the
+sidecar's generation.  A cache that is down, has no copy, or is at another
+generation is passed by with a line, never a failure.  Never with --hosts,
+nor in a test's world (BKO_WORK not the real tree).
   --hold-fleet-lock RUN
                 for GuestTest2 update's driver: take the fleet lock for round
                 RUN, print "held", and keep it while a line arrives on stdin
@@ -244,6 +262,9 @@ def _host_table():
 # fleet host, holds the fleet lock.
 HOSTS_TABLE = _host_table()
 ALL_HOSTS = [HOSTS_TABLE.addr(h) for h in HOSTS_TABLE.with_role("fleet")]
+# The vm-store caches the sidecar also goes to (main sets it: cache_hosts), and those found down.
+CACHES: list[str] = []
+caches_down: set[str] = set()
 SNAPSHOT = "fresh-install"
 STATE_FILE = "image-state"
 PENDING_FILE = ".vm-update.pending"     # a merge step 5 left undone, for --finish
@@ -1732,6 +1753,8 @@ def ship_and_commit(g: Guest, hosts: list[str | None], overlays: dict[str, str],
             raise Failed(f"the merge failed on {where(host)} ({e if isinstance(e, Failed) else f'{type(e).__name__}: {e}'})"
                          ", so the hosts may now differ.  The overlays are kept there: once the cause is gone,"
                          f" vm-update --finish {g.name}{'' if ref is None else f' on {ref}'} completes it")
+        if side is not None:
+            to_caches(g, side, generation)
     finally:
         for room in rooms:
             room.release()
@@ -1751,10 +1774,12 @@ def ship_and_commit(g: Guest, hosts: list[str | None], overlays: dict[str, str],
 
 def finish(g: Guest, hosts: list[str | None]) -> str:
     done = []
+    side = None
     for host in merge_order(hosts):
         pending = read_json(host, g.name, PENDING_FILE)
         if not pending:
             continue
+        side = pending.get("fingerprint") or side
         users = [u for img in g.images for u in busy(host, g.name, img, [
             on_host(host, 'realpath -m -- "$1"', p).strip() for p in pending["overlays"].values()])]
         if users:
@@ -1763,6 +1788,8 @@ def finish(g: Guest, hosts: list[str | None]) -> str:
         done.append(where(host))
     if not done:
         return "no merge left undone"
+    if side:
+        to_caches(g, side, side["generation"])
     state = check_hosts(g, hosts, start=False)[None]
     return f"merged on {', '.join(done)}; update {state['updates']} on {len(hosts)} host(s)"
 
@@ -1889,6 +1916,65 @@ def write_sidecars(g: Guest, hosts: list[str | None], rec: dict, generation: str
     side = fingerprint_mod().sidecar(rec, generation, source, utc_now(), read_json(ref, g.name, FP_FILE))
     for host in hosts:
         write_json(host, g.name, FP_FILE, side)
+    to_caches(g, side, generation)
+
+
+def cache_hosts(named: bool, others: list[str]) -> list[str]:
+    """CACHES: the enabled hosts with the role cache, but this one and OTHERS; none when the
+    hosts were NAMED (--hosts) or in a test's world, which must never reach the real caches."""
+    if named or not real_tree(WORK):
+        return []
+    skip = {h.split(".")[0].casefold() for h in [socket.gethostname(), *others]}
+    return [HOSTS_TABLE.addr(h) for h in HOSTS_TABLE.with_role("cache") if h.casefold() not in skip]
+
+
+def to_caches(g: Guest, side: dict | None, generation: str) -> str:
+    """SIDE (None: remove it) as image-fingerprint.json on each of CACHES whose copy (vms/G, a
+    link into its vm-store live dir) is at GENERATION.  Best effort: one line says what each did."""
+    done, passed = [], []
+    for host in CACHES:
+        if host in caches_down or not HOSTS_TABLE.runs_on(g.name, host):
+            continue
+        try:
+            state = read_json(host, g.name, STATE_FILE)
+            if not state:
+                passed.append(f"{host} (no copy)")
+            elif state.get("generation") != generation:
+                passed.append(f"{host} (at {str(state.get('generation'))[:12]})")
+            else:
+                write_json(host, g.name, FP_FILE, side)
+                done.append(host)
+        except Failed as e:
+            if e.status == 255:                # ssh's own: down, for the rest of this run
+                caches_down.add(host)
+            passed.append(f"{host} ({str(e).splitlines()[-1] if str(e) else e.status})")
+    msg = (f"{FP_FILE} {'written' if side else 'removed'} on cache(s) {', '.join(done) or 'none'}"
+           + (f"; passed by {', '.join(passed)}" if passed else ""))
+    if done or passed:
+        g.note(msg)
+        say(g.name, msg)
+    return msg
+
+
+def sync_fingerprints(g: Guest) -> str:
+    """--sync-fingerprints: this host's sidecar, if of its generation, to the caches at it."""
+    side = read_json(None, g.name, FP_FILE)
+    if not sidecar_current(side, (read_json(None, g.name, STATE_FILE) or {}).get("generation")):
+        return f"no {FP_FILE} of its generation here: nothing to sync"
+    return to_caches(g, side, side["generation"])
+
+
+def current_sidecars() -> list[str]:
+    """--sync-fingerprints' default: each guest here whose sidecar is of its generation."""
+    out = []
+    for d in sorted(VMS.iterdir()) if VMS.is_dir() else []:
+        try:
+            if d.is_dir() and sidecar_current(read_json(None, d.name, FP_FILE),
+                                              (read_json(None, d.name, STATE_FILE) or {}).get("generation")):
+                out.append(d.name)
+        except Failed:
+            pass
+    return out
 
 
 def generations(g: Guest, hosts: list[str | None]) -> str:
@@ -1919,9 +2005,11 @@ def reproject(g: Guest, hosts: list[str | None]) -> str:
     except fp.NoFingerprint as e:
         for host in hosts:
             write_json(host, g.name, FP_FILE, None)
+        to_caches(g, None, gen)
         return f"no fingerprint by today's rules ({e}): the sidecars are gone, and the generation stands in"
     for host in hosts:
         write_json(host, g.name, FP_FILE, new)
+    to_caches(g, new, gen)
     moved = [f for f in ("holt", "stic") if new[f]["digest"] != side[f]["digest"]]
     return f"reprojected; {'moved: ' + ', '.join(moved) if moved else 'the digests are as they were'}"
 
@@ -2844,14 +2932,17 @@ def update(name: str, args, hosts: list[str | None]) -> str:
     hosts = arch_hosts(name, hosts)
     if getattr(args, "ship", False) and not hosts:
         raise Failed("no fleet host runs this guest's architecture: --ship has nowhere to merge it")
-    if args.status or args.finish or args.reproject:
+    sync = getattr(args, "sync_fingerprints", False)
+    if args.status or args.finish or args.reproject or sync:
         g = Guest(name)
-        what = "--status" if args.status else "--finish" if args.finish else "--reproject"
-        g.note(f"vm-update {what} on {socket.gethostname()}, hosts {[where(h) for h in hosts]}")
+        what = "--status" if args.status else "--finish" if args.finish else "--reproject" if args.reproject else "--sync-fingerprints"
+        g.note(f"vm-update {what} on {socket.gethostname()}, hosts {[where(h) for h in hosts]}, caches {CACHES}")
         if args.finish:
             return finish(g, hosts)
         if args.reproject:
             return reproject(g, hosts)
+        if sync:
+            return sync_fingerprints(g)
         states = check_hosts(g, hosts, start=False)
         state = states[None]
         if state is None:
@@ -2901,6 +2992,7 @@ USAGE = """vm-update [--try | --probe | --ship] [--hosts H,...] [--jobs N] [--cp
                  [--write-fingerprint] [--merge-gate CMD] [--keep-failed] GUEST...
        vm-update --status|--finish [--hosts H,...] GUEST...
        vm-update --reproject [--hosts H,...] GUEST...
+       vm-update --sync-fingerprints [GUEST...]
        vm-update --hold-fleet-lock RUN"""
 
 
@@ -2914,6 +3006,7 @@ def main() -> int:
     p.add_argument("--status", action="store_true")
     p.add_argument("--finish", action="store_true")
     p.add_argument("--reproject", action="store_true")
+    p.add_argument("--sync-fingerprints", action="store_true")
     p.add_argument("--hold-fleet-lock", metavar="RUN")
     p.add_argument("--hosts")
     p.add_argument("--jobs", type=int, default=3)
@@ -2932,11 +3025,12 @@ def main() -> int:
         if args.guests:
             p.error("--hold-fleet-lock takes no guests")
         return hold_fleet_lock(args.hold_fleet_lock)
-    if not args.guests:
+    sync = args.sync_fingerprints
+    if not args.guests and not sync:
         p.error("no guests named")
-    if sum([args.try_, args.probe, args.status, args.finish, args.reproject]) > 1:
-        p.error("--try, --probe, --status, --finish and --reproject don't combine")
-    real_update = not (args.try_ or args.probe or args.status or args.finish or args.reproject)
+    if sum([args.try_, args.probe, args.status, args.finish, args.reproject, sync]) > 1:
+        p.error("--try, --probe, --status, --finish, --reproject and --sync-fingerprints don't combine")
+    real_update = not (args.try_ or args.probe or args.status or args.finish or args.reproject or sync)
     if args.ship and not real_update:
         p.error("--ship is a real update: not with --try, --probe, --status, --finish or --reproject")
     if args.ship and args.hosts is not None:
@@ -2957,8 +3051,10 @@ def main() -> int:
         p.error("--merge-gate is for a real update")
     if args.write_fingerprint and not (args.probe or real_update):
         p.error("--write-fingerprint is for --probe or a real update")
-    if (args.status or args.finish or args.reproject) and (args.hook or args.push or args.out):
-        p.error("--status, --finish and --reproject take no --out, --hook or --push")
+    if (args.status or args.finish or args.reproject or sync) and (args.hook or args.push or args.out):
+        p.error("--status, --finish, --reproject and --sync-fingerprints take no --out, --hook or --push")
+    if sync and args.hosts is not None:
+        p.error("--sync-fingerprints copies to the caches (testvm/hosts.json's cache role): it takes no --hosts")
     me = socket.gethostname().split(".")[0].casefold()
     names = ALL_HOSTS if args.hosts is None else [h for h in args.hosts.split(",") if h]
     others = list(dict.fromkeys(h for h in names if h.split(".")[0].casefold() != me))
@@ -2969,8 +3065,13 @@ def main() -> int:
                   f" {socket.gethostname()} update them without it", file=sys.stderr)
             return 2
         hosts = list(others)                   # the fleet alone: nothing merges on this host
+    CACHES[:] = cache_hosts(args.hosts is not None, others)
+    if sync and not args.guests:
+        args.guests = current_sidecars()
+        if not args.guests:
+            print(f"vm-update: no guest in {VMS} has an {FP_FILE} of its generation")
     guests = args.guests = list(dict.fromkeys(name.rstrip("/") for name in args.guests))
-    boots = not (args.status or args.finish or args.reproject)
+    boots = not (args.status or args.finish or args.reproject or sync)
     if boots and os.environ.get("VM_UPDATE_RAM") and len(guests) > 1:
         p.error("VM_UPDATE_RAM is one guest's reservation: each guest watches only its own overlays against it")
 
@@ -2986,8 +3087,11 @@ def main() -> int:
             refuse_no_vms()
         if takes_lock or writes_sidecars or args.status:
             refuse_unaimed_world(others, takes_lock and not on_first_host())
-        if args.finish or writes_sidecars:
+        if args.finish or writes_sidecars or sync:
             refuse_on_real_tree()
+        if sync and not (real_tree(WORK) and on_first_host()):
+            raise Failed("--sync-fingerprints copies the real fleet's sidecars to the real caches:"
+                         f" only on the real tree on {ALL_HOSTS[0]}")
         # A by-hand --ship takes the fleet lock only for its merge (run_guest);
         # a round's job holds it shared throughout, as on the fleet.
         if takes_lock and not (args.ship and not round_run):

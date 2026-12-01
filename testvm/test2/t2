@@ -32,8 +32,9 @@
                                          (no --lock-wait)
   t2 guest-lines RUN [--show [GUEST]] [--accept GUEST...|--accept-all]
                                          a GuestTest2 run's new log lines, and accepting them
-  t2 guest-fingerprints [GUEST...] [--reproject]
+  t2 guest-fingerprints [GUEST...] [--reproject | --sync]
                                          probe guests with no fingerprint at their generation
+                                         (--sync: copy Chopin's to the vm-store caches, no boot)
   t2 self-test                           tests/test_*.py and testvm/backshot2/tests/test_*.py (a process each, 6 at once),
                                          drive.py --self-test, the specs' checker,
                                          the fixtures' leak scan and the class table's check

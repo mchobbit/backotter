@@ -40,8 +40,10 @@
 # /boot/init and the other root at /part-future beneath it: the tree
 # bko-holt's dump lists (mount_abroot below).  / is read raw (its /etc is
 # the lower); vm-chroot runs commands with /etc as the guest's overlay.
-# The roots are thin LVs, so vos-root is activated by LVM: refused while a
-# group of that name is active here (another Vanilla OS disk's).
+# The roots are thin LVs, so vos-root is activated by LVM: one mount of a
+# group of that name at a time on a host, a second waiting for the first's
+# vm-umount (VM_MOUNT_VG_WAIT seconds, default 3600), and refused while a
+# group of that name is active here other than by a vm-mount.
 #
 # Ubuntu Core (docs/design/ubuntu-core.md: uc24, uc24-fde), found by the pc
 # gadget's GPT names ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data:
@@ -472,8 +474,42 @@ if [[ ${#pvs[@]} -gt 0 ]]; then
             continue
         fi
         # LVM's own activation, under the guest's names.  (ABRoot's vos-root,
-        # whose roots are thin: every Vanilla OS disk has one.)
-        [[ $others == yes ]] && { undo; die "a volume group named $vg is already active on this host (another guest's or disk's of that name, or another mount of this one): vm-umount or deactivate it first"; }
+        # whose roots are thin: every Vanilla OS disk has one.)  Its name is
+        # the host's, one at a time: while another vm-mount holds a group of
+        # that name (its state file's "vg NAME" line: two BackShot2 cases of
+        # one Vanilla OS source at once), this one waits for that mount's
+        # vm-umount, up to VM_MOUNT_VG_WAIT seconds (default 3600), saying so
+        # once on stderr; a group of that name active otherwise (the host's,
+        # or a disk's set up by hand) is refused at once, as is one still
+        # held when the wait runs out.  The check and the activation are one
+        # step under /run/lock/vm-mount-vg-NAME.lock (not held while
+        # waiting), or two waiters would both find the name free.
+        vg_lock=/run/lock/vm-mount-vg-$vg.lock
+        vg_wait=${VM_MOUNT_VG_WAIT:-3600} waited=0 said=no
+        [[ $vg_wait =~ ^[0-9]+$ ]] || { undo; die "VM_MOUNT_VG_WAIT must be a number of seconds, not $vg_wait"; }
+        exec 8>"$vg_lock"
+        # (-w: a stray holder of the lock, never a hang.)
+        flock -w "$((vg_wait + 60))" 8 || { undo; die "could not take $vg_lock in $((vg_wait + 60)) s"; }
+        while :; do
+            # The group's devices active now not on this image's PVs (ours
+            # were deactivated above).
+            others=no
+            for lv in $(dmsetup ls 2>/dev/null | awk '{ print $1 }' | grep "^${vg//-/--}-[^-]" || true); do
+                [[ -n $(dm_leaves "$lv" | grep -vxF "$ours") ]] && others=yes
+            done
+            [[ $others == yes ]] || break
+            holders=""
+            for s in "$STATE_DIR"/*; do
+                [[ -f $s && $s != "$state" ]] || continue
+                awk -v v="$vg" '$1 == "vg" && $2 == v { f = 1 } END { exit !f }' "$s" && holders+="${holders:+, }$(systemd-escape --unescape --path "${s##*/}")"
+            done
+            [[ -n $holders ]] || { exec 8>&-; undo; die "a volume group named $vg is already active on this host (another guest's or disk's of that name, not a vm-mount's): deactivate it first"; }
+            ((waited < vg_wait)) || { exec 8>&-; undo; die "a volume group named $vg is already active on this host (vm-mount at $holders, still after ${waited} s): vm-umount it first"; }
+            [[ $said == yes ]] || echo "vm-mount: waiting for vm-umount of $holders, whose volume group is named $vg too (up to ${vg_wait} s)" >&2
+            said=yes
+            flock -u 8; sleep 5; waited=$((waited + 5))
+            flock -w "$((vg_wait + 60))" 8 || { undo; die "could not take $vg_lock in $((vg_wait + 60)) s"; }
+        done
         # A VG's name in read_only_volume_list covers all of its LVs ("*"
         # there would match only a VG named "*").
         ro_cfg=()
@@ -506,7 +542,9 @@ if [[ ${#pvs[@]} -gt 0 ]]; then
         fi
         # Recorded first: vm-umount deactivates what a failed activation left.
         echo "vg $vg $act_pvs" >>"$state"
-        vgchange --devicesfile "" --devices "$act_pvs" "${ro_cfg[@]}" -a y "$vg" >/dev/null || { undo; die "could not activate volume group $vg"; }
+        # (8>&-: a dmeventd that vgchange starts, to watch a thin pool, keeps no copy of the lock.)
+        vgchange --devicesfile "" --devices "$act_pvs" "${ro_cfg[@]}" -a y "$vg" >/dev/null 8>&- || { undo; die "could not activate volume group $vg"; }
+        exec 8>&-   # the group active, its name taken: the next mount of it waits above
         udevadm settle
         while read -r lv; do
             [[ -n $lv && -b $lv ]] && parts+=("$(realpath "$lv")")

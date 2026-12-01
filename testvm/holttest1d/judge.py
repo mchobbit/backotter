@@ -1699,6 +1699,29 @@ def fit_expect(plan, flat):
             hs = _int(flat.get(q + "content.hidden_sectors"))
             if hs is not None and hs != 0 and hs == _int(flat.get(q + "start_lba")):
                 step(q + "content.hidden_sectors", amount // ss)
+    # Ubuntu Core's boot.snapcore.partitions[] (snapd's seed, boot, save and
+    # data roles) repeat their partitions' start and size: each follows its
+    # own partition's fit, found by disk and device name where the source's
+    # numbers agree (one that doesn't is no mirror, and is compared as is).
+    names = {flat.get(f"storage.disks.{i}.name"): i for i in plan["disks"]}
+    n = 0
+    while f"boot.snapcore.partitions.{n}.device" in flat:
+        s = f"boot.snapcore.partitions.{n}."
+        n += 1
+        i = names.get(flat.get(s + "disk"))
+        if i is None:
+            continue
+        j = 0
+        while f"storage.disks.{i}.partitions.{j}.name" in flat \
+                and flat[f"storage.disks.{i}.partitions.{j}.name"] != flat.get(s + "device"):
+            j += 1
+        q = f"storage.disks.{i}.partitions.{j}."
+        if q + "name" not in flat or any(_int(flat.get(s + f)) != _int(flat.get(q + f))
+                                         for f in ("start_bytes", "size_bytes")):
+            continue
+        for f in ("start_bytes", "size_bytes"):
+            if q + f in want:
+                want[s + f] = want[q + f]
     for i, amount in plan["dm"].items():
         at = f"storage.dm_devices.{i}."
         step(at + "size_bytes", amount)

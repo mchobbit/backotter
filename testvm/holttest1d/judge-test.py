@@ -398,6 +398,48 @@ class Fit(unittest.TestCase):
         out = self.bad(src, dst, "--fit", str(-GIB))
         self.assertIn("DIFF fit:storage.disks.0.partition_table.backup_lba", out)
 
+    # Ubuntu Core: boot.snapcore.partitions[] repeat the disk's partitions'
+    # start and size, in snapd's role order (save before data), and follow
+    # the fit (bs2all-20261128-101037 uc24 J3-snapcore).
+
+    @staticmethod
+    def snapcore(d):
+        """Gpt_guest's dump D with Ubuntu Core's mirror of vda3 (save) and vda2 (data)."""
+        x = d["storage"]["disks"][0]
+        d["boot"] = {"snapcore": {"disk": "vda", "partitions": [
+            {"role": role, "device": p["name"], "disk": "vda", "number": p["number"],
+             "start_bytes": p["start_bytes"], "size_bytes": p["size_bytes"]}
+            for role, p in (("save", x["partitions"][2]), ("data", x["partitions"][1]))]}}
+        return d
+
+    def snapcore_fit(self):
+        src = self.snapcore(gpt_guest())
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, -GIB)
+        refit_fs(fit_part(x, 1, -GIB)["content"], -GIB)
+        return src, dst
+
+    def test_snapcore_mirror_follows_fit(self):
+        src, dst = self.snapcore_fit()
+        m = dst["boot"]["snapcore"]["partitions"]
+        m[0]["start_bytes"] -= GIB
+        m[1]["size_bytes"] -= GIB
+        out = self.good(src, dst, "--fit", str(-GIB), "--fit-pct", "10")
+        self.assertIn("vda2 by -1073741824", out)
+
+    def test_snapcore_mirror_not_fitted(self):
+        """The mirror left at the source's numbers, or moved the wrong way: DIFFs."""
+        src, dst = self.snapcore_fit()
+        out = self.bad(src, dst, "--fit", str(-GIB))
+        self.assertIn("DIFF fit:boot.snapcore.partitions.0.start_bytes", out)
+        self.assertIn("DIFF fit:boot.snapcore.partitions.1.size_bytes", out)
+        m = dst["boot"]["snapcore"]["partitions"]
+        m[0]["start_bytes"] -= GIB
+        m[1]["size_bytes"] -= GIB
+        m[1]["start_bytes"] -= GIB
+        out = self.bad(src, dst, "--fit", str(-GIB))
+        self.assertIn("DIFF boot.snapcore.partitions.1.start_bytes", out)
+
     # LVM: the PV's extents, and the LV a shrink takes them from.
 
     def test_lvm_shrink(self):

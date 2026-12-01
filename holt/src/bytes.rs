@@ -873,14 +873,28 @@ impl Sha256 {
         self.total == 0
     }
 
+    /// The digest.  The padding is built on the stack, nothing on the heap
+    /// (PBKDF2 finishes two hashes an iteration: ext-audit 015): the bytes
+    /// not yet compressed, 0x80, zeros, the length in bits; one block when
+    /// fewer than 56 bytes wait, else two.
     pub fn finish(mut self) -> [u8; 32] {
-        let mut tail = self.buf[..self.have].to_vec();
-        tail.push(0x80);
-        while tail.len() % 64 != 56 {
-            tail.push(0);
+        let mut tail = [0u8; 128];
+        let have = self.have.min(63);
+        if let (Some(to), Some(from)) = (tail.get_mut(..have), self.buf.get(..have)) {
+            to.copy_from_slice(from);
         }
-        tail.extend(self.total.wrapping_mul(8).to_be_bytes());
-        for block in tail.chunks_exact(64) {
+        if let Some(b) = tail.get_mut(have) {
+            *b = 0x80;
+        }
+        let (blocks, bits) = if have < 56 {
+            (1, 56..64)
+        } else {
+            (2, 120..128)
+        };
+        if let Some(to) = tail.get_mut(bits) {
+            to.copy_from_slice(&self.total.wrapping_mul(8).to_be_bytes());
+        }
+        for block in tail.chunks_exact(64).take(blocks) {
             sha256_compress(&mut self.h, block, &mut self.w);
         }
         sha256_digest(self.h)
@@ -956,6 +970,20 @@ mod sha256_tests {
             super::Sha256::new().hex(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    /// `finish` pads every count of bytes left over, one block or two, as
+    /// the one-shot hasher does (its stack buffer: ext-audit 015).
+    #[test]
+    fn finish_pads_every_tail() {
+        let data: Vec<u8> = (0..200u8).map(|i| i.wrapping_mul(13)).collect();
+        for n in 0..=data.len() {
+            let mut h = super::Sha256::new();
+            let (a, b) = data[..n].split_at(n / 3);
+            h.update(a);
+            h.update(b);
+            assert_eq!(h.finish(), sha256(&data[..n]), "length {n}");
+        }
     }
 
     /// The streaming file hash agrees with the in-memory one across block

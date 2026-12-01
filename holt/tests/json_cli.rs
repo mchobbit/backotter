@@ -887,6 +887,10 @@ fn recovery_key_file_out() {
         std::fs::metadata("/dev/null").unwrap().permissions().mode(),
         before
     );
+    // /dev/stdout on the pipe `run` gives: on Linux a link to
+    // /proc/self/fd/1, on the BSDs and illumos a node whose open copies fd 1
+    // (that path is in snapcore's `opened_refusal` table, as these tests
+    // run on Linux).
     if std::path::Path::new("/dev/stdout").exists() {
         let o = run(&["recovery-key-file", "/dev/stdout"], &[], Some(key));
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));

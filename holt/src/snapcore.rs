@@ -1090,43 +1090,76 @@ fn out_refusal(link: bool, target: OutKind) -> Option<&'static str> {
     }
 }
 
-/// What is at OUT, as its (dev, ino), or None when nothing is; Err when it
-/// is refused (`out_refusal`).
-fn out_seen(out: &str) -> Result<Option<(u64, u64)>, &'static str> {
-    use std::os::unix::fs::MetadataExt;
-    let l = std::fs::symlink_metadata(out).ok();
-    let link = l.as_ref().is_some_and(|m| m.file_type().is_symlink());
-    let target = if link { std::fs::metadata(out).ok() } else { l };
-    match out_refusal(link, target.as_ref().map_or(OutKind::Missing, out_kind)) {
-        Some(why) => Err(why),
-        None => Ok(target.map(|m| (m.dev(), m.ino()))),
+/// Whether something is at OUT; Err when it is refused (`out_refusal`, or
+/// a link whose target can't be looked at).
+fn out_seen(out: &str) -> Result<bool, String> {
+    let Ok(l) = std::fs::symlink_metadata(out) else {
+        return Ok(false);
+    };
+    let link = l.file_type().is_symlink();
+    let target = if link {
+        match std::fs::metadata(out) {
+            Ok(m) => out_kind(&m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutKind::Missing,
+            Err(e) => {
+                return Err(format!(
+                    "a symbolic link whose target can't be looked at ({e}): not written through (give the file itself)"
+                ));
+            }
+        }
+    } else {
+        out_kind(&l)
+    };
+    match out_refusal(link, target) {
+        Some(why) => Err(why.to_string()),
+        None => Ok(true),
     }
 }
 
-/// The KEY at OUT, where SEEN is what `out_seen` found there (None: nothing,
-/// or a dry run's new file).
-fn write_key(out: &str, seen: Option<(u64, u64)>, key: &[u8]) -> std::io::Result<()> {
+/// Why `write_key` won't write what it opened at an OUT that was there
+/// (ext-audit 004): OPENED is the descriptor's kind and (dev, ino), NOW the
+/// lstat of OUT after the open (a link?, dev, ino).  A block device is
+/// refused, and a regular file that isn't OUT's own (through a link, a name
+/// swapped while it was opened, or /dev/stdout with that descriptor on a
+/// file).  Anything else is written as it is, with no comparison: opening
+/// /dev/stdout or /dev/fd/N on the BSDs and illumos copies the descriptor,
+/// whose (dev, ino) is the pipe's or terminal's, never the /dev node's.
+fn opened_refusal(
+    opened: (OutKind, u64, u64),
+    now: Option<(bool, u64, u64)>,
+) -> Option<&'static str> {
+    match (opened.0, now) {
+        (OutKind::Block, _) => {
+            Some("a block device: the key is never written onto a disk (give a file)")
+        }
+        (OutKind::File, Some((false, dev, ino))) if (dev, ino) == (opened.1, opened.2) => None,
+        (OutKind::File, _) => Some(
+            "it opened a regular file that isn't this name's own (a link, a name swapped while being opened, or a descriptor redirected to a file): not written",
+        ),
+        _ => None,
+    }
+}
+
+/// The KEY at OUT, where THERE is whether `out_seen` found something
+/// (false: nothing, or a dry run's new file).
+fn write_key(out: &str, there: bool, key: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut o = std::fs::OpenOptions::new();
     o.write(true).mode(0o600);
     // Nothing there (or a dry run): O_EXCL, which follows no link.
     // Something there: opened without O_TRUNC, checked, then emptied.
-    if seen.is_none() {
+    if !there {
         o.create_new(true);
     }
     let mut f = o.open(out)?;
     let m = f.metadata()?;
-    if let Some(was) = seen {
-        let kind = out_kind(&m);
-        // A regular file only as OUT itself, never through a link.
-        let own = kind != OutKind::File
-            || std::fs::symlink_metadata(out)
-                .is_ok_and(|l| !l.file_type().is_symlink() && (l.dev(), l.ino()) == was);
-        if (m.dev(), m.ino()) != was || !own || kind == OutKind::Block {
-            return Err(std::io::Error::other(
-                "it changed while being opened: not written",
-            ));
+    if there {
+        let now = std::fs::symlink_metadata(out)
+            .ok()
+            .map(|l| (l.file_type().is_symlink(), l.dev(), l.ino()));
+        if let Some(why) = opened_refusal((out_kind(&m), m.dev(), m.ino()), now) {
+            return Err(std::io::Error::other(why));
         }
     }
     // A device or pipe keeps its mode, and has nothing to sync.
@@ -1178,12 +1211,13 @@ pub fn recovery_key_main(args: &[String]) -> u8 {
         return 2;
     }
     // Otherwise OUT is written as it is (a new or existing file, a pipe,
-    // /dev/stdout, /dev/null), except a symbolic link to a regular file or
-    // to nothing, and a block device (a typo like /dev/sda would take the
-    // key in the disk's first sector): refused before the key is read, and
-    // what is opened is checked against what was looked at (ext-audit 004).
+    // /dev/stdout on a pipe or terminal, /dev/null), except a symbolic link
+    // to a regular file or to nothing, and a block device (a typo like
+    // /dev/sda would take the key in the disk's first sector): refused
+    // before the key is read, and what is opened is checked again
+    // (`opened_refusal`, ext-audit 004).
     let seen = if new_only {
-        None
+        false
     } else {
         match out_seen(&out) {
             Ok(seen) => seen,
@@ -1403,7 +1437,58 @@ pub(crate) mod tests {
                 assert!(w.starts_with(r), "{w}");
             }
         }
+        // What was opened (ext-audit 004).
+        let file = Some("it opened a regular file that isn't this name's own");
+        for (opened, now, refused) in [
+            ((OutKind::File, 1, 2), Some((false, 1, 2)), None),
+            // Through a link, or a name swapped for another file.
+            ((OutKind::File, 1, 2), Some((true, 1, 9)), file),
+            ((OutKind::File, 1, 2), Some((false, 1, 3)), file),
+            ((OutKind::File, 1, 2), None, file),
+            // A copy of a descriptor (/dev/stdout on the BSDs): a pipe or a
+            // terminal isn't the /dev node, and is written all the same.
+            ((OutKind::Other, 0, 77), Some((false, 5, 6)), None),
+            ((OutKind::Other, 0, 77), Some((true, 5, 6)), None),
+            ((OutKind::Other, 0, 77), None, None),
+            (
+                (OutKind::Block, 1, 2),
+                Some((false, 1, 2)),
+                Some("a block device"),
+            ),
+            (
+                (OutKind::Block, 1, 2),
+                Some((true, 1, 9)),
+                Some("a block device"),
+            ),
+        ] {
+            let why = opened_refusal(opened, now);
+            assert_eq!(
+                why.is_some(),
+                refused.is_some(),
+                "{opened:?} {now:?}: {why:?}"
+            );
+            if let (Some(w), Some(r)) = (why, refused) {
+                assert!(w.starts_with(r), "{w}");
+            }
+        }
         let t = crate::testutil::Tree::new("recovery-key-out");
+        // A link whose target can't be looked at (a loop): refused, and not
+        // called a link to nothing.
+        let looped = t.p("/loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let e = out_seen(looped.to_str().unwrap()).unwrap_err();
+        assert!(
+            e.starts_with("a symbolic link whose target can't be looked at ("),
+            "{e}"
+        );
+        let gone = t.p("/gone");
+        std::os::unix::fs::symlink(t.p("/nothing"), &gone).unwrap();
+        assert!(
+            out_seen(gone.to_str().unwrap())
+                .unwrap_err()
+                .starts_with("a symbolic link to nothing")
+        );
+        assert_eq!(out_seen(t.p("/new").to_str().unwrap()), Ok(false));
         let f = t.p("/f");
         std::fs::write(&f, "x").unwrap();
         assert_eq!(out_kind(&std::fs::metadata(&f).unwrap()), OutKind::File);

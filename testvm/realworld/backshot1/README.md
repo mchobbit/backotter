@@ -817,7 +817,7 @@ sshd, dhcpcd, dbus and avahi-daemon are in OpenRC's default runlevel; no
 getty on ttyS0 (the A100 has no serial port).
 
 The drive's `backshot1/gentoo/` needs the OpenRC stage3 of the same date
-beside the systemd one, from Chopin's `/bkoscratch/rebuild-inputs/gentoo `
+beside the systemd one, from Chopin's `/bkoscratch/rebuild-inputs/gentoo`
 (266,535,188 and 525 bytes; the key is the same file):
 
     fe50987651f7c116c2403571d4ba364b81c6dd9552c3a9a1d1380ba62f408b2c  stage3-amd64-openrc-20261108T170107Z.tar.xz

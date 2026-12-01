@@ -682,9 +682,13 @@ content recipes plant), ABRoot's `/var/srv`, `/var/home` and
 each is in grub.cfg's menu, which the dump records, and load's `update-initramfs
 -u -k all` and `update-grub` run over every installed kernel, so taking one
 away means rewriting the boot chain or leaving a menu and initramfs state
-for a kernel that isn't there.  One `/etc` change is snapd's own: `snap
-remove` deletes the removed snaps' mount and service units in
-`/etc/systemd/system`.  No Nix or Guix source is over the ceiling, so no
+for a kernel that isn't there.  Two `/etc` changes are a distro tool's:
+`snap remove` deletes the removed snaps' mount and service units in
+`/etc/systemd/system`, and (recipe 2) `systemctl mask` masks the timers of
+`slim.MASKED` that are enabled, pikaos4's overdue `xfs_scrub_all.timer`,
+which fired within a minute of every restored boot and failed on a content
+case's newline name (bs2all-20261128-101037 H3-pikaos-scrub); `slim.json`'s
+`masked` lists them.  No Nix or Guix source is over the ceiling, so no
 generation is collected.
 
 **Its record**: `preps/NAME/slim.json` (each step's root, bytes freed and how,
@@ -694,7 +698,7 @@ counts what its checkpoints hold until nilfs_cleanerd reclaims it and so grew
 on zorin18 as the step deleted; the boot state before it and after the cold
 boot; a source that ran clean and boots degraded after it fails its
 preparation, as does any step's error) and `slim.sh`.  `slim.RECIPE` is the
-step's version and part of a slimmed source's generation (`gen:HEX+slim1`),
+step's version and part of a slimmed source's generation (`gen:HEX+slim2`),
 so a change to it prepares the source anew, and its cases' ledger rows name
 the slimmed source.  A case of a slimmed source that boots the source itself
 (its preparation can't stand in, or `BS2_REUSE_SOURCE=0`) runs the same step
@@ -704,7 +708,8 @@ in its own source phase (bs2-host `slim_own_boot()`).
 room, measured on the hosts (a real tier 1 case's RAM-disk peak, D =
 ceil(1.10 x peak + 0.25), MEM ceil(1.10 x its anon peak), floor 4), its case's
 seconds (`sources.secs()`) and its used, preparation and tools MiB; room.py
-takes a row of the current recipe, else the full guest's ram-sizes.tsv row.
+takes a row of a recipe in `slim.ROOM_RECIPES` (the current one and those
+it frees no more than), else the full guest's ram-sizes.tsv row.
 That D is a case's with its repository in its RAM disk (its own backup, or the
 copy before 2026-11-25), so it stays the source's room and placement's; its
 `d_shared` (the same rule, measured on a case that reads the preparation's

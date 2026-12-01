@@ -137,6 +137,24 @@ class TestApply(unittest.TestCase):
             k = dumpx.devices(d)[n]
             self.assertEqual((k["logical_sector_size"], k["physical_sector_size"]), (512, 4096), n)
 
+    def test_luks_sector_size_leaves_its_container_alone(self):
+        # LUKS on md1 (debian13-stack): cryptsetup --sector-size changes the
+        # dm device, never the md array beneath it, so md1 stays 512/512 and
+        # a second edit back to 512 leaves dm-0 512/512 as load makes it.
+        big = copy.deepcopy(STACK)
+        for x in dumpx.devices(big).values():
+            if (x.get("content") or {}).get("type") == "xfs":
+                x["content"]["sector_size"] = 4096
+        f = E.luks_fields(dumpx.devices(big)["md1"]["content"])
+        p = {"dev": "md1", "header_size": f["header_size"], "keyslots_size": f["keyslots_size"], "offset": f["offset"]}
+        e = E.build(big, "luks_geometry", {**p, "sector_size": 4096})
+        self.assertNotIn("md1", e["sets"])
+        d = E.apply(big, [e])
+        sz = lambda d, n: (dumpx.devices(d)[n]["logical_sector_size"], dumpx.devices(d)[n]["physical_sector_size"])
+        self.assertEqual((sz(d, "md1"), sz(d, "dm-0")), ((512, 512), (4096, 4096)))
+        d = E.apply(d, [E.build(d, "luks_geometry", {**p, "sector_size": 512})])
+        self.assertEqual((sz(d, "md1"), sz(d, "dm-0")), ((512, 512), (512, 512)))
+
     def test_renumber_keeps_partitions_in_number_order(self):
         # bko-holt's dump lists partitions by number (natural name order), and
         # judge.py compares them by index: vda2 renumbered to 4 comes last.

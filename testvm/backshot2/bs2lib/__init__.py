@@ -62,5 +62,9 @@ test hosts.  Stdlib only; Python 3.9 or newer.
 # device beneath (edits.propagate's BELOW), not the max with the first edit's
 # record, so 4096 then 512 leaves them 512/512 as load makes them
 # (bs2all-20261128-101037 chimera-uefi-7a5946a2e154e816; ubuntu24-luks seed
-# 184); every other case is GENERATOR 10's but for the field.
-GENERATOR = "11"
+# 184); every other case is GENERATOR 10's but for the field.  12
+# (2026-12-01): luks_geometry's sector size reaches only the devices the LUKS
+# holds, never the container itself, so LUKS on md1 leaves md1 512/512 as
+# cryptsetup does (debian13-stack seed 94; stacked edits there were the same
+# G2-luksstack shape); every other case is GENERATOR 11's but for the field.
+GENERATOR = "12"

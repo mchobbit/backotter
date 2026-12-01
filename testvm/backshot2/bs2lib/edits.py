@@ -884,11 +884,12 @@ def build(d, op, params):
 # ---- what a resize does to what's on a device ---------------------------------
 
 def physical_sector(d, dev):
-    """DEV's physical sector size: its own record's, or a partition's disk's."""
+    """DEV's physical sector size: its own record's, or a partition's disk's,
+    else its logical sector size."""
     if dev.get("physical_sector_size"):
         return dev["physical_sector_size"]
     dk = dumpx.disk_of_part(d, dev["name"]) if dev.get("name") else None
-    return (dk or {}).get("physical_sector_size")
+    return (dk or {}).get("physical_sector_size") or dev.get("logical_sector_size") or 512
 
 
 def propagate(d, dev, new_bytes, grow_fs=True, grow_pv=True, sector=None, below=None):
@@ -899,14 +900,17 @@ def propagate(d, dev, new_bytes, grow_fs=True, grow_pv=True, sector=None, below=
     never the max with DEV's own record, which an earlier edit may have
     raised (bs2all-20261128-101037's chimera-uefi-7a5946a2: luks_geometry to
     4096, then to 512, left the dm devices 512/4096 where load makes 512/512).
-    Invalid when what's on it can't follow."""
+    Only a device with BELOW, one the edit's LUKS holds, takes SECTOR: the
+    LUKS container itself (a partition, or debian13-stack's md1) keeps its
+    sectors, as cryptsetup leaves them.  Invalid when what's on it can't
+    follow."""
     c = dev.get("content") or {}
     t = c.get("type")
     loc = dumpx.locator(d, dev)
     sets = {}
-    if sector and (dev.get("logical_sector_size") or 512) != sector and dev.get("start_lba") is None:
+    if sector and below and (dev.get("logical_sector_size") or 512) != sector:
         dev["logical_sector_size"] = sector
-        dev["physical_sector_size"] = max(sector, (below if below else dev.get("physical_sector_size")) or sector)
+        dev["physical_sector_size"] = max(sector, below)
         sets[loc] = {"dev": {"logical_sector_size": sector, "physical_sector_size": dev["physical_sector_size"]}}
     if t is None:
         return sets

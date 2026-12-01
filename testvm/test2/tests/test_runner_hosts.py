@@ -82,8 +82,15 @@ class CmpRunCeiling(unittest.TestCase):
         os.makedirs(os.path.join(self.t, "backotter-work"))
         self.ledger = os.path.join(self.t, "ledger")
         os.makedirs(self.ledger)
+        # The host's own figures pinned, so the whole script and the cut ceiling() agree on any
+        # host: BASE_GIB (else the whole script reads this host's base_gib from the hosts.py next
+        # to it and the cut function falls back to 6), a MemTotal, and an ARC room so large the
+        # ARC counts as its c_max (a tunable), not its size, which moves between the two reads.
+        self.meminfo = os.path.join(self.t, "meminfo")
+        wr(self.meminfo, "MemTotal: 28476964 kB\nMemAvailable: 26214400 kB\n")
         self.env = dict(os.environ, HOME=self.t, PATH=self.bin + os.pathsep + os.environ["PATH"],
-                        CMP_LEDGER_DIR=self.ledger)
+                        CMP_LEDGER_DIR=self.ledger, BASE_GIB="4", CMP_MEMINFO=self.meminfo,
+                        ARC_ROOM_GIB="1000000")
 
     def run_cmp(self, *args):
         return subprocess.run([BASH, CMP_RUN] + list(args), capture_output=True, text=True, env=self.env, timeout=60)
@@ -124,6 +131,7 @@ class CmpRunMemory(unittest.TestCase):
     MemAvailable at 17 GiB and 0.7 of the 10 GiB RAM disk in use."""
 
     G = 1048576   # KiB a GiB
+    ARCSTATS = "/proc/spl/kstat/zfs/arcstats"
 
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="t2-budget-")
@@ -135,19 +143,27 @@ class CmpRunMemory(unittest.TestCase):
 
     def budget(self, size, used, avail_mem, rows="", total_k=28476964, swap_used=0.0, base=4):
         """budget ROWS's "DISK MEM" on a SIZE GiB tmpfs with USED GiB in it, MemAvailable AVAIL_MEM
-        GiB, MemTotal TOTAL_K KiB (an M900's) and SWAP_USED GiB of swap in use; no ZFS (no ARC)."""
+        GiB, MemTotal TOTAL_K KiB (an M900's) and SWAP_USED GiB of swap in use; no ZFS (no ARC):
+        the cut budget() reads a missing file for arcstats, on a ZFS host too."""
         g = self.G
         wr(self.meminfo, f"MemTotal: {total_k} kB\nMemAvailable: {int(avail_mem * g)} kB\n"
                          f"SwapTotal: {8 * g} kB\nSwapFree: {int((8 - swap_used) * g)} kB\n")
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], CMP_MEMINFO=self.meminfo,
                    DF_SIZE_K=str(int(size * g)), DF_USED_K=str(int(used * g)), DF_AVAIL_K=str(int((size - used) * g)))
-        sh = ('eval "$(sed -n "/^tree_anon()/,/^}/p; /^budget()/,/^}/p" "$1")"; '
+        sh = ('eval "$(sed -n "s#$4#$5#g; /^tree_anon()/,/^}/p; /^budget()/,/^}/p" "$1")"; '
               'RAM=/mnt/bko-ram BASE_GIB=$2; budget "$3"')
-        p = subprocess.run([BASH, "-c", sh, "-", CMP_RUN, str(base), rows], capture_output=True, text=True, env=env,
+        p = subprocess.run([BASH, "-c", sh, "-", CMP_RUN, str(base), rows, self.ARCSTATS,
+                            os.path.join(self.t, "no-arcstats")], capture_output=True, text=True, env=env,
                            timeout=60)
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         d, m = p.stdout.split()
         return float(d), float(m)
+
+    def test_budget_reads_the_arc_where_these_tests_hide_it(self):
+        """budget() reads the ARC from ARCSTATS, the path budget() swaps for a missing file: else
+        on a ZFS host these tests would count its real ARC."""
+        body = subprocess.run(["sed", "-n", "/^budget()/,/^}/p", CMP_RUN], capture_output=True, text=True).stdout
+        self.assertIn(self.ARCSTATS, body)
 
     # Rows whose PIDs aren't there: tree_anon finds no anon for them, so all of their MEM is
     # "reserved but not touched yet" to the live rule.
@@ -1023,8 +1039,11 @@ class HoltPick(unittest.TestCase):
 
 class DriveSelfTest(unittest.TestCase):
     def test_drive_self_test(self):
+        # Its checks of the live host table read testvm/hosts.json: not the farm fixture other test
+        # modules set BKO_HOSTS_JSON to when they share this process (one unittest discover).
+        env = {k: v for k, v in os.environ.items() if k != "BKO_HOSTS_JSON"}
         p = subprocess.run([sys.executable, "-B", os.path.join(TESTVM, "stictest1", "drive.py"), "--self-test"],
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, timeout=300, env=env)
         self.assertEqual(p.returncode, 0, "\n".join(l for l in p.stdout.splitlines() if l.startswith("FAIL")))
         self.assertIn("ok   no image of the guest here: passed over", p.stdout)
         self.assertIn("ok   novm: never started, the round ends", p.stdout)

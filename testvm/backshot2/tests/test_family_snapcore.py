@@ -85,6 +85,21 @@ class TestSnapcore(unittest.TestCase):
                 resized += any(e["op"] == "resize" for e in c["edits"])
             self.assertGreater(resized, 50, f"{g}: ubuntu-data is still resized")
 
+    def test_no_multi_snapshot_draws(self):
+        # bs2all-20261128-101037 uc24-e718e853c56312a1 (tier 1, cage): BS2_SNAPS=2, and
+        # 'bs2-host change' between the snapshots made /srv/bs2 on vm-mount-snapcore's
+        # read-only tmpfs / ("[Errno 30] Read-only file system: srv"): FAIL content change 1.
+        # Ubuntu Core has no writable place for content (no mounted filesystem holds /srv).
+        from bs2lib import generate as G
+        c = G.generate("uc24", None, K.dump("uc24"), 100014, caps={})   # that case's seed
+        self.assertEqual((c["load_options"], c.get("snapshots")), ([], None))
+        for g in ("uc24", "uc24-fde"):
+            for c in K.cases(g):
+                self.assertNotIn("snapshots", c, f"{g} seed {c['seed']}")
+                self.assertNotIn("--snapshot", c["load_options"], f"{g} seed {c['seed']}")
+        # Other sources still draw them.
+        self.assertTrue(any("snapshots" in c and "--snapshot" in c["load_options"] for c in K.cases("debian13")))
+
 
 if __name__ == "__main__":
     unittest.main()

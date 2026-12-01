@@ -24,10 +24,14 @@ boot.snapcore.
 - Sweep: no --reformat.  snap-bootstrap's fstab names no device load could
   reformat (/ is the base snap's squashfs), and ubuntu-data's ext4 is the
   gadget's: load's boot stage, which rewrites nothing here, couldn't follow.
+  No --snapshot either (one snapshot): bs2-host change makes /srv/bs2 under
+  / between two snapshots, and vm-mount-snapcore presents / as a read-only
+  tmpfs (bs2all-20261128-101037 uc24-e718e853c56312a1: "Read-only file
+  system: srv", FAIL content change 1).
 """
 
 from .. import dumpx
-from .base import Quirk, Trait, no_reformat
+from .base import Quirk, Trait, no_reformat, no_snapshots
 
 
 def snapcore(dump):
@@ -66,11 +70,16 @@ def check_sizes(source, drifted, edits):
     return out
 
 
+def sweep(dump, opts):
+    """No --reformat, no --snapshot (the docstring's Sweep)."""
+    return no_snapshots(dump, no_reformat(dump, opts))
+
+
 TRAITS = [Trait(
     name="snapcore",
     matches=lambda source, dump: bool(snapcore(dump)),
     quirks=[Quirk("snapcore-gadget-sizes",
                   "the pc gadget fixes every partition's size but ubuntu-data's, and load makes them as the dump has them",
                   check_sizes)],
-    sweep=no_reformat,
+    sweep=sweep,
 )]

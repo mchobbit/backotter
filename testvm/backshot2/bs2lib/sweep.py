@@ -118,6 +118,8 @@ def draw(rng, source, drifted, targets, caps, hooks=None, edits=(), planted=None
                 opts += ["--reformat", f"{m}={t}"]
     if hooks is not None:
         opts = hooks.sweep(source, opts)
+        if "--snapshot" not in opts:
+            snaps = None   # (a hook took it: families/base.py no_snapshots)
     return opts, snaps
 
 

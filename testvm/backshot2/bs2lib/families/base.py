@@ -128,6 +128,13 @@ def no_reformat(dump, opts):
     return without_option(opts, "--reformat")
 
 
+def no_snapshots(dump, opts):
+    """A sweep hook: no --snapshot @I, so the case backs up once (sweep.draw
+    drops its snapshots with it): for a family or trait with no writable
+    place for the content changes made between two snapshots."""
+    return without_option(opts, "--snapshot")
+
+
 def os_id(dump):
     return (dump.get("os") or {}).get("id")
 

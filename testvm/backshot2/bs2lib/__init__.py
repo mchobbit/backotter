@@ -67,4 +67,9 @@ test hosts.  Stdlib only; Python 3.9 or newer.
 # holds, never the container itself, so LUKS on md1 leaves md1 512/512 as
 # cryptsetup does (debian13-stack seed 94; stacked edits there were the same
 # G2-luksstack shape); every other case is GENERATOR 11's but for the field.
-GENERATOR = "12"
+# 13 (2026-12-01): Ubuntu Core draws no --snapshot (families/snapcore.py
+# sweep: vm-mount-snapcore's / is a read-only tmpfs, so bs2-host change
+# between two snapshots can't make /srv/bs2; bs2all-20261128-101037
+# uc24-e718e853c56312a1), so uc24's and uc24-fde's multi-snapshot cases
+# change; every other case is GENERATOR 12's but for the field.
+GENERATOR = "13"

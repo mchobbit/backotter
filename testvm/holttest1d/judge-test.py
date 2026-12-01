@@ -2652,6 +2652,90 @@ class Reformat(unittest.TestCase):
         del src["boot"]["grub"]["grub_cfg"]["search_uuids"]
         self.good(src, restored(["part_msdos", "xfs", "blscfg"]), "--reformat", "/boot=ext4")
 
+    def test_grub_savedefault_writes_grubenv_off_btrfs(self):
+        """manjaro /=ext4 (bs2all-20261128-101037 J4): GRUB_SAVEDEFAULT=true,
+        but GRUB can't write a grubenv on btrfs, so the source had no
+        saved_entry; on ext4 the restored boot's savedefault writes the
+        default entry's id, gnulinux-simple-<the root's UUID>."""
+        u = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+        def guest(boot=False, **default_grub):
+            src = btrfs_root_guest()
+            if not boot:
+                src["storage"]["fstab"] = [e for e in src["storage"]["fstab"] if e["file"] != "/boot"]
+            src["boot"]["grub"].update(dir="/boot/grub", grubenv={}, default_grub=dict(GRUB_DEFAULT="saved", **default_grub))
+            return src
+
+        def restored(src, entry=f"gnulinux-simple-{u}"):
+            dst = reformatted(src)
+            dst["boot"]["grub"]["grubenv"] = {"saved_entry": entry}
+            return dst
+        src = guest(GRUB_SAVEDEFAULT="true")
+        self.assertIn("savedefault writes", self.good(src, restored(src), "--reformat", "/=ext4"))
+        self.assertIn("DIFF boot.grub.grubenv.saved_entry", self.bad(src, restored(src, "gnulinux-simple-other"), "--reformat", "/=ext4"))
+        # Without GRUB_SAVEDEFAULT nothing writes it.
+        src = guest()
+        self.assertIn("DIFF boot.grub.grubenv.saved_entry", self.bad(src, restored(src), "--reformat", "/=ext4"))
+        # GRUB's directory on the ext4 /boot: it could write there before.
+        src = guest(boot=True, GRUB_SAVEDEFAULT="true")
+        self.assertIn("DIFF boot.grub.grubenv.saved_entry", self.bad(src, restored(src), "--reformat", "/=ext4"))
+        # A saved_entry the source had is compared as it was.
+        src = guest(GRUB_SAVEDEFAULT="true")
+        src["boot"]["grub"]["grubenv"] = {"saved_entry": "1>2"}
+        self.assertIn("DIFF boot.grub.grubenv.saved_entry", self.bad(src, restored(src), "--reformat", "/=ext4"))
+
+    def test_grub_probes_the_root_once_it_can_read_it(self):
+        """chimera /=ext4 (bs2all-20261128-101037 J4): GRUB 2.12 can't read an
+        XFS with the exchange or parent feature, so grub-mkconfig named the
+        root root=PARTUUID= and had no search or insmod for it; on ext4 it
+        writes root=UUID=<the kept UUID>, searches the root and loads its
+        modules there (the same set, in another order)."""
+        u, boot = "dddddddd-dddd-4ddd-8ddd-dddddddddddd", "77777777-7777-4777-8777-777777777777"
+        root = 27260928
+
+        def guest(features):
+            fs = xfs(root * 512, u)
+            fs["features"] = ["crc", "finobt", "ftype", "bigtime", "nrext64", *features]
+            d = dump([disk("vda", 16 * GIB, [
+                part("vda1", 1, 2048, 2097152, ext4(1 * GIB, boot), mounted_at=["/boot"]),
+                part("vda3", 3, 6293504, root, fs, mounted_at=["/"]),
+            ])])
+            d["storage"]["fstab"] = [
+                {"spec": f"UUID={u}", "file": "/", "type": "xfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda3"},
+                {"spec": f"UUID={boot}", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},
+            ]
+            d["boot"] = {"grub": {"dir": "/boot/grub", "grubenv": {}, "default_grub": {"GRUB_DEFAULT": "0"},
+                                  "grub_cfg": {"entries": ["Chimera Linux"], "search_uuids": [boot],
+                                               "modules": ["gfxterm", "gzio", "part_msdos", "ext2", "bli"],
+                                               "default_initrd": "/initrd.img-6"}}}
+            set_root(d, "PARTUUID=aaaaaaaa-0003")
+            return d
+
+        def set_root(d, r):
+            line = f"root={r} ro console=ttyS0"
+            d["boot"]["cmdline"] = {"raw": f"BOOT_IMAGE=/vmlinuz-6 {line}", "words": ["BOOT_IMAGE=/vmlinuz-6", *line.split()],
+                                    "storage": {"BOOT_IMAGE": "/vmlinuz-6", "root": r, "ro": ""}}
+            d["boot"]["grub"]["grub_cfg"]["default_linux"] = f"/vmlinuz-6 {line}"
+
+        def restored(src, r=f"UUID={u}", search=(u, boot), mods=("part_msdos", "ext2", "gfxterm", "gzio", "bli")):
+            d = copy.deepcopy(src)
+            d["storage"]["disks"][0]["partitions"][1]["content"] = ext4(root * 512, u)
+            d["storage"]["fstab"][0].update(type="ext4", passno=1)
+            set_root(d, r)
+            d["boot"]["grub"]["grub_cfg"].update(search_uuids=list(search), modules=list(mods))
+            return d
+        src = guest(["exchange", "parent"])
+        out = self.good(src, restored(src), "--reformat", "/=ext4")
+        self.assertIn("GRUB 2.12 can't read", out)
+        # What grub-mkconfig would not have written is still a difference.
+        self.assertIn("DIFF boot.cmdline.storage.root", self.bad(src, restored(src, r="PARTUUID=aaaaaaaa-0003"), "--reformat", "/=ext4"))
+        self.assertIn("DIFF boot.grub.grub_cfg.search_uuids", self.bad(src, restored(src, search=(u, boot, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")), "--reformat", "/=ext4"))
+        self.assertIn("DIFF boot.grub.grub_cfg.modules", self.bad(src, restored(src, mods=("part_msdos", "ext2", "gfxterm", "bli")), "--reformat", "/=ext4"))
+        self.assertIn("DIFF boot.grub.grub_cfg.modules", self.bad(src, restored(src, mods=("part_msdos", "ext2", "gfxterm", "gzio", "xfs", "bli")), "--reformat", "/=ext4"))
+        # An XFS GRUB reads: its root= is compared as it is.
+        src = guest([])
+        self.assertIn("DIFF boot.cmdline.storage.root", self.bad(src, restored(src), "--reformat", "/=ext4"))
+
 
 class FsReformat(unittest.TestCase):
     """judge.py fs --reformat: the restored files after a btrfs root became ext4 or XFS."""

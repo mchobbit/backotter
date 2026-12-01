@@ -1913,6 +1913,9 @@ def judge_esp(esp_dir):
 # source's as ever: reformat_expect edits the source's dump into that.
 REFORMAT_TYPES = ("ext4", "xfs", "btrfs")
 # GRUB's module for each type (grub-mkconfig's insmod; ext2 reads ext2-4).
+# XFS incompat features GRUB 2.12's xfs.c doesn't know: grub-probe and GRUB
+# fail on such a filesystem (XFS_SB_FEAT_INCOMPAT_EXCHRANGE, _PARENT, _METADIR).
+GRUB_XFS_UNREADABLE = {"exchange", "parent", "metadir"}
 GRUB_FS_MODULE = {"ext2": "ext2", "ext3": "ext2", "ext4": "ext2", "xfs": "xfs", "btrfs": "btrfs"}
 # reformat.rs's GENERIC_OPTIONS: what an fstab entry and rootflags= keep.
 REFORMAT_GENERIC = {"defaults", "ro", "rw", "noatime", "relatime", "strictatime", "lazytime", "nolazytime", "nodiratime", "diratime",
@@ -2029,6 +2032,8 @@ def reformat_expect(src, dst, reforms):
         # The filesystem's record: the dump's content of the device fstab names.
         holder = next((d for d in _dicts(ss) if d.get("name") == dev and isinstance(d.get("content"), dict)), None)
         uuid = (holder or {}).get("content", {}).get("uuid")
+        # (Before the record is cut to what load keeps, below.)
+        features, partuuid = set((holder or {}).get("content", {}).get("features") or []), (holder or {}).get("uuid")
         if not uuid:
             bad.append(f"--reformat {mount}={to}: no filesystem record of {dev} in the source's dump")
             continue
@@ -2147,6 +2152,24 @@ def reformat_expect(src, dst, reforms):
             holders = [e.get("file") for e in ss.get("fstab") or [] if e.get("type") != "swap" and isinstance(e.get("file"), str) and e["file"].startswith("/") and _under(gdir, e["file"])]
             if holders and max(holders, key=len) == mount:
                 notes.append(f"--reformat {mount}={to}: {gdir}/grubenv's env_block={env.pop('env_block')} taken out (rewrite.rs)")
+        # GRUB_SAVEDEFAULT=true: each entry's savedefault writes saved_entry
+        # to grubenv as it boots, which GRUB can't do on a btrfs (manjaro,
+        # bs2all-20261128-101037 J4: the source had none).  On the new type
+        # the restored system's first boot writes the entry it booted, the
+        # default one (GRUB_DEFAULT saved, with nothing saved yet, or 0):
+        # 10_linux's gnulinux-simple-<the root's UUID>.
+        dg = gd.get("default_grub") or {}
+        gdir = gd.get("dir") or "/boot/grub"
+        holders = [e.get("file") for e in ss.get("fstab") or [] if e.get("type") != "swap" and isinstance(e.get("file"), str) and e["file"].startswith("/") and _under(gdir, e["file"])]
+        rent = next((e for e in ss.get("fstab") or [] if e.get("file") == "/"), None)
+        rh = next((d for d in _dicts(ss) if rent and d.get("name") == rent.get("resolves_to") and isinstance(d.get("content"), dict)), None)
+        ruuid = (rh or {}).get("content", {}).get("uuid")
+        if (frm == "btrfs" and to in ("ext4", "xfs") and isinstance(env, dict) and "saved_entry" not in env and ruuid
+                and dg.get("GRUB_SAVEDEFAULT") == "true" and dg.get("GRUB_DEFAULT", "0") in ("saved", "0")
+                and holders and max(holders, key=len) == mount):
+            env["saved_entry"] = f"gnulinux-simple-{ruuid}"
+            notes.append(f"--reformat {mount}={to}: GRUB_SAVEDEFAULT=true: the restored boot's savedefault writes {gdir}/grubenv's "
+                         f"saved_entry={env['saved_entry']}, which GRUB couldn't on {frm}")
         # The kernels on this btrfs, in subvolume SUB (BigLinux's /@/boot): GRUB
         # named them by the subvolume's path, /@/boot/vmlinuz-*, and the boot
         # stage's grub-mkconfig on the new type names them /boot/vmlinuz-*:
@@ -2204,6 +2227,44 @@ def reformat_expect(src, dst, reforms):
             if isinstance(st, dict) and st.get("rootfstype") == frm:
                 st["rootfstype"] = to
         src["boot"] = walk(boot)
+        # An XFS root with an incompat feature GRUB 2.12 can't read
+        # (chimera, bs2all-20261128-101037 J4: exchange, parent): grub-probe
+        # failed on it, so grub-mkconfig named the root by its partition
+        # (10_linux's root=PARTUUID=, GRUB_DEVICE_UUID empty) and had no
+        # search or insmod for it.  On the new type grub-mkconfig reads it:
+        # root=UUID=<the kept UUID>, the root's search --fs-uuid, and its
+        # partition map's and filesystem's insmods (the same modules, in
+        # the order the new blocks put them).
+        g = ((src.get("boot") or {}).get("grub") or {}).get("grub_cfg")
+        h = ((dst.get("boot") or {}).get("grub") or {}).get("grub_cfg")
+        dg = ((src.get("boot") or {}).get("grub") or {}).get("default_grub") or {}
+        cl = (src.get("boot") or {}).get("cmdline") or {}
+        lacks = features & GRUB_XFS_UNREADABLE
+        word = f"root=PARTUUID={partuuid}"
+        if (frm == "xfs" and to != "xfs" and lacks and partuuid and isinstance(g, dict) and isinstance(cl, dict)
+                and (cl.get("storage") or {}).get("root") == f"PARTUUID={partuuid}" and dg.get("GRUB_DISABLE_LINUX_UUID") != "true"):
+            pat = re.compile(r"(?<!\S)" + re.escape(word) + r"(?!\S)")
+            for k in ("raw", "words"):
+                if isinstance(cl.get(k), str):
+                    cl[k] = pat.sub(f"root=UUID={uuid}", cl[k])
+                elif isinstance(cl.get(k), list):
+                    cl[k] = [pat.sub(f"root=UUID={uuid}", w) if isinstance(w, str) else w for w in cl[k]]
+            cl["storage"]["root"] = f"UUID={uuid}"
+            if isinstance(g.get("default_linux"), str):
+                g["default_linux"] = pat.sub(f"root=UUID={uuid}", g["default_linux"])
+
+            def same_set(mine, theirs):
+                """THEIRS when it holds MINE's items, each once; else MINE."""
+                return list(theirs) if isinstance(theirs, list) and len(set(theirs)) == len(theirs) == len(set(mine)) and set(theirs) == set(mine) else mine
+            hh = h if isinstance(h, dict) else {}
+            if isinstance(g.get("search_uuids"), list):
+                g["search_uuids"] = same_set(([uuid] if uuid not in g["search_uuids"] else []) + g["search_uuids"], hh.get("search_uuids"))
+            if isinstance(g.get("modules"), list):
+                ptype = str((holder or {}).get("type") or "")
+                want = [m for m in ("part_gpt" if "-" in ptype else "part_msdos" if ptype else None, GRUB_FS_MODULE.get(to)) if m and m not in g["modules"]]
+                g["modules"] = same_set(want + g["modules"], hh.get("modules"))
+            notes.append(f"--reformat {mount}={to}: GRUB 2.12 can't read the source's XFS ({', '.join(sorted(lacks))}): grub-mkconfig on {to} "
+                         f"names the root root=UUID={uuid}, not {word}, searches it and loads its modules")
         # GRUB: snapper's snapshot entries (openSUSE's 80_suse_btrfs_snapshot,
         # grub-btrfs) are made for a btrfs root only.  The dump's default is
         # its first entry's, which on the source was snapper's help entry.

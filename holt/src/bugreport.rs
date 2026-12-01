@@ -196,6 +196,12 @@ pub fn main(args: &[String]) -> ExitCode {
         eprintln!("{}", load::jsonout::exists_refusal("report-bug", &path));
         return ExitCode::from(2);
     }
+    // A link to a regular file is refused before the report is built (and
+    // again as it is written, `write_report`).
+    if !new_only && link_to_file(&path) {
+        eprintln!("bko-holt report-bug: {path}: {}", link_refusal());
+        return ExitCode::from(1);
+    }
     let b = build(&sys, &a, &now);
     // 0600, and under sudo the invoking user's: they can attach it, no one
     // else can read it (a --no-redact one holds what redaction would hide).
@@ -370,7 +376,8 @@ fn write_private_file(path: &str, text: &str) -> std::io::Result<()> {
 /// root's existing files to the sudo user (--output /etc/passwd) would be
 /// a way past sudo's rules.  A PATH that isn't a regular file (a device,
 /// a FIFO, or a link to one) is written to as it is; a symbolic link to a
-/// regular file is refused (HD4-03).
+/// regular file is refused (HD4-03), and so is a descriptor of our own on
+/// one (/dev/stdout redirected to a file: on Linux a link to it).
 /// `NEW_ONLY` (a dry run): only a file this run makes is written, never one
 /// that was there.
 fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
@@ -393,21 +400,21 @@ fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
             // as before.  Opened without O_TRUNC: what was opened is checked
             // first, so a swap between the two looks is refused untouched.
             let l = std::fs::symlink_metadata(path)?;
-            if l.file_type().is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            if link_to_file(path) {
                 return Err(link_refusal());
             }
             let f = std::fs::OpenOptions::new().write(true).open(path)?;
             let m = f.metadata()?;
-            let now = std::fs::metadata(path)?;
-            if (m.dev(), m.ino()) != (now.dev(), now.ino()) {
-                return Err(std::io::Error::other(
-                    "it changed while being opened: not written",
-                ));
-            }
+            // Only a regular file is held to what was looked at: opening
+            // /dev/stdout or /dev/fd/N on the BSDs and illumos gives a copy
+            // of the descriptor, whose (dev, ino) is the pipe's or the
+            // terminal's, never the /dev node's; a device or pipe is
+            // written as it is anyway.
             if m.is_file() {
-                // A regular file only as PATH itself, never through a link.
+                // A regular file only as PATH itself, never through a link
+                // or a name swapped while it was opened.
                 if l.file_type().is_symlink() || (m.dev(), m.ino()) != (l.dev(), l.ino()) {
-                    return Err(link_refusal());
+                    return Err(not_itself());
                 }
                 f.set_len(0)?;
             }
@@ -436,10 +443,25 @@ fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
     f.write_all(text.as_bytes())
 }
 
+/// PATH is a symbolic link to a regular file (HD4-03).
+fn link_to_file(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|l| l.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
 /// `write_report`'s refusal of a symbolic link to a regular file.
 fn link_refusal() -> std::io::Error {
     std::io::Error::other(
         "a symbolic link to a regular file: not written through (give the file itself, or a new name)",
+    )
+}
+
+/// `write_report`'s refusal of a regular file opened that isn't PATH
+/// itself: a name swapped between the look and the open, or (on the BSDs
+/// and illumos) /dev/stdout or /dev/fd/N with that descriptor on a file.
+fn not_itself() -> std::io::Error {
+    std::io::Error::other(
+        "it opened a regular file that isn't this name's own (a link, a name swapped while being opened, or a descriptor redirected to a file): not written",
     )
 }
 
@@ -1406,6 +1428,8 @@ mod tests {
 
     #[test]
     fn write_report_is_private() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
         let t = Tree::new("bugreport-write");
         let new = t.root().join("new.txt");
@@ -1458,6 +1482,26 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        // A descriptor of our own (/dev/fd/N, as /dev/stdout is fd 1): on a
+        // pipe, written to.  On the BSDs and illumos opening it copies the
+        // descriptor, whose (dev, ino) is the pipe's, not the /dev node's,
+        // which mustn't refuse it.  On a regular file, refused (on Linux a
+        // link to it; elsewhere the opened file isn't the name's own).
+        let (mut r, w) = std::io::pipe().unwrap();
+        let fd = format!("/dev/fd/{}", w.as_raw_fd());
+        if std::path::Path::new(&fd).exists() {
+            write_report(&fd, "nine", false).unwrap();
+            drop(w);
+            let mut got = String::new();
+            r.read_to_string(&mut got).unwrap();
+            assert_eq!(got, "nine");
+            let held = std::fs::File::open(&keep).unwrap();
+            let fd = format!("/dev/fd/{}", held.as_raw_fd());
+            assert!(write_report(&fd, "ten", false).is_err());
+            assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+        } else {
+            eprintln!("write_report_is_private: no {fd}, descriptors not tried");
+        }
         // A dry run's (BKO_HOLT_NO_COMMIT): a new file only.
         let dry = t.root().join("dry.txt");
         write_report(dry.to_str().unwrap(), "four", true).unwrap();

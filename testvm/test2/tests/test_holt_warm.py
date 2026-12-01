@@ -20,6 +20,9 @@ TESTVM = os.path.dirname(T2)
 WT = os.path.dirname(TESTVM)
 HOST_SH = os.path.join(TESTVM, "holt-warm-host.sh")
 MAC = os.path.join(TESTVM, "holt-warm")
+# The table holt-warm reads, and the one the expected hosts come from: the live one, pinned, since
+# other test modules setdefault BKO_HOSTS_JSON to the farm table when imported in one process.
+HOSTS_JSON = os.path.join(TESTVM, "hosts.json")
 SIG = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n"
 DAY = 86400
 
@@ -283,15 +286,19 @@ class Mac(unittest.TestCase):
                    BKO_PICK_HOST=self.pick, BKO_CMP_RUN=self.cmp, BKO_HOLT_WARM_ROOT=self.root,
                    BKO_HOLT_WARM_STATE=self.state, BKO_HOLT_WARM_TMP=self.ram,
                    BKO_TESTVM=os.path.join(self.t, "no-testvm"),
-                   BKO_HOSTS_JSON=os.path.join(TESTVM, "hosts.json"), **extra)
+                   BKO_HOSTS_JSON=HOSTS_JSON, **extra)
         return subprocess.run(["bash", os.path.join(self.repo, "testvm", "holt-warm"), *args], env=env,
                               capture_output=True, text=True, timeout=60)
 
+    def hosts_names(self, *args):
+        """hosts.py names ARGS on the table holt-warm reads."""
+        return subprocess.run(["python3", "-I", "-B", os.path.join(T2, "t2lib", "hosts.py"), "names", *args],
+                              env=dict(os.environ, BKO_HOSTS_JSON=HOSTS_JSON),
+                              capture_output=True, text=True, check=True).stdout.split()
+
     def build_hosts(self):
         """pick-host's --hosts: the table's default amd64 build hosts, by name."""
-        return ",".join(subprocess.run(
-            ["python3", "-I", "-B", os.path.join(T2, "t2lib", "hosts.py"), "names", "--default",
-             "--role", "build", "--arch", "amd64"], capture_output=True, text=True, check=True).stdout.split())
+        return ",".join(self.hosts_names("--default", "--role", "build", "--arch", "amd64"))
 
     def calls_(self):
         return rd(self.calls).splitlines() if os.path.exists(self.calls) else []
@@ -384,9 +391,7 @@ class Mac(unittest.TestCase):
         r = self.hw("prune", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         hosts = [x[3:] for x in r.stdout.splitlines() if x.startswith("== ")]
-        want = subprocess.run(["python3", "-I", "-B", os.path.join(T2, "t2lib", "hosts.py"), "names",
-                               "--default", "--arch", "amd64", "--field", "ssh"],
-                              capture_output=True, text=True, check=True).stdout.split()
+        want = self.hosts_names("--default", "--arch", "amd64", "--field", "ssh")
         self.assertEqual(hosts, want)
         self.assertEqual(r.stdout.count("no " + self.root), len(want))
 

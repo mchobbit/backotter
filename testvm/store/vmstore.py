@@ -1183,8 +1183,10 @@ def testvm_commit() -> str | None:
     return r.stdout.strip() or None if r.returncode == 0 else None
 
 
-def latest_rule(cur: tuple[str, dict | None] | None, new: dict, set_latest: bool) -> tuple[bool, str]:
-    """Section 1.6: whether NEW moves latest from CUR (its VID and manifest), and why."""
+def latest_rule(cur: tuple[str, dict | None] | None, new: dict, set_latest: bool,
+                store: Store | None = None) -> tuple[bool, str]:
+    """Section 1.6: whether NEW moves latest from CUR (its VID and manifest), and why.
+    STORE: where CUR's objects are, for one that holds its zstd form in place (section 3.0b)."""
     if set_latest:
         return True, "--set-latest"
     if cur is None:
@@ -1200,10 +1202,15 @@ def latest_rule(cur: tuple[str, dict | None] | None, new: dict, set_latest: bool
         return False, (f"{new['version']} is update {new['updates']}, latest {vid} is update {old.get('updates')}: "
                        f"latest stays; --set-latest moves it")
     olds = {d["name"]: d["chain"][-1] for d in old.get("disks", [])}
-    # a disk published as its zstd form (section 3.0b) is the same disk when it was made from those bytes
-    if set(olds) == {d["name"] for d in new["disks"]} and all(
-            d["chain"][-1] == olds[d["name"]] or f"sha256-{(d.get('encoding') or {}).get('from_sha256')}.qcow2"
-            == olds[d["name"]] for d in new["disks"]):
+
+    def same(d: dict) -> bool:
+        # a disk published as its zstd form (section 3.0b) is the same disk when it was made
+        # from those bytes; an old object compressed in place (compress --stateless) holds
+        # its record's bytes, which vms/ then holds too
+        o = olds[d["name"]]
+        was = {sha_of(o)} | ({bytes_sha(store, o)} if store is not None else set())
+        return sha_of(d["chain"][-1]) in was or (d.get("encoding") or {}).get("from_sha256") in was
+    if set(olds) == {d["name"] for d in new["disks"]} and all(same(d) for d in new["disks"]):
         return True, f"vm-update's first state of {vid}'s disks"
     return False, f"{new['version']}'s disks differ from {vid}'s: latest stays; --set-latest moves it"
 
@@ -1240,7 +1247,7 @@ def commit_version(store: Store, guest: str, vid: str, m: dict, staged: list[tup
         vd.mkdir(parents=True, exist_ok=True)
         cur = store.latest(guest)
         cur_m = (store.manifest(guest, cur[0]) or (None,))[0] if cur else None
-        move, why = latest_rule((cur[0], cur_m) if cur else None, m, set_latest)
+        move, why = latest_rule((cur[0], cur_m) if cur else None, m, set_latest, store)
         m["parent"] = cur[0] if move and cur else None
         data = manifest_bytes(m)
         sha = sha256_bytes(data)
@@ -1264,7 +1271,7 @@ def relatest(store: Store, guest: str, vid: str, set_latest: bool) -> str:
     if cur and cur[0] == vid:
         return f"latest is {vid}"
     cur_m = (store.manifest(guest, cur[0]) or (None,))[0] if cur else None
-    move, why = latest_rule((cur[0], cur_m) if cur else None, got[0], set_latest)
+    move, why = latest_rule((cur[0], cur_m) if cur else None, got[0], set_latest, store)
     if not move:
         return f"latest stays {cur[0]}: {why}"
     write_atomic(store.guests / guest / "latest", f"{vid} {got[1]}\n")
@@ -3004,7 +3011,9 @@ def compress_object(cfg: Config, store: Store, name: str, ctx: dict) -> dict:
 
 def write_stat(gdir: Path, state: dict, names: list[str]) -> None:
     """image-stat.json's record of NAMES' new stat (vm-update's merge record, t2's "disk differs
-    from its merge record"), when it is the record of image-state's generation."""
+    from its merge record"), when it is the record of image-state's generation (none without one)."""
+    if not state:
+        return
     p = gdir / "image-stat.json"
     try:
         doc = json.loads(p.read_text())

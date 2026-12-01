@@ -3418,7 +3418,7 @@ def fake_content(p):
 def fake_encode(src, dst, snap):
     """qemu-img convert -c's stand-in: other bytes, the same content, zstd in the header."""
     data = Path(src).read_bytes()
-    head, body = bytearray(data[:65536]), data[65536:]
+    head, body = bytearray(data[:65536]), fake_content(src)[1]     # a form encodes its content again
     head[100:104] = struct.pack(">I", 112)
     head[104] = 1
     Path(dst).write_bytes(bytes(head) + FORM_MAGIC + zlib.compress(body, 9))
@@ -3740,6 +3740,26 @@ class TestForms(StoreTest):
         self.assertEqual(rc, 0, err)
         self.assertIn("vm-update's first state", err)
         self.assertNotEqual(self.latest(self.mirror, "mv"), ivid)
+
+    def test_first_g_version_over_an_i_one_compressed_in_place(self):
+        # compress --stateless puts the i version's form in its place and re-encodes vms/:
+        # vm-update's first state then names the form's bytes, not the object's name.  A
+        # stale image-stat.json (no image-state to say whose it is) is no crash.
+        g = self.published("mvs", state=False)
+        (g / "image-stat.json").write_text(json.dumps({"generation": None, "disks": {}}))
+        ivid = self.latest(self.mirror, "mvs")
+        o = self.obj_of(self.mirror, "mvs")
+        rc, out, err = self.run_vs("compress", "mvs", "--stateless")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("reencoded", out)
+        form = json.loads((self.mirror / "forms" / f"{o.name}.json").read_text())["sha256"]
+        self.assertEqual(sha(g / "mvs.qcow2"), form)
+        write_state(g, ["mvs.qcow2"])
+        with mock.patch.dict(os.environ, {"VM_STORE_COMPRESS": "zstd"}):
+            rc, _, err = self.run_vs("publish", "mvs")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("vm-update's first state", err)
+        self.assertNotEqual(self.latest(self.mirror, "mvs"), ivid)
 
     def test_snapshot_shapes(self):
         p = self.tmp / "s.qcow2"

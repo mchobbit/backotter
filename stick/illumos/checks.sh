@@ -12,7 +12,9 @@ sshpw() {
   SSH_ASKPASS=/root/.askpass SSH_ASKPASS_REQUIRE=force ssh -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o NumberOfPasswordPrompts=1 "$@" </dev/null
 }
-online() { test "$(svcs -Ho state "$1" 2>/dev/null)" = online || { echo "$1: $(svcs -Ho state "$1" 2>&1)"; exit 1; }; }
+online() {
+  test "$(svcs -Ho state "$1" 2>/dev/null)" = online && return
+  echo "$1: $(svcs -Ho state,nstate "$1" 2>&1 | tr -s ' ')$(pgrep -x sulogin >/dev/null && echo ', a maintenance login (sulogin) holds the console')"; exit 1; }
 case $1 in
 kernel)
   k=$(field kernel); v=$(uname -v)
@@ -63,9 +65,20 @@ marker)
   test "$(ls -l $f | cut -c1-10)" = "-r--r--r--" || { echo "$f isn't read-only"; exit 1; }
   test "$(field platform)" = illumos && grep -q '"version": "illumos-r' $f || { echo "platform or zfs wrong"; exit 1; }
   echo "$(field image_id) illumos $(field release), $(grep -c '^      "' $f) zfs features" ;;
+maintenance-login)
+  # svc.startd asks for a maintenance login (sulogin) on the console when
+  # console-login can't come up; console-release ends each one and logs it.
+  # A boot that asked for one has a cause the image should not have (it was
+  # initial-boot until 2026-12-01: img-illumos-uefi-console-login-offline).
+  l=/var/svc/log/application-backotter-console-release:default.log
+  n=$(grep -c 'ended .* maintenance login' $l 2>/dev/null)
+  test "${n:-0}" = 0 || { echo "asked for $n time(s) this boot $(svcs -x 2>&1 | grep '^svc:/' | tr '\n' ' ')"; exit 1; }
+  ! pgrep -x sulogin >/dev/null || { echo "sulogin is running"; exit 1; }
+  echo "none asked for" ;;
 smf)
   # First let services in transition (state ending in *) settle, up to a
-  # minute: console-release's start waits up to 30 s for a maintenance login.
+  # minute: console-release's start runs until console-login is online, up
+  # to 50 s.
   i=0; while svcs -H -o state | grep -q '\*' && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
   x=$(svcs -x 2>&1 | grep '^svc:/' | sed 's/ .*//')
   test -z "$x" || { echo "in trouble: $x" | tr '\n' ' '; exit 1; }; echo "$(svcs -H | wc -l | tr -d ' ') services online, none in trouble" ;;
@@ -99,6 +112,7 @@ check network 'i=0; until a=$(ifconfig -a | awk "\$1 == \"inet\" && \$2 !~ /^127
 check console-screen 'sh /tmp/bko-checks.sh console system/console-login:default console'
 check console-serial 'sh /tmp/bko-checks.sh console application/backotter/console:serial term/a'
 check root-shells 'sh /tmp/bko-checks.sh root-shells'
+check maintenance-login 'sh /tmp/bko-checks.sh maintenance-login'
 check sshd-off-at-boot 'test "$(svcs -Ho state network/ssh)" = disabled && ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 && echo "disabled, no host keys"'
 check remote-access 'sh /tmp/bko-checks.sh remote-access'
 check root-ssh-refused 'sh /tmp/bko-checks.sh root-ssh-refused'

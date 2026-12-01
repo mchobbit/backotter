@@ -17,12 +17,15 @@
 # when it exits.
 
 PATH=/usr/xpg4/bin:/usr/bin:/usr/sbin:/sbin
-# svc:/application/backotter/console-release (console.xml): end the boot's
-# maintenance login, if any.
+# svc:/application/backotter/console-release (console.xml): end every
+# maintenance login svc.startd starts until console-login:default is online,
+# for up to 50 s (the method's timeout is 60).  Not just the first: svc.startd
+# asks again at once when one ends while console-login still can't come up.
 if [ "$SMF_FMRI" = svc:/application/backotter/console-release:default ]; then
     i=0
-    while [ $i -lt 30 ]; do
-        if pkill -x sulogin; then echo "on-tty: ended the maintenance login"; exit 0; fi
+    while [ $i -lt 50 ]; do
+        [ "$(svcs -Ho state system/console-login:default 2>/dev/null)" = online ] && exit 0
+        pkill -x sulogin && echo "on-tty: ended a maintenance login"
         sleep 1; i=$((i + 1))
     done
     exit 0

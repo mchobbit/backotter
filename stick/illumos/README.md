@@ -107,11 +107,17 @@ What changes from OmniOS's installer:
   boot; if the kernel's console is COM1 (`os_console=ttya` at the loader),
   `console-login:default` is BackOtter's console there and the serial
   instance stays off.
-- With the console on the screen, svc.startd asks for a maintenance login
-  early in every boot ("Console login service(s) cannot run"; OmniOS's
-  installer has it too, and its `takeover-console` takes the screen back), and
-  holds console-login back until it ends.
-  `svc:/application/backotter/console-release` ends it, as Ctrl-D at its
+- When console-login can't come up, svc.startd asks for a maintenance login
+  on the console ("Console login service(s) cannot run"), holds
+  console-login back until it ends, and asks again when one ends while
+  console-login still can't come up.  `system/initial-boot` is off in the
+  image: it only runs kayak's `/.initialboot`, and else disables itself at
+  every boot, and while that was pending it held console-login unsatisfiable,
+  so every boot asked for one (OmniOS's installer too, whose
+  `takeover-console` takes the screen back); now none does, and ImgTest2's
+  `maintenance-login` check fails a boot that asked.
+  `svc:/application/backotter/console-release` stays as a guard: until
+  console-login is online (up to 50 s) it ends each one, as Ctrl-D at its
   prompt would.
 - The loader's menu shows on the screen and COM1 (`console="text,ttya"`); the
   kernel's console is the screen, so its messages and a panic show there and

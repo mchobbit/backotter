@@ -317,6 +317,14 @@ configure() {
     # takeover-console).  The virtual consoles' daemon is on, with its
     # hotkeys (Alt-Ctrl-Fn); cryptosvc is on, for sshd, which stays off;
     # idmap is on, for the archivers' SID owners and ACL entries (libidmap).
+    # initial-boot is off: it only runs kayak's /.initialboot, which the image
+    # doesn't have, and else disables itself, at every boot of the RAM root;
+    # while that disable is pending, svc.startd holds it unsatisfiable, and
+    # with it milestone/sysconfig, utmp and console-login, and so asked for a
+    # maintenance login on the screen at every boot (its sulogin thread asks
+    # again when that login ends inside the window: console-login then stayed
+    # offline for the boot, img-illumos-uefi-console-login-offline,
+    # 2026-12-01).
     # Checked, since svccfg on an image's repository fails quietly at times.
     SVCCFG_REPOSITORY=$(pwd)/etc/svc/repository.db
     SVCCFG_DTD=$(pwd)/usr/share/lib/xml/dtd/service_bundle.dtd.1
@@ -329,10 +337,11 @@ configure() {
     for s in system/vtdaemon:default system/cryptosvc:default system/idmap:default; do
         svccfg -s $s setprop general/enabled = boolean: true
     done
+    svccfg -s system/initial-boot:default setprop general/enabled = boolean: false
     got=$(svccfg -s system/console-login listprop start/exec | awk '{ print $3 }')
     [ "$got" = /usr/local/lib/backotter/on-tty ] || die "console-login's start method is $got"
     for want in system/vtdaemon:default:true system/cryptosvc:default:true system/idmap:default:true \
-        network/ssh:default:false \
+        network/ssh:default:false system/initial-boot:default:false \
         system/console-login:default:true system/console-login:vt2:true \
         application/backotter/console:serial:true application/backotter/network:default:true; do
         got=$(svccfg -s "${want%:*}" listprop general/enabled 2>/dev/null | awk '{ print $3 }')

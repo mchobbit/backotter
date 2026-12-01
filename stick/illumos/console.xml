@@ -41,12 +41,15 @@
 </service>
 
 <!--
- With the console on the screen, svc.startd asks for a maintenance login
- early in the boot ("Console login service(s) cannot run"), as on OmniOS's
- installer, and holds console-login back until it ends.  This ends it, as
- Ctrl-D at its prompt would; svc.startd then starts console-login, which is
- BackOtter's console there.  With the console on COM1 there's none, and this
- gives up after 30 seconds.
+ When console-login can't come up early in the boot, svc.startd asks for a
+ maintenance login on the console ("Console login service(s) cannot run"),
+ and holds console-login back until it ends; it asks again when one ends
+ while console-login still can't come up.  The image gives it no reason to
+ (build.sh turns initial-boot off, which asked at every boot), and
+ ImgTest2's maintenance-login check fails when one was asked for anyway.
+ This is the rescue stick's guard: until console-login:default is online, it
+ ends each one, as Ctrl-D at its prompt would; svc.startd then starts
+ console-login, which is BackOtter's console.  It gives up after 50 seconds.
 -->
 <service name='application/backotter/console-release' type='service' version='1'>
 

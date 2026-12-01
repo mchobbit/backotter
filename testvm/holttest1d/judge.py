@@ -2888,6 +2888,16 @@ def main():
         m = re.match(r"^(storage\.swaps\.\d+)\.size_bytes$", k)
         if not why and m and str(a.get(m.group(1) + ".device") or "").startswith("zram"):
             why = "a swap on zram is made anew at each boot, sized from MemTotal (zram-tools' PERCENT), which moves with the initramfs's size (pikaos4)"
+        # A swap file's usable pages (/proc/swaps) fall by about one per extent
+        # the file lies in (bs2all-20261128-101037 ubuntu24-uefi: 2 extents on
+        # the source, 46 restored, 46 pages fewer). The archiver restores the
+        # file, not where its blocks land; fsmeta compares its size. A fall of
+        # more than 1/1024 of it (512 extents in 4 KiB pages) is a shorter
+        # swap area, and still counts, as does any growth.
+        if not why and m and all(d.get(m.group(1) + ".type") == "file" for d in (a, b)) \
+                and a.get(m.group(1) + ".file") == b.get(m.group(1) + ".file") \
+                and isinstance(va, int) and isinstance(vb, int) and 0 < va - vb <= va // 1024:
+            why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
         if not why and k not in a and any(re.search(r, kk) for r in NEW_FIELDS):
             why = "a field bko-holt began recording after the source's dump was made"
         if not why and re.match(r"^storage\.zfs\.tools\.datasets\.\d+\.origin$", k) and va and vb is None:

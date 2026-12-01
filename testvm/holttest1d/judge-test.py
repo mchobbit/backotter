@@ -1460,6 +1460,42 @@ class SwapOnZram(unittest.TestCase):
         self.assertIn("DIFF storage.swaps.0.size_bytes", out)
 
 
+class SwapFileExtents(unittest.TestCase):
+    """BackShot2All bs2all-20261128-101037 tier 1 (ubuntu24-uefi dd79a276):
+    /swap.img came back in 46 extents for the source's 2, and /proc/swaps
+    counted 46 pages fewer (2097148k -> 2096964k). The file is restored, not
+    its layout on disk; a swap file that lost its size still counts."""
+
+    judge = Geli.judge
+
+    def swapfile(self, size, file="/swap.img"):
+        return dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB), gpt=True)], gpt=True)],
+                    swaps=[{"file": file, "type": "file", "size_bytes": size, "used_bytes": 0, "priority": -2, "device": None}])
+
+    def test_a_swap_files_usable_pages_may_fall_by_its_extents(self):
+        rc, out = self.judge(self.swapfile(2147479552), self.swapfile(2147291136))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a swap file's usable pages", out)
+
+    def test_a_shorter_swap_file_still_counts(self):
+        rc, out = self.judge(self.swapfile(2147479552), self.swapfile(2147479552 - 64 * 1024 * 1024))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.0.size_bytes", out)
+
+    def test_a_bigger_swap_file_still_counts(self):
+        rc, out = self.judge(self.swapfile(2147291136), self.swapfile(2147479552))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.0.size_bytes", out)
+
+    def test_a_partitions_small_fall_still_counts(self):
+        src, dst = self.swapfile(2147479552), self.swapfile(2147291136)
+        for d in (src, dst):
+            d["storage"]["swaps"][0].update(file="/dev/vda2", type="partition", device="vda2")
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.0.size_bytes", out)
+
+
 class QemuMachineVersion(unittest.TestCase):
     """HoltTest2 ubuntu24-luks, ubuntu24-uefi, truenas25 on cinqcent
     (2026-11-14): the farm's QEMU went 10.0 to 11.1 between the source's dump

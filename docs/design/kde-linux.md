@@ -8,7 +8,10 @@ roots) and Bazzite (docs/design/bazzite.md, ostree) were, and borrows
 PikaOS's (docs/design/pikaos.md) LUKS guest and bootstrap-from-the-stick
 pattern. GNOME OS (docs/design/gnome-os.md, a sibling spec written the same
 week) shares most of the new machinery; "Shared lines" says what is built
-once. **Approved by the user 2026-11-27, every recommendation (the last section); building waits until the user says to proceed.**
+once. **Approved by the user 2026-11-27, every recommendation (the last section).**
+Status 2026-12-02: K1 measured ("What K1 found", at the end), K2 and K3 in
+main, and K2 needs one fix before dump works on a real KDE Linux; the user
+has paused the work from K4 on.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -354,8 +357,13 @@ seen is refused by name, not loaded by guess.
 - **Gate and status:** `restored_marker()` returns `&'static str`
   (`other/mod.rs:328`, as abroot's `marker()`, `load/abroot.rs:53`), so it
   cannot name `kde-linux_<V>.erofs`. On KDE Linux it returns the fixed
-  **`etc.mstack.v`** (every supported layout has it: Detection refuses one
-  without), and status.rs (375-385) gets the same branch; the booted
+  **`@system/etc/machine-id`** (`load/kdelinux.rs`,
+  `checks::RESTORED_MARKER`): a regular file only the restore writes. Not
+  `etc.mstack.v`, as this spec first had it: the format stage makes that
+  directory for the mstack subvolumes, so it would be there before any
+  restore (d8faaa9b). Dump records that the source has the file
+  (`restored_marker_present`) and a source without it is refused; K1
+  confirmed it ("What K1 found"). status.rs (375-385) gets the same branch; the booted
   version's image and UKI are tested by the boot stage's check script
   (step 3). No signature change.
 - **The boot stage,** an early `if let Some(k) = kdelinux::of(..) { return
@@ -707,7 +715,7 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 | K0 | **Now, the user's OK first:** mirror the older build's `sysupdate/v2/` set (`kde-linux_202611240254.efi`, `_root-x86-64.erofs`, `.erofs.caibx`, `SHA256SUMS`, `.gpg`; ~8.2 GB) into `chopin:/bkoscratch/rebuild-inputs/kdelinux/` before it ages out (2026-11-28, when a newer daily pushes it past the 4 newest, unless protected), and V2's sysupdate set (202611270255, ~8.2 GB) beside the ISO already there. The set is install.sh's input (no ISO needed for V1). Pin every SHA-256: the `.efi` and `.erofs` are checked against the signed `SHA256SUMS`; the `.erofs.caibx` is deliberately left out of it upstream ([src] `upload-to-storage.sh:40`, `build.sh:238-240`), so its hash is pinned by us only | 0.1 d (~1 h download) |
 | K1 | `testvm/kdelinux/install.sh`, `make-kdelinux.sh` (the stick image in QEMU), the first boot, sshd, tester, the console addon, the second version from the mirror, both versions booted; `rebuild-one.sh`; a copy on a second host. One GUI install by hand, diffed against install.sh's. Settle every *check* (plasmalogin and the bless when headless, the ESP automount, a missing image file's failure mode, the stick's `--root` tools, root key login, plasma-setup's gate, ukify and global addons, nested subvolumes in a backup, `user.overlay.*`, dedup between versions, the read-only image files, room, unit names). Write "What K1 found" here. Done when it boots alone into both versions on two hosts, SSH works, and `vm-update --try` is ok | 1.5 d |
 | K2 | dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (shared) and its `kdelinux` part; the addon PE-section reader; the ESP automount stat and warning; erofs in `PSEUDO` and loop aliases; `backup_sources` replacing the generic entries (and its test); `prebuilt` in UKI keyed on sysupdate; the refusals; `redact.rs`; a scenario fake tree (autofs `/boot` included); unit tests | 1.25 d |
-| K3 | load (High): the squota-aware `btrfs_quota` (and its test), nested subvolumes in order, the layout-driven mount tree, the fixed `etc.mstack.v` marker and status, `kdelinux_boot` (note, check script, NVRAM, log, tail), `bls_counter` for `.efi` (tests), LUKS without crypttab, the `LoaderEntryDefault` note, the v1 plan problems; tests | 1.5 d |
+| K3 | load (High): the squota-aware `btrfs_quota` (and its test), nested subvolumes in order, the layout-driven mount tree, the fixed `@system/etc/machine-id` marker and status, `kdelinux_boot` (note, check script, NVRAM, log, tail), `bls_counter` for `.efi` (tests), LUKS without crypttab, the `LoaderEntryDefault` note, the v1 plan problems; tests | 1.5 d |
 | K4 | Guest tools: vm-mount's mode and vm-chroot's composed view, `Linux.sysupdate`, pkgset/fingerprint, `K-uki` with `KERNELS_MAX["K-uki"]`, compare.py's tree; tests | 0.75 d |
 | K5 | `kdelinux-luks`: install.sh `--luks`, the typed passphrase (`console-passphrase`, through the console addon with Plymouth off, or QMP keys: *check*) | 0.5 d |
 | K6 | SticTest1 `kdelinux`, both archivers, two hosts, 0 FAIL | 0.4 d |
@@ -885,3 +893,69 @@ per caching host; K6 and K7 about 2 h of queue per host on `/bkoscratch`.
    load write it back through efivarfs from the stick, under the same
    `--no-nvram` gate as the boot entries, so a machine with a pinned
    default boots it after the restore? (K3)
+
+## What K1 found
+
+Measured 2026-11-27/28 (the builds and the Calamares diff) and 2026-12-02 (the
+checks below), on the `kdelinux` guest: V1 202611240254, V2 202611270255, plus
+V3 202612010254 taken live from upstream on a throwaway overlay. bko-holt was
+main at e265de2d, built on Chopin. The guest is
+`m@chopin.local:~/backotter-work/vms/kdelinux` (qcow2 SHA-256 `eaddf9ae...`),
+copies of the same SHA-256 on Cinqcent and Cage.
+
+**Blocking: `/usr` is not a loop mount** (disproves K2). The kernel has
+`CONFIG_EROFS_FS_BACKED_BY_FILE=y` and the generator's `sysusr-usr.mount` has
+no `loop` option, so erofs mounts the file directly: no loop device at all
+(`losetup -a` empty, `/sys/block` has only sr0, vda and zram0).
+`/proc/self/mountinfo`:
+`44 40 0:37 /usr /usr ro,relatime shared:3 - erofs /sysroot/system/kde-linux_202611270255.erofs ro,user_xattr,...`.
+So `bko-holt dump` exits 3 on both V1 and V2: "this is KDE Linux, but /usr
+(/sysroot/system/kde-linux_V.erofs) is not a loop device with a backing file".
+The source is the initrd's path: `/sysroot` has to come off to name the file
+on the running system. Wherever this spec says the image is loop-mounted,
+read "file-backed". With the same file bound over `/usr` from a real loop
+device, dump exits 0 in 2.6 s, everything in the list below holds, and the
+only wrong lines are the two warnings about the erofs underneath, which have
+the same cause (`loop_holder`/`erofs_view` know a loop device only).
+
+| *check* | Settled |
+|---|---|
+| Boots alone into both versions | Yes, three hosts: Chopin (the build: V1, V2, V1 by `set-oneshot`, V2, and the fallback loader with fresh UEFI variables), Cinqcent (V2, V1) and Cage (V2, V1 by `set-oneshot`, V2). Each `running`, no failed unit, SSH as root by key, `/etc/bko-version` its own version's |
+| In-guest dump | Refused (above). With the loop stand-in: the tree is `/` from `/system` and `/@system/boot` from `/boot`, no `@system` source; both images, UKIs (SHA-256 as pinned), addon, mstacks, `.etc.<epoch>` and origin file; `generator: prebuilt`; no refusal, no half version |
+| The marker | `@system/etc/machine-id` is a regular file, mode 0444, 33 bytes, equal to the running `/etc/machine-id` in V1, V2 and V3; Calamares' own install has it too. `restored_marker_present` true. On a disk load had formatted and mounted, status says "restore not done" and boot refuses by naming it |
+| Load's mount stage (`ESP_INSIDE_TOP`) | From the rescue stick onto a blank disk, `load --through mount --commit` of the stand-in dump: top level at the target, ESP at `@system/boot`, quota mode `squota`, GPT as the source's. The V2 mstack, `.etc.<epoch>` and the home snapshot are left for the restore to make as shared snapshots. A restore has not been run (K7) |
+| `EXTRA_D_BOTH_NAMES` | systemd-stub 262.1 reads **only the counter-less** directory. With addons in `V.efi.extra.d`, `V+2-0.efi.extra.d` and `V+1-1.efi.extra.d` and the UKI counted, the command line got only the first's; with only the two counted directories, none. Dump looks at the counted name first, so it reports the unread one if both exist |
+| `READ_ONLY_BY_MODE` | A mode: sysupdate's image and `.caibx` are 0444, no immutable attribute, no btrfs `ro` property. The installer's own image is 0644 and has no `.caibx`, so sysupdate lists V1 as "incomplete" |
+| `AUTOMOUNT_POINTS`, ESP | `boot.automount` from gpt-auto, `TimeoutIdleSec=120`. With `/boot` unmounted (only autofs), dump's stat mounted it again |
+| `KDE_VARIANTS` | `VARIANT_ID=testing` in V1, V2, V3 |
+| `GPT_AUTO_LUKS_NAME` | Not settled: no LUKS guest before K5 |
+| `HOMED_MAPPER_PREFIX`, homed | systemd-homed is enabled and active, `homectl list` says "No home areas", and plasma-setup's `plasma-setup-auth-helper` calls `useradd` and `usermod`; no homed string in it. The mapper name itself is untested (no homed home exists) |
+| Headless bless | Works with no session and `multi-user.target` the default, and only when it is needed: the counter in the UKI's name starts `systemd-bless-boot`, which requires `display-manager.service`, so plasmalogin starts on a counted boot (V2's first, V3's first) and not on a blessed one. The counter goes at that boot, about 10 s in. No by-hand bless |
+| Hidden menu | After a blessed boot's clean shutdown the next boot shows no menu; the boots after that show it for 7 s again. `kde-linux-bootloader-visibility` deletes `LoaderConfigTimeout` early in every boot, so dump, run in the booted system, never sees it |
+| A missing image file | Emergency mode in the initrd: "Cannot open access to console, the root account is locked", "Press Enter to continue". Not a reboot |
+| ukify, addons, efibootmgr | All in the image (`ukify`, `addonx64.efi.stub`, `efibootmgr`, `mokutil`), so open question 4 is closed. Unsigned global and per-UKI addons load with Secure Boot off. The shim is `/usr/share/shim/shimx64.efi`. bootctl also makes "Fallback Linux Boot Manager" (`systemd-boot-fallbackx64.efi`, a file that isn't on the ESP) |
+| Root over SSH | A key login works with root locked (`passwd -S`: L; `UsePAM yes`, `prohibit-password`). `sshd` stays off by preset, so install.sh enables it. Open question 2 closed |
+| plasma-setup's gate | Runs only if `/etc/plasma-setup-done` is absent and `installed-with-plasma-setup` is present (and not `rd.live.image`). Both files come back with the tree, so it does not run again on a restore (from the units; not tried). Open question 6 |
+| The stick's tools | Its systemd takes the image's sysusers, presets and tmpfiles with exit 0; the tmpfiles ACL lines for `adm`/`wheel` fail to parse on the stick, so install.sh runs the three in the chroot. The stick has no systemd-nspawn (install.sh makes the directories). Its btrfs-progs has `--simple`, its kernel erofs |
+| Calamares GUI diff | Done 2026-11-27: one "Erase disk" install by hand, listed and diffed, 187,876 lines, 18 differ: disk serials and device names, qgroup rounding, `adjtime`, `machine-id`, `random-seed`, and the image's `m` (nocompress) attribute, which install.sh's copy has and Calamares' has not. (sysupdate's own image has `C`, nocow) |
+| Subvolumes | Also `@system/srv`, `var/lib/portables`, `var/lib/machines`, `var/tmp` (from tmpfiles) and `@system/home/USER/.snapshots`. Each nested subvolume has its own `st_dev`; a rustic-bko and a restic-bko backup of the tops went into all of them and restored `etc.mstack.v`, `@system/etc` and `@system/home` with 0 missing and 0 different (no one-file-system flag) |
+| Overlay marks | Only `user.overlay.origin` and `user.overlay.impure` in the uppers, kept by both. The char 0:0 file seen is in `rw/work/index`, part of the trees compared. No real whiteout or opaque directory in this guest: K6's synthetic one covers those |
+| Dedup between dailies | V2 after V1 adds, rustic-bko: 1.4 GiB, 954 MiB stored; restic-bko (dry run): 1.38 GiB, 0.99 GiB stored; the first is 7.4 GiB, ~6 GiB stored |
+| Hashing an image at dump | 24 s for 7.9 GB. Left to the manifest as designed |
+| Room | 18 GiB used on the 60 GiB btrfs, 483 MiB on the ESP, 19.9 GB of qcow2 |
+| Unit names | `kde-linux-sysupdated.socket` (enabled) and `.service`, `systemd-sysupdated.service`, `systemd-sysupdate-update.service`/`.timer`, `systemd-sysupdate-reboot.service`/`.timer` (all disabled; `systemd-sysupdate.service`/`.timer` are aliases), `kde-linux-etc-mstack-prepare.socket` and the `systemd-sysupdate-notify-*.socket`s (enabled). No timer is listed |
+| Delta updates | Work in the guest: `updatectl update` from upstream, V2 to V3, 12 min 44 s, 6.32 GB received for 8.29 GB written (24% saved, one image as the seed). Open question 8 closed |
+| `DEFAULT_HOSTNAME` | `"$-????"`. With no `/etc/hostname` the V1 boot kept the initrd's `archlinux` as its transient name, so no `kde-linux-a1b2` name was seen |
+
+**Sysupdate leftovers** (for K4, and K7's judge). With `InstancesMax=2` an
+update deletes the oldest image and UKI *before* it downloads, so the guest is
+down to one version for the ~13 minutes; meanwhile the top level holds
+`.sysupdate.partial.kde-linux_V.erofs` and
+`.sysupdate.pending.kde-linux_V.erofs.caibx`. Before the reboot the new version
+has an image and a `+2-0` UKI but no `etc_V.mstack` yet (the first boot makes
+it, from the origin file). The removed version leaves `etc_V1.mstack` and
+`EFI/Linux/kde-linux_V1.efi.extra.d` behind for good. Dump takes the two
+finished states with no half version and no refusal (stand-in again).
+
+**Not settled:** `vm-update --try`, part of K1's "done when", needs K4's
+`Linux.sysupdate` and waits for it. The partial state above was not dumped.

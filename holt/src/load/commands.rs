@@ -3800,8 +3800,16 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
         .why(format!("GRUB's environment block in btrfs's reserved area (grubenv's env_block={seek}+1), as the source's: mkfs.btrfs zeroed it")))
 }
 
+/// mkfs.fat with the source's geometry.  It rounds the FAT up to whole
+/// clusters and the sectors down to whole tracks by itself, so a FAT the
+/// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
+/// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
+    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
+    if spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0) {
+        a.push("-a".into());
+    }
     if let Some(b) = num(c, "fat_bits") {
         a.extend(["-F".into(), b.to_string()]);
     }
@@ -11637,6 +11645,25 @@ mod tests {
         );
     }
 
+    /// PCLinuxOS's ESP (mkfs.vfat of dosfstools 3.0.28) has a FAT of 571
+    /// sectors, 8 to a cluster, which mkfs.fat 4.2 makes 576 without `-a`;
+    /// every other ESP's FAT is whole clusters, and gets no `-a`.
+    #[test]
+    fn mkfs_fat_keeps_an_unaligned_fat() {
+        let esp = |fat: u32, spc: u32| {
+            let c = format!(
+                r#"{{"fat_bits":32,"uuid":"A99C-C32B","bytes_per_sector":512,"sectors_per_cluster":{spc},"fats":2,"fat_sectors":{fat},"reserved_sectors":32,"hidden_sectors":4096,"media":"0xf8"}}"#
+            );
+            mkfs_fat("/dev/sdq1", &crate::json::parse(&c).unwrap()).join(" ")
+        };
+        assert_eq!(
+            esp(571, 8),
+            "mkfs.fat -a -F 32 -i A99CC32B -S 512 -s 8 -f 2 -R 32 -h 4096 -M 0xf8 /dev/sdq1"
+        );
+        for (fat, spc) in [(576, 8), (561, 1), (8066, 1)] {
+            assert!(!esp(fat, spc).contains(" -a "), "{fat} {spc}");
+        }
+    }
     /// Every feature xfsprogs 6.18 knows is named, on or off: Rocky 10's XFS
     /// has no exchange or parent, which 6.18 turns on by default; and the
     /// source's imaxpct, as an inode option.

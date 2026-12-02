@@ -62,7 +62,10 @@
 #     --empty's peek, and the peek writes nothing (skipped on a host with no
 #     CPU or NVMe sensor).
 #  10 CMP_RESERVE_STOP: a --reserve waiting in line behind a held row ends,
-#     exit 75, once its stop file is there: out of the line, CMD not run.
+#     exit 75, once its stop file is there: out of the line, CMD not run; and
+#     a CMD that runs doesn't inherit it.
+#  11 a worker that can't lock the ledger CMP_LOCK_TRIES times gives up, and
+#     cmp-run.sh exits 1 with its lines left in the queue.
 # Each case also checks that nothing went to stderr, the files are the same
 # inodes with the same owner, and no temporary file was left. One ok or FAIL
 # line per check; exit 1 if any FAILs.
@@ -82,7 +85,7 @@ check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; 
 cleanup() {
     local p
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
-    sudo rm -rf "$D"; rm -rf "$T" ~/backotter-work/cmp-logs/"$TAG" ~/backotter-work/cmp-logs/"$TAG"-9
+    sudo rm -rf "$D"; rm -rf "$T" ~/backotter-work/cmp-logs/"$TAG" ~/backotter-work/cmp-logs/"$TAG"-9 ~/backotter-work/cmp-logs/"$TAG"-11
 }
 trap cleanup EXIT
 files() { printf '%s\n' "$D/.reserve" "$D/.reserve.lock" "$D/.reserve.wait"; }
@@ -507,6 +510,22 @@ check "10: it said why on stderr" grep -q "stopped while waiting ($T/stop.10 is 
 kill "$hold10"
 check "10: the same files, still m's" same_files
 check "10: no temporary files left" no_leftovers
+fresh m
+CMP_LEDGER_DIR="$D" WEAR_LOG=off HOT_C=999 NVME_C=999 CMP_RESERVE_STOP="$T/nostop.10" timeout 100 "$CMP_RUN" --reserve 0.1 0.1 \
+    sh -c 'echo "${CMP_RESERVE_STOP-none}" >"$1"' sh "$T/env.10" 2>"$T/err.10"
+check "10: CMD doesn't inherit CMP_RESERVE_STOP (it got: $(cat "$T/env.10"))" grep -qx none "$T/env.10"
+
+# 11: no lock (a lock file that can't be opened): each worker gives up after
+# CMP_LOCK_TRIES, and the end isn't a "finished" like any other, exit 0.
+fresh m
+sudo chown root "$D/.reserve.lock"; sudo chmod 000 "$D/.reserve.lock"
+q11=~/backotter-work/cmp-logs/"$TAG"-11
+mkdir -p "$q11" && echo nosuchguest >"$q11/queue"
+(cd ~/backotter-work && CMP_LEDGER_DIR="$D" WEAR_LOG=off CMP_CMD=false CMP_LOCK_TRIES=1 \
+    timeout 90 "$CMP_RUN" "$TAG-11" 1 2>/dev/null); r11=$?
+check "11: a worker that can't lock the ledger gives up: exit 1, not $r11 (124: hung)" test "$r11" = 1
+check "11: its progress says so" grep -q "finished, but 1 of 1 workers gave up" "$q11/progress"
+check "11: its line is left in the queue" grep -qx nosuchguest "$q11/queue"
 
 ((fails == 0)) && echo "cmp-run-test: all passed" || echo "cmp-run-test: $fails FAILed"
 ((fails == 0))

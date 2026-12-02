@@ -16,7 +16,7 @@
 #       runs CMD once its room is free, holding the room meanwhile; with
 #       CMP_RESERVE_STOP=PATH, should PATH be there while it waits (the
 #       caller's stop file: bs2-host's RUN/stop), it leaves the line and
-#       exits 75 without running CMD;
+#       exits 75 without running CMD (which doesn't inherit it);
 #   cmp-run.sh --reserve-ssd SSD_GIB MEM_GIB CMD ...
 #       the same for a CMD whose scratch is on the host's SSD (/bkoscratch),
 #       not in the RAM disk: it holds MEM_GIB of memory, none of the RAM disk,
@@ -73,7 +73,9 @@
 # A worker ends once the queue is empty: its pop says so, and a worker that
 # waits for heat (HOT_C, NVME_C) or a budget it couldn't work out, and so
 # doesn't pop, peeks (cmp-pop.sh --empty) each turn instead.  One that can't
-# lock the ledger CMP_LOCK_TRIES (default 6) times in a row gives up.
+# lock the ledger CMP_LOCK_TRIES (default 6) times in a row gives up, and
+# cmp-run.sh then exits 1, its lines left in the queue ("finished" in progress
+# says how many workers).
 # touch cmp-logs/TAG/stop on a host: its workers start nothing more (with
 # QUEUE_HOST, on each host that runs workers). Lines taken from the queue
 # are in cmp-logs/TAG/queue.taken on the queue's host; cmp-pop.sh says how to
@@ -597,6 +599,7 @@ if [ "${1:-}" = --reserve ] || [ "${1:-}" = --reserve-ssd ]; then
         queue_up $$ "$d" "$m" reserve ${s:+"ssd=$s"} "$@"
         unlock; sleep 30
     done
+    unset CMP_RESERVE_STOP   # for this wait only: a --reserve CMD makes itself isn't a new start
     # Where the job's scratch is, for the wear log (iolog.sh's scratch=): the
     # caller's word, else ssd for a --reserve-ssd and ram for some RAM disk.
     ws=${WEAR_SCRATCH:-}
@@ -807,6 +810,11 @@ worker() {  # SLOT
         if lock; then prune $jp; unlock; fi
     done
 }
-for s in $(seq 1 "$slots"); do worker "$((s + sb))" & sleep 5; done
-wait
+ws=() gave=0
+for s in $(seq 1 "$slots"); do worker "$((s + sb))" & ws+=($!); sleep 5; done
+for p in "${ws[@]}"; do wait "$p"; [ $? != 1 ] || gave=$((gave + 1)); done
+if [ "$gave" -gt 0 ]; then   # lines may be left: never a "finished" like any other
+    echo "$(date -u +%T) $H finished, but $gave of $slots workers gave up (can't lock $LEDGER.lock)" >>cmp-logs/$tag/progress
+    exit 1
+fi
 echo "$(date -u +%T) $H finished" >>cmp-logs/$tag/progress

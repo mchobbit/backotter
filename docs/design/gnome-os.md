@@ -8,7 +8,7 @@ sealed to the TPM2 whenever a TPM2 is present. It is written the way
 Vanilla OS (docs/design/vanillaos.md, A/B), Bazzite (docs/design/bazzite.md,
 immutable) and Ubuntu Core (docs/design/ubuntu-core.md, TPM-sealed FDE)
 were, and borrows Aeon's TPM notes (docs/design/aeon.md).
-**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Nothing is built. The
+**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02). The
 recommendations (R1..R12) and the open questions (Q1..Q11) are at the end.
 Revised the same day after a code review and a fact review: the GNOME OS
 facts are now GNOME 51's own branch, not master's (below).
@@ -28,7 +28,7 @@ proves; each is also a *check*. GNOME OS facts were read on 2026-11-27 from:
   `https://gitlab.gnome.org/GNOME/gnome-build-meta/-/blob/gnome-51/path#Lline`.
   master (GNOME 52 in development) at b54fd30f is "GBM:path:line"
   (`.../-/blob/master/path#Lline`), cited for a file read only on master
-  (not diffed against gnome-51; a *check* on GN1) or for what master
+  (not diffed against gnome-51; "What GN1 found" settles most) or for what master
   changes. The two differ in exactly
   the TPM files this spec leans on: the installer daemon's `main.rs`,
   `50-root.conf`, `signed-boot.bst`, `80-pcrlock.preset`, `deps.bst` and
@@ -804,6 +804,152 @@ through `vm-store` publish (the `tpm/` dir goes as sidecar files, as for
   `test_vm_update.py`'s section list (`testvm/test2/tests/test_vm_update.py:150-152`)
   and the new pm in `LINUX_PMS` (`testvm/test2/tests/fixtures/p2/world.py:92`).
 
+### What GN1 found
+
+Built 2026-12-02 on Chopin by rebuild-one.sh (`testvm/rebuild-on`, `--reserve
+4 10`): `gnomeos51` in 467 s, `gnomeos51-tpm` in 539 s, each in one run from
+the live pre-install to the two check boots. They are in
+`/bkoscratch/vms/gnomeos51` and `gnomeos51-tpm` (7.1 GiB each on disk), and
+copied to Cinqcent: all 51 files have the same SHA-256 (`gnomeos51.qcow2`
+9cc016ba..., `gnomeos51-tpm.qcow2` 4c99c1ee...), and the rebuild inputs too.
+Not published in vm-store. `gnomeos51-tpm`'s recovery key is in
+`/bkoscratch/rebuild-inputs/gnomeos51/gnomeos51-tpm.recovery` (0600, on both
+hosts), linked as `recovery-key`. Below, "seen" is from the builds' `build.txt`
+and from boots of overlays; guesses say so.
+
+**Why the first builds failed.** Two bugs in the first builder, and a third
+in `-tpm`:
+1. *The guest's own update raced ours.* 51.1's base confext wants
+   `systemd-sysupdate-update.timer` from `timers.target` although the preset
+   says off (51.1's preset line is `disable systemd-sysupdate.*`, which that
+   unit's name doesn't match; 51.1-66 has `systemd-sysupdate-update.*` and no
+   such link). The timer is `Persistent=yes`, so it fired when timesyncd took
+   the clock from 2011 to 2026, and `systemd-sysupdate update` claimed B from
+   the CDN. The `current+partial` state and "No available partition of a
+   suitable size" were that (the failed disk's p4 and p5 carried the
+   pending and partial types below). The builder now masks the timer, by
+   SMBIOS `systemd.mask=` from the first boot and on the root, no longer
+   vacuums, and dies if slot B isn't empty before the update.
+2. *`bootctl set-oneshot` was lost*, as each build boot had fresh OVMF
+   variables. `gnomeos51`'s build boots now share one store.
+3. *pcrlock's PCR set.* The builder passed 13 too; GNOME's recipe and
+   `systemd-pcrlock-make-policy.service` don't. The next boot's service then
+   wrote a new policy (PCR 3 only) to the NV index, but not the ESP's copy
+   ("Did not find XBOOTLDR/ESP partition, not writing boot policy file":
+   it ran before `boot.automount`), so the boot after that asked for the
+   recovery key. With GNOME's set it says "Prediction is identical to current
+   policy" at every boot and the disk unlocks. The order is seen; on a real
+   machine any policy change first computed by that service at boot is
+   likely to strand the ESP's copy the same way (a guess).
+
+**The checks.**
+- **os-release:** `ID=org.gnome.os`, `VERSION_ID=51`, `IMAGE_VERSION=51.1` (A)
+  and `51.1-66` (B), `IMAGE_ID=user`, `VARIANT_ID=su-user`; 51.1-66 has
+  `GNOMEOS_COMMIT=db69d872`, the very commit this spec read. Kernels 7.2.6
+  and 7.3.0, systemd 262 and 262.2.
+- **Partitions:** p1 ESP (1 GiB), p2/p3 A, p4/p5 B, p6 `root`. Not only B is
+  remade: with the inactive pair deleted from a booted guest's table, the
+  next boot's initrd repart made a new empty pair at once, as **p7 and p8** in
+  the old place (seen; A deleted, B booted). "Root missing" wasn't tried.
+  An install's slots, and that remade pair, have `GUID:60` (verity) or
+  `GUID:59` (usr, root); B has none once sysupdate has written it. The
+  PARTUUIDs are the root hash's halves. While an update is partial
+  or pending, B's types are derived GUIDs, **not** DPS ones: usr-verity
+  partial cbd16ce6-c684-4b88-a682-abc55864d645, usr-verity pending
+  f7362106-3756-44ad-8e7a-24edb3468ad1, usr partial
+  dc0226f3-2b45-4572-844b-c7575b748b24, usr pending
+  ac8558b5-455e-4869-8c5e-d8272455c06a (the second and third read off the
+  first failed disk; the others computed from systemd's app IDs). GN2's and
+  GN3's "DPS types" rule misses them: dump's "a sysupdate job running" refusal
+  has to see such a slot too.
+- **sysupdate on a pristine install:** version "empty" is listed
+  installed+incomplete; 51.1-66 outranks it (candidate, newest).
+- **Verity hash partitions:** `DM_verity_hash` (both); an empty one has no
+  type. The erofs UUIDs are the same in A and B
+  (693ad15f-0675-4046-ac96-a6762a64e495), and the verity UUIDs too
+  (29793894-2aad-409e-b3aa-2266c08dbe73): never find a slot by them.
+- **B's content:** all zeros on a fresh qcow2 (first 64 MiB read); the image
+  after the update.
+- **`/etc`'s upper:** the physical root's `etc/`, with `redirect_dir=on`, its
+  workdir `/.systemd-etc-workdir`, and a read-only second view
+  at `/etc/.systemd-confext`. The install leaves **no** whiteout (so the
+  builder plants one, `/etc/issue.net`, a 0:0 character device) but three
+  opaque directories (`etc/pam.d`, `etc/colord`, `etc/gnome-remote-desktop`),
+  and `trusted.overlay.{origin,impure,uuid,opaque}` xattrs. Those must
+  survive too (`origin` holds the lower's file handle).
+- **Restore marker:** `etc/machine-id` is on the root of every install (0444);
+  `etc/fstab` never, nor is there an `os-release` in the upper.
+- **The ESP is mounted at `/boot`, not `/efi`** (which doesn't exist): gpt-auto's
+  `boot.automount`, idle timeout 2 min. Everything here that says "`/efi`
+  automount" means it. No `loader/loader.conf` and no `loader/entries`; the
+  files are shim (`EFI/org.gnome.os/`, `EFI/BOOT/`, with `fbx64.efi`),
+  `EFI/systemd/systemd-bootx64.efi` and `systemd-boot-fallbackx64.efi`, the two
+  UKIs, `loader/{boot-secret-mixin,entries.srel,random-seed}`,
+  `loader/keys/{auto,private}/{PK,KEK,DB}.auth` (present on the install), and
+  on `-tpm` `loader/credentials/pcrlock.<machine-id>.cred`. Two UKIs leave
+  560 of its 1022 MiB free. The UKIs had no `+L-D` counters at the end (blessed).
+- **NVRAM:** shim's fallback makes `org.gnome.os`
+  (`\EFI\org.gnome.os\shimx64.efi`). On fresh variables that boot's BootCurrent
+  stays the firmware's own entry with **no File node** (`UEFI Misc Device`);
+  with a kept store (and on `-tpm`, whose store is the guest's) it is
+  `org.gnome.os`. `LoaderImageIdentifier` is always
+  `\EFI\systemd\systemd-bootx64.efi`. `mokutil` ships; three `Mok*` variables
+  are there.
+- **Secure Boot (`-tpm`):** systemd-boot enrolled "auto" by itself in setup
+  mode; the first probe already read SecureBoot=1, SetupMode=0 (PK, KEK and
+  db in nvram.txt, no dbx). The SMBIOS kernel command line and credentials
+  worked under it (`sshd` up, `ssh.*authorized_keys*` in
+  `/run/credentials/@system`).
+- **TPM token:** one `systemd-tpm2` token, pcrlock true after the re-enrolment
+  (false before), signed-policy PCR 11, no plain PCRs, and one
+  `systemd-recovery`. **pcrlock's real set here is PCR 3 alone**: of 0, 1, 2, 3,
+  4, 5, 7, 11, 14 and 15 it dropped all others for unrecognised
+  measurements. PCR 5 (the GPT) isn't in it, so a grown root can't break it
+  here, and PCR 12 (the SMBIOS command line) was never asked for. This is
+  OVMF's log; a real machine's is UNCONFIRMED. The unattended unlock's
+  journal line: `systemd-cryptsetup[...]: Automatically discovered security
+  TPM2 token unlocks volume.` (GN10's evidence); the console prompt is
+  `Please enter recovery key for disk root:`. 51.1 (A) lists three or four
+  failed NvPCR units (`systemd-pcrproduct`, `systemd-pcrlogin@`,
+  `systemd-tpm2-setup-early`); 51.1-66 none, so they are a source fact, not
+  a restore's.
+- **Recovery key:** opened by `--unlock-key-file` (systemd-cryptenroll) and by
+  `cryptsetup open --test-passphrase --key-file` (71 bytes, no newline).
+- **Boots.** Both slots of both guests boot to SSH, `-tpm`'s unattended: B
+  (default) and A (`set-oneshot`) in the builds; again on overlays with no
+  SMBIOS, A by an in-guest reboot and (`-tpm`) back to B. `-tpm` booted
+  unattended in both check boots, rebuild-one.sh's boot and one from
+  its final place.
+- **Tools:** `cryptsetup` and `veritysetup` 2.8.8, `sfdisk`, `parted`,
+  `mkfs.ext4`, `mkfs.btrfs`, `rsync`, `python3`, `tar`, `zstd`, `getfattr`,
+  `mokutil`, `jq`, `podman`, and **`avahi-daemon`, enabled**. No efibootmgr,
+  objcopy, ukify, gcc, make, tmux. So dump's luksHeaderBackup can run, adopt's
+  mDNS too. `/usr/local` is **read-only** (it's in `/usr`).
+- **initial-setup:** with `gnome.initial-setup=0` gdm's greeter runs; without
+  it (the guest's own boots) a `gnome-initial-setup` session runs on tty1.
+  No user exists (uid 1000+), homed is active with no homes.
+- **Hosts:** erofs, dm-verity, `veritysetup` and swtpm are on all six; Chopin
+  opened B from the qcow2 by its root hash, mounted it as erofs, and
+  `veritysetup verify` of either slot passed in 10 s.
+- **Kernel:** `USB_STORAGE` and `EXT4_FS` built in, `XFS_FS`, `F2FS_FS`,
+  `BTRFS_FS`, `EROFS_FS` and `DM_VERITY` modules.
+- **Master-only citations.** gitlab.gnome.org refused plain fetches that day
+  (HTTP 406), so the two branches weren't diffed. The image itself settles the
+  ones that matter: transfers 40, 80, 81 and 90 (`InstancesMax=2`,
+  `TriesLeft=3`), `mutable.conf` and `mutable-etc.conf`, zone lax, the two
+  presets, the initrd repart (B remade) and `loader/keys`. Not settled:
+  live-image.bst and gnome-software.bst. The image's
+  `org.gnome.software download-updates` is **true**, and its sysupdate sockets
+  and `fwupd-refresh.timer` are on.
+- **Swap:** 51.1-66 makes `/swap/default-swap` at boot, a sparse 31 GiB file
+  (4 KiB used) used as swap through `/dev/loop0`. Dump must not take that for
+  a swap device of the layout, and the archivers must keep it sparse or leave
+  it out (GN2).
+- **Room:** 7.06 GiB of data in a guest's qcow2; the root itself holds about
+  0.1 GiB, so the two usr images and the UKIs are nearly all.
+- **Not tried:** a homed user (R7's refusal stands), the installer's own
+  layout (path 2), a real TPM.
+
 ## Tests
 
 **SticTest1** (`testvm/stictest1/gnomeos51`): the root btrfs fixture as
@@ -1005,16 +1151,14 @@ restore breaks TPM unlock with or without bko (https://os.gnome.org/docs/using.h
 Where it stands:
 
 - **GN3 is done.** a14c3e3, with ext-audit fixes 06a9a59. Its review ran 2026-12-02 and its findings are fixed (F2).
-- **GN1 is part done.** In git: `make-gnomeos.sh` (dae5943), `testvm/gnomeos/` (3b1ac58) and the `rebuild-one.sh` lines. On Chopin: the 51.1 ISO and its SHA-256, and the `sysupdate-51.1-66` feed in `rebuild-inputs/gnomeos51`.
-  - **Blocker (cause not yet proven):** `gnomeos51` boots to SSH, but `updatectl update host@51.1-66` fails. The first boot's repart does make all six partitions: `sfdisk` shows p4 `_empty` (275 MiB, usr-verity), p5 `_empty` (4 GiB, usr) and p6 `root`. `systemd-sysupdate list` nevertheless shows 51.1-66 as `current+partial`, its verity instance on p4. After `updatectl vacuum` the update ends in "No available partition of a suitable size found" and "No space left on device". An earlier version of this plan blamed missing B slots and root in `repart.raw.d`; that was wrong. The failed builds and `dbg.qcow2` (GN1's own) are in `/bkoscratch/vms/gnomeos51*`.
-  - **Not started:** `-tpm`, the second-host copy, and "What GN1 found".
+- **GN1 is done** (2026-12-02, "What GN1 found"). The blocker, "No available partition of a suitable size found", was the guest's own automatic update taking slot B while the builder was at it, not `repart.raw.d` and not the disk: `systemd-sysupdate-update.timer` is on in 51.1.
 - **KDE Linux is paused until 2027-01-11.** Its shared dump `sysupdate.rs` (K2, K3, d8faaa9) is in. The shared pieces it was to build later have not been built: `Linux.sysupdate`, `K-uki` and the UKI-aware L rule, `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename manifest rule. Under "Shared lines" ("whichever session lands first builds them"), **GNOME OS builds them now**, generic. KDE reuses them on resume. A note goes into the shared folder.
 
 Order (S = serial, P = runs in parallel with the line above):
 
 | Step | Work | Needs | Est. |
 |---|---|---|---|
-| F1 | GN1 rest: find the real cause of the failed update and fix it. Rebuild `gnomeos51` and update into B. Build `-tpm` (swtpm, pcrlock, unattended twice). Boot both slots. Copy to a second host. Settle every *check*. Write "What GN1 found". Commit. Delete `.failed1-3` and `dbg.*` | — | 1 d |
+| F1 | **Done 2026-12-02.** GN1 rest: find the real cause of the failed update and fix it. Rebuild `gnomeos51` and update into B. Build `-tpm` (swtpm, pcrlock, unattended twice). Boot both slots. Copy to a second host. Settle every *check*. Write "What GN1 found". Commit. Delete `.failed1-3` and `dbg.*` | — | 1 d |
 | F2 (P) | GN3 review at High, then the fix. Diff a14c3e3 + 06a9a59 | — | 0.3 d |
 | F3 (S) | GN2 dump from F1's real dumps. Settle the two open checks: erofs-on-verity by `CRYPT-VERITY-`, and that `gnomeos_usr_empty` does not rank as newest | F1 | 1.5 d |
 | F4 (S) | GN4 load | F2, F3 | 1.25 d |
@@ -1032,7 +1176,7 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 
 | # | Piece | Effort |
 |---|---|---|
-| GN1 | Fetch the 51.1 ISO from its versioned URL into rebuild-inputs (the user's OK first), pin our SHA-256. `make-gnomeos.sh` by R2's path, both guests on Chopin, `-tpm` re-enrolled with pcrlock, the one update into B pinned as `host@51.1-NN`, copied to a second host (same sha256), `rebuild-one.sh` lines. Settle every *check*: os-release (VERSION_ID, IMAGE_VERSION), the partition numbers, the verity hash partitions' blkid type, the `/etc` upper's whiteouts, the pcrlock PCR set (`systemd-pcrlock predict`, `pcrlock.json`), the recovery key as `--key-file`, the B slot's content, `loader/keys` on the ESP, which NVRAM entry the guest boots (fbx64's?), the `/efi` automount's idle timeout, `cryptsetup` and avahi in the image, `gnome.initial-setup=0`, sshd by SMBIOS credentials under Secure Boot, a restore marker file, room. Write "What GN1 found" here. Done when both boot alone to SSH, `-tpm` unattended twice, and both slots boot | 1.5 d |
+| GN1 | **Done 2026-12-02** ("What GN1 found"). Fetch the 51.1 ISO from its versioned URL into rebuild-inputs (the user's OK first), pin our SHA-256. `make-gnomeos.sh` by R2's path, both guests on Chopin, `-tpm` re-enrolled with pcrlock, the one update into B pinned as `host@51.1-NN`, copied to a second host (same sha256), `rebuild-one.sh` lines. Settle every *check*: os-release (VERSION_ID, IMAGE_VERSION), the partition numbers, the verity hash partitions' blkid type, the `/etc` upper's whiteouts, the pcrlock PCR set (`systemd-pcrlock predict`, `pcrlock.json`), the recovery key as `--key-file`, the B slot's content, `loader/keys` on the ESP, which NVRAM entry the guest boots (fbx64's?), the `/efi` automount's idle timeout, `cryptsetup` and avahi in the image, `gnome.initial-setup=0`, sshd by SMBIOS credentials under Secure Boot, a restore marker file, room. Write "What GN1 found" here. Done when both boot alone to SSH, `-tpm` unattended twice, and both slots boot | 1.5 d |
 | GN2 | dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (generic, R11) and the GNOME OS part; `boot.sysupdate`; verity by `crypt_type` in `dm_json`; erofs detection; the prebuilt-in-UKI initramfs; `backup_sources` (the physical root); the `/efi` automount triggered so the ESP is a source; the loader named explicitly (shim at `EFI/org.gnome.os`), not from BootCurrent; LUKS headers kept by default with a GNOME OS `require_headers` refusal; the v1 refusals; `redact.rs` (a pattern for versioned labels, `_empty`, the modhex key); a scenario fake tree; unit tests | 1.5 d |
 | GN3 | Raw GPT partitions (generic, High): dump's raw sources for partitions (usr, usr-verity and verity hash) under `/.bko-holt/rawpart/`, `rawvol.rs` partition targets, format's skip, exact sizes, the image checks, an empty slot's GPT entry kept and zeros written (R6); the online staging step's shared helper (used by ht1.sh in GN7 and bs1-backup in GN10); scenario and unit tests | 1.25 d |
 | GN4 | load (High): the `sysupdate_mounts` set (root by type and label, ESP at `/efi`, no `/usr`); the early-return `sysupdate_boot` arm (no fstab check, no chroot, the log, `efi_entries`) and its check script (usrhash against PARTUUIDs, every profile and addon); a `restored_marker` entry and `status`; the GNOME OS `KeptHeaderKeyNeeded` hint (recovery key as text); the TPM note and 51's re-seal commands in the plan; the v1 plan problems; `--fit-largest` on root only with GN1's PCR 5 finding; tests | 1.25 d |

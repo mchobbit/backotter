@@ -12,10 +12,18 @@
 # slot and the btrfs root (LUKS2 + TPM2 when the VM has a TPM).  The first
 # boots get sshd and root's key the upstream way, by SMBIOS: the
 # io.systemd.stub.kernel-cmdline-extra string "systemd.wants=sshd.service
-# gnome.initial-setup=0 console=ttyS0" and the credentials
-# ssh.ephemeral-authorized_keys-all and ssh.authorized_keys.root; both are
-# then made persistent on the root (sshd wanted by multi-user.target, root's
-# authorized_keys), so the guest's own boots need no SMBIOS.
+# gnome.initial-setup=0 systemd.mask=systemd-sysupdate-update.timer
+# console=ttyS0" and the credentials
+# ssh.ephemeral-authorized_keys-all and ssh.authorized_keys.root; sshd and the
+# key are then made persistent on the root (sshd wanted by multi-user.target,
+# root's authorized_keys), so the guest's own boots need no SMBIOS.
+#
+# The guest's own automatic update is masked from the first boot on, by the
+# command line and then on the root: 51.1 enables systemd-sysupdate-update.timer
+# (Persistent=yes), which fires the moment timesyncd takes the clock from 2011
+# to today, and its update from the CDN then races the pinned one below for
+# slot B ("No available partition of a suitable size found").  51.1-66 ships
+# the timer disabled, but a boot of slot A (51.1) would start it again.
 #
 # gnomeos51-tpm then gets a real recovery key in place of the initrd's
 # literal "ihavenotsetarecoverykey" (systemd-cryptenroll --recovery-key
@@ -76,7 +84,6 @@
 
 set -euo pipefail
 
-ISO_NAME=gnome_os_51.1-x86_64.iso
 ISO_SHA256=a94c7be758b185c169dc6db707fabebd69e12dfff439294891870fa96b30fd15
 ISO_VERSION=51.1
 UPDATE_VERSION=51.1-66
@@ -166,7 +173,7 @@ fi
 
 # --- Booting --------------------------------------------------------------------
 pub64=$(base64 -w0 <id_ed25519.pub)
-smbios=(-smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=systemd.wants=sshd.service gnome.initial-setup=0 console=tty0 console=ttyS0,,115200,value=io.systemd.credential.binary:ssh.ephemeral-authorized_keys-all=$pub64,value=io.systemd.credential.binary:ssh.authorized_keys.root=$pub64")
+smbios=(-smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=systemd.wants=sshd.service gnome.initial-setup=0 systemd.mask=systemd-sysupdate-update.timer console=tty0 console=ttyS0,,115200,value=io.systemd.credential.binary:ssh.ephemeral-authorized_keys-all=$pub64,value=io.systemd.credential.binary:ssh.authorized_keys.root=$pub64")
 rssh=(ssh -q -i id_ed25519 -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
     -o ConnectTimeout=5 -o ServerAliveInterval=30 -o ServerAliveCountMax=6 root@127.0.0.1)
 r() { timeout "${T:-600}" "${rssh[@]}" "$@" </dev/null; }
@@ -177,13 +184,16 @@ boot_vm() {
     local log=$1 vars=$2 tpmd=$3 image=$4 sm=$5; shift 5
     local opts=(--uefi --memory "$MEMORY" --cpus "$CPUS" --discard --serial-log "$log")
     if [[ $TPM == yes ]]; then opts+=(--uefi-vars "$vars" --tpm "$tpmd"); else opts+=(--no-secure-boot); fi
+    # gnomeos51's build boots share one store too (bootctl set-oneshot's
+    # variable must outlive the VM); its check boots have a fresh one each.
+    [[ $TPM == yes || $sm == no ]] || opts+=(--uefi-vars "$work/build-vars.fd")
     local extra=(); [[ $sm == yes ]] && extra=(-- "${smbios[@]}")
     SSH_PORT=$port "$here/vm-run" "${opts[@]}" "$@" "$image" "${extra[@]}" </dev/null >>"$work/vm-run.out" 2>&1 &
     vm_pid=$!
 }
 build_boot() {  # the next build boot, on the guest's own disk, variables and TPM, with SMBIOS
     boots=$((boots + 1))
-    boot_vm "build-serial-$boots.log" "$PWD/uefi-vars.fd" "$PWD/tpm" "$DISK" "${1:-yes}"
+    boot_vm "build-serial-$boots.log" "$PWD/uefi-vars.fd" "$PWD/tpm" "$DISK" yes
 }
 # wait_ssh SECONDS LOG: SSH answers as root; fails at a LUKS prompt (nothing types it)
 wait_ssh() {
@@ -224,9 +234,9 @@ wait_clock() {
     note "timesyncd never synced in 300 s; setting the guest's clock from the host's"
     T=30 r "date -u -s @$(date +%s)" >/dev/null || die "could not set the guest's clock"
 }
-reboot_vm() {  # [SMBIOS]: power off, boot again
+reboot_vm() {  # power off, boot again
     stop_vm
-    build_boot "${1:-yes}"
+    build_boot
     wait_ssh "$BOOT_TIMEOUT" "build-serial-$boots.log" || die "build boot $boots never answered on SSH; see build-serial-$boots.log"
 }
 
@@ -253,8 +263,9 @@ note "pre-install done: $(grep -c '^/dev/vda[0-9]* : start=' <<<"$out") partitio
 # --- First boot: the initrd's repart, sshd by SMBIOS ------------------------------------
 [[ $TPM == yes ]] && note "with a TPM: $PWD/tpm (new); OVMF variables in setup mode"
 build_boot
-echo "First boot; the console in $PWD/build-serial-1.log"
-wait_ssh "$FIRST_BOOT_TIMEOUT" build-serial-1.log || die "no SSH as root after $FIRST_BOOT_TIMEOUT s; see build-serial-1.log"
+log=build-serial-$boots.log
+echo "First boot; the console in $PWD/$log"
+wait_ssh "$FIRST_BOOT_TIMEOUT" "$log" || die "no SSH as root after $FIRST_BOOT_TIMEOUT s; see $log"
 t_install=$(date +%s)
 note "first boot answered on SSH after $((t_install - t_start)) s"
 probe installed
@@ -262,14 +273,19 @@ probe installed
 [[ $(val installed image_version) == "$ISO_VERSION" ]] || die "IMAGE_VERSION is $(val installed image_version), not $ISO_VERSION"
 [[ $(val installed encrypted) == "$TPM" ]] || die "encrypted is $(val installed encrypted), not $TPM"
 if [[ $TPM == yes ]]; then
-    [[ $(val installed secure_boot) == 01 ]] || die "not booted under Secure Boot (SecureBoot=$(val installed secure_boot), SetupMode=$(val installed setup_mode)); see build-serial-1.log"
+    [[ $(val installed secure_boot) == 01 ]] || die "not booted under Secure Boot (SecureBoot=$(val installed secure_boot), SetupMode=$(val installed setup_mode)); see $log"
 fi
 
-# --- Persistent SSH ---------------------------------------------------------------------
+# --- Persistent SSH, no automatic updates ---------------------------------------------------
 T=60 r "install -d -m 700 /root/.ssh && printf '%s\n' '$(cat id_ed25519.pub)' >/root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys &&
-    systemctl add-wants multi-user.target sshd.service && hostnamectl set-hostname $GUEST_NAME" >>build.txt 2>&1 ||
+    systemctl add-wants multi-user.target sshd.service && systemctl mask systemd-sysupdate-update.timer &&
+    hostnamectl set-hostname $GUEST_NAME" >>build.txt 2>&1 ||
     die "could not make root's key and sshd persistent"
-note "root's authorized_keys written, sshd wanted by multi-user.target, hostname $GUEST_NAME"
+# A whiteout in /etc's upper (the root's own etc/): the install leaves none,
+# and a restore has to bring them back.  The base confext has issue.net in
+# 51.1 and 51.1-66.
+T=60 r "test -f /etc/issue.net && rm /etc/issue.net" || die "could not plant the whiteout (/etc/issue.net)"
+note "root's authorized_keys written, sshd wanted by multi-user.target, systemd-sysupdate-update.timer masked, /etc/issue.net whited out, hostname $GUEST_NAME"
 
 # --- -tpm: the recovery key, pcrlock -------------------------------------------------------
 if [[ $TPM == yes ]]; then
@@ -283,15 +299,23 @@ if [[ $TPM == yes ]]; then
     mkdir -p "$(dirname "$recovery_out")"
     install -m 600 "$work/recovery" "$recovery_out.new" && mv "$recovery_out.new" "$recovery_out"
     note "recovery key written to $recovery_out (sha256 $(sha256sum <"$recovery_out" | cut -c1-12))"
-    # The recovery key as a --key-file (no newline), and GNOME's three commands.
+    # The recovery key as a --key-file (no newline), and GNOME's three commands,
+    # with the PCRs of GNOME's own systemd-pcrlock-make-policy.service (no 13):
+    # with another set the next boot's service writes a new policy to the NV
+    # index before /boot is there ("Did not find XBOOTLDR/ESP partition, not
+    # writing boot policy file"), so the ESP's copy is stale and the boot after
+    # it asks for the recovery key.
     T=60 ri 'umask 077; cat >/run/bko-rk' <"$recovery_out" || die "could not copy the recovery key in"
     out=$(T=600 r '/usr/lib/systemd/systemd-pcrlock is-supported; /usr/lib/systemd/systemd-pcrlock remove-policy; echo "remove-policy: $?";
-        /usr/lib/systemd/systemd-pcrlock make-policy --location=770 --pcr=0+1+2+3+4+5+7+11+13+14+15; echo "make-policy: $?";
+        /usr/lib/systemd/systemd-pcrlock make-policy --location=770 --pcr=0+1+2+3+4+5+7+11+14+15; echo "make-policy: $?";
         systemd-cryptenroll --unlock-key-file=/run/bko-rk --wipe-slot=tpm2 --tpm2-device=auto --tpm2-pcrs="" /dev/disk/by-partlabel/root; echo "cryptenroll: $?"' 2>&1) || true
     { echo "=== pcrlock re-enrolment"; echo "$out"; } >>build.txt
     grep -q '^make-policy: 0$' <<<"$out" || die "systemd-pcrlock make-policy failed; see build.txt"
     grep -q '^cryptenroll: 0$' <<<"$out" || die "systemd-cryptenroll --wipe-slot=tpm2 with the recovery key as --unlock-key-file failed; see build.txt"
     note "the recovery key opened the root as --unlock-key-file (no newline); TPM2 slot re-enrolled with pcrlock"
+    T=120 r 'cryptsetup open --test-passphrase --disable-external-tokens --key-file /run/bko-rk /dev/disk/by-partlabel/root' >>build.txt 2>&1 ||
+        die "cryptsetup --key-file with the recovery key did not open the root"
+    note "cryptsetup open --test-passphrase --key-file (the recovery key, no newline): opened"
     T=30 r 'rm -f /run/bko-rk' || true
     probe enrolled
     [[ $(val enrolled tpm2_pcrlock) == true ]] || die "the TPM2 token has no pcrlock policy after re-enrolment"
@@ -310,13 +334,16 @@ out=$(T=120 r "for t in /usr/lib/sysupdate.d/*.transfer; do d=/etc/sysupdate.d/\
 note "sysupdate pointed at the local feed ($feed, 10.0.2.2:$feed_port): $(tr '\n' ' ' <<<"$out")"
 wait_clock
 note "guest clock: $(T=30 r 'date -u +%FT%TZ')"
-# A fresh install already lists the newest build as "current+partial" (and
-# updatectl update then refuses it: "already acquired and partially
-# installed"); record what sysupdate sees, and vacuum first.
+# Slot B must still be as the first boot's repart made it: DPS types, empty.
+# Anything else is an update already under way (the timer above).
 { echo "=== systemd-sysupdate list $UPDATE_VERSION, before"; T=300 r "/usr/lib/systemd/systemd-sysupdate list $UPDATE_VERSION 2>&1 | grep -v 'Got [0-9]*%'"
-  echo "=== updatectl list host, before"; T=300 r 'updatectl list host 2>&1 | head -8'
-  echo "=== updatectl vacuum"; T=300 r 'updatectl vacuum 2>&1; echo "BKO-EXIT $?"'
-  echo "=== systemd-sysupdate list $UPDATE_VERSION, after the vacuum"; T=300 r "/usr/lib/systemd/systemd-sysupdate list $UPDATE_VERSION 2>&1 | grep -v 'Got [0-9]*%' | tail -12"; } >>build.txt 2>&1 || true
+  echo "=== updatectl list host, before"; T=300 r 'updatectl list host 2>&1 | head -8'; } >>build.txt 2>&1 || true
+out=$(T=60 r 'sfdisk --dump /dev/vda; systemctl is-enabled systemd-sysupdate-update.timer; systemctl is-active systemd-sysupdate-update.service' 2>&1) || true
+{ echo "=== slot B and the timer, before"; echo "$out"; } >>build.txt
+if ! grep -qE '^/dev/vda4 .*type=77FF5F63-E7B6-4633-ACF4-1565B864C0E6.*name="gnomeos_usr_v_empty"' <<<"$out" ||
+    ! grep -qE '^/dev/vda5 .*type=8484680C-9521-48C6-9C11-B0720656F69E.*name="gnomeos_usr_empty"' <<<"$out"; then
+    die "slot B isn't empty before the update; see build.txt (has the guest's own update started?)"
+fi
 out=$(T=3600 r "updatectl update host@$UPDATE_VERSION 2>&1; echo \"BKO-EXIT \$?\"" 2>&1) || true
 { echo "=== updatectl update host@$UPDATE_VERSION"; echo "$out"; } >>build.txt
 if ! grep -q '^BKO-EXIT 0$' <<<"$out"; then
@@ -329,6 +356,8 @@ kill "$http_pid" 2>/dev/null; wait "$http_pid" 2>/dev/null || true; http_pid=""
 note "updated to $UPDATE_VERSION; drop-ins removed"
 reboot_vm
 probe updated
+[[ $(val updated sysupdate_auto_runs) == 0 ]] || die "the guest's own automatic update ran $(val updated sysupdate_auto_runs) times"
+[[ $(val updated etc_whiteouts) -ge 1 ]] || die "no whiteout in /etc's upper"
 [[ $(val updated image_version) == "$UPDATE_VERSION" ]] || die "after the update IMAGE_VERSION is $(val updated image_version), not $UPDATE_VERSION"
 note "build boot $boots: booted $UPDATE_VERSION (slot B), usrhash $(val updated usrhash)"
 
@@ -348,7 +377,7 @@ probe final
 stamp=$(date -u +%FT%TZ)
 T=60 r "echo '$GUEST_NAME $stamp' >/var/lib/bko-mark && fstrim -av; sync" >>build.txt 2>&1 || die "could not write the mark"
 stop_vm
-[[ $TPM == yes ]] && { command -v virt-fw-vars >/dev/null && virt-fw-vars -i uefi-vars.fd --print >nvram.txt 2>&1 || true; }
+if [[ $TPM == yes ]] && command -v virt-fw-vars >/dev/null; then virt-fw-vars -i uefi-vars.fd --print >nvram.txt 2>&1 || true; fi
 t_build=$(date +%s)
 
 # --- Two boots as a test boots it: an overlay, copies, no SMBIOS ------------------------------

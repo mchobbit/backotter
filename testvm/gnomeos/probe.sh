@@ -194,6 +194,8 @@ bko system_state "$(systemctl is-system-running 2>/dev/null)"
 
 # --- Updates ----------------------------------------------------------------------
 sec updatectl list host; timeout 120 updatectl list host 2>&1 | head -40
+bko sysupdate_timer "$(systemctl is-enabled systemd-sysupdate-update.timer 2>/dev/null) $(systemctl is-active systemd-sysupdate-update.timer 2>/dev/null)"
+bko sysupdate_auto_runs "$(journalctl -u systemd-sysupdate-update.service --no-pager -q -o cat 2>/dev/null | grep -c '^Started ')"
 sec sysupdate.d; ls /usr/lib/sysupdate.d /etc/sysupdate.d 2>&1
 sec extensions; systemd-sysext status 2>&1 | head; systemd-confext status 2>&1 | head
 

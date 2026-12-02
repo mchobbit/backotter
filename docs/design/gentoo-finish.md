@@ -1,6 +1,8 @@
 # Gentoo support: the finishing plan
 
-2026-12-01. Not yet approved. docs/design/gentoo.md (approved 2026-11-12)
+2026-12-01. Approved by the user on 2026-12-02 with every recommended
+decision (the last section); building waits for the user's go-ahead.
+docs/design/gentoo.md (approved 2026-11-12)
 built G1-G7, and BackShot1 has since passed twice on the A100: systemd with
 LVM on LUKS2, run `gentoo-2.18-20261127-203852`, and OpenRC on btrfs, run
 `gentoo-2.18-20261201-140722`. This plan covers what that spec left out or

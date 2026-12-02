@@ -2382,7 +2382,8 @@ PY
     # (bs2: QEMU quits once the targets are let go of and synced: ht1-bs2.sh.)
     if [[ $VARIANT == bs2 ]]; then bs2_rescuer_down; else vm_down "$rkey"; fi
     [[ $VARIANT != bs2 ]] || bs2_chain_save
-    rm -f "$R/rescuer.qcow2" "$R/rescuer-vmlinuz" "$R/rescuer-initrd" "$R/img-key" "$R/img-key.pub"
+    rm -f "$R/rescuer-vmlinuz" "$R/rescuer-initrd"
+    rm -f "$R/rescuer.qcow2" "$R/img-key" "$R/img-key.pub"
     # t2-only: json
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_rebuild
     # t2-only-end

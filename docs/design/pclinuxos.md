@@ -2,6 +2,9 @@
 
 **Status: Approved by the user 2026-11-27, every recommendation (decisions 1-10); the user said proceed 2026-11-27 (PC1-PC7, Medium effort; PC8 later per Decision 9).**
 
+PC1 done 2026-12-02: both guests on two hosts and in vm-store, recipe rerun
+("What PC1 found"); their GuestTest1 grades and measured RAM sizes are PC6's.
+
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
 (docs/design/solus.md, slackware.md, pikaos.md). BackShot1 on the A100 is
@@ -128,7 +131,7 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
 | Packages | **Verified.** rpm 6.1.0 with the **ndb** backend in **`/var/lib/rpm`** (`Packages.db`), not `/usr/lib/sysimage`. **DNF5**, with the "DNF Package Manager" GUI, has been the default since the 2025.08 ISOs (https://pclosmag.com/html/Issues/202510/page01.html, which gives no version; 5.4.8 is the repodata's). apt-rpm and Synaptic are retired (https://pclosmag.com/html/Issues/202605/page05.html, https://pclosmag.com/html/Issues/202606/page01.html); the apt pkglists stopped on 2026-08-06, and the 2026.11 ISO has neither. Repos are in **`/etc/repo.d/default.repo`** (not yum.repos.d): `type=rpm-md`, **`gpgcheck=0`**, sections `x86_64`, `kde6`, `mate`, `xfce4` on. Updates are `dnf check-update; dnf distro-sync`. Release tags look like `-1pclos2026`. Library packages use Mandriva's `lib64` names (`lib64nss-mdns2`) | Fedora (rpm + dnf), with other names and no signatures |
 | Init | **Verified.** sysvinit 3.18, initscripts 9.27 Mandriva-style (`/etc/rc.d/rc.sysinit`, `/etc/rc.d/init.d/*`, `mandrake_everytime`, `mandrake_firstime`), chkconfig 1.3.37 (`chkconfig X on`, `service X start`). udev 262 without systemd, ConsoleKit 1.2.7, **no elogind** | Devuan and MX (sysvinit), but with chkconfig instead of `update-rc.d` |
 | Kernel | **Verified.** The version is in the package *name*: `kernel-6.18.65-pclos1` installs `/boot/vmlinuz-6.18.65-pclos1`, `System.map-`, `config-`. `kernel-latest` is a virtual package, and the 6.12.y series is the alternative. The ISO has 6.18.64 (PC1; 6.18.60 was a misreading), the repo 6.18.65. The kernel's `%post` runs `depmod` and then `/sbin/installkernel V` | none (dnf's installonly is never involved) |
-| Initramfs | **Verified** (mkinitrd-6.0.93 source). Red Hat **mkinitrd 6.0.93**, nash-based (the image's init is `#!/bin/nash`; nash is on the ISO). It has no dracut code. Its config is `/etc/sysconfig/mkinitrd`. The chain on a kernel install is `installkernel` → `bootloader-config --kernel-version V --initrd-options "$INITRDOPTS"` → drakx's `bootloader::mkinitrd` (`bootloader.pm:129`) → `mkinitrd -f /boot/initrd-V.img V [opts]`, options last, then `add_boot_splash` (a no-op unless the entry sets `vga`). `INITRDOPTS` (`/etc/sysconfig/installkernel`) is `--with nvme_rdma --with nvme_fcloop --with nvme_loop --with nvmet_fc --with nvmet_rdma --with nvmet --with nvmem_core`: NVMe-over-fabrics and target modules, and nvmem_core, which isn't NVMe. **The PCIe `nvme` and `nvme_core` drivers are not in it**, and need not be: PC1 found them built into the kernel (`CONFIG_BLK_DEV_NVME=y`, `CONFIG_NVME_CORE=y`), as are ext4, btrfs and AHCI; `virtio_blk`, `xfs` and `f2fs` are modules, which an image holds only if mkinitrd's probe of `/sys` finds the root on them. A whole rebuild is `bootloader-config --action rebuild-initrds`, which the installer uses: `bootloader::rebuild_initrds` (`bootloader.pm:918`) loops over the grub entries, renames each image to `initrd-V.img.old` (`rebuild_initrd`, :176) and calls `bootloader::mkinitrd` with *the entry's own* `initrd_options`, not INITRDOPTS. It writes no loader configuration. So the installer's images are built without INITRDOPTS, a later kernel's with them, and an installed system keeps `initrd-V.img.old` files. The image is a newc cpio, gzip -9 (mkinitrd:1903-1906, `compress=1` at :81). dracut 112 is in the repo but **not on the ISO** | none. Slackware's `mkinitrd` is another program with the same name |
+| Initramfs | **Verified** (mkinitrd-6.0.93 source). Red Hat **mkinitrd 6.0.93**, nash-based (the image's init is `#!/bin/nash`; nash is on the ISO). It has no dracut code. Its config is `/etc/sysconfig/mkinitrd`. The chain on a kernel install is `installkernel` → `bootloader-config --kernel-version V --initrd-options "$INITRDOPTS"` → drakx's `bootloader::mkinitrd` (`bootloader.pm:129`) → `mkinitrd -f /boot/initrd-V.img V [opts]`, options last, then `add_boot_splash` (a no-op unless the entry sets `vga`, as the installed entries do: `vga=788`, PC1). `INITRDOPTS` (`/etc/sysconfig/installkernel`) is `--with nvme_rdma --with nvme_fcloop --with nvme_loop --with nvmet_fc --with nvmet_rdma --with nvmet --with nvmem_core`: NVMe-over-fabrics and target modules, and nvmem_core, which isn't NVMe. **The PCIe `nvme` and `nvme_core` drivers are not in it**, and need not be: PC1 found them built into the kernel (`CONFIG_BLK_DEV_NVME=y`, `CONFIG_NVME_CORE=y`), as are ext4, btrfs and AHCI; `virtio_blk`, `xfs` and `f2fs` are modules, which an image holds only if mkinitrd's probe of `/sys` finds the root on them. A whole rebuild is `bootloader-config --action rebuild-initrds`, which the installer uses: `bootloader::rebuild_initrds` (`bootloader.pm:918`) loops over the grub entries, renames each image to `initrd-V.img.old` (`rebuild_initrd`, :176) and calls `bootloader::mkinitrd` with *the entry's own* `initrd_options`, not INITRDOPTS. It writes no loader configuration. So the installer's images are built without INITRDOPTS, a later kernel's with them, and an installed system keeps `initrd-V.img.old` files. The image is a newc cpio, gzip -9 (mkinitrd:1903-1906, `compress=1` at :81). dracut 112 is in the repo but **not on the ISO** | none. Slackware's `mkinitrd` is another program with the same name |
 | LUKS in the initrd | **Verified** (mkinitrd ~549-590, ~1763-1800). It finds dm-crypt slaves of the root and checks them with `cryptsetup isLuks`. It emits `cryptsetup luksOpen` with `plymouth ask-for-password`, taking names from `/etc/crypttab`. It handles crypt on partitions, RAID and LVM. **Key files are ignored for the root**: it always asks. Non-root crypttab entries are opened by rc.sysinit's `init_crypto`, which does honour key files. cryptsetup 2.6.1 is on the ISO; lvm2 is in the repo only | Alpine mkinitfs (asks; family A) |
 | Boot loader | **Verified.** grub2 and grub2-efi 2.14 (both on the ISO), os-prober, efibootmgr 0.12. Files are in `/boot/grub2/` (`grub.cfg`, `custom.cfg`), `/etc/default/grub`, `/etc/grub.d/` (`00_header` ... `41_custom`). **No shim, no mokutil**, and the live `bootx64.efi` is unsigned (`grub2-mkimage`). The ESP is mounted at **`/boot/EFI`**: mylive-install's `frontend/partitioning.py:26` (`EFI_MOUNT_POINT`), the fstab line it writes (`installer.py:570`, `/boot/EFI  vfat defaults 0 1`) and `configs/distribution/pclinuxos.yaml`'s `additional_efi_mountpoints`. drakx agrees: the EFI image is at **`/boot/EFI/EFI/pclinuxos/grubx64.efi`** (drakxtools-backend `bootloader.pm:263`), so the bootloader-id is `pclinuxos`. The magazine's installer article (https://pclosmag.com/html/Issues/202309/page06.html) says "/boot/efi" in its prose; the code is taken over it. `/boot/EFI` is a directory on the ext4 root, so its case matters; only the names inside the ESP are case-insensitive. *Inferred:* this grub2 is patched to look for `/boot/EFI` (the installer passes no `--efi-directory`, and upstream grub-install probes `BOOTDIR/efi`, then `BOOTDIR`), and Secure Boot has to be off. *Check:* both, and whether an `EFI/BOOT/BOOTX64.EFI` fallback is written | Fedora's grub2 layout, without its shim |
 | Install | **Verified** (mylive-install 1.0.26; https://pclosmag.com/html/Issues/202309/page06.html). A GTK fork of the LMDE live-installer, run from the live session. There is **no unattended mode** (`main.py`: `--test --expert --version --welcome --fullscreen`; `tui_interface.py` exists but nothing calls it). **No LUKS, no LVM**: `config.yaml` has them commented out, and `initramfs_systems/initrd.yaml` says "luks not supported yet". Automated layout: ESP vfat 300 MB at `/boot/EFI`, an optional ext4 `/boot` of 1 GB, swap of 1024 MB, ext4 `/`, and an ext4 `/home` only on disks of 100 GB or more. Manual mode offers every `mkfs.*` on the live system: ext4, xfs, btrfs, f2fs, jfs, reiserfs. The user's password becomes root's too | Mint and MX (live copy then chroot steps) |
@@ -846,17 +849,71 @@ against the `pclinuxos` guest; manifests of every entry):
   - the font caches in `/usr/lib/fontconfig/cache`, which the live session
     makes at run time: mode 644 there, 600 from the replay's
     `service_harddrake` (same content);
-  - `cups-browsed`'s kill links: `K00` from the engine, `K49` from the
-    replay (the same `chkconfig cups-browsed on`; not explained).
+  - `cups-browsed`'s kill links (rc0, rc1, rc6): `K00` or `K49`, from the
+    same `chkconfig cups-browsed on`. It isn't the replay: both engine runs
+    and the `pclinuxos` guest have `K00`, `pclinuxos-bios` and the 2026-12-02
+    rebuilds of both guests `K49`, and `chkconfig` run again in the booted
+    `pclinuxos` gives `K00`. Its script has no `# chkconfig:` line, so
+    chkconfig works the priority out from its LSB `Required-Stop` and
+    `Should-Stop` (both answers can be right, some of those being
+    unresolvable here: it warns "netfs is needed by cups-browsed").
+    *Inferred:* it follows the order the directory is read in, which differs
+    from one file system to the next. Harmless.
 - The first replay lacked `ifcfg-eth0`, `finish-install`, the netfs edit
   and `xorg.conf`, and the installed system had no network: those are why
   `install.sh` writes the live boot's files.
-- BIOS: (filled in below when the engine's BIOS run is in).
+- BIOS (`ref-bios.manifest` against `guest-bios.manifest`, 2026-11-28; both
+  boot GRUB from the MBR; diffed 2026-12-02, with every directory's size left
+  out, XFS's and ext4's counting differently). The engine ran the Automated
+  layout, as under OVMF, so the two layouts differ by design:
+  - the engine's is msdos, swap (`start=4096, size=1998848`) and one ext4 `/`
+    (`start=2004992`); `pclinuxos-bios` is Manual mode's `/boot` ext4, swap
+    and XFS `/` (2048, 2099200, 4196352). Hence fstab, `blkid.tab`, `core.img`
+    (34581 and 34573 bytes), grub.cfg's paths and the two `lost+found`.
+    Manual mode itself was never run by the engine: the replay of it is
+    read from installer.py;
+  - the initrd: the engine's is 28168513 bytes with the live image's kept as
+    `.old`; the guest's is 20016394, made by `install.sh`'s own `mkinitrd -f`
+    (the separate-`/boot` bug above), with no `.old`. The 8 MB are drakx's
+    `add_boot_splash`, which is **not** a no-op here: the entries carry
+    `vga=788`, so `bootloader::mkinitrd` runs `make-boot-splash` (read, and
+    *inferred* as the cause: `pclinuxos`'s installed image is 28171971 bytes,
+    a plain `mkinitrd -f` in the booted guest 19367021). The splashed image
+    has Plymouth's graphical libraries, fonts and X11 locale/xkb data besides;
+    mkinitrd itself calls `plymouth-populate-initrd` (38 Plymouth
+    entries in the guest's image, 47 in `pclinuxos`'s), and
+    `pclinuxos-bios` boots from a plain `mkinitrd -f` image. No module
+    differs between the two guests' images but `xfs.ko.gz`, `pclinuxos-bios`'s own;
+  - the rest is the UEFI list: the bko additions, hardware files, the live
+    session's leftovers, passwords and UUIDs, `cups-browsed`'s links, the
+    font caches (`prcsys.log` and `dhcpcd`'s lease too). The host name is
+    `pclinuxos-bios` where the engine's was `pclinuxos`.
+- `network-up status` gives status 1 in every boot check: `/etc/init.d/network-up`
+  has `start` and `stop` only, and any other word prints its usage and exits 1.
 
-**The guests:** see "Evidence" in the PC1 commit's report; both boot
+**The guests** (`vms/` on Chopin and Cinqcent, the same bytes on both,
+by SHA-256 and by their `.sha256` files: `pclinuxos.qcow2` 214c1284...6c03,
+`pclinuxos-bios.qcow2` 35a48989...d78c; built 2026-11-27/28 from an
+`install.sh`, `bootstrap/pclinuxos.sh` and `make-bootstrap.sh` whose SHA-256s
+are the committed ones). Both boot
 alone from their own disk (`pclinuxos` through the firmware's entry for
 the disk and `EFI/BOOT/BOOTX64.EFI`, with an empty variable store) and
-SSH answers.
+SSH answers; `compare.py`'s boot check on 2026-11-28, after the last write
+to either image, passed for both on both hosts (`"ssh": true`, attempts 1).
+In vm-store since 2026-12-02: `pclinuxos` icf53fc2dccee0d2e,
+`pclinuxos-bios` id34442081bdad1db (published with `--no-relink`, `verify`
+0 problems).
+
+**The recipe** (2026-12-02, `rebuild-on build` with HEAD's testvm on Chopin,
+in a private directory of the RAM disk): both build and boot
+(`pclinuxos` 253 s, `pclinuxos-bios` 220 s; exit 0, `"ssh": true`). Each
+differs from its published guest, over every entry's metadata and the
+hashed files, only in UUIDs and the label id (fstab, `default/grub`,
+grub.cfg, `blkid.tab`), passwords and keys, the initrd's size by under 4 KB,
+harddrake's record, the gconf timestamp and, on `pclinuxos`, `xorg.conf` and
+`cups-browsed`'s links. A `rebuild-on --dir` can't be used
+for a second guest: it fails on the root-owned `compare/__pycache__` the
+first left there (give each its own).
 
 ## Pieces to build (ordered, est.)
 

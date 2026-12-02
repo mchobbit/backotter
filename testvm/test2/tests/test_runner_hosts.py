@@ -924,6 +924,22 @@ class QueueIdleEnds(unittest.TestCase):
         self.assertIn("HUNG", out)                 # a pop that works now and then: not in a row
         self.assertNotIn("stopped", out)
 
+    def test_pop_failures_apart_with_the_todo_read_between_go_on(self):
+        """One failed pop, 15 minutes of waiting for space (its idle_done reads the todo: the
+        queue host answers), then one more failed pop: two failures 15 minutes apart are no
+        10 minutes of failure, so it goes on (it ended at once on the second, 2026-12-02)."""
+        pop = "echo POP >>\"$L/calls\"; return 255;"
+        out, rc = self.loop(todo="debian13\n", free="${FREE:-500}", pop=pop, ticks=80,
+                            at_tick="((tick == 1)) && FREE=77; ((tick == 60)) && FREE=500;")
+        self.assertEqual(rd(os.path.join(self.t, "calls")).count("POP"), 1 + 80 - 60, out[-2000:])
+        self.assertNotIn("stopped", out)
+        self.assertIn("HUNG", out)
+        # ... while a todo that can't be read in between leaves them in a row: it ends
+        out, rc = self.loop(todo="debian13\n", free="${FREE:-500}", pop=pop, ticks=80, qhost="bigfoot",
+                            ssh="false", at_tick="((tick == 1)) && FREE=77; ((tick == 60)) && FREE=500;")
+        self.assertIn("SAY stopped: the queue host can't be read (pop failed 2 times)", out)
+        self.assertIn("END rc 0", out)
+
 
 @unittest.skipUnless(BASH, "no bash")
 class Ht1Refuses(unittest.TestCase):

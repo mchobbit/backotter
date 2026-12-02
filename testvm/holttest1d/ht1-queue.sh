@@ -906,7 +906,9 @@ abort_jobs() {
 # line, and ends as a pop would: rc 0 on a todo with no good line, or with
 # only lines this host never runs (skip, CANT and REFUSED, as the pop skips
 # them) and no HoltTest run here, as on a pop's @SKIPPED (DONEWHY says so);
-# rc 1 while a line is left for it, or when the todo can't be read.  One read
+# rc 1 while a line is left for it, or when the todo can't be read (a read
+# that works clears POPFAILS: the queue host answers, so a pop that failed
+# before a wait here and one after it are not 10 minutes of failure).  One read
 # of the todo (cant_scan takes its text), at most once a minute (run_loop's
 # IDLE_AT): with QHOST, six idle hosts made 48 ssh calls a minute to it before.
 idle_done() {
@@ -914,6 +916,7 @@ idle_done() {
     local -a lines=()
     DONEWHY=""
     text=$(close_locks; todo_text) && [[ $text == END || $text == *$'\n'END ]] || return 1
+    POPFAILS=0   # (the queue host reads: pops that failed before this don't count toward its end)
     while IFS= read -r l; do
         s=${l%%#*}; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}
         [[ $s =~ $LINE_RE ]] && lines+=("$s")

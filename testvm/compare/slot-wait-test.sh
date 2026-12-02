@@ -52,5 +52,21 @@ n=$(grep -c '^-- zfsguests/' "$T/dry.out") f=$(grep -Ec '^    a FAIL row: needs 
 check "4: --dry-run with MAX_GUESTS=0: each zfsguests step ($n) a FAIL row from the start ($f)" test "$n" -gt 0 -a "$f" = "$n"
 grep -q '^-- zfsguests/' "$T/dry.out" || sed 's/^/     out: /' "$T/dry.out" | tail -n 15
 
+# 5: run-all.sh's own acquire() (the host, sparse and COUNT_OTHERS=0 slots):
+# status 1 after WAIT_S with the semaphore full, its count unchanged; taken when free.
+mkdir -p "$T/log/.sem"; echo 2 >"$T/log/.sem/host"
+sed -n '/^acquire() {/,/^}/p' "$HERE/run-all.sh" >"$T/acquire.sh"
+acq() {  # MAX WAIT_S: acquire's status, bounded by 30 s
+    LOG=$T/log COUNT_OTHERS=0 timeout 30 bash -c 'sleep() { command sleep 1; }; . "$1"; acquire host 1 "$2" "$3"' - "$T/acquire.sh" "$1" "$2"
+}
+acq 2 3; r=$?
+check "5: run-all's acquire with the semaphore full: status 1 after WAIT_S, not $r (124: waited for ever)" test "$r" = 1
+check "5: the semaphore's count is unchanged" test "$(cat "$T/log/.sem/host")" = 2
+acq 3 3; r=$?
+check "5: and one free is taken: status 0 and a count of 3, not $r and $(cat "$T/log/.sem/host")" test "$r/$(cat "$T/log/.sem/host")" = 0/3
+# The limit is over every legitimate wait: a step's 6 h and a build's 4 h before it.
+w=$(sed -n 's/.*left=.*//; s/.* w=${RUNALL_SLOT_WAIT_S:-\([0-9]*\)}.*/\1/p' "$HERE/run-all.sh")
+check "5: run-all.sh's default RUNALL_SLOT_WAIT_S ($w) is over twice a step's longest timeout" test "${w:-0}" -ge 43200
+
 ((fails == 0)) && echo "slot-wait-test: all passed" || echo "slot-wait-test: $fails FAILed"
 ((fails == 0))

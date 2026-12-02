@@ -91,9 +91,12 @@
 #                times several over, as a host as loaded as Chopin was in its
 #                round 10 (load 100) takes)
 #   RUNALL_SLOT_WAIT_S  seconds a step waits for its guests' slot and its job
-#                slot, together (default 7200; 0: no limit): past it the step
-#                is a FAIL row, "no slot after N s", not a chain that hangs
-#                (a leaked QEMU on the port range holds a slot for ever).  A
+#                slot, together (default 43200, 12 h: a wait is for the steps
+#                before it, up to 6 h each, and for build-round.sh's guests, up
+#                to 4 h each, so it is no sign of a hang before; 0: no limit):
+#                past it the step is a FAIL row, "no slot after N s", not a
+#                chain that hangs (a leaked QEMU on the port range holds a
+#                slot for ever).  A
 #                step that can never have its guests (more than MAX_GUESTS;
 #                any with MAX_GUESTS 0, the arm64 profile's) is a FAIL row
 #                from the start, and --dry-run says so
@@ -407,7 +410,7 @@ plats=${mine# }
 HOST_JOBS=${HOST_JOBS:-4} SPARSE_JOBS=${SPARSE_JOBS:-2} JOBS_CAP=${JOBS_CAP:-0}
 [[ $HOST_JOBS =~ ^[1-9][0-9]*$ && $SPARSE_JOBS =~ ^[1-9][0-9]*$ && $JOBS_CAP =~ ^[0-9]+$ ]] ||
     die "HOST_JOBS and SPARSE_JOBS: 1 or more; JOBS_CAP: 0 or more"
-[[ ${RUNALL_SLOT_WAIT_S:-7200} =~ ^[0-9]+$ ]] || die "RUNALL_SLOT_WAIT_S: seconds, 0 or more"
+[[ ${RUNALL_SLOT_WAIT_S:-43200} =~ ^[0-9]+$ ]] || die "RUNALL_SLOT_WAIT_S: seconds, 0 or more"
 if (( JOBS_CAP > 0 )); then
     (( HOST_JOBS > JOBS_CAP )) && { echo "run-all: HOST_JOBS $HOST_JOBS -> $JOBS_CAP on $host (JOBS_CAP)"; HOST_JOBS=$JOBS_CAP; }
     (( SPARSE_JOBS > JOBS_CAP )) && { echo "run-all: SPARSE_JOBS $SPARSE_JOBS -> $JOBS_CAP on $host (JOBS_CAP)"; SPARSE_JOBS=$JOBS_CAP; }
@@ -785,7 +788,7 @@ fail_row() {  # INDEX WALL WHY: the step's one row, a FAIL that it never ran
 }
 BOOTFAIL="didn't come up|QEMU exited|port [0-9]+ is in use"
 run_step() {  # INDEX
-    local i=$1 p=${S_PLAT[$1]} n=${S_NAME[$1]} log rc t0 wall try=1 w=${RUNALL_SLOT_WAIT_S:-7200} left
+    local i=$1 p=${S_PLAT[$1]} n=${S_NAME[$1]} log rc t0 wall try=1 w=${RUNALL_SLOT_WAIT_S:-43200} left
     log=$LOG/$p/$n.log
     mkdir -p "$LOG/$p"
     [[ -z ${S_NEVER[$i]} ]] || { fail_row "$i" 0 "${S_NEVER[$i]}"; return; }

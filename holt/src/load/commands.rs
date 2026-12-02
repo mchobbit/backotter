@@ -1083,9 +1083,11 @@ put '\\000\\000' || exit; trap 'put 44; exit 1' HUP INT TERM; \"$@\"; r=$?; trap
 
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
 /// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by
-/// a name the restored machine gives it too.  `DrakX` writes it as the one
-/// line `grub2-install /dev/X`, and grub2-common's %posttrans runs it again
-/// after each GRUB update, when detectloader finds GRUB in X's MBR:
+/// a name the restored machine gives it too; `PCLinuxOS`'s likewise
+/// (docs/design/pclinuxos.md), OS saying which and PACKAGE whose %posttrans
+/// runs it.  `DrakX` (mylive-install's drakx) writes it as the one
+/// line `grub2-install /dev/X`, and grub2-common's (grub2's) %posttrans runs
+/// it again after each GRUB update, when detectloader finds GRUB in X's MBR:
 /// restored as it was, it names the source's disk, so on renamed hardware
 /// the update leaves the MBR's GRUB old (or puts GRUB on whichever disk has
 /// that name now).  DISK itself is the rescue system's name, which the
@@ -1099,7 +1101,7 @@ put '\\000\\000' || exit; trap 'put 44; exit 1' HUP INT TERM; \"$@\"; r=$?; trap
 /// detectloader takes the link: `read_grub2_install_sh` takes any
 /// `/dev/\S+`, and `typeOfMBR` opens it through `devices::make`, which
 /// returns an existing path as it is.
-fn mageia_install_sh(t: &str, disk: &str) -> Cmd {
+fn drakx_install_sh(t: &str, disk: &str, os: &str, package: &str) -> Cmd {
     let (f, d) = (
         shell_quote(&format!("{t}/boot/grub2/install.sh")),
         shell_quote(disk),
@@ -1115,7 +1117,7 @@ case $g:${{l##*/}} in nvme-\\*:nvme-eui.*|nvme-\\*:nvme-nvme.*) continue;; esac;
 [ -n \"$s\" ] || {{ echo \"$d has no /dev/disk/by-id name: $f left naming the source's disk\"; exit 0; }}; \
 grep -qxF \"grub2-install $s\" \"$f\" || sed -i \"1s|^grub2-install /dev/[^ ]*\\$|grub2-install $s|\" \"$f\""),
     ])
-    .why(format!("Mageia: /boot/grub2/install.sh, which grub2-common's updates run, made to name {disk}, where GRUB is now, by its /dev/disk/by-id name, not the source's disk"))
+    .why(format!("{os}: /boot/grub2/install.sh, which {package}'s updates run, made to name {disk}, where GRUB is now, by its /dev/disk/by-id name, not the source's disk"))
 }
 
 /// `dd` writing COUNT blocks of BS zero bytes to DEV, SEEK blocks in.
@@ -6518,6 +6520,7 @@ impl Builder<'_> {
         let gentoo = self.layout.str_at(&["os", "id"]) == Some("gentoo");
         let slackware = self.layout.str_at(&["os", "id"]) == Some("slackware");
         let mageia = self.layout.str_at(&["os", "id"]) == Some("mageia");
+        let pclinuxos = self.is_pclinuxos();
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
         if truenas {
@@ -6535,6 +6538,11 @@ impl Builder<'_> {
             self.slackware_device_names();
             let cmds = self.slackware_initramfs(&t);
             out.extend(cmds);
+        } else if store.is_none() && self.mkinitrd_rh() {
+            let cmds = self.mkinitrd_rh_initramfs(&t);
+            out.extend(cmds);
+        } else if let Some(why) = self.no_initramfs_generator().filter(|_| store.is_none()) {
+            self.problems.push(why);
         } else {
             match self.initramfs(&t) {
                 _ if store.is_some() && self.layout.uefi() => self.notes.push(store.map_or("", |s| s.initramfs_uefi).into()),
@@ -6693,8 +6701,14 @@ impl Builder<'_> {
                 }
                 if mageia {
                     if let Some(d) = self.grub_bios_devices().first() {
-                        out.push(mageia_install_sh(&t, d));
+                        out.push(drakx_install_sh(&t, d, "Mageia", "grub2-common"));
                         self.notes.push(format!("Mageia: /boot/grub2/install.sh, which grub2-common's update runs again, names the disk GRUB went on, {d} here, by its /dev/disk/by-id name (decision 11 of docs/design/mageia.md); a USB disk, or one with no such name, leaves it naming the source's disk, which needs editing if the restored machine names that disk otherwise"));
+                    }
+                }
+                if pclinuxos {
+                    if let Some(d) = self.grub_bios_devices().first() {
+                        out.push(drakx_install_sh(&t, d, "PCLinuxOS", "grub2"));
+                        self.notes.push(format!("PCLinuxOS: /boot/grub2/install.sh, which grub2's update runs again, names the disk GRUB went on, {d} here, by its /dev/disk/by-id name (docs/design/pclinuxos.md); a USB disk, or one with no such name, leaves it naming the source's disk, which needs editing if the restored machine names that disk otherwise"));
                     }
                 }
                 self.remake_grub_cfg(&t, &mut out);
@@ -6722,7 +6736,13 @@ impl Builder<'_> {
                 let cmds = self.qubes_boot_cmds(&t, via_shim);
                 out.extend(cmds);
             }
-            ("grub", true) if self.grub_dir() == "/boot/grub2" && (via_shim || !mageia) => {
+            // Not PCLinuxOS's, whatever via_shim says (docs/design/
+            // pclinuxos.md): it has no shim, and via_shim says how the
+            // source booted, not that shim is installed (a Fedora whose
+            // entry boots grubx64.efi itself is false, and stays here).
+            ("grub", true)
+                if self.grub_dir() == "/boot/grub2" && (via_shim || !mageia) && !pclinuxos =>
+            {
                 // GRUB 2 through shim (Fedora, Rocky, openSUSE Tumbleweed
                 // and Leap): grub2-install refuses EFI on Fedora (it can't
                 // keep Secure Boot), and openSUSE's shim-install would
@@ -6773,6 +6793,15 @@ impl Builder<'_> {
                 // grub2-common's next update, makes it on the machine.
                 if mageia {
                     self.notes.push(format!("Mageia: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one's prefix names /boot's partition by its old number); the boot entry is made by efibootmgr", n.grub));
+                }
+                // PCLinuxOS's the same way: its grubx64.efi and its fallback
+                // copy are grub2-install's, and install.sh's plain
+                // grub2-install is run by grub2-efi's next update.
+                if pclinuxos {
+                    self.notes.push(format!("PCLinuxOS: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one's prefix names /boot's partition by its old number); the boot entry is made by efibootmgr", n.grub));
+                    if via_shim {
+                        self.notes.push(format!("PCLinuxOS: the source booted through shim, which PCLinuxOS doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
+                    }
                 }
                 let a = vec![
                     "chroot".to_string(),
@@ -7788,6 +7817,32 @@ impl Builder<'_> {
                 "/ with the source's atime options ({o}), for host-only dracut's rootflags="
             )),
         )
+    }
+
+    /// Why no initramfs is remade, when the dump names no generator
+    /// bko-holt load knows: update-initramfs runs only where the source has
+    /// it (initramfs-tools, or the dump's `update_initramfs`), never as a
+    /// guess that fails half-way through the boot stage.
+    fn no_initramfs_generator(&self) -> Option<String> {
+        let i = self
+            .layout
+            .v
+            .at(&["boot", "initramfs"])
+            .filter(|i| i.get("generator").is_some())?;
+        let generator = s(i, "generator");
+        let known = match generator.as_deref() {
+            Some(
+                "prebuilt" | "mkinitcpio" | "dracut" | "mkinitfs" | "booster" | "initramfs-tools",
+            ) => true,
+            None | Some("tiny-initramfs") => i.get("update_initramfs") == Some(&Value::Bool(true)),
+            Some(_) => false,
+        };
+        (!known).then(|| {
+            format!(
+                "no initramfs generator bko-holt load knows ({}), and the source has no update-initramfs: the initramfs can't be made again, so the restored images would stay as the source's",
+                generator.map_or("the dump found none".to_string(), |g| format!("the dump says {g}"))
+            )
+        })
     }
 
     /// Every initramfs remade by the source's own generator; None for one

@@ -148,28 +148,29 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   `supported()` ignores `ID_LIKE`, so dump refuses with "this is PCLinuxOS
   and bko-holt dump supports only ...". New: `("pclinuxos", "*",
   "PCLinuxOS")` (Decision 4), with a test built from the real os-release.
-  Refusal tests are kept for `mageia`, `openmandriva` and an unknown ID
+  Refusal tests are kept for `openmandriva`, a Mageia that isn't 10
+  (Mageia 10 has had its own row since d1a51241) and an unknown ID
   that has `ID_LIKE=mandriva`. The row's comment says why the version is
   `*`.
 - **Packages.** `installed_packages()` (`boot/packages.rs:360`) already
   reads `/var/lib/rpm` through `rpm -qa` on the live source. *Check:* that
   rpm 6 with ndb answers the query form `rpm_packages()` uses
   (`packages.rs:108`).
-  - `PACKAGES` (`packages.rs:403`) gains `nash`, `bootloader-utils`,
-    `drakxtools-backend` and `grub2-efi`: only names no other guest has, so
-    no other fingerprint changes (the file's rule, in its BigLinux and
-    ARM64 comments; PC2 checks each against the corpus). It already has
-    `grub2`, `efibootmgr` (:419) and `mkinitrd` (:564, Slackware's).
-    `dnf` is left out: it would add a `boot.packages` key to every Fedora,
-    Rocky and Qubes dump.
+  - `PACKAGES` (`packages.rs:403`) gains `nash` alone: only names no other
+    guest has, so no other fingerprint changes (the file's rule, in its
+    BigLinux and ARM64 comments). It already has `grub2`, `efibootmgr`,
+    `mkinitrd` (Slackware's), and `bootloader-utils` and `grub2-efi`
+    (Mageia's). `drakxtools-backend` is left out: the mageia10 guest has it
+    (PC2 read its rpm database). `dnf` is left out: it would add a
+    `boot.packages` key to every Fedora, Rocky and Qubes dump.
   - Kernels are named `kernel-VERSION-pclosN`, so they are matched by a
-    pattern, not a name. *Check* how `PACKAGES` matches today. If it only
-    matches exact names, the kernel packages are left out of `boot.packages`
-    and are read from `/boot` instead, as now.
-  - `arch.rs:89-105` gains `grub2-efi` (EFI) and `grub2` (BIOS, because
-    PCLinuxOS's grub2 carries i386-pc) for PCLinuxOS only, so that
-    `loader.package` isn't null. This only affects how the dump describes
-    the loader.
+    pattern, not a name. `PACKAGES` matches exact names only (PC2), so the
+    kernel packages are left out of `boot.packages` and are read from
+    `/boot` instead, as now.
+  - `loader.package`: `grub2-efi` (EFI) is in `arch.rs`'s list already
+    (Mageia's). BIOS GRUB is `grub2`, a name openSUSE and Mageia have too,
+    so `detect_loader` names it only where `nash` is installed. This only
+    affects how the dump describes the loader.
 - **The initramfs generator.** `initramfs_json_esps`
   (`boot.rs:1028-1111`) finds none, because neither mkinitcpio, booster,
   dracut nor initramfs-tools is installed. New: `mkinitrd-rh` (Decision 2
@@ -179,23 +180,28 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   and `rewrite.rs:864` sends `"mkinitrd" | "geninitrd"` to
   `check_slackware_initrd`.
   - **When:** the `mkinitrd` package is installed and `/sbin/mkinitrd` is
-    the shell script that writes a nash init (its first lines, *check*).
+    the shell script that writes a nash init (it starts with `#!` and has
+    the line `#!/bin/nash` it writes).
     The test comes after the `is_slackware` dispatch (`boot.rs:1037-1043`),
     whose package is also named `mkinitrd`, and before dracut, because a
     user can install dracut from the repo and still boot mkinitrd's images
     (`bootloader-config` calls `mkinitrd` by name).
   - **Evidence:** `/etc/sysconfig/mkinitrd`, `INITRDOPTS` from
-    `/etc/sysconfig/installkernel`, and each kernel's image.
+    `/etc/sysconfig/installkernel`, and each kernel's image, in
+    `boot.initramfs.evidence` and `boot.initramfs.mkinitrd_rh` (`script`,
+    `initrdopts`, `images`: each kernel and `made_by`, `nash`, `dracut`,
+    `other` or null, from the first line of the image's init).
   - **If dracut is also installed:** the evidence says which tool made the
-    images (a nash init or a dracut one), and holt goes by that.
-- **Kernel images.** `kernels_json` (`boot.rs:817-821`) knows
-  `initrd.img-V`, `initramfs-V[.img]` and `booster.img-V`. New:
-  `initrd-V.img`, so `initrd_bytes` isn't null. The `.old` list
-  (`boot.rs:766-778`) has no `initrd-` prefix, so the `initrd-V.img.old`
-  files that rebuild-initrds leaves would be read as kernels' files; it
-  gains `initrd-`. The `/boot/vmlinuz` and
-  `/boot/initrd.img` links that installkernel makes (*check*) are already
-  recorded (`boot.rs:858-866`).
+    images (a nash init or a dracut one), and holt goes by the running
+    kernel's image, else the newest that could be read. With images of both
+    kinds, load remakes mkinitrd's and leaves the others, with a note.
+- **Kernel images.** `kernels_json` knows `initrd-V.img` since Mageia's
+  row, so `initrd_bytes` isn't null. The `.old` list has no `initrd-`
+  prefix, so the `initrd-V.img.old` files that rebuild-initrds leaves
+  would go unrecorded; it gains `initrd-`, and they are in
+  `boot.kernels.old_copies`. The `/boot/vmlinuz` and
+  `/boot/initrd.img` links that installkernel makes are already
+  recorded.
 - **The loader.** `grub_json` sets `boot.grub.dir` = `/boot/grub2`, because
   `/boot/grub` is absent. EFI on the A100: BootCurrent gives
   `\EFI\pclinuxos\grubx64.efi`. EFI on the `pclinuxos` guest, which has no
@@ -204,10 +210,9 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   Either way `via_shim` is false and the ESP is `mounted_at` `/boot/EFI`
   from fstab. BIOS: GRUB's boot.img in the MBR. All of this works today
   (*check* on the guests' dumps).
-- **Redaction.** The installer's default hostname (*check*: probably
-  `localhost` or `pclinuxos`) goes into `GENERIC_HOSTS`
-  (`redact.rs:185`, whose fixed count goes up by one), and the live user's
-  name too if it lands in the dump.
+- **Redaction.** Nothing is needed: the installer's default hostname is
+  `localhost`, already in `GENERIC_HOSTS`, and `pclinuxos` (the guests')
+  is kept as the os-release ID's word.
 
 **bko-holt `load`:**
 
@@ -228,16 +233,18 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   - PC1 found `nvme` and `nvme_core` built into the kernel, so no
     `--with nvme` is needed on an NVMe root.
   - mkinitrd reads the root's type and device from the target's
-    `/etc/fstab`, so it must run after fstab is rewritten. *Check* that
-    the boot stage's order already guarantees this. It does for dracut on
-    `--reformat`.
+    `/etc/fstab`, so it must run after fstab is rewritten. The boot
+    stage's order guarantees it (`rewrite` runs before the initramfs).
   - It finds the root's storage drivers from `/sys` in the chroot. That
     is the target machine, as for dracut's host-only images.
 - **The fallback.** The `_` arm (`commands.rs:7332`) runs
   `update-initramfs` whatever the distribution. New: it runs only when
-  `update-initramfs` exists in the target. Otherwise the plan has a
-  problem ("no initramfs generator bko-holt knows; the restored images
-  stay"), not a boot stage that fails half-way. That change is for every
+  `update-initramfs` exists on the source. The plan is made before the
+  restore, so the dump says: the generator is initramfs-tools, or
+  (generator null or tiny-initramfs) `boot.initramfs.update_initramfs` is
+  true, a key written only then. Otherwise the plan has a problem ("no
+  initramfs generator bko-holt load knows ..."), not a boot stage that
+  fails half-way. That change is for every
   system, and the existing corpus plans show whether it changes any of
   them (they mustn't change).
 - **Readback.** `rewrite --check` lists `initrd-*` images
@@ -247,9 +254,15 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   (`check_slackware_initrd`, `rewrite.rs:1014ff`). New for `mkinitrd-rh`:
   the same `gzip -dc | cpio -it` with the restored system's tools, since
   mkinitrd 6 writes a gzip newc cpio (**Verified**, mkinitrd:1903-1906).
-  The root's filesystem module and the controller's driver (on the A100,
-  `nvme` and `nvme_core`) must be in it. `initramfs_images` matches any
-  `initrd-*`, so it skips `*.old` too.
+  Its modules are flat (`lib/modules/K/xfs.ko.gz`), not under
+  `kernel/fs/`, so it has its own check: the image's init mounts / as the
+  new type (`mkrootdev -t`), and the root's filesystem module and the
+  drivers of the disk / is on (from the rescue's `/sys`: the disk's own
+  and its controller's) are in it or built in. A driver that kernel
+  doesn't have by that name is only logged. `initramfs_images` matches any
+  `initrd-*`, so it skips `*.old` too (Gentoo's as well). As for every
+  generator, `rewrite --check` runs only with `--reformat`; a plain
+  restore's images are first tried at boot.
 - **The `/boot/grub2` UEFI arm** (`commands.rs:6387`) gets a guard keyed
   on `os.id == "pclinuxos"` (an `is_pclinuxos()`, like `is_qubes()`), so
   PCLinuxOS alone falls through to the generic arm. Shim systems (Fedora,
@@ -262,16 +275,20 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   `via_shim` guard would send it to `grub2-install --target=x86_64-efi`,
   which the arm's comment says Fedora refuses. Every existing corpus plan
   must stay unchanged, and a scenario covers that Fedora case.
-- **The generic UEFI GRUB arm** (`commands.rs:6420-6433`) hardcodes
-  `grub-install`. New: the name comes from `grub_tool("install")`
-  (`commands.rs:7224`), so a `/boot/grub2` system gets `grub2-install
+- **The generic UEFI GRUB arm** takes its name from `grub_tool("install")`
+  (since Mageia's row), so a `/boot/grub2` system gets `grub2-install
   --target=x86_64-efi --efi-directory=/boot/EFI --bootloader-id=pclinuxos
   --no-nvram`. `--efi-directory` comes from `mounted_at`, and the id from
   `bootloader_id()` (`commands.rs:7958`). `efi_entries()` then makes the
   NVRAM entry, as it does everywhere. `--removable` copies the image
   itself, as for non-Debian GRUB (`commands.rs:7669`).
 - **BIOS.** `grub_bios_install` (`commands.rs:7203`) already runs
-  `grub2-install --target=i386-pc DISK` for `/boot/grub2`.
+  `grub2-install --target=i386-pc DISK` for `/boot/grub2`. New (PC2):
+  `/boot/grub2/install.sh` is made to name the disk GRUB went on, by its
+  `/dev/disk/by-id` link, with Mageia's own rewrite (mageia.md, decision
+  11). It is `grub2-install /dev/vda` on pclinuxos-bios, and `grub2`'s and
+  `grub2-efi`'s %posttrans run it after an update when detectloader finds
+  GRUB2, as Mageia's does. On UEFI it is plain `grub2-install`, untouched.
 - **grub.cfg.** `update_grub()` (`commands.rs:6979`) already runs
   `grub2-mkconfig -o /boot/grub2/grub.cfg` with os-prober off, for any ID
   not in `DEBIAN_GRUB_IDS`. PCLinuxOS stays out of that list (it has an
@@ -286,7 +303,8 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   roots (lvm2 is in the repo, mdadm 3.4 on the ISO), and no guest proves
   either. Until a scenario and a guest prove them, a root on LUKS, LVM or
   md under `mkinitrd-rh` is a plan problem, refused by name, not restored
-  half-right: "PCLinuxOS's root is on LUKS (or LVM, or md RAID); bko-holt
+  half-right: "PCLinuxOS's root is on LUKS (or LVM, md RAID, or a stack
+  named top first, "LVM on LUKS"); bko-holt
   has no tested way to rebuild a mkinitrd (nash) image that opens it, so
   it won't restore this machine". Each gets a scenario. Other mount points
   on LVM or md (not the root) are brought up by rc.sysinit, not the
@@ -868,6 +886,46 @@ SSH answers.
 - **PC5 and PC6:** about 1.5 h of queue per host.
 - **The user's time:** none before PC8, except the OKs: the download, the
   decisions, the commits.
+
+## What PC2 built
+
+2026-12-02. `holt/src/boot/mkinitrd_rh.rs` (the dump's side),
+`holt/src/load/mkinitrd_rh.rs` (load's: one `mkinitrd -f` per kernel, the
+refusals, the readback's checks), `holt/src/scenarios/pclinuxos.rs` (the
+scenarios), and the edits "What already works, and what doesn't" names,
+corrected there where PC2 found otherwise:
+
+- Mageia (d1a51241) had already made `initrd-V.img`, `grub_tool` in the
+  generic arm, `grub2-efi` and `bootloader-utils`.
+- Read in the guests' images: the initrds' modules are flat and gzipped;
+  the init's `mkrootdev -t TYPE` comes from fstab; mageia10 has
+  `drakxtools-backend` and no `nash`.
+- BIOS needs Mageia's install.sh rewrite (above), which the plan had
+  missed.
+- mkinitrd only warns ("not a block device, skipping") about a root device
+  it can't find and still exits 0, so an image without its driver shows at
+  boot, or in the readback (`--reformat` only). PC6's plain runs are what
+  prove the probe in the chroot.
+- `mandrake_everytime` removes `/boot/*.old` at every boot, so a booted
+  source has no `.old` image (both guests' dumps have no `old_copies`);
+  one is there only between a rebuild-initrds and the next boot.
+- **Not kept: drakx's boot splash.** `add_boot_splash` runs
+  `make-boot-splash` on an image whose loader entry sets `vga` (the guests'
+  `vga=788`), so the installer's image on `pclinuxos` has Plymouth's
+  graphical libraries and fonts, and so would a kernel update's. Load's
+  plain `mkinitrd` has only the Plymouth files mkinitrd packs itself, as
+  pclinuxos-bios's image does: the restored machine boots without the
+  graphical splash until its next kernel update. `make-boot-splash` also
+  sets the Plymouth theme and runs `switch-themes -u`, so load doesn't run
+  it.
+- Run on both guests (throwaway overlays on Chopin): `dump` gave
+  mkinitrd-rh, `grub2-efi` or `grub2`, and no warning; their dumps plan
+  with no problem; and load's `mkinitrd` command, run on the running
+  guest, exits 0 and adds INITRDOPTS' modules to what the image had, with
+  `mkrootdev` as before. In the rescue's chroot it is PC6's to prove.
+- A PCLinuxOS source that booted through somebody's shim gets
+  `grub2-install` too (the guard is the os.id alone), with a note that the
+  image is unsigned.
 
 ## Risks
 

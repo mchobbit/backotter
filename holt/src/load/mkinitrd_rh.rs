@@ -1,0 +1,362 @@
+//! Red Hat's mkinitrd (nash) in load's boot stage (docs/design/pclinuxos.md):
+//! each kernel's /boot/initrd-K.img made again in the chroot by the command
+//! a kernel update runs through installkernel (its INITRDOPTS last), from
+//! `/lib/modules` and not from grub.cfg's entries, as bootloader-config's
+//! rebuild-initrds does (which also leaves an .old copy of each).  mkinitrd
+//! reads /'s type, options and device from the target's /etc/fstab, which
+//! --reformat's rewrite has changed by then, and the drivers from the
+//! chroot's /sys, which is this machine's.  A / on LUKS, LVM or md is
+//! refused by name: the installer makes none, and no test has proven the
+//! image mkinitrd makes for one in the chroot.
+
+use super::commands::{Builder, Cmd};
+use crate::boot::MKINITRD_RH;
+use crate::json::Value;
+use std::path::Path;
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// `mkinitrd -f` for one kernel, `sh -c MKINITRD_ONE sh KVER`, as
+/// installkernel's bootloader-config runs it.  A kernel whose modules are
+/// gone (a removed one's directory with only depmod's indexes) keeps its
+/// restored image.
+pub(crate) const MKINITRD_ONE: &str = "k=$1; [ -d \"/lib/modules/$k/kernel\" ] || { echo \"kernel $k has no modules: its restored /boot/initrd-$k.img stays\"; exit 0; }; \
+INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f \"$c\" ] || . \"$c\"; mkinitrd -f \"/boot/initrd-$k.img\" \"$k\" $INITRDOPTS";
+
+/// The kernels whose image load makes again: the dump's images mkinitrd
+/// made whose kernel has its modules; and (kernel, why) for those it
+/// leaves as restored.
+pub(crate) fn kernels(layout: &Value) -> (Vec<String>, Vec<(String, &'static str)>) {
+    let arr = |p: &[&str]| -> Vec<Value> {
+        layout
+            .at(p)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let installed = arr(&["boot", "kernels", "installed"]);
+    let (mut made, mut kept) = (Vec::new(), Vec::new());
+    for i in arr(&["boot", "initramfs", "mkinitrd_rh", "images"]) {
+        let Some(k) = s(&i, "kernel") else { continue };
+        let modules = installed.iter().any(|x| {
+            s(x, "version").as_deref() == Some(&k)
+                && x.get("modules_installed").and_then(Value::as_bool) == Some(true)
+        });
+        match s(&i, "made_by").as_deref() {
+            _ if !crate::sys::safe_name(&k, b"._+~-") => {
+                kept.push((k, "isn't a kernel version's name"));
+            }
+            _ if !modules => kept.push((k, "has no modules in /lib/modules")),
+            Some("nash") | None => made.push(k),
+            Some("dracut") => kept.push((k, "has an image dracut made")),
+            Some(_) => kept.push((k, "has an image mkinitrd didn't make")),
+        }
+    }
+    (made, kept)
+}
+
+/// What an image's nash init (INIT) says of a / made TYPE: it mounts / as
+/// the type its mkrootdev line gives.
+pub(crate) fn root_type_verdict(init: &str, ty: &str) -> Result<String, String> {
+    let given = init
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("mkrootdev "))
+        .and_then(|l| {
+            let mut w = l.split_whitespace();
+            w.find(|x| *x == "-t")?;
+            w.next()
+        });
+    match given {
+        Some(g) if g == ty => Ok(format!("its init mounts / as {ty} (mkrootdev -t)")),
+        Some(g) => Err(format!("its init mounts / as {g} (mkrootdev -t), not {ty}")),
+        None => Err(format!(
+            "its init has no mkrootdev line, so it wouldn't know / is {ty}"
+        )),
+    }
+}
+
+/// Whether kernel K finds MODULE at boot from its image: in the image's
+/// file LIST (mkinitrd keeps modules flat, lib/modules/K/NAME.ko.gz), or
+/// built in (modules.builtin).  Neither is an error when K's tree has the
+/// module (modules.dep), or REQUIRED (/'s own type); a driver K doesn't
+/// have under that name is only said.
+pub(crate) fn module_verdict(
+    module: &str,
+    list: &str,
+    builtin: &str,
+    dep: &str,
+    required: bool,
+) -> Result<String, String> {
+    // A path's module: the file name up to ".ko", with the kernel's own
+    // two spellings (nvme-core.ko is nvme_core) made one.
+    let is = |path: &str| {
+        path.trim()
+            .rsplit('/')
+            .next()
+            .and_then(|f| f.split_once(".ko"))
+            .is_some_and(|(n, rest)| {
+                (rest.is_empty() || rest.starts_with('.'))
+                    && n.replace('-', "_") == module.replace('-', "_")
+            })
+    };
+    if list.lines().any(|l| l.contains("lib/modules/") && is(l)) {
+        Ok(format!("has {module}"))
+    } else if builtin.lines().any(is) {
+        Ok(format!("{module} is built into its kernel"))
+    } else if required
+        || dep
+            .lines()
+            .any(|l| l.split_once(':').is_some_and(|(p, _)| is(p)))
+    {
+        Err(format!(
+            "has no {module} module, and its kernel doesn't have it built in"
+        ))
+    } else {
+        Ok(format!("{module}: its kernel has no module of that name"))
+    }
+}
+
+/// The modules of the drivers under the block device NAME ("vdb3"), the
+/// disk's own first, then its controller's and the buses' above it, as
+/// SYSFS (/sys) has them here: the rescue system, on the machine that will
+/// boot.  Empty for a device without any.
+pub(crate) fn disk_drivers(sysfs: &Path, name: &str) -> Vec<String> {
+    let Ok(devices) = sysfs.join("devices").canonicalize() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut at = sysfs.join("class/block").join(name).canonicalize().ok();
+    while let Some(dir) = at.filter(|d| *d != devices && d.starts_with(&devices)) {
+        if let Some(m) = dir
+            .join("driver/module")
+            .canonicalize()
+            .ok()
+            .and_then(|m| Some(m.file_name()?.to_string_lossy().into_owned()))
+        {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        // A disk's `device` is its parent directory, so the walk up meets it.
+        at = dir.parent().map(Path::to_path_buf);
+    }
+    out
+}
+
+impl Builder<'_> {
+    pub(crate) fn is_pclinuxos(&self) -> bool {
+        self.layout.str_at(&["os", "id"]) == Some("pclinuxos")
+    }
+
+    /// Whether the source's initramfs generator is Red Hat's mkinitrd.
+    pub(crate) fn mkinitrd_rh(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) == Some(MKINITRD_RH)
+    }
+
+    /// The boot stage's mkinitrd, one command per kernel.
+    pub(crate) fn mkinitrd_rh_initramfs(&mut self, t: &str) -> Vec<Cmd> {
+        if let Some(what) = self.root_on_a_stack() {
+            self.problems.push(format!("PCLinuxOS's root is on {what}; bko-holt has no tested way to rebuild a mkinitrd (nash) image that opens it, so it won't restore this machine"));
+            return Vec::new();
+        }
+        let (made, kept) = kernels(&self.layout.v);
+        for (k, why) in kept {
+            self.notes.push(format!(
+                "mkinitrd: kernel {k} {why}; its restored image stays"
+            ));
+        }
+        if made.is_empty() {
+            self.problems.push("mkinitrd: no kernel in /boot has an initrd-K.img that Red Hat's mkinitrd made and modules to make it again from".into());
+        }
+        let old: Vec<String> = self
+            .layout
+            .arr(&["boot", "kernels", "old_copies"])
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if !old.is_empty() {
+            self.notes.push(format!("mkinitrd: bootloader-config's .old copies in /boot ({}) came back as they were; this stage doesn't remake them", old.join(", ")));
+        }
+        made.iter()
+            .map(|k| {
+                Cmd::new(&["chroot", t, "sh", "-c", MKINITRD_ONE, "sh", k]).why(format!(
+                    "kernel {k}'s initramfs, as installkernel has mkinitrd make it"
+                ))
+            })
+            .collect()
+    }
+
+    /// What / is on that a nash image has to open or assemble first (LUKS,
+    /// LVM, md RAID; "LVM on LUKS"), or None: anywhere in the stack under
+    /// fstab's / by the device it resolves to (else the mount's), and under
+    /// every device of its btrfs.
+    fn root_on_a_stack(&self) -> Option<String> {
+        let at_root = |k: &str, sect: &str, dev: &str| -> Option<String> {
+            self.layout
+                .arr(&["storage", sect])
+                .iter()
+                .find(|e| s(e, k).as_deref() == Some("/"))
+                .and_then(|e| s(e, dev))
+        };
+        let spec = at_root("file", "fstab", "spec").unwrap_or_default();
+        let Some(dev) = at_root("file", "fstab", "resolves_to")
+            .or_else(|| at_root("target", "mounts", "device"))
+        else {
+            // Nothing says which device it is: its name may.
+            return spec
+                .starts_with("/dev/mapper/")
+                .then_some("LUKS or LVM")
+                .or_else(|| spec.starts_with("/dev/md").then_some("md RAID"))
+                .map(str::to_string);
+        };
+        let mut todo: std::collections::VecDeque<String> = [dev.clone()].into();
+        if let Some(fs) = self.btrfs_fs_on(&dev) {
+            todo.extend(
+                fs.get("devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| s(d, "device").or_else(|| d.as_str().map(str::to_string))),
+            );
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut on: Vec<&str> = Vec::new();
+        while let Some(n) = todo.pop_front() {
+            if seen.contains(&n) {
+                continue;
+            }
+            if let Some(d) = self.layout.device(&n) {
+                let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+                let what = if dm("target") == Some("crypt")
+                    || dm("dm_uuid").is_some_and(|u| u.starts_with("CRYPT-"))
+                {
+                    Some("LUKS")
+                } else if dm("target") == Some("lvm")
+                    || dm("dm_uuid").is_some_and(|u| u.starts_with("LVM-"))
+                {
+                    Some("LVM")
+                } else {
+                    d.get("md").filter(|m| !m.is_null()).map(|_| "md RAID")
+                };
+                on.extend(what.filter(|w| !on.contains(w)));
+                todo.extend(self.layout.slaves(&n));
+                // A partition of an array is on the array.
+                todo.extend(
+                    self.layout
+                        .arr(&["storage", "md_arrays"])
+                        .iter()
+                        .filter(|a| {
+                            a.get("partitions")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .any(|p| s(p, "name").as_deref() == Some(n.as_str()))
+                        })
+                        .filter_map(|a| s(a, "name")),
+                );
+            }
+            seen.push(n);
+        }
+        (!on.is_empty()).then(|| on.join(" on "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Tree;
+
+    /// The end of the init mkinitrd 6.0.93 wrote on pclinuxos-bios.
+    const INIT: &str = "#!/bin/nash\n\nmount -t proc /proc /proc\nmodprobe -q xfs\nmkblkdevs\nnash-resume\necho Creating root device.\nmkrootdev -t xfs -o defaults,rw,ro UUID=f015415f-9ec3-4878-b0b7-e23931afd0b5\necho Mounting root filesystem.\nmount /sysroot\nsetuproot\nswitchroot\n";
+    /// Some of that image's files, and of its kernel's own lists.
+    const LIST: &str = "sbin/modprobe\nlib/modules\nlib/modules/6.18.64-pclos1\nlib/modules/6.18.64-pclos1/virtio.ko.gz\nlib/modules/6.18.64-pclos1/virtio_blk.ko.gz\nlib/modules/6.18.64-pclos1/vivaldi-fmap.ko.gz\nlib/modules/6.18.64-pclos1/xfs.ko.gz\nbin/nash\ninit\n";
+    const BUILTIN: &str = "kernel/fs/ext4/ext4.ko\nkernel/drivers/nvme/host/nvme-core.ko\nkernel/drivers/nvme/host/nvme.ko\n";
+    const DEP: &str = "kernel/fs/xfs/xfs.ko.gz:\nkernel/fs/f2fs/f2fs.ko.gz: kernel/lib/lz4/lz4_compress.ko.gz\nkernel/drivers/block/virtio_blk.ko.gz: kernel/drivers/virtio/virtio.ko.gz\nkernel/drivers/scsi/megaraid/megaraid_sas.ko.gz:\n";
+
+    #[test]
+    fn nash_mounts_the_type_it_is_given() {
+        assert_eq!(
+            root_type_verdict(INIT, "xfs"),
+            Ok("its init mounts / as xfs (mkrootdev -t)".into())
+        );
+        assert_eq!(
+            root_type_verdict(INIT, "ext4"),
+            Err("its init mounts / as xfs (mkrootdev -t), not ext4".into())
+        );
+        assert!(
+            root_type_verdict("#!/bin/nash\nmkrootdev UUID=x\n", "ext4")
+                .unwrap_err()
+                .contains("no mkrootdev line")
+        );
+    }
+
+    /// In the image (flat, gzipped, either spelling), built in, or missing:
+    /// an error for /'s own type and for a driver the kernel could have
+    /// given it, said for one the kernel doesn't have.
+    #[test]
+    fn a_module_in_the_image_or_the_kernel() {
+        let v = |m: &str, required: bool| module_verdict(m, LIST, BUILTIN, DEP, required);
+        assert_eq!(v("xfs", true), Ok("has xfs".into()));
+        assert_eq!(v("vivaldi_fmap", false), Ok("has vivaldi_fmap".into()));
+        assert_eq!(v("ext4", true), Ok("ext4 is built into its kernel".into()));
+        for nvme in ["nvme", "nvme_core"] {
+            assert_eq!(
+                v(nvme, false),
+                Ok(format!("{nvme} is built into its kernel"))
+            );
+        }
+        for (m, required) in [("f2fs", true), ("btrfs", true), ("megaraid_sas", false)] {
+            assert_eq!(
+                v(m, required),
+                Err(format!(
+                    "has no {m} module, and its kernel doesn't have it built in"
+                ))
+            );
+        }
+        assert_eq!(
+            v("pcieportdrv", false),
+            Ok("pcieportdrv: its kernel has no module of that name".into())
+        );
+        // Not by a part of a name, nor by a file that isn't a module's.
+        assert!(module_verdict("virtio_b", LIST, "", DEP, true).is_err());
+        assert!(module_verdict("modprobe", LIST, "", "", true).is_err());
+    }
+
+    /// virtio's and `NVMe`'s sysfs: the disk's driver, then its PCI device's;
+    /// a partition's disk is above it; nothing for a name not there.
+    #[test]
+    fn the_drivers_under_a_disk() {
+        let t = Tree::new("mkinitrd-rh-drivers");
+        let pci = "/sys/devices/pci0000:00";
+        for (dev, driver, module) in [
+            ("0000:00:03.0/virtio1", "virtio_blk", "virtio_blk"),
+            ("0000:00:03.0", "virtio-pci", "virtio_pci"),
+            ("0000:00:04.0", "nvme", "nvme"),
+        ] {
+            t.symlink(
+                &format!("{pci}/{dev}/driver"),
+                &t.p(&format!("/sys/bus/drivers/{driver}")).to_string_lossy(),
+            )
+            .dir(&format!("/sys/module/{module}"))
+            .symlink(
+                &format!("/sys/bus/drivers/{driver}/module"),
+                &format!("../../../module/{module}"),
+            );
+        }
+        for (name, at) in [
+            ("vdb3", "0000:00:03.0/virtio1/block/vdb/vdb3"),
+            ("nvme0n1p2", "0000:00:04.0/nvme/nvme0/nvme0n1/nvme0n1p2"),
+        ] {
+            t.dir(&format!("{pci}/{at}")).symlink(
+                &format!("/sys/class/block/{name}"),
+                &t.p(&format!("{pci}/{at}")).to_string_lossy(),
+            );
+        }
+        let sysfs = t.p("/sys");
+        assert_eq!(disk_drivers(&sysfs, "vdb3"), ["virtio_blk", "virtio_pci"]);
+        assert_eq!(disk_drivers(&sysfs, "nvme0n1p2"), ["nvme"]);
+        assert!(disk_drivers(&sysfs, "dm-0").is_empty());
+    }
+}

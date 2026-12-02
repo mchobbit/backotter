@@ -761,6 +761,8 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
     // systemd's kernel-install, its plugin (90-compat.install, layout grub)
     // names the kernel kernel-V.  PikaOS's booster keeps the image it
     // replaced as booster.img-V.dpkg-bak or .bak: set aside the same way.
+    // PCLinuxOS's bootloader-config (rebuild-initrds) leaves the image it
+    // replaced as initrd-V.img.old.
     let mut old_copies: Vec<&str> = Vec::new();
     for f in &files {
         if (f.ends_with(".old")
@@ -771,6 +773,7 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
                 "config-",
                 "System.map-",
                 "initramfs-",
+                "initrd-",
             ]
             .iter()
             .any(|p| f.starts_with(p)))
@@ -840,8 +843,9 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
                 .or_else(|| sys.file_size(&format!("/boot/initramfs-{v}.img")))
                 .or_else(|| sys.file_size(&format!("/boot/initramfs-{v}")))
                 .or_else(|| sys.file_size(&format!("/boot/booster.img-{v}")))
-                // Mageia's (dracut's own name there, and Slackware's
-                // mkinitrd's under -current's installer).
+                // Mageia's (dracut's own name there, Slackware's
+                // mkinitrd's under -current's installer, and PCLinuxOS's
+                // mkinitrd's).
                 .or_else(|| sys.file_size(&format!("/boot/initrd-{v}.img")));
             kernel_obj(
                 sys,
@@ -1057,13 +1061,16 @@ fn initramfs_json_esps(
 ) -> Value {
     let has = |p: &str| has_package(packages, p);
     // Gentoo's and Slackware's generator is read from their own files,
-    // with fields of their own beside it.
+    // with fields of their own beside it; so is Red Hat's mkinitrd's
+    // (PCLinuxOS), after Slackware's, whose package has the same name.
     let (gentoo_generator, gentoo) = if is_gentoo(sys) && !ostree {
         gentoo_initramfs(sys, packages)
     } else if is_slackware(sys) {
         slackware_initramfs(sys, esps)
-    } else {
+    } else if ostree {
         (None, Vec::new())
+    } else {
+        mkinitrd_rh(sys, packages).map_or((None, Vec::new()), |(g, f)| (Some(g.to_string()), f))
     };
     // AerynOS: each kernel package ships its initramfs (/usr/lib/kernel's
     // *.initrd), which blsforme copies to the ESP; nothing is generated.
@@ -1128,12 +1135,20 @@ fn initramfs_json_esps(
     for (k, v) in gentoo {
         o.put(k, v);
     }
+    // No generator bko-holt knows, or one that isn't update-initramfs's:
+    // load runs update-initramfs only when the source has it.
+    if matches!(generator, None | Some("tiny-initramfs")) && sys.is_file(UPDATE_INITRAMFS) {
+        o.put("update_initramfs", true);
+    }
     if generator == Some("booster") {
         o.put("booster", booster_json(sys));
     }
     o.build()
 }
 
+/// Debian's initramfs-tools' tool, which other generators' packages put
+/// their own in place of.
+const UPDATE_INITRAMFS: &str = "/usr/sbin/update-initramfs";
 /// booster's configuration file.
 pub(crate) const BOOSTER_YAML: &str = "/etc/booster.yaml";
 
@@ -1402,7 +1417,14 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
         // the ESP.
         // The names are crate::arch's, the machine's own.
         (Some("grub"), true) => n.grub_efi_packages.iter().copied().find(|p| has(p)),
-        (Some("grub"), false) => n.grub_bios_packages.iter().copied().find(|p| has(p)),
+        // PCLinuxOS's (told by nash, which only it has) is "grub2", the name
+        // of openSUSE's and Mageia's too, whose dumps name none.
+        (Some("grub"), false) => n
+            .grub_bios_packages
+            .iter()
+            .copied()
+            .find(|p| has(p))
+            .or_else(|| (has("nash") && has("grub2")).then_some("grub2")),
         (Some("systemd-boot"), _) => ["systemd-boot"].into_iter().find(|p| has(p)),
         (Some("refind"), _) => ["refind"].into_iter().find(|p| has(p)),
         (Some("limine"), _) => ["limine"].into_iter().find(|p| has(p)),
@@ -1798,7 +1820,9 @@ pub(crate) fn refind_json(sys: &Sys) -> Option<Value> {
 
 // --- Slackware: LILO, ELILO, mkinitrd, rc.d (boot/slackware.rs) -------------------
 
+mod mkinitrd_rh;
 mod slackware;
+pub(crate) use mkinitrd_rh::*;
 pub(crate) use slackware::*;
 
 #[cfg(test)]

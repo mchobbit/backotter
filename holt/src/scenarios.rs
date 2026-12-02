@@ -15,6 +15,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod mageia;
+mod pclinuxos;
 mod steamos;
 
 const MIB: usize = 1 << 20;
@@ -1166,6 +1167,7 @@ fn thin_lvm_tree() -> Tree {
         .file("/boot/efi/EFI/vanilla/mmx64.efi", vec![3u8; 200])
         .file("/boot/efi/EFI/vanilla/grub.cfg", format!("search.fs_uuid {boot} root \nset prefix=($root)'/grub'\nconfigfile $prefix/grub.cfg\n"))
         .file("/var/lib/dpkg/status", "Package: grub-efi-amd64-signed\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1+2.12+9+deb13u2\n\nPackage: shim-signed\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.47+15.8-1\n\nPackage: lvm2\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.03.31-2\n\nPackage: thin-provisioning-tools\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.1.0-4\n")
+        .file("/usr/sbin/update-initramfs", "")
         .file("/boot/grub/x86_64-efi/normal.mod", "x");
     t
 }
@@ -15700,7 +15702,8 @@ fn rawpart_tree() -> (Tree, Vec<u8>, Vec<u8>) {
             &format!("/sys/firmware/efi/efivars/SecureBoot-{}", crate::efi::GLOBAL),
             crate::efi::real::unhex("06000000 00"),
         )
-        .file("/var/lib/dpkg/status", "Package: grub-efi-amd64-bin\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.12-9\n");
+        .file("/var/lib/dpkg/status", "Package: grub-efi-amd64-bin\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.12-9\n")
+        .file("/usr/sbin/update-initramfs", "");
     (t, usr_a, verity_a)
 }
 

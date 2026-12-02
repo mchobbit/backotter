@@ -94,8 +94,9 @@ pub(crate) const X86_64: Names = Names {
         "grub-efi-arm64",
         "grub-x86_64-efi",
         "grub2-efi-x64",
-        // Mageia's (only Mageia has the name; its BIOS "grub2" is openSUSE's
-        // name too, so it isn't in grub_bios_packages).
+        // Mageia's and PCLinuxOS's (only they have the name; their BIOS
+        // "grub2" is openSUSE's name too, so it isn't in grub_bios_packages;
+        // detect_loader names PCLinuxOS's).
         "grub2-efi",
     ],
     grub_bios_packages: &["grub-pc", "grub-i386-pc"],

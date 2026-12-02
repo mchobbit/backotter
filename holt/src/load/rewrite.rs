@@ -1165,6 +1165,9 @@ impl Run<'_> {
         if let Some(g @ ("mkinitrd" | "geninitrd")) = generator {
             return self.check_slackware_initrd(c, layout, g);
         }
+        if generator == Some(crate::boot::MKINITRD_RH) {
+            return self.check_mkinitrd_rh(c, layout);
+        }
         if !initrd_mounts(c) {
             self.log += &format!(
                 "bko-holt rewrite: the initramfs doesn't mount {} (only /, /usr and x-initrd.mount ones); its images not checked for {}\n",
@@ -1218,7 +1221,9 @@ impl Run<'_> {
         }
     }
 
-    /// The initramfs images under /boot and the ESPs, to check; kdump's are
+    /// The initramfs images under /boot and the ESPs, to check; kdump's, and
+    /// the .old copies a generator's caller leaves (Gentoo's installkernel,
+    /// `PCLinuxOS`'s bootloader-config), which load doesn't remake, are
     /// logged and left out.
     fn initramfs_images(&mut self, layout: &Value) -> Vec<PathBuf> {
         let mut images: Vec<PathBuf> = Vec::new();
@@ -1252,6 +1257,15 @@ impl Run<'_> {
         }
         images.sort();
         images.dedup();
+        let (old, images): (Vec<PathBuf>, Vec<PathBuf>) = images
+            .into_iter()
+            .partition(|p| p.extension().is_some_and(|x| x == "old"));
+        for o in old {
+            let inside = o.to_string_lossy().trim_start_matches(self.t).to_string();
+            self.log += &format!(
+                "bko-holt rewrite: {inside}: the image a later one replaced, as restored; not checked\n"
+            );
+        }
         let (kdump, images): (Vec<PathBuf>, Vec<PathBuf>) = images.into_iter().partition(|p| {
             p.file_name()
                 .is_some_and(|n| is_kdump_image(&n.to_string_lossy()))
@@ -1301,6 +1315,113 @@ impl Run<'_> {
                 c.to,
                 kver.map(|k| format!(" ({k})")).unwrap_or_default()
             ));
+        }
+    }
+
+    /// Red Hat's mkinitrd's images (`PCLinuxOS`, docs/design/pclinuxos.md),
+    /// those load made again: each nash init must mount / as the new type,
+    /// and the image hold that type's module and the drivers of the disk /
+    /// is on here (or the kernel have them built in).  mkinitrd only warns
+    /// about a root device it can't find, so an image without its driver is
+    /// otherwise seen first at boot.  Read with the restored system's own
+    /// gzip and cpio, as Slackware's are.
+    fn check_mkinitrd_rh(&mut self, c: &Change, layout: &Value) {
+        if c.mount != "/" {
+            self.log += &format!(
+                "bko-holt rewrite: mkinitrd's image mounts / only; not checked for {}\n",
+                c.mount
+            );
+            return;
+        }
+        let images = self.initramfs_images(layout);
+        let root = std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .and_then(|t| {
+                mounts::parse_mountinfo(&t)
+                    .into_iter()
+                    .rfind(|m| m.target == self.t)
+            })
+            .and_then(|m| Path::new(&m.source).canonicalize().ok())
+            .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
+        let drivers = root
+            .as_deref()
+            .map(|r| super::mkinitrd_rh::disk_drivers(Path::new("/sys"), r))
+            .unwrap_or_default();
+        self.log += &format!(
+            "bko-holt rewrite: / is on {} here, whose drivers are {}\n",
+            root.as_deref().unwrap_or("a device that isn't known"),
+            if drivers.is_empty() {
+                "not known".to_string()
+            } else {
+                drivers.join(", ")
+            }
+        );
+        for k in super::mkinitrd_rh::kernels(layout).0 {
+            let inside = format!("/boot/initrd-{k}.img");
+            if !images.contains(&self.at(&inside)) {
+                self.errors
+                    .push(format!("{inside}: not there, or not a file, to check"));
+                continue;
+            }
+            let run = |what: &str| -> Result<String, String> {
+                let o = std::process::Command::new("chroot")
+                    .args([self.t, "/bin/sh", "-c", what, "sh", &inside])
+                    .output()
+                    .map_err(|e| format!("chroot {} /bin/sh: {e}", self.t))?;
+                if o.status.success() {
+                    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+                } else {
+                    Err(format!(
+                        "{inside}: {what}: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ))
+                }
+            };
+            let read = run("gzip -dcf -- \"$1\" | cpio -it --quiet").and_then(|list| {
+                Ok((
+                    list,
+                    run("gzip -dcf -- \"$1\" | cpio -i --quiet --to-stdout init")?,
+                ))
+            });
+            match read {
+                Ok((list, init)) => self.mkinitrd_rh_image(&k, &list, &init, c, &drivers),
+                Err(e) => self.errors.push(e),
+            }
+        }
+    }
+
+    /// `check_mkinitrd_rh` for kernel K's image: its file LIST, its INIT, and
+    /// the modules of this machine's drivers for the disk / is on.
+    fn mkinitrd_rh_image(
+        &mut self,
+        k: &str,
+        list: &str,
+        init: &str,
+        c: &Change,
+        drivers: &[String],
+    ) {
+        use super::mkinitrd_rh::{module_verdict, root_type_verdict};
+        let text = |f: &str| {
+            self.read_confined(&self.at(&format!("/lib/modules/{k}/{f}")))
+                .unwrap_or_default()
+        };
+        let (builtin, dep) = (text("modules.builtin"), text("modules.dep"));
+        let mut verdicts = vec![
+            root_type_verdict(init, &c.to),
+            module_verdict(&c.to, list, &builtin, &dep, true),
+        ];
+        verdicts.extend(
+            drivers
+                .iter()
+                .map(|d| module_verdict(d, list, &builtin, &dep, false)),
+        );
+        for v in verdicts {
+            match v {
+                Ok(l) => {
+                    self.log += &format!("bko-holt rewrite: /boot/initrd-{k}.img: {l}\n");
+                }
+                Err(e) => self.errors.push(format!("/boot/initrd-{k}.img: {e}")),
+            }
         }
     }
 
@@ -2494,6 +2615,127 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         assert!(run.errors.is_empty(), "{:?}", run.errors);
     }
 
+    /// The copies a kernel's tools leave of the image they replaced
+    /// (`PCLinuxOS`'s initrd-K.img.old, Gentoo's initramfs-K.img.old), which
+    /// load doesn't remake, are left out of the list with a log line each.
+    #[test]
+    fn old_copies_are_not_listed() {
+        let t = crate::testutil::TempDir::new("rewrite-old-list");
+        let root = t.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(format!("{root}/boot")).unwrap();
+        for n in [
+            "initrd-6.18.64-pclos1.img",
+            "initrd-6.18.64-pclos1.img.old",
+            "initramfs-7.1.4-gentoo.img.old",
+        ] {
+            std::fs::write(format!("{root}/boot/{n}"), "x").unwrap();
+        }
+        let mut run = Run {
+            t: &root,
+            log: String::new(),
+            errors: vec![],
+        };
+        let got = run.initramfs_images(&Value::Null);
+        assert_eq!(
+            got,
+            [PathBuf::from(format!(
+                "{root}/boot/initrd-6.18.64-pclos1.img"
+            ))]
+        );
+        for n in [
+            "initrd-6.18.64-pclos1.img.old",
+            "initramfs-7.1.4-gentoo.img.old",
+        ] {
+            assert!(
+                run.log
+                    .contains(&format!("/boot/{n}: the image a later one replaced")),
+                "{}",
+                run.log
+            );
+        }
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+    }
+
+    /// --reformat of pclinuxos-bios's XFS / to ext4: mkinitrd's image must
+    /// mount the new type (its nash init), and hold its module and this
+    /// machine's driver, or have them built in; the image made for XFS
+    /// fails.  A /home is not the image's to mount.
+    #[test]
+    fn mkinitrd_rh_images_are_read_back() {
+        let t = crate::testutil::TempDir::new("rewrite-mkinitrd-rh");
+        let root = t.path().to_string_lossy().into_owned();
+        let k = "6.18.64-pclos1";
+        std::fs::create_dir_all(format!("{root}/lib/modules/{k}")).unwrap();
+        std::fs::write(
+            format!("{root}/lib/modules/{k}/modules.builtin"),
+            "kernel/fs/ext4/ext4.ko\n",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{root}/lib/modules/{k}/modules.dep"),
+            "kernel/fs/xfs/xfs.ko.gz:\nkernel/drivers/block/virtio_blk.ko.gz:\n",
+        )
+        .unwrap();
+        let to_ext4 = Change {
+            from: "xfs".into(),
+            to: "ext4".into(),
+            folded: vec![],
+            ..change()
+        };
+        let drivers = ["virtio_blk".to_string(), "pcieportdrv".to_string()];
+        let check = |list: &str, ty: &str, c: &Change| {
+            let mut run = Run {
+                t: &root,
+                log: String::new(),
+                errors: vec![],
+            };
+            let init = format!("#!/bin/nash\nmkrootdev -t {ty} -o defaults,ro UUID=x\n");
+            run.mkinitrd_rh_image(k, list, &init, c, &drivers);
+            (run.log, run.errors)
+        };
+        let (log, errors) = check("lib/modules/K/virtio_blk.ko.gz\n", "ext4", &to_ext4);
+        assert!(errors.is_empty(), "{errors:?}");
+        for l in [
+            "its init mounts / as ext4",
+            "ext4 is built into its kernel",
+            "has virtio_blk",
+            "pcieportdrv: its kernel has no module of that name",
+        ] {
+            assert!(
+                log.contains(&format!("bko-holt rewrite: /boot/initrd-{k}.img: {l}")),
+                "{l}: {log}"
+            );
+        }
+        let (_, errors) = check("lib/modules/K/xfs.ko.gz\n", "xfs", &to_ext4);
+        assert_eq!(
+            errors,
+            [
+                format!("/boot/initrd-{k}.img: its init mounts / as xfs (mkrootdev -t), not ext4"),
+                format!(
+                    "/boot/initrd-{k}.img: has no virtio_blk module, and its kernel doesn't have it built in"
+                ),
+            ]
+        );
+        let home = Change {
+            mount: "/home".into(),
+            ..to_ext4
+        };
+        let layout =
+            crate::json::parse(r#"{"boot": {"initramfs": {"generator": "mkinitrd-rh"}}}"#).unwrap();
+        let mut run = Run {
+            t: &root,
+            log: String::new(),
+            errors: vec![],
+        };
+        run.check_initramfs(&home, &layout);
+        assert!(
+            run.errors.is_empty() && run.log.contains("mkinitrd's image mounts / only"),
+            "{} {:?}",
+            run.log,
+            run.errors
+        );
+    }
+
     /// An edited file is written in place: the same inode, so the
     /// restore's owner, mode, ACLs, `SELinux` label and other xattrs stay;
     /// its mode doesn't depend on the umask.
@@ -2574,7 +2816,10 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         assert_eq!(reformat::swap_files(&v, &c), ["/swap.img", "/var/swap2"]);
         assert!(reformat::remakes_swapfiles(&c));
         assert!(!reformat::remakes_swapfiles(&change()));
-        assert!(!reformat::remakes_swapfiles(&Change { to: "ext4".into(), ..to_btrfs() }));
+        assert!(!reformat::remakes_swapfiles(&Change {
+            to: "ext4".into(),
+            ..to_btrfs()
+        }));
     }
 
     /// A swap file of N pages of 4 KiB, its header mkswap's (v1, UUID, label).
@@ -2604,12 +2849,17 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let f = t.path().join("swap.img");
         std::fs::write(&f, swap_image(10, &uuid, "swaplbl")).unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let then =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::File::options()
             .write(true)
             .open(&f)
             .unwrap()
-            .set_times(std::fs::FileTimes::new().set_accessed(then).set_modified(then))
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(then)
+                    .set_modified(then),
+            )
             .unwrap();
         let ino = std::fs::metadata(&f).unwrap().ino();
         let p = f.to_str().unwrap().to_string();
@@ -2619,7 +2869,12 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             sizes.push(std::fs::metadata(&f).unwrap().len());
             ran.push(a.to_vec());
             if a[0] == "fallocate" {
-                std::fs::File::options().write(true).open(&f).unwrap().set_len(40960).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&f)
+                    .unwrap()
+                    .set_len(40960)
+                    .unwrap();
             }
             Ok(())
         };
@@ -2627,7 +2882,16 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let want: Vec<Vec<String>> = [
             vec!["chattr", "-c", "+C", &p],
             vec!["fallocate", "-l", "40960", &p],
-            vec!["mkswap", "-U", "5e5e5e5e-0000-4000-8000-000000000007", "-L", "swaplbl", "--pagesize", "4096", &p],
+            vec![
+                "mkswap",
+                "-U",
+                "5e5e5e5e-0000-4000-8000-000000000007",
+                "-L",
+                "swaplbl",
+                "--pagesize",
+                "4096",
+                &p,
+            ],
         ]
         .iter()
         .map(|a| a.iter().map(|x| (*x).to_string()).collect())
@@ -2644,7 +2908,11 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         // A failing step is an error.
         std::fs::write(&f, swap_image(10, &uuid, "")).unwrap();
         let e = remake_swapfile(&root, "/swap.img", state.path(), &mut |a: &[String]| {
-            if a[0] == "chattr" { Err("chattr: Operation not supported".into()) } else { Ok(()) }
+            if a[0] == "chattr" {
+                Err("chattr: Operation not supported".into())
+            } else {
+                Ok(())
+            }
         })
         .unwrap_err();
         assert_eq!(e, "chattr: Operation not supported");
@@ -2666,7 +2934,10 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             Ok(())
         })
         .unwrap();
-        assert_eq!(&ran[2][..3], ["mkswap", "-U", "11111111-1111-1111-1111-111111111111"]);
+        assert_eq!(
+            &ran[2][..3],
+            ["mkswap", "-U", "11111111-1111-1111-1111-111111111111"]
+        );
         assert_eq!(&ran[2][3..5], ["--pagesize", "4096"]);
         std::fs::write(&f, vec![0u8; 8192]).unwrap();
         let mut none = |_: &[String]| -> Result<(), String> { panic!("nothing runs") };

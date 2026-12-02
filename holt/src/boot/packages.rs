@@ -623,6 +623,12 @@ pub(crate) const PACKAGES: &[&str] = &[
     "bootloader-utils",
     "kernel-desktop-latest",
     "kernel-server-latest",
+    // PCLinuxOS's ("grub2", "grub2-efi", "efibootmgr", "bootloader-utils"
+    // and "mkinitrd" are above): nash, which mkinitrd's images have as their
+    // init.  Not its drakxtools-backend, which Mageia has, nor its kernels,
+    // whose names carry their version (kernel-V-pclosN).  A name no other
+    // guest has (docs/design/pclinuxos.md).
+    "nash",
 ];
 
 /// debconf answers from /var/cache/debconf/config.dat whose names start with

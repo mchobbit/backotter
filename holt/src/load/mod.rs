@@ -25,6 +25,7 @@ pub mod kdelinux;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
+pub mod mkinitrd_rh;
 pub mod ostree;
 pub mod plan;
 pub mod qubes;

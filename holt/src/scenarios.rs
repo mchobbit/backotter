@@ -15283,8 +15283,8 @@ fn btrfs_top_level_that_cant_fit() {
 
 /// KDE Linux (docs/design/kde-linux.md, K2): the `kdelinux` guest's shape,
 /// GPT with the installer's ESP and `KDELinux` root-x86-64 partition, the
-/// btrfs top level at /system, @system at /, /usr the erofs on loop0, the
-/// ESP at /boot behind gpt-auto's automount; two versions.  `esp_mounted`
+/// btrfs top level at /system, @system at /, /usr the erofs of the image
+/// file (no loop device), the ESP at /boot behind gpt-auto's automount; two versions.  `esp_mounted`
 /// false leaves /boot as the autofs alone (the automount expired and
 /// listing it didn't mount it).
 fn kdelinux_tree(esp_mounted: bool) -> Tree {
@@ -15363,11 +15363,6 @@ fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
     t.disk("nvme0n1", "259:0", &img, 512)
         .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 2048, 71680, &img)
         .partition("nvme0n1", "nvme0n1p2", "259:2", 2, 73728, 57311, &img)
-        .disk("loop0", "7:0", &vec![0u8; 65536], 512)
-        .file(
-            "/sys/block/loop0/loop/backing_file",
-            format!("/system/kde-linux_{}.erofs\n", kde::V2),
-        )
         .file("/sys/firmware/efi/fw_platform_size", "64\n")
         .file(&var("LoaderInfo"), utf16("systemd-boot 262.1"))
         .file(
@@ -15414,7 +15409,7 @@ fn kdelinux_guest() {
             .any(|x| x.get("subvol").and_then(Value::as_str) == Some("/@system"))
     );
     assert_eq!(s(&v, &["storage", "physical_root"]), "/system");
-    // erofs is pseudo: /usr is no layout mount; the overlay neither.
+    // /usr is a view of the image file: no layout mount; the overlay neither.
     let targets: Vec<&str> = arr(&v, &["storage", "mounts"])
         .iter()
         .map(|m| s(m, &["target"]))
@@ -15433,6 +15428,10 @@ fn kdelinux_guest() {
         s(&v, &["boot", "sysupdate", "kdelinux", "layout"]),
         "rootfsv3-etc-mstack"
     );
+    assert_eq!(
+        s(&v, &["boot", "sysupdate", "kdelinux", "usr_backing_file"]),
+        format!("/system/kde-linux_{}.erofs", crate::sysupdate::tests::V2)
+    );
     assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "prebuilt");
     assert_eq!(s(&v, &["boot", "initramfs", "in"]), "uki");
     assert_eq!(s(&v, &["boot", "loader", "name"]), "systemd-boot");
@@ -15446,9 +15445,146 @@ fn kdelinux_guest() {
     assert!(
         !w.iter()
             .filter_map(Value::as_str)
-            .any(|w| w.contains("automount") || w.contains("KDE Linux")),
+            .any(|w| w.contains("automount") || w.contains("KDE Linux") || w.contains("erofs")),
         "{w:?}"
     );
+}
+
+/// KDE Linux with /usr on a loop device (an initrd whose kernel or mount
+/// options make one): the same dump.
+#[test]
+fn kdelinux_loop_mounted_usr() {
+    use crate::sysupdate::tests as kde;
+    let image = format!("/system/kde-linux_{}.erofs", kde::V2);
+    let t = kdelinux_tree(true);
+    t.disk("loop0", "7:0", &vec![0u8; 65536], 512)
+        .file("/sys/block/loop0/loop/backing_file", format!("{image}\n"))
+        .file(
+            "/proc/self/mountinfo",
+            kde::KDE_MOUNTINFO
+                .replace("/dev/mapper/root", "/dev/nvme0n1p2")
+                .replace(" 0:37 /usr", " 7:0 /usr")
+                .replace(&format!("erofs /sysroot{image}"), "erofs /dev/loop0"),
+        );
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(crate::sysupdate::refusal(&v), None);
+    assert_eq!(
+        s(&v, &["boot", "sysupdate", "kdelinux", "usr_backing_file"]),
+        image
+    );
+    let paths: Vec<&str> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|x| s(x, &["path"]))
+        .collect();
+    assert_eq!(paths, ["/", "/@system/boot"]);
+    let w = arr(&v, &["warnings"]);
+    assert!(
+        !w.iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("KDE Linux") || w.contains("erofs")),
+        "{w:?}"
+    );
+}
+
+/// KDE Linux's /usr mount source isn't trusted: when the path isn't a plain
+/// erofs file reached without links or `..`, dump refuses.
+#[test]
+fn kdelinux_usr_source_is_validated() {
+    use crate::sysupdate::tests as kde;
+    // What's wrong, and how the tree is made so: the mount's source.
+    type Case = (&'static str, fn(&Tree, &str) -> String);
+    let image = format!("/system/kde-linux_{}.erofs", kde::V2);
+    let cases: [Case; 7] = [
+        ("missing", |t, i| {
+            std::fs::remove_file(t.p(i)).unwrap();
+            format!("/sysroot{i}")
+        }),
+        ("not an erofs", |t, i| {
+            std::fs::remove_file(t.p(i)).unwrap();
+            t.file(i, vec![2u8; 8192]);
+            format!("/sysroot{i}")
+        }),
+        ("a link", |t, i| {
+            std::fs::rename(t.p(i), t.p("/system/elsewhere")).unwrap();
+            t.symlink(i, "elsewhere");
+            format!("/sysroot{i}")
+        }),
+        ("under a link", |t, i| {
+            t.symlink("/sys-link", "system");
+            i.replace("/system/", "/sysroot/sys-link/")
+        }),
+        ("dotdot", |_, i| format!("/sysroot/srv/..{i}")),
+        ("relative", |_, i| i.trim_start_matches('/').to_string()),
+        ("not a prefix on a whole component", |_, i| {
+            format!("/sysroot2{i}")
+        }),
+    ];
+    for (what, f) in cases {
+        let t = kdelinux_tree(true);
+        let source = f(&t, &image);
+        t.file(
+            "/proc/self/mountinfo",
+            kde::KDE_MOUNTINFO
+                .replace("/dev/mapper/root", "/dev/nvme0n1p2")
+                .replace(
+                    &format!("erofs /sysroot{image}"),
+                    &format!("erofs {source}"),
+                ),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        assert!(
+            crate::sysupdate::refusal(&v)
+                .is_some_and(|r| r.contains("is not the erofs of an image file")),
+            "{what}: {:?}",
+            crate::sysupdate::refusal(&v)
+        );
+        assert!(
+            arr(&v, &["warnings"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with("/usr is an erofs")),
+            "{what}"
+        );
+    }
+}
+
+/// A file-backed erofs (no block device) is a view when its image is on a
+/// backed-up filesystem, at the path the mount names (a real /sysroot's
+/// file first: ostree's) or at that path on the running system (the
+/// initrd's /sysroot taken off); one on a tmpfs, or whose file isn't there,
+/// stays a layout mount and is warned about.  Only an erofs, and only with
+/// no block device.
+#[test]
+fn file_backed_erofs_view() {
+    let t = Tree::new("scn-erofs-file");
+    t.debian13();
+    let x = crate::probe::xfs::sample::image("bulk");
+    let img = crate::sysupdate::tests::erofs_image(4096);
+    t.disk("sdc", "8:32", &x, 4096)
+        .disk("sdd", "8:48", &vec![0u8; 1 << 20], 512)
+        .file("/srv/images/a.erofs", img.clone())
+        .file("/srv/images/b.erofs", img.clone())
+        .file("/srv/images/c.erofs", img.clone())
+        .file("/sysroot/ostree/d.erofs", img.clone())
+        .file("/dev/shm/e.erofs", img)
+        .file(
+            "/proc/self/mountinfo",
+            "26 1 8:32 / / rw,relatime shared:1 - xfs /dev/sdc rw\n27 26 0:30 / /dev/shm rw shared:2 - tmpfs tmpfs rw\n31 26 0:41 / /opt/a ro shared:3 - erofs /srv/images/a.erofs ro\n32 26 0:42 / /opt/b ro shared:4 - erofs /sysroot/srv/images/b.erofs ro\n33 26 8:48 / /opt/c ro shared:5 - erofs /srv/images/c.erofs ro\n34 26 0:43 / /opt/d ro shared:6 - erofs /sysroot/ostree/d.erofs ro\n35 26 0:44 / /opt/e ro shared:7 - erofs /dev/shm/e.erofs ro\n36 26 0:45 / /opt/f ro shared:8 - erofs /srv/images/gone.erofs ro\n37 26 0:46 / /opt/g rw shared:9 - fuse.x /srv/images/a.erofs rw\n",
+        );
+    let v = run(&t, true, FakeRunner::default());
+    let mut targets: Vec<&str> = arr(&v, &["storage", "mounts"])
+        .iter()
+        .map(|m| s(m, &["target"]))
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(targets, ["/", "/opt/c", "/opt/e", "/opt/f", "/opt/g"]);
+    let warned: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains(" is an erofs ("))
+        .map(|w| &w[..6])
+        .collect();
+    assert_eq!(warned, ["/opt/c", "/opt/e", "/opt/f"]);
 }
 
 /// The ESP's automount expired and listing /boot didn't mount it: warned

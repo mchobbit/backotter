@@ -7,7 +7,7 @@
 //! GPT partitions by `MatchPartitionType=` and their partition label), and
 //! reads every UKI an ESP-relative transfer installs (`.osrel`, every
 //! profile's `.cmdline` with its `usrhash=`, the boot counter in the file
-//! name, the addons in `<uki>.extra.d/` and `loader/addons/`).  KDE Linux
+//! name, the addons in the UKI's `.extra.d/` and `loader/addons/`).  KDE Linux
 //! (`kdelinux`) sits on top: its erofs image files on the btrfs top level,
 //! its etc-mstack `/etc` layers, the half versions, and the refusals of a
 //! layout bko-holt hasn't seen.  GNOME OS's own part (its raw verity
@@ -35,12 +35,6 @@ pub(crate) const DIRS: [&str; 4] = [
 /// The choices that rest on what the design marks *check*, in one place
 /// (docs/design/kde-linux.md, K1 settles them).
 pub(crate) mod checks {
-    /// The directory a per-UKI addon directory is named after: the UKI's
-    /// file name, or that name without its boot counter (KDE Linux's
-    /// factory tree has `kde-linux_V.efi.extra.d` beside `kde-linux_V+3.efi`,
-    /// [src] build.sh:145).  Which one systemd-stub reads is *check*: both
-    /// are looked for, the counted name first.
-    pub(crate) const EXTRA_D_BOTH_NAMES: bool = true;
     /// An image file is taken as read-only when its mode has no write bit.
     /// Whether sysupdate's `ReadOnly=yes` sets the mode or the immutable
     /// attribute is *check*; the attribute isn't read here.
@@ -476,8 +470,10 @@ pub(crate) struct Input<'a> {
     pub parts: Vec<Part>,
     /// The device a mount is of (report's `mount_dev`).
     pub device: &'a dyn Fn(&Mount) -> Option<String>,
-    /// A loop device's backing file, by the mount of it.
-    pub loop_backing: &'a dyn Fn(&Mount) -> Option<String>,
+    /// The image file a mount reads, as a path on the running system: its
+    /// loop device's backing file, or a file-backed erofs mount's own
+    /// (report's `image_file`).
+    pub image_file: &'a dyn Fn(&Mount) -> Option<String>,
     /// `LoaderEntrySelected`, the entry systemd-boot booted.
     pub entry_selected: Option<String>,
 }
@@ -745,7 +741,9 @@ pub(crate) struct UkiFile {
     pub sha256: Option<String>,
     pub uki: Option<crate::zfsbootmenu::Uki>,
     pub profiles: Vec<Profile>,
-    /// `<name>.extra.d`, as found (`checks::EXTRA_D_BOTH_NAMES`), and its files.
+    /// `<entry_id>.extra.d`, if there, and its files: the one directory
+    /// systemd-stub reads, named without the boot counter (262.1, measured
+    /// on K1).
     pub extra_d: Option<(String, Vec<Addon>)>,
     /// Its name less the counter is `LoaderEntrySelected`.
     pub selected: bool,
@@ -854,20 +852,17 @@ fn read_uki_file(
         .unwrap_or(&abs)
         .to_string();
     let rel_dir = path.rsplit_once('/').map_or("", |(d, _)| d).to_string();
-    let mut names = vec![format!("{}.extra.d", i.name)];
+    // systemd-stub strips the counter before it looks (262.1, measured on
+    // K1): a directory of the counted name is never read.
     let bare = counter(&i.name).0;
-    if checks::EXTRA_D_BOTH_NAMES && bare != i.name {
-        names.push(format!("{bare}.extra.d"));
-    }
-    let extra_d = names.into_iter().find_map(|n| {
-        let rel = if rel_dir.is_empty() {
-            n
-        } else {
-            format!("{rel_dir}/{n}")
-        };
-        sys.is_dir(&format!("{mount}/{rel}"))
-            .then(|| (rel.clone(), addon_dir(sys, mount, &rel)))
-    });
+    let rel = if rel_dir.is_empty() {
+        format!("{bare}.extra.d")
+    } else {
+        format!("{rel_dir}/{bare}.extra.d")
+    };
+    let extra_d = sys
+        .is_dir(&format!("{mount}/{rel}"))
+        .then(|| (rel.clone(), addon_dir(sys, mount, &rel)));
     let selected = inp
         .entry_selected
         .as_deref()
@@ -1151,19 +1146,20 @@ fn kdelinux_read(
             checks::KDE_VARIANTS.join(", ")
         ));
     }
-    // /usr: the erofs loop mount of <top>/kde-linux_<IMAGE_VERSION>.erofs.
+    // /usr: the erofs of <top>/kde-linux_<IMAGE_VERSION>.erofs, file-backed
+    // (K1) or by a loop device.
     let usr = inp
         .mounts
         .iter()
         .rev()
         .find(|m| m.target == "/usr" && m.fstype == "erofs");
-    let backing = usr.and_then(|m| (inp.loop_backing)(m));
+    let backing = usr.and_then(|m| (inp.image_file)(m));
     let top = backing.as_deref().and_then(|b| {
         let (dir, file) = b.rsplit_once('/')?;
         let want = booted.map(kde_image_name);
         if want.as_deref() != Some(file) {
             refusals.push(format!(
-                "KDE Linux's /usr is the loop mount of {b}, not of {} the booted version's image: a layout bko-holt hasn't seen",
+                "KDE Linux's /usr is the image file {b}, not {}, the booted version's image: a layout bko-holt hasn't seen",
                 want.unwrap_or_else(|| "kde-linux_<IMAGE_VERSION>.erofs".into())
             ));
         }
@@ -1173,7 +1169,7 @@ fn kdelinux_read(
         refusals.push(match usr {
             None => "this is KDE Linux, but /usr is not an erofs mount: a layout bko-holt hasn't seen".into(),
             Some(m) => format!(
-                "this is KDE Linux, but /usr ({}) is not a loop device with a backing file: a layout bko-holt hasn't seen",
+                "this is KDE Linux, but /usr ({}) is not the erofs of an image file found on the running system: a layout bko-holt hasn't seen",
                 m.source
             ),
         });

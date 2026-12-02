@@ -100,8 +100,8 @@ pub(crate) const PSEUDO: &[&str] = &[
     "overlay",
     "squashfs",
     // (erofs isn't here: an erofs view, KDE Linux's or GNOME OS's /usr, is
-    // left out by report::erofs_view, which sees the device under it; an
-    // erofs on a plain partition stays a layout mount.)
+    // left out by report::erofs_view, which sees the device or image file
+    // under it; an erofs on a plain partition stays a layout mount.)
     "fuse.lxcfs",
 ];
 

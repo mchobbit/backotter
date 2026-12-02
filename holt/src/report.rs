@@ -1181,20 +1181,82 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
     again
 }
 
-/// The mount a loop device's mount M is a view of, with its backing file:
-/// the deepest of the whole mount table holding that file, when it is one
-/// of LAYOUT (a filesystem the backup reads).  None for a mount that isn't
-/// of a loop device, an image deleted since `losetup` (`" (deleted)"`: no
-/// backup has its bytes), or one on a mount that isn't backed up (a tmpfs
-/// such as /dev/shm, which is pseudo): those mounts stay sources of their
-/// own.  The path is the kernel's (`d_path`, no symlinks); of several
-/// mounts at one target, the later (the one on top) holds it.
-fn loop_holder<'a>(ctx: &Ctx<'_>, m: &Mount, layout: &[&'a Mount]) -> Option<(&'a Mount, String)> {
-    let d = ctx.by_devno(&m.devno)?;
-    if d.b.kind != Kind::Loop {
+/// The image file a file-backed erofs mount M reads (Linux 6.12's
+/// `CONFIG_EROFS_FS_BACKED_BY_FILE`: no block device at all; KDE Linux's
+/// /usr), as a path on the running system.  The mount's source is the path
+/// given to mount(8), of the mounter's root: an initrd's /sysroot/system/X
+/// is the running /system/X.  The path as given is tried first (an ostree
+/// system has a real /sysroot), then with /sysroot taken off.  It is only a
+/// string, so it counts only when it is absolute, has no `.`, `..` or empty
+/// component, no part of it is a symlink, and the file there is a regular
+/// one with the erofs magic.
+fn erofs_image_file(sys: &Sys, ctx: &Ctx<'_>, m: &Mount) -> Option<String> {
+    // Anonymous device numbers (major 0) have no block device.
+    if m.fstype != "erofs" || !m.devno.starts_with("0:") || ctx.by_devno(&m.devno).is_some() {
         return None;
     }
-    let file = d.b.loop_backing_file.clone()?;
+    let is_image = |path: &str| {
+        let Some(rel) = path.strip_prefix('/') else {
+            return false;
+        };
+        let mut at = String::new();
+        for c in rel.split('/') {
+            if c.is_empty() || c == "." || c == ".." {
+                return false;
+            }
+            at.push('/');
+            at.push_str(c);
+            if sys.readlink(&at).is_some() {
+                return false;
+            }
+        }
+        sys.is_file(path) && erofs_magic(sys, path)
+    };
+    [Some(m.source.as_str()), m.source.strip_prefix("/sysroot")]
+        .into_iter()
+        .flatten()
+        .find(|p| is_image(p))
+        .map(str::to_string)
+}
+
+/// Whether the file at ABS has erofs's superblock magic (at 1024).
+fn erofs_magic(sys: &Sys, abs: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut b = [0u8; 4];
+    std::fs::File::open(sys.p(abs))
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(1024))?;
+            f.read_exact(&mut b)
+        })
+        .is_ok_and(|()| u32::from_le_bytes(b) == 0xe0f5_e1e2)
+}
+
+/// The image file the mount M reads: its loop device's backing file (the
+/// kernel's `d_path`, with `" (deleted)"` on one deleted since), or a
+/// file-backed erofs mount's own (`erofs_image_file`).
+fn image_file(sys: &Sys, ctx: &Ctx<'_>, m: &Mount) -> Option<String> {
+    match ctx.by_devno(&m.devno) {
+        Some(d) if d.b.kind == Kind::Loop => d.b.loop_backing_file.clone(),
+        Some(_) => None,
+        None => erofs_image_file(sys, ctx, m),
+    }
+}
+
+/// The mount that M, the mount of an image file (`image_file`), is a view
+/// of, with that file: the deepest of the whole mount table holding it,
+/// when it is one of LAYOUT (a filesystem the backup reads).  None for a
+/// mount of no image file, an image deleted since `losetup`
+/// (`" (deleted)"`: no backup has its bytes), or one on a mount that isn't
+/// backed up (a tmpfs such as /dev/shm, which is pseudo): those mounts stay
+/// sources of their own.  The path has no symlinks; of several mounts at
+/// one target, the later (the one on top) holds it.
+fn image_holder<'a>(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    m: &Mount,
+    layout: &[&'a Mount],
+) -> Option<(&'a Mount, String)> {
+    let file = image_file(sys, ctx, m)?;
     if file.ends_with(" (deleted)") || !file.starts_with('/') {
         return None;
     }
@@ -1212,30 +1274,34 @@ fn loop_holder<'a>(ctx: &Ctx<'_>, m: &Mount, layout: &[&'a Mount]) -> Option<(&'
 }
 
 /// The mounts of MOUNTS that are loop devices whose backing file is on
-/// another of them (`loop_holder`), with that mount: a filesystem image
+/// another of them (`image_holder`), with that mount: a filesystem image
 /// kept as a file, whose bytes a backup of the filesystem holding it
-/// already has.  (KDE Linux's /usr is one, though an erofs view isn't a
-/// layout mount anyway, `erofs_view`.)
-fn loop_aliases<'a>(ctx: &Ctx<'_>, mounts: &[&'a Mount]) -> Vec<(&'a Mount, &'a Mount, String)> {
+/// already has.  (An erofs view, KDE Linux's /usr, isn't a layout mount
+/// anyway, `erofs_view`.)
+fn loop_aliases<'a>(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    mounts: &[&'a Mount],
+) -> Vec<(&'a Mount, &'a Mount, String)> {
     mounts
         .iter()
         .filter_map(|m| {
-            let (holder, file) = loop_holder(ctx, m, mounts)?;
+            let (holder, file) = image_holder(sys, ctx, m, mounts)?;
             (!std::ptr::eq(holder, *m)).then_some((*m, holder, file))
         })
         .collect()
 }
 
 /// Whether the erofs mount M is a read-only view, never a filesystem load
-/// makes: a loop mount of an image file a backed-up filesystem holds (KDE
-/// Linux's /usr, of /system/kde-linux_V.erofs; docs/design/kde-linux.md), or
-/// an erofs on dm-verity (GNOME OS's /usr, whose partitions are taken raw,
-/// crate::rawpart).  LAYOUT is the non-erofs layout mounts.  Any other
+/// makes: the mount of an image file a backed-up filesystem holds, by a loop
+/// device or file-backed (KDE Linux's /usr, of /system/kde-linux_V.erofs;
+/// docs/design/kde-linux.md), or an erofs on dm-verity (GNOME OS's /usr,
+/// whose partitions are taken raw, crate::rawpart).  LAYOUT is the non-erofs layout mounts.  Any other
 /// erofs (on a disk partition, or an image on a tmpfs) stays a layout mount,
 /// as before erofs views were known, and is warned about.
-fn erofs_view(ctx: &Ctx<'_>, m: &Mount, layout: &[&Mount]) -> bool {
+fn erofs_view(sys: &Sys, ctx: &Ctx<'_>, m: &Mount, layout: &[&Mount]) -> bool {
     m.fstype == "erofs"
-        && (loop_holder(ctx, m, layout).is_some()
+        && (image_holder(sys, ctx, m, layout).is_some()
             || ctx
                 .by_devno(&m.devno)
                 .and_then(|d| d.b.dm_uuid.as_deref())
@@ -1393,7 +1459,7 @@ pub fn build_with(
     let layout_mounts: Vec<&Mount> = mountinfo
         .iter()
         .filter(|m| mounts::is_layout_mount(m))
-        .filter(|m| !erofs_view(&ctx, m, &non_erofs))
+        .filter(|m| !erofs_view(sys, &ctx, m, &non_erofs))
         .filter(|m| !of_raw(m))
         .collect();
     for m in layout_mounts.iter().filter(|m| m.fstype == "erofs") {
@@ -1405,7 +1471,7 @@ pub fn build_with(
     if mountinfo.iter().any(mounts::is_pmxcfs) {
         sys.warn("/etc/pve is Proxmox VE's pmxcfs (FUSE), not a file system to back up: its data is /var/lib/pve-cluster/config.db, a file on /, and comes back with /");
     }
-    let loop_mounts = loop_aliases(&ctx, &layout_mounts);
+    let loop_mounts = loop_aliases(sys, &ctx, &layout_mounts);
     let mounts_json: Vec<Value> = layout_mounts
         .iter()
         .map(|m| {
@@ -1564,11 +1630,8 @@ pub fn build_with(
                 })
             })
             .map(|m| m.target.clone());
-        let loop_backing = |m: &Mount| {
-            ctx.by_devno(&m.devno)
-                .filter(|d| d.b.kind == Kind::Loop)
-                .and_then(|d| d.b.loop_backing_file.clone())
-                .map(|f| f.trim_end_matches(" (deleted)").to_string())
+        let image = |m: &Mount| {
+            image_file(sys, &ctx, m).map(|f| f.trim_end_matches(" (deleted)").to_string())
         };
         let arch = crate::arch::machine(sys);
         let esps_now = mounted_esps(&ctx);
@@ -1582,7 +1645,7 @@ pub fn build_with(
                 xbootldr,
                 parts,
                 device: &mount_dev,
-                loop_backing: &loop_backing,
+                image_file: &image,
                 entry_selected: crate::efi::loader_entry_selected(sys),
             },
         )

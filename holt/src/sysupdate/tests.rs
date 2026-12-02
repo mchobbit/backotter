@@ -69,6 +69,13 @@ pub(crate) fn kde_uki(v: &str) -> Vec<u8> {
     )
 }
 
+/// LEN bytes that start as an erofs does (its magic at 1024).
+pub(crate) fn erofs_image(len: usize) -> Vec<u8> {
+    let mut b = vec![2u8; len];
+    b[1024..1028].copy_from_slice(&0xe0f5_e1e2_u32.to_le_bytes());
+    b
+}
+
 /// The tree a running KDE Linux shows (RootFSv3 with etc-mstack): V1 and
 /// V2, V2 booted and blessed, V1's UKI still `+3` as the installer named
 /// it, an `/etc/sysupdate.d` override keeping two versions.
@@ -88,8 +95,8 @@ pub(crate) fn kde_files(t: &Tree) {
             "/etc/sysupdate.d/50-root-x86-64-erofs.transfer",
             KDE_EROFS.replace("InstancesMax=4", "InstancesMax=2"),
         )
-        .file(&format!("/system/kde-linux_{V1}.erofs"), vec![1u8; 4096])
-        .file(&format!("/system/kde-linux_{V2}.erofs"), vec![2u8; 8192])
+        .file(&format!("/system/kde-linux_{V1}.erofs"), erofs_image(4096))
+        .file(&format!("/system/kde-linux_{V2}.erofs"), erofs_image(8192))
         .file(
             &format!("/system/kde-linux_{V1}.erofs.caibx"),
             vec![3u8; 64],
@@ -144,12 +151,13 @@ pub(crate) fn kde_files(t: &Tree) {
 }
 
 /// KDE Linux's mount table ([seen] the mount generator): / is @system, the
-/// top level at /system, /usr the erofs on loop0, /etc the overlay, the
+/// top level at /system, /usr the erofs of the
+/// image file itself (K1: no loop device, and the initrd's path), /etc the overlay, the
 /// ESP at /boot behind gpt-auto's automount.
 pub(crate) const KDE_MOUNTINFO: &str = "\
 26 1 0:30 /@system / rw,relatime shared:1 - btrfs /dev/mapper/root rw,compress=zstd:-4,subvolid=256,subvol=/@system
 27 26 0:30 / /system rw,nodev,relatime shared:2 - btrfs /dev/mapper/root rw,compress=zstd:-4,subvolid=5,subvol=/
-28 26 7:0 /usr /usr ro,relatime shared:3 - erofs /dev/loop0 ro,user_xattr,acl
+28 26 0:37 /usr /usr ro,relatime shared:3 - erofs /sysroot/system/kde-linux_202611270255.erofs ro,user_xattr,acl
 29 26 0:40 / /etc rw,relatime shared:4 - overlay overlay rw,lowerdir=/system/etc.mstack.v/etc_202611270255.mstack/layer@0,upperdir=/system/etc.mstack.v/etc_202611270255.mstack/rw/data,workdir=/system/etc.mstack.v/etc_202611270255.mstack/rw/work,redirect_dir=nofollow,uuid=on,metacopy=off,userxattr,index=off
 30 26 0:41 / /boot rw,relatime shared:5 - autofs systemd-1 rw,fd=50,pgrp=1,timeout=120,minproto=5,maxproto=5,direct
 31 30 259:1 / /boot rw,nosuid,nodev,noexec,relatime shared:6 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077
@@ -169,8 +177,10 @@ fn kde_input_read(t: &Tree, mountinfo: &str, esp: bool) -> Option<Dump> {
         "/dev/nvme0n1p1" => Some("nvme0n1p1".to_string()),
         _ => None,
     };
-    let backing =
-        |m: &Mount| (m.source == "/dev/loop0").then(|| format!("/system/kde-linux_{V2}.erofs"));
+    let backing = |m: &Mount| match m.source.as_str() {
+        "/dev/loop0" => Some(format!("/system/kde-linux_{V2}.erofs")),
+        s => s.strip_prefix("/sysroot").map(str::to_string),
+    };
     read(
         &sys,
         &Input {
@@ -181,7 +191,7 @@ fn kde_input_read(t: &Tree, mountinfo: &str, esp: bool) -> Option<Dump> {
             xbootldr: None,
             parts: Vec::new(),
             device: &device,
-            loop_backing: &backing,
+            image_file: &backing,
             entry_selected: Some(format!("kde-linux_{V2}.efi")),
         },
     )
@@ -337,6 +347,45 @@ fn specifiers_types_and_cmdline() {
 
 /// The addon reader takes a PE without `.linux`/`.initrd` (which
 /// `read_uki` refuses), and a file that isn't one is listed all the same.
+/// systemd-stub 262.1 reads only the counter-less `<uki>.efi.extra.d` of a
+/// counted UKI (measured on K1): dump records that one, never the counted
+/// directories, whether both exist or only those.
+#[test]
+fn extra_d_is_the_counterless_directory() {
+    let read_v1 = |bare: bool| {
+        let t = Tree::new("sysupdate-extra-d");
+        kde_files(&t);
+        let l = "/boot/EFI/Linux";
+        std::fs::remove_dir(t.p(&format!("{l}/kde-linux_{V1}.efi.extra.d"))).unwrap();
+        std::fs::rename(
+            t.p(&format!("{l}/kde-linux_{V1}+3.efi")),
+            t.p(&format!("{l}/kde-linux_{V1}+2-0.efi")),
+        )
+        .unwrap();
+        for c in ["+3", "+2-0", "+1-1"] {
+            t.file(
+                &format!("{l}/kde-linux_{V1}{c}.efi.extra.d/x.addon.efi"),
+                addon(&format!("bko.extra={c}")),
+            );
+        }
+        if bare {
+            t.file(
+                &format!("{l}/kde-linux_{V1}.efi.extra.d/x.addon.efi"),
+                addon("bko.extra=bare"),
+            );
+        }
+        let d = kde_input_read(&t, KDE_MOUNTINFO, true).unwrap();
+        let u = d.ukis.iter().find(|u| u.m.version == V1).unwrap().clone();
+        assert_eq!(u.name, format!("kde-linux_{V1}+2-0.efi"));
+        u.extra_d
+    };
+    let (path, files) = read_v1(true).unwrap();
+    assert_eq!(path, format!("EFI/Linux/kde-linux_{V1}.efi.extra.d"));
+    let got: Vec<Option<&str>> = files.iter().map(|a| a.cmdline.as_deref()).collect();
+    assert_eq!(got, [Some("bko.extra=bare")]);
+    assert_eq!(read_v1(false), None);
+}
+
 #[test]
 fn addons_read_by_the_section_reader() {
     let t = Tree::new("sysupdate-addon");
@@ -531,6 +580,7 @@ fn kdelinux_half_versions() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn kdelinux_refusals() {
     let refused = |t: &Tree, mi: &str, esp: bool| -> Vec<String> {
         kde_input_read(t, mi, esp)
@@ -581,8 +631,28 @@ fn kdelinux_refusals() {
     kde_files(&t);
     let r = refused(&t, KDE_MOUNTINFO, false);
     assert!(r.iter().any(|x| x.contains("no ESP is mounted")), "{r:?}");
-    // /usr not the erofs loop mount.
-    let mi = KDE_MOUNTINFO.replace(" erofs /dev/loop0", " ext4 /dev/vda3");
+    // /usr another version's image; an image file that isn't found; not an
+    // erofs at all.
+    let usr = format!(" erofs /sysroot/system/kde-linux_{V2}.erofs");
+    let mi = KDE_MOUNTINFO.replace(
+        &usr,
+        &format!(" erofs /sysroot/system/kde-linux_{V1}.erofs"),
+    );
+    let r = refused(&t, &mi, true);
+    assert!(
+        r.iter().any(|x| x.contains(&format!(
+            "/usr is the image file /system/kde-linux_{V1}.erofs, not kde-linux_{V2}.erofs"
+        ))),
+        "{r:?}"
+    );
+    let mi = KDE_MOUNTINFO.replace(&usr, " erofs /dev/vda3");
+    let r = refused(&t, &mi, true);
+    assert!(
+        r.iter()
+            .any(|x| x.contains("/usr (/dev/vda3) is not the erofs of an image file")),
+        "{r:?}"
+    );
+    let mi = KDE_MOUNTINFO.replace(&usr, " ext4 /dev/vda3");
     let r = refused(&t, &mi, true);
     assert!(
         r.iter().any(|x| x.contains("/usr is not an erofs mount")),
@@ -714,7 +784,7 @@ fn partition_targets_and_usrhash() {
             xbootldr: None,
             parts,
             device: &none,
-            loop_backing: &none,
+            image_file: &none,
             entry_selected: None,
         },
     )

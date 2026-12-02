@@ -13,7 +13,10 @@
 #   QUEUE_HOST=chopin.local cmp-run.sh TAG SLOTS
 #       works on that host's queue (over ssh), so both hosts share one;
 #   cmp-run.sh --reserve DISK_GIB MEM_GIB CMD ...
-#       runs CMD once its room is free, holding the room meanwhile;
+#       runs CMD once its room is free, holding the room meanwhile; with
+#       CMP_RESERVE_STOP=PATH, should PATH be there while it waits (the
+#       caller's stop file: bs2-host's RUN/stop), it leaves the line and
+#       exits 75 without running CMD;
 #   cmp-run.sh --reserve-ssd SSD_GIB MEM_GIB CMD ...
 #       the same for a CMD whose scratch is on the host's SSD (/bkoscratch),
 #       not in the RAM disk: it holds MEM_GIB of memory, none of the RAM disk,
@@ -579,6 +582,11 @@ if [ "${1:-}" = --reserve ] || [ "${1:-}" = --reserve-ssd ]; then
         fits "$cd" "$d" "$cm" "$m" || { echo "--reserve $d $m can never fit here (at most $cd $cm)" >&2; exit 1; }
     fi
     while :; do
+        if [ -n "${CMP_RESERVE_STOP:-}" ] && [ -e "$CMP_RESERVE_STOP" ]; then
+            if lock; then leave_line $$; unlock; fi
+            echo "cmp-run.sh: --reserve $d $m: stopped while waiting ($CMP_RESERVE_STOP is there): not run" >&2
+            exit 75
+        fi
         lock || { sleep 30; continue; }
         prune
         if read -r maxd maxm < <(budget) && read -r maxd maxm _ hotc < <(after_line $$ "$maxd" "$maxm") &&

@@ -1788,7 +1788,9 @@ def cmd_queue(a):
                 tier, path = job[:2]
                 # (In the RAM disk, or on /bkoscratch for a source over this host's RAM disk: reserve_words.)
                 res, where = reserve_words(path, a.disk, a.mem, int(tier) if tier in ("1", "2") else None)
-                env = dict(os.environ, WEAR_TAG=f"bs2:{a.run}:{os.path.basename(path)}")
+                # (CMP_RESERVE_STOP: a RUN/stop while it waits for its room ends it, exit 75,
+                # the case not run; unrowed() gives it its HARNESS row.)
+                env = dict(os.environ, WEAR_TAG=f"bs2:{a.run}:{os.path.basename(path)}", CMP_RESERVE_STOP=f"{rd}/stop")
                 if where == "ssd":
                     env.update(WEAR_SCRATCH="ssd", BS2_SSD_HELD="1" if tok else "")
                 r = subprocess.run([f"{WORK}/cmp-run.sh"] + res + ["sudo", "-E", os.path.join(HERE, "bs2-host"), "tier1", path,

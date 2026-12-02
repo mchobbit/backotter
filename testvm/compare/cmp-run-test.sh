@@ -61,6 +61,8 @@
 #     sensor is too hot) on an empty queue ends at once, by cmp-pop.sh
 #     --empty's peek, and the peek writes nothing (skipped on a host with no
 #     CPU or NVMe sensor).
+#  10 CMP_RESERVE_STOP: a --reserve waiting in line behind a held row ends,
+#     exit 75, once its stop file is there: out of the line, CMD not run.
 # Each case also checks that nothing went to stderr, the files are the same
 # inodes with the same owner, and no temporary file was left. One ok or FAIL
 # line per check; exit 1 if any FAILs.
@@ -484,6 +486,27 @@ else
     check "9: the same files, still m's" same_files
     check "9: no temporary files left" no_leftovers
 fi
+
+# 10: a --reserve waiting for its room ends when its caller's stop file
+# (CMP_RESERVE_STOP) appears: it used to wait on, its caller's stop or not
+# (bs2-host's queue workers, after RUN/stop).
+fresh m
+sleep 600 & hold10=$! pids+=("$hold10")
+printf '%s 9999 0 - reserve held by the test\n' "$hold10" | dd of="$D/.reserve" conv=nocreat,notrunc oflag=append status=none
+CMP_LEDGER_DIR="$D" WEAR_LOG=off CMP_RESERVE_STOP="$T/stop.10" timeout 100 "$CMP_RUN" --reserve 0.1 0.1 \
+    sh -c ': >"$1"' sh "$T/ran.10" 2>"$T/err.10" &
+p10=$! pids+=("$p10")
+check "10: the --reserve waits in line" until_true 20 waiter
+: >"$T/stop.10"
+s10=$SECONDS; wait "$p10"; r10=$? d10=$((SECONDS - s10))
+check "10: it ends once its stop file is there: exit 75, not $r10 (124: waited on), within a poll ($d10 s)" \
+    test "$r10/$((d10 <= 40))" = 75/1
+check "10: CMD wasn't run" test ! -e "$T/ran.10"
+check "10: it left the line" test ! -s "$D/.reserve.wait"
+check "10: it said why on stderr" grep -q "stopped while waiting ($T/stop.10 is there): not run" "$T/err.10"
+kill "$hold10"
+check "10: the same files, still m's" same_files
+check "10: no temporary files left" no_leftovers
 
 ((fails == 0)) && echo "cmp-run-test: all passed" || echo "cmp-run-test: $fails FAILed"
 ((fails == 0))

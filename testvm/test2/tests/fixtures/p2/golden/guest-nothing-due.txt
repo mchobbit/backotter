@@ -1,3 +1,2 @@
-GuestTest2: nothing due (99 current); base BASE
-note: not in any spec: qubes43
+GuestTest2: nothing due (100 current); base BASE
 sweep: SweepTest2 never ran, due now

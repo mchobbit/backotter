@@ -247,7 +247,7 @@ mkdir -p $M && mount -o ro /dev/mapper/qubes_dom0-root $M || exit 1
 while read -r spec file _; do case $file in /boot|/boot/efi) mount -o ro "$(findfs "$spec")" "$M$file" || exit 1 ;; esac; done < $M/etc/fstab
 for x in dev proc sys run; do mount --rbind /$x $M/$x || exit 1; done
 mount --bind /mnt/share $M/mnt || exit 1
-chroot $M /mnt/bko-holt dump; s=$?
+chroot $M /mnt/bko-holt dump --only-disk vdb; s=$?
 umount -R $M >/dev/null 2>&1; vgchange -an qubes_dom0 >/dev/null 2>&1; cryptsetup close "$N" >/dev/null 2>&1
 exit $s'
 
@@ -420,7 +420,7 @@ phase_source() {
         [[ $KIND == qubes ]] && how="bko-qubes-check.service: $(grep -c '^BKO-QUBES-CHECK .* PASS' "$R/logs/source-check.log") items PASS, $(grep '^BKO-QUBES-CHECK DONE' "$R/logs/source-check.log")"
         ok "source boots ($how)"
     else bad "source boots (logs/source-*)"; return; fi
-    if offline_dump "$SRC" "$R/dumps/src.json" src; then ok "dump of the source's disks (bko-holt dump --disk, in the rescuer)"; else bad "dump of the source's disks: $(tail -1 "$R/logs/dump-src.err")"; return; fi
+    if offline_dump "$SRC" "$R/dumps/src.json" src; then ok "dump of the source's disks (bko-holt dump $([[ $KIND == qubes ]] && echo "--only-disk vdb, in dom0's root in" || echo "--disk, in") the rescuer)"; else bad "dump of the source's disks: $(tail -1 "$R/logs/dump-src.err")"; return; fi
     cp "$R/dumps/src.json" "$S/layout.json"
 }
 

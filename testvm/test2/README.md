@@ -24,7 +24,7 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `HoltTest2All` | all 92 sources and their 9 variant cells, fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
-| `GuestTest2All` | the graded audit: all 99 guests fresh, sha256 identity | runs them all anyway |
+| `GuestTest2All` | the graded audit: all 100 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
 | `ImgTest2 [PLAT...] [release] [stale]` | images built since their PASS and owed panels, or those platforms fresh; `release` requires the panel | one line |
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
@@ -39,10 +39,11 @@ gives it its golden plan (a source with no corpus dump is a golden_plans
 failure).
 So too, since 2026-11-18, alpine324-uefi, alpine324-lvm, alpine324-luks,
 openbsd8-crypt and truenas25-mirror: GuestTest2 guests, no HoltTest2 sources until
-their dumps are in holt/tests/corpus (its README, "Adding a source").  qubes43 and
-uc24-fde are in neither yet: qubes43 needs a console probe of its own (qubes.md) and
-a HoltTest1 run's dump, uc24-fde a vm-run-options with its TPM and variables and
-ht1.sh's same-machine boot (ubuntu-core.md U6).
+their dumps are in holt/tests/corpus (its README, "Adding a source").  So too, since 2026-12-02, qubes43:
+a GuestTest2 guest (a console probe: `guest/probe-qubes.sh`, the check boot of
+qubes.md; `--try` and the update round never), no HoltTest2 source until a HoltTest1
+run's dump.  uc24-fde is in neither yet: it needs a vm-run-options with its TPM and
+variables and ht1.sh's same-machine boot (ubuntu-core.md U6).
 
 `WORD All` is the same as `WORDAll`, and `HoltTest2 D` or `HoltTest2 2D` the same as
 `HoltTest2D`; `HoltTest2 --holt-bin DIR` tests a ready bko-holt set (DIR/bko-holt,
@@ -544,6 +545,7 @@ classes it.  A `--try` cell whose last `--try` is over 7 days old is due
 sculpt2610 runs `guest/update-sculpt.sh` (`testvm/sculpt-update` under the round's shared fleet lock, no
 `--publish`: run `vm-store publish sculpt2610` on Chopin after the round); its console probe also runs
 `sculpt-update --check`, whose "newer image" or "newer release" is a note of `image:current`, never a FAIL.
+qubes43's probe does the same with `make-qubes.sh --check` (the pinned ISO against the mirror's newest stable 4.x).
 A guest cell keys only what its guest runs (`guest/spec.json`): `update/in-guest.sh` by its
 `# t2-section:` markers, the prologue and the guest's own sections (`in-guest.sh#Linux.apt`).
 A section holds only code its guests alone run: every test that picks one (an if or elif

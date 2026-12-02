@@ -2,7 +2,7 @@
 forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a default root.
 
     w = World(tmpdir)            the checkout: 47 SticTest checks, 92 HoltTest sources and 9
-                                 variants, 13 gate cells, 99 guests, 7 images, with the real classes.json,
+                                 variants, 13 gate cells, 100 guests, 7 images, with the real classes.json,
                                  estimates.tsv, drive.py, affected.sh and ram-sizes.tsv
     w.facts()                    {host: facts}, as facts_host.py gives them
     w.ctx(rows, facts=..., **options)   a plan.Ctx
@@ -60,20 +60,22 @@ PM = {"apt": "debian12 debian13 debian13-stack debian13-zfs devuan6 mint22 mx25 
 REG_GUESTS_GUIX_LUKS = ["guix15-luks"]
 # guix15-lvm and guix15-zfs (2026-12-02, docs/design/guix.md "guix15-lvm and guix15-zfs"): the same.
 REG_GUESTS_GUIX_NEW = ["guix15-lvm", "guix15-zfs"]
+# qubes43 (2026-12-02, docs/design/qubes.md F3): GuestTest2's only (GUEST_ONLY), a console probe.
+REG_GUESTS_QUBES = ["qubes43"]
 # The guests registered on 2026-11-18 (the user's "add HoltTest2 and GuestTest2 to this loop"):
 # all eleven are GuestTest2's; guix15, guix15-bios, kali, leap16, truenas25 and uc24 are
 # HoltTest2 sources too, and GUEST_ONLY's aren't yet (no corpus dump: holt/tests/corpus/README.md).
 REG_GUESTS = ("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-bios kali leap16 openbsd8-crypt "
               "truenas25 truenas25-mirror uc24").split()
-GUEST_ONLY = ("alpine324-uefi", "alpine324-lvm", "alpine324-luks", "openbsd8-crypt", "truenas25-mirror")
-GUESTS += REG_GUESTS + REG_GUESTS_GUIX_LUKS + REG_GUESTS_GUIX_NEW
-UEFI |= set("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-luks guix15-lvm guix15-zfs kali leap16 truenas25 uc24".split())
+GUEST_ONLY = ("alpine324-uefi", "alpine324-lvm", "alpine324-luks", "openbsd8-crypt", "truenas25-mirror", "qubes43")
+GUESTS += REG_GUESTS + REG_GUESTS_GUIX_LUKS + REG_GUESTS_GUIX_NEW + REG_GUESTS_QUBES
+UEFI |= set("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-luks guix15-lvm guix15-zfs kali leap16 truenas25 uc24 qubes43".split())
 NEW_GUESTS |= set("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-bios guix15-luks guix15-lvm guix15-zfs kali leap16 openbsd8-crypt uc24".split())
 PM["apk"] += " alpine324-uefi alpine324-lvm alpine324-luks"
 PM["apt"] += " kali"
 PM["zypper"] += " leap16"
 PM["OpenBSD"] += " openbsd8-crypt"
-PM.update({"Guix": "guix15 guix15-bios guix15-luks guix15-lvm guix15-zfs", "truenas": "truenas25 truenas25-mirror", "snap": "uc24"})
+PM.update({"Guix": "guix15 guix15-bios guix15-luks guix15-lvm guix15-zfs", "truenas": "truenas25 truenas25-mirror", "snap": "uc24", "Qubes": "qubes43"})
 PM_OF = {g: pm for pm, gs in PM.items() for g in gs.split()}
 LINUX_PMS = ("apt", "dnf", "pacman", "zypper", "xbps", "apk", "moss", "rpm-ostree", "portage", "abroot", "tukit", "eopkg", "slackpkg")
 SECTION = {"rpm-ostree": "ostree"}          # in-guest.sh's Linux.NAME, where it isn't the pm's
@@ -192,7 +194,7 @@ class World:
         write(r, "testvm/update/in-guest.sh", self.in_guest_text())
         for rel in ("testvm/vm-update", "testvm/compare/boot-state.sh", "testvm/make-fixture.sh", "testvm/test2/guest/job.sh",
                     "testvm/test2/guest/check-image.sh", "testvm/test2/guest/check-after.sh", "testvm/test2/guest/new-guest.sh",
-                    "testvm/test2/guest/probe-redox.sh", "testvm/test2/guest/probe-sculpt.sh", "testvm/test2/t2lib/guest_judge.py",
+                    "testvm/test2/guest/probe-redox.sh", "testvm/test2/guest/probe-sculpt.sh", "testvm/test2/guest/probe-qubes.sh", "testvm/test2/t2lib/guest_judge.py",
                     "testvm/test2/img/boot.sh", "stick/boot-test.py", "testvm/holttest1d/img-boot.py"):
             write(r, rel, f"# fixture {rel}\n")
         for p_ in PLATS:
@@ -275,7 +277,9 @@ class World:
                            "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": False},
                  "sculpt": {"harness": ["testvm/test2/guest/job.sh", "testvm/test2/guest/probe-sculpt.sh",
                                         "testvm/sculpt-check.sh"],
-                            "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": True}}   # sculpt-update
+                            "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": True},   # sculpt-update
+                 "qubes": {"harness": ["testvm/test2/guest/job.sh", "testvm/test2/guest/probe-qubes.sh"],
+                           "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": False}}
         entries = {}
         for g in GUESTS:
             if g == "freebsd15-builder":
@@ -286,7 +290,7 @@ class World:
             if pm in LINUX_PMS:
                 e["harness"] = ["testvm/update/in-guest.sh#Linux.common", f"testvm/update/in-guest.sh#Linux.{SECTION.get(pm, pm)}",
                                 "testvm/compare/boot-state.sh"]
-            elif pm not in ("Redox", "Sculpt"):
+            elif pm not in ("Redox", "Sculpt", "Qubes"):
                 e["harness"] = [f"testvm/update/in-guest.sh#{pm}"]
             if g in NEW_GUESTS:
                 e.setdefault("harness", []).append("testvm/test2/guest/new-guest.sh")
@@ -296,6 +300,8 @@ class World:
                 e["kind"] = "redox"
             if pm == "Sculpt":
                 e["kind"] = "sculpt"
+            if pm == "Qubes":
+                e["kind"], e["ram_gib"], e["memory"] = "qubes", 4, 10240
             if pm == "truenas":     # a probe boot only: no in-guest.sh, no update (docs/design/truenas.md)
                 e["kind"], e["update"], e["harness"] = "probe", False, ["testvm/compare/boot-state.sh"]
             entries[g] = e

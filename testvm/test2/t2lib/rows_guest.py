@@ -281,6 +281,8 @@ def judge_job(guest, mode, result, out, entry, policy, classed, updates, rc, sto
             add({"new:probe": J.probe_need(secs)})
             if entry.get("kind") == "sculpt":   # sculpt-update --check: a stale image or a new release is a note
                 add({"image:current": J.update_check_need(secs)})
+            if entry.get("kind") == "qubes":   # make-qubes.sh --check: the same of its pinned ISO
+                add({"image:current": J.release_check_need(secs)})
         return needs, details, harness_why, hook_failed
 
     if mode == "console-update":   # update-sculpt.sh: sculpt-update, which boots its update before it merges

@@ -254,6 +254,7 @@ guest	guest:redox	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for chec
 guest	guest:rocky10	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:rocky10-lvm	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:rocky10-raid5	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
+guest	guest:qubes43	4.50	270	0.00	-	qubes.md Q1: the check boot ~3 min on Cage (2026-11-14) + ~1.5 for dom0's login, shutdown and --check (no GuestTest2 run yet, est.)
 guest	guest:sculpt2610	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:solus49	2.00	120	0.00	-	solus.md S1: vm-update --try 51 s on chopin (0.85, nothing to upgrade) + 0.5 for checks + ~0.65 toward a new guest's smoke backup, until measured (est.)
 guest	guest:slackware15	12.00	720	0.00	-	slackware.md S4: no vm-update --try yet (est.): slackpkg's first upgrade-all takes 15.0's patches since 2022, a kernel among them (~10 min, gentoo's 283 s --try doubled), + 0.5 for checks + 1.5 for a new guest's smoke backup

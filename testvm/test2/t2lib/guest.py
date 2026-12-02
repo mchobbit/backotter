@@ -72,7 +72,7 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-KIND_MODE = {"ssh": "try", "probe": "probe", "redox": "console", "sculpt": "console"}
+KIND_MODE = {"ssh": "try", "probe": "probe", "redox": "console", "sculpt": "console", "qubes": "console"}
 # An update round's job: vm-update's real form, but for Sculpt (no SSH) testvm/sculpt-update
 # (guest/update-sculpt.sh), which boots its update before it merges.
 KIND_UPDATE_MODE = {"sculpt": "console-update"}

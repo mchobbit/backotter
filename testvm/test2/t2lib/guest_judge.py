@@ -1701,7 +1701,7 @@ def new_guest_needs(sec, checks):
 
 
 def probe_need(sec):
-    """new:probe of a console guest (probe-redox.sh, probe-sculpt.sh)."""
+    """new:probe of a console guest (probe-redox.sh, probe-sculpt.sh, probe-qubes.sh)."""
     p = [x.strip() for x in sec.cmd("probe") or () if x.strip()]
     if any(x == "ok" for x in p):
         return Need("PASS")
@@ -1729,6 +1729,26 @@ def update_check_need(sec):
     if rc == 11:
         return Need("PASS", f"a newer Sculpt release is out, a new guest's job ({said})"[:200])
     return skip(f"sculpt-update --check {lines[0] if m else 'said nothing'}" + (f": {said}" if said else ""))
+
+
+def release_check_need(sec):
+    """image:current of Qubes OS (probe-qubes.sh's `make-qubes.sh --check`, read only): a finding,
+    never a FAIL.  PASS: the guest's pinned ISO is the newest stable 4.x; PASS with a note: exit 10, a
+    newer point release of its 4.N is out (a reinstall: docs/design/qubes.md Decision 5), or exit 11, a
+    newer 4.N (a new guest's job); SKIP: the check didn't run or couldn't tell (the index unreachable)."""
+    lines = [x.strip() for x in sec.cmd("update-check") or () if x.strip()]
+    if not lines:
+        return skip("no make-qubes.sh --check ran")
+    m = UPDATE_CHECK_EXIT.match(lines[0])
+    rc = int(m.group(1)) if m else None
+    said = re.sub(r"^make-qubes: ", "", lines[-1]) if len(lines) > 1 else ""
+    if rc == 0:
+        return Need("PASS")
+    if rc == 10:
+        return Need("PASS", f"stale: a newer Qubes point release is out, a reinstall's job ({said})"[:200])
+    if rc == 11:
+        return Need("PASS", f"a newer Qubes release is out, a new guest's job ({said})"[:200])
+    return skip(f"make-qubes.sh --check {lines[0] if m else 'said nothing'}" + (f": {said}" if said else ""))
 
 
 # --- step 5: the log sweep --------------------------------------------------------------------------
@@ -2082,7 +2102,7 @@ def only_fail_needs(needs):
 
 # --- step 6: grades -----------------------------------------------------------------------------------
 
-OFFLINE = ("redox", "sculpt2610")
+OFFLINE = ("redox", "sculpt2610", "qubes43")
 
 
 def grade(guest, row, has_check, backup_ok, generation_pass):

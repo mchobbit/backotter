@@ -55,7 +55,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 104)   # 99, and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 105)   # 100, and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         self.assertEqual(sorted(self.sf.data["excluded"]), ["freebsd15-builder", "omnios58", "omnios58-mirror"])
         self.assertEqual(self.sf.data["excluded"]["freebsd15-builder"], "a build helper")
@@ -98,6 +98,9 @@ class Spec(unittest.TestCase):
         self.assertEqual(self.sf.entry("sculpt2610")["kind"], "sculpt")
         self.assertIs(self.sf.entry("sculpt2610").get("update", True), True)   # sculpt-update, in any round
         self.assertIn("testvm/test2/guest/update-sculpt.sh", self.sf.entry("sculpt2610")["harness"])
+        q = self.sf.entry("qubes43")       # dom0 has no network: a console probe, refreshed by a reinstall (docs/design/qubes.md)
+        self.assertEqual((q["kind"], q["update"], q["timeout_s"]), ("qubes", False, 7200))
+        self.assertIn("testvm/test2/guest/probe-qubes.sh", q["harness"])
         d = self.sf.entry("dragonfly6")
         self.assertEqual((d["cpus"], d["memory"], d["timeout_s"]), (4, 6144, 7200))
         self.assertEqual(self.sf.entry("manjaro")["checks"]["kernels_max"], 3)
@@ -767,6 +770,7 @@ class Pool(unittest.TestCase):
         self.assertEqual(guest.mode_of({"kind": "probe"}), "probe")
         self.assertEqual(guest.mode_of({"kind": "redox"}), "console")
         self.assertEqual(guest.mode_of({"kind": "sculpt"}), "console")
+        self.assertEqual(guest.mode_of({"kind": "qubes"}), "console")
         self.assertEqual(guest.mode_of({"kind": "ssh"}, update=True), "update")
         self.assertEqual(guest.mode_of({"kind": "probe"}, update=True), "update")
         self.assertEqual(guest.mode_of({"kind": "sculpt"}, update=True), "console-update")
@@ -1891,14 +1895,14 @@ class Rows(unittest.TestCase):
         self.assertEqual(r["needs"]["try"], "SKIP")
         self.assertNotIn("image:current", r["needs"])   # sculpt-update --check is Sculpt's alone
 
-    def sculpt(self, probe, mode="console", rc=0, **res):
+    def sculpt(self, probe, mode="console", rc=0, name="sculpt2610", **res):
         for n in ("before", "after"):
             os.remove(os.path.join(self.out, f"hook-{n}.out"))
         if probe is not None:
             self.log("hook-probe.out", probe)
         if res.pop("result", True):   # (result=False: no result.json)
-            self.result(guest="sculpt2610", mode=mode, rc=rc, hooks={}, **res)
-        return rows_guest.build(["--guest", "sculpt2610", "--run", "t2v-x", "--out", self.out, "--mode", mode, "--rc", str(rc),
+            self.result(guest=name, mode=mode, rc=rc, hooks={}, **res)
+        return rows_guest.build(["--guest", name, "--run", "t2v-x", "--out", self.out, "--mode", mode, "--rc", str(rc),
                                  "--cells", self.cells], HC(self.work, self.hroot))
 
     def test_sculpt_console_check_current(self):
@@ -1920,6 +1924,24 @@ class Rows(unittest.TestCase):
         self.setUp()
         r = self.sculpt("=== cmd probe\nok\n=== end\n")       # an older probe: no check section
         self.assertEqual(r["needs"]["image:current"], "SKIP")
+
+    def test_qubes_console_check(self):
+        """qubes43: probe-qubes.sh's boot check is new:probe, make-qubes.sh --check image:current's note."""
+        for body, want, verdict, said in (
+                ("ok\n=== cmd update-check\nexit 0\nmake-qubes: CURRENT: R4.3.2", ("PASS", "PASS"), "PASS", None),
+                ("ok\n=== cmd update-check\nexit 10\nmake-qubes: NEWER: R4.3.3 is out", ("PASS", "PASS"), "PASS", "R4.3.3 is out"),
+                ("ok\n=== cmd update-check\nexit 1\nmake-qubes: CANNOT TELL: x", ("PASS", "SKIP"), "PASS", None),
+                ("make-qubes.sh --check-only exit 1, BKO-QUBES-CHECK DONE FAIL\n=== cmd update-check\nexit 0\nx", ("FAIL", "PASS"), "FAIL", None)):
+            r = self.sculpt(f"=== cmd probe\n{body}\n=== end\n", name="qubes43")
+            self.assertEqual((r["needs"]["new:probe"], r["needs"]["image:current"]), want, body)
+            self.assertEqual(r["verdict"], verdict, body)
+            self.assertIs(r["extra"]["try_ran"], False)
+            if said:
+                self.assertIn(said, r["extra"]["notes"]["image:current"])
+            self.setUp()
+        # a host that can't run Xen nested: no hook-probe.out, a harness fault, not the guest's FAIL
+        r = self.sculpt(None, name="qubes43", rc=2, result=False)
+        self.assertEqual(r["verdict"], "HARNESS")
 
     def test_sculpt_update_merged(self):
         r = self.sculpt(None, mode="console-update", merged=True, generation_before="g0", generation_after="g1",

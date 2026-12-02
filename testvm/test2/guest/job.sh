@@ -2,7 +2,7 @@
 # GuestTest2's job on a host (contract 2.1): guest/job.sh MODE GUEST RUN ATTEMPT OUT, under
 # cmp-run.sh --reserve, from the run's private copy (update: from the synced tree).
 #   MODE    try (vm-update --try), probe (--probe), update (the real form, with --merge-gate)
-#           or console (redox and sculpt2610: no SSH); console-update (sculpt2610 in an update round:
+#           or console (redox, sculpt2610 and qubes43: no SSH); console-update (sculpt2610 in an update round:
 #           update-sculpt.sh, testvm/sculpt-update in vm-update's place)
 #   OUT     this attempt's records: HOST_ROOT/runs/RUN[-rA]/guest/GUEST
 # It composes the hook files, runs vm-update, keeps a failed run's state, and writes the row
@@ -109,6 +109,7 @@ console)
     case $G in
     redox) probe=$here/probe-redox.sh ;;
     sculpt*) probe=$here/probe-sculpt.sh ;;
+    qubes*) probe=$here/probe-qubes.sh ;;
     *) echo "job.sh: no console probe for $G" >&2; rc=1 ;;
     esac
     if [[ -n $probe ]]; then

@@ -10,9 +10,20 @@
 # makes revisions on purpose; then a boot runs the check.
 #
 # Usage: ./make-qubes.sh [--iso-dir DIR] [--check-only] qubes43 WORK_DIR
+#        ./make-qubes.sh --check
 #   e.g. ./make-qubes.sh --iso-dir /bkoscratch/rebuild-inputs/qubes43 qubes43 vms/qubes43
 #   --check-only   only the check boot (below) of the guest already in
-#                  WORK_DIR, on a throwaway overlay; rebuild-one.sh's boot check
+#                  WORK_DIR, on a throwaway overlay (QEMU's -snapshot, so in
+#                  $TMPDIR); rebuild-one.sh's boot check, and GuestTest2's
+#                  (test2/guest/probe-qubes.sh, a WORK_DIR of links in RAM)
+#   --check        only say whether the pinned release is the newest stable 4.x
+#                  on the mirror (qubes/release-check.py reads its index; needs
+#                  curl, writes nothing), and exit: 0 it is, 10 a newer point
+#                  release of 4.3 is out (reinstall: Decision 5), 11 a newer
+#                  4.x is out (a new guest's job; 10 wins when both hold, and
+#                  the line says both), 1 it can't tell (no index, or one that
+#                  doesn't list the pinned ISO).  QUBES_ISO_INDEX: another
+#                  index URL (tests: file://...)
 #
 # The inputs, looked for in DIR (default WORK_DIR), none downloaded here
 # (from mirrors.edge.kernel.org/qubes/iso/ and keys.qubes-os.org):
@@ -76,6 +87,7 @@
 #                         q35 with kernel-irqchip=split, amd-iommu,
 #                         ICH9-LPC.disable_s3=1 (else OVMF's ACPI NVS at 8-9 MiB
 #                         clashes with the PV dom0 kernel), no NIC
+#   no-ssh                that dom0 has no network, so vm-update refuses it
 #
 # The guest: 64 GiB disk, 10 GiB RAM, 4 CPUs; dom0 has no network (Qubes gives
 # NICs to sys-net, which here has none), so no SSH: the serial console only.
@@ -98,21 +110,32 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 INSTALL_TIMEOUT=3600
 FIRST_BOOT_TIMEOUT=14400        # qubes-drive.py's own steps time out sooner
 CHECK_TIMEOUT=5400
+ISO_INDEX=${QUBES_ISO_INDEX:-https://mirrors.edge.kernel.org/qubes/iso/}
 export PATH=$PATH:/usr/sbin:/sbin
 
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-qubes: $*" >&2; exit 1; }
 
-iso_dir="" check_only=no
+iso_dir="" check_only=no release_check=no
 while [[ $# -gt 0 ]]; do
     case $1 in
         --iso-dir) iso_dir=$(realpath "$2"); shift 2 ;;
         --check-only) check_only=yes; shift ;;
+        --check) release_check=yes; shift ;;
         -*) die "unknown option $1" ;;
         *) break ;;
     esac
 done
-[[ $# -eq 2 ]] || die "usage: $0 [--iso-dir DIR] [--check-only] qubes43 WORK_DIR"
+if [[ $release_check == yes ]]; then
+    [[ $# -eq 0 && $check_only == no && -z $iso_dir ]] || die "usage: $0 --check"
+    index=$(curl -fsSL --proto '=https,file' --proto-redir '=https' --max-time 60 --retry 2 --retry-delay 2 --retry-all-errors "$ISO_INDEX") ||
+        die "CANNOT TELL: no index from $ISO_INDEX (curl exit $?)"
+    rc=0
+    said=$(python3 -I "$here/qubes/release-check.py" "$ISO" <<<"$index") || rc=$?
+    echo "make-qubes: ${said:-CANNOT TELL: release-check.py said nothing (exit $rc)}"
+    case $rc in 0|10|11) exit "$rc" ;; *) exit 1 ;; esac
+fi
+[[ $# -eq 2 ]] || die "usage: $0 [--iso-dir DIR] [--check-only] qubes43 WORK_DIR, or $0 --check"
 [[ $1 == qubes43 ]] || die "the only guest is qubes43, not '$1'"
 GUEST_NAME=$1
 DISK=$GUEST_NAME.qcow2
@@ -302,4 +325,5 @@ sed -i -e "s/$passphrase/<console-passphrase>/g" -e "s/$password/<root-password>
 qemu-img snapshot -c fresh-install "$DISK"
 echo "--uefi --no-secure-boot --cpus $CPUS --memory $MEMORY --qemu-options qemu-options" >vm-run-options
 echo "$QEMU_OPTIONS" >qemu-options
+echo "Qubes OS dom0 has no network, so no sshd: qubes43 is refreshed by a reinstall from a newer ISO (make-qubes.sh, rebuild-one.sh qubes43; docs/design/qubes.md Decision 5), never vm-update" >no-ssh
 echo "Done: $DISK in $PWD ($(du -h "$DISK" | cut -f1) on disk), snapshot \"fresh-install\""

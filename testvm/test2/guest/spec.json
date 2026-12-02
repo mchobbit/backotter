@@ -1,7 +1,7 @@
 {
  "v": 1,
  "family": "guest",
- "about": "What a GuestTest2 cell's key covers (contract 1.4, 2.1). keys.py reads it: entries[GUEST] merges over kinds[its kind], lists adding up. A kind says how the guest is reached: ssh (vm-update --try), probe (no --try: vm-update --probe), redox and sculpt (no SSH: a console probe). checks is what the judge reads, and keyed as a judge input; the rest (ram_gib, cpus, memory, timeout_s, update) is the runner's. S-*, L-*, K-*, B-* and M-* are guest_judge.py's rule codes. Not in guest: keys: update/trim.sh, update/pkgset.sh, update/fingerprint.py, holttest1d/judge.py (contract D2). sculpt2610 has no SSH: its no-ssh file (written by make-sculpt.sh) makes vm-update refuse it, and testvm/sculpt-update updates it offline, recording image-state, so its generation keys its cells as any guest's does; an update round runs sculpt-update for it (guest/update-sculpt.sh, mode console-update), which boots the update before it merges, so no --try PASS gates it in a bare round. vm-update keys as pycode: (keys.python_code: less its comments and docstrings, which only --help reads), so a comment or help-text change re-tests no guest; vm-mount and vm-umount key only the Linux guests (plats), since vm-update runs them only on a guest whose uname -s is Linux (its host mount check).",
+ "about": "What a GuestTest2 cell's key covers (contract 1.4, 2.1). keys.py reads it: entries[GUEST] merges over kinds[its kind], lists adding up. A kind says how the guest is reached: ssh (vm-update --try), probe (no --try: vm-update --probe), redox, sculpt and qubes (no SSH: a console probe). checks is what the judge reads, and keyed as a judge input; the rest (ram_gib, cpus, memory, timeout_s, update) is the runner's. S-*, L-*, K-*, B-* and M-* are guest_judge.py's rule codes. Not in guest: keys: update/trim.sh, update/pkgset.sh, update/fingerprint.py, holttest1d/judge.py (contract D2). sculpt2610 has no SSH: its no-ssh file (written by make-sculpt.sh) makes vm-update refuse it, and testvm/sculpt-update updates it offline, recording image-state, so its generation keys its cells as any guest's does; an update round runs sculpt-update for it (guest/update-sculpt.sh, mode console-update), which boots the update before it merges, so no --try PASS gates it in a bare round. vm-update keys as pycode: (keys.python_code: less its comments and docstrings, which only --help reads), so a comment or help-text change re-tests no guest; vm-mount and vm-umount key only the Linux guests (plats), since vm-update runs them only on a guest whose uname -s is Linux (its host mount check).",
  "plumbing": [
   "testvm/vm-run",
   "testvm/vm-lib.sh",
@@ -60,6 +60,12 @@
    ]
   },
   "sculpt": {
+   "try": false,
+   "harness": [
+    "testvm/test2/guest/job.sh"
+   ]
+  },
+  "qubes": {
    "try": false,
    "harness": [
     "testvm/test2/guest/job.sh"
@@ -2143,6 +2149,35 @@
     "fw": "uefi",
     "established": false
    }
+  },
+  "qubes43": {
+   "kind": "qubes",
+   "plat": "qubes",
+   "timeout_s": 7200,
+   "ram_gib": 4,
+   "memory": 10240,
+   "harness": [
+    "testvm/make-qubes.sh",
+    "testvm/qubes/**",
+    "testvm/test2/guest/probe-qubes.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#qubes"
+   ],
+   "checks": {
+    "pm": "qubes",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": true
+   },
+   "update": false,
+   "notes": "docs/design/qubes.md: Qubes OS 4.3, dom0 with no network, so no SSH (vms/qubes43/no-ssh: refreshed by a reinstall, make-qubes.sh, never vm-update). probe-qubes.sh: make-qubes.sh --check-only (the check boot, nested Xen with QEMU's amd-iommu, its -snapshot in RAM), which must end in BKO-QUBES-CHECK DONE PASS, then make-qubes.sh --check for image:current. memory 10240 is the guest's RAM (make-qubes.sh's MEMORY), so M 11; ram_gib 4 (est., not measured: the check boot's writes, five qubes started once, est. 1-3 GiB). Placement needs no flag of its own: M 11 is over the ceilings of choubox (Intel, no amd-iommu; 7.0) and czerny (10.1), and probe-qubes.sh refuses a host without kvm_amd nested=1 as a harness fault. timeout_s: over make-qubes.sh's CHECK_TIMEOUT (5400)."
   },
   "redox": {
    "kind": "redox",

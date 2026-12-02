@@ -1687,6 +1687,25 @@ class NewGuest(unittest.TestCase):
         self.assertEqual(chk("garbled").v, "SKIP")
         self.assertEqual(J.update_check_need(sec(("cmd probe", "ok"))).v, "SKIP")
 
+    def test_qubes_release_check(self):
+        """image:current: make-qubes.sh --check's 10 and 11 are a PASS's note, its 1 a SKIP, never a FAIL."""
+        chk = lambda body: J.release_check_need(sec(("cmd probe", "ok"), ("cmd update-check", body)))
+        self.assertEqual((chk("exit 0\nmake-qubes: CURRENT: R4.3.2 is the newest stable 4.x").v, chk("exit 0").why), ("PASS", None))
+        n = chk("exit 10\nmake-qubes: NEWER: R4.3.3 is out (R4.3.2 is pinned)")
+        self.assertEqual(n.v, "PASS")
+        self.assertIn("newer Qubes point release", n.why)
+        self.assertIn("R4.3.3 is out", n.why)
+        self.assertNotIn("make-qubes: ", n.why)
+        n = chk("exit 11\nmake-qubes: NEWER: release R4.4.0 is out; no newer 4.3 than the pinned R4.3.2")
+        self.assertEqual(n.v, "PASS")
+        self.assertIn("a newer Qubes release is out", n.why)
+        n = chk("exit 1\nmake-qubes: CANNOT TELL: no index")
+        self.assertEqual(n.v, "SKIP")
+        self.assertIn("exit 1: CANNOT TELL", n.why)
+        for body in ("", "garbled", "exit 2\nusage"):
+            self.assertEqual(chk(body).v, "SKIP", body)
+        self.assertEqual(J.release_check_need(sec(("cmd probe", "ok"))).v, "SKIP")
+
 
 class Normalizer(unittest.TestCase):
     SAMPLES = [
@@ -2417,6 +2436,7 @@ class Grades(unittest.TestCase):
         self.assertEqual(J.grade("manjaro", self.PASS, False, True, True), "not covered")
         self.assertEqual(J.grade("redox", self.PASS, False, True, True), "offline-only")
         self.assertEqual(J.grade("sculpt2610", self.PASS, True, True, True), "offline-only")
+        self.assertEqual(J.grade("qubes43", self.PASS, True, True, True), "offline-only")
         self.assertEqual(J.grade("debian12", None, True, True, False), "unverified")
         self.assertEqual(J.grade("debian12", self.PASS, True, True, False), "unverified")
 

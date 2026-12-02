@@ -8,8 +8,9 @@ PC3 done 2026-12-02: both guests updated twice, the second time shipped from
 a cache host ("What PC3 built"); they have no fingerprint yet.
 PC4 done 2026-12-02 but for what a PASS HoltTest1 run gives ("What PC4
 built", its "Left for the HoltTest1 step"): HoltTest2's source entries and
-the corpus. Both SticTest1 checks written, and PASS on Chopin (PC5's second
-host still to run).
+the corpus.
+PC5 done 2026-12-02: both SticTest1 checks PASS on Chopin, Cage and Copland
+("What PC5 ran").
 
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
@@ -1173,6 +1174,34 @@ each guest:
 
 The change for 1-5 is written and tested apart from 6, without which
 test_plandiff's `test_every_source_has_a_dump` fails; it isn't committed.
+
+## What PC5 ran
+
+2026-12-02. Both SticTest1 checks from a copy of cdba05ed's testvm, with the
+shipped restic-bko and rustic-bko (sha256 628a7bc9..., a193c2bb...), on Cage
+and on Copland, beside PC4's two runs on Chopin of the same files. The guests
+are vm-store's g3ae8e21b8a23118a and gf89e31f49f3e15ac. Nothing had to be
+fixed.
+
+| Host | `pclinuxos` | `pclinuxos-bios` |
+|---|---|---|
+| Chopin (PC4's `b` runs) | exit 0, 39 PASS, 4 LIMIT, 312 s, 2.31 GiB | exit 0, 37 PASS, 4 LIMIT, 293 s, 2.01 GiB |
+| Cage | exit 0, 39 PASS, 4 LIMIT, 296 s, 2.37 GiB | exit 0, 37 PASS, 4 LIMIT, 276 s, 2.01 GiB |
+| Copland | exit 0, 39 PASS, 4 LIMIT, 296 s, 2.33 GiB | exit 0, 37 PASS, 4 LIMIT, 280 s, 2.01 GiB |
+
+The GiB are RAM-disk peaks, under the `--reserve 3 4`; no run hit its memory
+limit (`mev=0,0,0`). The four LIMITs are stic/limits.json's.
+
+**The judge catches what it should.** On copies of the Cage runs' records,
+one change at a time made it FAIL the need the change belongs to: a mode, an
+owner, an mtime, a missing file, user and trusted xattrs, a capability, an
+ACL, an inode flag, a project ID, an `initrd-K.img`'s mode, the restore over,
+the non-root run, a restore's and the node comparison's exit, a fixture item
+skipped, and a FAT attribute (`pclinuxos`) or an fsxattr flag
+(`pclinuxos-bios`).
+
+Not run: the checks through `t2` (whose cells take the synced tree), and
+Cinqcent.
 
 ## Risks
 

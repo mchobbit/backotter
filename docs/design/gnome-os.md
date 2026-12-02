@@ -986,7 +986,7 @@ Where it stands:
 
 - **GN3 is done.** a14c3e3, with ext-audit fixes 06a9a59. Its review never ran.
 - **GN1 is part done.** In git: `make-gnomeos.sh` (dae5943), `testvm/gnomeos/` (3b1ac58) and the `rebuild-one.sh` lines. On Chopin: the 51.1 ISO and its SHA-256, and the `sysupdate-51.1-66` feed in `rebuild-inputs/gnomeos51`.
-  - **Blocker:** `gnomeos51` boots to SSH, but `updatectl update host@51.1-66` fails with "No available partition of a suitable size found". `repart.raw.d` makes only 3 partitions: the ESP, `usr-verity-A` and `usr-A`. There are no B slots and no root. Three earlier failed builds and a `dbg.qcow2` are still in `/bkoscratch/vms/gnomeos51*`.
+  - **Blocker (cause not yet proven):** `gnomeos51` boots to SSH, but `updatectl update host@51.1-66` fails. The first boot's repart does make all six partitions: `sfdisk` shows p4 `_empty` (275 MiB, usr-verity), p5 `_empty` (4 GiB, usr) and p6 `root`. `systemd-sysupdate list` nevertheless shows 51.1-66 as `current+partial`, its verity instance on p4. After `updatectl vacuum` the update ends in "No available partition of a suitable size found" and "No space left on device". An earlier version of this plan blamed missing B slots and root in `repart.raw.d`; that was wrong. The failed builds and `dbg.qcow2` (GN1's own) are in `/bkoscratch/vms/gnomeos51*`.
   - **Not started:** `-tpm`, the second-host copy, and "What GN1 found".
 - **KDE Linux is paused until 2027-01-11.** Its shared dump `sysupdate.rs` (K2, K3, d8faaa9) is in. The shared pieces it was to build later have not been built: `Linux.sysupdate`, `K-uki` and the UKI-aware L rule, `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename manifest rule. Under "Shared lines" ("whichever session lands first builds them"), **GNOME OS builds them now**, generic. KDE reuses them on resume. A note goes into the shared folder.
 
@@ -994,7 +994,7 @@ Order (S = serial, P = runs in parallel with the line above):
 
 | Step | Work | Needs | Est. |
 |---|---|---|---|
-| F1 | GN1 rest: add the B slots (`usr-verity-B`, `usr-B` as `gnomeos_usr_empty`) and the btrfs root to `repart.raw.d` at upstream's sizes. Rebuild `gnomeos51` and update into B. Build `-tpm` (swtpm, pcrlock, unattended twice). Boot both slots. Copy to a second host. Settle every *check*. Write "What GN1 found". Commit. Delete `.failed1-3` and `dbg.*` | — | 1 d |
+| F1 | GN1 rest: find the real cause of the failed update and fix it. Rebuild `gnomeos51` and update into B. Build `-tpm` (swtpm, pcrlock, unattended twice). Boot both slots. Copy to a second host. Settle every *check*. Write "What GN1 found". Commit. Delete `.failed1-3` and `dbg.*` | — | 1 d |
 | F2 (P) | GN3 review at High, then the fix. Diff a14c3e3 + 06a9a59 | — | 0.3 d |
 | F3 (S) | GN2 dump from F1's real dumps. Settle the two open checks: erofs-on-verity by `CRYPT-VERITY-`, and that `gnomeos_usr_empty` does not rank as newest | F1 | 1.5 d |
 | F4 (S) | GN4 load | F2, F3 | 1.25 d |

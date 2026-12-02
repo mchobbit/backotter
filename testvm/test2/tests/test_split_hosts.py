@@ -454,7 +454,9 @@ class CmpPop(unittest.TestCase):
         self.assertLess(mk, s.index('[ -d "$DISKS_DIR" ] || { echo "$line: no $DISKS_DIR"'))   # before the check
         self.assertLess(s.index("if [ \"${1:-}\" = --reserve ]"), mk)   # not for --reserve or --ceiling
         self.assertIn("cmp-pop.sh $Q $1 $2 $H $nd", s)
-        self.assertIn('cmp-pop.sh $Q "$1" "$2" $H $nd', s)
+        self.assertIn('\n    sh "$POP" $Q "$1" "$2" $H $nd {lk}>&-\n', s)   # POP: the cmp-pop.sh beside cmp-run.sh
+        self.assertIn('\nPOP=$HERE/cmp-pop.sh; [ -r "$POP" ] || POP=$PWD/testvm/compare/cmp-pop.sh\n', s)
+        self.assertLess(s.index("\nHERE="), s.index("\nPOP="))
         self.assertIn('[ -d "$DISKS_DIR" ] || nd=nodisk', s)
         r = subprocess.run(["bash", "-n", CMP_RUN], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

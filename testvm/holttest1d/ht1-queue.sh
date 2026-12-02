@@ -71,7 +71,9 @@
 # heat or no port, still ends on an empty todo, or one left for other hosts,
 # without taking a line: idle_done); above 95 C every running job (its ht1 tree and its QEMU) is
 # stopped (SIGSTOP) until it's back under 85 C, or until the runner ends
-# (any way but kill -9: README "Stop and abort").  Runs that died in RAM are
+# (any way but kill -9: README "Stop and abort"), or its last job ends.  A
+# runner with no job of its own whose pops have failed for 10 minutes in a
+# row ends: "stopped: the queue host can't be read".  Runs that died in RAM are
 # swept to /bkoscratch (ht1-lib.sh --sweep) at the start and every loop.
 # Guests in ONLY_ELSEWHERE (space-separated), and redox on a host without
 # ~/backotter-work/tools/redox, are skipped here and left queued.  So is,
@@ -429,16 +431,18 @@ todo_text() {
         -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none "m@$QHOST" \
         "$(printf 'if [ -e %q ]; then cat -- %q || exit 1; fi; printf "\\nEND\\n"' "$Q/todo" "$Q/todo")" 2>/dev/null
 }
-cant_scan() {  # -> CANT and CANTWHY ("ENTRY (WHY); ..."), from the todo's good lines;
+cant_scan() {  # [TEXT] -> CANT and CANTWHY ("ENTRY (WHY); ..."), from the todo's good lines;
     # both as they were when the todo can't be read; and NOTNOW, the lines (=LINE) with no
-    # place here right now (mode overflow: place_lines' "wait"), which the pop skips this time
+    # place here right now (mode overflow: place_lines' "wait"), which the pop skips this time.
+    # TEXT: todo_text's, already read (idle_done's: one read of the queue host, not two)
     local l s nm g v d m n sd sm e over sz k=0 text a
     local -a todo=() names=()
     local -A szd=() szm=() seen=() ov=()
     ceil_now
     SSDROOM=""; [[ $MODE == ram ]] || { SSDROOM=$("$CMP_RUN" --ssd-free 2>/dev/null) && [[ $SSDROOM =~ $NUM_RE ]] || SSDROOM=0; }
     NOTNOW=()
-    text=$(close_locks; todo_text) && [[ $text == END || $text == *$'\n'END ]] || return 0   # (a child: the runner keeps the port locks)
+    if (($#)); then text=$1; else text=$(close_locks; todo_text); fi   # (a child: the runner keeps the port locks)
+    [[ $text == END || $text == *$'\n'END ]] || return 0
     CANT=() CANTWHY=""
     while IFS= read -r l; do
         s=${l%%#*}; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}
@@ -627,6 +631,8 @@ hr=$(host_runs)
 
 declare -A JOB=() GVS=() BASEG=() PORT_OF=() PLK=() JD=() JM=() T0=() TA=() WARN=() SIG=() LINE_OF=() JR=()   # per slot
 NEWPORT="" NEWLK="" WHY="" paused=0 newbig=0 changed=0 BROKE="" QUICK="" NQUICK=0
+IDLE_AT="" POPFAILS=0 POPFAIL_T0=0   # idle_done's last read (SECONDS); the pops failed in a row with no job of ours, since
+POPFAIL_S=600   # a pop failing for this long (s) with no job of ours ends the runner
 # A runner that ends (TERM, INT, HUP, or its own exit) resumes the jobs it
 # paused: stopped, they would hold their reservations forever.  (A kill -9
 # can't be caught: README "Stop and abort".)
@@ -900,7 +906,9 @@ abort_jobs() {
 # line, and ends as a pop would: rc 0 on a todo with no good line, or with
 # only lines this host never runs (skip, CANT and REFUSED, as the pop skips
 # them) and no HoltTest run here, as on a pop's @SKIPPED (DONEWHY says so);
-# rc 1 while a line is left for it, or when the todo can't be read.
+# rc 1 while a line is left for it, or when the todo can't be read.  One read
+# of the todo (cant_scan takes its text), at most once a minute (run_loop's
+# IDLE_AT): with QHOST, six idle hosts made 48 ssh calls a minute to it before.
 idle_done() {
     local text l s nm g c
     local -a lines=()
@@ -911,7 +919,7 @@ idle_done() {
         [[ $s =~ $LINE_RE ]] && lines+=("$s")
     done <<<"${text%END}"
     ((${#lines[@]})) || return 0
-    cant_scan   # (CANT as of now: no scan runs while it waits)
+    cant_scan "$text"   # (CANT as of now: no scan runs while it waits)
     for s in "${lines[@]}"; do
         nm=${s%%[=%]*} g=${s%%[+=%]*}
         for c in "${skip[@]}" "${CANT[@]}" "${REFUSED[@]}"; do
@@ -973,6 +981,8 @@ while :; do
             CANTSAID=$CANTWHY; [[ -z $CANTWHY ]] || say "left for other hosts, never run here: ${CANTWHY%; }"
         fi
         out=$(pop "$nb" "$hr"); rc=$?
+        if ((rc == 0)) || ((${#JOB[@]})); then POPFAILS=0
+        else ((POPFAILS++ > 0)) || POPFAIL_T0=$SECONDS; fi
         if ((rc == 0)) && [[ $out =~ $LINE_RE ]]; then
             launch "$out" || exec {NEWLK}>&-
             WHY=""
@@ -990,10 +1000,18 @@ while :; do
         fi
     fi
     if ((${#JOB[@]} == 0)); then
-        case $WHY in max|slots|hot|space|port)   # (it never pops now: idle_done)
-            if idle_done; then say "queue done$DONEWHY (seen while waiting: $WHY)"; break; fi ;;
+        # Paused with no job of ours (its last one ended while hot): nothing is held, and
+        # paused would keep it from ever popping or ending.  Hot, it waits as "hot" from now on.
+        if ((paused)); then paused=0; say "resumed: no job of ours is left to hold (${t} C)"; fi
+        case $WHY in max|slots|hot|space|port|paused)   # (it never pops now: idle_done, once a minute)
+            if [[ -z $IDLE_AT ]] || ((SECONDS - IDLE_AT >= 60)); then
+                IDLE_AT=$SECONDS
+                if idle_done; then say "queue done$DONEWHY (seen while waiting: $WHY)"; break; fi
+            fi ;;
         esac
         if [[ -e $Q/abort ]]; then say aborted; break
+        elif [[ $WHY == pop ]] && ((POPFAILS > 1 && SECONDS - POPFAIL_T0 >= ${POPFAIL_S:-600})); then
+            say "stopped: the queue host can't be read (pop failed $POPFAILS times)"; break
         elif [[ -e $Q/stop ]]; then say "stopped$(stop_why)"; break
         elif ((changed)); then say "stopped: the binaries changed"; break
         elif [[ -n $BROKE ]]; then say "stopped: $BROKE"; break; fi

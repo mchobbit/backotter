@@ -783,30 +783,41 @@ class QueueIdleEnds(unittest.TestCase):
         os.makedirs(self.q)
 
     def loop(self, todo=None, free=77, maxjobs=1, temp=50, port=True, slots=True, cant="", runs="",
-             at_tick="", ticks=8):
+             at_tick="", ticks=8, paused=0, jobs="", pop=None, qhost="", ssh=None):
         """The loop's output (say's lines, POP for a pop, TICK n for each sleep, HUNG when it
-        is still waiting after TICKS sleeps), its rc."""
+        is still waiting after TICKS sleeps), its rc.  Each sleep is 15 s on bash's SECONDS.
+        QHOST: the todo is read through a fake ssh on PATH, which runs the remote command here
+        (SSH: a filter on its output) and logs each call to $L/ssh."""
         if todo is not None:
             wr(os.path.join(self.q, "todo"), todo)
+        fake = os.path.join(self.t, "fakebin")
+        wr(os.path.join(fake, "ssh"), '#!/bin/sh\necho ssh >>"$SSHLOG"\nfor a; do last=$a; done\n'
+           f'sh -c "$last" {"| " + ssh if ssh else ""}\n', 0o755)
+        if pop is None:
+            pop = ("echo POP >>\"$L/calls\"; if grep -q '[^[:space:]]' \"$Q/todo\" 2>/dev/null; "
+                   "then head -n 1 \"$Q/todo\"; else echo @EMPTY; fi;")
         src = rd(QUEUE)
         names = ["waiting", "todo_text", "run_loop"] + [n for n in ("idle_done",) if f"\n{n}() {{" in src]
         script = (shell_line(QUEUE, "LINE_RE=")
-                  + f"Q={self.q} L={self.t} H=copland QHOST='' MAX={maxjobs} MINFREE_GB=80 MODE=ram RAM=1\n"
-                  + "BINSUM=x binfile=x changed=0 paused=0 newbig=0 BIGNAMES='' WHY='' BROKE='' CANTWHY='' CANTSAID=''\n"
-                  + "RSFREE=1 SSFREE=1 NEWLK='' skip=() REFUSED=() NOTNOW=()\n"
+                  + f"export PATH={fake}:$PATH SSHLOG={self.t}/ssh\n"
+                  + f"Q={self.q} L={self.t} H=copland QHOST={qhost!r} MAX={maxjobs} MINFREE_GB=80 MODE=ram RAM=1\n"
+                  + f"BINSUM=x binfile=x changed=0 paused={paused} newbig=0 BIGNAMES='' WHY='' BROKE='' CANTWHY='' CANTSAID=''\n"
+                  + "RSFREE=1 SSFREE=1 NEWLK='' skip=() REFUSED=() NOTNOW=() IDLE_AT='' POPFAILS=0 POPFAIL_T0=0\n"
                   + f"CANT=({cant})\n"
                   + "declare -A JOB=() GVS=() BASEG=() PORT_OF=() PLK=() JD=() JM=() T0=() TA=() WARN=() SIG=() LINE_OF=() JR=()\n"
+                  + f"JOB=({jobs})\n"
                   + "say() { echo \"SAY $*\"; }\n"
                   + "reap() { :; }; admitted() { :; }; sweep() { :; }; hold() { :; }; abort_jobs() { :; }; unline() { :; }\n"
                   + "bignames() { echo ''; }; binsum() { echo x; }; stop_why() { :; }; close_locks() { :; }\n"
-                  + "in_line() { return 1; }; nobig() { echo 0; }; cant_scan() { :; }\n"
+                  # (cant_scan reads the todo itself unless it is handed the text)
+                  + "in_line() { return 1; }; nobig() { echo 0; }; cant_scan() { (($#)) || todo_text >/dev/null; :; }\n"
                   + f"temp() {{ echo {temp}; }}; freegb() {{ echo {free}; }}\n"
                   + f"slots_now() {{ RSFREE={int(slots)} SSFREE={int(slots)}; }}\n"
                   + f"free_port() {{ return {0 if port else 1}; }}\n"
                   + f"host_runs() {{ printf %s {runs!r}; }}\n"
-                  + "pop() { echo POP >>\"$L/calls\"; if grep -q '[^[:space:]]' \"$Q/todo\" 2>/dev/null; then head -n 1 \"$Q/todo\"; else echo @EMPTY; fi; }\n"
+                  + f"pop() {{ {pop} }}\n"
                   + "launch() { echo \"LAUNCH $1\"; return 1; }\n"
-                  + f"tick=0; sleep() {{ ((++tick)); echo \"TICK $tick\"; {at_tick} ((tick < {ticks})) || {{ echo HUNG; cat \"$L/calls\" 2>/dev/null; exit 3; }}; }}\n"
+                  + f"tick=0; sleep() {{ ((++tick)); ((SECONDS += 15)); echo \"TICK $tick\"; {at_tick} ((tick < {ticks})) || {{ echo HUNG; cat \"$L/calls\" 2>/dev/null; exit 3; }}; }}\n"
                   + shell_funcs(QUEUE, *names)
                   + "run_loop; echo \"END rc $?\"; cat \"$L/calls\" 2>/dev/null\n")
         p = subprocess.run([flock_bash(), "-c", script], capture_output=True, text=True, timeout=120)
@@ -851,6 +862,67 @@ class QueueIdleEnds(unittest.TestCase):
         self.assertIn("POP", out)
         self.assertIn("SAY queue done", out)
         self.assertNotIn("HUNG", out)
+
+    def ssh_calls(self):
+        p = os.path.join(self.t, "ssh")
+        return len(rd(p).splitlines()) if os.path.exists(p) else 0
+
+    def test_a_todo_without_its_end_keeps_waiting(self):
+        """A todo read only in part (no END line after it) is no empty todo: it waits."""
+        out, rc = self.loop(todo="", qhost="bigfoot", ssh="sed '/^END$/d'")
+        self.assertIn("HUNG", out)
+        self.assertNotIn("SAY queue done", out)
+        self.assertNotIn("POP", out)
+
+    def test_remote_todo_read_once_a_minute(self):
+        """QHOST: idle_done reads the todo over ssh (one ssh, which cant_scan reuses) at most
+        once a minute: 48 ssh calls a minute with six idle hosts before (2026-12-02)."""
+        out, rc = self.loop(todo="", qhost="bigfoot")
+        self.assertIn("SAY queue done", out)
+        self.assertEqual(self.ssh_calls(), 1)
+        os.remove(os.path.join(self.t, "ssh"))
+        out, rc = self.loop(todo="debian13\n", qhost="bigfoot")   # 8 ticks of 15 s: 2 min
+        self.assertIn("HUNG", out)
+        self.assertNotIn("POP", out)
+        self.assertLessEqual(self.ssh_calls(), 3)
+        self.assertGreaterEqual(self.ssh_calls(), 2)
+        os.remove(os.path.join(self.t, "ssh"))
+        out, rc = self.loop(todo="debian13\n", qhost="bigfoot", at_tick=f'((tick == 4)) && : >"{self.q}/todo";')
+        self.assertIn("SAY queue done", out)      # (seen within the minute)
+        self.assertNotIn("HUNG", out)
+
+    def test_paused_with_no_job_ends(self):
+        """Paused at 95 C, then its last job ended: with no job of its own it holds nothing,
+        so it is no longer paused and ends on an empty todo (it waited for ever before)."""
+        for temp in (88, 96):
+            out, rc = self.loop(todo="", free=500, paused=1, temp=temp)
+            self.assertNotIn("HUNG", out, temp)
+            self.assertIn("SAY queue done", out, temp)
+            self.assertIn("END rc 0", out, temp)
+        out, rc = self.loop(todo="", free=500, paused=1, temp=88, jobs="[0]=123", maxjobs=2)
+        self.assertIn("HUNG", out)                 # a job of its own: still paused
+        self.assertNotIn("POP", out)
+
+    def test_repeated_pop_failure_ends(self):
+        """A pop that fails for 10 minutes with no job of its own ends the runner, in words
+        t2's said_end takes for an end; a job of its own keeps it waiting."""
+        out, rc = self.loop(todo="debian13\n", free=500, pop="echo POP >>\"$L/calls\"; return 255;", ticks=80)
+        self.assertNotIn("HUNG", out)
+        m = re.search(r"^SAY (stopped: the queue host can't be read \(pop failed (\d+) times\))$", out, re.M)
+        self.assertTrue(m, out[-2000:])
+        self.assertGreaterEqual(int(m.group(2)), 40)
+        self.assertLess(int(m.group(2)), 60)
+        self.assertIn("END rc 0", out)
+        sys.path.insert(0, TEST2)
+        from t2lib import holt
+        fake = type("F", (), {"remote": type("R", (), {"read": lambda self, h, p: f"2026-12-02T00:00:00Z {m.group(1)}\n"})()})()
+        self.assertTrue(holt.Runner.said_end(fake, "q", "copland"))
+        out, rc = self.loop(todo="debian13\n", free=500, pop="return 255;", ticks=80, jobs="[0]=123", maxjobs=2)
+        self.assertIn("HUNG", out)                 # its job runs on: it waits
+        out, rc = self.loop(todo="debian13\n", free=500, ticks=80, runs="gentoo 5\n",
+                            pop='((tick % 10 == 9)) && { echo @SKIPPED; return 0; }; return 255;')
+        self.assertIn("HUNG", out)                 # a pop that works now and then: not in a row
+        self.assertNotIn("stopped", out)
 
 
 @unittest.skipUnless(BASH, "no bash")

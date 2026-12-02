@@ -979,10 +979,12 @@ layout, not the source's.
   with the first release that has each (XFS's sparse to metadir, ext4's
   metadata_csum_seed to casefold, btrfs's free_space_tree,
   block_group_tree and simple_quota, F2FS's casefold; casefold is in doubt
-  on every kernel, since it needs CONFIG_UNICODE), says which are in doubt
-  here, and nothing else.  With none in doubt nothing is run.  Otherwise
-  the kernel itself is asked: in a mount namespace of its own (`unshare
-  -m`), on a tmpfs of at most 256 MiB, load's own mkfs command, without
+  on every kernel, since it needs CONFIG_UNICODE, and so is XFS's V4
+  format, one without crc, which needs CONFIG_XFS_SUPPORT_V4), says which
+  are in doubt here, and nothing else.  With none in doubt nothing is run.
+  Otherwise the kernel itself is asked: in a mount and a PID namespace of
+  its own (`unshare -m -p -f`), on a tmpfs of at most 256 MiB, load's own
+  mkfs command, without
   the source's UUID, label and size, makes the filesystem on a sparse image
   and `mount -o loop` mounts it.  Where that fails, it's made again without
   the newest feature in doubt, then without the two newest, and so on until
@@ -994,14 +996,19 @@ layout, not the source's.
   word: Rocky 10.2's 6.12.0-211 has metadir backported and is passed, as a
   table of versions would not.
 - **Anything less is a note** (`kernel_mount_unchecked`), never a problem:
-  no unshare or loop device, a mkfs that fails or hangs (the trial has 30
+  no unshare or loop device, a mkfs that fails or hangs (the trial has 20
   seconds), under 384 MiB of memory available.  The note of a failed mkfs
   (xfsprogs before 6.13, say) adds that format may fail too.
 
 The trial runs in a plan as in a writing run, since the plan is what a run
 is decided on; it takes 0.1 to 0.7 s, about 66 MiB of tmpfs for an XFS (its
-log) and 5 or less for the others, and it writes to no disk.  What it makes goes
-with its namespace, even when bko-holt is killed.  It isn't run for a
+log) and 5 or less for the others, and it writes to no disk.  What it makes
+goes with its namespaces, within its 20 seconds whatever happens: it keeps
+the time itself, as process 1 of its PID namespace, and when that ends the
+kernel kills all it started, so a mkfs or a mount that hangs, or a bko-holt
+that's killed, leaves no process to keep the mount namespace (a copy of
+every mount bko-holt sees).  Only a process asleep in the kernel that
+SIGKILL can't wake would outlive it.  It isn't run for a
 layout of another family, under --sysroot, not as root, for a filesystem
 that's mounted at its place already, nor for `restore`, `boot` or `close`
 alone (a run that can't mount must still be able to close).  The restored
@@ -1027,6 +1034,18 @@ mkfs.btrfs.  Rocky 10.2 refused neither, with its own mkfs.xfs or Debian
 with a filesystem to make) planned on the Debian 13 rescuer
 and on the Linux image's 7.3.0: one finding, pclinuxos-bios on 6.12; on
 Ubuntu 26.04's 7.0, which has no bcachefs, nixos2605's.
+
+Run again the same day, after a review, with pclinuxos-bios's dump edited:
+a V4 root (no crc, inodes of 256 bytes) was refused by Rocky 10.2 (built
+without CONFIG_XFS_SUPPORT_V4; plan and `--through mount --commit`, the
+target unchanged), and made and mounted by Debian 13's 6.12 with no note;
+an ext4 with casefold was refused by Rocky 10.2 (no CONFIG_UNICODE), and
+made and mounted by Debian 13's.  With a mkfs.xfs that never returns, on
+the Debian 13 rescuer, Rocky 10.2, Alpine 3.24 (busybox's sh and unshare)
+and the Linux image (7.3.0), the plan ended after 20 seconds (40 under
+--json, which makes its checks twice) with the note, and no process or
+namespace was left; nor 18 seconds after a bko-holt killed (SIGKILL) during
+it.
 
 ### ZFS on every rescue image (checked 2026-12-01)
 

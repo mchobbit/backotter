@@ -1,7 +1,8 @@
 //! plan's check that the kernel load runs on can mount what format makes
 //! (layload.md, "Feature sets"): a filesystem is made with the source's own
-//! features, and a rescue system's kernel older than one of them would fail
-//! in the mount stage, with the target already overwritten.
+//! features, and a rescue system's kernel older than one of them, or built
+//! without it, would fail in the mount stage, with the target already
+//! overwritten.
 //!
 //! What is asked is the kernel itself, not a table of versions: the features
 //! a kernel of this version needn't know (`FEATURES`) are only the reason to
@@ -33,6 +34,17 @@ struct Feature {
     since: (u32, u32),
     /// The kernel option it needs whatever the release: it's always tried.
     config: Option<&'static str>,
+    /// The feature whose lack it is (an older format that a kernel can be
+    /// built without).
+    lacks: Option<&'static str>,
+}
+
+impl Feature {
+    /// Whether a filesystem of the features HAVE has it.
+    fn is_in(&self, have: &[String]) -> bool {
+        let has = |n: &str| have.iter().any(|h| h == n);
+        self.lacks.map_or_else(|| has(self.name), |l| !has(l))
+    }
 }
 
 const fn feature(name: &'static str, major: u32, minor: u32) -> Feature {
@@ -40,20 +52,38 @@ const fn feature(name: &'static str, major: u32, minor: u32) -> Feature {
         name,
         since: (major, minor),
         config: None,
+        lacks: None,
     }
 }
 
-const CASEFOLD: Feature = Feature {
-    name: "casefold",
-    since: (5, 2),
-    config: Some("CONFIG_UNICODE"),
+const fn casefold(major: u32, minor: u32) -> Feature {
+    Feature {
+        name: "casefold",
+        since: (major, minor),
+        config: Some("CONFIG_UNICODE"),
+        lacks: None,
+    }
+}
+
+/// An XFS without crc, as Enterprise Linux 6 and early 7 made them.  The
+/// option came with Linux 5.10 (every older one mounts it), and Enterprise
+/// Linux 10's kernel is built without it.
+const XFS_V4: Feature = Feature {
+    name: "the V4 format",
+    since: (0, 0),
+    config: Some("CONFIG_XFS_SUPPORT_V4"),
+    lacks: Some("crc"),
 };
+
+/// What an XFS with crc always has besides: mkfs.xfs refuses one without.
+const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
 /// By type, those load asks mkfs for.
 const FEATURES: [(&str, &[Feature]); 4] = [
     (
         "xfs",
         &[
+            XFS_V4,
             feature("metadir", 6, 13),
             feature("parent", 6, 10),
             feature("exchange", 6, 10),
@@ -68,7 +98,7 @@ const FEATURES: [(&str, &[Feature]); 4] = [
     (
         "ext4",
         &[
-            CASEFOLD,
+            casefold(5, 2),
             feature("verity", 5, 4),
             feature("large_dir", 4, 13),
             feature("ea_inode", 4, 13),
@@ -84,7 +114,7 @@ const FEATURES: [(&str, &[Feature]); 4] = [
             feature("free_space_tree", 4, 5),
         ],
     ),
-    ("f2fs", &[CASEFOLD]),
+    ("f2fs", &[casefold(5, 4)]),
 ];
 
 /// The types whose driver the kernel must have at all (ext2's and ext3's
@@ -124,6 +154,10 @@ const LEFT_OUT: [&str; 22] = [
 /// The memory the image and its tmpfs can take, and what must be free for it.
 const TMPFS_MIB: u32 = 256;
 const FREE_MIB: u64 = 384;
+
+/// How long a trial may take, all its tries together: it ends itself, well
+/// before `sys::TIME_LIMIT`, which would kill `unshare` and nothing of it.
+const TRIAL_SECS: u64 = 20;
 
 /// The image's path for mkfs, in the tmpfs.
 const IMAGE: &str = "./i";
@@ -191,7 +225,7 @@ fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
         .iter()
         .filter(|(t, _)| *t == ty)
         .flat_map(|(_, f)| f.iter())
-        .filter(|f| have.iter().any(|h| h == f.name))
+        .filter(|f| f.is_in(&have))
         .filter(|f| f.config.is_some() || release.is_none_or(|r| r < f.since))
         .collect();
     out.sort_by_key(|f| std::cmp::Reverse((f.config.is_some(), f.since)));
@@ -205,11 +239,11 @@ fn scratch(c: &Value, off: &[&Feature]) -> Value {
         return c.clone();
     };
     let is_off = |f: &str| off.iter().any(|o| o.name == f);
-    Value::Obj(
+    let out = Value::Obj(
         kv.iter()
             .filter(|(k, _)| !LEFT_OUT.contains(&k.as_str()))
             // mkfs.f2fs -C turns casefold on by itself.
-            .filter(|(k, _)| !(k == "encoding" && is_off(CASEFOLD.name)))
+            .filter(|(k, _)| !(k == "encoding" && is_off("casefold")))
             .map(|(k, v)| {
                 let v = match v {
                     Value::Arr(a) if k == "features" || k == "compat_ro_features" => Value::Arr(
@@ -223,7 +257,30 @@ fn scratch(c: &Value, off: &[&Feature]) -> Value {
                 (k.clone(), v)
             })
             .collect(),
-    )
+    );
+    if is_off(XFS_V4.name) {
+        return xfs_v5(out);
+    }
+    out
+}
+
+/// The XFS C with crc, and what mkfs.xfs then takes: inodes of 512 bytes or
+/// more, blocks (and a directory's) of 1024, and a log of version 2.
+fn xfs_v5(mut c: Value) -> Value {
+    let mut f = super::readback::features(&c);
+    f.extend(XFS_V5.map(str::to_string));
+    c.put("features", f);
+    for (k, least) in [
+        ("inode_size", 512),
+        ("block_size", 1024),
+        ("dir_block_size", 1024),
+        ("log_version", 2),
+    ] {
+        if let Some(n) = c.get(k).and_then(Value::as_u64) {
+            c.put(k, n.max(least));
+        }
+    }
+    c
 }
 
 /// load's own mkfs command for C on the image, and the image's size in MiB
@@ -241,14 +298,19 @@ fn mkfs(ty: &str, c: &Value) -> Option<(Vec<String>, u32)> {
     })
 }
 
-/// What `unshare` runs in a mount namespace of its own, where the tmpfs, the
-/// image and its mount are: no other process sees them, and they're gone
-/// with the namespace however the script ends.  (The image's loop device
-/// goes with its mount: mount -o loop makes it so.)  It prints a line for
-/// each try, "NAME ok", or "NAME mkfs", "NAME mount": which of them failed.
+/// What `unshare` runs, in a mount namespace of its own, where the tmpfs,
+/// the image and its mount are (no other process sees them, and they're gone
+/// with the namespace; the image's loop device goes with its mount: mount -o
+/// loop makes it so), and as process 1 of a PID namespace of its own: when
+/// it ends, the kernel kills whatever it started, a mkfs or a mount that
+/// hangs too, and so nothing keeps the mount namespace, which has a copy of
+/// every mount bko-holt sees.  `tries` is what `probe` adds before it: a
+/// line for each try, "NAME ok", or "NAME mkfs", "NAME mount": which of them
+/// failed.  "time out": it had its $4 seconds, and was killed.  (The time is
+/// kept here, so it's kept when bko-holt is killed as well: nothing is
+/// printed before the kill, since a closed pipe would end what prints.)
 const PROBE: &str = r#"p=/mnt; [ -d "$p" ] || p=/tmp
-mount --make-rprivate / && mount -t tmpfs -o size="$2"m,mode=0700 bko-holt "$p" && cd "$p" && mkdir m || exit 3
-t=$1; mb=$3
+t=$1; mb=$3; secs=$4
 try() {
 n=$1; shift; rm -f i
 dd if=/dev/zero of=i bs=1048576 count=0 seek="$mb" || { echo "$n image"; return 1; }
@@ -256,6 +318,16 @@ dd if=/dev/zero of=i bs=1048576 count=0 seek="$mb" || { echo "$n image"; return 
 mount -t "$t" -o loop "$p/i" "$p/m" || { echo "$n mount"; return 1; }
 echo "$n ok"; umount "$p/m"
 }
+trial() {
+mount --make-rprivate / && mount -t tmpfs -o size="$1"m,mode=0700 bko-holt "$p" && cd "$p" && mkdir m || exit 3
+tries
+}
+trial "$2" & w=$!
+{ sleep "$secs" >/dev/null 2>&1; kill -9 $w; } & k=$!
+wait $w
+[ $? -ne 137 ] || echo time out
+kill -9 $k
+exit 0
 "#;
 
 /// unshare's arguments to try C (a TY) as load would make it; where it
@@ -277,13 +349,18 @@ fn probe(sys: &Sys, ty: &str, c: &Value, doubts: &[&Feature]) -> Option<Vec<Stri
         .map(|n| Some(format!("try {n} {}", line(doubts.get(..n)?)?.0)))
         .collect::<Option<Vec<_>>>()?
         .join(" ||\n");
-    let script =
-        format!("{PROBE}try full {full} && exit 0\n{without} || exit 0\ntry again {full}\n");
+    let script = format!(
+        "tries() {{\ntry full {full} && return\n{without} || return\ntry again {full}\n}}\n{PROBE}"
+    );
     Some(
-        ["-m", "sh", "-c", &script, "bko-holt", ty]
+        ["-m", "-p", "-f", "sh", "-c", &script, "bko-holt", ty]
             .iter()
             .map(ToString::to_string)
-            .chain([TMPFS_MIB.to_string(), mib.to_string()])
+            .chain([
+                TMPFS_MIB.to_string(),
+                mib.to_string(),
+                TRIAL_SECS.to_string(),
+            ])
             .collect(),
     )
 }
@@ -296,11 +373,11 @@ enum Verdict {
     Unknown(String),
 }
 
-/// What the probe's output says (None: it couldn't be run, or ran out of
-/// time).
+/// What the probe's output says (None: it couldn't be run, or didn't even
+/// end when its time was over).
 fn verdict(out: Option<&str>) -> Verdict {
     let Some(out) = out else {
-        return Verdict::Unknown("the trial couldn't be run (unshare, or it took too long)".into());
+        return Verdict::Unknown("the trial couldn't be run (unshare), or didn't end".into());
     };
     let tries: Vec<(&str, &str)> = out
         .lines()
@@ -313,6 +390,9 @@ fn verdict(out: Option<&str>) -> Verdict {
     match (said("full"), without, said("again")) {
         (Some("ok"), _, _) => Verdict::Mounts,
         (Some("mount"), Some(n), Some("mount")) => Verdict::Cannot(n),
+        _ if said("time").is_some() => Verdict::Unknown(format!(
+            "the trial's mkfs and mounts weren't done in {TRIAL_SECS} seconds"
+        )),
         (Some("mount"), Some(_), _) => {
             Verdict::Unknown("the trial's mount failed, and then didn't fail again".into())
         }
@@ -323,7 +403,7 @@ fn verdict(out: Option<&str>) -> Verdict {
         (Some("mkfs"), _, _) => {
             Verdict::Unknown("this system's mkfs couldn't make it on the trial's image, so format may fail too".into())
         }
-        _ => Verdict::Unknown("the trial had no image or tmpfs to work on".into()),
+        _ => Verdict::Unknown("the trial couldn't be set up (its namespaces, tmpfs or image)".into()),
     }
 }
 
@@ -385,12 +465,13 @@ fn names(f: &[&Feature]) -> String {
 
 /// What a kernel needs to have FEATURES.
 fn needs(f: &[&Feature]) -> String {
-    let (major, minor) = f.iter().map(|f| f.since).max().unwrap_or_default();
-    let mut out = format!("Linux {major}.{minor} or newer");
-    for c in f.iter().filter_map(|f| f.config) {
-        out += &format!(", built with {c}");
+    let with: Vec<&str> = f.iter().filter_map(|f| f.config).collect();
+    let built = format!("built with {}", with.join(" and "));
+    match f.iter().map(|f| f.since).max().unwrap_or_default() {
+        (0, 0) => format!("a kernel {built}"),
+        (major, minor) if with.is_empty() => format!("Linux {major}.{minor} or newer"),
+        (major, minor) => format!("Linux {major}.{minor} or newer, {built}"),
     }
-    out
 }
 
 /// What is said of M on KERNEL.
@@ -578,6 +659,7 @@ mod tests {
     use crate::load::{Parsed, parse_args};
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
+    use std::time::Duration;
 
     /// Debian 13's, which hasn't XFS's metadir, and two that have it all.
     const DEB13: &str = "6.12.118+deb13-amd64";
@@ -749,6 +831,11 @@ mod tests {
                 "f2fs" => commands::F2FS_SETTABLE.contains(&n),
                 "btrfs" => commands::BTRFS_FEATURES.iter().any(|(sb, _)| *sb == n),
                 _ => {
+                    let n = f
+                        .iter()
+                        .find(|f| f.name == n)
+                        .and_then(|f| f.lacks)
+                        .unwrap_or(n);
                     let on = commands::mkfs_xfs("d", &xfs(&[n]), None).join(" ");
                     let off = commands::mkfs_xfs("d", &xfs(&[]), None).join(" ");
                     on == off.replace(&format!("{n}=0"), &format!("{n}=1")) && on != off
@@ -767,17 +854,19 @@ mod tests {
         let s = sys(&tree, DEB13, FakeRunner::default());
         let c = pclos();
         let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, DEB13)).unwrap();
-        assert_eq!(argv[..3], ["-m", "sh", "-c"]);
-        assert_eq!(argv[4..], ["bko-holt", "xfs", "256", "512"]);
+        assert_eq!(argv[..5], ["-m", "-p", "-f", "sh", "-c"]);
+        assert_eq!(argv[6..], ["bko-holt", "xfs", "256", "512", "20"]);
+        // It ends itself before its time limit would end only unshare.
+        assert!(Duration::from_secs(TRIAL_SECS + 5) < crate::sys::TIME_LIMIT);
         let made = |metadir: u8| {
             format!(
                 "/usr/sbin/mkfs.xfs -f -m crc=1,finobt=1,rmapbt=1,reflink=1,inobtcount=1,bigtime=1,metadir={metadir} -i sparse=1,nrext64=1,size=512,exchange=1,maxpct=25 -n ftype=1,size=4096,parent=1 -b size=4096 -s size=512 -l lazy-count=1,version=2 ./i"
             )
         };
         assert_eq!(
-            argv[3].strip_prefix(PROBE).unwrap(),
+            argv[5].strip_suffix(PROBE).unwrap(),
             format!(
-                "try full {} && exit 0\ntry 1 {} || exit 0\ntry again {}\n",
+                "tries() {{\ntry full {} && return\ntry 1 {} || return\ntry again {}\n}}\n",
                 made(1),
                 made(0),
                 made(1)
@@ -791,14 +880,14 @@ mod tests {
                 .replace("exchange=1", &format!("exchange={e}"))
         };
         assert!(
-            argv[3].contains(&format!(
-                "\ntry 1 {} ||\ntry 2 {} ||\ntry 3 {} || exit 0\n",
+            argv[5].contains(&format!(
+                "\ntry 1 {} ||\ntry 2 {} ||\ntry 3 {} || return\n",
                 off(0, 1, 1),
                 off(0, 0, 1),
                 off(0, 0, 0)
             )),
             "{}",
-            argv[3]
+            argv[5]
         );
         // ext4, btrfs and f2fs the same way.
         let ext4 = crate::json::Obj::new()
@@ -816,7 +905,7 @@ mod tests {
             .set("reserved_gdt_blocks", 127u64)
             .set("features", vec!["resize_inode", "extent", "casefold"])
             .build();
-        let (argv, mib) = mkfs("ext4", &scratch(&ext4, &[&CASEFOLD])).unwrap();
+        let (argv, mib) = mkfs("ext4", &scratch(&ext4, &[&casefold(5, 2)])).unwrap();
         assert_eq!(
             argv.join(" "),
             "mke2fs -F -q -t ext4 -O none,resize_inode,extent -b 4096 -I 256 ./i"
@@ -851,7 +940,10 @@ mod tests {
             line(&[]),
             "mkfs.f2fs -f -q -O extra_attr,casefold -C utf8 ./i"
         );
-        assert_eq!(line(&[&CASEFOLD]), "mkfs.f2fs -f -q -O extra_attr ./i");
+        assert_eq!(
+            line(&[&casefold(5, 4)]),
+            "mkfs.f2fs -f -q -O extra_attr ./i"
+        );
     }
 
     /// What the trial printed on real systems (2026-12-02), and what it
@@ -883,6 +975,15 @@ mod tests {
             assert!(matches!(v(o), Verdict::Unknown(_)), "{o:?}");
         }
         assert!(matches!(verdict(None), Verdict::Unknown(_)));
+        // What it has said before its time was over counts.
+        assert_eq!(
+            v("full mount\n1 ok\nagain mount\ntime out\n"),
+            Verdict::Cannot(1)
+        );
+        assert!(matches!(
+            v("full mount\n1 ok\ntime out\n"),
+            Verdict::Unknown(w) if w.contains("in 20 seconds")
+        ));
     }
 
     #[test]
@@ -959,7 +1060,9 @@ mod tests {
         let trial = key(&tree, DEB13, &c);
         for (out, why) in [
             (None, "couldn't be run"),
-            (Some(""), "no image or tmpfs"),
+            (Some(""), "couldn't be set up"),
+            (Some("full mount\n1 ok\ntime out\n"), "in 20 seconds"),
+            (Some("time out\n"), "in 20 seconds"),
             (Some("full mkfs\n"), "mkfs couldn't make it"),
             (Some("full mount\n1 mount\n"), "no loop device?"),
             (Some("full mount\n1 ok\nagain ok\n"), "didn't fail again"),
@@ -1130,19 +1233,19 @@ mod tests {
         let s = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
         let c = pclos();
         let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, DEB13)).unwrap();
-        let script = argv[3].replace("/usr/sbin/mkfs.xfs", "mkfs.xfs").replacen(
+        let script = argv[5].replace("/usr/sbin/mkfs.xfs", "mkfs.xfs").replacen(
             "p=/mnt; [ -d \"$p\" ] || p=/tmp",
             &format!("p={}", shell_quote(&format!("{d}/w"))),
             1,
         );
-        assert_ne!(script, argv[3]);
+        assert_ne!(script, argv[5]);
         let run = |kernel_old: bool, mkfs_old: bool| {
             std::fs::remove_dir_all(dir.path().join("w")).unwrap();
             std::fs::create_dir(dir.path().join("w")).unwrap();
             let on = |b: bool| if b { "/" } else { "/nonexistent" };
             let o = std::process::Command::new("sh")
                 .args(["-c", &script])
-                .args(&argv[4..])
+                .args(&argv[6..])
                 .env("PATH", format!("{d}:/usr/bin:/bin:/usr/sbin:/sbin"))
                 .env("KERNEL_OLD", on(kernel_old))
                 .env("MKFS_OLD", on(mkfs_old))
@@ -1156,5 +1259,245 @@ mod tests {
         assert_eq!(verdict(Some(&old)), Verdict::Cannot(1));
         assert_eq!(run(false, true), "full mkfs\n1 mkfs\n");
         assert_eq!(run(true, true), "full mkfs\n1 mkfs\n");
+    }
+
+    /// A CentOS 7.2's root: no crc, inodes of 256 bytes.
+    fn v4() -> Value {
+        let mut c = xfs(&["lazysbcount", "attr2", "projid32bit"]);
+        c.put("inode_size", 256u64);
+        c.put("block_size", 512u64);
+        c.put("dir_block_size", 4096u64);
+        c.put("log_version", 1u64);
+        c
+    }
+
+    /// XFS's V4 format is in doubt whatever the release, and tried with
+    /// what V5 has in its place.
+    #[test]
+    fn the_v4_format() {
+        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
+            assert_eq!(doubts(kernel, &v4()), ["the V4 format"], "{kernel}");
+        }
+        assert!(!doubts(DEB13, &pclos()).contains(&"the V4 format"));
+        let c = v4();
+        let line = |off: &[&Feature]| mkfs("xfs", &scratch(&c, off)).unwrap().0.join(" ");
+        let full = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,maxpct=25 -n ftype=0,size=4096,parent=0 -b size=512 -s size=512 -l lazy-count=1,version=1 ./i";
+        assert_eq!(line(&[]), full);
+        assert_eq!(
+            line(&[&XFS_V4]),
+            full.replace("crc=0", "crc=1")
+                .replace("size=256", "size=512")
+                .replace("ftype=0", "ftype=1")
+                .replace("-b size=512", "-b size=1024")
+                .replace("version=1", "version=2")
+        );
+        // Larger ones, and none, stay.
+        let mut big = xfs(&[]);
+        big.put("inode_size", 2048u64);
+        let big = mkfs("xfs", &scratch(&big, &[&XFS_V4])).unwrap().0.join(" ");
+        assert!(
+            big.contains(" -m crc=1,")
+                && big.contains("size=2048,")
+                && big.contains(" -b size=4096 ")
+                && big.ends_with(" lazy-count=1,version=2 ./i"),
+            "{big}"
+        );
+        let bare = crate::json::Obj::new().set("type", "xfs").build();
+        let bare = mkfs("xfs", &scratch(&bare, &[&XFS_V4])).unwrap().0;
+        assert_eq!(
+            bare.join(" "),
+            "mkfs.xfs -f -m crc=1,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,exchange=0 -n ftype=1,parent=0 -l lazy-count=1 ./i"
+        );
+        // Its trial.
+        let tree = Tree::new("kernelfs");
+        let s = sys(&tree, NEW, FakeRunner::default());
+        let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, NEW)).unwrap();
+        let of = |off: &[&Feature]| format!("/usr/sbin/{}", line(off));
+        assert_eq!(
+            argv[5].strip_suffix(PROBE).unwrap(),
+            format!(
+                "tries() {{\ntry full {} && return\ntry 1 {} || return\ntry again {}\n}}\n",
+                of(&[]),
+                of(&[&XFS_V4]),
+                of(&[])
+            )
+        );
+    }
+
+    #[test]
+    fn a_kernel_without_the_v4_format() {
+        let tree = Tree::new("kernelfs");
+        let c = v4();
+        let trial = key(&tree, NEW, &c);
+        let on = |out: Option<&str>| {
+            let r = match out {
+                Some(o) => FakeRunner::default().with(&trial, o),
+                None => FakeRunner::default(),
+            };
+            check(&sys(&tree, NEW, r), &c)
+        };
+        // Rocky 10's.
+        let (p, n) = on(Some("full mount\n1 ok\nagain mount\n"));
+        assert!(n.0.is_empty(), "{:?}", n.0);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
+        assert_eq!(
+            p[0].text,
+            "/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with the V4 format, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_V4"
+        );
+        assert_eq!(
+            p[0].to_json()
+                .compact()
+                .split_once(",\"features\"")
+                .unwrap()
+                .1,
+            r#":["the V4 format"],"kernel":"7.2.12+deb13-amd64","needs":"a kernel built with CONFIG_XFS_SUPPORT_V4"}"#
+        );
+        // Debian's.
+        let (p, n) = on(Some("full ok\n"));
+        assert!(p.is_empty() && n.0.is_empty(), "{p:?} {:?}", n.0);
+        // An mkfs.xfs that makes no V4 any more, a V5 that doesn't mount
+        // either, no answer.
+        for out in [
+            Some("full mkfs\n1 ok\nagain mkfs\n"),
+            Some("full mount\n1 mkfs\n"),
+            Some("full mount\n1 mount\n"),
+            Some("time out\n"),
+            None,
+        ] {
+            let (p, n) = on(out);
+            assert!(p.is_empty(), "{out:?}: {p:?}");
+            assert_eq!(n.0.len(), 1, "{out:?}");
+            assert_eq!(n.0[0].code, NoteCode::KernelMountUnchecked);
+            assert!(
+                n.0[0].text.contains("can mount xfs with the V4 format "),
+                "{}",
+                n.0[0].text
+            );
+        }
+    }
+
+    /// What's needed: casefold's release is each type's own.
+    #[test]
+    fn what_is_needed() {
+        let of = |ty: &str, f: &[&str]| {
+            let c = crate::json::Obj::new()
+                .set("type", ty)
+                .set("features", f.to_vec())
+                .build();
+            needs(&doubtful(ty, &c, "custom"))
+        };
+        assert_eq!(
+            of("f2fs", &["casefold"]),
+            "Linux 5.4 or newer, built with CONFIG_UNICODE"
+        );
+        assert_eq!(
+            of("ext4", &["casefold"]),
+            "Linux 5.2 or newer, built with CONFIG_UNICODE"
+        );
+        assert_eq!(
+            of("ext4", &["casefold", "verity"]),
+            "Linux 5.4 or newer, built with CONFIG_UNICODE"
+        );
+        assert_eq!(of("btrfs", &["simple_quota"]), "Linux 6.7 or newer");
+        assert_eq!(of("xfs", &[]), "a kernel built with CONFIG_XFS_SUPPORT_V4");
+    }
+
+    /// A mkfs that never returns, and what it started: the trial says so when
+    /// its time is over, and leaves no process (so no namespace either).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trial_that_hangs_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        // As a user, in a user namespace: some systems have it off.
+        let user = ["-U", "-r"];
+        let able = Command::new("unshare")
+            .args(user)
+            .args(["-m", "-p", "-f", "true"])
+            .stderr(Stdio::null())
+            .status();
+        if !able.is_ok_and(|s| s.success()) {
+            eprintln!("no user namespaces here: skipped");
+            return;
+        }
+        let dir = crate::testutil::TempDir::new("kernelfs-hang");
+        let d = dir.path().display().to_string();
+        let mkfs = dir.path().join("mkfs.xfs");
+        std::fs::create_dir(dir.path().join("w")).unwrap();
+        // Its own path is in its command line, and its child's.
+        std::fs::write(
+            &mkfs,
+            "#!/bin/sh\ntrap '' TERM HUP\nsh -c 'while :; do sleep 1; done' \"$0\" &\nwhile :; do sleep 1; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mkfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tree = Tree::new("kernelfs");
+        let s = sys(&tree, DEB13, FakeRunner::default());
+        let c = pclos();
+        let mut argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, DEB13)).unwrap();
+        argv[5] = argv[5]
+            .replace(
+                "/usr/sbin/mkfs.xfs",
+                &shell_quote(&mkfs.display().to_string()),
+            )
+            .replacen(
+                "p=/mnt; [ -d \"$p\" ] || p=/tmp",
+                &format!("p={}", shell_quote(&format!("{d}/w"))),
+                1,
+            );
+        *argv.last_mut().unwrap() = "2".to_string();
+        let left = || -> Vec<String> {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+                .map(|c| String::from_utf8_lossy(&c).replace('\0', " "))
+                .filter(|c| c.contains(&d))
+                .collect()
+        };
+        let start = || {
+            let child = Command::new("unshare")
+                .args(user)
+                .args(&argv)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            child
+        };
+        let child = start();
+        // The mkfs and its child are at it.
+        let running = left();
+        assert!(
+            running.iter().filter(|c| c.contains("/mkfs.xfs")).count() >= 3,
+            "{running:?}"
+        );
+        let out = child.wait_with_output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out, "time out\n");
+        assert!(matches!(verdict(Some(&out)), Verdict::Unknown(_)));
+        assert_eq!(left(), [""; 0]);
+        // Nobody reads it any more (bko-holt was killed); nor is unshare
+        // there (the time limit ended it).
+        for unshare_too in [false, true] {
+            let mut child = start();
+            drop(child.stdout.take());
+            if unshare_too {
+                child.kill().unwrap();
+            }
+            assert!(!left().is_empty());
+            let gone = (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                left().is_empty()
+            });
+            let _ = child.wait();
+            assert!(gone, "{:?}", left());
+        }
+        // And its tmpfs was never seen here.
+        let here = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!here.contains(&d), "{here}");
     }
 }

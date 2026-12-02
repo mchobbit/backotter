@@ -62,7 +62,10 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   5. The wait: each host's queue/RUN/done, the runners' PIDs and logs.  A runner
      has ended when it reads as gone and its runner-HOST.log says queue done,
      stopped or aborted, or it reads as gone twice; an ssh that fails is never
-     "gone", nor an unreadable ledger "no row".  Every new done row's ledger row
+     "gone", nor an unreadable ledger "no row".  A runner alive with no line it may run
+     in the todo while no runner has had a job (todo.taken less the done rows) for
+     T2_HOLT_IDLE_S (1800 s; 0: no rule) has hung, as copland's did on 2026-11-27: the
+     queue's stop is touched on its host alone and a problem names it (idle_check).  Every new done row's ledger row
      feeds the stop rules (stop-os OS takes that OS's lines out of the todo, an
      offline guest being an OS of its own; stop-starts, stop-family and stop-run
      touch /bkoscratch/holttest1d/queue/RUN/stop on every host, the file ht1-queue.sh
@@ -152,6 +155,10 @@ CROSS_PLATS = ("freebsd", "netbsd", "illumos", "openbsd", "dragonfly")
 CROSS_RESERVE = {"openbsd": 3, "dragonfly": 3}
 CROSS_TIMEOUT_S = 3600
 QUEUE_TIMEOUT_S = 16 * 3600
+# The idle rule (wait_queue, idle_check): a runner alive with no line it may run in the todo
+# while no runner has had a job this long has hung (the 2026-11-27 copland hang, d4aea22): its
+# queue's stop on its host, and a problem.  T2_HOLT_IDLE_S overrides it; 0 turns the rule off.
+IDLE_S = 1800
 DEFAULT_RESERVE_GIB = 3.0
 STOPPING = ("stop-starts", "stop-family", "stop-run")
 
@@ -161,6 +168,45 @@ class NoCopy(Exception):
 
 
 # --- cells, platforms, todo lines -------------------------------------------------------------
+
+def idle_limit(env=None):
+    """The idle rule's seconds: T2_HOLT_IDLE_S (a whole number; 0: no rule), else IDLE_S."""
+    v = ((os.environ if env is None else env).get("T2_HOLT_IDLE_S") or "").strip()
+    try:
+        return max(0, int(v)) if v else IDLE_S
+    except ValueError:
+        return IDLE_S
+
+
+def todo_lines(text):
+    """A todo's lines as ht1-queue.sh pops them: comments and blank lines left out."""
+    return [s for s in (x.split("#", 1)[0].strip() for x in (text or "").splitlines()) if s]
+
+
+def skipped_here(line, skip):
+    """Whether ht1-queue.sh's ONLY_ELSEWHERE SKIP leaves todo LINE to the other hosts (its pop's
+    and idle_done's match: the line, =LINE, its name less =D and %M, its base guest)."""
+    nm = re.split(r"[=%]", line, maxsplit=1)[0]
+    g = re.split(r"[+=%]", line, maxsplit=1)[0]
+    return any(c in (line, "=" + line, nm, g) for c in skip or ())
+
+
+def jobs_under_way(taken, done, killed=()):
+    """{host: n} of a queue's jobs under way: its todo.taken rows (LINE HOST) with no done row of
+    that host for the line's GV (DONE: (host, gv) pairs), less the lines a reboot killed
+    (KILLED: GVs).  A line that couldn't go back stays taken with no done row and so reads as a
+    job: the idle rule then waits for the cap instead."""
+    out = {}
+    for line in (taken or "").splitlines():
+        ln, _, th = line.split("#", 1)[0].strip().rpartition(" ")
+        if not ln.strip() or not th:
+            continue
+        gv = gv_of("holt:" + re.sub(r"(=[0-9.]+)?(%[0-9.]+)?$", "", ln.strip()))
+        if (th, gv) in done or gv in killed:
+            continue
+        out[th] = out.get(th, 0) + 1
+    return out
+
 
 def todo_line(cell):
     """ht1-queue.sh's todo line of holt:GUEST[+VARIANT]."""
@@ -751,6 +797,7 @@ class Runner:
         self.allowed = dict(self.state["write_allowed"] or {})   # host -> {cell: bytes a write allowance excused}
         self.kept = dict(self.state["write_kept"] or {})         # host -> bytes failed runs' kept state wrote
         self._sigs = {}
+        self._idle = {}         # qrun -> {host: clock() since its runner has been idle} (idle_check)
         if self.state["interrupted"]:   # (a resume of a run stopped by a signal: that stop stands)
             self.stops.append(self.state["interrupted"].get("stop") or "stop-starts: interrupted")
         self.keep_copy()
@@ -1847,6 +1894,8 @@ class Runner:
                 else:
                     gone[h] = 0
                     live.append(h)   # (alive, or the host couldn't be asked)
+            if live:
+                self.idle_check(qrun, live, done)
             if not live:
                 for h, r in (q.get("runners") or {}).items():
                     tail = (self.remote.read(h, r.get("out") or "") or "").strip().splitlines()
@@ -1890,6 +1939,51 @@ class Runner:
                               + ", ".join(left[:10]))
         q["finished"] = utc_now()
         self.state.save()
+
+    def idle_check(self, qrun, live, done):
+        """The idle rule: a live runner (LIVE: their hosts) with no line in the todo it may run
+        (none, or only lines its ONLY_ELSEWHERE leaves to the other hosts) while no runner has
+        had a job (jobs_under_way: todo.taken less the done rows, DONE) for idle_limit() seconds
+        has hung, as copland's did on 2026-11-27 (d4aea22): ht1-queue.sh ends such a runner by
+        itself.  Its queue's stop is touched on its host alone (it starts nothing more and ends
+        "stopped"), and a problem names it; the wait goes on.  Once per host and queue (holt.json's
+        idle_stopped).  A todo or todo.taken that can't be read decides nothing that poll, nor
+        does a held host's (the swap or host rule: its lines wait for the hold's own limit)."""
+        limit = idle_limit()
+        if not limit:
+            return
+        q = self.state["queues"][qrun]
+        clocks = self._idle.setdefault(qrun, {})
+        todo = self.remote.read(self.qhost, f"{QUEUE}/{qrun}/todo")
+        tpath = f"{QUEUE}/{qrun}/todo.taken"
+        taken = self.remote.read(self.qhost, tpath)
+        if taken is None and self.remote.exists(self.qhost, tpath) is False:
+            taken = ""   # (no line taken yet)
+        if todo is None or taken is None:
+            return
+        if q.get("held") or jobs_under_way(taken, set(done), q.get("killed") or {}):
+            clocks.clear()
+            return
+        now = self.clock()
+        lines = todo_lines(todo)
+        stopped = q.setdefault("idle_stopped", {})
+        for h in live:
+            skip = (q.get("elsewhere") or {}).get(h) or ()
+            if h in stopped or any(not skipped_here(x, skip) for x in lines):
+                clocks.pop(h, None)
+                continue
+            since = clocks.setdefault(h, now)
+            if now - since < limit:
+                continue
+            path = f"{QUEUE}/{qrun}/stop"
+            self.remote.touch(h, path)
+            stopped[h] = utc_now()
+            self.state.save()
+            what = "an empty todo" + (f" (only {len(lines)} line(s) left for other hosts)" if lines else "")
+            msg = (f"queue {qrun}: runner on {h} idle with {what} for {int((now - since) // 60)} min: "
+                   f"queue-runner hang? (no runner had a job; touched {path} on {h}; T2_HOLT_IDLE_S {limit})")
+            self.problems.append(msg)
+            self.log(msg)
 
     def check_guards(self, qrun):
         """A run-wide stop of the composite this run is part of (RunGuards): nothing more

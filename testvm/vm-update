@@ -26,7 +26,8 @@ GUEST, vm-update
      it over SSH: the guest's own package manager (apt, dnf, pacman, zypper,
      xbps, apk, eopkg, moss, emerge on Gentoo, building from source only what an
      allowlist names, slackpkg on Slackware (with lilo or ELILO's ESP
-     copies after a kernel upgrade), abroot upgrade on Vanilla OS (into
+     copies after a kernel upgrade), dnf distro-sync on PCLinuxOS (and the
+     kernel its kernel-latest names), abroot upgrade on Vanilla OS (into
      the other root, which the reboot below boots), transactional-update
      dup on MicroOS (into a new snapshot, which the reboot below must
      boot), snap refresh on Ubuntu Core (every snap, the kernel, base,

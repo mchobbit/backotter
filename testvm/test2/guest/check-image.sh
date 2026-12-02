@@ -15,6 +15,8 @@ emit /etc/os-release
 # --- package sources
 has_rule S-apt && emit /etc/apt/sources.list /etc/apt/sources.list.d/*
 has_rule S-dnf && emit /etc/yum.repos.d/fedora-updates.repo /etc/yum.repos.d/rocky*.repo
+# PCLinuxOS (pclinuxos.md): dnf's reposdir, /etc/repo.d, and apt-rpm's sources, if any.
+has_rule S-dnf-pclos && emit /etc/repo.d/*.repo /etc/apt/sources.list /etc/apt/sources.list.d/*.list
 has_rule S-pac && emit /etc/pacman.d/mirrorlist /etc/pacman.d/endeavouros-mirrorlist /etc/pacman.d/cachyos-mirrorlist /etc/pacman.d/chaotic-mirrorlist
 has_rule S-zyp && emit /etc/zypp/repos.d/*.repo
 has_rule S-moss && emit /etc/moss/repo.d/*.kdl /etc/moss/system-model.kdl
@@ -306,6 +308,19 @@ if ! has_rule K-none; then
     # vmlinuz-TYPE aside).
     if has_rule K-slackware; then
         for k in /boot/vmlinuz-*; do [ -f "$k" ] && [ ! -L "$k" ] && echo "$k"; done
+    fi
+    # PCLinuxOS (pclinuxos.md): each /boot/vmlinuz-K (the link vmlinuz aside) with mkinitrd's
+    # initrd-K.img, a gzip newc cpio whose init nash runs ("no-initrd", "not-nash").
+    if has_rule K-pclos; then
+        for k in /boot/vmlinuz-*; do
+            [ -f "$k" ] && [ ! -L "$k" ] || continue
+            i=/boot/initrd-${k#/boot/vmlinuz-}.img
+            if [ ! -s "$i" ]; then echo "$k no-initrd"; continue; fi
+            case $(gzip -dc "$i" 2>/dev/null | cpio -i --quiet --to-stdout init 2>/dev/null | head -n 1) in
+            '#!/bin/nash'*) echo "$k" ;;
+            *) echo "$k not-nash" ;;
+            esac
+        done
     fi
     if has_rule K-fed || has_rule K-ostree; then ls -1 /boot/loader/entries/*.conf 2>/dev/null | grep -v rescue; fi
     # ABRoot (Vanilla OS): each root's kernels in the init LV (label vos-init), one directory a

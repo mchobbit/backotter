@@ -1352,6 +1352,52 @@ print(d[0]["checksum"] if d else "")' "$1"
         # fewer than two.
         if has remove-old-kernels; then remove-old-kernels -a -m -n 2 || exit 1; fi
         urpmi --clean || exit 1
+    # t2-section: Linux.pclos
+    # PCLinuxOS (make-bootstrap.sh: pclinuxos, pclinuxos-bios;
+    # docs/design/pclinuxos.md): dnf5 from /etc/repo.d's unsigned repositories
+    # (gpgcheck=0, over https: Decision 10), before dnf's Fedora steps.
+    # t2-section: Linux.common
+    elif grep -qs '^ID=pclinuxos$' /etc/os-release && has dnf; then
+        # t2-section: Linux.pclos
+        dnf -y distro-sync --refresh || exit 1
+        # The kernels installed, VERSION-pclosN, oldest first: each version is
+        # a package of its own name (kernel-VERSION-pclosN), so distro-sync
+        # never brings a new one, and dnf's installonly_limit never removes
+        # an old one.
+        kernels() { rpm -qa --qf '%{NAME}\n' 'kernel-[0-9]*' | sed 's/^kernel-//' | sort -V; }
+        # The newest, by name: what the kernel-latest metapackage (which isn't
+        # installed) requires.
+        latest=$(dnf -q repoquery --latest-limit=1 --requires kernel-latest | sed -n 's/^kernel-\([0-9][^ ]*\).*/\1/p' | sort -V | tail -n 1)
+        [ -n "$latest" ] || { say "kernel-latest names no kernel"; exit 1; }
+        if [ "$( (kernels; echo "$latest") | sort -V | tail -n 1)" = "$latest" ] && ! kernels | grep -qxF "$latest"; then
+            dnf -y install "kernel-$latest" || exit 1
+        fi
+        # Kernels beyond the newest two, with their kernel-devel (what dkms
+        # built for them goes with the package); never the running one.
+        for v in $(kernels | sort -rV | tail -n +3); do
+            [ "$v" != "$(uname -r)" ] || continue
+            d=$(rpm -q --qf '%{NAME}\n' "kernel-devel-$v") || d=""
+            dnf -y remove "kernel-$v" $d || exit 1
+        done
+        # mkinitrd only warns about what it can't find, and installkernel's
+        # exit status is its scriptlet's, which dnf doesn't fail on.
+        for k in /boot/vmlinuz-*; do
+            [ ! -L "$k" ] || continue
+            [ -s "/boot/initrd-${k#/boot/vmlinuz-}.img" ] || { say "$k has no initrd-${k#/boot/vmlinuz-}.img"; exit 1; }
+        done
+        # GRUB_DEFAULT=saved with GRUB_SAVEDEFAULT=true: GRUB boots the entry
+        # booted last, the old kernel's, until another is chosen in its menu.
+        # So choose the newest kernel's, as a user does there once.
+        if grep -qs '^GRUB_DEFAULT="*saved"*$' /etc/default/grub; then
+            v=$(kernels | tail -n 1)
+            id=$(grep -o "gnulinux-[^']*-advanced-[^']*" /boot/grub2/grub.cfg | grep -F "gnulinux-$v-advanced-" | head -n 1)
+            [ -n "$id" ] || { say "grub.cfg has no entry for kernel $v"; exit 1; }
+            if [ "$(grub2-editenv - list | sed -n 's/^saved_entry=//p')" != "$id" ]; then
+                grub2-set-default "$id" || exit 1
+                step "GRUB's default entry is kernel $v's"
+            fi
+        fi
+        dnf clean all || exit 1
     # t2-section: Linux.dnf
     # Not BigLinux's dnf (and yum), a script that only execs pamac.
     # t2-section: Linux.common

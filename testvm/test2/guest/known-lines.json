@@ -102,6 +102,28 @@
   "^Total ",
   "^Last metadata expiration"
  ],
+ "dnf-pclos": [
+  "^Updating and loading repositories:$",
+  "^Repositories loaded\\.$",
+  "^Last metadata expiration check: ",
+  "^Package Arch Version Repository Size$",
+  "^(Upgrading|Installing|Installing dependencies|Reinstalling|Downgrading|Removing|Replacing|Transaction Summary|Running transaction|Complete!|Nothing to do\\.):?$",
+  "^(Upgrading|Installing|Reinstalling|Downgrading|Removing|Replacing): N packages?$",
+  "^(replacing )?\\S+ (xN_N|noarch|iN) \\S+ (xN_N|kdeN|mate|xfceN|<unknown>) N(\\.N)? ([KMG]iB|B)$",
+  "^(\\[ ?N/N\\] )?[^|]*N% \\| N(\\.N)? [KMG]?i?B/s \\| N(\\.N)? [KMG]?i?B \\| NmNs$",
+  "^-+$",
+  "^Total size of inbound packages is N(\\.N)? [KMG]?i?B\\. Need to download N(\\.N)? [KMG]?i?B\\.$",
+  "^After this operation, N(\\.N)? [KMG]?i?B (extra will be used|will be freed) \\(install N(\\.N)? [KMG]?i?B, remove N(\\.N)? [KMG]?i?B\\)\\.$",
+  "^>>> (Running|Finished) %\\w+ scriptlet: \\S+$",
+  "^>>> Scriptlet output:$",
+  "^>>>$",
+  "^>>> A reboot is recommended to start the pipewire sound system\\.$",
+  "^>>> (Preparing kernel \\S+ for module build:|\\(This is not compiling a kernel, just preparing kernel symbols\\)|Storing current \\.config to be restored when complete|Running Generic preparation routine|using /boot/config-\\S+|make (oldconfig|prepare)\\.\\.\\.|Building module:|cleaning build area\\.\\.\\.|'make' -jN -C /lib/modules/\\S+/build M=\\$\\(pwd\\)\\.\\.\\.|DKMS: (build|install) Completed\\.|\\S+\\.ko(\\.gz)?:|- Installation|- Installing to /lib/modules/\\S+)$",
+  "^>>> (make clean|cleaning kernel tree \\(make clean\\)|depmod)\\.\\.\\.\\(bad exit status: N\\)$",
+  "^in-guest: step: GRUB's default entry is kernel \\S+'s$",
+  "^Warning: skipped OpenPGP checks for N packages? from repository: (xN_N|kdeN|mate|xfceN)$",
+  "^Removed N files, N directories \\(total of N(\\.N)? [KMG]?i?B\\)\\. ZERO errors occurred\\.$"
+ ],
  "rpm-ostree": [
   "^Pulling manifest: ostree-[a-z-]+:\\S+$",
   "^Importing: ostree-[a-z-]+:\\S+ \\(digest: shaN:HEX\\)$",

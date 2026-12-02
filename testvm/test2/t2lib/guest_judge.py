@@ -28,7 +28,7 @@ NEW_NEEDS = ("new:firmware", "new:ssh", "new:restic", "new:rustic", "new:smoke")
 KERNELS_MAX = {"K-deb": 3, "K-fed": 5, "K-ostree": 2, "K-pac": 2, "K-apk": 3, "K-void": 2, "K-moss": 3, "K-nix": 3, "K-fbsd": 3,
                "K-nbsd": 3, "K-obsd": 4, "K-dfly": 3, "K-ill": 4, "K-haiku": 2, "K-alpbsd": 3,
                "K-gentoo": 3, "K-anduinos": 3, "K-pve": 3, "K-pika": 3, "K-cbm": 3,
-               "K-slackware": 2, "K-sdbu": 3}
+               "K-slackware": 2, "K-sdbu": 3, "K-pclos": 2}
 NO_RULE = "no rule for it"
 # K-pve (Proxmox VE, proxmox.md): Debian's /boot/vmlinuz-K, every one Proxmox's own (K-pve).
 NOT_PVE = "a kernel that isn't Proxmox's (vmlinuz-K-pve)"
@@ -78,6 +78,13 @@ SLACK_MAP_STALE = "LILO's /boot/map is older than the newest kernel: lilo wasn't
 SLACK_ESP_STALE = "ELILO's EFI/Slackware kernel isn't the newest /boot kernel"
 SLACK_ESP_MISSING = "an image= of EFI/Slackware/elilo.conf isn't on the ESP"
 SLACK_NO_LOADER = "neither LILO's /boot/map nor an ELILO kernel on the ESP"
+# K-pclos (PCLinuxOS, pclinuxos.md): /boot/vmlinuz-K, each with mkinitrd's /boot/initrd-K.img whose
+# init nash runs; check-image.sh marks one without (no-initrd, not-nash).  Each kernel version is a
+# package of its own name, so in-guest.sh removes those beyond the newest two.  That GRUB's default
+# is the newest one's is L-grub's (GRUB_DEFAULT=saved: grubenv's saved_entry).
+NOT_NASH_MARK = "not-nash"
+PCLOS_NO_INITRD = "a kernel without its mkinitrd image /boot/initrd-K.img"
+PCLOS_NOT_NASH = "a kernel whose /boot/initrd-K.img has no nash init"
 U0 = "not updated yet (u0): frozen by its builder"
 
 
@@ -346,6 +353,32 @@ def s_dnf(sec):
             out.append("no enabled Rocky repository")
         return sorted(set(out))
     return ["no Fedora or Rocky repository file"]
+
+
+# S-dnf-pclos (PCLinuxOS, pclinuxos.md): dnf's reposdir is /etc/repo.d; default.repo's main
+# repository (x86_64) on, its test and unstable ones off.  Nothing is signed (gpgcheck=0), so every
+# repository that is on is read over https.  No apt-rpm sources: dnf took its place in 2026.
+PCLOS_NO_REPO = "no /etc/repo.d/default.repo"
+PCLOS_NO_MAIN = "PCLinuxOS's main repository (x86_64) isn't enabled"
+PCLOS_TESTING = "a PCLinuxOS test or unstable repository is enabled"
+PCLOS_NOT_HTTPS = "an enabled PCLinuxOS repository isn't read over https"
+PCLOS_APT = "apt-rpm still has sources (/etc/apt/sources.list)"
+
+
+def s_dnf_pclos(sec):
+    if sec.file("/etc/repo.d/default.repo") is None:
+        return [PCLOS_NO_REPO]
+    on = [(name, kv) for lines in sec.glob("/etc/repo.d/*.repo").values() for name, kv in _ini(lines) if kv.get("enabled") == "1"]
+    main = dict(_ini(sec.file("/etc/repo.d/default.repo"))).get("x86_64", {})
+    out = [] if main.get("enabled") == "1" else [PCLOS_NO_MAIN]
+    if any(name in ("test", "unstable") for name, _ in on):
+        out.append(PCLOS_TESTING)
+    if any(not kv.get("baseurl", "").startswith("https://") for _, kv in on):
+        out.append(PCLOS_NOT_HTTPS)
+    apt = dict(sec.glob("/etc/apt/sources.list"), **sec.glob("/etc/apt/sources.list.d/*.list"))
+    if any(_active(lines) for lines in apt.values()):
+        out.append(PCLOS_APT)
+    return out
 
 
 def _servers(sec, path):
@@ -623,7 +656,8 @@ def s_slackpkg(sec):
 SOURCE_RULES = {"S-apt": s_apt, "S-dnf": s_dnf, "S-pac": s_pac, "S-zyp": s_zyp, "S-moss": s_moss, "S-apk": s_apk,
                 "S-xbps": s_xbps, "S-nix": s_nix, "S-fbsd": s_fbsd, "S-gbsd": s_gbsd, "S-hbsd": s_hbsd,
                 "S-nbsd": s_nbsd, "S-obsd": s_obsd, "S-dfly": s_dfly, "S-ips": s_ips, "S-haiku": s_haiku,
-                "S-portage": s_portage, "S-eopkg": s_eopkg, "S-slackpkg": s_slackpkg}
+                "S-portage": s_portage, "S-eopkg": s_eopkg, "S-slackpkg": s_slackpkg,
+                "S-dnf-pclos": s_dnf_pclos}
 
 
 # --- L-*: the loader's default entry (#18) -------------------------------------------------------
@@ -1256,6 +1290,11 @@ def judge_kernels(sec, checks):
         return Need("FAIL", None, [NO_ESP])
     if rule == "K-cbm" and any(x.endswith(" " + NO_INITRD_MARK) for x in ks):
         return Need("FAIL", None, [CBM_NO_INITRD])
+    if rule == "K-pclos":
+        lines = [why for mark, why in ((NO_INITRD_MARK, PCLOS_NO_INITRD), (NOT_NASH_MARK, PCLOS_NOT_NASH))
+                 if any(x.endswith(" " + mark) for x in ks)]
+        if lines:
+            return Need("FAIL", None, lines)
     if rule == "K-slackware":
         lines = slackware_boot_lines(sec.cmd("slackware-boot"))
         if lines:
@@ -1522,7 +1561,7 @@ def newest_kernel_lines(lines, rule, sec=None, steps=None):
     if rule == "K-snapcore":
         return _snapcore_kernel_lines(kv, installed)
     if rule in ("K-deb", "K-fed", "K-void", "K-moss", "K-ostree", "K-gentoo", "K-anduinos", "K-abroot", "K-pve", "K-pika",
-                "K-slackware", "K-sdbu"):
+                "K-slackware", "K-sdbu", "K-pclos"):
         run = kv.get("running")
         if not run or not installed:
             return ["kernel unverified: no running or installed kernel listed"]

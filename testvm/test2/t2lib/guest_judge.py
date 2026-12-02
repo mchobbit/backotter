@@ -28,7 +28,7 @@ NEW_NEEDS = ("new:firmware", "new:ssh", "new:restic", "new:rustic", "new:smoke")
 KERNELS_MAX = {"K-deb": 3, "K-fed": 5, "K-ostree": 2, "K-pac": 2, "K-apk": 3, "K-void": 2, "K-moss": 3, "K-nix": 3, "K-fbsd": 3,
                "K-nbsd": 3, "K-obsd": 4, "K-dfly": 3, "K-ill": 4, "K-haiku": 2, "K-alpbsd": 3,
                "K-gentoo": 3, "K-anduinos": 3, "K-pve": 3, "K-pika": 3, "K-cbm": 3,
-               "K-slackware": 2, "K-sdbu": 3, "K-pclos": 2}
+               "K-slackware": 2, "K-sdbu": 3, "K-mga": 2, "K-pclos": 2}
 NO_RULE = "no rule for it"
 # K-pve (Proxmox VE, proxmox.md): Debian's /boot/vmlinuz-K, every one Proxmox's own (K-pve).
 NOT_PVE = "a kernel that isn't Proxmox's (vmlinuz-K-pve)"
@@ -46,6 +46,11 @@ NO_INITRD = "a kernel without its dracut image /boot/initrd.img-K"
 # /boot/booster.img-K; check-image.sh marks one without it.  The update keeps the newest two.
 NO_BOOSTER_MARK = "no-booster"
 NO_BOOSTER = "a kernel without its booster image /boot/booster.img-K"
+# K-mga (Mageia, mageia.md): /boot/vmlinuz-K, each with its /boot/initrd-K.img (no-initrd), and
+# the links /boot/vmlinuz and /boot/initrd.img (check-image.sh's "link NAME TARGET"), which
+# installkernel points at the newest.  remove-old-kernels -n 2 keeps two.
+MGA_NO_INITRD = "a kernel without its initrd /boot/initrd-K.img"
+MGA_LINK = "/boot/%s isn't a link to the newest kernel's"
 # K-cbm (Solus, solus.md): clr-boot-manager keeps the running, the newest and the last-booted
 # kernel, /usr/lib64/kernel/com.solus-project.TYPE.VER-REL, each with the initrd-NAME its package
 # ships; check-image.sh marks one without it (no-initrd).  uname -r gives it as VER-REL.TYPE.
@@ -653,10 +658,63 @@ def s_slackpkg(sec):
     return out
 
 
+# S-mga (Mageia, mageia.md): urpmi.cfg's blocks, "NAME [URL] {", options one a line, "}", with
+# blanks escaped in NAME; an `ignore` line turns a medium off.  Active and online: Core Release
+# and Core Updates (urpmi.addmedia --distrib's names).  dnf5's mageia*.repo may not name a disc.
+MGA_MEDIA = ("Core Release", "Core Updates")
+MGA_NO_CFG = "no /etc/urpmi/urpmi.cfg"
+MGA_NO_MEDIUM = "urpmi's medium %s is missing, ignored or not online"
+MGA_CDROM = "an active urpmi medium is the install DVD"
+MGA_DNF_OFF = "no enabled Mageia repository for dnf"
+MGA_DNF_LOCAL = "an enabled Mageia dnf repository is a local disc"
+MGA_ONLINE = re.compile(r"(https?|ftp|rsync)://")
+MGA_LOCAL = re.compile(r"(cdrom|cd|dvd|file|media):")
+
+
+def _urpmi_media(lines):
+    """[(name, url, {option: value})] of urpmi.cfg, the global block (no name) left out."""
+    out, cur = [], None
+    for raw in lines or ():
+        x = raw.strip()
+        if not x or x.startswith("#"):
+            continue
+        if x == "}":
+            cur = None
+        elif x.endswith("{"):
+            f = [re.sub(r"\\(.)", r"\1", w) for w in re.findall(r"(?:\\.|\S)+", x[:-1])]
+            cur = {}
+            if f:
+                out.append((f[0], f[1].strip("'") if len(f) > 1 else "", cur))
+        elif cur is not None:
+            k, _, v = x.partition(":")
+            cur[k.strip()] = v.strip()
+    return out
+
+
+def s_mga(sec):
+    cfg = sec.file("/etc/urpmi/urpmi.cfg")
+    if cfg is None:
+        return [MGA_NO_CFG]
+    active = [m for m in _urpmi_media(cfg) if "ignore" not in m[2]]
+    online = {n for n, url, o in active
+              if MGA_ONLINE.match(url) or (not url and (o.get("mirrorlist") == "$MIRRORLIST"
+                                                        or MGA_ONLINE.match(o.get("mirrorlist", ""))))}
+    out = [MGA_NO_MEDIUM % n for n in MGA_MEDIA if n not in online]
+    if any(url.startswith("cdrom:") for _, url, _ in active):
+        out.append(MGA_CDROM)
+    repos = sec.glob("/etc/yum.repos.d/mageia*.repo")
+    on = [kv for lines in repos.values() for _, kv in _ini(lines) if kv.get("enabled", "1") in ("1", "true", "yes")]
+    if repos and not on:
+        out.append(MGA_DNF_OFF)
+    if any(MGA_LOCAL.match(kv.get("baseurl", "")) for kv in on):
+        out.append(MGA_DNF_LOCAL)
+    return out
+
+
 SOURCE_RULES = {"S-apt": s_apt, "S-dnf": s_dnf, "S-pac": s_pac, "S-zyp": s_zyp, "S-moss": s_moss, "S-apk": s_apk,
                 "S-xbps": s_xbps, "S-nix": s_nix, "S-fbsd": s_fbsd, "S-gbsd": s_gbsd, "S-hbsd": s_hbsd,
                 "S-nbsd": s_nbsd, "S-obsd": s_obsd, "S-dfly": s_dfly, "S-ips": s_ips, "S-haiku": s_haiku,
-                "S-portage": s_portage, "S-eopkg": s_eopkg, "S-slackpkg": s_slackpkg,
+                "S-portage": s_portage, "S-eopkg": s_eopkg, "S-slackpkg": s_slackpkg, "S-mga": s_mga,
                 "S-dnf-pclos": s_dnf_pclos}
 
 
@@ -1272,6 +1330,10 @@ def judge_kernels(sec, checks):
         return skip(NO_RULE)
     limit = (checks or {}).get("kernels_max") or KERNELS_MAX.get(rule)
     ks = [x.strip() for x in sec.cmd("kernels") or () if x.strip()]
+    links = {}
+    if rule == "K-mga":
+        links = {f[1]: f[2] for f in (x.split(None, 2) for x in ks) if len(f) == 3 and f[0] == "link"}
+        ks = [x for x in ks if not x.startswith("link ")]
     if not ks:
         return Need("FAIL", None, ["no kernel found"])
     if rule == "K-abroot":
@@ -1290,6 +1352,12 @@ def judge_kernels(sec, checks):
         return Need("FAIL", None, [NO_ESP])
     if rule == "K-cbm" and any(x.endswith(" " + NO_INITRD_MARK) for x in ks):
         return Need("FAIL", None, [CBM_NO_INITRD])
+    if rule == "K-mga":
+        if any(x.endswith(" " + NO_INITRD_MARK) for x in ks):
+            return Need("FAIL", None, [MGA_NO_INITRD])
+        lines = _mga_link_lines(ks, links)
+        if lines:
+            return Need("FAIL", None, lines)
     if rule == "K-pclos":
         lines = [why for mark, why in ((NO_INITRD_MARK, PCLOS_NO_INITRD), (NOT_NASH_MARK, PCLOS_NOT_NASH))
                  if any(x.endswith(" " + mark) for x in ks)]
@@ -1300,6 +1368,13 @@ def judge_kernels(sec, checks):
         if lines:
             return Need("FAIL", None, lines)
     return Need("PASS", f"{len(ks)} kernel{'s' if len(ks) != 1 else ''}")
+
+
+def _mga_link_lines(ks, links):
+    """K-mga: /boot/vmlinuz and /boot/initrd.img are links to the newest kernel's files."""
+    top = newest([x[len("/boot/vmlinuz-"):] for x in ks])
+    want = {"vmlinuz": f"vmlinuz-{top}", "initrd.img": f"initrd-{top}.img"}
+    return [MGA_LINK % n for n, t in want.items() if links.get(n, "-") not in (t, "/boot/" + t)]
 
 
 def slackware_boot_lines(lines):
@@ -1561,7 +1636,7 @@ def newest_kernel_lines(lines, rule, sec=None, steps=None):
     if rule == "K-snapcore":
         return _snapcore_kernel_lines(kv, installed)
     if rule in ("K-deb", "K-fed", "K-void", "K-moss", "K-ostree", "K-gentoo", "K-anduinos", "K-abroot", "K-pve", "K-pika",
-                "K-slackware", "K-sdbu", "K-pclos"):
+                "K-slackware", "K-sdbu", "K-mga", "K-pclos"):
         run = kv.get("running")
         if not run or not installed:
             return ["kernel unverified: no running or installed kernel listed"]

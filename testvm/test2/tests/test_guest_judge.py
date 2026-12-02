@@ -215,6 +215,36 @@ class Sources(unittest.TestCase):
         self.assertEqual(src("S-haiku", sec(("cmd pkgman-repos", "HaikuPorts"))).v, "PASS")
         self.assertEqual(src("S-haiku", sec(("cmd pkgman-repos", ""))).v, "FAIL")
 
+    # mageia10's urpmi.cfg after its first boot, and the DVD install's before it (first-boot.txt)
+    MGA = ("{\n}\n\nCore\\ Release  {\n  key-ids: 80420f66\n  mirrorlist: $MIRRORLIST\n  with-dir: media/core/release\n}\n\n"
+           "Core\\ Release\\ Debug  {\n  ignore\n  mirrorlist: $MIRRORLIST\n  with-dir: media/debug/core/release\n}\n\n"
+           "Core\\ Updates  {\n  key-ids: 80420f66\n  mirrorlist: $MIRRORLIST\n  update\n  with-dir: media/core/updates\n}\n")
+    MGA_DVD = ("{\n}\n\nCore\\ Release\\ (Installer) cdrom://x86_64/media/core {\n  key-ids: 80420f66\n}\n\n"
+               "Nonfree\\ Release\\ (Installer) cdrom://x86_64/media/nonfree {\n  ignore\n  key-ids: 80420f66\n}\n")
+
+    def test_mga_media(self):
+        def lines(cfg, *more):
+            return src("S-mga", sec(("file /etc/urpmi/urpmi.cfg", cfg), *more)).lines or []
+        no_r, no_u = (J.MGA_NO_MEDIUM % n for n in J.MGA_MEDIA)
+        self.assertEqual(src("S-mga", sec(("file /etc/urpmi/urpmi.cfg", self.MGA))).v, "PASS")
+        self.assertEqual(src("S-mga", sec(("cmd x", ""))).lines, [J.MGA_NO_CFG])
+        self.assertEqual(lines(self.MGA_DVD), [no_r, no_u, J.MGA_CDROM])
+        self.assertEqual(lines(self.MGA + self.MGA_DVD), [J.MGA_CDROM])
+        ignored = self.MGA_DVD.replace("  key-ids: 80420f66\n", "  ignore\n")
+        self.assertEqual(lines(self.MGA + ignored), [])
+        self.assertEqual(lines(self.MGA.replace("  update\n", "  ignore\n")), [no_u])
+        self.assertEqual(lines(self.MGA.replace("Core\\ Release  {", "Core\\ Release cdrom://x86_64/media/core {")), [no_r, J.MGA_CDROM])
+        self.assertEqual(lines(self.MGA.replace("Core\\ Release  {", "Core\\ Release /mnt/dvd {")), [no_r])
+        url = self.MGA.replace("Core\\ Release  {\n  key-ids: 80420f66\n  mirrorlist: $MIRRORLIST", "Core\\ Release https://ftp.fau.de/m {\n  x: y")
+        self.assertEqual(lines(url), [])
+
+    def test_mga_dnf_repositories(self):
+        def lines(repo):
+            return src("S-mga", sec(("file /etc/urpmi/urpmi.cfg", self.MGA), ("file /etc/yum.repos.d/mageia.repo", repo))).lines or []
+        self.assertEqual(lines("[mageia]\nbaseurl=https://x/media/core/release/\nenabled=1\n[t]\nenabled=0"), [])
+        self.assertEqual(lines("[mageia]\nenabled=0"), [J.MGA_DNF_OFF])
+        self.assertEqual(lines("[mageia]\nbaseurl=file:///mnt/dvd\nenabled=1"), [J.MGA_DNF_LOCAL])
+
     def test_no_rule(self):
         n = J.judge_image(sec(("cmd x", "")), checks(source="S-none"), POLICY, updates=1)["image:sources"]
         self.assertEqual((n.v, n.why), ("SKIP", J.NO_RULE))
@@ -482,9 +512,34 @@ class Kernels(unittest.TestCase):
         c.update(kw)
         return J.judge_image(sec(("cmd kernels", listing), *more), c, POLICY, 1)["image:kernels"]
 
+    @staticmethod
+    def mga(*vers, initrds=True, vmlinuz=None, initrd=None):
+        """check-image.sh's K-mga listing, the links at the last of VERS."""
+        top = vers[-1]
+        return "\n".join([f"/boot/vmlinuz-{v}" + ("" if initrds else " no-initrd") for v in vers]
+                         + [f"link vmlinuz {vmlinuz or 'vmlinuz-' + top}", f"link initrd.img {initrd or 'initrd-' + top + '.img'}"])
+
+    def test_mga_initrds_and_links(self):
+        """Mageia (mageia.md): each vmlinuz-K's initrd-K.img, and both links at the newest K."""
+        old, new = "6.18.9-desktop-1.mga10", "6.18.60-desktop-1.mga10"
+        ok = self.k("K-mga", self.mga(old, new))
+        self.assertEqual((ok.v, ok.why), ("PASS", "2 kernels"))
+        self.assertEqual(self.k("K-mga", self.mga(old, new, vmlinuz="/boot/vmlinuz-" + new)).v, "PASS")
+        self.assertEqual(self.k("K-mga", self.mga(old, new, initrds=False)).lines, [J.MGA_NO_INITRD])
+        for bad in ("vmlinuz-" + old, "-"):
+            self.assertEqual(self.k("K-mga", self.mga(old, new, vmlinuz=bad)).lines, [J.MGA_LINK % "vmlinuz"])
+        self.assertEqual(self.k("K-mga", self.mga(old, new, initrd=f"initrd-{old}.img")).lines, [J.MGA_LINK % "initrd.img"])
+        self.assertEqual(self.k("K-mga", f"/boot/vmlinuz-{new}").lines, [J.MGA_LINK % "vmlinuz", J.MGA_LINK % "initrd.img"])
+        self.assertEqual(self.k("K-mga", "link vmlinuz -\nlink initrd.img -").lines, ["no kernel found"])
+
     def test_each_rules_limit(self):
         for rule, limit in J.KERNELS_MAX.items():
             end = "-pve" if rule == "K-pve" else ""   # (K-pve's names are a rule of their own)
+            if rule == "K-mga":   # (its links are checked too: test_mga_initrds_and_links)
+                self.assertEqual(self.k(rule, self.mga(*(f"6.18.{i}" for i in range(limit)))).v, "PASS")
+                self.assertEqual(self.k(rule, self.mga(*(f"6.18.{i}" for i in range(limit + 1)))).lines,
+                                 ["more kernels than the updater keeps"])
+                continue
             more = [("cmd slackware-boot", self.SLACK_OK)] if rule == "K-slackware" else []
             self.assertEqual(self.k(rule, "\n".join(f"k{i}{end}" for i in range(limit)), *more).v, "PASS", rule)
             self.assertEqual(self.k(rule, "\n".join(f"k{i}{end}" for i in range(limit + 1)), *more).v, "FAIL", rule)
@@ -808,6 +863,29 @@ class RealLogLines(unittest.TestCase):
                   "\x1b[0m\x1b[36mUpgraded libgcc", "\x1b[36mExtracting the files of openssh-server\x1b[0m (100%) [complete]",
                   "pcre2-10.49-18-1-x86_64.eopkg  (509.2 KB)  3%      0.00 --/- [--:--:--]", "nghttp2-1.70.0-20-1-x86_64.eopkg [cached]",
                   "\x1b[33mTotal size of package(s): 2.57 GB\x1b[0m", "\x1b[33mDownloading 2 package resources (0 cached)\x1b[0m"],
+        # mageia10's (M2's vm-update --try, chopin-20261201T073341Z-1233ef2b, docs/design/mageia.md)
+        "urpmi": ['medium "Core Updates" is up-to-date',
+                  "    $MIRRORLIST: media/core/updates/urpmi-8.137-1.1.mga10.noarch.rpm",
+                  "    $MIRRORLIST: media/core/release/zstd-1.5.7-3.mga10.x86_64.rpm",
+                  "    $MIRRORLIST: media/core/updates/media_info/20261130-141652-synthesis.hdlist.cz",
+                  "        0% of 14MiB completed, ETA = 4m8s, speed = 60KiB                       ",
+                  "        83% of 127MiB completed, ETA = 24s, speed = 1.4MiB",
+                  "installing perl-5.42.0-3.mga10.x86_64.rpm urpmi-8.137-1.1.mga10.noarch.rpm from /var/cache/urpmi/rpms",
+                  "installing" + " lib64exiv2_28-0.28.9-1.mga10.x86_64.rpm" * 12 + " from /var/cache/urpmi/rpms",
+                  "Preparing...                     #############################################",
+                  "      6/7: urpmi                 #############################################",
+                  "  216/241: kernel-desktop-6.18.60-1.mga10", "                                 #############################################",
+                  "      1/6: removing urpmi-8.136-2.mga10.noarch", "     6/6: removing glibc-6:2.42-9.mga10.x86_64",
+                  "You should restart your computer for glibc, kernel-desktop-6.18.60-1.mga10", "restarting urpmi",
+                  "The following packages:\n  cpupower-6.18.60-1.mga10.x86_64\n  python3-six-1.16.0-8.mga10.noarch\n"
+                  'are now orphaned, if you wish to remove them, you can use "urpme --auto-orphans"',
+                  # grub2-common's %posttrans install.sh
+                  "Installing for x86_64-efi platform.", "Installation finished. No error reported.",
+                  # remove-old-kernels -a -m -n 2
+                  " System: Mageia release 10 (Official) for x86_64 | Kernels in /boot/:2 | AUTO:1 | KEEP:2  ", " ==> kernel-desktop",
+                  " 1   : Keep  :     : kernel-desktop-6.18.60-1.mga10-1-1.mga10.x86_64 Tue Dec  1 07:32:39 2026 ",
+                  " 2   : Keep  : U   : kernel-desktop-6.18.35-1.mga10-1-1.mga10.x86_64 Tue Dec  1 06:59:33 2026 ",
+                  "               U = In use now"],
         # gentoo's (G1's vm-update --try, docs/design/gentoo.md)
         "portage": [">>> Emerging binary (2 of 9) net-misc/curl-8.17.0-r1::gentoo", ">>> Installing (2 of 9) net-misc/curl-8.17.0-r1::gentoo",
                     ">>> Jobs: 2 of 9 complete, 1 running                Load avg: 3.05, 2.10, 1.08",
@@ -932,6 +1010,14 @@ class RealLogLines(unittest.TestCase):
         "eopkg": ["Failed to record path /lib32", "Failed handler 'system-presets', please consult the log file: /var/log/usysconf.log",
                   "File conflicts:", "Not removing conflicted file : /usr/bin/envsubst", "System error. Program terminated.",
                   "Installed file /usr/lib64/libheif does not exist on system [Probably you manually deleted]"],
+        # (the dracut[E] and gfxmenu lines are the --try log's; the others show the patterns' edges)
+        "urpmi": ["dracut[E]: Module 'systemd-udevd' depends on module 'systemd', which can't be installed", "/boot/gfxmenu doesn't exist",
+                  "Installation failed:", "installing urpmi-8.137-1.1.mga10.noarch.rpm failed",
+                  "installing" + " lib64exiv2_28-0.28.9-1.mga10.x86_64.rpm" * 3 + " failed: bad signature",
+                  "    6/7: urpmi error: unpacking of archive failed", "error: 6/7: urpmi",
+                  "grub2-install: error: cannot find EFI directory.", "The following packages have bad signatures:",
+                  "    $MIRRORLIST: media/core/updates/urpmi-8.137-1.1.mga10.noarch.rpm failed",
+                  'medium "Core Updates" is not up-to-date', 'unable to update medium "Core Updates"'],
         "rpm-ostree": ["error: Creating importer: failed to invoke method OpenImage: reading manifest 44 in quay.io/fedora/fedora-kinoite: manifest unknown",
                        "[3/56] Fetching ostree chunk 7ef9932682b330f4496 (70.1 MB)...failed",
                        "in-guest: step: ostree: deployment 7afcf66486b5600eac1bb112d6c054f57b4972189465e60d026c15f6551a4b71 staged, "
@@ -1146,6 +1232,12 @@ class NewestKernel(unittest.TestCase):
         self.assertEqual(self.k("K-anduinos", "running 7.0.0-38-generic\ninstalled 7.0.0-38-generic\ninstalled 7.0.0-43-generic"),
                          [J.NOT_NEWEST])
         self.assertEqual(self.k("K-anduinos", "running 7.0.0-38-generic\ninstalled 7.0.0-43-generic"), [J.NO_MODULES])
+
+    def test_mga_is_debians_rule(self):
+        two = "installed 6.18.35-desktop-1.mga10\ninstalled 6.18.60-desktop-1.mga10"
+        self.assertEqual(self.k("K-mga", "running 6.18.60-desktop-1.mga10\n" + two), [])
+        self.assertEqual(self.k("K-mga", "running 6.18.35-desktop-1.mga10\n" + two), [J.NOT_NEWEST])
+        self.assertEqual(self.k("K-mga", "running 6.18.10-desktop-1.mga10\n" + two), [J.NO_MODULES])
 
     def test_sdbu_is_debians_rule(self):
         self.assertEqual(self.k("K-sdbu", "running 7.3.4-1-default\ninstalled 7.3.4-1-default"), [])

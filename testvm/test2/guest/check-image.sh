@@ -18,6 +18,8 @@ has_rule S-dnf && emit /etc/yum.repos.d/fedora-updates.repo /etc/yum.repos.d/roc
 # PCLinuxOS (pclinuxos.md): dnf's reposdir, /etc/repo.d, and apt-rpm's sources, if any.
 has_rule S-dnf-pclos && emit /etc/repo.d/*.repo /etc/apt/sources.list /etc/apt/sources.list.d/*.list
 has_rule S-pac && emit /etc/pacman.d/mirrorlist /etc/pacman.d/endeavouros-mirrorlist /etc/pacman.d/cachyos-mirrorlist /etc/pacman.d/chaotic-mirrorlist
+# Mageia (mageia.md): urpmi's media, and dnf5's repositories beside it.
+has_rule S-mga && emit /etc/urpmi/urpmi.cfg /etc/yum.repos.d/mageia*.repo
 has_rule S-zyp && emit /etc/zypp/repos.d/*.repo
 has_rule S-moss && emit /etc/moss/repo.d/*.kdl /etc/moss/system-model.kdl
 # apk v3 (apk-repositories(5)) also reads repositories.d/*.list in /etc/apk and /lib/apk, and no
@@ -271,6 +273,20 @@ if ! has_rule K-none; then
         for k in /boot/vmlinuz-*; do
             case $k in *.old | *.bak | *.dpkg-bak | '/boot/vmlinuz-*') continue ;; esac
             if [ -e "/boot/booster.img-${k#/boot/vmlinuz-}" ]; then echo "$k"; else echo "$k no-booster"; fi
+        done
+    fi
+    # Mageia (mageia.md): each /boot/vmlinuz-K (the flavour links aside) with its initrd-K.img
+    # (mode 0600: names only, by test -e), then "link NAME TARGET" for the links vmlinuz and
+    # initrd.img ("link NAME -": no such link).
+    if has_rule K-mga; then
+        for k in /boot/vmlinuz-*; do
+            [ -f "$k" ] && [ ! -L "$k" ] || continue
+            case $k in *.old) continue ;; esac
+            if [ -e "/boot/initrd-${k#/boot/vmlinuz-}.img" ]; then echo "$k"; else echo "$k no-initrd"; fi
+        done
+        for l in vmlinuz initrd.img; do
+            t=$(readlink "/boot/$l" 2>/dev/null)
+            echo "link $l ${t:--}"
         done
     fi
     # Aeon (aeon.md, K-sdbu): the running snapshot's /usr/lib/modules/KVER/ that hold a vmlinuz,

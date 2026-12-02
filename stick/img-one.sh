@@ -316,11 +316,23 @@ if [[ -n ${BKO_BOOT_RAM:-} ]]; then
 fi
 bash "$S/boot-modes.sh" "${bopts[@]}" "$P" "$img" test $modes 2>>"$r"
 echo "boot: $(grep -m 1 '^width' test/boot-modes.txt), $(grep -m 1 '^image' test/boot-modes.txt)" >>"$r"
+# notes MODE: boot-test.py's console nudge notes (NetBSD's console stall, img-speed.md T2), as
+# t2's img.py counts them: ", N stall woken" always, slow and silent when there are any (a console
+# silent to its end is the mode's failure line, not a note).
+notes() {
+    local f=test/boot-$1.out w s q
+    w=$(grep -cE '^  note: (stall woken|.*then it answered$)' "$f" 2>/dev/null) || w=0
+    s=$(grep -c '^  note: slow, no stall' "$f" 2>/dev/null) || s=0
+    q=$(grep -cE '^[^ ]+: .*stayed silent through .* \(see ' "$f" 2>/dev/null) || q=0
+    printf ', %s stall woken' "$w"
+    [[ $s -eq 0 ]] || printf ', %s slow' "$s"
+    [[ $q -eq 0 ]] || printf ', %s silent' "$q"
+}
 fails=0 boots=()
 for m in $modes; do
     rc=$(cat "test/boot-$m.rc" 2>/dev/null); [[ $rc =~ ^[0-9]+$ ]] || rc=2
     [[ $rc -eq 0 ]] || fails=$((fails + 1)); boots+=(--boot "$m=$rc")
-    echo "boot $m rc=$rc ($(grep -c '^  ok' "test/boot-$m.out") ok, $(grep -c '^  FAIL' "test/boot-$m.out") FAIL) $(grep -E '^  FAIL|^  ok +(binaries|restic-bko|rustic-bko|bko-holt) ' "test/boot-$m.out" | tr -s ' ' | tr '\n' ' ')" >>"$r"
+    echo "boot $m rc=$rc ($(grep -c '^  ok' "test/boot-$m.out") ok, $(grep -c '^  FAIL' "test/boot-$m.out") FAIL$(notes "$m")) $(grep -E '^  FAIL|^  ok +(binaries|restic-bko|rustic-bko|bko-holt) ' "test/boot-$m.out" | tr -s ' ' | tr '\n' ' ')" >>"$r"
 done
 # A build that passed: with BKO_IMG_COMPRESS=1, its .xz for download and this
 # platform's old images compressed; then, once the provenance is written, the

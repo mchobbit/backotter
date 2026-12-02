@@ -4,10 +4,12 @@ hosts), tool_img.py (the pin), stick/img-one.sh's commit file, boot.sh.
 No host, no VM.  Run from the worktree: python3 -m unittest discover testvm/test2/tests.
 """
 
+import contextlib
 import errno
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -155,6 +157,48 @@ class Parse(unittest.TestCase):
         files = {"boot-bios.out": "bios (usb): reached login in 3 s\n  ok   a  b\n", "boot-bios.rc": "1\n"}
         needs, _ = img.boot_needs(("bios",), files)
         self.assertEqual(needs, {"boot:bios:a": "PASS", "boot:bios": "FAIL"})
+
+    NOTED = ("bios (usb): reached login in 41 s\n  ok   tools  all present\n"
+             "  note: stall woken: the console was quiet 15 s waiting for b'BKO-CHECK x .*\\n': nudged 1 time(s) with '\\x14', and it answered within 2 s\n"
+             "  note: slow, no stall: the console was quiet 15 s waiting for b'BKO-CHECK y .*\\n': nudged 1 time(s) with '\\x14'; nothing held back came at once\n"
+             "  note: the console was quiet 15 s waiting for b'BKO-CHECK z .*\\n': nudged 1 time(s) with '\\x14', then it answered\n")
+
+    def test_the_nudge_notes_are_read(self):
+        got = img.parse_boot_out(self.NOTED)
+        self.assertEqual(len(got["notes"]), 3)
+        self.assertEqual([img.note_kind(n) for n in got["notes"]], ["woken", "slow", "woken"])
+        self.assertEqual([c[0] for c in got["checks"]], ["tools"])
+
+    def test_a_silent_console_is_counted_from_boot_tests_own_words(self):
+        # run()'s real output: the failure line alone names it, and there is no note: line of it.
+        bt = load_boot_test()
+        bt.QUIET_S = 0.3
+        bt.qemu_command = lambda *a, **k: [sys.executable, "-c", "import os\nos.write(1, b'Choose [1-4]: ')\nwhile os.read(0, 4096): pass\n"]
+        real = bt.Console.expect
+        bt.Console.expect = lambda s, *p, timeout, nudge=None: real(s, *p, timeout=min(timeout, 2), nudge=nudge)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out):
+            self.assertFalse(bt.run("x.img", "netbsd", "uefi", "usb", os.path.join(d, "log"), 5, "u"))
+        c = img.console_counts(("uefi",), {"boot-uefi.out": out.getvalue()})
+        self.assertEqual((c["boots"], c["silent"], c["woken"]), (1, 1, 0), out.getvalue())
+
+    def test_the_notes_are_counted_per_boot(self):
+        files = {"boot-bios.out": self.NOTED, "boot-bios.rc": "0\n",
+                 "boot-uefi.out": "uefi (usb): reached login in 3 s\n  ok   tools  all\n", "boot-uefi.rc": "0\n"}
+        c = img.console_counts(("bios", "uefi", "cdrom"), files)
+        self.assertEqual(c, {"boots": 2, "woken": 2, "slow": 1, "silent": 0, "modes": {"bios": ["woken", "slow", "woken"]}})
+        self.assertEqual(img.console_text(c), "console: 2 stall(s) woken, 1 slow, no stall in 2 boot(s) (boot:bios)")
+        self.assertEqual(img.console_text(img.console_counts(("uefi",), files)), "")
+
+    def test_the_stall_rate_warning(self):
+        w = img.console_warning
+        self.assertIsNone(w("netbsd", {"boots": 2, "woken": 1}, {}))                    # one is no trend
+        self.assertIsNone(w("netbsd", {"boots": 2, "woken": 1}, {"boots": 120, "woken": 1}))
+        self.assertIn("3 console stall(s) woken in 102 boot(s), past 1 in 50 (this round 1 in 2)",
+                      w("netbsd", {"boots": 2, "woken": 1}, {"boots": 100, "woken": 2}))
+        self.assertIn("2 console stall(s) woken in 2 boot(s)", w("netbsd", {"boots": 2, "woken": 2}, {}))
+        self.assertIn("1 console(s) stayed silent", w("netbsd", {"boots": 2, "silent": 1}, {"boots": 500}))
+        self.assertIsNone(w("linux", {"boots": 2}, {}))
 
 
 class ManifestBins(unittest.TestCase):
@@ -794,6 +838,37 @@ class Flow(unittest.TestCase):
         self.assertIn("boot.sh", job)
         self.assertEqual(len(io.started), 1)
 
+    def test_the_console_notes_reach_the_row_and_the_report(self):
+        res1 = dict(passing(), bios=(0, Parse.NOTED))
+        io = IO({1: res1}, manifest())
+        history = dict(passrow(manifest(), cell="img:netbsd"), run="t2i-earlier", origin="img:t2i-earlier:netbsd:1",
+                       extra={"manifest": manifest(), "panel": {"result": "pass"}, "console": {"boots": 40, "woken": 0}})
+        panel = dict(history, origin="img:t2i-earlier:netbsd:1.panel", extra=dict(history["extra"], console={"boots": 40, "woken": 9}))
+        res = self.go([PC("img:netbsd")], io, rows=[history, panel])
+        r = io.rows[0]
+        self.assertEqual(r["extra"]["console"], {"boots": 2, "woken": 2, "slow": 1, "silent": 0,
+                                                 "modes": {"bios": ["woken", "slow", "woken"]}})
+        self.assertIn("console: 2 stall(s) woken, 1 slow, no stall in 2 boot(s) (boot:bios)", r["note"])
+        self.assertIn("img:netbsd console: 2 stall(s) woken, 1 slow, no stall in 2 boot(s) (boot:bios)", res["notes"])
+        # 2 in 42 boots (the panel row's copy of the boot row's counts is not counted again)
+        self.assertIn("warning: img:netbsd: 2 console stall(s) woken in 42 boot(s), past 1 in 50 (this round 2 in 2)", res["notes"])
+        self.assertEqual(res["exit"], 0)
+
+    def test_old_boots_dont_hide_a_rate_that_has_risen(self):
+        def row(i, boots, woken):
+            return dict(passrow(manifest(), cell="img:netbsd"), run=f"t2i-{i}", t=f"2026-11-{i:02}T00:00:00Z",
+                        extra={"manifest": manifest(), "panel": {"result": "pass"}, "console": {"boots": boots, "woken": woken}})
+        # Oldest last in time: 5000 good boots, then 100 with 3 stalls.
+        res = self.go([PC("img:netbsd")], IO({1: passing()}, manifest()), rows=[row(1, 5000, 0), row(9, 100, 3)])
+        self.assertIn("warning: img:netbsd: 3 console stall(s) woken in 102 boot(s), past 1 in 50 (this round 0 in 2)", res["notes"])
+
+    def test_a_round_with_no_console_notes_says_nothing_of_them(self):
+        io = IO({1: passing()}, manifest())
+        res = self.go([PC("img:netbsd")], io, rows=[passrow(manifest(), cell="img:netbsd")])
+        self.assertEqual(io.rows[0]["extra"]["console"], {"boots": 2, "woken": 0, "slow": 0, "silent": 0, "modes": {}})
+        self.assertNotIn("console", io.rows[0]["note"] or "")
+        self.assertFalse([n for n in res["notes"] if "console" in n], res["notes"])
+
     def test_the_job_is_as_wide_as_the_hosts_ceiling_holds(self):
         # img-speed.md §9, D8: Chopin's 23.2 GiB holds 4 guests, NetBSD has 2 modes; its image + 0.5 GiB.
         self.ceiling, self.sizes = (29.0, 23.2), {"netbsd": 536870912}
@@ -1318,6 +1393,18 @@ class ImgOne(unittest.TestCase):
     def test_written_when_the_binary_is_the_recorded_one(self):
         r = self.run_one()
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(rd(os.path.join(self.images(), "result.txt")), r"(?m)^boot bios rc=0 \(1 ok, 0 FAIL, 0 stall woken\) ")
+
+    def test_the_report_counts_the_console_notes(self):
+        wr(os.path.join(self.s, "boot-test.py"),
+           "print('  ok   tools  all')\n"
+           "print(\"  note: stall woken: the console was quiet 15 s waiting for b'x': nudged 1 time(s) with '\\\\x14', and it answered within 2 s\")\n"
+           "print(\"  note: slow, no stall: the console was quiet 15 s waiting for b'y': nudged 1 time(s) with '\\\\x14'; nothing held back came at once\")\n"
+           "print(\"bios: no match for [b'z']; the console stayed silent through 2 nudge(s) with '\\\\x14' (see l)\")\n")
+        r = self.run_one()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(rd(os.path.join(self.images(), "result.txt")),
+                         r"(?m)^boot bios rc=0 \(1 ok, 0 FAIL, 1 stall woken, 1 slow, 1 silent\) ")
         self.assertEqual(rd(os.path.join(self.images(), "bko-holt.commit")), self.commit + "\n")
         self.assertEqual(rd(os.path.join(self.images(), "done.exit")), "0\n")
 

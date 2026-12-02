@@ -87,6 +87,14 @@ TYPING_RATE = {"dragonfly": 960}
 # BackOtter's menu: a key in the boot loader's countdown would stop it.
 NUDGE = {"netbsd": "\x14"}
 QUIET_S = 15
+# Was a nudge's silence a stall?  "stall woken" when output other than ^T's own status line came
+# within WOKEN_S s of a nudge (the held output let go), "slow, no stall" when only the status line
+# did and the match came later (a check that was just slow).  An idle shell always answers Enter:
+# with a prompt already heard (one a syslog line hid) that answer is no stall either.  t2's
+# img.py counts the first kind.
+WOKEN_S = 2.0
+HIDDEN_PROMPT = re.compile(rb"[$#] ")
+STATUS_LINE = re.compile(rb"(?:\^T)?\r?\n?load: [^\n]*(?:\n|$)")
 # How the checks end, where "shutdown -p now" doesn't power off.
 POWEROFF = {"linux": "poweroff", "illumos": "poweroff", "haiku": "shutdown -q"}
 # Set by the casper.conf inside the server ISO's initrd (the installer layer's
@@ -133,23 +141,39 @@ class Console:
     def expect(self, *patterns: re.Pattern[bytes], timeout: float, nudge: str | None = None) -> int:
         """Wait until one of the patterns matches; return its index.  On a console with a
         nudge (NUDGE's), each QUIET_S s of silence sends it (or this wait's NUDGE; "" none),
-        and self.notes says so."""
+        and self.notes says so: "stall woken" or "slow, no stall" (WOKEN_S)."""
         deadline = time.monotonic() + timeout
         assert self.proc.stdout is not None
         nudge = (self.nudge if nudge is None else nudge) if self.nudge else None
         last = time.monotonic()   # the last byte heard, or the last nudge
         nudged = 0
         answered = True           # something heard since the first nudge
+        woken = False             # output besides the status line within WOKEN_S s of a nudge
+        window: bytes | None = None   # what came since the last nudge, while within WOKEN_S
+        window_end = 0.0
+
+        def settle() -> None:
+            nonlocal woken, window
+            if window is not None and STATUS_LINE.sub(b"", window).strip():
+                woken = True
+            window = None
         while True:
             for i, pat in enumerate(patterns):
                 m = pat.search(self.buf)
                 if m:
                     self.buf = self.buf[m.end():]
+                    settle()
                     if nudged:
-                        self.notes.append(f"the console was quiet {QUIET_S:g} s waiting for {pat.pattern!r}: "
-                                          f"nudged {nudged} time(s) with {nudge!r}, then it answered")
+                        what = (f"the console was quiet {QUIET_S:g} s waiting for {pat.pattern!r}: "
+                                f"nudged {nudged} time(s) with {nudge!r}")
+                        if woken:
+                            self.notes.append(f"stall woken: {what}, and it answered within {WOKEN_S:g} s")
+                        else:
+                            self.notes.append(f"slow, no stall: {what}; nothing held back came at once")
                     return i
             now = time.monotonic()
+            if window is not None and now > window_end:
+                settle()
             left = deadline - now
             if left <= 0:
                 why = f"no match for {[p.pattern for p in patterns]}"
@@ -158,12 +182,19 @@ class Console:
                     self.notes.append(why)
                 raise TimeoutError(why)
             if nudge and now - last >= QUIET_S:
+                settle()
+                hidden = nudge == "\r" and HIDDEN_PROMPT.search(self.buf)
                 self.send(nudge)
                 if not nudged:
                     answered = False
                 nudged += 1
                 last = now
-            ready, _, _ = select.select([self.proc.stdout], [], [], max(0.01, min(left, 1.0, QUIET_S)))
+                if not hidden:
+                    window, window_end = b"", now + WOKEN_S
+            wait = min(left, 1.0, QUIET_S)
+            if window is not None:
+                wait = min(wait, max(0.0, window_end - now))
+            ready, _, _ = select.select([self.proc.stdout], [], [], max(0.01, wait))
             if ready:
                 chunk = os.read(self.proc.stdout.fileno(), 65536)
                 if not chunk:
@@ -173,6 +204,8 @@ class Console:
                 self.buf = (self.buf + chunk)[-65536:]
                 last = time.monotonic()
                 answered = True
+                if window is not None and last <= window_end:
+                    window += chunk
 
     def send(self, text: str) -> None:
         assert self.proc.stdin is not None

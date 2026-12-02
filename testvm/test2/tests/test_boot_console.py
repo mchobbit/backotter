@@ -39,6 +39,26 @@ while True:
         os.write(1, after)
 """
 
+# A guest whose console prints BEFORE, and answers each ^T with NetBSD's status line only; after
+# the Nth ^T it prints AFTER on its own, DELAY s later: a check that was slow, not stalled.
+SLOW_GUEST = r"""
+import os, sys, time
+before, after = (a.encode().decode("unicode_escape").encode("latin-1") for a in sys.argv[1:3])
+n, delay = int(sys.argv[3]), float(sys.argv[4])
+os.write(1, before)
+seen = 0
+while True:
+    b = os.read(0, 1)
+    if not b:
+        sys.exit(0)
+    if b == b"\x14":
+        os.write(1, b"load: 0.00  cmd: sh 1139 [wait] 0.00u 0.00s 0% 1520k\r\n")
+        seen += 1
+        if seen == n:
+            time.sleep(delay)
+            os.write(1, after)
+"""
+
 
 class StalledConsole(unittest.TestCase):
     def setUp(self):
@@ -62,6 +82,7 @@ class StalledConsole(unittest.TestCase):
         self.assertEqual(con.expect(self.bt.re.compile(rb"BKO-CHECK x .*\n"), timeout=5), 0)
         self.assertEqual(len(con.notes), 1)
         self.assertIn("quiet", con.notes[0])
+        self.assertTrue(con.notes[0].startswith("stall woken: "), con.notes[0])
 
     def test_a_prompt_with_a_syslog_line_after_it(self):
         # "backotter# " and then login's syslog line from ttyE1: the prompt is no longer the last
@@ -71,6 +92,35 @@ class StalledConsole(unittest.TestCase):
         con = self.bt.Console(p, log, nudge=self.bt.NUDGE.get("netbsd"))
         self.assertEqual(con.expect(self.bt.PROMPT, timeout=5, nudge="\r"), 0)
         self.assertEqual(len(con.notes), 1)
+        # Any idle shell answers Enter: the prompt had come, so nothing was held back.
+        self.assertTrue(con.notes[0].startswith("slow, no stall: "), con.notes[0])
+
+    def test_a_prompt_held_back_until_enter_is_a_stall(self):
+        p, log = self.guest("1\\r\\n", "\\r", "backotter# \\r\\nbackotter# ")
+        con = self.bt.Console(p, log, nudge=self.bt.NUDGE.get("netbsd"))
+        self.assertEqual(con.expect(self.bt.PROMPT, timeout=5, nudge="\r"), 0)
+        self.assertTrue(con.notes[0].startswith("stall woken: "), con.notes[0])
+
+    def test_a_check_that_is_only_slow_is_no_stall(self):
+        # ^T gets the status line at once; the answer comes on its own, later than WOKEN_S.
+        self.bt.QUIET_S, self.bt.WOKEN_S = 1.5, 0.3
+        p = subprocess.Popen([sys.executable, "-c", SLOW_GUEST, "check x 'true'\\r\\n", "BKO-CHECK x ok \\r\\n", "2", "0.8"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdin.close(), p.stdout.close()))
+        log = open(os.path.join(self.tmp.name, "log"), "wb")
+        self.addCleanup(log.close)
+        con = self.bt.Console(p, log, nudge=self.bt.NUDGE.get("netbsd"))
+        self.assertEqual(con.expect(self.bt.re.compile(rb"BKO-CHECK x .*\n"), timeout=10), 0)
+        self.assertEqual(len(con.notes), 1, con.notes)
+        self.assertTrue(con.notes[0].startswith("slow, no stall: "), con.notes[0])
+        self.assertIn("nudged 2 time(s)", con.notes[0])
+
+    def test_the_status_line_alone_is_not_an_answer(self):
+        st = self.bt.STATUS_LINE
+        for text in (b"load: 0.00  cmd: sh 1139 [ttyin] 0.00u 0.00s 0% 1520k\r\n",
+                     b"^T\r\nload: 0.10  cmd: sleep 12 [nanosleep] 0.00u 0.00s 0% 1220k\r\n", b"load: 0.00  cmd: s"):
+            self.assertEqual(st.sub(b"", text).strip(), b"", text)
+        self.assertEqual(st.sub(b"", b"load: 0.00  cmd: sh 1 [ttyin]\r\nBKO-CHECK x ok \r\n").strip(), b"BKO-CHECK x ok")
 
     def test_a_console_that_stays_silent_is_named(self):
         p, log = self.guest("check x 'true'\\r\\n", "", "")
@@ -132,8 +182,9 @@ while time.monotonic() < end:
         seen.write("early\n"); seen.flush()
 os.write(1, b"Choose [1-4]: ")
 wait_for(b"1\n", 10)
-os.write(1, b"backotter# Nov 27 17:23:40 backotter login: root on tty ttyE1\r\r\n")
-wait_for(b"\r", 10)
+if sys.argv[3] == "hidden":
+    os.write(1, b"backotter# Nov 27 17:23:40 backotter login: root on tty ttyE1\r\r\n")
+    wait_for(b"\r", 10)
 os.write(1, b"\r\nbackotter# ")
 wait_for(b"echo BKO-IMG-SSHD-$?\n", 20)
 wait_for(b"\x14", 20)
@@ -158,14 +209,14 @@ class ImgBootOnAStalledConsole(unittest.TestCase):
         old = signal.getsignal(signal.SIGTERM)
         self.addCleanup(signal.signal, signal.SIGTERM, old)
 
-    def run_main(self, plat, quiet_before_menu=1.6):
+    def run_main(self, plat, quiet_before_menu=1.6, prompt="hidden"):
         t = self.tmp.name
         key = os.path.join(t, "k.pub")
         with open(key, "w") as f:
             f.write("ssh-" + "ed25519 AAAA t2\n")
         seen = os.path.join(t, "seen")
         argv = ["img-boot.py", os.path.join(t, "console.log"), plat, key, "--",
-                sys.executable, "-c", RESCUER, seen, str(quiet_before_menu)]
+                sys.executable, "-c", RESCUER, seen, str(quiet_before_menu), prompt]
         out = io.StringIO()
         old = sys.argv
         sys.argv = argv
@@ -185,6 +236,12 @@ class ImgBootOnAStalledConsole(unittest.TestCase):
         self.assertEqual(len(notes), 2, out)    # the prompt's Enter and the echo's ^T
         self.assertIn("BKO-IMG-SSHD", notes[-1])
         self.assertNotIn("img-boot: ", out)
+
+    def test_the_echo_alone_is_waited_for_and_woken(self):
+        # The prompt comes by itself: only the wait for sshd's echo can send the ^T.
+        rc, seen, out = self.run_main("netbsd", prompt="plain")
+        self.assertEqual((rc, seen), (0, "woken\n"), out)
+        self.assertEqual(len([x for x in out.splitlines() if x.startswith("note: stall woken: ")]), 1, out)
 
     def test_a_platform_without_a_nudge_is_not_nudged(self):
         rc, seen, out = self.run_main("linux", quiet_before_menu=0.2)

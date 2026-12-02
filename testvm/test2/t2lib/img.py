@@ -13,7 +13,9 @@ For each due img:P, on a host its key still needs:
      boot_width (as many 4.5-GiB guests as the host's ceiling holds, at most 4 and the
      platform's modes), D the image + 0.5 GiB, M 4.5 x N (boot_reserve; img-speed.md §9, D8).  Their outcome is read per check from boot-MODE.out.  A FAIL
      runs once more as attempt 2 (RUN-r2); a PASS then is FLAKY-FAIL, or PASS/known-flake
-     when attempt 1's FAILs match img/flakes.json.
+     when attempt 1's FAILs match img/flakes.json.  boot-test.py's console nudge notes (NetBSD's
+     stall) are counted into the row's extra.console and note; the report says each image's and
+     warns past STALL_RATE (console_warning).
   4. the manifest: manifest.json, BKO-MF lines typed in the first mode, kept in
      extra.manifest; manifest:bins checks the image's binaries against bko-bin.sha256.
   5. the panel, when the word says (release, All) or the storage fields differ from the
@@ -57,6 +59,14 @@ CLASS = {"PASS": "pass", "FAIL": "fail", "FLAKY-FAIL": "fail", "HARNESS": "harne
 MODE_HEAD = re.compile(r"^(\S+) \((usb|cdrom)\): reached login in (\d+) s\s*$")
 CHECK_LINE = re.compile(r"^  (ok|FAIL)\s+(\S+)\s*(.*)$")
 FAILED_BOOT = re.compile(r"^(\S+): (.*?) \(see .*\)\s*$")
+NOTE_LINE = re.compile(r"^  note: (.*?)\s*$")
+# The console nudge's notes (boot-test.py's Console; NetBSD's console stall, img-speed.md T2): a
+# round's report warns past STALL_RATE stalls woken a boot of a platform, this round's and its
+# ledger's newest HISTORY_BOOTS together, and any console that stayed silent through its nudges.  One stall is never
+# past the rate: the first of a few boots isn't a trend.
+STALL_RATE = 1 / 50
+HISTORY_BOOTS = 100   # so that years of good boots don't hide a rate that has risen
+CONSOLE_KINDS = ("woken", "slow", "silent")
 
 
 def boot_width(ceiling, nmodes):
@@ -86,11 +96,15 @@ def image_size(facts, host, plat):
 
 def parse_boot_out(text):
     """boot-test.py's output: {"reached": bool, "checks": [(name, ok, detail)], "why": text or
-    None}."""
-    res = {"reached": False, "checks": [], "why": None}
+    None, "notes": [its "  note: " lines' text]}."""
+    res = {"reached": False, "checks": [], "why": None, "notes": []}
     for line in (text or "").splitlines():
         if MODE_HEAD.match(line):
             res["reached"] = True
+            continue
+        m = NOTE_LINE.match(line)
+        if m:
+            res["notes"].append(m.group(1))
             continue
         m = CHECK_LINE.match(line)
         if m:
@@ -123,6 +137,74 @@ def boot_needs(modes, files):
             needs[f"boot:{mode}"] = "FAIL"
             fails.append(cut(f"boot:{mode}: exit {rc} though its checks passed"))
     return needs, fails
+
+
+def note_kind(note):
+    """What a nudge note says: "woken" (a stall the nudge let go), "slow" (a slow check, no
+    stall), "silent" (no answer through its nudges) or None.  boot-test.py before the two kinds
+    (deba686) wrote "... then it answered": a stall woken, as that note was read then."""
+    if note.startswith("stall woken") or note.endswith("then it answered"):
+        return "woken"
+    if note.startswith("slow, no stall"):
+        return "slow"
+    if "stayed silent through" in note:
+        return "silent"
+    return None
+
+
+def console_counts(modes, files):
+    """The nudge notes of a job's boots: {"boots": modes with output, "woken", "slow", "silent":
+    counts, "modes": {MODE: [kinds]} of the modes that had any}.  FILES as boot_needs'."""
+    c = {"boots": 0, "woken": 0, "slow": 0, "silent": 0, "modes": {}}
+    for mode in modes:
+        text = files.get(f"boot-{mode}.out")
+        if text is None:
+            continue
+        c["boots"] += 1
+        got = parse_boot_out(text)
+        kinds = [k for k in map(note_kind, got["notes"]) if k]
+        # (A console silent to its end is the mode's failure line, not a note: boot-test.py's run().)
+        if "silent" not in kinds and note_kind(got["why"] or "") == "silent":
+            kinds.append("silent")
+        for k in kinds:
+            c[k] += 1
+        if kinds:
+            c["modes"][mode] = kinds
+    return c
+
+
+def console_text(c):
+    """A row's or report's words for console_counts' C: "" when it had no notes."""
+    if not c or not any(c.get(k) for k in CONSOLE_KINDS):
+        return ""
+    parts = [f"{c['woken']} stall(s) woken" if c.get("woken") else "", f"{c['slow']} slow, no stall" if c.get("slow") else "",
+             f"{c['silent']} silent through its nudges" if c.get("silent") else ""]
+    where = ", ".join(f"boot:{m}" for m in sorted(c.get("modes") or {}))
+    return "console: " + ", ".join(x for x in parts if x) + f" in {c.get('boots', 0)} boot(s)" + (f" ({where})" if where else "")
+
+
+def add_counts(a, b):
+    """Two console_counts' sums, each mode's kinds put together."""
+    c = {k: int((a or {}).get(k) or 0) + int((b or {}).get(k) or 0) for k in ("boots",) + CONSOLE_KINDS}
+    c["modes"] = {}
+    for x in (a, b):
+        for m, kinds in ((x or {}).get("modes") or {}).items():
+            c["modes"][m] = c["modes"].get(m, []) + list(kinds)
+    return c
+
+
+def console_warning(plat, this_round, history):
+    """The report's warning for PLAT, or None: THIS_ROUND's and HISTORY's (ledger rows') stalls
+    woken past STALL_RATE a boot (and more than one), or a console silent this round."""
+    if (this_round or {}).get("silent"):
+        return (f"warning: img:{plat}: {this_round['silent']} console(s) stayed silent through their nudges this round"
+                " (the NetBSD console stall that ^T no longer wakes?)")
+    both = add_counts(this_round, history)
+    if both["woken"] > 1 and both["woken"] > both["boots"] * STALL_RATE:
+        return (f"warning: img:{plat}: {both['woken']} console stall(s) woken in {both['boots']} boot(s), past 1 in "
+                f"{round(1 / STALL_RATE)} (this round {int((this_round or {}).get('woken') or 0)} in "
+                f"{int((this_round or {}).get('boots') or 0)})")
+    return None
 
 
 def manifest_of(files):
@@ -293,6 +375,7 @@ class Outcome:
     def __init__(self, verdict, needs=None, fails=None, why=None):
         self.verdict, self.needs, self.fails, self.why = verdict, needs or {}, fails or [], why
         self.manifest, self.wall_s, self.waits_s, self.still_running = None, 0, 0, False
+        self.console = None   # console_counts of the job's boots
 
 
 # --- the runner -----------------------------------------------------------------------------------
@@ -556,6 +639,7 @@ class Runner:
             o.fails = [cut(f"job: boot.sh exited {rc} ({out}/job.log)")]
             return o, out, times
         files = self.read_records(host, out, plat)
+        o.console = console_counts(self.modes(plat), files)
         o.why = self.harness_why(host, out, plat, rc, files)
         if o.why:
             o.fails = [cut(f"job: {o.why}")]
@@ -620,7 +704,11 @@ class Runner:
             notes.append(cut(o.why))
         if plat != "linux" and "release-same" in o.needs:
             notes.append("release-same: separate builds; release build not tested")
+        if console_text(o.console):
+            notes.append(console_text(o.console))
         ex = dict(extra)
+        if o.console is not None:
+            ex["console"] = o.console
         if rerun_of:
             ex["rerun_of"] = rerun_of
         tag = f"img:{self.run_id}:{plat}"
@@ -679,6 +767,8 @@ class Runner:
             job = self.run_job(host, plat, attempt, st)
             o, out, t = self.judge(pc, host, plat, attempt, job)
             o.wall_s, o.waits_s = hostjob.job_times(t) if t else (0, 0)
+            if o.console is not None:
+                st.setdefault("console", {})[str(attempt)] = o.console
             klass = None
             if attempt == 2 and first_verdict == "FAIL":
                 from . import run as runmod
@@ -1062,6 +1152,32 @@ class Runner:
             out.append(f"{c:<13}not runnable: {why}")
         return out
 
+    def console_notes(self):
+        """The report's console lines: each image's nudge notes this round, and console_warning's."""
+        out = []
+        for pc in self.plan.cells:
+            if pc.family != "img" or pc.status != "due":
+                continue
+            plat = self.plat(pc)
+            st = self.state.d["cells"].get(plat) or {}
+            mine = {}
+            for c in (st.get("console") or {}).values():
+                mine = add_counts(mine, c)
+            history = {}
+            for r in sorted(getattr(self.ctx, "ledger", None) or (), key=lambda r: str(r.get("t") or ""), reverse=True):
+                if int(history.get("boots") or 0) >= HISTORY_BOOTS:
+                    break
+                ex = r.get("extra") or {}
+                if (r.get("cell") == pc.cell and r.get("run") != self.run_id and isinstance(ex.get("console"), dict)
+                        and not str(r.get("origin") or "").endswith(".panel")):
+                    history = add_counts(history, ex["console"])
+            if console_text(mine):
+                out.append(f"{pc.cell} " + console_text(mine))
+            w = console_warning(plat, mine, history)
+            if w:
+                out.append(w)
+        return out
+
     def sweep_warning(self):
         if not getattr(self.word, "release", False):
             return
@@ -1113,7 +1229,7 @@ class Runner:
         refused = [pc.cell for pc in self.plan.cells if pc.family == "img" and getattr(pc, "refused", False)]
         refused += sorted(self.not_runnable)
         self.sweep_warning()
-        notes = list(self.notes) + list(self.problems)
+        notes = list(self.notes) + list(self.problems) + self.console_notes()
         if bad:
             notes.append("not passed: " + "; ".join(bad[:12]) + (f"; and {len(bad) - 12} more" if len(bad) > 12 else ""))
         ex = 2 if refused else 1 if (bad or self.stops or self.problems) else 0

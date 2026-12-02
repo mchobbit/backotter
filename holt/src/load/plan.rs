@@ -1,7 +1,7 @@
 //! `bko-holt load` with no stage: every check, and every command the writing
 //! stages would run, without writing anything.
 
-use super::codes::{Notes, Problem, ProblemCode, Problems};
+use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::commands::{self, Built};
 use super::layout::Layout;
 use super::target::{self, Mapping};
@@ -176,8 +176,10 @@ const COMPAT_DIRS: [&str; 3] = [
 /// (`compatibility=` among them) as `-o` (commands.rs).  A rescue system whose
 /// ZFS doesn't know one of those features, or which hasn't the file a
 /// `compatibility=` names, fails the create partway through the run: said here
-/// instead, before anything is written.
-fn zfs_problems(sys: &Sys, layout: &Layout) -> Vec<Problem> {
+/// instead, before anything is written.  A feature table that can't be read
+/// is no reason to refuse, but isn't passed over in silence either: NOTES
+/// gets a `zfs_features_unchecked`.
+fn zfs_problems(sys: &Sys, layout: &Layout, notes: &mut Notes) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     // Every imported pool: commands.rs makes one `zpool create` for each
     // (its items(), Item::Pool).
@@ -185,26 +187,34 @@ fn zfs_problems(sys: &Sys, layout: &Layout) -> Vec<Problem> {
     if pools.is_empty() {
         return out;
     }
-    // No zpool here, or one that won't list its features: nothing can be
-    // said about them.  A missing zpool is missing_tools' to report, and a
-    // `zpool upgrade -v` we can't parse is no reason to refuse a layout.
-    let known = sys
-        .run("zpool", &["upgrade", "-v"])
-        .map(|o| zpool_features(&o))
-        .filter(|f| !f.is_empty());
+    // No zpool here, or one that fails: nothing can be said about its
+    // features, and a missing zpool is missing_tools' to report.  One that
+    // answers (exit 0) with no table we can read, or with nothing at all,
+    // leaves them unchecked: a note says so, as no reason to refuse.
+    let ran = sys.run("zpool", &["upgrade", "-v"]);
+    let known = ran.as_deref().map(zpool_features);
+    let mut unchecked: Vec<&str> = Vec::new();
     for p in pools {
         let name = p
             .get("name")
             .and_then(crate::json::Value::as_str)
             .unwrap_or("(unnamed)");
-        if let Some(known) = &known {
-            let unknown: Vec<&str> = p
-                .get("features")
-                .and_then(crate::json::Value::as_object)
-                .into_iter()
-                .flatten()
-                .filter(|(_, state)| matches!(state.as_str(), Some("enabled" | "active")))
-                .map(|(f, _)| f.as_str())
+        // What zpool create would pass as -o feature@F=enabled.
+        let wanted: Vec<&str> = p
+            .get("features")
+            .and_then(crate::json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, state)| matches!(state.as_str(), Some("enabled" | "active")))
+            .map(|(f, _)| f.as_str())
+            .collect();
+        if known.as_ref().is_some_and(Vec::is_empty) && !wanted.is_empty() {
+            unchecked.push(name);
+        }
+        if let Some(known) = known.as_ref().filter(|k| !k.is_empty()) {
+            let unknown: Vec<&str> = wanted
+                .iter()
+                .copied()
                 .filter(|f| !known.iter().any(|k| k == f))
                 .collect();
             if !unknown.is_empty() {
@@ -241,6 +251,18 @@ fn zfs_problems(sys: &Sys, layout: &Layout) -> Vec<Problem> {
                 );
             }
         }
+    }
+    if !unchecked.is_empty() {
+        notes.push(
+            Note::new(
+                NoteCode::ZfsFeaturesUnchecked,
+                format!(
+                    "ZFS pool(s) {}: this system's zpool upgrade -v printed no feature table bko-holt can read, so the source's features weren't checked against this ZFS; if one is unknown here, zpool create fails partway through the run",
+                    unchecked.join(", ")
+                ),
+            )
+            .with("pools", unchecked),
+        );
     }
     out
 }
@@ -573,7 +595,9 @@ pub fn check(layout: &Layout, opts: &Options, sys: &Sys) -> Planned {
     problems.extend(missing_tools(sys, &built));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
-    problems.extend(zfs_problems(sys, layout));
+    let mut notes = mapping.notes.clone();
+    notes.extend(built.coded_notes());
+    problems.extend(zfs_problems(sys, layout, &mut notes));
     if super::has_omitted(&layout.v) {
         problems.push(Problem::new(
             ProblemCode::FromBugReport,
@@ -583,8 +607,6 @@ pub fn check(layout: &Layout, opts: &Options, sys: &Sys) -> Planned {
     if !sys.privileged {
         problems.push(Problem::new(ProblemCode::NotRoot, "not running as root: the target disks' tables and signatures can't be read, so blank disks can't be told from used ones"));
     }
-    let mut notes = mapping.notes.clone();
-    notes.extend(built.coded_notes());
     // Under --json (holt-json.md, J19, J20 and "Secrets"): the erase gate,
     // the run's own arguments, and the plan's hash.  Text mode never comes
     // here.
@@ -1070,9 +1092,198 @@ mod tests {
             zpool_features(UPGRADE_V),
             vec!["async_destroy", "empty_bpobj", "encryption"]
         );
-        // Nothing to go on: no features, so zfs_problems says nothing.
+        // Nothing to go on: no features, so zfs_problems checks none (and
+        // notes so).
         assert!(zpool_features("zpool: command not found\n").is_empty());
         assert!(zpool_features("").is_empty());
+    }
+
+    /// `OpenZFS` 2.4's 47 features, in `zpool upgrade -v`'s order: the
+    /// FreeBSD 15.1 rescue image's (2.4.2) and Linux's (Chopin's 2.4.4),
+    /// whose tables are byte for byte the same.
+    const OPENZFS_2_4: [&str; 47] = [
+        "async_destroy",
+        "empty_bpobj",
+        "lz4_compress",
+        "multi_vdev_crash_dump",
+        "spacemap_histogram",
+        "enabled_txg",
+        "hole_birth",
+        "extensible_dataset",
+        "embedded_data",
+        "bookmarks",
+        "filesystem_limits",
+        "large_blocks",
+        "large_dnode",
+        "sha512",
+        "skein",
+        "edonr",
+        "userobj_accounting",
+        "encryption",
+        "project_quota",
+        "device_removal",
+        "obsolete_counts",
+        "zpool_checkpoint",
+        "spacemap_v2",
+        "allocation_classes",
+        "resilver_defer",
+        "bookmark_v2",
+        "redaction_bookmarks",
+        "redacted_datasets",
+        "bookmark_written",
+        "log_spacemap",
+        "livelist",
+        "device_rebuild",
+        "zstd_compress",
+        "draid",
+        "zilsaxattr",
+        "head_errlog",
+        "blake3",
+        "block_cloning",
+        "vdev_zaps_v2",
+        "redaction_list_spill",
+        "raidz_expansion",
+        "fast_dedup",
+        "longname",
+        "large_microzap",
+        "dynamic_gang_header",
+        "block_cloning_endian",
+        "physical_rewrite",
+    ];
+
+    /// The tables real rescue systems print (tests/fixtures/zpool-upgrade-v,
+    /// verbatim, trailing blanks and all), each against its features as
+    /// counted apart from this parse.
+    #[test]
+    fn zpool_feature_tables_from_real_systems() {
+        // OmniOS r151060's (the HoltTest illumos rescuer): no `zfs version`,
+        // and the 27 the omnios60 corpus dump has enabled or active.
+        let illumos = [
+            "async_destroy",
+            "empty_bpobj",
+            "lz4_compress",
+            "multi_vdev_crash_dump",
+            "spacemap_histogram",
+            "enabled_txg",
+            "hole_birth",
+            "extensible_dataset",
+            "embedded_data",
+            "bookmarks",
+            "filesystem_limits",
+            "large_blocks",
+            "large_dnode",
+            "sha512",
+            "skein",
+            "edonr",
+            "device_removal",
+            "obsolete_counts",
+            "zpool_checkpoint",
+            "spacemap_v2",
+            "allocation_classes",
+            "resilver_defer",
+            "encryption",
+            "bookmark_v2",
+            "userobj_accounting",
+            "project_quota",
+            "log_spacemap",
+        ];
+        for (name, out, want) in [
+            (
+                "illumos",
+                include_str!("../../tests/fixtures/zpool-upgrade-v/illumos.txt"),
+                &illumos[..],
+            ),
+            (
+                "freebsd",
+                include_str!("../../tests/fixtures/zpool-upgrade-v/freebsd.txt"),
+                &OPENZFS_2_4[..],
+            ),
+            (
+                "linux",
+                include_str!("../../tests/fixtures/zpool-upgrade-v/linux.txt"),
+                &OPENZFS_2_4[..],
+            ),
+        ] {
+            let got = zpool_features(out);
+            assert_eq!(got.len(), want.len(), "{name}: {got:?}");
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// A zpool that answers (exit 0) with no table we can read: its
+    /// features go unchecked, which the plan notes, and nothing is refused.
+    #[test]
+    fn zfs_feature_table_unread() {
+        let t = tree();
+        let older = zfs_dump(
+            "{\"blake3\": \"active\", \"async_destroy\": \"enabled\"}",
+            "{}",
+        );
+        // Oracle Solaris's kind of answer, pool versions and no feature
+        // flags; and a zero exit that printed nothing at all, which has as
+        // little to check against.
+        for out in [
+            "This system is currently running ZFS pool version 28.\n\nThe following versions are supported:\n\nVER  DESCRIPTION\n---  ----------------\n 1   Initial ZFS version\n",
+            "",
+        ] {
+            let s = Sys::new(
+                t.root(),
+                Box::new(FakeRunner::default().with("zpool upgrade -v", out)),
+                true,
+            );
+            let mut notes = Notes::new();
+            assert!(zfs_problems(&s, &older, &mut notes).is_empty(), "{out:?}");
+            assert_eq!(notes.0.len(), 1, "{out:?}: {:?}", notes.0);
+            let n = &notes.0[0];
+            assert_eq!(n.code, NoteCode::ZfsFeaturesUnchecked);
+            assert!(
+                n.starts_with("ZFS pool(s) rpool: this system's zpool upgrade -v printed no feature table bko-holt can read, so the source's features weren't checked"),
+                "{}",
+                n.text
+            );
+            assert_eq!(
+                n.field("pools").map(crate::json::Value::compact).as_deref(),
+                Some(r#"["rpool"]"#)
+            );
+            // A pool with no feature enabled had nothing to check.
+            let mut notes = Notes::new();
+            let none = zfs_dump("{\"blake3\": \"disabled\"}", "{}");
+            assert!(zfs_problems(&s, &none, &mut notes).is_empty());
+            assert!(notes.0.is_empty(), "{:?}", notes.0);
+        }
+        // A zpool that fails, or isn't there, is no note: missing_tools
+        // has the second.
+        let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let mut notes = Notes::new();
+        assert!(zfs_problems(&mute, &older, &mut notes).is_empty());
+        assert!(notes.0.is_empty(), "{:?}", notes.0);
+        // A table read is no note either.
+        let mut notes = Notes::new();
+        assert_eq!(zfs_problems(&zfs_sys(&t), &older, &mut notes).len(), 1);
+        assert!(notes.0.is_empty(), "{:?}", notes.0);
+        // The plan carries the note and exits 0 for it.
+        let s = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with("zpool upgrade -v", "no table\n")),
+            true,
+        );
+        let p = check(&older, &opts(&["--map", "vda=vdb"]), &s);
+        assert!(
+            p.notes
+                .0
+                .iter()
+                .any(|n| n.code == NoteCode::ZfsFeaturesUnchecked),
+            "{:?}",
+            p.notes.0
+        );
+        assert!(
+            !p.problems
+                .0
+                .iter()
+                .any(|x| matches!(x.code, ProblemCode::ZfsFeatureUnknown)),
+            "{:?}",
+            p.problems.0
+        );
     }
 
     /// A dump with one pool, rpool, carrying FEATURES and LOCAL: all
@@ -1111,13 +1322,13 @@ mod tests {
             "{\"async_destroy\": \"enabled\", \"empty_bpobj\": \"active\", \"encryption\": \"disabled\"}",
             "{}",
         );
-        assert!(zfs_problems(&s, &known).is_empty());
+        assert!(zfs_problems(&s, &known, &mut Notes::new()).is_empty());
         // One unknown active and one unknown enabled: both in one problem.
         let older = zfs_dump(
             "{\"blake3\": \"active\", \"async_destroy\": \"enabled\", \"fast_dedup\": \"enabled\", \"large_dnode\": \"disabled\"}",
             "{}",
         );
-        let p = zfs_problems(&s, &older);
+        let p = zfs_problems(&s, &older, &mut Notes::new());
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].starts_with("ZFS pool rpool: this system's ZFS doesn't know the source's feature(s) blake3, fast_dedup,"), "{}", p[0]);
         assert!(
@@ -1130,15 +1341,16 @@ mod tests {
             "{\"blake3\": \"disabled\", \"fast_dedup\": \"disabled\"}",
             "{}",
         );
-        assert!(zfs_problems(&s, &off).is_empty());
-        // No answer from zpool (none installed, or a table we can't read):
-        // missing_tools has the first, and neither is a reason to refuse.
+        assert!(zfs_problems(&s, &off, &mut Notes::new()).is_empty());
+        // No answer from zpool (none installed, or one that fails):
+        // missing_tools has the first, and neither is a reason to refuse
+        // (zfs_feature_table_unread has a table we can't read).
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        assert!(zfs_problems(&mute, &older).is_empty());
+        assert!(zfs_problems(&mute, &older, &mut Notes::new()).is_empty());
         // A layout without pools doesn't even run zpool.
         let runner = FakeRunner::default().with("zpool upgrade -v", UPGRADE_V);
         let plain = Sys::new(t.root(), Box::new(runner), true);
-        assert!(zfs_problems(&plain, &layout()).is_empty());
+        assert!(zfs_problems(&plain, &layout(), &mut Notes::new()).is_empty());
     }
 
     #[test]
@@ -1153,17 +1365,32 @@ mod tests {
             "{\"compatibility\": \"legacy\"}",
             "{\"compatibility\": \"grub2\"}",
         ] {
-            assert!(zfs_problems(&s, &dump(local)).is_empty(), "{local}");
+            assert!(
+                zfs_problems(&s, &dump(local), &mut Notes::new()).is_empty(),
+                "{local}"
+            );
         }
-        let p = zfs_problems(&s, &dump("{\"compatibility\": \"mycustom\"}"));
+        let p = zfs_problems(
+            &s,
+            &dump("{\"compatibility\": \"mycustom\"}"),
+            &mut Notes::new(),
+        );
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].starts_with("ZFS pool rpool: its compatibility=mycustom names mycustom, which is in none of /etc/zfs/compatibility.d,"), "{}", p[0]);
         // A list: only the missing one is named.
-        let p = zfs_problems(&s, &dump("{\"compatibility\": \"grub2,mycustom\"}"));
+        let p = zfs_problems(
+            &s,
+            &dump("{\"compatibility\": \"grub2,mycustom\"}"),
+            &mut Notes::new(),
+        );
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("names mycustom"), "{}", p[0]);
         // An absolute path is looked for where it says.
-        let p = zfs_problems(&s, &dump("{\"compatibility\": \"/etc/zfs/mine\"}"));
+        let p = zfs_problems(
+            &s,
+            &dump("{\"compatibility\": \"/etc/zfs/mine\"}"),
+            &mut Notes::new(),
+        );
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(
             p[0].contains("names /etc/zfs/mine, which isn't on this system"),
@@ -1171,7 +1398,14 @@ mod tests {
             p[0]
         );
         t.file("/etc/zfs/mine", "async_destroy\n");
-        assert!(zfs_problems(&s, &dump("{\"compatibility\": \"/etc/zfs/mine\"}")).is_empty());
+        assert!(
+            zfs_problems(
+                &s,
+                &dump("{\"compatibility\": \"/etc/zfs/mine\"}"),
+                &mut Notes::new()
+            )
+            .is_empty()
+        );
     }
 
     /// The whole plan says so, as `check()` makes it.
@@ -1547,6 +1781,7 @@ mod tests {
                 "{\"blake3\": \"active\"}",
                 "{\"compatibility\": \"mycustom\"}",
             ),
+            &mut Notes::new(),
         );
         assert_eq!(
             p.iter().map(|x| x.code).collect::<Vec<_>>(),
@@ -1569,6 +1804,7 @@ mod tests {
         let p = zfs_problems(
             &s,
             &zfs_dump("{}", "{\"compatibility\": \"/etc/zfs/theirs\"}"),
+            &mut Notes::new(),
         );
         assert_eq!(
             (p[0].code, p[0].str_field("file")),

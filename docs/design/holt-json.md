@@ -1435,7 +1435,10 @@ disk: the screens' extra line), `pool_renamed` (`pool`, `as`),
 `partition_runs` (`--erase` and no record: the disk is let go of and
 wiped), `release` (what holds a target is stopped first), `source_empty`
 (`disk`), `luks_pbkdf`, `reformat` (`mount`, `from`, `to`), `token`
-(a token not restored), `stays_attached` (softraid), and `other`.  Done's
+(a token not restored), `stays_attached` (softraid),
+`zfs_features_unchecked` (`pools`: `zpool upgrade -v` answered with no
+feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
+and `other`.  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

@@ -917,7 +917,7 @@ rescue image's mkfs turned it on (or off).  The plan prints the check as a
 `# check: DEVICE is TYPE ...` line after the commands that make the device;
 with `--commit` bko-holt makes it itself.
 
-### ZFS on every rescue image (checked 2026-11-14)
+### ZFS on every rescue image (checked 2026-12-01)
 
 One image per platform, with that platform's newest ZFS, restores every
 distro on it, and no distro needs an image of its own (OpenIndiana's was the
@@ -949,12 +949,18 @@ Per platform:
 - **Linux**: OpenZFS 2.4.4 on the image (Ubuntu 26.10 base, kernel 7.3.0, since 2026-11-21; the same 47 features as 2.4.1).  ubuntu24 (OpenZFS 2.2.2, the
   oldest ZFS guest) gets exactly its 39 features; ubuntu26-zfs's `bpool`,
   the pool GRUB reads, gets its 11 and none of the 36 it has disabled.
-- **illumos**: OmniOS r151058.  illumos-gate master, illumos-joyent
-  (SmartOS) and OmniOS r151058 have the same `zfeature_common.c` (27
-  features, last changed 2025-01-13), and OpenIndiana Hipster builds from
-  gate master, so an OpenIndiana pool's features are all the image's.  The
-  illumos loader's `features_for_read` covers all 27, so a pool load makes
-  boots on OpenIndiana too.  The OpenIndiana guests' dumps bear it out:
+- **illumos**: OmniOS r151060 (since 2026-11-27, 5a756d97, for the
+  illumos 18322 vioblk lost-notify fix; r151058 before).  illumos-gate
+  master, illumos-joyent (SmartOS) and OmniOS r151060 have the same
+  `zfeature_common.c` (27 features, last changed 2025-01-13, checked again
+  2026-12-01), so the move added no feature: r151060's `zpool upgrade -v`
+  lists the same 27 as r151058.  OpenIndiana Hipster builds from gate
+  master, so an OpenIndiana pool's features are all the image's.  The
+  illumos loader's `features_for_read` covers all 27 (zfsimpl.c, which
+  holds it, last changed 2024-09-22), so a pool load makes boots on OpenIndiana too.
+  illumos has no `compatibility.d` and no `compatibility` pool property,
+  so a source pool's `compatibility=` that names a file always gets the
+  plan's problem there, unless it is an absolute path that exists.  The OpenIndiana guests' dumps bear it out:
   oi2610's rpool has the same 27 features, and oi2610-bios's (from OI's
   cloud image) has all 27 disabled.  OpenIndiana is a supported source
   since 2026-11-14 (docs/design/openindiana.md), with this image as its
@@ -988,6 +994,29 @@ unedited dump gets none.  Round trips with that bko-holt in the standard
 rescuers PASS too (ubuntu24 on both hosts, omnios58 and freebsd14 on
 Cinqcent, the latter after the hosts' move to ZFS 2.4.4), and the images get the check with their next build
 (ImgTest2's panel has a ZFS root on each platform).
+
+Proof (2026-12-01): the real `zpool upgrade -v` output of the illumos
+rescuer (OmniOS r151060d, 27 features) and of the FreeBSD one (the pinned
+image, 15.1-RELEASE-p7, ZFS 2.4.2, 47 features) are unit-test fixtures in
+`holt/tests/fixtures/zpool-upgrade-v/`.  On each rescuer, bko-holt 0.2.6
+planned the omnios60 or freebsd15 corpus dump with two invented features
+and a `compatibility` file no system has: it exited 4 with both problems,
+naming both features and the missing file (on FreeBSD the listed file
+that exists, `openzfs-2.4-freebsd`, was not flagged), and the target was
+not written.  The unedited dumps planned with no problem.  HoltTest2 round
+trips since the move to r151060: omnios60 and omnios60-mirror PASS on
+Chopin 2026-11-27 (t2h-20261127T2230-6abb) and on Czerny 2026-11-30
+(t2h-20261130T0707-d859); omnios60 `+img` PASS on Cinqcent 2026-11-30
+(t2h-20261130T0732-f06a-img) and on Chopin 2026-12-01
+(t2h-20261201T0633-794b-img).  The FreeBSD-family ZFS guests: HoltTest2
+PASS for hardenedbsd15-zfs on Chopin and ghostbsd26-zfs on Cinqcent
+2026-11-24 (t2h-20261124T2150-56af), and PASS for hardenedbsd15-zfs
+(t2h-20261127T1109-a9f0) and ghostbsd26-zfs (t2h-20261127T1021-5a3b) on
+Chopin 2026-11-27, with img-speed I12's trial builds of bko-holt.  A
+rescue system whose `zpool upgrade -v` gives no feature table the plan
+can read still refuses nothing, but the plan now says so in a note
+(`zfs_features_unchecked`, newer than 0.2.6), since the feature check
+wasn't made.
 
 ## Encryption
 

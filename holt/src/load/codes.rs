@@ -119,6 +119,7 @@ codes! {
         Reformat => "reformat",
         Token => "token",
         StaysAttached => "stays_attached",
+        ZfsFeaturesUnchecked => "zfs_features_unchecked",
         Other => "other",
     }
 }

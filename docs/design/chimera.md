@@ -47,8 +47,9 @@ All of C1-C7 are done, with the fixes after them:
   host: `chimera` gcfc6daa, `chimera-uefi` g23716ab, `chimera-zfs` ge025a62.
   On that generation: GuestTest2 PASS (chimera-zfs t2v-20261201T2156-4766,
   S-apk's first verdict; chimera-uefi t2v-20261202T0352-833a; chimera
-  t2v-20261202T0400-ca8e, after one more accepted turnstiled line), SticTest2 rel16 PASS x3
-  (t2s-20261202T0315-559a, cage + chopin), HoltTest2 PASS x3
+  t2v-20261202T0400-ca8e, after one more accepted turnstiled line),
+  SticTest2 PASS x3 on round rel16 (t2s-20261202T0315-559a, cage + chopin; not
+  the fork heads since, whose unit-test gate hasn't run), HoltTest2 PASS x3
   (t2h-20261201T2312-b0eb, chopin).
 - **BackShot2:** case `chimera-9a97bb8400fa2f3e` replays PASS at tier 1. Case
   `chimera-uefi-7a5946a2e154e816` still FAILs on the dm device's
@@ -57,9 +58,13 @@ All of C1-C7 are done, with the fixes after them:
   fresh replaces it. Not a bko-holt bug.
 - **BackShot1All** (docs/design/bs1-all.md) has Chimera back as row 36,
   the A100 backup `chimera-20261118-040321`.
+- **BIOS rehearsal, 2026-12-02:** `bs1-qemu.py --bios --virtio` of `chimera`
+  (gcfc6daa) on Cage PASS first try, bko-holt 0.2.6, Linux test image
+  dev.20261201.bf65165: run `chimera-20261202-044115`, one restore,
+  `grub-install --target=i386-pc`, booted by itself under SeaBIOS; 45,440
+  files compared, nothing unexpected.
 
 Still open:
-- No `bs1-qemu.py --bios` rehearsal of `chimera` (waits for the user's OK).
 - BackShot1All row 36 runs with the user's whole BackShot1All run.
 - The update round's fingerprint check uses the bko-holt in
   `/bkoscratch/holttest1d/bin` (0.2.4, 2026-11-07) on every host, which

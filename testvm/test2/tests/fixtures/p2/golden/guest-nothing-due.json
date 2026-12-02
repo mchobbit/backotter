@@ -2011,6 +2011,66 @@
    "via": null
   },
   {
+   "cell": "guest:pclinuxos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e9ed6cc248275bcabf0e1206c8cde397b4a1e0bbebf1754ad43e6bccd1e4283f",
+   "keys": {
+    "chopin": "e9ed6cc248275bcabf0e1206c8cde397b4a1e0bbebf1754ad43e6bccd1e4283f",
+    "cinqcent": "e9ed6cc248275bcabf0e1206c8cde397b4a1e0bbebf1754ad43e6bccd1e4283f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000121Z-00000051",
+    "key": "e9ed6cc248275bcabf0e1206c8cde397b4a1e0bbebf1754ad43e6bccd1e4283f",
+    "t": "2026-11-07T00:01:21Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
+   "cell": "guest:pclinuxos-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "4411cd9529c547e80191bd007daf8a3e7e39a1f30487dd3ac887dda515e59b0d",
+   "keys": {
+    "chopin": "4411cd9529c547e80191bd007daf8a3e7e39a1f30487dd3ac887dda515e59b0d",
+    "cinqcent": "4411cd9529c547e80191bd007daf8a3e7e39a1f30487dd3ac887dda515e59b0d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000122Z-00000052",
+    "key": "4411cd9529c547e80191bd007daf8a3e7e39a1f30487dd3ac887dda515e59b0d",
+    "t": "2026-11-07T00:01:22Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
    "cell": "guest:pikaos4",
    "differ": [],
    "est": {
@@ -2028,9 +2088,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000121Z-00000051",
+    "id": "chopin-20261107T000123Z-00000053",
     "key": "a85e4997228486ffccad90a4531ad9a9c6bd860adb4836935a65a5af65c9b068",
-    "t": "2026-11-07T00:01:21Z"
+    "t": "2026-11-07T00:01:23Z"
    },
    "part": null,
    "reasons": [],
@@ -2058,9 +2118,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000122Z-00000052",
+    "id": "chopin-20261107T000124Z-00000054",
     "key": "d70216d11b46d3ed0ea44d91edcd1d26d142f35ed518c1ad945b60c72d546774",
-    "t": "2026-11-07T00:01:22Z"
+    "t": "2026-11-07T00:01:24Z"
    },
    "part": null,
    "reasons": [],
@@ -2088,9 +2148,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000123Z-00000053",
+    "id": "chopin-20261107T000125Z-00000055",
     "key": "a4917dce671e07a25b5ee1abd0d1ecfc0ee829be02a39d1af1f172fc7df21c30",
-    "t": "2026-11-07T00:01:23Z"
+    "t": "2026-11-07T00:01:25Z"
    },
    "part": null,
    "reasons": [],
@@ -2118,9 +2178,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000124Z-00000054",
+    "id": "chopin-20261107T000126Z-00000056",
     "key": "45296ec5da255e2fc584265d697bb760a88a6110f2fcaf2fd485ac917d22f3b2",
-    "t": "2026-11-07T00:01:24Z"
+    "t": "2026-11-07T00:01:26Z"
    },
    "part": null,
    "reasons": [],
@@ -2148,9 +2208,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000125Z-00000055",
+    "id": "chopin-20261107T000127Z-00000057",
     "key": "2eeb97ef565005a5c7c25e1d4e0f5338c3733f45f2b151117be6227703e6eab9",
-    "t": "2026-11-07T00:01:25Z"
+    "t": "2026-11-07T00:01:27Z"
    },
    "part": null,
    "reasons": [],
@@ -2178,9 +2238,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000126Z-00000056",
+    "id": "chopin-20261107T000128Z-00000058",
     "key": "5720c0daa43669e5c60a8e22855d6e7e207657ff64a828723078731de2a7e23d",
-    "t": "2026-11-07T00:01:26Z"
+    "t": "2026-11-07T00:01:28Z"
    },
    "part": null,
    "reasons": [],
@@ -2208,9 +2268,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000127Z-00000057",
+    "id": "chopin-20261107T000129Z-00000059",
     "key": "b6ea01bc1c6247728e3ce598eb4e1ffe47030d059d38785269234e34cfa0cb2e",
-    "t": "2026-11-07T00:01:27Z"
+    "t": "2026-11-07T00:01:29Z"
    },
    "part": null,
    "reasons": [],
@@ -2238,9 +2298,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000128Z-00000058",
+    "id": "chopin-20261107T000130Z-0000005a",
     "key": "7eb5aa1b65babbce75b2a10b95bcf7eedc70e0c4ea04008b06b2ea68153918fd",
-    "t": "2026-11-07T00:01:28Z"
+    "t": "2026-11-07T00:01:30Z"
    },
    "part": null,
    "reasons": [],
@@ -2268,9 +2328,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000129Z-00000059",
+    "id": "chopin-20261107T000131Z-0000005b",
     "key": "3a26849d3a2e4e3689048792f1ee0735dce5d974ca09310bf162db09f62f3215",
-    "t": "2026-11-07T00:01:29Z"
+    "t": "2026-11-07T00:01:31Z"
    },
    "part": null,
    "reasons": [],
@@ -2298,9 +2358,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000130Z-0000005a",
+    "id": "chopin-20261107T000132Z-0000005c",
     "key": "f69c600b3d1dd3a333571839a51a16e0390ebd6d3f52fa17931f49dd286990b5",
-    "t": "2026-11-07T00:01:30Z"
+    "t": "2026-11-07T00:01:32Z"
    },
    "part": null,
    "reasons": [],
@@ -2328,9 +2388,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000131Z-0000005b",
+    "id": "chopin-20261107T000133Z-0000005d",
     "key": "dc6155e4612c8d3344bc8e4be6848ac1a54563a5bbe3ce1c78b04b38963f040e",
-    "t": "2026-11-07T00:01:31Z"
+    "t": "2026-11-07T00:01:33Z"
    },
    "part": null,
    "reasons": [],
@@ -2358,9 +2418,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000132Z-0000005c",
+    "id": "chopin-20261107T000134Z-0000005e",
     "key": "6ef286047f2b78e6e119635e751d59c39818b358080116bf3bf684c191f8bf7a",
-    "t": "2026-11-07T00:01:32Z"
+    "t": "2026-11-07T00:01:34Z"
    },
    "part": null,
    "reasons": [],
@@ -2388,9 +2448,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000133Z-0000005d",
+    "id": "chopin-20261107T000135Z-0000005f",
     "key": "d7d1d991ebbe65485aeb9a61d8043c528ce3aebbb8ae6f0c5670d85b1389bb6b",
-    "t": "2026-11-07T00:01:33Z"
+    "t": "2026-11-07T00:01:35Z"
    },
    "part": null,
    "reasons": [],
@@ -2418,9 +2478,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000134Z-0000005e",
+    "id": "chopin-20261107T000136Z-00000060",
     "key": "c691f601a6c4b38f0203cadad3ec73f5e78d806921592276ee57f6ef088b41a0",
-    "t": "2026-11-07T00:01:34Z"
+    "t": "2026-11-07T00:01:36Z"
    },
    "part": null,
    "reasons": [],
@@ -2448,9 +2508,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000135Z-0000005f",
+    "id": "chopin-20261107T000137Z-00000061",
     "key": "4e1ad860c6ba5fcf72b8176d54d842a75857ab184077b29bc16bde609e7209a7",
-    "t": "2026-11-07T00:01:35Z"
+    "t": "2026-11-07T00:01:37Z"
    },
    "part": null,
    "reasons": [],
@@ -2478,9 +2538,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000136Z-00000060",
+    "id": "chopin-20261107T000138Z-00000062",
     "key": "5d2a004c95bc96f40b073f11f6caa944977b937c8409b299430ffc5ee171f826",
-    "t": "2026-11-07T00:01:36Z"
+    "t": "2026-11-07T00:01:38Z"
    },
    "part": null,
    "reasons": [],
@@ -2508,9 +2568,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000137Z-00000061",
+    "id": "chopin-20261107T000139Z-00000063",
     "key": "f4e11cd633efb93ac812f7cf16bcbca8c85ca37aa4f0caec2be2b6844c212142",
-    "t": "2026-11-07T00:01:37Z"
+    "t": "2026-11-07T00:01:39Z"
    },
    "part": null,
    "reasons": [],
@@ -2538,9 +2598,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000138Z-00000062",
+    "id": "chopin-20261107T000140Z-00000064",
     "key": "81883a2e33a7aadb73403f68d68057c55c4135026f456c4619abe25aa4345e11",
-    "t": "2026-11-07T00:01:38Z"
+    "t": "2026-11-07T00:01:40Z"
    },
    "part": null,
    "reasons": [],
@@ -2568,9 +2628,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000139Z-00000063",
+    "id": "chopin-20261107T000141Z-00000065",
     "key": "d493abadb071fc01ee6e60b432f5052734116e2a02029819313543e0db33ff0f",
-    "t": "2026-11-07T00:01:39Z"
+    "t": "2026-11-07T00:01:41Z"
    },
    "part": null,
    "reasons": [],
@@ -2598,9 +2658,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000140Z-00000064",
+    "id": "chopin-20261107T000142Z-00000066",
     "key": "0d774f3f04aa016ac2c416f00edc63ddd8974ca944154a69e793d9b0c2f81ca5",
-    "t": "2026-11-07T00:01:40Z"
+    "t": "2026-11-07T00:01:42Z"
    },
    "part": null,
    "reasons": [],
@@ -2628,9 +2688,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000141Z-00000065",
+    "id": "chopin-20261107T000143Z-00000067",
     "key": "972111394a59f073e3f0518e9c370f1d915f02198b2d3f772cc2dda1d21c4ab9",
-    "t": "2026-11-07T00:01:41Z"
+    "t": "2026-11-07T00:01:43Z"
    },
    "part": null,
    "reasons": [],
@@ -2658,9 +2718,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000142Z-00000066",
+    "id": "chopin-20261107T000144Z-00000068",
     "key": "48190e4423ee813cd0a456a7dc81ea1b10268ffb22ce6bc8813aa92f79259974",
-    "t": "2026-11-07T00:01:42Z"
+    "t": "2026-11-07T00:01:44Z"
    },
    "part": null,
    "reasons": [],
@@ -2688,9 +2748,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000143Z-00000067",
+    "id": "chopin-20261107T000145Z-00000069",
     "key": "a67243bab22bf7e26014027e87a1634c2cbe44a5cb0613dccfc1735949b40d12",
-    "t": "2026-11-07T00:01:43Z"
+    "t": "2026-11-07T00:01:45Z"
    },
    "part": null,
    "reasons": [],
@@ -2718,9 +2778,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000144Z-00000068",
+    "id": "chopin-20261107T000146Z-0000006a",
     "key": "4267ddfd569ba9e59e0ded93aa49e1ecd96a8a55e2cb350838ebb3d4810678f8",
-    "t": "2026-11-07T00:01:44Z"
+    "t": "2026-11-07T00:01:46Z"
    },
    "part": null,
    "reasons": [],
@@ -2748,9 +2808,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000145Z-00000069",
+    "id": "chopin-20261107T000147Z-0000006b",
     "key": "358b020cd6b93dde6bd1851656b0786115e9a47a6c8bf38866991b90cb44a5bb",
-    "t": "2026-11-07T00:01:45Z"
+    "t": "2026-11-07T00:01:47Z"
    },
    "part": null,
    "reasons": [],
@@ -2778,9 +2838,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000146Z-0000006a",
+    "id": "chopin-20261107T000148Z-0000006c",
     "key": "1f5c071591352b6749788f76898c22e2f893e497d79d624ae7f7d81b6120fd02",
-    "t": "2026-11-07T00:01:46Z"
+    "t": "2026-11-07T00:01:48Z"
    },
    "part": null,
    "reasons": [],
@@ -2808,9 +2868,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000147Z-0000006b",
+    "id": "chopin-20261107T000149Z-0000006d",
     "key": "b0c180bfd2e41384dfcfa57959f297d330d614ed95515d9a5b6f4e2bc4fffce0",
-    "t": "2026-11-07T00:01:47Z"
+    "t": "2026-11-07T00:01:49Z"
    },
    "part": null,
    "reasons": [],
@@ -2838,9 +2898,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000148Z-0000006c",
+    "id": "chopin-20261107T000150Z-0000006e",
     "key": "4adc6d5a5601c82d15b2d00b0c18c0a674c5689897e39c94a8aa8bacca09c066",
-    "t": "2026-11-07T00:01:48Z"
+    "t": "2026-11-07T00:01:50Z"
    },
    "part": null,
    "reasons": [],
@@ -2868,9 +2928,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000149Z-0000006d",
+    "id": "chopin-20261107T000151Z-0000006f",
     "key": "79da5661e39a3a0d66f5f0db988886bb7224fb0f6957875e0632200b05517d4c",
-    "t": "2026-11-07T00:01:49Z"
+    "t": "2026-11-07T00:01:51Z"
    },
    "part": null,
    "reasons": [],
@@ -2898,9 +2958,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000150Z-0000006e",
+    "id": "chopin-20261107T000152Z-00000070",
     "key": "57b9ce7bcbe4f1344bc0df4be493cb21e94640f6a4cdaa11c3c7a7455c26d69b",
-    "t": "2026-11-07T00:01:50Z"
+    "t": "2026-11-07T00:01:52Z"
    },
    "part": null,
    "reasons": [],
@@ -2920,7 +2980,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
-  "ledger_rows": 97,
+  "ledger_rows": 99,
   "pulled": {
    "chopin": null,
    "cinqcent": null
@@ -2934,13 +2994,13 @@
  ],
  "set": null,
  "totals": {
-  "cells": 97,
+  "cells": 99,
   "counts": {
    "awaiting-canaries": 0,
    "canary-verified": 0,
    "carried": 0,
    "class-pending": 0,
-   "current": 97,
+   "current": 99,
    "due": 0,
    "not-runnable": 0,
    "soft-stale": 0,

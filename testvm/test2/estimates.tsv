@@ -265,6 +265,8 @@ guest	guest:ubuntu26-uefi	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 
 guest	guest:ubuntu26-zfs	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:ubuntu26-zfsmirror	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:vanilla3	3.32	199	0.00	-	vanillaos.md V5: vm-update --try 79 s on chopin (1.32) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
+guest	guest:pclinuxos	6.83	410	0.00	-	pclinuxos.md PC3: vm-update --try 290 s on chopin (4.83, 44 packages and a kernel), + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
+guest	guest:pclinuxos-bios	6.83	410	0.00	-	pclinuxos.md PC3: vm-update --try 290 s on chopin (4.83, 44 packages and a kernel), + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:pikaos4	14.05	843	0.00	-	pikaos.md P1: vm-update --try 723 s on chopin (12.05, 637 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:pikaos4-luks	13.98	839	0.00	-	pikaos.md P4: vm-update --try 719 s on chopin (11.98, 637 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:void-musl	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks

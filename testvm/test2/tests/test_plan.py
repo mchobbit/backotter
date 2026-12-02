@@ -852,14 +852,14 @@ class Guests(GuestCase):
                                  needs={"identity": "PASS"})
 
     def test_new_guests_ninety_four_cells(self):
-        self.assertEqual(self.p_guest.totals["cells"], 97)
-        self.assertEqual(by(self.p_guest), {("due", "new"): 97})
+        self.assertEqual(self.p_guest.totals["cells"], 99)
+        self.assertEqual(by(self.p_guest), {("due", "new"): 99})
         self.assertNotIn("freebsd15-builder", {c.cell[6:] for c in self.p_guest.cells})
 
     def test_nothing_due_after_a_pass(self):
         p = self.plan()
         self.assertEqual(p.totals["due"], 0)
-        self.assertEqual(p.totals["counts"]["current"], 97)
+        self.assertEqual(p.totals["counts"]["current"], 99)
 
     def test_not_in_any_spec(self):
         f = self.w.facts()
@@ -917,7 +917,7 @@ class Guests(GuestCase):
         pc = p.cell("guest:debian13")
         self.assertEqual((pc.status, pc.rule), ("due", "changed:host"))
         self.assertEqual(pc.host, "chopin")
-        self.assertEqual(p.totals["due"], 97)
+        self.assertEqual(p.totals["due"], 99)
 
     def test_one_section_selects_only_its_guests(self):
         text = self.w.read("testvm/update/in-guest.sh").replace("update with moss", "update with moss, changed")
@@ -1043,14 +1043,14 @@ class Guests(GuestCase):
         self.assertEqual(st(p, "guest:arch"), ("due", "fresh:names"))
         self.assertEqual(len(p.cells), 1)
         p = self.plan(text="GuestTest2All plan")
-        self.assertEqual(by(p), {("due", "fresh:All"): 97})
+        self.assertEqual(by(p), {("due", "fresh:All"): 99})
 
     def test_sweep_child(self):
         ctx = self.w.ctx(self.r_guest)
         w = self.w.word("GuestTest2All plan", ctx)
         w.sweep = True
         p = plan.make(w, ctx)
-        self.assertEqual(by(p), {("due", "fresh:Sweep"): 97})
+        self.assertEqual(by(p), {("due", "fresh:Sweep"): 99})
 
     def test_a_disk_changed_behind_its_generation(self):
         f = self.w.facts()

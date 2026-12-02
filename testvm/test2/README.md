@@ -24,7 +24,7 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `HoltTest2All` | all 90 sources and their 9 variant cells, fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
-| `GuestTest2All` | the graded audit: all 97 guests fresh, sha256 identity | runs them all anyway |
+| `GuestTest2All` | the graded audit: all 99 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
 | `ImgTest2 [PLAT...] [release] [stale]` | images built since their PASS and owed panels, or those platforms fresh; `release` requires the panel | one line |
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
@@ -37,6 +37,8 @@ check and a GuestTest2 guest (`--try` only: vm-update can't merge a guest that
 boots on its own TPM yet), but no HoltTest2 source until a HoltTest1 PASS dump
 gives it its golden plan (a source with no corpus dump is a golden_plans
 failure).
+So too, since 2026-12-02, pclinuxos and pclinuxos-bios: SticTest2 checks and
+GuestTest2 guests (docs/design/pclinuxos.md, "What PC4 built").
 So too, since 2026-11-18, alpine324-uefi, alpine324-lvm, alpine324-luks,
 openbsd8-crypt and truenas25-mirror: GuestTest2 guests, no HoltTest2 sources until
 their dumps are in holt/tests/corpus (its README, "Adding a source").  qubes43 and

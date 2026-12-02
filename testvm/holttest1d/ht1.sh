@@ -627,8 +627,12 @@ rf_health() {
     ok "health: findmnt --verify's one warning more is the reformat's: / at pass 0 (--reformat /=$rf; logs/restored-findmnt.txt)"
 }
 # Boot state: line 1 systemd's overall state (or the init system's name;
-# Slackware's BSD-style rc with its runlevel), then for Slackware each rc
-# script that is executable (on) whose daemon isn't running,
+# Slackware's BSD-style rc and PCLinuxOS's rc.d with their runlevel), then for
+# Slackware each rc script that is executable (on) whose daemon isn't running,
+# for PCLinuxOS each service its runlevel's rcN.d starts whose daemon isn't
+# running (or, when its daemon isn't known here, with no /var/lock/subsys
+# file; testvm/compare/boot-state.sh's RCD_DAEMONS and RCD_NONE, and why not
+# `chkconfig --list`),
 # then one line per failed unit or service that isn't up, sorted.  A
 # restored machine may have no line its source lacked.  Under s6 the boot's
 # s6-rc change may still be running when SSH answers (sshd is a longrun,
@@ -636,7 +640,8 @@ rf_health() {
 # end first, as systemd's is-system-running --wait does (up to 300 s).  So
 # with OpenRC (while an openrc, or Gentoo's older rc, process runs the
 # runlevel, or rc-status shows a service starting) and dinit (while dinitctl
-# list shows one starting, "<<").  Each wait logs on stderr.
+# list shows one starting, "<<"), and PCLinuxOS (while its rc, or the prcsys
+# it starts the services by, runs).  Each wait logs on stderr.
 BOOTSTATE='if [ -d /run/systemd/system ]; then
     timeout 300 systemctl is-system-running --wait; systemctl --failed --no-legend --plain | awk "{print \$1}" | sort
 elif command -v rc-status >/dev/null; then
@@ -660,6 +665,19 @@ elif command -v herd >/dev/null; then
     # nothing of the boot (t2h-20261124T1449-d9fd: "down sshd-4").
     echo shepherd
     herd status | awk "/^[A-Z][^:]*:\$/ {sec=\$0; next} sec == \"Stopped:\" && \$2 !~ /^sshd-[0-9]+\$/ {print \"down \" \$2} sec == \"Failed:\" {print \"failed \" \$2}" | sort
+elif [ -f /etc/rc.d/rc.sysinit ] && [ -f /etc/pclinuxos-release ] && command -v chkconfig >/dev/null; then
+    i=0; while [ $i -lt 300 ] && ps -e -o args= | grep -qE "^(/bin/bash /etc/rc\.d/rc |/sbin/prcsys )"; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for rc" >&2
+    rl=$(runlevel | cut -d " " -f 2)
+    echo "rc.d-chkconfig runlevel $rl"
+    for s in /etc/rc.d/rc"$rl".d/S*; do
+        [ -x "$s" ] || continue
+        n=${s##*/S??} d=""
+        case " network-up openvpn udev-post wpa " in *" $n "*) continue ;; esac
+        for p in NetworkManager:NetworkManager acpid:acpid atd:atd avahi-daemon:avahi-daemon crond:crond cups:cupsd cups-browsed:cups-browsed irqbalance:irqbalance messagebus:dbus-daemon rsyslog:rsyslogd sshd:sshd xfs:xfs xinetd:xinetd; do [ "${p%%:*}" != "$n" ] || d=${p#*:}; done
+        if [ -n "$d" ]; then pgrep -x "$d" >/dev/null || echo "down $n"
+        elif [ "$n" = rc-local ]; then [ -e /var/lock/subsys/local ] || echo "down $n"
+        else [ -e "/var/lock/subsys/$n" ] || echo "down $n"; fi
+    done | sort
 elif [ -f /etc/rc.d/rc.M ] && [ -f /etc/slackware-version ]; then
     echo "slackware-rc runlevel $(runlevel | cut -d " " -f 2)"
     for p in rc.sshd:sshd rc.syslog:syslogd rc.crond:crond rc.atd:atd rc.acpid:acpid rc.udev:udevd rc.elogind:elogind-daemon rc.messagebus:dbus-daemon rc.inet1:dhcpcd rc.ntpd:ntpd rc.cups:cupsd; do
@@ -953,6 +971,74 @@ elilo_check() {  # MNT: the restored tree, mounted: ELILO in the ESP's EFI/Slack
         bad "slackware: ELILO on the restored ESP: ${bad_[*]} (logs/restored-elilo.txt)"
     else
         ok "slackware: ELILO on the restored ESP: ${said[*]}"
+    fi
+}
+# PCLinuxOS (pclinuxos, pclinuxos-bios; docs/design/pclinuxos.md, HoltTest1):
+# no shim, GRUB 2 in /boot/grub2, the ESP at /boot/EFI, mkinitrd's nash
+# images.  Load runs mkinitrd, grub2-install and grub2-mkconfig in the
+# restored system.  PCLOS_BOOT prints, on the running guest: its kernel's
+# image (its mtime and sha256) and the kernel's ctime (a restored file's: the
+# restore's own time, before the boot stage, which doesn't touch it), the
+# image's mkrootdev lines, / as it is mounted, whether /'s file system is a
+# module of that kernel (WANT) and whether the image has it (HAVE), each
+# /boot/initramfs-*.img (dracut's name: there must be none), the prefix each
+# EFI GRUB on the ESP embeds and the partition /boot/grub2 is really on, in
+# GRUB's words ((,gpt3)/boot/grub2: grub2-install names the partition of the
+# disk GRUB was loaded from, not a UUID).
+# pclos_boot_check wants the restored boot's image remade (newer than that
+# ctime, or other bytes than the source's), each mkrootdev naming /'s type
+# (HT_REFORMAT's /=TYPE where it is given, else the source's), that type's
+# module in it where it is one, and each GRUB's prefix to be where /boot/grub2
+# is.  (The prefix in BIOS's core.img is compressed: booting is its test.)
+pclos=0; case $G in pclinuxos*) pclos=1 ;; esac
+PCLOS_BOOT='k=$(uname -r); f=/boot/initrd-$k.img; t=$(findmnt -no FSTYPE --mountpoint / | tail -1)
+echo "initrd $f $(stat -c %Y "$f" 2>/dev/null || echo none) $(sha256sum "$f" 2>/dev/null | cut -c1-64)"
+echo "kernel-ctime $(stat -c %Z "/boot/vmlinuz-$k" 2>/dev/null || echo none)"
+gzip -dc "$f" 2>/dev/null | cpio -i --to-stdout --quiet init 2>/dev/null | sed -n "s/^ *\(mkrootdev .*\)/\1/p"
+echo "root $t $(findmnt -no OPTIONS --mountpoint / | tail -1 | cut -d, -f1)"
+[ -z "$(find "/lib/modules/$k/kernel" -name "$t.ko*" 2>/dev/null | head -1)" ] || echo "module WANT $t"
+! gzip -dc "$f" 2>/dev/null | cpio -it --quiet 2>/dev/null | grep -q "/$t\.ko" || echo "module HAVE $t"
+for i in /boot/initramfs-*.img; do if [ -e "$i" ] || [ -L "$i" ]; then echo "initramfs $i"; fi; done
+m=$(findmnt -no TARGET --target /boot/grub2 | tail -1); d=$(basename "$(readlink -f "/sys/dev/block/$(mountpoint -d "$m")")")
+p=$(lsblk -no PTTYPE "/dev/$d" | head -1); case $p in dos) p=msdos ;; esac
+g=/boot/grub2; [ "$m" = / ] || g=${g#"$m"}
+echo "grub-at (,$p$(cat "/sys/class/block/$d/partition"))$g"
+for v in $(findmnt -rn -t vfat -o TARGET); do find "$v" -xdev -type f -iname "*.efi"; done | sort -u | while read -r e; do
+    grep -a -o "([^()]\{1,80\})/[A-Za-z0-9_./-]*" "$e" | sort -u | sed "s|^|prefix $e |"
+done
+echo "cmdline $(cat /proc/cmdline)"'
+pclos_boot_check() {  # KEY: the restored guest booted a remade nash image of /'s type, through a GRUB whose prefix is /boot/grub2's partition
+    ((pclos)) || return 0
+    local f=$R/logs/restored-pclos-boot.txt s=$R/logs/source-pclos-boot.txt x path mtime sha ctime ssha how="" rf="" t want at npre=0 bad_=()
+    sshk "$1" "$PCLOS_BOOT" > "$f" 2>&1
+    read -r x path mtime sha < <(grep '^initrd ' "$f")
+    ctime=$(sed -n 's/^kernel-ctime //p' "$f")
+    ssha=$(awk -v p="$path" '$1 == "initrd" && $2 == p {print $4}' "$s" 2>/dev/null)
+    if [[ ! $mtime =~ ^[0-9]+$ || -z $sha ]]; then bad_+=("no ${path:-/boot/initrd-K.img}")
+    elif [[ $ctime =~ ^[0-9]+$ ]] && ((mtime >= ctime)); then how="newer than the restored kernel's ctime"
+    elif [[ -n $ssha && $sha != "$ssha" ]]; then how="other bytes than the source's"
+    else bad_+=("$path wasn't remade: mtime $mtime, the restored kernel's ctime ${ctime:-none}, sha256 $([[ -n $ssha ]] && echo "the source's" || echo "$sha, the source's not recorded")"); fi
+    ! grep -q '^initramfs ' "$f" || bad_+=("$(sed -n 's/^initramfs //p' "$f" | tr '\n' ' ')beside it")
+    for x in ${HT_REFORMAT:-}; do [[ $x != /=* ]] || rf=${x#/=}; done
+    read -r x t x < <(grep '^root ' "$f")
+    want=${rf:-$(awk '$1 == "root" {print $2}' "$s" 2>/dev/null)}
+    [[ -n $want && $t == "$want" ]] || bad_+=("/ is ${t:-nothing}, not ${want:-the source's, which wasn't recorded}")
+    grep -q '^mkrootdev ' "$f" || bad_+=("no mkrootdev in the image's init")
+    ! grep '^mkrootdev ' "$f" | grep -qv -- "-t ${want:-?} " || bad_+=("the image mounts another type: $(grep -m 1 '^mkrootdev ' "$f")")
+    ! grep -q '^module WANT ' "$f" || grep -q '^module HAVE ' "$f" || bad_+=("$t is a module of the kernel and isn't in $path")
+    if ((uefi)); then
+        at=$(sed -n 's/^grub-at //p' "$f")
+        while read -r x path x; do
+            npre=$((npre + 1)); [[ $x == "$at" ]] || bad_+=("$path's prefix is $x, /boot/grub2 is at ${at:-nowhere}")
+        done < <(grep '^prefix ' "$f")
+        ((npre)) || bad_+=("no GRUB with a prefix on the ESP")
+        grep -q '^prefix [^ ]*/EFI/pclinuxos/grubx64\.efi ' "$f" || bad_+=("no prefix in EFI/pclinuxos/grubx64.efi")
+    fi
+    if ((${#bad_[@]})); then
+        x=$(printf '%s; ' "${bad_[@]}")
+        bad "pclinuxos: the restored boot: ${x%; } (logs/restored-pclos-boot.txt)"
+    else
+        ok "pclinuxos: the running kernel's image remade ($how), mkrootdev -t $want$(grep -q '^module HAVE ' "$f" && echo ", $t's module in it")$( ((npre)) && echo "; $npre GRUB on the ESP with the prefix $at, where /boot/grub2 is")"
     fi
 }
 # btrfs read-only snapshots (AnduinOS's baselines under @snapshots,
@@ -1860,6 +1946,7 @@ phase_source() {
     selinux_record source "$gkey"
     ((solus)) && sshk "$gkey" "$SOLUS_LOADER" > "$R/logs/source-loader.txt" 2>&1
     ((slack)) && sshk "$gkey" "$SLACK_ROOT" > "$R/logs/source-root.txt" 2>&1
+    ((pclos)) && sshk "$gkey" "$PCLOS_BOOT" > "$R/logs/source-pclos-boot.txt" 2>&1
     TMO=1800 sshk "$gkey" "$SNAPS" > "$R/logs/source-snaps.txt" 2>&1
     snapmgr_record source "$gkey"
     sshk "$gkey" "$HEALTH" 2>&1 | grep -v 'bko-holt/load.log' > "$R/logs/source-health.txt"
@@ -2401,6 +2488,7 @@ phase_verify() {
     selinux_check "$gkey"
     solus_loader_check "$gkey"
     slack_root_check "$gkey"
+    pclos_boot_check "$gkey"
     snaps_check "$gkey"
     snapmgr_record restored "$gkey"
     [[ $VARIANT != bs2 ]] || bs2_restored_probe "$gkey"

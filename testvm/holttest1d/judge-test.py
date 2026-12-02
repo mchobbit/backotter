@@ -2308,6 +2308,129 @@ class FsSlackware(unittest.TestCase):
 VANILLA_K = "7.3.3+deb14-amd64"
 
 
+
+PCLOS_K = "6.18.66-pclos1"
+PCLOS_ESP = "boot/EFI/EFI"
+
+
+class FsPclinuxos(unittest.TestCase):
+    """judge.py fs over PCLinuxOS restores (docs/design/pclinuxos.md,
+    HoltTest1).  UEFI: GRUB 2 without shim, the ESP at /boot/EFI, its
+    grubx64.efi written again and the fallback's copy of it renewed, the rest
+    of the ESP the source's.  BIOS: i386-pc and core.img, install.sh.  Both:
+    mkinitrd's /boot/initrd-K.img, grub.cfg, load's log; grubenv held."""
+
+    judge = Fs.judge
+    BOTH = {"etc": meta("dir"), "etc/pclinuxos-release": meta("file"), "etc/issue": meta("file"), "var/lib/random-seed": meta("file"),
+            "boot": meta("dir"), f"boot/vmlinuz-{PCLOS_K}": meta("file", sha256="k1"), f"boot/initrd-{PCLOS_K}.img": meta("file", sha256="i1"),
+            "boot/initrd.img": meta("symlink", target=f"initrd-{PCLOS_K}.img"),
+            "boot/grub2": meta("dir"), "boot/grub2/grub.cfg": meta("file", sha256="c1"), "boot/grub2/grubenv": meta("file", sha256="e1"),
+            "boot/grub2/install.sh": meta("file", sha256="s1"), "boot/EFI": meta("dir"), PCLOS_ESP: meta("dir"), "var/log": meta("dir")}
+    UEFI = {**BOTH, f"{PCLOS_ESP}/pclinuxos": meta("dir"), f"{PCLOS_ESP}/pclinuxos/grubx64.efi": meta("file", sha256="g1", size=9),
+            f"{PCLOS_ESP}/BOOT": meta("dir"), f"{PCLOS_ESP}/BOOT/BOOTX64.EFI": meta("file", sha256="g1", size=9),
+            "boot/EFI/System Volume Information": meta("dir")}
+    BIOS = {**BOTH, "boot/grub2/i386-pc": meta("dir"), "boot/grub2/i386-pc/core.img": meta("file", sha256="m1"),
+            "boot/grub2/i386-pc/normal.mod": meta("file")}
+    FALLBACK = f"{PCLOS_ESP}/BOOT/BOOTX64.EFI"
+    GRUB = f"{PCLOS_ESP}/pclinuxos/grubx64.efi"
+
+    def restored(self, src):
+        """What load's boot stage leaves."""
+        a = copy.deepcopy(src)
+        for p in (f"boot/initrd-{PCLOS_K}.img", "boot/grub2/grub.cfg", "boot/grub2/install.sh", "boot/grub2/i386-pc/core.img", "boot/grub2/i386-pc/normal.mod"):
+            if p in a:
+                a[p].update(sha256="new", mtime=5)
+        for p in ("boot", "boot/grub2", "boot/grub2/i386-pc", "tmp", "var/log", PCLOS_ESP, f"{PCLOS_ESP}/pclinuxos"):
+            if p in a:
+                a[p]["mtime"] = 5
+        for p in (self.GRUB, self.FALLBACK):
+            if p in a:
+                a[p].update(sha256="g2", size=10, mtime=5)
+        a["var/log/bko-holt"] = meta("dir")
+        a["var/log/bko-holt/load.log"] = meta("file")
+        return a
+
+    def test_uefi_passes(self):
+        rc, out = self.judge(self.UEFI, self.restored(self.UEFI))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PCLinuxOS: the ESP at /boot/EFI held to the source's but EFI/pclinuxos/grubx64.efi and 1 renewed fallback copies of it; boot/grub2/grubenv held", out)
+        self.assertIn(f"grub2-install writes GRUB in the ESP at /boot/EFI (PCLinuxOS)): 2: {self.GRUB}", out)
+        self.assertIn(f"load renews GRUB's fallback copy, EFI/BOOT/BOOTX64.EFI, after grub2-install in the ESP at /boot/EFI (PCLinuxOS)): 2: {self.FALLBACK}", out)
+
+    def test_bios_passes(self):
+        rc, out = self.judge(self.BIOS, self.restored(self.BIOS))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 renewed fallback copies", out)
+        self.assertNotIn("not in the source's record", out)
+
+    def test_fallback_not_renewed(self):
+        a = self.restored(self.UEFI)
+        a[self.FALLBACK] = copy.deepcopy(self.UEFI[self.FALLBACK])
+        rc, out = self.judge(self.UEFI, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF not the restored grubx64.efi's bytes (PCLinuxOS's fallback loader, a copy of it on the source): 1: {self.FALLBACK}", out)
+
+    def test_fallback_that_was_no_copy_is_held(self):
+        src = copy.deepcopy(self.UEFI)
+        src[self.FALLBACK].update(sha256="other")
+        a = self.restored(src)
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: {self.FALLBACK}", out)
+        a[self.FALLBACK] = copy.deepcopy(src[self.FALLBACK])
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_missing_fallback_counts(self):
+        a = self.restored(self.UEFI)
+        del a[self.FALLBACK]
+        rc, out = self.judge(self.UEFI, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {self.FALLBACK}", out)
+
+    def test_the_rest_of_the_esp_is_held(self):
+        a = self.restored(self.UEFI)
+        a[f"{PCLOS_ESP}/pclinuxos/grub.cfg"] = meta("file")
+        a["boot/EFI/System Volume Information"]["mode"] = 0o700
+        rc, out = self.judge(self.UEFI, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF extra: 1: {PCLOS_ESP}/pclinuxos/grub.cfg", out)
+        self.assertIn("DIFF mode: 1: boot/EFI/System Volume Information", out)
+
+    def test_grubenv_is_held(self):
+        for src in (self.UEFI, self.BIOS):
+            a = self.restored(src)
+            a["boot/grub2/grubenv"].update(mtime=5)
+            rc, out = self.judge(src, a)
+            self.assertEqual(rc, 0, out)
+            a["boot/grub2/grubenv"].update(sha256="e2")
+            rc, out = self.judge(src, a)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DIFF not the source's bytes (PCLinuxOS's grubenv, its saved_entry): 1: boot/grub2/grubenv", out)
+
+    def test_rc_sysinits_files_and_the_kernel_count(self):
+        """No excuse for what rc.sysinit rewrites: the records are of disks at rest."""
+        a = self.restored(self.BIOS)
+        for p in ("etc/issue", "var/lib/random-seed", f"boot/vmlinuz-{PCLOS_K}"):
+            a[p].update(sha256="cd")
+        rc, out = self.judge(self.BIOS, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 3: boot/vmlinuz-{PCLOS_K}, etc/issue, var/lib/random-seed", out)
+
+    def test_the_source_must_have_grub(self):
+        src = {p: m for p, m in self.UEFI.items() if p != self.GRUB}
+        rc, out = self.judge(src, copy.deepcopy(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF not in the source's record (PCLinuxOS's GRUB on the ESP): 1: {self.GRUB}", out)
+
+    def test_another_system_gets_none_of_it(self):
+        src = {p: m for p, m in self.UEFI.items() if p != "etc/pclinuxos-release"}
+        rc, out = self.judge(src, self.restored(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 2: {self.FALLBACK}, {self.GRUB}", out)
+        self.assertNotIn("PCLinuxOS", out)
+
+
 class FsAbroot(unittest.TestCase):
     """judge.py fs over a Vanilla OS 3 restore (V7): load's boot stage
     regenerates nothing, so the master grub.cfg and grub.cfg.future, both

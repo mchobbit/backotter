@@ -1,7 +1,9 @@
 """PCLinuxOS's vm-update and GuestTest2 input (docs/design/pclinuxos.md PC3): in-guest.sh's
 Linux.pclos, check-image.sh's S-dnf-pclos and K-pclos, guest_judge's rules, known-lines.json's
-dnf-pclos.  The formats and log lines are pclinuxos's and pclinuxos-bios's (vm-update --try on
-Chopin, 2026-12-02), the file systems' UUID made up."""
+dnf-pclos; and PC4's: the rc.d-chkconfig boot state (compare/boot-state.sh, ht1.sh's BOOTSTATE), ht1.sh's
+pclos_boot_check, the two SticTest1 directories, the specs' entries.  The formats and log lines are
+pclinuxos's and pclinuxos-bios's (vm-update --try and the probes on Chopin, 2026-12-02), the file systems'
+UUID made up."""
 
 import json
 import os
@@ -318,6 +320,218 @@ class KnownLines(unittest.TestCase):
             self.assertEqual(len(self.left("dnf-pclos", x)), 1, x)
         self.assertEqual(self.left("dnf", "in-guest: step: GRUB's default entry is kernel 6.18.66-pclos1's"),
                          ["in-guest: step: GRUB's default entry is kernel N.N.N-pclosN's"])
+
+
+SPEC = json.loads((TESTVM / "test2" / "guest" / "spec.json").read_text(encoding="utf-8"))["entries"]
+HT1 = (TESTVM / "holttest1d" / "ht1.sh").read_text(encoding="utf-8")
+
+
+class RealHooks(unittest.TestCase):
+    """The two guests' own hook output (fixtures/guest/*-before.out: the spec's rules, PC4's
+    boot-state.sh, on Chopin 2026-12-02, after PC3's second update)."""
+
+    def test_the_guests_pass(self):
+        limits = json.loads((TESTVM / "test2" / "guest" / "limits.json").read_text(encoding="utf-8"))
+        policy = json.loads((TESTVM / "test2" / "classes.json").read_text(encoding="utf-8"))["policy"]["guest"]["judge"]
+        for g in ("pclinuxos", "pclinuxos-bios"):
+            checks = SPEC[g]["checks"]
+            sec = J.parse_sections((HERE / "fixtures" / "guest" / f"{g}-before.out").read_text(encoding="utf-8"))
+            self.assertEqual(J.check_hook(sec, J.required_image(checks) + J.required_after(checks)), (True, None), g)
+            img = J.judge_image(sec, checks, policy, updates=2)
+            self.assertEqual({n: v.v for n, v in img.items()},
+                             {"image:sources": "PASS", "image:loader": "PASS", "image:free": "PASS", "image:kernels": "PASS"}, g)
+            after = J.judge_after(sec, sec, checks)
+            self.assertEqual({n: v.v for n, v in after.items()},
+                             {"after:boot-state": "PASS", "after:failed-units": "PASS", "after:fstab": "PASS",
+                              "after:shadow": "LIMIT", "after:newest-kernel": "PASS"}, g)
+            self.assertEqual({"after:shadow": after["after:shadow"].lines},
+                             {n: e["lines"] for n, e in limits[g].items()}, g)
+            self.assertEqual((sec.cmd("boot-state") or [])[:2], ["init rc.d-chkconfig", "state running"], g)
+
+
+class BootState(unittest.TestCase):
+    """The rc.d-chkconfig arm of compare/boot-state.sh and of ht1.sh's BOOTSTATE, over a stand-in /etc,
+    /var/lock/subsys and /proc, and stub runlevel, chkconfig, ps and pgrep."""
+
+    LINKS = ("S-1avahi-daemon S-1cups-browsed S08ufw S10network S12rsyslog S13irqbalance S14network-up S24openvpn "
+             "S40wpa S53messagebus S54udev-post S55sshd S90crond S99rc-local K10seatd").split()
+    LOCKS = "avahi-daemon ufw network rsyslog messagebus sshd crond local".split()
+    PROCS = "avahi-daemon cups-browsed rsyslogd irqbalance dbus-daemon sshd crond".split()
+
+    def run_script(self, text, locks=LOCKS, procs=PROCS, release=True, busy=0, level="N 3", env=None):
+        """TEXT's output: BUSY, how many `ps` calls still show rc or prcsys; `sleep` moves /proc/uptime on."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            for x in ("etc/rc.d/rc3.d", "etc/rc.d/init.d", "etc/rcS.d", "var/lock/subsys", "proc/1", "run", "bin", "tmp"):
+                (d / x).mkdir(parents=True)
+            (d / "etc/rc.d/rc.sysinit").write_text("")
+            if release:
+                (d / "etc/pclinuxos-release").write_text("")
+            (d / "proc/1/comm").write_text("init\n")
+            (d / "proc/uptime").write_text("40.00 70.00\n")
+            (d / "busy").write_text(str(busy))
+            for n in self.LINKS:
+                t = d / "etc/rc.d" / ("rc.local" if n == "S99rc-local" else f"init.d/{n[3:]}")
+                t.write_text("#!/bin/sh\n")
+                t.chmod(0o755)
+                (d / "etc/rc.d/rc3.d" / n).symlink_to(t)
+            # (a link to nothing is no service: rc skips it)
+            (d / "etc/rc.d/rc3.d/S45gone").symlink_to(d / "etc/rc.d/init.d/gone")
+            for n in locks:
+                (d / "var/lock/subsys" / n).write_text("")
+            stubs = {
+                "runlevel": f"echo {level}", "chkconfig": "exit 0",
+                "pgrep": 'case " %s " in *" $2 "*) exit 0 ;; esac; exit 1' % " ".join(procs),
+                "ps": f'n=$(cat {d}/busy); [ "$n" -gt 0 ] || {{ echo /sbin/mingetty tty1; exit 0; }}; echo $((n - 1)) >{d}/busy; '
+                      'if [ $((n % 2)) = 0 ]; then echo "/bin/bash /etc/rc.d/rc 3"; else echo "/sbin/prcsys S /etc/rc3.d/"; fi',
+                "sleep": f'u=$(cut -d. -f1 {d}/proc/uptime); echo "$((u + $1)).00 1.00" >{d}/proc/uptime'}
+            for n, body in stubs.items():
+                (d / "bin" / n).write_text("#!/bin/sh\n" + body + "\n")
+                (d / "bin" / n).chmod(0o755)
+            text = re.sub(r"(?m)^PATH=.*$", "", text)
+            # (the ps patterns name the guest's paths, which the stub prints)
+            text = re.sub(r"(?<![\w.])/(etc|var/lock|proc|run)/(?!rc\\\.d)", lambda m: f"{d}/{m[1]}/", text)
+            r = subprocess.run(["sh", "-c", text], capture_output=True, text=True,
+                               env={"PATH": f"{d}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "T": "60", "TMPDIR": f"{d}/tmp", **(env or {})})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.err = r.stderr
+            return r.stdout.splitlines()
+
+    SH = (TESTVM / "compare" / "boot-state.sh").read_text(encoding="utf-8")
+    HT = re.search(r"^BOOTSTATE='(.*?)'$", HT1, re.M | re.S)[1]
+
+    def test_all_up(self):
+        out = self.run_script(self.SH)
+        self.assertEqual(out[:2], ["init rc.d-chkconfig", "state running"])
+        self.assertEqual(out[2:], [f"service {n} up" for n in sorted("avahi-daemon cups-browsed crond irqbalance messagebus network rc-local rsyslog sshd ufw".split())])
+        self.assertEqual(self.run_script(self.HT), ["rc.d-chkconfig runlevel 3"])
+        self.assertEqual(self.err, "")
+
+    def test_down_services(self):
+        locks, procs = [x for x in self.LOCKS if x not in ("ufw", "local")], [x for x in self.PROCS if x not in ("crond", "cups-browsed")]
+        down = ["crond", "cups-browsed", "rc-local", "ufw"]      # crond has its lock still: the daemon is what counts
+        out = self.run_script(self.SH, locks, procs)
+        self.assertEqual(out[:6], ["init rc.d-chkconfig", "state degraded"] + [f"failed {n}" for n in down])
+        self.assertEqual([x for x in out if x.endswith(" down")], [f"service {n} down" for n in down])
+        self.assertEqual(self.run_script(self.HT, locks, procs), ["rc.d-chkconfig runlevel 3"] + [f"down {n}" for n in down])
+
+    def test_still_starting(self):
+        out = self.run_script(self.SH, busy=99)
+        self.assertEqual(out[:2], ["init rc.d-chkconfig", "state starting"])
+        self.assertEqual(self.run_script(self.SH, level="unknown")[:2], ["init rc.d-chkconfig", "state starting"])
+        self.assertEqual(self.run_script(self.SH, busy=2)[:2], ["init rc.d-chkconfig", "state running"])
+        self.assertEqual(self.run_script(self.HT, busy=5), ["rc.d-chkconfig runlevel 3"])
+        self.assertEqual(self.err, "bootstate: waited 5 s for rc\n")
+
+    def test_another_system_is_not_it(self):
+        self.assertEqual(self.run_script(self.SH, release=False)[0], "init sysv-rc")
+        self.assertEqual(self.run_script(self.HT, release=False), ["unknown init"])
+
+    def test_the_two_tables_are_one(self):
+        table, none = re.search(r'^RCD_DAEMONS="(.*)"$', self.SH, re.M)[1], re.search(r'^RCD_NONE="(.*)"$', self.SH, re.M)[1]
+        self.assertIn(f"for p in {table}; do", self.HT)
+        self.assertIn(f'case " {none} " in', self.HT)
+
+
+class Ht1Boot(unittest.TestCase):
+    """ht1.sh's pclos_boot_check over PCLOS_BOOT's lines."""
+
+    K = "6.18.66-pclos1"
+    UEFI = [f"initrd /boot/initrd-{K}.img 200 new", "kernel-ctime 100", f"mkrootdev -t ext4 -o defaults,ro UUID={UUID}", "root ext4 rw",
+            "grub-at (,gpt3)/boot/grub2", "prefix /boot/EFI/EFI/BOOT/BOOTX64.EFI (,gpt3)/boot/grub2",
+            "prefix /boot/EFI/EFI/pclinuxos/grubx64.efi (,gpt3)/boot/grub2", "cmdline x"]
+    BIOS = [f"initrd /boot/initrd-{K}.img 200 new", "kernel-ctime 100", f"mkrootdev -t xfs -o defaults,rw,ro UUID={UUID}", "root xfs rw",
+            "module WANT xfs", "module HAVE xfs", "grub-at (,msdos1)/grub2", "cmdline x"]
+    FUNC = re.search(r"^pclos_boot_check\(\) \{.*?^\}$", HT1, re.M | re.S)[0]
+
+    def check(self, lines, source, uefi=True, reformat=""):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "logs").mkdir()
+            (d / "logs/source-pclos-boot.txt").write_text("\n".join(source) + "\n")
+            (d / "lines").write_text("\n".join(lines) + "\n")
+            r = subprocess.run(["bash", "-c", f'R={d} pclos=1 uefi={int(uefi)} HT_REFORMAT="{reformat}" PCLOS_BOOT=x\n'
+                                'ok() { echo "ok $*"; }; bad() { echo "BAD $*"; }; sshk() { cat "$R/lines"; }\n'
+                                + self.FUNC + "\npclos_boot_check KEY\n"], capture_output=True, text=True)
+            self.assertEqual(r.stderr, "")
+            return r.stdout.strip()
+
+    @staticmethod
+    def old(lines):
+        return [x.replace(" 200 new", " 50 old") for x in lines]
+
+    def test_passes(self):
+        out = self.check(self.UEFI, self.old(self.UEFI))
+        self.assertEqual(out, "ok pclinuxos: the running kernel's image remade (newer than the restored kernel's ctime), mkrootdev -t ext4; "
+                              "2 GRUB on the ESP with the prefix (,gpt3)/boot/grub2, where /boot/grub2 is")
+        self.assertEqual(self.check(self.BIOS, self.old(self.BIOS), uefi=False),
+                         "ok pclinuxos: the running kernel's image remade (newer than the restored kernel's ctime), mkrootdev -t xfs, xfs's module in it")
+
+    def test_a_prefix_elsewhere(self):
+        bad = [x.replace("(,gpt3)", "(,gpt2)") if "grubx64" in x else x for x in self.UEFI]
+        self.assertIn("BAD pclinuxos: the restored boot: /boot/EFI/EFI/pclinuxos/grubx64.efi's prefix is (,gpt2)/boot/grub2, /boot/grub2 is at (,gpt3)/boot/grub2",
+                      self.check(bad, self.old(self.UEFI)))
+        self.assertIn("no GRUB with a prefix on the ESP", self.check([x for x in self.UEFI if not x.startswith("prefix ")], self.old(self.UEFI)))
+        self.assertIn("no prefix in EFI/pclinuxos/grubx64.efi", self.check([x for x in self.UEFI if "grubx64" not in x], self.old(self.UEFI)))
+
+    def test_an_image_not_remade(self):
+        same = [x.replace(" 200 new", " 50 old") for x in self.UEFI]
+        self.assertIn(f"/boot/initrd-{self.K}.img wasn't remade", self.check(same, same))
+        self.assertIn("remade (other bytes than the source's)", self.check([x.replace(" 200 new", " 50 new") for x in self.UEFI], same))
+        self.assertIn(f"no /boot/initrd-{self.K}.img", self.check([f"initrd /boot/initrd-{self.K}.img none "] + self.UEFI[1:], same))
+        self.assertIn("/boot/initramfs-x.img beside it", self.check(self.UEFI + ["initramfs /boot/initramfs-x.img"], same))
+
+    def test_the_type_and_its_module(self):
+        # --reformat /=ext4 on -bios: / and mkrootdev must be ext4's
+        ext4 = [x.replace("xfs", "ext4") for x in self.BIOS if not x.startswith("module")]
+        src = self.old(self.BIOS)
+        self.assertIn("ok pclinuxos: the running kernel's image remade", self.check(ext4, src, uefi=False, reformat="/=ext4"))
+        self.assertIn("/ is ext4, not xfs", self.check(ext4, src, uefi=False))
+        stale = [x.replace("-t ext4 ", "-t xfs ") for x in ext4]
+        self.assertIn("the image mounts another type: mkrootdev -t xfs ", self.check(stale, src, uefi=False, reformat="/=ext4"))
+        self.assertIn("xfs is a module of the kernel and isn't in /boot/initrd-", self.check([x for x in self.BIOS if "HAVE" not in x], src, uefi=False))
+        self.assertIn("no mkrootdev in the image's init", self.check([x for x in self.BIOS if "mkrootdev" not in x], src, uefi=False))
+
+    def test_other_guests_have_no_line(self):
+        r = subprocess.run(["bash", "-c", "pclos=0\n" + self.FUNC + "\npclos_boot_check KEY\n"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
+class Registered(unittest.TestCase):
+    def test_the_stic_directories_are_the_same(self):
+        a, b = TESTVM / "stictest1" / "pclinuxos", TESTVM / "stictest1" / "pclinuxos-bios"
+        names = sorted(p.name for p in a.iterdir() if p.name != "__pycache__")
+        self.assertEqual(names, ["check.sh", "fatattr.py", "inner.sh", "judge.py", "nracl.py"])
+        self.assertEqual(sorted(p.name for p in b.iterdir() if p.name != "__pycache__"), names)
+        for n in names:
+            self.assertEqual((a / n).read_bytes(), (b / n).read_bytes(), n)
+            self.assertEqual((a / n).stat().st_mode, (b / n).stat().st_mode, n)
+
+    def test_the_stic_limits_are_judge_pys(self):
+        limits = json.loads((TESTVM / "test2" / "stic" / "limits.json").read_text(encoding="utf-8"))
+        for g, layout in (("pclinuxos", "ext4 1 0"), ("pclinuxos-bios", "xfs 0 1")):
+            with tempfile.TemporaryDirectory() as d:
+                for n in ("judge.py",):
+                    (Path(d) / n).write_bytes((TESTVM / "stictest1" / g / n).read_bytes())
+                (Path(d) / "fsmeta.py").write_bytes((TESTVM / "compare" / "fsmeta.py").read_bytes())
+                (Path(d) / "layout").write_text(layout + "\n")
+                r = subprocess.run([sys.executable, "-B", f"{d}/judge.py", d], capture_output=True, text=True)
+            self.assertEqual(r.stderr, "", g)
+            got = dict(x[len("LIMIT "):].split(": ", 1) for x in r.stdout.splitlines() if x.startswith("LIMIT "))
+            self.assertEqual(got, limits[g], g)
+            # (no record: every other need FAILs, and the judge says so)
+            self.assertIn("FAIL check ran: no source record (src0.json)", r.stdout)
+            self.assertNotIn("PASS Whole", r.stdout)
+
+    def test_the_guest_spec(self):
+        for g, fw in (("pclinuxos", "uefi"), ("pclinuxos-bios", "bios")):
+            e = SPEC[g]
+            self.assertEqual(e["checks"], {"pm": "dnf-pclos", "rules": {"source": "S-dnf-pclos", "loader": "L-grub", "kernel": "K-pclos",
+                                                                       "boot": "B-lin", "mounts": "M-lin"}, "fw": fw, "established": False})
+            for x in ("testvm/make-bootstrap.sh", "testvm/bootstrap/**", "testvm/pclinuxos/**", "testvm/update/in-guest.sh#Linux.pclos",
+                      "testvm/compare/boot-state.sh"):
+                self.assertIn(x, e["harness"])
+            self.assertEqual(e["judge"], ["entry:testvm/test2/guest/known-lines.json#dnf-pclos"])
 
 
 if __name__ == "__main__":

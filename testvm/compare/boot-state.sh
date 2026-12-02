@@ -5,9 +5,11 @@
 #
 # Prints, one item a line:
 #   init NAME           systemd, openrc, runit, dinit, s6-rc, sysv-rc,
-#                       slackware-rc (Slackware's BSD-style /etc/rc.d) or
-#                       unknown (by PID 1, and the tools beside it: Devuan's
-#                       and Alpine's PID 1 is a plain init running OpenRC)
+#                       slackware-rc (Slackware's BSD-style /etc/rc.d),
+#                       rc.d-chkconfig (PCLinuxOS's Mandriva-style
+#                       /etc/rc.d) or unknown (by PID 1, and the tools
+#                       beside it: Devuan's and Alpine's PID 1 is a plain
+#                       init running OpenRC)
 #   state STATE         running, or degraded if the init reports a service
 #                       failed, or starting if its services were still
 #                       changing at the deadline (T seconds, default 180);
@@ -24,7 +26,13 @@
 # (0 running, 3 not running, 4 unknown: the LSB's), and, under
 # slackware-rc, where a service is on when its /etc/rc.d/rc.NAME is
 # executable, "up" or "down" by whether its daemon is running, for the rc
-# scripts whose daemon is known (SLACK_DAEMONS).
+# scripts whose daemon is known (SLACK_DAEMONS).  Under rc.d-chkconfig a
+# service is on when its runlevel's rcN.d has an S link to it, which is what
+# rc starts (`chkconfig --list` can't read a link it made itself, like
+# S-1avahi-daemon, and calls that service off), and "up" or "down" by whether
+# its daemon is running, for those whose daemon is known (RCD_DAEMONS), else
+# by its /var/lock/subsys file (rc.local's is "local"); RCD_NONE's keep
+# neither on a machine with nothing for them to do, and aren't listed.
 #
 # POSIX sh, busybox included.
 
@@ -38,6 +46,8 @@ case $pid1 in
     dinit) init=dinit ;;
     s6-svscan) init=s6-rc ;;
     *)  if command -v rc-status >/dev/null 2>&1 && [ -d /run/openrc ]; then init=openrc
+        # (PCLinuxOS has an /etc/rcS.d too: ahead of sysv-rc.)
+        elif [ -f /etc/rc.d/rc.sysinit ] && [ -f /etc/pclinuxos-release ] && command -v chkconfig >/dev/null 2>&1; then init=rc.d-chkconfig
         elif [ -d /etc/rcS.d ] && command -v runlevel >/dev/null 2>&1; then init=sysv-rc
         elif [ -f /etc/rc.d/rc.M ] && [ -f /etc/slackware-version ]; then init=slackware-rc
         else init=unknown; fi ;;
@@ -55,6 +65,12 @@ fi
 uptime_s() { cut -d. -f1 /proc/uptime; }
 # Slackware's rc scripts and the daemon each starts.
 SLACK_DAEMONS="rc.sshd:sshd rc.syslog:syslogd rc.crond:crond rc.atd:atd rc.acpid:acpid rc.udev:udevd rc.elogind:elogind-daemon rc.messagebus:dbus-daemon rc.inet1:dhcpcd rc.ntpd:ntpd rc.cups:cupsd"
+# PCLinuxOS's services and the daemon each runs, whatever lock it keeps
+# (cups-browsed and irqbalance keep none), and those with neither a daemon
+# nor a lock here: wpa and openvpn unconfigured, udev-post with no rules to
+# add, network-up, which only waits.
+RCD_DAEMONS="NetworkManager:NetworkManager acpid:acpid atd:atd avahi-daemon:avahi-daemon crond:crond cups:cupsd cups-browsed:cups-browsed irqbalance:irqbalance messagebus:dbus-daemon rsyslog:rsyslogd sshd:sshd xfs:xfs xinetd:xinetd"
+RCD_NONE="network-up openvpn udev-post wpa"
 
 # Every service, "NAME STATE", sorted.
 services() {
@@ -117,6 +133,17 @@ services() {
             [ -x "/etc/rc.d/${p%%:*}" ] || continue
             if pgrep -x "${p#*:}" >/dev/null 2>&1; then echo "${p%%:*} up"; else echo "${p%%:*} down"; fi
         done ;;
+    rc.d-chkconfig)
+        for s in /etc/rc.d/rc"$(runlevel 2>/dev/null | awk '{ print $2 }')".d/S*; do
+            [ -x "$s" ] || continue
+            n=${s##*/S??} d="" st=down
+            case " $RCD_NONE " in *" $n "*) continue ;; esac
+            for p in $RCD_DAEMONS; do [ "${p%%:*}" != "$n" ] || d=${p#*:}; done
+            if [ -n "$d" ]; then pgrep -x "$d" >/dev/null 2>&1 && st=up
+            elif [ "$n" = rc-local ]; then [ ! -e /var/lock/subsys/local ] || st=up
+            else [ ! -e "/var/lock/subsys/$n" ] || st=up; fi
+            echo "$n $st"
+        done ;;
     esac | sort -u
 }
 
@@ -126,7 +153,7 @@ failed() {
     openrc) awk '$2 == "crashed" || $2 == "failed" || $2 == "stopped" { print $1 }' ;;
     runit) awk '$2 != "run" { print $1 }' ;;
     dinit) awk '$2 == "failed" { print $1 }' ;;
-    slackware-rc) awk '$2 == "down" { print $1 }' ;;
+    slackware-rc | rc.d-chkconfig) awk '$2 == "down" { print $1 }' ;;
     # Down while the default bundle wants it, or restarting.
     s6-rc)
         want=$(s6-rc-db all-dependencies default 2>/dev/null)
@@ -137,8 +164,8 @@ failed() {
 }
 
 # Settled: the same services in the same states twice running, 10 s apart,
-# with nothing in a passing state, and OpenRC and sysv-rc done with their
-# runlevel.
+# with nothing in a passing state, and OpenRC, sysv-rc and PCLinuxOS's rc
+# done with their runlevel.
 settling() {
     case $init in
     openrc) [ "$(rc-status -r 2>/dev/null)" = default ] || return 0
@@ -149,6 +176,9 @@ settling() {
     # rc.M (and rc.local from it) still running: not settled.
     slackware-rc) case $(runlevel 2>/dev/null) in *unknown*) return 0 ;; esac
                   ps -e -o args= 2>/dev/null | grep -q '^/bin/sh /etc/rc\.d/rc\.M' ;;
+    # rc, or the prcsys it starts the services by, still running.
+    rc.d-chkconfig) case $(runlevel 2>/dev/null) in *unknown*) return 0 ;; esac
+                    ps -e -o args= 2>/dev/null | grep -qE '^(/bin/bash /etc/rc\.d/rc |/sbin/prcsys )' ;;
     *) return 1 ;;
     esac
 }

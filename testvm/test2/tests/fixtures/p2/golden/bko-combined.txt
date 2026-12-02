@@ -17,7 +17,7 @@ current: 0   not runnable: gate:loop:linux@copland (copland is not in --hosts); 
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 SticTest2 plan: round rel4 (~/backotter-work/roundrel4/bin), base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 79 of 79 checks, est. 565.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 81 of 81 checks, est. 575.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:aeon                any      new       no PASS yet  5.0 gm  tsv
   stic:aerynos             any      new       no PASS yet  2.2 gm  tsv
   stic:alpine324           any      new       no PASS yet  2.6 gm  tsv
@@ -72,6 +72,8 @@ due: 79 of 79 checks, est. 565.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:omnios60            any      new       no PASS yet  6.2 gm  tsv
   stic:openbsd8            any      new       no PASS yet  5.7 gm  tsv
   stic:openbsd8-crypt      any      new       no PASS yet  6.0 gm  README
+  stic:pclinuxos           any      new       no PASS yet  5.3 gm  README
+  stic:pclinuxos-bios      any      new       no PASS yet  4.7 gm  README
   stic:pikaos4             any      new       no PASS yet  5.0 gm  README
   stic:pikaos4-luks        any      new       no PASS yet  6.7 gm  README
   stic:pop24               any      new       no PASS yet  10.2 gm  tsv
@@ -211,7 +213,7 @@ current: 0
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 GuestTest2 plan: base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 97 of 97 guests, est. 504.9 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 99 of 99 guests, est. 518.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   guest:aeon                 any      new       no PASS yet  5.5 gm  tsv
   guest:aerynos              any      new       no PASS yet  1.8 gm  tsv
   guest:alpine324            any      new       no PASS yet  1.8 gm  tsv
@@ -279,6 +281,8 @@ due: 97 of 97 guests, est. 504.9 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   guest:omnios60-mirror      any      new       no PASS yet  3.3 gm  tsv
   guest:openbsd8             any      new       no PASS yet  1.8 gm  tsv
   guest:openbsd8-crypt       any      new       no PASS yet  3.3 gm  tsv
+  guest:pclinuxos            any      new       no PASS yet  6.8 gm  tsv
+  guest:pclinuxos-bios       any      new       no PASS yet  6.8 gm  tsv
   guest:pikaos4              any      new       no PASS yet  14.1 gm  tsv
   guest:pikaos4-luks         any      new       no PASS yet  14.0 gm  tsv
   guest:pop24                any      new       no PASS yet  1.8 gm  tsv
@@ -322,4 +326,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 294 due, 1654.2 gm, 17843 s wall, 30.6 GB, ['gate:selftest'] left over
+combined: 298 due, 1677.9 gm, 18068 s wall, 30.6 GB, ['gate:selftest'] left over

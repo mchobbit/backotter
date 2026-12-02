@@ -47,6 +47,18 @@
    "why": "make-omnios.sh's first boot ends with svcadm disable cloud-init:initlocal (testvm/omnios/user-data): later boots have no CIDATA disk, and searching for one stalls the boot.  cloud-init's init, modules and final stages require initlocal, so SMF holds them offline at every boot, by design; multi-user and console-login want cloud-init:final only optionally"
   }
  },
+ "pclinuxos": {
+  "after:shadow": {
+   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
+   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+  }
+ },
+ "pclinuxos-bios": {
+  "after:shadow": {
+   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
+   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+  }
+ },
  "pikaos4": {
   "image:sources": {
    "lines": ["no -security suite in apt's sources"],

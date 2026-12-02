@@ -6,6 +6,10 @@ PC1 done 2026-12-02: both guests on two hosts and in vm-store, recipe rerun
 ("What PC1 found"); their GuestTest1 grades and measured RAM sizes are PC6's.
 PC3 done 2026-12-02: both guests updated twice, the second time shipped from
 a cache host ("What PC3 built"); they have no fingerprint yet.
+PC4 done 2026-12-02 but for what a PASS HoltTest1 run gives ("What PC4
+built", its "Left for the HoltTest1 step"): HoltTest2's source entries and
+the corpus. Both SticTest1 checks written, and PASS on Chopin (PC5's second
+host still to run).
 
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
@@ -357,7 +361,8 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
     `GRUB_SAVEDEFAULT=true`, so GRUB boots the entry booted last, and a new
     kernel isn't booted until somebody picks it in the menu once: neither
     the package nor installkernel changes grubenv.
-- `compare/boot-state.sh:40-43` picks sysv-rc by `/etc/rcS.d` and
+- `compare/boot-state.sh:40-43` picks sysv-rc by `/etc/rcS.d` (PCLinuxOS
+  has one, a link to rc7.d) and
   Slackware's BSD-style rc (`slackware-rc`) by `rc.M` and
   `slackware-version`; neither fits. ht1.sh's BOOTSTATE (`ht1.sh:637-667`)
   has a `slackware-rc` arm (:661-664) and nothing for Mandriva's rc.d.
@@ -366,9 +371,18 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   `/etc/pclinuxos-release` exist and `chkconfig` does too. It keeps
   BOOTSTATE's contract:
   - line 1, `rc.d-chkconfig runlevel N`;
-  - then, sorted, one `down NAME` per service `chkconfig --list` has on at
-    that runlevel whose `/var/lock/subsys/NAME` is missing (or, for a
-    service that keeps none, whose daemon `pgrep -x` doesn't find).
+  - then, sorted, one `down NAME` per service the runlevel's `rcN.d` has an S
+    link to whose daemon `pgrep -x` doesn't find, for the 13 whose daemon
+    both scripts know, and else whose `/var/lock/subsys/NAME` (rc.local's is
+    `local`) is missing. PC4 found that the links, not `chkconfig --list`,
+    are what rc starts: chkconfig names avahi-daemon's and cups-browsed's
+    links `S-1avahi-daemon` and then lists both as off at every runlevel,
+    while they run; that a lock outlives a daemon that died; and that
+    network-up, wpa (unconfigured), openvpn (unconfigured) and udev-post (no
+    rules to add) keep neither lock nor daemon, so they are left out.
+  - The boot state is taken once no `rc` and no `prcsys` (which starts the
+    services in parallel) is running; sshd answers before cups and avahi are
+    up.
 
   A restored machine may have no line its source lacked.
 
@@ -544,10 +558,16 @@ check-manifests requires `testvm/stictest1/GUEST/**` in each check's
 harness (R5 (b), `test2/stic/check-manifests.py:17`). The scripts read the
 layout from the guest, as Gentoo's and PikaOS's do.
 
+- Built (PC4) from slackware15's check, which reads either layout from
+  `sfdisk -d`, not gentoo's and pikaos4's, with an ext4 `/boot` added; so
+  there is one `inner.sh`, no `fixture.sh` beside it, and `nracl.py`.
 - `pclinuxos`: an ext4 fixture plus an ESP with chimera-uefi's
   `fatattr.py`. The ESP is mounted at `/boot/EFI`, a directory on the ext4
   root whose case matters; only the ESP's own `EFI/` is on FAT.
-- `pclinuxos-bios`: gentoo's XFS fixture with an ext4 `/boot`.
+- `pclinuxos-bios`: gentoo's XFS fixture (project IDs, fsxattr options) with
+  an ext4 `/boot`, which has features of its own.
+- The guests have no `setcap` (no libcap tools): the fixture sets its three
+  capabilities (v2, v3 with a rootid, permitted only) as xattrs.
 - Real examples in both:
   - `/etc/mtab` as a symlink to `/proc/self/mounts`;
   - `/etc/rc.d/rc[0-6].d` links;
@@ -569,15 +589,25 @@ layout from the guest, as Gentoo's and PikaOS's do.
 Its checks:
 
 - **Boot state:** the new `rc.d-chkconfig` boot-state arm.
-- **What judge.py allows,** because the boot stage rewrites them:
+- **What judge.py allows,** because the boot stage rewrites them
+  (`PCLOS_STAGE`; the rest are BOOT_STAGE's own rules already):
   - `boot/initrd-*.img` (new content);
-  - on `pclinuxos`, the ESP's `EFI/pclinuxos/grubx64.efi`
-    (`grub2-install` writes it anew);
-  - `boot/grub2/grub.cfg`;
+  - on `pclinuxos`, the ESP's `EFI/pclinuxos/grubx64.efi` and its
+    directories' times (`grub2-install` writes it anew), and the fallback
+    `EFI/BOOT/BOOTX64.EFI` where it was a copy of it and has the restored
+    one's bytes; nothing else on the ESP;
+  - `boot/grub2/grub.cfg`, `install.sh`;
   - `boot/grub2/i386-pc/*` and `core.img` on BIOS;
-  - `var/log/bko-holt`;
-  - the rc.sysinit list: `etc/mtab`, `etc/issue*`, `var/lib/random-seed`,
-    `var/lib/speedboot/status`.
+  - `var/log/bko-holt`, `/tmp`'s times.
+  - **Held:** `boot/grub2/grubenv`'s bytes, which BOOT_STAGE's `/boot/grub2`
+    rule would excuse (with `GRUB_DEFAULT=saved` they name the kernel that
+    boots; `grub2-mkconfig` leaves them alone, run on both guests, PC4), but
+    not under `--reformat` or `--new-uuids`: `saved_entry` holds the root's
+    UUID.
+  - **Not allowed:** the rc.sysinit list the plan had (`etc/mtab`,
+    `etc/issue*`, `var/lib/random-seed`, `var/lib/speedboot/status`). Both
+    records are of disks at rest, the restored one before its first boot, so
+    none of them may differ. (`speedboot/status` isn't on the guests.)
 - **Boot alone:** each restored disk boots by itself. The `pclinuxos`
   source had no NVRAM entry of its own (see Guests), so its restored disk
   boots as the source did, through the ESP's fallback loader, which load
@@ -586,11 +616,21 @@ Its checks:
   store and no entry of its own, its `manjaro` case, `bs1-qemu.py:15-25`.)
   On
   `pclinuxos`, the restored `grubx64.efi`'s embedded prefix (and its
-  fallback copy's) must name the restored `/boot`'s filesystem. That is
-  the test that the `is_pclinuxos()` guard is right.
+  fallback copy's) must name where the restored `/boot/grub2` is. PC4 read
+  it: `(,gpt3)/boot/grub2`, a partition number and no UUID, so that is what
+  ht1.sh's `pclos_boot_check` compares (`(,gptN)` of the partition
+  `/boot/grub2` is on, and its path there). That is
+  the test that the `is_pclinuxos()` guard is right. BIOS's core.img is
+  compressed: its booting is the test. The same check wants the running
+  kernel's image remade, its `mkrootdev -t` /'s type and that type's module
+  in it where it is a module.
 - **Reformat:** one 1Obscure case runs `pclinuxos-bios` with
-  `--reformat /=ext4`. It proves that mkinitrd reads the rewritten fstab
-  and puts ext4's module in the image.
+  `--reformat /=ext4` (`HT_VARIANT=reformat-ext4`, HoltTest2's
+  `pclinuxos-bios+reformat-ext4`). It proves that mkinitrd reads the
+  rewritten fstab (`mkrootdev -t ext4`). ext4 is built into the kernel, so it
+  puts no module in the image, as the plan had it; the plain
+  `pclinuxos-bios` run proves XFS's module, and a `pclinuxos` run with
+  `HT_REFORMAT=/=xfs` (by hand, no cell) would prove a new type's.
 
 **Test2:**
 
@@ -604,8 +644,7 @@ Its checks:
     UEFI Linux entries do at `holt/spec.json:157-161`);
   - `guest/spec.json` (pm `dnf-pclos`, rules `S-dnf-pclos`, `L-grub`,
     `K-pclos`, `B-lin`, `M-lin`; the harness is `make-bootstrap.sh`,
-    `testvm/bootstrap/**` (as the slackware15 entry has it,
-    `guest/spec.json:2182ff`), `testvm/pclinuxos/**`,
+    `testvm/bootstrap/**` (as the slackware15 entry has it), `testvm/pclinuxos/**`,
     `in-guest.sh#Linux.pclos`, `check-image.sh`, `boot-state.sh`,
     `new-guest.sh`; the judge entry is `known-lines.json#dnf-pclos`);
   - `guest/limits.json`: both guests' `after:shadow` lines, `/proc` and
@@ -1073,6 +1112,67 @@ known-lines.json's `dnf-pclos`, `tests/test_pclinuxos.py`, and `nash` in
 - `vms/G/G.qcow2.sha256` (PC1's) is stale since the updates: image-state
   holds the sums. Cinqcent's full copies from PC1 are moved aside to
   `/bkoscratch/pclos-pc3/aside/`, to be deleted by hand.
+
+## What PC4 built
+
+2026-12-02. Everything under Tests but what a PASS HoltTest1 run gives.
+
+- **SticTest1** (`stictest1/pclinuxos`, `pclinuxos-bios`: the same five files
+  in each, kept the same by a test). Run on Chopin with the shipped
+  restic-bko and rustic-bko (0.20.0+backotter.1, 0.12.0+backotter.4): both
+  exit 0, every need PASS, four LIMITs each (birth times, SELinux, NFSv4
+  ACLs, whole-disk). 317 and 280 s; RAM-disk peaks 2.34 and 2.01 GiB, so
+  `--reserve 3 4`. The second host is PC5's.
+- **Boot state:** the `rc.d-chkconfig` arm in `compare/boot-state.sh` and
+  ht1.sh's BOOTSTATE, run in both guests: 20 services up, no `down` line;
+  with crond and cups stopped and ufw's lock removed, exactly those three.
+- **ht1.sh:** `PCLOS_BOOT` (run in both guests) and `pclos_boot_check`;
+  **judge.py:** `pclos_rules`, with `FsPclinuxos` in judge-test.py.
+- **GuestTest2:** both guests' entries, `limits.json`'s `after:shadow`
+  lines, and their own hook output as fixtures (UUIDs made up): every image
+  and after need PASS but that LIMIT, with `state running` from the new arm.
+- **Test2's counts:** 99 guests, 86 SticTest checks (with the arm64 ones); the
+  p2 goldens; `estimates.tsv`'s guest rows (the SticTest ones are in
+  stictest1/README.md); `batches/holttest1all.batch`; `ram-sizes.tsv`'s
+  `pclinuxos-bios reformat-ext4` row (est.).
+- Not set: a `t2 hold`. Until holt-bin has a bko-holt with PC2, a GuestTest2
+  `--try` works but has no fingerprint ("What PC3 built").
+
+**Left for the HoltTest1 step.** A HoltTest2 source without a corpus dump
+fails golden_plans and test_plandiff (README "a guest registered before its
+first run"), so these go in with the dumps, in one commit, after a PASS of
+each guest:
+
+1. `testvm/test2/classes.json`: both in `families.Obscure`, `pclinuxos` in
+   `uefi`, `pclinuxos-bios` in `variants.reformat-ext4` (and `variants_why`).
+2. `testvm/test2/holt/spec.json`: `pclinuxos` (`kind` linux, `firmware`
+   uefi, `harness` `testvm/holttest1d/nvboot-efivars.sh`) and
+   `pclinuxos-bios` (`kind` linux).
+3. `testvm/test2/t2lib/plan.py`: 90 sources become 92 (three places).
+4. `testvm/test2/estimates.tsv`: `holt:pclinuxos`, `holt:pclinuxos-bios`,
+   `holt:pclinuxos-bios+reformat-ext4`, from the runs.
+5. Tests: `tests/fixtures/p2/world.py` (drop its `GUEST_ONLY +=` line, 92
+   sources), `test_plan.py` (`N_HOLT` 108, the estimates' name list, 113
+   `holt:` rows, 92 sources, 7 reformat cells), `test_holt.py` (97 names),
+   README's 90 and 6 cells, and the sentence naming them SticTest2's and
+   GuestTest2's only; then the p2 goldens (`T2_GOLDEN=bless`, test_report).
+6. The corpus, by its README's "Adding a source": SOURCES holds the two
+   names; `testvm/test2/h1/collect-dumps.sh --sources SOURCES --out RAW` on
+   the host that has the runs, `corpus_build` twice into two OUTs (the same
+   sha256s), `collect-dumps.sh --scan` and leakscan on the Mac (0 findings),
+   `src.json` in, index.tsv's two rows in guest order (between `openbsd8*`
+   and `pikaos4`), `report` (`differ` names only these two, new),
+   `bless` (plan.txt and, on Linux, plan.json), the plain check; the corpus
+   README's paragraph and its 84 guests. Load's plan of both must have no
+   problem, one `mkinitrd -f` per kernel (two on each guest) and
+   `grub2-install`.
+7. BackShot2 takes its sources from the corpus: run `testvm/backshot2/tests`
+   and bless or skip as they say.
+8. HoltTest1 README's 1Obscure row: the runs in place of "not run yet".
+   ram-sizes.tsv: the peaks in place of the est. rows (three).
+
+The change for 1-5 is written and tested apart from 6, without which
+test_plandiff's `test_every_source_has_a_dump` fails; it isn't committed.
 
 ## Risks
 

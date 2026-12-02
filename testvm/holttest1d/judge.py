@@ -417,6 +417,63 @@ OPENSUSE_REQUIRED = ("boot/efi/EFI/opensuse/shim.efi", "boot/efi/EFI/opensuse/gr
 # kernels and initramfs files are there.)
 ZBM_SOURCE = r"(?i)^(boot/efi|efi|boot)/EFI/(zbm|zfsbootmenu)/[^/]+\.efi$"
 ZBM_KEPT = r"(?i)^(boot/efi|efi|boot)/EFI/(zbm|zfsbootmenu)(/.*)?$"
+# A PCLinuxOS source (docs/design/pclinuxos.md, HoltTest1): GRUB 2 without
+# shim, the ESP at /boot/EFI, Red Hat's mkinitrd.  Load runs mkinitrd for each
+# kernel, grub2-install and grub2-mkconfig, so of what BOOT_STAGE excuses only
+# /boot/initrd-K.img, /boot/grub2 (grub.cfg, install.sh, the platform's
+# modules, BIOS's core.img) and load's log move; and on the ESP
+# EFI/pclinuxos/grubx64.efi is written again, and EFI/BOOT/BOOTX64.EFI only
+# where it was a copy of it on the source (load's cp of the new one): it must
+# then have the restored grubx64.efi's bytes.  BOOT_STAGE has no rule for an
+# ESP at /boot/EFI, so PCLOS_STAGE's are the only excuses there and the rest
+# of the ESP is the source's.  Held though BOOT_STAGE excuses /boot/grub2:
+# grubenv's bytes (grub2-install and grub2-mkconfig leave it alone, and with
+# GRUB_DEFAULT=saved it names the kernel that boots), but not where the file
+# systems' UUIDs change, which its saved_entry holds.  No excuse for
+# rc.sysinit's /etc/issue, random-seed and the like: both records are made of
+# disks at rest, before the restored one boots.
+PCLOS_SOURCE = "etc/pclinuxos-release"
+PCLOS_GRUB = "boot/EFI/EFI/pclinuxos/grubx64.efi"
+PCLOS_FALLBACK = r"^boot/EFI/EFI/(?i:boot/bootx64\.efi)$"
+PCLOS_GRUBENV = "boot/grub2/grubenv"
+PCLOS_STAGE = [
+    (r"^boot/EFI/EFI(/pclinuxos)?$", {"mtime (dirs)", "atime (dirs)"}, "grub2-install writes EFI/pclinuxos in the ESP at /boot/EFI (PCLinuxOS)"),
+    (r"^boot/EFI/EFI/pclinuxos/grubx64\.efi$", _WRITTEN - {"extra"}, "grub2-install writes GRUB in the ESP at /boot/EFI (PCLinuxOS)"),
+]
+PCLOS_COPY_WHY = "load renews GRUB's fallback copy, EFI/BOOT/BOOTX64.EFI, after grub2-install in the ESP at /boot/EFI (PCLinuxOS)"
+
+
+def pclos_rules(before, after, ids_kept=True):
+    """(boot-stage rules, {what: paths} that are real differences, line) of a
+    PCLinuxOS source: PCLOS_STAGE, with a rule for each fallback copy of GRUB
+    load renewed (the restored grubx64.efi's bytes); a fallback copy with
+    other bytes, GRUB missing from a UEFI source's record, and grubenv not the
+    source's, where IDS_KEPT."""
+    real, renewed = {}, []
+    same = lambda a, b: (a.get("type"), a.get("size"), a.get("sha256")) == ("file", b.get("size"), b.get("sha256"))  # noqa: E731
+    bg, ag = before.get(PCLOS_GRUB) or {}, after.get(PCLOS_GRUB) or {}
+    uefi = "boot/EFI/EFI/BOOT" in before or "boot/EFI/EFI/pclinuxos" in before
+    if uefi and bg.get("type") != "file":
+        real["not in the source's record (PCLinuxOS's GRUB on the ESP)"] = [PCLOS_GRUB]
+    for p, m in sorted(before.items()):
+        if not re.search(PCLOS_FALLBACK, p) or bg.get("type") != "file" or not same(m, bg):
+            continue
+        a = after.get(p) or {}
+        if a.get("type") != "file":
+            continue   # (missing, or its type: a difference of its own)
+        if same(a, ag):
+            renewed.append(p)
+        else:
+            real.setdefault("not the restored grubx64.efi's bytes (PCLinuxOS's fallback loader, a copy of it on the source)", []).append(p)
+    be, ae = before.get(PCLOS_GRUBENV), after.get(PCLOS_GRUBENV)
+    if ids_kept and be and (not ae or not same(ae, be)):
+        real["not the source's bytes (PCLinuxOS's grubenv, its saved_entry)"] = [PCLOS_GRUBENV]
+    stage = PCLOS_STAGE + [(f"^{re.escape(p)}$", {"content", "mtime", "atime"}, PCLOS_COPY_WHY) for p in renewed]
+    line = (f"PCLinuxOS: the ESP at /boot/EFI held to the source's but {PCLOS_GRUB.removeprefix('boot/EFI/')} and {len(renewed)} renewed fallback copies of it; "
+            f"{PCLOS_GRUBENV} {'held' if ids_kept else 'not held (the UUIDs change)'}")
+    return stage, real, line
+
+
 # LILO (slackware15: docs/design/slackware.md, S6): load writes a copy of
 # /etc/lilo.conf with root= by name at the end of append=
 # (lilo.conf.bko-holt: lilo stores root as the rescue kernel's device
@@ -1098,6 +1155,12 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     real, allowed = {}, {}
     if lilo and LILO_COPY in after:
         real.setdefault("left behind by load (lilo's copy of lilo.conf)", []).append(LILO_COPY)
+    pclos = None
+    if before.get(PCLOS_SOURCE, {}).get("type") == "file":
+        pstage, preal, pclos = pclos_rules(before, after, ids_kept=not (new_uuids or reforms))
+        own_stage = own_stage + pstage
+        for k, v in preal.items():
+            real.setdefault(k, []).extend(v)
     if elilo:
         for p in elilo_missing(before):
             real.setdefault("not in the source's record (ELILO's files on the ESP)", []).append(p)
@@ -1228,6 +1291,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         held = sorted(p for p in before if re.search(ELILO_KEPT, p) and p not in copies)
         print(f"ELILO kept: {len(held)} paths of EFI/Slackware and EFI/BOOT held to the source's bytes; "
               f"{len(copies)} ESP initrd.gz (copies of /boot/initrd.gz on the source) held to the restored /boot/initrd.gz's")
+    if pclos:
+        print(pclos)
     if tu:
         held = [p for p in before if re.search(TU_HELD, p)]
         print(f"transactional-update: no boot-stage excuse but load's log and health-check.state: {len(held)} paths of the ESP and every slot's /boot and /usr held to the source's")

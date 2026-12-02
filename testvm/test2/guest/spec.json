@@ -1954,6 +1954,60 @@
    },
    "notes": "docs/design/openbsd-crypto.md: openbsd8 with its root disklabel inside a softraid CRYPTO volume (sd1 on chunk sd0a); vm-update types vms/openbsd8-crypt/console-passphrase at /boot's Passphrase: prompt on the serial console; the qcow2 is named openbsd8.qcow2 in its folder; established false until its first GuestTest2 run"
   },
+  "pclinuxos": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/**",
+    "testvm/update/in-guest.sh#Linux.pclos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf-pclos"
+   ],
+   "checks": {
+    "pm": "dnf-pclos",
+    "rules": {
+     "source": "S-dnf-pclos",
+     "loader": "L-grub",
+     "kernel": "K-pclos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "pclinuxos-bios": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/**",
+    "testvm/update/in-guest.sh#Linux.pclos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf-pclos"
+   ],
+   "checks": {
+    "pm": "dnf-pclos",
+    "rules": {
+     "source": "S-dnf-pclos",
+     "loader": "L-grub",
+     "kernel": "K-pclos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
   "pikaos4": {
    "kind": "ssh",
    "plat": "linux",

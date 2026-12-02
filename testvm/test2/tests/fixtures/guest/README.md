@@ -12,6 +12,9 @@ on Chopin, 2026-11-14, from a --snapshot boot (test_guest_judge.py's Solus class
 slackware15-before.out and slackware15-uefi-before.out are the before hook (RULES="S-slackpkg
 L-lilo K-slackware B-lin M-lin", and L-elilo for -uefi) run on each guest on Chopin, 2026-11-15,
 from a --snapshot boot (test_guest_judge.py's Slackware class); they hold no UUID, MAC or address.
+pclinuxos-before.out and pclinuxos-bios-before.out are the before hook (RULES="S-dnf-pclos L-grub K-pclos
+B-lin M-lin") run on each guest on Chopin, 2026-12-02, from a --snapshot boot of PC3's second update, their
+file systems' UUIDs replaced by a made-up one (test_pclinuxos.py's RealHooks).
 guix-reconfigure-unbuilt.out and guix-reconfigure-substituted.out are guix15-bios's `guix system
 reconfigure` build lists from its update.log on Chopin (t2v-20261121T1624-bd34, head's guix and
 linux-libre with no substitute yet; t2v-20261120T0601-2cfb, all substituted), read in place on

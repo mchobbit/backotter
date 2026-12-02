@@ -2,7 +2,7 @@
 forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a default root.
 
     w = World(tmpdir)            the checkout: 47 SticTest checks, 90 HoltTest sources and 9
-                                 variants, 13 gate cells, 97 guests, 7 images, with the real classes.json,
+                                 variants, 13 gate cells, 99 guests, 7 images, with the real classes.json,
                                  estimates.tsv, drive.py, affected.sh and ram-sizes.tsv
     w.facts()                    {host: facts}, as facts_host.py gives them
     w.ctx(rows, facts=..., **options)   a plan.Ctx
@@ -98,6 +98,17 @@ BSD_RESCUER["openbsd8-crypt"] = "openbsd8-newduid.qcow2"
 RETIRED = ("omnios58", "omnios58-mirror")
 LINUX_PMS += ("snap",)                      # uc24's Linux.snapcore
 SECTION["snap"] = "snapcore"
+# pclinuxos and pclinuxos-bios (2026-12-02, docs/design/pclinuxos.md PC4): SticTest2's and
+# GuestTest2's, HoltTest2 sources once a HoltTest1 PASS gives their corpus dumps (GUEST_ONLY).
+REG_GUESTS_PCLOS = ["pclinuxos", "pclinuxos-bios"]
+GUESTS += REG_GUESTS_PCLOS
+GUEST_ONLY += tuple(REG_GUESTS_PCLOS)
+UEFI.add("pclinuxos")
+NEW_GUESTS |= set(REG_GUESTS_PCLOS)
+PM["dnf-pclos"] = " ".join(REG_GUESTS_PCLOS)
+PM_OF.update({g: "dnf-pclos" for g in REG_GUESTS_PCLOS})
+LINUX_PMS += ("dnf-pclos",)
+SECTION["dnf-pclos"] = "pclos"              # in-guest.sh's Linux.pclos
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

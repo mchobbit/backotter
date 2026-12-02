@@ -1,11 +1,15 @@
-"""stick/boot-test.py's Console on a serial port that stalls (the netbsd-uefi flake, 2026-11-27).
+"""stick/boot-test.py's Console on a serial port that stalls (the netbsd-uefi flake, 2026-11-27),
+and testvm/holttest1d/img-boot.py's console (HoltTest's +img rescuer) on one.
 
 NetBSD's com(4) on QEMU's 16550 now and then stops taking the port's interrupt: what the guest
 prints, or what was typed to it, waits until another byte reaches the port.  A fake guest here
 holds its answer until it gets one, as the stalled console did.
 """
+import contextlib
 import importlib.util
+import io
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -91,6 +95,102 @@ class StalledConsole(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             con.expect(self.bt.re.compile(rb"BKO-CHECK x .*\n"), timeout=1.5)
         self.assertEqual(con.notes, [])
+
+
+def load_img_boot():
+    spec = importlib.util.spec_from_file_location("img_boot_console", os.path.join(WT, "testvm", "holttest1d", "img-boot.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# A NetBSD rescuer at its serial menu, for img-boot.py: silent a while before the menu (anything it
+# gets then is written to SEEN as "early"), "Shell", a prompt hidden by a syslog line until Enter,
+# then the typed lines, and the sshd line's echo stuck until ^T, as the stalled console held it.
+# Exits 0 once the echo is out, 3 when the wake never came (img-boot.py's status is the command's).
+RESCUER = r"""
+import os, select, sys, time
+seen = open(sys.argv[1], "a")
+def wait_for(want, secs):
+    end, got = time.monotonic() + secs, b""
+    while time.monotonic() < end:
+        r, _, _ = select.select([0], [], [], 0.1)
+        if r:
+            b = os.read(0, 1)
+            if not b:
+                sys.exit(4)
+            got += b
+            if want in got:
+                return got
+    seen.write("never got %r\n" % want); seen.flush()
+    sys.exit(3)
+os.write(1, b">> NetBSD/x86 EFI Boot\r\n")
+end = time.monotonic() + float(sys.argv[2])
+while time.monotonic() < end:
+    r, _, _ = select.select([0], [], [], 0.05)
+    if r and os.read(0, 1):
+        seen.write("early\n"); seen.flush()
+os.write(1, b"Choose [1-4]: ")
+wait_for(b"1\n", 10)
+os.write(1, b"backotter# Nov 27 17:23:40 backotter login: root on tty ttyE1\r\r\n")
+wait_for(b"\r", 10)
+os.write(1, b"\r\nbackotter# ")
+wait_for(b"echo BKO-IMG-SSHD-$?\n", 20)
+wait_for(b"\x14", 20)
+os.write(1, b"load: 0.00  cmd: sh 1139 [ttyin]\r\nBKO-IMG-SSHD-0\r\nbackotter# ")
+seen.write("woken\n"); seen.flush()
+time.sleep(0.3)
+"""
+
+
+class ImgBootOnAStalledConsole(unittest.TestCase):
+    """img-boot.py (HoltTest's +img) gives a NetBSD rescuer boot-test.py's nudge: none before the
+    menu, Enter for the prompt, ^T while it waits for sshd's BKO-IMG-SSHD echo; the notes on
+    stderr (ht1's $log.vm-run)."""
+
+    def setUp(self):
+        self.bt = load_boot_test()
+        self.bt.QUIET_S = 0.5
+        self.m = load_img_boot()
+        self.m.load_boot_test = lambda: self.bt
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+
+    def run_main(self, plat, quiet_before_menu=1.6):
+        t = self.tmp.name
+        key = os.path.join(t, "k.pub")
+        with open(key, "w") as f:
+            f.write("ssh-" + "ed25519 AAAA t2\n")
+        seen = os.path.join(t, "seen")
+        argv = ["img-boot.py", os.path.join(t, "console.log"), plat, key, "--",
+                sys.executable, "-c", RESCUER, seen, str(quiet_before_menu)]
+        out = io.StringIO()
+        old = sys.argv
+        sys.argv = argv
+        try:
+            with contextlib.redirect_stderr(out):
+                rc = self.m.main()
+        finally:
+            sys.argv = old
+        with open(seen) as f:
+            return rc, f.read(), out.getvalue()
+
+    def test_the_sshd_echo_that_waits_for_another_byte_is_woken(self):
+        rc, seen, out = self.run_main("netbsd")
+        self.assertEqual(rc, 0, (seen, out))
+        self.assertEqual(seen, "woken\n")      # nothing before the menu, then the ^T
+        notes = [x for x in out.splitlines() if x.startswith("note: ")]
+        self.assertEqual(len(notes), 2, out)    # the prompt's Enter and the echo's ^T
+        self.assertIn("BKO-IMG-SSHD", notes[-1])
+        self.assertNotIn("img-boot: ", out)
+
+    def test_a_platform_without_a_nudge_is_not_nudged(self):
+        rc, seen, out = self.run_main("linux", quiet_before_menu=0.2)
+        self.assertEqual(rc, 3)
+        self.assertEqual(seen, "never got b'\\r'\n")
+        self.assertNotIn("note: ", out)
 
 
 if __name__ == "__main__":

@@ -10,14 +10,21 @@ and refuses root by its own config, and no key is in any image, so a per-run key
 typed here: the public half goes to /tmp/bko-k, host keys are made, and sshd starts
 with command-line options, which win over the image's own settings (AllowUsers adds
 up).  Nothing in the image changes.  img-boot.d/PLATFORM.json holds what differs per
-system (see its "about").  The menu, the prompt and the typing rates are
-stick/boot-test.py's, so the two can't drift apart.  It re-arms at every "Choose
-[1-4]: ": a rescuer that reboots during a rebuild (Haiku's does) gets it again.
-Exits with the command's status.
+system (see its "about").  The menu, the prompt, the typing rates and the
+console nudge are stick/boot-test.py's, so the two can't drift apart: on NetBSD a
+console quiet for QUIET_S s gets ^T (Enter while it waits for the shell's prompt;
+nothing while it waits for the menu), as boot-test.py's does (the netbsd-uefi
+flake: com(4) on QEMU's 16550 now and then holds the guest's output, or the rest
+of a typed line, until another byte arrives).  After the lines it waits for
+sshd's BKO-IMG-SSHD-n echo, so a stalled sshd line is woken there; each nudge is
+a "note: " line on stderr ($log.vm-run).  It re-arms at every "Choose [1-4]: ":
+a rescuer that reboots during a rebuild (Haiku's does) gets it again.  Exits with
+the command's status.
 """
 import importlib.util
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -63,19 +70,95 @@ def shquote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-def bootstrap(con, bt, lines, wait_prompt=30.0):
-    """At a menu that has just been matched: "Shell", then the lines, each after the shell's
-    prompt.  True once the last is typed; False when a prompt didn't come (the next menu
-    will try again)."""
+# What the last line prints: sshd's exit status (its own echo can't match: "$?" isn't a digit).
+SSHD_OK = re.compile(rb"BKO-IMG-SSHD-0\r?\n")
+SSHD_BAD = re.compile(rb"BKO-IMG-SSHD-([1-9][0-9]*)")
+SSHD_WAIT_S = 120.0
+
+
+def expect(con, *patterns, timeout, nudge=None):
+    """con.expect, with NUDGE for this wait where con is boot-test.py's Console (rescue/spike.py's
+    SerialLine takes none)."""
+    if nudge is not None and hasattr(con, "notes"):
+        return con.expect(*patterns, timeout=timeout, nudge=nudge)
+    return con.expect(*patterns, timeout=timeout)
+
+
+def bootstrap(con, bt, lines, wait_prompt=30.0, wait_sshd=None, say=None):
+    """At a menu that has just been matched: "Shell", then, once the shell's prompt has come,
+    the lines.  With WAIT_SSHD, then sshd's BKO-IMG-SSHD-n echo, at most that many seconds
+    (a NetBSD console that stalls on the sshd line is nudged awake here).  True once the last
+    line is typed (and, with WAIT_SSHD, sshd started: n is 0); False when the prompt or the
+    echo didn't come, or sshd failed (SAY, a callable, is told why; the next menu tries
+    again); None when the menu came back while it waited for the echo (the rescuer
+    rebooted: answer it at once)."""
     con.send("1\n")
     try:
-        con.expect(bt.PROMPT, timeout=wait_prompt)
+        expect(con, bt.PROMPT, timeout=wait_prompt, nudge="\r")
         for line in lines:
             con.send(line + "\n")
             time.sleep(0.2)
     except TimeoutError:
+        if say:
+            say(f"no shell prompt in {wait_prompt:g} s after Shell at the menu")
+        return False
+    if not wait_sshd:
+        return True
+    try:
+        got = expect(con, SSHD_OK, SSHD_BAD, bt.MENU, timeout=wait_sshd)   # (the Console's own nudge)
+    except TimeoutError as e:
+        if say:
+            say(f"no BKO-IMG-SSHD echo in {wait_sshd:g} s: {e}")
+        return False
+    if got == 2:
+        if say:
+            say("the menu came back before sshd's BKO-IMG-SSHD echo")
+        return None
+    if got == 1:
+        if say:
+            say("sshd didn't start (BKO-IMG-SSHD-n with n not 0)")
         return False
     return True
+
+
+def serve(con, bt, lines, out=None):
+    """The console's thread: at each menu, bootstrap(), its sshd echo awaited; then con.notes
+    (boot-test.py's nudges) and what failed as lines on OUT (stderr: $log.vm-run under both
+    ht1.sh and ht1-bsd.sh).  Returns when the command's output ends."""
+    out = out or sys.stderr
+    told = [0]
+
+    def write(text):
+        try:
+            out.write(text)
+            out.flush()
+        except (OSError, ValueError):   # a log gone takes nothing from the console
+            pass
+
+    def say(text):
+        write(f"img-boot: {text}\n")
+
+    def tell():
+        notes = getattr(con, "notes", [])
+        write("".join(f"note: {n}\n" for n in notes[told[0]:]))
+        told[0] = len(notes)
+
+    again = False
+    while True:
+        try:
+            if not again:
+                # Never nudged: a key in the boot loader's countdown would stop it.
+                expect(con, bt.MENU, timeout=3600, nudge="")
+        except TimeoutError:
+            continue
+        except (EOFError, OSError, ValueError):
+            return
+        try:
+            again = bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
+        except (EOFError, OSError, ValueError):
+            return
+        finally:
+            tell()
 
 
 def main():
@@ -100,21 +183,8 @@ def main():
     rate = cfg["rate"] if cfg["rate"] else bt.TYPING_RATE.get(platform)
     lines = shell_lines(pubkey, cfg)
     with open(log_path, "wb") as log:
-        con = bt.Console(proc, log, rate)
-
-        def console():
-            while True:
-                try:
-                    con.expect(bt.MENU, timeout=3600)
-                except TimeoutError:
-                    continue
-                except (EOFError, OSError, ValueError):
-                    return
-                try:
-                    bootstrap(con, bt, lines)
-                except (EOFError, OSError, ValueError):
-                    return
-        t = threading.Thread(target=console, daemon=True)
+        con = bt.Console(proc, log, rate, bt.NUDGE.get(platform))
+        t = threading.Thread(target=serve, args=(con, bt, lines), daemon=True)
         t.start()
         rc = proc.wait()
         t.join(5)

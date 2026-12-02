@@ -57,6 +57,10 @@
 #     3 checks its queue job's scope too.
 #   8 iolog.sh's sampler stop: a TERM ends it mid-nap; one that won't take
 #     its TERM (SIGSTOPped) is KILLed after 15 s, and the job still ends.
+#   9 a queue worker kept waiting by the heat (HOT_C=0 and NVME_C=0: every
+#     sensor is too hot) on an empty queue ends at once, by cmp-pop.sh
+#     --empty's peek, and the peek writes nothing (skipped on a host with no
+#     CPU or NVMe sensor).
 # Each case also checks that nothing went to stderr, the files are the same
 # inodes with the same owner, and no temporary file was left. One ok or FAIL
 # line per check; exit 1 if any FAILs.
@@ -76,7 +80,7 @@ check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; 
 cleanup() {
     local p
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
-    sudo rm -rf "$D"; rm -rf "$T" ~/backotter-work/cmp-logs/"$TAG"
+    sudo rm -rf "$D"; rm -rf "$T" ~/backotter-work/cmp-logs/"$TAG" ~/backotter-work/cmp-logs/"$TAG"-9
 }
 trap cleanup EXIT
 files() { printf '%s\n' "$D/.reserve" "$D/.reserve.lock" "$D/.reserve.wait"; }
@@ -452,6 +456,33 @@ else
     check "8: a note says the sampler was KILLed" \
         grep -Eq '^iolog.sh: note: the sampler \(pid [0-9]+\) didn.t end within 15 s of TERM: KILLed$' "$T/err.8b"
     check "8: no iolog-keep folder left" test -z "$(find /tmp -maxdepth 1 -name 'iolog-keep.*' -user "$(id -un)" -newer "$T/err.8" 2>/dev/null)"
+fi
+
+# 9: a worker that waits for the heat never popped, and the pop's exit 3 is
+# what ended a worker on an empty queue: it waited for ever once the other
+# hosts' workers had emptied it (ht1-queue.sh's idle hang, d4aea22, in
+# cmp-run.sh's shape).  Now it peeks each turn, and ends.
+hs=0
+for h in /sys/class/hwmon/hwmon*; do
+    case $(cat "$h/name" 2>/dev/null) in k10temp|coretemp|nvme) [[ -r $h/temp1_input ]] && hs=1 ;; esac
+done
+if ((hs == 0)); then
+    ok "9: (no k10temp, coretemp or nvme sensor here: hot() can't be made true, case 9 skipped)"
+else
+    fresh m
+    q9=~/backotter-work/cmp-logs/"$TAG"-9
+    mkdir -p "$q9" && : >"$q9/queue"
+    (cd ~/backotter-work && BASE_GIB=0 HOT_C=0 NVME_C=0 CMP_LEDGER_DIR="$D" WEAR_LOG=off CMP_CMD=false \
+        timeout 90 "$CMP_RUN" "$TAG-9" 1 2>"$T/err.9"); r9=$?
+    check "9: a worker kept waiting by the heat ends on the empty queue: exit 0, not $r9 (124: hung)" test "$r9" = 0
+    check "9: its progress says why" grep -q ' slot 5: queue done (seen while waiting: too hot)$' "$q9/progress"
+    check "9: it ran nothing" test ! -s "$q9/done"
+    check "9: it isn't in line" test ! -s "$D/.reserve.wait"
+    check "9: the peek wrote nothing: no queue.lock, queue.taken or queue.disks" \
+        test -z "$(find "$q9" -name 'queue.*')"
+    check "9: nothing on stderr" quiet "$T/err.9"
+    check "9: the same files, still m's" same_files
+    check "9: no temporary files left" no_leftovers
 fi
 
 ((fails == 0)) && echo "cmp-run-test: all passed" || echo "cmp-run-test: $fails FAILed"

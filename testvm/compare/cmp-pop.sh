@@ -18,7 +18,25 @@
 # requeued; add lines only under the lock:
 #   flock QUEUE.lock sh -c 'echo LINE >>QUEUE'
 # cmp-run.sh workers on every host call it, over ssh from the other host.
-q=$1 d=$2 m=$3 who=${4:-?} nodisk=0 mark=1
+#
+# cmp-pop.sh QUEUE --empty: a peek that takes nothing and writes nothing (not
+# even QUEUE.lock): exit 3 if QUEUE is empty or missing, 0 if it holds a line,
+# 1 if the lock wasn't had within 10 s (not known).  cmp-run.sh's workers ask
+# it while they wait for heat or their budget, so that a worker that can't pop
+# still ends once the other hosts' workers have emptied the queue.
+q=$1
+if [ "${2:-}" = --empty ]; then
+    [ -e "$q" ] || exit 3
+    # QUEUE.lock opened for reading: flock needs no write, and a missing one
+    # is made by no one here (QUEUE's rename by a pop is atomic anyway).
+    if [ -e "$q.lock" ]; then
+        command exec 9<"$q.lock" || exit 4
+        flock -w 10 9 || exit 1
+    fi
+    grep -q '[^[:space:]]' "$q"
+    case $? in 0) exit 0 ;; 1) exit 3 ;; *) exit 4 ;; esac
+fi
+d=$2 m=$3 who=${4:-?} nodisk=0 mark=1
 case ${5:-} in "") ;; nodisk) nodisk=1 mark=0 ;; anydisk) mark=0 ;;
     *) echo "cmp-pop.sh: the fifth argument is nodisk, anydisk or none" >&2; exit 4 ;; esac
 # command: a failed redirection on a plain exec would end sh with status 2.

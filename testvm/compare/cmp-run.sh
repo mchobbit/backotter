@@ -67,6 +67,10 @@
 # mark) while only "!" lines are left, unchanged, for NODISK_POLLS polls
 # (default 20, about 10 minutes), the worker gives up waiting and takes them
 # as before: a FAIL row each (exit 99 in done), never a silent hang.
+# A worker ends once the queue is empty: its pop says so, and a worker that
+# waits for heat (HOT_C, NVME_C) or a budget it couldn't work out, and so
+# doesn't pop, peeks (cmp-pop.sh --empty) each turn instead.  One that can't
+# lock the ledger CMP_LOCK_TRIES (default 6) times in a row gives up.
 # touch cmp-logs/TAG/stop on a host: its workers start nothing more (with
 # QUEUE_HOST, on each host that runs workers). Lines taken from the queue
 # are in cmp-logs/TAG/queue.taken on the queue's host; cmp-pop.sh says how to
@@ -638,6 +642,9 @@ read -r cd cm < <(ceiling)
 # chroot (update-initramfs), where /mnt/bko-ram doesn't exist. vm-run picks
 # /mnt/bko-ram by itself.
 E="RESTIC_BKO=$PWD/cmp-bin/restic-bko RUSTIC_BKO=$PWD/cmp-bin/rustic-bko"
+# The queue's own cmp-pop.sh: the one beside this file (a private copy's own),
+# as iolog.sh, or the shared one; on QUEUE_HOST always that host's shared one.
+POP=$HERE/cmp-pop.sh; [ -r "$POP" ] || POP=$PWD/testvm/compare/cmp-pop.sh
 
 pop() {  # MAXDISK MAXMEM -> a queue line that fits; rc 0 got, 1 none fits (or failed), 3 empty
     # (with 1, cmp-pop.sh prints the first line's "DISK MEM" when it got that far)
@@ -653,11 +660,22 @@ pop() {  # MAXDISK MAXMEM -> a queue line that fits; rc 0 got, 1 none fits (or f
         log "ssh pop failed ($rc): see $Q.taken on $QUEUE_HOST for a line taken but not run"
         return 1
     fi
-    sh testvm/compare/cmp-pop.sh $Q "$1" "$2" $H $nd {lk}>&-
+    sh "$POP" $Q "$1" "$2" $H $nd {lk}>&-
     rc=$?
     case $rc in 0|1|3) return $rc ;; esac
     log "cmp-pop.sh failed ($rc)"
     return 1
+}
+peek() {  # (ledger unlocked) rc 3: the queue is empty or gone (cmp-pop.sh --empty,
+    # which takes and writes nothing); any other: it holds a line, or that isn't
+    # known (its lock, ssh)
+    if [ -n "${QUEUE_HOST:-}" ]; then
+        timeout 40 ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 \
+            -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none "$QUEUE_HOST" \
+            "cd ~/backotter-work && sh testvm/compare/cmp-pop.sh $Q --empty" >/dev/null
+        return
+    fi
+    sh "$POP" $Q --empty >/dev/null
 }
 log() { echo "$(date -u +%T) $H slot $slot: $*" >>cmp-logs/$tag/progress; }
 nodisk_wait() {  # "! N K" (cmp-pop.sh nodisk, only "!" lines left) -> rc 1: give up waiting
@@ -671,13 +689,23 @@ nodisk_wait() {  # "! N K" (cmp-pop.sh nodisk, only "!" lines left) -> rc 1: giv
 
 worker() {  # SLOT
     local slot=$1 line rc g bad grow ondisk d m lk maxd maxm ahead hotc jp scope args why lim dd wt waiting="" me=$BASHPID
-    local bangs=0 bangn="" gaveup=""
+    local bangs=0 bangn="" gaveup="" nolock=0
     while :; do
         if [ -e cmp-logs/$tag/stop ]; then
             if lock; then leave_line $me; unlock; fi
             log "stopped"; return 0
         fi
-        lock || { log "cannot lock $LEDGER.lock"; sleep 30; continue; }
+        # lock() waits up to 10 min itself: CMP_LOCK_TRIES (default 6) of those
+        # in a row, about an hour, and this worker gives up (its row in line,
+        # if any, goes with it: prune drops a holder that is gone).
+        if ! lock; then
+            nolock=$((nolock + 1))
+            if [ "$nolock" -ge "${CMP_LOCK_TRIES:-6}" ]; then
+                log "gave up: cannot lock $LEDGER.lock ($nolock tries in a row)"; return 1
+            fi
+            log "cannot lock $LEDGER.lock"; sleep 30; continue
+        fi
+        nolock=0
         prune
         line="" rc=1 why=""
         if ! read -r maxd maxm < <(budget) || [ -z "$maxm" ] ||
@@ -713,6 +741,17 @@ worker() {  # SLOT
         [ $rc = 3 ] && leave_line $me
         unlock
         [ $rc = 3 ] && return 0
+        # The heat and budget waits never reach the pop, whose exit 3 is what
+        # ends a worker (ht1-queue.sh's idle hang, d4aea22, in this shape): a
+        # peek, so that a worker kept waiting here still ends once the other
+        # hosts' workers have emptied the queue.
+        if [ "$why" = "budget failed" ] || [ "$why" = "too hot" ]; then
+            peek
+            if [ $? = 3 ]; then
+                if lock; then leave_line $me; unlock; fi
+                log "queue done (seen while waiting: $why)"; return 0
+            fi
+        fi
         if [ $rc != 0 ] || [ -z "$line" ]; then
             # Once per reason, not per changing figure.
             [ "${why%% [0-9-]*}" != "$waiting" ] && log "waiting: $why"; waiting=${why%% [0-9-]*}

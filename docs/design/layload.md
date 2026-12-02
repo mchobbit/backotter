@@ -122,7 +122,10 @@ Checks, in this order, and reports all failures at once:
 4. The stick's tools can recreate every feature the source had: ext4, XFS
    and btrfs feature names, LUKS ciphers and KDFs, md metadata versions,
    ZFS pool features (the check `stick-config.md`'s "Is this stick good
-   enough?" makes at backup time, made again here).  Built so far for
+   enough?" makes at backup time, made again here).  Not checked: that the
+   rescue system's kernel can mount what its mkfs makes (PCLinuxOS's XFS has
+   metadir, which needs Linux 6.13; an older kernel fails in `mount`, after
+   `format`: docs/design/pclinuxos.md, PC6).  Built so far for
    filesystems: a recorded feature bko-holt's probes can't name (ext's
    `FEATURE_I19`, XFS's `incompat_bit15`, btrfs's `compat_ro_bit9`, F2FS's
    `feature_bit20`, NILFS2's `compat_bit3`) is a problem, since load can't
@@ -275,7 +278,9 @@ efivarfs bound in):
 3. The initramfs, remade by the source's own generator, as the dump's
    `boot.initramfs.generator` names it (the restore changed identifiers the
    image embeds: crypttab, mdadm.conf, the zpool cache, LVM and md UUIDs):
-   - Debian's family (and Chimera): `update-initramfs -u -k all`;
+   - Debian's family (and Chimera): `update-initramfs -u -k all`.  A dump
+     with no generator load knows gets it only where the source has it
+     (`boot.initramfs.update_initramfs`), otherwise the plan has a problem;
    - dracut (Fedora, Rocky, Mageia, Void, EndeavourOS, Garuda, openSUSE):
      `dracut --force --kver K` for each kernel in `/lib/modules` (Mageia's
      dracut writes `/boot/initrd-K.img` by default; EndeavourOS with
@@ -300,6 +305,21 @@ efivarfs bound in):
      `/boot/initrd-tree/command_line` (else mkinitrd.conf, read with -F),
      for each kernel, `-o` as recorded; the huge kernel has no initrd
      (`none`);
+   - mkinitrd-rh (PCLinuxOS's Red Hat mkinitrd 6, whose images' init is
+     nash, docs/design/pclinuxos.md; `boot.initramfs.mkinitrd_rh`):
+     `mkinitrd -f /boot/initrd-K.img K` for each kernel that has an image
+     mkinitrd made and its modules, with installkernel's `INITRDOPTS` last.
+     Another kernel's image stays as restored, with a note, as do
+     bootloader-config's `.old` copies.  mkinitrd reads /'s type from the
+     rewritten fstab and the drivers from this machine's /sys, and nothing
+     it changes outside /boot stays, but /tmp's time: the keymap
+     directory's time and an owner's `delete.map` are kept, and a tmpfs is
+     over /etc/blkid meanwhile.  It exits 0 even when it can't find the
+     root device, so an image without its driver shows at boot (or in
+     `rewrite --check`, with `--reformat`).  The installer's graphical boot
+     splash isn't remade.  Where dracut made the images that boot, dracut
+     makes each again as `/boot/initrd-K.img` (no guest has it).  A root on
+     LUKS, LVM or md is a problem in the plan;
    - geninitrd (Slackware -current, docs/design/slackware.md;
      `boot.initramfs.geninitrd`): each `/boot/initrd-VERSION.img` made
      again by what geninitrd's setup.01.mkinitrd runs for that kernel
@@ -318,7 +338,8 @@ efivarfs bound in):
      `/boot/grub2/install.sh`, which grub2-common's updates run again, is
      made to name that disk by its `/dev/disk/by-id` link, only when it is
      the one line `grub2-install /dev/X`; a USB disk, or one with no such
-     link, leaves it as restored, with a log line.  NixOS: the store's own
+     link, leaves it as restored, with a log line.  PCLinuxOS's, which
+     grub2's updates run, the same way.  NixOS: the store's own
      GRUB's `grub-install`, grub.cfg kept.  Guix System, whose store holds
      no GRUB: the rescue's `grub-bios-setup --directory` on the source's own
      `boot.img` and `core.img`, restored in `/boot/grub/i386-pc`, grub.cfg
@@ -353,6 +374,13 @@ efivarfs bound in):
      it); then `grub2-mkconfig -o /boot/grub2/grub.cfg`, and the `mageia`
      boot entry by efibootmgr.  On UEFI `install.sh` names no disk and is
      left alone.
+     GRUB 2 without shim on PCLinuxOS (`os.id` pclinuxos alone, whatever
+     `via_shim` says, docs/design/pclinuxos.md) is installed again the same
+     way, with `--bootloader-id=pclinuxos` and the same rule for
+     `EFI/BOOT/BOOTX64.EFI`; a source that booted through somebody's shim
+     gets a note that the new image is unsigned.  os-prober is off for
+     `grub2-mkconfig` by a bind of `/usr/bin/true`, or of `/bin/true` where
+     there is none, as on PCLinuxOS.
      On AnduinOS (`boot.loader.mok` recorded, or shim and `anduinos-grub`) it runs no
      `--target=x86_64-efi` install: the restored ESP already holds shim and
      the GRUB signed by the machine's own MOK, which a fresh `grub-install`
@@ -847,7 +875,7 @@ configuration valid.  Not every layer allows it:
 | ext2/3/4 | `mke2fs -U`, `-E hash_seed=` | The hash seed too, so directory indexes match |
 | XFS | `mkfs.xfs -m uuid=` | A `meta_uuid` source needs `xfs_admin -U` after mkfs |
 | btrfs | `mkfs.btrfs -U`, `--device-uuid` | `--device-uuid` only for single-device filesystems |
-| FAT (ESP) | `mkfs.fat -i` (volume ID) | |
+| FAT (ESP) | `mkfs.fat -i` (volume ID) | `-a` too where the source's FAT isn't whole clusters (PCLinuxOS's ESP, by dosfstools 3.0.28), so mkfs.fat keeps its FAT and sector counts |
 | swap | `mkswap -U -L` | |
 | LUKS | `cryptsetup luksFormat --uuid --label --subsystem` | |
 | md | `mdadm --create --uuid --name --homehost` | dump's `mdadm_uuid` is already in mdadm's form |
@@ -1126,7 +1154,9 @@ btrfs geometry and features.
   unencrypted), FAT and swap, and on the other systems their own (UFS/FFS,
   HAMMER2, BFS, ZFS).  NTFS and exFAT partitions, say a Windows install next
   to Linux, are left empty, and `plan` says so;
-- multipath, dm-integrity and dm-verity devices.
+- multipath, dm-integrity and dm-verity devices;
+- a PCLinuxOS root on LUKS, LVM or md RAID (its nash image;
+  docs/design/pclinuxos.md).
 
 ## Testing
 

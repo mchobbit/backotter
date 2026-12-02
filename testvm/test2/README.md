@@ -142,7 +142,9 @@ host (testvm/hosts.json's roles: an image cache) and lacks a guest the cell boot
 host without OpenZFS for a `holt.needs_host_zfs` source (every variant), and off a host
 without HoltTest's rescuer or debs for a holt cell that needs them; the reasons say
 `kept off HOST: ...`, and a cell with no host left is not runnable (`no host of the run
-can run it: ...`).  Facts without `caps` check none of it.  The identity check asks each
+can run it: ...`).  Not checked: `pclinuxos-bios` is rebuilt from rescuer-uefi.qcow2 too
+(ht1.sh's `rescuer_kernel`), and on a host without it its cell fails, ht1.sh refusing with
+exit 2.  Facts without `caps` check none of it.  The identity check asks each
 host only about the guests it should hold.
 
 A host with a `max_wall_x` (testvm/hosts.json's limits; choubox's is 2 since 2026-11-18,

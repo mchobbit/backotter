@@ -13,6 +13,9 @@ PC5 done 2026-12-02: both SticTest1 checks PASS on Chopin, Cage and Copland
 PC6 done 2026-12-02: HoltTest1 PASS for both guests, and for
 `pclinuxos-bios` with `--reformat /=ext4`, on Chopin and Cage, after two
 fixes; the corpus, HoltTest2 and GuestTest1's grades ("What PC6 ran").
+PC7 done 2026-12-02: the docs, and PC1-PC6 checked again ("What PC2-PC6
+found"). PC1-PC7 are done, PC8 (BackShot1) is not started. Not pushed;
+holt-bin's bko-holt still refuses PCLinuxOS.
 
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
@@ -1224,8 +1227,8 @@ kernel's image remade. `pclinuxos`: both GRUBs on the ESP have the prefix
 `(,gpt3)/boot/grub2`. `pclinuxos-bios`: `mkrootdev -t xfs` and `module HAVE
 xfs`; reformatted, `mkrootdev -t ext4`. judge.py's `pclos_rules` excused what
 "HoltTest1" lists and held grubenv and the rest of the ESP. The two
-`pclinuxos-bios` plain runs and Cage's first were on 7c6d4498, which differs
-only in mkfs.fat. `ram-sizes.tsv` has the peaks (D 18 each); HoltTest1All
+`pclinuxos-bios` plain runs were on 7c6d4498, which differs only in mkfs.fat
+(so were the failed first runs, below); the other four on ff52086e. `ram-sizes.tsv` has the peaks (D 18 each); HoltTest1All
 gains 814 s (a whole host's, one after the other), HoltTest2All the reformat
 cell's 416 s too.
 
@@ -1268,6 +1271,74 @@ tests, 17 of golden_plans).
 /dev/disk/by-id name, so load left it, and said so); the second kernel's
 remade image was never booted; HoltTest2's own queue (a run needs a bko-holt
 with PC2 and 4e8e426a); `rewrite --check` ran only under `--reformat`.
+
+## What PC2-PC6 found
+
+PC7, 2026-12-02: PC1-PC6's commits and result logs read again, and the tests
+rerun on a clean tree of cbbc5940 (`git archive`). What each piece found is
+in its own section above; this is what held, what failed on the way, and
+what nobody has run.
+
+**Rerun on cbbc5940** (logs: Chopin `/bkoscratch/pclos-pc7`):
+
+| Test | Result |
+|---|---|
+| `cargo test --no-fail-fast` (holt-warm, Chopin, Rust 1.94.1) | PASS, exit 0: 1075 unit tests, golden_plans 17, readme 3, realtools 19, every other target 0 failed |
+| `t2 self-test` (Mac) | PASS, exit 0, "all ok": the unit tests, 306 skipped there, check-manifests 0 errors, leakscan 0 findings |
+| `testvm/backshot2/tests`, each file alone | PASS, 34 of 34 |
+| `judge-test.py` | PASS, 263, 1 skipped |
+| PC5's deliberate errors, on Cage's records again | PASS: each caught, but for the two that have nothing to change (fsxattr on `pclinuxos`, the ESP on `pclinuxos-bios`) |
+| `vm-store verify` of both guests, after update 2 | PASS, 0 problems |
+
+PC6's own self-test run had two failures; with 7a215b7e in, none is left, the
+BackShot2 placement test among them.
+
+**Read and confirmed:** both guests' SHA-256s on Chopin, Cage, Cinqcent and
+Copland (1fd336d2..., 2f7fdd9f...); the vm-update results; SticTest1's six
+runs; HoltTest1's six PASS reports, and the three FAIL reports before them
+(the ESP's four fields twice, load's mount stage once). ff52086e's source
+tree is 4e8e426a's `holt/src`, and the six PASS runs used 7fc65a0c's ht1.sh
+and judge.py byte for byte. 7a215b7e changes ht1.sh after them, only where
+the last `rm` names its files; no HoltTest has run with it.
+
+**The product bugs the tests found, all fixed:** os-prober's bind failed on
+a tree with no `/usr/bin/true` (it would have stopped every PCLinuxOS
+restore); mkinitrd changed files outside /boot; dracut's images went under
+another name; the note of a boot entry nobody makes; and mkfs.fat's
+alignment of the ESP. The first four came from PC2's review, the last from
+PC6.
+
+**Not confirmed, for want of a record:**
+
+- The kernel's "unknown incompatible features (0x100)" message and the
+  by-hand `mkfs.fat -a` were run by hand, and neither has a log. The corpus
+  has `metadir=1`, and load's plan `-a`; the reruns PASS.
+- PC2's own cargo logs are gone; the rerun stands for them.
+- bko-holt 7c6d4498's file was replaced by ff52086e's; only the reports name
+  it.
+
+**Not run by anyone:**
+
+- A real machine (PC8), and Secure Boot.
+- The rescue images (`+img`), and HoltTest2, GuestTest2's and SticTest2's own
+  queues through t2. holt-bin's bko-holt (bf65165b) refuses PCLinuxOS, so
+  neither guest has a fingerprint.
+- dracut on PCLinuxOS, an NVMe or USB disk, install.sh's rewrite on a real
+  disk, the second kernel's remade image, and a booted restore of btrfs, f2fs
+  or JFS.
+- `rewrite --check` without `--reformat`, so a plain restore's image is first
+  proven by the boot.
+
+**Known limits:** load doesn't check that the rescue system's kernel can
+mount what it makes (metadir needs Linux 6.13); the planner doesn't keep
+`pclinuxos-bios` off a host with no rescuer-uefi.qcow2; the graphical boot
+splash isn't remade; and a killed mkinitrd can leave `delete.map.bko-holt`,
+or the tmpfs until `close`'s recursive umount.
+
+**Left on the hosts, to delete by hand:** `/bkoscratch/pclos-pc3/aside`
+(Cinqcent); `/bkoscratch/holttest1d/pc6a/pclinuxos.1` (Chopin), and
+`pc6b/pclinuxos.1` and `pclinuxos-bios.1` (Cage), as root;
+`/bkoscratch/pclos-pc6` (Chopin, with the raw dumps, and Cage).
 
 ## Risks
 

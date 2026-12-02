@@ -176,6 +176,9 @@ pub struct Options {
     /// planned; the layout's other pools are left untouched
     /// (layout.rs `only_pools`).  Empty: every pool.
     pub pools: Vec<String>,
+    /// --accept-empty VG/LV: an LV whose content the dump couldn't read
+    /// (inactive then) may come back empty (load/rawvol.rs).
+    pub accept_empty: Vec<String>,
     /// --new-machine: an encrypted Ubuntu Core restored to another TPM (or
     /// other Secure Boot variables) boots recover mode first
     /// (load/snapcore.rs).
@@ -218,6 +221,7 @@ impl Options {
             archiver: DEFAULT_ARCHIVER.to_string(),
             btrfs_copy: false,
             pools: vec![],
+            accept_empty: vec![],
             new_machine: false,
             luks_header_dir: None,
             sysroot: None,
@@ -252,7 +256,7 @@ pub const USAGE: &str =
     "Usage: bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
                      [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
-                     [--reformat MOUNT=TYPE]...
+                     [--reformat MOUNT=TYPE]... [--accept-empty VG/LV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
                      [--repo REPO [--password-file FILE] [--snapshot ID]
@@ -291,6 +295,13 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     or btrfs) instead of its own, on the same partition;
                     boot rewrites what names it (fstab, kernel command
                     lines).  Linux layouts only; plan says what changes
+  --accept-empty VG/LV
+                    an LV that wasn't active when the dump was made, so that
+                    nothing read its content, comes back empty rather than
+                    being a problem: a thin LV with nothing in it, a linear
+                    or striped one with its old signatures cleared, a thin
+                    snapshot as an empty thin LV of its own; plan says which.
+                    An LV whose content was read can't be named
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -353,6 +364,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--target",
     "--fit-largest",
     "--reformat",
+    "--accept-empty",
     "--key-file",
     "--repo",
     "--password-file",
@@ -499,6 +511,21 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     if !o.pools.iter().any(|p| p == n) {
                         o.pools.push(n.to_string());
                     }
+                }
+            }
+            "--accept-empty" => {
+                let v = value(&mut it, a)?;
+                match v.split_once('/') {
+                    Some((vg, lv))
+                        if crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv) => {}
+                    _ => {
+                        return Err(format!(
+                            "--accept-empty {v}: give an LV as VG/LV, as the plan names it"
+                        ));
+                    }
+                }
+                if !o.accept_empty.contains(&v) {
+                    o.accept_empty.push(v);
                 }
             }
             "--new-machine" => o.new_machine = true,
@@ -1144,6 +1171,24 @@ mod tests {
         // The writing stages write their events on standard output as they
         // happen (RT10f): json_cli.rs runs them as a program, and exec.rs's
         // tests read them from a sink.
+    }
+
+    #[test]
+    fn accept_empty_arguments() {
+        let o = opts(&[
+            "l",
+            "--accept-empty",
+            "pve/vm-100-disk-0",
+            "--accept-empty",
+            "vg/x",
+            "--accept-empty",
+            "vg/x",
+        ]);
+        assert_eq!(o.accept_empty, vec!["pve/vm-100-disk-0", "vg/x"]);
+        for bad in ["x", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
+            let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
+            assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
+        }
     }
 
     #[test]

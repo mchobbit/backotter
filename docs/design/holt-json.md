@@ -390,6 +390,11 @@ keeps today's behaviour.
   --json` (D11), `recovery-words` (J21), `--expect-plan SHA256` (J20),
   `--only open` (J14), `--fit SRC=PCT|fill` (J16), `report-bug --attach
   FILE`.  No flag changes meaning in text mode.
+- `--accept-empty VG/LV` (2026-12-02, layload.md "Command line") is one of
+  load's own flags, in either mode, as `--reformat` is: its notes and
+  problems are coded `other`, and it changes `plan_sha256` only where it
+  changes a command (a linear or striped LV's wipe, a thin snapshot made as
+  a thin LV).  bko-rescue doesn't pass it yet: the problem's text names it.
 
 ### Standard input, output and error
 
@@ -1685,6 +1690,13 @@ zoneinfo needed on the stick); `content-match` compares a copied
 (`statfs`), illumos (`statvfs`) and Haiku (`df`, *Check* its output), as
 Linux has them, and each imported pool's `size`, `allocated`, `free` in
 `storage.zfs.tools.imported_pools` (`zpool list -Hp`).  Reading only.
+
+### `raw_volume.activated` (2026-12-02)
+
+`true` in a `storage.dm_devices[].raw_volume` whose LV wasn't active until
+dump activated it (read-only, let go at the end); absent otherwise.  Whoever
+makes the backup activates it then too, to copy its bytes to
+`raw_volume.image`.  load doesn't read it.
 
 ### Schema
 

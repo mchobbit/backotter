@@ -235,6 +235,18 @@ hand, then `--only boot`.
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at
   `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
+  its bytes as a sparse image at `path`, which the backup makes.
+- `storage.dm_devices`' `raw_volume` (`src/qubes.rs`): an LV whose bytes the
+  backup takes (`image`, `why`).  With `activated`, the LV wasn't active
+  (Proxmox's stopped guests, whose autoactivation is off): `dump` activated
+  it read-only to read it (a thin one plainly, its device then set read-only
+  by `blockdev`, as a thin pool's table can't be) and let it go, so the
+  backup must activate it too.  LVs that may be in use on another machine (a lock type, a cluster's
+  group, one `/etc/pve/storage.cfg` gives as shared) or that aren't plain
+  thin, linear or striped ones stay as they are, with a warning; `load`
+  refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
+  lets it come back empty.
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

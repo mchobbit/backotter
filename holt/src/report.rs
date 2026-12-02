@@ -1384,9 +1384,11 @@ pub fn build_with(
     if !sys.privileged {
         sys.warn("not running as root: partition tables, superblocks and LVM/ZFS labels were not read; device contents come from udev's database");
     }
-    // LVs that vgchange -ay skips (activation skip), active read-only while
-    // the dump reads them (crate::qubes).
-    let activated = crate::qubes::activate_skipped(sys);
+    // Inactive LVs (stopped guests', those with activation skip), active
+    // read-only while the dump reads them (crate::qubes).
+    let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
+    let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
+    let activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
     let devs = devices(sys, only);
     let mountinfo = trigger_automounts(sys, &devs);
     let ctx = Ctx {
@@ -1419,8 +1421,9 @@ pub fn build_with(
     // Thin usage, Qubes's volumes and the raw volumes (crate::qubes).
     let mut lvm = lvm_json(&ctx);
     crate::qubes::thin_usage(sys, &mut lvm, &dm);
-    let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
-    let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref());
+    let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs);
+    let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
+    crate::qubes::warn_inactive(sys, &inactive, &activated);
     // Raw GPT partitions (crate::rawpart, docs/design/gnome-os.md GN3): by
     // the rule the system's detection chooses.
     raw_sources.extend(crate::rawpart::mark(
@@ -1588,7 +1591,10 @@ pub fn build_with(
             .collect();
         sources.extend(more);
         sources.sort_by(|a, b| a.path.cmp(&b.path));
+        let theirs: Vec<String> = a.sources.iter().filter_map(|x| x.device.clone()).collect();
+        crate::qubes::unmark(&mut dm, &mut raw_sources, &theirs);
     }
+    crate::qubes::warn_activated(sys, &dm, &activated);
     // SteamOS (crate::steamos): the backup's tree is its eight partitions at
     // post-install's paths, the other slot's three with the read-only mount
     // a backup makes for them; nothing else (an SD card's mount is said).

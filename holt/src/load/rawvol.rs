@@ -9,9 +9,13 @@
 //! so a base image's zero runs stay unprovisioned, and a snapshot gets only
 //! the chunks that differ from its origin, so the pool's sharing survives.
 
-use super::commands::{Builder, Cmd, ThinPool, lvm_argv, lvm_size, thin_of};
+use super::commands::{
+    Builder, Cmd, Thin, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size, thin_of, zero,
+    zero_disk,
+};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
+use crate::qubes::InactiveLv;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -322,7 +326,8 @@ impl Builder<'_> {
             .layout
             .arr(&["storage", "lvm", "volume_groups"])
             .iter()
-            .filter_map(|vg| thin_of(vg).ok())
+            .filter(|vg| !self.in_raw_volumes(vg))
+            .filter_map(|vg| self.thin(vg).ok())
             .flat_map(|t| t.pools)
             .flat_map(|p| p.thins)
             .filter(|l| l.origin.is_some())
@@ -393,7 +398,10 @@ impl Builder<'_> {
             .arr(&["storage", "lvm", "volume_groups"])
             .to_vec()
         {
-            let Ok(thin) = thin_of(&vg) else { continue };
+            if self.in_raw_volumes(&vg) {
+                continue;
+            }
+            let Ok(thin) = self.thin(&vg) else { continue };
             if thin.pools.iter().all(|p| p.thins.is_empty()) {
                 continue;
             }
@@ -531,12 +539,246 @@ impl Builder<'_> {
                     }
                     if let Some(dm_val) = dm.as_ref().filter(|_| is_raw) {
                         out.push(write(dm_val, &dev, l.bytes, chunk));
-                    } else if l.name.ends_with("-volatile") {
+                    } else if self.volatile(&name, &l.name) {
                         self.notes.push(format!("{full}: Qubes's volatile volume, made empty (Qubes makes it again at each start of its qube)"));
                     }
                 }
             }
         }
+    }
+
+    /// `crate::qubes::is_volatile` by the dump.
+    fn volatile(&self, vg: &str, lv: &str) -> bool {
+        let q = self.layout.v.at(&["storage", "qubes"]);
+        crate::qubes::is_volatile(q, self.is_qubes(), vg, lv)
+    }
+
+    /// `thin_of`, with the snapshots --accept-empty names as thin LVs of
+    /// their own, without an origin.
+    pub(crate) fn thin(&self, vg: &Value) -> Result<Thin, String> {
+        let mut t = thin_of(vg)?;
+        let name = s(vg, "name").unwrap_or_default();
+        for l in t.pools.iter_mut().flat_map(|p| p.thins.iter_mut()) {
+            if self.accepted.contains(&format!("{name}/{}", l.name)) {
+                l.origin = None;
+            }
+        }
+        Ok(t)
+    }
+
+    /// Whether every device of NAMES (one at least) is a raw volume.
+    fn all_raw<'v>(&self, names: impl Iterator<Item = &'v str>) -> bool {
+        let names: Vec<&str> = names.collect();
+        let raw = self.raw_dms();
+        !names.is_empty()
+            && names
+                .iter()
+                .all(|n| raw.iter().any(|d| s(d, "name").as_deref() == Some(n)))
+    }
+
+    /// Whether volume group VG lies in raw volumes alone (a virtual
+    /// machine's, on its disk): it comes back with their bytes.
+    pub(crate) fn in_raw_volumes(&self, vg: &Value) -> bool {
+        let pvs = vg.get("physical_volumes").and_then(Value::as_array);
+        self.all_raw(
+            pvs.into_iter()
+                .flatten()
+                .map(|p| p.get("device").and_then(Value::as_str).unwrap_or("")),
+        )
+    }
+
+    /// Whether the ZFS pool of label record P (`pools_from_labels`) lies in
+    /// raw volumes alone.
+    pub(crate) fn pool_in_raw_volumes(&self, p: &Value) -> bool {
+        let devs = p.get("member_devices").and_then(Value::as_array);
+        self.all_raw(devs.into_iter().flatten().filter_map(Value::as_str))
+    }
+
+    /// The dump's device of LV VG/LV itself (not a layer of it).
+    fn lv_dm(&self, vg: &str, lv: &str) -> Option<&Value> {
+        self.layout
+            .arr(&["storage", "dm_devices"])
+            .iter()
+            .find(|d| {
+                d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(vg)
+                    && d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(lv)
+                    && d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
+            })
+    }
+
+    /// The LVs load makes but whose content nothing gives back, as the dump
+    /// has no device for them (inactive then, and not activated for the
+    /// dump): the thin, linear and striped ones of `inactive_lvs` and every
+    /// thin snapshot without a device.  Another type is `vg_metadata`'s to
+    /// refuse.
+    fn unread(&self) -> Vec<InactiveLv> {
+        let Some(lvm) = self.layout.v.at(&["storage", "lvm"]) else {
+            return Vec::new();
+        };
+        let q = self.layout.v.at(&["storage", "qubes"]);
+        let dm = self.layout.arr(&["storage", "dm_devices"]);
+        let mut out = crate::qubes::inactive_lvs(lvm, dm, q, self.is_qubes());
+        out.retain(|l| matches!(l.kind.as_str(), "thin" | "striped"));
+        for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            if self.in_raw_volumes(vg) {
+                continue;
+            }
+            let name = s(vg, "name").unwrap_or_default();
+            let Ok(thin) = thin_of(vg) else { continue };
+            for l in thin.pools.into_iter().flat_map(|p| p.thins) {
+                if l.origin.is_none()
+                    || self.lv_dm(&name, &l.name).is_some()
+                    || out.iter().any(|x| x.vg == name && x.lv == l.name)
+                {
+                    continue;
+                }
+                out.push(InactiveLv {
+                    vg: name.clone(),
+                    lv: l.name,
+                    bytes: l.bytes,
+                    kind: "thin".into(),
+                    skip: l.attrs.activation_skip,
+                    origin: l.origin,
+                });
+            }
+        }
+        out
+    }
+
+    /// Each LV of `unread`: a problem, as a thin one would come back empty,
+    /// and a linear or striped one (made by vgcfgrestore) holding whatever
+    /// its new place on the disks held; with --accept-empty a note of what
+    /// comes back instead.  One --accept-empty names that isn't among them
+    /// is a problem.
+    pub(crate) fn unread_problems(&mut self) {
+        let found = self.unread();
+        let h = crate::report::human;
+        for l in &found {
+            let full = format!("{}/{}", l.vg, l.lv);
+            let size = h(l.bytes);
+            let thin = l.kind == "thin";
+            if self.opts.accept_empty.contains(&full) {
+                let note = match &l.origin {
+                    Some(o) => format!(
+                        "--accept-empty: thin snapshot {full} of {o} ({size}) comes back as an empty thin LV of its own, not as a snapshot of {o}; a snapshot of it is made from that, and gets its own content"
+                    ),
+                    None if thin => {
+                        format!("--accept-empty: thin LV {full} ({size}) comes back empty")
+                    }
+                    None => format!(
+                        "--accept-empty: LV {full} ({size}) comes back without its content: its signatures and its first {} MiB and last {} MiB are cleared, and the rest holds whatever its place on the target disks held",
+                        ZERO_HEAD >> 20,
+                        ZERO_TAIL >> 20
+                    ),
+                };
+                self.notes.push(note);
+                self.accepted.insert(full);
+                continue;
+            }
+            let comes = match (&l.origin, thin) {
+                // (thin_problems' words.)
+                (Some(_), _) => continue,
+                (None, true) => "empty",
+                (None, false) => "with whatever its place on the target disks holds",
+            };
+            self.problems.push(format!(
+                "{} {full} ({size}) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read: load would make it {comes}; activate it (lvchange -ay{} {full}), then dump and back up again, remove it if nothing needs it, or give --accept-empty {full} if it may come back empty",
+                if thin { "thin LV" } else { "LV" },
+                if l.skip { " -K" } else { "" }
+            ));
+        }
+        for full in &self.opts.accept_empty {
+            if self.accepted.contains(full) {
+                continue;
+            }
+            let names: Vec<String> = found.iter().map(|l| format!("{}/{}", l.vg, l.lv)).collect();
+            self.problems.push(format!(
+                "--accept-empty {full}: not an LV whose content the dump couldn't read; {}",
+                if names.is_empty() {
+                    "this layout has none".to_string()
+                } else {
+                    format!("those are {}", names.join(", "))
+                }
+            ));
+        }
+    }
+
+    /// The linear and striped LVs of VG that --accept-empty names, right
+    /// after vgcfgrestore made them where the target disks hold something
+    /// else's old bytes: what the partition stage does to a disk.
+    pub(crate) fn accepted_wipes(&self, vg: &Value) -> Vec<Cmd> {
+        let name = s(vg, "name").unwrap_or_default();
+        let mut out = Vec::new();
+        for l in self
+            .unread()
+            .iter()
+            .filter(|l| l.kind == "striped" && l.vg == name)
+            .filter(|l| self.accepted.contains(&format!("{}/{}", l.vg, l.lv)))
+        {
+            let dev = format!("/dev/mapper/{}", mapper_name(&l.vg, &l.lv));
+            if out.is_empty() {
+                out.push(Cmd::new(&["udevadm", "settle"]));
+            }
+            out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!(
+                "{name}/{}: --accept-empty: no old signature on it",
+                l.lv
+            )));
+            if l.bytes >= ZERO_HEAD + ZERO_TAIL {
+                out.extend(zero_disk(&dev));
+            } else {
+                out.push(zero(&dev, 512, 0, l.bytes / 512));
+            }
+        }
+        out
+    }
+
+    /// A note for an LV that format makes a filesystem on and that nothing
+    /// of the backup goes to: it was active and mounted nowhere when the
+    /// dump was made (a running container's root filesystem, which is
+    /// mounted in the container alone), and isn't one of `backup_sources`.
+    /// Not a Qubes volatile volume, which is meant to be empty.
+    pub(crate) fn unmounted_lv_note(&mut self, src: &str, c: &Value) {
+        let ty = s(c, "type").unwrap_or_default();
+        if ty == "swap" {
+            return;
+        }
+        let Some(d) = self.layout.device(src) else {
+            return;
+        };
+        let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+        let (Some("lvm"), Some(vg), Some(lv)) = (dm("target"), dm("vg"), dm("lv")) else {
+            return;
+        };
+        // Every device of a btrfs of several.
+        let uuid = s(c, "uuid");
+        let mut devs = vec![src.to_string()];
+        if ty == "btrfs" {
+            devs.extend(
+                self.layout
+                    .arr(&["storage", "btrfs"])
+                    .iter()
+                    .filter(|f| uuid.is_some() && s(f, "uuid") == uuid)
+                    .filter_map(|f| f.get("devices").and_then(Value::as_array))
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string)),
+            );
+        }
+        let mounted = |n: &String| {
+            let at = self.layout.device(n).and_then(|x| x.get("mounted_at"));
+            at.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        };
+        let source = self
+            .layout
+            .arr(&["storage", "backup_sources"])
+            .iter()
+            .chain(self.layout.arr(&["storage", "mounts"]))
+            .any(|x| s(x, "device").is_some_and(|n| devs.contains(&n)));
+        if source || devs.iter().any(mounted) || self.volatile(vg, lv) {
+            return;
+        }
+        self.notes.push(format!(
+            "{vg}/{lv}: its {ty} is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way"
+        ));
     }
 
     /// Every thin snapshot must come back from a raw image: one whose
@@ -549,23 +791,17 @@ impl Builder<'_> {
             .arr(&["storage", "lvm", "volume_groups"])
             .to_vec()
         {
-            let Ok(thin) = thin_of(&vg) else { continue };
+            if self.in_raw_volumes(&vg) {
+                continue;
+            }
+            let Ok(thin) = self.thin(&vg) else { continue };
             let name = s(&vg, "name").unwrap_or_default();
             for l in thin.pools.iter().flat_map(|p| p.thins.iter()) {
                 let Some(o) = &l.origin else { continue };
                 let full = format!("{name}/{}", l.name);
-                let dm = self
-                    .layout
-                    .arr(&["storage", "dm_devices"])
-                    .iter()
-                    .find(|d| {
-                        d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(name.as_str())
-                            && d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(l.name.as_str())
-                            && d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
-                    })
-                    .cloned();
+                let dm = self.lv_dm(&name, &l.name).cloned();
                 match dm {
-                    None => self.problems.push(format!("thin snapshot {full} (of {o}) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read; dump again (bko-holt dump activates such LVs read-only itself when it runs as root)")),
+                    None => self.problems.push(format!("thin snapshot {full} (of {o}) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read; dump and back up again (bko-holt dump activates such LVs read-only itself when it runs as root; its warnings say why it didn't), or give --accept-empty {full} to have it as an empty thin LV of its own")),
                     Some(d) if d.get("raw_volume").is_none_or(Value::is_null) => {
                         let what = d.at(&["content", "type"]).and_then(Value::as_str).unwrap_or("something").to_string();
                         self.problems.push(format!("thin snapshot {full} (of {o}) holds {what}, which the dump didn't take as a raw volume (it was mounted, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"));

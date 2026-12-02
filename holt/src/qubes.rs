@@ -11,8 +11,10 @@
 //! - **thin usage**: a thin pool's used data and metadata and each thin
 //!   LV's mapped bytes, from `dmsetup status`, for load's fit by
 //!   provisioned data;
-//! - **activation skip**: LVs that `vgchange -ay` skipped, activated
-//!   read-only for the dump and let go after;
+//! - **inactive LVs**: thin, linear and striped ones activated read-only for
+//!   the dump and let go after (`activate_inactive`), each then a raw volume;
+//!   those nothing read, which dump warns of and load refuses
+//!   (`inactive_lvs`);
 //! - **boot.xen**: the Xen hypervisor GRUB boots dom0 through.
 
 use crate::json::{Obj, Value};
@@ -266,9 +268,18 @@ pub(crate) fn image_path(vg: &str, lv: &str) -> String {
 /// Qubes volatile volume never (made empty); a volume qubes.xml names
 /// (its revisions and -snap too); a thin LV that is a snapshot, or the
 /// origin of one; an LV holding a partition table; an LV holding nothing
-/// bko-holt recognises, or a type load can't make.  An unmounted
-/// filesystem load can make stays a filesystem (made empty, as before).
-pub(crate) fn raw_volumes(dm: &mut [Value], lvm: &Value, qubes: Option<&Value>) -> Vec<Value> {
+/// bko-holt recognises, or a type load can't make; and, whatever it holds
+/// but swap, one that was inactive until the dump activated it (ACTIVATED,
+/// as `VG/LV`): nothing mounts it, so no backup of files has what is on it.
+/// An unmounted filesystem load can make on an LV that was active stays a
+/// filesystem (made empty, as before).  `activated` in a `raw_volume` says
+/// the dump activated the LV, as whoever makes the backup must.
+pub(crate) fn raw_volumes(
+    dm: &mut [Value],
+    lvm: &Value,
+    qubes: Option<&Value>,
+    activated: &[String],
+) -> Vec<Value> {
     let vgs = lvm
         .get("volume_groups")
         .and_then(Value::as_array)
@@ -326,6 +337,7 @@ pub(crate) fn raw_volumes(dm: &mut [Value], lvm: &Value, qubes: Option<&Value>) 
                     o.at(&["segments", "0", "origin"]).and_then(Value::as_str) == Some(lv.as_str())
                 });
         let q = qubes.and_then(|q| volume_of(q, &vg, &lv));
+        let here = activated.contains(&format!("{vg}/{lv}"));
         let content_type = d
             .at(&["content", "type"])
             .and_then(Value::as_str)
@@ -349,6 +361,9 @@ pub(crate) fn raw_volumes(dm: &mut [Value], lvm: &Value, qubes: Option<&Value>) 
                 None => Some("nothing bko-holt recognises is on it".to_string()),
                 Some(t) if !MADE.contains(&t.as_str()) => {
                     Some(format!("it holds {t}, which bko-holt load can't make"))
+                }
+                Some(t) if here && t != "swap" => {
+                    Some(format!("{WAS_INACTIVE}, so no backup of files has its {t}"))
                 }
                 Some(_) => None,
             }
@@ -374,6 +389,7 @@ pub(crate) fn raw_volumes(dm: &mut [Value], lvm: &Value, qubes: Option<&Value>) 
             r.put("qube", s(v, "qube"));
             r.put("volume", s(v, "volume"));
         }
+        r.put_some("activated", here.then_some(true));
         // dm_json has no raw_volume, so it goes at the end.
         d.put("raw_volume", r.build());
         let source = format!("/dev/{vg}/{lv}");
@@ -381,6 +397,8 @@ pub(crate) fn raw_volumes(dm: &mut [Value], lvm: &Value, qubes: Option<&Value>) 
             "a raw volume ({why}): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always {source} TREE{image}`){}; load writes it back to {vg}/{lv}",
             if skip {
                 "; it has activation skip: `lvchange -ay -K` it first"
+            } else if here {
+                "; it isn't normally active (dump activated it, read-only, to read it): `lvchange -ay` it first"
             } else {
                 ""
             }
@@ -400,7 +418,237 @@ pub(crate) fn raw_volumes(dm: &mut [Value], lvm: &Value, qubes: Option<&Value>) 
     sources
 }
 
-// ---- thin usage, activation skip ------------------------------------------
+/// How the `why` of a raw volume begins that is one only because the dump
+/// activated it.
+const WAS_INACTIVE: &str = "it wasn't active";
+
+/// Takes the raw mark off the devices NAMES, where only the dump's
+/// activation gave it, and their entries off SOURCES: ABRoot's own (its
+/// `init` and other root), which are backed up as files whether mounted or
+/// not (`crate::abroot`).
+pub(crate) fn unmark(dm: &mut [Value], sources: &mut Vec<Value>, names: &[String]) {
+    for d in dm {
+        let ours = s(d, "name").is_some_and(|n| names.contains(&n))
+            && d.at(&["raw_volume", "why"])
+                .and_then(Value::as_str)
+                .is_some_and(|w| w.starts_with(WAS_INACTIVE));
+        if !ours {
+            continue;
+        }
+        let image = d
+            .at(&["raw_volume", "image"])
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        sources.retain(|x| s(x, "path") != image);
+        if let Value::Obj(o) = d {
+            o.retain(|(k, _)| k != "raw_volume");
+        }
+    }
+}
+
+// ---- inactive LVs -----------------------------------------------------------
+
+/// Whether LV `vg/lv` is a Qubes volatile volume (Qubes makes it again at
+/// each start of its qube, so it is meant to be empty): one qubes.xml names
+/// as that, or, on Qubes (`dom0`), one it doesn't name whose name is
+/// `vm-QUBE-volatile`.
+pub(crate) fn is_volatile(qubes: Option<&Value>, dom0: bool, vg: &str, lv: &str) -> bool {
+    match qubes.and_then(|q| volume_of(q, vg, lv)) {
+        Some(v) => s(v, "volume").as_deref() == Some("volatile"),
+        None => dom0 && lv.starts_with("vm-") && lv.ends_with("-volatile"),
+    }
+}
+
+/// A visible LV the dump has no device-mapper device of: it wasn't active,
+/// so nothing read what it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InactiveLv {
+    pub(crate) vg: String,
+    pub(crate) lv: String,
+    pub(crate) bytes: u64,
+    /// The first segment's type ("thin", "striped" for a linear one too, ...).
+    pub(crate) kind: String,
+    pub(crate) skip: bool,
+    pub(crate) origin: Option<String>,
+}
+
+/// The visible LVs of storage.lvm without a device among `dm` (the dump's
+/// `dm_devices`), but for those that hold nothing of their own (pools, and
+/// the LV of a classic snapshot's link), those meant to be empty
+/// (`is_volatile`), those the dump shows to be empty (no mapped bytes, or in
+/// a pool with no data in use; LVM's metadata says neither, only `dmsetup
+/// status` of active devices does), and those of a volume group that is
+/// itself inside raw volumes, which come back with it.
+pub(crate) fn inactive_lvs(
+    lvm: &Value,
+    dm: &[Value],
+    qubes: Option<&Value>,
+    dom0: bool,
+) -> Vec<InactiveLv> {
+    let list = |v: &Value, k: &str| -> Vec<Value> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let dm_str = |d: &Value, k: &str| d.at(&["dm", k]).and_then(Value::as_str).map(str::to_string);
+    let has = |v: &Value, k: &str, w: &str| list(v, k).iter().any(|x| x.as_str() == Some(w));
+    let mut out = Vec::new();
+    for g in list(lvm, "volume_groups") {
+        let Some(vg) = s(&g, "name") else { continue };
+        let pvs = list(&g, "physical_volumes");
+        if !pvs.is_empty()
+            && pvs.iter().all(|p| {
+                s(p, "device").is_some_and(|n| {
+                    dm.iter().any(|d| {
+                        s(d, "name").as_ref() == Some(&n)
+                            && d.get("raw_volume").is_some_and(|r| !r.is_null())
+                    })
+                })
+            })
+        {
+            continue;
+        }
+        let ext = g
+            .get("extent_size_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let lvs = list(&g, "logical_volumes");
+        for l in &lvs {
+            let Some(lv) = s(l, "name") else { continue };
+            let segs = list(l, "segments");
+            let seg = segs.first().cloned().unwrap_or(Value::Null);
+            let kind = s(&seg, "type").unwrap_or_default();
+            if !has(l, "status", "VISIBLE")
+                || matches!(
+                    kind.as_str(),
+                    "thin-pool" | "cache-pool" | "vdo-pool" | "snapshot"
+                )
+            {
+                continue;
+            }
+            let id = s(l, "id");
+            let found = dm.iter().any(|d| {
+                d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
+                    && match (&id, dm_str(d, "lv_uuid")) {
+                        (Some(id), Some(u)) => *id == u,
+                        _ => {
+                            dm_str(d, "vg").as_ref() == Some(&vg)
+                                && dm_str(d, "lv").as_ref() == Some(&lv)
+                        }
+                    }
+            });
+            if found || is_volatile(qubes, dom0, &vg, &lv) {
+                continue;
+            }
+            let zero = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64) == Some(0);
+            if kind == "thin"
+                && (zero(l, "mapped_bytes")
+                    || s(&seg, "thin_pool").is_some_and(|p| {
+                        lvs.iter().any(|x| {
+                            s(x, "name").as_ref() == Some(&p) && zero(x, "data_used_bytes")
+                        })
+                    }))
+            {
+                continue;
+            }
+            out.push(InactiveLv {
+                bytes: segs
+                    .iter()
+                    .filter_map(|x| x.get("extent_count").and_then(Value::as_u64))
+                    .sum::<u64>()
+                    .saturating_mul(ext),
+                skip: has(l, "flags", "ACTIVATION_SKIP") || has(l, "status", "ACTIVATION_SKIP"),
+                origin: s(&seg, "origin"),
+                vg: vg.clone(),
+                lv,
+                kind,
+            });
+        }
+    }
+    out
+}
+
+/// `NAME (SIZE, thin)`, for a warning.
+fn named(full: &str, bytes: u64, kind: &str, skip: bool) -> String {
+    format!(
+        "{full} ({}{}{})",
+        crate::report::human(bytes),
+        if kind == "thin" { ", thin" } else { "" },
+        if skip { ", activation skip" } else { "" }
+    )
+}
+
+/// The raw volumes the dump activated itself, said once: the backup must
+/// hold their images, and they must be active when it is made too.  Not
+/// those with activation skip that would be raw volumes anyway (a snapshot
+/// of another LV, a qube's revision): their `backup_sources` notes say it.
+pub(crate) fn warn_activated(sys: &Sys, dm: &[Value], activated: &Activated<'_>) {
+    let names: Vec<String> = dm
+        .iter()
+        .filter(|d| d.at(&["raw_volume", "activated"]).is_some())
+        .filter_map(|d| {
+            let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+            let full = format!("{}/{}", dm("vg")?, dm("lv")?);
+            let why = d.at(&["raw_volume", "why"]).and_then(Value::as_str)?;
+            let flagged = activated.skips.contains(&full)
+                && (why.starts_with("qube ") || why.starts_with("a thin snapshot of "));
+            (!flagged).then(|| {
+                named(
+                    &full,
+                    d.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    "",
+                    false,
+                )
+            })
+        })
+        .collect();
+    if !names.is_empty() {
+        sys.warn(format!("LVM: not active, so activated read-only for the dump and let go after it: {}: each is a raw volume, whose image the backup must hold at its path in storage.backup_sources, so it must be active when the backup is made too (lvchange -ay); a restore from a backup without it fails", names.join(", ")));
+    }
+}
+
+/// A warning per volume group (and per reason) naming its LVs whose content
+/// the dump couldn't read because they aren't active (`inactive_lvs`), but
+/// for those `activate_inactive` already warned of, and why it didn't
+/// activate them.
+pub(crate) fn warn_inactive(sys: &Sys, inactive: &[InactiveLv], activated: &Activated<'_>) {
+    let mut by: std::collections::BTreeMap<(&str, Option<String>), Vec<&InactiveLv>> =
+        std::collections::BTreeMap::new();
+    for l in inactive {
+        let full = format!("{}/{}", l.vg, l.lv);
+        if activated.failed.contains(&full) {
+            continue;
+        }
+        let why = activated.left.get(&full).cloned().or_else(|| {
+            activated
+                .listed
+                .as_ref()
+                .filter(|v| !v.contains(&l.vg))
+                .map(|_| {
+                    format!(
+                        "lvs doesn't list volume group {} (another system's ID, a lock type, or LVM's devices file or filter)",
+                        l.vg
+                    )
+                })
+        });
+        by.entry((&l.vg, why)).or_default().push(l);
+    }
+    for ((vg, why), ls) in by {
+        let names: Vec<String> = ls
+            .iter()
+            .map(|l| named(&format!("{vg}/{}", l.lv), l.bytes, &l.kind, l.skip))
+            .collect();
+        sys.warn(format!(
+            "LVM: not active, so their content wasn't read and bko-holt load refuses this layout: {}; {}activate them (lvchange -ay, with -K for activation skip) and dump again, remove what isn't needed, or give load --accept-empty VG/LV for what may come back empty",
+            names.join(", "),
+            why.map(|w| format!("the dump left them alone, as {w}; "))
+                .unwrap_or_default()
+        ));
+    }
+}
+
+// ---- thin usage -----------------------------------------------------------
 
 /// `dmsetup status` of a thin-pool target: (metadata used, metadata total)
 /// in 4 KiB blocks and (data used, data total) in the pool's chunks.
@@ -509,87 +757,475 @@ pub(crate) fn thin_usage(sys: &Sys, lvm: &mut Value, dm: &[Value]) {
     }
 }
 
-/// The LVs `vgchange -ay` skipped (activation skip, `k` in `lv_attr`) that
-/// aren't active, activated read-only (`activation/read_only_volume_list`, so
-/// nothing about them changes) so the dump can read them; dropping the
-/// Activated lets them go again.  Only as root, and only where lvs runs.
-pub(crate) fn activate_skipped(sys: &Sys) -> Activated<'_> {
-    if !sys.privileged {
-        return Activated {
-            sys,
-            lvs: Vec::new(),
-        };
-    }
-    let Some(out) = sys.run(
-        "lvs",
-        &[
-            "--noheadings",
-            "--separator",
-            "|",
-            "-o",
-            "vg_name,lv_name,lv_attr",
-        ],
-    ) else {
-        return Activated {
-            sys,
-            lvs: Vec::new(),
-        };
-    };
-    let mut done = Vec::new();
-    for l in out.lines() {
-        let f: Vec<&str> = l.trim().split('|').collect();
-        let [vg, lv, attr] = f.as_slice() else {
-            continue;
-        };
-        let a: Vec<char> = attr.chars().collect();
-        if a.get(9) != Some(&'k') || a.get(4) == Some(&'a') {
-            continue;
-        }
-        let full = format!("{vg}/{lv}");
-        let cfg = format!("activation {{ read_only_volume_list = [ \"{full}\" ] }}");
-        if sys
-            .run(
-                "lvchange",
-                &[
-                    "--activate",
-                    "y",
-                    "--ignoreactivationskip",
-                    "--config",
-                    &cfg,
-                    &full,
-                ],
-            )
-            .is_some()
-        {
-            done.push(full);
-        } else {
-            sys.warn(format!("{full} has activation skip and couldn't be activated read-only for the dump (lvchange -ay -K failed): its content wasn't read"));
-        }
-    }
-    Activated { sys, lvs: done }
+// ---- activating inactive LVs ------------------------------------------------
+
+/// What `activate_inactive` asks lvs for, in `LvRow`'s order.
+const LVS_FIELDS: &str =
+    "vg_name,lv_name,lv_attr,lv_layout,pool_lv,origin,vg_attr,vg_lock_type,vg_systemid";
+
+/// A visible LV, as lvs lists it.
+#[derive(Debug, Clone)]
+struct LvRow {
+    vg: String,
+    lv: String,
+    attr: Vec<char>,
+    layout: String,
+    pool: String,
+    origin: String,
+    vg_attr: Vec<char>,
+    lock: String,
+    system_id: String,
 }
 
-/// The LVs `activate_skipped` activated, deactivated when dropped, by a
+impl LvRow {
+    fn full(&self) -> String {
+        format!("{}/{}", self.vg, self.lv)
+    }
+    /// No device-mapper device at all (`lv_attr`'s state): not one that is
+    /// suspended, or that lvs can't tell.
+    fn inactive(&self) -> bool {
+        self.attr.get(4) == Some(&'-')
+    }
+    fn skip(&self) -> bool {
+        self.attr.get(9) == Some(&'k')
+    }
+    fn is(&self, what: &str) -> bool {
+        self.layout.split(',').any(|w| w == what)
+    }
+    fn thin(&self) -> bool {
+        self.is("thin") && !self.is("pool") && self.attr.first() == Some(&'V')
+    }
+    /// Linear or striped, and nothing more (an origin of classic snapshots
+    /// or an external one, and an LV under pvmove, have other letters).
+    fn flat(&self) -> bool {
+        matches!(self.layout.as_str(), "linear" | "striped") && self.attr.first() == Some(&'-')
+    }
+}
+
+/// Every volume group's visible LVs; None where lvs doesn't run.
+fn lvs_rows(sys: &Sys) -> Option<Vec<LvRow>> {
+    let out = sys.run(
+        "lvs",
+        &["--noheadings", "--separator", "|", "-o", LVS_FIELDS],
+    )?;
+    Some(
+        out.lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('|').map(str::trim).collect();
+                let [vg, lv, attr, layout, pool, origin, vg_attr, lock, system_id] = f.as_slice()
+                else {
+                    return None;
+                };
+                Some(LvRow {
+                    vg: (*vg).into(),
+                    lv: (*lv).into(),
+                    attr: attr.chars().collect(),
+                    layout: (*layout).into(),
+                    pool: (*pool).into(),
+                    origin: (*origin).into(),
+                    vg_attr: vg_attr.chars().collect(),
+                    lock: (*lock).into(),
+                    system_id: (*system_id).into(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The volume groups Proxmox VE's storage.cfg gives as shared `lvm` storage
+/// (VG, storage ID): LVs on a SAN that another node of the cluster may be
+/// using, with no lock type of LVM's to say so.
+fn pve_shared(cfg: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // The section being read: its ID, its vgname, whether it's shared.
+    let mut cur: Option<(String, Option<String>, bool)> = None;
+    let mut end = |c: Option<(String, Option<String>, bool)>| {
+        if let Some((id, Some(vg), true)) = c {
+            out.push((vg, id));
+        }
+    };
+    for l in cfg.lines() {
+        if l.trim().is_empty() || l.trim_start().starts_with('#') {
+            continue;
+        }
+        if !l.starts_with(char::is_whitespace) {
+            end(cur.take());
+            cur = l
+                .split_once(':')
+                .filter(|(ty, _)| ty.trim() == "lvm")
+                .map(|(_, id)| (id.trim().to_string(), None, false));
+            continue;
+        }
+        let Some(c) = cur.as_mut() else { continue };
+        let mut w = l.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("vgname"), Some(v)) => c.1 = Some(v.to_string()),
+            (Some("shared"), v) => c.2 = matches!(v, None | Some("1" | "yes" | "on" | "true")),
+            _ => {}
+        }
+    }
+    end(cur);
+    out
+}
+
+/// Proxmox VE's word on shared volume groups: those its storage.cfg gives,
+/// or None on a Proxmox whose /etc/pve isn't mounted (pve-cluster isn't
+/// running), where nothing says.  Elsewhere, none.
+fn pve_shared_vgs(sys: &Sys) -> Option<Vec<(String, String)>> {
+    match sys.read("/etc/pve/storage.cfg") {
+        Some(t) => Some(pve_shared(&t)),
+        None if sys.exists("/var/lib/pve-cluster/config.db")
+            && !sys.exists("/etc/pve/.version") =>
+        {
+            None
+        }
+        None => Some(Vec::new()),
+    }
+}
+
+/// Why the LVs of a volume group with physical volumes PVS (paths) stay as
+/// they are, by the devices those are on: one it can't find, one that lies
+/// on a logical volume or a ZFS volume (a virtual machine's own volume
+/// group, as like as not), or, with --only-disk (ONLY), none on a disk of
+/// those.
+fn pvs_why(
+    devs: &[crate::blockdev::BlockDev],
+    vg: &str,
+    pvs: &[String],
+    only: &[String],
+) -> Option<String> {
+    let find = |p: &str| {
+        let node = p.strip_prefix("/dev/").unwrap_or(p);
+        let mapped = node.strip_prefix("mapper/");
+        devs.iter().find(|d| {
+            d.name == node
+                || (mapped.is_some() && d.dm_name.as_deref() == mapped)
+                || d.udev.links.iter().any(|l| l == p)
+        })
+    };
+    if pvs.is_empty() {
+        return Some(format!(
+            "what volume group {vg} is on couldn't be listed (pvs)"
+        ));
+    }
+    let mut chosen = only.is_empty();
+    for pv in pvs {
+        let Some(d) = find(pv) else {
+            return Some(format!(
+                "volume group {vg}'s physical volume {pv} isn't a device here"
+            ));
+        };
+        // Down its stack: slaves, and a partition's whole device.
+        let mut todo = vec![d.name.clone()];
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(n) = todo.pop() {
+            if seen.contains(&n) {
+                continue;
+            }
+            chosen |= only.contains(&n);
+            let Some(d) = devs.iter().find(|d| d.name == n) else {
+                seen.push(n);
+                continue;
+            };
+            if d.dm_uuid.as_deref().is_some_and(|u| u.starts_with("LVM-")) {
+                return Some(format!(
+                    "volume group {vg} lies on the logical volume {}",
+                    d.dm_name.as_deref().unwrap_or(&d.name)
+                ));
+            }
+            if let Some(z) = d.udev.links.iter().find(|l| l.starts_with("/dev/zvol/")) {
+                return Some(format!("volume group {vg} lies on the ZFS volume {z}"));
+            }
+            todo.extend(d.parent.iter().cloned());
+            todo.extend(d.slaves.iter().cloned());
+            seen.push(n);
+        }
+    }
+    (!chosen).then(|| format!("no disk of volume group {vg} is one --only-disk names"))
+}
+
+/// Why the dump leaves the inactive LVs of ROW's volume group alone, if it
+/// must, by what LVM says of the group.
+fn vg_why(sys: &Sys, row: &LvRow) -> Option<String> {
+    let vg = &row.vg;
+    let at = |i: usize| row.vg_attr.get(i).copied().unwrap_or('-');
+    let shared = "so they may be in use on another machine";
+    if !row.lock.is_empty() && row.lock != "none" {
+        return Some(format!(
+            "volume group {vg} has the lock type {}, {shared}",
+            row.lock
+        ));
+    }
+    if matches!(at(5), 'c' | 's') {
+        return Some(format!("volume group {vg} is a cluster's, {shared}"));
+    }
+    if at(2) == 'x' {
+        return Some(format!("volume group {vg} is exported"));
+    }
+    if at(3) == 'p' {
+        return Some(format!("volume group {vg} has a physical volume missing"));
+    }
+    if !row.system_id.is_empty() {
+        let mine = sys
+            .run("lvm", &["systemid"])
+            .and_then(|o| o.split_once(':').map(|(_, v)| v.trim().to_string()));
+        if mine.as_deref() != Some(row.system_id.as_str()) {
+            return Some(format!(
+                "volume group {vg} has the system ID {}, which isn't this system's",
+                row.system_id
+            ));
+        }
+    }
+    None
+}
+
+/// What failed in `activate_one`.
+enum NotActivated {
+    Lvchange,
+    SetRo,
+}
+
+/// The device node of LV `VG/LV`.
+fn node(full: &str) -> String {
+    let (vg, lv) = full.split_once('/').unwrap_or((full, ""));
+    format!("/dev/mapper/{}", crate::load::rawvol::mapper_name(vg, lv))
+}
+
+/// Activates R read-only.  A linear or striped LV with a table that is
+/// (`activation/read_only_volume_list`).  Not a thin one: LVM then loads
+/// its pool's table read-only as well, which the kernel refuses ("thin-pool:
+/// target type may not be included in a read-only table"; LVM 2.03.31,
+/// Linux 7.2), so it is activated plainly and its device set read-only at
+/// once, and let go again where that fails.
+fn activate_one(sys: &Sys, r: &LvRow) -> Result<(), NotActivated> {
+    let full = r.full();
+    let cfg = format!("activation {{ read_only_volume_list = [ \"{full}\" ] }}");
+    let mut a = vec!["--activate", "y"];
+    if r.skip() {
+        a.push("--ignoreactivationskip");
+    }
+    if !r.thin() {
+        a.extend(["--config", &cfg]);
+    }
+    a.push(&full);
+    if sys.run("lvchange", &a).is_none() {
+        return Err(NotActivated::Lvchange);
+    }
+    if r.thin() && sys.run("blockdev", &["--setro", &node(&full)]).is_none() {
+        deactivate(sys, &[full], &[]);
+        return Err(NotActivated::SetRo);
+    }
+    Ok(())
+}
+
+/// The inactive LVs (stopped Proxmox guests', whose autoactivation is off;
+/// those with activation skip, `k` in `lv_attr`; a qube's) activated
+/// read-only (`activate_one`) so the dump can read
+/// them; dropping the Activated lets them go again.  Only as root, and only
+/// where lvs runs; only thin, linear and striped ones.  A list taken before
+/// the first of them is activated, so a volume group that lies on one (a
+/// virtual machine's) is never touched, nor is any other on an LV or a ZFS
+/// volume.  Left alone too, as `Activated::left` says: what may be in use
+/// on another machine (a lock type, a cluster's group, one Proxmox gives as
+/// shared), an exported or partial group, another system's, and, with
+/// --only-disk (ONLY), a group with no disk of those.  Not a Qubes volatile
+/// volume, meant to be empty.
+///
+/// A thin LV brings its pool up with it, read-write, as any activation does
+/// (`thin_check` runs), and a pool nothing else uses goes with the last LV
+/// deactivated; one that doesn't is deactivated here.
+pub(crate) fn activate_inactive<'a>(
+    sys: &'a Sys,
+    only: &[String],
+    qubes: Option<&Value>,
+    dom0: bool,
+) -> Activated<'a> {
+    let mut act = Activated {
+        sys,
+        lvs: Vec::new(),
+        skips: Vec::new(),
+        thins: Vec::new(),
+        failed: Vec::new(),
+        left: std::collections::BTreeMap::new(),
+        listed: None,
+        pools: Vec::new(),
+    };
+    if !sys.privileged {
+        return act;
+    }
+    let Some(rows) = lvs_rows(sys) else {
+        return act;
+    };
+    act.listed = Some(rows.iter().map(|r| r.vg.clone()).collect());
+    let mut wanted: Vec<&LvRow> = Vec::new();
+    for r in rows
+        .iter()
+        .filter(|r| r.inactive() && !is_volatile(qubes, dom0, &r.vg, &r.lv))
+    {
+        let external = r.thin()
+            && !r.origin.is_empty()
+            && !rows
+                .iter()
+                .any(|o| o.vg == r.vg && o.lv == r.origin && o.is("thin"));
+        if external {
+            act.left.insert(
+                r.full(),
+                format!("{} has the external origin {}", r.full(), r.origin),
+            );
+        } else if r.thin() || r.flat() {
+            wanted.push(r);
+        } else if !r.is("pool") {
+            act.left.insert(
+                r.full(),
+                "it activates only plain thin, linear and striped LVs".into(),
+            );
+        }
+    }
+    if wanted.is_empty() {
+        return act;
+    }
+    let devs = crate::blockdev::scan(sys);
+    let pvs: Vec<(String, String)> = sys
+        .run(
+            "pvs",
+            &["--noheadings", "--separator", "|", "-o", "vg_name,pv_name"],
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('|'))
+        .map(|(v, p)| {
+            let p = p.trim();
+            let real = sys.readlink(p).unwrap_or_default();
+            let node = real.rsplit('/').next().filter(|n| !n.is_empty());
+            let dev = node.map_or_else(|| p.to_string(), |n| format!("/dev/{n}"));
+            (v.trim().to_string(), dev)
+        })
+        .collect();
+    let pve = pve_shared_vgs(sys);
+    let mut whys: std::collections::BTreeMap<&str, Option<String>> =
+        std::collections::BTreeMap::new();
+    for r in wanted {
+        let why = whys
+            .entry(&r.vg)
+            .or_insert_with(|| {
+                let of: Vec<String> = pvs
+                    .iter()
+                    .filter(|(v, _)| *v == r.vg)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                vg_why(sys, r)
+                    .or_else(|| {
+                        let (_, id) = pve.iter().flatten().find(|(v, _)| *v == r.vg)?;
+                        Some(format!("volume group {} is Proxmox's shared storage {id} (/etc/pve/storage.cfg), so they may be in use on another machine", r.vg))
+                    })
+                    .or_else(|| pvs_why(&devs, &r.vg, &of, only))
+            })
+            .clone()
+            // (A thin pool is never shared.)
+            .or_else(|| {
+                (pve.is_none() && !r.thin()).then(|| format!("this is Proxmox VE and /etc/pve isn't mounted, so nothing says whether volume group {} is shared with another machine", r.vg))
+            });
+        let full = r.full();
+        if let Some(w) = why {
+            act.left.insert(full, w);
+            continue;
+        }
+        if r.thin()
+            && rows
+                .iter()
+                .any(|p| p.vg == r.vg && p.lv == r.pool && p.inactive())
+        {
+            let pool = (r.vg.clone(), r.pool.clone());
+            if !act.pools.contains(&pool) {
+                act.pools.push(pool);
+            }
+        }
+        let opt = if r.skip() { "-ay -K" } else { "-ay" };
+        let failed = match activate_one(sys, r) {
+            Ok(()) => {
+                if r.skip() {
+                    act.skips.push(full.clone());
+                }
+                if r.thin() {
+                    act.thins.push(full.clone());
+                }
+                act.lvs.push(full);
+                continue;
+            }
+            Err(NotActivated::Lvchange) => format!("lvchange {opt} failed"),
+            Err(NotActivated::SetRo) => "blockdev --setro failed".to_string(),
+        };
+        let what = if r.skip() {
+            "has activation skip"
+        } else {
+            "isn't active"
+        };
+        sys.warn(format!("{full} {what} and couldn't be activated read-only for the dump ({failed}): its content wasn't read, and bko-holt load refuses this layout without --accept-empty {full}"));
+        act.failed.push(full);
+    }
+    act
+}
+
+/// The LVs `activate_inactive` activated, deactivated when dropped, by a
 /// panic's unwind too.  Drop it before taking `sys.warnings()`, so the
 /// warnings of a deactivation that fails are kept.
 #[must_use]
 pub(crate) struct Activated<'a> {
     sys: &'a Sys,
-    lvs: Vec<String>,
+    pub(crate) lvs: Vec<String>,
+    /// Those of them with activation skip.
+    skips: Vec<String>,
+    /// The thin ones of them, whose devices were set read-only.
+    thins: Vec<String>,
+    /// Those it couldn't activate (each warned of), as `VG/LV`.
+    failed: Vec<String>,
+    /// Those it left as they are, and why.
+    left: std::collections::BTreeMap<String, String>,
+    /// The volume groups lvs listed an LV of, where it ran.
+    listed: Option<std::collections::BTreeSet<String>>,
+    /// The thin pools (VG, LV) that weren't active, and that activating a
+    /// thin LV brought up.
+    pools: Vec<(String, String)>,
 }
 
 impl Drop for Activated<'_> {
     fn drop(&mut self) {
-        deactivate(self.sys, &self.lvs);
+        deactivate(self.sys, &self.lvs, &self.thins);
+        // A pool goes with its last thin LV.  One that didn't (its wrapper
+        // was made), and that nothing has begun to use, is let go here.
+        if self.pools.is_empty() {
+            return;
+        }
+        let Some(rows) = lvs_rows(self.sys) else {
+            return;
+        };
+        let left: Vec<String> = self
+            .pools
+            .iter()
+            .filter(|(vg, p)| {
+                let up = |r: &LvRow| r.vg == *vg && !r.inactive();
+                rows.iter().any(|r| up(r) && r.lv == *p)
+                    && !rows.iter().any(|r| up(r) && r.pool == *p)
+            })
+            .map(|(vg, p)| format!("{vg}/{p}"))
+            .collect();
+        deactivate(self.sys, &left, &[]);
     }
 }
 
-fn deactivate(sys: &Sys, lvs: &[String]) {
+/// Lets LVS go.  One of THINS that stays (something opened it since) is set
+/// read-write again: its device was only read-only for the dump.
+fn deactivate(sys: &Sys, lvs: &[String], thins: &[String]) {
     for full in lvs {
         if sys.run("lvchange", &["--activate", "n", full]).is_none() {
             sys.warn(format!(
                 "{full}: activated read-only for the dump, and `lvchange -an` failed after it"
             ));
+            if thins.contains(full) && sys.run("blockdev", &["--setrw", &node(full)]).is_none() {
+                sys.warn(format!(
+                    "{full}: its device stays read-only (blockdev --setrw failed)"
+                ));
+            }
         }
     }
 }
@@ -739,6 +1375,22 @@ pub(crate) fn product(os_id: Option<&str>, version_id: Option<&str>) -> Option<S
 
 #[cfg(test)]
 pub(crate) mod sample {
+    /// `activate_inactive`'s two listings.
+    pub(crate) const LVS: &str = "lvs --noheadings --separator | -o vg_name,lv_name,lv_attr,lv_layout,pool_lv,origin,vg_attr,vg_lock_type,vg_systemid";
+    pub(crate) const PVS: &str = "pvs --noheadings --separator | -o vg_name,pv_name";
+
+    /// A line of `LVS`'s output, of a plain volume group.
+    pub(crate) fn lvs(
+        vg: &str,
+        lv: &str,
+        attr: &str,
+        layout: &str,
+        pool: &str,
+        origin: &str,
+    ) -> String {
+        format!("  {vg}|{lv}|{attr}|{layout}|{pool}|{origin}|wz--n-||\n")
+    }
+
     /// qubes.xml as Qubes 4.3.2 writes it (shortened to three qubes; its
     /// layout from the Q0/Q1 guest).
     pub(crate) const XML: &str = r#"<?xml version='1.0' encoding='utf-8'?>
@@ -863,6 +1515,79 @@ mod tests {
         );
     }
 
+    /// What counts as an LV nothing read: a visible one without a device;
+    /// not a pool, a hidden LV, a classic snapshot's link, one with a device
+    /// (by its UUID, or by name in a dump without one), an empty thin LV,
+    /// nor the LVs of a group that lies in a raw volume.
+    #[test]
+    fn inactive() {
+        let lvm = crate::json::parse(
+            r#"{"volume_groups": [
+            {"name": "vg", "extent_size_bytes": 4194304,
+             "physical_volumes": [{"name": "pv0", "device": "sda1"}],
+             "logical_volumes": [
+              {"name": "pool", "id": "p", "status": ["VISIBLE"], "data_used_bytes": 65536, "segments": [{"type": "thin-pool"}]},
+              {"name": "pool_tdata", "id": "d", "status": ["READ"], "segments": [{"type": "striped"}]},
+              {"name": "cpool", "id": "c", "status": ["VISIBLE"], "segments": [{"type": "cache-pool"}]},
+              {"name": "snapshot0", "id": "s0", "status": ["VISIBLE"], "segments": [{"type": "snapshot"}]},
+              {"name": "idle", "id": "i", "status": ["VISIBLE"], "segments": [{"type": "thin", "thin_pool": "pool", "extent_count": 256}]},
+              {"name": "snap", "id": "n", "status": ["VISIBLE"], "flags": ["ACTIVATION_SKIP"], "segments": [{"type": "thin", "thin_pool": "pool", "origin": "idle", "extent_count": 256}]},
+              {"name": "fresh", "id": "f", "status": ["VISIBLE"], "mapped_bytes": 0, "segments": [{"type": "thin", "thin_pool": "pool", "extent_count": 1}]},
+              {"name": "none", "id": "o", "status": ["VISIBLE"], "segments": [{"type": "thin", "thin_pool": "empty", "extent_count": 1}]},
+              {"name": "empty", "id": "e", "status": ["VISIBLE"], "data_used_bytes": 0, "segments": [{"type": "thin-pool"}]},
+              {"name": "lin", "id": "l", "status": ["VISIBLE"], "segments": [{"type": "striped", "extent_count": 2}, {"type": "striped", "extent_count": 3}]},
+              {"name": "up", "id": "u", "status": ["VISIBLE"], "segments": [{"type": "striped", "extent_count": 2}]},
+              {"name": "old", "id": "w", "status": ["VISIBLE"], "segments": [{"type": "striped", "extent_count": 2}]},
+              {"name": "vm-x-volatile", "id": "v", "status": ["VISIBLE"], "segments": [{"type": "thin", "thin_pool": "pool", "extent_count": 1}]}
+             ]},
+            {"name": "guest", "extent_size_bytes": 4194304,
+             "physical_volumes": [{"name": "pv0", "device": "dm-4"}],
+             "logical_volumes": [{"name": "root", "id": "g", "status": ["VISIBLE"], "segments": [{"type": "striped", "extent_count": 2}]}]}
+            ]}"#,
+        )
+        .unwrap();
+        let dms = crate::json::parse(
+            r#"[
+            {"name": "dm-1", "dm": {"vg": "vg", "lv": "up", "lv_uuid": "u"}},
+            {"name": "dm-2", "dm": {"vg": "vg", "lv": "old"}},
+            {"name": "dm-3", "dm": {"vg": "vg", "lv": "lin", "lv_uuid": "other"}},
+            {"name": "dm-5", "dm": {"vg": "vg", "lv": "idle", "lv_uuid": "i", "lv_layer": "real"}},
+            {"name": "dm-4", "dm": {"vg": "vg", "lv": "disk", "lv_uuid": "k"}, "raw_volume": {"image": "x"}}
+            ]"#,
+        )
+        .unwrap();
+        let dm = dms.as_array().unwrap();
+        let names = |dom0: bool| -> Vec<String> {
+            inactive_lvs(&lvm, dm, None, dom0)
+                .iter()
+                .map(|l| format!("{}/{} {} {} {}", l.vg, l.lv, l.kind, l.bytes >> 20, l.skip))
+                .collect()
+        };
+        let mut want = vec![
+            "vg/idle thin 1024 false",
+            "vg/snap thin 1024 true",
+            "vg/lin striped 20 false",
+        ];
+        assert_eq!(names(true), want);
+        // The name alone, on a system that isn't Qubes, says nothing.
+        want.push("vg/vm-x-volatile thin 4 false");
+        assert_eq!(names(false), want);
+    }
+
+    /// qubes.xml's word on a volatile volume before the name's.
+    #[test]
+    fn volatile_volumes() {
+        let q = parse_xml(
+            "<domains><domain class=\"AppVM\"><properties><property name=\"name\">a</property></properties><volume-config><volume name='volatile' vid='vg/vm-a-volatile'/><volume name='private' vid='vg/vm-b-volatile'/></volume-config></domain></domains>",
+        );
+        assert!(is_volatile(Some(&q), false, "vg", "vm-a-volatile"));
+        assert!(!is_volatile(Some(&q), true, "vg", "vm-b-volatile"));
+        assert!(is_volatile(Some(&q), true, "vg", "vm-gone-volatile"));
+        assert!(is_volatile(None, true, "vg", "vm-a-volatile"));
+        assert!(!is_volatile(None, false, "vg", "vm-a-volatile"));
+        assert!(!is_volatile(None, true, "vg", "scratch-volatile"));
+    }
+
     #[test]
     fn xen_boot() {
         let e = xen_entries(sample::GRUB_CFG);
@@ -906,50 +1631,520 @@ mod tests {
         assert_eq!(product(Some("fedora"), Some("44")), None);
     }
 
+    /// A system of one disk whose partition sda1 is VG vg's PV, with
+    /// RUNNER's answers (pvs answered with vg on sda1).
+    fn lvm_sys(
+        tag: &str,
+        runner: crate::sys::FakeRunner,
+        root: bool,
+    ) -> (crate::testutil::Tree, Sys) {
+        let t = crate::testutil::Tree::new(tag);
+        let img = vec![0u8; 1 << 20];
+        t.disk("sda", "8:0", &img, 512)
+            .partition("sda", "sda1", "8:1", 1, 64, 512, &img)
+            .disk("sdb", "8:16", &img, 512);
+        let mut runner = runner;
+        runner
+            .answers
+            .entry(sample::PVS.into())
+            .or_insert_with(|| "  vg|/dev/sda1\n".into());
+        let s = Sys::new(t.root(), Box::new(runner), root);
+        (t, s)
+    }
+
+    /// The lvchange that activates FULL: a thin LV's has no list.
+    fn on(full: &str, skip: bool, thin: bool) -> String {
+        format!(
+            "lvchange --activate y {}{}{full}",
+            if skip { "--ignoreactivationskip " } else { "" },
+            if thin {
+                String::new()
+            } else {
+                format!("--config activation {{ read_only_volume_list = [ \"{full}\" ] }} ")
+            }
+        )
+    }
+
     #[test]
     fn activated_until_dropped() {
         use crate::sys::FakeRunner;
-        let lvs = "lvs --noheadings --separator | -o vg_name,lv_name,lv_attr";
-        let on = "lvchange --activate y --ignoreactivationskip --config activation { read_only_volume_list = [ \"vg/lv\" ] } vg/lv";
         let failed =
             vec!["vg/lv: activated read-only for the dump, and `lvchange -an` failed after it"];
-        let t = crate::testutil::Tree::new("qubes-activated");
         // Skipped and inactive (k at 9, no a at 4): activated, and
         // deactivated when the Activated goes.
         let r = || {
             FakeRunner::default()
                 .with(
-                    lvs,
-                    "  vg|lv|Vwi---tz-k\n  vg|on|Vwi-a-tz-k\n  vg|plain|Vwi---tz--\n",
+                    sample::LVS,
+                    &(sample::lvs("vg", "lv", "Vwi---tz-k", "thin,sparse", "p", "")
+                        + &sample::lvs("vg", "on", "Vwi-a-tz-k", "thin,sparse", "p", "")
+                        + &sample::lvs("vg", "p", "twi-aotz--", "thin,pool", "", "")),
                 )
-                .with(on, "")
+                .with(&on("vg/lv", true, true), "")
+                .with("blockdev --setro /dev/mapper/vg-lv", "")
+                .with("blockdev --setrw /dev/mapper/vg-lv", "")
         };
-        let s = Sys::new(
-            t.root(),
-            Box::new(r().with("lvchange --activate n vg/lv", "")),
+        let (_t, s) = lvm_sys(
+            "qubes-activated-1",
+            r().with("lvchange --activate n vg/lv", ""),
             true,
         );
-        drop(activate_skipped(&s));
+        drop(activate_inactive(&s, &[], None, false));
         assert!(s.warnings().is_empty(), "{:?}", s.warnings());
         // The -an fails: said at the drop, not before.
-        let s = Sys::new(t.root(), Box::new(r()), true);
-        let a = activate_skipped(&s);
+        let r2 = r();
+        let calls = r2.calls.clone();
+        let (_t, s) = lvm_sys("qubes-activated-2", r2, true);
+        let a = activate_inactive(&s, &[], None, false);
         assert_eq!(a.lvs, vec!["vg/lv"]);
         assert!(s.warnings().is_empty(), "{:?}", s.warnings());
         drop(a);
         assert_eq!(s.warnings(), failed);
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == "blockdev --setrw /dev/mapper/vg-lv")
+        );
         // A panic while it is held: the unwind deactivates too.
-        let s = Sys::new(t.root(), Box::new(r()), true);
+        let (_t, s) = lvm_sys("qubes-activated-3", r(), true);
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _a = activate_skipped(&s);
+            let _a = activate_inactive(&s, &[], None, false);
             panic!("in the dump");
         }));
         assert!(got.is_err());
         assert_eq!(s.warnings(), failed);
+        // The -an fails and the device can't be set read-write: said.
+        let mut no_rw = r();
+        no_rw.answers.retain(|k, _| !k.contains("--setrw"));
+        let (_t, s) = lvm_sys("qubes-activated-5", no_rw, true);
+        drop(activate_inactive(&s, &[], None, false));
+        assert_eq!(s.warnings()[0], failed[0]);
+        assert_eq!(
+            s.warnings()[1],
+            "vg/lv: its device stays read-only (blockdev --setrw failed)"
+        );
+        // The device can't be set read-only: let go at once, as failed.
+        let mut no_ro = r().with("lvchange --activate n vg/lv", "");
+        no_ro.answers.retain(|k, _| !k.contains("--setro"));
+        let calls = no_ro.calls.clone();
+        let (_t, s) = lvm_sys("qubes-activated-6", no_ro, true);
+        let a = activate_inactive(&s, &[], None, false);
+        assert!(a.lvs.is_empty() && a.thins.is_empty());
+        assert_eq!(a.failed, vec!["vg/lv"]);
+        drop(a);
+        assert_eq!(
+            calls
+                .borrow()
+                .iter()
+                .filter(|c| c.as_str() == "lvchange --activate n vg/lv")
+                .count(),
+            1
+        );
+        assert_eq!(
+            s.warnings(),
+            vec![
+                "vg/lv has activation skip and couldn't be activated read-only for the dump (blockdev --setro failed): its content wasn't read, and bko-holt load refuses this layout without --accept-empty vg/lv"
+            ]
+        );
         // Not root: nothing activated, nothing to let go.
-        let s = Sys::new(t.root(), Box::new(r()), false);
-        drop(activate_skipped(&s));
+        let (_t, s) = lvm_sys("qubes-activated-4", r(), false);
+        drop(activate_inactive(&s, &[], None, false));
         assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    }
+
+    /// Plain thin, linear and striped LVs are activated too, one by one,
+    /// and what is neither is left, each with its reason.  A pool that was
+    /// down goes down again, and stays up when something began to use it.
+    #[test]
+    fn activates_plain_ones() {
+        use crate::sys::FakeRunner;
+        let rows = |pool: &str, other: &str| {
+            [
+                ("pool", pool, "thin,pool", "", ""),
+                ("vm-100-disk-0", "Vwi---tz--", "thin,sparse", "pool", ""),
+                ("vm-101-disk-0", other, "thin,sparse", "pool", ""),
+                ("lin", "-wi-------", "linear", "", ""),
+                ("str", "-wi-------", "striped", "", ""),
+                ("bad", "-wi-------", "linear", "", ""),
+                ("sus", "-wi-s-----", "linear", "", ""),
+                ("up", "-wi-ao----", "linear", "", ""),
+                ("ext", "ori-------", "linear", "", ""),
+                ("of-ext", "Vwi---tz--", "thin,sparse", "pool", "ext"),
+                ("r1", "rwi---r---", "raid,raid1", "", ""),
+                ("c", "Cwi---C---", "cache", "", ""),
+                ("vd", "vwi---v---", "vdo", "", ""),
+                ("orig", "owi-------", "linear", "", ""),
+                ("snap", "swi---s---", "linear", "", "orig"),
+                ("part", "-wi-----p-", "linear", "", ""),
+            ]
+            .iter()
+            .map(|(n, a, l, p, o)| sample::lvs("vg", n, a, l, p, o))
+            .collect::<String>()
+        };
+        let runner = |rows: &str| {
+            let mut r = FakeRunner::default()
+                .with(sample::LVS, rows)
+                .with("blockdev --setro /dev/mapper/vg-vm--100--disk--0", "");
+            for l in ["vm-100-disk-0", "lin", "str", "part"] {
+                r = r
+                    .with(&on(&format!("vg/{l}"), false, l.starts_with("vm-")), "")
+                    .with(&format!("lvchange --activate n vg/{l}"), "");
+            }
+            r
+        };
+        let r = runner(&rows("twi---tz--", "Vwi-a-tz--"));
+        let calls = r.calls.clone();
+        let (_t, s) = lvm_sys("qubes-plain-1", r, true);
+        let a = activate_inactive(&s, &[], None, false);
+        assert_eq!(
+            a.lvs,
+            vec!["vg/vm-100-disk-0", "vg/lin", "vg/str", "vg/part"]
+        );
+        assert_eq!(a.failed, vec!["vg/bad"]);
+        assert_eq!(
+            a.left.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "vg/c",
+                "vg/ext",
+                "vg/of-ext",
+                "vg/orig",
+                "vg/r1",
+                "vg/snap",
+                "vg/vd"
+            ]
+        );
+        assert_eq!(a.left["vg/of-ext"], "vg/of-ext has the external origin ext");
+        assert_eq!(
+            s.warnings(),
+            vec![
+                "vg/bad isn't active and couldn't be activated read-only for the dump (lvchange -ay failed): its content wasn't read, and bko-holt load refuses this layout without --accept-empty vg/bad"
+            ]
+        );
+        drop(a);
+        // The pool (still listed as down) isn't touched.
+        let off: Vec<String> = calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("lvchange --activate n"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            off,
+            vec![
+                "lvchange --activate n vg/vm-100-disk-0",
+                "lvchange --activate n vg/lin",
+                "lvchange --activate n vg/str",
+                "lvchange --activate n vg/part"
+            ]
+        );
+        assert_eq!(s.warnings().len(), 1, "{:?}", s.warnings());
+        // lvs at the drop: the pool is up, and nothing in it is.
+        let pool = |tag: &str, other: &str| {
+            let r = FakeRunner::default()
+                .with(sample::LVS, &rows("twi-a-tz--", other))
+                .with("lvchange --activate n vg/pool", "");
+            let calls = r.calls.clone();
+            let (_t, s) = lvm_sys(tag, r, true);
+            drop(Activated {
+                sys: &s,
+                lvs: vec![],
+                skips: vec![],
+                thins: vec![],
+                failed: vec![],
+                left: std::collections::BTreeMap::new(),
+                listed: None,
+                pools: vec![("vg".into(), "pool".into())],
+            });
+            assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == "lvchange --activate n vg/pool")
+        };
+        assert!(pool("qubes-plain-2", "Vwi---tz--"));
+        assert!(!pool("qubes-plain-3", "Vwi-a-tz--"));
+        // A volatile volume of Qubes isn't activated.
+        let q = parse_xml(
+            "<domains><domain class=\"AppVM\"><properties><property name=\"name\">a</property></properties><volume-config><volume name='volatile' vid='vg/vol'/></volume-config></domain></domains>",
+        );
+        let (_t, s) = lvm_sys(
+            "qubes-plain-4",
+            FakeRunner::default().with(
+                sample::LVS,
+                &sample::lvs("vg", "vol", "Vwi---tz--", "thin,sparse", "pool", ""),
+            ),
+            true,
+        );
+        let a = activate_inactive(&s, &[], Some(&q), true);
+        assert!(a.lvs.is_empty() && a.left.is_empty() && s.warnings().is_empty());
+    }
+
+    /// The volume groups whose inactive LVs stay as they are, and why.
+    #[test]
+    fn left_alone() {
+        use crate::sys::FakeRunner;
+        let row = |vg_attr: &str, lock: &str, id: &str| {
+            format!("  vg|lv|-wi-------|linear|||{vg_attr}|{lock}|{id}\n")
+        };
+        let why = |tag: &str, row: &str, pvs: Option<&str>, only: &[&str], cfg: Option<&str>| {
+            let mut r = FakeRunner::default()
+                .with(sample::LVS, row)
+                .with(&on("vg/lv", false, false), "")
+                .with("lvchange --activate n vg/lv", "")
+                .with("lvm systemid", "  system ID: here\n");
+            if let Some(p) = pvs {
+                r = r.with(sample::PVS, p);
+            }
+            let (t, s) = lvm_sys(tag, r, true);
+            // dm-3: a guest's disk vg/disk with PV; dm-4: LUKS on sda1.
+            t.disk("dm-3", "253:3", &[0u8; 4096], 512)
+                .file("/sys/block/dm-3/dm/name", "vg0-disk\n")
+                .file("/sys/block/dm-3/dm/uuid", "LVM-aaaa\n")
+                .file("/sys/block/dm-3/slaves/sda1", "")
+                .disk("dm-4", "253:4", &[0u8; 4096], 512)
+                .file("/sys/block/dm-4/dm/name", "luks-x\n")
+                .file("/sys/block/dm-4/dm/uuid", "CRYPT-LUKS2-x\n")
+                .file("/sys/block/dm-4/slaves/sda1", "")
+                .disk("dm-5", "253:5", &[0u8; 4096], 512)
+                .file("/sys/block/dm-5/dm/name", "luks-in-vm\n")
+                .file("/sys/block/dm-5/dm/uuid", "CRYPT-LUKS2-y\n")
+                .file("/sys/block/dm-5/slaves/dm-3", "")
+                .disk("zd0", "230:0", &[0u8; 4096], 512)
+                .file("/run/udev/data/b230:0", "S:zvol/rpool/data/vm-1-disk-0\n");
+            match cfg {
+                Some("") => {
+                    t.file("/var/lib/pve-cluster/config.db", "");
+                }
+                Some(c) => {
+                    t.file("/etc/pve/storage.cfg", c);
+                }
+                None => {}
+            }
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let a = activate_inactive(&s, &only, None, false);
+            let left = a.left.get("vg/lv").cloned();
+            assert_eq!(a.lvs.is_empty(), left.is_some());
+            drop(a);
+            assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+            left
+        };
+        let plain = row("wz--n-", "", "");
+        for (tag, row, want) in [
+            ("ql-1", plain.clone(), None),
+            ("ql-2", row("wz--n-", "none", "here"), None),
+            (
+                "ql-3",
+                row("wz--ns", "sanlock", ""),
+                Some(
+                    "volume group vg has the lock type sanlock, so they may be in use on another machine",
+                ),
+            ),
+            (
+                "ql-4",
+                row("wz--nc", "", ""),
+                Some("volume group vg is a cluster's, so they may be in use on another machine"),
+            ),
+            (
+                "ql-5",
+                row("wzx-n-", "", ""),
+                Some("volume group vg is exported"),
+            ),
+            (
+                "ql-6",
+                row("wz-pn-", "", ""),
+                Some("volume group vg has a physical volume missing"),
+            ),
+            (
+                "ql-7",
+                row("wz--n-", "", "there"),
+                Some("volume group vg has the system ID there, which isn't this system's"),
+            ),
+        ] {
+            assert_eq!(why(tag, &row, None, &[], None).as_deref(), want, "{tag}");
+        }
+        for (tag, pvs, only, want) in [
+            ("ql-10", "  vg|/dev/mapper/luks-x\n", &["sda"][..], None),
+            ("ql-11", "  vg|/dev/sda1\n  vg|/dev/sdb\n", &["sdb"], None),
+            (
+                "ql-12",
+                "  vg|/dev/mapper/luks-x\n",
+                &["sdb"],
+                Some("no disk of volume group vg is one --only-disk names"),
+            ),
+            (
+                "ql-13",
+                "  vg|/dev/mapper/vg0-disk\n",
+                &[],
+                Some("volume group vg lies on the logical volume vg0-disk"),
+            ),
+            (
+                "ql-14",
+                "  vg|/dev/mapper/luks-in-vm\n",
+                &["sda"],
+                Some("volume group vg lies on the logical volume vg0-disk"),
+            ),
+            (
+                "ql-15",
+                "  vg|/dev/zd0\n",
+                &[],
+                Some("volume group vg lies on the ZFS volume /dev/zvol/rpool/data/vm-1-disk-0"),
+            ),
+            (
+                "ql-16",
+                "  vg|/dev/sdz\n",
+                &[],
+                Some("volume group vg's physical volume /dev/sdz isn't a device here"),
+            ),
+            (
+                "ql-17",
+                "  other|/dev/sda1\n",
+                &[],
+                Some("what volume group vg is on couldn't be listed (pvs)"),
+            ),
+        ] {
+            assert_eq!(
+                why(tag, &plain, Some(pvs), only, None).as_deref(),
+                want,
+                "{tag}"
+            );
+        }
+        let cfg = "dir: local\n\tpath /var/lib/vz\n\nlvm: san\n\tvgname vg\n\tcontent images\n\tshared 1\n";
+        assert_eq!(
+            why("ql-20", &plain, None, &[], Some(cfg)).as_deref(),
+            Some(
+                "volume group vg is Proxmox's shared storage san (/etc/pve/storage.cfg), so they may be in use on another machine"
+            )
+        );
+        assert_eq!(
+            why("ql-21", &plain, None, &[], Some("lvm: l\n\tvgname vg\n")),
+            None
+        );
+        assert!(
+            why("ql-22", &plain, None, &[], Some(""))
+                .unwrap()
+                .starts_with("this is Proxmox VE and /etc/pve isn't mounted")
+        );
+    }
+
+    #[test]
+    fn pve_storage_cfg() {
+        let cfg = "lvm: a\n\tvgname v1\n\tshared 1\n\nlvmthin: b\n\tvgname v2\n\tthinpool p\n# lvm: x\nlvm: c\n\tvgname v3\n\tshared 0\n\nnfs: n\n\tshared 1\nlvm: d\n\tshared\n\tvgname v4\n";
+        assert_eq!(
+            pve_shared(cfg),
+            vec![("v1".into(), "a".into()), ("v4".into(), "d".into())]
+        );
+        assert!(pve_shared("").is_empty());
+    }
+
+    /// A warning per group and reason, with the group's reason in it: one
+    /// lvs doesn't list, a shared one; and the raw volumes the dump
+    /// activated, but for those with activation skip that are raw anyway.
+    #[test]
+    fn inactive_warnings() {
+        let t = crate::testutil::Tree::new("qubes-inactive-warn");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), false);
+        let l = |vg: &str, lv: &str| InactiveLv {
+            vg: vg.into(),
+            lv: lv.into(),
+            bytes: 1 << 30,
+            kind: "striped".into(),
+            skip: false,
+            origin: None,
+        };
+        let a = Activated {
+            sys: &s,
+            lvs: vec![],
+            skips: vec!["vg/rev".into()],
+            thins: vec![],
+            failed: vec!["vg/f".into()],
+            left: [("san/d".to_string(), "R".to_string())].into(),
+            listed: Some(["san".to_string(), "vg".to_string()].into()),
+            pools: vec![],
+        };
+        warn_inactive(
+            &s,
+            &[l("vg", "f"), l("vg", "x"), l("san", "d"), l("far", "y")],
+            &a,
+        );
+        let w = s.warnings();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].contains("far/y (1 GiB); the dump left them alone, as lvs doesn't list volume group far (another system's ID"), "{w:?}");
+        assert!(
+            w[1].contains("san/d (1 GiB); the dump left them alone, as R; activate them"),
+            "{w:?}"
+        );
+        assert!(w[2].contains("vg/x (1 GiB); activate them"), "{w:?}");
+        let dms = crate::json::parse(
+            r#"[{"size_bytes": 1073741824, "dm": {"vg": "vg", "lv": "a"}, "raw_volume": {"why": "it wasn't active, so no backup of files has its ext4", "activated": true}},
+                {"size_bytes": 1073741824, "dm": {"vg": "vg", "lv": "rev"}, "raw_volume": {"why": "a thin snapshot of vg/a", "activated": true}},
+                {"size_bytes": 1073741824, "dm": {"vg": "vg", "lv": "b"}, "raw_volume": {"why": "the origin of thin snapshots"}}]"#,
+        )
+        .unwrap();
+        warn_activated(&s, dms.as_array().unwrap(), &a);
+        assert_eq!(
+            s.warnings()[3],
+            "LVM: not active, so activated read-only for the dump and let go after it: vg/a (1 GiB): each is a raw volume, whose image the backup must hold at its path in storage.backup_sources, so it must be active when the backup is made too (lvchange -ay); a restore from a backup without it fails"
+        );
+    }
+
+    /// What the dump activated is raw whatever it holds, but swap; an active
+    /// LV's unmounted filesystem isn't; `unmark` takes ABRoot's back.
+    #[test]
+    fn activated_are_raw() {
+        let lvm = crate::json::parse(
+            r#"{"volume_groups": [{"name": "vg", "logical_volumes": [
+              {"name": "ct", "status": ["VISIBLE"], "segments": [{"type": "thin", "thin_pool": "p"}]},
+              {"name": "lin", "status": ["VISIBLE"], "segments": [{"type": "striped"}]},
+              {"name": "sw", "status": ["VISIBLE"], "segments": [{"type": "striped"}]},
+              {"name": "up", "status": ["VISIBLE"], "segments": [{"type": "striped"}]},
+              {"name": "pv", "status": ["VISIBLE"], "flags": ["ACTIVATION_SKIP"], "segments": [{"type": "striped"}]}
+            ]}]}"#,
+        )
+        .unwrap();
+        let dm = |n: &str, lv: &str, ty: &str| {
+            format!(
+                r#"{{"name": "{n}", "dm": {{"target": "lvm", "vg": "vg", "lv": "{lv}"}}, "content": {{"type": "{ty}"}}, "mounted_at": []}}"#
+            )
+        };
+        let mut dms = crate::json::parse(&format!(
+            "[{}, {}, {}, {}, {}]",
+            dm("dm-0", "ct", "ext4"),
+            dm("dm-1", "lin", "xfs"),
+            dm("dm-2", "sw", "swap"),
+            dm("dm-3", "up", "ext4"),
+            dm("dm-4", "pv", "LVM2_member")
+        ))
+        .unwrap();
+        let act: Vec<String> = ["vg/ct", "vg/lin", "vg/sw", "vg/pv"]
+            .map(String::from)
+            .to_vec();
+        let Value::Arr(a) = &mut dms else {
+            unreachable!()
+        };
+        let mut src = raw_volumes(a, &lvm, None, &act);
+        assert_eq!(
+            a[0].get("raw_volume").map(Value::compact).as_deref(),
+            Some(
+                r#"{"image":"/.bko-holt/raw/vg/ct.img","why":"it wasn't active, so no backup of files has its ext4","activated":true}"#
+            )
+        );
+        let raw: Vec<bool> = a.iter().map(|d| d.get("raw_volume").is_some()).collect();
+        assert_eq!(raw, vec![true, true, false, false, true]);
+        let note = |i: usize| s(&src[i], "note").unwrap();
+        assert!(note(0).contains("(dump activated it, read-only, to read it): `lvchange -ay` it first; load writes it back to vg/ct"), "{}", note(0));
+        assert!(note(2).contains("it has activation skip: `lvchange -ay -K` it first"));
+        unmark(a, &mut src, &["dm-1".into(), "dm-3".into()]);
+        assert!(a[1].get("raw_volume").is_none() && a[0].get("raw_volume").is_some());
+        assert_eq!(src.len(), 2);
+        // `activated` is there only where it's true.
+        let mut one = crate::json::parse(&format!("[{}]", dm("dm-9", "up", "bogus"))).unwrap();
+        let Value::Arr(one) = &mut one else {
+            unreachable!()
+        };
+        raw_volumes(one, &lvm, None, &act);
+        assert!(one[0].at(&["raw_volume", "why"]).is_some());
+        assert!(one[0].at(&["raw_volume", "activated"]).is_none());
     }
 
     #[test]

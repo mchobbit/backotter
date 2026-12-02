@@ -542,6 +542,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         be_restored: vec![],
         key_asks: vec![],
         under: BTreeMap::new(),
+        accepted: BTreeSet::new(),
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -564,6 +565,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.btrfs_plans();
     b.qubes_note();
     b.qubes_problems();
+    b.unread_problems();
     b.thin_problems();
     b.rawpart_problems();
     // --reformat's findings (reformat.rs), carried in the edited layout
@@ -657,6 +659,9 @@ pub(crate) struct Builder<'a> {
     /// Each device assemble makes (a source name), and the source disks it
     /// sits on: its item's inputs', walked down (`disks_under`).
     pub(crate) under: BTreeMap<String, Vec<String>>,
+    /// --accept-empty's LVs (`VG/LV`) whose content the dump didn't read
+    /// (load/rawvol.rs).
+    pub(crate) accepted: BTreeSet<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -1121,7 +1126,7 @@ grep -qxF \"grub2-install $s\" \"$f\" || sed -i \"1s|^grub2-install /dev/[^ ]*\\
 }
 
 /// `dd` writing COUNT blocks of BS zero bytes to DEV, SEEK blocks in.
-fn zero(dev: &str, bs: u64, seek: u64, count: u64) -> Cmd {
+pub(crate) fn zero(dev: &str, bs: u64, seek: u64, count: u64) -> Cmd {
     let mut a = vec![
         "dd".to_string(),
         "if=/dev/zero".into(),
@@ -1138,7 +1143,7 @@ fn zero(dev: &str, bs: u64, seek: u64, count: u64) -> Cmd {
 
 /// A target disk's first 4 MiB and last 1 MiB, its size read when it runs
 /// (`blockdev --getsz`, in 512-byte sectors, whatever the disk's own).
-fn zero_disk(dev: &str) -> Vec<Cmd> {
+pub(crate) fn zero_disk(dev: &str) -> Vec<Cmd> {
     let tail = ZERO_TAIL / 512;
     let q = shell_quote(dev);
     vec![
@@ -2166,6 +2171,10 @@ impl Builder<'_> {
             ));
         }
         for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            // One in a raw volume comes back with that volume's bytes.
+            if self.in_raw_volumes(vg) {
+                continue;
+            }
             let vgname = s(vg, "name").unwrap_or_default();
             let inputs: Vec<String> = vg
                 .get("physical_volumes")
@@ -2215,6 +2224,9 @@ impl Builder<'_> {
             .unwrap_or_default();
         for p in self.layout.arr(&["storage", "zfs", "pools_from_labels"]) {
             let n = s(p, "name").unwrap_or_default();
+            if self.pool_in_raw_volumes(p) {
+                continue;
+            }
             if !pools
                 .iter()
                 .any(|q| s(q, "name").as_deref() == Some(n.as_str()))
@@ -2825,7 +2837,8 @@ impl Builder<'_> {
         // Thin pools and their thin LVs, which vgcfgrestore left out: made
         // empty by lvcreate, at the dump's sizes and names, before the
         // format stage formats the thin LVs.
-        let thin = thin_of(vg).unwrap_or_default();
+        out.extend(self.accepted_wipes(vg));
+        let thin = self.thin(vg).unwrap_or_default();
         self.notes.extend(thin.spare_note.clone());
         // Flags set once the stages that write are done (close runs its
         // closers last first, so these before the group's vgchange -an): a
@@ -4149,6 +4162,7 @@ impl Builder<'_> {
                 }
                 continue;
             };
+            self.unmounted_lv_note(&src, &c);
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")
@@ -5570,6 +5584,12 @@ impl Builder<'_> {
             };
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
+            if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
+                self.notes.push(format!(
+                    "fstab's {file} is on {src}, a raw volume: written from its image by the restore stage, not mounted for the restore"
+                ));
+                continue;
+            }
             if self.is_raw_partition(&src) {
                 self.notes.push(format!(
                     "fstab's {file} is on {src}, a raw partition: written from its image by the restore stage, not mounted for the restore"

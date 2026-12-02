@@ -2154,6 +2154,16 @@ impl One<'_> {
                 ),
             ));
         };
+        // Its image (load/rawvol.rs) is as big as the source's LV.
+        if self.is_raw_lv(vg, &big.name) {
+            return Err(why(
+                "fs_unsupported",
+                format!(
+                    "--fit-largest: the largest logical volume {vg}/{} is a raw volume, which comes back byte for byte at its own size",
+                    big.name
+                ),
+            ));
+        }
         let kind = s(&c, "type").unwrap_or_default();
         if kind == "swap" {
             return Err(why(
@@ -2193,6 +2203,20 @@ impl One<'_> {
                 && d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(lv)
         })?;
         Some((i, all[i].get("content").cloned().unwrap_or(Value::Null)))
+    }
+
+    /// Whether the dump took LV VG/LV as a raw volume.
+    fn is_raw_lv(&self, vg: &str, lv: &str) -> bool {
+        self.v
+            .at(&["storage", "dm_devices"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|d| {
+                d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(vg)
+                    && d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(lv)
+                    && d.get("raw_volume").is_some_and(|r| !r.is_null())
+            })
     }
 
     /// The index (in its group's `logical_volumes`) of the thin pool whose
@@ -4267,6 +4291,25 @@ mod tests {
             refused(&v, smaller, 50)
                 .is("tied")
                 .contains("same size, so there's no one largest logical volume")
+        );
+        // The largest volume is a raw one, ext4 or not.
+        let dm = lv_dm(
+            "dm-0",
+            "ct",
+            "vda1",
+            root * EXT,
+            &ext4(root * EXT / 4096, Some(M)),
+        );
+        let raw = dm.replacen('{', r#"{"raw_volume": {"activated": true}, "#, 1);
+        let v = D::gpt(total)
+            .part(1, 2048, part, &pv(), "")
+            .vg(vg("vda1", part * 512, 5119, &[("ct", 5119, vec![0])]))
+            .dm(raw)
+            .build();
+        assert!(
+            refused(&v, smaller, 50)
+                .is("fs_unsupported")
+                .contains("vg0/ct is a raw volume, which comes back byte for byte")
         );
         // The largest volume is striped.
         let v = D::gpt(total)

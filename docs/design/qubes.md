@@ -32,7 +32,9 @@ uncommitted tree (Vanilla OS's thin-pool work is in it, uncommitted).
   emulated IOMMU; **Q0 is a one-day feasibility probe that gates
   everything else** (Decision 1).
 - **dom0 has no network**, so bko-holt dump runs only from the rescue
-  image (`dump --disk`, as Sculpt and Redox); the post-restore check runs
+  image (`dump --disk`, as Sculpt and Redox; *corrected 2026-12-02: not
+  `--disk` but the Linux dump chrooted into dom0's root, "What Q2-Q4
+  built"*); the post-restore check runs
   in dom0 as a one-shot systemd unit that reports on the Xen serial
   console. No SSH into dom0 (Decision 4).
 - **Load's thin support (Vanilla V3/V7) makes pools and plain thin LVs
@@ -144,6 +146,9 @@ carried; `lvchange --errorwhenfull y` where the source had it;
 `dm-thin-pool`. More than one pool per VG is in the data model
 (`Thin.pools`) but no guest has tested it.
 
+*(2026-12-02: the above and the list below are as of 2026-11-14; what is
+refused now is in "What Q2-Q4 built".)*
+
 **Refused in v1, all needed by Qubes:** a thin LV with `origin`
 (snapshot), `--fit-largest` with thin pools, and (implicitly) any thin
 LV whose content isn't a filesystem the format stage can make.
@@ -172,7 +177,8 @@ LV whose content isn't a filesystem the format stage can make.
    LV whose content probes as a partition table or nothing bko-holt can
    mount (today such an LV is made empty, as Proxmox's zvols are).
 3. **Reading snapshots in dump.** The revisions are inactive
-   (activation skip). Dump activates each with `-K`, read-only, reads
+   (activation skip). Dump activates each with `-K`, read-only (*2026-12-02: a thin one plainly,
+   its device set read-only after; "What Q2-Q4 built"*), reads
    it, and deactivates it. Two snapshot ext4s have the same filesystem
    UUID; raw capture never mounts them, and the probe must key them by
    device, not UUID (*check* where `probe` dedups by UUID).
@@ -202,7 +208,10 @@ entries found in grub.cfg. `qubes`: the pools and volume names from
 ### `dump`
 
 Only `dump --disk DEV` from the rescuer, with LUKS opened by passphrase
-(console-boot types it, as ubuntu26-luks). dom0's root, `/boot` and the
+(console-boot types it, as ubuntu26-luks). *(Corrected 2026-12-02: the
+dump is chrooted into dom0's root in the rescuer, LUKS opened with the
+guest's `console-passphrase` as a key file; raw LVs are listed, not
+stored.)* dom0's root, `/boot` and the
 ESP file by file, as Fedora. Every `vm-*` LV raw (above). `swap`
 recorded, not backed up.
 
@@ -217,6 +226,8 @@ recorded, not backed up.
   default), `GRUB_CMDLINE_XEN_DEFAULT` left alone, `grub2-mkconfig` in the
   chroot with `20_linux_xen` (*check* it finds `xen*.gz` offline), dracut
   regenerated, the "Qubes" NVRAM entry made (`--no-nvram` as Proxmox's).
+  *(Corrected 2026-12-02: the entry is "Qubes OS", and nothing rewrites
+  `rd.luks.uuid=`.)*
   No shim, no Secure Boot.
 - **Refused:** Qubes's btrfs layout (an installer option, Out of scope),
   Qubes 4.2 or older, and a source whose qubes.xml names a pool not in
@@ -504,16 +515,366 @@ at a time; check-manifests.py count; classes.json in the batched pass.
   --memory 10240`, `qemu-options` `-machine q35,accel=kvm,kernel-irqchip=split
   -device amd-iommu,intremap=on -global ICH9-LPC.disable_s3=1 -nic none`.
   The guest is `/bkoscratch/qubes-q1/qubes43` on Chopin (not yet in
-  vm-store). An earlier Chopin run was cut short by the 18:13 host reboot
+  vm-store; *published 2026-11-18, see the Finishing plan*). An earlier Chopin run was cut short by the 18:13 host reboot
   for the backports upgrade. Queueing note: on Cage and Copland (ceiling
   10.2 GiB) a 10 GiB reservation sits first in line for hours while
-  smaller jobs pass it; Chopin holds its turn.
+  smaller jobs pass it; Chopin holds its turn. *(Out of date for Cage:
+  since 2026-11-29 it has 64 GB and a 30G RAM disk.)*
 - **The ram-sizes.tsv row moves to Q7**: its numbers are ht1.sh's measured
   peak, which only a HoltTest1 run gives.
 - **vm-run can't boot qubes43 yet**: it has no word for `amd-iommu`,
   `kernel-irqchip=split` or `ICH9-LPC.disable_s3`. make-qubes.sh writes
   them to `WORK_DIR/qemu-options`; vm-run needs an option for them before
-  Q7 (a shared file).
+  Q7 (a shared file). *(Done 2026-11-15: `vm-run --qemu-options`.)*
+
+## What Q2-Q4 built
+
+Written 2026-12-02 from the code in `main` (the Finishing plan's F2). No
+run on the guest has checked any of it end to end: it is held by unit
+tests and by `holt/src/scenarios.rs` (below). Line numbers move, so the
+references are to files and functions.
+
+### `dump` (`holt/src/qubes.rs`, called from `report.rs`'s `build_with`)
+
+- **Which systems.** `osrel.rs`'s SUPPORTED row is `("qubes", "4", "Qubes
+  OS 4.3")`, matched by the major; `check_supported` refuses 4.0-4.2 by
+  the minor. `os.product` is "Qubes OS 4.3" (`product`).
+- **`storage.qubes`** (`read`, `parse_xml`): from dom0's
+  `/var/lib/qubes/qubes.xml`, when os-release says `ID=qubes`. The pools
+  (`name`, `driver`, and where they are there `volume_group`,
+  `thin_pool`, `dir_path`, `revisions_to_keep`) and every qube's volumes
+  (`qube`, `class`, `volume`, `pool`, `vid`, `revisions_to_keep`,
+  `size_bytes`, `snap_on_start`, `save_on_stop`, `rw`), nothing else of the
+  file. An unreadable file is a warning. `volume_of` finds the qube an LV
+  belongs to by its `vid`: the LV itself, its `-snap`, or a
+  `-TIMESTAMP-back` revision.
+- **Raw volumes** (`raw_volumes`): each raw LV's dm device gets
+  `raw_volume` {`image`, `why`, and `qube` and `volume` when qubes.xml
+  names it, and `activated`}, and `storage.backup_sources` gets an entry of fstype `raw`
+  with `from: null` and the path `/.bko-holt/raw/VG/LV.img`. The rule, in
+  order: a mounted LV never; a Qubes `volatile` volume never; a volume
+  qubes.xml names, with its revisions and `-snap`; a thin snapshot; the
+  origin of one; an LV holding a partition table; an LV holding nothing
+  bko-holt recognises, or a type load can't make (`MADE`). An unmounted
+  filesystem load can make stays a filesystem, unless dump activated the LV
+  (below). Except for the qubes.xml
+  lines the rule is every system's, not only Qubes's.
+- **dump doesn't write the images.** It lists them; whoever makes the
+  backup copies each LV sparse to its path in the tree (the entry's `note`
+  gives a `cp --sparse=always`). In the farm that is `ht1-offline.sh`.
+- **Inactive LVs, read** (`activate_inactive`, `Activated`; the policy the
+  user chose 2026-12-02, dump reads them and load refuses only what stayed
+  unread, because Proxmox VE 9 makes its guests' LVs with autoactivation
+  off, so a stopped guest's disk is normally inactive; before that only LVs
+  with activation skip): as root, the visible thin, linear and striped LVs
+  that have no device are activated before the dump, one by one, with
+  `lvchange --activate y` (`--ignoreactivationskip` for the `k` flag), and
+  deactivated when the dump ends, by a panic too. A linear or striped LV is
+  activated with a one-LV `activation/read_only_volume_list`. A thin one
+  can't be: LVM then loads its pool's table read-only as well, and the kernel
+  refuses it ("thin-pool: target type may not be included in a read-only
+  table", whether the pool is active or not; found on LVM 2.03.31 with Linux
+  7.2, 2026-12-02, so the older code for activation skip never worked for a
+  thin LV either). So it is activated plainly and `blockdev --setro` set on
+  its device at once; where that fails it is let go, and where it can't be
+  let go at the end (something opened it since) it gets `--setrw` back. A
+  failure is a warning. A thin LV brings its pool up
+  with it, read-write as ever (`thin_check` runs); LVM takes an unused pool
+  down with its last thin LV, and one that was down and stays up is
+  deactivated. On Qubes all the LVs are normally active (its snapshots are
+  `-kn`, Q0), so this does nothing; a volatile volume is never activated.
+- **Left alone**, each with its reason in the warning (below): RAID, cache,
+  VDO and mirror LVs, classic snapshots and their origins, external origins
+  and thin LVs with one; a VG with a lock type, a clustered or shared, an
+  exported or partial one, one of another system ID; a VG that
+  `/etc/pve/storage.cfg` gives as shared `lvm` storage, or on a Proxmox whose
+  /etc/pve isn't mounted any linear LV (it may be in use on another node); a
+  VG lying on an LV or a ZFS volume (a virtual machine's); with
+  `--only-disk`, a VG with no PV on a chosen disk (the skipped ones too,
+  which before 2026-12-02 were activated whatever disk they were on). The
+  list is taken before anything is activated, so a VG inside an LV the dump
+  activates isn't touched.
+- **What the dump activated is raw** (`raw_volumes`): whatever it holds but
+  swap, as nothing mounts it and no backup of files has it; `activated:
+  true` in its `raw_volume`, and a warning names them (but for activation
+  skip on a qube's volume or a thin snapshot, raw anyway): the backup must
+  activate them too. ABRoot's own two, backed up as files, are excepted.
+- **Inactive LVs, unread** (`inactive_lvs`, `warn_inactive`; 2026-12-02,
+  before that silent): a visible LV, not a pool, that has no dm device after
+  that; a warning per VG and reason names them and why they weren't read.
+  Not named: a volatile volume (`is_volatile`: by
+  qubes.xml, else on Qubes by the name `vm-QUBE-volatile`), a thin LV with
+  0 mapped bytes or in a pool with 0 data in use (only `dmsetup status`
+  knows either, not LVM's metadata), and the LVs of a VG that lies in raw
+  volumes.
+- **Thin usage** (`thin_usage`): `data_used_bytes` and
+  `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,
+  from one bare `dmsetup status` (one per device if that fails). Every
+  system with thin LVs gets them.
+- **Two devices, one filesystem UUID** (`report.rs`, `resolve`): the
+  mounted device wins, so a revision of an ext4 volume doesn't take
+  fstab's `UUID=`.
+- **`boot.xen`** (`xen_json`): on any system whose `/boot` holds
+  `xen-*.gz`: `version` (the newest), `versions`, `hypervisors`,
+  `grub_d_20_linux_xen` (whether the script is installed),
+  `cmdline_xen_default` and `cmdline_linux` from `/etc/default/grub`,
+  `grub_cfg` (the first of `/boot/grub2/grub.cfg`,
+  `/boot/efi/EFI/qubes/grub.cfg`, `/boot/grub/grub.cfg` that reads) and
+  `entries` (each `multiboot2` menu entry with its `module2` lines).
+  `boot/packages.rs` lists `xen`, `xen-hypervisor`, `xen-runtime`,
+  `qubes-core-dom0`, `qubes-release` and the rest.
+- **Redaction** (`redact/tables.rs`): `qubes_dom0`, `root-pool`, `vm-pool`
+  and host `dom0` are generic; `GENERIC_QUBES` and `generic_qube` keep the
+  stock qubes, the `fedora-N-*` and `debian-N-*` templates, `whonix-*` and
+  `NAME-dm`. Any other qube's name is redacted.
+
+### Thin snapshots in `load` (`load/commands.rs`, `load/rawvol.rs`)
+
+- **`thin_of`** reads each VG's pools and thin LVs and now refuses only: an
+  external origin; a snapshot whose origin isn't a thin LV of the same pool
+  in the dump; a loop of origins; and what it refused before (a pool on
+  RAID or cache, a striped metadata LV, differing data stripes, a PV that
+  isn't allocatable, a pool or thin LV of more than one segment, a thin LV
+  whose pool isn't in the group). Several pools per VG are tested in the
+  scenario (root-pool and vm-pool).
+- **Order** (`thin_forest`): the LVs without an origin in `device_id`
+  order, then each snapshot after its origin, breadth first, siblings in
+  `device_id` order.
+- **Assemble** (`vg`): `lvcreate --type thin-pool` for each pool and
+  `--type thin` for each LV without an origin, one command per LV;
+  snapshots are skipped. `pool_use_note` adds a plan line per pool: the
+  sizes it is made with, what the source used, the count of thin LVs and
+  snapshots and the sum of their virtual sizes. Used data or metadata above
+  the pool made here is a problem; a dump without the figures gets a note
+  only.
+- **Restore** (`thin_restore`, after the archiver's restore and btrfs's
+  shared snapshots): the raw LVs that aren't thin, then each VG's pools, LV
+  by LV in forest order. For a snapshot: `lvcreate --snapshot VG/ORIGIN -n
+  NAME --setactivationskip y|n` (the source's flag) with its tags, left out
+  when `lvs` already finds it; then, when its virtual size isn't its
+  origin's, `lvresize --yes --fs ignore -L` to its own (a template root
+  grown from 10 to 20 GiB); then, with activation skip, `lvchange --activate
+  y --ignoreactivationskip`. Its image is written straight after, before
+  any snapshot of it is made. A read-only one gets `lvchange --permission r`
+  in close. A `-snap` is made like any snapshot, with a word in its step;
+  a volatile volume (`is_volatile`) stays empty, with a note.
+- **Refused** (`thin_problems`, with or without `--repo`): a thin snapshot
+  with no dm device in the dump (inactive then; `--accept-empty` makes it
+  an empty thin LV of its own, without an origin), or one the dump didn't
+  take raw (mounted, or an older dump). A snapshot gets its content only
+  from a raw image.
+- **Refused too** (`unread_problems`; 2026-12-02): any other thin LV, and
+  any linear or striped one, that `inactive_lvs` finds in the dump, so
+  nothing read it. Load made the first empty and the second
+  (`vgcfgrestore`) with whatever its place on the target disks held, without
+  a word. The dump's layout alone decides, so an older dump with such an LV
+  is refused as well. `--accept-empty VG/LV` (repeatable) makes one a note:
+  the thin one empty, the linear or striped one with its signatures, first
+  4 MiB and last 1 MiB cleared. A name that isn't such an LV is a problem.
+- **A note** (`unmounted_lv_note`) for an active LV mounted nowhere whose
+  filesystem load makes: it stays empty, as before.
+- **A VG or ZFS pool in raw volumes alone** isn't made (`in_raw_volumes`):
+  it comes back with their bytes.
+- **Without `--repo`** neither snapshots nor raw volumes are made;
+  `thin_by_hand_note` says so.
+- **`--fit-largest`** (`load/fit.rs`): pools and thin LVs hold no extents
+  of their own, so a VG with them is fitted through the pools' data LVs. A
+  VG that grows gives all its new extents to the largest pool
+  (`grow_pool`); a pool may shrink to its `data_used_bytes` and no further,
+  and is refused when the dump has none (`pool_shrink_ok`). Metadata keeps
+  its size.
+- **The rescue system** must have LVM's thin-pool segment type,
+  `thin_check` and dm-thin-pool (`plan.rs`, `thin_problems`; the vanilla3
+  work's, unchanged).
+
+### Raw volumes in `load` (`load/rawvol.rs`)
+
+- `format` leaves a raw device alone (`is_raw_volume`), and the main
+  restore leaves `/.bko-holt/raw/**` out (`raw_globs`).
+- Each image is streamed by the archiver's `dump` of that one file
+  (`dump_argv`: `rustic dump SNAPSHOT:PATH`, or restic's two arguments)
+  into `bko-holt raw-write --size BYTES --chunk BYTES /dev/mapper/VG-LV`
+  (`raw_write_script`); a failed dump fails the step.
+- **`raw-write`** (`write_diff`) compares each chunk (the pool's chunk
+  size; 64 KiB for an LV that isn't thin) with what the device *now* holds
+  and writes only those that differ. A fresh thin LV reads zeros, so zero
+  runs stay unprovisioned; a snapshot gets only what differs from its
+  origin. An input shorter or longer than `--size` is an error; past the
+  input's end the device is made zero where it isn't. An LV's image has no
+  SHA-256 in the dump, so length is all that is checked (a raw *partition*
+  has one, below).
+- `qubes_note` sums the raw volumes up by qube in one note; the plan still
+  has a line per LV.
+
+`rawpart.rs` (2026-11, for GNOME OS) is the same idea for GPT partitions:
+images under `RAWPART_DIR` by PARTUUID, a SHA-256 each, the same
+`raw-write`. Qubes has none of them.
+
+### The Xen boot arm (`load/qubes.rs`)
+
+- **Refused** (`qubes_problems`): before 4.3; root on btrfs in fstab, or a
+  `file-reflink` pool; an `lvm_thin` pool of qubes.xml that isn't a thin
+  pool of the dump's LVM.
+- **Boot stage** (`qubes_boot_cmds`, `boot_stage`'s grub arm on UEFI, ahead
+  of the generic `/boot/grub2` one): after the generic dracut step,
+  os-prober is bound over with `true`, `grub2-mkconfig -o CFG` runs in the
+  chroot (CFG is `boot.xen.grub_cfg`), os-prober comes back, and
+  `xen_check` fails the stage unless CFG has a `multiboot2 ... /xen` line.
+  No GRUB is installed: `EFI/qubes/grubx64.efi` and `EFI/BOOT/BOOTX64.EFI`
+  come back with the ESP. Nothing in `/etc/default/grub` is rewritten.
+- **Problems:** shim, a dump without `boot.xen`, no `20_linux_xen`, or an
+  `rd.luks.uuid=` in `GRUB_CMDLINE_LINUX` that names no LUKS container of
+  the layout.
+- **NVRAM** (`qubes_entry`, skipped with `--no-nvram`): a "Qubes OS" entry
+  for `\EFI\qubes\grubx64.efi`, made when the source's boot order had none
+  for it on the layout's disks.
+
+### Tests
+
+`scenarios.rs`: `qubes_guest` (two pools, 26 thin LVs in vm-pool of which
+13 are snapshots, chains of three, a grown template root, one
+activation-skip revision, a volatile volume, a leftover `-snap`, an ext4
+with dom0's root's UUID), `qubes_refusals` (external origin, pool too
+small, origin missing, btrfs root, 4.2), `qubes_inactive_lvs`,
+`inactive_lvs_read`, `unmounted_lv_is_said_to_stay_empty`,
+`inner_volume_group_comes_with_its_raw_volume` and
+`qubes_thin_usage_from_one_dmsetup`; unit tests in both `qubes.rs` files,
+`rawvol.rs`, `osrel.rs`, `fit.rs` and `commands.rs` (`thin_refusals`).
+Not tested: the `file-reflink` and missing-pool refusals, shim, a missing
+`boot.xen` or `20_linux_xen`, and a wrong `rd.luks.uuid=`. No corpus dump
+yet (F7).
+
+### The rigs
+
+- **`vm-run --qemu-options FILE`**: FILE's words go before vm-run's own
+  devices; `-nic none` leaves out its network card. `make-qubes.sh` names
+  it in the guest's `vm-run-options`.
+- **SticTest1** (`testvm/stictest1/qubes43/check.sh`): dom0's root alone,
+  offline, from `vm-mount --ro --key` (LUKS opened, LVM activating
+  `qubes_dom0` from throwaway snapshots of its PV); both tools, all four
+  directions, node identity, a restore over a changed tree. dom0's root's
+  two sockets are left out and checked to be in neither snapshot. The qube
+  volumes and the whole-disk needs are LIMITs. Runs under `--reserve 16 4`.
+- **HoltTest1** (`ht1-offline.sh`'s `qubes` kind, handed over by `ht1.sh`;
+  needs the UEFI rescuer and nested KVM): the source boots and its
+  `BKO-QUBES-CHECK` lines are kept; `QUBES_DUMP`, in the rescuer on a
+  throwaway overlay, opens LUKS, activates `qubes_dom0`, mounts dom0's root,
+  /boot and /boot/efi read-only and runs **`bko-holt dump --only-disk vdb`
+  chrooted there**;
+  `qubes_backup` mounts an overlay with `vm-mount --key` (`qubes_mount`),
+  copies and checksums each raw volume (`qubes_raw_pass`) and makes one
+  rustic-bko snapshot; load runs with `--key-file` and `--no-nvram`;
+  `qubes_verify` compares fsmeta and the raw checksums, boots the restored
+  disk on a copy of the guest's NVRAM, and judges. Only rustic-bko is used.
+- **judge.py `qubes`** (`judge_qubes`): each snapshot's origin by name and a
+  new LV UUID, each LV's activation skip, each pool's used data **and
+  metadata** within 5 % (`QUBES_POOL_PCT`), each raw volume's SHA-256, and
+  `raw_volume`, `storage.qubes` and `boot.xen` equal to the source's.
+  **`qubes-check`** (`judge_qubes_check`): the restored boot's lines
+  against the source's. `qubes_thin_why` excuses device and transaction
+  ids, used and mapped bytes in the general judge.
+
+### Where the code differs from the design above
+
+| Design | Code |
+|---|---|
+| dump runs as `dump --disk DEV` | `--disk` is for systems that can't run bko-holt (Redox, Sculpt); Qubes's dump is the plain Linux one, chrooted into dom0's root in the rescuer. `ht1-offline.sh`'s report line still says `--disk` |
+| dump stores each `vm-*` LV as a sparse image | dump lists them; the backup makes the images |
+| Raw rule: qubes.xml's `vm-*` plus LVs nothing can mount | also any unmounted thin snapshot and any origin of one, on every system |
+| `boot.xen` needs a `20_linux_xen` menu too | `/boot/xen-*.gz` is enough; a missing `20_linux_xen` is load's problem to raise |
+| `lvcreate` batched, plan grouped by qube | one command and plan line per LV, plus one note summed by qube |
+| `thin_delta` as a faster way | not used |
+| `rd.luks.uuid=` rewritten if the LUKS UUID changed | never rewritten; load keeps the UUID, and a mismatch is a problem |
+| An NVRAM entry "Qubes" | "Qubes OS", the installer's own name (Q0) |
+| `--fit-largest` "may grow `vm-pool`" | the largest pool by data, whichever it is |
+| A 50-LV scenario | 26 in vm-pool, as Q1 found |
+
+### Unsettled until F6
+
+- Whether a chrooted dump sees only the Qubes disk: `QUBES_DUMP` passes
+  `--only-disk vdb` since 2026-12-02 (before that the rescuer's own disk
+  would have been in the layout too, as a used source disk that nothing
+  maps, which load refuses). Not seen on a run.
+- Whether dom0's LVM (its devices file) lists the VG in that chroot.
+- Whether pool use, metadata included, comes back within 5 %, and whether
+  `boot.xen.entries` and the check's `lvm` line are equal after a restore.
+- A snapshot of a *mounted* origin (none on Qubes; possible elsewhere): its
+  whole image is compared with a filesystem restored file by file, so
+  little is shared, and the fit check, which counts the source's use,
+  doesn't allow for that.
+- Qubes on BIOS: nothing refuses it, and it takes the generic BIOS GRUB
+  arm, without the Xen check.
+- `qubes_entry` is not run by HoltTest1 (`--no-nvram`).
+
+## Finishing plan (2026-12-01)
+
+**Where it stands.** Paused 2026-11-15; the two agents' partial work went
+into 08f427ff with other sessions' work and has since been carried by
+later commits (RustAudit1, raw GPT partitions, thin-use reads):
+- Q2-Q4 code is in main: `holt/src/qubes.rs` (dump side: qubes.xml,
+  boot.xen), `holt/src/load/qubes.rs` (boot arm), `holt/src/load/rawvol.rs`
+  (raw volumes), thin snapshots in `load/commands.rs` (`thin_of` now
+  refuses only external origins), osrel/redact/packages rows, ~80 lines of
+  Qubes scenarios. Never checked end to end on the guest.
+  *(Corrected 2026-12-02: of what Q2 was to lift, only external origins
+  are still refused, plus a missing or looping origin; and the scenarios
+  are ~800 lines.)*
+- Rigs: `vm-run --qemu-options`; HoltTest1's offline arm for `qubes43`
+  (`ht1-offline.sh`, `ht1.sh`, `judge.py`, README 1Obscure row, an est.
+  `ram-sizes.tsv` row); SticTest1's manifest/limits entry and
+  `stictest1/qubes43/` (one fix on 2026-11-16, so it has met the guest at
+  least once; its result isn't recorded); Test2's `holt/spec.json` paths.
+  *(Corrected 2026-12-02: the results are recorded. `t2 ledger show --cell
+  stic:qubes43` has a FAIL on 2026-11-16 and then PASS on Chopin again and
+  again from 2026-11-18, on committed code from 2026-11-19, to
+  2026-11-24.)*
+- The guest is in `chopin:~/backotter-work/vms/qubes43` (with
+  `fresh-install`), not in vm-store. *(Corrected 2026-12-02: it is in
+  Chopin's vm-store, published 2026-11-18 as `ib3c4fcd6f067d1a7`; no cache
+  host has it linked.)*
+- Missing: Test2 registration proper (classes.json family/uefi/
+  `nested_virt`, guest/spec.json, estimates, counts), the corpus entry
+  and golden plan (Q5), the docs (Q8: this spec's built sections,
+  layload.md), and every real run (SticTest1, HoltTest1, Test2).
+  *(Corrected 2026-12-02: SticTest1 has run; GuestTest2, HoltTest1 and
+  HoltTest2 haven't.)*
+
+**Steps** (F = finishing; code at High effort via agents; runs on the
+host `pick-host` gives, which for a 10 GiB guest is Chopin or Cinqcent):
+
+| Step | What | Kind | Est. |
+|---|---|---|---|
+| F1 | Health check: `cargo test` for holt (warm dir), Test2's unit tests, shellcheck of the Qubes scripts; fix whatever the 11-15 pause left broken. Clear the stale `commands.rs` hold in the shared notes. | code | 0.3 d |
+| F2 | Docs (Q8): a "What Q2-Q4 built" section here from the code as it is (thin snapshot order and sizes, raw volume capture and changed-block writes, the Xen arm, what dump reads from qubes.xml); layload.md's thin-snapshot, raw-volume and Xen paragraphs; holt/README already lists Qubes. | docs | 0.3 d |
+| F3 | Test2 registration (Q9): classes.json (Obscure, uefi, a `nested_virt` flag and big-host-only placement), guest/spec.json (GuestTest2's check = `qubes-drive.py check`), estimates.tsv, plan/world counts, p2 goldens re-blessed; `holttest1all.batch` gains qubes43 once F6 passes. | plumbing | 0.5 d |
+| F4 | Publish qubes43 to vm-store from Chopin (weekly push to Bigfoot), marked big-only, so Cinqcent can run it too. | plumbing | 0.2 d |
+| F5 | **Your test pass, part 1:** SticTest1 qubes43 (offline), then the GuestTest2 cell (boot + check unit). | run | 0.5 d |
+| F6 | **Your test pass, part 2:** HoltTest1 1Obscure qubes43 on Chopin (README's by-hand command): dump --disk, backup with raw volumes, load onto a blank disk, boot, `BKO-QUBES-CHECK DONE PASS`, judge (origins by name, raw checksums, pool use within 5 %). Each bug gets a fixer agent. Then once on Cinqcent. | run + fixes | 1-2 d |
+| F7 | Corpus + golden plan (Q5) from F6's source dump: `holt/tests/corpus/qubes43`, index.tsv row, leakscan; measured `ram-sizes.tsv` row. | plumbing | 0.3 d |
+| F8 | HoltTest2 cell and the batch line; first `t2 batch` with qubes43 in it. | run | 0.3 d |
+| F9 | Freshness (Decision 5): a `make-qubes.sh --check` (or a line in an existing checker) that compares the pinned ISO with Qubes's newest 4.x release; reinstall when it moves. | plumbing | 0.2 d |
+
+*(Corrected 2026-12-02: F4's publish step is done; what is left of it is
+linking qubes43 on Cinqcent or Cage. F5's SticTest1 half is done; F5 still
+lacks the GuestTest2 cell. F3's HoltTest2 registration waits for F7's
+corpus dump, which `golden_plans` needs. The guest fits Cage now, 64 GB
+since 2026-11-29.)*
+
+**Status 2026-12-02 (uncommitted):** F1 holt 1144 tests pass; F2 done; F3
+GuestTest2 only (kind `qubes`, `probe-qubes.sh`; no `nested_virt` flag: the
+11 GiB memory need keeps it on Chopin, Cinqcent and Cage; no HoltTest2 or
+img panel until F7's dump), never run against the guest; F4 done (linked on
+Cinqcent); F9 done (`make-qubes.sh --check`: CURRENT, R4.3.2). Also fixed:
+the HoltTest dump's missing `--only-disk vdb`, and LVs inactive at dump time
+coming back empty (dump activates them read-only and takes them raw; load
+refuses what stayed unread, `--accept-empty VG/LV` overriding; chosen by the
+user 2026-12-02; dump's half checked on real LVM, a loop VG on Cage, never run
+against a guest). F6 needs a bko-holt built from
+this tree.
+
+F1-F4 and F9 need no long runs and can go now; F5-F8 are the test pass
+you said you'd run, in that order (F7 needs F6's dumps). BackShot1 stays
+out of scope (spec, "Tests").
 
 ## Pieces to build (ordered, est.)
 

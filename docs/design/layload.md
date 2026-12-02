@@ -207,10 +207,41 @@ live on.
   close, before the group's `vgchange -an`.  The PVs', the group's and its
   other LVs' UUIDs are kept; the pool's, its sub-LVs' and the thin LVs'
   UUIDs and device ids are new (nothing on Vanilla or Proxmox names them).
-  Thin snapshots, external origins, a pool on RAID or cache, a striped
-  metadata LV, a pool of more than one segment and a pool LV on a PV that
+  External origins, a snapshot whose origin isn't a thin LV of its pool in
+  the dump, a pool on RAID or cache, a striped metadata LV, a pool of more than one segment and a pool LV on a PV that
   isn't allocatable are refused; so is a rescue system without the
-  `thin-pool` segment type, `thin_check` or dm-thin-pool.
+  `thin-pool` segment type, `thin_check` or dm-thin-pool.  So is a pool
+  made smaller than the data or metadata its source had in use
+  (`data_used_bytes`, `metadata_used_bytes`): that, not the sum of the thin
+  LVs' virtual sizes, is the fit.
+  Thin snapshots (Qubes OS's revisions, docs/design/qubes.md) aren't made
+  here but by `restore`, each once its origin's content is there:
+  `lvcreate --snapshot` in origin order, resized where its size isn't its
+  origin's, with the source's activation skip, then its own raw image.  A
+  snapshot the dump didn't read as a raw volume is refused.  So is any other
+  LV, thin, linear or striped, that wasn't active when the dump was made and
+  that the dump didn't activate (it warns of it): nothing read what it holds,
+  so it would come back empty, or with whatever its place on the target disks
+  holds.  `--accept-empty VG/LV` takes that for one LV, with a note: a thin
+  LV is made empty; a linear or striped one has its signatures and its first
+  4 MiB and last 1 MiB cleared (what `partition` does to a disk) and holds
+  its place's old bytes between; a thin snapshot is made as an empty thin LV
+  of its own, and snapshots of it from that.  A Qubes volatile volume and a
+  thin LV the dump shows to have nothing in it are made empty.
+- Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
+  that is a Qubes volume, a thin snapshot or the origin of one, or that
+  holds a partition table or nothing load can make, comes back as its
+  bytes.  So does one that wasn't active and that dump activated to read it
+  (`activated`), whatever it holds but swap: nothing mounts it, so no backup
+  of files has it (a stopped Proxmox container's ext4).  A volume group or
+  ZFS pool that lies in raw volumes alone comes back with them and isn't
+  made.  The backup holds each as a sparse image at
+  `/.bko-holt/raw/VG/LV.img`; `format` leaves the LV alone, and `restore`
+  leaves those images out of the tree and pipes the archiver's `dump` of
+  each to `bko-holt raw-write`, which writes only the chunks that differ
+  from what the LV holds: zero runs stay unprovisioned and a snapshot keeps
+  sharing its origin's blocks.  Without `--repo`, neither snapshots nor raw
+  volumes are made, and the plan says so.
 - ZFS: `zpool create -d` with exactly the recorded features, the
   `compatibility` property, `ashift`, the vdev tree (mirrors, raidz, log,
   cache and spare vdevs) and the other locally set pool properties.  It's
@@ -238,6 +269,9 @@ live on.
   plan says so in a note.  A source whose default is the top level but
   whose superblock has the `default_subvol` flag gets `set-default` of the
   top level, so the flag comes back too.
+- An LV that was active but mounted nowhere, holding a filesystem load can
+  make, is made and stays empty (a running container's root filesystem is
+  mounted in the container alone); the plan has a note for each.
 - ZFS: datasets and volumes created top-down with every locally set
   property, encryption roots with their key format and location, and
   `canmount`/`mountpoint` exactly as recorded.
@@ -381,6 +415,14 @@ efivarfs bound in):
      gets a note that the new image is unsigned.  os-prober is off for
      `grub2-mkconfig` by a bind of `/usr/bin/true`, or of `/bin/true` where
      there is none, as on PCLinuxOS.
+     Qubes OS (`os.id` qubes, docs/design/qubes.md), GRUB 2 without shim
+     booting Xen, installs no GRUB either (`EFI/qubes/grubx64.efi` and the
+     fallback come back with the ESP): `grub2-mkconfig` in the chroot with
+     os-prober off, `20_linux_xen` making Xen's entries from the restored
+     `/etc/default/grub`; the stage fails if the menu has no Xen entry, and
+     "Qubes OS" goes in the NVRAM when the source's had none.  Shim, no
+     `boot.xen`, no `20_linux_xen`, or an `rd.luks.uuid=` the layout doesn't
+     have are problems in the plan.
      On AnduinOS (`boot.loader.mok` recorded, or shim and `anduinos-grub`) it runs no
      `--target=x86_64-efi` install: the restored ESP already holds shim and
      the GRUB signed by the machine's own MOK, which a fresh `grub-install`
@@ -568,7 +610,7 @@ keys or passphrases.  They go to:
 bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
-            [--no-nvram] [--removable]
+            [--accept-empty VG/LV]... [--no-nvram] [--removable]
             [--repo REPO [--password-file FILE] [--snapshot ID]
              [--archiver PROGRAM]]
 ```
@@ -596,6 +638,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--key-file NAME=FILE`: a LUKS container's (by its crypttab name) or a ZFS
   encryption root's (by dataset) key or passphrase from a file, instead of a
   prompt.
+- `--accept-empty VG/LV`: an LV whose content the dump couldn't read
+  (inactive then, and not activated for the dump) comes back empty rather
+  than being a problem; `plan` says as what (see `assemble`).  One LV each
+  time; a name that isn't such an LV is a problem.
 - `--repo REPO`: the repository `restore` restores from (rustic-bko's
   `--repository`), with `--password-file FILE` (else rustic-bko asks),
   `--snapshot ID` (default `latest`) and `--archiver PROGRAM` (default
@@ -840,13 +886,16 @@ except that the "target is smaller" problem now names the flag.
   the group's free extents first, from the highest down, and if they don't
   cover it the largest logical volume gives up the rest from its end, which
   PCT limits as well.  That volume must be linear, hold a
-  filesystem the fit resizes, and never be swap; a tie for largest is
+  filesystem the fit resizes, and never be swap or a raw volume; a tie for largest is
   refused.  The extents that go are dropped and the ones above them
   renumbered downwards in order, keeping `pe_start` and the extent size, with
-  the segments, `pe_count` and `dev_size` worked out again.  A striped, thin,
+  the segments, `pe_count` and `dev_size` worked out again.  A striped,
   cached, RAID or snapshot volume that would have to change or move is
   refused.  Growing adds extents, which stay free in the group, and no
-  logical volume changes.
+  logical volume changes, except that a group with thin pools gives them
+  all to its largest one.  A thin pool may shrink to the data its source had
+  in use and no further (a dump without that figure is refused); its thin
+  LVs keep their virtual sizes.
 - **Does the data still fit.** For every filesystem that would shrink, the
   dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else
   the superblock's free blocks) must leave `shrink + max(1 GiB, 5% of what's
@@ -1231,9 +1280,10 @@ btrfs geometry and features.
 
 - a different number of disks, or a different logical sector size; a disk
   smaller than the source, unless `--fit-largest PCT` fits the layout to it;
-- LVM cache volumes, RAID LVs and snapshots, and thin snapshots, external
+- LVM cache volumes, RAID LVs and (classic) snapshots, and external
   origins and thin pools on RAID or cache (version 1 builds linear and
-  striped LVs, and thin pools on them by lvcreate: `assemble`);
+  striped LVs, and thin pools on them by lvcreate, with their thin
+  snapshots: `assemble`);
 - ZFS dRAID and special/dedup vdevs;
 - filesystems load can't make: on Linux it makes ext2/3/4, XFS, btrfs,
   f2fs, nilfs2, JFS (not with an external log), bcachefs (on one device,

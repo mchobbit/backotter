@@ -14546,6 +14546,12 @@ fn qubes_xml() -> String {
 /// `qubes_lvs()`; Xen 4.19.5 in /boot and `20_linux_xen`'s menu; NVRAM's
 /// "Qubes OS" entry; qubes.xml.
 fn qubes_tree() -> (Tree, FakeRunner) {
+    qubes_tree_without(&[])
+}
+
+/// `qubes_tree` with the LVs of these names inactive: in the metadata, but
+/// without a device-mapper device.
+fn qubes_tree_without(inactive: &[&str]) -> (Tree, FakeRunner) {
     use crate::efi::GLOBAL;
     let t = Tree::new("scn-qubes43");
     let mut img = vec![0u8; 64 * MIB];
@@ -14703,6 +14709,12 @@ fn qubes_tree() -> (Tree, FakeRunner) {
         ));
     }
     for (i, (name, uuid, image, slaves)) in devs.iter().enumerate() {
+        if inactive
+            .iter()
+            .any(|l| *name == format!("qubes_dom0-{}", l.replace('-', "--")))
+        {
+            continue;
+        }
         let dm = format!("dm-{}", i + 1);
         t.disk(&dm, &format!("253:{}", i + 1), image, 512)
             .file(&format!("/sys/block/{dm}/dm/name"), format!("{name}\n"))
@@ -14755,24 +14767,75 @@ fn qubes_tree() -> (Tree, FakeRunner) {
     .iter()
     .map(|(n, v)| format!("{n}\t{v}\tx86_64\n"))
     .collect();
-    let skip = "qubes_dom0/vm-work-private-1794670270-back";
-    let cfg = format!("activation {{ read_only_volume_list = [ \"{skip}\" ] }}");
+    let skip = "vm-work-private-1794670270-back";
+    let full = format!("qubes_dom0/{skip}");
     let runner = FakeRunner::default()
         .with("rpm -qa --qf %{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n", &rpms)
-        .with("lvs --noheadings --separator | -o vg_name,lv_name,lv_attr", "  qubes_dom0|root|Vwi-aotz--\n  qubes_dom0|vm-work-private-1794670270-back|Vwi---tz-k\n  qubes_dom0|vm-work-private|Vwi-a-tz--\n")
-        .with(&format!("lvchange --activate y --ignoreactivationskip --config {cfg} {skip}"), "")
-        .with(&format!("lvchange --activate n {skip}"), "")
+        .with(crate::qubes::sample::LVS, &qubes_lvs_out(&[(skip, "Vwi---tz-k", "thin,sparse")]))
+        .with(crate::qubes::sample::PVS, &format!("  qubes_dom0|/dev/mapper/{luks_dm}\n"))
+        .with(&format!("lvchange --activate y --ignoreactivationskip {full}"), "")
+        .with(&format!("blockdev --setro /dev/mapper/qubes_dom0-{}", skip.replace('-', "--")), "")
+        .with(&format!("lvchange --activate n {full}"), "")
         .with("dmsetup status qubes_dom0-root--pool-tpool", "0 41943040 thin-pool 40 2304/2560 89000/327680 - rw discard_passdown queue_if_no_space - 1024\n")
         .with("dmsetup status qubes_dom0-vm--pool-tpool", "0 72302592 thin-pool 40 4100/2304 190000/564928 - rw discard_passdown queue_if_no_space - 1024\n")
         .with("dmsetup status qubes_dom0-vm--work--private", "0 4194304 thin 524288 4194303\n");
     (t, runner)
 }
 
+/// lvs's listing of `qubes_dom0`: root and the vm-pool up, and INACTIVE
+/// (name, `lv_attr`, layout).
+fn qubes_lvs_out(inactive: &[(&str, &str, &str)]) -> String {
+    use crate::qubes::sample::lvs;
+    let mut out = lvs(
+        "qubes_dom0",
+        "root",
+        "Vwi-aotz--",
+        "thin,sparse",
+        "root-pool",
+        "",
+    ) + &lvs("qubes_dom0", "vm-pool", "twi-aotz--", "thin,pool", "", "");
+    for (n, attr, layout) in inactive {
+        let pool = if attr.starts_with('V') { "vm-pool" } else { "" };
+        out += &lvs("qubes_dom0", n, attr, layout, pool, "");
+    }
+    out
+}
+
+/// R with lvs listing the LVs of these names (thin ones, but for swap) as
+/// inactive, and lvchange taking each of them.
+fn qubes_inactive_runner(mut r: FakeRunner, names: &[&str]) -> FakeRunner {
+    let rows: Vec<(&str, &str, &str)> = names
+        .iter()
+        .map(|n| match *n {
+            "swap" => (*n, "-wi-------", "linear"),
+            n => (n, "Vwi---tz--", "thin,sparse"),
+        })
+        .collect();
+    r = r.with(crate::qubes::sample::LVS, &qubes_lvs_out(&rows));
+    for n in names {
+        let full = format!("qubes_dom0/{n}");
+        r = r.with(&format!("lvchange --activate n {full}"), "");
+        r = if *n == "swap" {
+            r.with(&format!("lvchange --activate y --config activation {{ read_only_volume_list = [ \"{full}\" ] }} {full}"), "")
+        } else {
+            let node = format!("/dev/mapper/qubes_dom0-{}", n.replace('-', "--"));
+            r.with(&format!("lvchange --activate y {full}"), "")
+                .with(&format!("blockdev --setro {node}"), "")
+        };
+    }
+    r
+}
+
 fn qubes_plan(v: &Value) -> crate::load::commands::Built {
+    qubes_plan_with(v, &[])
+}
+
+fn qubes_plan_with(v: &Value, args: &[&str]) -> crate::load::commands::Built {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let a: Vec<String> = ["l.json", "--repo", "/srv/bko-repo"]
         .iter()
+        .chain(args)
         .map(ToString::to_string)
         .collect();
     let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
@@ -15019,6 +15082,463 @@ fn qubes_guest() {
             b.notes
         );
     }
+}
+
+fn warning_texts(v: &Value) -> Vec<String> {
+    arr(v, &["warnings"])
+        .iter()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect()
+}
+
+/// LVs nothing read: inactive, and not among those lvs lists (as another
+/// system's are not).  dump warns of them and load refuses to make them
+/// without their content, the thin ones without an origin and the linear
+/// ones; a volatile volume, meant to be empty, is neither.  `qubes_guest`
+/// is the same tree with every LV active.
+#[test]
+fn qubes_inactive_lvs() {
+    let (t, r) = qubes_tree_without(&["swap", "vm-vault-private", "vm-work-volatile"]);
+    let calls = r.calls.clone();
+    let v = run(&t, true, r);
+    let w = warning_texts(&v);
+    assert_eq!(
+        w.iter()
+            .filter(|x| x.starts_with("LVM: not active"))
+            .collect::<Vec<_>>(),
+        vec![
+            "LVM: not active, so their content wasn't read and bko-holt load refuses this layout: qubes_dom0/swap (3.9 GiB), qubes_dom0/vm-vault-private (2 GiB, thin); activate them (lvchange -ay, with -K for activation skip) and dump again, remove what isn't needed, or give load --accept-empty VG/LV for what may come back empty"
+        ],
+        "{w:?}"
+    );
+    assert!(
+        !calls
+            .borrow()
+            .iter()
+            .any(|c| c.contains("vault") || c.contains("qubes_dom0/swap"))
+    );
+    let p = qubes_plan(&v).problems;
+    let want = [
+        "thin LV qubes_dom0/vm-vault-private (2 GiB) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read: load would make it empty; activate it (lvchange -ay qubes_dom0/vm-vault-private), then dump and back up again, remove it if nothing needs it, or give --accept-empty qubes_dom0/vm-vault-private if it may come back empty",
+        "LV qubes_dom0/swap (3.9 GiB) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read: load would make it with whatever its place on the target disks holds; activate it (lvchange -ay qubes_dom0/swap), then dump and back up again, remove it if nothing needs it, or give --accept-empty qubes_dom0/swap if it may come back empty",
+    ];
+    for want in want {
+        assert!(p.iter().any(|x| x == want), "{want}: {p:?}");
+    }
+    assert_eq!(
+        p.iter().filter(|x| x.contains("wasn't active")).count(),
+        2,
+        "{p:?}"
+    );
+
+    // --accept-empty: notes instead, one LV each; the linear one's
+    // signatures cleared once vgcfgrestore has made it.
+    use crate::load::{Stage, commands::Cmd};
+    let one = qubes_plan_with(&v, &["--accept-empty", "qubes_dom0/swap"]);
+    assert_eq!(one.problems, vec![want[0].to_string()]);
+    let args = [
+        "--accept-empty",
+        "qubes_dom0/swap",
+        "--accept-empty",
+        "qubes_dom0/vm-vault-private",
+    ];
+    let b = qubes_plan_with(&v, &args);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    for n in [
+        "--accept-empty: LV qubes_dom0/swap (3.9 GiB) comes back without its content: its signatures and its first 4 MiB and last 1 MiB are cleared, and the rest holds whatever its place on the target disks held",
+        "--accept-empty: thin LV qubes_dom0/vm-vault-private (2 GiB) comes back empty",
+    ] {
+        assert!(b.notes.iter().any(|x| x == n), "{n}: {:?}", b.notes);
+    }
+    let asm: String = b.stage(Stage::Assemble).iter().map(Cmd::shell).collect();
+    let up = asm.find("vgchange ").expect(&asm);
+    let wipe = asm
+        .find("wipefs --all /dev/mapper/qubes_dom0-swap\n")
+        .expect(&asm);
+    let zero = asm
+        .find("dd if=/dev/zero of=/dev/mapper/qubes_dom0-swap bs=1M count=4 conv=fsync")
+        .expect(&asm);
+    let pool = asm.find("--type thin-pool").expect(&asm);
+    assert!(up < wipe && wipe < zero && zero < pool, "{asm}");
+    assert!(
+        asm.contains("--type thin -V 2048m -n vm-vault-private"),
+        "{asm}"
+    );
+    assert!(!asm.contains("qubes_dom0-vm--vault"), "{asm}");
+    // A name that isn't such an LV: one that was read, one that isn't there.
+    for bad in ["qubes_dom0/vm-work-private", "qubes_dom0/vm-nope"] {
+        let mut a = args.to_vec();
+        a.extend(["--accept-empty", bad]);
+        assert_eq!(
+            qubes_plan_with(&v, &a).problems,
+            vec![format!(
+                "--accept-empty {bad}: not an LV whose content the dump couldn't read; those are qubes_dom0/swap, qubes_dom0/vm-vault-private"
+            )]
+        );
+    }
+
+    // A skip-flagged LV that couldn't be activated: its own warning alone.
+    // Where lvs doesn't run, it's named like any other.
+    let skip = "vm-work-private-1794670270-back";
+    let (t, mut r) = qubes_tree_without(&[skip]);
+    r.answers.retain(|k, _| !k.starts_with("lvchange "));
+    let w = warning_texts(&run(&t, true, r));
+    assert!(
+        w.len() == 1 && w[0].contains("couldn't be activated read-only"),
+        "{w:?}"
+    );
+    let (t, mut r) = qubes_tree_without(&[skip]);
+    r.answers.retain(|k, _| !k.starts_with("lvs "));
+    let v = run(&t, true, r);
+    let w = warning_texts(&v);
+    assert!(
+        w.len() == 1 && w[0].contains(&format!("qubes_dom0/{skip} (2 GiB, thin, activation skip)")),
+        "{w:?}"
+    );
+
+    // That snapshot accepted: an empty thin LV of its own, made with the
+    // others before its place in the forest, never a snapshot; what is a
+    // snapshot of it is still made from it.
+    let full = format!("qubes_dom0/{skip}");
+    let p = qubes_plan(&v).problems;
+    assert!(
+        p.len() == 1
+            && p[0].starts_with(&format!("thin snapshot {full} "))
+            && p[0].contains(&format!("--accept-empty {full} ")),
+        "{p:?}"
+    );
+    let b = qubes_plan_with(&v, &["--accept-empty", &full]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes.iter().any(
+            |n| n.starts_with(&format!("--accept-empty: thin snapshot {full} of "))
+                && n.contains("comes back as an empty thin LV of its own")
+        ),
+        "{:?}",
+        b.notes
+    );
+    let asm: String = b.stage(Stage::Assemble).iter().map(Cmd::shell).collect();
+    assert!(
+        asm.contains(&format!(
+            "--type thin -V 2048m -n {skip} --thinpool vm-pool"
+        )),
+        "{asm}"
+    );
+    let rs: String = b
+        .stage(Stage::Restore)
+        .iter()
+        .map(|c| format!("{}\n", c.argv.join(" ")))
+        .collect();
+    assert!(!rs.contains(&format!("-n {skip} ")), "{rs}");
+    assert_eq!(rs.matches("--snapshot qubes_dom0/").count(), 12, "{rs}");
+}
+
+/// Inactive LVs lvs lists: activated read-only for the dump and let go, so
+/// read, and raw volumes whatever they hold (a container's ext4 on a thin
+/// LV, an ext4 on a linear one; `qubes_tree` without Qubes: no qubes.xml).
+/// load writes their images and makes no filesystem on them.  Swap is made.
+/// One whose activation fails is warned of and refused; a volume group
+/// Proxmox shares is left alone.
+#[test]
+fn inactive_lvs_read() {
+    use crate::load::{Stage, commands::Cmd};
+    let names = ["swap", "vm-vault-private"];
+    let debian = |t: &Tree| {
+        t.file(
+            "/etc/os-release",
+            "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+        );
+    };
+    let (t, r) = qubes_tree();
+    debian(&t);
+    let r = qubes_inactive_runner(r, &names);
+    let calls = r.calls.clone();
+    let v = run(&t, true, r);
+    let dm = |v: &Value, lv: &str| {
+        arr(v, &["storage", "dm_devices"])
+            .iter()
+            .find(|d| d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(lv))
+            .unwrap()
+            .clone()
+    };
+    assert!(dm(&v, "swap").get("raw_volume").is_none());
+    let vault = dm(&v, "vm-vault-private");
+    assert_eq!(s(&vault, &["content", "type"]), "ext4");
+    assert_eq!(
+        s(&vault, &["raw_volume", "why"]),
+        "it wasn't active, so no backup of files has its ext4"
+    );
+    assert_eq!(
+        vault.at(&["raw_volume", "activated"]),
+        Some(&Value::Bool(true))
+    );
+    let w = warning_texts(&v);
+    assert!(
+        w.iter().any(|x| x.starts_with("LVM: not active, so activated read-only for the dump and let go after it: qubes_dom0/vm-vault-private (")),
+        "{w:?}"
+    );
+    assert!(
+        !w.iter().any(|x| x.contains("refuses this layout")),
+        "{w:?}"
+    );
+    // The thin one's device set read-only right after its lvchange.
+    let all = calls.borrow().clone();
+    let ro = all
+        .iter()
+        .position(|c| c == "blockdev --setro /dev/mapper/qubes_dom0-vm--vault--private")
+        .unwrap();
+    assert_eq!(
+        all[ro - 1],
+        "lvchange --activate y qubes_dom0/vm-vault-private"
+    );
+    // Activated before anything is read, let go at the end, in order.
+    let changes: Vec<String> = calls
+        .borrow()
+        .iter()
+        .filter(|c| c.starts_with("lvchange "))
+        .map(|c| {
+            let mut w = c.split(' ');
+            let (on, name) = (w.nth(2).unwrap().to_string(), c.rsplit('/').next().unwrap());
+            format!("{on} {name}")
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        vec![
+            "y swap",
+            "y vm-vault-private",
+            "n swap",
+            "n vm-vault-private"
+        ]
+    );
+    assert!(
+        calls
+            .borrow()
+            .iter()
+            .position(|c| c.starts_with("dmsetup"))
+            .unwrap()
+            > calls
+                .borrow()
+                .iter()
+                .position(|c| c.starts_with("lvchange"))
+                .unwrap()
+    );
+    let b = qubes_plan(&v);
+    let fmt: String = b.stage(Stage::Format).iter().map(Cmd::shell).collect();
+    assert!(
+        fmt.contains("mkswap") && !fmt.contains("vm--vault"),
+        "{fmt}"
+    );
+    let rs: String = b
+        .stage(Stage::Restore)
+        .iter()
+        .map(|c| format!("{}\n", c.argv.join(" ")))
+        .collect();
+    assert!(
+        rs.contains("dump latest:/.bko-holt/raw/qubes_dom0/vm-vault-private.img")
+            && rs.contains("--chunk 65536 /dev/mapper/qubes_dom0-vm--vault--private;"),
+        "{rs}"
+    );
+    // The dump activated it: no word of --accept-empty's.
+    assert!(
+        qubes_plan_with(&v, &["--accept-empty", "qubes_dom0/vm-vault-private"])
+            .problems
+            .iter()
+            .any(|p| p.ends_with("this layout has none"))
+    );
+
+    // The linear one holding ext4: raw, written with the linear ones.
+    let (t, r) = qubes_tree();
+    debian(&t);
+    t.file(
+        "/dev/dm-1",
+        ext4_with("", "9b0e5c11-0000-4000-8000-0000000000aa"),
+    );
+    let v = run(&t, true, qubes_inactive_runner(r, &names));
+    assert_eq!(
+        s(&dm(&v, "swap"), &["raw_volume", "why"]),
+        "it wasn't active, so no backup of files has its ext4"
+    );
+    let b = qubes_plan(&v);
+    let fmt: String = b.stage(Stage::Format).iter().map(Cmd::shell).collect();
+    assert!(!fmt.contains("qubes_dom0-swap"), "{fmt}");
+    assert!(
+        b.stage(Stage::Restore).iter().any(|c| c
+            .argv
+            .iter()
+            .any(|a| a.contains("raw-write --size")
+                && a.contains("--chunk 65536 /dev/mapper/qubes_dom0-swap;"))),
+        "{:?}",
+        b.notes
+    );
+
+    // Activation fails for one: its own warning, and load's refusal.
+    let (t, r) = qubes_tree_without(&["vm-vault-private"]);
+    debian(&t);
+    let mut r = qubes_inactive_runner(r, &names);
+    r.answers
+        .retain(|k, _| !(k.starts_with("lvchange --activate y ") && k.contains("vault")));
+    let v = run(&t, true, r);
+    let w = warning_texts(&v);
+    assert_eq!(
+        w.iter().filter(|x| x.contains("vault")).collect::<Vec<_>>(),
+        vec![
+            "qubes_dom0/vm-vault-private isn't active and couldn't be activated read-only for the dump (lvchange -ay failed): its content wasn't read, and bko-holt load refuses this layout without --accept-empty qubes_dom0/vm-vault-private"
+        ],
+        "{w:?}"
+    );
+    assert!(
+        qubes_plan(&v)
+            .problems
+            .iter()
+            .any(|p| p.starts_with("thin LV qubes_dom0/vm-vault-private "))
+    );
+
+    // Proxmox's shared group: nothing of it activated, a warning says why.
+    let (t, r) = qubes_tree_without(&["vm-vault-private"]);
+    debian(&t);
+    t.file(
+        "/etc/pve/storage.cfg",
+        "lvm: san\n\tvgname qubes_dom0\n\tshared 1\n",
+    );
+    let r = qubes_inactive_runner(r, &["vm-vault-private"]);
+    let calls = r.calls.clone();
+    let w = warning_texts(&run(&t, true, r));
+    assert!(
+        !calls.borrow().iter().any(|c| c.starts_with("lvchange ")),
+        "{:?}",
+        calls.borrow()
+    );
+    assert!(
+        w.iter().any(|x| x.contains("qubes_dom0/vm-vault-private (2 GiB, thin); the dump left them alone, as volume group qubes_dom0 is Proxmox's shared storage san (/etc/pve/storage.cfg), so they may be in use on another machine; activate them")),
+        "{w:?}"
+    );
+}
+
+/// An LV that was active and mounted nowhere, holding a filesystem load
+/// makes: made, and said to stay empty (a running container's); not swap,
+/// nor the mounted root.
+#[test]
+fn unmounted_lv_is_said_to_stay_empty() {
+    let (t, r) = qubes_tree();
+    t.file(
+        "/etc/os-release",
+        "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+    );
+    let v = run(&t, true, r);
+    let b = qubes_plan(&v);
+    let n: Vec<&String> = b
+        .notes
+        .iter()
+        .filter(|n| n.contains("is made anew and stays empty"))
+        .map(|n| n as &String)
+        .collect();
+    assert!(
+        n.iter().any(|x| x.starts_with("qubes_dom0/vm-vault-private: its ext4 is made anew and stays empty: it was mounted nowhere when the dump was made")),
+        "{n:?}"
+    );
+    assert!(
+        !n.iter()
+            .any(|x| x.starts_with("qubes_dom0/root:") || x.starts_with("qubes_dom0/swap:")),
+        "{n:?}"
+    );
+}
+
+/// A volume group that lies in a raw volume (a virtual machine's, its PV
+/// straight on the LV): load makes nothing of it, as its bytes come back
+/// with the volume's.
+#[test]
+fn inner_volume_group_comes_with_its_raw_volume() {
+    use crate::load::{Stage, commands::Cmd};
+    let (t, r) = qubes_tree();
+    let v = run(&t, true, r);
+    let mut w = v.clone();
+    let vault = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| d.at(&["dm", "lv"]).and_then(Value::as_str) == Some("vm-vault-private"))
+        .map(|d| s(d, &["name"]))
+        .unwrap();
+    let inner = crate::json::parse(&format!(
+        r#"{{"name": "guest", "id": "gggggg-gggg-gggg-gggg-gggg-gggg-gggggg", "extent_size_bytes": 4194304, "status": [], "flags": [],
+            "physical_volumes": [{{"name": "pv0", "id": "hhhhhh-hhhh-hhhh-hhhh-hhhh-hhhh-hhhhhh", "device": "{vault}", "status": ["ALLOCATABLE"]}}],
+            "logical_volumes": [{{"name": "r", "id": "x", "status": ["VISIBLE"], "flags": [], "segments": [{{"type": "raid1"}}]}},
+             {{"name": "t", "id": "y", "status": ["VISIBLE"], "flags": [], "segments": [{{"type": "thin", "thin_pool": "p", "origin": "u"}}]}}]}}"#
+    ))
+    .unwrap();
+    let mut vgs = arr(&v, &["storage", "lvm", "volume_groups"]).clone();
+    vgs.push(inner);
+    set_at(
+        &mut w,
+        &["storage", "lvm", "volume_groups"],
+        Value::Arr(vgs),
+    );
+    let b = qubes_plan(&w);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let asm: String = b.stage(Stage::Assemble).iter().map(Cmd::shell).collect();
+    assert!(!asm.contains("guest"), "{asm}");
+}
+
+/// The inactive LVs load makes empty: a volatile volume (no warning, no
+/// problem, its note as ever; by its name when the dump has no
+/// storage.qubes, but not on another system), and a thin LV the dump shows
+/// to hold nothing, by its own mapped bytes or its pool's use.
+#[test]
+fn qubes_inactive_meant_empty() {
+    let (t, r) = qubes_tree_without(&["vm-work-volatile"]);
+    let v = run(&t, true, r);
+    assert_eq!(warning_texts(&v), Vec::<String>::new());
+    let volatile = |w: &Value| {
+        let b = qubes_plan(w);
+        (
+            b.problems
+                .iter()
+                .filter(|x| x.contains("vm-work-volatile"))
+                .count(),
+            b.notes
+                .iter()
+                .filter(|x| x.starts_with("qubes_dom0/vm-work-volatile: Qubes's volatile volume"))
+                .count(),
+        )
+    };
+    assert!(qubes_plan(&v).problems.is_empty());
+    assert_eq!(volatile(&v), (0, 1));
+    let mut w = v.clone();
+    set_at(&mut w, &["storage", "qubes"], Value::Null);
+    assert_eq!(volatile(&w), (0, 1));
+    set_at(&mut w, &["os", "id"], Value::from("fedora"));
+    set_at(&mut w, &["os", "version_id"], Value::from("44"));
+    assert_eq!(volatile(&w), (1, 0));
+
+    let (t, r) = qubes_tree_without(&["vm-vault-private"]);
+    let v = run(&t, true, r);
+    let at = |n: &str, k: &str| {
+        let i = arr(
+            &v,
+            &["storage", "lvm", "volume_groups", "0", "logical_volumes"],
+        )
+        .iter()
+        .position(|l| l.get("name").and_then(Value::as_str) == Some(n))
+        .unwrap()
+        .to_string();
+        let mut w = v.clone();
+        set_in(
+            &mut w,
+            &[
+                "storage",
+                "lvm",
+                "volume_groups",
+                "0",
+                "logical_volumes",
+                &i,
+                k,
+            ],
+            Value::from(0u64),
+        );
+        qubes_plan(&w).problems
+    };
+    assert_eq!(qubes_plan(&v).problems.len(), 1);
+    assert!(at("vm-vault-private", "mapped_bytes").is_empty());
+    assert!(at("vm-pool", "data_used_bytes").is_empty());
 }
 
 /// What load refuses on a Qubes dump: a thin LV with an external origin;

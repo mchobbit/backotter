@@ -276,8 +276,9 @@ efivarfs bound in):
    `boot.initramfs.generator` names it (the restore changed identifiers the
    image embeds: crypttab, mdadm.conf, the zpool cache, LVM and md UUIDs):
    - Debian's family (and Chimera): `update-initramfs -u -k all`;
-   - dracut (Fedora, Rocky, Void, EndeavourOS, Garuda, openSUSE): `dracut
-     --force --kver K` for each kernel in `/lib/modules` (EndeavourOS with
+   - dracut (Fedora, Rocky, Mageia, Void, EndeavourOS, Garuda, openSUSE):
+     `dracut --force --kver K` for each kernel in `/lib/modules` (Mageia's
+     dracut writes `/boot/initrd-K.img` by default; EndeavourOS with
      GRUB, by eos-dracut, and Garuda, by garuda-dracut-support, name each
      image after its kernel's package: their own `dracut-rebuild`);
    - mkinitcpio (Arch and its family): `mkinitcpio -P`; mkinitfs (Alpine):
@@ -312,7 +313,12 @@ efivarfs bound in):
      generation's kernel and initrd are store items, named by grub.cfg).
 4. The boot loader, as `boot.loader` recorded it:
    - GRUB on BIOS: `grub-install` on the target disks that map to debconf's
-     `grub-pc/install_devices`, then `update-grub`.  NixOS: the store's own
+     `grub-pc/install_devices`, then `update-grub`.  Mageia
+     (docs/design/mageia.md, decision 11): after its `grub2-install`,
+     `/boot/grub2/install.sh`, which grub2-common's updates run again, is
+     made to name that disk by its `/dev/disk/by-id` link, only when it is
+     the one line `grub2-install /dev/X`; a USB disk, or one with no such
+     link, leaves it as restored, with a log line.  NixOS: the store's own
      GRUB's `grub-install`, grub.cfg kept.  Guix System, whose store holds
      no GRUB: the rescue's `grub-bios-setup --directory` on the source's own
      `boot.img` and `core.img`, restored in `/boot/grub/i386-pc`, grub.cfg
@@ -355,6 +361,16 @@ efivarfs bound in):
      (254 under the rescue, 253 under Slackware's huge kernel), so the
      kernel finds root by name instead.  The user's lilo.conf is kept as it
      was.  Only boot= a whole disk, by kernel name.
+     GRUB 2 without shim on Mageia (`os.id` mageia, docs/design/mageia.md,
+     decision 5), whose `EFI/mageia/grubx64.efi` is `grub2-install`'s own
+     image and names /boot's partition by its number, is installed again:
+     `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
+     --bootloader-id=mageia --no-nvram`; `EFI/BOOT/BOOTX64.EFI` is renewed
+     only when it is a copy of that GRUB (in the dump's ESP inventory, or,
+     with `--reformat`, by the restored files' bytes; `--removable` writes
+     it); then `grub2-mkconfig -o /boot/grub2/grub.cfg`, and the `mageia`
+     boot entry by efibootmgr.  On UEFI `install.sh` names no disk and is
+     left alone.
    - ELILO (Slackware on UEFI, `boot.elilo`): nothing installed; after the
      mkinitrd step the new initrd is copied over each ESP copy of it
      (`EFI/Slackware`, `EFI/BOOT`), and the "Slackware" NVRAM entry for

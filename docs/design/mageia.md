@@ -3,9 +3,11 @@
 2026-11-27. Prepared ahead of a request to support Mageia, the independent
 RPM distribution that descends from Mandriva, with its own installer (DrakX),
 package tool (urpmi) and security tool (msec). It is added the same way as
-Solus, Leap 16 and PikaOS. **Status: approved 2026-11-27 by the user with every recommended decision (the last section). ON HOLD: nothing is built until the user says proceed.** Nothing
-is built. No repo file but this one has changed, and nothing has run on a farm
-host, the Thinkpad (the A100), mybig512 or the rescue stick.
+Solus, Leap 16 and PikaOS. **Status: approved 2026-11-27 by the user with every recommended decision (the last section); being finished by the "Finishing plan (2026-12-01)", approved 2026-12-02.** M1,
+M2, M3 and M8 are built, and the plain BackShot1 run on the A100 passed
+(M9: "What M9 found"; its plain reboot and the Secure Boot state
+afterwards are unconfirmed, and the `--luks` run is skipped). M4-M7 are
+open, M10 (docs) partly done; the plan's Status table has the detail.
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 leave open. The first guest (M2) settles each one before any code that
@@ -395,9 +397,9 @@ uefi-vars.fd`, `--snapshot`) and came up through `Boot0001* mageia`
   `mdmonitor.service` failed (state `degraded`); the first boot also fails
   `sshd-keygen@rsa` and `sshd-keygen@ed25519` (the three instances race on
   one script; all six host keys exist after it). `mandriva-everytime` is
-  enabled; `/etc/sysconfig/msec` doesn't set `SECURE_LEVEL`; whether
-  `/etc/issue.net` is rewritten per boot stays open for M6 (both files were
-  written at the install's first boot). `/etc/sysconfig/harddrake2` has
+  enabled; `/etc/sysconfig/msec` doesn't set `SECURE_LEVEL`; `/etc/issue` and
+  `/etc/issue.net` are both rewritten at every boot, with the same bytes
+  (settled 2026-12-01: Rehearsed, "bs1-manifest"). `/etc/sysconfig/harddrake2` has
   `kernel kernels previous_hw service.conf xorg`.
 - **dnf:** `/usr/bin/dnf -> dnf5` is installed; urpmi 8.136,
   remove-old-kernels 1.0.6, kernel-desktop-latest.
@@ -502,7 +504,7 @@ Chopin): every test passes and no golden plan moved
 - Not settled here: whether Mageia's boot.img is classed `grub2` (the
   scenario's MBR is the shared sample; no BIOS guest).
 
-## What M8 built (2026-12-01, code only; rehearsals pending)
+## What M8 built (2026-12-01, code only; rehearsed below)
 
 - **bs1-adopt:** the 12th `pkg_install` column (MAGEIA: openssh-server,
   python3, util-linux, avahi) and its `mageia` arm ahead of apt and dnf;
@@ -560,8 +562,9 @@ Chopin): every test passes and no golden plan moved
 
 ## Rehearsed (2026-12-01, QEMU only)
 
-All three rehearsals PASS, after four fixes found by them. Nothing ran on
-the A100, mybig512 or the rescue stick. Placed by `testvm/pick-host`
+All three rehearsals PASS, after four fixes found by them. The
+rehearsals used neither the A100, mybig512 nor the rescue stick; the A100's
+own run came later that day ("What M9 found"). Placed by `testvm/pick-host`
 (chopin, cinqcent, cage), each under `cmp-run.sh --reserve`; TEST_IMG
 `backotter-live-linux-dev.20261201.bf65165-amd64.img`; bko-holt M3's
 static build (`bko-holt 0.2.6`, sha256 `dbed9368…c9c0a5`: bda2080d only
@@ -619,10 +622,53 @@ What the rehearsals settled and fixed:
   every boot (noted, as on DrakX's install), `lm_sensors` didn't. The
   mirror list answered every time.
 
+## What M9 found (2026-12-01, the A100)
+
+From the Testing on Thinkpad session's memory note
+(`memory/mageia-backshot1.md`); the run's own RESULT and logs are on
+mybig512 and weren't read for this section.
+
+- **The plain run PASSed:** `mageia-10-20261201-102000`, 184,092 files, 0
+  unexpected, on the re-verify after 0a4c39b4 (below). The user accepted it
+  as M9 (D-A, 2026-12-02).
+- **The install was by hand,** by the user, from the Live Xfce ISO
+  (draklive-install): an ESP at `/boot/EFI`, ext4 `/` and `/home`, swap, no
+  LUKS. So this run didn't use `mageia-bootstrap.sh`: its plain mode is
+  rehearsed in QEMU only.
+- **mybig512's `bs1-adopt` was stale** (2026-11-27, without Mageia's arms):
+  shorewall blocked SSH and mDNS until the user ran the new one (df6aedae)
+  at the console. Sync the drive's backshot1 tools from main before a
+  Mageia run.
+- **The first verify failed only on msec's two files,**
+  `etc/security/msec/perms.conf` and `security.conf`: msec.service rewrites
+  both at every boot with the same bytes. 0a4c39b4 put them in
+  `MAGEIA_REMADE`, and the re-verify passed.
+- **bko-holt:** `bin/bko-holt` on mybig512 is now M3's build (sha256
+  `dbed9368…`); the one before it is kept as `bko-holt.prev-20261201`.
+- **The `--luks` run panicked, and is skipped.** That afternoon
+  `mageia-bootstrap.sh --luks` installed cleanly on the A100 (13:43, log
+  `install-20261201-134313-exit0.log` on mybig512), but the installed
+  system's boot panicked right after systemd's passphrase prompt. No
+  journal was written, and the panic's text wasn't captured. The initrd
+  looked complete (systemd, systemd-cryptsetup, crypttab, plymouth, drm),
+  and the QEMU rehearsal boots the same setup. The cause is unknown. The
+  user chose to skip it, so on the A100 `--luks` (family S) is unproven;
+  F21 says how to resume (a photo of the panic, or GRUB's recovery entry).
+- **Unconfirmed: the plain reboot of the restored disk,** which M9's row
+  asks for ("`bs1-manifest` entries from the restored reboot"). The note
+  has only the re-verify. If it wasn't done, it goes first in that
+  session's attended queue.
+- **Unconfirmed: Secure Boot.** It was off for the run, and the user was to
+  turn it back on; nothing records whether that has happened.
+
 ## Finishing plan (2026-12-01)
 
 **Approved 2026-12-02 by the user, every recommendation (D-A to D-H).** The Dec 21
-resume is cancelled (F0 done).
+resume is cancelled (F0 done). **Paused by the user 2026-12-02, before wave 2.**
+Wave 1 (F1-F3) is done. Wave 2's agents were already running when the pause
+came and were stopped: F5-F7, F10 and F11 are written and reviewed with no
+findings, F8-F9 are written in part and unreviewed. All of wave 2 is
+uncommitted in the working tree; no guest has run.
 
 This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
 
@@ -657,8 +703,8 @@ A commit "by path" would sweep those hunks into a Mageia commit. For each of the
 | M6 | Test2 (golden plan, S-mga/K-mga, registrations) | open, not started. Only a77b113f's `unmapped_ignore` line exists |
 | M7 | `mageia10-luks` | open, not started |
 | M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover is `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks` (:1280-1283), which waits on M7 |
-| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. None of this is in the spec yet |
-| M10 | Docs | partly done: holt/README.md:94 and `osrel.rs`:228-233 are in. Missing: the HoltTest1 1Obscure row and the HoltTest1All list, SticTest1's README, `layload.md`, the `bs1-all.md` row, the M9 outcome in this spec and in BackShot1's README, and the memory note |
+| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. Accepted as M9 (D-A); "What M9 found" records it. The plain reboot and Secure Boot are unconfirmed |
+| M10 | Docs | partly done: holt/README.md:94 and `osrel.rs`:228-233 are in. Missing: the HoltTest1 1Obscure row and the HoltTest1All list, and SticTest1's README (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
 
 Every Mageia commit is in origin/main already, and no Mageia file is uncommitted.
 
@@ -1076,7 +1122,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 | Packages | rpm 4.20.1, sqlite, in **`/var/lib/rpm`** (not `/usr/lib/sysimage`). **urpmi** 8.13x is the primary tool (`/etc/urpmi/urpmi.cfg`, `/var/lib/urpmi`). **dnf5** 5.4 is installed beside it on fresh installs, with the core release and updates repos enabled (mageia-repos-10-2). `/usr/bin/dnf` is a symlink to `dnf5` (M1). A DVD install leaves urpmi with only the DVD medium. Mageia's own `remove-old-kernels` 1.0.6 is in core and installed by default (rpmsrate:674, CAT_SYSTEM level 5). Core has `lib64nss-mdns2` 0.15.1 (+ `nss-mdns-data`), `avahi` 0.8, `openssh-server` 10.0p1, `python3` 3.13.13, `efibootmgr` 18, `shorewall` 5.2.8, `shorewall-ipv6` and `firewalld` 2.4.0 (core.txt) | Rocky (rpm) |
 | Init and security | systemd 258.7, usr-merged. SELinux is built in, but `CONFIG_LSM="yama,landlock,bpf"` leaves it off; there is no AppArmor. Presets enable sshd, chronyd, NetworkManager, dhcpcd, avahi-daemon, firewalld and shorewall (whichever is installed), crond, `plocate-updatedb.timer`, `dnf-makecache.timer` and rpmdb-rebuild. The "SSH Server" group is selected by default (compssUsers.pl:211-215). Classic installs use **shorewall** (with mandi-ifw); firewalld with manafirewall is the newer option | — |
 | msec | Security level "standard" (security/level.pm:8-25). `msec.service` runs at boot; `/etc/cron.hourly/msec` re-applies settings every hour; the daily and weekly checks write `/var/log/security*` and `/var/log/msec.log`. `CHECK_PERMS_ENFORCE=no` at "standard", so it reports file modes but doesn't change them; the only `force` entries in perm.standard are under /var/log. drakx's `security` is numeric: 0 none, 1 standard, 2 secure (security/level.pm:8-14, 39-45). `ALLOW_REMOTE_ROOT_LOGIN=without-password`, and **msec writes `/etc/ssh/sshd_config`**: its regex knows only `PermitRootLogin (no\|yes\|without-password\|forced-commands-only)` (msec `plugins/network.py:76`); with none of those uncommented in the main file (adopt's `prohibit-password`, or a drop-in), it appends `PermitRootLogin without-password` at the end (network.py:120-141; libmsec.py:535 `at_end_if_not_found=1`), at boot and hourly, once. sshd's first match keeps an earlier line, so login works, but the file changes | — |
-| Per-boot churn | `mandriva-everytime.service` (its script `/usr/libexec/mageia_everytime`, initscripts) rewrites `/etc/issue` when `SECURE_LEVEL<4`, and `/etc/issue.net` only when `SECURE_LEVEL<3`; the default is 3 when `/etc/sysconfig/msec` doesn't set it, so issue.net is probably not rewritten (*Check*). It also creates `/etc/resolv.conf` if missing, runs Globetrotter's `hwprofile` or `set-netprofile` if present, and runs harddrake's hardware check. **On new hardware harddrake can reconfigure X/KMS, the kernel command line and modules**, and shows dialogs with a 25 s timeout. It writes `/etc/sysconfig/harddrake2/{previous_hw,kernel,xorg}`. `mandriva-save-dmesg` rotates `/var/log/dmesg` | — |
+| Per-boot churn | `mandriva-everytime.service` (its script `/usr/libexec/mageia_everytime`, initscripts) rewrites `/etc/issue` when `SECURE_LEVEL<4`, and `/etc/issue.net` only when `SECURE_LEVEL<3`; the default is 3 when `/etc/sysconfig/msec` doesn't set it, so issue.net looked unlikely to be rewritten; it is (settled 2026-12-01: both come back with the same bytes at every boot, Rehearsed). It also creates `/etc/resolv.conf` if missing, runs Globetrotter's `hwprofile` or `set-netprofile` if present, and runs harddrake's hardware check. **On new hardware harddrake can reconfigure X/KMS, the kernel command line and modules**, and shows dialogs with a 25 s timeout. It writes `/etc/sysconfig/harddrake2/{previous_hw,kernel,xorg}`. `mandriva-save-dmesg` rotates `/var/log/dmesg` | — |
 
 ## What already works, and what doesn't
 
@@ -1621,14 +1667,15 @@ crypttab key field `/backshot1/keys/disk-passphrase:LABEL=mybig512` with
 New entries only once a plain reboot of the restored system shows them, as
 BigLinux and Zorin were done:
 
-- `etc/issue` (mandriva-everytime, when `SECURE_LEVEL<4`; the same
-  hardware gives the same text, so probably REMADE). `etc/issue.net` is
-  probably not rewritten (only when `SECURE_LEVEL<3`, default 3; *Check*
-  `/etc/sysconfig/msec`). `etc/resolv.conf` only if it was missing;
+- `etc/issue` and `etc/issue.net` (mandriva-everytime): settled
+  2026-12-01, both rewritten at every boot with the same bytes, so both are
+  in `MAGEIA_REMADE` (b70769a8). `etc/resolv.conf` only if it was missing;
 - `etc/ssh/sshd_config`, if msec's append (see adopt) happened after the
   backup;
 - `etc/sysconfig/harddrake2/*`;
-- msec's `/etc/security/msec/*`, if its runs rewrite them.
+- msec's `/etc/security/msec/perms.conf` and `security.conf`: settled on
+  the A100, rewritten with the same bytes at every boot, in `MAGEIA_REMADE`
+  (0a4c39b4).
 
 `package_list` (bs1-common:478-499 reaches `rpm -qa`), `failed_units` and
 `hold_snapshotters` need no change. Mageia has no snapshotter; msec runs from

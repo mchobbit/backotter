@@ -1,5 +1,14 @@
 # BackShot1All: every distro with a passing backup on mybig512, again, with today's tools (draft)
 
+2026-12-02: row 38 (Mageia 10, the A100's run of 2026-12-01) joins by the
+Dropped rows rule, so there are 38 rows; its repo size and minutes are est.
+until its RESULT on mybig512 is read, and the totals below include them. The
+other distros that passed on the A100 after 2026-11-24 aren't in the table
+yet. That run's note also says the drive's `bin/bko-holt` is now Mageia
+M3's build (sha256 dbed9368…, the one before kept as
+`bko-holt.prev-20261201`), so what is said below of the staged bko-holt
+(86152cb6…), read on 2026-11-24, no longer holds: item 0 reads it again.
+
 2026-11-24: widened at the user's word to every distro with a passing A100
 BackShot1 and a backup on mybig512. The Dropped rows rule (a distro rejoins
 once a fresh install passes BackShot1 on the Thinkpad) has let 30 runs back
@@ -11,7 +20,7 @@ attended (typed passphrases: Ubuntu 26.10's ZFS keystore, Manjaro's GRUB
 cryptodisk, Alpine's mkinitfs LUKS), so the attended block is back and goes
 first (Order). The 2026-11-24 listing also showed that the seven rows of
 the 2026-11-17 cut are all X13 backups (disk 214532A60C34), which A would
-now restore onto the A100: Q6. Estimated machine time is now about 16 h 35 min, so the run spans
+now restore onto the A100: Q6. Estimated machine time is now about 17 h, so the run spans
 sittings (Order). The questions this opens are Q6-Q10 (Open questions,
 2026-11-24); Decisions 1-5 still hold.
 
@@ -63,9 +72,10 @@ one unpushed commit on 2026-11-17.
 
   Every L has BackShot1's keys and hostname, so nothing is installed. Its
   snapshot is `latest:/mnt/bs1-src`.
-- **The library spans 2026-11-16 to 2026-11-23.** Every L logged
+- **Rows 1-37's library spans 2026-11-16 to 2026-11-23** (row 38's is
+  2026-12-01, its `run.log` not read yet). Every one of those L's logged
   rustic-bko's staged sha256, but only two (Aeon's and Artix dinit's) logged
-  the staged bko-holt's (the list under the table). So for the other 35 rows
+  the staged bko-holt's (the list under the table). So for the other 35 of rows 1-37
   A is also a test of today's bko-holt loading an older build's dump, and
   the seven rows of the 2026-11-17 cut are X13 backups loaded onto the A100
   (Q6).
@@ -169,6 +179,7 @@ one unpushed commit on 2026-11-17.
 | 35 | Slackware64-current, pinned 20261121 (kernel 7.3.5, ELILO, ESP + ext4 root, rc.d; no LUKS) | slackware-16.0-20261123-042127 | 4.7G | none (rc.d) | the ELILO entry boots; dhcpcd's ntp.conf rule (b7cf1d8) | 35 min |
 | 36 | Chimera (GNOME, ext4 /, ESP as /boot, systemd-boot + gen-systemd-boot, dinit; no LUKS) | chimera-20261118-040321 | 1.8G | none (dinit) | none beyond verify | 20 min |
 | 37 | KDE neon 24.04 Testing Edition (ext4 /, ESP at /boot/efi, swap; no LUKS) | neon-24.04-20261117-193337 | 3.3G | apt timers, packagekit (Discover) if active | none beyond verify | 20 min |
+| 38 | Mageia 10 (draklive-install, Live Xfce: ESP at /boot/EFI, ext4 / and /home, swap, GRUB 2 without shim, so Secure Boot off; shorewall, msec; no LUKS) | mageia-10-20261201-102000 | about 3G est. | none (msec cron, dnf-makecache: var only) | msec's rules (0a4c39b4): A is the first whole run with them; whether the A100's Secure Boot is off now is unconfirmed | 25 min est. (184,092 files) |
 
 Each L is the newest run of its stack whose own restore passed, by the
 drive's `runs/` as listed read-only on 2026-11-24. The machine is the disk
@@ -215,14 +226,16 @@ start to verify's end on the drive plus 3 min for `to-stick`.
 | slackware-16.0-20261123-042127 | A100 | PASS 2026-11-23 on re-verify after b7cf1d8, 11 min est. |
 | chimera-20261118-040321 | A100 | PASS 2026-11-18, 5 min est. |
 | neon-24.04-20261117-193337 | A100 | PASS 2026-11-17, 6 min est. |
+| mageia-10-20261201-102000 | A100 | PASS 2026-12-01 on re-verify after 0a4c39b4, 184,092 files, 7 min est. (RESULT not read); its plain reboot is unconfirmed |
 
-The binaries, by each run's `run.log`: every run on the drive logged
+The binaries, by each run's `run.log` (rows 1-37, read 2026-11-24; row
+38's isn't read yet): every run on the drive logged
 rustic-bko f41a91c7… (0.11.4+backotter.16), the staged one. bko-holt's
 sha256 differs by run. The staged one, 86152cb6… (2026-11-23 11:56,
 Artix's 5e4ee13 build, `--version` still 0.2.6), made only the Aeon and
 Artix dinit L's. The L's of 2026-11-16 to 18 logged 3aeccd87…; the others
 745ad9f3…, 19663774…, 20513fee…, f6ce4069… or f90ca6e5… (Slackware's
--current build). So for 35 of the 37 rows, A is today's bko-holt loading an
+-current build). So for 35 of rows 1-37, A is today's bko-holt loading an
 older build's dump.
 
 **Excluded runs on the drive.** They stay where they are (nothing on the
@@ -257,9 +270,9 @@ A about R+1 and B about 2R+3; the table rounds A+B to the nearest 5 min (as
 rows 3 and 7 always did). Typing waits for the attended rows aren't machine
 time and aren't counted.
 
-Total about 16 h 35 min of machine time (est.), not counting fixes: 3 h 11
-min for rows 1-7 and 13 h 25 min for rows 8-37. Without the X13 rows (Q6),
-about 13 h 25 min.
+Total about 17 h of machine time (est.), not counting fixes: 3 h 11
+min for rows 1-7 and 13 h 50 min for rows 8-38. Without the X13 rows (Q6),
+about 13 h 50 min.
 
 **Dropped rows: to return when reinstalled and BackShot1 passes again.**
 Each joins the table, with its stack, holds and extra checks from its
@@ -290,7 +303,7 @@ and earlier), once a fresh install of it passes BackShot1 on the Thinkpad
 
 The front-loading rule (2026-11-13: what needs a typed passphrase or a
 console visit goes first) applies again: three rows are attended. The run is
-about 16 h 35 min of machine time (est.), so it spans sittings: the
+about 17 h of machine time (est.), so it spans sittings: the
 attended block while you're there, then the driver goes on unattended and
 stops at the first FAIL (Fix policy).
 
@@ -318,7 +331,7 @@ stops at the first FAIL (Fix policy).
    (row 1).
 5. **Then the rest:** Rocky, Leap 16, Garuda, Tumbleweed XFS, Fedora 44,
    Ubuntu 24.04, Zorin, NixOS F2FS, Solus, Manjaro F2FS, Slackware, Chimera,
-   KDE neon, and Alpine ext4 (row 7) last, which stays on the laptop (Q5).
+   KDE neon, Mageia, and Alpine ext4 (row 7) last, which stays on the laptop (Q5).
 6. Consecutive A's wipe different stacks: ZFS under LVM on LUKS, LUKS under
    ZFS, btrfs under F2FS, and so on. That is extra coverage of the script's
    own wipe. If Q6 drops the X13 rows, steps 3-5 go on without them.
@@ -332,7 +345,7 @@ Builds and rehearsals go to Chopin, Cinqcent, Cage or Copland through
    - What the laptop runs (on 2026-11-24: Aeon, row 11's L restored, with
      mybig512 at `/run/bs1-backup`), and that no other session is using it
      or mybig512.
-   - `backshot1 list`: the 37 L's are present with `PHASE1_OK`, and the
+   - `backshot1 list`: the 38 L's are present with `PHASE1_OK`, and the
      drive's free space, recorded (289G free on 2026-11-24).
    - Each L's `baseline/unlock.txt` (`attended` for rows 8-10, `drive` for
      the other LUKS rows, `none` for the rest; read 2026-11-24) and its
@@ -517,12 +530,12 @@ succeed."
 
 - **The backup drive filling.**
   - B adds one repository per row, about the size of L's: 22.8G for rows
-    1-7 and about 98G for rows 8-37, so about 121G in all (est.), against
+    1-7 and about 101G for rows 8-38, so about 124G in all (est.), against
     289G free on 2026-11-24. Item 0 records the free space.
   - A rerun of phase 1 adds another.
   - The 80 GB check runs before each phase 1, and nothing on the drive is
     deleted without asking you.
-- **NVMe wear.** 74 restores (37 A's, 37 B's) of a few GiB to about 20 GiB
+- **NVMe wear.** 76 restores (38 A's, 38 B's) of a few GiB to about 20 GiB
   each (Bazzite, Solus, CachyOS the largest): under 1 TB (est.), a small
   fraction of a consumer NVMe's rated endurance.
 - **The rescue image.** `bs1-restore` uses the drive's `bin/`, so the stick
@@ -546,7 +559,7 @@ succeed."
   at its prompt means the drive's key failed: a FAIL and a push, not a
   wait. The queue can't go on past it, since the next step starts from that
   system. Rows 8-10 wait for you instead (Order 1).
-- **Long unattended stretch.** About 15 h after the attended block (est.).
+- **Long unattended stretch.** About 15 h 30 min after the attended block (est.).
   The driver stops at the first FAIL and pushes; the laptop then waits, on
   the rescue or the last system, until the fix (Q10).
 - **Alpine and xfs.** A fresh Alpine boot needs xfs loaded by hand before
@@ -602,7 +615,7 @@ before they are answered.
      or whose A fails only on something tied to the hardware, moves to the
      waiting list rather than getting a fix (BackShot1 is same-machine).
      BigLinux (about 30 min, est., unattended) and Vanilla OS (about 50 min,
-     est., attended, so in Order 1) would join as rows 38 and 39.
+     est., attended, so in Order 1) would join as rows 39 and 40.
    - (b) Move rows 1-7 to the waiting list until each is reinstalled on the
      A100. NixOS and Alpine keep other stacks in rows 32 and 10. About 3 h
      less.
@@ -619,11 +632,11 @@ before they are answered.
    yes, the first hardware test of 49c78eb without a reinstall. It is the
    one exception to "no re-adopt"; B is compared with its own baseline, so
    adopt's dracut module doesn't upset it. No: B is typed too.
-9. **One row per stack, or per distro:** 37 rows with two each for NixOS,
+9. **One row per stack, or per distro:** 38 rows with two each for NixOS,
    Alpine, Artix, Manjaro and Tumbleweed (recommended: each is a different
    layout for load), or one per distro, dropping rows 1, 7, 27, 31 and 34
    (about 2 h less).
 10. **One unattended stretch, or by days:** after the attended block the
-   driver runs Order 2-5 on its own, about 15 h (est.), stopping at the
+   driver runs Order 2-5 on its own, about 15 h 30 min (est.), stopping at the
    first FAIL (recommended), or Order 2-3 one day and 4-5 the next, so the
    laptop doesn't run overnight.

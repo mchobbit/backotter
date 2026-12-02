@@ -1,6 +1,7 @@
-"""HoltTest2's idle rule (holt.Runner.idle_check, item 5 A2): a queue runner alive with no line
-it may run in the todo while no runner has had a job for T2_HOLT_IDLE_S has hung, as copland's
-did on 2026-11-27 (d4aea22).  Before the rule only QUEUE_TIMEOUT_S (16 h) ended such a wait.
+"""HoltTest2's idle rule (holt.Runner.idle_check, item 5 A2): a queue runner alive with an empty
+todo while no runner has had a job for T2_HOLT_IDLE_S has hung, as copland's did on 2026-11-27
+(d4aea22); lines left only for other hosts are no hang (a sound runner may wait on them).
+Before the rule only QUEUE_TIMEOUT_S (16 h) ended such a wait.
 
 holt.run against test_holt.py's fake hosts, one runner of which stays alive with an empty todo
 until its queue's stop is there; and idle_check by itself over a todo, a todo.taken and the done
@@ -195,12 +196,14 @@ class IdleCheck(unittest.TestCase):
         c = Check("debian13\n")
         self.assertEqual(c.polls(100), [])
 
-    def test_lines_left_for_other_hosts(self):
-        # chopin's ONLY_ELSEWHERE leaves redox (by its base guest) and debian13=4 (by its name)
+    def test_lines_left_for_other_hosts_are_no_idle(self):
+        # chopin's ONLY_ELSEWHERE leaves redox and debian13=4 to cinqcent, whose runner waits (for a
+        # slot another run holds, for space, for heat) with no job.  A sound chopin waits too while
+        # any HoltTest run is on it (ht1-queue.sh's host_runs: another run's job, a held debug
+        # run): no hang, no stop, no problem (review of A2: it was a false FAIL at 30 min).
         c = Check("redox+oneshot\ndebian13=4%2\n", elsewhere={"chopin": ["redox", "debian13"]})
-        self.assertEqual(c.polls(31), ["chopin"])
-        self.assertIn("runner on chopin idle with an empty todo (only 2 line(s) left for other hosts) for 30 min",
-                      c.problems[0])
+        self.assertEqual(c.polls(100), [])
+        self.assertEqual(c.problems, [])
 
     def test_a_job_anywhere_holds_every_clock(self):
         taken = "debian13 cinqcent\nredox chopin\n"
@@ -229,7 +232,7 @@ class IdleCheck(unittest.TestCase):
         self.assertEqual(c.polls(100), [])
 
     def test_a_hold_waits(self):
-        c = Check("redox\n", elsewhere={"chopin": ["redox"]}, held={"cinqcent": {"why": "swap"}})
+        c = Check("", held={"cinqcent": {"why": "swap"}})
         self.assertEqual(c.polls(100), [])
 
     def test_only_live_runners(self):

@@ -578,8 +578,9 @@ fn source_json(layout: &Layout) -> Value {
 }
 
 /// Whether --reformat is built for this source at all: not off Linux, not
-/// for ostree, `ABRoot`, NixOS or Guix (their own tools write what names
-/// their filesystems).  A layout --reformat edited already is one it is.
+/// for ostree, `ABRoot`, KDE Linux, `SteamOS`, NixOS or Guix (their own
+/// tools write what names their filesystems).  A layout --reformat edited
+/// already is one it is.
 fn reformat_possible(v: &Value) -> bool {
     if v.get("load_reformat").is_some() {
         return true;

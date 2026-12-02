@@ -561,6 +561,8 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("an ABRoot system".to_string())
     } else if crate::load::kdelinux::of(v).is_some() {
         Some("KDE Linux".to_string())
+    } else if id == Some(crate::steamos::OS_ID) {
+        Some("SteamOS".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
     };
@@ -1559,6 +1561,14 @@ mod tests {
             "{}",
             p.text
         );
+        // SteamOS: no fstab, and GRUB and the partsets name each filesystem.
+        let deck = crate::json::parse(
+            &eos()
+                .compact()
+                .replace(r#""id":"endeavouros""#, r#""id":"steamos""#),
+        )
+        .unwrap();
+        assert_eq!(one(&deck, &[("/", "xfs")]).0, "own_tools");
         // Not about one mount: mount and type are there, null.
         let p = &work_out(&nixos, &re(&[("/", "xfs")])).problems[0];
         assert_eq!(

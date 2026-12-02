@@ -592,6 +592,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         b.problems
             .push("--new-machine is for an encrypted Ubuntu Core; this layout isn't one".into());
     }
+    b.steamos_unrecognised();
     let partition = b.partition();
     let assemble = b.assemble();
     let format = b.format();
@@ -5485,26 +5486,36 @@ impl Builder<'_> {
         let mut out_mkdir: Vec<String> = Vec::new();
         // Ubuntu Core's fstab is the base snap's binds and tmpfs, none of
         // them the backup's tree (load/snapcore.rs mounts that).
-        let kde_fstab = super::kdelinux::of(&self.layout.v).map(|_| {
-            self.layout
+        let own_tree = if super::kdelinux::of(&self.layout.v).is_some() {
+            Some(("KDE Linux", "the btrfs top level and the ESP"))
+        } else if super::steamos::of(&self.layout.v).is_some() {
+            Some(("SteamOS", "its eight partitions"))
+        } else {
+            None
+        };
+        let own_fstab = own_tree.map(|(os, tree)| {
+            let files = self
+                .layout
                 .arr(&["storage", "fstab"])
                 .iter()
                 .filter(|e| s(e, "type").as_deref() != Some("swap"))
                 .filter_map(|e| s(e, "file").filter(|f| f.starts_with('/')))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (os, tree, files)
         });
         // KDE Linux's tree is the btrfs top level and the ESP
         // (load/kdelinux.rs), not fstab's: a line the user added is
         // restored with /etc, and mounted by the restored system, but not
         // here (its paths would be the top level's, not @system's).
-        if let Some(files) = kde_fstab.as_ref().filter(|f| !f.is_empty()) {
+        // SteamOS's is its eight partitions (load/steamos.rs).
+        if let Some((os, tree, files)) = own_fstab.as_ref().filter(|f| !f.2.is_empty()) {
             self.notes.push(format!(
-                "KDE Linux: fstab's {} {} not mounted for the restore: the tree is the btrfs top level and the ESP; the line comes back with /etc",
+                "{os}: fstab's {} {} not mounted for the restore: the tree is {tree}; the line comes back with /etc",
                 files.join(", "),
                 if files.len() == 1 { "is" } else { "are" }
             ));
         }
-        let fstab = if super::snapcore::of(&self.layout.v).is_some() || kde_fstab.is_some() {
+        let fstab = if super::snapcore::of(&self.layout.v).is_some() || own_fstab.is_some() {
             &[][..]
         } else {
             self.layout.arr(&["storage", "fstab"])
@@ -5730,6 +5741,12 @@ impl Builder<'_> {
         // and the ESP at @system/boot, the backup's tree.
         if let Some(k) = super::kdelinux::of(&self.layout.v) {
             let extra = self.kdelinux_mounts(&k.clone());
+            ms.extend(extra);
+        }
+        // SteamOS (load/steamos.rs): no fstab; its eight partitions, the
+        // other slot as a chroot at /mnt.
+        if let Some(st) = super::steamos::of(&self.layout.v) {
+            let extra = self.steamos_mounts(&st.clone());
             ms.extend(extra);
         }
         // Ubuntu Core (load/snapcore.rs): the four partitions at
@@ -6405,6 +6422,9 @@ impl Builder<'_> {
         }
         if let Some(k) = super::kdelinux::of(&self.layout.v) {
             return self.kdelinux_boot(&k.clone());
+        }
+        if let Some(st) = super::steamos::of(&self.layout.v) {
+            return self.steamos_boot(&st.clone());
         }
         let t = self.opts.target.clone();
         let mut out = Vec::new();

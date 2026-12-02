@@ -326,7 +326,8 @@ pub fn node_path(sys: &Sys, node: &str) -> String {
 /// `ABRoot` the present root's abimage.abr (load/abroot.rs), or on Ubuntu
 /// Core ubuntu-data's modeenv (load/snapcore.rs), or on KDE Linux the
 /// installer's @system/etc/machine-id under the btrfs top level
-/// (load/kdelinux.rs).
+/// (load/kdelinux.rs), or on `SteamOS` the image's manifest.json
+/// (load/steamos.rs).
 pub fn restored_marker(layout: &Value) -> &'static str {
     if crate::load::ostree::of(layout).is_some() {
         return crate::load::ostree::MARKER;
@@ -339,6 +340,9 @@ pub fn restored_marker(layout: &Value) -> &'static str {
     }
     if crate::load::kdelinux::of(layout).is_some() {
         return crate::load::kdelinux::MARKER;
+    }
+    if crate::load::steamos::of(layout).is_some() {
+        return crate::load::steamos::MARKER;
     }
     match Family::of_layout(layout) {
         Some(Family::Haiku) => "system",

@@ -375,12 +375,14 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // On Ubuntu Core, ubuntu-data's modeenv (it has no `/` of its own).
     // On KDE Linux, @system/etc/machine-id (/ is the btrfs top level;
     // load/kdelinux.rs's MARKER, a file format doesn't make).
+    // On SteamOS, the image's manifest.json on the rootfs at /.
     let restored = tree_up
         && match Family::of_layout(&layout.v) {
             None if crate::load::ostree::of(&layout.v).is_none()
                 && crate::load::abroot::of(&layout.v).is_none()
                 && crate::load::snapcore::of(&layout.v).is_none()
-                && crate::load::kdelinux::of(&layout.v).is_none() =>
+                && crate::load::kdelinux::of(&layout.v).is_none()
+                && crate::load::steamos::of(&layout.v).is_none() =>
             {
                 sys.exists(&format!("{t}/etc/fstab")) && sys.exists(&format!("{t}/etc/os-release"))
             }

@@ -38,6 +38,7 @@ pub mod shared;
 pub mod sizes;
 pub mod snapcore;
 pub mod status;
+pub mod steamos;
 pub mod target;
 pub mod transactional;
 pub mod truenas;

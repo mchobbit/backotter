@@ -812,3 +812,454 @@ fn steamos_found_only_by_roles() {
         .put("partlabel", "root");
     assert!(crate::steamos::find(&disks).is_none());
 }
+
+/// The load plan of V: vda onto vdb.
+fn plan(v: &Value, extra: &[&str]) -> crate::load::commands::Built {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        },
+    )
+}
+
+/// The stage's commands' arguments, notes left out.
+fn argvs(b: &crate::load::commands::Built, st: crate::load::Stage) -> Vec<Vec<String>> {
+    b.stage(st)
+        .iter()
+        .filter(|c| !c.is_note())
+        .map(|c| c.argv.clone())
+        .collect()
+}
+
+fn has(list: &[String], what: &str) -> bool {
+    list.iter().any(|x| x.contains(what))
+}
+
+/// Every state S4 restores (docs/design/steamos.md, "load"): the table as
+/// it was, the eight mounts at the backup's own paths and devices, the boot
+/// stage that regenerates nothing, the log under home's offload, and each
+/// rootfs's ro put back last.
+#[test]
+fn steamos_load_plans() {
+    use crate::load::Stage;
+    for (st, slf, selected) in [
+        (Steam::default(), "A", "A"),
+        (
+            Steam {
+                updated: true,
+                ..Steam::default()
+            },
+            "B",
+            "B",
+        ),
+        (
+            Steam {
+                updated: true,
+                other_boot: true,
+                ..Steam::default()
+            },
+            "A",
+            "A",
+        ),
+        (
+            Steam {
+                pending: true,
+                ..Steam::default()
+            },
+            "A",
+            "B",
+        ),
+        (
+            Steam {
+                image_labels: true,
+                esp_untriggered: true,
+                ..Steam::default()
+            },
+            "A",
+            "A",
+        ),
+    ] {
+        let (v, _) = steamos_dump(st);
+        assert_eq!(
+            crate::other::restored_marker(&v),
+            "etc/steamos-atomupd/manifest.json"
+        );
+        let b = plan(&v, &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let o = crate::steamos::other_slot(slf);
+
+        // The mounts are backup_sources' paths, each on that source's device.
+        let mounts: Vec<(String, String)> = argvs(&b, Stage::Mount)
+            .iter()
+            .filter(|a| a[0] == "mount")
+            .map(|a| {
+                let at = a[6].strip_prefix("/mnt/bko-target").unwrap();
+                (
+                    if at.is_empty() { "/" } else { at }.to_string(),
+                    a[5].clone(),
+                )
+            })
+            .collect();
+        let mut want: Vec<(String, String)> = arr(&v, &["storage", "backup_sources"])
+            .iter()
+            .map(|x| {
+                (
+                    s(x, &["path"]).to_string(),
+                    s(x, &["device"]).replace("vda", "/dev/vdb"),
+                )
+            })
+            .collect();
+        let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
+        want.sort_by(|x, y| depth(&x.0).cmp(&depth(&y.0)).then(x.0.cmp(&y.0)));
+        assert_eq!(mounts, want);
+        assert_eq!(mounts.len(), 8);
+        let n = |l: &str| 1 + crate::steamos::LABELS.iter().position(|x| *x == l).unwrap();
+        assert_eq!(
+            mounts[0],
+            (
+                "/".to_string(),
+                format!("/dev/vdb{}", n(&format!("rootfs-{slf}")))
+            )
+        );
+        assert!(mounts.contains(&(
+            "/mnt/var".to_string(),
+            format!("/dev/vdb{}", n(&format!("var-{o}")))
+        )));
+        for a in argvs(&b, Stage::Mount).iter().filter(|a| a[0] == "mount") {
+            let zstd = a[4].split(',').any(|x| x == "compress-force=zstd");
+            assert_eq!(zstd, a[2] == "btrfs", "{a:?}");
+            assert_eq!(
+                a[4].contains("tz=") || a[4].contains("time_offset="),
+                a[2] == "vfat"
+                    && v.at(&["storage", "sys_tz_minuteswest"])
+                        .and_then(Value::as_i64)
+                        .is_some(),
+                "{a:?}"
+            );
+        }
+
+        // The table: names, types and PARTUUIDs as they were.
+        let part: String = b
+            .stage(Stage::Partition)
+            .iter()
+            .map(crate::load::commands::Cmd::shell)
+            .collect();
+        for (i, (l, ty, ..)) in PARTS.iter().enumerate() {
+            assert!(
+                part.to_ascii_lowercase().contains(&partuuid(i + 1))
+                    && part.contains(l)
+                    && part.to_ascii_lowercase().contains(*ty),
+                "{l}: {part}"
+            );
+        }
+
+        // The boot stage.
+        let boot = argvs(&b, Stage::Boot);
+        for a in &boot {
+            let all = a.join(" ");
+            for bad in [
+                "mkinitcpio",
+                "grub-install",
+                "update-grub",
+                "grub-mkconfig",
+                "steamcl-install",
+                "holo-",
+                "dracut",
+            ] {
+                assert!(!all.contains(bad), "{bad}: {all}");
+            }
+            assert_ne!(a[0], "chroot");
+            assert!(!all.contains("chroot "), "{all}");
+        }
+        let chk = boot
+            .iter()
+            .position(|a| a.join(" ").contains("sel="))
+            .expect("the check");
+        let script = &boot[chk][2];
+        assert!(
+            script.contains(&format!("self={slf}; sel={selected}\n")),
+            "{script}"
+        );
+        assert!(script.contains(&format!("gpt rootfs-B /dev/vdb {}\n", 5)));
+        assert!(script.contains("rfs A /dev/vdb4\n"));
+        let efi = boot
+            .iter()
+            .position(|a| a[0] == "efibootmgr")
+            .expect("efibootmgr");
+        assert!(boot[efi].contains(&"\\EFI\\steamos\\steamcl.efi".to_string()));
+        let log = boot
+            .iter()
+            .position(|a| {
+                a.join(" ")
+                    .contains("/mnt/bko-target/home/.steamos/offload/var/log/bko-holt")
+            })
+            .expect("the log");
+        assert!(boot[log].join(" ").contains("log-copy"));
+        assert!(chk < efi && efi < log, "{chk} {efi} {log}");
+        let ro: Vec<usize> = boot
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.join(" ").ends_with("ro true"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ro.len(), 2, "{boot:?}");
+        for f in FSID {
+            assert!(
+                boot.iter()
+                    .any(|a| a[0] == "btrfs" && has(a, &format!("/btrfs/{f}")) && has(a, "true")),
+                "{f}: {boot:?}"
+            );
+        }
+        assert!(ro[0] > log);
+        assert!(
+            boot[log + 1..ro[0]]
+                .iter()
+                .any(|a| a.join(" ").contains("atimes")),
+            "{boot:?}"
+        );
+        assert_eq!(
+            has(&b.notes, "select slot B, not A"),
+            st.pending,
+            "{:?}",
+            b.notes
+        );
+        assert_eq!(has(&b.notes, "copied the running slot's /var"), st.pending);
+        assert!(has(&b.notes, "no mkinitcpio, no grub-install"));
+
+        // --no-nvram.
+        let nn = argvs(&plan(&v, &["--no-nvram"]), Stage::Boot);
+        assert!(nn.iter().all(|a| a[0] != "efibootmgr"), "{nn:?}");
+    }
+}
+
+/// What version 1 refuses, and what it only says.
+#[test]
+fn steamos_load_problems() {
+    let refused = |st: Steam, what: &str| {
+        let (v, _) = steamos_dump(st);
+        let p = plan(&v, &[]).problems;
+        assert!(has(&p, what), "{what}: {p:?}");
+    };
+    refused(
+        Steam {
+            factory_reset: true,
+            ..Steam::default()
+        },
+        "SteamOS: a factory reset was asked for on the source (home.cfg",
+    );
+    refused(
+        Steam {
+            equal_fsids: true,
+            ..Steam::default()
+        },
+        "SteamOS: rootfs-A and rootfs-B have one fsid",
+    );
+    refused(
+        Steam {
+            dirlock: true,
+            ..Steam::default()
+        },
+        "SteamOS: dirlock has policies (var-A)",
+    );
+    refused(
+        Steam {
+            rauc: true,
+            ..Steam::default()
+        },
+        "SteamOS: an update was being written when the dump was made",
+    );
+    let (v, _) = steamos_dump(Steam::default());
+    for o in [
+        &["--new-uuids"][..],
+        &["--fit-largest", "10"],
+        &["--new-machine"],
+    ] {
+        let p = plan(&v, o).problems;
+        assert!(
+            has(&p, &format!("SteamOS with {} isn't restored", o[0])),
+            "{p:?}"
+        );
+    }
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut w = v.clone();
+        f(&mut w);
+        plan(&w, &[])
+    };
+    let steam = |w: &mut Value, at: &[&str], k: &str, x: Value| {
+        let p: Vec<&str> = ["boot", "steamos"].iter().chain(at).copied().collect();
+        w.at_mut(&p).unwrap().put(k, x);
+    };
+    // dm-verity: a partition, a roothash.
+    let b = edit(&|w| {
+        steam(
+            w,
+            &[],
+            "other_partitions",
+            Value::Arr(vec![Value::from("verity-A")]),
+        );
+    });
+    assert!(
+        has(&b.problems, "SteamOS with dm-verity (verity-A)"),
+        "{:?}",
+        b.problems
+    );
+    let b = edit(&|w| steam(w, &["slots", "1"], "roothash", Value::Bool(true)));
+    assert!(
+        has(&b.problems, "dm-verity (efi-B's SteamOS/roothash)"),
+        "{:?}",
+        b.problems
+    );
+    // A role missing (the recovery image's single slot).
+    let b = edit(&|w| {
+        let Some(Value::Arr(a)) = w.at_mut(&["boot", "steamos", "roles"]) else {
+            panic!("roles")
+        };
+        a.retain(|r| !s(r, &["partlabel"]).ends_with("-B"));
+    });
+    assert!(
+        has(
+            &b.problems,
+            "SteamOS: the source's disk has no partition named efi-B, rootfs-B, var-B"
+        ),
+        "{:?}",
+        b.problems
+    );
+    // Not read.
+    let b = edit(&|w| {
+        w.at_mut(&["boot", "steamos", "slots", "1", "read"])
+            .unwrap()
+            .put("var", false);
+    });
+    assert!(
+        has(&b.problems, "SteamOS: the dump couldn't read var-B"),
+        "{:?}",
+        b.problems
+    );
+    // No manifest, no boot records.
+    let b = edit(&|w| {
+        steam(w, &["slots", "0"], "manifest", Value::Null);
+        steam(w, &["esp"], "selected", Value::Null);
+    });
+    assert!(
+        has(
+            &b.problems,
+            "has no /etc/steamos-atomupd/manifest.json, the file"
+        ) && has(&b.problems, "found no boot records"),
+        "{:?}",
+        b.problems
+    );
+    // A slot without GRUB: a note, or a problem where steamcl boots it.
+    let b = edit(&|w| {
+        steam(w, &["slots", "1"], "grub_cfg", Value::Null);
+        steam(w, &["slots", "1"], "grubx64_efi", Value::Null);
+    });
+    assert!(
+        b.problems.is_empty() && has(&b.notes, "SteamOS: slot B had no GRUB on the source"),
+        "{:?}",
+        b.problems
+    );
+    let b = edit(&|w| {
+        steam(w, &["slots", "0"], "grub_cfg", Value::Null);
+        steam(w, &["slots", "0"], "grubx64_efi", Value::Null);
+    });
+    assert!(
+        has(&b.problems, "steamcl boots slot A, which had no GRUB"),
+        "{:?}",
+        b.problems
+    );
+    // Developer mode: writable, restored so; unknown: a problem.
+    let top = |x: Value| {
+        let mut w = v.clone();
+        let Some(Value::Arr(a)) = w.at_mut(&["storage", "btrfs"]) else {
+            panic!("storage.btrfs")
+        };
+        for f in a.iter_mut().filter(|f| s(f, &["uuid"]) == FSID[0]) {
+            f.at_mut(&["top_level"]).unwrap().put("readonly", x.clone());
+        }
+        plan(&w, &[])
+    };
+    let b = top(Value::Bool(false));
+    assert!(
+        b.problems.is_empty() && has(&b.notes, "SteamOS: rootfs-A was writable"),
+        "{:?}",
+        b.problems
+    );
+    let ro = argvs(&b, crate::load::Stage::Boot)
+        .iter()
+        .filter(|a| a.join(" ").ends_with("ro true"))
+        .count();
+    assert_eq!(ro, 1);
+    let b = top(Value::Null);
+    assert!(
+        has(&b.problems, "whether rootfs-A was read-only"),
+        "{:?}",
+        b.problems
+    );
+    // BIOS.
+    let b = edit(&|w| {
+        w.at_mut(&["firmware"]).unwrap().put("mode", "bios");
+        w.at_mut(&["boot", "loader"])
+            .unwrap()
+            .put("firmware", "bios");
+    });
+    assert!(
+        has(&b.problems, "SteamOS with BIOS boot isn't restored"),
+        "{:?}",
+        b.problems
+    );
+    // SteamOS, but no boot.steamos: the generic boot stage isn't for it.
+    let b = edit(&|w| {
+        w.at_mut(&["boot"]).unwrap().put("steamos", Value::Null);
+    });
+    assert!(
+        has(&b.problems, "SteamOS: / wasn't on a partition named"),
+        "{:?}",
+        b.problems
+    );
+    // No firmware entry for steamcl: none made, said.
+    let b = edit(&|w| {
+        w.at_mut(&["boot", "efi"])
+            .unwrap()
+            .put("entries", Value::Arr(vec![]));
+    });
+    assert!(
+        b.problems.is_empty()
+            && has(&b.notes, "no entry for steamcl.efi")
+            && argvs(&b, crate::load::Stage::Boot)
+                .iter()
+                .all(|a| a[0] != "efibootmgr"),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// A line the user put in fstab: said, not mounted; the tree is the eight.
+#[test]
+fn steamos_fstab_line() {
+    let (mut v, _) = steamos_dump(Steam::default());
+    let e = crate::json::parse(r#"{"spec":"LABEL=x","file":"/home/deck/sd","type":"ext4","options":"defaults","resolves_to":"vda8"}"#).unwrap();
+    v.at_mut(&["storage"])
+        .unwrap()
+        .put("fstab", Value::Arr(vec![e]));
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        has(
+            &b.notes,
+            "SteamOS: fstab's /home/deck/sd is not mounted for the restore: the tree is its eight partitions"
+        ),
+        "{:?}",
+        b.notes
+    );
+    assert_eq!(b.mount_points.len(), 8);
+}

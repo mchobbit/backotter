@@ -281,6 +281,28 @@ may change; `judge-test.py`'s `FsOpensuseShim`.  Test2: `leap16` in
 (tumbleweed's entry: zypper, uefi-sb, memory 4096), `estimates.tsv`, the
 counts and the p2 goldens.
 
+**L5 runs (2026-11-18 to 11-24):** `l5-1` (chopin) and `l5-2`
+(cinqcent), 2026-11-14, and t2h-20261118T2037-e7d1 (cage) FAILed.  1007abf8
+names two causes for `l5-1` and e7d1 (`l5-2`'s report wasn't read) and fixes them: the
+restored initramfs lost the efivarfs module (load's dracut now keeps every
+module the restored image had, `--add-drivers`), and the judge now excuses
+the root's snapper slot.  d18b1e85 (found by BackShot1, L7) labels the
+mount points hidden under mounts.  The plain
+round trip's runs since then that `peaks.tsv` and the ledger list all PASS
+(`rel11rf` on cage, 2026-11-21, FAILed as a `reformat-ext4` run, two judge
+bugs, fixed in dd38d5b and 7c5a3b0): HoltTest1
+`leap16v` and `resenv1` on chopin, `rel16ht1` on cage; HoltTest2 `leap16`
+on cage, czerny and choubox and `leap16+reformat-ext4` on chopin and cage
+(last t2h-20261124T2150-56af, PASS); GuestTest2 `guest:leap16` and
+SticTest2 `stic:leap16` PASS 2026-11-24.  `ram-sizes.tsv` has the measured
+row: RAM-disk peak 5.36 GiB (`resenv1`; the small hosts' passes 5.31-5.39
+GiB), D 7, MEM 4.
+
+**L7 (2026-11-20):** BackShot1 on the Thinkpad running Leap 16.1 (Agama's
+defaults, no LUKS) PASS first try; its one defect, three early-boot AVC
+denials on unlabelled hidden mount points, fixed by d18b1e85, and the
+re-run PASS with 0 AVC.
+
 **L5 runs' three FAILs (2026-11-18):** `l5-1` (Chopin, 2026-11-14) and
 HoltTest2's `t2h-20261118T2037-e7d1` (Cage) failed the same three verify
 checks, all from two causes.  (1) mokutil on the restored boot ("EFI
@@ -384,9 +406,9 @@ the backup (93978fd), `bs1-manifest` EXPECTED as above. A
 | L2 | bko-holt (High-effort subagent): the `SUPPORTED` row and tests (16.x accepted, 15.x refused, a Tumbleweed os-release still Tumbleweed); the GRUB-through-shim arm's note named for the system, and unit tests for Leap UEFI (no `grub2-install`, `grub2-mkconfig`, entries) and BIOS (Tumbleweed's arm); `detect_loader` for `\EFI\opensuse\shim.efi` if L1 shows it needs anything. Done when `cargo test` passes and no golden plan changes | 0.25 d |
 | L3 | The golden plan and Test2 registrations (as A3): the dump on the live guest under its own vm-run options, the corpus entry, two builds the same, leak scans, 1Obscure, `uefi`, the specs, estimates, counts, p2 goldens | 0.4 d |
 | L4 | SticTest1 entry and runs, both archivers, both hosts, 0 FAIL, under `cmp-run.sh` reservations in /mnt/bko-ram | 0.35 d |
-| L5 | HoltTest1 1Obscure runs of `leap16` on Chopin and Cinqcent with `tumbleweed-snapper.sh` as prep, the byte-identical ESP rule, the SELinux boot-state line, the boot alone under Secure Boot; RAM peaks in `ram-sizes.tsv`; finished guests moved off the RAM disk. **Plumbing done 2026-11-15** ("L5 plumbing" above); the runs and the measured `ram-sizes.tsv` row are owed (the user's) | 0.4 d |
+| L5 | HoltTest1 1Obscure runs of `leap16` on Chopin and Cinqcent with `tumbleweed-snapper.sh` as prep, the byte-identical ESP rule, the SELinux boot-state line, the boot alone under Secure Boot; RAM peaks in `ram-sizes.tsv`; finished guests moved off the RAM disk. **Plumbing done 2026-11-15** ("L5 plumbing" above); **runs PASS 2026-11-18 to 11-24** ("L5 runs" above), measured `ram-sizes.tsv` row | 0.4 d |
 | L6 | Docs: holt/README.md's supported list, `osrel.rs`'s comment, HoltTest1's 1Obscure row and HoltTest1All, SticTest1's and Test2's READMEs, `layload.md`'s boot stage, `testvm/HOSTS.md` if needed, memory (holttest1d index, a leap16-support note). **Done 2026-11-15** but memory (holt/README.md, the HoltTest1 README, Test2's README counts, `layload.md`'s GRUB-through-shim paragraph; `osrel.rs` in L2, SticTest1's README in L4; HOSTS.md lists no guests) | 0.1 d |
-| L7 | *Optional, later:* BackShot1 on the Thinkpad | 0.5 d + ~1 h of the user's time |
+| L7 | *Optional, later:* BackShot1 on the Thinkpad. **PASS 2026-11-20** ("L7" above) | 0.5 d + ~1 h of the user's time |
 | | *≈ 2.75 d without L7, ≈ 3.25 d with it* | |
 
 Each piece is committed on main when its tests pass and the user says to

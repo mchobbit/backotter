@@ -1,6 +1,6 @@
 # BackShot1 on FreeBSD: the A100, FreeBSD 15 first, GhostBSD next
 
-2026-11-27. Approved by the user 2026-11-27, every recommendation (D1-D10, Q8 no); F1 and F4 done, F5 done but for its two Linux rehearsals; paused before F6 (2026-12-02). BackShot1 (testvm/realworld/backshot1/)
+2026-11-27. Approved by the user 2026-11-27, every recommendation (D1-D10, Q8 no); F1, F4 and F5 done (F5's two Linux rehearsals, ubuntu26-uefi and alpine324-uefi --virtio, PASS at 0d0b3dde on cage, 2026-12-02); paused before F6 (2026-12-02). BackShot1 (testvm/realworld/backshot1/)
 has done its bare-metal round trip on the Thinkpad, the Lenovo A100, for
 about 35 Linux distros. This spec plans the same round trip for FreeBSD
 15.1 on the same machine, and then for GhostBSD. bko-holt already dumps and

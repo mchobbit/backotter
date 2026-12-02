@@ -6,7 +6,7 @@ three guests, root on ZFS for the Thinkpad, HoltTest1Obscure, and a supported
 system. C1 (the `chimera` guest) was built the same day, and its *checks* are
 settled below: see "What C1 found".
 
-## Status (2026-11-19)
+## Status (2026-12-02)
 
 All of C1-C7 are done, with the fixes after them:
 - **File capabilities** (1691e62): see "Fix after C7".
@@ -31,22 +31,45 @@ All of C1-C7 are done, with the fixes after them:
   /var).
 - **Test2:** every cell of the three guests PASS on 2026-11-18 and
   2026-11-19 (stic, holt, guest), but for that one HARNESS row.
+- **GuestTest2's `S-apk`** reads apk v3's `repositories.d/*.list` too
+  (f7812544: `/etc/apk` and `/lib/apk`, the directories apk reads; Chimera's
+  `/usr/lib/apk` list is read through its `/lib -> usr/lib` link), with `set`
+  variables and `/etc` hiding a same-named `/lib` file; the three guests are
+  on rule S-apk.
+- **debconf's grub-pc note** shows only where debconf holds
+  `grub-pc/install_devices` (3c86786d), so no longer on Chimera.
+- **Log sweep:** known-lines.json's apk entry takes apk-tools 3's upgrade
+  lines and apk's `* `-prefixed GRUB/initramfs output, and dinit's
+  `[STOPPD]` shutdown lines (apk and pacman; 9ac6294c). turnstiled's
+  pam_elogind shutdown races stay per-guest baseline lines.
+- **First real update round, 2026-12-01** (t2v-20261201T2127-e0bd): all three
+  guests updated, merged and published on Chopin, linked on every cache
+  host: `chimera` gcfc6daa, `chimera-uefi` g23716ab, `chimera-zfs` ge025a62.
+  On that generation: GuestTest2 PASS (chimera-zfs t2v-20261201T2156-4766,
+  S-apk's first verdict; chimera-uefi t2v-20261202T0352-833a; chimera
+  t2v-20261202T0400-ca8e, after one more accepted turnstiled line), SticTest2 rel16 PASS x3
+  (t2s-20261202T0315-559a, cage + chopin), HoltTest2 PASS x3
+  (t2h-20261201T2312-b0eb, chopin).
+- **BackShot2:** case `chimera-9a97bb8400fa2f3e` replays PASS at tier 1. Case
+  `chimera-uefi-7a5946a2e154e816` still FAILs on the dm device's
+  physical_sector_size (4096 expected, 512 found): the case file holds the
+  expectation of a generator older than 687b859a (GENERATOR 11); a case made
+  fresh replaces it. Not a bko-holt bug.
+- **BackShot1All** (docs/design/bs1-all.md) has Chimera back as row 36,
+  the A100 backup `chimera-20261118-040321`.
 
 Still open:
-- GuestTest2's `S-apk` now reads apk v3's `repositories.d/*.list` too
-  (`/etc/apk` and `/lib/apk`, the directories apk reads; Chimera's
-  `/usr/lib/apk` list is read through its `/lib -> usr/lib` link),
-  with `set` variables and `/etc` hiding a same-named `/lib` file, and the
-  three guests are on rule S-apk (2026-11-19, the user's call: the change to
-  `guest/check-image.sh` makes every guest due). Their first GuestTest2 run
-  with it is still owed.
-- BIOS GRUB's plan note about debconf's `grub-pc/install_devices` and
-  `dpkg-reconfigure grub-pc` (What C2 found) still shows on non-Debian
-  systems, Chimera's included.
-- No `bs1-qemu.py --bios` rehearsal of `chimera`.
-- BackShot1All (docs/design/bs1-all.md) lists Chimera among its dropped rows,
-  to return once a fresh install passes again; the A100 run above is that
-  pass.
+- No `bs1-qemu.py --bios` rehearsal of `chimera` (waits for the user's OK).
+- BackShot1All row 36 runs with the user's whole BackShot1All run.
+- The update round's fingerprint check uses the bko-holt in
+  `/bkoscratch/holttest1d/bin` (0.2.4, 2026-11-07) on every host, which
+  knows no guest added since, Chimera's included, so it logs "no
+  fingerprint". Refreshing that binary changes every guest's fingerprint:
+  the user's call.
+- Not Chimera's, but they block its runs on some hosts: `holt/src/bugreport.rs`
+  calls `std::io::pipe` (Rust 1.87+), so HoltTest2's gate fails on hosts
+  with rustc 1.85.1 (cinqcent, cage, czerny, choubox); the rustic-bko
+  DragonFly unit of build round t2r-f707056-f1aac8c-2883756 fails on czerny.
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the docs don't
 state, to be settled on the first guest before the code that depends on it.

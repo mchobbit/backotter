@@ -619,6 +619,422 @@ What the rehearsals settled and fixed:
   every boot (noted, as on DrakX's install), `lm_sensors` didn't. The
   mirror list answered every time.
 
+## Finishing plan (2026-12-01)
+
+**Approved 2026-12-02 by the user, every recommendation (D-A to D-H).** The Dec 21
+resume is cancelled (F0 done).
+
+This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
+
+**Rules for every step:**
+- Each commit goes on main by path, once its tests pass and the user says to commit. Nothing is pushed.
+- Mageia work stays at Medium effort, the user's choice. Every bug found gets its own fixer agent at Medium.
+- Source-code changes go through a subagent: the code-at-High rule, at Medium for Mageia. Each wave-2 agent gets its own set of files, and the orchestrator makes the commits one at a time. Agents never commit.
+- Every farm job is placed by `testvm/pick-host`. It runs in `/mnt/bko-ram` under a `cmp-run.sh --reserve D M` reservation.
+- Only Chopin publishes to vm-store.
+- `sync-hosts.sh` runs only from main.
+
+The plan's own decisions are lettered (D-A to D-H). "Spec Decision N" means a decision in this spec.
+
+**Other sessions' uncommitted work.** These files the plan edits already hold another session's uncommitted hunks:
+- `testvm/update/in-guest.sh`: Guix's zfs `package_builds` filter, :102-115;
+- `testvm/rebuild-one.sh`: guix15-lvm/zfs in `shares()` :51 and in the recipe :212-218;
+- `docs/design/layload.md`: the illumos/ZFS section;
+- `testvm/test2/guest/known-lines.json`: apk/dinit;
+- `testvm/holttest1d/ram-sizes.tsv`: leap16.
+
+A commit "by path" would sweep those hunks into a Mageia commit. For each of these files, either wait until the owning session commits, or commit only the Mageia hunks: write a Mageia-only patch and `git apply --cached` it (`git add -p` isn't available here). Re-read each file right before editing it. Working-copy line numbers can differ from HEAD: `Linux.urpmi` is :1324-1345 in the working copy and :1321-1342 in HEAD.
+
+### Status
+
+| # | Piece | State |
+|---|---|---|
+| M1 | ISOs fetched and read offline | done (1367140f) |
+| M2 | `mageia10` guest, `Linux.urpmi`, `--try` ok, published `i602bf118391ffdc9` | done (d68f7690, 2b0a2f76, a88ade17). Two gaps: the image is still the fresh install, because the `--try` overlay was thrown away; and it boots degraded (`lm_sensors`, `mdmonitor`, :394-395) |
+| M3 | bko-holt Mageia | done (d1a51241, bda2080d). b3966796 brought fingerprint.py's PACKAGES level with it; stored digests need `vm-update --reproject` |
+| M4 | SticTest1 `mageia10` | open, not started |
+| M5 | HoltTest1 1Obscure `mageia10` | open, not started |
+| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | open, not started. Only a77b113f's `unmapped_ignore` line exists |
+| M7 | `mageia10-luks` | open, not started |
+| M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover is `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks` (:1280-1283), which waits on M7 |
+| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. None of this is in the spec yet |
+| M10 | Docs | partly done: holt/README.md:94 and `osrel.rs`:228-233 are in. Missing: the HoltTest1 1Obscure row and the HoltTest1All list, SticTest1's README, `layload.md`, the `bs1-all.md` row, the M9 outcome in this spec and in BackShot1's README, and the memory note |
+
+Every Mageia commit is in origin/main already, and no Mageia file is uncommitted.
+
+### First, before wave 1
+
+**F0. The Dec 21 resume.**
+- Once the user says proceed (D-G), delete cron 1e2eebf9. It is session-only, lives in this session and is narrowed to M4-M7 and M10. Left in place, it would fire mid-work on 2026-12-21 and run M4-M7 a second time beside this plan.
+
+### What waits on M9 and the Testing on Thinkpad session
+
+- The A100 `--luks` (F21) is that session's work. It is attended and goes first in that session's queue. This plan doesn't start it.
+- F1 merges `memory/mageia-backshot1.md` rather than asking again, because the note already records the skip. Before F1 and F3, check whether that session has written its own spec or README text:
+  - `git log --oneline -i --grep=mageia -- docs/design/mageia.md docs/design/bs1-all.md testvm/realworld`;
+  - the note's `modified:` line.
+
+  If it has, merge instead of rewriting.
+- **Unconfirmed: the plain reboot of the restored disk.** The spec's M9 row (:1307) requires "bs1-manifest entries from the restored reboot". The note records only "re-verify PASS" after 0a4c39b4. Ask the user, or that session, whether the restored A100 was rebooted and re-verified. If it wasn't, add it as an attended A100 item, first in that session's queue.
+- **Unconfirmed: Secure Boot.** The note says "Secure Boot was off for the run; the user turns it back on". Nothing records that it stays off, so the spec's :1113-1115 stays unchanged unless the user says otherwise (D-A).
+- Row 38 of `bs1-all.md` (F3) needs the run's repo size and minutes. They are in RESULT on mybig512, which this side can't read. The file count comes from the note.
+- Nothing else depends on M9. M4-M7 use QEMU guests only.
+
+### Steps
+
+Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code, docs and local tests. Wave 3 starts once its inputs land.
+
+**Wave 1: docs, now (Mac only, in parallel)**
+
+**F1. Record the real state.**
+- What:
+  - Replace the "ON HOLD ... Nothing is built" lines (:5-8) and "Nothing ran on the A100" (:563) with the status above.
+  - Add a "What M9 found" section, citing `memory/mageia-backshot1.md`:
+    - the hand install;
+    - the stale `bs1-adopt` on mybig512, run anew at the console;
+    - 0a4c39b4's msec rule;
+    - the `--luks` panic and the user's skip.
+  - Strike the `/etc/issue(.net)` *Check*s (:397-399, :1210). b70769a8 and 0a4c39b4 settled them: mandriva-everytime rewrites both at every boot with the same bytes, and they are in `MAGEIA_REMADE`.
+  - Leave Secure Boot (:1113-1115, the M9 row :1307) as written, unless D-A changes it.
+  - In `testvm/realworld/backshot1/README.md`, fix :979 ("not yet run on the A100"). Add msec's `perms.conf` and `security.conf` to the bs1-manifest paragraph (:990-992).
+  - Refresh the memory notes `mageia-support.md` and `MEMORY.md`'s Mageia line. They are not in the repo, so there is no commit for them.
+- Files: `docs/design/mageia.md`, `testvm/realworld/backshot1/README.md`.
+- Depends on: the check above. Est. 0.05 d.
+- Done when: one commit; the spec no longer says nothing is built.
+- User: D-A.
+
+**F2. `layload.md` boot stage.**
+- What: add the M3 arms:
+  - Mageia in the dracut list (:279), with `initrd-K.img`;
+  - a "GRUB 2 without shim" paragraph: `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI --bootloader-id=mageia --no-nvram`, BOOTX64.EFI refreshed only when it is GRUB's, `grub2-mkconfig`, the efibootmgr entry;
+  - spec Decision 11's BIOS `install.sh` rewrite to a by-id link.
+- Files: `docs/design/layload.md`. It holds another session's uncommitted hunks, so commit the Mageia hunk alone.
+- Depends on: nothing. Est. 0.05 d.
+- Done when: one commit.
+- User: no.
+
+**F3. `bs1-all.md` row 38.**
+- What:
+  - Add Mageia 10: draklive-install, ESP at `/boot/EFI`, ext4 / and /home, swap, no LUKS, GRUB 2 without shim, shorewall, msec, 184,092 files.
+  - Add its last-restore line, and update the totals and the "rows 8-37" text.
+  - Size and minutes stay est. until RESULT is read.
+  - The other post-11-24 A100 passes (Omarchy, TrueNAS, Guix, PikaOS LUKS, Gentoo, Vanilla) are also missing. They are that session's to add, and this row must not clash with them.
+- Files: `docs/design/bs1-all.md`.
+- Depends on: the M9 check above. Est. 0.05 d.
+- Done when: one commit with no conflict against that session.
+- User: the figures, or an OK to leave them est.
+
+**Wave 2: code (Mac, in parallel; each piece is its own subagent with its own set of files)**
+
+**F4. Degraded boot.** `lm_sensors.service` and `mdmonitor.service` fail at every boot.
+- What, only if D-B picks masking:
+  - mask both in `testvm/mageia/post-install.sh` for new builds;
+  - mask both in `in-guest.sh`'s `Linux.urpmi` arm for the published image, as mcelog and xfs_healer are masked for other guests;
+  - add a `test_vm_update.py` case.
+
+  If D-B picks accepting, there is no code here, and F19 adds `"state degraded"` to `guest/limits.json`, as bazzite (:20) and vanilla3 (:84) have.
+- `in-guest.sh` holds Guix's uncommitted hunks, so commit the Mageia hunk alone.
+- Depends on: D-B. Est. 0.1 d.
+- Done when: the local tests pass; commit.
+- User: D-B.
+
+**F5. SticTest1 check for `mageia10` (M4).**
+- What: `testvm/stictest1/mageia10/` with `check.sh`, `inner.sh`, `judge.py`, `fatattr.py`, and `nracl.py` if needed.
+- Where each part comes from:
+  - The file layout and the ext4-plus-ESP shape come from **solus49**, which is itself "kali's check ... with aerynos's ESP". It is not rocky10, as :981 says: rocky10 is XFS plus SELinux.
+  - The throwaway boot comes from `stictest1/void-zbm/check.sh`: `vm-run --snapshot` with the guest's NVRAM through vm-run-options' `--guest-vars`. `mageia10` has no Secure Boot and no EFI/BOOT fallback, so solus49's `--mok` boot doesn't fit.
+  - The rpm/sqlite fixture parts come from rocky10's `inner.sh`/`fixture.sh`, not from solus49's eopkg.
+- The scratch disk is made from the guest's `sfdisk -d`, with the ESP at `tree/boot/EFI`.
+- The real examples are those at :985-989:
+  - `/boot`'s kernels, `initrd-K.img` and the four links;
+  - `/boot/grub2` and `EFI/mageia`;
+  - the rpm sqlite database and `/var/lib/urpmi`;
+  - `/etc/security/msec`, `/etc/shorewall`;
+  - `51-mageia-resume.conf` and `install.sh`.
+- msec's hourly cron must not touch the tree in the backup window. Either stop msec's cron in the throwaway guest, or add a judge rule.
+- `--reserve`: take solus49's measured reservation until a `mageia10` run is measured. `check.sh` carries `${BKO_TESTVM:-`.
+- Registration lands in the same commit, as leap16's f45e64bc did:
+  - `test2/stic/manifests.json` and `limits.json`;
+  - `check-manifests.py`'s docstring count;
+  - `estimates.tsv` `stic:mageia10`, as solus49's 410 s (est.);
+  - `test_stic.py` :79 and :247: +1 on whatever main says at commit time. Today they say 82 and 84, but the Guix session's guix15-lvm/zfs will move them;
+  - the p2 goldens, only if `test_stic`/p2 shows them moving;
+  - stictest1/README.md :74-75 and :195ff.
+- Depends on: nothing. Est. 0.2 d.
+- Done when: `check-manifests.py` and `test_stic.py` pass locally. The commit waits for F14's PASS.
+- User: no.
+
+**F6. HoltTest1 judge (M5).**
+- What: a Mageia arm in `testvm/holttest1d/judge.py`:
+  - `MAGEIA_SOURCE` and `MAGEIA_REQUIRED` (`boot/EFI/EFI/mageia/grubx64.efi`);
+  - `MAGEIA_KEPT` on the `OPENSUSE_KEPT` model (:408);
+  - a Mageia-only stage rule in `own_stage` (:1097), not in the global `BOOT_STAGE` (:279-280), so that Chimera's and Solus's ESPs at /boot are untouched. It excuses `boot/EFI/EFI`, `EFI/mageia` and `grubx64.efi`. It excuses `EFI/BOOT/BOOTX64.EFI` only when its bytes equal the restored `grubx64.efi`;
+  - `grubenv` held byte for byte, overriding :280.
+
+  The arm is wired into detection and `is_kept` (:1140). `judge-test.py` gets a `FsMageia` class, modelled on `FsOpensuseShim` (:1824), with every case listed above.
+- Depends on: nothing. Est. 0.25 d.
+- Done when: `python3 -I testvm/holttest1d/judge-test.py` passes; commit.
+- User: no.
+
+**F7. HoltTest1 initrd check and RAM row (M5).**
+- What: `mageia_initrd_check` in `ht1.sh`, modelled on `solus_loader_check` (:861-876) and keyed on `G=mageia*`. On the restored boot it checks:
+  - that `/boot/initrd-$(uname -r).img` is newer than the load, or holds other bytes than the source's;
+  - that `lsinitrd` lists its modules;
+  - that no `initramfs-*.img` exists;
+  - that the NVRAM line names `\EFI\mageia\grubx64.efi`.
+
+  It logs to `logs/restored-mageia-initrd.txt`.
+- Add a README paragraph beside Solus's (:757).
+- Add a `ram-sizes.tsv` row in the file's seven tab-separated columns: `mageia10 - HOST BYTES 16 4 est. ...`. Keep the spec's D 16, MEM 4 (:946) until a run is measured. The peak is source disk plus restored disk plus repo, not the qcow2 size. solus49, the same shape, peaked at 14.1 GiB, and its first D 10 was stopped at 11.3 GiB (:115). pikaos4's D 8 was stopped at 9.8 GiB (:101). F13's update also grows the image: M2's `--try` overlay was 1766 MiB and brought a second kernel.
+- `ram-sizes.tsv` holds another session's leap16 hunk, so commit the Mageia row alone.
+- Depends on: nothing. Est. 0.15 d.
+- Done when: `bash -n` passes; commit with F6.
+- User: no.
+
+**F8. S-mga and K-mga (M6).**
+- What: `check-image.sh` gets:
+  - an S-mga arm (`/etc/urpmi/urpmi.cfg`, `mageia*.repo`);
+  - a K-mga arm: each real `/boot/vmlinuz-*`, `no-initrd` when `initrd-K.img` is missing, plus `link vmlinuz T` and `link initrd.img T` lines, which the spec's collector omitted.
+- `check-after.sh`:179 adds K-mga.
+- `guest_judge.py` gets:
+  - `s_mga` in `SOURCE_RULES`: online Core Release and Core Updates, not `cdrom://`;
+  - `KERNELS_MAX` K-mga 2;
+  - the no-initrd and link checks in `judge_kernels`;
+  - K-mga in `newest_kernel_lines` (the K-tuple at :1524-1525).
+- `test_guest_judge.py` gets synthetic tests.
+- Depends on: nothing. Est. 0.15 d.
+- Done when: the Test2 unit tests pass; commit.
+- User: no.
+
+**F9. `known-lines.json` `urpmi` key (M6).**
+- What: the lines to cover:
+  - urpmi's self-restart (8.136 to 8.137);
+  - the download and install lines;
+  - grub2-common's `%posttrans install.sh`;
+  - `remove-old-kernels`.
+
+  They come from M2's `--try` log (ledger row `chopin-20261201T073341Z-1233ef2b`, read only). Tests go beside :805.
+- The file holds another session's apk/dinit hunks, so commit the `urpmi` key alone.
+- Depends on: nothing. Est. 0.05 d.
+- Done when: the tests pass; commit with F8.
+- User: no.
+
+**F10. Spec *Check*s that need no guest.**
+- What:
+  - (a) Read the load code for any path that gives swap a new UUID without rewriting `51-mageia-resume.conf` and `resume=` together (:824). Read the current mkswap sites (`holt/src/load/commands.rs` :4028, :4367), not the spec's stale :3886-3890. If such a path exists, it gets its own fixer.
+  - (b) Settle :689 offline. Copy `boot.img` from the DVD's grub2 RPM on Chopin to the Mac (read-only) and use it in a holt MBR-classification test.
+
+  Record both answers in the spec.
+- Files: `holt/src/load/*`, `holt/src/scenarios/mageia.rs` or the `boot.rs` tests.
+- Host: (b) reads Chopin's `/bkoscratch/rebuild-inputs/mageia10`. `cargo test` runs on a pick-host host.
+- Depends on: nothing. Est. 0.15 d.
+- Done when: both *Check*s are struck; commit.
+- User: no.
+
+**F11. The `mageia10-luks` builder (M7-1 to M7-3).** It builds the family D-C picks.
+- **Route 1, recommended: wrap `mageia-bootstrap-qemu.sh --luks`.** It already turns a blank disk into a booting LUKS install with its NVRAM entry, from the rescue TEST_IMG, and passed on Cinqcent (Rehearsed :573). This route needs:
+  - the rescue image on the build host;
+  - the guest's settings: a 32 GiB virtio target disk with a serial; the NIC in slot 2 (`enp0s2`, or shorewall refuses SSH); `BKO_MAGEIA_KERNEL_ARGUMENTS='console=tty0 console=ttyS0,115200n8 plymouth.enable=0 rd.plymouth=0'`; `console-passphrase` = `disk-passphrase`; the kept `uefi-vars.fd` and `vm-run-options` as for `mageia10`; root-password and the tester user, to match `mageia10`.
+  - For family A (D-C), a switch that skips `99-bko-mageia-systemd.conf`, so the initrd is stock Mageia's dracut with `crypt`.
+- **Route 2: a `make-bootstrap.sh` arm `mageia-luks`, on PCLinuxOS's precedent.** That is Arch live in QEMU, with the Live Xfce ISO on a second CD (`second_cd`, make-bootstrap.sh:284). This route needs:
+  - a `--guest` switch in `mageia-bootstrap.sh` covering every stick assumption, not just one line: `/cdrom/.disk/backotter.json` (:297), `/sys/firmware/efi` (:298), the tool list (:303-305), overlay and squashfs (:306-307), the `holder` stick check (:160), flock (:207), a wired interface (:317) and a resolvable mirror (:319);
+  - a test for each in `test_bs1_mageia.py`, plus a test pinning that the stick path still refuses everything else;
+  - re-keying, because `make-bootstrap.sh` is a harness input of 15 `guest/spec.json` cells (a77b113f). If the arm copies `realworld/mageia-bootstrap.sh`, add that path to those 15 harness lists, as a77b113f did for pclinuxos.
+- (M7-3) In `rebuild-one.sh`: the recipe, `shares()` `mageia10-luks) echo mageia10`, and the ISO list. That file holds Guix's uncommitted hunks, so commit the Mageia hunks alone.
+- Depends on: D-C. Est. 0.35 d (route 1) to 0.45 d (route 2).
+- Done when: the local tests pass; commit.
+- User: D-C.
+
+**Wave 3: farm runs.**
+
+**F12. Setup checks (read-only first).**
+- What:
+  - `testvm/pick-host --guest mageia10`: is the qcow2 on every default host (chopin, cinqcent, cage, czerny, choubox, `hosts.json`)? Copland is disabled. Note choubox's `cache_skip` (`hosts.json`:117) for `mageia10-luks`.
+  - Has `vm-update --reproject` run since b3966796? If not, run it before F13 and the Test2 work, or the stored digests will look stale.
+  - `ht1-farm.sh --dry-run RUN ...` / `ht1-queue.sh --holt`: does the promoted holt-bin carry M3's `SUPPORTED` row?
+    - If not, look first for the M3 static build dbed9368: it is the one on mybig512, and the rehearsals used it. If a copy is still on a farm host, use it as `HT_HOLT`.
+    - Otherwise build one from main with `testvm/holt-warm` on a pick-host host and pass `HT_HOLT`/`HT_HOLT_BIN` (D-E).
+  - `vm-store` status on Chopin: is `i602bf118391ffdc9` pushed to Bigfoot?
+  - `sync-hosts.sh` from main.
+- On committing first: F5 commits only after F14, so `sync-hosts.sh` carries it to the hosts as a dirty tree (tagged `.dirty`, sync-hosts.sh:17-24). That sync also pushes the other sessions' uncommitted files to the shared host dirs, so agree on that with those sessions, or wait until they commit.
+- Depends on: waves 1-2 committed, F5 excepted. Est. 0.5 h.
+- Done when: the hosts and the holt binary are named.
+- User: D-E, only if promotion is wanted.
+
+**F13. Updates into the image.**
+- What:
+  - `vm-update --ship mageia10` on a cache host from pick-host, under `cmp-run.sh`.
+  - The overlay goes to Chopin, which commits it and runs `vm-store publish mageia10`, then relinks it on every default host and pushes to Bigfoot.
+  - Watch whether a third kernel arrives: `remove-old-kernels -n 2` must keep the running kernel and the `-latest` metapackages (:964-965).
+- Depends on: F4 (or D-B = accept), F12. Est. 40 min wall.
+- Done when: the new generation is published and on Bigfoot; note its id in the spec. F14, F15 and F17 name it.
+- User: no.
+
+**F18a. `mageia10-luks` build and console boots (M7-4 to M7-6).** These come first in wave 3: they need the console and a typed passphrase.
+- What:
+  - (M7-4) `rebuild-on build mageia10-luks --reserve 16 4` on a pick-host host. Its boot goes through `console-boot.py`, with PROMPT set to the family's prompt (systemd's for S, dracut's "Enter passphrase" for A). Check:
+    - no failed unit;
+    - BootCurrent `\EFI\mageia\grubx64.efi`;
+    - `lsinitrd` showing `crypt`, and `systemd` for family S only;
+    - crypttab `crypt_root`.
+
+    Publish from Chopin and relink. `hosts.json` gets `cache_skip` on choubox if the guest is over its limits.
+  - (M7-5) `vm-update --try mageia10-luks`.
+  - (M7-6, M8's leftover) `bs1-qemu.py --nic-slot2 --luks-typed --luks-off`. This is the full BackShot1 cycle on the guest, which `mageia-bootstrap-qemu.sh`'s rehearsal (install, adopt, boots) didn't run.
+- Depends on: F11, F12. Est. 1.5 h build plus ~1 h of runs.
+- Done when: all PASS; commits per sub-step.
+- User: no.
+
+**F14. SticTest1 `mageia10` (M4 run).**
+- What:
+  - Run with both archivers on the hosts pick-host gives (spec :996-997), 0 FAIL, on F13's generation.
+  - Record upeak/rdpeak and the time, then correct `--reserve`, `estimates.tsv` and the README.
+  - Commit F5 with the PASS/LIMIT counts and the hosts in the message.
+  - Add a "What M4 found" section, with the rocky10→solus49 correction.
+- Depends on: F5, F12, F13. Est. ~7-10 min per run (est., from solus49's 410 s), plus fixes.
+- Done when: 0 FAIL; commit.
+- User: commit OK.
+
+**F15. HoltTest1 `mageia10` (M5 run).**
+- What: `ht1-farm.sh RUN --hosts H1,H2 mageia10=16%4`, with the hosts from pick-host. pick-host keeps D 16 off the small hosts. It uses F12's holt and runs on F13's generation. Each run must show:
+  - fsjudge PASS;
+  - the source booted through its own NVRAM entry, and the restored disk through the same entry (`ht1.sh`:1772-1778, :2376-2381). This proves the PARTUUID and `(,gpt2)` are kept;
+  - F7's initrd check;
+  - the dumps agreeing.
+
+  Then put the measured peaks into `ram-sizes.tsv` (ram-size.sh's peak rule), and add a "What M5 found" section.
+- Depends on: F6, F7, F12, F13. Est. 30 min wall, plus fixes 0-2 h.
+- Done when: two PASS; commit.
+- User: commit OK.
+
+**F16. Reformat cell (optional, M5).**
+- What: `HT_VARIANT=reformat-xfs HT_REFORMAT=/=xfs`, once. On xfs, `grub2-install` embeds another module, so this tests spec Decision 5's boot stage directly. ext4 would only show a new UUID in `grub.cfg`.
+- The cell's golden plan `holt/tests/corpus/mageia10/plan+reformat-xfs.txt` counts as part of the cell (classes.json `variants_why`), so F17 makes it.
+- Its registration rides on F19:
+  - `classes.json` `reformat-xfs`;
+  - `test_plan.py` `N_HOLT` (:38, "6 +reformat cells" becomes 7);
+  - `estimates.tsv`.
+- Depends on: F15, D-D. Est. 45 min.
+- Done when: PASS.
+- User: D-D.
+
+**F17. The live dump and golden plan for `mageia10` (M6).** This runs in parallel with F14 and F15.
+- What: one pick-host run of F13's generation under the guest's own vm-run-options (`--uefi --no-secure-boot --guest-vars uefi-vars.fd`) plus `--snapshot`. It produces:
+  - a bko-holt dump from main into a private RAW dir, with a hand-written `provenance.tsv`;
+  - the before hook (RULES `S-mga L-grub K-mga B-lin M-lin`) saved as `tests/fixtures/guest/mageia10-before.out`;
+  - the same image sha256 before and after.
+
+  Then:
+  - `corpus_build` twice, with matching sha256s;
+  - `collect-dumps.sh --scan` with 0 findings, and `leakscan.py scan --git-email` with 0 findings, on a staging copy outside the repo. This settles GENERIC_HOSTS (`holt/src/redact/tables.rs`:40). The expected answer is no change; if one is needed, it is its own commit;
+  - `src.json`, `plan.json`, `plan.txt`, the `index.tsv` row and a corpus README paragraph. Add `plan+reformat-xfs.txt` if F16 runs;
+  - a check of the plan for the `grub2-install` line, `DRACUT_EACH_KERNEL`, `grub2-mkconfig`, efibootmgr and no `initramfs-` name. This also strikes :716 and :759;
+  - a `class Mageia` in `test_guest_judge.py` that reads the real fixture, plus edited failures.
+
+  `cargo test` runs on a farm host. Raw dumps stay on the host.
+- Depends on: F8, F12, F13. Est. 0.4 d.
+- Done when: one corpus commit and one judge-test commit.
+- User: no.
+
+**F18b. `mageia10-luks` test cells (M7-7 to M7-9).** Console runs go first in their batch.
+- What:
+  - (M7-7) SticTest1 `mageia10-luks`: a `check.sh` that reuses F5's `inner.sh` and `judge.py`, with pikaos4-luks's LUKS2 fixture. Counts +1, recomputed at commit time.
+  - (M7-8) HoltTest1 with the `console-boot.py` harness on two hosts, at D 16 est.
+  - (M7-9) the dump and golden plan, as in F17.
+- Depends on: F18a, plus F14 for M7-7, F15 for M7-8 and F17 for M7-9. Est. 0.3 d of code plus 2 h of runs.
+- Done when: every run PASS; commits per sub-step.
+- User: no.
+
+**F19. Test2 registration (M5 + M6, batched as e4491e99 was).**
+- What: one commit. Re-read main per hunk first, because other sessions, the Guix session in particular, edit these same lines.
+  - `classes.json`: Obscure (:46-48), `holt.uefi` (:68-70), drop `make-mageia.sh` from `unmapped_ignore` (:153), and the reformat variant if F16 ran.
+  - `holt/spec.json`, with harness `nvboot-efivars.sh`, which the spec omitted.
+  - `guest/spec.json`, modelled on solus49 (:2170-2183):
+    - pm urpmi, rules `S-mga L-grub K-mga B-lin M-lin`, fw uefi;
+    - **harness** `testvm/make-mageia.sh`, `testvm/mageia/**`, `testvm/update/in-guest.sh#Linux.common`, `#Linux.urpmi`, `testvm/compare/boot-state.sh`, `testvm/test2/guest/new-guest.sh`;
+    - **judge** `entry:testvm/test2/guest/known-lines.json#urpmi`.
+
+    For `mageia10-luks`, also its builder files: `realworld/mageia-bootstrap.sh`, plus `mageia-bootstrap-qemu.sh` (route 1) or make-bootstrap.sh's arm (route 2), and `console-boot.py`.
+  - `estimates.tsv` `holt:` and `guest:` rows.
+  - `guest/limits.json`, only if D-B picks accepting the degraded boot.
+  - `holttest1all.batch`:13.
+  - The counts, each +1 on whatever main says at commit time (88 today):
+    - `plan.py` :2935-2936;
+    - `test_plan.py` :38, :706, :717/:720, :855-:1053, :1706;
+    - `test_holt.py`:709;
+    - `test_guest.py` :58 and :81;
+    - the README :24, :27, :192 and :531.
+  - `world.py` (`GUESTS`, `UEFI`, `NEW_GUESTS`, `PM['urpmi']`, `LINUX_PMS`).
+  - The p2 goldens re-blessed, with only Mageia's lines moving.
+
+  `mageia10-luks` joins this pass if F18b has finished. Otherwise it gets a second, identical pass (D-F).
+- Then run the Test2 suite, `t2 self-test --strict-watch` and holt's `cargo test` on a farm host.
+- Depends on: F15, F17 (and F16, F18b). Est. 0.3 d.
+- Done when: the suites pass; commit.
+- User: commit OK.
+
+**F20. Validation and close.**
+- What:
+  - `t2 GuestTest2 mageia10` and `t2 HoltTest2 mageia10` (and `-luks`), via pick-host;
+  - GuestTest1 grades written into the spec (no grades file exists);
+  - "What M6 found" and "What M7 found";
+  - fix the Guests row :856 for the family D-C picked (cipher aes-xts-plain64, `crypt_root none luks`);
+  - the M10 doc rows: the HoltTest1 1Obscure row (:42), HoltTest1All (:333-346) and SticTest1's README;
+  - the Pieces ticked and the memory note rewritten.
+- Depends on: F19. Est. 40 min wall, plus 0.1 d.
+- Done when: GuestTest2 and HoltTest2 PASS; commit.
+- User: commit OK; the final push only if asked.
+
+**F21. The A100 `--luks` (optional, Testing on Thinkpad session).**
+- What: only if D-A resumes it.
+  - Sync mybig512's backshot1 tools from main first.
+  - Reinstall with `mageia-bootstrap.sh --luks --detach`, and capture the panic with a photo, or boot the GRUB recovery entry. The panic gets its own fixer.
+  - Then rerun: adopt family S, a drive-unlocked reboot, the cycle, and a plain reboot of the restored disk for bs1-manifest.
+- Attended; it goes first in that session's queue.
+- Depends on: D-A, and the A100 being free. Est. 0.5 d plus ~1 h of the user's time.
+- User: yes.
+
+### Deferred, with reasons
+
+- **BIOS `updtrans` on real BIOS Mageia (What M3 did), and diskdrake LVM-on-LUKS (:1410).** There is no BIOS guest and no BIOS hardware: spec Decision 10 left BIOS out of scope. Spec Decision 4 chose LUKS2 with a plain /boot, not LVM-on-LUKS.
+- **DrakX's own LUKS crypttab name and cipher (`crypt_vda3`, aes-xts-benbi).** Only a DrakX GUI install would show them. `holt/src/scenarios/mageia.rs` (:138-150) uses `crypt_vda3` as an assumption, and that stays as it is.
+- **`/etc/sysconfig/network` `HOSTNAME=` (What M8 built).** Harmless: adopt handles either case.
+
+### Decisions for the user
+
+- **D-A. M9.** Accept the plain hand-install PASS as M9 and record the A100 `--luks` as skipped (QEMU only, as the memory note says), or resume it (F21). Also say whether Secure Boot goes back on (the note says yes), and whether the restored A100 had its plain reboot. *Recommended: accept, keep "Secure Boot back on", and add the plain reboot to that session's queue if it is missing.*
+- **D-B. Degraded boot.** Mask `lm_sensors` and `mdmonitor` in the guest (F4), or accept `"state degraded"` in `guest/limits.json`. The trade-off is B-lin's strictness against fidelity to stock Mageia: DrakX installs and the bootstrap rehearsal fail `mdmonitor` too. limits.json already accepts "state degraded" for bazzite and vanilla3. vm-update doesn't check `is-system-running`, so it is unaffected either way. *Recommended: accept in limits.json, which keeps the guest stock.*
+- **D-C. `mageia10-luks`'s family.**
+  - Family S is what spec Decision 4 called "BackShot1 family S's rehearsal guest". It matches `mageia-bootstrap.sh --luks` and the A100's panic.
+  - Family A is stock Mageia: dracut without systemd, with `crypt` and dracut's prompt. It is what a DrakX LUKS user has (:524-531), and no other cell covers it.
+
+  *Recommended: family S, built by route 1 (it is spec Decision 4 and the BackShot1 path); add a family-A twin later if wanted.*
+- **D-D. Reformat cell (F16).** Run `reformat-xfs` or skip it. *Recommended: run it. It costs ~45 min and tests spec Decision 5's grub2-install directly.*
+- **D-E. holt-bin.** Only asked if F12 finds that the promoted bko-holt lacks M3: promote a main build, or pass `HT_HOLT` per run (dbed9368 if a copy is still on the farm, otherwise a holt-warm build). *Recommended: `HT_HOLT` per run, with promotion left to its own decision.*
+- **D-F. Registration passes.** Register `mageia10` now and `mageia10-luks` in a second pass, or hold everything for one pass. *Recommended: two passes, so `mageia10` doesn't wait on M7.*
+- **D-G. The Dec 21 06:00 resume (cron 1e2eebf9, session-only).** Proceed now and delete the cron (F0), or keep the pause and replace the cron with a durable scheduled task. *Recommended: proceed now and delete it.*
+- **D-H. A second copy of `rebuild-inputs/mageia10`.** The inputs are ~10 GB, take ~2 h to fetch again, and exist only on Chopin, whose disk was wiped once. Copy them to Bigfoot or cinqcent, or keep one copy. *Recommended: Bigfoot.*
+
+### Totals and costs
+
+*≈ 3.4 d of work (est.), plus 0-1 d of fixes. About 2 d wall, with waves 1-2 in parallel, F18a at the head of wave 3, and F14, F15 and F17 overlapped. Without M7 (F11, F18a, F18b): ≈ 2.3 d.*
+
+**Queue time (est.):**
+- SticTest1: ~7-10 min per run (solus49's 410 s) × 2 hosts × 2 guests;
+- HoltTest1: ~10 min per run × 4 runs, plus ~15 min for the reformat run;
+- `mageia10-luks` build and publish: ~1.5 h;
+- vm-update `--ship`, `--try` and `--reproject`: ~1 h;
+- GuestTest2 and HoltTest2: ~40 min;
+- live dumps: ~1 h each.
+
+**Disk:**
+- one more qcow2 per cache host (`mageia10-luks`, ~3-4 GiB est.; `mageia10` is 2.7 GiB before F13);
+- a new `mageia10` generation in vm-store and on Bigfoot;
+- RAM-disk reservations of D 16 while HoltTest1 runs are live;
+- ~10 GB more if D-H says copy.
+
+**The user's time:** commit OKs and D-A to D-H. F21's ~1 h only if D-A resumes it.
+
 ## Why
 
 - **DistroWatch #32** (*Check*: not from Mageia's sources), and the largest

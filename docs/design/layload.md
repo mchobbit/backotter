@@ -343,6 +343,16 @@ efivarfs bound in):
      shim, the signed GRUB and MokManager (openSUSE's `EFI/opensuse` and
      the fallback `EFI/boot`), which either would rewrite, so only
      `grub2-mkconfig -o /boot/grub2/grub.cfg` and the boot entries run.
+     GRUB 2 without shim on Mageia (`os.id` mageia, docs/design/mageia.md,
+     decision 5), whose `EFI/mageia/grubx64.efi` is `grub2-install`'s own
+     image and names /boot's partition by its number, is installed again:
+     `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
+     --bootloader-id=mageia --no-nvram`; `EFI/BOOT/BOOTX64.EFI` is renewed
+     only when it is a copy of that GRUB (in the dump's ESP inventory, or,
+     with `--reformat`, by the restored files' bytes; `--removable` writes
+     it); then `grub2-mkconfig -o /boot/grub2/grub.cfg`, and the `mageia`
+     boot entry by efibootmgr.  On UEFI `install.sh` names no disk and is
+     left alone.
      On AnduinOS (`boot.loader.mok` recorded, or shim and `anduinos-grub`) it runs no
      `--target=x86_64-efi` install: the restored ESP already holds shim and
      the GRUB signed by the machine's own MOK, which a fresh `grub-install`
@@ -361,16 +371,6 @@ efivarfs bound in):
      (254 under the rescue, 253 under Slackware's huge kernel), so the
      kernel finds root by name instead.  The user's lilo.conf is kept as it
      was.  Only boot= a whole disk, by kernel name.
-     GRUB 2 without shim on Mageia (`os.id` mageia, docs/design/mageia.md,
-     decision 5), whose `EFI/mageia/grubx64.efi` is `grub2-install`'s own
-     image and names /boot's partition by its number, is installed again:
-     `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
-     --bootloader-id=mageia --no-nvram`; `EFI/BOOT/BOOTX64.EFI` is renewed
-     only when it is a copy of that GRUB (in the dump's ESP inventory, or,
-     with `--reformat`, by the restored files' bytes; `--removable` writes
-     it); then `grub2-mkconfig -o /boot/grub2/grub.cfg`, and the `mageia`
-     boot entry by efibootmgr.  On UEFI `install.sh` names no disk and is
-     left alone.
    - ELILO (Slackware on UEFI, `boot.elilo`): nothing installed; after the
      mkinitrd step the new initrd is copied over each ESP copy of it
      (`EFI/Slackware`, `EFI/BOOT`), and the "Slackware" NVRAM entry for

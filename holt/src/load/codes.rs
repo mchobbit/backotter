@@ -97,6 +97,7 @@ codes! {
         ThinUnsupported => "thin_unsupported",
         ZfsFeatureUnknown => "zfs_feature_unknown",
         ZfsCompatMissing => "zfs_compat_missing",
+        KernelCannotMount => "kernel_cannot_mount",
         ReformatRefused => "reformat_refused",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
@@ -120,6 +121,7 @@ codes! {
         Token => "token",
         StaysAttached => "stays_attached",
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
+        KernelMountUnchecked => "kernel_mount_unchecked",
         Other => "other",
     }
 }

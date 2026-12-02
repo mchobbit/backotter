@@ -601,6 +601,139 @@ fn pclinuxos_bios() {
     );
 }
 
+/// The pclinuxos-bios guest's XFS, made by xfsprogs 7.2.1 with metadir, on a
+/// rescue system whose kernel hasn't it (the Debian 13 rescuer's 6.12,
+/// "What PC6 ran"): the plan is refused, and a writing run with it, before
+/// anything is written, where load used to format the disk and then fail to
+/// mount it.  Not on a kernel that has it, nor with / made ext4.
+#[test]
+fn pclinuxos_bios_xfs_metadir_on_an_older_rescue_kernel() {
+    use crate::load::{Parsed, parse_args, run as load_run};
+    use crate::sys::Sys;
+    let t = pclinuxos(Kind::Bios);
+    // exchange, parent and metadir beside the sample's features, as the
+    // guest's superblock has them; and the samples' sizes (1 GiB, and 64 MiB
+    // of ext4), which are more than their partitions, made to fit.
+    let patch = |dev: &str, at: usize, bytes: &[u8]| {
+        let mut b = std::fs::read(t.p(dev)).unwrap();
+        b[at..at + bytes.len()].copy_from_slice(bytes);
+        t.file(dev, b);
+    };
+    for (dev, at) in [("/dev/vda3", 0), ("/dev/vda", 75776 * 512)] {
+        patch(dev, at + 216, &0x1ebu32.to_be_bytes());
+        patch(dev, at + 8, &16000u64.to_be_bytes());
+    }
+    for (dev, at) in [("/dev/vda1", 0), ("/dev/vda", 2048 * 512)] {
+        patch(dev, at + 1024 + 4, &8192u32.to_le_bytes());
+    }
+    let v = run(&t, true, images(pclinuxos_rpms(false), &NASH));
+    let text = v.pretty();
+    assert!(text.contains("\"metadir\""), "{text}");
+
+    // The rescue system: a blank vdb as big as the source's, its tools.
+    let rescue = Tree::new("scn-pclos-rescue");
+    rescue
+        .disk("vdb", "253:16", &[], 512)
+        .file("/sys/block/vdb/size", "204800\n")
+        .file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+        .file("/proc/filesystems", "nodev\ttmpfs\n\text4\n\txfs\n");
+    for p in [
+        "wipefs", "dd", "sfdisk", "udevadm", "mke2fs", "tune2fs", "mkfs.xfs", "mkswap", "mkdir",
+        "mount", "umount", "chroot", "cp", "sh", "bash",
+    ] {
+        rescue.file(&format!("/usr/sbin/{p}"), "");
+    }
+    rescue.bko_holt();
+    // What the trial answers on each kernel: `with` is every command it
+    // was asked, the trial's script among them.
+    struct Answer(&'static str, std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl crate::sys::Runner for Answer {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            self.1
+                .borrow_mut()
+                .push(format!("{prog} {}", args.join(" ")));
+            (prog == "unshare").then(|| self.0.to_string())
+        }
+    }
+    let load = |kernel: &str, said: &'static str, extra: &[&str]| {
+        rescue.file("/proc/sys/kernel/osrelease", format!("{kernel}\n"));
+        let calls = std::rc::Rc::default();
+        let here = Sys::new(
+            rescue.root(),
+            Box::new(Answer(said, std::rc::Rc::clone(&calls))),
+            true,
+        );
+        let mut args = vec!["l.json".to_string(), "--map".into(), "vda=vdb".into()];
+        args.extend(extra.iter().map(ToString::to_string));
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let (code, out, err) = load_run(&o, &text, &here);
+        let tried: Vec<String> = calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("unshare "))
+            .cloned()
+            .collect();
+        (code, out, err, tried)
+    };
+    const OLD: &str = "6.12.118+deb13-amd64";
+    const REFUSED: &str = "/dev/vdb3 (xfs, mounted at /): this system's kernel (6.12.118+deb13-amd64) can't mount xfs with metadir, which the source's has";
+    let cannot = "full mount\n1 ok\nagain mount\n";
+    let (code, out, _, tried) = load(OLD, cannot, &[]);
+    assert_eq!(code, crate::load::EXIT_PLAN_PROBLEMS, "{out}");
+    assert!(out.contains(&format!("\n#   - {REFUSED}")), "{out}");
+    assert!(
+        out.contains("start a rescue system with Linux 6.13 or newer\n"),
+        "{out}"
+    );
+    assert_eq!(tried.len(), 1, "{tried:?}");
+    assert!(
+        tried[0].contains(",metadir=1 ") && tried[0].contains(",metadir=0 "),
+        "{}",
+        tried[0]
+    );
+    // The trial touches no disk: not the target's name, nor the source's
+    // UUID.
+    assert!(
+        !tried[0].contains("/dev/vd") && !tried[0].contains(XFS),
+        "{}",
+        tried[0]
+    );
+    // A writing stage refuses the same.
+    for stages in [["--only", "partition"], ["--through", "mount"]] {
+        let (code, out, err, _) = load(OLD, cannot, &stages);
+        assert_eq!(code, crate::load::EXIT_PLAN_PROBLEMS);
+        assert!(
+            err.contains(REFUSED) && err.contains("nothing was written"),
+            "{err}"
+        );
+        assert!(!out.contains("wipefs"), "{out}");
+    }
+    // A vendor's 6.12 with metadir backported, and a kernel that has it by
+    // its version (which tries nothing): the same plan, and no problem.
+    let (code, backported, _, tried) = load(OLD, "full ok\n", &[]);
+    assert_eq!((code, tried.len()), (0, 1), "{backported}");
+    let (code, new, _, tried) = load("6.18.65", "", &[]);
+    assert_eq!((code, tried.len()), (0, 0), "{new}");
+    assert_eq!(new, backported);
+    assert!(!new.contains("kernel can"), "{new}");
+    // Not told: a note, and no problem.
+    let (code, out, _, _) = load(OLD, "full mount\n1 mount\n", &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("#   - /dev/vdb3 (xfs, mounted at /): whether this system's kernel (6.12.118+deb13-amd64) can mount xfs with metadir wasn't checked: "),
+        "{out}"
+    );
+    // --reformat: what's made is ext4, and the source's XFS isn't.
+    let (_, out, _, tried) = load(OLD, cannot, &["--reformat", "/=ext4"]);
+    assert!(
+        tried.is_empty() && !out.contains("metadir") && out.contains("mke2fs -F -q -t ext4"),
+        "{out}"
+    );
+}
+
 /// dracut installed beside mkinitrd (it's in `PCLinuxOS`'s repository): the
 /// images say which tool made them, and bko-holt goes by the one that boots.
 #[test]

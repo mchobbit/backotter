@@ -1421,6 +1421,7 @@ lists every one.
 | `thin_unsupported` | plan.rs `thin_problems` | `why` | a newer image |
 | `zfs_feature_unknown` | plan.rs `zfs_problems` | `pool`, `features` | a newer image |
 | `zfs_compat_missing` | plan.rs `zfs_problems` | `pool`, `file` | a newer image |
+| `kernel_cannot_mount` | kernelfs.rs `problems` (the running kernel can't mount what format would make) | `dev`, `type`, `mount`, `features` (empty: the kernel has no `type` at all), `kernel`, `needs` (a text) | a newer image |
 | `reformat_refused` | reformat.rs | `mount`, `type`, `reason` (`not_linux`, `own_tools`, `grub_reads`, `not_convertible`, `same_type`, `multi_device`, `mounted_elsewhere`, `no_fsck`, `old_kernel`, `hibernation`, `no_uuid`, `twice`, `edited`, `other`: the mount isn't one --reformat finds, never offered by bko-rescue) | Advanced |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |
@@ -1438,6 +1439,8 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 (a token not restored), `stays_attached` (softraid),
 `zfs_features_unchecked` (`pools`: `zpool upgrade -v` answered with no
 feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
+`kernel_mount_unchecked` (`dev`, `type`, `features`, `kernel`, `why`:
+`driver`, `memory` or `trial`; `kernel_cannot_mount` couldn't be checked),
 and `other`.  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.

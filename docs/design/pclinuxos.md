@@ -1246,9 +1246,10 @@ cell's 416 s too.
   (run by hand on the failed run's disk). A harness limit: Linux has metadir
   since 6.13, and BackOtter's images have newer kernels. ht1.sh now rebuilds
   that guest from the UEFI rescuer's system booted by SeaBIOS on its own
-  kernel (`rescuer_kernel`, 7fc65a0c). Load itself has no check that the
+  kernel (`rescuer_kernel`, 7fc65a0c). Load itself had no check that the
   rescue system's kernel can mount what it is about to make: on an older
-  rescue system it would fail after format, as here.
+  rescue system it would fail after format, as here. It has one since
+  (layload.md, "Whether this kernel can mount it").
 
 **The corpus.** `holt/tests/corpus/pclinuxos` (`pc6b`) and `pclinuxos-bios`
 (`pc6a`), and `pclinuxos-bios+reformat-ext4`'s plan: two builds with the same
@@ -1329,8 +1330,9 @@ PC6.
 - `rewrite --check` without `--reformat`, so a plain restore's image is first
   proven by the boot.
 
-**Known limits:** load doesn't check that the rescue system's kernel can
-mount what it makes (metadir needs Linux 6.13); the planner doesn't keep
+**Known limits:** load didn't check that the rescue system's kernel can
+mount what it makes (metadir needs Linux 6.13; since fixed, layload.md);
+the planner doesn't keep
 `pclinuxos-bios` off a host with no rescuer-uefi.qcow2; the graphical boot
 splash isn't remade; and a killed mkinitrd can leave `delete.map.bko-holt`,
 or the tmpfs until `close`'s recursive umount.

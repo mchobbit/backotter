@@ -598,6 +598,9 @@ pub fn check(layout: &Layout, opts: &Options, sys: &Sys) -> Planned {
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
     problems.extend(zfs_problems(sys, layout, &mut notes));
+    problems.extend(super::kernelfs::problems(
+        sys, opts, layout, &built, &mut notes,
+    ));
     if super::has_omitted(&layout.v) {
         problems.push(Problem::new(
             ProblemCode::FromBugReport,

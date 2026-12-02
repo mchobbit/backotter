@@ -961,6 +961,73 @@ rescue image's mkfs turned it on (or off).  The plan prints the check as a
 `# check: DEVICE is TYPE ...` line after the commands that make the device;
 with `--commit` bko-holt makes it itself.
 
+### Whether this kernel can mount it (2026-12-02)
+
+A source newer than the rescue system has features its kernel can't mount:
+pclinuxos-bios's XFS has metadir (Linux 6.13), and on the Debian 13
+rescuer's 6.12 load partitioned and formatted the disk, then failed in the
+mount stage.  Every plan now asks first, before any stage writes
+(`holt/src/load/kernelfs.rs`), for each filesystem that format makes and a
+`mount` command names: what --reformat and --fit-largest made of the
+layout, not the source's.
+
+- **The type.** ext4, XFS, btrfs, F2FS, bcachefs, NILFS2, JFS or FAT that
+  isn't in /proc/filesystems, has no module in the running kernel's
+  `modules.dep`, and that `modprobe fs-TYPE` didn't bring, is a problem (a
+  bcachefs source on a kernel without it).
+- **The features.** A table of the features that stop a mount read-write,
+  with the first release that has each (XFS's sparse to metadir, ext4's
+  metadata_csum_seed to casefold, btrfs's free_space_tree,
+  block_group_tree and simple_quota, F2FS's casefold; casefold is in doubt
+  on every kernel, since it needs CONFIG_UNICODE), says which are in doubt
+  here, and nothing else.  With none in doubt nothing is run.  Otherwise
+  the kernel itself is asked: in a mount namespace of its own (`unshare
+  -m`), on a tmpfs of at most 256 MiB, load's own mkfs command, without
+  the source's UUID, label and size, makes the filesystem on a sparse image
+  and `mount -o loop` mounts it.  Where that fails, it's made again without
+  the newest feature in doubt, then without the two newest, and so on until
+  it mounts, and then once more with them all.
+- **Refused** (`kernel_cannot_mount`, exit 4) only when it fails both times
+  with them and mounts in between without: the problem names the device,
+  the type, the features, the running kernel and what's needed.  That rules
+  out a missing loop device, mkfs, tmpfs or driver, and takes no version's
+  word: Rocky 10.2's 6.12.0-211 has metadir backported and is passed, as a
+  table of versions would not.
+- **Anything less is a note** (`kernel_mount_unchecked`), never a problem:
+  no unshare or loop device, a mkfs that fails or hangs (the trial has 30
+  seconds), under 384 MiB of memory available.  The note of a failed mkfs
+  (xfsprogs before 6.13, say) adds that format may fail too.
+
+The trial runs in a plan as in a writing run, since the plan is what a run
+is decided on; it takes 0.1 to 0.7 s, about 66 MiB of tmpfs for an XFS (its
+log) and 5 or less for the others, and it writes to no disk.  What it makes goes
+with its namespace, even when bko-holt is killed.  It isn't run for a
+layout of another family, under --sysroot, not as root, for a filesystem
+that's mounted at its place already, nor for `restore`, `boot` or `close`
+alone (a run that can't mount must still be able to close).  The restored
+system is made as before: not one option of a command changes, and no plan
+in the corpus did.
+
+Not covered: mount options of fstab that the kernel doesn't know, a block
+size above its page size, btrfs profiles and checksums, NILFS2's features,
+a mkfs too old for the options load gives it (a note at most), and features
+newer than the table (a probe that can't name one refuses it already).
+Of bcachefs only the type is asked, not its on-disk version.
+
+Run 2026-12-02 on Cage, in throwaway guests with a 33 GiB blank target:
+the Debian 13 rescuer (6.12.118, xfsprogs 6.13) refused pclinuxos-bios with
+exit 4 in the plan, under --json and with `--through mount --commit`, the
+target's first 8 MiB and last 4 MiB unchanged and no mount or loop device
+left; `--reformat /=ext4` planned it with no problem.  Ubuntu 26.04's 7.0
+ran no trial, and load made and mounted it.  Ubuntu 24.04's 6.8 and Debian
+12's 6.1, given Debian 13's mkfs.xfs, refused pclinuxos-bios and alpine324
+(parent, exchange); Debian 12's also a btrfs with simple_quota, Debian 13's
+mkfs.btrfs.  Rocky 10.2 refused neither, with its own mkfs.xfs or Debian
+13's.  All 81 of the corpus's Linux dumps (74 of them
+with a filesystem to make) planned on the Debian 13 rescuer
+and on the Linux image's 7.3.0: one finding, pclinuxos-bios on 6.12; on
+Ubuntu 26.04's 7.0, which has no bcachefs, nixos2605's.
+
 ### ZFS on every rescue image (checked 2026-12-01)
 
 One image per platform, with that platform's newest ZFS, restores every

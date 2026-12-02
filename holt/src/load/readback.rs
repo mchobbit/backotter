@@ -45,7 +45,7 @@ pub fn is_unnamed(f: &str) -> bool {
 
 /// Every feature a content records: `features`, and btrfs's
 /// `compat_ro_features`.
-fn features(c: &Value) -> Vec<String> {
+pub(super) fn features(c: &Value) -> Vec<String> {
     ["features", "compat_ro_features"]
         .iter()
         .flat_map(|k| c.get(k).and_then(Value::as_array).into_iter().flatten())

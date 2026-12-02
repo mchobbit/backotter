@@ -353,6 +353,21 @@ elif ((uefi)) && [[ -z ${HT_RESCUER_IMG:-} && -f $RESCUER_UEFI_IMG ]]; then
     RESCUER=ubuntu26-uefi RESCUER_IMG=$RESCUER_UEFI_IMG rfw=(--uefi)
     rkey=$W/vms/$RESCUER/id_ed25519
 fi
+# A BIOS source with a file system the Debian 13 rescuer's kernel (6.12) can't
+# mount is rebuilt from the UEFI rescuer's system (Ubuntu 26.04's newer kernel)
+# booted by SeaBIOS on its own kernel and initrd (rescuer_kernel, QEMU's
+# -kernel): BIOS firmware as the source's, and no rescuer image of its own.
+# pclinuxos-bios: its / is an XFS with metadir (xfsprogs 7's default), which
+# Linux has since 6.13 (6.12: "Superblock has unknown incompatible features
+# (0x100)"), as BackOtter's images do (docs/design/pclinuxos.md, PC6).
+RKERN=0
+if [[ $G == pclinuxos-bios && $VARIANT != img && $VARIANT != bs2 && -z ${HT_RESCUER_IMG:-} ]]; then
+    if [[ " ${PHASES[*]} " == *" rebuild "* && ! -f $RESCUER_UEFI_IMG ]]; then
+        echo "ht1: no rescuer $RESCUER_UEFI_IMG on $(hostname -s): $G's rebuild boots its kernel (make-rescuer.sh --uefi, or copy it and its .sha256 from a host that has it)" >&2
+        exit 2
+    fi
+    RKERN=1 RESCUER=ubuntu26-uefi RESCUER_IMG=$RESCUER_UEFI_IMG rkey=$W/vms/ubuntu26-uefi/id_ed25519
+fi
 [[ $VARIANT != bs2 ]] || bs2_setup
 # A guest with an NVRAM of its own (uefi-vars.fd beside its disk: its
 # install's, with its boot loader's entry, e.g. cachyos-zfs's Limine) boots
@@ -436,7 +451,7 @@ PY
 gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $W/vms/$G/$f ]] && gpass=$W/vms/$G/$f && break; done
 ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
-HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
+HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
 HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
@@ -508,6 +523,24 @@ vdb_blank() {
         VDB_WHY="the rescuer didn't answer (exit $rc)"
     done
     return 2
+}
+# rescuer_kernel (RKERN): the kernel and initrd in R/rescuer.qcow2, copied out
+# (R/rescuer-vmlinuz, R/rescuer-initrd), and RKARGS, the QEMU options that boot
+# them with that system's root, read-only until it remounts it.
+rescuer_kernel() {
+    local log=$R/logs/rescuer-kernel.log root="" rc=1
+    RKARGS=()
+    (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "$R/rescuer.qcow2" "$DST_MP") > "$log" 2>&1 || return 1
+    root=$(awk '$1 !~ /^#/ && $2 == "/" {print $1; exit}' "$DST_MP/etc/fstab")
+    cp -L "$DST_MP/boot/vmlinuz" "$R/rescuer-vmlinuz" >> "$log" 2>&1 && cp -L "$DST_MP/boot/initrd.img" "$R/rescuer-initrd" >> "$log" 2>&1 && rc=0
+    (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$log" 2>&1 || rc=1
+    case $root in
+        /dev/disk/by-uuid/*) root=UUID=${root#/dev/disk/by-uuid/} ;;   # what an initrd always resolves
+        UUID=*) ;;
+        *) echo "the rescuer's / is \"$root\" in its fstab, not by UUID" >> "$log"; rc=1 ;;
+    esac
+    RKARGS=(-kernel "$R/rescuer-vmlinuz" -initrd "$R/rescuer-initrd" -append "root=$root ro console=tty0 console=ttyS0,115200n8")
+    return $rc
 }
 vm_up() { # IMAGE LOG [vm-run options...] [-- QEMU_ARGS...]
     local image=$1 log=$2 opts=() qargs=(); shift 2
@@ -2159,8 +2192,13 @@ phase_rebuild() {
     # the boot stage runs with --no-nvram, and the restored disk boots from
     # the ESP's removable path (GVARS: through the entries of its own store).
     # (bs2: resumed from a saved state, its disks hot-plugged, when it can: ht1-bs2.sh.)
+    local RKARGS=()
+    if ((RKERN)); then
+        rescuer_kernel || { harness "rescuer setup: its kernel and initrd, to boot it by BIOS ($(tail -n 1 "$R/logs/rescuer-kernel.log"))"; return; }
+        say "note: the rescuer is $(basename "$RESCUER_IMG")'s system booted by SeaBIOS on its own kernel: the Debian 13 rescuer's can't mount $G's XFS (metadir)"
+    fi
     if [[ $VARIANT == bs2 ]] && bs2_rescuer_resume; then :; else
-    IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" --memory 3072 "${disks[@]}" -- \
+    IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
         -virtfs "local,path=$S,mount_tag=bkoshare,security_model=none,readonly=on${BS2_VIRTFS_MORE:-}"
     vm_wait "$rkey" || { bad "rescuer boots"; vm_down "$rkey"; return; }
     fi
@@ -2271,7 +2309,7 @@ PY
         sshk "$rkey" 'cat /run/bko-holt/log/load.log 2>/dev/null' > "$R/logs/rebuild-load.log"
         [[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }
         vm_down "$rkey"
-        rm -f "$R/rescuer.qcow2"
+        rm -f "$R/rescuer.qcow2" "$R/rescuer-vmlinuz" "$R/rescuer-initrd"
         return
     fi
     if [[ ${HT_QUICK:-} != 1 ]]; then
@@ -2344,7 +2382,7 @@ PY
     # (bs2: QEMU quits once the targets are let go of and synced: ht1-bs2.sh.)
     if [[ $VARIANT == bs2 ]]; then bs2_rescuer_down; else vm_down "$rkey"; fi
     [[ $VARIANT != bs2 ]] || bs2_chain_save
-    rm -f "$R/rescuer.qcow2" "$R/img-key" "$R/img-key.pub"
+    rm -f "$R/rescuer.qcow2" "$R/rescuer-vmlinuz" "$R/rescuer-initrd" "$R/img-key" "$R/img-key.pub"
     # t2-only: json
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_rebuild
     # t2-only-end

@@ -497,6 +497,70 @@ class Ht1Boot(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
 
+class Ht1Rescuer(unittest.TestCase):
+    """pclinuxos-bios's rescuer (PC6): the UEFI rescuer's system booted by SeaBIOS on its own kernel, the
+    Debian 13 rescuer's 6.12 refusing an XFS with metadir ("unknown incompatible features (0x100)")."""
+
+    PICK = re.search(r"^RKERN=0\n.*?^fi$", HT1, re.M | re.S)[0]
+    FUNC = re.search(r"^rescuer_kernel\(\) \{.*?^\}$", HT1, re.M | re.S)[0]
+
+    def pick(self, guest, variant="", img="", phases="source backup rebuild verify", have=True):
+        with tempfile.TemporaryDirectory() as d:
+            u = Path(d) / "rescuer-uefi.qcow2"
+            if have:
+                u.write_text("")
+            r = subprocess.run(["bash", "-c", f"G={guest} VARIANT={variant} HT_RESCUER_IMG={img} PHASES=({phases}) W=/w\n"
+                                f"RESCUER=debian13 RESCUER_IMG=/r/rescuer.qcow2 RESCUER_UEFI_IMG={u} rkey=k\n" + self.PICK
+                                + '\necho "$RKERN $RESCUER ${RESCUER_IMG##*/} $rkey"'], capture_output=True, text=True)
+            return r.returncode, r.stdout.strip()
+
+    def test_which_guests(self):
+        own = (0, "0 debian13 rescuer.qcow2 k")
+        for v in ("", "reformat-ext4"):
+            self.assertEqual(self.pick("pclinuxos-bios", v), (0, "1 ubuntu26-uefi rescuer-uefi.qcow2 /w/vms/ubuntu26-uefi/id_ed25519"))
+        self.assertEqual(self.pick("debian13"), own)
+        self.assertEqual(self.pick("pclinuxos"), own)          # (UEFI: the selection before it)
+        self.assertEqual(self.pick("pclinuxos-bios", "img"), own)
+        self.assertEqual(self.pick("pclinuxos-bios", "bs2"), own)
+        self.assertEqual(self.pick("pclinuxos-bios", img="/x/mine.qcow2"), own)
+        # without the image: a run with a rebuild refuses, a source phase doesn't
+        self.assertEqual(self.pick("pclinuxos-bios", have=False), (2, ""))
+        self.assertEqual(self.pick("pclinuxos-bios", phases="source", have=False)[0], 0)
+
+    def kernel(self, root="/dev/disk/by-uuid/AB-CD", mounts=True, initrd=True, umounts=True):
+        """(exit status, RKARGS' words, what was unmounted) over a stand-in vm-mount."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            for x in ("T", "R/logs", "tree/boot", "tree/etc"):
+                (d / x).mkdir(parents=True)
+            (d / "tree/etc/fstab").write_text(f"# / was on vda2\n{root} / ext4 defaults 0 1\nUUID=EF /boot/efi vfat defaults 0 1\n")
+            (d / "tree/boot/vmlinuz-7").write_text("kernel")
+            (d / "tree/boot/vmlinuz").symlink_to("vmlinuz-7")
+            if initrd:
+                (d / "tree/boot/initrd.img").write_text("initrd")
+            for n, t in (("vm-mount", f'[ "$1" = --ro ] && {"ln -sfn" if mounts else "false"} {d}/tree "$3"'),
+                         ("vm-umount", f'echo "$1" >>{d}/umounted; rm -f "$1"; exit {0 if umounts else 1}')):
+                (d / "T" / n).write_text(f"#!/bin/sh\n{t}\n")
+                (d / "T" / n).chmod(0o755)
+            r = subprocess.run(["bash", "-c", f"R={d}/R T={d}/T DST_MP={d}/mp\n" + self.FUNC
+                                + '\nrescuer_kernel; rc=$?; [ $rc = 0 ] && cat "$R/rescuer-vmlinuz" "$R/rescuer-initrd" && echo && printf "%s\\n" "${RKARGS[@]}"; exit $rc'],
+                               capture_output=True, text=True)
+            um = (d / "umounted").read_text() if (d / "umounted").exists() else ""
+            return r.returncode, r.stdout.replace(str(d), "D"), um.replace(str(d), "D")
+
+    def test_its_kernel_and_root(self):
+        want = ("kernelinitrd\n-kernel\nD/R/rescuer-vmlinuz\n-initrd\nD/R/rescuer-initrd\n-append\n"
+                "root=UUID=AB-CD ro console=tty0 console=ttyS0,115200n8\n")
+        self.assertEqual(self.kernel(), (0, want, "D/mp\n"))
+        self.assertEqual(self.kernel(root="UUID=AB-CD"), (0, want, "D/mp\n"))
+
+    def test_what_fails(self):
+        self.assertEqual(self.kernel(mounts=False), (1, "", ""))
+        self.assertEqual(self.kernel(initrd=False), (1, "", "D/mp\n"))
+        self.assertEqual(self.kernel(root="/dev/vda2"), (1, "", "D/mp\n"))
+        self.assertEqual(self.kernel(umounts=False), (1, "", "D/mp\n"))
+
+
 class Registered(unittest.TestCase):
     def test_the_stic_directories_are_the_same(self):
         a, b = TESTVM / "stictest1" / "pclinuxos", TESTVM / "stictest1" / "pclinuxos-bios"

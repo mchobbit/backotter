@@ -846,7 +846,11 @@ It differs from the plan above in these ways:
   imported), and with `--uefi`, `rescuer-uefi.qcow2` from `ubuntu26-uefi`
   (UEFI; Ubuntu's OpenZFS 2.4).  A UEFI source is rebuilt from the UEFI
   one, as the stick boots in the machine's firmware mode: grub-mkconfig
-  writes a UEFI grub.cfg only there.  Build them on one host, copy them
+  writes a UEFI grub.cfg only there.  `pclinuxos-bios`, a BIOS source whose
+  XFS has metadir (Linux 6.13; Debian 13's 6.12 refuses to mount it, as
+  BackOtter's images don't), is rebuilt from the UEFI rescuer's system booted
+  by SeaBIOS on its own kernel and initrd (ht1.sh's `rescuer_kernel`; a
+  `note:` line).  Build them on one host, copy them
   to the others ("Rebuilding the rescuers", below).  `HT_VARIANT=img` rebuilds from BackOtter's rescue `.img`
   instead, its `--test` build driven through its serial console: see "The
   rescue image as rescuer: +img".

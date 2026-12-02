@@ -1,14 +1,19 @@
 # Host-wide slots for our guests on a port range, so that run-all.sh and
 # stick/build-round.sh (Cinqcent's builds) stay within the host's limit
 # together: a slot is a lock on a file in /tmp/bko-guest-slots-RANGE
-# (BKO_SLOT_DIR replaces /tmp/bko-guest-slots), held from before the guest
+# (BKO_SLOT_DIR replaces /tmp/bko-guest-slots; BKO_SLOT_POLL_S, tests: the
+# wait's poll, default 10 s), held from before the guest
 # boots until it is gone (its QEMU inherits the lock).  QEMU of ours on the
 # range without a slot (started by hand) count too, from when they run.
 # Sourced by bash.
 #
-#   slot_take MAX RANGE   wait until fewer than MAX slots are held, counting
+#   slot_take MAX RANGE [WAIT_S]
+#                         wait until fewer than MAX slots are held, counting
 #                         those QEMU, then hold one; exports BKO_GUEST_SLOT
-#                         (QEMU's environment says it holds a slot)
+#                         (QEMU's environment says it holds a slot).  With
+#                         WAIT_S over 0: status 1, no slot, once WAIT_S
+#                         seconds have passed without one (a leaked QEMU on
+#                         the range can hold one for ever)
 #   slot_give             let it go
 #   slot_count RANGE      held slots and slotless QEMU, now
 #   slot_range_here [H]   our guests' port range on host H (default this
@@ -56,7 +61,7 @@ slot_held() {  # DIR: slots someone holds
 }
 slot_count() { echo $(($(slot_held "${BKO_SLOT_DIR:-/tmp/bko-guest-slots}-$1") + $(slot_others "$1"))); }
 slot_take() {
-    local max=$1 d=${BKO_SLOT_DIR:-/tmp/bko-guest-slots}-$2 lk n fd got=""
+    local max=$1 d=${BKO_SLOT_DIR:-/tmp/bko-guest-slots}-$2 lk n fd got="" w=${3:-0} t0=$SECONDS
     [[ ${2:-} =~ ^[0-9]+-[0-9]+$ ]] || { echo "guest-slot: slot_take: no port range '${2:-}'" >&2; exit 2; }
     mkdir -p "$d" && chmod 1777 "$d" 2>/dev/null
     while :; do
@@ -70,7 +75,8 @@ slot_take() {
         fi
         exec {lk}>&-
         [[ -n $got ]] && break
-        sleep 10
+        ((w > 0 && SECONDS - t0 >= w)) && return 1
+        sleep "${BKO_SLOT_POLL_S:-10}"
     done
     SLOT_FD=$fd
     export BKO_GUEST_SLOT=$d/slot.$got

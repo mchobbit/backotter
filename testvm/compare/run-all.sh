@@ -90,6 +90,13 @@
 #   STEP_TIMEOUT seconds, every step (default by kind, 1.5-6 h: round 9's
 #                times several over, as a host as loaded as Chopin was in its
 #                round 10 (load 100) takes)
+#   RUNALL_SLOT_WAIT_S  seconds a step waits for its guests' slot and its job
+#                slot, together (default 7200; 0: no limit): past it the step
+#                is a FAIL row, "no slot after N s", not a chain that hangs
+#                (a leaked QEMU on the port range holds a slot for ever).  A
+#                step that can never have its guests (more than MAX_GUESTS;
+#                any with MAX_GUESTS 0, the arm64 profile's) is a FAIL row
+#                from the start, and --dry-run says so
 #   RUN_PREFIX   names of pools, mount points, images (default bkora: pools
 #                bkora-fs-*, bkora-sp-*, bkora-nr; /mnt/bkora-nr-ext4 and
 #                -zfs); one run per prefix
@@ -400,6 +407,7 @@ plats=${mine# }
 HOST_JOBS=${HOST_JOBS:-4} SPARSE_JOBS=${SPARSE_JOBS:-2} JOBS_CAP=${JOBS_CAP:-0}
 [[ $HOST_JOBS =~ ^[1-9][0-9]*$ && $SPARSE_JOBS =~ ^[1-9][0-9]*$ && $JOBS_CAP =~ ^[0-9]+$ ]] ||
     die "HOST_JOBS and SPARSE_JOBS: 1 or more; JOBS_CAP: 0 or more"
+[[ ${RUNALL_SLOT_WAIT_S:-7200} =~ ^[0-9]+$ ]] || die "RUNALL_SLOT_WAIT_S: seconds, 0 or more"
 if (( JOBS_CAP > 0 )); then
     (( HOST_JOBS > JOBS_CAP )) && { echo "run-all: HOST_JOBS $HOST_JOBS -> $JOBS_CAP on $host (JOBS_CAP)"; HOST_JOBS=$JOBS_CAP; }
     (( SPARSE_JOBS > JOBS_CAP )) && { echo "run-all: SPARSE_JOBS $SPARSE_JOBS -> $JOBS_CAP on $host (JOBS_CAP)"; SPARSE_JOBS=$JOBS_CAP; }
@@ -662,6 +670,19 @@ if [[ -z $BKO_MKFS_BCACHEFS && -x $A/usr/bin/bcachefs ]]; then
 fi
 export BKO_MKFS_BCACHEFS
 
+# A step that can never have its guests (one slot a step with COUNT_OTHERS=1,
+# else its GUESTS of MAX_GUESTS) would wait for them for ever: S_NEVER says
+# why, and run_step makes it a FAIL row at once.
+[[ $MAX_GUESTS =~ ^[0-9]+$ ]] || die "MAX_GUESTS: a number, not '$MAX_GUESTS'"
+S_NEVER=()
+for i in "${!S_NAME[@]}"; do
+    S_NEVER[i]=""
+    g=${S_GUESTS[$i]}
+    if [[ $g -gt 0 && ( $MAX_GUESTS -eq 0 || ( $COUNT_OTHERS != 1 && $g -gt $MAX_GUESTS ) ) ]]; then
+        S_NEVER[i]="needs $g guest(s), and $host has MAX_GUESTS $MAX_GUESTS: never run"
+    fi
+done
+
 if [[ -n $dry ]]; then
     [[ -z $split ]] || echo "== SPLIT $split: $host's share: ${plats:-none}"
     echo "== $host: ports $PORT_BASE+, at most $MAX_GUESTS guests (others counted: $COUNT_OTHERS, $GUEST_PORTS)," \
@@ -669,6 +690,7 @@ if [[ -n $dry ]]; then
     for i in "${!S_NAME[@]}"; do
         echo "-- ${S_CHAIN[$i]}: ${S_NAME[$i]} (${S_KIND[$i]}, guests ${S_GUESTS[$i]}, slot ${S_SEM[$i]}," \
             "timeout ${S_TO[$i]} s${S_ROOT[$i]:+, root}) -> $LOG/${S_PLAT[$i]}/${S_NAME[$i]}.log"
+        [[ -z ${S_NEVER[$i]} ]] || echo "    a FAIL row: ${S_NEVER[$i]}"
         sed 's/^ */    /' <<<"${S_CMD[$i]}" | grep -v '^ *$'
         echo "    judged: verdict.py judge ${S_KIND[$i]} LOG ${S_JARGS[$i]}"
     done
@@ -733,12 +755,13 @@ trap 'trap "" INT TERM HUP; echo "run-all: interrupted" >&2; exit 130' INT TERM 
 # host-wide slot (guest-slot.sh) instead, one a step.
 # shellcheck source=guest-slot.sh
 . "$C/guest-slot.sh"
-acquire() {
-    local f=$LOG/.sem/$1
-    if [[ $1 == guests && $COUNT_OTHERS == 1 ]]; then slot_take "$3" "$GUEST_PORTS"; return; fi
+acquire() {  # NAME N MAX [WAIT_S]: 1 when WAIT_S (0 or none: no limit) passed first
+    local f=$LOG/.sem/$1 t0=$SECONDS w=${4:-0}
+    if [[ $1 == guests && $COUNT_OTHERS == 1 ]]; then slot_take "$3" "$GUEST_PORTS" "$w"; return; fi
     until (flock 9; c=$(cat "$f" 2>/dev/null || echo 0)
            [[ $((c + $2)) -le $3 ]] || exit 1
            echo $((c + $2)) >"$f") 9>"$f.lock"; do
+        ((w > 0 && SECONDS - t0 >= w)) && return 1
         sleep 10
     done
 }
@@ -748,14 +771,36 @@ release() {
     (flock 9; c=$(cat "$f" 2>/dev/null || echo 0); echo $((c - $2)) >"$f") 9>"$f.lock"
 }
 max_of() { case $1 in guests) echo "$MAX_GUESTS" ;; host) echo "$HOST_JOBS" ;; sparse) echo "$SPARSE_JOBS" ;; esac; }
+slot_held_now() {  # what holds the guests' slots: this run's count, or the host's slots and slotless QEMU
+    if [[ $COUNT_OTHERS == 1 ]]; then echo "$(slot_count "$GUEST_PORTS") of $MAX_GUESTS on $GUEST_PORTS"
+    else echo "$(cat "$LOG/.sem/guests" 2>/dev/null || echo 0) of $MAX_GUESTS"; fi
+}
 
+fail_row() {  # INDEX WALL WHY: the step's one row, a FAIL that it never ran
+    local p=${S_PLAT[$1]} n=${S_NAME[$1]}
+    printf '{"platform": %s, "step": %s, "target": "", "direction": "", "verdict": "FAIL", "wall": "%s", "checks": [%s], "log": %s}\n' \
+        "$(js "$p")" "$(js "$n")" "$2" "$(js "$3")" "$(js "$LOG/$p/$n.log")" >"$LOG/rows/$(printf %03d "$1").jsonl"
+    echo "$3" >"$LOG/$p/$n.log"
+    echo "$(date +%T) done  ${S_CHAIN[$1]}: $n: not run, $3"
+}
 BOOTFAIL="didn't come up|QEMU exited|port [0-9]+ is in use"
 run_step() {  # INDEX
-    local i=$1 p=${S_PLAT[$1]} n=${S_NAME[$1]} log rc t0 wall try=1
+    local i=$1 p=${S_PLAT[$1]} n=${S_NAME[$1]} log rc t0 wall try=1 w=${RUNALL_SLOT_WAIT_S:-7200} left
     log=$LOG/$p/$n.log
     mkdir -p "$LOG/$p"
-    [[ ${S_GUESTS[$i]} -gt 0 ]] && acquire guests "${S_GUESTS[$i]}" "$MAX_GUESTS"
-    [[ ${S_SEM[$i]} != - ]] && acquire "${S_SEM[$i]}" 1 "$(max_of "${S_SEM[$i]}")"
+    [[ -z ${S_NEVER[$i]} ]] || { fail_row "$i" 0 "${S_NEVER[$i]}"; return; }
+    # (RUNALL_SLOT_WAIT_S bounds both waits together: the second gets what is left.)
+    t0=$SECONDS
+    if [[ ${S_GUESTS[$i]} -gt 0 ]] && ! acquire guests "${S_GUESTS[$i]}" "$MAX_GUESTS" "$w"; then
+        fail_row "$i" $((SECONDS - t0)) "no guest slot after $((SECONDS - t0)) s (RUNALL_SLOT_WAIT_S $w; held: $(slot_held_now)): not run"
+        return
+    fi
+    if ((w > 0)); then left=$((w - (SECONDS - t0))); ((left >= 1)) || left=1; else left=0; fi
+    if [[ ${S_SEM[$i]} != - ]] && ! acquire "${S_SEM[$i]}" 1 "$(max_of "${S_SEM[$i]}")" "$left"; then
+        [[ ${S_GUESTS[$i]} -gt 0 ]] && release guests "${S_GUESTS[$i]}"
+        fail_row "$i" $((SECONDS - t0)) "no ${S_SEM[$i]} job slot after $((SECONDS - t0)) s (RUNALL_SLOT_WAIT_S $w; $(max_of "${S_SEM[$i]}") at once): not run"
+        return
+    fi
     echo "$(date +%T) start ${S_CHAIN[$i]}: $n"
     t0=$SECONDS
     while :; do

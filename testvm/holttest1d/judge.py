@@ -408,6 +408,42 @@ OPENSUSE_SOURCE = r"^boot/efi/EFI/opensuse/shim\.efi$"
 OPENSUSE_KEPT = r"^boot/efi/EFI/(opensuse/(?!grub\.cfg$)|boot/)[^/]+$"
 OPENSUSE_REQUIRED = ("boot/efi/EFI/opensuse/shim.efi", "boot/efi/EFI/opensuse/grub.efi", "boot/efi/EFI/opensuse/MokManager.efi",
                      "boot/efi/EFI/boot/bootx64.efi")
+# A Mageia source booting GRUB 2 without shim from its ESP at /boot/EFI
+# (mageia10: docs/design/mageia.md, F6): load runs grub2-install, dracut and
+# grub2-mkconfig, so on the ESP EFI/mageia/grubx64.efi is written again, and
+# EFI/BOOT/BOOTX64.EFI only where it was a copy of it (load's cp of the new
+# one): it must then have the restored grubx64.efi's bytes, and the source's
+# otherwise.  The rest of the ESP must be the source's: DrakX's EFI/mageia
+# has no grub.cfg stub.  Of /boot/grub2, which BOOT_STAGE excuses, grubenv's
+# bytes must be the source's too: grub2-install and grub2-mkconfig leave it
+# alone (its times may move).  These are Mageia's own rules, not BOOT_STAGE's,
+# so that an ESP at /boot (Chimera's, Solus's) keeps its own.  A source is
+# one with /etc/mageia-release or an EFI/mageia there; one without
+# MAGEIA_REQUIRED counts, but for BIOS GRUB (boot/grub2/i386-pc, no ESP).
+MAGEIA_SOURCE = r"^(etc/mageia-release|boot/EFI/EFI/mageia(/.*)?)$"
+MAGEIA_KEPT = r"^boot/EFI/(?!EFI(/mageia(/grubx64\.efi)?)?$).+$"
+MAGEIA_GRUB = "boot/EFI/EFI/mageia/grubx64.efi"
+MAGEIA_REQUIRED = (MAGEIA_GRUB,)
+MAGEIA_FALLBACK = r"^boot/EFI/EFI/(?i:boot/bootx64\.efi)$"
+MAGEIA_GRUBENV = "boot/grub2/grubenv"
+MAGEIA_GRUBENV_HELD = {"content", "missing", "extra"}
+MAGEIA_STAGE = [
+    (r"^boot/EFI/EFI(/mageia)?$", {"mtime (dirs)", "atime (dirs)"}, "grub2-install writes EFI/mageia in the ESP at /boot/EFI (Mageia)"),
+    (r"^boot/EFI/EFI/mageia/grubx64\.efi$", _WRITTEN - {"extra"}, "grub2-install writes GRUB in the ESP at /boot/EFI (Mageia)"),
+]
+MAGEIA_COPY_WHY = "load renews GRUB's fallback copy, EFI/BOOT/BOOTX64.EFI, after grub2-install in the ESP at /boot/EFI (Mageia)"
+
+
+def mageia_copies(before):
+    """The fallback loaders that were byte copies of EFI/mageia/grubx64.efi
+    on the source: the ones load copies the new grubx64.efi over."""
+    g = before.get(MAGEIA_GRUB) or {}
+    if g.get("type") != "file":
+        return set()
+    return {p for p, m in before.items() if re.search(MAGEIA_FALLBACK, p) and m.get("type") == "file"
+            and (m.get("size"), m.get("sha256")) == (g.get("size"), g.get("sha256"))}
+
+
 # A ZFSBootMenu source (void-zbm: docs/design/zfsbootmenu.md): load installs
 # no loader (its zfsbootmenu arm: the ESP's images come back with the
 # restore, and the NVRAM entries are made by label), so EFI/ZBM (zbm,
@@ -1145,14 +1181,31 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     tu = any(re.search(TU_SOURCE, p) for p in before)
     snapcore = before.get(SNAPCORE_SOURCE, {}).get("type") == "file"
     opensuse = not tu and any(re.search(OPENSUSE_SOURCE, p) for p in before)
+    mageia = any(re.search(MAGEIA_SOURCE, p) for p in before)
     zbm = any(re.search(ZBM_SOURCE, p) for p in before)
     # Slackware's loaders (S6): LILO's own rules, mkinitrd's, ELILO kept.
     lilo = all(before.get(p, {}).get("type") == "file" for p in LILO_SOURCE)
     slack = before.get("etc/slackware-version", {}).get("type") == "file"
     elilo = any(re.search(ELILO_SOURCE, p) for p in before)
     copies = elilo_initrd_copies(before) if elilo else set()
-    own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else [])
+    own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else []) + (MAGEIA_STAGE if mageia else [])
     real, allowed = {}, {}
+    renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
+    if mageia:
+        if not ("boot/grub2/i386-pc" in before and "boot/EFI/EFI" not in before):
+            for p in MAGEIA_REQUIRED:
+                if before.get(p, {}).get("type") != "file":
+                    real.setdefault("not in the source's record (Mageia's GRUB on the ESP)", []).append(p)
+        g = after.get(MAGEIA_GRUB) or {}
+        for p in sorted(mageia_copies(before)):
+            a = after.get(p) or {}
+            if a.get("type") != "file":
+                continue   # (missing, or its type: a difference of its own)
+            if (a.get("size"), a.get("sha256")) == (g.get("size"), g.get("sha256")):
+                renewed.add(p)
+            else:
+                real.setdefault("not the restored grubx64.efi's bytes (Mageia's fallback loader, a copy of it on the source)", []).append(p)
+        own_stage += [(f"^{re.escape(p)}$", {"content", "mtime", "atime"}, MAGEIA_COPY_WHY) for p in sorted(renewed)]
     if lilo and LILO_COPY in after:
         real.setdefault("left behind by load (lilo's copy of lilo.conf)", []).append(LILO_COPY)
     pclos = None
@@ -1200,10 +1253,11 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if snapcore:
         for p in snapcore_missing(before):
             real.setdefault("not in the source's record (Ubuntu Core's seed, boot and snaps)", []).append(p)
-    def is_kept(q):
+    def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
-            or (elilo and re.search(ELILO_KEPT, q) and q not in copies)
+            or (elilo and re.search(ELILO_KEPT, q) and q not in copies) \
+            or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
         return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else BOOT_STAGE)
@@ -1211,7 +1265,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
         for p in paths:
-            kept = is_kept(p)
+            kept = is_kept(kind, p)
             if lilo and p == LILO_COPY:
                 continue   # (counted above)
             why = None if kept else \
@@ -1230,7 +1284,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # the live path's difference.  Excused as the live path is,
                 # only when it is that alias in both records.
                 live = root_alias_live(kind, p, before, after, diff, alias_slots)
-                lw = live and not is_kept(live) and stage_why(kind, live)
+                lw = live and not is_kept(kind, live) and stage_why(kind, live)
                 if lw:
                     why = f"the booted root again at {p[:-len(live) - 1]}, its snapper slot (the same subvolume as /): {lw}"
             if not why and kind == "missing" and before.get(p, {}).get("type") == "socket":
@@ -1282,6 +1336,10 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if opensuse:
         held = sorted(p for p in before if re.search(OPENSUSE_KEPT, p))
         print(f"openSUSE's shim and signed GRUB kept: {len(held)} paths of EFI/opensuse and EFI/boot held to the source's bytes: {', '.join(p.removeprefix('boot/efi/EFI/') for p in held)}")
+    if mageia:
+        held = [p for p in before if p == MAGEIA_GRUBENV or (re.search(MAGEIA_KEPT, p) and p not in renewed)]
+        print(f"Mageia kept: {len(held)} paths of the ESP at /boot/EFI and {MAGEIA_GRUBENV} held to the source's bytes; "
+              f"{len(renewed)} fallback copies of GRUB with the restored grubx64.efi's")
     if zbm:
         held = sorted(p for p in before if re.search(ZBM_SOURCE, p))
         print(f"ZFSBootMenu's images kept: {len(held)} held to the source's bytes: {', '.join(held)}")

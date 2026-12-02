@@ -599,3 +599,25 @@ fn mageia_luks_plain_boot() {
         "{all}"
     );
 }
+
+/// load never gives Mageia's swap a new UUID (F10): the conf.d file
+/// `DrakX` writes (51-mageia-resume.conf: `add_device+=` by UUID) and
+/// `resume=UUID=` come back as restored and stay right.  Every mkswap in
+/// the plan is the source's with its UUID.
+#[test]
+fn mageia_swap_keeps_its_uuid() {
+    for (kind, dev) in [(Kind::Uefi, "/dev/vdb3"), (Kind::Bios, "/dev/vdb2")] {
+        let (_, b) = mageia_plan(kind);
+        let all = plan_text(&b);
+        let mk: Vec<&str> = all
+            .lines()
+            .filter(|l| l.split_whitespace().any(|w| w == "mkswap"))
+            .collect();
+        assert_eq!(
+            mk,
+            [format!("mkswap -U {SWAP_UUID} --pagesize 4096 {dev}")],
+            "{kind:?}: {all}"
+        );
+        assert!(!all.contains("51-mageia-resume.conf"), "{kind:?}: {all}");
+    }
+}

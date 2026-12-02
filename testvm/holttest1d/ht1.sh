@@ -919,6 +919,43 @@ solus_loader_check() {  # KEY: the restored guest booted through systemd-boot, u
         bad "solus: the restored disk's boot loader: $(tr '\n' ' ' < "$R/logs/restored-loader.txt") (the source's: $(tr '\n' ' ' < "$R/logs/source-loader.txt" 2>/dev/null))"
     fi
 }
+# Mageia (mageia10; docs/design/mageia.md, F7): dracut's image is
+# /boot/initrd-K.img, and load's dracut remakes it in the restored system.
+# MAGEIA_INITRD prints the running kernel's image (its mtime and sha256), the
+# kernel's ctime (a restored file's: the restore's own time, before the boot
+# stage, which doesn't touch it), each /boot/initramfs-*.img (Fedora's name,
+# which lsinitrd and the boot entries would prefer or miss: there must be
+# none), and the image's dracut modules by lsinitrd.
+mageia=0; case $G in mageia*) mageia=1 ;; esac
+MAGEIA_INITRD='k=$(uname -r); f=/boot/initrd-$k.img
+echo "initrd $f $(stat -c %Y "$f" 2>/dev/null || echo none) $(sha256sum "$f" 2>/dev/null | cut -c1-64)"
+echo "kernel-ctime $(stat -c %Z "/boot/vmlinuz-$k" 2>/dev/null || echo none)"
+for i in /boot/initramfs-*.img; do if [ -e "$i" ] || [ -L "$i" ]; then echo "initramfs $i"; fi; done
+lsinitrd -m "$f" 2>/dev/null | awk "/^dracut modules:/ {f = 1; next} /^=/ {f = 0} f {for (i = 1; i <= NF; i++) print \"module \" \$i}"
+true'
+mageia_initrd_check() {  # KEY: the restored guest booted GRUB through its NVRAM entry, with a remade initrd
+    ((mageia)) || return 0
+    local f=$R/logs/restored-mageia-initrd.txt w path mtime sha ctime ssha how="" mods bad_=()
+    sshk "$1" "$MAGEIA_INITRD" > "$f" 2>&1
+    { printf 'nvram '; sshk "$1" "$NVBOOT" 2>&1 | head -1; } >> "$f"
+    read -r w path mtime sha < <(grep '^initrd ' "$f")
+    ctime=$(sed -n 's/^kernel-ctime //p' "$f")
+    ssha=$(awk -v p="$path" '$1 == "initrd" && $2 == p {print $4}' "$R/logs/source-mageia-initrd.txt" 2>/dev/null)
+    if [[ ! $mtime =~ ^[0-9]+$ || -z $sha ]]; then bad_+=("no ${path:-/boot/initrd-K.img}")
+    elif [[ $ctime =~ ^[0-9]+$ ]] && ((mtime >= ctime)); then how="newer than the restored kernel's ctime"
+    elif [[ -n $ssha && $sha != "$ssha" ]]; then how="other bytes than the source's"
+    else bad_+=("$path wasn't remade: mtime $mtime, the restored kernel's ctime ${ctime:-none}, sha256 $([[ -n $ssha ]] && echo "the source's" || echo "$sha, the source's not recorded")"); fi
+    ! grep -q '^initramfs ' "$f" || bad_+=("$(sed -n 's/^initramfs //p' "$f" | tr '\n' ' ')beside it")
+    mods=$(grep -c '^module ' "$f")
+    ((mods)) || bad_+=("lsinitrd lists no modules in ${path:-it}")
+    grep -i '^nvram ' "$f" | grep -qiF '\EFI\mageia\grubx64.efi' || bad_+=("not booted through \\EFI\\mageia\\grubx64.efi: $(sed -n 's/^nvram //p' "$f")")
+    if ((${#bad_[@]})); then
+        w=$(printf '%s; ' "${bad_[@]}")
+        bad "mageia: the restored boot: ${w%; } (logs/restored-mageia-initrd.txt)"
+    else
+        ok "mageia: $path remade ($how), $mods dracut modules by lsinitrd, no initramfs-*.img; $(sed -n 's/^nvram //p' "$f")"
+    fi
+}
 # Slackware 15.0 (slackware15, slackware15-uefi; docs/design/slackware.md,
 # S6).  Its fstab names devices (/dev/vda2 /, the uefi guest's /dev/vda1 at
 # /boot/efi), which vm-mount resolves, and the ESP is mounted at boot, so the
@@ -1978,6 +2015,7 @@ phase_source() {
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
     selinux_record source "$gkey"
     ((solus)) && sshk "$gkey" "$SOLUS_LOADER" > "$R/logs/source-loader.txt" 2>&1
+    ((mageia)) && sshk "$gkey" "$MAGEIA_INITRD" > "$R/logs/source-mageia-initrd.txt" 2>&1
     ((slack)) && sshk "$gkey" "$SLACK_ROOT" > "$R/logs/source-root.txt" 2>&1
     ((pclos)) && sshk "$gkey" "$PCLOS_BOOT" > "$R/logs/source-pclos-boot.txt" 2>&1
     TMO=1800 sshk "$gkey" "$SNAPS" > "$R/logs/source-snaps.txt" 2>&1
@@ -2526,6 +2564,7 @@ phase_verify() {
     sb_check "$gkey"
     selinux_check "$gkey"
     solus_loader_check "$gkey"
+    mageia_initrd_check "$gkey"
     slack_root_check "$gkey"
     pclos_boot_check "$gkey"
     snaps_check "$gkey"

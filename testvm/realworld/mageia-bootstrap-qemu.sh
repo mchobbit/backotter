@@ -72,6 +72,17 @@
 # DISK_DIR=DIR puts the NVMe disk's image in DIR instead of WORK_DIR (a cool
 # disk, where a RAM disk can't hold the install).  BKO_MAGEIA_MIRRORLIST and
 # BKO_MAGEIA_MIRROR, when set, are passed on to mageia-bootstrap.sh.
+# ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't ../../stick's.
+#
+# MAGEIA_GUEST=NAME, for testvm/make-mageia-luks.sh (with --luks; a rehearsal
+# never sets it), installs the test guest NAME and stops after the rescue
+# step, its checks made, printing INSTALLED in PASS's place (no boot of the
+# disk, no adopt): the host name is NAME, the disk a 32 GiB virtio one (vda)
+# with the same serial, the network card in PCI slot 2 (vm-run's: shorewall's
+# interfaces has the name), the installed kernel's console and its passphrase
+# prompt on the serial port without Plymouth, and no oldos entry seeded (its
+# NVRAM is the guest's).  WORK_DIR/keys, vars.fd and DISK_DIR/internal.qcow2
+# are then the guest's.
 #
 # Prints PASS and exits 0 if all of that held.
 
@@ -86,6 +97,12 @@ PORT=${4:-2993}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOMGATEST HOST=mgatest
+GUEST=${MAGEIA_GUEST:-}         # a guest's install, stopped after the rescue step (above)
+TDEV=nvme0n1 SIZE=40G           # the target disk
+if [[ -n $GUEST ]]; then
+    [[ $LUKS == yes ]] || { echo "mageia-bootstrap-qemu: MAGEIA_GUEST goes with --luks" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
 ISO=Mageia-10-Live-Xfce-x86_64.iso
 BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
@@ -121,13 +138,13 @@ if [[ $LUKS == yes ]]; then
 fi
 
 cp "$IMG" "$W/stick.img"
-"$HERE/../../stick/add-ssh-key.sh" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
+"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
 qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
 D=${DISK_DIR:-$W}
 mkdir -p "$D"
 INTERNAL=$(cd "$D" && pwd)/internal.qcow2
 rm -f "$INTERNAL"
-qemu-img create -q -f qcow2 "$INTERNAL" 40G
+qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
 # The fake mybig512: GPT, one 12 GiB XFS partition labelled mybig512 at 1
 # MiB (made apart and copied in: mkfs.xfs has no offset), empty until staged
@@ -151,6 +168,12 @@ put() { on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" &&
 qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL,discard=unmap" -device "nvme,drive=internal,serial=$SERIAL")
+    local nic=(-netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n) first=()
+    if [[ -n $GUEST ]]; then
+        # The card first, in vm-run's slot: enp0s2.
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL,discard=unmap" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        nic[3]+=,addr=0x2; first=("${nic[@]}"); nic=()
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1"
                 -drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512") ;;
@@ -163,8 +186,8 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd" \
         -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
-        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
-        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
+        ${first[@]+"${first[@]}"} -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
+        ${nic[@]+"${nic[@]}"} \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
     qemu_pid=$!
 }
@@ -249,6 +272,7 @@ while [ ! -e "$3" ]; do
     sleep 0.2
 done
 SH
+if [[ -z $GUEST ]]; then
 # A failed earlier run's leftover, as on the Thinkpad after one: an NVRAM
 # entry (oldos) for a partition that run's wipe took away, whose GUID only
 # the drive's old-partuuids still has.
@@ -271,8 +295,10 @@ echo "$u" >>"$1"
 SH
 on backotter "sudo -n bash /run/bko-seed-oldos.sh $G/old-partuuids && sudo -n efibootmgr | grep -q oldos && sudo -n cat $G/old-partuuids" >"$W/seed-oldos.txt" 2>&1 ||
     die "couldn't seed the oldos NVRAM entry: $(cat "$W/seed-oldos.txt")"
+fi
 lflag="" kargs="console=ttyS0,115200n8"
 [[ $LUKS == no ]] || { lflag=--luks; kargs="console=ttyS0,115200n8 console=tty0"; }
+[[ -z $GUEST ]] || kargs="console=tty0 console=ttyS0,115200n8 plymouth.enable=0 rd.plymouth=0"
 menv="BKO_MAGEIA_KERNEL_ARGUMENTS=\"$kargs\""
 [[ -z ${BKO_MAGEIA_MIRRORLIST:-} ]] || menv+=" BKO_MAGEIA_MIRRORLIST=$BKO_MAGEIA_MIRRORLIST"
 [[ -z ${BKO_MAGEIA_MIRROR:-} ]] || menv+=" BKO_MAGEIA_MIRROR=$BKO_MAGEIA_MIRROR"
@@ -302,13 +328,13 @@ tail -n 4 "$W/bootstrap.log"
 on backotter "sudo -n tar -C $G/urpmi-cache -cf - ." | tar -C "$CACHE" -xf - || echo "  note  urpmi's cache didn't come back"
 check "mageia-bootstrap.sh exited 0" test "${rc:-x}" = 0
 check "mageia-bootstrap.sh ran to the end" grep -qx BKO-MAGEIA-INSTALL-OK "$W/bootstrap.log"
-check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE 'nvme0n1|crypt_root'"
+check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|crypt_root'"
 check "nothing of the chroot is left" on backotter "! findmnt -rn /run/bko-mageia/mnt >/dev/null && test ! -e /run/bko-mageia/mnt"
 check "no process's mount namespace still holds the chroot" on backotter "sudo -n sh -c '! grep -qs /run/bko-mageia/mnt /proc/[0-9]*/mountinfo'"
 check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -iE \"mageia|distrib\")\"'"
-check "nothing of the disk is left open (crypt_root, swap)" on backotter '! ls /dev/mapper | grep -qx crypt_root && ! grep -q nvme0n1 /proc/swaps'
+check "nothing of the disk is left open (crypt_root, swap)" on backotter "! ls /dev/mapper | grep -qx crypt_root && ! grep -q $TDEV /proc/swaps"
 check "the log is whole (the refused second run truncated nothing)" sh -c "head -n 1 '$W/bootstrap.log' | grep -qE '^== [0-9:]+ stick: kernel '"
-check "the earlier run's leftover entry, oldos, was deleted (by its GUID in old-partuuids)" \
+[[ -n $GUEST ]] || check "the earlier run's leftover entry, oldos, was deleted (by its GUID in old-partuuids)" \
     grep -qE '^deleting Boot[0-9A-F]{4} \(oldos\)$' "$W/bootstrap.log"
 check "old-partuuids is gone from the drive" on backotter "test ! -e $G/old-partuuids"
 check "GRUB's prefix is by partition number, (,gpt2)" grep -qE '^GRUB.s prefix: \(,gpt2\)/' "$W/bootstrap.log"
@@ -336,6 +362,12 @@ on backotter "sudo -n systemctl poweroff" >/dev/null 2>&1 || true
 for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
 kill "$qemu_pid" 2>/dev/null || true
 qemu_pid=
+if [[ -n $GUEST ]]; then
+    wait        # QEMU, gone from the disk and the variable store
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
+fi
 
 # booted NAME: the checks of every boot of the installed disk (facts in
 # WORK_DIR/NAME-facts.txt).

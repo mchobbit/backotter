@@ -150,7 +150,7 @@
                         "testvm/update/fingerprint.py", "stick/img-*.sh",
                         "testvm/audit/rust-*", "testvm/audit/rust/**", "testvm/audit/test_rust_filter.py",
                         "testvm/audit/audit-hosts.py", "testvm/audit/audit-pick.sh",
-                        "testvm/make-gnomeos.sh", "testvm/make-kdelinux.sh", "testvm/make-mageia.sh", "testvm/make-steamos.sh",
+                        "testvm/make-gnomeos.sh", "testvm/make-kdelinux.sh", "testvm/make-mageia.sh", "testvm/make-mageia-luks.sh", "testvm/make-steamos.sh",
                         "testvm/vm-mount-vg-wait-test.sh"]
   },
   "arm64": {

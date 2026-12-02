@@ -778,6 +778,20 @@ Each run also checks, as the plan asks:
   initrd and an entry in the source's record.  The restored guest's
   LoaderInfo (or `bootctl status`) must say systemd-boot
   (`logs/restored-loader.txt`, the source's beside it).
+- Mageia (`mageia10`, docs/design/mageia.md, F6 and F7): GRUB 2 without
+  shim, the ESP at /boot/EFI, `--uefi --no-secure-boot`, booted on a fresh
+  copy of the guest's `uefi-vars.fd` (it has no EFI/BOOT fallback).  Load
+  runs dracut, grub2-install and grub2-mkconfig: `judge.py fs` excuses
+  `EFI/mageia/grubx64.efi` and its directories on the ESP, and
+  `EFI/BOOT/BOOTX64.EFI` only where it was a copy of it on the source and
+  has the restored one's bytes.  The rest of the ESP, and
+  `/boot/grub2/grubenv`'s bytes, must be the source's.  The restored boot's
+  `/boot/initrd-K.img` (the running kernel's) must be newer than the
+  restored kernel's ctime (the restore's time, before the boot stage), or
+  hold other bytes than the source's; `lsinitrd` must list its modules, no
+  `/boot/initramfs-*.img` may exist, and the NVRAM entry booted must name
+  `\EFI\mageia\grubx64.efi` (`logs/restored-mageia-initrd.txt`, the
+  source's image in `source-mageia-initrd.txt`).
 - Slackware 15.0 (`slackware15`, `slackware15-uefi`, docs/design/slackware.md,
   S6): sysvinit, so the boot state is `slackware-rc runlevel N` and a
   `down rc.X` line per executable rc script whose daemon isn't running.

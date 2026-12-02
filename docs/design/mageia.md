@@ -667,8 +667,9 @@ mybig512 and weren't read for this section.
 resume is cancelled (F0 done). **Paused by the user 2026-12-02, before wave 2.**
 Wave 1 (F1-F3) is done. Wave 2's agents were already running when the pause
 came and were stopped: F5-F7, F10 and F11 are written and reviewed with no
-findings, F8-F9 are written in part and unreviewed. All of wave 2 is
-uncommitted in the working tree; no guest has run.
+findings, F8-F9 are written in part and unreviewed. F6-F7, F10 and F11 are
+committed (2026-12-02, the user); F5, unregistered, and F8-F9 are
+uncommitted in the working tree. No guest has run.
 
 This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
 

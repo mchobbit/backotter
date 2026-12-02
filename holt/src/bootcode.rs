@@ -299,6 +299,39 @@ mod tests {
         assert!(b.first_bytes.starts_with("eb6390"));
     }
 
+    /// Mageia 10's real boot.img (docs/design/mageia.md, F10), not kept here
+    /// (as `grubprefix.rs`'s `real_core_img`): `grub2`, as the package has it
+    /// and as grub2-install leaves it on a hard disk (its jump over the drive
+    /// check made two nops, with a disk signature and a partition table).
+    /// The sample agrees with it wherever `identify` looks.  From the DVD's
+    /// grub2-2.12-15.mga10.x86_64.rpm, /usr/lib/grub/i386-pc/boot.img:
+    /// `BKO_MAGEIA_BOOT_IMG=FILE cargo test mageia_real -- --ignored`.
+    #[test]
+    #[ignore = "needs BKO_MAGEIA_BOOT_IMG"]
+    fn mageia_real_boot_img() {
+        let path = std::env::var("BKO_MAGEIA_BOOT_IMG").expect("BKO_MAGEIA_BOOT_IMG");
+        let real = std::fs::read(path).unwrap();
+        assert_eq!(real.len(), 512);
+        let mut installed = real.clone();
+        assert_eq!(installed[0x66..0x68], [0xeb, 0x05]);
+        installed[0x66..0x68].fill(0x90);
+        installed[440..444].fill(0x3a);
+        installed[446..462].fill(0x11);
+        for s in [&real, &installed] {
+            let b = identify(s);
+            assert_eq!(b.kind, BootKind::Grub2);
+            assert_eq!(b.grub_core_lba, Some(1));
+            assert_eq!(b.grub_boot_drive, Some(0xff));
+            assert_eq!(b.first_bytes, "eb639000000000000000000000000000");
+            assert_eq!(partition_boot_code(&MemSource(s.clone())), Some("grub2"));
+        }
+        let sample = grub2_boot_img(1);
+        for r in [0..3, 0x3e..0x40, 0x5c..0x65, 0x180..0x1a2] {
+            assert_eq!(sample[r.clone()], real[r.clone()], "{r:?}");
+        }
+        assert_eq!(sample[0x65..0x68], installed[0x65..0x68]);
+    }
+
     #[test]
     fn grub_legacy() {
         let mut s = vec![0u8; 512];

@@ -1982,6 +1982,179 @@ class FsOpensuseShim(unittest.TestCase):
         self.assertNotIn("openSUSE", out)
 
 
+class FsMageia(unittest.TestCase):
+    """judge.py fs over what load's boot stage does on Mageia 10 (F6,
+    docs/design/mageia.md): grub2-install writes EFI/mageia/grubx64.efi in
+    the ESP at /boot/EFI and all of /boot/grub2 but grubenv, dracut
+    /boot/initrd-K.img, grub2-mkconfig grub.cfg; a fallback loader that was
+    a copy of GRUB is renewed with it.  The rest is the source's."""
+
+    K = "6.18.58-desktop-1.mga10"
+    ESP = "boot/EFI/EFI"
+    GRUB = f"{ESP}/mageia/grubx64.efi"
+    BOOTX = f"{ESP}/BOOT/BOOTX64.EFI"
+    ENV = "boot/grub2/grubenv"
+    SRC = {"etc": meta("dir"), "etc/mageia-release": meta("file"), "etc/dracut.conf.d/51-mageia-resume.conf": meta("file"),
+           "boot": meta("dir"), f"boot/vmlinuz-{K}": meta("file"), f"boot/initrd-{K}.img": meta("file", mode=0o600),
+           "boot/vmlinuz": meta("symlink", target=f"vmlinuz-{K}"), "boot/initrd.img": meta("symlink", target=f"initrd-{K}.img"),
+           "boot/vmlinuz-desktop": meta("symlink", target=f"vmlinuz-{K}"), "boot/efi": meta("symlink", target="EFI"),
+           "boot/grub2": meta("dir"), "boot/grub2/grub.cfg": meta("file"), ENV: meta("file", size=1024), "boot/grub2/install.sh": meta("file"),
+           "boot/grub2/x86_64-efi": meta("dir"), "boot/grub2/x86_64-efi/normal.mod": meta("file"), "boot/grub2/fonts": meta("dir"),
+           "boot/grub2/fonts/unicode.pf2": meta("file"),
+           "boot/EFI": meta("dir"), ESP: meta("dir"), f"{ESP}/mageia": meta("dir"), GRUB: meta("file", sha256="g1", size=163840),
+           f"{ESP}/BOOT": meta("dir"), "var/log": meta("dir")}
+    COPY = {**SRC, BOOTX: meta("file", sha256="g1", size=163840)}
+    NEW = {"sha256": "g2", "size": 163841, "mtime": 2}
+
+    judge = Fs.judge
+    changed = FsOpensuseShim.changed
+
+    def spec(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("judge_under_test", JUDGE)
+        judge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(judge)
+        return judge
+
+    def test_the_boot_stage_passes(self):
+        a = copy.deepcopy(self.SRC)
+        for p in (f"boot/initrd-{self.K}.img", "boot/grub2/grub.cfg", "boot/grub2/x86_64-efi/normal.mod", "boot/grub2/fonts/unicode.pf2"):
+            a[p].update(sha256="cd", mtime=2)
+        a[self.GRUB].update(self.NEW)
+        for p in ("boot", "boot/grub2", "boot/grub2/x86_64-efi", self.ESP, f"{self.ESP}/mageia", "var/log"):
+            a[p]["mtime"] = 2
+        a["boot/grub2/x86_64-efi/core.efi"] = meta("file")
+        a["var/log/bko-holt"] = meta("dir")
+        rc, out = self.judge(self.SRC, a)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn(f"boot stage (grub2-install writes GRUB in the ESP at /boot/EFI (Mageia)): 2: {self.GRUB}, {self.GRUB}", out)
+        self.assertIn(f"boot stage (grub2-install writes EFI/mageia in the ESP at /boot/EFI (Mageia)): 2: {self.ESP}, {self.ESP}/mageia", out)
+        self.assertIn("Mageia kept: 2 paths of the ESP at /boot/EFI and boot/grub2/grubenv held to the source's bytes; 0 fallback copies", out)
+
+    def test_grubs_mode_still_counts_and_it_must_come_back(self):
+        rc, out = self.changed(self.SRC, {self.GRUB: {**self.NEW, "mode": 0o600}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF mode: 1: {self.GRUB}", out)
+        a = copy.deepcopy(self.SRC)
+        del a[self.GRUB]
+        rc, out = self.judge(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {self.GRUB}", out)
+
+    def test_grubenv_is_held_by_its_bytes(self):
+        rc, out = self.changed(self.SRC, {self.ENV: {"sha256": "cd", "mtime": 2}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: {self.ENV}", out)
+        self.assertNotIn("DIFF mtime", out)
+        rc, out = self.changed(self.SRC, {self.ENV: {"mtime": 2}})
+        self.assertEqual(rc, 0, out)
+        a = copy.deepcopy(self.SRC)
+        del a[self.ENV]
+        rc, out = self.judge(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {self.ENV}", out)
+        rc, out = self.judge(a, self.SRC)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF extra: 1: {self.ENV}", out)
+
+    def test_grubenv_of_others_keeps_its_rule(self):
+        src = {p: m for p, m in self.SRC.items() if p.startswith("boot/grub2")}
+        rc, out = self.changed(src, {self.ENV: {"sha256": "cd", "mtime": 2}})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Mageia", out)
+
+    def test_the_fallback_copy_is_renewed_with_grub(self):
+        rc, out = self.changed(self.COPY, {self.GRUB: self.NEW, self.BOOTX: self.NEW})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"after grub2-install in the ESP at /boot/EFI (Mageia)): 2: {self.BOOTX}, {self.BOOTX}", out)
+        self.assertIn("1 fallback copies of GRUB with the restored grubx64.efi's", out)
+
+    def test_the_fallback_copy_by_any_case(self):
+        low = f"{self.ESP}/boot/bootx64.efi"
+        src = {**self.SRC, low: meta("file", sha256="g1", size=163840)}
+        rc, out = self.changed(src, {self.GRUB: self.NEW, low: self.NEW})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_fallback_copy_that_isnt_the_restored_grub(self):
+        """Other bytes, and the old GRUB left there (its prefix names the old partition)."""
+        for new in ({"sha256": "zz", "mtime": 2}, {}):
+            rc, out = self.changed(self.COPY, {self.GRUB: self.NEW, self.BOOTX: new})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF not the restored grubx64.efi's bytes (Mageia's fallback loader, a copy of it on the source): 1: {self.BOOTX}", out)
+        a = copy.deepcopy(self.COPY)
+        del a[self.BOOTX]
+        rc, out = self.judge(self.COPY, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {self.BOOTX}", out)
+
+    def test_a_fallback_that_wasnt_a_copy_is_the_sources(self):
+        """Another system's loader there: not even GRUB's own bytes may replace it."""
+        src = {**self.SRC, self.BOOTX: meta("file", sha256="other", size=9)}
+        rc, out = self.changed(src, {self.GRUB: self.NEW})
+        self.assertEqual(rc, 0, out)
+        rc, out = self.changed(src, {self.GRUB: self.NEW, self.BOOTX: self.NEW})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: {self.BOOTX}", out)
+
+    def test_the_rest_of_the_esp_is_the_sources(self):
+        extra = (f"{self.ESP}/mageia/grub.cfg", f"{self.ESP}/Microsoft/Boot/bootmgfw.efi", "boot/EFI/startup.nsh")
+        src = {**self.SRC, **{p: meta("file") for p in extra}}
+        for p in extra:
+            rc, out = self.changed(src, {p: {"sha256": "cd", "mtime": 2}})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF content: 1: {p}", out)
+            self.assertIn(" 0 from the boot stage", out)
+        for p in extra + (self.BOOTX,):
+            rc, out = self.judge(self.SRC, {**copy.deepcopy(self.SRC), p: meta("file")})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF extra: 1: {p}", out)
+        rc, out = self.changed(self.SRC, {f"{self.ESP}/BOOT": {"mtime": 2}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF mtime (dirs): 1: {self.ESP}/BOOT", out)
+
+    def test_the_links_and_the_resume_drop_in_count(self):
+        for p in ("boot/vmlinuz", "boot/initrd.img", "boot/vmlinuz-desktop", "boot/efi"):
+            rc, out = self.changed(self.SRC, {p: {"target": "elsewhere"}})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF symlink target: 1: {p}", out)
+        rc, out = self.changed(self.SRC, {"etc/dracut.conf.d/51-mageia-resume.conf": {"sha256": "cd"}, f"boot/vmlinuz-{self.K}": {"sha256": "cd"}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 2: boot/vmlinuz-{self.K}, etc/dracut.conf.d/51-mageia-resume.conf", out)
+
+    def test_grub_must_be_in_the_sources_record(self):
+        """The ESP mounted but empty of GRUB, or not in the record at all; a BIOS Mageia has none."""
+        bare = {p: m for p, m in self.SRC.items() if not p.startswith("boot/EFI")}
+        for src in ({p: m for p, m in self.SRC.items() if p != self.GRUB}, bare):
+            rc, out = self.judge(src, copy.deepcopy(src))
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF not in the source's record (Mageia's GRUB on the ESP): 1: {self.GRUB}", out)
+        bios = {**bare, "boot/grub2/i386-pc": meta("dir")}
+        rc, out = self.judge(bios, copy.deepcopy(bios))
+        self.assertEqual(rc, 0, out)
+
+    def test_the_stage_rules_are_mageias_own(self):
+        """None of them is in BOOT_STAGE, and no BOOT_STAGE rule reaches the ESP at /boot/EFI."""
+        j = self.spec()
+        for p in (self.ESP, f"{self.ESP}/mageia", self.GRUB, self.BOOTX):
+            for r, kinds, _ in j.BOOT_STAGE:
+                self.assertFalse(re.search(r, p) and kinds - {"selinux"}, f"{r} matches {p}")
+        for esp in (FsSolus.ESP,):
+            for p in esp:
+                for r, _, _ in j.MAGEIA_STAGE:
+                    self.assertIsNone(re.search(r, p), f"{r} matches {p}")
+
+    def test_other_esps_at_boot_keep_their_rules(self):
+        src = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/BOOT": meta("dir"), "boot/EFI/BOOT/BOOTX64.EFI": meta("file")}
+        rc, out = self.changed(src, {"boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2}})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Mageia", out)
+        src = {"boot/EFI/EFI": meta("dir"), "boot/EFI/EFI/other": meta("dir"), "boot/EFI/EFI/other/grubx64.efi": meta("file")}
+        rc, out = self.changed(src, {"boot/EFI/EFI/other/grubx64.efi": {"sha256": "cd"}})
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("Mageia", out)
+
+
 SOLUS_V =("current.7.3.4-373", "lts.6.18.63-322")
 SOLUS_CBM = "boot/EFI/com.solus-project"
 

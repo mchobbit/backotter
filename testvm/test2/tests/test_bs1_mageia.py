@@ -413,6 +413,157 @@ class Bootstrap(Base):
         self.assertIn("SERIAL=BKOMGATEST", text)
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class LuksGuest(Base):
+    """The mageia10-luks guest (F11 route 1): make-mageia-luks.sh around the
+    rehearsal's MAGEIA_GUEST mode, which a rehearsal never enters."""
+
+    TESTVM = REALWORLD.parent
+    MAKE = TESTVM / "make-mageia-luks.sh"
+
+    def qemu_argv(self, guest, what="rescue"):
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        text = REHEARSAL.read_text()
+        head = re.search(r"^SERIAL=BKOMGATEST.*?^fi\n", text, re.M | re.S).group(0)
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        r = self.bash(f"""LUKS=yes W={self.t} OVMF=/o BIG=big PORT=2993 INTERNAL=/i.qcow2
+{f'MAGEIA_GUEST={guest}' if guest else ''}
+{head}
+{function(REHEARSAL, 'vm')}
+vm rescue {what}
+wait
+echo "$HOST $TDEV $SIZE"
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.logged()
+
+    @staticmethod
+    def devices(argv):
+        return [b for a, b in zip(argv, argv[1:]) if a in ("-device", "-netdev")]
+
+    def test_rehearsal_unchanged(self):
+        names, argv = self.qemu_argv("")
+        self.assertEqual(names, "mgatest nvme0n1 40G")
+        self.assertEqual(self.devices(argv), [
+            "qemu-xhci,id=usb", "virtio-rng-pci", "nvme,drive=internal,serial=BKOMGATEST",
+            "usb-storage,bus=usb.0,drive=stick,bootindex=1", "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512",
+            "user,id=n,hostfwd=tcp:127.0.0.1:2993-:22", "virtio-net-pci,netdev=n"])
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("mageia10-luks")
+        self.assertEqual(names, "mageia10-luks vda 32G")
+        self.assertEqual(self.devices(argv)[:5], [
+            "user,id=n,hostfwd=tcp:127.0.0.1:2993-:22", "virtio-net-pci,netdev=n,addr=0x2",
+            "qemu-xhci,id=usb", "virtio-rng-pci", "virtio-blk-pci,drive=internal,serial=BKOMGATEST"])
+
+    def test_guest_mode_stops_before_the_boots(self):
+        text = REHEARSAL.read_text()
+        stop = text.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(stop, text.index("\nadopt() {"))
+        self.assertLess(stop, text.index("== mageia-typed"))
+        self.assertIn('kargs="console=tty0 console=ttyS0,115200n8 plymouth.enable=0 rd.plymouth=0"', text)
+        self.assertIn("MAGEIA_GUEST goes with --luks", text)
+
+    def test_guest_mode_needs_luks(self):
+        text = REHEARSAL.read_text()
+        head = re.search(r"^SERIAL=BKOMGATEST.*?^fi\n", text, re.M | re.S).group(0)
+        r = self.bash(f"LUKS=no MAGEIA_GUEST=mageia10-luks\n{head}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_builder_parses(self):
+        for f in (self.MAKE, REHEARSAL, self.TESTVM / "rebuild-one.sh"):
+            r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_builder_refuses(self):
+        for args, why in ((["mageia10", "/x", "/y", "/z"], "NAME is mageia10-luks"),
+                          (["mageia10-luks", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["mageia10-luks"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+
+    def test_rebuild_one(self):
+        r = subprocess.run([BASH, str(self.TESTVM / "rebuild-one.sh"), "--inputs", "mageia10-luks"],
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]),
+                         (0, ["own mageia10-luks", "own mageia10", "uses mageia10-rescue"]), r.stderr)
+
+    def test_the_prompt_is_one_console_boot_answers(self):
+        src = (self.TESTVM / "console-boot.py").read_text()
+        pat = re.search(r'PROMPT = re\.compile\(rb"(.*)"\)', src).group(1)
+        self.assertRegex("Please enter passphrase for disk QEMU (crypt_root): (press TAB for no echo) ", pat)
+
+    GOOD = r"""+ exec
++ systemctl is-system-running --wait
+degraded
++ systemctl --failed --no-legend --plain
+mdmonitor.service loaded failed failed Software RAID
++ uname -r
+6.18.60-desktop-1.mga10
++ cat /proc/cmdline
+BOOT_IMAGE=/vmlinuz root=UUID=1 ro rd.luks.uuid=ab-1 noiswmd console=tty0 console=ttyS0,115200n8 plymouth.enable=0 rd.plymouth=0
++ hostname
+mageia10-luks
++ efibootmgr -v
+BootCurrent: 0004
+BootOrder: 0004,0000
+Boot0000* UiApp	FvVol(7cb8)
+Boot0004* mageia	HD(1,GPT,ab,0x800,0x96000)/File(\EFI\mageia\grubx64.efi)
++ findmnt -nvo SOURCE,FSTYPE /
+/dev/mapper/crypt_root ext4
++ findmnt -nvo SOURCE,FSTYPE /boot
+/dev/vda2 ext4
++ findmnt -nvo SOURCE,FSTYPE /boot/EFI
+/dev/vda1 vfat
++ cryptsetup status crypt_root
+/dev/mapper/crypt_root is active and is in use.
+  type:    LUKS2
+  device:  /dev/vda3
++ cat /etc/crypttab
+crypt_root UUID=ab-1 none luks
+++ uname -r
++ lsinitrd -m /boot/initrd-6.18.60-desktop-1.mga10.img
+dracut modules:
+systemd
+crypt
++ systemctl get-default
+multi-user.target
++ urpmq --list-media active
+Core Release
+Core Updates
++ sed -nE 's/^((root|tester):.{3}).*/\1/p' /etc/shadow
+root:$6$
+tester:$6$
+"""
+
+    def judge(self, text):
+        f = self.t / "check-boot.txt"
+        f.write_text(text)
+        r = subprocess.run(["python3", "-I", str(self.TESTVM / "mageia" / "check_luks_boot.py"), str(f)],
+                           capture_output=True, text=True)
+        return r.returncode, r.stderr
+
+    def test_check_boot(self):
+        self.assertEqual(self.judge(self.GOOD), (0, ""))
+
+    def test_check_boot_failures(self):
+        for old, new, why in (("mdmonitor.service", "sshd.service", "failed units: sshd.service"),
+                              ("BootCurrent: 0004", "BootCurrent: 0000", "not booted through"),
+                              ("crypt_root UUID=ab-1 none luks", "luks-ab UUID=ab-1 none luks", "crypttab has no"),
+                              ("\nsystemd\n", "\n", "no systemd module"), ("\ncrypt\n", "\n", "no crypt module"),
+                              ("type:    LUKS2", "type:    LUKS1", "vda3's LUKS2"),
+                              ("rd.luks.uuid=ab-1 ", "", "no rd.luks.uuid="),
+                              ("root:$6$", "root:*", "root has no password"),
+                              ("\ndegraded\n", "\nstarting\n", "didn't finish"),
+                              ("Core Updates\n", "", "no online medium Core Updates")):
+            self.assertIn(old, self.GOOD)
+            rc, err = self.judge(self.GOOD.replace(old, new))
+            self.assertEqual(rc, 1, why)
+            self.assertIn(why, err)
+        self.assertEqual(self.judge("")[0], 1)
+
+
 @unittest.skipUnless(BASH4, "needs bash 4 or newer")
 class BootstrapDropin(Base):
     """--luks's dracut drop-in, sourced as dracut sources its configuration

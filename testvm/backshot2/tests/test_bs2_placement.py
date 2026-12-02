@@ -350,6 +350,40 @@ class HostReservation(unittest.TestCase):
         self.assertEqual(c2[-2:], ["--scratch", "ram"])
         self.assertNotIn("WEAR_SCRATCH", {k: v for k, v in e2.items() if k not in os.environ})
 
+    def test_a_case_stopped_while_it_waits_for_its_room_is_given_back(self):
+        """RUN/stop while cmp-run.sh waits (CMP_RESERVE_STOP, exit 75): no row, the line not taken
+        (allwait.py: "never started", not "done"), and a queue restarted after the stop runs it."""
+        rd = f"{self.d}/runs/r"
+        os.makedirs(rd)
+        with open(f"{rd}/queue.txt", "w") as f:
+            f.write(f"1 {self.cases['alpine324']}\n1 {self.cases['vanilla3']}\n")
+        ran = []
+
+        def run(cmd, **kw):
+            stop = kw["env"]["CMP_RESERVE_STOP"]
+            if cmd[0].endswith("cmp-run.sh") and not ran:
+                open(stop, "w").close()
+            ran.append(os.path.basename(cmd[cmd.index("tier1") + 1]))
+            if os.path.exists(stop):
+                return subprocess.CompletedProcess(cmd, 75, "", f"cmp-run.sh: --reserve 2 3: stopped while waiting ({stop} is there): not run\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        args = type("A", (), {"run": "r", "slots": 1, "disk": "2", "mem": "3"})()
+        with mock.patch.object(H, "ROOT", self.d), mock.patch.object(H, "ceiling", lambda: (29.0, 23.2)), \
+                mock.patch.object(H, "disk_ok", lambda: False), \
+                mock.patch.object(H.subprocess, "run", run), mock.patch.object(H.time, "sleep", lambda s: None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            H.cmd_queue(args)
+            with open(f"{rd}/queue.taken") as t, open(f"{rd}/queue.next") as n:
+                self.assertEqual((t.read().split(), n.read()), ([], "0"))
+            self.assertEqual([x for x in os.listdir(rd) if x.endswith(".jsonl")], [])
+            self.assertEqual(len(ran), 1)
+            os.unlink(f"{rd}/stop")
+            H.cmd_queue(args)
+        self.assertEqual(len(ran), 3)
+        self.assertEqual(set(ran), {"alpine324.case", "vanilla3.case"})
+        with open(f"{rd}/queue.taken") as t:
+            self.assertEqual(t.read().split(), ["0", "1"])
+
     def test_pick(self):
         lines = [["1", "a.ssd"], ["1", "b.ssd"], ["1", "c"], ["2", "d"]]
         ssd = lambda p: p.endswith(".ssd")   # noqa: E731

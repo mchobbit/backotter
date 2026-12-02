@@ -19,7 +19,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh)
+want=(geli_provs sr_vols geli_fstab_mp onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -442,6 +442,11 @@ chk "list_tree_watched: the rescuer's state (stacks) in DIAG, once" eval '((DIAG
 LOSTKICK="HT1-LOSTKICK vioblk#1 bkodisk-0: avail idx 2fea, used idx 2fe9 until a read of the disk notified it again (used idx 2ff9 after)"
 POLLS=("run cpu=0:00, nread=10") HT_LIST_STALL_SEC=2; lw; rc=$?
 chk "list_tree_watched: a lost virtio notify the diag found is in LIST_WHY" eval '((rc == 124)) && [[ $LIST_WHY == *", the rescuer'"'"'s state in lw-stall.txt; the rescuer'"'"'s virtio queue lost a notify (illumos): vioblk#1 bkodisk-0: avail idx 2fea, used idx 2fe9 until a read of the disk notified it again (used idx 2ff9 after)" ]]'
+# shellcheck disable=SC2034  # (read by list_tree_watched)
+RESC_KV=omnios-r151060-0123456789
+POLLS=("run cpu=0:00, nread=10") HT_LIST_STALL_SEC=2; lw; rc=$?
+chk "list_tree_watched: and the rescuer's kernel (rescuer_kernel's uname -v) with it" eval '((rc == 124)) && [[ $LIST_WHY == *"; the rescuer'"'"'s virtio queue lost a notify (illumos, rescuer omnios-r151060-0123456789): vioblk#1 bkodisk-0: "* ]]'
+RESC_KV=""
 LOSTKICK=""
 POLLS=("") NPOLLS=0 HT_LIST_STALL_SEC=2; lw; rc=$?
 chk "list_tree_watched: a rescuer that never answers is 124 too, and says so" eval '((rc == 124)) && [[ $LIST_WHY == *"(no answer from the rescuer)"* ]]'
@@ -472,6 +477,30 @@ chk "ht1-bsd.sh: the backup's illumos listing under the watchdog" grep -qF 'list
 chk "ht1-bsd.sh: the verify's illumos listing under the watchdog" grep -qF 'list_tree_watched "$rkey" /mnt/dst "$R/dst.listing" "$R/logs/fsmeta-dst.log" "$R/logs/verify-list-stall.txt"' "$BSD"
 chk "ht1-bsd.sh: a stalled verify listing is a FAIL that names it" grep -qF 'bad "mtree: not compared: the listing of the restored files in the rescuer: $LIST_WHY"' "$BSD"
 unset HT_LIST_POLL_SEC HT_LIST_STALL_SEC HT_LIST_MAX_SEC
+
+# rescuer_kernel: the illumos rescuer's uname -v logged, and an OmniOS older
+# than r151060 (no illumos 18322: the lost kick) refused as a harness FAIL
+# (rescuer_ready's RR_WHY).  sshk stubbed as a rescuer whose uname -v is KV.
+mkdir -p "$R/logs"
+# shellcheck disable=SC2329,SC2317
+sshk() { [[ $2 == "uname -v" ]] || return 1; [[ -n $KV ]] || return 255; printf '%s\r\n' "$KV"; }
+# shellcheck disable=SC2034  # (read by rescuer_kernel)
+rk() { rm -f "$R/logs/rescuer-kernel.txt"; RR_WHY="" RESC_KV="" rkey=key; KV=$1; rescuer_kernel; }
+rk omnios-r151058-0b1fd3e0a8; rc=$?
+chk "rescuer_kernel: r151058 (no illumos 18322) is refused" eval '((rc == 1)) && [[ $RR_WHY == "its kernel omnios-r151058-0b1fd3e0a8 is older than r151060, without illumos 18322"* ]]'
+chk "rescuer_kernel: and its uname -v is in logs/rescuer-kernel.txt" hasx "$R/logs/rescuer-kernel.txt" "rescuer_kernel: uname -v: omnios-r151058-0b1fd3e0a8"
+rk omnios-r151054-aaaaaaaaaa; rc=$?
+chk "rescuer_kernel: so is any older OmniOS (r151054 LTS)" eval '((rc == 1))'
+rk omnios-r151060-1c6de3a1d4; rc=$?
+chk "rescuer_kernel: r151060 passes, uname -v logged and kept for LIST_WHY" eval '((rc == 0)) && [[ -z $RR_WHY && $RESC_KV == omnios-r151060-1c6de3a1d4 ]] && hasx "$R/logs/rescuer-kernel.txt" "rescuer_kernel: uname -v: omnios-r151060-1c6de3a1d4"'
+rk omnios-r151062-ffffffffff; rc=$?
+chk "rescuer_kernel: and a newer one" eval '((rc == 0))'
+rk illumos-0123456789; rc=$?
+chk "rescuer_kernel: a kernel that isn't OmniOS's passes" eval '((rc == 0))'
+rk ""; rc=$?
+chk "rescuer_kernel: no answer passes (the disk check is next), and says so" eval '((rc == 0)) && hasx "$R/logs/rescuer-kernel.txt" "rescuer_kernel: uname -v: (no answer)"'
+chk "ht1-bsd.sh: rescuer_ready runs rescuer_kernel for illumos, before the disks" grep -qxF '        rescuer_kernel || return 1' "$BSD"
+chk "ht1-bsd.sh: the illumos rescuer is omnios60" grep -qE '^ +PLAT=illumos RG=omnios60 ' "$BSD"
 
 if ((nfail == 0)); then echo "ht1-bsd-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-bsd-test: $nfail of $ncase cases FAIL"

@@ -79,8 +79,20 @@ headroom() {
     if [ $((b / 2)) -gt $HEADROOM_MIN_KIB ]; then echo $((b / 2)); else echo $HEADROOM_MIN_KIB; fi
 }
 
+# kernel_floor KERNEL (uname -v): refuse an OmniOS older than r151060, which
+# lacks illumos 18322's vioblk fix (the lost kick: platform.conf's
+# BASE_RELEASE_MIN).  The image's kernel is the VM's (the pin above), so an
+# older build VM would put it back.  A kernel that isn't OmniOS's passes.
+kernel_floor() {
+    r=$(echo "$1" | sed -n 's/^omnios-r\([0-9][0-9]*\).*/\1/p')
+    [ -z "$r" ] || [ "$r" -ge 151060 ] ||
+        die "the build VM's kernel $1 is older than r151060, without illumos 18322's vioblk fix (the lost kick): build from omnios60 or later"
+}
+
 info() {
-    echo "KERNEL=$(uname -v)"
+    k=$(uname -v)
+    kernel_floor "$k"
+    echo "KERNEL=$k"
     echo "ZFS_VERSION=illumos-r$(awk -F= '$1 == "VERSION_ID" { print $2 }' /etc/os-release | tr -d '"a-z')"
     # The feature table, up to the legacy versions after it.
     zpool upgrade -v | awk '/^The following legacy/ { exit } /^-+$/ { t = 1; next } t && /^[a-z]/ { print $1 }' \

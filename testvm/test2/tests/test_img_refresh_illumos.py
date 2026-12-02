@@ -95,6 +95,42 @@ class BuildSh(unittest.TestCase):
         self.assertIn('[ "$s2" -ge "$free" ] || free=$s2', body)
         self.assertIn('bko_room "$here/rm/archive" /usr/local/bin "$free" "$2" $BINS', body)
 
+    # illumos 18322 (vioblk's lost kick, HT1-LOSTKICK) is fixed in r151060: neither the image's declared
+    # base nor the build VM's kernel, which the image's system is pinned to, may be older.
+    def test_info_refuses_a_build_vm_kernel_older_than_r151060(self):
+        def floor(kernel):
+            return subprocess.run(["sh", "-c", 'die() { echo "build.sh: $*" >&2; exit 1; }\n' + function("kernel_floor")
+                                   + 'kernel_floor "$1"', "sh", kernel], capture_output=True, text=True)
+        for k in ("omnios-r151058-0b1fd3e0a8", "omnios-r151054-0123456789"):
+            r = floor(k)
+            self.assertEqual(r.returncode, 1, k)
+            self.assertIn("illumos 18322", r.stderr)
+        for k in ("omnios-r151060-1c6de3a1d4", "omnios-r151062-ffffffffff", "illumos-0123456789"):
+            self.assertEqual(floor(k).returncode, 0, k)
+        body = function("info")
+        self.assertLess(body.find('kernel_floor "$k"'), body.find('echo "KERNEL=$k"'))
+        self.assertGreater(body.find('kernel_floor "$k"'), -1)
+
+    def test_platform_conf_refuses_a_base_release_older_than_r151060(self):
+        conf = rd(os.path.join(STICK, "illumos", "platform.conf"))
+        self.assertIn("BASE_RELEASE=r151060\n", conf)
+        t = tempfile.mkdtemp(prefix="t2-i4r-")
+        self.addCleanup(shutil.rmtree, t, True)
+
+        def source(release):
+            p = os.path.join(t, "platform.conf")
+            wr(p, conf.replace("BASE_RELEASE=r151060\n", f"BASE_RELEASE={release}\n", 1))
+            return subprocess.run(["bash", "-c", 'die() { echo "make-img-bsd: $*" >&2; exit 1; }; . "$1"; echo sourced',
+                                   "bash", p], capture_output=True, text=True)
+        for rel in ("r151058", "r151054"):
+            r = source(rel)
+            self.assertNotEqual(r.returncode, 0, rel)
+            self.assertIn("illumos 18322", r.stderr)
+            self.assertNotIn("sourced", r.stdout)
+        for rel in ("r151060", "r151062"):
+            r = source(rel)
+            self.assertEqual((r.returncode, r.stdout), (0, "sourced\n"), r.stderr)
+
 
 class SwapList(T.EnvCase):
     def setUp(self):

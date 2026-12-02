@@ -204,6 +204,23 @@ fi
 # it's up: Haiku numbers them by the controller's ports); rdev N is the Nth's
 # device, rraw N the node that reads it whole.
 RN=(); for i in 0 1 2 3 4 5 6 7; do RN+=("$DISK$i"); done
+# rescuer_kernel: the illumos rescuer's kernel (uname -v) into RESC_KV and
+# logs/rescuer-kernel.txt; 1, RR_WHY saying why (a harness FAIL), when it is
+# an OmniOS release older than r151060.  Those lack illumos 18322, the vioblk
+# fence fix (the lost kick, HT1-LOSTKICK at list_diag_sh): the rescuer is
+# omnios60 since 2026-11-27, and omnios58, still in vm-store as the Rust
+# build image, must not come back as RG.  (A kernel that isn't OmniOS's, or
+# no answer, passes here: rescuer_ready's disk check is next.)
+RESC_KV=""
+rescuer_kernel() {
+    RESC_KV=$(sshk "$rkey" 'uname -v' 2>/dev/null | tr -d '\r' | head -n 1)
+    echo "rescuer_kernel: uname -v: ${RESC_KV:-(no answer)}" >> "$R/logs/rescuer-kernel.txt"
+    if [[ $RESC_KV =~ ^omnios-r([0-9]+) ]] && ((10#${BASH_REMATCH[1]} < 151060)); then
+        RR_WHY="its kernel $RESC_KV is older than r151060, without illumos 18322's vioblk fix (the lost kick, HT1-LOSTKICK; logs/rescuer-kernel.txt)"
+        return 1
+    fi
+    return 0
+}
 # rescuer_ready WANT: the rescuer's disks named (RN), WANT of them.  1 when
 # they couldn't all be named, RR_WHY saying what was seen (the caller's
 # FAIL line): a short RN would end the run at its first ${RN[i]} (set -u),
@@ -238,6 +255,7 @@ rescuer_ready() {
         # rebuild, bkoimg) is its own disk, and the rescuer guest's disk
         # (bkoresc, the repository's) comes after the decoy.
         local want=$1 out dl by i d try
+        rescuer_kernel || return 1
         for try in $(seq 30); do
             ((try == 1)) || sleep 2
             out=$(sshk "$rkey" 'devfsadm -c disk >/dev/null 2>&1; diskinfo -Hp | cut -f2; echo HT1-IOSTAT; iostat -En')
@@ -1185,7 +1203,7 @@ echo started" 2>> "$lerr" | grep -qx started && break
             { echo "ht1-bsd: the listing of $ldir: $LIST_WHY"; TMO=300 sshk "$lkey" "/bin/sh $g.diag" 2>&1; } > "$ldiag"
             # (list_diag_sh's verdict: the illumos virtio lost notify.)
             lst=$(grep -m 1 '^HT1-LOSTKICK ' "$ldiag") &&
-                LIST_WHY+="; the rescuer's virtio queue lost a notify (illumos): ${lst#HT1-LOSTKICK }"
+                LIST_WHY+="; the rescuer's virtio queue lost a notify (illumos${RESC_KV:+, rescuer $RESC_KV}): ${lst#HT1-LOSTKICK }"
             return "$rc"
         fi
     done
@@ -1224,6 +1242,9 @@ EOF
 # tests used->flags with only membar_producer between (no full fence), so
 # the CPU may read flags before its store is seen and skip the notify while
 # QEMU, done with its batch, re-enables notifies and finds no new request.
+# It was fixed by illumos 18322 in r151060; the rescuer is omnios60 since
+# 2026-11-27 (rescuer_kernel refuses an older one), so an HT1-LOSTKICK now
+# is a regression: report it.
 list_diag_sh() {
     cat <<'EOF'
 k() { echo "== mdb -k: $1"; echo "$1" | mdb -k 2>&1 | head -n "${2:-300}"; }

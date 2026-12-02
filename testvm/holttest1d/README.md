@@ -425,7 +425,15 @@ OmniOS r151058 vioblk driver put in its avail ring that QEMU never took
 avail index and its test of the used ring's NO_NOTIFY flag), released by
 the next request to that disk.  It is the guest kernel's, not bko-holt's,
 and can strike any of the rescuer's I/O; only the listings have this
-watchdog (the job's stall limit is the rest's).  The boot state is the enabled services that say they
+watchdog (the job's stall limit is the rest's).  It was fixed by illumos
+18322 in r151060; the rescuer is omnios60 since 2026-11-27, so
+HT1-LOSTKICK now means a regression: report it.  The rescuer's `uname -v`
+goes in `logs/rescuer-kernel.txt` and in the lost notify's FAIL ("(illumos,
+rescuer omnios-r151060-...)"), and an OmniOS rescuer older than r151060 is a
+harness FAIL ("rescuer setup (... its kernel omnios-r151058-... is older
+than r151060, ...)"); the illumos image's build refuses one too
+(stick/illumos/platform.conf's `BASE_RELEASE_MIN`, and its build VM's
+kernel in `build.sh info`).  The boot state is the enabled services that say they
 aren't running (FreeBSD's `service -e`, OpenBSD's `rcctl ls failed`,
 illumos' `svcs`).
 

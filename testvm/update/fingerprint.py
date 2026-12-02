@@ -79,6 +79,7 @@ PACKAGES = (
     "clr-boot-manager", "linux-current", "usysconf",
     "xen", "xen-hypervisor", "xen-runtime", "kernel-latest", "qubes-core-dom0", "qubes-release",
     "grub2-efi", "bootloader-utils", "kernel-desktop-latest", "kernel-server-latest",
+    "nash",
 )
 # Of those, what handles storage; the rest is boot.
 STORAGE = frozenset((

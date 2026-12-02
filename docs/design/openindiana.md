@@ -454,11 +454,153 @@ Test2's cells are planned and ready: `t2 plan` lists `stic:oi2610`,
     once, 6 times from an uptime under a minute: every dump passed.
   - The first attempt ran at vm-run's default 2 GiB and was void: `pkg
     update` itself segfaulted in its solver.
-  - The likeliest cause left is a transient: since 66c4cd9, dump refuses
-    when `zpool` or `prtconf` can't run. Unreproduced; the next failure
-    will name itself in vm-update's log.
+  - **Cause found 2026-12-02 (FO2), not a transient:** vm-update took the
+    fingerprint with a pinned bko-holt 0.2.4 (`/bkoscratch/holttest1d/bin`),
+    which predates OpenIndiana and refuses it. The by-hand dumps used the
+    current holt-bin.
 - **Cinqcent** links both published versions. Its pre-update full folders
   were removed, and the qcow2s' sha256 match Chopin's.
+
+## Finishing OpenIndiana support (plan, 2026-12-01)
+
+The user approved this plan on 2026-12-02 with every recommended decision:
+FD1 restore inactive BEs, FD2 no GUI guest now, FD3 BackShot1 after the
+FreeBSD lane, FD4 a ZFS lane drive, FD5 rebuild from 2027.04 when it ships.
+
+### Where it stands
+
+- **Done and passing.**
+  - bko-holt dump and load, both archivers, both guests.
+  - HoltTest1I on chopin and cinqcent.
+  - The rescue-image restore (`+img`): `o6img2`, `o7img-oi`, and Test2's
+    `holt:oi2610+img` PASS 2026-11-30 and 12-01 on cinqcent.
+  - **Test2:** every OpenIndiana cell has PASSed in other sessions' batches:
+    - `holt:oi2610`: chopin and czerny, 11-27 to 11-30;
+    - `holt:oi2610-bios`: cinqcent, 11-30 and 12-01;
+    - `stic:oi2610`: czerny and choubox, 11-24;
+    - `guest:oi2610` and `guest:oi2610-bios`: 11-23 and 11-24.
+- **Changed underneath since.** omnios60 replaced omnios58 as the illumos
+  rescuer, as Test2's illumos source, and as the rescue image's base (OmniOS
+  r151060, 5a756d97 / e712424f / 4b1f568e). ht1-bsd.sh, ht1-queue.sh and
+  classes.json already point the OpenIndiana guests at omnios60. This spec
+  still says omnios58 in 21 places.
+
+### Open items
+
+- **(a) The fingerprint dump fails under vm-update** (closed 2026-12-02,
+  "FO2 as done" below). On 2026-11-16, both
+  guests' real updates (not `--try`) ended "no fingerprint: bko-holt dump:
+  exit status 3", and the image has none.
+  - It is not reproduced by hand: 12 dumps on the updated image, and 6 on a
+    recreated first boot into the new BE, all pass.
+  - Both guests failing points at something in vm-update's context, not
+    chance.
+  - vm-update logs the real error since c64d1bb, but no real update of an
+    OpenIndiana guest has run since.
+- **(b) Inactive boot environments come back empty** (Decision 3, the
+  OmniOS precedent).
+  - Every OpenIndiana guest has one after its first update (`oi2610`:
+    `openindiana`), and a user's machine has several. After a restore, the
+    rollback points are gone, and `beadm list` shows empty BEs that won't
+    boot.
+  - TrueNAS since got the other answer: `crate::zfs_be` backs up and
+    restores inactive BEs as dump's backup sources, as **full copies**
+    (`clone_notes`; a clone would need its origin snapshot, which no backup
+    holds), on Linux.
+  - Restore fidelity first ([[restore-fidelity-first]]) argues for doing
+    the same on illumos.
+- **(c) BackShot1 on real hardware.** Assessed 2026-11-16 ("BackShot1",
+  above). The machine is the A100 now (RTL8168H wired NIC, Samsung PM9C1a
+  NVMe).
+  - The FreeBSD lane (docs/design/freebsd-bs1.md, F1-F13) is the
+    precedent: a lane drive of its own (mybig512 is XFS), a second stick
+    with key-access, `bs1-common-<os>` and uname branches, an install over
+    SSH, and QEMU rehearsals first.
+  - illumos also needs `rge` to drive the 8168H (*check on the A100*), or a
+    USB NIC illumos supports.
+- **(d) The common install path is untested.** Most desktop users install
+  from the GUI live ISO (MATE, gui-install). It is the same Caiman back end
+  and layout as the text installer [inferred], with more packages (*check*).
+- **(e) BackShot2All's illumos lane (A5)** names only omnios58 and
+  omnios58-mirror. Its layout-drift cases should run on `oi2610` too:
+  - UEFI, which omnios has none of;
+  - the BE's `/var` child;
+  - the dump zvol.
+- **(f) Upkeep.**
+  - The spec's omnios58 wording.
+  - The 2027.04 snapshot, a new ISO and a pin, when it ships.
+  - The guests' regular vm-update, with BE pruning.
+
+### Steps (ordered, est.)
+
+| # | Step | Est. |
+|---|---|---|
+| FO1 | Spec and README upkeep: omnios58 -> omnios60 where it means the rescuer or base, and Test2's passes recorded | 0.1 d |
+| FO2 | (a) `t2 guest-fingerprints oi2610 oi2610-bios`, a by-hand single run. If it fails, the error is in the log since c64d1bb: fix it (a High subagent if it is holt's), then one real `vm-update` of both guests on Chopin, checking `image-fingerprint.json` is written. Republish (vm-store) | 0.5 d |
+| FO3 | (b), if FD1 says restore them: inactive BEs on illumos as TrueNAS's on Linux. Dump lists each inactive BE's datasets as backup sources, mounted read-only from the rescuer. load makes them as full copies (plain datasets), restores into each, and keeps `beadm`'s properties (`org.opensolaris.libbe:*`) and the menu. Code via High subagents: dump (`illumos.rs`), load (`commands.rs`, `other/load.rs`), scenarios, golden plans (omnios60, oi2610). HoltTest1 checks each BE by tree and boots the old BE from the loader's menu (`console-keys.py`), on the source and the restored disk; both hosts | 2.5 d |
+| FO4 | (e) BackShot2All A5 adds `oi2610` and `oi2610-bios` to the illumos lane's cases (with its owner session; bs2-all.md) | 0.3 d |
+| FO5 | (d), if FD2 says a GUI guest: `oi2610-gui` from the GUI live ISO by gui-install. Its VNC screen is driven over QEMU's monitor (sendkey plus screendumps), not serial, so est. +1 d over the text driver. SticTest1, HoltTest1I, Test2 lines and golden plan as for `oi2610` | 2 d |
+| FO6 | (c), if FD3 says go: OpenIndiana BackShot1 on the A100, after the FreeBSD lane lands and shaped like it: | 4-5 d + the user's install |
+| | - FO6a read-only first look from an illumos stick: `rge` or a USB NIC, NVMe, UEFI, the stick seen | |
+| | - FO6b the lane drive (FD4) | |
+| | - FO6c illumos key-access on the stick | |
+| | - FO6d `bs1-common-illumos`: diskinfo, mnttab, `bootadm`/`beadm`, pkg, SMF | |
+| | - FO6e the install, by the user at the machine (text ISO) | |
+| | - FO6f rehearsals on `oi2610` with `bs1-qemu.py` | |
+| | - FO6g the run, then BackShot1All gains a row | |
+| FO7 | Close-out: memory, holt/README, the HoltTest1 1I row, commit | 0.1 d |
+| | *FO1, FO2, FO4, FO7 ≈ 1 d; with FO3 ≈ 3.5 d; FO5 and FO6 as decided* | |
+
+All runs are by-hand single runs. Test2 batches stay the user's
+([[batch-runner]]).
+
+### FO2 as done, and FO3's state (2026-12-02)
+
+- **FO2 done.**
+  - At the user's word, the pinned bko-holt in `/bkoscratch/holttest1d/bin`
+    was refreshed to holt-bin bf65165b (0.2.6) on chopin, cinqcent, cage,
+    copland, choubox and czerny. The old ones are kept as
+    `bko-holt.0.2.4`. It moves every fingerprinted guest's fingerprint at
+    its next update.
+  - `t2 guest-fingerprints` counted guests whose command exited 0, so it
+    said both had a fingerprint when neither did. Fixed: it reads the facts
+    again and names those without one.
+  - Both guests have a fingerprint. Both were really updated and published:
+    `oi2610` ge6ea23ff9d08909d, `oi2610-bios` g98aa6b622c86278f.
+- **FO3 is paused by the user.** The design is done and challenged. S0's
+  probe passes on `oi2610` and `omnios60`:
+  - `mount -F zfs` refuses a non-legacy BE, but mount(2) of a `/` BE and
+    its /var at another path, read-only, works and changes no property;
+  - `beadm activate` of the old BE and a reboot into it work.
+
+  Estimate now ~4 d, not 2.5. Full copies take space, so load checks the
+  fit and has an option to leave the old BEs out.
+
+### Decisions for the user
+
+- **FD1, inactive BEs:**
+  - **Restore them as TrueNAS's are** (recommended): fidelity, and
+    `beadm activate` of an old BE works after a restore. It reverses
+    Decision 3.
+  - Keep them empty with the plan note, as now.
+  - Leave them out of the restore entirely.
+- **FD2, a GUI-installed guest:**
+  - **Not now** (recommended): same back end, and costly to drive. Revisit
+    if a user's GUI install differs.
+  - `oi2610-gui` now (FO5).
+- **FD3, BackShot1 on OpenIndiana:**
+  - **After the FreeBSD lane is done**, reusing its pattern (recommended).
+  - Now, alongside it.
+  - Not at all: QEMU only.
+- **FD4, the lane drive** (only with FD3):
+  - **A ZFS pool on its own drive** (recommended): illumos reads and writes
+    it natively. One pool, with features both OSes know, could also serve
+    FreeBSD (*check* against freebsd-bs1.md's UFS2 choice).
+  - A pcfs (FAT32) drive: universal, but no Unix metadata.
+- **FD5, the 2027.04 snapshot:**
+  - **Rebuild both guests from it when it ships**, pinned, and keep
+    `oi2610` as the 2026.10 baseline until the new ones pass (recommended).
+  - Only keep the 2026.10 guests updated.
 
 ## Pieces to build (ordered, est.)
 

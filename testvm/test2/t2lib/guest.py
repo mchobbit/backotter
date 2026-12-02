@@ -2096,13 +2096,18 @@ def cmd_fingerprints(argv, out=print, io=None):
     Chopin for guests with image-state and no fingerprint at their generation (--reproject: for those
     with a sidecar; --sync: vm-update --sync-fingerprints, Chopin's current sidecars copied to the
     vm-store caches at their generation, no boot).  Never inside BkoTest2: a write during a run
-    invalidates rows."""
+    invalidates rows.  vm-update exits 0 with no fingerprint written (the generation stands in), so
+    the probed guests' facts are read again: 1 if a guest asked for has none.  2: usage, an unknown
+    guest, no facts."""
     from . import facts as factsmod
     from . import run as runmod
     args = list(argv)
     reproject = "--reproject" in args
     sync = "--sync" in args
-    args = [a for a in args if a not in ("--reproject", "--sync")]
+    args = list(dict.fromkeys(a for a in args if a not in ("--reproject", "--sync")))
+    if any(a.startswith("-") for a in args):
+        out("usage: t2 guest-fingerprints [GUEST...] [--reproject | --sync]")
+        return 2
     if reproject and sync:
         out("--reproject and --sync don't combine")
         return 2
@@ -2122,6 +2127,10 @@ def cmd_fingerprints(argv, out=print, io=None):
         out(f"{host}: no facts: {f.get('error')}")
         return 2
     gs = f.get("guests") or {}
+    unknown = [g for g in args if g not in gs]
+    if unknown:
+        out(f"{host} has no such guest: {', '.join(unknown)}")
+        return 2
     names = args or sorted(gs)
     work = hostrun.host_path(os.environ.get("T2_WORK") or "~/backotter-work")
     envs = " ".join(f"{k}={hostrun.rq(v)}" for k, v in sorted(vm_update_env().items()))
@@ -2137,6 +2146,17 @@ def cmd_fingerprints(argv, out=print, io=None):
             out(f"--reproject exit {rc}: {str(err).strip()[-300:]}")
         return 1 if rc else 0
     which = [g for g in names if (gs.get(g) or {}).get("generation") and not (gs.get(g) or {}).get("fingerprint")]
+    bad = 0
+    for g in args:
+        if not (gs[g] or {}).get("generation"):
+            bad += 1
+            out(f"{g}: no image-state, so no generation to fingerprint")
+        elif g not in which:
+            out(f"{g}: already has a fingerprint at its generation")
+    if not which:
+        if not args:
+            out("every guest with an image-state has a fingerprint at its generation")
+        return 1 if bad else 0
     run_id = runmod.new_run_id("guest")
     pol = run_policy(None)
     sf = None
@@ -2146,7 +2166,7 @@ def cmd_fingerprints(argv, out=print, io=None):
         sf = rows_guest.load_spec(hostjob_checkout())
     except Exception:   # noqa: BLE001
         pass
-    bad = 0
+    why = {}
     for g in which:
         entry = sf.entry(g) if sf is not None and g in sf.names() else {}
         _d, m = reserve_for([], f"guest:{g}", entry, pol)
@@ -2157,6 +2177,9 @@ def cmd_fingerprints(argv, out=print, io=None):
                + (f" --memory {mem}" if mem else "") + (f" --cpus {cpus}" if cpus else "") + f" {shlex.quote(g)}")
         out(f"{g}: probing")
         rc, text, err = io.sh(host, cmd, timeout=int(entry.get("timeout_s") or 3600))
+        said = [x.split("no fingerprint:", 1)[1] for x in f"{text or ''}\n{err or ''}".splitlines() if "no fingerprint:" in x]
+        if said:
+            why[g] = "no fingerprint: " + said[-1].strip()[-300:]
         if rc != 0:
             bad += 1
             out(f"{g}: exit {rc}: {(str(text) + str(err)).strip()[-300:]}")
@@ -2164,8 +2187,18 @@ def cmd_fingerprints(argv, out=print, io=None):
         rc2, _ = remote_tool(io, host, ["prune-dumps"], timeout=120)
     except Exception as e:   # noqa: BLE001 - housekeeping
         out(f"prune-dumps: {e}")
-    out(f"{len(which) - bad} of {len(which)} guests have a fingerprint now")
-    return 1 if bad else 0
+    f = factsmod.probe(host, {"guests": which}, save=False)
+    if not f.get("ok"):
+        out(f"{host}: no facts after the probes, so which guests have a fingerprint is unknown: {f.get('error')}")
+        for g in sorted(why):
+            out(f"{g}: {why[g]}")
+        return 1
+    gs = f.get("guests") or {}
+    missing = [g for g in which if not (gs.get(g) or {}).get("fingerprint")]
+    for g in missing:
+        out(f"{g}: " + (why.get(g) or "no fingerprint at its generation"))
+    out(f"{len(which) - len(missing)} of {len(which)} guests probed have a fingerprint now")
+    return 1 if bad or missing else 0
 
 
 def hostjob_checkout():

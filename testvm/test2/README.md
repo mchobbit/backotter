@@ -101,7 +101,8 @@ against its last PASS, group by group), `t2 copy [--hosts H,H] [--gc]`,
 `t2w-` resume the composite), `t2 guest-lines RUN [--show [GUEST]] [--accept GUEST...|--accept-all]`
 (a GuestTest2 run's new log lines; accepting adds them to the Mac's baseline and writes a
 `class` row, refused unless `logs` is the row's only unmet need), `t2 guest-fingerprints
-[GUEST...] [--reproject | --sync]` (probes guests with no fingerprint at their generation;
+[GUEST...] [--reproject | --sync]` (probes guests with no fingerprint at their generation,
+naming each that still has none, with vm-update's reason, and exiting 1;
 `--sync` runs `vm-update --sync-fingerprints` on Chopin, copying its current sidecars to the
 vm-store caches at their generation, with no boot, since vm-store never carries them; never
 inside BkoTest2), `t2 self-test`, and the test-only `t2 ledger seed-current`

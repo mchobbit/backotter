@@ -3044,13 +3044,98 @@ class RunnerBlocks(unittest.TestCase):
             def script(self, host, script, data, timeout=120):
                 return {"rc": 0, "out": ""}
         gs = {"debian12": {"generation": "g"}, "arch": {"generation": "g", "fingerprint": {"holt": "h"}}, "redox": {}}
-        with mock.patch.object(factsmod, "probe", lambda h, w, save=True: {"ok": True, "guests": gs}):
-            rc = guest.cmd_fingerprints([], out=lambda x: None, io=IO())
+        after = {"debian12": {"generation": "g", "fingerprint": {"holt": "h2"}}}
+        answers = iter([({}, gs), ({"guests": ["debian12"]}, after)])
+
+        def probe(h, w, save=True):
+            want, ans = next(answers)
+            self.assertEqual(w, want)
+            return {"ok": True, "guests": ans}
+        lines = []
+        with mock.patch.object(factsmod, "probe", probe):
+            rc = guest.cmd_fingerprints([], out=lines.append, io=IO())
         self.assertEqual(rc, 0)
+        self.assertEqual(lines[-1], "1 of 1 guests probed have a fingerprint now")
         self.assertEqual(len(calls), 1)
         self.assertIn("--probe --write-fingerprint", calls[0])
         self.assertIn("WEAR_TAG=guest:", calls[0])
         self.assertIn("debian12", calls[0])
+
+    def fingerprints(self, argv, answers, sh=lambda g: (0, "", "")):
+        """cmd_fingerprints(ARGV) with the facts probes' ANSWERS in order: (rc, its lines, the guests probed)."""
+        from t2lib import facts as factsmod
+        lines, probed = [], []
+        left = list(answers)
+
+        class IO:
+            def sh(self, host, cmd, timeout=60, input=None):
+                probed.append(cmd.split()[-1])
+                return sh(probed[-1])
+
+            def script(self, host, script, data, timeout=120):
+                return {"rc": 0, "out": ""}
+
+        def probe(h, w, save=True):
+            a = left.pop(0)
+            return {"ok": True, "guests": a} if isinstance(a, dict) else {"ok": False, "error": a}
+        with mock.patch.object(factsmod, "probe", probe):
+            rc = guest.cmd_fingerprints(argv, out=lines.append, io=IO())
+        self.assertEqual(left, [])
+        return rc, lines, probed
+
+    def test_cmd_fingerprints_counts_the_sidecars_not_vm_updates_exits(self):
+        # (2026-12-02: vm-update exits 0 with no fingerprint: "2 of 2 guests have a fingerprint now", and neither had)
+        none, has = {"generation": "g"}, {"generation": "g", "fingerprint": {"holt": "h"}}
+
+        def sh(g):
+            if g == "oi2610":
+                return 0, ("vm-update: oi2610: no fingerprint: dump exit 1: " + "x" * 400 + " unknown OS\n"
+                           "vm-update: oi2610: done\n"), ""
+            return 0, "", ""
+        rc, lines, probed = self.fingerprints([], [{"arch": none, "oi2610": none, "quiet": none},
+                                                   {"arch": has, "oi2610": none}], sh)
+        self.assertEqual((rc, probed), (1, ["arch", "oi2610", "quiet"]))
+        self.assertEqual(lines[-1], "1 of 3 guests probed have a fingerprint now")
+        why = [x for x in lines if x.startswith("oi2610: no fingerprint: ") and x.endswith("unknown OS")]
+        self.assertEqual(len(why), 1, lines)
+        self.assertLessEqual(len(why[0]), len("oi2610: no fingerprint: ") + 300)
+        self.assertIn("quiet: no fingerprint at its generation", lines)
+        self.assertFalse([x for x in lines if x.startswith("arch: no")])
+        rc, lines, _ = self.fingerprints(["oi2610"], [{"oi2610": none}, {"oi2610": none}],
+                                         lambda g: (0, "vm-update: oi2610: no fingerprint: not a JSON dump\n", ""))
+        self.assertEqual(rc, 1)
+        self.assertIn("oi2610: no fingerprint: not a JSON dump", lines)
+
+    def test_cmd_fingerprints_a_failed_probe_or_no_second_facts_is_1(self):
+        none, has = {"generation": "g"}, {"generation": "g", "fingerprint": {"holt": "h"}}
+        rc, lines, _ = self.fingerprints([], [{"arch": none}, {"arch": has}], lambda g: (1, "", "power off timed out"))
+        self.assertEqual((rc, lines[-1]), (1, "1 of 1 guests probed have a fingerprint now"))
+        self.assertIn("arch: exit 1: power off timed out", lines)
+        rc, lines, _ = self.fingerprints([], [{"arch": none}, "ssh died"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ssh died", lines[-1])
+        self.assertFalse([x for x in lines if "have a fingerprint now" in x])
+
+    def test_cmd_fingerprints_usage_and_named_guests(self):
+        none, has = {"generation": "g"}, {"generation": "g", "fingerprint": {"holt": "h"}}
+        for argv in (["--help"], ["-h"], ["--sync", "--dry-run"], ["arch", "--reprojekt"]):
+            rc, lines, probed = self.fingerprints(argv, [])
+            self.assertEqual((rc, probed), (2, []))
+            self.assertTrue(lines[0].startswith("usage: t2 guest-fingerprints"), lines)
+        for extra in ([], ["--reproject"]):
+            rc, lines, probed = self.fingerprints(["arch", "nosuch"] + extra, [{"arch": none}])
+            self.assertEqual((rc, probed), (2, []))
+            self.assertIn("no such guest: nosuch", lines[0])
+        rc, lines, probed = self.fingerprints(["arch"], [{"arch": has}])
+        self.assertEqual((rc, lines, probed), (0, ["arch: already has a fingerprint at its generation"], []))
+        rc, lines, probed = self.fingerprints(["arch", "arch", "deb"], [{"arch": none, "deb": has}, {"arch": has}])
+        self.assertEqual((rc, probed), (0, ["arch"]))
+        self.assertIn("deb: already has a fingerprint at its generation", lines)
+        rc, lines, probed = self.fingerprints(["redox"], [{"redox": {}}])
+        self.assertEqual((rc, probed), (1, []))
+        self.assertIn("redox: no image-state", lines[0])
+        rc, lines, probed = self.fingerprints([], [{"arch": has, "redox": {}}])
+        self.assertEqual((rc, probed), (0, []))
 
     def test_cmd_fingerprints_sync_runs_vm_updates_sync_on_the_first_host(self):
         from t2lib import facts as factsmod

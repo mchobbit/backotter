@@ -8,9 +8,13 @@
 # Usage: ./make-guix.sh [--iso-dir DIR] FLAVOR WORK_DIR
 #   e.g. ./make-guix.sh guix15 vms/guix15
 #
-# FLAVOR is guix15 (UEFI, ext4), guix15-bios (BIOS, Btrfs subvolumes) or
+# FLAVOR is guix15 (UEFI, ext4), guix15-bios (BIOS, Btrfs subvolumes),
 # guix15-luks (UEFI, Btrfs subvolumes on LUKS1, the passphrase typed at
-# GRUB and again in the initrd); guix/install.sh describes each layout.  DIR (default
+# GRUB and again in the initrd), guix15-lvm (UEFI, LVM on LUKS1: ext4 / and
+# XFS /home on LVs, the passphrase typed twice as guix15-luks's) or
+# guix15-zfs (UEFI, ext4 /, a ZFS pool for /home and /data, which the first
+# boot makes: the installation image's kernel has no ZFS); guix/install.sh
+# describes each layout.  DIR (default
 # /bkoscratch/rebuild-inputs/guix15) holds guix-system-install-1.5.0.x86_64-linux.iso,
 # checked against the SHA-256 pinned below.  Its .sig was checked once, on
 # download (2026-11-14): a good signature by Efraim Flashner's key
@@ -38,7 +42,7 @@
 #                         (vm-run --uefi --no-secure-boot --uefi-vars COPY)
 #   vm-run-options        how vm-run must boot it
 #   root-password         the password of root and of "tester" (mode 600)
-#   console-passphrase    guix15-luks: the LUKS passphrase (mode 600, no
+#   console-passphrase    guix15-luks, guix15-lvm: the LUKS passphrase (mode 600, no
 #                         final newline), which console-boot.py types at
 #                         GRUB's and the initrd's prompts on the serial console
 #   id_ed25519, .pub      SSH key that logs in as root
@@ -47,7 +51,9 @@
 #                         parameters, the layout, the ESP's files, ...)
 #   first-boot.txt, first-boot-serial.log
 #                         the first boot alone: herd status, mounts, swap,
-#                         generations
+#                         generations (guix15-zfs: the boot after the one that
+#                         made the pool, so its import is checked too;
+#                         zfs-setup.txt is what that one did)
 #
 # Needs: qemu-system-x86_64 with KVM, OVMF, qemu-img, xorriso, openssl,
 # python3, ssh.  Runs as an ordinary user in the kvm group.
@@ -68,14 +74,17 @@ die() { echo "make-guix: $*" >&2; exit 1; }
 
 iso_dir=/bkoscratch/rebuild-inputs/guix15
 [[ ${1:-} == --iso-dir ]] && { iso_dir=$2; shift 2; }
-[[ $# -eq 2 ]] || die "usage: $0 [--iso-dir DIR] guix15|guix15-bios WORK_DIR"
+[[ $# -eq 2 ]] || die "usage: $0 [--iso-dir DIR] guix15|guix15-bios|guix15-luks|guix15-lvm|guix15-zfs WORK_DIR"
 name=$1
-luks=no
+luks=no lvm=no zfs=no
 case $name in
     guix15) uefi=yes ;;
     guix15-bios) uefi=no ;;
     guix15-luks) uefi=yes luks=yes ;;
-    *) die "FLAVOR is guix15, guix15-bios or guix15-luks, not '$name'" ;;
+    guix15-lvm) uefi=yes luks=yes lvm=yes ;;
+    # zfs builds here (never substituted): more memory for the install.
+    guix15-zfs) uefi=yes zfs=yes INSTALL_MEMORY=6144 ;;
+    *) die "FLAVOR is guix15, guix15-bios, guix15-luks, guix15-lvm or guix15-zfs, not '$name'" ;;
 esac
 iso=$(realpath "$iso_dir/$ISO_NAME")
 [[ -f $iso ]] || die "no $ISO_NAME in $iso_dir"
@@ -184,20 +193,57 @@ else
     SSH_PORT=$sport setsid "$here/vm-run" "${opts[@]}" --serial-log first-boot-serial.log "$DISK" </dev/null >"$work/vm-run.log" 2>&1 &
 fi
 qemu_pid=$!
-up=no
-for _ in $(seq 120); do
-    kill -0 "$qemu_pid" 2>/dev/null || break
-    "${ssh_root[@]}" true </dev/null 2>/dev/null && { up=yes; break; }
-    sleep 5
-done
-[[ $up == yes ]] || { cat "$work/vm-run.log" >&2; die "the installed system never answered on SSH; see first-boot-serial.log"; }
-"${ssh_root[@]}" 'set -x; cat /proc/cmdline; uname -r; cat /etc/os-release; hostname
+wait_ssh() {
+    local up=no
+    for _ in $(seq 120); do
+        kill -0 "$qemu_pid" 2>/dev/null || break
+        timeout 20 "${ssh_root[@]}" true </dev/null 2>/dev/null && { up=yes; break; }
+        sleep 5
+    done
+    [[ $up == yes ]] || { cat "$work/vm-run.log" >&2; die "the installed system never answered on SSH$1; see first-boot-serial.log"; }
+}
+wait_ssh ""
+if [[ $zfs == yes ]]; then
+    # The pool, on partition 4 (the installation image couldn't: no ZFS in
+    # its kernel), with what the Shepherd service "zfs" mounts at each boot:
+    # guixzfs/home at /home (tester's home made there, from /etc/skel) and
+    # guixzfs/data at /data (zstd).  Then a reboot, so first-boot.txt is a
+    # boot that imported the pool by itself.
+    "${ssh_root[@]}" 'set -ex; herd status zfs || true; lsmod | grep -w zfs
+        zpool create -f -o ashift=12 -O mountpoint=none -O canmount=off -O compression=lz4 \
+            -O acltype=posixacl -O xattr=sa -O atime=off guixzfs /dev/vda4
+        zfs create -o mountpoint=/home guixzfs/home
+        zfs create -o mountpoint=/data -o compression=zstd guixzfs/data
+        zfs create guixzfs/data/projects
+        install -d -m 700 -o tester -g users /home/tester
+        # (writable, as activation makes skeletons: copied from the store they are not)
+        cp -RL /etc/skel/. /home/tester/ && chmod -R u+w /home/tester && chown -R tester:users /home/tester
+        printf "BackOtter guix15-zfs test data\n" >/data/README
+        dd if=/dev/urandom of=/data/projects/random.bin bs=1M count=4 status=none
+        zpool status guixzfs; zfs list -o name,mountpoint,canmount,compression,mounted
+        findmnt -t zfs; sync' </dev/null >zfs-setup.txt 2>&1 || { cat zfs-setup.txt >&2; die "making the ZFS pool failed; see zfs-setup.txt"; }
+    # The pool's boot's id, so the checks below prove first-boot.txt came
+    # from a later boot (the pool is mounted on this one too, by hand).
+    zfs_boot_id=$("${ssh_root[@]}" 'cat /proc/sys/kernel/random/boot_id' </dev/null 2>/dev/null) || true
+    [[ -n $zfs_boot_id ]] || die "couldn't read the boot id before the pool's reboot"
+    "${ssh_root[@]}" 'sync; reboot' </dev/null 2>/dev/null || true
+    # Down first (up to 3 min), then up again.
+    for _ in $(seq 36); do
+        kill -0 "$qemu_pid" 2>/dev/null || break
+        timeout 10 "${ssh_root[@]}" true </dev/null 2>/dev/null || break
+        sleep 5
+    done
+    wait_ssh " after the pool's reboot"
+fi
+"${ssh_root[@]}" 'set -x; echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"; cat /proc/cmdline; uname -r; cat /etc/os-release; hostname
     herd status; guix system list-generations
     for m in / /boot/efi /home /gnu /gnu/store; do findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS $m; done
     swapon --show; cat /etc/fstab; ls -l /run/current-system /var/guix/profiles
     efibootmgr -v; command -v btrfs && btrfs subvolume list -a /
     df -h / ; find /gnu/store -xdev -type f -links +1 | wc -l
-    lsblk -o NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS; cat /proc/cmdline' </dev/null >first-boot.txt 2>&1 || true
+    lsblk -o NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS; cat /proc/cmdline
+    if command -v lvs; then pvs; vgs; lvs -o +devices; fi
+    if command -v zpool; then lsmod | grep -w zfs; herd status zfs; zpool status; zfs list -o name,mountpoint,canmount,compression,mounted; findmnt -t zfs; ls -la /home /home/tester /data; fi' </dev/null >first-boot.txt 2>&1 || true
 "${ssh_root[@]}" 'sync; halt' </dev/null 2>/dev/null || true
 for _ in $(seq 60); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 2; done
 kill "$qemu_pid" 2>/dev/null && die "the guest did not power off"
@@ -209,6 +255,19 @@ if [[ $luks == yes ]]; then
     # (No cryptsetup or dmsetup on the installed system: lsblk's tree.)
     grep -Eq 'cryptroot +crypt ' first-boot.txt || die "cryptroot isn't open on the first boot; see first-boot.txt"
     sed -i "s/$luks_pass/<console-passphrase>/g" install-serial.log first-boot-serial.log first-boot.txt 2>/dev/null || true
+fi
+if [[ $lvm == yes ]]; then
+    # (lsblk shows no FSTYPE for the dm devices here: findmnt's lines.)
+    grep -Eq '^/ /dev/mapper/guixvg-root ext4 ' first-boot.txt || die "/ isn't guixvg-root (ext4) on the first boot; see first-boot.txt"
+    grep -Eq '^/home /dev/mapper/guixvg-home xfs ' first-boot.txt || die "/home isn't guixvg-home (XFS) on the first boot; see first-boot.txt"
+    grep -Eq 'guixvg-root +lvm ' first-boot.txt || die "no guixvg-root LV on the first boot; see first-boot.txt"
+fi
+if [[ $zfs == yes ]]; then
+    grep -q '^boot_id=' first-boot.txt || die "no boot id in first-boot.txt"
+    grep -qx "boot_id=$zfs_boot_id" first-boot.txt && die "first-boot.txt is the boot that made the pool, not a reboot; see first-boot.txt"
+    grep -Eq '^[[:space:]]*guixzfs[[:space:]]+ONLINE' first-boot.txt || die "the pool guixzfs isn't ONLINE after the reboot; see first-boot.txt"
+    grep -Eq '^/home +guixzfs/home +zfs' first-boot.txt || die "/home isn't guixzfs/home after the reboot; see first-boot.txt"
+    grep -Eq '^/data +guixzfs/data +zfs' first-boot.txt || die "/data isn't guixzfs/data after the reboot; see first-boot.txt"
 fi
 
 qemu-img snapshot -c fresh-install "$DISK"

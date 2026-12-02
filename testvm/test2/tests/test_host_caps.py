@@ -292,8 +292,8 @@ class Placement(unittest.TestCase):
     def test_needs_host_zfs_in_the_class_table(self):
         ctx = plan.Ctx(REPO, hosts=[], options={})
         self.assertEqual(sorted(ctx.classes["holt"]["needs_host_zfs"]),
-                         ["cachyos-zfs", "chimera-zfs", "debian13-zfs", "proxmox9", "proxmox9-mirror", "truenas25", "ubuntu24", "ubuntu26-zfs",
-                          "ubuntu26-zfsmirror", "void-zbm", "void-zbm-enc"])
+                         ["cachyos-zfs", "chimera-zfs", "debian13-zfs", "guix15-zfs", "proxmox9", "proxmox9-mirror", "truenas25", "ubuntu24", "ubuntu26-zfs",
+                          "ubuntu26-zfsmirror", "void-zbm", "void-zbm-enc"])   # guix15-zfs: its /home and /data pool (2026-12-02)
         cl = json.loads(json.dumps(ctx.classes))
         cl["holt"]["needs_host_zfs"] += ["freebsd15", "nosuch"]
         errs = plan.check_classes(plan.Ctx(REPO, hosts=[], options={"classes": cl}), holt_names=world.GUESTS)

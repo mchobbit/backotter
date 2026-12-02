@@ -562,6 +562,156 @@ asked and were answered; SSH with the fixed host key; `/` the `@` of
 `\EFI\Guix\grubx64.efi`; `lk_guix_eval` read `bootloader grub-efi`,
 `extra-initrd -` and `md 1 luks UUID cryptroot -`.
 
+## guix15-lvm and guix15-zfs (2026-12-01)
+
+Asked for by the user on 2026-12-01 (items 1 and 2 of that day's Guix
+list; item 3 is Decision 10). Built by `make-guix.sh` from the same 1.5.0
+ISO, `rebuild-one.sh` recipes beside the other three (both share
+`rebuild-inputs/guix15`), the guix15-luks way: a build, then the first
+`vm-update`, then vm-store.
+
+| | `guix15-lvm` | `guix15-zfs` |
+|---|---|---|
+| Firmware | UEFI, `grub-efi-bootloader`, NVRAM "Guix" in `uefi-vars.fd` plus the `EFI/BOOT/BOOTX64.EFI` copy | the same |
+| Layout | GPT: 512 MiB ESP, 2 GiB plain swap, the rest **LUKS1** (`cryptroot`, as guix15-luks's: the installer's `luksFormat`, PBKDF2) holding an **LVM PV**: VG `guixvg`, LV `root` 10 GiB **ext4** `/`, LV `home` 4 GiB **XFS** `/home`, 3.5 GiB of the VG left free | GPT: 512 MiB ESP, 2 GiB swap, 9 GiB **ext4** `/` by UUID, the rest (8.5 GiB, type Solaris /usr & Apple ZFS, name `zfs`) the pool **`guixzfs`**: `guixzfs` (mountpoint none, canmount off, lz4, xattr=sa, posixacl, atime off, ashift 12), `guixzfs/home` at `/home`, `guixzfs/data` at `/data` (zstd) with `guixzfs/data/projects` |
+| config.scm | `mapped-devices`: the LUKS volume by UUID (`luks-device-mapping`), then `(mapped-device (source "guixvg") (targets (list "guixvg-root" "guixvg-home")) (type lvm-device-mapping))`; the file systems by `/dev/mapper/guixvg-root` and `-home` with `(dependencies mapped-devices)` (the manual's LVM form); `lvm2` in `packages` | `(kernel linux-libre-lts)`, `(kernel-loadable-modules (list (list zfs "module")))`, `zfs` in `packages`, a one-shot Shepherd service `zfs` (below); tester `(create-home-directory? #f)` |
+| Boot | the passphrase typed twice on the serial console, GRUB's ("Enter passphrase for hd0,gpt3 (UUID)": `load.cfg`'s `cryptomount -u UUID`) and the initrd's ("Enter passphrase for /dev/vda3"); `console-boot.py` types both. **`grubx64.efi`'s prefix is `(lvmid/VG-UUID/LV-UUID)/boot/grub`**: the LVM ids of guixvg and its root LV, not a partition number (no renumbering, as guix15-luks's `cryptouuid`), so a restore must keep both LVM UUIDs as well as the LUKS UUID, or GRUB stops in rescue | nothing typed; the kernel is linux-libre-lts 6.12.62 |
+| What it adds | LVM-on-LUKS (Guix's initrd does it: `lvm vgchange -ay` from `lvm2-static` after `cryptsetup open`, both boot mapped devices since `/` depends on them, in list order), `root=/dev/mapper/guixvg-root` and grub.cfg's **`search --file`** (the store device is a `/dev` name, which `ensure-not-/dev` drops: no `--fs-uuid` or `--label`), ext4 store paths without a subvolume prefix, XFS on an LV, free extents | a ZFS pool that Guix itself never sees in `file-systems` or fstab (imported and mounted by a service), linux-libre-lts, a kernel module outside the kernel package |
+
+**Guix's ZFS, as the channel has it (read 2026-12-01):** 1.5.0 has the `zfs`
+package (`gnu/packages/file-systems.scm`, OpenZFS **2.3.4**;
+`zfs-auto-snapshot` 1.2.4 beside it) and nothing else: **no
+`zfs-service-type`, `zfs-configuration` or ZFS loader service**, in 1.5.0 or
+at the channel's head (Codeberg master: `gnu/services/linux.scm` has no ZFS,
+and there is no `gnu/services/file-systems.scm`; the 2021 series that would
+have added one, bugs 45643 and 45692, was never merged). `base.scm` only maps
+the file-system type `"zfs"` to the zfs package for fsck utilities. The
+package is `#:substitutable? #f` ("the license terms don't allow for
+distributing it"), so every system that has it **builds it locally** (in
+the install: inside `guix system init`'s 550 s), and `#:linux
+linux-libre-lts`: its module is built against **linux-libre-lts** (1.5.0:
+6.12.62; head: 6.18.64, with zfs 2.4.4), which is therefore the newest
+kernel the package builds against and the kernel the guest must run
+(`(kernel linux-libre-lts)`; the default linux-libre, 6.17.12 in 1.5.0,
+7.3.5 at head, wouldn't load the module). The module is the package's
+`module` output, given as `(list zfs "module")` in `kernel-loadable-modules`.
+What a ZFS service would do is a `simple-service` in config.scm: a one-shot
+Shepherd service `zfs` (requirement `udev`, `file-systems`) that runs the
+kernel's modprobe helper (`/proc/sys/kernel/modprobe`, as
+`kernel-module-loader` does) on `zfs`, `zpool import -a -N`, then `zfs mount
+-a`. Guix can't put `/` on ZFS (its initrd has no ZFS), so `/` stays ext4.
+The installation image's kernel (6.17.12) has no ZFS either, so the pool is
+made by `make-guix.sh` on the first boot over SSH (`zfs-setup.txt`), with
+tester's home on it (from `/etc/skel`, made writable), and the guest is
+rebooted once so that `first-boot.txt` is a boot that imported and mounted
+the pool by itself (since 2026-12-02 the build compares the two boots'
+`/proc/sys/kernel/random/boot_id` and fails if they match; the published
+image predates that check). The pool's hostid is 0 (Guix writes no `/etc/hostid`).
+
+**vm-update:** `in-guest.sh#Guix`'s hold (a head whose packages the servers
+haven't built) leaves `zfs-*` out of the packages it counts: zfs is never
+substituted, so counted it would hold guix15-zfs forever; each reconfigure
+that moves zfs or linux-libre-lts builds it in the guest. **The first update
+of a fresh Guix guest never reached head** (found on these two, and so
+true of every Guix guest's first update until now): before the first pull
+`/root/.config/guix/current` doesn't exist, so the shell found and hashed
+the system profile's `guix` (the 1.5.0 release's guix package, commit
+230aa37), and `describe`, the dry run and the reconfigure all ran it, which
+says "rolling back channel 'guix' from d58da8a... to 230aa37..." and
+reconfigures to that commit's packages, not the pull's (061ec46 that day).
+The run still passed (a new generation, 3 packages changed). in-guest.sh
+now does `hash -r` after the pull; a later update was already right (the
+link exists then).
+
+**Built 2026-12-01** (`rebuild-on build`, hosts by pick-host, the checkout's
+testvm/ by `--testvm`):
+
+- `guix15-zfs` on Cinqcent: install 635 s (`guix system init` 550 s, zfs
+  2.3.4 built in it, linux-libre 6.12.62 and its module builder from the
+  servers), the build with the pool's first boot and reboot 701 s; 3.0 GiB
+  qcow2. The pool's first-boot import: Shepherd's `zfs` one-shot done,
+  `/home`, `/data`, `/data/projects` mounted, ONLINE. This build copied
+  tester's skeleton files read-only (mode 444, as the store has them);
+  make-guix.sh now makes them writable, as activation would, from the next
+  build on.
+- `guix15-lvm` on Cage, the third try: install 240 s (`guix system init`
+  153 s, 16 MB downloaded: the ISO's store had the rest), the build 365 s;
+  2.1 GiB qcow2; GRUB's and the initrd's prompts each typed once. The first
+  try (Chopin) stalled 15 min in a 26.5 MB substitute download at 8.4%
+  (stopped; a network flake, as `bordeaux.guix.gnu.org: host not found` in
+  the zfs install the same minute); the second (Czerny) booted fine but
+  failed make-guix.sh's own check (lsblk shows no FSTYPE for dm devices:
+  the checks now read findmnt).
+- Shipped to Chopin's `vms/` (`rebuild-on ship`, SHA-256 checked), then
+  two real `vm-update`s on Chopin (`--hosts ''`): the first (25 min) the
+  rolled-back one above, the second after the `hash -r` fix took head
+  061ec46 (70 packages changed each): **guix15-zfs** to linux-libre-lts
+  **6.18.64** with **zfs 2.4.4 built in the guest** (the pool stays at
+  2.3.4's features, not upgraded), **guix15-lvm** to linux-libre **7.3.5**,
+  each with generations 2 and 3 (in-guest.sh keeps two). Test2 ledger
+  rows chopin-20261201T222347Z-70cda025 and -222646Z-42c6b5d6 (first),
+  chopin-20261201T225835Z-35faa28b and -225333Z-601c06ca (second). Both
+  host mounts (vm-mount --ro) found every file system: guix15-zfs five
+  (ext4 /, the ESP, the pool's three datasets), guix15-lvm three (the
+  LUKS volume opened by console-passphrase, guixvg's two LVs, the ESP).
+- vm-store (published from Chopin, relinked on cinqcent, cage, czerny and
+  choubox; not yet pushed to Bigfoot): **guix15-zfs g85d6e544315895d7**,
+  **guix15-lvm g2bec4f6187df5865** (the first update's gf2b2579162852d8e
+  and ga498964bac8a1f13 before them).
+- Dumps for the corpus: `bko-holt dump` of each published guest live on
+  Czerny (its vm-run-options, a copy of its install's UEFI variables, the
+  disk under `--snapshot`, the image's SHA-256 the same before and after;
+  holt-bin's static bko-holt 0.2.6, `8d6c4c2f...`), no warnings, run
+  `gxnew2`: `czerny:/bkoscratch/holttest1d/gxnew2/GUEST/dumps/src.json`
+  (collect-dumps.sh's place; `logs/layout.txt` beside it). Both dumps have
+  `boot.store` with generations 2 and 3; guix15-zfs's has the pool from
+  its labels and from `zpool` (the profile's tools), guix15-lvm's the VG
+  with its ids (their golden plans and registration: below).
+- `vm-update`'s fingerprint dump fails on both ("bko-holt dump supports
+  only ..."): `/bkoscratch/holttest1d/bin`'s bko-holt (VM_UPDATE_HOLT_BIN)
+  predates Guix's row, as on the other Guix guests; not a failure of the
+  update.
+
+**Registered 2026-12-02** (Test2, HoltTest1, SticTest1, the corpus; no run
+of any of them yet):
+
+- Corpus (holt/tests/corpus/guix15-lvm, guix15-zfs, index.tsv run `gxnew2`,
+  result `dump`): the two dumps above, built twice on Czerny from a private
+  directory (provenance.tsv by hand, as gentoo's), the same sha256 both
+  times (src.json `9691ec11...` and `ff5ea8db...`), check_plan ok (21 and
+  17 identifiers); leakscan 0 findings on all five default hosts (Czerny
+  with the raw dumps' identifiers) and on the Mac with the git e-mail.
+  Golden plans blessed from HEAD's load (a clean copy, not the working
+  tree): only these two were new, no invariant broken. guix15-lvm's plan
+  makes LUKS1 again (the source's cipher, offset, UUID and keyslot
+  iterations, then `luks1-digest` for the digest's 452753), then
+  `pvcreate --uuid` and `vgcfgrestore` with the source's VG and LV ids, so
+  grubx64.efi's `(lvmid/...)` prefix still names the restored LV (a
+  HoltTest1 run is what proves it boots); only the `Guix` NVRAM entry at
+  boot. guix15-zfs's makes the pool with the source's features, properties
+  and GUID (`zpool reguid -g`), its three datasets, mounts them, and exports
+  the pool at close for the guest's `zfs` service to import.
+- Test2: classes.json holt family Obscure, `uefi`, the Linux `img_panel`
+  (19 +img cells), and guix15-zfs in `needs_host_zfs` (vm-mount reads its
+  pool with the host's zpool); guest/spec.json and holt/spec.json (the
+  harness of guix15-luks; guix15-zfs without console-boot.py: nothing
+  typed); SticTest manifests.json and limits.json; estimates.tsv, all est.
+  from guix15-luks's and guix15's figures; counts 88 -> 90 sources, 95 ->
+  97 guests (plan.py, README, tests, world.py; the p2 goldens re-blessed:
+  each gains the two cells, no other cell's key moved).
+- HoltTest1: ram-sizes.tsv est. (D 6 and 8, MEM 4), README 1Obscure,
+  holttest1all.batch's h1obscure line. ht1.sh needs no change: its Guix
+  path (two generations, the passphrase from `console-passphrase` at GRUB
+  and the initrd) keys on /var/guix, not the name, and the boot state's
+  `zpool status -x` holds the pool on both sides.
+- SticTest1: stictest1/guix15-lvm and guix15-zfs (guix15-luks's check.sh,
+  the shared guix15/inner.sh, which gives each its own whole-system LIMIT
+  line); the fixture stays on ext4 scratch disks like their roots, so the
+  ZFS pool's datasets aren't in SticTest.
+- BackShot2: both are the Guix family's (tests/golden/guix.json draws
+  them), but `classify()` skips them without an edit: guix15-lvm "later"
+  (LUKS1, as guix15-luks), guix15-zfs A3 (its pool).
+
 ## What already works, and what doesn't
 
 **bko-holt `dump`:**
@@ -1000,3 +1150,9 @@ guests moved to disk, since Chopin's RAM disk is contended.
      a Thinkpad reinstall and Ethernet that linux-libre drives).
    - Or now, with GX1.
    - Or not at all.
+10. **Install guests after 1.5.0** (decided by the user, 2026-12-01):
+    no guest installed from a release after 1.5.0 until **Guix 1.6
+    ships**. Then the guests are rebuilt from 1.6's installation ISO, and
+    one 1.5.0 guest is kept as the upgrade case (a system installed from
+    1.5.0 and brought to head by `vm-update`). Until then every Guix guest
+    is a 1.5.0 install moved to the channel's head by `vm-update`.

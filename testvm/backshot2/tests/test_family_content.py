@@ -28,6 +28,7 @@ EXPECTED = {
     "fedora44": "btrfs-1", "fedora44-arm64": "btrfs-1", "fedora44-raid": "btrfs-1", "fedora44-uefi": "btrfs-1",
     "garuda": "btrfs-1", "gentoo": "ext-1", "gentoo-systemd": "ext-1",
     "guix15": "guix-small-1", "guix15-bios": "guix-small-1", "guix15-luks": "guix-small-1",
+    "guix15-lvm": "guix-small-1", "guix15-zfs": "guix-small-1",
     "kali": "ext-1", "kinoite44": None, "leap16": "btrfs-1", "manjaro": "btrfs-1", "microos": "btrfs-1",
     "mint22": "f2fs-1", "mx25": "ext-1-32bit",                    # ext2 without extra_isize
     "neon24": "ext-1", "nixos2605": "bcachefs-1", "omarchy": "btrfs-1",

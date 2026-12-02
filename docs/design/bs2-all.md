@@ -314,7 +314,9 @@ says how it works; in short:
   Linux source with a family) or SKIPPED by piece: A3 15 (ZFS, md, more
   than one disk, from the dumps; includes ubuntu24, truenas25, void-zbm and
   -enc), A4 14, A5 4, A6 3, A8 2 (the realworld dumps), later 2
-  (guix15-luks, LUKS1; uc24-fde).  UEFI from the dump; seconds a case
+  (guix15-luks, LUKS1; uc24-fde); since 2026-12-02 A3 16 and later 3, with
+  guix15-zfs (its /home and /data pool) and guix15-lvm (LVM on LUKS1),
+  docs/design/guix.md "guix15-lvm and guix15-zfs".  UEFI from the dump; seconds a case
   measured for Alpine and Guix, else 0.7 of HoltTest1's (est.).  vanilla3,
   over every RAM ceiling, runs on `/bkoscratch` (`--reserve-ssd`, `HT_RAM=0`)
   on the `holt_disk_mode` hosts only, one SSD case at a time per host

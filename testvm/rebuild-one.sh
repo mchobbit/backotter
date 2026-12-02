@@ -48,6 +48,7 @@ shares() {
     pclinuxos-bios) echo pclinuxos ;;       # built from pclinuxos's ISO and RPM
     gnomeos51-tpm) echo gnomeos51 ;;        # built from gnomeos51's ISO and feed copy
     omnios60-mirror) echo omnios60 ;;       # built from omnios60's cloud image
+    guix15-lvm|guix15-zfs) echo guix15 ;;   # built from guix15's installation ISO
     esac
 }
 MODE=build
@@ -208,11 +209,13 @@ solus49)    cmd=(asm $T/make-solus.sh "$SRC/Solus-Xfce-Release-2026-04-18.iso" "
 # fingerprint pinned in the builder, the signed .sha512.gpg checked); the
 # DVD's packages, then Mageia's online urpmi media.
 mageia10)   cmd=(asm $T/make-mageia.sh mageia10 "$SRC/Mageia-10-x86_64.iso" "$W") ;;
-# guix15, guix15-bios, guix15-luks: from Guix's 1.5.0 installation ISO in
-# /bkoscratch/rebuild-inputs/guix15 (its SHA-256 pinned in the builder, its
-# .sig checked on download), with 1.5.0's substitutes at the rebuild
-# (guix15-luks: a new LUKS passphrase, console-passphrase, each build).
-guix15|guix15-bios|guix15-luks) cmd=(asm $T/make-guix.sh --iso-dir /bkoscratch/rebuild-inputs/guix15 $G "$W") ;;
+# guix15, guix15-bios, guix15-luks, guix15-lvm, guix15-zfs: from Guix's
+# 1.5.0 installation ISO in /bkoscratch/rebuild-inputs/guix15 (its SHA-256
+# pinned in the builder, its .sig checked on download), with 1.5.0's
+# substitutes at the rebuild (guix15-luks, guix15-lvm: a new LUKS
+# passphrase, console-passphrase, each build; guix15-zfs: zfs built in the
+# install, never substituted, and its pool made on the first boot).
+guix15|guix15-bios|guix15-luks|guix15-lvm|guix15-zfs) cmd=(asm $T/make-guix.sh --iso-dir /bkoscratch/rebuild-inputs/guix15 $G "$W") ;;
 # uc24, uc24-fde: Ubuntu Core 24's stock signed image in
 # /bkoscratch/rebuild-inputs/ubuntu-core24 (its SHA-256 pinned in the builder,
 # SHA256SUMS beside it), every snap refreshed from the store at the rebuild.

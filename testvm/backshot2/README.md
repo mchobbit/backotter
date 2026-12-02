@@ -456,7 +456,12 @@ AS_RUN, `tests/golden/guix.json`) would need its third shape; HOME's
 assignment would change (Test2's `test_split_hosts` holds it); and its
 tier 0 to 2 runs (each boot typing the passphrase at GRUB and the initrd)
 would need their first round.  About half a day, for a later lane.
-HoltTest1 and HoltTest2 cover its restore meanwhile.
+HoltTest1 and HoltTest2 cover its restore meanwhile.  So do they
+`guix15-lvm`'s and `guix15-zfs`'s (2026-12-02, docs/design/guix.md "guix15-lvm
+and guix15-zfs"): both are the Guix family's (tests/golden/guix.json draws
+them), but `classify()` skips `guix15-lvm` (LVM on the same LUKS1, "later")
+and `guix15-zfs` (a ZFS pool for /home and /data, A3's) with no edit to
+`EXCLUDE`.
 
 Two more traits came with Vanilla OS (`vanilla3`): `abroot` (the master
 grub.cfg's entries and each root's abroot.cfg as rule 3 texts; load

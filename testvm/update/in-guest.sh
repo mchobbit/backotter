@@ -102,6 +102,9 @@ if [ "$(uname)" = Linux ] && [ -d /gnu/store ] && [ -d /var/guix/profiles ] && [
     # sources (.tar.*, .patch, .zip, -checkout) and locale directories
     # (locale-2.41), which come with a package or take a minute.  A version starts with digits and then a dot,
     # a dash or the end, so a pull's guix-5cea8de04 (a commit) isn't one.
+    # Nor zfs (guix15-zfs): it is #:substitutable? #f (its licence), so no
+    # server ever has a build of it and every reconfigure that moves it or
+    # the kernel builds it here; counted, it would hold the guest forever.
     package_builds() {
         awk '{ gsub(/\r|\033\[K/, "") }
              /The following derivations? w(ill|ould) be built:$/ { on = 1; next }
@@ -109,9 +112,18 @@ if [ "$(uname)" = Linux ] && [ -d /gnu/store ] && [ -d /var/guix/profiles ] && [
                  sub(/^ +\/gnu\/store\/[0-9a-z]+-/, ""); sub(/\.drv$/, ""); print; next }
              { on = 0 }' |
             grep -E -- '-[0-9]+([.-][0-9A-Za-z]|$)' |
-            grep -vE -- '\.(scm|patch|zip)$|\.tar(\.[a-z0-9]+)?$|-checkout$|^locale-[0-9]'
+            grep -vE -- '\.(scm|patch|zip)$|\.tar(\.[a-z0-9]+)?$|-checkout$|^locale-[0-9]|^zfs-[0-9]'
     }
     fetched guix pull || exit 1
+    # On a guest's first pull, /root/.config/guix/current didn't exist yet,
+    # so the shell found (and hashed) the system profile's guix, the guix
+    # package of the release (230aa37 in 1.5.0): describe, the dry run and
+    # the reconfigure all ran that one, which rolled the channel back to it
+    # ("rolling back channel 'guix' from d58da8a... to 230aa37...") instead
+    # of taking the head just pulled (guix15-lvm and guix15-zfs's first
+    # update, 2026-12-01).  Forget the hashed path: PATH's first guix now is
+    # the pull's.
+    hash -r 2>/dev/null || true
     say "$(guix describe | head -5 | tr '\n' ' ')"
     # --allow-downgrades: 1.5.0's commit (d58da8a, the installed system's)
     # is on its release branch, not an ancestor of master's, so the first

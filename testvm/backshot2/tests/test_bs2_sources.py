@@ -44,6 +44,10 @@ class Table(unittest.TestCase):
         c = S.classify("guix15-luks")
         self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
         self.assertIn("LUKS1", c.why)
+        c = S.classify("guix15-lvm")                                     # LVM on LUKS1 (2026-12-02)
+        self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
+        self.assertIn("LUKS1", c.why)
+        self.assertEqual(S.classify("guix15-zfs").piece, "A3")           # its /home and /data pool
         self.assertEqual(S.classify("uc24-fde").piece, "later")          # not a HoltTest2 source
         self.assertEqual(S.classify("bs1-ubuntu2610-zfsenc").piece, "A8")   # the Thinkpad's
         self.assertIsNone(S.classify("debian13-arm64").piece)
@@ -51,9 +55,9 @@ class Table(unittest.TestCase):
         self.assertNotIn("arm64-grub-shim", S.table())                    # (an aarch64 fixture)
         self.assertIsNone(S.classify("nosuch").piece)
         self.assertIn("skipped (A3)", S.classify("cachyos-zfs").phrase())
-        # Only guix15-luks is LUKS1 among the corpus's LUKS sources: the rest are LUKS2.
+        # Only guix15-luks and guix15-lvm are LUKS1 among the corpus's LUKS sources: the rest are LUKS2.
         l1 = [g for g in S.candidates() if any(v != "2" for v in S.luks_versions(S.dump(g)).values())]
-        self.assertEqual(l1, ["guix15-luks"])
+        self.assertEqual(l1, ["guix15-luks", "guix15-lvm"])
 
     def test_built(self):
         b = S.built()

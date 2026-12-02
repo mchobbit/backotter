@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# SticTest1 guix15, guix15-bios and guix15-luks, the part that runs in the guest as root
+# SticTest1 guix15, guix15-bios, guix15-luks, guix15-lvm and guix15-zfs, the part that runs in the guest as root
 # (/root).  Guix System 1.5.0 has no python3, perl, getfattr/setfattr or
 # setfacl: the fixture and the comparison use bash, gawk and the guest's own
 # tools (find -printf, lsattr, sha256sum, stat; btrfs on guix15-bios).
 # Every file system is a fresh one made like the guest's root: ext4 with the
-# root's features (guix15), or Btrfs with the subvolumes @ (/), @home and
-# @gnu (compress=zstd) mounted where the guest has them (guix15-bios).
+# root's features (guix15; guix15-lvm's on LVM, guix15-zfs's beside its ZFS
+# pool, which the fixture doesn't use), or Btrfs with the subvolumes @ (/),
+# @home and @gnu (compress=zstd) mounted where the guest has them (guix15-bios).
 # Beyond nixos2605's tests, a Guix-store-like tree (mtime 1, modes
 # 0444/0555, directories 0555, a .links directory hard-linking every file)
 # and a copy of a part of the guest's own /gnu/store, whose hard links,
@@ -384,7 +385,18 @@ res LIMIT "Extended attributes, POSIX ACLs and file capabilities" "Guix System 1
 res LIMIT "SELinux labels" "Guix System 1.5.0 here has no SELinux or AppArmor labels on disk"
 res LIMIT "Birth times" "$FS keeps them, Linux can't set them (BACKOTTER.md)"
 [ $PROJID = 0 ] && res LIMIT "Linux project IDs" "the guest's $FS root has none: chattr -p refused ($(head -1 $L/projid.err))"
-[ $FS = ext4 ] && res LIMIT "Whole-system restore (UEFI GRUB, vfat ESP, ext4 /, swap)" "out of scope: whole-disk"
+# guix15-lvm's ext4 / is an LV of guixvg on LUKS1, guix15-zfs's has a ZFS pool beside it
+# (/home, /data, imported by its zfs service): each its own line, as limits.json keys them.
+if [ $FS = ext4 ]; then
+    case $ROOTDEV in
+    /dev/mapper/*) res LIMIT "Whole-system restore (UEFI GRUB opening LUKS1, LVM with ext4 / and XFS /home, swap)" "out of scope: whole-disk" ;;
+    *) if [ -n "$(zpool list -H -o name 2>/dev/null)" ]; then
+           res LIMIT "Whole-system restore (UEFI GRUB, vfat ESP, ext4 /, a ZFS pool for /home and /data, swap)" "out of scope: whole-disk"
+       else
+           res LIMIT "Whole-system restore (UEFI GRUB, vfat ESP, ext4 /, swap)" "out of scope: whole-disk"
+       fi ;;
+    esac
+fi
 # guix15-bios boots by BIOS; guix15-luks, the other Btrfs one, by UEFI with / on LUKS1.
 [ $FS = btrfs ] && [ ! -d /sys/firmware/efi ] && res LIMIT "Whole-system restore (BIOS GRUB on GPT, Btrfs / with @, @home, @gnu, swap)" "out of scope: whole-disk"
 [ $FS = btrfs ] && [ -d /sys/firmware/efi ] && res LIMIT "Whole-system restore (UEFI GRUB opening LUKS1, Btrfs / with @, @home, @gnu, swap)" "out of scope: whole-disk"

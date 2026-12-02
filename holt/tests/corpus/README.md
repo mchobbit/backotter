@@ -210,7 +210,22 @@ luksFormat a volume key of load's, then `bko-holt luks1-digest` sets the
 volume key digest's iterations to the source's 394795; it makes the three
 subvolumes on /dev/mapper/cryptroot, and at boot only the `Guix` NVRAM
 entry (grubx64.efi's prefix names the volume, `(cryptouuid/...)`, not a
-partition number).  oi2610
+partition number).  guix15-lvm and guix15-zfs (`make-guix.sh guix15-lvm`,
+`guix15-zfs`: the same Guix 1.5.0, UEFI; guix15-lvm a LUKS1 `cryptroot`
+holding LVM, VG guixvg with an ext4 / and an XFS /home; guix15-zfs an ext4 /
+and a ZFS pool guixzfs on a fourth partition for /home and /data, which the
+guest's own `zfs` Shepherd service imports; docs/design/guix.md "guix15-lvm
+and guix15-zfs"), built on 2026-12-01 and moved to the channel's head by
+vm-update, were added on 2026-12-02 from dumps of the live published
+guests on czerny (run `gxnew2`, the static bko-holt 0.2.6 of holt-bin,
+`8d6c4c2f...`; the images' sha256 the same before and after; their
+provenance.tsv written by hand, as gentoo's), before any HoltTest1 run of
+either.  guix15-lvm's golden plan makes LUKS1 again as guix15-luks's does
+(`luks1-digest` for the source's 452753), then the PV and VG with the
+source's ids (`pvcreate --uuid`, `vgcfgrestore`), which grubx64.efi's
+prefix, `(lvmid/VG-UUID/LV-UUID)`, names; guix15-zfs's makes the pool with
+the source's features and GUID and exports it at close.  Both boot stages
+make only the `Guix` NVRAM entry.  oi2610
 (`make-openindiana.sh oi2610`: OpenIndiana Hipster 2026.10 from its text
 ISO by its own text installer, driven over the console; UEFI, the whole
 disk from `zpool create -B`: a 256 MiB ESP nothing mounts, rpool with the
@@ -923,7 +938,16 @@ identifiers didn't either); they never left cinqcent.  So did guix15-luks
 115 of its 120 strings (the guest's console-passphrase among them) and the
 raw dump's identifiers, cinqcent with 116 of its 121, the Mac with the git
 e-mail, 0 findings (its plan scanned too), the same sha256 from both builds
-(src.json `8353b2cf...`).
+(src.json `8353b2cf...`).  So did guix15-lvm and guix15-zfs (2026-12-02),
+built twice from a private directory on czerny
+(/bkoscratch/holt-warm/gxreg-raw, its warm holt build of HEAD's holt/ at
+/bkoscratch/holt-warm/gxreg): czerny with 116 of its 121 strings and the
+raw dumps' identifiers, chopin with 125 of its 130, cinqcent with 124 of
+its 129, cage with 116 of its 121, choubox with 93 of its 97, the Mac with
+the git e-mail, 0 findings (their plans scanned too), and a check on czerny
+of both src.json for guix15-lvm's and guix15-luks's console-passphrase:
+none; the same sha256 from both builds (src.json `9691ec11...` and
+`ff5ea8db...`, index.tsv `d70aed33...`).
 
 ## The golden plans
 

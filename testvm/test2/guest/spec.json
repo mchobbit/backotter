@@ -1354,6 +1354,60 @@
    },
    "notes": "docs/design/guix.md guix15-luks: Guix System 1.5.0, UEFI without Secure Boot, GPT ESP /boot/efi + swap + LUKS1 cryptroot holding Btrfs guixroot with @, @home and @gnu, as Guix's installer encrypts (GRUB opens the volume, then the initrd: vm-update types console-passphrase at both prompts).  The same updater and rules as guix15 (K-none, B-none: its notes say why).  established false until its first GuestTest2 run"
   },
+  "guix15-lvm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/guix.md guix15-lvm and guix15-zfs: Guix System 1.5.0, UEFI without Secure Boot, GPT ESP /boot/efi + swap + LUKS1 cryptroot (as guix15-luks's) holding LVM VG guixvg: LV root ext4 / and LV home XFS /home (lvm-device-mapping in config.scm's mapped-devices); GRUB opens the volume (prefix (lvmid/VG/LV)/boot/grub), then the initrd: vm-update types console-passphrase at both prompts.  The same updater and rules as guix15 (K-none, B-none: its notes say why).  established false until its first GuestTest2 run"
+  },
+  "guix15-zfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/guix.md guix15-lvm and guix15-zfs: Guix System 1.5.0, UEFI without Secure Boot, GPT ESP /boot/efi + swap + ext4 / + a ZFS pool guixzfs on vda4 (guixzfs/home at /home, guixzfs/data at /data, guixzfs/data/projects), imported and mounted by config.scm's one-shot Shepherd service zfs (Guix has no zfs-service-type); kernel linux-libre-lts, the zfs package's #:linux, its module built in the guest (zfs is #:substitutable? #f, so in-guest.sh#Guix's hold leaves zfs-* out).  The same updater and rules as guix15 (K-none, B-none: its notes say why); a reconfigure that moves zfs or linux-libre-lts builds zfs in the guest, so its update is the longest Guix one.  established false until its first GuestTest2 run"
+  },
   "guix15-bios": {
    "kind": "ssh",
    "plat": "linux",

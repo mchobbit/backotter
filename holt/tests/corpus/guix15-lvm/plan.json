@@ -1,0 +1,1297 @@
+{
+  "format": "bko-holt-plan",
+  "schema": 1,
+  "version": "VERSION",
+  "generated": "GENERATED",
+  "dry_run": false,
+  "ok": false,
+  "exit": 4,
+  "plan_sha256": "PLAN_SHA256",
+  "layout": {
+    "path": "layout.json",
+    "sha256": "9691ec11e82e2cc839d857e478751ef5792e593cc80289baab2038ce826fa47e"
+  },
+  "args": ["load", "layout.json", "--map", "vda=sdq", "--repo", "/srv/bko-repo", "--json"],
+  "source": {
+    "hostname": "host-1",
+    "os": {
+      "id": "guix",
+      "version_id": null,
+      "name": "Guix System"
+    },
+    "family": "linux",
+    "arch": "x86_64",
+    "boot_mode": "uefi",
+    "loader": "grub",
+    "generated": "2026-12-01T23:10:07Z",
+    "dmi_uuid": null,
+    "reformat_possible": false
+  },
+  "here": {
+    "dmi_uuid": null,
+    "boot_mode": "bios",
+    "efivars": false,
+    "arch": "x86_64",
+    "privileged": true,
+    "same_machine": false
+  },
+  "disks": [
+    {
+      "source": {
+        "name": "vda",
+        "size_bytes": 21474836480,
+        "model": null,
+        "serial": null,
+        "wwid": null,
+        "sector": 512,
+        "table": "gpt",
+        "mounts": ["/", "/home", "/boot/efi"],
+        "largest": {
+          "partition": "vda3",
+          "size_bytes": 18788384768,
+          "holds": "LUKS1, LVM",
+          "mount": "/",
+          "used_bytes": 4383035392
+        }
+      },
+      "target": {
+        "node": "sdq",
+        "path": "/dev/sdq",
+        "by_id": null,
+        "size_bytes": 21474836480,
+        "model": null,
+        "serial": null,
+        "wwid": null,
+        "sector": 512,
+        "transport": null,
+        "removable": false,
+        "matched_by": "map",
+        "same_identity": false,
+        "blank": true,
+        "contents": [],
+        "ours": false,
+        "recorded": false,
+        "erase": false,
+        "will_erase": true,
+        "writes": ["partition", "assemble", "format"],
+        "size": null
+      }
+    }
+  ],
+  "candidates": [
+    {
+      "node": "sdq",
+      "path": "/dev/sdq",
+      "by_id": null,
+      "size_bytes": 21474836480,
+      "model": null,
+      "serial": null,
+      "wwid": null,
+      "sector": 512,
+      "transport": null,
+      "removable": false,
+      "serial_shared": false,
+      "target_of": "vda",
+      "ours": false,
+      "blank": true,
+      "contents": [],
+      "refused": null,
+      "erase_needed": false,
+      "sizes": [
+        {
+          "source": "vda",
+          "verdict": "same",
+          "fit_pct": null,
+          "change_pct": null,
+          "partition": "vda3",
+          "mount": "/",
+          "old_bytes": 18788384768,
+          "new_bytes": null,
+          "used_bytes": 4383035392,
+          "margin_bytes": null,
+          "needed_bytes": null,
+          "most_bytes": null,
+          "data_fits": null,
+          "reason": null,
+          "grow": null,
+          "why": null
+        }
+      ]
+    }
+  ],
+  "erase": [],
+  "keys": [
+    {
+      "group": "cryptroot",
+      "kind": "luks",
+      "names": ["cryptroot"],
+      "devices": ["vda3"],
+      "holds": ["/", "/home"],
+      "unlock": "passphrase",
+      "given": false,
+      "new_ok": true,
+      "min_bytes": 1,
+      "max_bytes": 512,
+      "shared_at_boot": false
+    }
+  ],
+  "tokens": [],
+  "reformat": [],
+  "fit": [],
+  "problems": [
+    {
+      "code": "key_needed",
+      "text": "cryptroot: give its new passphrase with --key-file cryptroot=FILE",
+      "name": "cryptroot",
+      "group": "cryptroot",
+      "kind": "luks"
+    },
+    {
+      "code": "password_needed",
+      "text": "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)"
+    }
+  ],
+  "notes": [
+    {
+      "code": "other",
+      "text": "Guix System: each generation's kernel and initrd are store items, restored with /, where grub.cfg names them; nothing to rebuild"
+    },
+    {
+      "code": "other",
+      "text": "Guix System: UEFI GRUB's EFI image came back with the ESP, and grub.cfg (which names each generation's kernel and initrd in the store) with /; only the boot entry is made, and the image's prefix set to /boot's partition number where it names one"
+    }
+  ],
+  "stages": [
+    {
+      "name": "partition",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["wipefs", "--all", "/dev/sdq"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vda -> /dev/sdq: clear the old table and signatures",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=1M", "count=4", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "/dev/sdq: its first 4 MiB zeroed, and its last 1 MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "n=$(blockdev --getsz /dev/sdq) && dd if=/dev/zero of=/dev/sdq bs=512 seek=$((n - 2048)) count=2048 conv=fsync"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "note",
+          "argv": [],
+          "env": [],
+          "why": "the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=2048", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vda1: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=1048576", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=1050624", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vda2: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=5242880", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=5244928", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vda3: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=41938944", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["udevadm", "settle"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "udev done with /dev/sdq before sfdisk takes it",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["sfdisk", "--wipe", "always", "--wipe-partitions", "always", "/dev/sdq"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": "label: gpt\nlabel-id: bc000000-0000-4000-8000-000000000001\nunit: sectors\nsector-size: 512\ntable-length: 128\nfirst-lba: 2048\nlast-lba: 41943006\n\n/dev/sdq1 : start=2048, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=BC000000-0000-4000-8000-000000000002, name=\"esp\"\n/dev/sdq2 : start=1050624, size=4194304, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, uuid=BC000000-0000-4000-8000-000000000003, name=\"swap\"\n/dev/sdq3 : start=5244928, size=36696064, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=BC000000-0000-4000-8000-000000000005, name=\"label1\"\n",
+          "stdin_bytes": 559,
+          "stdin_sha256": "7894eb4e3b9a9b93879b6f8d57ae5f7902bcf44a837bbb78187889eb6891a8c9",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["udevadm", "settle"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "assemble",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "-m", "700", "/run/bko-holt/keys"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "dd",
+            "if=/dev/urandom",
+            "of=/run/bko-holt/keys/cryptroot.volume-key",
+            "bs=64",
+            "count=1",
+            "status=none"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "LUKS1 on /dev/sdq3: a volume key for luksFormat, so that its digest can be made with the source's 452753 iterations; removed once it is",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "cryptsetup",
+            "luksFormat",
+            "--batch-mode",
+            "--type=luks1",
+            "--volume-key-file=/run/bko-holt/keys/cryptroot.volume-key",
+            "--cipher=aes-xts-plain64",
+            "--key-size=512",
+            "--hash=sha256",
+            "--offset=4096",
+            "--pbkdf-force-iterations=7598376",
+            "--uuid=bc000000-0000-4000-8000-000000000006",
+            "/dev/sdq3"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "LUKS1 on /dev/sdq3: asks for the new passphrase",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["bko-holt", "luks1-digest", "/dev/sdq3", "/run/bko-holt/keys/cryptroot.volume-key", "452753"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "LUKS1 on /dev/sdq3: the volume key digest with the source's 452753 iterations (luksFormat's own count is 1000)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["rm", "-f", "/run/bko-holt/keys/cryptroot.volume-key"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["cryptsetup", "open", "/dev/sdq3", "cryptroot"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "-m", "700", "/run/bko-holt/lvm"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "write",
+          "argv": [],
+          "env": [],
+          "why": "volume group guixvg: its metadata, for pvcreate and vgcfgrestore",
+          "path": "/run/bko-holt/lvm/guixvg.vg",
+          "dev": null,
+          "stdin": "guixvg {\n\tid = \"bkoLVM-0000-0000-0000-0000-0000-000002\"\n\tseqno = 3\n\tformat = \"lvm2\"\n\tstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\n\tflags = []\n\textent_size = 8192\n\tmax_lv = 0\n\tmax_pv = 0\n\tmetadata_copies = 0\n\tphysical_volumes {\n\t\tpv0 {\n\t\t\tid = \"bkoLVM-0000-0000-0000-0000-0000-000001\"\n\t\t\tdevice = \"/dev/mapper/cryptroot\"\n\t\t\tstatus = [\"ALLOCATABLE\"]\n\t\t\tflags = []\n\t\t\tdev_size = 36691968\n\t\t\tpe_start = 2048\n\t\t\tpe_count = 4478\n\t\t}\n\t}\n\tlogical_volumes {\n\t\troot {\n\t\t\tid = \"bkoLVM-0000-0000-0000-0000-0000-000003\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\tcreation_host = \"gnu\"\n\t\t\tcreation_time = 1796161740\n\t\t\tsegment_count = 1\n\t\t\tsegment1 {\n\t\t\t\tstart_extent = 0\n\t\t\t\textent_count = 2560\n\t\t\t\ttype = \"striped\"\n\t\t\t\tstripe_count = 1\n\t\t\t\tstripes = [\"pv0\", 0]\n\t\t\t}\n\t\t}\n\t\thome {\n\t\t\tid = \"bkoLVM-0000-0000-0000-0000-0000-000004\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\tcreation_host = \"gnu\"\n\t\t\tcreation_time = 1796161740\n\t\t\tsegment_count = 1\n\t\t\tsegment1 {\n\t\t\t\tstart_extent = 0\n\t\t\t\textent_count = 1024\n\t\t\t\ttype = \"striped\"\n\t\t\t\tstripe_count = 1\n\t\t\t\tstripes = [\"pv0\", 2560]\n\t\t\t}\n\t\t}\n\t}\n}\ncontents = \"Text Format Volume Group\"\nversion = 1\ndescription = \"made by bko-holt load from a bko-holt dump\"\ncreation_host = \"gnu\"\ncreation_time = 1796161740\n",
+          "stdin_bytes": 1259,
+          "stdin_sha256": "f7ab30a856c4101e39c0177996b060402e9d778c7e33bb6853961add6da70326",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "pvcreate",
+            "--devicesfile",
+            "",
+            "--devices",
+            "/dev/mapper/cryptroot",
+            "--uuid",
+            "bkoLVM-0000-0000-0000-0000-0000-000001",
+            "--restorefile",
+            "/run/bko-holt/lvm/guixvg.vg",
+            "/dev/mapper/cryptroot"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "vgcfgrestore",
+            "--devicesfile",
+            "",
+            "--devices",
+            "/dev/mapper/cryptroot",
+            "--file",
+            "/run/bko-holt/lvm/guixvg.vg",
+            "guixvg"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "vgchange",
+            "--devicesfile",
+            "",
+            "--devices",
+            "/dev/mapper/cryptroot",
+            "--activate",
+            "y",
+            "guixvg"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "format",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.fat",
+            "-F",
+            "32",
+            "-i",
+            "BC000001",
+            "-n",
+            "ESP",
+            "-S",
+            "512",
+            "-s",
+            "8",
+            "-f",
+            "2",
+            "-R",
+            "32",
+            "-h",
+            "2048",
+            "-M",
+            "0xf8",
+            "/dev/sdq1"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vda1: vfat \"ESP\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq1",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mkswap",
+            "-U",
+            "bc000000-0000-4000-8000-000000000004",
+            "-L",
+            "swap",
+            "--pagesize",
+            "4096",
+            "/dev/sdq2"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vda2: swap \"swap\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq2",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mke2fs",
+            "-F",
+            "-q",
+            "-t",
+            "ext4",
+            "-O",
+            "none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum",
+            "-U",
+            "bc000000-0000-4000-8000-000000000007",
+            "-L",
+            "root",
+            "-b",
+            "4096",
+            "-I",
+            "256",
+            "-N",
+            "655360",
+            "-g",
+            "32768",
+            "-G",
+            "16",
+            "-E",
+            "hash_seed=bc000000-0000-4000-8000-000000000008,desc_size=64,resize=2151677952",
+            "/dev/mapper/guixvg-root",
+            "10485760k"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "dm-1: ext4 \"root\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["tune2fs", "-r", "131072", "/dev/mapper/guixvg-root"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/mapper/guixvg-root",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.xfs",
+            "-f",
+            "-m",
+            "crc=1,finobt=1,rmapbt=1,reflink=1,inobtcount=1,bigtime=1,uuid=bc000000-0000-4000-8000-000000000009,metadir=0",
+            "-i",
+            "sparse=1,nrext64=1,size=512,exchange=0,maxpct=25",
+            "-n",
+            "ftype=1,size=4096,parent=0",
+            "-b",
+            "size=4096",
+            "-s",
+            "size=512",
+            "-d",
+            "size=4294967296,agsize=1073741824",
+            "-l",
+            "lazy-count=1,size=67108864",
+            "-L",
+            "home",
+            "/dev/mapper/guixvg-home"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "dm-2: xfs \"home\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/mapper/guixvg-home",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "mount",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "ext4", "-o", "defaults", "/dev/mapper/guixvg-root", "/mnt/bko-target"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/home"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "xfs", "-o", "defaults", "/dev/mapper/guixvg-home", "/mnt/bko-target/home"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/boot/efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "vfat", "-o", "tz=UTC", "/dev/sdq1", "/mnt/bko-target/boot/efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "tz=UTC: the source's vfat kept /boot/efi's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "restore",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": [
+            "rustic-bko",
+            "--repository",
+            "/srv/bko-repo",
+            "--json-progress",
+            "--progress-interval",
+            "1s",
+            "restore",
+            "--numeric-id",
+            "--glob",
+            "!/.bko-holt/luks-headers/**",
+            "--glob",
+            "!/.bko-holt/luks-headers",
+            "--glob",
+            "!/.bko-holt/system.json",
+            "--glob",
+            "!/.bko-holt",
+            "latest",
+            "/mnt/bko-target"
+          ],
+          "env": [
+            ["LC_ALL", "C"],
+            ["RUSTIC_STRICT_EXIT", "true"]
+          ],
+          "why": "snapshot latest of /srv/bko-repo, with BackOtter's restore flags",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": true
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z > /run/bko-holt/atimes.before"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the atimes the restore set, for boot to put back after its reads",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "boot",
+      "commands": [
+        {
+          "kind": "note",
+          "argv": [],
+          "env": [],
+          "why": "refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the restored atimes (the restore stage lists them), to put back after this stage's reads",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "rm -rf /run/bko-holt/lvm-devices; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the restored LVM devices file, kept",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "--rbind", "--make-rslave", "/dev", "/mnt/bko-target/dev"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "--rbind", "--make-rslave", "/proc", "/mnt/bko-target/proc"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "--rbind", "--make-rslave", "/sys", "/mnt/bko-target/sys"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "--rbind", "--make-rslave", "/run", "/mnt/bko-target/run"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["bko-holt", "efi-dedupe", "/dev/sdq", "1", "\\EFI\\Guix\\grubx64.efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "NVRAM's entries for this partition and loader, from an earlier restore here, deleted",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "efibootmgr",
+            "--quiet",
+            "--create",
+            "--disk",
+            "/dev/sdq",
+            "--part",
+            "1",
+            "--label",
+            "Guix",
+            "--loader",
+            "\\EFI\\Guix\\grubx64.efi"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["bko-holt", "log-copy", "/mnt/bko-target", "/mnt/bko-target/var/log/bko-holt"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "this restore's log, on the restored system",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["umount", "--recursive", "/mnt/bko-target/run"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["umount", "--recursive", "/mnt/bko-target/sys"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["umount", "--recursive", "/mnt/bko-target/proc"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["umount", "--recursive", "/mnt/bko-target/dev"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the restored LVM devices file, put back",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bash",
+            "-c",
+            "find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | \\\n             while IFS=$'\\t' read -r -d '' a p; do [ -L \"$p\" ] || [ -e \"$p\" ] || continue; touch -a -h -d \"@$a\" -- \"$p\" 2>/dev/null || { [ ! -L \"$p\" ] && lsattr -d -- \"$p\" 2>/dev/null | cut -d' ' -f1 | grep -q i && { chattr -i -- \"$p\"; touch -a -h -d \"@$a\" -- \"$p\"; chattr +i -- \"$p\"; }; }; done"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the atimes this stage's reads changed, put back",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "close",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["umount", "--recursive", "/mnt/bko-target"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "me=$(readlink /proc/self/ns/mnt); seen=\" $me \"; at() { awk -v t=/mnt/bko-target '{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'; }; for f in /proc/[0-9]*/mountinfo; do grep -q '/mnt/bko-target[ /]' \"$f\" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; echo \"unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))\"; for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; done; awk '{ for (i = 7; i < NF; i++) if ($i == \"-\") { if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break } }' /proc/self/mountinfo | while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; echo \"unmounting /mnt/bko-target in $ns (bound at $b)\"; for m in $ms; do nsenter --mount=\"$b\" umount --recursive \"$m\" || true; done; done"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "other mount namespaces' copies of the target's mounts",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "i=0; until udevadm settle; vgchange --devicesfile '' --devices /dev/mapper/cryptroot --activate n guixvg; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "i=0; until udevadm settle; cryptsetup close cryptroot; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    }
+  ],
+  "text": "# bko-holt load plan for layout.json\n# Source: host-1, Guix System, UEFI boot with grub, dumped 2026-12-01T23:10:07Z\n#\n# Disks:\n#   vda (20 GiB) -> /dev/sdq\n#\n# Notes:\n#   - Guix System: each generation's kernel and initrd are store items, restored with /, where grub.cfg names them; nothing to rebuild\n#   - Guix System: UEFI GRUB's EFI image came back with the ESP, and grub.cfg (which names each generation's kernel and initrd in the store) with /; only the boot entry is made, and the image's prefix set to /boot's partition number where it names one\n\n# ---- partition ----\n# vda -> /dev/sdq: clear the old table and signatures\nwipefs --all /dev/sdq\n# /dev/sdq: its first 4 MiB zeroed, and its last 1 MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)\ndd if=/dev/zero of=/dev/sdq bs=1M count=4 conv=fsync\nsh -c 'n=$(blockdev --getsz /dev/sdq) && dd if=/dev/zero of=/dev/sdq bs=512 seek=$((n - 2048)) count=2048 conv=fsync'\n# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)\n# vda1: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=2048 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=1048576 count=2048 conv=fsync\n# vda2: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=1050624 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=5242880 count=2048 conv=fsync\n# vda3: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=5244928 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=41938944 count=2048 conv=fsync\n# udev done with /dev/sdq before sfdisk takes it\nudevadm settle\nsfdisk --wipe always --wipe-partitions always /dev/sdq <<'EOF'\nlabel: gpt\nlabel-id: bc000000-0000-4000-8000-000000000001\nunit: sectors\nsector-size: 512\ntable-length: 128\nfirst-lba: 2048\nlast-lba: 41943006\n\n/dev/sdq1 : start=2048, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=BC000000-0000-4000-8000-000000000002, name=\"esp\"\n/dev/sdq2 : start=1050624, size=4194304, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, uuid=BC000000-0000-4000-8000-000000000003, name=\"swap\"\n/dev/sdq3 : start=5244928, size=36696064, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=BC000000-0000-4000-8000-000000000005, name=\"label1\"\nEOF\nudevadm settle\n\n# ---- assemble ----\nmkdir -p -m 700 /run/bko-holt/keys\n# LUKS1 on /dev/sdq3: a volume key for luksFormat, so that its digest can be made with the source's 452753 iterations; removed once it is\ndd if=/dev/urandom of=/run/bko-holt/keys/cryptroot.volume-key bs=64 count=1 status=none\n# LUKS1 on /dev/sdq3: asks for the new passphrase\ncryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file=/run/bko-holt/keys/cryptroot.volume-key --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=7598376 --uuid=bc000000-0000-4000-8000-000000000006 /dev/sdq3\n# LUKS1 on /dev/sdq3: the volume key digest with the source's 452753 iterations (luksFormat's own count is 1000)\nbko-holt luks1-digest /dev/sdq3 /run/bko-holt/keys/cryptroot.volume-key 452753\nrm -f /run/bko-holt/keys/cryptroot.volume-key\ncryptsetup open /dev/sdq3 cryptroot\nmkdir -p -m 700 /run/bko-holt/lvm\n# volume group guixvg: its metadata, for pvcreate and vgcfgrestore\ncat > /run/bko-holt/lvm/guixvg.vg <<'EOF'\nguixvg {\n\tid = \"bkoLVM-0000-0000-0000-0000-0000-000002\"\n\tseqno = 3\n\tformat = \"lvm2\"\n\tstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\n\tflags = []\n\textent_size = 8192\n\tmax_lv = 0\n\tmax_pv = 0\n\tmetadata_copies = 0\n\tphysical_volumes {\n\t\tpv0 {\n\t\t\tid = \"bkoLVM-0000-0000-0000-0000-0000-000001\"\n\t\t\tdevice = \"/dev/mapper/cryptroot\"\n\t\t\tstatus = [\"ALLOCATABLE\"]\n\t\t\tflags = []\n\t\t\tdev_size = 36691968\n\t\t\tpe_start = 2048\n\t\t\tpe_count = 4478\n\t\t}\n\t}\n\tlogical_volumes {\n\t\troot {\n\t\t\tid = \"bkoLVM-0000-0000-0000-0000-0000-000003\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\tcreation_host = \"gnu\"\n\t\t\tcreation_time = 1796161740\n\t\t\tsegment_count = 1\n\t\t\tsegment1 {\n\t\t\t\tstart_extent = 0\n\t\t\t\textent_count = 2560\n\t\t\t\ttype = \"striped\"\n\t\t\t\tstripe_count = 1\n\t\t\t\tstripes = [\"pv0\", 0]\n\t\t\t}\n\t\t}\n\t\thome {\n\t\t\tid = \"bkoLVM-0000-0000-0000-0000-0000-000004\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\tcreation_host = \"gnu\"\n\t\t\tcreation_time = 1796161740\n\t\t\tsegment_count = 1\n\t\t\tsegment1 {\n\t\t\t\tstart_extent = 0\n\t\t\t\textent_count = 1024\n\t\t\t\ttype = \"striped\"\n\t\t\t\tstripe_count = 1\n\t\t\t\tstripes = [\"pv0\", 2560]\n\t\t\t}\n\t\t}\n\t}\n}\ncontents = \"Text Format Volume Group\"\nversion = 1\ndescription = \"made by bko-holt load from a bko-holt dump\"\ncreation_host = \"gnu\"\ncreation_time = 1796161740\nEOF\npvcreate --devicesfile '' --devices /dev/mapper/cryptroot --uuid bkoLVM-0000-0000-0000-0000-0000-000001 --restorefile /run/bko-holt/lvm/guixvg.vg /dev/mapper/cryptroot\nvgcfgrestore --devicesfile '' --devices /dev/mapper/cryptroot --file /run/bko-holt/lvm/guixvg.vg guixvg\nvgchange --devicesfile '' --devices /dev/mapper/cryptroot --activate y guixvg\n\n# ---- format ----\n# vda1: vfat \"ESP\"\nmkfs.fat -F 32 -i BC000001 -n ESP -S 512 -s 8 -f 2 -R 32 -h 2048 -M 0xf8 /dev/sdq1\n# check: /dev/sdq1 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)\n# vda2: swap \"swap\"\nmkswap -U bc000000-0000-4000-8000-000000000004 -L swap --pagesize 4096 /dev/sdq2\n# check: /dev/sdq2 is swap with the source's UUID, label and page size (read back by bko-holt's own probe)\n# dm-1: ext4 \"root\"\nmke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000007 -L root -b 4096 -I 256 -N 655360 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000008,desc_size=64,resize=2151677952 /dev/mapper/guixvg-root 10485760k\ntune2fs -r 131072 /dev/mapper/guixvg-root\n# check: /dev/mapper/guixvg-root is ext4 with the source's features (read back by bko-holt's own probe)\n# dm-2: xfs \"home\"\nmkfs.xfs -f -m crc=1,finobt=1,rmapbt=1,reflink=1,inobtcount=1,bigtime=1,uuid=bc000000-0000-4000-8000-000000000009,metadir=0 -i sparse=1,nrext64=1,size=512,exchange=0,maxpct=25 -n ftype=1,size=4096,parent=0 -b size=4096 -s size=512 -d size=4294967296,agsize=1073741824 -l lazy-count=1,size=67108864 -L home /dev/mapper/guixvg-home\n# check: /dev/mapper/guixvg-home is xfs with the source's features (read back by bko-holt's own probe)\n\n# ---- mount ----\nmkdir -p /mnt/bko-target\nmount -t ext4 -o defaults /dev/mapper/guixvg-root /mnt/bko-target\nmkdir -p /mnt/bko-target/home\nmount -t xfs -o defaults /dev/mapper/guixvg-home /mnt/bko-target/home\nmkdir -p /mnt/bko-target/boot/efi\n# tz=UTC: the source's vfat kept /boot/efi's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount\nmount -t vfat -o tz=UTC /dev/sdq1 /mnt/bko-target/boot/efi\n\n# ---- restore ----\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n# the atimes the restore set, for boot to put back after its reads\nsh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '\\''%A@\\t%p\\0'\\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before'\n\n# ---- boot ----\n# refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)\n# the restored atimes (the restore stage lists them), to put back after this stage's reads\nsh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '\\''%A@\\t%p\\0'\\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'\n# the restored LVM devices file, kept\nsh -c 'rm -rf /run/bko-holt/lvm-devices; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent; }'\nmount --rbind --make-rslave /dev /mnt/bko-target/dev\nmount --rbind --make-rslave /proc /mnt/bko-target/proc\nmount --rbind --make-rslave /sys /mnt/bko-target/sys\nmount --rbind --make-rslave /run /mnt/bko-target/run\n# NVRAM's entries for this partition and loader, from an earlier restore here, deleted\nbko-holt efi-dedupe /dev/sdq 1 '\\EFI\\Guix\\grubx64.efi'\nefibootmgr --quiet --create --disk /dev/sdq --part 1 --label Guix --loader '\\EFI\\Guix\\grubx64.efi'\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\numount --recursive /mnt/bko-target/run\numount --recursive /mnt/bko-target/sys\numount --recursive /mnt/bko-target/proc\numount --recursive /mnt/bko-target/dev\n# the restored LVM devices file, put back\nsh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm; }'\n# the atimes this stage's reads changed, put back\nbash -c 'find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '\\''%A@\\t%p\\0'\\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | \\\n             while IFS=$'\\''\\t'\\'' read -r -d '\\'''\\'' a p; do [ -L \"$p\" ] || [ -e \"$p\" ] || continue; touch -a -h -d \"@$a\" -- \"$p\" 2>/dev/null || { [ ! -L \"$p\" ] && lsattr -d -- \"$p\" 2>/dev/null | cut -d'\\'' '\\'' -f1 | grep -q i && { chattr -i -- \"$p\"; touch -a -h -d \"@$a\" -- \"$p\"; chattr +i -- \"$p\"; }; }; done'\n\n# ---- close ----\numount --recursive /mnt/bko-target\n# other mount namespaces' copies of the target's mounts\nsh -c 'me=$(readlink /proc/self/ns/mnt); seen=\" $me \"; at() { awk -v t=/mnt/bko-target '\\''{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'\\''; }; for f in /proc/[0-9]*/mountinfo; do grep -q '\\''/mnt/bko-target[ /]'\\'' \"$f\" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; echo \"unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))\"; for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; done; awk '\\''{ for (i = 7; i < NF; i++) if ($i == \"-\") { if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break } }'\\'' /proc/self/mountinfo | while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; echo \"unmounting /mnt/bko-target in $ns (bound at $b)\"; for m in $ms; do nsenter --mount=\"$b\" umount --recursive \"$m\" || true; done; done'\nsh -c 'i=0; until udevadm settle; vgchange --devicesfile '\\'''\\'' --devices /dev/mapper/cryptroot --activate n guixvg; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done'\nsh -c 'i=0; until udevadm settle; cryptsetup close cryptroot; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done'\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
+}
+

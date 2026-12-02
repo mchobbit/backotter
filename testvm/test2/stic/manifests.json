@@ -773,6 +773,40 @@
    ],
    "notes": "guix15/inner.sh, shared with guix15 and guix15-bios (its check.sh is guix15-bios's, but for the header); the guest boots with console-passphrase typed by vm-lib.sh's vm_boot (console-boot.py)"
   },
+  "guix15-lvm": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15-lvm/**",
+    "testvm/stictest1/guix15/inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15-lvm"
+   ],
+   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header); ext4 / on an LV like guix15's; the guest boots with console-passphrase typed by vm-lib.sh's vm_boot (console-boot.py)"
+  },
+  "guix15-zfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15-zfs/**",
+    "testvm/stictest1/guix15/inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15-zfs"
+   ],
+   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header); ext4 / like guix15's, its fixture on ext4 scratch disks: the guest's ZFS pool (/home, /data) isn't part of it"
+  },
   "haiku6": {
    "os": "haiku",
    "bins": [

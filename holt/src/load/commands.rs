@@ -6541,6 +6541,9 @@ impl Builder<'_> {
         } else if store.is_none() && self.mkinitrd_rh() {
             let cmds = self.mkinitrd_rh_initramfs(&t);
             out.extend(cmds);
+        } else if store.is_none() && self.mkinitrd_rh_images_of_dracut() {
+            let cmds = self.dracut_initrd_images(&t);
+            out.extend(cmds);
         } else if let Some(why) = self.no_initramfs_generator().filter(|_| store.is_none()) {
             self.problems.push(why);
         } else {
@@ -6798,7 +6801,7 @@ impl Builder<'_> {
                 // copy are grub2-install's, and install.sh's plain
                 // grub2-install is run by grub2-efi's next update.
                 if pclinuxos {
-                    self.notes.push(format!("PCLinuxOS: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one's prefix names /boot's partition by its old number); the boot entry is made by efibootmgr", n.grub));
+                    self.notes.push(format!("PCLinuxOS: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one's prefix names /boot's partition by its old number), without making a boot entry", n.grub));
                     if via_shim {
                         self.notes.push(format!("PCLinuxOS: the source booted through shim, which PCLinuxOS doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
                     }
@@ -7544,7 +7547,7 @@ impl Builder<'_> {
     /// grub.cfg remade with os-prober out of the way: in the rescue system
     /// it would find the rescue system's own disks and list them.
     pub(crate) fn remake_grub_cfg(&self, t: &str, out: &mut Vec<Cmd>) {
-        let (off, on) = super::qubes::os_prober_off(t);
+        let (off, on) = super::qubes::os_prober_off(t, self.is_pclinuxos());
         out.push(
             Cmd::new(&["sh", "-c", &off])
                 .why("os-prober off: it would list the rescue system's disks"),

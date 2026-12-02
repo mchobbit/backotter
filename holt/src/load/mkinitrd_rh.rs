@@ -7,9 +7,11 @@
 //! --reformat's rewrite has changed by then, and the drivers from the
 //! chroot's /sys, which is this machine's.  A / on LUKS, LVM or md is
 //! refused by name: the installer makes none, and no test has proven the
-//! image mkinitrd makes for one in the chroot.
+//! image mkinitrd makes for one in the chroot.  Where dracut made the images
+//! that boot (`PCLinuxOS`'s repository has it), each of its images is made
+//! again by dracut, under the name it has.
 
-use super::commands::{Builder, Cmd};
+use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE};
 use crate::boot::MKINITRD_RH;
 use crate::json::Value;
 use std::path::Path;
@@ -21,13 +23,30 @@ fn s(v: &Value, k: &str) -> Option<String> {
 /// `mkinitrd -f` for one kernel, `sh -c MKINITRD_ONE sh KVER`, as
 /// installkernel's bootloader-config runs it.  A kernel whose modules are
 /// gone (a removed one's directory with only depmod's indexes) keeps its
-/// restored image.
+/// restored image.  Nothing outside /boot may change, as the restored tree
+/// is the source's:
+/// - mkinitrd 6.0.93 unpacks the kbd package's delete.map.gz beside itself
+///   and then removes delete.map: the directory gets back the mtime it had,
+///   and a delete.map of the owner's is kept aside meanwhile;
+/// - what it runs writes the blkid cache, /etc/blkid/blkid.tab, anew with
+///   this machine's devices under their names here (seen on the pclinuxos
+///   guest; `BLKID_FILE` in the environment doesn't stop it), so an empty tmpfs
+///   is over /etc/blkid meanwhile.
 pub(crate) const MKINITRD_ONE: &str = "k=$1; [ -d \"/lib/modules/$k/kernel\" ] || { echo \"kernel $k has no modules: its restored /boot/initrd-$k.img stays\"; exit 0; }; \
-INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f \"$c\" ] || . \"$c\"; mkinitrd -f \"/boot/initrd-$k.img\" \"$k\" $INITRDOPTS";
+INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f \"$c\" ] || . \"$c\"; \
+m=/usr/lib/kbd/keymaps/i386/include/delete.map; w=; o=; \
+if [ -f \"$m.gz\" ]; then w=$(mktemp) && touch -r \"${m%/*}\" \"$w\" || exit; if [ -e \"$m\" ] || [ -L \"$m\" ]; then mv \"$m\" \"$m.bko-holt\" || exit; o=1; fi; fi; \
+b=; [ ! -d /etc/blkid ] || { mount -n -t tmpfs tmpfs /etc/blkid && b=1; }; \
+mkinitrd -f \"/boot/initrd-$k.img\" \"$k\" $INITRDOPTS; s=$?; \
+[ -z \"$b\" ] || umount -n /etc/blkid || umount -n -l /etc/blkid; \
+[ -z \"$o\" ] || mv -f \"$m.bko-holt\" \"$m\" || [ \"$s\" -ne 0 ] || s=1; \
+[ -z \"$w\" ] || { touch -r \"$w\" \"${m%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
-/// The kernels whose image load makes again: the dump's images mkinitrd
-/// made whose kernel has its modules; and (kernel, why) for those it
-/// leaves as restored.
+/// The kernels whose image load makes again: the dump's images the
+/// generator made (mkinitrd, or dracut where it made the ones that boot)
+/// whose kernel has its modules; and (kernel, why) for those it leaves as
+/// restored.  An image nobody could read is taken for mkinitrd's, which a
+/// kernel update runs.
 pub(crate) fn kernels(layout: &Value) -> (Vec<String>, Vec<(String, &'static str)>) {
     let arr = |p: &[&str]| -> Vec<Value> {
         layout
@@ -36,6 +55,10 @@ pub(crate) fn kernels(layout: &Value) -> (Vec<String>, Vec<(String, &'static str
             .cloned()
             .unwrap_or_default()
     };
+    let dracut = layout
+        .at(&["boot", "initramfs", "generator"])
+        .and_then(Value::as_str)
+        == Some("dracut");
     let installed = arr(&["boot", "kernels", "installed"]);
     let (mut made, mut kept) = (Vec::new(), Vec::new());
     for i in arr(&["boot", "initramfs", "mkinitrd_rh", "images"]) {
@@ -49,8 +72,12 @@ pub(crate) fn kernels(layout: &Value) -> (Vec<String>, Vec<(String, &'static str
                 kept.push((k, "isn't a kernel version's name"));
             }
             _ if !modules => kept.push((k, "has no modules in /lib/modules")),
-            Some("nash") | None => made.push(k),
+            Some("dracut") if dracut => made.push(k),
+            Some("nash") | None if !dracut => made.push(k),
+            Some("nash") => kept.push((k, "has an image mkinitrd made")),
+            None => kept.push((k, "has an image that couldn't be read")),
             Some("dracut") => kept.push((k, "has an image dracut made")),
+            Some(_) if dracut => kept.push((k, "has an image dracut didn't make")),
             Some(_) => kept.push((k, "has an image mkinitrd didn't make")),
         }
     }
@@ -184,6 +211,37 @@ impl Builder<'_> {
                 Cmd::new(&["chroot", t, "sh", "-c", MKINITRD_ONE, "sh", k]).why(format!(
                     "kernel {k}'s initramfs, as installkernel has mkinitrd make it"
                 ))
+            })
+            .collect()
+    }
+
+    /// Whether dracut made the `/boot/initrd-K.img` that boots, on a system
+    /// with Red Hat's mkinitrd.
+    pub(crate) fn mkinitrd_rh_images_of_dracut(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) == Some("dracut")
+            && !self
+                .layout
+                .arr(&["boot", "initramfs", "mkinitrd_rh", "images"])
+                .is_empty()
+    }
+
+    /// The boot stage's dracut there, one command per image it made: named,
+    /// as GRUB's entries name `initrd-K.img` (`PCLinuxOS`'s `10_linux` takes it
+    /// before `initramfs-K.img`, dracut's own name for a kernel's image).
+    pub(crate) fn dracut_initrd_images(&mut self, t: &str) -> Vec<Cmd> {
+        let (made, kept) = kernels(&self.layout.v);
+        for (k, why) in kept {
+            self.notes.push(format!(
+                "dracut: kernel {k} {why}; its restored image stays"
+            ));
+        }
+        if made.is_empty() {
+            self.problems.push("dracut: no kernel in /boot has an initrd-K.img that dracut made and modules to make it again from".into());
+        }
+        made.iter()
+            .map(|k| {
+                Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", k, &format!("/boot/initrd-{k}.img")])
+                    .why(format!("kernel {k}'s initramfs, under the name GRUB boots it by, with the restored image's modules and resume"))
             })
             .collect()
     }

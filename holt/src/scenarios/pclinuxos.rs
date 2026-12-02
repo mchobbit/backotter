@@ -461,6 +461,9 @@ fn pclinuxos_uefi() {
         .find("chroot /mnt/bko-target env LANG=C grub2-mkconfig -o /boot/grub2/grub.cfg\n")
         .expect(&bt);
     assert!(g < cp && cp < cfg, "{bt}");
+    // os-prober off by a true this tree has: /bin isn't a link to usr/bin.
+    let off = bt.find("f=/mnt/bko-target/usr/bin/true; [ -e \"$f\" ] || f=/mnt/bko-target/bin/true; mount --bind \"$f\" /mnt/bko-target/usr/bin/os-prober; }").expect(&bt);
+    assert!(cp < off && off < cfg, "{bt}");
     assert_eq!(bt.matches("grub2-install").count(), 1, "{bt}");
     for not in ["i386-pc", "install.sh", ".old", "initramfs-"] {
         assert!(!bt.contains(not), "{not}: {bt}");
@@ -474,6 +477,11 @@ fn pclinuxos_uefi() {
         notes.contains(&format!(
             "bootloader-config's .old copies in /boot (initrd-{KV_OLD}.img.old) came back as they were"
         )),
+        "{notes}"
+    );
+    // It has no NVRAM entry of its own, and no note says one is made.
+    assert!(
+        !bt.contains("--label pclinuxos") && !notes.contains("efibootmgr"),
         "{notes}"
     );
     assert!(!notes.contains("through shim"), "{notes}");
@@ -623,7 +631,14 @@ fn pclinuxos_with_dracut_beside_mkinitrd() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let bt = boot_stage(&b);
     check_mkinitrd(&bt, bt.find("grub2-install").expect(&bt));
-    // An owner who switched to dracut: its images, and its plain arm.
+    // An owner who switched to dracut: each of its images made again by
+    // dracut under the name GRUB boots it by, not as initramfs-K.img.
+    let dracut_one = |k: &str| {
+        format!(
+            "chroot /mnt/bko-target sh -c {} sh {k} /boot/initrd-{k}.img\n",
+            shell_quote(crate::load::commands::DRACUT_ONE_IMAGE)
+        )
+    };
     let (v, b) = of(
         images(pclinuxos_rpms(true), &[(KV_OLD, ""), (KV, "#!/bin/sh\n")])
             .with(&format!("lsinitrd /boot/initrd-{KV_OLD}.img"), lsinitrd)
@@ -635,11 +650,51 @@ fn pclinuxos_with_dracut_beside_mkinitrd() {
         "{}",
         evidence(&v)
     );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = boot_stage(&b);
+    let (x, y) = (
+        bt.find(&dracut_one(KV_OLD)).expect(&bt),
+        bt.find(&dracut_one(KV)).expect(&bt),
+    );
+    assert!(x < y && y < bt.find("grub2-install").expect(&bt), "{bt}");
+    assert!(
+        !bt.contains("initramfs-") && !bt.contains("mkinitrd") && !bt.contains("--kver"),
+        "{bt}"
+    );
+    // The running kernel's is dracut's, the older's mkinitrd's: that one
+    // stays.
+    let (v, b) = of(images(
+        pclinuxos_rpms(true),
+        &[(KV_OLD, "#!/bin/nash\n"), (KV, "#!/bin/sh\n")],
+    )
+    .with(&format!("lsinitrd /boot/initrd-{KV}.img"), lsinitrd));
+    assert_eq!(generator(&v), "dracut");
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
     let bt = boot_stage(&b);
     assert!(
-        bt.contains(&shell_quote(crate::load::commands::DRACUT_EACH_KERNEL))
-            && !bt.contains("mkinitrd"),
+        bt.contains(&dracut_one(KV)) && !bt.contains(&dracut_one(KV_OLD)),
         "{bt}"
+    );
+    assert!(
+        b.notes.iter().any(|n| *n
+            == format!(
+                "dracut: kernel {KV_OLD} has an image mkinitrd made; its restored image stays"
+            )),
+        "{:?}",
+        b.notes
+    );
+    // No modules for any of them: nothing to make, so a problem.
+    let mut gone = v.clone();
+    super::set_at(
+        &mut gone,
+        &["boot", "kernels", "installed"],
+        Value::Arr(vec![]),
+    );
+    assert!(
+        plan(&gone)
+            .problems
+            .iter()
+            .any(|p| p.starts_with("dracut: no kernel in /boot has an initrd-K.img")),
     );
     // One of each: the running kernel's decides, and the other's stays.
     let (v, b) = of(
@@ -854,38 +909,45 @@ fn fedora_corpus_plan_without_via_shim() {
     assert!(!boot_stage(&b).contains("grub2-install"));
 }
 
+/// `MKINITRD_ONE` run by sh over T as the chroot's /, after MKINITRD, which
+/// defines mkinitrd (and mount and umount, else no-ops): its exit and what
+/// it printed.
+fn run_mkinitrd_one(t: &Tree, k: &str, mkinitrd: &str) -> (Option<i32>, String) {
+    let mut script = MKINITRD_ONE.to_string();
+    for p in [
+        "/lib/modules/$k",
+        "/etc/sysconfig/installkernel",
+        "/usr/lib/kbd/",
+        "/etc/blkid",
+    ] {
+        assert!(script.contains(p), "{p}");
+        script = script.replace(p, &format!("{}{p}", t.root().display()));
+    }
+    let o = std::process::Command::new("sh")
+        .args([
+            "-c",
+            &format!("mount() {{ :; }}\numount() {{ :; }}\n{mkinitrd}\n{script}"),
+            "sh",
+            k,
+        ])
+        .output()
+        .unwrap();
+    (
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+    )
+}
+
 /// `MKINITRD_ONE`, run by sh over a fake tree: INITRDOPTS from installkernel
 /// last, word by word; none without the file; a kernel without modules left
 /// alone; mkinitrd's failure the script's.
 #[test]
 fn mkinitrd_one_runs() {
     let t = Tree::new("scn-mkinitrd-one");
-    let script = MKINITRD_ONE
-        .replace(
-            "/lib/modules/",
-            &format!("{}/", t.p("/lib/modules").display()),
-        )
-        .replace(
-            "/etc/sysconfig/installkernel",
-            &t.p("/etc/sysconfig/installkernel").to_string_lossy(),
-        );
     t.dir(&format!("/lib/modules/{KV}/kernel"))
         .dir("/lib/modules/6.1-gone");
-    let run_one = |k: &str, mkinitrd: &str| {
-        let o = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &format!("mkinitrd() {{ {mkinitrd}; }}\n{script}"),
-                "sh",
-                k,
-            ])
-            .output()
-            .unwrap();
-        (
-            o.status.code(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-        )
-    };
+    let run_one =
+        |k: &str, body: &str| run_mkinitrd_one(&t, k, &format!("mkinitrd() {{ {body}; }}"));
     let args = "printf '%s\\n' \"$#:$*\"";
     assert_eq!(
         run_one(KV, args),
@@ -910,4 +972,65 @@ fn mkinitrd_one_runs() {
         )
     );
     assert_eq!(run_one(KV, "return 4").0, Some(4));
+}
+
+/// `MKINITRD_ONE` leaves what is outside /boot as it was: mkinitrd 6.0.93
+/// unpacks delete.map.gz in its place and removes delete.map, and what it
+/// runs writes the blkid cache anew.
+#[test]
+fn mkinitrd_one_keeps_the_tree() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Tree::new("scn-mkinitrd-one-keeps");
+    let dir = "/usr/lib/kbd/keymaps/i386/include";
+    let tab = "/etc/blkid/blkid.tab";
+    t.dir(&format!("/lib/modules/{KV}/kernel"))
+        .file(&format!("{dir}/delete.map.gz"), "gz")
+        .file(tab, "the source's\n");
+    let root = t.root().display().to_string();
+    // A tmpfs over a directory, and what mkinitrd does (gzip doesn't write
+    // over a file), failing in the end or not.
+    let fakes = |rc: i32| {
+        format!(
+            "mount() {{ [ \"$*\" = '-n -t tmpfs tmpfs {root}/etc/blkid' ] && mv {root}/etc/blkid {root}/under && mkdir {root}/etc/blkid; }}
+umount() {{ [ \"$*\" = '-n {root}/etc/blkid' ] && rm -r {root}/etc/blkid && mv {root}/under {root}/etc/blkid; }}
+mkinitrd() {{ d={root}{dir}; [ ! -e $d/delete.map ] || return 9; echo shipped > $d/delete.map; rm -f $d/delete.map; echo /dev/vdb3 > {root}{tab}.new; mv {root}{tab}.new {root}{tab}; return {rc}; }}"
+        )
+    };
+    let set = |f: &str| {
+        assert!(
+            std::process::Command::new("touch")
+                .args(["-t", "202601020304.05", &t.p(f).to_string_lossy()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let meta = |f: &str| {
+        let m = std::fs::symlink_metadata(t.p(f)).unwrap();
+        (m.mtime(), m.mtime_nsec(), m.mode(), m.ino())
+    };
+    let owners = format!("{dir}/delete.map");
+    let mut files = vec![dir, "/etc/blkid", tab];
+    for own in [false, true] {
+        if own {
+            t.file(&owners, "the owner's\n");
+            files.push(&owners);
+        }
+        for f in files.iter().rev() {
+            set(f);
+        }
+        let before: Vec<_> = files.iter().map(|f| meta(f)).collect();
+        for rc in [0, 4] {
+            assert_eq!(run_mkinitrd_one(&t, KV, &fakes(rc)).0, Some(rc));
+            let after: Vec<_> = files.iter().map(|f| meta(f)).collect();
+            assert_eq!(before, after, "own {own}, {rc}");
+        }
+        assert_eq!(
+            std::fs::read_dir(t.p(dir)).unwrap().count(),
+            if own { 2 } else { 1 }
+        );
+    }
+    let text = |f: &str| std::fs::read_to_string(t.p(f)).unwrap();
+    assert_eq!(text(&owners), "the owner's\n");
+    assert_eq!(text(tab), "the source's\n");
 }

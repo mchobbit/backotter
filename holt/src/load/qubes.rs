@@ -133,7 +133,7 @@ impl Builder<'_> {
             "Qubes OS: GRUB 2 without shim (Secure Boot off): {LOADER} and EFI/BOOT/BOOTX64.EFI are the restored ESP's; only {cfg} is remade, by grub2-mkconfig with 20_linux_xen (Xen {}); GRUB_CMDLINE_XEN_DEFAULT and GRUB_CMDLINE_LINUX stay as restored (rd.luks.uuid= names the LUKS UUID, which load keeps)",
             s(&xen, "version").unwrap_or_else(|| "?".into())
         ));
-        let (off, on) = os_prober_off(t);
+        let (off, on) = os_prober_off(t, false);
         let lang = match self.layout.str_at(&["boot", "grub", "grub_cfg", "lang"]) {
             Some(l) if !l.is_empty() => format!("LANG={l}.UTF-8"),
             _ => "LANG=C".to_string(),
@@ -255,15 +255,22 @@ impl Builder<'_> {
 
 /// The `sh -c` scripts that turn os-prober off under target T for
 /// grub2-mkconfig (true bound over it) and on again; T and the paths in it
-/// shell-quoted (a word with nothing to quote stays bare).
-pub(crate) fn os_prober_off(t: &str) -> (String, String) {
+/// shell-quoted (a word with nothing to quote stays bare).  With `BIN_TRUE`
+/// (`PCLinuxOS`, whose /bin isn't a link to usr/bin), T/bin/true where T has
+/// no /usr/bin/true.
+pub(crate) fn os_prober_off(t: &str, bin_true: bool) -> (String, String) {
     let q = super::shell_quote;
     let p = format!("{t}/usr/bin/os-prober");
     let qp = q(&p);
-    let off = format!(
-        "[ ! -e {qp} ] || mount --bind {} {qp}",
-        q(&format!("{t}/usr/bin/true"))
-    );
+    let yes = q(&format!("{t}/usr/bin/true"));
+    let off = if bin_true {
+        format!(
+            "[ ! -e {qp} ] || {{ f={yes}; [ -e \"$f\" ] || f={}; mount --bind \"$f\" {qp}; }}",
+            q(&format!("{t}/bin/true"))
+        )
+    } else {
+        format!("[ ! -e {qp} ] || mount --bind {yes} {qp}")
+    };
     let on = format!(
         "! grep -q {} /proc/self/mountinfo || umount {qp}",
         q(&format!(" {p} "))
@@ -290,7 +297,7 @@ mod tests {
     /// The scripts' text for the usual target, as before they were quoted.
     #[test]
     fn scripts_for_a_plain_target() {
-        let (off, on) = super::os_prober_off("/mnt/bko-target");
+        let (off, on) = super::os_prober_off("/mnt/bko-target", false);
         assert_eq!(
             off,
             "[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober"
@@ -344,13 +351,34 @@ mod tests {
             }
             c.output().unwrap()
         };
-        let (off, on) = super::os_prober_off(&t);
+        let (off, on) = super::os_prober_off(&t, false);
         assert!(run(&off, true).status.success());
         assert!(run(&on, true).status.success());
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             format!("--bind|{t}/usr/bin/true|{p}|\n-q| {p} |/proc/self/mountinfo|\n{p}|\n")
         );
+        // PCLinuxOS's form: /usr/bin/true where there is one, else /bin/true.
+        let usr_true = format!("{t}/usr/bin/true");
+        let (off, _) = super::os_prober_off(&t, true);
+        std::fs::create_dir_all(format!("{t}/bin")).unwrap();
+        std::fs::write(format!("{t}/bin/true"), "").unwrap();
+        for keep in [true, false] {
+            std::fs::remove_file(&log).unwrap();
+            if !keep {
+                std::fs::remove_file(&usr_true).unwrap();
+            }
+            assert!(run(&off, true).status.success());
+            let from = if keep {
+                usr_true.clone()
+            } else {
+                format!("{t}/bin/true")
+            };
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                format!("--bind|{from}|{p}|\n")
+            );
+        }
         // The real grep: a menu with Xen passes; one without fails, saying so.
         assert!(
             run(&super::xen_check(&t, "/boot/grub2/grub.cfg"), false)

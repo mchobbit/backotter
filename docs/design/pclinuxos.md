@@ -197,7 +197,9 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   - **If dracut is also installed:** the evidence says which tool made the
     images (a nash init or a dracut one), and holt goes by the running
     kernel's image, else the newest that could be read. With images of both
-    kinds, load remakes mkinitrd's and leaves the others, with a note.
+    kinds, load remakes that tool's and leaves the others, with a note;
+    dracut's are remade under their own name (`dracut ... /boot/initrd-K.img
+    K`), which PCLinuxOS's `10_linux` takes before `initramfs-K.img`.
 - **Kernel images.** `kernels_json` knows `initrd-V.img` since Mageia's
   row, so `initrd_bytes` isn't null. The `.old` list has no `initrd-`
   prefix, so the `initrd-V.img.old` files that rebuild-initrds leaves
@@ -239,7 +241,13 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
     `/etc/fstab`, so it must run after fstab is rewritten. The boot
     stage's order guarantees it (`rewrite` runs before the initramfs).
   - It finds the root's storage drivers from `/sys` in the chroot. That
-    is the target machine, as for dracut's host-only images.
+    is the target machine, as for dracut's host-only images. It never
+    probes an NVMe disk, though: `findstoragedriverinsys` skips a sysfs path
+    without `block/`, which an NVMe namespace's is.
+  - Nothing outside `/boot` may change, so the command keeps two things
+    mkinitrd changes (PC2's review, "What PC2 built"): the mtime of the
+    `keymaps/i386/include` directory it unpacks `delete.map` in (and a
+    `delete.map` of the owner's), and `/etc/blkid`, under a tmpfs meanwhile.
 - **The fallback.** The `_` arm (`commands.rs:7332`) runs
   `update-initramfs` whatever the distribution. New: it runs only when
   `update-initramfs` exists on the source. The plan is made before the
@@ -296,6 +304,9 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   `grub2-mkconfig -o /boot/grub2/grub.cfg` with os-prober off, for any ID
   not in `DEBIAN_GRUB_IDS`. PCLinuxOS stays out of that list (it has an
   `update-grub` too, but `grub2-mkconfig` is what the installer runs).
+  os-prober is turned off by binding `true` over it, and PCLinuxOS's is
+  `/bin/true` only (`/bin` is a directory of its own): for PCLinuxOS load
+  takes `/usr/bin/true`, else `/bin/true`.
 - **Init.** Nothing is needed. holt restores sysvinit systems (Devuan, MX,
   Slackware) with no init code.
 - **LUKS, LVM and md roots** (not from the installer, Decision 3). If a
@@ -984,6 +995,29 @@ corrected there where PC2 found otherwise:
   `grub2-install` too (the guard is the os.id alone), with a note that the
   image is unsigned.
 
+Fixed after PC2's review (2026-12-02). Run on Chopin in a chroot as load
+makes it, a throwaway overlay of the `pclinuxos` guest mounted by a Debian 13
+guest (kernel 6.12), with every entry's metadata compared before and after:
+
+- The os-prober step stopped every PCLinuxOS boot stage (`special device
+  .../usr/bin/true does not exist`, exit 32): now `/bin/true`, and
+  `grub2-install` and `grub2-mkconfig` after it succeed.
+- mkinitrd changed the mtime of `/usr/lib/kbd/keymaps/i386/include` (and
+  would remove an owner's `delete.map` there) and rewrote
+  `/etc/blkid/blkid.tab` and `.old` with the rescue system's devices
+  (`BLKID_FILE=/dev/null` didn't stop it: what it runs reads another
+  setting or none). With the command as it is now, only the image and
+  `/tmp`'s mtime change, as they do for update-initramfs, and a planted
+  `delete.map` keeps its inode, owner, mode and time. `grub2-install` and
+  `grub2-mkconfig` change nothing outside `/boot`.
+- Where dracut made the images that boot, each was remade under dracut's own
+  choice of name: now under `/boot/initrd-K.img` ("If dracut is also
+  installed"). By scenarios only: no guest has dracut, and whether
+  PCLinuxOS's dracut 112 names its images `initrd-` itself wasn't read.
+- The note that "the boot entry is made by efibootmgr" was there with no
+  entry to make and with `--no-nvram`: it says only that grub2-install makes
+  none.
+
 ## Risks
 
 - **No signatures anywhere.**
@@ -1006,12 +1040,16 @@ corrected there where PC2 found otherwise:
   restored system won't find its root. This matters most on the A100's
   NVMe: `INITRDOPTS`'s `--with` list names only NVMe-over-fabrics and
   target modules (and nvmem_core, which isn't NVMe), not the PCIe `nvme`
-  and `nvme_core` drivers, so they come only from the probe of `/sys` in
-  the chroot. The guests are virtio, so HoltTest1 can't show it; PC1 lists
-  each image's modules, and the PC8 rehearsal (NVMe) and the A100's
-  install and readback check for both. (PC1: moot, both are built into
-the kernel.) The remedy would have been `--with nvme` in
-  load's command (see load's `mkinitrd-rh` arm).
+  and `nvme_core` drivers, and the probe of `/sys` doesn't find them
+  either (it skips a path without `block/`, as an NVMe disk's is, and
+  exits 0). It works because both are built into the kernel, as is Intel's
+  VMD controller (`CONFIG_VMD=y` in 6.18.64-pclos1's `/boot/config`). A
+  kernel with them as modules, or an NVMe controller behind another
+  driver that is one, would not boot from the image, and only
+  `--reformat` reads it back. The guests are virtio, so HoltTest1 can't
+  show it; the PC8 rehearsal (NVMe) and the A100's install and readback
+  would. The remedy would be `--with` the driver in load's command (see
+  load's `mkinitrd-rh` arm).
 - **The `/boot/grub2` arm's guard and the fallback change touch shared
   boot-stage code.** The guard is keyed on `os.id`, so no other system's
   plan can change through it; the fallback change applies to every
@@ -1047,8 +1085,10 @@ the kernel.) The remedy would have been `--with nvme` in
   it. A PCLinuxOS root on any of the three is refused by name
   (Decision 3).
 - **dracut as PCLinuxOS's generator.** It is in the repo but not on the
-  ISO. If a user switches to it, dump sees dracut's images and the plain
-  dracut arm applies. That is *check*ed by a scenario only, with no guest.
+  ISO. If a user switches to it, dump sees dracut's images and load remakes
+  each under the name it has (the plain dracut arm only where Red Hat's
+  mkinitrd isn't installed, so that nothing says what made which image).
+  That is *check*ed by a scenario only, with no guest.
 - **Secure Boot.** There is no shim to sign with (*inferred*, see Open
   questions).
 - **Btrfs, f2fs, JFS and ReiserFS roots** from Manual mode. Btrfs and f2fs

@@ -1198,8 +1198,25 @@ impl Run<'_> {
                 .push("no initramfs image found under /boot or the ESP to check".into());
             return;
         }
+        // Beside Red Hat's mkinitrd, the images that aren't dracut's stay as
+        // they were (nash's, which lsinitrd doesn't list).
+        let kept: Vec<String> = if generator == Some("dracut") {
+            super::mkinitrd_rh::kernels(layout)
+                .1
+                .into_iter()
+                .map(|(k, _)| format!("/boot/initrd-{k}.img"))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for img in images {
             let inside = img.to_string_lossy().trim_start_matches(self.t).to_string();
+            if kept.contains(&inside) {
+                self.log += &format!(
+                    "bko-holt rewrite: {inside}: not dracut's, or with no modules to make it again from: as restored; not checked\n"
+                );
+                continue;
+            }
             let out = std::process::Command::new("chroot")
                 .args([self.t, lister, &inside])
                 .output();
@@ -2730,6 +2747,30 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         run.check_initramfs(&home, &layout);
         assert!(
             run.errors.is_empty() && run.log.contains("mkinitrd's image mounts / only"),
+            "{} {:?}",
+            run.log,
+            run.errors
+        );
+        // Where dracut made the ones that boot, a nash image stays as it
+        // was: not lsinitrd's to list.
+        std::fs::create_dir_all(format!("{root}/boot")).unwrap();
+        std::fs::write(format!("{root}/boot/initrd-{k}.img"), "i").unwrap();
+        let layout = crate::json::parse(&format!(r#"{{"boot": {{"initramfs": {{"generator": "dracut", "mkinitrd_rh": {{"images": [{{"kernel": "{k}", "made_by": "nash"}}]}}}}, "kernels": {{"installed": [{{"version": "{k}", "modules_installed": true}}]}}}}}}"#)).unwrap();
+        let mut run = Run {
+            t: &root,
+            log: String::new(),
+            errors: vec![],
+        };
+        let root_change = Change {
+            mount: "/".into(),
+            ..home
+        };
+        run.check_initramfs(&root_change, &layout);
+        assert!(
+            run.errors.is_empty()
+                && run
+                    .log
+                    .contains(&format!("/boot/initrd-{k}.img: not dracut's")),
             "{} {:?}",
             run.log,
             run.errors

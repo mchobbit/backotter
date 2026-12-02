@@ -4,6 +4,8 @@
 
 PC1 done 2026-12-02: both guests on two hosts and in vm-store, recipe rerun
 ("What PC1 found"); their GuestTest1 grades and measured RAM sizes are PC6's.
+PC3 done 2026-12-02: both guests updated twice, the second time shipped from
+a cache host ("What PC3 built"); they have no fingerprint yet.
 
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
@@ -332,21 +334,29 @@ about 0.75 d and an hour of the user's time (≈ 4.45 d in all).
   present and prints `base pm rpm` (:184-187), so it works as it is (the
   apt-rpm worry in the briefing no longer applies). `fingerprint.py`'s
   `LINUX_KINDS` (`update/fingerprint.py:99`) is keyed by that kind and
-  already has `"rpm"`, so fingerprint.py needs no change. *Check* on PC3's
-  `--try`.
+  already has `"rpm"` (PC3's `--try`: `base pm rpm`, 2,458 lines). It needed
+  one change all the same: its `PACKAGES` mirrors holt's, which PC2 gave
+  `nash`.
 - `update/in-guest.sh`'s `Linux.dnf` section (`in-guest.sh:1321-1340`)
   runs Fedora's steps: `dnf -y upgrade --refresh`, plus Fedora-specific
   `mcelog` and `tpm2-tools` lines. New: a `# t2-section: Linux.pclos`
   section, matched by `ID=pclinuxos` before the dnf one:
-  - `dnf -y check-update; dnf -y distro-sync`, as PCLinuxOS says to run
-    updates. `dnf check-update` exits 100 when updates exist, so it runs
-    outside `set -e` and `|| exit 1`, with 0 and 100 both taken as success;
-  - `kernel-latest`'s newest kernel installed by name;
+  - `dnf -y distro-sync --refresh` (`--refresh` is what PCLinuxOS's
+    `check-update` before it would do);
+  - `kernel-latest`'s newest kernel installed by name (the metapackage
+    isn't on the ISO), unless a newer one is installed. `kernel-devel-K`
+    comes with it, and its scriptlet builds the dkms modules;
   - kernels beyond the newest two removed. They are separate package
     names (`kernel-V-pclosN`), so dnf's installonly limit never removes
     them. The section sorts them by version (`sort -V` on V), keeps the
     newest two and never removes the running one (`uname -r`);
-  - a check that each remaining `vmlinuz-K` has an `initrd-K.img`.
+    `kernel-devel-K` goes with each;
+  - a check that each remaining `vmlinuz-K` has an `initrd-K.img`;
+  - GRUB's saved default moved to the newest kernel's entry (PC3; a `step:`
+    line). `/etc/default/grub` has `GRUB_DEFAULT=saved` and
+    `GRUB_SAVEDEFAULT=true`, so GRUB boots the entry booted last, and a new
+    kernel isn't booted until somebody picks it in the menu once: neither
+    the package nor installkernel changes grubenv.
 - `compare/boot-state.sh:40-43` picks sysv-rc by `/etc/rcS.d` and
   Slackware's BSD-style rc (`slackware-rc`) by `rc.M` and
   `slackware-version`; neither fits. ht1.sh's BOOTSTATE (`ht1.sh:637-667`)
@@ -508,18 +518,21 @@ Updates run in a `--keep` overlay and ship that overlay
 GuestTest2 gets:
 
 - a `K-pclos` rule in `t2lib/guest_judge.py`: each `vmlinuz-K` has an
-  `initrd-K.img` whose init is nash, the newest kernel is the default
-  entry in grub.cfg, and there are at most two kernels (`"K-pclos": 2` in
-  `KERNELS_MAX`, `guest_judge.py:28-31`);
-- an `S-dnf-pclos` rule: `/etc/repo.d/default.repo` sections and no
-  `apt`;
+  `initrd-K.img` whose init is nash, and there are at most two kernels
+  (`"K-pclos": 2` in `KERNELS_MAX`). That the newest is GRUB's default is
+  L-grub's, which reads grubenv's `saved_entry`, and after the reboot
+  `K-pclos` has the running kernel be the newest installed;
+- an `S-dnf-pclos` rule: `default.repo`'s `x86_64` section on, `test` and
+  `unstable` off, every section that is on (in any `/etc/repo.d/*.repo`)
+  read over https, since nothing is signed, and no apt-rpm sources (the
+  ISO's `/etc/apt` is an empty directory);
 - the input both read, in `test2/guest/check-image.sh`, which is all the
   K-* and S-* rules see: `has_rule S-dnf-pclos && emit
-  /etc/repo.d/default.repo` beside the S-dnf line (:17), and for K-pclos
-  each `vmlinuz-K` with its `initrd-K.img` and the image's first init
-  bytes, marking one without an image `no-initrd`, as K-anduinos and
-  K-cbm do;
-- `guest/known-lines.json#pclos` lines from PC3's `--try` logs.
+  /etc/repo.d/*.repo` (and apt-rpm's sources, if any) beside the S-dnf
+  line, and for K-pclos each `vmlinuz-K`, marked `no-initrd` without its
+  image and `not-nash` when the image's init isn't `#!/bin/nash`;
+- `guest/known-lines.json#dnf-pclos` lines from PC3's `--try` logs (the
+  section is the guests' `pm`).
 
 ## Tests
 
@@ -594,7 +607,9 @@ Its checks:
     `testvm/bootstrap/**` (as the slackware15 entry has it,
     `guest/spec.json:2182ff`), `testvm/pclinuxos/**`,
     `in-guest.sh#Linux.pclos`, `check-image.sh`, `boot-state.sh`,
-    `new-guest.sh`);
+    `new-guest.sh`; the judge entry is `known-lines.json#dnf-pclos`);
+  - `guest/limits.json`: both guests' `after:shadow` lines, `/proc` and
+    `/proc/sys/fs/binfmt_misc` each mounted twice (PC3's hooks);
   - `estimates.tsv`;
   - `t2lib/plan.py`'s counts (+2 sources, +2 guests);
   - `tests/fixtures/p2/world.py`;
@@ -1017,6 +1032,47 @@ guest (kernel 6.12), with every entry's metadata compared before and after:
 - The note that "the boot entry is made by efibootmgr" was there with no
   entry to make and with `--no-nvram`: it says only that grub2-install makes
   none.
+
+## What PC3 built
+
+2026-12-02. `Linux.pclos` in `update/in-guest.sh`, `S-dnf-pclos` and
+`K-pclos` in check-image.sh, check-after.sh and guest_judge.py,
+known-lines.json's `dnf-pclos`, `tests/test_pclinuxos.py`, and `nash` in
+`update/fingerprint.py`. Nothing in pkgset.sh.
+
+- **`vm-update --try`** on both guests (Chopin, a copy of HEAD, RAM disk):
+  44 packages and one step, kernel 6.18.64 to 6.18.66, rebooted into it,
+  mounted by the host, 290 s and about 1.5 GiB of overlay. One mirror
+  (mirror.math.princeton.edu) serves every repository.
+- **The removal**, which an update with two kernels doesn't reach: with
+  6.12.120 installed first in a throwaway boot, the section removed it and
+  its kernel-devel, and left 6.18.64 (running) and 6.18.66. Run again at
+  once: "Nothing to do.", no step.
+- `distro-sync` reinstalls `lib64xvid4` once: the ISO's copy and the
+  repository's have one version and release.
+- dkms's scriptlet prints `make clean.....(bad exit status: 2)` and
+  `depmod....(bad exit status: 1)` on every kernel, and the module
+  (broadcom-wl) is built and installed all the same: known lines.
+- **The updates**, unsigned, over https (Decision 10). The first on Chopin
+  (`vm-update` from a copy of HEAD whose fleet lock was a link to the
+  real one, since no cache had a generation to ship from and Cinqcent's
+  reservations were held by another session); the second, firefox and
+  udisks2, on Cage with `--ship`: 486 and 493 MiB of overlay, merged on
+  Chopin. Generations 3ae8e21b8a23 (`pclinuxos`) and f89e31f49f3e
+  (`pclinuxos-bios`), update 2 of each, in vm-store as g3ae8e21b8a23118a and
+  gf89e31f49f3e15ac (their zstd forms are 5.0 GB each; the raw images were
+  13 GB), linked on Cinqcent and Cage.
+- Each boots alone with SSH on Chopin and on Cage, on 6.18.66
+  (`pclinuxos` through its fallback, `pclinuxos-bios` from the MBR).
+  The judge on the second update's hooks: every image and after need PASS but
+  `after:shadow`, a LIMIT (the `/proc` lines, PC4's limits.json).
+  boot-state.sh calls them `sysv-rc` until PC6's arm.
+- **No fingerprint:** vm-update's dump uses holt-bin's bko-holt
+  (bf65165b), which refuses PCLinuxOS. Once a build with PC2 is there,
+  `vm-update --probe --write-fingerprint` on both.
+- `vms/G/G.qcow2.sha256` (PC1's) is stale since the updates: image-state
+  holds the sums. Cinqcent's full copies from PC1 are moved aside to
+  `/bkoscratch/pclos-pc3/aside/`, to be deleted by hand.
 
 ## Risks
 

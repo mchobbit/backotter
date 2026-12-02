@@ -117,7 +117,7 @@
   "^>>> (Running|Finished) %\\w+ scriptlet: \\S+$",
   "^>>> Scriptlet output:$",
   "^>>>$",
-  "^>>> A reboot is recommended to start the pipewire sound system\\.$",
+  "^>>> A reboot is recommended (to start the pipewire sound system|after updating \\S+)\\.$",
   "^>>> (Preparing kernel \\S+ for module build:|\\(This is not compiling a kernel, just preparing kernel symbols\\)|Storing current \\.config to be restored when complete|Running Generic preparation routine|using /boot/config-\\S+|make (oldconfig|prepare)\\.\\.\\.|Building module:|cleaning build area\\.\\.\\.|'make' -jN -C /lib/modules/\\S+/build M=\\$\\(pwd\\)\\.\\.\\.|DKMS: (build|install) Completed\\.|\\S+\\.ko(\\.gz)?:|- Installation|- Installing to /lib/modules/\\S+)$",
   "^>>> (make clean|cleaning kernel tree \\(make clean\\)|depmod)\\.\\.\\.\\(bad exit status: N\\)$",
   "^in-guest: step: GRUB's default entry is kernel \\S+'s$",

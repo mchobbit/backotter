@@ -154,6 +154,58 @@ class Kinds(unittest.TestCase):
         self.assertEqual(rc, 0, out)                     # copland silent past the patience: gone, not "ended"
         self.assertIn("no answer from copland past the patience", out)
 
+    def test_ht1_idle_runner_is_stopped(self):
+        """Item 5 A3: a runner alive with an empty todo and no job anywhere (the 2026-11-27 copland
+        hang) gets its queue's stop after T2_BATCH_IDLE_S, and the entry fails, naming it.  Before
+        the rule the watcher waited as long as the runner lived: here, past the test's bound."""
+        self.place(["cage", "copland"])
+        p = self.kinds("ht1", self.edir, "--run", "h1h-9ab1", "--queue-host", "cage", "--", "arch", "debian13",
+                       wait=False, FAKE_HANG="1", T2_BATCH_IDLE_S="1")
+        try:
+            out, _ = p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            out, _ = p.communicate(timeout=10)
+            self.fail("the watcher still waited on the idle runners after 30 s:\n" + out)
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn("queue-runner hang? (T2_BATCH_IDLE_S 1; t2 batch)", out)
+        self.assertIn("2 problem(s)", out)   # (the fake hosts share this machine: both runners on each)
+        stop = rd(os.path.join(self.tmp, "ht1", "queue", "h1h-9ab1", "stop"))
+        self.assertTrue(stop.startswith("runner idle with an empty todo for 0 min, no job on any host: "
+                                        "queue-runner hang?"), stop)
+        k = json.loads(rd(os.path.join(self.edir, "kind.json")))
+        self.assertEqual(k["idle_stopped"], ["cage", "copland"])
+        self.assertTrue(all("queue-runner hang?" in x for x in k["problems"]), k)
+        done = [ln.split("\t") for ln in rd(os.path.join(self.edir, "ht1-done.tsv")).splitlines()[1:]]
+        self.assertEqual(sorted(r[2] for r in done), ["arch", "debian13"])
+
+    def test_ht1_a_long_job_is_not_idle(self):
+        """The todo is empty while the last job runs: its ht1.sh process holds the idle rule."""
+        self.place(["cage"])
+        rc, out = self.kinds("ht1", self.edir, "--run", "h1i-9ab1", "--queue-host", "cage", "--", "arch",
+                             FAKE_JOB_S="3", T2_BATCH_IDLE_S="1")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("hang?", out)
+
+    def test_idle_rule(self):
+        from t2lib.batchkinds import Idle
+        i = Idle(60)
+        self.assertEqual(i.check(["cage"], 0, now=0), [])
+        self.assertEqual(i.check(["cage"], 0, now=59), [])
+        self.assertEqual(i.check(["cage", "copland"], 0, now=60), ["cage", "copland"])
+        self.assertEqual(i.check(["cage", "copland"], 0, now=500), [], "once per host")
+        i = Idle(60)
+        for t, work, want in ((0, 0, []), (30, None, []), (61, 0, ["cage"])):   # unknown: no reset
+            self.assertEqual(i.check(["cage"], work, now=t), want, t)
+        i = Idle(60)
+        for t, work in ((0, 0), (50, 1), (100, 0), (159, 0)):   # a line or a job resets it
+            self.assertEqual(i.check(["cage"], work, now=t), [], t)
+        self.assertEqual(i.check(["cage"], 0, now=160), ["cage"])
+        i = Idle(60)
+        self.assertEqual([i.check([], 0, now=0), i.check(["cage"], 0, now=1), i.check(["cage"], 0, now=60)],
+                         [[], [], []], "no live runner: no clock")
+        self.assertEqual(Idle(0).check(["cage"], 0, now=10 ** 6), [], "0: no rule")
+
     def test_no_real_tool_on_a_test_root(self):
         env = {k: "" for k in ("T2_BATCH_HT1_FARM", "T2_BATCH_DRIVE", "T2_BATCH_BS2")}
         self.place(["cage"])

@@ -15,8 +15,10 @@ ht1    testvm/holttest1d/ht1-farm.sh RUN --hosts H,H --queue-host Q LINE... (the
        runner a host), then every POLL: each host's runners of RUN (pgrep), Q's todo, the done
        rows.  A host a grow line adds gets `ht1-farm.sh RUN --join --queue-host Q --hosts H`; a
        resume joins every host of the claim (--join leaves a host whose runner still runs alone).
-       Ends when no runner of RUN runs anywhere (two polls in a row).  EDIR/ht1-done.tsv: every
-       host's done rows; EDIR/ht1-left.txt: the lines still in the todo.
+       Ends when no runner of RUN runs anywhere (two polls in a row).  Runners alive while the todo
+       is empty and no host has a job of RUN (ht1.sh GV RUN) for T2_BATCH_IDLE_S have hung (Idle):
+       their queue's stop on their hosts, a problem in kind.json, and the entry fails (exit 1).
+       EDIR/ht1-done.tsv: every host's done rows; EDIR/ht1-left.txt: the lines still in the todo.
 stic1  testvm/stictest1/drive.py (its argv as given: --private-copy, --hosts, --out EDIR/stic1,
        --logs-mark); drive.py is the Mac-side driver and adopts the checks that ran when run again
        with the same mark.  Its --private-copy refuses while a check runs from the copy: a resume
@@ -28,7 +30,7 @@ bs2    testvm/backshot2/bs2 --hosts H,H WORD ARG... (it starts the queues detach
 
 Environment: T2_BATCH_HT1_FARM, T2_BATCH_DRIVE, T2_BATCH_BS2 (the tools, split like a shell
 line; tests), T2_BATCH_KIND_POLL (s, default 30), T2_BATCH_PATIENCE_S (a host silent this long
-counts as gone; default 7200), T2_SSH (hostrun's), T2_BATCH_HT1_ROOT and T2_BATCH_BS2_ROOT (the
+counts as gone; default 7200), T2_BATCH_IDLE_S (ht1's idle rule; default 1800, 0: none), T2_SSH (hostrun's), T2_BATCH_HT1_ROOT and T2_BATCH_BS2_ROOT (the
 hosts' /bkoscratch/holttest1d and /bkoscratch/backshot2; tests), T2_BATCH_BS2_HOST (bs2-host there).  On a test MAC_ROOT the real tools
 are never run (they reach the farm): without its stub an entry is refused (exit 2).
 """
@@ -201,6 +203,14 @@ try:
 except OSError:
     alive = 0
 print("@alive %d" % alive)
+# The runners' jobs here: ht1.sh GV RUN (and the sudo and cmp-run.sh before it, a job in
+# cmp-run.sh's line too; ht1-bsd.sh or ht1-offline.sh once ht1.sh execs one): only none or some counts.
+jpat = "[h]t1(-bsd|-offline)?\\.sh [^ ]+ " + run.replace(".", "\\.") + "( |$)"
+try:
+    r = subprocess.run(["pgrep", "-f", jpat], capture_output=True, text=True)
+    print("@jobs %d" % len([x for x in r.stdout.split() if x]) if r.returncode in (0, 1) else "@jobs -")
+except OSError:
+    print("@jobs -")
 if qhost:
     try:
         with open(os.path.join(q, "todo")) as f:
@@ -222,14 +232,18 @@ print("@end")
 
 
 def ht1_poll(host, run, qhost):
-    """{alive, todo (None: unknown), left [lines], done [rows]} of HOST, or None: no answer."""
+    """{alive, jobs (None: unknown), todo (None: unknown), left [lines], done [rows]} of HOST, or
+    None: no answer.  jobs: its processes of RUN's jobs (ht1.sh GV RUN), none or some."""
     r = host_script(host, HT1_STATUS, [HT1_ROOT, run, HT1_BASEPORT, "1" if qhost else "0"])
     if r.rc != 0 or "@end" not in r.text:
         return None
-    out = {"alive": 0, "todo": None, "left": [], "done": []}
+    out = {"alive": 0, "jobs": None, "todo": None, "left": [], "done": []}
     for ln in r.text.splitlines():
         if ln.startswith("@alive "):
             out["alive"] = int(ln.split()[1])
+        elif ln.startswith("@jobs "):
+            v = ln.split()[1]
+            out["jobs"] = int(v) if v.isdigit() else None
         elif ln.startswith("@todo "):
             v = ln.split()[1]
             out["todo"] = int(v) if v.isdigit() else None
@@ -268,6 +282,7 @@ def ht1(edir, run, qhost, lines, resume=False):
     write_json(kj, st)
     poll = env_f("T2_BATCH_KIND_POLL", 30)
     quiet, sil = 0, Silence(env_f("T2_BATCH_PATIENCE_S", 7200))
+    idle = Idle(env_f("T2_BATCH_IDLE_S", 1800))
     last = {}
     while True:
         hosts = placed_hosts(edir) or [qhost]
@@ -278,7 +293,7 @@ def ht1(edir, run, qhost, lines, resume=False):
             joined |= set(new)
             st["joined"] = sorted(joined)
             write_json(kj, st)
-        alive, gone, todo = 0, [], None
+        alive, gone, todo, jobs, unknown, live = 0, [], None, 0, False, []
         for h in sorted(set(hosts) | {qhost}):
             got = ht1_poll(h, run, h == qhost)
             if got is None:
@@ -286,12 +301,29 @@ def ht1(edir, run, qhost, lines, resume=False):
                     gone.append(h)
                 else:
                     alive += 1          # no answer is not "ended" (audit-lib.sh's rule)
+                    unknown = True
                 continue
             sil.answered(h)
             last[h] = got
             alive += got["alive"]
+            if got["alive"]:
+                live.append(h)
+            if got.get("jobs") is None:
+                unknown = True
+            else:
+                jobs += got["jobs"]
             if h == qhost:
-                todo = got["todo"]
+                todo = None if got["todo"] is None else len([x for x in got["left"] if x.split("#", 1)[0].strip()])
+        stop = idle.check(live, None if unknown or todo is None else todo + jobs)
+        if stop:
+            why = (f"runner idle with an empty todo for {int(idle.idle_for() // 60)} min, no job on any host: "
+                   f"queue-runner hang? (T2_BATCH_IDLE_S {idle.limit:g}; t2 batch)")
+            for h in stop:
+                rc = ht1_stop(h, run, why)
+                say(f"ht1 {run}: {h}'s {why}: its queue's stop " + ("written" if rc == 0 else f"not written (rc {rc})"))
+            st.setdefault("problems", []).extend(f"{h}: {why}" for h in stop)
+            st["idle_stopped"] = sorted(set(st.get("idle_stopped") or []) | set(stop))
+            write_json(kj, st)
         if alive == 0:
             quiet += 1
         else:
@@ -319,9 +351,50 @@ def ht1(edir, run, qhost, lines, resume=False):
     bad = [g for g in want if rc_of.get(g) != "0"]
     st.update(ended=True, todo_left=len(left), gone=gone, done=len(rows))
     write_json(kj, st)
+    probs = st.get("problems") or []
     say(f"ht1 {run}: {len(rows)} done rows, {len(left)} left in the todo, {len(bad)} not passed"
-        + (f"; no answer from {', '.join(gone)} past the patience" if gone else ""))
-    return 0 if not bad and not left else 1
+        + (f"; no answer from {', '.join(gone)} past the patience" if gone else "")
+        + (f"; {len(probs)} problem(s): {'; '.join(probs)}" if probs else ""))
+    return 0 if not bad and not left and not probs else 1
+
+
+class Idle:
+    """The ht1 kind's idle rule (item 5 A2/A3, as HoltTest2's holt.Runner.idle_check): runners
+    alive while the queue host's todo is empty and no host has a job, for LIMIT seconds on end
+    (T2_BATCH_IDLE_S, 1800 by default; 0: no rule), have hung, as copland's did on 2026-11-27
+    (d4aea22): ht1-queue.sh ends such a runner by itself.  check(LIVE, WORK) each poll: LIVE the
+    hosts whose runner of RUN runs, WORK the todo's lines plus every host's jobs (None: a host
+    or the todo that couldn't be read, which decides nothing).  It returns the hosts whose stop
+    is due now (each once), else [].  On the monotonic clock, as Silence."""
+
+    def __init__(self, limit):
+        self.limit, self.since, self.stopped = max(0.0, limit), None, set()
+
+    def idle_for(self, now=None):
+        now = time.monotonic() if now is None else now
+        return 0 if self.since is None else now - self.since
+
+    def check(self, live, work, now=None):
+        now = time.monotonic() if now is None else now
+        if not self.limit or work is None:
+            return []
+        if work or not live:
+            self.since = None
+            return []
+        if self.since is None:
+            self.since = now
+        if now - self.since < self.limit:
+            return []
+        due = sorted(set(live) - self.stopped)
+        self.stopped |= set(due)
+        return due
+
+
+def ht1_stop(host, run, why):
+    """Queue RUN's stop on HOST (ht1-queue.sh's $Q/stop, its first line the why it logs), unless
+    one is there: the rc of the ssh."""
+    q = shlex.quote(f"{HT1_ROOT}/queue/{run}")
+    return host_cmd(host, f"mkdir -p {q} && {{ test -e {q}/stop || printf '%s\\n' {shlex.quote(why)} > {q}/stop; }}").rc
 
 
 # --- stic1 -----------------------------------------------------------------------------------------

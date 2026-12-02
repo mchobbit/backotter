@@ -16,11 +16,10 @@
 # and a ready set would make its rows count only where equal (R14).  So the
 # entry's hosts= adds cinqcent (never chopin: its cooler is weak).  hosts= is
 # never split, so its cell may run on any of copland, cage, cinqcent; the other
-# entries stay on copland and cage by their own hosts=.  Czerny stands in for copland from
-# 2026-11-29 (copland out of the farm, enabled false in testvm/hosts.json: its RAM went to cage).
-set hosts czerny,cage,cinqcent
+# entries stay on copland and cage by their own hosts=.
+set hosts copland,cage,cinqcent
 
 t2      GateTest2 selftest hosts=cage
-t2      HoltTest2 alpine324 hosts=czerny,cage,cinqcent
-stic1   rel9 alpine324 hosts=czerny,cage
+t2      HoltTest2 alpine324 hosts=copland,cage,cinqcent
+stic1   rel9 alpine324 hosts=copland,cage
 cmd     true -- true

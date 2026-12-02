@@ -49,7 +49,7 @@ Before starting heavy work by hand, check `testvm/test2/t2 batch status`: a runn
 |---|---|---|---|---|---|
 | chopin | big | 2700-2799 | 2780-2799 | build, fleet, store-mirror, bigfoot-link | yes |
 | cinqcent | big | 2900-2999 | 2980-2999 | build, cache | yes |
-| copland | small | 2800-2899 | 2880-2899 | build, cache | yes |
+| copland | small | 2800-2899 | 2880-2899 | build, cache | yes (out 2026-11-29 to 2026-12-02: its SO-DIMM went to Cage, back with a new one) |
 | cage | small | 3000-3099 | 3080-3099 | build, cache | yes |
 | czerny | small | 3100-3199 | 3180-3199 | build, cache | yes (since 2026-11-19) |
 | choubox | small (own limits) | 3300-3399 | 3380-3399 | cache | yes (since 2026-11-17) |
@@ -585,7 +585,9 @@ other sessions' runs.
    - Between the small hosts too, and each host to itself (`m@NAME.local`).
      Cage and Copland reach each other and themselves since 2026-11-14.
    - Every host's known_hosts must have the new host's current key and address.
-     Three hosts still pin `copland.local` to an old IP, 192.168.68.52.
+     A host that was out also misses what the others got meanwhile: on
+     Copland's return (2026-12-02) that was the rescuer disks, rustfmt/clippy,
+     holt-bin, the janitor, the store's zstd forms and 11 guests.
    - Fill in `ip` and `host_key_alias` if mDNS is unreliable there. Only
      drive.py falls back to them so far.
 3. **Sync.** Run `testvm/sync-hosts.sh` from main. With no arguments it covers

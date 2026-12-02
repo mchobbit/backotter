@@ -1764,10 +1764,9 @@ def self_test():
           f"HOSTS' slot ranges are guest-slot.sh's slot_range_here ({here_ranges})")
     check(all(int(HOSTS[h]["slot_range"].split("-")[0]) <= HOSTS[h]["ports"][0] <= HOSTS[h]["ports"][1]
               <= int(HOSTS[h]["slot_range"].split("-")[1]) for h in HOSTS), "every host's ports are in its slot range")
-    # copland is out of the table's hosts from 2026-11-29 (enabled false: its RAM went to cage).
-    check(set(DEFAULT_HOSTS) <= set(HOSTS) and {"cage", "czerny", "choubox"} <= set(DEFAULT_HOSTS)
-          and "copland" not in HOSTS and all(HOSTS_TABLE.host_arch(h) == "amd64" for h in DEFAULT_HOSTS),
-          "every default host is an amd64 host of HOSTS, cage, czerny and choubox among them (copland out)")
+    check(set(DEFAULT_HOSTS) <= set(HOSTS) and {"copland", "cage", "czerny", "choubox"} <= set(DEFAULT_HOSTS)
+          and all(HOSTS_TABLE.host_arch(h) == "amd64" for h in DEFAULT_HOSTS),
+          "every default host is an amd64 host of HOSTS, copland, cage, czerny and choubox among them")
     check(HOSTS["cage"] == dict(ssh="m@cage.local", slot_range="3000-3099", ports=(3080, 3099)),
           "cage: m@cage.local, slots 3000-3099, ports 3080-3099")
     rd = readme_estimates()

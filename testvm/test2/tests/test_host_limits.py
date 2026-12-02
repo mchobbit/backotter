@@ -129,7 +129,7 @@ class Limits(AltTable):
         and sets the big hosts' RAM-driven limits in its row: stic_slots 3, holt_jobs 4, base_gib 6 (5
         since 2026-11-30: its idle use measured 4.39 GiB),
         bs2_slots 5, 2 RAM and 4 SSD slots.  The live table, testvm/hosts.json, not FARM_HOSTS
-        (copland out from 2026-11-29: its row kept, enabled and default false)."""
+        (copland out 2026-11-29 to 2026-12-02)."""
         t = H.load(os.path.join(TESTVM, "hosts.json"))
         small = dict(DEFAULTS, stic_slots=2, holt_jobs=2, base_gib=4, bs2_slots=2, scratch_mode="overflow",
                      holt_ram_slots=1, holt_ssd_slots=2)
@@ -145,7 +145,7 @@ class Limits(AltTable):
         self.assertEqual(H.LIMITS, DEFAULTS)
         self.assertEqual([h for h in H.names(all_=True, table=t) if H.limit(h, "scratch_mode", table=t) == "overflow"],
                          ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox"], "the six test hosts' rows")
-        self.assertFalse(H.find("copland", table=t), "copland: out from 2026-11-29")
+        self.assertTrue(H.find("copland", table=t), "copland: back since 2026-12-02")
         self.assertEqual({h: H.limit(h, "holt_jobs", table=t) for h in H.names(all_=True, table=t)},
                          {"chopin": 4, "cinqcent": 4, "copland": 2, "cage": 4, "czerny": 2, "choubox": 1, "bigfoot": 1})
         self.assertEqual({h: (H.holt_scratch(h, table=t),) + H.holt_slots(h, table=t) for h in H.names(all_=True, table=t)},

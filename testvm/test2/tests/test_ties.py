@@ -71,13 +71,13 @@ class TieKey(unittest.TestCase):
     def test_the_real_table(self):
         """chopin's heat 1 (its faulty cooler) puts cinqcent first among the big hosts; the
         small ones keep the table's order; the table's own order is unchanged.  The live
-        table, testvm/hosts.json (copland out from 2026-11-29), not FARM_HOSTS."""
+        table, testvm/hosts.json (copland back since 2026-12-02), not FARM_HOSTS."""
         t = H.load(os.path.join(TESTVM, "hosts.json"))
         self.assertEqual(H.limit("chopin", "heat", table=t), 1)
         self.assertEqual({h: H.limit(h, "heat", table=t) for h in H.names(table=t) if h != "chopin"},
                          {h: 0 for h in H.names(table=t) if h != "chopin"})
-        self.assertEqual(H.defaults(table=t), ("chopin", "cinqcent", "cage", "czerny", "choubox"))
-        self.assertEqual(H.tie_order(H.defaults(table=t), table=t), ["cinqcent", "chopin", "cage", "czerny", "choubox"])
+        self.assertEqual(H.defaults(table=t), ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox"))
+        self.assertEqual(H.tie_order(H.defaults(table=t), table=t), ["cinqcent", "chopin", "copland", "cage", "czerny", "choubox"])
         self.assertEqual(H.tie_first(["chopin", "cinqcent"], table=t), "cinqcent")
         self.assertEqual(H.tie_first(["czerny", "chopin"], table=t), "chopin", "class before heat")
         self.assertEqual(H.tie_first(["czerny", "cage"], table=t), "cage", "then the table's order")

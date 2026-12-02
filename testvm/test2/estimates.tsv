@@ -146,6 +146,8 @@ holt	holt:microos	11.90	714	0.00	-	cinqcent aeon2c PASS 2026-11-14, a whole run 
 holt	holt:solus49	5.98	359	0.00	15.16	solus.md S3: as holt:aerynos (r3all chopin: UEFI), until measured (est.); S5's s5-3 cinqcent and s5-4 chopin PASS 2026-11-14 in RAM, RAM-disk peak 14.1 GiB (ram-sizes.tsv): gb_disk that peak, 15,164,915,712 bytes
 holt	holt:slackware15	6.00	360	0.00	14.60	slackware.md S4: no HoltTest1 run yet (est.): the ~8.9 GB image is several times devuan6's and debian13's (2.65 and 2.72 gm, r3all) and near solus49's (5.98 gm, 14.1 GiB peak), so solus49's figure rounded; gb_disk ram-sizes.tsv's estimated peak, 13.6 GiB
 holt	holt:slackware15-uefi	6.00	360	0.00	14.60	slackware.md S4: as holt:slackware15 (the same package set; XFS /, the ESP and mkinitrd add little), no run yet (est.)
+holt	holt:pclinuxos	6.75	405	0.00	17.19	pclinuxos.md PC6: chopin pc6a PASS 2026-12-02, HoltTest1 by hand in RAM, 405 s (cage pc6b 314 s); gb_disk its RAM-disk peak there (cage pc6b: 17,186,267,136 bytes)
+holt	holt:pclinuxos-bios	6.82	409	0.00	17.10	pclinuxos.md PC6: chopin pc6a PASS 2026-12-02, HoltTest1 by hand in RAM, 409 s (cage pc6b 314 s); gb_disk its RAM-disk peak (cage pc6b: 17,097,965,568 bytes)
 holt	holt:debian13-stack+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:aerynos+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:mint22+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
@@ -159,6 +161,7 @@ holt	holt:void-musl+reformat-xfs	1.88	113	0.00	-	czerny rel11rf 2026-11-21, Holt
 holt	holt:leap16+reformat-ext4	14.08	845	0.00	-	cage rel11rf 2026-11-21, HoltTest1 by hand with HT_REFORMAT=/=ext4: every phase in 845 s (FAIL (2 fields), judge bugs fixed in dd38d5b 7c5a3b0), ht1.sh in RAM on a small host (peaks.tsv; plain leap16 443 s on czerny)
 holt	holt:anduinos2+reformat-ext4	10.00	600	0.00	-	est.: plain anduinos2's chopin PASS 589 s (t2h-20261121T0646-f25b), rounded up; rel11rf's /=ext4 run took 1288 s, its restored boot stuck at grub> to the timeout (OtterGrind1 bug A)
 holt	holt:biglinux+reformat-ext4	10.00	600	0.00	-	est.: plain biglinux's cinqcent PASS 554 s (t2h-20261121T0646-f25b), rounded up; rel11rf's /=ext4 runs stopped in load boot at ~300 s (OtterGrind1 bug B)
+holt	holt:pclinuxos-bios+reformat-ext4	6.93	416	0.00	17.24	pclinuxos.md PC6: chopin pc6r PASS 2026-12-02, HoltTest1 by hand with HT_VARIANT=reformat-ext4, 416 s (cage pc6s 321 s); gb_disk its RAM-disk peak (cage pc6s: 17,240,346,624 bytes)
 holt	holt:debian13-stack+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 holt	holt:ubuntu26-raid+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 gate	gate:holt	0.00	360	0.00	-	contract 4 T3.1 (6 min)

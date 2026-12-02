@@ -1,7 +1,7 @@
 """A synthetic world for P2's tests (U2.2-U2.6): a fixture checkout (git), BKO_GIT's three
 forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a default root.
 
-    w = World(tmpdir)            the checkout: 47 SticTest checks, 90 HoltTest sources and 9
+    w = World(tmpdir)            the checkout: 47 SticTest checks, 92 HoltTest sources and 9
                                  variants, 13 gate cells, 99 guests, 7 images, with the real classes.json,
                                  estimates.tsv, drive.py, affected.sh and ram-sizes.tsv
     w.facts()                    {host: facts}, as facts_host.py gives them
@@ -99,10 +99,9 @@ RETIRED = ("omnios58", "omnios58-mirror")
 LINUX_PMS += ("snap",)                      # uc24's Linux.snapcore
 SECTION["snap"] = "snapcore"
 # pclinuxos and pclinuxos-bios (2026-12-02, docs/design/pclinuxos.md PC4): SticTest2's and
-# GuestTest2's, HoltTest2 sources once a HoltTest1 PASS gives their corpus dumps (GUEST_ONLY).
+# GuestTest2's, and HoltTest2 sources.
 REG_GUESTS_PCLOS = ["pclinuxos", "pclinuxos-bios"]
 GUESTS += REG_GUESTS_PCLOS
-GUEST_ONLY += tuple(REG_GUESTS_PCLOS)
 UEFI.add("pclinuxos")
 NEW_GUESTS |= set(REG_GUESTS_PCLOS)
 PM["dnf-pclos"] = " ".join(REG_GUESTS_PCLOS)

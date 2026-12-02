@@ -17,6 +17,7 @@ endeavouros+reformat-xfs
 fedora44+reformat-xfs
 omarchy+reformat-ext4
 omarchy+reformat-xfs
+pclinuxos-bios+reformat-ext4
 tumbleweed+reformat-ext4
 ubuntu24-luks+reformat-btrfs
 void-musl+reformat-xfs

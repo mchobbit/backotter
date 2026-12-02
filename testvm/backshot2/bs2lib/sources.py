@@ -53,6 +53,10 @@ EXCLUDE = {
                              "(edits.LuksGeometry, geometry.luks2), nothing models a LUKS1 payload offset or load's "
                              "luks1-digest step, the Guix fixtures and golden lack its shape, and its boots type the "
                              "passphrase at GRUB and the initrd (README, \"guix15-luks\"): a later lane"),
+    "pclinuxos": ("later", "nothing of BackShot2 is written for or run on PCLinuxOS yet (docs/design/pclinuxos.md, "
+                           "Out of scope): a later lane"),
+    "pclinuxos-bios": ("later", "as pclinuxos; and its XFS has metadir, which the BIOS rescuer's kernel can't mount: "
+                                "ht1.sh boots another for it (RKERN), which bs2's saved rescuer states don't"),
 }
 
 BUILT, SKIPPED = "built", "skipped"

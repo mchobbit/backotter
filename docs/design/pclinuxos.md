@@ -3,14 +3,16 @@
 **Status: Approved by the user 2026-11-27, every recommendation (decisions 1-10); the user said proceed 2026-11-27 (PC1-PC7, Medium effort; PC8 later per Decision 9).**
 
 PC1 done 2026-12-02: both guests on two hosts and in vm-store, recipe rerun
-("What PC1 found"); their GuestTest1 grades and measured RAM sizes are PC6's.
+("What PC1 found").
 PC3 done 2026-12-02: both guests updated twice, the second time shipped from
 a cache host ("What PC3 built"); they have no fingerprint yet.
-PC4 done 2026-12-02 but for what a PASS HoltTest1 run gives ("What PC4
-built", its "Left for the HoltTest1 step"): HoltTest2's source entries and
-the corpus.
+PC4 done 2026-12-02 ("What PC4 built"); what waited for a PASS HoltTest1 run
+(HoltTest2's source entries, the corpus) came with PC6.
 PC5 done 2026-12-02: both SticTest1 checks PASS on Chopin, Cage and Copland
 ("What PC5 ran").
+PC6 done 2026-12-02: HoltTest1 PASS for both guests, and for
+`pclinuxos-bios` with `--reformat /=ext4`, on Chopin and Cage, after two
+fixes; the corpus, HoltTest2 and GuestTest1's grades ("What PC6 ran").
 
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
@@ -1172,8 +1174,8 @@ each guest:
 8. HoltTest1 README's 1Obscure row: the runs in place of "not run yet".
    ram-sizes.tsv: the peaks in place of the est. rows (three).
 
-The change for 1-5 is written and tested apart from 6, without which
-test_plandiff's `test_every_source_has_a_dump` fails; it isn't committed.
+All of it was done with PC6 ("What PC6 ran"), but that BackShot2 skips both
+guests (its `EXCLUDE`), as "Out of scope" has it.
 
 ## What PC5 ran
 
@@ -1202,6 +1204,70 @@ skipped, and a FAT attribute (`pclinuxos`) or an fsxattr flag
 
 Not run: the checks through `t2` (whose cells take the synced tree), and
 Cinqcent.
+
+## What PC6 ran
+
+2026-12-02, on Chopin and Cage, in the RAM disk under cmp-run.sh, from a
+private copy of main with a static bko-holt built from it (7c6d4498 of
+cdba05ed, then ff52086e of 4e8e426a; not promoted, holt-bin's still refuses
+PCLinuxOS), shipped rustic-bko a193c2bb.
+
+| Run | Chopin | Cage |
+|---|---|---|
+| `pclinuxos` | `pc6a` PASS, 405 s, 16.0 GiB | `pc6b` PASS, 314 s, 16.0 GiB |
+| `pclinuxos-bios` | `pc6a` PASS, 409 s, 15.9 GiB | `pc6b` PASS, 314 s, 15.9 GiB |
+| `pclinuxos-bios`, `reformat-ext4` | `pc6r` PASS, 416 s, 16.0 GiB | `pc6s` PASS, 321 s, 16.1 GiB |
+
+In each, 0 differences of files and of dumps, the restored disk booted alone
+with SSH, `rc.d-chkconfig runlevel 3` with no service down, and the running
+kernel's image remade. `pclinuxos`: both GRUBs on the ESP have the prefix
+`(,gpt3)/boot/grub2`. `pclinuxos-bios`: `mkrootdev -t xfs` and `module HAVE
+xfs`; reformatted, `mkrootdev -t ext4`. judge.py's `pclos_rules` excused what
+"HoltTest1" lists and held grubenv and the rest of the ESP. The two
+`pclinuxos-bios` plain runs and Cage's first were on 7c6d4498, which differs
+only in mkfs.fat. `ram-sizes.tsv` has the peaks (D 18 each); HoltTest1All
+gains 814 s (a whole host's, one after the other), HoltTest2All the reformat
+cell's 416 s too.
+
+**What failed first, and the fixes:**
+
+- `pclinuxos`, both hosts: the dumps differed in four fields of the ESP
+  (`fat_sectors` 571 -> 576, `total_sectors` 585728 -> 585711, `clusters`,
+  `size_bytes`). PCLinuxOS's dosfstools 3.0.28 doesn't align a FAT to
+  clusters, and mkfs.fat 4.2 does. Load now gives it `-a` where the source's
+  FAT isn't whole clusters (4e8e426a); mkfs.fat 4.2 then makes the source's
+  numbers exactly (run by hand, and the reruns). No other corpus plan moved.
+- `pclinuxos-bios`: load's mount stage failed. PCLinuxOS's xfsprogs (7.2.1 at
+  the build) makes an XFS with metadir, and the Debian 13 rescuer's 6.12
+  kernel says "Superblock has unknown incompatible features (0x100) enabled"
+  (run by hand on the failed run's disk). A harness limit: Linux has metadir
+  since 6.13, and BackOtter's images have newer kernels. ht1.sh now rebuilds
+  that guest from the UEFI rescuer's system booted by SeaBIOS on its own
+  kernel (`rescuer_kernel`, 7fc65a0c). Load itself has no check that the
+  rescue system's kernel can mount what it is about to make: on an older
+  rescue system it would fail after format, as here.
+
+**The corpus.** `holt/tests/corpus/pclinuxos` (`pc6b`) and `pclinuxos-bios`
+(`pc6a`), and `pclinuxos-bios+reformat-ext4`'s plan: two builds with the same
+sha256s, leakscan 0 on six hosts and the Mac, `differ` only the three new
+plans, no broken invariant, all of `cargo test` ok with them (1075 unit
+tests, 17 of golden_plans).
+
+**GuestTest1's grades** (no grades file exists; they are here):
+
+- `pclinuxos`: **solid**. It boots, takes SSH, passes `vm-update --try` (PC3),
+  SticTest1 with both archivers on three hosts (PC5), HoltTest1 on two.
+  Update 2, the same 1fd336d2... on Chopin, Cinqcent, Copland and Cage.
+  GuestTest2's judge: every need PASS but `after:shadow`, a LIMIT.
+- `pclinuxos-bios`: **solid**, on the same evidence (2f7fdd9f... on the four).
+- Defects of both: no fingerprint until holt-bin has PC2; the restored
+  machine lacks drakx's boot splash until its next kernel update (PC2).
+  `pclinuxos-bios`: a rescue kernel before 6.13 can't mount its /.
+
+**Unproven:** install.sh's rewrite on a guest (QEMU's virtio disk has no
+/dev/disk/by-id name, so load left it, and said so); the second kernel's
+remade image was never booted; HoltTest2's own queue (a run needs a bko-holt
+with PC2 and 4e8e426a); `rewrite --check` ran only under `--reformat`.
 
 ## Risks
 

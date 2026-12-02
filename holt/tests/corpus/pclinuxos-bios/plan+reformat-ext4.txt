@@ -1,0 +1,124 @@
+# bko-holt load plan for layout.json
+# Source: host-1, PCLinuxOS 2026, BIOS boot with grub, dumped 2026-12-02T08:18:04Z
+#
+# Disks:
+#   vda (32 GiB) -> /dev/sdq
+#
+# Notes:
+#   - reformat vda3: xfs bc000000-0000-4000-8000-000000000004 -> ext4 (same UUID); its features: e2fsprogs 1.47's defaults, for a 6.18 kernel
+#   - fstab's /: ext4 with defaults,rw (pass 1)
+#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module
+#   - fstab's /proc (proc) isn't on the layout's disks; not mounted
+#   - fstab's /dev/pts (devpts) isn't on the layout's disks; not mounted
+#   - PCLinuxOS: /boot/grub2/install.sh, which grub2's update runs again, names the disk GRUB went on, /dev/sdq here, by its /dev/disk/by-id name (docs/design/pclinuxos.md); a USB disk, or one with no such name, leaves it naming the source's disk, which needs editing if the restored machine names that disk otherwise
+
+# ---- partition ----
+# vda -> /dev/sdq: clear the old table and signatures
+wipefs --all /dev/sdq
+# /dev/sdq: its first 4 MiB zeroed, and its last 1 MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)
+dd if=/dev/zero of=/dev/sdq bs=1M count=4 conv=fsync
+sh -c 'n=$(blockdev --getsz /dev/sdq) && dd if=/dev/zero of=/dev/sdq bs=512 seek=$((n - 2048)) count=2048 conv=fsync'
+# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)
+# vda1: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=2048 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=2097152 count=2048 conv=fsync
+# vda2: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=2099200 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=4194304 count=2048 conv=fsync
+# vda3: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=4196352 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=67106816 count=2048 conv=fsync
+# udev done with /dev/sdq before sfdisk takes it
+udevadm settle
+sfdisk --wipe always --wipe-partitions always /dev/sdq <<'EOF'
+label: dos
+label-id: 0xbc000001
+unit: sectors
+sector-size: 512
+
+/dev/sdq1 : start=2048, size=2097152, type=83
+/dev/sdq2 : start=2099200, size=2097152, type=83
+/dev/sdq3 : start=4196352, size=62912512, type=83
+EOF
+udevadm settle
+
+# ---- assemble ----
+# (nothing to do)
+
+# ---- format ----
+# vda1: ext4
+mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000001 -b 4096 -I 256 -N 65536 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000002,stripe_width=256,desc_size=64,resize=268435456 /dev/sdq1 1048576k
+tune2fs -r 13107 /dev/sdq1
+# check: /dev/sdq1 is ext4 with the source's features (read back by bko-holt's own probe)
+# vda2: swap
+mkswap -U bc000000-0000-4000-8000-000000000003 --pagesize 4096 /dev/sdq2
+# check: /dev/sdq2 is swap with the source's UUID, label and page size (read back by bko-holt's own probe)
+# vda3: ext4
+mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,orphan_file,metadata_csum_seed -U bc000000-0000-4000-8000-000000000004 /dev/sdq3
+# check: /dev/sdq3 is ext4 with the source's UUID and the features --reformat chose (read back by bko-holt's own probe)
+
+# ---- mount ----
+mkdir -p /mnt/bko-target
+mount -t ext4 -o rw /dev/sdq3 /mnt/bko-target
+mkdir -p /mnt/bko-target/boot
+mount -t ext4 -o rw /dev/sdq1 /mnt/bko-target/boot
+
+# ---- restore ----
+# snapshot latest of /srv/bko-repo, with BackOtter's restore flags
+RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
+# the atimes the restore set, for boot to put back after its reads
+sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before'
+
+# ---- boot ----
+# refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
+# the restored atimes (the restore stage lists them), to put back after this stage's reads
+sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
+# --reformat: fstab and the kernel command lines for the new filesystem
+bko-holt rewrite layout.json /mnt/bko-target --reformat /=ext4
+# the restored LVM devices file, kept
+sh -c 'rm -rf /run/bko-holt/lvm-devices; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent; }'
+mount --rbind --make-rslave /dev /mnt/bko-target/dev
+mount --rbind --make-rslave /proc /mnt/bko-target/proc
+mount --rbind --make-rslave /sys /mnt/bko-target/sys
+mount --rbind --make-rslave /run /mnt/bko-target/run
+# kernel 6.18.64-pclos1's initramfs, as installkernel has mkinitrd make it
+chroot /mnt/bko-target sh -c 'k=$1; [ -d "/lib/modules/$k/kernel" ] || { echo "kernel $k has no modules: its restored /boot/initrd-$k.img stays"; exit 0; }; INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f "$c" ] || . "$c"; m=/usr/lib/kbd/keymaps/i386/include/delete.map; w=; o=; if [ -f "$m.gz" ]; then w=$(mktemp) && touch -r "${m%/*}" "$w" || exit; if [ -e "$m" ] || [ -L "$m" ]; then mv "$m" "$m.bko-holt" || exit; o=1; fi; fi; b=; [ ! -d /etc/blkid ] || { mount -n -t tmpfs tmpfs /etc/blkid && b=1; }; mkinitrd -f "/boot/initrd-$k.img" "$k" $INITRDOPTS; s=$?; [ -z "$b" ] || umount -n /etc/blkid || umount -n -l /etc/blkid; [ -z "$o" ] || mv -f "$m.bko-holt" "$m" || [ "$s" -ne 0 ] || s=1; [ -z "$w" ] || { touch -r "$w" "${m%/*}" && rm -f "$w"; } || [ "$s" -ne 0 ] || s=1; exit "$s"' sh 6.18.64-pclos1
+# kernel 6.18.66-pclos1's initramfs, as installkernel has mkinitrd make it
+chroot /mnt/bko-target sh -c 'k=$1; [ -d "/lib/modules/$k/kernel" ] || { echo "kernel $k has no modules: its restored /boot/initrd-$k.img stays"; exit 0; }; INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f "$c" ] || . "$c"; m=/usr/lib/kbd/keymaps/i386/include/delete.map; w=; o=; if [ -f "$m.gz" ]; then w=$(mktemp) && touch -r "${m%/*}" "$w" || exit; if [ -e "$m" ] || [ -L "$m" ]; then mv "$m" "$m.bko-holt" || exit; o=1; fi; fi; b=; [ ! -d /etc/blkid ] || { mount -n -t tmpfs tmpfs /etc/blkid && b=1; }; mkinitrd -f "/boot/initrd-$k.img" "$k" $INITRDOPTS; s=$?; [ -z "$b" ] || umount -n /etc/blkid || umount -n -l /etc/blkid; [ -z "$o" ] || mv -f "$m.bko-holt" "$m" || [ "$s" -ne 0 ] || s=1; [ -z "$w" ] || { touch -r "$w" "${m%/*}" && rm -f "$w"; } || [ "$s" -ne 0 ] || s=1; exit "$s"' sh 6.18.66-pclos1
+chroot /mnt/bko-target grub2-install --target=i386-pc /dev/sdq
+# PCLinuxOS: /boot/grub2/install.sh, which grub2's updates run, made to name /dev/sdq, where GRUB is now, by its /dev/disk/by-id name, not the source's disk
+sh -c 'f=/mnt/bko-target/boot/grub2/install.sh; d=/dev/sdq; [ -f "$f" ] && [ "$(wc -l < "$f")" -le 1 ] && grep -qx '\''grub2-install /dev/[^ ]*'\'' "$f" || exit 0; r=$(readlink -f "$d") && [ -n "$r" ] || exit 0; b=/dev/disk/by-id; s=; for l in "$b"/usb-*; do [ -L "$l" ] && [ "$(readlink -f "$l")" = "$r" ] || continue; echo "$d is a USB disk: $f left naming the source'\''s disk"; exit 0; done; for g in '\''ata-*'\'' '\''scsi-*'\'' '\''virtio-*'\'' '\''nvme-*'\'' '\''wwn-*'\'' '\''nvme-eui.*'\''; do for l in "$b"/$g; do [ -L "$l" ] && [ "$(readlink -f "$l")" = "$r" ] || continue; case $g:${l##*/} in nvme-\*:nvme-eui.*|nvme-\*:nvme-nvme.*) continue;; esac; case $l in *[!A-Za-z0-9._:+/-]*) continue;; esac; s=$l; break 2; done; done; [ -n "$s" ] || { echo "$d has no /dev/disk/by-id name: $f left naming the source'\''s disk"; exit 0; }; grep -qxF "grub2-install $s" "$f" || sed -i "1s|^grub2-install /dev/[^ ]*\$|grub2-install $s|" "$f"'
+# os-prober off: it would list the rescue system's disks
+sh -c '[ ! -e /mnt/bko-target/usr/bin/os-prober ] || { f=/mnt/bko-target/usr/bin/true; [ -e "$f" ] || f=/mnt/bko-target/bin/true; mount --bind "$f" /mnt/bko-target/usr/bin/os-prober; }'
+chroot /mnt/bko-target env LANG=en_US.UTF-8 grub2-mkconfig -o /boot/grub2/grub.cfg
+sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinfo || umount /mnt/bko-target/usr/bin/os-prober'
+# --reformat: the initramfs has the new type's module; what's left of the old type, listed
+bko-holt rewrite layout.json /mnt/bko-target --check --reformat /=ext4
+# this restore's log, on the restored system
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
+# SELinux labels for the files the boot stage wrote
+chroot /mnt/bko-target sh -c '[ -f /etc/selinux/config ] || exit 0; . /etc/selinux/config; [ "${SELINUX:-disabled}" != disabled ] || exit 0; f=/etc/selinux/${SELINUXTYPE:-targeted}/contexts/files/file_contexts; [ ! -f "$f" ] || ! command -v setfiles >/dev/null || { [ ! -d /etc/kernel ] || set -- /etc/kernel; setfiles "$f" /boot /var/log/bko-holt "$@"; }'
+# SELinux labels for the mount points load made, which the mounts hide from the restore
+chroot /mnt/bko-target sh -c '[ -f /etc/selinux/config ] || exit 0; . /etc/selinux/config; [ "${SELINUX:-disabled}" != disabled ] || exit 0; f=/etc/selinux/${SELINUXTYPE:-targeted}/contexts/files/file_contexts; [ -f "$f" ] && command -v setfiles >/dev/null || exit 0; r=/run/bko-holt/mount-points; mkdir -p "$r" && mount --bind / "$r" || exit 1; setfiles -r "$r" "$f" "$r"/boot; s=$?; umount "$r"; [ $s = 0 ] || exit $s'
+umount --recursive /mnt/bko-target/run
+umount --recursive /mnt/bko-target/sys
+umount --recursive /mnt/bko-target/proc
+umount --recursive /mnt/bko-target/dev
+# the restored LVM devices file, put back
+sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm; }'
+# the atimes this stage's reads changed, put back
+bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | \
+             while IFS=$'\''\t'\'' read -r -d '\'''\'' a p; do [ -L "$p" ] || [ -e "$p" ] || continue; touch -a -h -d "@$a" -- "$p" 2>/dev/null || { [ ! -L "$p" ] && lsattr -d -- "$p" 2>/dev/null | cut -d'\'' '\'' -f1 | grep -q i && { chattr -i -- "$p"; touch -a -h -d "@$a" -- "$p"; chattr +i -- "$p"; }; }; done'
+
+# ---- close ----
+umount --recursive /mnt/bko-target
+# other mount namespaces' copies of the target's mounts
+sh -c 'me=$(readlink /proc/self/ns/mnt); seen=" $me "; at() { awk -v t=/mnt/bko-target '\''{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'\''; }; for f in /proc/[0-9]*/mountinfo; do grep -q '\''/mnt/bko-target[ /]'\'' "$f" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *" $ns "*) continue;; esac; seen="$seen$ns "; echo "unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))"; for m in $(at <"$f"); do nsenter -t "$p" -m umount --recursive "$m" || true; done; done; awk '\''{ for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) == "nsfs" && $4 ~ /^mnt:\[/) print $4, $5; break } }'\'' /proc/self/mountinfo | while read -r ns b; do case $seen in *" $ns "*) continue;; esac; seen="$seen$ns "; ms=$(nsenter --mount="$b" cat /proc/self/mountinfo | at); [ -n "$ms" ] || continue; echo "unmounting /mnt/bko-target in $ns (bound at $b)"; for m in $ms; do nsenter --mount="$b" umount --recursive "$m" || true; done; done'
+
+# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
+# golden_plans.rs: status filesystem /dev/sdq1 ext4 bc000000-0000-4000-8000-000000000001
+# golden_plans.rs: status filesystem /dev/sdq2 swap bc000000-0000-4000-8000-000000000003
+# golden_plans.rs: status filesystem /dev/sdq3 ext4 bc000000-0000-4000-8000-000000000004
+# golden_plans.rs: status mount /mnt/bko-target
+# golden_plans.rs: status mount /mnt/bko-target/boot
+# golden_plans.rs: exit 0, nothing on stderr

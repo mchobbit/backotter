@@ -1,11 +1,11 @@
 # H1: the dump corpus and its golden plans
 
-One redacted `bko-holt dump` of each of the corpus's 84 guests, and the plan
+One redacted `bko-holt dump` of each of the corpus's 86 guests, and the plan
 `bko-holt load` makes of each (docs/design/test2.md, "Shared pieces to
 build", H1).  `holt/tests/golden_plans.rs` plans every dump again and fails
 when a plan changes or breaks an invariant, so a change to load shows here
 first, as a diff of plans, and HoltTest2 runs the guests whose plans
-changed.  Most of the 84 are HoltTest2's sources (testvm/test2/classes.json);
+changed.  Most of the 86 are HoltTest2's sources (testvm/test2/classes.json);
 some are not sources yet, and golden_plans.rs logs each source with no dump
 (`NO DUMP`).
 
@@ -225,7 +225,23 @@ either.  guix15-lvm's golden plan makes LUKS1 again as guix15-luks's does
 source's ids (`pvcreate --uuid`, `vgcfgrestore`), which grubx64.efi's
 prefix, `(lvmid/VG-UUID/LV-UUID)`, names; guix15-zfs's makes the pool with
 the source's features and GUID and exports it at close.  Both boot stages
-make only the `Guix` NVRAM entry.  oi2610
+make only the `Guix` NVRAM entry.  pclinuxos and pclinuxos-bios
+(`make-bootstrap.sh pclinuxos`, `pclinuxos-bios`: PCLinuxOS 2026.11's KDE ISO
+installed by testvm/pclinuxos/install.sh, updated by vm-update; sysvinit, GRUB
+2 without shim, Red Hat's nash mkinitrd; docs/design/pclinuxos.md), built on
+2026-11-27 and 28, were added on 2026-12-02 from their HoltTest1 runs `pc6b`
+on cage and `pc6a` on chopin, PASS (the other host's of each passed too),
+pclinuxos's dumped by the static bko-holt 0.2.6 of 4e8e426a
+(`ff52086e...`), pclinuxos-bios's by the one before its mkfs.fat change
+(`7c6d4498...`), the images the same as the runs recorded.  pclinuxos is UEFI:
+an ESP at /boot/EFI, swap and an ext4 /, booted from EFI/BOOT with no NVRAM
+entry; its ESP is the first here that `mkfs.fat -a` makes (FATs of 571
+sectors, not whole clusters).  pclinuxos-bios is an ext4 /boot, swap and an
+XFS / with metadir, which Linux has since 6.13.  Both golden plans run
+`mkinitrd -f` for each of the two kernels, `grub2-install` (UEFI's with
+`--bootloader-id=pclinuxos --no-nvram`, and the copy at EFI/BOOT; BIOS's with
+`--target=i386-pc`, then /boot/grub2/install.sh made to name the disk) and
+`grub2-mkconfig`.  oi2610
 (`make-openindiana.sh oi2610`: OpenIndiana Hipster 2026.10 from its text
 ISO by its own text installer, driven over the console; UEFI, the whole
 disk from `zpool create -B`: a 256 MiB ESP nothing mounts, rpool with the
@@ -947,7 +963,15 @@ its 129, cage with 116 of its 121, choubox with 93 of its 97, the Mac with
 the git e-mail, 0 findings (their plans scanned too), and a check on czerny
 of both src.json for guix15-lvm's and guix15-luks's console-passphrase:
 none; the same sha256 from both builds (src.json `9691ec11...` and
-`ff5ea8db...`, index.tsv `d70aed33...`).
+`ff5ea8db...`, index.tsv `d70aed33...`).  So did pclinuxos and
+pclinuxos-bios (2026-12-02), collected and built twice from a private
+directory on chopin (/bkoscratch/pclos-pc6, the holt build in its RAM disk):
+chopin with 125 of its 130 strings and the raw dumps' identifiers, cinqcent
+with 126 of its 131, copland with 121 of its 126, cage with 118 of its 123,
+czerny with 116 of its 121, choubox with 94 of its 98, the Mac with the git
+e-mail, 0 findings (their plans scanned on the Mac too); the same sha256 from
+both builds (src.json `deee1d02...` and `d9b9960d...`, index.tsv
+`10fd27fc...`).
 
 ## The golden plans
 
@@ -970,7 +994,7 @@ test file for each (a line naming it), given with `--luks-header-dir` and
 named `/srv/bko-luks-headers` in the plan, and the dump planned has their
 SHA-256 in place of the real headers' (in memory only: src.json keeps the
 dump's).
-All 84 plans exit 0, without Problems.  They are Linux's plans (load's
+All 86 plans exit 0, without Problems.  They are Linux's plans (load's
 run directory is /run/bko-holt there, /var/run/bko-holt elsewhere): run
 golden_plans.rs on a Linux host.
 

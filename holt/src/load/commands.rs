@@ -4041,7 +4041,7 @@ pub fn mkswap(dev: &str, c: &Value) -> Vec<String> {
 }
 
 /// Contents assemble makes, not format.
-const MADE_BY_ASSEMBLE: [&str; 6] = [
+pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
     "linux_raid_member",
     "crypto_LUKS",
     "LVM2_member",
@@ -5547,6 +5547,14 @@ impl Builder<'_> {
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
                 continue;
             };
+            // A raw partition (crate::rawpart) has no filesystem until the
+            // restore stage writes its image, and is written unmounted.
+            if self.is_raw_partition(&src) {
+                self.notes.push(format!(
+                    "fstab's {file} is on {src}, a raw partition: written from its image by the restore stage, not mounted for the restore"
+                ));
+                continue;
+            }
             let mut opts = mount_options(&s(e, "options").unwrap_or_default());
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
@@ -5823,7 +5831,8 @@ impl Builder<'_> {
         // this layout kept none (a stick's copy or a layout given by hand
         // may be another backup's than the snapshot's); the machine's
         // system.json, in every snapshot since open question 15
-        // (snaplayout.rs); and /.bko-holt when no raw volume is under it:
+        // (snaplayout.rs); and /.bko-holt when no raw volume is under it
+        // (raw_globs leaves the raw partitions' directory out too):
         // the backup tool's staging, not the system's (a glob leaves out
         // the one path it names, `/**` only what is under it; rustic-bko
         // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py).
@@ -5835,7 +5844,7 @@ impl Builder<'_> {
             format!("!{}", crate::luksfetch::REPO_DIR),
             format!("!{}", crate::snaplayout::SYSTEM_PATH),
         ];
-        if raw_globs.is_empty() {
+        if !self.has_raw_volumes() {
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
         let only_bko = globs.is_empty()
@@ -5906,7 +5915,20 @@ impl Builder<'_> {
                 format!("left out of the restore: {bko_why}")
             } else {
                 let base = if only_raw {
-                    "left out of the restore: the raw volumes' images, written to their LVs after it"
+                    match (
+                        self.has_raw_volumes(),
+                        crate::rawpart::of_layout(&self.layout.v).is_empty(),
+                    ) {
+                        (true, true) => {
+                            "left out of the restore: the raw volumes' images, written to their LVs after it"
+                        }
+                        (true, false) => {
+                            "left out of the restore: the raw volumes' and raw partitions' images, written to their LVs and partitions after it"
+                        }
+                        (false, _) => {
+                            "left out of the restore: the raw partitions' images, written to their partitions after it"
+                        }
+                    }
                 } else if only_pools {
                     "left out of the restore: the files of the pools --pools leaves untouched"
                 } else if only_reformat {

@@ -4,14 +4,17 @@
 //!
 //! - **dump** (`mark`): which GPT partitions are raw, by a `Rule` the caller
 //!   chooses (`rule_for`; by default the Discoverable Partitions
-//!   Specification's usr, usr-verity and usr-verity-sig types, unless
-//!   mounted read-write).  Each gets `raw_partition` {image, why, empty,
+//!   Specification's usr, usr-verity and usr-verity-sig types, unless they
+//!   are mounted read-write, held by something but dm-verity, or hold what
+//!   load makes itself and no dm-verity is on them).  Each gets `raw_partition` {image, why, empty,
 //!   `size_bytes`, sha256} in `storage.disks[].partitions[]`, and, unless
 //!   it's an empty slot, a backup source `fstype: "raw"` with `from: null`
 //!   at `RAWPART_DIR/<PARTUUID>.img` of the backup's tree.  An empty slot
 //!   (its GPT name one of the rule's empty labels: systemd-sysupdate's
 //!   `_empty`) keeps its GPT entry, but not its bytes: load writes zeros
-//!   (R6), so stale old data is neither backed up nor kept.
+//!   (R6), so stale old data is neither backed up nor kept.  A raw
+//!   partition mounted itself (an erofs, read-only) is no backup source of
+//!   files: report leaves the mount out, as load's mount stage does.
 //! - **staging** (`stage`, `bko-holt rawpart-stage LAYOUT DIR`): the online
 //!   backup's step that copies each raw partition sparse to
 //!   `DIR/<PARTUUID>.img`, checking its size and SHA-256 against the dump's;
@@ -73,9 +76,10 @@ pub const DPS_USR_TYPES: [&str; 24] = [
     "3f324816-667b-46ae-86ee-9b0c0c6c11b4",
 ];
 
-/// Content types bko-holt load makes (format's, or assemble's): with
-/// `Rule::unmade`, a partition holding anything else, not mounted
-/// read-write, is taken raw.  (`crate::qubes`'s rule for LVs is the same.)
+/// Content types bko-holt load makes (format's, or assemble's): a partition
+/// holding one is not taken raw, unless dm-verity is on it.  With
+/// `Rule::unmade`, a partition holding anything else, not in use but
+/// read-only, is.  (`crate::qubes`'s rule for LVs is the same.)
 pub const MADE: [&str; 17] = [
     "ext2",
     "ext3",
@@ -101,7 +105,8 @@ pub const MADE: [&str; 17] = [
 /// own and calls `mark` (or `mark_with` for a rule of its own making).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
-    /// A partition of one of `DPS_USR_TYPES`, not mounted read-write.
+    /// A partition of one of `DPS_USR_TYPES`, whose content isn't one load
+    /// makes (`MADE`) unless dm-verity is on it.
     pub dps_usr: bool,
     /// A partition whose content isn't one load makes (`MADE`), or that
     /// holds nothing bko-holt recognises, not mounted read-write.  Off by
@@ -123,12 +128,17 @@ impl Rule {
         empty_prefixes: &[],
     };
 
-    /// What the rule makes of partition P (its dump JSON), RW whether it's
-    /// mounted read-write itself (not through a dm device on it).
-    pub fn decide(&self, p: &Value, rw: bool) -> Option<Pick> {
-        if rw || p.get("extended").and_then(Value::as_bool) == Some(true) {
+    /// What the rule makes of partition P (its dump JSON), in use as U.
+    /// Never raw: one mounted read-write, or held by anything but
+    /// dm-verity (dm-crypt, LVM, md: its bytes change under use, and load
+    /// makes what holds it), and one whose content load makes itself,
+    /// which comes back as files, unless dm-verity is on it.
+    pub fn decide(&self, p: &Value, u: Use) -> Option<Pick> {
+        if u.rw || u.held || p.get("extended").and_then(Value::as_bool) == Some(true) {
             return None;
         }
+        let content = p.at(&["content", "type"]).and_then(Value::as_str);
+        let made = !u.verity && content.is_some_and(|t| MADE.contains(&t));
         let ty = p
             .get("type")
             .and_then(Value::as_str)
@@ -142,26 +152,98 @@ impl Rule {
                     .map_or_else(|| ty.clone(), str::to_string)
             )
         } else if self.unmade {
-            match p.at(&["content", "type"]).and_then(Value::as_str) {
+            match content {
                 None => "nothing bko-holt recognises is on it".to_string(),
-                Some(t) if !MADE.contains(&t) => {
-                    format!("it holds {t}, which bko-holt load can't make")
-                }
-                Some(_) => return None,
+                Some(_) if made => return None,
+                Some(t) => format!("it holds {t}, which bko-holt load can't make as it is"),
             }
         } else {
             return None;
         };
         let label = p.get("partlabel").and_then(Value::as_str).unwrap_or("");
-        if self.empty_labels.contains(&label)
-            || self.empty_prefixes.iter().any(|x| label.starts_with(x))
+        // An empty slot in use (mounted, or verity on it) isn't one; one
+        // with stale old data is, whatever the data, but not a container
+        // assemble would make on it.
+        if (self.empty_labels.contains(&label)
+            || self.empty_prefixes.iter().any(|x| label.starts_with(x)))
+            && !u.mounted
+            && !u.verity
+            && !content.is_some_and(assembled_if_empty)
         {
             return Some(Pick::Empty(format!(
                 "an empty slot (GPT name \"{label}\"): its entry is kept, and zeros written, not its old bytes; {why}"
             )));
         }
-        Some(Pick::Image(why))
+        (!made).then_some(Pick::Image(why))
     }
+}
+
+/// Whether content type T on an empty slot, held by nothing, would still
+/// have load's assemble stage make something on the partition (a LUKS
+/// container is made only where it's open).
+pub(crate) fn assembled_if_empty(t: &str) -> bool {
+    t != "crypto_LUKS" && crate::load::commands::MADE_BY_ASSEMBLE.contains(&t)
+}
+
+/// How a partition is in use on the running system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Use {
+    /// Mounted itself (not through a dm device on it).
+    pub mounted: bool,
+    /// Mounted itself, read-write.
+    pub rw: bool,
+    /// A dm-verity device is on it (its data or its hash), so its bytes
+    /// don't change while it is.
+    pub verity: bool,
+    /// Anything else is on it: dm-crypt, LVM, md, a linear dm device.
+    pub held: bool,
+}
+
+impl Use {
+    /// How MOUNTS and sysfs's holders use partition P (its dump JSON).
+    fn of(sys: &Sys, p: &Value, mounts: &[Mount]) -> Use {
+        let mut u = Use::default();
+        for m in mounts.iter().filter(|m| mount_is_of(sys, m, p)) {
+            u.mounted = true;
+            u.rw |= m.options.split(',').next() == Some("rw");
+        }
+        for h in strs(p, "holders") {
+            if sys
+                .read_trim(&format!("/sys/block/{h}/dm/uuid"))
+                .is_some_and(|x| x.starts_with("CRYPT-VERITY-"))
+            {
+                u.verity = true;
+            } else {
+                u.held = true;
+            }
+        }
+        u
+    }
+}
+
+fn strs<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a str> {
+    v.get(k)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+/// Whether mount M is of partition P itself: by device number, or (btrfs
+/// and others have an anonymous one, 0:NN) by the device its source names.
+fn mount_is_of(sys: &Sys, m: &Mount, p: &Value) -> bool {
+    let str_of = |k: &str| p.get(k).and_then(Value::as_str).filter(|x| !x.is_empty());
+    if str_of("devno") == Some(m.devno.as_str()) {
+        return true;
+    }
+    m.source.starts_with("/dev/")
+        && (str_of("path") == Some(m.source.as_str())
+            || strs(p, "links").any(|l| l == m.source)
+            || std::fs::canonicalize(sys.p(&m.source)).is_ok_and(|c| {
+                c.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| Some(n) == str_of("name"))
+            }))
 }
 
 /// A raw partition: its image backed up, or an empty slot made zero.
@@ -183,12 +265,18 @@ pub fn image_path(partuuid: &str) -> String {
     format!("{RAWPART_DIR}/{}.img", partuuid.to_ascii_lowercase())
 }
 
-/// Whether MOUNTS mount the device DEVNO read-write (itself, not through a
-/// dm device on it).
-fn mounted_rw(mounts: &[Mount], devno: &str) -> bool {
-    mounts
-        .iter()
-        .any(|m| m.devno == devno && m.options.split(',').next() == Some("rw") && !devno.is_empty())
+/// Whether H is a SHA-256 as `sha256sum` prints it: 64 hex digits, in either
+/// case (`raw-write --sha256` takes no other).
+pub(crate) fn is_sha256(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether disk D of a dump (its JSON) is one load neither maps nor makes a
+/// table on: a RAM disk, or a ZFS volume (made inside its pool).  Its
+/// partitions are never raw.
+pub(crate) fn unmapped_kind(d: &Value) -> bool {
+    d.get("kind").and_then(Value::as_str) == Some("ram")
+        || strs(d, "links").any(|l| l.starts_with("/dev/zvol/"))
 }
 
 /// SHA-256 of SIZE bytes of SRC from its start, as `sha256sum` prints it,
@@ -207,12 +295,13 @@ fn sha256_of(src: &dyn crate::bytes::ByteSource, size: u64) -> Option<String> {
 
 /// `mark_with` by RULE.
 pub fn mark(sys: &Sys, disks: &mut [Value], mounts: &[Mount], rule: &Rule) -> Vec<Value> {
-    mark_with(sys, disks, mounts, &|p, rw| rule.decide(p, rw))
+    mark_with(sys, disks, mounts, &|p, u| rule.decide(p, u))
 }
 
 /// Marks each GPT partition of DISKS that DECIDE picks (its dump JSON, and
-/// whether it's mounted read-write) with `raw_partition`, and gives the
-/// backup sources of those that aren't empty slots.  Each image's size is
+/// how it's in use) with `raw_partition`, and gives the backup sources of
+/// those that aren't empty slots; none on a RAM disk or a ZFS volume, which
+/// load makes no table on.  Each image's size is
 /// the GPT entry's, exact, and its SHA-256 is read off the partition
 /// device here (None, with a warning, when dump can't read it: load then
 /// refuses the plan).
@@ -220,10 +309,13 @@ pub fn mark_with(
     sys: &Sys,
     disks: &mut [Value],
     mounts: &[Mount],
-    decide: &dyn Fn(&Value, bool) -> Option<Pick>,
+    decide: &dyn Fn(&Value, Use) -> Option<Pick>,
 ) -> Vec<Value> {
     let mut sources = Vec::new();
     for d in disks.iter_mut() {
+        if unmapped_kind(d) {
+            continue;
+        }
         if d.at(&["partition_table", "type"]).and_then(Value::as_str) != Some("gpt") {
             continue;
         }
@@ -231,12 +323,7 @@ pub fn mark_with(
             continue;
         };
         for p in parts.iter_mut() {
-            let devno = p
-                .get("devno")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let Some(pick) = decide(p, mounted_rw(mounts, &devno)) else {
+            let Some(pick) = decide(p, Use::of(sys, p, mounts)) else {
                 continue;
             };
             let name = p
@@ -314,7 +401,8 @@ pub fn mark_with(
 }
 
 /// The raw partitions of a dump LAYOUT: (partition name, its PARTUUID,
-/// its `raw_partition`).
+/// its `raw_partition`).  Those on a RAM disk or a ZFS volume (a dump from
+/// before they were left out) aren't: load makes no table there.
 pub fn of_layout(layout: &Value) -> Vec<(String, String, Value)> {
     let mut out = Vec::new();
     for d in layout
@@ -322,6 +410,7 @@ pub fn of_layout(layout: &Value) -> Vec<(String, String, Value)> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|d| !unmapped_kind(d))
     {
         for p in d
             .get("partitions")
@@ -421,7 +510,8 @@ fn copy_sparse(dev: &std::path::Path, out: &std::path::Path, size: u64) -> Resul
 }
 
 /// DIR made if it isn't there, and 0700: a directory, not a symbolic link
-/// to one, chmodded through the directory it checked (its device and inode
+/// to one (DIR has no trailing `/` or `/.`, which would follow it: `stage`
+/// takes them off), chmodded through the directory it checked (its device and inode
 /// the same as the lstat's).
 fn private_dir(dir: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -450,7 +540,7 @@ fn private_dir(dir: &std::path::Path) -> Result<(), String> {
 /// its SHA-256 the dump's, else an error (the partition changed since the
 /// dump: dump again) and the image removed.  A PARTUUID that isn't one
 /// file-name word (ASCII letters, digits and `-`), or a partition without
-/// the dump's SHA-256, is refused before anything is written.  Other
+/// the dump's SHA-256 (64 hex digits), is refused before anything is written.  Other
 /// `*.img` files in DIR are removed, so a reused DIR holds this layout's
 /// images only.
 pub fn stage(
@@ -472,15 +562,23 @@ pub fn stage(
                 "{name}: its PARTUUID {uuid:?} isn't one (ASCII letters, digits and -)"
             ));
         }
-        if r.get("sha256")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        {
-            return Err(format!(
-                "{name} ({uuid}): the dump has no SHA-256 for it (dump as root)"
-            ));
+        match r.get("sha256").and_then(Value::as_str) {
+            None | Some("") => {
+                return Err(format!(
+                    "{name} ({uuid}): the dump has no SHA-256 for it (dump as root)"
+                ));
+            }
+            Some(h) if !is_sha256(h) => {
+                return Err(format!(
+                    "{name} ({uuid}): the dump's SHA-256 for it, {h:?}, isn't one (64 hex digits)"
+                ));
+            }
+            Some(_) => {}
         }
     }
+    // Rebuilt from its components: `link/` and `link/.` are `link`, which
+    // lstat doesn't follow.
+    let dir: &std::path::Path = &dir.components().collect::<std::path::PathBuf>();
     private_dir(dir)?;
     let want: Vec<String> = raws.iter().map(|(_, u, _)| format!("{u}.img")).collect();
     for e in std::fs::read_dir(dir)
@@ -503,7 +601,7 @@ pub fn stage(
             let _ = std::fs::remove_file(&file);
             format!("{name}: {e}")
         })?;
-        if sha != want_sha {
+        if !sha.eq_ignore_ascii_case(want_sha) {
             let _ = std::fs::remove_file(&file);
             return Err(format!(
                 "{name} ({uuid}): its SHA-256 is {sha} now, {want_sha} in the dump: it changed since, so dump again"
@@ -612,41 +710,47 @@ mod tests {
     #[test]
     fn rules() {
         let g = Rule::GENERIC;
+        let idle = Use::default();
+        let rw = Use {
+            mounted: true,
+            rw: true,
+            ..idle
+        };
         assert!(matches!(
             g.decide(
                 &part("vda3", USR, "a", "gnomeos_usr_51", 4096, Some("erofs")),
-                false
+                idle
             ),
             Some(Pick::Image(_))
         ));
         assert!(matches!(
-            g.decide(&part("vda4", VERITY, "b", "_empty", 4096, None), false),
+            g.decide(&part("vda4", VERITY, "b", "_empty", 4096, None), idle),
             Some(Pick::Empty(_))
         ));
         // Mounted read-write itself: its files are backed up.
         assert!(
-            g.decide(&part("vda3", USR, "a", "usr", 4096, Some("ext4")), true)
+            g.decide(&part("vda3", USR, "a", "usr", 4096, Some("erofs")), rw)
                 .is_none()
         );
         // Unmade content counts only with `unmade`.
         let other = part("vda6", LINUX, "c", "x", 4096, Some("erofs"));
-        assert!(g.decide(&other, false).is_none());
+        assert!(g.decide(&other, idle).is_none());
         let u = Rule {
             unmade: true,
             empty_prefixes: &["os_usr_empty"],
             ..Rule::GENERIC
         };
-        assert!(matches!(u.decide(&other, false), Some(Pick::Image(w)) if w.contains("erofs")));
+        assert!(matches!(u.decide(&other, idle), Some(Pick::Image(w)) if w.contains("erofs")));
         assert!(matches!(
-            u.decide(&part("vda7", LINUX, "d", "", 4096, None), false),
+            u.decide(&part("vda7", LINUX, "d", "", 4096, None), idle),
             Some(Pick::Image(_))
         ));
         assert!(
-            u.decide(&part("vda8", LINUX, "e", "", 4096, Some("btrfs")), false)
+            u.decide(&part("vda8", LINUX, "e", "", 4096, Some("btrfs")), idle)
                 .is_none()
         );
         assert!(matches!(
-            u.decide(&part("vda9", USR, "f", "os_usr_empty_v", 4096, None), false),
+            u.decide(&part("vda9", USR, "f", "os_usr_empty_v", 4096, None), idle),
             Some(Pick::Empty(_))
         ));
         assert_eq!(image_path("AB-CD"), "/.bko-holt/rawpart/ab-cd.img");
@@ -840,5 +944,186 @@ mod tests {
                 .is_some_and(Value::is_null)
         );
         assert!(sys.warnings().iter().any(|w| w.contains("SHA-256")));
+    }
+
+    fn marked(t: &Tree, disk: &str, mounts: &str) -> (Value, Vec<Value>) {
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let mut disks = vec![crate::json::parse(disk).unwrap()];
+        let src = mark(
+            &sys,
+            &mut disks,
+            &crate::mounts::parse_mountinfo(mounts),
+            &Rule::GENERIC,
+        );
+        (disks.remove(0), src)
+    }
+
+    /// One partition of type TY, GPT name LABEL, content CONTENT, held by
+    /// HOLDERS, with MOUNTS: "image", "empty" or "no" (not raw).
+    fn pick_of(label: &str, content: Option<&str>, holders: &[&str], mounts: &str) -> &'static str {
+        let t = Tree::new("rawpart-use");
+        t.file("/dev/vda3", vec![7u8; 4096])
+            .file("/sys/block/dm-0/dm/uuid", "CRYPT-VERITY-0123-usr\n")
+            .file("/sys/block/dm-1/dm/uuid", "CRYPT-LUKS2-0123-usr\n")
+            .file("/sys/block/md0/md/level", "raid1\n");
+        let mut p = part(
+            "vda3",
+            USR,
+            "11111111-2222-4333-8444-555555555555",
+            label,
+            4096,
+            content,
+        );
+        p.put(
+            "holders",
+            holders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        );
+        let (d, src) = marked(
+            &t,
+            &format!(
+                r#"{{"name": "vda", "kind": "disk", "partition_table": {{"type": "gpt"}}, "partitions": [{}]}}"#,
+                p.compact()
+            ),
+            mounts,
+        );
+        let r = d.at(&["partitions", "0", "raw_partition"]);
+        let what = match r.map(|r| r.get("empty") == Some(&Value::Bool(true))) {
+            None => "no",
+            Some(true) => "empty",
+            Some(false) => "image",
+        };
+        assert_eq!(src.len(), usize::from(what == "image"));
+        what
+    }
+
+    /// A DPS /usr partition in use (GN3's review): read-write by an
+    /// anonymous device number (btrfs's, its source the partition), or held
+    /// by dm-crypt, md or LVM: not raw.  Neither is one whose content load
+    /// makes itself (read-only mounted, or not at all), but what dm-verity
+    /// is on is raw, whatever it holds.
+    #[test]
+    fn in_use_is_not_taken_raw() {
+        let ro = "40 1 253:4 / /usr ro,relatime - ext4 /dev/vda3 ro\n";
+        // (part()'s devno is 253:<length of its name>.)
+        assert_eq!(pick_of("usr", Some("erofs"), &[], ""), "image");
+        assert_eq!(pick_of("usr", None, &["dm-0"], ""), "image");
+        // Read-write by the mount's source alone, its devno anonymous.
+        for (fs, src) in [("btrfs", "/dev/vda3"), ("reiserfs", "/dev/vda3")] {
+            let m = format!("40 1 0:37 / /usr rw,relatime - {fs} {src} rw\n");
+            assert_eq!(pick_of("usr", Some(fs), &[], &m), "no", "{fs} {src}");
+        }
+        // Content load makes: files, not bytes.
+        for c in ["ext4", "xfs", "btrfs", "vfat", "swap"] {
+            assert_eq!(pick_of("usr", Some(c), &[], ro), "no", "{c}");
+            assert_eq!(pick_of("usr", Some(c), &[], ""), "no", "{c}");
+        }
+        for c in [
+            "crypto_LUKS",
+            "LVM2_member",
+            "linux_raid_member",
+            "zfs_member",
+        ] {
+            for h in [&[][..], &["dm-1"], &["md0"]] {
+                assert_eq!(pick_of("usr", Some(c), h, ""), "no", "{c} {h:?}");
+            }
+        }
+        // Held by anything but dm-verity (plain dm-crypt, md with its
+        // superblock at the end), or by both.
+        assert_eq!(pick_of("usr", None, &["dm-1"], ""), "no");
+        assert_eq!(pick_of("usr", Some("erofs"), &["md0"], ""), "no");
+        assert_eq!(pick_of("usr", Some("erofs"), &["dm-0", "dm-1"], ""), "no");
+        // dm-verity on an ext4: its bytes are the content.
+        assert_eq!(pick_of("usr", Some("ext4"), &["dm-0"], ""), "image");
+
+        // An empty slot: stale data in it is nothing, unless assemble would
+        // make something of it; one in use isn't empty.
+        for c in [None, Some("erofs"), Some("ext4"), Some("crypto_LUKS")] {
+            assert_eq!(pick_of("_empty", c, &[], ""), "empty", "{c:?}");
+        }
+        assert_eq!(pick_of("_empty", Some("LVM2_member"), &[], ""), "no");
+        assert_eq!(pick_of("_empty", Some("crypto_LUKS"), &["dm-1"], ""), "no");
+        assert_eq!(pick_of("_empty", Some("erofs"), &["dm-0"], ""), "image");
+        assert_eq!(pick_of("_empty", Some("ext4"), &[], ro), "no");
+    }
+
+    /// A RAM disk's or a ZFS volume's partitions are never raw (load makes
+    /// no table there), nor are those an older dump marked.
+    #[test]
+    fn no_raw_partition_on_a_zvol_or_ram_disk() {
+        let t = Tree::new("rawpart-zvol");
+        t.file("/dev/zd0p3", vec![7u8; 4096]);
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        for (kind, link) in [("disk", "/dev/zvol/tank/vm"), ("ram", "/dev/disk/x")] {
+            let disk = |p: &Value| {
+                format!(
+                    r#"{{"name": "zd0", "kind": "{kind}", "links": ["/dev/disk/by-id/y", "{link}"], "partition_table": {{"type": "gpt"}}, "partitions": [{}]}}"#,
+                    p.compact()
+                )
+            };
+            let mut p = part("zd0p3", USR, uuid, "u", 4096, Some("erofs"));
+            let (d, src) = marked(&t, &disk(&p), "");
+            assert!(src.is_empty(), "{kind}");
+            assert!(d.at(&["partitions", "0", "raw_partition"]).is_none());
+            p.put(
+                "raw_partition",
+                crate::json::parse(r#"{"image": "x", "empty": false}"#).unwrap(),
+            );
+            let l = crate::json::parse(&format!(r#"{{"storage": {{"disks": [{}]}}}}"#, disk(&p)))
+                .unwrap();
+            assert!(of_layout(&l).is_empty(), "{kind}");
+        }
+    }
+
+    /// DIR named through a symbolic link with a trailing slash (or `/.`),
+    /// which lstat would follow: refused too, and what it names unchanged.
+    /// A SHA-256 that isn't 64 hex digits is refused before DIR is made.
+    #[test]
+    fn stage_refuses_a_trailing_slash_link_and_a_bad_sha256() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("rawpart-slash");
+        let img = vec![9u8; 4096];
+        t.file("/dev/vda3", &img);
+        let ua = "11111111-2222-4333-8444-555555555555";
+        let (d, _) = marked(
+            &t,
+            &format!(
+                r#"{{"name": "vda", "partition_table": {{"type": "gpt"}}, "partitions": [{}]}}"#,
+                part("vda3", USR, ua, "u", 4096, Some("erofs")).compact()
+            ),
+            "",
+        );
+        let text = format!(r#"{{"storage": {{"disks": [{}]}}}}"#, d.compact());
+        let layout = crate::json::parse(&text).unwrap();
+        let devs = t.p("/by-partuuid");
+        std::fs::create_dir_all(&devs).unwrap();
+        std::fs::write(devs.join(ua), &img).unwrap();
+        let real = t.p("/real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(real.join("vm.img"), b"keep").unwrap();
+        let link = t.p("/link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for end in ["/", "//", "/."] {
+            let dir = std::path::PathBuf::from(format!("{}{end}", link.display()));
+            let e = stage(&layout, &dir, &devs).unwrap_err();
+            assert!(e.contains("symbolic link"), "{end}: {e}");
+            assert_eq!(std::fs::read(real.join("vm.img")).unwrap(), b"keep");
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 1);
+            assert_eq!(
+                std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        // A directory with a trailing slash is fine.
+        let dir = std::path::PathBuf::from(format!("{}/", t.p("/stage").display()));
+        assert_eq!(stage(&layout, &dir, &devs).unwrap().len(), 1);
+        let sha = crate::bytes::sha256_hex(&img);
+        let fresh = t.p("/fresh");
+        for bad in [&sha[..63], "zz", &format!("{sha}0")] {
+            let l = crate::json::parse(&text.replace(&sha, bad)).unwrap();
+            let e = stage(&l, &fresh, &devs).unwrap_err();
+            assert!(e.contains("64 hex digits"), "{bad}: {e}");
+            assert!(!fresh.exists(), "{bad}");
+        }
     }
 }

@@ -276,17 +276,9 @@ impl Layout {
             .into_iter()
             .flatten()
         {
-            if d.get("kind").and_then(Value::as_str) == Some("ram") {
-                continue;
-            }
-            // A ZFS volume (zdN) is made inside its pool, not mapped to a disk.
-            if d.get("links")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|l| l.starts_with("/dev/zvol/"))
-            {
+            // A RAM disk; a ZFS volume (zdN), made inside its pool, not
+            // mapped to a disk.
+            if crate::rawpart::unmapped_kind(d) {
                 continue;
             }
             let sector = d

@@ -1368,6 +1368,23 @@ pub fn build_with(
     });
     let other = section(&[Kind::Zram, Kind::Rom, Kind::Floppy], &|_| None);
 
+    let mount_dev = |m: &Mount| {
+        ctx.by_devno(&m.devno)
+            .map(|d| d.b.name.clone())
+            .or_else(|| ctx.resolve(sys, &m.source))
+    };
+    // A raw partition mounted itself (read-only, or it wouldn't be one) is
+    // backed up as its image, not as its files: no layout mount.
+    let raw_parts: Vec<&str> = disks
+        .iter()
+        .filter_map(|d| d.get("partitions").and_then(Value::as_array))
+        .flatten()
+        .filter(|p| p.get("raw_partition").is_some())
+        .filter_map(|p| p.get("name").and_then(Value::as_str))
+        .collect();
+    let of_raw = |m: &Mount| {
+        !raw_parts.is_empty() && mount_dev(m).is_some_and(|d| raw_parts.contains(&d.as_str()))
+    };
     // erofs is a layout mount unless it is a view (erofs_view).
     let non_erofs: Vec<&Mount> = mountinfo
         .iter()
@@ -1377,6 +1394,7 @@ pub fn build_with(
         .iter()
         .filter(|m| mounts::is_layout_mount(m))
         .filter(|m| !erofs_view(&ctx, m, &non_erofs))
+        .filter(|m| !of_raw(m))
         .collect();
     for m in layout_mounts.iter().filter(|m| m.fstype == "erofs") {
         sys.warn(format!(
@@ -1388,11 +1406,6 @@ pub fn build_with(
         sys.warn("/etc/pve is Proxmox VE's pmxcfs (FUSE), not a file system to back up: its data is /var/lib/pve-cluster/config.db, a file on /, and comes back with /");
     }
     let loop_mounts = loop_aliases(&ctx, &layout_mounts);
-    let mount_dev = |m: &Mount| {
-        ctx.by_devno(&m.devno)
-            .map(|d| d.b.name.clone())
-            .or_else(|| ctx.resolve(sys, &m.source))
-    };
     let mounts_json: Vec<Value> = layout_mounts
         .iter()
         .map(|m| {

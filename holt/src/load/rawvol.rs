@@ -153,13 +153,26 @@ impl Builder<'_> {
         self.raw_dms()
             .iter()
             .any(|d| s(d, "name").as_deref() == Some(src))
-            || crate::rawpart::of_layout(&self.layout.v)
-                .iter()
-                .any(|(n, _, _)| n == src)
+            || self.is_raw_partition(src)
+    }
+
+    /// Whether source device SRC is a raw partition (crate::rawpart): its
+    /// bytes come in the restore stage, so nothing mounts it before.
+    pub(crate) fn is_raw_partition(&self, src: &str) -> bool {
+        crate::rawpart::of_layout(&self.layout.v)
+            .iter()
+            .any(|(n, _, _)| n == src)
+    }
+
+    /// Whether the dump took any LV as a raw volume.
+    pub(crate) fn has_raw_volumes(&self) -> bool {
+        !self.raw_dms().is_empty()
     }
 
     /// The main restore leaves the raw volumes' and raw partitions' images
-    /// out: they go to their LVs and partitions, not into the tree.
+    /// out: they go to their LVs and partitions, not into the tree; the raw
+    /// partitions' directory with them (a `/**` glob leaves out only what
+    /// is under it).
     pub(crate) fn raw_globs(&self) -> Vec<String> {
         let mut g = Vec::new();
         if !self.raw_dms().is_empty() {
@@ -167,45 +180,80 @@ impl Builder<'_> {
         }
         if !crate::rawpart::of_layout(&self.layout.v).is_empty() {
             g.push(format!("!{}/**", crate::rawpart::RAWPART_DIR));
+            g.push(format!("!{}", crate::rawpart::RAWPART_DIR));
         }
         g
     }
 
     /// Raw partitions (crate::rawpart): sizes are exact, so a plan whose
     /// raw partition isn't the dump's size (an edited layout; --fit-largest
-    /// never chooses one) is refused, as is one whose image has no SHA-256
-    /// in the dump (it couldn't read the partition), which the restore
-    /// checks.
+    /// never chooses one) is refused, by what the table is made from (its
+    /// sectors) as by its `size_bytes`.  So is one whose image couldn't be
+    /// checked (no SHA-256 in the dump, which couldn't read the partition,
+    /// or not one), or isn't at its PARTUUID's path; and one the assemble
+    /// stage would make something on (a dump from before they weren't
+    /// raw), which the image would be written under.
     pub(crate) fn rawpart_problems(&mut self) {
-        for d in self.layout.arr(&["storage", "disks"]).to_vec() {
-            for p in d
-                .get("partitions")
-                .and_then(Value::as_array)
+        let mut problems = Vec::new();
+        for (name, uuid, r) in crate::rawpart::of_layout(&self.layout.v) {
+            let p = super::layout::find_device(&self.layout.v, &name);
+            let want = r.get("size_bytes").and_then(Value::as_u64);
+            let json = p.and_then(|p| p.get("size_bytes")).and_then(Value::as_u64);
+            let table = self
+                .layout
+                .disks
+                .iter()
+                .flat_map(|d| d.parts.iter().map(move |p| (d, p)))
+                .find(|(_, p)| p.name == name)
+                .and_then(|(d, p)| p.sectors.checked_mul(d.sector_size));
+            let human = |n: Option<u64>| n.map_or("none".into(), crate::report::human);
+            let why = s(&r, "why").unwrap_or_default();
+            // `size_bytes` of the partition may be absent: the table is made
+            // from its sectors.
+            let wrong = [table, json.or(table)]
                 .into_iter()
-                .flatten()
+                .find(|&have| have.is_none() || have != want);
+            if let Some(have) = wrong {
+                problems.push(format!(
+                    "{name} is a raw partition ({why}), which comes back byte for byte, so its size is exact: {} in this plan, {} in the dump",
+                    human(have),
+                    human(want)
+                ));
+            }
+            let empty = r.get("empty").and_then(Value::as_bool) == Some(true);
+            if let Some(t) = p
+                .and_then(|p| p.at(&["content", "type"]))
+                .and_then(Value::as_str)
+                .filter(|t| {
+                    super::commands::MADE_BY_ASSEMBLE.contains(t)
+                        && !(empty && !crate::rawpart::assembled_if_empty(t))
+                })
             {
-                let Some(r) = p.get("raw_partition").filter(|r| !r.is_null()) else {
-                    continue;
-                };
-                let name = s(p, "name").unwrap_or_default();
-                let want = r.get("size_bytes").and_then(Value::as_u64);
-                let have = p.get("size_bytes").and_then(Value::as_u64);
-                if want != have {
-                    self.problems.push(format!(
-                        "{name} is a raw partition ({}), which comes back byte for byte, so its size is exact: {} in this plan, {} in the dump",
-                        s(r, "why").unwrap_or_default(),
-                        have.map_or("none".into(), crate::report::human),
-                        want.map_or("none".into(), crate::report::human)
-                    ));
-                }
-                let empty = r.get("empty").and_then(Value::as_bool) == Some(true);
-                if !empty && r.get("sha256").and_then(Value::as_str).is_none() {
-                    self.problems.push(format!(
-                        "{name} is a raw partition, but the dump has no SHA-256 of it (it couldn't read the partition: dump as root), so its image couldn't be checked"
-                    ));
-                }
+                problems.push(format!(
+                    "{name} is a raw partition, but it holds {t}, which load makes itself: its image would be written under it (a dump from an older bko-holt; dump again)"
+                ));
+            }
+            if empty {
+                continue;
+            }
+            match r.get("sha256").and_then(Value::as_str) {
+                None | Some("") => problems.push(format!(
+                    "{name} is a raw partition, but the dump has no SHA-256 of it (it couldn't read the partition: dump as root), so its image couldn't be checked"
+                )),
+                Some(h) if !crate::rawpart::is_sha256(h) => problems.push(format!(
+                    "{name} is a raw partition, but its SHA-256 in the dump, {h:?}, isn't one (64 hex digits), so its image couldn't be checked"
+                )),
+                Some(_) => {}
+            }
+            let image = crate::rawpart::image_path(&uuid);
+            if uuid.is_empty() || s(&r, "image").as_deref() != Some(image.as_str()) {
+                problems.push(format!(
+                    "{name} is a raw partition, but its image in the dump, {:?}, isn't its PARTUUID's, {image:?}",
+                    s(&r, "image").unwrap_or_default()
+                ));
             }
         }
+        self.problems.extend(problems);
     }
 
     /// Without --repo: what the restore stage would have done for the raw

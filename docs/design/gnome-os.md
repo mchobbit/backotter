@@ -475,11 +475,23 @@ Rule::GENERIC = { dps_usr: true, unmade: false, empty_labels: &["_empty"], empty
 Rule { unmade: true, empty_labels: &["_empty", "gnomeos_usr_empty", "gnomeos_usr_v_empty"], ..Rule::GENERIC }
 ```
 
-A partition mounted read-write itself (by devno, not through a dm device
-on it) is never raw, and neither is an MBR one. `Rule::decide(part_json, rw)
--> Option<Pick>` (`Pick::Image(why)` or `Pick::Empty(why)`) is public, and
-`rawpart::mark_with(sys, disks, mounts, &dyn Fn(&Value, bool) ->
-Option<Pick>)` takes any decision, should GN2 need one a `Rule` can't say
+Never raw (F2, the GN3 review's fixes):
+- a partition mounted read-write itself, by devno or (btrfs's is anonymous)
+  by the device the mount's source names;
+- one held by anything but dm-verity (dm-crypt, LVM, md, a linear dm
+  device), by sysfs's holders;
+- one holding what load makes itself (`rawpart::MADE`), unless dm-verity is
+  on it: it comes back as files, as before raw partitions;
+- an MBR one, and one on a RAM disk or a ZFS volume, which load makes no
+  table on.
+
+An empty slot in use (mounted, or verity on it) isn't one: its bytes are
+taken. One holding an LVM, md or ZFS member isn't raw at all. A raw
+partition mounted read-only itself (an erofs) is no layout mount and no
+backup source of files. `Rule::decide(part_json, rawpart::Use) ->
+Option<Pick>` (`Use` {mounted, rw, verity, held}; `Pick::Image(why)` or
+`Pick::Empty(why)`) is public, and `rawpart::mark_with(sys, disks, mounts,
+&dyn Fn(&Value, Use) -> Option<Pick>)` takes any decision, should GN2 need one a `Rule` can't say
 (by the verity hash partitions' blkid type, say). `Rule::GENERIC` is on for
 every system. No corpus or golden dump has a DPS usr partition, so no plan
 changed. `unmade` is off by default because a BIOS boot partition or
@@ -497,13 +509,18 @@ entry stays in the table, and its old bytes are neither backed up nor kept
 partition's.
 
 **load:**
-- `format` leaves a raw partition alone (`is_raw_volume` covers both).
+- `format` leaves a raw partition alone (`is_raw_volume` covers both), and
+  `mount` leaves out an fstab line on one, with a note.
 - `--fit-largest` refuses when the largest partition is raw (new
   `fit_refused` reason `raw_partition`, in holt-json.md).
-- `rawpart_problems` refuses a plan whose raw partition's `size_bytes`
-  isn't its `raw_partition.size_bytes` (an edited layout), and one whose
-  image has no SHA-256 in the dump.
-- The main restore leaves `!/.bko-holt/rawpart/**` out.
+- `rawpart_problems` refuses a plan whose raw partition's size (its
+  `sectors`, which the table is made from, and its `size_bytes`) isn't its
+  `raw_partition.size_bytes`, or is in neither place (an edited layout);
+  one whose image's SHA-256 in the dump is missing or isn't 64 hex digits,
+  or whose image isn't its PARTUUID's; and one holding a container the
+  assemble stage would make (an older dump).
+- The main restore leaves `/.bko-holt/rawpart`, what is under it, and
+  `/.bko-holt` out (`/.bko-holt` stays only with Qubes's raw volumes).
 - The restore stage then writes each image: `ARCHIVER dump
   SNAP:/.bko-holt/rawpart/<partuuid>.img | bko-holt raw-write --size N
   --sha256 H --chunk 1048576 /dev/<target partition>`. Only the chunks
@@ -519,9 +536,9 @@ the dump LAYOUT sparse (4 KiB zero blocks become holes) from
 `DIR/<partuuid>.img`. Each image is checked against the dump's size and
 SHA-256; a partition that changed since the dump fails with exit 1, and
 its image is removed. A PARTUUID that isn't one file-name word (ASCII
-letters, digits and `-`), or a partition with no SHA-256 in the dump,
-fails before anything is copied. DIR is made 0700 (a symbolic link is
-refused) and each image 0600, made anew (ext-audit 002, 009). It
+letters, digits and `-`), or a partition with no SHA-256 in the dump (64
+hex digits), fails before anything is copied. DIR is made 0700 (a symbolic
+link is refused, one named with a trailing slash too) and each image 0600, made anew (ext-audit 002, 009). It
 removes DIR's other `.img` files and prints "PARTUUID BYTES SHA256" for
 each image. The caller does the rest:
 
@@ -537,14 +554,17 @@ from the mounted overlay. `--dev-dir` then points at the host's view of
 the guest's partitions, or by-partuuid works as it is once udev has seen
 the overlay's partitions.
 
-**Tests:** `rawpart::tests` (rules, mark and stage with a changed or short
-device, unprivileged), `bytes::sha256_tests::streaming_matches`,
+**Tests:** `rawpart::tests` (rules, partitions in use, zvols, mark and
+stage with a changed or short device, a trailing-slash link, unprivileged),
+`bytes::sha256_tests::streaming_matches`,
 `load::rawvol::tests::sha256_checked`,
 `load::fit::tests::a_raw_largest_is_refused`, and the scenario
 `scenarios::raw_gpt_partitions`. That scenario is a Debian on GPT with an
 A/B DPS `/usr` (A's usr and usr-verity, B `_empty` holding stale bytes),
 taken from dump through redaction to the plan's format and restore
-stages, plus the exact-size and missing-SHA-256 refusals.
+stages, plus the exact-size and missing-SHA-256 refusals; its
+`raw_gpt_partitions_*` siblings (F2) cover a plain ext4 `/usr`, a raw
+partition mounted read-only, the other refusals and the globs.
 
 ### `load` on GNOME OS
 
@@ -984,7 +1004,7 @@ restore breaks TPM unlock with or without bko (https://os.gnome.org/docs/using.h
 
 Where it stands:
 
-- **GN3 is done.** a14c3e3, with ext-audit fixes 06a9a59. Its review never ran.
+- **GN3 is done.** a14c3e3, with ext-audit fixes 06a9a59. Its review ran 2026-12-02 and its findings are fixed (F2).
 - **GN1 is part done.** In git: `make-gnomeos.sh` (dae5943), `testvm/gnomeos/` (3b1ac58) and the `rebuild-one.sh` lines. On Chopin: the 51.1 ISO and its SHA-256, and the `sysupdate-51.1-66` feed in `rebuild-inputs/gnomeos51`.
   - **Blocker (cause not yet proven):** `gnomeos51` boots to SSH, but `updatectl update host@51.1-66` fails. The first boot's repart does make all six partitions: `sfdisk` shows p4 `_empty` (275 MiB, usr-verity), p5 `_empty` (4 GiB, usr) and p6 `root`. `systemd-sysupdate list` nevertheless shows 51.1-66 as `current+partial`, its verity instance on p4. After `updatectl vacuum` the update ends in "No available partition of a suitable size found" and "No space left on device". An earlier version of this plan blamed missing B slots and root in `repart.raw.d`; that was wrong. The failed builds and `dbg.qcow2` (GN1's own) are in `/bkoscratch/vms/gnomeos51*`.
   - **Not started:** `-tpm`, the second-host copy, and "What GN1 found".

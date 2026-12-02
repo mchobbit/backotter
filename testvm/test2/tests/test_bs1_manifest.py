@@ -307,7 +307,7 @@ class FreeBsdChurn(unittest.TestCase):
     difference, with what changed."""
 
     BOOT = ["var/run/dmesg.boot", "var/run/ld-elf.so.hints", "boot/entropy", "var/db/entropy/saved-entropy.1",
-            "var/db/dhclient.leases.vtnet0", "root/.sh_history"]
+            "var/db/dhclient.leases.vtnet0", "root/.sh_history", "entropy", "var/db/pkg/local.sqlite-shm"]
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -344,6 +344,14 @@ class FreeBsdChurn(unittest.TestCase):
         rc, out = self.compare(lambda: put(self.root, "etc/rc.conf", "other\n"))
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/rc.conf", out)
+
+    def test_zfs_exports_new_mtime_alone(self):
+        put(self.root, "etc/zfs/exports", "/d\n")
+        rc, out = self.compare(lambda: os.utime(self.root / "etc/zfs/exports", (1, 1)))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(lambda: put(self.root, "etc/zfs/exports", "/other\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/zfs/exports", out)
 
     def test_not_freebsd(self):
         (self.root / "boot/kernel/kernel").unlink()

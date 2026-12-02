@@ -108,6 +108,18 @@ bsd_parts() {
         END { out() }'
 }
 
+# bsd_all_parts DISK: bsd_parts, and each MBR slice's own BSD label's
+# partitions (nda0s1a...) after it.
+bsd_all_parts() {
+    local line name
+    bsd_parts "$1" | while read -r line; do
+        printf '%s\n' "$line"
+        name=${line%% *}
+        [[ $name != "$1" && $name =~ s[0-9]+$ ]] && bsd_parts "$name"
+    done
+    return 0
+}
+
 bsd_scheme() { gpart show "$1" 2>/dev/null | awk 'NR == 1 { print $5; exit }'; }
 
 # disk_esps DISK: as bs1-common's: "DEVICE KEY", KEY the HD() node's name
@@ -165,6 +177,19 @@ boot_entry_for() {
         }'
 }
 
+# bsd_entries_named LABEL: the numbers of the boot entries labelled so, in
+# BootOrder or not.  Only efibootmgr -v lists those that aren't (under
+# "Unreferenced Variables:"), and it puts the device path after the label:
+# " Boot0009* BKO rescue HD(1,MBR,...)/File(...)".
+bsd_entries_named() {
+    efibootmgr -v | awk -v l="$1" '
+        match($0, /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][* ] /) {
+            n = toupper(substr($0, RSTART + RLENGTH - 6, 4))
+            d = substr($0, RSTART + RLENGTH); sub(/[ \t]+$/, "", d)
+            if (d == l || (index(d, l " ") == 1 && substr(d, length(l) + 2) ~ /^[A-Za-z]+\(/)) print n
+        }'
+}
+
 removable_loader() {
     local esp key tmp found
     while read -r esp key; do
@@ -197,13 +222,45 @@ hold_snapshotters() { return 0; }
 # hold_awake WHY: FreeBSD's base system doesn't suspend by itself; what
 # changes files under a backup or a verify is cron (periodic daily at 03:01,
 # save-entropy every 11 min, newsyslog), so cron stops until this script
-# exits, and starts again after, by a detached child that waits for it.
+# exits, and starts again after, by a detached child that waits for it.  Two
+# scripts can overlap by a few seconds (the child polls), so each registers
+# by PID and the last one's child starts cron: CRON_HOLD/held says cron was
+# running and is held, CRON_HOLD/PID who holds it, under lockf(1).  /var/run
+# is emptied at boot (rc.d/cleanvar), so nothing outlives one.
+CRON_HOLD=/var/run/bs1-cron
 hold_awake() { hold_periodic "$@"; }
+# Whether a script's hold is on (its child may not have started cron yet).
+cron_held() { [[ -e $CRON_HOLD/held ]]; }
+# Exit 3: nothing to hold; 4: cron didn't stop.
+# shellcheck disable=SC2016
+CRON_TAKE='cd "$1" || exit 1
+[ -e held ] || service cron onestatus >/dev/null 2>&1 || exit 3
+: >"$2"
+: >held
+if service cron onestatus >/dev/null 2>&1; then
+    service cron onestop >/dev/null 2>&1 || { rm -f "$2"; ls | grep -q "^[0-9]" || rm -f held; exit 4; }
+fi'
+# shellcheck disable=SC2016
+CRON_GIVE='cd "$1" || exit 1
+rm -f "$2"
+for p in [0-9]*; do
+    [ -e "$p" ] || continue
+    if kill -0 "$p" 2>/dev/null; then exit 0; fi
+    rm -f "$p"
+done
+service cron onestart
+rm -f held'
 hold_periodic() {
-    service cron onestatus >/dev/null 2>&1 || { say "cron isn't running: nothing to hold"; return 0; }
-    service cron onestop >/dev/null 2>&1 || { say "WARNING: service cron onestop failed: periodic(8) could change files under this"; return 0; }
+    local rc=0
+    mkdir -p "$CRON_HOLD" || return 0
+    lockf -k "$CRON_HOLD/lock" sh -c "$CRON_TAKE" bs1-cron "$CRON_HOLD" "$$" || rc=$?
+    case $rc in
+        0) ;;
+        3) say "cron isn't running: nothing to hold"; return 0 ;;
+        *) say "WARNING: cron didn't stop (service cron onestop): periodic(8) could change files under this"; return 0 ;;
+    esac
     # shellcheck disable=SC2016
-    daemon -f sh -c 'while kill -0 "$1" 2>/dev/null; do sleep 5; done; service cron onestart' bs1-cron "$$" </dev/null >/dev/null 2>&1
+    daemon -f sh -c 'while kill -0 "$2" 2>/dev/null; do sleep 5; done; exec lockf -k "$1/lock" sh -c "$3" bs1-cron "$1" "$2"' bs1-cron "$CRON_HOLD" "$$" "$CRON_GIVE" </dev/null >/dev/null 2>&1
     say "holding cron (periodic, save-entropy, newsyslog) off while this runs: $1"
 }
 
@@ -245,10 +302,12 @@ bsd_pools() {
 }
 
 # Stops if DISK holds a file system the running system hasn't mounted: it
-# would be erased without being in the backup.  A partition by fstyp (on its
-# .eli where GELI is attached: an unattached one stops it); a ZFS pool must be
-# imported, and its datasets mounted, but a canmount=off one (bsdinstall's
-# zroot/usr, zroot/var) and an unmounted one holding under 1 MiB (zroot/ROOT,
+# would be erased without being in the backup.  A partition, a BSD label's
+# inside an MBR slice too, by fstyp -u (without -u it says nothing of zfs and
+# geli), on its .eli where GELI is attached: an unattached one stops it, and
+# so does any other type (ext2fs, ntfs...), which nothing here backs up; a ZFS
+# pool must be imported, and its datasets mounted, but one holding under
+# 1 MiB (bsdinstall's canmount=off zroot/usr and zroot/var; zroot/ROOT,
 # mountpoint none; the pool root): any other stops it (an inactive boot
 # environment: D9).
 check_coverage() {
@@ -258,23 +317,24 @@ check_coverage() {
     while read -r name _; do
         dev=/dev/$name
         [[ -e $dev.eli ]] && dev=$dev.eli
-        fs=$(fstyp "$dev" 2>/dev/null) || continue
+        fs=$(fstyp -u "$dev" 2>/dev/null) || continue
         case $fs in
         ufs | msdosfs)
             grep -qxF "$name" <<<"$mounted" || die "$dev ($fs) isn't mounted, so it wouldn't be backed up"
             ;;
         zfs)
-            label=$(fstyp -l "$dev" 2>/dev/null | awk '{ print $2 }')
+            label=$(fstyp -u -l "$dev" 2>/dev/null | awk '{ print $2 }')
             if [[ -z $label ]] || ! grep -qxF "$label" <<<"$pools"; then
                 die "$dev holds the ZFS pool ${label:-(no name)}, which isn't imported, so it wouldn't be backed up"
             fi
             ;;
         geli) die "$dev is GELI and isn't attached, so it wouldn't be backed up" ;;
+        *) die "$dev holds $fs, which wouldn't be backed up" ;;
         esac
-    done < <(bsd_parts "$1")
+    done < <(bsd_all_parts "$1")
     for pool in $(bsd_pools "$1"); do
         while IFS=$'\t' read -r ds mnt can mp ref; do
-            [[ $mnt == yes || $can == off ]] && continue
+            [[ $mnt == yes ]] && continue
             (( ref < 1048576 )) && continue
             die "the ZFS dataset $ds (mountpoint $mp, canmount $can, $ref bytes) isn't mounted, so it wouldn't be backed up$([[ $can == noauto ]] && printf ' (an inactive boot environment? bectl list)')"
         done < <(zfs list -Hp -t filesystem -o name,mounted,canmount,mountpoint,referenced -r "$pool" 2>/dev/null)

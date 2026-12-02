@@ -116,12 +116,20 @@ if [[ -n $BSD ]]; then
     HBASH=/usr/local/bin/bash PY3=/usr/local/bin/python3 SUDO=mdo RUNDIR=/var/run/backotter
 fi
 
+# lane_guard WHERE: FreeBSD: D3's guard, by the controller's own conf, before
+# DRIVE's fsck and mount touch the disk that has the lane drive's label.
+lane_guard() {
+    [[ -n $BSD ]] || return 0
+    lane "$1" guard --lane </dev/null >&2 || die "the guard refused: nothing done"
+}
+
 # run_on_drive SCRIPT ARGS...: on the installed system or the stick, whichever is up.
 run_on_drive() {
     local script=$1; shift
     local cmd="$DRIVE; exec $HBASH \"\$d/backshot1/$script\" $*"
     if [[ -n $BSD ]]; then
-        if on_host true 2>/dev/null; then on_host "$cmd"; return; fi
+        if on_host true 2>/dev/null </dev/null; then lane_guard host; on_host "$cmd"; return; fi
+        lane_guard rescue
         cmd="$DRIVE; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
         on_rescue "mdo sh -c '$cmd'"
         return
@@ -248,6 +256,7 @@ stage)
     ;;
 adopt)
     old_login_if_new
+    lane_guard host
     on_host "$DRIVE; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
     ;;
 format-lane)
@@ -257,15 +266,19 @@ format-lane)
     lane rescue format "$serial" ${3:+"$3"} </dev/null
     ;;
 unlock)
+    lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --unlock"
     ;;
 phase1)
+    lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\""
     ;;
 preflight)
+    lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
     ;;
 to-stick)
+    lane_guard host
     net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
     sleep 30
@@ -362,7 +375,7 @@ wait-host)
     sleep 30
     wait_for "the restored system" 600 "it may be at an unlock prompt, or hung; it needs a person" host_up
     if [[ -n $BSD ]]; then
-        on_host 'hostname -s; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; if command -v efibootmgr >/dev/null; then efibootmgr | head -n 1; fi' </dev/null
+        on_host 'hostname -s; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; efibootmgr 2>/dev/null | grep "^BootCurrent"' </dev/null || true
         exit
     fi
     on_host 'cat /proc/sys/kernel/hostname; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; if command -v efibootmgr >/dev/null; then efibootmgr | head -n 1; fi' </dev/null
@@ -423,10 +436,11 @@ EOF
         # before they fill the firmware's variable store.  Counted in efivarfs,
         # which every system has (AerynOS has no efibootmgr): Boot#### of the
         # global GUID, not BootNext or BootOrder.  Expanded on the laptop.
-        # FreeBSD: its efibootmgr's list, " Boot0001* ..." or "+Boot0001* ...".
+        # FreeBSD: its efibootmgr's list, " Boot0001* ..." or "+Boot0001* ...",
+        # with -v, or the entries out of BootOrder (ours) aren't in it.
         # shellcheck disable=SC2016
         if [[ -n $BSD ]]; then
-            n=$(on_host 'l=$(efibootmgr) || exit 1; echo "$l" | grep -Ec "^[+ ]?Boot[0-9A-Fa-f]{4}" || true' </dev/null) ||
+            n=$(on_host 'l=$(efibootmgr -v) || exit 1; echo "$l" | grep -Ec "^[+ ]?Boot[0-9A-Fa-f]{4}" || true' </dev/null) ||
                 die "can't count the firmware's boot entries after round $i"
         else
         n=$(on_host 'v=/sys/firmware/efi/efivars; findmnt -rn $v >/dev/null || mount -t efivarfs efivarfs $v || exit 1
@@ -443,11 +457,13 @@ EOF
 verify)
     run=$(resolve_run "${2:?usage: backshot1 verify NAME}")
     echo "backup: $run"
+    lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" '$run'"
     ;;
 check-boot)
     run=$(resolve_run "${2:?usage: backshot1 check-boot NAME}")
     echo "backup: $run"
+    lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
 *)

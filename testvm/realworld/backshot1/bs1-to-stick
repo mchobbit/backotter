@@ -129,16 +129,9 @@ bsd_mount_of() {
 }
 
 # FreeBSD's efibootmgr: "+Boot0004* FreeBSD" ("+" BootCurrent, "*" active),
-# "BootOrder  : 0004, 0000", "BootNext : 0005".  An entry out of BootOrder
-# (ours, once set up) comes after "Unreferenced Variables:" with its device
-# path after the label: " Boot0009* BKO rescue HD(1,MBR,...)/File(...)".
-bsd_entries() {
-    efibootmgr | awk -v l="$LABEL" '
-        match($0, /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][* ] /) {
-            d = substr($0, RSTART + RLENGTH); sub(/[ \t]+$/, "", d)
-            if (d == l || index(d, l " ") == 1) print toupper(substr($0, RSTART + RLENGTH - 6, 4))
-        }'
-}
+# "BootOrder  : 0004, 0000", "BootNext : 0005".  Ours, once set up, is out of
+# BootOrder: bsd_entries_named (bs1-common-freebsd) sees those too.
+bsd_entries() { bsd_entries_named "$LABEL"; }
 bsd_var() {
     efibootmgr | awk -v v="$1" '$0 ~ ("^" v " *:") { s = $0; sub(/^[^:]*:/, "", s); gsub(/[ \t]/, "", s); print toupper(s) }'
 }

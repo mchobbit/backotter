@@ -1,6 +1,6 @@
 # BackShot1 on FreeBSD: the A100, FreeBSD 15 first, GhostBSD next
 
-2026-11-27. Approved by the user 2026-11-27, every recommendation (D1-D10, Q8 no); ON HOLD: nothing is built until the user says proceed. BackShot1 (testvm/realworld/backshot1/)
+2026-11-27. Approved by the user 2026-11-27, every recommendation (D1-D10, Q8 no); F1 and F4 done, F5 done but for its two Linux rehearsals; paused before F6 (2026-12-02). BackShot1 (testvm/realworld/backshot1/)
 has done its bare-metal round trip on the Thinkpad, the Lenovo A100, for
 about 35 Linux distros. This spec plans the same round trip for FreeBSD
 15.1 on the same machine, and then for GhostBSD. bko-holt already dumps and
@@ -511,10 +511,14 @@ things differ from the table:
 - `hold_periodic` runs through `hold_awake`, which bs1-backup and
   bs1-verify already call. cron stops, and a `daemon -f` child starts it
   again once the script exits, so the step scripts need no restart call.
-- `check_coverage` stops on an unattached GELI partition, a ZFS pool that
-  isn't imported, and any unmounted dataset over 1 MiB that isn't
-  `canmount=off` (an inactive BE among them). Smaller unmounted ones
-  (zroot/ROOT, mountpoint none) pass.
+  Holds that overlap are counted (`/var/run/bs1-cron`, under lockf(1)):
+  the last one's child starts cron.
+- `check_coverage` (by `fstyp -u`: without `-u` it never names zfs or geli)
+  stops on an unattached GELI partition, a ZFS pool that isn't imported,
+  any file system of a type not backed up (ext2fs...), an unmounted UFS or
+  FAT one, inside an MBR slice's BSD label too, and any unmounted dataset
+  over 1 MiB, `canmount=off` or not (an inactive BE among them). Smaller
+  unmounted ones (zroot/ROOT, zroot/usr) pass.
 - `unlock_mode` reports GELIBOOT as attended, a provider keyed only by key
   files as own, and family F as drive only with `kenv bs1.unlock=drive*`
   and `/etc/backshot1/geli-unlock` present (F11 finishes it).
@@ -576,6 +580,30 @@ Settled on a freebsd15 guest (chopin, `--ram`):
   lsblk.txt and sfdisk.txt (bs1-verify reads neither), and the log has
   `gpart show -lp` and the tree's `mount -p` lines.
 - Base 15.1 has `sha256sum`; `/etc/os-release` gives `freebsd-15.1`.
+
+**F5 finished 2026-12-02: reviewed, and run by hand on freebsd15.** In QEMU
+on cage (UEFI, emulated NVMe, the stick's `--test` image and the lane drive
+on EHCI): `format-lane`, `stage --rescue`, adopt, `stage`, preflight, phase
+1, to-stick, plan, phase2, verify, and `cycle` for 3 rounds, PASS, with 11
+boot entries after each; every step refused the stand-in mybig512; GELI's
+guard, coverage and key checks on a spare provider. What that and the
+review changed:
+
+- Plain `efibootmgr` lists only BootOrder's entries, so what looks for our
+  own (to-stick, bs1-restore, `cycle`'s count) reads `efibootmgr -v`
+  (`bsd_entries_named`).
+- The driver runs the guard, by its own conf, before DRIVE's `fsck` and
+  mount, on every step.
+- bs1-restore's wipe finds ZFS partitions by `fstyp -u`, and destroys a
+  slice's BSD label first.
+- `/entropy` and `var/db/pkg/local.sqlite-shm` are churn, and
+  `etc/zfs/exports` gets a new mtime at every boot.
+- D5's tool root: `pkg --rootdir DIR install -r FreeBSD-ports bash python3`
+  works once DIR exists and holds /usr/share/keys and /etc/pkg; it pulls in
+  gcc13 (575 MB), and bin/bash, bin/python3* and lib without gcc13 are
+  enough (87 MB). The relocated python3 finds its library.
+- Over a GELIBOOT provider the stick's loader does ask (disk0p4), and goes
+  on after three empty answers, as "The FreeBSD rescue stick" says.
 
 F1 and F4 are independent and can run side by side; F2 needs F1; F5 needs
 F4; F6 needs F1 and F5; F7 needs F6; F3 needs F6; F8 needs F2, F3 and F7.

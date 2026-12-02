@@ -14,7 +14,8 @@ restore.  BackOtter's backup tool updates it whenever the stick is plugged in.
   backotter/realworld/      one directory of logs per bko-realworld-1a run
   backotter/authorized_keys optional, and yours: public SSH keys, one per line.
                             With it, the stick starts SSH when it boots and
-                            lets those keys in as "backotter", with sudo
+                            lets those keys in as "backotter", with sudo (on
+                            the FreeBSD stick with mdo)
   backotter/ssh_host_ed25519_key
                             optional, for test benches: the host key the
                             stick presents instead of making a new one

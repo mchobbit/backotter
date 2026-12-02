@@ -83,8 +83,11 @@ fi
 say "checking restore $(basename "$ATTEMPT") of $(basename "$RUN")"
 # FreeBSD: whether rc started cron at this boot, before hold_awake stops it.
 cron_at_boot=
-if [[ -n $FREEBSD ]] && service -e 2>/dev/null | grep -qx /etc/rc.d/cron; then
-    if service cron onestatus >/dev/null 2>&1; then cron_at_boot=running; else cron_at_boot=stopped; fi
+# Not grep -q: it would exit at cron's line, service -e's next echo would get
+# SIGPIPE, and pipefail (bs1-common) would lose the check.  cron_held: a
+# verify run just after another finds cron held still, as it was running.
+if [[ -n $FREEBSD ]] && service -e 2>/dev/null | grep -x /etc/rc.d/cron >/dev/null; then
+    if cron_held || service cron onestatus >/dev/null 2>&1; then cron_at_boot=running; else cron_at_boot=stopped; fi
 fi
 # The restored system boots to its own desktop, which may suspend it when idle.
 hold_awake "bs1-verify: a suspend would cut the controller's SSH"

@@ -15,6 +15,7 @@ now)."""
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -348,6 +349,12 @@ class ToStick(StickFakes):
         self.assert_clean()
 
 
+def bsd_function(name):
+    """NAME's definition in bs1-common-freebsd."""
+    text = (BS1 / "bs1-common-freebsd").read_text()
+    return re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S).group(0)
+
+
 FAKE_EFIBOOTMGR = r"""#!%(py)s
 # FreeBSD's efibootmgr, on a state file: entries, BootOrder, BootNext.
 import json, sys
@@ -384,13 +391,15 @@ print("Timeout    : 0 seconds")
 if st.get("next"):
     print("BootNext : " + st["next"])
 print("BootOrder  : " + ", ".join(st["order"]))
-# As FreeBSD's does: BootOrder's entries, then the others with their paths
-# (with -v, every entry's).
+# As FreeBSD's does (print_boot_vars): BootOrder's entries; with -v, every
+# entry's path, and the entries out of BootOrder after the rest.
 def line(n, e, path):
     s = "%%sBoot%%s%%s %%s" %% ("+" if n == "0001" else " ", n, "*" if e.get("active", True) else " ", e["desc"])
     return s + (" HD(1,MBR,0x0,0x20,0x20000)/File(" + e.get("path", "x") + ")" if path else "")
 for n in st["order"]:
     print(line(n, ents[n], a == ["-v"]))
+if a != ["-v"]:
+    sys.exit(0)
 print("\n\nUnreferenced Variables:")
 for n, e in sorted(ents.items()):
     if n not in st["order"]:
@@ -426,7 +435,7 @@ bsd_ident() {{ cat {t}/ident 2>/dev/null || echo STICK001; }}
 bsd_scheme() {{ echo MBR; }}
 bsd_provider() {{ case $1 in */BACKOTTER) echo da1s3 ;; *) echo "${{1#/dev/}}" ;; esac; }}
 bsd_mounts() {{ cat {t}/mount-p 2>/dev/null; }}
-""")
+""" + bsd_function("bsd_entries_named"))
         exe(self.here / "bs1-lane", f'#!/bin/sh\necho "lane $*" >>{t}/lane.log\n[ ! -e {t}/guard-fails ]\n')
         for f in ("blkid", "lsblk", "findmnt", "python3"):
             (b / f).unlink()
@@ -484,8 +493,7 @@ esac
         self.assertEqual(st["order"], ["0001", "0000"])
         self.assertEqual(st["next"], "0002")
         calls = self.efi_calls().splitlines()
-        # Both stale ones, in BootOrder or not (an out-of-order one is
-        # listed with its path after the label).
+        # Both stale ones, in BootOrder or not (only -v lists the latter).
         self.assertEqual(calls[:2], ["-B -b 0003", "-B -b 0004"])
         self.assertTrue(calls[2].startswith("-a -c -l ") and calls[2].endswith(" -L BKO rescue"), calls)
         self.assertEqual(calls[3:], ["-o 0001,0000", "-n -b 0002"])

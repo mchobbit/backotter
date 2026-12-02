@@ -311,7 +311,8 @@ cp -R "$src"/. "$tgt"/
 
 # FreeBSD's efibootmgr (base, 15.1), faked with its state in files: the
 # list as it prints it ("+Boot0004* LABEL" for BootCurrent, " Boot0000*
-# LABEL"; -v adds the device path), and -B -b, -a -c -l -L (a new entry
+# LABEL", those in BootOrder alone; -v adds the device path, and the entries
+# out of BootOrder, as print_boot_vars does), and -B -b, -a -c -l -L (a new entry
 # goes first in BootOrder), -o and -n -b.
 FAKE_BSD_EFIBOOTMGR = r"""#!/bin/sh
 s=@STATE@
@@ -322,8 +323,9 @@ case "$1" in
     echo "Timeout    : 1 seconds"
     echo "BootOrder  : $(sed 's/,/, /g' $s/order)"
     while read -r n label; do
+        [ "$1" = -v ] || grep -q "$n" $s/order || continue
         m=" "; [ "$n" = "$(cat $s/current)" ] && m=+
-        if [ "$1" = -v ]; then echo "${m}Boot$n* $label $(cat $s/path-$n 2>/dev/null)"; else echo "${m}Boot$n* $label"; fi
+        if [ "$1" = -v ]; then echo "${m}Boot$n* $label $(cat $s/path-$n 2>/dev/null || echo 'HD(1,GPT,x,0x28,0x82000)/File(x)')"; else echo "${m}Boot$n* $label"; fi
     done <$s/entries
     ;;
 -B) n=$3; grep -v "^$n " $s/entries >$s/e; mv $s/e $s/entries
@@ -358,7 +360,8 @@ class FreeBsdEfi(unittest.TestCase):
             'die() { echo "STOPPED: $*"; exit 1; }',
             'run() { say "$ $*"; "$@"; }',
             'must() { run "$@" || die "this failed: $*"; }',
-            functions(BS1 / "bs1-restore", "bsd_entries_named", "bsd_efi_delete", "bsd_efi_oneshot"),
+            functions(BS1 / "bs1-common-freebsd", "bsd_entries_named"),
+            functions(BS1 / "bs1-restore", "bsd_efi_delete", "bsd_efi_oneshot"),
             functions(BS1 / "bs1-verify", "bsd_booted_the_restored_esp"),
         ])
 
@@ -381,6 +384,13 @@ class FreeBsdEfi(unittest.TestCase):
         r = self.bash('bsd_efi_delete "BKO restored"')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.entries(), {"0000": "UiApp", "0003": "BKO restored 2", "0004": "FreeBSD"})
+
+    def test_one_out_of_bootorder_is_found(self):
+        """Plain efibootmgr doesn't list it; a round's one-shot entry is."""
+        for _ in range(3):
+            r = self.bash('bsd_efi_delete "BKO restored"; bsd_efi_oneshot "BKO restored" /dev/nda0p1 /EFI/BOOT/BOOTX64.EFI')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(self.entries().values()).count("BKO restored"), 1)
 
     def test_oneshot_is_bootnext_and_not_in_bootorder(self):
         r = self.bash('bsd_efi_oneshot "BKO restored" /dev/nda0p1 /EFI/BOOT/BOOTX64.EFI')

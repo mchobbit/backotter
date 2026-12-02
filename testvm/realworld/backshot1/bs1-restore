@@ -230,7 +230,12 @@ if [[ -n $FREEBSD ]]; then
     while read -r p _; do
         [[ -n $p ]] || continue
         if geli dump "/dev/$p" >/dev/null 2>&1; then must geli clear "/dev/$p"; fi
-        if [[ $(fstyp "/dev/$p" 2>/dev/null) == zfs ]]; then must zpool labelclear -f "/dev/$p"; fi
+        # -u: without it fstyp says nothing of ZFS (it isn't mountable so).
+        if [[ $(fstyp -u "/dev/$p" 2>/dev/null) == zfs ]]; then must zpool labelclear -f "/dev/$p"; fi
+    done < <(bsd_all_parts "$disk")
+    # A slice's own BSD label would keep the disk busy.
+    while read -r p _; do
+        if [[ $p =~ s[0-9]+$ && -n $(bsd_scheme "$p") ]]; then must gpart destroy -F "$p"; fi
     done < <(bsd_parts "$disk")
     if [[ -n $(bsd_scheme "$disk") ]]; then must gpart destroy -F "$disk"; fi
     ! gpart show "$disk" >/dev/null 2>&1 || die "$disk still has a partition table after gpart destroy -F"
@@ -378,11 +383,8 @@ tee -a "$LOG" <"$ATTEMPT/status.txt"
 [[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$ATTEMPT/status.txt" ||
     die "the disk doesn't match the layout (status.txt)"
 
-# FreeBSD: base's efibootmgr in place of bs1-efi.  Its list: "+Boot0004*
-# LABEL" (+ for BootCurrent, * for active), then -v's device paths.
-bsd_entries_named() {
-    efibootmgr | sed -nE 's/^[+ ]?Boot([0-9A-Fa-f]{4})\*? (.*)$/\1 \2/p' | awk -v l="$1" '{ n = $1; sub(/^[^ ]* /, ""); if ($0 == l) print n }'
-}
+# FreeBSD: base's efibootmgr in place of bs1-efi (bsd_entries_named:
+# bs1-common-freebsd).
 bsd_efi_delete() {
     local n
     for n in $(bsd_entries_named "$1"); do must efibootmgr -B -b "$n"; done

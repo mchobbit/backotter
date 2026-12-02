@@ -559,10 +559,16 @@ GUIX_REMADE = ["etc/*", "bin/sh", "usr/bin/env"]
 # /var/db/entropy (cron, held during the backup and the check); dhclient's
 # leases; root's sh history (sh is root's shell since 14.0); mountd's
 # mounttab; the pool cache where an older install keeps it; ntpd's drift.
-# [inferred: settled by the F7 rehearsal]
+# rc.d/random's /entropy is written at each boot and shutdown too, and pkg's
+# SQLite shared-memory index by any pkg query (seen on freebsd15, F5).
+# [the rest inferred: settled by the F7 rehearsal]
+# FREEBSD_REMADE: written again at every boot, the same but for its mtime:
+# rc.d/zfs's `zfs share -a`.
 FREEBSD_SOURCE = "boot/kernel/kernel"
-FREEBSD_EXPECTED = ["boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
-                    "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift"]
+FREEBSD_REMADE = ["etc/zfs/exports"]
+FREEBSD_EXPECTED = ["entropy", "boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
+                    "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift",
+                    "var/db/pkg/local.sqlite-shm"]
 
 # A store system's lists, by what compare() finds in the baseline.
 STORE_EXPECTED = {"nixos": NIXOS_EXPECTED, "guix": GUIX_EXPECTED}
@@ -635,7 +641,7 @@ UFS_ACL_EXTATTRS = (b"posix1e.acl_access", b"posix1e.acl_default", b"nfs4.acl")
 EXTATTR_NAMESPACES = ((1, "user"), (2, "system"))  # EXTATTR_NAMESPACE_USER, _SYSTEM
 _PC_ACL_EXTENDED, _PC_ACL_NFS4 = 59, 64
 ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, ACL_TYPE_NFS4 = 2, 3, 4
-ACL_TEXT_NUMERIC_IDS = 0x04
+ACL_TEXT_NUMERIC_IDS = 0x02
 ZFS_IOC_FSGETXATTR = 0x401C581F                   # _IOR('X', 31, zfsxattr_t), 28 bytes
 ZFS_PROJINHERIT_FL = 0x20000000
 # Errors that mean "nothing of that kind here": EOPNOTSUPP, EINVAL, ENOTTY,
@@ -1120,10 +1126,10 @@ def compare(old_path, new_path, reformatted=False):
         print(f"TrueNAS: written again from the middleware's database at every boot, so with new mtimes, but the same otherwise: "
               f"{' '.join(tn_remade)}; other bytes expected: {' '.join(tn_changed)} (the database compared by its rows, "
               f"bs1-verify), and the running system's {' '.join(tn_expected)}")
-    bsd = FREEBSD_EXPECTED if FREEBSD_SOURCE in old else []
+    bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
     if bsd:
-        print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}")
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + tn_remade))
+        print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + tn_remade + bsd_remade))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:

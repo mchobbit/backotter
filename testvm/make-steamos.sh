@@ -38,7 +38,8 @@
 #      install.sh runs repair_device.sh all, then the seed (its header), and
 #      the unit powers off.  steamcl-install's NVRAM entry for the NVMe disk
 #      lands in uefi-vars.fd.
-#   3. Boot 1, slot A: probe (steamos/probe.sh), then steamos-update check
+#   3. Boot 1, slot A: probe (steamos/probe.sh), the serial console in A's
+#      grub.cfg again (kdumpst rewrote it), then steamos-update check
 #      and steamos-update (atomupd), a power-off.
 #   4. Boot 2, the default (B, the update): probe; the mark /etc/bko-slot
 #      "b" and the serial console in B's grub.cfg (the update rewrote it);
@@ -190,6 +191,10 @@ stop_guest() {
     wait "$qemu_pid" 2>/dev/null || true
     qemu_pid=""
 }
+# In the guest: the serial console on this slot's grub.cfg (kernel lines only).
+serial_console='set -e; ls /efi/EFI >/dev/null; c=/efi/EFI/steamos/grub.cfg
+    grep -q console=ttyS0 $c || sed -i -E "/^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]/ s/\$/ console=ttyS0,115200/" $c
+    grep -q console=ttyS0 $c; sync'
 probe() {  # STAGE TITLE
     { echo "=== $2"; timeout 900 "${ssh_root[@]}" bash -s "$1" <"$here/steamos/probe.sh" 2>&1; } | tee "$work/$1.txt" >>first-boot.txt || true
 }
@@ -238,6 +243,10 @@ probe first "boot 1: the first boot (slot A)"
 [[ $(val first graphical) == active ]] || note "graphical.target isn't active on the first boot: $(val first graphical)"
 [[ $(val first boot_attempts) == 0 ]] || note "boot 1: boot-attempts is $(val first boot_attempts)"
 [[ $(val first other_build) == "$(val first self_build)" ]] || note "before the update, B isn't A's build: $(val first other_build)"
+# kdumpst-init.service puts crashkernel= in /etc/default/grub on 3.8.14's first
+# boot and rewrites this slot's grub.cfg, so the serial console goes in again
+# (once: with crashkernel= in force it leaves grub.cfg alone).
+timeout 120 "${ssh_root[@]}" "$serial_console" </dev/null || die "slot A's grub.cfg: no serial console"
 echo "Updating; the output goes to $3/update.log"
 upd=$(val first update_cmd)
 [[ -n $upd ]] || die "no steamos-update or holo-update in the guest"
@@ -253,15 +262,13 @@ wait_ssh "$BOOT_TIMEOUT" || die "the boot into B never answered on SSH; see boot
 probe b-before "boot 2: the default after the update, before its mark"
 [[ $(val b-before slot) == B ]] || die "the default after the update isn't B: $(val b-before slot)"
 [[ $(val b-before self_build) != "$(val first self_build)" ]] || die "B is still A's build"
-timeout 120 "${ssh_root[@]}" 'set -e; echo b >/etc/bko-slot; ls /efi/EFI >/dev/null; c=/efi/EFI/steamos/grub.cfg
-    grep -q console=ttyS0 $c || sed -i -E "/^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]/ s/\$/ console=ttyS0,115200/" $c
-    sync; cat /var/lib/overlays/etc/upper/bko-slot' </dev/null | grep -qx b || die "/etc/bko-slot didn't land in var-B's upper"
+timeout 120 "${ssh_root[@]}" "$serial_console; echo b >/etc/bko-slot; sync; cat /var/lib/overlays/etc/upper/bko-slot" </dev/null | grep -qx b || die "/etc/bko-slot didn't land in var-B's upper"
 probe b "boot 2: slot B, marked"
 [[ $(val b bko_slot) == b ]] || die "slot B's mark isn't b"
 [[ $(val b grub_console) == yes ]] || die "B's grub.cfg has no serial console"
 [[ $(val b boot_attempts) == 0 ]] || die "slot B: boot-attempts is $(val b boot_attempts)"
 reboot_other() {  # STAGE TITLE SLOT
-    timeout 60 "${ssh_root[@]}" "$(val b reboot_cmd) --reboot-other" </dev/null >>first-boot.txt 2>&1 || true
+    timeout 60 "${ssh_root[@]}" "\$(command -v holo-reboot || command -v steamos-reboot) --reboot-other" </dev/null >>first-boot.txt 2>&1 || true
     wait_down 300 || die "$3: the guest never went down"
     wait_ssh "$BOOT_TIMEOUT" || die "$3: the guest never came back"
     probe "$1" "$2"

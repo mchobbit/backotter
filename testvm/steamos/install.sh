@@ -35,11 +35,13 @@
 #      sddm.conf.d/zz-steamos-autologin.conf: the image user into Plasma
 #        (Decision 12), so graphical.target is reached on QEMU's VGA and the
 #        OOBE's Game Mode session (and its update) never starts;
+#      xdg/autostart/steam.desktop: Hidden, so no Steam client download;
 #      atomic-update.conf.d/bko.conf: the keep list's own extension point,
 #        so the seed's files survive updates;
 #      bko-slot "a" (not keep-listed: each slot has its own letter).
 #    The serial console (console=ttyS0,115200) on the linux line of both
 #    slots' EFI/steamos/grub.cfg.  /home/tester on home.
+#    A.conf's boot-requested-at set on the ESP, so the first boot is slot A.
 #
 # Settings, filled in by make-steamos.sh: @HOSTNAME@, @ROOT_PASSWORD_HASH@,
 # @AUTHORIZED_KEY@ (one line), @HOST_KEY_B64@ (the private host key, base64).
@@ -178,6 +180,14 @@ Session=$session
 Relogin=true
 EOF
 
+# The Steam client starts with Plasma and downloads itself (~2 GB, no login
+# needed): the guest's own copy of its autostart entry, hidden.
+f=xdg/autostart/steam.desktop
+[[ -f $L/$f ]] || fail "no $f in the image"
+install -d -m 755 $U/xdg $U/xdg/autostart
+sed 's/^\[Desktop Entry\]$/&\nHidden=true/' $L/$f >$U/$f
+[[ $(grep -c '^Hidden=true$' $U/$f) == 1 ]] || fail "$f: not hidden"
+
 # The keep list's extension point.
 x ls $L/atomic-update.conf.d $M/rootA/usr/lib/steamos-atomupd 2>/dev/null
 x cat $L/atomic-update.conf
@@ -188,6 +198,7 @@ cat >$U/atomic-update.conf.d/bko.conf <<'EOF'
 /etc/ssh/bko_authorized_keys/*
 /etc/ssh/ssh_host_*
 /etc/sddm.conf.d/zz-steamos-autologin.conf
+/etc/xdg/autostart/steam.desktop
 /etc/hostname
 /etc/passwd
 /etc/shadow
@@ -208,7 +219,14 @@ for e in efiA efiB; do
     echo "BKO grub_linux_$e=$(grep -m1 -E '^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]' "$c" | tr -s ' \t' ' ')"
     echo "BKO grub_search_$e=$(grep -m1 -E '^[[:space:]]*search' "$c" | tr -s ' \t' ' ')"
 done
+# Slot A is the first boot: repair_device.sh leaves both confs at
+# boot-requested-at 0, and steamcl then boots B (S1), whose var is unseeded.
+mkdir -p $M/esp; mount "$(part 1)" $M/esp || fail "mount esp"
+c=$M/esp/SteamOS/conf/A.conf
+grep -q '^boot-requested-at: 0$' "$c" || { x cat "$c"; fail "A.conf has no boot-requested-at: 0"; }
+sed -i "s/^boot-requested-at: 0\$/boot-requested-at: $(date -u +%Y%m%d%H%M%S)/" "$c"
+x head -n 5 $M/esp/SteamOS/conf/*.conf
 sync
-umount $M/efiA $M/efiB $M/home $M/varA $M/rootA || fail "umount"
+umount $M/esp $M/efiA $M/efiB $M/home $M/varA $M/rootA || fail "umount"
 sync
 echo BACKOTTER-INSTALL-OK

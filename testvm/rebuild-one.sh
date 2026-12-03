@@ -192,6 +192,10 @@ qubes43)    cmd=(asm $T/make-qubes.sh --iso-dir /bkoscratch/rebuild-inputs/qubes
 # ghcr.io/vanilla-os/gnome:latest as it is at the rebuild (pulled by albius;
 # the builder's abroot upgrade --force fills root B from it). ~22 GiB at its peak.
 vanilla3)   cmd=(asm $T/make-vanilla.sh --iso-dir "$SRC" vanilla3 "$W") ;;
+# steamos3: Valve's recovery image and its own installer, unattended (its SHA-256
+# pinned in the builder; Valve publishes none), then the one OS update into slot
+# B from Valve's servers as they are at the rebuild.  Reserve 34 9 (SSD).
+steamos3)   cmd=(asm $T/make-steamos.sh steamos3 $IN/steamos3/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2 "$W") ;;
 # kdelinux: KDE Linux installed by kdelinux/install.sh from the rescue stick's
 # test image (the newest ~m/backotter-work/images/linux/test/*.img) under QEMU,
 # V1 202611240254 then V2 202611270255 by systemd-sysupdate, both from the
@@ -307,6 +311,7 @@ proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;
 qubes43) ISO=$IN/qubes43/Qubes-R4.3.2-x86_64.iso ;;
 uc24|uc24-fde) ISO=$IN/ubuntu-core24/ubuntu-core-24-amd64.img.xz what=image ;;
+steamos3) ISO=$IN/steamos3/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2 what=image ;;
 gnomeos51|gnomeos51-tpm) ISO=$IN/gnomeos51/gnome_os_51.1-x86_64.iso ;;
 esac
 if [ $MODE = inputs ]; then

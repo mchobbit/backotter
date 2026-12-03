@@ -53,7 +53,11 @@ x systemctl --failed --no-legend
 x systemctl list-jobs --no-legend
 x cat /etc/os-release
 x uname -r
-x hostname
+x uname -n
+x btrfs property get -ti / compression
+x lsattr -d / /usr /usr/bin/bash
+x sh -c 'cat /sys/kernel/kexec_crash_size; systemctl is-enabled kdumpst-init.service; journalctl -b -u kdumpst-init --no-pager | tail -5'
+x sh -c 'ls -la /var/mnt; ls -ld /home/deck/.local/share/Steam; du -xsh /home/deck/.local/share/Steam; pgrep -af steam.sh'
 if [[ $stage == first || $stage == b ]]; then
     x cat /etc/steamos-atomupd/manifest.json; echo
     x cat $M/root/etc/steamos-atomupd/manifest.json; echo

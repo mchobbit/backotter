@@ -582,6 +582,64 @@ S2 and S3 can start beside S1 from the source facts. Their golden plan (S8) wait
 - Queue time: S6 and S7 about 1.5 h a host.
 - S10: about half a day of the A100. The user's time is the first boot at the screen (and a Steam login if the OOBE needs one) and the OKs.
 
+## What S1 found
+
+2026-12-03, from the guest `steamos3` (3.8.14 in A, 3.9.5 in B, built by `testvm/make-steamos.sh` on Chopin in 12 min) and from Valve's two images. Everything here was seen, unless it says otherwise. The guest is in Chopin's and Cinqcent's caches, not in the vm-store (Decision 13 is open).
+
+**Images (pinned):**
+
+- The recovery image, `steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2`: SHA-256 `4254ee02ec34ae8add9aceef1881a2ce675a9d0176171df92e0eaa1bf014c594`.
+- The system image, `steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst`: SHA-256 `e55d074791398954a22193013028fdf3aa00b44c87a373a1608aa6b577af81d3`.
+- The recovery image's `repair_device.sh`: SHA-256 `6305234a6ce0c91d67117ff72cba908b05d34d601d27d1efbe68f7bfa9111d29`, 484 lines, byte for byte the third-party copy that this spec quotes as `repair:`.
+
+**Where this differs from the spec above:**
+
+- **A fresh install boots B, not A.** `repair_device.sh` leaves both confs at `boot-requested-at: 0`, and steamcl then takes B. The seed is only in var-A, so both earlier tries (Nov 28, Dec 2) came up without it, and SSH never answered. `install.sh` now sets A.conf's `boot-requested-at` offline. The system image has both confs at 0 too, with nothing in B (below): which one steamcl picks there is S9's to see.
+- **`/mnt` is a symlink to `var/mnt`** on 3.8.14 and 3.9.5; `/var/mnt` is an empty directory, mode 555 (3.9.5). S4 already moved the other slot to `/var/mnt`.
+- **`/etc/fstab` isn't empty** (both builds, the same text, in the lower). It lists `/efi`, `/esp` (`x-systemd.automount,x-systemd.idle-timeout=1min`) and `/home` (`x-systemd.growfs`), all by `/dev/disk/by-partsets`. So systemd-fstab-generator makes the automounts and systemd-growfs@home grows home; `home.mount` comes from it too. The native units play no part.
+- **The rootfs has a compression property:** `btrfs property get / compression` is `zstd` on the top level, and `/usr` and `/usr/bin/bash` carry the `c` flag, on both builds. So "no compression property" (The read-only top level and compression, 3) doesn't hold on a real system. load's SteamOS path uses `compress-force=zstd` regardless (`holt/src/load/steamos.rs`), but its comment and its message, "no property or fstab option says so", are wrong there, and the generic rule never fires.
+- **kdumpst rewrites grub.cfg.** On 3.8.14's first boot of a slot, `kdumpst-init.service` adds `crashkernel=256M crash_kexec_post_notifiers` to `/etc/default/grub` (in the upper) and runs `grub-mkconfig` onto `/efi`. It wiped A's serial console; the builder adds it again after that. So a restored or first-booted slot's grub.cfg can differ from its backup (S7, S9 churn). With the memory reserved, later boots left it alone.
+- **3.9.5 comes up `degraded` here.** `kdumpst-init.service` fails on every boot: 3.9 no longer sets `crashkernel=` (`GRUB_AUTOSET=0`), and without it nothing is reserved. It's the only failed unit. It also builds an initramfs in `/home/.steamos/offload/var/kdumpst` (18 MB). Whether the A100 does the same isn't known. S5's `K-steamos` and the judges need this line as known.
+- **The update adds `esp:/SteamOS/conf/dev.conf`,** all zeros and no title, and `bootconf list-images` then lists `dev`. The partsets have no `dev` file. B's conf title becomes `SteamOS-B-3.9.5-20261023.100`.
+- **The Steam client downloads itself in Plasma without a login:** `/etc/xdg/autostart/steam.desktop` starts it, and one boot of B brought 2.0 GB into `~deck/.local/share/Steam`. The guest seeds a `Hidden=true` copy of that entry (kept across updates).
+- **A bind doesn't keep the automount mounted.** With `/efi` bound read-only elsewhere, `/efi` itself was unmounted at some point in the next 150 s, but the bind stayed, so the tree still reads it. Without a bind, `/efi` and `/esp` were both still mounted 150 s after the last access seen; why isn't known.
+- **One more offload bind:** `/var/lib/steamos-log-submitter` (3.8.14 and 3.9.5), beside the nine listed and `/nix`.
+
+**The *check* items:**
+
+| Item | Answer |
+|---|---|
+| SMBIOS credentials on 3.8.14 | Read: `systemd.extra-unit` and the `unit-dropin` both work (the installer unit ran) |
+| NVMe format fallback | `sanitize-log` fails ("Invalid Field in Command"), `nvme format` succeeds |
+| jupiter-biosupdate, -controller-update | 3.8.14: exit 0 off Valve hardware in the installer (it has no `board_name`, and says "Skipping update") and as units on a boot. 3.9.5: the units finish too |
+| os-release | 3.8.14: `VERSION_ID=3.8.14`, `VARIANT_ID=steamdeck-oobe`, `BUILD_ID=20260707.10`. 3.9.5: `3.9.5`, `steamdeck`, `20261023.100`. Both `ID=steamos`, `ID_LIKE=arch`. After the update B's upper has `preferences.conf` (`Variant=steamdeck`, `Branch=stable`) |
+| Username, hostname | `deck`, UID 1000, no `doorstop` (its migration unit's condition fails); `steamdeck` |
+| Rootfs fsids | Installer: each slot its own, random. Update: the build's fixed one, 59e52dc5-2947-408c-b57b-1428a5f4b2e6 for 3.9.5 (the same in two builds). System image: rootfs-A 651004c4-…, **rootfs-B empty (no filesystem)**. So no equal fsids there |
+| System image, the rest | var labels `var-A` and `var-B` (installer: `var` twice); efi-A `efi-A`, efi-B `efi-B` with only `SteamOS/partsets` (no grubx64.efi or grub.cfg); ESP fully populated; `steamos-atomupd/system-updated` in var-A; home empty. Its NVRAM entry on first boot: S9 |
+| GPT attribute bits | 0 on all eight partitions of the guest |
+| grub.cfg search | 3.8.14 `--fs-uuid`, 3.9.5 `--part-uuid` |
+| `ro` on the top level | true on both slots |
+| Sizes and compression | 3.8.14: 3.31 GiB used of 5 (5.9 GiB apparent). 3.9.5: 3.35 GiB used; `compsize`: 3.2G on disk of 6.1G, of which 1.2G in uncompressed extents. Both therefore exceed 5 GiB uncompressed. Data single, metadata DUP (493.5 MiB reserved each). Free: 867 MB and 837 MB (`df`). Whether Valve forced compression isn't settled. `compsize` isn't in 3.8.14 |
+| `+F` | no directory in a fresh home (to depth 6) carries it; home has the `casefold` feature, utf8-12.1. Steam's own directories weren't looked at (S6) |
+| avahi | enabled and active on both; sshd is off until seeded; firewalld on |
+| graphical.target | active on QEMU's VGA in both slots, Plasma 6 (Wayland, KWin); Game Mode gives a black screen there |
+| A headless update | yes: `steamos-update check`, then `steamos-update`, over SSH with no login. 3.9.5 was offered as the stable update and B written raw |
+| `steamos-update` etc. in 3.9 | symlinks to `holo-update`, `holo-bootconf`, `holo-reboot`, …; 3.8.14 has only the `steamos-` names, so a script must try both. `check` exits 7 for "No update available"; `atomupd-manager check` gives the same text |
+| Units | 3.8.14 `steamos-boot.service`; 3.9.5 `holo-boot.service` and `holo-post-update-shutdown.service` |
+| systemd-repart | runs every boot, "No changes" when home is grown already |
+| The OOBE's own update | not settled: the unseeded B came up in Game Mode for about 3 min, twice, and was still the installer's 3.8.14 image, but gamescope seems to crash there (a growing drkonqi crash folder, a black screen), so S10 has to see it. On the guest, B was still 3.8.14 before the builder's own update |
+| Failed boots | **Counted once**, on 3.9.5 in B with 6 boots that never reached graphical.target: `boot-attempts` 1 … 6. Boots 4-6 took about 25-30 s longer (the 30 s menu); the next one took 133 s and came up in A (the 120 s menu). `image-invalid` stayed 0. So the menu comes after 3 failed boots and the switch after 6 |
+| `boot-other` | as in the spec: sticky, set on the slot left; `reboot-other` from A clears it on B |
+| dirlock | in 3.9.5 (`0.0.1.214`); no directory here uses it |
+| pacman database | `/usr/lib/holo/pacmandb` on 3.8.14 as well; `pacman -Q` reads it without options (1158 and 1209 packages); there is no `/var/lib/pacman` |
+| Kernel modules | `/usr/lib/modules` in the rootfs on 3.9.5; `/var/lib/modules` is empty there. `CONFIG_XFS_FS=m`, `CONFIG_UNICODE=y` on both; `xfs` is in 3.9.5's 7.2.7 modules. No intel-ucode, no xfsprogs |
+| `/boot` | in the rootfs (`linux-neptune-616`, `linux-neptune-72`) |
+| Memory | both slots boot to graphical.target at 4096 MiB |
+| Room | qcow2 11 GB on disk (64G virtual), B after the update and A untouched; home 1.2 GB, 1 GiB of it the swapfile; HoltTest1's D is S7's |
+| `/etc/default/grub` drop-in for the console | not tried; the grub.cfg edit works for both slots and survives the reboots, but an update rewrites B's |
+
+**Done when:** met, but for vm-update. The guest boots alone into each slot (builder: A, B, A, B; then vm-run on Chopin at 4096 MiB: B, A, B), SSH works, and `boot-attempts` was 0 on every boot; Cinqcent's copy (the same SHA-256) boots into B. `vm-update --try` waits for S5's `Linux.steamos`: today it would take the pacman branch on a read-only root.
+
 ## Estimate
 
 **≈ 9.0 d (est.)**, as the table above:

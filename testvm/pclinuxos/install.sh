@@ -4,8 +4,8 @@
 # steps in the same order with the same files, from the ISO's own
 # livecd.sqfs, onto one whole disk.  Used by make-bootstrap.sh (bootstrap/
 # pclinuxos.sh: the pclinuxos and pclinuxos-bios guests, from the Arch live
-# system) and, later, by realworld/pclinuxos-bootstrap.sh (the A100, from
-# the rescue stick).  Runs as root on any Linux live system with overlayfs,
+# system) and by realworld/pclinuxos-bootstrap.sh (the A100, from the rescue
+# stick).  Runs as root on any Linux live system with overlayfs,
 # squashfs and loop devices; every tool it runs is the ISO's own (parted,
 # mkfs, rsync, blkid in a chroot of the live image; grub2-install, mkinitrd
 # and chkconfig in a chroot of the new system), as in the live session.
@@ -36,6 +36,11 @@
 #   --rpm FILE SHA256  an extra RPM (openssh-server, Decision 5), checked
 #                   against SHA256 and installed with rpm -i after the
 #                   installer's steps; repeatable
+#   --no-os-prober  os-prober off for this install's own grub2-mkconfig runs,
+#                   by a grub.d drop-in removed again at the end (the installed
+#                   system's GRUB settings are the installer's): on a real
+#                   machine it would scan the rescue stick and the backup drive
+#                   and list what it found in grub.cfg
 #   --authorized-key KEY  root's authorized_keys (bko's addition)
 #   --serial        bko's test-guest additions: initdefault 3, a ttyS0 getty,
 #                   console=ttyS0,115200n8 in GRUB_CMDLINE_LINUX (grub.cfg
@@ -46,7 +51,7 @@ umask 022                              # InstallerEngine's os.umask(0o022)
 trap 'echo "pclinuxos/install.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 die() { echo "pclinuxos/install.sh: $*" >&2; exit 1; }
-firmware="" nvram=yes hostname=localhost user=tester hash="" tz=UTC serial=no akey=""
+firmware="" nvram=yes hostname=localhost user=tester hash="" tz=UTC serial=no akey="" prober=yes
 rpms=() rpm_sums=()
 while [[ ${1:-} == --* ]]; do
     case $1 in
@@ -58,6 +63,7 @@ while [[ ${1:-} == --* ]]; do
         --timezone) tz=$2; shift 2 ;;
         --rpm) rpms+=("$2"); rpm_sums+=("$3"); shift 3 ;;
         --authorized-key) akey=$2; shift 2 ;;
+        --no-os-prober) prober=no; shift ;;
         --serial) serial=yes; shift ;;
         *) die "unknown option $1" ;;
     esac
@@ -318,6 +324,14 @@ in_t glib-compile-schemas /usr/share/glib-2.0/schemas/ || true
 log "Preparing bootloader installation"
 live sh -c "cd /usr/lib/live-installer && bash scripts/cleanup.sh"
 
+# grub2-mkconfig reads /etc/default/grub (GRUB_DISABLE_OS_PROBER=false there),
+# then grub.d/*.cfg; the image has no grub.d.
+NO_PROBER=$T/etc/default/grub.d/zz-bko-build-no-os-prober.cfg made_grub_d=""
+if [[ $prober == no ]]; then
+    [[ -d ${NO_PROBER%/*} ]] || { mkdir "${NO_PROBER%/*}"; made_grub_d=1; }
+    echo 'GRUB_DISABLE_OS_PROBER=true' >"$NO_PROBER"
+fi
+
 log "Installing bootloader"
 if [[ $firmware == uefi ]]; then
     if [[ $nvram == yes ]]; then
@@ -420,6 +434,11 @@ if [[ $serial == yes ]]; then
     fi
     in_t grub2-mkconfig -o /boot/grub2/grub.cfg
     in_t chkconfig sshd on
+fi
+
+if [[ $prober == no ]]; then
+    rm -f "$NO_PROBER"
+    [[ -z $made_grub_d ]] || rmdir "${NO_PROBER%/*}"
 fi
 
 # What the image is, for the build log.

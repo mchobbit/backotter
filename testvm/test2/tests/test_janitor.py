@@ -7,11 +7,14 @@ import glob
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTVM = os.path.dirname(os.path.dirname(HERE))
@@ -72,6 +75,14 @@ class Janitor(unittest.TestCase):
                         BKO_JANITOR_STAGE_FLOOR_GIB="0", BKO_JANITOR_PROTECT="",
                         # a test can't age a ctime; the ctime tests turn it back on
                         BKO_JANITOR_CTIME="0", BKO_JANITOR_REQUIRE_MOUNT="0")
+        # macOS's sync takes no files and flushes every disk (seconds): a stub that logs its
+        # arguments and what they were in the directory at that moment
+        self.synclog = os.path.join(self.t, "sync.log")
+        os.makedirs(os.path.join(self.t, "bin"))
+        with open(os.path.join(self.t, "bin", "sync"), "w") as f:
+            f.write('#!/bin/sh\necho "$* : $(LC_ALL=C ls -A | tr \'\\n\' \' \')" >> "$SYNCLOG"\n')
+        os.chmod(os.path.join(self.t, "bin", "sync"), 0o755)
+        self.env.update(PATH=os.path.join(self.t, "bin") + ":" + os.environ["PATH"], SYNCLOG=self.synclog)
 
     def tearDown(self):
         shutil.rmtree(self.t, ignore_errors=True)
@@ -341,6 +352,330 @@ class Janitor(unittest.TestCase):
         self.run_j("host", "finish")
         self.assertTrue(os.path.isdir(d))
         self.assertEqual(len(glob.glob(f"{self.stage}/testhost/*.tar.zst")), 1, "the staged copy stays")
+
+    # ---- crashes: torn records, durable writes, same-day repacks
+
+    TORN = {"zero": "", "garbage": "\0\xff{not json", "list": "[1, 2]", "missing": '{"path": "/x"}'}
+
+    def module(self):
+        """The janitor as a module, configured by this test's env."""
+        m = types.ModuleType("janitor_under_test")
+        m.__file__ = JANITOR
+        with mock.patch.dict(os.environ, self.env), open(JANITOR) as f:
+            exec(compile(f.read(), JANITOR, "exec"), m.__dict__)
+        return m
+
+    def pending(self, name="*"):
+        return sorted(glob.glob(f"{self.root}/pending/*{name}.json"))
+
+    def staged(self, name="*", ext="tar.zst"):
+        return sorted(glob.glob(f"{self.stage}/testhost/*{name}.{ext}"))
+
+    def archives(self, name="*"):
+        return sorted(glob.glob(f"{self.bigfoot}/*/janitor/testhost/*/*{name}.tar.zst"))
+
+    def slurp(self, f):
+        with open(f, "rb") as fh:
+            return fh.read()
+
+    def tree(self, top):
+        return {f: self.slurp(f) if os.path.isfile(f) else None for f in glob.glob(f"{top}/**", recursive=True)}
+
+    def tear(self, f, text=""):
+        with open(f, "w", encoding="latin-1") as fh:        # "\xff": not UTF-8
+            fh.write(text)
+
+    def tear_all(self):
+        """The record of unit t2h-KIND torn in KIND's way, and one with a wrong type, a NaN."""
+        for k, text in self.TORN.items():
+            self.tear(self.pending(f"t2h-{k}")[0], text)
+        for k, key, v in (("types", "files", "1"), ("nan", "newest", float("nan")), ("noaction", "action", None)):
+            f = self.pending(f"t2h-{k}")[0]
+            with open(f) as fh:
+                m = json.load(fh)
+            m[key] = v
+            if v is None:
+                del m[key]
+            self.tear(f, json.dumps(m))
+
+    def torn_units(self):
+        return {k: mk(f"{self.b}/holttest1d/t2h-{k}", data=k.encode()) for k in
+                ["good", "late", "types", "nan", "noaction", *self.TORN]}
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_torn_pending_set_aside_by_finish(self):
+        units = self.torn_units()
+        self.run_j("host", "run")
+        self.run_j("host", "forward")
+        self.assertEqual(len(glob.glob(f"{self.receipts}/testhost/*.json")), len(units))
+        self.tear_all()
+        os.makedirs(f"{self.root}/torn")       # evidence of an earlier crash under the same name
+        zero = os.path.basename(self.pending("t2h-zero")[0])
+        self.tear(f"{self.root}/torn/{zero}", "earlier")
+        self.run_j("host", "report")
+        before = self.tree(self.root)
+        out = self.run_j("host", "finish", "--dry-run", rc=1)
+        self.assertEqual(out.count("would set the record aside"), 7, out)
+        self.assertEqual(self.tree(self.root), before, "--dry-run changes nothing")
+        out = self.run_j("host", "finish", rc=1)
+        self.assertEqual(out.count("set aside as"), 7, out)
+        for k, d in units.items():
+            self.assertEqual(os.path.exists(d), k not in ("good", "late"), f"{k}\n{out}")
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.slurp(f"{self.root}/torn/{zero}"), b"earlier")
+        self.assertEqual(self.slurp(f"{self.root}/torn/{zero}.1"), b"")
+        self.assertEqual(len(os.listdir(f"{self.root}/torn")), 8)
+        self.run_j("host", "finish")           # the failure shows once
+        self.run_j("host", "report")
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_dry_finish_changes_nothing(self):
+        self.write_rules([f"{self.b}/parked/*\tparked\tdays=3\tarchive-only\tattic",
+                          f"{self.b}/rec/*\trecord\tdays=3\tarchive-then-delete\tresults"])
+        mk(f"{self.b}/parked/p")
+        gone, changed = mk(f"{self.b}/rec/gone"), mk(f"{self.b}/rec/changed")
+        self.run_j("host", "run")
+        self.run_j("host", "forward")
+        shutil.rmtree(gone)
+        mk(changed, files=("more",), old=False)
+        before = self.tree(self.root)
+        self.run_j("host", "finish", "--dry-run")
+        self.assertEqual(self.tree(self.root), before)
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_torn_pending_skipped_by_run(self):
+        units = self.torn_units()
+        self.run_j("host", "run")
+        self.tear_all()
+        before = {f: self.slurp(f) for f in self.pending()}
+        out = self.run_j("host", "run", "--dry-run")
+        self.assertEqual(out.count("would pack"), 7, out)
+        self.assertNotIn(f"would pack {units['good']} ", out)
+        self.assertEqual({f: self.slurp(f) for f in self.pending()}, before)
+        out = self.run_j("host", "run")
+        self.assertEqual(out.count("packed /"), 7, out)
+        for d in units.values():
+            self.assertTrue(os.path.isdir(d))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_torn_staged_record_stays_staged(self):
+        for k in ["a", "b", *self.TORN]:
+            mk(f"{self.b}/holttest1d/t2h-{k}", data=k.encode())
+        self.run_j("host", "run")
+        for k, text in self.TORN.items():
+            self.tear(self.staged(f"t2h-{k}", "json")[0], text)
+        out = self.run_j("host", "forward", "--dry-run", rc=1)
+        self.assertEqual(out.count("would forward"), 2, out)
+        out = self.run_j("host", "forward", rc=1)
+        self.assertIn("2 archives to Bigfoot, 4 failed", out)
+        self.assertEqual(out.count("is torn, the archive stays staged"), 4, out)
+        self.assertEqual(len(self.staged()), 4)
+        self.assertEqual(len(self.staged(ext="json")), 4)
+        self.assertEqual(len(self.archives()), 2)
+        self.run_j("host", "finish")
+        self.assertEqual(sorted(os.listdir(f"{self.b}/holttest1d")), sorted(f"t2h-{k}" for k in self.TORN))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_torn_receipt(self):
+        """A torn receipt proves nothing: its record is set aside and the unit packs again, to
+        a fresh receipt."""
+        d = mk(f"{self.b}/holttest1d/t2h-r")
+        for text in ("", "\xff", "[]", '{"verified": true}', '{"sha256": null, "verified": true}'):
+            self.run_j("host", "run")
+            self.run_j("host", "forward")
+            self.tear(glob.glob(f"{self.receipts}/testhost/*.json")[0], text)
+            self.assertIn("torn receipt", self.run_j("host", "finish", rc=1))
+            self.assertTrue(os.path.isdir(d))
+            self.assertEqual(len(self.archives()), 1, "the same day's repack of the same bytes")
+        self.run_j("host", "run")
+        self.run_j("host", "forward")
+        self.run_j("host", "finish")
+        self.assertFalse(os.path.exists(d))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_repack_after_torn_record(self):
+        """The repack of the same day has its own id: the first archive's receipt isn't its
+        proof, the first archive is untouched, and its own receipt lets the unit go."""
+        d = mk(f"{self.b}/holttest1d/t2h-z", data=b"one")
+        self.run_j("host", "run")
+        self.run_j("host", "forward")
+        first = self.archives()[0]
+        was = (self.slurp(first), os.stat(first).st_ino)
+        self.tear(self.pending()[0])
+        mk(d, files=("b.txt",), data=b"two")
+        self.run_j("host", "finish", rc=1)
+        self.run_j("host", "run")
+        self.assertEqual(len(self.pending()), 1)
+        self.assertIn("waiting", self.run_j("host", "finish"), "the first receipt is no proof for it")
+        self.assertTrue(os.path.isdir(d))
+        self.run_j("host", "forward")
+        self.assertEqual((self.slurp(first), os.stat(first).st_ino), was, "the first archive stays as it was")
+        self.assertEqual(len(self.archives()), 2)
+        self.assertEqual(len(glob.glob(f"{self.receipts}/testhost/*.json")), 2)
+        self.run_j("host", "finish")
+        self.assertFalse(os.path.exists(d))
+        self.assertEqual(self.pending() + self.staged(), [])
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_same_day_repack_of_a_changed_unit(self):
+        d = mk(f"{self.b}/holttest1d/t2h-c", data=b"one")
+        self.run_j("host", "run")
+        self.run_j("host", "forward")
+        first = self.archives()[0]
+        was = self.slurp(first)
+        mk(d, files=("b.txt",), data=b"two")
+        self.assertIn("changed since packing", self.run_j("host", "finish"))
+        self.run_j("host", "run")
+        self.assertIn("waiting", self.run_j("host", "finish"))
+        self.run_j("host", "forward")
+        self.assertEqual(self.slurp(first), was)
+        self.run_j("host", "finish")
+        self.assertFalse(os.path.exists(d))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_forward_never_overwrites_an_archive(self):
+        """A pass cut short before its receipt: the staged copy (torn or not) doesn't replace
+        the archive that is there; one that sums right gets its receipt, another is refused."""
+        mk(f"{self.b}/holttest1d/t2h-o")
+        self.run_j("host", "run")
+        keep = os.path.join(self.t, "keep")
+        shutil.copytree(f"{self.stage}/testhost", keep)
+        self.run_j("host", "forward")
+        arch = self.archives()[0]
+        was = (self.slurp(arch), os.stat(arch).st_ino)
+        shutil.rmtree(self.receipts)
+        shutil.copytree(keep, f"{self.stage}/testhost", dirs_exist_ok=True)
+        self.tear(self.staged()[0], "torn archive")
+        self.run_j("host", "forward")
+        self.assertEqual((self.slurp(arch), os.stat(arch).st_ino), was)
+        self.assertEqual(len(glob.glob(f"{self.receipts}/testhost/*.json")), 1)
+        shutil.rmtree(self.receipts)
+        shutil.copytree(keep, f"{self.stage}/testhost", dirs_exist_ok=True)
+        self.tear(arch, "some other archive")
+        self.assertIn("not overwritten", self.run_j("host", "forward", rc=1))
+        self.assertEqual(self.slurp(arch), b"some other archive")
+        self.assertEqual(len(self.staged()), 1)
+        self.assertEqual(glob.glob(f"{self.receipts}/testhost/*.json"), [])
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_bad_copy_leaves_nothing_at_its_name(self):
+        mk(f"{self.b}/holttest1d/t2h-p")
+        self.run_j("host", "run")
+        good = self.slurp(self.staged()[0])
+        st = os.stat(self.staged()[0])
+        self.tear(self.staged()[0], "x" * len(good))
+        self.run_j("host", "forward", rc=1)
+        self.assertEqual(self.archives(), [])
+        with open(self.staged()[0], "wb") as f:
+            f.write(good)
+        os.utime(self.staged()[0], ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.run_j("host", "forward")
+        self.assertEqual(self.slurp(self.archives()[0]), good)
+
+    def test_write_json_whole_or_not_at_all(self):
+        j = self.module()
+        f = os.path.join(self.root, "x.json")
+        j.write_json(f, {"a": 1})
+        for obj, patch in (({"b": [1, 2, object()]}, None),
+                           ({"b": 2}, mock.patch.object(os, "fsync", side_effect=OSError("disk"))),
+                           ({"b": 2}, mock.patch.object(os, "replace", side_effect=KeyboardInterrupt))):
+            with self.assertRaises((TypeError, OSError, KeyboardInterrupt)):
+                if patch:
+                    with patch:
+                        j.write_json(f, obj)
+                else:
+                    j.write_json(f, obj)
+            self.assertEqual(json.loads(self.slurp(f)), {"a": 1})
+            self.assertEqual(os.listdir(self.root), ["x.json"], "no stale temp")
+        # in order: the temp flushed whole, the rename, the directory; a leftover is overwritten
+        self.tear(f"{self.root}/.x.json.tmp", "leftover of a crash, longer than the record")
+        seen = []
+        fsync, replace = os.fsync, os.replace
+
+        def spy_fsync(fd):
+            seen.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else os.fstat(fd).st_size)
+            fsync(fd)
+
+        def spy_replace(a, b):
+            seen.append(glob.glob(f"{self.root}/*.json"))
+            replace(a, b)
+        with mock.patch.object(os, "fsync", spy_fsync), mock.patch.object(os, "replace", spy_replace):
+            j.write_json(f, {"c": 3})
+        self.assertEqual(seen, [len('{"c": 3}'), [f], "dir"])
+        self.assertEqual(json.loads(self.slurp(f)), {"c": 3})
+        self.assertEqual(os.listdir(self.root), ["x.json"])
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_leftover_temps_harmless(self):
+        d = mk(f"{self.b}/holttest1d/t2h-l")
+        self.run_j("host", "run")
+        for f in self.pending() + self.staged(ext="json"):
+            self.tear(os.path.join(os.path.dirname(f), f".{os.path.basename(f)}.tmp"), "{torn")
+        self.run_j("host", "run")
+        self.run_j("host", "forward")
+        self.run_j("host", "report")
+        self.run_j("host", "finish")
+        self.assertFalse(os.path.exists(d))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_nothing_unlinked_before_the_durable_write(self):
+        """The staged copy stays while its receipt, and a record while archived-only.json, can't
+        be written to disk."""
+        self.write_rules([f"{self.b}/parked/*\tparked\tdays=3\tarchive-only\tattic"])
+        mk(f"{self.b}/parked/p")
+        self.run_j("host", "run")
+        j = self.module()
+        bad = mock.patch.object(os, "fsync", side_effect=OSError("disk"))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "stdout"):
+            with bad, self.assertRaises(OSError):
+                j.do_forward()
+            self.assertEqual(glob.glob(f"{self.receipts}/testhost/*"), [])
+            self.assertEqual(len(self.staged() + self.staged(ext="json")), 2)
+            self.assertEqual(j.do_forward(), 0)
+            rules = j.load_rules()
+            with bad, self.assertRaises(OSError):
+                j.do_finish(rules)
+            self.assertEqual(len(self.pending()), 1)
+            self.assertEqual(os.listdir(self.root + "/pending"), [os.path.basename(self.pending()[0])])
+            self.assertFalse(os.path.exists(f"{self.root}/archived-only.json"))
+            self.assertEqual(j.do_finish(rules), 0)
+        self.assertEqual(self.pending(), [])
+        self.assertTrue(os.path.isdir(f"{self.b}/parked/p"))
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_stage_and_bigfoot_synced(self):
+        mk(f"{self.b}/holttest1d/t2h-s")
+        self.run_j("host", "run")
+        with open(self.synclog) as f:
+            files, names, last = f.read().splitlines()
+        self.assertIn(".tar.zst.part .2", files)
+        self.assertNotIn(".json ", files.partition(" : ")[2], "synced under temp names")
+        self.assertRegex(names, r"^\. : .*\.tar\.zst\.part .*\.json ")      # the archive's mv is last
+        self.assertRegex(last, r"^\. : .*\.json .*\.tar\.zst ")
+        self.assertNotIn(".tmp", last)
+        self.run_j("host", "forward")
+        with open(self.synclog) as f:
+            self.assertRegex(f.read().splitlines()[-1], r"\.tar\.zst .*\.json SHA256SUMS \. : ")
+        self.assertEqual(glob.glob(f"{self.bigfoot}/*/janitor/*/*/.part"), [])
+        os.remove(os.path.join(self.t, "bin", "sync"))
+        self.tear(os.path.join(self.t, "bin", "sync"), "#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(self.t, "bin", "sync"), 0o755)
+        mk(f"{self.b}/holttest1d/t2h-f")
+        self.assertIn("pack FAILED", self.run_j("host", "run", rc=1))
+        self.assertEqual(os.listdir(f"{self.stage}/testhost"), [])
+
+    @unittest.skipUnless(HAVE_ZSTD, "no zstd")
+    def test_torn_archived_only_means_archived_again(self):
+        self.write_rules([f"{self.b}/parked/*\tparked\tdays=3\tarchive-only\tattic"])
+        d = mk(f"{self.b}/parked/p")
+        for text in (None, "", "[]", "\0"):
+            if text is not None:
+                self.tear(f"{self.root}/archived-only.json", text)
+            self.assertIn("packed /", self.run_j("host", "run"))
+            self.run_j("host", "forward")
+            self.assertIn("archived (kept here)", self.run_j("host", "finish"))
+            self.assertNotIn("packed /", self.run_j("host", "run"))
+            self.assertTrue(os.path.isfile(f"{d}/a.txt"))
 
     def test_report_alarm(self):
         out = self.run_j("host", "report", env=dict(self.env, BKO_JANITOR_ALARM_PCT="0"), rc=1)

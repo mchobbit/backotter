@@ -83,14 +83,18 @@ The host half runs as root and does three things:
    zstd -3`. Its sha256 is summed on the way, with a rate cap (`BKO_JANITOR_BWLIMIT`,
    30000 KiB/s).
 2. **Stage.** The archive goes to Chopin's stage at `/bkoscratch/janitor/stage/HOST/`,
-   along with `ID.sha256` and `ID.json`. Small hosts write there over ssh, as m, so only
-   Chopin ever talks to Bigfoot (D2). The archive is summed again where it lands. Packing
-   stops at the night's `--max-gib` (150), or when the stage would fall under 150 GiB free
-   (Chopin's own runs need the room; four hosts pack at once).
+   along with `ID.sha256` and `ID.json` (each synced; the archive takes its name last). `ID` is
+   the day, the first 12 digits of the archive's sha256 and the unit's path. Small hosts
+   write there over ssh, as m, so only Chopin ever talks to Bigfoot (D2). The archive is
+   summed again where it lands. Packing stops at the night's `--max-gib` (150), or when the
+   stage would fall under 150 GiB free (Chopin's own runs need the room; four hosts pack at
+   once).
 3. **Forward.** On Chopin, the bigfoot-link host, `forward` rsyncs each staged archive with
    `--bwlimit` to `Bigfoot:/media/DantePool/backotter-{results,attic}/janitor/HOST/YYYYMM/`.
-   It sha256-checks the copy on Bigfoot and appends it to `SHA256SUMS` there. Then it
-   writes a receipt (`/bkoscratch/janitor/receipts/HOST/ID.json`), logs the archive in
+   The copy lands in `.part/` there, is sha256-checked, and takes its name only when that is
+   free (an archive is never overwritten: one that is there with the right sum is taken as it
+   is, one with another sum is reported). It is appended to `SHA256SUMS` and synced. Then
+   `forward` writes a receipt (`/bkoscratch/janitor/receipts/HOST/ID.json`), logs the archive in
    `/bkoscratch/janitor/archived.tsv` and drops the staged copy. It forwards only in the
    night window 22:00-07:30 (`BKO_JANITOR_FORWARD_FROM`, `--until`), so a catch-up run after
    a daytime boot waits, because Bigfoot is the user's daily machine. It writes only into a
@@ -107,6 +111,23 @@ The local copy is deleted only by `finish`, and only when all of these hold:
 The timer (`bko-janitor.timer`) runs `host nightly` at 00:30 and again at 05:45. The steps
 are finish, run, and on Chopin forward then finish again, then report. A small host's units
 are deleted the first night after Chopin's forward has verified them.
+
+## Crashes
+
+On 2026-12-03 a host lost its disk, and 92 of 124 pending records came back empty; every
+later pass died on the first one. Now:
+
+- Pending records, receipts and `archived-only.json` are written to a temp, fsynced, renamed,
+  and their directory fsynced. What a record or receipt stands for (the staged copy, the
+  pending record) is unlinked only after that.
+- A torn record (empty, not JSON, a key missing or of the wrong kind) stops nothing and
+  deletes nothing. `finish` names it, moves it to `/bkoscratch/janitor/torn/` and exits 1, so
+  it shows once; a record whose receipt is torn goes the same way. `run` skips it. `forward`
+  reports a torn staged record every night and leaves the archive staged.
+- The unit of a torn record packs again. Its id holds the archive's sum, so the repack of
+  other contents on the same day has its own archive and its own receipt; only a repack of
+  the very same bytes shares them, and for that the receipt is a true proof.
+- A torn `archived-only.json` counts as empty: the archive-only units are archived again.
 
 ## Report and alarm
 

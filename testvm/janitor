@@ -32,6 +32,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -434,9 +435,9 @@ def as_net(cmd):
 
 def sh_at(target, script, **kw):
     if target is None:
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, **kw)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, errors="replace", **kw)
     return subprocess.run(as_net(["ssh"] + SSH_OPTS + [target, script]),
-                          capture_output=True, text=True, **kw)
+                          capture_output=True, text=True, errors="replace", **kw)
 
 
 def free_gib(spec):
@@ -470,6 +471,75 @@ def sha_of(target, path):
 GNU_TAR = b"GNU" in subprocess.run(["tar", "--version"], capture_output=True).stdout
 
 
+# ---- durable records -----------------------------------------------------------------------
+
+def write_json(path, obj):
+    """PATH replaced whole and on disk when this returns, or left as it was.  The temp's name
+    is one no *.json glob matches; a leftover of a crash is overwritten by the next write."""
+    d, name = os.path.split(path)
+    tmp = os.path.join(d, f".{name}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            json.dump(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+RECORD = {"host": (str,), "path": (str,), "dest": (str,), "id": (str,), "stamp": (str,), "sha256": (str,),
+          "action": (str,), "files": (int,), "bytes_on_disk": (int,), "archive_bytes": (int,),
+          "newest": (int, float), "changed": (int, float)}
+
+
+def read_record(f):
+    """pack()'s record in F, or None when it is torn: unreadable, not JSON, not a dict, a key
+    missing or of the wrong kind (a missing action or a NaN time would let a unit be deleted)."""
+    try:
+        with open(f) as fh:
+            m = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(m, dict):
+        return None
+    for k, types in RECORD.items():
+        v = m.get(k, 0.0 if k == "changed" else None)     # records before 8e55606f have no changed
+        if type(v) not in types or not isinstance(v, str) and not abs(v) < float("inf"):
+            return None
+    if not (os.path.basename(f) == m["id"] + ".json" and re.fullmatch("[0-9a-f]{64}", m["sha256"])
+            and os.path.isabs(m["path"]) and os.path.normpath(m["path"]) == m["path"] and "\0" not in m["path"]
+            and m["dest"] in DEST_SETS and m["action"] in ("archive-then-delete", "archive-only")
+            and re.fullmatch("[0-9]{6,}", m["stamp"])):
+        return None
+    return m
+
+
+def set_aside(f):
+    """Move a pending record to ROOT/torn/ (evidence: nothing there is overwritten); its unit
+    packs again, under another id.  Says where it went."""
+    d = os.path.join(ROOT, "torn")
+    to, n = os.path.join(d, os.path.basename(f)), 0
+    try:
+        os.makedirs(d, exist_ok=True)
+        while os.path.lexists(to):
+            n += 1
+            to = os.path.join(d, f"{os.path.basename(f)}.{n}")
+        os.rename(f, to)
+    except OSError as e:
+        return f"NOT set aside: {e}"
+    return f"set aside as {to}"
+
+
 def unit_id(path, stamp):
     return stamp + "-" + path.strip("/").replace("/", "_")
 
@@ -480,8 +550,7 @@ def pack(u, stamp, stage=None):
     stage = stage or STAGE
     t, sp = remote(stage)
     d = f"{sp}/{HOSTNAME}"
-    uid = unit_id(u["path"], stamp)
-    part, final = f"{d}/.{uid}.tar.zst.part", f"{d}/{uid}.tar.zst"
+    part = f"{d}/.{unit_id(u['path'], stamp)}.tar.zst.part"
     parent, name = os.path.split(u["path"])
     flags = ["--sparse", "--one-file-system", "--warning=no-file-ignored"] if GNU_TAR else ["--one-file-system"]
     tar = subprocess.Popen(["tar"] + flags + ["-C", parent, "-cf", "-", name], stdout=subprocess.PIPE)
@@ -512,6 +581,9 @@ def pack(u, stamp, stage=None):
     sink.stdin.close()
     rc = (tar.wait(), zst.wait(), sink.wait())
     sha = h.hexdigest()
+    # The sum is in the id: a unit packed twice in a day (its record torn, or changed since) with
+    # other contents is another archive with another receipt, never the first one's.
+    uid = unit_id(u["path"], f"{stamp}-{sha[:12]}")
     meta = {"host": HOSTNAME, "path": u["path"], "kind": u["kind"], "dest": u["dest"], "rule": u["rule"],
             "bytes_on_disk": u["bytes"], "files": u["files"], "newest": u["newest"],
             "changed": u["changed"], "sha256": sha,
@@ -527,9 +599,13 @@ def pack(u, stamp, stage=None):
         say(f"pack FAILED {u['path']}: the staged copy's sum differs ({got[:16]} != {sha[:16]})")
         return None
     js = json.dumps(meta)
-    r = sh_at(t, f"cd {q(d)} && printf '%s  %s\\n' {q(sha)} {q(uid + '.tar.zst')} > {q(uid + '.sha256')} && "
-                 f"printf '%s\\n' {q(js)} > {q(uid + '.json')} && mv {q(part)} {q(final)}")
+    ts, tj = f".{uid}.sha256.tmp", f".{uid}.json.tmp"
+    r = sh_at(t, f"cd {q(d)} && printf '%s  %s\\n' {q(sha)} {q(uid + '.tar.zst')} > {q(ts)} && "
+                 f"printf '%s\\n' {q(js)} > {q(tj)} && sync {q(part)} {q(ts)} {q(tj)} && "
+                 f"mv {q(ts)} {q(uid + '.sha256')} && mv {q(tj)} {q(uid + '.json')} && sync . && "
+                 f"mv {q(part)} {q(uid + '.tar.zst')} && sync .")
     if r.returncode:
+        sh_at(t, f"rm -f {q(part)} {q(d + '/' + ts)} {q(d + '/' + tj)}")
         say(f"pack FAILED {u['path']}: {r.stderr.strip()}")
         return None
     return meta
@@ -584,7 +660,7 @@ def tidy_parent(p, rules):
 def do_run(rules, max_gib=150, min_idle_hours=6, dry=False):
     units, _ = plan(rules, min_idle_hours=min_idle_hours)
     os.makedirs(pending_dir(), exist_ok=True)
-    pend = {json.load(open(f))["path"] for f in glob.glob(pending_dir() + "/*.json")}
+    pend = {m["path"] for m in map(read_record, glob.glob(pending_dir() + "/*.json")) if m}   # torn: finish's
     only = load_only()
     stamp = time.strftime("%Y%m%d")
     budget, bad, freed, packed = max_gib * GIB, 0, 0, 0
@@ -621,59 +697,70 @@ def do_run(rules, max_gib=150, min_idle_hours=6, dry=False):
             continue
         packed += u["bytes"]
         say(f"packed {u['path']} ({u['bytes'] / GIB:.1f} GiB -> {m['archive_bytes'] / GIB:.1f} GiB staged, sha256 {m['sha256'][:12]})")
-        with open(os.path.join(pending_dir(), m["id"] + ".json"), "w") as f:
-            json.dump(m, f)
+        write_json(os.path.join(pending_dir(), m["id"] + ".json"), m)
     say(f"run: freed {freed / GIB:.1f} GiB by deletes, packed {packed / GIB:.1f} GiB, {bad} failed")
     return 1 if bad else 0
 
 
 def load_only():
+    """{path: newest} of the archive-only units Bigfoot has.  Torn counts as empty: it only says
+    what need not be archived again, nothing is deleted on its word."""
     try:
         with open(os.path.join(ROOT, "archived-only.json")) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            only = json.load(f)
+    except (OSError, ValueError, RecursionError):
         return {}
+    return only if isinstance(only, dict) else {}
 
 
 def receipt(uid):
+    """The receipt of archive UID; None when there is none (or no way to it), {} when it is torn."""
     t, p = remote(RECEIPTS)
     r = sh_at(t, f"cat {shlex.quote(p + '/' + HOSTNAME + '/' + uid + '.json')}")
     if r.returncode:
         return None
     try:
-        return json.loads(r.stdout)
-    except ValueError:
-        return None
+        rc = json.loads(r.stdout)
+    except (ValueError, RecursionError):
+        return {}
+    return rc if isinstance(rc, dict) and isinstance(rc.get("sha256"), str) else {}
 
 
 def do_finish(rules, dry=False):
     bad, freed = 0, 0
     units = None
     for f in sorted(glob.glob(pending_dir() + "/*.json")):
-        m = json.load(open(f))
-        rc = receipt(m["id"])
-        if not rc:
-            say(f"waiting: {m['path']}: Bigfoot has no verified copy yet")
-            continue
-        if rc.get("sha256") != m["sha256"] or not rc.get("verified"):
-            say(f"NOT deleting {m['path']}: the receipt's sum {rc.get('sha256', '')[:12]} isn't the packed {m['sha256'][:12]}")
+        m = read_record(f)
+        rc = receipt(m["id"]) if m else {}
+        if rc == {}:
+            say(f"torn {'receipt of' if m else 'record'} {f}, nothing deleted: "
+                + ("would set the record aside" if dry else set_aside(f)))
             bad += 1
             continue
-        if m.get("action") == "archive-only":
-            only = load_only()
-            only[m["path"]] = m["newest"]
-            with open(os.path.join(ROOT, "archived-only.json"), "w") as fh:
-                json.dump(only, fh)
+        if rc is None:
+            say(f"waiting: {m['path']}: Bigfoot has no verified copy yet")
+            continue
+        if rc["sha256"] != m["sha256"] or not rc.get("verified"):
+            say(f"NOT deleting {m['path']}: the receipt's sum {rc['sha256'][:12]} isn't the packed {m['sha256'][:12]}")
+            bad += 1
+            continue
+        if m["action"] == "archive-only":
             say(f"archived (kept here): {m['path']} at {rc.get('where')}")
-            os.unlink(f)
+            if not dry:
+                only = load_only()
+                only[m["path"]] = m["newest"]
+                write_json(os.path.join(ROOT, "archived-only.json"), only)   # on disk before the record goes
+                os.unlink(f)
             continue
         if not os.path.exists(m["path"]):
-            os.unlink(f)
+            if not dry:
+                os.unlink(f)
             continue
         used, n, newest, changed = scan(m["path"])
         if n != m["files"] or newest > m["newest"] + 1 or ("changed" in m and changed > m["changed"] + 1):
             say(f"changed since packing, kept (packs again next run): {m['path']}")
-            os.unlink(f)
+            if not dry:
+                os.unlink(f)
             continue
         if units is None:
             units, _ = plan(rules, sizes=False, min_idle_hours=0)
@@ -698,7 +785,8 @@ def do_finish(rules, dry=False):
 
 def do_forward(until=None, dry=False):
     """On the bigfoot-link host: every staged archive to Bigfoot, its sum checked there,
-    a receipt written, then the staged copy removed."""
+    a receipt written, then the staged copy removed.  An archive there is never overwritten:
+    the copy lands and is summed in .part/ and moves to its name only when that is free."""
     t, sp = remote(STAGE)
     if t is not None:
         raise Usage("forward runs on the host that holds the stage (BKO_JANITOR_STAGE a local path)")
@@ -711,9 +799,13 @@ def do_forward(until=None, dry=False):
         if until and not in_window(time.strftime("%H:%M"), FORWARD_FROM, until):
             say(f"forward: outside the night window {FORWARD_FROM}-{until}, the rest waits for the next night")
             break
-        m = json.load(open(js))
         f = js[:-5] + ".tar.zst"
         if not os.path.exists(f):
+            continue
+        m = read_record(js)
+        if not m or m["host"] != os.path.basename(os.path.dirname(js)):
+            say(f"forward FAILED {f}: its record {js} is torn, the archive stays staged")
+            bad += 1
             continue
         ds = f"{bp}/{DEST_SETS[m['dest']]}"
         if ds not in mounted:
@@ -728,30 +820,46 @@ def do_forward(until=None, dry=False):
         if dry:
             say(f"would forward {f} -> {dest}")
             continue
+        name = os.path.basename(f)
+        there = sha_of(bt, f"{dest}/{name}")     # a pass cut short before its receipt, or this id's archive
+        if there not in ("", m["sha256"]):
+            say(f"forward FAILED {f}: {dest}/{name} is there and sums {there[:16]}, want {m['sha256'][:16]}; not overwritten")
+            bad += 1
+            continue
+        part = f"{dest}/.part"
+        send = [js] if there else [f, js]
         if bt is None:
-            os.makedirs(dest, exist_ok=True)
-            r = subprocess.run(["rsync", "-a", f"--bwlimit={BWLIMIT_KB}", f, js, dest + "/"], capture_output=True, text=True)
+            os.makedirs(part, exist_ok=True)
+            r = subprocess.run(["rsync", "-a", f"--bwlimit={BWLIMIT_KB}", *send, part + "/"], capture_output=True, text=True)
         else:
-            sh_at(bt, f"mkdir -p {q(dest)}")
+            sh_at(bt, f"mkdir -p {q(part)}")
             r = subprocess.run(as_net(["rsync", "-a", "--partial-dir=.rsync-partial", f"--bwlimit={BWLIMIT_KB}",
-                                       "-e", shlex.join(["ssh"] + SSH_OPTS), f, js, f"{bt}:{dest}/"]),
+                                       "-e", shlex.join(["ssh"] + SSH_OPTS), *send, f"{bt}:{part}/"]),
                                capture_output=True, text=True)
         if r.returncode:
             say(f"forward FAILED {f}: rsync {r.returncode} {r.stderr.strip()[:200]}")
             bad += 1
             continue
-        name = os.path.basename(f)
-        got = sha_of(bt, f"{dest}/{name}")
+        got = there or sha_of(bt, f"{part}/{name}")
         if got != m["sha256"]:
+            if got:                          # '' may be ssh's failure, not the copy's
+                sh_at(bt, f"rm -rf {q(part)}")
             say(f"forward FAILED {f}: Bigfoot's copy sums {got[:16]!r}, want {m['sha256'][:16]}")
             bad += 1
             continue
-        sh_at(bt, f"cd {q(dest)} && printf '%s  %s\\n' {q(m['sha256'])} {q(name)} >> SHA256SUMS")
+        base = os.path.basename(js)
+        r = sh_at(bt, f"cd {q(dest)} && " + ("" if there else f"[ ! -e {q(name)} ] && mv {q('.part/' + name)} {q(name)} && ")
+                  + f"mv {q('.part/' + base)} {q(base)} && rm -rf .part && "
+                  f"printf '%s  %s\\n' {q(m['sha256'])} {q(name)} >> SHA256SUMS && sync {q(name)} {q(base)} SHA256SUMS .")
+        if r.returncode:
+            say(f"forward FAILED {f}: Bigfoot's copy not stored: {r.stderr.strip()[:200]}")
+            bad += 1
+            continue
         where = f"{bt + ':' if bt else ''}{dest}/{name}"
         os.makedirs(f"{rp}/{m['host']}", exist_ok=True)
-        with open(f"{rp}/{m['host']}/{m['id']}.json.tmp", "w") as fh:
-            json.dump({"sha256": m["sha256"], "verified": True, "where": where, "t": time.strftime("%Y-%m-%dT%H:%M:%S")}, fh)
-        os.rename(f"{rp}/{m['host']}/{m['id']}.json.tmp", f"{rp}/{m['host']}/{m['id']}.json")
+        # on disk before the staged copy goes
+        write_json(f"{rp}/{m['host']}/{m['id']}.json",
+                   {"sha256": m["sha256"], "verified": True, "where": where, "t": time.strftime("%Y-%m-%dT%H:%M:%S")})
         with open(os.path.join(ROOT, "archived.tsv"), "a") as fh:
             fh.write(f"{time.strftime('%Y-%m-%dT%H:%M')}\t{m['host']}\t{m['path']}\t{m['bytes_on_disk']}\t{m['archive_bytes']}\t{where}\t{m['sha256']}\n")
         for x in (f, js, js[:-5] + ".sha256"):

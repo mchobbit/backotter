@@ -691,7 +691,8 @@ def s_slackpkg(sec):
 # S-mga (Mageia, mageia.md): urpmi.cfg's blocks, "NAME [URL] {", options one a line, "}", with
 # blanks escaped in NAME; an `ignore` line turns a medium off.  Active and online: Core Release
 # and Core Updates (urpmi.addmedia --distrib's names).  dnf5's mageia*.repo, which must exist when
-# dnf does: core release and core updates on and online.  No guest's repo file has been read yet, so
+# dnf does: core release and core updates on and online.  mageia10's are mageia-x86_64.repo's
+# [mageia-x86_64] and [updates-x86_64], by mirrorlist (section=core, repo=release or updates), but
 # a section is known by its URLs, not its name: media/core/release of the mirrors' layout, or the
 # mirror list's section=core and repo=release; a debug, source or other-arch one doesn't count.
 # Neither half may name a local source (the DVD, file:, a path) in what is on.
@@ -792,15 +793,19 @@ SOURCE_RULES = {"S-apt": s_apt, "S-dnf": s_dnf, "S-pac": s_pac, "S-zyp": s_zyp, 
 # grub.d scripts whose "set default=" applies only on a boot after a failed
 # one: openSUSE's health-checker (MicroOS, Aeon) puts a "Previous boot
 # failed" entry first and "set default=1" under "if health_checker_flag".
-GRUB_FALLBACK_SECTIONS = ("05_health_check",)
+# Fedora's 08_fallback_counting (Mageia has it) does so under boot_success=0
+# and a boot_counter of 0 or -1: both in grubenv, so it counts when they say so.
+GRUB_FALLBACK_SECTIONS = ("05_health_check", "08_fallback_counting")
 
 
-def _grub_unconditional(lines):
-    """grub.cfg's LINES less the sections in GRUB_FALLBACK_SECTIONS."""
+def _grub_unconditional(lines, env):
+    """grub.cfg's LINES less the sections in GRUB_FALLBACK_SECTIONS, 08_fallback_counting kept when
+    grubenv's ENV sets it off."""
     skip = None
+    armed = env.get("boot_success") == "0" and env.get("boot_counter") in ("0", "-1")
     for x in lines:
         m = re.match(r"### (BEGIN|END) /etc/grub\.d/(\S+) ###", x.strip())
-        if m and m.group(2) in GRUB_FALLBACK_SECTIONS:
+        if m and m.group(2) in GRUB_FALLBACK_SECTIONS and not (armed and m.group(2) == "08_fallback_counting"):
             skip = m.group(2) if m.group(1) == "BEGIN" else None
             continue
         if skip is None:
@@ -815,13 +820,13 @@ def l_grub(sec):
     if path is None:
         return ["no grub.cfg"]
     lines = sec.file(path)
+    env = dict((x.split("=", 1) + [""])[:2] for x in sec.file(sec.first("/boot/grub/grubenv", "/boot/grub2/grubenv") or "") or ()
+               if "=" in x and not x.startswith("#"))
     val = None
-    for x in _grub_unconditional(lines):
+    for x in _grub_unconditional(lines, env):
         m = re.match(r'\s*set default="?([^"\s]*)"?\s*$', x)
         if m and "next_entry" not in m.group(1):
             val = m.group(1)
-    env = dict((x.split("=", 1) + [""])[:2] for x in sec.file(sec.first("/boot/grub/grubenv", "/boot/grub2/grubenv") or "") or ()
-               if "=" in x and not x.startswith("#"))
     if val is None or val.startswith("$") or val == "saved":
         val = env.get("saved_entry") or "0"
     vers = [m.group(1) for m in (re.search(r"/vmlinuz-([0-9][^\s]*)", x) for x in lines

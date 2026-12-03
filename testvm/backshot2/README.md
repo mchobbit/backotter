@@ -498,7 +498,7 @@ family, not ZFS or md, and Sculpt OS) or SKIPPED with the piece that builds it: 
 md, more than one disk: derived from the dump), A4 (the BSDs), A5
 (illumos), A6 (Haiku, Redox), A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
-of BackShot2 written for PCLinuxOS yet; uc24-fde, not a HoltTest2 source).
+of BackShot2 written for PCLinuxOS yet; mageia10, nor for Mageia; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that
 touch an ESP or the NVRAM, `case.touches_esp`); `secs(source, tier)` is a
 case's seconds: measured for Alpine's four and Guix's two, else 0.7 of

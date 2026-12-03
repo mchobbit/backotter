@@ -12,9 +12,11 @@ mint22+bigger
 # refusals: it has no xfsprogs (xfs), and it hibernates into a swap file
 # on its btrfs (ext4).  ubuntu24-luks onto btrfs makes its /swap.img
 # again, without copy-on-write (BackShot2's bs2all-20261128-101037).
+# mageia10's is a refusal too: GRUB reads /boot from its /.
 debian13+reformat-ext4
 endeavouros+reformat-xfs
 fedora44+reformat-xfs
+mageia10+reformat-xfs
 omarchy+reformat-ext4
 omarchy+reformat-xfs
 pclinuxos-bios+reformat-ext4

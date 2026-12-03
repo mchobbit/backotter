@@ -6,8 +6,9 @@ package tool (urpmi) and security tool (msec). It is added the same way as
 Solus, Leap 16 and PikaOS. **Status: approved 2026-11-27 by the user with every recommended decision (the last section); being finished by the "Finishing plan (2026-12-01)", approved 2026-12-02.** M1,
 M2, M3 and M8 are built, and the plain BackShot1 run on the A100 passed
 (M9: "What M9 found"; its plain reboot and the Secure Boot state
-afterwards are unconfirmed, and the `--luks` run is skipped). M4-M7 are
-open, M10 (docs) partly done; the plan's Status table has the detail.
+afterwards are unconfirmed, and the `--luks` run is skipped). M5 ran and
+M4 PASSed on one host; M6 is registered for `mageia10` (F19); F20's runs, M7
+(`mageia10-luks`) and part of M10 (docs) are open; the plan's Status table has the detail.
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 leave open. The first guest (M2) settles each one before any code that
@@ -661,6 +662,118 @@ mybig512 and weren't read for this section.
 - **Unconfirmed: Secure Boot.** It was off for the run, and the user was to
   turn it back on; nothing records whether that has happened.
 
+## What F17 found (2026-12-03, the live dump)
+
+mageia10's generation `1f1cec0145d91fe6`, on chopin (pick-host's choice), under
+its own vm-run-options and `--snapshot`; qcow2 and uefi-vars.fd kept their
+sha256. The dump is holt-bin's 04bedc01 (`3b5c4485...`): main's later holt
+commits change nothing Mageia but tests. Corpus and fixture:
+holt/tests/corpus/README.md, testvm/test2/tests/fixtures/guest/README.md.
+
+- **The golden plan is right**: dracut for each kernel (`--force --kver K`),
+  `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
+  --bootloader-id=mageia --no-nvram`, `grub2-mkconfig`, the efibootmgr entry;
+  no `initramfs-` name. src.json has two kernels, each with `initrd_bytes`,
+  and no "desktop" kernel. No Problems, no warnings.
+- **F16's cell can't run as planned**: `--reformat /=xfs` is refused (exit 4,
+  "GRUB reads /boot from it; under GRUB, --reformat makes ext4 only"), since
+  /boot is on / and reformat.md allows only ext4 where GRUB reads it.
+  F16's own run, mga5r on czerny, was refused the same way.
+  `plan+reformat-xfs.txt` is kept as that refusal, as omarchy's are. By
+  that rule only `reformat-ext4` is left (not planned here).
+- **`L-grub` fails the real guest, a judge bug**: "GRUB's default entry isn't
+  the first". grub.cfg's `08_fallback_counting` has `set default=1` under "if
+  boot_counter is set and boot_success=0", and `l_grub` takes it for the
+  default. The default is `${saved_entry}`, the first entry, which boots the
+  newest kernel. `GRUB_FALLBACK_SECTIONS` (guest_judge.py) has openSUSE's
+  `05_health_check` and lacks `08_fallback_counting`. Not fixed here; the
+  judge test of it is an expected failure, to be removed with the fix.
+  **Fixed 2026-12-03**: the section is skipped unless grubenv sets it off, and the expected failure is removed.
+- `is-system-running` is degraded: `lm_sensors` and `mdmonitor` only (D-B).
+- Read on the guest: `/boot/vmlinuz` and `/boot/initrd.img` link to 6.18.60's
+  files, the newest; `/etc/yum.repos.d` has nine `mageia-*.repo`, core's
+  sections are `[mageia-x86_64]` and `[updates-x86_64]` in
+  `mageia-x86_64.repo`, both on, by mirrorlist (`section=core`,
+  `repo=release|updates`); `dnf` and `dnf5` are both installed. S-mga passes.
+
+## What F13 found (2026-12-03, the update)
+
+The image was updated on Chopin by a plain `vm-update`, not `--ship`: `--ship`
+refuses a guest that has no image-state. The result is generation
+`g1f1cec0145d91fe6`; its push to Bigfoot is owed (outside Bigfoot's window).
+F13's three *Check*s:
+
+- **The boot links: confirmed.** After the kernel update `/boot/vmlinuz` and
+  `/boot/initrd.img` link to the newest kernel's files (6.18.60, "What F17
+  found"), as K-mga wants. Two kernels are kept, 6.18.35 and 6.18.60.
+- **`/etc/yum.repos.d`: read** ("What F17 found"): nine `mageia-*.repo`,
+  sections `[mageia-x86_64]` and `[updates-x86_64]` by mirrorlist. S-mga's
+  rule by URL fits both, and passes.
+- **The judge entry: in.** `guest/spec.json`'s `mageia10` has
+  `entry:testvm/test2/guest/known-lines.json#urpmi` (F19).
+
+## What M4 found (2026-12-03, SticTest1)
+
+On generation `g1f1cec0145d91fe6`, rel16, both archivers:
+
+| Run | Host | Result | Time |
+|---|---|---|---|
+| `t2s-20261203T1006-33d8` | cage | PASS | 5.4 gm |
+| `t2s-20261203T1045-fe65` | cinqcent | PASS | 4.6 gm |
+
+- The check is solus49's shape (ext4 and an ESP), not rocky10's as Tests
+  has it: only the rpm/sqlite parts are rocky10's (F5).
+- The estimate is cage's 5.4 gm (`estimates.tsv`, SticTest1's README), in place
+  of solus49's 410 s. `--reserve 4 4` (check.sh) stays: upeak and rdpeak
+  weren't read for this section.
+
+## What M5 found (2026-12-03, HoltTest1)
+
+On generation `g1f1cec0145d91fe6`, with bko-holt 04bedc01:
+
+| Run | Host | Work on | Result | Peak | Anon | Time |
+|---|---|---|---|---|---|---|
+| `mga5a` | cinqcent | SSD | PASS | 4.7 GiB | 2.7 GiB | 388 s |
+| `mga5b` | cage | RAM disk | PASS | 4.4 GiB | 2.6 GiB | 204 s |
+| `mga5r` | czerny | | refused, by design | | | |
+
+- **RAM row:** D 6, M 4 (`ram-size.sh`'s peak rule, ceil(1.10 x 4.7 + 0.25);
+  M its floor). The est. D 16 was solus49's and far too much: the image is
+  2.7 GiB where solus49's peak is 14.1. D 6 is in the small hosts' reach.
+- **No reformat variant.** F16's `reformat-xfs` is refused by bko-holt by
+  design: GRUB reads /boot from /, and under GRUB `--reformat` makes ext4 only
+  (docs/design/reformat.md). So none is registered: no `classes.json` variant,
+  no estimate, and `N_HOLT`'s 7 +reformat-TYPE cells stay 7. The corpus keeps
+  `plan+reformat-xfs.txt` as the refusal.
+- The *Check* that ht1's `GV_ENTRY` sees the source's entry and that load
+  keeps the ESP's partition GUID is answered by the PASSes: the restored disk
+  boots on a copy of the guest's own `uefi-vars.fd`, with no fallback loader,
+  and `mageia_initrd_check` fails a boot not through
+  `\EFI\mageia\grubx64.efi`.
+
+## What F19 registered (2026-12-03, M6)
+
+`mageia10` alone (D-F: `mageia10-luks` gets its own pass, F18b):
+
+- `classes.json`: holt family Obscure and `uefi`; `make-mageia.sh` is out of
+  `unmapped_ignore` (the guest spec names it; `make-mageia-luks.sh` stays in);
+- `holt/spec.json` with `nvboot-efivars.sh`; `guest/spec.json` (pm urpmi,
+  `S-mga L-grub K-mga B-lin M-lin`, uefi, the `#urpmi` judge entry);
+- `guest/limits.json` (D-B): `state degraded`, and the two failed units behind
+  it, `lm_sensors` and `mdmonitor`, without which the failed-units need would
+  be LIMIT-NEW;
+- `estimates.tsv`'s holt and guest rows and the measured stic row,
+  `ram-sizes.tsv`, `holttest1all.batch`;
+- the counts: 93 sources, 109 holt cells, 101 guests (98 and 106 spec entries
+  with the arm64 ones), and `world.py`;
+- the p2 goldens: `mageia10`'s cells, the totals, the "not in any spec" note
+  gone, and the row numbers after it in the made-up ledger;
+- BackShot2 skips it as it does PCLinuxOS (`sources.py` `EXCLUDE`), as "Out
+  of scope" has it.
+
+Open: F20 (`t2 GuestTest2 mageia10`, `t2 HoltTest2 mageia10`, the GuestTest1
+grade), F14's second host, the Bigfoot push.
+
 ## Finishing plan (2026-12-01)
 
 **Approved 2026-12-02 by the user, every recommendation (D-A to D-H).** The Dec 21
@@ -669,7 +782,7 @@ Wave 1 (F1-F3) is done. Wave 2's agents were already running when the pause
 came and were stopped: F5-F7, F10 and F11 are written and reviewed with no
 findings. F8-F9 were reviewed 2026-12-03; every finding is fixed except
 the `/boot/vmlinuz` link question, which F13 answers, and re-reviewed clean. All are committed; F5 with its SticTest2 registration on
-2026-12-03 (the user), ahead of F14's PASS. No guest has run.
+2026-12-03 (the user), ahead of F14's PASS. Wave 3 on 2026-12-03: F13, F15, F17 and F19 (`mageia10`) are done, F14 PASSed on cage and cinqcent, F16 is refused by design ("What F13 found" to "What F19 registered").
 
 This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
 
@@ -699,13 +812,13 @@ A commit "by path" would sweep those hunks into a Mageia commit. For each of the
 | M1 | ISOs fetched and read offline | done (1367140f) |
 | M2 | `mageia10` guest, `Linux.urpmi`, `--try` ok, published `i602bf118391ffdc9` | done (d68f7690, 2b0a2f76, a88ade17). Two gaps: the image is still the fresh install, because the `--try` overlay was thrown away; and it boots degraded (`lm_sensors`, `mdmonitor`, :394-395) |
 | M3 | bko-holt Mageia | done (d1a51241, bda2080d). b3966796 brought fingerprint.py's PACKAGES level with it; stored digests need `vm-update --reproject` |
-| M4 | SticTest1 `mageia10` | open, not started |
-| M5 | HoltTest1 1Obscure `mageia10` | open, not started |
-| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | open, not started. Only a77b113f's `unmapped_ignore` line exists |
+| M4 | SticTest1 `mageia10` | PASS on cage and cinqcent 2026-12-03 (`t2s-20261203T1006-33d8`, `t2s-20261203T1045-fe65`) ("What M4 found") |
+| M5 | HoltTest1 1Obscure `mageia10` | PASS on two hosts 2026-12-03 (`mga5a`, `mga5b`); no reformat cell ("What M5 found") |
+| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | built 2026-12-03 for `mageia10` (F8, F9, F17, F19: "What F17 found", "What F19 registered"); F20's GuestTest2 and HoltTest2 runs open |
 | M7 | `mageia10-luks` | open, not started |
 | M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover is `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks` (:1280-1283), which waits on M7 |
 | M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. Accepted as M9 (D-A); "What M9 found" records it. The plain reboot and Secure Boot are unconfirmed |
-| M10 | Docs | partly done: holt/README.md:94 and `osrel.rs`:228-233 are in. Missing: the HoltTest1 1Obscure row and the HoltTest1All list, and SticTest1's README (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
+| M10 | Docs | partly done: holt/README.md:94 and `osrel.rs`:228-233 are in. The HoltTest1 1Obscure row, the HoltTest1All list and SticTest1's README came with F19 (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
 
 Every Mageia commit is in origin/main already, and no Mageia file is uncommitted.
 
@@ -913,9 +1026,9 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
   - `vm-update --ship mageia10` on a cache host from pick-host, under `cmp-run.sh`.
   - The overlay goes to Chopin, which commits it and runs `vm-store publish mageia10`, then relinks it on every default host and pushes to Bigfoot.
   - Watch whether a third kernel arrives: `remove-old-kernels -n 2` must keep the running kernel and the `-latest` metapackages (:964-965).
-  - *Check*: that after a kernel update `/boot/vmlinuz` and `/boot/initrd.img` link to the newest kernel's files, as K-mga wants. M2 saw the links only on the fresh install.
-  - *Check*: the file names in `/etc/yum.repos.d` (S-mga reads `mageia*.repo`; `mageia-x86_64.repo` is from mageia-facts) and their section names and URLs. No guest's has been read, so S-mga knows core release and core updates by URL (`media/core/release`, or `section=core` with `repo=release`), not by section name.
-  - *Check*: that `mageia10`'s entry in `guest/spec.json` (F19) has `"judge": ["entry:testvm/test2/guest/known-lines.json#urpmi"]`, so that a new urpmi pattern re-judges it.
+  - *Check*: that after a kernel update `/boot/vmlinuz` and `/boot/initrd.img` link to the newest kernel's files, as K-mga wants. M2 saw the links only on the fresh install. **Confirmed ("What F13 found").**
+  - *Check*: the file names in `/etc/yum.repos.d` (S-mga reads `mageia*.repo`; `mageia-x86_64.repo` is from mageia-facts) and their section names and URLs. No guest's has been read, so S-mga knows core release and core updates by URL (`media/core/release`, or `section=core` with `repo=release`), not by section name. **Read ("What F13 found").**
+  - *Check*: that `mageia10`'s entry in `guest/spec.json` (F19) has `"judge": ["entry:testvm/test2/guest/known-lines.json#urpmi"]`, so that a new urpmi pattern re-judges it. **In (F19).**
 - Depends on: F4 (or D-B = accept), F12. Est. 40 min wall.
 - Done when: the new generation is published and on Bigfoot; note its id in the spec. F14, F15 and F17 name it.
 - User: no.
@@ -960,7 +1073,8 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 **F16. Reformat cell (optional, M5).**
 - What: `HT_VARIANT=reformat-xfs HT_REFORMAT=/=xfs`, once. On xfs, `grub2-install` embeds another module, so this tests spec Decision 5's boot stage directly. ext4 would only show a new UUID in `grub.cfg`.
 - The cell's golden plan `holt/tests/corpus/mageia10/plan+reformat-xfs.txt` counts as part of the cell (classes.json `variants_why`), so F17 makes it.
-- Its registration rides on F19:
+- **Refused by bko-holt by design (run mga5r, czerny): no reformat variant is
+  registered.** Its registration would have ridden on F19:
   - `classes.json` `reformat-xfs`;
   - `test_plan.py` `N_HOLT` (:38, "6 +reformat cells" becomes 7);
   - `estimates.tsv`.
@@ -995,7 +1109,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - Done when: every run PASS; commits per sub-step.
 - User: no.
 
-**F19. Test2 registration (M5 + M6, batched as e4491e99 was).**
+**F19. Test2 registration (M5 + M6, batched as e4491e99 was).** Done 2026-12-03 for `mageia10` ("What F19 registered"); not committed. The self-test and `cargo test` below still to run.
 - What: one commit. Re-read main per hunk first, because other sessions, the Guix session in particular, edit these same lines.
   - `classes.json`: Obscure (:46-48), `holt.uefi` (:68-70), drop `make-mageia.sh` from `unmapped_ignore` (:153), and the reformat variant if F16 ran.
   - `holt/spec.json`, with harness `nvboot-efivars.sh`, which the spec omitted.
@@ -1181,7 +1295,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - **Generator: works.** dracut is detected from the installed package
   (holt/src/boot.rs:1040-1080). The prebuilt test looks for
   `/usr/lib/kernel/*.initrd` (holt/src/boot.rs:1053-1060), which Mageia
-  doesn't have (*Check*).
+  doesn't have (F17: mageia10 has none, and its dump says dracut).
 - **Kernels: a gap.** `kernels_json` takes versions from the prefixes
   vmlinuz-, kernel-, initrd.img-, config-, System.map-, initramfs- and
   booster.img- (holt/src/boot.rs:793-801). It looks for the initrd only as
@@ -1211,11 +1325,11 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - **Redaction: cosmetic.**
   - `release_label`'s SYSTEMS (holt/src/redact.rs:414-436) lacks
     `mageia`, so a leftover ISO label would be pseudonymised.
-  - `GENERIC_HOSTS` (holt/src/redact.rs:185-233, `[&str; 42]`) may need
-    DrakX's default hostname (*Check*; possibly `localhost`, already
-    listed). It lists some guest hostnames (`solus49`, `void-zbm`) and not
-    others (`rocky10`); whether `mageia10` and `mageia10-luks` need adding
-    is a *Check* for M6's leak scan.
+  - `GENERIC_HOSTS` (holt/src/redact.rs:185-233, now redact/tables.rs): no
+    change (F17). mageia10's hostname, `mageia10`, is replaced by a pseudonym,
+    and the leak scans of its dump and plans found nothing. The guest's
+    hostname is its installer profile's, so DrakX's own default stays unseen;
+    it is harmless either way.
 
 **bko-holt `load`:**
 
@@ -1224,7 +1338,8 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
   (holt/src/boot.rs:1100).
 - **SELinux: works** (no-ops). The relabel steps are gated on
   `/etc/selinux/config` (holt/src/load/commands.rs:5092, 6648), which a
-  default Mageia lacks (*Check*).
+  default Mageia lacks (F17: mageia10's `/etc/selinux` holds only
+  `semanage.conf`).
 - **BIOS: works, as on Fedora and Rocky.** The `("grub", false)` arm
   (holt/src/load/commands.rs:6344-6361) runs `grub2-install --target=i386-pc
   DISK`. The `grub2-` names come from `grub_tool`, keyed on `/boot/grub2`
@@ -1494,14 +1609,14 @@ the holttest1d README's row (:42) with a Mageia paragraph, and
   - Unit tests go in judge-test.py, as at :1846 for solus.
 - **The restored disk boots alone** under `--uefi --no-secure-boot`, on a
   fresh copy of `vms/mageia10/uefi-vars.fd` (ht1.sh:354-380), whose Mageia
-  entry finds the restored ESP by its partition GUID (*Check* in M5 that
-  load keeps it, and that ht1's `GV_ENTRY` sees the entry). load's own
+  entry finds the restored ESP by its partition GUID (M5: load keeps it,
+  and ht1's `GV_ENTRY` sees the entry). load's own
   efibootmgr entry is written in the rescuer's store; the plan shows it,
   and bs1-qemu and BackShot1 prove it. BootCurrent must be
   `\EFI\mageia\grubx64.efi`, and the running initrd must be the remade
   `initrd-K.img`: its mtime is after the load, and `lsinitrd` shows its
   modules.
-- **`--reformat` variant (optional):** `reformat-ext4` (classes.json:61) of
+- **`--reformat` variant (none: "What M5 found"):** `reformat-ext4` (classes.json:61) of
   `/` only shows the GRUB rebuild for a new UUID; `reformat-xfs` (:62) would
   show the file-system module too. Either adds a sixth-to-seventh
   `+reformat-TYPE` cell: `tests/test_plan.py:32` (`N_HOLT = 103`, "6
@@ -1559,7 +1674,8 @@ the holttest1d README's row (:42) with a Mageia paragraph, and
     `/etc/yum.repos.d/mageia*.repo`. The judge wants online Core Release
     and Core Updates media in urpmi.cfg from a Mageia mirror (not the DVD),
     and the dnf repo files agreeing: core release and core updates enabled,
-    known by their URLs (section names: *Check* at F13), and a repo file
+    known by their URLs (F17: the sections are `[mageia-x86_64]` and
+    `[updates-x86_64]`), and a repo file
     whenever dnf is installed. It goes in `SOURCE_RULES`
     (guest_judge.py:623-626).
   - **`K-mga`:** the collector lists `/boot/vmlinuz-K` without the flavour

@@ -1599,6 +1599,33 @@
    },
    "notes": "docs/design/leap16.md: openSUSE Leap 16.1 by Agama, UEFI with Secure Boot (vm-run-options --uefi: SUSE's shim), btrfs with snapper, SELinux enforcing; Linux.zypper's Leap arm runs zypper up; established false until its first GuestTest2 run"
   },
+  "mageia10": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-mageia.sh",
+    "testvm/mageia/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.urpmi",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#urpmi"
+   ],
+   "checks": {
+    "pm": "urpmi",
+    "rules": {
+     "source": "S-mga",
+     "loader": "L-grub",
+     "kernel": "K-mga",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
   "manjaro": {
    "kind": "ssh",
    "plat": "linux",

@@ -241,7 +241,22 @@ XFS / with metadir, which Linux has since 6.13.  Both golden plans run
 `mkinitrd -f` for each of the two kernels, `grub2-install` (UEFI's with
 `--bootloader-id=pclinuxos --no-nvram`, and the copy at EFI/BOOT; BIOS's with
 `--target=i386-pc`, then /boot/grub2/install.sh made to name the disk) and
-`grub2-mkconfig`.  oi2610
+`grub2-mkconfig`.  mageia10
+(`make-mageia.sh`: Mageia 10 from its classic DVD by DrakX's auto_install;
+UEFI without Secure Boot, GPT with a 299 MiB ESP at
+/boot/EFI, ext4 / and swap; GRUB 2 without shim in EFI/mageia, dracut's
+`/boot/initrd-K.img` for kernels 6.18.35 and 6.18.60; docs/design/mageia.md),
+updated by vm-update, was added on 2026-12-03 from a dump of the live
+published guest (generation `1f1cec0145d91fe6`) on chopin (run `f17`, the
+static bko-holt 0.2.6 of holt-bin, 04bedc01, `3b5c4485...`; its own
+vm-run-options, so through GRUB's NVRAM entry, the disk under `vm-run
+--snapshot`, the image's sha256 the same before and after; its
+provenance.tsv written by hand), before any HoltTest1 run of it, and is one
+of classes.json's HoltTest2 sources since the same day.  Its golden plan runs dracut for each
+kernel, `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
+--bootloader-id=mageia --no-nvram` and `grub2-mkconfig`, then makes the
+`mageia` NVRAM entry.  Its `+reformat-xfs` plan is a refusal (exit 4):
+/boot is on /, and under GRUB `--reformat` makes ext4 only.  oi2610
 (`make-openindiana.sh oi2610`: OpenIndiana Hipster 2026.10 from its text
 ISO by its own text installer, driven over the console; UEFI, the whole
 disk from `zpool create -B`: a 256 MiB ESP nothing mounts, rpool with the
@@ -1007,6 +1022,13 @@ GUIDs and hostnames had been replaced; the BEs' names stay, release names
 and dates that identify no machine.  The same sha256 from both builds
 (src.json `74ee9a50...`, `83f8e2b7...` and
 `2fa9b2e2...`, the rows' index.tsv `8dda98a3...`).
+So did mageia10 (2026-12-03), built twice from a private
+directory on chopin (/bkoscratch/mga-f17-raw, the holt build in its RAM
+disk): chopin with 126 of its 131 strings and the raw dump's identifiers,
+cinqcent with 127 of its 132, cage with 118 of its 123, czerny with 116 of
+its 121, choubox with 94 of its 98 (copland was down), the Mac with the git
+e-mail, 0 findings (its plans scanned too); the same sha256 from both builds
+(src.json `4642297a...`, index.tsv `717d4fd0...`).
 
 ## The golden plans
 

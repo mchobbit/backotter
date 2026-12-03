@@ -110,6 +110,13 @@ PM["dnf-pclos"] = " ".join(REG_GUESTS_PCLOS)
 PM_OF.update({g: "dnf-pclos" for g in REG_GUESTS_PCLOS})
 LINUX_PMS += ("dnf-pclos",)
 SECTION["dnf-pclos"] = "pclos"              # in-guest.sh's Linux.pclos
+# mageia10 (2026-12-03, docs/design/mageia.md F19): SticTest2's and GuestTest2's, and a HoltTest2 source.
+GUESTS.append("mageia10")
+UEFI.add("mageia10")
+NEW_GUESTS.add("mageia10")
+PM["urpmi"] = "mageia10"
+PM_OF["mageia10"] = "urpmi"
+LINUX_PMS += ("urpmi",)
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

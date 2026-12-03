@@ -15,6 +15,9 @@ from a --snapshot boot (test_guest_judge.py's Slackware class); they hold no UUI
 pclinuxos-before.out and pclinuxos-bios-before.out are the before hook (RULES="S-dnf-pclos L-grub K-pclos
 B-lin M-lin") run on each guest on Chopin, 2026-12-02, from a --snapshot boot of PC3's second update, their
 file systems' UUIDs replaced by a made-up one (test_pclinuxos.py's RealHooks).
+mageia10-before.out is the before hook (RULES="S-mga L-grub K-mga B-lin M-lin") run on mageia10 (generation
+1f1cec0145d91fe6) on Chopin, 2026-12-03, from a --snapshot boot, its / and swap UUIDs replaced by made-up ones
+(test_guest_judge.py's Mageia class).
 guix-reconfigure-unbuilt.out and guix-reconfigure-substituted.out are guix15-bios's `guix system
 reconfigure` build lists from its update.log on Chopin (t2v-20261121T1624-bd34, head's guix and
 linux-libre with no substitute yet; t2v-20261120T0601-2cfb, all substituted), read in place on

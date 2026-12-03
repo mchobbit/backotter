@@ -44,7 +44,7 @@ stic	stic:hardenedbsd15-zfs	13.00	780	0.00	-	est. (no run yet): stic:ghostbsd26-
 stic	stic:mint22	13.57	814	0.00	-	st1_marks.tsv: median of 6 exit-0 runs
 stic	stic:microos	3.83	230	0.00	-	aeon.md M4: SticTest1 microos, 223 s on chopin (st1-m4a) and 233 s on cinqcent (st1-m4b), the reservation's wait not counted
 stic	stic:aeon	5.00	300	0.00	-	est. (no run yet): stic:microos (230 s, M4) and the larger ESP (4 GiB FAT, 72 MB of kernels) rounded up, as stictest1/README.md's estimate, until A3's first run (aeon.md)
-stic	stic:mageia10	6.83	410	0.00	-	mageia.md F5: as stic:solus49 (its check, the same shape), until measured (est.; no run yet)
+stic	stic:mageia10	5.40	324	0.00	-	mageia.md F14: t2s-20261203T1006-33d8 PASS on cage 2026-12-03 (rel16, both archivers), 5.4 gm
 stic	stic:mx25	11.90	714	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:netbsd11	5.40	324	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:nixos2605	3.92	235	0.00	-	st1_marks.tsv: median of 6 exit-0 runs
@@ -149,6 +149,7 @@ holt	holt:slackware15	6.00	360	0.00	14.60	slackware.md S4: no HoltTest1 run yet 
 holt	holt:slackware15-uefi	6.00	360	0.00	14.60	slackware.md S4: as holt:slackware15 (the same package set; XFS /, the ESP and mkinitrd add little), no run yet (est.)
 holt	holt:pclinuxos	6.75	405	0.00	17.19	pclinuxos.md PC6: chopin pc6a PASS 2026-12-02, HoltTest1 by hand in RAM, 405 s (cage pc6b 314 s); gb_disk its RAM-disk peak there (cage pc6b: 17,186,267,136 bytes)
 holt	holt:pclinuxos-bios	6.82	409	0.00	17.10	pclinuxos.md PC6: chopin pc6a PASS 2026-12-02, HoltTest1 by hand in RAM, 409 s (cage pc6b 314 s); gb_disk its RAM-disk peak (cage pc6b: 17,097,965,568 bytes)
+holt	holt:mageia10	6.47	388	0.00	5.05	mageia.md F15: cinqcent mga5a PASS 2026-12-03, HoltTest1 by hand on the SSD, 388 s (cage mga5b PASS in RAM, 204 s); gb_disk its peak there (cinqcent mga5a: 4.7 GiB)
 holt	holt:debian13-stack+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:aerynos+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:mint22+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
@@ -272,6 +273,7 @@ guest	guest:ubuntu26-zfsmirror	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + 
 guest	guest:vanilla3	3.32	199	0.00	-	vanillaos.md V5: vm-update --try 79 s on chopin (1.32) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:pclinuxos	6.83	410	0.00	-	pclinuxos.md PC3: vm-update --try 290 s on chopin (4.83, 44 packages and a kernel), + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:pclinuxos-bios	6.83	410	0.00	-	pclinuxos.md PC3: vm-update --try 290 s on chopin (4.83, 44 packages and a kernel), + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
+guest	guest:mageia10	24.00	1440	0.00	-	mageia.md M2: vm-update --try 22 min on chopin 2026-12-01 (248 packages and a kernel, from the fresh install: a later update takes fewer), + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:pikaos4	14.05	843	0.00	-	pikaos.md P1: vm-update --try 723 s on chopin (12.05, 637 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:pikaos4-luks	13.98	839	0.00	-	pikaos.md P4: vm-update --try 719 s on chopin (11.98, 637 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:void-musl	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks

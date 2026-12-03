@@ -1880,6 +1880,124 @@ class Slackware(unittest.TestCase):
                          [J.SLACK_ESP_MISSING])
 
 
+class Mageia(unittest.TestCase):
+    """Mageia (mageia.md F17): S-mga, L-grub and K-mga.  mageia10-before.out is the before hook
+    (check-image.sh, boot-state.sh, check-after.sh with RULES="S-mga L-grub K-mga B-lin M-lin") run
+    on mageia10 on Chopin, 2026-12-03 (a --snapshot boot of generation 1f1cec0145d91fe6), its UUIDs
+    made up; the failures are that output edited."""
+    CHECKS = {"pm": "urpmi", "fw": "uefi", "established": True,
+              "rules": {"source": "S-mga", "loader": "L-grub", "kernel": "K-mga", "boot": "B-lin", "mounts": "M-lin"}}
+    OLD, NEW = "6.18.35-desktop-1.mga10", "6.18.60-desktop-1.mga10"
+    ROOT = "01234567-89ab-cdef-0123-456789abcdef"
+    # 08_fallback_counting's, under "if boot_counter is set and boot_success=0"
+    FALLBACK = "    set default=1\n    set boot_counter=-1\n"
+
+    def setUp(self):
+        self.text = fx("mageia10-before.out")
+
+    def edit(self, old, new, count=1, text=None):
+        text = self.text if text is None else text
+        self.assertEqual(text.count(old), count, old)
+        return text.replace(old, new)
+
+    def image(self, text=None):
+        return J.judge_image(J.parse_sections(self.text if text is None else text), self.CHECKS, POLICY, updates=1)
+
+    def test_the_real_guest(self):
+        s = J.parse_sections(self.text)
+        self.assertEqual(J.check_hook(s, J.required_image(self.CHECKS) + J.required_after(self.CHECKS)), (True, None))
+        img = self.image()
+        self.assertEqual({n: img[n].v for n in ("image:sources", "image:free", "image:kernels")},
+                         {"image:sources": "PASS", "image:free": "PASS", "image:kernels": "PASS"})
+        self.assertEqual(img["image:kernels"].why, "2 kernels")
+        after = J.judge_after(s, s, self.CHECKS)
+        # Stock Mageia boots degraded: decision D-B accepts it in limits.json.
+        self.assertEqual({n: (v.v, v.lines) for n, v in after.items()},
+                         {"after:boot-state": ("LIMIT", ["state degraded"]),
+                          "after:failed-units": ("LIMIT", ["failed lm_sensors.service", "failed mdmonitor.service"]),
+                          "after:fstab": ("PASS", []), "after:shadow": ("PASS", []), "after:newest-kernel": ("PASS", [])})
+        with open(os.path.join(os.path.dirname(HERE), "guest", "limits.json"), encoding="utf-8") as f:
+            classed = json.load(f)["mageia10"]
+        vals = {n: v.v for n, v in after.items()}
+        self.assertEqual(J.apply_limits(vals, after, classed), vals)     # LIMIT, not LIMIT-NEW
+        self.assertEqual(J.verdict_of(J.apply_limits(vals, after, classed))[0], "PASS")
+
+    def test_the_real_guests_loader(self):
+        """08_fallback_counting's conditional "set default=1" isn't the default: the guest boots
+        saved_entry, its first entry."""
+        self.assertIn(self.FALLBACK, self.text)
+        ok = self.image()["image:loader"]
+        self.assertEqual((ok.v, ok.lines), ("PASS", []))
+
+    def test_the_real_guests_wrong_default(self):
+        """With 08_fallback_counting in place, a wrong default still fails."""
+        def lines(old, new):
+            return self.image(self.edit(old, new))["image:loader"].lines
+        first, old_kernel = "GRUB's default entry isn't the first", "GRUB's saved default isn't the newest kernel"
+        dflt, saved = 'set default="${saved_entry}"', "saved_entry=gnulinux-simple-" + self.ROOT
+        older = f"gnulinux-advanced-{self.ROOT}>gnulinux-{self.OLD}-advanced-{self.ROOT}"
+        self.assertEqual(lines(dflt, 'set default="1"'), [first])
+        self.assertEqual(lines(dflt, f'set default="{older}"'), [old_kernel])
+        self.assertEqual(lines(saved, "saved_entry=1"), [first])
+        self.assertEqual(lines(saved, "saved_entry=" + older), [old_kernel])
+        # a section after it counts again
+        end = "### END /etc/grub.d/40_custom ###"
+        self.assertEqual(lines(end, "set default=1\n" + end), [first])
+        # grubenv sets the fallback off: the next boot is entry 1
+        env = "\nboot_success=0\n"
+        for n in ("0", "-1"):
+            self.assertEqual(lines(env, f"\nboot_success=0\nboot_counter={n}\n"), [first], n)
+            self.assertEqual(lines(env, f"\nboot_success=1\nboot_counter={n}\n"), [], n)
+        self.assertEqual(lines(env, "\nboot_success=0\nboot_counter=2\n"), [])
+
+    def test_loader(self):
+        plain = self.edit(self.FALLBACK, "")
+        self.assertEqual(self.image(plain)["image:loader"].v, "PASS")
+        saved = "saved_entry=gnulinux-simple-" + self.ROOT
+        old = self.edit(saved, f"saved_entry=gnulinux-advanced-{self.ROOT}>gnulinux-{self.OLD}-advanced-{self.ROOT}", text=plain)
+        self.assertEqual(self.image(old)["image:loader"].lines, ["GRUB's saved default isn't the newest kernel"])
+        self.assertEqual(self.image(self.edit(saved, "saved_entry=1", text=plain))["image:loader"].lines,
+                         ["GRUB's default entry isn't the first"])
+        self.assertEqual(self.image(self.edit("=== file /boot/grub2/grub.cfg", "=== file /boot/grub2/gone", text=plain))["image:loader"].lines,
+                         ["no grub.cfg"])
+
+    def test_media(self):
+        def lines(text):
+            return J.s_mga(J.parse_sections(text))
+        no_r, no_u = (J.MGA_NO_MEDIUM % n for n in J.MGA_MEDIA)
+        upd = "Core\\ Updates  {\n  key-ids: 80420f66\n"
+        self.assertEqual(lines(self.edit(upd, upd + "  ignore\n")), [no_u])
+        self.assertEqual(lines(self.edit("Core\\ Release  {\n", "Core\\ Release cdrom://x86_64/media/core/release {\n")),
+                         [no_r, J.MGA_LOCAL_MEDIUM])
+        self.assertEqual(lines(self.edit("=== file /etc/urpmi/urpmi.cfg", "=== file /etc/urpmi/gone")), [J.MGA_NO_CFG])
+
+    def test_dnf_repositories(self):
+        def lines(text):
+            return J.s_mga(J.parse_sections(text))
+        # the real section names (mageia-x86_64.repo)
+        for name, kind in (("mageia-x86_64", "release"), ("updates-x86_64", "updates")):
+            head = self.text.split(f"[{name}]\n", 1)[1].split("enabled=1\n", 1)[0]
+            off = self.edit(f"[{name}]\n{head}enabled=1\n", f"[{name}]\n{head}enabled=0\n")
+            self.assertEqual(lines(off), [J.MGA_DNF_NO_REPO % kind], name)
+        self.assertEqual(lines(self.edit("/etc/yum.repos.d/mageia", "/etc/yum.repos.d/other", 9)), [J.MGA_DNF_NO_FILE])
+        ml = "mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=release\n"
+        self.assertEqual(lines(self.edit(ml, "baseurl=file:///mnt/media/core/release\n")),
+                         [J.MGA_DNF_NO_REPO % "release", J.MGA_DNF_LOCAL])
+
+    def test_kernels(self):
+        def lines(text):
+            return self.image(text)["image:kernels"].lines
+        self.assertEqual(lines(self.edit(f"/boot/vmlinuz-{self.OLD}\n", f"/boot/vmlinuz-{self.OLD} no-initrd\n")), [J.MGA_NO_INITRD])
+        self.assertEqual(lines(self.edit(f"link vmlinuz vmlinuz-{self.NEW}", f"link vmlinuz vmlinuz-{self.OLD}")), [J.MGA_LINK % "vmlinuz"])
+        self.assertEqual(lines(self.edit(f"link initrd.img initrd-{self.NEW}.img", "link initrd.img -")), [J.MGA_LINK % "initrd.img"])
+        three = self.edit(f"/boot/vmlinuz-{self.OLD}\n", f"/boot/vmlinuz-{self.OLD}\n/boot/vmlinuz-6.18.40-desktop-1.mga10\n")
+        self.assertEqual(lines(three), ["more kernels than the updater keeps"])
+
+    def test_the_running_kernel_is_the_newest(self):
+        s = J.parse_sections(self.edit(f"running {self.NEW}", f"running {self.OLD}"))
+        self.assertEqual(J.judge_after(s, s, self.CHECKS)["after:newest-kernel"].lines, [J.NOT_NEWEST])
+
+
 class Shadow(unittest.TestCase):
     def test_the_corpus_has_one_hit(self):
         hits = {}

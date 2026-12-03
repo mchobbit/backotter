@@ -23,13 +23,13 @@ references are to local `main` at 1edb4b5 plus the uncommitted working tree.
   installboot, bootadm and IPS. Most of `holt/src/other/illumos.rs` and the
   illumos arms of load already apply. What is new is mostly *around* bko:
   - how the guest is built: an installer ISO, not a cloud image;
-  - UEFI on illumos, which no guest covers today (`omnios58` is BIOS);
+  - UEFI on illumos, which no guest covers today (OmniOS's guests are BIOS);
   - a restored system whose OS is newer than the rescue system's: an
-    OmniOS r151058 rescue image restoring an OI root;
+    OmniOS rescue image (r151060 since 2026-11-27) restoring an OI root;
   - boot environments that pile up with each update;
   - the installer's dump volume.
-- **No new rescue image** ([[one-kernel-rescue]]): the illumos image (OmniOS
-  r151058) restores OI. The ZFS features match: gate master, illumos-joyent
+- **No new rescue image** ([[one-kernel-rescue]]): the illumos image
+  (OmniOS r151058, r151060 since 2026-11-27) restores OI. The ZFS features match: gate master, illumos-joyent
   and r151058 have byte-identical `zfeature_common.c`. `load/plan.rs`'s new
   `zfs_problems` check catches it if that ever changes.
 - **No new binaries, if they run** (Decision 4): the illumos restic-bko
@@ -67,7 +67,7 @@ references are to local `main` at 1edb4b5 plus the uncommitted working tree.
 - `illumos.rs` reads diskinfo, the EFI label, `/etc/mnttab`, ZFS, `beadm
   list -H` and `bootadm list-menu`. Firmware comes from `prtconf -v`'s
   `efi-systab`: *check* that it reads `uefi` on the UEFI guest. That path
-  has never been used, because omnios58 is BIOS.
+  has never been used, because OmniOS's guests are BIOS.
 - `esp_image` keeps an ESP that nothing mounts byte for byte (illumos
   doesn't mount its ESP): that is how the UEFI loader comes back. *Check*
   that OI's ESP is unmounted in `/etc/mnttab` and is FAT. The judge already
@@ -96,6 +96,8 @@ references are to local `main` at 1edb4b5 plus the uncommitted working tree.
   mounted) is created but not filled, so after the restore `beadm list`
   shows it while it is empty (*check*: whether the archivers back up
   unmounted BEs at all; the dump records them). Decision 3 says what to do.
+  **FD1 reversed this (FO3, 2026-12-03):** inactive BEs come back as full
+  copies, with their contents.
 - **Boot** (`other/load.rs` `illumos_boot`):
   - `bootadm update-archive -R /target` runs on the rescue system, which is
     OmniOS, against an OI root. bootadm runs the target's own
@@ -143,7 +145,7 @@ pinned in the scripts.
 | `oi2610` | UEFI (OVMF, Secure Boot off) | `OI-hipster-text-20261030.iso` and its text installer | The default install. The first illumos UEFI round trip: the ESP kept byte for byte and booted from the fallback path. The dump zvol. The OI root on the OmniOS rescue system. After one `pkg update`, two BEs |
 | `oi2610-bios` | BIOS (`-machine pc`) | `OI-hipster-cloudimage-20261107.img.zst` and a NoCloud `cidata` CD | OI's own `gptzfsboot` put back by OmniOS's `installboot`, and oi-packer's layout (*check*) |
 
-A mirrored rpool isn't proposed: `omnios58-mirror` already covers it, and
+A mirrored rpool isn't proposed: `omnios60-mirror` already covers it, and
 it is the same code.
 
 How they are built (Decision 2):
@@ -188,7 +190,7 @@ means nothing to do) works as it is. Two additions:
 - **BE pruning:** keep the newest two BEs and `beadm destroy -F` the older
   inactive ones before updating. Without it, every weekly update leaves
   another clone, and the menu, `beadm list` and the dump grow with them.
-  OmniOS needs the same and gets it too; *check* omnios58's count today.
+  OmniOS needs the same and gets it too; *check* OmniOS's count today.
 - **The first update after install** may update `pkg` itself first
   (`pkg update pkg:/package/pkg`, then the rest), as Hipster's notes
   sometimes ask (*check* on O1's `--try`).
@@ -201,7 +203,7 @@ publisher line.
 ## Tests
 
 **SticTest1** (`testvm/stictest1/oi2610`): `check.sh` and `extra.sh` from
-`omnios58`'s, which are written for illumos and not for OmniOS (system
+`omnios60`'s (`omnios58`'s then), which are written for illumos and not for OmniOS (system
 attributes, NFSv4 ACLs, named attributes, SIDs, tmpfs). They differ only in
 the guest's paths: no `/opt/ooce`, and OI's own GNU tools under
 `/usr/gnu/bin` (*check* that `testvm/compare/illumos/roundtrip.sh` needs
@@ -213,13 +215,13 @@ by one. Whoever lands last among the sibling sessions sets the number.
 
 **HoltTest1:** both guests join **1I** (Decision 7):
 
-- the README's 1I row becomes `omnios58`, `omnios58-mirror`, `oi2610`,
+- the README's 1I row becomes `omnios60`, `omnios60-mirror`, `oi2610`,
   `oi2610-bios`, and HoltTest1All's members follow;
 - `ht1-bsd.sh` gets an `oi*)` case like `omnios*)`: `PLAT=illumos`, the
-  same rescuer `RG=omnios58` (the OmniOS rescuer restoring OI, as the image
+  same rescuer `RG=omnios60` (the OmniOS rescuer restoring OI, as the image
   does), `GPATH` without `/opt/ooce/bin`, and the same `BOOTSTATE` and
   `EXTRA_BOOT_RE`;
-- the `omnios58-reguid` rescuer is reused as it is. Its rpool has a GUID of
+- the `omnios60-reguid` rescuer is reused as it is. Its rpool has a GUID of
   its own; OI's pool is a different pool, but its name is also `rpool`, so
   the `ht1src` alias still applies;
 - `oi2610` boots the restored disk alone under OVMF with blank vars, which
@@ -238,15 +240,15 @@ PikaOS's and the others' are):
 - `classes.json`:
   - `stic.alone` and `stic.non_linux` gain `oi2610`;
   - `holt.groups.I` gains both guests;
-  - `rustic_panel.illumos` stays `omnios58`;
+  - `rustic_panel.illumos` stays OmniOS's (`omnios60`);
   - `img_panel.illumos.guests` gains `oi2610`;
-  - the `omnios58-reguid` rescuer entry's `guests` gains both;
-  - no new canary: `omnios58` is already the "two boots" canary.
+  - the `omnios60-reguid` rescuer entry's `guests` gains both;
+  - no new canary: `omnios60` is already the "two boots" canary.
 - `holt/spec.json`: `{"kind": "bsd", "plat": "illumos", "rescuer":
-  ["omnios58-reguid.qcow2"]}` for each.
+  ["omnios60-reguid.qcow2"]}` for each.
 - `guest/spec.json`: inputs `testvm/make-openindiana.sh` and
   `testvm/openindiana/**`.
-- `estimates.tsv` rows (stic, holt, guest, holt `+img`), from omnios58's
+- `estimates.tsv` rows (stic, holt, guest, holt `+img`), from OmniOS's
   figures until measured.
 - `t2lib/plan.py`: OI guests map to the illumos binaries. Today `osn =
   "omnios" if plat == "illumos"` (plan.py:1667, :1692, :1794); that works
@@ -482,8 +484,9 @@ FreeBSD lane, FD4 a ZFS lane drive, FD5 rebuild from 2027.04 when it ships.
 - **Changed underneath since.** omnios60 replaced omnios58 as the illumos
   rescuer, as Test2's illumos source, and as the rescue image's base (OmniOS
   r151060, 5a756d97 / e712424f / 4b1f568e). ht1-bsd.sh, ht1-queue.sh and
-  classes.json already point the OpenIndiana guests at omnios60. This spec
-  still says omnios58 in 21 places.
+  classes.json already point the OpenIndiana guests at omnios60. This spec said
+  omnios58 in 21 places; FO1 (2026-12-03) changed those that mean the
+  rescuer or the base, and left what was true when it was run.
 
 ### Open items
 
@@ -498,7 +501,7 @@ FreeBSD lane, FD4 a ZFS lane drive, FD5 rebuild from 2027.04 when it ships.
   - vm-update logs the real error since c64d1bb, but no real update of an
     OpenIndiana guest has run since.
 - **(b) Inactive boot environments come back empty** (Decision 3, the
-  OmniOS precedent).
+  OmniOS precedent). Closed 2026-12-03 by FO3, "FO3 as done" below.
   - Every OpenIndiana guest has one after its first update (`oi2610`:
     `openindiana`), and a user's machine has several. After a restore, the
     rollback points are gone, and `beadm list` shows empty BEs that won't
@@ -509,6 +512,12 @@ FreeBSD lane, FD4 a ZFS lane drive, FD5 rebuild from 2027.04 when it ships.
     holds), on Linux.
   - Restore fidelity first ([[restore-fidelity-first]]) argues for doing
     the same on illumos.
+  - A bko-holt or rescue image from before FO3 must not restore a backup
+    that holds inactive BEs: it knows nothing of `/var/run/bko-be` and
+    restores their files into the booted BE's own (GBs its tmpfs hides, or
+    no room left for the system). Since FO3, load leaves out of the restore
+    whatever it has no BE mounted for. The illumos image is rebuilt with it
+    before any backup is made with the hinted mounts.
 - **(c) BackShot1 on real hardware.** Assessed 2026-11-16 ("BackShot1",
   above). The machine is the A100 now (RTL8168H wired NIC, Samsung PM9C1a
   NVMe).
@@ -567,14 +576,38 @@ All runs are by-hand single runs. Test2 batches stay the user's
     again and names those without one.
   - Both guests have a fingerprint. Both were really updated and published:
     `oi2610` ge6ea23ff9d08909d, `oi2610-bios` g98aa6b622c86278f.
-- **FO3 is paused by the user.** The design is done and challenged. S0's
-  probe passes on `oi2610` and `omnios60`:
+- FO3 was paused by the user here, its design done and challenged and S0's
+  probe passing on `oi2610` and `omnios60`:
   - `mount -F zfs` refuses a non-legacy BE, but mount(2) of a `/` BE and
     its /var at another path, read-only, works and changes no property;
   - `beadm activate` of the old BE and a reboot into it work.
 
-  Estimate now ~4 d, not 2.5. Full copies take space, so load checks the
-  fit and has an option to leave the old BEs out.
+### FO3 as done (2026-12-03, at the user's "Proceed")
+
+- `dump` lists every inactive BE's datasets as backup sources at
+  `/var/run/bko-be/NAME`, with the `bko-holt zfs-mount -r` command that
+  mounts each read-only. `load` makes them as full copies, not clones, checks
+  that they fit, and leaves them out with `--no-inactive-bes`.
+- HoltTest1, by-hand single runs, all PASS. Every old BE's files agree, one
+  by one. The oldest was activated and booted on the source and on the
+  restored disk, and compared:
+
+  | Guest | BEs | Runs | RAM-disk peak |
+  |---|---|---|---|
+  | `omnios60` | 2 | `fo3b` Chopin, `fo3c` Cage | 4.5 GiB |
+  | `omnios60-mirror` | 2 | `fo3b` Chopin, `fo3c` Cage | 7.1 GiB |
+  | `oi2610` | 3 | `fo3e` Chopin, `fo3e` Cage | 14.6 GiB |
+  | `oi2610-bios` | 3 | `fo3e` Cage, `fo3e` Cinqcent | 9.4 GiB |
+
+- Two more `oi2610` runs PASS: `fo3e-pending` (Chopin), another BE activated
+  but not booted when the backup is made; and `fo3e-pending-bare` (Cinqcent),
+  the same with that BE not in the backup, where load warns that it came back
+  empty.
+- `oi2610` had failed since its 2026-12-02 update, on main too: during a dump
+  `diskinfo -Hp` listed c2t0d0 twice (seen in every run; a fresh boot lists
+  it once), so load found one target for two disks and refused. A disk named
+  twice is one disk now, as `illumos::disks()` reads it.
+- Not done: the illumos rescue image with this bko-holt and `oi2610+img`.
 
 ### Decisions for the user
 
@@ -656,8 +689,7 @@ the user says so, and nothing is pushed until the user says so.
 - The GUI live ISO and its desktop, `gui-install`, the minimal ISO.
 - Secure Boot (the illumos loader isn't signed).
 - An OI-based rescue image ([[one-kernel-rescue]]).
-- Restoring inactive BEs as clones (Decision 3), and their contents unless
-  Decision 3 says otherwise.
+- Restoring inactive BEs as clones: they come back as full copies (FD1).
 - Zones, LX branded zones, and non-root pools beyond what generic ZFS
   covers.
 - BackShot1 and BackShot2 on OI.
@@ -680,7 +712,8 @@ the user says so, and nothing is pushed until the user says so.
    point, not data); or back up and restore every BE's files as a plain
    dataset (more data, and each BE bootable again but no longer a clone);
    or leave inactive BEs out of the restore entirely, so that `beadm list`
-   doesn't show empty ones.
+   doesn't show empty ones. Reversed by FD1, 2026-12-02: every BE's files
+   come back as a full copy.
 4. **Binaries:** **reuse the illumos binaries built on omnios58**, with
    OI manifests saying `"os": "omnios"` (recommended: illumos is
    compatible from older to newer, and there is one illumos round); or

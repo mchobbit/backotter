@@ -810,6 +810,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
                 device: format!("/dev/disk/by-partlabel/{}", r.partlabel),
                 fstype: fstype.clone(),
                 options: crate::abroot::ro_options(&fstype),
+                command: None,
             };
             let note = match path {
                 "/" => ROOT_NOTE,

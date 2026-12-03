@@ -1100,6 +1100,7 @@ impl Builder<'_> {
     /// installboot.
     fn illumos_boot(&mut self) -> Vec<Cmd> {
         let t = self.opts.target.clone();
+        self.illumos_data_pools_note();
         // OmniOS' bootadm (the rescue system's; not upstream illumos-gate's)
         // remakes etc/versions/build in update-archive from the
         // etc/versions/build.* fragments (assemble_files), and deletes it
@@ -1980,7 +1981,9 @@ mod tests {
     /// a newline, planned for each BSD's and illumos' corpus dump, is quoted
     /// in every sh -c script: no script holds it raw (quoted, its ' is
     /// '\'') and each one parses.  A UFS without .snap (ghostbsd26) has its
-    /// .snap command so, and a geli guest its passphrase prompt.
+    /// .snap command so, a geli guest its passphrase prompt, and illumos its
+    /// inactive boot environments' unmounts and a pending activation (the
+    /// corpus' dumps given the sources a dump of now has).
     #[test]
     fn sh_scripts_quote_a_hostile_target() {
         use crate::load::{Parsed, Stage, commands, target::Mapping};
@@ -1994,6 +1997,7 @@ mod tests {
             "netbsd11",
             "openbsd8",
             "omnios58",
+            "omnios60",
             "oi2610",
             "oi2610-bios",
             "dragonfly6",
@@ -2004,7 +2008,23 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR")
             ))
             .unwrap();
-            let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+            let mut v = crate::json::parse(&text).unwrap();
+            if Family::of_layout(&v) == Some(Family::Illumos) {
+                let st = v.get_mut("storage").unwrap();
+                let (_, src, _) = crate::zfs_be::dump_sources_illumos(st);
+                if let Some(b) = src.first() {
+                    st.at_mut(&["zfs", "tools", "imported_pools"])
+                        .and_then(|p| match p {
+                            Value::Arr(a) => a[0].get_mut("properties"),
+                            _ => None,
+                        })
+                        .unwrap()
+                        .put("bootfs", b.source.as_str());
+                    let list: Vec<Value> = src.iter().map(|b| b.to_json()).collect();
+                    st.put("backup_sources", list);
+                }
+            }
+            let l = Layout::from_json(v).unwrap();
             let pairs = l
                 .disks
                 .iter()

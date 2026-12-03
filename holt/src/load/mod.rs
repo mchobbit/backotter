@@ -50,6 +50,7 @@ pub mod unflag;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
+pub mod zfsmount;
 
 use crate::sys::{FakeRunner, Sys};
 
@@ -188,6 +189,9 @@ pub struct Options {
     /// other Secure Boot variables) boots recover mode first
     /// (load/snapcore.rs).
     pub new_machine: bool,
+    /// --no-inactive-bes: illumos' boot environments that aren't booted come
+    /// back empty, though the backup has them (`load/zfs_be.rs`).
+    pub no_inactive_bes: bool,
     /// --luks-header-dir DIR: where the LUKS2 headers the dump kept are
     /// (`crate::luksheader`); else beside the layout.
     pub luks_header_dir: Option<String>,
@@ -232,6 +236,7 @@ impl Options {
             accept_empty: vec![],
             leave_out: vec![],
             new_machine: false,
+            no_inactive_bes: false,
             luks_header_dir: None,
             sysroot: None,
             json: false,
@@ -269,7 +274,7 @@ pub const USAGE: &str =
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
-                     [--leave-out-disk SRC]...
+                     [--leave-out-disk SRC]... [--no-inactive-bes]
                      [--repo REPO [--password-file FILE] [--snapshot ID]
                       [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
 
@@ -339,6 +344,11 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     or other Secure Boot variables): its first boot is recover
                     mode, which asks for the recovery key and unlocks the
                     data; run mode there needs a reinstall
+  --no-inactive-bes illumos: the boot environments that aren't booted come
+                    back empty, though the backup has them (they're full
+                    copies, which can need more room than on the source);
+                    the pool's bootfs is the booted one.  Give every stage
+                    the same
   --pools NAME[,NAME]
                     restore only these ZFS pools (TrueNAS: boot-pool): the
                     layout's other pools and the disks they're on are left
@@ -558,6 +568,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
             }
             "--new-machine" => o.new_machine = true,
+            "--no-inactive-bes" => o.no_inactive_bes = true,
             "--luks-header-dir" => o.luks_header_dir = Some(value(&mut it, a)?),
             "--sysroot" => o.sysroot = Some(value(&mut it, a)?),
             "--expect-plan" => {
@@ -1168,6 +1179,7 @@ mod tests {
             "--no-nvram",
             "--removable",
             "--new-machine",
+            "--no-inactive-bes",
             "--json",
         ] {
             assert_eq!(opts(&[f, "l"]).layout, "l", "{f}");

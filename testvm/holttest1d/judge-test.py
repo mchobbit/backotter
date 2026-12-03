@@ -4106,6 +4106,127 @@ class TrueNas(unittest.TestCase):
         self.assertIn("DIFF boot-pool/ROOT/25.10.7/data: missing", out)
 
 
+class IllumosBes(unittest.TestCase):
+    """illumos' boot environments (docs/design/openindiana.md, FO3): load
+    makes each a plain dataset with files of its own.  What illumos_normalise
+    sets aside, judge.py's dump form over a clone that came back plain and
+    over any other origin, and judge.py bes over the root pool."""
+
+    OLD = "rpool/ROOT/oi-2026:11:14"
+    UUID = "org.opensolaris.libbe:uuid"
+
+    def dump(self, restored=False, **ds_changes):
+        """A dump of a machine booted from rpool/ROOT/oi-1 with an older BE,
+        a clone of it, and its /var (a plain one each when RESTORED).
+        DS_CHANGES: "name" -> {field or property: value}, None drops a
+        property."""
+        new, old = "rpool/ROOT/oi-1", self.OLD
+
+        def ds(name, mp, canmount="noauto", origin=None, **props):
+            p = {"canmount": canmount, "mountpoint": mp, **props}
+            x = {"name": name, "type": "filesystem", "mountpoint": mp, "canmount": canmount,
+                 "origin": None if restored else origin, "used": 9 if restored else 1}
+            for k, v in ds_changes.get(name, {}).items():
+                (p if ":" in k else x)[k] = v
+            return dict(x, properties={k: {"value": v, "source": "local"} for k, v in p.items() if v is not None})
+        dss = [ds("rpool", "/rpool", "on"), ds("rpool/ROOT", "legacy", "off"),
+               ds(new, "/", **{self.UUID: "u1"}), ds(new + "/var", "/var"),
+               ds(old, "/", origin=new + "@install", **{self.UUID: "u0"}), ds(old + "/var", "/var", origin=new + "/var@install")]
+        b = "booted" if not restored else "again"
+        return {"os": {"family": "illumos"},
+                "boot": {"boot_environments": "\n".join([f"oi-2026:11:14;u0;;;{len(b)};static;1", f"oi-1;u1;NR;/;{len(b)};static;2", ""])},
+                "storage": {"disks": [{"name": "c1t0d0", "partitions": [{"name": "c1t0d0s0", "content": {"type": "zfs_member", "uuid": b, "pool_guid": b}}]}],
+                            "mounts": [{"target": "/", "source": new, "fstype": "zfs", "options": f"rw,dev={len(b)}10002"}],
+                            "zfs": {"pools_from_labels": [{"name": "rpool", "pool_guid": b}], "zpool_cache": {"rpool": {"pool_guid": b}},
+                                    "tools": {"imported_pools": [{"name": "rpool", "properties": {"guid": b, "bootfs": new}}], "datasets": dss}}}}
+
+    def run_judge(self, src, dst, *form):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, d in (("src.json", src), ("dst.json", dst)):
+                with open(os.path.join(tmp, name), "w") as f:
+                    json.dump(d, f)
+            r = subprocess.run([sys.executable, "-I", JUDGE, *form, os.path.join(tmp, "src.json"), os.path.join(tmp, "dst.json")], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def load_judge(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("judge_under_test", JUDGE)
+        judge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(judge)
+        return judge
+
+    def test_normalise_sets_the_guids_aside(self):
+        judge = self.load_judge()
+        d = judge.illumos_normalise(self.dump())
+        self.assertEqual(sorted(d["_illumos"]), ["c1t0d0.c1t0d0s0.pool_guid", "c1t0d0.c1t0d0s0.uuid", "cache.rpool.pool_guid", "label0.pool_guid", "pool0.guid"])
+        self.assertNotIn("guid", d["storage"]["zfs"]["tools"]["imported_pools"][0]["properties"])
+        self.assertEqual(d["storage"]["mounts"][0]["options"], "rw")
+        # (The name, the mount point and the flags; not the size, the uuid or the time.)
+        self.assertEqual(d["boot"]["boot_environments"], ["oi-1;/;NR", "oi-2026:11:14;;"])
+        # (The origins stay: illumos_clones says which may differ.)
+        self.assertEqual([x["origin"] for x in d["storage"]["zfs"]["tools"]["datasets"] if x["origin"]], ["rpool/ROOT/oi-1@install", "rpool/ROOT/oi-1/var@install"])
+
+    def test_normalise_leaves_other_systems_alone(self):
+        judge = self.load_judge()
+        d = dict(self.dump(), os={"family": "freebsd"})
+        self.assertIs(judge.illumos_normalise(d), d)
+        e = copy.deepcopy(d)
+        judge.illumos_clones(d, e)
+        self.assertEqual(d, e)
+
+    def test_a_clone_restored_plain_passes(self):
+        rc, out = self.run_judge(self.dump(), self.dump(restored=True))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+
+    def test_the_booted_be_may_be_the_clone(self):
+        new = {"origin": self.OLD + "@x"}
+        rc, out = self.run_judge(self.dump(**{"rpool/ROOT/oi-1": new}), self.dump(restored=True))
+        self.assertEqual(rc, 0, out)
+
+    def test_any_other_origin_is_a_difference(self):
+        for where, src, dst in (("a clone where the source had none", {}, {"rpool/ROOT/oi-1": {"origin": "rpool/ROOT/x@y"}}),
+                                ("a clone of something else", {}, {self.OLD: {"origin": "rpool/ROOT/x@y"}})):
+            rc, out = self.run_judge(self.dump(**src), self.dump(restored=True, **dst))
+            self.assertEqual(rc, 1, f"{where}: {out}")
+            self.assertRegex(out, r"DIFF storage\.zfs\.tools\.datasets\.\d+\.origin", where)
+            rc, out = self.run_judge(self.dump(**src), self.dump(restored=True, **dst), "bes")
+            self.assertEqual(rc, 1, f"{where}: {out}")
+            self.assertRegex(out, r"DIFF rpool/ROOT/\S+: origin .* -> rpool/ROOT/x@y", where)
+
+    def test_bes_pass_with_clones_flattened(self):
+        rc, out = self.run_judge(self.dump(), self.dump(restored=True), "bes")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 boot environments (oi-1, oi-2026:11:14), bootfs rpool/ROOT/oi-1; 6 datasets of rpool", out)
+        self.assertIn("2 clones on the source, 0 restored as clones", out)
+
+    def test_bes_hold_what_beadm_reads(self):
+        for field, change, want in (("the BE's uuid", {self.OLD: {self.UUID: "u9"}}, f"DIFF {self.OLD}: property {self.UUID}"),
+                                    ("no uuid at all", {self.OLD: {self.UUID: None}}, f"DIFF {self.OLD}: property {self.UUID}"),
+                                    ("a mountpoint", {self.OLD: {"mountpoint": "/a"}}, f"DIFF {self.OLD}: mountpoint / -> /a"),
+                                    ("its /var's canmount", {self.OLD + "/var": {"canmount": "on"}}, f"DIFF {self.OLD}/var: canmount noauto -> on")):
+            rc, out = self.run_judge(self.dump(), self.dump(restored=True, **change), "bes")
+            self.assertEqual(rc, 1, f"{field}: {out}")
+            self.assertIn(want, out)
+
+    def test_bes_hold_bootfs_and_the_list(self):
+        dst = self.dump(restored=True)
+        tools = dst["storage"]["zfs"]["tools"]
+        tools["imported_pools"][0]["properties"]["bootfs"] = self.OLD
+        tools["datasets"] = [x for x in tools["datasets"] if x["name"] != self.OLD + "/var"]
+        rc, out = self.run_judge(self.dump(), dst, "bes")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF bootfs: rpool/ROOT/oi-1 -> {self.OLD}", out)
+        self.assertIn(f"DIFF {self.OLD}/var: missing", out)
+
+    def test_bes_want_a_zfs_root(self):
+        src = self.dump()
+        src["storage"]["mounts"] = []
+        rc, out = self.run_judge(src, self.dump(restored=True), "bes")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF the source's dump has no ZFS root datasets", out)
+
+
 class ZfsBootMenu(unittest.TestCase):
     """judge.py fs and zbm over a ZFSBootMenu restore (void-zbm, Z7 of
     docs/design/zfsbootmenu.md): the ESP's images kept byte for byte, every

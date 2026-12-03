@@ -36,7 +36,7 @@ tier, the three rules, INVALID, the corpus) are used as defined there.
   unbuilt one as SKIPPED (unbuilt: A-piece named) in its plan and report. A
   run with any SKIPPED family is a partial All: it reports PARTIAL PASS, not
   PASS, and doesn't count as the full All in CarpetBeater's record.
-- **Size:** about 64 sources today. The QEMU tiers have ~1,250 cases, and a
+- **Size:** about 66 sources today. The QEMU tiers have ~1,250 cases, and a
   run is ~15-16 h on the four hosts (est.).
 - **Build:** 16 days of effort (est.), built in parallel lanes: about a week
   of calendar time (est.) to all families, with the first (Linux) run after
@@ -70,9 +70,9 @@ tier. Counts as of today, est.:
 | Other Linux, one disk | aerynos, arch, artix-dinit, artix-s6, biglinux, cachyos, chimera, chimera-uefi, debian12, debian13, devuan6, endeavouros, endeavouros-grub, fedora44, fedora44-uefi, gentoo, gentoo-systemd, kinoite44, manjaro, mint22, mx25, nixos2605, omarchy, pop24, rocky10, rocky10-lvm, tumbleweed, ubuntu24, ubuntu26-luks, ubuntu26-uefi, vanilla3, void-musl, zorin18 | 33 |
 | Linux ZFS, md, multi-disk | cachyos-zfs, chimera-zfs, debian13-zfs, debian13-stack, fedora44-raid, proxmox9, proxmox9-mirror, rocky10-raid5, ubuntu26-raid, ubuntu26-zfs, ubuntu26-zfsmirror | 11 |
 | BSD | freebsd14, freebsd15, freebsd15-mirror, ghostbsd26, ghostbsd26-zfs, hardenedbsd15, hardenedbsd15-zfs, dragonfly6, netbsd11, openbsd8, alpinebsd | 11 |
-| illumos | omnios58, omnios58-mirror | 2 |
+| illumos | omnios60, omnios60-mirror, oi2610, oi2610-bios | 4 |
 | Haiku, Redox, Sculpt OS | haiku6, redox, sculpt2610 | 3 |
-| | | **64** |
+| | | **66** |
 
 **Proxmox VE 9** (2026-11-15, docs/design/proxmox.md): `proxmox9` (ZFS raid0)
 and `proxmox9-mirror` (raid1, an ESP on each disk) join the ZFS row. (The
@@ -211,7 +211,7 @@ as everywhere.
 | A2 | B12: tier 1 and 2 for those sources: source map, `SECS` per source, which cases go to tier 2; a `/bkoscratch` mode for sources over the RAM disk (vanilla3, D 30 GiB) | 1 d |
 | A3 | ZFS, md and multi-disk drift, shared by Linux, BSD and illumos: ashift, vdev partitions placed and sized, md metadata version and offsets, per-disk targets, member placement. Rule 3 for pool and array names | 2 d |
 | A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) | 4 d |
-| A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3 | 1.5 d |
+| A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3. OmniOS's guests and OpenIndiana's, whose `oi2610` adds UEFI (an ESP nothing mounts), a boot environment with a `/var` child and the dump volume; and inactive boot environments, which come back as full copies since FO3 (openindiana.md), so a case's target must hold them | 1.75 d |
 | A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku and Redox not) | 1.5 d |
 | A7 | Content recipes per filesystem | 1 d |
 | A8 | B10: tier 3 glue, a case onto the Thinkpad through backshot1. Copy the library runs' `layout.json` and repositories from mybig512 to a host | 0.75 d |

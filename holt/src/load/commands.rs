@@ -598,6 +598,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         b.problems
             .push("--new-machine is for an encrypted Ubuntu Core; this layout isn't one".into());
     }
+    if opts.no_inactive_bes && b.fam != Some(crate::other::Family::Illumos) {
+        b.problems
+            .push("--no-inactive-bes is for an illumos layout's boot environments; this layout isn't illumos'".into());
+    }
     b.steamos_unrecognised();
     let partition = b.partition();
     let assemble = b.assemble();
@@ -5302,11 +5306,12 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     .filter(|b| *b != "-"),
             ) {
+                let b = self.bootfs_made(&n, b);
                 out.push(
                     Cmd::new(&[
                         "zpool",
                         "set",
-                        &format!("bootfs={}", self.zname(b)),
+                        &format!("bootfs={}", self.zname(&b)),
                         &self.zname(&n),
                     ])
                     .made_on(self.pool_disks(&n)),
@@ -5314,6 +5319,7 @@ impl Builder<'_> {
             }
         }
         self.clone_notes();
+        self.illumos_be_notes();
     }
 
     fn make_dataset(&mut self, ds: &Value, out: &mut Vec<Cmd>) {
@@ -5723,6 +5729,10 @@ impl Builder<'_> {
                     .map(str::to_string)
             })
             .collect();
+        // illumos: what the booted system's root is, and the boot
+        // environments that aren't booted (none of either elsewhere).
+        let illumos_root = self.illumos_root();
+        let other_bes = self.illumos_other_bes();
         for ds in self
             .layout
             .v
@@ -5737,21 +5747,30 @@ impl Builder<'_> {
             // A root dataset is canmount=noauto, mounted by the initramfs
             // (root=ZFS=...); it was mounted when the dump was made.
             let was_mounted = s(&ds, "mounted").as_deref() == Some("yes");
+            // An inactive boot environment the dump has backup sources for
+            // (crate::zfs_be): mounted below, at its sources' paths.
+            if self.in_restored_be(&name) {
+                continue;
+            }
             // An illumos boot environment (POOL/ROOT/NAME, beadm's) that
-            // isn't the pool's bootfs and wasn't mounted: not in the backup,
-            // so made but not filled (docs/design/openindiana.md, decision 3).
+            // isn't the booted one: not in the backup, so made but not
+            // filled (docs/design/openindiana.md, decision 3).
             if self.fam == Some(crate::other::Family::Illumos)
-                && !bootfs.contains(&name)
-                && !was_mounted
                 && s(&ds, "type").as_deref() != Some("volume")
+                && (other_bes.iter().any(|b| b.dataset == name)
+                    || !bootfs.contains(&name) && !was_mounted)
             {
                 if let [_, "ROOT", be] = name.split('/').collect::<Vec<_>>()[..] {
                     self.notes.push(format!("boot environment {be} ({name}) isn't the booted one: it comes back as an empty plain dataset (only the booted BE is restored)"));
                 }
             }
-            // An inactive boot environment the dump has backup sources for
-            // (crate::zfs_be, Linux only): mounted below, at its sources' paths.
-            if self.in_restored_be(&name) {
+            // Whatever it was mounted for then (beadm mount, a backup), or
+            // the bootfs of an activation awaiting its reboot: its own
+            // mountpoints are the booted one's, `/` and /var, and it would
+            // cover them and take their files.
+            if other_bes.iter().any(|b| b.holds(&name))
+                || (mp == "/" && illumos_root.as_ref().is_some_and(|r| *r != name))
+            {
                 continue;
             }
             if !mp.starts_with('/')
@@ -5779,14 +5798,16 @@ impl Builder<'_> {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            if let Some(name) = ds
+            let legacy: Vec<String> = ds
                 .iter()
-                .filter_map(|d| {
-                    s(d, "name").filter(|n| {
-                        bootfs.contains(n) && s(d, "mountpoint").as_deref() == Some("legacy")
-                    })
-                })
-                .next()
+                .filter(|d| s(d, "mountpoint").as_deref() == Some("legacy"))
+                .filter_map(|d| s(d, "name"))
+                .collect();
+            // (illumos: the booted one, which needn't be the bootfs.)
+            if let Some(name) = legacy
+                .iter()
+                .find(|n| illumos_root.as_ref() == Some(n))
+                .or_else(|| legacy.iter().find(|n| bootfs.contains(n)))
             {
                 let fs_flag = if self.fam == Some(crate::other::Family::Illumos) {
                     "-F"
@@ -5795,7 +5816,7 @@ impl Builder<'_> {
                 };
                 ms.push((
                     "/".into(),
-                    Cmd::new(&["mount", fs_flag, "zfs", &self.zname(&name), &target]),
+                    Cmd::new(&["mount", fs_flag, "zfs", &self.zname(name), &target]),
                 ));
             }
         }
@@ -5806,6 +5827,8 @@ impl Builder<'_> {
         let extra = self.legacy_mounts(&have);
         ms.extend(extra);
         let extra = self.be_mount_cmds();
+        // (illumos' aren't `mount`s: zfs-mount makes no directory.)
+        out_mkdir.extend(extra.iter().map(|(p, _)| format!("{target}{p}")));
         ms.extend(extra);
         // ABRoot (load/abroot.rs): the init LV, the other root and /var,
         // which no fstab line mounts.
@@ -5871,6 +5894,7 @@ impl Builder<'_> {
                 self.opts.target,
                 crate::luksfetch::BKO_DIR
             ))];
+            v.extend(self.be_by_hand_note());
             v.extend(self.thin_by_hand_note());
             v.extend(self.rawpart_by_hand_note());
             return v;
@@ -5941,6 +5965,8 @@ impl Builder<'_> {
         if !self.has_raw_volumes() {
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
+        let be_globs = self.be_globs();
+        let bes = !be_globs.is_empty();
         let only_bko = globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
@@ -5956,6 +5982,7 @@ impl Builder<'_> {
         globs.extend(reformat_globs);
         globs.extend(raw_globs);
         globs.extend(bko_globs);
+        globs.splice(0..0, be_globs);
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
         let mut pre = Vec::new();
         // What the archiver must have: --exact for shared snapshots,
@@ -6004,7 +6031,12 @@ impl Builder<'_> {
             if need.is_empty() {
                 pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
             }
-            let bko_why = "the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them";
+            let mut bko_why = "the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them".to_string();
+            if bes {
+                bko_why.push_str(
+                    "; and what the backup has of boot environments that aren't mounted here",
+                );
+            }
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
@@ -6052,7 +6084,9 @@ impl Builder<'_> {
         if self.fam.is_some() {
             // The boot stage there reads nothing of the restored tree.  The
             // glob file (--pools) is written first there too.
-            let mut out = pre;
+            // (illumos' inactive boot environments, before all.)
+            let mut out = self.be_remount_cmds();
+            out.extend(pre);
             out.extend(self.msdosfs_roots_spared(Cmd {
                 argv: a,
                 why,
@@ -6475,8 +6509,9 @@ impl Builder<'_> {
     fn boot(&mut self) -> Vec<Cmd> {
         let mut out = self.boot_stage();
         let at = usize::from(out.first().is_some_and(Cmd::is_note));
-        let unmounts = self.be_unmount_cmds();
-        out.splice(at..at, unmounts);
+        let mut first = self.be_activate_cmds();
+        first.extend(self.be_unmount_cmds());
+        out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out
     }

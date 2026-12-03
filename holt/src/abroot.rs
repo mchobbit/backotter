@@ -604,6 +604,7 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
             device: f.node(),
             fstype: f.fstype.clone().unwrap_or_default(),
             options: ro_options(f.fstype.as_deref().unwrap_or("")),
+            command: None,
         }),
         note: Some(HINT_NOTE.to_string()),
     };

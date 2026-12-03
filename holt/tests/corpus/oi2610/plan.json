@@ -9,7 +9,7 @@
   "plan_sha256": "PLAN_SHA256",
   "layout": {
     "path": "layout.json",
-    "sha256": "bf73b7d54bd6e58c5f3f1fad823b3713a3eb290364a4d23b1860d2f675d96042"
+    "sha256": "74ee9a50a234a0d7a2cb601d25b4bcd9e0a79e2767fb2c1adcfad8c5866d1312"
   },
   "args": ["load", "layout.json", "--map", "c2t0d0=sdq", "--repo", "/srv/bko-repo", "--json"],
   "source": {
@@ -23,7 +23,7 @@
     "arch": "x86_64",
     "boot_mode": "uefi",
     "loader": "illumos",
-    "generated": "2026-11-14T07:12:28Z",
+    "generated": "2026-12-03T09:20:21Z",
     "dmi_uuid": null,
     "reformat_possible": false
   },
@@ -146,6 +146,18 @@
     {
       "code": "other",
       "text": "ZFS volume rpool/swap: made empty; archivers back up files, not zvols"
+    },
+    {
+      "code": "other",
+      "text": "ZFS: openindiana's datasets its root, var were clones of openindiana-2026:12:02's snapshots; they come back as full copies (no snapshot is remade)"
+    },
+    {
+      "code": "other",
+      "text": "ZFS: openindiana-2026:11:16's datasets its root, var were clones of openindiana-2026:12:02's snapshots; they come back as full copies (no snapshot is remade)"
+    },
+    {
+      "code": "other",
+      "text": "ZFS pool rpool: the inactive boot environments come back as full copies: about 2.1 GiB more than on the source"
     }
   ],
   "stages": [
@@ -276,6 +288,166 @@
             "sh",
             "-c",
             "[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana)\" != yes ] || zfs unmount rpool/ROOT/openindiana"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "zfs",
+            "create",
+            "-o",
+            "mountpoint=/",
+            "-o",
+            "canmount=noauto",
+            "-o",
+            "org.opensolaris.libbe:uuid=bc000000-0000-4000-8000-000000000006",
+            "-o",
+            "org.opensolaris.libbe:policy=static",
+            "rpool/ROOT/openindiana-2026:11:16"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:11:16"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["zfs", "create", "-o", "canmount=noauto", "rpool/ROOT/openindiana-2026:11:16/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16/var)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:11:16/var"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "zfs",
+            "create",
+            "-o",
+            "mountpoint=/",
+            "-o",
+            "canmount=noauto",
+            "-o",
+            "org.opensolaris.libbe:uuid=bc000000-0000-4000-8000-000000000007",
+            "-o",
+            "org.opensolaris.libbe:policy=static",
+            "rpool/ROOT/openindiana-2026:12:02"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:12:02)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:12:02"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["zfs", "create", "-o", "canmount=noauto", "rpool/ROOT/openindiana-2026:12:02/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:12:02/var)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:12:02/var"
           ],
           "env": [
             ["LC_ALL", "C"]
@@ -483,7 +655,7 @@
         },
         {
           "kind": "run",
-          "argv": ["zpool", "set", "bootfs=rpool/ROOT/openindiana", "rpool"],
+          "argv": ["zpool", "set", "bootfs=rpool/ROOT/openindiana-2026:12:02", "rpool"],
           "env": [
             ["LC_ALL", "C"]
           ],
@@ -503,7 +675,7 @@
       "commands": [
         {
           "kind": "run",
-          "argv": ["zfs", "mount", "-O", "rpool/ROOT/openindiana"],
+          "argv": ["zfs", "mount", "-O", "rpool/ROOT/openindiana-2026:12:02"],
           "env": [
             ["LC_ALL", "C"]
           ],
@@ -548,7 +720,7 @@
         },
         {
           "kind": "run",
-          "argv": ["zfs", "mount", "-O", "rpool/ROOT/openindiana/var"],
+          "argv": ["zfs", "mount", "-O", "rpool/ROOT/openindiana-2026:12:02/var"],
           "env": [
             ["LC_ALL", "C"]
           ],
@@ -590,12 +762,292 @@
           "stdin_sha256": null,
           "private": false,
           "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana",
+            "/mnt/bko-target/var/run/bko-be/openindiana"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "rpool/ROOT/openindiana: an inactive boot environment's, restored from its backup source here",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana-2026:11:16",
+            "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "rpool/ROOT/openindiana-2026:11:16: an inactive boot environment's, restored from its backup source here",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana-2026:11:16/var",
+            "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "rpool/ROOT/openindiana-2026:11:16/var: an inactive boot environment's, restored from its backup source here",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana/var",
+            "/mnt/bko-target/var/run/bko-be/openindiana/var"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "rpool/ROOT/openindiana/var: an inactive boot environment's, restored from its backup source here",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
         }
       ]
     },
     {
       "name": "restore",
       "commands": [
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the inactive boot environments, mounted as the mount stage did: nothing to do unless the boot stage has unmounted them since",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana",
+            "/mnt/bko-target/var/run/bko-be/openindiana"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana-2026:11:16",
+            "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana-2026:11:16/var",
+            "/mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/run/bko-be/openindiana/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "zfs-mount",
+            "rpool/ROOT/openindiana/var",
+            "/mnt/bko-target/var/run/bko-be/openindiana/var"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
         {
           "kind": "run",
           "argv": [
@@ -607,6 +1059,18 @@
             "1s",
             "restore",
             "--numeric-id",
+            "--glob",
+            "**",
+            "--glob",
+            "!/var/run/bko-be/**",
+            "--glob",
+            "/var/run/bko-be/openindiana",
+            "--glob",
+            "/var/run/bko-be/openindiana/**",
+            "--glob",
+            "/var/run/bko-be/openindiana-2026:11:16",
+            "--glob",
+            "/var/run/bko-be/openindiana-2026:11:16/**",
             "--glob",
             "!/.bko-holt/luks-headers/**",
             "--glob",
@@ -641,6 +1105,139 @@
           "argv": [],
           "env": [],
           "why": "the boot code (MBR, freebsd-boot) was written with the partition table",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana/var)\" = yes ] || { [ \"$(/usr/gnu/bin/stat -c %s /mnt/bko-target/var/run/bko-be/openindiana/var)\" -gt 2 ] || echo 'warning: boot environment openindiana'\\''s var came back empty: the backup holds nothing at /var/run/bko-be/openindiana/var' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana/var; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the inactive boot environments, restored: unmounted, and /mnt/bko-target/var/run/bko-be removed",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16/var)\" = yes ] || { [ \"$(/usr/gnu/bin/stat -c %s /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var)\" -gt 2 ] || echo 'warning: boot environment openindiana-2026:11:16'\\''s var came back empty: the backup holds nothing at /var/run/bko-be/openindiana-2026:11:16/var' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16)\" = yes ] || { [ -e /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/etc ] || echo 'warning: boot environment openindiana-2026:11:16 came back empty: the backup holds nothing at /var/run/bko-be/openindiana-2026:11:16' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana)\" = yes ] || { [ -e /mnt/bko-target/var/run/bko-be/openindiana/etc ] || echo 'warning: boot environment openindiana came back empty: the backup holds nothing at /var/run/bko-be/openindiana' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ ! -d /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16 ] || rmdir /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16 || echo 'warning: /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16 isn'\\''t empty, so it stays: files of a boot environment that wasn'\\''t mounted there are in the booted one'\\''s own /var/run' >&2"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ ! -d /mnt/bko-target/var/run/bko-be/openindiana ] || rmdir /mnt/bko-target/var/run/bko-be/openindiana || echo 'warning: /mnt/bko-target/var/run/bko-be/openindiana isn'\\''t empty, so it stays: files of a boot environment that wasn'\\''t mounted there are in the booted one'\\''s own /var/run' >&2"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "[ ! -d /mnt/bko-target/var/run/bko-be ] || { touch -r /mnt/bko-target/var/run /run/bko-holt/runref && { rmdir /mnt/bko-target/var/run/bko-be || echo 'warning: /mnt/bko-target/var/run/bko-be isn'\\''t empty, so it stays: files of a boot environment that wasn'\\''t mounted there are in the booted one'\\''s own /var/run' >&2; } && touch -r /run/bko-holt/runref /mnt/bko-target/var/run && rm -f /run/bko-holt/runref; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
           "path": null,
           "dev": null,
           "stdin": null,
@@ -778,6 +1375,6 @@
       ]
     }
   ],
-  "text": "# bko-holt load plan for layout.json\n# Source: host1, OpenIndiana Hipster 2026.10, UEFI boot with illumos, dumped 2026-11-14T07:12:28Z\n#\n# Disks:\n#   c2t0d0 (16 GiB, Virtio Block Device) -> /dev/sdq\n#\n# Notes:\n#   - ZFS pool rpool: illumos can't set a pool's GUID; it gets a new one\n#   - c2t0d0s0: the ESP, written as the source's with the partition table\n#   - ZFS volume rpool/dump: made empty; archivers back up files, not zvols\n#   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols\n\n# ---- partition ----\n# c2t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly\nsh -c 'bko-holt write-table layout.json c2t0d0 /dev/rdsk/sdqp0 auto'\n\n# ---- assemble ----\n# ZFS pool rpool, with the source's feature flags only; its vdevs' ashift 9, as the source's\nsh -c 'old=$(cat /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift); echo 9 > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift; zpool create -f -d -o cachefile=none -o feature@async_destroy=enabled -o feature@empty_bpobj=enabled -o feature@lz4_compress=enabled -o feature@multi_vdev_crash_dump=enabled -o feature@spacemap_histogram=enabled -o feature@enabled_txg=enabled -o feature@hole_birth=enabled -o feature@extensible_dataset=enabled -o feature@embedded_data=enabled -o feature@bookmarks=enabled -o feature@filesystem_limits=enabled -o feature@large_blocks=enabled -o feature@large_dnode=enabled -o feature@sha512=enabled -o feature@skein=enabled -o feature@edonr=enabled -o feature@device_removal=enabled -o feature@obsolete_counts=enabled -o feature@zpool_checkpoint=enabled -o feature@spacemap_v2=enabled -o feature@allocation_classes=enabled -o feature@resilver_defer=enabled -o feature@encryption=enabled -o feature@bookmark_v2=enabled -o feature@userobj_accounting=enabled -o feature@project_quota=enabled -o feature@log_spacemap=enabled -O org.openindiana.caiman:install=ready -R /mnt/bko-target rpool /dev/dsk/sdqs1; s=$?; echo $old > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift; exit $s'\n# mount mounts every dataset in order\nsh -c '[ \"$(zfs get -H -o value mounted rpool)\" != yes ] || zfs unmount rpool'\n\n# ---- format ----\nzfs create -o mountpoint=legacy -o canmount=off rpool/ROOT\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT)\" != yes ] || zfs unmount rpool/ROOT'\nzfs create -o mountpoint=/ -o canmount=noauto -o org.opensolaris.libbe:uuid=bc000000-0000-4000-8000-000000000005 rpool/ROOT/openindiana\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana)\" != yes ] || zfs unmount rpool/ROOT/openindiana'\nzfs create -o canmount=noauto rpool/ROOT/openindiana/var\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana/var)\" != yes ] || zfs unmount rpool/ROOT/openindiana/var'\nzfs create -V 1607467008 -o checksum=off -o compression=off -o refreservation=0 -o dedup=off -o volblocksize=131072 rpool/dump\nzfs create -o mountpoint=/export rpool/export\nsh -c '[ \"$(zfs get -H -o value mounted rpool/export)\" != yes ] || zfs unmount rpool/export'\nzfs create -o mountpoint=/export/home rpool/export/home\nsh -c '[ \"$(zfs get -H -o value mounted rpool/export/home)\" != yes ] || zfs unmount rpool/export/home'\nzfs create -o mountpoint=/export/home/tester rpool/export/home/tester\nsh -c '[ \"$(zfs get -H -o value mounted rpool/export/home/tester)\" != yes ] || zfs unmount rpool/export/home/tester'\nzfs create -V 1607467008 -o refreservation=1710227456 -o volblocksize=4096 rpool/swap\nzpool set bootfs=rpool/ROOT/openindiana rpool\n\n# ---- mount ----\nzfs mount -O rpool/ROOT/openindiana\nzfs mount -O rpool/export\nzfs mount -O rpool\nzfs mount -O rpool/ROOT/openindiana/var\nzfs mount -O rpool/export/home\nzfs mount -O rpool/export/home/tester\n\n# ---- restore ----\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n\n# ---- boot ----\n# the boot code (MBR, freebsd-boot) was written with the partition table\n# the restored system's zpool.cache names the new pool\nsh -c 'for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && zpool set cachefile=/mnt/bko-target$c rpool; done; true'\n# etc/versions/build as a fragment of itself, so OmniOS' bootadm remakes it rather than deleting it\nsh -c '[ -f /mnt/bko-target/etc/versions/build ] && [ ! -h /mnt/bko-target/etc/versions/build ] || exit 0; for f in /mnt/bko-target/etc/versions/build.*; do if [ -e \"$f\" ] || [ -h \"$f\" ]; then exit 0; fi; done; touch -r /mnt/bko-target/etc/versions /run/bko-holt/versref && cp -p /mnt/bko-target/etc/versions/build /mnt/bko-target/etc/versions/build.bko-holt && s=$(/usr/gnu/bin/stat -c %.9Y /mnt/bko-target/etc/versions/build) && case $s in *.000000000) /usr/gnu/bin/touch -m -d @${s%.*}.000000001 /mnt/bko-target/etc/versions/build;; esac'\n# the boot archive, with the new pool's zpool.cache\nbootadm update-archive -R /mnt/bko-target\n# etc/versions/build's fragment gone again, and its mtime back\nsh -c '[ ! -f /run/bko-holt/versref ] || { /usr/gnu/bin/touch -m -r /mnt/bko-target/etc/versions/build.bko-holt /mnt/bko-target/etc/versions/build && rm -f /mnt/bko-target/etc/versions/build.bko-holt && touch -r /run/bko-holt/versref /mnt/bko-target/etc/versions && rm -f /run/bko-holt/versref; }'\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n\n# ---- close ----\n# everything under the target, deepest first\nsh -c 'awk '\\''{ print $2 }'\\'' /etc/mnttab | awk '\\''$0 == \"/mnt/bko-target\" || index($0, \"/mnt/bko-target/\") == 1'\\'' | sort -r | while read -r m; do umount \"$m\" || exit; done'\nzpool export rpool\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
+  "text": "# bko-holt load plan for layout.json\n# Source: host1, OpenIndiana Hipster 2026.10, UEFI boot with illumos, dumped 2026-12-03T09:20:21Z\n#\n# Disks:\n#   c2t0d0 (16 GiB, Virtio Block Device) -> /dev/sdq\n#\n# Notes:\n#   - ZFS pool rpool: illumos can't set a pool's GUID; it gets a new one\n#   - c2t0d0s0: the ESP, written as the source's with the partition table\n#   - ZFS volume rpool/dump: made empty; archivers back up files, not zvols\n#   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols\n#   - ZFS: openindiana's datasets its root, var were clones of openindiana-2026:12:02's snapshots; they come back as full copies (no snapshot is remade)\n#   - ZFS: openindiana-2026:11:16's datasets its root, var were clones of openindiana-2026:12:02's snapshots; they come back as full copies (no snapshot is remade)\n#   - ZFS pool rpool: the inactive boot environments come back as full copies: about 2.1 GiB more than on the source\n\n# ---- partition ----\n# c2t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly\nsh -c 'bko-holt write-table layout.json c2t0d0 /dev/rdsk/sdqp0 auto'\n\n# ---- assemble ----\n# ZFS pool rpool, with the source's feature flags only; its vdevs' ashift 9, as the source's\nsh -c 'old=$(cat /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift); echo 9 > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift; zpool create -f -d -o cachefile=none -o feature@async_destroy=enabled -o feature@empty_bpobj=enabled -o feature@lz4_compress=enabled -o feature@multi_vdev_crash_dump=enabled -o feature@spacemap_histogram=enabled -o feature@enabled_txg=enabled -o feature@hole_birth=enabled -o feature@extensible_dataset=enabled -o feature@embedded_data=enabled -o feature@bookmarks=enabled -o feature@filesystem_limits=enabled -o feature@large_blocks=enabled -o feature@large_dnode=enabled -o feature@sha512=enabled -o feature@skein=enabled -o feature@edonr=enabled -o feature@device_removal=enabled -o feature@obsolete_counts=enabled -o feature@zpool_checkpoint=enabled -o feature@spacemap_v2=enabled -o feature@allocation_classes=enabled -o feature@resilver_defer=enabled -o feature@encryption=enabled -o feature@bookmark_v2=enabled -o feature@userobj_accounting=enabled -o feature@project_quota=enabled -o feature@log_spacemap=enabled -O org.openindiana.caiman:install=ready -R /mnt/bko-target rpool /dev/dsk/sdqs1; s=$?; echo $old > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift; exit $s'\n# mount mounts every dataset in order\nsh -c '[ \"$(zfs get -H -o value mounted rpool)\" != yes ] || zfs unmount rpool'\n\n# ---- format ----\nzfs create -o mountpoint=legacy -o canmount=off rpool/ROOT\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT)\" != yes ] || zfs unmount rpool/ROOT'\nzfs create -o mountpoint=/ -o canmount=noauto -o org.opensolaris.libbe:uuid=bc000000-0000-4000-8000-000000000005 rpool/ROOT/openindiana\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana)\" != yes ] || zfs unmount rpool/ROOT/openindiana'\nzfs create -o mountpoint=/ -o canmount=noauto -o org.opensolaris.libbe:uuid=bc000000-0000-4000-8000-000000000006 -o org.opensolaris.libbe:policy=static rpool/ROOT/openindiana-2026:11:16\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:11:16'\nzfs create -o canmount=noauto rpool/ROOT/openindiana-2026:11:16/var\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16/var)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:11:16/var'\nzfs create -o mountpoint=/ -o canmount=noauto -o org.opensolaris.libbe:uuid=bc000000-0000-4000-8000-000000000007 -o org.opensolaris.libbe:policy=static rpool/ROOT/openindiana-2026:12:02\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:12:02)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:12:02'\nzfs create -o canmount=noauto rpool/ROOT/openindiana-2026:12:02/var\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:12:02/var)\" != yes ] || zfs unmount rpool/ROOT/openindiana-2026:12:02/var'\nzfs create -o canmount=noauto rpool/ROOT/openindiana/var\nsh -c '[ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana/var)\" != yes ] || zfs unmount rpool/ROOT/openindiana/var'\nzfs create -V 1607467008 -o checksum=off -o compression=off -o refreservation=0 -o dedup=off -o volblocksize=131072 rpool/dump\nzfs create -o mountpoint=/export rpool/export\nsh -c '[ \"$(zfs get -H -o value mounted rpool/export)\" != yes ] || zfs unmount rpool/export'\nzfs create -o mountpoint=/export/home rpool/export/home\nsh -c '[ \"$(zfs get -H -o value mounted rpool/export/home)\" != yes ] || zfs unmount rpool/export/home'\nzfs create -o mountpoint=/export/home/tester rpool/export/home/tester\nsh -c '[ \"$(zfs get -H -o value mounted rpool/export/home/tester)\" != yes ] || zfs unmount rpool/export/home/tester'\nzfs create -V 1607467008 -o refreservation=1710227456 -o volblocksize=4096 rpool/swap\nzpool set bootfs=rpool/ROOT/openindiana-2026:12:02 rpool\n\n# ---- mount ----\nzfs mount -O rpool/ROOT/openindiana-2026:12:02\nzfs mount -O rpool/export\nzfs mount -O rpool\nzfs mount -O rpool/ROOT/openindiana-2026:12:02/var\nzfs mount -O rpool/export/home\nzfs mount -O rpool/export/home/tester\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana\n# rpool/ROOT/openindiana: an inactive boot environment's, restored from its backup source here\nbko-holt zfs-mount rpool/ROOT/openindiana /mnt/bko-target/var/run/bko-be/openindiana\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16\n# rpool/ROOT/openindiana-2026:11:16: an inactive boot environment's, restored from its backup source here\nbko-holt zfs-mount rpool/ROOT/openindiana-2026:11:16 /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var\n# rpool/ROOT/openindiana-2026:11:16/var: an inactive boot environment's, restored from its backup source here\nbko-holt zfs-mount rpool/ROOT/openindiana-2026:11:16/var /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana/var\n# rpool/ROOT/openindiana/var: an inactive boot environment's, restored from its backup source here\nbko-holt zfs-mount rpool/ROOT/openindiana/var /mnt/bko-target/var/run/bko-be/openindiana/var\n\n# ---- restore ----\n# the inactive boot environments, mounted as the mount stage did: nothing to do unless the boot stage has unmounted them since\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana\nbko-holt zfs-mount rpool/ROOT/openindiana /mnt/bko-target/var/run/bko-be/openindiana\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16\nbko-holt zfs-mount rpool/ROOT/openindiana-2026:11:16 /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var\nbko-holt zfs-mount rpool/ROOT/openindiana-2026:11:16/var /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var\nmkdir -p /mnt/bko-target/var/run/bko-be/openindiana/var\nbko-holt zfs-mount rpool/ROOT/openindiana/var /mnt/bko-target/var/run/bko-be/openindiana/var\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '**' --glob '!/var/run/bko-be/**' --glob /var/run/bko-be/openindiana --glob '/var/run/bko-be/openindiana/**' --glob /var/run/bko-be/openindiana-2026:11:16 --glob '/var/run/bko-be/openindiana-2026:11:16/**' --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n\n# ---- boot ----\n# the boot code (MBR, freebsd-boot) was written with the partition table\n# the inactive boot environments, restored: unmounted, and /mnt/bko-target/var/run/bko-be removed\nsh -c '! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana/var)\" = yes ] || { [ \"$(/usr/gnu/bin/stat -c %s /mnt/bko-target/var/run/bko-be/openindiana/var)\" -gt 2 ] || echo '\\''warning: boot environment openindiana'\\''\\'\\'''\\''s var came back empty: the backup holds nothing at /var/run/bko-be/openindiana/var'\\'' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana/var; }'\nsh -c '! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16/var)\" = yes ] || { [ \"$(/usr/gnu/bin/stat -c %s /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var)\" -gt 2 ] || echo '\\''warning: boot environment openindiana-2026:11:16'\\''\\'\\'''\\''s var came back empty: the backup holds nothing at /var/run/bko-be/openindiana-2026:11:16/var'\\'' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var; }'\nsh -c '! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16)\" = yes ] || { [ -e /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/etc ] || echo '\\''warning: boot environment openindiana-2026:11:16 came back empty: the backup holds nothing at /var/run/bko-be/openindiana-2026:11:16'\\'' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16; }'\nsh -c '! [ \"$(zfs get -H -o value mounted rpool/ROOT/openindiana)\" = yes ] || { [ -e /mnt/bko-target/var/run/bko-be/openindiana/etc ] || echo '\\''warning: boot environment openindiana came back empty: the backup holds nothing at /var/run/bko-be/openindiana'\\'' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana; }'\nsh -c '[ ! -d /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16 ] || rmdir /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16 || echo '\\''warning: /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16 isn'\\''\\'\\'''\\''t empty, so it stays: files of a boot environment that wasn'\\''\\'\\'''\\''t mounted there are in the booted one'\\''\\'\\'''\\''s own /var/run'\\'' >&2'\nsh -c '[ ! -d /mnt/bko-target/var/run/bko-be/openindiana ] || rmdir /mnt/bko-target/var/run/bko-be/openindiana || echo '\\''warning: /mnt/bko-target/var/run/bko-be/openindiana isn'\\''\\'\\'''\\''t empty, so it stays: files of a boot environment that wasn'\\''\\'\\'''\\''t mounted there are in the booted one'\\''\\'\\'''\\''s own /var/run'\\'' >&2'\nsh -c '[ ! -d /mnt/bko-target/var/run/bko-be ] || { touch -r /mnt/bko-target/var/run /run/bko-holt/runref && { rmdir /mnt/bko-target/var/run/bko-be || echo '\\''warning: /mnt/bko-target/var/run/bko-be isn'\\''\\'\\'''\\''t empty, so it stays: files of a boot environment that wasn'\\''\\'\\'''\\''t mounted there are in the booted one'\\''\\'\\'''\\''s own /var/run'\\'' >&2; } && touch -r /run/bko-holt/runref /mnt/bko-target/var/run && rm -f /run/bko-holt/runref; }'\n# the restored system's zpool.cache names the new pool\nsh -c 'for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && zpool set cachefile=/mnt/bko-target$c rpool; done; true'\n# etc/versions/build as a fragment of itself, so OmniOS' bootadm remakes it rather than deleting it\nsh -c '[ -f /mnt/bko-target/etc/versions/build ] && [ ! -h /mnt/bko-target/etc/versions/build ] || exit 0; for f in /mnt/bko-target/etc/versions/build.*; do if [ -e \"$f\" ] || [ -h \"$f\" ]; then exit 0; fi; done; touch -r /mnt/bko-target/etc/versions /run/bko-holt/versref && cp -p /mnt/bko-target/etc/versions/build /mnt/bko-target/etc/versions/build.bko-holt && s=$(/usr/gnu/bin/stat -c %.9Y /mnt/bko-target/etc/versions/build) && case $s in *.000000000) /usr/gnu/bin/touch -m -d @${s%.*}.000000001 /mnt/bko-target/etc/versions/build;; esac'\n# the boot archive, with the new pool's zpool.cache\nbootadm update-archive -R /mnt/bko-target\n# etc/versions/build's fragment gone again, and its mtime back\nsh -c '[ ! -f /run/bko-holt/versref ] || { /usr/gnu/bin/touch -m -r /mnt/bko-target/etc/versions/build.bko-holt /mnt/bko-target/etc/versions/build && rm -f /mnt/bko-target/etc/versions/build.bko-holt && touch -r /run/bko-holt/versref /mnt/bko-target/etc/versions && rm -f /run/bko-holt/versref; }'\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n\n# ---- close ----\n# everything under the target, deepest first\nsh -c 'awk '\\''{ print $2 }'\\'' /etc/mnttab | awk '\\''$0 == \"/mnt/bko-target\" || index($0, \"/mnt/bko-target/\") == 1'\\'' | sort -r | while read -r m; do umount \"$m\" || exit; done'\nzpool export rpool\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
 }
 

@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-11-27T23:24:16Z",
+  "generated": "2026-12-03T07:16:33Z",
   "privileged": true,
   "host": {
     "hostname": "host-1"
@@ -176,7 +176,7 @@
               "pool_state": "active",
               "txg": 402,
               "spa_version": 5000,
-              "hostname": "host-1",
+              "hostname": "",
               "hostid": null
             },
             "mounted_at": []
@@ -357,7 +357,7 @@
               "pool_state": "active",
               "txg": 402,
               "spa_version": 5000,
-              "hostname": "host-1",
+              "hostname": "",
               "hostid": null
             },
             "mounted_at": []
@@ -450,7 +450,7 @@
           "state": 0,
           "txg": 402,
           "version": 5000,
-          "hostname": "host-1",
+          "hostname": "",
           "hostid": null,
           "vdev_children": 1,
           "top_level_vdevs": [
@@ -656,8 +656,8 @@
           {
             "name": "rpool",
             "type": "filesystem",
-            "used": 3428253696,
-            "available": 12694650880,
+            "used": 3428257792,
+            "available": 12694646784,
             "referenced": 106496,
             "mountpoint": "/rpool",
             "canmount": "on",
@@ -689,8 +689,8 @@
           {
             "name": "rpool/ROOT",
             "type": "filesystem",
-            "used": 1209319424,
-            "available": 12694650880,
+            "used": 1209323520,
+            "available": 12694646784,
             "referenced": 98304,
             "mountpoint": "legacy",
             "canmount": "off",
@@ -726,9 +726,9 @@
           {
             "name": "rpool/ROOT/omnios-r151060",
             "type": "filesystem",
-            "used": 1208975360,
-            "available": 12694650880,
-            "referenced": 1006931968,
+            "used": 1208979456,
+            "available": 12694646784,
+            "referenced": 1006936064,
             "mountpoint": "legacy",
             "canmount": "noauto",
             "mounted": "yes",
@@ -772,7 +772,7 @@
             "name": "rpool/ROOT/omnios-r151060-backup-1",
             "type": "filesystem",
             "used": 245760,
-            "available": 12694650880,
+            "available": 12694646784,
             "referenced": 1053302784,
             "mountpoint": "/",
             "canmount": "noauto",
@@ -817,7 +817,7 @@
             "name": "rpool/home",
             "type": "filesystem",
             "used": 221184,
-            "available": 12694650880,
+            "available": 12694646784,
             "referenced": 98304,
             "mountpoint": "/home",
             "canmount": "on",
@@ -850,7 +850,7 @@
             "name": "rpool/home/omnios",
             "type": "filesystem",
             "used": 122880,
-            "available": 12694650880,
+            "available": 12694646784,
             "referenced": 122880,
             "mountpoint": "/home/omnios",
             "canmount": "on",
@@ -878,8 +878,8 @@
             "name": "rpool/swap",
             "type": "volume",
             "used": 2216689664,
-            "available": 14901444608,
-            "referenced": 9895936,
+            "available": 14901448704,
+            "referenced": 9887744,
             "mountpoint": null,
             "canmount": null,
             "mounted": null,
@@ -913,7 +913,62 @@
           }
         ]
       }
-    }
+    },
+    "backup_sources": [
+      {
+        "path": "/",
+        "from": "/",
+        "device": null,
+        "fstype": "zfs",
+        "source": "rpool/ROOT/omnios-r151060",
+        "subvol": null
+      },
+      {
+        "path": "/home",
+        "from": "/home",
+        "device": null,
+        "fstype": "zfs",
+        "source": "rpool/home",
+        "subvol": null
+      },
+      {
+        "path": "/home/omnios",
+        "from": "/home/omnios",
+        "device": null,
+        "fstype": "zfs",
+        "source": "rpool/home/omnios",
+        "subvol": null
+      },
+      {
+        "path": "/rpool",
+        "from": "/rpool",
+        "device": null,
+        "fstype": "zfs",
+        "source": "rpool",
+        "subvol": null
+      },
+      {
+        "path": "/var/run/bko-be/omnios-r151060-backup-1",
+        "from": null,
+        "device": null,
+        "fstype": "zfs",
+        "source": "rpool/ROOT/omnios-r151060-backup-1",
+        "subvol": null,
+        "mount": {
+          "device": "rpool/ROOT/omnios-r151060-backup-1",
+          "fstype": "zfs",
+          "options": "ro,nodevices,nosetuid,noexec",
+          "command": [
+            "bko-holt",
+            "zfs-mount",
+            "-r",
+            "rpool/ROOT/omnios-r151060-backup-1",
+            "/var/run/bko-be/omnios-r151060-backup-1"
+          ]
+        },
+        "note": "ZFS boot environment omnios-r151060-backup-1 (not booted): a backup mounts it read-only here"
+      }
+    ]
   },
   "boot": {
     "loader": {
@@ -921,7 +976,7 @@
       "firmware": "bios",
       "evidence": ["illumos' loader (installboot)"]
     },
-    "boot_environments": "omnios-r151060;bc000000-0000-4000-8000-000000000009;NR;/;1208975360;static;1792688385\nomnios-r151060-backup-1;bc000000-0000-4000-8000-00000000000a;;;245760;static;1795817542\n",
+    "boot_environments": "omnios-r151060;bc000000-0000-4000-8000-000000000009;NR;/;1208979456;static;1792688385\nomnios-r151060-backup-1;bc000000-0000-4000-8000-00000000000a;;;245760;static;1795817542\n",
     "menu": "the location for the active menu is: /rpool/boot/menu.lst\nINDEX NAME                    DEVICE                             TYPE   DEFAULT\n0     omnios-r151060          cloudrpool/ROOT/omnios-r151060     bootfs    -\n1     omnios-r151060-backup-1 rpool/ROOT/omnios-r151060-backup-1 bootfs    -\n"
   },
   "warnings": []

@@ -6,7 +6,10 @@
 use super::{Family, Found, RawDisk, found_json, open, read_disk};
 use crate::json::{Obj, Value};
 use crate::probe::Content;
+use crate::report::{BackupSource, zfs_mounted_twice};
 use crate::sys::Sys;
+use crate::zfs_be::{self, BootEnv};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `diskinfo -Hp`: "TYPE DISK VID PID SIZE RMV SSD", tab-separated.
 pub fn parse_diskinfo(text: &str) -> Vec<(String, u64, String)> {
@@ -94,7 +97,7 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
         let _ = sys.run("devfsadm", &["-c", "disk"]);
         text = sys.run("diskinfo", &["-Hp"]);
     }
-    let Some(mut text) = text else {
+    let Some(text) = text else {
         let found = sys
             .run("iostat", &["-En"])
             .map(|t| parse_iostat_en(&t))
@@ -104,24 +107,51 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
         } else {
             "`diskinfo -Hp` failed or ran out of time twice: the disks are `iostat -En`'s".to_string()
         });
-        return raw_disks(found);
+        return raw_disks(sys, found);
     };
     // Just after a disk's label changed, its links are being remade and
-    // diskinfo may leave it out for a moment: asked again then.
+    // diskinfo may leave it out for a moment: asked again then.  Counted by
+    // name: a disk named twice (raw_disks) is no disk found.
+    let distinct = |found: &[(String, u64, String)]| {
+        found
+            .iter()
+            .map(|d| d.0.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let mut found = parse_diskinfo(&text);
     for _ in 0..5 {
         let _ = sys.run("devfsadm", &["-c", "disk"]);
-        let again = sys.run("diskinfo", &["-Hp"]).unwrap_or_default();
-        if again.lines().count() <= text.lines().count() {
+        let again = parse_diskinfo(&sys.run("diskinfo", &["-Hp"]).unwrap_or_default());
+        if distinct(&again) <= distinct(&found) {
             break;
         }
-        text = again;
+        found = again;
     }
-    raw_disks(parse_diskinfo(&text))
+    raw_disks(sys, found)
 }
 
-fn raw_disks(found: Vec<(String, u64, String)>) -> Vec<RawDisk> {
+/// FOUND's disks, each once, in its order.  diskinfo can list a disk twice
+/// (oi2610, 2026-12-02: c2t0d0, the same in every field, during a dump of a
+/// guest whose `diskinfo -Hp` listed it once after boot), and load refuses
+/// a target two disks of the layout share: a name is one disk, the first
+/// line's, and a second size for it is said.
+fn raw_disks(sys: &Sys, found: Vec<(String, u64, String)>) -> Vec<RawDisk> {
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
     found
         .into_iter()
+        .filter(|(n, size, _)| {
+            let Some(first) = sizes.get(n) else {
+                sizes.insert(n.clone(), *size);
+                return true;
+            };
+            if first != size {
+                sys.warn(format!(
+                    "{n}: listed twice, with {first} and {size} bytes: taken to have {first}"
+                ));
+            }
+            false
+        })
         .map(|(n, size, model)| RawDisk {
             path: format!("/dev/rdsk/{n}p0"),
             name: n,
@@ -136,6 +166,100 @@ fn raw_disks(found: Vec<(String, u64, String)>) -> Vec<RawDisk> {
 /// A slice's name: an EFI label's entry N is slice N-1.
 pub fn slice_name(disk: &str, n: u32) -> String {
     format!("{disk}s{}", n.saturating_sub(1))
+}
+
+/// The filesystems a whole-system backup reads where the running system has
+/// them mounted: each zfs row of MOUNTS (mnttab's rows) that is a dataset
+/// of TOOLS, so no snapshot.  A non-booted boot environment's aren't: what
+/// a backup reads of them it mounts itself (`zfs_be::dump_sources_illumos`).
+fn live_sources(
+    mounts: &[(String, String, String, String)],
+    tools: &Value,
+    bes: &[BootEnv],
+) -> Vec<BackupSource> {
+    let is_dataset = |ds: &str| {
+        tools
+            .get("datasets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|d| d.get("name").and_then(Value::as_str) == Some(ds))
+    };
+    // (One per path: of two mounted at one, the later, on top.)
+    let mut out: BTreeMap<String, BackupSource> = BTreeMap::new();
+    for (ds, at, fstype, _) in mounts {
+        if fstype != "zfs"
+            || !is_dataset(ds)
+            || zfs_be::in_illumos_be_dir(at)
+            || bes.iter().any(|b| b.inactive() && b.holds(ds))
+        {
+            continue;
+        }
+        out.insert(
+            at.clone(),
+            BackupSource {
+                path: at.clone(),
+                from: Some(at.clone()),
+                device: None,
+                fstype: fstype.clone(),
+                source: ds.clone(),
+                subvol: None,
+                mount: None,
+                note: None,
+            },
+        );
+    }
+    let mut out: Vec<BackupSource> = out.into_values().collect();
+    zfs_mounted_twice(&mut out);
+    out
+}
+
+/// Records a non-booted boot environment's datasets as not mounted, wherever
+/// a backup (or beadm) had them while the dump was made: a load that doesn't
+/// know boot environments' sources mounts each dataset that was mounted at
+/// its mountpoint, which for these is the booted one's (`/`, `/var`).
+/// `storage.mounts` has them as they were.
+fn other_bes_not_mounted(tools: &mut Value, bes: &[BootEnv]) {
+    let Some(Value::Arr(datasets)) = tools.get_mut("datasets") else {
+        return;
+    };
+    for d in datasets {
+        let held = d
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| bes.iter().any(|b| b.inactive() && b.holds(n)));
+        if held && d.get("mounted").and_then(Value::as_str) == Some("yes") {
+            d.put("mounted", "no");
+        }
+    }
+}
+
+/// `storage.backup_sources` of a dump whose `storage.mounts` and
+/// `storage.zfs` are MOUNTS and ZFS, and what goes with them: the warnings,
+/// and ZFS's datasets of the boot environments that aren't booted recorded
+/// as not mounted.  None without sources (no ZFS, or zpool and zfs said
+/// nothing).
+fn backup_sources(
+    sys: &Sys,
+    mounts: &[Value],
+    zfs: &mut Value,
+    mnttab: &[(String, String, String, String)],
+) -> Option<Vec<Value>> {
+    let storage = Obj::new()
+        .set("mounts", mounts.to_vec())
+        .set("zfs", zfs.clone())
+        .build();
+    let (bes, mut sources, warnings) = zfs_be::dump_sources_illumos(&storage);
+    for w in warnings {
+        sys.warn(w);
+    }
+    if let Some(tools) = zfs.at_mut(&["tools"]) {
+        sources.extend(live_sources(mnttab, tools, &bes));
+        other_bes_not_mounted(tools, &bes);
+    }
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
+    let list: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
+    (!list.is_empty()).then_some(list)
 }
 
 pub fn report(
@@ -219,6 +343,13 @@ pub fn report(
         .collect();
     let member_refs: Vec<(String, &Content)> =
         members.iter().map(|(n, c)| (n.clone(), c)).collect();
+    let mut zfs = crate::report::zfs_section(
+        sys,
+        &member_refs,
+        &["/etc/zfs/zpool.cache"],
+        mnttab.iter().any(|m| m.2 == "zfs"),
+    );
+    let sources = backup_sources(sys, &mounts_json, &mut zfs, &mnttab);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)
@@ -227,15 +358,8 @@ pub fn report(
         // pool's datasets): load mounts the pool's.
         .set("fstab", Vec::<Value>::new())
         .set("vfstab", sys.read("/etc/vfstab"))
-        .set(
-            "zfs",
-            crate::report::zfs_section(
-                sys,
-                &member_refs,
-                &["/etc/zfs/zpool.cache"],
-                mnttab.iter().any(|m| m.2 == "zfs"),
-            ),
-        );
+        .set("zfs", zfs)
+        .set_some("backup_sources", sources);
     let boot = Obj::new()
         .set(
             "loader",
@@ -374,6 +498,109 @@ Size: 1000.20GB <1000204886016 bytes>\n";
             vec![("c5t0d0".into(), "/dev/rdsk/c5t0d0p0".into(), 1_048_576)]
         );
         assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    }
+
+    /// `diskinfo -Hp`'s listings in turn (the last one over and over), and
+    /// iostat's; devfsadm says nothing.  `asked` counts diskinfo's runs.
+    struct Listings {
+        diskinfo: Vec<String>,
+        iostat: Option<String>,
+        asked: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::sys::Runner for Listings {
+        fn run(&self, prog: &str, _: &[&str]) -> Option<String> {
+            match prog {
+                "diskinfo" => {
+                    let n = self.asked.replace(self.asked.get() + 1);
+                    self.diskinfo
+                        .get(n)
+                        .or_else(|| self.diskinfo.last())
+                        .cloned()
+                }
+                "iostat" => self.iostat.clone(),
+                _ => None,
+            }
+        }
+    }
+
+    /// The disks' names and sizes, the warnings, and diskinfo's runs, when
+    /// diskinfo lists LISTS in turn (names and sizes), and iostat IOSTAT.
+    fn listed(
+        lists: &[&[(&str, u64)]],
+        iostat: Option<String>,
+    ) -> (Vec<(String, u64)>, Vec<String>, usize) {
+        let asked = std::rc::Rc::default();
+        let r = Listings {
+            diskinfo: lists
+                .iter()
+                .map(|l| {
+                    l.iter()
+                        .map(|(n, s)| format!("-\t{n}\tVirtio\tBlock Device\t{s}\tno\tno\n"))
+                        .collect()
+                })
+                .collect(),
+            iostat,
+            asked: std::rc::Rc::clone(&asked),
+        };
+        let s = Sys::new("/", Box::new(r), true);
+        let d = disks(&s).into_iter().map(|d| (d.name, d.size)).collect();
+        (d, s.warnings(), asked.get())
+    }
+
+    const GIB16: u64 = 17_179_869_184;
+
+    /// A disk listed twice (oi2610, 2026-12-02) is one, its first line's
+    /// place and size kept: diskinfo's lines and iostat's.
+    #[test]
+    fn a_disk_listed_twice_is_one() {
+        let (b, a): ((&str, u64), (&str, u64)) = (("c2t0d0", GIB16), ("c1t0d0", 1_048_576));
+        assert_eq!(
+            listed(&[&[b, a, b]], None),
+            (vec![(b.0.into(), b.1), (a.0.into(), a.1)], vec![], 2)
+        );
+        let (d, w, _) = listed(&[], Some(format!("{IOSTAT_EN}{IOSTAT_EN}")));
+        assert_eq!(
+            d,
+            vec![
+                ("c2t0d0".into(), GIB16),
+                ("c3t0d0".into(), 1_000_204_886_016)
+            ]
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].ends_with("the disks are `iostat -En`'s"), "{w:?}");
+    }
+
+    /// Two sizes for one name: the first, with a warning.
+    #[test]
+    fn a_disk_listed_with_two_sizes_is_said() {
+        assert_eq!(
+            listed(&[&[("c2t0d0", GIB16), ("c2t0d0", 1_048_576)]], None),
+            (
+                vec![("c2t0d0".into(), GIB16)],
+                vec![
+                    "c2t0d0: listed twice, with 17179869184 and 1048576 bytes: taken to have 17179869184"
+                        .into()
+                ],
+                2
+            )
+        );
+    }
+
+    /// diskinfo asked again: a listing that only repeats a disk is no
+    /// longer one, and one that has a disk more is, though the one before
+    /// had as many lines.
+    #[test]
+    fn a_repeat_is_no_disk_found() {
+        let (a, b) = (("c2t0d0", GIB16), ("c3t0d0", GIB16));
+        assert_eq!(
+            listed(&[&[a], &[a, a], &[a, b]], None),
+            (vec![(a.0.into(), a.1)], vec![], 2)
+        );
+        assert_eq!(
+            listed(&[&[a, a], &[a, b]], None),
+            (vec![(a.0.into(), a.1), (b.0.into(), b.1)], vec![], 3)
+        );
     }
 
     /// No prtconf: the firmware is unknown, not bios, with a warning (load

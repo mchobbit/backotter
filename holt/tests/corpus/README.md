@@ -262,6 +262,7 @@ they are.  oi2610's golden plan makes the dump volume empty, mounts
 /var after /, and runs only `bootadm update-archive` at boot (the ESP came
 back with the table); oi2610-bios's mounts its legacy boot environment
 with `mount -F zfs` and puts back gptzfsboot with `installboot`.
+(oi2610's dump is a newer one since 2026-12-03, below.)
 omnios60 and omnios60-mirror (`make-omnios.sh r151060` and
 `--rpool-mirror r151060`: OmniOS r151060's cloud image, BIOS, as omnios58
 and omnios58-mirror but a release with illumos 18322's virtio notify fix;
@@ -270,12 +271,30 @@ their first HoltTest2 PASS, run `t2h-20261127T2230-6abb` on chopin, dumped
 by bko-holt 0.2.6, the images the same as the run recorded.  Their golden
 plans differ from omnios58's and omnios58-mirror's in the boot
 environments: the booted `omnios-r151060` has mountpoint=legacy (the first
-vm-update's `pkg update` left `omnios-r151060-backup-1` beside it, an
-empty plain dataset in the plan), so it is mounted with `mount -F zfs`, as
-oi2610-bios's is.  (A first build failed with "left in the redacted dump's
-plan": its CARGO_TARGET_DIR held the guest's name, which the plan's
-write-table line names; build into a directory named after no guest.)
+vm-update's `pkg update` left `omnios-r151060-backup-1` beside it), so it
+is mounted with `mount -F zfs`, as oi2610-bios's is.  (A first build failed
+with "left in the redacted dump's plan": its CARGO_TARGET_DIR held the
+guest's name, which the plan's write-table line names; build into a directory
+named after no guest.)
 omnios58 and omnios58-mirror stay as fixtures.
+oi2610, omnios60 and omnios60-mirror were dumped again on 2026-12-03, with the
+inactive boot environments (docs/design/openindiana.md, FO3), and replaced
+their dumps of 2026-11-14 and 2026-11-27: from their HoltTest1 runs on chopin,
+all PASS, oi2610's `fo3e`, the other two's `fo3b`, the images the same as the
+runs recorded (oi2610's updated twice since the older dump).  FO3's illumos
+bko-holt 0.2.6 dumped them (sha256 `96f708f8...` for `fo3e`; `989b3944...`,
+from before it listed `diskinfo`'s disks once each, for `fo3b`).  They are the
+first illumos dumps with `storage.backup_sources`: the mounted datasets, and
+each dataset of the boot environments that aren't booted, at
+`/var/run/bko-be/NAME`: `omnios-r151060-backup-1` (a clone of the booted one's
+snapshot), and oi2610's `openindiana` and `openindiana-2026:11:16`, each with
+its own /var, all clones of the booted `openindiana-2026:12:02`'s snapshots.
+Their golden plans mount each of those with `bko-holt zfs-mount` in the mount
+stage and again before the restore, restore into them alone of what a backup
+has under /var/run/bko-be, unmount them in the boot stage, make no clones
+(full copies: the note says about 811 MiB more for both OmniOS ones, 2.1 GiB
+for oi2610), and set bootfs to the booted one.  omnios58, omnios58-mirror and
+oi2610-bios stay dumps from before boot environments had sources.
 proxmox9 (`make-proxmox.sh proxmox9`: Proxmox VE 9.2 from
 `proxmox-ve_9.2-1.iso` by its automated installer, ZFS `raid0`; UEFI with
 Secure Boot off, GPT with a BIOS boot partition, a 512 MiB ESP that nothing
@@ -976,7 +995,18 @@ with 126 of its 131, copland with 121 of its 126, cage with 118 of its 123,
 czerny with 116 of its 121, choubox with 94 of its 98, the Mac with the git
 e-mail, 0 findings (their plans scanned on the Mac too); the same sha256 from
 both builds (src.json `deee1d02...` and `d9b9960d...`, index.tsv
-`10fd27fc...`).
+`10fd27fc...`).  So did oi2610, omnios60 and omnios60-mirror (2026-12-03),
+collected with `--records` naming only the runs above and built twice from
+a private directory on chopin (/bkoscratch/oi-fo3-s4, the holt build in its
+RAM disk): chopin with 126 of its 131 strings and the raw dumps'
+identifiers, cinqcent with 127 of its 132, cage with 118 of its 123, czerny
+with 116 of its 121, choubox with 94 of its 98 (copland was out of reach),
+the Mac with the git e-mail, 0 findings.  Outside the boot code, only UUIDs
+(the boot environments' among them, in the properties and in `beadm list`),
+GUIDs and hostnames had been replaced; the BEs' names stay, release names
+and dates that identify no machine.  The same sha256 from both builds
+(src.json `74ee9a50...`, `83f8e2b7...` and
+`2fa9b2e2...`, the rows' index.tsv `8dda98a3...`).
 
 ## The golden plans
 
@@ -1021,7 +1051,9 @@ the plan's mount stage mounts at /mnt/bko-target (a `zfs mount` counts by its
 dataset's mountpoint).  Load builds its tree from fstab, `dump` from the
 running mounts, so this holds the two rules together.  The older dumps have
 no `backup_sources` and are passed over; kinoite44's, chimera-uefi's,
-chimera-zfs's, gentoo's and gentoo-systemd's have it.
+chimera-zfs's, gentoo's and gentoo-systemd's have it, and so do oi2610's,
+omnios60's and omnios60-mirror's, with illumos' inactive boot environments
+(`golden_backup_sources_of_illumos_bes`).
 `golden_backup_sources_check` is its synthetic test.
 
 ```

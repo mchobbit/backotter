@@ -1597,15 +1597,19 @@ fn golden_invariant_write_table_ids() {
 // ---- backup_sources against load's mounts ----
 
 /// The mount points the plan's mount stage builds under the target: a
-/// mount's last operand, or a `zfs mount` dataset's mountpoint, as a path
-/// from the target's root ("/" for the target itself).
+/// mount's (or illumos' `bko-holt zfs-mount`'s) last operand, or a `zfs
+/// mount` dataset's mountpoint, as a path from the target's root ("/" for
+/// the target itself).
 fn planned_mount_points(dump: &Value, p: &Planned) -> Vec<String> {
     let ds = datasets(dump);
     let mut out = Vec::new();
     for s in Sections::of(&p.out).steps("mount") {
         for c in commands(&s.cmd) {
             let pr = prog(&c[0]);
-            if (pr == "mount" || pr.starts_with("mount_") || pr == "redoxfs") && c.len() >= 3 {
+            let helper = pr == "bko-holt" && c.get(1).is_some_and(|w| w == "zfs-mount");
+            if (pr == "mount" || pr.starts_with("mount_") || pr == "redoxfs" || helper)
+                && c.len() >= 3
+            {
                 let last = c.last().map_or("", String::as_str);
                 if last == TARGET {
                     out.push("/".to_string());
@@ -1743,6 +1747,45 @@ fn golden_backup_sources_are_loads_mounts() {
         "backup_sources and load's mount stage disagree:\n{}",
         bad.join("\n")
     );
+}
+
+/// The same of illumos' inactive boot environments: each dump that lists
+/// some (omnios60's, its mirror's and oi2610's) mounts each of their
+/// datasets by `bko-holt zfs-mount`, and none is left out unseen.
+#[test]
+fn golden_backup_sources_of_illumos_bes() {
+    for (guest, n) in [("omnios60", 1), ("omnios60-mirror", 1), ("oi2610", 4)] {
+        let text = std::fs::read_to_string(corpus_dir().join(guest).join("src.json")).unwrap();
+        let dump = json::parse(&text).unwrap();
+        let p = common::plan(&text, 0).unwrap();
+        assert_eq!(p.code, 0, "{guest}: {}", p.out);
+        assert_eq!(
+            backup_sources_differences(&dump, &p),
+            Some(vec![]),
+            "{guest}"
+        );
+        let src = dump.at(&["storage", "backup_sources"]).unwrap();
+        let bes: Vec<(&str, &str)> = src
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("mount").is_some())
+            .map(|e| (str_at(e, "source").unwrap(), str_at(e, "path").unwrap()))
+            .collect();
+        assert_eq!(bes.len(), n, "{guest}: {bes:?}");
+        for (ds, at) in bes {
+            let line = format!("bko-holt zfs-mount {ds} {TARGET}{at}\n");
+            assert!(p.out.contains(&line), "{guest}: {line}{}", p.out);
+            // The plan without it: named and not mounted.
+            assert_eq!(
+                backup_sources_differences(&dump, &edit(&p, &line, "")),
+                Some(vec![format!(
+                    "backup_sources' {at} is mounted at no {TARGET}{at} by the mount stage"
+                )]),
+                "{guest}"
+            );
+        }
+    }
 }
 
 #[test]

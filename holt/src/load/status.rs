@@ -173,16 +173,28 @@ fn uuid_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<String> {
 }
 
 /// The mount points of the tree still to mount, of UNMOUNTED (those not
-/// mounted now): the inactive boot environments' under T/run/bko-be
-/// (`load/zfs_be.rs`) are the restore's only, and the boot stage unmounts
-/// them first, so once it has run (`BOOT_RAN`) they count as done.
-fn tree_unmounted(unmounted: &[String], target: &str, boot_ran: bool) -> Vec<String> {
-    let be_dir = format!("{target}{}", crate::zfs_be::BE_DIR);
+/// mounted now): the inactive boot environments' under T's `BE_DIR`
+/// (`zfs_be::be_dir`, the family's; `load/zfs_be.rs`) are the restore's only,
+/// and the boot stage unmounts them first, so once it has run (`BOOT_RAN`)
+/// they count as done.
+fn tree_unmounted(
+    unmounted: &[String],
+    target: &str,
+    be_dir: Option<&str>,
+    boot_ran: bool,
+) -> Vec<String> {
     unmounted
         .iter()
-        .filter(|p| !(boot_ran && (**p == be_dir || p.starts_with(&format!("{be_dir}/")))))
+        .filter(|p| !(boot_ran && in_be_dir(p, target, be_dir)))
         .cloned()
         .collect()
+}
+
+/// Whether the mount point P is under T's `BE_DIR`.
+fn in_be_dir(p: &str, target: &str, be_dir: Option<&str>) -> bool {
+    be_dir
+        .and_then(|d| p.strip_prefix(target)?.strip_prefix(d))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub fn rows(
@@ -354,8 +366,23 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         .filter(|p| !mounted.contains(&p.as_str()))
         .cloned()
         .collect();
-    let unmounted = tree_unmounted(&unmounted_all, &opts.target, sys.exists(&boot_marker()));
-    let total = built.mount_points.len();
+    let be_dir = crate::zfs_be::be_dir(fam);
+    // illumos' restore stage mounts them itself where they aren't, and its
+    // boot stage unmounts them before commands that can fail: they're no
+    // part of the mount stage's row, which would want it run again, and
+    // `zfs mount` refuses what's mounted.
+    let bes_apart = fam == Some(Family::Illumos);
+    let unmounted = tree_unmounted(
+        &unmounted_all,
+        &opts.target,
+        be_dir,
+        bes_apart || sys.exists(&boot_marker()),
+    );
+    let total = built
+        .mount_points
+        .iter()
+        .filter(|p| !(bes_apart && in_be_dir(p, &opts.target, be_dir)))
+        .count();
     out.push((
         Stage::Mount,
         tally(total - unmounted.len(), total),
@@ -446,7 +473,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // carrying the source's UUID.
     // (An OpenBSD softraid volume stays attached after close, as
     // other/softraid.rs says: its partitions don't count as open.)
-    let open = unmounted_all.len() < total
+    let open = unmounted_all.len() < built.mount_points.len()
         || built.made.iter().any(|(_, n)| {
             !crate::other::softraid::is_volume_node(n)
                 && sys.exists(&crate::other::node_path(sys, n))
@@ -1102,7 +1129,8 @@ mod tests {
     }
 
     /// tn6-3: the boot stage unmounts the inactive BEs it restored; after
-    /// it they don't make the tree look unmounted (before, they do).
+    /// it they don't make the tree look unmounted (before, they do).  Each
+    /// family's own directory only: none where there are no BE sources.
     #[test]
     fn restored_bes_unmounted_by_the_boot_stage() {
         let t = "/mnt/bko-target";
@@ -1111,15 +1139,26 @@ mod tests {
             format!("{t}/run/bko-be/25.10.6/usr"),
             format!("{t}/run/bko-bed"),
         ];
-        assert_eq!(tree_unmounted(&gone, t, false), gone);
+        let linux = crate::zfs_be::be_dir(None);
+        assert_eq!(tree_unmounted(&gone, t, linux, false), gone);
         assert_eq!(
-            tree_unmounted(&gone, t, true),
+            tree_unmounted(&gone, t, linux, true),
             vec![format!("{t}/run/bko-bed")]
         );
         assert_eq!(
-            tree_unmounted(&[format!("{t}/usr")], t, true),
+            tree_unmounted(&[format!("{t}/usr")], t, linux, true),
             vec![format!("{t}/usr")]
         );
+        let illumos = crate::zfs_be::be_dir(Some(Family::Illumos));
+        let oi = vec![
+            format!("{t}/var/run/bko-be/openindiana"),
+            format!("{t}/var/run/bko-be/openindiana/var"),
+            format!("{t}/var/run/bko-bed"),
+        ];
+        assert_eq!(tree_unmounted(&oi, t, illumos, false), oi);
+        assert_eq!(tree_unmounted(&oi, t, illumos, true), oi[2..].to_vec());
+        assert_eq!(tree_unmounted(&gone, t, illumos, true), gone);
+        assert_eq!(tree_unmounted(&gone, t, None, true), gone);
     }
 
     #[test]

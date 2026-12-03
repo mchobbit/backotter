@@ -70,6 +70,13 @@ Haiku; Redox and Sculpt OS from Linux):
   caller bind-mounts DIR at `TREE/.bko-holt/rawpart` while it backs up
   TREE.  load writes the images back (`raw-write --size --sha256`), zeros
   an empty slot, and leaves `/.bko-holt/rawpart` out of the tree.
+- `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; `src/load/zfsmount.rs`)
+  mounts a ZFS dataset at DIR whatever its mountpoint says, which illumos'
+  own `mount -F zfs` does for legacy ones only, and changes no property:
+  how a backup (`-r`: read-only, no devices, setuid or exec) and load reach
+  the boot environments that aren't booted.  `umount DIR` takes it off.  A
+  dataset already at DIR is success; one mounted elsewhere, or anything else
+  at DIR, an error.  Without `-r` it refuses under `BKO_HOLT_NO_COMMIT`.
 
 ```
 sudo bko-holt dump > layout.json
@@ -243,6 +250,17 @@ hand, then `--only boot`.
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
   prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
   first looks for every image in the snapshot.
+  Any other without a `from` (ABRoot's other root, the datasets of a ZFS
+  boot environment that isn't booted) is mounted at `path` for the backup as
+  its `mount` says, read-only: by its `command` where it has one.
+- On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
+  of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run
+  the dump; then for each of the latter, parents first, `mkdir -p PATH` and
+  run its `mount.command` (`bko-holt zfs-mount -r DATASET PATH`), or without
+  one `mount -F zfs -o OPTIONS DEVICE PATH`; back up; unmount deepest first.
+  A boot environment mounted elsewhere has no source (the dump warns), and
+  the dump records the datasets of every one that isn't booted as not
+  mounted.  Zones' boot environments that aren't mounted have none either.
 - `storage.dm_devices`' `raw_volume` (`src/qubes.rs`): an LV whose bytes the
   backup takes (`image`, `why`).  With `activated`, the LV wasn't active
   (Proxmox's stopped guests, whose autoactivation is off): `dump` activated
@@ -290,6 +308,25 @@ writes its log with /var/log's SELinux label, and puts the atimes back
 (`src/load/ostree.rs`).  Version 1 refuses composefs `verity` or `signed`,
 required fs-verity, BIOS boot, LUKS, LVM, and an fstab without `/` or
 without a separate /boot.
+
+On illumos, the boot environments that aren't booted come back from their
+backup sources: each mounted at `/var/run/bko-be/NAME` under the target for
+the restore (`zfs-mount`, or `mount -F zfs` for a legacy one), and unmounted
+first by the boot stage, which warns of one the backup held nothing for and
+removes the mount points.  They are full copies, not clones, and no snapshot
+is remade; plan says how much more room that takes, and refuses it where it
+clearly doesn't fit.  What a backup has under `/var/run/bko-be` is restored
+only into the boot environments mounted there, whatever the layout given says
+of them, and the restore stage mounts again what the boot stage has unmounted.
+A bko-holt (or rescue image) from before this knows none of it: with a backup
+that has them, it puts their files into the booted one's own `/var/run/bko-be`,
+gigabytes that its tmpfs hides, so restore such a backup with a newer one.
+`--no-inactive-bes` (at every stage) leaves them out of
+the restore: they come back empty, as one does that the dump has no source
+for (mounted elsewhere or locked then, or an older dump).  When the bootfs
+isn't the booted one (`pkg update` or `beadm activate`, not rebooted yet),
+format makes the booted one the bootfs, and the boot stage the other again
+once it has seen its files there.
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with

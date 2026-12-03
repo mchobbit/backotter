@@ -592,6 +592,19 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             "the source's pool zroot imported from all its disks (ONLINE, 2 of 2 disks)": "backup-mount",
             "dump of the restored disks: x": "restored-dump",
             "the decoy changed (logs/edges-before.txt, edges-end.txt)": "decoy",
+            # illumos' inactive boot environments: a check's PASS and FAIL lines, one need.
+            "old boot environment activated and booted (oi-1): / is r/ROOT/oi-1, illumos-x, beadm's flags, bootfs and boot state as on the source (0 services down on both)": "old-be-boot",
+            "old boot environment activated and booted (oi-1): not as on the source: < x": "old-be-boot",
+            "old boot environment activated and booted (oi-1): no SSH after the restored disk's reboot (logs/restored-serial.log)": "old-be-boot",
+            "old boot environment activated (oi-1): beadm's flags and bootfs aren't the source's: < x": "old-be-boot",
+            "activation pending on the source: the restored disk boots r/ROOT/oi-1, its bootfs (x)": "pending-be-boot",
+            "activation pending on the source: its services aren't the source's: x": "pending-be-boot",
+            "the restored /var/run, under its tmpfs: empty, its mode, owner and time the backup's": "be-var-run",
+            "the restored /var/run, under its tmpfs: want d 755 0 3 0 and nothing in it, it has x": "be-var-run",
+            "the boot environments' datasets (judge.py bes): DIFF x": "be-datasets",
+            "mtree: boot environment oi-1: 2 differences: x": "fsmeta",
+            "boot state: source x, restored y": "boot-state",
+            "boot state as the source's (0 services down on both)": "boot-state",
             "something new: odd": "other:something-new",
         }
         for text, want in cases.items():

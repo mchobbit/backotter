@@ -55,7 +55,8 @@
       "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh"],
       "judge": ["testvm/holttest1d/judge.py"],
       "per_guest": {
-        "testvm/console-boot.py": "guests with a CONSOLE_KEY: a loader that asks for the GELI passphrase on the serial console (freebsd15-geli)"
+        "testvm/console-boot.py": "guests with a CONSOLE_KEY: a loader that asks for the GELI passphrase on the serial console (freebsd15-geli)",
+        "testvm/holttest1d/ht1-illumos-be.sh": "the illumos guests: ht1-bsd.sh sources it for them alone (their inactive boot environments, docs/design/openindiana.md FO3)"
       },
       "variants": {
         "img": {"replace": ["bins"], "bins_from_image": true, "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
@@ -195,10 +196,10 @@
                  "notes": "its one-time rescuer is made per host; its cells go to the hosts that hold it (plan.py holt_prep, img-speed.md F11)"},
     "dragonfly6": {"kind": "bsd", "plat": "dragonfly", "rescuer": ["dragonfly6-newfsid.qcow2"],
                    "notes": "its one-time rescuer, made once on Cinqcent, is copied to every host; its cells go to the hosts that hold it (plan.py holt_prep, img-speed.md F11)"},
-    "omnios60": {"kind": "bsd", "plat": "illumos", "rescuer": ["omnios60-reguid.qcow2"]},
-    "omnios60-mirror": {"kind": "bsd", "plat": "illumos", "rescuer": ["omnios60-reguid.qcow2"]},
-    "oi2610": {"kind": "bsd", "plat": "illumos", "firmware": "uefi", "rescuer": ["omnios60-reguid.qcow2"]},
-    "oi2610-bios": {"kind": "bsd", "plat": "illumos", "rescuer": ["omnios60-reguid.qcow2"]},
+    "omnios60": {"kind": "bsd", "plat": "illumos", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
+    "omnios60-mirror": {"kind": "bsd", "plat": "illumos", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
+    "oi2610": {"kind": "bsd", "plat": "illumos", "firmware": "uefi", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
+    "oi2610-bios": {"kind": "bsd", "plat": "illumos", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
     "haiku6": {"kind": "bsd", "plat": "haiku", "rescuer": ["haiku6"]},
     "redox": {"kind": "offline", "harness": ["testvm/redox/console.py"],
               "host_inputs": [{"path": "~/backotter-work/tools/redox/bin", "group": "rescuer"}],

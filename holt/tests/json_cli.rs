@@ -716,6 +716,46 @@ fn no_commit_stops_the_writing_helpers() {
     }
 }
 
+/// `zfs-mount` writes to no disk with -r (a backup's mount): only its
+/// read-write form refuses.  Off illumos the -r form says so.
+#[test]
+fn no_commit_stops_the_read_write_zfs_mount() {
+    let (ds, dir) = ("rpool/ROOT/be", "/var/run/bko-be/no-such");
+    let o = run(
+        &["zfs-mount", ds, dir],
+        &[("BKO_HOLT_NO_COMMIT", "1")],
+        None,
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(out(&o).is_empty(), "{}", out(&o));
+    assert_eq!(
+        err(&o),
+        "bko-holt zfs-mount: BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written\n"
+    );
+    let o = run(
+        &["zfs-mount", "-r", ds, dir],
+        &[("BKO_HOLT_NO_COMMIT", "1")],
+        None,
+    );
+    if cfg!(target_os = "illumos") {
+        assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    } else {
+        assert_eq!(o.status.code(), Some(2));
+        assert!(
+            err(&o).starts_with("bko-holt zfs-mount: illumos only"),
+            "{}",
+            err(&o)
+        );
+    }
+    assert!(!err(&o).contains("BKO_HOLT_NO_COMMIT"), "{}", err(&o));
+    let o = run(&["zfs-mount", ds], &[], None);
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(
+        err(&o),
+        "bko-holt zfs-mount: usage: bko-holt zfs-mount [-r] DATASET DIR\n"
+    );
+}
+
 #[test]
 fn json_is_refused_on_dump_and_report_bug() {
     for args in [

@@ -1,5 +1,5 @@
 # bko-holt load plan for layout.json
-# Source: host-1, OmniOS Community Edition v11 r151060d, BIOS boot with illumos, dumped 2026-11-27T23:24:16Z
+# Source: host-1, OmniOS Community Edition v11 r151060d, BIOS boot with illumos, dumped 2026-12-03T07:16:33Z
 #
 # Disks:
 #   c3t0d0 (16 GiB, Virtio Block Device) -> /dev/sdq
@@ -10,7 +10,8 @@
 #   - c3t0d0s0: the ESP, written as the source's with the partition table
 #   - c4t0d0s0: the ESP, written as the source's with the partition table
 #   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols
-#   - boot environment omnios-r151060-backup-1 (rpool/ROOT/omnios-r151060-backup-1) isn't the booted one: it comes back as an empty plain dataset (only the booted BE is restored)
+#   - ZFS: omnios-r151060-backup-1 (rpool/ROOT/omnios-r151060-backup-1) was a clone of omnios-r151060's snapshots; it comes back as a full copy (no snapshot is remade)
+#   - ZFS pool rpool: the inactive boot environments come back as full copies: about 811 MiB more than on the source
 
 # ---- partition ----
 # c3t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
@@ -44,13 +45,23 @@ mount -F zfs rpool/ROOT/omnios-r151060 /mnt/bko-target
 zfs mount -O rpool/home
 zfs mount -O rpool
 zfs mount -O rpool/home/omnios
+mkdir -p /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
+# rpool/ROOT/omnios-r151060-backup-1: an inactive boot environment's, restored from its backup source here
+bko-holt zfs-mount rpool/ROOT/omnios-r151060-backup-1 /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
 
 # ---- restore ----
+# the inactive boot environments, mounted as the mount stage did: nothing to do unless the boot stage has unmounted them since
+mkdir -p /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
+bko-holt zfs-mount rpool/ROOT/omnios-r151060-backup-1 /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
-RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
+RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '**' --glob '!/var/run/bko-be/**' --glob /var/run/bko-be/omnios-r151060-backup-1 --glob '/var/run/bko-be/omnios-r151060-backup-1/**' --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table
+# the inactive boot environments, restored: unmounted, and /mnt/bko-target/var/run/bko-be removed
+sh -c '! [ "$(zfs get -H -o value mounted rpool/ROOT/omnios-r151060-backup-1)" = yes ] || { [ -e /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1/etc ] || echo '\''warning: boot environment omnios-r151060-backup-1 came back empty: the backup holds nothing at /var/run/bko-be/omnios-r151060-backup-1'\'' >&2; umount /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1; }'
+sh -c '[ ! -d /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1 ] || rmdir /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1 || echo '\''warning: /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1 isn'\''\'\'''\''t empty, so it stays: files of a boot environment that wasn'\''\'\'''\''t mounted there are in the booted one'\''\'\'''\''s own /var/run'\'' >&2'
+sh -c '[ ! -d /mnt/bko-target/var/run/bko-be ] || { touch -r /mnt/bko-target/var/run /run/bko-holt/runref && { rmdir /mnt/bko-target/var/run/bko-be || echo '\''warning: /mnt/bko-target/var/run/bko-be isn'\''\'\'''\''t empty, so it stays: files of a boot environment that wasn'\''\'\'''\''t mounted there are in the booted one'\''\'\'''\''s own /var/run'\'' >&2; } && touch -r /run/bko-holt/runref /mnt/bko-target/var/run && rm -f /run/bko-holt/runref; }'
 # the restored system's zpool.cache names the new pool
 sh -c 'for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && zpool set cachefile=/mnt/bko-target$c rpool; done; true'
 # etc/versions/build as a fragment of itself, so OmniOS' bootadm remakes it rather than deleting it
@@ -83,4 +94,5 @@ zpool export rpool
 # golden_plans.rs: status mount /mnt/bko-target/home
 # golden_plans.rs: status mount /mnt/bko-target/rpool
 # golden_plans.rs: status mount /mnt/bko-target/home/omnios
+# golden_plans.rs: status mount /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
 # golden_plans.rs: exit 0, nothing on stderr

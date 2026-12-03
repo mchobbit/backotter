@@ -399,6 +399,8 @@ keeps today's behaviour.
   LV the user agreed to on Review.
 - `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
   coded `other`, not passed by bko-rescue yet, named by the problem's text.
+- `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
+  its notes and problems are coded `other`, and bko-rescue doesn't pass it yet.
 
 ### Standard input, output and error
 

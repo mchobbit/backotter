@@ -342,6 +342,15 @@ HT_ZIP=(src.listing dst.listing)
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-json.listing)
 # t2-only-end
 ht_require
+# illumos' inactive boot environments (README).
+if [[ $PLAT == illumos ]]; then
+    # shellcheck source=ht1-illumos-be.sh
+    . "$HERE/ht1-illumos-be.sh" || { echo "ht1-bsd: no ht1-illumos-be.sh beside $0" >&2; exit 2; }
+fi
+if [[ -n ${HT_BE_MODE:-} ]]; then
+    [[ $PLAT == illumos ]] || { echo "ht1-bsd: HT_BE_MODE: illumos guests only" >&2; exit 2; }
+    [[ $PLAT == illumos ]] && be_mode_ok || exit 2
+fi
 case ${PHASES[0]} in   # what the first phase remakes is not copied back from K
     backup)  ht_seed rescuer.qcow2 rescuer-try.qcow2 'dst-*.qcow2' decoy.qcow2 img.qcow2 tmp/ ;;
     rebuild) ht_seed 'src-*.qcow2' 'dst-*.qcow2' rescuer-try.qcow2 decoy.qcow2 img.qcow2 tmp/ ;;
@@ -914,8 +923,9 @@ geli_slot1_check() { # LAYOUT FIRST KEY GELI
 # Mounts the layout's filesystems read-only at MP, its first disk being
 # the rescuer's Nth (and so on): a shell script for the rescuer.
 mount_script() { # LAYOUT FIRST MP
-    local geli sr; geli=$(geli_provs "$1") && sr=$(sr_vols "$1") || return 1
-    HT_GELI=$geli HT_SR=$sr HT_GELI_KEY=$GELI_KEY HT_GELI_DIR=$GELI_DIR python3 - "$1" "$2" "$3" "$PLAT" "${RN[@]}" <<'PY'
+    local geli sr be=""; geli=$(geli_provs "$1") && sr=$(sr_vols "$1") || return 1
+    [[ $PLAT != illumos ]] || be=$(be_mount_lines "$1" "$3") || return 1
+    HT_BE=$be HT_GELI=$geli HT_SR=$sr HT_GELI_KEY=$GELI_KEY HT_GELI_DIR=$GELI_DIR python3 - "$1" "$2" "$3" "$PLAT" "${RN[@]}" <<'PY'
 import json, os, re, sys
 d = json.load(open(sys.argv[1])); first = int(sys.argv[2]); mp = sys.argv[3]; plat = sys.argv[4]; rn = sys.argv[5:]
 geli = [l.split() for l in os.environ.get("HT_GELI", "").splitlines() if l.strip()]
@@ -1051,7 +1061,13 @@ for p in zfs.get("imported_pools") or []:
         out.append(f"echo \"HT1-POOL {p['name']} ONLINE, $l of {nl} disks\"")
     # The root first (at MP itself, which must be empty), then the rest.
     bootfs = p["properties"].get("bootfs")
+    if plat == "illumos":
+        # (The booted one: the bootfs can be another, activated and not
+        # rebooted into.)
+        bootfs = next((m["source"] for m in d["storage"].get("mounts") or []
+                       if m.get("target") == "/" and m.get("fstype") == "zfs" and m["source"].split("/")[0] == p["name"]), bootfs)
     if bootfs and bootfs != "-":
+        be = bootfs
         # (mountpoint=legacy, as OmniOS's cloud image's boot environment:
         # the kernel mounts it at / from bootfs, zfs mount won't.)
         legacy = any(ds.get("name") == bootfs and ds.get("mountpoint") == "legacy" for ds in zfs.get("datasets") or [])
@@ -1062,7 +1078,7 @@ for p in zfs.get("imported_pools") or []:
         # canmount=noauto, mounted with it at boot), as load mounts them:
         # those mounted when the dump was made.  zfs mount -a skips them.
         kids = sorted((ds for ds in zfs.get("datasets") or []
-                       if (ds.get("name") or "").startswith(p["properties"]["bootfs"] + "/") and ds.get("canmount") == "noauto"
+                       if (ds.get("name") or "").startswith(be + "/") and ds.get("canmount") == "noauto"
                        and ds.get("mounted") == "yes" and (ds.get("mountpoint") or "").startswith("/")),
                       key=lambda ds: (ds["mountpoint"].count("/"), ds["mountpoint"]))
         for ds in kids:
@@ -1074,6 +1090,7 @@ if zfs.get("imported_pools"):
     # (Read-only, a dataset whose mount point isn't there can't mount: the
     # rest do.)
     out.append("zfs mount -a || true")
+    out += os.environ.get("HT_BE", "").splitlines()   # (illumos' inactive BEs: ht1-illumos-be.sh)
     out += released("/")
 for e in fs:
     t = {"ufs": "ufs", "msdosfs": "msdosfs"}.get(e["type"], e["type"])
@@ -1110,7 +1127,8 @@ umount_script() { # LAYOUT MP
 import json, os, sys
 d = json.load(open(sys.argv[1])); mp = sys.argv[2]; plat = sys.argv[3]
 if plat == "illumos":
-    print(f"awk '{{ print $2 }}' /etc/mnttab | awk '$0 == \"{mp}\" || index($0, \"{mp}/\") == 1' | sort -r | while read -r m; do umount -f \"$m\" 2>/dev/null; done")
+    # (A tmpfs, the BEs' at MP/var/run, may refuse a forced unmount.)
+    print(f"awk '{{ print $2 }}' /etc/mnttab | awk '$0 == \"{mp}\" || index($0, \"{mp}/\") == 1' | sort -r | while read -r m; do umount -f \"$m\" 2>/dev/null || umount \"$m\" 2>/dev/null; done")
 else:
     print(f"mount | sed -e 's/ type [^ ]* (.*//' -e 's/ (.*//' -e 's/^.* on //' | awk '$0 == \"{mp}\" || index($0, \"{mp}/\") == 1' | sort -r | while read -r m; do umount -f \"$m\"; done")
 for p in ((d["storage"].get("zfs") or {}).get("tools") or {}).get("imported_pools") or []:
@@ -1297,6 +1315,7 @@ phase_source() {
     ok "source boots"
     sshk "$gkey" "$BOOTSTATE" > "$R/logs/source-bootstate.txt" 2>&1
     sshk "$gkey" "$HEALTH" 2>&1 | grep -v 'bko-holt/load.log' > "$R/logs/source-health.txt"
+    [[ $PLAT != illumos ]] || be_pend || { vm_down "$gkey"; return; }
     put "$gkey" "$HOLT" /tmp/bko-holt
     if sshk "$gkey" /tmp/bko-holt dump > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
         ok "dump on the live source"
@@ -1305,6 +1324,7 @@ phase_source() {
     fi
     sshk "$gkey" "rm -f /tmp/bko-holt"
     vm_down "$gkey"
+    [[ $PLAT != illumos ]] || be_boot_source
 }
 
 # BACKUP_STATE: "failed" from the backup phase's start until rustic-bko's
@@ -1342,12 +1362,14 @@ phase_backup() {
     put "$rkey" "$RUSTIC" $RH/rustic-bko
     head -c 24 /dev/urandom | base64 > "$R/repo-password"
     put "$rkey" "$R/repo-password" $RH/repo-password
+    [[ $PLAT != illumos ]] || be_holt_put "$rkey" || { harness "rescuer setup (bko-holt into the backup's rescuer, for its zfs-mount)"; vm_down "$rkey"; return; }
     mount_script "$R/dumps/src.json" 1 /mnt/src > "$R/logs/backup-mount.sh" 2>> "$R/logs/backup-mount.log" ||
         { bad "the mount script (logs/backup-mount.log)"; vm_down "$rkey"; return; }
     if shk "$rkey" < "$R/logs/backup-mount.sh" > "$R/logs/backup-mount.log" 2>&1; then
         ok "the source mounted read-only in the rescuer"
         grep '^HT1-POOL ' "$R/logs/backup-mount.log" | while read -r _ pn rest; do ok "the source's pool $pn imported from all its disks ($rest)"; done
         grep '^HT1-SR ' "$R/logs/backup-mount.log" | while read -r _ vn rest; do ok "the source's softraid volume $vn attached with the passphrase ($rest)"; done
+        [[ $PLAT != illumos ]] || be_varrun_check source "$R/logs/backup-mount.log"
     else
         bad "mount the source read-only (logs/backup-mount.log)"; vm_down "$rkey"; return
     fi
@@ -1754,10 +1776,15 @@ phase_verify() {
                 [[ -z $geli ]] || geli_slot1_check "$R/dumps/src.json" 1 "$rkey" "$geli"
                 mount_script "$R/dumps/src.json" 1 /mnt/dst > "$R/logs/verify-mount.sh" 2> "$R/logs/verify-mount.log" ||
                     echo exit 1 > "$R/logs/verify-mount.sh"
+                if [[ $PLAT == illumos ]] && ! be_holt_put "$rkey"; then
+                    harness "rescuer setup (bko-holt into the verify's rescuer, for its zfs-mount)"
+                    echo exit 1 > "$R/logs/verify-mount.sh"
+                fi
             fi
             if shk "$rkey" < "$R/logs/verify-mount.sh" > "$R/logs/verify-mount.log" 2>&1; then
                 grep '^HT1-POOL ' "$R/logs/verify-mount.log" | while read -r _ pn rest; do ok "the restored pool $pn imported from all its disks ($rest)"; done
                 grep '^HT1-SR ' "$R/logs/verify-mount.log" | while read -r _ vn rest; do ok "the restored softraid volume $vn attached with the passphrase load gave it ($rest)"; done
+                [[ $PLAT != illumos ]] || be_varrun_check restored "$R/logs/verify-mount.log"
                 if [[ ! -s $R/src.listing ]]; then
                     # No listing of the source to compare with (the backup's FAIL
                     # says why): mtree -f on an empty spec reads the whole
@@ -1770,6 +1797,7 @@ phase_verify() {
                 else
                     if [[ $PLAT == illumos ]]; then
                         diff "$R/src.listing" "$R/dst.listing" | sed -n 's/^< /missing: /p; s/^> /extra: /p' > "$R/logs/fsmeta-compare.txt"
+                        be_tree_judge
                     elif [[ $PLAT == haiku ]]; then
                         TMO=3600 sshk "$rkey" "$(list_tree /mnt/dst)" > "$R/dst.listing" 2>/dev/null
                         diff "$R/src.listing" "$R/dst.listing" | sed -n 's/^< /missing: /p; s/^> /extra: /p' > "$R/logs/fsmeta-compare.txt"
@@ -1801,6 +1829,7 @@ phase_verify() {
     local wrc; vm_wait "$gkey" "$R/logs/restored-serial.log"; wrc=$?
     if ((wrc != 0)); then bad "the restored disk boots by itself ($(wait_why $wrc); logs/restored-serial.log)"; vm_down "$gkey"; return; fi
     ok "the restored disk boots by itself, SSH with the guest's key"
+    if [[ $PLAT == illumos && -n ${HT_BE_MODE:-} ]]; then be_pending_restored; vm_down "$gkey"; return; fi
     # (softraid: SSH answering means /boot took the passphrase load gave the
     # volume.)  Each volume as the source had it: its device, CRYPTO, on its
     # chunk, by bioctl in the restored system.
@@ -1881,6 +1910,7 @@ phase_verify() {
     # t2-only-end
     put "$gkey" "$HOLT" /tmp/bko-holt
     sshk "$gkey" /tmp/bko-holt dump > "$R/dumps/restored.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system: $(tail -1 "$R/logs/restored-dump.err")"
+    [[ $PLAT != illumos ]] || be_boot_restored
     vm_down "$gkey"
     local grow=(); [[ $VARIANT == bigger ]] && grow=(--grow $((1 << 30)))
     if python3 "$HERE/judge.py" "${grow[@]}" "$R/dumps/src.json" "$R/dumps/restored.json" > "$R/logs/judge.txt" 2>&1; then
@@ -1888,6 +1918,7 @@ phase_verify() {
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"
     fi
+    [[ $PLAT != illumos ]] || be_judge
     # t2-only: json
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_verify
     # t2-only-end
@@ -1895,8 +1926,9 @@ phase_verify() {
 
 say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ((IMG)) && say "rebuilt in the rescue image $IMG_PIN/rescuer.img (+img)"
-if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" "$HERE/img-boot.d/$PLAT.json" "$T/../stick/boot-test.py"
-else ht_manifest "$rimg"; fi
+be_sh=(); [[ $PLAT != illumos ]] || be_sh=("$HERE/ht1-illumos-be.sh")
+if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" "$HERE/img-boot.d/$PLAT.json" "$T/../stick/boot-test.py" "${be_sh[@]}"
+else ht_manifest "$rimg" "${be_sh[@]}"; fi
 for p in "${PHASES[@]}"; do ht_phase_start "$p"; "phase_$p"; ht_phase_end "$p"; done
 # t2-only: json
 [[ -z $JSON_RUN ]] || json_done

@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 /// datasets, `crate::zfs_be`) has no `from`: its `mount` says
 /// how a backup mounts it at `path` (read-only) for the backup, and `note`
 /// says so in words.  `mount` and `note` are in the JSON only when set.
+/// (The raw volumes and partitions, `crate::qubes` and `crate::rawpart`,
+/// are JSON of their own in the list: neither `from` nor `mount`.)
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackupSource {
     pub path: String,
@@ -25,12 +27,18 @@ pub struct BackupSource {
 }
 
 /// The mount a backup makes for a `BackupSource` without a `from`:
-/// `mount -t FSTYPE -o OPTIONS DEVICE PATH`.
+/// `mount -t FSTYPE -o OPTIONS DEVICE PATH` (`mount -F` on illumos), unless
+/// `command` has it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MountHint {
     pub device: String,
     pub fstype: String,
     pub options: String,
+    /// The whole command (`bko-holt zfs-mount -r DATASET PATH`), where the
+    /// system's mount won't do it: an illumos boot environment's dataset
+    /// whose mountpoint isn't `legacy` (`crate::load::zfsmount`).  In the
+    /// JSON only when set.
+    pub command: Option<Vec<String>>,
 }
 
 impl BackupSource {
@@ -49,6 +57,7 @@ impl BackupSource {
                         .set("device", m.device.as_str())
                         .set("fstype", m.fstype.as_str())
                         .set("options", m.options.as_str())
+                        .set_some("command", m.command.clone())
                         .build()
                 }),
             )

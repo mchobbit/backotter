@@ -602,6 +602,7 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
                     device: hint_dev,
                     fstype: fstype.clone(),
                     options: crate::abroot::ro_options(&fstype),
+                    command: None,
                 }),
                 note: Some(format!(
                     "{SOURCE_NOTE}{}",

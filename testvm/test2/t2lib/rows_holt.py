@@ -63,7 +63,7 @@ ALL_PHASES = ["source", "backup", "rebuild", "verify"]
 # (HT_STALL_*: the watchdog's limits, ht1-lib.sh; any HT_STALL_MIN, 0 too, is another than a
 # plain run's 30 and 45 min.)
 DEBUG_ENV = ("HT_QUICK", "HT_THROUGH", "HT_KEEP", "HT_FAIL_AT", "HT_RESCUER", "HT_RESCUER_IMG",
-             "HT_LIMIT_KIB", "HT_FREE_KIB", "HT_NVRAM",
+             "HT_LIMIT_KIB", "HT_FREE_KIB", "HT_NVRAM", "HT_BE_MODE",
              "HT_STALL_MIN", "HT_STALL_SEC", "HT_STALL_TICK", "HT_STALL_CPU")
 # The same for one value only: HT_BOOT_EACH_DISK=0 turns the boot of each disk alone off (=1
 # only adds it, on a source of one ESP: a plain run's checks and more).
@@ -240,6 +240,11 @@ NEEDS = [
     (r"the restored pool \S+ imported", "verify-pool"),
     (r"the restored disk boots by itself", "boots-by-itself"),
     (r"restored arrays", "degraded-arrays"),
+    # illumos' inactive boot environments (ht1-illumos-be.sh; a PASS of the first says "boot state").
+    (r"old boot environment activated", "old-be-boot"),
+    (r"activation pending on the source", "pending-be-boot"),
+    (r"the restored /var/run", "be-var-run"),
+    (r"the boot environments' datasets", "be-datasets"),
     (r"boot state", "boot-state"),
     (r"health: ", "health"),
     (r"dump of the restored", "restored-dump"),

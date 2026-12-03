@@ -11,6 +11,8 @@
 # freebsd15-geli-bios (ZFS root on GELI, onetime swap) and
 # freebsd15-geli-ufs (UFS root on GELI with key slot 1, and /data on a
 # provider a key file alone opens, that key file on the encrypted root).
+# ht1-illumos-be.sh, its part for illumos' inactive boot environments, is a
+# file of functions and is sourced; its layouts are at the end.
 # One "ok" or "FAIL" line a case; exit 1 if any case FAILs.
 set -uo pipefail
 HERE=$(dirname "$(realpath "$0")")
@@ -501,6 +503,313 @@ rk ""; rc=$?
 chk "rescuer_kernel: no answer passes (the disk check is next), and says so" eval '((rc == 0)) && hasx "$R/logs/rescuer-kernel.txt" "rescuer_kernel: uname -v: (no answer)"'
 chk "ht1-bsd.sh: rescuer_ready runs rescuer_kernel for illumos, before the disks" grep -qxF '        rescuer_kernel || return 1' "$BSD"
 chk "ht1-bsd.sh: the illumos rescuer is omnios60" grep -qE '^ +PLAT=illumos RG=omnios60 ' "$BSD"
+
+# ---- illumos' inactive boot environments (ht1-illumos-be.sh) ----------
+# (A file of functions only, so it is sourced.)  The layout: oi-1 booted with
+# its /var, an older BE and its inherited /var (a colon in the name), and an
+# OmniOS-like legacy one, older still.
+# shellcheck source=ht1-illumos-be.sh
+. "$HERE/ht1-illumos-be.sh"
+# shellcheck disable=SC2034  # (read by the functions sourced and eval'd)
+RN=(c0t0d0 c1t0d0 c2t0d0) RH=/root BOOTSTATE=BOOTSTATE
+mk_be() { # FILE [no: an older holt's dump, with no backup_sources]
+    python3 - "$1" "${2:-}" <<'PY'
+import json, sys
+O = "/var/run/bko-be/"
+def src(path, ds, command=True):
+    m = {"device": ds, "fstype": "zfs", "options": "ro,nodevices,nosetuid,noexec"}
+    if command:
+        m["command"] = ["bko-holt", "zfs-mount", "-r", ds, path]
+    return {"path": path, "from": None, "device": None, "fstype": "zfs", "source": ds, "subvol": None, "mount": m}
+def ds(name, mp, canmount="noauto", mounted="no"):
+    return {"name": name, "type": "filesystem", "mountpoint": mp, "canmount": canmount, "mounted": mounted}
+d = {"os": {"family": "illumos"},
+     "boot": {"boot_environments": "oi-1;u1;NR;/;9;static;30\noi-2026:11:14;u2;;;9;static;20\nomnios;u3;;;9;static;10\n"},
+     "storage": {"disks": [{"name": "c1t0d0", "partitions": [{"name": "c1t0d0s0", "content": {"type": "zfs_member"}}]}],
+                 "fstab": [],
+                 "zfs": {"tools": {
+                     "imported_pools": [{"name": "rpool", "properties": {"guid": "1", "bootfs": "rpool/ROOT/oi-1"}, "vdevs": {}}],
+                     "datasets": [ds("rpool", "/rpool", "on", "yes"), ds("rpool/ROOT/oi-1", "/", mounted="yes"), ds("rpool/ROOT/oi-1/var", "/var", mounted="yes"),
+                                  ds("rpool/ROOT/oi-2026:11:14", "/"), ds("rpool/ROOT/oi-2026:11:14/var", "/var"), ds("rpool/ROOT/omnios", "legacy")]}}}}
+if sys.argv[2] != "no":
+    # (The live mounts have no hint, and are no BE's.)
+    d["storage"]["backup_sources"] = [
+        {"path": "/", "from": "/", "device": None, "fstype": "zfs", "source": "rpool/ROOT/oi-1", "subvol": None},
+        src(O + "oi-2026:11:14/var", "rpool/ROOT/oi-2026:11:14/var"), src(O + "oi-2026:11:14", "rpool/ROOT/oi-2026:11:14"),
+        src(O + "omnios", "rpool/ROOT/omnios", False)]
+json.dump(d, open(sys.argv[1], "w"))
+PY
+}
+mk_be "$T/be.json"; mk_be "$T/be-old.json" no
+chk "be_py names: the BEs with a source, in order" \
+    eval '[[ $(be_py names "$T/be.json" | cut -f1 | tr "\n" " ") == "oi-2026:11:14 omnios " ]]'
+chk "be_py names: none in an older dump" eval '[[ -z $(be_py names "$T/be-old.json") ]]'
+chk "be_py oldest: by beadm's creation time" \
+    eval '[[ $(be_py oldest "$T/be.json") == "omnios"$'"'\t'"'"rpool/ROOT/omnios" ]]'
+chk "be_py oldest: nothing in an older dump" eval '[[ -z $(be_py oldest "$T/be-old.json") ]]'
+
+mount_script "$T/be.json" 1 /mnt/src > "$T/mount-be.sh" 2>&1
+V=/mnt/src/var/run
+chk "mount_script: illumos, what it writes parses as a shell script" sh -n "$T/mount-be.sh"
+chk "mount_script: a tmpfs at /var/run, not a ZFS dataset" hasx "$T/mount-be.sh" "mount -F tmpfs swap $V"
+chk "  no mount of a dataset named swap" no "$T/mount-be.sh" "zfs swap"
+chk "  root:sys, 755" eval 'hasx "$T/mount-be.sh" "chown root:sys $V" && hasx "$T/mount-be.sh" "chmod 755 $V"'
+chk "  after the booted system's datasets" before "$T/mount-be.sh" "^zfs mount -a" "^mount -F tmpfs"
+chk "  and its own /var" before "$T/mount-be.sh" "^zfs mount -O ht1src/ROOT/oi-1/var" "^mount -F tmpfs"
+chk "  the directory under it listed before it is hidden" before "$T/mount-be.sh" "^find $V -printf 'HT1-VARRUN " "^mount -F tmpfs"
+chk "mount_script: the BEs' directories" hasx "$T/mount-be.sh" "mkdir -p $V/bko-be/oi-2026:11:14 $V/bko-be/omnios"
+chk "  GNU touch, deepest first, to 1970" eval \
+    '[[ $(grep "touch -d" "$T/mount-be.sh" | tr "\n" "|") == "/usr/gnu/bin/touch -d @0 $V/bko-be/oi-2026:11:14|/usr/gnu/bin/touch -d @0 $V/bko-be/omnios|/usr/gnu/bin/touch -d @0 $V/bko-be|/usr/gnu/bin/touch -d @0 $V|" ]]'
+chk "  every one before the first mount on them" before "$T/mount-be.sh" "touch -d @0 $V\$" "zfs-mount|mount -F zfs"
+chk "mount_script: a / BE by the dump's command, read-only, by this script's pool" \
+    hasx "$T/mount-be.sh" "/root/bko-holt zfs-mount -r ht1src/ROOT/oi-2026:11:14 $V/bko-be/oi-2026:11:14"
+chk "  its inherited /var after it" before "$T/mount-be.sh" "zfs-mount -r .*:14 $V/bko-be/oi-2026:11:14\$" "zfs-mount -r .*:14/var $V/bko-be/oi-2026:11:14/var\$"
+chk "mount_script: a legacy BE by mount -F zfs, with the dump's options" \
+    hasx "$T/mount-be.sh" "mount -F zfs -o ro,nodevices,nosetuid,noexec ht1src/ROOT/omnios $V/bko-be/omnios"
+mount_script "$T/be-old.json" 1 /mnt/src > "$T/mount-be-old.sh" 2>&1
+chk "mount_script: an older dump's script has no tmpfs and no BE" no "$T/mount-be-old.sh" "tmpfs|bko-be|zfs-mount|HT1-VARRUN"
+chk "  and is the new one's less those lines" eval \
+    'diff <(grep -vE "/var/run|^echo .HT1-BE " "$T/mount-be.sh") "$T/mount-be-old.sh"'
+sed 's/"rpool\/ROOT\/omnios"/"tank\/ROOT\/omnios"/g' "$T/be.json" > "$T/be-tank.json"
+mount_script "$T/be-tank.json" 1 /mnt/src > "$T/mount-be-tank.sh" 2>&1
+chk "mount_script: a BE of a pool this script doesn't import stops it" has "$T/mount-be-tank.sh" "boot environment tank/ROOT/omnios: not in rpool.*; exit 1$"
+# shellcheck disable=SC2034
+PLAT=freebsd
+chk "mount_script: another system's has none of it, whatever its dump says" eval '! mount_script "$T/be.json" 1 /mnt/src | grep -qE "tmpfs|bko-be"'
+# shellcheck disable=SC2034
+PLAT=illumos
+
+# umount_script run for real on a mnttab of the BEs' mounts, with umount
+# stubbed: a tmpfs refuses -f, everything else takes it.
+printf 'x\t%s\tzfs\tdev=1\t1\n' /mnt/src /mnt/src/var /mnt/src/var/run /mnt/src/var/run/bko-be/oi-2026:11:14 /mnt/src/var/run/bko-be/oi-2026:11:14/var /mnt/src/var/run/bko-be/omnios /mnt/src2 / > "$T/mnttab"
+umount_script "$T/be.json" /mnt/src > "$T/umount-be.sh" 2>&1
+{ echo 'umount() { if [ "$1" = -f ]; then [ "$2" != /mnt/src/var/run ] || return 1; shift; fi; echo "$1"; }'
+  sed -n "s#/etc/mnttab#$T/mnttab#p" "$T/umount-be.sh"; } > "$T/umount-run.sh"
+chk "umount_script: all of them, the deepest first, the tmpfs after its BEs without -f" eval \
+    '[[ $(bash "$T/umount-run.sh" | tr "\n" " ") == "/mnt/src/var/run/bko-be/omnios /mnt/src/var/run/bko-be/oi-2026:11:14/var /mnt/src/var/run/bko-be/oi-2026:11:14 /mnt/src/var/run /mnt/src/var /mnt/src " ]]'
+chk "umount_script: then the pool's export" has "$T/umount-be.sh" "^zpool export -f ht1src"
+
+# The checks, as the driver calls them: ok, bad and say in the report.
+# shellcheck disable=SC2329,SC2317
+ok() { say "PASS $*"; }
+# shellcheck disable=SC2329,SC2317
+bad() { say "FAIL $*"; }
+mkdir -p "$R/dumps" "$R/logs"
+report() { cat "$R/report.txt"; }
+fresh() { : > "$R/report.txt"; }
+cp "$T/be-old.json" "$R/dumps/src.json"; fresh
+# shellcheck disable=SC2329,SC2317
+be_stub_put() { put() { echo "put $*" >> "$R/report.txt"; }; }; be_stub_put
+# shellcheck disable=SC2329,SC2317
+sshk() { echo "sshk $*" >> "$R/report.txt"; }
+# shellcheck disable=SC2329,SC2317
+vm_up() { echo "vm_up $*" >> "$R/report.txt"; }
+be_all() { be_holt_put k; be_varrun_check source "$T/f"; be_varrun_check restored "$T/f"; be_tree_judge; be_judge; be_boot_source; be_boot_restored; }
+chk "an older dump: nothing is put, mounted, judged or booted, nothing said" eval 'be_all && [[ ! -s $R/report.txt ]]'
+cp "$T/be.json" "$R/dumps/src.json"
+# shellcheck disable=SC2034
+HOLT=/h/bko-holt
+fresh; be_holt_put rk
+chk "be_holt_put: bko-holt into the rescuer" eval '[[ $(report) == "put rk /h/bko-holt /root/bko-holt" ]]'
+
+printf '%s\n' "x" "HT1-VARRUN d 755 0 3 0.0000000000 " "HT1-BE 2" > "$T/vr-good"
+printf '%s\n' "HT1-VARRUN d 755 0 3 0.0000000000 " "HT1-VARRUN d 755 0 0 5.0 bko-be" > "$T/vr-left"
+printf '%s\n' "HT1-VARRUN d 755 0 3 1795816513.5000000000 " > "$T/vr-time"
+printf '%s\n' "HT1-VARRUN d 700 0 0 0.0000000000 " > "$T/vr-mode"
+fresh; be_varrun_check restored "$T/vr-good"
+chk "be_varrun_check: the restored one as the backup's, empty: PASS" eval '[[ $(report) == "PASS the restored /var/run, under its tmpfs: empty"* ]]'
+for v in left time mode; do
+    fresh; be_varrun_check restored "$T/vr-$v"
+    chk "be_varrun_check: not with $v wrong" eval '[[ $(report) == "FAIL the restored /var/run"* ]]'
+done
+fresh; be_varrun_check restored "$T/f"
+chk "be_varrun_check: nor with no directory there" eval '[[ $(report) == "FAIL "*"no such directory"* ]]'
+fresh; be_varrun_check source "$T/vr-time"
+chk "be_varrun_check: the source's own time and mode are its own" eval '[[ ! -s $R/report.txt ]]'
+be_varrun_check source "$T/vr-left"
+chk "be_varrun_check: what a source has in it is a note, never a FAIL" eval '[[ $(report) == "note: the source'"'"'s /var/run under its tmpfs"*bko-be* ]]'
+
+# be_tree_judge over listings as list_tree writes them.  (H: a SHA-256.)
+H=$(printf 'a%.0s' $(seq 64))
+B=./var/run/bko-be
+be_listing() {
+    printf '%s\n' "$H  ./etc/passwd" "$H  $B/oi-2026:11:14/etc/passwd" "$H  $B/oi-2026:11:14/var/log/x y" "$H  $B/omnios/boot_archive" \
+        "d 755 0 0 1.0 ." "d 755 0 3 0.0 ./var/run" "d 755 0 0 0.0 $B" "d 755 0 0 1.0 $B/oi-2026:11:14" "d 755 0 0 1.0 $B/oi-2026:11:14/var" "d 755 0 0 1.0 $B/oi-2026:11:14/etc/versions" "d 755 0 0 1.0 $B/omnios" \
+        "f 644 0 0 9 1.0  ./etc/passwd" "f 644 0 0 9 1.0  $B/oi-2026:11:14/etc/passwd" "f 644 0 0 9 1.0  $B/oi-2026:11:14/var/log/x y" "f 644 0 0 9 1.0  $B/omnios/boot_archive" \
+        "l 777 0 0 4 1.0 usr/bin ./bin" "l 777 0 0 4 1.0 $B/omnios ./etc/link"
+}
+be_compare() { diff "$R/src.listing" "$R/dst.listing" | sed -n 's/^< /missing: /p; s/^> /extra: /p' > "$R/logs/fsmeta-compare.txt"; }
+be_listing > "$R/src.listing"; be_listing > "$R/dst.listing"; be_compare
+fresh; be_tree_judge
+chk "be_tree_judge: a PASS for each BE, with its files" eval \
+    '[[ $(report) == "PASS mtree: boot environment oi-2026:11:14: its files agree, every one of them (2 files)"$'"'\n'"'"PASS mtree: boot environment omnios: its files agree, every one of them (1 files)" ]]'
+# The booted system's lines stay for the driver's own count; a BE's are its
+# own, what EXTRA_BOOT_RE excuses in the booted system too.
+be_listing | sed -e "s#^d 755 0 0 1.0 $B/oi-2026:11:14/etc/versions#d 755 0 0 2.0 $B/oi-2026:11:14/etc/versions#" -e "s#^l 777 0 0 4 1.0 $B/omnios ./etc/link#l 777 0 0 4 1.0 $B/oi-1 ./etc/link#" -e "s#^d 755 0 3 0.0#d 755 0 3 7.0#" > "$R/dst.listing"; be_compare
+fresh; be_tree_judge
+chk "be_tree_judge: a BE's changed etc/versions is a FAIL" eval '[[ $(report | head -n 1) == "FAIL mtree: boot environment oi-2026:11:14: 2 differences: "*etc/versions*"(logs/fsmeta-compare-be.txt)" ]]'
+chk "  the other BE's is a PASS still" eval '[[ $(report | tail -n 1) == "PASS mtree: boot environment omnios: "* ]]'
+chk "  its lines go to fsmeta-compare-be.txt, out of fsmeta-compare.txt" eval \
+    '[[ $(grep -c . "$R/logs/fsmeta-compare-be.txt") == 2 && $(grep -c "etc/versions" "$R/logs/fsmeta-compare-be.txt") == 2 ]] && no "$R/logs/fsmeta-compare.txt" "etc/versions"'
+chk "  a link elsewhere whose target is a BE's path isn't a BE's, nor /var/run itself" eval \
+    '[[ $(grep -c "./etc/link" "$R/logs/fsmeta-compare.txt") == 2 && $(grep -c "./var/run\$" "$R/logs/fsmeta-compare.txt") == 2 && $(grep -c . "$R/logs/fsmeta-compare.txt") == 4 ]]'
+be_listing | grep -v "$B/omnios" > "$R/dst.listing"; be_compare
+fresh; be_tree_judge
+chk "be_tree_judge: a BE that came back empty is a FAIL" eval '[[ $(report | tail -n 1) == "FAIL mtree: boot environment omnios: 3 differences: "* ]]'
+# (A BE the backup's mount left empty is in neither listing: no difference.)
+be_listing | grep -v "$B/oi-2026:11:14/var/" > "$R/src.listing"; cp "$R/src.listing" "$R/dst.listing"; be_compare
+fresh; be_tree_judge
+chk "be_tree_judge: a BE whose /var wasn't mounted for the backup is a FAIL" eval \
+    '[[ $(report | head -n 1) == "FAIL mtree: boot environment oi-2026:11:14: the source'"'"'s listing has nothing under /var/run/bko-be/oi-2026:11:14/var: it wasn'"'"'t backed up"* ]]'
+rm -f "$R/logs/fsmeta-compare.txt"; fresh; be_tree_judge
+chk "be_tree_judge: no comparison to read is a FAIL" eval '[[ $(report) == "FAIL mtree: boot environments: not compared"* ]]'
+
+# be_judge: judge.py bes over the two dumps.
+cp "$T/be.json" "$R/dumps/restored.json"; fresh
+python3 - "$R/dumps/src.json" "$R/dumps/restored.json" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    d = json.load(open(p)); d["storage"]["mounts"] = [{"target": "/", "source": "rpool/ROOT/oi-1", "fstype": "zfs"}]
+    json.dump(d, open(p, "w"))
+PY
+be_judge
+chk "be_judge: two dumps alike pass" eval '[[ $(report) == "PASS the boot environments'"'"' datasets (judge.py bes): 3 boot environments (oi-1, oi-2026:11:14, omnios)"* ]]'
+sed -i.bak 's#rpool/ROOT/omnios", "type": "filesystem", "mountpoint": "legacy"#rpool/ROOT/omnios", "type": "filesystem", "mountpoint": "/"#' "$R/dumps/restored.json"
+fresh; be_judge
+chk "be_judge: a BE's other mountpoint is a FAIL that names it" eval '[[ $(report) == "FAIL "*"DIFF rpool/ROOT/omnios: mountpoint legacy -> /"* ]]'
+
+# The boot check: sshk stubbed as a guest (GUESTS: what it boots from after
+# the reboot, "" if it never comes back; BEADM its beadm's exit status).
+VMDOWN=0 BEADM=0
+# shellcheck disable=SC2329,SC2317
+sshk() { local c=$2
+    case $c in
+        "beadm activate 'omnios'") return "$BEADM" ;;
+        "beadm list -H"*) printf '%s\n' "flags oi-1 N" "flags omnios R" "bootfs rpool/ROOT/omnios" ;;
+        "kstat -p unix:0:system_misc:boot_time") [[ -f $T/rebooted ]] || { printf 'unix:0:system_misc:boot_time\t100\r\n'; return 0; }
+            [[ -n $GUESTS ]] || return 255
+            printf 'unix:0:system_misc:boot_time\t200\r\n' ;;
+        "nohup /usr/sbin/shutdown -y -i6 -g0 < /dev/null > /dev/null 2>&1 &") : > "$T/rebooted" ;;
+        *"uname -v"*) printf '%s\n' "root $GUESTS" "uname omnios-r1" ;;
+        BOOTSTATE) printf '%s' "$DOWN" ;;
+        *) echo "unexpected: $c" >> "$T/unexpected" ;;
+    esac
+}
+# shellcheck disable=SC2329,SC2317
+vm_down() { VMDOWN=$((VMDOWN + 1)); }
+# shellcheck disable=SC2329,SC2317
+vm_up() { printf '%s\n' "$*" > "$T/be-up"; : > "$2"; }
+# shellcheck disable=SC2329,SC2317
+be_stub_wait() { vm_wait() { return "$UPRC"; }; }; be_stub_wait
+# shellcheck disable=SC2034
+SRC=$R/src-0.qcow2 gkey=key fw=(--uefi) s_guest=(--disk-serials a) src_more=() UPRC=0 DOWN=$'down svc:/a\n'
+be_src() { rm -f "$T/rebooted"; fresh; GUESTS=$1; VMDOWN=0; be_boot_source; }
+be_dst() { rm -f "$T/rebooted"; fresh; GUESTS=$1; be_boot_restored; }
+BS=$R/logs/be-boot-source.txt
+be_src rpool/ROOT/omnios
+chk "be_boot_source: the source again, --snapshot, its disks as in the first boot" eval '[[ $(cat "$T/be-up") == "$SRC $R/logs/source-be-serial.log --snapshot --uefi --disk-serials a" ]]'
+chk "  the oldest BE booted is the baseline, a note only" eval '[[ $(report) == "note: the source boots its oldest inactive boot environment omnios"* ]] && [[ $VMDOWN == 1 ]]'
+chk "  what it saw" eval '[[ $(tr "\n" "|" < "$BS") == "flags oi-1 N|flags omnios R|bootfs rpool/ROOT/omnios|root rpool/ROOT/omnios|uname omnios-r1|down svc:/a|booted yes|" ]]'
+be_dst rpool/ROOT/omnios
+chk "be_boot_restored: as on the source: PASS" eval '[[ $(report) == "PASS old boot environment activated and booted (omnios): / is rpool/ROOT/omnios, omnios-r1,"*"(1 services down on both)" ]]'
+DOWN=$'down svc:/a\ndown svc:/b\n'; be_dst rpool/ROOT/omnios
+chk "be_boot_restored: another service down is a FAIL" eval '[[ $(report) == "FAIL old boot environment activated and booted (omnios): not as on the source: "*svc:/b* ]]'
+DOWN=$'down svc:/a\n'; be_dst rpool/ROOT/oi-1
+chk "be_boot_restored: the other BE came up: FAIL" eval '[[ $(report) == "FAIL "*"/ is rpool/ROOT/oi-1, not rpool/ROOT/omnios"* ]]'
+be_dst ""
+chk "be_boot_restored: no SSH after the reboot: FAIL" eval '[[ $(report) == "FAIL "*"no SSH after the restored disk'"'"'s reboot"* ]]'
+BEADM=1; be_dst rpool/ROOT/omnios
+chk "be_boot_restored: beadm refused: FAIL" eval '[[ $(report) == "FAIL "*"beadm activate on the restored disk"* ]]'
+JPASS=1 be_dst rpool/ROOT/omnios
+chk "be_boot_restored: not again in the json pass" eval '[[ ! -s $R/report.txt ]]'
+be_src rpool/ROOT/omnios
+chk "be_boot_source: beadm refused on the source is a note" eval '[[ $(report) == "note: harness: "*"beadm activate"* && $(cat "$BS") == "activated no" ]]'
+BEADM=0; be_dst rpool/ROOT/omnios
+chk "be_boot_restored: then it isn't tried" eval '[[ $(report) == "note: harness: the old boot environment omnios isn'"'"'t tried"* ]]'
+be_src ""
+chk "be_boot_source: no SSH after its reboot is a note, with the flags kept" eval '[[ $(report) == "note: harness: "*"no SSH"* && $(tail -n 1 "$BS") == "booted no" ]]'
+be_dst ""
+chk "be_boot_restored: then the flags and bootfs alone" eval '[[ $(report) == "PASS old boot environment activated (omnios): beadm'"'"'s flags and bootfs as on the source"* && ! -e $T/rebooted ]]'
+UPRC=1; be_src rpool/ROOT/omnios
+chk "be_boot_source: a source that doesn't come up again: a note, no baseline" eval '[[ $(report) == "note: harness: "*"its second boot: no SSH"* && ! -e $BS && $VMDOWN == 1 ]]'
+UPRC=0; be_dst rpool/ROOT/omnios
+chk "be_boot_restored: with no baseline the BE by itself" eval '[[ $(report) == "PASS old boot environment activated and booted (omnios): "*"no baseline of the source"* ]]'
+chk "the boot check runs nothing else in the guest" eval '[[ ! -e $T/unexpected ]]'
+
+# HT_BE_MODE: an activation awaiting its reboot.  The dump: oi-1 booted, the
+# bootfs the oldest BE.
+# shellcheck disable=SC2329,SC2317
+harness() { say "FAIL $*"; }
+chk "be_mode_ok: pending and pending-bare, and none" eval 'be_mode_ok && HT_BE_MODE=pending be_mode_ok && HT_BE_MODE=pending-bare be_mode_ok'
+chk "  nothing else, and not with json" eval '! HT_BE_MODE=x be_mode_ok 2>/dev/null && ! HT_BE_MODE=pending JSON_RUN=1 be_mode_ok 2>/dev/null'
+chk "be_py pending: none when the bootfs is booted" eval '[[ -z $(be_py pending "$R/dumps/src.json") ]]'
+python3 - "$T/be.json" "$T/be-pend.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["storage"]["mounts"] = [{"target": "/", "source": "rpool/ROOT/oi-1", "fstype": "zfs"}]
+d["storage"]["zfs"]["tools"]["imported_pools"][0]["properties"]["bootfs"] = "rpool/ROOT/omnios"
+json.dump(d, open(sys.argv[2], "w"))
+PY
+chk "be_py pending: the bootfs, and the booted one" eval '[[ $(be_py pending "$T/be-pend.json") == "rpool/ROOT/omnios"$'"'\t'"'"rpool/ROOT/oi-1" ]]'
+# The mount script mounts the booted one at MP, with its /var, not the bootfs.
+mount_script "$T/be-pend.json" 1 /mnt/src > "$T/mount-pend.sh" 2>&1
+chk "mount_script: an activation pending: the same mounts as without it" diff "$T/mount-be.sh" "$T/mount-pend.sh"
+HT_BE_MODE=pending-bare mount_script "$T/be-pend.json" 1 /mnt/src > "$T/mount-bare.sh" 2>&1
+chk "mount_script: pending-bare: none of the BEs' mounts" diff "$T/mount-be-old.sh" "$T/mount-bare.sh"
+chk "be_pend: nothing without HT_BE_MODE" eval 'fresh; be_pend && [[ ! -s $R/report.txt ]]'
+LIST=$'oi-1;u1;NR;/;9;static;30\r\noi-2026:11:14;u2;;;9;static;20\r\nomnios;u3;;;9;static;10\r'
+# shellcheck disable=SC2329,SC2317
+sshk() { local c=$2
+    case $c in
+        "beadm list -H") printf '%s\n' "$LIST" ;;
+        "beadm activate 'omnios'") return "$BEADM" ;;
+        *"zpool get -H -o value bootfs 'rpool'"*) echo "bootfs $GUESTS" ;;
+        *"uname -v"*) printf '%s\n' "root $GUESTS" "uname omnios-r1" ;;
+        BOOTSTATE) printf '%s' "$DOWN" ;;
+        /tmp/bko-holt) cat "$R/dumps/src.json" ;;
+        *) echo "unexpected: $c" >> "$T/unexpected" ;;
+    esac
+}
+BEADM=0; fresh
+chk "be_pend: the oldest inactive one is activated" eval 'HT_BE_MODE=pending be_pend && [[ $(report) == "note: HT_BE_MODE=pending: omnios activated on the source, and not rebooted into" ]]'
+BEADM=1; fresh
+chk "be_pend: beadm's refusal is a FAIL" eval '! HT_BE_MODE=pending be_pend && [[ $(report) == "FAIL "*"beadm activate omnios"* ]]'
+LIST='oi-1;u1;NR;/;9;static;30'; fresh
+chk "be_pend: no inactive BE is a FAIL" eval '! HT_BE_MODE=pending be_pend && [[ $(report) == "FAIL "*"no inactive boot environment"* ]]'
+cp "$T/be-pend.json" "$R/dumps/src.json"; BEADM=0 UPRC=0 DOWN=$'down svc:/a\n'
+printf 'down svc:/a\n' > "$R/logs/source-bootstate.txt"
+pend_src() { fresh; GUESTS=$1; rm -f "$BS"; HT_BE_MODE=pending be_boot_source; }
+pend_dst() { fresh; GUESTS=$2; printf '%s\n' "$3" > "$R/logs/rebuild-boot.err"; HT_BE_MODE=$1 be_pending_restored; }
+pend_src rpool/ROOT/omnios
+chk "pending: the baseline is the source's own next boot" eval '[[ $(tr "\n" "|" < "$BS") == "root rpool/ROOT/omnios|uname omnios-r1|down svc:/a|" && ! -s $R/report.txt ]]'
+pend_dst pending rpool/ROOT/omnios ""
+chk "pending: the restored disk boots the activated one: PASS, the datasets too" eval '[[ $(grep -c ^PASS "$R/report.txt") == 3 && $(grep -c ^FAIL "$R/report.txt") == 0 ]] && has "$R/report.txt" "^PASS the boot environments. datasets"'
+pend_dst pending rpool/ROOT/oi-1 ""
+chk "  the booted one: FAIL" has "$R/report.txt" "^FAIL activation pending on the source: the restored disk: / is rpool/ROOT/oi-1, bootfs rpool/ROOT/oi-1, want rpool/ROOT/omnios"
+pend_dst pending rpool/ROOT/omnios "bko-holt load: boot: warning: boot environment omnios came back empty: x"
+chk "  a warning of a whole backup: FAIL" has "$R/report.txt" "^FAIL activation pending on the source: load warns of a whole backup"
+DOWN=$'down svc:/b\n'; pend_dst pending rpool/ROOT/omnios ""
+chk "  another service down: FAIL" has "$R/report.txt" "^FAIL activation pending on the source: its services aren't the source's"
+DOWN=$'down svc:/a\n'
+WARN="bko-holt load: boot: warning: boot environment omnios (rpool/ROOT/omnios), activated on the source, didn't come back whole: the bootfs of pool rpool stays rpool/ROOT/oi-1
+bko-holt load: boot: warning: boot environment omnios came back empty: the backup holds nothing at /var/run/bko-be/omnios"
+pend_dst pending-bare rpool/ROOT/oi-1 "$WARN"
+chk "pending-bare: the restored disk boots the booted one, load warned: PASS" eval '[[ $(grep -c ^PASS "$R/report.txt") == 4 && $(grep -c ^FAIL "$R/report.txt") == 0 ]]'
+pend_dst pending-bare rpool/ROOT/oi-1 ""
+chk "  load didn't warn: FAIL, twice" eval '[[ $(grep -c "^FAIL .*load doesn.t warn" "$R/report.txt") == 2 ]]'
+pend_dst pending-bare rpool/ROOT/omnios "$WARN"
+chk "  the empty BE is the bootfs: FAIL" has "$R/report.txt" "^FAIL activation pending on the source: the restored disk: / is rpool/ROOT/omnios"
+fresh; HT_BE_MODE=pending-bare be_boot_source
+HT_BE_MODE=pending-bare be_holt_put k; HT_BE_MODE=pending-bare be_tree_judge; HT_BE_MODE=pending-bare be_varrun_check restored "$T/vr-left"
+chk "pending-bare: no baseline, no bko-holt put, no BE's own checks" eval '[[ ! -s $R/report.txt ]]'
+cp "$T/be.json" "$R/dumps/src.json"
+pend_dst pending rpool/ROOT/oi-1 ""
+chk "pending: a dump that shows no activation is a FAIL" eval '[[ $(report) == "FAIL activation pending on the source: its dump has none"* ]]'
+chk "HT_BE_MODE: nothing else is run in the guest" eval '[[ ! -e $T/unexpected ]]'
+# The driver's calls, each for illumos alone (no other system sources the file).
+chk "ht1-bsd.sh: sources ht1-illumos-be.sh for illumos only" eval '[[ $(grep -cF ". \"\$HERE/ht1-illumos-be.sh\"" "$T/bsd-code") == 1 ]] && grep -B1 -F ". \"\$HERE/ht1-illumos-be.sh\"" "$T/bsd-code" | grep -qxF "if [[ \$PLAT == illumos ]]; then"'
+chk "ht1-bsd.sh: every call is illumos'" eval '! grep -E "\bbe_[a-z_]+( |\$|\))" "$T/bsd-code" | grep -vE "PLAT (!=|==) illumos|^ +be_tree_judge\$"'
+chk "ht1-bsd.sh: be_tree_judge right after the illumos comparison, before the count" eval 'grep -A1 -F "> \"\$R/logs/fsmeta-compare.txt\"" "$T/bsd-code" | grep -qx " *be_tree_judge" && before "$T/bsd-code" "^ *be_tree_judge\$" "local diffs; diffs="'
 
 if ((nfail == 0)); then echo "ht1-bsd-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-bsd-test: $nfail of $ncase cases FAIL"

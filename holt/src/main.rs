@@ -174,6 +174,9 @@ fn main() -> ExitCode {
         Some("fat-set") => ExitCode::from(bko_holt::load::fatset::main(&args[1..])),
         Some("clear-restricting-flags") => ExitCode::from(bko_holt::load::unflag::main(&args[1..])),
         Some("log-copy") => ExitCode::from(bko_holt::load::logcopy::main(&args[1..])),
+        // Nor here: an illumos backup's (README.md) and load's mount stage's.
+        // Its read-write form refuses under BKO_HOLT_NO_COMMIT itself.
+        Some("zfs-mount") => ExitCode::from(bko_holt::load::zfsmount::main(&args[1..])),
         Some("-h" | "--help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS

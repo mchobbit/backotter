@@ -18,8 +18,8 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
 The fs form judges fsmeta.py's records of the source and the restored disk:
 every path must match but what load's boot stage writes by design (BOOT_STAGE).
 The esp form judges a Proxmox source's ESPs, which proxmox-boot-tool rebuilds
-(judge_esp).  The bes form judges a TrueNAS source's boot-pool (judge_bes), the
-zbm form a ZFSBootMenu source's boot environments, images and pool
+(judge_esp).  The bes form judges a TrueNAS source's boot-pool or an illumos
+source's root pool (judge_bes), the zbm form a ZFSBootMenu source's boot environments, images and pool
 properties, from both dumps and both fsmeta records (judge_zbm), the zbm-boot form
 the passphrase prompts of one boot of a BE (judge_zbm_boot).  The qubes
 form judges a Qubes OS source's thin snapshots, pools and raw volumes
@@ -150,7 +150,7 @@ IGNORED = [
     (r"\.content\.u64s$", "the bcachefs superblock's size, which grows with what the kernel records in it"),
     (r"\.esp_image\.", "an ESP nothing mounts, kept byte for byte for load to write back: its loader rewrites it as the system runs (AlpineBSD's)"),
     (r"\.(local_)?properties\.bootsize$", "illumos' zpool create -B property: load writes the ESP as the source's instead"),
-    (r"^_illumos\.", "illumos: a pool's GUID can't be set (zpool reguid takes no -g there), and a clone (an inactive boot environment) comes back as a plain dataset, its snapshot not being backed up"),
+    (r"^_illumos\.", "illumos: a pool's GUID can't be set (zpool reguid takes no -g there), and a clone (a boot environment) comes back as a plain dataset with files of its own, its origin snapshot not being backed up (judge.py bes holds the rest)"),
     (r"\.uuid:ufs$", "UFS's UUID (fs_id), HAMMER2's and RedoxFS's: their newfs makes a new one and takes none"),
     (r"\.links\.\d+:member$", "a by-uuid link of a filesystem's member UUID (bcachefs's), which can't be set"),
     (r"^storage\.lvm\.volume_groups\.\d+\.(creation_host|seqno)$", "LVM records the last host to write the VG's metadata, and counts the writes"),
@@ -803,8 +803,6 @@ def illumos_normalise(d):
             extra[f"cache.{n}.pool_guid"] = c.pop("pool_guid", None)
     for i, p in enumerate((z.get("tools") or {}).get("imported_pools") or []):
         extra[f"pool{i}.guid"] = (p.get("properties") or {}).pop("guid", None)
-    for i, ds in enumerate((z.get("tools") or {}).get("datasets") or []):
-        extra[f"ds{i}.origin"] = ds.pop("origin", None)
     for m in st.get("mounts") or []:
         if isinstance(m.get("options"), str):
             m["options"] = re.sub(r"(^|,)dev=[0-9a-f]+", "", m["options"])
@@ -813,6 +811,25 @@ def illumos_normalise(d):
         b["boot_environments"] = sorted(";".join(l.split(";")[:4:3] + [l.split(";")[2]]) for l in b["boot_environments"].splitlines() if l)
     d["_illumos"] = {k: str(v) for k, v in extra.items()}
     return d
+
+
+def illumos_clones(src, dst):
+    """illumos: a clone of the source's that is a plain dataset on the
+    restored machine (load makes a boot environment a full copy:
+    docs/design/openindiana.md, FO3), its origin moved to _illumos.  Any
+    other origin that differs, a clone where the source had none included,
+    stays a difference.  Both dumps are illumos_normalise's."""
+    if "_illumos" not in src or "_illumos" not in dst:
+        return
+
+    def datasets(d):
+        return {x.get("name"): x for x in (((d.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("datasets") or []}
+    restored = datasets(dst)
+    for name, a in datasets(src).items():
+        b = restored.get(name)
+        if a.get("origin") and b is not None and not b.get("origin"):
+            src["_illumos"][f"origin of {name}"] = str(a.pop("origin"))
+            b.pop("origin", None)
 
 
 SNAPPER_SLOT = re.compile(r"(^|/)\.snapshots/\d+/snapshot$")
@@ -2509,25 +2526,39 @@ def reformat_why(kind, p, before, after, reforms, swaps=()):
 TRUENAS_POOL = "boot-pool"
 
 
+def bes_pool(d):
+    """The pool judge_bes compares: TrueNAS's boot-pool, or on illumos the
+    one / is in (mnttab's; None without a ZFS root)."""
+    if (d.get("os") or {}).get("family") != "illumos":
+        return TRUENAS_POOL
+    root = next((m.get("source") for m in (d.get("storage") or {}).get("mounts") or []
+                 if m.get("target") == "/" and m.get("fstype") == "zfs"), None)
+    return str(root).split("/")[0] if root else None
+
+
 def judge_bes(src_path, dst_path):
-    """`judge.py bes SRC DST`: a TrueNAS source's boot-pool in the two
-    dumps: the same datasets (every boot environment, its children, grub,
-    .system), each with the source's mountpoint, canmount and local and
-    user properties (readonly, truenas:kernel_version, zectl:keep, ...),
-    and the source's bootfs; a clone's origin (and so whether it is one)
-    and the snapshots may differ (the spec's Decision 4)."""
+    """`judge.py bes SRC DST`: a TrueNAS source's boot-pool, or an illumos
+    source's root pool, in the two dumps: the same datasets (every boot
+    environment, its children, grub, .system), each with the source's
+    mountpoint, canmount and local and user properties (readonly,
+    truenas:kernel_version, zectl:keep, org.opensolaris.libbe:uuid and
+    :policy, ...), and the source's bootfs; a clone's origin (and so whether
+    it is one) and the snapshots may differ (the spec's Decision 4), but on
+    illumos only a clone that came back plain."""
     src, dst = load_json(src_path), load_json(dst_path)
+    pn = bes_pool(src)
+    plain_only = pn != TRUENAS_POOL
 
     def pool(d):
         t = ((d.get("storage") or {}).get("zfs") or {}).get("tools") or {}
-        bootfs = next((((p.get("properties") or {}).get("bootfs")) for p in t.get("imported_pools") or [] if p.get("name") == TRUENAS_POOL), None)
-        ds = {x.get("name"): x for x in t.get("datasets") or [] if str(x.get("name", "")).split("/")[0] == TRUENAS_POOL}
+        bootfs = next((((p.get("properties") or {}).get("bootfs")) for p in t.get("imported_pools") or [] if p.get("name") == pn), None)
+        ds = {x.get("name"): x for x in t.get("datasets") or [] if str(x.get("name", "")).split("/")[0] == pn}
         return bootfs, ds
     sb, sd = pool(src)
     db, dd = pool(dst)
     bad = []
     if not sd:
-        print(f"DIFF the source's dump has no {TRUENAS_POOL} datasets")
+        print(f"DIFF the source's dump has no {pn or 'ZFS root'} datasets")
         sys.exit(1)
     if sb != db:
         bad.append(f"bootfs: {sb} -> {db}")
@@ -2540,16 +2571,18 @@ def judge_bes(src_path, dst_path):
         for k in ("type", "mountpoint", "canmount"):
             if a.get(k) != b.get(k):
                 bad.append(f"{name}: {k} {a.get(k)} -> {b.get(k)}")
+        if plain_only and b.get("origin") and b["origin"] != a.get("origin"):
+            bad.append(f"{name}: origin {a.get('origin')} -> {b['origin']}")
         pa, pb = a.get("properties") or {}, b.get("properties") or {}
         for k in sorted(set(pa) | set(pb)):
             if pa.get(k) != pb.get(k):
                 bad.append(f"{name}: property {k} {json.dumps(pa.get(k))} -> {json.dumps(pb.get(k))}")
     for x in bad:
         print(f"DIFF {x}")
-    bes = sorted(n.split("/")[2] for n in sd if n.count("/") == 2 and n.startswith(TRUENAS_POOL + "/ROOT/"))
+    bes = sorted(n.split("/")[2] for n in sd if n.count("/") == 2 and n.startswith(f"{pn}/ROOT/"))
     clones = sorted(n for n, x in sd.items() if x.get("origin"))
     ro = sorted(n for n, x in sd.items() if ((x.get("properties") or {}).get("readonly") or {}).get("value") == "on")
-    print(f"{len(bes)} boot environments ({', '.join(bes)}), bootfs {sb}; {len(sd)} datasets of {TRUENAS_POOL}, {len(ro)} readonly=on; "
+    print(f"{len(bes)} boot environments ({', '.join(bes)}), bootfs {sb}; {len(sd)} datasets of {pn}, {len(ro)} readonly=on; "
           f"{len(clones)} clones on the source, {sum(1 for n in clones if n in dd and dd[n].get('origin'))} restored as clones")
     print(f"{len(bad)} differences")
     sys.exit(1 if bad else 0)
@@ -3048,6 +3081,7 @@ def main():
         del sys.argv[1]
     src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
     dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
+    illumos_clones(src, dst)
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):

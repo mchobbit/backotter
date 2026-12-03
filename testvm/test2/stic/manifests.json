@@ -930,6 +930,24 @@
     "entry:testvm/test2/stic/limits.json#leap16"
    ]
   },
+  "mageia10": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/mageia10/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/mageia10/judge.py",
+    "entry:testvm/test2/stic/limits.json#mageia10"
+   ],
+   "notes": "solus49's check with the ESP at /boot/EFI (a FAT made in the guest with its ESP's geometry), booted as void-zbm's: vm-run-options' --guest-vars, no Secure Boot; msec, cron and the timers stopped"
+  },
   "mint22": {
    "os": "linux",
    "bins": [

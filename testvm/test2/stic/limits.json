@@ -316,6 +316,12 @@
   "[vfat] the source FAT root's times (none, shown as 1970-01-01) restored as a directory on FAT (earliest 1980-01-01)": "FAT's root directory has no times; a FAT directory can't take 1970-01-01, so the restore gets FAT's earliest, 1980-01-01 00:00:00, in 4 directions (as microos's and kinoite44's)",
   "[vfat] birth times (FAT creation times, statx btime on vfat)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)"
  },
+ "mageia10": {
+  "Birth times": "ext4 and vfat keep them, Linux can't set them (restic BACKOTTER.md unix.birthtime: not on Linux)",
+  "NFSv4 ACLs": "Linux has them only over NFS (system.nfs4_acl); not on a local file system",
+  "SELinux labels": "not applicable; SELinux is built in but off: no labels on disk",
+  "Whole-disk needs (GPT, the swap partition, GRUB's NVRAM entry, grub2-install, the remade initrd)": "out of scope: whole-disk (HoltTest1 1Obscure recreates the disk, boots it alone on a copy of the guest's NVRAM); here the scratch disk is laid out like the guest's and only its file systems' contents are restored"
+ },
  "microos": {
   "[btrfs] project IDs (and P inheritance)": "btrfs takes no project ID (chattr -p fails: btrfs has none): fixture: skipped: chattr -p 42 /mnt/btrfs-src/up1/up2/tree/projid-file",
   "[btrfs] an inode without security.selinux (a new btrfs subvolume's root": "btrfs labels none): ['up1/up2/tree/subvol']: every restore labels it (the kernel labels each new inode under SELinux; removing security.selinux is refused, EACCES); judged under 'exit 0 without war...",

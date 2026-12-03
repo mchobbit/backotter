@@ -668,8 +668,8 @@ resume is cancelled (F0 done). **Paused by the user 2026-12-02, before wave 2.**
 Wave 1 (F1-F3) is done. Wave 2's agents were already running when the pause
 came and were stopped: F5-F7, F10 and F11 are written and reviewed with no
 findings. F8-F9 are written, not reviewed (their builder was stopped before
-it reported). All but F5 are committed (2026-12-02, the user); F5,
-unregistered, is uncommitted in the working tree. No guest has run.
+it reported). All are committed; F5 with its SticTest2 registration on
+2026-12-03 (the user), ahead of F14's PASS. No guest has run.
 
 This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
 

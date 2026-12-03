@@ -11,8 +11,9 @@ week) shares most of the new machinery; "Shared lines" says what is built
 once. **Approved by the user 2026-11-27, every recommendation (the last section).**
 Status 2026-12-03: K1 done ("What K1 found", at the end), K2 and K3 in
 main, and the two dump bugs K1 found in K2 fixed and proven on the guest; K4
-built and proven on the guest ("What K4 found"). K5-K10 approved
-2026-12-03; K11 waits for the user.
+built and proven on the guest ("What K4 found"), K5 ("What K5 found"); K6 built
+and passing on two hosts ("What K6 found"). K7-K10 approved 2026-12-03 and paused
+until 2026-12-07; K11 waits for the user.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -125,7 +126,7 @@ repo was changed for this spec.
 | UKI | `EFI/Linux/kde-linux_<VER>.efi`, ~253 MB: systemd-stub 262.1, kernel `7.2.11-arch1-1`, mkinitcpio initrd (`HOOKS=(base systemd modconf kms keyboard block sd-encrypt filesystems fsck systemd-extension plymouth microcode sd-shutdown)`, no `autodetect`). Command line: `rw rootflags=subvol=@system,compress=zstd:-4,lazytime lsm=... quiet splash plymouth.ignore-serial-consoles loglevel=3` and more, **no `root=`, no `console=`** [seen] `objdump`, `.cmdline`, `.uname`, `.sdmagic`, the initrd's `etc/mkinitcpio.conf`. A 3 KB `erofs.addon.efi` is published per version as a "Mock artifact for upgrades", for older systems, but no transfer installs it; per-UKI addons appear only through the developer helper `addons.sh` (debug, bootchart) [src] `rebuild-efi:79-81`, `build.sh:151,240-241`, `addons.sh:7-29`, the three `.transfer` files. The factory boot tree carries an empty `EFI/Linux/kde-linux_V.efi.extra.d` (mode 0700, named without the counter, which is the one name systemd-stub reads, measured on K1; [src] `build.sh:145`), restored with the ESP | ZFSBootMenu's UKI (`read_uki`) |
 | Boot counting | The installer's UKI is `kde-linux_V+3.efi`; sysupdate installs `+2-0` (`TriesLeft=2 TriesDone=0`) [seen] `60-esp.transfer`. A good boot is blessed by `kde-linux-bless-boot.service`, triggered by its `.path` unit on **either** `/run/kde-linux-bless-userspace` or `/run/user/*/kde-linux-bless-session`. The first is touched by `kde-linux-bless-userspace.service`, statically required by `systemd-bless-boot.service`, with `Requires=boot-complete.target display-manager.service user.slice`: so a boot is blessed once the display manager (plasmalogin) is up, no session needed. `auto-hide-bootloader hide` runs as the bless unit's `ExecStopPost` (`Conflicts=shutdown.target`), so `LoaderConfigTimeout` 0 is set **at the first clean shutdown**, and only if the bless succeeded and no other OS entry exists [src] `kde-linux-bless-*` units, `usr/lib/bless-userspace`, `usr/lib/auto-hide-bootloader`. *Check* that plasmalogin starts (and so blesses) on a headless guest under `multi-user.target` | Aeon (`+L-D.conf`) |
 | Initrd | systemd, `systemd-gpt-auto-generator` (finds the root partition **on the disk the loader booted from**), `systemd-cryptsetup-generator` with tpm2 and fido2 token plugins, `kde-linux-mount-generator`, btrfs, erofs, overlay, loop, dm-crypt, nvme; empty `etc/fstab`, no crypttab [seen] | AerynOS (family B) |
-| LUKS | Calamares' "Encrypt system" box, LUKS2 (`--sector-size 4096 --key-size 512 --hash sha512`, issue #503). Passphrase only: no TPM2, FIDO2 or recovery key enrolled; no `systemd-cryptenroll` anywhere in the repo [src]. Unlocked by gpt-auto at a Plymouth prompt (*check*). The prompt's keymap is the UKI's, so a non-US layout may fail (https://invent.kde.org/kde-linux/kde-linux/-/issues/303) | AerynOS |
+| LUKS | Calamares' "Encrypt system" box, LUKS2 (`--sector-size 4096 --key-size 512 --hash sha512`, issue #503). Passphrase only: no TPM2, FIDO2 or recovery key enrolled; no `systemd-cryptenroll` anywhere in the repo [src]. Unlocked by gpt-auto at a Plymouth prompt (seen on K5). The prompt's keymap is the UKI's, so a non-US layout may fail (https://invent.kde.org/kde-linux/kde-linux/-/issues/303) | AerynOS |
 | Updates | systemd-sysupdate, three transfers in `/usr/lib/sysupdate.d/`: the erofs file and its `.caibx` to `/system`, the UKI to `PathRelativeTo=boot` `/EFI/Linux`; `InstancesMax=4`, `ProtectVersion=%A`, GPG on [seen]. `kde-linux-sysupdated.socket` (enabled) is a local proxy that rebuilds the new erofs from chunks already on disk. **No timer**: updates are manual, by Discover or `updatectl update` (issue #375) [seen] presets end `disable *`. Rollback: pick an older UKI at the menu (hold Space) [doc boot-failure-recovery]. On 2026-10-29 an infrastructure change (the S3 storage move) broke delta updates for installs from before 26 October ("Protocol Error"); the doc's workaround is `systemctl stop kde-linux-sysupdated.socket`, then `updatectl vacuum && updatectl update` [doc updates] | uupd/abroot, but nothing automatic |
 | Install | Calamares 3.4.3, exec sequence `partition, mount, subvol, machineid, displaymanager, hwclock, shellprocess@uki, umount`; **no users, fstab or bootloader module**. The user is made at first boot by **plasma-setup**; the installer leaves `/var/lib/kde-linux/installed-with-plasma-setup`. [seen] `settings.conf`. "Erase disk" is "the most reliable option"; others "may work" but are known to fail [doc install]. No unattended mode found [src] | |
 | Access | root locked (`passwd --lock root`); pkexec removed, `/usr/bin/sudo` a symlink to the non-SUID `run0-sudo-shim` [src] `mkosi.finalize.d/40-core.sh.chroot:43-70`; `run0` and polkit; users get `wheel` and zsh. **sshd is in the image but not enabled**; avahi-daemon enabled, nss-mdns wired; NetworkManager [seen] presets, `/usr/bin/sshd` | GNOME OS (run0) |
@@ -414,7 +415,7 @@ Passphrase-only, one LUKS2 volume holding the btrfs, typed root-x86-64,
 no crypttab. The generic LUKS path applies with the source's UUID, label
 and parameters (sector size 4096, key size 512, sha512; already passed
 from the probe, `load/commands.rs:2310,2347,2350`). The volume is
-opened as `root` (gpt-auto's name) for the restore. No TPM token is
+opened as `root` (gpt-auto's name, confirmed on K5) for the restore. No TPM token is
 enrolled by the installer, so a new header loses nothing; a user who adds
 a `systemd-tpm2` token later is the GNOME OS case (keep the header,
 `dump --keep-luks-header`), which this spec doesn't test.
@@ -721,7 +722,7 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 | K2 | dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (shared) and its `kdelinux` part; the addon PE-section reader; the ESP automount stat and warning; erofs views and loop aliases; `backup_sources` replacing the generic entries (and its test); `prebuilt` in UKI keyed on sysupdate; the refusals; `redact.rs`; a scenario fake tree (autofs `/boot` included); unit tests | 1.25 d |
 | K3 | load (High): the squota-aware `btrfs_quota` (and its test), nested subvolumes in order, the layout-driven mount tree, the fixed `@system/etc/machine-id` marker and status, `kdelinux_boot` (note, check script, NVRAM, log, tail), `bls_counter` for `.efi` (tests), LUKS without crypttab, the `LoaderEntryDefault` note, the v1 plan problems; tests | 1.5 d |
 | K4 | Guest tools: vm-mount's mode and vm-chroot's composed view, `Linux.sysupdate`, pkgset/fingerprint, `K-uki` with `KERNELS_MAX["K-uki"]`, compare.py's tree; tests. **Built 2026-12-03**: "What K4 found" | 0.75 d |
-| K5 | `kdelinux-luks`: install.sh `--luks`, the typed passphrase (`console-passphrase`, through the console addon with Plymouth off, or QMP keys: *check*) | 0.5 d |
+| K5 | `kdelinux-luks`: install.sh `--luks`, the typed passphrase (`console-passphrase`, through the console addon with Plymouth off, or QMP keys: *check*). **Built 2026-12-03**: "What K5 found" | 0.5 d |
 | K6 | SticTest1 `kdelinux`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | K7 | HoltTest1 1Obscure: both guests, the two-version boot by oneshot, judge.py's path mapping and `KDELINUX_KEPT`, `ram-sizes.tsv`; runs on two hosts | 0.75 d |
 | K8 | Golden plans and the corpus test; Test2 registration in the batched pass | 0.4 d |
@@ -955,7 +956,7 @@ the state before this fix.
 | `READ_ONLY_BY_MODE` | A mode: sysupdate's image and `.caibx` are 0444, no immutable attribute, no btrfs `ro` property. The installer's own image is 0644 and has no `.caibx`, so sysupdate lists V1 as "incomplete" |
 | `AUTOMOUNT_POINTS`, ESP | `boot.automount` from gpt-auto, `TimeoutIdleSec=120`. With `/boot` unmounted (only autofs), dump's stat mounted it again |
 | `KDE_VARIANTS` | `VARIANT_ID=testing` in V1, V2, V3 |
-| `GPT_AUTO_LUKS_NAME` | Not settled: no LUKS guest before K5 |
+| `GPT_AUTO_LUKS_NAME` | Not settled on K1, which had no LUKS guest; `root` ("What K5 found") |
 | `HOMED_MAPPER_PREFIX`, homed | systemd-homed is enabled and active, `homectl list` says "No home areas", and plasma-setup's `plasma-setup-auth-helper` calls `useradd` and `usermod`; no homed string in it. The mapper name itself is untested (no homed home exists) |
 | Headless bless | Works with no session and `multi-user.target` the default, and only when it is needed: the counter in the UKI's name starts `systemd-bless-boot`, which requires `display-manager.service`, so plasmalogin starts on a counted boot (V2's first, V3's first) and not on a blessed one. The counter goes at that boot, about 10 s in. No by-hand bless |
 | Hidden menu | After a blessed boot's clean shutdown the next boot shows no menu; the boots after that show it for 7 s again. `kde-linux-bootloader-visibility` deletes `LoaderConfigTimeout` early in every boot, so dump, run in the booted system, never sees it |
@@ -1029,3 +1030,123 @@ the base's SHA-256 (`eaddf9ae...`, the same after the runs); the logs are in
   judge expects; `.osrel` is read as plain text with grep.
 - Not done here: the Test2 registration (K8), restic-bko's compare, and
   GNOME OS, whose partitions K-uki and `Linux.sysupdate` take in the unit tests only.
+
+## What K5 found
+
+Built and run 2026-12-03. The guest `kdelinux-luks` is one version,
+202611270255 (V2 of the mirrored set), installed by `install.sh --luks` from
+the rescue stick image (`rebuild-one.sh kdelinux-luks`, 5 min 19 s on Chopin,
+its boot check `running`), 11.5 GB of qcow2, SHA-256 `e33d2856...`. It is in
+`m@chopin.local` and `m@cinqcent.local:~/backotter-work/vms/kdelinux-luks`,
+and booted alone on both by `vm_boot`: passphrase typed, SSH as root by key,
+`running`, no failed unit. The logs are in `chopin:/bkoscratch/kdl-k5`
+(`live-seen.txt`: what was read live and no other log kept). The builder boots it three times more: the first
+boot by NVRAM, again, and by the fallback loader with fresh variables.
+
+- **`GPT_AUTO_LUKS_NAME` is `root`**, so nothing in holt changes. gpt-auto
+  opens the partition through `/dev/gpt-auto-root-luks` as
+  `systemd-cryptsetup@root.service`; the device is `/dev/mapper/root`
+  (dm UUID `CRYPT-LUKS2-<uuid>-root`), `/dev/gpt-auto-root` links to it, and
+  there is no `/etc/crypttab`. The unit is stopped at the switch to the real
+  root, so the running system lists no `systemd-cryptsetup@` unit. (K10's
+  one-unit check is on the initrd's journal.)
+- **Who asks for the passphrase.** The UKI says `splash
+  plymouth.ignore-serial-consoles`, so with the console addon alone Plymouth
+  asks on the screen ("Please enter passphrase for disk KDELinux (root)") and
+  the serial console stays silent. Both ways work: with
+  `plymouth.enable=0` in the global console addon, systemd asks on ttyS0
+  ("Please enter passphrase for disk KDELinux (root): (press TAB for no
+  echo)"), and without it, keys sent through QEMU's monitor (`sendkey`)
+  unlock it. The guest takes the first: `install.sh --luks --guest` writes the
+  addon so, and `console-passphrase` (lower-case hex, so any keymap types it)
+  is what `vm_boot`, vm-update, compare.py and ht1.sh type at that prompt,
+  which their patterns match as they are.
+- **An unanswered prompt ends in emergency mode** (Plymouth's, keys sent only
+  after 2 minutes: "You are in emergency mode", root locked, "Press Enter to
+  continue"; the serial log was overwritten, its tail is kept in
+  `live-seen.txt`), so the A100's attended runs need somebody at the keyboard then.
+- **The header**: LUKS2, aes-xts-plain64, 512-bit key, sector 4096, AF and
+  PBKDF argon2id (4 passes, 1 GiB, on the stick's 4 GiB), one key slot, no
+  token, no label. The partition stays root-x86-64 `KDELinux`.
+- **Dump** (bko-holt of 5fa67c49, unmodified, in the guest): exit 0, nothing
+  on stderr, no warning, refusal or half version; `/` from `/system` on
+  `/dev/mapper/root`, `/@system/boot` from `/dev/vda1`, `dm-0` a `crypt` named
+  `root` on `vda2`, `crypttab` null.
+- **Load from the rescue stick image**: the plan exits 0 with the LUKS note
+  (opened as `root`). Beyond the plan, `--through mount --commit` onto a blank
+  64 GiB disk (`--key-file root=FILE`): LUKS2 with the source's UUID and
+  parameters open as `root`, the top level and the ESP at `@system/boot`
+  mounted, simple quotas, the GPT as the source's; status says "restore not
+  done", and boot refuses, naming `@system/etc/machine-id`. No restore was run
+  (K7).
+- **vm-mount `--key`, vm-chroot**, read-write and `--ro`: the composed system
+  as on `kdelinux`, and without `--key` a refusal. **compare.py** with
+  rustic-bko: 8428 MB stored, the restore (a new LUKS header, the typed
+  passphrase) boots `running`; different: 3 sockets and 1 directory's mtime,
+  as K4's.
+- **`vm-update --try kdelinux-luks`: ok**, 44 min, the passphrase typed at both
+  boots: 202612030254 beside 202611270255, booted and its UKI blessed, the
+  updated overlay mounted (8045 MiB). Its first download failed in the delta
+  proxy at 19 min (`journal.log`: "Transferred a partial file", then "only
+  partially downloaded, refusing"; the proxy's own "stream error: stream ID 3;
+  INTERNAL_ERROR; received from peer" was read in the running guest, which
+  `--try` throws away, and is kept in `live-seen.txt`), and
+  `Linux.sysupdate`'s vacuum and retry with the socket stopped, which K4 had
+  under stubs only, then worked. The proxy had no seed ("Local 0 MiB;
+  0 segments | Remote 7671 MiB", `live-seen.txt`): the
+  installer's image has no `.caibx`, which is the likely reason, so a one-version install's first update
+  is the whole 7.7 GiB.
+- **"Failed to start systemd-bless-boot.service"** on the first (counted)
+  boot's console is KDE Linux's own: `bless-userspace` masks that unit while
+  it is starting, and `kde-linux-bless-boot` then blesses the boot ("Marked
+  boot as 'good'"). No unit is left failed.
+- **Two builder bugs of K1's**, fixed: `make-kdelinux.sh` was committed
+  without its mode bit, and looked for `stick/add-ssh-key.sh` only beside
+  testvm/, which `rebuild-one.sh`'s copy has not. `rebuild-one.sh kdelinux`
+  could not have run before.
+- Not done here: the Test2 registration (K8), HoltTest1 (K7), restic-bko's
+  compare, and a by-hand Calamares "Encrypt system" install to diff: the
+  header's parameters are from the source (issue #503), not measured.
+
+## What K6 found
+
+Built and run 2026-12-03: `testvm/stictest1/kdelinux`, rel16's archivers
+(restic-bko, rustic-bko), the guest at 202611270255 (Linux 7.2.11).
+
+- **0 FAIL, 37 PASS, 5 LIMIT**: Chopin twice (166 and 176 s), Cinqcent once
+  (157 s); after the review's fixes (below) both once more (171 and 163 s).
+  No bug in either archiver.
+- **The breaks are caught.** Every run makes one more restore (rustic) onto
+  plain file systems with no subvolumes and plants faults in it (a whiteout
+  back as an empty file or gone, an opaque mark and another mark changed,
+  `layer@0` retargeted, one bit of the 1 GiB image and of a UKI flipped with
+  the times kept, the image writable, a counter name lost, a FAT attribute
+  gone, a snapshot's file with the live contents, ...). Each layout need's own
+  function has to name its faults: 27 of 27. And `STC_BREAK=ru` planted them in a
+  real direction on Chopin: 13 FAIL lines, all naming restic->rustic.
+- **A check that stops early FAILs** (the review's two findings): a judge that
+  dies leaves no FAIL line, so `check.sh` wants `inner exit 0` (judge.py's own
+  status); any line on the fixture's stderr but `chattr -p`'s fails "fixture
+  made in full", and so does a step's exit status. Proved on Chopin with a
+  judge that raises and a fixture whose `mkfifo` fails: exit 1 both times,
+  that line the only FAIL.
+- The targets are made by the check as load's plan makes them (label, UUID,
+  node size, `-O squota`, subvolumes in path order before the restore, the
+  read-only flags after), because an archiver makes no subvolume, label or
+  quota. So "back as a subvolume" says that the restore went into them and
+  left them subvolumes; that load makes them is HoltTest1's (K7), and so are
+  the shared extents, parents and IDs (a LIMIT). Simple quotas count what a
+  restore writes: the top level's qgroup is the image's size, each restored
+  snapshot's its whole contents (the source's snapshots have 16-64 KiB).
+- Whiteouts, opaque directories and the other `user.overlay.*` marks are
+  compared one by one, and once more by what an overlay of the restored upper
+  over a lower layer shows (mounted read-only, so that nothing is written).
+- **Two traps of the check's own**, fixed: a second backup on relatime sees the
+  symlink atimes the first one's `readlink` moved (so the backups run on noatime
+  and dry runs on the guest's relatime judge the atimes); and a mount
+  made private stays busy in the namespace of any service that started
+  while it was mounted (`mkfs.btrfs`: "Device or resource busy" in one run of two).
+- Reservation 5 GiB of RAM disk and 5 of memory (peaks 4.2 and 8.2 GiB, the
+  memory's including the RAM disk). Registered in SticTest2 (`manifests.json`,
+  `limits.json`, `estimates.tsv`); the guest is not in GuestTest2's spec until K8,
+  so the p2 goldens say "not in any spec: kdelinux".

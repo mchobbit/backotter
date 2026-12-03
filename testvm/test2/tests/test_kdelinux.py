@@ -1,7 +1,8 @@
-"""KDE Linux (docs/design/kde-linux.md K4): testvm/kdelinux/version.py, the version vm-chroot composes,
-on fake btrfs top levels.  No VM, no root."""
+"""KDE Linux (docs/design/kde-linux.md K4, K5): testvm/kdelinux/version.py, the version vm-chroot composes,
+on fake btrfs top levels; the kdelinux-luks builder's arguments and prompt.  No VM, no root."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,8 @@ from pathlib import Path
 
 TESTVM = Path(__file__).resolve().parent.parent.parent
 VERSION = TESTVM / "kdelinux" / "version.py"
+# The builder's associative arrays need bash 4 (macOS's is 3.2).
+BASH = next((b for b in ("/opt/homebrew/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash") if Path(b).exists()), None)
 
 
 class Version(unittest.TestCase):
@@ -58,6 +61,33 @@ class Version(unittest.TestCase):
             rc, out, err = self.run_version(top)
             self.assertEqual((rc, out), (1, ""))
             self.assertIn("no version has an image file, a UKI and an /etc layer", err)
+
+
+class Luks(unittest.TestCase):
+    MAKE = TESTVM / "make-kdelinux.sh"
+
+    def test_the_builders_run_as_programs(self):
+        # rebuild-one.sh execs it (K5 found it without the mode bit).
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+
+    @unittest.skipIf(BASH is None, "no bash 4")
+    def test_builder_refuses_another_flavor(self):
+        r = subprocess.run([BASH, str(self.MAKE), "kdelinux-tpm", "/nonexistent/w"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FLAVOR is kdelinux or kdelinux-luks", r.stderr)
+
+    def test_rebuild_one(self):
+        for guest, own in (("kdelinux", ["own kdelinux"]), ("kdelinux-luks", ["own kdelinux-luks", "own kdelinux"])):
+            r = subprocess.run(["bash", str(TESTVM / "rebuild-one.sh"), "--inputs", guest], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, own), r.stderr)
+
+    def test_the_prompt_is_one_every_typer_answers(self):
+        # As KDE Linux's systemd 262.1 writes it, the escapes stripped as each does.
+        raw = b"type=boot\x1b\\\x1b[0;1;39mPlease enter passphrase for disk KDELinux (root): (press TAB for no echo) \x1b[0m"
+        text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", raw)
+        for f in ("console-boot.py", "vm-update", "compare/compare.py"):
+            pat = re.search(r'^PROMPT = re\.compile\(rb"(.*)"\)', (TESTVM / f).read_text(), re.M)[1]
+            self.assertRegex(text, pat.encode(), f)
 
 
 if __name__ == "__main__":

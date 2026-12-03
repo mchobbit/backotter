@@ -29,7 +29,8 @@
 #
 # --luks KEYFILE: "Encrypt system": LUKS2 on the root partition with the
 # installer's parameters (--sector-size 4096 --key-size 512 --hash sha512),
-# its passphrase KEYFILE's bytes (no final newline wanted), opened as root.
+# its passphrase KEYFILE's bytes (no final newline wanted), opened as root
+# (as the system itself opens it: gpt-auto, with no crypttab, by a prompt).
 #
 # --guest KEYS_DIR: BackOtter's own steps, after the installer's (a real
 # install has none of them): KEYS_DIR/authorized_keys for root (root stays
@@ -43,7 +44,10 @@
 # guest build makes its user at the first boot, as plasma-setup would); and
 # a global UKI command-line addon,
 # loader/addons/bko-console.addon.efi, adding console=ttyS0,115200n8, built
-# with the image's ukify and addon stub.  Without --guest the disk is as
+# with the image's ukify and addon stub; with --luks it adds plymouth.enable=0
+# too: the image's UKI says "splash plymouth.ignore-serial-consoles", so
+# Plymouth would ask for the passphrase on the screen only, and without it
+# systemd asks on the console, ttyS0.  Without --guest the disk is as
 # the installer leaves it (plasma-setup makes the user at the first boot).
 #
 # HOSTNAME goes to /etc/hostname (the installer writes none: its image's
@@ -85,7 +89,10 @@ fi
 for c in python3 sgdisk sfdisk wipefs mkfs.vfat mkfs.btrfs btrfs blkid losetup sha256sum udevadm chroot; do
     command -v $c >/dev/null || die "missing $c"
 done
-[[ -z $keyfile ]] || command -v cryptsetup >/dev/null || die "missing cryptsetup"
+if [[ -n $keyfile ]]; then
+    command -v cryptsetup >/dev/null || die "missing cryptsetup"
+    [[ ! -e /dev/mapper/root ]] || die "/dev/mapper/root is there already"
+fi
 modprobe erofs 2>/dev/null; modprobe loop 2>/dev/null; modprobe btrfs 2>/dev/null
 grep -qw erofs /proc/filesystems || die "this kernel has no erofs"
 
@@ -324,7 +331,7 @@ if [[ -n $guest ]]; then
     touch "$root/etc/plasma-setup-done"
     install -d -m 0755 "$root/boot/loader/addons"
     in_root ukify build --stub /usr/lib/systemd/boot/efi/addonx64.efi.stub \
-        --cmdline 'console=ttyS0,115200n8' --output /boot/loader/addons/bko-console.addon.efi 2>&1 | sed 's/^/  ukify: /'
+        --cmdline "console=ttyS0,115200n8${keyfile:+ plymouth.enable=0}" --output /boot/loader/addons/bko-console.addon.efi 2>&1 | sed 's/^/  ukify: /'
     [[ -s $root/boot/loader/addons/bko-console.addon.efi ]] || die "ukify made no addon"
 fi
 

@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Build the KDE Linux test guest for BackOtter (docs/design/kde-linux.md,
+# Build a KDE Linux test guest for BackOtter (docs/design/kde-linux.md,
 # "Guests"), as BackShot1 will install the A100: the Linux rescue stick's
 # image boots under QEMU with a blank disk and the inputs as read-only
 # disks, and runs kdelinux/install.sh (KDE Linux's Calamares steps,
 # replayed) over SSH; then the disk boots alone, by the NVRAM entry
-# bootctl made, and takes a second version from a local mirror of
+# bootctl made, and (kdelinux) takes a second version from a local mirror of
 # KDE Linux's sysupdate files, by systemd-sysupdate as a real update does.
 #
 # Usage: ./make-kdelinux.sh [--iso-dir DIR] [--stick IMG] FLAVOR WORK_DIR
 #        ./make-kdelinux.sh [--iso-dir DIR] [--stick IMG] --calamares-diff GUI.qcow2 WORK_DIR
 #   e.g. ./make-kdelinux.sh --iso-dir /bkoscratch/rebuild-inputs/kdelinux kdelinux vms/kdelinux
 #
-# FLAVOR is kdelinux (kdelinux-luks is milestone K5).
+# FLAVOR is kdelinux, or kdelinux-luks: the installer's "Encrypt system"
+# (LUKS2 under the btrfs), one version.
 #
 # DIR (default /bkoscratch/rebuild-inputs/kdelinux) holds sysupdate/, a
 # mirror of two daily builds' sysupdate sets as
@@ -47,6 +48,15 @@
 # wizard off (/etc/plasma-setup-done); a global UKI addon
 # loader/addons/bko-console.addon.efi adds console=ttyS0,115200n8.
 #
+# The guest kdelinux-luks, host name kdelinux-luks: the same but the
+# "KDELinux" partition (root-x86-64 still) is LUKS2 with the installer's
+# parameters, which gpt-auto opens as "root" (no crypttab, no token) and
+# which holds the btrfs; one version, V2, installed by install.sh from the
+# set, no update.  Its console addon also says plymouth.enable=0, so systemd
+# asks for the passphrase on ttyS0 ("Please enter passphrase for disk
+# ..."), where vm-lib.sh's vm_boot, vm-update, compare.py and HoltTest1 type
+# console-passphrase (console-boot.py).
+#
 # --calamares-diff GUI.qcow2: K1's check of install.sh against the real
 # installer.  GUI.qcow2 is a disk Calamares installed by hand from DIR's ISO
 # ("Erase disk", nothing else chosen, never booted).  install.sh installs the
@@ -56,8 +66,11 @@
 # else is built.
 #
 # Results, in WORK_DIR:
-#   kdelinux.qcow2        the 64 GiB disk (sparse, ~18 GB), qcow2 snapshot
+#   FLAVOR.qcow2          the 64 GiB disk (sparse; kdelinux ~18 GB,
+#                         kdelinux-luks ~10 GB), qcow2 snapshot
 #                         "fresh-install" taken at the end
+#   console-passphrase    kdelinux-luks: the LUKS passphrase (mode 600; typed
+#                         without its final newline)
 #   uefi-vars.fd          the OVMF variables, with bootctl's "Linux Boot
 #                         Manager" entry (vm-run boots fresh ones: the
 #                         fallback loader, EFI/BOOT/BOOTX64.EFI, the same
@@ -67,6 +80,9 @@
 #   install.log, install-serial.log, *-boot-serial.log, first-boot.txt,
 #   update.log, versions.txt
 #   vm-run-options        "--uefi --no-secure-boot --memory 4096"
+#
+# kdelinux-luks has luks.txt too (cryptsetup's and the initrd's account of
+# the volume) and no update.log.
 #
 # Needs: qemu-system-x86_64 with KVM, OVMF (OVMF_CODE_4M.fd), qemu-img,
 # python3, openssl, ssh, sfdisk/mtools (add-ssh-key.sh), mkfs.ext4.  Runs
@@ -114,12 +130,12 @@ else
     [[ $# -eq 2 ]] || die "usage: $0 [--iso-dir DIR] [--stick IMG] FLAVOR WORK_DIR"
     flavor=$1; shift
     case $flavor in
-        kdelinux) ;;
-        kdelinux-luks) die "kdelinux-luks is milestone K5 (docs/design/kde-linux.md), not built yet" ;;
-        *) die "FLAVOR is kdelinux, not '$flavor'" ;;
+        kdelinux|kdelinux-luks) ;;
+        *) die "FLAVOR is kdelinux or kdelinux-luks, not '$flavor'" ;;
     esac
 fi
-GUEST_NAME=kdelinux
+GUEST_NAME=kdelinux FIRST=$V1 luks=""
+[[ $flavor != kdelinux-luks ]] || { GUEST_NAME=kdelinux-luks FIRST=$V2 luks=yes; }
 DISK=$GUEST_NAME.qcow2
 set_dir=$iso_dir/sysupdate
 if [[ -z $stick ]]; then
@@ -127,6 +143,11 @@ if [[ -z $stick ]]; then
         s=$(ls -t "$d"/*.img 2>/dev/null | head -n 1) && [[ -n $s ]] && { stick=$s; break; }
     done
 fi
+# (rebuild-one.sh runs from a copy of testvm/ alone: no ../stick beside it.)
+for addkey in "$here/../stick/add-ssh-key.sh" /home/m/backotter-work/stick/add-ssh-key.sh; do
+    [[ ! -s $addkey ]] || break
+done
+[[ -s $addkey ]] || die "no stick/add-ssh-key.sh"
 [[ -s $stick ]] || die "no rescue stick image: give --stick IMG (a make-img.sh --test Linux image)"
 mkdir -p "$1"
 cd "$1"
@@ -145,7 +166,10 @@ if [[ $flavor == calamares-diff ]]; then
     [[ $(sha256sum <"$iso_dir/$ISO" | cut -d' ' -f1) == "$ISO_SHA256" ]] || die "$ISO's SHA-256 isn't the pinned $ISO_SHA256"
     [[ -s $gui ]] || die "no $gui"
 else
-    for b in "${!PIN[@]}"; do check "$set_dir/$b"; done
+    for b in "${!PIN[@]}"; do
+        # (kdelinux-luks takes the one version's files only.)
+        [[ -n $luks && $b != kde-linux_${FIRST}* ]] || check "$set_dir/$b"
+    done
     for b in SHA256SUMS SHA256SUMS.gpg; do [[ -s $set_dir/$b ]] || die "no $set_dir/$b"; done
 fi
 
@@ -164,7 +188,9 @@ umask 077
 if [[ $flavor != calamares-diff ]]; then
     password=$(openssl rand -base64 18)
     printf '%s\n' "$password" >tester-password
-    rm -f root-password
+    rm -f root-password console-passphrase
+    # Lower-case hex: a keyboard layout or QEMU's sendkey changes none of it.
+    [[ -z $luks ]] || openssl rand -hex 16 >console-passphrase
 fi
 umask 022
 
@@ -206,7 +232,7 @@ stick_boot() {  # LOG TARGET_DISK... (each as FILE:SERIAL[:ro])
     local log=$1 d drives=() f s ro i=0
     shift
     cp "$stick" "$work/stick.img"
-    "$here/../stick/add-ssh-key.sh" "$work/stick.img" id_ed25519.pub >/dev/null
+    "$addkey" "$work/stick.img" id_ed25519.pub >/dev/null
     qemu-img create -q -f qcow2 -F raw -b "$work/stick.img" "$work/stick.qcow2" 16G
     for d in "$@"; do
         IFS=: read -r f s ro <<<"$d"
@@ -258,14 +284,16 @@ if [[ $flavor == calamares-diff ]]; then
 fi
 
 cp "$set_dir/SHA256SUMS" "$set_dir/SHA256SUMS.gpg" "$work/drive/sums/"
+# (On the small drive in $work only, gone at the end.)
+[[ -z $luks ]] || (umask 077; tr -d '\n' <console-passphrase >"$work/drive/luks-key")
 make_drive "$work/drive"
 cp "$OVMF_VARS" uefi-vars.fd
 qemu-img create -q -f qcow2 "$DISK" "$DISK_SIZE"
-say "the stick: install.sh, KDE Linux $V1 from the mirror's set; its output in install.log"
+say "the stick: install.sh, KDE Linux $FIRST${luks:+ on LUKS} from the mirror's set; its output in install.log"
 stick_boot install-serial.log "$work/drive.raw:BKODRIVE:ro" \
-    "$set_dir/kde-linux_${V1}_root-x86-64.erofs:BKOEROFS:ro" "$DISK:BKOTARGET"
+    "$set_dir/kde-linux_${FIRST}_root-x86-64.erofs:BKOEROFS:ro" "$DISK:BKOTARGET"
 timeout "$INSTALL_TIMEOUT" ssh "${sshopts[@]}" backotter@127.0.0.1 \
-    "$in_stick; sudo -n bash /mnt/kdl/install.sh --image $(dev_of BKOEROFS) --guest /mnt/kdl/keys $(dev_of BKOTARGET) /mnt/kdl/sums $GUEST_NAME" \
+    "$in_stick; sudo -n bash /mnt/kdl/install.sh ${luks:+--luks /mnt/kdl/luks-key} --image $(dev_of BKOEROFS) --guest /mnt/kdl/keys $(dev_of BKOTARGET) /mnt/kdl/sums $GUEST_NAME" \
     </dev/null >install.log 2>&1 || true
 on backotter 'sudo -n efibootmgr -v' </dev/null >>install.log 2>&1 || true
 grep -q BACKOTTER-INSTALL-OK install.log || { tail -n 30 install.log >&2; die "the install did not finish; see install.log"; }
@@ -273,11 +301,19 @@ grep -q 'Linux Boot Manager' install.log || die "bootctl made no NVRAM entry; se
 stop_guest backotter
 
 # --- Boots of the disk alone ---------------------------------------------------------------
+# On kdelinux-luks through console-boot.py, which types the passphrase at
+# systemd's prompt on ttyS0 (qemu_pid is console-boot.py's, which passes a
+# TERM on).
 boot_disk() {  # LOG [QEMU_ARGS...]
     local log=$1; shift
-    qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$MEMORY" "${uefi[@]}" \
-        -drive "file=$DISK,if=virtio,format=qcow2,discard=unmap" "${net[@]}" "$@" \
-        -display none -serial "file:$log" -monitor none &
+    local q=(qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$MEMORY" "${uefi[@]}"
+        -drive "file=$DISK,if=virtio,format=qcow2,discard=unmap" "${net[@]}" "$@"
+        -display none -monitor none)
+    if [[ -n $luks ]]; then
+        python3 "$here/console-boot.py" "$log" console-passphrase -- "${q[@]}" -serial stdio </dev/null &
+    else
+        "${q[@]}" -serial "file:$log" &
+    fi
     qemu_pid=$!
     wait_ssh root 420 || die "the boot ($log) never answered on SSH as root; see $PWD/$log"
 }
@@ -300,15 +336,26 @@ up() {  # FILE TITLE: the last facts' boot is up, and its IMAGE_VERSION
     sed -n 's/^IMAGE_VERSION=//p' "$work/last"
 }
 
-say "the first boot: V1 ($V1) from NVRAM"
+say "the first boot: $FIRST from NVRAM"
 rm -f first-boot.txt
 boot_disk first-boot-serial.log
 facts first-boot.txt "first boot"
-[[ $(up first-boot.txt "first boot") == "$V1" ]] || die "the first boot isn't $V1; see first-boot.txt"
+[[ $(up first-boot.txt "first boot") == "$FIRST" ]] || die "the first boot isn't $FIRST; see first-boot.txt"
 grep -q 'console=ttyS0,115200n8' first-boot.txt || die "/proc/cmdline has no console=ttyS0: the global addon wasn't loaded"
+if [[ -n $luks ]]; then
+    grep -aqi 'enter passphrase for disk' first-boot-serial.log ||
+        die "systemd's passphrase prompt never showed on the serial console; see first-boot-serial.log"
+    # What opened the root, and as what (docs/design/kde-linux.md, "What K5 found").
+    on root 'set -x; lsblk -o NAME,TYPE,FSTYPE,PARTTYPE,PARTLABEL,MOUNTPOINTS; cryptsetup status root
+        dmsetup ls --target crypt; dmsetup info -c -o name,uuid; cat /etc/crypttab; ls -l /dev/gpt-auto-root* /dev/mapper
+        systemctl list-units --all --no-legend --plain "systemd-cryptsetup@*" "cryptsetup*"
+        journalctl -b --no-pager -o short-monotonic | grep -iE "cryptsetup|gpt-auto|ask-password|plymouth|mapper"
+        cryptsetup luksDump /dev/vda2 | grep -vE "^[[:space:]]+([0-9a-f]{2} ){4,}|Salt|Digest:"' </dev/null >luks.txt 2>&1 || true
+    grep -Eq '^root[[:space:]]+\([0-9]+[:,] *[0-9]+\)' luks.txt || die "the LUKS volume isn't open as root; see luks.txt"
+fi
 # The tester's snapper config (as its first login would make it) and one
-# snapshot; V1's /etc/bko-version.
-on root "set -e; echo $V1 >/etc/bko-version
+# snapshot; the version's /etc/bko-version.
+on root "set -e; echo $FIRST >/etc/bko-version
     systemctl enable sshd.service; systemctl set-default multi-user.target
     rm /etc/systemd/system/multi-user.target.d/bko-sshd.conf; rmdir /etc/systemd/system/multi-user.target.d
     useradd -m -G wheel -s /bin/zsh tester; usermod -p '$(openssl passwd -6 -stdin <tester-password)' tester
@@ -326,6 +373,7 @@ sleep 30
 facts first-boot.txt "first boot, 30 s on"
 stop_guest root
 
+if [[ -z $luks ]]; then
 # --- The second version, from the mirror -------------------------------------------------
 # The mirror: SHA256SUMS(.gpg) as fetched (signed; they list other dailies
 # too, which aren't served) and V2's three files.  kde-linux-sysupdated's
@@ -379,10 +427,11 @@ facts first-boot.txt "V1 oneshot boot"
 [[ $(on root cat /etc/bko-version </dev/null) == "$V1" ]] || die "V1's /etc/bko-version isn't $V1"
 stop_guest root
 
+fi
 say "the default again, then as vm-run boots it (fresh UEFI variables, the fallback loader)"
 boot_disk v2-again-serial.log
 facts first-boot.txt "V2 again"
-[[ $(up first-boot.txt "V2 again") == "$V2" ]] || die "the default after the oneshot isn't $V2"
+[[ $(up first-boot.txt "V2 again") == "$V2" ]] || die "the default booted again isn't $V2"
 [[ $(on root cat /etc/bko-version </dev/null) == "$V2" ]] || die "V2's /etc/bko-version isn't $V2"
 stop_guest root
 cp "$OVMF_VARS" "$work/fresh-vars.fd"
@@ -395,7 +444,13 @@ facts first-boot.txt "fallback boot (fresh UEFI variables)"
 stop_guest root
 uefi=("${uefi_saved[@]}")
 
-{ echo "V1=$V1"; echo "V2=$V2"; echo "default=$V2"; echo "oneshot_v1=$v1_entry"
+if [[ -n $luks ]]; then
+    # The passphrase is in no log kept here.
+    leaks=$(grep -laF -f console-passphrase -- *.log *.txt || true)
+    [[ -z $leaks ]] || die "the passphrase is in $(paste -sd ' ' - <<<"$leaks")"
+fi
+{ [[ -n $luks ]] || { echo "V1=$V1"; echo "oneshot_v1=$v1_entry"; }
+  echo "V2=$V2"; echo "default=$V2"
   echo "stick=${stick##*/}"; } >versions.txt
 qemu-img snapshot -c fresh-install "$DISK"
 echo "--uefi --no-secure-boot --memory $MEMORY" >vm-run-options

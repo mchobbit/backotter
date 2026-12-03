@@ -296,6 +296,13 @@
   "SELinux labels": "not applicable; the guest runs AppArmor (LSMs lockdown,capability,landlock,yama,apparmor,tomoyo,bpf,ipe,ima,evm), which keeps no labels on disk",
   "Whole-disk needs (GPT, GRUB's NVRAM entry and EFI/kali, the initramfs, the swap partition)": "out of scope: whole-disk (HoltTest1 1Obscure recreates the disk and boots it alone from its NVRAM entry); here the scratch disk is laid out like the guest's and only its file systems' contents are restored"
  },
+ "kdelinux": {
+  "backups on the guest's own mounts (relatime) leave the source's atimes alone": "only symlinks' atimes move: readlink(2) has no O_NOATIME (both BACKOTTER.md)",
+  "birth times (statx btime on btrfs and vfat)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",
+  "project IDs": "btrfs and FAT take no project ID (chattr -p refused)",
+  "times of btrfs's placeholder directories in a snapshot (where a nested subvolume sits)": "btrfs stores nothing for the place of a nested subvolume inside a snapshot: new_simple_dir() makes that directory in memory (inode 2) with the current time; only those paths' mtime, atime and ctime are left out, the rest is judged",
+  "whole-disk needs (GPT, NVRAM, the subvolumes' IDs, parents and shared extents, the boot)": "out of scope: whole-disk (HoltTest1 recreates them and boots both versions); here inner.sh makes the targets' subvolumes and quotas as load's plan does"
+ },
  "kinoite44": {
   "[btrfs] birth times (statx btime on btrfs)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",
   "[btrfs] ostree hardlinked symlink objects (repository + both deployments)": "both tools relink regular files only (restic-bko's restorer, rustic-bko's hardlink_key), so each of ostree's hardlinked symlink objects comes back as its own symlink with the same target, mode, owner, times and label; accepted (docs/design/bazzite.md): composefs and ostree fsck read a symlink's target and xattrs, not its link count",

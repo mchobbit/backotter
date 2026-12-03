@@ -46,6 +46,7 @@ shares() {
     void-zbm-enc) echo void-zbm ;;          # built from void-zbm's inputs
     slackware15-uefi) echo slackware15 ;;   # built from slackware15's tree
     pclinuxos-bios) echo pclinuxos ;;       # built from pclinuxos's ISO and RPM
+    kdelinux-luks) echo kdelinux ;;         # built from kdelinux's sysupdate set
     gnomeos51-tpm) echo gnomeos51 ;;        # built from gnomeos51's ISO and feed copy
     omnios60-mirror) echo omnios60 ;;       # built from omnios60's cloud image
     mageia10-luks) echo mageia10 ;;         # its Live ISO is in mageia10's folder
@@ -201,7 +202,9 @@ steamos3)   cmd=(asm $T/make-steamos.sh steamos3 $IN/steamos3/steamdeck-oobe-rep
 # V1 202611240254 then V2 202611270255 by systemd-sysupdate, both from the
 # mirrored sysupdate sets in /bkoscratch/rebuild-inputs/kdelinux/sysupdate (every
 # SHA-256 pinned in the builder; upstream keeps 4 dailies). ~20 GB in W.
-kdelinux)   cmd=(asm $T/make-kdelinux.sh --iso-dir /bkoscratch/rebuild-inputs/kdelinux kdelinux "$W") ;;
+# kdelinux-luks: 202611270255 only, on LUKS2, a new LUKS passphrase,
+# console-passphrase, each build (typed at systemd's prompt by console-boot.py).
+kdelinux|kdelinux-luks) cmd=(asm $T/make-kdelinux.sh --iso-dir /bkoscratch/rebuild-inputs/kdelinux $G "$W") ;;
 # anduinos2: from AnduinOS's live ISO in /bkoscratch/rebuild-inputs/anduinos2 (or
 # the guest's own dir), its SHA-256 pinned in the builder; the ISO's packages only.
 anduinos2)  cmd=(asm $T/make-anduinos.sh "$SRC/AnduinOS-2.0.5-amd64.iso" "$W" anduinos2) ;;

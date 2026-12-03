@@ -44,6 +44,7 @@ stic	stic:hardenedbsd15-zfs	13.00	780	0.00	-	est. (no run yet): stic:ghostbsd26-
 stic	stic:mint22	13.57	814	0.00	-	st1_marks.tsv: median of 6 exit-0 runs
 stic	stic:microos	3.83	230	0.00	-	aeon.md M4: SticTest1 microos, 223 s on chopin (st1-m4a) and 233 s on cinqcent (st1-m4b), the reservation's wait not counted
 stic	stic:aeon	5.00	300	0.00	-	est. (no run yet): stic:microos (230 s, M4) and the larger ESP (4 GiB FAT, 72 MB of kernels) rounded up, as stictest1/README.md's estimate, until A3's first run (aeon.md)
+stic	stic:kdelinux	2.83	170	0.00	-	kde-linux.md K6: chopin, cinqcent 2026-12-03, 157-176 s
 stic	stic:mageia10	5.40	324	0.00	-	mageia.md F14: t2s-20261203T1006-33d8 PASS on cage 2026-12-03 (rel16, both archivers), 5.4 gm
 stic	stic:mx25	11.90	714	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:netbsd11	5.40	324	0.00	-	st1_marks.tsv: median of 5 exit-0 runs

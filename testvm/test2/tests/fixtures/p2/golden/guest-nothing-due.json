@@ -3049,7 +3049,9 @@
   "uncommitted": 0,
   "unreachable": []
  },
- "notes": [],
+ "notes": [
+  "not in any spec: kdelinux"
+ ],
  "set": null,
  "totals": {
   "cells": 101,

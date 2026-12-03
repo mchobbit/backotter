@@ -76,7 +76,7 @@ class TestManifests(unittest.TestCase):
         errs, reps, data = CM.check_stic(files)
         self.assertEqual(errs, [], "\n".join(errs[:20]))
         entries = CM.spec_entries(data)
-        self.assertEqual(len(entries), 87)   # (73, the five arm64 checks of docs/design/arm64.md A6, neon24, openbsd8-crypt, ubuntu24-luks, guix15-luks, guix15-lvm, guix15-zfs, pclinuxos, pclinuxos-bios, mageia10)
+        self.assertEqual(len(entries), 88)   # (73, the five arm64 checks of docs/design/arm64.md A6, neon24, openbsd8-crypt, ubuntu24-luks, guix15-luks, guix15-lvm, guix15-zfs, pclinuxos, pclinuxos-bios, mageia10, kdelinux)
         self.assertEqual(sorted(entries), DRIVE.all_guests())
 
     def test_entries_name_what_the_checks_share(self):
@@ -244,7 +244,7 @@ class TestLint(unittest.TestCase):
                     continue        # (a __pycache__ left by a run without -B)
                 with open(os.path.join(base, g, fn), errors="replace") as f:
                     n += "${BKO_TESTVM:-" in f.read()
-        self.assertEqual(n, 89)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's)
+        self.assertEqual(n, 90)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's, kdelinux's)
 
     def test_planted_references(self):
         lines = ['. "$WORK/testvm/vm-lib.sh"', "C=$W/testvm/compare", 'source ~/backotter-work/testvm/compare/x.sh',

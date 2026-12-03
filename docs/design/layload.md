@@ -611,6 +611,7 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
             [--accept-empty VG/LV]... [--no-nvram] [--removable]
+            [--leave-out-disk SRC]...
             [--repo REPO [--password-file FILE] [--snapshot ID]
              [--archiver PROGRAM]]
 ```
@@ -642,6 +643,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
+- `--leave-out-disk SRC`: SteamOS only (steamos.md): the source disk SRC,
+  not the system's and not in the backup (an SD card), gets no target and
+  isn't made; a target that is that disk is refused.  Without it such a disk
+  is a plan problem, which names the flag.  Each stage needs the same.
 - `--repo REPO`: the repository `restore` restores from (rustic-bko's
   `--repository`), with `--password-file FILE` (else rustic-bko asks),
   `--snapshot ID` (default `latest`) and `--archiver PROGRAM` (default

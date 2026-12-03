@@ -7388,9 +7388,10 @@ impl Builder<'_> {
     /// (docs/design/steamos.md, "The read-only top level and compression"):
     /// its superblock has `compress_zstd`, and neither a compression
     /// property nor an fstab `compress` option says how it got there, so
-    /// something mounted it compressed that the restore can't see (SteamOS
-    /// mounts its rootfs itself, with no fstab line).  Without it the files
-    /// would come back uncompressed and may not fit.  A filesystem whose
+    /// something mounted it compressed that the restore can't see.  Without
+    /// it the files would come back uncompressed and may not fit.  `SteamOS`'s
+    /// two rootfs always are (`steamos_mounts`), whose top level has a
+    /// property (`compression=zstd`).  A filesystem whose
     /// fstab says compress (every corpus dump with `compress_zstd`) keeps
     /// fstab's options as they are.
     pub(crate) fn btrfs_forces_zstd(&self, fs: &Value) -> bool {
@@ -7399,6 +7400,9 @@ impl Builder<'_> {
                 .and_then(Value::as_array)
                 .is_some_and(|f| f.iter().any(|x| x.as_str() == Some("compress_zstd")))
         };
+        if super::steamos::is_rootfs(&self.layout.v, fs) {
+            return true;
+        }
         (feature(self.btrfs_super(fs).as_ref()) || feature(Some(fs)))
             && !Self::btrfs_has_compression_property(fs)
             && !self.btrfs_fstab_compresses(fs)

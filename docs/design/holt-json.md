@@ -395,6 +395,8 @@ keeps today's behaviour.
   problems are coded `other`, and it changes `plan_sha256` only where it
   changes a command (a linear or striped LV's wipe, a thin snapshot made as
   a thin LV).  bko-rescue doesn't pass it yet: the problem's text names it.
+- `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
+  coded `other`, not passed by bko-rescue yet, named by the problem's text.
 
 ### Standard input, output and error
 

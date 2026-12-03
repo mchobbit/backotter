@@ -195,10 +195,36 @@ fn conf_flag(c: &[(String, String)], k: &str) -> bool {
         .is_some_and(|n| n != 0)
 }
 
-/// Whether a boot record names a loader of its own (`loader`), which steamcl
-/// takes before the slot's GRUB.
-fn conf_loader(c: &[(String, String)]) -> bool {
-    conf_get(c, "loader").is_some_and(|v| !v.is_empty())
+/// Whether B begins a program steamcl starts (`bootload.c`
+/// `valid_efi_binary`): 512 bytes or more, MZ, a PE header before 0x180, for
+/// x86-64.
+pub(crate) fn efi_program(b: &[u8]) -> bool {
+    let Some(h) = b.get(..512).filter(|h| h.starts_with(b"MZ")) else {
+        return false;
+    };
+    let at = u32::from_le_bytes([h[0x3c], h[0x3d], h[0x3e], h[0x3f]]) as usize;
+    at < 0x180 && h[at..at + 6] == *b"PE\0\0\x64\x86"
+}
+
+/// The path, on the slot's own efi partition, of the loader a boot record
+/// names (steamcl's `resolve_path`: `/` and `\` alike, a relative one from
+/// `\SteamOS`, where its old records' path is).  None for one with `..`,
+/// which is taken for no program.
+pub(crate) fn loader_path(v: &str) -> Option<String> {
+    let v = v.replace('\\', "/");
+    let p = if v.starts_with('/') {
+        v.trim_start_matches('/').to_string()
+    } else {
+        format!("SteamOS/{v}")
+    };
+    (!p.is_empty() && !p.split('/').any(|w| w == "..")).then_some(p)
+}
+
+/// The loader of its own a boot record names (`loader`), which steamcl takes
+/// before the slot's GRUB when it is a program (`efi_program`), else passes
+/// over.
+fn conf_loader(c: &[(String, String)]) -> Option<&str> {
+    conf_get(c, "loader").filter(|v| !v.is_empty())
 }
 
 /// The slot steamcl boots, by its rule (steamos-efi `bootload.c`,
@@ -415,6 +441,16 @@ pub(crate) fn find(disks: &[Value]) -> Option<(String, Vec<Role>, Vec<String>)> 
     None
 }
 
+/// Those of ROLES that are partitions of the disk D (a dump's).
+fn on_disk<'a>(d: &'a Value, roles: &'a [Role]) -> impl Iterator<Item = &'a Role> {
+    d.get("partitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("name").and_then(Value::as_str))
+        .filter_map(|n| roles.iter().find(|r| r.dev == n))
+}
+
 /// F(BASE) with ROLE readable at BASE: where the running system mounts it,
 /// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
 /// update is running), removed after.  None when it can't be read.
@@ -499,7 +535,7 @@ fn esp_json(sys: &Sys, base: &str) -> (Obj, Confs) {
 }
 
 /// One slot's efi partition, read at BASE.
-fn efi_json(sys: &Sys, base: &str, o: &mut Obj) {
+fn efi_json(sys: &Sys, base: &str, loader: Option<&str>, o: &mut Obj) {
     let cfg = sys.read(&join(base, GRUB_CFG)).map(|t| {
         let c = parse_grub_cfg(&t);
         Obj::new()
@@ -515,6 +551,7 @@ fn efi_json(sys: &Sys, base: &str, o: &mut Obj) {
         Obj::new()
             .set("bytes", b.len() as u64)
             .set("sha256", crate::bytes::sha256_hex(&b))
+            .set("efi_program", efi_program(&b))
             .set("embedded_search_kind", e.as_ref().map(|x| x.0.clone()))
             .set("embedded_search_value", e.map(|x| x.1))
             .build()
@@ -531,6 +568,21 @@ fn efi_json(sys: &Sys, base: &str, o: &mut Obj) {
     }
     o.put("grub_cfg", cfg);
     o.put("grubx64_efi", grub);
+    o.put(
+        "loader",
+        loader.map(|v| {
+            let p = loader_path(v);
+            let ok = p
+                .as_ref()
+                .and_then(|p| sys.read_bytes(&join(base, p)))
+                .is_some_and(|b| efi_program(&b));
+            Obj::new()
+                .set("value", v)
+                .set("path", p)
+                .set("efi_program", ok)
+                .build()
+        }),
+    );
     o.put("partsets", partsets);
     o.put("roothash", sys.exists(&join(base, ROOTHASH)));
 }
@@ -647,6 +699,22 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             missing.join(", ")
         ));
     }
+    // Another disk in use (a Steam Deck's SD card): not in the backup.
+    let system = disks
+        .iter()
+        .find(|d| on_disk(d, &roles).next().is_some())
+        .and_then(|d| d.get("name").and_then(Value::as_str))
+        .unwrap_or("the system's");
+    for d in disks.iter().filter(|d| {
+        !crate::rawpart::unmapped_kind(d)
+            && ["partition_table", "content"]
+                .iter()
+                .any(|k| d.get(k).is_some_and(|v| !v.is_null()))
+            && on_disk(d, &roles).next().is_none()
+    }) {
+        let n = d.get("name").and_then(Value::as_str).unwrap_or("?");
+        sys.warn(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout unless it is told to leave that disk out (--leave-out-disk {n}); a dump with --only-disk {system} doesn't list it"));
+    }
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.
     let (rauc, atomupd) = (active(sys, "rauc.service"), active(sys, "atomupd.service"));
@@ -670,7 +738,11 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
     let mut profiles = Vec::new();
     let mut tops = Vec::new();
     for s in SLOTS {
-        let r = read_slot(sys, s, s == slf, &role, !skip);
+        let loader = confs
+            .iter()
+            .find(|(x, _)| *x == s)
+            .and_then(|(_, c)| conf_loader(c));
+        let r = read_slot(sys, s, s == slf, &role, !skip, loader);
         if let Some(p) = r.profiles {
             profiles.push(p);
         }
@@ -692,13 +764,14 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         }
         o.build()
     };
-    confs.retain(|(s, c)| {
-        conf_loader(c)
-            || !slots.iter().any(|v: &Value| {
-                v.get("slot").and_then(Value::as_str) == Some(*s)
-                    && v.at(&["read", "efi"]) == Some(&Value::Bool(true))
-                    && v.get("grubx64_efi").is_none_or(Value::is_null)
-            })
+    confs.retain(|(s, _)| {
+        let is = |v: &Value, k: &str| v.at(&[k, "efi_program"]) == Some(&Value::Bool(true));
+        !slots.iter().any(|v: &Value| {
+            v.get("slot").and_then(Value::as_str) == Some(*s)
+                && v.at(&["read", "efi"]) == Some(&Value::Bool(true))
+                && !is(v, "loader")
+                && !is(v, "grubx64_efi")
+        })
     });
     let sel = selected(&confs);
     let esp_json = esp.map(|mut o| {
@@ -774,13 +847,14 @@ fn read_slot<'a>(
     booted: bool,
     role: &dyn Fn(&str) -> Option<&'a Role>,
     may_mount: bool,
+    loader: Option<&str>,
 ) -> SlotRead {
     let mut o = Obj::new().set("slot", s).set("booted", booted);
     let mut read = Obj::new();
     let efi = role(&format!("efi-{s}"));
     read.put(
         "efi",
-        efi.and_then(|r| with_mounted(sys, r, may_mount, |b| efi_json(sys, b, &mut o)))
+        efi.and_then(|r| with_mounted(sys, r, may_mount, |b| efi_json(sys, b, loader, &mut o)))
             .is_some(),
     );
     let dir = if booted { "/boot" } else { "/var/mnt/boot" };

@@ -76,11 +76,42 @@ pub fn fstab_of_the_eight(layout: &Value, e: &Value) -> bool {
     })
 }
 
+/// Whether the btrfs FS (storage.btrfs) is one of the two rootfs.
+pub fn is_rootfs(layout: &Value, fs: &Value) -> bool {
+    of(layout).is_some_and(|st| {
+        SLOTS.iter().any(|x| {
+            role(st, &format!("rootfs-{x}"))
+                .and_then(|r| s(r, "device"))
+                .is_some_and(|d| strs(fs.get("devices")).contains(&d))
+        })
+    })
+}
+
 /// Slot X's part of the dump.
 fn slot<'a>(st: &'a Value, x: &str) -> Option<&'a Value> {
     objs(st.get("slots"))
         .into_iter()
         .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
+}
+
+/// The roles whose partition is on the disk D.
+pub fn roles_on(st: &Value, d: &super::layout::Disk) -> Vec<&'static str> {
+    LABELS
+        .into_iter()
+        .filter(|l| {
+            role(st, l)
+                .and_then(|r| s(r, "device"))
+                .is_some_and(|n| d.parts.iter().any(|p| p.name == n))
+        })
+        .collect()
+}
+
+/// Slot X's boot record's own loader, as the dump found it: the value, and
+/// whether it was a program on that slot's efi partition (None: the record
+/// names none, or the dump is from before bko-holt looked).
+fn own_loader(st: &Value, x: &str) -> Option<(String, bool)> {
+    let l = slot(st, x)?.get("loader")?;
+    Some((s(l, "value")?, yes(l, &["efi_program"])))
 }
 
 /// Whether the dump read slot X's efi partition and found no GRUB there at
@@ -118,15 +149,48 @@ pub struct Want {
     pub others: Vec<(String, String)>,
     /// The slots that had no GRUB on the source.
     pub no_grub: Vec<String>,
+    /// The slots whose boot record named a loader that was a program.
+    pub loaders: Vec<String>,
 }
 
 /// The check's fixed part.  Before it, the header sets `t`, `self`, `other`
 /// and `sel`, and the functions `pu LABEL` (a role's PARTUUID), `fsid SLOT`,
 /// `extra "NAME PARTUUID"` (one of the disk's other partitions), `nogrub
-/// SLOT` and `devs` (a `gpt` line a role and an `rfs` line a rootfs).
+/// SLOT` `ownldr SLOT` and `devs` (a `gpt` line a role and an `rfs` line a rootfs).
 const CHECK: &str = r#"errs=; nbad=0
 err() { errs="${errs}steamos: $*
 "; nbad=$((nbad + 1)); }
+# A program steamcl starts (its valid_efi_binary): 512 bytes, MZ, a PE header
+# before 0x180, x86-64.
+prog() {
+  [ -f "$1" ] || return 1
+  dd if="$1" bs=512 count=1 2>/dev/null | od -An -v -tu1 | awk '
+    { for (i = 1; i <= NF; i++) b[n++] = $i }
+    END { if (n < 512 || b[0] != 77 || b[1] != 90) exit 1
+      p = b[60] + 256 * b[61] + 65536 * b[62] + 16777216 * b[63]
+      if (p >= 384) exit 1
+      exit !(b[p] == 80 && b[p+1] == 69 && b[p+2] == 0 && b[p+3] == 0 && b[p+4] == 100 && b[p+5] == 134) }'
+}
+# The loader slot $1's boot record names, whose efi partition is at $2: into
+# `lv` the value, `lp` the file (a relative path is from \SteamOS); fails
+# unless it is a program there.
+ldr() {
+  lv=; lp=
+  [ -f "$t/esp/SteamOS/conf/$1.conf" ] || return 1
+  lv=$(awk '
+    /^[ \t]*#/ { next }
+    { p = match($0, /[:=]/); if (!p) next
+      key = substr($0, 1, p - 1); v = substr($0, p + 1)
+      gsub(/^[ \t]+|[ \t\r]+$/, "", key); gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+      if (key == "loader") l = v }
+    END { print l }' "$t/esp/SteamOS/conf/$1.conf")
+  [ -n "$lv" ] || return 1
+  lp=$(printf '%s' "$lv" | tr '\\' /)
+  case $lp in /*) ;; *) lp=/SteamOS/$lp ;; esac
+  case $lp/ in */../*) return 1 ;; esac
+  lp=$2$lp
+  prog "$lp"
+}
 lc() { printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' \t\r'; }
 for f in steamos/steamcl.efi boot/bootx64.efi; do
   [ -f "$t/esp/efi/$f" ] || err "efi/$f isn't on the restored ESP"
@@ -190,10 +254,11 @@ gr() {
   c=$3/EFI/steamos/grub.cfg
   if [ ! -f "$c" ] && [ ! -f "$3/EFI/steamos/grubx64.efi" ] && nogrub "$1"; then
     echo "steamos: warning: slot $1 had no GRUB on the source (never installed or updated): restored so, and it boots nothing" >&2
-    [ "$1" != "$sel" ] || err "slot $1, which steamcl boots, has no GRUB"
+    if [ "$1" = "$sel" ] && ! ldr "$1" "$3"; then err "slot $1, which steamcl boots, has no GRUB"; fi
     return 0
   fi
-  [ -s "$3/EFI/steamos/grubx64.efi" ] || err "efi-$1: EFI/steamos/grubx64.efi isn't there"
+  if [ ! -s "$3/EFI/steamos/grubx64.efi" ]; then err "efi-$1: EFI/steamos/grubx64.efi isn't there"
+  elif ! prog "$3/EFI/steamos/grubx64.efi"; then err "efi-$1: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program"; fi
   if [ ! -f "$c" ]; then err "efi-$1: EFI/steamos/grub.cfg isn't there"; return 0; fi
   v=$(awk '
     { i = 1; if ($1 == "steamenv_boot") i = 2 }
@@ -236,9 +301,16 @@ for x in A B; do
   if [ "$x" = "$self" ]; then r=$t; else r=$t/var/mnt; fi
   for pf in all self other shared A B dev; do psf "$r/efi/SteamOS/partsets" "$x" "$pf"; done
   gr "$x" "$r" "$r/efi"
+  if ldr "$x" "$r/efi"; then
+    echo "steamos: warning: slot $x's boot record names its own loader ($lv), a valid EFI program: steamcl starts it, not GRUB, and where it leads isn't checked" >&2
+  elif ownldr "$x"; then
+    err "efi-$x: the loader its boot record names (${lv:-none}) isn't a valid x86-64 EFI program, as the dump's was"
+  elif [ -n "$lv" ]; then
+    echo "steamos: warning: the loader slot $x's boot record names ($lv) isn't a valid x86-64 EFI program on efi-$x: steamcl passes over it" >&2
+  fi
 done
 # The boot records, and the slot steamcl boots by its own rule: of the slots
-# with a loader, the newest boot-requested-at first (a tie: B), image-invalid
+# with a loader (a program), the newest boot-requested-at first (a tie: B), image-invalid
 # ones after the rest, boot-other ones skipped (when all are, the last).
 rec() {
   [ -f "$t/esp/SteamOS/conf/$1.conf" ] || return 1
@@ -250,20 +322,19 @@ rec() {
       gsub(/^[ \t]+|[ \t\r]+$/, "", key); gsub(/^[ \t]+|[ \t\r]+$/, "", v)
       if (key == "image-invalid") inv = v
       else if (key == "boot-requested-at") at = v
-      else if (key == "boot-other") oth = v
-      else if (key == "loader") ldr = v }
-    END { print (num(inv) + 0 != 0), num(at), (num(oth) + 0 != 0), (ldr != "") }' "$t/esp/SteamOS/conf/$1.conf"
+      else if (key == "boot-other") oth = v }
+    END { print (num(inv) + 0 != 0), num(at), (num(oth) + 0 != 0) }' "$t/esp/SteamOS/conf/$1.conf"
 }
-if ra=$(rec A); then a=1; else a=; ra="1 0 1 0"; fi
-if rb=$(rec B); then b=1; else b=; rb="1 0 1 0"; fi
+if ra=$(rec A); then a=1; else a=; ra="1 0 1"; fi
+if rb=$(rec B); then b=1; else b=; rb="1 0 1"; fi
 [ -n "$a" ] || err "SteamOS/conf/A.conf isn't on the restored ESP"
 [ -n "$b" ] || err "SteamOS/conf/B.conf isn't on the restored ESP"
 if [ -n "$a" ] && [ -n "$b" ]; then
   set -- $ra $rb
   if [ "$self" = A ]; then da=$t; db=$t/var/mnt; else da=$t/var/mnt; db=$t; fi
-  la=$4; [ ! -f "$da/efi/EFI/steamos/grubx64.efi" ] || la=1
-  lb=$8; [ ! -f "$db/efi/EFI/steamos/grubx64.efi" ] || lb=1
-  if [ "$1" -lt "$5" ] || { [ "$1" -eq "$5" ] && [ "$2" -gt "$6" ]; }; then one=A; two=B; o1=$3; else one=B; two=A; o1=$7; fi
+  la=0; if prog "$da/efi/EFI/steamos/grubx64.efi" || ldr A "$da/efi"; then la=1; fi
+  lb=0; if prog "$db/efi/EFI/steamos/grubx64.efi" || ldr B "$db/efi"; then lb=1; fi
+  if [ "$1" -lt "$4" ] || { [ "$1" -eq "$4" ] && [ "$2" -gt "$5" ]; }; then one=A; two=B; o1=$3; else one=B; two=A; o1=$6; fi
   now=$one
   [ "$o1" = 0 ] || now=$two
   if [ "$la" = 0 ]; then now=B; fi
@@ -311,8 +382,12 @@ pub fn check_script(t: &str, w: &Want) -> String {
     for x in &w.no_grub {
         nogrub += &format!(" {}) return 0 ;;", q(x));
     }
+    let mut ownldr = String::new();
+    for x in &w.loaders {
+        ownldr += &format!(" {}) return 0 ;;", q(x));
+    }
     format!(
-        "t=$(readlink -f {}) || exit 1; self={}; sel={}\npu() {{ case $1 in{pu} esac; }}\nfsid() {{ case $1 in{fsid} esac; }}\nextra() {{ case $1 in{extra} esac; return 1; }}\nnogrub() {{ case $1 in{nogrub} esac; return 1; }}\ndevs() {{\n{devs}:\n}}\n{CHECK}",
+        "t=$(readlink -f {}) || exit 1; self={}; sel={}\npu() {{ case $1 in{pu} esac; }}\nfsid() {{ case $1 in{fsid} esac; }}\nextra() {{ case $1 in{extra} esac; return 1; }}\nnogrub() {{ case $1 in{nogrub} esac; return 1; }}\nownldr() {{ case $1 in{ownldr} esac; return 1; }}\ndevs() {{\n{devs}:\n}}\n{CHECK}",
         q(t),
         q(&w.slf),
         q(&w.selected),
@@ -322,8 +397,9 @@ pub fn check_script(t: &str, w: &Want) -> String {
 impl Builder<'_> {
     /// The eight filesystems at the backup tree's paths, which no fstab
     /// line mounts; each rootfs through compress-force=zstd, as Valve's
-    /// image wrote it (no property and no mount option says so, and
-    /// uncompressed it may not fit its 5 GiB).
+    /// image wrote it, whatever the top level's compression property says
+    /// (it is zstd on Valve's; one alone doesn't force, and uncompressed the
+    /// files don't fit the 5 GiB).
     pub(crate) fn steamos_mounts(&mut self, st: &Value) -> Vec<(String, Cmd)> {
         let t = self.opts.target.clone();
         let Some(slf) = self_slot(st) else {
@@ -367,7 +443,7 @@ impl Builder<'_> {
             let why = format!(
                 "SteamOS: {label}, {what}{}",
                 if zstd {
-                    "; compress-force=zstd: Valve's image is zstd-compressed, and no property or fstab option says so"
+                    "; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit"
                 } else {
                     ""
                 }
@@ -476,18 +552,24 @@ impl Builder<'_> {
             .and_then(Value::as_str)
             .map(str::to_string);
         match selected.as_deref() {
-            None if SLOTS.iter().any(|x| st.at(&["esp", "confs", x]).is_some_and(|c| !c.is_null())) => self.problems.push("SteamOS: no slot has both a boot record and a loader (EFI/steamos/grubx64.efi on its efi partition), so steamcl boots nothing on the source".into()),
+            None if SLOTS.iter().any(|x| st.at(&["esp", "confs", x]).is_some_and(|c| !c.is_null())) => self.problems.push("SteamOS: no slot has both a boot record and a loader (a valid EFI program: EFI/steamos/grubx64.efi on its efi partition, or the record's own), so steamcl boots nothing on the source".into()),
             None if st.get("esp").is_some_and(|e| !e.is_null()) => self.problems.push("SteamOS: the dump found no boot records (SteamOS/conf/A.conf and B.conf on the ESP), which steamcl boots by".into()),
             Some(x) if x != slf => self.notes.push(format!("SteamOS: the source's boot records select slot {x}, not {slf}, the slot it was running (an update had finished and not been rebooted into, or a switch of slots was asked for): the restored system boots {x} first, as the source would have")),
             _ => {}
         }
         for x in SLOTS {
             if no_grub(st, x) {
-                if selected.as_deref() == Some(x) {
+                let own = own_loader(st, x).is_some_and(|l| l.1);
+                if selected.as_deref() == Some(x) && !own {
                     self.problems.push(format!("SteamOS: steamcl boots slot {x}, which had no GRUB on the source: the restored system would boot nothing"));
-                } else {
+                } else if !own {
                     self.notes.push(format!("SteamOS: slot {x} had no GRUB on the source (never installed or updated): restored so; it boots nothing until the next update writes it"));
                 }
+            }
+            match own_loader(st, x) {
+                Some((l, true)) => self.notes.push(format!("SteamOS: WARNING: slot {x}'s boot record names its own loader ({l}), a valid EFI program on the source: steamcl starts it, not GRUB, and the boot stage checks only that it is still one")),
+                Some((l, false)) => self.notes.push(format!("SteamOS: the loader slot {x}'s boot record names ({l}) wasn't a valid x86-64 EFI program on efi-{x}: steamcl passes over it, as it did on the source")),
+                None => {}
             }
             // Read-only or not, as the source was (boot_tail).
             let dev = role(st, &format!("rootfs-{x}")).and_then(|r| s(r, "device"));
@@ -543,7 +625,7 @@ impl Builder<'_> {
         let mut system = Vec::new();
         for d in self.layout.disks.iter().filter(|d| d.used) {
             if !d.parts.iter().any(|p| roles.contains(&p.name)) {
-                others.push(d.describe());
+                others.push((d.name.clone(), d.describe()));
                 continue;
             }
             system.push(d.name.clone());
@@ -554,8 +636,11 @@ impl Builder<'_> {
                 }
             }
         }
+        // The user's call (2026-12-03): offered, never done by itself.
         if !others.is_empty() && !system.is_empty() {
-            self.problems.push(format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; dump again with --only-disk {}", others.join("; "), system.join(" --only-disk ")));
+            let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
+            let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+            self.problems.push(format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk ")));
         }
         if !parts.is_empty() {
             self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {} not in the backup, which is the eight SteamOS partitions only: made anew and EMPTY on the target, and whatever the target holds there is erased", parts.join(", "), if parts.len() == 1 { "is" } else { "are" }));
@@ -574,6 +659,11 @@ impl Builder<'_> {
             no_grub: SLOTS
                 .iter()
                 .filter(|x| no_grub(st, x))
+                .map(ToString::to_string)
+                .collect(),
+            loaders: SLOTS
+                .iter()
+                .filter(|x| own_loader(st, x).is_some_and(|l| l.1))
                 .map(ToString::to_string)
                 .collect(),
             ..Want::default()
@@ -693,7 +783,17 @@ mod tests {
                 .collect(),
             others: vec![("Basic data partition".into(), pu(9))],
             no_grub: vec![],
+            loaders: vec![],
         }
+    }
+
+    /// The start of an x86-64 EFI program, GRUB's shape.
+    fn efi() -> Vec<u8> {
+        let mut b = vec![0u8; 600];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c] = 0x80;
+        b[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
+        b
     }
 
     /// grub.cfg as 3.8.14's update-grub writes it (its shape, cut short).
@@ -746,7 +846,7 @@ mod tests {
                 &format!("{at}/efi/EFI/steamos/grub.cfg"),
                 grub_cfg(&format!("--fs-uuid --set=root {}", FS[x]), k),
             )
-            .file(&format!("{at}/efi/EFI/steamos/grubx64.efi"), "MZ")
+            .file(&format!("{at}/efi/EFI/steamos/grubx64.efi"), efi())
             .file(&format!("{at}/boot/vmlinuz-{k}"), "k")
             .file(&format!("{at}/boot/initramfs-{k}.img"), "i")
             .file(&format!("{at}/boot/amd-ucode.img"), "u");
@@ -1100,5 +1200,112 @@ mod tests {
         std::fs::remove_dir_all(t.p("/t/var/mnt/efi/EFI")).unwrap();
         w.no_grub = vec!["A".into(), "B".into()];
         fails(&t, &w, "select slot (none: neither has a loader)", 2);
+    }
+
+    /// The program test, in Rust (dump's) and in the check's shell, alike.
+    #[test]
+    fn efi_programs() {
+        let edit = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = efi();
+            f(&mut b);
+            b
+        };
+        for (b, ok) in [
+            (efi(), true),
+            (edit(&|b| b.truncate(512)), true),
+            (edit(&|b| b.truncate(511)), false),
+            (edit(&|b| b[0] = b'N'), false),
+            (edit(&|b| b[0x81] = 0), false),
+            (edit(&|b| b[0x84..0x86].copy_from_slice(&[0x4c, 1])), false),
+            (edit(&|b| b[0x3d] = 2), false),
+            (edit(&|b| b[0x3f] = 0xff), false),
+            (
+                edit(&|b| {
+                    b[0x3c] = 0x7f;
+                    b[0x3d] = 1;
+                    b[0x17f..0x185].copy_from_slice(b"PE\0\0\x64\x86");
+                }),
+                true,
+            ),
+            (b"MZ".to_vec(), false),
+            (vec![], false),
+        ] {
+            assert_eq!(crate::steamos::efi_program(&b), ok, "{:?}", b.get(..2));
+            let t = tree();
+            t.file("/t/efi/EFI/steamos/grubx64.efi", &b);
+            let (pass, _, err) = check(&t, &want());
+            assert_eq!(pass, ok, "{} bytes: {err}", b.len());
+        }
+    }
+
+    /// A boot record's own loader: taken only when it is a program on that
+    /// slot's efi partition.
+    #[test]
+    fn check_own_loader() {
+        let conf_of =
+            |l: &str| conf("20261127120000", "0", "0").replace("loader: ", &format!("loader: {l}"));
+        let b = "/t/esp/SteamOS/conf/B.conf";
+        // Missing, not a program, outside: said, and GRUB counts.
+        for l in ["\\EFI\\x\\y.efi", "bad.efi", "../../etc/x"] {
+            let t = tree();
+            t.file(b, conf_of(l))
+                .file("/t/efi/SteamOS/bad.efi", "MZ")
+                .file("/t/etc/x", efi());
+            let (ok, _, err) = check(&t, &want());
+            assert!(ok && err.contains(&format!("({l}) isn't a valid")), "{err}");
+            // It was one on the source.
+            let mut w = want();
+            w.loaders = vec!["B".into()];
+            fails(
+                &t,
+                &w,
+                &format!("efi-B: the loader its boot record names ({l})"),
+                1,
+            );
+        }
+        // Programs: absolute, relative to \SteamOS, either slash; on the
+        // other slot's efi partition it is none.
+        for (l, f) in [
+            ("\\EFI\\x\\my ldr.efi", "EFI/x/my ldr.efi"),
+            ("/EFI/x/y.efi", "EFI/x/y.efi"),
+            ("sub\\y.efi", "SteamOS/sub/y.efi"),
+        ] {
+            assert_eq!(crate::steamos::loader_path(l).as_deref(), Some(f));
+            let mut w = want();
+            w.loaders = vec!["B".into()];
+            let t = tree();
+            t.file(b, conf_of(l)).file(&format!("/t/efi/{f}"), efi());
+            let (ok, _, err) = check(&t, &w);
+            assert!(ok && err.contains("steamcl starts it, not GRUB"), "{err}");
+            let t = tree();
+            t.file(b, conf_of(l))
+                .file(&format!("/t/var/mnt/efi/{f}"), efi());
+            fails(&t, &w, "efi-B: the loader its boot record names", 1);
+        }
+        // No GRUB in B: its own loader makes it a candidate, a bad one not.
+        let t = tree();
+        std::fs::remove_dir_all(t.p("/t/efi/EFI")).unwrap();
+        t.file(b, conf_of("y.efi"));
+        let mut w = want();
+        w.no_grub = vec!["B".into()];
+        fails(&t, &w, "select slot A, the dump's B", 2);
+        t.file("/t/efi/SteamOS/y.efi", efi());
+        assert!(check(&t, &w).0, "{:?}", check(&t, &w));
+    }
+
+    /// An update's dev.conf on the ESP (S1) is no slot's: whatever it says.
+    #[test]
+    fn check_ignores_dev_conf() {
+        let t = tree();
+        for c in [
+            conf("0", "0", "0").replace("title: X", "title:"),
+            conf("99999999999999", "0", "0").replace("loader: ", "loader: \\nope.efi"),
+            "garbage".into(),
+        ] {
+            t.file("/t/esp/SteamOS/conf/dev.conf", c);
+            let (ok, out, err) = check(&t, &want());
+            assert!(ok && err.is_empty(), "{out}{err}");
+            assert!(out.contains("steamcl boots slot B"), "{out}");
+        }
     }
 }

@@ -1503,10 +1503,17 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // --pools: the layout without the pools it leaves untouched, and their
     // disks; a --map of one of those, or a target holding one, refused.
     let only = (!opts.pools.is_empty()).then(|| layout.only_pools(&opts.pools));
-    let src: &Layout = only.as_ref().map_or(layout, |o| &o.layout);
+    let all: &Layout = only.as_ref().map_or(layout, |o| &o.layout);
+    // --leave-out-disk: the same for the disks it names.
+    let left = (!opts.leave_out.is_empty()).then(|| all.leave_out_disks(&opts.leave_out));
+    let src: &Layout = left.as_ref().map_or(all, |o| &o.layout);
     let mut o2 = opts.clone();
     if let Some(o) = &only {
         o2.maps.retain(|(s, _)| !o.disks.contains(s));
+    }
+    if let Some(o) = &left {
+        o2.maps
+            .retain(|(s, _)| !o.disks.iter().any(|d| d.name == *s));
     }
     let system = scan(sys, &o2, &layout_pools(src));
     let mut mapping = map_disks(src, &o2, &system, sys);
@@ -1523,6 +1530,12 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         mapping
             .problems
             .extend(left_out_pool_problems(opts, o, &mapping, &system));
+    }
+    if let Some(o) = &left {
+        mapping.problems.extend(o.problems.iter().cloned());
+        mapping.notes.extend(o.notes.iter().cloned());
+        let p = left_out_disk_problems(opts, o, &mapping, &system);
+        mapping.problems.extend(p);
     }
     let mut fit = Fit::default();
     if let Some(pct) = opts.fit_largest {
@@ -1546,9 +1559,10 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             }
         }
     }
-    let mut out: Cow<'a, Layout> = match &only {
-        Some(o) => Cow::Owned(o.layout.clone()),
-        None => Cow::Borrowed(layout),
+    let mut out: Cow<'a, Layout> = if only.is_some() || left.is_some() {
+        Cow::Owned(src.clone())
+    } else {
+        Cow::Borrowed(layout)
     };
     if let Some(v) = fit.v.clone() {
         match Layout::from_json(v) {
@@ -1596,6 +1610,81 @@ pub fn left_out_pool_problems(
                         .with("disk", src)
                         .with("target", tgt)
                         .with("pool", pool),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// --leave-out-disk's refusals: a --map of a disk left out, and a target
+/// here that is one: its WWID or serial, its partition table's identifier or
+/// a filesystem of it (none of them the layout's remaining disks' too).
+pub fn left_out_disk_problems(
+    opts: &Options,
+    left: &crate::load::layout::LeftOut,
+    m: &Mapping,
+    system: &System,
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (src, dst) in &opts.maps {
+        if left.disks.iter().any(|d| d.name == *src) {
+            out.push(
+                Problem::new(
+                    ProblemCode::Other,
+                    format!(
+                        "--map {src}={dst}: --leave-out-disk leaves {src} out, so it has no target"
+                    ),
+                )
+                .with("disk", src),
+            );
+        }
+    }
+    let uuids = |d: &Disk| -> Vec<String> {
+        std::iter::once(&d.content)
+            .chain(d.parts.iter().map(|p| &p.content))
+            .filter_map(|c| c.get("uuid").and_then(crate::json::Value::as_str))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    let id = |d: &Disk| {
+        d.table
+            .as_ref()
+            .and_then(|t| t.id.as_ref())
+            .map(|i| i.to_ascii_lowercase())
+            .filter(|i| i != "0x00000000")
+    };
+    let kept = layout_uuids(&left.layout);
+    let kept_ids: Vec<String> = left.layout.disks.iter().filter_map(id).collect();
+    for (src, tgt) in &m.pairs {
+        let Some(t) = system.disk(tgt) else { continue };
+        for d in &left.disks {
+            let same = same_identity(d, &t.b)
+                && !left
+                    .layout
+                    .disk(src)
+                    .is_some_and(|k| same_identity(k, &t.b));
+            let table = id(d).is_some_and(|i| {
+                !kept_ids.contains(&i)
+                    && t.table
+                        .as_ref()
+                        .is_some_and(|x| table_id(x).eq_ignore_ascii_case(&i))
+            });
+            let fs = uuids(d)
+                .iter()
+                .any(|u| !kept.contains(u) && t.uuids.contains(u));
+            if same || table || fs {
+                out.push(
+                    Problem::new(
+                        ProblemCode::Other,
+                        format!(
+                            "{src} -> {}: the target is {}, which --leave-out-disk leaves untouched; refused",
+                            t.path(),
+                            d.name
+                        ),
+                    )
+                    .with("disk", src)
+                    .with("target", tgt),
                 );
             }
         }

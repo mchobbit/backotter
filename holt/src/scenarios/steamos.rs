@@ -130,8 +130,10 @@ fn grub_cfg(fsid: &str, k: &str) -> String {
 
 /// grubx64.efi with its early config in it, uncompressed.
 fn grubx64(fsid: &str) -> Vec<u8> {
-    let mut b = b"MZ".to_vec();
-    b.extend(vec![0u8; 300]);
+    let mut b = vec![0u8; 512];
+    b[..2].copy_from_slice(b"MZ");
+    b[0x3c] = 0x80;
+    b[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
     b.extend(
         format!("search --no-floppy --fs-uuid --set=root {fsid}\nset prefix=($root)/boot/grub\n")
             .bytes(),
@@ -365,6 +367,10 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
         )
         .file(&format!("{esp}/SteamOS/conf/A.conf"), conf(sa, "0", "A"))
         .file(&format!("{esp}/SteamOS/conf/B.conf"), conf(sb, ob, "B"));
+    if st.b_updated() {
+        // holo-bootconf's, since the update (S1): all zeros, no title.
+        t.file(&format!("{esp}/SteamOS/conf/dev.conf"), conf("0", "0", ""));
+    }
     if st.factory_reset {
         t.file(&format!("{esp}/efi/steamos/factory-reset/home.cfg"), "\n");
     }
@@ -388,7 +394,10 @@ pub(super) fn steamos_runner(st: Steam) -> FakeRunner {
     for at in ["/".to_string(), format!("{MNT}rootfs-{}", SLOT[o])] {
         r = r
             .with(&format!("btrfs property get -t s {at}"), "ro=true\n")
-            .with(&format!("btrfs property get -t i {at}"), "")
+            .with(
+                &format!("btrfs property get -t i {at}"),
+                "compression=zstd\n",
+            )
             .with(&format!("btrfs property get -ts {at} ro"), "ro=true\n")
             .with(&format!("du -sxb {at}"), &format!("3584327680\t{at}\n"))
             .with(&format!("compsize -b -x {at}"), total);
@@ -1309,8 +1318,8 @@ fn steamos_load_beyond_the_eight() {
         f(&mut w);
         plan(&w, &[])
     };
-    // An SD card: refused, by the disk's name.
-    let b = edit(&|w| {
+    // An SD card: refused, by the disk's name, and the way out offered.
+    let sd = |w: &mut Value| {
         let Some(Value::Arr(a)) = w.at_mut(&["storage", "disks"]) else {
             panic!("disks")
         };
@@ -1322,9 +1331,11 @@ fn steamos_load_beyond_the_eight() {
             p[0].put("partlabel", "games");
         }
         a.push(d);
-    });
+    };
+    let b = edit(&sd);
     assert!(
         has(&b.problems, "SteamOS: the dump has mmcblk0 (")
+            && has(&b.problems, "give load --leave-out-disk mmcblk0; or")
             && has(&b.problems, "dump again with --only-disk vda"),
         "{:?}",
         b.problems
@@ -1397,4 +1408,296 @@ fn steamos_fstab_line() {
         b.notes
     );
     assert_eq!(b.mount_points.len(), 8);
+}
+
+/// --leave-out-disk: the SD card gets no target and no command names it; a
+/// target that is the card is refused, as are a --map of it, the system's
+/// own disk and a name the layout doesn't have; nothing is left out unasked.
+#[test]
+fn steamos_leave_out_disk() {
+    use crate::load::layout::Layout;
+    use crate::load::{Parsed, target};
+    let (mut v, _) = steamos_dump(Steam::default());
+    // The sample ext4's size, made to fit its partition (sizes.rs).
+    if let Some(Value::Arr(p)) = v.at_mut(&["storage", "disks", "0", "partitions"]) {
+        for p in p {
+            if let Some(c) = p.at_mut(&["content"]).filter(|c| s(c, &["type"]) == "ext4") {
+                c.put("size_bytes", 1u64 << 20);
+            }
+        }
+    }
+    let mut w = v.clone();
+    let Some(Value::Arr(a)) = w.at_mut(&["storage", "disks"]) else {
+        panic!("disks")
+    };
+    let mut d = a[0].clone();
+    d.put("name", "mmcblk0");
+    d.put("serial", "0xcafe");
+    d.put("model", "SD512");
+    d.at_mut(&["partition_table"])
+        .unwrap()
+        .put("disk_guid", "5d000000-0000-4000-8000-0000000000dd");
+    if let Some(Value::Arr(p)) = d.at_mut(&["partitions"]) {
+        p.retain(|x| s(x, &["partlabel"]) == "home");
+        p[0].put("name", "mmcblk0p1");
+        p[0].put("partlabel", "games");
+        p[0].at_mut(&["content"])
+            .unwrap()
+            .put("uuid", "5d000000-0000-4000-8000-000000000001");
+    }
+    a.push(d);
+    let l = Layout::from_json(w).unwrap();
+    let opts = |a: &[&str]| {
+        let mut x = vec!["l.json".to_string()];
+        x.extend(a.iter().map(ToString::to_string));
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&x) else {
+            panic!("{x:?}")
+        };
+        o
+    };
+    // The plan of what's left: the system's disk alone, every command the
+    // one a dump without the card gets.
+    let left = l.leave_out_disks(&["mmcblk0".to_string()]);
+    assert!(left.problems.is_empty(), "{:?}", left.problems);
+    assert!(has(&left.notes, "source disk mmcblk0 ("));
+    let names: Vec<&str> = left.layout.disks.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["vda"]);
+    let (b, plain) = (plan(&left.layout.v, &[]), plan(&v, &[]));
+    assert_eq!(
+        (&b.problems, &b.notes, &b.stages),
+        (&plain.problems, &plain.notes, &plain.stages)
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    for (n, why) in [
+        ("vda", "--leave-out-disk vda: it holds SteamOS's own esp, "),
+        ("sdz", "--leave-out-disk sdz: the layout has no disk sdz"),
+    ] {
+        let x = l.leave_out_disks(&[n.to_string()]);
+        assert!(has(&x.problems, why), "{:?}", x.problems);
+        assert_eq!(x.layout.disks.len(), 2);
+    }
+    // Not SteamOS.
+    let mut other = l.v.clone();
+    other.at_mut(&["boot"]).unwrap().put("steamos", Value::Null);
+    let x = Layout::from_json(other)
+        .unwrap()
+        .leave_out_disks(&["mmcblk0".to_string()]);
+    assert!(
+        has(&x.problems, "only SteamOS's backup"),
+        "{:?}",
+        x.problems
+    );
+    assert_eq!(x.layout.disks.len(), 2);
+    // A structure over both disks, and a pool on the card.
+    let mut x = l.v.clone();
+    x.at_mut(&["storage"]).unwrap().put(
+        "btrfs",
+        crate::json::parse(r#"[{"uuid": "u", "devices": ["vda8", "mmcblk0p1"]}]"#).unwrap(),
+    );
+    let x = Layout::from_json(x)
+        .unwrap()
+        .leave_out_disks(&["mmcblk0".to_string()]);
+    assert!(
+        has(
+            &x.problems,
+            "--leave-out-disk: btrfs filesystem u spans kept and left-out disks"
+        ),
+        "{:?}",
+        x.problems
+    );
+    let mut x = l.v.clone();
+    x.at_mut(&["storage", "disks", "1", "partitions", "0", "content"])
+        .unwrap()
+        .put("type", "zfs_member");
+    let x = Layout::from_json(x)
+        .unwrap()
+        .leave_out_disks(&["mmcblk0".to_string()]);
+    assert!(has(&x.problems, "a ZFS pool's vdev"), "{:?}", x.problems);
+    assert_eq!(x.layout.disks.len(), 2);
+    // The targets here: vdb blank, vdc the card itself (its table).
+    let t = Tree::new("steamos-leave-out");
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let blank = vec![0u8; 50 * super::MIB];
+    t.disk("vdb", "253:16", &blank, 512);
+    let mut card = blank.clone();
+    let pu = partuuid(1);
+    write_gpt(
+        &mut card,
+        512,
+        &GptSpec {
+            disk_guid: "5d000000-0000-4000-8000-0000000000dd",
+            parts: vec![(MSDATA, pu.as_str(), 2048, 4095, 0, "games")],
+        },
+    );
+    t.disk("vdc", "253:32", &card, 512);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let prep = |a: &[&str]| {
+        let o = opts(a);
+        let p = target::prepare(&l, &o, &sys);
+        let text: Vec<String> = p.mapping.problems.iter().map(|x| x.text.clone()).collect();
+        (p.mapping.pairs.clone(), text)
+    };
+    let one = vec![("vda".to_string(), "vdb".to_string())];
+    let (pairs, p) = prep(&["--map", "vda=vdb", "--leave-out-disk", "mmcblk0"]);
+    assert!(pairs == one && p.is_empty(), "{pairs:?} {p:?}");
+    // Not asked for: the card needs a target, nothing is dropped.
+    let (_, p) = prep(&["--map", "vda=vdb"]);
+    assert!(has(&p, "source disk mmcblk0 ("), "{p:?}");
+    let (pairs, p) = prep(&[
+        "--map",
+        "vda=vdb",
+        "--map",
+        "mmcblk0=vdc",
+        "--leave-out-disk",
+        "mmcblk0",
+    ]);
+    assert!(
+        pairs == one
+            && has(
+                &p,
+                "--leave-out-disk leaves mmcblk0 out, so it has no target"
+            ),
+        "{p:?}"
+    );
+    // The card as the system's target, --erase or not; --erase of the card.
+    let (_, p) = prep(&[
+        "--map",
+        "vda=vdc",
+        "--erase",
+        "vdc",
+        "--leave-out-disk",
+        "mmcblk0",
+    ]);
+    assert!(
+        has(
+            &p,
+            "vda -> /dev/vdc: the target is mmcblk0, which --leave-out-disk leaves untouched"
+        ),
+        "{p:?}"
+    );
+    let (_, p) = prep(&[
+        "--map",
+        "vda=vdb",
+        "--erase",
+        "vdc",
+        "--leave-out-disk",
+        "mmcblk0",
+    ]);
+    assert!(has(&p, "--erase vdc: that isn't a target"), "{p:?}");
+    // The whole run: no flag, exit 4 and nothing done, the offer printed;
+    // the flag, and no command names the card.
+    let text = l.v.pretty();
+    let run = |a: &[&str]| crate::load::run(&opts(a), &text, &sys);
+    let (code, out, err) = run(&[
+        "--map",
+        "vda=vdb",
+        "--map",
+        "mmcblk0=vdc",
+        "--erase",
+        "vdc",
+        "--through",
+        "mount",
+        "--commit",
+    ]);
+    assert!(
+        code == crate::load::EXIT_PLAN_PROBLEMS
+            && format!("{out}{err}").contains("--leave-out-disk mmcblk0"),
+        "{code} {out}{err}"
+    );
+    let (_, out, _) = run(&["--map", "vda=vdb", "--leave-out-disk", "mmcblk0"]);
+    assert!(!out.contains("vdc") && !out.contains("mmcblk0p1"), "{out}");
+}
+
+/// The dump says that another used disk isn't in the backup, and how load
+/// takes that; --only-disk's dump, and a blank disk, say nothing.
+#[test]
+fn steamos_dump_warns_of_another_disk() {
+    let t = steamos_tree(Steam::default());
+    let warned = |v: &Value| {
+        arr(v, &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| {
+                w.contains("SteamOS: disk vdb isn't the system's")
+                    && w.contains("--leave-out-disk vdb")
+                    && w.contains("--only-disk vda")
+            })
+    };
+    let dump = || super::run(&t, true, steamos_runner(Steam::default()));
+    let mut img = vec![0u8; 4 * super::MIB];
+    t.disk("vdb", "254:16", &img, 512);
+    assert!(!warned(&dump()));
+    put(&mut img, 0, &ext4(0x90, "games", false));
+    t.disk("vdb", "254:16", &img, 512);
+    assert!(warned(&dump()));
+}
+
+/// A boot record's own loader, in the dump: a program on that slot's efi
+/// partition or not; the candidates; dev.conf is no record.
+#[test]
+fn steamos_dump_own_loader() {
+    let st = Steam {
+        updated: true,
+        ..Steam::default()
+    };
+    let t = steamos_tree(st);
+    let dump = || super::run(&t, true, steamos_runner(st));
+    let sel = |v: &Value| s(v, &["boot", "steamos", "esp", "selected"]).to_string();
+    let v = dump();
+    assert_eq!(sel(&v), "B");
+    assert_eq!(
+        v.at(&["boot", "steamos", "slots", "1", "loader"]),
+        Some(&Value::Null)
+    );
+    let conf = "/esp/SteamOS/conf/B.conf";
+    let set = |l: &str| {
+        t.file(
+            conf,
+            format!("boot-requested-at: 20261127120000\nboot-other: 0\nloader: {l}\n"),
+        );
+    };
+    // dev.conf, however new, is in neither the records nor the choice.
+    t.file(
+        "/esp/SteamOS/conf/dev.conf",
+        "boot-requested-at: 99999999999999\nloader: x.efi\n",
+    );
+    let v = dump();
+    assert_eq!(sel(&v), "B");
+    assert!(
+        v.at(&["boot", "steamos", "esp", "confs", "dev"]).is_none()
+            && v.at(&["boot", "steamos", "esp", "boot_other", "dev"])
+                .is_none()
+    );
+    let ok = |v: &Value| {
+        v.at(&["boot", "steamos", "slots", "1", "loader", "efi_program"])
+            .cloned()
+    };
+    // Named, not there: said, GRUB boots.  There, but no GRUB: B still; not
+    // a program and no GRUB: A.
+    set("\\EFI\\x\\y.efi");
+    let v = dump();
+    assert_eq!((ok(&v), sel(&v)), (Some(Value::Bool(false)), "B".into()));
+    let b = plan(&v, &[]);
+    assert!(
+        b.problems.is_empty()
+            && has(
+                &b.notes,
+                "(\\EFI\\x\\y.efi) wasn't a valid x86-64 EFI program"
+            ),
+        "{:?}",
+        b.problems
+    );
+    t.file("/efi/EFI/x/y.efi", grubx64(FSID[1]));
+    let v = dump();
+    assert_eq!((ok(&v), sel(&v)), (Some(Value::Bool(true)), "B".into()));
+    assert!(has(&plan(&v, &[]).notes, "starts it, not GRUB"));
+    std::fs::remove_dir_all(t.p("/efi/EFI/steamos")).unwrap();
+    let v = dump();
+    assert_eq!(sel(&v), "B");
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    t.file("/efi/EFI/x/y.efi", "MZ");
+    let v = dump();
+    assert_eq!((ok(&v), sel(&v)), (Some(Value::Bool(false)), "A".into()));
 }

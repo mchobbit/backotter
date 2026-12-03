@@ -487,7 +487,190 @@ pub struct OnlyPools {
     pub guids: Vec<(String, String)>,
 }
 
+/// What `--leave-out-disk` makes of a layout (`Layout::leave_out_disks`).
+pub struct LeftOut {
+    /// The layout without the disks left out.
+    pub layout: Layout,
+    pub notes: Vec<String>,
+    pub problems: Vec<String>,
+    /// The disks left out, as the dump has them.
+    pub disks: Vec<Disk>,
+}
+
 impl Layout {
+    /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
+    /// what sits on one (md, device-mapper: its slaves).
+    fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+        if disks.iter().any(|d| d == dev)
+            || self
+                .disks
+                .iter()
+                .filter(|d| disks.contains(&d.name))
+                .any(|d| d.parts.iter().any(|p| p.name == dev))
+        {
+            return true;
+        }
+        depth < 8
+            && self
+                .slaves(dev)
+                .iter()
+                .any(|s| self.on_disks(s, disks, depth + 1))
+    }
+
+    /// Takes `OUT_DISKS` out of V (this layout's JSON), with the md arrays,
+    /// volume groups, device-mapper devices and btrfs filesystems on them;
+    /// one that is on a kept disk too is a problem of FLAG's.
+    fn drop_disks(
+        &self,
+        v: &mut Value,
+        out_disks: &[String],
+        flag: &str,
+        problems: &mut Vec<String>,
+    ) {
+        let kept_disks: Vec<String> = self
+            .disks
+            .iter()
+            .map(|d| d.name.clone())
+            .filter(|n| !out_disks.contains(n))
+            .collect();
+        let mut check_split = |what: &str, name: &str, devs: &[String]| -> bool {
+            let has_out = devs.iter().any(|d| self.on_disks(d, out_disks, 0));
+            if has_out && devs.iter().any(|d| self.on_disks(d, &kept_disks, 0)) {
+                problems.push(format!("{flag}: {what} {name} spans kept and left-out disks; bko-holt load can't do half of it"));
+            }
+            has_out
+        };
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "md_arrays"]) {
+            a.retain(|m| {
+                let mems: Vec<String> = m
+                    .at(&["md", "members"])
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| s(x, "device"))
+                    .collect();
+                !check_split("md array", &s(m, "name").unwrap_or_default(), &mems)
+            });
+        }
+        let mut out_vgs: Vec<String> = Vec::new();
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "lvm", "volume_groups"]) {
+            a.retain(|vg| {
+                let pvs: Vec<String> = vg
+                    .get("physical_volumes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| s(p, "device"))
+                    .collect();
+                let vn = s(vg, "name").unwrap_or_default();
+                let drop_vg = check_split("volume group", &vn, &pvs);
+                if drop_vg {
+                    out_vgs.push(vn);
+                }
+                !drop_vg
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "dm_devices"]) {
+            a.retain(|d| {
+                let in_out_vg = d
+                    .at(&["dm", "vg"])
+                    .and_then(Value::as_str)
+                    .is_some_and(|g| out_vgs.iter().any(|x| x == g));
+                let sl: Vec<String> = d
+                    .get("slaves")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                !in_out_vg
+                    && !check_split(
+                        "device-mapper device",
+                        &s(d, "name").unwrap_or_default(),
+                        &sl,
+                    )
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "btrfs"]) {
+            a.retain(|fs| {
+                let devs: Vec<String> = fs
+                    .get("devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                !check_split(
+                    "btrfs filesystem",
+                    &s(fs, "uuid").unwrap_or_default(),
+                    &devs,
+                )
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "xfs_external_logs"]) {
+            a.retain(|l| !s(l, "log_device").is_some_and(|ld| self.on_disks(&ld, out_disks, 0)));
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "disks"]) {
+            a.retain(|d| !s(d, "name").is_some_and(|n| out_disks.contains(&n)));
+        }
+    }
+
+    /// The layout without the source disks NAMES (--leave-out-disk,
+    /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
+    /// partitions, and only a disk that holds none of those.
+    pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
+        let mut v = self.v.clone();
+        let mut notes = Vec::new();
+        let mut problems = Vec::new();
+        let mut left: Vec<Disk> = Vec::new();
+        let st = super::steamos::of(&self.v);
+        for n in names {
+            let Some(d) = self.disk(n) else {
+                problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
+                continue;
+            };
+            let Some(st) = st else {
+                problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, leaves a disk out; dump this system again with --only-disk naming the disks to restore"));
+                continue;
+            };
+            let holds = super::steamos::roles_on(st, d);
+            if !holds.is_empty() {
+                problems.push(format!(
+                    "--leave-out-disk {n}: it holds SteamOS's own {}",
+                    holds.join(", ")
+                ));
+                continue;
+            }
+            if std::iter::once(&d.content)
+                .chain(d.parts.iter().map(|p| &p.content))
+                .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
+            {
+                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on SteamOS; dump again with --only-disk naming the system's disk"));
+                continue;
+            }
+            notes.push(format!(
+                "--leave-out-disk: source disk {} gets no target and isn't made; its files aren't in the backup, and lines of the restored fstab that mount it stay",
+                d.describe()
+            ));
+            left.push(d.clone());
+        }
+        let out: Vec<String> = left.iter().map(|d| d.name.clone()).collect();
+        self.drop_disks(&mut v, &out, "--leave-out-disk", &mut problems);
+        let layout = match Self::from_json(v) {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(format!("--leave-out-disk: the layout without the disks it leaves out isn't one load can read back ({e})"));
+                self.clone()
+            }
+        };
+        LeftOut {
+            layout,
+            notes,
+            problems,
+            disks: left,
+        }
+    }
+
     /// The layout `--pools KEEP` plans (docs/design/truenas.md, decision
     /// 6): the ZFS pools not in KEEP are left untouched, with the disks
     /// that hold their vdevs.  Those disks aren't partitioned, the pools
@@ -563,22 +746,6 @@ impl Layout {
             }
         }
         let pool_part = |ds: &str| ds.split('/').next().unwrap_or(ds).to_string();
-        // A device on a disk left out: a partition of one, or what sits on
-        // one (md, device-mapper: its slaves).
-        fn on_disks(l: &Layout, dev: &str, disks: &[String], depth: usize) -> bool {
-            if disks.iter().any(|d| d == dev)
-                || l.disks
-                    .iter()
-                    .filter(|d| disks.contains(&d.name))
-                    .any(|d| d.parts.iter().any(|p| p.name == dev))
-            {
-                return true;
-            }
-            depth < 8
-                && l.slaves(dev)
-                    .iter()
-                    .any(|s| on_disks(l, s, disks, depth + 1))
-        }
         let mut left_json = Vec::new();
         let mut all_paths: Vec<String> = Vec::new();
         for (n, ds) in &on {
@@ -637,7 +804,7 @@ impl Layout {
             let (Some(path), Some(dev)) = (s(b, "path"), s(b, "device")) else {
                 continue;
             };
-            if !all_paths.contains(&path) && on_disks(self, &dev, &out_disks, 0) {
+            if !all_paths.contains(&path) && self.on_disks(&dev, &out_disks, 0) {
                 others.push(format!("{path} ({dev})"));
                 all_paths.push(path);
             }
@@ -652,92 +819,7 @@ impl Layout {
             .iter()
             .filter_map(|p| Some((s(p, "name")?, s(p, "guid")?.to_ascii_lowercase())))
             .collect();
-        let kept_disks: Vec<String> = self
-            .disks
-            .iter()
-            .map(|d| d.name.clone())
-            .filter(|n| !out_disks.contains(n))
-            .collect();
-        let mut check_split = |what: &str, name: &str, devs: &[String]| -> bool {
-            let has_out = devs.iter().any(|d| on_disks(self, d, &out_disks, 0));
-            if has_out && devs.iter().any(|d| on_disks(self, d, &kept_disks, 0)) {
-                problems.push(format!("--pools: {what} {name} spans kept and left-out disks; bko-holt load can't do half of it"));
-            }
-            has_out
-        };
-        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "md_arrays"]) {
-            a.retain(|m| {
-                let mems: Vec<String> = m
-                    .at(&["md", "members"])
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| s(x, "device"))
-                    .collect();
-                !check_split("md array", &s(m, "name").unwrap_or_default(), &mems)
-            });
-        }
-        let mut out_vgs: Vec<String> = Vec::new();
-        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "lvm", "volume_groups"]) {
-            a.retain(|vg| {
-                let pvs: Vec<String> = vg
-                    .get("physical_volumes")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| s(p, "device"))
-                    .collect();
-                let vn = s(vg, "name").unwrap_or_default();
-                let drop_vg = check_split("volume group", &vn, &pvs);
-                if drop_vg {
-                    out_vgs.push(vn);
-                }
-                !drop_vg
-            });
-        }
-        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "dm_devices"]) {
-            a.retain(|d| {
-                let in_out_vg = d
-                    .at(&["dm", "vg"])
-                    .and_then(Value::as_str)
-                    .is_some_and(|g| out_vgs.iter().any(|x| x == g));
-                let sl: Vec<String> = d
-                    .get("slaves")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect();
-                !in_out_vg
-                    && !check_split(
-                        "device-mapper device",
-                        &s(d, "name").unwrap_or_default(),
-                        &sl,
-                    )
-            });
-        }
-        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "btrfs"]) {
-            a.retain(|fs| {
-                let devs: Vec<String> = fs
-                    .get("devices")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect();
-                !check_split(
-                    "btrfs filesystem",
-                    &s(fs, "uuid").unwrap_or_default(),
-                    &devs,
-                )
-            });
-        }
-        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "xfs_external_logs"]) {
-            a.retain(|l| !s(l, "log_device").is_some_and(|ld| on_disks(self, &ld, &out_disks, 0)));
-        }
-        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "disks"]) {
-            a.retain(|d| !s(d, "name").is_some_and(|n| out_disks.contains(&n)));
-        }
+        self.drop_disks(&mut v, &out_disks, "--pools", &mut problems);
         for path in [
             &["storage", "zfs", "tools", "imported_pools"][..],
             &["storage", "zfs", "pools_from_labels"][..],

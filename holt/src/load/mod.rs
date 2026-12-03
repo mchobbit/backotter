@@ -179,6 +179,10 @@ pub struct Options {
     /// --accept-empty VG/LV: an LV whose content the dump couldn't read
     /// (inactive then) may come back empty (load/rawvol.rs).
     pub accept_empty: Vec<String>,
+    /// --leave-out-disk SRC: source disks (kernel names) that get no target
+    /// and aren't made, whose files aren't in the backup (`SteamOS`;
+    /// layout.rs `leave_out_disks`).
+    pub leave_out: Vec<String>,
     /// --new-machine: an encrypted Ubuntu Core restored to another TPM (or
     /// other Secure Boot variables) boots recover mode first
     /// (load/snapcore.rs).
@@ -222,6 +226,7 @@ impl Options {
             btrfs_copy: false,
             pools: vec![],
             accept_empty: vec![],
+            leave_out: vec![],
             new_machine: false,
             luks_header_dir: None,
             sysroot: None,
@@ -259,6 +264,7 @@ pub const USAGE: &str =
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
+                     [--leave-out-disk SRC]...
                      [--repo REPO [--password-file FILE] [--snapshot ID]
                       [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
 
@@ -332,6 +338,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     restore only these ZFS pools (TrueNAS: boot-pool): the
                     layout's other pools and the disks they're on are left
                     untouched, and a target holding one is refused
+  --leave-out-disk SRC
+                    SteamOS: the source disk SRC, which isn't the system's
+                    (a Steam Deck's SD card) and whose files aren't in the
+                    backup, gets no target and isn't made; a target that is
+                    that disk is refused.  Without it, a layout with such a
+                    disk is a problem; give every stage the same
   --repo REPO       restore from this repository (rustic-bko's -r)
   --password-file FILE
                     the repository's password; without it rustic-bko asks
@@ -372,6 +384,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--archiver",
     "--btrfs-snapshots",
     "--pools",
+    "--leave-out-disk",
     "--luks-header-dir",
     "--sysroot",
     "--expect-plan",
@@ -526,6 +539,17 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 if !o.accept_empty.contains(&v) {
                     o.accept_empty.push(v);
+                }
+            }
+            "--leave-out-disk" => {
+                let v = value(&mut it, a)?;
+                if v.is_empty() || v.contains('/') {
+                    return Err(format!(
+                        "--leave-out-disk {v:?}: give a source disk's name in the layout, such as mmcblk0"
+                    ));
+                }
+                if !o.leave_out.contains(&v) {
+                    o.leave_out.push(v);
                 }
             }
             "--new-machine" => o.new_machine = true,

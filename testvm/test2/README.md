@@ -142,11 +142,12 @@ the Mac) beside the class table's pins (`holt.pins`, `holt.uefi`): its ceiling, 
 `holt_rescuer`, `holt_debs`).  A stic or holt cell is kept off a host that isn't a fleet
 host (testvm/hosts.json's roles: an image cache) and lacks a guest the cell boots, off a
 host without OpenZFS for a `holt.needs_host_zfs` source (every variant), and off a host
-without HoltTest's rescuer or debs for a holt cell that needs them; the reasons say
+without HoltTest's rescuer or debs for a holt cell that needs them, or without a rescuer
+image the source's own `holt/spec.json` entry names (`Planner.holt_files`: `pclinuxos-bios`,
+rebuilt by rescuer-uefi.qcow2's kernel, ht1.sh's `rescuer_kernel`); the reasons say
 `kept off HOST: ...`, and a cell with no host left is not runnable (`no host of the run
-can run it: ...`).  Not checked: `pclinuxos-bios` is rebuilt from rescuer-uefi.qcow2 too
-(ht1.sh's `rescuer_kernel`), and on a host without it its cell fails, ht1.sh refusing with
-exit 2.  Facts without `caps` check none of it.  The identity check asks each
+can run it: ...`).  Facts without `caps` check none of the caps, and ones
+without `rescuers` no rescuer image.  The identity check asks each
 host only about the guests it should hold.
 
 A host with a `max_wall_x` (testvm/hosts.json's limits; choubox's is 2 since 2026-11-18,

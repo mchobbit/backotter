@@ -361,6 +361,31 @@ class QueueCantWhy(unittest.TestCase):
         self.assertIsNone(self.why("redox"))          # ht1-offline.sh copies no debs
         self.assertIsNone(self.why("debian13+img"))
 
+    def test_pclinuxos_bios(self):
+        """pclinuxos-bios's rebuild boots the UEFI rescuer's kernel (ht1.sh's RKERN, which refuses
+        without it), and ht1.sh asks for the plain rescuer and the debs too; +img takes neither."""
+        for g in ("pclinuxos", "pclinuxos-bios"):
+            wr(os.path.join(self.w, "vms", g, g + ".qcow2"), "")
+        u = os.path.join(self.l, "rescuer", "rescuer-uefi.qcow2")
+        w = f"no rescuer {u} here (its rebuild boots its kernel)"
+        for nm in ("pclinuxos-bios", "pclinuxos-bios+reformat-ext4", "pclinuxos-bios+bigger"):
+            self.assertEqual(self.why(nm), w, nm)
+        for nm in ("pclinuxos-bios+img", "pclinuxos", "debian13"):
+            self.assertIsNone(self.why(nm), nm)
+        other = os.path.join(self.t, "plain.qcow2")
+        wr(other, "")
+        self.assertIsNone(self.why("pclinuxos-bios", rimg=other))   # as ht1.sh: it takes its image for every source
+        wr(u, "")
+        self.assertIsNone(self.why("pclinuxos-bios"))
+        self.rescuer(False)
+        self.assertEqual(self.why("pclinuxos-bios"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")
+        self.assertIsNone(self.why("pclinuxos-bios+img"))
+        self.rescuer(True)
+        self.debs(False)
+        self.assertEqual(self.why("pclinuxos-bios"), f"no f2fs-tools and jfsutils debs in {self.l}/bin here")
+        self.assertIn("if [[ $G == pclinuxos-bios && $VARIANT != img && $VARIANT != bs2 && -z ${HT_RESCUER_IMG:-} ]]; then",
+                      rd(os.path.join(HT, "ht1.sh")))
+
     def test_zfs(self):
         w = "needs OpenZFS here (NEEDS_ZFS), and this host has no zpool"
         self.assertEqual(self.why("debian13-zfs"), w)

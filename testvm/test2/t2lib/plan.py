@@ -1013,6 +1013,22 @@ class Planner:
             out.append(("holt_debs", "no debs in /bkoscratch/holttest1d/bin"))
         return out
 
+    def holt_files(self, v):
+        """The rescuer images holt cell V's own spec entry names beside its kind's, which ht1.sh
+        refuses to start without (exit 2) and no run makes: an amd64 Linux source's
+        (pclinuxos-bios: rescuer-uefi.qcow2).  None for +img, whose rescuer the image replaces, the
+        BSDs, whose copies ht1-bsd.sh makes (holt_prep), or an offline or arm64 source (holt_inputs)."""
+        if v.family != "holt" or hosts_table.guest_arch(v.name) != "amd64":
+            return []
+        sf = self.ctx.specs.get("holt")
+        try:
+            e = sf.entry(v.name, v.variant) if sf is not None else {}
+        except KeyError:
+            return []
+        if e.get("kind") != "linux":
+            return []
+        return [str(n) for n in keys._list(e.get("rescuer")) if str(n).endswith(".qcow2")]
+
     def arch_why(self, h, want):
         """Why host H can't run work of architecture WANT (amd64, arm64), or None: it can.  H's
         arch is its row's in hosts.json (amd64 when none); facts that say another machine
@@ -1047,16 +1063,17 @@ class Planner:
         whose architecture isn't its guests' (arch_why: hosts.json's arch, a guest's by its name,
         hosts.guest_arch; facts or none); a host that isn't a fleet host (hosts.json: an image cache) whose vms/ lacks a guest the cell
         boots; a host whose caps say it has no OpenZFS, for a needs_host_zfs source; a host
-        whose caps lack HoltTest's rescuer or debs, for a holt cell that needs them.  With no
+        whose caps lack HoltTest's rescuer or debs, for a holt cell that needs them; a host
+        without a rescuer image the source's own spec entry names (holt_files).  With no
         host left, V is not runnable and says why ("copland: no ubuntu26-zfs in its vms/", with
         "(gone since facts)" when the identity step found it gone, guest._gone_since_facts);
-        else its reasons name the hosts it is kept off.  Facts with no guests part or no caps
+        else its reasons name the hosts it is kept off.  Facts with no guests part, no rescuers part or no caps
         (old facts) check nothing of it; a fleet host holds every guest, so one that lacks it
         keeps the cell, whose key says the guest is missing, as before."""
         if not v.hosts:
             return
         from . import guest as guestmod
-        gs, zfs = self.cell_guests(v), self.needs_host_zfs(v)
+        gs, zfs, files = self.cell_guests(v), self.needs_host_zfs(v), self.holt_files(v)
         arches = sorted({hosts_table.guest_arch(g) for g in gs})
         lack = self.__dict__.setdefault("_may_lack", {})
         off = {}
@@ -1074,6 +1091,8 @@ class Planner:
                 if zfs and caps.get("zfs") is False:
                     why.append("no host OpenZFS (vm-mount reads the ZFS source on the host)")
                 why += [w for k, w in self.holt_inputs(v, h) if caps.get(k) is False]
+            if isinstance((f.get("rescuers") or {}).get("images"), dict):
+                why += [f"no /bkoscratch/holttest1d/rescuer/{n}" for n in files if not self.has_rescuer_file(h, n)]
             if why:
                 off[h] = why
         if not off:

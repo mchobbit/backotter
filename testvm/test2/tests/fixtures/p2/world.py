@@ -354,6 +354,8 @@ class World:
                 e["harness"] = ["testvm/redox/console.py"]
             if g == "sculpt2610":
                 e["harness"] = ["testvm/sculpt-check.sh"]
+            if g == "pclinuxos-bios":
+                e["rescuer"] = ["rescuer-uefi.qcow2"]
             entries[g] = e
         for g in GUEST_ONLY:
             entries.pop(g, None)

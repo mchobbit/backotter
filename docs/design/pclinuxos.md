@@ -1332,8 +1332,9 @@ PC6.
 
 **Known limits:** load didn't check that the rescue system's kernel can
 mount what it makes (metadir needs Linux 6.13; since fixed, layload.md);
-the planner doesn't keep
-`pclinuxos-bios` off a host with no rescuer-uefi.qcow2; the graphical boot
+the planner didn't keep
+`pclinuxos-bios` off a host with no rescuer-uefi.qcow2 (since fixed:
+`Planner.holt_files`, and ht1-queue.sh's `cant_why`); the graphical boot
 splash isn't remade; and a killed mkinitrd can leave `delete.map.bko-holt`,
 or the tmpfs until `close`'s recursive umount.
 

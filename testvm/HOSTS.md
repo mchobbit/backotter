@@ -399,6 +399,7 @@ plan says so. A cell is kept off a host for any of these reasons:
 - **No rescuer or debs.** A holt cell needs HoltTest's rescuer, its debs, or
   both, and the host lacks one it needs. A Linux source needs both, unless it
   is UEFI and the host has rescuer-uefi.qcow2, when it needs only the debs.
+  pclinuxos-bios needs both and rescuer-uefi.qcow2 (its spec entry names it).
   redox and sculpt2610 need only the rescuer. `+img` and the `bsd` kind
   (the BSDs, OmniOS, Haiku) need neither.
 - **Over the ceiling.** The cell's reservation is over the host's ceiling.

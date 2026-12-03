@@ -276,6 +276,71 @@ class Placement(unittest.TestCase):
         p = self.plan("HoltTest2 pop24 plan", ["chopin", "cinqcent"], caps={"chopin": nob, "cinqcent": nob})
         self.assertEqual(sorted(p.cell("holt:pop24").keys), ["chopin", "cinqcent"])  # both have rescuer-uefi.qcow2
 
+    # --- a rescuer image the source's own spec entry names (pclinuxos-bios: rescuer-uefi.qcow2) ---
+
+    UEFI_FILE = "no /bkoscratch/holttest1d/rescuer/rescuer-uefi.qcow2"
+
+    def pclos(self, uefi, names="pclinuxos-bios", hosts=("chopin", "cinqcent")):
+        fx = self.w.facts(hosts=list(hosts), uefi_rescuer=uefi)
+        return self.w.plan(f"HoltTest2 {names} plan", facts=fx, hosts=list(hosts))
+
+    def test_own_rescuer_image(self):
+        p = self.pclos(("chopin", "cinqcent"))                  # all have it: anywhere
+        c = p.cell("holt:pclinuxos-bios")
+        self.assertEqual((c.status, sorted(c.keys)), ("due", ["chopin", "cinqcent"]))
+        self.assertNotIn("kept off", " ".join(c.reasons))
+        p = self.pclos(("cinqcent",), "pclinuxos-bios pclinuxos-bios+reformat-ext4 debian13")   # one has it
+        for n in ("holt:pclinuxos-bios", "holt:pclinuxos-bios+reformat-ext4"):
+            c = p.cell(n)
+            self.assertEqual((c.status, c.host, sorted(c.keys)), ("due", "cinqcent", ["cinqcent"]), n)
+            self.assertIn(f"kept off chopin: {self.UEFI_FILE}", c.reasons)
+        self.assertEqual(sorted(p.cell("holt:debian13").keys), ["chopin", "cinqcent"])   # another BIOS source: anywhere
+        self.assertEqual(holt.only_elsewhere([p.cell("holt:pclinuxos-bios")], ["chopin", "cinqcent"], {}),
+                         {"chopin": ["pclinuxos-bios"], "cinqcent": []})
+
+    def test_own_rescuer_image_nowhere(self):
+        p = self.pclos((), "pclinuxos-bios pclinuxos debian13 openbsd8 sculpt2610")
+        c = p.cell("holt:pclinuxos-bios")
+        why = f"no host of the run can run it: chopin: {self.UEFI_FILE}; cinqcent: {self.UEFI_FILE}"
+        self.assertEqual((c.status, c.reasons[0]), ("not-runnable", why))
+        self.assertIn("not runnable: holt:pclinuxos-bios (no host of the run can run it: chopin: no ", report.render_plan(p))
+        # a UEFI source still takes the BIOS rescuer then, and the rest as ever
+        for g in ("pclinuxos", "debian13", "openbsd8", "sculpt2610"):
+            self.assertEqual(sorted(p.cell("holt:" + g).keys), ["chopin", "cinqcent"], g)
+
+    def test_own_rescuer_image_not_for_img(self):
+        """+img boots the rescue image instead (the class table's +img panels don't have it yet: added here)."""
+        cl = json.loads(json.dumps(self.w.ctx().classes))
+        cl["holt"]["img_panel"]["linux"]["guests"].append("pclinuxos-bios")
+        for uefi in ((), ("chopin",)):
+            p = self.w.plan("HoltTest2 pclinuxos-bios+img plan", facts=self.w.facts(uefi_rescuer=uefi), classes=cl)
+            c = p.cell("holt:pclinuxos-bios+img")
+            self.assertEqual((c.status, sorted(c.keys)), ("due", ["chopin", "cinqcent"]), uefi)
+            self.assertNotIn("rescuer-uefi", " ".join(c.reasons))
+
+    def test_own_rescuer_image_old_facts(self):
+        fx = self.w.facts(hosts=["chopin"], uefi_rescuer=())
+        fx["chopin"]["rescuers"] = None                         # the part failed
+        p = self.w.plan("HoltTest2 pclinuxos-bios plan", facts=fx, hosts=["chopin"])
+        self.assertEqual(sorted(p.cell("holt:pclinuxos-bios").keys), ["chopin"])
+
+    def test_own_rescuer_images_in_the_spec(self):
+        """Today's: pclinuxos-bios's alone, in every variant but +img, the guest ht1.sh's RKERN names;
+        it needs the plain rescuer and the debs too (ht1.sh asks for them before RKERN)."""
+        ctx = plan.Ctx(REPO, hosts=[], options={})
+        pl = plan.Planner.__new__(plan.Planner)
+        pl.ctx, pl.cls = ctx, ctx.classes
+        sf = ctx.specs.get("holt")
+        f = lambda n: pl.holt_files(plan.View("holt:" + n, "holt"))
+        self.assertEqual({g: f(g) for g in sf.names() if f(g)}, {"pclinuxos-bios": ["rescuer-uefi.qcow2"]})
+        self.assertEqual(f("pclinuxos-bios+reformat-ext4"), ["rescuer-uefi.qcow2"])
+        self.assertEqual(f("pclinuxos-bios+img"), [])
+        self.assertEqual(pl.holt_files(plan.View("stic:pclinuxos-bios", "stic")), [])
+        with open(os.path.join(REPO, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8") as fh:
+            self.assertIn("if [[ $G == pclinuxos-bios && $VARIANT != img && $VARIANT != bs2 && -z ${HT_RESCUER_IMG:-} ]]; then", fh.read())
+        self.assertEqual([k for k, _ in pl.holt_inputs(plan.View("holt:pclinuxos-bios", "holt"), "chopin")],
+                         ["holt_rescuer", "holt_debs"])
+
     def test_reasons_add_up(self):
         """A UEFI source kept off a host for a missing rescuer, with the UEFI note beside it."""
         hs = ["chopin", "cinqcent", "copland", "cage"]

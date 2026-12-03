@@ -93,7 +93,8 @@
 # verify checks the restored GRUB's signature; a
 # Linux line (ht1.sh's, not +img) without the rescuer (HT_RESCUER_IMG's, else
 # /bkoscratch/holttest1d/rescuer/rescuer.qcow2) or bin/'s f2fs-tools and
-# jfsutils debs, a Redox or Sculpt one without the rescuer (a Qubes OS one
+# jfsutils debs, pclinuxos-bios's (not +img) without the UEFI rescuer too
+# (ht1.sh's RKERN), a Redox or Sculpt one without the rescuer (a Qubes OS one
 # without the UEFI rescuer, or on a host without nested KVM), and a BSD,
 # illumos or Haiku guest whose rescuer guest (ht1-bsd.sh's RG: freebsd15-ufs,
 # netbsd11, ...) has no image here.  A line taken
@@ -410,6 +411,8 @@ cant_why() {  # NM GUEST VARIANT D M [OVER]
     elif [[ -n $rg ]] && ! has_image "$rg"; then WHYNOT="no $W/vms/$rg/*.qcow2 here (rescuer of $g)"
     elif [[ $drv == offline || ($drv == linux && $v != img) ]] && [[ ! -f $ri ]]; then
         WHYNOT="no rescuer $ri here"
+    elif [[ $g == pclinuxos-bios && $v != img && -z ${HT_RESCUER_IMG:-} && ! -f $L/rescuer/rescuer-uefi.qcow2 ]]; then   # ht1.sh's RKERN
+        WHYNOT="no rescuer $L/rescuer/rescuer-uefi.qcow2 here (its rebuild boots its kernel)"
     elif [[ $drv == linux && $v != img && $g != *-arm64 ]] && ! has_debs; then WHYNOT="no f2fs-tools and jfsutils debs in $L/bin here"
     elif ((HOSTZFS == 0)) && needs_zfs "$g"; then
         WHYNOT="needs OpenZFS here (NEEDS_ZFS), and this host has no zpool"

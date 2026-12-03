@@ -257,13 +257,13 @@ class RootLogin(Base):
 
 @unittest.skipUnless(BASH, "needs bash")
 class Hostname(Base):
-    """mageia_hostname: an /etc/sysconfig/network HOSTNAME= gets the name too;
+    """sysconfig_hostname: an /etc/sysconfig/network HOSTNAME= gets the name too;
     no such line, or another distro, is left alone."""
 
     def run_it(self, distro, text):
         f = self.t / "network"
         f.write_text(text)
-        r = self.bash(f'distro={distro}\nSOURCE_HOST=thinkpad\nSYSCONFIG_NETWORK="{f}"\n{function(ADOPT, "mageia_hostname")}\nmageia_hostname\n')
+        r = self.bash(f'distro={distro}\nSOURCE_HOST=thinkpad\nSYSCONFIG_NETWORK="{f}"\n{function(ADOPT, "sysconfig_hostname")}\nsysconfig_hostname\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         return f.read_text()
 
@@ -275,7 +275,7 @@ class Hostname(Base):
         self.assertEqual(self.run_it("fedora", "HOSTNAME=x\n"), "HOSTNAME=x\n")
 
     def test_called_after_hostnamectl(self):
-        self.assertIn("hostnamectl set-hostname \"$SOURCE_HOST\"\n        mageia_hostname", function(ADOPT, "set_hostname"))
+        self.assertIn("hostnamectl set-hostname \"$SOURCE_HOST\"\n        sysconfig_hostname", function(ADOPT, "set_hostname"))
 
 
 @unittest.skipUnless(BASH, "needs bash")

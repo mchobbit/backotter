@@ -542,7 +542,7 @@ class RcM(Base):
         # bs1-common's, which bs1-backup's baseline waits for too.
         v = BS1 / "bs1-common"
         rc = function(v, "rc_m_running", [("/proc/[0-9]*", f"{self.proc}/[0-9]*")])
-        return f'RC_M="{self.rc_m}"\n{rc}\n{function(v, "system_settled")}\n'
+        return f'RC_M="{self.rc_m}" RC_D_RC=/nonexistent\n{rc}\n{function(v, "system_settled")}\n'
 
     def test_running(self):
         self.ps(40, ["/bin/sh", str(self.rc_m), "multi"])

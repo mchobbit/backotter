@@ -628,8 +628,11 @@ def main():
     _, abroot = root.run("test -e /usr/share/abroot/abroot.json && echo abroot-system", 30)
     abroot = "abroot-system" in abroot
     # Not on a /var/tmp in RAM, which isn't in the backup.
-    rc, _ = root.run(f"findmnt -no FSTYPE --target /var/tmp | grep -qvx tmpfs && echo probe >/{PROBE} && TZ=UTC touch -a -d '{PROBE_ATIME}' /{PROBE}", 30)
-    probe = rc == 0
+    # By its real directory: PCLinuxOS's /var/tmp is a link to /tmp, on /.
+    rc, out = root.run(f"d=$(readlink -f /{os.path.dirname(PROBE)}) && p=$d/{os.path.basename(PROBE)} && findmnt -no FSTYPE --target $d | grep -qvx tmpfs && "
+                       f"echo probe >$p && TZ=UTC touch -a -d '{PROBE_ATIME}' $p && echo PROBE_DIR=$d", 30)
+    probe_dir = next((ln[10:].strip().strip("/") for ln in out.splitlines() if ln.startswith("PROBE_DIR=")), None)
+    probe = rc == 0 and probe_dir is not None
     rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup --preflight")
     check(rc == 0, "bs1-backup --preflight passes")
     mode = next((ln[7:].strip() for ln in out.splitlines() if ln.startswith("UNLOCK=")), None)
@@ -655,7 +658,7 @@ def main():
             paths = out.strip().splitlines()[-3:]
         check(paths == ["/mnt/bs1-src"], f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
         if probe:
-            rc, out = root.run(f"{rustic} cat tree latest:/mnt/bs1-src/{os.path.dirname(PROBE)} 2>/dev/null", 300)
+            rc, out = root.run(f"{rustic} cat tree latest:/mnt/bs1-src/{probe_dir} 2>/dev/null", 300)
             try:
                 node = next(n for n in json.loads(out)["nodes"] if n["name"] == os.path.basename(PROBE))
                 atime = node.get("atime") or ""

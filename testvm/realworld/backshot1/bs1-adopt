@@ -471,6 +471,25 @@ dinit_pid() {
     [[ $pid =~ ^[0-9]+$ && -d /proc/$pid ]] && echo "$pid"
 }
 
+# sysv_enable NAME: started at boot.  Debian's sysv-rc by update-rc.d;
+# PCLinuxOS's Mandriva rc.d by chkconfig (docs/design/pclinuxos.md), and only
+# where this runlevel has no start link for it: chkconfig works a script's
+# priorities out again every time and can move its kill links (messagebus's
+# K00 to K66), and it reads no link it made with priority -1
+# (S-1avahi-daemon), so it calls that service off.
+SYSV_RC=/etc/rc.d
+sysv_enable() {
+    local l
+    if command -v update-rc.d >/dev/null || ! command -v chkconfig >/dev/null; then
+        update-rc.d "$1" defaults >/dev/null 2>&1 || true
+        return 0
+    fi
+    l=$(runlevel 2>/dev/null | awk '{ print $2 }')
+    if ! compgen -G "$SYSV_RC/rc${l:-5}.d/S??$1" >/dev/null; then
+        chkconfig --add "$1" && chkconfig "$1" on || echo "bs1-adopt: chkconfig couldn't enable $1" >&2
+    fi
+}
+
 start_service() {   # start_service NAME...: the first name this system knows
     local s rc i pid
     [[ $init != systemd ]] || systemctl daemon-reload
@@ -488,7 +507,7 @@ start_service() {   # start_service NAME...: the first name this system knows
             ;;
         sysv)
             [[ -e /etc/init.d/$s ]] || continue
-            update-rc.d "$s" defaults >/dev/null 2>&1 || true
+            sysv_enable "$s"
             service "$s" restart && return 0
             ;;
         runit)
@@ -561,7 +580,7 @@ set_hostname() {
     fi
     if [[ $init == systemd ]] && command -v hostnamectl >/dev/null; then
         hostnamectl set-hostname "$SOURCE_HOST"
-        mageia_hostname
+        sysconfig_hostname
         return
     fi
     if [[ $distro == slackware ]]; then
@@ -579,16 +598,20 @@ set_hostname() {
     echo "$SOURCE_HOST" >/proc/sys/kernel/hostname
     # OpenRC's own place for it, on Artix.
     if [[ -f /etc/conf.d/hostname ]]; then sed -i "s/^hostname=.*/hostname=\"$SOURCE_HOST\"/" /etc/conf.d/hostname; fi
+    sysconfig_hostname
 }
 
 # Mageia: DrakX's install keeps the name in /etc/hostname, and hostnamectl's
 # holds across reboots (docs/design/mageia.md, What M2 found).  An older
 # install's /etc/sysconfig/network may still carry a HOSTNAME= that
 # initscripts would apply: it gets the same name, written back into the file.
+# PCLinuxOS's installer writes both, and its rc.sysinit reads /etc/hostname
+# first (docs/design/pclinuxos.md): the same there, under sysvinit.
 SYSCONFIG_NETWORK=/etc/sysconfig/network
-mageia_hostname() {
+sysconfig_hostname() {
     local f=$SYSCONFIG_NETWORK
-    [[ $distro == mageia && -f $f ]] && grep -q '^HOSTNAME=' "$f" || return 0
+    [[ ($distro == mageia || $distro == pclinuxos) && -f $f ]] && grep -q '^HOSTNAME=' "$f" || return 0
+    ! grep -qx "HOSTNAME=$SOURCE_HOST" "$f" || return 0
     awk -v h="$SOURCE_HOST" '/^HOSTNAME=/ { $0 = "HOSTNAME=" h } { print }' "$f" >"$f.bs1"
     cat "$f.bs1" >"$f"
     rm -f "$f.bs1"
@@ -782,6 +805,7 @@ install_tools() {
     fi
     # Chimera's python package gives the python3 command; it has no python3 package.
     command -v python3 >/dev/null || pkg_install python3 python3 python3 python python3 python3 python python dev-lang/python python3 python3 python3
+    # (PCLinuxOS's is util-linux-ng, in every install of it: never asked for.)
     if ! command -v findmnt >/dev/null || ! command -v lsblk >/dev/null; then
         pkg_install util-linux util-linux util-linux util-linux util-linux-misc util-linux util-linux util-linux sys-apps/util-linux util-linux util-linux util-linux
     fi
@@ -794,6 +818,7 @@ install_tools() {
     # it isn't held by anything there: apt's, if it was removed.  Solus's
     # clr-boot-manager writes NVRAM through libefivar and needs none.
     # Mageia's DrakX installs it with grub2-efi (urpmi's, if it went).
+    # PCLinuxOS's image has it.
     if [[ -d /sys/firmware/efi ]] && ! command -v efibootmgr >/dev/null; then
         case $distro in
             alpine|chimera) apk_add efibootmgr ;;
@@ -802,6 +827,7 @@ install_tools() {
             solus) eopkg_add efibootmgr ;;
             slackware) slk_install efibootmgr efivar popt ;;
             mageia) urpmi_add efibootmgr ;;
+            pclinuxos) dnf install -y efibootmgr ;;
         esac
     fi
     # Solus 4.9 ships without diffutils (no cmp or diff; comm is coreutils').

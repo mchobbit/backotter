@@ -310,6 +310,24 @@ MAGEIA_REMADE = ["etc/issue", "etc/issue.net", "etc/sysconfig/harddrake2/kernel"
                  "etc/security/msec/perms.conf", "etc/security/msec/security.conf"]
 MAGEIA_EXPECTED = ["etc/sysconfig/harddrake2/previous_hw"]
 
+# PCLinuxOS 2026.11 (docs/design/pclinuxos.md; a baseline with
+# etc/pclinuxos-release), by a plain reboot of the pclinuxos guest in runlevel
+# 5 (2026-12-03: 266,875 files).  The same bytes again, new mtimes:
+# mandrake_everytime writes etc/issue and etc/issue.net at every boot and
+# remakes boot/config, its link to the running kernel's config; rc.sysinit
+# writes the empty .autofsck; SDDM's Xsetup runs programs with / as HOME, and
+# dconf writes its (2-byte) .cache/dconf/user again.  Other bytes each time:
+# the shutdown's hwclock writes etc/adjtime; dbus-launch, from there, keeps
+# the session bus's address in .dbus/session-bus; and /var/run is a directory
+# on / (no tmpfs, no link to /run), so every daemon's PID files, sockets and
+# runtime state are in both trees.  etc/mtab, var/lock/*, var/lib/* and
+# boot/EFI/* are EXPECTED's.  A real network card's udev rule
+# (etc/udev/rules.d/70-persistent-net.rules) is written at an install's first
+# boot and not again, so it is held like any other file.
+PCLINUXOS_SOURCE = "etc/pclinuxos-release"
+PCLINUXOS_REMADE = ["etc/issue", "etc/issue.net", "boot/config", ".autofsck", ".cache/dconf/user"]
+PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*", "var/run/*"]
+
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with
 # the middleware's client and its configuration database).  Its middleware
 # writes part of /etc from that database at every boot, whether it changed
@@ -1120,6 +1138,11 @@ def compare(old_path, new_path, reformatted=False):
     if mga:
         print(f"Mageia: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(mga_remade)}; "
               f"other bytes expected: {' '.join(mga_expected)}")
+    pclos = PCLINUXOS_SOURCE in old
+    pclos_remade, pclos_expected = (PCLINUXOS_REMADE, PCLINUXOS_EXPECTED) if pclos else ([], [])
+    if pclos:
+        print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
+              f"other bytes expected: {' '.join(pclos_expected)}")
     tn = all(p in old for p in TRUENAS_SOURCE)
     tn_remade, tn_changed, tn_expected = (TRUENAS_REMADE, TRUENAS_CHANGED, TRUENAS_EXPECTED) if tn else ([], [], [])
     if tn:
@@ -1129,7 +1152,7 @@ def compare(old_path, new_path, reformatted=False):
     bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + tn_remade + bsd_remade))
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -1147,7 +1170,7 @@ def compare(old_path, new_path, reformatted=False):
         unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present)]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label]) and p not in snapper
                        and p not in qol
-                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + tn_expected + bsd)
+                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)

@@ -299,6 +299,77 @@ class MageiaChurn(unittest.TestCase):
         self.assertIn("changed: etc/sysconfig/harddrake2/previous_hw", out)
 
 
+class PclinuxosChurn(unittest.TestCase):
+    """PCLinuxOS's boot (a plain reboot of the pclinuxos guest in runlevel 5,
+    2026-12-03): mandrake_everytime's etc/issue, issue.net and boot/config
+    link, .autofsck and the greeter's dconf file written again with the same
+    bytes; adjtime, dbus-launch's file under / and the on-disk /var/run with
+    other bytes; only on a PCLinuxOS baseline (etc/pclinuxos-release)."""
+
+    REMADE = ["etc/issue", "etc/issue.net", ".autofsck", ".cache/dconf/user"]
+    OTHER = ["etc/adjtime", ".dbus/session-bus/0123456789abcdef0123456789abcdef-0", "var/run/sshd.pid", "var/run/ConsoleKit/database"]
+    RULE = "etc/udev/rules.d/70-persistent-net.rules"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/pclinuxos-release", "PCLinuxOS release 2026 (PCLinuxOS) for x86_64\n")
+        for rel in self.REMADE + self.OTHER + [self.RULE, "etc/sysconfig/network", "etc/rc.d/rc.local"]:
+            put(self.root, rel, f"{rel}\n")
+        put(self.root, "boot/config-6.18.66-pclos1", "#\n")
+        os.symlink("config-6.18.66-pclos1", self.root / "boot/config")
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def boot(self):
+        for rel in self.REMADE:
+            self.touch(rel)
+        for rel in self.OTHER:
+            self.touch(rel, "other\n")
+        put(self.root, "var/run/ConsoleKit/inhibit/inhibit.0S2SZ3.pipe", "")
+        link = self.root / "boot/config"
+        link.unlink()
+        os.symlink("config-6.18.66-pclos1", link)
+        os.utime(link, (1, 1), follow_symlinks=False)
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PCLinuxOS: written again at every boot", out)
+
+    def test_remade_must_keep_their_bytes(self):
+        for rel in self.REMADE:
+            rc, out = self.compare(lambda: self.touch(rel, "other\n"))
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"changed: {rel}", out)
+            put(self.root, rel, f"{rel}\n")
+
+    def test_the_config_link_must_lead_where_it_did(self):
+        def elsewhere():
+            (self.root / "boot/config").unlink()
+            os.symlink("config-6.18.64-pclos1", self.root / "boot/config")
+        rc, out = self.compare(elsewhere)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: boot/config", out)
+
+    def test_the_rest_is_held(self):
+        for rel in (self.RULE, "etc/sysconfig/network", "etc/rc.d/rc.local"):
+            rc, out = self.compare(lambda: self.touch(rel, "other\n"))
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"changed: {rel}", out)
+            put(self.root, rel, f"{rel}\n")
+
+    def test_not_pclinuxos(self):
+        (self.root / "etc/pclinuxos-release").unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("PCLinuxOS", out)
+        self.assertIn("changed: etc/adjtime", out)
+        self.assertIn("changed: var/run/sshd.pid", out)
+
+
 class FreeBsdChurn(unittest.TestCase):
     """FreeBSD's boot (docs/design/freebsd-bs1.md): /var/run on the root file
     system, the saved entropy, dhclient's leases, root's sh history; only on

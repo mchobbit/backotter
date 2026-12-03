@@ -545,8 +545,8 @@ swap_names() {
 # system_settled: wait, up to 5 min, for the boot to finish, and say how
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
-# 120 s, has failed by then), FreeBSD's /etc/rc or Slackware's rc.M once
-# it's done; no-systemd at once on any other init.  "unknown" (or the state
+# 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
+# PCLinuxOS's rc once it's done; no-systemd at once on any other init.  "unknown" (or the state
 # it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
@@ -562,6 +562,15 @@ RC_M=/etc/rc.d/rc.M
 # FreeBSD: /etc/rc runs every rc.d script at boot (sshd among them, so the
 # controller can get in before the rest), as "/bin/sh /etc/rc autoboot".
 bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 == "/etc/rc" { f = 1 } END { exit !f }'; }
+# PCLinuxOS's boot (sysvinit's "l5:5:wait:/etc/rc.d/rc 5") starts sshd before
+# the rest is through too, rc.local last, and rc waits for all of it.  The
+# boot is finished when no process's argument is /etc/rc.d/rc: rc.local's
+# /var/lock/subsys/local says only that rc.local has started (a 20 s sleep at
+# the end of it showed the lock at once, and rc for 20 s more).  The dot
+# escaped, so that grep's own argument doesn't match; -x, or rc.sysinit would.
+rc_d_running() { grep -qszxE -e "${RC_D_RC//./\\.}" /proc/[0-9]*/cmdline; }
+RC_D_RC=/etc/rc.d/rc
+PCLINUXOS_RELEASE=/etc/pclinuxos-release
 system_settled() {
     local s=''
     if [[ $OSTYPE == freebsd* ]]; then
@@ -575,6 +584,14 @@ system_settled() {
     if ! command -v systemctl >/dev/null && [[ -e $RC_M ]]; then
         for _ in $(seq 60); do
             rc_m_running || { echo rc.M-finished; return 0; }
+            sleep 5
+        done
+        echo unknown
+        return 1
+    fi
+    if ! command -v systemctl >/dev/null && [[ -e $RC_D_RC && -e $PCLINUXOS_RELEASE ]]; then
+        for _ in $(seq 60); do
+            rc_d_running || { echo rc.d-finished; return 0; }
             sleep 5
         done
         echo unknown

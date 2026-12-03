@@ -667,8 +667,8 @@ mybig512 and weren't read for this section.
 resume is cancelled (F0 done). **Paused by the user 2026-12-02, before wave 2.**
 Wave 1 (F1-F3) is done. Wave 2's agents were already running when the pause
 came and were stopped: F5-F7, F10 and F11 are written and reviewed with no
-findings. F8-F9 are written, not reviewed (their builder was stopped before
-it reported). All are committed; F5 with its SticTest2 registration on
+findings. F8-F9 were reviewed 2026-12-03; every finding is fixed except
+the `/boot/vmlinuz` link question, which F13 answers, and re-reviewed clean. All are committed; F5 with its SticTest2 registration on
 2026-12-03 (the user), ahead of F14's PASS. No guest has run.
 
 This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
@@ -866,7 +866,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - Done when: the tests pass; commit with F8.
 - User: no.
 
-**F10. Spec *Check*s that need no guest.**
+**F10. Spec *Check*s that need no guest.** Done 2026-12-03: both answered, no bug.
 - What:
   - (a) Read the load code for any path that gives swap a new UUID without rewriting `51-mageia-resume.conf` and `resume=` together (:824). Read the current mkswap sites (`holt/src/load/commands.rs` :4028, :4367), not the spec's stale :3886-3890. If such a path exists, it gets its own fixer.
   - (b) Settle :689 offline. Copy `boot.img` from the DVD's grub2 RPM on Chopin to the Mac (read-only) and use it in a holt MBR-classification test.
@@ -913,6 +913,9 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
   - `vm-update --ship mageia10` on a cache host from pick-host, under `cmp-run.sh`.
   - The overlay goes to Chopin, which commits it and runs `vm-store publish mageia10`, then relinks it on every default host and pushes to Bigfoot.
   - Watch whether a third kernel arrives: `remove-old-kernels -n 2` must keep the running kernel and the `-latest` metapackages (:964-965).
+  - *Check*: that after a kernel update `/boot/vmlinuz` and `/boot/initrd.img` link to the newest kernel's files, as K-mga wants. M2 saw the links only on the fresh install.
+  - *Check*: the file names in `/etc/yum.repos.d` (S-mga reads `mageia*.repo`; `mageia-x86_64.repo` is from mageia-facts) and their section names and URLs. No guest's has been read, so S-mga knows core release and core updates by URL (`media/core/release`, or `section=core` with `repo=release`), not by section name.
+  - *Check*: that `mageia10`'s entry in `guest/spec.json` (F19) has `"judge": ["entry:testvm/test2/guest/known-lines.json#urpmi"]`, so that a new urpmi pattern re-judges it.
 - Depends on: F4 (or D-B = accept), F12. Est. 40 min wall.
 - Done when: the new generation is published and on Bigfoot; note its id in the spec. F14, F15 and F17 name it.
 - User: no.
@@ -1149,8 +1152,10 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
   name (holt/src/boot.rs:1249), and so does an ESP holding `/grubx64.efi`
   (holt/src/boot.rs:1316-1318). With no Mok variables and no "SHIM" in the path,
   `via_shim` is false. On BIOS, an MBR classed `grub2` gives `grub`
-  (holt/src/boot.rs:1354-1357). *Check* that Mageia's boot.img is classed
-  `grub2`.
+  (holt/src/boot.rs:1354-1357). Mageia's boot.img is classed `grub2` (F10): the
+  DVD's grub2-2.12-15 `/usr/lib/grub/i386-pc/boot.img` (sha256 6343b7e9…4d3450),
+  as packaged and as grub2-install leaves it on a hard disk; the ignored test
+  `mageia_real_boot_img` reads it. The update's 2.12-15.1 wasn't checked.
 - **ESP at `/boot/EFI`: works.** drakx makes it with `pt_type => 0xef`
   (fsedit.pm:61); that this maps to the GPT ESP GUID on a GPT disk is nearly
   certain; M2 confirmed it (C12A7328-…, What M2 found). `mounted_esps` takes any vfat
@@ -1283,10 +1288,12 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
   Gentoo-style `DRACUT_ONE_IMAGE` arm (holt/src/load/commands.rs:964-972,
   `gentoo_initramfs` from :7359) is needed.
 - **Swap UUID and `51-mageia-resume.conf`: works.** load keeps swap's UUID
-  (`mkswap -U`, holt/src/load/commands.rs:3886-3890), so drakx's
-  `add_device+=` and `resume=UUID=` stay valid. *Check* that any new-UUID
-  path in load (if one exists) rewrites this conf.d file and the command
-  line together.
+  (`mkswap -U`: `mkswap` in holt/src/load/commands.rs), so drakx's
+  `add_device+=` and `resume=UUID=` stay valid. No path gives it a new one
+  (F10): the only other builder, rewrite.rs's `remake_swapfile`, passes `-U`
+  too, and `--new-uuids` is refused as not built (commands.rs, `opts.new_uuids`).
+  If that option is ever built, it must rewrite this conf.d file and the
+  command line together. `mageia_swap_keeps_its_uuid` pins it on UEFI and BIOS.
 - **`--reformat` image check: works.** `initramfs_images` already takes
   `initrd-*` (holt/src/load/rewrite.rs:928-935). The `initrd-desktop.img`
   symlink is skipped: `is_file` uses `symlink_metadata`
@@ -1529,8 +1536,9 @@ the holttest1d README's row (:42) with a Mageia paragraph, and
     `-luks` entry with `testvm/console-boot.py` in its harness (as at :153);
   - `guest/spec.json` (as at :2155): pm `urpmi`; harness `make-mageia.sh`,
     `mageia/**`, `in-guest.sh#Linux.common`, `in-guest.sh#Linux.urpmi`,
-    `compare/boot-state.sh` and `new-guest.sh`; checks `S-mga`, `L-grub`,
-    `K-mga`, `B-lin`, `M-lin` and fw uefi;
+    `compare/boot-state.sh` and `new-guest.sh`; `"judge":
+    ["entry:testvm/test2/guest/known-lines.json#urpmi"]`; checks `S-mga`,
+    `L-grub`, `K-mga`, `B-lin`, `M-lin` and fw uefi;
   - `estimates.tsv`;
   - the source and guest counts: `t2lib/plan.py:2935-2936` (88),
     `tests/test_plan.py:32` (`N_HOLT = 103`) and :1698,
@@ -1550,7 +1558,9 @@ the holttest1d README's row (:42) with a Mageia paragraph, and
   - **`S-mga`:** the collector emits `/etc/urpmi/urpmi.cfg` and
     `/etc/yum.repos.d/mageia*.repo`. The judge wants online Core Release
     and Core Updates media in urpmi.cfg from a Mageia mirror (not the DVD),
-    and the dnf repo files agreeing. It goes in `SOURCE_RULES`
+    and the dnf repo files agreeing: core release and core updates enabled,
+    known by their URLs (section names: *Check* at F13), and a repo file
+    whenever dnf is installed. It goes in `SOURCE_RULES`
     (guest_judge.py:623-626).
   - **`K-mga`:** the collector lists `/boot/vmlinuz-K` without the flavour
     symlinks (skip `-L`, e.g. `vmlinuz-desktop`) and tests `-e

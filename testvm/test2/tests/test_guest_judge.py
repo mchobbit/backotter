@@ -5,7 +5,9 @@ the scripts' format."""
 
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -228,22 +230,87 @@ class Sources(unittest.TestCase):
         no_r, no_u = (J.MGA_NO_MEDIUM % n for n in J.MGA_MEDIA)
         self.assertEqual(src("S-mga", sec(("file /etc/urpmi/urpmi.cfg", self.MGA))).v, "PASS")
         self.assertEqual(src("S-mga", sec(("cmd x", ""))).lines, [J.MGA_NO_CFG])
-        self.assertEqual(lines(self.MGA_DVD), [no_r, no_u, J.MGA_CDROM])
-        self.assertEqual(lines(self.MGA + self.MGA_DVD), [J.MGA_CDROM])
+        self.assertEqual(lines(self.MGA_DVD), [no_r, no_u, J.MGA_LOCAL_MEDIUM])
+        self.assertEqual(lines(self.MGA + self.MGA_DVD), [J.MGA_LOCAL_MEDIUM])
         ignored = self.MGA_DVD.replace("  key-ids: 80420f66\n", "  ignore\n")
         self.assertEqual(lines(self.MGA + ignored), [])
         self.assertEqual(lines(self.MGA.replace("  update\n", "  ignore\n")), [no_u])
-        self.assertEqual(lines(self.MGA.replace("Core\\ Release  {", "Core\\ Release cdrom://x86_64/media/core {")), [no_r, J.MGA_CDROM])
-        self.assertEqual(lines(self.MGA.replace("Core\\ Release  {", "Core\\ Release /mnt/dvd {")), [no_r])
+        self.assertEqual(lines(self.MGA.replace("Core\\ Release  {", "Core\\ Release cdrom://x86_64/media/core {")), [no_r, J.MGA_LOCAL_MEDIUM])
+        for local in ("/mnt/dvd", "file:///mnt/dvd", "'file:///mnt/dvd'"):
+            x = self.MGA.replace("Core\\ Release  {", f"Core\\ Release {local} {{")
+            self.assertEqual(lines(x), [no_r, J.MGA_LOCAL_MEDIUM], local)
+            self.assertEqual(lines(self.MGA + f"DVD {local} {{\n  ignore\n}}\n"), [], local)
+        # option values may be quoted, once
+        for q in "'\"":
+            self.assertEqual(lines(self.MGA.replace("$MIRRORLIST", f"{q}$MIRRORLIST{q}")), [])
+            self.assertEqual(lines(self.MGA.replace("$MIRRORLIST", f"{q}https://x/list{q}")), [])
+        self.assertEqual(lines(self.MGA.replace("$MIRRORLIST", "''$MIRRORLIST''")), [no_r, no_u])
         url = self.MGA.replace("Core\\ Release  {\n  key-ids: 80420f66\n  mirrorlist: $MIRRORLIST", "Core\\ Release https://ftp.fau.de/m {\n  x: y")
         self.assertEqual(lines(url), [])
 
     def test_mga_dnf_repositories(self):
         def lines(repo):
             return src("S-mga", sec(("file /etc/urpmi/urpmi.cfg", self.MGA), ("file /etc/yum.repos.d/mageia.repo", repo))).lines or []
-        self.assertEqual(lines("[mageia]\nbaseurl=https://x/media/core/release/\nenabled=1\n[t]\nenabled=0"), [])
-        self.assertEqual(lines("[mageia]\nenabled=0"), [J.MGA_DNF_OFF])
-        self.assertEqual(lines("[mageia]\nbaseurl=file:///mnt/dvd\nenabled=1"), [J.MGA_DNF_LOCAL])
+        no_r, no_u = (J.MGA_DNF_NO_REPO % k for k in J.MGA_DNF_REPOS)
+        # (section names of the tests' own: the rule goes by the URLs)
+        rel, upd = ("[%s]\nbaseurl=https://x/media/core/%s/\n" % (n, k) for n, k in (("a", "release"), ("b", "updates")))
+        self.assertEqual(lines(rel + "enabled=1\n" + upd + "enabled=1\n[t]\nenabled=0"), [])
+        self.assertEqual(lines(rel + upd), [])
+        for off in ("0", "false", "No", "OFF"):
+            self.assertEqual(lines(rel + f"enabled={off}\n" + upd), [no_r], off)
+        for on in ("1", "True", "yes", "ON"):
+            self.assertEqual(lines(rel + f"enabled={on}\n" + upd + f"enabled={on}"), [], on)
+        self.assertEqual(lines("[main]\nbaseurl=https://x/media/core/release/ https://x/media/core/updates/"), [no_r, no_u])
+        self.assertEqual(lines(rel), [no_u])
+        self.assertEqual(lines("[other]\nbaseurl=https://x/media/nonfree/release/\nenabled=1"), [no_r, no_u])
+        self.assertEqual(lines(rel + upd.replace("updates", "updates_testing")), [no_u])
+        ml = "mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=%s\n"
+        self.assertEqual(lines("[a]\n" + ml % "release" + "[b]\n" + ml % "updates"), [])
+        self.assertEqual(lines("[a]\n" + ml.replace("core", "tainted") % "release" + "[b]\n" + ml % "updates"), [no_r])
+        self.assertEqual(lines("[a-debuginfo]\n" + ml % "release" + "[b]\n" + ml % "updates"), [no_r])
+        self.assertEqual(lines("[a]\n" + ml.replace("x86_64", "SRPMS") % "release" + "[b]\n" + ml % "updates"), [no_r])
+        # a mirror's host name isn't the repository's
+        self.assertEqual(lines("[a]\nbaseurl=https://opensource.debug.x/media/core/release/\n" + upd), [])
+        self.assertEqual(lines("[a]\nbaseurl=file:///mnt/media/core/release\n" + upd), [no_r, J.MGA_DNF_LOCAL])
+        for more in (" file:///mnt/dvd", ",/mnt/dvd", "\n  cdrom://x", "\n\tfile:///mnt/dvd?a=b"):
+            self.assertEqual(lines(rel.rstrip("\n") + more + "\n" + upd), [J.MGA_DNF_LOCAL], more)
+        self.assertEqual(lines(rel + upd + "[dvd]\nbaseurl=/mnt/dvd\nenabled=0"), [])
+
+    def test_mga_dnf_without_a_repo_file(self):
+        def lines(listing):
+            return src("S-mga", sec(("file /etc/urpmi/urpmi.cfg", self.MGA), ("cmd mga-dnf", listing))).lines or []
+        self.assertEqual(lines(""), [])
+        self.assertEqual(lines("repo x.repo"), [])
+        for x in ("dnf dnf", "dnf dnf5", "repo x.repo\ndnf dnf\ndnf dnf5"):
+            self.assertEqual(lines(x), [J.MGA_DNF_NO_FILE], x)
+
+    def test_mga_collector(self):
+        """check-image.sh's S-mga arm on a made root, with and without dnf."""
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guest", "check-image.sh")
+        with open(path, encoding="utf-8") as f:
+            t = f.read()
+        arm = "if has_rule S-mga; then" + t.split("if has_rule S-mga; then", 1)[1].split("\nfi\n", 1)[0] + "\nfi\n"
+        with tempfile.TemporaryDirectory() as d:
+            repos, bin_ = os.path.join(d, "etc/yum.repos.d"), os.path.join(d, "bin")
+            os.makedirs(repos)
+            os.makedirs(bin_)
+            for n in ("mageia-x86_64.repo", "other.repo"):
+                with open(os.path.join(repos, n), "w", encoding="utf-8") as f:
+                    f.write("[x]\nenabled=1\n")
+            def run():
+                fns = "\n".join(x for x in t.splitlines() if x.startswith(("has_rule()", "qt()", "emit()", "cmd()")))
+                p = subprocess.run(["/bin/sh", "-c", fns + f"\nRULES=S-mga\nPATH={bin_}:/usr/bin:/bin\n"
+                                    + arm.replace("/etc/", d + "/etc/") + "echo '=== end'\n"],
+                                   capture_output=True, text=True, check=True)
+                return J.parse_sections(p.stdout)
+            s = run()
+            self.assertEqual(s.cmd("mga-dnf"), ["repo mageia-x86_64.repo", "repo other.repo"])
+            self.assertEqual(list(s.files), [repos + "/mageia-x86_64.repo"])
+            dnf5 = os.path.join(bin_, "dnf5")
+            with open(dnf5, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(dnf5, 0o755)
+            self.assertEqual(run().cmd("mga-dnf")[-1], "dnf dnf5")
 
     def test_no_rule(self):
         n = J.judge_image(sec(("cmd x", "")), checks(source="S-none"), POLICY, updates=1)["image:sources"]
@@ -876,6 +943,7 @@ class RealLogLines(unittest.TestCase):
                   "      6/7: urpmi                 #############################################",
                   "  216/241: kernel-desktop-6.18.60-1.mga10", "                                 #############################################",
                   "      1/6: removing urpmi-8.136-2.mga10.noarch", "     6/6: removing glibc-6:2.42-9.mga10.x86_64",
+                  "      2/7: perl-Error " + "#" * 45, "      3/7: lib64Qt6WaylandEglClientHwIntegration6",
                   "You should restart your computer for glibc, kernel-desktop-6.18.60-1.mga10", "restarting urpmi",
                   "The following packages:\n  cpupower-6.18.60-1.mga10.x86_64\n  python3-six-1.16.0-8.mga10.noarch\n"
                   'are now orphaned, if you wish to remove them, you can use "urpme --auto-orphans"',
@@ -1015,6 +1083,8 @@ class RealLogLines(unittest.TestCase):
                   "Installation failed:", "installing urpmi-8.137-1.1.mga10.noarch.rpm failed",
                   "installing" + " lib64exiv2_28-0.28.9-1.mga10.x86_64.rpm" * 3 + " failed: bad signature",
                   "    6/7: urpmi error: unpacking of archive failed", "error: 6/7: urpmi",
+                  "    6/7: error", "    6/7: failed", "    6/7: error:", "    6/7: removing failed", "    6/7: aborted",
+                  "    6/7: error       " + "#" * 45, "    6/7: urpmi " + "#" * 19,
                   "grub2-install: error: cannot find EFI directory.", "The following packages have bad signatures:",
                   "    $MIRRORLIST: media/core/updates/urpmi-8.137-1.1.mga10.noarch.rpm failed",
                   'medium "Core Updates" is not up-to-date', 'unable to update medium "Core Updates"'],
@@ -1035,6 +1105,14 @@ class RealLogLines(unittest.TestCase):
         for pm, lines in self.REAL_ERRORS.items():
             for x in lines:
                 self.assertEqual(len(self.left(pm, x)), 1, (pm, x))
+
+    def test_urpmi_install_line_past_the_cut(self):
+        """normalize's 300 characters: a long install line's failure words are cut off with the
+        rest, so the line goes; a short one's stay (known-lines.json's urpmi says so)."""
+        rpm = " lib64exiv2_28-0.28.9-1.mga10.x86_64.rpm"
+        self.assertEqual(self.left("urpmi", "installing" + rpm * 12 + " failed: bad signature"), [])
+        self.assertEqual(len(self.left("urpmi", "installing" + rpm * 3 + " failed: bad signature")), 1)
+        self.assertEqual(len(self.left("urpmi", "installing" + rpm * 12 + " failed: bad signature\nInstallation failed:")), 1)
 
     # guix15-bios's GRUB reads the store from the Btrfs @gnu subvolume, so its kernel lines name
     # /@gnu/store, never /gnu/store (its serial.log, every run since 2026-11-19).

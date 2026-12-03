@@ -50,7 +50,7 @@ NO_BOOSTER = "a kernel without its booster image /boot/booster.img-K"
 # the links /boot/vmlinuz and /boot/initrd.img (check-image.sh's "link NAME TARGET"), which
 # installkernel points at the newest.  remove-old-kernels -n 2 keeps two.
 MGA_NO_INITRD = "a kernel without its initrd /boot/initrd-K.img"
-MGA_LINK = "/boot/%s isn't a link to the newest kernel's"
+MGA_LINK = "/boot/%s doesn't link to the newest kernel's file"
 # K-cbm (Solus, solus.md): clr-boot-manager keeps the running, the newest and the last-booted
 # kernel, /usr/lib64/kernel/com.solus-project.TYPE.VER-REL, each with the initrd-NAME its package
 # ships; check-image.sh marks one without it (no-initrd).  uname -r gives it as VER-REL.TYPE.
@@ -660,15 +660,27 @@ def s_slackpkg(sec):
 
 # S-mga (Mageia, mageia.md): urpmi.cfg's blocks, "NAME [URL] {", options one a line, "}", with
 # blanks escaped in NAME; an `ignore` line turns a medium off.  Active and online: Core Release
-# and Core Updates (urpmi.addmedia --distrib's names).  dnf5's mageia*.repo may not name a disc.
+# and Core Updates (urpmi.addmedia --distrib's names).  dnf5's mageia*.repo, which must exist when
+# dnf does: core release and core updates on and online.  No guest's repo file has been read yet, so
+# a section is known by its URLs, not its name: media/core/release of the mirrors' layout, or the
+# mirror list's section=core and repo=release; a debug, source or other-arch one doesn't count.
+# Neither half may name a local source (the DVD, file:, a path) in what is on.
 MGA_MEDIA = ("Core Release", "Core Updates")
 MGA_NO_CFG = "no /etc/urpmi/urpmi.cfg"
 MGA_NO_MEDIUM = "urpmi's medium %s is missing, ignored or not online"
-MGA_CDROM = "an active urpmi medium is the install DVD"
-MGA_DNF_OFF = "no enabled Mageia repository for dnf"
-MGA_DNF_LOCAL = "an enabled Mageia dnf repository is a local disc"
-MGA_ONLINE = re.compile(r"(https?|ftp|rsync)://")
-MGA_LOCAL = re.compile(r"(cdrom|cd|dvd|file|media):")
+MGA_LOCAL_MEDIUM = "an active urpmi medium is local (the install DVD, a file: URL or a path)"
+MGA_DNF_NO_FILE = "dnf is installed, but no /etc/yum.repos.d/mageia*.repo"
+MGA_DNF_REPOS = ("release", "updates")
+MGA_DNF_NO_REPO = "dnf's Mageia core %s repository is missing, disabled or not online"
+MGA_DNF_LOCAL = "an enabled Mageia dnf repository is local (the install DVD, a file: URL or a path)"
+MGA_DNF_OTHER = re.compile(r"debug|srpms|\bsources?\b|\bi[3-6]86\b|\baarch64\b|\barmv7hl\b", re.I)
+MGA_ONLINE = re.compile(r"(https?|ftp|rsync)://", re.I)
+MGA_LOCAL = re.compile(r"(cdrom|file):|/", re.I)
+
+
+def _unquote(v):
+    """V without the one pair of quotes around it, if it has one."""
+    return v[1:-1] if len(v) > 1 and v[0] in "'\"" and v[-1] == v[0] else v
 
 
 def _urpmi_media(lines):
@@ -684,11 +696,37 @@ def _urpmi_media(lines):
             f = [re.sub(r"\\(.)", r"\1", w) for w in re.findall(r"(?:\\.|\S)+", x[:-1])]
             cur = {}
             if f:
-                out.append((f[0], f[1].strip("'") if len(f) > 1 else "", cur))
+                out.append((f[0], _unquote(f[1]) if len(f) > 1 else "", cur))
         elif cur is not None:
             k, _, v = x.partition(":")
-            cur[k.strip()] = v.strip()
+            cur[k.strip()] = _unquote(v.strip())
     return out
+
+
+def _mga_dnf(lines):
+    """[(section, [baseurl's URLs], [mirrorlist and metalink])] of a .repo file's enabled sections,
+    [main] left out.  baseurl may list several, after blanks, commas or on indented lines."""
+    whole = []
+    for x in lines or ():
+        if not x.strip() or x.strip()[0] in "#;":
+            continue
+        if x[0] in " \t" and whole and not whole[-1].startswith("["):
+            whole[-1] += " " + x.strip()
+        else:
+            whole.append(x)
+    return [(name, re.split(r"[\s,]+", kv.get("baseurl", "").strip()),
+             [kv[k] for k in ("mirrorlist", "metalink") if k in kv]) for name, kv in _ini(whole)
+            if name.lower() != "main" and kv.get("enabled", "1").lower() not in ("0", "false", "no", "off")]
+
+
+def _mga_core(repo, kind):
+    """Whether REPO (_mga_dnf's) is Mageia's core KIND, online."""
+    name, base, lists = repo
+    def core(u):
+        return MGA_ONLINE.match(u) and not MGA_DNF_OTHER.search(u.split("://", 1)[1].partition("/")[2]) and (
+            re.search(rf"/media/core/{kind}(/|\Z)", u, re.I)
+            or all(re.search(rf"[?&]{p}(&|\Z)", u, re.I) for p in ("section=core", f"repo={kind}")))
+    return not MGA_DNF_OTHER.search(name) and any(core(u) for u in base + lists)
 
 
 def s_mga(sec):
@@ -700,13 +738,14 @@ def s_mga(sec):
               if MGA_ONLINE.match(url) or (not url and (o.get("mirrorlist") == "$MIRRORLIST"
                                                         or MGA_ONLINE.match(o.get("mirrorlist", ""))))}
     out = [MGA_NO_MEDIUM % n for n in MGA_MEDIA if n not in online]
-    if any(url.startswith("cdrom:") for _, url, _ in active):
-        out.append(MGA_CDROM)
+    if any(MGA_LOCAL.match(url) for _, url, _ in active):
+        out.append(MGA_LOCAL_MEDIUM)
     repos = sec.glob("/etc/yum.repos.d/mageia*.repo")
-    on = [kv for lines in repos.values() for _, kv in _ini(lines) if kv.get("enabled", "1") in ("1", "true", "yes")]
-    if repos and not on:
-        out.append(MGA_DNF_OFF)
-    if any(MGA_LOCAL.match(kv.get("baseurl", "")) for kv in on):
+    if not repos:
+        return out + [MGA_DNF_NO_FILE] if any(x.startswith("dnf ") for x in sec.cmd("mga-dnf") or ()) else out
+    on = [r for lines in repos.values() for r in _mga_dnf(lines)]
+    out += [MGA_DNF_NO_REPO % k for k in MGA_DNF_REPOS if not any(_mga_core(r, k) for r in on)]
+    if any(MGA_LOCAL.match(u) for _, base, _ in on for u in base):
         out.append(MGA_DNF_LOCAL)
     return out
 

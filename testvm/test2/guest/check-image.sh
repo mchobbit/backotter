@@ -18,8 +18,14 @@ has_rule S-dnf && emit /etc/yum.repos.d/fedora-updates.repo /etc/yum.repos.d/roc
 # PCLinuxOS (pclinuxos.md): dnf's reposdir, /etc/repo.d, and apt-rpm's sources, if any.
 has_rule S-dnf-pclos && emit /etc/repo.d/*.repo /etc/apt/sources.list /etc/apt/sources.list.d/*.list
 has_rule S-pac && emit /etc/pacman.d/mirrorlist /etc/pacman.d/endeavouros-mirrorlist /etc/pacman.d/cachyos-mirrorlist /etc/pacman.d/chaotic-mirrorlist
-# Mageia (mageia.md): urpmi's media, and dnf5's repositories beside it.
-has_rule S-mga && emit /etc/urpmi/urpmi.cfg /etc/yum.repos.d/mageia*.repo
+# Mageia (mageia.md): urpmi's media, and dnf5's repositories beside it; "repo NAME" for each file
+# in yum.repos.d, "dnf NAME" for each of dnf and dnf5 that is installed.
+if has_rule S-mga; then
+    emit /etc/urpmi/urpmi.cfg /etc/yum.repos.d/mageia*.repo
+    cmd mga-dnf
+    ls -1 /etc/yum.repos.d 2>/dev/null | sed 's/^/repo /' | qt
+    for d in dnf dnf5; do command -v "$d" >/dev/null 2>&1 && echo "dnf $d"; done
+fi
 has_rule S-zyp && emit /etc/zypp/repos.d/*.repo
 has_rule S-moss && emit /etc/moss/repo.d/*.kdl /etc/moss/system-model.kdl
 # apk v3 (apk-repositories(5)) also reads repositories.d/*.list in /etc/apk and /lib/apk, and no
@@ -281,7 +287,6 @@ if ! has_rule K-none; then
     if has_rule K-mga; then
         for k in /boot/vmlinuz-*; do
             [ -f "$k" ] && [ ! -L "$k" ] || continue
-            case $k in *.old) continue ;; esac
             if [ -e "/boot/initrd-${k#/boot/vmlinuz-}.img" ]; then echo "$k"; else echo "$k no-initrd"; fi
         done
         for l in vmlinuz initrd.img; do

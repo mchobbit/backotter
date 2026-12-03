@@ -484,7 +484,8 @@ sysv_enable() {
         update-rc.d "$1" defaults >/dev/null 2>&1 || true
         return 0
     fi
-    l=$(runlevel 2>/dev/null | awk '{ print $2 }')
+    # ("unknown", and 1, where utmp has no runlevel.)
+    l=$(runlevel 2>/dev/null | awk '{ print $2 }') || true
     if ! compgen -G "$SYSV_RC/rc${l:-5}.d/S??$1" >/dev/null; then
         chkconfig --add "$1" && chkconfig "$1" on || echo "bs1-adopt: chkconfig couldn't enable $1" >&2
     fi

@@ -7,10 +7,13 @@ runs from the script's own text, its absolute paths moved under a temporary
 directory, with fakes for the tools it calls (test_bs1_mageia.py's way).
 What needs GNU grep or /proc says so and runs on a farm host."""
 
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -45,12 +48,12 @@ class SysvEnable(OwnPath):
     """sysv_enable: update-rc.d where there is one; else chkconfig, and only
     when the runlevel has no start link for the service."""
 
-    def fakes(self, rcd=False, chk=True, rl="N 5", on_fails=False):
+    def fakes(self, rcd=False, chk=True, rl="N 5", on_fails=False, rl_rc=0):
         if rcd:
             exe(self.bin / "update-rc.d", f"#!/bin/sh\necho \"update-rc.d $*\" >>{self.log}\n")
         if chk:
             exe(self.bin / "chkconfig", f"#!/bin/sh\necho \"chkconfig $*\" >>{self.log}\n[ \"$2\" != on ] || exit {int(on_fails)}\n")
-        exe(self.bin / "runlevel", f"#!/bin/sh\necho '{rl}'\n")
+        exe(self.bin / "runlevel", f"#!/bin/sh\necho '{rl}'\nexit {rl_rc}\n")
         for n in ("rc3.d", "rc5.d"):
             (self.t / "rc.d" / n).mkdir(parents=True, exist_ok=True)
 
@@ -89,6 +92,16 @@ class SysvEnable(OwnPath):
     def test_the_running_runlevel(self):
         self.fakes(rl="N 3")
         (self.t / "rc.d/rc5.d/S55sshd").touch()
+        self.enable("sshd")
+        self.assertEqual(self.logged(), ["chkconfig --add sshd", "chkconfig sshd on"])
+
+    def test_no_runlevel_is_5(self):
+        # sysvinit's runlevel, where utmp has no record of it.
+        self.fakes(rl="unknown", rl_rc=1)
+        (self.t / "rc.d/rc5.d/S55sshd").touch()
+        self.enable("sshd")
+        self.assertEqual(self.logged(), [])
+        (self.t / "rc.d/rc5.d/S55sshd").unlink()
         self.enable("sshd")
         self.assertEqual(self.logged(), ["chkconfig --add sshd", "chkconfig sshd on"])
 
@@ -322,14 +335,172 @@ esac
         self.assertEqual(len(re.findall(r"tester-password", "\n".join(l for l in text.splitlines() if not l.startswith("#")))), 2)
 
     def test_the_installers_options(self):
-        self.assertIn('--firmware uefi --hostname "$HOSTNAME_" --user tester --no-os-prober \\\n'
-                      '    --rpm "$INPUTS/rpms/$SSH_RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO" </dev/null', BOOTSTRAP.read_text())
+        self.assertIn('run_installer --firmware uefi --hostname "$HOSTNAME_" --user tester --no-os-prober \\\n'
+                      '    --rpm "$INPUTS/rpms/$SSH_RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO"\n', BOOTSTRAP.read_text())
+
+    def test_old_partitions_are_kept_until_the_nvram_is_done(self):
+        # Run 1 records the earlier system's, run 2 its own too: both are stale.
+        a, b = "aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444"
+        exe(self.bin / "sync", "#!/bin/sh\n")
+        f = self.t / "old-partuuids"
+        for guid, want in ((a.upper(), a), (b, f"{a} {b}"), ("12345678-01", f"{a} {b}")):
+            exe(self.bin / "lsblk", f"#!/bin/sh\nprintf '\\n{guid}\\n'\n")
+            r = self.call("record_partuuids", "recorded_partuuids", then=f'record_partuuids /dev/x "{f}" || exit 9\nx=$(recorded_partuuids "{f}")\necho "$x"\n')
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stderr)
+        f.write_text("")
+        self.assertEqual(self.call("recorded_partuuids", then=f'x=$(recorded_partuuids "{f}")\necho "[$x]"\n').stdout, "[]\n")
+        r = self.call("record_partuuids", then=f'record_partuuids /dev/x "{self.t}/none/f" || echo no\n')
+        self.assertEqual(r.stdout, "no\n", r.stderr)
+        text = BOOTSTRAP.read_text()
+        at = [text.index(x) for x in ('record_partuuids "$DISK" "$ledger" || die', "wipefs -aq", "BootOrder doesn't start with", 'rm -f "$ledger"')]
+        self.assertEqual(at, sorted(at))
+
+    # release_disk: a fake lvm whose state is a file, "NAME TYPE" in lsblk's
+    # tree order; RULES: NAME, and what must be gone before lvchange takes it
+    # ("-": never, it is no LV's name) and what goes with it.
+    def release(self, rows, rules):
+        state = self.t / "state"
+        state.write_text("".join(f"/dev/{r}\n" for r in rows))
+        (self.t / "rules").write_text("".join(f"{n} {' '.join(b) or 'none'} : {' '.join(w)}\n" for n, b, w in rules))
+        exe(self.bin / "lsblk", f"#!/bin/sh\ncat {state}\n")
+        exe(self.bin / "tac", "#!/bin/sh\nawk '{ l[NR] = $0 } END { for (i = NR; i; i--) print l[i] }'\n")
+        exe(self.bin / "swapoff", "#!/bin/sh\nexit 1\n")
+        close = f"""n=${{2#/dev/}} n=${{n#mapper/}}
+grep -q "^/dev/$n " {state} || exit 5
+line=$(grep "^$n " {self.t}/rules) || line="$n none :"
+before=${{line%%:*}} with=${{line#*:}}
+for b in ${{before#* }}; do
+    [ "$b" != - ] || exit 5
+    ! grep -q "^/dev/$b " {state} || exit 5
+done
+for x in $n $with; do grep -v "^/dev/$x " {state} >{state}.new; mv {state}.new {state}; done
+"""
+        for tool in ("lvchange", "cryptsetup", "mdadm"):
+            exe(self.bin / tool, f"#!/bin/sh\necho \"{tool} $*\" >>{self.log}\n{close}")
+        r = self.call("release_disk", then='DISK=/dev/x\nrelease_disk || exit 7\n')
+        return r, state.read_text().split("\n")[:-1]
+
+    THIN = ["nvme0n1p5 part", "v-root_tmeta lvm", "v-root-tpool lvm", "v-root lvm", "v-root--a lvm", "v-root--b lvm", "v-var lvm", "crypt crypt",
+            "v-root_tdata lvm", "v-root-tpool lvm", "v-root lvm", "v-root--a lvm", "v-root--b lvm", "v-var lvm", "crypt crypt"]
+    POOL = [("v-root", ["v-root--a", "v-root--b", "v-var"], ["v-root-tpool", "v-root_tdata", "v-root_tmeta"]), ("v-var", ["crypt"], []),
+            ("v-root-tpool", ["-"], []), ("v-root_tdata", ["-"], []), ("v-root_tmeta", ["-"], [])]
+
+    def test_a_thin_pool_is_released(self):
+        # Vanilla OS's layout, on the A100: LUKS on a thin LV.
+        r, left = self.release(self.THIN, self.POOL)
+        self.assertEqual((r.returncode, left), (0, ["/dev/nvme0n1p5 part"]), r.stderr)
+
+    def test_the_wrong_order_takes_more_passes(self):
+        r, left = self.release(["nvme0n1p5 part", "a lvm", "b lvm", "c lvm"], [("c", ["b"], []), ("b", ["a"], [])])
+        self.assertEqual((r.returncode, left), (0, ["/dev/nvme0n1p5 part"]), r.stderr)
+
+    def test_what_stays_open_is_named(self):
+        r, left = self.release(["nvme0n1p5 part", "a lvm", "busy crypt"], [("busy", ["-"], []), ("a", ["busy"], [])])
+        self.assertEqual((r.returncode, left), (7, ["/dev/nvme0n1p5 part", "/dev/a lvm", "/dev/busy crypt"]), r.stderr)
+        self.assertIn("still open on /dev/x: /dev/a /dev/busy", r.stderr)
+
+    def test_a_plain_disk_needs_nothing(self):
+        r, _ = self.release(["nvme0n1 disk", "nvme0n1p1 part"], [])
+        self.assertEqual((r.returncode, self.logged()), (0, []), r.stderr)
+
+    def test_rehearsal_stops_a_run_first(self):
+        text = REHEARSAL.read_text()
+        self.assertLess(text.index("seed-oldos.sh"), text.index('kill "\\$(cat /run/bko-pclinuxos/pid)"'))
+        self.assertLess(text.index("^exit 143 after "), text.index('>"$W/detach.txt"'))
 
     def test_rehearsal_runs_the_thinkpad_line(self):
         text = REHEARSAL.read_text()
         self.assertIn("bash $P/pclinuxos-bootstrap.sh --detach $SERIAL $P/$ISO $KD $HOST", text)
         self.assertIn("SERIAL=BKOPCLTEST", text)
         self.assertNotIn("S7XMNF0Y787118", text)      # the A100's disk
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Stopped(Base):
+    """A run stopped by a signal while install.sh runs: install.sh and what it
+    started are ended and gone before the cleanup and the exit file, whose
+    status is 128 and the signal's number."""
+
+    # The script from its state to its traps, then the installer's step.
+    def script(self):
+        text = BOOTSTRAP.read_text()
+        a, b = text.index('DISK="" T=$STATE/target'), text.index("# --- Where we are, and what we were given")
+        return (f'die() {{ echo "bootstrap: $*" >&2; exit 1; }}\nSTATE="{self.t}/state" INPUTS="{self.t}/inputs" ISO=/none.iso INSTALLER="{self.t}/install.sh"\n'
+                f'{text[a:b]}\nrun_installer some args\necho went-on\n')
+
+    def start(self, install):
+        for d in ("state", "inputs"):
+            (self.t / d).mkdir(exist_ok=True)
+        (self.t / "state/install.log").write_text("log\n")
+        (self.t / "install.sh").write_text(install)
+        # (macOS has no setsid, findmnt or losetup.)
+        exe(self.bin / "setsid", f"#!{sys.executable}\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n")
+        for tool in ("findmnt", "losetup", "umount"):
+            exe(self.bin / tool, "#!/bin/sh\nexit 1\n")
+        p = subprocess.Popen([BASH, "-c", "set -euo pipefail\n" + self.script()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             start_new_session=True, env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": str(self.t)})
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def wait_for(self, name):
+        for _ in range(100):
+            if (self.t / name).exists():
+                return
+            time.sleep(0.1)
+        self.fail(f"no {name}")
+
+    # A foreground child (rsync's place) and a cleanup, as install.sh has.
+    INSTALL = ("trap 'echo cleanup >>\"{t}/order\"; if [ -e \"{t}/state/exit\" ]; then echo late >>\"{t}/order\"; fi' EXIT\n"
+               "echo \"$*\" >\"{t}/args\"\n"
+               "{bash} -c 'echo $$ >\"{t}/child\"; touch \"{t}/up\"; sleep 300; echo finished >>\"{t}/order\"'\n")
+
+    def test_signals(self):
+        for sig, rc in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, 130)):
+            with self.subTest(sig=sig):
+                for name in ("up", "order", "state/exit"):
+                    (self.t / name).unlink(missing_ok=True)
+                p = self.start(self.INSTALL.format(t=self.t, bash=BASH))
+                self.wait_for("up")
+                os.kill(p.pid, sig)
+                out = p.communicate(timeout=30)[0]
+                self.assertEqual(p.returncode, rc, out)
+                self.assertIn(f"pclinuxos-bootstrap: FAILED (exit {rc})", out)
+                self.assertNotIn("went-on", out)
+                self.assertEqual((self.t / "state/exit").read_text(), f"{rc}\n")
+                self.assertEqual((self.t / "order").read_text(), "cleanup\n", "install.sh's own cleanup ran, before the exit file")
+                self.assertTrue(list((self.t / "inputs").glob(f"install-*-exit{rc}.log")))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int((self.t / "child").read_text()), 0)
+        self.assertEqual((self.t / "args").read_text(), "some args\n")
+
+    def test_a_slow_end_is_waited_for(self):
+        p = self.start(f"trap 'sleep 2; echo cleanup >>\"{self.t}/order\"' EXIT\ntouch \"{self.t}/up\"\nsleep 300 & wait\n")
+        self.wait_for("up")
+        p.terminate()
+        self.wait_for("state/exit")
+        self.assertEqual((self.t / "order").read_text(), "cleanup\n")
+        self.assertEqual(p.wait(timeout=30), 143)
+
+    def test_a_failure_takes_what_it_left(self):
+        p = self.start(f"sleep 300 </dev/null >/dev/null 2>&1 &\necho $! >\"{self.t}/child\"\nexit 3\n")
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn("install.sh failed (exit 3)", out)
+        for _ in range(50):
+            try:
+                os.kill(int((self.t / "child").read_text()), 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("install.sh's child runs on")
+
+    def test_success_goes_on(self):
+        p = self.start("exit 0\n")
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual((p.returncode, out), (0, "went-on\n"))
+        self.assertEqual((self.t / "state/exit").read_text(), "0\n")
 
 
 @unittest.skipUnless(BASH, "needs bash")

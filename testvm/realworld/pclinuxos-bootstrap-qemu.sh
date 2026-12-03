@@ -27,11 +27,14 @@
 #              over SSH as mybig512 is (backshot1/pclinuxos/: the script,
 #              install.sh, the ISO and rpms/; backshot1/keys/).  An NVRAM
 #              entry (oldos) for a partition the run's wipe takes away must
-#              be deleted.  Then, as root, the Thinkpad's command line with
+#              be deleted, its open LVM thin pool released.  Then, as root, the Thinkpad's command line with
 #              the rehearsal's serial and host name:
 #                pclinuxos-bootstrap.sh --detach BKOPCLTEST ISO KEYS pcltest
-#              waited for by its exit file; a second --detach while it runs
-#              must be refused.  Then the teardown: nothing of the disk
+#              stopped by TERM while install.sh copies: it must say exit 143
+#              with nothing of it left, and keep oldos's partition for the
+#              next run.  Then the same once more, waited for by its exit
+#              file; a second --detach while it runs must be refused.  Then
+#              the teardown: nothing of the disk
 #              mounted or open, nothing of it in any process's mount
 #              namespace, no loop device left on the ISO or its squashfs,
 #              efibootmgr's pclinuxos entry first, the drive unmounts
@@ -198,18 +201,65 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do put "
 on backotter 'sync'
 echo "  staged in $((SECONDS - t0)) s"
 # The machine's earlier system, as the Thinkpad has one: an NVRAM entry
-# (oldos) for a partition of the disk.
+# (oldos) for a partition of the disk, and an open LVM thin pool with LUKS on
+# one of its LVs.
 put /dev/stdin /run/bko-seed-oldos.sh 755 <<'SH'
 #!/bin/bash
 set -euo pipefail
 d=/dev/nvme0n1
 sfdisk -q "$d" <<<'label: gpt
-size=64MiB, type=uefi'
+size=64MiB, type=uefi
+size=4GiB, type=lvm'
 udevadm settle
-for _ in $(seq 10); do [ -b "${d}p1" ] && break; sleep 1; done
+for _ in $(seq 10); do [ -b "${d}p2" ] && break; sleep 1; done
 efibootmgr -q -c -d "$d" -p 1 -L oldos -l '\EFI\old\x.efi'
+# Vanilla OS's, all of it active.
+pvcreate -q "${d}p2"
+vgcreate -q vos-root "${d}p2"
+lvcreate -q -L 2G -T vos-root/root
+for l in root-a root-b var; do lvcreate -q -V 1G -T vos-root/root -n "$l"; done
+printf x | cryptsetup -q luksFormat --pbkdf pbkdf2 --pbkdf-force-iterations 1000 /dev/vos-root/var -
+printf x | cryptsetup open --key-file - /dev/vos-root/var luks-var
+lsblk -nlo NAME,TYPE "$d"
 SH
 on backotter "sudo -n bash /run/bko-seed-oldos.sh && sudo -n efibootmgr | grep -q oldos" >"$W/seed-oldos.txt" 2>&1 || die "couldn't seed the oldos NVRAM entry: $(cat "$W/seed-oldos.txt")"
+# Nothing left of a run whose exit file is there: its mounts, its processes'
+# mount namespaces, its loop devices, the disk's swap.
+gone() {
+    check "$1: nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -q $TDEV"
+    check "$1: no process's mount namespace still holds the target or install.sh's live root" on backotter "sudo -n sh -c '! grep -qsE \"$TDEV|bko-pclos|bko-pclinuxos\" /proc/[0-9]*/mountinfo'"
+    check "$1: no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -iE \"pclinuxos|livecd\")\"'"
+    check "$1: nothing of the disk is left open (swap)" on backotter "! grep -q $TDEV /proc/swaps"
+}
+# A first run, stopped while install.sh copies the system (on the guest, so
+# that it is looked at as soon as the exit file is there).
+put /dev/stdin /run/bko-stopped.sh 755 <<SH
+#!/bin/bash
+cd / && bash $P/pclinuxos-bootstrap.sh --detach $SERIAL $P/$ISO $KD $HOST || exit 1
+for i in \$(seq 300); do pgrep -x rsync >/dev/null && break; sleep 1; done
+sleep 5
+pgrep -x rsync >/dev/null && echo copying
+t=\$SECONDS
+kill "\$(cat /run/bko-pclinuxos/pid)"
+for i in \$(seq 600); do [ -e /run/bko-pclinuxos/exit ] && break; sleep 0.2; done
+echo "exit \$(cat /run/bko-pclinuxos/exit) after \$((SECONDS - t)) s"
+pgrep -ax rsync; pgrep -af '[i]nstall.sh --firmware'; losetup -nO BACK-FILE | grep -iE 'pclinuxos|livecd'
+echo "lock \$(flock -n /run/bko-pclinuxos/lock echo free)"
+echo "ledger \$(wc -l <$P/old-partuuids)"
+cat /run/bko-pclinuxos/install.log
+SH
+on backotter "sudo -n bash /run/bko-stopped.sh" >"$W/stopped.txt" 2>&1 || true
+sed '/^== /,$d; s/^/  stopped: /' "$W/stopped.txt"
+check "a run stopped by TERM while it copies says exit 143" sh -c "grep -qx copying '$W/stopped.txt' && grep -qE '^exit 143 after ' '$W/stopped.txt'"
+check "by then install.sh is gone, with the ISO's loop device, and the lock is free" \
+    sh -c "! sed '/^== /,\$d' '$W/stopped.txt' | grep -qE '^([0-9]+ |/)' && grep -qx 'lock free' '$W/stopped.txt'"
+check "its log says so, and isn't a success's" \
+    sh -c "grep -q 'FAILED (exit 143)' '$W/stopped.txt' && ! grep -q BKO-PCLINUXOS-INSTALL-OK '$W/stopped.txt'"
+check "the earlier system's thin pool and LUKS were open, and released" \
+    sh -c "grep -qE 'tpool +lvm' '$W/seed-oldos.txt' && grep -qE 'luks-var +crypt' '$W/seed-oldos.txt' && grep -q ' erasing /dev/$TDEV' '$W/stopped.txt'"
+check "it kept the old partitions' GUIDs for the next run" grep -qx 'ledger 2' "$W/stopped.txt"
+check "its log is kept on the drive" on backotter "sudo -n sh -c 'ls $P/install-*-exit143.log >/dev/null'"
+gone stopped
 t0=$SECONDS
 on backotter "sudo -n bash -c 'cd / && bash $P/pclinuxos-bootstrap.sh --detach $SERIAL $P/$ISO $KD $HOST'" >"$W/detach.txt" 2>&1 || true
 cat "$W/detach.txt"
@@ -231,10 +281,8 @@ grep -E '^== .* install.sh took' "$W/bootstrap.log" || true
 tail -n 4 "$W/bootstrap.log"
 check "pclinuxos-bootstrap.sh exited 0" test "${rc:-x}" = 0
 check "pclinuxos-bootstrap.sh ran to the end" grep -qx BKO-PCLINUXOS-INSTALL-OK "$W/bootstrap.log"
-check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -q $TDEV"
-check "no process's mount namespace still holds the target or install.sh's live root" on backotter "sudo -n sh -c '! grep -qsE \"$TDEV|bko-pclos|bko-pclinuxos\" /proc/[0-9]*/mountinfo'"
-check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -iE \"pclinuxos|livecd\")\"'"
-check "nothing of the disk is left open (swap)" on backotter "! grep -q $TDEV /proc/swaps"
+gone finished
+check "the list of old partitions is gone" on backotter "sudo -n test ! -e $P/old-partuuids"
 check "the log is whole (the refused second run truncated nothing)" sh -c "head -n 1 '$W/bootstrap.log' | grep -qE '^== [0-9:]+ stick: kernel '"
 check "the log is kept on the drive" on backotter "sudo -n sh -c 'ls $P/install-*-exit0.log >/dev/null'"
 check "the earlier system's entry, oldos, was deleted" grep -qE '^deleting Boot[0-9A-F]{4} ' "$W/bootstrap.log"
@@ -262,6 +310,7 @@ booted() {
     on root 'sh -s' <"$HERE/../compare/boot-state.sh" >"$W/$n-state.txt" 2>&1 || true
     on root 'cat /etc/os-release; runlevel; uname -r; efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; lsblk -o NAME,TYPE,SIZE,FSTYPE,PARTTYPE; cat /proc/swaps /etc/fstab;
              ls -la /boot /boot/EFI/EFI; cat /proc/cmdline; ip -br addr; cat /etc/udev/rules.d/70-persistent-net.rules; ls -la --time-style=full-iso /etc/ssh;
+             find /var/run -type d -printf "var-run %m %U:%G %P\n" | sort -k 4;
              grep -E "^[[:space:]]*(menuentry|submenu|linux) " /boot/grub2/grub.cfg; ps ax -o pid,args | grep -iE "sddm|consolekit|console-kit|upower|powerdevil" | grep -v grep' >"$W/$n-facts.txt" 2>&1 || true
     check "the boot finished, no service down: $(grep -E '^(init|state|failed) ' "$W/$n-state.txt" | paste -sd ' ' -)" \
         sh -c "grep -qx 'init rc.d-chkconfig' '$W/$n-state.txt' && grep -qx 'state running' '$W/$n-state.txt' && ! grep -q '^failed ' '$W/$n-state.txt'"

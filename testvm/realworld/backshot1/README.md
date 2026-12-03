@@ -1042,7 +1042,10 @@ isn't exactly one whole disk, a USB disk, the stick's or the one the ISO or
 the keys are on; a stick booted without UEFI or with Secure Boot on; an ISO
 or RPM that isn't the pinned one.  It runs in a mount namespace of its own,
 one run at a time (`/run/bko-pclinuxos/lock`); a failed run can just be run
-again, from the wipe.
+again, from the wipe (until a run has gone as far as the firmware's entries,
+`old-partuuids` beside the ISO keeps the GUIDs of the partitions wiped).  To
+stop one, `sudo kill $(cat /run/bko-pclinuxos/pid)`: it ends install.sh and
+cleans up, and only then says 143 in `exit`.
 
 It erases the disk, lays it out as the installer's Automated mode does (a
 300 MB ESP, 1 GB swap, ext4 `/` of 30 GB and, from 100 GB, ext4 `/home` on
@@ -1077,7 +1080,8 @@ What `bs1-adopt` and the rest know of it (`ID=pclinuxos`):
   baseline with `etc/pclinuxos-release`): `etc/issue`, `issue.net`,
   `boot/config`, `.autofsck` and the greeter's `.cache/dconf/user` written
   again with the same bytes; `etc/adjtime`, `.dbus/session-bus/*` and
-  `/var/run`, which is a directory on `/`, with others.
+  `/var/run`, which is a directory on `/`, with others; `/var/run`'s own
+  directories are held (`pclos_run_ok`).
 
 `testvm/realworld/pclinuxos-bootstrap-qemu.sh TEST_IMG INPUTS_DIR WORK_DIR`
 rehearses it in QEMU: a blank 120 GiB NVMe, the drive (a fake XFS `mybig512`)

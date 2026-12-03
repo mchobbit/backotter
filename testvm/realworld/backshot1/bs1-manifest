@@ -320,13 +320,15 @@ MAGEIA_EXPECTED = ["etc/sysconfig/harddrake2/previous_hw"]
 # the shutdown's hwclock writes etc/adjtime; dbus-launch, from there, keeps
 # the session bus's address in .dbus/session-bus; and /var/run is a directory
 # on / (no tmpfs, no link to /run), so every daemon's PID files, sockets and
-# runtime state are in both trees.  etc/mtab, var/lock/*, var/lib/* and
-# boot/EFI/* are EXPECTED's.  A real network card's udev rule
-# (etc/udev/rules.d/70-persistent-net.rules) is written at an install's first
-# boot and not again, so it is held like any other file.
+# runtime state are in both trees (pclos_run_ok); its directories are held: a
+# reboot left all 53 as they were (the rehearsal's disk, 2026-12-03).
+# etc/mtab, var/lock/*, var/lib/* and boot/EFI/* are EXPECTED's.  A real
+# network card's udev rule (etc/udev/rules.d/70-persistent-net.rules) is
+# written at an install's first boot and not again, so it is held like any
+# other file.
 PCLINUXOS_SOURCE = "etc/pclinuxos-release"
 PCLINUXOS_REMADE = ["etc/issue", "etc/issue.net", "boot/config", ".autofsck", ".cache/dconf/user"]
-PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*", "var/run/*"]
+PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*"]
 
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with
 # the middleware's client and its configuration database).  Its middleware
@@ -378,6 +380,16 @@ def held_ok(label, p, old, new, present):
     if label == "changed":
         return kept_same(old[p], new[p]) or (p in present and present_same(old[p], new[p]))
     return label == "added" and p in present and stat.S_ISREG(int(new[p][0], 8))
+
+
+def pclos_run_ok(label, rel, old):
+    """Whether a difference under PCLinuxOS's on-disk var/run is a boot's:
+    files, sockets and new entries are; a directory the baseline has must
+    still be there with its mode, owner and attributes, but for the sessions'
+    own in var/run/user."""
+    if not rel.startswith("var/run/"):
+        return False
+    return label == "added" or not stat.S_ISDIR(int(old[rel][0], 8)) or rel.startswith("var/run/user/")
 
 
 def solus_lacks(rows):
@@ -1142,7 +1154,7 @@ def compare(old_path, new_path, reformatted=False):
     pclos_remade, pclos_expected = (PCLINUXOS_REMADE, PCLINUXOS_EXPECTED) if pclos else ([], [])
     if pclos:
         print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
-              f"other bytes expected: {' '.join(pclos_expected)}")
+              f"other bytes expected: {' '.join(pclos_expected)} and var/run/* but its directories")
     tn = all(p in old for p in TRUENAS_SOURCE)
     tn_remade, tn_changed, tn_expected = (TRUENAS_REMADE, TRUENAS_CHANGED, TRUENAS_EXPECTED) if tn else ([], [], [])
     if tn:
@@ -1171,6 +1183,7 @@ def compare(old_path, new_path, reformatted=False):
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label]) and p not in snapper
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd)
+                       and not (pclos and pclos_run_ok(label, p, old))
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)

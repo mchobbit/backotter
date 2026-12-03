@@ -1433,6 +1433,16 @@ failed first: the bootstrap's `chpasswd` (boot1), SDDM on the default VGA
 Cinqcent's `bs1-a-logs` and `bs1-a-failed.log`, Cage's `bs1-b-logs`, in the
 same directory.
 
+**After the review** (2026-12-03): a run stopped by TERM, HUP or INT ends
+install.sh first and says 128 and the signal's number in `exit` (it said 0,
+and install.sh wrote on); the wiped partitions' GUIDs stay in `old-partuuids`
+beside the ISO until a run has done the NVRAM; a disk with an active thin
+pool is released (Vanilla OS's, on the A100); `sysv_enable` goes on where
+`runlevel` fails; `/var/run`'s directories are held. The rehearsal stops a
+first run while it copies, on a disk with a thin pool and LUKS on it: PASS
+on Chopin, its disk then in `bs1-qemu.py` too (237,389 files, 0 unexpected).
+Logs: Chopin's `/bkoscratch/pclos-pc8fix`.
+
 **Not run:** the A100; anything with a login; a kernel update between the
 backup and the restore; `install.sh`'s guests' recipe again after the new
 option (its default path is unchanged, by a test).

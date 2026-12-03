@@ -346,6 +346,24 @@ class PclinuxosChurn(unittest.TestCase):
             self.assertIn(f"changed: {rel}", out)
             put(self.root, rel, f"{rel}\n")
 
+    def test_var_runs_directories_are_held(self):
+        d, user = self.root / "var/run/ConsoleKit", self.root / "var/run/user/0/gnupg"
+        user.mkdir(parents=True)
+        for what, why in ((lambda: shutil.rmtree(d), "missing: var/run/ConsoleKit"),
+                          (lambda: d.chmod(0o700), "changed: var/run/ConsoleKit"),
+                          (lambda: (shutil.rmtree(d), put(self.root, "var/run/ConsoleKit", "")), "changed: var/run/ConsoleKit")):
+            rc, out = self.compare(what)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(why, out)
+            self.assertNotIn("missing: var/run/ConsoleKit/database", out)
+            if d.is_file():
+                d.unlink()
+            put(self.root, "var/run/ConsoleKit/database", "")
+            d.chmod(0o755)
+        rc, out = self.compare(lambda: (shutil.rmtree(user), (self.root / "var/run/new/d").mkdir(parents=True),
+                                        (d / "database").unlink(), (self.root / "var/run/sshd.pid").chmod(0o600)))
+        self.assertEqual(rc, 0, out)
+
     def test_the_config_link_must_lead_where_it_did(self):
         def elsewhere():
             (self.root / "boot/config").unlink()

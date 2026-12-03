@@ -15,7 +15,9 @@
 #             directory that also holds rpms/ with the pinned openssh-server
 #             RPM (the ISO has no sshd) and, beside the ISO or beside this
 #             script, install.sh (testvm/pclinuxos/install.sh); each run's
-#             log is kept there as install-DATE-exitRC.log
+#             log is kept there as install-DATE-exitRC.log, and the wiped
+#             disk's partition GUIDs in old-partuuids until a run gets as far
+#             as the NVRAM (so a writable directory)
 #   KEYS_DIR  BackShot1's keys/ on the backup drive: authorized_keys (root's
 #             login) and ssh_host_ed25519_key{,.pub} (the fixed host key)
 #   HOSTNAME  the installed system's host name (BackShot1's: thinkpad)
@@ -27,7 +29,9 @@
 # time (flock on /run/bko-pclinuxos/lock).  It runs in a mount namespace of
 # its own, so nothing it mounts (install.sh's live root, the target) is seen
 # or held by anything else on the stick.  Rerunnable after a failure: every
-# run starts again from the wipe.
+# run starts again from the wipe.  Stopped by TERM, HUP or INT (kill $(cat
+# /run/bko-pclinuxos/pid)), it ends install.sh first, then cleans up, and
+# exits 128 and the signal's number.
 #
 # The disk, the installer's layout (GPT, its own MB units): a 300 MB ESP at
 # /boot/EFI, 1024 MB swap, ext4 / (30 GB, the rest of the disk under 100 GB)
@@ -119,6 +123,10 @@ stale_entries() {
     done
     return 0
 }
+# record_partuuids DISK FILE: DISK's partitions' GUIDs, lower-case, added to
+# FILE and synced.  recorded_partuuids FILE: those in FILE, spaces between.
+record_partuuids() { lsblk -rno PARTUUID "$1" | awk 'NF' | tr 'A-F' 'a-f' >>"$2" && sync "$2"; }
+recorded_partuuids() { { grep -E '^[0-9a-f-]{36}$' "$1" || true; } | sort -u | paste -sd ' ' -; }
 # main_entry GUID: the Boot#### number of the entry labelled $BOOT_LABEL
 # whose loader is $BOOT_LOADER on partition GUID, in efibootmgr -v (stdin).
 main_entry() {
@@ -184,34 +192,80 @@ echo $$ >"$STATE/pid"
 rm -f "$STATE/exit"
 if [[ -z ${BKO_PCLINUXOS_LOGGED:-} ]]; then
     : >"$STATE/install.log"
-    # tee lives on past a dropped SSH connection, and the log keeps all of it.
-    exec > >(trap '' HUP PIPE; exec tee --output-error=warn -a "$STATE/install.log") 2>&1
+    # tee lives on past a dropped SSH connection or Ctrl-C, and the log keeps all of it.
+    exec > >(trap '' HUP INT PIPE TERM; exec tee --output-error=warn -a "$STATE/install.log") 2>&1
 fi
 unset BKO_PCLINUXOS_LOGGED
 
-DISK="" T=$STATE/target
+DISK="" T=$STATE/target INSTALL_PID=""
+# run_installer ARG...: install.sh, in a session of its own (its process group
+# is INSTALL_PID), in the background: bash runs a trap while it waits for it,
+# but not while a foreground command runs.
+run_installer() {
+    setsid bash "$INSTALLER" "$@" </dev/null &
+    INSTALL_PID=$!
+    wait "$INSTALL_PID" || die "install.sh failed (exit $?)"
+    INSTALL_PID=""
+}
+# (The process alone: killed before it was setsid.)
+installer_alive() { kill -0 -- "-$INSTALL_PID" 2>/dev/null || kill -0 "$INSTALL_PID" 2>/dev/null; }
+# stop_installer: an install.sh that hasn't ended well, and all it started,
+# stopped and gone (its own cleanup included; killed after a minute), and what
+# is left of its mounts, with the ISO's loop device.
+stop_installer() {
+    local i=0 m
+    [[ -n $INSTALL_PID ]] || return 0
+    if installer_alive; then
+        echo "pclinuxos-bootstrap: stopping install.sh" >&2
+        kill -TERM -- "-$INSTALL_PID" 2>/dev/null || kill -TERM "$INSTALL_PID" 2>/dev/null
+    fi
+    # To its end: until then it may write to the disk, and reads the ISO.
+    while installer_alive; do
+        if ((++i % 60 == 0)); then
+            echo "pclinuxos-bootstrap: install.sh still runs after $i s: killing it" >&2
+            kill -KILL -- "-$INSTALL_PID" 2>/dev/null
+        fi
+        sleep 1
+    done
+    findmnt -rno TARGET | grep '^/tmp/bko-pclos\.' | sort -r | while read -r m; do umount -l "$m" 2>/dev/null; done
+    for ((i = 0; i < 10; i++)); do
+        [[ -n $(losetup -j "$ISO" 2>/dev/null) ]] || break
+        sleep 1
+    done
+    INSTALL_PID=""
+}
 unmount_all() {
     findmnt -rn "$T" >/dev/null || return 0
     umount -R "$T" 2>/dev/null || umount -R -l "$T" || true
 }
 # release_disk: swap, crypt mappings, LVs and arrays on DISK off and closed,
-# the deepest first.
+# the deepest first, again for as long as that takes some away: what one
+# pass can't close (a thin pool while a thin LV is on it) or has no name of
+# its own (a pool's -tpool, _tdata and _tmeta, an array's sub-LVs, which go
+# with their LV) may be gone after it.  Says what is left.
 release_disk() {
-    local n t
+    local n t left was=""
     [[ -n $DISK ]] || return 0
-    while read -r n t; do
-        swapoff "$n" 2>/dev/null || true
-        case $t in
-            crypt) cryptsetup close "$n" || return 1 ;;
-            lvm) lvchange -an "$n" >/dev/null || return 1 ;;
-            raid*|linear) mdadm --stop "$n" >/dev/null 2>&1 || return 1 ;;
-        esac
-    done < <(lsblk -nlpo NAME,TYPE "$DISK" | tac | awk '!seen[$1]++')
+    while :; do
+        while read -r n t; do
+            swapoff "$n" 2>/dev/null || true
+            case $t in
+                crypt) cryptsetup close "$n" ;;
+                lvm) lvchange -an "$n" ;;
+                raid*|linear) mdadm --stop "$n" ;;
+            esac >/dev/null 2>&1 || true
+        done < <(lsblk -nlpo NAME,TYPE "$DISK" | tac | awk '!seen[$1]++')
+        left=$(lsblk -nlpo NAME,TYPE "$DISK" | awk '$2 ~ /^(crypt|lvm|raid.*|linear)$/ && !seen[$1]++ { print $1 }')
+        [[ -n $left ]] || return 0
+        [[ $left != "$was" ]] || { echo "pclinuxos-bootstrap: still open on $DISK: $(paste -sd ' ' - <<<"$left")" >&2; return 1; }
+        was=$left
+    done
 }
 on_exit() {
     local rc=$?
     set +e
     trap '' HUP PIPE INT TERM
+    stop_installer
     unmount_all
     release_disk
     rmdir "$T" 2>/dev/null
@@ -225,13 +279,16 @@ on_exit() {
     echo "$rc" >"$STATE/exit.tmp" && mv -f "$STATE/exit.tmp" "$STATE/exit"
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- Where we are, and what we were given -----------------------------------------------
 [[ -f /cdrom/.disk/backotter.json ]] || die "this isn't the BackOtter rescue stick (no /cdrom/.disk/backotter.json)"
 if [[ -r $SECURE_BOOT_VAR && $(od -An -tu1 -j4 -N1 "$SECURE_BOOT_VAR" | tr -d ' ') == 1 ]]; then
     die "Secure Boot is on: turn it off in the firmware's setup for PCLinuxOS (it has no shim)"
 fi
-for t in sha256sum wipefs blockdev blkid lsblk findmnt efibootmgr chroot udevadm swapoff mountpoint base64 cmp tac od; do
+for t in sha256sum wipefs blockdev blkid lsblk findmnt efibootmgr chroot udevadm swapoff mountpoint base64 cmp tac od setsid losetup; do
     command -v "$t" >/dev/null || die "the stick has no $t"
 done
 grep -qw overlay /proc/filesystems || modprobe overlay || die "this stick has no overlayfs"
@@ -258,7 +315,11 @@ mounted=$(lsblk -lnpo NAME,MOUNTPOINTS "$DISK" | awk 'NF > 1' || true)
 say "erasing $DISK"
 lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL "$DISK"
 # The old partitions' GUIDs: firmware entries that name them go below.
-old_partuuids=$(lsblk -rno PARTUUID "$DISK" | tr 'A-F' 'a-f' | grep -E '^[0-9a-f-]{36}$' | sort -u | paste -sd ' ' - || true)
+# Beside the ISO, added to and synced before the wipe: a run that wiped the
+# disk and failed has recorded the earlier system's for the next.
+ledger=$INPUTS/old-partuuids
+record_partuuids "$DISK" "$ledger" || die "can't record $DISK's partition GUIDs in $ledger"
+old_partuuids=$(recorded_partuuids "$ledger")
 lsblk -lnpo NAME "$DISK" | sort -r | xargs -r wipefs -aq
 sectors=$(blockdev --getsz "$DISK")
 dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
@@ -269,8 +330,8 @@ udevadm settle
 # --- The installer's steps ---------------------------------------------------------------
 say "install.sh"
 t0=$SECONDS
-bash "$INSTALLER" --firmware uefi --hostname "$HOSTNAME_" --user tester --no-os-prober \
-    --rpm "$INPUTS/rpms/$SSH_RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO" </dev/null
+run_installer --firmware uefi --hostname "$HOSTNAME_" --user tester --no-os-prober \
+    --rpm "$INPUTS/rpms/$SSH_RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO"
 say "install.sh took $((SECONDS - t0)) s"
 
 # --- The target again (install.sh has unmounted it): identity, then the checks -----------
@@ -369,6 +430,8 @@ fi
 ev=$(efibootmgr -v) || die "efibootmgr -v failed"
 grep -E "^(BootCurrent|BootNext|BootOrder|Boot$main)" <<<"$ev" || true
 [[ $(awk '/^BootOrder:/ { print $2 }' <<<"$ev") == "$main"* ]] || die "BootOrder doesn't start with $main"
+# Their entries are gone: the next run records this disk's own.
+rm -f "$ledger"
 sync
 say "PCLinuxOS is on $DISK: $BOOT_LABEL is Boot$main, first in BootOrder"
 echo BKO-PCLINUXOS-INSTALL-OK

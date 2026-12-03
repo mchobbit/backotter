@@ -11,9 +11,11 @@ bash 3.2; what needs bash 4 says so and runs on a farm host."""
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -411,6 +413,116 @@ class Bootstrap(Base):
         text = REHEARSAL.read_text()
         self.assertIn('bash $G/mageia-bootstrap.sh $lflag --detach $SERIAL $G $KD $HOST', text)
         self.assertIn("SERIAL=BKOMGATEST", text)
+
+    def test_rehearsal_stops_a_run_first(self):
+        text = REHEARSAL.read_text()
+        self.assertLess(text.index("couldn't seed the oldos"), text.index('kill "\\$(cat /run/bko-mageia/pid)"'))
+        self.assertLess(text.index("^exit 143 after "), text.index('>"$W/detach.txt"'))
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Stopped(Base):
+    """mageia-bootstrap.sh stopped by a signal while it installs: the install
+    and what it started are ended and gone before the cleanup and the exit
+    file, whose status is 128 and the signal's number."""
+
+    # The script from its state to its traps, then install_steps (STEPS).
+    def script(self, steps):
+        text = BOOTSTRAP.read_text()
+        a, b = text.index('DISK="" R=$MNT/root'), text.index("# --- Where we are")
+        return (f'die() {{ echo "bootstrap: $*" >&2; exit 1; }}\nSTATE="{self.t}/state" MNT="{self.t}/state/mnt" INPUTS="{self.t}/inputs" ISO=x.iso\n'
+                f'{text[a:b]}\ninstall_steps() {{\n{steps}\n}}\nrun_steps\necho went-on\n')
+
+    def start(self, steps):
+        for d in ("state", "inputs"):
+            (self.t / d).mkdir(exist_ok=True)
+        (self.t / "state/install.log").write_text("log\n")
+        for tool in ("findmnt", "losetup"):      # (macOS has none)
+            exe(self.bin / tool, "#!/bin/sh\nexit 1\n")
+        p = subprocess.Popen([BASH, "-c", "set -euo pipefail\n" + self.script(steps)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             start_new_session=True, env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": str(self.t)})
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def wait_for(self, name):
+        for _ in range(300):
+            if (self.t / name).exists():
+                return
+            time.sleep(0.1)
+        self.fail(f"no {name}")
+
+    def gone(self, name):
+        pid = int((self.t / name).read_text())
+        for _ in range(200):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail(f"{name} runs on")
+
+    # A foreground pipeline (urpmi's place), whose end takes a second.
+    def steps(self):
+        (self.t / "urpmi.sh").write_text(
+            f"trap 'sleep 1; echo cleanup >>\"{self.t}/order\"; if [ -e \"{self.t}/state/exit\" ]; then echo late >>\"{self.t}/order\"; fi' EXIT\n"
+            "trap 'exit 143' TERM\n"
+            f"echo $$ >\"{self.t}/urpmi\"; sleep 300 & echo $! >\"{self.t}/child\"; touch \"{self.t}/up\"; wait\n"
+            f"echo finished >>\"{self.t}/order\"\n")
+        return f'{BASH} "{self.t}/urpmi.sh" | cat\necho next >>"{self.t}/order"'
+
+    def test_signals(self):
+        for sig, rc in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, 130)):
+            with self.subTest(sig=sig):
+                for name in ("up", "order", "state/exit"):
+                    (self.t / name).unlink(missing_ok=True)
+                p = self.start(self.steps())
+                self.wait_for("up")
+                os.kill(p.pid, sig)
+                out = p.communicate(timeout=90)[0]
+                self.assertEqual(p.returncode, rc, out)
+                self.assertIn("mageia-bootstrap: stopping the install", out)
+                self.assertIn(f"mageia-bootstrap: FAILED (exit {rc})", out)
+                self.assertNotIn("went-on", out)
+                self.assertEqual((self.t / "state/exit").read_text(), f"{rc}\n")
+                self.assertEqual((self.t / "order").read_text(), "cleanup\n", "ended before the exit file, and nothing after it ran")
+                self.assertTrue(list((self.t / "inputs").glob(f"install-*-exit{rc}.log")))
+                self.gone("urpmi")
+                self.gone("child")
+
+    def test_a_group_of_its_own_for_all_of_it(self):
+        # kill -TERM -STEPS_PID reaches pipelines, substitutions and subshells.
+        p = self.start(f'ps -o pgid= -p $$ | tr -d " "\n{BASH} -c \'ps -o pgid= -p $$\' | tr -d " "\nx=$({BASH} -c \'ps -o pgid= -p $$\'); echo $x\n'
+                       f'({BASH} -c \'ps -o pgid= -p $$\'; true) | tr -d " "\n')
+        own, *rest = p.communicate(timeout=90)[0].split()[:-1]
+        self.assertEqual(len(rest), 3)
+        self.assertEqual(len(set(rest)), 1, rest)
+        self.assertNotEqual(own, rest[0])
+
+    def test_a_failure_keeps_its_status_and_takes_what_it_left(self):
+        for steps, rc in (("exit 1", 1), (f"{BASH} -c 'exit 5'\necho not-reached", 5), (f"x=$({BASH} -c 'exit 6')\necho not-reached", 6)):
+            with self.subTest(steps=steps):
+                p = self.start(f"sleep 300 </dev/null >/dev/null 2>&1 &\necho $! >\"{self.t}/child\"\n{steps}")
+                out = p.communicate(timeout=90)[0]
+                self.assertEqual(p.returncode, rc, out)
+                self.assertIn(f"FAILED (exit {rc})", out)
+                self.assertNotRegex(out, "not-reached|went-on")
+                self.assertEqual((self.t / "state/exit").read_text(), f"{rc}\n")
+                self.gone("child")
+
+    def test_success_goes_on(self):
+        p = self.start("true")
+        out = p.communicate(timeout=90)[0]
+        self.assertEqual((p.returncode, out), (0, "went-on\n"))
+        self.assertEqual((self.t / "state/exit").read_text(), "0\n")
+
+    def test_all_that_writes_is_in_it(self):
+        text = BOOTSTRAP.read_text()
+        self.assertTrue(text.endswith('echo "BKO-MAGEIA-INSTALL-OK"\n}\n\nrun_steps\n'))
+        steps = text.index("\ninstall_steps() {\n")
+        self.assertLess(text.index("trap 'exit 143' TERM"), steps)
+        for what in ("mount -o loop,ro", "wipefs -aq", "dd if=/dev/zero", "luksFormat", "live urpmi --urpmi-root", "efibootmgr -q -b"):
+            self.assertGreater(text.index(what), steps, what)
 
 
 @unittest.skipUnless(BASH, "needs bash")

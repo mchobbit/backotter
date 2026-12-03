@@ -29,12 +29,14 @@
 #            name:
 #              mageia-bootstrap.sh [--luks] --detach BKOMGATEST INPUTS KEYS mgatest
 #            (BKO_MAGEIA_KERNEL_ARGUMENTS puts the kernel's log on the
-#            serial port; with --luks the prompt stays on the screen),
-#            waited for by its exit file.  Before it, a failed earlier
-#            run's leftover: an NVRAM entry oldos for a partition since
-#            wiped, its GUID only in the drive's old-partuuids (the run must
-#            delete it, and drop the file); a second --detach while it runs
-#            must be refused.  With --luks a watcher on the stick looks for
+#            serial port; with --luks the prompt stays on the screen).
+#            Before it, a failed earlier run's leftover: an NVRAM entry oldos
+#            for a partition since wiped, its GUID only in the drive's
+#            old-partuuids (the run must delete it, and drop the file).
+#            Stopped by TERM while urpmi installs: it must say exit 143 with
+#            nothing of it left, and keep old-partuuids for the next run.
+#            Then the same once more, waited for by its exit file; a second
+#            --detach while it runs must be refused.  With --luks a watcher on the stick looks for
 #            the passphrase in every process's command line and
 #            environment.  Then the teardown: nothing of the disk mounted
 #            or open, nothing of the chroot in any process's mount
@@ -81,7 +83,7 @@
 # with the same serial, the network card in PCI slot 2 (vm-run's: shorewall's
 # interfaces has the name), the installed kernel's console and its passphrase
 # prompt on the serial port without Plymouth, and no oldos entry seeded (its
-# NVRAM is the guest's).  WORK_DIR/keys, vars.fd and DISK_DIR/internal.qcow2
+# NVRAM is the guest's) nor a first run stopped.  WORK_DIR/keys, vars.fd and DISK_DIR/internal.qcow2
 # are then the guest's.
 #
 # Prints PASS and exits 0 if all of that held.
@@ -110,6 +112,7 @@ G=$B/backshot1/mageia
 KD=$B/backshot1/keys
 die() { echo "mageia-bootstrap-qemu: $*" >&2; exit 1; }
 INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-5400}
+STOP_TIMEOUT=${STOP_TIMEOUT:-2400}     # for the first run to be installing packages
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
@@ -302,6 +305,48 @@ lflag="" kargs="console=ttyS0,115200n8"
 menv="BKO_MAGEIA_KERNEL_ARGUMENTS=\"$kargs\""
 [[ -z ${BKO_MAGEIA_MIRRORLIST:-} ]] || menv+=" BKO_MAGEIA_MIRRORLIST=$BKO_MAGEIA_MIRRORLIST"
 [[ -z ${BKO_MAGEIA_MIRROR:-} ]] || menv+=" BKO_MAGEIA_MIRROR=$BKO_MAGEIA_MIRROR"
+# Nothing left of a run whose exit file is there: its mounts, its processes'
+# mount namespaces, its loop devices, the disk's mapping and swap.
+gone() {
+    check "$1: nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|crypt_root'"
+    check "$1: nothing of the chroot is left" on backotter "! findmnt -rn /run/bko-mageia/mnt >/dev/null && test ! -e /run/bko-mageia/mnt"
+    check "$1: no process's mount namespace still holds the chroot" on backotter "sudo -n sh -c '! grep -qs /run/bko-mageia/mnt /proc/[0-9]*/mountinfo'"
+    check "$1: no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -iE \"mageia|distrib\")\"'"
+    check "$1: nothing of the disk is left open (crypt_root, swap)" on backotter "! ls /dev/mapper | grep -qx crypt_root && ! grep -q $TDEV /proc/swaps"
+}
+if [[ -z $GUEST ]]; then
+# A first run, stopped while urpmi installs (on the guest, so that it is
+# looked at as soon as the exit file is there): some packages are on the disk.
+put /dev/stdin /run/bko-stopped.sh 755 <<SH
+#!/bin/bash
+cd / && $menv bash $G/mageia-bootstrap.sh $lflag --detach $SERIAL $G $KD $HOST || exit 1
+t=/run/bko-mageia/mnt/root/target
+for i in \$(seq $STOP_TIMEOUT); do [ -e \$t/usr/bin/bash ] || [ -e /run/bko-mageia/exit ] && break; sleep 1; done
+sleep 5
+pgrep -f '[u]rpmi --urpmi-root /target --auto' >/dev/null && [ -e \$t/usr/bin/bash ] && echo installing
+ls /dev/mapper | grep -x crypt_root
+t=\$SECONDS
+kill "\$(cat /run/bko-mageia/pid)"
+for i in \$(seq 900); do [ -e /run/bko-mageia/exit ] && break; sleep 0.2; done
+echo "exit \$(cat /run/bko-mageia/exit) after \$((SECONDS - t)) s"
+echo "left: \$(pgrep -af '[u]rpmi|[m]ageia-bootstrap.sh --luks|[m]ageia-bootstrap.sh $SERIAL' | paste -sd ';' -)"
+echo "loops: \$(losetup -nO BACK-FILE | grep -iE 'mageia|distrib' | paste -sd ';' -)"
+echo "lock \$(flock -n /run/bko-mageia/lock echo free)"
+echo "ledger \$(wc -l <$G/old-partuuids)"
+cat /run/bko-mageia/install.log
+SH
+on backotter "sudo -n bash /run/bko-stopped.sh" >"$W/stopped.txt" 2>&1 || true
+sed '/^== /,$d; s/^/  stopped: /' "$W/stopped.txt"
+check "a run stopped by TERM while urpmi installs says exit 143" sh -c "grep -qx installing '$W/stopped.txt' && grep -qE '^exit 143 after ' '$W/stopped.txt'"
+check "by then urpmi and the script are gone, with the ISO's loop device, and the lock is free" \
+    sh -c "grep -qx 'left: ' '$W/stopped.txt' && grep -qx 'loops: ' '$W/stopped.txt' && grep -qx 'lock free' '$W/stopped.txt'"
+check "its log says so, and isn't a success's" \
+    sh -c "grep -q 'FAILED (exit 143)' '$W/stopped.txt' && ! grep -q BKO-MAGEIA-INSTALL-OK '$W/stopped.txt'"
+[[ $LUKS == no ]] || check "crypt_root was open when it was stopped" grep -qx crypt_root "$W/stopped.txt"
+check "it kept the old partitions' GUIDs for the next run" grep -qx 'ledger 1' "$W/stopped.txt"
+check "its log is kept on the drive" on backotter "sudo -n sh -c 'ls $G/install-*-exit143.log >/dev/null'"
+gone stopped
+fi
 watch=":"
 [[ $LUKS == no ]] || watch="rm -f /run/bko-pw-hits /run/bko-pw-stop && setsid -f sh /run/bko-pw-watch.sh $KD/disk-passphrase /run/bko-pw-hits /run/bko-pw-stop </dev/null >/dev/null 2>&1"
 t0=$SECONDS
@@ -328,11 +373,7 @@ tail -n 4 "$W/bootstrap.log"
 on backotter "sudo -n tar -C $G/urpmi-cache -cf - ." | tar -C "$CACHE" -xf - || echo "  note  urpmi's cache didn't come back"
 check "mageia-bootstrap.sh exited 0" test "${rc:-x}" = 0
 check "mageia-bootstrap.sh ran to the end" grep -qx BKO-MAGEIA-INSTALL-OK "$W/bootstrap.log"
-check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|crypt_root'"
-check "nothing of the chroot is left" on backotter "! findmnt -rn /run/bko-mageia/mnt >/dev/null && test ! -e /run/bko-mageia/mnt"
-check "no process's mount namespace still holds the chroot" on backotter "sudo -n sh -c '! grep -qs /run/bko-mageia/mnt /proc/[0-9]*/mountinfo'"
-check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -iE \"mageia|distrib\")\"'"
-check "nothing of the disk is left open (crypt_root, swap)" on backotter "! ls /dev/mapper | grep -qx crypt_root && ! grep -q $TDEV /proc/swaps"
+gone finished
 check "the log is whole (the refused second run truncated nothing)" sh -c "head -n 1 '$W/bootstrap.log' | grep -qE '^== [0-9:]+ stick: kernel '"
 [[ -n $GUEST ]] || check "the earlier run's leftover entry, oldos, was deleted (by its GUID in old-partuuids)" \
     grep -qE '^deleting Boot[0-9A-F]{4} \(oldos\)$' "$W/bootstrap.log"

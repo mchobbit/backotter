@@ -101,7 +101,10 @@
 # Mageia's (https://mirrors.mageia.org/api/mageia.10.x86_64.list);
 # BKO_MAGEIA_MIRROR: one mirror's distrib/10/x86_64 URL instead of a list.
 #
-# Rerunnable after a failure: every run starts again from the wipe.
+# Rerunnable after a failure: every run starts again from the wipe.  Stopped
+# by TERM, HUP or INT (a detached run: kill $(cat /run/bko-mageia/pid); it
+# ignores the other two), it ends the install first, then cleans up, and
+# exits 128 and the signal's number.
 # Prints BKO-MAGEIA-INSTALL-OK.  mageia-bootstrap-qemu.sh [--luks]
 # rehearses it in QEMU.
 
@@ -230,14 +233,47 @@ echo $$ >"$STATE/pid"
 rm -f "$STATE/exit"
 if [[ -z ${BKO_MAGEIA_LOGGED:-} ]]; then
     : >"$STATE/install.log"
-    # tee lives on past a dropped SSH connection, so on_exit's cleanup
-    # isn't cut short by a SIGPIPE, and the log keeps all of it.
-    exec > >(trap '' HUP PIPE; exec tee --output-error=warn -a "$STATE/install.log") 2>&1
+    # tee lives on past a dropped SSH connection or Ctrl-C, so on_exit's
+    # cleanup isn't cut short by a SIGPIPE, and the log keeps all of it.
+    exec > >(trap '' HUP INT PIPE TERM; exec tee --output-error=warn -a "$STATE/install.log") 2>&1
 fi
 unset BKO_MAGEIA_LOGGED
 
 # --- Cleanup: what a failed run leaves, undone; also the first thing a rerun does ------
-DISK="" R=$MNT/root T=$MNT/root/target
+DISK="" R=$MNT/root T=$MNT/root/target STEPS_PID=""
+# run_steps: install_steps (below: everything that writes), in a process group
+# of its own (STEPS_PID), in the background: bash runs a trap while it waits
+# for it, but not while a foreground command runs.  Exits as it does, if it
+# fails.
+run_steps() {
+    set -m
+    install_steps </dev/null &
+    STEPS_PID=$!
+    set +m
+    wait "$STEPS_PID" || exit $?
+    STEPS_PID=""
+}
+steps_alive() { kill -0 -- "-$STEPS_PID" 2>/dev/null; }
+# stop_steps: steps that haven't ended well, and all they started, stopped
+# and gone (killed after a minute): until then they may write to the disk,
+# and read the ISO.  (What a package's scripts put in a session of its own is
+# unmount_all's.)
+stop_steps() {
+    local i=0
+    [[ -n $STEPS_PID ]] || return 0
+    if steps_alive; then
+        echo "mageia-bootstrap: stopping the install" >&2
+        kill -TERM -- "-$STEPS_PID" 2>/dev/null
+    fi
+    while steps_alive; do
+        if ((++i % 60 == 0)); then
+            echo "mageia-bootstrap: the install still runs after $i s: killing it" >&2
+            kill -KILL -- "-$STEPS_PID" 2>/dev/null
+        fi
+        sleep 1
+    done
+    STEPS_PID=""
+}
 # in_chroot_procs: processes whose root is the live root or the target
 # (urpmi's, a scriptlet's daemon): ours, by where they are, never by name.
 in_chroot_procs() {
@@ -249,7 +285,7 @@ in_chroot_procs() {
     return 0
 }
 unmount_all() {
-    local pids
+    local pids i
     findmnt -rn "$MNT" >/dev/null || return 0
     pids=$(in_chroot_procs)
     if [[ -n $pids ]]; then
@@ -260,6 +296,10 @@ unmount_all() {
         pids=$(in_chroot_procs)
         # shellcheck disable=SC2086
         [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
+        for ((i = 0; i < 10; i++)); do
+            [[ -n $(in_chroot_procs) ]] || break
+            sleep 1
+        done
     fi
     umount -R "$MNT" 2>/dev/null || umount -R -l "$MNT" || true
 }
@@ -276,10 +316,16 @@ release_disk() {
     done
 }
 on_exit() {
-    local rc=$?
+    local rc=$? i
     set +e
     trap '' HUP PIPE INT TERM
+    stop_steps
     unmount_all
+    # The ISO's loop device goes a moment after a lazy unmount.
+    for ((i = 0; i < 10; i++)); do
+        [[ -n $(losetup -j "$INPUTS/$ISO" 2>/dev/null) ]] || break
+        sleep 1
+    done
     release_disk
     rmdir "$MNT" 2>/dev/null
     if [[ $rc -ne 0 ]]; then echo "mageia-bootstrap: FAILED (exit $rc)" >&2; fi
@@ -292,6 +338,9 @@ on_exit() {
     echo "$rc" >"$STATE/exit.tmp" && mv -f "$STATE/exit.tmp" "$STATE/exit"
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- Where we are ---------------------------------------------------------------------
 [[ -f /cdrom/.disk/backotter.json ]] || die "this isn't the BackOtter rescue stick (no /cdrom/.disk/backotter.json)"
@@ -300,7 +349,7 @@ findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /
 if [[ -r $SECURE_BOOT_VAR && $(od -An -tu1 -j4 -N1 "$SECURE_BOOT_VAR" | tr -d ' ') == 1 ]]; then
     die "Secure Boot is on: turn it off in the firmware's setup for Mageia (docs/design/mageia.md)"
 fi
-for t in sha512sum cryptsetup sfdisk wipefs blockdev blkid lsblk findmnt efibootmgr chroot udevadm getent swapoff; do
+for t in sha512sum cryptsetup sfdisk wipefs blockdev blkid lsblk findmnt efibootmgr chroot udevadm getent swapoff losetup; do
     command -v "$t" >/dev/null || die "the stick has no $t"
 done
 grep -qw overlay /proc/filesystems || modprobe overlay || die "this stick has no overlayfs"
@@ -327,6 +376,8 @@ ESP=$(part 1)
 if [[ $luks == yes ]]; then BOOTP=$(part 2) ROOTP=$(part 3) SWAPP=$(part 4); else BOOTP="" ROOTP=$(part 2) SWAPP=$(part 3); fi
 say "target: $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' ')), $([[ $luks == yes ]] && echo 'LUKS2 /' || echo 'plain'), host name $HOSTNAME_, wired: ${IFACES[*]}"
 
+# --- The install: all of it from here on, run by run_steps (not indented) ---------------
+install_steps() {
 # --- The live root --------------------------------------------------------------------
 unmount_all
 release_disk || die "can't release what's open on $DISK"
@@ -655,3 +706,6 @@ if [[ $luks == yes ]]; then
     echo "then bs1-adopt (family S) makes the next ones unlock from the backup drive."
 fi
 echo "BKO-MAGEIA-INSTALL-OK"
+}
+
+run_steps

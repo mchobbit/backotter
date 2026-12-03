@@ -65,12 +65,13 @@ All of C1-C7 are done, with the fixes after them:
   files compared, nothing unexpected.
 
 Still open:
-- BackShot1All row 36 runs with the user's whole BackShot1All run.
+- BackShot1All row 36 runs with the user's whole BackShot1All run, not alone
+  (the user, 2026-12-03).
 - The three guests have no fingerprint at their generation: the 2026-12-01
   update round ran while `/bkoscratch/holttest1d/bin` still held bko-holt
   0.2.4 (2026-11-07), which doesn't know Chimera. That binary has been 0.2.6
   (holt-bin's) on every host since 2026-12-02 05:59 (openindiana.md FO2);
-  `t2 guest-fingerprints chimera chimera-uefi chimera-zfs` is still owed.
+  the next update round should write them (the user, 2026-12-03: wait for it).
 - Not Chimera's, but they block its runs on some hosts: `holt/src/bugreport.rs`
   calls `std::io::pipe` (Rust 1.87+), so HoltTest2's gate fails on hosts
   with rustc 1.85.1 (cinqcent, cage, czerny, choubox); the rustic-bko

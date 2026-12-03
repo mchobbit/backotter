@@ -68,9 +68,12 @@ rm -f $SCR/disk.raw
 L=$(losetup -r -f --show $SCR/genode.ext2); LOOPS+=("$L")
 S=$SCR/src; mkdir -p $S; mount -t ext2 -o ro "$L" $S
 cat $S/boot/grub/grub.cfg
-KERN=$(zcat $S/boot/image-hw.elf.gz | file -b - | cut -c1-60)
-if grep -q 'multiboot2 /boot/bender' $S/boot/grub/grub.cfg && grep -q 'image-hw.elf' $S/boot/grub/grub.cfg; then
-    ck "restic-bko runs natively" LIMIT "not applicable: grub.cfg boots Genode base-hw (bender + image-hw.elf: $KERN); Go has no GOOS for Genode, and Genode has no Linux/BSD binary ABI"
+# The kernel and its first modules: image-hw.elf.gz, or image.elf.gz (26.04's
+# point builds).
+IMG=image-hw.elf; [ -f $S/boot/$IMG.gz ] || IMG=image.elf
+KERN=$(zcat $S/boot/$IMG.gz | file -b - | cut -c1-60)
+if grep -q 'multiboot2 /boot/bender' $S/boot/grub/grub.cfg && grep -qF "$IMG" $S/boot/grub/grub.cfg; then
+    ck "restic-bko runs natively" LIMIT "not applicable: grub.cfg boots Genode base-hw (bender + $IMG: $KERN); Go has no GOOS for Genode, and Genode has no Linux/BSD binary ABI"
     ck "rustic-bko runs natively" LIMIT "not applicable: no Rust target for Genode (would need a custom target spec on Genode's libc + -Zbuild-std, and a Goa package)"
     ck "native metadata (owners, xattrs, ACLs, flags, devices, hard links)" LIMIT "not applicable: Genode's VFS/File_system session has only type, size, rwx and mtime; no owners, xattrs, ACLs, flags, device nodes or hard links"
 else

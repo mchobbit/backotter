@@ -189,7 +189,8 @@ does it), which then runs `vm-store link sculpt2610` on each cache host.
 image or release is out. `t2 GuestTest2 update` updates it too, by
 sculpt-update on Chopin as a job of the round (testvm/test2/README.md), but
 doesn't publish: `vm-store publish sculpt2610` on Chopin after the round.
-Every cache host links it (`vms/sculpt2610` on Cinqcent, Copland and Cage).
+Every cache host links it (`vms/sculpt2610` on Cinqcent, Copland,
+Cage, Choubox and Czerny).
 
 **Small hosts** (Copland, Cage and Czerny): 27 GiB of memory and a 10G
 RAM disk. Their ceiling is 9.0 10.1, measured on Copland and Cage on

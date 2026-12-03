@@ -207,6 +207,31 @@ if ! has_rule K-none && ! has_rule K-haiku; then
         [ -z "$l" ] || echo "link ${l##*/}"
         s=$(sed -n 's/^kernel_status=//p' "$b/grubenv" 2>/dev/null | head -n 1)
         echo "status ${s:--}"
+    elif has_rule K-uki; then
+        # systemd-sysupdate (KDE Linux, GNOME OS; kde-linux.md): the version booted, each version
+        # installed (newest first; "unfinished" one whose download was cut off, which sysupdate's
+        # list names too: partial or pending) and the UKIs on the ESP, whose names have a boot counter
+        # (ID+LEFT-DONE.efi) until their boot is blessed.
+        echo "running $r"
+        v=$(sed -n 's/^IMAGE_VERSION=//p' /etc/os-release | tr -d '"')
+        [ -z "$v" ] || echo "booted $v"
+        for v in $(/usr/lib/systemd/systemd-sysupdate --offline --json=short list 2>/dev/null </dev/null |
+            sed -n 's/.*"all":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr , ' '); do
+            case $(/usr/lib/systemd/systemd-sysupdate --offline --json=short list "$v" 2>/dev/null </dev/null) in
+            *'"partial":true'* | *'"pending":true'*) echo "unfinished $v" ;;
+            *'"installed":true'*) echo "installed $v" ;;
+            esac
+        done
+        for d in /boot/efi /efi /boot; do
+            [ -d "$d/EFI/Linux" ] || continue
+            for f in "$d"/EFI/Linux/*.efi; do
+                [ -f "$f" ] || continue
+                v=$(LC_ALL=C grep -a -m1 '^IMAGE_VERSION=' "$f" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9=._+~^-')
+                v=${v#IMAGE_VERSION=}
+                echo "uki-of-${v:--} ${f##*/}"
+            done
+            break
+        done
     elif has_rule K-ostree; then
         # ostree: /usr/lib/modules is the booted deployment's alone, so what tells is which
         # deployment booted.  booted and default as CHECKSUM.SERIAL (the default is the first

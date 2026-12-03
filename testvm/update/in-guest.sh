@@ -568,6 +568,89 @@ if [ "$(uname)" = Linux ] && [ -f /var/lib/snapd/modeenv ] && grep -qs '^ID=ubun
 # t2-section: prologue
 fi
 
+# t2-section: Linux.sysupdate
+# systemd-sysupdate (KDE Linux: kdelinux, docs/design/kde-linux.md; GNOME OS,
+# docs/design/gnome-os.md): a whole OS image a version, its transfers in
+# sysupdate.d, the unified kernel images (UKIs) that boot each version on the
+# ESP.  `updatectl update` downloads the newest version beside the ones kept
+# (InstancesMax; the booted one is protected), its UKI with a boot counter,
+# which systemd-boot boots at vm-update's clean reboot.  Nothing of the
+# running system changes.  Where the versions are (files, partitions) is the
+# transfers' business: they are listed by systemd-sysupdate itself.  Says
+# "in-guest: sysupdate: newest V": vm-update checks after the reboot that V
+# is booted and its UKI blessed (sysupdate_check there).  With nothing newer
+# nothing changes: an update with nothing to merge.  No update may run by
+# itself meanwhile: the timers (off by the images' presets) are turned off.
+# KDE Linux's delta proxy (kde-linux-sysupdated) rebuilds an image from the
+# chunks of those here; a failed update is run again without it, a full
+# download, as KDE's own update page says to, after a vacuum: sysupdate
+# refuses a version that a failed try left half downloaded.  updatectl reads stdin, which
+# is this script (sh -s): /dev/null.
+# t2-section: prologue
+if [ "$(uname)" = Linux ] && has updatectl && grep -qs '^IMAGE_VERSION=' /etc/os-release &&
+    grep -qsE '^PathRelativeTo=(boot|esp|xbootldr)' /etc/sysupdate.d/*.transfer /usr/lib/sysupdate.d/*.transfer; then
+    # t2-section: Linux.sysupdate
+    su=/usr/lib/systemd/systemd-sysupdate
+    [ -x $su ] || { say "sysupdate.d's transfers, and no $su"; exit 1; }
+    for t in systemd-sysupdate.timer systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer; do
+        case $(systemctl is-enabled $t 2>/dev/null) in
+        enabled|enabled-runtime)
+            step "$t disabled"
+            systemctl -q disable --now $t || exit 1
+            ;;
+        esac
+    done
+    # The versions installed, newest first, with commas.  list names one that is
+    # still being downloaded too (partial, then pending), which an update that
+    # was cut off leaves behind: not those.
+    installed() {
+        o=
+        for v in $($su --offline --json=short list </dev/null 2>/dev/null | sed -n 's/.*"all":\[\([^]]*\)\].*/\1/p' | tr -d '" ' | tr , ' '); do
+            case $($su --offline --json=short list "$v" </dev/null 2>/dev/null) in
+            *'"partial":true'* | *'"pending":true'*) ;;
+            *'"installed":true'*) o=$o${o:+,}$v ;;
+            esac
+        done
+        echo "$o"
+    }
+    was=$(installed)
+    [ -n "$was" ] || { say "systemd-sysupdate lists no version installed"; exit 1; }
+    # Each try's progress (its lines drawn over and over) down to one of each.
+    n=0
+    while :; do
+        updatectl update </dev/null >/run/bko-sysupdate.log 2>&1; r=$?
+        LC_ALL=C sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r*$//; s/.*\r//' /run/bko-sysupdate.log |
+            awk '!/^(-*|[[:space:]]*)$/ && !seen[$0]++' >/run/bko-sysupdate.out
+        [ $r -ne 0 ] && [ $n -lt 2 ] || break
+        n=$((n + 1)); say "updatectl update failed ($r): again in 60 s ($n of 2): $(tail -n 1 /run/bko-sysupdate.out)"
+        if systemctl -q is-active kde-linux-sysupdated.socket; then
+            say "kde-linux-sysupdated stopped for this boot: full downloads"
+            systemctl stop kde-linux-sysupdated.socket kde-linux-sysupdated.service
+        fi
+        sleep 60
+        # "Update is already acquired and partially installed. Vacuum it to try
+        # installing again": the half download goes, nothing booted or whole.
+        updatectl vacuum </dev/null >/run/bko-sysupdate.log 2>&1 || { r=$?; say "updatectl vacuum failed ($r): $(tail -n 1 /run/bko-sysupdate.log)"; }
+    done
+    cat /run/bko-sysupdate.out; rm -f /run/bko-sysupdate.log /run/bko-sysupdate.out
+    if [ $r -ne 0 ]; then
+        journalctl -b -q --no-pager -n 40 -u systemd-sysupdated.service -u kde-linux-sysupdated.service 2>/dev/null | grep -v ' Got [0-9]*% of '
+        say "updatectl update failed ($r)"
+        exit 1
+    fi
+    now=$(installed)
+    [ -n "$now" ] || { say "systemd-sysupdate lists no version installed after the update"; exit 1; }
+    if [ "$now" = "$was" ]; then
+        say "sysupdate: nothing newer than ${now%%,*}, nothing changed"
+    else
+        step "sysupdate: version ${now%%,*} installed (was $was, now $now)"
+    fi
+    say "sysupdate: newest ${now%%,*}"
+    say "updated"
+    exit 0
+# t2-section: prologue
+fi
+
 # t2-section: Linux.common
 # --- Unfreeze -----------------------------------------------------------------------
 # Each pin is recognized by its own mark, so an unfrozen guest is left alone.

@@ -18,6 +18,7 @@ No I/O: every function takes text and dicts, so the judge is a key input and uni
 
 import fnmatch
 import functools
+import json
 import re
 
 END = "=== end"
@@ -28,7 +29,7 @@ NEW_NEEDS = ("new:firmware", "new:ssh", "new:restic", "new:rustic", "new:smoke")
 KERNELS_MAX = {"K-deb": 3, "K-fed": 5, "K-ostree": 2, "K-pac": 2, "K-apk": 3, "K-void": 2, "K-moss": 3, "K-nix": 3, "K-fbsd": 3,
                "K-nbsd": 3, "K-obsd": 4, "K-dfly": 3, "K-ill": 4, "K-haiku": 2, "K-alpbsd": 3,
                "K-gentoo": 3, "K-anduinos": 3, "K-pve": 3, "K-pika": 3, "K-cbm": 3,
-               "K-slackware": 2, "K-sdbu": 3, "K-mga": 2, "K-pclos": 2}
+               "K-slackware": 2, "K-sdbu": 3, "K-mga": 2, "K-pclos": 2, "K-uki": 2}
 NO_RULE = "no rule for it"
 # K-pve (Proxmox VE, proxmox.md): Debian's /boot/vmlinuz-K, every one Proxmox's own (K-pve).
 NOT_PVE = "a kernel that isn't Proxmox's (vmlinuz-K-pve)"
@@ -74,6 +75,24 @@ SNAPCORE_NO_EFI = "a current kernel without its kernel.efi on ubuntu-boot"
 SNAPCORE_LINK = "ubuntu-boot's EFI/ubuntu/kernel.efi isn't a link to a current kernel's"
 SNAPCORE_NOT_CURRENT = "the booted kernel snap isn't one of modeenv's current_kernels"
 SNAPCORE_TRYING = "a kernel refresh hasn't settled: two current kernels, or the run grubenv's kernel_status set"
+# K-uki (KDE Linux, kde-linux.md; GNOME OS, gnome-os.md): systemd-sysupdate's versions, each an OS
+# image and the UKI on the ESP (EFI/Linux) that boots it.  check-image.sh lists "uki NAME OSREL"
+# (OSREL: its .osrel's IMAGE_VERSION) and "version JSON" (systemd-sysupdate's own: its "contents"
+# are the version's files and partitions, whatever the transfers make them).  Each UKI must be a
+# version's, with that version in its .osrel, and each version must have its UKI and its image: a
+# partition, or a file that is neither the UKI nor a chunk index (.caibx) nor a system or
+# configuration extension.  No more than InstancesMax (2: the guests' own sysupdate.d).
+# check-after.sh lists "booted V", "installed V" and "uki-of-V NAME": the newest is booted, its
+# UKI blessed (no boot counter in the name).
+UKI_NO_IMAGE = "a UKI whose version has no OS image"
+UKI_STRAY = "a UKI on the ESP that no installed version has"
+UKI_OSREL = "a UKI whose .osrel isn't its version's"
+UKI_MISSING = "an installed version with no UKI on the ESP"
+UKI_UNFINISHED = "an update cut off: a version only partly downloaded or not installed yet"
+UKI_NOT_NEWEST = "the booted version isn't the newest installed"
+UKI_UNBLESSED = "the booted version's UKI still has a boot counter"
+UKI_COUNTER = re.compile(r"\+\d+(-\d+)?\.efi\Z")
+UKI_EXTENSION = re.compile(r"/(extensions|confexts|portables)/")
 # K-slackware (Slackware, slackware.md): /boot/vmlinuz-TYPE-VERSION (huge or generic: upgradepkg
 # replaces a kernel package in place, so one of each at most), and the one the loader boots must
 # be the newest: LILO's /boot/map written after it (the map holds the kernel's sectors), or
@@ -847,7 +866,8 @@ def _sd_order(name):
 
 def l_sd(sec):
     entries = [x.strip() for x in sec.cmd("sd-entries") or () if x.strip()]
-    entries = [x[:-5] if x.endswith(".conf") else x for x in entries]
+    # (A UKI, NAME.efi, is an entry of that id: check-image.sh lists them for K-uki.)
+    entries = [x[:-5] if x.endswith(".conf") else x[:-4] if x.endswith(".efi") else x for x in entries]
     if not entries:
         return ["no systemd-boot entries"]
     conf = sec.first("/boot/efi/loader/loader.conf", "/efi/loader/loader.conf", "/boot/loader/loader.conf")
@@ -857,7 +877,7 @@ def l_sd(sec):
         if m:
             dflt = m.group(1).strip().strip('"')
     if dflt is not None:
-        dflt = dflt[:-5] if dflt.endswith(".conf") else dflt
+        dflt = dflt[:-5] if dflt.endswith(".conf") else dflt[:-4] if dflt.endswith(".efi") else dflt
         hits = [e for e in entries if fnmatch.fnmatchcase(e, dflt)]
         if not hits:
             return ["loader.conf's default matches no entry"]
@@ -1379,6 +1399,8 @@ def judge_kernels(sec, checks):
         return _abroot_kernels(ks, (checks or {}).get("kernels_max") or ABROOT_KERNELS_PER_ROOT)
     if rule == "K-snapcore":
         return _snapcore_kernels(ks, (checks or {}).get("kernels_max") or SNAPCORE_KERNELS_MAX)
+    if rule == "K-uki":
+        return _uki_kernels(ks, limit)
     if limit and len(ks) > int(limit):
         return Need("FAIL", None, ["more kernels than the updater keeps"])
     if rule == "K-pve" and any(not x.endswith("-pve") for x in ks):
@@ -1480,6 +1502,47 @@ def _snapcore_kernels(ks, limit):
     if len(kernels) > int(limit):
         lines.append("more kernels than the updater keeps")
     return verdict_lines(lines, f"{len(kernels)} kernel{'s' if len(kernels) != 1 else ''}")
+
+
+def _uki_kernels(ks, limit):
+    """K-uki's image check: check-image.sh's "uki NAME OSREL" and "version JSON" lines."""
+    ukis, versions, bad, unfinished = {}, {}, False, False
+    for x in ks:
+        f = x.split(None, 1)
+        if f[0] == "uki" and len(f) == 2 and len(f[1].split()) == 2:
+            name, osrel = f[1].split()
+            ukis[name] = osrel
+        elif f[0] == "version":
+            try:
+                j = json.loads(f[1])
+                contents = [(c.get("type") or "", c.get("path") or "") for c in j["contents"]]
+                if j.get("partial") or j.get("pending"):
+                    unfinished = True
+                else:
+                    versions[j["version"]] = contents
+            except (IndexError, KeyError, TypeError, AttributeError, ValueError):
+                bad = True
+    if not ukis:
+        return Need("FAIL", None, ["no kernel found"])
+    if bad or not versions:
+        return Need("FAIL", None, ["kernel unverified: systemd-sysupdate listed no versions or contents"])
+    lines, owner = {UKI_UNFINISHED} if unfinished else set(), {}
+    for v, contents in versions.items():
+        mine = [p.rsplit("/", 1)[1] for t, p in contents if t == "regular-file" and re.search(r"/EFI/Linux/[^/]+\.efi\Z", p)]
+        owner.update(dict.fromkeys(mine, v))
+        if not any(n in ukis for n in mine):
+            lines.add(UKI_MISSING)
+        elif not any(t == "partition" or (not re.search(r"\.(efi|caibx)\Z", p) and not UKI_EXTENSION.search(p))
+                     for t, p in contents):
+            lines.add(UKI_NO_IMAGE)
+    for name, osrel in ukis.items():
+        if name not in owner:
+            lines.add(UKI_STRAY)
+        elif osrel != owner[name]:
+            lines.add(UKI_OSREL)
+    if limit and len(ukis) > int(limit):
+        lines.add("more kernels than the updater keeps")
+    return verdict_lines(sorted(lines), f"{len(ukis)} UKI{'s' if len(ukis) != 1 else ''}, each with its image")
 
 
 def judge_zfs_cache(sec):
@@ -1674,6 +1737,8 @@ def newest_kernel_lines(lines, rule, sec=None, steps=None):
         return _cbm_kernel_lines(kv.get("running"), installed)
     if rule == "K-snapcore":
         return _snapcore_kernel_lines(kv, installed)
+    if rule == "K-uki":
+        return _uki_kernel_lines(kv, installed)
     if rule in ("K-deb", "K-fed", "K-void", "K-moss", "K-ostree", "K-gentoo", "K-anduinos", "K-abroot", "K-pve", "K-pika",
                 "K-slackware", "K-sdbu", "K-mga", "K-pclos"):
         run = kv.get("running")
@@ -1734,6 +1799,24 @@ def _snapcore_kernel_lines(kv, installed):
         out.append(SNAPCORE_LINK)
     if len(installed) > 1 or kv.get("status", "-") != "-":
         out.append(SNAPCORE_TRYING)
+    return out
+
+
+def _uki_kernel_lines(kv, installed):
+    """K-uki after the update: the version booted is the newest installed (by the order systemd-boot
+    sorts by), and its UKI's name has no boot counter: its boot was blessed."""
+    booted = kv.get("booted")
+    if not booted or not installed:
+        return ["kernel unverified: no booted or installed version listed"]
+    newest_v = max(installed, key=functools.cmp_to_key(uapi_vercmp))
+    out = [] if booted == newest_v else [UKI_NOT_NEWEST]
+    if kv.get("unfinished"):
+        out.append(UKI_UNFINISHED)
+    name = kv.get(f"uki-of-{booted}")
+    if not name:
+        out.append(UKI_MISSING)
+    elif UKI_COUNTER.search(name):
+        out.append(UKI_UNBLESSED)
     return out
 
 

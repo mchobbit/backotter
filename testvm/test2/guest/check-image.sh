@@ -71,6 +71,14 @@ if has_rule L-sd; then
         ls -1 "$d/loader/entries" 2>/dev/null | qt
         break
     done
+    # A sysupdate system's entries are its UKIs (Type #2), which need no file in loader/entries.
+    if has_rule K-uki; then
+        for d in /boot/efi /efi /boot; do
+            [ -d "$d/EFI/Linux" ] || continue
+            for f in "$d"/EFI/Linux/*.efi; do [ -f "$f" ] && echo "${f##*/}" | qt; done
+            break
+        done
+    fi
 fi
 has_rule L-limine && emit /boot/limine.conf
 # Proxmox VE (proxmox.md): proxmox-boot-tool's ESPs, the IDs in /etc/kernel/proxmox-boot-uuids,
@@ -324,6 +332,28 @@ if ! has_rule K-none; then
         done
         l=$(readlink "$b/kernel.efi" 2>/dev/null) l=${l%/kernel.efi}
         echo "link ${l##*/}" | sed 's/^link $/link none/'
+    fi
+    # systemd-sysupdate (KDE Linux, GNOME OS; kde-linux.md): "uki NAME OSREL" for each UKI on the
+    # ESP, OSREL the IMAGE_VERSION its .osrel section has ("-": none; the section is plain text,
+    # before the kernel and the initrd, which are compressed), and "version JSON" for each version
+    # systemd-sysupdate lists as installed, JSON its own account of it (contents: each transfer's
+    # file or partition of that version).
+    if has_rule K-uki; then
+        for d in /boot/efi /efi /boot; do
+            [ -d "$d/EFI/Linux" ] || continue
+            for f in "$d"/EFI/Linux/*.efi; do
+                [ -f "$f" ] || continue
+                v=$(LC_ALL=C grep -a -m1 '^IMAGE_VERSION=' "$f" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9=._+~^-')
+                v=${v#IMAGE_VERSION=}
+                echo "uki ${f##*/} ${v:--}"
+            done
+            break
+        done
+        s=/usr/lib/systemd/systemd-sysupdate
+        for v in $($s --offline --json=short list 2>/dev/null </dev/null | sed -n 's/.*"all":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr , ' '); do
+            j=$($s --offline --json=short list "$v" 2>/dev/null </dev/null | grep '^{' | head -n 1)
+            echo "version $j"
+        done
     fi
     # Slackware (slackware.md): each /boot/vmlinuz-TYPE-VERSION (the links vmlinuz and
     # vmlinuz-TYPE aside).

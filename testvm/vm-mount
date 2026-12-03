@@ -61,6 +61,14 @@
 # themselves (bko-holt recovery-key-file's).  Without --key an encrypted
 # Ubuntu Core is refused.  vm-chroot refuses it: there is no root to enter.
 #
+# KDE Linux (docs/design/kde-linux.md: kdelinux, kdelinux-luks), found by a
+# btrfs on a GPT partition of type root-x86-64 (or on the LUKS volume in one)
+# whose top level holds @system and etc.mstack.v: no fstab, and / is put
+# together at boot, so MOUNTPOINT gets the raw btrfs top level, where the
+# running system has /system, and the same disk's ESP at
+# MOUNTPOINT/@system/boot: the tree bko-holt's dump lists (mount_kdelinux
+# below).  vm-chroot runs commands in the composed system.
+#
 # / may be a partition, a logical volume, a btrfs subvolume, or a ZFS dataset.  A ZFS pool is
 # imported from the image's partition only, under a temporary name (so it
 # can't clash with a pool of the host's, and the guest's own name is kept),
@@ -1087,6 +1095,38 @@ mount_snapcore() {
         { undo; die "Ubuntu Core: ubuntu-data holds no system-data/var/lib/snapd/modeenv"; }
 }
 
+# KDE Linux (above): no partition holds an fstab.  The root is what gpt-auto
+# finds: the btrfs on the root-x86-64 partition, or on the LUKS volume in it
+# (open_luks's vm-mount-PID-PARTITION).  Looked at read-only first, so a
+# guest with such a partition that isn't KDE Linux is left to the loop below.
+# The ESP is the one on the same disk.  Sets kdelinux_root.
+kdelinux_root=""
+mount_kdelinux() {
+    local p part n tmp found="" esps=() disk q
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-kdelinux.XXXXXX")
+    for p in "${parts[@]}"; do
+        [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == btrfs ]] || continue
+        part=$p n=${p##*/}
+        [[ $n == vm-mount-$$-* ]] && part=/dev/${n#"vm-mount-$$-"}
+        [[ $(blkid -p -s PART_ENTRY_TYPE -o value "$part" 2>/dev/null || true) == 4f68bce3-e8cd-4db1-96e7-fbcaf984b709 ]] || continue
+        ro=yes try_mount "$p" "$tmp" subvolid=5 || continue
+        [[ -d $tmp/@system && -d $tmp/etc.mstack.v ]] && found=$p
+        umount "$tmp"
+        [[ -z $found ]] || break
+    done
+    rmdir "$tmp"
+    [[ -n $found ]] || return 1
+    disk=$(lsblk -dno PKNAME "$part")
+    for q in "${parts[@]}"; do
+        [[ $(lsblk -dno PARTTYPE,PKNAME "$q" 2>/dev/null | awk '{ print $1, $2 }') == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b $disk" ]] && esps+=("$q")
+    done
+    [[ ${#esps[@]} -eq 1 ]] || { undo; die "KDE Linux: ${#esps[@]} ESPs on the root's disk ($disk), not one"; }
+    mount_fs "$found" "$mp" subvolid=5 || { undo; die "KDE Linux: could not mount $found's top level"; }
+    [[ -d $mp/@system/boot ]] || { undo; die "KDE Linux: there is no @system/boot to mount the ESP at"; }
+    mount_fs "${esps[0]}" "$mp/@system/boot" "" || { undo; die "KDE Linux: could not mount the ESP (${esps[0]})"; }
+    kdelinux_root=$found
+}
+
 root=""
 if [[ -n $snapcore ]]; then
     mount_snapcore
@@ -1094,6 +1134,7 @@ if [[ -n $snapcore ]]; then
 fi
 # (Not under the ERR trap: mount_abroot fails by itself, through undo and die.)
 mount_abroot && root=$abroot_root
+if [[ -z $root ]] && mount_kdelinux; then root=$kdelinux_root; fi
 for p in "${parts[@]}"; do
     [[ -z $root ]] || break
     type=$(blkid -s TYPE -o value "$p" || true)
@@ -1189,9 +1230,10 @@ if command -v zpool >/dev/null; then
 fi
 
 # The guest's other filesystems, parents before children.
-[[ -n $ostree_dep || -n $abroot_present || -n $snapcore ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
+[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
 [[ -z $abroot_present ]] || fstab_file=/dev/null     # mount_abroot mounted the tree
 [[ -z $snapcore ]] || fstab_file=/dev/null           # mount_snapcore did: Ubuntu Core has no fstab of them
+[[ -z $kdelinux_root ]] || fstab_file=/dev/null      # mount_kdelinux did: KDE Linux has no fstab
 # The spec fstab gives /: whatever else it names is on the root's device,
 # whatever resolve makes of the name (Guix's installer names every
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
@@ -1330,4 +1372,5 @@ echo "Mounted $image ($dev, $how) at $mp:"
 findmnt -R -n -o TARGET,SOURCE,FSTYPE "$mp" | sed 's/^/  /'
 [[ -z $ostree_dep ]] || echo "ostree: the default deployment is $ostree_dep (its etc/fstab mounted the rest)"
 [[ -z $abroot_present ]] || echo "ABRoot: the present root (the master grub.cfg's default) is $abroot_present, at /; the future root $abroot_future is at /part-future"
+[[ -z $kdelinux_root ]] || echo "KDE Linux: the btrfs top level (the running system's /system), with the ESP at /@system/boot; vm-chroot runs commands in the composed system"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"

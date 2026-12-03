@@ -98,6 +98,14 @@ copies of the guest's own variables and TPM (--guest-vars, --guest-tpm), as
 the original does: on a new machine's it would loop in run mode, which is
 Ubuntu Core's own limit, not an archiver's.  uc24's boot as new machines.
 
+KDE Linux (docs/design/kde-linux.md) has no root filesystem to run tools
+from either: its tree is vm-mount's, the raw btrfs top level with the ESP at
+@system/boot, and @system/usr in it is an empty mount point.  So the host's
+mkfs makes the restore's filesystems (btrfs with simple quotas when the
+source has them) and the host's btrfs its subvolumes, every nested one
+(/etc's layers, the homes, snapper's snapshots) as a plain subvolume of its
+own, mounted with the guest's compression.  torture.sh writes into @system.
+
 COMPARE_SLOT=N (0-9, default 0) gives a run its own mount points, pool
 name and SSH port (2230 + N), so that runs on different guests can go at
 once on one host.  Runs of several sessions on one host, even of the same
@@ -606,6 +614,36 @@ def snapcore_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None
     return None
 
 
+# KDE Linux (docs/design/kde-linux.md): its mount options, the generator's (there is no fstab).
+KDELINUX_COMPRESS = "compress=zstd:-4"
+
+
+def kdelinux(root: Path) -> bool:
+    """Whether vm-mount mounted KDE Linux at root: the raw btrfs top level (no etc/), which holds
+    @system and the /etc layers."""
+    return not (root / "etc").exists() and (root / "@system").is_dir() and (root / "etc.mstack.v").is_dir()
+
+
+def rootless(root: Path) -> bool:
+    """Whether the tree at root has no system to run tools from (tools_root() of no use): the
+    host's are run instead."""
+    return snapcore(root) or kdelinux(root)
+
+
+def kdelinux_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
+    """The host's mkfs for KDE Linux's filesystems: btrfs with src's UUID, label and node size, and
+    simple quotas when it has them (as bko-holt load's: -O squota, before anything is written);
+    vfat as on Ubuntu Core.  None for anything else."""
+    if f.get("TYPE") != "btrfs":
+        return snapcore_mkfs_cmd(src, f, dev) if f.get("TYPE") == "vfat" else None
+    sb = out(["btrfs", "inspect-internal", "dump-super", src])
+    node = next((l.split()[1] for l in sb.splitlines() if l.startswith("nodesize")), None)
+    if node is None:
+        raise SystemExit(f"btrfs inspect-internal dump-super {src} gave no nodesize")
+    return (["mkfs.btrfs", "-q", "-f", "-U", f["UUID"]] + (["-L", f["LABEL"]] if f.get("LABEL") else [])
+            + ["-n", node] + (["-O", "squota"] if "SIMPLE_QUOTA" in sb else []) + [dev])
+
+
 def fstab_options(root: Path) -> dict[str, list[str]]:
     """The guest's fstab: each mount point's options (on ABRoot the live
     one, in the present root's /etc upper: the lower lists both roots at /)."""
@@ -879,6 +917,10 @@ class Layout:
             return [], None
         if self.mounts[0]["FSTYPE"] != "btrfs" or len(btrfs) > 1:
             raise SystemExit("recreate() handles btrfs only as the one file system at /")
+        if kdelinux(SRC_MP):
+            # The top level is mounted: every subvolume by its path from there, parents first.
+            listing = out(["btrfs", "subvolume", "list", str(SRC_MP)])
+            return sorted(line.split(" path ", 1)[1] for line in listing.splitlines()), None
         with src_api():
             listing = out(["chroot", str(tools_root(SRC_MP)), "btrfs", "subvolume", "list", "-a", "/"])
             default = out(["chroot", str(tools_root(SRC_MP)), "btrfs", "subvolume", "get-default", "/"])
@@ -896,11 +938,11 @@ def in_src(cmd: list[str], root: Path = SRC_MP) -> None:
 class src_api:
     """The host's /dev, /proc and /sys bound into the (read-only) src tree,
     or the tree at root, so that tools run there with in_src() see the disks.
-    Nothing on Ubuntu Core, which has no root to run tools in (snapcore_mkfs_cmd)."""
+    Nothing on Ubuntu Core or KDE Linux, which have no root to run tools in (rootless())."""
 
     def __init__(self, root: Path = SRC_MP):
         self.root = tools_root(root)
-        self.none = snapcore(self.root)
+        self.none = rootless(self.root)
 
     def __enter__(self):
         for d in () if self.none else ("dev", "proc", "sys"):
@@ -1062,6 +1104,7 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         dst.md.append(kdev)
         dst.dev[src] = kdev
     sc = snapcore(SRC_MP)       # Ubuntu Core: kept LUKS2 headers, the host's mkfs, a tmpfs at /
+    kde = kdelinux(SRC_MP)      # KDE Linux: the host's mkfs and btrfs
     for n, (src, luks) in enumerate(layout.luks.items()):
         name = f"{DST_NAME}-luks{n}"
         if sc:
@@ -1114,6 +1157,8 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 mkfs(["jfs_tune", "-U", f["UUID"], dev])
             elif sc and (cmd := snapcore_mkfs_cmd(src, f, dev)):
                 run(cmd)
+            elif kde and (cmd := kdelinux_mkfs_cmd(src, f, dev)):
+                run(cmd)
             elif cmd := mkfs_cmd(f, dev):
                 mkfs(cmd)
             else:
@@ -1149,7 +1194,7 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 (DST_MP / d).mkdir(parents=True)
             continue
         dev = dst.dev[os.path.realpath(m["SOURCE"].split("[")[0])]
-        if m["FSTYPE"] == "btrfs" and subvols:
+        if m["FSTYPE"] == "btrfs" and subvols and not kde:
             top = Path(f"/mnt/{PREFIX}-btrfs-top{SUFFIX}")
             top.mkdir(exist_ok=True)
             run(["mount", "-t", "btrfs", "-o", "subvolid=5", dev, str(top)])
@@ -1177,11 +1222,18 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         if m["FSTYPE"] == "btrfs":
             rel = os.path.relpath(m["TARGET"], SRC_MP)
             opts += [o for o in layout.fstab.get("/" if rel == "." else "/" + rel, []) if o.startswith("compress")]
+        if kde and m["FSTYPE"] == "btrfs":
+            opts.append(KDELINUX_COMPRESS)
         if m["FSTYPE"] == "xfs":
             opts.append("nouuid")    # src, with the same UUID, is mounted too
         target.mkdir(parents=True, exist_ok=True)
         # The type explicitly: right after mkfs, mount can't always probe it.
         run(["mount", "-t", m["FSTYPE"]] + (["-o", ",".join(opts)] if opts else []) + [dev, str(target)])
+        if kde and m["FSTYPE"] == "btrfs":
+            for sv in subvols:                  # the top level is what is mounted
+                (target / sv).parent.mkdir(parents=True, exist_ok=True)
+                run(["btrfs", "subvolume", "create", str(target / sv)])
+            subvols = []
         # Some guests' mkfs.nilfs2 (Zorin's) leaves an empty /.nilfs in the
         # new file system, which the original, made by another one, hasn't:
         # not the restore's, so not in the comparison.
@@ -1776,8 +1828,10 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
         guest_features = t["zfs_features"]
     else:
         try:
-            # (Ubuntu Core: into ubuntu-data, the top being vm-mount's read-only tmpfs.)
-            r = run([str(HERE / "torture.sh"), str(SRC_MP / "run/mnt/data" if snapcore(SRC_MP) else SRC_MP)])
+            # (Ubuntu Core: into ubuntu-data, the top being vm-mount's read-only tmpfs;
+            # KDE Linux: into @system, the running system's /.)
+            r = run([str(HERE / "torture.sh"), str(SRC_MP / "run/mnt/data" if snapcore(SRC_MP) else
+                                                   SRC_MP / "@system" if kdelinux(SRC_MP) else SRC_MP)])
             results["torture_skipped"] = [l for l in r.stderr.splitlines() if "skipped" in l]
         finally:
             vm_umount(SRC_MP)
@@ -1803,7 +1857,9 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
             results["zfs_features_not_recreated"] = sorted(set(guest_features) - set(layout.zfs["features"]))
         hardware = cfg.hardware(results["layout"])
         run(fsmeta + ["record", str(SRC_MP), str(work / "before.json")] + skip_aliases(layout))
-        results["source_bytes"] = int(out(["du", "-sbx", str(SRC_MP)]).split()[0]) + sum(
+        # (KDE Linux's nested subvolumes are under the one mount, so not -x there.)
+        results["source_bytes"] = int(out(["du", "-sb" if kdelinux(SRC_MP) else "-sbx", str(SRC_MP)]).split()[0]) + sum(
+            0 if kdelinux(SRC_MP) else
             int(out(["du", "-sbx", m["TARGET"]]).split()[0]) for m in layout.mounts[1:])
     finally:
         vm_umount(SRC_MP)

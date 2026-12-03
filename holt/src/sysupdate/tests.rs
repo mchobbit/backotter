@@ -345,8 +345,6 @@ fn specifiers_types_and_cmdline() {
     assert!(cmdline_arg("rw quiet", "usrhash").is_none());
 }
 
-/// The addon reader takes a PE without `.linux`/`.initrd` (which
-/// `read_uki` refuses), and a file that isn't one is listed all the same.
 /// systemd-stub 262.1 reads only the counter-less `<uki>.efi.extra.d` of a
 /// counted UKI (measured on K1): dump records that one, never the counted
 /// directories, whether both exist or only those.
@@ -386,6 +384,8 @@ fn extra_d_is_the_counterless_directory() {
     assert_eq!(read_v1(false), None);
 }
 
+/// The addon reader takes a PE without `.linux`/`.initrd` (which
+/// `read_uki` refuses), and a file that isn't one is listed all the same.
 #[test]
 fn addons_read_by_the_section_reader() {
     let t = Tree::new("sysupdate-addon");

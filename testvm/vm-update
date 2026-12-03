@@ -34,7 +34,10 @@ GUEST, vm-update
      gadget and snapd too; when the change waits for a restart, the reboot
      below makes it, and vm-update waits across the reboots more it takes
      until snapd has nothing in progress, then holds the auto-refreshes
-     again), nixos-rebuild, pkg, syspatch and pkg_add, pkg on
+     again), updatectl update on KDE Linux and GNOME OS (a whole OS
+     image beside the ones kept; the reboot below must boot the newest
+     version, and vm-update waits for its boot to be blessed),
+     nixos-rebuild, pkg, syspatch and pkg_add, pkg on
      OmniOS, pkgman on Haiku, hbsd-update on HardenedBSD), unattended, after
      pointing a guest that its builder froze at its distribution's live
      repositories; as root, or as the user named in vms/GUEST/ssh-user
@@ -584,6 +587,12 @@ UPTIME = SBIN + "ps -o etime= -p 1"
 # A transactional guest (MicroOS): the snapshot booted, and the btrfs default.
 TU_BOOTED = SBIN + ("echo \"booted=$(findmnt -no FSROOT / | sed 's|^/||')\";"
                     " echo \"default=$(btrfs subvolume get-default / | sed 's/.* path //')\"")
+# A systemd-sysupdate guest (KDE Linux, GNOME OS): the version booted, and the files on the ESP
+# of @V@'s UKI (a name with a counter, ID+LEFT-DONE.efi, isn't blessed yet).
+SU_STATE = SBIN + ("""echo "booted=$(sed -n 's/^IMAGE_VERSION=//p' /etc/os-release | tr -d '"')"
+/usr/lib/systemd/systemd-sysupdate --offline --json=short list @V@ 2>/dev/null </dev/null |
+    grep -o '"path":"[^"]*/EFI/Linux/[^"/]*\\.efi"' | sed 's|.*/|uki=|; s|"$||'
+""")
 POWEROFF = SBIN + """case $(uname) in
     # Guix System has no poweroff: Shepherd's halt powers off.
     Linux|SunOS|Redox) if command -v poweroff >/dev/null; then poweroff; else halt; fi ;;
@@ -2020,6 +2029,8 @@ def reproject(g: Guest, hosts: list[str | None]) -> str:
 STEP = re.compile(r"^in-guest: step: (.*)$", re.M)
 # in-guest.sh's Linux.tukit: the snapshot transactional-update left the default.
 TU_DEFAULT = re.compile(r"^in-guest: tukit: default (\S+)$", re.M)
+# in-guest.sh's Linux.sysupdate: the newest version installed, which the reboot must boot.
+SU_NEWEST = re.compile(r"^in-guest: sysupdate: newest (\S+)$", re.M)
 # in-guest.sh's Linux.snapcore: snapd's refresh change CHANGE waits for a restart (Ubuntu Core).
 SNAP_PENDING = re.compile(r"^in-guest: snapcore: restart pending (\d+)$", re.M)
 # in-guest.sh's exit 4: what it changed needs a boot before the update runs
@@ -2036,6 +2047,9 @@ SNAP_STATE = SBIN + (
     "printf '%s\\n' \"$c\" | awk '$1 == \"CHANGE\" { print \"change\", $2 }'\n")
 SNAP_SETTLE_TIMEOUT = 3600
 SNAP_REBOOTS_MORE = 4
+# How long a sysupdate guest's boot may take to be blessed (sysupdate_check).
+SU_BLESS_TIMEOUT = 300
+SU_COUNTER = re.compile(r"\+\d+(-\d+)?\.efi\Z")
 LISTING_TYPES = ("pkg", "base", "nix-pkg", "nix-system", "syspatch")
 
 
@@ -2097,6 +2111,33 @@ def snapcore_settle(vm, g, change: str, res: dict) -> None:
         raise Failed(f"snapd's refresh (change {change}) ended {status or 'unlisted'}; its tasks are in {g.log.name}")
     if vm.ssh(SBIN + "snap refresh --hold", timeout=120).returncode != 0:
         raise Failed(f"snap refresh --hold failed after the refresh; see {g.log.name}")
+
+
+def sysupdate_check(vm, g, version: str, res: dict) -> None:
+    """A systemd-sysupdate guest (docs/design/kde-linux.md), after the reboot: the newest VERSION
+    must be booted, and its UKI blessed, its boot counter gone from the file name, within
+    SU_BLESS_TIMEOUT (KDE Linux blesses once its display manager is up): an image with a counter
+    left would count down at every later boot, until the menu passes it by.
+    RES["sysupdate"] says how it went."""
+    deadline = time.monotonic() + SU_BLESS_TIMEOUT
+    while True:
+        lines = [l.split("=", 1) for l in
+                 vm.ssh(SU_STATE.replace("@V@", version), timeout=60, log=False).stdout.splitlines() if "=" in l]
+        booted = next((v for k, v in lines if k == "booted"), None)
+        ukis = [v for k, v in lines if k == "uki"]
+        res["sysupdate"] = {"expected": version, "booted": booted, "ukis": ukis}
+        if booted and booted != version:
+            vm.ssh(SBIN + "bootctl list --no-pager; bootctl status --no-pager", timeout=60)
+            raise Failed(f"booted version {booted}, not the newest installed, {version}; bootctl's listing is in {g.log.name}")
+        if booted and ukis and not any(SU_COUNTER.search(u) for u in ukis):
+            g.note(f"sysupdate: {version} booted, its UKI {', '.join(ukis)} blessed")
+            return
+        if time.monotonic() >= deadline:
+            vm.ssh(SBIN + "systemctl status --no-pager boot-complete.target systemd-bless-boot.service; systemctl --failed --no-pager", timeout=60)
+            raise Failed(f"version {version} booted, but {'its UKI still has a boot counter: ' + ', '.join(ukis) if ukis else 'no UKI of it is on the ESP'}"
+                         f" after {SU_BLESS_TIMEOUT} s; see {g.log.name}")
+        if stopping.wait(10):
+            raise Failed("stopped")
 
 
 def reboot_guest(vm, g) -> None:
@@ -2776,7 +2817,7 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
             raise Failed(f"the update failed (exit status {r.returncode}); see {g.log.name}:\n  "
                          + "\n  ".join(res["tail"]))
         steps = parse_steps(first_out + r.stdout)
-        tu_default = TU_DEFAULT.search(r.stdout)
+        tu_default, su_newest = TU_DEFAULT.search(r.stdout), SU_NEWEST.search(r.stdout)
         (out / "steps.txt").write_text("".join(f"{s}\n" for s in steps), encoding="utf-8")
         if stopping.is_set():
             raise Failed("stopped")
@@ -2800,6 +2841,9 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
             snapcore_settle(vm, g, m[1], res)
         res["uname"] = uname = vm.ssh_checked("uname -sr", 30).stdout.strip()
         say(name, f"booted again ({uname})")
+        if su_newest:
+            res["phase"] = "sysupdate"
+            sysupdate_check(vm, g, su_newest[1], res)
         if m := tu_default:
             # The update's snapshot must be the one booted, and still the
             # default: health-checker sets the default back to the last good

@@ -9,9 +9,10 @@ PikaOS's (docs/design/pikaos.md) LUKS guest and bootstrap-from-the-stick
 pattern. GNOME OS (docs/design/gnome-os.md, a sibling spec written the same
 week) shares most of the new machinery; "Shared lines" says what is built
 once. **Approved by the user 2026-11-27, every recommendation (the last section).**
-Status 2026-12-02: K1 measured ("What K1 found", at the end), K2 and K3 in
-main, and the two dump bugs K1 found in K2 fixed and proven on the guest; the
-user has paused the work from K4 on.
+Status 2026-12-03: K1 done ("What K1 found", at the end), K2 and K3 in
+main, and the two dump bugs K1 found in K2 fixed and proven on the guest; K4
+built and proven on the guest ("What K4 found"). K5-K10 approved
+2026-12-03; K11 waits for the user.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -719,7 +720,7 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 | K1 | `testvm/kdelinux/install.sh`, `make-kdelinux.sh` (the stick image in QEMU), the first boot, sshd, tester, the console addon, the second version from the mirror, both versions booted; `rebuild-one.sh`; a copy on a second host. One GUI install by hand, diffed against install.sh's. Settle every *check* (plasmalogin and the bless when headless, the ESP automount, a missing image file's failure mode, the stick's `--root` tools, root key login, plasma-setup's gate, ukify and global addons, nested subvolumes in a backup, `user.overlay.*`, dedup between versions, the read-only image files, room, unit names). Write "What K1 found" here. Done when it boots alone into both versions on two hosts, SSH works, and `vm-update --try` is ok | 1.5 d |
 | K2 | dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (shared) and its `kdelinux` part; the addon PE-section reader; the ESP automount stat and warning; erofs views and loop aliases; `backup_sources` replacing the generic entries (and its test); `prebuilt` in UKI keyed on sysupdate; the refusals; `redact.rs`; a scenario fake tree (autofs `/boot` included); unit tests | 1.25 d |
 | K3 | load (High): the squota-aware `btrfs_quota` (and its test), nested subvolumes in order, the layout-driven mount tree, the fixed `@system/etc/machine-id` marker and status, `kdelinux_boot` (note, check script, NVRAM, log, tail), `bls_counter` for `.efi` (tests), LUKS without crypttab, the `LoaderEntryDefault` note, the v1 plan problems; tests | 1.5 d |
-| K4 | Guest tools: vm-mount's mode and vm-chroot's composed view, `Linux.sysupdate`, pkgset/fingerprint, `K-uki` with `KERNELS_MAX["K-uki"]`, compare.py's tree; tests | 0.75 d |
+| K4 | Guest tools: vm-mount's mode and vm-chroot's composed view, `Linux.sysupdate`, pkgset/fingerprint, `K-uki` with `KERNELS_MAX["K-uki"]`, compare.py's tree; tests. **Built 2026-12-03**: "What K4 found" | 0.75 d |
 | K5 | `kdelinux-luks`: install.sh `--luks`, the typed passphrase (`console-passphrase`, through the console addon with Plymouth off, or QMP keys: *check*) | 0.5 d |
 | K6 | SticTest1 `kdelinux`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | K7 | HoltTest1 1Obscure: both guests, the two-version boot by oneshot, judge.py's path mapping and `KDELINUX_KEPT`, `ram-sizes.tsv`; runs on two hosts | 0.75 d |
@@ -983,5 +984,48 @@ it, from the origin file). The removed version leaves `etc_V1.mstack` and
 `EFI/Linux/kde-linux_V1.efi.extra.d` behind for good. Dump takes the two
 finished states with no half version and no refusal (stand-in again).
 
-**Not settled:** `vm-update --try`, part of K1's "done when", needs K4's
-`Linux.sysupdate` and waits for it. The partial state above was not dumped.
+**`vm-update --try`: ok** (2026-12-03, with K4's `Linux.sysupdate`, on Chopin
+on an overlay; "What K4 found"), K1's last open item but the LUKS mapper name,
+which is K5's. The partial state above was not dumped.
+
+## What K4 found
+
+Built and run 2026-12-03 on Chopin, on overlays of a copy of the guest with
+the base's SHA-256 (`eaddf9ae...`, the same after the runs); the logs are in
+`chopin:/bkoscratch/kdl-k4/run2`. Upstream's newest was 202612030254.
+
+- **`vm-update --try kdelinux`: ok** (`try-out/`), 23 min: 202612030254 beside
+  202611270255 (202611240254 deleted first), 1 step, Linux 7.2.11 to 7.3.6, the
+  new version booted and its UKI blessed when first looked at, 8007 MiB
+  of overlay, this host mounts it; would merge.
+- **A download can fail in the delta proxy**, and sysupdate then refuses to go
+  on: the first run (`try1-out/`) failed after 3 min ("Transferred a partial
+  file" from `kde-linux-sysupdated`), and both retries with "Update is already
+  acquired and partially installed. Vacuum it to try installing again". So
+  `Linux.sysupdate` vacuums before each retry. Tried by hand by killing
+  sysupdated in mid-download (`half.log`): the refusal, then `updatectl
+  vacuum` deleted the two unfinished files only (the one version left stayed),
+  and the next update began afresh. The section's own retry with the vacuum ran
+  under stubs only: the second run needed none. `updatectl` waits for ever
+  when sysupdated dies under it; vm-update's 3 h limit is what ends that.
+- **`systemd-sysupdate list` names an unfinished version** (262.1): it is in
+  `all`, the key is `current+pending`, and its own account says
+  `"partial":true,"pending":true`. So in-guest.sh, pkgset.sh and check-after.sh
+  count the finished ones only, and K-uki has a line for a cut-off update.
+- **vm-mount and vm-chroot**, read-write and `--ro` (`mnt.log`; in the
+  half-downloaded state, `half.log`): `/etc/passwd` and `sshd_config` as in the
+  running system, `/usr` and `/system` read-only, a write to `/etc` in
+  the composed version's upper (nothing under `--ro`), the command's exit status kept, no
+  mount left. The guest booted afterwards, `running`, with the file written.
+  The overlay options are the initrd's own. Its lower, `layer@0`, is a link to
+  `/sysusr/usr/share/factory/etc`.
+- **compare.py**, rustic-bko (`cmp/`): backup 146 s, 9559 MB stored, restore
+  174 s, 10 subvolumes and 2 mstacks made, the restore boots `running` with no
+  new failure. Different: 3 sockets missing and 1 directory's mtime (the
+  mount point of the nested `.snapshots` in the home snapshot).
+- The uppers' top also has `user.overlay.uuid` (the initrd mounts with
+  `uuid=on`), the same in both versions, besides the two marks K1 lists.
+- **K-uki's collectors** on the base and in the half-downloaded state gave what the
+  judge expects; `.osrel` is read as plain text with grep.
+- Not done here: the Test2 registration (K8), restic-bko's compare, and
+  GNOME OS, whose partitions K-uki and `Linux.sysupdate` take in the unit tests only.

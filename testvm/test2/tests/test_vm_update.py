@@ -151,7 +151,7 @@ class TestInGuest(unittest.TestCase):
     TEXT = (TESTVM / "update" / "in-guest.sh").read_text()
     NAMES = {"prologue", "NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.common", "Linux.apt", "Linux.ostree",
              "Linux.urpmi", "Linux.pclos", "Linux.dnf", "Linux.pacman",
-             "Linux.tukit", "Linux.zypper", "Linux.snapcore",
+             "Linux.tukit", "Linux.zypper", "Linux.snapcore", "Linux.sysupdate",
              "Linux.xbps", "Linux.apk", "Linux.eopkg", "Linux.moss", "FreeBSD", "DragonFly", "OpenBSD", "NetBSD", "SunOS",
              "Haiku", "Redox"}
 
@@ -1547,7 +1547,7 @@ class TestInGuest(unittest.TestCase):
         """The guests of the sections before Linux.common key none of what comes after them: each
         such section's code ends in exit 0, so none of them falls through into it."""
         for sec, body, a, b in self.chunks():
-            if sec in ("NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.snapcore"):
+            if sec in ("NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.snapcore", "Linux.sysupdate"):
                 code = [l.strip() for l in body if l.strip() and not l.lstrip().startswith("#")]
                 if code:
                     self.assertEqual(code[-1], "exit 0", f"{sec} at line {a + 1}")
@@ -2342,6 +2342,95 @@ esac""",
         calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
         return r.returncode, r.stdout, calls
 
+    def run_sysupdate(self, before, after, fails=0, delta=True, timers=()):
+        """The Linux.sysupdate section under stubs: BEFORE and AFTER, sysupdate_stub()'s versions; FAILS, how many
+        `updatectl update` fail first; DELTA, kde-linux-sysupdated's socket active; TIMERS enabled.
+        (exit status, output, the calls)"""
+        d = Path(tempfile.mkdtemp(prefix="t2-sysupdate-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        (d / "lib").mkdir()
+        (d / "run").mkdir()
+        (d / "os-release").write_text("IMAGE_ID=kde-linux\nIMAGE_VERSION=2\n")
+        (d / "lib" / "esp.transfer").write_text("[Target]\nPathRelativeTo=boot\n")
+        sysupdate_stub(d / "su", before)
+        sysupdate_stub(d / "su.after", after)
+        stubs = {
+            "uname": "echo Linux", "sleep": "true", "journalctl": "echo journal >>%s/calls" % d,
+            "updatectl": f"""echo "updatectl $*" >>{d}/calls
+[ "$(cat)" = "" ] || echo STDIN-NOT-NULL
+[ "$1" = vacuum ] && {{ rm -f {d}/half; exit 0; }}
+[ ! -e {d}/half ] || {{ echo 'Vacuum it to try installing again.'; exit 1; }}
+printf '\\033[2K\\r 10%%\\r 99%%\\033[0m\\r\\n------\\n\\nsome line\\r\\nsome line\\n'
+n=$(cat {d}/n 2>/dev/null || echo 0); echo $((n + 1)) >{d}/n
+[ $n -ge {fails} ] || {{ echo boom; : >{d}/half; exit 1; }}
+cp {d}/su.after {d}/su""",
+            "systemctl": f"""echo "systemctl $*" >>{d}/calls
+case "$*" in
+"is-enabled "*) case " {' '.join(timers)} " in *" $2 "*) echo enabled ;; *) echo disabled; exit 1 ;; esac ;;
+"-q is-active "*) {'[ ! -e %s/stopped ]' % d if delta else 'exit 3'} ;;
+"stop "*) : >{d}/stopped ;;
+esac""",
+        }
+        for name, body in stubs.items():
+            (d / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+            (d / "bin" / name).chmod(0o755)
+        sec = self.sections()["Linux.sysupdate"]
+        for path, to in (("/usr/lib/systemd/systemd-sysupdate", d / "su"), ("/run/bko", d / "run/bko")):
+            sec = sec.replace(path, str(to))
+        code = ('has() { command -v "$1" >/dev/null 2>&1; }\nsay() { echo "in-guest: $*"; }\n'
+                'step() { echo "in-guest: step: $*"; }\nif true; then\n' + sec + "\nfi\necho fell-through\n")
+        env = dict(os.environ, PATH=f"{d / 'bin'}:{os.environ['PATH']}")
+        r = subprocess.run(["sh", "-c", code], capture_output=True, text=True, env=env, input="the script")
+        calls = (d / "calls").read_text().splitlines()
+        self.assertNotIn("fell-through", r.stdout)
+        self.assertNotIn("STDIN-NOT-NULL", r.stdout)
+        return r.returncode, r.stdout, calls
+
+    def test_sysupdate_before_the_others(self):
+        t = self.TEXT
+        self.assertLess(t.index("# t2-section: Linux.sysupdate"), t.index("# t2-section: Linux.common"))
+        for needle in ("/usr/lib/sysupdate.d/*.transfer", "^IMAGE_VERSION="):      # its test: the prologue's
+            self.assertIn(needle, self.sections()["prologue"])
+
+    def test_sysupdate_a_new_version(self):
+        # the oldest went before the download; what was there may be one version, and its leftovers count for nothing
+        for before in ({"2": "", "1": "incomplete"}, {"2": ""}, {"3": "partial", "2": ""}, {"3": "pending", "2": ""}):
+            rc, out, calls = self.run_sysupdate(before, {"3": "", "2": ""}, timers=("systemd-sysupdate-update.timer",))
+            self.assertEqual(rc, 0, out)
+            was = ",".join(v for v, st in before.items() if st not in ("partial", "pending"))
+            self.assertIn(f"in-guest: step: sysupdate: version 3 installed (was {was}, now 3,2)\n", out)
+            self.assertEqual(VU.SU_NEWEST.search(out)[1], "3")
+            self.assertIn("in-guest: step: systemd-sysupdate-update.timer disabled\n", out)
+            self.assertIn("systemctl -q disable --now systemd-sysupdate-update.timer", calls)
+            self.assertEqual(calls.count("updatectl update"), 1)
+            self.assertEqual(out.count("some line"), 1)
+            self.assertNotIn(" 10%", out)          # (of a redrawn line, the last state)
+            self.assertTrue(out.endswith("in-guest: updated\n"), out)
+
+    def test_sysupdate_nothing_newer(self):
+        rc, out, _ = self.run_sysupdate({"2": "", "1": ""}, {"2": "", "1": ""})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("in-guest: sysupdate: nothing newer than 2, nothing changed\n", out)
+        self.assertEqual((VU.SU_NEWEST.search(out)[1], VU.parse_steps(out)), ("2", []))
+
+    def test_sysupdate_failures(self):
+        rc, out, calls = self.run_sysupdate({"2": "", "1": ""}, {"3": "", "2": ""}, fails=1)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("in-guest: updatectl update failed (1): again in 60 s (1 of 2): boom\n", out)
+        self.assertIn("systemctl stop kde-linux-sysupdated.socket kde-linux-sysupdated.service", calls)
+        # a half download is refused until it is vacuumed (seen 2026-12-03)
+        self.assertEqual([c for c in calls if c.startswith("updatectl")], ["updatectl update", "updatectl vacuum", "updatectl update"])
+        self.assertEqual(VU.SU_NEWEST.search(out)[1], "3")
+        rc, out, calls = self.run_sysupdate({"2": "", "1": ""}, {"3": ""}, fails=9, delta=False)
+        self.assertEqual((rc, calls.count("updatectl update")), (1, 3), out)
+        self.assertTrue(out.endswith("in-guest: updatectl update failed (1)\n"), out)
+        self.assertFalse([c for c in calls if c.startswith("systemctl stop")])
+        self.assertIsNone(VU.SU_NEWEST.search(out))
+        # an update that ends well but leaves no finished version
+        rc, out, _ = self.run_sysupdate({"2": ""}, {"3": "partial"})
+        self.assertEqual(rc, 1, out)
+
     def test_snapcore_restart_pending(self):
         rc, out, calls = self.run_snapcore(["none", "7  Doing  today at 12:00 UTC  -  Refresh snaps",
                                             "7  Wait   today at 12:00 UTC  -  Refresh snaps"])
@@ -3055,6 +3144,43 @@ class TestSnapcoreFacts(unittest.TestCase):
             with self.assertRaises(FP.NoFingerprint, msg=gone):
                 self.facts(self.LISTING.replace(gone, ""))
         self.assertEqual((FP.snap_name("pc-kernel_3908.snap"), FP.snap_name("x")), ("pc-kernel", None))
+
+
+class TestSysupdateFacts(unittest.TestCase):
+    """A systemd-sysupdate system (kde-linux.md K4): fingerprint.py's sysupdate kind, from pkgset.sh's
+    three lines, which the listing's own code makes of stub tools (an unfinished version left out)."""
+
+    LISTING = ("base pm sysupdate\nbase sysupdate-image kde-linux\nbase sysupdate-booted 202611270255\n"
+               "base sysupdate-versions 202611270255,202611240254\n")
+    DUMP = {"os": {"kernel_release": "7.2.11-arch1-1", "kernel_version": "#1 SMP"}}
+
+    def facts(self, text):
+        return FP.read_facts(self.DUMP, FP.parse_pkgset(text))
+
+    def test_boot_and_fixture(self):
+        self.assertIn("sysupdate", FP.LINUX_KINDS)
+        f = self.facts(self.LISTING)
+        self.assertEqual((f["os_kind"], f["kernel_line"]), ("sysupdate", "7.2"))
+        self.assertEqual(f["boot"], {"sysupdate:image": "kde-linux", "sysupdate:booted": "202611270255",
+                                     "sysupdate:versions": "202611270255,202611240254"})
+        self.assertEqual(f["fixture"], {"image": "202611270255"})
+        for line in self.LISTING.splitlines(True)[1:]:
+            with self.assertRaises(FP.NoFingerprint, msg=line):
+                self.facts(self.LISTING.replace(line, ""))
+
+    def test_pkgset_lists_finished_versions(self):
+        d = Path(tempfile.mkdtemp(prefix="t2-sysupdate-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        sysupdate_stub(d / "sysupdate", {"3": "partial", "2": "", "1": "incomplete"})
+        (d / "os-release").write_text('IMAGE_ID="kde-linux"\nIMAGE_VERSION="2"\n')
+        text = (TESTVM / "update" / "pkgset.sh").read_text()
+        fn = re.search(r"^pkg_sysupdate\(\) \{\n.*?^\}\n", text, re.M | re.S)[0]
+        fn = fn.replace("/usr/lib/systemd/systemd-sysupdate", str(d / "sysupdate")).replace("/etc/os-release", str(d / "os-release"))
+        lines = re.search(r"^lines\(\).*$", text, re.M)[0]
+        r = subprocess.run(["sh", "-c", f"{lines}\nfail() {{ echo \"FAIL $*\"; exit 1; }}\n{fn}pkg_sysupdate\n"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.stdout.splitlines(), ["base sysupdate-image kde-linux", "base sysupdate-booted 2",
+                                                 "base sysupdate-versions 2,1"], r.stderr)
 
 
 class TestOpenSuseNames(unittest.TestCase):
@@ -4562,6 +4688,74 @@ class TestJournal(TempDir):
         with self.assertRaises(RuntimeError):
             v.poweroff()
         self.assertEqual(order, ["journal", "poweroff"])
+
+
+def sysupdate_stub(path, versions):
+    """A systemd-sysupdate at PATH that lists VERSIONS, {V: "", "partial", "pending" or "incomplete"},
+    newest first, as `list` and `list V` with --json=short do (262.1's output on kdelinux)."""
+    one = "".join(f"""{v}) echo '{{"version":"{v}","installed":true,"partial":{str(st == "partial").lower()},"""
+                  f""""pending":{str(st in ("partial", "pending")).lower()},"incomplete":{str(st == "incomplete").lower()}}}' ;;\n"""
+                  for v, st in versions.items())
+    every = ",".join(f'"{v}"' for v in versions)
+    path.write_text("#!/bin/sh\necho 'Determining installed update sets' >&2\n[ \"$1 $2 $3\" = '--offline --json=short list' ] || exit 9\n"
+                    f"case $4 in\n'') echo '{{\"current\":\"2\",\"all\":[{every}],\"appstreamUrls\":[]}}' ;;\n{one}esac\n")
+    path.chmod(0o755)
+
+
+class TestSysupdateCheck(unittest.TestCase):
+    """systemd-sysupdate (kde-linux.md K4): after in-guest.sh's "newest V" and the reboot, V must be
+    booted and its UKI's boot counter gone."""
+
+    def check(self, answers, version="3", timeout=None):
+        calls = []
+
+        class VM:
+            def ssh(self, script, timeout, log=True):
+                calls.append(script)
+                if script.startswith(VU.SBIN + "echo \"booted="):
+                    a = answers.pop(0) if len(answers) > 1 else answers[0]
+                    return subprocess.CompletedProcess([], 255 if a is None else 0, a or "", "")
+                return subprocess.CompletedProcess([], 0, "", "")
+        g = types.SimpleNamespace(note=lambda m: None, log=types.SimpleNamespace(name="update.log"))
+        res = {}
+        with mock.patch.object(VU, "stopping", TestSnapcoreSettle.Stop()), \
+                mock.patch.object(VU, "SU_BLESS_TIMEOUT", VU.SU_BLESS_TIMEOUT if timeout is None else timeout):
+            VU.sysupdate_check(VM(), g, version, res)
+        return res, calls
+
+    def test_blessed_at_once_or_later(self):
+        res, _ = self.check(["booted=3\nuki=kde-linux_3.efi\n"])
+        self.assertEqual(res["sysupdate"], {"expected": "3", "booted": "3", "ukis": ["kde-linux_3.efi"]})
+        res, calls = self.check(["booted=3\nuki=kde-linux_3+1-1.efi\n", None, "booted=3\nuki=kde-linux_3.efi\n"])
+        self.assertEqual((len(calls), res["sysupdate"]["ukis"]), (3, ["kde-linux_3.efi"]))
+
+    def test_failures(self):
+        for answer, why in (("booted=2\nuki=kde-linux_3+0-2.efi\n", "booted version 2, not the newest installed, 3"),
+                            ("booted=3\nuki=kde-linux_3+1-1.efi\n", "still has a boot counter: kde-linux_3+1-1.efi"),
+                            ("booted=3\n", "no UKI of it is on the ESP")):
+            with self.assertRaises(VU.Failed) as e:
+                self.check([answer], timeout=0)
+            self.assertIn(why, str(e.exception))
+
+    def test_the_state_script(self):
+        s = VU.SU_STATE.replace("@V@", "202612030254")
+        self.assertNotIn("@V@", s)
+        self.assertEqual(subprocess.run(["sh", "-n"], input=s, capture_output=True, text=True).returncode, 0)
+        self.assertEqual(VU.SU_NEWEST.search("x\nin-guest: sysupdate: newest 202612030254\n")[1], "202612030254")
+
+    def test_the_state_script_runs(self):
+        d = Path(tempfile.mkdtemp(prefix="t2-sysupdate-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "os-release").write_text('IMAGE_ID=kde-linux\nIMAGE_VERSION="3"\n')
+        (d / "su").write_text("""#!/bin/sh
+echo "$4" >>%s/asked
+echo '{"version":"3","contents":[{"type":"regular-file","path":"/system/kde-linux_3.erofs"},{"type":"regular-file","path":"/boot/EFI/Linux/kde-linux_3+1-1.efi"}]}'
+""" % d)
+        (d / "su").chmod(0o755)
+        s = VU.SU_STATE.replace("@V@", "3").replace("/etc/os-release", f"{d}/os-release").replace("/usr/lib/systemd/systemd-sysupdate", f"{d}/su")
+        r = subprocess.run(["sh", "-c", s], capture_output=True, text=True)
+        self.assertEqual(r.stdout, "booted=3\nuki=kde-linux_3+1-1.efi\n", r.stderr)
+        self.assertEqual((d / "asked").read_text(), "3\n")
 
 
 class TestSnapcoreSettle(unittest.TestCase):

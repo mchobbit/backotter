@@ -607,6 +607,8 @@ class Kernels(unittest.TestCase):
                 self.assertEqual(self.k(rule, self.mga(*(f"6.18.{i}" for i in range(limit + 1)))).lines,
                                  ["more kernels than the updater keeps"])
                 continue
+            if rule == "K-uki":   # (each UKI needs its version: class Uki)
+                continue
             more = [("cmd slackware-boot", self.SLACK_OK)] if rule == "K-slackware" else []
             self.assertEqual(self.k(rule, "\n".join(f"k{i}{end}" for i in range(limit)), *more).v, "PASS", rule)
             self.assertEqual(self.k(rule, "\n".join(f"k{i}{end}" for i in range(limit + 1)), *more).v, "FAIL", rule)
@@ -1430,6 +1432,138 @@ class NewestKernel(unittest.TestCase):
         a = J.newest_kernel_lines("running 6.1.0-9\ninstalled 6.1.0-54\ninstalled 6.1.0-9".splitlines(), "K-deb")
         b = J.newest_kernel_lines("running 6.1.0-54\ninstalled 6.1.0-55\ninstalled 6.1.0-54".splitlines(), "K-deb")
         self.assertEqual(a, b)   # standing is by line
+
+
+class Uki(unittest.TestCase):
+    """K-uki (kde-linux.md K4, shared with gnome-os.md): systemd-sysupdate's versions, each an OS image
+    (a file or a partition) and a UKI on the ESP.  The shell blocks run on a fake tree."""
+
+    @staticmethod
+    def ver(v, uki="kde-linux_%s.efi", image="/system/kde-linux_%s.erofs", typ="regular-file", more=(), **kw):
+        contents = [{"type": "regular-file", "path": p} for p in more]
+        if image:
+            contents.append({"type": typ, "path": image % v if "%s" in image else image})
+        if uki:
+            contents.append({"type": "regular-file", "path": "/boot/EFI/Linux/" + (uki % v if "%s" in uki else uki)})
+        return "version " + json.dumps({"version": v, "installed": True, "partial": False, "pending": False, "contents": contents, **kw}, separators=(",", ":"))
+
+    def img(self, *lines, **kw):
+        c = checks(kernel="K-uki")
+        c.update(kw)
+        return J.judge_image(sec(("cmd kernels", "\n".join(lines))), c, POLICY, 1)["image:kernels"]
+
+    def test_image(self):
+        one = ("uki kde-linux_2.efi 2", self.ver("2", more=["/system/kde-linux_2.erofs.caibx"]))
+        ok = self.img(*one)
+        self.assertEqual((ok.v, ok.why), ("PASS", "1 UKI, each with its image"))     # one version only: an update cleared the other
+        old = ("uki kde-linux_1.efi 1", self.ver("1", incomplete=True))              # the installer's, with no .caibx
+        self.assertEqual((self.img(*one, *old).v, self.img(*one, *old).why), ("PASS", "2 UKIs, each with its image"))
+        counted = ("uki kde-linux_3+2-0.efi 3", self.ver("3", uki="kde-linux_3+2-0.efi"))
+        self.assertEqual(self.img(*one, *counted).v, "PASS")
+        self.assertEqual(self.img(*one, *old, *counted).lines, ["more kernels than the updater keeps"])
+        self.assertEqual(self.img(*one, *old, *counted, kernels_max=3).v, "PASS")
+        self.assertEqual(J.KERNELS_MAX["K-uki"], 2)
+
+    def test_image_partitions(self):
+        """GNOME OS: the version's image is a partition, whatever its path."""
+        g = ("uki gnomeos_51.2.efi 51.2", self.ver("51.2", uki="gnomeos_%s.efi", image="/dev/disk/by-partuuid/x", typ="partition"))
+        self.assertEqual(self.img(*g).v, "PASS")
+
+    def test_image_failures(self):
+        one = ("uki kde-linux_2.efi 2", self.ver("2"))
+        self.assertEqual(self.img(*one, "uki kde-linux_1.efi 1").lines, [J.UKI_STRAY])
+        self.assertEqual(self.img("uki kde-linux_2.efi 1", self.ver("2")).lines, [J.UKI_OSREL])
+        self.assertEqual(self.img("uki kde-linux_2.efi -", self.ver("2")).lines, [J.UKI_OSREL])
+        self.assertEqual(self.img(*one, self.ver("1", uki=None)).lines, [J.UKI_MISSING])
+        noimg = self.ver("2", image=None, more=["/system/kde-linux_2.erofs.caibx", "/var/lib/extensions/x_2.raw"])
+        self.assertEqual(self.img(one[0], noimg).lines, [J.UKI_NO_IMAGE])
+        # the download a cut-off update leaves (202612030254's, seen on kdelinux 2026-12-03)
+        part = self.ver("3", uki=None, image="/system/.sysupdate.partial.kde-linux_3.erofs", partial=True, pending=True)
+        self.assertEqual(self.img(*one, part).lines, [J.UKI_UNFINISHED])
+        self.assertEqual(self.img("version {}", "uki a.efi 1").lines, ["kernel unverified: systemd-sysupdate listed no versions or contents"])
+        self.assertEqual(self.img("uki a.efi 1", "version ").v, "FAIL")
+        self.assertEqual(self.img(self.ver("2")).lines, ["no kernel found"])
+        self.assertEqual(self.img("").v, "FAIL")
+
+    def after(self, *lines):
+        return J.newest_kernel_lines(list(lines), "K-uki")
+
+    def test_known_lines(self):
+        """known-lines.json's sysupdate section, against kdelinux's own update.log (vm-update --try, 2026-12-03)."""
+        with open(os.path.join(REPO, "testvm/test2/guest/known-lines.json"), encoding="utf-8") as f:
+            known = J.known_filter(json.load(f), "sysupdate")
+        def left(x):
+            return J.sweep_lines({"update": x + "\n"}, known, [])
+        for x in ("host@202612030254: \\ Installing", "host@202612030254: \u2713 Done", "in-guest: sysupdate: newest 202612030254",
+                  "in-guest: sysupdate: nothing newer than 51.2, nothing changed",
+                  "in-guest: updatectl update failed (1): again in 60 s (1 of 2): host@202612030254: \u2717 Invalid argument",
+                  "in-guest: kde-linux-sysupdated stopped for this boot: full downloads"):
+            self.assertTrue(any(p.search(J.normalize(x)) for p in known), x)
+            self.assertEqual(left(x), [], x)
+        for x in ("host@202612030254: \u2717 Invalid argument", "in-guest: updatectl update failed (1)",
+                  "in-guest: updatectl vacuum failed (1): x",
+                  "Dec 03 07:31:05 kdelinux systemd-sysupdated[932]: Job 1 failed with bus error, ignoring callback: Structure needs cleaning"):
+            self.assertFalse(any(p.search(J.normalize(x)) for p in known), x)
+
+    def test_after(self):
+        base = ["running 7.2.11-arch1-1", "installed 202612030254", "installed 202611270255", "uki-of-202611270255 kde-linux_202611270255.efi"]
+        good = base + ["booted 202612030254", "uki-of-202612030254 kde-linux_202612030254.efi"]
+        self.assertEqual(self.after(*good), [])
+        self.assertEqual(self.after(*good[:-1], "uki-of-202612030254 kde-linux_202612030254+1-1.efi"), [J.UKI_UNBLESSED])
+        self.assertEqual(self.after(*good[:-1]), [J.UKI_MISSING])
+        self.assertEqual(self.after(*base, "booted 202611270255"), [J.UKI_NOT_NEWEST])
+        self.assertEqual(self.after("booted 2", "installed 2", "unfinished 3", "uki-of-2 a_2.efi"), [J.UKI_UNFINISHED])
+        self.assertEqual(self.after("installed 2"), ["kernel unverified: no booted or installed version listed"])
+        # versions are compared, not their order or text (GNOME OS's are dotted)
+        self.assertEqual(self.after("booted 51.10", "installed 51.9", "installed 51.10", "uki-of-51.10 gnomeos_51.10.efi"), [])
+
+    def test_uki_entries_are_systemd_boots(self):
+        entries = "kde-linux_202611240254.efi\nkde-linux_202612030254+2-0.efi"
+        self.assertEqual(ld("L-sd", sec(("cmd sd-entries", entries))).v, "PASS")
+        conf = ("file /efi/loader/loader.conf", "default kde-linux_*.efi")
+        self.assertEqual(ld("L-sd", sec(("cmd sd-entries", entries), conf)).v, "PASS")
+        bad = ("file /efi/loader/loader.conf", "default gnomeos_*")
+        self.assertEqual(ld("L-sd", sec(("cmd sd-entries", entries), bad)).lines, ["loader.conf's default matches no entry"])
+
+    # --- the shell blocks, on a fake tree: /boot (the ESP) and a stub systemd-sysupdate -----------
+
+    def run_block(self, script, start, end, vs=("2", "1")):
+        with tempfile.TemporaryDirectory() as d:
+            esp = os.path.join(d, "boot/EFI/Linux")
+            os.makedirs(os.path.join(esp, "kde-linux_0.efi.extra.d"))     # a removed version's leftover
+            for v in vs:
+                with open(os.path.join(esp, f"kde-linux_{v}.efi"), "wb") as f:
+                    f.write(b"MZ\0\0\xff\nID=kde-linux\nIMAGE_VERSION=\"%s\"\nX=y\n\0\0\xfe" % v.encode())
+            with open(os.path.join(d, "os-release"), "w", encoding="utf-8") as f:
+                f.write("IMAGE_VERSION=2\n")
+            su = os.path.join(d, "su")
+            with open(su, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho note >&2\ncase $4 in\n"
+                        "'') echo '{\"current+pending\":\"3\",\"all\":[\"3\",\"2\",\"1\"]}' ;;\n"
+                        "3) echo '{\"version\":\"3\",\"installed\":true,\"partial\":true,\"pending\":true,\"contents\":[]}' ;;\n"
+                        + "".join(f"{v}) echo '{self.ver(v)[8:]}' ;;\n" for v in "21") + "esac\n")
+            os.chmod(su, 0o755)
+            with open(os.path.join(REPO, "testvm/test2/guest", script), encoding="utf-8") as f:
+                text = f.read()
+            block = text[text.index(start):]
+            block = block[:block.index(end, len(start))]
+            block = (block.replace("/usr/lib/systemd/systemd-sysupdate", su).replace("/etc/os-release", d + "/os-release")
+                     .replace("/boot/efi /efi /boot", f"{d}/boot/efi {d}/efi {d}/boot"))
+            code = "has_rule() { return 0; }\nr=7.2.11\n" + block.lstrip().removeprefix("el") + "\nfi\n"
+            return subprocess.run(["sh", "-c", code], capture_output=True, text=True, check=True).stdout.splitlines()
+
+    def test_check_image_block(self):
+        out = self.run_block("check-image.sh", "    if has_rule K-uki; then\n        for d in /boot/efi /efi /boot; do\n            [ -d \"$d/EFI/Linux\" ] || continue\n            for f in \"$d\"/EFI/Linux/*.efi; do\n                [ -f", "\n    fi\n")
+        self.assertEqual(out[:2], ["uki kde-linux_1.efi 1", "uki kde-linux_2.efi 2"])
+        self.assertEqual([x.split(None, 1)[0] for x in out[2:]], ["version"] * 3)
+        self.assertEqual(self.img(*out).lines, [J.UKI_UNFINISHED])
+        self.assertEqual(self.img(*out[:2], *out[3:]).v, "PASS")
+
+    def test_check_after_block(self):
+        out = self.run_block("check-after.sh", "    elif has_rule K-uki; then", "\n    elif ")
+        self.assertEqual(out, ["running 7.2.11", "booted 2", "unfinished 3", "installed 2", "installed 1",
+                               "uki-of-1 kde-linux_1.efi", "uki-of-2 kde-linux_2.efi"])
+        self.assertEqual(self.after(*out), [J.UKI_UNFINISHED])
 
 
 class SnapCore(unittest.TestCase):

@@ -99,7 +99,8 @@ LSM_NAMES = ("selinux-policy-targeted", "selinux-policy", "apparmor")
 # abroot: Vanilla OS, the present root's dpkg database (pkgset.sh), and its image's digest.
 # snapcore: Ubuntu Core, its snaps' revisions and modeenv's picks (pkgset.sh; snapcore_facts()).
 LINUX_KINDS = ("dpkg", "rpm", "pacman", "apk", "xbps", "eopkg", "moss", "portage", "pkgtools", "nixos", "guix", "abroot",
-               "snapcore")
+               "snapcore", "sysupdate")
+# sysupdate: KDE Linux and GNOME OS, whole OS images by systemd-sysupdate (sysupdate_facts()).
 # Ubuntu Core's modeenv keys that pkgset.sh lists (base snapcore-KEY VALUE), and the snaps
 # besides the ones those name that are its boot: snapd, which makes the boot chain and seals.
 SNAPCORE_MODEENV = ("base", "gadget", "current_kernels", "current_recovery_systems")
@@ -261,6 +262,19 @@ def snapcore_facts(f, release, ls):
     return f
 
 
+def sysupdate_facts(f, release, ls):
+    """A systemd-sysupdate system (KDE Linux, GNOME OS; docs/design/kde-linux.md): no packages.  The
+    image is its boot and storage (the kernel, initrd and tools come with a version), so the image,
+    the version booted and every version kept are the boot facts, and the booted version stands
+    for the fixture's tools, as a BSD's release does."""
+    f["kernel"] = need(release, "the kernel (os.kernel_release)")
+    f["kernel_line"] = need(major_minor(release), "the kernel line")
+    for k in ("image", "booted", "versions"):
+        f["boot"][f"sysupdate:{k}"] = need(ls.base.get(f"sysupdate-{k}"), f"sysupdate's {k}")
+    f["fixture"] = {"image": f["boot"]["sysupdate:booted"]}
+    return f
+
+
 def read_facts(dump, ls):
     """facts (less layout) of one guest: contract section 1.5's table."""
     kind = ls.kind
@@ -269,6 +283,8 @@ def read_facts(dump, ls):
     f = {"os_kind": kind, "bcachefs": None, "zfs": None, "lsm": {}, "fixture": {}, "boot": {}, "storage": {}}
     if kind == "snapcore":
         return snapcore_facts(f, release, ls)
+    if kind == "sysupdate":
+        return sysupdate_facts(f, release, ls)
     if kind in LINUX_KINDS:
         f["kernel"] = need(release, "the kernel (os.kernel_release)")
         f["kernel_line"] = need(major_minor(release), "the kernel line")

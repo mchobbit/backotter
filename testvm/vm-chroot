@@ -35,6 +35,17 @@
 # only (upper over lower), which overlayfs makes read-only.  So commands see
 # the guest's own configuration (its live fstab, users, SSH keys).
 #
+# KDE Linux (vm-mount put the btrfs top level at MOUNTPOINT): the root is
+# @system composed as the initrd composes it, in place: the version's erofs
+# image file's usr on /usr, its etc-mstack overlay on /etc (lower: the
+# image's share/factory/etc; upper and work: etc.mstack.v's, so a command's
+# writes there are the guest's; on a read-only mount the upper as a second
+# lower layer, read-only) and the top level at /system, read-only.  The
+# version is the newest with an image file, a UKI on the ESP with tries left,
+# and an /etc layer (kdelinux/version.py): the one last booted, and not an
+# update still to be booted first, whose /etc layer is made at that boot.
+# /usr is the image's, read-only: nothing installs or rebuilds here.
+#
 # For more isolation (its own /proc, hostname and process tree), use instead:
 #   sudo systemd-nspawn -D MOUNTPOINT
 
@@ -54,6 +65,38 @@ if [[ ! -e $mp/etc/fstab && ! -L $mp/etc/fstab && -d $mp/ostree/deploy ]]; then
     ostree=$(python3 "$here/ostree_paths.py" default "$mp") || die "$mp holds ostree deployments, but no default one"
     root=$mp/$ostree
 fi
+mounted=()
+added_policy=no
+cleanup() {
+    local i
+    for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do umount "${mounted[i]}" || true; done
+    # (Not `&&`: a false test last would make it, under set -e, the exit status.)
+    [[ $added_policy != yes ]] || rm -f "$root/usr/sbin/policy-rc.d"
+}
+trap cleanup EXIT
+# KDE Linux, before the checks below: they read the composed /etc and /usr.
+kdelinux=""
+if [[ ! -e $mp/etc && -d $mp/@system && -d $mp/etc.mstack.v ]]; then
+    kdelinux=$(python3 -I "$here/kdelinux/version.py" "$mp") || die "$mp is KDE Linux, but no version of it can be composed"
+    root=$mp/@system
+    mount -t erofs -o ro,X-mount.subdir=usr "$mp/kde-linux_$kdelinux.erofs" "$root/usr" ||
+        die "could not mount kde-linux_$kdelinux.erofs (erofs and loop in this host's kernel?)"
+    mounted+=("$root/usr")
+    stack=$mp/etc.mstack.v/etc_$kdelinux.mstack
+    lower=$root/usr/share/factory/etc
+    if [[ ,$(findmnt -n -o OPTIONS --mountpoint "$mp"), == *,ro,* ]]; then
+        mount -t overlay overlay -o "ro,lowerdir=$stack/rw/data:$lower,userxattr" "$root/etc"
+    else
+        mount -t overlay overlay -o "lowerdir=$lower,upperdir=$stack/rw/data,workdir=$stack/rw/work,redirect_dir=nofollow,index=off,uuid=on,metacopy=off,userxattr" "$root/etc"
+    fi
+    mounted+=("$root/etc")
+    if [[ -d $root/system ]]; then
+        mount --bind "$mp" "$root/system"
+        mounted+=("$root/system")
+        mount --make-private "$root/system"     # (or the /proc, /sys and /dev below appear in it too)
+        mount -o remount,bind,ro "$root/system"
+    fi
+fi
 # Ubuntu Core (vm-mount's snapcore mode: a tmpfs with the gadget's four
 # partitions under run/mnt): no root filesystem to enter.  The root is the
 # base snap, a squashfs file in ubuntu-data, whose / snap-bootstrap puts
@@ -61,7 +104,7 @@ fi
 if [[ ! -e $mp/etc && -f $mp/run/mnt/data/system-data/var/lib/snapd/modeenv ]]; then
     die "$mp is Ubuntu Core's four partitions (run/mnt/ubuntu-seed, ubuntu-boot, ubuntu-save, data), with no root filesystem to chroot into: its / is the base snap (run/mnt/data/system-data/var/lib/snapd/snaps/core*.snap, a squashfs) with ubuntu-data's binds, which only its boot puts together; read the partitions where they are, or boot the guest"
 fi
-[[ -e $root/etc/fstab || -L $root/etc/fstab ]] || die "$mp does not look like a mounted guest (run vm-mount first)"
+[[ -n $kdelinux || -e $root/etc/fstab || -L $root/etc/fstab ]] || die "$mp does not look like a mounted guest (run vm-mount first)"
 # The guest's machine, from its /bin/sh's ELF header (its links followed
 # inside the guest), against this host's: x86_64 62, aarch64 183.
 guest_machine=$(python3 -I -B -c '
@@ -91,15 +134,6 @@ if [[ -z $ostree && -f $mp/usr/share/abroot/abroot.json ]]; then
 fi
 [[ $# -gt 0 ]] || set -- /bin/bash --login
 
-mounted=()
-added_policy=no
-cleanup() {
-    local i
-    for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do umount "${mounted[i]}" || true; done
-    # (Not `&&`: a false test last would make it, under set -e, the exit status.)
-    [[ $added_policy != yes ]] || rm -f "$root/usr/sbin/policy-rc.d"
-}
-trap cleanup EXIT
 if [[ -n $ostree ]]; then
     # What vm-mount mounted, before anything here is.
     pending=()

@@ -130,6 +130,28 @@ pkg_snapcore() {
         echo "base snapcore-$k $v"
     done
 }
+# systemd-sysupdate (KDE Linux, GNOME OS; docs/design/kde-linux.md): no
+# packages; the OS image is the unit.  The image's name, the version booted
+# and every version installed (newest first; not one whose download isn't
+# finished, partial or pending, which list names too), as
+# "base sysupdate-KEY VALUE".
+pkg_sysupdate() {
+    x=$(sed -n 's/^IMAGE_ID=//p' /etc/os-release | tr -d '"')
+    echo "base sysupdate-image ${x:--}"
+    x=$(sed -n 's/^IMAGE_VERSION=//p' /etc/os-release | tr -d '"')
+    [ -n "$x" ] || fail "no IMAGE_VERSION in /etc/os-release"
+    echo "base sysupdate-booted $x"
+    x=$(/usr/lib/systemd/systemd-sysupdate --offline --json=short list 2>/dev/null </dev/null) || fail "systemd-sysupdate list failed"
+    vs=
+    for x in $(lines "$x" | sed -n 's/.*"all":\[\([^]]*\)\].*/\1/p' | tr -d '" ' | tr , ' '); do
+        case $(/usr/lib/systemd/systemd-sysupdate --offline --json=short list "$x" 2>/dev/null </dev/null) in
+        *'"partial":true'* | *'"pending":true'*) ;;
+        *'"installed":true'*) vs=$vs${vs:+,}$x ;;
+        esac
+    done
+    [ -n "$vs" ] || fail "systemd-sysupdate lists no version installed"
+    echo "base sysupdate-versions $vs"
+}
 
 listing() {
     if [ -e /etc/NIXOS ]; then
@@ -159,6 +181,13 @@ listing() {
     if [ "$(uname)" = Linux ] && [ -f /var/lib/snapd/modeenv ] && grep -qs '^ID=ubuntu-core$' /etc/os-release && has snap; then
         echo "base pm snapcore"
         pkg_snapcore
+        return
+    fi
+    # A sysupdate system, before the rest: the tools an image holds install nothing.
+    if [ "$(uname)" = Linux ] && has updatectl && grep -qs '^IMAGE_VERSION=' /etc/os-release &&
+        grep -qsE '^PathRelativeTo=(boot|esp|xbootldr)' /etc/sysupdate.d/*.transfer /usr/lib/sysupdate.d/*.transfer; then
+        echo "base pm sysupdate"
+        pkg_sysupdate
         return
     fi
     case $(uname) in

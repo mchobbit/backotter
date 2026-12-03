@@ -1078,6 +1078,81 @@ fn systemd_boot_through_shim_keeps_the_esp() {
     assert!(t.contains(r#"[ ! -d /etc/kernel ] || set -- /etc/kernel; setfiles "$f" /boot /var/log/bko-holt "$@";"#), "{t}");
 }
 
+/// Pop!_OS (systemd-boot and kernelstub, no shim): its loader.conf's `default
+/// Pop_OS-current` came back with the ESP, and only `bootctl install`, which
+/// leaves a loader.conf that's there alone (systemd's `install_loader_config`),
+/// is run on it.  No other command from the boot stage on names loader.conf,
+/// the loader directory or kernelstub, nor /boot/efi but for the `SELinux`
+/// label of its mount point.  (What runs inside a command isn't seen here:
+/// `bko-holt rewrite` with `--reformat`, which edits the entries and not
+/// loader.conf, and the restored system's own initramfs hooks, kernelstub's.)
+#[test]
+fn pop_boot_stage_leaves_loader_conf_alone() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pop24/src.json"
+    ))
+    .unwrap();
+    let v = crate::json::parse(&j).unwrap();
+    assert_eq!(
+        v.at(&["boot", "systemd_boot", "loader_conf", "default"])
+            .and_then(Value::as_str),
+        Some("Pop_OS-current"),
+        "the corpus changed"
+    );
+    for extra in [
+        &[][..],
+        &["--removable"],
+        &["--no-nvram"],
+        &["--reformat", "/=xfs"],
+    ] {
+        let b = built_from(&j, extra);
+        assert!(b.problems.is_empty(), "{extra:?}: {:?}", b.problems);
+        let cmds: Vec<&Cmd> = b
+            .stage(Stage::Boot)
+            .iter()
+            .chain(b.stage(Stage::Close))
+            .collect();
+        let bootctl: Vec<&[String]> = cmds
+            .iter()
+            .filter(|c| c.shell().contains("bootctl"))
+            .map(|c| c.argv.as_slice())
+            .collect();
+        assert_eq!(
+            bootctl,
+            [[
+                "chroot",
+                "/mnt/bko-target",
+                "bootctl",
+                "install",
+                "--no-variables"
+            ]],
+            "{extra:?}"
+        );
+        let mut named: Vec<&Cmd> = Vec::new();
+        for c in cmds {
+            let s = c.shell().to_ascii_lowercase();
+            assert!(
+                !["loader.conf", "loader/", "/loader", "kernelstub"]
+                    .iter()
+                    .any(|x| s.contains(x)),
+                "{extra:?}: {s}"
+            );
+            assert!(c.write.is_none(), "{extra:?}: {s}");
+            if s.contains("boot/efi") {
+                named.push(c);
+            }
+        }
+        assert!(
+            named.len() == 1
+                && named[0].argv[4].starts_with(SELINUX_SETFILES_GATE)
+                && named[0].argv[4].contains(r#"setfiles -r "$r" "$f" "$r"/boot/efi; "#),
+            "{extra:?}: {}",
+            named.iter().map(|c| c.shell()).collect::<String>()
+        );
+    }
+}
+
 /// The mount points the mount stage made, hidden from the restore under
 /// their mounts (`BackShot1`, Leap 16: `unlabeled_t` /usr/local and /var at
 /// early boot): each filesystem holding some is bound alone under

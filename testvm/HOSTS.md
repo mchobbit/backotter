@@ -324,8 +324,11 @@ share it):
 
 Four, not five or six, on the big hosts: five jobs would leave 5 GiB of the pool
 for everything else, and Cinqcent was held for swap-out the day this was set.
-Two on the M900s: three would take the whole pool. Cage is the host to watch:
-its SN770 has dropped off PCIe under heavy I/O.
+Two on the M900s: three would take the whole pool. Cage and Copland are the
+hosts to watch: each one's SN770 dropped off PCIe in the M.2 slot at 04:00.0
+(Cage twice on 2026-11-17, once under heavy I/O; Copland on 2026-12-03, under
+the janitor's light reads) and has been in the other slot, 01:00.0, since that
+day.  Czerny's P310 is in 04:00.0.
 
 Since 2026-11-24 the pool no longer loses the whole tmpfs: it is MemTotal less
 the ARC's GiB, `base_gib` and the RAM disk reserved (or written), and each job

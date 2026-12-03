@@ -74,6 +74,16 @@ class Table(unittest.TestCase):
         self.assertEqual(set(S.others()) & set(S.ALPINE_SOURCES + S.GUIX_SOURCES), set())
         self.assertEqual(list(S.others()), sorted(S.others()))
 
+    def test_sculpt_is_built_and_read_offline(self):
+        c = S.classify("sculpt2610")
+        self.assertTrue(c.built, c)
+        self.assertIn("read off it (sculpt)", c.why)
+        self.assertIn("sculpt2610", S.others())
+        self.assertFalse(S.uefi("sculpt2610"))             # BIOS: no tier 2
+        self.assertTrue(S.offline("sculpt2610"))
+        self.assertEqual([g for g in S.built() if S.offline(g)], ["sculpt2610"])
+        self.assertFalse(S.offline("alpine324-lvm"))       # (no corpus dump of its own)
+
     def test_uefi_as_before_for_alpine_and_guix(self):
         self.assertEqual({s for s in S.ALPINE_SOURCES + S.GUIX_SOURCES if S.uefi(s)},
                          {"alpine324-uefi", "alpine324-lvm", "alpine324-luks", "guix15"})

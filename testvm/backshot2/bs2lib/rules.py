@@ -50,7 +50,7 @@ def rule1(drifted, planted=None):
     """PLANTED: {mount point: (bytes, files)} that content drift adds."""
     out = []
     planted = planted or {}
-    mounts = dumpx.storage(drifted).get("mounts") or []
+    mounts = dumpx.mounts(drifted)
     for dev, c in dumpx.filesystems(drifted):
         if c.get("type") == "swap":
             continue

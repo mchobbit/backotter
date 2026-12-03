@@ -156,7 +156,7 @@ def srv_mount(dump, path=None):
     if path is None:
         from . import families
         path = families.hooks(None, dump).srv_dir(dump)
-    ms = sorted((m for m in dumpx.storage(dump).get("mounts") or []
+    ms = sorted((m for m in dumpx.mounts(dump)
                  if (path + "/").startswith(str(m.get("target") or "").rstrip("/") + "/")), key=lambda m: len(m["target"]))
     return ms[-1] if ms else None
 

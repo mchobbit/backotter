@@ -21,8 +21,8 @@ most specific match for every corpus dump of a built OS.
   every trait that matches.  The generator, the rules, the tables, rule 3's
   texts, the sweep and tier 0 call only this; generate() makes it once per
   case.
-- PLANNED: what isn't built, by the dump's OS (os.family, or os.id for
-  Sculpt OS), with the piece that builds it.  skipped(source, dump) names
+- PLANNED: what isn't built, by the dump's OS (os.family, or os.id), with
+  the piece that builds it.  skipped(source, dump) names
   that piece for a source with no family (A9's SKIPPED).  A lane that adds
   its family drops its row here in the same commit.
 """
@@ -32,12 +32,12 @@ import pkgutil
 from dataclasses import dataclass, field
 
 from .. import tables as T
-from .base import Family, Module, Quirk, Trait  # noqa: F401  (the interface, re-exported)
+from .base import Family, Module, Quirk, Trait, without_option  # noqa: F401  (the interface, re-exported)
 
 PLANNED = {
     "freebsd": "A4", "openbsd": "A4", "netbsd": "A4", "dragonfly": "A4",
     "illumos": "A5",
-    "haiku": "A6", "redox": "A6", "sculpt": "A6",
+    "haiku": "A6", "redox": "A6",
 }
 
 
@@ -140,6 +140,7 @@ class Hooks:
     known: dict = field(default_factory=dict)
     steers: tuple = ()
     sweeps: tuple = ()
+    grow_only: bool = False
     tier0: str = "chroot"
 
     @property
@@ -204,7 +205,7 @@ class Hooks:
     def sweep(self, dump, opts):
         for f in self.sweeps:
             opts = f(dump, opts)
-        return opts
+        return without_option(opts, "--fit-largest") if self.grow_only else opts
 
 
 def _matching(reg, source, dump):
@@ -261,6 +262,7 @@ def merge(fam, traits):
         known=known,
         steers=tuple(m.steer for m in mods if m.steer),
         sweeps=tuple(m.sweep for m in mods if m.sweep),
+        grow_only=any(m.grow_only for m in mods),
         tier0=fam.tier0 if fam else "plan",
     )
 

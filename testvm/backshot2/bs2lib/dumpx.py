@@ -212,6 +212,17 @@ def filesystems(d):
     return out
 
 
+def mounts(d):
+    """D's mounts; for a system read off its disks (os.read_offline: Sculpt OS),
+    which records none, what the dump's made-up fstab says is mounted where."""
+    st = storage(d)
+    ms = st.get("mounts") or []
+    if ms or not (d.get("os") or {}).get("read_offline"):
+        return ms
+    return [{"target": e.get("file"), "device": e.get("resolves_to"), "fstype": e.get("type")}
+            for e in st.get("fstab") or [] if e.get("made_up") and e.get("resolves_to") and str(e.get("file") or "").startswith("/")]
+
+
 def mount_of(d, dev):
     """The mounts of DEV (by its kernel name)."""
     return [m for m in storage(d).get("mounts") or [] if m.get("device") == dev["name"]]

@@ -2,9 +2,10 @@
 
 2026-11-14. Plan agreed with the user in conversation.
 Revised the same day: parallel lanes, and the word runs early.
-**Status (2026-11-25):** A0, A1 and the Linux lane (A2, A7, A9) built; A3-A6
-and A8 not.  `bs2 BackShot2All` runs 54 Linux sources and lists 40 sources
-and tier 3 as SKIPPED: PARTIAL PASS at best ("The Linux lane, built" below).
+**Status (2026-11-25; Sculpt OS 2026-12-03):** A0, A1 and the Linux lane (A2,
+A7, A9) built, and Sculpt OS of A6 ("Sculpt OS, built" below); A3-A5, A6's
+Haiku and Redox, and A8 not.  `bs2 BackShot2All` runs 54 Linux sources and
+Sculpt OS and lists the other sources and tier 3 as SKIPPED: PARTIAL PASS at best ("The Linux lane, built" below).
 Since 2026-11-25 a space preflight, leaner tools and slimmed big sources
 ("Room, slimming and placement" below): vanilla3 is off the SSD lane, and
 `plan` says ~7.8 h on six hosts.  The first full run (bs2all-20261125-120413)
@@ -211,7 +212,7 @@ as everywhere.
 | A3 | ZFS, md and multi-disk drift, shared by Linux, BSD and illumos: ashift, vdev partitions placed and sized, md metadata version and offsets, per-disk targets, member placement. Rule 3 for pool and array names | 2 d |
 | A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) | 4 d |
 | A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3 | 1.5 d |
-| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 | 1.5 d |
+| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku and Redox not) | 1.5 d |
 | A7 | Content recipes per filesystem | 1 d |
 | A8 | B10: tier 3 glue, a case onto the Thinkpad through backshot1. Copy the library runs' `layout.json` and repositories from mybig512 to a host | 0.75 d |
 | A9 | The `BackShot2All` word, its `plan`, SKIPPED families (naming the unbuilt piece) and PARTIAL PASS, its report | 0.5 d |
@@ -296,7 +297,7 @@ run and its fix cycle, which is half a day to a day of wall clock.
 | A3 | 2 d | ~3 h / 1 d: big multi-disk guests, wear budgets |
 | A4 | 4 d | ~4 h / 1-1.5 d: tier 0 in a booted guest is new code |
 | A5 | 1.5 d | ~2 h / 0.5 d, after A3's zfs trait |
-| A6 | 1.5 d | ~2 h / 0.5 d |
+| A6 | 1.5 d | ~2 h / 0.5 d (Sculpt OS built 2026-12-03) |
 | A8 | 0.75 d | ~2 h / 0.5 d, plus the user's go-ahead to wipe the Thinkpad |
 
 All six in parallel: about 1.5 days of wall clock to the first full
@@ -316,7 +317,8 @@ says how it works; in short:
   -enc), A4 14, A5 4, A6 3, A8 2 (the realworld dumps), later 2
   (guix15-luks, LUKS1; uc24-fde); since 2026-12-02 A3 16 and later 3, with
   guix15-zfs (its /home and /data pool) and guix15-lvm (LVM on LUKS1),
-  docs/design/guix.md "guix15-lvm and guix15-zfs".  UEFI from the dump; seconds a case
+  docs/design/guix.md "guix15-lvm and guix15-zfs"; since 2026-12-03 55 built
+  and A6 2 (haiku6, redox).  UEFI from the dump; seconds a case
   measured for Alpine and Guix, else 0.7 of HoltTest1's (est.).  vanilla3,
   over every RAM ceiling, runs on `/bkoscratch` (`--reserve-ssd`, `HT_RAM=0`)
   on the `holt_disk_mode` hosts only, one SSD case at a time per host
@@ -431,6 +433,42 @@ The next run needs the bs2all-wt tree and planner rebuilt from current main
 and bko-holt rebuilt (a98cd58's message); every source re-prepares once and
 each host rebuilds its saved rescuer once (7007cfe's `multidevs=remap`).
 
+### Sculpt OS, built (2026-12-03)
+
+A6's first family: `families/sculpt.py`, the guest sculpt2610 (BIOS, so no
+tier 2; tier 0 the plan and its invariants).  Haiku and Redox stay PLANNED.
+
+- **What goes back byte for byte** (load writes the dump's copies; nothing
+  regenerates a boot loader) is what rule 3 pins: the MBR's boot.img and
+  core.img's first sector name core.img's sectors by LBA, so BIOSBOOT keeps
+  its start; the ESP's grub.cfg sets `root=($disc,3)`, so GENODE keeps its
+  number, and the ESP its size.  Found on hand-made disks booted by
+  sculpt-check.sh with no bko-holt (21 layouts, Chopin): BIOSBOOT 8 sectors
+  on, and GENODE as partition 7, don't boot; BIOSBOOT or the ESP under any
+  number, either of ESP and GENODE moved (by odd sectors too), 1 GiB to
+  20 GiB disks, and every ext2 geometry drawn, do.  (GENODE before the ESP
+  boots too; rule 3 doesn't reorder a partition named by number, so it isn't
+  drawn.)
+- **Drawn:** `gap_before`, `align`, `renumber`, `resize`, `ext4_geometry`
+  (GENODE's ext2; never 128-byte inodes, which hold no nanoseconds),
+  `target_size` (bigger only), content on GENODE (`ext-1-32bit`),
+  `--snapshot`, and its own `disk_size`: the layout's disk smaller or bigger,
+  its GPT's end with it, GENODE to the new end or as it was.  That is the
+  smaller disk: load refuses a target smaller than the layout's disk, and
+  `--fit-largest`, for this family (`grow_only`).
+- **Tier 1** runs through `bs2-offline.sh`, not ht1.sh (nothing in Sculpt
+  runs bko-holt): ht1-offline.sh's round trip on a case, with a backup of
+  its own per case (37 MB) from a raw copy the content is planted in.
+  Verdict: fsmeta, the deep tree, the restored disk's boot by
+  sculpt-check.sh, its dump against the drifted layout.
+- **Measured** (Czerny, 2026-12-03, bs2-sculpt-20261203): tier 0
+  1,000 of 1,000 PASS (43.5 s, all distinct); tier 1 20 of 20 PASS on the
+  first attempt, 84 to 103 s each (mean 90), RAM disk and memory peaks at
+  most 0.6 GiB: 0 fsmeta differences, 0 dump differences, every
+  restored disk booted to the Leitzentrale. 16 of the 20 had content
+  planted, one `--snapshot`. Guest generation 45d40f6a (build 2026-10-30,
+  from a pinned copy), bko-holt 3b5c4485869d, rustic-bko rel16.
+
 ## The family interface (A1)
 
 Fixed by A1, 2026-11-14. Each later lane is briefed from this section: a
@@ -481,6 +519,7 @@ the table: there is no list to edit.
 | `recipes`, `fs_can`, `content(dump, fstype)` | content drift: recipes added to `content.RECIPES`, what each filesystem can hold, and the recipe this source draws (None: no content drift) | the family's `content`; recipes and `fs_can` added |
 | `known`, `steer(dump, drifted, edits, opts)` | its known findings (`{"fail-NNN": why}`) and how its draws steer around them (as `generate.KNOWN`) | all |
 | `sweep(dump, opts)` | load's options this source can take (`--removable` where its loader has it) | in turn |
+| `grow_only` | load refuses `--fit-largest` for the layout whole: a drawn target is never smaller, the flag never drawn (Sculpt OS) | any |
 | `tier0` | `chroot` (dry runs in a chroot of the source's root), `guest` (in one booted source guest, batched: A4-A6), `plan` (load plan and invariants only) | the family's |
 
 **Rules for lanes.**

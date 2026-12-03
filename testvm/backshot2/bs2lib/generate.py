@@ -452,7 +452,7 @@ def generate(source_name, source_gen, dump, seed, caps=None, n_edits=None, with_
         by = logu(rng, 1, dk["size_bytes"] // ss // 4) * ss
         if rng.random() < 0.5:
             by = (by // MIB) * MIB or ss
-        if rng.random() < 0.6:
+        if rng.random() < 0.6 and not h.grow_only:
             by = -by
         e = E.build(d, "target_size", {"disk": dk["name"], "by_bytes": by})
         t2 = dict(targets)

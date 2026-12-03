@@ -79,8 +79,11 @@ PLANNED_GUESTS = {
     "hardenedbsd15-zfs": "A4",
     "netbsd11": "A4", "openbsd8": "A4", "omnios58": "A5", "omnios58-mirror": "A5",
     "omnios60": "A5", "omnios60-mirror": "A5",
-    "haiku6": "A6", "redox": "A6", "sculpt2610": "A6",
+    "haiku6": "A6", "redox": "A6",
 }
+
+# The non-Linux corpus guests with a family: it, and its traits.
+BUILT_GUESTS = {"sculpt2610": ("sculpt", [])}
 
 
 class Fake:
@@ -109,6 +112,8 @@ class TestRegistry(unittest.TestCase):
             fam = F.family_of(g, d)
             if F.os_key(d) == "linux":
                 self.assertIsNotNone(fam, g)
+            elif g in BUILT_GUESTS:
+                self.assertEqual((fam.name, [t.name for t in F.traits_of(g, d)]), BUILT_GUESTS[g], g)
             else:
                 self.assertIsNone(fam, g)
 
@@ -121,12 +126,12 @@ class TestRegistry(unittest.TestCase):
         self.assertGreaterEqual(len(got), 40)
 
     def test_planned_for_the_rest(self):
-        got = {g: F.skipped(g, K.dump(g)) for g in K.guests() if F.os_key(K.dump(g)) != "linux"}
+        got = {g: F.skipped(g, K.dump(g)) for g in K.guests() if F.os_key(K.dump(g)) != "linux" and g not in BUILT_GUESTS}
         self.assertEqual({g: v for g, v in got.items() if g in PLANNED_GUESTS}, {g: v for g, v in PLANNED_GUESTS.items() if g in got})
         self.assertGreaterEqual(len(got), 15)
         self.assertTrue(set(got.values()) <= set(F.PLANNED.values()), got)
         self.assertEqual(set(F.PLANNED.values()), {"A4", "A5", "A6"})
-        for g in K.linux_guests():
+        for g in K.linux_guests() + sorted(BUILT_GUESTS):
             self.assertIsNone(F.skipped(g, K.dump(g)))
 
     def test_refuses_two_modules_of_a_name(self):

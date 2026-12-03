@@ -92,7 +92,7 @@ class Skipped(unittest.TestCase):
         by = dict(AR.groups(sk))
         self.assertIn("freebsd15", [x["name"] for x in by["A4"]])
         self.assertIn("omnios58", [x["name"] for x in by["A5"]])
-        self.assertIn("haiku6", [x["name"] for x in by["A6"]])
+        self.assertEqual([x["name"] for x in by["A6"]], ["haiku6", "redox"])   # (Sculpt OS is built)
         self.assertIn("ubuntu26-zfs", [x["name"] for x in by["A3"]])
         self.assertIn("guix15-luks", [x["name"] for x in by["later"]])
         text = "\n".join(AR.skipped_words(sk))

@@ -14,7 +14,7 @@ rules, and tried only if valid: a shrink never makes an INVALID case.
 STILL_FAILS(case) -> bool runs it (tier 0 in-process; tier 1 or 2 in a VM).
 """
 
-from . import content as CT, dumpx, edits as E, fitcalc, rules
+from . import content as CT, dumpx, edits as E, families, fitcalc, rules
 from .geometry import Invalid
 
 PARAMS_SKIP = ("op", "sets", "by_extents")
@@ -144,7 +144,7 @@ class Shrinker:
         while changed and self.runs < self.budget:
             changed = False
             for i, e in enumerate(best["edits"]):
-                op = E.OPS[e["op"]]
+                op = E.OPS.get(e["op"]) or families.edit_op(e["op"])
                 for f in op.numeric:
                     if f not in e:
                         continue

@@ -69,6 +69,8 @@ class Module:
     known       {"fail-NNN": why}: known findings its steer avoids
     steer       steer(dump, drifted, edits, opts) -> opts
     sweep       sweep(dump, opts) -> opts: load's options this source can take
+    grow_only   True: load refuses --fit-largest for this layout whole, so a drawn
+                target is never smaller than the layout's disk and the flag is never drawn
     tier0       "chroot" (dry runs in a chroot of the source's root), "guest" (in one
                 booted source guest, batched: A4-A6), "plan" (load plan and invariants
                 only); the family's only
@@ -93,6 +95,7 @@ class Module:
     known: dict = field(default_factory=dict)
     steer: Optional[Callable] = None
     sweep: Optional[Callable] = None
+    grow_only: bool = False
     tier0: str = "chroot"
 
 

@@ -38,6 +38,10 @@ import subprocess
 PREP_VERSION = 2
 # What made a preparation's records, by path under testvm/.
 DRIVERS = ("holttest1d/ht1.sh", "holttest1d/ht1-lib.sh", "backshot2/ht1-bs2.sh", "vm-run", "vm-mount", "compare/fsmeta.py")
+# The same for a source read off its disks (sources.offline(): Sculpt OS), and what its
+# preparation must hold: bs2-offline.sh makes it, and its cases boot and back up as that does.
+OFFLINE_DRIVERS = ("backshot2/bs2-offline.sh", "holttest1d/ht1-lib.sh", "sculpt-check.sh", "vm-run", "compare/fsmeta.py")
+OFFLINE_PREP_FILES = ("dumps/src.json", "logs/source-check.log")
 # The rescuer's saved state: its own format, and what makes and resumes it.
 # 2: the tools ht1.sh's setup would install (ht1-bs2.sh BS2_RS_TOOLS) installed
 # in it at the save, their debs in the key (2026-11-30, BackShot2 RAM cut B).
@@ -50,6 +54,18 @@ PREP_FILES = ("dumps/src.json", "logs/source-bootstate.txt", "logs/source-health
 BACKUP_FILES = ("backup/repo/config", "backup/repo-password", "src-meta.json.zst", "bs2-snapshots.json")
 # A file of BACKUP_FILES that an older preparation holds under another name.
 OLD_NAMES = {"src-meta.json.zst": "src-meta.json"}
+
+
+def drivers(source):
+    """What makes SOURCE's preparation, by path under testvm/."""
+    from . import sources
+    return OFFLINE_DRIVERS if sources.offline(source) else DRIVERS
+
+
+def prep_files(source):
+    """What SOURCE's preparation must hold besides its src-I.qcow2."""
+    from . import sources
+    return OFFLINE_PREP_FILES if sources.offline(source) else PREP_FILES
 
 
 def has_file(prep_dir, f):
@@ -103,7 +119,7 @@ def fields_now(testvm, vms, source, gen, holt_sha):
     """What a preparation is keyed to, as it is now."""
     fw, imgs = vm_options(vms, source)
     return {"version": PREP_VERSION, "source": source, "gen": gen, "holt": holt_sha,
-            "drivers": {p: sha256_file(os.path.join(testvm, p)) for p in DRIVERS},
+            "drivers": {p: sha256_file(os.path.join(testvm, p)) for p in drivers(source)},
             "options": fw, "images": {p: stamp(p) for p in imgs}, "disks": len(imgs)}
 
 
@@ -130,7 +146,7 @@ def source_stale(saved, now, tier=1, prep_dir=None):
     if tier == 2 and "--uefi" in (now.get("options") or []) and "--no-secure-boot" not in now["options"]:
         why.append("tier 2 boots this source with --no-secure-boot; the preparation booted it with Secure Boot on")
     if prep_dir:
-        need = list(PREP_FILES) + [f"src-{i}.qcow2" for i in range(int(saved.get("disks") or 0))]
+        need = list(prep_files(now.get("source"))) + [f"src-{i}.qcow2" for i in range(int(saved.get("disks") or 0))]
         why += [f"the preparation has no {f}" for f in need if not os.path.exists(os.path.join(prep_dir, f))]
     return why
 

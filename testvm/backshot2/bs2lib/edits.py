@@ -276,12 +276,14 @@ def movable(d, dk, p):
 
 def _moved(d, dk, moves):
     """The sets for partitions that moved (number -> new start): a FAT's
-    hidden sectors are its start, as mkfs.fat records."""
+    hidden sectors are its start, as mkfs.fat records.  (Not one the dump
+    keeps byte for byte, esp_image, Sculpt OS's: its boot sector goes back as
+    it was.)"""
     sets = {}
     for num, start in moves.items():
         p = dumpx.part(dk, num)
         c = p.get("content") or {}
-        if c.get("type") == "vfat" and "hidden_sectors" in c:
+        if c.get("type") == "vfat" and "hidden_sectors" in c and "esp_image" not in p:
             sets[p["name"]] = {"content": {"hidden_sectors": start}}
     return sets
 

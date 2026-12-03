@@ -358,6 +358,7 @@ load itself.
 | ledger | `bs2lib/ledger.py`: Test2's ledger, family `bs2` |
 | A1 the family interface (BackShot2All) | `bs2lib/families/` (registry `__init__.py`, `base.py`, one module per family or trait); `tests/test_families.py` (registry, goldens `tests/golden/FAMILY.json`, smoke over every Linux corpus dump), `tests/test_family_*.py` |
 | A2 every built Linux source at tiers 1 and 2 | `bs2lib/sources.py` (the source table), `bs2lib/room.py` (`scratch()`: RAM or SSD), bs2-host's queue (the SSD lane), `tests/test_bs2_sources.py`, `tests/test_bs2_placement.py` |
+| A6 Sculpt OS (Haiku and Redox not built) | `bs2lib/families/sculpt.py`, `bs2-offline.sh` (its preparation and tier 1), `tests/test_family_sculpt.py` |
 | A7 content recipes per filesystem | `bs2lib/content.py`, `bs2lib/families/linux.py` `choose()`, `tests/test_family_content.py` |
 | A9 the BackShot2All word | `bs2` (`BackShot2All`), `bs2lib/allrun.py` (counts, SKIPPED, report, verdict), `tests/test_bs2_all.py` |
 | Slimming the big sources | `bs2lib/slim.py` (which, the step's script, slim.json), `slim-sizes.tsv` (their room), bs2-host's `prepare_with_ht1()` and `slim_own_boot()`, `tests/test_bs2_slim.py` |
@@ -394,8 +395,8 @@ Alpine and Guix have their own) and where `/srv` really is (`srv(dump)`:
 ABRoot's content lands in `/var/srv`),
 the sweep, the steer around known findings (`fail-003`'s for Alpine and
 every upstream UEFI GRUB, which runs only while `generate.KNOWN` names it:
-fixed since GENERATOR 5), and tier 0's mode (`chroot`; NixOS `plan`).  A
-source with no family (the BSDs, illumos, Haiku, Redox, Sculpt OS) is
+fixed since GENERATOR 5), and tier 0's mode (`chroot`; NixOS and Sculpt OS `plan`).  A
+source with no family (the BSDs, illumos, Haiku, Redox) is
 `families.skipped()`: `PLANNED` names the piece that builds it.  Through
 `GENERATOR` 2, Alpine's cases were byte-identical to those drawn before the
 interface (`tests/golden/alpine.json`); each family's golden is rewritten
@@ -471,17 +472,31 @@ spare LVs, which load's lvcreate sizes and places itself).  A guest new to
 the corpus joins its family's golden as one more entry under `guests` and
 `dumps`, drawn by the same `GENERATOR`, the others' left as they were.
 
+**Sculpt OS** (`sculpt2610`, `families/sculpt.py`, 2026-12-03) is the one
+family that isn't Linux.  bko-holt reads it off its disks, so its
+preparation and its tier 1 cases run through `bs2-offline.sh`, not `ht1.sh`
+(`tier1.driver()`, by `sources.offline()`: the dump's `os.read_offline`): the
+same write path (ht1-lib.sh), the same phases, env and verdict, but no SSH
+into the source or the restored system.  The source is dumped by `bko-holt
+dump --disk` in the rescuer and checked by `sculpt-check.sh`; the case
+always backs up its own tree (37 MB; `prep_shared()` is None), from a raw
+copy of the disk that the content drift is planted in; the restored disk's
+files, its boot (`sculpt-check.sh`) and its dump are judged.  There is no
+saved rescuer state and no zram target.  What it draws, what it pins and why
+are the module's docstring; `docs/design/bs2-all.md` "Sculpt OS, built" has
+the boots behind the pins.
+
 ## BackShot2All
 
-`docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane) are
-built, A3-A6 and A8 not.
+`docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane) and
+A6's Sculpt OS are built, A3-A5, A6's Haiku and Redox, and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 54, every one-disk Linux source with a
-family, not ZFS or md) or SKIPPED with the piece that builds it: A3 (ZFS,
+says "built" (bs2 runs it: today 55, every one-disk Linux source with a
+family, not ZFS or md, and Sculpt OS) or SKIPPED with the piece that builds it: A3 (ZFS,
 md, more than one disk: derived from the dump), A4 (the BSDs), A5
-(illumos), A6 (Haiku, Redox, Sculpt OS), A8 (BackShot1's real machines),
+(illumos), A6 (Haiku, Redox), A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
 of BackShot2 written for PCLinuxOS yet; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that

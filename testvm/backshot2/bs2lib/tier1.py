@@ -1,5 +1,6 @@
 """Tiers 1 and 2 (backshot2.md, "Tiers"): one case through HoltTest1's
-driver, ht1.sh, with HT_VARIANT=bs2 (testvm/backshot2/ht1-bs2.sh).  Run as
+driver, ht1.sh, with HT_VARIANT=bs2 (testvm/backshot2/ht1-bs2.sh), or, for a
+source bko-holt reads off its disks, through bs2-offline.sh.  Run as
 root under a cmp-run.sh --reserve (bs2-host tier1 does it from the queue).
 
 ht1.sh's work goes in /mnt/bko-ram/backshot2/RUN/CASE and ends in
@@ -27,7 +28,7 @@ import re
 import subprocess
 import time
 
-from . import case as C, ledger as L
+from . import case as C, ledger as L, sources as SRC
 
 HARNESS = [r"^FAIL source boots", r"^FAIL rescuer boots", r"^FAIL rescuer setup", r"rescue image:", r"over its reservation",
            r"^FAIL mount the source", r"^FAIL rustic-bko init", r"the pin changed", r"^FAIL fsmeta record", r"bs2-host apply",
@@ -116,6 +117,12 @@ def env_of(scratch, root):
     return {"HT_WORK": "/mnt/bko-ram/backshot2"}
 
 
+def driver(source, testvm, here):
+    """What runs SOURCE's phases: HoltTest1's ht1.sh, with ht1-bs2.sh's hooks, or
+    bs2-offline.sh for a source read off its disks (sources.offline())."""
+    return os.path.join(here, "bs2-offline.sh") if SRC.offline(source) else os.path.join(testvm, "holttest1d", "ht1.sh")
+
+
 def run_once(case, name, source, tier, run, port, here, testvm, root, holt, scratch="ram"):
     cdir = f"{root}/runs/{run}/cases"
     os.makedirs(cdir, exist_ok=True)
@@ -128,13 +135,13 @@ def run_once(case, name, source, tier, run, port, here, testvm, root, holt, scra
     os.makedirs(os.path.dirname(log), exist_ok=True)
     t0 = time.time()
     with open(log, "w") as f:
-        r = subprocess.run([os.path.join(testvm, "holttest1d", "ht1.sh"), source, f"{run}-t{tier}"], env=env,
+        r = subprocess.run([driver(source, testvm, here), source, f"{run}-t{tier}"], env=env,
                            stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     k = f"{root}/{run}-t{tier}/{name}"
     rep, tsv, out = (read_or(p) for p in (f"{k}/report.txt", f"{k}/logs/phases.tsv", log))
     v, check, fails = verdict_of(rep or "", tsv, out)
     if r.returncode == 2 and not rep:
-        v, check = "HARNESS", "ht1.sh refused to start"
+        v, check = "HARNESS", f"{os.path.basename(driver(source, testvm, here))} refused to start"
         try:
             with open(log) as f:
                 fails = [f.read()[-300:]]

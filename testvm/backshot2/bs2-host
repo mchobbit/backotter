@@ -237,11 +237,13 @@ def prep_reasons(source, holt_file, tier=1):
 
 
 def prepare_with_ht1(src, port, d, gen):
-    """ht1.sh's own source and backup phases on SRC, as a case runs them (HT_VARIANT=bs2,
-    BS2_PREPARE=1: no case, no edits), on /bkoscratch in d/preps/NAME (HT_RAM=0,
+    """ht1.sh's own source and backup phases on SRC (bs2-offline.sh's for a source read off
+    its disks: tier1.driver()), as a case runs them (HT_VARIANT=bs2, BS2_PREPARE=1: no case, no edits), on /bkoscratch in d/preps/NAME (HT_RAM=0,
     HT_CLEAN=0: kept as it ends); then what cases don't need goes, prep.json is written
     and d/prep points at it.  Returns its directory; dies when the run didn't pass."""
-    from bs2lib import reuse as RU
+    from bs2lib import reuse as RU, tier1 as T1
+    drv = T1.driver(src, TESTVM, HERE)
+    drvn = os.path.basename(drv)
     name = time.strftime("p-%Y%m%d-%H%M%S-") + str(os.getpid())
     k = f"{d}/preps/{name}"
     os.makedirs(f"{d}/preps", mode=0o755, exist_ok=True)
@@ -261,7 +263,7 @@ def prepare_with_ht1(src, port, d, gen):
         env["HT_SOURCE_PREP"] = slim_sh
     log = f"{d}/preps/{name}.log"
     with open(log, "w") as f:
-        r = subprocess.run([f"{TESTVM}/holttest1d/ht1.sh", src, "preps", "source", "backup"], env=env,
+        r = subprocess.run([drv, src, "preps", "source", "backup"], env=env,
                            stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     try:
         with open(f"{k}/report.txt") as f:
@@ -270,12 +272,11 @@ def prepare_with_ht1(src, port, d, gen):
         rep = ""
     if r.returncode or not rep.rstrip().endswith("RESULT: PASS"):
         fails = [l for l in rep.splitlines() if l.startswith("FAIL ")][:3]
-        die(f"preparing {src}: ht1.sh exit {r.returncode}: {'; '.join(fails) or 'no report'} (see {k} and {log})", 1)
+        die(f"preparing {src}: {drvn} exit {r.returncode}: {'; '.join(fails) or 'no report'} (see {k} and {log})", 1)
     # (A RESULT: PASS for phases that never ran or ended is no preparation: bs2lib/tier1.py.)
-    from bs2lib import tier1 as T1
     gap = T1.phase_gaps(rep, T1.read_or(f"{k}/logs/phases.tsv"), T1.read_or(log))
     if gap:
-        die(f"preparing {src}: ht1.sh said RESULT: PASS, but {gap} (see {k} and {log})", 1)
+        die(f"preparing {src}: {drvn} said RESULT: PASS, but {gap} (see {k} and {log})", 1)
     if slim_sh:
         try:
             rec = SL.record(T1.read_or(f"{k}/logs/source-prep.txt"), T1.read_or(f"{k}/logs/source-bootstate.txt"), src)
@@ -1352,8 +1353,11 @@ def prep_shared(src, tier=None):
     cases' backup may be that one here, read where it is: none of BS2_REUSE_SOURCE,
     BS2_REUSE_BACKUP and BS2_REPO_BIND is 0, none of OTHER_INPUTS is set, the preparation
     stands in for its source at TIER (both when None), and its backup was made by this
-    host's rustic-bko (bko-bin's: backup_stale()).  Else None."""
-    from bs2lib import reuse as RU
+    host's rustic-bko (bko-bin's: backup_stale()).  Else None; a source read off its
+    disks too: its cases each back up their own tree (bs2-offline.sh)."""
+    from bs2lib import reuse as RU, sources as SRC
+    if SRC.offline(src):
+        return None
     if any(os.environ.get(v, "1") != "1" for v in ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND")):
         return None
     if any(os.environ.get(v) for v in OTHER_INPUTS):

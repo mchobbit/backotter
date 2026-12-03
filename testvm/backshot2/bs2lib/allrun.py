@@ -51,7 +51,7 @@ PIECES = {
     "A3": "ZFS, md and multi-disk guests",
     "A4": "the BSDs",
     "A5": "illumos",
-    "A6": "Haiku, Redox and Sculpt OS",
+    "A6": "Haiku and Redox",
     "A8": "the Thinkpad tier (BackShot1's real machines, tier 3)",
     "later": "a later lane (not planned yet)",
     "unplanned": "no piece planned (families.PLANNED has no row for its OS)",

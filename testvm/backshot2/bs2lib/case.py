@@ -87,8 +87,10 @@ def validate(c, where="case"):
     for k in ("source", "edits"):
         if k not in c:
             raise ValueError(f"{where}: no {k}")
-    if not isinstance(c["edits"], list) or not all(isinstance(e, dict) and e.get("op") in E.OPS for e in c["edits"]):
-        raise ValueError(f"{where}: edits must be a list of known ops ({', '.join(E.OPS)})")
+    from . import families
+    if not isinstance(c["edits"], list) or not all(isinstance(e, dict) and (e.get("op") in E.OPS or families.edit_op(e.get("op")))
+                                                   for e in c["edits"]):
+        raise ValueError(f"{where}: edits must be a list of known ops ({', '.join(E.OPS)}, or a family's own)")
     if not isinstance(c.get("load_options", []), list):
         raise ValueError(f"{where}: load_options is a list")
 

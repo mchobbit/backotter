@@ -11,8 +11,8 @@ guest added to the corpus joins without an edit here.  Alpine's four
 
   classify(name) -> Class   "built" (bs2 runs it now), or "skipped" with
                             the piece that builds it and why:
-      - not a Linux family: families.skipped()'s piece (A4 BSD, A5
-        illumos, A6 Haiku, Redox, Sculpt OS);
+      - no family: families.skipped()'s piece (A4 BSD, A5 illumos, A6 Haiku
+        and Redox);
       - a real machine's dump (index.tsv's host "realworld": BackShot1's
         Thinkpad): no QEMU guest; A8's tier 3 takes BackShot1 library runs;
       - not a HoltTest2 source (testvm/test2/classes.json holt.families
@@ -24,6 +24,8 @@ guest added to the corpus joins without an edit here.  Alpine's four
   built()          the built names, sorted (Alpine's and Guix's among them)
   others()         built() less Alpine's and Guix's: what bs2 deals after them
   uefi(name)       its dump's firmware is UEFI
+  offline(name)    bko-holt reads it off its disks (Sculpt OS): its cases run
+                   through bs2-offline.sh, not ht1.sh
   secs(name, tier) -> (seconds a case, "measured" | "est."; a slimmed source's
                    tier 1 from its slim-sizes.tsv row when measured)
 """
@@ -207,7 +209,8 @@ def classify(name):
     if l1:
         return Class(name, SKIPPED, "later", f"LUKS{luks_versions(d)[l1[0]]} on {', '.join(l1)}: bs2's LUKS model is "
                                              "LUKS2's only (edits.LuksGeometry, geometry.luks2); a later lane")
-    return Class(name, BUILT, why=f"one disk, Linux ({F.family_of(name, d).name})")
+    fam = F.family_of(name, d).name
+    return Class(name, BUILT, why=f"one disk, read off it ({fam})" if offline(name) else f"one disk, Linux ({fam})")
 
 
 @functools.lru_cache(maxsize=None)
@@ -239,6 +242,12 @@ def uefi(name):
         return ALPINE_UEFI[name]
     d = dump(name)
     return d is not None and dumpx.firmware(d) == "uefi"
+
+
+def offline(name):
+    """Whether bko-holt reads NAME off its disks (os.read_offline in its corpus dump: no shell,
+    no SSH, nothing in it runs bko-holt): bs2-offline.sh runs its preparation and tier 1."""
+    return bool(((dump(name) or {}).get("os") or {}).get("read_offline"))
 
 
 # ---- seconds a case -------------------------------------------------------------------

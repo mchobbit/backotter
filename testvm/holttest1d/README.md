@@ -535,7 +535,8 @@ mounts a throwaway overlay of the source with `vm-mount --key` (one Qubes
 disk at a time per host: LVM activates `qubes_dom0` under its own name),
 copies each raw volume the dump lists (`storage.backup_sources` of fstype
 `raw`, the qubes' `vm-*` LVs) sparse into a scratch dir bind-mounted at
-`/.bko-holt/raw`, and backs it all up in one snapshot; load gets
+`/.bko-holt/raw` with its SHA-256 beside it (`IMAGE.sha256`, which load
+checks it by), and backs it all up in one snapshot; load gets
 `--key-file` and `--no-nvram`; a boot (source and restored, each on a copy
 of `uefi-vars.fd`, with `vm-run --qemu-options` for Xen nested) is judged by
 `bko-qubes-check.service`'s serial lines through `qubes/qubes-drive.py

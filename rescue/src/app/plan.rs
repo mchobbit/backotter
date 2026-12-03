@@ -206,6 +206,8 @@ pub struct Problem {
     pub code: String,
     pub text: String,
     pub disk: Option<String>,
+    /// `lv_unread`'s: the LV, as `VG/LV`, that `--accept-empty` takes.
+    pub lv: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -382,7 +384,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         })
         .collect();
     let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk") }).collect()
+        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv") }).collect()
     };
     let source = v.get("source");
     Ok(Plan {
@@ -516,7 +518,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         why_not: v.at(&["resume", "why"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
-        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk") }).collect(),
+        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv") }).collect(),
     })
 }
 

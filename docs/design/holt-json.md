@@ -391,10 +391,12 @@ keeps today's behaviour.
   `--only open` (J14), `--fit SRC=PCT|fill` (J16), `report-bug --attach
   FILE`.  No flag changes meaning in text mode.
 - `--accept-empty VG/LV` (2026-12-02, layload.md "Command line") is one of
-  load's own flags, in either mode, as `--reformat` is: its notes and
-  problems are coded `other`, and it changes `plan_sha256` only where it
-  changes a command (a linear or striped LV's wipe, a thin snapshot made as
-  a thin LV).  bko-rescue doesn't pass it yet: the problem's text names it.
+  load's own flags, in either mode, as `--reformat` is: the problem it
+  answers is `lv_unread` (its `lv` is the argument), its own notes and the
+  problem of a name that isn't such an LV are coded `other`, and it changes
+  `plan_sha256` only where it changes a command (a linear or striped LV's
+  wipe, a thin snapshot made as a thin LV).  bko-rescue passes it for each
+  LV the user agreed to on Review.
 - `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
   coded `other`, not passed by bko-rescue yet, named by the problem's text.
 
@@ -651,7 +653,9 @@ Field by field:
   do and to what: `stages` (every command's kind, argv, env, path, dev,
   and stdin's SHA-256), and each target's node, `by_id`, size, kernel
   serial and WWID (as the partition record reads them from sysfs).  Not
-  over `generated`, `text`, notes or candidates.  The writing run is
+  over `generated`, `text`, notes or candidates, nor a raw image's
+  SHA-256 check (layload.md, "Raw volumes"), which only a run that lists
+  the backup has.  The writing run is
   given it as `--expect-plan` and recomputes it before its first command.
 - `args`: the argument list as given, so Review can show it and Restore
   can be checked to be the same list with `--through close --commit`
@@ -1430,6 +1434,8 @@ lists every one.
 | `zfs_compat_missing` | plan.rs `zfs_problems` | `pool`, `file` | a newer image |
 | `kernel_cannot_mount` | kernelfs.rs `problems` (the running kernel can't mount what format would make) | `dev`, `type`, `mount`, `features` (empty: the kernel has no `type` at all; "the V4 format": an XFS without crc), `kernel`, `needs` (a text) | a newer image |
 | `reformat_refused` | reformat.rs | `mount`, `type`, `reason` (`not_linux`, `own_tools`, `grub_reads`, `not_convertible`, `same_type`, `multi_device`, `mounted_elsewhere`, `no_fsck`, `old_kernel`, `hibernation`, `no_uuid`, `twice`, `edited`, `other`: the mount isn't one --reformat finds, never offered by bko-rescue) | Advanced |
+| `lv_unread` | rawvol.rs `unread_problems`, `thin_problems`: an LV that wasn't active when the dump was made, so its content isn't in the backup | `lv` (`VG/LV`), `bytes` | Review: `--accept-empty` with that LV, on an explicit yes |
+| `raw_image_missing` | rawlist.rs `check`: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, `size`, `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes` | another snapshot, or report |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |
 | `unsupported` | commands.rs and the families: a layout feature load doesn't build | `what` | report |
@@ -1448,7 +1454,8 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
 `kernel_mount_unchecked` (`dev`, `type`, `features`, `kernel`, `why`:
 `driver`, `memory` or `trial`; `kernel_cannot_mount` couldn't be checked),
-and `other`.  Done's
+`raw_images_unchecked` (text mode only: a plan that would have the archiver
+ask for the password, so `raw_image_missing` wasn't checked), and `other`.  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

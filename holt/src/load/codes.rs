@@ -99,6 +99,8 @@ codes! {
         ZfsCompatMissing => "zfs_compat_missing",
         KernelCannotMount => "kernel_cannot_mount",
         ReformatRefused => "reformat_refused",
+        LvUnread => "lv_unread",
+        RawImageMissing => "raw_image_missing",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
         Unsupported => "unsupported",
@@ -122,6 +124,7 @@ codes! {
         StaysAttached => "stays_attached",
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
         KernelMountUnchecked => "kernel_mount_unchecked",
+        RawImagesUnchecked => "raw_images_unchecked",
         Other => "other",
     }
 }

@@ -268,9 +268,11 @@ pub(crate) fn image_path(vg: &str, lv: &str) -> String {
 /// Qubes volatile volume never (made empty); a volume qubes.xml names
 /// (its revisions and -snap too); a thin LV that is a snapshot, or the
 /// origin of one; an LV holding a partition table; an LV holding nothing
-/// bko-holt recognises, or a type load can't make; and, whatever it holds
+/// bko-holt recognises, or a type load can't make; whatever it holds
 /// but swap, one that was inactive until the dump activated it (ACTIVATED,
-/// as `VG/LV`): nothing mounts it, so no backup of files has what is on it.
+/// as `VG/LV`): nothing mounts it, so no backup of files has what is on it;
+/// and a PV of a volume group of its own that this system has nothing of
+/// in use (a guest's, straight on its disk: `inner_vgs`).
 /// An unmounted filesystem load can make on an LV that was active stays a
 /// filesystem (made empty, as before).  `activated` in a `raw_volume` says
 /// the dump activated the LV, as whoever makes the backup must.
@@ -294,6 +296,7 @@ pub(crate) fn raw_volumes(
             .find(|l| s(l, "name").as_deref() == Some(lv))?;
         Some((g.clone(), l.clone()))
     };
+    let inner = inner_vgs(dm, &vgs);
     let mut sources = Vec::new();
     for d in dm.iter_mut() {
         if d.at(&["dm", "target"]).and_then(Value::as_str) != Some("lvm")
@@ -365,7 +368,9 @@ pub(crate) fn raw_volumes(
                 Some(t) if here && t != "swap" => {
                     Some(format!("{WAS_INACTIVE}, so no backup of files has its {t}"))
                 }
-                Some(_) => None,
+                Some(_) => s(d, "name")
+                    .and_then(|n| inner.iter().find(|(d, _)| *d == n))
+                    .map(|(_, g)| format!("the volume group {g} lies on it, with no LV of it active here (a guest's, as like as not)")),
             }
         };
         let Some(why) = why else { continue };
@@ -416,6 +421,57 @@ pub(crate) fn raw_volumes(
         );
     }
     sources
+}
+
+/// Whether device D of `dm_devices` is LV L of volume group VG itself (not a
+/// layer of it), by its UUID where the dump has both.
+fn is_lv(d: &Value, vg: &str, l: &Value) -> bool {
+    let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+    d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
+        && match (l.get("id").and_then(Value::as_str), dm("lv_uuid")) {
+            (Some(id), Some(u)) => id == u,
+            _ => dm("vg") == Some(vg) && dm("lv") == l.get("name").and_then(Value::as_str),
+        }
+}
+
+/// The LVs (as device names of DM) that are physical volumes of a volume
+/// group among VGS lying on LVs alone, nothing of which is in use here: each
+/// of its PVs is an LV, mounted nowhere and with nothing stacked on it, and
+/// none of its own LVs is active.  Such a group is a guest's, whose disk the
+/// LV is: its bytes are all the dump has of it.  With the group's name.
+fn inner_vgs(dm: &[Value], vgs: &[Value]) -> Vec<(String, String)> {
+    let list = |v: &Value, k: &str| -> Vec<Value> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    // An LV as it is, with nothing on it.
+    let idle = |n: &str| {
+        dm.iter().any(|d| {
+            s(d, "name").as_deref() == Some(n)
+                && d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
+                && d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
+                && list(d, "mounted_at").is_empty()
+        }) && !dm
+            .iter()
+            .any(|d| list(d, "slaves").iter().any(|x| x.as_str() == Some(n)))
+    };
+    let mut out = Vec::new();
+    for g in vgs {
+        let Some(name) = s(g, "name") else { continue };
+        let pvs: Vec<String> = list(g, "physical_volumes")
+            .iter()
+            .map(|p| s(p, "device").unwrap_or_default())
+            .collect();
+        let active = list(g, "logical_volumes")
+            .iter()
+            .any(|l| dm.iter().any(|d| is_lv(d, &name, l)));
+        if !active && pvs.iter().all(|p| idle(p)) {
+            out.extend(pvs.into_iter().map(|p| (p, name.clone())));
+        }
+    }
+    out
 }
 
 /// How the `why` of a raw volume begins that is one only because the dump
@@ -491,7 +547,6 @@ pub(crate) fn inactive_lvs(
             .cloned()
             .unwrap_or_default()
     };
-    let dm_str = |d: &Value, k: &str| d.at(&["dm", k]).and_then(Value::as_str).map(str::to_string);
     let has = |v: &Value, k: &str, w: &str| list(v, k).iter().any(|x| x.as_str() == Some(w));
     let mut out = Vec::new();
     for g in list(lvm, "volume_groups") {
@@ -527,17 +582,7 @@ pub(crate) fn inactive_lvs(
             {
                 continue;
             }
-            let id = s(l, "id");
-            let found = dm.iter().any(|d| {
-                d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
-                    && match (&id, dm_str(d, "lv_uuid")) {
-                        (Some(id), Some(u)) => *id == u,
-                        _ => {
-                            dm_str(d, "vg").as_ref() == Some(&vg)
-                                && dm_str(d, "lv").as_ref() == Some(&lv)
-                        }
-                    }
-            });
+            let found = dm.iter().any(|d| is_lv(d, &vg, l));
             if found || is_volatile(qubes, dom0, &vg, &lv) {
                 continue;
             }

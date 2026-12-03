@@ -30,6 +30,7 @@ pub mod mkinitrd_rh;
 pub mod ostree;
 pub mod plan;
 pub mod qubes;
+pub mod rawlist;
 pub mod rawvol;
 pub mod readback;
 pub mod reformat;
@@ -201,6 +202,9 @@ pub struct Options {
     pub expect_plan: Option<String>,
     /// load's arguments as given, for the plan document's `args`.
     pub argv: Vec<String>,
+    /// Not an argument: what the snapshot holds of the raw images, once the
+    /// checks listed it (load/rawlist.rs).
+    pub raw_images: Option<rawlist::Listing>,
 }
 
 impl Options {
@@ -233,6 +237,7 @@ impl Options {
             json: false,
             expect_plan: None,
             argv: vec![],
+            raw_images: None,
         }
     }
 

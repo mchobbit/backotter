@@ -204,7 +204,13 @@ live on.
   after its lvcreate, and the others nothing (a new pool queues when full,
   and `lvchange --errorwhenfull n` on it fails as "already unset").  Tags go
   on as `--addtag`; activation skip and read-only are set by `lvchange` in
-  close, before the group's `vgchange -an`.  The PVs', the group's and its
+  close, before the group's `vgchange -an`.  A pool or thin LV with
+  autoactivation off on the source (`NOAUTOACTIVATE`, Proxmox VE 9's guests)
+  gets `lvchange --setautoactivation n` once made: lvcreate refuses the
+  option with thin pools, thin LVs and snapshots, and a snapshot doesn't
+  take it from its origin (LVM 2.03.31, tried 2026-12-03).  The group's own
+  flag and its linear LVs' are kept by vgcfgrestore.  The flag stops `-aay`
+  alone; load activates with `--activate y`.  The PVs', the group's and its
   other LVs' UUIDs are kept; the pool's, its sub-LVs' and the thin LVs'
   UUIDs and device ids are new (nothing on Vanilla or Proxmox names them).
   External origins, a snapshot whose origin isn't a thin LV of its pool in
@@ -217,8 +223,8 @@ live on.
   Thin snapshots (Qubes OS's revisions, docs/design/qubes.md) aren't made
   here but by `restore`, each once its origin's content is there:
   `lvcreate --snapshot` in origin order, resized where its size isn't its
-  origin's, with the source's activation skip, then its own raw image.  A
-  snapshot the dump didn't read as a raw volume is refused.  So is any other
+  origin's, with the source's activation skip and autoactivation, then its own raw
+  image.  A snapshot the dump didn't read as a raw volume is refused.  So is any other
   LV, thin, linear or striped, that wasn't active when the dump was made and
   that the dump didn't activate (it warns of it): nothing read what it holds,
   so it would come back empty, or with whatever its place on the target disks
@@ -228,6 +234,9 @@ live on.
   its place's old bytes between; a thin snapshot is made as an empty thin LV
   of its own, and snapshots of it from that.  A Qubes volatile volume and a
   thin LV the dump shows to have nothing in it are made empty.
+  An LV that was active and holds a closed LUKS container, a PV of no volume
+  group in the dump, or a member of no md array in it, gets a note: nothing
+  is made on it and its content doesn't come back (`closed_lv_note`).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its
@@ -235,13 +244,26 @@ live on.
   (`activated`), whatever it holds but swap: nothing mounts it, so no backup
   of files has it (a stopped Proxmox container's ext4).  A volume group or
   ZFS pool that lies in raw volumes alone comes back with them and isn't
-  made.  The backup holds each as a sparse image at
+  made.  So an active, unmounted LV that is a PV of a volume group lying on
+  such LVs alone, none of whose own LVs is active (a guest's, straight on
+  its disk), is raw too.  The backup holds each as a sparse image at
   `/.bko-holt/raw/VG/LV.img`; `format` leaves the LV alone, and `restore`
   leaves those images out of the tree and pipes the archiver's `dump` of
   each to `bko-holt raw-write`, which writes only the chunks that differ
   from what the LV holds: zero runs stay unprovisioned and a snapshot keeps
   sharing its origin's blocks.  Without `--repo`, neither snapshots nor raw
   volumes are made, and the plan says so.
+  With `--repo`, `plan` and every run with a stage up to `restore` first
+  list the snapshot's `/.bko-holt` (`load/rawlist.rs`: one `ls` of that
+  directory alone, rustic's or restic's): a raw volume's or raw partition's
+  image that isn't there, or isn't its exact size, is a plan problem, and
+  so is a listing that fails, so nothing is erased for a backup that can't
+  fill it.  A plan that would have the archiver ask for the password says
+  it didn't look; a run with `--commit` looks.  An image may have its
+  SHA-256 beside it, `VG/LV.img.sha256`, as `sha256sum` prints it, made by
+  whoever made the image: `restore` then reads it back first (a failure
+  stops it there) and `raw-write --sha256-file` fails on an image of
+  another one.  Without it, the length is all that is checked.
 - ZFS: `zpool create -d` with exactly the recorded features, the
   `compatibility` property, `ashift`, the vdev tree (mirrors, raidz, log,
   cache and spare vdevs) and the other locally set pool properties.  It's

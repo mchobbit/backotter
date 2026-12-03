@@ -2046,6 +2046,40 @@ fn a_plan_problem_at_review_has_its_help_and_fix() {
 }
 
 #[test]
+fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
+    let mut t = disks_t("app-lovelace-empty", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // The first LV's problem; No: the same problem again.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // Planned again with it: the second LV's, and yes.
+        &[P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("thin LV vg0/vm-101-disk-0 (8 GiB) wasn't active") && help.contains("< It may come back empty >"), "{help}");
+    let q = ui.flat("Come back empty?", 0);
+    assert!(q.contains("Let vg0/vm-101-disk-0 come back empty?"), "{q}");
+    assert!(ui.flat("Come back empty?", 2).contains("Let vg0/scratch come back empty?"));
+    assert_eq!(t.app.accept_empty, ["vg0/vm-101-disk-0", "vg0/scratch"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", 3);
+    assert!(last.contains("vg0/scratch comes back empty: its content isn't in the backup.") && last.contains("vg0/vm-101-disk-0 comes back empty"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(plans[0].ends_with("--accept-empty vg0/vm-101-disk-0"), "{plans:?}");
+    ui.golden("Come back empty?", 0, "review-accept-empty");
+    // Another snapshot or machine: asked again.
+    t.app.forget_disks();
+    assert!(t.app.accept_empty.is_empty());
+}
+
+#[test]
 fn review_blocks_a_disk_it_cant_show() {
     let mut t = disks_t("app-lovelace-unshown", false);
     let pass = b"two words".to_vec();

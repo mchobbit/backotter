@@ -172,6 +172,7 @@ impl App {
         }
         l.fit_largest = self.fit.iter().map(|f| f.1).max();
         l.reformat = self.reformat.clone();
+        l.accept_empty = self.accept_empty.clone();
         Some(l)
     }
 

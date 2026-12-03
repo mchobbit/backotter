@@ -639,8 +639,16 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
             if c.kind != "LVM2_member" {
                 continue;
             }
+            // A thin LV's own pool and the pool's data device can show the
+            // first thin LV's label too: the LV's device is the one.
+            let layer =
+                d.b.dm_uuid
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("LVM-") && u[4..].contains('-'));
             if let Some(u) = &c.uuid {
-                pv_dev.insert(u.clone(), d.b.name.clone());
+                if !layer || !pv_dev.contains_key(u) {
+                    pv_dev.insert(u.clone(), d.b.name.clone());
+                }
             }
             if let Some(vg) = &c.extra {
                 let id = vg

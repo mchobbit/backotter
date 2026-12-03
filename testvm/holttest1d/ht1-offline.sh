@@ -345,9 +345,10 @@ PY
 # Each raw volume of LAYOUT on the disk vm-mount set up at MP: activated
 # (-K: an activation-skip revision) on the PVs vm-mount activated the group
 # from, its SHA-256 a line of OUT ("VG/LV SHA256"); with DIR, also copied
-# sparse to DIR/<its path under /.bko-holt/raw>.
+# sparse to DIR/<its path under /.bko-holt/raw>, with that SHA-256 beside it
+# (IMAGE.sha256), which load checks the image by.
 qubes_raw_pass() { # LAYOUT MP OUT [DIR]
-    local st pvs lv path dev
+    local st pvs lv path dev sum
     st=/run/vm-mount/$(systemd-escape --path "$2")
     pvs=$(awk '$1 == "vg" && $2 == "qubes_dom0" { print $3 }' "$st" 2>/dev/null | tail -n 1)
     [[ -n $pvs ]] || { echo "no qubes_dom0 activated by vm-mount at $2 ($st)" >&2; return 1; }
@@ -356,11 +357,14 @@ qubes_raw_pass() { # LAYOUT MP OUT [DIR]
         lvchange --devicesfile "" --devices "$pvs" -ay -K "$lv" >/dev/null 2>&1
         dev=/dev/$lv
         [[ -b $dev ]] || { echo "$lv: not active ($dev)" >&2; return 1; }
+        sum=$(sha256sum < "$dev" | cut -c1-64)
+        [[ ${#sum} == 64 ]] || { echo "$lv: not read ($dev)" >&2; return 1; }
         if [[ -n ${4:-} ]]; then
             mkdir -p "$(dirname "$4/${path#/.bko-holt/raw/}")"
             cp --sparse=always "$dev" "$4/${path#/.bko-holt/raw/}" || return 1
+            echo "$sum  ${path##*/}" > "$4/${path#/.bko-holt/raw/}.sha256" || return 1
         fi
-        echo "$lv $(sha256sum < "$dev" | cut -c1-64)" >> "$3"
+        echo "$lv $sum" >> "$3"
     done < <(qubes_raws "$1")
     [[ -s $3 ]] || { echo "the dump lists no raw volumes (storage.backup_sources fstype raw: bko-holt's Q3)" >&2; return 1; }
 }

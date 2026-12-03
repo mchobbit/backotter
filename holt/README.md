@@ -239,7 +239,10 @@ hand, then `--only boot`.
   has it (`from`), aliases left out; `storage.physical_root` is the one at
   `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
   A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
-  its bytes as a sparse image at `path`, which the backup makes.
+  its bytes as a sparse image at `path`, which the backup makes; a raw
+  volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
+  prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
+  first looks for every image in the snapshot.
 - `storage.dm_devices`' `raw_volume` (`src/qubes.rs`): an LV whose bytes the
   backup takes (`image`, `why`).  With `activated`, the LV wasn't active
   (Proxmox's stopped guests, whose autoactivation is off): `dump` activated
@@ -250,6 +253,8 @@ hand, then `--only boot`.
   thin, linear or striped ones stay as they are, with a warning; `load`
   refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
   lets it come back empty.
+  A guest's volume group straight on an active LV, with no LV of its own
+  active, makes that LV raw too.
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

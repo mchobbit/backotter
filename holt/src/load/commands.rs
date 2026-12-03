@@ -93,6 +93,10 @@ pub struct Cmd {
     /// the plan's per-target `writes` (`plan::would_run`).  Empty for a step
     /// no loop marked.
     pub on: Vec<String>,
+    /// What `plan_sha256` takes for `argv` where `argv` also says something
+    /// only a run that reads the repository knows (a raw image's SHA-256
+    /// beside it, load/rawlist.rs): the plan is the same without it.
+    pub planned_argv: Option<Vec<String>>,
 }
 
 impl Cmd {
@@ -1587,6 +1591,35 @@ pub struct Thin {
     pub spare: bool,
     pub spare_note: Option<String>,
     pub dropped: Vec<String>,
+    /// The pools and thin LVs with no autoactivation (their
+    /// `NOAUTOACTIVATE` flag: `--setautoactivation n`, Proxmox's guests').
+    pub no_autoactivation: BTreeSet<String>,
+}
+
+impl Thin {
+    /// The pool or thin LV LV's autoactivation.
+    fn autoactivation(&mut self, lv: &Value) {
+        let off = [lv.get("status"), lv.get("flags")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|x| x.as_str() == Some("NOAUTOACTIVATE"));
+        if let Some(n) = s(lv, "name").filter(|_| off) {
+            self.no_autoactivation.insert(n);
+        }
+    }
+}
+
+/// `lvchange --setautoactivation n` of FULL (`VG/LV`), which has no
+/// autoactivation on the source.  Only such an LV gets one, and after it is
+/// made: lvcreate refuses the option with thin pools, thin LVs and snapshots
+/// (LVM 2.03.31 as Debian has it; Proxmox patches that), and a thin snapshot
+/// doesn't take the flag from its origin.  vgcfgrestore keeps the group's own
+/// flag and its other LVs'.  The flag stops autoactivation (`-aay`) alone:
+/// load's own `--activate y` activates such an LV like any other.
+pub(crate) fn no_autoactivation<'a>(devices: &'a str, full: &'a str) -> Vec<&'a str> {
+    lvm_argv("lvchange", devices, &["--setautoactivation", "n", full])
 }
 
 fn lv_segments(lv: &Value) -> Vec<Value> {
@@ -1726,6 +1759,7 @@ pub fn thin_of(vg: &Value) -> Result<Thin, String> {
             data_used: num(lv, "data_used_bytes"),
             meta_used: num(lv, "metadata_used_bytes"),
         });
+        t.autoactivation(lv);
     }
     for lv in &lvs {
         let ln = s(lv, "name").unwrap_or_default();
@@ -1758,6 +1792,7 @@ pub fn thin_of(vg: &Value) -> Result<Thin, String> {
             attrs: LvAttrs::of(lv),
             origin: s(seg, "origin"),
         });
+        t.autoactivation(lv);
         t.dropped.push(ln);
     }
     for p in &mut t.pools {
@@ -2977,6 +3012,14 @@ impl Builder<'_> {
                     )),
                 );
             }
+            let auto_off = |lv: &str| {
+                thin.no_autoactivation.contains(lv).then(|| {
+                    let full = format!("{name}/{lv}");
+                    Cmd::new(&no_autoactivation(&devices, &full))
+                        .why(format!("{full}: no autoactivation, as on the source"))
+                })
+            };
+            out.extend(auto_off(&p.name));
             out.extend(super::rawvol::pool_use_note(&name, p, &mut self.problems));
             for l in &p.thins {
                 // A thin snapshot waits for its origin's content: the restore
@@ -3009,6 +3052,7 @@ impl Builder<'_> {
                         l.device_id
                     )),
                 );
+                out.extend(auto_off(&l.name));
             }
         }
         self.closers.push(settled(&lvm_argv(
@@ -4143,6 +4187,7 @@ impl Builder<'_> {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
+                self.closed_lv_note(&src, &ty);
                 continue;
             }
             // A raw volume (load/rawvol.rs) gets its bytes in the restore

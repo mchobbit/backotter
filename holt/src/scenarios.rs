@@ -16,6 +16,7 @@ use crate::testutil::Tree;
 
 mod mageia;
 mod pclinuxos;
+mod rawvol;
 mod steamos;
 
 const MIB: usize = 1 << 20;

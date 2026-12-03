@@ -1544,6 +1544,13 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   the layout doesn't fit.  Fix: the same.
 - `not_mapped`: a plan problem.  Fix: back to Disks.
 - `key_needed`: a plan problem.  Fix: back to Passphrases.
+- `lv_unread`: a plan problem, an LV whose content the dump couldn't read.
+  Fix: < It may come back empty >, which asks about that LV alone ("Come
+  back empty?", the focus on No).  A yes passes `--accept-empty VG/LV` from
+  then on, Review plans again and lists it under Changes; another such LV
+  is asked about in its turn.  Another snapshot or machine asks again.
+- `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
+  needs.  No fix: another snapshot.
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown
   on Advanced, where another type can be chosen.
 - `wrong_passphrase`: not bko-holt's code but bko-rescue's reading of a

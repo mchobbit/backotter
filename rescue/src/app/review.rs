@@ -709,6 +709,10 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
+        match self.accept_empty.as_slice() {
+            a if a.len() > 2 => v.push(s::come_back_empty(a.len())),
+            a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
+        }
         if !self.keys.is_empty() && self.status.as_ref().is_none_or(|st| !st.work_found()) {
             v.push(s::CHANGE_PASSPHRASE.to_string());
         }
@@ -722,7 +726,10 @@ impl App {
     /// code has (holt-json.md, "Plan problems").
     fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
         let first_key = Step::Passphrase(0);
+        // One LV at a time, its own words, and its own yes or no.
+        let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
         let fixes = match x.code.as_str() {
+            "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
             c if plan::DISK_CODES.contains(&c) || c == "plan_changed" => vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
@@ -737,12 +744,38 @@ impl App {
             title: s::REVIEW_PROBLEM_TITLE.to_string(),
             what: s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str()),
             why: if plan::ERASE_CODES.contains(&x.code.as_str()) { s::ERASE_PROBLEM_WHY.to_string() } else { s::REVIEW_PROBLEM_WHY.to_string() },
-            todo: s::REVIEW_PROBLEM_TODO.to_string(),
+            todo: if lv.is_some() { s::LV_UNREAD_TODO } else { s::REVIEW_PROBLEM_TODO }.to_string(),
             fixes,
             again: true,
             back: None,
         };
-        self.problem(ui, p)
+        match (self.problem(ui, p), lv) {
+            (Go::Swap(Step::Review), Some(lv)) => self.accept_empty(ui, lv),
+            (g, _) => g,
+        }
+    }
+
+    /// Whether LV, whose content isn't in the backup, may come back empty:
+    /// asked on its own, the focus on No.  Review plans again either way.
+    fn accept_empty(&mut self, ui: &mut dyn Ui, lv: String) -> Go {
+        let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
+        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, s::ACCEPT_EMPTY_TITLE), Clean::text(&text, cap::PROBLEM));
+        q.yes = o(s::BTN_LEAVE_EMPTY);
+        q.no = o(s::BTN_DONT);
+        q.no_first = true;
+        q.esc_no = true;
+        match ui.yes_no(&q) {
+            Answer::Ok(true) => {
+                if !self.accept_empty.contains(&lv) {
+                    self.accept_empty.push(lv);
+                }
+                // What will be written changed: the serials go.
+                self.serials.clear();
+                Go::Stay
+            }
+            Answer::Ok(false) | Answer::Back => Go::Stay,
+            a => Go::of(a),
+        }
     }
 
     /// Commands: the plan's text, as text mode prints it (J18).

@@ -1,0 +1,270 @@
+//! The raw images of the backup, looked for before anything is written
+//! (docs/design/layload.md, "Raw images").
+//!
+//! A raw volume or raw partition comes back from one image of its own in the
+//! snapshot, which the restore stage asks for long after the disks are
+//! erased.  So with --repo the plan's checks, and a writing run's, list the
+//! snapshot's `/.bko-holt` (the backup tool's own directory: the images and
+//! a few small files) once, with the archiver's `ls` of that directory
+//! alone, however many images there are and however big the rest of the
+//! tree: an image that isn't there, or is of another size, is a plan
+//! problem.  The listing also says which image has a SHA-256 beside it
+//! (`IMAGE.sha256`), which the restore stage then checks it by
+//! (load/rawvol.rs).
+
+use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode};
+use super::layout::Layout;
+use super::{Options, Stage};
+use crate::json::Value;
+use crate::sys::Sys;
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+
+/// What the snapshot holds under `/.bko-holt`: each regular file's path and
+/// its size, where the archiver's listing gives one (other nodes: no file).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Listing(BTreeMap<String, Option<u64>>);
+
+/// An image the restore stage will ask for: its path in the snapshot, the
+/// exact size it must have, and what it is the image of, for a message.
+struct Image {
+    path: String,
+    bytes: Option<u64>,
+    of: String,
+}
+
+/// The sidecar of IMAGE, if whoever made the image made one: its SHA-256 as
+/// sha256sum prints it.
+pub(crate) fn sidecar(image: &str) -> String {
+    format!("{image}.sha256")
+}
+
+impl Listing {
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        self.0.contains_key(path)
+    }
+
+    /// The archiver's `ls` output (`ls_argv`): rustic's one JSON array, of
+    /// objects (--long: `path`, relative to the directory listed, `type`,
+    /// `size`) or of bare paths; restic's JSON lines, with absolute paths,
+    /// the first the snapshot's.
+    fn parse(out: &str) -> Option<Self> {
+        let full = |p: &str| {
+            if p.starts_with('/') {
+                p.to_string()
+            } else {
+                format!("{}/{p}", crate::luksfetch::BKO_DIR)
+            }
+        };
+        let nodes: Vec<Value> = match out.trim_start().starts_with('[') {
+            true => crate::json::parse(out).ok()?.as_array()?.clone(),
+            false => out
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| crate::json::parse(l).ok())
+                .collect::<Option<_>>()?,
+        };
+        let mut m = BTreeMap::new();
+        for n in &nodes {
+            if let Some(p) = n.as_str() {
+                m.insert(full(p), None);
+                continue;
+            }
+            // (restic's snapshot line has no path.)
+            let file = n.get("type").and_then(Value::as_str) == Some("file");
+            if let Some(p) = n.get("path").and_then(Value::as_str).filter(|_| file) {
+                m.insert(full(p), n.get("size").and_then(Value::as_u64));
+            }
+        }
+        Some(Self(m))
+    }
+}
+
+/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
+/// sizes (with LONG, which restic does without): its arguments.
+fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
+    let dir = crate::luksfetch::BKO_DIR;
+    let restic = super::rawvol::is_restic(&opts.archiver);
+    let mut a = vec![
+        if restic { "--repo" } else { "--repository" }.to_string(),
+        repo.to_string(),
+    ];
+    if let Some(p) = &opts.password_file {
+        a.extend(["--password-file".to_string(), p.clone()]);
+    }
+    let (words, end): (&[&str], Vec<String>) = if restic {
+        (
+            &["ls", "--json", "--recursive"],
+            vec![opts.snapshot.clone(), dir.to_string()],
+        )
+    } else {
+        (
+            &["--no-progress", "ls", "--json", "--long", "--recursive"],
+            vec![super::rawvol::snapshot_path(&opts.snapshot, dir)],
+        )
+    };
+    let words = words.iter().filter(|w| long || **w != "--long");
+    a.extend(words.map(ToString::to_string));
+    a.extend(end);
+    a
+}
+
+/// Every image LAYOUT's restore stage will ask for.
+fn images(layout: &Layout) -> Vec<Image> {
+    let get = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let mut out: Vec<Image> = layout
+        .arr(&["storage", "dm_devices"])
+        .iter()
+        .filter_map(|d| {
+            let r = d.get("raw_volume").filter(|r| !r.is_null())?;
+            let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str).unwrap_or("?");
+            Some(Image {
+                path: get(r, "image").unwrap_or_default(),
+                bytes: d.get("size_bytes").and_then(Value::as_u64),
+                of: format!("raw volume {}/{}", dm("vg"), dm("lv")),
+            })
+        })
+        .collect();
+    for (name, _, r) in crate::rawpart::of_layout(&layout.v) {
+        if r.get("empty").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        out.push(Image {
+            path: get(&r, "image").unwrap_or_default(),
+            bytes: r.get("size_bytes").and_then(Value::as_u64),
+            of: format!("raw partition {name}"),
+        });
+    }
+    out
+}
+
+/// Whether this run, or the run this plan is for, reads the images yet: not
+/// one of the stages after restore alone.
+fn before_restore(opts: &Options) -> bool {
+    opts.stages()
+        .iter()
+        .any(|s| *s == Stage::Plan || (s.writes() && *s <= Stage::Restore))
+}
+
+/// The archiver's own ways to a password, beside --password-file.
+const PASSWORD_VARS: [&str; 6] = [
+    "RUSTIC_PASSWORD",
+    "RUSTIC_PASSWORD_FILE",
+    "RUSTIC_PASSWORD_COMMAND",
+    "RESTIC_PASSWORD",
+    "RESTIC_PASSWORD_FILE",
+    "RESTIC_PASSWORD_COMMAND",
+];
+
+/// Whether OPTS's run may list at all: under --json not without a password
+/// file, nor a repository with its password in its URL (`password_needed`
+/// and `repo_has_password` are its problems then).
+pub(crate) fn may_list(opts: &Options) -> bool {
+    let in_url = opts
+        .repo
+        .as_deref()
+        .is_some_and(super::plan::repo_has_password);
+    !opts.json || (opts.password_file.is_some() && !in_url)
+}
+
+/// The listing, or why the archiver didn't give one; listed once for CELL.
+pub(crate) type Listed = OnceCell<Result<Listing, String>>;
+
+/// What the plan's checks say of the images (PROBLEMS, NOTES), and the
+/// snapshot's listing for the restore stage's commands: None when there is
+/// nothing to look for, or nothing to look with (CELL: `may_list`).  EXE is
+/// the archiver's path, once the checks have found it to be `BackOtter`'s.
+/// A plan that would have the archiver ask for the password says the images weren't
+/// looked for instead; a run that writes asks, as its restore stage would.
+pub(crate) fn check(
+    sys: &Sys,
+    layout: &Layout,
+    opts: &Options,
+    exe: Option<&str>,
+    cell: Option<&Listed>,
+    problems: &mut Vec<Problem>,
+    notes: &mut Notes,
+) -> Option<Listing> {
+    let repo = opts.repo.as_deref()?;
+    let want = images(layout);
+    if want.is_empty()
+        || !before_restore(opts)
+        || crate::other::Family::of_layout(&layout.v).is_some()
+    {
+        return None;
+    }
+    let (exe, cell) = (exe?, cell?);
+    let asks = opts.password_file.is_none()
+        && !PASSWORD_VARS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    if asks && !opts.commit {
+        notes.push(Note::new(NoteCode::RawImagesUnchecked, format!(
+            "the {} raw images this layout needs weren't looked for in the backup, as the archiver would ask for the password (give --password-file); a run with --commit looks before it writes",
+            want.len()
+        )));
+        return None;
+    }
+    let listed = cell.get_or_init(|| {
+        let run = |long: bool| {
+            let a = ls_argv(opts, repo, long);
+            let args: Vec<&str> = a.iter().map(String::as_str).collect();
+            sys.run_archiver(exe, &args, asks)
+        };
+        // rustic before 0.12 refuses --long with --json (a usage error,
+        // exit 2): the names alone then, without sizes.
+        let out = run(true).or_else(|e| {
+            if e.contains(" exited 2") && !super::rawvol::is_restic(&opts.archiver) {
+                run(false)
+            } else {
+                Err(e)
+            }
+        })?;
+        Listing::parse(&out).ok_or_else(|| "its listing isn't one bko-holt can read".into())
+    });
+    let dir = crate::luksfetch::BKO_DIR;
+    let snap = &opts.snapshot;
+    let problem = |path: Option<&str>, why: &str, text: String| {
+        Problem::new(ProblemCode::RawImageMissing, text)
+            .with("path", path.map_or(Value::Null, Value::from))
+            .with("why", why)
+    };
+    let l = match listed {
+        Ok(l) => l,
+        Err(e) => {
+            let e = super::plan::text_repo_redacted(e);
+            problems.push(problem(None, "unlisted", format!(
+                "the raw images in the backup couldn't be checked: listing {dir} of snapshot {snap} failed ({e}): a backup without that directory has none of the {} raw images this layout needs, and the restore would fail with the disks already erased",
+                want.len()
+            )));
+            return None;
+        }
+    };
+    if want.iter().all(|w| !l.holds(&w.path)) {
+        problems.push(problem(None, "missing", format!(
+            "snapshot {snap} holds none of the {} raw images this layout needs ({} for {}, say): it isn't the backup this dump goes with, or the backup was made without them; nothing else gives those volumes back",
+            want.len(),
+            want[0].path,
+            want[0].of
+        )));
+        return Some(l.clone());
+    }
+    for w in &want {
+        match (l.0.get(&w.path), w.bytes) {
+            (None, _) => problems.push(problem(Some(&w.path), "missing", format!(
+                "{}: its raw image {} isn't in snapshot {snap}, and nothing else gives its content back: back up again with it (the dump's storage.backup_sources lists it)",
+                w.of, w.path
+            ))),
+            (Some(Some(have)), Some(need)) if *have != need => problems.push(
+                problem(Some(&w.path), "size", format!(
+                    "{}: its raw image {} in snapshot {snap} is {have} bytes, not the {need} this plan needs: it isn't the one the dump goes with, or the plan changed its size",
+                    w.of, w.path
+                ))
+                .with("have_bytes", *have)
+                .with("need_bytes", need),
+            ),
+            _ => {}
+        }
+    }
+    Some(l.clone())
+}

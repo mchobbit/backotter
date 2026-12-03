@@ -577,6 +577,19 @@ pub(crate) fn key_file_unsafe(
 
 /// Every check `plan` makes; the writing stages make them again first.
 pub fn check(layout: &Layout, opts: &Options, sys: &Sys) -> Planned {
+    let listed = super::rawlist::Listed::new();
+    let listed = super::rawlist::may_list(opts).then_some(&listed);
+    check_listed(layout, opts, sys, listed)
+}
+
+/// `check`, with the snapshot's raw images listed at most once for LISTED
+/// (load/rawlist.rs), for a caller that checks twice; not at all without it.
+fn check_listed(
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    listed: Option<&super::rawlist::Listed>,
+) -> Planned {
     // A layout not yet edited for --reformat (a caller other than load::run).
     let edited = super::reformat::edited(layout, &opts.reformats);
     let layout = edited.as_ref().unwrap_or(layout);
@@ -588,15 +601,39 @@ pub fn check(layout: &Layout, opts: &Options, sys: &Sys) -> Planned {
         system,
     } = target::prepare(layout, opts, sys);
     let layout = &*layout;
+    let no_archiver = archiver_problem(sys, opts);
+    let exe = find(sys, &opts.archiver).filter(|_| no_archiver.is_none());
+    let (mut raw_problems, mut raw_notes) = (Vec::new(), Notes::new());
+    let with_images;
+    let opts = match super::rawlist::check(
+        sys,
+        layout,
+        opts,
+        exe.as_deref(),
+        listed,
+        &mut raw_problems,
+        &mut raw_notes,
+    ) {
+        Some(l) => {
+            with_images = Options {
+                raw_images: Some(l),
+                ..opts.clone()
+            };
+            &with_images
+        }
+        None => opts,
+    };
     let built = commands::build(layout, opts, &mapping);
     let mut problems = mapping.problems.clone();
     problems.extend(built.coded_problems());
-    problems.extend(archiver_problem(sys, opts));
+    problems.extend(no_archiver);
+    problems.extend(raw_problems);
     problems.extend(missing_tools(sys, &built));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
+    notes.extend(raw_notes.0);
     problems.extend(zfs_problems(sys, layout, &mut notes));
     problems.extend(super::kernelfs::problems(
         sys, opts, layout, &built, &mut notes,
@@ -749,11 +786,13 @@ pub fn json_run(
     } else {
         opts
     };
-    let p = check(layout, opts, sys);
+    let listed = super::rawlist::Listed::new();
+    let listed = super::rawlist::may_list(opts).then_some(&listed);
+    let p = check_listed(layout, opts, sys, listed);
     let mut text_opts = opts.clone();
     text_opts.json = false;
     text_opts.expect_plan = None;
-    let tp = check(layout, &text_opts, sys);
+    let tp = check_listed(layout, &text_opts, sys, listed);
     let (_, text, err) = render(layout, &text_opts, &tp, true);
     let code = if p.problems.is_empty() {
         EXIT_OK

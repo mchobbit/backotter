@@ -29,6 +29,9 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      Kingston's second plan (plan_failed)
   app-lovelace-changed  app-lovelace, its Review plan with a problem
                      (plan_changed: the help screen and its fix)
+  app-lovelace-empty  app-lovelace, its Review plan with two LVs the dump
+                     couldn't read (lv_unread), each gone once
+                     --accept-empty names it
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-rec-debian13-again  app-rec-debian13 after a stopped copy: status says
@@ -93,7 +96,7 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=()):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
     COMMIT adds --expect-plan and --commit, as Load::run_of does."""
@@ -116,6 +119,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
         a += ["--fit-largest", str(fit)]
     for m in reformat:
         a += ["--reformat", m]
+    for lv in empty:
+        a += ["--accept-empty", lv]
     if removable:
         a += ["--removable", "--no-nvram"]
     if commit:
@@ -864,6 +869,31 @@ def plan_changed(doc):
     doc["ok"], doc["exit"] = False, 4
 
 
+def lovelace_empty():
+    scen = "app-lovelace-empty"
+    lovelace(scen, review=unread(EMPTY))
+    keys = ("cryptroot", "cryptsrv")
+    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    for i, n in enumerate((1, 2)):
+        doc = plan(cands, both, maps=[1, 2], keys_given=True)
+        unread(EMPTY[n:])(doc)
+        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=EMPTY[:n]), doc)
+
+
+EMPTY = ["vg0/vm-101-disk-0", "vg0/scratch"]
+
+
+def unread(lvs):
+    def edit(doc):
+        for lv in lvs:
+            doc["problems"].append({"code": "lv_unread", "text": "thin LV %s (8 GiB) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read: load would make it empty; activate it (lvchange -ay %s), then dump and back up again, remove it if nothing needs it, or give --accept-empty %s if it may come back empty" % (lv, lv, lv),
+                                    "lv": lv, "bytes": 8 << 30})
+        if lvs:
+            doc["ok"], doc["exit"] = False, 4
+    return edit
+
+
 def unshown(doc):
     doc["candidates"] = [c for c in doc["candidates"] if c["node"] != "nvme0n1"]
 
@@ -876,6 +906,7 @@ if __name__ == "__main__":
     lovelace_sizes()
     lovelace_trouble()
     lovelace("app-lovelace-changed", review=plan_changed)
+    lovelace_empty()
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace_luks()
     lovelace_luks_older()

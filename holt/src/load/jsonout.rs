@@ -381,7 +381,9 @@ fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
 /// would do and to what: each stage's steps (kind, argv, environment, path,
 /// device, and their input's SHA-256), and each target's node, by-id link,
 /// size, kernel serial and WWID.  Not over the time, the text, the notes or
-/// the candidates.
+/// the candidates; and not over whether the backup has a raw image's SHA-256
+/// beside it (`planned_argv`), which a stage after restore, alone, doesn't
+/// look for.
 pub fn plan_sha256(
     built: &super::commands::Built,
     mapping: &Mapping,
@@ -397,7 +399,7 @@ pub fn plan_sha256(
                 .map(|c| {
                     Obj::new()
                         .set("kind", kind(c))
-                        .set("argv", c.argv.clone())
+                        .set("argv", c.planned_argv.as_ref().unwrap_or(&c.argv).clone())
                         .set("env", env_of(c))
                         .set("path", c.write.clone())
                         .set("dev", c.check.as_ref().map(|(d, _)| d.clone()))

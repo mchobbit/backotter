@@ -57,6 +57,9 @@ pub struct Load {
     pub fit_largest: Option<u64>,
     /// `--reformat MOUNT=TYPE`, from Advanced.
     pub reformat: Vec<(String, String)>,
+    /// `--accept-empty VG/LV`: the LVs whose content the dump couldn't
+    /// read that the user agreed may come back empty (Review's problem).
+    pub accept_empty: Vec<String>,
     /// `--removable --no-nvram` (Failure's "install without an entry").
     pub removable: bool,
     pub commit: bool,
@@ -77,6 +80,7 @@ impl Load {
             expect_plan: None,
             fit_largest: None,
             reformat: Vec::new(),
+            accept_empty: Vec::new(),
             removable: false,
             commit: false,
         }
@@ -215,6 +219,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             for (m, t) in &l.reformat {
                 v.extend([os("--reformat"), os(&format!("{m}={t}"))]);
             }
+            for lv in &l.accept_empty {
+                v.extend([os("--accept-empty"), os(lv)]);
+            }
             if l.removable {
                 v.extend([os("--removable"), os("--no-nvram")]);
             }
@@ -271,6 +278,7 @@ mod tests {
             l.expect_plan = Some("ab".repeat(32));
             l.fit_largest = Some(5);
             l.reformat.push(("/srv".into(), "xfs".into()));
+            l.accept_empty.push("pve/vm-101-disk-0".into());
             l.removable = true;
             // Every screen asks for --commit: the dry run still never
             // passes it.
@@ -332,7 +340,7 @@ mod tests {
                 "load /run/bko-rescue/layout.json --json --through close --repo sftp://nas.local/backotter/lovelace \
                  --password-file /run/bko-rescue/s-1-0/password --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
                  --map sda=nvme0n1 --erase nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
-                 --expect-plan {} --fit-largest 5 --reformat /srv=xfs --removable --no-nvram",
+                 --expect-plan {} --fit-largest 5 --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --removable --no-nvram",
                 "ab".repeat(32)
             )
         );

@@ -9,9 +9,10 @@
 //! so a base image's zero runs stay unprovisioned, and a snapshot gets only
 //! the chunks that differ from its origin, so the pool's sharing survives.
 
+use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, Thin, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size, thin_of, zero,
-    zero_disk,
+    Builder, Cmd, Thin, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size, no_autoactivation,
+    thin_of, zero, zero_disk,
 };
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
@@ -71,28 +72,58 @@ pub(crate) fn dump_argv(
     path: &str,
 ) -> Vec<String> {
     let mut a = prefix.to_vec();
-    let base = archiver.rsplit('/').next().unwrap_or(archiver);
     a.push("dump".into());
-    if base.contains("restic") && !base.contains("rustic") {
+    if is_restic(archiver) {
         a.extend([snapshot.to_string(), path.to_string()]);
     } else {
-        let (id, p) = match snapshot.split_once(':') {
-            Some((id, sub)) if !sub.trim_end_matches('/').is_empty() => (
-                id.to_string(),
-                format!("{}{path}", sub.trim_end_matches('/')),
-            ),
-            Some((id, _)) => (id.to_string(), path.to_string()),
-            None => (snapshot.to_string(), path.to_string()),
-        };
-        a.push(format!("{id}:{p}"));
+        a.push(snapshot_path(snapshot, path));
     }
     a
 }
 
+/// Whether ARCHIVER (--archiver) is restic rather than rustic, by its name.
+pub(crate) fn is_restic(archiver: &str) -> bool {
+    let base = archiver.rsplit('/').next().unwrap_or(archiver);
+    base.contains("restic") && !base.contains("rustic")
+}
+
+/// rustic's SNAPSHOT:PATH for PATH of --snapshot's SNAPSHOT, which may name
+/// a subdirectory itself (SNAPSHOT:SUB).
+pub(crate) fn snapshot_path(snapshot: &str, path: &str) -> String {
+    match snapshot.split_once(':') {
+        Some((id, sub)) => format!("{id}:{}{path}", sub.trim_end_matches('/')),
+        None => format!("{snapshot}:{path}"),
+    }
+}
+
+/// What an image's SHA-256 is checked by.
+pub(crate) enum ImageSha {
+    None,
+    /// The dump's own (a raw partition's, crate::rawpart).
+    Dump(String),
+    /// The sidecar beside the image in the backup (load/rawlist.rs): the
+    /// archiver's dump of it, and its path.
+    Sidecar(Vec<String>, String),
+}
+
+/// The `sh -c` script's IMAGE within a message's double quotes: `shell_quote`
+/// leaves a plain one as it is, which is literal there (as is an empty one);
+/// any other ends the double quotes for its single-quoted word.
+fn in_message(image: &str) -> String {
+    let q = shell_quote(image);
+    if q == image || image.is_empty() {
+        image.to_string()
+    } else {
+        format!("\"{q}\"")
+    }
+}
+
 /// The raw-write stage's `sh -c` script: the archiver's DUMP (its argv)
-/// piped to `EXE raw-write` on DEV, failing when the dump did.  Every value
-/// is shell-quoted: IMAGE comes from the layout, in the failure message
-/// too (`RustAudit1` H7-02).
+/// piped to `EXE raw-write` on DEV, failing when the dump did, with the
+/// image's SHA-256 checked when it is known: a stream of another one is a
+/// failure, and so is a sidecar that can't be read back.  Every value is
+/// shell-quoted: IMAGE comes from the layout, in the failure message too
+/// (`RustAudit1` H7-02).
 fn raw_write_script(
     dump: &[String],
     exe: &str,
@@ -100,44 +131,45 @@ fn raw_write_script(
     bytes: u64,
     chunk: u64,
     image: &str,
+    sha: &ImageSha,
 ) -> String {
-    raw_write_script_sha(dump, exe, dev, bytes, chunk, image, None)
-}
-
-/// `raw_write_script`, with `--sha256 SHA` when the image's SHA-256 is
-/// known (a raw partition's, crate::rawpart): a stream of another one is
-/// a failure.
-fn raw_write_script_sha(
-    dump: &[String],
-    exe: &str,
-    dev: &str,
-    bytes: u64,
-    chunk: u64,
-    image: &str,
-    sha: Option<&str>,
-) -> String {
-    let dump = dump
-        .iter()
-        .map(|w| shell_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let words = |argv: &[String]| {
+        argv.iter()
+            .map(|w| shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let dump = words(dump);
     let st = format!("{RUN_DIR}/raw-dump.status");
-    // IMAGE within the message's double quotes: shell_quote leaves a plain
-    // one as it is, which is literal there (as is an empty one); any other
-    // ends the double quotes for its single-quoted word.
-    let q = shell_quote(image);
-    let shown = if q == image || image.is_empty() {
-        image.to_string()
-    } else {
-        format!("\"{q}\"")
+    let shown = in_message(image);
+    let (first, flag) = match sha {
+        ImageSha::None => (String::new(), String::new()),
+        ImageSha::Dump(h) => (String::new(), format!(" --sha256 {}", shell_quote(h))),
+        ImageSha::Sidecar(argv, path) => {
+            let f = format!("{RUN_DIR}/raw.sha256");
+            (
+                format!(
+                    " {} > {f} || {{ echo \"the archiver's dump of {} failed\" >&2; exit 1; }};",
+                    words(argv),
+                    in_message(path)
+                ),
+                format!(" --sha256-file {f}"),
+            )
+        }
     };
     format!(
-        "rm -f {st}; udevadm settle; {{ {dump}; echo $? > {st}; }} | {} raw-write --size {bytes}{} --chunk {chunk} {}; w=$?; [ \"$(cat {st} 2>/dev/null)\" = 0 ] || {{ echo \"the archiver's dump of {shown} failed\" >&2; exit 1; }}; exit $w",
+        "rm -f {st};{first} udevadm settle; {{ {dump}; echo $? > {st}; }} | {} raw-write --size {bytes}{flag} --chunk {chunk} {}; w=$?; [ \"$(cat {st} 2>/dev/null)\" = 0 ] || {{ echo \"the archiver's dump of {shown} failed\" >&2; exit 1; }}; exit $w",
         shell_quote(exe),
-        sha.map(|h| format!(" --sha256 {}", shell_quote(h)))
-            .unwrap_or_default(),
         shell_quote(dev)
     )
+}
+
+/// The problem, TEXT, of LV FULL (VG/LV, BYTES long), whose content the dump
+/// couldn't read: one --accept-empty FULL answers.
+fn unread_problem(text: String, full: &str, bytes: u64) -> Problem {
+    Problem::new(ProblemCode::LvUnread, text)
+        .with("lv", full)
+        .with("bytes", bytes)
 }
 
 impl Builder<'_> {
@@ -309,9 +341,8 @@ impl Builder<'_> {
             }
             let image = s(&r, "image").unwrap_or_default();
             let dump = dump_argv(prefix, &self.opts.archiver, &self.opts.snapshot, &image);
-            let sha = s(&r, "sha256");
-            let script =
-                raw_write_script_sha(&dump, &exe, &dev, bytes, 1 << 20, &image, sha.as_deref());
+            let sha = s(&r, "sha256").map_or(ImageSha::None, ImageSha::Dump);
+            let script = raw_write_script(&dump, &exe, &dev, bytes, 1 << 20, &image, &sha);
             out.push(Cmd::new(&["sh", "-c", &script]).why(format!(
                 "{image} written to {dev} ({name}, a raw partition: {why}), only the chunks that differ, its {bytes} bytes and SHA-256 checked against the dump's"
             )).archiver());
@@ -352,12 +383,34 @@ impl Builder<'_> {
             let r = dm.get("raw_volume").cloned().unwrap_or(Value::Null);
             let image = s(&r, "image").unwrap_or_default();
             let dump = dump_argv(prefix, &self.opts.archiver, &self.opts.snapshot, &image);
-            let script = raw_write_script(&dump, &exe, dev, bytes, chunk, &image);
+            let side = super::rawlist::sidecar(&image);
+            let (sha, checked) = if self
+                .opts
+                .raw_images
+                .as_ref()
+                .is_some_and(|l| l.holds(&side))
+            {
+                let argv = dump_argv(prefix, &self.opts.archiver, &self.opts.snapshot, &side);
+                (
+                    ImageSha::Sidecar(argv, side),
+                    ", its SHA-256 checked against the .sha256 beside it in the backup",
+                )
+            } else {
+                (ImageSha::None, "")
+            };
+            let of = |sha| raw_write_script(&dump, &exe, dev, bytes, chunk, &image, sha);
+            let script = of(&sha);
+            let plain = of(&ImageSha::None);
             let why = s(&r, "why").unwrap_or_default();
             // The archiver's dump runs inside it (holt-json.md: the plan's
             // `archiver`, the stop's SIGINT); its stdout is the image, so
             // it keeps --no-progress under --json too.
-            Cmd::new(&["sh", "-c", &script]).why(format!("{image} written to {dev}, only the chunks that differ from what it holds ({why})")).archiver()
+            let c = Cmd::new(&["sh", "-c", &script]).why(format!("{image} written to {dev}, only the chunks that differ from what it holds{checked} ({why})")).archiver();
+            Cmd {
+                planned_argv: (plain != script)
+                    .then(|| ["sh", "-c", &plain].map(str::to_string).to_vec()),
+                ..c
+            }
         };
         // Raw volumes that aren't thin LVs (the general rule: a linear LV
         // holding a partition table or nothing bko-holt can mount).
@@ -498,6 +551,9 @@ impl Builder<'_> {
                                 ))
                             );
                         }
+                        if thin.no_autoactivation.contains(&l.name) {
+                            script += &format!(" && {}", lvm(no_autoactivation(&devices, &full)));
+                        }
                         if l.attrs.activation_skip {
                             script += &format!(
                                 " && {}",
@@ -523,8 +579,9 @@ impl Builder<'_> {
                             ""
                         };
                         out.push(Cmd::new(&["sh", "-c", &script]).why(format!(
-                            "thin snapshot {full}: lvcreate -s of {name}/{o} as its content now is, activation skip {} as on the source{size_note}{leftover}",
-                            if l.attrs.activation_skip { "on (-ky; activated with -K to be written)" } else { "off (-kn)" }
+                            "thin snapshot {full}: lvcreate -s of {name}/{o} as its content now is, activation skip {} as on the source{}{size_note}{leftover}",
+                            if l.attrs.activation_skip { "on (-ky; activated with -K to be written)" } else { "off (-kn)" },
+                            if thin.no_autoactivation.contains(&l.name) { ", no autoactivation" } else { "" }
                         )));
                         if l.attrs.read_only {
                             self.closers.push(
@@ -681,11 +738,12 @@ impl Builder<'_> {
                 (None, true) => "empty",
                 (None, false) => "with whatever its place on the target disks holds",
             };
-            self.problems.push(format!(
+            let text = format!(
                 "{} {full} ({size}) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read: load would make it {comes}; activate it (lvchange -ay{} {full}), then dump and back up again, remove it if nothing needs it, or give --accept-empty {full} if it may come back empty",
                 if thin { "thin LV" } else { "LV" },
                 if l.skip { " -K" } else { "" }
-            ));
+            );
+            self.coded(unread_problem(text, &full, l.bytes));
         }
         for full in &self.opts.accept_empty {
             if self.accepted.contains(full) {
@@ -781,6 +839,66 @@ impl Builder<'_> {
         ));
     }
 
+    /// Whether NAME's device sits on SRC, straight or through others.
+    fn sits_on(&self, name: &str, src: &str, depth: usize) -> bool {
+        let under = self.layout.slaves(name);
+        under.iter().any(|x| x == src)
+            || (depth < 8 && under.iter().any(|x| self.sits_on(x, src, depth + 1)))
+    }
+
+    /// A note for an LV load makes that was active when the dump was made
+    /// and holds what assemble would rebuild from its inside, but the dump
+    /// shows no inside: a LUKS container that was closed, a PV of no volume
+    /// group here, a member of no md array here (a guest's, as like as not,
+    /// straight on its disk).  Not one the layout does rebuild (the
+    /// container open, the group or array made), nor a raw volume.
+    pub(crate) fn closed_lv_note(&mut self, src: &str, ty: &str) {
+        let named = |sect: &str, crypt: bool| {
+            self.layout
+                .arr(&["storage", sect])
+                .iter()
+                .filter(|d| {
+                    !crypt || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                })
+                .filter_map(|d| s(d, "name"))
+                .any(|n| self.sits_on(&n, src, 0))
+        };
+        let what = match ty {
+            "crypto_LUKS" if !named("dm_devices", true) => {
+                "a LUKS container that was closed when the dump was made"
+            }
+            "LVM2_member"
+                if !self
+                    .layout
+                    .arr(&["storage", "lvm", "volume_groups"])
+                    .iter()
+                    .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
+                    .flatten()
+                    .any(|p| s(p, "device").as_deref() == Some(src)) =>
+            {
+                "an LVM physical volume of no volume group in the dump"
+            }
+            "linux_raid_member" if !named("md_arrays", false) => {
+                "a member of an md array that wasn't running when the dump was made"
+            }
+            _ => return,
+        };
+        let Some(d) = self.layout.device(src) else {
+            return;
+        };
+        let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+        let (Some("lvm"), Some(vg), Some(lv)) = (dm("target"), dm("vg"), dm("lv")) else {
+            return;
+        };
+        if !self.names.made.contains_key(src) || self.is_raw_volume(src) || self.volatile(vg, lv) {
+            return;
+        }
+        let note = format!(
+            "{vg}/{lv}: it holds {what}, so load makes nothing on it and its content doesn't come back: the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
+        );
+        self.notes.push(note);
+    }
+
     /// Every thin snapshot must come back from a raw image: one whose
     /// device the dump doesn't have (inactive when it was made), or that
     /// holds what the dump didn't take raw, is a problem, with or without
@@ -801,9 +919,18 @@ impl Builder<'_> {
                 let full = format!("{name}/{}", l.name);
                 let dm = self.lv_dm(&name, &l.name).cloned();
                 match dm {
-                    None => self.problems.push(format!("thin snapshot {full} (of {o}) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read; dump and back up again (bko-holt dump activates such LVs read-only itself when it runs as root; its warnings say why it didn't), or give --accept-empty {full} to have it as an empty thin LV of its own")),
+                    None => {
+                        let text = format!(
+                            "thin snapshot {full} (of {o}) wasn't active when the dump was made, so the dump has no device for it and its content wasn't read; dump and back up again (bko-holt dump activates such LVs read-only itself when it runs as root; its warnings say why it didn't), or give --accept-empty {full} to have it as an empty thin LV of its own"
+                        );
+                        self.coded(unread_problem(text, &full, l.bytes));
+                    }
                     Some(d) if d.get("raw_volume").is_none_or(Value::is_null) => {
-                        let what = d.at(&["content", "type"]).and_then(Value::as_str).unwrap_or("something").to_string();
+                        let what = d
+                            .at(&["content", "type"])
+                            .and_then(Value::as_str)
+                            .unwrap_or("something")
+                            .to_string();
                         self.problems.push(format!("thin snapshot {full} (of {o}) holds {what}, which the dump didn't take as a raw volume (it was mounted, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"));
                     }
                     Some(_) => {}
@@ -863,15 +990,16 @@ pub fn write_diff(
     write_diff_sha(input, dev, size, chunk, None)
 }
 
-/// `write_diff`, the input's SHA-256 checked against SHA when given (a
-/// raw partition's, crate::rawpart): another is an error, after the
-/// writes, so the device is then known not to be the dump's.
+/// `write_diff`, the input's SHA-256 checked against SHA's when given (and
+/// whose that is: the dump's, a raw partition's, crate::rawpart; or the
+/// sidecar's): another is an error, after the writes, so the device is then
+/// known not to be the source's.
 pub fn write_diff_sha(
     input: &mut dyn Read,
     dev: &File,
     size: Option<u64>,
     chunk: usize,
-    sha: Option<&str>,
+    sha: Option<(&str, &str)>,
 ) -> Result<Stats, String> {
     let mut hasher = crate::bytes::Sha256::new();
     let chunk = chunk.max(512);
@@ -932,11 +1060,11 @@ pub fn write_diff_sha(
         at += n as u64;
     }
     dev.sync_all().map_err(|e| format!("sync: {e}"))?;
-    if let Some(want) = sha {
+    if let Some((want, whose)) = sha {
         let got = hasher.hex();
         if !got.eq_ignore_ascii_case(want) {
             return Err(format!(
-                "the image's SHA-256 is {got}, not the dump's {want}: the device now holds an image that isn't the dump's"
+                "the image's SHA-256 is {got}, not {whose} {want}: the device now holds an image that isn't {whose}"
             ));
         }
     }
@@ -962,14 +1090,34 @@ fn same_or_write(
     Ok(())
 }
 
-/// `bko-holt raw-write [--size BYTES] [--chunk BYTES] DEV`: the image on
-/// standard input written to DEV, only where it differs (load's restore
-/// stage runs it; docs/design/qubes.md).
+/// The SHA-256 in FILE, an image's sidecar: the first word of its first
+/// line, as sha256sum prints it (which puts a backslash before it when it
+/// had to escape the file's name).
+fn sidecar_sha(file: &str) -> Result<String, String> {
+    let mut body = Vec::new();
+    File::open(file)
+        .and_then(|f| f.take(64 << 10).read_to_end(&mut body))
+        .map_err(|e| format!("{file}: {e}"))?;
+    let body = String::from_utf8_lossy(&body);
+    let line = body.lines().next().unwrap_or_default();
+    let word = line.split_whitespace().next().unwrap_or_default();
+    let word = word.strip_prefix('\\').unwrap_or(word);
+    if crate::rawpart::is_sha256(word) {
+        Ok(word.to_string())
+    } else {
+        Err(format!(
+            "{file} (the image's .sha256 in the backup) doesn't start with a SHA-256 (64 hex digits)"
+        ))
+    }
+}
+
+/// `bko-holt raw-write [--size BYTES] [--sha256 HEX | --sha256-file FILE]
+/// [--chunk BYTES] DEV`: the image on standard input written to DEV, only
+/// where it differs (load's restore stage runs it; docs/design/qubes.md).
 pub fn main(args: &[String]) -> u8 {
-    let usage =
-        "usage: bko-holt raw-write [--size BYTES] [--sha256 HEX] [--chunk BYTES] DEV < IMAGE";
+    let usage = "usage: bko-holt raw-write [--size BYTES] [--sha256 HEX | --sha256-file FILE] [--chunk BYTES] DEV < IMAGE";
     let (mut size, mut chunk, mut dev) = (None, 64usize << 10, None);
-    let mut sha: Option<String> = None;
+    let mut sha: Option<(String, &str)> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -980,11 +1128,24 @@ pub fn main(args: &[String]) -> u8 {
                     return 2;
                 }
             },
-            "--sha256" => match it
+            "--sha256" if sha.is_none() => match it
                 .next()
                 .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
             {
-                Some(h) => sha = Some(h.clone()),
+                Some(h) => sha = Some((h.clone(), "the dump's")),
+                None => {
+                    eprintln!("{usage}");
+                    return 2;
+                }
+            },
+            // Before DEV is opened: no sidecar that can't be read leads to
+            // an unchecked write.
+            "--sha256-file" if sha.is_none() => match it.next().map(|f| sidecar_sha(f)) {
+                Some(Ok(h)) => sha = Some((h, "its .sha256 file's")),
+                Some(Err(e)) => {
+                    eprintln!("bko-holt raw-write: {e}");
+                    return 1;
+                }
                 None => {
                     eprintln!("{usage}");
                     return 2;
@@ -1028,7 +1189,7 @@ pub fn main(args: &[String]) -> u8 {
         &f,
         size,
         chunk,
-        sha.as_deref(),
+        sha.as_ref().map(|(h, whose)| (h.as_str(), *whose)),
     ) {
         Ok(st) => {
             eprintln!(
@@ -1130,26 +1291,41 @@ mod tests {
         let (p, f) = dev(&[0u8; 4096]);
         let img = vec![5u8; 4096];
         let good = crate::bytes::sha256_hex(&img);
-        assert!(write_diff_sha(&mut &img[..], &f, Some(4096), 512, Some(&good)).is_ok());
+        assert!(
+            write_diff_sha(
+                &mut &img[..],
+                &f,
+                Some(4096),
+                512,
+                Some((&good, "the dump's"))
+            )
+            .is_ok()
+        );
         let bad = "0".repeat(64);
         assert!(
-            write_diff_sha(&mut &img[..], &f, Some(4096), 512, Some(&bad))
-                .unwrap_err()
-                .contains("not the dump's")
+            write_diff_sha(
+                &mut &img[..],
+                &f,
+                Some(4096),
+                512,
+                Some((&bad, "the dump's"))
+            )
+            .unwrap_err()
+            .contains("not the dump's")
         );
         // An empty slot: no image, the device made zero.
         let st = write_diff(&mut std::io::empty(), &f, Some(0), 512).unwrap();
         assert_eq!(st.written, 8);
         assert!(std::fs::read(&p).unwrap().iter().all(|&b| b == 0));
         std::fs::remove_file(p).unwrap();
-        let sc = raw_write_script_sha(
+        let sc = raw_write_script(
             &["d".into()],
             "/b",
             "/dev/vda3",
             4096,
             1 << 20,
             "/x.img",
-            Some(&good),
+            &ImageSha::Dump(good.clone()),
         );
         assert!(
             sc.contains(&format!(
@@ -1157,6 +1333,91 @@ mod tests {
             )),
             "{sc}"
         );
+    }
+
+    /// The sidecar's SHA-256: what sha256sum prints (a backslash first for
+    /// a name it escaped), and loud about anything else; raw-write checks
+    /// the image by it, and writes nothing when it can't be read.
+    #[test]
+    fn sidecar_checked() {
+        let img = vec![6u8; 4096];
+        let good = crate::bytes::sha256_hex(&img);
+        let (side, _) = dev(b"");
+        let side = side.to_str().unwrap().to_string();
+        for (body, ok) in [
+            (format!("{good}  lv.img\n"), true),
+            (format!("{good}\n"), true),
+            (good.to_ascii_uppercase(), true),
+            (format!("\\{good}  a\\nb\n"), true),
+            (format!("\n{good}\n"), false),
+            (good[..63].to_string(), false),
+            (format!("{good}0"), false),
+            (String::new(), false),
+        ] {
+            std::fs::write(&side, &body).unwrap();
+            let got = sidecar_sha(&side);
+            assert_eq!(got.is_ok(), ok, "{body:?}: {got:?}");
+            if let Ok(h) = got {
+                assert!(h.eq_ignore_ascii_case(&good), "{body:?}");
+            }
+        }
+        let (p, f) = dev(&[0u8; 4096]);
+        let bad = "1".repeat(64);
+        let e = write_diff_sha(
+            &mut &img[..],
+            &f,
+            Some(4096),
+            512,
+            Some((&bad, "its .sha256 file's")),
+        )
+        .unwrap_err();
+        assert!(e.contains("not its .sha256 file's 1111"), "{e}");
+        // Before the device is opened, let alone written: exit 1 (standard
+        // input is never read).
+        std::fs::write(&side, "no hash").unwrap();
+        std::fs::write(&p, [0u8; 4096]).unwrap();
+        let a = |x: &[&str]| main(&x.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let at = p.to_str().unwrap();
+        assert_eq!(a(&["--sha256-file", &side, at]), 1);
+        assert_eq!(a(&["--sha256-file", "/nonexistent/x", at]), 1);
+        assert_eq!(a(&["--sha256-file"]), 2);
+        assert_eq!(
+            a(&["--sha256", &good, "--sha256-file", &side, at]),
+            2,
+            "one or the other"
+        );
+        assert!(std::fs::read(&p).unwrap().iter().all(|&b| b == 0));
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(&side).unwrap();
+        // The script: the sidecar's dump first, its failure the stage's.
+        let sc = raw_write_script(
+            &["d".into(), "IMG".into()],
+            "/b",
+            "/dev/x",
+            4096,
+            512,
+            "/r/x.img",
+            &ImageSha::Sidecar(
+                vec!["d".into(), "latest:/r/it's.sha256".into()],
+                "/r/it's.sha256".into(),
+            ),
+        );
+        assert!(
+            sc.contains(&format!(
+                "raw-write --size 4096 --sha256-file {RUN_DIR}/raw.sha256 --chunk 512 /dev/x"
+            )),
+            "{sc}"
+        );
+        let (a, b) = (
+            sc.find("raw.sha256 ||").unwrap(),
+            sc.find("{ d IMG;").unwrap(),
+        );
+        assert!(a < b, "{sc}");
+        let ok = std::process::Command::new("sh")
+            .args(["-n", "-c", &sc])
+            .status()
+            .unwrap();
+        assert!(ok.success(), "sh -n: {sc}");
     }
 
     #[test]
@@ -1179,6 +1440,7 @@ mod tests {
             .unwrap(),
             "1a2b:/mnt/src/.bko-holt/raw/vg/lv.img"
         );
+        assert_eq!(snapshot_path("1a2b:/", "/x"), "1a2b:/x");
         let r = dump_argv(&pre, "/usr/bin/restic-bko", "latest", "/x.img");
         assert_eq!(&r[3..], ["dump", "latest", "/x.img"]);
         assert_eq!(
@@ -1202,6 +1464,7 @@ mod tests {
                 1 << 20,
                 65536,
                 image,
+                &ImageSha::None,
             )
         };
         let plain = "/.bko-holt/raw/vg/lv.img";

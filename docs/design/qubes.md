@@ -555,13 +555,17 @@ references are to files and functions.
   order: a mounted LV never; a Qubes `volatile` volume never; a volume
   qubes.xml names, with its revisions and `-snap`; a thin snapshot; the
   origin of one; an LV holding a partition table; an LV holding nothing
-  bko-holt recognises, or a type load can't make (`MADE`). An unmounted
+  bko-holt recognises, or a type load can't make (`MADE`); a PV of a volume
+  group that lies on idle LVs alone and has no active LV (`inner_vgs`: a
+  guest's, straight on its disk; 2026-12-03). An unmounted
   filesystem load can make stays a filesystem, unless dump activated the LV
   (below). Except for the qubes.xml
   lines the rule is every system's, not only Qubes's.
 - **dump doesn't write the images.** It lists them; whoever makes the
   backup copies each LV sparse to its path in the tree (the entry's `note`
-  gives a `cp --sparse=always`). In the farm that is `ht1-offline.sh`.
+  gives a `cp --sparse=always`). In the farm that is `ht1-offline.sh`,
+  which writes the SHA-256s too. The image's SHA-256 may go beside it as `VG/LV.img.sha256` (`sha256sum`'s
+  output), which load then checks the image by.
 - **Inactive LVs, read** (`activate_inactive`, `Activated`; the policy the
   user chose 2026-12-02, dump reads them and load refuses only what stayed
   unread, because Proxmox VE 9 makes its guests' LVs with autoactivation
@@ -672,7 +676,17 @@ references are to files and functions.
   the thin one empty, the linear or striped one with its signatures, first
   4 MiB and last 1 MiB cleared. A name that isn't such an LV is a problem.
 - **A note** (`unmounted_lv_note`) for an active LV mounted nowhere whose
-  filesystem load makes: it stays empty, as before.
+  filesystem load makes: it stays empty, as before. Another
+  (`closed_lv_note`, 2026-12-03) for an active LV holding a closed LUKS
+  container, a PV of no volume group in the dump or a member of no md array
+  in it: load makes nothing on it. Not for one with the container open, or
+  in a group or array that load makes.
+- **Autoactivation** (2026-12-03): off on the source for a pool, a thin LV
+  or a thin snapshot (`NOAUTOACTIVATE`) is off again, by `lvchange
+  --setautoactivation n` after each is made. Tried on LVM 2.03.31: lvcreate
+  refuses `--setautoactivation` with thin pools, thin LVs and snapshots
+  (Proxmox's lvm2 is patched), a snapshot doesn't inherit it, and
+  vgcfgrestore keeps the group's and the linear LVs'.
 - **A VG or ZFS pool in raw volumes alone** isn't made (`in_raw_volumes`):
   it comes back with their bytes.
 - **Without `--repo`** neither snapshots nor raw volumes are made;
@@ -695,14 +709,27 @@ references are to files and functions.
   (`dump_argv`: `rustic dump SNAPSHOT:PATH`, or restic's two arguments)
   into `bko-holt raw-write --size BYTES --chunk BYTES /dev/mapper/VG-LV`
   (`raw_write_script`); a failed dump fails the step.
+- **Looked for first** (`load/rawlist.rs`, 2026-12-03): with `--repo`, the
+  plan's checks, which every writing run makes again, list `/.bko-holt` of
+  the snapshot once (`rustic ls --json --long --recursive
+  SNAPSHOT:/.bko-holt`, or `restic ls --json --recursive SNAPSHOT
+  /.bko-holt`; a rustic before 0.12 refuses `--long` there and is asked
+  without, for the names alone). An image missing, or of another size, is the problem
+  `raw_image_missing`, and so is a listing that fails. Not looked: `--only
+  boot`, `close` and `status`, a layout with no image, and a plan without
+  `--commit` that would have the archiver ask for the password (a note).
 - **`raw-write`** (`write_diff`) compares each chunk (the pool's chunk
   size; 64 KiB for an LV that isn't thin) with what the device *now* holds
   and writes only those that differ. A fresh thin LV reads zeros, so zero
   runs stay unprovisioned; a snapshot gets only what differs from its
   origin. An input shorter or longer than `--size` is an error; past the
   input's end the device is made zero where it isn't. An LV's image has no
-  SHA-256 in the dump, so length is all that is checked (a raw *partition*
-  has one, below).
+  SHA-256 in the dump (a raw *partition*'s has, below). Where the listing
+  shows `IMAGE.sha256` beside the image, the step reads it back first and
+  `raw-write --sha256-file` checks the image by it, failing after the
+  writes; else length is all that is checked. The plan's hash is the same
+  either way (`planned_argv`), so a resume's `--only boot`, which doesn't
+  look, is still the plan reviewed.
 - `qubes_note` sums the raw volumes up by qube in one note; the plan still
   has a line per LV.
 
@@ -712,7 +739,8 @@ images under `RAWPART_DIR` by PARTUUID, a SHA-256 each, the same
 
 ### The Xen boot arm (`load/qubes.rs`)
 
-- **Refused** (`qubes_problems`): before 4.3; root on btrfs in fstab, or a
+- **Refused** (`qubes_problems`): before 4.3; booting by BIOS
+  (2026-12-03); root on btrfs in fstab, or a
   `file-reflink` pool; an `lvm_thin` pool of qubes.xml that isn't a thin
   pool of the dump's LVM.
 - **Boot stage** (`qubes_boot_cmds`, `boot_stage`'s grub arm on UEFI, ahead
@@ -740,8 +768,13 @@ small, origin missing, btrfs root, 4.2), `qubes_inactive_lvs`,
 `inner_volume_group_comes_with_its_raw_volume` and
 `qubes_thin_usage_from_one_dmsetup`; unit tests in both `qubes.rs` files,
 `rawvol.rs`, `osrel.rs`, `fit.rs` and `commands.rs` (`thin_refusals`).
-Not tested: the `file-reflink` and missing-pool refusals, shim, a missing
-`boot.xen` or `20_linux_xen`, and a wrong `rd.luks.uuid=`. No corpus dump
+`scenarios/rawvol.rs` (2026-12-03): `closed_lv_is_said_to_stay_empty`,
+`guest_vg_straight_on_an_lv`, `autoactivation_off_comes_back`,
+`raw_images_are_looked_for_first`, `raw_images_not_looked_for`,
+`raw_images_in_the_plan`, `unread_lvs_are_coded`, `qubes_boot_refusals`
+(BIOS, shim, no `boot.xen`, no `20_linux_xen`, a wrong `rd.luks.uuid=`) and
+`qubes_nvram_entry`.
+Not tested: the `file-reflink` and missing-pool refusals. No corpus dump
 yet (F7).
 
 ### The rigs
@@ -802,9 +835,13 @@ yet (F7).
   whole image is compared with a filesystem restored file by file, so
   little is shared, and the fit check, which counts the source's use,
   doesn't allow for that.
-- Qubes on BIOS: nothing refuses it, and it takes the generic BIOS GRUB
-  arm, without the Xen check.
-- `qubes_entry` is not run by HoltTest1 (`--no-nvram`).
+- `qubes_entry` is not run by HoltTest1 (`--no-nvram`); `qubes_nvram_entry`
+  tests its commands.
+- The listing of the raw images, the sidecars and `lvchange
+  --setautoactivation n` in load have run in scenarios only, against no real
+  repository or restored group (the LVM behaviour itself was tried on a farm
+  host, and the listings' form on small repositories with rustic-bko
+  0.12.0+backotter.4 and 0.11.4+backotter.3 and restic-bko 0.19.1).
 
 ## Finishing plan (2026-12-01)
 

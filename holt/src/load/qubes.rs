@@ -49,6 +49,9 @@ impl Builder<'_> {
                 "Qubes OS {ver}: bko-holt load restores Qubes OS 4.3 and later only"
             ));
         }
+        if !self.layout.uefi() {
+            self.problems.push("Qubes OS booting by BIOS: bko-holt load restores only a Qubes OS that boots by UEFI (GRUB 2, without shim); nothing here would make this one boot".into());
+        }
         let root_btrfs = self.layout.arr(&["storage", "fstab"]).iter().any(|e| {
             s(e, "file").as_deref() == Some("/") && s(e, "type").as_deref() == Some("btrfs")
         });
@@ -98,7 +101,8 @@ impl Builder<'_> {
             self.problems.push("Qubes OS through shim (Secure Boot): Qubes boots GRUB without shim, with Secure Boot off; bko-holt load doesn't support another setup".into());
             return out;
         }
-        let Some(xen) = self.layout.v.at(&["boot", "xen"]).cloned() else {
+        let xen = self.layout.v.at(&["boot", "xen"]);
+        let Some(xen) = xen.filter(|x| !x.is_null()).cloned() else {
             self.problems.push("Qubes OS: the dump has no boot.xen (no /boot/xen-*.gz was found), so there is no hypervisor for GRUB to boot".into());
             return out;
         };

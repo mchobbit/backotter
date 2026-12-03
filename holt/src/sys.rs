@@ -22,6 +22,16 @@ pub trait Runner {
         self.run(path, args)
     }
 
+    /// load's archiver (its absolute path), as long as it takes: reading a
+    /// repository over a slow link can outlast `time_limit`.  Its standard
+    /// output when it exits 0, else why not, with its own last line where
+    /// there is one.  ASKS: it may ask for the password on the terminal.
+    fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
+        let _ = asks;
+        self.run_file(path, args)
+            .ok_or_else(|| format!("{path} failed"))
+    }
+
     /// The command's standard output whatever its exit status, for a tool
     /// that prints what's wanted and fails anyway (NetBSD's disklabel on a
     /// disk without a label: it prints the made-up one).
@@ -82,6 +92,19 @@ impl Runner for RealRunner {
             return None;
         }
         self.exec(p, args)
+    }
+
+    fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
+        let argv: Vec<String> = std::iter::once(&path)
+            .chain(args)
+            .map(ToString::to_string)
+            .collect();
+        crate::luksfetch::run_dump(&argv, MAX_STDOUT, !asks, asks)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map_err(|e| match e {
+                crate::luksfetch::DumpFailed::Fetch { why, .. }
+                | crate::luksfetch::DumpFailed::TooBig(why) => why,
+            })
     }
 
     fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -499,6 +522,11 @@ impl Sys {
     /// Runs the program at an absolute path; see `Runner::run_file`.
     pub fn run_file(&self, path: &str, args: &[&str]) -> Option<String> {
         self.runner.run_file(path, args)
+    }
+
+    /// Runs load's archiver; see `Runner::run_archiver`.
+    pub fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
+        self.runner.run_archiver(path, args, asks)
     }
 
     /// Whether a system tool `run` would run is installed; see

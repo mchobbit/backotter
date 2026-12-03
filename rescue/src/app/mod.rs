@@ -258,6 +258,8 @@ pub struct App {
     pub(crate) keys: Vec<(String, Vec<String>, PathBuf)>,
     /// Advanced's filesystems: (mount point, type).
     pub(crate) reformat: Vec<(String, String)>,
+    /// The LVs (`VG/LV`) the user agreed may come back empty.
+    pub(crate) accept_empty: Vec<String>,
     /// What `status --json` found on the disks mapped.
     pub(crate) status: Option<plan::Status>,
     /// Resume's answer: Some(true) Go on, Some(false) Start again.
@@ -341,6 +343,7 @@ impl App {
             fit: Vec::new(),
             keys: Vec::new(),
             reformat: Vec::new(),
+            accept_empty: Vec::new(),
             status: None,
             resume: None,
             pass_round: None,
@@ -676,6 +679,7 @@ impl App {
         self.map.clear();
         self.fit.clear();
         self.reformat.clear();
+        self.accept_empty.clear();
         self.status = None;
         self.resume = None;
         self.pass_round = None;

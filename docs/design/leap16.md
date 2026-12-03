@@ -349,6 +349,20 @@ seek=512`); grubenv's own `saved_entry` is the restored file's.  The
 dumps then compare it, and ht1.sh FAILs a restored disk whose serial
 console has "invalid environment block" when the source's hasn't.
 
+## First real update (2026-12-02/03)
+
+- **Update:** run t2v-20261202T1729-ca2b on Chopin: 28 packages (glibc, shim,
+  kernel 6.12.0-160100.9), rebooted, merged (`updates=1`, generation
+  `71f88a286c93`); in-guest.sh dropped `Installation.repo`.
+- **GuestTest2:** PASS, t2v-20261203T0946-e7d2 on Chopin, after the user
+  accepted 11 new log lines and zypper's `Nothing to do.`
+- **Store:** published 2026-12-03 as `g71f88a286c93c48c`.  The first update
+  came over an `i` version, so `latest` needed `--set-latest`.  Linked on
+  Cinqcent, Cage, Czerny and Choubox; Copland was down.  Not pushed to Bigfoot.
+- **Snapshots (Decision 5):** the update added one pre/post pair (#2/#3,
+  `cleanup=number`, `NUMBER_LIMIT` 2-10).  One update can't show growth;
+  in-guest.sh is unchanged.  Recheck after the second update.
+
 ## Tests
 
 **SticTest1** (`testvm/stictest1/leap16`): from `tumbleweed`'s (Btrfs

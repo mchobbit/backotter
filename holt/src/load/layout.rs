@@ -338,6 +338,23 @@ impl Layout {
             || self.str_at(&["firmware", "mode"]) == Some("uefi")
     }
 
+    /// The firmware the source boots with, as people name it: what its disks
+    /// boot with ("BIOS or UEFI") where the dump says (`dump --disk`'s
+    /// `firmware.boots`), else the one it was booted with.
+    pub fn boots(&self) -> String {
+        let b: Vec<String> = self
+            .arr(&["firmware", "boots"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_uppercase)
+            .collect();
+        if b.is_empty() {
+            String::from(if self.uefi() { "UEFI" } else { "BIOS" })
+        } else {
+            b.join(" or ")
+        }
+    }
+
     pub fn hostname(&self) -> &str {
         self.str_at(&["host", "hostname"]).unwrap_or("?")
     }

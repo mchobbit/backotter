@@ -33,8 +33,16 @@
 # keeps (depot/, config/RELEASE/).  The "*" makes Sculpt use it at boot
 # without asking.  No swap: Genode never pages to disk.  BIOS (SeaBIOS) on
 # q35, as Genode's own tests run it: QEMU's older PC machine is too old for
-# Sculpt, and with OVMF (Chopin's, Debian 13) Sculpt 26.10 never gets past
-# GRUB's splash screen.  The disk is on AHCI and the NIC an e1000: Sculpt has
+# Sculpt.  It boots with OVMF too (the ESP's EFI/BOOT/BOOTX64.EFI), with
+# Secure Boot off and S3 off: vm-run --uefi --no-secure-boot ... --
+# -global ICH9-LPC.disable_s3=1 (sculpt-check.sh --uefi).  With S3 on, QEMU's
+# default, OVMF keeps 32 KiB of its own at 8 MiB (ACPI NVS), and Genode's boot
+# loader, bender, which runs under GRUB's splash, unpacks no kernel over it
+# (a 94 MiB segment from 4.3 MiB): "Reserved memory 800000+8000 type=4
+# overlaps with phdr 444000+5e53000", which shows on the serial port only
+# with "serial serial_fallback" after /boot/bender in grub.cfg, and it resets
+# after five minutes (26.10 and 26.10.1; 2026-12-03, QEMU 11.1, OVMF
+# 2025.02).  The disk is on AHCI and the NIC an e1000: Sculpt has
 # no virtio drivers.  2 GB RAM (it needs 1 GB).  Sculpt is graphical only: no
 # login on the serial port, no sshd, no host name and no root, so there's no
 # id_ed25519 or ssh-user, and vm-update can't update it: don't pass it to

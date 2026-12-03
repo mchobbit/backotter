@@ -16,7 +16,8 @@
 #     Sculpt's GENODE ext2 read-only;
 #   - a boot is checked as the guest allows: Redox by logging in as root on
 #     its serial console (redox/console.py) and asking uname and /etc/hostname,
-#     Sculpt by sculpt-check.sh (its screen, and its GENODE partition used).
+#     Sculpt by sculpt-check.sh (its screen, and its GENODE partition used),
+#     under SeaBIOS and then under OVMF.
 #
 # Qubes OS (qubes43) differs, being Linux in dom0 on LVM thin on LUKS:
 #   - its dumps are bko-holt's own Linux dump, run chrooted into dom0's
@@ -391,7 +392,9 @@ boot_check() { # IMAGE NAME
         local d=$R/check-$2
         rm -rf "$d"; mkdir -p "$d"
         ln -s "$1" "$d/sculpt-check.qcow2"; cp "$gdir/vm-run-options" "$d/"
-        "$T/sculpt-check.sh" "$d" > "$R/logs/$2-check.log" 2>&1
+        # Both ways its image boots: SeaBIOS (vm-run-options) and OVMF.
+        "$T/sculpt-check.sh" "$d" > "$R/logs/$2-check.log" 2>&1 &&
+            "$T/sculpt-check.sh" --uefi --screen "$d/check-screen-uefi.png" "$d" >> "$R/logs/$2-check.log" 2>&1
         return
     fi
     local sock=$R/console-$2.sock log=$R/logs/$2-serial.log ov=$R/boot-$2.qcow2
@@ -414,7 +417,7 @@ boot_check() { # IMAGE NAME
 phase_source() {
     say "== source: $G (read off its disks)"
     rm -f "$SRC"; qemu-img create -q -f qcow2 -b "$gimg" -F qcow2 "$SRC"
-    local how="sculpt-check: screen and partition"
+    local how="sculpt-check: screen and partition, BIOS and UEFI"
     [[ $KIND == redox ]] && how="root's login on its serial console"
     if boot_check "$SRC" source; then
         [[ $KIND == qubes ]] && how="bko-qubes-check.service: $(grep -c '^BKO-QUBES-CHECK .* PASS' "$R/logs/source-check.log") items PASS, $(grep '^BKO-QUBES-CHECK DONE' "$R/logs/source-check.log")"

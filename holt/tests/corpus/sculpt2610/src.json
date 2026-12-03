@@ -19,7 +19,8 @@
     "architecture": "x86_64"
   },
   "firmware": {
-    "mode": "bios"
+    "mode": "bios",
+    "boots": ["bios", "uefi"]
   },
   "storage": {
     "disks": [
@@ -454,7 +455,11 @@
     "loader": {
       "name": "sculpt",
       "firmware": "bios",
-      "evidence": ["read off the disks: their boot areas are kept byte for byte"]
+      "evidence": [
+        "read off the disks: their boot areas are kept byte for byte",
+        "vdb2: EFI/BOOT/BOOTX64.EFI",
+        "vdb: MBR boot code (grub2)"
+      ]
     }
   },
   "warnings": []

@@ -11,8 +11,11 @@
 #     finding no errors it can't fix in what it left after being stopped.
 # The disk itself isn't written.
 #
-# Usage: ./sculpt-check.sh [--disk DISK] [--boot-sha256 HEX] [--screen PNG] WORK_DIR
+# Usage: ./sculpt-check.sh [--uefi] [--disk DISK] [--boot-sha256 HEX] [--screen PNG] WORK_DIR
 #   e.g. ./sculpt-check.sh vms/sculpt2610
+#   --uefi              boot with OVMF, not vm-run-options' SeaBIOS: Secure Boot
+#                       off (its GRUB isn't signed) and S3 off, without which
+#                       Sculpt never gets past GRUB's splash (make-sculpt.sh)
 #   --disk DISK         boot DISK (a qcow2, an overlay on top of the guest's
 #                       image too: sculpt-update's) instead of WORK_DIR's one
 #                       sculpt*.qcow2; WORK_DIR still gives vm-run-options
@@ -36,10 +39,11 @@ here=$(dirname "$(realpath "$0")")
 PATH=$PATH:/sbin:/usr/sbin
 die() { echo "sculpt-check: $*" >&2; exit 1; }
 
-usage="usage: $0 [--disk DISK] [--boot-sha256 HEX] [--screen PNG] WORK_DIR"
-disk="" boot_sha256="" shot=""
+usage="usage: $0 [--uefi] [--disk DISK] [--boot-sha256 HEX] [--screen PNG] WORK_DIR"
+disk="" boot_sha256="" shot="" uefi=no
 while [[ $# -gt 1 ]]; do
     case $1 in
+    --uefi) uefi=yes; shift; continue ;;
     --disk) disk=$(realpath "$2") ;;
     --boot-sha256) boot_sha256=$2 ;;
     --screen) shot=$(realpath -m "$2") ;;
@@ -58,6 +62,13 @@ fi
 [[ -f $disk ]] || die "no disk $disk"
 [[ -f $dir/vm-run-options ]] || die "$dir has no vm-run-options"
 shot=${shot:-$dir/check-screen.png}
+read -ra opts < "$dir/vm-run-options"
+qemu_args=() how=BIOS
+if [[ $uefi == yes ]]; then
+    how=UEFI qemu_args=(-global ICH9-LPC.disable_s3=1)
+    for i in "${!opts[@]}"; do [[ ${opts[$i]} != --q35 ]] || unset "opts[$i]"; done
+    opts=(--uefi --no-secure-boot "${opts[@]}")
+fi
 
 work=$(mktemp -d)
 qemu_pid=""
@@ -115,10 +126,9 @@ fi
 
 qemu-img create -q -f qcow2 -b "$disk" -F qcow2 "$work/overlay.qcow2"
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-echo "Booting $(basename "$disk") on an overlay, until the Leitzentrale is up (at most $BOOT_TIMEOUT s)"
-# shellcheck disable=SC2046
-SSH_PORT=$port "$here/vm-run" $(<"$dir/vm-run-options") --serial-log /dev/null "$work/overlay.qcow2" -- \
-    -monitor "unix:$work/mon.sock,server,nowait" -no-reboot >"$work/qemu.log" 2>&1 &
+echo "Booting $(basename "$disk") on an overlay ($how), until the Leitzentrale is up (at most $BOOT_TIMEOUT s)"
+SSH_PORT=$port "$here/vm-run" "${opts[@]}" --serial-log /dev/null "$work/overlay.qcow2" -- \
+    -monitor "unix:$work/mon.sock,server,nowait" -no-reboot "${qemu_args[@]}" >"$work/qemu.log" 2>&1 &
 qemu_pid=$!
 # The Leitzentrale: its background, (34, 41, 61), near the left edge below
 # the top bar and halfway down (its Diagnostics box can cover the bottom-left
@@ -166,4 +176,4 @@ qemu-img convert -f qcow2 -O raw "$work/overlay.qcow2" "$work/disk.raw"
 e2fsck -fy "$work/disk.raw?offset=$((start * 512))" >"$work/fsck.log" 2>&1 || [[ $? -eq 1 ]] || {
     cat "$work/fsck.log" >&2; die "GENODE* has errors after the boot"; }
 grep -q 'FILE SYSTEM WAS MODIFIED' "$work/fsck.log" && tidied=" (e2fsck tidied up after the stop)" || tidied=""
-echo "OK: Sculpt booted to the Leitzentrale and mounted GENODE*, which e2fsck finds without errors$tidied"
+echo "OK: Sculpt booted ($how) to the Leitzentrale and mounted GENODE*, which e2fsck finds without errors$tidied"

@@ -523,7 +523,7 @@ are: Cinqcent, Copland and Cage, not Chopin; Test2 pins it to Cinqcent,
 `classes.json` `holt.pins`;
 Sculpt's GENODE ext2 read-only); a boot is checked by logging in as root on
 Redox's serial console (`redox/console.py`), and by `sculpt-check.sh` for
-Sculpt.  The rebuild is `ht1.sh`'s, in the Linux rescuer.  It takes
+Sculpt, under SeaBIOS and then under OVMF (`--uefi`).  The rebuild is `ht1.sh`'s, in the Linux rescuer.  It takes
 `HT_VARIANT=refuse` as well as `bigger` and `oneshot`: see "The fitting
 variants".
 

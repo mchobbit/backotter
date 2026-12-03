@@ -118,6 +118,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   (`haiku.rs`): built for and run on each system itself;
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
+  Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists
+  what the disks boot with (`firmware.boots`), and `load` writes back both
+  boot areas.
 
 HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
 has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1

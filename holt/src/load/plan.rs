@@ -773,7 +773,7 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
         "# Source: {}, {}, {} boot with {}, dumped {}\n",
         layout.hostname(),
         layout.os_name(),
-        if layout.uefi() { "UEFI" } else { "BIOS" },
+        layout.boots(),
         layout
             .str_at(&["boot", "loader", "name"])
             .unwrap_or("an unknown loader"),

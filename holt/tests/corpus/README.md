@@ -722,6 +722,11 @@ raw dumps are), for each dump:
    carry a kernel build signature (alpinebsd's and netbsd11's
    `os.kernel_version`, NetBSD's build address), as are the eight GRUB
    locale names, NAME@VARIANT with a `.mo` suffix, on elementary8's and elementary8-luks's
+sculpt2610's `firmware.boots` and the boot areas in its loader's `evidence`
+were added to its dump by hand on 2026-12-03, when `dump --disk` began to
+read them (the same as run scuefi1's dump of the same disk has); redox's
+dump is from before.
+
    ESPs.  A word of
    `os.kernel_version` or `os.kernel_release` (which redact.rs leaves as
    they are) that is a hostname redact.rs replaced becomes that hostname's

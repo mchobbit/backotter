@@ -358,7 +358,7 @@ console has "invalid environment block" when the source's hasn't.
   accepted 11 new log lines and zypper's `Nothing to do.`
 - **Store:** published 2026-12-03 as `g71f88a286c93c48c`.  The first update
   came over an `i` version, so `latest` needed `--set-latest`.  Linked on
-  Cinqcent, Cage, Czerny and Choubox; Copland was down.  Not pushed to Bigfoot.
+  all five caches (Copland was down at first); pushed to Bigfoot the same day.
 - **Snapshots (Decision 5):** the update added one pre/post pair (#2/#3,
   `cleanup=number`, `NUMBER_LIMIT` 2-10).  One update can't show growth;
   in-guest.sh is unchanged.  Recheck after the second update.

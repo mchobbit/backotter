@@ -14,7 +14,10 @@
 //!
 //! The backup tree is post-install's shape: the booted slot at `/`, `/var`
 //! and `/efi`, the ESP at `/esp`, home at `/home`, and the other slot as a
-//! chroot at `/mnt`, `/mnt/var` and `/mnt/efi`.  dump lists all eight in
+//! chroot at `/var/mnt`, `/var/mnt/var` and `/var/mnt/efi`: where
+//! post-install's `/mnt` really is, a symlink to `var/mnt` on every rootfs
+//! (a mount point itself it can't be in the restored tree; tmpfiles makes
+//! `/var/mnt` on the booted slot's var).  dump lists all eight in
 //! `storage.backup_sources` (replacing the mounts' list), the other slot's
 //! three with the read-only mount a backup makes for them.  dump reads them
 //! through read-only mounts of its own at `/run/bko-holt/steamos-PARTLABEL`
@@ -90,9 +93,9 @@ pub(crate) fn tree_path(label: &str, slf: &str) -> Option<&'static str> {
         ("rootfs", Some(s)) if s == slf => "/",
         ("var", Some(s)) if s == slf => "/var",
         ("efi", Some(s)) if s == slf => "/efi",
-        ("rootfs", Some(s)) if s == o => "/mnt",
-        ("var", Some(s)) if s == o => "/mnt/var",
-        ("efi", Some(s)) if s == o => "/mnt/efi",
+        ("rootfs", Some(s)) if s == o => "/var/mnt",
+        ("var", Some(s)) if s == o => "/var/mnt/var",
+        ("efi", Some(s)) if s == o => "/var/mnt/efi",
         _ => return None,
     })
 }
@@ -192,12 +195,21 @@ fn conf_flag(c: &[(String, String)], k: &str) -> bool {
         .is_some_and(|n| n != 0)
 }
 
-/// The slot steamcl boots, by its rule (steamos-efi `bootload.c`): the
-/// confs from the newest `boot-requested-at` to the oldest, those with
-/// `image-invalid` after all the rest, skipping any with `boot-other` set.
-/// Ties keep A before B.  When every conf is skipped, the first in that
-/// order, and true (a fallback steamcl's own source doesn't spell out).
-/// None when there is no conf.
+/// Whether a boot record names a loader of its own (`loader`), which steamcl
+/// takes before the slot's GRUB.
+fn conf_loader(c: &[(String, String)]) -> bool {
+    conf_get(c, "loader").is_some_and(|v| !v.is_empty())
+}
+
+/// The slot steamcl boots, by its rule (steamos-efi `bootload.c`,
+/// `find_loaders` and `choose_steamos_loader`; the same in 20251023.1, which
+/// 3.8.14 has, and in 20261013.1): its stable sort puts the confs from the
+/// oldest `boot-requested-at` to the newest, those with `image-invalid`
+/// before all the rest, and it walks them from the last, skipping any with
+/// `boot-other` set.  So a tie (both 0 on a fresh install) boots B: the
+/// firmware lists efi-A's partition first.  When every conf is skipped, the
+/// last one walked (the oldest), and true.  None when there is no conf.  A
+/// slot with no loader is no candidate: the caller leaves it out.
 pub(crate) fn selected(confs: &[(&str, Vec<(String, String)>)]) -> Option<(String, bool)> {
     let mut order: Vec<&(&str, Vec<(String, String)>)> = confs.iter().collect();
     let stamp = |c: &[(String, String)]| {
@@ -206,11 +218,11 @@ pub(crate) fn selected(confs: &[(&str, Vec<(String, String)>)]) -> Option<(Strin
             .unwrap_or(0)
     };
     order.sort_by(|a, b| {
-        conf_flag(&a.1, "image-invalid")
-            .cmp(&conf_flag(&b.1, "image-invalid"))
-            .then(stamp(&b.1).cmp(&stamp(&a.1)))
+        conf_flag(&b.1, "image-invalid")
+            .cmp(&conf_flag(&a.1, "image-invalid"))
+            .then(stamp(&a.1).cmp(&stamp(&b.1)))
     });
-    if let Some(c) = order.iter().find(|c| !conf_flag(&c.1, "boot-other")) {
+    if let Some(c) = order.iter().rev().find(|c| !conf_flag(&c.1, "boot-other")) {
         return Some((c.0.to_string(), false));
     }
     order.first().map(|c| (c.0.to_string(), true))
@@ -652,21 +664,6 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             o
         })
     });
-    let sel = selected(&confs);
-    let boot_other = {
-        let mut o = Obj::new();
-        for (s, c) in &confs {
-            o.put(s, conf_flag(c, "boot-other"));
-        }
-        o.build()
-    };
-    let esp_json = esp.map(|mut o| {
-        o.put("selected", sel.as_ref().map(|x| x.0.clone()));
-        o.put("selected_fallback", sel.as_ref().map(|x| x.1));
-        o.put("boot_other", boot_other.clone());
-        o.build()
-    });
-
     // Each slot: its efi, rootfs and var.
     let mut slots = Vec::new();
     let mut kernels = Vec::new();
@@ -685,6 +682,31 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         }
         slots.push(r.json.build());
     }
+
+    // The slot steamcl boots: of those with a loader (an efi partition that
+    // wasn't read counts as having one).
+    let boot_other = {
+        let mut o = Obj::new();
+        for (s, c) in &confs {
+            o.put(s, conf_flag(c, "boot-other"));
+        }
+        o.build()
+    };
+    confs.retain(|(s, c)| {
+        conf_loader(c)
+            || !slots.iter().any(|v: &Value| {
+                v.get("slot").and_then(Value::as_str) == Some(*s)
+                    && v.at(&["read", "efi"]) == Some(&Value::Bool(true))
+                    && v.get("grubx64_efi").is_none_or(Value::is_null)
+            })
+    });
+    let sel = selected(&confs);
+    let esp_json = esp.map(|mut o| {
+        o.put("selected", sel.as_ref().map(|x| x.0.clone()));
+        o.put("selected_fallback", sel.as_ref().map(|x| x.1));
+        o.put("boot_other", boot_other.clone());
+        o.build()
+    });
     let sync = sys.read_trim(SYNC_TRIGGER);
     let pending = Obj::new()
         .set("reboot_for_update", sys.exists(REBOOT_FOR_UPDATE))
@@ -719,7 +741,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             let note = match path {
                 "/" => ROOT_NOTE,
                 "/efi" | "/esp" => AUTOMOUNT_NOTE,
-                "/mnt" | "/mnt/var" | "/mnt/efi" => HINT_NOTE,
+                "/var/mnt" | "/var/mnt/var" | "/var/mnt/efi" => HINT_NOTE,
                 _ => PLAIN_NOTE,
             };
             Some(BackupSource {
@@ -761,7 +783,7 @@ fn read_slot<'a>(
         efi.and_then(|r| with_mounted(sys, r, may_mount, |b| efi_json(sys, b, &mut o)))
             .is_some(),
     );
-    let dir = if booted { "/boot" } else { "/mnt/boot" };
+    let dir = if booted { "/boot" } else { "/var/mnt/boot" };
     let mut kernels = Vec::new();
     let mut profiles = None;
     let mut top_level = None;
@@ -834,10 +856,10 @@ mod tests {
     #[test]
     fn tree_paths() {
         assert_eq!(tree_path("rootfs-A", "A"), Some("/"));
-        assert_eq!(tree_path("rootfs-B", "A"), Some("/mnt"));
+        assert_eq!(tree_path("rootfs-B", "A"), Some("/var/mnt"));
         assert_eq!(tree_path("var-B", "B"), Some("/var"));
-        assert_eq!(tree_path("var-A", "B"), Some("/mnt/var"));
-        assert_eq!(tree_path("efi-A", "B"), Some("/mnt/efi"));
+        assert_eq!(tree_path("var-A", "B"), Some("/var/mnt/var"));
+        assert_eq!(tree_path("efi-A", "B"), Some("/var/mnt/efi"));
         assert_eq!(tree_path("efi-B", "B"), Some("/efi"));
         assert_eq!(tree_path("esp", "B"), Some("/esp"));
         assert_eq!(tree_path("home", "A"), Some("/home"));
@@ -878,17 +900,17 @@ mod tests {
             selected(&[("A", a.clone()), ("B", b_bad)]),
             Some(("A".into(), false))
         );
-        // Both skipped: the first in order, flagged.
+        // Both skipped: the last one walked, the oldest, flagged.
         let a_other = conf("boot-requested-at: 20261101120000\nboot-other: 1\n");
         assert_eq!(
             selected(&[("A", a_other), ("B", b_other)]),
-            Some(("B".into(), true))
+            Some(("A".into(), true))
         );
-        // Ties keep A first; one conf alone; none.
+        // A tie is B (a fresh install's two zeros); one conf alone; none.
         let t = conf("boot-requested-at: 5\n");
         assert_eq!(
             selected(&[("A", t.clone()), ("B", t.clone())]),
-            Some(("A".into(), false))
+            Some(("B".into(), false))
         );
         assert_eq!(selected(&[("B", t)]), Some(("B".into(), false)));
         assert_eq!(selected(&[]), None);

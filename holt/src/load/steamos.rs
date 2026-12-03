@@ -1,8 +1,9 @@
 //! `load` for `SteamOS` 3 (docs/design/steamos.md, S4).  The mount stage
 //! builds the backup's tree from the dump's eight partition roles: the slot
 //! the dump ran from ("self") at `/`, `/var` and `/efi`, the ESP at `/esp`,
-//! home at `/home`, and the other slot as a chroot at `/mnt`, `/mnt/var` and
-//! `/mnt/efi`.  Which slot is which comes from the dump, never from the boot
+//! home at `/home`, and the other slot as a chroot at `/var/mnt`,
+//! `/var/mnt/var` and `/var/mnt/efi` (what `/mnt`, a symlink on the rootfs,
+//! leads to).  Which slot is which comes from the dump, never from the boot
 //! records: after an update that wasn't rebooted into, those select the
 //! other one.  The boot stage regenerates nothing: every PARTUUID and fsid
 //! that the partsets, the `grub.cfg`s and GRUB's embedded config name is
@@ -58,6 +59,21 @@ fn role<'a>(st: &'a Value, label: &str) -> Option<&'a Value> {
     objs(st.get("roles"))
         .into_iter()
         .find(|r| r.get("partlabel").and_then(Value::as_str) == Some(label))
+}
+
+/// Whether E, a line of the dump's fstab, is one of the eight partitions at
+/// its own place in the tree (the image's fstab has /efi, /esp and /home).
+/// A line whose device the dump doesn't name counts by its place.
+pub fn fstab_of_the_eight(layout: &Value, e: &Value) -> bool {
+    let Some((st, slf)) = of(layout).and_then(|st| Some((st, self_slot(st)?))) else {
+        return false;
+    };
+    let file = s(e, "file");
+    let at = s(e, "resolves_to");
+    LABELS.iter().any(|l| {
+        tree_path(l, &slf).map(str::to_string) == file
+            && role(st, l).is_some_and(|r| at.is_none() || s(r, "device") == at)
+    })
 }
 
 /// Slot X's part of the dump.
@@ -217,13 +233,13 @@ gr() {
   set +f
 }
 for x in A B; do
-  if [ "$x" = "$self" ]; then r=$t; else r=$t/mnt; fi
+  if [ "$x" = "$self" ]; then r=$t; else r=$t/var/mnt; fi
   for pf in all self other shared A B dev; do psf "$r/efi/SteamOS/partsets" "$x" "$pf"; done
   gr "$x" "$r" "$r/efi"
 done
-# The boot records, and the slot steamcl boots by its own rule: the newest
-# boot-requested-at first, image-invalid ones after the rest, boot-other
-# ones skipped (when all are, the first).
+# The boot records, and the slot steamcl boots by its own rule: of the slots
+# with a loader, the newest boot-requested-at first (a tie: B), image-invalid
+# ones after the rest, boot-other ones skipped (when all are, the last).
 rec() {
   [ -f "$t/esp/SteamOS/conf/$1.conf" ] || return 1
   awk '
@@ -234,19 +250,25 @@ rec() {
       gsub(/^[ \t]+|[ \t\r]+$/, "", key); gsub(/^[ \t]+|[ \t\r]+$/, "", v)
       if (key == "image-invalid") inv = v
       else if (key == "boot-requested-at") at = v
-      else if (key == "boot-other") oth = v }
-    END { print (num(inv) + 0 != 0), num(at), (num(oth) + 0 != 0) }' "$t/esp/SteamOS/conf/$1.conf"
+      else if (key == "boot-other") oth = v
+      else if (key == "loader") ldr = v }
+    END { print (num(inv) + 0 != 0), num(at), (num(oth) + 0 != 0), (ldr != "") }' "$t/esp/SteamOS/conf/$1.conf"
 }
-if ra=$(rec A); then a=1; else a=; ra="1 0 1"; fi
-if rb=$(rec B); then b=1; else b=; rb="1 0 1"; fi
+if ra=$(rec A); then a=1; else a=; ra="1 0 1 0"; fi
+if rb=$(rec B); then b=1; else b=; rb="1 0 1 0"; fi
 [ -n "$a" ] || err "SteamOS/conf/A.conf isn't on the restored ESP"
 [ -n "$b" ] || err "SteamOS/conf/B.conf isn't on the restored ESP"
 if [ -n "$a" ] && [ -n "$b" ]; then
   set -- $ra $rb
-  one=A; two=B; o1=$3; o2=$6
-  if [ "$4" -lt "$1" ] || { [ "$4" -eq "$1" ] && [ "$5" -gt "$2" ]; }; then one=B; two=A; o1=$6; o2=$3; fi
+  if [ "$self" = A ]; then da=$t; db=$t/var/mnt; else da=$t/var/mnt; db=$t; fi
+  la=$4; [ ! -f "$da/efi/EFI/steamos/grubx64.efi" ] || la=1
+  lb=$8; [ ! -f "$db/efi/EFI/steamos/grubx64.efi" ] || lb=1
+  if [ "$1" -lt "$5" ] || { [ "$1" -eq "$5" ] && [ "$2" -gt "$6" ]; }; then one=A; two=B; o1=$3; else one=B; two=A; o1=$7; fi
   now=$one
-  if [ "$o1" = 1 ] && [ "$o2" = 0 ]; then now=$two; fi
+  [ "$o1" = 0 ] || now=$two
+  if [ "$la" = 0 ]; then now=B; fi
+  if [ "$lb" = 0 ]; then now=A; fi
+  if [ "$la$lb" = 00 ]; then now="(none: neither has a loader)"; fi
   [ "$now" = "$sel" ] || err "the restored boot records select slot $now, the dump's $sel (a backup taken across an update or a switch of slots?)"
 fi
 for f in "$t"/esp/efi/steamos/factory-reset/*.[cC][fF][gG]; do
@@ -336,10 +358,10 @@ impl Builder<'_> {
             };
             let what = match at {
                 "/" => "the slot the dump ran from, its rootfs",
-                "/mnt" => "the other slot's rootfs",
+                "/var/mnt" => "the other slot's rootfs",
                 "/esp" => "the ESP (steamcl, the boot records)",
                 "/home" => "home",
-                p if p.starts_with("/mnt/") => "the other slot's",
+                p if p.starts_with("/var/mnt/") => "the other slot's",
                 _ => "the slot the dump ran from",
             };
             let why = format!(
@@ -414,6 +436,7 @@ impl Builder<'_> {
                 self.problems.push(format!("SteamOS: the dump couldn't read {} (not run as root, or its read-only mount failed), so the plan can't tell whether the system can be restored; dump again as root", unread.join(", ")));
             }
         }
+        self.steamos_layout_problems(st);
         if yes(st, &["esp", "factory_reset"]) {
             self.problems.push(format!("SteamOS: a factory reset was asked for on the source ({} in the ESP's {}): the restored system would erase itself at its first boot; boot the source, or remove the request, and back up again", strs(st.at(&["esp", "factory_reset_files"])).join(", "), crate::steamos::FACTORY_RESET));
         }
@@ -453,6 +476,7 @@ impl Builder<'_> {
             .and_then(Value::as_str)
             .map(str::to_string);
         match selected.as_deref() {
+            None if SLOTS.iter().any(|x| st.at(&["esp", "confs", x]).is_some_and(|c| !c.is_null())) => self.problems.push("SteamOS: no slot has both a boot record and a loader (EFI/steamos/grubx64.efi on its efi partition), so steamcl boots nothing on the source".into()),
             None if st.get("esp").is_some_and(|e| !e.is_null()) => self.problems.push("SteamOS: the dump found no boot records (SteamOS/conf/A.conf and B.conf on the ESP), which steamcl boots by".into()),
             Some(x) if x != slf => self.notes.push(format!("SteamOS: the source's boot records select slot {x}, not {slf}, the slot it was running (an update had finished and not been rebooted into, or a switch of slots was asked for): the restored system boots {x} first, as the source would have")),
             _ => {}
@@ -488,6 +512,53 @@ impl Builder<'_> {
             .any(|f| f.to_ascii_lowercase().ends_with("steamcl.efi"));
         if !entry && !self.opts.no_nvram {
             self.notes.push("SteamOS: the source's firmware had no entry for steamcl.efi, so none is made: the restored disk boots by the ESP's efi/boot/bootx64.efi, as the source did".into());
+        }
+    }
+
+    /// What the backup of the eight doesn't cover, or version 1 can't mount:
+    /// a role's filesystem of another kind, another disk (a Steam Deck's SD
+    /// card) or another partition of the system's, whose files are in no
+    /// backup (dump leaves them out).
+    fn steamos_layout_problems(&mut self, st: &Value) {
+        for l in LABELS {
+            let want = match l.split('-').next() {
+                Some("esp" | "efi") => "vfat",
+                Some("rootfs") => "btrfs",
+                _ => "ext4",
+            };
+            // An empty one: steamos_mounts says it.
+            if let Some(ty) = role(st, l)
+                .and_then(|r| s(r, "fstype"))
+                .filter(|ty| !ty.is_empty() && ty != want)
+            {
+                self.problems.push(format!("SteamOS: {l} holds {ty}, not {want}: version 1 restores SteamOS's own layout only"));
+            }
+        }
+        let roles: Vec<String> = LABELS
+            .iter()
+            .filter_map(|l| role(st, l).and_then(|r| s(r, "device")))
+            .collect();
+        let mut others = Vec::new();
+        let mut parts = Vec::new();
+        let mut system = Vec::new();
+        for d in self.layout.disks.iter().filter(|d| d.used) {
+            if !d.parts.iter().any(|p| roles.contains(&p.name)) {
+                others.push(d.describe());
+                continue;
+            }
+            system.push(d.name.clone());
+            for p in d.parts.iter().filter(|p| !roles.contains(&p.name)) {
+                // The verity ones are refused above.
+                if let Some(ty) = s(&p.content, "type").filter(|ty| ty != "swap") {
+                    parts.push(format!("{} ({ty})", p.name));
+                }
+            }
+        }
+        if !others.is_empty() && !system.is_empty() {
+            self.problems.push(format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; dump again with --only-disk {}", others.join("; "), system.join(" --only-disk ")));
+        }
+        if !parts.is_empty() {
+            self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {} not in the backup, which is the eight SteamOS partitions only: made anew and EMPTY on the target, and whatever the target holds there is erased", parts.join(", "), if parts.len() == 1 { "is" } else { "are" }));
         }
     }
 
@@ -668,7 +739,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let t = Tree::new("steamos-check");
         for (x, at, k) in [
-            (0, "/t/mnt", "linux-neptune-616"),
+            (0, "/t/var/mnt", "linux-neptune-616"),
             (1, "/t", "linux-neptune-72"),
         ] {
             t.file(
@@ -776,7 +847,7 @@ mod tests {
         // A partsets PARTUUID changed.
         let t = tree();
         t.file(
-            "/t/mnt/efi/SteamOS/partsets/self",
+            "/t/var/mnt/efi/SteamOS/partsets/self",
             partset("self", 0).replace(&pu(4), &pu(7)),
         );
         fails(
@@ -804,7 +875,7 @@ mod tests {
             "/t/efi/SteamOS/partsets/all",
             partset("all", 1).replace("home ", "games "),
         );
-        std::fs::remove_file(t.p("/t/mnt/efi/SteamOS/partsets/shared")).unwrap();
+        std::fs::remove_file(t.p("/t/var/mnt/efi/SteamOS/partsets/shared")).unwrap();
         fails(&t, &want(), "efi-B: SteamOS/partsets/all names games (", 3);
         fails(
             &t,
@@ -892,8 +963,8 @@ mod tests {
             "efi-B: grub.cfg's /boot/vmlinuz-linux-neptune-72 isn't on the restored rootfs-B",
             1,
         );
-        std::fs::remove_file(t.p("/t/mnt/boot/initramfs-linux-neptune-616.img")).unwrap();
-        std::fs::remove_file(t.p("/t/mnt/efi/EFI/steamos/grubx64.efi")).unwrap();
+        std::fs::remove_file(t.p("/t/var/mnt/boot/initramfs-linux-neptune-616.img")).unwrap();
+        std::fs::remove_file(t.p("/t/var/mnt/efi/EFI/steamos/grubx64.efi")).unwrap();
         fails(
             &t,
             &want(),
@@ -927,7 +998,8 @@ mod tests {
             "the restored boot records select slot A, the dump's B",
             1,
         );
-        // boot-other on B (sticky): A; on both: the newest, B.
+        // boot-other on B (sticky): A; on both: the last one walked, the
+        // oldest, A.
         let t = tree();
         t.file(b, conf("20261127120000", "1", "0"));
         fails(&t, &want(), "select slot A, the dump's B", 1);
@@ -935,14 +1007,15 @@ mod tests {
         w.selected = "A".into();
         assert!(check(&t, &w).0);
         t.file(a, conf("20261127100000", "1", "0"));
-        assert!(check(&t, &want()).0, "{:?}", check(&t, &want()));
-        // An invalid image counts as older; a tie keeps A first, as
-        // crate::steamos::selected has it.
+        assert!(check(&t, &w).0, "{:?}", check(&t, &w));
+        // An invalid image counts as older; a tie is B (S1's guest, fresh
+        // from Valve's installer, booted B with both at 0).
         let t = tree();
         t.file(b, conf("20261127120000", "0", "1"));
         assert!(check(&t, &w).0);
         t.file(a, conf("0", "0", "0")).file(b, conf("0", "0", "0"));
-        assert!(check(&t, &w).0);
+        assert!(check(&t, &want()).0);
+        fails(&t, &w, "select slot B, the dump's A", 1);
         for (ca, cb) in [
             (conf("5", "0", "0"), conf("7", "0", "0")),
             (conf("5", "0", "1"), conf("3", "0", "0")),
@@ -951,6 +1024,9 @@ mod tests {
             (conf("9", "1", "0"), conf("1", "0", "1")),
             (conf("9", "1", "0"), conf("1", "1", "1")),
             (conf("9", "1", "1"), conf("", "1", "0")),
+            (conf("7", "0", "0"), conf("7", "1", "0")),
+            (conf("7", "1", "0"), conf("7", "1", "0")),
+            (conf("0", "0", "1"), conf("0", "0", "1")),
             ("# c\nboot-requested-at=8\n".into(), "\n".into()),
         ] {
             t.file(a, &ca).file(b, &cb);
@@ -991,7 +1067,7 @@ mod tests {
     #[test]
     fn check_slot_without_grub() {
         let t = tree();
-        std::fs::remove_dir_all(t.p("/t/mnt/efi/EFI")).unwrap();
+        std::fs::remove_dir_all(t.p("/t/var/mnt/efi/EFI")).unwrap();
         fails(&t, &want(), "efi-A: EFI/steamos/grub.cfg isn't there", 2);
         let mut w = want();
         w.no_grub = vec!["A".into()];
@@ -1000,11 +1076,29 @@ mod tests {
             ok && err.contains("steamos: warning: slot A had no GRUB on the source"),
             "{err}"
         );
+        // steamcl passes over it, whatever its record says.
         t.file(
             "/t/esp/SteamOS/conf/A.conf",
             conf("20261128100000", "0", "0"),
         );
+        let (ok, _, err) = check(&t, &w);
+        assert!(ok, "{err}");
         w.selected = "A".into();
-        fails(&t, &w, "slot A, which steamcl boots, has no GRUB", 1);
+        fails(&t, &w, "slot A, which steamcl boots, has no GRUB", 2);
+        fails(&t, &w, "select slot B, the dump's A", 2);
+        // Never updated, both at 0, B without GRUB: A (the system image).
+        let t = tree();
+        std::fs::remove_dir_all(t.p("/t/efi/EFI")).unwrap();
+        t.file("/t/esp/SteamOS/conf/A.conf", conf("0", "0", "0"))
+            .file("/t/esp/SteamOS/conf/B.conf", conf("0", "0", "0"));
+        let mut w = want();
+        w.no_grub = vec!["B".into()];
+        w.selected = "A".into();
+        let (ok, _, err) = check(&t, &w);
+        assert!(ok, "{err}");
+        // Neither: nothing boots.
+        std::fs::remove_dir_all(t.p("/t/var/mnt/efi/EFI")).unwrap();
+        w.no_grub = vec!["A".into(), "B".into()];
+        fails(&t, &w, "select slot (none: neither has a loader)", 2);
     }
 }

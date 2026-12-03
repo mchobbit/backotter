@@ -5523,6 +5523,7 @@ impl Builder<'_> {
                 .arr(&["storage", "fstab"])
                 .iter()
                 .filter(|e| s(e, "type").as_deref() != Some("swap"))
+                .filter(|e| !super::steamos::fstab_of_the_eight(&self.layout.v, e))
                 .filter_map(|e| s(e, "file").filter(|f| f.starts_with('/')))
                 .collect::<Vec<_>>();
             (os, tree, files)
@@ -5531,7 +5532,8 @@ impl Builder<'_> {
         // (load/kdelinux.rs), not fstab's: a line the user added is
         // restored with /etc, and mounted by the restored system, but not
         // here (its paths would be the top level's, not @system's).
-        // SteamOS's is its eight partitions (load/steamos.rs).
+        // SteamOS's is its eight partitions (load/steamos.rs); fstab's own
+        // lines of those (/efi, /esp, /home) are mounted, from the roles.
         if let Some((os, tree, files)) = own_fstab.as_ref().filter(|f| !f.2.is_empty()) {
             self.notes.push(format!(
                 "{os}: fstab's {} {} not mounted for the restore: the tree is {tree}; the line comes back with /etc",
@@ -5773,8 +5775,8 @@ impl Builder<'_> {
             let extra = self.kdelinux_mounts(&k.clone());
             ms.extend(extra);
         }
-        // SteamOS (load/steamos.rs): no fstab; its eight partitions, the
-        // other slot as a chroot at /mnt.
+        // SteamOS (load/steamos.rs): not fstab's; its eight partitions, the
+        // other slot as a chroot at /var/mnt.
         if let Some(st) = super::steamos::of(&self.layout.v) {
             let extra = self.steamos_mounts(&st.clone());
             ms.extend(extra);

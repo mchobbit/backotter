@@ -49,12 +49,19 @@ pub(super) struct Steam {
     pub esp_untriggered: bool,
     /// RAUC writing an update.
     pub rauc: bool,
+    /// Never updated: both records' `boot-requested-at` 0, as Valve's
+    /// installer and the system image leave them; B booted, the tie.
+    pub zero: bool,
+    /// `zero`, and B's efi has only the partsets (the system image): A.
+    pub b_no_grub: bool,
 }
 
 impl Steam {
     /// The booted slot (0 = A).
     fn booted(self) -> usize {
-        usize::from(self.updated && !self.other_boot && !self.pending)
+        usize::from(
+            (self.updated && !self.other_boot && !self.pending) || (self.zero && !self.b_no_grub),
+        )
     }
 
     fn b_updated(self) -> bool {
@@ -247,7 +254,10 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
     .file("/proc/sys/kernel/hostname", "steamdeck\n")
     .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n/home/swapfile file 1048572 0 -2\n")
     .file("/etc/os-release", format!("NAME=\"SteamOS\"\nPRETTY_NAME=\"SteamOS\"\nVERSION_CODENAME=holo\nID=steamos\nID_LIKE=arch\nVERSION_ID={}\nVARIANT_ID=steamdeck\nBUILD_ID={}\n", if kern(b) == K39 { "3.9.5" } else { "3.8.14" }, if kern(b) == K39 { "20261023.100" } else { "20260707.10" }))
-    .file("/etc/fstab", "# Static information about the filesystems.\n# See fstab(5) for details.\n\n# <file system> <dir> <type> <options> <dump> <pass>\n")
+    .file("/etc/fstab", "# Static information about the filesystems.\n# See fstab(5) for details.\n\n# <file system> <dir> <type> <options> <dump> <pass>\n# SteamOS partitions\n#/dev/disk/by-partsets/self/rootfs /       ext4    defaults                0       1\n/dev/disk/by-partsets/self/efi    /efi    vfat    defaults,nofail,umask=0077,x-systemd.automount,x-systemd.idle-timeout=1min 0       2\n/dev/disk/by-partsets/shared/esp  /esp    vfat    defaults,nofail,umask=0077,x-systemd.automount,x-systemd.idle-timeout=1min 0       2\n/dev/disk/by-partsets/shared/home /home   ext4    defaults,nofail,x-systemd.growfs 0       2\n")
+    .symlink("/dev/disk/by-partsets/self/efi", &format!("/dev/vda{e}"))
+    .symlink("/dev/disk/by-partsets/shared/esp", "/dev/vda1")
+    .symlink("/dev/disk/by-partsets/shared/home", "/dev/vda8")
     .file("/sys/firmware/efi/fw_platform_size", "64\n")
     .file(&format!("/sys/firmware/efi/efivars/Boot0000-{GLOBAL}"), super::efi_load_option("SteamOS", 1, 2048, 4096, &partuuid(1), "\\EFI\\steamos\\steamcl.efi"))
     .file(&format!("/sys/firmware/efi/efivars/BootOrder-{GLOBAL}"), crate::efi::real::unhex("07000000 0000"))
@@ -256,7 +266,8 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
     .file("/usr/lib/holo/pacmandb/local/btrfs-progs-7.1-1/desc", "%NAME%\nbtrfs-progs\n\n%VERSION%\n7.1-1\n\n%ARCH%\nx86_64\n")
     .file("/usr/lib/holo/pacmandb/local/grub-2:2.12-holo1/desc", "%NAME%\ngrub\n\n%VERSION%\n2:2.12-holo1\n\n%ARCH%\nx86_64\n")
     .file("/usr/lib/holo/pacmandb/local/steamos-efi-1.0-1/desc", "%NAME%\nsteamos-efi\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n")
-    .dir("/mnt")
+    .symlink("/mnt", "var/mnt")
+    .dir("/var/mnt")
     .file("/var/lib/overlays/etc/upper/hostname", "steamdeck\n")
     .file("/var/lib/overlays/etc/upper/bko-slot", if b == 0 { "a\n" } else { "b\n" });
     for (k, p) in [("data", "single"), ("metadata", "dup"), ("system", "dup")] {
@@ -295,8 +306,10 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
         .file(
             &format!("{rf}/usr/lib/steamos-atomupd/client.conf"),
             "[Server]\n",
-        )
-        .dir(&format!("{rf}/mnt"));
+        );
+        if x != b {
+            t.symlink(&format!("{rf}/mnt"), "var/mnt");
+        }
         let va = slot_at(x, "var");
         t.dir(&format!(
             "{va}/lib/modules/{}",
@@ -307,14 +320,16 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
             }
         ));
         let ef = slot_at(x, "efi");
-        t.file(
-            &format!("{ef}/EFI/steamos/grub.cfg"),
-            grub_cfg(st.fsid(x), k),
-        )
-        .file(
-            &format!("{ef}/EFI/steamos/grubx64.efi"),
-            grubx64(st.fsid(x)),
-        );
+        if x == 0 || !st.b_no_grub {
+            t.file(
+                &format!("{ef}/EFI/steamos/grub.cfg"),
+                grub_cfg(st.fsid(x), k),
+            )
+            .file(
+                &format!("{ef}/EFI/steamos/grubx64.efi"),
+                grubx64(st.fsid(x)),
+            );
+        }
         for (f, text) in partsets(x) {
             t.file(&format!("{ef}/SteamOS/partsets/{f}"), text);
         }
@@ -328,7 +343,9 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
     } else {
         "/esp".into()
     };
-    let (sa, sb, ob) = if st.other_boot {
+    let (sa, sb, ob) = if st.zero {
+        ("0", "0", "0")
+    } else if st.other_boot {
         ("20261127100000", "20261127130000", "1")
     } else if st.b_updated() {
         ("20261127100000", "20261127120000", "0")
@@ -489,7 +506,7 @@ fn btrfs_fs<'a>(v: &'a Value, uuid: &str) -> &'a Value {
 /// A fresh install, A booted: boot.steamos from the roles, the ESP, both
 /// slots (B through dump's own read-only mounts, unmounted after), the
 /// eight `backup_sources` at post-install's paths, B's kernels at
-/// /mnt/boot, and rootfs-B's profiles and read-only top level in
+/// /var/mnt/boot, and rootfs-B's profiles and read-only top level in
 /// storage.btrfs through the known channel.
 #[test]
 fn steamos_fresh_install() {
@@ -576,7 +593,14 @@ fn steamos_fresh_install() {
     assert_eq!(
         paths,
         [
-            "/", "/efi", "/esp", "/home", "/mnt", "/mnt/efi", "/mnt/var", "/var"
+            "/",
+            "/efi",
+            "/esp",
+            "/home",
+            "/var",
+            "/var/mnt",
+            "/var/mnt/efi",
+            "/var/mnt/var"
         ]
     );
     let root = source(&v, "/");
@@ -586,13 +610,18 @@ fn steamos_fresh_install() {
     assert_eq!(s(source(&v, "/esp"), &["from"]), "/esp");
     for (p, dev, label, opts) in [
         (
-            "/mnt",
+            "/var/mnt",
             "vda5",
             "rootfs-B",
             "ro,rescue=nologreplay,nodev,nosuid,noexec",
         ),
-        ("/mnt/var", "vda7", "var-B", "ro,noload,nodev,nosuid,noexec"),
-        ("/mnt/efi", "vda3", "efi-B", "ro,nodev,nosuid,noexec"),
+        (
+            "/var/mnt/var",
+            "vda7",
+            "var-B",
+            "ro,noload,nodev,nosuid,noexec",
+        ),
+        ("/var/mnt/efi", "vda3", "efi-B", "ro,nodev,nosuid,noexec"),
     ] {
         let x = source(&v, p);
         assert!(x.get("from").unwrap().is_null(), "{p}");
@@ -612,7 +641,8 @@ fn steamos_fresh_install() {
     );
     assert!(
         ks.iter().any(
-            |k| k.get("dir").and_then(Value::as_str) == Some("/mnt/boot") && s(k, &["slot"]) == "B"
+            |k| k.get("dir").and_then(Value::as_str) == Some("/var/mnt/boot")
+                && s(k, &["slot"]) == "B"
         ),
         "{ks:?}"
     );
@@ -632,7 +662,7 @@ fn steamos_fresh_install() {
     assert_eq!(s(&v, &["boot", "packages", "grub"]), "2:2.12-holo1");
 }
 
-/// After the update, B booted: B's own fsid, kernel and variant; A at /mnt.
+/// After the update, B booted: B's own fsid, kernel and variant; A at /var/mnt.
 #[test]
 fn steamos_after_update() {
     let (v, w) = steamos_dump(Steam {
@@ -656,7 +686,7 @@ fn steamos_after_update() {
         s(&sl[1], &["grub_cfg", "linux"]),
         "/boot/vmlinuz-linux-neptune-72"
     );
-    assert_eq!(s(source(&v, "/mnt"), &["device"]), "vda4");
+    assert_eq!(s(source(&v, "/var/mnt"), &["device"]), "vda4");
     assert_eq!(s(source(&v, "/"), &["device"]), "vda5");
     assert_eq!(s(source(&v, "/efi"), &["device"]), "vda3");
     assert_eq!(
@@ -666,7 +696,7 @@ fn steamos_after_update() {
     let ks = arr(&v, &["boot", "kernels", "installed"]);
     assert!(
         ks.iter().any(
-            |k| k.get("dir").and_then(Value::as_str) == Some("/mnt/boot")
+            |k| k.get("dir").and_then(Value::as_str) == Some("/var/mnt/boot")
                 && s(k, &["version"]) == K38
                 && s(k, &["slot"]) == "A"
         ),
@@ -797,7 +827,7 @@ fn steamos_update_running() {
     let b = &arr(st, &["slots"])[1];
     assert_eq!(b.at(&["read", "rootfs"]), Some(&Value::Bool(false)));
     // The hints are there all the same.
-    assert!(source(&v, "/mnt").get("mount").is_some());
+    assert!(source(&v, "/var/mnt").get("mount").is_some());
 }
 
 /// Not SteamOS's layout: / on a partition by another name.
@@ -888,6 +918,24 @@ fn steamos_load_plans() {
             "A",
             "A",
         ),
+        (
+            Steam {
+                zero: true,
+                ..Steam::default()
+            },
+            "B",
+            "B",
+        ),
+        (
+            Steam {
+                zero: true,
+                b_no_grub: true,
+                image_labels: true,
+                ..Steam::default()
+            },
+            "A",
+            "A",
+        ),
     ] {
         let (v, _) = steamos_dump(st);
         assert_eq!(
@@ -896,6 +944,12 @@ fn steamos_load_plans() {
         );
         let b = plan(&v, &[]);
         assert!(b.problems.is_empty(), "{:?}", b.problems);
+        // The image's own fstab lines (/efi, /esp, /home) are three of the
+        // eight, mounted: nothing to say of them.
+        assert_eq!(arr(&v, &["storage", "fstab"]).len(), 3);
+        assert!(!has(&b.notes, "fstab's"), "{:?}", b.notes);
+        assert!(!has(&b.notes, "WARNING"), "{:?}", b.notes);
+        assert_eq!(has(&b.notes, "slot B had no GRUB"), st.b_no_grub);
         let o = crate::steamos::other_slot(slf);
 
         // The mounts are backup_sources' paths, each on that source's device.
@@ -932,7 +986,7 @@ fn steamos_load_plans() {
             )
         );
         assert!(mounts.contains(&(
-            "/mnt/var".to_string(),
+            "/var/mnt/var".to_string(),
             format!("/dev/vdb{}", n(&format!("var-{o}")))
         )));
         for a in argvs(&b, Stage::Mount).iter().filter(|a| a[0] == "mount") {
@@ -1149,6 +1203,8 @@ fn steamos_load_problems() {
     let b = edit(&|w| {
         steam(w, &["slots", "0"], "manifest", Value::Null);
         steam(w, &["esp"], "selected", Value::Null);
+        steam(w, &["esp", "confs"], "A", Value::Null);
+        steam(w, &["esp", "confs"], "B", Value::Null);
     });
     assert!(
         has(
@@ -1238,6 +1294,85 @@ fn steamos_load_problems() {
             && argvs(&b, crate::load::Stage::Boot)
                 .iter()
                 .all(|a| a[0] != "efibootmgr"),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// What the eight don't cover: another disk, another partition, a role of
+/// another kind, a record without a loader.
+#[test]
+fn steamos_load_beyond_the_eight() {
+    let (v, _) = steamos_dump(Steam::default());
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut w = v.clone();
+        f(&mut w);
+        plan(&w, &[])
+    };
+    // An SD card: refused, by the disk's name.
+    let b = edit(&|w| {
+        let Some(Value::Arr(a)) = w.at_mut(&["storage", "disks"]) else {
+            panic!("disks")
+        };
+        let mut d = a[0].clone();
+        d.put("name", "mmcblk0");
+        if let Some(Value::Arr(p)) = d.at_mut(&["partitions"]) {
+            p.retain(|x| s(x, &["partlabel"]) == "home");
+            p[0].put("name", "mmcblk0p1");
+            p[0].put("partlabel", "games");
+        }
+        a.push(d);
+    });
+    assert!(
+        has(&b.problems, "SteamOS: the dump has mmcblk0 (")
+            && has(&b.problems, "dump again with --only-disk vda"),
+        "{:?}",
+        b.problems
+    );
+    // A partition of the user's on the system's disk: made anew, empty.
+    let extra = |ty: &str| {
+        edit(&|w| {
+            let Some(Value::Arr(p)) = w.at_mut(&["storage", "disks", "0", "partitions"]) else {
+                panic!("partitions")
+            };
+            let mut x = p[7].clone();
+            x.put("name", "vda9");
+            x.put("number", 9u64);
+            x.put("partlabel", "games");
+            x.put("uuid", partuuid(9));
+            x.at_mut(&["content"]).unwrap().put("type", ty);
+            p.push(x);
+        })
+    };
+    let b = extra("ext4");
+    assert!(
+        has(
+            &b.notes,
+            "SteamOS: WARNING: vda9 (ext4) of the system's disk is not in the backup"
+        ),
+        "{:?}",
+        b.notes
+    );
+    assert!(!has(&extra("swap").notes, "WARNING"));
+    // home as LUKS.
+    let b = edit(&|w| {
+        w.at_mut(&["boot", "steamos", "roles", "7"])
+            .unwrap()
+            .put("fstype", "crypto_LUKS");
+    });
+    assert!(
+        has(&b.problems, "SteamOS: home holds crypto_LUKS, not ext4"),
+        "{:?}",
+        b.problems
+    );
+    // Records, but nothing to boot.
+    let b = edit(&|w| {
+        w.at_mut(&["boot", "steamos", "esp"])
+            .unwrap()
+            .put("selected", Value::Null);
+    });
+    assert!(
+        has(&b.problems, "no slot has both a boot record and a loader"),
         "{:?}",
         b.problems
     );

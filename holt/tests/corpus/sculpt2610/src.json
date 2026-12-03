@@ -3,9 +3,9 @@
   "schema": 1,
   "tool": {
     "name": "bko-holt",
-    "version": "0.2.4"
+    "version": "0.2.6"
   },
-  "generated": "2026-11-08T02:54:28Z",
+  "generated": "2026-12-03T12:01:30Z",
   "privileged": true,
   "host": {
     "hostname": null
@@ -404,10 +404,10 @@
               "block_size": 4096,
               "blocks": 4193605,
               "size_bytes": 17177006080,
-              "free_blocks": 4156042,
+              "free_blocks": 4137409,
               "reserved_blocks": 209196,
               "inodes": 446464,
-              "free_inodes": 446417,
+              "free_inodes": 446401,
               "inode_size": 256,
               "inodes_per_group": 3488,
               "blocks_per_group": 32768,

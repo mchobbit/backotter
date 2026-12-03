@@ -310,6 +310,18 @@ has under /var/run/bko-be, unmount them in the boot stage, make no clones
 (full copies: the note says about 811 MiB more for both OmniOS ones, 2.1 GiB
 for oi2610), and set bootfs to the booted one.  omnios58, omnios58-mirror and
 oi2610-bios stay dumps from before boot environments had sources.
+sculpt2610 was dumped again on 2026-12-03, after sculpt-update had taken it to
+Sculpt 26.10.1 (image-state generation `4f135938e86647c9...`, 10 new files on
+GENODE, the boot areas unchanged), and replaced its dump of 2026-11-08: from
+its HoltTest2 PASS, run `t2h-20261203T1152-78be` on chopin, the image the same
+as the run recorded.  The bko-holt 0.2.6 built for that run (sha256
+`4151f441...`, the tree of commit 42138a86 and what was uncommitted then)
+read it off its disk with `dump --disk`, which since 00383642 records
+`firmware.boots` and the boot areas in the loader's `evidence` (they had been
+added to the older dump by hand the same day, and the new one has the same;
+redox's dump is from before).  Against that older dump only the tool version,
+the dump's time and GENODE's free blocks and inodes differ, so its golden
+plan differs in the dump's time alone.
 proxmox9 (`make-proxmox.sh proxmox9`: Proxmox VE 9.2 from
 `proxmox-ve_9.2-1.iso` by its automated installer, ZFS `raid0`; UEFI with
 Secure Boot off, GPT with a BIOS boot partition, a 512 MiB ESP that nothing
@@ -756,11 +768,6 @@ raw dumps are), for each dump:
    carry a kernel build signature (alpinebsd's and netbsd11's
    `os.kernel_version`, NetBSD's build address), as are the eight GRUB
    locale names, NAME@VARIANT with a `.mo` suffix, on elementary8's and elementary8-luks's
-sculpt2610's `firmware.boots` and the boot areas in its loader's `evidence`
-were added to its dump by hand on 2026-12-03, when `dump --disk` began to
-read them (the same as run scuefi1's dump of the same disk has); redox's
-dump is from before.
-
    ESPs.  A word of
    `os.kernel_version` or `os.kernel_release` (which redact.rs leaves as
    they are) that is a hostname redact.rs replaced becomes that hostname's
@@ -1029,6 +1036,13 @@ cinqcent with 127 of its 132, cage with 118 of its 123, czerny with 116 of
 its 121, choubox with 94 of its 98 (copland was down), the Mac with the git
 e-mail, 0 findings (its plans scanned too); the same sha256 from both builds
 (src.json `4642297a...`, index.tsv `717d4fd0...`).
+So did sculpt2610 (2026-12-03), collected and built twice from a private
+directory on chopin (/bkoscratch/sc-corp, the holt build in its RAM disk):
+chopin with 129 of its 134 strings and the raw dump's identifiers, cinqcent
+with 130 of its 135, copland with 123 of its 128, cage with 120 of its 125,
+czerny with 118 of its 123, choubox with 96 of its 100, the Mac with the git
+e-mail, 0 findings (its plans scanned too); the same sha256 from both builds
+(src.json `ea3317b6...`, the row's index.tsv `20326c8c...`).
 
 ## The golden plans
 

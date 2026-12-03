@@ -5,7 +5,7 @@
 //! are the trees under /run/bko-holt/steamos-PARTLABEL here.
 
 use super::{arr, put, s};
-use crate::json::Value;
+use crate::json::{Obj, Value};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{btrfs, ext, fat};
@@ -1242,6 +1242,58 @@ fn steamos_load_problems() {
         "{:?}",
         b.problems
     );
+    // Part of it missing or no program: the same, and the check is told.
+    for (key, val, what, f) in [
+        (
+            "grubx64_efi",
+            Value::Null,
+            "no EFI/steamos/grubx64.efi",
+            "nogrub",
+        ),
+        (
+            "grubx64_efi",
+            Obj::new().set("efi_program", false).build(),
+            "an EFI/steamos/grubx64.efi on the source that isn't a valid",
+            "badgrub",
+        ),
+        ("grub_cfg", Value::Null, "no EFI/steamos/grub.cfg", "nocfg"),
+    ] {
+        let b = edit(&|w| steam(w, &["slots", "1"], key, val.clone()));
+        assert!(
+            b.problems.is_empty() && has(&b.notes, &format!("SteamOS: slot B had {what}")),
+            "{:?} {:?}",
+            b.problems,
+            b.notes
+        );
+        let told = format!("{f}() {{ case $1 in B) return 0 ;; esac");
+        assert!(
+            argvs(&b, crate::load::Stage::Boot)
+                .iter()
+                .any(|a| a.iter().any(|x| x.contains(&told))),
+            "{told}"
+        );
+        let b = edit(&|w| steam(w, &["slots", "0"], key, val.clone()));
+        assert!(
+            has(
+                &b.problems,
+                &format!("steamcl boots slot A, which had {what}")
+            ),
+            "{:?}",
+            b.problems
+        );
+        // Its own loader boots it.
+        let b = edit(&|w| {
+            steam(w, &["slots", "0"], key, val.clone());
+            let l = Obj::new().set("value", "y.efi").set("efi_program", true);
+            steam(w, &["slots", "0"], "loader", l.build());
+        });
+        assert!(
+            b.problems.is_empty() && has(&b.notes, &format!("SteamOS: slot A had {what}")),
+            "{:?} {:?}",
+            b.problems,
+            b.notes
+        );
+    }
     // Developer mode: writable, restored so; unknown: a problem.
     let top = |x: Value| {
         let mut w = v.clone();
@@ -1585,6 +1637,27 @@ fn steamos_leave_out_disk() {
         "mmcblk0",
     ]);
     assert!(has(&p, "--erase vdc: that isn't a target"), "{p:?}");
+    // The rescue's tools, so that nothing else is a plan problem.
+    for p in [
+        "wipefs",
+        "dd",
+        "sh",
+        "udevadm",
+        "sfdisk",
+        "mkfs.fat",
+        "mkfs.btrfs",
+        "mke2fs",
+        "tune2fs",
+        "mkdir",
+        "mount",
+        "efibootmgr",
+        "bash",
+        "btrfs",
+        "umount",
+    ] {
+        t.file(&format!("/usr/sbin/{p}"), "");
+    }
+    t.bko_holt();
     // The whole run: no flag, exit 4 and nothing done, the offer printed;
     // the flag, and no command names the card.
     let text = l.v.pretty();
@@ -1605,8 +1678,23 @@ fn steamos_leave_out_disk() {
             && format!("{out}{err}").contains("--leave-out-disk mmcblk0"),
         "{code} {out}{err}"
     );
-    let (_, out, _) = run(&["--map", "vda=vdb", "--leave-out-disk", "mmcblk0"]);
+    let (code, out, err) = run(&["--map", "vda=vdb", "--leave-out-disk", "mmcblk0"]);
+    assert!(
+        code == crate::load::EXIT_OK
+            && !out.contains("# Problems")
+            && out.contains("--leave-out-disk")
+            && out.contains("mmcblk0 (")
+            && out.contains("sfdisk")
+            && out.contains("/dev/vdb8"),
+        "{code} {out}{err}"
+    );
     assert!(!out.contains("vdc") && !out.contains("mmcblk0p1"), "{out}");
+    // Without it the same run stops at the card only.
+    let (code, out, err) = run(&["--map", "vda=vdb"]);
+    assert!(
+        code == crate::load::EXIT_PLAN_PROBLEMS && out.contains("--leave-out-disk mmcblk0"),
+        "{code} {out}{err}"
+    );
 }
 
 /// The dump says that another used disk isn't in the backup, and how load

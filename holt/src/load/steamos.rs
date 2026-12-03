@@ -114,14 +114,49 @@ fn own_loader(st: &Value, x: &str) -> Option<(String, bool)> {
     Some((s(l, "value")?, yes(l, &["efi_program"])))
 }
 
-/// Whether the dump read slot X's efi partition and found no GRUB there at
-/// all (the system image's never-updated B has only the partsets).
-fn no_grub(st: &Value, x: &str) -> bool {
-    slot(st, x).is_some_and(|v| {
-        yes(v, &["read", "efi"])
-            && v.get("grub_cfg").is_none_or(Value::is_null)
-            && v.get("grubx64_efi").is_none_or(Value::is_null)
-    })
+/// What the dump found missing of slot X's GRUB on its efi partition, which
+/// is restored so.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Lacks {
+    /// No grubx64.efi.
+    grub: bool,
+    /// A grubx64.efi that steamcl passes over: not a valid program.
+    program: bool,
+    /// No grub.cfg.
+    cfg: bool,
+}
+
+impl Lacks {
+    /// The same in words, after "slot X had"; None: nothing is missing.
+    fn words(self) -> Option<&'static str> {
+        match self {
+            // The system image's never-updated B has only the partsets.
+            Self {
+                grub: true,
+                cfg: true,
+                ..
+            } => Some("no GRUB on the source (never installed or updated)"),
+            Self { grub: true, .. } => Some("no EFI/steamos/grubx64.efi on the source"),
+            Self { program: true, .. } => Some(
+                "an EFI/steamos/grubx64.efi on the source that isn't a valid x86-64 EFI program, so steamcl passes over it",
+            ),
+            Self { cfg: true, .. } => Some("no EFI/steamos/grub.cfg on the source"),
+            _ => None,
+        }
+    }
+}
+
+/// Slot X's `Lacks`; none when its efi partition wasn't read (a problem).
+fn lacks(st: &Value, x: &str) -> Lacks {
+    let Some(v) = slot(st, x).filter(|v| yes(v, &["read", "efi"])) else {
+        return Lacks::default();
+    };
+    let none = |k: &str| v.get(k).is_none_or(Value::is_null);
+    Lacks {
+        grub: none("grubx64_efi"),
+        program: v.at(&["grubx64_efi", "efi_program"]) == Some(&Value::Bool(false)),
+        cfg: none("grub_cfg"),
+    }
 }
 
 /// One of the eight partitions, as the check wants it on the target.
@@ -147,8 +182,11 @@ pub struct Want {
     /// The root disk's other named partitions (a partsets file may list
     /// them): name, PARTUUID.
     pub others: Vec<(String, String)>,
-    /// The slots that had no GRUB on the source.
+    /// The slots that had no grubx64.efi on the source, the ones whose
+    /// grubx64.efi was no program, and the ones that had no grub.cfg.
     pub no_grub: Vec<String>,
+    pub bad_grub: Vec<String>,
+    pub no_cfg: Vec<String>,
     /// The slots whose boot record named a loader that was a program.
     pub loaders: Vec<String>,
 }
@@ -156,7 +194,7 @@ pub struct Want {
 /// The check's fixed part.  Before it, the header sets `t`, `self`, `other`
 /// and `sel`, and the functions `pu LABEL` (a role's PARTUUID), `fsid SLOT`,
 /// `extra "NAME PARTUUID"` (one of the disk's other partitions), `nogrub
-/// SLOT` `ownldr SLOT` and `devs` (a `gpt` line a role and an `rfs` line a rootfs).
+/// SLOT`, `badgrub SLOT`, `nocfg SLOT`, `ownldr SLOT` and `devs` (a `gpt` line a role and an `rfs` line a rootfs).
 const CHECK: &str = r#"errs=; nbad=0
 err() { errs="${errs}steamos: $*
 "; nbad=$((nbad + 1)); }
@@ -248,18 +286,28 @@ psf() {
     case $seen in *":$n:"*) ;; *) err "efi-$2: SteamOS/partsets/$3 doesn't name $n" ;; esac
   done
 }
+# What slot $1 lacked on the source ($2) it may lack here, unless steamcl boots
+# it by that.
+lacked() {
+  echo "steamos: warning: slot $1 had $2 on the source: restored so, and it boots nothing by GRUB" >&2
+  if [ "$1" = "$sel" ] && ! ldr "$1" "$3"; then err "slot $1, which steamcl boots, has no GRUB that boots"; fi
+}
 # A slot's GRUB leads to that slot's own rootfs, kernel and initramfs: the
 # first linux line, the last search before it and the first initrd after it.
 gr() {
   c=$3/EFI/steamos/grub.cfg
-  if [ ! -f "$c" ] && [ ! -f "$3/EFI/steamos/grubx64.efi" ] && nogrub "$1"; then
-    echo "steamos: warning: slot $1 had no GRUB on the source (never installed or updated): restored so, and it boots nothing" >&2
-    if [ "$1" = "$sel" ] && ! ldr "$1" "$3"; then err "slot $1, which steamcl boots, has no GRUB"; fi
+  g=$3/EFI/steamos/grubx64.efi
+  [ -f "$c" ] || nocfg "$1" || err "efi-$1: EFI/steamos/grub.cfg isn't there"
+  if ! prog "$g"; then
+    if nogrub "$1"; then lacked "$1" "no EFI/steamos/grubx64.efi" "$3"; return 0; fi
+    if [ ! -f "$g" ]; then err "efi-$1: EFI/steamos/grubx64.efi isn't there"
+    elif badgrub "$1"; then lacked "$1" "an EFI/steamos/grubx64.efi that isn't a valid x86-64 EFI program" "$3"; return 0
+    else err "efi-$1: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program"; fi
+  fi
+  if [ ! -f "$c" ]; then
+    if nocfg "$1"; then lacked "$1" "no EFI/steamos/grub.cfg" "$3"; fi
     return 0
   fi
-  if [ ! -s "$3/EFI/steamos/grubx64.efi" ]; then err "efi-$1: EFI/steamos/grubx64.efi isn't there"
-  elif ! prog "$3/EFI/steamos/grubx64.efi"; then err "efi-$1: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program"; fi
-  if [ ! -f "$c" ]; then err "efi-$1: EFI/steamos/grub.cfg isn't there"; return 0; fi
   v=$(awk '
     { i = 1; if ($1 == "steamenv_boot") i = 2 }
     $i == "search" && k == "" {
@@ -378,16 +426,16 @@ pub fn check_script(t: &str, w: &Want) -> String {
             q(&format!("{n} {}", u.to_ascii_lowercase()))
         );
     }
-    let mut nogrub = String::new();
-    for x in &w.no_grub {
-        nogrub += &format!(" {}) return 0 ;;", q(x));
-    }
-    let mut ownldr = String::new();
-    for x in &w.loaders {
-        ownldr += &format!(" {}) return 0 ;;", q(x));
-    }
+    let of = |slots: &[String]| -> String {
+        slots
+            .iter()
+            .map(|x| format!(" {}) return 0 ;;", q(x)))
+            .collect()
+    };
+    let (nogrub, badgrub, nocfg) = (of(&w.no_grub), of(&w.bad_grub), of(&w.no_cfg));
+    let ownldr = of(&w.loaders);
     format!(
-        "t=$(readlink -f {}) || exit 1; self={}; sel={}\npu() {{ case $1 in{pu} esac; }}\nfsid() {{ case $1 in{fsid} esac; }}\nextra() {{ case $1 in{extra} esac; return 1; }}\nnogrub() {{ case $1 in{nogrub} esac; return 1; }}\nownldr() {{ case $1 in{ownldr} esac; return 1; }}\ndevs() {{\n{devs}:\n}}\n{CHECK}",
+        "t=$(readlink -f {}) || exit 1; self={}; sel={}\npu() {{ case $1 in{pu} esac; }}\nfsid() {{ case $1 in{fsid} esac; }}\nextra() {{ case $1 in{extra} esac; return 1; }}\nnogrub() {{ case $1 in{nogrub} esac; return 1; }}\nbadgrub() {{ case $1 in{badgrub} esac; return 1; }}\nnocfg() {{ case $1 in{nocfg} esac; return 1; }}\nownldr() {{ case $1 in{ownldr} esac; return 1; }}\ndevs() {{\n{devs}:\n}}\n{CHECK}",
         q(t),
         q(&w.slf),
         q(&w.selected),
@@ -558,12 +606,15 @@ impl Builder<'_> {
             _ => {}
         }
         for x in SLOTS {
-            if no_grub(st, x) {
+            if let Some(lack) = lacks(st, x).words() {
                 let own = own_loader(st, x).is_some_and(|l| l.1);
-                if selected.as_deref() == Some(x) && !own {
-                    self.problems.push(format!("SteamOS: steamcl boots slot {x}, which had no GRUB on the source: the restored system would boot nothing"));
-                } else if !own {
-                    self.notes.push(format!("SteamOS: slot {x} had no GRUB on the source (never installed or updated): restored so; it boots nothing until the next update writes it"));
+                let boots = selected.as_deref() == Some(x);
+                if boots && !own {
+                    self.problems.push(format!("SteamOS: steamcl boots slot {x}, which had {lack}: the restored system would boot nothing"));
+                } else if own {
+                    self.notes.push(format!("SteamOS: slot {x} had {lack}: restored so; it boots by its boot record's own loader only"));
+                } else {
+                    self.notes.push(format!("SteamOS: slot {x} had {lack}: restored so; it boots nothing until the next update writes it"));
                 }
             }
             match own_loader(st, x) {
@@ -649,6 +700,13 @@ impl Builder<'_> {
 
     /// The check's expectations, from boot.steamos and the target's disks.
     fn steamos_want(&self, st: &Value) -> Want {
+        let slots = |f: &dyn Fn(Lacks) -> bool| -> Vec<String> {
+            SLOTS
+                .iter()
+                .filter(|x| f(lacks(st, x)))
+                .map(ToString::to_string)
+                .collect()
+        };
         let mut w = Want {
             slf: self_slot(st).unwrap_or_default(),
             selected: st
@@ -656,11 +714,9 @@ impl Builder<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            no_grub: SLOTS
-                .iter()
-                .filter(|x| no_grub(st, x))
-                .map(ToString::to_string)
-                .collect(),
+            no_grub: slots(&|l| l.grub),
+            bad_grub: slots(&|l| l.program),
+            no_cfg: slots(&|l| l.cfg),
             loaders: SLOTS
                 .iter()
                 .filter(|x| own_loader(st, x).is_some_and(|l| l.1))
@@ -783,6 +839,8 @@ mod tests {
                 .collect(),
             others: vec![("Basic data partition".into(), pu(9))],
             no_grub: vec![],
+            bad_grub: vec![],
+            no_cfg: vec![],
             loaders: vec![],
         }
     }
@@ -1171,9 +1229,12 @@ mod tests {
         fails(&t, &want(), "efi-A: EFI/steamos/grub.cfg isn't there", 2);
         let mut w = want();
         w.no_grub = vec!["A".into()];
+        fails(&t, &w, "efi-A: EFI/steamos/grub.cfg isn't there", 1);
+        w.no_cfg = w.no_grub.clone();
         let (ok, _, err) = check(&t, &w);
         assert!(
-            ok && err.contains("steamos: warning: slot A had no GRUB on the source"),
+            ok && err
+                .contains("steamos: warning: slot A had no EFI/steamos/grubx64.efi on the source"),
             "{err}"
         );
         // steamcl passes over it, whatever its record says.
@@ -1184,7 +1245,12 @@ mod tests {
         let (ok, _, err) = check(&t, &w);
         assert!(ok, "{err}");
         w.selected = "A".into();
-        fails(&t, &w, "slot A, which steamcl boots, has no GRUB", 2);
+        fails(
+            &t,
+            &w,
+            "slot A, which steamcl boots, has no GRUB that boots",
+            2,
+        );
         fails(&t, &w, "select slot B, the dump's A", 2);
         // Never updated, both at 0, B without GRUB: A (the system image).
         let t = tree();
@@ -1193,13 +1259,81 @@ mod tests {
             .file("/t/esp/SteamOS/conf/B.conf", conf("0", "0", "0"));
         let mut w = want();
         w.no_grub = vec!["B".into()];
+        w.no_cfg = vec!["B".into()];
         w.selected = "A".into();
         let (ok, _, err) = check(&t, &w);
         assert!(ok, "{err}");
         // Neither: nothing boots.
         std::fs::remove_dir_all(t.p("/t/var/mnt/efi/EFI")).unwrap();
         w.no_grub = vec!["A".into(), "B".into()];
+        w.no_cfg = w.no_grub.clone();
         fails(&t, &w, "select slot (none: neither has a loader)", 2);
+    }
+
+    /// Part of a slot's GRUB missing or no program on the source: restored
+    /// so, unless steamcl boots the slot by it; else a mismatch.
+    #[test]
+    fn check_slot_with_part_of_grub() {
+        let a = "/t/var/mnt/efi/EFI/steamos/grubx64.efi";
+        let says = |t: &Tree, w: &Want, what: &str| {
+            let (ok, _, err) = check(t, w);
+            assert!(
+                ok && err.contains(&format!("warning: slot A had {what} on the source")),
+                "{what}: {err}"
+            );
+        };
+        // A short or empty grubx64.efi, its grub.cfg leading nowhere.
+        for bytes in ["", "MZ short"] {
+            let t = tree();
+            t.file(a, bytes)
+                .file("/t/var/mnt/efi/EFI/steamos/grub.cfg", "");
+            let mut w = want();
+            let bad = "an EFI/steamos/grubx64.efi that isn't a valid x86-64 EFI program";
+            fails(
+                &t,
+                &w,
+                "efi-A: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program",
+                3,
+            );
+            w.bad_grub = vec!["A".into()];
+            says(&t, &w, bad);
+            // B's is the dump's to have been good.
+            let t2 = tree();
+            t2.file("/t/efi/EFI/steamos/grubx64.efi", bytes);
+            fails(&t2, &w, "efi-B: EFI/steamos/grubx64.efi isn't a valid", 2);
+            // Gone, not bad; and selected.
+            std::fs::remove_file(t.p(a)).unwrap();
+            fails(&t, &w, "efi-A: EFI/steamos/grubx64.efi isn't there", 3);
+            t.file(a, bytes);
+            w.selected = "A".into();
+            fails(&t, &w, "slot A, which steamcl boots, has no GRUB that", 2);
+            // By its own loader A boots.
+            t.file("/t/var/mnt/efi/SteamOS/y.efi", efi()).file(
+                "/t/esp/SteamOS/conf/A.conf",
+                conf("20261128100000", "0", "0").replace("loader: ", "loader: y.efi"),
+            );
+            w.loaders = vec!["A".into()];
+            says(&t, &w, bad);
+        }
+        // No grubx64.efi, a grub.cfg.
+        let t = tree();
+        std::fs::remove_file(t.p(a)).unwrap();
+        let mut w = want();
+        w.no_grub = vec!["A".into()];
+        says(&t, &w, "no EFI/steamos/grubx64.efi");
+        // A grubx64.efi, no grub.cfg.
+        let t = tree();
+        std::fs::remove_file(t.p("/t/var/mnt/efi/EFI/steamos/grub.cfg")).unwrap();
+        let mut w = want();
+        fails(&t, &w, "efi-A: EFI/steamos/grub.cfg isn't there", 1);
+        w.no_cfg = vec!["A".into()];
+        says(&t, &w, "no EFI/steamos/grub.cfg");
+        // A good one now (an update since the dump) is checked as any.
+        let t = tree();
+        t.file("/t/var/mnt/efi/EFI/steamos/grub.cfg", "");
+        w.no_grub = vec!["A".into()];
+        w.bad_grub = vec!["A".into()];
+        fails(&t, &w, "efi-A: grub.cfg has no linux line", 2);
     }
 
     /// The program test, in Rust (dump's) and in the check's shell, alike.
@@ -1288,6 +1422,7 @@ mod tests {
         t.file(b, conf_of("y.efi"));
         let mut w = want();
         w.no_grub = vec!["B".into()];
+        w.no_cfg = vec!["B".into()];
         fails(&t, &w, "select slot A, the dump's B", 2);
         t.file("/t/efi/SteamOS/y.efi", efi());
         assert!(check(&t, &w).0, "{:?}", check(&t, &w));

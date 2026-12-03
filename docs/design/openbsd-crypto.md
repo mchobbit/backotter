@@ -132,11 +132,9 @@ DUID too: the rescuer must not be a copy of `openbsd8-crypt`.
   `bioctl sd1` shows CRYPTO on sd0a. Also unit tests: dump parses `bioctl`'s
   output (captured from the guest), load's plan for a CRYPTO layout, and the
   refusals.
-- **ImgTest2's OpenBSD panel:** same guest, from the rescue image. Blocked
-  today by rustic-bko's restore memory (session "Bound rustic-bko restore
-  memory; unblock OpenBSD T5.3"), and it needs an image with this
-  bko-holt, so it runs after the next image build that carries it. restic-bko
-  half can run before the rustic fix lands.
+- **ImgTest2's OpenBSD panel:** same guest, from the rescue image. It
+  waited for a bounded restore in rustic-bko (rustic_core 3bb01f1) and an
+  image with this bko-holt; it passed on 2026-11-17 (O6 below).
 - **SticTest1:** an entry for `openbsd8-crypt` with `openbsd8`'s check (the
   archivers see the same FFS); recorded as ≡ openbsd8 in design-classes, so
   Test2 runs one of the two per round.
@@ -151,7 +149,7 @@ DUID too: the rescuer must not be a copy of `openbsd8-crypt`.
 | O3 | load: bioctl create, volume label, installboot on the volume, close, key file, refusals; unit tests | 0.75 d |
 | O4 | HoltTest1BSD with `openbsd8-crypt` (both archivers), fix round | 0.5 d |
 | O5 | `checks.sh` line; SticTest1 entry; design-classes; holt README | 0.25 d |
-| O6 | ImgTest2 OpenBSD panel, after the next image build and the restore-memory fix | (waits) |
+| O6 | ImgTest2 OpenBSD panel, after the next image build and the restore-memory fix | done 2026-11-17 |
 
 ~2.5 d (est.) for O1-O5. O2-O3 are source code: High-effort subagents.
 bko-holt's version bump goes with whatever bump comes next, as agreed with

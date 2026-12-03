@@ -1109,9 +1109,10 @@ the first open), illumos importing the image's own disk as the pool (the
 serials above), and `refuse-root` let through on FreeBSD, NetBSD and
 DragonFly (bko-holt now knows the stick by its config partition's
 label).  On images rebuilt with those fixes, `freebsd14`, `netbsd11`,
-`dragonfly6`, `omnios58` and `haiku6` pass; `openbsd8` fails, rustic-bko
+`dragonfly6`, `omnios58` and `haiku6` passed; `openbsd8` failed, rustic-bko
 killed out of swap during the restore (the image's VM has 3 GiB and no
-swap).
+swap).  rustic_core 3bb01f1 bounds a restore's memory, and `openbsd8` has
+passed since 2026-11-17.
 
 ## The --json rebuild: HT_VARIANT=json
 

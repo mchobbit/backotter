@@ -641,7 +641,7 @@ pub fn json_run(
 /// the copy marks, the partition records) are SYS's: with --commit SYS is
 /// the host's (--sysroot is refused), so they are `RUN_DIR`'s; in a test,
 /// the test's tree.
-fn run_with(
+pub(crate) fn run_with(
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
@@ -1050,6 +1050,24 @@ fn run_core(
                         return stopped(ev, &mut log, out, err);
                     }
                     err += &format!("bko-holt load: {}: {}\n", s.name(), f.text);
+                    // A rerun can't make over what it made before (pvcreate
+                    // refuses a group's PV).
+                    if s == Stage::Assemble {
+                        let erase: Vec<String> = disks
+                            .iter()
+                            .map(|d| {
+                                let path = p.system.disk(d).map_or_else(
+                                    || format!("/dev/{d}"),
+                                    super::target::TargetDisk::path,
+                                );
+                                format!("--erase {path}")
+                            })
+                            .collect();
+                        err += &format!(
+                            "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
+                            erase.join(" ")
+                        );
+                    }
                     err += &format!("bko-holt load: the log is {RUN_DIR}/log/load.log\n");
                     let code = failure_code(c, s, &f, sys);
                     ev.fail(

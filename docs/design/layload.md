@@ -105,6 +105,10 @@ decides from what is actually there:
 - Something else is there (a disk that isn't blank, a filesystem with another
   UUID): it refuses unless that disk was named with `--erase`.
 
+`assemble` is the exception: partly done, it can't make again what it made
+(pvcreate refuses a group's PV), so it fails, and the failure says how to
+start again (`--only partition` with `--erase`).
+
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
 
@@ -224,7 +228,10 @@ live on.
   here but by `restore`, each once its origin's content is there:
   `lvcreate --snapshot` in origin order, resized where its size isn't its
   origin's, with the source's activation skip and autoactivation, then its own raw
-  image.  A snapshot the dump didn't read as a raw volume is refused.  So is any other
+  image.  So assemble is done without them, and `restore` with `--repo` only
+  with them (one that isn't active, by activation skip after a reboot of the
+  rescue system, is found by `lvs`); without `--repo` no stage's row asks for
+  them.  A snapshot the dump didn't read as a raw volume is refused.  So is any other
   LV, thin, linear or striped, that wasn't active when the dump was made and
   that the dump didn't activate (it warns of it): nothing read what it holds,
   so it would come back empty, or with whatever its place on the target disks

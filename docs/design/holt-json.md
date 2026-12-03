@@ -1609,6 +1609,8 @@ the rigs see nothing new.
   stopped, failed or half-done copy always runs again.  A reboot forgets
   both marks, so after one the copy always runs again: the safe answer.
 - Text mode's row and skip stay as they are (J10 says when that changes).
+  In both modes, with `--repo`, the row is done only with the thin snapshots
+  the stage makes (layload.md, "`assemble`").
 
 ### Never over the old system (J19)
 

@@ -660,7 +660,11 @@ references are to files and functions.
   grown from 10 to 20 GiB); then, with activation skip, `lvchange --activate
   y --ignoreactivationskip`. Its image is written straight after, before
   any snapshot of it is made. A read-only one gets `lvchange --permission r`
-  in close. A `-snap` is made like any snapshot, with a word in its step;
+  in close. The done-checks (`thin_snapshots`, 2026-12-03; assemble's asked
+  for the snapshots before, so every `--commit` of such a layout stopped
+  there): assemble is done without them, restore with `--repo` only with
+  them, by node or, not active, by `lvs`; not root, the row is unknown.
+  A `-snap` is made like any snapshot, with a word in its step;
   a volatile volume (`is_volatile`) stays empty, with a note.
 - **Refused** (`thin_problems`, with or without `--repo`): a thin snapshot
   with no dm device in the dump (inactive then; `--accept-empty` makes it
@@ -752,7 +756,10 @@ images under `RAWPART_DIR` by PARTUUID, a SHA-256 each, the same
   come back with the ESP. Nothing in `/etc/default/grub` is rewritten.
 - **Problems:** shim, a dump without `boot.xen`, no `20_linux_xen`, or an
   `rd.luks.uuid=` in `GRUB_CMDLINE_LINUX` that names no LUKS container of
-  the layout.
+  the layout. Shim is an ESP's file (`shim*.efi`, MokManager, the fallback;
+  `qubes_shim`, 2026-12-03), not `boot.loader.via_shim`, which in a dump
+  made offline is the rescue system's (its MOK variables); only a dump that
+  lists no ESP file is taken at that word.
 - **NVRAM** (`qubes_entry`, skipped with `--no-nvram`): a "Qubes OS" entry
   for `\EFI\qubes\grubx64.efi`, made when the source's boot order had none
   for it on the layout's disks.

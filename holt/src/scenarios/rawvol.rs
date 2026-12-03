@@ -9,6 +9,7 @@ use super::{
 };
 use crate::json::Value;
 use crate::load::codes::{NoteCode, Notes, Problem, ProblemCode};
+use crate::load::status::{self, State};
 use crate::load::{Options, Parsed, Stage, commands::Cmd, layout::Layout, rawlist};
 use crate::probe::{luks, lvm};
 use crate::sys::{FakeRunner, Runner, Sys};
@@ -698,7 +699,7 @@ fn unread_lvs_are_coded() {
     assert_eq!(coded(&b).len(), 3);
 }
 
-/// What Qubes's boot arm refuses: BIOS, shim, no Xen in the dump, no
+/// What Qubes's boot arm refuses: BIOS, no Xen in the dump, no
 /// `20_linux_xen`, and an rd.luks.uuid= of no LUKS container here.
 #[test]
 fn qubes_boot_refusals() {
@@ -748,9 +749,84 @@ fn qubes_boot_refusals() {
         Value::from(format!("rd.luks.uuid={}", QUBES_LUKS.to_uppercase()).as_str()),
     );
     assert!(qubes_plan(&w).problems.is_empty());
-    let mut w = v.clone();
-    set_in(&mut w, &["boot", "loader", "via_shim"], Value::Bool(true));
-    one(&w, "Qubes OS through shim (Secure Boot)");
+}
+
+/// Shim, by the ESP's files: `via_shim` is the dumping machine's word when
+/// the dump was made offline (the qubes43 rig's, in a rescue system booted
+/// through shim: its MOK variables and its NVRAM).  Without a list of files,
+/// `via_shim`'s word.
+#[test]
+fn qubes_shim_is_the_esps() {
+    let (t, r) = qubes_tree();
+    let mut v = run(&t, true, r);
+    set_in(&mut v, &["boot", "loader", "via_shim"], Value::Bool(true));
+    let entry = crate::json::parse(r#"[{"number": "0007", "description": "Ubuntu", "active": true, "partition": {"number": 1, "table": "gpt", "uuid": "cebf8e5c-9c20-4dba-851a-4b02ca96db85", "device": null}, "file": "\\EFI\\ubuntu\\shimx64.efi"}]"#).unwrap();
+    set_in(&mut v, &["boot", "efi", "entries"], entry);
+    set_in(
+        &mut v,
+        &["boot", "efi", "boot_order"],
+        Value::Arr(vec!["0007".into()]),
+    );
+    let rig = [
+        "EFI/BOOT/BOOTX64.EFI",
+        "EFI/qubes/grub.cfg",
+        "EFI/qubes/grub.cfg.rpmsave",
+        "EFI/qubes/grubx64.efi",
+        "EFI/qubes/xen-4.19.5.efi",
+    ];
+    let with = |more: &[&str]| {
+        let mut w = v.clone();
+        let files = rig
+            .iter()
+            .chain(more)
+            .map(|p| crate::json::parse(&format!(r#"{{"path": "{p}", "size": 1}}"#)).unwrap())
+            .collect();
+        set_in(
+            &mut w,
+            &["boot", "esps", "0", "contents", "files"],
+            Value::Arr(files),
+        );
+        w
+    };
+    let refused = |w: &Value| {
+        let p = qubes_plan(w).problems;
+        assert!(
+            p.iter()
+                .all(|x| x.contains("Qubes OS through shim (Secure Boot)")),
+            "{p:?}"
+        );
+        !p.is_empty()
+    };
+    assert!(!refused(&with(&[])));
+    let b = qubes_plan(&with(&[]));
+    let boot: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
+    assert!(
+        boot.contains("grub2-mkconfig -o /boot/grub2/grub.cfg")
+            && boot.contains("--label 'Qubes OS' --loader '\\EFI\\qubes\\grubx64.efi'")
+            && !boot.contains("ubuntu"),
+        "{boot}"
+    );
+    for shim in [
+        "EFI/qubes/shimx64.efi",
+        "EFI/qubes/SHIM.EFI",
+        "EFI/BOOT/mmx64.efi",
+        "EFI/BOOT/fbx64.efi",
+        "EFI/qubes/MokManager.efi",
+    ] {
+        let mut w = with(&[shim]);
+        assert!(refused(&w), "{shim}");
+        // Whatever via_shim says.
+        set_in(&mut w, &["boot", "loader", "via_shim"], Value::Bool(false));
+        assert!(refused(&w), "{shim}");
+    }
+    // No files listed.
+    for none in [Value::Null, Value::Arr(vec![])] {
+        let mut w = v.clone();
+        set_in(&mut w, &["boot", "esps", "0", "contents", "files"], none);
+        assert!(refused(&w));
+        set_in(&mut w, &["boot", "loader", "via_shim"], Value::Bool(false));
+        assert!(!refused(&w));
+    }
 }
 
 /// `qubes_entry`: the NVRAM entry is made when none in the boot order boots
@@ -851,5 +927,353 @@ fn qubes_nvram_entry() {
             .notes
             .iter()
             .any(|n| n.contains("its ESP sdz1 isn't on the layout's disks"))
+    );
+}
+
+/// V as load takes it: its ext4s no bigger than the sample's small devices.
+fn loadable(v: &Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Arr(a) => a.iter_mut().for_each(walk),
+            Value::Obj(o) => {
+                let ext4 = o
+                    .iter()
+                    .any(|(k, x)| k == "type" && x.as_str() == Some("ext4"));
+                for (k, x) in o {
+                    if ext4 && k == "size_bytes" {
+                        *x = Value::from(65536u64);
+                    } else {
+                        walk(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut v = v.clone();
+    walk(&mut v);
+    v
+}
+
+/// What of the layout's LVs a step makes, as nodes in T: cryptsetup's
+/// container, vgchange's linear LV, lvcreate's pools (with their layers) and
+/// LVs, a snapshot's script too, but not LEFT_OUT.
+fn made_by(t: &Tree, c: &Cmd, left_out: &str) {
+    let node = |n: &str| {
+        t.file(&format!("/dev/mapper/{n}"), "");
+    };
+    let all = c.argv.join(" ");
+    let words: Vec<&str> = all.split_whitespace().collect();
+    let prog = words.first().copied().unwrap_or_default();
+    if prog == "cryptsetup" && words.contains(&"open") {
+        node(&format!("luks-{QUBES_LUKS}"));
+    }
+    if prog == "vgchange" && words.contains(&"y") {
+        node("qubes_dom0-swap");
+    }
+    if let Some(at) = words.iter().position(|w| *w == "lvcreate") {
+        let n = words[at..].iter().position(|w| *w == "-n").unwrap();
+        let lv = words[at + n + 1];
+        if lv == left_out {
+            return;
+        }
+        let dm = format!("qubes_dom0-{}", lv.replace('-', "--"));
+        if words.contains(&"thin-pool") {
+            for layer in ["_tmeta", "_tdata", "-tpool"] {
+                node(&format!("{dm}{layer}"));
+            }
+        } else {
+            node(&dm);
+        }
+    }
+}
+
+/// A rescue system with a blank /dev/vdb for `qubes_tree`'s V, a backup
+/// with every image, and what lvs lists (None: it fails).
+fn rescue(v: &Value, name: &str, root: bool, lvs: Option<&str>) -> (Tree, Sys) {
+    let t = Tree::new(name);
+    t.disk("vdb", "253:16", &vec![0u8; 1 << 20], 512)
+        .file("/sys/block/vdb/size", "131072\n")
+        .file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+        .file("/sys/module/dm_thin_pool/x", "")
+        .file("/usr/bin/rustic-bko", "");
+    for p in [
+        "blkid",
+        "chroot",
+        "cp",
+        "cryptsetup",
+        "dd",
+        "lvchange",
+        "lvcreate",
+        "lvs",
+        "mkdir",
+        "mke2fs",
+        "mkfs.fat",
+        "mkfs.vfat",
+        "mkswap",
+        "mount",
+        "partprobe",
+        "pvcreate",
+        "sfdisk",
+        "sh",
+        "thin_check",
+        "tune2fs",
+        "udevadm",
+        "umount",
+        "vgcfgrestore",
+        "vgchange",
+        "wipefs",
+        "efibootmgr",
+        "lvresize",
+        "rm",
+        "lvm",
+        "bash",
+    ] {
+        t.file(&format!("/usr/sbin/{p}"), "");
+    }
+    t.bko_holt();
+    t.file("/pw", "pw");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(t.p("/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut r = FakeRunner::default()
+        .with(
+            "/usr/bin/rustic-bko --version",
+            "rustic 0.12.0+backotter.14\n",
+        )
+        .with(LS, &rustic_ls(&images(v)));
+    if let Some(l) = lvs {
+        r = r.with(
+            &format!(
+                "lvs --devicesfile  --devices /dev/mapper/luks-{QUBES_LUKS} --noheadings -o lv_name qubes_dom0"
+            ),
+            l,
+        );
+    }
+    let sys = Sys::new(t.root(), Box::new(r), root);
+    (t, sys)
+}
+
+/// The source's tree mounted and restored under --target.
+fn tree_up(t: &Tree) {
+    t.file("/proc/self/mountinfo", "36 1 253:50 / /mnt/bko-target rw - ext4 /dev/mapper/qubes_dom0-root rw\n37 36 253:18 / /mnt/bko-target/boot rw - ext4 /dev/vdb2 rw\n38 37 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n")
+        .file("/mnt/bko-target/etc/fstab", "")
+        .file("/mnt/bko-target/etc/os-release", "ID=qubes\n");
+}
+
+const VDB: [&str; 2] = ["--map", "vda=vdb"];
+
+/// STAGE run with --commit, its steps making what `made_by` says.
+fn stage(
+    v: &Value,
+    t: &Tree,
+    sys: &Sys,
+    only: &str,
+    extra: &[&str],
+    left_out: &str,
+) -> (u8, String, String) {
+    let mut a = VDB.to_vec();
+    a.extend(extra);
+    a.extend(["--only", only, "--commit"]);
+    let st = match only {
+        "assemble" => Stage::Assemble,
+        _ => Stage::Restore,
+    };
+    crate::load::exec::run_with(
+        &Layout::from_json(v.clone()).unwrap(),
+        &opts(&a),
+        sys,
+        &[st],
+        &|c, _, _| {
+            if !c.is_note() {
+                made_by(t, c, left_out);
+            }
+            Ok(vec![])
+        },
+    )
+}
+
+fn row(v: &Value, sys: &Sys, st: Stage, extra: &[&str]) -> (State, String) {
+    let mut a = VDB.to_vec();
+    a.extend(extra);
+    let (rows, _) = status::rows(&Layout::from_json(v.clone()).unwrap(), &opts(&a), sys);
+    let r = rows.into_iter().find(|r| r.0 == st).unwrap();
+    (r.1, r.2)
+}
+
+/// Thin snapshots are the restore stage's: assemble is done without them
+/// (with --repo or not), and the restore with --repo only with them, one
+/// that isn't active found by lvs.  Without --repo, nothing makes them, and
+/// status doesn't ask for them.
+#[test]
+fn thin_snapshots_are_the_restore_stages() {
+    let (t, r) = qubes_tree();
+    let v = loadable(&run(&t, true, r));
+    let skip = "vm-work-private-1794670270-back";
+    let nodes: Vec<String> = qubes_lvs()
+        .iter()
+        .filter(|l| l.origin.is_some())
+        .map(|l| format!("/dev/mapper/qubes_dom0-{}", l.name.replace('-', "--")))
+        .collect();
+    assert_eq!(nodes.len(), 13);
+    for (name, repo) in [("scn-snap-repo", &REPO[..]), ("scn-snap-hand", &[])] {
+        let (t, sys) = rescue(&v, name, true, None);
+        assert_eq!(row(&v, &sys, Stage::Assemble, repo).0, State::NotDone);
+        let (code, out, err) = stage(&v, &t, &sys, "assemble", repo, "");
+        assert_eq!(code, 0, "{err}");
+        assert!(out.ends_with("# assemble done\n"), "{out}");
+        assert!(nodes.iter().all(|n| !t.p(n).exists()));
+        assert_eq!(
+            row(&v, &sys, Stage::Assemble, repo),
+            (State::Done, String::new())
+        );
+        // Another LV is still asked for.
+        std::fs::remove_file(t.p("/dev/mapper/qubes_dom0-root")).unwrap();
+        assert_eq!(
+            row(&v, &sys, Stage::Assemble, repo),
+            (
+                State::Partly,
+                "missing: /dev/mapper/qubes_dom0-root".to_string()
+            )
+        );
+    }
+
+    let all = nodes
+        .iter()
+        .map(|n| {
+            let lv = n.strip_prefix("/dev/mapper/qubes_dom0-").unwrap();
+            format!("qubes_dom0/{}", lv.replace("--", "-"))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let missing = |(st, why): (State, String)| {
+        assert_eq!(st, State::Partly, "{why}");
+        why.strip_prefix("missing: thin snapshot ")
+            .unwrap()
+            .split(", ")
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    // The tree restored, no snapshot yet (a raw image's write failed).
+    let (t, sys) = rescue(&v, "scn-snap-restore", true, None);
+    stage(&v, &t, &sys, "assemble", &REPO, "");
+    assert_eq!(row(&v, &sys, Stage::Restore, &REPO).0, State::Unknown);
+    tree_up(&t);
+    assert_eq!(
+        row(&v, &sys, Stage::Restore, &[]),
+        (State::Done, String::new())
+    );
+    assert_eq!(missing(row(&v, &sys, Stage::Restore, &REPO)), all);
+    // A restore whose script made all but one: not done.
+    let (code, _, err) = stage(&v, &t, &sys, "restore", &REPO, skip);
+    assert!(
+        code == 1
+            && err.contains(&format!(
+                "restore ran, but the disks don't show it done: partly done (missing: thin snapshot qubes_dom0/{skip})"
+            )),
+        "{code} {err}"
+    );
+    let (code, out, err) = stage(&v, &t, &sys, "restore", &REPO, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("# restore done\n"), "{out}");
+    for repo in [&REPO[..], &[]] {
+        assert_eq!(
+            row(&v, &sys, Stage::Restore, repo),
+            (State::Done, String::new())
+        );
+        assert_eq!(
+            row(&v, &sys, Stage::Assemble, repo),
+            (State::Done, String::new())
+        );
+    }
+    // What is there counts as open, for close.
+    assert_eq!(row(&v, &sys, Stage::Close, &[]).0, State::NotDone);
+
+    // The rescue system rebooted, the group active and the tree mounted
+    // again: the snapshot with activation skip has no node.  LVM's metadata
+    // has it, so the restore stays done; gone from there, it isn't.
+    let lvs = |but: &str| -> String {
+        qubes_lvs()
+            .iter()
+            .filter(|l| l.name != but)
+            .map(|l| format!("  {}\n", l.name))
+            .collect()
+    };
+    for (name, root, listed, want) in [
+        ("scn-snap-there", true, Some(lvs("")), Ok(())),
+        ("scn-snap-gone", true, Some(lvs(skip)), Err(State::Partly)),
+        ("scn-snap-nolvs", true, None, Err(State::Partly)),
+        ("scn-snap-user", false, Some(lvs("")), Err(State::Unknown)),
+    ] {
+        let (t, sys) = rescue(&v, name, root, listed.as_deref());
+        tree_up(&t);
+        for n in &nodes {
+            t.file(n, "");
+        }
+        let calls = format!("/dev/mapper/qubes_dom0-{}", skip.replace('-', "--"));
+        std::fs::remove_file(t.p(&calls)).unwrap();
+        let (st, why) = row(&v, &sys, Stage::Restore, &REPO);
+        match want {
+            Ok(()) => assert_eq!((st, why), (State::Done, String::new()), "{name}"),
+            Err(w) => assert!(
+                st == w && why.contains(&format!("thin snapshot qubes_dom0/{skip}")),
+                "{name}: {st:?} {why}"
+            ),
+        }
+        assert_eq!(row(&v, &sys, Stage::Restore, &[]).0, State::Done, "{name}");
+    }
+}
+
+/// A snapshot --accept-empty names is assemble's, a thin LV of its own; the
+/// restore makes the others, and is done with them.
+#[test]
+fn an_accepted_thin_snapshot_is_assembles() {
+    let skip = "vm-work-private-1794670270-back";
+    let (t, mut r) = qubes_tree_without(&[skip]);
+    r.answers.retain(|k, _| !k.starts_with("lvchange "));
+    let v = loadable(&run(&t, true, r));
+    let full = format!("qubes_dom0/{skip}");
+    let mut a = REPO.to_vec();
+    a.extend(["--accept-empty", &full]);
+    let b = qubes_plan_with(&v, &["--accept-empty", &full]);
+    assert!(b.thin_snapshots.len() == 12 && b.thin_snapshots.iter().all(|l| l.lv != skip));
+    let (t, sys) = rescue(&v, "scn-snap-accepted", true, None);
+    let (code, _, err) = stage(&v, &t, &sys, "assemble", &a, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        t.p(&format!(
+            "/dev/mapper/qubes_dom0-{}",
+            skip.replace('-', "--")
+        ))
+        .exists()
+    );
+    tree_up(&t);
+    let (code, _, err) = stage(&v, &t, &sys, "restore", &a, "");
+    assert_eq!(code, 0, "{err}");
+}
+
+/// An assemble stage that fails says how to start again: it can't make over
+/// what an earlier run of it made.
+#[test]
+fn a_failed_assemble_says_how_to_start_again() {
+    let (t, r) = qubes_tree();
+    let v = loadable(&run(&t, true, r));
+    let (_t, sys) = rescue(&v, "scn-assemble-fails", true, None);
+    let (code, _, err) = crate::load::exec::run_with(
+        &Layout::from_json(v.clone()).unwrap(),
+        &opts(&["--map", "vda=vdb", "--only", "assemble", "--commit"]),
+        &sys,
+        &[Stage::Assemble],
+        &|c, _, _| match c.argv.first().map(String::as_str) {
+            Some("pvcreate") => Err("pvcreate: exit status: 5".into()),
+            _ => Ok(vec![]),
+        },
+    );
+    assert!(
+        code == 1
+            && err.contains("bko-holt load: assemble: pvcreate: exit status: 5\n")
+            && err.contains("to start again, run --only partition with --erase /dev/vdb, which lets go of that and wipes it\n"),
+        "{code} {err}"
     );
 }

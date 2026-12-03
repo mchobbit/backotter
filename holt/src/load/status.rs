@@ -282,8 +282,13 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         .filter(|p| !p.devices.is_empty() && p.devices.iter().all(|d| on_targets(d)))
         .map(|p| p.name.clone())
         .collect();
-    let mut missing: Vec<String> = built
+    // Thin snapshots aren't assemble's: the restore stage makes them.
+    let assembled: Vec<&(String, String)> = built
         .made
+        .iter()
+        .filter(|(src, _)| !built.thin_snapshots.iter().any(|l| l.src == *src))
+        .collect();
+    let mut missing: Vec<String> = assembled
         .iter()
         .filter(|(_, node)| !sys.exists(&crate::other::node_path(sys, node)))
         .map(|(_, n)| n.clone())
@@ -295,7 +300,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             .filter(|p| !imported.contains(p))
             .map(|p| format!("pool {p}")),
     );
-    let total = built.made.len() + built.pools.len();
+    let total = assembled.len() + built.pools.len();
     out.push((
         Stage::Assemble,
         tally(total - missing.len(), total),
@@ -423,6 +428,13 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     } else {
         "the tree isn't mounted, so this can't be seen"
     };
+    // With --repo, the thin snapshots the stage makes after the archiver
+    // (without it, nothing makes them).
+    let unmade = if restored && opts.repo.is_some() {
+        super::rawvol::unmade(&built.thin_snapshots, sys)
+    } else {
+        Vec::new()
+    };
     // Under --json the tree's files aren't enough (a stopped copy has them,
     // and so has the old system on its own disk): this session's complete
     // mark is needed too (J10).  Text mode's row is as it was.
@@ -432,6 +444,22 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             State::Partly,
             "the copy didn't finish in this session".into(),
         ));
+    } else if !unmade.is_empty() {
+        let list = unmade.join(", ");
+        // Not root, LVM can't be asked about one that isn't active.
+        out.push(if sys.privileged {
+            (
+                Stage::Restore,
+                State::Partly,
+                format!("missing: thin snapshot {list}"),
+            )
+        } else {
+            (
+                Stage::Restore,
+                State::Unknown,
+                format!("not root, so whether thin snapshot {list} is there can't be seen"),
+            )
+        });
     } else {
         out.push((
             Stage::Restore,

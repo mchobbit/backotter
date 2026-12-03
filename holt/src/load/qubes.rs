@@ -93,11 +93,41 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether the source boots through shim.  `via_shim` may be the dumping
+    /// machine's word (a dump made offline, in a rescue system whose own
+    /// firmware has MOK variables), so the files of the ESPs decide, as the
+    /// dump lists them; without a list, VIA_SHIM does.
+    fn qubes_shim(&self, via_shim: bool) -> bool {
+        let files: Vec<String> = self
+            .layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .filter_map(|e| e.at(&["contents", "files"]).and_then(Value::as_array))
+            .flatten()
+            .filter_map(|f| s(f, "path"))
+            .collect();
+        if files.is_empty() {
+            return via_shim;
+        }
+        files.iter().any(|p| {
+            let n = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+            // shim, MokManager and the fallback that comes with them.
+            n.strip_suffix(".efi").is_some_and(|n| {
+                n.starts_with("shim")
+                    || n == "mokmanager"
+                    || ["mm", "fb"].iter().any(|x| {
+                        n.strip_prefix(x)
+                            .is_some_and(|a| matches!(a, "x64" | "ia32" | "aa64"))
+                    })
+            })
+        })
+    }
+
     /// The boot stage's Qubes arm (UEFI GRUB 2, no shim): grub.cfg remade
     /// with `20_linux_xen` and checked for its Xen entries.
     pub(crate) fn qubes_boot_cmds(&mut self, t: &str, via_shim: bool) -> Vec<Cmd> {
         let mut out = Vec::new();
-        if via_shim {
+        if self.qubes_shim(via_shim) {
             self.problems.push("Qubes OS through shim (Secure Boot): Qubes boots GRUB without shim, with Secure Boot off; bko-holt load doesn't support another setup".into());
             return out;
         }

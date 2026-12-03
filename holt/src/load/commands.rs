@@ -351,6 +351,9 @@ pub struct Built {
     /// nodes and pools, format's filesystems (node, type, UUID) and ZFS
     /// datasets, and mount's mount points.
     pub made: Vec<(String, String)>,
+    /// The thin snapshots, in `made` too: the restore stage makes them, or
+    /// nothing does without --repo, never assemble.
+    pub thin_snapshots: Vec<super::rawvol::ThinSnapshot>,
     pub pools: Vec<String>,
     pub filesystems: Vec<(String, String, Option<String>)>,
     pub datasets: Vec<String>,
@@ -610,6 +613,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let restore = b.restore();
     let boot = b.boot();
     let close = b.close();
+    let thin_snapshots = b.thin_snapshots();
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -625,6 +629,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         codes: b.codes,
         note_codes: b.note_codes,
         made: b.names.made.into_iter().collect(),
+        thin_snapshots,
         pools: b.pools,
         filesystems: b.filesystems,
         datasets: b.datasets,

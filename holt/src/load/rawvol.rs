@@ -17,6 +17,8 @@ use super::commands::{
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 use crate::qubes::InactiveLv;
+use crate::sys::Sys;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -28,6 +30,41 @@ fn s(v: &Value, k: &str) -> Option<String> {
 /// The device-mapper name LVM gives VG/LV (each `-` doubled).
 pub fn mapper_name(vg: &str, lv: &str) -> String {
     format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
+}
+
+/// A thin snapshot that the restore stage makes with --repo, and that's in
+/// no stage without it: for the stages' done-checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThinSnapshot {
+    /// Its device in the dump.
+    pub src: String,
+    pub vg: String,
+    pub lv: String,
+    /// The group's PVs here, as `--devices` takes them.
+    pub devices: String,
+}
+
+/// Which of SNAPS aren't there (VG/LV).  One that isn't active has no node
+/// (activation skip, once the rescue system has rebooted): LVM's metadata
+/// has it all the same, and is asked once a group.  Without root LVM can't
+/// be asked.
+pub(crate) fn unmade(snaps: &[ThinSnapshot], sys: &Sys) -> Vec<String> {
+    let mut listed: BTreeMap<&str, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for l in snaps {
+        if sys.exists(&format!("/dev/mapper/{}", mapper_name(&l.vg, &l.lv))) {
+            continue;
+        }
+        let lvs = listed.entry(&l.vg).or_insert_with(|| {
+            let a = lvm_argv("lvs", &l.devices, &["--noheadings", "-o", "lv_name", &l.vg]);
+            let out = sys.privileged.then(|| sys.run(a[0], &a[1..])).flatten();
+            out.unwrap_or_default()
+        });
+        if !lvs.lines().any(|n| n.trim() == l.lv) {
+            out.push(format!("{}/{}", l.vg, l.lv));
+        }
+    }
+    out
 }
 
 /// The plan's word on a pool's provisioned data (Gate 2, point 4): what the
@@ -459,17 +496,7 @@ impl Builder<'_> {
                 continue;
             }
             let name = s(&vg, "name").unwrap_or_default();
-            let devices: String = vg
-                .get("physical_volumes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|pv| {
-                    let src = s(pv, "device").unwrap_or_default();
-                    self.names.dev(&src).unwrap_or_else(|| format!("<{src}>"))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let devices = self.pv_devices(&vg);
             let lvm = |argv: Vec<&str>| {
                 argv.iter()
                     .map(|w| shell_quote(w))
@@ -602,6 +629,46 @@ impl Builder<'_> {
                 }
             }
         }
+    }
+
+    /// VG's PVs here, as LVM's `--devices` takes them.
+    fn pv_devices(&self, vg: &Value) -> String {
+        vg.get("physical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|pv| {
+                let src = s(pv, "device").unwrap_or_default();
+                self.names.dev(&src).unwrap_or_else(|| format!("<{src}>"))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The thin snapshots of the groups load makes: not one --accept-empty
+    /// names, which assemble makes as a thin LV of its own.  (One without a
+    /// device in the dump is a problem, `thin_problems`.)
+    pub(crate) fn thin_snapshots(&self) -> Vec<ThinSnapshot> {
+        let mut out = Vec::new();
+        for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            if self.in_raw_volumes(vg) {
+                continue;
+            }
+            let name = s(vg, "name").unwrap_or_default();
+            let Ok(thin) = self.thin(vg) else { continue };
+            for l in thin.pools.into_iter().flat_map(|p| p.thins) {
+                let src = self.lv_dm(&name, &l.name).and_then(|d| s(d, "name"));
+                if let (Some(src), Some(_)) = (src, &l.origin) {
+                    out.push(ThinSnapshot {
+                        src,
+                        vg: name.clone(),
+                        lv: l.name,
+                        devices: self.pv_devices(vg),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// `crate::qubes::is_volatile` by the dump.
@@ -944,8 +1011,7 @@ impl Builder<'_> {
     /// LV.
     pub(crate) fn qubes_note(&mut self) {
         let raw = self.raw_dms();
-        let mut by: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
+        let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for d in &raw {
             if let Some(q) = d.at(&["raw_volume", "qube"]).and_then(Value::as_str) {
                 by.entry(q.to_string()).or_default().push(

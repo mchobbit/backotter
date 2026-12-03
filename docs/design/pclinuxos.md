@@ -14,8 +14,12 @@ PC6 done 2026-12-02: HoltTest1 PASS for both guests, and for
 `pclinuxos-bios` with `--reformat /=ext4`, on Chopin and Cage, after two
 fixes; the corpus, HoltTest2 and GuestTest1's grades ("What PC6 ran").
 PC7 done 2026-12-02: the docs, and PC1-PC6 checked again ("What PC2-PC6
-found"). PC1-PC7 are done, PC8 (BackShot1) is not started. Not pushed;
-holt-bin's bko-holt still refuses PCLinuxOS.
+found"). PC1-PC7 are done and pushed; holt-bin's bko-holt supports PCLinuxOS
+since 2026-12-03 (04bedc01, sha256 3b5c4485..., on every farm host but
+Copland, whose sshd resets connections).
+PC8 is prepared, not run: the bootstrap, BackShot1's PCLinuxOS parts and
+their rehearsals ("What PC8's preparation found"). The A100 waits for the
+user.
 
 This spec adds PCLinuxOS to bko-holt, to both archivers' tests and to the
 QEMU lanes, the way Solus, Slackware and PikaOS were added
@@ -1342,6 +1346,96 @@ or the tmpfs until `close`'s recursive umount.
 (Cinqcent); `/bkoscratch/holttest1d/pc6a/pclinuxos.1` (Chopin), and
 `pc6b/pclinuxos.1` and `pclinuxos-bios.1` (Cage), as root;
 `/bkoscratch/pclos-pc6` (Chopin, with the raw dumps, and Cage).
+
+## What PC8's preparation found
+
+2026-12-03. `realworld/pclinuxos-bootstrap.sh` and its rehearsal, BackShot1's
+PCLinuxOS parts, `tests/test_bs1_pclinuxos.py`, the README's "PCLinuxOS:
+mkinitrd and grub2, from the stick". In QEMU only: no real machine, stick or
+backup drive was touched, and nothing was promoted. "BackShot1 on the A100"
+above is the plan as it was; where this differs, this holds.
+
+**The *check* items, on the guest** (throwaway NVMe overlays under OVMF, on
+Cinqcent, and the rehearsals):
+
+- **The source needs no NVMe-capable initrd.** `nvme` and `nvme_core` are
+  built in, the image's init waits for the root's UUID (`waitdev`), and the
+  virtio-built guest boots from NVMe as it is. So `bs1-qemu.py` takes the
+  plain `pclinuxos` guest; it also takes the rehearsal's own disk
+  (`WORK_DIR/guest`: one qcow2, `id_ed25519`, `uefi-vars.fd`, and
+  `--no-secure-boot` in `vm-run-options`).
+- **Packages:** openssh-server, python3 (with sqlite3), avahi, efibootmgr
+  (0.12), findmnt and lsblk (util-linux-ng) are in every install but
+  openssh-server, which the bootstrap puts there. Only efibootmgr's arm was
+  added.
+- **chkconfig:** `--add` and `on` work for sshd; for a service that is on
+  already they can move other links (messagebus K00 to K66), and chkconfig
+  reads `S-1avahi-daemon` as off and then leaves both a K-1 and an S-1 link
+  after an `off`. So `sysv_enable` runs them only where the runlevel has no
+  start link: adopt changed no link in the rehearsal.
+- **mDNS, ufw:** as PC1 said; nothing to do. `set_hostname` writes
+  `/etc/sysconfig/network` too, though rc.sysinit reads `/etc/hostname`
+  first.
+- **The end of the boot** isn't `/var/lock/subsys/local`: rc.local makes it
+  as it starts. `rc` waits for rc.local (seen with a 20 s sleep added to it),
+  so `system_settled` waits until no process has `/etc/rc.d/rc` as an
+  argument (`rc.d-finished`, which `bs1-verify` takes).
+- **Sleep:** at SDDM's greeter there is no PowerDevil, and upowerd acts on a
+  battery only; 30 minutes idle there
+  (30.6 min up, the same boot, no suspend in the kernel's log) suspended
+  nothing. So nothing was added to bs1-adopt. In QEMU: the A100's firmware
+  and panel weren't asked.
+- **Network names:** with a card whose MAC isn't QEMU's, the first boot
+  writes `70-persistent-net.rules` (NAME="eth0"), and later boots leave it,
+  so it is held. `ifcfg-eth0` gets no `HWADDR=`.
+- **Boot churn** (plain reboot in runlevel 5, 266,875 files): the lists in
+  bs1-manifest. `/var/run` is a directory on `/`, which no other supported
+  Linux has but Guix.
+- **os-prober:** `install.sh --no-os-prober` (a grub.d drop-in during the
+  install, removed at its end); the guests' recipe doesn't use it.
+- **`/var/tmp` is a link to `/tmp`:** bs1-qemu.py's access-time probe looked
+  for `var/tmp` in the snapshot; it follows the link now.
+
+**Found on the way:**
+
+- The image ships SSH host keys (rsa, dsa and ecdsa of 2012, ed25519 of
+  2016), and openssh-server's script makes only the missing types: every
+  PCLinuxOS with openssh-server has the same host keys unless its owner
+  replaces them. The bootstrap removes them and makes fresh ones; the two
+  guests still have them.
+- `chpasswd` through PAM fails on a pipe ("conversation type 7 not
+  supported"), so the bootstrap uses `chpasswd -c SHA512`.
+- hardware detection gives QEMU's default VGA X's `vesa` driver and
+  `nokmsboot`, and X then fails unless the kernel's bochs driver is there
+  first: on one rehearsal boot it wasn't, and SDDM gave up. The rehearsal's
+  display is a virtio-vga, which gets `modesetting`, as its table does for
+  the A100's N100 (8086:46d1).
+- The bare `grub2-install` deletes entries labelled `pclinuxos` (*inferred*,
+  as GRUB's does); entries for the wiped disk's old partitions are the
+  bootstrap's to delete.
+
+**The rehearsals** (rescue image dev.20261201.bf65165, test build; bko-holt
+3b5c4485..., rustic-bko a193c2bb...):
+
+| Run | Host | Result |
+|---|---|---|
+| `pclinuxos-bootstrap-qemu.sh`, `IDLE_MIN=30` (blank 120 GiB NVMe, XFS `mybig512`, e1000e, virtio-vga) | Chopin, RAM disk, `--reserve 23 9` | PASS, every check: installed in 142 s (install.sh 125 s), booted alone from its NVRAM entry, again with the drive, adopt twice (the second changed nothing, neither an init link), `bs1-to-stick` by efibootmgr 0.12 reached the stick, once |
+| `bs1-qemu.py` on `pclinuxos` (default NVMe) | Cinqcent, SSD, `--reserve-ssd 30 6` | PASS: 266,756 files, 0 unexpected (0 missing, 2 added, 418 changed, 0 xattrs) |
+| the same | Cage, RAM disk, 17 GiB | PASS: the same counts |
+| `bs1-qemu.py` on the first run's disk (runlevel 5, `/home`, its own NVRAM entry) | Chopin, SSD | PASS: source and restored both booted `\EFI\pclinuxos\grubx64.efi` by the NVRAM entry; 237,388 files, 0 unexpected |
+
+The plain guest has no entry of its own, so its restored boot goes through
+`EFI/BOOT/BOOTX64.EFI`, as the source's did; only the last run proves the
+entry load recreates. No restored image holds `nvme`: the kernel does. What
+failed first: the bootstrap's `chpasswd` (boot1), SDDM on the default VGA
+(boot2), and the access-time probe (Cinqcent's first run). Logs: Chopin's
+`/bkoscratch/pclos-pc8/{boot1-failed,boot2-failed,boot3-logs,bs1-c-logs}`,
+Cinqcent's `bs1-a-logs` and `bs1-a-failed.log`, Cage's `bs1-b-logs`, in the
+same directory.
+
+**Not run:** the A100; anything with a login; a kernel update between the
+backup and the restore; `install.sh`'s guests' recipe again after the new
+option (its default path is unchanged, by a test).
 
 ## Risks
 

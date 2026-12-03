@@ -1007,6 +1007,94 @@ at the console: stage the drive's scripts from main first.  Whether the
 restored system had its plain reboot isn't confirmed, nor whether Secure
 Boot, off for the run, is on again.
 
+## PCLinuxOS: mkinitrd and grub2, from the stick
+
+PCLinuxOS 2026.11 (docs/design/pclinuxos.md) has sysvinit with chkconfig,
+Red Hat's mkinitrd (nash) and GRUB 2 in `/boot/grub2` with no shim; its ESP
+is at `/boot/EFI`.  Secure Boot must be off.  Its installer
+(mylive-install) is a GUI, so `pclinuxos-bootstrap.sh` replays it from the
+stick, by the same `testvm/pclinuxos/install.sh` as the test guests:
+
+    sudo bash /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos-bootstrap.sh --detach SERIAL \
+        /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos64-kde-2026.11.iso \
+        /mnt/bs1-backup/backshot1/keys thinkpad
+
+It fetches nothing.  The drive needs, in `backshot1/pclinuxos/`, the script,
+`install.sh`, the ISO (4.0 GiB) and `rpms/` with the pinned openssh-server
+RPM (the ISO has no sshd); both are in `/bkoscratch/rebuild-inputs/pclinuxos`
+on Chopin and Cinqcent, pinned by SHA-256 in the script.  With the drive
+mounted at `/mnt/bs1-backup` on the stick (`STICK` the address `find-rescue`
+saved), from the Mac's checkout:
+
+    D=/mnt/bs1-backup/backshot1/pclinuxos I=/bkoscratch/rebuild-inputs/pclinuxos
+    ssh backotter@STICK "sudo mkdir -p $D/rpms"
+    for f in pclinuxos64-kde-2026.11.iso openssh-server-9.8p1-2pclos2024.x86_64.rpm; do
+      case $f in *.rpm) t=rpms/$f ;; *) t=$f ;; esac
+      ssh m@chopin.local "cat $I/$f" | ssh backotter@STICK "sudo sh -c 'cat >$D/$t'"
+    done
+    ssh backotter@STICK "sudo tee $D/pclinuxos-bootstrap.sh >/dev/null" <testvm/realworld/pclinuxos-bootstrap.sh
+    ssh backotter@STICK "sudo tee $D/install.sh >/dev/null" <testvm/pclinuxos/install.sh
+
+Wait for `/run/bko-pclinuxos/exit`: `0`, and `BKO-PCLINUXOS-INSTALL-OK` last
+in `/run/bko-pclinuxos/install.log` (also kept beside the ISO as
+`install-DATE-exitRC.log`).  Under 3 minutes in QEMU.  It refuses a SERIAL that
+isn't exactly one whole disk, a USB disk, the stick's or the one the ISO or
+the keys are on; a stick booted without UEFI or with Secure Boot on; an ISO
+or RPM that isn't the pinned one.  It runs in a mount namespace of its own,
+one run at a time (`/run/bko-pclinuxos/lock`); a failed run can just be run
+again, from the wipe.
+
+It erases the disk, lays it out as the installer's Automated mode does (a
+300 MB ESP, 1 GB swap, ext4 `/` of 30 GB and, from 100 GB, ext4 `/home` on
+the rest; no LUKS: the installer offers none), keeps os-prober off for its
+own `grub2-mkconfig` runs, deletes firmware entries for the old partitions,
+and checks the NVRAM entry (`pclinuxos`, first in BootOrder, its loader on
+this disk's ESP; there is no `EFI/BOOT` fallback), each initrd's root
+device, `nvme` and `nvme-core` (built into the kernel), `grub.cfg` and the
+host key.  On top of the installer's: the host name, sshd, root by key only
+(`*` in shadow), the fixed host key in place of the image's own SSH host
+keys (one set, from 2012 and 2016, for every PCLinuxOS there is), `tester`
+with a random password in `/root/tester-password`.  Runlevel 5 and SDDM stay
+on; nobody logs in during the cycle.
+
+What `bs1-adopt` and the rest know of it (`ID=pclinuxos`):
+
+- **Packages by dnf,** with Fedora's names; an install has them all but
+  openssh-server, which the bootstrap put there.
+- **Services by chkconfig** (`sysv_enable`), only where the runlevel has no
+  start link yet: chkconfig moves other links of a service that is on
+  already, and reads `S-1avahi-daemon` as off.
+- **The host name** also in `/etc/sysconfig/network`.
+- **mDNS, firewall, sleep:** nothing to do.  nsswitch.conf has
+  `mdns4_minimal`, ufw is inactive, and with no logind and nobody logged in
+  nothing suspends (PowerDevil runs only in a session; upowerd acts only on
+  a battery).  Don't log in to the desktop during a run: PowerDevil would
+  then run, and nothing of BackShot1's holds it off.
+- **The boot is finished** when no process has `/etc/rc.d/rc` as an argument
+  (`system_settled`'s `rc.d-finished`); rc.local's lock says only that
+  rc.local has started.
+- **Boot churn** (`PCLINUXOS_REMADE`, `PCLINUXOS_EXPECTED` in bs1-manifest, a
+  baseline with `etc/pclinuxos-release`): `etc/issue`, `issue.net`,
+  `boot/config`, `.autofsck` and the greeter's `.cache/dconf/user` written
+  again with the same bytes; `etc/adjtime`, `.dbus/session-bus/*` and
+  `/var/run`, which is a directory on `/`, with others.
+
+`testvm/realworld/pclinuxos-bootstrap-qemu.sh TEST_IMG INPUTS_DIR WORK_DIR`
+rehearses it in QEMU: a blank 120 GiB NVMe, the drive (a fake XFS `mybig512`)
+staged over SSH as above, the same command line with the rehearsal's serial
+and host name, the disk alone from its NVRAM entry, once more with the drive
+and `bs1-adopt` twice, then `bs1-to-stick`.  `WORK_DIR/guest` is then a
+GUEST_DIR for `bs1-qemu.py`.  Rehearsed 2026-12-03, PASS on Chopin
+(`--reserve 23 9`), with 30 idle minutes at the greeter; `bs1-qemu.py` on the
+`pclinuxos` guest on Cinqcent and Cage (peak 17 GiB), and on the rehearsal's
+own disk, all PASS with 0 unexpected.  Not yet run on the A100.
+
+On the A100, with `install.log` ending in `BKO-PCLINUXOS-INSTALL-OK`: reboot
+the stick (`pclinuxos` is first in BootOrder), then from the Mac `backshot1
+wait-host`, `backshot1 stage TOOLS_DIR` (the drive's own scripts are older
+than PCLinuxOS's arms, and its bko-holt must be 04bedc01 or later),
+`backshot1 adopt`, and a reboot (by SSH), before the run.
+
 ## BigLinux: Timeshift's snapshots and systemd-swap
 
 BigLinux (Manjaro stable underneath; docs/design/biglinux.md) installs with

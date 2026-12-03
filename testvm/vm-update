@@ -28,7 +28,11 @@ GUEST, vm-update
      allowlist names, slackpkg on Slackware (with lilo or ELILO's ESP
      copies after a kernel upgrade), dnf distro-sync on PCLinuxOS (and the
      kernel its kernel-latest names), abroot upgrade on Vanilla OS (into
-     the other root, which the reboot below boots), transactional-update
+     the other root, which the reboot below boots), steamos-update on
+     SteamOS (into slot A, always from slot B: booted from A, the guest is
+     rebooted into B first; the reboot below must boot the updated slot, and
+     vm-update sees to its serial console and mark; give it --memory 8192),
+     transactional-update
      dup on MicroOS (into a new snapshot, which the reboot below must
      boot), snap refresh on Ubuntu Core (every snap, the kernel, base,
      gadget and snapd too; when the change waits for a restart, the reboot
@@ -2045,6 +2049,30 @@ SNAP_STATE = SBIN + (
     "if [ -e /run/systemd/shutdown/scheduled ]; then echo \"restart$b\"\n"
     "else case $b in *:Wait*) echo \"restart$b\" ;; '') echo settled ;; *) echo \"busy$b\" ;; esac; fi\n"
     "printf '%s\\n' \"$c\" | awk '$1 == \"CHANGE\" { print \"change\", $2 }'\n")
+# in-guest.sh's Linux.steamos: the slot and the build that the reboot must boot.
+STEAMOS_EXPECT = re.compile(r"^in-guest: steamos: expect ([AB]) (\S+)$", re.M)
+# What a SteamOS guest booted: the slot, the one steamcl would boot next, the build, and whether
+# its boot is registered good (holo-boot, which zeroes boot-attempts after graphical.target).
+STEAMOS_STATE = SBIN + '''b=$(command -v holo-bootconf || command -v steamos-bootconf)
+ls /efi/EFI /esp/SteamOS/conf >/dev/null 2>&1
+s=$($b this-image)
+echo "slot=$s"; echo "selected=$($b selected-image)"
+echo "build=$(sed -n 's/^BUILD_ID=//p' /etc/os-release | tr -d '"')"
+echo "attempts=$(sed -n 's/^boot-attempts:[[:space:]]*//p' "/esp/SteamOS/conf/$s.conf")"
+for u in holo-boot.service steamos-boot.service; do systemctl -q is-active $u && echo boot=good; done
+'''
+# The slot's own files that an update makes afresh: its mark, and the console on its grub.cfg
+# (in-guest.sh put it there; asked again after the first boot, which may have rewritten it).
+STEAMOS_SEED = SBIN + '''s=$($(command -v holo-bootconf || command -v steamos-bootconf) this-image)
+c=/efi/EFI/steamos/grub.cfg
+grep -q console=ttyS0 $c || { echo console=added
+    sed -i -E '/^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]/ s/$/ console=ttyS0,115200/' $c; }
+m=$(echo "$s" | tr AB ab)
+[ "$(cat /etc/bko-slot 2>/dev/null)" = "$m" ] || { echo mark=added; echo "$m" >/etc/bko-slot; }
+sync
+grep -q console=ttyS0 $c && [ "$(cat /etc/bko-slot)" = "$m" ] && echo seed=ok
+'''
+STEAMOS_BOOT_TIMEOUT = 300
 SNAP_SETTLE_TIMEOUT = 3600
 SNAP_REBOOTS_MORE = 4
 # How long a sysupdate guest's boot may take to be blessed (sysupdate_check).
@@ -2138,6 +2166,33 @@ def sysupdate_check(vm, g, version: str, res: dict) -> None:
                          f" after {SU_BLESS_TIMEOUT} s; see {g.log.name}")
         if stopping.wait(10):
             raise Failed("stopped")
+
+
+def steamos_check(vm, g, slot: str, build: str, res: dict) -> None:
+    """A SteamOS guest (docs/design/steamos.md), after the reboot: SLOT must be booted, of BUILD
+    and what boots next, and its boot registered good with boot-attempts 0 within
+    STEAMOS_BOOT_TIMEOUT: a slot that isn't is passed by after a few boots.  Then its mark and
+    its serial console, which an update doesn't keep.  RES["steamos"] says how it went."""
+    deadline = time.monotonic() + STEAMOS_BOOT_TIMEOUT
+    while True:
+        out = vm.ssh(STEAMOS_STATE, timeout=60, log=False).stdout
+        st = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+        res["steamos"] = {"expected": [slot, build], **st}
+        if st.get("slot") and (st["slot"], st.get("build")) != (slot, build):
+            raise Failed(f"booted slot {st['slot']} (build {st.get('build')}), not slot {slot} (build {build})")
+        if st.get("selected") == slot and st.get("attempts") == "0" and st.get("boot") == "good":
+            break
+        if time.monotonic() >= deadline:
+            vm.ssh(SBIN + "systemctl --failed --no-pager; systemctl list-jobs --no-pager; cat /esp/SteamOS/conf/*.conf", timeout=60)
+            raise Failed(f"slot {slot}'s boot isn't registered good after {STEAMOS_BOOT_TIMEOUT} s:"
+                         f" next boot {st.get('selected')}, boot-attempts {st.get('attempts')}, see {g.log.name}")
+        if stopping.wait(5):
+            raise Failed("stopped")
+    added = vm.ssh(STEAMOS_SEED, timeout=60).stdout.split()
+    res["steamos"]["added"] = [a for a in added if a.endswith("=added")]
+    if "seed=ok" not in added:
+        raise Failed(f"slot {slot}: its serial console or /etc/bko-slot can't be written; see {g.log.name}")
+    g.note(f"steamos: slot {slot} booted, build {build}, boot-attempts 0; {', '.join(res['steamos']['added']) or 'nothing added'}")
 
 
 def reboot_guest(vm, g) -> None:
@@ -2818,6 +2873,7 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
                          + "\n  ".join(res["tail"]))
         steps = parse_steps(first_out + r.stdout)
         tu_default, su_newest = TU_DEFAULT.search(r.stdout), SU_NEWEST.search(r.stdout)
+        steamos = STEAMOS_EXPECT.search(r.stdout)
         (out / "steps.txt").write_text("".join(f"{s}\n" for s in steps), encoding="utf-8")
         if stopping.is_set():
             raise Failed("stopped")
@@ -2844,6 +2900,9 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
         if su_newest:
             res["phase"] = "sysupdate"
             sysupdate_check(vm, g, su_newest[1], res)
+        if steamos:
+            res["phase"] = "steamos"
+            steamos_check(vm, g, steamos[1], steamos[2], res)
         if m := tu_default:
             # The update's snapshot must be the one booted, and still the
             # default: health-checker sets the default back to the last good

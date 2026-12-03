@@ -487,6 +487,95 @@ if [ "$(uname)" = Linux ] && { [ -f /usr/share/abroot/abroot.json ] || has abroo
 # t2-section: prologue
 fi
 
+# t2-section: Linux.steamos
+# SteamOS 3 (steamos3; docs/design/steamos.md): two image slots, A and B, the
+# booted one's root read-only; pacman must not touch it.  `steamos-update`
+# (3.9's holo-update) has atomupd write the newest build of the guest's
+# branch raw over the slot that isn't booted, make its var partition afresh
+# with the keep-listed /etc, its GRUB and grub.cfg, and select it: vm-update's
+# clean reboot boots it.  "check" exits 7 with nothing newer.
+# An update always starts from slot B, so that it is A that is rewritten: B
+# holds the update the builder made (3.9.5), which one from A would rewrite.
+# With A booted (the last update's) and an update offered, the boot
+# records are set as holo-reboot --reboot-other sets them and vm-update
+# reboots into B first (exit 4); with none offered A stays.
+# The new slot's grub.cfg has no serial console and its /etc no bko-slot:
+# the console goes in here, so that its first boot is on it, the mark
+# (which the shutdown's var sync would delete) after the reboot, where
+# vm-update checks the slot and its build too (steamos_check there, from
+# "in-guest: steamos: expect SLOT BUILD").  A check that fails (Valve's
+# servers) is tried again.  atomupd reads stdin, which is this script (sh
+# -s): /dev/null.
+# t2-section: prologue
+if [ "$(uname)" = Linux ] && grep -qs '^ID=steamos$' /etc/os-release && [ -f /usr/lib/steamos-atomupd/client.conf ]; then
+    # t2-section: Linux.steamos
+    bootconf=$(command -v holo-bootconf || command -v steamos-bootconf) || { say "SteamOS, and no bootconf"; exit 1; }
+    update=$(command -v steamos-update || command -v holo-update) || { say "SteamOS, and no steamos-update"; exit 1; }
+    ls /efi/EFI /esp/SteamOS/conf >/dev/null || exit 1          # (automounts)
+    slot=$($bootconf this-image)
+    case $slot in A) other=B ;; B) other=A ;; *) say "SteamOS: the booted slot is '$slot'"; exit 1 ;; esac
+    build=$(sed -n 's/^BUILD_ID=//p' /etc/os-release | tr -d '"')
+    [ -n "$build" ] || { say "SteamOS: no BUILD_ID in /etc/os-release"; exit 1; }
+    if [ -e /run/steamos-atomupd/reboot_for_update ]; then say "SteamOS: an update already waits for a reboot"; exit 1; fi
+    # The serial console on grub.cfg $1's kernel lines; prints yes when it had to add it.
+    console() {
+        ! grep -q 'console=ttyS0' "$1" || return 0
+        sed -i -E '/^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]/ s/$/ console=ttyS0,115200/' "$1" &&
+            grep -q 'console=ttyS0' "$1" && sync && echo yes
+    }
+    c=$(console /efi/EFI/steamos/grub.cfg) || { say "slot $slot's grub.cfg has no kernel line"; exit 1; }
+    [ -z "$c" ] || step "SteamOS: slot $slot's grub.cfg: the serial console"
+    mark=$(echo "$slot" | tr AB ab)
+    if [ "$(cat /etc/bko-slot 2>/dev/null)" != "$mark" ]; then
+        step "SteamOS: slot $slot's /etc/bko-slot"
+        echo "$mark" >/etc/bko-slot || exit 1
+    fi
+    n=0
+    while :; do
+        out=$($update check </dev/null 2>&1); rc=$?
+        case $rc in 0|7) break ;; esac
+        [ $n -lt 10 ] || { printf '%s\n' "$out"; say "steamos-update check failed ($rc)"; exit 1; }
+        n=$((n + 1)); say "a download failed: steamos-update check again in 60 s ($n of 10): $(printf '%s\n' "$out" | tail -n 1)"; sleep 60
+    done
+    if [ $rc -eq 7 ]; then
+        say "SteamOS: nothing newer than $build, nothing changed"
+        say "steamos: expect $slot $build"
+        exit 0
+    fi
+    new=$(printf '%s\n' "$out" | tail -n 1)
+    say "SteamOS: $new offered (slot $slot is $build)"
+    if [ "$slot" != B ]; then
+        $bootconf set-mode reboot-other || exit 1
+        [ "$($bootconf selected-image)" = B ] || { say "SteamOS: slot B isn't what boots next"; exit 1; }
+        sync
+        step "SteamOS: slot B selected, to update from"
+        say "reboot first: slot A is booted, and updates start from slot B"
+        exit 4
+    fi
+    $update </dev/null >/run/bko-update.log 2>&1; rc=$?
+    # The progress bar's frames (\r, ESC [K) out.
+    LC_ALL=C sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r*$//; s/.*\r//' /run/bko-update.log | grep -vE '^[[:space:]]*([0-9.]+%.*)?$'
+    rm -f /run/bko-update.log
+    if [ $rc -ne 0 ]; then
+        journalctl -b -q --no-pager -n 40 -u atomupd.service -u rauc.service 2>/dev/null
+        say "steamos-update failed ($rc)"
+        exit 1
+    fi
+    new=$(sed -n 's/^\([0-9.]*\)-.*/\1/p' /run/steamos-atomupd/reboot_for_update 2>/dev/null)
+    [ -n "$new" ] || { say "steamos-update wrote no reboot_for_update"; exit 1; }
+    [ "$($bootconf selected-image)" = "$other" ] || { say "SteamOS: updated, but slot $other isn't what boots next"; exit 1; }
+    # (umount -l: a desktop's mount watchers may hold it for a moment)
+    d=$(mktemp -d) && mount "$(readlink -f /dev/disk/by-partsets/other/efi)" "$d" || { say "slot $other's efi can't be mounted"; exit 1; }
+    console "$d/EFI/steamos/grub.cfg" >/dev/null; rc=$?
+    umount "$d" 2>/dev/null || { sync; umount -l "$d"; }
+    [ $rc -eq 0 ] || { say "slot $other's grub.cfg has no kernel line"; exit 1; }
+    step "SteamOS: slot $other rewritten with $new; slot $slot is $build"
+    say "steamos: expect $other $new"
+    say "updated"
+    exit 0
+# t2-section: prologue
+fi
+
 # t2-section: Linux.snapcore
 # Ubuntu Core (uc24, uc24-fde; docs/design/ubuntu-core.md): everything is a
 # snap, the kernel (pc-kernel), the base that is / (core24), the gadget (pc)

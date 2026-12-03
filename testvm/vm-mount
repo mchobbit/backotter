@@ -68,6 +68,17 @@
 # running system has /system, and the same disk's ESP at
 # MOUNTPOINT/@system/boot: the tree bko-holt's dump lists (mount_kdelinux
 # below).  vm-chroot runs commands in the composed system.
+# SteamOS 3 (docs/design/steamos.md: steamos3), found by its eight GPT names
+# (esp, efi-A, efi-B, rootfs-A, rootfs-B, var-A, var-B, home): MOUNTPOINT
+# gets the slot steamcl would boot by the ESP's records (steamos/confs.py),
+# rootfs-S at /, with var-S at /var, efi-S at /efi, the ESP at /esp and home
+# at /home, and the other slot's rootfs at /var/mnt with its var and efi at
+# /var/mnt/var and /var/mnt/efi: the tree bko-holt's dump lists
+# (mount_steamos below).  The filesystems are found by partition name only:
+# their labels repeat.  / is read raw (its /etc is the lower, its offloaded
+# directories are home's .steamos/offload); vm-chroot puts them together.
+# VM_MOUNT_STEAMOS_SLOT=A or B: / is that slot instead, for a booted slot
+# that isn't the selected one.
 #
 # / may be a partition, a logical volume, a btrfs subvolume, or a ZFS dataset.  A ZFS pool is
 # imported from the image's partition only, under a temporary name (so it
@@ -327,6 +338,21 @@ for p in "${parts[@]}"; do
     esac
 done
 [[ ${#snapcore_part[@]} -eq 4 ]] && snapcore=yes
+# SteamOS 3 (above): its eight GPT names, all there.
+steamos=""
+declare -A steamos_part=() steamos_twice=()
+for p in "${parts[@]}"; do
+    n=$(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null || true)
+    case $n in
+        esp|efi-A|efi-B|rootfs-A|rootfs-B|var-A|var-B|home)
+            [[ -z ${steamos_part[$n]:-} ]] || steamos_twice[$n]=yes
+            steamos_part[$n]=$p ;;
+    esac
+done
+if [[ ${#steamos_part[@]} -eq 8 ]]; then
+    [[ ${#steamos_twice[@]} -eq 0 ]] || { undo; die "SteamOS: more than one partition named ${!steamos_twice[*]}: one SteamOS disk at a time"; }
+    steamos=yes
+fi
 # snapcore_key: the recovery key in $key as the 16 bytes its LUKS2 keyslot
 # holds, on stdout (a pipe to cryptsetup): converted from the dashed digits
 # by recovery-key-bytes.py's convert(), or a file of 16 bytes as it is.
@@ -1127,13 +1153,60 @@ mount_kdelinux() {
     kdelinux_root=$found
 }
 
+# SteamOS 3 (above): the tree by partition names, parents first.  The slot
+# is steamcl's choice from the ESP's SteamOS/conf/{A,B}.conf.  Two rootfs of
+# one fsid (two slots of one build, which Valve's updates write raw) can't be
+# told apart once mounted, and bko-holt's load refuses them too: refused.
+steamos_self="" steamos_other=""
+mount_steamos() {
+    local tmp why r n at t S O d
+    for r in A B; do
+        [[ $(blkid -s TYPE -o value "${steamos_part[rootfs-$r]}" 2>/dev/null || true) == btrfs ]] ||
+            { undo; die "SteamOS: rootfs-$r (${steamos_part[rootfs-$r]}) holds no btrfs"; }
+    done
+    [[ $(blkid -s UUID -o value "${steamos_part[rootfs-A]}") != "$(blkid -s UUID -o value "${steamos_part[rootfs-B]}")" ]] ||
+        { undo; die "SteamOS: rootfs-A and rootfs-B have one fsid (both slots are the same build)"; }
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-steamos.XXXXXX")
+    if ! ro=yes try_mount "${steamos_part[esp]}" "$tmp" ""; then
+        rmdir "$tmp"; undo; die "SteamOS: could not mount the ESP (${steamos_part[esp]}): $mount_err"
+    fi
+    S=$(python3 -I "$(dirname "$(realpath "$0")")/steamos/confs.py" selected "$tmp/SteamOS/conf" 2>&1) && why="" || why=$S
+    umount "$tmp"
+    rmdir "$tmp"
+    [[ -z $why ]] || { undo; die "SteamOS: $why"; }
+    case ${VM_MOUNT_STEAMOS_SLOT:-} in
+        "") ;;
+        A|B) S=$VM_MOUNT_STEAMOS_SLOT; echo "vm-mount: / is SteamOS's slot $S (VM_MOUNT_STEAMOS_SLOT)" ;;
+        *) undo; die "VM_MOUNT_STEAMOS_SLOT=$VM_MOUNT_STEAMOS_SLOT is neither A nor B" ;;
+    esac
+    if [[ $S == A ]]; then O=B; else O=A; fi
+    steamos_self=$S steamos_other=$O
+    for r in "rootfs-$S::btrfs" "var-$S:var:ext4" "efi-$S:efi:vfat" esp:esp:vfat home:home:ext4 \
+             "rootfs-$O:var/mnt:btrfs" "var-$O:var/mnt/var:ext4" "efi-$O:var/mnt/efi:vfat"; do
+        IFS=: read -r n at t <<<"$r"
+        d=${steamos_part[$n]}
+        [[ $(blkid -s TYPE -o value "$d" 2>/dev/null || true) == "$t" ]] ||
+            { undo; die "SteamOS: $n ($d) holds $(blkid -s TYPE -o value "$d" 2>/dev/null || echo nothing), not $t"; }
+        if [[ ! -d $mp/$at ]]; then
+            # /var/mnt is tmpfiles', made at a slot's first boot; made here only on a read-write mount
+            [[ $at == var/mnt && $ro == no ]] && mkdir -m 555 "$mp/$at" ||
+                { undo; die "SteamOS: there is no /$at to mount $n ($d) at"; }
+        fi
+        mount_fs "$d" "$mp${at:+/$at}" "$([[ $t != btrfs ]] || echo subvolid=5)" || { undo; die "SteamOS: could not mount $n ($d) at /$at"; }
+    done
+}
+
 root=""
+if [[ -n $steamos ]]; then
+    mount_steamos
+    root=${steamos_part[rootfs-$steamos_self]}
+fi
 if [[ -n $snapcore ]]; then
     mount_snapcore
     root=${snapcore_part[ubuntu-data]}
 fi
 # (Not under the ERR trap: mount_abroot fails by itself, through undo and die.)
-mount_abroot && root=$abroot_root
+[[ -n $root ]] || { mount_abroot && root=$abroot_root; }
 if [[ -z $root ]] && mount_kdelinux; then root=$kdelinux_root; fi
 for p in "${parts[@]}"; do
     [[ -z $root ]] || break
@@ -1230,10 +1303,11 @@ if command -v zpool >/dev/null; then
 fi
 
 # The guest's other filesystems, parents before children.
-[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
+[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $steamos ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
 [[ -z $abroot_present ]] || fstab_file=/dev/null     # mount_abroot mounted the tree
 [[ -z $snapcore ]] || fstab_file=/dev/null           # mount_snapcore did: Ubuntu Core has no fstab of them
 [[ -z $kdelinux_root ]] || fstab_file=/dev/null      # mount_kdelinux did: KDE Linux has no fstab
+[[ -z $steamos ]] || fstab_file=/dev/null            # mount_steamos did: its fstab names by-partsets links only
 # The spec fstab gives /: whatever else it names is on the root's device,
 # whatever resolve makes of the name (Guix's installer names every
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
@@ -1373,4 +1447,5 @@ findmnt -R -n -o TARGET,SOURCE,FSTYPE "$mp" | sed 's/^/  /'
 [[ -z $ostree_dep ]] || echo "ostree: the default deployment is $ostree_dep (its etc/fstab mounted the rest)"
 [[ -z $abroot_present ]] || echo "ABRoot: the present root (the master grub.cfg's default) is $abroot_present, at /; the future root $abroot_future is at /part-future"
 [[ -z $kdelinux_root ]] || echo "KDE Linux: the btrfs top level (the running system's /system), with the ESP at /@system/boot; vm-chroot runs commands in the composed system"
+[[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"

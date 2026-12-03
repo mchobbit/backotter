@@ -39,6 +39,17 @@ NOT_PVE = "a kernel that isn't Proxmox's (vmlinuz-K-pve)"
 ABROOT_KERNELS_PER_ROOT = 2
 ABROOT_ROOTS = "the init LV holds no directory for one of the two roots"
 ABROOT_NOT_DEFAULT = "the booted root isn't the one the master grub.cfg's default boots"
+# K-steamos (SteamOS 3, steamos.md): check-image.sh lists "SLOT vmlinuz-K" for the kernel in each
+# slot's rootfs's /boot ("no-initrd" without its initramfs-K.img, "SLOT none" for a rootfs with
+# none).  Both slots boot, each image has one.  check-after.sh: the booted slot's modules, the
+# slot booted and its build, and the one that boots next, which must be it; an update's step
+# names the slot and the build it wrote.
+STEAMOS_KERNELS_PER_SLOT = 1
+STEAMOS_SLOTS = "a slot's rootfs can't be read"
+STEAMOS_NO_INITRD = "a kernel without its initramfs-K.img in the slot's /boot"
+STEAMOS_NOT_SELECTED = "the booted slot isn't the one the boot records choose"
+STEAMOS_STEP = re.compile(r"SteamOS: slot ([AB]) rewritten with (\S+);")
+STEAMOS_NOT_UPDATED = "the booted slot and build aren't the update's"
 # K-anduinos: check-image.sh marks a /boot/vmlinuz-K without dracut's /boot/initrd.img-K (the
 # name Debian's dracut.conf.d gives it, which GRUB's 10_linux looks for).
 NO_INITRD_MARK = "no-initrd"
@@ -1397,6 +1408,8 @@ def judge_kernels(sec, checks):
         return Need("FAIL", None, ["no kernel found"])
     if rule == "K-abroot":
         return _abroot_kernels(ks, (checks or {}).get("kernels_max") or ABROOT_KERNELS_PER_ROOT)
+    if rule == "K-steamos":
+        return _steamos_kernels(ks, (checks or {}).get("kernels_max") or STEAMOS_KERNELS_PER_SLOT)
     if rule == "K-snapcore":
         return _snapcore_kernels(ks, (checks or {}).get("kernels_max") or SNAPCORE_KERNELS_MAX)
     if rule == "K-uki":
@@ -1482,6 +1495,26 @@ def _abroot_kernels(ks, per_root):
         lines.append("more kernels than the updater keeps")
     n = sum(len(k) for k in roots.values())
     return Need("FAIL", None, lines) if lines else Need("PASS", f"{n} kernels in {len(roots)} roots")
+
+
+def _steamos_kernels(ks, per_slot):
+    """K-steamos's image check: check-image.sh's "SLOT vmlinuz-K [no-initrd]" and "SLOT none"."""
+    slots, missing = {}, False
+    for x in ks:
+        f = x.split()
+        if len(f) in (2, 3) and f[0] in ("A", "B"):
+            slots.setdefault(f[0], [])
+            if f[1] != "none":
+                slots[f[0]].append(f[1])
+            missing |= len(f) == 3
+    lines = [STEAMOS_SLOTS] if len(slots) < 2 else []
+    lines += [f"no kernel in slot {s}'s /boot" for s in sorted(slots) if not slots[s]]
+    if missing:
+        lines.append(STEAMOS_NO_INITRD)
+    if any(len(k) > int(per_slot) for k in slots.values()):
+        lines.append("more kernels than the updater keeps")
+    n = sum(len(k) for k in slots.values())
+    return verdict_lines(lines, f"{n} kernels in {len(slots)} slots")
 
 
 def _snapcore_kernels(ks, limit):
@@ -1739,7 +1772,7 @@ def newest_kernel_lines(lines, rule, sec=None, steps=None):
         return _snapcore_kernel_lines(kv, installed)
     if rule == "K-uki":
         return _uki_kernel_lines(kv, installed)
-    if rule in ("K-deb", "K-fed", "K-void", "K-moss", "K-ostree", "K-gentoo", "K-anduinos", "K-abroot", "K-pve", "K-pika",
+    if rule in ("K-deb", "K-fed", "K-void", "K-moss", "K-ostree", "K-gentoo", "K-anduinos", "K-abroot", "K-pve", "K-pika", "K-steamos",
                 "K-slackware", "K-sdbu", "K-mga", "K-pclos"):
         run = kv.get("running")
         if not run or not installed:
@@ -1753,6 +1786,16 @@ def newest_kernel_lines(lines, rule, sec=None, steps=None):
             if not kv.get("present") or not kv.get("default"):
                 return out + ["kernel unverified: no present or default root"]
             return out + ([] if kv["present"] == kv["default"] else [ABROOT_NOT_DEFAULT])
+        if rule == "K-steamos":
+            out = [] if run in installed else [NO_MODULES]
+            if not kv.get("booted") or not kv.get("selected") or not kv.get("build"):
+                return out + ["kernel unverified: no booted or selected slot, or no build"]
+            if kv["booted"] != kv["selected"]:
+                out.append(STEAMOS_NOT_SELECTED)
+            wrote = [m.groups() for m in (STEAMOS_STEP.match(s or "") for s in steps or ()) if m]
+            if wrote and (kv["booted"], kv["build"]) != wrote[-1]:
+                out.append(STEAMOS_NOT_UPDATED)
+            return out
         if run not in installed:
             return [NO_MODULES]
         return [] if version_key(run) == version_key(newest(installed)) else [NOT_NEWEST]

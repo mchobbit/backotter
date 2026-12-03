@@ -105,6 +105,32 @@ pkg_abroot() {
     [ -n "$x" ] || fail "no image digest in /abimage.abr"
     echo "base abimage $x"
 }
+# SteamOS 3 (docs/design/steamos.md): the booted slot's packages, from the
+# pacman database in its image (/usr/lib/holo/pacmandb, which pacman.conf
+# names); then the slot booted and each slot's build, "base steamos-KEY
+# VALUE": an update rewrites the other slot whole and boots it.  The other
+# rootfs is read through a read-only mount of it in a mount namespace of its
+# own.
+pkg_steamos() {
+    x=$(pacman -Q) || fail "pacman -Q failed"
+    [ -n "$x" ] || fail "pacman -Q lists nothing"
+    lines "$x" | sed 's/^/pkg /'
+    s=$(holo-bootconf this-image 2>/dev/null || steamos-bootconf this-image 2>/dev/null)
+    case $s in A) o=B ;; B) o=A ;; *) fail "bootconf this-image says '$s'" ;; esac
+    echo "base steamos-booted $s"
+    x=$(steamos_build </etc/os-release) || fail "no BUILD_ID in /etc/os-release"
+    y=$(unshare -m sh -c 'mount -t tmpfs none /run && mkdir /run/r && mount -t btrfs -o ro,rescue=nologreplay "$1" /run/r && cat /run/r/etc/os-release' \
+        sh "$(readlink -f "/dev/disk/by-partsets/$o/rootfs")" 2>/dev/null) || fail "slot $o's rootfs can't be read"
+    y=$(lines "$y" | steamos_build) || fail "no BUILD_ID in slot $o's os-release"
+    if [ "$s" = A ]; then a=$x b=$y; else a=$y b=$x; fi
+    echo "base steamos-A $a"
+    echo "base steamos-B $b"
+}
+# os-release on stdin as VERSION_ID/BUILD_ID/VARIANT_ID; fails without a BUILD_ID.
+steamos_build() {
+    awk -F= '{ gsub(/"/, "", $2); v[$1] = $2 }
+             END { if (v["BUILD_ID"] == "") exit 1; print v["VERSION_ID"] "/" v["BUILD_ID"] "/" v["VARIANT_ID"] }'
+}
 pkg_query() {
     x=$(pkg query '%n %v') || fail "pkg query failed"
     lines "$x" | sed 's/^/pkg /'
@@ -188,6 +214,12 @@ listing() {
         grep -qsE '^PathRelativeTo=(boot|esp|xbootldr)' /etc/sysupdate.d/*.transfer /usr/lib/sysupdate.d/*.transfer; then
         echo "base pm sysupdate"
         pkg_sysupdate
+        return
+    fi
+    # SteamOS, before pacman.
+    if [ "$(uname)" = Linux ] && grep -qs '^ID=steamos$' /etc/os-release && [ -f /usr/lib/steamos-atomupd/client.conf ]; then
+        echo "base pm steamos"
+        pkg_steamos
         return
     fi
     case $(uname) in

@@ -45,6 +45,14 @@
 # and an /etc layer (kdelinux/version.py): the one last booted, and not an
 # update still to be booted first, whose /etc layer is made at that boot.
 # /usr is the image's, read-only: nothing installs or rebuilds here.
+# SteamOS 3 (vm-mount put one slot's rootfs at MOUNTPOINT, its /etc the raw
+# lower): /etc is the overlay the guest boots with, lowerdir MOUNTPOINT/etc,
+# upperdir and workdir MOUNTPOINT/var/lib/overlays/etc/{upper,work}; on a
+# read-only mount the upper is a second lower layer, as for ABRoot.  Then the
+# offload binds: each .mount unit of the image whose What= is under
+# /home/.steamos/offload, where the home has that directory (/root, /opt,
+# /srv, /var/log, ...).  / has btrfs's read-only property, so commands
+# change only /etc, /var, /home, /efi, /esp and what is bound.
 #
 # For more isolation (its own /proc, hostname and process tree), use instead:
 #   sudo systemd-nspawn -D MOUNTPOINT
@@ -132,6 +140,12 @@ if [[ -z $ostree && -f $mp/usr/share/abroot/abroot.json ]]; then
     [[ -n $abroot && -d $mp/var/lib/abroot/etc/$abroot ]] ||
         die "$mp is an ABRoot root, but its /etc upper (var/lib/abroot/etc/${abroot:-LABEL}) isn't there: is /var mounted?"
 fi
+steamos=""
+if [[ -z $ostree && -f $mp/usr/lib/steamos-atomupd/client.conf && -d $mp/efi/SteamOS/partsets ]]; then
+    [[ -d $mp/var/lib/overlays/etc/upper ]] ||
+        die "$mp is a SteamOS slot, but its /etc upper (var/lib/overlays/etc/upper) isn't there: is /var mounted?"
+    steamos=yes
+fi
 [[ $# -gt 0 ]] || set -- /bin/bash --login
 
 if [[ -n $ostree ]]; then
@@ -180,6 +194,25 @@ if [[ -n $abroot ]]; then
         mount -t overlay overlay -o "lowerdir=$mp/etc,upperdir=$upper,workdir=$upper-work" "$mp/etc"
     fi
     mounted+=("$mp/etc")
+fi
+if [[ -n $steamos ]]; then
+    up=$mp/var/lib/overlays/etc
+    if [[ ,$(findmnt -n -o OPTIONS --mountpoint "$mp/var"), == *,ro,* ]]; then
+        mount -t overlay overlay -o "ro,lowerdir=$up/upper:$mp/etc" "$mp/etc"
+    else
+        [[ -d $up/work ]] || mkdir "$up/work"
+        mount -t overlay overlay -o "lowerdir=$mp/etc,upperdir=$up/upper,workdir=$up/work,index=off" "$mp/etc"
+    fi
+    mounted+=("$mp/etc")
+    # (Never through a link: an image's would lead out of MOUNTPOINT.)
+    while IFS=$'\t' read -r what where; do
+        [[ $what$where != *..* && -d $mp$what && -d $mp$where ]] || continue
+        [[ $(realpath "$mp$what") == "$mp$what" && $(realpath "$mp$where") == "$mp$where" ]] || continue
+        mount --bind "$mp$what" "$mp$where"
+        mounted+=("$mp$where")
+    done < <(awk -F= 'FNR == 1 { w = "" } $1 == "What" { w = $2 }
+                      $1 == "Where" && w ~ "^/home/[.]steamos/offload/" && $2 ~ "^/[-A-Za-z0-9_./]+$" { print w "\t" $2 }' \
+                 "$mp"/usr/lib/systemd/system/*.mount 2>/dev/null | LC_ALL=C sort -t $'\t' -k 2 -u)
 fi
 for m in proc sys dev dev/pts; do
     mount --bind "/$m" "$root/$m"

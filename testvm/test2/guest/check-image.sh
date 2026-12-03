@@ -391,6 +391,23 @@ if ! has_rule K-none; then
         fi
         if [ -n "$d" ]; then umount "$d" 2>/dev/null; rmdir "$d"; fi
     fi
+    # SteamOS (steamos.md): "SLOT vmlinuz-K" for each kernel in /boot of each slot's rootfs, with
+    # "no-initrd" when its initramfs-K.img isn't there, "SLOT none" for a rootfs with none.  The other
+    # rootfs is read through a read-only mount of it in a mount namespace of its own.
+    if has_rule K-steamos; then
+        s=$(holo-bootconf this-image 2>/dev/null || steamos-bootconf this-image 2>/dev/null)
+        o=; case $s in A) o=B ;; B) o=A ;; esac
+        steamos_kernels='n=; for k in "$1"/vmlinuz-*; do
+            [ -f "$k" ] || continue
+            n=1 k=${k##*/vmlinuz-}
+            if [ -s "$1/initramfs-$k.img" ]; then echo "$2 vmlinuz-$k"; else echo "$2 vmlinuz-$k no-initrd"; fi
+        done; [ -n "$n" ] || echo "$2 none"'
+        if [ -n "$o" ]; then
+            sh -c "$steamos_kernels" sh /boot "$s"
+            unshare -m sh -c 'mount -t tmpfs none /run && mkdir /run/r && mount -t btrfs -o ro,rescue=nologreplay "$1" /run/r && exec sh -c "$3" sh /run/r/boot "$2"' \
+                sh "$(readlink -f "/dev/disk/by-partsets/$o/rootfs")" "$o" "$steamos_kernels" 2>/dev/null
+        fi
+    fi
     if has_rule K-pac; then
         for d in /usr/lib/modules/*/; do [ -e "${d}vmlinuz" ] && echo "$d"; done
     fi

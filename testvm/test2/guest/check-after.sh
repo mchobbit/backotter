@@ -274,6 +274,23 @@ if d: print("default", i(d[0]))'
              !inside && !seen && /^[[:space:]]*set default=/ { seen = 1; v = $0; sub(/.*set default=/, "", v); gsub(/"/, "", v) }
              inside && /^[[:space:]]*configfile / { c = $2; gsub(/"/, "", c); sub(/^\([^)]*\)/, "", c); split(c, a, "/"); cfg[n - 1] = a[2] }
              END { if (v ~ /^[0-9]+$/ && (v in cfg)) print "default", cfg[v] }' /boot/grub/grub.cfg 2>/dev/null
+    elif has_rule K-steamos; then
+        # SteamOS (steamos.md): the booted slot's own modules, the slot booted and its build, and
+        # the slot steamcl boots next (the boot records' choice).
+        echo "running $r"
+        for d in /usr/lib/modules/*/; do
+            [ -e "${d}modules.dep" ] || [ -e "${d}vmlinuz" ] || continue
+            d=${d%/}
+            echo "installed ${d##*/}"
+        done | sort -u
+        for b in holo-bootconf steamos-bootconf; do
+            command -v $b >/dev/null 2>&1 || continue
+            s=$($b this-image 2>/dev/null); [ -z "$s" ] || echo "booted $s"
+            s=$($b selected-image 2>/dev/null); [ -z "$s" ] || echo "selected $s"
+            break
+        done
+        s=$(sed -n 's/^BUILD_ID=//p' /etc/os-release 2>/dev/null | tr -d '"')
+        [ -z "$s" ] || echo "build $s"
     elif has_rule K-pac || has_rule K-apk; then
         echo "running $r"
         if [ -e "/usr/lib/modules/$r/vmlinuz" ] || [ -e "/usr/lib/modules/$r/modules.dep" ] ||

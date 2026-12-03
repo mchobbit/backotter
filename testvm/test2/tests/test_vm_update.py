@@ -149,7 +149,7 @@ class TestUsage(unittest.TestCase):
 
 class TestInGuest(unittest.TestCase):
     TEXT = (TESTVM / "update" / "in-guest.sh").read_text()
-    NAMES = {"prologue", "NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.common", "Linux.apt", "Linux.ostree",
+    NAMES = {"prologue", "NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.steamos", "Linux.common", "Linux.apt", "Linux.ostree",
              "Linux.urpmi", "Linux.pclos", "Linux.dnf", "Linux.pacman",
              "Linux.tukit", "Linux.zypper", "Linux.snapcore", "Linux.sysupdate",
              "Linux.xbps", "Linux.apk", "Linux.eopkg", "Linux.moss", "FreeBSD", "DragonFly", "OpenBSD", "NetBSD", "SunOS",
@@ -1547,7 +1547,7 @@ class TestInGuest(unittest.TestCase):
         """The guests of the sections before Linux.common key none of what comes after them: each
         such section's code ends in exit 0, so none of them falls through into it."""
         for sec, body, a, b in self.chunks():
-            if sec in ("NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.snapcore", "Linux.sysupdate"):
+            if sec in ("NixOS", "Guix", "Linux.portage", "Linux.slackpkg", "Linux.abroot", "Linux.steamos", "Linux.snapcore", "Linux.sysupdate"):
                 code = [l.strip() for l in body if l.strip() and not l.lstrip().startswith("#")]
                 if code:
                     self.assertEqual(code[-1], "exit 0", f"{sec} at line {a + 1}")

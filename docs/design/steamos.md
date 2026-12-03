@@ -640,7 +640,20 @@ S2 and S3 can start beside S1 from the source facts. Their golden plan (S8) wait
 | Room | qcow2 11 GB on disk (64G virtual), B after the update and A untouched; home 1.2 GB, 1 GiB of it the swapfile; HoltTest1's D is S7's |
 | `/etc/default/grub` drop-in for the console | not tried; the grub.cfg edit works for both slots and survives the reboots, but an update rewrites B's |
 
-**Done when:** met, but for vm-update. The guest boots alone into each slot (builder: A, B, A, B; then vm-run on Chopin at 4096 MiB: B, A, B), SSH works, and `boot-attempts` was 0 on every boot; Cinqcent's copy (the same SHA-256) boots into B. `vm-update --try` waits for S5's `Linux.steamos`: today it would take the pacman branch on a read-only root.
+**Done when:** met. The guest boots alone into each slot (builder: A, B, A, B; then vm-run on Chopin at 4096 MiB: B, A, B), SSH works, and `boot-attempts` was 0 on every boot; Cinqcent's copy (the same SHA-256) boots into B. `vm-update --try steamos3` is ok on both since S5 (below), and `rebuild-one.sh steamos3` built a second guest from the same inputs on Chopin (2026-12-03: builder exit 0 in 910 s, boot check 0); the cached guest was kept.
+
+## What S5 found
+
+2026-12-03, on throwaway overlays of `steamos3`; nothing was merged and the guest is as it was.
+
+- **Updates start from slot B.** One from A would rewrite B, the guest's kept 3.9.5. So `Linux.steamos`, when A is booted and something newer is offered, runs `holo-bootconf set-mode reboot-other` and asks vm-update for a reboot first (exit 4); seen on an overlay: B came up, selected. From then on only A is rewritten, and the update flips to A, so the next one takes that reboot.
+- **No real newer build is offered today** (`check` exits 7, 3.9.5 is stable's newest), so an update ran by `atomupd-manager custom-update 20261023.100` in `steamos-update`'s place, with the section's own code around it: 59 s, A rewritten, 2 MiB downloaded thanks to the seed. `/run/steamos-atomupd/reboot_for_update` then holds "BUILD-VERSION".
+- **What an update does to the new slot:** `/etc/bko-slot` and the serial console are gone. The console goes into the new slot's `grub.cfg` before the reboot; the mark after it, since the shutdown's sync of `/etc` (`rsync --delete`) would take it. vm-update's `steamos_check` waits for the expected slot and build, `boot-attempts` 0 and the boot marked good, then writes what is missing.
+- **Slots of one build** have one fsid (59e52dc5-...). They boot, but vm-mount refuses them, as load does.
+- **`kdumpst-init.service` fails in both slots on 3.9.5**, so the system is `degraded`. It's known in no judge yet: `limits.json` takes the line when S8 registers the guest.
+- **The tree restored by compare.py, 5 GiB each rootfs through `compress-force=zstd`:** with the current archivers (`bko-bin/linux`, 2026-12-03) restic-bko and rustic-bko both restore it on Chopin with no content difference, and both restores boot (`degraded` for `kdumpst-init.service` alone, no new failures). What differs: 22 sockets missing, 2 files' holes, and 609 files' inode flags (firmware already compressed as `.zst` among them).
+- **Old archivers don't fit it.** `cmp-bin`'s (rustic 0.11.4+backotter.3 and its restic) preallocate on btrfs, and fallocated extents aren't compressed: one slot needs over 5 GiB and the restore ends in ENOSPC. The distribution's restic failed the same way in compare.py (87,632 errors; its restore still booted). So a SteamOS restore needs archivers that don't preallocate on btrfs. With the current ones a slot takes 3.43 GB of data and 0.16 GB of metadata as the original does, and leaves 0.87-1.39 GB free.
+- **Not done:** an update of a restored guest (the seed after a restore) needs S7's restored machine, and an update to a build newer than 3.9.5 waits for Valve's.
 
 ## Estimate
 

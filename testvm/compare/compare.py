@@ -105,6 +105,13 @@ mkfs makes the restore's filesystems (btrfs with simple quotas when the
 source has them) and the host's btrfs its subvolumes, every nested one
 (/etc's layers, the homes, snapper's snapshots) as a plain subvolume of its
 own, mounted with the guest's compression.  torture.sh writes into @system.
+SteamOS 3 (steamos3; docs/design/steamos.md): its tree is vm-mount's eight
+filesystems, one slot at / and the other at /var/mnt.  The restore's are
+made with the source's features (the host's mkfs.ext4, for home's casefold;
+the guest's mkfs.btrfs), both rootfs mounted with zstd forced, as Valve's
+images are (5 GiB each, over that uncompressed), and given their read-only
+property once restored.  torture.sh writes under home's .steamos/offload,
+whose root/ is the running system's /root.
 
 COMPARE_SLOT=N (0-9, default 0) gives a run its own mount points, pool
 name and SSH port (2230 + N), so that runs on different guests can go at
@@ -644,6 +651,39 @@ def kdelinux_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None
             + ["-n", node] + (["-O", "squota"] if "SIMPLE_QUOTA" in sb else []) + [dev])
 
 
+# SteamOS 3 (docs/design/steamos.md): where vm-mount puts the other slot's rootfs.
+STEAMOS_OTHER = "var/mnt"
+
+
+def steamos(root: Path) -> bool:
+    """Whether vm-mount mounted SteamOS at root: a slot's rootfs, its efi and the other slot's."""
+    return (root / "usr/lib/steamos-atomupd/client.conf").is_file() and (root / "efi/SteamOS/partsets").is_dir() \
+        and (root / STEAMOS_OTHER / "efi/SteamOS/partsets").is_dir()
+
+
+def steamos_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
+    """The host's mkfs for SteamOS's ext4 (var, home) and vfat: snapcore_mkfs_cmd's, with home's
+    case-folding's encoding, which -O casefold needs.  None for anything else."""
+    cmd = snapcore_mkfs_cmd(src, f, dev)
+    if cmd and f.get("TYPE") == "ext4" and "casefold" in cmd[cmd.index("-O") + 1].split(","):
+        cmd[-1:-1] = ["-E", "encoding=utf8"]
+    return cmd
+
+
+def steamos_read_only(root: Path) -> None:
+    """Both rootfs's top levels read-only, as the images have them: after a restore."""
+    for d in (root / STEAMOS_OTHER, root):
+        run(["btrfs", "property", "set", "-ts", str(d), "ro", "true"])
+
+
+def torture_root(root: Path) -> Path:
+    """Where torture.sh writes: on Ubuntu Core ubuntu-data (the top is vm-mount's read-only tmpfs),
+    on SteamOS home's offload (/ is read-only), on KDE Linux @system (the running system's /),
+    else /."""
+    return (root / "run/mnt/data" if snapcore(root) else root / "home/.steamos/offload" if steamos(root) else
+            root / "@system" if kdelinux(root) else root)
+
+
 def fstab_options(root: Path) -> dict[str, list[str]]:
     """The guest's fstab: each mount point's options (on ABRoot the live
     one, in the present root's /etc upper: the lower lists both roots at /)."""
@@ -913,8 +953,8 @@ class Layout:
         snapper boots from @/.snapshots/1/snapshot, which fstab doesn't
         name); a btrfs elsewhere isn't handled."""
         btrfs = {m["SOURCE"].split("[")[0] for m in self.mounts if m["FSTYPE"] == "btrfs"}
-        if not btrfs:
-            return [], None
+        if not btrfs or steamos(SRC_MP):
+            return [], None             # (SteamOS: two, each its top level alone)
         if self.mounts[0]["FSTYPE"] != "btrfs" or len(btrfs) > 1:
             raise SystemExit("recreate() handles btrfs only as the one file system at /")
         if kdelinux(SRC_MP):
@@ -1159,6 +1199,8 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 run(cmd)
             elif kde and (cmd := kdelinux_mkfs_cmd(src, f, dev)):
                 run(cmd)
+            elif steamos(SRC_MP) and (cmd := steamos_mkfs_cmd(src, f, dev)):
+                run(cmd)
             elif cmd := mkfs_cmd(f, dev):
                 mkfs(cmd)
             else:
@@ -1222,6 +1264,8 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         if m["FSTYPE"] == "btrfs":
             rel = os.path.relpath(m["TARGET"], SRC_MP)
             opts += [o for o in layout.fstab.get("/" if rel == "." else "/" + rel, []) if o.startswith("compress")]
+            if steamos(SRC_MP):
+                opts.append("compress-force=zstd")
         if kde and m["FSTYPE"] == "btrfs":
             opts.append(KDELINUX_COMPRESS)
         if m["FSTYPE"] == "xfs":
@@ -1828,10 +1872,7 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
         guest_features = t["zfs_features"]
     else:
         try:
-            # (Ubuntu Core: into ubuntu-data, the top being vm-mount's read-only tmpfs;
-            # KDE Linux: into @system, the running system's /.)
-            r = run([str(HERE / "torture.sh"), str(SRC_MP / "run/mnt/data" if snapcore(SRC_MP) else
-                                                   SRC_MP / "@system" if kdelinux(SRC_MP) else SRC_MP)])
+            r = run([str(HERE / "torture.sh"), str(torture_root(SRC_MP))])
             results["torture_skipped"] = [l for l in r.stderr.splitlines() if "skipped" in l]
         finally:
             vm_umount(SRC_MP)
@@ -1913,6 +1954,8 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
                 except (subprocess.CalledProcessError, SystemExit) as e:
                     res["retarget_error"] = str(e)[-1500:]
                     print(f"   retarget_zfs_boot failed: {res['retarget_error']}", flush=True)
+                if steamos(DST_MP):
+                    steamos_read_only(DST_MP)
             finally:
                 unmount_dst(dst)
             if DISCARD:

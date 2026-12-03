@@ -97,9 +97,10 @@ ZFS_NAMES = ("zfsutils-linux", "zfs-utils", "zfs", "zfs-user", "zfs-dkms")
 LSM_NAMES = ("selinux-policy-targeted", "selinux-policy", "apparmor")
 
 # abroot: Vanilla OS, the present root's dpkg database (pkgset.sh), and its image's digest.
+# steamos: SteamOS 3, the booted slot's pacman database, the slot booted and both slots' builds.
 # snapcore: Ubuntu Core, its snaps' revisions and modeenv's picks (pkgset.sh; snapcore_facts()).
 LINUX_KINDS = ("dpkg", "rpm", "pacman", "apk", "xbps", "eopkg", "moss", "portage", "pkgtools", "nixos", "guix", "abroot",
-               "snapcore", "sysupdate")
+               "steamos", "snapcore", "sysupdate")
 # sysupdate: KDE Linux and GNOME OS, whole OS images by systemd-sysupdate (sysupdate_facts()).
 # Ubuntu Core's modeenv keys that pkgset.sh lists (base snapcore-KEY VALUE), and the snaps
 # besides the ones those name that are its boot: snapd, which makes the boot chain and seals.
@@ -296,6 +297,10 @@ def read_facts(dump, ls):
         if kind == "abroot":
             # The image both its kernel and its packages come from.
             f["boot"]["abimage"] = need(ls.base.get("abimage"), "the ABRoot image (/abimage.abr's digest)")
+        if kind == "steamos":
+            # Each slot's image is its kernel and boot files (the other's are no package here).
+            for k in ("booted", "A", "B"):
+                f["boot"][f"steamos-{k}"] = need(ls.base.get(f"steamos-{k}"), f"SteamOS's {k} ({'slot' if k == 'booted' else 'build'})")
         f["zfs"] = ls.version(ZFS_NAMES)
         f["bcachefs"] = ls.version(["bcachefs-tools"])
         f["lsm"] = {n: ls.version([n]) for n in LSM_NAMES if ls.version([n]) is not None}

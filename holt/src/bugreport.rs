@@ -1428,9 +1428,9 @@ mod tests {
 
     #[test]
     fn write_report_is_private() {
-        use std::io::Read;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
         let t = Tree::new("bugreport-write");
         let new = t.root().join("new.txt");
         write_report(new.to_str().unwrap(), "one", false).unwrap();
@@ -1487,19 +1487,29 @@ mod tests {
         // descriptor, whose (dev, ino) is the pipe's, not the /dev node's,
         // which mustn't refuse it.  On a regular file, refused (on Linux a
         // link to it; elsewhere the opened file isn't the name's own).
-        let (mut r, w) = std::io::pipe().unwrap();
+        // The pipe is cat's stdin, close-on-exec (std::io::pipe is Rust
+        // 1.87's, and libc's pipe() would leak into the other tests'
+        // children); cat's output is what came through it.
+        let mut cat = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let w = cat.stdin.take().unwrap();
         let fd = format!("/dev/fd/{}", w.as_raw_fd());
         if std::path::Path::new(&fd).exists() {
             write_report(&fd, "nine", false).unwrap();
             drop(w);
-            let mut got = String::new();
-            r.read_to_string(&mut got).unwrap();
-            assert_eq!(got, "nine");
+            let got = cat.wait_with_output().unwrap();
+            assert!(got.status.success());
+            assert_eq!(got.stdout, b"nine");
             let held = std::fs::File::open(&keep).unwrap();
             let fd = format!("/dev/fd/{}", held.as_raw_fd());
             assert!(write_report(&fd, "ten", false).is_err());
             assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
         } else {
+            drop(w);
+            cat.wait().unwrap();
             eprintln!("write_report_is_private: no {fd}, descriptors not tried");
         }
         // A dry run's (BKO_HOLT_NO_COMMIT): a new file only.

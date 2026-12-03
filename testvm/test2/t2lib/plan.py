@@ -994,8 +994,9 @@ class Planner:
 
     def holt_inputs(self, v, h):
         """What of HoltTest's host inputs (facts' caps) holt cell V needs on H: the BIOS
-        rescuer (a Linux source, but a UEFI one on a host with rescuer-uefi.qcow2; an offline
-        one) and bin/'s debs (a Linux source).  None for +img (the image is both) and the BSDs."""
+        rescuer (a Linux source, a UEFI one too: ht1.sh refuses a rebuild without it before it
+        picks rescuer-uefi.qcow2, as ht1-queue.sh's cant_why; an offline one) and bin/'s debs
+        (a Linux source).  None for +img (the image is both) and the BSDs."""
         if v.family != "holt" or v.variant == "img":
             return []
         sf = self.ctx.specs.get("holt")
@@ -1007,7 +1008,7 @@ class Planner:
         if hosts_table.guest_arch(v.name) == "arm64":
             # (an arm64 source: make-rescuer.sh --arch arm64's rescuer, and no debs: docs/design/arm64.md A6)
             return [("holt_rescuer_arm64", "no /bkoscratch/holttest1d/rescuer/rescuer-arm64.qcow2")] if kind == "linux" else []
-        if kind == "offline" or (kind == "linux" and not (self.holt_uefi(v.name) and self.has_uefi_rescuer(h))):
+        if kind in ("linux", "offline"):
             out.append(("holt_rescuer", "no /bkoscratch/holttest1d/rescuer/rescuer.qcow2"))
         if kind == "linux":
             out.append(("holt_debs", "no debs in /bkoscratch/holttest1d/bin"))

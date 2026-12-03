@@ -355,6 +355,12 @@ class QueueCantWhy(unittest.TestCase):
         self.assertEqual(self.why("redox"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")   # ht1-offline.sh's too
         self.assertIsNone(self.why("debian13+img"))   # the pinned image is its rescuer
         self.assertIsNone(self.why("freebsd15"))      # rescued by a BSD guest
+        # (a UEFI guest too, the UEFI rescuer there: ht1.sh asks for the plain one before it picks)
+        g = os.path.join(self.w, "vms", "pop24")
+        wr(os.path.join(g, "pop24.qcow2"), "")
+        wr(os.path.join(g, "vm-run-options"), "--uefi\n")
+        wr(os.path.join(self.l, "rescuer", "rescuer-uefi.qcow2"), "")
+        self.assertEqual(self.why("pop24"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")
         self.rescuer(True)
         self.debs(False)
         self.assertEqual(self.why("debian13"), f"no f2fs-tools and jfsutils debs in {self.l}/bin here")
@@ -1030,6 +1036,20 @@ class Ht1Refuses(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn(f"no rescuer {missing} on ", p.stderr)
         self.assertIn("(HT_RESCUER_IMG)", p.stderr)
+
+    def test_a_uefi_guest_needs_the_plain_rescuer_too(self):
+        """The check comes before ht1.sh reads the guest's firmware or picks rescuer-uefi.qcow2,
+        so a UEFI guest is refused as any other (plan.py's holt_inputs and cant_why go by this)."""
+        self.debs()
+        uefi = os.path.join(self.t, "rescuer", "rescuer-uefi.qcow2")
+        wr(uefi, "")
+        p = self.run_ht1(guest="pop24", HT_RESCUER_UEFI_IMG=uefi)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn(f"ht1: no rescuer {self.resc} on ", p.stderr)
+        t = rd(os.path.join(HT, "ht1.sh"))
+        self.assertLess(t.index("ht1: no rescuer $RESCUER_IMG on "), t.index("uefi=0; [["))
+        wr(self.resc, "")
+        self.assertEqual(self.run_ht1(guest="pop24", HT_RESCUER_UEFI_IMG=uefi).stdout.strip(), "PASSED")
 
     def test_no_debs(self):
         wr(self.resc, "")

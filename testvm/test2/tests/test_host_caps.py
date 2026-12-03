@@ -271,10 +271,22 @@ class Placement(unittest.TestCase):
         self.assertEqual(sorted(s.keys), ["chopin"])
         self.assertIn("kept off copland: no /bkoscratch/holttest1d/rescuer/rescuer.qcow2", s.reasons)
 
-    def test_uefi_source_with_the_uefi_rescuer_needs_no_bios_one(self):
+    def test_uefi_source_needs_the_plain_rescuer_too(self):
+        """ht1.sh's rebuild refuses (exit 2) without the plain rescuer.qcow2 before it picks
+        rescuer-uefi.qcow2 for a UEFI source, and ht1-queue.sh's cant_why hands the line back:
+        a host with only the UEFI one can't run it.  (test_runner_hosts runs both.)"""
         nob = dict(CAPS, holt_rescuer=False)
+        why = "no /bkoscratch/holttest1d/rescuer/rescuer.qcow2"
+        for g in ("pop24", "aerynos+bigger"):            # UEFI; both hosts have rescuer-uefi.qcow2
+            p = self.plan(f"HoltTest2 {g} plan", ["chopin", "cinqcent"], caps={"chopin": CAPS, "cinqcent": nob})
+            c = p.cell("holt:" + g)
+            self.assertEqual((c.status, sorted(c.keys)), ("due", ["chopin"]), g)
+            self.assertIn(f"kept off cinqcent: {why}", c.reasons)
         p = self.plan("HoltTest2 pop24 plan", ["chopin", "cinqcent"], caps={"chopin": nob, "cinqcent": nob})
-        self.assertEqual(sorted(p.cell("holt:pop24").keys), ["chopin", "cinqcent"])  # both have rescuer-uefi.qcow2
+        c = p.cell("holt:pop24")
+        self.assertEqual((c.status, c.reasons), ("not-runnable", [f"no host of the run can run it: chopin: {why}; cinqcent: {why}"]))
+        p = self.plan("HoltTest2 aerynos+img plan", ["chopin", "cinqcent"], caps={"chopin": nob, "cinqcent": nob})
+        self.assertEqual(sorted(p.cell("holt:aerynos+img").keys), ["chopin", "cinqcent"])   # the image is its rescuer
 
     # --- a rescuer image the source's own spec entry names (pclinuxos-bios: rescuer-uefi.qcow2) ---
 

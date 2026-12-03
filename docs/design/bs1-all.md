@@ -605,6 +605,10 @@ Settled or dropped from the 2026-11-13 draft:
 The widening opens these; each has a recommendation, and nothing runs
 before they are answered.
 
+**Answered 2026-12-03: every recommendation (Q6 (a), Q7 not booted, Q8 yes,
+Q9 one row per stack, Q10 one stretch)**; see thinkpad-unmet.md. The run
+itself still waits for the user's word.
+
 6. **The X13 backups.** Rows 1-7, and BigLinux and Vanilla OS in the
    Dropped rows, were made on the X13 (Micron 256 GB, 214532A60C34). Their
    A is now a restore onto another machine: another disk (Samsung 512 GB),

@@ -735,18 +735,28 @@ pub fn vdev_on_targets(system: &System, targets: &[&str], dev: &str) -> bool {
 
 /// Whether T holds D's partition table as the partition stage writes it, by
 /// status's check: the source's identifier (when it has one) and each
-/// partition at its sectors.  A source disk with no table gives the stage
-/// nothing to check.
+/// partition at its sectors, and each GPT name the stage sets after the
+/// table (`commands::sfdisk_late_names`: one stopped between the two left
+/// the name blank, and a --through rerun would skip the stage).  A source
+/// disk with no table gives the stage nothing to check.
 pub fn partition_done(d: &Disk, t: &TargetDisk) -> bool {
     let Some(want) = &d.table else { return true };
     let Some(have) = &t.table else { return false };
     let ext = have.extents();
+    let named = |p: &super::layout::Part| match (have, &p.label) {
+        (Table::Gpt { gpt, .. }, Some(l)) if super::commands::gpt_name_set_late(l) => gpt
+            .parts
+            .iter()
+            .any(|g| g.number == p.number && g.name == *l),
+        _ => true,
+    };
     want.id
         .as_ref()
         .is_none_or(|id| table_id(have).eq_ignore_ascii_case(id))
         && d.parts.iter().all(|p| {
             ext.iter()
                 .any(|&(n, s, len)| n == p.number && s == p.start_lba && len == p.sectors)
+                && named(p)
         })
 }
 
@@ -2935,6 +2945,100 @@ mod tests {
             "{:?}",
             m.problems
         );
+    }
+
+    /// A GPT name the partition stage sets from argv after the script (a
+    /// double quote or a backslash: `commands::sfdisk_late_names`, OG4 H-1)
+    /// is part of status's check: a stage stopped between the script and
+    /// `sfdisk --part-label` left the name blank, and a --through rerun
+    /// must run the stage again.  A name the script writes isn't compared.
+    #[test]
+    fn partition_done_checks_the_names_set_from_argv() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D47DE7984A4";
+        let guid = "6B9C2E4A-1D3F-4E5A-9B8C-7D6E5F4A3B2C";
+        let gpt = |names: [&str; 2]| {
+            let mut img = vec![0u8; 8 << 20];
+            write_gpt(
+                &mut img,
+                512,
+                &GptSpec {
+                    disk_guid: guid,
+                    parts: vec![
+                        (
+                            LINUX,
+                            "11111111-2222-4333-8444-555555555555",
+                            2048,
+                            4095,
+                            0,
+                            names[0],
+                        ),
+                        (
+                            LINUX,
+                            "11111111-2222-4333-8444-666666666666",
+                            4096,
+                            8191,
+                            0,
+                            names[1],
+                        ),
+                    ],
+                },
+            );
+            parttable::read_table(&crate::bytes::MemSource(img), 512).unwrap()
+        };
+        let part =
+            |number: u32, start_lba: u64, sectors: u64, label: &str| super::super::layout::Part {
+                number,
+                name: format!("vda{number}"),
+                start_lba,
+                sectors,
+                ptype: LINUX.into(),
+                uuid: None,
+                label: Some(label.into()),
+                attributes: 0,
+                bootable: false,
+                extended: false,
+                logical: false,
+                content: crate::json::Value::Null,
+            };
+        let d = Disk {
+            name: "vda".into(),
+            size_bytes: 8 << 20,
+            sector_size: 512,
+            model: None,
+            serial: None,
+            wwid: None,
+            table: Some(super::super::layout::Table {
+                kind: super::super::layout::TableKind::Gpt,
+                id: Some(guid.to_ascii_lowercase()),
+                first_usable_lba: None,
+                last_usable_lba: None,
+                entry_count: None,
+            }),
+            parts: vec![
+                part(1, 2048, 2048, "root"),
+                part(2, 4096, 4096, "da\\ta \"x"),
+            ],
+            content: crate::json::Value::Null,
+            used: true,
+        };
+        let target = |names| TargetDisk {
+            b: BlockDev::default(),
+            parts: vec![],
+            table: Some(gpt(names)),
+            signatures: vec![],
+            uuids: vec![],
+            in_use: vec![],
+            hard_use: vec![],
+            boot_medium: false,
+            holds_root: false,
+        };
+        assert!(partition_done(&d, &target(["root", "da\\ta \"x"])));
+        // The script's name isn't compared (the script wrote it with the table).
+        assert!(partition_done(&d, &target(["", "da\\ta \"x"])));
+        // The one set from argv is: blank (stopped before it), or another.
+        assert!(!partition_done(&d, &target(["root", ""])));
+        assert!(!partition_done(&d, &target(["root", "da\\ta x"])));
     }
 
     /// The sample layout's own table, every partition at its sectors.

@@ -4241,11 +4241,13 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
     };
     let id = Some("BC000000-0000-4000-8000-000000000001");
     let ok = sfdisk_script(&disk(TableKind::Gpt, id, part(G)), "vda", true).unwrap();
+    // Its name has a double quote and a backslash: set after the script
+    // (sfdisk_late_names; sfdisk_names_set_from_argv).
     assert_eq!(
         ok,
         "label: gpt\nlabel-id: BC000000-0000-4000-8000-000000000001\nunit: sectors\nsector-size: 512\n\n\
              /dev/vda1 : start=2048, size=2048, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, \
-             uuid=5E5E5E5E-0000-4000-8000-000000000001, name=\"a \\\"b\\\" \\\\ c\t\"\n"
+             uuid=5E5E5E5E-0000-4000-8000-000000000001\n"
     );
     let bad = "0fc63daf-8483-4772-8e79-3d69d8477de4\nlabel: dos";
     assert!(sfdisk_script(&disk(TableKind::Gpt, Some(bad), part(G)), "vda", true).is_err());
@@ -4259,11 +4261,13 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
             "{guid:?}"
         );
     }
-    for name in ["a\nb", "a\rb", "a\0b"] {
+    for name in ["a\nb", "a\rb", "a\0b", "a\"\nb", "a\\\rb"] {
         let mut p = part(G);
         p.label = Some(name.into());
-        let err = sfdisk_script(&disk(TableKind::Gpt, id, p), "vda", true).unwrap_err();
+        let d = disk(TableKind::Gpt, id, p);
+        let err = sfdisk_script(&d, "vda", true).unwrap_err();
         assert!(err.starts_with("partition 1's name "), "{err}");
+        assert!(sfdisk_late_names(&d, "vda").is_empty(), "{name:?}");
     }
     // MBR: a type is a hex byte, with or without its 0x.
     for (ty, want) in [("0x83", "type=83"), ("0x0c", "type=0c"), ("ee", "type=ee")] {
@@ -4279,6 +4283,166 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
             "{ty:?}"
         );
     }
+}
+
+/// OG4 H-1 (debian13-hostile): sfdisk's script parser has no escapes, so a
+/// GPT name with a double quote broke the partition stage ("unsupported
+/// command") and one with a backslash came back with it doubled.  Such a
+/// name is left out of the script and set after it with
+/// `sfdisk --part-label -- DEV N NAME` (argv, the name's bytes as they are),
+/// in partition order; every other name, single quotes, commas and tabs
+/// included, is still the script's.
+#[test]
+fn sfdisk_names_set_from_argv() {
+    const G: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+    let names: [Option<&str>; 7] = [
+        Some("plain"),
+        Some("data, \"x\""),
+        Some("C:\\x41\\"),
+        Some("-rf \"z"),
+        Some("it's, a\tb; c"),
+        None,
+        Some("\""),
+    ];
+    let parts = names
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, l)| Part {
+            number: u32::try_from(i).unwrap() + 1,
+            name: format!("vdb{}", i + 1),
+            start_lba: 2048 * (i as u64 + 1),
+            sectors: 2048,
+            ptype: G.into(),
+            uuid: None,
+            label: l.map(str::to_string),
+            attributes: 0,
+            bootable: false,
+            extended: false,
+            logical: false,
+            content: Value::Null,
+        })
+        .collect();
+    let disk = |kind: TableKind, parts: Vec<Part>| Disk {
+        name: "vdb".into(),
+        size_bytes: 1 << 30,
+        sector_size: 512,
+        model: None,
+        serial: None,
+        wwid: None,
+        table: Some(super::super::layout::Table {
+            kind,
+            id: None,
+            first_usable_lba: None,
+            last_usable_lba: None,
+            entry_count: None,
+        }),
+        parts,
+        content: Value::Null,
+        used: true,
+    };
+    let d = disk(TableKind::Gpt, parts);
+    let script = sfdisk_script(&d, "vda", true).unwrap();
+    let names_in: Vec<&str> = script
+        .lines()
+        .filter(|l| l.starts_with("/dev/"))
+        .map(|l| l.split_once(", name=").map_or("", |(_, n)| n))
+        .collect();
+    assert_eq!(
+        names_in,
+        ["\"plain\"", "", "", "", "\"it's, a\tb; c\"", "", ""],
+        "{script}"
+    );
+    let late: Vec<Vec<String>> = sfdisk_late_names(&d, "vda")
+        .into_iter()
+        .map(|c| c.argv)
+        .collect();
+    let want: Vec<Vec<String>> = [
+        (2, "data, \"x\""),
+        (3, "C:\\x41\\"),
+        (4, "-rf \"z"),
+        (7, "\""),
+    ]
+    .iter()
+    .map(|(n, l)| {
+        [
+            "sfdisk",
+            "--part-label",
+            "--",
+            "/dev/vda",
+            &n.to_string(),
+            l,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+    })
+    .collect();
+    assert_eq!(late, want);
+    // MBR has no names; a table-less disk no commands.
+    let mut mbr = disk(TableKind::Mbr, Vec::new());
+    assert!(sfdisk_late_names(&mbr, "vda").is_empty());
+    mbr.table = None;
+    assert!(sfdisk_late_names(&mbr, "vda").is_empty());
+}
+
+/// debian13-4kn's corpus dump with REPL applied, each of whose patterns
+/// must be in it.
+fn debian13_4kn_with(repl: &[(&str, &str)]) -> String {
+    let mut j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-4kn/src.json"
+    ))
+    .unwrap();
+    for (from, to) in repl {
+        assert!(j.contains(from), "{from}");
+        j = j.replacen(from, to, 1);
+    }
+    j
+}
+
+/// OG4 H-1 in the partition stage: GPT names with a double quote or a
+/// backslash are set by `sfdisk --part-label` right after the script that
+/// leaves them out, before anything else writes the disk.
+#[test]
+fn partition_stage_sets_hostile_gpt_names_from_argv() {
+    let j = debian13_4kn_with(&[
+        (r#""partlabel": "swap""#, r#""partlabel": "sw\\ap""#),
+        (r#""partlabel": "root""#, r#""partlabel": "data, \"x\"""#),
+    ]);
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let cmds = b.stage(Stage::Partition);
+    let script = cmds
+        .iter()
+        .position(|c| c.argv.first().is_some_and(|a| a == "sfdisk") && c.stdin.is_some())
+        .unwrap();
+    let s = cmds[script].stdin.as_deref().unwrap();
+    assert!(s.contains(", name=\"EFI system partition\""), "{s}");
+    assert!(!s.contains("sw\\ap") && !s.contains("data, "), "{s}");
+    let late: Vec<Vec<&str>> = cmds[script + 1..script + 3]
+        .iter()
+        .map(|c| c.argv.iter().map(String::as_str).collect())
+        .collect();
+    assert_eq!(
+        late,
+        [
+            ["sfdisk", "--part-label", "--", "/dev/vdb", "2", "sw\\ap"],
+            [
+                "sfdisk",
+                "--part-label",
+                "--",
+                "/dev/vdb",
+                "3",
+                "data, \"x\""
+            ]
+        ]
+    );
+    let t = text(cmds);
+    assert!(
+        t.contains("sfdisk --part-label -- /dev/vdb 3 'data, \"x\"'\n"),
+        "{t}"
+    );
 }
 
 #[test]

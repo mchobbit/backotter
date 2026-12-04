@@ -163,6 +163,14 @@ the table:
   GUID, name and attributes, and the same number of entries.  On a bigger
   disk, the backup header goes to the disk's end (`sfdisk` does that for a
   new table; dump's `backup_at_end` says whether the source had it there).
+  libfdisk's script has no escapes (a `"` always opens or closes the
+  string) and newer libfdisk unhexmangles `name=`, so a name with a double
+  quote or a backslash is left out of the script and set right after it by
+  `sfdisk --part-label -- DISK N NAME`, from argv as it is (before the
+  protective MBR's bytes, which sfdisk rewrites with a GPT).  status counts
+  the stage done only when those names are on the disk, so a stage stopped
+  between the two runs again.  A name with a newline, carriage return or
+  NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
   partitions at their recorded sectors, types and boot flags.
 - Hybrid MBRs: recreated from `protective_mbr.entries`.
@@ -735,9 +743,10 @@ The tool erases disks.  So:
    same refusals, mounted partitions and swap included, when the partition
    stage will run.  The stage runs under `--only partition`, and under
    `--through` (and the plan) unless status shows it done on every target.
-   Done is each table the source's, every partition at its sectors (the
-   check `--through` skips it by), and, on a disk named with `--erase`, a
-   record that this rescue session's partition stage wrote that table:
+   Done is each table the source's, every partition at its sectors and
+   every GPT name set after the script in place (the check `--through`
+   skips it by), and, on a disk named with `--erase`, a record that this
+   rescue session's partition stage wrote that table:
    `RUN_DIR/partitioned/DISK` (`/run/bko-holt` on Linux), which the stage
    writes once its commands have run (and removes before they start),
    naming the layout (host and dump time), the source disk, the target and

@@ -419,3 +419,55 @@ fn hostile_duplicate_partlabels_pass_report_bugs_proof() {
         assert!(!s.contains(w), "{w} in the redacted dump");
     }
 }
+
+/// OG4 H-1: a GPT name with a double quote or a backslash is set by
+/// `sfdisk --part-label` (argv, shell-quoted in the plan), not in the
+/// sfdisk script, so its pseudonym keeps a double quote and report-bug's
+/// proof still holds, for one with a single quote too.
+#[test]
+fn partlabels_set_from_argv_pass_report_bugs_proof() {
+    let mut text = std::fs::read_to_string(format!(
+        "{}/tests/corpus/debian13-stack/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let swap = [
+        ("EFI system partition", "Zorblax's \"esp\""),
+        ("boot", "C:\\Quuxly\\boot"),
+        ("system", "Glimmer 'sys'"),
+    ];
+    for (old, new) in swap {
+        text = text
+            .replace(
+                &format!("\"partlabel\": \"{old}\""),
+                &format!("\"partlabel\": {}", Value::from(new).compact()),
+            )
+            .replace(
+                &format!("by-partlabel/{}\"", udev_enc(old).replace('\\', "\\\\")),
+                &format!("by-partlabel/{}\"", udev_enc(new).replace('\\', "\\\\")),
+            );
+    }
+    let d = parse(&text).unwrap();
+    let r = crate::bugreport::check_plan(&text);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let (red, _) = redact(&d);
+    let s = red.pretty();
+    for w in ["Zorblax", "Quuxly", "Glimmer"] {
+        assert!(text.contains(w), "{w} isn't in the test's dump");
+        assert!(!s.contains(w), "{w} in the redacted dump");
+    }
+    // The two the script can't hold have pseudonyms it can't either.
+    let names: Vec<String> = ["0", "1"]
+        .iter()
+        .flat_map(|disk| {
+            ["0", "1", "2"].map(|p| {
+                red.at(&["storage", "disks", disk, "partitions", p, "partlabel"])
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+        })
+        .collect();
+    let q: Vec<bool> = names.iter().map(|n| n.contains('"')).collect();
+    assert_eq!(q, [true, true, false, true, true, false], "{names:?}");
+}

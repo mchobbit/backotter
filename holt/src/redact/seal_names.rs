@@ -101,17 +101,23 @@ impl Sealer {
         let upper = !orig.bytes().any(|c| c.is_ascii_lowercase())
             && orig.bytes().any(|c| c.is_ascii_uppercase());
         let dash = orig.contains('-');
+        // A label with a double quote or a backslash keeps a double quote
+        // in its pseudonym: as a GPT name, load sets it after the sfdisk
+        // script, which can't hold it (OG4 H-1), and the redacted dump's
+        // plan must be the original's (bugreport::check_plan).
+        let quote = kind == Kind::Label && orig.contains(['"', '\\']);
         let p = self.next(tag, |n| {
             let base = if dash {
                 format!("{tag}-{n}")
             } else {
                 format!("{tag}{n}")
             };
-            vec![if upper {
+            let base = if upper {
                 base.to_ascii_uppercase()
             } else {
                 base
-            }]
+            };
+            vec![if quote { format!("{base}\"") } else { base }]
         });
         let pseudo = p[0].clone();
         self.entry(kind, orig, &pseudo);
@@ -179,18 +185,22 @@ impl Sealer {
                 // in a JSON string, shell-quoted (a plan's or a log's
                 // command), as fstab and mountinfo escape it, as udev
                 // encodes it.  Only where the form is another string.
+                // Each becomes the pseudonym in the same form (the
+                // pseudonym itself, unless it has a double quote).
                 if wordy {
-                    let mut json = String::new();
-                    crate::json::escape(orig, &mut json);
-                    let json = json[1..json.len() - 1].to_string();
-                    for f in [
-                        json,
-                        crate::load::shell_quote(orig),
-                        octal_escape(orig),
-                        udev_encode(orig),
-                    ] {
+                    let json = |s: &str| {
+                        let mut j = String::new();
+                        crate::json::escape(s, &mut j);
+                        j[1..j.len() - 1].to_string()
+                    };
+                    let forms: [fn(&str) -> String; 3] =
+                        [crate::load::shell_quote, octal_escape, udev_encode];
+                    let pairs: Vec<(String, String)> = std::iter::once((json(orig), json(&pseudo)))
+                        .chain(forms.iter().map(|f| (f(orig), f(&pseudo))))
+                        .collect();
+                    for (f, t) in pairs {
                         if f != orig {
-                            self.text_form(f, &pseudo, Edge::Word);
+                            self.text_form(f, t, Edge::Word);
                         }
                     }
                 }

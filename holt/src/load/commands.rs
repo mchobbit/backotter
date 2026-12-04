@@ -822,17 +822,67 @@ pub fn gpt_attrs(a: u64) -> Result<String, u32> {
 
 /// S as an sfdisk script's quoted value.  A newline, carriage return or
 /// NUL would end the script's line (or its string) early: an error (ext-audit
-/// 005).  Any other byte is the source's and is kept.
+/// 005).  libfdisk's script parser (script.c, `next_token`) has no escapes:
+/// a `"` always opens or closes the string, so one inside can't be
+/// written; and newer libfdisk unhexmangles a name= (`\x22` is read as
+/// `"`), so a backslash isn't sure to stay itself.  Either is an error
+/// here too: `sfdisk_script` leaves such a name out, and
+/// `sfdisk_late_names` sets it from argv.  Any other byte is the source's
+/// and is kept.
 fn sfdisk_quote(s: &str) -> Result<String, String> {
     if s.contains(['\n', '\r', '\0']) {
         return Err(format!(
             "{s:?} has a newline, carriage return or NUL, which an sfdisk script can't hold"
         ));
     }
-    Ok(format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
+    if !sfdisk_script_holds(s) {
+        return Err(format!(
+            "{s:?} has a double quote or a backslash, which an sfdisk script can't hold as it is"
+        ));
+    }
+    Ok(format!("\"{s}\""))
+}
+
+/// Whether S (a GPT partition name) goes into an sfdisk script byte for
+/// byte (`sfdisk_quote`): no double quote, no backslash.
+fn sfdisk_script_holds(s: &str) -> bool {
+    !s.contains(['"', '\\'])
+}
+
+/// Whether GPT partition name S is set by `sfdisk_late_names` (from argv,
+/// after the script) rather than by the script: a double quote or a
+/// backslash, and nothing that makes it an error (a newline, carriage
+/// return or NUL).
+pub fn gpt_name_set_late(s: &str) -> bool {
+    !sfdisk_script_holds(s) && !s.contains(['\n', '\r', '\0'])
+}
+
+/// The `sfdisk --part-label` commands that give `d`'s GPT partitions on
+/// /dev/TARGET the names `sfdisk_script` left out (a double quote or a
+/// backslash, `sfdisk_quote`): sfdisk takes the name from argv as it is,
+/// no quoting, no escapes (OG4 H-1).  A name with a newline, carriage
+/// return or NUL stays `sfdisk_script`'s error: no plan line (nor argv,
+/// for NUL) holds it.
+pub fn sfdisk_late_names(d: &Disk, target: &str) -> Vec<Cmd> {
+    if d.table.as_ref().is_none_or(|t| t.kind != TableKind::Gpt) {
+        return Vec::new();
+    }
+    let dev = format!("/dev/{target}");
+    let mut parts: Vec<&Part> = d.parts.iter().collect();
+    parts.sort_by_key(|p| p.number);
+    parts
+        .into_iter()
+        .filter_map(|p| {
+            let l = p.label.as_ref().filter(|l| gpt_name_set_late(l))?;
+            let n = p.number.to_string();
+            // `--`: a name that starts with '-' is no option.
+            Some(
+                Cmd::new(&["sfdisk", "--part-label", "--", &dev, &n, l]).why(format!(
+                    "partition {n}'s GPT name, as the source's: it has a double quote or a backslash, which sfdisk's script can't hold as it is"
+                )),
+            )
+        })
+        .collect()
 }
 
 /// An MBR partition type as sfdisk's script takes it: the hex byte without
@@ -908,7 +958,9 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
                     let guid = gpt_guid(u, &format!("partition {num}'s GUID"))?;
                     f.push(format!("uuid={}", guid.to_ascii_uppercase()));
                 }
-                if let Some(l) = &p.label {
+                // A name the script can't hold as it is is set after it
+                // (sfdisk_late_names); one no plan line holds, an error.
+                if let Some(l) = p.label.as_ref().filter(|l| !gpt_name_set_late(l)) {
                     let q = sfdisk_quote(l).map_err(|e| format!("partition {num}'s name {e}"))?;
                     f.push(format!("name={q}"));
                 }
@@ -1295,6 +1347,9 @@ impl Builder<'_> {
                 ),
                 Err(e) => self.problems.push(format!("{src}: {e}")),
             }
+            // The names the script left out; before the protective MBR's
+            // bytes below (writing a GPT, sfdisk writes its protective MBR).
+            out.extend(sfdisk_late_names(d, &tgt));
             // A protective MBR marked active (Anaconda does so on BIOS, for
             // firmware that boots only an active partition); sfdisk's isn't.
             let qdev = shell_quote(&dev);

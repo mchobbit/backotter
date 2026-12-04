@@ -167,6 +167,26 @@ if [ "$(uname)" = Linux ] && [ -d /gnu/store ] && [ -d /var/guix/profiles ] && [
     if [ -n "$old" ]; then guix system delete-generations "$old" || exit 1; fi
     guix package -p /var/guix/profiles/per-user/root/current-guix --delete-generations || exit 1
     guix gc || exit 1
+    # The UEFI guests' copy of GRUB at the removable-media path
+    # (guix/install.sh: EFI/BOOT/BOOTX64.EFI, for vm-run's fresh variable
+    # store, which has no Guix entry): grub-efi-bootloader rewrites only
+    # EFI/Guix/grubx64.efi and /boot/grub's modules, so the copy stayed the
+    # install's GRUB 2.12 core under head's 2.14 modules, "error: symbol
+    # `grub_memcpy' not found" and grub rescue at every fresh boot
+    # (guix15-lvm and guix15-zfs, SticTest2 t2s-20261204T0357-996b).
+    # vm-update's reboot didn't see it: that boot keeps the run's variable
+    # store, where the reconfigure's grub-install had just written a Guix
+    # entry.  So the copy follows the binary, after everything that
+    # installs GRUB (the reconfigure, delete-generations), whether the
+    # pull was taken or held back.
+    efi=/boot/efi/EFI
+    if [ -f $efi/Guix/grubx64.efi ] && [ -f $efi/BOOT/BOOTX64.EFI ] &&
+        ! cmp -s $efi/Guix/grubx64.efi $efi/BOOT/BOOTX64.EFI; then
+        cp $efi/Guix/grubx64.efi $efi/BOOT/BOOTX64.EFI.new &&
+            mv -f $efi/BOOT/BOOTX64.EFI.new $efi/BOOT/BOOTX64.EFI && sync || exit 1
+        cmp -s $efi/Guix/grubx64.efi $efi/BOOT/BOOTX64.EFI || exit 1
+        step "EFI/BOOT/BOOTX64.EFI is EFI/Guix/grubx64.efi again"
+    fi
     say "updated"
     exit 0
 # t2-section: prologue

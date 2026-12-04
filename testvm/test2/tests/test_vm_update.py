@@ -564,18 +564,24 @@ class TestInGuest(unittest.TestCase):
 
     GUIX_FIX = TESTS / "fixtures" / "guest"
 
-    def run_guix(self, plan, plan_rc=0):
+    def run_guix(self, plan, plan_rc=0, esp=None):
         """The Guix section after its PATH, over a stand-in guix whose reconfigure --dry-run prints
         PLAN and exits PLAN_RC: (exit status, its output, each guix's arguments).  /run is a
-        scratch folder, which the section must leave empty."""
+        scratch folder, which the section must leave empty.  ESP: {path under EFI/: bytes}, the
+        ESP's files before (/boot/efi/EFI a scratch folder), updated in place with those after."""
         sec = self.sections()["Guix"]
         m = re.search(r"^    fetched\(\) \{\n.*^    exit 0$", sec, re.M | re.S)
         self.assertIsNotNone(m)
+        self.assertEqual(m[0].count("efi=/boot/efi/EFI\n"), 1)
         with tempfile.TemporaryDirectory() as d:
             Path(d, "plan").write_text(plan)
             os.mkdir(f"{d}/run")
+            for name, data in (esp or {}).items():
+                Path(d, "EFI", name).parent.mkdir(parents=True, exist_ok=True)
+                Path(d, "EFI", name).write_bytes(data)
             script = textwrap.dedent(f"""\
                 say() {{ echo "in-guest: $*"; }}
+                step() {{ echo "in-guest: step: $*"; }}
                 sleep() {{ :; }}
                 ls() {{ :; }}
                 guix() {{
@@ -586,10 +592,15 @@ class TestInGuest(unittest.TestCase):
                     describe) echo "Generation 3 Nov 24 2026 10:00:00 (current)" ;;
                     esac
                 }}
-                """) + textwrap.dedent(m[0]).replace("/run/", f"{d}/run/") + "\n"
+                """) + textwrap.dedent(m[0]).replace("/run/", f"{d}/run/").replace(
+                    "efi=/boot/efi/EFI\n", f"efi={d}/EFI\n") + "\n"
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
             self.assertEqual(os.listdir(f"{d}/run"), [], "the Guix section leaves its files behind")
             calls = Path(d, "calls").read_text().splitlines()
+            if esp is not None:
+                esp.clear()
+                esp.update({str(f.relative_to(Path(d, "EFI"))): f.read_bytes()
+                            for f in Path(d, "EFI").rglob("*") if f.is_file()})
         return r.returncode, r.stdout, calls
 
     UNBUILT = "dwarves-1.29 grub-pc-2.14 guix-1.5.0-7.5ceffb6 libcap-ng-0.9.6 linux-libre-7.3.5 qemu-minimal-10.2.1"
@@ -653,6 +664,33 @@ class TestInGuest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("failed to load", out)
         self.assertEqual(calls, ["pull", "describe", "system reconfigure --dry-run --allow-downgrades /etc/config.scm"])
+
+    def test_guix_fallback_grub_follows_the_installed_one(self):
+        """guix/install.sh's copy of GRUB at EFI/BOOT/BOOTX64.EFI, which no reconfigure rewrites
+        (guix15-lvm and guix15-zfs, 2026-12-04: GRUB 2.12's core under 2.14's modules, grub
+        rescue at every fresh boot): an update leaves it EFI/Guix/grubx64.efi's bytes, a step
+        when it changed it, whether head was taken or held back; nothing without both files."""
+        subst = (self.GUIX_FIX / "guix-reconfigure-substituted.out").read_text()
+        held = (self.GUIX_FIX / "guix-reconfigure-unbuilt.out").read_text().replace("will be", "would be")
+        step = "in-guest: step: EFI/BOOT/BOOTX64.EFI is EFI/Guix/grubx64.efi again"
+        for plan in (subst, held):
+            esp = {"Guix/grubx64.efi": b"grub 2.14", "BOOT/BOOTX64.EFI": b"grub 2.12"}
+            rc, out, _ = self.run_guix(plan, esp=esp)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(esp, {"Guix/grubx64.efi": b"grub 2.14", "BOOT/BOOTX64.EFI": b"grub 2.14"})
+            self.assertEqual([x for x in out.splitlines() if x.startswith("in-guest: step:")], [step], out)
+            self.assertTrue(out.rstrip().endswith("in-guest: updated"), out)
+            self.assertEqual(self.unknown_lines("guix", [step]), [])
+            # the same bytes already: no step, so no merge on its account
+            rc, out, _ = self.run_guix(plan, esp=esp)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("step:", out)
+        # guix15-bios (no ESP), or an ESP without the copy: nothing made
+        for esp in ({}, {"Guix/grubx64.efi": b"grub 2.14"}):
+            before = dict(esp)
+            rc, out, _ = self.run_guix(subst, esp=esp)
+            self.assertEqual((rc, esp), (0, before), out)
+            self.assertNotIn("step:", out)
 
     def test_dragonfly_pkg_fetches_the_catalogue_whole_and_is_tried_again(self):
         """pkg's update kept the image's old catalogue when its data.pkg was cut off (dragonfly6,
@@ -5200,8 +5238,9 @@ class FakeVM:
     hook_output = "=== end\n"
     fail_in = None
 
-    def __init__(self, g, memory, cpus):
+    def __init__(self, g, memory, cpus, guest_vars=False):
         FakeVM.last = self
+        self.guest_vars = guest_vars
         self.g, self.port, self.ram_dir, self.reserved = g, 2222, str(g.dir / ".vm-update-run.x"), None
         self.peak_kib, self.overrun = 123, None
         os.makedirs(self.ram_dir, exist_ok=True)
@@ -5308,7 +5347,8 @@ class TestFlow(World):
 
     def args(self, **kw):
         base = dict(try_=False, probe=False, status=False, finish=False, reproject=False, out=str(self.out), hook=None, push=None,
-                    write_fingerprint=False, merge_gate=None, keep_failed=False, memory=None, cpus=None, guests=["g1"])
+                    write_fingerprint=False, merge_gate=None, keep_failed=False, memory=None, cpus=None, guest_vars=False,
+                    guests=["g1"])
         base.update(kw)
         return types.SimpleNamespace(**base)
 
@@ -5632,6 +5672,16 @@ class TestFlow(World):
         self.assertEqual(res["phase"], "start")
         self.assertEqual(res["rc"], 1)
         self.assertIn("another vm-update", res["tail"][0])
+
+    def test_guest_vars_reaches_the_vm(self):
+        """--guest-vars (guix15-lvm and guix15-zfs's repair, 2026-12-04): the VM boots on the
+        guest's own variable store; without it, on vm-run's fresh one."""
+        VU.update("g1", self.args(try_=True, guest_vars=True), ["fleet.local"])
+        self.assertTrue(FakeVM.last.guest_vars)
+
+    def test_no_guest_vars_is_a_fresh_store(self):
+        VU.update("g1", self.args(try_=True), ["fleet.local"])
+        self.assertFalse(FakeVM.last.guest_vars)
 
     def test_an_overrun_is_recorded(self):
         class Over(FakeVM):

@@ -712,6 +712,32 @@ of any of them yet):
   them), but `classify()` skips them without an edit: guix15-lvm "later"
   (LUKS1, as guix15-luks), guix15-zfs A3 (its pool).
 
+**Their first SticTest2 (t2s-20261204T0357-996b, Cage): HARNESS, grub
+rescue on both.** OVMF on vm-run's fresh variable store took the
+removable-media path `EFI/BOOT/BOOTX64.EFI`, which `guix/install.sh` copies
+from `EFI/Guix/grubx64.efi` once, at the install. Their updates took head
+(the first time a Guix guest did: before `hash -r`, every update rolled
+back to the release's guix), whose GRUB is 2.14: the reconfigure rewrote
+`EFI/Guix/grubx64.efi` and `/boot/grub/x86_64-efi`'s modules, never the
+copy, so 1.5.0's GRUB 2.12 core loaded 2.14's modules: "error: symbol
+`grub_memcpy' not found." On an overlay of guix15-zfs the copy differed
+from the binary (dated the install, 22:26, against the update's 23:56) and
+booted to grub rescue; with the binary's bytes at the copy it booted to
+sshd with its pool ONLINE. vm-update's reboot hid it: that boot keeps the
+run's variable store, where the reconfigure's grub-install had just written
+a `Guix` entry (`Boot0007 "Guix" ... \EFI\Guix\grubx64.efi` in vmu2's
+serial.log). guix15, guix15-luks and guix15-bios hadn't taken head yet, so
+still boot; guix15 and guix15-luks would have broken the same way at their
+next update (guix15-bios's GRUB is in the MBR, rewritten by every
+reconfigure).
+
+Fixed in `update/in-guest.sh`'s Guix: after everything that installs GRUB
+(the reconfigure, `delete-generations`), a copy at `EFI/BOOT/BOOTX64.EFI`
+that differs from `EFI/Guix/grubx64.efi` takes its bytes, a `step:` line, so
+the update merges. The two images were repaired by an update that boots
+through the install's own NVRAM entry: `vm-update --ship --guest-vars`
+(the guest's `uefi-vars.fd`, on a copy), which the broken copy can't stop.
+
 ## What already works, and what doesn't
 
 **bko-holt `dump`:**

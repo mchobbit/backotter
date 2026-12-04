@@ -3,7 +3,7 @@
 
 Usage: vm-update [--try | --probe | --ship] [--hosts H,...] [--jobs N] [--cpus N] [--memory MB]
                  [--out DIR] [--hook before=FILE]... [--hook after=FILE]... [--push LOCAL=REMOTE]...
-                 [--write-fingerprint] [--merge-gate CMD] [--keep-failed] GUEST...
+                 [--write-fingerprint] [--merge-gate CMD] [--keep-failed] [--guest-vars] GUEST...
        vm-update --status|--finish [--hosts H,...] GUEST...
        vm-update --reproject [--hosts H,...] GUEST...
        vm-update --sync-fingerprints [GUEST...]
@@ -141,6 +141,16 @@ update (NetBSD: a release's base sets) is reported and left alone.
                 dumps go to the first fleet host.  No --hosts
   --keep-failed with --try or --probe: a run that fails leaves its folder
                 (its overlays and logs) for the caller, named in result.json
+  --guest-vars  boot on the guest's own UEFI variable store, vms/GUEST/
+                uefi-vars.fd (vm-run --guest-vars, on a copy: the file is only
+                read), not on a fresh one, so through the NVRAM entry its
+                install wrote instead of the removable-media path EFI/BOOT.
+                For repairing a guest whose EFI/BOOT copy no longer boots
+                while its own entry does (guix15-lvm and guix15-zfs,
+                2026-12-04: GRUB 2.12's EFI/BOOT/BOOTX64.EFI under 2.14's
+                modules); with it the update itself puts the copy right
+                (update/in-guest.sh's Guix).  Only a guest whose
+                vm-run-options have --uefi and whose folder has the file
   --status      only step 1's checks: whether the hosts agree, and what uses
                 the images (and, with those checked, image-stat.json if the
                 host has none)
@@ -869,7 +879,14 @@ class VM:
     # The console's last output (4 KiB of it, ANSI sequences taken out) and when it came.
     console: tuple[bytes, float | None] = (b"", None)
 
-    def __init__(self, g: Guest, memory: int | None, cpus: int | None = None):
+    def __init__(self, g: Guest, memory: int | None, cpus: int | None = None, guest_vars: bool = False):
+        if guest_vars:
+            # vm-update --guest-vars: the guest's install-time store, found
+            # by vm-run in its working directory, g.dir.
+            if "--uefi" not in g.options:
+                raise Failed("--guest-vars: its vm-run-options have no --uefi")
+            if not (g.dir / "uefi-vars.fd").is_file():
+                raise Failed(f"--guest-vars: no {g.dir}/uefi-vars.fd")
         if memory:
             mb = memory
         elif "--memory" in g.options:
@@ -897,6 +914,8 @@ class VM:
             cmd += ["--memory", str(memory)]
         if cpus:
             cmd += ["--cpus", str(cpus)]
+        if guest_vars and "--guest-vars" not in g.options and "--uefi-vars" not in g.options:
+            cmd += ["--guest-vars", "uefi-vars.fd"]
         cmd.append(g.images[0])
         self.monitor = self.typer = None
         if (g.dir / "luks-passphrase").exists():
@@ -2827,7 +2846,7 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
         raise Failed("stopped")
     hooks = hooks_of(args)
     res["phase"] = "boot"
-    vm = VM(g, args.memory, args.cpus)
+    vm = VM(g, args.memory, args.cpus, guest_vars=args.guest_vars)
     res["overlay_dir"], res["reserved_gib"] = vm.ram_dir, vm.reserved
     keep = False
     try:
@@ -3093,7 +3112,7 @@ def update(name: str, args, hosts: list[str | None]) -> str:
 # --help reads the docstring, so that GuestTest2's keys can leave it out (keys.python_code).
 USAGE = """vm-update [--try | --probe | --ship] [--hosts H,...] [--jobs N] [--cpus N] [--memory MB]
                  [--out DIR] [--hook before=FILE]... [--hook after=FILE]... [--push LOCAL=REMOTE]...
-                 [--write-fingerprint] [--merge-gate CMD] [--keep-failed] GUEST...
+                 [--write-fingerprint] [--merge-gate CMD] [--keep-failed] [--guest-vars] GUEST...
        vm-update --status|--finish [--hosts H,...] GUEST...
        vm-update --reproject [--hosts H,...] GUEST...
        vm-update --sync-fingerprints [GUEST...]
@@ -3123,6 +3142,7 @@ def main() -> int:
     p.add_argument("--merge-gate")
     p.add_argument("--keep-failed", action="store_true")
     p.add_argument("--ship", action="store_true")
+    p.add_argument("--guest-vars", action="store_true")
     p.add_argument("guests", nargs="*")
     args = p.parse_args()
     if args.hold_fleet_lock:
@@ -3151,6 +3171,8 @@ def main() -> int:
         p.error("--hook needs --out: that is where its output goes")
     if args.keep_failed and not (args.try_ or args.probe):
         p.error("--keep-failed is for --try and --probe: after a failed merge the overlays belong to --finish")
+    if args.guest_vars and (args.status or args.finish or args.reproject or sync):
+        p.error("--guest-vars is for a run that boots the guest: --try, --probe or a real update")
     if args.merge_gate and not real_update:
         p.error("--merge-gate is for a real update")
     if args.write_fingerprint and not (args.probe or real_update):

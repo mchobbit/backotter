@@ -266,14 +266,17 @@ built from main at 4e9db845, `4151f441...`, the image the same), the same day
 it became one of classes.json's HoltTest2 sources.  Its golden plan writes
 `sector-size: 4096` to sfdisk, zeroes in 4096-byte blocks and makes the ESP
 with `mkfs.fat -S 4096`.  debian13-hostile (`make-debian-hostile.sh`: GPT
-names with `"` and `, `, duplicate names and labels, a 0xf0 ESP, LUKS1 with
-/boot inside and a key file) is a HoltTest2 source too, but
-testvm/test2/holds.json holds it, so golden_plans.rs doesn't ask for its
-dump: its dump of 2026-12-04 (cage `cg3`) passes check_plan since
-e5d4b8a6, but its fstab /data resolves to nothing (`dump` strips the
-name's own closing quote), so its plan leaves /data unmounted and
-`golden_backup_sources_are_loads_mounts` fails.  Its dump is taken again
-once bko-holt dumps that name whole.  oi2610
+names `say "hi", ok` and `data, "x"`, the second mounted by fstab's
+`PARTLABEL=data,\040"x"`, two partitions named twin whose ext4 and XFS
+share LABEL same, a 0xf0 ESP, LUKS1 with /boot inside and a key file in
+slot 1) was added the same day from HoltTest2's first PASS of it on chopin
+(run `t2h-20261204T1045-0cc6`, the bko-holt of 7cb4fea7, after H-1's and
+H-2's fixes 302f1114, 0e9036c8 and 3d97d32c; its dump before them
+resolved /data to nothing).  The redaction renames the two names
+`label1"` and `label2"`, keeping their closing quotes: its golden plan sets
+them with `sfdisk --part-label` after the script, mounts /data from
+`PARTLABEL=label2"`, makes the ESP with `-M 0xf0` and adds the key file
+(`keyfile1.bin`) to the LUKS1 container.  oi2610
 (`make-openindiana.sh oi2610`: OpenIndiana Hipster 2026.10 from its text
 ISO by its own text installer, driven over the console; UEFI, the whole
 disk from `zpool create -B`: a 256 MiB ESP nothing mounts, rpool with the

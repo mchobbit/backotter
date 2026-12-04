@@ -19,6 +19,7 @@ chimera-zfs	cinqcent	chim3	PASS	2026-11-11T15:41:27Z	2026-11-11T15:38:13Z	0.2.4	
 debian12	cinqcent	r4all	PASS	2026-11-08T02:39:54Z	2026-11-08T02:37:34Z	0.2.4	b7d2728f47fa86feec4a36beeb5c40c8edfe0f3e98247ae521ce0616ba5ed7a6	changed	9	ok:9:88	0	0	0	same	ok:9	-
 debian13	chopin	r4all	PASS	2026-11-08T02:53:11Z	2026-11-08T02:50:59Z	0.2.4	0c453f0127b0a3151883b4bd971a90558aa3312d2cb00f85e0a333d5b7ecb425	changed	10	ok:10:92	1	0	0	same	ok:10	-
 debian13-4kn	cage	cg3	PASS	2026-12-04T07:45:44Z	2026-12-04T07:45:41Z	0.2.6	-	same	14	ok:14:108	0	0	0	same	ok:14	-
+debian13-hostile	chopin	t2h-20261204T1045-0cc6	PASS	2026-12-04T10:58:46Z	2026-12-04T10:56:40Z	0.2.6	-	same	28	ok:28:157	0	0	0	same	ok:28	-
 debian13-stack	cinqcent	r4all	PASS	2026-11-08T02:30:36Z	2026-11-08T02:27:52Z	0.2.4	7e0364d7d0b090976efaeb01af0bb4339fc04d5be9136e3c11108a2e09dda471	same	35	ok:35:216	0	0	0	same	ok:35	-
 debian13-zfs	cinqcent	r4all	PASS	2026-11-08T02:36:52Z	2026-11-08T02:34:17Z	0.2.4	9c180ee07447c14d9878b8821c864e577746238c8787812d84d20566f3cbd823	changed	10	ok:10:111	0	0	0	same	ok:10	-
 devuan6	chopin	r4all	PASS	2026-11-08T02:40:03Z	2026-11-08T02:37:51Z	0.2.4	38ad968a09162abcad3ae83ce7a3aadd395425f64ecfaece9d81f2b16f6a3c88	changed	8	ok:8:88	0	0	0	same	ok:8	-

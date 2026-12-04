@@ -61,6 +61,9 @@ EXCLUDE = {
                                 "ht1.sh boots another for it (RKERN), which bs2's saved rescuer states don't"),
     "mageia10": ("later", "nothing of BackShot2 is written for or run on Mageia yet (docs/design/mageia.md, "
                           "Out of scope): a later lane"),
+    "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
+                              "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
+                              "a later lane"),
 }
 
 BUILT, SKIPPED = "built", "skipped"

@@ -156,7 +156,7 @@ class Table(unittest.TestCase):
                          ("3100-3199", [3180, 3199], "small", ["build", "cache"], True, True))
         self.assertEqual(H.host_class("czerny"), "small")
         self.assertIn("czerny", H.defaults())
-        # the small class's, no limits of its own (cage has the big hosts' RAM ones since 2026-11-29)
+        # the small class's, no limits of its own (cage had the big hosts' RAM ones 2026-11-29 to 2026-12-04)
         self.assertEqual(H.limits("czerny"), H.limits("copland"))
         with self.assertRaisesRegex(H.HostsError,
                                     r"no such host chopin2 \(known: chopin, cinqcent, copland, cage, czerny, "
@@ -183,8 +183,8 @@ class Table(unittest.TestCase):
                          ("2800-2899", [2880, 2899], "small", True, True))
         self.assertEqual(H.host_class("copland"), "small")
         self.assertIn("copland", H.defaults())
-        self.assertEqual(H.limits("cage"), dict(H.limits("czerny"), stic_slots=3, holt_jobs=4, base_gib=5,
-                                                bs2_slots=5, holt_ram_slots=2, holt_ssd_slots=4))
+        # cage: 64 GB 2026-11-29 to 2026-12-04, then one 32 GB stick again: the small class's but its measured base_gib
+        self.assertEqual(H.limits("cage"), dict(H.limits("czerny"), base_gib=5))
         self.assertEqual(H.host_class("cage"), "small")
 
     def test_lookups(self):

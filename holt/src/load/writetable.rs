@@ -656,6 +656,198 @@ mod tests {
         }
     }
 
+    /// OG4 C-LOAD (4Kn): a GPT on 4096-byte logical sectors.  The protective
+    /// MBR at byte 0, the primary header at LBA 1 (byte 4096), its entries at
+    /// LBA 2, 128 x 128-byte entries in 4 sectors so the first usable LBA is
+    /// 6, the backup header at the device's last LBA and its entries the 4
+    /// sectors before it.  parttable reads it back at 4096 to the input.
+    #[test]
+    fn gpt_on_4096_byte_sectors_round_trips() {
+        const SS: u64 = 4096;
+        let size: u64 = 64 << 20; // 16384 sectors
+        let total = size / SS;
+        let js = format!(
+            r#"{{"name": "nvme0n1", "size_bytes": {size}, "partition_table": {{"type": "gpt", "sector_size": 4096, "disk_guid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9", "first_usable_lba": 6, "last_usable_lba": {last}, "entry_count": 128, "entry_size": 128}},
+              "partitions": [
+                {{"number": 1, "start_lba": 256, "end_lba": 2303, "sectors": 2048, "size_bytes": 8388608, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "uuid": "11111111-2222-4333-8444-555555555555", "partlabel": "EFI System Partition"}},
+                {{"number": 2, "start_lba": 2304, "end_lba": {last}, "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "uuid": "66666666-7777-4888-9999-aaaaaaaaaaaa", "partlabel": "root", "attributes": "0x8000000000000000"}}]}}"#,
+            last = total - 6
+        );
+        let d = crate::json::parse(&js).unwrap();
+        let w = plan(&d, size).unwrap();
+        // Where each write goes, in bytes.
+        let offs: Vec<(u64, usize)> = w.iter().map(|(o, b)| (*o, b.len())).collect();
+        assert_eq!(
+            offs,
+            vec![
+                (0, 4096),
+                (SS, 4096),
+                (2 * SS, 4 * 4096),
+                ((total - 5) * SS, 4 * 4096),
+                ((total - 1) * SS, 4096),
+            ]
+        );
+        let img = apply(&w, size as usize);
+        assert_eq!(&img[510..512], &[0x55, 0xaa], "pMBR signature at byte 510");
+        assert_eq!(&img[4096..4104], b"EFI PART", "primary header at byte 4096");
+        assert_eq!(
+            &img[((total - 1) * SS) as usize..((total - 1) * SS) as usize + 8],
+            b"EFI PART",
+            "backup header at the last LBA"
+        );
+        // The 512-byte reading finds no GPT at byte 512.
+        assert!(!matches!(
+            read_table(&MemSource(img.clone()), 512),
+            Some(Table::Gpt { .. })
+        ));
+        let Some(Table::Gpt { pmbr, gpt }) = read_table(&MemSource(img), SS) else {
+            panic!("no GPT at 4096")
+        };
+        assert!(gpt.primary_ok);
+        assert_eq!(gpt.backup, crate::parttable::GptBackup::Ok);
+        assert_eq!(
+            (
+                gpt.my_lba,
+                gpt.alternate_lba,
+                gpt.entries_lba,
+                gpt.backup_lba
+            ),
+            (1, total - 1, 2, total - 1)
+        );
+        assert_eq!((gpt.first_usable_lba, gpt.last_usable_lba), (6, total - 6));
+        assert_eq!(gpt.disk_guid, "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9");
+        assert_eq!(
+            gpt.parts
+                .iter()
+                .map(|p| (
+                    p.number,
+                    p.first_lba,
+                    p.last_lba,
+                    p.type_guid.as_str(),
+                    p.uuid.as_str(),
+                    p.name.as_str(),
+                    p.attributes
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    1,
+                    256,
+                    2303,
+                    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                    "11111111-2222-4333-8444-555555555555",
+                    "EFI System Partition",
+                    0
+                ),
+                (
+                    2,
+                    2304,
+                    total - 6,
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "66666666-7777-4888-9999-aaaaaaaaaaaa",
+                    "root",
+                    1 << 63
+                ),
+            ]
+        );
+        // The protective entry covers the disk in 4096-byte sectors.
+        assert_eq!(pmbr.parts[0].ptype, 0xee);
+        assert_eq!(
+            (pmbr.parts[0].start, u64::from(pmbr.parts[0].sectors)),
+            (1, total - 1)
+        );
+        // A bigger device: the backup moves to its new last 4096-byte LBA.
+        let big = size + (8 << 20);
+        let img = apply(&plan(&d, big).unwrap(), big as usize);
+        let Some(Table::Gpt { gpt, .. }) = read_table(&MemSource(img), SS) else {
+            panic!("no GPT on the bigger device")
+        };
+        assert_eq!(gpt.backup_lba, big / SS - 1);
+        assert_eq!(gpt.last_usable_lba, big / SS - 6);
+        assert_eq!(gpt.backup, crate::parttable::GptBackup::Ok);
+        // A partition inside the 4096-unit metadata (LBA 5 < 6) is refused.
+        let bad = js.replace(r#""start_lba": 256"#, r#""start_lba": 5"#);
+        assert!(
+            plan(&crate::json::parse(&bad).unwrap(), size)
+                .unwrap_err()
+                .contains("overlaps GPT metadata")
+        );
+    }
+
+    /// OG4 C-LOAD (4Kn): a DOS table on 4096-byte sectors: one 4096-byte
+    /// sector at byte 0, its entries in 4096-byte units, read back at 4096.
+    #[test]
+    fn dos_on_4096_byte_sectors_round_trips() {
+        let size: u64 = 32 << 20; // 8192 sectors
+        let d = crate::json::parse(&format!(
+            r#"{{"name": "sda", "size_bytes": {size}, "partition_table": {{"type": "dos", "sector_size": 4096, "disk_signature": "0xcafe4096"}},
+              "partitions": [{{"number": 1, "start_lba": 256, "sectors": 2048, "type": "0x83", "bootable": true}}, {{"number": 2, "start_lba": 2304, "sectors": 5888, "type": "0x8e"}}]}}"#
+        ))
+        .unwrap();
+        let w = plan(&d, size).unwrap();
+        assert_eq!(
+            w.iter().map(|(o, b)| (*o, b.len())).collect::<Vec<_>>(),
+            vec![(0, 4096)]
+        );
+        let img = apply(&w, size as usize);
+        let Some(Table::Mbr(m)) = read_table(&MemSource(img), 4096) else {
+            panic!("no MBR at 4096")
+        };
+        assert_eq!(m.disk_signature, 0xcafe_4096);
+        assert_eq!(
+            m.parts
+                .iter()
+                .map(|p| (p.number, p.ptype, p.start, p.sectors, p.boot_flag))
+                .collect::<Vec<_>>(),
+            vec![(1, 0x83, 256, 2048, 0x80), (2, 0x8e, 2304, 5888, 0)]
+        );
+        // The end is checked in 4096-byte sectors: one past it is refused.
+        let over = crate::json::parse(&format!(
+            r#"{{"size_bytes": {size}, "partition_table": {{"type": "dos", "sector_size": 4096}},
+              "partitions": [{{"number": 1, "start_lba": 256, "sectors": 7937, "type": "0x83"}}]}}"#
+        ))
+        .unwrap();
+        assert!(plan(&over, size).unwrap_err().contains("exceeds device"));
+    }
+
+    /// OG4 C-LOAD (H7-09): an ESP the dump kept as its bytes (`esp_image`,
+    /// as alpinebsd's 0xf0 one: the corpus's own bytes are redacted) goes
+    /// back whole with the table, its boot sector first, so the BPB's media
+    /// byte (offset 21) is the source's 0xf0 with no mkfs to choose another;
+    /// a chunk further in lands at its offset, on 4096-byte sectors too.
+    #[test]
+    fn an_imaged_esp_goes_back_with_its_media_byte() {
+        for ss in [512u64, 4096] {
+            let mut bs = vec![0u8; ss as usize];
+            bs[0..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+            bs[3..11].copy_from_slice(b"NetBSD  ");
+            bs[11..13].copy_from_slice(&(ss as u16).to_le_bytes());
+            bs[21] = 0xf0;
+            bs[510] = 0x55;
+            bs[511] = 0xaa;
+            let fat = [0xf0u8, 0xff, 0xff, 0x0f];
+            let size = 32u64 << 20;
+            let (start, sectors) = (1024 * 1024 / ss, 8 * 1024 * 1024 / ss);
+            let d = crate::json::parse(&format!(
+                r#"{{"size_bytes": {size}, "partition_table": {{"type": "dos", "sector_size": {ss}}},
+                  "partitions": [{{"number": 1, "start_lba": {start}, "sectors": {sectors}, "type": "0xef",
+                    "content": {{"type": "vfat", "media": "0xf0", "bytes_per_sector": {ss}}},
+                    "esp_image": [{{"offset": 0, "b64": "{}"}}, {{"offset": {}, "b64": "{}"}}]}}]}}"#,
+                crate::bytes::base64(&bs),
+                32 * ss,
+                crate::bytes::base64(&fat)
+            ))
+            .unwrap();
+            let img = apply(&plan(&d, size).unwrap(), size as usize);
+            let at = (start * ss) as usize;
+            assert_eq!(img[at + 21], 0xf0, "{ss}: the BPB's media byte");
+            assert_eq!(&img[at..at + ss as usize], &bs[..], "{ss}");
+            // The FAT's first entry carries the media byte too.
+            let f = at + 32 * ss as usize;
+            assert_eq!(&img[f..f + 4], &fat, "{ss}");
+        }
+    }
+
     /// `RustAudit1` H7-11: an fsync error is write-table's, except one that
     /// says the device takes no fsync.
     #[test]

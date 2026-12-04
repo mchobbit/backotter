@@ -4740,4 +4740,170 @@ mod tests {
             _ => {}
         }
     }
+
+    /// OG4 C-LOAD (4Kn): a GPT disk of 4096-byte logical sectors, every
+    /// count in 4096-byte units: swap at 256 (1 MiB), the largest an ext4,
+    /// and a FAT after it whose BPB records its start (4096-byte BPB
+    /// sectors).  SECTORS is the root's size; the table ends 6 sectors
+    /// (128 x 128-byte entries in 4 sectors, and the header) short of the
+    /// disk's end.
+    fn dump_4kn(root: u64) -> (u64, Value) {
+        const SS: u64 = 4096;
+        let sw = 256 * MIB / SS;
+        let fat = 256 * MIB / SS;
+        let root_start = 256 + sw;
+        let fat_start = root_start + root;
+        let total = fat_start + fat + 5;
+        let part = |n: u32, start: u64, sectors: u64, content: &str| {
+            format!(
+                r#"{{"name": "nvme0n1p{n}", "number": {n}, "start_lba": {start}, "end_lba": {}, "sectors": {sectors},
+                     "start_bytes": {}, "size_bytes": {}, "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                     "uuid": "aa000000-0000-4000-8000-00000000000{n}", "partlabel": "p{n}", "attributes": "0x0000000000000000",
+                     "matches_kernel": true, "content": {content}}}"#,
+                start + sectors - 1,
+                start * SS,
+                sectors * SS
+            )
+        };
+        let vfat4k = format!(
+            r#"{{"type": "vfat", "usage": "filesystem", "uuid": "1234-ABCD", "label": "DATA", "fat_bits": 32,
+                 "bytes_per_sector": 4096, "sectors_per_cluster": 1, "fats": 2, "reserved_sectors": 32,
+                 "root_entries": 0, "hidden_sectors": {fat_start}, "media": 248, "total_sectors": {fat}}}"#
+        );
+        let parts = [
+            part(1, 256, sw, &swap()),
+            part(2, root_start, root, &ext4(root, Some(root / 2))),
+            part(3, fat_start, fat, &vfat4k),
+        ];
+        let text = format!(
+            r#"{{"format": "bko-holt", "schema": 1, "privileged": true, "host": {{"hostname": "t"}},
+                 "os": {{"id": "debian", "version_id": "13"}}, "firmware": {{"mode": "uefi"}},
+                 "storage": {{
+                   "disks": [{{"name": "vda", "kind": "disk", "size_bytes": {}, "size": "{}", "logical_sector_size": 4096,
+                     "physical_sector_size": 4096, "model": null, "serial": null, "wwid": null,
+                     "partition_table": {{"type": "gpt", "sector_size": 4096, "disk_guid": "aa000000-0000-4000-8000-0000000000ff",
+                       "first_usable_lba": 6, "last_usable_lba": {}, "entries_lba": 2, "entry_count": 128, "entry_size": 128,
+                       "primary_header_ok": true, "backup_header": "ok", "backup_lba": {}, "backup_at_end": true,
+                       "protective_mbr": {{"present": true, "hybrid": false, "entries": [
+                         {{"number": 1, "start_lba": 1, "sectors": {}, "size_bytes": {}, "type": "0xee", "bootable": false}}]}}}},
+                     "partitions": [{}], "content": null}}],
+                   "md_arrays": [], "dm_devices": [], "lvm": {{"volume_groups": []}},
+                   "btrfs": [], "mounts": [{{"target": "/", "source": "/dev/nvme0n1p2", "device": "nvme0n1p2", "fstype": "ext4",
+                     "size_bytes": {}, "used_bytes": {}, "available_bytes": {}}}], "fstab": []}}}}"#,
+            total * SS,
+            human(total * SS),
+            total - 6,
+            total - 1,
+            total - 1,
+            (total - 1) * SS,
+            parts.join(", "),
+            root * SS,
+            root * SS / 4,
+            root * SS / 2,
+        );
+        (
+            total,
+            crate::json::parse(&text).unwrap_or_else(|e| panic!("{e} in {text}")),
+        )
+    }
+
+    /// OG4 C-LOAD (4Kn): `--fit-largest` on a 4Kn disk counts in 4096-byte
+    /// sectors throughout: 1 MiB is 256 of them, a 1 GiB smaller target
+    /// takes 262144 from the largest, a 2 GiB bigger one gives it 524288,
+    /// the partition after it moves by as many and its FAT is told its new
+    /// start in the same units, and the GPT's last usable LBA, backup and
+    /// protective entry follow the new end with a 4-sector entry table.
+    /// No figure is a 512-byte count (8 times as many).
+    #[test]
+    fn a_4kn_disk_fits_in_4096_byte_sectors() {
+        const SS: u64 = 4096;
+        let root = 20 * GIB / SS;
+        let (total, v) = dump_4kn(root);
+        let old = geom(&v);
+        let tbl = |out: &Value, k: &str| at(out, &["storage", "disks", "0", "partition_table", k]);
+        for (size, delta) in [
+            ((total * SS) - GIB, -(GIB as i64 / SS as i64)),
+            ((total * SS) + 2 * GIB, 2 * GIB as i64 / SS as i64),
+        ] {
+            let (out, f) = fitted(&v, size, 10);
+            let new_total = size / SS;
+            let new = geom(&out);
+            assert_eq!(new[0], old[0], "the swap before the largest stays");
+            assert_eq!(
+                new[1],
+                (2, old[1].1, (old[1].2 as i64 + delta) as u64),
+                "the root changes by whole MiB of 256 sectors"
+            );
+            assert_eq!(
+                new[2],
+                (3, (old[2].1 as i64 + delta) as u64, old[2].2),
+                "the FAT after it moves"
+            );
+            assert_eq!(delta.unsigned_abs() % 256, 0);
+            let p = |i: &str, k: &str| at(&out, &["storage", "disks", "0", "partitions", i, k]);
+            assert_eq!(p("1", "size_bytes"), new[1].2 * SS);
+            assert_eq!(p("1", "end_lba"), new[1].1 + new[1].2 - 1);
+            assert_eq!(p("2", "start_bytes"), new[2].1 * SS);
+            assert_eq!(
+                at(
+                    &out,
+                    &[
+                        "storage",
+                        "disks",
+                        "0",
+                        "partitions",
+                        "2",
+                        "content",
+                        "hidden_sectors"
+                    ]
+                ),
+                new[2].1,
+                "the moved FAT's BPB start, in its 4096-byte sectors"
+            );
+            assert_eq!(
+                at(
+                    &out,
+                    &[
+                        "storage",
+                        "disks",
+                        "0",
+                        "partitions",
+                        "1",
+                        "content",
+                        "blocks"
+                    ]
+                ),
+                new[1].2,
+                "the ext4 fills its partition: a 4 KiB block is a sector"
+            );
+            assert_eq!(tbl(&out, "last_usable_lba"), new_total - 6);
+            assert_eq!(tbl(&out, "backup_lba"), new_total - 1);
+            assert_eq!(
+                at(
+                    &out,
+                    &[
+                        "storage",
+                        "disks",
+                        "0",
+                        "partition_table",
+                        "protective_mbr",
+                        "entries",
+                        "0",
+                        "sectors"
+                    ]
+                ),
+                new_total - 1
+            );
+            assert_eq!(at(&out, &["storage", "disks", "0", "size_bytes"]), size);
+            assert_eq!(f.disks.len(), 1);
+            assert_eq!(f.disks[0].sector, SS);
+            // The partition end the table's last usable LBA allows: exactly
+            // filled, nothing left over in 4096-byte units.
+            assert_eq!(new[2].1 + new[2].2 - 1, new_total - 6);
+        }
+        // A target 1 MiB minus a sector smaller is rounded to whole 4096-byte
+        // sectors and the largest still loses one whole MiB (256 sectors).
+        let (out, _) = fitted(&v, total * SS - MIB + SS + 100, 10);
+        assert_eq!(geom(&out)[1].2, root - 256);
+    }
 }

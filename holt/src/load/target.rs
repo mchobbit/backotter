@@ -2201,6 +2201,57 @@ mod tests {
         assert!(p(&["--map", "vda=vdb", "--erase", "vdc"]).contains("isn't a target"));
     }
 
+    /// OG4 C-LOAD (4Kn): a source of 4096-byte logical sectors goes onto a
+    /// 4Kn target of its size with no sector-size problem; onto a 512-byte
+    /// one it is refused with `sector_size`, its figures the other way
+    /// round from the 512-onto-4096 case of `problems_carry_their_codes`.
+    #[test]
+    fn a_4kn_source_onto_a_4kn_target_is_accepted() {
+        use crate::load::codes::ProblemCode as C;
+        let t = tree();
+        // 33554432 512-byte units (sysfs's size is in them whatever the
+        // logical sector): 16 GiB, the source's size.
+        t.disk("vde", "253:64", &[], 4096)
+            .file("/sys/block/vde/size", "33554432\n");
+        let s = sys(&t);
+        let text = sample::bios_mbr()
+            .replacen(
+                r#""logical_sector_size": 512"#,
+                r#""logical_sector_size": 4096"#,
+                1,
+            )
+            .replacen(
+                r#""type": "dos", "sector_size": 512"#,
+                r#""type": "dos", "sector_size": 4096"#,
+                1,
+            );
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        assert_eq!(l.disks[0].sector_size, 4096);
+        let m = |a: &[&str]| {
+            let o = opts(a);
+            map(&l, &o, &scan(&s, &o, &[]), &s)
+        };
+        let ok = m(&["--map", "vda=vde"]);
+        assert_eq!(ok.pairs, vec![("vda".to_string(), "vde".to_string())]);
+        assert!(
+            ok.problems.iter().all(|p| p.code != C::SectorSize),
+            "{:?}",
+            ok.problems
+        );
+        assert!(ok.problems.is_empty(), "{:?}", ok.problems);
+        let bad = m(&["--map", "vda=vdb"]);
+        let p: Vec<_> = bad
+            .problems
+            .iter()
+            .filter(|p| p.code == C::SectorSize)
+            .collect();
+        assert_eq!(p.len(), 1, "{:?}", bad.problems);
+        assert_eq!(
+            p[0].text,
+            "vda -> /dev/vdb: logical sector size 512 here, 4096 on the source; version 1 needs them equal"
+        );
+    }
+
     /// Every problem and note `map_disks`, `check_target`, `release_holders` and
     /// prepare code: the code, the subject fields, and the text as before.
     #[test]

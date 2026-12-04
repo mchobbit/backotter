@@ -870,6 +870,319 @@ fn mkfs_fat_keeps_an_unaligned_fat() {
         assert!(!esp(fat, spc).contains(" -a "), "{fat} {spc}");
     }
 }
+/// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
+/// to mkfs.fat as the source's, in the spellings dump writes (0x-hex text,
+/// as the corpus's three 0xf0 BSD ESPs have it) and as a plain number.
+#[test]
+fn mkfs_fat_keeps_a_non_default_media_byte() {
+    let m = |media: &str| {
+        let c = format!(
+            r#"{{"fat_bits":32,"uuid":"A99C-C32B","bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"reserved_sectors":32,"hidden_sectors":2048{media}}}"#
+        );
+        mkfs_fat("/dev/sdq1", &crate::json::parse(&c).unwrap()).join(" ")
+    };
+    let base = "mkfs.fat -F 32 -i A99CC32B -S 512 -s 8 -f 2 -R 32 -h 2048";
+    for (media, flag) in [
+        (r#","media":"0xf0""#, " -M 0xf0"),
+        (r#","media":"0xf9""#, " -M 0xf9"),
+        (r#","media":"0xff""#, " -M 0xff"),
+        (r#","media":"0xf8""#, " -M 0xf8"),
+        // A number is the byte as well.
+        (r#","media":240"#, " -M 0xf0"),
+        (r#","media":"240""#, " -M 0xf0"),
+    ] {
+        assert_eq!(m(media), format!("{base}{flag} /dev/sdq1"), "{media}");
+    }
+    // Malformed values keep today's behaviour (documented, not changed):
+    // whatever `get_u64_lenient` reads is passed on as two hex digits or
+    // more, a media byte mkfs.fat itself refuses outside 0xf0 and
+    // 0xf8..=0xff ("0x1" is -M 0x01, 1000 is -M 0x3e8), and what it
+    // doesn't read (bare hex "f0", "0xzz", "", a negative, a fraction,
+    // none) gives no -M, so mkfs.fat's own 0xf8.
+    for (media, flag) in [
+        (r#","media":"0x1""#, " -M 0x01"),
+        (r#","media":1"#, " -M 0x01"),
+        (r#","media":1000"#, " -M 0x3e8"),
+        (r#","media":"f0""#, ""),
+        (r#","media":"0xzz""#, ""),
+        (r#","media":"""#, ""),
+        (r#","media":-16"#, ""),
+        (r#","media":240.5"#, ""),
+        (r#","media":null"#, ""),
+        ("", ""),
+    ] {
+        assert_eq!(m(media), format!("{base}{flag} /dev/sdq1"), "{media}");
+    }
+}
+
+/// OG4 C-LOAD: an ESP the dump keeps as its bytes (`esp_image`: alpinebsd's,
+/// media 0xf0) is written whole with the partition table, its BPB's media
+/// byte with it, so no mkfs.fat or newfs_msdos runs on it and nothing
+/// else in the plan names the byte.
+#[test]
+fn an_imaged_esp_keeps_its_media_byte_and_is_never_formatted() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/alpinebsd/src.json"
+    ))
+    .unwrap();
+    assert!(
+        j.contains(r#""media": "0xf0""#) && j.contains(r#""esp_image""#),
+        "the corpus changed"
+    );
+    let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+    let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let b = build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("ld0".into(), "sdq".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let all: String = [
+        Stage::Partition,
+        Stage::Assemble,
+        Stage::Format,
+        Stage::Mount,
+        Stage::Boot,
+    ]
+    .iter()
+    .map(|st| text(b.stage(*st)))
+    .collect();
+    for mkfs in [
+        "mkfs.fat",
+        "mkfs.vfat",
+        "newfs_msdos",
+        "mkdosfs",
+        " -M 0x",
+        " -m 0x",
+    ] {
+        assert!(!all.contains(mkfs), "{mkfs}: {all}");
+    }
+    assert!(
+        text(b.stage(Stage::Partition)).contains(" write-table "),
+        "{all}"
+    );
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n == "dk0: the ESP, written as the source's with the partition table"),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// OG4 C-LOAD (4Kn): debian13-stack's two disks (ESP, md raid1 /boot, md
+/// raid1 under LUKS2 under LVM: ext4, xfs, swap) as a 4Kn machine has
+/// them: 4096-byte logical sectors on the disks, the arrays and the
+/// mappings, every LBA a disk's in 4096-byte units (the corpus's divided by
+/// 8), the ESP's FAT of 4096-byte sectors, LUKS2's segment and XFS's
+/// sectors 4096.  What load makes matches: sfdisk's sector-size and
+/// 4096-unit starts, the zeroing in 4096-byte blocks, mkfs.fat -S 4096 with
+/// its start in those sectors, LUKS2 --sector-size=4096 (its --offset in
+/// cryptsetup's 512-byte units, as always), mdadm's data offset in bytes,
+/// LVM's pe_start in LVM's 512-byte units, mkfs.xfs -s size=4096, and
+/// mke2fs's, mkswap's own sizes, none of them in 512-byte counts.
+#[test]
+fn a_4kn_layout_makes_what_the_source_had() {
+    fn set<S: AsRef<str>>(v: &mut Value, path: &[S], to: Value) {
+        let Some((k, rest)) = path.split_first() else {
+            *v = to;
+            return;
+        };
+        let k = k.as_ref();
+        match v {
+            Value::Arr(a) => set(&mut a[k.parse::<usize>().unwrap()], rest, to),
+            Value::Obj(o) => match o.iter_mut().find(|(n, _)| n == k) {
+                Some((_, x)) => set(x, rest, to),
+                None => {
+                    o.push((k.to_string(), Value::Null));
+                    set(&mut o.last_mut().unwrap().1, rest, to);
+                }
+            },
+            _ => panic!("no {k}"),
+        }
+    }
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-stack/src.json"
+    ))
+    .unwrap();
+    let mut v = crate::json::parse(&j).unwrap();
+    let total = 12 * (1u64 << 30) / 4096;
+    for d in 0..2 {
+        let ds = d.to_string();
+        let disk = |k: &[&str]| -> Vec<String> {
+            ["storage", "disks", ds.as_str()]
+                .iter()
+                .chain(k)
+                .map(ToString::to_string)
+                .collect()
+        };
+        set(&mut v, &disk(&["logical_sector_size"]), 4096u64.into());
+        set(&mut v, &disk(&["physical_sector_size"]), 4096u64.into());
+        for (k, x) in [
+            ("sector_size", 4096),
+            ("first_usable_lba", 256),
+            ("last_usable_lba", total - 6),
+            ("backup_lba", total - 1),
+        ] {
+            set(&mut v, &disk(&["partition_table", k]), x.into());
+        }
+        set(
+            &mut v,
+            &disk(&[
+                "partition_table",
+                "protective_mbr",
+                "entries",
+                "0",
+                "sectors",
+            ]),
+            (total - 1).into(),
+        );
+        for p in 0..3 {
+            let ps = p.to_string();
+            let at = |k: &str| disk(&["partitions", ps.as_str(), k]);
+            let n = |k: &str| {
+                let p = at(k);
+                let p: Vec<&str> = p.iter().map(String::as_str).collect();
+                v.at(&p).and_then(Value::as_u64).unwrap()
+            };
+            let (start, sectors) = (n("start_lba") / 8, n("sectors") / 8);
+            set(&mut v, &at("start_lba"), start.into());
+            set(&mut v, &at("sectors"), sectors.into());
+            set(&mut v, &at("end_lba"), (start + sectors - 1).into());
+        }
+        // The ESP's FAT32 as mkfs.fat makes it on 4096-byte sectors: one a
+        // cluster, its sector counts an eighth, its start in them.
+        let esp = |k: &str| disk(&["partitions", "0", "content", k]);
+        for (k, x) in [
+            ("bytes_per_sector", 4096u64),
+            ("sectors_per_cluster", 1),
+            ("fat_sectors", 128),
+            ("total_sectors", 131_071),
+            ("hidden_sectors", 256),
+        ] {
+            set(&mut v, &esp(k), x.into());
+        }
+    }
+    for m in 0..2 {
+        set(
+            &mut v,
+            &[
+                "storage",
+                "md_arrays",
+                m.to_string().as_str(),
+                "logical_sector_size",
+            ],
+            4096u64.into(),
+        );
+        set(
+            &mut v,
+            &[
+                "storage",
+                "md_arrays",
+                m.to_string().as_str(),
+                "physical_sector_size",
+            ],
+            4096u64.into(),
+        );
+    }
+    set(
+        &mut v,
+        &[
+            "storage",
+            "md_arrays",
+            "1",
+            "content",
+            "segments",
+            "0",
+            "sector_size",
+        ],
+        4096u64.into(),
+    );
+    for d in 0..4 {
+        set(
+            &mut v,
+            &[
+                "storage",
+                "dm_devices",
+                d.to_string().as_str(),
+                "logical_sector_size",
+            ],
+            4096u64.into(),
+        );
+    }
+    set(
+        &mut v,
+        &["storage", "dm_devices", "2", "content", "sector_size"],
+        4096u64.into(),
+    );
+    let l = Layout::from_json(v).unwrap();
+    assert_eq!(
+        (l.disks[0].sector_size, l.disks[0].parts[0].start_lba),
+        (4096, 256)
+    );
+    let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let b = build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "sdq".into()), ("vdb".into(), "sdr".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let part = text(b.stage(Stage::Partition));
+    let asm = text(b.stage(Stage::Assemble));
+    let fmt = text(b.stage(Stage::Format));
+    for want in [
+        "sector-size: 4096\n",
+        "first-lba: 256\n",
+        &format!("last-lba: {}\n", total - 6),
+        "/dev/sdq1 : start=256, size=131072, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+        "/dev/sdq2 : start=131328, size=262144, ",
+        "/dev/sdq3 : start=393472, size=2752000, ",
+        "/dev/sdr3 : start=393472, size=2752000, ",
+        // The zeroing: 4 MiB is 1024 of its sectors, 1 MiB 256.
+        "(blocks of 4096 bytes, at their start= sectors)",
+        "dd if=/dev/zero of=/dev/sdq bs=4096 seek=256 count=1024 conv=fsync\n",
+        "dd if=/dev/zero of=/dev/sdq bs=4096 seek=131072 count=256 conv=fsync\n",
+    ] {
+        assert!(part.contains(want), "{want}\n{part}");
+    }
+    assert!(!part.contains("bs=512 seek=2048 "), "{part}");
+    for want in [
+        "--data-offset=2048K --bitmap=none /dev/sdq2 /dev/sdr2\n",
+        "--data-offset=9216K --bitmap=none /dev/sdq3 /dev/sdr3\n",
+        "cryptsetup luksFormat --batch-mode --type=luks2 --cipher=aes-xts-plain64 --key-size=512 --sector-size=4096 --offset=32768 ",
+        "\t\t\tpe_start = 2048\n",
+    ] {
+        assert!(asm.contains(want), "{want}\n{asm}");
+    }
+    for want in [
+        "mkfs.fat -F 32 -i BC000001 -S 4096 -s 1 -f 2 -R 32 -h 256 -M 0xf8 /dev/sdq1\n",
+        "mkfs.fat -F 32 -i BC000002 -S 4096 -s 1 -f 2 -R 32 -h 256 -M 0xf8 /dev/sdr1\n",
+        " -b 4096 -I 256 -N 65408 -g 32768 ",
+        " -b size=4096 -s size=4096 -d size=2147483648,agsize=536870912 ",
+        "mkswap -U bc000000-0000-4000-8000-000000000015 --pagesize 4096 /dev/mapper/host--1--vg-swap_1\n",
+    ] {
+        assert!(fmt.contains(want), "{want}\n{fmt}");
+    }
+    assert!(
+        !fmt.contains(" -S 512 ") && !fmt.contains("-s size=512 "),
+        "{fmt}"
+    );
+}
+
 /// Every feature xfsprogs 6.18 knows is named, on or off: Rocky 10's XFS
 /// has no exchange or parent, which 6.18 turns on by default; and the
 /// source's imaxpct, as an inode option.

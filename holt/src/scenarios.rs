@@ -6358,11 +6358,49 @@ const ELEMENTARY_VG: &str = "Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv";
 /// it; /boot/grub/grub.cfg is update-grub's.  Booted from NVRAM's shim
 /// entry with Secure Boot on.
 fn elementary(luks: bool) -> Tree {
+    elementary_with(luks, false)
+}
+
+/// A LUKS1 header as `cryptsetup luksFormat --type luks1` makes it (OG4
+/// C-LOAD), shaped as guix15-lvm's dump records it: aes xts-plain64,
+/// sha256, a 512-bit key, the payload at 4096 sectors (2 MiB), the volume
+/// key digest at 452753 iterations; Manjaro's Calamares pattern in its
+/// slots: slot 0 the passphrase (7598376 PBKDF2 iterations, what GRUB's
+/// cryptomount spends), slot 1 /crypto_keyfile.bin.  No salt or digest:
+/// probe reads none.
+fn luks1_header(uuid: &str) -> Vec<u8> {
+    let mut h = vec![0u8; 4096];
+    h[0..6].copy_from_slice(b"LUKS\xba\xbe");
+    h[6..8].copy_from_slice(&1u16.to_be_bytes());
+    h[8..11].copy_from_slice(b"aes");
+    h[40..51].copy_from_slice(b"xts-plain64");
+    h[72..78].copy_from_slice(b"sha256");
+    h[104..108].copy_from_slice(&4096u32.to_be_bytes());
+    h[108..112].copy_from_slice(&64u32.to_be_bytes());
+    h[164..168].copy_from_slice(&452_753u32.to_be_bytes());
+    h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+    for (i, iters) in [(0usize, 7_598_376u32), (1, 1_000_000)] {
+        let k = 208 + 48 * i;
+        h[k..k + 4].copy_from_slice(&0x00ac_71f3u32.to_be_bytes());
+        h[k + 4..k + 8].copy_from_slice(&iters.to_be_bytes());
+        h[k + 40..k + 44].copy_from_slice(&(8 + 512 * i as u32).to_be_bytes());
+        h[k + 44..k + 48].copy_from_slice(&4000u32.to_be_bytes());
+    }
+    for i in 2..8 {
+        let k = 208 + 48 * i;
+        h[k..k + 4].copy_from_slice(&0x0000_deadu32.to_be_bytes());
+    }
+    h
+}
+
+/// elementary OS 8 (`elementary`), its LUKS container LUKS1 when LUKS1
+/// (`luks1_header`; the dm UUID CRYPT-LUKS1-...).
+fn elementary_with(luks: bool, luks1: bool) -> Tree {
     use crate::efi::GLOBAL;
-    let t = Tree::new(if luks {
-        "scn-elementary-luks"
-    } else {
-        "scn-elementary"
+    let t = Tree::new(match (luks, luks1) {
+        (true, true) => "scn-elementary-luks1",
+        (true, false) => "scn-elementary-luks",
+        _ => "scn-elementary",
     });
     let k = ELEMENTARY_KV;
     let luks_uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
@@ -6427,7 +6465,11 @@ fn elementary(luks: bool) -> Tree {
         put(
             &mut img,
             pv_start as usize,
-            &luks::sample::luks2(luks_uuid, ""),
+            &if luks1 {
+                luks1_header(luks_uuid)
+            } else {
+                luks::sample::luks2(luks_uuid, "")
+            },
         );
     }
     let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
@@ -6471,7 +6513,7 @@ fn elementary(luks: bool) -> Tree {
             .file("/sys/block/dm-0/dm/name", "cryptdata\n")
             .file(
                 "/sys/block/dm-0/dm/uuid",
-                format!("CRYPT-LUKS2-{hex}-cryptdata\n"),
+                format!("CRYPT-LUKS{}-{hex}-cryptdata\n", if luks1 { 1 } else { 2 }),
             )
             .file("/sys/block/dm-0/slaves/vda3", "")
             .file("/sys/block/vda/vda3/holders/dm-0", "")
@@ -6889,6 +6931,261 @@ fn luks_restored_key_file_with_and_without_key_file() {
         bt.contains("sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/etc/keys/root.key --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 2>/dev/null || cryptsetup luksAddKey --key-file=/root/disk-passphrase --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 /mnt/bko-target/etc/keys/root.key'\n"),
         "{bt}"
     );
+}
+
+/// OG4 C-LOAD: `luks_restored_key_file_with_and_without_key_file` on a
+/// LUKS1 container (Manjaro's Calamares pattern: the passphrase in slot 0,
+/// /crypto_keyfile.bin in slot 1, the key file in the initramfs, GRUB's
+/// cryptodisk), its header as guix15-lvm's dump records one.  luksFormat
+/// is LUKS1's (--type=luks1, the source's PBKDF2 iterations, the volume
+/// key made with the source's digest iterations), never argon2 (GRUB reads
+/// a LUKS1 container's PBKDF2 keyslots only); the restored key file's
+/// keyslot is added (and the temporary key removed) before the initramfs
+/// is made and before grub-install, and nothing touches the restored
+/// /etc/default/grub's GRUB_ENABLE_CRYPTODISK=y.
+#[test]
+fn luks1_restored_key_file_with_and_without_key_file() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+    let plan = |key: &str, opts: &str, extra: &[&str]| {
+        let t = elementary_with(true, true);
+        t.file(
+            "/etc/crypttab",
+            format!("cryptdata UUID={uuid} {key} {opts}\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(s(&v, &["storage", "crypttab", "0", "key_file"]), key);
+        // The header as dump reads it: guix15-lvm's fields.
+        let c = v
+            .at(&["storage", "disks", "0", "partitions", "2", "content"])
+            .cloned()
+            .unwrap();
+        for (k, want) in [
+            ("type", "\"crypto_LUKS\""),
+            ("version", "\"1\""),
+            ("cipher", "\"aes-xts-plain64\""),
+            ("hash", "\"sha256\""),
+            ("key_bits", "512"),
+            ("data_offset_bytes", "2097152"),
+            ("keyslots_active", "2"),
+            ("mk_iterations", "452753"),
+            ("keyslot_iterations", "7598376"),
+        ] {
+            assert_eq!(
+                c.get(k).map(Value::compact).as_deref(),
+                Some(want),
+                "{k}: {}",
+                c.compact()
+            );
+        }
+        assert_eq!(
+            s(
+                &v,
+                &["boot", "grub", "default_grub", "GRUB_ENABLE_CRYPTODISK"]
+            ),
+            "y"
+        );
+        let l = Layout::from_json(v).unwrap();
+        let args: Vec<String> = ["l.json"]
+            .iter()
+            .chain(extra)
+            .map(ToString::to_string)
+            .collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            },
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let asm = plan_text_of(b.stage(Stage::Assemble));
+        let bt = plan_text_of(b.stage(Stage::Boot));
+        for t in [&asm, &bt] {
+            assert!(
+                !t.contains("argon2") && !t.contains("--pbkdf=") && !t.contains("--type=luks2"),
+                "LUKS1 is PBKDF2's only: {t}"
+            );
+            assert!(!t.contains("GRUB_ENABLE_CRYPTODISK"), "{t}");
+        }
+        (asm, bt)
+    };
+    let initramfs = format!(
+        "chroot /mnt/bko-target sh -c {}\n",
+        crate::load::shell_quote(commands::UPDATE_INITRAMFS_RESUME)
+    );
+    let ordered = |bt: &str, add: usize| {
+        let i = bt.find(&initramfs).expect(bt);
+        let g = bt.find("grub-install").expect(bt);
+        assert!(
+            add < i && add < g,
+            "the keyslot before the initramfs and GRUB: {bt}"
+        );
+    };
+    let vk = format!("{RUN_DIR}/keys/cryptdata.volume-key");
+    let format_luks1 = |key: &str| {
+        format!(
+            "cryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file={vk} --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=7598376 --uuid={uuid} --key-file={key} /dev/vdb3\n"
+        )
+    };
+    let digest = |asm: &str| {
+        assert!(
+            asm.contains(&format!(
+                "dd if=/dev/urandom of={vk} bs=64 count=1 status=none\n"
+            )) && asm.contains(&format!(" luks1-digest /dev/vdb3 {vk} 452753\n"))
+                && asm.contains(&format!("rm -f {vk}\n")),
+            "{asm}"
+        );
+    };
+    // No --key-file: the temporary key, replaced.
+    let (asm, bt) = plan("/crypto_keyfile.bin", "luks", &[]);
+    assert!(
+        asm.contains(&format!(
+            "dd if=/dev/urandom of={RUN_DIR}/keys/cryptdata bs=64 count=1 status=none\n"
+        )),
+        "{asm}"
+    );
+    assert!(
+        asm.contains(&format_luks1(&format!("{RUN_DIR}/keys/cryptdata"))),
+        "{asm}"
+    );
+    digest(&asm);
+    let add = bt.find(&format!("# cryptdata: the restored key file /crypto_keyfile.bin\ncryptsetup luksAddKey --key-file={RUN_DIR}/keys/cryptdata /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin\ncryptsetup luksRemoveKey /dev/vdb3 {RUN_DIR}/keys/cryptdata\n")).expect(&bt);
+    ordered(&bt, add);
+    // --key-file (the typed passphrase): its key made it and stays; the
+    // restored key file joins it.
+    let (asm, bt) = plan(
+        "/crypto_keyfile.bin",
+        "luks",
+        &["--key-file", "cryptdata=/root/disk-passphrase"],
+    );
+    assert!(
+        !asm.contains(&format!("of={RUN_DIR}/keys/cryptdata ")),
+        "no temporary key: {asm}"
+    );
+    assert!(
+        asm.contains(&format_luks1("/root/disk-passphrase")),
+        "{asm}"
+    );
+    assert!(
+        asm.contains("cryptsetup open --key-file=/root/disk-passphrase /dev/vdb3 cryptdata\n"),
+        "{asm}"
+    );
+    digest(&asm);
+    let add = bt
+        .find(
+            "# cryptdata: the restored key file /crypto_keyfile.bin, a keyslot beside --key-file's, unless it opens /dev/vdb3 already\n\
+             sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb3 2>/dev/null || cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin'\n",
+        )
+        .expect(&bt);
+    ordered(&bt, add);
+    assert!(
+        !bt.contains("luksRemoveKey"),
+        "--key-file's keyslot stays: {bt}"
+    );
+    // keyfile-offset= and keyfile-size=: the keyslot is those bytes, both ways.
+    let (_, bt) = plan(
+        "/etc/keys/root.key",
+        "luks,keyfile-offset=512,keyfile-size=4096",
+        &[],
+    );
+    let add = bt.find(&format!("cryptsetup luksAddKey --key-file={RUN_DIR}/keys/cryptdata --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 /mnt/bko-target/etc/keys/root.key\ncryptsetup luksRemoveKey /dev/vdb3 {RUN_DIR}/keys/cryptdata\n")).expect(&bt);
+    ordered(&bt, add);
+    let (_, bt) = plan(
+        "/etc/keys/root.key",
+        "luks,keyfile-offset=512,keyfile-size=4096",
+        &["--key-file", "cryptdata=/root/disk-passphrase"],
+    );
+    let add = bt.find("sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/etc/keys/root.key --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 2>/dev/null || cryptsetup luksAddKey --key-file=/root/disk-passphrase --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 /mnt/bko-target/etc/keys/root.key'\n").expect(&bt);
+    ordered(&bt, add);
+}
+
+/// OG4 C-LOAD, user item cload-1: Manjaro's Calamares pattern whole, /boot
+/// inside the LUKS1 root and GRUB_ENABLE_CRYPTODISK=y, restored without
+/// --key-file.  GRUB asks for a passphrase to read /boot before any
+/// initramfs runs, and it can't use /crypto_keyfile.bin, which is inside
+/// the container.  Today load makes the container with a temporary key,
+/// adds the restored key file and removes the temporary key: the key file
+/// is the container's only keyslot, no passphrase opens it, and the
+/// restored system stops at GRUB's prompt.
+///
+/// Expected: a `key_needed` problem for cryptdata that says GRUB reads
+/// /boot from it and asks for --key-file (the passphrase GRUB will ask
+/// for), as a key file the restore can't bring back does; with --key-file
+/// the plan as today.  Actual: no problem, and the boot stage's
+/// `cryptsetup luksRemoveKey /dev/vdb3 RUN_DIR/keys/cryptdata`.  The patch
+/// (og4/patches/cload-1.diff) adds that problem: a refusal of input load
+/// accepts today, so it waits for the user.
+#[test]
+#[ignore = "OG4 user item cload-1: GRUB cryptodisk /boot in LUKS1 restored without --key-file is left with only the key file's keyslot (expected a key_needed problem, actual none and luksRemoveKey of the temporary key); patch og4/patches/cload-1.diff"]
+fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
+    use crate::load::{
+        Parsed, Stage, codes::ProblemCode, commands, layout::Layout, target::Mapping,
+    };
+    let uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+    let plan = |extra: &[&str]| {
+        let t = elementary_with(true, true);
+        t.file(
+            "/etc/crypttab",
+            format!("cryptdata UUID={uuid} /crypto_keyfile.bin luks\n"),
+        )
+        .file(
+            "/proc/self/mountinfo",
+            "26 1 253:1 / / rw,noatime shared:1 - ext4 /dev/mapper/data-root rw,errors=remount-ro\n28 26 254:1 / /boot/efi rw,relatime shared:3 - vfat /dev/vda1 rw,fmask=0077,dmask=0077\n",
+        )
+        .file(
+            "/etc/fstab",
+            format!("UUID={ELEMENTARY_ESP_ID}  /boot/efi  vfat  umask=0077  0  0\n/dev/mapper/data-root  /  ext4  noatime,errors=remount-ro  0  0\n/dev/mapper/data-swap  none  swap  defaults  0  0\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        assert!(
+            !v.at(&["storage", "mounts"])
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .any(|m| m.get("target").and_then(Value::as_str) == Some("/boot")),
+            "/boot is the root's"
+        );
+        let l = Layout::from_json(v).unwrap();
+        let args: Vec<String> = ["l.json"]
+            .iter()
+            .chain(extra)
+            .map(ToString::to_string)
+            .collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            },
+        );
+        (b.coded_problems(), plan_text_of(b.stage(Stage::Boot)))
+    };
+    let (p, _) = plan(&[]);
+    let k: Vec<_> = p
+        .iter()
+        .filter(|x| x.code == ProblemCode::KeyNeeded)
+        .collect();
+    assert_eq!(k.len(), 1, "{p:?}");
+    assert_eq!(k[0].str_field("name"), Some("cryptdata"));
+    assert!(
+        k[0].text.contains("GRUB") && k[0].text.contains("--key-file cryptdata=FILE"),
+        "{}",
+        k[0].text
+    );
+    // With --key-file the plan is today's: the key file joins the passphrase.
+    let (p, bt) = plan(&["--key-file", "cryptdata=/root/disk-passphrase"]);
+    assert!(p.is_empty(), "{p:?}");
+    assert!(bt.contains("|| cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin'\n"), "{bt}");
+    assert!(!bt.contains("luksRemoveKey"), "{bt}");
 }
 
 /// A LUKS name bko-holt can't keep a temporary key under (`..`) and a

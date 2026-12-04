@@ -339,7 +339,6 @@ impl Ctx<'_> {
                 });
         }
         let (key, val) = spec.split_once('=')?;
-        let val = val.trim_matches('"');
         // Two devices can hold one filesystem UUID or label (a thin
         // snapshot of an LV, docs/design/qubes.md): the one mounted wins.
         // (Only over an unmounted LV found first: elsewhere the first, as
@@ -360,7 +359,7 @@ impl Ctx<'_> {
                 _ => first,
             }
         };
-        let found = match key {
+        let find = |val: &str| match key {
             "UUID" => pick(&|d: &Dev| d.fs_uuid().is_some_and(|u| u.eq_ignore_ascii_case(val))),
             "LABEL" => pick(&|d: &Dev| d.fs_label().as_deref() == Some(val)),
             "PARTUUID" => self.devs.iter().find(|d| {
@@ -372,6 +371,16 @@ impl Ctx<'_> {
                 .iter()
                 .find(|d| self.partition_label(d).as_deref() == Some(val)),
             _ => None,
+        };
+        // The value as libmount takes it, then as systemd does (tag_value):
+        // where they differ and both name a device, the one mounted, else
+        // libmount's.
+        let (blkid, systemd) = tag_value(val);
+        let a = blkid.and_then(find);
+        let b = (blkid != Some(systemd)).then(|| find(systemd)).flatten();
+        let found = match (a, b) {
+            (Some(a), Some(b)) if !mounted(&a) && mounted(&b) => Some(b),
+            (a, b) => a.or(b),
         };
         found.map(|d| d.b.name.clone())
     }
@@ -386,6 +395,34 @@ impl Ctx<'_> {
                         && self.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str()))
             })
             .collect()
+    }
+}
+
+/// The value of an fstab/crypttab tag (what follows `LABEL=`, `UUID=`,
+/// `PARTUUID=`, `PARTLABEL=`), unquoted as the restored system's two readers
+/// of it do (OG4 H-2, cnames-1): first libmount's (libblkid
+/// `blkid_parse_tag_string`: a value that starts with `"` or `'` is what
+/// lies between it and the last of that same quote, anything after it
+/// dropped; none: no tag, so `None`), then systemd's (fstab-generator and
+/// cryptsetup-generator, fstab-util.c `tag_to_udev_node` -> `unquote(v,
+/// "\"'")`: one matching pair around the whole value dropped, else the
+/// value as it is).  Neither knows an escape, and a quote inside the value,
+/// or at its end only, is the name's own.  The two differ only for a value
+/// that starts with a quote and doesn't end with it.
+fn tag_value(val: &str) -> (Option<&str>, &str) {
+    let b = val.as_bytes();
+    match b.first() {
+        Some(&q @ (b'"' | b'\'')) => {
+            let rest = &val[1..];
+            let blkid = rest.rfind(char::from(q)).map(|i| &rest[..i]);
+            let systemd = if b.len() >= 2 && b[b.len() - 1] == q {
+                &val[1..val.len() - 1]
+            } else {
+                val
+            };
+            (blkid, systemd)
+        }
+        _ => (Some(val), val),
     }
 }
 
@@ -2448,48 +2485,85 @@ mod tests {
         assert_eq!(back.compact(), v.compact());
     }
 
-    /// OG4 C-NAMES, user item (cnames-1): libmount (`blkid_parse_tag_string`)
-    /// takes a tag's value in quotes as what is between its first character
-    /// (" or ') and the last of that same quote, and a value that doesn't
-    /// start with one as it is; systemd's fstab-generator (`unquote`) drops
-    /// one matching pair.  `resolve` trims every " from both ends and none
-    /// of ', so a name that starts or ends with " resolves to another
-    /// partition (x" to x), and one in single quotes to none.
+    /// OG4 C-NAMES, user item cnames-1 = OG4 H-2: libmount
+    /// (`blkid_parse_tag_string`) takes a tag's value in quotes as what is
+    /// between its first character (" or ') and the last of that same quote,
+    /// and a value that doesn't start with one as it is; systemd's
+    /// fstab-generator (`unquote`) drops one matching pair.  `resolve` used
+    /// to trim every " from both ends and none of ', so a name that starts
+    /// or ends with " resolved to another partition (x" to x, debian13-hostile's
+    /// `data, "x"` to none) and one in single quotes to none.  Where the two
+    /// readers differ, the one that names a device is taken.
     #[test]
-    #[ignore = "OG4 user item cnames-1: PARTLABEL=x\" resolves to sda1 (named x), not sda2 (named x\"); PARTLABEL='x' to none, not sda1; patch ~/backotter-work/og4/patches/cnames-1.diff"]
     fn tag_values_unquote_as_libmount_does() {
-        let names = ["x", "x\"", "\"q", "fs"];
+        let names = ["x", "x\"", "\"q", "fs", "it's", "a\\b", "'y", "data, \"x\""];
         let img = named_gpt(8192, &names, &[(4, ext4_labelled("d\""))]);
         let t = crate::testutil::Tree::new("tag-quotes");
         named_disk(&t, "sda", 8, &img, names.len());
-        t.file(
-            "/etc/fstab",
-            [
-                "PARTLABEL=x\" /a ext4 noauto 0 0",
-                "PARTLABEL=\"x\"\" /b ext4 noauto 0 0",
-                "PARTLABEL=\"\"q\" /c ext4 noauto 0 0",
-                "PARTLABEL='x' /d ext4 noauto 0 0",
-                "PARTLABEL=\"x\" /e ext4 noauto 0 0",
-                "LABEL=d\" /f ext4 noauto 0 0",
-                "LABEL='d\"' /g ext4 noauto 0 0",
-                "",
-            ]
-            .join("\n"),
-        );
+        let lines: [(&str, Option<&str>); 17] = [
+            ("PARTLABEL=x\"", Some("sda2")),
+            ("PARTLABEL=\"x\"\"", Some("sda2")),
+            ("PARTLABEL=\"\"q\"", Some("sda3")),
+            ("PARTLABEL='x'", Some("sda1")),
+            ("PARTLABEL=\"x\"", Some("sda1")),
+            ("LABEL=d\"", Some("sda4")),
+            ("LABEL='d\"'", Some("sda4")),
+            // A single quote inside, unquoted or in double quotes.
+            ("PARTLABEL=it's", Some("sda5")),
+            ("PARTLABEL=\"it's\"", Some("sda5")),
+            // A backslash is itself (no escapes), quoted either way.
+            ("PARTLABEL=a\\b", Some("sda6")),
+            ("PARTLABEL='a\\b'", Some("sda6")),
+            ("PARTLABEL=\"a\\b\"", Some("sda6")),
+            // libmount: no closing ' (no tag); systemd: as it is.
+            ("PARTLABEL='y", Some("sda7")),
+            // libmount: x (after its last " dropped); systemd: as it is.
+            ("PARTLABEL=\"x\"y", Some("sda1")),
+            // debian13-hostile's /data, bare (fstab's \040) and quoted.
+            ("PARTLABEL=data,\\040\"x\"", Some("sda8")),
+            ("PARTLABEL=\"data,\\040\"x\"\"", Some("sda8")),
+            // A lone quote names nothing.
+            ("PARTLABEL=\"", None),
+        ];
+        let fstab: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, (spec, _))| format!("{spec} /m{i} ext4 noauto 0 0\n"))
+            .collect();
+        let fstab = fstab.concat();
+        t.file("/etc/fstab", &fstab);
         t.file("/proc/self/mountinfo", "");
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
-        let to = |i: usize| {
-            v.at(&["storage", "fstab", &i.to_string(), "resolves_to"])
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        let got: Vec<Option<String>> = (0..7).map(to).collect();
-        let want = ["sda2", "sda2", "sda3", "sda1", "sda1", "sda4", "sda4"];
-        assert_eq!(
-            got,
-            want.iter().map(|w| Some(w.to_string())).collect::<Vec<_>>()
-        );
+        for (i, (spec, want)) in lines.iter().enumerate() {
+            let got = v
+                .at(&["storage", "fstab", &i.to_string(), "resolves_to"])
+                .and_then(Value::as_str);
+            assert_eq!(got, *want, "{spec}");
+        }
+    }
+
+    /// The two readers' values of a tag (`tag_value`).
+    #[test]
+    fn tag_value_is_libmounts_and_systemds() {
+        for (val, blkid, systemd) in [
+            ("x", Some("x"), "x"),
+            ("x\"", Some("x\""), "x\""),
+            ("\"x\"", Some("x"), "x"),
+            ("'x'", Some("x"), "x"),
+            ("\"x'", None, "\"x'"),
+            ("\"a\"b\"", Some("a\"b"), "a\"b"),
+            ("\"a\"b", Some("a"), "\"a\"b"),
+            ("'it's'", Some("it's"), "it's"),
+            ("\"\"", Some(""), ""),
+            ("\"", None, "\""),
+            ("'", None, "'"),
+            ("", Some(""), ""),
+            ("\"é\"", Some("é"), "é"),
+            ("a\\\"", Some("a\\\""), "a\\\""),
+        ] {
+            assert_eq!(tag_value(val), (blkid, systemd), "{val:?}");
+        }
     }
 
     /// OG4 C-NAMES: two GPT partitions of one name and two filesystems of

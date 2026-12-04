@@ -2777,6 +2777,244 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         );
     }
 
+    fn run_at(root: &str) -> Run<'_> {
+        Run {
+            t: root,
+            log: String::new(),
+            errors: vec![],
+        }
+    }
+
+    /// An image's file list has the new type's module, or names a kernel
+    /// (its first lib/modules/K) whose modules.builtin in the target has it
+    /// (/usr/lib/modules or /lib/modules); else it's an error naming the
+    /// kernel when the list gave one.
+    #[test]
+    fn module_in_the_image_or_built_into_its_kernel() {
+        let t = crate::testutil::TempDir::new("rewrite-module-in");
+        let root = t.path().to_string_lossy().into_owned();
+        for (dir, k) in [
+            ("usr/lib/modules", "6.12.9-arch1"),
+            ("lib/modules", "6.1.0-44"),
+        ] {
+            std::fs::create_dir_all(format!("{root}/{dir}/{k}")).unwrap();
+            std::fs::write(
+                format!("{root}/{dir}/{k}/modules.builtin"),
+                "kernel/fs/ext4/ext4.ko\nkernel/fs/xfs/xfs.ko\n",
+            )
+            .unwrap();
+        }
+        // A modules.builtin that is a link leading out of the target isn't
+        // read: the kernel's own is not known.
+        std::fs::create_dir_all(format!("{root}/lib/modules/6.6.6")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../../../../../../etc/hosts",
+            format!("{root}/lib/modules/6.6.6/modules.builtin"),
+        )
+        .unwrap();
+        let c = change(); // btrfs to xfs
+        let mut run = run_at(&root);
+        run.module_in(
+            "/boot/initramfs-linux.img",
+            "usr/lib/modules/6.12.9-arch1/kernel/fs/btrfs/btrfs.ko.zst\nusr/lib/modules/6.12.9-arch1/kernel/fs/xfs/xfs.ko.zst\n",
+            &c,
+        );
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            run.log,
+            "bko-holt rewrite: /boot/initramfs-linux.img has kernel/fs/xfs/xfs.ko\n"
+        );
+        for (k, list) in [
+            (
+                "6.12.9-arch1",
+                "usr/lib/modules/6.12.9-arch1/kernel/fs/btrfs/btrfs.ko.zst\n",
+            ),
+            ("6.1.0-44", "./lib/modules/6.1.0-44/modules.dep\n"),
+        ] {
+            let mut run = run_at(&root);
+            run.module_in("/boot/initrd.img", list, &c);
+            assert!(run.errors.is_empty(), "{k}: {:?}", run.errors);
+            assert_eq!(
+                run.log,
+                format!("bko-holt rewrite: /boot/initrd.img: xfs is built into {k}\n")
+            );
+        }
+        let to_f2fs = Change {
+            to: "f2fs".into(),
+            ..change()
+        };
+        for (list, kernel) in [
+            (
+                "usr/lib/modules/6.12.9-arch1/kernel/fs/xfs/xfs.ko.zst\n",
+                " (6.12.9-arch1)",
+            ),
+            ("lib/modules/6.6.6/kernel/fs/xfs/xfs.ko\n", " (6.6.6)"),
+            ("lib/modules/9.9.9/kernel/fs/xfs/xfs.ko\n", " (9.9.9)"),
+            ("etc/fstab\nlib/modules//x\n", ""),
+        ] {
+            let mut run = run_at(&root);
+            run.module_in("/boot/initrd.img", list, &to_f2fs);
+            assert!(run.log.is_empty(), "{}", run.log);
+            assert_eq!(
+                run.errors,
+                [format!(
+                    "/boot/initrd.img has no f2fs module, and its kernel{kernel} doesn't have it built in"
+                )]
+            );
+        }
+    }
+
+    /// Slackware's initrd check, up to reading the images: only a
+    /// reformatted / is checked; mkinitrd's with a microcode archive in
+    /// front (-P) isn't; no image is an error (geninitrd's: mkinitrd's -o
+    /// is always read, there or not).  The images are mkinitrd's
+    /// -o (a path inside the target only), /boot's initrd.gz and
+    /// initrd-VERSION.img, and the ESPs' EFI/DIR/initrd.gz copies; each one
+    /// found is read (here, with no /bin/sh in the target, each fails).
+    #[test]
+    fn slackware_initrd_images_to_check() {
+        let t = crate::testutil::TempDir::new("rewrite-slackware-initrd");
+        let root = t.path().to_string_lossy().into_owned();
+        let to_ext4 = Change {
+            from: "xfs".into(),
+            to: "ext4".into(),
+            folded: vec![],
+            ..change()
+        };
+        let layout = |generator: &str, extra: &str| {
+            crate::json::parse(&format!(
+                r#"{{"boot": {{"initramfs": {{"generator": "{generator}"{extra}}}, "esps": [{{"mounted_at": "/boot/efi"}}, {{"mounted_at": "../../esp"}}]}}}}"#
+            ))
+            .unwrap()
+        };
+        let home = Change {
+            mount: "/home".into(),
+            ..to_ext4.clone()
+        };
+        let mut run = run_at(&root);
+        run.check_initramfs(&home, &layout("mkinitrd", ""));
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            run.log,
+            "bko-holt rewrite: mkinitrd's initrd mounts / only; not checked for /home\n"
+        );
+        let mut run = run_at(&root);
+        run.check_initramfs(
+            &to_ext4,
+            &layout(
+                "mkinitrd",
+                r#", "mkinitrd": {"command_line": "mkinitrd -c -k 6.12.9 -f ext4 -r /dev/sda2 -P /boot/intel-ucode.cpio -o /boot/initrd.gz"}"#,
+            ),
+        );
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert!(
+            run.log
+                .contains("microcode archive in front (-P); not checked"),
+            "{}",
+            run.log
+        );
+        let mut run = run_at(&root);
+        run.check_initramfs(&to_ext4, &layout("geninitrd", ""));
+        assert!(run.log.is_empty(), "{}", run.log);
+        assert_eq!(
+            run.errors,
+            ["no geninitrd initrd image found under /boot or the ESP to check"]
+        );
+        // mkinitrd's -o is read whether or not it's there: one error, for it.
+        let mut run = run_at(&root);
+        run.check_initramfs(&to_ext4, &layout("mkinitrd", ""));
+        assert!(run.log.is_empty(), "{}", run.log);
+        assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with("/boot/initrd.gz: ") || run.errors[0].starts_with("chroot "),
+            "{:?}",
+            run.errors
+        );
+        std::fs::create_dir_all(format!("{root}/boot/efi/EFI/Slackware")).unwrap();
+        std::fs::create_dir_all(format!("{root}/boot/efi/EFI/BOOT")).unwrap();
+        for f in [
+            "boot/initrd.gz",
+            "boot/initrd-6.12.9.img",
+            "boot/initrd-6.12.9.img.bak",
+            "boot/initrd-tree.img.d",
+            "boot/vmlinuz-6.12.9",
+            "boot/efi/EFI/Slackware/initrd.gz",
+            "boot/efi/EFI/Slackware/vmlinuz",
+            "boot/my-initrd.gz",
+        ] {
+            std::fs::write(format!("{root}/{f}"), "x").unwrap();
+        }
+        // mkinitrd's -o, here the default /boot/initrd.gz, is listed once;
+        // geninitrd's images are found the same way.
+        for (g, extra) in [
+            ("mkinitrd", ""),
+            ("mkinitrd", r#", "mkinitrd": {"output": "/boot/initrd.gz"}"#),
+            (
+                "mkinitrd",
+                r#", "mkinitrd": {"output": "../../outside.gz"}"#,
+            ),
+            ("geninitrd", ""),
+        ] {
+            let mut run = run_at(&root);
+            run.check_initramfs(&to_ext4, &layout(g, extra));
+            assert_eq!(run.errors.len(), 3, "{g}{extra}: {:?}", run.errors);
+            for e in &run.errors {
+                assert!(
+                    e.starts_with("/boot/initrd.gz: ")
+                        || e.starts_with("/boot/initrd-6.12.9.img: ")
+                        || e.starts_with("/boot/efi/EFI/Slackware/initrd.gz: ")
+                        || e.starts_with("chroot "),
+                    "{e}"
+                );
+                assert!(!e.contains("outside") && !e.contains("my-initrd"), "{e}");
+            }
+        }
+    }
+
+    /// Red Hat's mkinitrd: each kernel whose image load made again must have
+    /// it in /boot to read; one that isn't there is an error, and the device
+    /// / is on (not a mount here) is logged as not known.
+    #[test]
+    fn mkinitrd_rh_images_must_be_there() {
+        let t = crate::testutil::TempDir::new("rewrite-mkinitrd-rh-there");
+        let root = t.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(format!("{root}/boot")).unwrap();
+        std::fs::write(format!("{root}/boot/initrd-6.18.64-pclos1.img"), "i").unwrap();
+        std::fs::create_dir_all(format!("{root}/boot/initrd-6.18.70-pclos1.img")).unwrap();
+        let layout = crate::json::parse(r#"{"boot": {"initramfs": {"generator": "mkinitrd-rh", "mkinitrd_rh": {"images": [{"kernel": "6.18.64-pclos1", "made_by": "nash"}, {"kernel": "6.18.70-pclos1", "made_by": "nash"}, {"kernel": "6.18.71-pclos1", "made_by": "nash"}, {"kernel": "6.18.72-pclos1", "made_by": "nash"}]}}, "kernels": {"installed": [{"version": "6.18.64-pclos1", "modules_installed": true}, {"version": "6.18.70-pclos1", "modules_installed": true}, {"version": "6.18.71-pclos1", "modules_installed": true}, {"version": "6.18.72-pclos1", "modules_installed": false}]}}}"#).unwrap();
+        let to_ext4 = Change {
+            from: "xfs".into(),
+            to: "ext4".into(),
+            folded: vec![],
+            ..change()
+        };
+        let mut run = run_at(&root);
+        run.check_initramfs(&to_ext4, &layout);
+        assert!(
+            run.log.contains(
+                "bko-holt rewrite: / is on a device that isn't known here, whose drivers are not known\n"
+            ),
+            "{}",
+            run.log
+        );
+        // 64 is there (and can't be read here); 70 is a directory, 71 isn't
+        // there; 72 has no modules, so load didn't make its image again.
+        assert_eq!(run.errors.len(), 3, "{:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with("/boot/initrd-6.18.64-pclos1.img: ")
+                || run.errors[0].starts_with("chroot "),
+            "{:?}",
+            run.errors
+        );
+        assert_eq!(
+            run.errors[1..],
+            [
+                "/boot/initrd-6.18.70-pclos1.img: not there, or not a file, to check",
+                "/boot/initrd-6.18.71-pclos1.img: not there, or not a file, to check"
+            ]
+        );
+    }
+
     /// An edited file is written in place: the same inode, so the
     /// restore's owner, mode, ACLs, `SELinux` label and other xattrs stay;
     /// its mode doesn't depend on the umask.

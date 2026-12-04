@@ -748,4 +748,47 @@ mod tests {
         );
         assert_eq!(glabel(&crate::bytes::MemSource(vec![0u8; 8192])), None);
     }
+
+    /// The system's os-release when it has one; else one made from uname:
+    /// the lower-case system name, the release's leading number as
+    /// `VERSION_ID`, and both whole as `PRETTY_NAME`.  No uname -s, no
+    /// os-release at all.
+    #[test]
+    fn os_release_from_uname() {
+        let t = crate::testutil::Tree::new("other-osrel");
+        let sys = Sys::new(
+            t.root(),
+            Box::new(
+                crate::sys::FakeRunner::default()
+                    .with("uname -s", "NetBSD\n")
+                    .with("uname -r", "11.0_STABLE\n"),
+            ),
+            true,
+        );
+        let o = os_release(&sys).unwrap();
+        assert_eq!(o.get("ID"), Some("netbsd"));
+        assert_eq!(o.get("VERSION_ID"), Some("11.0"));
+        assert_eq!(o.get("PRETTY_NAME"), Some("NetBSD 11.0_STABLE"));
+        let no_release = Sys::new(
+            t.root(),
+            Box::new(crate::sys::FakeRunner::default().with("uname -s", "Haiku\n")),
+            true,
+        );
+        let o = os_release(&no_release).unwrap();
+        assert_eq!(o.get("ID"), Some("haiku"));
+        assert_eq!(o.get("VERSION_ID"), Some(""));
+        assert_eq!(o.get("PRETTY_NAME"), Some("Haiku "));
+        assert!(
+            os_release(&Sys::new(
+                t.root(),
+                Box::new(crate::sys::FakeRunner::default()),
+                true
+            ))
+            .is_none()
+        );
+        t.file("/usr/lib/os-release", "ID=omnios\nVERSION_ID=r151058\n");
+        let o = os_release(&sys).unwrap();
+        assert_eq!(o.get("ID"), Some("omnios"));
+        assert_eq!(o.get("VERSION_ID"), Some("r151058"));
+    }
 }

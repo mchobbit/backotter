@@ -273,4 +273,19 @@ mod tests {
         assert_eq!(o.last(), Some(&"/mnt/bko-target/run/mnt/data"));
         assert!(!o.contains(&"/mnt/bko-target2"));
     }
+
+    /// The subcommand: its usage, and a TARGET nothing is mounted at or
+    /// under (read from this process's own mountinfo), which it leaves
+    /// alone and says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_subcommand_on_a_tree_with_nothing_mounted() {
+        assert_eq!(main(&[]), 2);
+        assert_eq!(main(&["a".into(), "b".into()]), 2);
+        let t = crate::testutil::TempDir::new("umount-tree-none");
+        assert_eq!(
+            main(&[t.path().join("t").to_string_lossy().into_owned()]),
+            0
+        );
+    }
 }

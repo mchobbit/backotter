@@ -1767,6 +1767,126 @@ fn luks_headers_fetches_what_load_reads() {
     assert!(o.status.success() && out(&o).starts_with("Usage: bko-holt luks-headers"));
 }
 
+/// `bko-holt luks-headers`'s refusals of its arguments and its layout,
+/// each before any archiver runs or DIR is made: an unknown flag, a flag
+/// given twice or without its value, not two positionals, no --repo; a
+/// layout that isn't JSON, one load refuses, and one with nothing for the
+/// headers to come from.  A layout that kept no LUKS2 header fetches
+/// nothing, and says so in text mode.
+#[test]
+fn luks_headers_refuses_its_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new("json-cli-luks-args");
+    let k = t.p("/k");
+    std::fs::create_dir(&k).unwrap();
+    std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = |n: &str| k.join(n).to_string_lossy().into_owned();
+    std::fs::write(path("pw"), "repository password").unwrap();
+    std::fs::set_permissions(path("pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    // An archiver that must never run here.
+    let arch = t.p("/rustic-bko");
+    std::fs::write(
+        &arch,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", t.p("/ran").display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let arch = arch.to_string_lossy().into_owned();
+    let layout = path("layout.json");
+    std::fs::write(&layout, LAYOUT).unwrap();
+    let (pw, h) = (path("pw"), path("h"));
+    let base = |extra: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = ["luks-headers", "--archiver", &arch, "--json"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        a.extend(extra.iter().map(ToString::to_string));
+        a
+    };
+    let go = |a: Vec<String>| {
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        run(&a, &[], None)
+    };
+    for (extra, says) in [
+        (
+            vec![&layout as &str, &h, "--repo", "/srv/r", "--frob"],
+            "unknown argument \"--frob\"",
+        ),
+        (
+            vec![&layout, &h, "--repo", "/srv/r", "--repo", "/srv/q"],
+            "--repo is given twice",
+        ),
+        (
+            vec![&layout, &h, "--password-file"],
+            "--password-file needs a value",
+        ),
+        (
+            vec![&layout, "--repo", "/srv/r", "--password-file", &pw],
+            "give the layout and the directory",
+        ),
+        (
+            vec![&layout, &h, &h, "--repo", "/srv/r"],
+            "give the layout and the directory",
+        ),
+        (vec![&layout, &h, "--password-file", &pw], "--repo REPO"),
+    ] {
+        let v = assert_error(&go(base(&extra)), 2, "bad_args");
+        assert!(
+            v.get_str("text").unwrap().contains(says),
+            "{extra:?}: {}",
+            v.pretty()
+        );
+    }
+    let with =
+        |layout: &str, dir: &str| base(&[layout, dir, "--repo", "/srv/r", "--password-file", &pw]);
+    std::fs::write(path("not.json"), "{\"format\": ").unwrap();
+    assert_error(
+        &go(with(&path("not.json"), &path("h1"))),
+        1,
+        "layout_not_json",
+    );
+    std::fs::write(path("other.json"), r#"{"format": "something else"}"#).unwrap();
+    assert_error(
+        &go(with(&path("other.json"), &path("h1"))),
+        1,
+        "layout_refused",
+    );
+    // A header with no file in the backup to come from.
+    let mut v = json::parse(LAYOUT).unwrap();
+    v.put(
+        "storage",
+        json::parse(&format!(
+            r#"{{"disks": {}, "fstab": [], "luks_headers": [{{"device": "vda1", "file": "../../etc/shadow", "bytes": 16, "sha256": "{}"}}]}}"#,
+            v.at(&["storage", "disks"]).unwrap().compact(),
+            "0".repeat(64)
+        ))
+        .unwrap(),
+    );
+    std::fs::write(path("bad-header.json"), v.pretty()).unwrap();
+    assert_error(
+        &go(with(&path("bad-header.json"), &path("h1"))),
+        1,
+        "layout_refused",
+    );
+    for d in ["h", "h1"] {
+        assert!(!k.join(d).exists(), "{d}");
+    }
+    assert!(!t.p("/ran").exists());
+    // No LUKS2 header kept: nothing fetched, an empty DIR, and text mode
+    // says so.
+    let a: Vec<String> = with(&layout, &path("h4"))
+        .into_iter()
+        .filter(|x| x != "--json")
+        .collect();
+    let o = go(a);
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    assert_eq!(
+        out(&o),
+        format!("{layout} kept no LUKS2 header: {} is empty\n", path("h4"))
+    );
+    assert!(!t.p("/ran").exists());
+}
+
 /// `bko-holt snapshot-layout OUT --repo REPO --password-file FILE
 /// --snapshot ID --install-id ID --json` (open question 15): the layout a
 /// snapshot's own system.json carries, read by the archiver's dump of

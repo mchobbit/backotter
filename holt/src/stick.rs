@@ -3548,6 +3548,197 @@ mod tests {
             Some("usb_0_0")
         );
     }
+    fn sys_answering(answers: &[(&str, &str)]) -> Sys {
+        let mut r = crate::sys::FakeRunner::default();
+        for (k, v) in answers {
+            r = r.with(k, v);
+        }
+        Sys::new(Tree::new("stick").root(), Box::new(r), true)
+    }
+
+    /// The device each system mounts its root on (Haiku: /boot), as it
+    /// tells it: Haiku's df, NetBSD's kern.root_device, OpenBSD's mount (a
+    /// DUID beside the name left off), the others' mount -p.  None when the
+    /// tool doesn't answer or names no root.
+    #[test]
+    fn root_devices_as_each_system_tells_them() {
+        let haiku = sys_answering(&[(
+            "df",
+            "Volume\n Type Total Free Flags Used% Device\n/boot\n bfs 1.0 GiB 0.5 GiB QAM-P-W 50% /dev/disk/usb/0/0/0\n",
+        )]);
+        assert_eq!(
+            root_spec(&haiku, Family::Haiku),
+            Some(("/boot", "/dev/disk/usb/0/0/0".to_string()))
+        );
+        let nb = sys_answering(&[("sysctl -n kern.root_device", "dk3\n")]);
+        assert_eq!(
+            root_spec(&nb, Family::NetBsd),
+            Some(("/", "/dev/dk3".to_string()))
+        );
+        let ob = sys_answering(&[(
+            "mount",
+            "/dev/sd1e (1a4a1728e6a303a2.e) on /home type ffs (rw, local)\n/dev/sd1a (1a4a1728e6a303a2.a) on / type ffs (rw, local, wxallowed)\n",
+        )]);
+        assert_eq!(
+            root_spec(&ob, Family::OpenBsd),
+            Some(("/", "/dev/sd1a".to_string()))
+        );
+        let mp = "/dev/ufs/BKOROOT\t/\tufs\trw\t1 1\ndevfs\t/dev\tdevfs\trw\t0 0\n";
+        for fam in [Family::FreeBsd, Family::DragonFly, Family::Illumos] {
+            let sys = sys_answering(&[("mount -p", mp)]);
+            assert_eq!(
+                root_spec(&sys, fam),
+                Some(("/", "/dev/ufs/BKOROOT".to_string())),
+                "{fam:?}"
+            );
+        }
+        let none = sys_answering(&[
+            ("sysctl -n kern.root_device", "\n"),
+            ("mount -p", "devfs\t/dev\tdevfs\trw\t0 0\n"),
+            ("mount", "/dev/sd1e on /home type ffs (local)\n"),
+            ("df", "Volume\n Type Total Free Flags Used% Device\n"),
+        ]);
+        for fam in [
+            Family::Haiku,
+            Family::NetBsd,
+            Family::OpenBsd,
+            Family::FreeBsd,
+            Family::DragonFly,
+        ] {
+            assert_eq!(root_spec(&none, fam), None, "{fam:?}");
+            assert_eq!(root_spec(&sys_answering(&[]), fam), None, "{fam:?}");
+        }
+    }
+
+    /// `DragonFly`'s devfs aliases (part-by-label, serno): the disk the
+    /// link leads to; an alias that isn't a link, or whose device number is
+    /// none (here a plain file), is on no disk; a raw device (/dev/rsd0c)
+    /// is its disk's.
+    #[test]
+    fn dragonfly_aliases_and_raw_names() {
+        let t = Tree::new("stick-dfly");
+        t.symlink("/dev/part-by-label/ROOT", "../vbd1s1d");
+        t.symlink("/dev/serno/QM00001.s1d", "/dev/vbd0s1d");
+        t.symlink("/dev/part-by-label/ELSEWHERE", "../ad9s1a");
+        t.file("/dev/part-by-uuid/f00", "");
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let disks: Vec<RawDisk> = ["vbd0", "vbd1"]
+            .iter()
+            .map(|n| RawDisk {
+                name: n.to_string(),
+                path: format!("/dev/{n}"),
+                size: 0,
+                sector: 512,
+                model: None,
+                serial: None,
+            })
+            .collect();
+        let of = |spec: &str| disk_of(&sys, Family::DragonFly, spec, &disks);
+        assert_eq!(of("/dev/vbd0s1a").as_deref(), Some("vbd0"));
+        assert_eq!(of("/dev/part-by-label/ROOT").as_deref(), Some("vbd1"));
+        assert_eq!(of("/dev/serno/QM00001.s1d").as_deref(), Some("vbd0"));
+        assert_eq!(of("/dev/part-by-label/ELSEWHERE"), None);
+        assert_eq!(of("/dev/part-by-uuid/f00"), None);
+        assert_eq!(of("/dev/part-by-uuid/gone"), None);
+        assert_eq!(
+            disk_of(&sys, Family::OpenBsd, "/dev/rvbd1c", &disks).as_deref(),
+            Some("vbd1")
+        );
+        assert!(inside(Family::NetBsd, "vbd0", "vbd0"));
+        assert!(!inside(Family::NetBsd, "vbd0ab", "vbd0"));
+        assert!(!inside(Family::FreeBsd, "vbd0x1", "vbd0"));
+        assert!(!inside(Family::FreeBsd, "vbd0s", "vbd0"));
+    }
+
+    /// The stick's partition N as each system names its device: `FreeBSD`'s
+    /// p or s by the table, `DragonFly`'s slice, Haiku's partition
+    /// directory, illumos's slice (one less), NetBSD's wedge starting where
+    /// the partition does, OpenBSD's msdos disklabel partition there; Redox
+    /// and Genode name none, nor NetBSD or OpenBSD with no such wedge or
+    /// label partition.
+    #[test]
+    fn partition_devices_as_each_system_names_them() {
+        use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+        let mut mbr = vec![0u8; 1 << 20];
+        mbr_entry(&mut mbr[..512], 0, 0x80, 0x0c, 64, 1024);
+        let mbr_t = crate::parttable::read_table(&crate::bytes::MemSource(mbr), 512).unwrap();
+        let mut gpt = vec![0u8; 1 << 20];
+        write_gpt(
+            &mut gpt,
+            512,
+            &GptSpec {
+                disk_guid: "11111111-2222-3333-4444-555555555555",
+                parts: vec![(
+                    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                    "66666666-7777-8888-9999-000000000000",
+                    64,
+                    1087,
+                    0,
+                    "BKO",
+                )],
+            },
+        );
+        let gpt_t = crate::parttable::read_table(&crate::bytes::MemSource(gpt), 512).unwrap();
+        let disk = |n: &str| RawDisk {
+            name: n.to_string(),
+            path: format!("/dev/{n}"),
+            size: 1 << 20,
+            sector: 512,
+            model: None,
+            serial: None,
+        };
+        let start = 64 * 512;
+        let quiet = sys_answering(&[]);
+        let pd = |sys: &Sys, fam: Family, d: &str, n: u32, t: &crate::parttable::Table| {
+            part_dev(sys, fam, &disk(d), n, start, t)
+        };
+        assert_eq!(
+            pd(&quiet, Family::FreeBsd, "da1", 1, &gpt_t).as_deref(),
+            Some("/dev/da1p1")
+        );
+        assert_eq!(
+            pd(&quiet, Family::FreeBsd, "da1", 1, &mbr_t).as_deref(),
+            Some("/dev/da1s1")
+        );
+        assert_eq!(
+            pd(&quiet, Family::DragonFly, "da8", 2, &mbr_t).as_deref(),
+            Some("/dev/da8s2")
+        );
+        assert_eq!(
+            pd(&quiet, Family::Haiku, "usb_0_0", 2, &mbr_t).as_deref(),
+            Some("/dev/disk/usb/0/0/1")
+        );
+        assert_eq!(
+            pd(&quiet, Family::Illumos, "c2t0d0", 1, &gpt_t).as_deref(),
+            Some("/dev/dsk/c2t0d0s0")
+        );
+        let nb = sys_answering(&[(
+            "dkctl sd1 listwedges",
+            "/dev/rsd1: 2 wedges:\ndk4: BKOROOT, 9000 blocks at 2048, type: ffs\ndk5: BKO, 1024 blocks at 64, type: msdos\n",
+        )]);
+        assert_eq!(
+            pd(&nb, Family::NetBsd, "sd1", 1, &mbr_t).as_deref(),
+            Some("/dev/dk5")
+        );
+        assert_eq!(pd(&quiet, Family::NetBsd, "sd1", 1, &mbr_t), None);
+        let label = |fstype: &str| {
+            format!(
+                "# /dev/rsd1c:\nduid: 1a4a1728e6a303a2\nbytes/sector: 512\ntotal sectors: 2048\n\n16 partitions:\n#                size           offset  fstype [fsize bsize   cpg]\n  a:              900             1100  4.2BSD   2048 16384 12960\n  c:             2048                0  unused\n  i:             1024               64  {fstype}\n"
+            )
+        };
+        let ob = sys_answering(&[("disklabel sd1", &label("MSDOS"))]);
+        assert_eq!(
+            pd(&ob, Family::OpenBsd, "sd1", 1, &mbr_t).as_deref(),
+            Some("/dev/sd1i")
+        );
+        let ob_ffs = sys_answering(&[("disklabel sd1", &label("4.2BSD"))]);
+        assert_eq!(pd(&ob_ffs, Family::OpenBsd, "sd1", 1, &mbr_t), None);
+        assert_eq!(pd(&quiet, Family::OpenBsd, "sd1", 1, &mbr_t), None);
+        for fam in [Family::Redox, Family::Genode] {
+            assert_eq!(pd(&quiet, fam, "disk0", 1, &gpt_t), None, "{fam:?}");
+        }
+    }
+
     // ---- --copy (open question 8) ----
 
     fn private_dir() -> crate::testutil::TempDir {

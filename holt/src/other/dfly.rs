@@ -370,4 +370,233 @@ mod tests {
             }]
         );
     }
+
+    /// The `DragonFly` image the report tests read: an 8 MiB disk, one MBR
+    /// slice (type 0x6c) from 1 MiB, its disklabel64's data base 32 KiB in,
+    /// with UFS at a (/boot), swap at b and HAMMER2 at d (the root's PFS).
+    fn dfly_disk() -> Vec<u8> {
+        use crate::parttable::build::mbr_entry;
+        let mut img = vec![0u8; 8 << 20];
+        mbr_entry(&mut img[..512], 0, 0x80, 0x6c, 2048, 14336);
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        let base = (1 << 20) + 0x8000;
+        let ufs = probe::ufs::sample::image("");
+        img[base..base + ufs.len()].copy_from_slice(&ufs);
+        let h2 = probe::hammer2::sample::image();
+        let d = base + 1152 * 1024;
+        img[d..d + h2.len()].copy_from_slice(&h2);
+        img
+    }
+
+    const LABEL64: &str = "# /dev/vbd0s1:\ndiskid: 4214edb6-d687-11f1-a493-010000000000\npartitions data base: 0x000000008000\ndisplay block size: 1024\n\n16 partitions:\n#          size     offset    fstype   fsuuid\n  a:        128          0    4.2BSD\n  b:       1024        128      swap\n  d:       2048       1152   HAMMER2\n  e:          8 18014398509481983    4.2BSD\n";
+
+    fn dfly_sys(t: &crate::testutil::Tree, runner: crate::sys::FakeRunner) -> Sys {
+        t.file("/dev/vbd0", dfly_disk());
+        t.file("/etc/fstab", "vbd0s1d@ROOT\t/\thammer2\trw\t1\t1\n/dev/vbd0s1a\t/boot\tufs\trw\t2\t2\n/dev/vbd0s1b\tnone\tswap\tsw\t0\t0\n");
+        t.file("/boot/loader.conf", "autoboot_delay=\"3\"\n");
+        let runner = runner
+            .with("hostname", "dfly6\n")
+            .with("sysctl -n kern.disks", "cd0 vbd0 md0 vn1\n")
+            .with(
+                "diskinfo /dev/vbd0",
+                "/dev/vbd0        blksize=512  offset=0x000000000000 size=0x000000800000 8.00 MB\n",
+            )
+            .with(
+                "mount -p",
+                "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\ndevfs\t/dev\tdevfs\trw,nosymfollow\t0 0\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\n",
+            )
+            .with("disklabel64 -r vbd0s1", LABEL64)
+            .with(
+                "swapctl -l",
+                "Device          512-blocks     Used    Avail Capacity  Priority\n/dev/vbd0s1b       2048        0     2048     0%    0\n",
+            );
+        Sys::new(t.root(), Box::new(runner), true)
+    }
+
+    /// `DragonFly`'s whole report off a disk image and its tools' answers:
+    /// the disk (CD, memory and vnode disks left out), the slice, the
+    /// disklabel64's partitions found inside it at the label's data base
+    /// with their contents, UFS's newfs from dumpfs -m, HAMMER2's PFS names
+    /// from where it's mounted, the mounts, fstab and swap tied to their
+    /// partitions, and the label's text kept for load.
+    #[test]
+    fn report_of_a_dragonfly_disk() {
+        let t = crate::testutil::Tree::new("dfly-report");
+        let runner = crate::sys::FakeRunner::default()
+            .with(
+                "dumpfs -m /dev/vbd0s1a",
+                "# newfs command for /dev/vbd0s1a (/dev/vbd0s1a)\nnewfs -b 32768 -f 4096 -m 8 -o time -s 256 /dev/vbd0s1a\n",
+            )
+            .with(
+                "hammer2 pfs-list /",
+                "Type        ClusterId (pfs_clid)                 Label\nMASTER      9a6ba7c6-d687-11f1-a493-010000000000 LOCAL\nMASTER      9a6ba7c6-d687-11f1-a493-010000000001 ROOT\n",
+            );
+        let sys = dfly_sys(&t, runner);
+        let v = report(&sys, Family::DragonFly, None, "2026-12-04T00:00:00Z");
+        let at = |p: &[&str]| v.at(p).cloned();
+        let s = |p: &[&str]| at(p).and_then(|x| x.as_str().map(str::to_string));
+        let u = |p: &[&str]| at(p).and_then(|x| x.as_u64());
+        assert_eq!(s(&["host", "hostname"]).as_deref(), Some("dfly6"));
+        assert_eq!(s(&["firmware", "mode"]).as_deref(), Some("bios"));
+        assert_eq!(s(&["boot", "loader", "name"]).as_deref(), Some("dragonfly"));
+        assert_eq!(
+            s(&["boot", "loader_conf"]).as_deref(),
+            Some("autoboot_delay=\"3\"\n")
+        );
+        let disks = at(&["storage", "disks"]).unwrap();
+        assert_eq!(disks.as_array().map(Vec::len), Some(1), "{disks:?}");
+        assert_eq!(
+            s(&["storage", "disks", "0", "name"]).as_deref(),
+            Some("vbd0")
+        );
+        assert_eq!(u(&["storage", "disks", "0", "size_bytes"]), Some(8 << 20));
+        // The slice, and the label's text as disklabel64 -r printed it.
+        assert_eq!(
+            s(&["storage", "disks", "0", "partitions", "0", "name"]).as_deref(),
+            Some("vbd0s1")
+        );
+        assert_eq!(
+            u(&["storage", "disks", "0", "disklabels64", "0", "slice"]),
+            Some(1)
+        );
+        assert_eq!(
+            s(&["storage", "disks", "0", "disklabels64", "0", "text"]).as_deref(),
+            Some(LABEL64)
+        );
+        // The label's partitions: a, b and d; e, whose offset is past 64
+        // bits once in bytes, is warned of and left out.
+        let lp = |i: &str, k: &str| at(&["storage", "disks", "0", "label_partitions", i, k]);
+        let names: Vec<String> = at(&["storage", "disks", "0", "label_partitions"])
+            .and_then(|a| a.as_array().cloned())
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(names, ["vbd0s1a", "vbd0s1b", "vbd0s1d"]);
+        assert!(
+            sys.warnings()
+                .iter()
+                .any(|w| w.contains("vbd0s1e") && w.contains("64 bits")),
+            "{:?}",
+            sys.warnings()
+        );
+        let base = (1u64 << 20) + 0x8000;
+        assert_eq!(lp("0", "start_bytes").and_then(|x| x.as_u64()), Some(base));
+        assert_eq!(
+            lp("0", "size_bytes").and_then(|x| x.as_u64()),
+            Some(128 * 1024)
+        );
+        assert_eq!(lp("0", "slice").and_then(|x| x.as_u64()), Some(1));
+        assert_eq!(
+            lp("0", "content")
+                .and_then(|c| c.get("type").and_then(Value::as_str).map(str::to_string))
+                .as_deref(),
+            Some("ufs")
+        );
+        assert_eq!(
+            lp("0", "newfs")
+                .and_then(|x| x.as_str().map(str::to_string))
+                .as_deref(),
+            Some("newfs -b 32768 -f 4096 -m 8 -o time -s 256 DEVICE")
+        );
+        assert_eq!(
+            lp("0", "mounted_at"),
+            Some(Value::Arr(vec!["/boot".into()]))
+        );
+        assert_eq!(
+            lp("1", "fstype")
+                .and_then(|x| x.as_str().map(str::to_string))
+                .as_deref(),
+            Some("swap")
+        );
+        assert_eq!(
+            lp("1", "start_bytes").and_then(|x| x.as_u64()),
+            Some(base + 128 * 1024)
+        );
+        assert_eq!(
+            lp("2", "start_bytes").and_then(|x| x.as_u64()),
+            Some(base + 1152 * 1024)
+        );
+        assert_eq!(
+            lp("2", "content")
+                .and_then(|c| c.get("type").and_then(Value::as_str).map(str::to_string))
+                .as_deref(),
+            Some("hammer2")
+        );
+        assert_eq!(
+            lp("2", "pfs"),
+            Some(Value::Arr(vec!["LOCAL".into(), "ROOT".into()]))
+        );
+        assert_eq!(lp("2", "mounted_at"), Some(Value::Arr(vec!["/".into()])));
+        // Mounts, fstab and swap name their partitions (a PFS by its own).
+        assert_eq!(
+            s(&["storage", "mounts", "0", "device"]).as_deref(),
+            Some("vbd0s1d")
+        );
+        assert_eq!(at(&["storage", "mounts", "1", "device"]), Some(Value::Null));
+        assert_eq!(
+            s(&["storage", "mounts", "2", "device"]).as_deref(),
+            Some("vbd0s1a")
+        );
+        assert_eq!(
+            s(&["storage", "swaps", "0", "device"]).as_deref(),
+            Some("vbd0s1b")
+        );
+        assert_eq!(
+            u(&["storage", "swaps", "0", "size_bytes"]),
+            Some(2048 * 512)
+        );
+        assert_eq!(
+            at(&["storage", "fstab"]).and_then(|f| f.as_array().map(Vec::len)),
+            Some(3)
+        );
+        assert!(at(&["storage", "disks", "0", "boot_code"]).is_some());
+    }
+
+    /// Without the root's privilege, or without its tools' answers, the
+    /// report says less but still frames a dump: no disk it can't read, no
+    /// PFS names or newfs it wasn't told, no fstab it can't read.
+    #[test]
+    fn report_says_less_without_its_tools() {
+        let t = crate::testutil::Tree::new("dfly-report-less");
+        let sys = dfly_sys(&t, crate::sys::FakeRunner::default());
+        let v = report(&sys, Family::DragonFly, None, "x");
+        let lp = |i: &str, k: &str| {
+            v.at(&["storage", "disks", "0", "label_partitions", i, k])
+                .cloned()
+        };
+        assert!(lp("0", "content").is_some());
+        assert!(lp("0", "newfs").is_none());
+        assert!(lp("2", "pfs").is_some_and(|p| p == Value::Arr(Vec::new())));
+        // Not privileged: the disk can't be opened, and is said so.
+        let t2 = crate::testutil::Tree::new("dfly-report-unpriv");
+        t2.file("/dev/vbd0", dfly_disk());
+        let sys = Sys::new(
+            t2.root(),
+            Box::new(
+                crate::sys::FakeRunner::default()
+                    .with("sysctl -n kern.disks", "vbd0\n")
+                    .with(
+                        "diskinfo /dev/vbd0",
+                        "/dev/vbd0 blksize=512 offset=0x0 size=0x800000\n",
+                    ),
+            ),
+            false,
+        );
+        let v = report(&sys, Family::DragonFly, None, "x");
+        assert_eq!(
+            v.at(&["storage", "disks"])
+                .and_then(|d| d.as_array().map(Vec::len)),
+            Some(0)
+        );
+        assert_eq!(v.at(&["storage", "fstab"]), Some(&Value::Null));
+        assert!(
+            sys.warnings()
+                .iter()
+                .any(|w| w == "/dev/vbd0: can't read the disk"),
+            "{:?}",
+            sys.warnings()
+        );
+    }
 }

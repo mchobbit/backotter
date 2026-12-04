@@ -1108,4 +1108,105 @@ mod tests {
                 .contains("isn't one")
         );
     }
+
+    /// What goes with the disks a layout leaves out (`--leave-out-disk`,
+    /// `--pools`): the md arrays, volume groups (and their LVs),
+    /// device-mapper devices (on them through md too), btrfs filesystems
+    /// and XFS external logs on them; one on a kept disk as well is a
+    /// problem (the plan is refused), and goes too.  What is on the kept
+    /// disks alone stays.
+    #[test]
+    fn what_goes_with_the_disks_left_out() {
+        let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        let vda4 = crate::json::parse(r#"{"name": "vda4", "number": 4, "start_lba": 33554432, "sectors": 2048, "type": "0x83", "bootable": false, "content": null}"#).unwrap();
+        v.at_mut(&["storage", "disks", "0", "partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(vda4);
+        let vdb = crate::json::parse(&format!(
+            r#"{{"name": "vdb", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512, "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "2f2e3d4c"}}, "partitions": [{}], "content": null}}"#,
+            (1..=6)
+                .map(|n| format!(r#"{{"name": "vdb{n}", "number": {n}, "start_lba": {}, "sectors": 2048, "type": "0x83", "bootable": false, "content": null}}"#, 2048 * n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .unwrap();
+        v.at_mut(&["storage", "disks"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(vdb);
+        let storage = |k: &str, j: &str| crate::json::parse(j).map(|x| (k.to_string(), x)).unwrap();
+        for (k, x) in [
+            storage(
+                "md_arrays",
+                r#"[{"name": "md0", "md": {"members": [{"device": "vda4"}, {"device": "vdb1"}]}},
+                    {"name": "md1", "md": {"members": [{"device": "vdb2"}]}}]"#,
+            ),
+            storage(
+                "lvm",
+                r#"{"volume_groups": [{"name": "vg0", "physical_volumes": [{"device": "vdb3"}]},
+                                      {"name": "vgk", "physical_volumes": [{"device": "vda4"}]}]}"#,
+            ),
+            storage(
+                "dm_devices",
+                r#"[{"name": "vg0-root", "dm": {"vg": "vg0"}, "slaves": ["vdb3"]},
+                    {"name": "crypt1", "slaves": ["vdb4"]},
+                    {"name": "crypt2", "slaves": ["md1"]},
+                    {"name": "crypt3", "slaves": ["vda4", "vdb5"]},
+                    {"name": "vgk-home", "dm": {"vg": "vgk"}, "slaves": ["vda4"]}]"#,
+            ),
+            storage(
+                "xfs_external_logs",
+                r#"[{"log_device": "vdb6"}, {"log_device": "vda4"}]"#,
+            ),
+        ] {
+            v.at_mut(&["storage"]).unwrap().put(&k, x);
+        }
+        v.at_mut(&["storage", "btrfs"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .extend([
+                crate::json::parse(r#"{"uuid": "b-out", "devices": ["vdb5"]}"#).unwrap(),
+                crate::json::parse(r#"{"uuid": "b-split", "devices": ["vda3", "vdb6"]}"#).unwrap(),
+            ]);
+        let l = Layout::from_json(v.clone()).unwrap();
+        let mut problems = Vec::new();
+        l.drop_disks(&mut v, &["vdb".to_string()], "--test", &mut problems);
+        let names = |p: &[&str], k: &str| -> Vec<String> {
+            v.at(p)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.get(k).and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(names(&["storage", "disks"], "name"), ["vda"]);
+        assert_eq!(
+            names(&["storage", "md_arrays"], "name"),
+            Vec::<String>::new()
+        );
+        assert_eq!(names(&["storage", "lvm", "volume_groups"], "name"), ["vgk"]);
+        assert_eq!(names(&["storage", "dm_devices"], "name"), ["vgk-home"]);
+        assert_eq!(
+            names(&["storage", "btrfs"], "uuid"),
+            ["b7b7b7b7-0000-4000-8000-000000000003"]
+        );
+        assert_eq!(
+            names(&["storage", "xfs_external_logs"], "log_device"),
+            ["vda4"]
+        );
+        let spans = |what: &str| {
+            format!(
+                "--test: {what} spans kept and left-out disks; bko-holt load can't do half of it"
+            )
+        };
+        assert_eq!(
+            problems,
+            [
+                spans("md array md0"),
+                spans("device-mapper device crypt3"),
+                spans("btrfs filesystem b-split")
+            ]
+        );
+    }
 }

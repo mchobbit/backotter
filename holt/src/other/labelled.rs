@@ -626,4 +626,50 @@ mod tests {
             "newfs -O 2 -b 16384 -f 2048 -i 8192 -m 5 -o time -s 29360064 DEVICE"
         );
     }
+
+    /// No dumpfs (`AlpineBSD`): newfs's options from the superblock bko-holt
+    /// read itself.  NetBSD keeps the inode count (-n) and an `FFSv2` with
+    /// extended attributes as -O 2ea; OpenBSD takes neither; a superblock
+    /// without its block or fragment size gives no newfs at all.
+    #[test]
+    fn newfs_args_from_the_superblock() {
+        let d = probe::ufs::probe(&crate::bytes::MemSource(probe::ufs::sample::image("root")))
+            .unwrap()
+            .details
+            .build();
+        assert_eq!(
+            newfs_from_probe(Family::NetBsd, &d).unwrap(),
+            "newfs -O 2 -b 32768 -f 4096 -n 4096 -m 0 -o time DEVICE"
+        );
+        assert_eq!(
+            newfs_from_probe(Family::OpenBsd, &d).unwrap(),
+            "newfs -O 2 -b 32768 -f 4096 -m 0 -o time DEVICE"
+        );
+        let ea = crate::json::parse(
+            r#"{"block_size": 16384, "fragment_size": 2048, "inodes_per_group": 100, "cylinder_groups": 3, "minfree": 8, "optimization": "space", "extended_attributes": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            newfs_from_probe(Family::NetBsd, &ea).unwrap(),
+            "newfs -O 2ea -b 16384 -f 2048 -n 300 -m 8 -o space DEVICE"
+        );
+        assert_eq!(
+            newfs_from_probe(Family::OpenBsd, &ea).unwrap(),
+            "newfs -O 2 -b 16384 -f 2048 -m 8 -o space DEVICE"
+        );
+        // Only what the superblock gave: no inode count, free space or
+        // optimisation when it lacks them.
+        let bare = crate::json::parse(r#"{"block_size": 16384, "fragment_size": 2048}"#).unwrap();
+        assert_eq!(
+            newfs_from_probe(Family::NetBsd, &bare).unwrap(),
+            "newfs -O 2 -b 16384 -f 2048 DEVICE"
+        );
+        for k in ["block_size", "fragment_size"] {
+            let mut v = ea.clone();
+            if let Value::Obj(o) = &mut v {
+                o.retain(|(n, _)| n != k);
+            }
+            assert_eq!(newfs_from_probe(Family::NetBsd, &v), None, "without {k}");
+        }
+    }
 }

@@ -583,4 +583,35 @@ mod tests {
         assert_eq!(k.get(&dir).unwrap(), Some(dhad));
         std::fs::remove_file(d.join("dir/f")).unwrap();
     }
+
+    /// The kernel's flags as anyone may read them: a /proc file has no
+    /// inode flags (ENOTTY, so None, not an error); a file of the test's TMPDIR
+    /// has none that restrict, or none at all.  And the subcommand: its
+    /// usage, a DIR that isn't there, and a tree with nothing to clear,
+    /// which it walks and leaves as it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_flags_read_and_the_subcommand() {
+        let proc_file = File::open("/proc/self/status").unwrap();
+        assert!(matches!(Kernel.get(&proc_file), Ok(None)));
+        let t = crate::testutil::TempDir::new("unflag-read");
+        let d = t.path().join("tree");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/f"), b"x").unwrap();
+        let f = File::open(d.join("sub/f")).unwrap();
+        match Kernel.get(&f) {
+            Ok(Some(fl)) => assert_eq!(fl & RESTRICTING, 0, "{fl:#x}"),
+            Ok(None) => {}
+            Err(e) => panic!("{e}"),
+        }
+        let before = std::fs::metadata(d.join("sub/f")).unwrap().ctime_nsec();
+        assert_eq!(main(&[]), 2);
+        assert_eq!(main(&["a".into(), "b".into()]), 2);
+        assert_eq!(main(&[d.join("gone").to_string_lossy().into_owned()]), 1);
+        assert_eq!(main(&[d.to_string_lossy().into_owned()]), 0);
+        assert_eq!(
+            std::fs::metadata(d.join("sub/f")).unwrap().ctime_nsec(),
+            before
+        );
+    }
 }

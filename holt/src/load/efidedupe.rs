@@ -546,4 +546,68 @@ mod tests {
         assert_eq!(v[0].number, "000A");
         assert_eq!(v[0].file.as_deref(), Some("\\EFI\\ubuntu\\shimx64.efi"));
     }
+
+    /// The entry's partition as the table on the target disk names it now:
+    /// a GPT partition by its GUID (lower case; 512- or 4096-byte sectors
+    /// when sysfs doesn't say), an MBR one by the disk's signature and its
+    /// number; a partition the table lacks, a disk with no table and one
+    /// that can't be opened are errors (main warns and goes on).
+    #[test]
+    fn the_target_disks_partition() {
+        use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+        let t = crate::testutil::TempDir::new("efidedupe-target");
+        let path = |n: &str| t.path().join(n).to_string_lossy().into_owned();
+        const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        const ESP_TYPE: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        for ss in [512usize, 4096] {
+            let mut img = vec![0u8; 4 << 20];
+            write_gpt(
+                &mut img,
+                ss,
+                &GptSpec {
+                    disk_guid: OTHER,
+                    parts: vec![
+                        (
+                            ESP_TYPE,
+                            "0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",
+                            40,
+                            99,
+                            0,
+                            "EFI",
+                        ),
+                        (LINUX, WIN, 100, 199, 0, "root"),
+                    ],
+                },
+            );
+            let gpt = path(&format!("gpt{ss}.img"));
+            std::fs::write(&gpt, &img).unwrap();
+            assert_eq!(target_disk(&gpt, 1), Ok(Disk::Gpt(ESP.to_string())), "{ss}");
+            assert_eq!(target_disk(&gpt, 2), Ok(Disk::Gpt(WIN.to_string())), "{ss}");
+            assert_eq!(
+                target_disk(&gpt, 3),
+                Err(format!("{gpt}'s GPT has no partition 3")),
+                "{ss}"
+            );
+        }
+        let mut img = vec![0u8; 1 << 20];
+        mbr_entry(&mut img[..512], 0, 0x80, 0xef, 2048, 4096);
+        mbr_entry(&mut img[..512], 1, 0, 0x83, 6144, 4096);
+        img[440..444].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
+        let mbr = path("mbr.img");
+        std::fs::write(&mbr, &img).unwrap();
+        assert_eq!(target_disk(&mbr, 1), Ok(Disk::Mbr(0x1234_abcd, 1)));
+        assert_eq!(target_disk(&mbr, 2), Ok(Disk::Mbr(0x1234_abcd, 2)));
+        assert_eq!(
+            target_disk(&mbr, 4),
+            Err(format!("{mbr} has no partition table with a partition 4"))
+        );
+        let blank = path("blank.img");
+        std::fs::write(&blank, vec![0u8; 1 << 20]).unwrap();
+        assert_eq!(
+            target_disk(&blank, 1),
+            Err(format!("{blank} has no partition table with a partition 1"))
+        );
+        let gone = path("gone.img");
+        assert!(target_disk(&gone, 1).is_err_and(|e| e.starts_with(&format!("{gone}: "))));
+    }
 }

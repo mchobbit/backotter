@@ -1465,7 +1465,13 @@ feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
 `kernel_mount_unchecked` (`dev`, `type`, `features`, `kernel`, `why`:
 `driver`, `memory` or `trial`; `kernel_cannot_mount` couldn't be checked),
 `raw_images_unchecked` (text mode only: a plan that would have the archiver
-ask for the password, so `raw_image_missing` wasn't checked), and `other`.  Done's
+ask for the password, so `raw_image_missing` wasn't checked),
+`duplicate_name` (`spec`, `mount` or `name`, `devices`, `picked`,
+`picked_by`, `link`: an fstab or crypttab tag, or udev's link of one,
+that more than one filesystem, LUKS header, swap area or partition held on
+the source, the dump's `ambiguous`; the text says which of them the
+mapped disks restore and, where two or more keep the name, suggests
+renaming one), and `other`.  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

@@ -3,6 +3,7 @@ use super::scrub::contains_word;
 use super::seal::Sealer;
 use super::tables::{GENERIC_LABELS, release_label};
 use super::{Edge, Kind, Sub};
+use crate::report::udev_encode;
 
 impl Sealer {
     pub(super) fn label(&mut self, l: &str, hosts: &[String]) {
@@ -312,22 +313,6 @@ impl Sealer {
             });
         }
     }
-}
-
-/// A name as udev puts it in a /dev/disk/by-label or by-partlabel link
-/// (libblkid's `blkid_encode_string`, systemd's `encode_devnode_name`):
-/// ASCII letters, digits, "#+-.:=@_" and non-ASCII characters as they are,
-/// every other byte as \xNN, lower case.
-fn udev_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() || "#+-.:=@_".contains(c) || !c.is_ascii() {
-            out.push(c);
-        } else {
-            out.push_str(&format!("\\x{:02x}", c as u32));
-        }
-    }
-    out
 }
 
 /// A name as fstab and the kernel's mountinfo escape it: space, tab,

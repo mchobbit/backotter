@@ -12,6 +12,7 @@ use crate::parttable::{self, Table};
 use crate::probe::{self, Content};
 use crate::sys::Sys;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 mod btrfs;
 mod sources;
@@ -68,6 +69,30 @@ impl Dev {
         }
         self.b.udev.get("ID_FS_TYPE").map(str::to_string)
     }
+    /// blkid's USAGE: filesystem, raid, crypto, other.
+    fn fs_usage(&self) -> Option<String> {
+        if self.read_ok {
+            return self.contents.first().map(|c| c.usage.to_string());
+        }
+        self.b.udev.get("ID_FS_USAGE").map(str::to_string)
+    }
+    /// Which member of a multi-device filesystem D is: btrfs's device
+    /// UUID, bcachefs's device index, a ZFS vdev's GUID, an md member's
+    /// UUID (0.90: its number); udev's `ID_FS_UUID_SUB` unread.
+    fn member_id(&self) -> Option<String> {
+        if !self.read_ok {
+            return self.b.udev.get("ID_FS_UUID_SUB").map(str::to_string);
+        }
+        let c = self.contents.first()?;
+        let get = |k: &str| c.details.0.iter().find(|(x, _)| x == k).map(|(_, v)| v);
+        let v = match c.kind.as_str() {
+            "btrfs" => get("device").and_then(|d| d.get("uuid")),
+            "bcachefs" => get("dev_idx"),
+            "zfs_member" => get("vdev_guid"),
+            _ => get("device_uuid").or_else(|| get("device_number")),
+        }?;
+        (!matches!(v, Value::Null)).then(|| v.compact())
+    }
 }
 
 /// udev's \xNN escapes (`ID_FS_LABEL_ENC`, `ID_PART_ENTRY_NAME`).
@@ -91,6 +116,71 @@ pub fn udev_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A name as udev puts it in a /dev/disk/by-label or by-partlabel link:
+/// libblkid's `blkid_encode_string`, which makes `ID_FS_LABEL_ENC` and
+/// `ID_PART_ENTRY_NAME`, the names udev's rules make those links of.
+/// ASCII letters, digits and "#+-.:=@_" as they are, a non-ASCII character
+/// too unless libblkid takes it for no character (U+FDD0..U+FDEF, U+xFFFF),
+/// every other byte as \xNN, lower case.
+pub(crate) fn udev_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let u = c as u32;
+        let kept = c.is_ascii_alphanumeric()
+            || "#+-.:=@_".contains(c)
+            || (!c.is_ascii() && !(0xfdd0..=0xfdef).contains(&u) && u & 0xffff != 0xffff);
+        if kept {
+            out.push(c);
+        } else {
+            let mut b = [0; 4];
+            for byte in c.encode_utf8(&mut b).bytes() {
+                let _ = write!(out, "\\x{byte:02x}");
+            }
+        }
+    }
+    out
+}
+
+/// Why an fstab or crypttab tag that more than one filesystem or partition
+/// holds named the device it did (OG4 cnames-2): the dump's `ambiguous`
+/// beside `resolves_to`, which load's plan turns into a `duplicate_name`
+/// Note.
+#[derive(Debug, Clone, PartialEq)]
+struct Ambiguous {
+    /// Every device holding the name, in the dump's order (a layer under
+    /// another of them left out).
+    devices: Vec<String>,
+    /// `mounted`: the one mounted (at the entry's own mount point, where
+    /// more than one is); `in_use`: the one the kernel had something over
+    /// (opened, assembled), none mounted; `udev_link`: udev's link of the
+    /// name pointed to it; `first`: the first found, as the dump has no
+    /// link to say.
+    picked_by: &'static str,
+    /// The udev link of the name looked for, as udev encodes it; none where
+    /// udev makes none (a LUKS header's label: by-label links are of
+    /// filesystems and swap only).
+    link: Option<String>,
+}
+
+impl Ambiguous {
+    fn to_json(&self) -> Value {
+        Obj::new()
+            .set("devices", self.devices.clone())
+            .set("picked_by", self.picked_by)
+            .set("link", self.link.as_deref())
+            .build()
+    }
+}
+
+/// ENTRY (an fstab or crypttab entry's JSON) with `ambiguous` after its
+/// `resolves_to`, where WHY says it is.
+fn with_ambiguous(mut entry: Value, why: Option<&Ambiguous>) -> Value {
+    if let (Some(a), Value::Obj(o)) = (why, &mut entry) {
+        o.push(("ambiguous".into(), a.to_json()));
+    }
+    entry
 }
 
 /// 1536 -> "1.5 KiB".
@@ -218,6 +308,9 @@ fn udev_partition(u: &Udev) -> Obj {
     o
 }
 
+/// Which devices a tag names (`Ctx::tag`).
+type Want<'a> = Box<dyn Fn(&Dev) -> bool + 'a>;
+
 struct Ctx<'a> {
     devs: &'a [Dev],
     mounts: &'a [Mount],
@@ -339,10 +432,101 @@ impl Ctx<'_> {
                 });
         }
         let (key, val) = spec.split_once('=')?;
-        // Two devices can hold one filesystem UUID or label (a thin
-        // snapshot of an LV, docs/design/qubes.md): the one mounted wins.
-        // (Only over an unmounted LV found first: elsewhere the first, as
-        // before.)
+        self.resolve_tag(sys, key, val, None)
+            .0
+            .map(|d| d.b.name.clone())
+    }
+
+    /// `resolve`, and why it named the device it did when the spec names
+    /// something more than one filesystem or partition holds
+    /// (`Ambiguous`): a tag, or udev's link of one (/dev/disk/by-label/X,
+    /// as NixOS's fstab has them).  AT: the fstab entry's mount point.
+    fn resolve_noted(
+        &self,
+        sys: &Sys,
+        spec: &str,
+        at: Option<&str>,
+    ) -> (Option<String>, Option<Ambiguous>) {
+        let path = spec.trim_matches('"');
+        if path.starts_with("/dev/") {
+            let by_link = [
+                ("by-label/", "LABEL"),
+                ("by-partlabel/", "PARTLABEL"),
+                ("by-uuid/", "UUID"),
+                ("by-partuuid/", "PARTUUID"),
+            ]
+            .iter()
+            .find_map(|(dir, key)| {
+                let name = path.strip_prefix("/dev/disk/")?.strip_prefix(dir)?;
+                (!name.is_empty() && !name.contains('/')).then(|| (*key, udev_decode(name)))
+            });
+            if let Some((key, name)) = by_link {
+                if let Some((d, Some(why))) = self.tag(sys, key, &name, at) {
+                    return (Some(d.b.name.clone()), Some(why));
+                }
+            }
+            return (self.resolve(sys, spec), None);
+        }
+        let Some((key, val)) = spec.split_once('=') else {
+            return (None, None);
+        };
+        let (d, why) = self.resolve_tag(sys, key, val, at);
+        (d.map(|d| d.b.name.clone()), why)
+    }
+
+    /// The device the tag KEY=VAL names (VAL as fstab has it, quotes and
+    /// all), and why, if more than one holds it (`tag`).  The value as
+    /// libmount takes it, then as systemd does (`tag_value`): where they
+    /// differ and both name a device, the one mounted, else libmount's.
+    fn resolve_tag(
+        &self,
+        sys: &Sys,
+        key: &str,
+        val: &str,
+        at: Option<&str>,
+    ) -> (Option<&Dev>, Option<Ambiguous>) {
+        let mounted = |d: &Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let (blkid, systemd) = tag_value(val);
+        let a = blkid.and_then(|v| self.tag(sys, key, v, at));
+        let b = (blkid != Some(systemd))
+            .then(|| self.tag(sys, key, systemd, at))
+            .flatten();
+        let found = match (a, b) {
+            (Some(a), Some(b)) if !mounted(a.0) && mounted(b.0) => Some(b),
+            (a, b) => a.or(b),
+        };
+        match found {
+            Some((d, why)) => (Some(d), why),
+            None => (None, None),
+        }
+    }
+
+    /// The device the tag KEY=VAL (its value unquoted) names, and why, if
+    /// more than one holds it.  AT: the fstab entry's mount point.
+    ///
+    /// Two devices can hold one filesystem UUID or label (a thin snapshot
+    /// of an LV, docs/design/qubes.md): the one mounted wins.  (Only over
+    /// an unmounted LV found first: elsewhere the first, as before.)
+    ///
+    /// Two filesystems of one label, or partitions of one GPT name (OG4
+    /// cnames-2), or of one UUID (a cloned disk): the one the source had
+    /// mounted (at AT, where more than one is), else the one it had
+    /// something over (opened, assembled), else the device udev gave
+    /// /dev/disk/by-label/NAME (by-partlabel, by-uuid, by-partuuid), which
+    /// libmount (blkid's udev evaluation) and systemd's generators take,
+    /// when the dump can tell; else the first, as before.  One filesystem
+    /// on several devices (a multi-device btrfs, a ZFS pool, an md array's
+    /// members, each a member of its own), a layer under another of them
+    /// (an LVM origin's -real, an array's member) and a classic LVM
+    /// snapshot beside its origin (lvm2 has udev give the origin the
+    /// links) aren't two.
+    fn tag(
+        &self,
+        sys: &Sys,
+        key: &str,
+        val: &str,
+        at: Option<&str>,
+    ) -> Option<(&Dev, Option<Ambiguous>)> {
         let mounted = |d: &&Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
         let pick = |want: &dyn Fn(&Dev) -> bool| {
             let first = self.devs.iter().find(|d| want(d));
@@ -359,30 +543,200 @@ impl Ctx<'_> {
                 _ => first,
             }
         };
-        let find = |val: &str| match key {
-            "UUID" => pick(&|d: &Dev| d.fs_uuid().is_some_and(|u| u.eq_ignore_ascii_case(val))),
-            "LABEL" => pick(&|d: &Dev| d.fs_label().as_deref() == Some(val)),
-            "PARTUUID" => self.devs.iter().find(|d| {
-                self.partition_uuid(d)
-                    .is_some_and(|u| u.eq_ignore_ascii_case(val))
+        let (dir, want): (&str, Want<'_>) = match key {
+            "UUID" => (
+                "by-uuid",
+                Box::new(|d: &Dev| d.fs_uuid().is_some_and(|u| u.eq_ignore_ascii_case(val))),
+            ),
+            "LABEL" => (
+                "by-label",
+                Box::new(|d: &Dev| d.fs_label().as_deref() == Some(val)),
+            ),
+            "PARTUUID" => (
+                "by-partuuid",
+                Box::new(|d: &Dev| {
+                    self.partition_uuid(d)
+                        .is_some_and(|u| u.eq_ignore_ascii_case(val))
+                }),
+            ),
+            "PARTLABEL" => (
+                "by-partlabel",
+                Box::new(|d: &Dev| self.partition_label(d).as_deref() == Some(val)),
+            ),
+            _ => return None,
+        };
+        let picked = pick(&*want)?;
+        let all: Vec<&Dev> = self.devs.iter().filter(|d| want(d)).collect();
+        let top: Vec<&Dev> = all
+            .iter()
+            .copied()
+            .filter(|d| !all.iter().any(|m| m.b.name != d.b.name && self.under(d, m)))
+            .collect();
+        // A classic snapshot over the same match (the origin's -real) as
+        // another of them: lvm2 marks its links low priority.
+        let top: Vec<&Dev> = top
+            .iter()
+            .copied()
+            .filter(|d| {
+                !(self.cow_snapshot(d)
+                    && top.iter().any(|e| {
+                        e.b.name != d.b.name
+                            && all.iter().any(|m| self.under(m, d) && self.under(m, e))
+                    }))
+            })
+            .collect();
+        if Self::filesystems(&top) < 2 {
+            return Some((picked, None));
+        }
+        // udev's link name: the value as the device has it (a UUID's case).
+        // by-label is of filesystems and swap only, by-uuid of LUKS headers
+        // too (60-persistent-storage.rules).
+        let usage = top[0].fs_usage();
+        let linked = match (key, usage.as_deref()) {
+            (_, None) | ("PARTLABEL" | "PARTUUID", _) => true,
+            ("LABEL", Some(u)) => matches!(u, "filesystem" | "other"),
+            (_, Some(u)) => matches!(u, "filesystem" | "other" | "crypto"),
+        };
+        let name = match key {
+            "UUID" => top[0].fs_uuid(),
+            "PARTUUID" => self.partition_uuid(top[0]),
+            _ => Some(val.to_string()),
+        };
+        let link = name
+            .filter(|_| linked)
+            .map(|n| format!("/dev/disk/{dir}/{}", udev_encode(&n)));
+        let mounted_at = |d: &&Dev| {
+            at.is_some_and(|a| {
+                self.mounts
+                    .iter()
+                    .any(|m| m.devno == d.b.devno && m.target == a)
+            })
+        };
+        let in_use = |d: &&Dev| !d.b.holders.is_empty();
+        let one = |f: &dyn Fn(&&Dev) -> bool| {
+            let v: Vec<&Dev> = top.iter().copied().filter(|d| f(d)).collect();
+            (v.len() == 1).then(|| v[0])
+        };
+        let (dev, picked_by) = if let Some(d) = one(&mounted_at).or_else(|| one(&mounted)) {
+            (d, "mounted")
+        } else if let Some(d) = one(&in_use).filter(|_| !top.iter().any(mounted)) {
+            (d, "in_use")
+        } else if let Some(d) = link.as_deref().and_then(|l| self.link_target(sys, l, &top)) {
+            (d, "udev_link")
+        } else if picked.b.name != all[0].b.name {
+            (picked, "mounted")
+        } else {
+            (picked, "first")
+        };
+        let mut devices: Vec<String> = top.iter().map(|d| d.b.name.clone()).collect();
+        if !devices.contains(&dev.b.name) {
+            devices.insert(0, dev.b.name.clone());
+        }
+        Some((
+            dev,
+            Some(Ambiguous {
+                devices,
+                picked_by,
+                link,
             }),
-            "PARTLABEL" => self
-                .devs
+        ))
+    }
+
+    /// Whether LOWER is under UPPER: one of its holders, theirs, and so on.
+    fn under(&self, lower: &Dev, upper: &Dev) -> bool {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut todo: Vec<&str> = lower.b.holders.iter().map(String::as_str).collect();
+        while let Some(h) = todo.pop() {
+            if h == upper.b.name {
+                return true;
+            }
+            if seen.contains(&h) || seen.len() > 64 {
+                continue;
+            }
+            seen.push(h);
+            if let Some(d) = self.dev(h) {
+                todo.extend(d.b.holders.iter().map(String::as_str));
+            }
+        }
+        false
+    }
+
+    /// Whether D is a classic (copy-on-write) LVM snapshot: a
+    /// device-mapper device over its -cow.
+    fn cow_snapshot(&self, d: &Dev) -> bool {
+        d.b.dm_uuid
+            .as_deref()
+            .is_some_and(|u| u.starts_with("LVM-"))
+            && d.b.slaves.iter().any(|s| {
+                self.dev(s)
+                    .and_then(|x| x.b.dm_name.as_deref())
+                    .is_some_and(|n| n.ends_with("-cow"))
+            })
+    }
+
+    /// How many filesystems DEVS hold: a multi-device one's members count
+    /// once (its filesystem UUID), each its own member (btrfs's device
+    /// UUID, a ZFS vdev's GUID, an md member's UUID); a copy of a member
+    /// (a cloned disk: the same filesystem and member) is another.  Any
+    /// other device once.
+    fn filesystems(devs: &[&Dev]) -> usize {
+        const MULTI: [&str; 6] = [
+            "btrfs",
+            "bcachefs",
+            "zfs_member",
+            "linux_raid_member",
+            "ddf_raid_member",
+            "isw_raid_member",
+        ];
+        let mut multi: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut n = 0;
+        for d in devs {
+            match (d.fs_type(), d.fs_uuid()) {
+                (Some(t), Some(u)) if MULTI.contains(&t.as_str()) => {
+                    let ids = multi.entry(u.to_ascii_lowercase()).or_default();
+                    ids.extend(d.member_id());
+                }
+                _ => n += 1,
+            }
+        }
+        n + multi
+            .values()
+            .map(|ids| {
+                ids.iter()
+                    .map(|i| ids.iter().filter(|j| *j == i).count())
+                    .max()
+                    .unwrap_or(1)
+            })
+            .sum::<usize>()
+    }
+
+    /// Of AMONG, the device udev's link LINK is: the node the link on this
+    /// root's /dev points to (or one of AMONG that sits over it), else the
+    /// one device of AMONG whose udev record claims it at the highest link
+    /// priority ("L:", lvm2's -100 for a snapshot).  Several claim a link
+    /// they hold a name for, though only one gets it, so claims of one
+    /// priority settle nothing.
+    fn link_target<'d>(&self, sys: &Sys, link: &str, among: &[&'d Dev]) -> Option<&'d Dev> {
+        let p = sys.p(link);
+        let node = std::fs::canonicalize(&p)
+            .ok()
+            .or_else(|| std::fs::read_link(&p).ok())
+            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
+        if let Some(n) = node {
+            return among
                 .iter()
-                .find(|d| self.partition_label(d).as_deref() == Some(val)),
-            _ => None,
-        };
-        // The value as libmount takes it, then as systemd does (tag_value):
-        // where they differ and both name a device, the one mounted, else
-        // libmount's.
-        let (blkid, systemd) = tag_value(val);
-        let a = blkid.and_then(find);
-        let b = (blkid != Some(systemd)).then(|| find(systemd)).flatten();
-        let found = match (a, b) {
-            (Some(a), Some(b)) if !mounted(&a) && mounted(&b) => Some(b),
-            (a, b) => a.or(b),
-        };
-        found.map(|d| d.b.name.clone())
+                .copied()
+                .find(|d| d.b.name == n || self.dev(&n).is_some_and(|lower| self.under(lower, d)));
+        }
+        let claim: Vec<&'d Dev> = among
+            .iter()
+            .copied()
+            .filter(|d| d.b.udev.links.iter().any(|l| l == link))
+            .collect();
+        let prio = |d: &Dev| d.b.udev.link_priority.unwrap_or(0);
+        let best = claim.iter().map(|d| prio(d)).max()?;
+        let claim: Vec<&'d Dev> = claim.into_iter().filter(|d| prio(d) == best).collect();
+        (claim.len() == 1).then(|| claim[0])
     }
 
     fn mounts_of(&self, sys: &Sys, d: &Dev) -> Vec<&Mount> {
@@ -1537,10 +1891,21 @@ pub fn build_with(
         })
         .collect();
     let fstab_entries = sys.read("/etc/fstab").map(|t| mounts::parse_fstab(&t));
+    // Each entry's device, and why where more than one holds its name: the
+    // one `resolves_to` and the backup sources both go by.
+    let fstab_noted: Vec<(&mounts::FstabEntry, Option<String>, Option<Ambiguous>)> = fstab_entries
+        .iter()
+        .flatten()
+        .map(|e| {
+            let (to, why) = ctx.resolve_noted(sys, &e.spec, Some(&e.file));
+            (e, to, why)
+        })
+        .collect();
     let fstab: Value = match &fstab_entries {
-        Some(f) => Value::Arr(
-            f.iter()
-                .map(|e| e.to_json(ctx.resolve(sys, &e.spec).as_deref()))
+        Some(_) => Value::Arr(
+            fstab_noted
+                .iter()
+                .map(|(e, to, why)| with_ambiguous(e.to_json(to.as_deref()), why.as_ref()))
                 .collect(),
         ),
         None => Value::Null,
@@ -1560,10 +1925,9 @@ pub fn build_with(
         }
     }
     let ostree = crate::ostree::detect(sys, &mountinfo);
-    let fstab_resolved: Vec<(&mounts::FstabEntry, Option<String>)> = fstab_entries
+    let fstab_resolved: Vec<(&mounts::FstabEntry, Option<String>)> = fstab_noted
         .iter()
-        .flatten()
-        .map(|e| (e, ctx.resolve(sys, &e.spec)))
+        .map(|(e, to, _)| (*e, to.clone()))
         .collect();
     // A loop mount of a file on another mount is that file's (loop_aliases).
     let source_mounts: Vec<&Mount> = layout_mounts
@@ -1764,7 +2128,10 @@ pub fn build_with(
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
                 .iter()
-                .map(|e| e.to_json(ctx.resolve(sys, &e.device).as_deref()))
+                .map(|e| {
+                    let (to, why) = ctx.resolve_noted(sys, &e.device, None);
+                    with_ambiguous(e.to_json(to.as_deref()), why.as_ref())
+                })
                 .collect(),
         ),
         None => Value::Null,
@@ -2566,78 +2933,482 @@ mod tests {
         }
     }
 
+    /// An fstab (`fstab`) or crypttab (`crypttab`) entry's `resolves_to`
+    /// and `ambiguous` (compact JSON, "" without one).
+    fn resolved(v: &Value, sec: &str, i: usize) -> (Option<String>, String) {
+        let e = |k: &str| v.at(&["storage", sec, &i.to_string(), k]);
+        (
+            e("resolves_to").and_then(Value::as_str).map(str::to_string),
+            e("ambiguous").map(Value::compact).unwrap_or_default(),
+        )
+    }
+
     /// OG4 C-NAMES: two GPT partitions of one name and two filesystems of
     /// one LABEL, on two disks, unmounted (noauto).  With no link to say
-    /// which the system takes, the first device found is named, as always.
+    /// which the system takes, the first device found is named, as always,
+    /// and `ambiguous` says so (cnames-2): both devices, `first`, and the
+    /// link looked for.
     #[test]
     fn duplicate_partlabels_and_labels_take_the_first_without_a_link() {
-        let (t, _) = duplicate_names_tree(false);
+        let t = duplicate_names_tree(Links::None);
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
-        let to = |i: usize| {
-            v.at(&["storage", "fstab", &i.to_string(), "resolves_to"])
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        let first = |dev: &str, link: &str| {
+            (
+                Some(dev.to_string()),
+                format!(
+                    r#"{{"devices":["sda{n}","sdb{n}"],"picked_by":"first","link":"{link}"}}"#,
+                    n = &dev[3..]
+                ),
+            )
         };
-        assert_eq!(to(0).as_deref(), Some("sda1"));
-        assert_eq!(to(1).as_deref(), Some("sda2"));
         assert_eq!(
-            v.at(&["storage", "crypttab", "0", "resolves_to"])
-                .and_then(Value::as_str),
-            Some("sda1")
+            resolved(&v, "fstab", 0),
+            first("sda1", "/dev/disk/by-partlabel/dup")
+        );
+        assert_eq!(
+            resolved(&v, "fstab", 1),
+            first("sda2", "/dev/disk/by-label/data")
+        );
+        assert_eq!(
+            resolved(&v, "crypttab", 0),
+            first("sda1", "/dev/disk/by-partlabel/dup")
+        );
+        // An entry of a name one device holds: no `ambiguous`.
+        assert_eq!(
+            resolved(&v, "fstab", 2),
+            (Some("sdb3".to_string()), String::new())
         );
     }
 
+    /// What `duplicate_names_tree` has of udev's links of `dup` and `data`.
+    #[derive(Clone, Copy)]
+    enum Links {
+        /// None at all.
+        None,
+        /// The links on /dev, to sdb's, and sdb's udev records claiming them.
+        Dev,
+        /// No link on /dev; sdb's udev records claim them, sda's don't.
+        SdbClaims,
+        /// No link on /dev; both disks' udev records claim them.
+        BothClaim,
+    }
+
     /// Two disks, each with a partition named `dup` (1) and an ext4
-    /// labelled `data` (2); fstab names them by PARTLABEL=, LABEL= and
-    /// crypttab by PARTLABEL=.  With `links`, udev's by-partlabel and
-    /// by-label links (on /dev and in its records) point at sdb's.
-    fn duplicate_names_tree(links: bool) -> (crate::testutil::Tree, ()) {
+    /// labelled `data` (2), and sdb's 3 named `three`; fstab names them by
+    /// PARTLABEL=, LABEL= and crypttab by PARTLABEL=.  LINKS says what of
+    /// udev's by-partlabel and by-label links there is (`Links`).
+    fn duplicate_names_tree(links: Links) -> crate::testutil::Tree {
         let t = crate::testutil::Tree::new("dup-names");
         for (disk, maj) in [("sda", 8), ("sdb", 65)] {
-            let img = named_gpt(8192, &["dup", "two"], &[(2, ext4_labelled("data"))]);
-            named_disk(&t, disk, maj, &img, 2);
+            let img = named_gpt(
+                8192,
+                &["dup", "two", "three"],
+                &[(2, ext4_labelled("data"))],
+            );
+            named_disk(&t, disk, maj, &img, if disk == "sda" { 2 } else { 3 });
         }
-        if links {
-            t.symlink("/dev/disk/by-partlabel/dup", "../../sdb1")
-                .symlink("/dev/disk/by-label/data", "../../sdb2")
-                .file("/run/udev/data/b65:1", "S:disk/by-partlabel/dup\n")
-                .file("/run/udev/data/b65:2", "S:disk/by-label/data\n");
+        let claims = |t: &crate::testutil::Tree, maj: u32| {
+            t.file(
+                &format!("/run/udev/data/b{maj}:1"),
+                "S:disk/by-partlabel/dup\n",
+            )
+            .file(
+                &format!("/run/udev/data/b{maj}:2"),
+                "S:disk/by-label/data\n",
+            );
+        };
+        match links {
+            Links::None => {}
+            Links::Dev => {
+                t.symlink("/dev/disk/by-partlabel/dup", "../../sdb1")
+                    .symlink("/dev/disk/by-label/data", "../../sdb2");
+                claims(&t, 65);
+            }
+            Links::SdbClaims => claims(&t, 65),
+            Links::BothClaim => {
+                claims(&t, 8);
+                claims(&t, 65);
+            }
         }
         t.file(
             "/etc/fstab",
-            "PARTLABEL=dup /a ext4 noauto 0 0\nLABEL=data /b ext4 noauto 0 0\n",
+            "PARTLABEL=dup /a ext4 noauto 0 0\nLABEL=data /b ext4 noauto 0 0\nPARTLABEL=three /c ext4 noauto 0 0\n",
         )
         .file("/etc/crypttab", "c PARTLABEL=dup none luks,noauto\n")
         .file("/proc/self/mountinfo", "");
-        (t, ())
+        t
     }
 
     /// OG4 C-NAMES, user item (cnames-2): with two partitions of one GPT
     /// name or two filesystems of one LABEL, libmount (blkid's udev
     /// evaluation) and systemd's generators go through
     /// /dev/disk/by-partlabel/NAME and by-label/NAME: the device udev gave
-    /// the link.  `resolve` names the first device found, whatever the link
-    /// says: here sda's, where the system mounts sdb's.
+    /// the link.  `resolve` names that device, here sdb's, where the first
+    /// found is sda's, and `ambiguous` says it took the link.  With no link
+    /// on /dev, a udev record that alone claims it settles it too; two
+    /// that claim it (each device's rules ask for the link, one gets it)
+    /// settle nothing: the first.
     #[test]
-    #[ignore = "OG4 user item cnames-2: PARTLABEL=dup and LABEL=data resolve to sda1/sda2, the links to sdb1/sdb2; patch ~/backotter-work/og4/patches/cnames-2.diff"]
     fn duplicate_partlabels_and_labels_follow_the_systems_link() {
-        let (t, _) = duplicate_names_tree(true);
+        for (links, dev, by) in [
+            (Links::Dev, "sdb", "udev_link"),
+            (Links::SdbClaims, "sdb", "udev_link"),
+            (Links::BothClaim, "sda", "first"),
+        ] {
+            let t = duplicate_names_tree(links);
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+            let want = |n: u32, link: &str| {
+                (
+                    Some(format!("{dev}{n}")),
+                    format!(
+                        r#"{{"devices":["sda{n}","sdb{n}"],"picked_by":"{by}","link":"{link}"}}"#
+                    ),
+                )
+            };
+            assert_eq!(
+                (
+                    resolved(&v, "fstab", 0),
+                    resolved(&v, "fstab", 1),
+                    resolved(&v, "crypttab", 0)
+                ),
+                (
+                    want(1, "/dev/disk/by-partlabel/dup"),
+                    want(2, "/dev/disk/by-label/data"),
+                    want(1, "/dev/disk/by-partlabel/dup")
+                ),
+                "{by}"
+            );
+        }
+    }
+
+    /// cnames-2: three disks with a partition of one GPT name that needs
+    /// udev's \xNN encoding in its link (a space, a double quote, a comma)
+    /// and an ext4 of one such label; the links on /dev point at sdc's and
+    /// sdb's.  Each resolves to the link's device; `ambiguous` lists the
+    /// three and the link as udev names it.  A name with no link of its
+    /// own on /dev (UTF-8 kept as it is, so a link spelt with \xNN escapes
+    /// of its bytes isn't it) takes the first.
+    #[test]
+    fn duplicate_names_follow_encoded_links_among_three() {
+        let t = crate::testutil::Tree::new("dup-names-3");
+        let names = ["EFI \"sys\", 1", "naïve", "x"];
+        for (disk, maj) in [("sda", 8), ("sdb", 65), ("sdc", 66)] {
+            let img = named_gpt(8192, &names, &[(3, ext4_labelled("my data"))]);
+            named_disk(&t, disk, maj, &img, 3);
+        }
+        t.symlink(
+            "/dev/disk/by-partlabel/EFI\\x20\\x22sys\\x22\\x2c\\x201",
+            "../../sdc1",
+        )
+        .symlink("/dev/disk/by-label/my\\x20data", "../../sdb3")
+        .symlink("/dev/disk/by-partlabel/na\\xc3\\xafve", "../../sdc2");
+        t.file(
+            "/etc/fstab",
+            "PARTLABEL=\"EFI\\040\"sys\",\\0401\" /a vfat noauto 0 0\nLABEL=my\\040data /b ext4 noauto 0 0\nPARTLABEL=naïve /c ext4 noauto 0 0\n",
+        )
+        .file("/proc/self/mountinfo", "");
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
-        let to = |sec: &str, i: usize| {
-            v.at(&["storage", sec, &i.to_string(), "resolves_to"])
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        let want = |dev: &str, n: u32, by: &str, link: &str| {
+            (
+                Some(dev.to_string()),
+                format!(
+                    r#"{{"devices":["sda{n}","sdb{n}","sdc{n}"],"picked_by":"{by}","link":{}}}"#,
+                    Value::from(link).compact()
+                ),
+            )
         };
         assert_eq!(
-            (to("fstab", 0), to("fstab", 1), to("crypttab", 0)),
-            (
-                Some("sdb1".to_string()),
-                Some("sdb2".to_string()),
-                Some("sdb1".to_string())
+            resolved(&v, "fstab", 0),
+            want(
+                "sdc1",
+                1,
+                "udev_link",
+                "/dev/disk/by-partlabel/EFI\\x20\\x22sys\\x22\\x2c\\x201"
             )
         );
+        assert_eq!(
+            resolved(&v, "fstab", 1),
+            want("sdb3", 3, "udev_link", "/dev/disk/by-label/my\\x20data")
+        );
+        assert_eq!(
+            resolved(&v, "fstab", 2),
+            want("sda2", 2, "first", "/dev/disk/by-partlabel/naïve")
+        );
+        assert_eq!(
+            udev_encode("EFI \"sys\", 1"),
+            "EFI\\x20\\x22sys\\x22\\x2c\\x201"
+        );
+        assert_eq!(udev_encode("a\\b/c'é"), "a\\x5cb\\x2fc\\x27é");
+        // What libblkid takes for no character, byte by byte.
+        assert_eq!(
+            udev_encode("a\u{fdd0}\u{ffff}\u{1ffff}\u{fffe}"),
+            "a\\xef\\xb7\\x90\\xef\\xbf\\xbf\\xf0\\x9f\\xbf\\xbf\u{fffe}"
+        );
+        assert_eq!(
+            udev_decode(&udev_encode("my \"d\", $1 é")),
+            "my \"d\", $1 é"
+        );
+    }
+
+    /// cnames-2: what isn't two.  A multi-device btrfs (one filesystem UUID
+    /// on two partitions, each its own device UUID) of one label is one
+    /// filesystem, so LABEL= takes
+    /// the first, as before, whatever udev's link says, with no
+    /// `ambiguous`; an ext4 under a device-mapper device holding the same
+    /// filesystem (an LVM origin's -real) is a layer of it, not another.
+    #[test]
+    fn one_filesystem_on_several_devices_is_not_a_duplicate() {
+        let t = crate::testutil::Tree::new("dup-names-one-fs");
+        for (disk, maj, dev_uuid) in [("sda", 8, 0xdd), ("sdb", 65, 0xde)] {
+            // One filesystem, two members: btrfs's device UUIDs differ.
+            let mut fs = probe::btrfs::sample::image("pool", 0);
+            fs[0x10000 + 0x10b] = dev_uuid;
+            let img = named_gpt(8192, &["p1", "p2"], &[(1, fs)]);
+            named_disk(&t, disk, maj, &img, 2);
+        }
+        t.symlink("/dev/disk/by-label/pool", "../../sdb1");
+        // sda2's ext4 "root", and dm-0 over it with the same.
+        let img = named_gpt(8192, &["p1", "p2"], &[(2, ext4_labelled("root"))]);
+        named_disk(&t, "sdc", 66, &img, 2);
+        t.disk("dm-0", "253:0", &ext4_labelled("root"), 512)
+            .file("/sys/block/dm-0/dm/name", "vg-root\n")
+            .file("/sys/block/sdc/sdc2/holders/dm-0", "")
+            .file("/sys/block/dm-0/slaves/sdc2", "")
+            .symlink("/dev/disk/by-label/root", "../../dm-0");
+        t.file(
+            "/etc/fstab",
+            "LABEL=pool /a btrfs noauto 0 0\nLABEL=root /b ext4 noauto 0 0\n",
+        )
+        .file("/proc/self/mountinfo", "");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        assert_eq!(
+            resolved(&v, "fstab", 0),
+            (Some("sda1".to_string()), String::new())
+        );
+        let (dev, amb) = resolved(&v, "fstab", 1);
+        assert!(dev.is_some(), "{}", v.pretty());
+        assert_eq!(amb, "");
+    }
+
+    /// cnames-2: a cloned disk's btrfs (one filesystem UUID and one device
+    /// UUID on two disks) is two filesystems: `ambiguous`, and udev's link
+    /// settles it.
+    #[test]
+    fn a_cloned_btrfs_is_a_duplicate() {
+        let t = crate::testutil::Tree::new("dup-names-clone");
+        for (disk, maj) in [("sda", 8), ("sdb", 65)] {
+            let img = named_gpt(
+                8192,
+                &["p1"],
+                &[(1, probe::btrfs::sample::image("pool", 0))],
+            );
+            named_disk(&t, disk, maj, &img, 1);
+        }
+        t.symlink("/dev/disk/by-label/pool", "../../sdb1")
+            .file("/etc/fstab", "LABEL=pool /a btrfs noauto 0 0\n")
+            .file("/proc/self/mountinfo", "");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        assert_eq!(
+            resolved(&v, "fstab", 0),
+            (
+                Some("sdb1".to_string()),
+                r#"{"devices":["sda1","sdb1"],"picked_by":"udev_link","link":"/dev/disk/by-label/pool"}"#
+                    .to_string()
+            )
+        );
+    }
+
+    /// cnames-2: what the source had mounted or open beats udev's link,
+    /// which a disk plugged in later can take: LABEL=data mounted from
+    /// sda2 at /b, sda1 under a device-mapper device (opened), while the
+    /// links point at sdb's.  A spec that is udev's link itself
+    /// (/dev/disk/by-label/data, as NixOS writes them) is `ambiguous` the
+    /// same.  With nothing mounted or open, of two udev records that claim
+    /// a link, the one of the higher link priority ("L:") gets it.
+    #[test]
+    fn mounted_and_open_beat_the_link() {
+        let t = duplicate_names_tree(Links::Dev);
+        t.file("/sys/block/sda/sda1/holders/dm-0", "").file(
+            "/proc/self/mountinfo",
+            "36 1 8:2 / /b rw,relatime shared:1 - ext4 /dev/sda2 rw\n",
+        )
+        .file(
+            "/etc/fstab",
+            "PARTLABEL=dup /a ext4 noauto 0 0\nLABEL=data /b ext4 noauto 0 0\nPARTLABEL=three /c ext4 noauto 0 0\n/dev/disk/by-label/data /d ext4 noauto 0 0\n",
+        );
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        let want = |dev: &str, by: &str, link: &str| {
+            let n = &dev[3..];
+            (
+                Some(dev.to_string()),
+                format!(r#"{{"devices":["sda{n}","sdb{n}"],"picked_by":"{by}","link":"{link}"}}"#),
+            )
+        };
+        assert_eq!(
+            resolved(&v, "fstab", 0),
+            want("sda1", "in_use", "/dev/disk/by-partlabel/dup")
+        );
+        assert_eq!(
+            resolved(&v, "fstab", 1),
+            want("sda2", "mounted", "/dev/disk/by-label/data")
+        );
+        assert_eq!(
+            resolved(&v, "fstab", 3),
+            want("sda2", "mounted", "/dev/disk/by-label/data")
+        );
+        assert_eq!(
+            resolved(&v, "crypttab", 0),
+            want("sda1", "in_use", "/dev/disk/by-partlabel/dup")
+        );
+        // Offline, both records claim the links; sda's at lvm2's -100.
+        let t = duplicate_names_tree(Links::BothClaim);
+        t.file("/run/udev/data/b8:1", "S:disk/by-partlabel/dup\nL:-100\n")
+            .file("/run/udev/data/b8:2", "S:disk/by-label/data\nL:-100\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        assert_eq!(
+            resolved(&v, "fstab", 1),
+            want("sdb2", "udev_link", "/dev/disk/by-label/data")
+        );
+    }
+
+    /// cnames-2 review: a dd clone of the system disk plugged in after
+    /// boot (sdb: the same filesystem UUID, label and PARTUUID) takes
+    /// udev's links, but the device mounted at the entry's own mount point
+    /// is the one it names, and else the only mounted one; only with
+    /// several mounted and none at the entry's mount point does the link
+    /// settle it.
+    #[test]
+    fn a_hot_plugged_clone_does_not_take_the_mounted_device() {
+        const UUID: &str = "10111213-1415-1617-1819-1a1b1c1d1e1f";
+        const PARTUUID: &str = "cafe0000-0000-4000-8000-000000000001";
+        let tree = |both_mounted: bool| {
+            let t = crate::testutil::Tree::new("dup-names-clone-plugged");
+            for (disk, maj) in [("sda", 8), ("sdb", 65)] {
+                let img = named_gpt(8192, &["root"], &[(1, ext4_labelled("root"))]);
+                named_disk(&t, disk, maj, &img, 1);
+            }
+            t.symlink(&format!("/dev/disk/by-uuid/{UUID}"), "../../sdb1")
+                .symlink("/dev/disk/by-label/root", "../../sdb1")
+                .symlink(&format!("/dev/disk/by-partuuid/{PARTUUID}"), "../../sdb1")
+                .symlink("/dev/disk/by-partlabel/root", "../../sdb1")
+                .file(
+                    "/etc/fstab",
+                    format!(
+                        "UUID={UUID} / ext4 defaults 0 1\nLABEL=root /alt ext4 noauto 0 0\nPARTUUID={PARTUUID} /p ext4 noauto 0 0\n/dev/disk/by-partlabel/root /q ext4 noauto 0 0\nLABEL=root /mnt/clone ext4 noauto 0 0\n"
+                    ),
+                )
+                .file(
+                    "/proc/self/mountinfo",
+                    if both_mounted {
+                        "36 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n37 36 65:1 / /mnt/clone rw,relatime shared:2 - ext4 /dev/sdb1 rw\n"
+                    } else {
+                        "36 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+                    },
+                );
+            t
+        };
+        let want = |dev: &str, by: &str, link: &str| {
+            (
+                Some(dev.to_string()),
+                format!(r#"{{"devices":["sda1","sdb1"],"picked_by":"{by}","link":"{link}"}}"#),
+            )
+        };
+        let by_uuid = format!("/dev/disk/by-uuid/{UUID}");
+        let by_partuuid = format!("/dev/disk/by-partuuid/{PARTUUID}");
+        // Only sda1 mounted (at /): every entry names it.
+        let t = tree(false);
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|i| resolved(&v, "fstab", i)),
+            [
+                want("sda1", "mounted", &by_uuid),
+                want("sda1", "mounted", "/dev/disk/by-label/root"),
+                want("sda1", "mounted", &by_partuuid),
+                want("sda1", "mounted", "/dev/disk/by-partlabel/root"),
+                want("sda1", "mounted", "/dev/disk/by-label/root"),
+            ],
+            "{}",
+            v.pretty()
+        );
+        // The backup sources go by the same device: / is sda1's.
+        assert!(
+            !v.pretty().contains("\"resolves_to\": \"sdb1\""),
+            "{}",
+            v.pretty()
+        );
+        // Both mounted: each at its own entry's mount point wins; elsewhere
+        // udev's link.
+        let t = tree(true);
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        assert_eq!(
+            [0, 1, 4].map(|i| resolved(&v, "fstab", i)),
+            [
+                want("sda1", "mounted", &by_uuid),
+                want("sdb1", "udev_link", "/dev/disk/by-label/root"),
+                want("sdb1", "mounted", "/dev/disk/by-label/root"),
+            ],
+            "{}",
+            v.pretty()
+        );
+    }
+
+    /// cnames-2 review, docs/design/qubes.md's rule: a thin snapshot of
+    /// dom0's root LV (another LVM device-mapper device holding the same
+    /// ext4, activated after it) takes udev's by-uuid link, but fstab's
+    /// UUID= names the mounted origin, whichever the dump finds first.
+    #[test]
+    fn a_thin_snapshot_does_not_take_the_mounted_origin() {
+        const UUID: &str = "10111213-1415-1617-1819-1a1b1c1d1e1f";
+        for (origin, snap) in [("dm-0", "dm-1"), ("dm-1", "dm-0")] {
+            let t = crate::testutil::Tree::new("dup-names-qubes-snap");
+            let fs = ext4_labelled("root");
+            t.disk("dm-2", "253:2", &vec![0u8; 65536], 512)
+                .file("/sys/block/dm-2/dm/name", "qubes_dom0-root--pool-tpool\n")
+                .file("/sys/block/dm-2/dm/uuid", "LVM-poolpoolpoolpool-tpool\n");
+            for (dm, name, uuid) in [
+                (origin, "qubes_dom0-root", "LVM-originoriginorigin"),
+                (snap, "qubes_dom0-root--back", "LVM-snapsnapsnapsnap"),
+            ] {
+                let minor = &dm[3..];
+                t.disk(dm, &format!("253:{minor}"), &fs, 512)
+                    .file(&format!("/sys/block/{dm}/dm/name"), format!("{name}\n"))
+                    .file(&format!("/sys/block/{dm}/dm/uuid"), format!("{uuid}\n"))
+                    .file(&format!("/sys/block/{dm}/slaves/dm-2"), "")
+                    .file(&format!("/sys/block/dm-2/holders/{dm}"), "");
+            }
+            let minor = &origin[3..];
+            t.symlink(
+                &format!("/dev/disk/by-uuid/{UUID}"),
+                &format!("../../{snap}"),
+            )
+            .file("/etc/fstab", format!("UUID={UUID} / ext4 defaults 0 1\n"))
+            .file(
+                "/proc/self/mountinfo",
+                format!("36 1 253:{minor} / / rw,relatime shared:1 - ext4 /dev/mapper/qubes_dom0-root rw\n"),
+            );
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+            assert_eq!(
+                resolved(&v, "fstab", 0),
+                (
+                    Some(origin.to_string()),
+                    format!(
+                        r#"{{"devices":["dm-0","dm-1"],"picked_by":"mounted","link":"/dev/disk/by-uuid/{UUID}"}}"#
+                    )
+                ),
+                "origin {origin}: {}",
+                v.pretty()
+            );
+        }
     }
 
     /// Ubuntu's ZFS + encryption install, dumped --only-disk nvme0n1 (the

@@ -2745,4 +2745,57 @@ mod tests {
         let n = Cmd::new(&["mkdir", "-p", "/x"]);
         assert_eq!(n.shell_elided(), n.shell());
     }
+
+    /// OG4 cnames-2: the dump's `ambiguous` fstab entry is a
+    /// `duplicate_name` Note in the plan document, with its fields, and in
+    /// its `text`; no Problem of it.  Only vda is restored, so only vda1
+    /// keeps the name.
+    #[test]
+    fn duplicate_name_note_in_the_document() {
+        let tree = rescue("json-dup-name");
+        let sys = sys_of(&tree);
+        let layout = sample::fittable().replace(
+            "\"spec\": \"UUID=0b0e2c6e-1111-4222-8333-444455556666\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\"",
+            "\"spec\": \"PARTLABEL=a\\\"b\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\", \"ambiguous\": {\"devices\": [\"vda1\", \"sdb1\", \"sdc1\"], \"picked_by\": \"first\", \"link\": \"/dev/disk/by-partlabel/a\\\\x22b\"}",
+        );
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
+        let (_, v, _) = plan(&layout, &args, &sys);
+        let notes: Vec<&Value> = v
+            .arr_at(&["notes"])
+            .iter()
+            .filter(|x| x.get_str("code") == Some("duplicate_name"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{}", v.pretty());
+        let note = notes[0];
+        let text = "fstab's /boot (PARTLABEL=a\"b): three partitions have that GPT name, vda1, sdb1 and sdc1; vda1 is taken as the one it names, the first found: nothing in the dump says which one udev's link /dev/disk/by-partlabel/a\\x22b pointed to; only vda1 of them is restored, so the restored system has the name once";
+        assert_eq!(note.get_str("text"), Some(text));
+        assert_eq!(
+            (
+                note.get_str("spec"),
+                note.get_str("mount"),
+                note.get_str("picked"),
+                note.get_str("picked_by"),
+                note.get_str("link")
+            ),
+            (
+                Some("PARTLABEL=a\"b"),
+                Some("/boot"),
+                Some("vda1"),
+                Some("first"),
+                Some("/dev/disk/by-partlabel/a\\x22b")
+            )
+        );
+        assert_eq!(
+            note.arr_at(&["devices"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>(),
+            ["vda1", "sdb1", "sdc1"]
+        );
+        assert_eq!(codes(&v), ["password_needed"]);
+        assert!(
+            v.get_str("text")
+                .is_some_and(|t| t.contains(&format!("#   - {text}\n")))
+        );
+    }
 }

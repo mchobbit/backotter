@@ -616,3 +616,54 @@ fn partlabels_set_from_argv_pass_report_bugs_proof() {
     let q: Vec<bool> = names.iter().map(|n| n.contains('"')).collect();
     assert_eq!(q, [true, true, false, true, true, false], "{names:?}");
 }
+
+/// OG4 cnames-2: a dump whose fstab names one of two hostile, duplicate
+/// GPT names (debian13-stack's ESPs, renamed `Zorblax "esp", 1`) carries
+/// `ambiguous` with udev's encoded link, and its plan a `duplicate_name`
+/// Note quoting the spec and the link.  report-bug's proof holds (the
+/// redacted plan maps back to the original's, Note too), nothing of the
+/// name is left in the redacted dump, and the Note is a plan line of its
+/// own.
+#[test]
+fn duplicate_name_note_passes_report_bugs_proof() {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/corpus/debian13-stack/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let (old, new) = ("EFI system partition", "Zorblax \"esp\", 1");
+    let text = text
+        .replace(
+            &format!("\"partlabel\": \"{old}\""),
+            &format!("\"partlabel\": {}", Value::from(new).compact()),
+        )
+        .replace(
+            &format!("by-partlabel/{}\"", udev_enc(old).replace('\\', "\\\\")),
+            &format!("by-partlabel/{}\"", udev_enc(new).replace('\\', "\\\\")),
+        );
+    let entry = "\"spec\": \"UUID=BC00-0001\",\n        \"file\": \"/boot/efi\"";
+    assert_eq!(text.matches(entry).count(), 1);
+    let spec = Value::from(format!("PARTLABEL={new}")).compact();
+    let link = Value::from(format!("/dev/disk/by-partlabel/{}", udev_enc(new))).compact();
+    let renamed = text.replace(entry, &format!("\"spec\": {spec}, \"file\": \"/boot/efi\""));
+    let at = "\"passno\": 1,\n        \"resolves_to\": \"vda1\"";
+    assert_eq!(renamed.matches(at).count(), 1);
+    let noted = renamed.replace(
+        at,
+        &format!("\"passno\": 1, \"resolves_to\": \"vda1\", \"ambiguous\": {{\"devices\": [\"vda1\", \"vdb1\"], \"picked_by\": \"udev_link\", \"link\": {link}}}"),
+    );
+    assert_eq!(noted.matches("\"ambiguous\"").count(), 1);
+    let lines = |t: &str| {
+        let r = crate::bugreport::check_plan(t);
+        assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+        r.unwrap().1
+    };
+    // Its plan has no other Note: "#", "# Notes:" and the Note.
+    assert_eq!(lines(&noted), lines(&renamed) + 3);
+    let (red, _) = redact(&parse(&noted).unwrap());
+    let s = red.pretty();
+    for w in ["Zorblax", "esp\\\\x22"] {
+        assert!(!s.contains(w), "{w} in the redacted dump");
+    }
+    assert!(s.contains("\"picked_by\": \"udev_link\""));
+}

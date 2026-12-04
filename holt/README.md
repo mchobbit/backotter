@@ -231,7 +231,20 @@ hand, then `--only boot`.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names; a mount that is a directory of another
-  mount of the same filesystem (a bind) says which (`alias_of`).
+  mount of the same filesystem (a bind) says which (`alias_of`).  An fstab
+  or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
+  udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
+  one, that two or more filesystems or partitions hold names the one the
+  source had mounted (at the entry's mount point, where more than one is),
+  else the one it had open or assembled, else the one udev's link pointed
+  to, as libmount and systemd take it, else the first found; `ambiguous`
+  beside `resolves_to` lists them (`devices`), says why (`picked_by`:
+  `mounted`, `in_use`, `udev_link` or `first`) and gives the link looked
+  for (`link`, none where udev makes none: a LUKS header's label), and
+  load's plan has a `duplicate_name` Note of it.  One filesystem on several
+  devices (a multi-device btrfs, an md array, each member its own; a
+  cloned disk's copy is another), a layer under another of them and a
+  classic LVM snapshot beside its origin aren't two.
 - `storage.sys_tz_minuteswest` (Linux, the running system only): the
   kernel's time zone, minutes west of UTC, as `hwclock --systz` set it.
   Linux's vfat keeps FAT's local-time stamps through it unless the mount

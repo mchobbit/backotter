@@ -41,6 +41,10 @@ impl Kind {
 pub struct Udev {
     pub props: Vec<(String, String)>,
     pub links: Vec<String>,
+    /// "L:N": the priority udev gave this device's links (lvm2 marks a
+    /// snapshot's -100), where the record has it.  Of devices that ask for
+    /// one link, the one of the highest gets it.
+    pub link_priority: Option<i32>,
 }
 
 impl Udev {
@@ -63,6 +67,8 @@ pub(crate) fn parse_udev(text: &str) -> Udev {
             }
         } else if let Some(s) = line.strip_prefix("S:") {
             u.links.push(format!("/dev/{s}"));
+        } else if let Some(l) = line.strip_prefix("L:") {
+            u.link_priority = l.trim().parse().ok();
         }
     }
     u.links.sort();
@@ -454,6 +460,7 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
                 links: vec![],
+                link_priority: None,
             },
         };
         assert_eq!(mk("nvme0n1", &[]).transport().as_deref(), Some("nvme"));

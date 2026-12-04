@@ -171,6 +171,229 @@ const COMPAT_DIRS: [&str; 3] = [
     "/usr/local/share/zfs/compatibility.d",
 ];
 
+/// The source disks source device DEV sits on: its own, its partition's
+/// (a BSD label's too), else its slaves' (md members, device-mapper).
+fn source_disks(layout: &Layout, dev: &str) -> Vec<String> {
+    fn walk(l: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
+        if let Some(d) = l.disks.iter().find(|d| {
+            d.name == dev
+                || d.parts.iter().any(|p| p.name == dev)
+                || crate::other::load::label_node(l, d, "", dev).is_some()
+        }) {
+            if !out.contains(&d.name) {
+                out.push(d.name.clone());
+            }
+            return;
+        }
+        if depth < 8 {
+            for s in l.slaves(dev) {
+                walk(l, &s, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(layout, dev, 0, &mut out);
+    out
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
+}
+
+/// A `duplicate_name` Note for each fstab and crypttab entry whose name
+/// more than one filesystem, LUKS header, swap area or partition held on
+/// the source (the dump's `ambiguous`, OG4 cnames-2): which devices, the
+/// one the plan takes as it and why, and which of them the restore keeps
+/// (RESTORED: the source disks mapped, none where the plan maps none), so
+/// udev may give it to another at a later boot.  Never a Problem: the
+/// source booted so, and the restore is as the source was.
+fn duplicate_name_notes(layout: &Layout, restored: Option<&[String]>) -> Vec<Note> {
+    use crate::json::Value;
+    let mut out = Vec::new();
+    for (sec, spec_key, at_key, field) in [
+        ("fstab", "spec", "file", "mount"),
+        ("crypttab", "device", "name", "name"),
+    ] {
+        for e in layout.arr(&["storage", sec]) {
+            let Some(a) = e.get("ambiguous") else {
+                continue;
+            };
+            let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+            let (Some(spec), Some(at), Some(picked)) = (
+                str_of(e, spec_key),
+                str_of(e, at_key),
+                str_of(e, "resolves_to"),
+            ) else {
+                continue;
+            };
+            let devices: Vec<String> = a
+                .get("devices")
+                .and_then(Value::as_array)
+                .map(|d| {
+                    d.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if devices.len() < 2 {
+                continue;
+            }
+            let by = str_of(a, "picked_by").unwrap_or_else(|| "first".into());
+            let link = str_of(a, "link");
+            // The tag, or udev's link of one (/dev/disk/by-label/X).
+            let key = match spec.trim_matches('"').strip_prefix("/dev/disk/by-") {
+                Some(p) => match p.split_once('/').map(|(d, _)| d) {
+                    Some("label") => "LABEL",
+                    Some("partlabel") => "PARTLABEL",
+                    Some("uuid") => "UUID",
+                    Some("partuuid") => "PARTUUID",
+                    _ => "",
+                },
+                None => spec.split_once('=').map_or("", |(k, _)| k),
+            };
+            let kind = layout
+                .content(&picked)
+                .and_then(|c| c.get("type"))
+                .and_then(Value::as_str);
+            let (what, relabel, reuuid) = match (kind, sec) {
+                (Some("crypto_LUKS"), _) => (
+                    "LUKS containers",
+                    "relabel one of them (cryptsetup config --label)",
+                    "give one of them a new UUID (cryptsetup luksUUID --uuid)",
+                ),
+                (Some("swap"), _) => (
+                    "swap areas",
+                    "relabel one of them (swaplabel -L)",
+                    "give one of them a new UUID (swaplabel -U)",
+                ),
+                (_, "crypttab") => (
+                    "devices",
+                    "relabel one of them",
+                    "give one of them a new UUID",
+                ),
+                _ => (
+                    "filesystems",
+                    "relabel one of them",
+                    "give one of them a new UUID",
+                ),
+            };
+            let (held, fix) = match key {
+                "LABEL" => (format!("{what} have that label"), relabel.to_string()),
+                "PARTLABEL" => (
+                    "partitions have that GPT name".to_string(),
+                    "rename one of the partitions".to_string(),
+                ),
+                "UUID" => (format!("{what} have that UUID"), reuuid.to_string()),
+                "PARTUUID" => (
+                    "partitions have that UUID".to_string(),
+                    "give one of the partitions a new UUID".to_string(),
+                ),
+                _ => (
+                    "devices have that name".to_string(),
+                    "rename one of them".to_string(),
+                ),
+            };
+            // Thin snapshots of an LV hold its filesystem as it is.
+            let lv = |d: &String| {
+                layout
+                    .device(d)
+                    .and_then(|x| x.get("target"))
+                    .and_then(Value::as_str)
+                    == Some("lvm")
+            };
+            let fix = if matches!(key, "LABEL" | "UUID") && devices.iter().all(lv) {
+                format!("{fix}, or remove one that is a snapshot no longer needed")
+            } else {
+                fix
+            };
+            let why = match (by.as_str(), &link) {
+                ("udev_link", Some(l)) => {
+                    format!("the one udev's link {l} pointed to on the source")
+                }
+                ("mounted", _) => "the one the source had mounted".to_string(),
+                ("in_use", _) => "the one the source had in use (opened or assembled)".to_string(),
+                (_, Some(l)) => format!(
+                    "the first found: nothing in the dump says which one udev's link {l} pointed to"
+                ),
+                _ => "the first found".to_string(),
+            };
+            let count = |k: usize| match k {
+                2 => "two".to_string(),
+                3 => "three".to_string(),
+                k => k.to_string(),
+            };
+            let n = count(devices.len());
+            let other = |k: usize| if k == 2 { "the other" } else { "another" };
+            let kept: Option<Vec<String>> = restored.map(|r| {
+                devices
+                    .iter()
+                    .filter(|d| {
+                        let disks = source_disks(layout, d);
+                        !disks.is_empty() && disks.iter().all(|x| r.contains(x))
+                    })
+                    .cloned()
+                    .collect()
+            });
+            let after = match kept {
+                None => format!(
+                    "if {} restored with the name, udev may at a later boot give it to {}: {fix}",
+                    if devices.len() == 2 {
+                        "both are".to_string()
+                    } else {
+                        format!("all {n} are")
+                    },
+                    other(devices.len())
+                ),
+                Some(k) if k.len() == devices.len() => format!(
+                    "the restored disks keep the name on {}, so at a later boot udev may give it to {}: {fix}",
+                    if k.len() == 2 {
+                        "both".to_string()
+                    } else {
+                        format!("all {n}")
+                    },
+                    other(k.len())
+                ),
+                Some(k) if k.len() >= 2 => format!(
+                    "the restored disks keep the name on {} of them, {}, so at a later boot udev may give it to {}: {fix}",
+                    count(k.len()),
+                    and_list(&k),
+                    other(k.len())
+                ),
+                Some(k) if k.len() == 1 && k[0] == picked => format!(
+                    "only {picked} of them is restored, so the restored system has the name once"
+                ),
+                Some(k) if k.len() == 1 => format!(
+                    "only {} of them is restored, so the restored system has the name once, on {}, not on {picked}",
+                    k[0], k[0]
+                ),
+                Some(_) => "none of them is restored".to_string(),
+            };
+            out.push(
+                Note::new(
+                    NoteCode::DuplicateName,
+                    format!(
+                        "{sec}'s {at} ({spec}): {n} {held}, {}; {picked} is taken as the one it names, {why}; {after}",
+                        and_list(&devices)
+                    ),
+                )
+                .with("spec", spec.as_str())
+                .with(field, at.as_str())
+                .with("devices", devices)
+                .with("picked", picked.as_str())
+                .with("picked_by", by.as_str())
+                .with("link", link.as_deref()),
+            );
+        }
+    }
+    out
+}
+
 /// load's `zpool create` passes every feature the source pool had enabled or
 /// active as `-o feature@F=enabled`, and the pool's local properties
 /// (`compatibility=` among them) as `-o` (commands.rs).  A rescue system whose
@@ -634,6 +857,11 @@ fn check_listed(
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
     notes.extend(raw_notes.0);
+    let restored: Vec<String> = mapping.pairs.iter().map(|(s, _)| s.clone()).collect();
+    notes.extend(duplicate_name_notes(
+        layout,
+        (!restored.is_empty()).then_some(restored.as_slice()),
+    ));
     problems.extend(zfs_problems(sys, layout, &mut notes));
     problems.extend(super::kernelfs::problems(
         sys, opts, layout, &built, &mut notes,
@@ -2018,5 +2246,169 @@ mod tests {
             text_repo_redacted("no URL: u:p@h"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    /// OG4 cnames-2: an fstab or crypttab entry the dump marks `ambiguous`
+    /// gets one `duplicate_name` Note naming every device, the one taken
+    /// and why (udev's link, the mounted one, the first: the dump had no
+    /// link), and that the names stay as they were; a Note, never a
+    /// Problem.  An entry without it, or with fewer than two devices, none.
+    #[test]
+    fn duplicate_names_are_noted() {
+        let with = |fstab: &str, crypttab: &str| {
+            let l = sample::bios_mbr()
+                .replace(
+                    "{\"spec\": \"UUID=0b0e2c6e-1111-4222-8333-444455556666\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\"}",
+                    fstab,
+                )
+                .replace("\"crypttab\": null", &format!("\"crypttab\": [{crypttab}]"));
+            Layout::from_json(crate::json::parse(&l).unwrap()).unwrap()
+        };
+        let fstab = |spec: &str, amb: &str| {
+            format!(
+                "{{\"spec\": {}, \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\"{amb}}}",
+                crate::json::Value::from(spec).compact()
+            )
+        };
+        let l = with(
+            &fstab(
+                "LABEL=boot",
+                ", \"ambiguous\": {\"devices\": [\"vda1\", \"vdb1\"], \"picked_by\": \"udev_link\", \"link\": \"/dev/disk/by-label/boot\"}",
+            ),
+            "{\"name\": \"c\", \"device\": \"PARTLABEL=my disk\", \"key_file\": null, \"options\": [\"luks\"], \"resolves_to\": \"vda2\", \"ambiguous\": {\"devices\": [\"vda2\", \"vdb2\", \"vdc2\"], \"picked_by\": \"first\", \"link\": \"/dev/disk/by-partlabel/my\\\\x20disk\"}}",
+        );
+        let n = duplicate_name_notes(&l, None);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(n.iter().all(|n| n.code == NoteCode::DuplicateName));
+        assert_eq!(
+            n[0].text,
+            "fstab's /boot (LABEL=boot): two filesystems have that label, vda1 and vdb1; vda1 is taken as the one it names, the one udev's link /dev/disk/by-label/boot pointed to on the source; if both are restored with the name, udev may at a later boot give it to the other: relabel one of them"
+        );
+        assert_eq!(
+            n[1].text,
+            "crypttab's c (PARTLABEL=my disk): three partitions have that GPT name, vda2, vdb2 and vdc2; vda2 is taken as the one it names, the first found: nothing in the dump says which one udev's link /dev/disk/by-partlabel/my\\x20disk pointed to; if all three are restored with the name, udev may at a later boot give it to another: rename one of the partitions"
+        );
+        let j = n[0].to_json().compact();
+        assert_eq!(
+            j,
+            r#"{"code":"duplicate_name","text":"fstab's /boot (LABEL=boot): two filesystems have that label, vda1 and vdb1; vda1 is taken as the one it names, the one udev's link /dev/disk/by-label/boot pointed to on the source; if both are restored with the name, udev may at a later boot give it to the other: relabel one of them","spec":"LABEL=boot","mount":"/boot","devices":["vda1","vdb1"],"picked":"vda1","picked_by":"udev_link","link":"/dev/disk/by-label/boot"}"#
+        );
+        assert_eq!(n[1].str_field("name"), Some("c"));
+        // UUID=, PARTUUID=, the mounted one, the one in use, no link, and
+        // what the restore keeps (vda: vda1 and vda3 are on it, vdb1 not).
+        let vda = ["vda".to_string()];
+        let both = "the restored disks keep the name on both, so at a later boot udev may give it to the other";
+        for (spec, devs, by, link, restored, want) in [
+            (
+                "UUID=ab",
+                "\"vda1\", \"vda3\"",
+                "mounted",
+                "null",
+                Some(&vda[..]),
+                format!("two filesystems have that UUID, vda1 and vda3; vda1 is taken as the one it names, the one the source had mounted; {both}: give one of them a new UUID"),
+            ),
+            (
+                "PARTUUID=cd",
+                "\"vda1\", \"vda3\"",
+                "first",
+                "null",
+                Some(&vda[..]),
+                format!("two partitions have that UUID, vda1 and vda3; vda1 is taken as the one it names, the first found; {both}: give one of the partitions a new UUID"),
+            ),
+            (
+                "LABEL=b",
+                "\"vda1\", \"vdb1\"",
+                "in_use",
+                "\"/dev/disk/by-label/b\"",
+                Some(&vda[..]),
+                "two filesystems have that label, vda1 and vdb1; vda1 is taken as the one it names, the one the source had in use (opened or assembled); only vda1 of them is restored, so the restored system has the name once".to_string(),
+            ),
+            (
+                "/dev/disk/by-label/b",
+                "\"vda1\", \"vda3\", \"vdb1\"",
+                "udev_link",
+                "\"/dev/disk/by-label/b\"",
+                Some(&vda[..]),
+                "three filesystems have that label, vda1, vda3 and vdb1; vda1 is taken as the one it names, the one udev's link /dev/disk/by-label/b pointed to on the source; the restored disks keep the name on two of them, vda1 and vda3, so at a later boot udev may give it to the other: relabel one of them".to_string(),
+            ),
+            (
+                "LABEL=b",
+                "\"vda1\", \"vdb1\"",
+                "first",
+                "null",
+                Some(&["vdz".to_string()][..]),
+                "two filesystems have that label, vda1 and vdb1; vda1 is taken as the one it names, the first found; none of them is restored".to_string(),
+            ),
+        ] {
+            let l = with(
+                &fstab(
+                    spec,
+                    &format!(
+                        ", \"ambiguous\": {{\"devices\": [{devs}], \"picked_by\": \"{by}\", \"link\": {link}}}"
+                    ),
+                ),
+                "",
+            );
+            let n = duplicate_name_notes(&l, restored);
+            assert_eq!(n.len(), 1);
+            assert_eq!(n[0].text, format!("fstab's /boot ({spec}): {want}"));
+        }
+        // The one taken not restored, another one is; a swap area's UUID.
+        let l = with(
+            &fstab(
+                "LABEL=b",
+                ", \"ambiguous\": {\"devices\": [\"vdb1\", \"vda1\"], \"picked_by\": \"first\", \"link\": null}",
+            )
+            .replace("\"resolves_to\": \"vda1\"", "\"resolves_to\": \"vdb1\""),
+            "",
+        );
+        assert_eq!(
+            duplicate_name_notes(&l, Some(&vda[..]))[0].text,
+            "fstab's /boot (LABEL=b): two filesystems have that label, vdb1 and vda1; vdb1 is taken as the one it names, the first found; only vda1 of them is restored, so the restored system has the name once, on vda1, not on vdb1"
+        );
+        let l = with(
+            &fstab(
+                "UUID=ef",
+                ", \"ambiguous\": {\"devices\": [\"vda2\", \"vdb2\"], \"picked_by\": \"first\", \"link\": null}",
+            )
+            .replace("\"resolves_to\": \"vda1\"", "\"resolves_to\": \"vda2\""),
+            "",
+        );
+        assert_eq!(
+            duplicate_name_notes(&l, None)[0].text,
+            "fstab's /boot (UUID=ef): two swap areas have that UUID, vda2 and vdb2; vda2 is taken as the one it names, the first found; if both are restored with the name, udev may at a later boot give it to the other: give one of them a new UUID (swaplabel -U)"
+        );
+        // None: no `ambiguous`, or one device only.
+        for amb in [
+            String::new(),
+            ", \"ambiguous\": {\"devices\": [\"vda1\"], \"picked_by\": \"first\", \"link\": null}"
+                .to_string(),
+        ] {
+            assert!(duplicate_name_notes(&with(&fstab("LABEL=boot", &amb), ""), None).is_empty());
+        }
+    }
+
+    /// The Note reaches the plan's text and stays a Note: exit 0, no
+    /// Problem.  sdb isn't restored: the name is vda1's alone after.
+    #[test]
+    fn duplicate_name_note_in_the_plan() {
+        let t = tree();
+        let runner = FakeRunner::default().with(
+            "/usr/sbin/rustic-bko --version",
+            "rustic 0.11.4+backotter.4\n",
+        );
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let l = sample::bios_mbr().replace(
+            "\"spec\": \"UUID=0b0e2c6e-1111-4222-8333-444455556666\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\"",
+            "\"spec\": \"LABEL=boot\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\", \"ambiguous\": {\"devices\": [\"vda1\", \"sdb1\"], \"picked_by\": \"udev_link\", \"link\": \"/dev/disk/by-label/boot\"}",
+        );
+        let l = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let (code, out, err) = run(&l, &opts(&["--map", "vda=vdb", "--repo", "/srv/r"]), &s);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            out.contains("#   - fstab's /boot (LABEL=boot): two filesystems have that label, vda1 and sdb1; vda1 is taken as the one it names, the one udev's link /dev/disk/by-label/boot pointed to on the source; only vda1 of them is restored, so the restored system has the name once\n"),
+            "{out}"
+        );
+        assert!(!out.contains("# Problems"), "{out}");
     }
 }

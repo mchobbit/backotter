@@ -125,6 +125,7 @@ codes! {
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
         KernelMountUnchecked => "kernel_mount_unchecked",
         RawImagesUnchecked => "raw_images_unchecked",
+        DuplicateName => "duplicate_name",
         Other => "other",
     }
 }

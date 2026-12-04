@@ -738,6 +738,19 @@ the update merges. The two images were repaired by an update that boots
 through the install's own NVRAM entry: `vm-update --ship --guest-vars`
 (the guest's `uefi-vars.fd`, on a copy), which the broken copy can't stop.
 
+With both booting, their SticTest2 on Chopin (t2s-20261204T0459-8358)
+FAILed 9 checks each on "No space left on device": the fixture lives on the
+guest's root (`/var/tmp/st1`), and `compare/torture.sh`'s 1 GiB of random
+data, which neither compresses nor deduplicates, landed seven times (the
+source, four restores, two repositories at 1.1 GiB each) on roots of 9.8
+GB (guix15-lvm's LV) and 8.8 GB (guix15-zfs's partition) that also hold
+the store and /root. torture.sh's `TORTURE_BIG_MB` (default 1024) sets its
+size; guix15-lvm's and guix15-zfs's check.sh set 128, while guix15,
+guix15-bios and guix15-luks keep the 1 GiB case on Guix. inner.sh records
+the size in `st1/info`, with the root's use at the start, at its peak (all
+of the fixture still in place) and at the end, and the blocks the sparse
+file and big-random take in the source and each restore.
+
 ## What already works, and what doesn't
 
 **bko-holt `dump`:**

@@ -103,7 +103,12 @@ What the script does:
   guix15's `4 6` did (upeak 12.8-13.2 GiB, 11-16k memory.high events, ~3 GiB
   to zram), and unthrottled its RAM disk (rdpeak) was 9.0-9.5 GiB, not the
   6.3 resident under the limit.  guix15, guix15-bios and guix15-luks (one
-  check; guix15-lvm and guix15-zfs since 2026-12-02, unmeasured) went to `10.5 5` and nixos2605 (upeak 11.7-12.0, rdpeak 7.9-8.2) to
+  check; guix15-lvm and guix15-zfs since 2026-12-02, unmeasured, and since
+  2026-12-04 with a 128 MiB big-random, TORTURE_BIG_MB in their check.sh:
+  torture.sh's 1 GiB of random data, in the source, four restores and two
+  repositories on the guest's root, filled their 9.8 and 8.8 GB roots in
+  t2s-20261204T0459-8358; inner.sh logs the root's use, start, peak and end,
+  and the size used in st1/info) went to `10.5 5` and nixos2605 (upeak 11.7-12.0, rdpeak 7.9-8.2) to
   `9.5 5`, each D about 1.1 x rdpeak and D + M over 1.1 x upeak, with no
   memory.high event in their proving runs; pikaos4's `3 6` covers its upeak
   (4.2 GiB; its 13.6 GiB peaks were page cache).  Their D is over Czerny's and

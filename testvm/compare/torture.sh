@@ -7,8 +7,18 @@
 #
 # Each kind is attempted on its own; what the filesystem refuses (some don't
 # support every inode flag, for one) is reported and skipped.
+#
+# TORTURE_BIG_MB: big-random's size in MiB (default 1024, the 1 GiB every
+# guest had).  Random, so it doesn't compress or deduplicate: a fixture that
+# holds it in its source, each restore target and each repository needs it
+# that many times over.  SticTest1's guix15-lvm and guix15-zfs set 128: their
+# roots (9.8 and 8.8 GB) had no room for seven copies (SticTest2
+# t2s-20261204T0459-8358).  The 1 GiB sparse file stays: it costs blocks
+# only for its two data runs.
 
 set -uo pipefail
+BIG_MB=${TORTURE_BIG_MB:-1024}
+[[ $BIG_MB =~ ^[1-9][0-9]*$ ]] || { echo "torture.sh: TORTURE_BIG_MB is a size in MiB, not '$BIG_MB'" >&2; exit 1; }
 
 [[ $# -eq 1 && -d $1 ]] || { echo "usage: $0 ROOT" >&2; exit 1; }
 T=$1/root/bko-torture
@@ -65,13 +75,13 @@ mknod "$T/blockdev" b 7 0
 mkfifo "$T/fifo"
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$T/socket"
 
-# A 1 GiB sparse file with data at two places, and a 1 GiB file of random
-# data (Mondo handled big files separately).
+# A 1 GiB sparse file with data at two places, and a file of random data,
+# 1 GiB unless TORTURE_BIG_MB says (Mondo handled big files separately).
 rm -f "$T/sparse"
 truncate -s 1G "$T/sparse"
 echo "start" | dd of="$T/sparse" conv=notrunc status=none
 echo "middle" | dd of="$T/sparse" bs=1M seek=512 conv=notrunc status=none
-head -c 1G /dev/urandom >"$T/big-random"
+head -c "${BIG_MB}M" /dev/urandom >"$T/big-random"
 # Holes smaller than a chunk: one 64 KiB hole between two 256 KiB runs of
 # data (inside one blob), and a hole in the last, partial block (as in a
 # sparse-copied ELF file or locale-archive).  A restore that only skips

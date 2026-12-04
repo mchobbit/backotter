@@ -9,7 +9,14 @@
 # snapshot node identity, the stores' hard links, mtime 1 and modes), prints
 # PASS/FAIL/LIMIT lines, writes results.json; exit 0 if nothing FAILs.
 # Logs: $STC_LOGS/run-TIME/ (STC_LOGS: ~/backotter-work/stictest1/GUEST/logs
-# by default).  guix15/check.sh and guix15-bios/check.sh are the same file.
+# by default).  guix15/check.sh and guix15-bios/check.sh are the same file;
+# so are guix15-lvm/check.sh and guix15-zfs/check.sh, which differ from
+# guix15-luks's in TORTURE_BIG_MB alone: torture.sh's big-random is 128 MiB
+# here, not 1 GiB, since it lands seven times on the guest's root (source,
+# four restores, two repositories) and their roots (9.8 and 8.8 GB) ran out
+# of room at 1 GiB (SticTest2 t2s-20261204T0459-8358); guix15, guix15-bios
+# and guix15-luks keep the 1 GiB.
+TORTURE_BIG_MB=128
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 G=$(basename "$HERE")
@@ -25,7 +32,7 @@ if [[ ${1:-} == --inner ]]; then
     for f in "$BIN/restic-bko" "$BIN/rustic-bko" "$C/torture.sh" "$C/rt-common.sh" "$HERE/../guix15/inner.sh"; do
         vm_put "$f" "/root/$(basename "$f")" || { echo "FAIL copy: $f"; exit 1; }
     done
-    T=1800 vm_sh "bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
+    T=1800 vm_sh "TORTURE_BIG_MB=$TORTURE_BIG_MB bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
     echo "inner exit $?" >>"$OUT/guest.err"
     T=60 vm_ssh "cat /root/st1.tgz" >"$OUT/st1.tgz" 2>/dev/null && tar -C "$OUT" -xzf "$OUT/st1.tgz"
     exit 0

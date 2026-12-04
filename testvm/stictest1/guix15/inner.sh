@@ -71,7 +71,12 @@ mkscratch() {
     [ $FS = ext4 ] && echo "ext4 features: $EXTFEAT"
     [ $FS = btrfs ] && btrfs subvolume list / 2>&1
     echo "guest /gnu/store: $(find /gnu/store -xdev -type f | wc -l) files, $(find /gnu/store -xdev -type f -links +1 | wc -l) with links, $(ls /gnu/store/.links | wc -l) in .links"
+    echo "torture big-random: ${TORTURE_BIG_MB:-1024} MiB (TORTURE_BIG_MB)"
 } >$L/info 2>&1
+# rootuse STAGE: the root's use at STAGE, for the margin the fixture leaves
+# (it lives in $W on the root); the peak is the largest "used".
+rootuse() { df -k --output=used,avail,size / | tail -1 | gawk -v s="$1" '{printf "root use %s: used %d MiB, avail %d MiB of %d MiB\n", s, $1/1024, $2/1024, $3/1024}' >>$L/info; }
+rootuse start
 
 # The manifest: one "PATH|KEY|VALUE" line per fact, sorted.  Hard links are
 # named by the first path of their (device, inode): Btrfs subvolumes have
@@ -401,6 +406,16 @@ fi
 [ $FS = btrfs ] && [ ! -d /sys/firmware/efi ] && res LIMIT "Whole-system restore (BIOS GRUB on GPT, Btrfs / with @, @home, @gnu, swap)" "out of scope: whole-disk"
 [ $FS = btrfs ] && [ -d /sys/firmware/efi ] && res LIMIT "Whole-system restore (UEFI GRUB opening LUKS1, Btrfs / with @, @home, @gnu, swap)" "out of scope: whole-disk"
 sed 's/^/torture: /' $L/torture.err >>$L/info
+# What the big files cost: the sparse one's and big-random's blocks in the
+# source and each restore, and the repositories' sizes, then the root's use
+# with everything still in place (its peak).
+for d in src $DIRS; do
+    t=$M/$d$D/root/bko-torture; [ $d = src ] && t=$T
+    [ -d $t ] && echo "torture blocks $d: sparse $(du -k $t/sparse 2>/dev/null | cut -f1) KiB, big-random $(du -k $t/big-random 2>/dev/null | cut -f1) KiB" >>$L/info
+done
+echo "repositories: $(du -sk $W/repo-restic $W/repo-rustic 2>/dev/null | gawk '{printf "%s %d MiB; ", $2, $1/1024}')" >>$L/info
+rootuse peak
+grep '^root use' $L/info | sed 's/^/rootuse: /' >&2
 
 # --- clean up -----------------------------------------------------------------
 cd /
@@ -408,5 +423,6 @@ for m in $(findmnt -rno TARGET | grep "^$M/" | sort -r); do
     find $m -xdev \( -type f -o -type d \) -exec chattr -i -a {} + 2>/dev/null; umount $m; done
 for d in $LOOPS; do losetup -d $d 2>/dev/null; done
 rm -rf $W $B
+rootuse end
 tar -C /root -czf /root/st1.tgz st1
 exit 0

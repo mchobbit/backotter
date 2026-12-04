@@ -338,6 +338,27 @@ class Mac(unittest.TestCase):
         self.assertIn(f"cargo test --offline --lib stick:: in {d}/src/holt", c)
         self.assertEqual({x for x in c if x.startswith("ssh ")}, {"ssh m@copland.local"})
 
+    def test_test_syncs_holds_and_drops_a_removed_one(self):
+        """holds.json goes beside classes.json (golden_plans leaves its held guests out), and
+        leaves the warm dir once it leaves the tree; nothing else of testvm/test2 goes."""
+        tv2 = os.path.join(self.repo, "testvm", "test2")
+        os.unlink(tv2)
+        os.makedirs(tv2)
+        os.symlink(os.path.join(T2, "t2lib"), os.path.join(tv2, "t2lib"))
+        shutil.copy(os.path.join(T2, "classes.json"), tv2)
+        wr(os.path.join(tv2, "holds.json"), '{"v": 1, "guests": {"g": "why"}}\n')
+        d = os.path.join(self.root, "f14", "src", "testvm", "test2")
+        r = self.hw("test", "f14")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(rd(os.path.join(d, "holds.json")), '{"v": 1, "guests": {"g": "why"}}\n')
+        self.assertTrue(os.path.isfile(os.path.join(d, "classes.json")))
+        self.assertFalse(os.path.exists(os.path.join(d, "t2lib")), "more of testvm/test2 synced")
+        os.unlink(os.path.join(tv2, "holds.json"))
+        r = self.hw("test", "f14")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d, "holds.json")), "a removed holds.json stayed")
+        self.assertTrue(os.path.isfile(os.path.join(d, "classes.json")))
+
     def test_test_host_given_by_name_is_recorded(self):
         r = self.hw("test", "f14", "--host", "czerny")
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -10,8 +10,9 @@
 #       the table's default amd64 build hosts (role build), which is then recorded (~/backotter-work/holt-warm/TAG.host,
 #       BKO_HOLT_WARM_STATE).  A new host's first build is cold.
 #   testvm/holt-warm test TAG [--host H] [--repick] [-- CARGO_TEST_ARG...]
-#       rsync holt/ (without target/), testvm/test2/classes.json and
-#       docs/design/holt-json.md there (the two files holt's tests read beside
+#       rsync holt/ (without target/), testvm/test2/classes.json, holds.json
+#       (golden_plans leaves its held guests out; gone there when gone here)
+#       and docs/design/holt-json.md there (the files holt's tests read beside
 #       holt/), then cargo test --offline under that host's cmp-run.sh
 #       --reserve 2 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
 #       (default 1.94.1, holt-bin's): testvm/holt-warm-host.sh test.  --host
@@ -113,7 +114,8 @@ cmd_test() {
     # rsync writes gets the time of the sync; one it skips is unchanged.
     local rs=(rsync -rlp --checksum)
     "${rs[@]}" --delete --exclude /target "$REPO/holt/" "$host:$d/src/holt/" &&
-        "${rs[@]}" "$REPO/testvm/test2/classes.json" "$host:$d/src/testvm/test2/" &&
+        "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
+            "$REPO/testvm/test2/" "$host:$d/src/testvm/test2/" &&
         "${rs[@]}" "$REPO/docs/design/holt-json.md" "$host:$d/src/docs/design/" &&
         "${rs[@]}" "$HERE/holt-warm-host.sh" "$host:$d/.holt-warm-host.sh" || exit 1
     local env=(WEAR_TAG="holt-warm:$tag")

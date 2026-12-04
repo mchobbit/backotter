@@ -4445,6 +4445,220 @@ fn partition_stage_sets_hostile_gpt_names_from_argv() {
     );
 }
 
+/// OG4 H-2's load side: an fstab entry whose spec the dump couldn't
+/// resolve (a dump before the fix took PARTLABEL=data,\040"x" for
+/// `data, "x`), at a mount point the source had a device mounted on, is
+/// mounted from that device, with a Note: its files go back on it, not
+/// into the file system below, where the restored system's own mount
+/// would hide them.  Without such a mount (or one of another type, or a
+/// bind of a directory) it isn't mounted, as before.
+#[test]
+fn unresolved_fstab_entry_mounts_the_device_the_source_had_there() {
+    let spec = r#""spec": "UUID=BC00-0001","#;
+    let resolved = r#""passno": 1,
+        "resolves_to": "vda1""#;
+    let unresolved = r#""passno": 1,
+        "resolves_to": null"#;
+    let hostile = r#""spec": "PARTLABEL=EFI \"x","#;
+    let mount_of = |b: &Built| text(b.stage(Stage::Mount));
+    let want = mount_of(&built_from(&debian13_4kn_with(&[]), &[]));
+    assert!(
+        want.contains(" /dev/vdb1 /mnt/bko-target/boot/efi\n"),
+        "{want}"
+    );
+    let b = built_from(
+        &debian13_4kn_with(&[(spec, hostile), (resolved, unresolved)]),
+        &[],
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(mount_of(&b), want);
+    assert!(
+        b.notes.iter().any(|n| n
+            == "fstab's /boot/efi (PARTLABEL=EFI \"x, vfat) names no device the dump could resolve; mounted from vda1, which the source had mounted there when it was dumped, so that the backup's files under /boot/efi go back on it"),
+        "{:?}",
+        b.notes
+    );
+    // Nothing mounted there, another type, a bind: not mounted, as before.
+    for mount in [
+        (r#""target": "/boot/efi","#, r#""target": "/boot/efi2","#),
+        (r#""fstype": "vfat","#, r#""fstype": "ext4","#),
+        (
+            r#""root": "/",
+        "options": "rw,relatime",
+        "super_options": "rw,fmask"#,
+            r#""root": "/sub",
+        "options": "rw,relatime",
+        "super_options": "rw,fmask"#,
+        ),
+    ] {
+        let b = built_from(
+            &debian13_4kn_with(&[(spec, hostile), (resolved, unresolved), mount]),
+            &[],
+        );
+        let t = mount_of(&b);
+        assert!(!t.contains("/boot/efi\n"), "{mount:?}: {t}");
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n == "fstab's /boot/efi (vfat) isn't on the layout's disks; not mounted"),
+            "{mount:?}: {:?}",
+            b.notes
+        );
+    }
+}
+
+/// The fallback of `unresolved_fstab_entry_mounts_the_device_the_source_had_there`
+/// (OG4 H-2) stays out of the way: beside a line at the same mount point
+/// that resolves (a stale or alternate line), for a second unresolved line
+/// there, for a btrfs subvolume other than the one the line names (or one
+/// named by id only), and its Note only when the mount is planned.
+#[test]
+fn unresolved_fstab_fallback_only_where_it_is_the_mount() {
+    let efi_entry = r#""resolves_to": "vda1"
+      },"#;
+    let line = |spec: &str, ty: &str, opts: &str| {
+        format!(
+            r#""resolves_to": "vda1"
+      }},
+      {{
+        "spec": "{spec}",
+        "file": "/boot/efi",
+        "type": "{ty}",
+        "options": "{opts}",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": null
+      }},"#
+        )
+    };
+    let mount_of = |b: &Built| text(b.stage(Stage::Mount));
+    let fell_back = |b: &Built| {
+        b.notes
+            .iter()
+            .filter(|n| n.contains("names no device the dump could resolve"))
+            .count()
+    };
+    let want = mount_of(&built_from(&debian13_4kn_with(&[]), &[]));
+    let n_efi = |t: &str| {
+        t.lines()
+            .filter(|l| l.starts_with("mount ") && l.ends_with(" /mnt/bko-target/boot/efi"))
+            .count()
+    };
+    assert_eq!(n_efi(&want), 1, "{want}");
+
+    // A stale noauto line beside the one that resolves: one mount, as before.
+    let stale = line("PARTLABEL=gone", "vfat", "noauto");
+    let b = built_from(&debian13_4kn_with(&[(efi_entry, &stale)]), &[]);
+    assert_eq!(mount_of(&b), want);
+    assert_eq!(fell_back(&b), 0, "{:?}", b.notes);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n == "fstab's /boot/efi (vfat) isn't on the layout's disks; not mounted"),
+        "{:?}",
+        b.notes
+    );
+
+    // Two lines that don't resolve: the first falls back, the second doesn't.
+    let unresolved = (
+        r#""passno": 1,
+        "resolves_to": "vda1""#,
+        r#""passno": 1,
+        "resolves_to": null"#,
+    );
+    let b = built_from(
+        &debian13_4kn_with(&[
+            (efi_entry, &line("PARTLABEL=gone", "vfat", "noauto")),
+            unresolved,
+        ]),
+        &[],
+    );
+    assert_eq!(mount_of(&b), want);
+    assert_eq!(fell_back(&b), 1, "{:?}", b.notes);
+
+    // The device the source had there isn't restored: no Note that says
+    // it's mounted from it.
+    let b = built_from(
+        &debian13_4kn_with(&[
+            unresolved,
+            (
+                r#""devno": "254:1",
+        "device": "vda1","#,
+                r#""devno": "8:1",
+        "device": "sdz1","#,
+            ),
+        ]),
+        &[],
+    );
+    assert_eq!(n_efi(&mount_of(&b)), 0, "{}", mount_of(&b));
+    assert_eq!(fell_back(&b), 0, "{:?}", b.notes);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n == "fstab's /boot/efi is on sdz1, which isn't restored"),
+        "{:?}",
+        b.notes
+    );
+
+    // btrfs: the mount's root must be the subvolume the line names.
+    let btrfs = |opts: &str, root: &str| {
+        built_from(
+            &debian13_4kn_with(&[
+                (
+                    r#""type": "vfat",
+        "options": "umask=0077",
+        "freq": 0,
+        "passno": 1,
+        "resolves_to": "vda1""#,
+                    &format!(
+                        r#""type": "btrfs",
+        "options": "{opts}",
+        "freq": 0,
+        "passno": 1,
+        "resolves_to": null"#
+                    ),
+                ),
+                (
+                    r#""fstype": "vfat",
+        "devno": "254:1",
+        "device": "vda1",
+        "root": "/","#,
+                    &format!(
+                        r#""fstype": "btrfs",
+        "devno": "254:1",
+        "device": "vda1",
+        "root": "{root}","#
+                    ),
+                ),
+            ]),
+            &[],
+        )
+    };
+    for (opts, root, mounted) in [
+        ("subvol=@home", "/@home", true),
+        ("subvol=/@home", "/@home", true),
+        ("noatime,subvol=@home", "/@old", false),
+        ("subvol=@home", "/", false),
+        ("subvolid=257", "/@home", false),
+        ("defaults", "/", true),
+        ("defaults", "/@home", false),
+    ] {
+        let b = btrfs(opts, root);
+        assert_eq!(
+            n_efi(&mount_of(&b)),
+            usize::from(mounted),
+            "{opts} {root}: {}",
+            mount_of(&b)
+        );
+        assert_eq!(
+            fell_back(&b),
+            usize::from(mounted),
+            "{opts} {root}: {:?}",
+            b.notes
+        );
+    }
+}
+
 #[test]
 fn helpers() {
     assert_eq!(part_path("vda", 3), "/dev/vda3");

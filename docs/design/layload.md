@@ -321,6 +321,15 @@ JSON's fstab, with btrfs subvolumes and ZFS datasets, ordered by mount point.
 Swap isn't activated.  The ESP and `/boot` are mounted, because the archiver
 restores their files like any others.
 
+An fstab line whose spec the dump couldn't resolve (`resolves_to` null: a
+dump made before bko-holt read the quotes in a tag value as libblkid and
+systemd do) is mounted from the device the dump's mounts show at its mount
+point, when that is the file system itself (its root, or the btrfs subvolume the line's `subvol=`
+names; not ZFS, not a bind), of the line's type, and no other fstab line
+there resolves: the backup's files under it are that file system's, and
+restored into the one below they'd be hidden by the restored system's own
+mount.  A Note says so.  Otherwise the line isn't mounted, with a Note.
+
 It ends by printing the mount tree and the archiver's target directory.  The
 restore's job is to fill exactly that tree.
 

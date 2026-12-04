@@ -5724,6 +5724,52 @@ impl Builder<'_> {
         });
     }
 
+    /// The device (kernel name) the dump's mounts show at FILE, for fstab
+    /// entry E of type TY whose spec didn't resolve: the file system itself
+    /// (no bind or alias: its root, or the btrfs subvolume E's `subvol=`
+    /// names), of TY (or E's `auto`, or one of E's comma list), not ZFS (its
+    /// datasets are mounted by name).  None when another line of FSTAB at
+    /// FILE resolves (a stale or alternate line beside the one the source
+    /// mounted: that one is mounted), or when E names its subvolume by
+    /// `subvolid=` only (no id the dump's mounts show).
+    fn mounted_device_at(
+        &self,
+        fstab: &[Value],
+        file: &str,
+        ty: &str,
+        e: &Value,
+    ) -> Option<String> {
+        if ty == "zfs" {
+            return None;
+        }
+        if fstab.iter().any(|o| {
+            !std::ptr::eq(o, e)
+                && s(o, "file").as_deref() == Some(file)
+                && s(o, "resolves_to").is_some()
+        }) {
+            return None;
+        }
+        let opts = s(e, "options").unwrap_or_default();
+        let subvol = opts.split(',').find_map(|o| o.strip_prefix("subvol="));
+        let root = match subvol {
+            Some(v) => format!("/{}", v.trim_start_matches('/')),
+            None if opts.split(',').any(|o| o.starts_with("subvolid=")) => return None,
+            None => "/".to_string(),
+        };
+        self.layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .filter(|m| s(m, "target").as_deref() == Some(file))
+            .filter(|m| m.get("alias_of").is_none())
+            .filter(|m| {
+                let fstype = s(m, "fstype").unwrap_or_default();
+                ty == "auto" || ty.split(',').any(|t| t == fstype)
+            })
+            // The last one mounted there is the one seen.
+            .rfind(|m| s(m, "root").as_deref() == Some(root.as_str()))
+            .and_then(|m| s(m, "device"))
+    }
+
     fn mount(&mut self) -> Vec<Cmd> {
         let target = self.opts.target.clone();
         // (mount point in the restored system, command)
@@ -5779,7 +5825,20 @@ impl Builder<'_> {
                 ));
                 continue;
             }
-            let Some(src) = s(e, "resolves_to") else {
+            // A spec the dump couldn't resolve (a dump before OG4 H-2's fix
+            // took PARTLABEL=data,\040"x" as `data, "x`), for a mount point
+            // the source had a device mounted on when it was dumped: that
+            // device.  The backup's files under it are that file system's;
+            // restored into the one below, the restored system's own mount
+            // of it would hide them.  Once (two such lines: the first).
+            let fell_back = s(e, "resolves_to").is_none();
+            let resolved = s(e, "resolves_to").or_else(|| {
+                if ms.iter().any(|(f, _)| *f == file) {
+                    return None;
+                }
+                self.mounted_device_at(fstab, &file, &ty, e)
+            });
+            let Some(src) = resolved else {
                 // A legacy ZFS dataset fstab mounts (TrueNAS's boot-pool/grub,
                 // perhaps): load/zfs_be.rs's legacy mounts mount it, as the
                 // source had it mounted there.
@@ -5818,6 +5877,12 @@ impl Builder<'_> {
                     "fstab's {file} is on {src}, a raw partition: written from its image by the restore stage, not mounted for the restore"
                 ));
                 continue;
+            }
+            if fell_back {
+                self.notes.push(format!(
+                    "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped, so that the backup's files under {file} go back on it",
+                    s(e, "spec").unwrap_or_default()
+                ));
             }
             let mut opts = mount_options(&s(e, "options").unwrap_or_default());
             // A transactional-update root names no subvolume: the default,

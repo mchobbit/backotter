@@ -1951,6 +1951,64 @@ mod tests {
         assert_eq!(udev_decode("sign\\x+f"), "sign\\x+f");
     }
 
+    /// OG4 C-NAMES: udev's encoding of a hostile GPT name or label
+    /// (`blkid_encode_string`: \xNN, lower case, for all but ASCII letters,
+    /// digits, "#+-.:=@_" and valid UTF-8) decodes to the name; so does
+    /// upper-case hex.  A disk that can't be read takes its partitions'
+    /// names and its filesystems' labels from udev's records so.
+    #[test]
+    fn udev_escapes_of_hostile_names() {
+        assert_eq!(
+            udev_decode("my\\x20\\x22disk\\x22\\x2c\\x201"),
+            "my \"disk\", 1"
+        );
+        assert_eq!(udev_decode("\\x22q"), "\"q");
+        assert_eq!(udev_decode("x\\x22"), "x\"");
+        assert_eq!(udev_decode("\\x24HOME\\x20x"), "$HOME x");
+        assert_eq!(udev_decode("na\\xc3\\xafve\\x20☃"), "naïve ☃");
+        assert_eq!(udev_decode("a\\x2C\\x22b\\x22c"), "a,\"b\"c");
+        assert_eq!(udev_decode("it\\x27s\\x60x\\x60"), "it's`x`");
+        let t = crate::testutil::Tree::new("udev-hostile");
+        t.disk("sda", "8:0", &[0u8; 4096], 512).partition(
+            "sda",
+            "sda1",
+            "8:1",
+            1,
+            2048,
+            2048,
+            &[0u8; 512],
+        );
+        std::fs::remove_file(t.p("/dev/sda")).unwrap();
+        std::fs::remove_file(t.p("/dev/sda1")).unwrap();
+        t.file("/run/udev/data/b8:0", "E:ID_PART_TABLE_TYPE=gpt\n")
+            .file(
+                "/run/udev/data/b8:1",
+                "S:disk/by-partlabel/my\\x20\\x22disk\\x22\\x2c\\x201\nE:ID_PART_ENTRY_SCHEME=gpt\nE:ID_PART_ENTRY_NAME=my\\x20\\x22disk\\x22\\x2c\\x201\nE:ID_PART_ENTRY_NUMBER=1\nE:ID_FS_TYPE=ext4\nE:ID_FS_LABEL=my__d__\nE:ID_FS_LABEL_ENC=my\\x20\\x22d\\x22\\x2c\\x20\\x241\n",
+            )
+            .file(
+                "/etc/fstab",
+                "PARTLABEL=my\\040\"disk\",\\0401 /a ext4 noauto 0 0\nLABEL=my\\040\"d\",\\040$1 /b ext4 noauto 0 0\n",
+            )
+            .file("/proc/self/mountinfo", "");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        let p = |k: &[&str]| {
+            let mut path = vec!["storage", "disks", "0", "partitions", "0"];
+            path.extend_from_slice(k);
+            v.at(&path).and_then(Value::as_str).map(str::to_string)
+        };
+        assert_eq!(p(&["partlabel"]).as_deref(), Some("my \"disk\", 1"));
+        assert_eq!(p(&["content", "label"]).as_deref(), Some("my \"d\", $1"));
+        for i in ["0", "1"] {
+            assert_eq!(
+                v.at(&["storage", "fstab", i, "resolves_to"])
+                    .and_then(Value::as_str),
+                Some("sda1"),
+                "fstab line {i}"
+            );
+        }
+    }
+
     #[test]
     fn btrfs_subvol_lines() {
         let v = parse_btrfs_subvol_line("ID 256 gen 1234 parent 5 top level 5 parent_uuid - uuid 6c8a1b2c-0000-4000-8000-000000000001 path @rootfs").unwrap();
@@ -2226,6 +2284,285 @@ mod tests {
             v.at(&["storage", "mounts", "0", "device"])
                 .and_then(Value::as_str),
             Some("dm-0")
+        );
+    }
+
+    /// A GPT disk of `sectors` 512-byte sectors whose partitions, one per
+    /// name, are 256 sectors each from sector 2048 (Linux filesystem type),
+    /// with `fill`'s bytes at the start of partition N (1-based).
+    fn named_gpt(sectors: usize, names: &[&str], fill: &[(usize, Vec<u8>)]) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let uuids: Vec<String> = (1..=names.len())
+            .map(|i| format!("cafe0000-0000-4000-8000-{i:012}"))
+            .collect();
+        let mut img = vec![0u8; sectors * 512];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+                parts: names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        let first = 2048 + 256 * i as u64;
+                        (
+                            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                            uuids[i].as_str(),
+                            first,
+                            first + 255,
+                            0,
+                            *n,
+                        )
+                    })
+                    .collect(),
+            },
+        );
+        for (n, bytes) in fill {
+            let at = (2048 + 256 * (n - 1)) * 512;
+            img[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        img
+    }
+
+    /// A tree with disk NAME (devno MAJ:0) holding `img`, a partition
+    /// NAMEi (MAJ:i) per GPT entry of `count`.
+    fn named_disk(t: &crate::testutil::Tree, name: &str, maj: u32, img: &[u8], count: usize) {
+        t.disk(name, &format!("{maj}:0"), img, 512);
+        for i in 1..=count {
+            t.partition(
+                name,
+                &format!("{name}{i}"),
+                &format!("{maj}:{i}"),
+                i as u32,
+                2048 + 256 * (i as u64 - 1),
+                256,
+                img,
+            );
+        }
+    }
+
+    fn ext4_labelled(label: &str) -> Vec<u8> {
+        probe::ext::sample::image(0x4, 0x2 | 0x40, 0x1, label)
+    }
+
+    /// OG4 C-NAMES: GPT names and filesystem labels with a double quote,
+    /// ", ", a space, '$' and non-ASCII (the names HoltTest2's
+    /// holt:debian13-hostile guest carries).  Each is recorded as it is,
+    /// the dump's JSON round-trips, and every spec that names one the way
+    /// libmount and systemd read it resolves to it: PARTLABEL= with fstab's
+    /// \040 for a space, the value in a pair of double quotes, and the
+    /// /dev/disk/by-partlabel and by-label links, whose names udev encodes
+    /// (\x20, \x22, \x2c; UTF-8 as it is), through /dev or through udev's
+    /// own records.
+    #[test]
+    fn hostile_partlabels_and_labels_resolve() {
+        let names = ["my \"disk\", 1", "$HOME x", "naïve ☃", "a,\"b\"c", "fs"];
+        let img = named_gpt(8192, &names, &[(5, ext4_labelled("my \"d\", $1 é"))]);
+        let t = crate::testutil::Tree::new("hostile-names");
+        named_disk(&t, "sda", 8, &img, names.len());
+        t.symlink(
+            "/dev/disk/by-partlabel/my\\x20\\x22disk\\x22\\x2c\\x201",
+            "../../sda1",
+        )
+        .file("/run/udev/data/b8:3", "S:disk/by-partlabel/naïve\\x20☃\n")
+        .file(
+            "/run/udev/data/b8:5",
+            "S:disk/by-label/my\\x20\\x22d\\x22\\x2c\\x20\\x241\\x20é\n",
+        );
+        t.file(
+            "/etc/fstab",
+            [
+                "PARTLABEL=my\\040\"disk\",\\0401 /a ext4 noauto 0 0",
+                "PARTLABEL=\"my\\040\"disk\",\\0401\" /b ext4 noauto 0 0",
+                "PARTLABEL=$HOME\\040x /c ext4 noauto 0 0",
+                "PARTLABEL=naïve\\040☃ /d ext4 noauto 0 0",
+                "PARTLABEL=a,\"b\"c /e ext4 noauto 0 0",
+                "/dev/disk/by-partlabel/my\\x20\\x22disk\\x22\\x2c\\x201 /f ext4 noauto 0 0",
+                "/dev/disk/by-partlabel/naïve\\x20☃ /g ext4 noauto 0 0",
+                "LABEL=my\\040\"d\",\\040$1\\040é /h ext4 noauto 0 0",
+                "/dev/disk/by-label/my\\x20\\x22d\\x22\\x2c\\x20\\x241\\x20é /i ext4 noauto 0 0",
+                "PARTLABEL=my /j ext4 noauto 0 0",
+                "",
+            ]
+            .join("\n"),
+        )
+        .file(
+            "/etc/crypttab",
+            "c1 PARTLABEL=a,\"b\"c none luks\nc2 /dev/disk/by-partlabel/my\\x20\\x22disk\\x22\\x2c\\x201 none luks\n",
+        );
+        t.file("/proc/self/mountinfo", "");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        let to = |sec: &str, i: usize| {
+            v.at(&["storage", sec, &i.to_string(), "resolves_to"])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let want = [
+            Some("sda1"),
+            Some("sda1"),
+            Some("sda2"),
+            Some("sda3"),
+            Some("sda4"),
+            Some("sda1"),
+            Some("sda3"),
+            Some("sda5"),
+            Some("sda5"),
+            None,
+        ];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(to("fstab", i).as_deref(), *w, "fstab line {}", i + 1);
+        }
+        assert_eq!(to("crypttab", 0).as_deref(), Some("sda4"));
+        assert_eq!(to("crypttab", 1).as_deref(), Some("sda1"));
+        // Recorded as they are, in JSON that reads back the same.
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(
+                v.at(&[
+                    "storage",
+                    "disks",
+                    "0",
+                    "partitions",
+                    &i.to_string(),
+                    "partlabel"
+                ])
+                .and_then(Value::as_str),
+                Some(*n)
+            );
+        }
+        assert_eq!(
+            v.at(&[
+                "storage",
+                "disks",
+                "0",
+                "partitions",
+                "4",
+                "content",
+                "label"
+            ])
+            .and_then(Value::as_str),
+            Some("my \"d\", $1 é")
+        );
+        let back = crate::json::parse(&v.pretty()).unwrap();
+        assert_eq!(back.compact(), v.compact());
+    }
+
+    /// OG4 C-NAMES, user item (cnames-1): libmount (`blkid_parse_tag_string`)
+    /// takes a tag's value in quotes as what is between its first character
+    /// (" or ') and the last of that same quote, and a value that doesn't
+    /// start with one as it is; systemd's fstab-generator (`unquote`) drops
+    /// one matching pair.  `resolve` trims every " from both ends and none
+    /// of ', so a name that starts or ends with " resolves to another
+    /// partition (x" to x), and one in single quotes to none.
+    #[test]
+    #[ignore = "OG4 user item cnames-1: PARTLABEL=x\" resolves to sda1 (named x), not sda2 (named x\"); PARTLABEL='x' to none, not sda1; patch ~/backotter-work/og4/patches/cnames-1.diff"]
+    fn tag_values_unquote_as_libmount_does() {
+        let names = ["x", "x\"", "\"q", "fs"];
+        let img = named_gpt(8192, &names, &[(4, ext4_labelled("d\""))]);
+        let t = crate::testutil::Tree::new("tag-quotes");
+        named_disk(&t, "sda", 8, &img, names.len());
+        t.file(
+            "/etc/fstab",
+            [
+                "PARTLABEL=x\" /a ext4 noauto 0 0",
+                "PARTLABEL=\"x\"\" /b ext4 noauto 0 0",
+                "PARTLABEL=\"\"q\" /c ext4 noauto 0 0",
+                "PARTLABEL='x' /d ext4 noauto 0 0",
+                "PARTLABEL=\"x\" /e ext4 noauto 0 0",
+                "LABEL=d\" /f ext4 noauto 0 0",
+                "LABEL='d\"' /g ext4 noauto 0 0",
+                "",
+            ]
+            .join("\n"),
+        );
+        t.file("/proc/self/mountinfo", "");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        let to = |i: usize| {
+            v.at(&["storage", "fstab", &i.to_string(), "resolves_to"])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let got: Vec<Option<String>> = (0..7).map(to).collect();
+        let want = ["sda2", "sda2", "sda3", "sda1", "sda1", "sda4", "sda4"];
+        assert_eq!(
+            got,
+            want.iter().map(|w| Some(w.to_string())).collect::<Vec<_>>()
+        );
+    }
+
+    /// OG4 C-NAMES: two GPT partitions of one name and two filesystems of
+    /// one LABEL, on two disks, unmounted (noauto).  With no link to say
+    /// which the system takes, the first device found is named, as always.
+    #[test]
+    fn duplicate_partlabels_and_labels_take_the_first_without_a_link() {
+        let (t, _) = duplicate_names_tree(false);
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        let to = |i: usize| {
+            v.at(&["storage", "fstab", &i.to_string(), "resolves_to"])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(to(0).as_deref(), Some("sda1"));
+        assert_eq!(to(1).as_deref(), Some("sda2"));
+        assert_eq!(
+            v.at(&["storage", "crypttab", "0", "resolves_to"])
+                .and_then(Value::as_str),
+            Some("sda1")
+        );
+    }
+
+    /// Two disks, each with a partition named `dup` (1) and an ext4
+    /// labelled `data` (2); fstab names them by PARTLABEL=, LABEL= and
+    /// crypttab by PARTLABEL=.  With `links`, udev's by-partlabel and
+    /// by-label links (on /dev and in its records) point at sdb's.
+    fn duplicate_names_tree(links: bool) -> (crate::testutil::Tree, ()) {
+        let t = crate::testutil::Tree::new("dup-names");
+        for (disk, maj) in [("sda", 8), ("sdb", 65)] {
+            let img = named_gpt(8192, &["dup", "two"], &[(2, ext4_labelled("data"))]);
+            named_disk(&t, disk, maj, &img, 2);
+        }
+        if links {
+            t.symlink("/dev/disk/by-partlabel/dup", "../../sdb1")
+                .symlink("/dev/disk/by-label/data", "../../sdb2")
+                .file("/run/udev/data/b65:1", "S:disk/by-partlabel/dup\n")
+                .file("/run/udev/data/b65:2", "S:disk/by-label/data\n");
+        }
+        t.file(
+            "/etc/fstab",
+            "PARTLABEL=dup /a ext4 noauto 0 0\nLABEL=data /b ext4 noauto 0 0\n",
+        )
+        .file("/etc/crypttab", "c PARTLABEL=dup none luks,noauto\n")
+        .file("/proc/self/mountinfo", "");
+        (t, ())
+    }
+
+    /// OG4 C-NAMES, user item (cnames-2): with two partitions of one GPT
+    /// name or two filesystems of one LABEL, libmount (blkid's udev
+    /// evaluation) and systemd's generators go through
+    /// /dev/disk/by-partlabel/NAME and by-label/NAME: the device udev gave
+    /// the link.  `resolve` names the first device found, whatever the link
+    /// says: here sda's, where the system mounts sdb's.
+    #[test]
+    #[ignore = "OG4 user item cnames-2: PARTLABEL=dup and LABEL=data resolve to sda1/sda2, the links to sdb1/sdb2; patch ~/backotter-work/og4/patches/cnames-2.diff"]
+    fn duplicate_partlabels_and_labels_follow_the_systems_link() {
+        let (t, _) = duplicate_names_tree(true);
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-04T00:00:00Z", &[]);
+        let to = |sec: &str, i: usize| {
+            v.at(&["storage", sec, &i.to_string(), "resolves_to"])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(
+            (to("fstab", 0), to("fstab", 1), to("crypttab", 0)),
+            (
+                Some("sdb1".to_string()),
+                Some("sdb2".to_string()),
+                Some("sdb1".to_string())
+            )
         );
     }
 

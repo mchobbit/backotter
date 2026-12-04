@@ -691,6 +691,92 @@ mod tests {
         }
     }
 
+    fn named(name: &str, number: u32, partlabel: &str) -> Found {
+        let mut f = found(name, number, vec![]);
+        f.json.put("partlabel", partlabel);
+        f
+    }
+
+    /// Two disks whose GPT names repeat: dup on vtbd0p1, vtbd0p3 and
+    /// vtbd1p1, and names with a comma, '$' and a single quote (which
+    /// glabel keeps as they are).
+    fn dup_disks() -> Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)> {
+        vec![
+            (
+                raw("vtbd0"),
+                vec![
+                    named("vtbd0p1", 1, "dup"),
+                    named("vtbd0p2", 2, "a,b$c'd"),
+                    named("vtbd0p3", 3, "dup"),
+                ],
+                vec![],
+            ),
+            (
+                raw("vtbd1"),
+                vec![named("vtbd1p1", 1, "dup"), named("vtbd1p2", 2, "x,y")],
+                vec![],
+            ),
+        ]
+    }
+
+    /// OG4 C-NAMES: glabel (sys/geom/label/g_label.c, `g_label_create`)
+    /// refuses a label whose provider exists ("Label %s(%s) already
+    /// exists"): /dev/gpt/NAME is the first partition of that name GEOM
+    /// tastes, a disk's in its table's order, disks in the order they
+    /// attach (kern.disks' natural order, as `disks` lists them).  So is
+    /// resolve's.  A name glabel doesn't mangle resolves as it is.
+    #[test]
+    fn gpt_names_resolve_to_the_first_of_a_name() {
+        let disks = dup_disks();
+        assert_eq!(resolve("/dev/gpt/dup", &disks).as_deref(), Some("vtbd0p1"));
+        assert_eq!(
+            resolve("/dev/gpt/dup.eli", &disks).as_deref(),
+            Some("vtbd0p1")
+        );
+        assert_eq!(
+            resolve("/dev/gpt/a,b$c'd", &disks).as_deref(),
+            Some("vtbd0p2")
+        );
+        assert_eq!(resolve("/dev/gpt/x,y", &disks).as_deref(), Some("vtbd1p2"));
+        assert_eq!(resolve("/dev/gpt/nope", &disks), None);
+    }
+
+    /// OG4 C-NAMES, user item (cnames-3): glabel's `g_label_mangle_name`
+    /// trims a GPT name's leading and trailing white space and writes each
+    /// byte that isn't printable ASCII, white space, '"' or '%' as %XX:
+    /// FreeBSD's node of `my "disk", 1` is /dev/gpt/my%20%22disk%22,%201, of
+    /// `naïve` /dev/gpt/na%C3%AFve.  fstab names those; `resolve` matches
+    /// the GPT name as it is, so finds none of them (and finds a node
+    /// FreeBSD never has).
+    #[test]
+    #[ignore = "OG4 user item cnames-3: /dev/gpt/my%20%22disk%22,%201 (FreeBSD's node of GPT name `my \"disk\", 1`) resolves to none, not vtbd0p1; patch ~/backotter-work/og4/patches/cnames-3.diff"]
+    fn gpt_names_resolve_as_glabel_mangles_them() {
+        let disks = vec![(
+            raw("vtbd0"),
+            vec![
+                named("vtbd0p1", 1, "my \"disk\", 1"),
+                named("vtbd0p2", 2, "naïve"),
+                named("vtbd0p3", 3, " 100% "),
+            ],
+            vec![],
+        )];
+        let r = |s: &str| resolve(s, &disks);
+        assert_eq!(
+            [
+                r("/dev/gpt/my%20%22disk%22,%201"),
+                r("/dev/gpt/na%C3%AFve"),
+                r("/dev/gpt/100%25"),
+                r("/dev/gpt/my \"disk\", 1"),
+            ],
+            [
+                Some("vtbd0p1".to_string()),
+                Some("vtbd0p2".to_string()),
+                Some("vtbd0p3".to_string()),
+                None
+            ]
+        );
+    }
+
     #[test]
     fn dragonfly_part_by_label() {
         // DragonFly's rescue image mounts / from part-by-label/BKO_<id>.a:

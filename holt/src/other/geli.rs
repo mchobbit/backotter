@@ -1110,6 +1110,50 @@ mod tests {
         assert_eq!(keyfiles(&n(&["ada4"]), &[], &rc), (n(&["/k"]), true));
     }
 
+    /// OG4 C-NAMES, user item (cnames-3): FreeBSD's GEOM provider of GPT
+    /// name `my "disk", 1` is gpt/my%20%22disk%22,%201 (glabel's
+    /// `g_label_mangle_name`, see freebsd.rs), the name rc.conf's
+    /// geli_devices and loader.conf's geli_X_keyfileN_type give it
+    /// (rc.d/geli: no geli_X_flags can name it, so geli_default_flags
+    /// apply; `g_eli_keyfiles_load`: "PROVIDER:geli_keyfileN" with the
+    /// provider's name).  `names_of` gives gpt/ and the GPT name as it is,
+    /// a name FreeBSD never has, so neither finds the provider's keys.
+    #[test]
+    #[ignore = "OG4 user item cnames-3: a GELI partition of GPT name `my \"disk\", 1` is known as gpt/my \"disk\", 1, not gpt/my%20%22disk%22,%201: no key file, no -p found; patch ~/backotter-work/og4/patches/cnames-3.diff"]
+    fn gpt_names_of_geli_providers_as_glabel_mangles_them() {
+        let mut json = Obj::new();
+        json.put("partlabel", "my \"disk\", 1");
+        let f = Found {
+            name: "vtbd0p3".into(),
+            number: 3,
+            start: 0,
+            size: 0,
+            json,
+            contents: vec![],
+        };
+        let names = names_of(&f, None);
+        assert!(
+            names.iter().any(|x| x == "gpt/my%20%22disk%22,%201"),
+            "{names:?}"
+        );
+        let rc = parse_conf(
+            "geli_devices=\"gpt/my%20%22disk%22,%201\"\ngeli_default_flags=\"-p -k /etc/geli/d.key\"\n",
+        );
+        let loader = parse_conf(
+            "geli_d_keyfile0_load=\"YES\"\ngeli_d_keyfile0_type=\"gpt/my%20%22disk%22,%201:geli_keyfile0\"\ngeli_d_keyfile0_name=\"/boot/keys/d.key\"\n",
+        );
+        assert_eq!(
+            keyfiles(&names, &loader, &rc),
+            (
+                vec![
+                    "/boot/keys/d.key".to_string(),
+                    "/etc/geli/d.key".to_string()
+                ],
+                true
+            )
+        );
+    }
+
     // ---- dump, on a fake FreeBSD ------------------------------------------
 
     const ESP_T: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";

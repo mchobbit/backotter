@@ -2274,6 +2274,90 @@ mod tests {
         assert!(wedge_clashes(&l, &pairs, &sys()).is_empty());
     }
 
+    /// OG4 C-NAMES (and `RustAudit1` H6-04's note): NetBSD's GPT partitions
+    /// are named by their wedge names, NAME=W, which `part_node` gives as
+    /// they are.  With hostile GPT names (a double quote, ", ", a space,
+    /// '$', a backtick, a newline, a single quote, non-ASCII), every sh -c
+    /// script of the plan parses and none holds a name raw; a command run
+    /// as argv gets NAME=W as one word, the name as it is.  And a wedge of
+    /// that name on a disk that isn't a target (dkctl's "dkN: NAME, N
+    /// blocks at N, type: T", the name with its ", ") is still refused.
+    #[test]
+    fn hostile_wedge_names_are_quoted() {
+        use crate::load::{Stage, commands, target::Mapping};
+        let hostile = ["EFI \"sys\", 1", "sw$x `y`\nz", "root d'isk ☃, $HOME"];
+        let mut l = alpinebsd();
+        for (p, n) in l.disks[0].parts.iter_mut().zip(hostile) {
+            p.label = Some(n.to_string());
+        }
+        let d = &l.disks[0];
+        for (i, n) in hostile.iter().enumerate() {
+            assert_eq!(
+                part_node(Family::NetBsd, d, "wd1", i as u32 + 1),
+                format!("NAME={n}")
+            );
+        }
+        let pairs = vec![("ld0".to_string(), "wd1".to_string())];
+        let b = commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: pairs.clone(),
+                ..Mapping::default()
+            },
+        );
+        let (mut scripts, mut argv_names) = (0, Vec::new());
+        for s in Stage::ALL {
+            for c in b.stage(s) {
+                if c.argv.len() > 2 && c.argv[0] == "sh" && c.argv[1] == "-c" {
+                    let script = &c.argv[2];
+                    // Raw only inside its own quoting, and never with its '.
+                    for n in hostile {
+                        assert!(
+                            !script.contains(n) || script.contains(&q(&format!("NAME={n}"))),
+                            "{}: {script}",
+                            s.name()
+                        );
+                    }
+                    assert!(!script.contains(hostile[2]), "{}: {script}", s.name());
+                    assert!(parses(script), "{}: {script}", s.name());
+                    scripts += usize::from(script.contains("NAME="));
+                } else {
+                    argv_names.extend(
+                        c.argv
+                            .iter()
+                            .filter_map(|a| a.strip_prefix("NAME="))
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+        assert!(scripts > 0, "no sh -c script names a wedge");
+        assert!(!argv_names.is_empty(), "no argv names a wedge");
+        assert!(
+            argv_names.iter().all(|a| hostile.contains(&a.as_str())),
+            "{argv_names:?}"
+        );
+        // Another disk's wedge of the root's name: refused, by its name.
+        let w0 = format!(
+            "/dev/rwd0: 1 wedge:\ndk2: {}, 31457280 blocks at 1312768, type: ffs\n",
+            hostile[2]
+        );
+        let r = FakeRunner::default()
+            .with("sysctl -n hw.disknames", "wd0 wd1 dk2")
+            .with("dkctl wd0 listwedges", &w0)
+            .with("dkctl wd1 listwedges", "");
+        let p = wedge_clashes(&l, &pairs, &Sys::new("/nonexistent", Box::new(r), true));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].text.contains(&format!(
+                "dk2's wedge is to be named {}, and wd0, which isn't a target, has a wedge of that name (dk2)",
+                hostile[2]
+            )),
+            "{p:?}"
+        );
+    }
+
     #[test]
     fn label64_names() {
         use crate::bytes::MemSource;

@@ -576,7 +576,10 @@ other sessions' runs.
      swap). Cage, 64 GB since 2026-11-29, went to the big hosts' 16384 on
      2026-11-30 and got their ZFS ARC cap too (`/etc/modprobe.d/zfs-arc.conf`:
      `options zfs zfs_arc_max=2147483648`, set live and in the initramfs;
-     before that it had none, so the ARC could take half its RAM). Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
+     before that it had none, so the ARC could take half its RAM). Cage went back to
+     32 GB and zram 8192 on 2026-12-04; Czerny, Copland and Clementi got the same
+     2 GiB ARC cap that day, so every amd64 host but Choubox (512 MiB) caps it at
+     2 GiB. Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
      (swappiness 100, page-cluster 0, watermark_boost 0, watermark_scale
      125, min_free_kbytes 1048576), Choubox since 2026-11-30.
    - Rust from rustup, with rustfmt and clippy in every toolchain

@@ -153,6 +153,91 @@ pub fn bsdlabel_parts(slice: &dyn ByteSource) -> Vec<(char, u64, u64)> {
         .collect()
 }
 
+/// What `g_label_gpt_taste` (`sys/geom/label/g_label_gpt.c`, releng/15.0)
+/// makes of a GPT name before glabel mangles it: its UTF-16 as UTF-8, a
+/// byte-order mark (U+FEFF) left out and a swapped one (U+FFFE) swapping
+/// the byte order of what follows; a surrogate takes the unit after it
+/// whatever that is, U+FFFD unless the two are a pair.  `name` is the
+/// table's name as `parttable` decoded it (UTF-16 up to the first NUL,
+/// unpaired surrogates already U+FFFD), so it's exact for every name that
+/// decoded without loss.
+fn gpt_label_bytes(name: &str) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let mut out = Vec::with_capacity(units.len() * 3);
+    let mut swapped = false;
+    let unit = |u: u16, swapped: bool| u32::from(if swapped { u.swap_bytes() } else { u });
+    let mut i = 0;
+    while i < units.len() && units[i] != 0 {
+        let mut ch = unit(units[i], swapped);
+        i += 1;
+        if ch & 0xf800 == 0xd800 {
+            let c = if i < units.len() {
+                i += 1;
+                unit(units[i - 1], swapped)
+            } else {
+                0xfffd
+            };
+            ch = if ch & 0x400 == 0 && c & 0xfc00 == 0xdc00 {
+                ((ch & 0x3ff) << 10) + (c & 0x3ff) + 0x10000
+            } else {
+                0xfffd
+            };
+        } else if ch == 0xfffe {
+            swapped = !swapped;
+            continue;
+        } else if ch == 0xfeff {
+            continue;
+        }
+        // Every ch here is a Unicode scalar value (no surrogate is left),
+        // so its UTF-8 is the C's.
+        if let Some(c) = char::from_u32(ch) {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    out
+}
+
+/// The node GEOM's label class gives a label under /dev/
+/// (`sys/geom/label/g_label.c`, releng/15.0), `dirprefix` and all (gpt/,
+/// label/, ufs/): the
+/// label as a C string in its 128-byte buffer, then `g_label_mangle_name`:
+/// trailing and leading white space (the kernel's `isspace`: space, tab,
+/// LF, VT, FF, CR) trimmed, and each byte that isn't printable ASCII, is
+/// white space, '"' or '%' written as %XX (upper case).  None when GEOM makes no node of
+/// it: nothing left; more than the buffer's 127 bytes mangled (the sbuf
+/// overflows and the label is emptied); a name `g_label_is_name_ok`
+/// refuses (starting "../", holding "/../", or whose first "/.." ends it);
+/// or `dirprefix` and the name 64 bytes or more (`g_label_create`'s
+/// `name[64]`).
+pub fn glabel_node(dirprefix: &str, label: &[u8]) -> Option<String> {
+    use std::fmt::Write as _;
+    let label = &label[..label.iter().position(|&b| b == 0).unwrap_or(label.len())];
+    let label = &label[..label.len().min(127)];
+    let space = |b: &u8| *b == b' ' || (b'\t'..=b'\r').contains(b);
+    let end = label.iter().rposition(|b| !space(b))? + 1;
+    let start = label.iter().position(|b| !space(b))?;
+    let mut name = String::with_capacity(end - start);
+    for &b in &label[start..end] {
+        if !(0x21..=0x7e).contains(&b) || b == b'"' || b == b'%' {
+            let _ = write!(name, "%{b:02X}");
+        } else {
+            name.push(b as char);
+        }
+    }
+    let refused = name.len() > 127
+        || name.starts_with("../")
+        || name.contains("/../")
+        || name.find("/..").is_some_and(|i| i + 3 == name.len());
+    let node = format!("{dirprefix}{name}");
+    (!refused && node.len() < 64).then_some(node)
+}
+
+/// The /dev/gpt/ node of a GPT name, without /dev/: gpt/my%20disk for
+/// `my disk`; None for a name GEOM makes no node of (`glabel_node`).
+pub fn gpt_node(name: &str) -> Option<String> {
+    glabel_node("gpt/", &gpt_label_bytes(name))
+}
+
 /// The partition a device spec names: /dev/vtbd0p2, /dev/gpt/LABEL,
 /// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL;
 /// and `DragonFly`'s /dev/part-by-label/NAME.LETTER, the partition LETTER of
@@ -189,9 +274,9 @@ pub fn resolve(
             .find(|(p, g)| g.iter().any(|(n, gl)| *n == p.name && gl == name))
             .map(|(p, _)| format!("{}{letter}", p.name));
     }
-    if let Some(l) = s.strip_prefix("gpt/") {
+    if s.starts_with("gpt/") {
         return parts()
-            .find(|(p, _)| pj(p, "partlabel").as_deref() == Some(l))
+            .find(|(p, _)| pj(p, "partlabel").and_then(|n| gpt_node(&n)).as_deref() == Some(s))
             .map(|(p, _)| p.name.clone());
     }
     if let Some(u) = s.strip_prefix("gptid/") {
@@ -199,9 +284,13 @@ pub fn resolve(
             .find(|(p, _)| pj(p, "uuid").is_some_and(|x| x.eq_ignore_ascii_case(u)))
             .map(|(p, _)| p.name.clone());
     }
-    if let Some(l) = s.strip_prefix("label/") {
+    if s.starts_with("label/") {
         return parts()
-            .find(|(p, g)| g.iter().any(|(n, gl)| *n == p.name && gl == l))
+            .find(|(p, g)| {
+                g.iter().any(|(n, gl)| {
+                    *n == p.name && glabel_node("label/", gl.as_bytes()).as_deref() == Some(s)
+                })
+            })
             .map(|(p, _)| p.name.clone());
     }
     if let Some(u) = s.strip_prefix("ufsid/") {
@@ -209,9 +298,16 @@ pub fn resolve(
             .find(|(p, _)| p.contents.first().and_then(|c| c.uuid.as_deref()) == Some(u))
             .map(|(p, _)| p.name.clone());
     }
-    if let Some(l) = s.strip_prefix("ufs/") {
+    if s.starts_with("ufs/") {
         return parts()
-            .find(|(p, _)| p.contents.first().and_then(|c| c.label.as_deref()) == Some(l))
+            .find(|(p, _)| {
+                p.contents
+                    .first()
+                    .and_then(|c| c.label.as_deref())
+                    .and_then(|l| glabel_node("ufs/", l.as_bytes()))
+                    .as_deref()
+                    == Some(s)
+            })
             .map(|(p, _)| p.name.clone());
     }
     if disks.iter().any(|(d, _, _)| d.name == s) || parts().any(|(p, _)| p.name == s) {
@@ -745,11 +841,9 @@ mod tests {
     /// trims a GPT name's leading and trailing white space and writes each
     /// byte that isn't printable ASCII, white space, '"' or '%' as %XX:
     /// FreeBSD's node of `my "disk", 1` is /dev/gpt/my%20%22disk%22,%201, of
-    /// `naïve` /dev/gpt/na%C3%AFve.  fstab names those; `resolve` matches
-    /// the GPT name as it is, so finds none of them (and finds a node
-    /// FreeBSD never has).
+    /// `naïve` /dev/gpt/na%C3%AFve.  fstab names those, and `resolve`
+    /// finds them, not the GPT name as it is (a node FreeBSD never has).
     #[test]
-    #[ignore = "OG4 user item cnames-3: /dev/gpt/my%20%22disk%22,%201 (FreeBSD's node of GPT name `my \"disk\", 1`) resolves to none, not vtbd0p1; patch ~/backotter-work/og4/patches/cnames-3.diff"]
     fn gpt_names_resolve_as_glabel_mangles_them() {
         let disks = vec![(
             raw("vtbd0"),
@@ -775,6 +869,110 @@ mod tests {
                 None
             ]
         );
+    }
+
+    /// cnames-3 edges, against `g_label.c`'s `g_label_mangle_name`,
+    /// `g_label_is_name_ok` and `g_label_create` (releng/15.0).
+    #[test]
+    fn glabel_nodes_as_geom_names_them() {
+        let g = |n: &str| gpt_node(n);
+        let some = |n: &str| Some(n.to_string());
+        // Leading and trailing white space (the kernel's isspace: space,
+        // tab, LF, VT, FF, CR) trimmed; inside, %XX.
+        assert_eq!(g("  a b  "), some("gpt/a%20b"));
+        assert_eq!(g("\ta\tb\t"), some("gpt/a%09b"));
+        assert_eq!(g("\u{b}\u{c}x\r\n"), some("gpt/x"));
+        assert_eq!(g("x\ny"), some("gpt/x%0Ay"));
+        // '%' and '"' always, other printable ASCII never.
+        assert_eq!(g("100%"), some("gpt/100%25"));
+        assert_eq!(g("%20"), some("gpt/%2520"));
+        assert_eq!(g("\"q\""), some("gpt/%22q%22"));
+        assert_eq!(g("a,b$c'd/e(f)*?[g]~"), some("gpt/a,b$c'd/e(f)*?[g]~"));
+        // Control bytes and DEL; every UTF-8 byte of a non-ASCII name,
+        // which isn't white space to the kernel (no-break space neither
+        // trimmed nor kept).
+        assert_eq!(g("a\u{1}\u{7f}"), some("gpt/a%01%7F"));
+        assert_eq!(g("naïve"), some("gpt/na%C3%AFve"));
+        assert_eq!(g("\u{a0}x\u{a0}"), some("gpt/%C2%A0x%C2%A0"));
+        assert_eq!(g("€"), some("gpt/%E2%82%AC"));
+        assert_eq!(g("😀"), some("gpt/%F0%9F%98%80"));
+        // g_label_gpt.c: a byte-order mark left out, a swapped one swaps
+        // the units after it (U+4100 read as U+0041).
+        assert_eq!(g("\u{feff}ab\u{feff}"), some("gpt/ab"));
+        assert_eq!(g("a\u{fffe}\u{4100}\u{4200}"), some("gpt/aAB"));
+        // No node: nothing but white space; a name g_label_is_name_ok
+        // refuses (its "/.." check is of the first one only); 64 bytes or
+        // more with "gpt/".
+        assert_eq!(g(""), None);
+        assert_eq!(g(" \t "), None);
+        assert_eq!(g("../x"), None);
+        assert_eq!(g("a/../b"), None);
+        assert_eq!(g("a/.."), None);
+        assert_eq!(g("a/..b/.."), some("gpt/a/..b/.."));
+        assert_eq!(g(&"x".repeat(59)), some(&format!("gpt/{}", "x".repeat(59))));
+        assert_eq!(g(&"x".repeat(60)), None);
+        assert_eq!(
+            g(&format!("{}é", "x".repeat(53))),
+            some(&format!("gpt/{}%C3%A9", "x".repeat(53)))
+        );
+        assert_eq!(g(&format!("{}é", "x".repeat(54))), None);
+        assert_eq!(
+            g(&format!("  {}  ", "x".repeat(59))),
+            some(&format!("gpt/{}", "x".repeat(59)))
+        );
+        // label/ (glabel's own metadata) and ufs/ (UFS volume names): the
+        // same mangling, their own prefix's length.
+        assert_eq!(
+            glabel_node("label/", b" my label "),
+            some("label/my%20label")
+        );
+        assert_eq!(
+            glabel_node("label/", &[b'x'; 57]).map(|s| s.len()),
+            Some(63)
+        );
+        assert_eq!(glabel_node("label/", &[b'x'; 58]), None);
+        assert_eq!(glabel_node("ufs/", b"root\0junk"), some("ufs/root"));
+        // Raw bytes, as the kernel has them; `resolve` and geli's
+        // `names_of` have a label as `bytes::label` decoded it (lossy
+        // UTF-8, 0xFF as U+FFFD), so miss such a node (NOTES, C-NAMES).
+        assert_eq!(glabel_node("ufs/", b"\xff"), some("ufs/%FF"));
+    }
+
+    /// cnames-3: /dev/label/ and /dev/ufs/ are mangled as /dev/gpt/ is;
+    /// two names GEOM mangles alike are the first's node, and a name GEOM
+    /// makes no node of resolves to nothing.
+    #[test]
+    fn label_and_ufs_names_resolve_as_glabel_mangles_them() {
+        let ufs = Content {
+            kind: "ufs".into(),
+            usage: "filesystem",
+            uuid: None,
+            label: Some("my root".into()),
+            version: Some("2".into()),
+            details: Obj::new(),
+            extra: None,
+        };
+        let long = "x".repeat(60);
+        let disks = vec![(
+            raw("vtbd0"),
+            vec![
+                found("vtbd0p1", 1, vec![]),
+                found("vtbd0p2", 2, vec![ufs]),
+                named("vtbd0p3", 3, &long),
+                named("vtbd0p4", 4, "data"),
+                named("vtbd0p5", 5, " data\t"),
+            ],
+            vec![("vtbd0p1".into(), "50% off".into())],
+        )];
+        let r = |s: &str| resolve(s, &disks);
+        assert_eq!(r("/dev/label/50%25%20off").as_deref(), Some("vtbd0p1"));
+        assert_eq!(r("/dev/label/50% off"), None);
+        assert_eq!(r("/dev/ufs/my%20root").as_deref(), Some("vtbd0p2"));
+        assert_eq!(r("/dev/ufs/my root"), None);
+        assert_eq!(r(&format!("/dev/gpt/{long}")), None);
+        assert_eq!(r("/dev/gpt/data").as_deref(), Some("vtbd0p4"));
+        assert_eq!(r("/dev/gpt/data.eli").as_deref(), Some("vtbd0p4"));
+        assert_eq!(r("/dev/gpt/%20data%09"), None);
     }
 
     #[test]

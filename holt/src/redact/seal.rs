@@ -13,6 +13,12 @@ pub(super) struct Sealer {
     corpus_hex: String,
     pub(super) r: Redactor,
     counters: HashMap<&'static str, u64>,
+    /// A label's FreeBSD GEOM node subs (from, to, the label), added by
+    /// `run` after every label: one whose node is another label's plain
+    /// gpt/, label/ or ufs/ name, or an earlier label's node (GEOM trims
+    /// white space and drops byte-order marks, so ` data` is gpt/data),
+    /// is left out, so the other label's subs keep its node.
+    pub(super) nodes: Vec<(String, String, String)>,
 }
 
 impl Sealer {
@@ -25,6 +31,7 @@ impl Sealer {
             corpus_hex,
             r: Redactor::default(),
             counters: HashMap::new(),
+            nodes: Vec::new(),
         }
     }
 
@@ -193,6 +200,26 @@ impl Sealer {
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
                 Ident::Strip(t) => self.strip(&t),
+            }
+        }
+        let labels: Vec<String> = self
+            .r
+            .entries
+            .iter()
+            .filter(|e| e.kind == Kind::Label)
+            .map(|e| e.original.clone())
+            .collect();
+        let mut taken: Vec<String> = Vec::new();
+        for (f, t, orig) in std::mem::take(&mut self.nodes) {
+            let plain = labels.iter().any(|l| {
+                *l != orig
+                    && ["gpt/", "label/", "ufs/"]
+                        .iter()
+                        .any(|p| f == format!("{p}{l}"))
+            });
+            if !plain && !taken.contains(&f) {
+                taken.push(f.clone());
+                self.sub(f, t, Edge::Word);
             }
         }
         // Longest first; ties in a stable order.

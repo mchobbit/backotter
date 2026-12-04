@@ -181,6 +181,29 @@ impl Sealer {
                         self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
                     }
                 }
+                // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
+                // it, as GEOM mangles it (my%20disk): fstab's specs and
+                // geli's names hold that form, which isn't the name.  Also
+                // where only the pseudonym's node isn't the plain name
+                // (`Quuxly\data` is gpt/Quuxly\data, its pseudonym
+                // `label2"` gpt/label2%22).  `run` adds them once every
+                // label is known (`Sealer::nodes`).
+                let gpt = crate::other::freebsd::gpt_node;
+                let geom = crate::other::freebsd::glabel_node;
+                for pre in ["gpt/", "label/", "ufs/"] {
+                    let node = |n: &str| {
+                        if pre == "gpt/" {
+                            gpt(n)
+                        } else {
+                            geom(pre, n.as_bytes())
+                        }
+                    };
+                    if let (Some(f), Some(t)) = (node(orig), node(&pseudo)) {
+                        if f != format!("{pre}{orig}") || t != format!("{pre}{pseudo}") {
+                            self.nodes.push((f, t, orig.to_string()));
+                        }
+                    }
+                }
                 // Report-bug's free text names a label in other forms too:
                 // in a JSON string, shell-quoted (a plan's or a log's
                 // command), as fstab and mountinfo escape it, as udev

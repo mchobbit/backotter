@@ -101,11 +101,49 @@ pub fn parse_conf(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// A provider's name as rc.d/geli and the loader put it in a variable's
-/// name: gpt/zfs0 is `gpt_zfs0`.
+/// A provider's name as loader.conf's `geli_X_keyfileN_*` variables
+/// conventionally spell it (X: gpt/zfs0 is `gpt_zfs0`), for a key file
+/// with no `_type` naming its provider.  rc.d/geli's own spelling is
+/// `rc_flags_var`'s.
 fn var_name(dev: &str) -> String {
     dev.trim_start_matches("/dev/")
         .replace(['/', '-', '.'], "_")
+}
+
+/// The variable rc.d/geli (libexec/rc/rc.d/geli, releng/15.0) reads a
+/// provider's flags from, `eval "flags=\${geli_${provider_}_flags}"`, if
+/// one: `provider_` is rc.subr's `ltr PROVIDER '/-' '_'`, which splits on
+/// '/' and '-' as sh does (no last empty field) and joins the fields with
+/// '_', leading empty ones dropped: gpt/backup-1 is `gpt_backup_1`.  A
+/// name that isn't then all letters, digits and '_' (a glabel-mangled
+/// gpt/my%20disk) isn't a variable: up to a '%' or '#' the expansion is
+/// the variable before it with a suffix or prefix taken off (taken as
+/// that variable).  Any other character (gpt/a.b, a,b, a:b) makes most
+/// of sh's expansions a "Bad substitution" (bin/sh parser.c's VSERROR,
+/// expand.c's error; '+', '=' and '?' are operators instead), which ends
+/// rc.d/geli's run there: FreeBSD attaches neither that provider nor any
+/// after it at boot.  A deliberate simplification here: None, so
+/// `geli_default_flags` apply, as if it had gone on (a system that
+/// boots can't have such a provider in `geli_devices`).  Its fields
+/// aren't globbed here, as sh's would be.
+fn rc_flags_var(provider: &str) -> Option<String> {
+    let mut fields: Vec<&str> = provider.split(['/', '-']).collect();
+    if provider.ends_with(['/', '-']) {
+        fields.pop();
+    }
+    let mut out = String::new();
+    for f in fields {
+        if !out.is_empty() {
+            out.push('_');
+        }
+        out.push_str(f);
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    match out.find(|c: char| !ident(c)) {
+        None => Some(format!("geli_{out}_flags")),
+        Some(i) if out[i..].starts_with(['%', '#']) => Some(format!("geli_{}", &out[..i])),
+        Some(_) => None,
+    }
 }
 
 /// The key files that unlock a provider known by any of `names`, in order:
@@ -151,11 +189,20 @@ pub fn keyfiles(
     let mut files: Vec<String> = found.into_iter().map(|(_, f)| f).collect();
     let mut no_pass = false;
     let devices = get(rc, "geli_devices").unwrap_or_default();
+    // rc.subr's geli_make_list: `${provider%.eli}`, then `${provider#/dev/}`.
+    let provider = |d: &str| {
+        let d = d.strip_suffix(".eli").unwrap_or(d);
+        d.strip_prefix("/dev/").unwrap_or(d).to_string()
+    };
     if let Some(dev) = devices
         .split_whitespace()
-        .find(|d| names.iter().any(|m| m == d.trim_start_matches("/dev/")))
+        .map(provider)
+        .find(|d| names.iter().any(|m| m == d))
     {
-        let flags = get(rc, &format!("geli_{}_flags", var_name(dev)))
+        // rc.d/geli: `[ -z "${flags}" ]` takes the default.
+        let flags = rc_flags_var(&dev)
+            .and_then(|v| get(rc, &v))
+            .filter(|f| !f.is_empty())
             .or_else(|| get(rc, "geli_default_flags"))
             .unwrap_or_default();
         let mut w = flags.split_whitespace();
@@ -220,9 +267,9 @@ fn names_of(f: &Found, glabel: Option<&str>) -> Vec<String> {
             .filter(|s| !s.is_empty())
     };
     let mut n = vec![f.name.clone()];
-    n.extend(pj("partlabel").map(|l| format!("gpt/{l}")));
+    n.extend(pj("partlabel").and_then(|l| freebsd::gpt_node(&l)));
     n.extend(pj("uuid").map(|u| format!("gptid/{u}")));
-    n.extend(glabel.map(|l| format!("label/{l}")));
+    n.extend(glabel.and_then(|l| freebsd::glabel_node("label/", l.as_bytes())));
     n
 }
 
@@ -469,7 +516,7 @@ fn providers(layout: &Layout) -> Vec<Prov> {
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("{name}.eli"), str::to_string);
             let mut names = vec![name.clone()];
-            names.extend(label.map(|l| format!("gpt/{l}")));
+            names.extend(label.and_then(|l| freebsd::gpt_node(&l)));
             let base = provider.trim_end_matches(".eli").to_string();
             if !names.contains(&base) {
                 names.push(base);
@@ -1116,10 +1163,9 @@ mod tests {
     /// geli_devices and loader.conf's geli_X_keyfileN_type give it
     /// (rc.d/geli: no geli_X_flags can name it, so geli_default_flags
     /// apply; `g_eli_keyfiles_load`: "PROVIDER:geli_keyfileN" with the
-    /// provider's name).  `names_of` gives gpt/ and the GPT name as it is,
-    /// a name FreeBSD never has, so neither finds the provider's keys.
+    /// provider's name).  `names_of` gives that name, not gpt/ and the GPT
+    /// name as it is (a name FreeBSD never has), so both find its keys.
     #[test]
-    #[ignore = "OG4 user item cnames-3: a GELI partition of GPT name `my \"disk\", 1` is known as gpt/my \"disk\", 1, not gpt/my%20%22disk%22,%201: no key file, no -p found; patch ~/backotter-work/og4/patches/cnames-3.diff"]
     fn gpt_names_of_geli_providers_as_glabel_mangles_them() {
         let mut json = Obj::new();
         json.put("partlabel", "my \"disk\", 1");
@@ -1151,6 +1197,78 @@ mod tests {
                 ],
                 true
             )
+        );
+    }
+
+    /// cnames-3: rc.d/geli's `eval "flags=\${geli_${provider_}_flags}"`,
+    /// `provider_` being rc.subr's `ltr PROVIDER '/-' '_'`.
+    #[test]
+    fn rc_flags_vars_as_rc_d_geli_spells_them() {
+        let v = |p: &str| rc_flags_var(p);
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(v("ada0p3"), some("geli_ada0p3_flags"));
+        assert_eq!(v("gpt/backup-1"), some("geli_gpt_backup_1_flags"));
+        // sh's field splitting: an empty field between two separators, none
+        // after the last; ltr drops leading empty ones.
+        assert_eq!(v("gpt/a--b"), some("geli_gpt_a__b_flags"));
+        assert_eq!(v("gpt/a-"), some("geli_gpt_a_flags"));
+        assert_eq!(v("gpt/a/-"), some("geli_gpt_a__flags"));
+        assert_eq!(v("-/a"), some("geli_a_flags"));
+        // '.' isn't turned to '_' (as `var_name` does for the loader): no
+        // variable (sh's "Bad substitution", which ends rc.d/geli; None, a
+        // simplification); a '%' or '#' expands the variable before it.
+        assert_eq!(v("gpt/a.b"), None);
+        assert_eq!(v("gpt/a,b"), None);
+        assert_eq!(v("gpt/my%20%22disk%22,%201"), some("geli_gpt_my"));
+        assert_eq!(v("gpt/x#y"), some("geli_gpt_x"));
+    }
+
+    /// cnames-3: what rc.d/geli reads, not what a provider's name would
+    /// make with every '.' a '_' (gpt/a.b ends rc.d/geli on FreeBSD, see
+    /// `rc_flags_var`; the default flags here, a simplification); an empty
+    /// `geli_X_flags` is the default's
+    /// (`[ -z "${flags}" ]`); `geli_devices`' /dev/X.eli is X
+    /// (`geli_make_list`).
+    #[test]
+    fn rc_flags_as_rc_d_geli_reads_them() {
+        let n = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let rc = parse_conf(
+            "geli_devices=\"gpt/a.b\"\ngeli_gpt_a_b_flags=\"-k /x\"\ngeli_default_flags=\"-k /d\"\n",
+        );
+        assert_eq!(
+            keyfiles(&n(&["ada0p1", "gpt/a.b"]), &[], &rc),
+            (n(&["/d"]), false)
+        );
+        let rc = parse_conf(
+            "geli_devices=\"/dev/ada1.eli\"\ngeli_ada1_flags=\"\"\ngeli_default_flags=\"-p -k /d\"\n",
+        );
+        assert_eq!(keyfiles(&n(&["ada1"]), &[], &rc), (n(&["/d"]), true));
+        let rc = parse_conf(
+            "geli_devices=\"gpt/my%20disk\"\ngeli_gpt_my=\"-k /m\"\ngeli_default_flags=\"-k /d\"\n",
+        );
+        assert_eq!(
+            keyfiles(&n(&["gpt/my%20disk"]), &[], &rc),
+            (n(&["/m"]), false)
+        );
+    }
+
+    /// cnames-3: a GEOM label's name (glabel label) and a GPT name GEOM
+    /// makes no node of, as `names_of` gives them.
+    #[test]
+    fn glabel_names_of_geli_providers() {
+        let mut json = Obj::new();
+        json.put("partlabel", "x".repeat(60));
+        let f = Found {
+            name: "vtbd0p3".into(),
+            number: 3,
+            start: 0,
+            size: 0,
+            json,
+            contents: vec![],
+        };
+        assert_eq!(
+            names_of(&f, Some(" my\tdisk ")),
+            vec!["vtbd0p3".to_string(), "label/my%09disk".into()]
         );
     }
 
@@ -1358,6 +1476,40 @@ mod tests {
             r#"{"pools_from_labels":[{"name":"zroot"}],"zpool_cache":{"zroot":{},"laneX":{}},"tools":{"imported_pools":[{"name":"zroot"}],"datasets":[{"name":"zroot/ROOT"},{"name":"laneX/a"}]}}"#
         );
         assert_eq!(freebsd::drop_pools(zfs.clone(), &[]), zfs);
+    }
+
+    /// cnames-3, end to end: a dump's fstab entries that name a partition
+    /// by its /dev/gpt/ and /dev/ufs/ nodes as GEOM mangles them (GPT name
+    /// ` my "lane" `, UFS volume name `my lane`) resolve to it; one
+    /// with the white space GEOM trims doesn't.
+    #[test]
+    fn dump_resolves_glabel_mangled_fstab_specs() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file(
+            "/dev/vtbd1",
+            one_part_disk(" my \"lane\" ", Some("my lane")),
+        );
+        t.file("/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n/dev/gpt/my%20%22lane%22\t/mnt/a\tufs\trw,noauto\t0\t0\n/dev/ufs/my%20lane\t/mnt/b\tufs\trw,noauto\t0\t0\n/dev/gpt/%20my%20%22lane%22%20\t/mnt/c\tufs\trw,noauto\t0\t0\n");
+        let r = r.with("sysctl -n kern.disks", "vtbd1 vtbd0").with(
+            "diskinfo -v vtbd1",
+            "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n",
+        );
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        let Some(Value::Arr(fstab)) = v.at(&["storage", "fstab"]) else {
+            panic!("no fstab: {}", v.pretty());
+        };
+        let to = |file: &str| {
+            fstab
+                .iter()
+                .find(|e| e.get("file").and_then(Value::as_str) == Some(file))
+                .and_then(|e| e.get("resolves_to"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(to("/mnt/a").as_deref(), Some("vtbd1p1"), "{}", v.pretty());
+        assert_eq!(to("/mnt/b").as_deref(), Some("vtbd1p1"));
+        assert_eq!(to("/mnt/c"), None);
     }
 
     #[test]

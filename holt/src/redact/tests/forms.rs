@@ -378,6 +378,151 @@ fn hostile_labels_are_sealed_in_every_form() {
     }
 }
 
+/// OG4 cnames-3: freebsd15-geli-ufs's corpus dump with hostile GPT names
+/// for its ESP and its GELI data partition, fstab's and mount's
+/// /dev/gpt/ specs naming the ESP as GEOM mangles its name
+/// (Zorblax%20%22esp%22%201): report-bug's proof holds (the plan, the
+/// GELI note's gpt/ name included, is the original's) and neither name is
+/// left in any form; the spec is the pseudonym's node.
+#[test]
+fn freebsd_glabel_mangled_partlabels_pass_report_bugs_proof() {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/corpus/freebsd15-geli-ufs/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let esp = "Zorblax \"esp\" 1";
+    let data = "naïve Quuxly";
+    let text = text
+        .replace(
+            "\"partlabel\": \"efiboot0\"",
+            &format!("\"partlabel\": {}", Value::from(esp).compact()),
+        )
+        .replace("/dev/gpt/efiboot0", "/dev/gpt/Zorblax%20%22esp%22%201")
+        .replace(
+            "\"partlabel\": \"data0\"",
+            &format!("\"partlabel\": {}", Value::from(data).compact()),
+        );
+    for w in ["Zorblax", "Quuxly", "/dev/gpt/Zorblax%20%22esp%22%201"] {
+        assert!(text.contains(w), "{w} isn't in the test's dump");
+    }
+    let r = crate::bugreport::check_plan(&text);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let d = parse(&text).unwrap();
+    let (red, map) = redact(&d);
+    let s = red.pretty();
+    for w in ["Zorblax", "Quuxly", "naïve", "na%C3%AFve"] {
+        assert!(!s.contains(w), "{w} in the redacted dump");
+    }
+    let parts = red
+        .at(&["storage", "disks", "0", "partitions"])
+        .and_then(|p| match p {
+            Value::Arr(a) => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let pseudo = parts
+        .iter()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some("vtbd0p1"))
+        .and_then(|p| p.get("partlabel"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    // The pseudonym keeps a double quote (OG4 H-1), so its node has %22.
+    let node = crate::other::freebsd::gpt_node(&pseudo).unwrap();
+    assert!(s.contains(&format!("\"/dev/{node}\"")), "{node}: {s}");
+    assert_eq!(map.unredact_value(&red).compact(), d.compact());
+    let t = map.text("mount -t msdosfs /dev/gpt/Zorblax%20%22esp%22%201 /boot/efi\n");
+    assert!(!t.contains("Zorblax"), "{t}");
+}
+
+/// freebsd15-geli-ufs's corpus dump with each (partition's GPT name, its
+/// new name) of `names`, and `/dev/gpt/efiboot0` (fstab's and mount's
+/// spec of the ESP) as `spec`.
+fn freebsd_with_partlabels(names: &[(&str, &str)], spec: &str) -> String {
+    let mut text = std::fs::read_to_string(format!(
+        "{}/tests/corpus/freebsd15-geli-ufs/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for (old, new) in names {
+        let from = format!("\"partlabel\": \"{old}\"");
+        assert!(text.contains(&from), "{old} isn't in the test's dump");
+        text = text.replace(
+            &from,
+            &format!("\"partlabel\": {}", Value::from(*new).compact()),
+        );
+    }
+    text.replace(
+        "\"/dev/gpt/efiboot0\"",
+        &Value::from(format!("/dev/gpt/{spec}").as_str()).compact(),
+    )
+}
+
+/// OG4 cnames-3 review: GPT names with a backslash and nothing GEOM
+/// escapes (`Zorblax\esp1` is gpt/Zorblax\esp1) take a pseudonym with a
+/// double quote (OG4 H-1), whose node is gpt/labelN%22: the spec and the
+/// GELI note's gpt/ name are the pseudonym's node, so report-bug's proof
+/// holds.
+#[test]
+fn freebsd_backslash_partlabels_pass_report_bugs_proof() {
+    let text = freebsd_with_partlabels(
+        &[("efiboot0", "Zorblax\\esp1"), ("data0", "Quuxly\\data")],
+        "Zorblax\\esp1",
+    );
+    let r = crate::bugreport::check_plan(&text);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let d = parse(&text).unwrap();
+    let (red, map) = redact(&d);
+    let s = red.pretty();
+    for w in ["Zorblax", "Quuxly"] {
+        assert!(!s.contains(w), "{w} in the redacted dump");
+    }
+    assert_eq!(map.unredact_value(&red).compact(), d.compact());
+}
+
+/// OG4 cnames-3 review: GEOM trims white space, so the ESP's `Zorblax`
+/// and the root's ` Zorblax\t` are both gpt/Zorblax.  The ESP's spec
+/// /dev/gpt/Zorblax stays the ESP's pseudonym's (its plain name), not the
+/// root's node, and report-bug's proof holds.
+#[test]
+fn freebsd_partlabels_trimmed_alike_pass_report_bugs_proof() {
+    let text = freebsd_with_partlabels(
+        &[("efiboot0", "Zorblax"), ("rootfs0", " Zorblax\t")],
+        "Zorblax",
+    );
+    let r = crate::bugreport::check_plan(&text);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let d = parse(&text).unwrap();
+    let (red, _) = redact(&d);
+    assert!(!red.pretty().contains("Zorblax"));
+    let label = |part: &str| {
+        let Some(Value::Arr(parts)) = red.at(&["storage", "disks", "0", "partitions"]) else {
+            panic!("no partitions");
+        };
+        parts
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(part))
+            .and_then(|p| p.get("partlabel"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string()
+    };
+    let Some(Value::Arr(fstab)) = red.at(&["storage", "fstab"]) else {
+        panic!("no fstab");
+    };
+    let spec = fstab
+        .iter()
+        .find(|e| e.get("file").and_then(Value::as_str) == Some("/boot/efi"))
+        .and_then(|e| e.get("spec"))
+        .and_then(Value::as_str);
+    assert_eq!(
+        spec,
+        Some(format!("/dev/gpt/{}", label("vtbd0p1")).as_str())
+    );
+    assert_ne!(label("vtbd0p1"), label("vtbd0p3"));
+}
+
 /// OG4 C-NAMES: debian13-stack's corpus dump (the same three GPT names on
 /// both disks) with hostile names for them, links and all: report-bug's
 /// proof holds (the redacted dump maps back, leaks nothing, and load plans

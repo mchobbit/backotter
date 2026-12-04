@@ -151,7 +151,13 @@ Read from the code, so the protocol is built on what's there.
   again, on the terminal load inherits
   (`run_cmd`: no stdin given means the terminal's).  A container whose
   crypttab names a key file gets a temporary random key instead
-  (`RUN_DIR/keys/NAME`), replaced in `boot`.
+  (`RUN_DIR/keys/NAME`), replaced in `boot`.  When GRUB reads /boot
+  through that container (the loader is GRUB, `GRUB_ENABLE_CRYPTODISK=y`,
+  /boot or / on it: Manjaro's Calamares, openSUSE), GRUB asks for a passphrase before the
+  key file can be read, so assemble's `cryptsetup luksAddKey` asks for a
+  new passphrase too (twice), a keyslot that stays beside the key file's;
+  under `--json` that is a `key_needed` problem until `--key-file` gives
+  it.
 - **GELI** without a key file: `geli.rs`'s `prompt` runs `sh -c` reading
   `/dev/tty` with echo off, into `RUN_DIR/keys/SRC.pass` (asked once).
   It reads `/dev/tty` itself, so a null stdin doesn't stop it.
@@ -744,7 +750,9 @@ Field by field:
     (a kept header: its passphrase or, on Ubuntu Core, the recovery key
     through `recovery-key-file`); `new_ok` is then false;
   - `temporary`: the source unlocked it with a key file the restore
-    brings back; load makes a temporary key itself, nothing to ask;
+    brings back; load makes a temporary key itself, nothing to ask (a
+    container GRUB reads /boot through, `GRUB_ENABLE_CRYPTODISK=y`, is
+    `passphrase` instead: GRUB's prompt needs one);
   - `key_file_elsewhere`: the source's key file is on another device or
     outside the tree; a key file must be given (`key_file_unrestorable`).
 

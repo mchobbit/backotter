@@ -2596,7 +2596,9 @@ impl Builder<'_> {
         // unlocked it with a key file of its own (replaced in boot), else a
         // prompt for a new passphrase.  Either way the boot stage adds the
         // restored key file, when it's in the restored tree
-        // (restored_key_files).
+        // (restored_key_files).  When GRUB reads /boot through it
+        // (`cryptodisk`, below), the temporary key and a prompt for a new
+        // passphrase too, which stays beside the key file.
         let tab_key = self
             .layout
             .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
@@ -2613,12 +2615,26 @@ impl Builder<'_> {
                 .layout
                 .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
                 .is_some_and(|e| Self::keyctl_key(e).is_some());
+        // GRUB reads /boot through it (GRUB_ENABLE_CRYPTODISK=y: Manjaro's
+        // Calamares, openSUSE) and asks for a passphrase before any
+        // initramfs, while crypttab's key file is inside: the source had a
+        // passphrase's keyslot beside the key file's, and the restore needs
+        // one too, or GRUB's prompt is one nothing answers.  The temporary
+        // key still makes it, and a new passphrase (--key-file's, else asked
+        // for in assemble) gets a keyslot of its own.
+        let cryptodisk = tab_key.as_deref().is_some_and(|k| {
+            !keyctl
+                && restorable_key_file(k)
+                && temp_key_name(&open_as).is_some()
+                && self.grub_reads_boot_through(&name)
+        });
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
             Some(k) if !restorable_key_file(k) || temp_key_name(&open_as).is_none() => {
                 "key_file_elsewhere"
             }
+            Some(_) if cryptodisk => "passphrase",
             Some(_) => "temporary",
         };
         let given = self.opts.key_file(&open_as).is_some();
@@ -2642,6 +2658,18 @@ impl Builder<'_> {
                 Problem::new(
                     ProblemCode::KeyNeeded,
                     format!("{open_as}: give its new passphrase with --key-file {open_as}=FILE"),
+                )
+                .with("name", &open_as)
+                .with("group", &group)
+                .with("kind", "luks"),
+            );
+        }
+        if self.opts.json && cryptodisk && !given {
+            let k = tab_key.clone().unwrap_or_default();
+            self.coded(
+                Problem::new(
+                    ProblemCode::KeyNeeded,
+                    format!("{open_as}: GRUB reads /boot from it (GRUB_ENABLE_CRYPTODISK=y) and asks for a passphrase before crypttab's key file {k} can be read: give its new passphrase with --key-file {open_as}=FILE"),
                 )
                 .with("name", &open_as)
                 .with("group", &group)
@@ -2685,6 +2713,37 @@ impl Builder<'_> {
         } else {
             format!("LUKS{version} on {dev}")
         };
+        // The new passphrase's keyslot, at the cost luksFormat gave the
+        // temporary key's (the source's first keyslot's): cryptsetup asks
+        // for it on the terminal, twice.  The temporary key opens the
+        // container until boot replaces it with the restored key file.
+        let ask = (cryptodisk && !given)
+            .then(|| key.clone())
+            .flatten()
+            .map(|tmp| {
+                let mut add = vec![
+                    "cryptsetup".to_string(),
+                    "luksAddKey".into(),
+                    format!("--key-file={tmp}"),
+                ];
+                add.extend(
+                    a.iter()
+                        .filter(|x| {
+                            x.starts_with("--pbkdf")
+                                || (version != "1" && x.starts_with("--hash="))
+                        })
+                        .cloned(),
+                );
+                add.push(dev.clone());
+                Cmd {
+                    argv: add,
+                    why: Some(format!(
+                        "{open_as}: GRUB reads /boot from it (GRUB_ENABLE_CRYPTODISK=y) and asks for a passphrase before crypttab's key file {} can be read: asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        tab_key.as_deref().unwrap_or_default()
+                    )),
+                    ..Cmd::default()
+                }
+            });
         if let Some(k) = &key {
             a.push(format!("--key-file={k}"));
         }
@@ -2700,6 +2759,7 @@ impl Builder<'_> {
             out.push(Cmd::new(&[exe.as_str(), "luks1-digest", dev.as_str(), path.as_str(), m.to_string().as_str()]).why(format!("LUKS1 on {dev}: the volume key digest with the source's {m} iterations (luksFormat's own count is 1000)")));
             out.push(Cmd::new(&["rm", "-f", path]));
         }
+        out.extend(ask);
         let mut o = vec!["cryptsetup".to_string(), "open".into()];
         if let Some(k) = &key {
             o.push(format!("--key-file={k}"));
@@ -2712,6 +2772,56 @@ impl Builder<'_> {
         });
         self.closers
             .push(settled(&["cryptsetup", "close", &open_as]));
+    }
+
+    /// Whether GRUB reads /boot through the device-mapper device NAME: the
+    /// loader is GRUB, the dump's /etc/default/grub has
+    /// `GRUB_ENABLE_CRYPTODISK=y`, and the file system of /boot (of /, with
+    /// no /boot of its own) sits on NAME, at any depth (LVM on LUKS, every
+    /// device of a multi-device btrfs).  A stale /etc/default/grub under
+    /// another loader (systemd-boot, rEFInd, Limine) doesn't count, nor a
+    /// /boot mount whose device isn't recorded (not judged by /'s instead).
+    fn grub_reads_boot_through(&self, name: &str) -> bool {
+        if self.layout.str_at(&["boot", "loader", "name"]) != Some("grub")
+            || self
+                .layout
+                .str_at(&["boot", "grub", "default_grub", "GRUB_ENABLE_CRYPTODISK"])
+                != Some("y")
+        {
+            return false;
+        }
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let mount = |t: &str| {
+            mounts
+                .iter()
+                .find(|m| m.get("target").and_then(Value::as_str) == Some(t))
+        };
+        let Some(dev) = mount("/boot").or_else(|| mount("/")).and_then(|m| s(m, "device")) else {
+            return false;
+        };
+        let mut todo = vec![dev];
+        let mut seen = BTreeSet::new();
+        while let Some(d) = todo.pop() {
+            if d == name {
+                return true;
+            }
+            if seen.insert(d.clone()) {
+                todo.extend(self.layout.slaves(&d));
+                // A btrfs over several devices: GRUB reads them all (the
+                // mount records one).
+                if let Some(fs) = self.btrfs_fs_on(&d) {
+                    todo.extend(
+                        fs.get("devices")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+        false
     }
 
     /// `keep_header` (docs/design/ubuntu-core.md, Decision 2): the LUKS2

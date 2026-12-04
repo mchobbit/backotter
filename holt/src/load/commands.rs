@@ -7452,6 +7452,23 @@ impl Builder<'_> {
                 continue;
             };
             let tmp = format!("{RUN_DIR}/keys/{safe_open}");
+            // GRUB reads /boot through it: assemble gave it a passphrase of
+            // its own beside the temporary key (luks).  Should the temporary
+            // key be gone by now (a reboot cleared RUN_DIR, and the
+            // container was opened with that passphrase), cryptsetup asks
+            // for the passphrase instead of failing without it.
+            if Self::keyctl_key(&e).is_none() && self.grub_reads_boot_through(&name) {
+                let (r, x, u) = (
+                    shell_quote(&format!("{t}{k}")),
+                    shell_quote(&tmp),
+                    shell_quote(&under),
+                );
+                out.push(
+                    Cmd::new(&["sh", "-c", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r} && cryptsetup luksRemoveKey {u} {x}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi")])
+                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside the passphrase GRUB asks for, added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)")),
+                );
+                continue;
+            }
             let mut add = vec![
                 "cryptsetup".to_string(),
                 "luksAddKey".into(),

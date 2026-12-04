@@ -1276,6 +1276,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   (`cryptsetup luksAddKey` with the temporary key, at its cost) or given by
   `--key-file`: GRUB asks for a passphrase before any initramfs can read
   the key file, and the source had that keyslot beside the key file's.
+  Should the temporary key be gone when `boot` adds the key file (a reboot
+  cleared `RUN_DIR`), `cryptsetup` asks for that passphrase instead.
 
 The new passphrases may differ from the old ones.  `--key-file NAME=FILE`
 gives a container's or encryption root's key from a file instead of a

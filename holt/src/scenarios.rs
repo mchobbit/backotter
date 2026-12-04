@@ -7280,6 +7280,13 @@ fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
     let replaced = format!(
         "cryptsetup luksAddKey --key-file={tmp} /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin\ncryptsetup luksRemoveKey /dev/vdb3 {tmp}\n"
     );
+    // A container GRUB reads: the same, or, with the temporary key gone
+    // (a reboot cleared RUN_DIR), the passphrase asked for instead.
+    let fallback = |tmp: &str, dev: &str, file: &str| {
+        format!(
+            "if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} {dev} /mnt/bko-target{file} && cryptsetup luksRemoveKey {dev} {tmp}; else cryptsetup luksAddKey {dev} /mnt/bko-target{file}; fi"
+        )
+    };
     let l = dump(true, false, true);
     // Text mode: the temporary key makes it, the passphrase is asked for
     // (after the volume key's digest, before open), and boot replaces the
@@ -7299,7 +7306,11 @@ fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
         .expect(&asm);
     assert!(digest < at && at < open, "{asm}");
     assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
-    assert!(bt.contains(&replaced), "{bt}");
+    assert!(
+        bt.contains(&fallback(&tmp, "/dev/vdb3", "/crypto_keyfile.bin")),
+        "{bt}"
+    );
+    assert!(!bt.contains(&replaced), "{bt}");
     // --json: nothing prompts, so the passphrase is a key_needed problem
     // that says what to give.
     let (p, keys, _, _) = plan(&l, &["--json"]);
@@ -7358,7 +7369,7 @@ fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
     assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
     assert!(bt.contains(&replaced), "{bt}");
     assert!(
-        bt.contains(&format!("cryptsetup luksAddKey --key-file={boot_tmp} /dev/vdb2 /mnt/bko-target/etc/keys/boot.key\ncryptsetup luksRemoveKey /dev/vdb2 {boot_tmp}\n")),
+        bt.contains(&fallback(&boot_tmp, "/dev/vdb2", "/etc/keys/boot.key")),
         "{bt}"
     );
     let (p, _, _, _) = plan(&l, &["--json"]);

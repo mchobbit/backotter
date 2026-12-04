@@ -197,7 +197,11 @@ RAM disk. Their ceiling is 9.0 10.1, measured on Copland and Cage on
 2026-11-17 with the ZFS module loaded, as it is on each (the module alone costs the ARC's GiB of
 headroom; since 3b00344 cmp-run.sh floors the figure instead of rounding it).
 Ask the host: `cmp-run.sh --ceiling`. Choubox is small class too, with its own
-smaller limits and a 3.0 6.0 ceiling (above).
+smaller limits and a 3.0 6.0 ceiling (above). Clementi (joined 2026-12-04,
+not default) is small class on one 32 GB module. It first booted with
+8 GiB carved out for the iGPU (UMA frame buffer), so 23 GiB and a 9.0 6.2
+ceiling; after its 17:09 power cycle that day it has 30 GiB and a 9.0 13.1
+ceiling (measured with ZFS loaded). Ask the host again after any BIOS change.
 All three have host ZFS (Copland and Cage since 2026-11-14; `zpool`, 2.4.4 from trixie-backports;
 BACKPORTS.md), so `needs_host_zfs` no longer keeps cells off them; their
 ceiling still does. Their `vms/` is a set
@@ -625,6 +629,18 @@ other sessions' runs.
    runner skips Linux lines (see `testvm/holttest1d/README.md`, "Queues").
 6. **Compare disks.** Run `mkdir -p /bkoscratch/compare-disks`. cmp-run.sh's `!`
    lines put restored disks there, and no script creates it.
+   Build inputs, for a host with the `build` role (no join script does these):
+   - `~/backotter-work/vms-bko-build`, the native BSD/illumos build images
+     (freebsd14/15, netbsd11, openbsd8, omnios58 `-base`/`-rust` qcow2 and
+     their `.id_ed25519` keys, mode 600; about 20 GB). Copy it as `m` with
+     `rsync -aS` from Czerny or Chopin into `/bkoscratch/vms-bko-build`,
+     link it there as Chopin does, and compare `sha256sum` on both ends.
+     Without it `caps.netbsd_build` is false.
+   - `bash stick/zig-tools.sh --install` as `m` on the host (zig and
+     cargo-zigbuild for arm64 builds).
+   - `stick/img-seed.sh --check NAME`, then `stick/img-seed.sh --media
+     --builder NAME` from the Mac (docs/design/img-speed.md §5.1): the Linux
+     image's slim and ISO, img-media, and vms/freebsd15-builder.
 7. **Binaries.** First run `testvm/promote-bins.sh --dry-run NAME`, then
    `testvm/promote-bins.sh NAME`. This copies bko-bin, cmp-bin and holt-bin
    from Chopin, each file checked by sha256. Then, for each round still in use,

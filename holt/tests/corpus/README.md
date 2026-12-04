@@ -272,11 +272,19 @@ share LABEL same, a 0xf0 ESP, LUKS1 with /boot inside and a key file in
 slot 1) was added the same day from HoltTest2's first PASS of it on chopin
 (run `t2h-20261204T1045-0cc6`, the bko-holt of 7cb4fea7, after H-1's and
 H-2's fixes 302f1114, 0e9036c8 and 3d97d32c; its dump before them
-resolved /data to nothing).  The redaction renames the two names
+resolved /data to nothing), and taken again the same day from its PASS at
+main 9b3fb79e (run `t2h-20261204T1100-740f`, chopin, the bko-holt with
+cnames-2's `ambiguous` too; the image the same): the same dump but for
+`generated` and one filesystem's used and available bytes.  The
+redaction renames the two names
 `label1"` and `label2"`, keeping their closing quotes: its golden plan sets
 them with `sfdisk --part-label` after the script, mounts /data from
 `PARTLABEL=label2"`, makes the ESP with `-M 0xf0` and adds the key file
-(`keyfile1.bin`) to the LUKS1 container.  oi2610
+(`keyfile1.bin`) to the LUKS1 container, asking for a new passphrase for
+the keyslot GRUB reads /boot through (cload-1's `luksAddKey`).  Its two
+`label3` partitions and two `label4` filesystems are mounted by UUID, so
+no fstab or crypttab line names a duplicate: the dump has no `ambiguous`
+and the plan no `duplicate_name` Note.  oi2610
 (`make-openindiana.sh oi2610`: OpenIndiana Hipster 2026.10 from its text
 ISO by its own text installer, driven over the console; UEFI, the whole
 disk from `zpool create -B`: a 256 MiB ESP nothing mounts, rpool with the

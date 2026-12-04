@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-04T10:56:40Z",
+  "generated": "2026-12-04T11:08:38Z",
   "privileged": true,
   "host": {
     "hostname": "host-1",
@@ -667,8 +667,8 @@
         "options": "rw,relatime",
         "super_options": "rw,errors=remount-ro",
         "size_bytes": 6246989824,
-        "used_bytes": 744042496,
-        "available_bytes": 5164154880
+        "used_bytes": 744099840,
+        "available_bytes": 5164097536
       },
       {
         "target": "/boot/efi",

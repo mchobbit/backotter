@@ -182,6 +182,26 @@ done
 trap 'undo; die "failed"' ERR
 exec 9>&-       # the nbd lock, not for the commands below (LVM complains of it)
 udevadm settle
+# A disk of 4096-byte logical sectors (4Kn: debian13-4kn, which vm-run's
+# --disk-block-sizes 4096 gives the guest): the nbd device has 512-byte
+# ones, so its GPT header, in LBA 1 at byte 4096, isn't found there.  Such
+# a disk (a GPT signature at byte 4096 and none at 512) is read through a
+# loop device of 4096-byte sectors over the nbd device, which stands for
+# it from here on (its partitions, /dev/vdXN); vm-umount detaches it first.
+for k in "${!devs[@]}"; do
+    dev=${devs[k]}
+    # (qemu-nbd --connect returns before the device has its size: reads
+    # until then are empty.)
+    for _ in $(seq 20); do [[ $(blockdev --getsize64 "$dev" 2>/dev/null || echo 0) -gt 0 ]] && break; sleep 0.25; done
+    [[ $(dd if="$dev" bs=8 skip=64 count=1 status=none 2>/dev/null | tr -d "\\0") != "EFI PART" &&
+       $(dd if="$dev" bs=8 skip=512 count=1 status=none 2>/dev/null | tr -d "\\0") == "EFI PART" ]] || continue
+    lo_opts=(--find --show --partscan --sector-size 4096)
+    [[ $ro == yes ]] && lo_opts+=(--read-only)
+    l=$(losetup "${lo_opts[@]}" "$dev") || { undo; die "${images[k]}: a 4Kn GPT, and no loop device of 4096-byte sectors over $dev"; }
+    echo "loop $l" >>"$state"
+    devs[k]=$l
+done
+udevadm settle
 parts=()
 for dev in "${devs[@]}"; do
     for _ in 1 2 3 4 5; do compgen -G "${dev}p*" >/dev/null && break; sleep 1; done
@@ -593,6 +613,14 @@ resolve() {
     local spec=$1 p k
     # A logical volume by one of the guest's own names for it (above).
     [[ -n ${lvdev[$spec]:-} ]] && { echo "${lvdev[$spec]}"; return; }
+    # fstab(5)'s octal escapes (a space is \040: debian13-hostile's
+    # PARTLABEL=data,\040"x"), and udev's \xNN in a /dev/disk/by-* name.
+    if [[ $spec == *\\* ]]; then
+        spec=$(python3 -I -c 'import re, sys
+s = sys.argv[1]
+s = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s) if not s.startswith("/dev/disk/by-") else s
+print(re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s) if s.startswith("/dev/disk/by-") else s)' "$spec")
+    fi
     # A virtio kernel name, /dev/vdXN (Slackware's setup writes fstab by
     # device names): partition N of the guest's disk X, vda being IMAGE and
     # vdb on the --disk images in order, as vm-run attaches them.
@@ -613,6 +641,10 @@ resolve() {
                 [[ ${raid_uuid[$p]:-} == "${spec#*md-uuid-}" ]] && { echo "$p"; return; } ;;
             LABEL=*|/dev/disk/by-label/*)
                 [[ $(blkid -s LABEL -o value "$p") == "${spec##*[=/]}" ]] && { echo "$p"; return; } ;;
+            # A GPT partition's name, which may hold a "/" or an "=".
+            PARTLABEL=*|/dev/disk/by-partlabel/*)
+                k=${spec#PARTLABEL=}; k=${k#/dev/disk/by-partlabel/}
+                [[ $(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null) == "$k" ]] && { echo "$p"; return; } ;;
             # A logical volume of a group LVM activated above, under the
             # guest's own names: as /dev/mapper/VG-LV or /dev/VG/LV.
             /dev/mapper/*|/dev/*/*)

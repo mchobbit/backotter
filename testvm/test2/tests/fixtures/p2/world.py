@@ -117,6 +117,15 @@ NEW_GUESTS.add("mageia10")
 PM["urpmi"] = "mageia10"
 PM_OF["mageia10"] = "urpmi"
 LINUX_PMS += ("urpmi",)
+# debian13-hostile and debian13-4kn (2026-12-04, OtterGrind1 r4 C-GUESTS): HoltTest2 sources
+# only (HOLT_ONLY): no SticTest2 or GuestTest2 cell (vm-mount's 4Kn and PARTLABEL handling is
+# HoltTest2's).
+HOLT_ONLY = ("debian13-hostile", "debian13-4kn")
+GUESTS += HOLT_ONLY
+UEFI |= set(HOLT_ONLY)
+NEW_GUESTS |= set(HOLT_ONLY)
+PM["apt"] += " " + " ".join(HOLT_ONLY)
+PM_OF.update({g: "apt" for g in HOLT_ONLY})
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",
@@ -289,7 +298,7 @@ class World:
                            "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": False}}
         entries = {}
         for g in GUESTS:
-            if g == "freebsd15-builder":
+            if g == "freebsd15-builder" or g in HOLT_ONLY:
                 continue
             pm = PM_OF[g]
             e = {"kind": "ssh", "plat": BSD_PLAT.get(g, "linux"), "checks": {"pm": pm, "fw": "uefi" if g in UEFI else "bios",
@@ -313,7 +322,8 @@ class World:
                 e["kind"], e["update"], e["harness"] = "probe", False, ["testvm/compare/boot-state.sh"]
             entries[g] = e
         return {"v": 1, "family": "guest", "kinds": kinds, "entries": entries,
-                "excluded": {"freebsd15-builder": "a build helper", **{g: "OmniOS r151058, retired for omnios60" for g in RETIRED}},
+                "excluded": {"freebsd15-builder": "a build helper", **{g: "OmniOS r151058, retired for omnios60" for g in RETIRED},
+                             **{g: "a HoltTest2 source only" for g in HOLT_ONLY}},
                 "plumbing": ["testvm/vm-run", "testvm/vm-lib.sh", "shared:cmp-run.sh", "shared:testvm/compare/iolog.sh"]}
 
     @staticmethod

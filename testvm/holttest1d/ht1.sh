@@ -321,6 +321,12 @@ if [[ -f $W/vms/$G/vm-run-options ]]; then
         esac
     done
 fi
+# SBLK: the source's disks' block sizes, vm-run-options' --disk-block-sizes
+# (a 4Kn guest's: debian13-4kn, 4096), which stays in fw for the source's and
+# the restored disk's boots; the rescuer's targets and decoy get them too
+# (phase_rebuild), its own disk 512.
+SBLK=()
+for ((i = 0; i < ${#fw[@]}; i++)); do [[ ${fw[i]} != --disk-block-sizes ]] || IFS=, read -ra SBLK <<<"${fw[i+1]}"; done
 # R, where the run works, and K, where it ends up (ht1-lib.sh: everything it
 # reads is set by here).  Nothing is made until ht_begin.
 ht_paths
@@ -774,6 +780,38 @@ lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
         ok "GRUB's embedded lvmid is /boot/grub's LV: $(awk '/^GRUBLV / {print $3 " " $2}' "$R/logs/restored-lvmid.txt"), in $(grep -c '^EMBED ' "$R/logs/restored-lvmid.txt") EFI binary(ies): $(awk '/^EMBED / {print $2}' "$R/logs/restored-lvmid.txt" | tr '\n' ' ')$(grep -qF -- "$want" "$R/logs/source-lvmid.txt" 2>/dev/null && echo '(the source'"'"'s UUIDs)')"
     else
         bad "GRUB's embedded lvmid: /boot/grub's LV is ${want:--}, embedded $(echo "$got" | tr '\n' ' ')(logs/restored-lvmid.txt)"
+    fi
+}
+# crypttab's key files (Manjaro's /crypto_keyfile.bin in a LUKS keyslot of
+# its own beside the passphrase's: debian13-hostile): KEYFILES prints, for
+# each crypttab entry whose key is a file, whether that file and the
+# passphrase (gpass, on stdin) each open the volume; then whether the
+# initramfs asked at the console (it shouldn't: the key file opened it).
+# The restored system must have every "ok" line the source has.
+KEYFILES='umask 077; cat > /run/ht1-pass
+while read -r n d k o <&3; do
+    case $n in ""|\#*) continue ;; esac
+    case $k in ""|none|-|/dev/*) continue ;; esac
+    case $d in UUID=*) d=/dev/disk/by-uuid/${d#UUID=} ;; PARTUUID=*) d=/dev/disk/by-partuuid/${d#PARTUUID=} ;; esac
+    if [ ! -f "$k" ]; then echo "FAIL $n: no key file $k"; continue; fi
+    if cryptsetup open --test-passphrase --key-file "$k" "$d" 2>/dev/null; then echo "ok $n: key file $k opens it"; else echo "FAIL $n: key file $k"; fi
+    if [ ! -s /run/ht1-pass ]; then :; elif cryptsetup open --test-passphrase --key-file /run/ht1-pass "$d" 2>/dev/null; then echo "ok $n: the passphrase opens it"; else echo "FAIL $n: the passphrase"; fi
+done 3< /etc/crypttab
+rm -f /run/ht1-pass'
+keyfiles_record() {  # keyfiles_record source|restored KEY SERIAL-LOG
+    local f=$R/logs/$1-keyfiles.txt
+    if [[ -n $gpass && $gpass != */luks-keyfile ]]; then sshk "$2" "$KEYFILES" < "$gpass" > "$f" 2>&1; else sshk "$2" "$KEYFILES" < /dev/null > "$f" 2>&1; fi
+    grep -q '^ok .*: key file ' "$f" || return 0
+    if grep -aq 'Please unlock disk' "$3"; then echo "FAIL initramfs: asked for a passphrase (\"Please unlock disk\" on the console)"; else echo "ok initramfs: asked nothing"; fi >> "$f"
+}
+keyfiles_check() {  # the restored guest's, against the source's
+    keyfiles_record restored "$1" "$R/logs/restored-serial.log"
+    grep -q '^ok ' "$R/logs/source-keyfiles.txt" 2>/dev/null || return 0
+    local lost; lost=$(comm -23 <(grep '^ok ' "$R/logs/source-keyfiles.txt" | sort) <(grep '^ok ' "$R/logs/restored-keyfiles.txt" | sort))
+    if [[ -z $lost ]]; then
+        ok "crypttab's key files as on the source: $(grep '^ok ' "$R/logs/restored-keyfiles.txt" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
+    else
+        bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -v '^ok ' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
     fi
 }
 # A guest whose vm-run-options enroll a MOK (--mok: AnduinOS's GRUB, signed
@@ -2012,6 +2050,7 @@ phase_source() {
     esac
     bootstate "$gkey" > "$R/logs/source-bootstate.txt"
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
+    keyfiles_record source "$gkey" "$R/logs/source-serial.log"
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
     selinux_record source "$gkey"
     ((solus)) && sshk "$gkey" "$SOLUS_LOADER" > "$R/logs/source-loader.txt" 2>&1
@@ -2236,7 +2275,17 @@ phase_rebuild() {
         say "note: the rescuer is $(basename "$RESCUER_IMG")'s system booted by SeaBIOS on its own kernel: the Debian 13 rescuer's can't mount $G's XFS (metadir)"
     fi
     if [[ $VARIANT == bs2 ]] && bs2_rescuer_resume; then :; else
-    IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
+    # The targets have the source's block sizes, and so has the decoy (its
+    # first disk's): load refuses a target of another sector size before it
+    # looks for a file system (target.rs), and the decoy must be refused
+    # for its file system alone.  The rescuer's own disk stays at 512.
+    local rblk=()
+    if ((${#SBLK[@]})); then
+        local b=512 j
+        for ((j = 0; j < n; j++)); do b+=,${SBLK[j]:-512}; done
+        rblk=(--disk-block-sizes "$b,${SBLK[0]:-512}")
+    fi
+    IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" "${rblk[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
         -virtfs "local,path=$S,mount_tag=bkoshare,security_model=none,readonly=on${BS2_VIRTFS_MORE:-}"
     vm_wait "$rkey" || { bad "rescuer boots"; vm_down "$rkey"; return; }
     fi
@@ -2561,6 +2610,7 @@ phase_verify() {
         bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
     fi
     lvmid_check "$gkey"
+    keyfiles_check "$gkey"
     sb_check "$gkey"
     selinux_check "$gkey"
     solus_loader_check "$gkey"

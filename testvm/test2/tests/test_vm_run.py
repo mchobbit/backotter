@@ -367,6 +367,31 @@ class VmRun(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIsNone(self.get("sudo"), h)
 
+    def test_disk_block_sizes(self):
+        """--disk-block-sizes: every disk a virtio-blk device of its own, in order (vda first), a
+        size of 512 ("-", empty) adding nothing; a bad size, too many, or a sata disk refused."""
+        img = os.path.join(self.w, "imgs", "a.qcow2")
+        b4k = ",logical_block_size=4096,physical_block_size=4096"
+        r, q = self.run_vm("--uefi", "--disk-block-sizes", "4096", "a.qcow2", m="x86_64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"virtio-blk-pci,drive=disk0{b4k}", self.opt(q, "-device"))
+        self.assertIn(f"file={img},format=qcow2,if=none,id=disk0", self.opt(q, "-drive"))
+        r, q = self.run_vm("--disk-block-sizes", "512,4096,-", "--disk", "a.qcow2", "--disk", "a.qcow2", "a.qcow2",
+                           m="x86_64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d for d in self.opt(q, "-device") if d.startswith("virtio-blk-pci")],
+                         ["virtio-blk-pci,drive=disk0", f"virtio-blk-pci,drive=disk1{b4k}", "virtio-blk-pci,drive=disk2"])
+        self.assertFalse(any("if=virtio" in d for d in self.opt(q, "-drive")))
+        r, q = self.run_vm("--disk-bus", "scsi", "--disk-block-sizes", "4096", "a.qcow2", m="x86_64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"scsi-hd,drive=disk0,bus=scsi0.0{b4k}", self.opt(q, "-device"))
+        for args, err in ((("--disk-block-sizes", "8192"), "a block size is 512, 1024, 2048 or 4096"),
+                          (("--disk-block-sizes", "4096,4096"), "2 sizes for 1 disks"),
+                          (("--disk-bus", "sata", "--disk-block-sizes", "4096"), "a sata disk has 512-byte sectors")):
+            r, q = self.run_vm(*args, "a.qcow2", m="x86_64")
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn(err, r.stderr, args)
+
 
 if __name__ == "__main__":
     unittest.main()

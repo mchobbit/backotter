@@ -49,7 +49,10 @@
 //! is held to `HoltTest2`'s cells: a source (holt.families, `holt.no_family`)
 //! without a dump, or a +bigger cell (holt.variants.bigger) without a golden
 //! plan, is a difference, `"unplanned"` in diff.json, so that `HoltTest2` runs
-//! it on a plan-visible change instead of carrying it.  A plan whose raw dump
+//! it on a plan-visible change instead of carrying it.  A guest that
+//! testvm/test2/holds.json (beside classes.json) holds runs no `HoltTest2`
+//! cell, so it isn't held to one here either: its dump may come later, as
+//! testvm/test2/tests/test_plandiff.py has it.  A plan whose raw dump
 //! failed `check_plan` when the corpus was built (index.tsv's `check_plan_raw`
 //! isn't `ok:...`) is `"unverified"` in diff.json's differ, even when it's
 //! the same: nothing shows it is its guest's own plan.  Check mode only logs
@@ -120,8 +123,8 @@ struct Expected {
     bigger: Vec<String>,
 }
 
-/// Expected, from the classes.json at PATH; None when there's none (holt
-/// on its own).
+/// Expected, from the classes.json at PATH, less the guests holds.json
+/// beside it holds; None when there's none (holt on its own).
 fn expected_from(path: &Path) -> Result<Option<Expected>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -160,7 +163,28 @@ fn expected_from(path: &Path) -> Result<Option<Expected>, String> {
     };
     bigger.sort();
     bigger.dedup();
+    let held = held_beside(path)?;
+    sources.retain(|g| !held.contains(g));
+    bigger.retain(|g| !held.contains(g));
     Ok(Some(Expected { sources, bigger }))
+}
+
+/// The guests holds.json beside the classes.json at PATH holds (its
+/// `guests` object's names; t2lib/plan.py load_holds), none without the file.
+fn held_beside(path: &Path) -> Result<Vec<String>, String> {
+    let hp = path.with_file_name("holds.json");
+    let text = match std::fs::read_to_string(&hp) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", hp.display())),
+    };
+    let at = hp.display();
+    let v = json::parse(&text).map_err(|e| format!("{at}: not JSON: {}", e.message))?;
+    let gs = v
+        .at(&["guests"])
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{at}: no guests object"))?;
+    Ok(gs.iter().map(|(g, _)| g.clone()).collect())
 }
 
 /// One golden plan: GUEST, or GUEST+VARIANT.
@@ -2202,6 +2226,26 @@ fn golden_corpus_holds_together() {
             bigger: vec!["a".into(), "c".into()]
         })
     );
+    // A guest holds.json holds is no source (nor its +bigger cell).
+    std::fs::write(
+        dir.path().join("holds.json"),
+        r#"{"v": 1, "guests": {"c": "why"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        expected_from(&dir.path().join("classes.json")).unwrap(),
+        Some(Expected {
+            sources: vec!["a".into(), "b".into(), "d".into()],
+            bigger: vec!["a".into()]
+        })
+    );
+    std::fs::write(dir.path().join("holds.json"), r#"{"v": 1}"#).unwrap();
+    assert!(
+        expected_from(&dir.path().join("classes.json"))
+            .unwrap_err()
+            .contains("no guests object")
+    );
+    std::fs::remove_file(dir.path().join("holds.json")).unwrap();
     assert_eq!(expected_from(&dir.path().join("none.json")).unwrap(), None);
     std::fs::write(dir.path().join("bad.json"), r#"{"holt": {}}"#).unwrap();
     assert!(

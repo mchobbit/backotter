@@ -31,6 +31,8 @@ cachyos	-	chopin	2683064320	4	4	chopin:/bkoscratch/holttest1d/r3all/cachyos du -
 debian12	-	cinqcent	2705223680	4	4	cinqcent:/bkoscratch/holttest1d/r3all/debian12 du -s -B1 (RESULT: PASS); D: left 2.52 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 debian13	-	chopin	1801117696	3	4	chopin:/bkoscratch/holttest1d/r3all/debian13 du -s -B1 (RESULT: PASS); D: left 1.68 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 debian13-stack	-	chopin	2906333184	5	4	chopin:/bkoscratch/holttest1d/r3all/debian13-stack du -s -B1 (RESULT: PASS); D: left 2.71 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
+debian13-hostile	-	cage	1677963264	2	4	cage:cg2 ht1.sh RAM-disk peak 1.56 GiB, in rebuild (RESULT: PASS, 2026-12-04, with a private bko-holt that has the fixes of OtterGrind1 r4 C-GUESTS findings H-1 and H-2; cg1 with holt-bin 1.56 GiB too, FAIL on them); D: ram-size.sh's peak rule, ceil(1.10 x peak + 0.25); MEM: ceil(1.10 x 2.0 GiB anon), floor 4
+debian13-4kn	-	cinqcent	1387671552	2	4	cinqcent:cg1 ht1.sh RAM-disk peak 1.29 GiB, in rebuild (RESULT: PASS, 2026-12-04, holt-bin 3b5c4485869d); D: ram-size.sh's peak rule, ceil(1.10 x peak + 0.25); MEM: ceil(1.10 x 1.7 GiB anon), floor 4
 debian13-zfs	-	cinqcent	1994702848	4	4	cinqcent:/bkoscratch/holttest1d/r3all/debian13-zfs du -s -B1 (RESULT: PASS); D: left 1.86 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 devuan6	-	chopin	2011574272	4	4	chopin:/bkoscratch/holttest1d/r3all/devuan6 du -s -B1 (RESULT: PASS); D: left 1.87 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 dragonfly6	-	cinqcent	4616192	3	4	cinqcent:/bkoscratch/holttest1d/r3all/dragonfly6 du -s -B1 (RESULT: PASS); D: est. 1.6 x image 1.24 GiB + 0.3 (omnios58 ratio; pass deletes its qcow2s, ht1-bsd.sh:696), x1.1, floor 3

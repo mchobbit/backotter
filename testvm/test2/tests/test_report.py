@@ -630,7 +630,7 @@ class Runs(unittest.TestCase):
         rs = run.RunState("t2h-20261108T0500-abcd", wd, p, ctx, mac_root=self.mac, host_root="/x/state", log=None)
         rs.copy = {"chopin": {"id": "abc1234", "path": "/c/abc1234", "commit": "a" * 40, "dirty": {}}}
         doc = rs.cells_doc(p, "chopin")
-        self.assertEqual(sorted(doc["cells"]), ["debian13", "debian13-oneshot", "debian13-stack",
+        self.assertEqual(sorted(doc["cells"]), ["debian13", "debian13-4kn", "debian13-hostile", "debian13-oneshot", "debian13-stack",
                                                 "debian13-stack-bigger", "debian13-zfs", "proxmox9", "proxmox9-mirror", "truenas25"])
         e = doc["cells"]["debian13-stack-bigger"]
         self.assertEqual((e["cell"], e["attempt"], e["planned_key"], e["rule"]),

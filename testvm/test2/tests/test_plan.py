@@ -35,7 +35,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 STIC = [g for g in world.stic_guests() if not g.endswith("-arm64")]
 N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
-N_HOLT = 109    # 93 sources, their 9 variant cells and the 7 +reformat-TYPE cells
+N_HOLT = 111    # 95 sources, their 9 variant cells and the 7 +reformat-TYPE cells
 
 
 def by(p):
@@ -457,7 +457,8 @@ class Holt(WorldCase):
         p = self.w.plan("HoltTest2 plan", rows)
         self.assertEqual({c.cell for c in p.due()},
                          {"holt:debian13", "holt:debian13-zfs", "holt:debian13-stack", "holt:debian13-stack+bigger",
-                          "holt:debian13+oneshot", "holt:debian13-stack+degraded", "holt:debian13+reformat-ext4"})
+                          "holt:debian13+oneshot", "holt:debian13-stack+degraded", "holt:debian13+reformat-ext4",
+                          "holt:debian13-hostile", "holt:debian13-4kn"})
         self.assertTrue(all(c.rule == "holt:new" for c in p.due()))
 
     def test_harness_change_selects_that_kind(self):
@@ -499,7 +500,8 @@ class Holt(WorldCase):
         p = self.w.plan("HoltTest2D plan", self.r_holt)
         self.assertEqual({c.cell for c in p.due()},
                          {"holt:debian13", "holt:debian13-zfs", "holt:debian13-stack", "holt:debian13-stack+bigger",
-                          "holt:debian13+oneshot", "holt:proxmox9", "holt:proxmox9-mirror", "holt:truenas25"})   # (1D (+Proxmox))
+                          "holt:debian13+oneshot", "holt:proxmox9", "holt:proxmox9-mirror", "holt:truenas25",
+                          "holt:debian13-hostile", "holt:debian13-4kn"})   # (1D (+Proxmox))
         self.assertTrue(all(c.rule == "fresh:family:D" for c in p.due()))
         self.assertIn("debian13+oneshot runs once (HoltTest1D ran it on each host)", p.notes)
         p = self.w.plan("HoltTest2U plan", self.r_holt)
@@ -709,15 +711,16 @@ class Estimates(unittest.TestCase):
                                                    "holt:freebsd15-geli-bios", "holt:freebsd15-geli-ufs",
                                                    "holt:hardenedbsd15-zfs", "holt:microos", "holt:solus49", "holt:slackware15", "holt:slackware15-uefi",
                                                    "holt:alpine324-arm64", "holt:debian13-arm64", "holt:debian13-zfs-arm64",
-                                                   "holt:fedora44-arm64", "holt:ubuntu26-arm64"):
+                                                   "holt:fedora44-arm64", "holt:ubuntu26-arm64",
+                                                   "holt:debian13-hostile", "holt:debian13-4kn"):
                 fam[c.split(":")[0]] += e["gm"]     # (test2.md's figures are of the 45 sources)
         # test2.md: SticTest2All 282 gm, the checks of st1_marks.tsv (the later ones' rows are their own runs')
         self.assertAlmostEqual(sum(e["gm"] for c, e in tsv.items() if c.startswith("stic:") and c[5:] in marked), 281.9, delta=0.1)
         self.assertAlmostEqual(fam["holt"], 246.7, delta=0.5)     # test2.md: HoltTest2All ~247 gm
-        # 93 sources and 9 variants, and the five arm64 guests' (docs/design/arm64.md A6), and the 7
+        # 95 sources and 9 variants, and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 114)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 116)
         self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 13)
 
     def test_pack_and_gate_wall(self):
@@ -1703,7 +1706,7 @@ class ClassTable(unittest.TestCase):
         self.assertEqual(plan.check_classes(ctx, holt_names=world.GUESTS), [])
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
-        self.assertEqual(len(src), 93)
+        self.assertEqual(len(src), 95)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if not k.startswith("reformat-")), 9)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
         self.assertEqual(sorted(set(world.GUESTS) - src), sorted(["aeon", "freebsd15-builder", "freebsd15-ufs"] + list(world.GUEST_ONLY)))

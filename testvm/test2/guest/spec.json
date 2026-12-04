@@ -30,7 +30,9 @@
  "excluded": {
   "freebsd15-builder": "a build helper",
   "omnios58": "OmniOS r151058: every family moved to omnios60 (r151060, illumos 18322's vioblk fix) on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays as the illumos Rust build image's base, in vm-store and on the caches",
-  "omnios58-mirror": "OmniOS r151058: every family moved to omnios60-mirror on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays in vm-store and on the caches"
+  "omnios58-mirror": "OmniOS r151058: every family moved to omnios60-mirror on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays in vm-store and on the caches",
+  "debian13-hostile": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 for bko-holt's hostile names and LUKS1 key file; testvm/make-debian-hostile.sh rebuilds it, no vm-update",
+  "debian13-4kn": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 on a 4096-byte-sector disk; testvm/make-debian-hostile.sh --4kn rebuilds it, no vm-update"
  },
  "kinds": {
   "ssh": {

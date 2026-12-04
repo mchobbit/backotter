@@ -77,6 +77,8 @@ holt	holt:cachyos	2.53	152	0.00	3.17	ht_rows.json r3all chopin PASS; r3all_files
 holt	holt:debian12	2.65	159	0.00	3.20	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 2.53 GiB
 holt	holt:debian13	2.72	163	0.00	2.13	ht_rows.json r3all chopin PASS; r3all_files.tsv left 1.68 GiB
 holt	holt:debian13-stack	3.40	204	0.00	3.44	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.72 GiB
+holt	holt:debian13-hostile	2.67	160	0.00	1.68	cage cg2 PASS 2026-12-04 (a private bko-holt with H-1 and H-2 fixed), HoltTest1 by hand in RAM, 160 s (source 39, backup 7, rebuild 68, verify 46); gb_disk its RAM-disk peak (1.56 GiB)
+holt	holt:debian13-4kn	2.22	133	0.00	1.39	cinqcent cg1 PASS 2026-12-04 (holt-bin 3b5c4485869d), HoltTest1 by hand in RAM, 133 s (source 20, backup 6, rebuild 82, verify 25); gb_disk its RAM-disk peak (1.29 GiB)
 holt	holt:debian13-zfs	2.80	168	0.00	2.36	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 1.86 GiB
 holt	holt:devuan6	2.65	159	0.00	2.38	ht_rows.json r3all chopin PASS; r3all_files.tsv left 1.88 GiB
 holt	holt:dragonfly6	15.38	923	0.00	0.01	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.01 GiB

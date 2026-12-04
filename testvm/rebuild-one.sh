@@ -13,7 +13,7 @@
 # CMP_CMD="env REBUILD_DIR=DIR DIR/testvm/rebuild-one.sh".
 # Builders that don't need root run as m, with TMPDIR=/mnt/bko-ram for their
 # small scratch; the root ones (make-from-live.sh, make-debian-zfs.sh,
-# make-debian-stack.sh, make-chimera-zfs.sh) without a TMPDIR, so in /tmp: theirs would reach the
+# make-debian-stack.sh, make-debian-hostile.sh, make-chimera-zfs.sh) without a TMPDIR, so in /tmp: theirs would reach the
 # guest's chroot. Images go to REBUILD_DIR. Results: REBUILD_DIR/vms/GUEST/rebuild-build.json and
 # rebuild-boot.json; exit 0 only if it built and booted.
 #
@@ -101,6 +101,10 @@ devuan6)    cmd=(asm $T/make-debian.sh --devuan --init openrc 6.1.1 ext3 "$W") ;
 kali)       cmd=(asm $T/make-debian.sh --kali 2026.3 ext4 "$W") ;;
 debian13-zfs) cmd=($T/make-debian-zfs.sh "$W" debian13-zfs) ;;
 debian13-stack) cmd=($T/make-debian-stack.sh "$W" debian13-stack) ;;
+# debian13-hostile, debian13-4kn (OtterGrind1 round 4's C-GUESTS): host-built
+# from trixie's archive like debian13-stack, root; nothing in rebuild-inputs.
+debian13-hostile) cmd=($T/make-debian-hostile.sh "$W" debian13-hostile) ;;
+debian13-4kn) cmd=($T/make-debian-hostile.sh --4kn "$W" debian13-4kn) ;;
 ubuntu24)   cmd=(asm $T/make-ubuntu.sh 24.04 "$W") ;;
 ubuntu24-uefi) cmd=(asm $T/make-ubuntu.sh --uefi --name ubuntu24-uefi 24.04.5 "$W") ;;
 ubuntu24-luks) cmd=(asm $T/make-ubuntu.sh --uefi --luks --name ubuntu24-luks 24.04.5 "$W") ;;
@@ -332,11 +336,11 @@ if [ $MODE = inputs ]; then
 fi
 [ -z "$ISO" ] || [ -f "$ISO" ] || { echo "no $what $ISO" >&2; exit 2; }
 leftovers() {  # what a failed root builder may leave: this build's loop devices; mounts, pools, arrays, VGs and LUKS volumes of any build on the host
-    { losetup -a | grep -F "$W"; findmnt -rno TARGET | grep -E '^/mnt/(bko-debian-zfs|bko-debian-stack|bko-chimera-zfs|live-)'
+    { losetup -a | grep -F "$W"; findmnt -rno TARGET | grep -E '^/mnt/(bko-debian-zfs|bko-debian-stack|bko-debian-hostile|bko-chimera-zfs|live-)'
       zpool list -H -o name 2>/dev/null | grep -E '^bko(dz|cz)'
       # make-from-live.sh --layout distinst: VG "data" on a loop device (or in cryptdata), LUKS volume "cryptdata".
       pvs --devicesfile "" --noheadings -o vg_name,pv_name 2>/dev/null | awk '$1 == "data" && $2 ~ /^\/dev\/(loop|mapper\/cryptdata$)/ { print "vg-data:" $2 }'
-      ls /dev/md 2>/dev/null | grep '^bkos'; dmsetup ls 2>/dev/null | awk '$1 ~ /^bkos/ || $1 == "cryptdata" { print $1 }'; } | tr '\n' ' '
+      ls /dev/md 2>/dev/null | grep '^bkos'; dmsetup ls 2>/dev/null | awk '$1 ~ /^bkos/ || $1 == "cryptdata" || $1 == "vda2_crypt" { print $1 }'; } | tr '\n' ' '
 }
 
 mkdir -p $R/vms && chown m:m $R $R/vms

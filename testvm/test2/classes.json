@@ -32,7 +32,7 @@
       "freebsd15-ufs": "the FreeBSD rescuer (holt.md (b)); never a HoltTest source"
     },
     "families": {
-      "D": ["debian13", "debian13-zfs", "debian13-stack", "proxmox9", "proxmox9-mirror", "truenas25"],
+      "D": ["debian13", "debian13-zfs", "debian13-stack", "debian13-hostile", "debian13-4kn", "proxmox9", "proxmox9-mirror", "truenas25"],
       "M": ["mint22"],
       "Z": ["zorin18"],
       "V": ["void-musl", "void-zbm", "void-zbm-enc"],
@@ -65,7 +65,7 @@
     "variant_stages": ["partition", "assemble", "close"],
     "pins": {},
     "pins_why": "{guest: host}: a source that runs on that host only (README Queues ONLY_ELSEWHERE). None since 2026-11-26 (docs/design/img-speed.md F11): redox's tools are on every host; openbsd8 and dragonfly6 (and the illumos sources) go by a file instead, plan.py holt_prep: their cells key only on the hosts whose facts list their one-time rescuer prep (holt/spec.json's NAME.qcow2: openbsd8-newduid on chopin, copland and cage; dragonfly6-newfsid copied from cinqcent to every host), anywhere when no host has it (ht1-bsd.sh makes it)",
-    "uefi": ["aerynos", "anduinos2", "biglinux", "cachyos-zfs", "chimera-uefi", "chimera-zfs", "debian13-stack", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub", "fedora44-raid",
+    "uefi": ["aerynos", "anduinos2", "biglinux", "cachyos-zfs", "chimera-uefi", "chimera-zfs", "debian13-4kn", "debian13-hostile", "debian13-stack", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub", "fedora44-raid",
              "fedora44-uefi", "garuda", "gentoo", "gentoo-systemd", "guix15", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "kinoite44", "leap16", "mageia10", "manjaro", "microos", "neon24", "omarchy", "pclinuxos", "pikaos4", "pikaos4-luks", "pop24", "proxmox9", "proxmox9-mirror", "slackware15-uefi", "solus49", "truenas25", "ubuntu24-luks", "ubuntu24-uefi", "ubuntu26-luks", "ubuntu26-raid",
              "ubuntu26-uefi", "ubuntu26-zfs", "uc24", "vanilla3", "void-zbm", "void-zbm-enc"],
     "uefi_why": "the Linux sources with --uefi in vm-run-options (both hosts, 2026-11-08); ht1.sh rebuilds them from rescuer-uefi.qcow2 when the host has it (ht1.sh:138-139, R17). alpinebsd is UEFI too, but netbsd11 rescues it",
@@ -151,7 +151,8 @@
                         "testvm/audit/rust-*", "testvm/audit/rust/**", "testvm/audit/test_rust_filter.py",
                         "testvm/audit/audit-hosts.py", "testvm/audit/audit-pick.sh",
                         "testvm/make-gnomeos.sh", "testvm/make-kdelinux.sh", "testvm/make-mageia-luks.sh", "testvm/make-steamos.sh",
-                        "testvm/vm-mount-vg-wait-test.sh"]
+                        "testvm/vm-mount-vg-wait-test.sh",
+                        "testvm/make-debian-hostile.sh"]
   },
   "arm64": {
     "about": "docs/design/arm64.md A6: the arm64 guests on Bigfoot. plan.py (arch_classes) merges this block into stic and holt only for a run whose --hosts has an arm64 host, and a cell of an -arm64 guest is in a word's universe only then (Ctx.arch_ok), so an amd64 run's cells, counts and plans are as without it. Bigfoot is no default host until HostTest2 and one representative per family pass on it (testvm/HOSTS.md), and 1ARM stays out of HoltTest2All until then (Decision 7). The +img cells wait for an arm64 image in images/ that ImgTest2 pins (A4's is a private build): testvm/arm64/a6-run.sh runs 1ARM +img by hand.",

@@ -256,7 +256,24 @@ of classes.json's HoltTest2 sources since the same day.  Its golden plan runs dr
 kernel, `grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
 --bootloader-id=mageia --no-nvram` and `grub2-mkconfig`, then makes the
 `mageia` NVRAM entry.  Its `+reformat-xfs` plan is a refusal (exit 4):
-/boot is on /, and under GRUB `--reformat` makes ext4 only.  oi2610
+/boot is on /, and under GRUB `--reformat` makes ext4 only.  debian13-4kn
+(`make-debian-hostile.sh --4kn`: Debian 13 by debootstrap on a disk of
+4096-byte logical and physical sectors, `vm-run --disk-block-sizes 4096`;
+UEFI with shim and Secure Boot, a FAT32 ESP of 4096-byte sectors, swap and
+ext4 /) was added on 2026-12-04 (OtterGrind1 r4, C-GUESTS) from a dump of
+its source-only HoltTest1 run on cage (run `cg3`, a static bko-holt 0.2.6
+built from main at 4e9db845, `4151f441...`, the image the same), the same day
+it became one of classes.json's HoltTest2 sources.  Its golden plan writes
+`sector-size: 4096` to sfdisk, zeroes in 4096-byte blocks and makes the ESP
+with `mkfs.fat -S 4096`.  debian13-hostile (`make-debian-hostile.sh`: GPT
+names with `"` and `, `, duplicate names and labels, a 0xf0 ESP, LUKS1 with
+/boot inside and a key file) is a HoltTest2 source too, but
+testvm/test2/holds.json holds it, so golden_plans.rs doesn't ask for its
+dump: its dump of 2026-12-04 (cage `cg3`) passes check_plan since
+e5d4b8a6, but its fstab /data resolves to nothing (`dump` strips the
+name's own closing quote), so its plan leaves /data unmounted and
+`golden_backup_sources_are_loads_mounts` fails.  Its dump is taken again
+once bko-holt dumps that name whole.  oi2610
 (`make-openindiana.sh oi2610`: OpenIndiana Hipster 2026.10 from its text
 ISO by its own text installer, driven over the console; UEFI, the whole
 disk from `zpool create -B`: a 256 MiB ESP nothing mounts, rpool with the

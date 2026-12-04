@@ -2,8 +2,8 @@
 # Boot a BackOtter test VM from its disk image.
 #
 # Usage: vm-run [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]]
-#               [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST] [--nic MODEL]
-#               [--legacy-virtio-net] [--mac ADDR] [--tpm DIR | --guest-tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga]
+#               [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST]
+#               [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR | --guest-tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga]
 #               [--qemu-options FILE]
 #               IMAGE [-- QEMU_ARGS...]
 #
@@ -125,6 +125,19 @@
 #                 same port in a rescuer's boot (its disk on pcie.0, after
 #                 the ports, and still vda) and in the restored boot has the
 #                 same option in both, as a real machine's disk keeps its own
+#   --disk-block-sizes B0,B1,...
+#                 give the disks (IMAGE first, then each --disk) these logical
+#                 and physical block sizes in bytes (512, 1024, 2048 or 4096; "-"
+#                 or empty for 512), as a device of its own
+#                 (virtio-blk-pci logical_block_size=B,physical_block_size=B,
+#                 the form --disk-serials takes, in the same PCI slot, for
+#                 every disk once it is given): a
+#                 4Kn disk (debian13-4kn: its GPT is in 4096-byte sectors,
+#                 and found only on a disk that has them).  A guest's
+#                 vm-run-options name it for its own disks; HoltTest's
+#                 rescuer gets "512,B,...": its own disk, then the targets
+#                 and the decoy at the source's.  virtio, scsi and nvme
+#                 only (an IDE/AHCI disk has 512-byte sectors)
 #   --nic MODEL   the network card's QEMU model instead of virtio-net-pci, e.g.
 #                 e1000e, e1000 or rtl8139: another driver.  It keeps the PCI
 #                 slot, so names by slot (ens3) stay the same.
@@ -264,7 +277,7 @@ in_store() {
 }
 
 uefi_vars="" guest_vars="" moks=() cdrom="" uefi=no q35=no bios=no secure_boot=yes snapshot=() ram=no keep=no discard="" console=(-nographic) vga=()
-bus=virtio extra=() serials=() slots=() ports=() nic=virtio-net-pci nic_global=() mac="" tpm="" cpus=2 memory=${MEMORY:-2048}
+bus=virtio extra=() serials=() slots=() ports=() blocks=() nic=virtio-net-pci nic_global=() mac="" tpm="" cpus=2 memory=${MEMORY:-2048}
 guest_tpm="" qemu_options=""
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -287,6 +300,7 @@ while [[ $# -gt 0 ]]; do
         --disk-serials) IFS=, read -ra serials <<<"$2"; shift 2 ;;
         --disk-slots) IFS=, read -ra slots <<<"$2"; shift 2 ;;
         --disk-ports) IFS=, read -ra ports <<<"$2"; shift 2 ;;
+        --disk-block-sizes) IFS=, read -ra blocks <<<"$2"; shift 2 ;;
         --nic) nic=$2; shift 2 ;;
         --legacy-virtio-net) nic_global=(-global virtio-net-pci.disable-modern=on); shift ;;
         --mac) mac=,mac=$2; shift 2 ;;
@@ -309,7 +323,7 @@ if [[ $aarch64 == yes ]]; then
 else
     [[ $bios == no ]] || die "unknown option --bios"
 fi
-[[ $# -ge 1 ]] || die "usage: $0 [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]] [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga] [--qemu-options FILE] IMAGE [-- QEMU_ARGS...]"
+[[ $# -ge 1 ]] || die "usage: $0 [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]] [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST] [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga] [--qemu-options FILE] IMAGE [-- QEMU_ARGS...]"
 image_arg=$1 image=$(realpath "$1")
 shift
 [[ ${1:-} == -- ]] && shift
@@ -429,6 +443,17 @@ drive_opts() {
 
 disk_args=()
 images=("$image" "${extra[@]}")
+# --disk-block-sizes: each disk's ",logical_block_size=B,physical_block_size=B" (none for 512, empty or -).
+blk=()
+for i in "${!blocks[@]}"; do
+    case ${blocks[$i]} in
+        ''|-|512) blk[$i]="" ;;
+        1024|2048|4096) blk[$i]=",logical_block_size=${blocks[$i]},physical_block_size=${blocks[$i]}" ;;
+        *) die "--disk-block-sizes: ${blocks[$i]}: a block size is 512, 1024, 2048 or 4096" ;;
+    esac
+    [[ -z ${blk[$i]} || $bus != sata ]] || die "--disk-block-sizes: a sata disk has 512-byte sectors"
+done
+[[ ${#blocks[@]} -le ${#images[@]} ]] || die "--disk-block-sizes: ${#blocks[@]} sizes for ${#images[@]} disks"
 [[ ${#ports[@]} -le ${#images[@]} ]] || die "--disk-ports: ${#ports[@]} ports for ${#images[@]} disks"
 for i in "${!ports[@]}"; do
     [[ ${ports[$i]} == - ]] || disk_args+=(-device "pcie-root-port,id=vmrp$i,bus=pcie.0,chassis=$((20 + i)),addr=$(printf '0x%x' "${ports[$i]}"),io-reserve=0")
@@ -442,10 +467,14 @@ for i in "${!images[@]}"; do
     # Not $(drive_opts): a subshell would lose the overlays it records.
     drive_opts "${images[$i]}" >"$tmp/drive"
     opts=$(<"$tmp/drive")
-    if [[ $bus == virtio && ( -n ${serials[$i]:-} || ${#slots[@]} -gt 0 || ${#ports[@]} -gt 0 ) ]]; then
-        # A virtio-blk device of its own, for the serial or the slot: added
-        # in the same order, it takes the same PCI slot if=virtio would.
-        dev="virtio-blk-pci,drive=disk$i"
+    if [[ $bus == virtio && ( -n ${serials[$i]:-} || ${#slots[@]} -gt 0 || ${#ports[@]} -gt 0 || ${#blocks[@]} -gt 0 ) ]]; then
+        # A virtio-blk device of its own, for the serial, the slot or the
+        # block size: added in the same order, it takes the same PCI slot
+        # if=virtio would.  With block sizes, every disk is one, so that the
+        # disks keep their order (vda first): QEMU makes if=virtio's devices
+        # after -device's, so a rescuer's own 512-byte disk on if=virtio came
+        # after its 4096-byte targets, as vdc.
+        dev="virtio-blk-pci,drive=disk$i${blk[$i]:-}"
         [[ -n ${serials[$i]:-} ]] && dev+=",serial=${serials[$i]}"
         if [[ -n ${slots[$i]:-} ]]; then
             dev+=",addr=$(printf '0x%x' "${slots[$i]}")"
@@ -461,8 +490,8 @@ for i in "${!images[@]}"; do
     fi
     disk_args+=(-drive "$opts,if=none,id=disk$i")
     case $bus in
-        scsi) disk_args+=(-device "scsi-hd,drive=disk$i,bus=scsi0.0") ;;
-        nvme) disk_args+=(-device "nvme,drive=disk$i,serial=${serials[$i]:-backotter$i}") ;;
+        scsi) disk_args+=(-device "scsi-hd,drive=disk$i,bus=scsi0.0${blk[$i]:-}") ;;
+        nvme) disk_args+=(-device "nvme,drive=disk$i,serial=${serials[$i]:-backotter$i}${blk[$i]:-}") ;;
         # On q35, from port 2: --cdrom (a legacy IDE drive) takes port 0.
         sata) if [[ $q35 == yes ]]; then disk_args+=(-device "ide-hd,drive=disk$i,bus=ide.$((i + 2))")
               else disk_args+=(-device "ide-hd,drive=disk$i,bus=ahci0.$i"); fi ;;

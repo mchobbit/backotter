@@ -116,7 +116,7 @@ fn luks_devices(sections: &[&[Value]]) -> Vec<(String, String, Vec<String>, Valu
 /// The minimum size of a LUKS2 header backup: both binary headers with
 /// their JSON areas, and the keyslots area (cryptsetup's
 /// `LUKS2_hdr_and_areas_size`).
-fn hdr_and_areas(c: &Value) -> Option<u64> {
+pub(crate) fn hdr_and_areas(c: &Value) -> Option<u64> {
     // Checked arithmetic guards against corrupt on-disk header_size or
     // keyslots_size values overflowing u64.
     let n = |k: &str| {

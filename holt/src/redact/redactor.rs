@@ -49,7 +49,7 @@ impl Redactor {
                 .push((*k, t.clone()));
         }
         let mut back: BTreeMap<String, String> = BTreeMap::new();
-        for s in &self.subs {
+        for s in self.subs.iter().filter(|s| s.maps_back) {
             back.entry(s.to.clone()).or_insert_with(|| s.from.clone());
         }
         for (_, f, t) in &self.whole_subs {

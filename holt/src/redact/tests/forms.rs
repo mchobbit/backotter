@@ -226,3 +226,154 @@ fn a_colon_outside_md_is_part_of_the_label() {
     );
     assert_eq!(red.unredact_value(&r).compact(), d.compact());
 }
+
+/// udev's encoding of a name in a /dev/disk/by-label or by-partlabel link
+/// (`blkid_encode_string`): \xNN, lower case, for every byte but ASCII
+/// letters, digits, "#+-.:=@_" and valid UTF-8.
+fn udev_enc(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || "#+-.:=@_".contains(c) || !c.is_ascii() {
+            o.push(c);
+        } else {
+            o += &format!("\\x{:02x}", c as u32);
+        }
+    }
+    o
+}
+
+/// OG4 C-NAMES: hostile GPT names and filesystem labels (a double quote,
+/// ", ", a space, '$', a single quote, a leading or trailing quote,
+/// non-ASCII) in a dump: each is sealed everywhere it appears, its udev
+/// links (where it is \x-encoded) and fstab's PARTLABEL=/LABEL= specs
+/// included, the redacted JSON reads back and maps back to the original,
+/// and report-bug's free text (a plan or log naming one, as it is, in a
+/// JSON string, shell-quoted, or as fstab and mountinfo escape it) keeps
+/// none of them.
+#[test]
+fn hostile_labels_are_sealed_in_every_form() {
+    let names = [
+        "Zorblax \"home\", 1",
+        "$Quuxly pics",
+        "naïve Wümpel",
+        "\"Fnordic",
+        "Glimmer\"",
+        "it's Blorpt",
+    ];
+    let label = "Snarfle \"d\", $1";
+    let parts: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let mut o = crate::json::Obj::new();
+            o.put("name", format!("vda{}", i + 1));
+            o.put("partlabel", *n);
+            o.put(
+                "links",
+                vec![format!("/dev/disk/by-partlabel/{}", udev_enc(n))],
+            );
+            o.build()
+        })
+        .chain(std::iter::once(
+            parse(&format!(
+                r#"{{"name": "vdb1", "links": ["/dev/disk/by-label/{}"], "content": {{"type": "ext4", "label": {}}}}}"#,
+                udev_enc(label).replace('\\', "\\\\"),
+                Value::from(label).compact()
+            ))
+            .unwrap(),
+        ))
+        .collect();
+    let mut fstab: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let mut o = crate::json::Obj::new();
+            o.put("spec", format!("PARTLABEL={n}"));
+            o.put("file", format!("/m{i}"));
+            o.build()
+        })
+        .collect();
+    let mut o = crate::json::Obj::new();
+    o.put("spec", format!("LABEL={label}"));
+    o.put("file", "/data");
+    fstab.push(o.build());
+    let mut o = crate::json::Obj::new();
+    o.put(
+        "spec",
+        format!("/dev/disk/by-partlabel/{}", udev_enc(names[0])),
+    );
+    o.put("file", "/z");
+    fstab.push(o.build());
+    let mut st = crate::json::Obj::new();
+    st.put(
+        "disks",
+        Value::Arr(vec![{
+            let mut d = crate::json::Obj::new();
+            d.put("name", "vda");
+            d.put("partitions", Value::Arr(parts));
+            d.build()
+        }]),
+    );
+    st.put("fstab", Value::Arr(fstab));
+    let mut d = crate::json::Obj::new();
+    d.put("os", parse(r#"{"id": "debian"}"#).unwrap());
+    d.put("storage", st.build());
+    let d = d.build();
+    let (r, red) = redact(&d);
+    let s = r.pretty();
+    // Reads back, maps back.
+    assert_eq!(parse(&s).unwrap().compact(), r.compact());
+    assert_eq!(red.unredact_value(&r).compact(), d.compact());
+    let words = [
+        "Zorblax", "Quuxly", "Wümpel", "Fnordic", "Glimmer", "Blorpt", "Snarfle",
+    ];
+    for w in words {
+        assert!(!s.contains(w), "{w} in the redacted dump:\n{s}");
+    }
+    // Each partition's name and link got one pseudonym, the same in its
+    // fstab spec.
+    for i in 0..names.len() {
+        let p = r
+            .at(&[
+                "storage",
+                "disks",
+                "0",
+                "partitions",
+                &i.to_string(),
+                "partlabel",
+            ])
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            r.at(&["storage", "fstab", &i.to_string(), "spec"])
+                .and_then(Value::as_str),
+            Some(format!("PARTLABEL={p}").as_str())
+        );
+        assert_eq!(
+            r.at(&[
+                "storage",
+                "disks",
+                "0",
+                "partitions",
+                &i.to_string(),
+                "links",
+                "0"
+            ])
+            .and_then(Value::as_str),
+            Some(format!("/dev/disk/by-partlabel/{}", udev_enc(&p)).as_str())
+        );
+    }
+    // Free text: as it is, JSON-escaped, shell-quoted, octal-escaped.
+    let sh = |n: &str| format!("'{}'", n.replace('\'', "'\\''"));
+    let json = |n: &str| Value::from(n).compact();
+    let oct = |n: &str| n.replace('\\', "\\134").replace(' ', "\\040");
+    for n in names.iter().chain(std::iter::once(&label)) {
+        for form in [n.to_string(), json(n), sh(n), oct(n), udev_enc(n)] {
+            let t = red.text(&format!("mount PARTLABEL={form} at {form}; ok\n"));
+            for w in words {
+                assert!(!t.contains(w), "{w} left in {t:?} ({form:?})");
+            }
+        }
+    }
+}

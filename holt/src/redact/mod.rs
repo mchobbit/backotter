@@ -141,6 +141,10 @@ struct Sub {
     /// doesn't: one that is a word bko-holt's documents use as a key
     /// ("disks", "boot") would leave the report's JSON no layout.
     in_keys: bool,
+    /// Whether `unredact` takes its pseudonym back to it.  Not for another
+    /// form of a name (shell-quoted, JSON-escaped) that report-bug's free
+    /// text may hold: the pseudonym goes back to the name itself.
+    maps_back: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -146,6 +146,9 @@ impl Sealer {
         }
         match kind {
             Kind::Label => {
+                // A /dev/disk/by-label or by-partlabel link's name: udev's
+                // encoding first (where unredact takes a link back to), then
+                // the space, slash and backslash alone, as before.
                 let esc = |s: &str| {
                     s.replace('\\', "\\x5c")
                         .replace(' ', "\\x20")
@@ -159,13 +162,37 @@ impl Sealer {
                     "label=",
                     "partlabel=",
                 ] {
-                    let (f, t) = if pre.starts_with("by-") {
-                        (esc(orig), esc(&pseudo))
+                    let forms = if pre.starts_with("by-") {
+                        vec![
+                            (udev_encode(orig), udev_encode(&pseudo)),
+                            (esc(orig), esc(&pseudo)),
+                        ]
                     } else {
-                        (orig.to_string(), pseudo.clone())
+                        vec![(orig.to_string(), pseudo.clone())]
                     };
-                    self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
-                    self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                    for (f, t) in forms {
+                        self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
+                        self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                    }
+                }
+                // Report-bug's free text names a label in other forms too:
+                // in a JSON string, shell-quoted (a plan's or a log's
+                // command), as fstab and mountinfo escape it, as udev
+                // encodes it.  Only where the form is another string.
+                if wordy {
+                    let mut json = String::new();
+                    crate::json::escape(orig, &mut json);
+                    let json = json[1..json.len() - 1].to_string();
+                    for f in [
+                        json,
+                        crate::load::shell_quote(orig),
+                        octal_escape(orig),
+                        udev_encode(orig),
+                    ] {
+                        if f != orig {
+                            self.text_form(f, &pseudo, Edge::Word);
+                        }
+                    }
                 }
             }
             Kind::User => {
@@ -248,7 +275,33 @@ impl Sealer {
                 to: p,
                 edge: Edge::Any,
                 in_keys: false,
+                maps_back: true,
             });
         }
     }
+}
+
+/// A name as udev puts it in a /dev/disk/by-label or by-partlabel link
+/// (libblkid's `blkid_encode_string`, systemd's `encode_devnode_name`):
+/// ASCII letters, digits, "#+-.:=@_" and non-ASCII characters as they are,
+/// every other byte as \xNN, lower case.
+fn udev_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || "#+-.:=@_".contains(c) || !c.is_ascii() {
+            out.push(c);
+        } else {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        }
+    }
+    out
+}
+
+/// A name as fstab and the kernel's mountinfo escape it: space, tab,
+/// newline and backslash as octal.
+fn octal_escape(s: &str) -> String {
+    s.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012")
 }

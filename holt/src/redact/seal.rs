@@ -72,6 +72,23 @@ impl Sealer {
             to,
             edge,
             in_keys: true,
+            maps_back: true,
+        });
+    }
+
+    /// `sub`, for another form of a name only text holds: one that
+    /// `unredact` never gives back.
+    pub(super) fn text_form(&mut self, from: impl Into<String>, to: impl Into<String>, edge: Edge) {
+        let (from, to) = (from.into(), to.into());
+        if from.is_empty() || from == to || self.r.subs.iter().any(|s| s.from == from) {
+            return;
+        }
+        self.r.subs.push(Sub {
+            from,
+            to,
+            edge,
+            in_keys: true,
+            maps_back: false,
         });
     }
 

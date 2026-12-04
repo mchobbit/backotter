@@ -377,3 +377,45 @@ fn hostile_labels_are_sealed_in_every_form() {
         }
     }
 }
+
+/// OG4 C-NAMES: debian13-stack's corpus dump (the same three GPT names on
+/// both disks) with hostile names for them, links and all: report-bug's
+/// proof holds (the redacted dump maps back, leaks nothing, and load plans
+/// it as the original), and no name is left in it.
+#[test]
+fn hostile_duplicate_partlabels_pass_report_bugs_proof() {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/corpus/debian13-stack/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let swap = [
+        ("EFI system partition", "Zorblax \"esp\", 1"),
+        ("boot", "$Quuxly 'boot'"),
+        ("system", "\"Glimmer naïve\""),
+    ];
+    let mut text = text;
+    for (old, new) in swap {
+        text = text
+            .replace(
+                &format!("\"partlabel\": \"{old}\""),
+                &format!("\"partlabel\": {}", Value::from(new).compact()),
+            )
+            .replace(
+                &format!("by-partlabel/{}\"", udev_enc(old).replace('\\', "\\\\")),
+                &format!("by-partlabel/{}\"", udev_enc(new).replace('\\', "\\\\")),
+            );
+    }
+    let d = parse(&text).unwrap();
+    for w in ["Zorblax", "Quuxly", "Glimmer"] {
+        assert!(text.contains(w), "{w} isn't in the test's dump");
+    }
+    assert!(text.contains("by-partlabel/\\\\x24Quuxly\\\\x20\\\\x27boot\\\\x27"));
+    let r = crate::bugreport::check_plan(&text);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let (red, _) = redact(&d);
+    let s = red.pretty();
+    for w in ["Zorblax", "Quuxly", "Glimmer", "naïve"] {
+        assert!(!s.contains(w), "{w} in the redacted dump");
+    }
+}

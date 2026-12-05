@@ -127,12 +127,14 @@ disk_of() {{ case $1 in /dev/sdy*) echo sdy ;; *) echo sdz ;; esac; }}
         self.part.mkdir(parents=True)
         (self.part / "settings.toml").write_text("")
         (t / "tmp").mkdir()
-        # Every BACKOTTER partition: the stick's, and another stick's when a test
-        # writes {t}/second-stick.
+        # Every BACKOTTER partition: the stick's, another stick's when a test
+        # writes {t}/second-stick, and a second one on the stick when it writes
+        # {t}/second-partition.
         exe(b / "blkid", f"""#!/bin/sh
 [ "$*" = "-c /dev/null -o device -t LABEL=BACKOTTER" ] || exit 2
 echo /dev/sdz3
 [ ! -e {t}/second-stick ] || echo /dev/sdy3
+[ ! -e {t}/second-partition ] || echo /dev/sdz5
 """)
         exe(b / "lsblk", """#!/bin/sh
 case "$*" in
@@ -263,6 +265,14 @@ class ToStick(StickFakes):
         self.assertEqual(self.efi_calls(), "")
         self.assertEqual(self.mounts(), [])
         self.assert_no_temp()
+
+    def test_two_backotter_partitions_on_one_stick_are_one_stick(self):
+        self.stick_keys()
+        (self.t / "second-partition").touch()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--create --disk /dev/sdz --part 2", self.efi_calls())
+        self.assert_clean()
 
     def test_two_sticks_stick_serial_picks_one(self):
         self.stick_keys()

@@ -220,7 +220,11 @@ findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /
 # The stick is what holds the BACKOTTER configuration partition: the only
 # disk that has one, or the one whose serial is STICK_SERIAL when bs1.conf
 # names it.  With two BackOtter sticks plugged in, BootNext could name the
-# wrong one (docs/design/ro-boot.md, "Two sticks").
+# wrong one (docs/design/ro-boot.md, "Two sticks").  Disks are counted, not
+# partitions: a disk with two BACKOTTER partitions is still one stick.
+# STICK_SERIAL is matched against lsblk's SERIAL here (udev's ID_SERIAL_SHORT,
+# a USB stick's iSerial) and against diskinfo's ident on FreeBSD (above),
+# which for a USB stick is the same iSerial: one value serves both.
 # stick_words DISK: how the user tells a disk apart, for "unplug ...".
 stick_words() {
     local model serial
@@ -230,10 +234,15 @@ stick_words() {
 }
 configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
 [[ -n $configs ]] || die "no stick here: nothing is labelled BACKOTTER"
-config='' disk='' n=0 list='' all=''
+config='' disk='' n=0 list='' all='' seen=' '
 while read -r c; do
     [[ -n $c ]] || continue
     d=$(disk_of "$c")
+    # One disk once; one whose disk can't be told is a stick of its own.
+    if [[ -n $d ]]; then
+        [[ $seen != *" $d "* ]] || continue
+        seen="$seen$d "
+    fi
     w="$(stick_words "${d:-?}") holding $c"
     all="${all:+$all, }$w"
     if [[ -n ${STICK_SERIAL:-} ]]; then

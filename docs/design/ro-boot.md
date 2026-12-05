@@ -344,6 +344,12 @@ model, size, serial), when:
   9660 and a BACKOTTER partition, or an ISO 9660 with
   `.disk/backotter.json`, mounted read-only to look.
 
+A refusal stands for the rest of the boot (`$RUN/refused-two-sticks`,
+on /run): unplugging a stick doesn't change which one the system came up
+from.  Two identical sticks, refused; the booted one unplugged without a
+reboot; the other, which casper may have mounted, must not then be grown.
+The message already says to boot again.
+
 A stick of another build is allowed when the pin matches: its own UUID
 keeps casper off it.  So is a stick of the same build once either of the
 two has had its first run.
@@ -390,11 +396,24 @@ partition (or picks bs1.conf's `STICK_SERIAL`).
   booted stick's (`booted-stick-menu`: `hostname=backotter`, not
   `bkoothers`).  IMG2 may be IMG itself: the same build on a second stick,
   told apart only by `live-media=`.  `--no-esp-menu` boots a copy of IMG
-  without `boot/grub` on its EFI partition, as an older stick.
-  `checks.sh` gains `casper-identity` and `config-checks.sh` gains
-  `live-media` for every boot.  boot-modes.sh has `uefi-2stick` and
-  `bios-2stick` (IMG beside a copy of itself) for an image round; they
-  aren't in img-one.sh's mode list yet.
+  without `boot/grub` on its EFI partition, as an older stick: under UEFI
+  its GRUB finds the other stick's menu, by design, so
+  `stick/linux/oldmenu-checks.sh` replaces two-stick-checks.sh and the
+  `hostname` and `live-media` checks: the menu was the other stick's
+  (`hostname=bkoothers`), it named no partition (no `live-media=`), and
+  `bko-stick-backup --dry-run` refuses.  `checks.sh` gains
+  `casper-identity` and `config-checks.sh` gains `live-media` for every
+  boot.  boot-modes.sh has `uefi-2stick`, `uefi-secureboot-2stick`,
+  `bios-2stick` (IMG beside a copy of itself) and `uefi-2stick-oldmenu`
+  for an image round, and `cdrom-uefi` (the image as a CD under UEFI, as a
+  BMC's virtual media may attach it, beside `cdrom`, its BIOS boot); they
+  aren't in img-one.sh's mode list yet (the user's call).
+- make-img.sh runs `grub-script-check` (grub-common) on both GRUB configs,
+  the EFI partition's and the menu, and stops on a syntax error; without
+  the tool it warns and builds.  test_arm64_image.py's MakeImgMenu builds
+  from a fake ISO with the EFI partition, casper UUID and initrd parts
+  make-img.sh checks, and compares the menu and the EFI partition's
+  grub.cfg (Linux hosts only).
 - stick-backup-qemu.py Q16-Q19 (stick-backup.md).  There both sticks are
   on USB, the other on the lower port with boot index 3, so that it is
   external to the tools and GRUB lists it first.
@@ -437,6 +456,27 @@ stick-backup runs on Chopin, in `~/backotter-work/twostick2-wt/runs/`:
   GUIDs boots under SeaBIOS and OVMF, and the next boot's `live-media=`
   names the new PARTUUID.  Q10 (an `--exclude /home` backup, restored
   and booted) PASS in run 20261205-225635.
+
+Third round, 2026-12-05 (after a second review), on Chopin, with a
+`make-img.sh --test` build of this tree, A5 (its build ran
+`grub-script-check` on both configs), whose Dec 1 layer was given this
+tree's `bko-stick-lib`, `bko-stick-backup` and `bko-realworld-1a`, and B5
+(the same): boot-modes.sh in `~/backotter-work/twostick3-wt/logs/modes/`,
+stick-backup runs in `~/backotter-work/twostick3-wt/runs/`:
+
+- `uefi-2stick-oldmenu`: the other stick's menu (`hostname=bkoothers`), no
+  `live-media=`, and `bko-stick-backup --dry-run` stopped with "another
+  BackOtter stick is plugged in", naming the booted stick (BKOBOOT).
+- `uefi-2stick` and `uefi-secureboot-2stick`: up from A5 through its own
+  menu, `live-media=` /cdrom's partition, /cdrom on the booted stick.
+- `cdrom-uefi`: boots and passes every check (no `live-media=` check on a
+  CD).
+- The only failures, in every mode: `ro-boot-units-masked` and
+  `ro-boot-udev-masked`, from the Dec 1 layer.
+- stick-backup-qemu.py run 20261205-233217: Q16 (now also refused after
+  the stick that isn't /cdrom is unplugged), Q18 and Q19 (now also S
+  grown beside an ungrown T, and `live-media=` checked against the booted
+  stick's partition 1 in every boot) PASS, no failed check.
 ## Other images (survey only)
 
 None of them sets up a mount, swap, fsck or import of an internal disk.

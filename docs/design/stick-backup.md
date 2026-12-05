@@ -146,7 +146,14 @@ backup header sits at the end of the image, not of the stick.
   `sgdisk -a 2048 -n 4:0:0 -t 4:8300 -c 4:BKOBACKUP -G` (1 MiB aligned;
   `-G`: new disk and partition GUIDs, so that two sticks written from one
   IMG are told apart from then on: ro-boot.md, "Two sticks").  The old and
-  new PARTUUIDs go to `/run/backotter/moved-partuuids`, and udev is told.
+  new PARTUUIDs go to `/run/backotter/moved-partuuids` as soon as sgdisk
+  has succeeded and sector 0 is checked, before the checks that can stop
+  the run, and udev is told.  A firmware boot entry that names the stick's
+  EFI partition by its old GUID (one the firmware made when the stick was
+  first booted, or one made by hand) is stale from then on: pick the stick
+  again in the firmware's boot menu.  BackShot1's `bs1-to-stick` isn't
+  affected: it makes a new entry for the stick's EFI partition on every
+  run.
 - **Sector 0 must come out unchanged**: it is the hybrid MBR that BIOS
   boots through.  sgdisk always rewrites it (it sizes the protective
   0xEE entry to the whole stick and drops xorriso's second, bootable
@@ -287,8 +294,12 @@ updated; in short:
   or, with no `live-media=` (an older image), when any other BackOtter
   stick is.  The first run gives the stick its own GUIDs (`sgdisk -G`), so
   two sticks written from one IMG are refused only until one of them has
-  had its first run.  Q16-Q19 and Q1-Q3 PASS on Chopin 2026-12-05 (runs
-  20261205-224031, -224855, -225255), and Q10 (-225635).
+  had its first run.  A refusal stands for the rest of the boot
+  (`/run/backotter/refused-two-sticks`): unplugging one of the sticks
+  doesn't change which one the system came up from.  Q16-Q19 and Q1-Q3 PASS on Chopin 2026-12-05 (runs
+  20261205-224031, -224855, -225255), and Q10 (-225635); Q16, Q18 and
+  Q19 again, with the refusal that stands and the wider Q19, in run
+  20261205-233217.
 - No unit test against `testvm/rescue/fake-bin`: the refusals are tested
   for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
   blkid and mount would only imitate.
@@ -320,10 +331,10 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q13 | A non-root ext4 in fstab with its journal dirty before the stick boots (the seed boot's `shutdown -f`, then a clean poweroff) | the boot replays nothing (`needs_recovery` still set, no "recovery required" in dmesg or on the console); refused, naming it; stick and disks byte-identical, the data disk's overlay empty |
 | Q14 | A second `--dry-run` while a run is going | refused for the lock; the first run still passes |
 | Q15 | A later run where the system uses more than half the btrfs's free space | passes without the menu (the later-run estimate) |
-| Q16 | An identical copy of the stick plugged in too (ahead of it on the USB bus) | refused ("an identical copy of this stick is plugged in"); both sticks and the disk hold no writes |
+| Q16 | An identical copy of the stick plugged in too (ahead of it on the USB bus); then the stick that isn't /cdrom unplugged (deleted from Linux's view) | refused ("an identical copy of this stick is plugged in"), and refused again after the unplug ("an earlier run in this boot stopped"); both sticks and the disk hold no writes |
 | Q17 | A stick of an image from before the two-stick fix (no `live-media=`) booted, with a current stick plugged in | refused ("another BackOtter stick is plugged in"); nothing written anywhere |
 | Q18 | A stick of another build plugged in too | a boot faked to name the other stick's partition (a bind mount over /proc/cmdline) is refused; then a run passes; partition 4 only on the booted stick, the other's overlay holds no writes |
-| Q19 | Two sticks of one image: S grown by a first run alone, T not; T booted beside S, then S beside T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; T's run passes (no refusal: the GUIDs differ), and S's second run passes on S (two snapshots); each time /cdrom is the booted stick and the other holds no writes |
+| Q19 | Two sticks of one image: S grown by a first run alone, T not; S booted beside the ungrown T, T booted beside S, then S beside the grown T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; S's runs pass on S (two snapshots) and T's passes (no refusal: the GUIDs differ); each time /cdrom is the booted stick, `live-media=` names its partition 1's PARTUUID, and the other holds no writes |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
 `testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into

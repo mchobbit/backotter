@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Rehearse bko-stick-backup in QEMU: cases Q1-Q10 of docs/design/stick-backup.md.
+
+Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
+
+TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
+guest (vms/ubuntu26-uefi), LUKS_GUEST_DIR one with LUKS or LVM
+(vms/ubuntu26-luks); each GUEST_DIR/*.qcow2 is an internal disk, attached as
+NVMe, its writes going to an overlay in WORK_DIR.  The stick is a USB disk: a
+copy of TEST_IMG with an SSH key on it (stick/add-ssh-key.sh), grown to a
+256 GiB sparse qcow2.  This checkout's bko-stick-lib and bko-stick-backup are
+copied into each boot's /usr/local/bin over SSH (the stick's root is in RAM),
+and every run is driven over SSH with --password-file in the stick's RAM.
+
+  Q6  a 4 GiB stick: refused for room, nothing written
+  Q7  a foreign partition 4 on the stick: refused, nothing written
+  Q5  the LUKS guest: refused; stick and guest disk byte-identical
+  Q1  first run (after a --dry-run and a "no"): partition 4 made, PASS, "Done"
+  Q2  the grown stick boots under SeaBIOS, and (with Q3) under OVMF
+  Q8  a wrong password on a later run: refused before any backup
+  Q3  second run: same repository, a second snapshot
+  Q9  QEMU killed mid-backup ("stick pulled"), then a rerun: PASS
+  Q4  restore onto a blank disk from partition 4 (bko-holt load), compare, boot it
+  Q10 a stick too small for the guest with its /home: --exclude /home passes,
+      the restored guest has its /home/<user> folders, empty, owner and mode kept
+
+"Nothing written" is checked twice: in the guest, by sha256 of the stick's
+first 2 MiB, BACKOTTER, its last 2 MiB and the 1 GiB after the image (and of
+the whole internal disk for Q5); on the host, by the overlays holding no data
+of their own after the boot.  Nothing outside WORK_DIR is written.  Exits 0 if
+every case asked for passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+STICK_BIN = os.path.join(REPO, "stick", "layer", "usr", "local", "bin")
+ADD_KEY = os.path.join(REPO, "stick", "add-ssh-key.sh")
+OVMF = "/usr/share/OVMF"
+CODE = "OVMF_CODE_4M.fd"
+VARS = "OVMF_VARS_4M.fd"
+SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
+PW = "correct horse battery staple 7"
+ALL = ["Q6", "Q7", "Q5", "Q1", "Q2", "Q8", "Q3", "Q9", "Q4", "Q10"]
+DONE = "Done: the backup is checked.  You can shut down and remove the stick."
+# The stick's device, its regions the tool may write, and their hashes.
+STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
+FINGERPRINT = (STICK_DEV + "; n=$(blockdev --getsz $s); { dd if=$s bs=512 count=4096 status=none; "
+               "dd if=${s}3 bs=1M status=none; dd if=$s bs=512 skip=$((n - 4096)) status=none; "
+               "dd if=$s bs=1M skip=1200 count=1024 status=none; } | sha256sum; "
+               "sfdisk -d $s 2>/dev/null | sha256sum")
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+class VM:
+    running: list["VM"] = []
+
+    def __init__(self, a: argparse.Namespace, name: str, disks: list[list[str]], uefi: bool = True,
+                 vars_file: str | None = None, port: int | None = None):
+        self.a, self.name, self.port = a, name, port or a.port
+        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "6144",
+               "-display", "none", "-serial", "stdio", "-monitor", "none", "-machine", "q35"]
+        if uefi:
+            cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/{CODE}",
+                    "-drive", f"if=pflash,format=raw,unit=1,file={vars_file or a.vars}"]
+        cmd += ["-device", "qemu-xhci,id=usb"]
+        for d in disks:
+            cmd += d
+        cmd += ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
+        log(f"== boot {name}: {' '.join(cmd)}")
+        self.console = open(f"{a.work}/console-{name}.log", "ab")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        VM.running.append(self)
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self) -> None:
+        while chunk := os.read(self.proc.stdout.fileno(), 65536):
+            self.console.write(chunk)
+            self.console.flush()
+
+    def ssh(self, command: str, timeout: int = 300, user: str = "backotter", key: str | None = None,
+            check: bool = False) -> subprocess.CompletedProcess:
+        # QEMU's user networking accepts before sshd is up: timeout matters.
+        r = subprocess.run(["timeout", str(timeout), "ssh", *SSH_OPTS, "-i", key or self.a.key, "-p", str(self.port),
+                            f"{user}@127.0.0.1", command], capture_output=True, text=True)
+        with open(f"{self.a.work}/ssh-{self.name}.log", "a") as f:
+            f.write(f"$ {command}\n{r.stdout}{r.stderr}[exit {r.returncode}]\n")
+        if check and r.returncode != 0:
+            raise RuntimeError(f"{self.name}: {command}: exit {r.returncode}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
+        return r
+
+    def root(self, command: str, timeout: int = 300, check: bool = False) -> subprocess.CompletedProcess:
+        return self.ssh("sudo bash -c " + sh_quote(command), timeout, check=check)
+
+    def wait_ssh(self, timeout: int = 420, user: str = "backotter", key: str | None = None) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.proc.poll() is not None:
+                return False
+            if self.ssh("true", 15, user, key).returncode == 0:
+                return True
+            time.sleep(5)
+        return False
+
+    def inject(self) -> None:
+        files = [os.path.join(STICK_BIN, f) for f in ("bko-stick-lib", "bko-stick-backup")]
+        subprocess.run(["timeout", "60", "scp", *SSH_OPTS, "-i", self.a.key, "-P", str(self.port), *files,
+                        "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
+        self.root("install -m 644 /tmp/bko-stick-lib /usr/local/bin/ && install -m 755 /tmp/bko-stick-backup /usr/local/bin/ "
+                  f"&& umask 077 && printf %s {sh_quote(PW)} >/run/sbk-pw && printf %s wrong-password >/run/sbk-wrong",
+                  check=True)
+
+    def tool(self, case: str, args: str, answer: str = "YES", timeout: int = 3600) -> tuple[int, str]:
+        r = self.root(f"printf '%s\\n' {sh_quote(answer)} | bko-stick-backup {args}; echo rc=$?", timeout)
+        out = r.stdout + r.stderr
+        with open(f"{self.a.work}/{case}.out", "a") as f:
+            f.write(f"### bko-stick-backup {args} (answer {answer})\n{out}\n")
+        m = re.search(r"^rc=(\d+)\s*$", r.stdout, re.M)
+        return (int(m.group(1)) if m else -1), out
+
+    def stop(self, timeout: int = 120) -> None:
+        if self.proc.poll() is None:
+            self.ssh("sudo systemctl poweroff", 20)
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.kill()
+        self.console.close()
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def sh_quote(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def qimg(*args: str) -> None:
+    subprocess.run(["qemu-img", *args], check=True, capture_output=True)
+
+
+def overlay(path: str, backing: str, size: str | None = None) -> str:
+    if os.path.exists(path):
+        os.remove(path)
+    qimg("create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", os.path.abspath(backing), path, *([size] if size else []))
+    return path
+
+
+def own_data(path: str) -> int:
+    """Bytes of data an overlay holds itself: what a boot wrote to it."""
+    r = subprocess.run(["qemu-img", "map", "--output=json", path], capture_output=True, text=True, check=True)
+    return sum(e["length"] for e in json.loads(r.stdout) if e.get("depth") == 0 and e.get("data"))
+
+
+def usb(name: str, path: str, serial: str = "BKOSTICK") -> list[str]:
+    return ["-drive", f"if=none,id={name},format=qcow2,file={path}",
+            "-device", f"usb-storage,bus=usb.0,drive={name},serial={serial},bootindex=1"]
+
+
+def nvme(path: str, boot: bool = False) -> list[str]:
+    return ["-drive", f"if=none,id=internal,format=qcow2,file={path}",
+            "-device", "nvme,drive=internal,serial=BKOINTERNAL" + (",bootindex=2" if not boot else ",bootindex=1")]
+
+
+class Results:
+    def __init__(self, work: str):
+        self.path = f"{work}/results.txt"
+        self.fails: dict[str, list[str]] = {}
+
+    def check(self, case: str, ok: bool, what: str) -> bool:
+        line = f"{case} {'ok  ' if ok else 'FAIL'} {what}"
+        log("  " + line)
+        with open(self.path, "a") as f:
+            f.write(line + "\n")
+        self.fails.setdefault(case, [])
+        if not ok:
+            self.fails[case].append(what)
+        return ok
+
+
+def snapshots(vm: VM) -> int:
+    r = vm.root("mkdir -p /mnt/sc && mount -o ro LABEL=BKOBACKUP /mnt/sc && ls /mnt/sc/backups/machines/*/repo/snapshots | grep -c '^[0-9a-f]'; umount /mnt/sc")
+    try:
+        return int(r.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return -1
+
+
+def refused_case(a: argparse.Namespace, res: Results, case: str, stick: str, internal: str, expect: str) -> None:
+    vm = VM(a, case, [usb("stick", stick), nvme(internal)])
+    try:
+        if not res.check(case, vm.wait_ssh(), "the stick boots and answers over SSH"):
+            return
+        vm.inject()
+        before = vm.root(FINGERPRINT).stdout
+        disk_before = vm.root("sha256sum /dev/nvme0n1", 900).stdout.split()[:1] if case == "Q5" else None
+        rc, out = vm.tool(case, "--password-file /run/sbk-pw")
+        res.check(case, rc == 1 and re.search(expect, out) is not None, f"refused ({expect!r}), exit {rc}")
+        res.check(case, "Nothing was written" in out, "says nothing was written")
+        res.check(case, vm.root(FINGERPRINT).stdout == before, "stick regions byte-identical (sha256 in the guest)")
+        if disk_before is not None:
+            after = vm.root("sha256sum /dev/nvme0n1", 900).stdout.split()[:1]
+            res.check(case, after == disk_before and bool(after), f"internal disk byte-identical (sha256 {after})")
+    finally:
+        vm.stop()
+    res.check(case, own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
+    res.check(case, own_data(internal) == 0, f"internal overlay holds no writes ({own_data(internal)} bytes)")
+
+
+def restore(vm: VM, res: Results, case: str, home_check: str | None = None) -> None:
+    """Restores the blank internal disk from partition 4 as bko-realworld-1a does."""
+    script = r"""
+set -u
+mkdir -p /mnt/q4 && mount -o ro LABEL=BKOBACKUP /mnt/q4 || exit 9
+M=$(ls -d /mnt/q4/backups/machines/*/ | head -n 1); M=${M%/}
+L=(bko-holt load "$M/layout.json" --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1 --repo "$M/repo"
+   --password-file /run/sbk-pw --snapshot latest:/mnt/bko-src --archiver /usr/local/bin/rustic-bko)
+export RUSTIC_STRICT_EXIT=true
+"${L[@]}" >/run/q4-plan.txt 2>&1; echo "plan=$?"; tail -n 30 /run/q4-plan.txt
+"${L[@]}" --through restore --commit >/run/q4-restore.txt 2>&1; echo "restore=$?"; tail -n 30 /run/q4-restore.txt
+rustic-bko -r "$M/repo" --password-file /run/sbk-pw --no-cache --no-progress diff latest:/mnt/bko-src /mnt/bko-target >/run/q4-diff.txt 2>&1
+echo "diff=$?"; tail -n 12 /run/q4-diff.txt
+echo "changes=$(awk '
+    /^(Files|Dirs|Symlinks|Others) *:/ {
+        n += $7
+        if ($1 == "Dirs") { n += ($5 > 1 ? $5 - 1 : 0) } else { n += $5 }
+        if ($1 != "Others") { n += $9 }
+    }
+    /^T[[:space:]]/ { n++ }
+    END { print n + 0 }' /run/q4-diff.txt)"
+HOMECHECK
+"${L[@]}" --through close --commit >/run/q4-close.txt 2>&1; echo "close=$?"; tail -n 20 /run/q4-close.txt
+"${L[@]}" --only status 2>&1 | tail -n 5
+umount /mnt/q4
+""".replace("HOMECHECK", home_check or "")
+    r = vm.root(script, 3600)
+    out = r.stdout + r.stderr
+    with open(f"{vm.a.work}/{case}.out", "a") as f:
+        f.write("### restore\n" + out + "\n")
+    for step in ("plan", "restore", "diff", "close"):
+        res.check(case, f"{step}=0" in out, f"bko-holt load / rustic {step} exit 0")
+    m = re.search(r"changes=(\d+)", out)
+    res.check(case, m is not None and m.group(1) == "0", f"compare: {m.group(1) if m else '?'} unexpected differences")
+    vm.root("cat /run/q4-diff.txt", 60)
+
+
+def restored_boot(a: argparse.Namespace, res: Results, case: str, disk: str, extra: str = "") -> str:
+    vm = VM(a, case + "-restored", [nvme(disk, True)])
+    out = ""
+    try:
+        up = vm.wait_ssh(480, "root", a.guest_key)
+        r = vm.ssh("findmnt -n -o SOURCE /; systemctl is-system-running; " + extra, 60, "root", a.guest_key)
+        out = r.stdout
+        res.check(case, up and "/dev/nvme0n1" in r.stdout, "the restored guest boots and answers over SSH")
+        log(r.stdout.strip())
+        vm.ssh("poweroff", 20, "root", a.guest_key)
+        try:
+            vm.proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            vm.kill()
+    finally:
+        vm.kill()
+        vm.console.close()
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("img")
+    ap.add_argument("guest_dir")
+    ap.add_argument("luks_dir")
+    ap.add_argument("work")
+    ap.add_argument("--port", type=int, default=2691)
+    ap.add_argument("--cases", default=",".join(ALL))
+    a = ap.parse_args()
+    cases = a.cases.split(",")
+    a.work = os.path.abspath(a.work)
+    os.makedirs(a.work, exist_ok=True)
+
+    def disk_of(d: str) -> str:
+        g = [x for x in glob.glob(os.path.join(d, "*.qcow2")) if "overlay" not in os.path.basename(x)]
+        if len(g) != 1:
+            sys.exit(f"want one qcow2 in {d}, found {g}")
+        return g[0]
+    guest, luks = disk_of(a.guest_dir), disk_of(a.luks_dir)
+    a.guest_key = os.path.join(a.guest_dir, "id_ed25519")
+    a.key = f"{a.work}/stick_key"
+    a.vars = f"{a.work}/vars.fd"
+    res = Results(a.work)
+    w = a.work
+
+    # ---- The sticks --------------------------------------------------------------
+    if not os.path.exists(f"{w}/stick-base.qcow2"):
+        log("== making the sticks")
+        if not os.path.exists(a.key):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", a.key], check=True)
+        raw = f"{w}/stick.raw"
+        subprocess.run(["cp", "--sparse=always", a.img, raw], check=True)
+        subprocess.run([ADD_KEY, raw, a.key + ".pub"], check=True, capture_output=True)
+        with open(raw, "rb") as f:
+            open(f"{w}/image-sector0", "wb").write(f.read(512))
+        qimg("convert", "-O", "qcow2", raw, f"{w}/small-base.qcow2")
+        qimg("resize", "-q", f"{w}/small-base.qcow2", "4G")
+        # Q10's: the image, and room for the guest without its /home only.
+        shutil.copy(f"{w}/small-base.qcow2", f"{w}/q10-base.qcow2")
+        # A partition 4 that isn't ours: sgdisk on the raw file, sector 0 kept.
+        foreign = f"{w}/foreign.raw"
+        subprocess.run(["cp", "--sparse=always", raw, foreign], check=True)
+        os.truncate(foreign, 256 << 30)
+        subprocess.run([SGDISK, "-e", foreign], check=True, capture_output=True)
+        subprocess.run([SGDISK, "-a", "2048", "-n", "4:0:+2G", "-t", "4:8300", "-c", "4:DATA", foreign], check=True, capture_output=True)
+        with open(foreign, "r+b") as f:
+            f.write(open(f"{w}/image-sector0", "rb").read())
+        qimg("convert", "-O", "qcow2", foreign, f"{w}/foreign-base.qcow2")
+        os.remove(foreign)
+        qimg("convert", "-O", "qcow2", raw, f"{w}/stick-base.qcow2")
+        qimg("resize", "-q", f"{w}/stick-base.qcow2", "256G")
+        os.remove(raw)
+    if not os.path.exists(a.vars):
+        shutil.copy(f"{OVMF}/{VARS}", a.vars)
+    stick = f"{w}/stick.qcow2"
+    internal = f"{w}/internal.qcow2"
+
+    # ---- Refusals ----------------------------------------------------------------
+    if "Q6" in cases:
+        refused_case(a, res, "Q6", overlay(f"{w}/q6-stick.qcow2", f"{w}/small-base.qcow2"),
+                     overlay(f"{w}/q6-internal.qcow2", guest), r"the stick hasn't room")
+    if "Q7" in cases:
+        refused_case(a, res, "Q7", overlay(f"{w}/q7-stick.qcow2", f"{w}/foreign-base.qcow2"),
+                     overlay(f"{w}/q7-internal.qcow2", guest), r"partition 4 is named 'DATA'")
+    if "Q5" in cases:
+        refused_case(a, res, "Q5", overlay(f"{w}/q5-stick.qcow2", f"{w}/stick-base.qcow2"),
+                     overlay(f"{w}/q5-internal.qcow2", luks), r"holds (crypto_LUKS|LVM2_member)")
+
+    # ---- Q1: the first run -------------------------------------------------------
+    if "Q1" in cases:
+        overlay(stick, f"{w}/stick-base.qcow2")
+        overlay(internal, guest)
+        vm = VM(a, "Q1", [usb("stick", stick), nvme(internal)])
+        try:
+            res.check("Q1", vm.wait_ssh(), "the stick boots and answers over SSH")
+            vm.inject()
+            before = vm.root(FINGERPRINT).stdout
+            rc, out = vm.tool("Q1", "--dry-run --password-file /run/sbk-pw")
+            res.check("Q1", rc == 0 and "Dry run: nothing was written." in out and "will be CREATED" in out,
+                      f"--dry-run says what it would do, exit {rc}")
+            rc, out = vm.tool("Q1", "--password-file /run/sbk-pw", answer="no")
+            res.check("Q1", rc == 1 and "not confirmed" in out, f"answering no stops, exit {rc}")
+            res.check("Q1", vm.root(FINGERPRINT).stdout == before, "--dry-run and no wrote nothing (sha256)")
+            rc, out = vm.tool("Q1", "--password-file /run/sbk-pw")
+            res.check("Q1", rc == 0 and "RESULT: PASS" in out, f"first run PASS, exit {rc}")
+            res.check("Q1", out.rstrip().splitlines()[-2:-1] == [DONE] or DONE in out, "prints the Done line")
+            r = vm.root(STICK_DEV + "; sgdisk -p $s; sgdisk -v $s; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL $s; "
+                        "dd if=$s bs=512 count=1 status=none | sha256sum; "
+                        "mkdir -p /mnt/c && mount -o ro ${s}3 /mnt/c && cat /mnt/c/backotter/stick.json; umount /mnt/c; "
+                        "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && cat /mnt/p/backotter-backup.json && "
+                        "btrfs subvolume list /mnt/p && find /mnt/p/backups -maxdepth 4 | head -n 40 && "
+                        "cat /mnt/p/backups/machines/*/README.txt && cat /mnt/p/backups/machines/*/logs/*/RESULT; "
+                        "btrfs filesystem df /mnt/p; umount /mnt/p")
+            log(r.stdout)
+            sec0 = subprocess.run(["sha256sum", f"{w}/image-sector0"], capture_output=True, text=True).stdout.split()[0]
+            res.check("Q1", sec0 in r.stdout, "sector 0 is the image's, byte for byte")
+            res.check("Q1", re.search(r"^\s*4\s.*BKOBACKUP", r.stdout, re.M) is not None, "partition 4 BKOBACKUP in the GPT")
+            res.check("Q1", "No problems found" in r.stdout, "sgdisk -v finds no problems")
+            sid = re.search(r'"stick_id": "([0-9a-f-]{36})"', r.stdout)
+            res.check("Q1", sid is not None and r.stdout.count(sid.group(1)) >= 2, "stick_id in stick.json and backotter-backup.json")
+            res.check("Q1", re.search(r"^PASS", r.stdout, re.M) is not None, "RESULT PASS saved on partition 4")
+        finally:
+            vm.stop()
+
+    # ---- Q2: BIOS boot of the grown stick ---------------------------------------
+    if "Q2" in cases:
+        vm = VM(a, "Q2-bios", [usb("stick", stick), nvme(internal)], uefi=False)
+        try:
+            ok = vm.wait_ssh()
+            r = vm.root(STICK_DEV + "; lsblk -no NAME,PARTLABEL $s; test -d /sys/firmware/efi && echo EFI || echo BIOS")
+            res.check("Q2", ok and "BIOS" in r.stdout and "BKOBACKUP" in r.stdout, "the grown stick boots under SeaBIOS")
+        finally:
+            vm.stop()
+
+    # ---- Q2 (UEFI), Q8, Q3 -------------------------------------------------------
+    if any(c in cases for c in ("Q2", "Q8", "Q3")):
+        vm = VM(a, "Q3", [usb("stick", stick), nvme(internal)])
+        try:
+            ok = vm.wait_ssh()
+            r = vm.root("test -d /sys/firmware/efi && echo EFI")
+            res.check("Q2", ok and "EFI" in r.stdout, "the grown stick boots under OVMF")
+            vm.inject()
+            n0 = snapshots(vm)
+            if "Q8" in cases:
+                rc, out = vm.tool("Q8", "--password-file /run/sbk-wrong")
+                res.check("Q8", rc == 1 and "password doesn't open" in out, f"wrong password refused, exit {rc}")
+                res.check("Q8", "backing up" not in out and "Type YES" not in out, "refused before the confirmation and any backup")
+                res.check("Q8", snapshots(vm) == n0, f"no new snapshot ({n0})")
+            if "Q3" in cases:
+                rc, out = vm.tool("Q3", "--password-file /run/sbk-pw")
+                res.check("Q3", rc == 0 and "RESULT: PASS" in out and DONE in out, f"second run PASS, exit {rc}")
+                res.check("Q3", "Partition 4 is there already" in out and re.search(r"rustic-bko .* init$", out, re.M) is None,
+                          "reuses partition 4 and the repository (no init)")
+                n1 = snapshots(vm)
+                res.check("Q3", n1 == n0 + 1, f"snapshots {n0} -> {n1}")
+        finally:
+            vm.stop()
+
+    # ---- Q9: killed mid-backup, then a rerun ------------------------------------
+    if "Q9" in cases:
+        vm = VM(a, "Q9-kill", [usb("stick", stick), nvme(internal)])
+        killed = False
+        try:
+            vm.wait_ssh()
+            vm.inject()
+            n0 = snapshots(vm)
+            vm.root("printf 'YES\\n' | setsid nohup bko-stick-backup --password-file /run/sbk-pw >/run/q9.out 2>&1 &", 30)
+            end = time.monotonic() + 900
+            while time.monotonic() < end:
+                if "==== backing up" in vm.root("cat /run/q9.out", 30).stdout:
+                    time.sleep(8)
+                    out = vm.root("cat /run/q9.out", 30).stdout
+                    killed = "RESULT" not in out
+                    vm.kill()
+                    with open(f"{w}/Q9.out", "a") as f:
+                        f.write("### the killed run, as far as it got\n" + out)
+                    break
+                time.sleep(2)
+        finally:
+            vm.kill()
+            vm.console.close()
+        res.check("Q9", killed, "QEMU killed during the backup step")
+        vm = VM(a, "Q9-rerun", [usb("stick", stick), nvme(internal)])
+        try:
+            vm.wait_ssh()
+            vm.inject()
+            r = vm.root("mkdir -p /mnt/p && mount LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backups/machines/*/ | head -n 1) && "
+                        "rustic-bko -r $M/repo --password-file /run/sbk-pw --no-cache --no-progress check; echo check=$?; umount /mnt/p", 1800)
+            with open(f"{w}/Q9.out", "a") as f:
+                f.write("### rustic-bko check after the kill\n" + r.stdout + r.stderr)
+            res.check("Q9", "check=0" in r.stdout, "the repository checks clean after the kill")
+            rc, out = vm.tool("Q9", "--password-file /run/sbk-pw")
+            res.check("Q9", rc == 0 and DONE in out, f"the rerun PASSes, exit {rc}")
+            res.check("Q9", snapshots(vm) == n0 + 1, "one new snapshot")
+        finally:
+            vm.stop()
+
+    # ---- Q4: restore from partition 4, and boot it ------------------------------
+    if "Q4" in cases:
+        blank = f"{w}/q4-internal.qcow2"
+        qimg("create", "-q", "-f", "qcow2", blank, str(virtual_size(guest)))
+        vm = VM(a, "Q4", [usb("stick", stick), nvme(blank)])
+        try:
+            vm.wait_ssh()
+            vm.inject()
+            restore(vm, res, "Q4")
+        finally:
+            vm.stop()
+        restored_boot(a, res, "Q4", blank)
+
+    if "Q10" in cases:
+        q10(a, res, guest)
+
+    log("== results")
+    bad = {c: f for c, f in res.fails.items() if f}
+    for c in cases:
+        log(f"{c}: {'FAIL: ' + '; '.join(bad[c]) if c in bad else ('PASS' if c in res.fails else 'not run')}")
+    return 1 if bad else 0
+
+
+def virtual_size(path: str) -> int:
+    r = subprocess.run(["qemu-img", "info", "--output=json", path], capture_output=True, text=True, check=True)
+    return json.loads(r.stdout)["virtual-size"]
+
+
+def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A stick with room for the guest without its /home, which gets ~6 GiB of
+    data in a user's folder first.  --exclude /home must pass, and the restore
+    keep /home/<user> (empty, owner and mode as they were)."""
+    w = a.work
+    internal = overlay(f"{w}/q10-internal.qcow2", guest)
+    # Seed /home/q10user in the guest itself, as root over its own SSH.
+    vm = VM(a, "Q10-seed", [nvme(internal, True)])
+    try:
+        vm.wait_ssh(480, "root", a.guest_key)
+        r = vm.ssh("set -e; id q10user >/dev/null 2>&1 || useradd -m -s /bin/bash q10user; chmod 0710 /home/q10user; "
+                   "head -c 6G /dev/urandom >/home/q10user/big.bin; chown q10user: /home/q10user/big.bin; "
+                   "stat -c '%n %U %G %a' /home/q10user /home/*; df -B1 --output=used / | tail -n 1; sync; echo seeded",
+                   900, "root", a.guest_key)
+        res.check("Q10", "seeded" in r.stdout, "seeded 6 GiB in /home/q10user")
+        homes = r.stdout
+        vm.ssh("poweroff", 20, "root", a.guest_key)
+        vm.proc.wait(timeout=180)
+    finally:
+        vm.kill()
+        vm.console.close()
+    # Room: the image's ~1.2 GiB, plus what the system uses without /home,
+    # plus the margin; not enough with /home.
+    used = int(re.findall(r"^(\d+)$", homes, re.M)[-1])
+    without = used - (6 << 30)
+    need_without = without + without // 10 + (4 << 30)
+    size = (1300 << 20) + need_without + (3 << 30)
+    stick = overlay(f"{w}/q10-stick.qcow2", f"{w}/q10-base.qcow2")
+    qimg("resize", "-q", stick, str(size))
+    log(f"Q10: guest uses {used >> 20} MiB, {without >> 20} without /home; stick {size >> 20} MiB")
+    vm = VM(a, "Q10", [usb("stick", stick), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        rc, out = vm.tool("Q10", "--password-file /run/sbk-pw", answer="")
+        res.check("Q10", rc == 1 and "hasn't room" in out and "/home" in out, f"without --exclude: refused, /home offered, exit {rc}")
+        rc, out = vm.tool("Q10", "--password-file /run/sbk-pw --exclude /home")
+        res.check("Q10", rc == 0 and "RESULT: PASS" in out, f"--exclude /home: PASS, exit {rc}")
+        res.check("Q10", re.search(r"Done, but /home \([^)]*\) was NOT backed up\.  Back it up separately\.", out) is not None,
+                  "the final message names /home")
+        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backups/machines/*/ | head -n 1) && "
+                    "grep -i 'not backed up' $M/README.txt; rustic-bko -r $M/repo --password-file /run/sbk-pw --no-cache --no-progress snapshots; umount /mnt/p", 300)
+        res.check("Q10", "excluded:/home" in r.stdout, "snapshot tagged excluded:/home")
+        res.check("Q10", re.search(r"NOT BACKED UP.*/home", r.stdout) is not None, "README.txt says so")
+    finally:
+        vm.stop()
+    blank = f"{w}/q10-restored.qcow2"
+    qimg("create", "-q", "-f", "qcow2", blank, str(virtual_size(guest)))
+    vm = VM(a, "Q10-restore", [usb("stick", stick), nvme(blank)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        restore(vm, res, "Q10")
+    finally:
+        vm.stop()
+    out = restored_boot(a, res, "Q10", blank, "stat -c '%n %U %G %a' /home/q10user /home/*; ls -A /home/q10user | wc -l")
+    want = re.search(r"^/home/q10user \S+ \S+ \d+$", homes, re.M)
+    res.check("Q10", want is not None and want.group(0) in out, f"/home/q10user restored with its owner and mode ({want.group(0) if want else '?'})")
+    res.check("Q10", re.search(r"^0$", out, re.M) is not None, "/home/q10user restored empty")
+
+
+if __name__ == "__main__":
+    # Started in the background, SIGINT is ignored: SIGTERM stops it, guests too.
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        sys.exit(main())
+    finally:
+        # A crash mustn't leave a guest running.
+        for v in VM.running:
+            if v.proc.poll() is None:
+                v.proc.kill()

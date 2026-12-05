@@ -1,9 +1,11 @@
 # Backing up to the stick itself (`bko-stick-backup`)
 
-Status: draft, 2026-12-05, for the user's approval.  Scope chosen by the user:
+Status: approved 2026-12-05 and built (v1, plain partitions); "Leaving a
+folder out" added by the user the same day.  Scope chosen by the user:
 plain partitions first ("Plain only, first").  The other three choices were
-left open; this draft takes the recommendations (password typed at the
+left open; this takes the recommendations (password typed at the
 stick, a script before any bko-rescue screen, a restore to prove the backup).
+"As built" below lists where the code differs from the first draft.
 
 ## What the user does
 
@@ -31,7 +33,7 @@ both, so the two can't drift).  It runs BACKOTTER's `backotter/bin/`
 bko-holt and rustic-bko when present, else the image's.
 
 ```
-bko-stick-backup [--password-file FILE] [--poweroff] [--dry-run]
+bko-stick-backup [--password-file FILE] [--exclude PATH]... [--poweroff] [--dry-run]
 ```
 
 - `--password-file` is for test benches driving it over SSH; the file must
@@ -41,6 +43,8 @@ bko-stick-backup [--password-file FILE] [--poweroff] [--dry-run]
 - `--dry-run` does every check and prints what it would do, writing
   nothing (not even partition 4).
 - `--poweroff` shuts the machine down after the "Done" line.
+- `--exclude PATH` leaves PATH's contents out of the backup (see "Leaving a
+  folder out").
 
 ## Order of work
 
@@ -62,6 +66,10 @@ machine leaves the stick and the disks byte-for-byte as they were.
    must be at least the installed system's used bytes plus 10% and 4 GiB,
    on the first run; later runs check the btrfs's free space the same way
    against the source's used bytes (dedup makes this an over-estimate).
+   If it doesn't fit, see "Leaving a folder out".
+   **The password** comes next, still before any write: on a later run it
+   must open the repository (`rustic-bko snapshots`, partition 4 mounted
+   `ro,rescue=nologreplay`), so a wrong one stops the run here.
 4. **Confirm**: one screen naming the installed system, its disks (model,
    serial, size), the stick, and whether partition 4 will be created.
    Type `YES`.  Nothing on the internal disks is ever written.
@@ -84,12 +92,21 @@ backup header sits at the end of the image, not of the stick.
   partition 4, or any partition after 3, stops it with nothing written.
 - Before writing: `sgdisk --backup` of the table and a copy of sector 0, both
   to `/run`.
+- On a stick from an image whose `stick.json` has `stick_id` null (every
+  stick, the first time), a new UUID is written there first
+  (stick-config.md's own rule for the first write to a stick).
 - `sgdisk -e` (backup GPT to the end of the stick), then
-  `sgdisk -n 4:0:0 -t 4:8300 -c 4:BKOBACKUP`.
+  `sgdisk -a 2048 -n 4:0:0 -t 4:8300 -c 4:BKOBACKUP` (1 MiB aligned).
 - **Sector 0 must come out unchanged**: it is the hybrid MBR that BIOS
-  boots through.  If sgdisk changed it, put the saved copy back and stop.
-- `partx -a --nr 4` (the stick's other partitions are in use; no re-read of
-  the whole table), wait for the device node.
+  boots through.  sgdisk always rewrites it (it sizes the protective
+  0xEE entry to the whole stick and drops xorriso's second, bootable
+  entry), so the saved copy always goes back, and the run stops if it
+  doesn't read back byte for byte.  Then `sgdisk -v`, and partitions 1-3
+  must be exactly as before.
+- udev usually adds the new partition itself; else `partx -a --nr 4` (the
+  stick's other partitions are in use; no re-read of the whole table).
+  Wait for the device node, and check the kernel's start and size against
+  the GPT's.
 - `mkfs.btrfs -L BKOBACKUP -m dup -d single` (metadata twice: a cheap stick
   is the likeliest thing to lose a sector).
 - Mount `noatime` (no compression: rustic's packs are compressed and
@@ -107,7 +124,12 @@ backup header sits at the end of the image, not of the stick.
 /backups/machines/<install-id>/layouts/<UTC stamp>.json   each run's dump
 /backups/machines/<install-id>/logs/<UTC stamp>/      run.log, rustic logs, RESULT
 /backups/machines/<install-id>/README.txt   hostname, OS, disks, how to restore
+/backups/machines/<install-id>/excluded.txt what the last run left out, if anything
 ```
+
+Until partition 4 is mounted read-write the log is in RAM only
+(`/run/backotter/stick-backup/<stamp>`), so a refused run writes nothing;
+from then on it is in `logs/<stamp>/`.
 
 `<install-id>` is the installed system's `/var/lib/backotter/install-id`
 (stick-config.md: not `/etc/machine-id`, which VM clones share).  A machine
@@ -121,6 +143,69 @@ goes through `bko-holt load` directly, as in `bko-realworld-1a`.
 
 The password is never written anywhere.  It is the only way into the
 backup; README.txt says so.
+
+## Leaving a folder out
+
+Added 2026-12-05 by the user: when the backup won't fit, offer to leave a
+folder out so it does.
+
+1. **Estimate**: the used bytes of each filesystem it backs up (the
+   read-only mounts; swap not counted), plus the margin (10% and 4 GiB),
+   against the room: the free space after the last partition on a first
+   run, the btrfs's free space later.
+2. **Candidates**, measured with `du -x -s --block-size=1` on the read-only
+   tree: each mount point other than / and /boot*, each top-level folder of
+   /, and each /home/<user>.  The folders the system can't boot without
+   are never offered (/bin, /boot*, /etc, /lib*, /sbin, /usr, and the
+   pseudo-filesystems /dev, /proc, /run, /sys; /lost+found), nor a path with
+   a comma (a tag can't hold it).  If it doesn't fit, each candidate that
+   frees enough on its own goes in a menu at the confirm screen, smallest
+   first, with its size; then "Try anyway" (the estimate ignores
+   compression and dedup; a backup that runs out leaves the repository
+   consistent and never touches the internal disks) and "Stop".  If no one
+   candidate is enough, the menu says so and has only those two.  Picking
+   a number is the confirmation.  Without a terminal, a run that doesn't fit
+   and has no `--exclude` is refused, the message naming the folders that
+   would make it fit.
+3. **`--exclude PATH`** (repeatable, a path in the installed system) for
+   scripted runs and tests; it must be one of the same candidates.  If the
+   rest still doesn't fit, the same menu (or refusal) follows.
+4. **What leaving out means**: the folder's contents go, the folder itself
+   stays, with its owner, mode and times; for /home, each /home/<user>
+   folder stays too (empty), so the users' logins still work after a
+   restore.  rustic-bko globs anchored at the backed-up tree:
+   `--glob '!/mnt/bko-src/home/*/*'` for /home, `--glob '!/mnt/bko-src/P/*'`
+   for any other P (glob characters in P escaped).  A relative glob
+   (`!home/*/*`) matches nothing when the source is an absolute path.
+5. **Recorded loudly**: a snapshot tag `excluded:<path>`, a "NOT BACKED UP"
+   paragraph at the top of the machine's README.txt, `excluded.txt` beside
+   it, lines in run.log, and the final message: `Done, but <path> (<size>)
+   was NOT backed up.  Back it up separately.` instead of the plain Done
+   line.  A later run on a terminal shows the earlier exclusion and offers
+   it again as the default (1. leave it out again, 2. back up everything,
+   3. stop); without a terminal only `--exclude` leaves anything out, and
+   the log says the last run left something out.
+
+## As built (2026-12-05)
+
+Where the code differs from the first draft above, the text has been
+updated; in short:
+
+- `stick_id` is written to BACKOTTER's `stick.json` on a stick's first run
+  (it is null in every image), so BACKOTTER is not untouched.
+- sgdisk always rewrites sector 0; it always goes back from the saved copy.
+- The password is asked (and an old repository opened) before the confirm
+  screen, so every refusal, a wrong password included, comes before a write.
+- A first run that stops after the GPT is written but before
+  `/backotter-backup.json` (power cut, a full stick) leaves a partition 4
+  that the next run refuses as not provably ours.  Removing it is by hand
+  (or rewrite the image).
+- No unit test against `testvm/rescue/fake-bin`: the refusals are tested
+  for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
+  blkid and mount would only imitate.
+- The rehearsal's stick is a sparse qcow2 (an overlay per case), and its
+  guest is `ubuntu26-uefi` (ext4 root, vfat ESP, swap): no plain guest with
+  an XFS /srv exists.
 
 ## Tests
 
@@ -141,6 +226,11 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q7 | Foreign partition 4 already on the stick | refused, nothing written |
 | Q8 | Wrong password on a later run | refused before any backup |
 | Q9 | Stick pulled mid-backup, rerun | repository checks clean, the rerun completes |
+| Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
+
+`testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into
+the backup step (the boot medium can't really be pulled from a live system
+that reads its squashfs from it).
 
 ### R: The real run (the user's 256 GB stick)
 
@@ -154,8 +244,7 @@ BackShot1's standing permission, so it waits for the user's go-ahead.
 
 1. Move `bko-realworld-1a`'s shared parts into `bko-stick-lib`; realworld-1a
    unchanged in behaviour.
-2. Write `bko-stick-backup` and a unit test of its refusals against
-   `testvm/rescue/fake-bin`.
+2. Write `bko-stick-backup` (the refusals are tested in QEMU, Q5-Q8).
 3. Rehearse Q1-Q9 with the script copied onto a test image's layer
    (`stick/add-ssh-key.sh` for the SSH key).
 4. Ship it in the next image round, so the stock image has it, then R.

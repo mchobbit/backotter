@@ -2016,11 +2016,17 @@ EOF
         if grep -qs '^ID=alpine$' /etc/os-release && ! apk info -e findmnt >/dev/null 2>&1; then
             apk add findmnt || exit 1
         fi
-        # Alpine with /boot on XFS (alpine324-lvm): fsfreeze, util-linux-misc's
-        # (busybox has none), for vm-update's reboot to freeze /boot's file
-        # system first (its REBOOT says why).  Installed only when missing.
-        if grep -qs '^ID=alpine$' /etc/os-release && [ "$(stat -f -c %T /boot 2>/dev/null)" = xfs ] && ! has fsfreeze; then
-            apk add util-linux-misc || exit 1
+        # Alpine with /boot on XFS (alpine324-lvm): a freeze tool for
+        # vm-update's reboot to freeze /boot's file system first (its REBOOT
+        # says why).  busybox has no fsfreeze, and Alpine's xfsprogs no
+        # xfs_io: xfsprogs-extra's.  Never util-linux-misc's fsfreeze: that
+        # package's /sbin/hwclock replaces busybox's, and OpenRC's hwclock
+        # service then fails at every boot ("select() to /dev/rtcN to wait
+        # for clock tick timed out", t2v-20261205T0734-6e63).  Installed only
+        # when no tool is there.
+        if grep -qs '^ID=alpine$' /etc/os-release && [ "$(stat -f -c %T /boot 2>/dev/null)" = xfs ] \
+                && ! has fsfreeze && ! has xfs_io && ! has xfs_freeze; then
+            apk add xfsprogs-extra || exit 1
         fi
     # t2-section: Linux.common
     elif has eopkg; then

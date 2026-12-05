@@ -616,10 +616,14 @@ SBIN = "PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH; export PATH\n"
 # read-only (its serial console ends at killprocs: mount-ro doesn't run), so
 # alpine324-lvm rebooted within those 30 s of its kernel upgrade booted the
 # old kernel, whose modules the upgrade had removed: no vfat, no AF_PACKET
-# for udhcpc, no SSH (GuestTest2 t2v-20261204T0725-2db8).  in-guest.sh
-# gives Alpine its fsfreeze; a guest without one reboots as before.
-REBOOT = SBIN + ("(sleep 1; sync; if [ $(uname) = Linux ] && command -v fsfreeze >/dev/null &&"
-                 " [ \"$(stat -f -c %T /boot 2>/dev/null)\" = xfs ]; then fsfreeze -f /boot; fsfreeze -u /boot; fi;"
+# for udhcpc, no SSH (GuestTest2 t2v-20261204T0725-2db8).  The tool:
+# util-linux's fsfreeze, else xfs_io (one process: no gap between freeze
+# and thaw; -r, /boot is a directory), else xfs_freeze.  in-guest.sh gives
+# Alpine xfsprogs-extra's; a guest with none reboots as before.
+REBOOT = SBIN + ("(sleep 1; sync; if [ $(uname) = Linux ] && [ \"$(stat -f -c %T /boot 2>/dev/null)\" = xfs ]; then"
+                 " if command -v fsfreeze >/dev/null; then fsfreeze -f /boot; fsfreeze -u /boot;"
+                 " elif command -v xfs_io >/dev/null; then xfs_io -x -r -c freeze -c thaw /boot;"
+                 " elif command -v xfs_freeze >/dev/null; then xfs_freeze -f /boot; xfs_freeze -u /boot; fi; fi;"
                  " if [ $(uname) = Haiku ]; then shutdown -r -q; else reboot; fi)"
                  " >/dev/null 2>&1 </dev/null &")
 # How long init has run, as ps prints it: [[DD-]HH:]MM:SS.  (Haiku's ps

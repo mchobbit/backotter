@@ -2273,10 +2273,11 @@ esac"""
         self.assertNotIn("fell-through", out)
         self.assertNotIn("reset-failed xfs_healer@-.service", calls)
 
-    def run_apk_fsfreeze(self, fstype="xfs", alpine=True, fsfreeze=False, add_rc=0):
-        """Linux.apk's fsfreeze block under stub stat and apk: FSTYPE, stat's file system type of
-        /boot; ALPINE, os-release says ID=alpine; FSFREEZE, there is one.  PATH holds the stubs
-        only.  (exit status, output, apk calls)"""
+    def run_apk_fsfreeze(self, fstype="xfs", alpine=True, tools=(), add_rc=0):
+        """Linux.apk's /boot freeze-tool block under stub stat and apk: FSTYPE, stat's file system
+        type of /boot; ALPINE, os-release says ID=alpine; TOOLS, the freeze tools there are
+        (fsfreeze, xfs_io, xfs_freeze).  PATH holds the stubs only.  (exit status, output, apk
+        calls)"""
         d = Path(tempfile.mkdtemp(prefix="t2-apk-fsfreeze-"))
         self.addCleanup(shutil.rmtree, d, True)
         (d / "bin").mkdir()
@@ -2284,8 +2285,8 @@ esac"""
         stubs = {"stat": f'[ "$*" = "-f -c %T /boot" ] && echo {fstype}',
                  "apk": f'echo "$*" >>{d}/calls; exit {add_rc}',
                  "grep": f'exec {shutil.which("grep")} "$@"'}
-        if fsfreeze:
-            stubs["fsfreeze"] = "exit 0"
+        for tool in tools:
+            stubs[tool] = "exit 0"
         for name, body in stubs.items():
             (d / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
             (d / "bin" / name).chmod(0o755)
@@ -2298,13 +2299,17 @@ esac"""
         return r.returncode, r.stdout, calls
 
     def test_apk_fsfreeze_on_an_xfs_boot(self):
-        """vm-update's REBOOT freezes an XFS /boot with fsfreeze, which busybox lacks: Alpine
-        gets util-linux-misc's (alpine324-lvm)."""
+        """vm-update's REBOOT freezes an XFS /boot, and busybox has no fsfreeze: Alpine gets
+        xfsprogs-extra's xfs_io (alpine324-lvm), never util-linux-misc, whose /sbin/hwclock
+        replaces busybox's and fails OpenRC's hwclock service at every boot ("select() to
+        /dev/rtcN to wait for clock tick timed out", t2v-20261205T0734-6e63)."""
         rc, out, calls = self.run_apk_fsfreeze()
-        self.assertEqual((rc, out, calls), (0, "fell-through\n", ["add util-linux-misc"]))
+        self.assertEqual((rc, out, calls), (0, "fell-through\n", ["add xfsprogs-extra"]))
+        self.assertNotIn("apk add util-linux-misc", self.sections()["Linux.apk"])
 
     def test_apk_fsfreeze_left_alone_elsewhere(self):
-        for kw in ({"fstype": "ext2/ext3"}, {"fsfreeze": True}, {"alpine": False}):
+        for kw in ({"fstype": "ext2/ext3"}, {"tools": ("fsfreeze",)}, {"tools": ("xfs_io",)},
+                   {"tools": ("xfs_freeze",)}, {"alpine": False}):
             with self.subTest(**kw):
                 self.assertEqual(self.run_apk_fsfreeze(**kw), (0, "fell-through\n", []))
 
@@ -5140,8 +5145,9 @@ class TestRebootScript(unittest.TestCase):
 
     TAIL = " >/dev/null 2>&1 </dev/null &"
 
-    def run_reboot(self, system="Linux", fstype="xfs", fsfreeze=True, freeze_rc=0):
-        """(exit status, the stubs' calls in order)."""
+    def run_reboot(self, system="Linux", fstype="xfs", tools=("fsfreeze",), freeze_rc=0):
+        """(exit status, the stubs' calls in order).  TOOLS, the freeze tools there are; each
+        fails its freeze with FREEZE_RC."""
         self.assertTrue(VU.REBOOT.startswith(VU.SBIN) and VU.REBOOT.endswith(self.TAIL))
         body = VU.REBOOT[len(VU.SBIN):-len(self.TAIL)]     # in the foreground, on the stubs' PATH
         d = Path(tempfile.mkdtemp(prefix="t2-reboot-"))
@@ -5150,8 +5156,8 @@ class TestRebootScript(unittest.TestCase):
         log = f'echo "${{0##*/}} $*" >>{d}/calls'
         stubs = {"uname": f"echo {system}", "sleep": log, "sync": log, "reboot": log, "shutdown": log,
                  "stat": f'{log}; [ "$*" = "-f -c %T /boot" ] && echo {fstype}'}
-        if fsfreeze:
-            stubs["fsfreeze"] = f'{log}; [ "$1" = -f ] && exit {freeze_rc}; exit 0'
+        for tool in tools:
+            stubs[tool] = f'{log}; [ "$1" = -f ] && exit {freeze_rc}; exit 0'
         for name, text in stubs.items():
             (d / "bin" / name).write_text("#!/bin/sh\n" + text + "\n")
             (d / "bin" / name).chmod(0o755)
@@ -5160,24 +5166,51 @@ class TestRebootScript(unittest.TestCase):
         calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
         return r.returncode, calls
 
+    def freezes(self, calls):
+        return [c for c in calls if c.split()[0] in ("fsfreeze", "xfs_io", "xfs_freeze")]
+
     def test_xfs_boot_frozen_and_thawed_before_the_reboot(self):
         rc, calls = self.run_reboot()
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in calls if c != "stat -f -c %T /boot"],
                          ["sleep 1", "sync ", "fsfreeze -f /boot", "fsfreeze -u /boot", "reboot "])
 
+    def test_xfs_io_freezes_and_thaws_in_one_process(self):
+        """Alpine's xfsprogs-extra (alpine324-lvm): no fsfreeze, so xfs_io, read-only (/boot is a
+        directory) and in expert mode, freezing and thawing with no gap between."""
+        for tools in (("xfs_io",), ("xfs_io", "xfs_freeze")):
+            with self.subTest(tools=tools):
+                rc, calls = self.run_reboot(tools=tools)
+                self.assertEqual(rc, 0)
+                self.assertEqual(self.freezes(calls), ["xfs_io -x -r -c freeze -c thaw /boot"])
+                self.assertEqual(calls[-1], "reboot ")
+
+    def test_xfs_freeze_last(self):
+        rc, calls = self.run_reboot(tools=("xfs_freeze",))
+        self.assertEqual(self.freezes(calls), ["xfs_freeze -f /boot", "xfs_freeze -u /boot"])
+        self.assertEqual(calls[-1], "reboot ")
+
+    def test_fsfreeze_first(self):
+        rc, calls = self.run_reboot(tools=("fsfreeze", "xfs_io", "xfs_freeze"))
+        self.assertEqual(self.freezes(calls), ["fsfreeze -f /boot", "fsfreeze -u /boot"])
+
     def test_thawed_and_rebooted_when_the_freeze_fails(self):
-        rc, calls = self.run_reboot(freeze_rc=1)
-        self.assertEqual(calls[-3:], ["fsfreeze -f /boot", "fsfreeze -u /boot", "reboot "])
+        for tools, last3 in ((("fsfreeze",), ["fsfreeze -f /boot", "fsfreeze -u /boot", "reboot "]),
+                             (("xfs_freeze",), ["xfs_freeze -f /boot", "xfs_freeze -u /boot", "reboot "])):
+            with self.subTest(tools=tools):
+                rc, calls = self.run_reboot(tools=tools, freeze_rc=1)
+                self.assertEqual(calls[-3:], last3)
 
     def test_no_freeze_elsewhere(self):
-        for kw, last in (({"fstype": "ext2/ext3"}, "reboot "), ({"fstype": "btrfs"}, "reboot "),
-                         ({"fsfreeze": False}, "reboot "), ({"system": "FreeBSD"}, "reboot "),
-                         ({"system": "Haiku"}, "shutdown -r -q")):
+        all3 = ("fsfreeze", "xfs_io", "xfs_freeze")
+        for kw, last in (({"fstype": "ext2/ext3", "tools": all3}, "reboot "),
+                         ({"fstype": "btrfs", "tools": all3}, "reboot "),
+                         ({"tools": ()}, "reboot "), ({"system": "FreeBSD", "tools": all3}, "reboot "),
+                         ({"system": "Haiku", "tools": all3}, "shutdown -r -q")):
             with self.subTest(**kw):
                 rc, calls = self.run_reboot(**kw)
                 self.assertEqual(rc, 0)
-                self.assertFalse([c for c in calls if c.startswith("fsfreeze")], calls)
+                self.assertFalse(self.freezes(calls), calls)
                 self.assertEqual(calls[-1], last)
 
     def test_parses_as_sh(self):

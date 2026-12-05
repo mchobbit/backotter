@@ -55,7 +55,7 @@ SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
-ALL = ["Q6", "Q7", "Q5", "Q1", "Q2", "Q8", "Q3", "Q9", "Q4", "Q10"]
+ALL = ["Q6", "Q7", "Q5", "Q13", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12", "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The stick's device, its regions the tool may write, and their hashes.
 STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
@@ -73,7 +73,7 @@ class VM:
     running: list["VM"] = []
 
     def __init__(self, a: argparse.Namespace, name: str, disks: list[list[str]], uefi: bool = True,
-                 vars_file: str | None = None, port: int | None = None):
+                 vars_file: str | None = None, port: int | None = None, extra: list[str] | None = None):
         self.a, self.name, self.port = a, name, port or a.port
         cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "6144",
                "-display", "none", "-serial", "stdio", "-monitor", "none", "-machine", "q35"]
@@ -83,6 +83,7 @@ class VM:
         cmd += ["-device", "qemu-xhci,id=usb"]
         for d in disks:
             cmd += d
+        cmd += extra or []
         cmd += ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
         log(f"== boot {name}: {' '.join(cmd)}")
         self.console = open(f"{a.work}/console-{name}.log", "ab")
@@ -96,10 +97,11 @@ class VM:
             self.console.flush()
 
     def ssh(self, command: str, timeout: int = 300, user: str = "backotter", key: str | None = None,
-            check: bool = False) -> subprocess.CompletedProcess:
+            check: bool = False, input: str | None = None) -> subprocess.CompletedProcess:
         # QEMU's user networking accepts before sshd is up: timeout matters.
         r = subprocess.run(["timeout", str(timeout), "ssh", *SSH_OPTS, "-i", key or self.a.key, "-p", str(self.port),
-                            f"{user}@127.0.0.1", command], capture_output=True, text=True)
+                            f"{user}@127.0.0.1", command], capture_output=True, text=True,
+                           input=input if input is not None else "")
         with open(f"{self.a.work}/ssh-{self.name}.log", "a") as f:
             f.write(f"$ {command}\n{r.stdout}{r.stderr}[exit {r.returncode}]\n")
         if check and r.returncode != 0:
@@ -123,12 +125,14 @@ class VM:
         files = [os.path.join(STICK_BIN, f) for f in ("bko-stick-lib", "bko-stick-backup")]
         subprocess.run(["timeout", "60", "scp", *SSH_OPTS, "-i", self.a.key, "-P", str(self.port), *files,
                         "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
-        self.root("install -m 644 /tmp/bko-stick-lib /usr/local/bin/ && install -m 755 /tmp/bko-stick-backup /usr/local/bin/ "
-                  f"&& umask 077 && printf %s {sh_quote(PW)} >/run/sbk-pw && printf %s wrong-password >/run/sbk-wrong",
+        self.root("install -m 644 /tmp/bko-stick-lib /usr/local/bin/ && install -m 755 /tmp/bko-stick-backup /usr/local/bin/",
                   check=True)
+        # On stdin: sudo logs its command lines, and the journal goes to the stick.
+        for f, pw in (("/run/sbk-pw", PW), ("/run/sbk-wrong", "wrong-password")):
+            self.ssh(f"sudo sh -c 'umask 077; cat >{f}'", 30, check=True, input=pw)
 
-    def tool(self, case: str, args: str, answer: str = "YES", timeout: int = 3600) -> tuple[int, str]:
-        r = self.root(f"printf '%s\\n' {sh_quote(answer)} | bko-stick-backup {args}; echo rc=$?", timeout)
+    def tool(self, case: str, args: str, answer: str = "YES", timeout: int = 3600, env: str = "") -> tuple[int, str]:
+        r = self.root(f"printf '%s\\n' {sh_quote(answer)} | {env} bko-stick-backup {args}; echo rc=$?", timeout)
         out = r.stdout + r.stderr
         with open(f"{self.a.work}/{case}.out", "a") as f:
             f.write(f"### bko-stick-backup {args} (answer {answer})\n{out}\n")
@@ -174,6 +178,10 @@ def own_data(path: str) -> int:
 def usb(name: str, path: str, serial: str = "BKOSTICK") -> list[str]:
     return ["-drive", f"if=none,id={name},format=qcow2,file={path}",
             "-device", f"usb-storage,bus=usb.0,drive={name},serial={serial},bootindex=1"]
+
+
+def nvme2(path: str, serial: str = "BKODATA") -> list[str]:
+    return ["-drive", f"if=none,id=data,format=qcow2,file={path}", "-device", f"nvme,drive=data,serial={serial}"]
 
 
 def nvme(path: str, boot: bool = False) -> list[str]:
@@ -334,7 +342,7 @@ def main() -> int:
         os.remove(foreign)
         qimg("convert", "-O", "qcow2", raw, f"{w}/stick-base.qcow2")
         qimg("resize", "-q", f"{w}/stick-base.qcow2", "256G")
-        os.remove(raw)
+        # Kept: Q12 writes the image over a used stick again.
     if not os.path.exists(a.vars):
         shutil.copy(f"{OVMF}/{VARS}", a.vars)
     stick = f"{w}/stick.qcow2"
@@ -350,6 +358,9 @@ def main() -> int:
     if "Q5" in cases:
         refused_case(a, res, "Q5", overlay(f"{w}/q5-stick.qcow2", f"{w}/stick-base.qcow2"),
                      overlay(f"{w}/q5-internal.qcow2", luks), r"holds (crypto_LUKS|LVM2_member)")
+
+    if "Q13" in cases:
+        q13(a, res, guest)
 
     # ---- Q1: the first run -------------------------------------------------------
     if "Q1" in cases:
@@ -421,6 +432,9 @@ def main() -> int:
         finally:
             vm.stop()
 
+    if "Q14" in cases:
+        q14(a, res, stick, internal)
+
     # ---- Q9: killed mid-backup, then a rerun ------------------------------------
     if "Q9" in cases:
         vm = VM(a, "Q9-kill", [usb("stick", stick), nvme(internal)])
@@ -473,6 +487,12 @@ def main() -> int:
             vm.stop()
         restored_boot(a, res, "Q4", blank)
 
+    if "Q11" in cases:
+        q11(a, res, guest)
+    if "Q12" in cases:
+        q12(a, res, guest)
+    if "Q15" in cases:
+        q15(a, res, guest)
     if "Q10" in cases:
         q10(a, res, guest)
 
@@ -547,6 +567,188 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
     want = re.search(r"^/home/q10user \S+ \S+ \d+$", homes, re.M)
     res.check("Q10", want is not None and want.group(0) in out, f"/home/q10user restored with its owner and mode ({want.group(0) if want else '?'})")
     res.check("Q10", re.search(r"^0$", out, re.M) is not None, "/home/q10user restored empty")
+
+
+def first_run(vm: VM, res: Results, case: str, what: str = "first run", args: str = "") -> str:
+    rc, out = vm.tool(case, "--password-file /run/sbk-pw " + args)
+    res.check(case, rc == 0 and "RESULT: PASS" in out and DONE in out, f"{what} PASS, exit {rc}")
+    return out
+
+
+def q11(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A first run stopped right after adding partition 4 (the test hook);
+    the rerun finishes the partition and passes."""
+    w = a.work
+    stick = overlay(f"{w}/q11-stick.qcow2", f"{w}/stick-base.qcow2")
+    vm = VM(a, "Q11", [usb("stick", stick), nvme(overlay(f"{w}/q11-internal.qcow2", guest))])
+    try:
+        res.check("Q11", vm.wait_ssh(), "the stick boots and answers over SSH")
+        vm.inject()
+        rc, out = vm.tool("Q11", "--password-file /run/sbk-pw", env="BKO_STICK_BACKUP_TEST_STOP=after-partition")
+        res.check("Q11", rc == 1 and "test hook: stopping after adding partition 4" in out, f"first run stopped by the hook, exit {rc}")
+        r = vm.root(STICK_DEV + "; dd if=$s bs=512 count=1 status=none | sha256sum; blkid -p ${s}4; "
+                    "mkdir -p /mnt/c && mount -o ro ${s}3 /mnt/c && ls -R /mnt/c/backotter/stick-backup; umount /mnt/c")
+        sec0 = subprocess.run(["sha256sum", f"{w}/image-sector0"], capture_output=True, text=True).stdout.split()[0]
+        res.check("Q11", sec0 in r.stdout, "sector 0 is the image's after the stop")
+        res.check("Q11", "sector0" in r.stdout and "gpt-before.sgdisk" in r.stdout, "the old GPT and sector 0 saved on BACKOTTER")
+        out = first_run(vm, res, "Q11", "the rerun")
+        res.check("Q11", "finish the partition a stopped run left" in out, "the confirm screen names the unfinished partition")
+    finally:
+        vm.stop()
+    vm = VM(a, "Q11-bios", [usb("stick", stick)], uefi=False)
+    try:
+        res.check("Q11", vm.wait_ssh(), "the stick still boots under SeaBIOS")
+    finally:
+        vm.stop()
+
+
+def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A stick with an old BKOBACKUP, the image written over it again: refused,
+    nothing written, the old backups named; --wipe-old-backups passes."""
+    w = a.work
+    used = overlay(f"{w}/q12-used.qcow2", f"{w}/stick-base.qcow2")
+    internal = overlay(f"{w}/q12-internal.qcow2", guest)
+    vm = VM(a, "Q12-first", [usb("stick", used), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        first_run(vm, res, "Q12", "the stick's first run")
+    finally:
+        vm.stop()
+    raw = f"{w}/stick.raw"
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {raw} 0 {os.path.getsize(raw)}", used],
+                   check=True, capture_output=True)
+    stick = overlay(f"{w}/q12-stick.qcow2", used)
+    vm = VM(a, "Q12", [usb("stick", stick), nvme(internal)])
+    try:
+        res.check("Q12", vm.wait_ssh(), "the rewritten stick boots")
+        vm.inject()
+        r = vm.root(STICK_DEV + "; sfdisk -d $s | grep -c '^/dev'")
+        res.check("Q12", r.stdout.strip() == "3", f"the rewritten stick's GPT has 3 partitions ({r.stdout.strip()})")
+        before = vm.root(FINGERPRINT).stdout
+        rc, out = vm.tool("Q12", "--password-file /run/sbk-pw")
+        res.check("Q12", rc == 1 and "OLD BACKUPS ARE STILL ON THE STICK" in out and "--wipe-old-backups" in out,
+                  f"refused, naming the old backups, exit {rc}")
+        res.check("Q12", "Nothing was written" in out and vm.root(FINGERPRINT).stdout == before, "nothing written (sha256)")
+    finally:
+        vm.stop()
+    res.check("Q12", own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
+    vm = VM(a, "Q12-wipe", [usb("stick", stick), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        out = first_run(vm, res, "Q12", "--wipe-old-backups", "--wipe-old-backups")
+        res.check("Q12", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
+    finally:
+        vm.stop()
+
+
+def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A second disk with an ext4 in fstab whose journal needs replaying (not
+    the root): refused, nothing written.  needs_recovery is set from the
+    stick after it has booted: set before, casper's initramfs (which mounts
+    every partition read-only while looking for the live medium) replays
+    the journal at boot, before bko-stick-backup can see it."""
+    w = a.work
+    internal = overlay(f"{w}/q13-internal.qcow2", guest)
+    data = f"{w}/q13-data.qcow2"
+    qimg("create", "-q", "-f", "qcow2", data, "2G")
+    vm = VM(a, "Q13-seed", [nvme(internal, True), nvme2(data)])
+    try:
+        vm.wait_ssh(480, "root", a.guest_key)
+        r = vm.ssh("set -e; d=/dev/$(lsblk -dno NAME,SERIAL | awk '$2 == \"BKODATA\" { print $1 }'); "
+                   "echo ',,L' | sfdisk -q --label gpt $d; udevadm settle; p=$(lsblk -lnpo NAME,TYPE $d | awk '$2 == \"part\" { print $1 }'); "
+                   "mkfs.ext4 -q -F $p; mkdir -p /data; echo \"UUID=$(blkid -s UUID -o value $p) /data ext4 defaults 0 2\" >>/etc/fstab; "
+                   "mount /data; head -c 10M /dev/urandom >/data/f; umount /data; echo $p; sync; echo seeded", 300, "root", a.guest_key)
+        res.check("Q13", "seeded" in r.stdout, "a data ext4 in fstab")
+        log(r.stdout + r.stderr)
+        vm.ssh("poweroff", 20, "root", a.guest_key)
+        vm.proc.wait(timeout=180)
+    finally:
+        vm.kill()
+        vm.console.close()
+    data2 = overlay(f"{w}/q13-data2.qcow2", data)
+    stick = overlay(f"{w}/q13-stick.qcow2", f"{w}/stick-base.qcow2")
+    internal2 = overlay(f"{w}/q13-internal2.qcow2", internal)
+    vm = VM(a, "Q13", [usb("stick", stick), nvme(internal2), nvme2(data2)])
+    try:
+        res.check("Q13", vm.wait_ssh(), "the stick boots")
+        vm.inject()
+        # A crash would leave the root dirty too, and the root is checked
+        # first: needs_recovery is set by hand, on the data partition alone.
+        part = "$(lsblk -lnpo NAME,TYPE /dev/$(lsblk -dno NAME,SERIAL | awk '$2 == \"BKODATA\" { print $1 }') | awk '$2 == \"part\" { print $1 }')"
+        r = vm.root(f"p={part}; debugfs -w -R 'feature needs_recovery' $p 2>/dev/null; "
+                    "dumpe2fs -h $p 2>/dev/null | grep -c needs_recovery; sha256sum $p", 60)
+        res.check("Q13", re.search(r"^1$", r.stdout, re.M) is not None, "the data partition's journal marked as needing replay (from the stick)")
+        before = r.stdout.split()[-2] if r.stdout.split() else ""
+        rc, out = vm.tool("Q13", "--password-file /run/sbk-pw")
+        res.check("Q13", rc == 1 and re.search(r"nvme\dn1p1 wasn't shut down cleanly", out) is not None,
+                  f"refused, naming the data partition, exit {rc}")
+        res.check("Q13", "Nothing was written" in out, "says nothing was written")
+        after = vm.root(f"sha256sum {part}", 60).stdout.split()
+        res.check("Q13", bool(before) and after[:1] == [before], "the data partition byte-identical across the run (sha256)")
+    finally:
+        vm.stop()
+    for f in (stick, internal2):
+        res.check("Q13", own_data(f) == 0, f"{os.path.basename(f)} holds no writes")
+
+
+def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:
+    """A second run while one is going: refused; the first still passes."""
+    vm = VM(a, "Q14", [usb("stick", stick), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        vm.root("printf 'YES\\n' | setsid nohup bko-stick-backup --password-file /run/sbk-pw >/run/q14.out 2>&1 &", 30)
+        end = time.monotonic() + 900
+        while time.monotonic() < end and "==== backing up" not in vm.root("cat /run/q14.out", 30).stdout:
+            time.sleep(2)
+        rc, out = vm.tool("Q14", "--dry-run --password-file /run/sbk-pw")
+        res.check("Q14", rc == 2 and "another run of bko-stick-backup or bko-realworld-1a is going" in out,
+                  f"a second run (--dry-run) is refused, exit {rc}")
+        end = time.monotonic() + 1800
+        while time.monotonic() < end:
+            first = vm.root("cat /run/q14.out", 30).stdout
+            if "RESULT:" in first and ("Done" in first or "FAIL" in first):
+                break
+            time.sleep(5)
+        with open(f"{a.work}/Q14.out", "a") as f:
+            f.write("### the first run\n" + first)
+        res.check("Q14", "RESULT: PASS" in first and DONE in first, "the first run still passes")
+    finally:
+        vm.stop()
+
+
+def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A stick with room for the first run and little more: the system uses
+    more than half the free space left, and the second run still passes."""
+    w = a.work
+    internal = overlay(f"{w}/q15-internal.qcow2", guest)
+    stick = overlay(f"{w}/q15-stick.qcow2", f"{w}/q10-base.qcow2")
+    vm = VM(a, "Q15-size", [usb("stick", f"{w}/q15-stick.qcow2"), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        rc, out = vm.tool("Q15", "--dry-run --password-file /run/sbk-pw")
+        m = re.search(r"the system uses \((\d+) MiB\)|estimate: what the system uses \((\d+) MiB", out)
+        used = int(next(g for g in m.groups() if g)) << 20 if m else 6 << 30
+    finally:
+        vm.stop()
+    size = ((1300 << 20) + used + used // 10 + (4 << 30) + (512 << 20)) >> 20 << 20
+    qimg("resize", "-q", stick, str(size))
+    log(f"Q15: guest uses {used >> 20} MiB; stick {size >> 20} MiB")
+    vm = VM(a, "Q15", [usb("stick", stick), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        first_run(vm, res, "Q15", "the first run")
+        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && df -B1 --output=avail /mnt/p | tail -n 1; umount /mnt/p")
+        free = int(r.stdout.split()[0]) if r.stdout.split() else 0
+        res.check("Q15", used * 2 > free > 0, f"the system uses {used >> 20} MiB, over half the {free >> 20} MiB free")
+        out = first_run(vm, res, "Q15", "the second run")
+        res.check("Q15", "hasn't room" not in out and "estimate: 4 GiB + what grew" in out, "no menu, the later-run estimate in the log")
+    finally:
+        vm.stop()
 
 
 if __name__ == "__main__":

@@ -15,6 +15,11 @@ Three boots:
            and answer over SSH
 
 Exits 0 if all of that held.  Nothing outside WORK_DIR is written.
+
+--inject DIR tests this checkout's scripts without a new image: the stick gets
+an SSH key (stick/add-ssh-key.sh, on a copy of TEST_IMG), and each boot copies
+DIR's bko-realworld-1a and bko-stick-lib into the stick's /usr/local/bin (its
+root is in RAM) before running it.
 """
 
 from __future__ import annotations
@@ -154,6 +159,23 @@ def to_shell(con: Console) -> None:
     con.shell("stty -echo; export PS1='root@backotter# ' TERM=dumb")
 
 
+def inject(a: argparse.Namespace) -> None:
+    """Copies --inject's scripts into the booted stick over SSH."""
+    ssh = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+           "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "-i", a.stick_key]
+    end = time.monotonic() + 300
+    while subprocess.run(["timeout", "15", "ssh", *ssh, "-p", str(a.port), "backotter@127.0.0.1", "true"],
+                         capture_output=True).returncode != 0:
+        if time.monotonic() > end:
+            sys.exit("--inject: the stick never answered over SSH")
+        time.sleep(5)
+    files = [os.path.join(a.inject, f) for f in ("bko-realworld-1a", "bko-stick-lib")]
+    subprocess.run(["timeout", "60", "scp", *ssh, "-P", str(a.port), *files, "backotter@127.0.0.1:/tmp/"], check=True)
+    subprocess.run(["timeout", "60", "ssh", *ssh, "-p", str(a.port), "backotter@127.0.0.1",
+                    "sudo install -m 755 /tmp/bko-realworld-1a /usr/local/bin/ && sudo install -m 644 /tmp/bko-stick-lib /usr/local/bin/"],
+                   check=True)
+
+
 def format_backup(con: Console, serial: str) -> None:
     dev = f"$(ls /dev/disk/by-id/usb-*{serial}*-0:0 | head -n 1)"
     con.shell(f"d={dev}; echo ',,L' | sfdisk -q --label gpt $d && udevadm settle && mkfs.ext4 -q -F -L {serial} ${{d}}-part1 && udevadm settle; echo formatted", 120)
@@ -193,6 +215,7 @@ def main() -> int:
     ap.add_argument("guest_dir")
     ap.add_argument("work")
     ap.add_argument("--port", type=int, default=2696)
+    ap.add_argument("--inject", metavar="DIR", help="copy DIR's bko-realworld-1a and bko-stick-lib into each boot")
     ap.add_argument("--restored-only", action="store_true",
                     help="only the last boot, of the disks an earlier run left in WORK_DIR")
     a = ap.parse_args()
@@ -209,6 +232,15 @@ def main() -> int:
     if a.restored_only:
         return restored_boot(a, internal, vars_file, key, fails)
     shutil.copy(f"{OVMF}/{VARS}", vars_file)
+    port = None
+    if a.inject:
+        a.stick_key, raw, port = f"{a.work}/stick_key", f"{a.work}/stick.raw", a.port
+        if not os.path.exists(a.stick_key):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", a.stick_key], check=True)
+        subprocess.run(["cp", "--sparse=always", a.img, raw], check=True)
+        subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "stick", "add-ssh-key.sh"),
+                        raw, a.stick_key + ".pub"], check=True, capture_output=True)
+        a.img = raw
     overlay(stick, a.img, "16G", "raw")
     overlay(internal, guest[0], "32G")
     for n in ("bk1", "bk2"):
@@ -217,9 +249,11 @@ def main() -> int:
 
     print("== refuse: two external drives", flush=True)
     con = Console(qemu(a.work, "refuse", vars_file, [usb("stick", stick, "BKOSTICK", True), nvme(internal),
-                       usb("b1", f"{a.work}/bk1.qcow2", "BKOBACKUPA"), usb("b2", f"{a.work}/bk2.qcow2", "BKOBACKUPB")]),
+                       usb("b1", f"{a.work}/bk1.qcow2", "BKOBACKUPA"), usb("b2", f"{a.work}/bk2.qcow2", "BKOBACKUPB")], port),
                   f"{a.work}/console-refuse.log")
     to_shell(con)
+    if a.inject:
+        inject(a)
     con.send("bko-realworld-1a; echo rc=$?")
     got = con.expect("several external drives", "Type YES", timeout=120)
     check(got == 0, "stops with two external drives", fails)
@@ -231,8 +265,10 @@ def main() -> int:
 
     print("== run", flush=True)
     con = Console(qemu(a.work, "run", vars_file, [usb("stick", stick, "BKOSTICK", True), nvme(internal),
-                       usb("b1", f"{a.work}/bk1.qcow2", "BKOBACKUPA")]), f"{a.work}/console-run.log")
+                       usb("b1", f"{a.work}/bk1.qcow2", "BKOBACKUPA")], port), f"{a.work}/console-run.log")
     to_shell(con)
+    if a.inject:
+        inject(a)
     print(con.capture("lsblk -o NAME,SIZE,TRAN,FSTYPE,LABEL"), flush=True)
     parts = con.capture("lsblk -lnpo NAME,TYPE /dev/disk/by-id/usb-*BKOSTICK*-0:0 | grep -c part")
     check(parts.strip().splitlines()[-1].strip() == "3", "nopersistent: the stick still has 3 partitions", fails)

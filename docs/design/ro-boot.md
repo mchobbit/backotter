@@ -435,7 +435,8 @@ stick-backup runs on Chopin, in `~/backotter-work/twostick2-wt/runs/`:
   test's own: it counted snapshots on `LABEL=BKOBACKUP`, which both sticks
   had).  Q1, Q2 and Q3 PASS in run 20261205-225255: the stick with its new
   GUIDs boots under SeaBIOS and OVMF, and the next boot's `live-media=`
-  names the new PARTUUID.
+  names the new PARTUUID.  Q10 (an `--exclude /home` backup, restored
+  and booted) PASS in run 20261205-225635.
 ## Other images (survey only)
 
 None of them sets up a mount, swap, fsck or import of an internal disk.

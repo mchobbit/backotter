@@ -288,7 +288,7 @@ updated; in short:
   stick is.  The first run gives the stick its own GUIDs (`sgdisk -G`), so
   two sticks written from one IMG are refused only until one of them has
   had its first run.  Q16-Q19 and Q1-Q3 PASS on Chopin 2026-12-05 (runs
-  20261205-224031, -224855, -225255).
+  20261205-224031, -224855, -225255), and Q10 (-225635).
 - No unit test against `testvm/rescue/fake-bin`: the refusals are tested
   for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
   blkid and mount would only imitate.

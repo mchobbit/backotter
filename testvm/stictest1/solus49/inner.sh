@@ -188,7 +188,7 @@ stage fixture: torture
 # torture.sh, but with 8 MiB of random bytes instead of 1 GiB.  What
 # torture.sh sets with setfattr/setfacl is set again from Python below (as
 # on kali, which has neither), so the fixture is the same either way.
-sed 's|head -c 1G /dev/urandom|head -c 8M /dev/urandom|' $B/torture.sh >$W/torture.sh
+export TORTURE_BIG_MB=8; cp $B/torture.sh $W/torture.sh   # big-random: 8 MiB, not 1 GiB
 bash $W/torture.sh $D 2>$L/torture.err
 T=$D/root/bko-torture
 python3 - $T <<'PY' 2>>$L/fixture.err

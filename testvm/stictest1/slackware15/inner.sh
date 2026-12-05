@@ -235,7 +235,7 @@ stage fixture: torture
 # torture.sh, but with 8 MiB of random bytes instead of 1 GiB.  Slackware
 # has setfattr, setfacl and setcap; what torture.sh sets with the first two
 # is set again from Python below (solus49's), so the fixture is solus49's.
-sed 's|head -c 1G /dev/urandom|head -c 8M /dev/urandom|' $B/torture.sh >$W/torture.sh
+export TORTURE_BIG_MB=8; cp $B/torture.sh $W/torture.sh   # big-random: 8 MiB, not 1 GiB
 bash $W/torture.sh $D 2>$L/torture.err
 T=$D/root/bko-torture
 python3 - $T <<'PY' 2>>$L/fixture.err

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -245,6 +246,29 @@ class TestLint(unittest.TestCase):
                 with open(os.path.join(base, g, fn), errors="replace") as f:
                     n += "${BKO_TESTVM:-" in f.read()
         self.assertEqual(n, 90)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's, kdelinux's)
+
+    def test_torture_edits_match_torture_sh(self):
+        # A check that rewrites torture.sh's text with sed must name text torture.sh still
+        # has: 4e9db845 changed big-random's line, 15 inner.sh seds ('head -c 1G ...' ->
+        # 8M) stopped matching without a word, and their fixtures grew from 8 MiB to 1 GiB
+        # of random data (stic:debian13 filled the guest's root on cage, t2s-20261204T0706-0abd).
+        with open(os.path.join(REPO, "testvm", "compare", "torture.sh")) as f:
+            torture = f.read()
+        edit = re.compile(r"""sed\s+(?:-e\s+)?['"]s(.)(.*?)\1""")
+        bad, seen = [], 0
+        base = os.path.join(REPO, "testvm", "stictest1")
+        for d, dirs, files in os.walk(base):
+            dirs[:] = [x for x in dirs if x != "__pycache__"]
+            for fn in files:
+                p = os.path.join(d, fn)
+                with open(p, errors="replace") as f:
+                    for n, line in enumerate(f, 1):
+                        m = edit.search(line)
+                        if m and "torture.sh" in line[m.end():]:
+                            seen += 1
+                            if m.group(2) not in torture:
+                                bad.append(f"{os.path.relpath(p, REPO)}:{n}: {m.group(2)!r}")
+        self.assertEqual(bad, [], f"{len(bad)} of {seen} edits of torture.sh match nothing in it")
 
     def test_planted_references(self):
         lines = ['. "$WORK/testvm/vm-lib.sh"', "C=$W/testvm/compare", 'source ~/backotter-work/testvm/compare/x.sh',

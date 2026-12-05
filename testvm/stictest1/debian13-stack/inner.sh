@@ -156,7 +156,7 @@ else
     res FAIL "Scratch storage made like the guest's (GPT, md RAID1, LUKS2, LVM; ext4 / and /boot, XFS /srv, FAT32 ESPs; mount options)" "$(grep '^DIFF' $L/stack | head -4 | tr '\n' ' ')"
 fi
 # torture.sh, but with 8 MiB of random bytes instead of 1 GiB
-sed 's|head -c 1G /dev/urandom|head -c 8M /dev/urandom|' /root/torture.sh >$W/torture.sh
+export TORTURE_BIG_MB=8; cp /root/torture.sh $W/torture.sh   # big-random: 8 MiB, not 1 GiB
 install -m 755 /root/bkoshim.py /usr/local/bin/bkoshim
 for n in setfattr setfacl setcapraw; do ln -sf bkoshim /usr/local/bin/$n; done
 for t in $D $D/boot $D/srv; do

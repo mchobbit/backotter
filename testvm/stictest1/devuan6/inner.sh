@@ -45,7 +45,7 @@ echo "srcboot (/boot-like) $(findmnt -no FSTYPE $D/boot): $(feats $W/srcboot.img
 BOOTDEV=$(findmnt -no SOURCE /boot)
 [ "$(feats $W/srcboot.img)" = "$(feats $BOOTDEV)" ] && echo "srcboot ext4 has /boot's features" >>$L/info || echo "NOTE srcboot features differ from /boot's: $(feats $BOOTDEV)" >>$L/info
 # torture.sh, but with 8 MiB of random bytes instead of 1 GiB
-sed 's|head -c 1G /dev/urandom|head -c 8M /dev/urandom|' /root/torture.sh >$W/torture.sh
+export TORTURE_BIG_MB=8; cp /root/torture.sh $W/torture.sh   # big-random: 8 MiB, not 1 GiB
 bash $W/torture.sh $D 2>$L/torture.err
 bash $W/torture.sh $D/boot 2>>$L/torture.err
 T=$D/root/bko-torture

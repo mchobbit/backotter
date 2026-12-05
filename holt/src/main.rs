@@ -58,7 +58,8 @@ Source: https://github.com/mchobbit/backotter
 const LICENSE: &str = include_str!("../LICENSE");
 
 const DUMP_USAGE: &str =
-    "Usage: bko-holt dump [--compact] [--only-disk NAME...] [--sysroot DIR | --disk DEV...]
+    "Usage: bko-holt dump [--compact] [--only-disk DISK]... [--exclude-disk DISK]...
+                     [--sysroot DIR | --disk DEV...]
                      [--keep-luks-header DEV]... [--luks-header-dir DIR]
 
 Writes a JSON description of this system's disk layout and boot
@@ -72,10 +73,21 @@ from the devices themselves.  As another user it falls back to udev's
 records and says so under \"warnings\".
 
   --compact       one line of JSON instead of an indented document
-  --only-disk NAME
+  --only-disk DISK
                   leave out every other whole disk and its partitions (nvme0n1;
                   repeat for more), so that a rescue stick or a backup drive
                   plugged in stays out of the layout
+  --exclude-disk DISK
+                  leave out this whole disk and its partitions (repeat for
+                  more), as --only-disk leaves out the disks it doesn't name:
+                  --exclude-disk sdb.  Leaving out a disk the system needs is
+                  refused, by either flag: one with a file system it mounts
+                  at /, /boot, /usr, /var, /home and the like, a PV of a
+                  volume group with an active LV, or a vdev of such a ZFS
+                  pool; and for --exclude-disk, one with active swap.  For
+                  both flags DISK is a kernel name (sdb; on FreeBSD da0), a
+                  /dev path, a /dev/disk/by-id link or the disk's serial.
+                  Linux and FreeBSD only
   --disk DEV      describe the system on these disks instead (Linux only):
                   one that can't run bko-holt itself (Redox, Sculpt OS),
                   read off its disks attached here
@@ -122,6 +134,7 @@ const WRITING_HELPERS: [&str; 12] = [
 const DUMP_VALUE_FLAGS: &[&str] = &[
     "--disk",
     "--only-disk",
+    "--exclude-disk",
     "--keep-luks-header",
     "--luks-header-dir",
     "--sysroot",
@@ -252,6 +265,7 @@ fn dump(args: &[String]) -> ExitCode {
     let mut sysroot: Option<String> = None;
     let mut disks: Vec<String> = Vec::new();
     let mut only: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
     let mut luks = bko_holt::luksheader::Options::default();
     let mut args = args.iter();
     while let Some(a) = args.next() {
@@ -264,10 +278,11 @@ fn dump(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--only-disk" => match args.next() {
-                Some(d) => only.push(d.trim_start_matches("/dev/").to_string()),
+            "--only-disk" | "--exclude-disk" => match args.next() {
+                Some(d) if a == "--only-disk" => only.push(d.clone()),
+                Some(d) => exclude.push(d.clone()),
                 None => {
-                    eprintln!("bko-holt dump: --only-disk needs a disk's name\n\n{DUMP_USAGE}");
+                    eprintln!("bko-holt dump: {a} needs a disk\n\n{DUMP_USAGE}");
                     return ExitCode::from(2);
                 }
             },
@@ -318,14 +333,26 @@ fn dump(args: &[String]) -> ExitCode {
         }
         None => Sys::host(),
     };
-    if !only.is_empty() && !disks.is_empty() {
-        eprintln!("bko-holt dump: --only-disk and --disk don't go together\n\n{DUMP_USAGE}");
-        return ExitCode::from(2);
+    if !disks.is_empty() {
+        for (flag, l) in [("--only-disk", &only), ("--exclude-disk", &exclude)] {
+            if !l.is_empty() {
+                eprintln!("bko-holt dump: {flag} and --disk don't go together\n\n{DUMP_USAGE}");
+                return ExitCode::from(2);
+            }
+        }
     }
-    if let Some(n) = bko_holt::report::unknown_disk(&sys, &only) {
-        eprintln!("bko-holt dump: --only-disk {n}: no such whole disk here");
-        return ExitCode::from(2);
-    }
+    // Every form of a disk's name as its kernel name, the exclusions as
+    // what's kept, and a disk the system needs refused (bko_holt::choose_disks).
+    let chosen = match bko_holt::choose_disks(&sys, &only, &exclude) {
+        Ok(o) => o,
+        Err((code, e)) => {
+            eprintln!("bko-holt dump: {e}");
+            if code == 3 {
+                eprint!("{}", report_hint());
+            }
+            return ExitCode::from(code);
+        }
+    };
     if !disks.is_empty() && (!luks.keep.is_empty() || luks.dir.is_some()) {
         eprintln!(
             "bko-holt dump: --keep-luks-header and --luks-header-dir don't go with --disk\n\n{DUMP_USAGE}"
@@ -333,7 +360,7 @@ fn dump(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let result = if disks.is_empty() {
-        bko_holt::dump_with(&sys, &only, &luks)
+        bko_holt::dump_with(&sys, &chosen, &luks)
     } else {
         bko_holt::other::offline::report(&sys, &disks, &bko_holt::timestamp())
     };

@@ -1459,6 +1459,31 @@ mod tests {
             crate::report::unknown_freebsd_disk(&sys, &only(&["vtbd0", "cd0"])).as_deref(),
             Some("cd0")
         );
+        // --exclude-disk: the lane drive's is --only-disk of the others,
+        // by name or /dev path; the stick has the active swap, so leaving
+        // it out is refused by --exclude-disk (and not by --only-disk,
+        // above); vtbd0 holds /, refused by either; a partition is no disk.
+        let choose = |o: &[&str], x: &[&str]| freebsd::choose_disks(&sys, &only(o), &only(x)).map(|c| c.0);
+        assert_eq!(choose(&[], &["vtbd1"]), Ok(only(&["da0", "vtbd0"])));
+        assert_eq!(choose(&[], &["/dev/vtbd1"]), Ok(only(&["da0", "vtbd0"])));
+        assert_eq!(choose(&["vtbd0"], &[]), Ok(only(&["vtbd0"])));
+        assert_eq!(
+            choose(&[], &["da0"]).unwrap_err(),
+            "--exclude-disk da0: the system being dumped needs this disk (swap on da0p1 is active), so it can't be left out"
+        );
+        assert_eq!(
+            choose(&[], &["vtbd0"]).unwrap_err(),
+            "--exclude-disk vtbd0: the system being dumped needs this disk (/ is mounted from vtbd0p3), so it can't be left out"
+        );
+        assert_eq!(
+            choose(&["vtbd1"], &[]).unwrap_err(),
+            "--only-disk leaves out vtbd0, which the system being dumped needs (/ is mounted from vtbd0p3): name it too"
+        );
+        assert!(
+            choose(&[], &["vtbd1p1"])
+                .unwrap_err()
+                .contains("names partition vtbd1p1; give its disk, vtbd1")
+        );
     }
 
     #[test]

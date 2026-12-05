@@ -14,6 +14,7 @@ use crate::probe::{btrfs, ext, fat, luks, lvm, md, misc, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
+mod bystanders;
 mod mageia;
 mod openindiana;
 mod pclinuxos;

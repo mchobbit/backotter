@@ -1351,6 +1351,221 @@ pub fn unknown_freebsd_disk(sys: &Sys, only: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// The mount points of the file systems a system needs to start and run:
+/// dump refuses to leave out a disk one of them is on (--exclude-disk, or a
+/// disk --only-disk doesn't name).  A mount anywhere else (/mnt/backup,
+/// /srv/data, /run/media/...) is its disk's own business.
+pub const SYSTEM_MOUNTS: [&str; 12] = [
+    "/", "/boot", "/efi", "/usr", "/var", "/home", "/root", "/opt", "/etc", "/nix", "/gnu",
+    "/sysroot",
+];
+
+/// Whether a mount at T is one the system needs (`SYSTEM_MOUNTS`, and
+/// anything under /boot: the ESP at /boot/efi).
+pub fn system_mount(t: &str) -> bool {
+    SYSTEM_MOUNTS.contains(&t) || t.starts_with("/boot/")
+}
+
+/// The disks a Linux dump keeps for --only-disk ONLY and --exclude-disk
+/// EXCLUDE (`crate::disksel`): every form resolved to the kernel name, the
+/// exclusion made the complement (the ZFS volumes left to the pools, as
+/// --only-disk leaves them), and refused when the system needs a disk left
+/// out (`needed_by_system`).  With them, the kernel names --exclude-disk
+/// gave, for `build_with`, which leaves out a ZFS volume among them even
+/// when its pool is kept.
+///
+/// # Errors
+///
+/// A spec that names no whole disk here, or a disk left out that the
+/// system needs, and why (`crate::disksel`).
+pub fn choose_disks(
+    sys: &Sys,
+    only: &[String],
+    exclude: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let all = blockdev::scan(sys);
+    let whole: Vec<&BlockDev> = all.iter().filter(|b| is_whole_disk(b)).collect();
+    let here: Vec<crate::disksel::Here<'_>> = whole
+        .iter()
+        .map(|b| crate::disksel::Here {
+            name: &b.name,
+            serials: crate::disksel::linux_serials(sys, b),
+            parts: all
+                .iter()
+                .filter(|p| p.parent.as_deref() == Some(b.name.as_str()))
+                .map(|p| p.name.as_str())
+                .collect(),
+        })
+        .collect();
+    let (only, exclude) = crate::disksel::resolve_lists(sys, only, exclude, &here)?;
+    let disks: Vec<String> = whole
+        .iter()
+        .filter(|b| zvol_pool(b).is_none())
+        .map(|b| b.name.clone())
+        .collect();
+    let kept = crate::disksel::choose(&only, &exclude, &disks, |d, swap| {
+        needed_by_system(sys, d, swap)
+    })?;
+    Ok((kept, exclude))
+}
+
+/// Why the running system needs each of DISKS (whole disks, kernel names),
+/// as (disk, why), once each: a file system it mounts at a `system_mount`
+/// is on it, through partitions, md arrays and device-mapper, or (ZFS) a
+/// vdev of that file system's imported pool is; it holds a PV of a volume
+/// group with an active LV; with SWAP, active swap is on it.
+pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String, String)> {
+    if disks.is_empty() {
+        return Vec::new();
+    }
+    let all = blockdev::scan(sys);
+    let on = |name: &str| -> Vec<String> {
+        crate::load::release::bases(&all, name)
+            .into_iter()
+            .filter(|b| disks.contains(b))
+            .collect()
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |ds: Vec<String>, why: &str| {
+        for d in ds {
+            if !out.iter().any(|(x, _)| *x == d) {
+                out.push((d, why.to_string()));
+            }
+        }
+    };
+    let mounts = sys
+        .read("/proc/self/mountinfo")
+        .map(|t| mounts::parse_mountinfo(&t))
+        .unwrap_or_default();
+    let mut zfs: Vec<(String, String)> = Vec::new();
+    for m in mounts.iter().filter(|m| system_mount(&m.target)) {
+        if m.fstype == "zfs" {
+            if let Some(p) = m.source.split('/').next().filter(|p| !p.is_empty()) {
+                zfs.push((p.to_string(), m.target.clone()));
+            }
+            continue;
+        }
+        // By its device number; a btrfs mount's is anonymous (0:N), so by
+        // its source.
+        let dev = all
+            .iter()
+            .find(|b| b.devno == m.devno)
+            .map(|b| b.name.clone())
+            .or_else(|| {
+                // bcachefs names every device: /dev/sda2:/dev/sdb2.
+                (m.source.starts_with("/dev/") && !(m.fstype == "bcachefs" && m.source.contains(':')))
+                    .then(|| crate::load::target::resolve_name(sys, &m.source))
+            });
+        if let Some(d) = &dev {
+            add(on(d), &format!("{} is mounted from {d}", m.target));
+        }
+        for d in multi_device(sys, m, dev) {
+            add(
+                on(&d),
+                &format!("{} is on a {} file system with its device {d} there", m.target, m.fstype),
+            );
+        }
+    }
+    if !zfs.is_empty() {
+        let pools = crate::load::target::imported_pools(sys);
+        for (pool, at) in &zfs {
+            for dev in pools
+                .iter()
+                .filter(|p| p.name == *pool)
+                .flat_map(|p| p.devices.iter())
+            {
+                add(
+                    on(dev),
+                    &format!("{at} is on ZFS pool {pool}, which has its vdev {dev} there"),
+                );
+            }
+        }
+    }
+    if swap {
+        for s in sys
+            .read("/proc/swaps")
+            .map(|t| mounts::parse_swaps(&t))
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.kind == "partition")
+        {
+            let d = crate::load::target::resolve_name(sys, &s.file);
+            add(on(&d), &format!("swap on {d} is active"));
+        }
+    }
+    let lvm = |b: &BlockDev| {
+        b.dm_uuid
+            .as_deref()
+            .and_then(|u| u.strip_prefix("LVM-"))
+            .map(str::to_string)
+    };
+    if all.iter().any(|b| lvm(b).is_some()) {
+        for pv in crate::load::target::host_pvs(sys, &all) {
+            let vg = pv.vg_uuid.replace('-', "");
+            if vg.is_empty() || !all.iter().any(|b| lvm(b).is_some_and(|u| u.starts_with(&vg))) {
+                continue;
+            }
+            add(
+                pv.disks.iter().filter(|d| disks.contains(d)).cloned().collect(),
+                &format!(
+                    "{} is a PV of volume group {}, which has active LVs",
+                    pv.dev, pv.vg
+                ),
+            );
+        }
+    }
+    out
+}
+
+/// Every device (kernel name) of mount M when it is a btrfs or a bcachefs,
+/// which may have more than one: DEV, the one the mount is known by, those
+/// a bcachefs source names (/dev/sda2:/dev/sdb2), and the others sysfs
+/// lists (`fs_members`).  Nothing for any other file system.
+fn multi_device(sys: &Sys, m: &Mount, dev: Option<String>) -> Vec<String> {
+    if !matches!(m.fstype.as_str(), "btrfs" | "bcachefs") {
+        return Vec::new();
+    }
+    let mut named: Vec<String> = dev
+        .into_iter()
+        .chain(
+            m.source
+                .split(':')
+                .filter(|p| m.fstype == "bcachefs" && p.starts_with("/dev/"))
+                .map(|p| crate::load::target::resolve_name(sys, p)),
+        )
+        .collect();
+    for d in fs_members(sys, &m.fstype, &named) {
+        if !named.contains(&d) {
+            named.push(d);
+        }
+    }
+    named
+}
+
+/// Every device (kernel name) of the mounted btrfs or bcachefs (FSTYPE)
+/// that has one of NAMES as a device, as sysfs lists them:
+/// /sys/fs/btrfs/FSID/devices/NAME, /sys/fs/bcachefs/UUID/dev-N/block (a
+/// link to the device).
+fn fs_members(sys: &Sys, fstype: &str, names: &[String]) -> Vec<String> {
+    let top = format!("/sys/fs/{fstype}");
+    for fs in sys.list(&top) {
+        let devs: Vec<String> = if fstype == "btrfs" {
+            sys.list(&format!("{top}/{fs}/devices"))
+        } else {
+            sys.list(&format!("{top}/{fs}"))
+                .iter()
+                .filter(|d| d.starts_with("dev-"))
+                .filter_map(|d| sys.readlink(&format!("{top}/{fs}/{d}/block")))
+                .filter_map(|l| l.rsplit('/').next().map(str::to_string))
+                .collect()
+        };
+        if devs.iter().any(|d| names.contains(d)) {
+            return devs;
+        }
+    }
+    Vec::new()
+}
+
 /// Solus's ESP (docs/design/solus.md, decision 3): clr-boot-manager mounts
 /// it at /boot only for as long as an update takes, and the installer
 /// leaves it out of fstab.  With clr-boot-manager installed, each of
@@ -1450,8 +1665,8 @@ pub fn refusal(v: &Value) -> Option<String> {
 /// Every block device, examined, in the kernel's order: less the whole
 /// disks not in `only` (--only-disk) and their partitions, when `only`
 /// isn't empty, but with the ZFS volumes of the kept disks' pools and
-/// what's on them.
-fn devices(sys: &Sys, only: &[String]) -> Vec<Dev> {
+/// what's on them, save those in `exclude` (--exclude-disk zd0).
+fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
     let mut scanned = blockdev::scan(sys);
     // A ZFS volume (zdN) is a whole disk too; --only-disk keeps those of the
     // pools with a vdev on a kept disk, and what's on them (Ubuntu's
@@ -1478,7 +1693,11 @@ fn devices(sys: &Sys, only: &[String]) -> Vec<Dev> {
         let pools: Vec<String> = devs.iter().filter_map(member_pool).collect();
         let keep: Vec<String> = zvols
             .iter()
-            .filter(|b| b.parent.is_none() && zvol_pool(b).is_some_and(|p| pools.contains(&p)))
+            .filter(|b| {
+                b.parent.is_none()
+                    && !exclude.contains(&b.name)
+                    && zvol_pool(b).is_some_and(|p| pools.contains(&p))
+            })
             .map(|b| b.name.clone())
             .collect();
         let order: Vec<String> = blockdev::scan(sys).into_iter().map(|b| b.name).collect();
@@ -1767,17 +1986,21 @@ pub fn build_only(sys: &Sys, os: Option<&OsRelease>, generated: &str, only: &[St
         os,
         generated,
         only,
+        &[],
         &crate::luksheader::Options::default(),
     )
 }
 
 /// `build_only`, keeping the LUKS2 headers LUKS asks for (dump's
-/// --keep-luks-header and --luks-header-dir: `crate::luksheader`).
+/// --keep-luks-header and --luks-header-dir: `crate::luksheader`), and
+/// leaving out the ZFS volumes in `exclude` (--exclude-disk's, as
+/// `choose_disks` gives them) that `only` would keep with their pool.
 pub fn build_with(
     sys: &Sys,
     os: Option<&OsRelease>,
     generated: &str,
     only: &[String],
+    exclude: &[String],
     luks: &crate::luksheader::Options,
 ) -> Value {
     if !sys.privileged {
@@ -1788,7 +2011,7 @@ pub fn build_with(
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
     let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
     let activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
-    let devs = devices(sys, only);
+    let devs = devices(sys, only, exclude);
     let mountinfo = trigger_automounts(sys, &devs);
     let ctx = Ctx {
         devs: &devs,
@@ -3411,6 +3634,176 @@ mod tests {
         }
     }
 
+    /// A laptop dumped from itself with a backup drive (sda, mounted at
+    /// /mnt/backup) and a stick (sdb, serial STICK1, active swap on it)
+    /// plugged in.  --exclude-disk of either, by any form of its name, is
+    /// --only-disk of the rest: the same disks chosen, the same report.  A
+    /// disk the system needs is refused, by either flag; swap only by
+    /// --exclude-disk.
+    #[test]
+    fn exclude_disk_is_only_disk_of_the_rest() {
+        let t = crate::testutil::Tree::new("exclude-disk");
+        t.disk("nvme0n1", "259:0", &[0u8; 8192], 512)
+            .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 2, 8, &[0u8; 8192])
+            .disk("sda", "8:0", &[0u8; 8192], 512)
+            .partition("sda", "sda1", "8:1", 1, 2, 8, &[0u8; 8192])
+            .disk("sdb", "8:16", &[0u8; 8192], 512)
+            .file("/sys/block/sdb/device/serial", "STICK1\n")
+            .symlink("/dev/disk/by-id/usb-Backup_Drive-0:0", "../../sda");
+        t.file(
+            "/proc/self/mountinfo",
+            "26 1 259:1 / / rw - ext4 /dev/nvme0n1p1 rw\n27 26 8:1 / /mnt/backup rw - ext4 /dev/sda1 rw\n",
+        )
+        .file(
+            "/proc/swaps",
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/sdb\tpartition\t4\t0\t-2\n",
+        );
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let choose = |only: &[&str], exclude: &[&str]| choose_disks(&s, &v(only), &v(exclude)).map(|c| c.0);
+        // The backup drive by kernel name, /dev path and by-id link.
+        for sda in ["sda", "/dev/sda", "/dev/disk/by-id/usb-Backup_Drive-0:0"] {
+            assert_eq!(choose(&["nvme0n1", "sdb"], &[]), choose(&[], &[sda]), "{sda}");
+            assert_eq!(choose(&[], &[sda]), Ok(v(&["nvme0n1", "sdb"])));
+        }
+        // Both flags: --only-disk's less --exclude-disk's.
+        assert_eq!(choose(&["nvme0n1", "sda"], &["sda"]).unwrap_err(), "sda is named by both --only-disk and --exclude-disk; give it to one of them");
+        // The report of the one is the report of the other, without the
+        // backup drive among the disks, or its mount among what's backed up.
+        let report = |only: &[String]| build_only(&s, None, "2026-12-05T00:00:00Z", only);
+        let by_only = report(&v(&["nvme0n1", "sdb"]));
+        // (Not the whole report: its mounts carry the live usage of the
+        // host's own /, which moves between two reads.)
+        let by_exclude = report(&choose(&[], &["sda"]).unwrap());
+        for sect in ["topology", "disks", "backup_sources", "swaps"] {
+            let at = |v: &Value| v.at(&["storage", sect]).map(Value::pretty);
+            assert_eq!(at(&by_exclude), at(&by_only), "{sect}");
+        }
+        let names = |v: &Value, sect: &str, key: &str| -> Vec<String> {
+            v.at(&["storage", sect])
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.get(key).and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(names(&by_only, "disks", "name"), ["nvme0n1", "sdb"]);
+        assert!(!names(&by_only, "backup_sources", "path").contains(&"/mnt/backup".to_string()));
+        let all = report(&[]);
+        assert_eq!(names(&all, "disks", "name"), ["nvme0n1", "sda", "sdb"]);
+        assert!(names(&all, "backup_sources", "path").contains(&"/mnt/backup".to_string()));
+        // The swap is the stick's: --exclude-disk refuses it, --only-disk
+        // leaves it out without a word, as before.
+        assert_eq!(
+            choose(&[], &["STICK1"]).unwrap_err(),
+            "--exclude-disk sdb: the system being dumped needs this disk (swap on sdb is active), so it can't be left out"
+        );
+        assert_eq!(choose(&["nvme0n1"], &[]), Ok(v(&["nvme0n1"])));
+        // / is on nvme0n1: refused by either flag.
+        assert_eq!(
+            choose(&[], &["nvme0n1"]).unwrap_err(),
+            "--exclude-disk nvme0n1: the system being dumped needs this disk (/ is mounted from nvme0n1p1), so it can't be left out"
+        );
+        assert_eq!(
+            choose(&["sda"], &[]).unwrap_err(),
+            "--only-disk leaves out nvme0n1, which the system being dumped needs (/ is mounted from nvme0n1p1): name it too"
+        );
+        // Every disk left out.
+        assert_eq!(
+            choose(&[], &["nvme0n1", "sda", "sdb"]).unwrap_err(),
+            "--exclude-disk leaves no disk here to dump"
+        );
+        // Names that are no whole disk here.
+        assert!(choose(&[], &["sda1"]).unwrap_err().contains("names partition sda1; give its disk, sda"));
+        assert!(choose(&["sdz"], &[]).unwrap_err().starts_with("--only-disk sdz: no whole disk here"));
+    }
+
+    /// A PV of a volume group with an active LV, and / on an md array with
+    /// a member on the disk: needed, through the stack.
+    #[test]
+    fn needed_through_lvm_and_md() {
+        let t = crate::testutil::Tree::new("needed-stack");
+        let pv = probe::lvm::sample::pv(512, 1 << 20);
+        let vgid = "Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv";
+        t.disk("sda", "8:0", &[0u8; 8192], 512)
+            .partition("sda", "sda1", "8:1", 1, 2, 8, &[0u8; 8192])
+            .file("/sys/block/sda/sda1/holders/md0", "")
+            .disk("sdb", "8:16", &[0u8; 8192], 512)
+            .partition("sdb", "sdb1", "8:17", 1, 2, 8, &[0u8; 8192])
+            .file("/sys/block/sdb/sdb1/holders/md0", "")
+            .disk("md0", "9:0", &[0u8; 8192], 512)
+            .file("/sys/block/md0/slaves/sda1", "")
+            .file("/sys/block/md0/slaves/sdb1", "")
+            .disk("sdc", "8:32", &pv, 512)
+            .file("/sys/block/sdc/holders/dm-1", "")
+            .disk("dm-1", "253:1", &[0u8; 8192], 512)
+            .file("/sys/block/dm-1/dm/name", "vg0-data\n")
+            .file("/sys/block/dm-1/dm/uuid", format!("LVM-{vgid}d4t400aaaabbbbccccddddeeeeffffff\n"))
+            .file("/sys/block/dm-1/slaves/sdc", "")
+            .disk("sdd", "8:48", &[0u8; 8192], 512);
+        t.file("/proc/self/mountinfo", "26 1 9:0 / / rw - ext4 /dev/md0 rw\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let why = needed_by_system(&s, &v(&["sdb", "sdc", "sdd"]), true);
+        assert_eq!(
+            why,
+            vec![
+                ("sdb".to_string(), "/ is mounted from md0".to_string()),
+                (
+                    "sdc".to_string(),
+                    "sdc is a PV of volume group vg0, which has active LVs".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// A btrfs RAID1 root over sda2 and sdb2 (mountinfo names sda2 only);
+    /// a bcachefs /home over sdc1 and sdd1 (named both, by its source), and
+    /// one over sde1 and sdf1 named by sde1 alone, its devices in sysfs.
+    #[test]
+    fn needed_through_multi_device_filesystems() {
+        let t = crate::testutil::Tree::new("needed-multi");
+        for (d, n) in [("sda", 0), ("sdb", 16), ("sdc", 32), ("sdd", 48), ("sde", 64), ("sdf", 80), ("sdg", 96)] {
+            t.disk(d, &format!("8:{n}"), &[0u8; 8192], 512).partition(
+                d,
+                &format!("{d}{}", if d == "sda" || d == "sdb" { 2 } else { 1 }),
+                &format!("8:{}", n + 1),
+                1,
+                2,
+                8,
+                &[0u8; 8192],
+            );
+        }
+        t.file("/sys/fs/btrfs/0f5e2a6c-1111-4222-8333-944455556666/devices/sda2", "")
+            .file("/sys/fs/btrfs/0f5e2a6c-1111-4222-8333-944455556666/devices/sdb2", "")
+            .file("/sys/fs/btrfs/features/raid1c34", "")
+            .symlink("/sys/fs/bcachefs/7c1d/dev-0/block", "../../../../devices/block/sde/sde1")
+            .symlink("/sys/fs/bcachefs/7c1d/dev-1/block", "../../../../devices/block/sdf/sdf1")
+            .file(
+                "/proc/self/mountinfo",
+                "26 1 0:30 / / rw - btrfs /dev/sda2 rw\n\
+                 27 26 0:31 / /home rw - bcachefs /dev/sdc1:/dev/sdd1 rw\n\
+                 28 26 0:32 / /var rw - bcachefs /dev/sde1 rw\n",
+            );
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let why = needed_by_system(&s, &v(&["sdb", "sdd", "sdf", "sdg"]), true);
+        assert_eq!(
+            why,
+            vec![
+                ("sdb".to_string(), "/ is on a btrfs file system with its device sdb2 there".to_string()),
+                ("sdd".to_string(), "/home is on a bcachefs file system with its device sdd1 there".to_string()),
+                ("sdf".to_string(), "/var is on a bcachefs file system with its device sdf1 there".to_string()),
+            ]
+        );
+        // So --exclude-disk sdb is refused, and --only-disk sda can't leave
+        // it out either.
+        let e = choose_disks(&s, &[], &v(&["sdb"])).unwrap_err();
+        assert!(e.starts_with("--exclude-disk sdb: the system being dumped needs this disk (/ is on a btrfs"), "{e}");
+        let e = choose_disks(&s, &v(&["sda", "sdc", "sdd", "sde", "sdf"]), &[]).unwrap_err();
+        assert!(e.starts_with("--only-disk leaves out sdb, which the system being dumped needs"), "{e}");
+    }
+
     /// Ubuntu's ZFS + encryption install, dumped --only-disk nvme0n1 (the
     /// Thinkpad, 26.10): its rpool's vdev is nvme0n1p1 here, and the zvol
     /// rpool/keystore (zd0, LUKS holding the pool's key) is a whole disk of
@@ -3475,6 +3868,22 @@ mod tests {
             Some("/dev/zvol/rpool/keystore")
         );
         assert_eq!(names(&["sda"], "disks"), ["sda", "zd16"]);
+        // --exclude-disk zd0 leaves it and its partition out, though its
+        // pool is kept; alone, or with --only-disk.
+        let excluded = |only: &[&str], exclude: &[&str]| -> Vec<String> {
+            let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let (keep, exclude) = choose_disks(&s, &v(only), &v(exclude)).unwrap();
+            let r = build_with(&s, None, "2026-12-05T00:00:00Z", &keep, &exclude, &crate::luksheader::Options::default());
+            r.at(&["storage", "disks"])
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(excluded(&[], &["zd0"]), ["nvme0n1", "sda", "zd16"]);
+        assert_eq!(excluded(&[], &["/dev/zd0"]), ["nvme0n1", "sda", "zd16"]);
+        assert_eq!(excluded(&["nvme0n1"], &["zd0"]), ["nvme0n1"]);
         // A zvol whose pool udev doesn't name (no link) isn't kept.
         std::fs::remove_file(t.p("/run/udev/data/b230:0")).unwrap();
         assert_eq!(names(&["nvme0n1"], "disks"), ["nvme0n1"]);

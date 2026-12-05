@@ -185,6 +185,13 @@ pub struct Options {
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
     /// layout.rs `leave_out_disks`).
     pub leave_out: Vec<String>,
+    /// --only-disk DISK: the disks attached here load may use; every other
+    /// disk here is a bystander.  As given until `run` resolves every form
+    /// to the kernel name (target.rs `choose_disks`).
+    pub only_disks: Vec<String>,
+    /// --exclude-disk DISK: disks attached here that are bystanders: never a
+    /// target, never written.  Kernel names once `run` resolved them.
+    pub exclude_disks: Vec<String>,
     /// --new-machine: an encrypted Ubuntu Core restored to another TPM (or
     /// other Secure Boot variables) boots recover mode first
     /// (load/snapcore.rs).
@@ -235,6 +242,8 @@ impl Options {
             pools: vec![],
             accept_empty: vec![],
             leave_out: vec![],
+            only_disks: vec![],
+            exclude_disks: vec![],
             new_machine: false,
             no_inactive_bes: false,
             luks_header_dir: None,
@@ -259,6 +268,19 @@ impl Options {
         }
     }
 
+    /// Why the disk here named NAME (a kernel name) is a bystander, which
+    /// load never makes a target nor writes: the flag that makes it one
+    /// (--exclude-disk names it, or --only-disk doesn't).
+    pub fn bystander(&self, name: &str) -> Option<&'static str> {
+        if self.exclude_disks.iter().any(|d| d == name) {
+            Some("--exclude-disk")
+        } else if !self.only_disks.is_empty() && !self.only_disks.iter().any(|d| d == name) {
+            Some("--only-disk")
+        } else {
+            None
+        }
+    }
+
     pub fn key_file(&self, name: &str) -> Option<&str> {
         self.key_files
             .iter()
@@ -275,6 +297,7 @@ pub const USAGE: &str =
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
+                     [--only-disk DISK]... [--exclude-disk DISK]...
                      [--repo REPO [--password-file FILE] [--snapshot ID]
                       [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
 
@@ -354,11 +377,26 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     layout's other pools and the disks they're on are left
                     untouched, and a target holding one is refused
   --leave-out-disk SRC
-                    SteamOS: the source disk SRC, which isn't the system's
-                    (a Steam Deck's SD card) and whose files aren't in the
-                    backup, gets no target and isn't made; a target that is
-                    that disk is refused.  Without it, a layout with such a
-                    disk is a problem; give every stage the same
+                    SteamOS: the source disk SRC (a disk in the layout, not
+                    one attached here), which isn't the system's (a Steam
+                    Deck's SD card) and whose files aren't in the backup,
+                    gets no target and isn't made; a target that is that
+                    disk is refused.  Without it, a layout with such a disk
+                    is a problem; give every stage the same
+  --only-disk DISK  a disk attached here that load may use (repeat for
+                    more); every other disk here is left alone: never a
+                    target, never written.  --only-disk nvme0n1
+  --exclude-disk DISK
+                    a disk attached here to leave alone (repeat for more):
+                    the rescue stick, a backup drive.  It is never a target,
+                    even when its serial is a source disk's, and never
+                    written; a --map or --erase of it is a problem, as is a
+                    layout whose making would touch it.  --exclude-disk sdb.
+                    Both flags name disks attached here, not the layout's
+                    (that is --leave-out-disk): a kernel name, a /dev path,
+                    a /dev/disk/by-id link or the disk's serial.  plan and
+                    status list the disks left alone; give every stage the
+                    same
   --repo REPO       restore from this repository (rustic-bko's -r)
   --password-file FILE
                     the repository's password; without it rustic-bko asks
@@ -400,6 +438,8 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--btrfs-snapshots",
     "--pools",
     "--leave-out-disk",
+    "--only-disk",
+    "--exclude-disk",
     "--luks-header-dir",
     "--sysroot",
     "--expect-plan",
@@ -565,6 +605,20 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 if !o.leave_out.contains(&v) {
                     o.leave_out.push(v);
+                }
+            }
+            "--only-disk" | "--exclude-disk" => {
+                let v = value(&mut it, a)?;
+                if v.is_empty() {
+                    return Err(format!("{a} needs a disk attached here, such as sdb"));
+                }
+                let list = if a == "--only-disk" {
+                    &mut o.only_disks
+                } else {
+                    &mut o.exclude_disks
+                };
+                if !list.contains(&v) {
+                    list.push(v);
                 }
             }
             "--new-machine" => o.new_machine = true,
@@ -816,6 +870,27 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
             format!("bko-holt load: {}: {e}", opts.layout),
         );
     }
+    // --only-disk and --exclude-disk: every form of a disk's name as its
+    // kernel name, before any stage looks at the disks (target.rs
+    // `choose_disks`); a name that is no whole disk here is a bad argument.
+    let chosen;
+    let opts = if opts.only_disks.is_empty() && opts.exclude_disks.is_empty() {
+        opts
+    } else {
+        match target::choose_disks(sys, opts) {
+            Ok(o) => {
+                chosen = o;
+                &chosen
+            }
+            Err(e) => {
+                return refuse(
+                    EXIT_BAD_ARGS,
+                    jsonout::ErrorCode::BadArgs,
+                    format!("bko-holt load: {e}"),
+                );
+            }
+        }
+    };
     let stages = opts.stages();
     if opts.json {
         // The writing stages' events go out as they happen; the documents
@@ -847,6 +922,12 @@ pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> Vec<(String, 
     else {
         return Vec::new();
     };
+    // Disk names that don't resolve: no pairs, as load itself would refuse
+    // to go on (exit 2) rather than map with them unresolved.
+    let Ok(chosen) = target::choose_disks(sys, opts) else {
+        return Vec::new();
+    };
+    let opts = &chosen;
     let system = target::scan(sys, opts, &target::layout_pools(&layout));
     target::map(&layout, opts, &system, sys).pairs
 }

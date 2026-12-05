@@ -120,7 +120,7 @@ pub struct HostPv {
 }
 
 /// The PVs among ALL, each with the whole disks it sits on.
-fn host_pvs(sys: &Sys, all: &[BlockDev]) -> Vec<HostPv> {
+pub(crate) fn host_pvs(sys: &Sys, all: &[BlockDev]) -> Vec<HostPv> {
     let mut out = Vec::new();
     // Not optical, floppy, zram or RAM disks: no PV there, and opening an
     // empty drive is slow and warns.
@@ -282,6 +282,38 @@ pub fn resolve_name(sys: &Sys, spec: &str) -> String {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| spec.trim_start_matches("/dev/").to_string())
+}
+
+/// OPTS with --only-disk's and --exclude-disk's disks as kernel names
+/// (`crate::disksel`): a /dev path, a /dev/disk/by-* link or a serial
+/// resolved among the whole disks here; a partition, a name that is no
+/// whole disk here, a serial of none or of two, or a disk in both lists is
+/// refused (a bad argument).
+///
+/// # Errors
+///
+/// Why a spec names no whole disk here, or the disk both lists name.
+pub fn choose_disks(sys: &Sys, opts: &Options) -> Result<Options, String> {
+    if opts.only_disks.is_empty() && opts.exclude_disks.is_empty() {
+        return Ok(opts.clone());
+    }
+    let system = scan(sys, opts, &[]);
+    let here: Vec<crate::disksel::Here<'_>> = system
+        .disks
+        .iter()
+        .map(|d| crate::disksel::Here {
+            name: &d.b.name,
+            serials: crate::disksel::linux_serials(sys, &d.b),
+            parts: d.parts.iter().map(|p| p.name.as_str()).collect(),
+        })
+        .collect();
+    let (only, exclude) =
+        crate::disksel::resolve_lists(sys, &opts.only_disks, &opts.exclude_disks, &here)?;
+    Ok(Options {
+        only_disks: only,
+        exclude_disks: exclude,
+        ..opts.clone()
+    })
 }
 
 /// Reads every whole disk on the system `load` runs on.  `ours` are the
@@ -523,6 +555,33 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         }
     }
     let ours = layout_uuids(layout);
+    let left_alone: Vec<&TargetDisk> = system
+        .disks
+        .iter()
+        .filter(|t| opts.bystander(&t.b.name).is_some())
+        .collect();
+    if !left_alone.is_empty() {
+        m.notes.push(
+            Note::new(
+                NoteCode::Bystanders,
+                format!(
+                    "left alone (--only-disk, --exclude-disk): {}; never a target, never written",
+                    left_alone
+                        .iter()
+                        .map(|t| t.describe())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            )
+            .with(
+                "disks",
+                left_alone
+                    .iter()
+                    .map(|t| t.b.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+    }
     for d in &layout.disks {
         if !d.used {
             m.notes.push(
@@ -541,6 +600,29 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             Some((_, spec)) => {
                 let name = resolve_name(sys, spec);
                 match system.disk(&name) {
+                    Some(t) if opts.bystander(&name).is_some() => {
+                        let by = opts.bystander(&name).unwrap_or_default();
+                        let why = if by == "--exclude-disk" {
+                            "--exclude-disk names it"
+                        } else {
+                            "--only-disk doesn't name it"
+                        };
+                        m.problems.push(
+                            Problem::new(
+                                ProblemCode::TargetBystander,
+                                format!(
+                                    "--map {}={spec}: {} is left alone ({why}), so it is never a target; map {} to another disk, or give the same --only-disk and --exclude-disk as meant",
+                                    d.name,
+                                    t.describe(),
+                                    d.name
+                                ),
+                            )
+                            .with("disk", &d.name)
+                            .with("target", &name)
+                            .with("flag", by),
+                        );
+                        continue;
+                    }
                     Some(t) => Some(t),
                     None => {
                         m.problems.push(
@@ -555,19 +637,37 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
                     }
                 }
             }
-            None => system.disks.iter().find(|t| same_identity(d, &t.b)),
+            // By identity, never a bystander: the source's own disk named
+            // with --exclude-disk stays as it is.
+            None => system
+                .disks
+                .iter()
+                .find(|t| opts.bystander(&t.b.name).is_none() && same_identity(d, &t.b)),
         };
         let Some(t) = target else {
+            let own = system
+                .disks
+                .iter()
+                .find(|t| opts.bystander(&t.b.name).is_some() && same_identity(d, &t.b))
+                .map(|t| {
+                    format!(
+                        "; its own disk, {}, is left alone ({})",
+                        t.path(),
+                        opts.bystander(&t.b.name).unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
             m.problems.push(
                 Problem::new(
                     ProblemCode::NotMapped,
                     format!(
-                        "source disk {} has no target: give --map {}=DISK (disks here: {})",
+                        "source disk {} has no target: give --map {}=DISK (disks here: {}){own}",
                         d.describe(),
                         d.name,
                         system
                             .disks
                             .iter()
+                            .filter(|t| opts.bystander(&t.b.name).is_none())
                             .map(TargetDisk::describe)
                             .collect::<Vec<_>>()
                             .join("; ")
@@ -641,9 +741,14 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
                 Problem::new(
                     ProblemCode::DuplicateVg,
                     format!(
-                        "{why} is on {} ({}), which isn't a target: the restored system's boot tools and its first boot would find it twice; disconnect that disk, or give its group a new name and UUIDs (vgimportclone) first",
+                        "{why} is on {} ({}), which isn't a target: the restored system's boot tools and its first boot would find it twice; disconnect that disk, or give its group a new name and UUIDs (vgimportclone) first{}",
                         pv.dev,
-                        pv.disks.join(", ")
+                        pv.disks.join(", "),
+                        if pv.disks.iter().any(|d| opts.bystander(d).is_some()) {
+                            " (--exclude-disk is no help here: those tools see every disk attached, left alone or not)"
+                        } else {
+                            ""
+                        }
                     ),
                 )
                 .with("vg", &n)
@@ -682,6 +787,17 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
     }
     for e in &opts.erase {
         let name = resolve_name(sys, e);
+        if let Some(by) = opts.bystander(&name).filter(|_| system.disk(&name).is_some()) {
+            m.problems.push(
+                Problem::new(
+                    ProblemCode::EraseBystander,
+                    format!("--erase {e}: {name} is left alone ({by}), so it is never erased; drop one or the other"),
+                )
+                .with("target", &name)
+                .with("flag", by),
+            );
+            continue;
+        }
         if !m.pairs.iter().any(|(_, t)| *t == name) {
             m.problems.push(
                 Problem::new(
@@ -693,6 +809,195 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         }
     }
     m
+}
+
+/// What the stages would touch on a bystander (a disk --only-disk or
+/// --exclude-disk leaves alone) that their commands can't be kept off, as
+/// plan problems (`bystander_touched`):
+///   - a node this layout makes (MADE: /dev/md/NAME, /dev/mapper/NAME,
+///     /dev/VG/LV) that is there already, on a bystander: assemble would
+///     find its name taken, status would take it for made, and format,
+///     mount and close (mdadm --stop, cryptsetup close) would act on it;
+///   - a Proxmox ESP's volume ID on a bystander: proxmox-boot-tool init and
+///     refresh find their ESPs by /dev/disk/by-uuid, whichever disk that
+///     link points to.
+///
+/// Everything else load runs names its targets' devices (load/commands.rs),
+/// or keeps LVM to them (--devices), or a pool's name here (`pool_names`).
+pub fn bystander_problems(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    made: &[(String, String)],
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if opts.only_disks.is_empty() && opts.exclude_disks.is_empty() {
+        return out;
+    }
+    // The whole disks under NAME; for an md array the scan passed by
+    // (inactive, so of size 0), by its members in sysfs: slaves/ and md/dev-*.
+    let under = |name: &str| -> Vec<String> {
+        if system
+            .devs
+            .iter()
+            .any(|b| b.name == name || b.dm_name.as_deref() == Some(name))
+        {
+            return super::release::bases(&system.devs, name);
+        }
+        sys.list(&format!("/sys/block/{name}/slaves"))
+            .into_iter()
+            .chain(
+                sys.list(&format!("/sys/block/{name}/md"))
+                    .into_iter()
+                    .filter_map(|e| e.strip_prefix("dev-").map(str::to_string)),
+            )
+            .flat_map(|m| super::release::bases(&system.devs, &m))
+            .collect()
+    };
+    let left_alone = |name: &str| {
+        under(name)
+            .into_iter()
+            .chain(std::iter::once(name.to_string()))
+            .find_map(|b| {
+                system.disk(&b)?;
+                opts.bystander(&b).map(|f| (b, f))
+            })
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    let mut volumes: Option<Vec<crate::other::softraid::Volume>> = None;
+    for (src, node) in made {
+        if seen.contains(&node.as_str()) {
+            continue;
+        }
+        // OpenBSD names a softraid volume's partitions by its DUID (DUID.a),
+        // no /dev path: a disk here with that DUID is what format and mount
+        // would act on, and so is the softraid volume on a bystander's chunk.
+        if let Some(duid) = duid_of(node) {
+            seen.push(node);
+            out.extend(duid_problems(opts, system, sys, &mut volumes, (src.as_str(), node.as_str()), duid));
+            continue;
+        }
+        if !sys.exists(node) {
+            continue;
+        }
+        seen.push(node);
+        let name = resolve_name(sys, node);
+        let Some((disk, flag)) = left_alone(&name) else {
+            continue;
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::BystanderTouched,
+                format!(
+                    "{node} ({src} of the layout) is here already, as {name} on /dev/{disk}, which is left alone ({flag}): assemble would find the name taken, and format, mount and close would act on that one; stop it (mdadm --stop, cryptsetup close, vgchange -an) or disconnect that disk, then plan again"
+                ),
+            )
+            .with("target", &disk)
+            .with("flag", flag)
+            .with("dev", node.as_str()),
+        );
+    }
+    for u in layout
+        .v
+        .at(&["boot", "proxmox_boot", "uuids"])
+        .and_then(crate::json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(crate::json::Value::as_str)
+    {
+        for t in system.disks.iter().filter(|t| {
+            opts.bystander(&t.b.name).is_some() && t.uuids.contains(&u.to_ascii_lowercase())
+        }) {
+            let flag = opts.bystander(&t.b.name).unwrap_or_default();
+            out.push(
+                Problem::new(
+                    ProblemCode::BystanderTouched,
+                    format!(
+                        "Proxmox: ESP {u} has its volume ID on {} too, which is left alone ({flag}): the boot stage's proxmox-boot-tool finds its ESPs by /dev/disk/by-uuid and could write to that one; disconnect that disk, then plan again",
+                        t.describe()
+                    ),
+                )
+                .with("target", &t.b.name)
+                .with("flag", flag)
+                .with("dev", format!("/dev/disk/by-uuid/{u}")),
+            );
+        }
+    }
+    out
+}
+
+/// `bystander_problems` for NODE, an OpenBSD DUID partition name (DUID.a)
+/// the layout's SRC is made as: each disk here with that disklabel UID that
+/// is left alone, or that is a softraid volume (VOLUMES, `bioctl
+/// softraid0`, read once) on a chunk of a disk left alone.
+fn duid_problems(
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    volumes: &mut Option<Vec<crate::other::softraid::Volume>>,
+    (src, node): (&str, &str),
+    duid: &str,
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for t in system
+        .disks
+        .iter()
+        .filter(|t| t.b.serial.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(duid)))
+    {
+        let vols = volumes.get_or_insert_with(|| {
+            crate::other::softraid::parse_bioctl(
+                &sys.run("bioctl", &["softraid0"]).unwrap_or_default(),
+            )
+        });
+        // A softraid volume is judged by its chunks' disks (one load
+        // made on a target is no bystander, whatever --only-disk
+        // says of its own sdN); any other disk by itself.
+        let vol: Vec<&crate::other::softraid::Volume> =
+            vols.iter().filter(|v| v.device == t.b.name).collect();
+        let candidates: Vec<String> = if vol.is_empty() {
+            vec![t.b.name.clone()]
+        } else {
+            vol.iter()
+                .flat_map(|v| v.chunks.iter().chain(&v.key_disk))
+                .map(|c| c.trim_end_matches(|x: char| x.is_ascii_lowercase()).to_string())
+                .collect()
+        };
+        let Some((disk, flag)) = candidates
+            .into_iter()
+            .find_map(|d| opts.bystander(&d).map(|f| (d, f)))
+        else {
+            continue;
+        };
+        let on = if disk == t.b.name {
+            String::new()
+        } else {
+            format!(" (a softraid volume on /dev/{disk})")
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::BystanderTouched,
+                format!(
+                    "{node} ({src} of the layout) names the disklabel UID {duid}, which {}{on} has here already, and that is left alone ({flag}): format and mount, which go by the UID, would act on that one; disconnect that disk, then plan again",
+                    t.b.name
+                ),
+            )
+            .with("target", &disk)
+            .with("flag", flag)
+            .with("dev", node),
+        );
+    }
+    out
+}
+
+/// The disklabel UID of an OpenBSD DUID partition name (0123456789abcdef.a).
+fn duid_of(node: &str) -> Option<&str> {
+    let (d, letter) = node.split_once('.')?;
+    (d.len() == 16
+        && d.bytes().all(|c| c.is_ascii_hexdigit())
+        && letter.len() == 1
+        && letter.bytes().all(|c| (b'a'..=b'p').contains(&c)))
+    .then_some(d)
 }
 
 /// Whether a pool's vdev device `dev` sits exclusively on `targets`: a target
@@ -1242,6 +1547,12 @@ pub fn refusal(
         return Some((
             R::RunningRoot,
             format!("{} holds the running system's /; never a target", t.b.name),
+        ));
+    }
+    if let Some(flag) = opts.bystander(&t.b.name) {
+        return Some((
+            R::Bystander,
+            format!("{p} is left alone ({flag}); never a target"),
         ));
     }
     if let Some(mp) =
@@ -1820,6 +2131,258 @@ mod tests {
 
     fn sys(t: &Tree) -> Sys {
         Sys::new(t.root(), Box::new(FakeRunner::default()), false)
+    }
+
+    /// The sample layout's vda with an identity (serial and model), which
+    /// vdb here has too.
+    fn layout_with_identity(t: &Tree) -> Layout {
+        t.file("/sys/block/vdb/device/serial", "SRC1\n")
+            .file("/sys/block/vdb/device/model", "QEMU HARDDISK\n");
+        let text = sample::bios_mbr().replacen(
+            r#""model": null, "serial": null"#,
+            r#""model": "QEMU HARDDISK", "serial": "SRC1""#,
+            1,
+        );
+        Layout::from_json(crate::json::parse(&text).unwrap()).unwrap()
+    }
+
+    fn codes(m: &Mapping) -> Vec<ProblemCode> {
+        m.problems.0.iter().map(|p| p.code).collect()
+    }
+
+    /// A disk --exclude-disk names, or --only-disk doesn't, is never a
+    /// target: not by identity (the source's own disk, left alone, gives
+    /// no target), not by --map, never erased; the note lists them.
+    #[test]
+    fn bystanders_are_never_targets() {
+        let t = tree();
+        let l = layout_with_identity(&t);
+        let s = sys(&t);
+        let mapped = |a: &[&str]| {
+            let o = opts(a);
+            map(&l, &o, &scan(&s, &o, &[]), &s)
+        };
+        // By identity, as ever.
+        assert_eq!(mapped(&[]).pairs, [("vda".to_string(), "vdb".to_string())]);
+        // vdb left alone, by either flag: no target, and the problem says
+        // why; the disks here it lists are the ones load may use.
+        for (a, flag) in [
+            (&["--exclude-disk", "vdb"][..], "--exclude-disk"),
+            (&["--only-disk", "vdc"][..], "--only-disk"),
+        ] {
+            let m = mapped(a);
+            assert!(m.pairs.is_empty(), "{a:?}");
+            assert_eq!(codes(&m), [ProblemCode::NotMapped], "{a:?}");
+            let text = &m.problems.0[0].text;
+            assert!(
+                text.ends_with(&format!("; its own disk, /dev/vdb, is left alone ({flag})")),
+                "{text}"
+            );
+            assert!(!text.contains("disks here: /dev/vdb"), "{text}");
+            let note = m
+                .notes
+                .0
+                .iter()
+                .find(|n| n.code == NoteCode::Bystanders)
+                .unwrap();
+            assert!(
+                note.text.starts_with("left alone (--only-disk, --exclude-disk): ")
+                    && note.text.contains("/dev/vdb (16 GiB, QEMU HARDDISK, serial SRC1)")
+                    && note.text.contains("/dev/sda") == (flag == "--only-disk"),
+                "{}",
+                note.text
+            );
+        }
+        // --map to a bystander, by name or link: its own problem.
+        for a in [
+            &["--exclude-disk", "vdb", "--map", "vda=/dev/disk/by-id/virtio-tgt"][..],
+            &["--only-disk", "vdc", "--map", "vda=vdb"],
+        ] {
+            let m = mapped(a);
+            assert!(m.pairs.is_empty(), "{a:?}");
+            assert_eq!(codes(&m), [ProblemCode::TargetBystander], "{a:?}");
+            assert!(m.problems.0[0].text.contains("is left alone"), "{:?}", m.problems);
+        }
+        // --erase of one: its own problem, not "isn't a target".
+        let m = mapped(&["--exclude-disk", "vdb", "--map", "vda=vdc", "--erase", "/dev/vdb"]);
+        assert_eq!(m.pairs, [("vda".to_string(), "vdc".to_string())]);
+        assert!(codes(&m).contains(&ProblemCode::EraseBystander), "{:?}", m.problems);
+        assert!(!codes(&m).contains(&ProblemCode::EraseNotTarget), "{:?}", m.problems);
+        // --only-disk's disk is used, by identity or by --map.
+        for a in [&["--only-disk", "vdb"][..], &["--only-disk", "vdb", "--map", "vda=vdb"]] {
+            let m = mapped(a);
+            assert_eq!(m.pairs, [("vda".to_string(), "vdb".to_string())], "{a:?}");
+            assert!(m.problems.is_empty(), "{a:?}: {:?}", m.problems);
+        }
+        // A candidate left alone is refused as one.
+        let o = opts(&["--exclude-disk", "vdb"]);
+        let system = scan(&s, &o, &[]);
+        let r = refusal(&l, &o, &system, &s, system.disk("vdb").unwrap());
+        assert_eq!(r.map(|(c, _)| c), Some(crate::load::codes::RefusalCode::Bystander));
+        assert_eq!(refusal(&l, &o, &system, &s, system.disk("vdc").unwrap()), None);
+    }
+
+    /// --only-disk and --exclude-disk name disks here by kernel name, path,
+    /// link or serial; whatever names a partition, nothing, or a disk both
+    /// lists name is refused.
+    #[test]
+    fn disk_choice_resolves_every_form() {
+        let t = tree();
+        layout_with_identity(&t);
+        let s = sys(&t);
+        let chosen = |a: &[&str]| choose_disks(&s, &opts(a));
+        let o = chosen(&[
+            "--exclude-disk",
+            "/dev/disk/by-id/virtio-tgt",
+            "--exclude-disk",
+            "SRC1",
+            "--only-disk",
+            "/dev/vdc",
+        ])
+        .unwrap();
+        assert_eq!(o.exclude_disks, ["vdb"]);
+        assert_eq!(o.only_disks, ["vdc"]);
+        assert_eq!(o.bystander("vdb"), Some("--exclude-disk"));
+        assert_eq!(o.bystander("sda"), Some("--only-disk"));
+        assert_eq!(o.bystander("vdc"), None);
+        assert_eq!(
+            chosen(&["--exclude-disk", "sda3"]).unwrap_err(),
+            "--exclude-disk sda3: names partition sda3; give its disk, sda"
+        );
+        assert!(chosen(&["--only-disk", "vdz"]).unwrap_err().starts_with("--only-disk vdz: no whole disk here"));
+        assert_eq!(
+            chosen(&["--only-disk", "vdb", "--exclude-disk", "SRC1"]).unwrap_err(),
+            "vdb is named by both --only-disk and --exclude-disk; give it to one of them"
+        );
+        // Neither flag: nothing to resolve, nothing scanned.
+        assert_eq!(chosen(&[]).unwrap(), opts(&[]));
+    }
+
+    /// What load's commands can't be kept off: the node of an md array the
+    /// layout makes, there already on a bystander (its own array, of the
+    /// same name), and a Proxmox ESP's volume ID on one.
+    #[test]
+    fn what_a_bystander_would_be_touched_by() {
+        let t = tree();
+        let esp = crate::probe::fat::sample::fat32(8192, 0x1234_abcd, "EFI");
+        t.partition("vdc", "vdc1", "253:33", 1, 2048, 8192, &[])
+            .file("/dev/vdc1", &esp)
+            .partition("vdc", "vdc2", "253:34", 2, 10240, 2048, &[])
+            .file("/sys/block/vdc/vdc2/holders/md127", "")
+            .disk("md127", "9:127", &[], 512)
+            .file("/sys/block/md127/size", "2048\n")
+            .file("/sys/block/md127/slaves/vdc2", "")
+            .symlink("/dev/md/root", "../md127")
+            // An inactive array (size 0, which the scan passes by), known
+            // by its member in md/: its /dev/md/home is the layout's name.
+            .partition("vdc", "vdc3", "253:35", 3, 12288, 2048, &[])
+            .file("/sys/block/vdc/vdc3/holders/md126", "")
+            .disk("md126", "9:126", &[], 512)
+            .file("/sys/block/md126/md/dev-vdc3/state", "spare\n")
+            .file("/sys/block/md126/md/array_state", "inactive\n")
+            .symlink("/dev/md/home", "../md126");
+        // Root: the ESP's volume ID is read off the partition.
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let made = [
+            ("md0".to_string(), "/dev/md/root".to_string()),
+            ("md1".to_string(), "/dev/md/home".to_string()),
+        ];
+        let probs = |a: &[&str], l: &Layout| {
+            let o = opts(a);
+            bystander_problems(l, &o, &scan(&s, &o, &[]), &s, &made)
+        };
+        let l = layout();
+        let p = probs(&["--exclude-disk", "vdc"], &l);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p.iter().all(|x| x.code == ProblemCode::BystanderTouched));
+        assert!(
+            p[0].text.starts_with("/dev/md/root (md0 of the layout) is here already, as md127 on /dev/vdc, which is left alone (--exclude-disk)"),
+            "{}",
+            p[0].text
+        );
+        assert!(
+            p[1].text.starts_with("/dev/md/home (md1 of the layout) is here already, as md126 on /dev/vdc, which is left alone (--exclude-disk)"),
+            "{}",
+            p[1].text
+        );
+        // Not a bystander's: nothing to say.
+        assert!(probs(&[], &l).is_empty());
+        assert!(probs(&["--exclude-disk", "vdb"], &l).is_empty());
+        // Proxmox's list of ESPs names the bystander's FAT volume ID.
+        let o = opts(&["--exclude-disk", "vdc"]);
+        let vid = scan(&s, &o, &[]).disk("vdc").unwrap().uuids.clone();
+        assert!(!vid.is_empty(), "the ESP's volume ID wasn't read");
+        let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        if let crate::json::Value::Obj(o) = &mut v {
+            for (k, x) in o.iter_mut() {
+                if let ("boot", crate::json::Value::Obj(b)) = (k.as_str(), x) {
+                    b.push((
+                        "proxmox_boot".into(),
+                        crate::json::parse(&format!(r#"{{"uuids": ["{}"]}}"#, vid[0].to_ascii_uppercase())).unwrap(),
+                    ));
+                }
+            }
+        }
+        let px = Layout::from_json(v).unwrap();
+        let p = bystander_problems(&px, &o, &scan(&s, &o, &[]), &s, &[]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.starts_with("Proxmox: ESP "), "{}", p[0].text);
+        assert!(p[0].text.contains("/dev/vdc (8 GiB"), "{}", p[0].text);
+    }
+
+    /// OpenBSD: a softraid volume's partitions go by its DUID, which a
+    /// bystander (or a softraid volume on one) may have already.
+    #[test]
+    fn a_bystanders_duid() {
+        const DUID: &str = "f036e7e3534d6f8b";
+        let t = Tree::new("bystander-duid");
+        let r = FakeRunner::default().with(
+            "bioctl softraid0",
+            "Volume      Status               Size Device  \nsoftraid0 0 Online        17179566080 sd2     CRYPTO\n          0 Online        17179566080 0:0.0   noencl <sd1a>\n",
+        );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let disk = |name: &str, duid: &str| TargetDisk {
+            b: BlockDev {
+                name: name.into(),
+                serial: Some(duid.into()),
+                size_bytes: 1 << 30,
+                ..BlockDev::default()
+            },
+            parts: vec![],
+            table: None,
+            signatures: vec![],
+            uuids: vec![],
+            in_use: vec![],
+            hard_use: vec![],
+            boot_medium: false,
+            holds_root: false,
+        };
+        let system = |duid0: &str, duid2: &str| System {
+            disks: vec![disk("sd0", duid0), disk("sd1", "1111111111111111"), disk("sd2", duid2)],
+            mounts: vec![],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        let made = [("sd1a".to_string(), format!("{DUID}.a"))];
+        let l = layout();
+        let probs = |a: &[&str], sy: &System| bystander_problems(&l, &opts(a), sy, &s, &made);
+        // The bystander has the DUID itself.
+        let p = probs(&["--exclude-disk", "sd0"], &system(DUID, "2222222222222222"));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.starts_with(&format!("{DUID}.a (sd1a of the layout) names the disklabel UID {DUID}, which sd0 has here already, and that is left alone (--exclude-disk)")), "{}", p[0].text);
+        // The softraid volume sd2 on the bystander's chunk (sd1a) has it.
+        let p = probs(&["--exclude-disk", "sd1"], &system("3333333333333333", DUID));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.contains("which sd2 (a softraid volume on /dev/sd1) has here already"), "{}", p[0].text);
+        // Nobody left alone has it: nothing to say; nor of the volume load
+        // made on a target (sd1), whose own sdN --only-disk doesn't name.
+        assert!(probs(&["--exclude-disk", "sd0"], &system("3333333333333333", DUID)).is_empty());
+        assert!(probs(&["--only-disk", "sd1"], &system("3333333333333333", DUID)).is_empty());
+        assert!(probs(&[], &system(DUID, DUID)).is_empty());
+        assert_eq!(duid_of("f036e7e3534d6f8b.q"), None);
+        assert_eq!(duid_of("/dev/md/root"), None);
     }
 
     #[test]

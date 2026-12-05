@@ -848,6 +848,13 @@ fn check_listed(
     };
     let built = commands::build(layout, opts, &mapping);
     let mut problems = mapping.problems.clone();
+    problems.extend(target::bystander_problems(
+        layout,
+        opts,
+        &system,
+        sys,
+        &built.made,
+    ));
     problems.extend(built.coded_problems());
     problems.extend(no_archiver);
     problems.extend(raw_problems);

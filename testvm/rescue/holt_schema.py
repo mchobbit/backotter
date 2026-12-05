@@ -281,7 +281,8 @@ STATUS = header(
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
     resume=Obj({"go_on": BOOL, "why": List(STR)}),
     open=Obj({"containers": List(Obj({"source": STR, "node": STR})), "pools": List(STR), "mounted": List(STR)}),
-    problems=List(CODED))
+    problems=List(CODED),
+    bystanders=Opt(List(Obj({"disk": STR, "flag": Enum("--only-disk", "--exclude-disk"), "about": STR}))))
 
 # bko-holt stick --json (RT10k): the config partition and its machines.
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")

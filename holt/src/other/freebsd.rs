@@ -316,6 +316,183 @@ pub fn resolve(
     None
 }
 
+/// The disks a FreeBSD dump keeps for --only-disk ONLY and --exclude-disk
+/// EXCLUDE: as Linux's (`crate::report::choose_disks`), of the disks
+/// kern.disks lists, named by kernel name, /dev path or serial (diskinfo's
+/// ident).
+///
+/// # Errors
+///
+/// As Linux's: a spec that names no disk here, or a disk left out that
+/// the system needs, and why.
+pub fn choose_disks(sys: &Sys, only: &[String], exclude: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let all = disks(sys);
+    let here: Vec<crate::disksel::Here<'_>> = all
+        .iter()
+        .map(|d| crate::disksel::Here {
+            name: &d.name,
+            serials: d.serial.iter().cloned().collect(),
+            parts: Vec::new(),
+        })
+        .collect();
+    let (only, exclude) = crate::disksel::resolve_lists(sys, only, exclude, &here)?;
+    let names: Vec<String> = all.iter().map(|d| d.name.clone()).collect();
+    let kept = crate::disksel::choose(&only, &exclude, &names, |d, swap| {
+        needed_by_system(sys, d, swap)
+    })?;
+    Ok((kept, exclude))
+}
+
+/// The GEOM tree as `sysctl kern.geom.conftxt` prints it: every provider
+/// (ada0p4, ada0p4.eli, gpt/zfs0, diskid/DISK-X, mirror/gm0, mirror/gm0p2,
+/// raid/r0) with the whole disks (DISK class) it stands on.  conftxt prints
+/// each disk's providers under it, a depth first, so a mirror or a RAID
+/// over two disks is printed under each.
+pub fn geom_disks(conftxt: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut root: Option<String> = None;
+    for l in conftxt.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let (Some(depth), Some(class), Some(name)) = (w.first(), w.get(1), w.get(2)) else {
+            continue;
+        };
+        if *depth == "0" {
+            root = (*class == "DISK").then(|| (*name).to_string());
+        }
+        let Some(r) = &root else { continue };
+        match out.iter_mut().find(|(n, _)| n == name) {
+            Some((_, ds)) if !ds.contains(r) => ds.push(r.clone()),
+            Some(_) => {}
+            None => out.push(((*name).to_string(), vec![r.clone()])),
+        }
+    }
+    out
+}
+
+/// A disk as `resolve` takes it: the disk, its partitions, its GEOM
+/// labels.
+type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);
+
+/// NAMES's disks, each read for `resolve` (an unreadable one with no
+/// partitions).
+fn read_named(sys: &Sys, names: &[String]) -> Vec<ReadDisk> {
+    let mut seen: Vec<ReadDisk> = Vec::new();
+    for d in disks(sys).into_iter().filter(|d| names.contains(&d.name)) {
+        let Some(src) = open(sys, &d) else {
+            seen.push((d, Vec::new(), Vec::new()));
+            continue;
+        };
+        let name = d.name.clone();
+        let (_, found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
+        let mut labels = Vec::new();
+        for f in &found {
+            if let Some(l) = glabel(&OffsetSource {
+                inner: &src,
+                start: f.start,
+                len: f.size,
+            }) {
+                labels.push((f.name.clone(), l));
+            }
+        }
+        seen.push((d, found, labels));
+    }
+    seen
+}
+
+/// Why the running FreeBSD system needs each of NAMES (whole disks), as
+/// Linux's `crate::report::needed_by_system` says it: a file system mounted
+/// at a `system_mount` stands on it (through partitions, GEOM labels, GELI,
+/// gmirror, graid, diskid: the GEOM tree, else the disk's own labels), or
+/// is a dataset of an imported pool with a vdev there (`zpool status -P`,
+/// each vdev through the GEOM tree); with SWAP, active swap is there.
+pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String, String)> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let seen = read_named(sys, names);
+    let geom = geom_disks(
+        &sys.run("sysctl", &["-n", "kern.geom.conftxt"])
+            .unwrap_or_default(),
+    );
+    // The disks among NAMES a device spec stands on, with the provider
+    // that says so.
+    let under = |spec: &str| -> Vec<(String, String)> {
+        let p = spec.strip_prefix("/dev/").unwrap_or(spec);
+        let mut v: Vec<(String, String)> = geom
+            .iter()
+            .filter(|(n, _)| n == p)
+            .flat_map(|(_, ds)| ds.iter())
+            .filter(|d| names.contains(d))
+            .map(|d| (d.clone(), p.to_string()))
+            .collect();
+        for s in &seen {
+            if v.iter().any(|(d, _)| *d == s.0.name) {
+                continue;
+            }
+            if let Some(part) = resolve(spec, std::slice::from_ref(s)) {
+                v.push((s.0.name.clone(), part));
+            }
+        }
+        v
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |d: String, why: String| {
+        if !out.iter().any(|(x, _)| *x == d) {
+            out.push((d, why));
+        }
+    };
+    let mount_list = sys
+        .run("mount", &["-p"])
+        .map(|t| mounts::parse_fstab(&t))
+        .unwrap_or_default();
+    let mut pools: Option<Vec<(String, Vec<String>)>> = None;
+    for m in mount_list
+        .iter()
+        .filter(|m| crate::report::system_mount(&m.file))
+    {
+        if m.vfstype == "zfs" {
+            let pool = m.spec.split('/').next().unwrap_or_default();
+            let pools = pools.get_or_insert_with(|| {
+                crate::load::target::parse_zpool_status(
+                    &sys.run("zpool", &["status", "-P"]).unwrap_or_default(),
+                )
+            });
+            for vdev in pools
+                .iter()
+                .filter(|(n, _)| n == pool)
+                .flat_map(|(_, v)| v.iter())
+            {
+                for (d, _) in under(vdev) {
+                    add(
+                        d,
+                        format!("{} is on ZFS pool {pool}, which has its vdev {vdev} there", m.file),
+                    );
+                }
+            }
+        } else {
+            for (d, p) in under(&m.spec) {
+                add(d, format!("{} is mounted from {p}", m.file));
+            }
+        }
+    }
+    if swap {
+        for l in sys
+            .run("swapctl", &["-l"])
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+        {
+            let Some(f) = l.split_whitespace().next() else {
+                continue;
+            };
+            for (d, p) in under(f) {
+                add(d, format!("swap on {p} is active"));
+            }
+        }
+    }
+    out
+}
+
 pub fn report(
     sys: &Sys,
     fam: Family,
@@ -745,6 +922,116 @@ pub fn report_only(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a dump with --exclude-disk or --only-disk can't leave out, as
+    /// the running system sees it: a ZFS root on GELI (bsdinstall's
+    /// encrypted Auto (ZFS): zroot on ada0p4.eli, swap on ada0p2.eli),
+    /// /var on a gmirror over ada2 and ada3, /home by its diskid name on
+    /// ada4.  ada1 holds a pool also named zroot, not imported: it is no
+    /// reason to keep ada1.
+    #[test]
+    fn needed_through_geom_and_imported_pools() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let t = crate::testutil::Tree::new("fbsd-needed");
+        let mut img = vec![0u8; 8 << 20];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "11111111-2222-4333-8444-555555555555",
+                parts: vec![(
+                    "516e7cba-6ecf-11d6-8ff8-00022d09712b",
+                    "11111111-2222-4333-8444-000000000001",
+                    2048,
+                    14335,
+                    0,
+                    "",
+                )],
+            },
+        );
+        let cfg = crate::json::parse(
+            r#"{"version": 5000, "name": "zroot", "state": 0, "txg": 4, "pool_guid": 4242, "top_guid": 1, "guid": 1, "vdev_children": 1,
+                "vdev_tree": {"type": "disk", "id": 0, "guid": 1, "path": "/dev/ada1p1", "whole_disk": 0, "ashift": 12}}"#,
+        )
+        .unwrap();
+        let label = probe::zfs::pack::vdev(6 << 20, &cfg);
+        img[2048 * 512..2048 * 512 + label.len()].copy_from_slice(&label);
+        t.file("/dev/ada1", &img);
+        let disk = |n: &str, bytes: usize, ident: &str| {
+            format!("{n}\n\t512         \t# sectorsize\n\t{bytes}     \t# mediasize in bytes\n\t{ident}  \t# Disk ident.\n")
+        };
+        let mut r = crate::sys::FakeRunner::default().with("sysctl -n kern.disks", "ada0 ada1 ada2 ada3 ada4");
+        for (i, n) in ["ada0", "ada1", "ada2", "ada3", "ada4"].iter().enumerate() {
+            r = r.with(&format!("diskinfo -v {n}"), &disk(n, 8 << 20, &format!("S{i}")));
+        }
+        let r = r
+            .with(
+                "sysctl -n kern.geom.conftxt",
+                concat!(
+                    "0 DISK ada0 21474836480 512 hd 16 sc 63\n",
+                    "1 PART ada0p4 19327352832 512 i 4 o 2148532224 ty freebsd-zfs xs GPT\n",
+                    "2 ELI ada0p4.eli 19327352832 4096\n",
+                    "1 PART ada0p2 2147483648 512 i 2 o 1048576 ty freebsd-swap xs GPT\n",
+                    "2 ELI ada0p2.eli 2147483648 4096\n",
+                    "0 DISK ada1 8388608 512 hd 16 sc 63\n",
+                    "1 PART ada1p1 6291456 512 i 1 o 1048576 ty freebsd-zfs xs GPT\n",
+                    "0 DISK ada2 8388608 512 hd 16 sc 63\n",
+                    "1 MIRROR mirror/gm0 8388096 512\n",
+                    "2 PART mirror/gm0p1 7340032 512 i 1 o 1048576 ty freebsd-ufs xs GPT\n",
+                    "0 DISK ada3 8388608 512 hd 16 sc 63\n",
+                    "1 MIRROR mirror/gm0 8388096 512\n",
+                    "2 PART mirror/gm0p1 7340032 512 i 1 o 1048576 ty freebsd-ufs xs GPT\n",
+                    "0 DISK ada4 8388608 512 hd 16 sc 63\n",
+                    "1 LABEL diskid/DISK-S4 8388608 512 i 0 o 0\n",
+                    "2 PART diskid/DISK-S4p1 7340032 512 i 1 o 1048576 ty freebsd-ufs xs GPT\n",
+                ),
+            )
+            .with(
+                "mount -p",
+                "zroot/ROOT/default\t/\tzfs\trw\t0 0\nzroot/var/log\t/var/log\tzfs\trw\t0 0\n/dev/mirror/gm0p1\t/var\tufs\trw\t2 2\n/dev/diskid/DISK-S4p1\t/home\tufs\trw\t2 2\n",
+            )
+            .with(
+                "zpool status -P",
+                "  pool: zroot\n state: ONLINE\nconfig:\n\n\tNAME                STATE\n\tzroot               ONLINE\n\t  /dev/ada0p4.eli   ONLINE\n\nerrors: No known data errors\n",
+            )
+            .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/ada0p2.eli     2097152 0\n");
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            needed_by_system(&sys, &v(&["ada0", "ada1", "ada2", "ada3", "ada4"]), true),
+            vec![
+                ("ada0".to_string(), "/ is on ZFS pool zroot, which has its vdev /dev/ada0p4.eli there".to_string()),
+                ("ada2".to_string(), "/var is mounted from mirror/gm0p1".to_string()),
+                ("ada3".to_string(), "/var is mounted from mirror/gm0p1".to_string()),
+                ("ada4".to_string(), "/home is mounted from diskid/DISK-S4p1".to_string()),
+            ]
+        );
+        // --exclude-disk ada0 is refused; by serial too.
+        for x in ["ada0", "S0", "/dev/ada0"] {
+            let e = choose_disks(&sys, &[], &v(&[x])).unwrap_err();
+            assert!(e.starts_with("--exclude-disk ada0: the system being dumped needs this disk (/ is on ZFS pool zroot"), "{x}: {e}");
+        }
+        // ada1, its not-imported zroot no matter, can be left out either way.
+        assert_eq!(
+            choose_disks(&sys, &v(&["ada0", "ada2", "ada3", "ada4"]), &[]),
+            Ok((v(&["ada0", "ada2", "ada3", "ada4"]), vec![]))
+        );
+        assert_eq!(
+            choose_disks(&sys, &[], &v(&["ada1"])),
+            Ok((v(&["ada0", "ada2", "ada3", "ada4"]), v(&["ada1"])))
+        );
+        // A gmirror's disk, either of them.
+        let e = choose_disks(&sys, &v(&["ada0", "ada2", "ada4"]), &[]).unwrap_err();
+        assert!(e.starts_with("--only-disk leaves out ada3, which the system being dumped needs (/var is mounted from mirror/gm0p1)"), "{e}");
+        assert_eq!(
+            geom_disks("0 DISK ada2 1 512\n1 MIRROR mirror/gm0 1 512\n0 DISK ada3 1 512\n1 MIRROR mirror/gm0 1 512\n0 MD md0 1 512\n1 PART md0p1 1 512\n"),
+            vec![
+                ("ada2".to_string(), v(&["ada2"])),
+                ("mirror/gm0".to_string(), v(&["ada2", "ada3"])),
+                ("ada3".to_string(), v(&["ada3"])),
+            ]
+        );
+    }
 
     #[test]
     fn tunefs_and_newfs() {

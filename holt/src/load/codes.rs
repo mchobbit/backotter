@@ -73,6 +73,9 @@ codes! {
         FittedOtherPct => "fitted_other_pct",
         EraseNotTarget => "erase_not_target",
         DuplicateVg => "duplicate_vg",
+        TargetBystander => "target_bystander",
+        EraseBystander => "erase_bystander",
+        BystanderTouched => "bystander_touched",
         PoolLeftOut => "pool_left_out",
         WedgeClash => "wedge_clash",
         LayoutInconsistent => "layout_inconsistent",
@@ -126,6 +129,7 @@ codes! {
         KernelMountUnchecked => "kernel_mount_unchecked",
         RawImagesUnchecked => "raw_images_unchecked",
         DuplicateName => "duplicate_name",
+        Bystanders => "bystanders",
         Other => "other",
     }
 }
@@ -143,16 +147,18 @@ pub enum RefusalCode {
     BackupDrive,
     ReadOnly,
     SectorSize,
+    Bystander,
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::BootDisk,
         Self::RunningRoot,
         Self::InUse,
         Self::BackupDrive,
         Self::ReadOnly,
         Self::SectorSize,
+        Self::Bystander,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -163,6 +169,7 @@ impl RefusalCode {
             Self::BackupDrive => "backup_drive",
             Self::ReadOnly => "read_only",
             Self::SectorSize => "sector_size",
+            Self::Bystander => "bystander",
         }
     }
 }

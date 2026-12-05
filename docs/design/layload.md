@@ -659,6 +659,7 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--accept-empty VG/LV]... [--no-inactive-bes]
             [--no-nvram] [--removable]
             [--leave-out-disk SRC]...
+            [--only-disk DISK]... [--exclude-disk DISK]...
             [--repo REPO [--password-file FILE] [--snapshot ID]
              [--archiver PROGRAM]]
 ```
@@ -694,6 +695,21 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   not the system's and not in the backup (an SD card), gets no target and
   isn't made; a target that is that disk is refused.  Without it such a disk
   is a plan problem, which names the flag.  Each stage needs the same.
+- `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
+  attached here, unlike `--leave-out-disk`, which names one in the layout:
+  `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
+  (the rescue stick, a backup drive).  Every other disk `--only-disk`
+  doesn't name, and every one `--exclude-disk` names, is a bystander: never
+  a target, even when its WWID or serial is a source disk's, and never
+  written; a `--map` to one or an `--erase` of one is a problem
+  (`target_bystander`, `erase_bystander`), and so is a layout whose making
+  would touch one where load's commands can't be kept off it
+  (`bystander_touched`: a node the layout makes already there on one, a
+  Proxmox ESP's volume ID on one).  DISK is a kernel name, a /dev path, a
+  /dev/disk/by-* link or the disk's serial; a partition, no such disk, a
+  serial of none or of two, or one disk in both lists is refused (exit 2).
+  `plan` and `status` list the bystanders.  `dump` takes both flags too.
+  Each stage needs the same.
 - `--no-inactive-bes` (illumos layouts only; at every stage): the boot
   environments that weren't booted come back empty, not as full copies, and
   the booted one is the bootfs (openindiana.md, FO3).

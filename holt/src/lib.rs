@@ -17,6 +17,7 @@ pub mod bytes;
 // D9 (RustAudit1): the parsers fed truncated and bit-flipped samples.
 #[cfg(test)]
 mod d9;
+pub mod disksel;
 pub(crate) mod efi;
 pub mod fatfs;
 pub mod json;
@@ -86,16 +87,67 @@ pub fn dump(sys: &sys::Sys) -> Result<json::Value, String> {
 /// `bko-holt dump --only-disk`: as `dump`, leaving out every whole disk not
 /// in `only` (none left out when it's empty).
 pub fn dump_only(sys: &sys::Sys, only: &[String]) -> Result<json::Value, String> {
-    dump_with(sys, only, &luksheader::Options::default())
+    let disks = DiskChoice {
+        only: only.to_vec(),
+        exclude: Vec::new(),
+    };
+    dump_with(sys, &disks, &luksheader::Options::default())
 }
 
-/// `bko-holt dump` with --keep-luks-header and --luks-header-dir
-/// (`crate::luksheader`).
-pub fn dump_with(
+/// The disks `bko-holt dump` keeps (`choose_disks`): `only`, the whole
+/// disks kept (empty: every disk), and `exclude`, --exclude-disk's own, as
+/// kernel names.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiskChoice {
+    pub only: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+/// `bko-holt dump --only-disk ONLY --exclude-disk EXCLUDE`: the disks the
+/// dump keeps, as `dump_with` takes them (`DiskChoice`), every form of a
+/// disk's name resolved to its kernel name (`disksel`).  Err: the exit
+/// status (2, bad arguments: a name that is no whole disk here, a
+/// partition, a disk the system needs; 3 off Linux and FreeBSD, as
+/// `dump_with` refuses --only-disk) and why.
+///
+/// # Errors
+///
+/// As above: the exit status and the message.
+pub fn choose_disks(
     sys: &sys::Sys,
     only: &[String],
+    exclude: &[String],
+) -> Result<DiskChoice, (u8, String)> {
+    if only.is_empty() && exclude.is_empty() {
+        return Ok(DiskChoice::default());
+    }
+    let r = match other::Family::current() {
+        Some(other::Family::FreeBsd) => other::freebsd::choose_disks(sys, only, exclude),
+        Some(_) => {
+            return Err((
+                3,
+                "--only-disk and --exclude-disk work on Linux and FreeBSD only".to_string(),
+            ));
+        }
+        None => report::choose_disks(sys, only, exclude),
+    };
+    r.map(|(only, exclude)| DiskChoice { only, exclude })
+        .map_err(|e| (2, e))
+}
+
+/// `bko-holt dump` of DISKS (`choose_disks`), with --keep-luks-header and
+/// --luks-header-dir (`crate::luksheader`).
+///
+/// # Errors
+///
+/// Why the system can't be dumped: --only-disk off Linux and FreeBSD, an
+/// unsupported system, or what the report found a backup can't follow.
+pub fn dump_with(
+    sys: &sys::Sys,
+    disks: &DiskChoice,
     luks: &luksheader::Options,
 ) -> Result<json::Value, String> {
+    let only = disks.only.as_slice();
     if let Some(fam) = other::Family::current() {
         if !only.is_empty() && fam != other::Family::FreeBsd {
             return Err("--only-disk works on Linux and FreeBSD only".to_string());
@@ -105,7 +157,7 @@ pub fn dump_with(
     let os = osrel::read(sys);
     osrel::check_supported(os.as_ref())?;
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
-    let v = report::build_with(sys, os.as_ref(), &timestamp(), only, luks);
+    let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks);
     // What the report found that a backup can't follow (Solus's ESP, not
     // mounted: report::refusal).
     match snapcore::refusal(&v)

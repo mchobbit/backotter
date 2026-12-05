@@ -774,6 +774,7 @@ fn json_is_refused_on_dump_and_report_bug() {
     for f in [
         "--disk",
         "--only-disk",
+        "--exclude-disk",
         "--keep-luks-header",
         "--luks-header-dir",
         "--sysroot",

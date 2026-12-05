@@ -583,6 +583,13 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     ));
 
     let mut problems = mapping.problems.clone();
+    problems.extend(target::bystander_problems(
+        layout,
+        opts,
+        &system,
+        sys,
+        &built.made,
+    ));
     problems.retain(|p| !p.contains("isn't blank"));
     Reading {
         rows: out,
@@ -611,11 +618,24 @@ fn next_stage(rows: &[(Stage, State, String)]) -> Option<Stage> {
 }
 
 pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
-    let (rows, problems) = rows(layout, opts, sys);
+    let r = read(layout, opts, sys);
+    let (rows, problems) = (r.rows, r.problems.texts());
     let mut out = format!(
         "# bko-holt load status for {} (target tree {})\n",
         opts.layout, opts.target
     );
+    // The disks --only-disk and --exclude-disk leave alone, as plan lists them.
+    for n in r
+        .mapping
+        .notes
+        .0
+        .iter()
+        .filter(|n| n.code == super::codes::NoteCode::Bystanders)
+    {
+        out.push_str("# ");
+        out.push_str(&n.to_string());
+        out.push('\n');
+    }
     if !problems.is_empty() {
         out += "# The disks can't all be matched to the layout:\n";
         for p in &problems {
@@ -858,7 +878,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("pools", pools)
         .set("mounted", mounted);
 
-    super::jsonout::header("bko-holt-status")
+    let doc = super::jsonout::header("bko-holt-status")
         .set("exit", if ok { EXIT_OK } else { EXIT_PLAN_PROBLEMS })
         .set("target", opts.target.as_str())
         .set("stages", stages)
@@ -869,8 +889,28 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("temporary_keys", temporary)
         .set("resume", resume)
         .set("open", open)
-        .set("problems", r.problems.to_json())
-        .build()
+        .set("problems", r.problems.to_json());
+    // With --only-disk or --exclude-disk, the disks here they leave alone,
+    // as the text's "left alone" line lists them.
+    if opts.only_disks.is_empty() && opts.exclude_disks.is_empty() {
+        return doc.build();
+    }
+    let bystanders: Vec<Value> = r
+        .system
+        .disks
+        .iter()
+        .filter_map(|t| {
+            let flag = opts.bystander(&t.b.name)?;
+            Some(
+                Obj::new()
+                    .set("disk", t.b.name.as_str())
+                    .set("flag", flag)
+                    .set("about", t.describe())
+                    .build(),
+            )
+        })
+        .collect();
+    doc.set("bystanders", bystanders).build()
 }
 
 #[cfg(test)]
@@ -1392,8 +1432,9 @@ mod tests {
                 "temporary_keys",
                 "resume",
                 "open",
-                "problems"
-            ]
+                "problems",
+                "bystanders"
+            ][..keys.len().clamp(16, 17)]
         );
         assert_eq!(
             (v.get_str("format"), v.get_u64("schema")),

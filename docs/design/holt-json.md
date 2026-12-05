@@ -407,6 +407,17 @@ keeps today's behaviour.
   coded `other`, not passed by bko-rescue yet, named by the problem's text.
 - `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
   its notes and problems are coded `other`, and bko-rescue doesn't pass it yet.
+- `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05; dump has both
+  too) name disks attached here, not the layout's (that is
+  `--leave-out-disk`): a kernel name, a /dev path, a /dev/disk/by-* link or
+  a serial, resolved to the kernel name before anything else (a partition,
+  no such disk, a serial of none or of two, a disk in both lists: exit 2,
+  `bad_args`).  A disk `--exclude-disk` names or `--only-disk` doesn't is a
+  bystander: never a target (the identity default passes it by), never
+  written.  Their problems are `target_bystander`, `erase_bystander` and
+  `bystander_touched`, their note `bystanders` (the plan document's
+  `notes`; the status document's own `bystanders` field); bko-rescue
+  doesn't pass them yet.
 
 ### Standard input, output and error
 
@@ -716,7 +727,8 @@ Field by field:
   `boot_disk` (the stick), `running_root`, `in_use` (mounted or swap, so
   refused even with `--erase`), `backup_drive` (holds the mount the
   local `--repo` is under: new, a special case of `in_use` with its own
-  words), `read_only`, `sector_size` (against every source disk).  A held
+  words), `read_only`, `sector_size` (against every source disk),
+  `bystander` (`--only-disk` doesn't name it, or `--exclude-disk` does).  A held
   disk or one that isn't blank isn't refused: `erase_needed` says choosing
   it means `--erase`.  Under J19 that is every disk that isn't blank and
   has no record, `ours` included.  `sizes` has one verdict per used source disk, so
@@ -851,6 +863,12 @@ names resolve): `status::rows`, structured.
 - `problems`: the mapping problems status reports today (not-blank left
   out, as now); with any, exit 4 and `stages` empty, as text mode prints
   no rows.
+- `bystanders` (2026-12-05; only with `--only-disk` or `--exclude-disk`,
+  absent otherwise): the disks attached here those flags leave alone, as
+  text mode's "left alone" line lists them: `{disk, flag, about}`, the
+  kernel name, the flag that leaves it alone (`--only-disk`: not named by
+  it; `--exclude-disk`: named), and `TargetDisk::describe` ("/dev/vdc
+  (64 MiB, QEMU HARDDISK, serial SRC-ZFS)").
 - Restore's row (J10): under `--json`, `done` only when the tree shows it
   as today (fstab and os-release, or the family's marker) **and**
   `restore.done` is there; with the tree's files and no mark it is
@@ -1418,6 +1436,9 @@ lists every one.
 | `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage) | `disk`, `target`, `partition`, `bytes` | the same `--fit-largest` as before, or `--erase` to start again |
 | `erase_not_target` | target.rs `map_disks` | `target` | internal |
 | `duplicate_vg` | target.rs `map_disks` | `vg`, `dev`, `disks` | disconnect that disk, or the shell |
+| `target_bystander` | target.rs `map_disks`: `--map SRC=DST` with DST a disk `--exclude-disk` names or `--only-disk` doesn't (a bystander, never a target) | `disk`, `target`, `flag` (`--exclude-disk` or `--only-disk`) | another disk, or other flags |
+| `erase_bystander` | target.rs `map_disks`: `--erase` of a bystander | `target`, `flag` | internal |
+| `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`; OpenBSD's `DUID.a`, by the disklabel UID of a bystander or of a softraid volume on one) is there already on a bystander, or a Proxmox ESP's volume ID is on one (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the bystander), `flag`, `dev` | disconnect that disk, or the shell |
 | `pool_left_out` | target.rs `left_out_pool_problems` | `disk`, `pool` | another disk |
 | `wedge_clash` | other/load.rs | `disk`, `target` | the shell |
 | `layout_inconsistent` | sizes.rs | `dev` | report |
@@ -1471,7 +1492,9 @@ ask for the password, so `raw_image_missing` wasn't checked),
 that more than one filesystem, LUKS header, swap area or partition held on
 the source, the dump's `ambiguous`; the text says which of them the
 mapped disks restore and, where two or more keep the name, suggests
-renaming one), and `other`.  Done's
+renaming one), `bystanders` (`disks`: the disks attached here that
+`--only-disk` and `--exclude-disk` leave alone, never a target and never
+written; plan and status list them), and `other`.  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

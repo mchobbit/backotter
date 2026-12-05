@@ -117,7 +117,7 @@ LOG=/dev/null STEP=to-stick INTERNAL_SERIAL=X
 say() {{ printf '%s\\n' "$*"; }}
 die() {{ say "STOPPED: $*"; exit 1; }}
 internal_disk() {{ echo nvme0n1; }}
-disk_of() {{ echo sdz; }}
+disk_of() {{ case $1 in /dev/sdy*) echo sdy ;; *) echo sdz ;; esac; }}
 """)
         (t / "sys/firmware/efi/efivars").mkdir(parents=True)
         (t / "sys/class/block/sdz2").mkdir(parents=True)
@@ -127,10 +127,21 @@ disk_of() {{ echo sdz; }}
         self.part.mkdir(parents=True)
         (self.part / "settings.toml").write_text("")
         (t / "tmp").mkdir()
-        exe(b / "blkid", '#!/bin/sh\n[ "$*" = "-L BACKOTTER" ] && echo /dev/sdz3\n')
+        # Every BACKOTTER partition: the stick's, and another stick's when a test
+        # writes {t}/second-stick.
+        exe(b / "blkid", f"""#!/bin/sh
+[ "$*" = "-c /dev/null -o device -t LABEL=BACKOTTER" ] || exit 2
+echo /dev/sdz3
+[ ! -e {t}/second-stick ] || echo /dev/sdy3
+""")
         exe(b / "lsblk", """#!/bin/sh
 case "$*" in
 "-dno TRAN /dev/sdz") echo usb ;;
+"-dno MODEL /dev/sdz") echo "SanDisk Ultra  " ;;
+"-dno SERIAL /dev/sdz") echo " STICKZ " ;;
+"-dno MODEL /dev/sdy") echo "Kingston DT" ;;
+"-dno SERIAL /dev/sdy") echo STICKY ;;
+"-dno TRAN /dev/sdy") echo usb ;;
 "-lnpo NAME,FSTYPE,LABEL /dev/sdz") printf '/dev/sdz1 iso9660 BKO\\n/dev/sdz2 vfat ESP\\n/dev/sdz3 vfat BACKOTTER\\n' ;;
 *) exit 1 ;;
 esac
@@ -241,6 +252,33 @@ class ToStick(StickFakes):
         self.assertIn("--bootnext 0002", calls)
         self.assertIn("rebooting into the stick", r.stdout)
         self.assert_clean()
+
+    def test_two_sticks_stop_naming_both(self):
+        self.stick_keys()
+        (self.t / "second-stick").touch()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("2 BackOtter sticks are plugged in: /dev/sdz (SanDisk Ultra, serial STICKZ) holding /dev/sdz3, "
+                      "/dev/sdy (Kingston DT, serial STICKY) holding /dev/sdy3.  Unplug all but the rescue stick", r.stdout)
+        self.assertEqual(self.efi_calls(), "")
+        self.assertEqual(self.mounts(), [])
+        self.assert_no_temp()
+
+    def test_two_sticks_stick_serial_picks_one(self):
+        self.stick_keys()
+        (self.t / "second-stick").touch()
+        r = self.run_it(STICK_SERIAL="STICKZ")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--create --disk /dev/sdz --part 2", self.efi_calls())
+        self.assert_clean()
+
+    def test_stick_serial_matching_none_stops(self):
+        self.stick_keys()
+        r = self.run_it(STICK_SERIAL="NOSUCH")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("none of the BackOtter sticks plugged in has serial NOSUCH (bs1.conf's STICK_SERIAL): "
+                      "/dev/sdz (SanDisk Ultra, serial STICKZ) holding /dev/sdz3", r.stdout)
+        self.assertEqual(self.efi_calls(), "")
 
     def test_windows_line_ends_and_comments_count(self):
         pub = (self.ctl / "id_ed25519.pub").read_text().strip()

@@ -217,9 +217,34 @@ fi
 if [[ ${BS1_EFI:-} == efivarfs ]] || ! command -v efibootmgr >/dev/null; then via=efivarfs; else via=efibootmgr; fi
 findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || die "can't reach the firmware's variables"
 
-# The stick is what holds the BACKOTTER configuration partition.
-config=$(blkid -L BACKOTTER) || die "no stick here: nothing is labelled BACKOTTER"
-disk=$(disk_of "$config")
+# The stick is what holds the BACKOTTER configuration partition: the only
+# disk that has one, or the one whose serial is STICK_SERIAL when bs1.conf
+# names it.  With two BackOtter sticks plugged in, BootNext could name the
+# wrong one (docs/design/ro-boot.md, "Two sticks").
+# stick_words DISK: how the user tells a disk apart, for "unplug ...".
+stick_words() {
+    local model serial
+    model=$(lsblk -dno MODEL "/dev/$1" 2>/dev/null | sed 's/ *$//')
+    serial=$(lsblk -dno SERIAL "/dev/$1" 2>/dev/null | tr -d ' ')
+    echo "/dev/$1 (${model:-no model}, serial ${serial:-none})"
+}
+configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
+[[ -n $configs ]] || die "no stick here: nothing is labelled BACKOTTER"
+config='' disk='' n=0 list='' all=''
+while read -r c; do
+    [[ -n $c ]] || continue
+    d=$(disk_of "$c")
+    w="$(stick_words "${d:-?}") holding $c"
+    all="${all:+$all, }$w"
+    if [[ -n ${STICK_SERIAL:-} ]]; then
+        [[ -n $d && $(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | tr -d ' ') == "$STICK_SERIAL" ]] || continue
+    fi
+    n=$((n + 1))
+    list="${list:+$list, }$w"
+    config=$c disk=$d
+done <<<"$configs"
+[[ -z ${STICK_SERIAL:-} || $n -gt 0 ]] || die "none of the BackOtter sticks plugged in has serial $STICK_SERIAL (bs1.conf's STICK_SERIAL): $all"
+[[ $n -eq 1 ]] || die "$n BackOtter sticks are plugged in: $list.  Unplug all but the rescue stick (BootNext would name one of them), and run this again"
 [[ -n $disk && $(lsblk -dno TRAN "/dev/$disk") == usb ]] || die "BACKOTTER is on $config, which isn't a USB disk"
 internal=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
 [[ $disk != "$internal" ]] || die "the stick can't be the internal disk"

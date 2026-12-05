@@ -107,7 +107,10 @@ where the drive has `backshot1/keys/` from `stage`, unless the first holds the
 controller's key and the second is the pinned host key (`ssh-keygen -y`;
 without `ssh-keygen` that comparison is skipped, and it says so).  A
 reflashed stick without its keys cost two 7-min waits before this
-(2026-11-21).
+(2026-11-21).  Before that, it stops if more than one disk has a BACKOTTER
+partition (two BackOtter sticks plugged in: BootNext could name the wrong
+one), naming each by /dev name, model and serial; `STICK_SERIAL` in bs1.conf,
+where set, picks the stick by its serial instead.
 
 If that doesn't work, the laptop comes back up as it was, and the person boots the
 stick by hand, then runs `find-rescue`.  It needs a UEFI system.  Where

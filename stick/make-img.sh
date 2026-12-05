@@ -36,9 +36,10 @@
 #   - boots only from the stick the firmware chose, when two are plugged in
 #     (docs/design/ro-boot.md, "Two sticks"): each build has its own casper
 #     UUID (the marker's image_id, in /.disk/casper-uuid-generic and the
-#     initrd's conf/uuid.conf) and GPT disk GUID (the image_id too); the EFI
-#     partition gets a boot/grub/grub.cfg that roots GRUB on its own stick;
-#     and the menu passes casper that stick's partition 1 (live-media=)
+#     initrd's conf/uuid.conf), GPT disk GUID (the image_id too) and ISO 9660
+#     UUID (the build time); the EFI partition gets a boot/grub/grub.cfg that
+#     roots GRUB on its own stick; and the menu passes casper the partition
+#     GRUB rooted on, that stick's partition 1 (live-media=)
 # The boot setup (BIOS and UEFI El Torito images, hybrid MBR/GPT, the appended
 # EFI partition) is replayed from SOURCE_ISO, so the signed shim and GRUB
 # still boot with Secure Boot on.  The EFI partition's only change is that
@@ -169,11 +170,15 @@ image_id=$(python3 "$(dirname "$0")/marker.py" --platform "$PLATFORM" --base-os 
 # initrd's, the same on every build until now.  So:
 #   - the EFI partition gets boot/grub/grub.cfg (ESP_CFG), which roots GRUB
 #     on its own stick's ISO 9660 and reads that one's grub.cfg;
-#   - the menu (PIN_CFG) checks that $root is on $cmdpath's disk, hands over
-#     to that disk's grub.cfg if it isn't (the other stick's GRUB searched and
-#     found this one), and gives casper live-media= with partition 1's
-#     PARTUUID, and live-media-timeout=, both read by casper's find_livefs;
+#   - the menu (PIN_CFG) checks that $root is on the booted disk (ESP_CFG's
+#     bko_boot_disk under UEFI; $root itself under BIOS, where GRUB doesn't
+#     search), and if so gives casper live-media= with the PARTUUID of the
+#     partition it rooted on, and live-media-timeout=, both read by casper's
+#     find_livefs.  An older stick's GRUB that found this menu on another
+#     stick gets no live-media=, and bko-stick-lib refuses;
 #   - each build has its own casper UUID and GPT disk GUID: the image_id.
+#     Sticks written from one IMG share their PARTUUIDs until
+#     bko-stick-backup's first run gives the stick new ones (sgdisk -G).
 # Under Secure Boot GRUB loads no module from disk; regexp, probe, part_gpt
 # and test are in Ubuntu's signed grubx64.efi (checked on 26.10's).  BIOS
 # GRUB loads them from the ISO's boot/grub/i386-pc.  Anything missing, and
@@ -181,39 +186,41 @@ image_id=$(python3 "$(dirname "$0")/marker.py" --platform "$PLATFORM" --base-os 
 LIVE_MEDIA_TIMEOUT=30   # casper's tries (about a second each) before it looks at other disks
 IFS= read -r -d '' PIN_CFG <<'EOF' || true
 # Which stick boots (docs/design/ro-boot.md, "Two sticks"): the one this GRUB
-# was loaded from, $cmdpath's disk.  If $root is on another disk, GRUB's own
-# search found that one's ISO 9660 and this is its menu: hand over to the
-# booted disk's, once.  Then casper is told the booted disk's partition 1,
-# which it mounts at /cdrom.  Anything missing: no live-media=, as before.
+# was loaded from.  Under UEFI the EFI partition's grub.cfg (ESP_CFG) names
+# that disk, bko_boot_disk; Ubuntu's GRUB leaves $cmdpath empty.  Under BIOS
+# GRUB doesn't search: $root is on the disk the BIOS booted.  When $root is
+# on that disk, casper is told the GPT partition GRUB rooted on (or, rooted
+# on the whole disk, partition 1 if that holds this image), which it mounts
+# at /cdrom.  Otherwise (an older stick's GRUB, which searched every disk and
+# found this menu on another stick): no live-media=, so that bko-stick-lib
+# can tell the system may be running from either.
 insmod regexp
 insmod probe
 insmod part_gpt
 set bko_media=
 set bko_disk=
 set bko_root_disk=
-regexp --set=1:bko_disk '^\(([^,)]+)' "$cmdpath"
+set bko_pin=
+set bko_part_uuid=
+if [ -n "$bko_boot_disk" ]; then
+    set bko_disk="$bko_boot_disk"
+else
+    regexp --set=1:bko_disk '^\(([^,)]+)' "$cmdpath"
+fi
 regexp --set=1:bko_root_disk '^([^,]+)' "$root"
-if [ -z "$bko_disk" ]; then
+if [ -z "$bko_disk" -a "$grub_platform" = "pc" ]; then
     set bko_disk="$bko_root_disk"
 fi
-if [ "$bko_disk" != "$bko_root_disk" -a -z "$bko_handed_over" ]; then
-    set bko_handed_over=1
-    export bko_handed_over
-    set bko_to=
-    if [ -e "($bko_disk,gpt1)/.disk/backotter.json" ]; then
-        set bko_to="$bko_disk,gpt1"
-    elif [ -e "($bko_disk)/.disk/backotter.json" ]; then
-        set bko_to="$bko_disk"
+if [ -n "$bko_disk" -a "$bko_disk" = "$bko_root_disk" ]; then
+    if regexp '^hd[0-9]+,gpt[0-9]+$' "$root"; then
+        set bko_pin="$root"
+    elif regexp '^hd[0-9]+$' "$bko_disk"; then
+        if [ -e "($bko_disk,gpt1)/.disk/backotter.json" ]; then
+            set bko_pin="$bko_disk,gpt1"
+        fi
     fi
-    if [ -n "$bko_to" ]; then
-        set root="$bko_to"
-        set prefix="($bko_to)/boot/grub"
-        configfile "$prefix/grub.cfg"
-    fi
-fi
-if [ "$bko_disk" = "$bko_root_disk" ]; then
-    if regexp '^hd[0-9]+$' "$bko_disk"; then
-        if probe --set=bko_part_uuid --part-uuid "($bko_disk,gpt1)"; then
+    if [ -n "$bko_pin" ]; then
+        if probe --set=bko_part_uuid --part-uuid "($bko_pin)"; then
             if regexp '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "$bko_part_uuid"; then
                 set bko_media="live-media=/dev/disk/by-partuuid/$bko_part_uuid live-media-timeout=@TIMEOUT@"
             fi
@@ -226,11 +233,15 @@ EOF
 PIN_CFG=${PIN_CFG//@TIMEOUT@/$LIVE_MEDIA_TIMEOUT}
 IFS= read -r -d '' ESP_CFG <<'EOF' || true
 # BackOtter (docs/design/ro-boot.md, "Two sticks").  GRUB reads this from the
-# EFI partition it was loaded from, so from the stick the firmware booted,
+# EFI partition it was loaded from, $root, on the stick the firmware booted,
 # instead of searching every disk for /.disk/info: root it on the same
-# stick's ISO 9660 and read that one's grub.cfg.
+# stick's ISO 9660, read that one's grub.cfg, and tell it the disk
+# (bko_boot_disk).  If this stick has none, search as the stock config does;
+# if that finds nothing either, $root is still this partition: read
+# $cmdpath/grub.cfg as the stock config would, never this file again.
+set bko_esp="$root"
 set bko_esp_disk=
-regexp --set=1:bko_esp_disk '^\(([^,)]+)' "$cmdpath"
+regexp --set=1:bko_esp_disk '^([^,]+)' "$root"
 if [ -z "$bko_esp_disk" ]; then
     regexp --set=1:bko_esp_disk '^\(([^,)]+)' "$prefix"
 fi
@@ -244,11 +255,17 @@ if [ -n "$bko_esp_disk" ]; then
 fi
 if [ -n "$bko_esp_root" ]; then
     set root="$bko_esp_root"
+    set bko_boot_disk="$bko_esp_disk"
+    export bko_boot_disk
 elif ! search --file --set=root /.disk/info; then
     search --file --set=root /.disk/mini-info
 fi
-set prefix=($root)/boot/grub
-source "$prefix/grub.cfg"
+if [ "$root" != "$bko_esp" ]; then
+    set prefix=($root)/boot/grub
+    source "$prefix/grub.cfg"
+elif [ -e "$cmdpath/grub.cfg" ]; then
+    source "$cmdpath/grub.cfg"
+fi
 EOF
 
 entry() {   # entry TITLE EXTRA_KERNEL_ARGS
@@ -483,6 +500,14 @@ mapfile -t casper_uuids < <(xorriso -indev "$SOURCE_ISO" -find /.disk -name 'cas
 [[ ${#casper_uuids[@]} -eq 1 && ${casper_uuids[0]} == "'/.disk/casper-uuid-generic'" ]] ||
     die "$SOURCE_ISO has ${casper_uuids[*]:-no .disk/casper-uuid*}, not just /.disk/casper-uuid-generic: see docs/design/ro-boot.md, \"Two sticks\""
 echo "$image_id" >"$work/casper-uuid"
+# The ISO 9660's own UUID (its volume dates, which blkid and GRUB read as one)
+# was the stock ISO's on every build.  casper skips a medium whose UUID it has
+# tried (check_dev's $tried): an older stick booted beside a newer one found
+# no live file system, and casper's search after live-media-timeout= would
+# have shut the booted stick out the same way.  This build's own: the time,
+# and two digits of the image_id.
+vol_uuid=$(date -u +%Y%m%d%H%M%S)$(printf '%02d' $((16#${image_id:0:2} % 100)))
+[[ $vol_uuid =~ ^[0-9]{16}$ ]] || die "can't make a volume UUID ($vol_uuid)"
 
 # md5sum.txt lists every file in the ISO9660 file system: drop the removed
 # ones, then set the lines for the replaced and added ones.
@@ -518,6 +543,7 @@ xorriso -indev "$SOURCE_ISO" -outdev "$OUT_IMG" \
     -map "$work/md5sum.txt" /md5sum.txt \
     -boot_image any replay "${boot_extra[@]}" \
     -boot_image any gpt_disk_guid="$image_id" \
+    -volume_date uuid "$vol_uuid" \
     -append_partition 2 "$esp_type" "$work/esp.img" \
     -append_partition "$CONFIG_PART" "$BASIC_DATA_GUID" "$work/config.img" 2>"$work/xorriso.log" ||
     { cat "$work/xorriso.log" >&2; die "xorriso failed"; }
@@ -534,5 +560,8 @@ dd if="$OUT_IMG" bs=512 skip="$out_first" count=$((out_last - out_first + 1)) st
 guid=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]).bytes_le.hex())' "$image_id")
 grep -qE "^GPT disk GUID +: +$guid\$" "$work/boot.out" ||
     die "$OUT_IMG's GPT disk GUID isn't the image_id ($image_id): $(grep -E '^GPT disk GUID' "$work/boot.out")"
+want="${vol_uuid:0:4}-${vol_uuid:4:2}-${vol_uuid:6:2}-${vol_uuid:8:2}-${vol_uuid:10:2}-${vol_uuid:12:2}-${vol_uuid:14:2}"
+got=$(blkid -p -o value -s UUID "$OUT_IMG" 2>/dev/null || /sbin/blkid -p -o value -s UUID "$OUT_IMG" 2>/dev/null)
+[[ $got == "$want" ]] || die "$OUT_IMG's ISO 9660 UUID is ${got:-unreadable}, not $want"
 
 echo "Wrote $OUT_IMG ($(du -h "$OUT_IMG" | cut -f1)), image $image_id"

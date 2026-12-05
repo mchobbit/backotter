@@ -332,6 +332,16 @@ mdir -b -i "$work/esp.img" ::/EFI/boot 2>/dev/null | grep -qiE '/boot(x64|aa64)\
 ! mdir -i "$work/esp.img" ::/boot >/dev/null 2>&1 ||
     die "$SOURCE_ISO's EFI partition already has a /boot: a new ISO layout?  See docs/design/ro-boot.md, \"Two sticks\""
 printf '%s' "$ESP_CFG" >"$work/esp-grub.cfg"
+# GRUB's own parser on both configs: a syntax error would only show at boot,
+# as a GRUB prompt.  grub-common has it; a host without it builds anyway.
+if command -v grub-script-check >/dev/null; then
+    for f in esp-grub.cfg grub.cfg; do
+        grub-script-check "$work/$f" >"$work/script-check.log" 2>&1 ||
+            { cat "$work/script-check.log" >&2; die "grub-script-check finds $f wrong"; }
+    done
+else
+    echo "make-img: warning: no grub-script-check here (grub-common), so the GRUB configs' syntax isn't checked" >&2
+fi
 { mmd -i "$work/esp.img" ::/boot ::/boot/grub && mcopy -i "$work/esp.img" "$work/esp-grub.cfg" ::/boot/grub/grub.cfg; } ||
     die "can't add boot/grub/grub.cfg to the EFI partition"
 

@@ -5,12 +5,13 @@ and build-backotter-layer.sh --settings (tier 2's lists, mksquashfs's options, t
 directory and DKMS's machine); make-img.sh's menu, against a small fake ISO.
 
 The amd64 expectations are what each script did before A4.  The make-img.sh case needs
-Linux's xorriso, mksquashfs and bash 4 (it runs on Bigfoot and the farm hosts, and is
-skipped elsewhere).  No VM."""
+Linux's xorriso, mksquashfs, cpio, initramfs-tools, mtools, dosfstools and bash 4 (it
+runs on the farm hosts, and is skipped elsewhere).  No VM."""
 
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -151,6 +152,19 @@ class CheckScript(unittest.TestCase):
             self.assertEqual(BT.check_script("p", "cdrom", "arm64"),
                              "check a 'x'\ncheck c 'z'\n[riscv64] check d 'w'\n [arm64] check e 'v'\n")
 
+    def test_two_sticks(self):
+        names = lambda s: [l.split()[1] for l in s.splitlines() if l.startswith("check ")]
+        base = names(BT.check_script("linux", "usb"))
+        both = BT.check_script("linux", "usb", booted_id="0a1b2c3d-0000-4000-8000-00000000abcd")
+        self.assertEqual(names(both), base + ["other-stick-first", "cdrom-on-booted-stick", "booted-image",
+                                              "booted-stick-menu"])
+        self.assertIn('test "$i" = "0a1b2c3d-0000-4000-8000-00000000abcd"', both)
+        # An older stick's menu under UEFI: the other stick's menu by design, so
+        # its own checks, and none of the ones that must fail there.
+        old = names(BT.check_script("linux", "usb", booted_id="x", old_menu=True))
+        self.assertEqual(old, [n for n in base if n not in ("hostname", "live-media")]
+                         + ["other-stick-first", "other-stick-menu", "no-live-media", "stick-backup-refuses"])
+
 
 def settings(script, *args, env=None):
     """The arrays and words a --settings run declares, as {name: value or [values]}."""
@@ -287,18 +301,30 @@ menuentry 'UEFI Firmware Settings' {
 }
 
 
+def make_img_cfg(name):
+    """make-img.sh's GRUB config NAME (PIN_CFG, ESP_CFG), as it writes it."""
+    with open(MAKE_IMG) as f:
+        text = f.read()
+    m = re.search(r"^IFS= read -r -d '' %s <<'EOF' \|\| true\n(.*?)^EOF\n" % name, text, re.S | re.M)
+    cfg = m.group(1)
+    timeout = re.search(r"^LIVE_MEDIA_TIMEOUT=(\d+)", text, re.M).group(1)
+    return cfg.replace("@TIMEOUT@", timeout)
+
+
 def menu(arch, timeout=10, default=0):
-    """The menu make-img.sh writes; amd64's is what it wrote before A4."""
+    """The menu make-img.sh writes: amd64's is what it wrote before A4, with
+    ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05."""
     serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
     pre = "$cmdline " if arch == "arm64" else ""
 
     def entry(title, args):
         return (f'menuentry "{title}" {{\n    set gfxpayload=keep\n'
                 f"    linux  /casper/vmlinuz {pre}layerfs-path=ubuntu-server-minimal.backotter.squashfs "
-                f"hostname=backotter nopersistent {args} ---\n    initrd /casper/initrd\n}}\n")
+                f"hostname=backotter nopersistent $bko_media {args} ---\n    initrd /casper/initrd\n}}\n")
     stock = STOCK_GRUB[arch]
     head = (f"set timeout={timeout}\nset default={default}\n\nloadfont unicode\n\n"
             "set menu_color_normal=white/black\nset menu_color_highlight=black/light-gray\n\n")
+    head += make_img_cfg("PIN_CFG")
     if arch == "arm64":
         head += stock[stock.index("set cmdline="):stock.index("\nfi\n") + 4] + "\n"
     firmware = stock[stock.index("grub_platform"):] if arch == "amd64" else \
@@ -322,17 +348,93 @@ def holt_api(arch):
             '"features":["stick","luks_headers","snapshot_layout"],"platform":{"os":"linux","arch":"%s"}}' % m)
 
 
+# The stock slim initrd's files that make-img.sh checks and patches (casper
+# 26.10.2, initramfs-tools), cut down to the lines it looks for.
+SLIM_INITRD = {
+    "init": "#!/bin/sh\nfor conf in conf/conf.d/*; do\n    [ -f \"${conf}\" ] && . \"${conf}\"\ndone\n",
+    "conf/uuid.conf": "0a1b2c3d-0000-4000-8000-00000000abcd\n",
+    "conf/conf.d/zz-resume-auto": "RESUME=none\n",
+    "scripts/casper-helpers": """#!/bin/sh
+
+is_supported_fs(){
+    [ -z "${1}" ] && return 1
+    case ${1} in
+        ext2|ext3|ext4|xfs|jfs|reiserfs|vfat|ntfs|iso9660|btrfs|udf)
+            return 0
+            ;;
+    esac
+    return 1
+}
+""",
+    "scripts/casper": """#!/bin/sh
+check_dev ()
+{
+    if is_supported_fs ${fstype}; then
+        mount -t ${fstype} -o ro,noatime "${devname}" $mountpoint || return 1
+    fi
+}
+
+find_livefs() {
+    timeout="${1}"
+    if [ -n "${LIVEMEDIA}" ]; then
+        if check_dev "null" "${LIVEMEDIA}" "skip_uuid_check"; then
+            return 0
+        fi
+        if [ "${timeout}" -lt "${LIVEMEDIA_TIMEOUT}" ]; then
+            return 1
+        fi
+    fi
+}
+""",
+    "scripts/casper-bottom/13swap": """#!/bin/sh
+PREREQ=""
+prereqs()
+{
+    echo "$PREREQ"
+}
+case $1 in
+prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+swapon -a
+""",
+}
+
+
+# mkfs.vfat and blkid are in /sbin, outside a user's PATH on Debian.
+TOOL_PATH = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
+
+
+def tool(name):
+    return shutil.which(name, path=TOOL_PATH)
+
+
+def fake_esp(path, arch):
+    """A stock ISO's EFI partition: a FAT image with the removable-media loader."""
+    loader = {"amd64": "bootx64.efi", "arm64": "bootaa64.efi"}[arch]
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run([tool("mkfs.vfat"), "-C", path, "2048"], check=True, capture_output=True)
+    src = path + ".loader"
+    wr(src, "not really an EFI program\n")
+    for c in (["mmd", "-i", path, "::/EFI", "::/EFI/boot"], ["mcopy", "-i", path, src, "::/EFI/boot/" + loader]):
+        subprocess.run(c, check=True, capture_output=True, env=env)
+
+
 def fake_inputs(tmp, arch, holt_runs=True, api_file=None):
-    """API_FILE: the layer's holt-api.json, as build-backotter-layer.sh
-    writes it (None: a layer from before it).  HOLT_RUNS=False: the layer's
-    bko-holt can't run on this host (an arm64 layer on an amd64 host)."""
-    """A stock ISO with the files make-img.sh reads and drops, and slim and layer
-    directories as slim-base-layer.sh and build-backotter-layer.sh would leave them."""
+    """A stock ISO with the files make-img.sh reads and drops, its UEFI El Torito
+    image appended as partition 2, and slim and layer directories as
+    slim-base-layer.sh and build-backotter-layer.sh would leave them.  API_FILE:
+    the layer's holt-api.json, as build-backotter-layer.sh writes it (None: a
+    layer from before it).  HOLT_RUNS=False: the layer's bko-holt can't run on
+    this host (an arm64 layer on an amd64 host)."""
     iso = os.path.join(tmp, "iso")
     base = "ubuntu-server-minimal"
     files = {
         "boot/grub/grub.cfg": STOCK_GRUB[arch],
         ".disk/info": f'Ubuntu-Server 26.04.1 LTS "Resolute Raccoon" - Release {arch} (20260826)\n',
+        ".disk/casper-uuid-generic": "0a1b2c3d-0000-4000-8000-00000000abcd\n",
         f"casper/{base}.squashfs": "stock base\n", f"casper/{base}.manifest.full": "x\n",
         f"casper/{base}.ubuntu-server.squashfs": "server\n", "casper/install-sources.yaml": "-\n",
         "casper/vmlinuz": "old kernel\n", "casper/initrd": "old initrd\n",
@@ -343,11 +445,24 @@ def fake_inputs(tmp, arch, holt_runs=True, api_file=None):
         wr(os.path.join(iso, p), d)
     wr(os.path.join(iso, "md5sum.txt"), "".join(
         f"{hashlib.md5(d.encode()).hexdigest()}  ./{p}\n" for p, d in sorted(files.items())))
+    esp = os.path.join(tmp, "stock-esp.img")
+    fake_esp(esp, arch)
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-V", "Ubuntu-Server 26.04.1 LTS",
-                    "-o", os.path.join(tmp, "stock.iso"), iso], check=True, capture_output=True)
+                    "-o", os.path.join(tmp, "stock.iso"), "-append_partition", "2", "0xef", esp,
+                    "-appended_part_as_gpt", "-e", "--interval:appended_partition_2:all::", "-no-emul-boot",
+                    iso], check=True, capture_output=True)
     slim, layer = os.path.join(tmp, "slim"), os.path.join(tmp, "layer")
-    for p in (f"{base}.squashfs", f"{base}.manifest", f"{base}.size", "vmlinuz", "initrd"):
+    for p in (f"{base}.squashfs", f"{base}.manifest", f"{base}.size", "vmlinuz"):
         wr(os.path.join(slim, p), f"slim {p}\n")
+    initrd = os.path.join(tmp, "initrd-tree")
+    for p, d in SLIM_INITRD.items():
+        wr(os.path.join(initrd, p), d, 0o755 if p == "init" or p.startswith("scripts/") else 0o644)
+    names = subprocess.run("find . | LC_ALL=C sort", shell=True, cwd=initrd, check=True, capture_output=True).stdout
+    archive = subprocess.run(["cpio", "-o", "-H", "newc", "-R", "0:0", "--quiet"], input=names, cwd=initrd,
+                             check=True, capture_output=True).stdout
+    with open(os.path.join(slim, "initrd"), "wb") as f:
+        # Not a multiple of 4 long, as the real one isn't: make-img.sh pads it.
+        f.write(subprocess.run(["gzip", "-n"], input=archive, check=True, capture_output=True).stdout + b"\0")
     tree = os.path.join(tmp, "layer-tree")
     # make-img.sh runs it for the marker's dump_schemas when the layer has no holt-api.json.
     wr(os.path.join(tree, "usr/local/bin/bko-holt"),
@@ -362,10 +477,12 @@ def fake_inputs(tmp, arch, holt_runs=True, api_file=None):
     wr(os.path.join(layer, f"{base}.backotter.size"), "1234\n")
     if api_file is not None:
         wr(os.path.join(layer, f"{base}.backotter.holt-api.json"), api_file + "\n")
-    # The config partition's FAT tools: stand-ins (marker.py only runs them).
+    # The config partition's FAT tools: stand-ins (marker.py only runs them);
+    # the EFI partition's (esp.img) are the real ones.
     stubs = os.path.join(tmp, "stubs")
     for c in ("mkfs.vfat", "mmd", "mcopy"):
-        wr(os.path.join(stubs, c), "#!/bin/sh\nexit 0\n", 0o755)
+        real = tool(c)
+        wr(os.path.join(stubs, c), f'#!/bin/sh\ncase "$*" in */esp.img*) exec {real} "$@" ;; esac\nexit 0\n', 0o755)
     return os.path.join(tmp, "stock.iso"), slim, layer, stubs
 
 
@@ -377,8 +494,9 @@ def bash_major():
         return 0
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("xorriso") and shutil.which("mksquashfs")
-                     and bash_major() >= 4, "needs Linux's xorriso, mksquashfs and bash 4")
+@unittest.skipUnless(sys.platform.startswith("linux") and bash_major() >= 4 and all(
+    tool(c) for c in ("xorriso", "mksquashfs", "cpio", "unmkinitramfs", "mkfs.vfat", "mtype", "blkid")),
+    "needs Linux's xorriso, mksquashfs, cpio, initramfs-tools, dosfstools, mtools, blkid and bash 4")
 class MakeImgMenu(unittest.TestCase):
     def make(self, arch, *opts, **inputs):
         tmp = tempfile.mkdtemp(prefix=f"a4-img-{arch}-")
@@ -386,7 +504,7 @@ class MakeImgMenu(unittest.TestCase):
         iso, slim, layer, stubs = fake_inputs(tmp, arch, **inputs)
         out = os.path.join(tmp, "out")
         os.mkdir(out)
-        env = dict(os.environ, PATH=stubs + ":" + os.environ["PATH"])
+        env = dict(os.environ, PATH=stubs + ":" + TOOL_PATH)
         r = subprocess.run(["bash", MAKE_IMG, *opts, iso, slim, layer, out], capture_output=True, text=True,
                            env=env)
         return tmp, out, r
@@ -399,12 +517,27 @@ class MakeImgMenu(unittest.TestCase):
         subprocess.run(["xorriso", "-osirrox", "on", "-indev", os.path.join(out, img),
                         "-extract", "/boot/grub/grub.cfg", got + "-grub.cfg",
                         "-extract", "/md5sum.txt", got + "-md5sum.txt",
-                        "-extract", "/.disk/backotter.json", got + "-marker.json"], check=True, capture_output=True)
+                        "-extract", "/.disk/backotter.json", got + "-marker.json",
+                        "-extract", "/.disk/casper-uuid-generic", got + "-casper-uuid"],
+                       check=True, capture_output=True)
         with open(got + "-marker.json") as f:
             self.marker = json.load(f)
         r = subprocess.run(["xorriso", "-indev", os.path.join(out, img), "-report_el_torito", "as_mkisofs"],
                            capture_output=True, text=True)
         self.layout = r.stdout
+        # Every build its own casper UUID, the image_id ...
+        with open(got + "-casper-uuid") as f:
+            self.assertEqual(f.read().strip(), self.marker["image_id"])
+        # ... and its EFI partition's boot/grub/grub.cfg, ESP_CFG, roots GRUB on its own stick.
+        m = re.search(r"^-append_partition 2 [0-9a-fx]+ --interval:local_fs:(\d+)d-(\d+)d::", self.layout, re.M)
+        self.assertTrue(m, self.layout)
+        first, last = int(m.group(1)), int(m.group(2))
+        with open(os.path.join(out, img), "rb") as f, open(got + "-esp.img", "wb") as g:
+            f.seek(first * 512)
+            g.write(f.read((last - first + 1) * 512))
+        r = subprocess.run(["mtype", "-i", got + "-esp.img", "::/boot/grub/grub.cfg"], capture_output=True,
+                           text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+        self.assertEqual(r.stdout, make_img_cfg("ESP_CFG"), r.stderr)
         with open(got + "-grub.cfg") as f, open(got + "-md5sum.txt") as g:
             return img, f.read(), g.read()
 
@@ -425,7 +558,8 @@ class MakeImgMenu(unittest.TestCase):
         self.assertEqual(grub, menu("arm64", 3, 2))
         self.assertIn("console=tty0 console=ttyAMA0,115200n8 ---", grub)
         self.assertNotIn("ttyS0", grub)
-        self.assertNotIn("grub_platform", grub)
+        # amd64's firmware-entries test; PIN_CFG's own "pc" test is shared.
+        self.assertNotIn('if [ "$grub_platform" = "efi" ]', grub)
         # The ISO 9660 tree again at partition 1's start, so casper mounts that, not the stick.
         self.assertIn("-partition_offset 16", self.layout)
 

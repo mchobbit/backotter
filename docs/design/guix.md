@@ -936,6 +936,10 @@ the other package managers, as NixOS's is:
 
 - `guix pull`, then `guix system reconfigure /etc/config.scm`.
 - `guix system delete-generations` keeps the newest two, then `guix gc`.
+  It runs before the reconfigure (all but the current one): it writes
+  grub.cfg from Guix's default bootloader-configuration (gfxterm,
+  timeout 5), not config.scm's serial terminal, so run after it, it
+  left guix15-lvm and guix15-zfs with no serial menu (2026-12-05).
 - `herd restart` isn't needed; the next boot runs the new generation.
 
 `guix pull` builds Guix itself from the channel (est. 10-20 min and

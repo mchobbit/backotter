@@ -564,17 +564,20 @@ class TestInGuest(unittest.TestCase):
 
     GUIX_FIX = TESTS / "fixtures" / "guest"
 
-    def run_guix(self, plan, plan_rc=0, esp=None):
+    def run_guix(self, plan, plan_rc=0, esp=None, profiles=()):
         """The Guix section after its PATH, over a stand-in guix whose reconfigure --dry-run prints
         PLAN and exits PLAN_RC: (exit status, its output, each guix's arguments).  /run is a
         scratch folder, which the section must leave empty.  ESP: {path under EFI/: bytes}, the
-        ESP's files before (/boot/efi/EFI a scratch folder), updated in place with those after."""
+        ESP's files before (/boot/efi/EFI a scratch folder), updated in place with those after.
+        PROFILES: what ls lists in /var/guix/profiles before the update (a reconfigure adds the
+        next system-N-link to it)."""
         sec = self.sections()["Guix"]
         m = re.search(r"^    fetched\(\) \{\n.*^    exit 0$", sec, re.M | re.S)
         self.assertIsNotNone(m)
         self.assertEqual(m[0].count("efi=/boot/efi/EFI\n"), 1)
         with tempfile.TemporaryDirectory() as d:
             Path(d, "plan").write_text(plan)
+            Path(d, "profiles").write_text("".join(f"{x}\n" for x in profiles))
             os.mkdir(f"{d}/run")
             for name, data in (esp or {}).items():
                 Path(d, "EFI", name).parent.mkdir(parents=True, exist_ok=True)
@@ -583,11 +586,14 @@ class TestInGuest(unittest.TestCase):
                 say() {{ echo "in-guest: $*"; }}
                 step() {{ echo "in-guest: step: $*"; }}
                 sleep() {{ :; }}
-                ls() {{ :; }}
+                ls() {{ [ "$1" = /var/guix/profiles ] && cat {d}/profiles; }}
                 guix() {{
                     echo "$*" >>{d}/calls
                     case "$*" in
                     "system reconfigure --dry-run "*) cat {d}/plan; return {plan_rc} ;;
+                    "system reconfigure "*)
+                        n=$(sed -n 's/^system-\\([0-9]*\\)-link$/\\1/p' {d}/profiles | sort -n | tail -n 1)
+                        echo "system-$((${{n:-0}} + 1))-link" >>{d}/profiles ;;
                     "pull --roll-back") echo "switched from generation 3 to 2" ;;
                     describe) echo "Generation 3 Nov 24 2026 10:00:00 (current)" ;;
                     esac
@@ -664,6 +670,40 @@ class TestInGuest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("failed to load", out)
         self.assertEqual(calls, ["pull", "describe", "system reconfigure --dry-run --allow-downgrades /etc/config.scm"])
+
+    def test_guix_grub_cfg_is_the_reconfigures(self):
+        """guix system delete-generations reinstalls grub.cfg from Guix's default
+        bootloader-configuration (reinstall-bootloader: gfxterm, timeout 5, no serial), not
+        config.scm's (terminal-outputs console serial, timeout 2): guix15-lvm and guix15-zfs,
+        updated three times, showed no GRUB menu on the serial console (HoltTest2
+        t2h-20261204T0706-2db0, "GRUB's menu never showed 'GNU system, old configurations'").  So
+        the old generations go before the reconfigure, whose grub.cfg is the last one written,
+        and the current one and the new one are left; a hold deletes no system generation."""
+        subst = (self.GUIX_FIX / "guix-reconfigure-substituted.out").read_text()
+        held = (self.GUIX_FIX / "guix-reconfigure-unbuilt.out").read_text().replace("will be", "would be")
+        gens = ("per-user", "system", "system-3-link", "system-4-link")
+        rc, out, calls = self.run_guix(subst, profiles=gens)
+        self.assertEqual(rc, 0, out)
+        sys = [c for c in calls if c.startswith("system ") and "--dry-run" not in c]
+        self.assertEqual(sys, ["system delete-generations 3",
+                               "system reconfigure --allow-downgrades /etc/config.scm"], calls)
+        # a first update (the install's generation alone): nothing to delete
+        rc, out, calls = self.run_guix(subst, profiles=("per-user", "system", "system-1-link"))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("delete-generations", " ".join(c for c in calls if c.startswith("system ")), calls)
+        # more than two (an image updated before this): all but the current one
+        rc, out, calls = self.run_guix(subst, profiles=("system", "system-2-link", "system-10-link", "system-9-link"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("system delete-generations 2,9", calls)
+        self.assertLess(calls.index("system delete-generations 2,9"),
+                        calls.index("system reconfigure --allow-downgrades /etc/config.scm"))
+        # held back: no reconfigure, so no system generation deleted (grub.cfg left as it is)
+        rc, out, calls = self.run_guix(held, profiles=gens)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse([c for c in calls if c.startswith("system delete-generations")], calls)
+        # a reconfigure that fails stops the update; the guest's disk is the run's overlay
+        self.assertIn("fetched guix system reconfigure --allow-downgrades /etc/config.scm || exit 1",
+                      self.sections()["Guix"])
 
     def test_guix_fallback_grub_follows_the_installed_one(self):
         """guix/install.sh's copy of GRUB at EFI/BOOT/BOOTX64.EFI, which no reconfigure rewrites

@@ -158,13 +158,23 @@ if [ "$(uname)" = Linux ] && [ -d /gnu/store ] && [ -d /var/guix/profiles ] && [
         say "held back: the substitute servers have no build yet of head's $unbuilt: kept the previous pull (guix pull --roll-back), no reconfigure"
         guix pull --roll-back || exit 1
     else
+        # Every generation is a GC root: the reconfigure's and the one
+        # before it are kept, so every one older than the current goes now,
+        # before it.  delete-generations writes grub.cfg anew, from Guix's
+        # default bootloader-configuration (reinstall-bootloader: gfxterm,
+        # timeout 5), not config.scm's (terminal-outputs console serial,
+        # timeout 2): run after the reconfigure, it left guix15-lvm and
+        # guix15-zfs, at their third update, with no GRUB menu on the
+        # serial console (HoltTest2 t2h-20261204T0706-2db0: console-keys
+        # never saw "GNU system, old configurations").  The reconfigure's
+        # grub.cfg is the last one written.  A hold deletes no system
+        # generation, so grub.cfg stays as the last reconfigure wrote it.
+        old=$(ls /var/guix/profiles | sed -n 's/^system-\([0-9][0-9]*\)-link$/\1/p' | sort -n | sed '$d' | paste -sd, -)
+        if [ -n "$old" ]; then guix system delete-generations "$old" || exit 1; fi
         fetched guix system reconfigure --allow-downgrades /etc/config.scm || exit 1
     fi
-    # Every generation is a GC root: keep this one and the one before
-    # (delete-generations rewrites grub.cfg's menu), drop the older Guix
-    # builds of root's pulls, then what only those held.
-    old=$(ls /var/guix/profiles | sed -n 's/^system-\([0-9][0-9]*\)-link$/\1/p' | sort -n | head -n -2 | paste -sd, -)
-    if [ -n "$old" ]; then guix system delete-generations "$old" || exit 1; fi
+    # Drop the older Guix builds of root's pulls, then what only those and
+    # the deleted system generations held.
     guix package -p /var/guix/profiles/per-user/root/current-guix --delete-generations || exit 1
     guix gc || exit 1
     # The UEFI guests' copy of GRUB at the removable-media path

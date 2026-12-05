@@ -28,12 +28,12 @@
 #   --poweroff            shuts the machine down after "Done"
 #
 # Nothing is ever written to the internal disks: they're mounted read-only.
-# On the stick it writes the GPT (once, to add partition 4: sector 0, the
-# hybrid MBR the BIOS boots through, is put back byte for byte), partition 4,
-# and on BACKOTTER, the first time: a stick_id in backotter/stick.json, and a
-# copy of the old GPT and sector 0 in backotter/stick-backup/.  Every check that
-# can refuse comes before the first write, so a refused run leaves the stick
-# and the disks as they were.  Its log stays in RAM (/run/backotter/stick-backup)
+# On the stick it writes the GPT (once, to add partition 4 and give the stick
+# its own GUIDs: sector 0, the hybrid MBR the BIOS boots through, is put back
+# byte for byte), partition 4, and on BACKOTTER, the first time: a stick_id in
+# backotter/stick.json, and a copy of the old GPT and sector 0 in
+# backotter/stick-backup/.  Every check that can refuse comes before the first
+# write, so a refused run leaves the stick and the disks as they were.  Its log stays in RAM (/run/backotter/stick-backup)
 # until partition 4 is mounted, then goes to
 # backups/machines/<install-id>/logs/<UTC stamp>/ there.
 #
@@ -114,6 +114,21 @@ for p in t.get("partitions", []):
 }
 
 sector0() { dd if="/dev/$STICK" bs="$SECTOR" count=1 iflag=direct status=none; }
+
+# After sgdisk -G: the stick's partitions' old and new PARTUUIDs, "OLD NEW" a
+# line, in $RUN/moved-partuuids, so that one_stick (bko-stick-lib) still takes
+# this boot's live-media=, which names the old one; and udev told, so that
+# lsblk and /dev/disk/by-partuuid show the new ones.
+moved_partuuids() {
+    local p
+    join -o 1.6,2.6 <(sort "$WORK/table-before.txt") <(sort "$WORK/table-after.txt") |
+        tr 'A-F' 'a-f' | awk '$1 != $2' >>"$RUN/moved-partuuids"
+    run cat "$RUN/moved-partuuids"
+    for p in /sys/class/block/"$STICK"/"$STICK"*; do
+        [[ -e $p/partition ]] && udevadm trigger --action=change "/dev/${p##*/}"
+    done
+    udevadm settle
+}
 
 # Puts the saved sector 0 back; true if it then reads back as saved.
 restore_sector0() {
@@ -771,7 +786,10 @@ if [[ $NEW_PART == yes ]]; then
     # sgdisk's sector 0 (no bootable entry) would break booting by BIOS.
     trap '' INT TERM HUP
     S0_PENDING=yes
-    run sgdisk -e "/dev/$STICK" && run sgdisk -a 2048 -n "$PARTNO:0:0" -t "$PARTNO:8300" -c "$PARTNO:$NAME" "/dev/$STICK"
+    # -G: new disk and partition GUIDs, this stick's own.  Every stick written
+    # from one IMG has the IMG's, and GRUB tells casper which stick it booted
+    # by partition 1's (docs/design/ro-boot.md, "Two sticks").
+    run sgdisk -e "/dev/$STICK" && run sgdisk -a 2048 -n "$PARTNO:0:0" -t "$PARTNO:8300" -c "$PARTNO:$NAME" -G "/dev/$STICK"
     rc=$?
     # sgdisk rewrites the protective MBR to cover the whole stick (the
     # xorriso image's has a second, bootable entry the BIOS boots through):
@@ -791,8 +809,11 @@ if [[ $NEW_PART == yes ]]; then
     run sgdisk -v "/dev/$STICK" || die "sgdisk -v finds the stick's new GPT wrong"
     stick_table >"$WORK/table-after.txt" || die "can't read the stick's new GPT"
     run cat "$WORK/table-after.txt"
-    awk -v n="$PARTNO" '$1 != n' "$WORK/table-after.txt" | cmp -s "$WORK/table-before.txt" - ||
+    # Their GUIDs (the last field) are new: -G.
+    awk -v n="$PARTNO" '$1 != n { $6 = ""; print }' "$WORK/table-after.txt" |
+        cmp -s <(awk '{ $6 = ""; print }' "$WORK/table-before.txt") - ||
         die "the stick's partitions 1-$((PARTNO - 1)) aren't as they were after sgdisk"
+    moved_partuuids
     awk -v n="$PARTNO" -v name="$NAME" -v f="$first" '$1 == n && $4 == name && $2 == f { ok = 1 } END { exit !ok }' "$WORK/table-after.txt" ||
         die "sgdisk made no partition $PARTNO named $NAME at sector $first"
     # The image's partitions are in use, so the kernel can't re-read the whole

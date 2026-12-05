@@ -127,6 +127,12 @@ one_stick() {
         esac
     done
     say "the stick: /cdrom is $1 (PARTUUID ${mine:-none}) on /dev/$STICK; the boot named ${want/no_pin/no partition (no live-media=)}"
+    # bko-stick-backup's first run gave the stick new GUIDs since this boot.
+    if [[ $want != no_pin && $want != "$mine" && -s $RUN/moved-partuuids ]] &&
+        grep -qx "$want $mine" "$RUN/moved-partuuids"; then
+        say "the stick's PARTUUID $want became $mine (sgdisk -G) since this boot"
+        want=$mine
+    fi
     if [[ $want != no_pin && $want != "$mine" ]]; then
         die "this system came up from another stick than the one the computer booted (it booted partition $want; /cdrom is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
     fi

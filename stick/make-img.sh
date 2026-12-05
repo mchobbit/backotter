@@ -33,9 +33,16 @@
 #     partition (see docs/design/stick-config.md), holding copies of the
 #     layer's bko-holt and rustic-bko in backotter/bin/, and bko-realworld-1a's
 #     logs once that has run
+#   - boots only from the stick the firmware chose, when two are plugged in
+#     (docs/design/ro-boot.md, "Two sticks"): each build has its own casper
+#     UUID (the marker's image_id, in /.disk/casper-uuid-generic and the
+#     initrd's conf/uuid.conf) and GPT disk GUID (the image_id too); the EFI
+#     partition gets a boot/grub/grub.cfg that roots GRUB on its own stick;
+#     and the menu passes casper that stick's partition 1 (live-media=)
 # The boot setup (BIOS and UEFI El Torito images, hybrid MBR/GPT, the appended
-# EFI partition) is replayed from SOURCE_ISO unchanged, so the signed shim and
-# GRUB still boot with Secure Boot on.
+# EFI partition) is replayed from SOURCE_ISO, so the signed shim and GRUB
+# still boot with Secure Boot on.  The EFI partition's only change is that
+# one grub.cfg, which no signature covers.
 #
 # --test makes the serial-console entry the default with a 3-second timeout,
 # for boot-test.py.
@@ -149,12 +156,106 @@ image_id=$(python3 "$(dirname "$0")/marker.py" --platform "$PLATFORM" --base-os 
     --base-release "$ubuntu" --kernel "$kernel" --config-part "$CONFIG_PART" \
     --config-mib "$CONFIG_MIB" "${config_bins[@]}" --holt-api "$work/holt-api.json" \
     --zfs-version "$zfs" --zfs-features "$work/zfs-features" "$work") || die "marker.py failed"
+[[ $image_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+    die "marker.py's image_id isn't a UUID: $image_id"
+
+# --- Which stick boots ----------------------------------------------------------------
+# Two sticks plugged in (docs/design/ro-boot.md, "Two sticks"): the system must
+# come up from the one the firmware booted, the stick bko-stick-backup then
+# grows.  Two things could pick the other one: GRUB, whose embedded config
+# searches every disk for /.disk/info when its prefix (/boot/grub on the EFI
+# partition it was loaded from) isn't there; and casper, which mounts the
+# first ISO 9660 in /sys/block order whose .disk/casper-uuid-* matches the
+# initrd's, the same on every build until now.  So:
+#   - the EFI partition gets boot/grub/grub.cfg (ESP_CFG), which roots GRUB
+#     on its own stick's ISO 9660 and reads that one's grub.cfg;
+#   - the menu (PIN_CFG) checks that $root is on $cmdpath's disk, hands over
+#     to that disk's grub.cfg if it isn't (the other stick's GRUB searched and
+#     found this one), and gives casper live-media= with partition 1's
+#     PARTUUID, and live-media-timeout=, both read by casper's find_livefs;
+#   - each build has its own casper UUID and GPT disk GUID: the image_id.
+# Under Secure Boot GRUB loads no module from disk; regexp, probe, part_gpt
+# and test are in Ubuntu's signed grubx64.efi (checked on 26.10's).  BIOS
+# GRUB loads them from the ISO's boot/grub/i386-pc.  Anything missing, and
+# the menu boots as it did before: no live-media=, casper's own search.
+LIVE_MEDIA_TIMEOUT=30   # casper's tries (about a second each) before it looks at other disks
+IFS= read -r -d '' PIN_CFG <<'EOF' || true
+# Which stick boots (docs/design/ro-boot.md, "Two sticks"): the one this GRUB
+# was loaded from, $cmdpath's disk.  If $root is on another disk, GRUB's own
+# search found that one's ISO 9660 and this is its menu: hand over to the
+# booted disk's, once.  Then casper is told the booted disk's partition 1,
+# which it mounts at /cdrom.  Anything missing: no live-media=, as before.
+insmod regexp
+insmod probe
+insmod part_gpt
+set bko_media=
+set bko_disk=
+set bko_root_disk=
+regexp --set=1:bko_disk '^\(([^,)]+)' "$cmdpath"
+regexp --set=1:bko_root_disk '^([^,]+)' "$root"
+if [ -z "$bko_disk" ]; then
+    set bko_disk="$bko_root_disk"
+fi
+if [ "$bko_disk" != "$bko_root_disk" -a -z "$bko_handed_over" ]; then
+    set bko_handed_over=1
+    export bko_handed_over
+    set bko_to=
+    if [ -e "($bko_disk,gpt1)/.disk/backotter.json" ]; then
+        set bko_to="$bko_disk,gpt1"
+    elif [ -e "($bko_disk)/.disk/backotter.json" ]; then
+        set bko_to="$bko_disk"
+    fi
+    if [ -n "$bko_to" ]; then
+        set root="$bko_to"
+        set prefix="($bko_to)/boot/grub"
+        configfile "$prefix/grub.cfg"
+    fi
+fi
+if [ "$bko_disk" = "$bko_root_disk" ]; then
+    if regexp '^hd[0-9]+$' "$bko_disk"; then
+        if probe --set=bko_part_uuid --part-uuid "($bko_disk,gpt1)"; then
+            if regexp '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "$bko_part_uuid"; then
+                set bko_media="live-media=/dev/disk/by-partuuid/$bko_part_uuid live-media-timeout=@TIMEOUT@"
+            fi
+        fi
+    fi
+fi
+export bko_media
+
+EOF
+PIN_CFG=${PIN_CFG//@TIMEOUT@/$LIVE_MEDIA_TIMEOUT}
+IFS= read -r -d '' ESP_CFG <<'EOF' || true
+# BackOtter (docs/design/ro-boot.md, "Two sticks").  GRUB reads this from the
+# EFI partition it was loaded from, so from the stick the firmware booted,
+# instead of searching every disk for /.disk/info: root it on the same
+# stick's ISO 9660 and read that one's grub.cfg.
+set bko_esp_disk=
+regexp --set=1:bko_esp_disk '^\(([^,)]+)' "$cmdpath"
+if [ -z "$bko_esp_disk" ]; then
+    regexp --set=1:bko_esp_disk '^\(([^,)]+)' "$prefix"
+fi
+set bko_esp_root=
+if [ -n "$bko_esp_disk" ]; then
+    if [ -e "($bko_esp_disk,gpt1)/.disk/backotter.json" ]; then
+        set bko_esp_root="$bko_esp_disk,gpt1"
+    elif [ -e "($bko_esp_disk)/.disk/backotter.json" ]; then
+        set bko_esp_root="$bko_esp_disk"
+    fi
+fi
+if [ -n "$bko_esp_root" ]; then
+    set root="$bko_esp_root"
+elif ! search --file --set=root /.disk/info; then
+    search --file --set=root /.disk/mini-info
+fi
+set prefix=($root)/boot/grub
+source "$prefix/grub.cfg"
+EOF
 
 entry() {   # entry TITLE EXTRA_KERNEL_ARGS
     cat <<EOF
 menuentry "$1" {
     set gfxpayload=keep
-    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent $2 ---
+    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media $2 ---
     initrd /casper/initrd
 }
 EOF
@@ -170,6 +271,7 @@ set menu_color_normal=white/black
 set menu_color_highlight=black/light-gray
 
 EOF
+    printf '%s' "$PIN_CFG"
     if [[ -n $grub_cmdline ]]; then
         sed -n '/^set cmdline=/,/^fi$/p' "$work/grub.cfg.stock"
         echo
@@ -186,13 +288,44 @@ EOF
     fi
 } >"$work/grub.cfg"
 
+# --- The EFI partition: GRUB reads its menu from its own stick ----------------------
+# The stock ISO's appended partition 2, its UEFI El Torito image too, which
+# -boot_image any replay would copy: its 512-byte blocks in SOURCE_ISO, as
+# xorriso reports them.  It gets boot/grub/grub.cfg (ESP_CFG), so that the
+# prefix GRUB looks for there exists, and GRUB doesn't search other disks.
+xorriso -indev "$SOURCE_ISO" -report_el_torito as_mkisofs >"$work/boot.stock" 2>/dev/null ||
+    die "xorriso can't report $SOURCE_ISO's boot setup"
+# esp_interval REPORT: "TYPE FIRST LAST" of the report's appended partition 2.
+esp_interval() {
+    local lines
+    mapfile -t lines < <(grep -E '^-append_partition 2 ' "$1")
+    [[ ${#lines[@]} -eq 1 && ${lines[0]} =~ ^-append_partition\ 2\ ([0-9a-fx]+)\ --interval:local_fs:([0-9]+)d-([0-9]+)d:: ]] ||
+        die "$1 doesn't have one appended partition 2 as a block interval: ${lines[*]:-none}"
+    grep -qE "^-e '--interval:appended_partition_2_" "$1" ||
+        die "$1: the UEFI El Torito image isn't appended partition 2"
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+}
+read -r esp_type esp_first esp_last < <(esp_interval "$work/boot.stock")
+[[ -n $esp_last ]] || die "can't tell where $SOURCE_ISO's EFI partition is"
+dd if="$SOURCE_ISO" of="$work/esp.img" bs=512 skip="$esp_first" count=$((esp_last - esp_first + 1)) status=none ||
+    die "can't copy $SOURCE_ISO's EFI partition"
+export MTOOLS_SKIP_CHECK=1
+mdir -b -i "$work/esp.img" ::/EFI/boot 2>/dev/null | grep -qiE '/boot(x64|aa64)\.efi$' ||
+    die "$SOURCE_ISO's EFI partition has no EFI/boot/bootx64.efi or bootaa64.efi"
+! mdir -i "$work/esp.img" ::/boot >/dev/null 2>&1 ||
+    die "$SOURCE_ISO's EFI partition already has a /boot: a new ISO layout?  See docs/design/ro-boot.md, \"Two sticks\""
+printf '%s' "$ESP_CFG" >"$work/esp-grub.cfg"
+{ mmd -i "$work/esp.img" ::/boot ::/boot/grub && mcopy -i "$work/esp.img" "$work/esp-grub.cfg" ::/boot/grub/grub.cfg; } ||
+    die "can't add boot/grub/grub.cfg to the EFI partition"
+
 # --- The initrd: it looks at no disk but the live medium ----------------------------
 # A read-only mount still replays an ext3/4 journal, an XFS log or a btrfs log
 # tree, and casper probe-mounts the file systems of every disk while looking
 # for the medium.  So the slim's initrd gets an archive appended that changes
 # three things (docs/design/ro-boot.md): casper mounts only ISO 9660, which
 # never writes; 13swap is a no-op; and the layer's empty udev rules mask md
-# assembly, LVM autoactivation and bcache registration.  Done here, not in
+# assembly, LVM autoactivation and bcache registration.  The same archive
+# carries the two-stick parts (see "Which stick boots" above).  Done here, not in
 # slim-base-layer.sh, so that the next image round carries it without a new
 # slim.
 unmkinitramfs "$SLIM/initrd" "$work/initrd.x" || die "unmkinitramfs failed on $SLIM/initrd"
@@ -245,9 +378,54 @@ rest=${text//"$stock_fs"/}
         die 'scripts/casper'\''s check_dev has no "mount -t ${fstype} -o ro,noatime "${devname}" $mountpoint": see docs/design/ro-boot.md'
 }
 grep -q '^prereqs)$' "$swap" || die "the slim's 13swap has no prereqs) case to copy"
+# The two-stick parts (docs/design/ro-boot.md, "Two sticks"): this build's
+# casper UUID replaces the slim's conf/uuid.conf; live-media-timeout= sets the
+# LIVEMEDIA_TIMEOUT that find_livefs reads, which casper 26.10.2's command
+# line parser never sets (init sources conf/conf.d/* in its own shell, before
+# mountroot); and find_livefs mounts live-media='s device by the kernel's
+# name for it.  casper mounts the path it is given, and /proc/self/mountinfo
+# then names /cdrom's source by it: given /dev/disk/by-partuuid/..., bko-holt
+# stick, which takes the disk from that name, wouldn't find the stick.
+uuid_conf=$(one '*/conf/uuid.conf')
+[[ $(<"$uuid_conf") =~ ^[0-9a-f-]{36}$ ]] || die "the slim's conf/uuid.conf isn't a UUID"
+[[ $(find "$work/initrd.x" -path '*/conf/conf.d' -type d | wc -l) -eq 1 ]] ||
+    die "the slim's initrd hasn't one conf/conf.d"
+# init: the archive's own, at its top (not usr/sbin/init).
+mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
+[[ ${#init_script[@]} -eq 1 ]] || die "the slim's initrd has ${#init_script[@]} init scripts at its top, not one"
+# shellcheck disable=SC2016  # casper's and init's text, not ours
+{
+    grep -qxF 'for conf in conf/conf.d/*; do' "${init_script[0]}" ||
+        die 'the initrd'\''s init doesn'\''t source conf/conf.d/*: see docs/design/ro-boot.md, "Two sticks"'
+    stock_lm='        if check_dev "null" "${LIVEMEDIA}" "skip_uuid_check"; then'
+    ours_lm='        if check_dev "null" "$(readlink -f "${LIVEMEDIA}" 2>/dev/null || echo "${LIVEMEDIA}")" "skip_uuid_check"; then'
+    [[ $(grep -cxF "$stock_lm" "$casper_script") -eq 1 &&
+        $(grep -cF 'if [ "${timeout}" -lt "${LIVEMEDIA_TIMEOUT}" ]; then' "$casper_script") -eq 1 ]] ||
+        die 'scripts/casper'\''s find_livefs doesn'\''t try ${LIVEMEDIA} first, as one line, and wait ${LIVEMEDIA_TIMEOUT}: see docs/design/ro-boot.md, "Two sticks"'
+}
 
 stage=$work/initrd.stage
-mkdir -p "$stage/scripts/casper-bottom" "$stage/etc/udev/rules.d"
+mkdir -p "$stage/scripts/casper-bottom" "$stage/etc/udev/rules.d" "$stage/conf/conf.d"
+cp -p "$casper_script" "$stage/scripts/casper"
+casper_text=$(cat "$casper_script"; echo .)
+casper_text=${casper_text%.}
+printf '%s' "${casper_text/$'\n'"$stock_lm"$'\n'/$'\n'"$ours_lm"$'\n'}" >"$stage/scripts/casper"
+[[ $(grep -cxF "$ours_lm" "$stage/scripts/casper") -eq 1 ]] || die "couldn't patch scripts/casper's find_livefs"
+cp -p "$uuid_conf" "$stage/conf/uuid.conf"
+echo "$image_id" >"$stage/conf/uuid.conf"
+cat >"$stage/conf/conf.d/backotter-live-media.conf" <<'EOF'
+# BackOtter (docs/design/ro-boot.md, "Two sticks"): casper's find_livefs tries
+# only live-media= for its first LIVEMEDIA_TIMEOUT tries, but casper sets that
+# from nothing.  GRUB passes live-media-timeout= with live-media=.
+for bko_arg in $(cat /proc/cmdline); do
+    case $bko_arg in
+        live-media-timeout=*[!0-9]* | live-media-timeout=) ;;
+        live-media-timeout=*) LIVEMEDIA_TIMEOUT=${bko_arg#live-media-timeout=} ;;
+    esac
+done
+unset bko_arg
+EOF
+chmod 644 "$stage/conf/conf.d/backotter-live-media.conf"
 # Written into a copy, so it keeps the stock file's mode.
 cp -p "$helpers" "$stage/scripts/casper-helpers"
 printf '%s' "${text/"$stock_fs"/"$ours_fs"}" >"$stage/scripts/casper-helpers"
@@ -282,14 +460,29 @@ cp "$SLIM/initrd" "$work/initrd"
 truncate -s %512 "$work/initrd"
 extra_at=$(stat -c %s "$work/initrd")
 cat "$work/extra.cpio" >>"$work/initrd"
-# casper-helpers twice: in the slim's initrd, and in the archive after it.
-# lsinitramfs can't list the result whole: its zstd stops at the bytes after
-# the compressed archive (initramfs-tools 0.148, checked on Chopin
-# 2026-12-05), so the appended archive is listed by cpio from its offset.
-n=$(lsinitramfs "$SLIM/initrd" | grep -cx scripts/casper-helpers || true)
-m=$(tail -c +$((extra_at + 1)) "$work/initrd" | cpio -t --quiet | grep -cx scripts/casper-helpers || true)
-[[ $n -eq 1 && $m -eq 1 ]] ||
-    die "the new initrd has scripts/casper-helpers ${n:-0} time(s) in the slim's archive and ${m:-0} in the appended one, not once each"
+# casper-helpers and uuid.conf twice: in the slim's initrd, and in the
+# archive after it.  lsinitramfs can't list the result whole: its zstd stops
+# at the bytes after the compressed archive (initramfs-tools 0.148, checked
+# on Chopin 2026-12-05), so the appended archive is listed by cpio from its
+# offset.
+lsinitramfs "$SLIM/initrd" >"$work/initrd.slim.list" || die "lsinitramfs failed on $SLIM/initrd"
+tail -c +$((extra_at + 1)) "$work/initrd" | cpio -t --quiet >"$work/initrd.extra.list" ||
+    die "cpio can't list the appended archive"
+for f in scripts/casper-helpers scripts/casper conf/uuid.conf; do
+    n=$(grep -cx "$f" "$work/initrd.slim.list" || true)
+    m=$(grep -cx "$f" "$work/initrd.extra.list" || true)
+    [[ $n -eq 1 && $m -eq 1 ]] ||
+        die "the new initrd has $f ${n:-0} time(s) in the slim's archive and ${m:-0} in the appended one, not once each"
+done
+grep -qx conf/conf.d/backotter-live-media.conf "$work/initrd.extra.list" ||
+    die "the appended archive has no conf/conf.d/backotter-live-media.conf"
+
+# The medium's casper UUID: the stock ISO's one .disk/casper-uuid-* file,
+# whatever casper's matches_uuid could find, gets this build's.
+mapfile -t casper_uuids < <(xorriso -indev "$SOURCE_ISO" -find /.disk -name 'casper-uuid*' 2>/dev/null)
+[[ ${#casper_uuids[@]} -eq 1 && ${casper_uuids[0]} == "'/.disk/casper-uuid-generic'" ]] ||
+    die "$SOURCE_ISO has ${casper_uuids[*]:-no .disk/casper-uuid*}, not just /.disk/casper-uuid-generic: see docs/design/ro-boot.md, \"Two sticks\""
+echo "$image_id" >"$work/casper-uuid"
 
 # md5sum.txt lists every file in the ISO9660 file system: drop the removed
 # ones, then set the lines for the replaced and added ones.
@@ -297,6 +490,7 @@ grep -vE '^[0-9a-f]{32}  \./(pool/|dists/|casper/install-sources\.yaml$|casper/'
     "$work/md5sum.txt.stock" >"$work/md5sum.txt"
 declare -A files=(
     [./.disk/backotter.json]=$work/backotter.json
+    [./.disk/casper-uuid-generic]=$work/casper-uuid
     [./boot/grub/grub.cfg]=$work/grub.cfg
     [./casper/$BASE.squashfs]=$SLIM/$BASE.squashfs
     [./casper/$BASE.manifest]=$SLIM/$BASE.manifest
@@ -323,7 +517,22 @@ xorriso -indev "$SOURCE_ISO" -outdev "$OUT_IMG" \
     "${maps[@]}" \
     -map "$work/md5sum.txt" /md5sum.txt \
     -boot_image any replay "${boot_extra[@]}" \
+    -boot_image any gpt_disk_guid="$image_id" \
+    -append_partition 2 "$esp_type" "$work/esp.img" \
     -append_partition "$CONFIG_PART" "$BASIC_DATA_GUID" "$work/config.img" 2>"$work/xorriso.log" ||
     { cat "$work/xorriso.log" >&2; die "xorriso failed"; }
+
+# The result's EFI partition, its UEFI El Torito image too, must be ours, and
+# its GPT disk GUID the image_id (xorriso takes the GUID's text form and
+# writes it in GPT byte order; the partitions' GUIDs vary it minimally).
+xorriso -indev "$OUT_IMG" -report_el_torito as_mkisofs -report_system_area plain >"$work/boot.out" 2>/dev/null ||
+    die "xorriso can't report $OUT_IMG's boot setup"
+read -r _ out_first out_last < <(esp_interval "$work/boot.out")
+[[ -n $out_last ]] || die "can't tell where $OUT_IMG's EFI partition is"
+dd if="$OUT_IMG" bs=512 skip="$out_first" count=$((out_last - out_first + 1)) status=none |
+    cmp -s - "$work/esp.img" || die "$OUT_IMG's EFI partition isn't the one with boot/grub/grub.cfg"
+guid=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]).bytes_le.hex())' "$image_id")
+grep -qE "^GPT disk GUID +: +$guid\$" "$work/boot.out" ||
+    die "$OUT_IMG's GPT disk GUID isn't the image_id ($image_id): $(grep -E '^GPT disk GUID' "$work/boot.out")"
 
 echo "Wrote $OUT_IMG ($(du -h "$OUT_IMG" | cut -f1)), image $image_id"

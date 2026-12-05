@@ -60,9 +60,11 @@ VM = PLATFORMS[1:]
 KINDS = ("base", "tests", "none")
 SCHEMA = 1
 # The packages whose tools write image bytes on the host (§3.2, D15): config.img
-# everywhere, the ISO and the layer's squashfs on Linux.
+# everywhere, the ISO and the layer's squashfs on Linux, and the archive
+# make-img.sh appends to the initrd (cpio writes it; initramfs-tools-bin's
+# unmkinitramfs unpacks the casper-helpers it patches; docs/design/ro-boot.md).
 HOST_TOOLS_ALL = ("dosfstools", "mtools")
-HOST_TOOLS_LINUX = ("xorriso", "squashfs-tools")
+HOST_TOOLS_LINUX = ("xorriso", "squashfs-tools", "cpio", "initramfs-tools-bin")
 # Recorded in provenance's tests, never in a digest: they differ host by host.
 TEST_TOOLS = ("qemu-system-x86", "ovmf")
 SLIM_FILES = ("ubuntu-server-minimal.squashfs", "ubuntu-server-minimal.manifest",

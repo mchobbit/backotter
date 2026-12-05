@@ -11,9 +11,10 @@ as root with tar --numeric-owner --xattrs --acls over ssh, host to host (a name 
 already is not copied again); then slim's manifest and the ISO checked against the source's
 (img_inputs.py digest linux on both: the base digest's `slim` and `iso`), and only then
 `slim -> slim-YYYYMMDD`.  Then the host tools make-img.sh and the layer build need:
-squashfs-tools 4.6 or later, xorriso 1.5 or later, dosfstools and mtools, each version the
-source's (D15: they are base inputs, so a host whose versions differ gets no Linux unit), sudo -n,
-and HTTPS to archive.ubuntu.com, security.ubuntu.com and apt.bcachefs.org.
+squashfs-tools 4.6 or later, xorriso 1.5 or later, dosfstools, mtools, cpio and
+initramfs-tools-bin (make-img.sh's initrd archive), each version the source's (D15: they are
+base inputs, so a host whose versions differ gets no Linux unit), sudo -n, and HTTPS to
+archive.ubuntu.com, security.ubuntu.com and apt.bcachefs.org.
 
 --from HOST   the source (default: the fleet host, Chopin: the plan's slim is its server/slim)
 --check       change nothing: say whether each host is ready
@@ -54,7 +55,7 @@ HOST_SH = os.path.join(HERE, "img-seed-host.sh")
 # Literal: slim's report.txt names its ISO by this path, and the copy keeps report.txt as it is.
 SERVER = "/bkoscratch/imgbuild/server"
 MIN_VERSION = {"squashfs-tools": (4, 6), "xorriso": (1, 5)}
-TOOLS = ("squashfs-tools", "xorriso", "dosfstools", "mtools")
+TOOLS = ("squashfs-tools", "xorriso", "dosfstools", "mtools", "cpio", "initramfs-tools-bin")
 HTTPS = ("archive.ubuntu.com", "security.ubuntu.com", "apt.bcachefs.org")
 
 

@@ -455,7 +455,9 @@ none. I4's refresh reuses the attach code. The swap list (§1.3) is
   Either way the fingerprint taken again at the end of the build must equal
   the first.
 - **Host tools**: on every platform the dpkg versions of `dosfstools` and
-  `mtools` (config.img), and on Linux also of `xorriso` and `squashfs-tools`.
+  `mtools` (config.img), and on Linux also of `xorriso`, `squashfs-tools`,
+  and since 2026-12-05 `cpio` and `initramfs-tools-bin` (make-img.sh's
+  initrd archive, docs/design/ro-boot.md).
   They are recorded in provenance, and whether they enter the digest is D15.
 - **bins**: the three files' SHA-256 (two for Haiku).
 - **tests**: `boot-test.py`, `stick/P/checks.sh` and `config-checks.sh`,

@@ -16,6 +16,9 @@
 #   - replaces casper/ubuntu-server-minimal.squashfs with the slimmed (and
 #     updated) base, and casper/vmlinuz and casper/initrd with its kernel and
 #     the casper initrd slim-base-layer.sh made for it
+#   - appends a small archive to that initrd, so that it looks at no disk but
+#     the live medium (docs/design/ro-boot.md): casper probe-mounts only ISO
+#     9660, sets up no swap, and udev's md, LVM and bcache rules are masked
 #   - adds casper/ubuntu-server-minimal.backotter.squashfs on top of it
 #   - drops the stock ubuntu-server and installer layers (their copies of
 #     /var/lib/dpkg/status don't match the slimmed base, and Subiquity needs
@@ -38,7 +41,8 @@
 # for boot-test.py.
 #
 # Needs: xorriso 1.5 or later, dosfstools, mtools, squashfs-tools 4.6 or
-# later, python3 3.11 or later.
+# later, python3 3.11 or later, cpio, and initramfs-tools' unmkinitramfs and
+# lsinitramfs.
 
 set -euo pipefail
 
@@ -65,7 +69,7 @@ for f in "$SOURCE_ISO" "$SLIM/$BASE".{squashfs,manifest,size} "$SLIM"/{vmlinuz,i
     "$LAYER_DIR/$LAYER".{squashfs,manifest,size}; do
     [[ -f $f ]] || die "missing $f"
 done
-for c in xorriso unsquashfs python3; do
+for c in xorriso unsquashfs python3 cpio unmkinitramfs lsinitramfs truncate; do
     command -v "$c" >/dev/null || die "missing $c"
 done
 
@@ -182,6 +186,111 @@ EOF
     fi
 } >"$work/grub.cfg"
 
+# --- The initrd: it looks at no disk but the live medium ----------------------------
+# A read-only mount still replays an ext3/4 journal, an XFS log or a btrfs log
+# tree, and casper probe-mounts the file systems of every disk while looking
+# for the medium.  So the slim's initrd gets an archive appended that changes
+# three things (docs/design/ro-boot.md): casper mounts only ISO 9660, which
+# never writes; 13swap is a no-op; and the layer's empty udev rules mask md
+# assembly, LVM autoactivation and bcache registration.  Done here, not in
+# slim-base-layer.sh, so that the next image round carries it without a new
+# slim.
+unmkinitramfs "$SLIM/initrd" "$work/initrd.x" || die "unmkinitramfs failed on $SLIM/initrd"
+# one PATTERN: the one file under the unpacked initrd at that path.
+one() {
+    local found
+    mapfile -t found < <(find "$work/initrd.x" -path "$1" -type f)
+    [[ ${#found[@]} -eq 1 ]] ||
+        die "the slim's initrd has ${#found[@]} files at $1, not one: a new casper or initramfs-tools?"
+    echo "${found[0]}"
+}
+helpers=$(one '*/scripts/casper-helpers')
+casper_script=$(one '*/scripts/casper')
+swap=$(one '*/scripts/casper-bottom/13swap')
+# The stock function, whole and whitespace-exact (casper 26.10.2), from line
+# start to line end.  Anything else is a casper this fix wasn't checked
+# against, so stop rather than guess.
+IFS= read -r -d '' stock_fs <<'EOF' || true
+is_supported_fs(){
+    [ -z "${1}" ] && return 1
+    case ${1} in
+        ext2|ext3|ext4|xfs|jfs|reiserfs|vfat|ntfs|iso9660|btrfs|udf)
+            return 0
+            ;;
+    esac
+    return 1
+}
+EOF
+stock_fs=$'\n'$stock_fs
+IFS= read -r -d '' ours_fs <<'EOF' || true
+is_supported_fs(){
+    # BackOtter (docs/design/ro-boot.md): the live medium is ISO 9660, which a
+    # mount never writes; no other file system on any disk is mounted while
+    # looking for it, so no journal or log is replayed.
+    [ "${1}" = iso9660 ]
+}
+EOF
+ours_fs=$'\n'$ours_fs
+text=$(cat "$helpers"; echo .)   # the dot keeps the file's final newlines
+text=${text%.}
+rest=${text//"$stock_fs"/}
+(( ${#text} - ${#rest} == ${#stock_fs} )) ||
+    die "casper-helpers' is_supported_fs isn't the stock function, once: see docs/design/ro-boot.md"
+# check_dev must still ask it before its probe mount, or the patch does nothing.
+# shellcheck disable=SC2016  # the ${...} are casper's text, not ours
+{
+    [[ $(grep -cF 'is_supported_fs ${fstype}' "$casper_script") -eq 1 ]] ||
+        die 'scripts/casper doesn'\''t call "is_supported_fs ${fstype}" exactly once: see docs/design/ro-boot.md'
+    grep -qF 'mount -t ${fstype} -o ro,noatime "${devname}" $mountpoint' "$casper_script" ||
+        die 'scripts/casper'\''s check_dev has no "mount -t ${fstype} -o ro,noatime "${devname}" $mountpoint": see docs/design/ro-boot.md'
+}
+grep -q '^prereqs)$' "$swap" || die "the slim's 13swap has no prereqs) case to copy"
+
+stage=$work/initrd.stage
+mkdir -p "$stage/scripts/casper-bottom" "$stage/etc/udev/rules.d"
+# Written into a copy, so it keeps the stock file's mode.
+cp -p "$helpers" "$stage/scripts/casper-helpers"
+printf '%s' "${text/"$stock_fs"/"$ours_fs"}" >"$stage/scripts/casper-helpers"
+# The stock header, so the ORDER script's prereqs call is answered the same.
+{
+    sed -n '1,/^esac$/p' "$swap"
+    cat <<'EOF'
+
+# BackOtter (docs/design/ro-boot.md): no swap.  The stock script swapons every
+# swap partition on the machine's disks unless the user is ubuntu-server.
+exit 0
+EOF
+} >"$stage/scripts/casper-bottom/13swap"
+chmod 755 "$stage/scripts/casper-bottom/13swap"
+# The layer's own masks (stick/layer), so there is one copy of them.
+for r in 64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules; do
+    install -m 644 "$(dirname "$0")/layer/etc/udev/rules.d/$r" "$stage/etc/udev/rules.d/$r" ||
+        die "stick/layer has no etc/udev/rules.d/$r"
+done
+# The directories are in the stock initrd too, and an archive's entry for one
+# sets its mode: the stock 755.  No entry for "." itself, which would set the
+# root's.  The slim initrd's mtime on everything, so the same inputs make the
+# same bytes.
+find "$stage" -mindepth 1 -type d -exec chmod 755 {} +
+find "$stage" -mindepth 1 -exec touch -h -r "$SLIM/initrd" {} +
+(cd "$stage" && find . -mindepth 1 | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet) >"$work/extra.cpio"
+# The kernel unpacks concatenated archives in order, later files replacing
+# earlier ones.  A cpio header must start on a 4-byte boundary, and the slim
+# initrd's size isn't a multiple of 4 (checked on Chopin 2026-12-05), so pad
+# it with zeros, which the kernel skips, to 512.
+cp "$SLIM/initrd" "$work/initrd"
+truncate -s %512 "$work/initrd"
+extra_at=$(stat -c %s "$work/initrd")
+cat "$work/extra.cpio" >>"$work/initrd"
+# casper-helpers twice: in the slim's initrd, and in the archive after it.
+# lsinitramfs can't list the result whole: its zstd stops at the bytes after
+# the compressed archive (initramfs-tools 0.148, checked on Chopin
+# 2026-12-05), so the appended archive is listed by cpio from its offset.
+n=$(lsinitramfs "$SLIM/initrd" | grep -cx scripts/casper-helpers || true)
+m=$(tail -c +$((extra_at + 1)) "$work/initrd" | cpio -t --quiet | grep -cx scripts/casper-helpers || true)
+[[ $n -eq 1 && $m -eq 1 ]] ||
+    die "the new initrd has scripts/casper-helpers ${n:-0} time(s) in the slim's archive and ${m:-0} in the appended one, not once each"
+
 # md5sum.txt lists every file in the ISO9660 file system: drop the removed
 # ones, then set the lines for the replaced and added ones.
 grep -vE '^[0-9a-f]{32}  \./(pool/|dists/|casper/install-sources\.yaml$|casper/'"$BASE"'\.manifest\.full$|casper/'"$BASE"'\.ubuntu-server)' \
@@ -193,7 +302,7 @@ declare -A files=(
     [./casper/$BASE.manifest]=$SLIM/$BASE.manifest
     [./casper/$BASE.size]=$SLIM/$BASE.size
     [./casper/vmlinuz]=$SLIM/vmlinuz
-    [./casper/initrd]=$SLIM/initrd
+    [./casper/initrd]=$work/initrd
     [./casper/$LAYER.squashfs]=$LAYER_DIR/$LAYER.squashfs
     [./casper/$LAYER.manifest]=$LAYER_DIR/$LAYER.manifest
     [./casper/$LAYER.size]=$LAYER_DIR/$LAYER.size

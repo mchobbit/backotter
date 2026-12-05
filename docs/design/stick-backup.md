@@ -262,16 +262,17 @@ updated; in short:
   finished; the saved GPT and sector 0 on BACKOTTER; tool check before the
   first write.  `BKO_STICK_BACKUP_TEST_STOP=after-partition` (tests only)
   stops a run right after partition 4 is added, for Q11.
-- **Open, in the image, not this command**: casper's initramfs mounts every
-  partition read-only while it looks for the live medium, and the kernel
-  replays a dirty ext3/4 journal even on a read-only mount (Q13's first
-  run: "recovery required on readonly filesystem ... recovery complete"
-  at 2.4 s).  So a machine that crashed has its journals replayed, a write
-  to the internal disks, by the boot itself, before `refuse_dirty` can
-  see them; the check only catches a filesystem made dirty after boot.
-  The fix belongs in the image (casper's probe, e.g. `noload` for ext*,
-  or no probing of non-removable disks).  Q13 sets `needs_recovery` after
-  the stick has booted.
+- **Was open, in the image, not this command; fixed by
+  docs/design/ro-boot.md (approved 2026-12-05)**: casper's initramfs
+  mounted every partition read-only while it looked for the live medium,
+  and the kernel replays a dirty ext3/4 journal even on a read-only mount
+  (Q13's first run: "recovery required on readonly filesystem ...
+  recovery complete" at 2.4 s).  So a machine that crashed had its
+  journals replayed, a write to the internal disks, by the boot itself,
+  before `refuse_dirty` could see them.  Now the initrd probe-mounts only
+  ISO 9660, and Q13 dirties the data ext4's journal before the stick
+  boots (the seed boot's `xfs_io -x -c 'shutdown -f'`), checks the boot
+  left it dirty, and checks nothing wrote the data disk at all.
 - No unit test against `testvm/rescue/fake-bin`: the refusals are tested
   for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
   blkid and mount would only imitate.
@@ -300,7 +301,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q9 | Stick pulled mid-backup, rerun | repository checks clean, the rerun completes |
 | Q11 | A first run stopped after adding partition 4 (test hook), then rerun | the rerun names "finish the partition a stopped run left" and passes |
 | Q12 | A used stick (Q1's) with the image written over its first sectors | refused, nothing written, the old backups named; with `--wipe-old-backups` PASS |
-| Q13 | A non-root ext4 in fstab with `needs_recovery` set (debugfs, from the booted stick) | refused, naming it; stick and disks byte-identical |
+| Q13 | A non-root ext4 in fstab with its journal dirty before the stick boots (the seed boot's `shutdown -f`, then a clean poweroff) | the boot replays nothing (`needs_recovery` still set, no "recovery required" in dmesg or on the console); refused, naming it; stick and disks byte-identical, the data disk's overlay empty |
 | Q14 | A second `--dry-run` while a run is going | refused for the lock; the first run still passes |
 | Q15 | A later run where the system uses more than half the btrfs's free space | passes without the menu (the later-run estimate) |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |

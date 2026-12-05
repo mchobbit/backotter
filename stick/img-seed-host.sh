@@ -143,7 +143,7 @@ digest() {
 
 tools() {
     local p v u
-    for p in squashfs-tools xorriso dosfstools mtools; do
+    for p in squashfs-tools xorriso dosfstools mtools cpio initramfs-tools-bin; do
         if [[ -n ${BKO_IMG_HOST_TOOLS:-} ]]; then
             v=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get(sys.argv[2]) or "-")' "$BKO_IMG_HOST_TOOLS" "$p")
         else

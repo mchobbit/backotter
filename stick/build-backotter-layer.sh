@@ -72,6 +72,11 @@
 #     is turned on from the console with a one-time password, or at boot if
 #     the stick's config partition has SSH keys (add-ssh-key.sh)
 #   - ZFS pools are never imported or mounted automatically
+#   - nothing assembles, activates, scrubs, trims or clears on the machine at
+#     boot (docs/design/ro-boot.md): udev's md, LVM and bcache rules are
+#     masked by empty files in /etc/udev/rules.d (make-img.sh puts the same
+#     files in the initrd), and so are e2scrub, fstrim, xfs_scrub, and the
+#     services that delete firmware crash records and the hibernation variable
 #   - cloud-init disabled; the ISO's package repository source removed
 #     (make-img.sh drops pool/ and dists/), and so are the build's own
 #     sources for Ubuntu's archive and apt.bcachefs.org
@@ -118,7 +123,17 @@ MASK_UNITS=(
     zfs-import-cache.service zfs-import-scan.service zfs-mount.service
     zfs-share.service zfs-zed.service
     systemd-networkd-wait-online.service   # nothing on the stick needs network-online
+    # Nor touch its disks unasked (docs/design/ro-boot.md): e2scrub_reap
+    # lvremoves leftover e2scrub snapshots in its VGs at boot, and the timers
+    # snapshot, trim or repair whatever is mounted.
+    e2scrub_reap.service e2scrub_all.timer fstrim.timer xfs_scrub_all.timer
+    # Nor its NVRAM: pstore moves the firmware's crash records to the stick's
+    # RAM and deletes them, and hibernate-clear deletes HibernateLocation, so a
+    # hibernated system would no longer find its image.
+    systemd-pstore.service systemd-hibernate-clear.service
 )
+# udev rules masked by stick/layer's empty files of the same name (see them).
+MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
 DISABLE_UNITS=(ssh.service ssh.socket)     # remote-access and key-access start ssh.service
 ENABLE_UNITS=(backotter-key-access.service)
 # The only base files the layer may hide (as overlay whiteouts).
@@ -518,6 +533,9 @@ vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs 
 for u in "${MASK_UNITS[@]}"; do
     [[ $(in_root systemctl is-enabled "$u" 2>/dev/null || true) == masked ]] ||
         die "$u is not masked"
+done
+for r in "${MASK_RULES[@]}"; do
+    [[ -f $root/etc/udev/rules.d/$r ]] || die "/etc/udev/rules.d/$r is missing: $r is not masked"
 done
 for u in "${DISABLE_UNITS[@]}"; do
     [[ $(in_root systemctl is-enabled "$u" 2>/dev/null || true) == enabled ]] &&

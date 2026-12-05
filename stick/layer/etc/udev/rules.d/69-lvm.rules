@@ -1,0 +1,4 @@
+# Masks /usr/lib/udev/rules.d/69-lvm.rules: an /etc file of the same name replaces it.
+# That rule autoactivates LVM volume groups as their physical volumes appear.  BackOtter never
+# activates a machine's volumes on its own: bko-holt does it when restoring, and a user can still
+# run vgchange -ay.  See docs/design/ro-boot.md.

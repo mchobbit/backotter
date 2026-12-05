@@ -645,22 +645,36 @@ def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
 
 def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
     """A second disk with an ext4 in fstab whose journal needs replaying (not
-    the root): refused, nothing written.  needs_recovery is set from the
-    stick after it has booted: set before, casper's initramfs (which mounts
-    every partition read-only while looking for the live medium) replays
-    the journal at boot, before bko-stick-backup can see it."""
+    the root): refused, nothing written.  The journal is left dirty before
+    the stick boots, as a crash would leave it: the seed boot shuts the data
+    file system down (FS_IOC_SHUTDOWN) with a write in its journal, and
+    powers off normally, so the root, which bko-stick-backup checks first,
+    stays clean.  The stick's boot must not replay it (docs/design/ro-boot.md:
+    casper used to probe-mount every partition, and a read-only ext4 mount
+    replays its journal), so nothing on the stick writes the data disk."""
     w = a.work
     internal = overlay(f"{w}/q13-internal.qcow2", guest)
     data = f"{w}/q13-data.qcow2"
     qimg("create", "-q", "-f", "qcow2", data, "2G")
     vm = VM(a, "Q13-seed", [nvme(internal, True), nvme2(data)])
+    # EXT4_IOC_SHUTDOWN (_IOR('X', 125, __u32)) with EXT4_GOING_FLAGS_LOGFLUSH:
+    # what xfs_io's "shutdown -f" asks, for a guest without xfsprogs.
+    py_shutdown = ("import fcntl, os, struct; fd = os.open('/data', os.O_RDONLY); "
+                   "fcntl.ioctl(fd, 0x8004587D, struct.pack('I', 1))")
     try:
         vm.wait_ssh(480, "root", a.guest_key)
+        # After the sync, one more write, so the journal holds a transaction
+        # that isn't checkpointed when the file system goes down.
         r = vm.ssh("set -e; d=/dev/$(lsblk -dno NAME,SERIAL | awk '$2 == \"BKODATA\" { print $1 }'); "
                    "echo ',,L' | sfdisk -q --label gpt $d; udevadm settle; p=$(lsblk -lnpo NAME,TYPE $d | awk '$2 == \"part\" { print $1 }'); "
                    "mkfs.ext4 -q -F $p; mkdir -p /data; echo \"UUID=$(blkid -s UUID -o value $p) /data ext4 defaults 0 2\" >>/etc/fstab; "
-                   "mount /data; head -c 10M /dev/urandom >/data/f; umount /data; echo $p; sync; echo seeded", 300, "root", a.guest_key)
-        res.check("Q13", "seeded" in r.stdout, "a data ext4 in fstab")
+                   "mount /data; head -c 10M /dev/urandom >/data/f; sync; echo dirty >/data/g; "
+                   "if command -v xfs_io >/dev/null; then xfs_io -x -c 'shutdown -f' /data; "
+                   f"else echo 'no xfs_io: the ioctl from python3'; python3 -c {sh_quote(py_shutdown)}; fi; "
+                   "umount /data; echo $p; echo needs_recovery=$(dumpe2fs -h $p 2>/dev/null | grep -c needs_recovery || true); "
+                   "sync; echo seeded", 300, "root", a.guest_key)
+        res.check("Q13", "seeded" in r.stdout, "a data ext4 in fstab, shut down with its journal dirty")
+        res.check("Q13", "needs_recovery=1" in r.stdout, "the data partition needs recovery before the stick boots (dumpe2fs -h)")
         log(r.stdout + r.stderr)
         vm.ssh("poweroff", 20, "root", a.guest_key)
         vm.proc.wait(timeout=180)
@@ -670,16 +684,24 @@ def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
     data2 = overlay(f"{w}/q13-data2.qcow2", data)
     stick = overlay(f"{w}/q13-stick.qcow2", f"{w}/stick-base.qcow2")
     internal2 = overlay(f"{w}/q13-internal2.qcow2", internal)
+    # The console log is appended to: only this boot's part counts.
+    console = f"{w}/console-Q13.log"
+    console_at = os.path.getsize(console) if os.path.exists(console) else 0
     vm = VM(a, "Q13", [usb("stick", stick), nvme(internal2), nvme2(data2)])
     try:
         res.check("Q13", vm.wait_ssh(), "the stick boots")
         vm.inject()
-        # A crash would leave the root dirty too, and the root is checked
-        # first: needs_recovery is set by hand, on the data partition alone.
+        # Read-only: dumpe2fs -h, dmesg and the console say whether the boot
+        # replayed the journal ("recovery required on readonly filesystem").
         part = "$(lsblk -lnpo NAME,TYPE /dev/$(lsblk -dno NAME,SERIAL | awk '$2 == \"BKODATA\" { print $1 }') | awk '$2 == \"part\" { print $1 }')"
-        r = vm.root(f"p={part}; debugfs -w -R 'feature needs_recovery' $p 2>/dev/null; "
-                    "dumpe2fs -h $p 2>/dev/null | grep -c needs_recovery; sha256sum $p", 60)
-        res.check("Q13", re.search(r"^1$", r.stdout, re.M) is not None, "the data partition's journal marked as needing replay (from the stick)")
+        r = vm.root(f"p={part}; echo needs_recovery=$(dumpe2fs -h $p 2>/dev/null | grep -c needs_recovery); "
+                    "echo replayed=$(dmesg | grep -c 'recovery required'); sha256sum $p", 60)
+        res.check("Q13", "needs_recovery=1" in r.stdout, "the data partition still needs recovery after the stick booted (dumpe2fs -h)")
+        with open(console, "rb") as f:
+            f.seek(console_at)
+            replayed = b"recovery required" in f.read()
+        res.check("Q13", "replayed=0" in r.stdout and not replayed,
+                  "the boot replayed no journal (no \"recovery required\" in dmesg or on the console)")
         before = r.stdout.split()[-2] if r.stdout.split() else ""
         rc, out = vm.tool("Q13", "--password-file /run/sbk-pw")
         res.check("Q13", rc == 1 and re.search(r"nvme\dn1p1 wasn't shut down cleanly", out) is not None,
@@ -689,7 +711,8 @@ def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
         res.check("Q13", bool(before) and after[:1] == [before], "the data partition byte-identical across the run (sha256)")
     finally:
         vm.stop()
-    for f in (stick, internal2):
+    # The data disk too: with the journal left alone, nothing writes it at all.
+    for f in (stick, internal2, data2):
         res.check("Q13", own_data(f) == 0, f"{os.path.basename(f)} holds no writes")
 
 

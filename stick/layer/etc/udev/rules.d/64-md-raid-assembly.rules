@@ -1,0 +1,4 @@
+# Masks /usr/lib/udev/rules.d/64-md-raid-assembly.rules: an /etc file of the same name replaces it.
+# That rule assembles md arrays, IMSM and DDF containers too, with mdadm --incremental, and arms
+# the last-resort timer that starts a degraded one.  BackOtter never assembles a machine's arrays
+# on its own: bko-holt does when restoring, a user with mdadm --assemble --scan.  See docs/design/ro-boot.md.

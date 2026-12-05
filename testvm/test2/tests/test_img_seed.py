@@ -30,7 +30,8 @@ import img_seed  # noqa: E402
 
 SLIM = "slim-20261120"
 ISO = "ubuntu-26.10-live-server-amd64.iso"
-TOOLS = {"squashfs-tools": "1:4.6.1-1", "xorriso": "1.5.6-1.2+b1", "dosfstools": "4.2-1.2", "mtools": "4.0.48-1"}
+TOOLS = {"squashfs-tools": "1:4.6.1-1", "xorriso": "1.5.6-1.2+b1", "dosfstools": "4.2-1.2", "mtools": "4.0.48-1",
+         "cpio": "2.15+dfsg-2", "initramfs-tools-bin": "0.148.4"}
 
 # The fake ssh: [options] DEST CMD -> bash -c CMD with DEST's fixture root.  Per host, files in
 # the root change what it says: host-tools.json (dpkg's versions), no-https (curl fails),

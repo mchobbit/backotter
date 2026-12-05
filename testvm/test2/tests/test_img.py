@@ -1933,6 +1933,17 @@ class BootModes(unittest.TestCase):
         self.assertEqual(self.events()["bios"]["img"], self.img)
         self.assertIn("+ 0.5 GiB is over what", rd(os.path.join(self.out, "boot-modes.txt")))
 
+    def test_two_stick_modes_boot_a_second_stick_of_the_image(self):
+        r = self.run_modes(modes=("uefi-2stick", "bios-2stick"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for m, fw in (("uefi-2stick", "uefi"), ("bios-2stick", "bios")):
+            out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0]
+            self.assertTrue(out.startswith(f"{self.img} {fw} --platform linux --media usb "), out)
+            self.assertIn(f"--other-stick {self.img}", out)
+        bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, "uefi-2stick"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(bsd.returncode, 2, bsd.stderr)
+
     def test_bad_usage(self):
         for args, modes in ((["--width", "0"], ("bios",)), (["--width", "x"], ("bios",)), ([], ("floppy",)),
                             (["--sha256", "abc"], ("bios",)), (["--nope", "1"], ("bios",))):

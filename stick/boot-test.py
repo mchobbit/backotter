@@ -3,7 +3,7 @@
 
 Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
-                     [--other-stick IMG2]
+                     [--other-stick IMG2 [--no-esp-menu]]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -16,12 +16,23 @@ to a throwaway copy-on-write overlay, and the config partition checks run.
 --media cdrom attaches it as a CD instead (as a BMC's virtual media may),
 which has no partitions.
 
---other-stick IMG2 (Linux, USB) plugs a second stick in too, IMG2 behind its
-own overlay, with no boot index, on SATA (SCSI on arm64): the firmware boots
-IMG, but Linux (and casper's search) finds IMG2 first, every time; then
-PLATFORM/two-stick-checks.sh checks that the system came up from IMG
-(docs/design/ro-boot.md, "Two sticks").  The disks' serials say which is
-which: BKOBOOT the booted one, BKOOTHER the other.
+--other-stick IMG2 (Linux, USB) plugs a second stick in too: a copy of IMG2
+in TMPDIR with its own GPT GUIDs (sgdisk -G, sector 0 kept), and
+"hostname=bkoothers" for "hostname=backotter" in its boot menu, behind its own
+overlay, on virtio-scsi in a PCI slot before the USB controller's: the
+firmware boots IMG, but Linux (and casper's search) finds IMG2 first, every
+time, and so does GRUB under UEFI, which lists disks by device path, so that
+a search of the disks finds IMG2's menu.  Under UEFI IMG2 has boot index 1,
+so that OVMF connects it, and no EFI/ on its EFI partition, so that OVMF
+can't boot it and boots IMG (boot index 2).  Under BIOS it has boot index 2
+(SeaBIOS would boot it), and GRUB's first disk is the one SeaBIOS booted.  Then
+PLATFORM/two-stick-checks.sh checks that the system came up from IMG through
+IMG's menu (docs/design/ro-boot.md, "Two sticks").  IMG2 may be IMG itself: the same build on a second stick, which
+only GRUB's live-media= tells apart.  The disks' serials say which is which:
+BKOBOOT the booted one, BKOOTHER the other.  --no-esp-menu removes
+boot/grub from IMG's EFI partition (in a copy too), as on an image from
+before ESP_CFG, so that its GRUB searches the disks itself and, under UEFI,
+finds IMG2's menu, which must then name no partition (no live-media=).
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -44,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import re
 import select
@@ -231,29 +243,86 @@ def host_arch() -> str:
     return "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
 
 
-def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64") -> list[str]:
+OTHER_HOSTNAME = b"hostname=bkoothers "    # as long as "hostname=backotter "
+
+
+def other_copy(img: str, tmp: str, uefi: bool) -> str:
+    """IMG as the other stick, a copy in TMP: its own GPT GUIDs (sgdisk -G; sector 0, the
+    hybrid MBR, put back), and its menu's "hostname=backotter " made OTHER_HOSTNAME, so
+    that /proc/cmdline says whose menu GRUB booted.  UEFI: no EFI/ on its EFI partition,
+    so that the firmware can't boot it."""
+    o = os.path.join(tmp, "other.img")
+    subprocess.run(["cp", "--sparse=always", img, o], check=True)
+    with open(o, "r+b") as f:
+        sector0 = f.read(512)
+        n = patch_bytes(f, b"hostname=backotter ", OTHER_HOSTNAME)
+        if n == 0:
+            raise RuntimeError(f"{img}: no 'hostname=backotter ' in its menu")
+    subprocess.run([shutil.which("sgdisk") or "/sbin/sgdisk", "-G", o], check=True, capture_output=True)
+    with open(o, "r+b") as f:
+        f.write(sector0)
+    if uefi:
+        delete_on_esp(o, "::/EFI")
+    return o
+
+
+def patch_bytes(f, old: bytes, new: bytes) -> int:
+    """Replaces every OLD in the open file F with NEW, of the same length, in place;
+    returns how many."""
+    assert len(old) == len(new)
+    n = 0
+    with mmap.mmap(f.fileno(), 0) as m:
+        i = m.find(old)
+        while i >= 0:
+            m[i:i + len(new)] = new
+            n += 1
+            i = m.find(old, i + len(new))
+        m.flush()
+    return n
+
+
+def without_esp_menu(img: str, tmp: str) -> str:
+    """A copy of IMG in TMP whose EFI partition (GPT partition 2) has no boot/grub: its
+    GRUB then finds no prefix there and searches every disk for /.disk/info."""
+    o = os.path.join(tmp, "booted.img")
+    subprocess.run(["cp", "--sparse=always", img, o], check=True)
+    delete_on_esp(o, "::/boot")
+    return o
+
+
+def delete_on_esp(img: str, path: str) -> None:
+    """Deletes PATH (mtools' ::/...) from IMG's EFI partition, GPT partition 2."""
+    r = subprocess.run([shutil.which("sgdisk") or "/sbin/sgdisk", "-i", "2", img], check=True,
+                       capture_output=True, text=True)
+    first = int(re.search(r"^First sector: (\d+)", r.stdout, re.M)[1])
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mdeltree", "-i", f"{img}@@{first * 512}", path], check=True, capture_output=True, env=env)
+
+
+def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64", uefi: bool = True) -> list[str]:
     """IMG as a 16 GB USB stick on bus usb.0, writes to an overlay, the boot device.  With
-    OTHER, that one too, with no boot index, as a SATA disk (amd64: the machine's AHCI or
-    IDE bus) or a SCSI one (arm64: virtio-scsi): Linux names it sda, before IMG, every
-    time.  Two USB sticks race: usb-storage scans each a second after it enumerates, and
-    either may come first; behind a hub, which would delay IMG, OVMF ignores IMG's boot
-    index and boots OTHER.  Each stick bigger than its image, like a real one: the
-    image's backup GPT header then isn't at the end of the disk."""
+    OTHER (other_copy's), that one too, as a SCSI disk on virtio-scsi in PCI slot 3,
+    before the USB controller's (qemu_command puts it in slot 16 then): Linux names it
+    sda, before IMG, every time, and GRUB's efidisk, which sorts disks by device path,
+    lists it first.  Under UEFI OTHER has boot index 1 and IMG 2: OVMF connects only the
+    disks with one; OTHER can't boot (other_copy), so IMG does.  Under BIOS IMG has 1,
+    OTHER 2.  Two USB sticks race: usb-storage scans each a second after it
+    enumerates, and either may come first; behind a hub, which would delay IMG, OVMF
+    ignores IMG's boot index and boots OTHER.  Each stick bigger than its image, like a
+    real one: the image's backup GPT header then isn't at the end of the disk."""
     def overlay(name: str, path: str) -> str:
         o = os.path.join(tmp, name + ".qcow2")
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
                         "-b", os.path.abspath(path), o, "16G"], check=True)
         return o
     cmd = []
+    mine, its = (2, 1) if other is not None and uefi else (1, 2)
     if other is not None:
         cmd += ["-drive", f"if=none,id=other,format=qcow2,file={overlay('other', other)}"]
-        if arch == "arm64":
-            cmd += ["-device", "virtio-scsi-pci,id=oscsi",
-                    "-device", "scsi-hd,bus=oscsi.0,drive=other,serial=BKOOTHER"]
-        else:
-            cmd += ["-device", "ide-hd,bus=ide.0,drive=other,serial=BKOOTHER"]
+        cmd += ["-device", "virtio-scsi-pci,id=oscsi,addr=0x3",
+                "-device", f"scsi-hd,bus=oscsi.0,drive=other,serial=BKOOTHER,bootindex={its}"]
     return cmd + ["-drive", f"if=none,id=stick,format=qcow2,file={overlay('stick', img)}",
-                  "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1"
+                  "-device", f"usb-storage,bus=usb.0,drive=stick,bootindex={mine}"
                   + (",serial=BKOBOOT" if other is not None else "")]
 
 
@@ -277,7 +346,7 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
             "-device", "scsi-cd,bus=scsi0.0,drive=cd,bootindex=1",
         ]
     else:
-        cmd += ["-device", "qemu-xhci,id=usb"] + usb_sticks(img, other, tmp, "arm64")
+        cmd += ["-device", "qemu-xhci,id=usb" + (",addr=0x10" if other else "")] + usb_sticks(img, other, tmp, "arm64")
     code, vars_template = FIRMWARE_ARM64[mode]
     vars_copy = os.path.join(tmp, "AAVMF_VARS.fd")
     shutil.copy(os.path.join(AAVMF, vars_template), vars_copy)
@@ -300,8 +369,8 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
     if media == "cdrom":
         cmd += ["-drive", f"file={img},media=cdrom,readonly=on"]
     else:
-        cmd += ["-device", USB_CONTROLLER.get(platform, "qemu-xhci") + ",id=usb"]
-        cmd += usb_sticks(img, other, tmp)
+        cmd += ["-device", USB_CONTROLLER.get(platform, "qemu-xhci") + ",id=usb" + (",addr=0x10" if other else "")]
+        cmd += usb_sticks(img, other, tmp, uefi=mode != "bios")
     machine = MACHINE.get(platform, "q35")
     if mode == "bios":
         return cmd + ["-machine", machine]
@@ -323,9 +392,13 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
 
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
         user: str, manifest: str | None = None, arch: str = "amd64",
-        other: str | None = None) -> bool:
+        other: str | None = None, no_esp_menu: bool = False) -> bool:
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
+        if other:
+            other = other_copy(other, tmp, uefi=mode != "bios")
+        if no_esp_menu:
+            img = without_esp_menu(img, tmp)
         proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch, other),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
@@ -494,8 +567,10 @@ def main() -> int:
     ap.add_argument("--arch", choices=ARCHES, default=host_arch(),
                     help="the image's architecture (default: this host's, %(default)s)")
     ap.add_argument("--other-stick", metavar="IMG2",
-                    help="a second stick, ahead of IMG on the USB bus but not booted; "
-                         "then check that the system came up from IMG (Linux, USB)")
+                    help="a second stick (a copy of IMG2 with its own GUIDs; may be IMG), which "
+                         "Linux finds first; then check that the system came up from IMG (Linux, USB)")
+    ap.add_argument("--no-esp-menu", action="store_true",
+                    help="with --other-stick: boot a copy of IMG without boot/grub on its EFI partition")
     args = ap.parse_args()
     # A stop (stick/boot-modes.sh's, or a job's) unwinds run(): its finally kills QEMU.  Once:
     # a second signal (the group's TERM after boot-modes.sh's) must not cut that finally short.
@@ -513,9 +588,11 @@ def main() -> int:
         ap.error(f"arm64 has no {args.platform} image: linux only")
     if args.other_stick and (args.platform != "linux" or args.media != "usb"):
         ap.error("--other-stick is for the Linux image as a USB stick")
+    if args.no_esp_menu and not args.other_stick:
+        ap.error("--no-esp-menu goes with --other-stick")
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
-             args.manifest, args.arch, other=args.other_stick)
+             args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu)
     return 0 if ok else 1
 
 

@@ -2128,6 +2128,7 @@
   "proxmox9": {
    "kind": "ssh",
    "plat": "linux",
+   "memory": 4096,
    "harness": [
     "testvm/make-proxmox.sh",
     "testvm/proxmox/**",
@@ -2150,11 +2151,13 @@
     },
     "fw": "uefi",
     "established": false
-   }
+   },
+   "notes": "memory 4096: at vm-run's 2048 (no swap, ZFS root) the update ran out of memory, pve-manager's restarts holding old and new pvedaemon/pveproxy workers at once, 1.6 GB anon; the OOM killer took pvedaemon, pveproxy workers and root's user manager mid-apt-get (t2v-20261204T0725-2db8)"
   },
   "proxmox9-mirror": {
    "kind": "ssh",
    "plat": "linux",
+   "memory": 4096,
    "harness": [
     "testvm/make-proxmox.sh",
     "testvm/proxmox/**",
@@ -2177,7 +2180,8 @@
     },
     "fw": "uefi",
     "established": false
-   }
+   },
+   "notes": "memory 4096: at vm-run's 2048 (no swap, ZFS root) the update ran out of memory, pve-manager's restarts holding old and new pvedaemon/pveproxy workers at once, 1.6 GB anon; the OOM killer took pvedaemon, pveproxy workers and root's user manager mid-apt-get (t2v-20261204T0725-2db8)"
   },
   "qubes43": {
    "kind": "qubes",

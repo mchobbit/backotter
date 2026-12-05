@@ -105,6 +105,10 @@ class Spec(unittest.TestCase):
         self.assertIn("testvm/test2/guest/probe-qubes.sh", q["harness"])
         d = self.sf.entry("dragonfly6")
         self.assertEqual((d["cpus"], d["memory"], d["timeout_s"]), (4, 6144, 7200))
+        # Proxmox VE: 2048 ran the update out of memory (t2v-20261204T0725-2db8: pve-manager's
+        # restarts held old and new pvedaemon/pveproxy workers at once, 1.6 GB anon, no swap)
+        for g in ("proxmox9", "proxmox9-mirror"):
+            self.assertEqual(self.sf.entry(g).get("memory"), 4096, g)
         self.assertEqual(self.sf.entry("manjaro")["checks"]["kernels_max"], 3)
         self.assertTrue(self.sf.entry("arch")["try"])
         # TrueNAS (truenas.md): apt is off and vm-update refuses --try and the update, so a probe boot only

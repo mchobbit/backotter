@@ -735,7 +735,8 @@ On the stick, the restore code looks only at the disk it booted from:
    `/.disk/backotter.json` gives the config partition's number.  That
    /cdrom is the stick the firmware booted, even with other sticks plugged
    in, is the image's doing since 2026-12-05: each build has its own casper
-   UUID, and GRUB passes casper `live-media=` with its own stick's partition 1
+   UUID, GRUB passes casper `live-media=` with its own stick's partition 1,
+   and `bko-stick-backup`'s first run gives the stick its own GUIDs
    (ro-boot.md, "Two sticks").  `bko-stick-backup` and `bko-realworld-1a`
    also refuse when that can't be trusted.  The BSD
    images find the boot disk from the device their root is mounted from, the

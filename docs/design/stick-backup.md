@@ -143,7 +143,10 @@ backup header sits at the end of the image, not of the stick.
   stick, the first time), a new UUID is written there first
   (stick-config.md's own rule for the first write to a stick).
 - `sgdisk -e` (backup GPT to the end of the stick), then
-  `sgdisk -a 2048 -n 4:0:0 -t 4:8300 -c 4:BKOBACKUP` (1 MiB aligned).
+  `sgdisk -a 2048 -n 4:0:0 -t 4:8300 -c 4:BKOBACKUP -G` (1 MiB aligned;
+  `-G`: new disk and partition GUIDs, so that two sticks written from one
+  IMG are told apart from then on: ro-boot.md, "Two sticks").  The old and
+  new PARTUUIDs go to `/run/backotter/moved-partuuids`, and udev is told.
 - **Sector 0 must come out unchanged**: it is the hybrid MBR that BIOS
   boots through.  sgdisk always rewrites it (it sizes the protective
   0xEE entry to the whole stick and drops xorriso's second, bootable
@@ -151,7 +154,7 @@ backup header sits at the end of the image, not of the stick.
   doesn't read back byte for byte.  INT, TERM and HUP are ignored from the
   save until the read-back, and a pending flag makes the exit handler put
   sector 0 back if the run ends in between anyway.  Then `sgdisk -v`, and
-  partitions 1-3 must be exactly as before.
+  partitions 1-3 must be exactly as before but for their GUIDs.
 - udev usually adds the new partition itself; else `partx -a --nr 4` (the
   stick's other partitions are in use; no re-read of the whole table).
   Wait for the device node, and check the kernel's start and size against
@@ -282,9 +285,10 @@ updated; in short:
   write, naming what to unplug, when the boot's `live-media=` isn't
   /cdrom's partition, when an identical copy of the stick is plugged in,
   or, with no `live-media=` (an older image), when any other BackOtter
-  stick is.  Q16-Q18, PASS with Q1 on Cinqcent 2026-12-05 (run
-  20261205-213223).  Q10's backup half passed again after that change; its
-  restore half was cut short when the RAM disk filled.
+  stick is.  The first run gives the stick its own GUIDs (`sgdisk -G`), so
+  two sticks written from one IMG are refused only until one of them has
+  had its first run.  Q16-Q19 and Q1-Q3 PASS on Chopin 2026-12-05 (runs
+  20261205-224031, -224855, -225255).
 - No unit test against `testvm/rescue/fake-bin`: the refusals are tested
   for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
   blkid and mount would only imitate.
@@ -319,6 +323,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q16 | An identical copy of the stick plugged in too (ahead of it on the USB bus) | refused ("an identical copy of this stick is plugged in"); both sticks and the disk hold no writes |
 | Q17 | A stick of an image from before the two-stick fix (no `live-media=`) booted, with a current stick plugged in | refused ("another BackOtter stick is plugged in"); nothing written anywhere |
 | Q18 | A stick of another build plugged in too | a boot faked to name the other stick's partition (a bind mount over /proc/cmdline) is refused; then a run passes; partition 4 only on the booted stick, the other's overlay holds no writes |
+| Q19 | Two sticks of one image: S grown by a first run alone, T not; T booted beside S, then S beside T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; T's run passes (no refusal: the GUIDs differ), and S's second run passes on S (two snapshots); each time /cdrom is the booted stick and the other holds no writes |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
 `testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into

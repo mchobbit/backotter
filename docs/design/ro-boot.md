@@ -253,11 +253,14 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
   The EFI partition has no `/boot/grub`, so the config runs
   `search --file --set=root /.disk/info`.  That takes the first disk with
   the file, any BackOtter or stock Ubuntu stick, and reads that disk's
-  menu, kernel and initrd.  BIOS GRUB is rooted on BIOS drive 0x80, the
-  booted disk, so it never searched.
+  menu, kernel and initrd.  GRUB lists UEFI disks by device path, so a
+  disk on a lower PCI slot or USB port comes first.  BIOS GRUB is rooted on
+  BIOS drive 0x80, the booted disk, and never searched.
 - **casper.**  `find_livefs` mounts the first ISO 9660, in `/sys/block`
   order, whose `.disk/casper-uuid-*` matches the initrd's.  Every stick
-  matched.
+  matched.  And `check_dev` skips an ISO 9660 whose UUID it has tried
+  already (`$tried`): an older stick booted beside a newer one, the newer
+  first, found no live file system at all (seen in QEMU).
 - GPT GUIDs already differed per build: xorriso draws them at random.
   Only byte-identical copies share them.
 
@@ -268,31 +271,41 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
    `conf/uuid.conf`.  So casper's own search accepts only sticks of this
    build.  The GPT disk GUID is set to the image_id as well
    (`-boot_image any gpt_disk_guid=`), and xorriso derives the partition
-   GUIDs from it.  md5sum.txt is updated.  The build dies unless the ISO
-   has exactly one `.disk/casper-uuid*` and the initrd exactly one
-   `conf/uuid.conf`.
+   GUIDs from it.  The ISO 9660 UUID is the build's time
+   (`-volume_date uuid`, its last two digits from the image_id).
+   md5sum.txt is updated.  The build dies unless the ISO has exactly one
+   `.disk/casper-uuid*` and the initrd exactly one `conf/uuid.conf`, and
+   checks the GPT disk GUID and the ISO 9660 UUID of the result.
 2. **GRUB roots on its own stick.**  The EFI partition (appended
    partition 2, also the UEFI El Torito image) gets `boot/grub/grub.cfg`.
    So the prefix exists and the memdisk config never searches.  That file
-   takes the disk from `$cmdpath` (`(hd1,gpt2)/EFI/boot`), roots on that
-   disk's ISO 9660 (`,gpt1`, else the whole disk, whichever has
-   `.disk/backotter.json`), and sources its `boot/grub/grub.cfg`.
+   takes the disk from `$root`, the EFI partition GRUB was loaded from
+   (`$cmdpath` is empty in Ubuntu's GRUB, under UEFI and BIOS), roots on
+   that disk's ISO 9660 (`,gpt1`, else the whole disk, whichever has
+   `.disk/backotter.json`), exports `bko_boot_disk`, and sources its
+   `boot/grub/grub.cfg`.  If this stick has no ISO 9660 with the marker,
+   it searches as the stock config does; if that finds nothing, it reads
+   `$cmdpath/grub.cfg` as the stock one would, never itself again.
    Nothing else in the partition changes, and no signature covers that
    file, so shim and GRUB boot under Secure Boot as before.  The build
    checks the result: the partition must be byte-identical to the one it
-   made, and the GPT disk GUID must be the image_id.
-3. **The menu pins casper.**  `grub.cfg` (UEFI and BIOS, amd64 and
-   arm64) compares `$cmdpath`'s disk with `$root`'s.  If they differ (an
-   older stick's GRUB searched and landed here), it hands over once to
-   the booted disk's `grub.cfg` (`configfile`; `bko_handed_over` guards
-   against a loop).  Then `probe --part-uuid (hdN,gpt1)` gives
-   `live-media=/dev/disk/by-partuuid/<uuid> live-media-timeout=30` to
-   every BackOtter entry.  If anything is missing (no `$cmdpath` disk, a
-   CD, no GPT, probe fails), the entries boot as before, without them.
-   `regexp`, `probe`, `part_gpt` and `test` are built into Ubuntu 26.10's
-   signed `grubx64.efi` (read from its module list), and the Secure Boot
-   boot below passes.  BIOS GRUB loads them from the ISO's
-   `boot/grub/i386-pc`.
+   made.
+3. **The menu pins casper, when it can tell.**  `grub.cfg` (UEFI and
+   BIOS, amd64 and arm64) takes the booted disk from `bko_boot_disk`
+   (UEFI), else `$cmdpath`, else, under BIOS only, `$root`.  When `$root`
+   is on that disk, `probe --part-uuid` of the GPT partition GRUB rooted
+   on (or, rooted on the whole disk, partition 1 if it has
+   `.disk/backotter.json`) gives `live-media=/dev/disk/by-partuuid/<uuid>
+   live-media-timeout=30` to every BackOtter entry.  An older stick's
+   GRUB, which searched and found this menu on another stick, gives no
+   booted disk: no `live-media=`, so bko-stick-lib refuses.  If anything
+   else is missing (a CD, no GPT, probe fails), the entries boot as before,
+   without them.  `regexp`, `probe`, `part_gpt` and `test` are built into
+   Ubuntu 26.10's signed `grubx64.efi` (read from its module list), and
+   the Secure Boot boots below pass.  BIOS GRUB loads them from the ISO's
+   `boot/grub/i386-pc`.  (A first version handed over to the booted disk's
+   menu by `$cmdpath`; with `$cmdpath` empty it could never run, and
+   pinned the other stick's own partition instead.  It is gone.)
 4. **casper takes live-media= first.**  `find_livefs` tries `LIVEMEDIA`
    first, skipping the UUID check, and autodetects only once its try count
    reaches `LIVEMEDIA_TIMEOUT`.  But casper 26.10.2 never sets
@@ -305,6 +318,14 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
    and `bko-holt stick` takes the disk from that name.  The build dies
    unless that line, the `LIVEMEDIA_TIMEOUT` test and init's conf.d loop
    are there exactly as expected.
+5. **Sticks of one IMG become distinct.**  Every stick written from the
+   same IMG has the same PARTUUIDs, so `live-media=` can't tell two of them
+   apart.  `bko-stick-backup`'s first run, which writes the GPT anyway to
+   add partition 4, gives the stick new disk and partition GUIDs (`sgdisk
+   -G`, in the same sgdisk call, inside the sector 0 save and restore).
+   GRUB reads the PARTUUID at each boot, so the next boot pins the new
+   one.  For the rest of the boot, `$RUN/moved-partuuids` maps the old to
+   the new, and `one_stick` takes the boot's old `live-media=` through it.
 
 ### The guard (bko-stick-lib, `one_stick`)
 
@@ -313,71 +334,108 @@ before anything is written, now refuses, naming what to unplug (device,
 model, size, serial), when:
 
 - `live-media=/dev/disk/by-partuuid/X` is on the command line and /cdrom's
-  partition isn't X.  The system came up from another stick than the one
-  booted.
+  partition isn't X (nor X's new name since `sgdisk -G`).  The system came
+  up from another stick than the one booted.
 - Another disk has a partition with /cdrom's PARTUUID.  That is an
-  identical copy, and which of the two /cdrom is can't be told.
-- There's no `live-media=` (an older image, or GRUB couldn't tell), and
-  another disk carries a BackOtter image: an ISO 9660 and a BACKOTTER
-  partition, or an ISO 9660 with `.disk/backotter.json`, mounted
-  read-only to look.
+  identical copy (two sticks written from one IMG, neither run yet), and
+  which of the two /cdrom is can't be told.
+- There's no `live-media=` (an older image, an older stick's GRUB, or
+  GRUB couldn't tell), and another disk carries a BackOtter image: an ISO
+  9660 and a BACKOTTER partition, or an ISO 9660 with
+  `.disk/backotter.json`, mounted read-only to look.
 
 A stick of another build is allowed when the pin matches: its own UUID
-keeps casper off it.
+keeps casper off it.  So is a stick of the same build once either of the
+two has had its first run.
+
+BackShot1's `bs1-to-stick`, which points BootNext at the stick from the
+installed system, refuses too when more than one disk has a BACKOTTER
+partition (or picks bs1.conf's `STICK_SERIAL`).
 
 ### Not covered
 
 - Two sticks made before this fix: whichever system comes up is an old
   one, without the guard.  A new stick and an old one are covered both
-  ways.  A new stick booted always comes up as itself.  An old stick
-  booted hands over to itself if its GRUB lands on the new stick (step 3).
-  Then the guard, if it's injected, sees no `live-media=` and refuses
-  (Q17).
+  ways: a new stick booted comes up as itself; an old stick booted whose
+  GRUB lands on the new stick's menu gets no `live-media=`, and the guard
+  refuses (Q17).
+- Two sticks written from one IMG, both before their first run: the guard
+  refuses ("identical copy") until one is unplugged.
 - `bko-holt stick` and bko-rescue still take /cdrom at its word.  They
   read the config there and never write a stick's partition table.  The
   guard is in the shell tools only.
+- A CD (or El Torito boot of a stick) beside a second stick: no GPT, so no
+  `live-media=`; casper's own UUID search still keeps other builds out,
+  but two copies of one build aren't told apart, and the guard refuses.
+- `toram`: not tried with two sticks.
 - arm64: the same code, untested.  Its `grubaa64.efi` module list wasn't
   read (no arm64 ISO on the build hosts used).  If `regexp` or `probe` is
   missing there, the menu boots as before.
-- The ISO 9660 volume UUID is still the stock one.  Nothing of ours reads
-  it, but `/dev/disk/by-uuid/2026-10-11-00-23-25-00` is ambiguous with
-  two sticks.
+- A stock Ubuntu stick booted beside a BackOtter one may come up as
+  BackOtter (its GRUB searches): no `live-media=`, and the BackOtter
+  stick is the only BackOtter disk, so the guard allows it; that stick
+  then is the one the tools use, which is what the person sees.
 
 ### Tests
 
-- boot-test.py `--other-stick IMG2`: IMG2 as a SATA disk with no boot
-  index, so Linux numbers it sda, ahead of the USB stick the firmware
-  boots.  Two USB sticks race: usb-storage scans each one a second after
-  it enumerates, and either may come first.  Behind a USB hub, OVMF
-  ignores the stick's boot index and boots the other one.
-  `stick/linux/two-stick-checks.sh` checks that the order came out that
-  way (`other-stick-first`), that /cdrom is on the booted stick (by its
-  serial), and that /cdrom's marker is the booted image's.  `checks.sh`
-  gains `casper-identity` and `config-checks.sh` gains `live-media` for
-  every boot.
-- stick-backup-qemu.py Q16-Q18 (stick-backup.md).  There both sticks are
-  on USB, so that the other one is external to the tools.
+- boot-test.py `--other-stick IMG2`: a copy of IMG2 with its own GPT
+  GUIDs (`sgdisk -G`) and `hostname=bkoothers` in its menu, on
+  virtio-scsi in PCI slot 3, before the USB controller (slot 16).  Linux
+  numbers it sda, and under UEFI GRUB lists it first.  Under UEFI it has
+  boot index 1 (OVMF connects only disks with one) and no `EFI/` on its
+  EFI partition, so OVMF can't boot it and boots the stick (index 2).
+  `stick/linux/two-stick-checks.sh` checks the order
+  (`other-stick-first`), that /cdrom is on the booted stick (by serial),
+  that /cdrom's marker is the booted image's, and that the menu was the
+  booted stick's (`booted-stick-menu`: `hostname=backotter`, not
+  `bkoothers`).  IMG2 may be IMG itself: the same build on a second stick,
+  told apart only by `live-media=`.  `--no-esp-menu` boots a copy of IMG
+  without `boot/grub` on its EFI partition, as an older stick.
+  `checks.sh` gains `casper-identity` and `config-checks.sh` gains
+  `live-media` for every boot.  boot-modes.sh has `uefi-2stick` and
+  `bios-2stick` (IMG beside a copy of itself) for an image round; they
+  aren't in img-one.sh's mode list yet.
+- stick-backup-qemu.py Q16-Q19 (stick-backup.md).  There both sticks are
+  on USB, the other on the lower port with boot index 3, so that it is
+  external to the tools and GRUB lists it first.
 
-Results, 2026-12-05 on Cinqcent, with two `make-img.sh --test` builds of
-this tree (A, B) and the Dec 1 layer:
+Results, 2026-12-05 (second round, after an independent review), with
+two `make-img.sh --test` builds of this tree, A and B (the Dec 1 layer),
+and dev.20261201 ("Dec 1", from before the fix).  boot-test.py on Cage and
+Copland, logs in `~/backotter-work/twostick2-wt/logs/` there; the
+stick-backup runs on Chopin, in `~/backotter-work/twostick2-wt/runs/`:
 
-- A booted with B as the other disk, and A with dev.20261201 as the
-  other: uefi, uefi-secureboot and bios all come up from A.  The other
-  disk is sda; `live-media=` names A's partition 1, and /cdrom is
-  /dev/sdb1.  The UEFI CD boot has no `live-media=` and passes.
-- Control: dev.20261201 booted beside a copy of itself.  Under both UEFI
-  and BIOS, /cdrom is the copy: the bug, reproduced.
-- A with its EFI partition's `boot/grub` removed, beside dev.20261201,
-  still came up from A under OVMF.  So in QEMU GRUB's search found the
-  booted stick first anyway, and that part is proven only by reading
-  GRUB's memdisk config.  With `boot/grub` there but no grub.cfg in it,
-  GRUB stops at its prompt.  So the file is what GRUB reads when it's
-  there.
-- The only failing checks were `ro-boot-units-masked` and
-  `ro-boot-udev-masked`.  Both come from the Dec 1 layer the test builds
-  reused, which predates the ro-boot masks.
-- stick-backup-qemu.py Q16, Q17, Q18 and Q1: PASS.
-
+- **Control, the bug reproduced with both disks visible:** Dec 1 booted
+  beside a copy of itself (Cage, `control-uefi`): the other stick's menu
+  (`hostname=bkoothers`) and /cdrom on the other stick.  Under BIOS
+  (`control-bios`) GRUB used the booted stick's menu, and casper still
+  mounted the other.
+- **Fixed, both disks visible, the other first for Linux and GRUB:** A
+  beside B (`ab-uefi`, `ab-uefi-secureboot`, `ab-bios`), A beside a copy
+  of A with new GUIDs (Copland `same-uefi`, `same-bios`,
+  `same-uefi-secureboot`: only `live-media=` tells them apart), and A
+  beside Dec 1 (`adec1-uefi`, `adec1-bios`): every one came up from A
+  through A's menu, `live-media=` A's partition 1, /cdrom /dev/sdb1.
+- **An older stick booted beside A** (`dec1a-uefi`): Dec 1's GRUB found
+  A's menu, which named no partition (no `live-media=`); the system came
+  up from A, so bko-stick-lib refuses (Q17).  Under BIOS (`dec1a-bios`)
+  Dec 1 came up as itself.  Before the per-build ISO 9660 UUID, Dec 1
+  beside B didn't boot at all (casper's `$tried`).  `noesp-uefi` (A
+  without its EFI partition's `boot/grub`, beside B) is the same case.
+- **live-media-timeout= takes effect** (Cage, `timeout-A4`,
+  `timeout-A4-badpin`): A with its menu's pin made to name no partition
+  reached login in 52 s against 23 s, casper waiting its 30 tries before
+  its own search.
+- The only other failing checks were `ro-boot-units-masked` and
+  `ro-boot-udev-masked` (and Dec 1's `casper-identity` and `live-media`),
+  which come from the Dec 1 layer the test builds reused and from Dec 1
+  predating the fix.
+- stick-backup-qemu.py, run 20261205-224031: Q16, Q17, Q18 and Q1 PASS;
+  Q19 PASS in run 20261205-224855 (the first run's one failure was the
+  test's own: it counted snapshots on `LABEL=BKOBACKUP`, which both sticks
+  had).  Q1, Q2 and Q3 PASS in run 20261205-225255: the stick with its new
+  GUIDs boots under SeaBIOS and OVMF, and the next boot's `live-media=`
+  names the new PARTUUID.
 ## Other images (survey only)
 
 None of them sets up a mount, swap, fsck or import of an internal disk.

@@ -802,18 +802,27 @@ if [[ $NEW_PART == yes ]]; then
         restore_sector0 && S0_PENDING=no
     fi
     trap 'die "interrupted during: $STEP"' INT TERM HUP
+    # The PARTUUIDs map first, before anything below can stop the run: -G is
+    # on the stick now, and without the map one_stick would take this boot's
+    # live-media= for another stick's until the next boot.
+    if [[ $rc -eq 0 ]]; then
+        if stick_table >"$WORK/table-after.txt"; then
+            moved_partuuids
+        else
+            rm -f "$WORK/table-after.txt"
+        fi
+    fi
     [[ $S0_PENDING == no ]] ||
         die "sector 0 of the stick doesn't read back as it was; put it back by hand: dd if=$WORK/sector0 (also in $SAVED) of=/dev/$STICK bs=$SECTOR count=1 conv=notrunc,fsync"
     say "sector 0 is as it was"
     [[ $rc -eq 0 ]] || die "sgdisk failed (exit $rc); sector 0 is as it was, the GPT may have been moved to the end of the stick (the old one is in $SAVED)"
-    run sgdisk -v "/dev/$STICK" || die "sgdisk -v finds the stick's new GPT wrong"
-    stick_table >"$WORK/table-after.txt" || die "can't read the stick's new GPT"
+    [[ -s $WORK/table-after.txt ]] || die "can't read the stick's new GPT"
     run cat "$WORK/table-after.txt"
+    run sgdisk -v "/dev/$STICK" || die "sgdisk -v finds the stick's new GPT wrong"
     # Their GUIDs (the last field) are new: -G.
     awk -v n="$PARTNO" '$1 != n { $6 = ""; print }' "$WORK/table-after.txt" |
         cmp -s <(awk '{ $6 = ""; print }' "$WORK/table-before.txt") - ||
         die "the stick's partitions 1-$((PARTNO - 1)) aren't as they were after sgdisk"
-    moved_partuuids
     awk -v n="$PARTNO" -v name="$NAME" -v f="$first" '$1 == n && $4 == name && $2 == f { ok = 1 } END { exit !ok }' "$WORK/table-after.txt" ||
         die "sgdisk made no partition $PARTNO named $NAME at sector $first"
     # The image's partitions are in use, so the kernel can't re-read the whole

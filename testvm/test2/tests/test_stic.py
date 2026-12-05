@@ -1722,5 +1722,37 @@ class TestSticScratch(unittest.TestCase):
         self.assertEqual((s0["ceil"], s0["ssd"]), ((9.0, 10.1), None))
 
 
+class TestFsrtInGuest(unittest.TestCase):
+    """A check that runs fs_roundtrip.py in its guest one file system after
+    another: a step that runs out of time is stopped in the guest, where
+    fs_roundtrip.py's SIGTERM handler destroys its pools and datasets, and its
+    work directory (four repositories) goes whatever it left, so that the next
+    file system's run finds the root's room again.  ubuntu26-zfs on Choubox
+    (t2s-20261204T0706-0abd): zfs-ds ran past vm_ssh's T=420, which only cut
+    the ssh; fs_roundtrip.py ran on in the guest, its repositories stayed, and
+    zfs, ext4, real.sh and the non-root run all ended on a full rpool."""
+    GUESTS = ("ubuntu26-zfs",)
+
+    def test_stopped_in_the_guest_and_cleared(self):
+        import re
+        for g in self.GUESTS:
+            with open(os.path.join(REPO, "testvm", "stictest1", g, "check.sh"), encoding="utf-8") as f:
+                code = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
+            m = re.search(r'T=(\d+) vm_ssh "[^"\n]*\btimeout -k (\d+) (\d+) python3 -I \$C/fs_roundtrip\.py \$fs"', code)
+            self.assertIsNotNone(m, f"{g}: fs_roundtrip.py runs under the guest's own timeout")
+            outer, kill, inner = map(int, m.groups())
+            self.assertGreater(outer, inner + kill, f"{g}: the ssh outlives the guest's timeout")
+            self.assertGreaterEqual(inner, 900, f"{g}: room for a small host (Choubox ran past 420 s)")
+            after = code[m.end():code.index("verdict.py judge fsrt", m.end())]
+            # the work directory goes, results.json or not
+            self.assertRegex(after, r'd=/root/bko/fs-roundtrip/\$PREFIX/\$fs\b', g)
+            self.assertNotIn("results.json' | head", after, g)
+            self.assertRegex(after, r'rm -rf \\?\$d\b', g)
+            # and whatever this file system's run left in the guest
+            self.assertIn("$PREFIX-$fs-", after, g)
+            self.assertIn("zpool destroy", after, g)
+            self.assertIn("zfs destroy -r", after, g)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -103,13 +103,31 @@ ZFS_ATIME0=""
 [[ $ZAT == 0 ]] && ZFS_ATIME0=1
 
 # 1. fs_roundtrip.py
+# Each file system's run is stopped by a timeout in the guest, not by
+# vm_ssh's, which only cuts the ssh: fs_roundtrip.py's SIGTERM handler then
+# destroys its pools and datasets.  Its work directory (four repositories,
+# about 1.1 GiB each) goes whether it finished or not, and whatever a killed
+# run left (pools, datasets, loop images) is cleared, so that the next run
+# finds rpool's room again; rpool's use after each is logged.  900 s: Choubox
+# ran zfs-ds past the old 420 s (big hosts take 240-330 s); the ssh cut left
+# fs_roundtrip.py running and its repositories in place, and zfs, ext4,
+# real.sh and the non-root run all ended on a full rpool
+# (t2s-20261204T0706-0abd).
 for fs in zfs-ds zfs ext4; do
     s=$SECONDS
-    T=420 vm_ssh "cd /root/bko && BKO_FSRT_PREFIX=$PREFIX RESTIC_BKO=$RB RUSTIC_BKO=$UB python3 -I $C/fs_roundtrip.py $fs" >"$LOGS/fsrt-$fs.log" 2>&1
+    T=1000 vm_ssh "cd /root/bko && BKO_FSRT_PREFIX=$PREFIX RESTIC_BKO=$RB RUSTIC_BKO=$UB timeout -k 60 900 python3 -I $C/fs_roundtrip.py $fs" >"$LOGS/fsrt-$fs.log" 2>&1
     rc=$?
     rm -rf "${LOGS:?}/fsrt-$fs" && mkdir -p "$LOGS/fsrt-$fs"
-    T=300 vm_ssh "d=\$(dirname \$(find /root -path '*fs-roundtrip*/$PREFIX/$fs/results.json' | head -n 1)) && cd \$d && tar -cf - --exclude=./restic-bko --exclude=./rustic-bko --exclude=./restic-to-rustic --exclude=./rustic-to-restic . && rm -rf \$d" |
+    T=300 vm_ssh "d=/root/bko/fs-roundtrip/$PREFIX/$fs; [ -d \$d ] || exit 0; (cd \$d && tar -cf - --exclude=./restic-bko --exclude=./rustic-bko --exclude=./restic-to-rustic --exclude=./rustic-to-restic --exclude=./identity .); rm -rf \$d" |
         tar -C "$LOGS/fsrt-$fs" -xf - 2>/dev/null
+    T=300 vm_sh "P=\$(zfs list -H -o name / | cut -d/ -f1)
+      for n in src dst; do
+        zpool list -H $PREFIX-$fs-\$n >/dev/null 2>&1 && echo \"left: pool $PREFIX-$fs-\$n\" && zpool destroy -f $PREFIX-$fs-\$n
+        zfs list -H \$P/$PREFIX-$fs-\$n >/dev/null 2>&1 && echo \"left: dataset \$P/$PREFIX-$fs-\$n\" && zfs destroy -r -f \$P/$PREFIX-$fs-\$n
+        mountpoint -q /mnt/$PREFIX/$fs/\$n && echo \"left: mount /mnt/$PREFIX/$fs/\$n\" && umount /mnt/$PREFIX/$fs/\$n
+        [ -e /var/tmp/$PREFIX-$fs-\$n.img ] && echo \"left: /var/tmp/$PREFIX-$fs-\$n.img\" && rm -f /var/tmp/$PREFIX-$fs-\$n.img
+      done
+      echo \"\$P after fsrt $fs: \$(zfs list -H -p -o used,avail \$P | awk '{printf \"used %.1f GiB, avail %.1f GiB\", \$1/2^30, \$2/2^30}')\"" >>"$LOGS/fsrt-$fs.log" 2>&1
     if [[ -n $ZFS_ATIME0 && $fs == zfs* && -f $LOGS/fsrt-$fs/results.json ]]; then
         # results.orig.json keeps what fs_roundtrip.py found
         python3 - "$LOGS/fsrt-$fs" >"$LOGS/fsrt-$fs.atime0" 2>&1 <<'EOF'

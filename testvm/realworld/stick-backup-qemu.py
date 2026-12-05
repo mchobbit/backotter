@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup in QEMU: cases Q1-Q18 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup in QEMU: cases Q1-Q19 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG]
@@ -32,10 +32,14 @@ and every run is driven over SSH with --password-file in the stick's RAM.
   Q18 a stick of IMG2 (another make-img.sh build: another image_id) plugged in
       too: a boot faked to name IMG2's partition is refused; then a run passes,
       and only the booted stick grows (IMG2's overlay holds no writes)
+  Q19 two sticks of TEST_IMG, one grown by a first run (which gave it its own
+      GUIDs), the other not: each, booted beside the other, backs up to
+      itself, and the other holds no writes
 
-In Q16-Q18 both sticks are on USB, the other on the port before the booted
-one's; which one Linux numbers first is a race, and the log says.  Q17 and Q18 run only when their
-image is given.
+In Q16-Q19 both sticks are on USB, the other on the port before the booted
+one's, with boot index 2 (so that OVMF connects it, and GRUB sees it); which
+one Linux numbers first is a race, and the log says.  Q17 and Q18 run only
+when their image is given; without it a default run says SKIP for them.
 
 "Nothing written" is checked twice: in the guest, by sha256 of the stick's
 first 2 MiB, BACKOTTER, its last 2 MiB and the 1 GiB after the image (and of
@@ -68,7 +72,7 @@ SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
-ALL = ["Q6", "Q7", "Q5", "Q13", "Q16", "Q17", "Q18", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12",
+ALL = ["Q6", "Q7", "Q5", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12",
        "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The stick's device, its regions the tool may write, and their hashes.
@@ -196,13 +200,13 @@ def usb(name: str, path: str, serial: str = "BKOSTICK") -> list[str]:
 
 def two_sticks(stick: str, other: str) -> list[list[str]]:
     """STICK, the one booted (serial BKOSTICK), on USB root port 2, and OTHER (BKOOTHER),
-    with no boot index, on port 1.  Both on USB, as real sticks, so that OTHER is an
-    external disk to the tools.  Which one Linux numbers first is a race (usb-storage
+    boot index 3 (the internal disk has 2), on port 1.  Both on USB, as real sticks, so that OTHER is an external
+    disk to the tools; OTHER's boot index makes OVMF connect it, so that GRUB sees it.  Which one Linux numbers first is a race (usb-storage
     scans each a second after it enumerates); stick/boot-test.py --other-stick puts the
     other one on SATA to make it first every time, and behind a hub OVMF would ignore
     STICK's boot index."""
     return [["-drive", f"if=none,id=other,format=qcow2,file={other}",
-             "-device", "usb-storage,bus=usb.0,port=1,drive=other,serial=BKOOTHER"],
+             "-device", "usb-storage,bus=usb.0,port=1,drive=other,serial=BKOOTHER,bootindex=3"],
             ["-drive", f"if=none,id=stick,format=qcow2,file={stick}",
              "-device", "usb-storage,bus=usb.0,port=2,drive=stick,serial=BKOSTICK,bootindex=1"]]
 
@@ -236,8 +240,11 @@ class Results:
         return ok
 
 
-def snapshots(vm: VM) -> int:
-    r = vm.root("mkdir -p /mnt/sc && mount -o ro LABEL=BKOBACKUP /mnt/sc && ls /mnt/sc/backups/machines/*/repo/snapshots | grep -c '^[0-9a-f]'; umount /mnt/sc")
+def snapshots(vm: VM, booted: bool = False) -> int:
+    """Snapshots on partition 4, by its label; BOOTED: the booted stick's (two sticks may
+    both have a BKOBACKUP)."""
+    dev = STICK_DEV + "; mount -o ro ${s}4" if booted else "mount -o ro LABEL=BKOBACKUP"
+    r = vm.root(f"mkdir -p /mnt/sc && {dev} /mnt/sc && ls /mnt/sc/backups/machines/*/repo/snapshots | grep -c '^[0-9a-f]'; umount /mnt/sc")
     try:
         return int(r.stdout.strip().splitlines()[0])
     except (ValueError, IndexError):
@@ -333,6 +340,7 @@ def main() -> int:
     ap.add_argument("--other-img", help="another make-img.sh --test build, for Q18")
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     a = ap.parse_args()
+    skipped: list[str] = []
     if a.cases:
         cases = a.cases.split(",")
         for c, opt, img in (("Q17", "--old-img", a.old_img), ("Q18", "--other-img", a.other_img)):
@@ -340,6 +348,10 @@ def main() -> int:
                 ap.error(f"{c} needs {opt}")
     else:
         cases = [c for c in ALL if not (c == "Q17" and not a.old_img or c == "Q18" and not a.other_img)]
+        for c, opt in (("Q17", "--old-img"), ("Q18", "--other-img")):
+            if c not in cases:
+                log(f"SKIP {c}: no {opt} given; {c} isn't run")
+                skipped.append(c)
     a.work = os.path.abspath(a.work)
     os.makedirs(a.work, exist_ok=True)
 
@@ -416,6 +428,8 @@ def main() -> int:
         q17(a, res, guest)
     if "Q18" in cases:
         q18(a, res, guest)
+    if "Q19" in cases:
+        q19(a, res, guest)
 
     # ---- Q1: the first run -------------------------------------------------------
     if "Q1" in cases:
@@ -555,6 +569,8 @@ def main() -> int:
     bad = {c: f for c, f in res.fails.items() if f}
     for c in cases:
         log(f"{c}: {'FAIL: ' + '; '.join(bad[c]) if c in bad else ('PASS' if c in res.fails else 'not run')}")
+    for c in skipped:
+        log(f"{c}: SKIP (its image wasn't given)")
     return 1 if bad else 0
 
 
@@ -829,7 +845,7 @@ def q18(a: argparse.Namespace, res: Results, guest: str) -> None:
         log(r.stdout.strip())
         res.check("Q18", r.stdout.strip().splitlines()[-1:] == ["BKOSTICK"], "/cdrom is on the booted stick")
         res.check("Q18", "live-media=/dev/disk/by-partuuid/" in r.stdout, "the boot named its partition (live-media=)")
-        sticks = [ln.split()[0] for ln in r.stdout.splitlines() if ln.startswith("BKO")]
+        sticks = [ln.split()[0] for ln in r.stdout.splitlines() if ln.startswith("BKO") and len(ln.split()) == 2]
         log(f"Q18: Linux numbered the sticks {sticks}" + ("" if sticks[:1] == ["BKOOTHER"] else " (the booted one first)"))
         # A boot that named the other stick's partition 1.
         vm.root(f"{other_dev}; u=$(sfdisk --part-uuid $o 1); "
@@ -849,6 +865,53 @@ def q18(a: argparse.Namespace, res: Results, guest: str) -> None:
     finally:
         vm.stop()
     res.check("Q18", own_data(other) == 0, f"the other stick's overlay holds no writes ({own_data(other)} bytes)")
+
+
+def q19(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """Two sticks of one image: S grown by a first run alone (sgdisk -G gave it its own
+    GUIDs), T not.  T booted beside S: the run passes and grows T; then S booted beside
+    T: the run passes on S, a second snapshot.  Each time the other stick holds no writes
+    (a fresh overlay over it) and /cdrom is the booted one."""
+    w = a.work
+    s1 = overlay(f"{w}/q19-s1.qcow2", f"{w}/stick-base.qcow2")
+    vm = VM(a, "Q19-grow", [usb("stick", s1), nvme(overlay(f"{w}/q19-internal.qcow2", guest))])
+    try:
+        if not res.check("Q19", vm.wait_ssh(), "S boots alone and answers over SSH"):
+            return
+        vm.inject()
+        before = vm.root(STICK_DEV + "; sfdisk --part-uuid $s 1", 60).stdout.strip()
+        first_run(vm, res, "Q19", "S's first run, alone,")
+        r = vm.root(STICK_DEV + "; sfdisk --part-uuid $s 1; ls -l /dev/disk/by-partuuid/; cat /run/backotter/moved-partuuids", 60)
+        log(r.stdout.strip())
+        after = r.stdout.split()[0] if r.stdout.split() else ""
+        res.check("Q19", bool(before) and bool(after) and before.lower() != after.lower(),
+                  f"the first run gave S's partition 1 a new PARTUUID ({before} -> {after})")
+        # The same boot: one_stick takes this boot's live-media=, the old PARTUUID.
+        rc, out = vm.tool("Q19", "--dry-run --password-file /run/sbk-pw")
+        res.check("Q19", rc == 0 and "became" in out, f"a later run in the same boot isn't refused, exit {rc}")
+    finally:
+        vm.stop()
+
+    def beside(name: str, booted: str, other: str, want_snapshots: int) -> None:
+        internal = overlay(f"{w}/q19-internal-{name}.qcow2", guest)
+        vm = VM(a, f"Q19-{name}", two_sticks(booted, other) + [nvme(internal)])
+        try:
+            if not res.check("Q19", vm.wait_ssh(), f"{name}: the stick boots and answers over SSH"):
+                return
+            vm.inject()
+            r = vm.root(f"{STICKS}; cat /proc/cmdline; " + STICK_DEV + "; lsblk -dno SERIAL $s", 60)
+            log(r.stdout.strip())
+            res.check("Q19", r.stdout.strip().splitlines()[-1:] == ["BKOSTICK"], f"{name}: /cdrom is on the booted stick")
+            first_run(vm, res, "Q19", f"{name}: the run")
+            res.check("Q19", snapshots(vm, booted=True) == want_snapshots, f"{name}: {want_snapshots} snapshot(s) on the booted stick")
+        finally:
+            vm.stop()
+        res.check("Q19", own_data(other) == 0, f"{name}: the other stick holds no writes ({own_data(other)} bytes)")
+
+    t1 = overlay(f"{w}/q19-t1.qcow2", f"{w}/stick-base.qcow2")
+    beside("T-beside-grown-S", t1, overlay(f"{w}/q19-s2.qcow2", s1), 1)
+    beside("grown-S-beside-T", overlay(f"{w}/q19-s3.qcow2", f"{w}/q19-s2.qcow2"),
+           overlay(f"{w}/q19-t2.qcow2", t1), 2)
 
 
 def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:

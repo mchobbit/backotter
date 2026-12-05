@@ -190,7 +190,8 @@ others are class-pending, and get a `class` row when it passes, or run themselve
 (`fanout:B2`) when it fails.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
-change is carried; a change only to `holt.plan_visible` (commands.rs, commands/tests.rs) runs the
+change is carried; a change only to `holt.plan_visible` (commands.rs, commands/tests.rs,
+scenarios.rs, scenarios/*.rs) runs the
 guests whose golden plan changed, their variants when the diff touches partition,
 assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
 before the plan diff is known (no blessed plan change, no gate:holt row at the

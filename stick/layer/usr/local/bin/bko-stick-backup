@@ -1,15 +1,16 @@
 #!/bin/bash
 # BackOtter rescue stick: back this machine up to the stick itself.
 #
-# Usage: bko-stick-backup [--password-file FILE] [--exclude PATH]... [--poweroff] [--dry-run]
+# Usage: bko-stick-backup [--password-file FILE] [--exclude PATH]... [--try-anyway]
+#                         [--wipe-old-backups] [--poweroff] [--dry-run]
 #        (as root, from the stick's shell; docs/design/stick-backup.md)
 #
 # On its first run it adds a fourth partition, BKOBACKUP, on the stick's free
-# space and formats it btrfs; later runs reuse it.  Then it reads the installed
-# system's layout off the internal disks (bko-holt dump), backs the system up
-# with rustic-bko into backups/machines/<install-id>/repo on that partition,
-# and reads the whole backup back (check --read-data).  It prints "Done" only
-# once everything is on the stick and flushed.
+# space and formats it btrfs; later runs reuse it.  Then it backs the installed
+# system up with rustic-bko into backups/machines/<install-id>/repo on that
+# partition, with its disk layout (bko-holt dump), and reads the whole backup
+# back (check --read-data).  It prints "Done" only once everything is on the
+# stick and flushed.
 #
 #   --password-file FILE  the repository's password, from a file in RAM (tmpfs):
 #                         for test benches.  Without it the password is typed:
@@ -17,6 +18,11 @@
 #   --exclude PATH        leaves PATH's contents out of the backup (the folder
 #                         itself stays): one of the folders it offers when the
 #                         stick hasn't room, a path in the installed system
+#   --try-anyway          goes ahead, without a terminal, when the estimate says
+#                         it won't fit (on a terminal the menu offers it)
+#   --wipe-old-backups    formats partition 4 over what an earlier partition 4
+#                         left where it would go (a stick the image was written
+#                         to again): the only way past that refusal
 #   --dry-run             makes every check and says what it would do; writes
 #                         nothing at all
 #   --poweroff            shuts the machine down after "Done"
@@ -24,50 +30,53 @@
 # Nothing is ever written to the internal disks: they're mounted read-only.
 # On the stick it writes the GPT (once, to add partition 4: sector 0, the
 # hybrid MBR the BIOS boots through, is put back byte for byte), partition 4,
-# and, the first time a stick from the image is used, a stick_id in
-# BACKOTTER's backotter/stick.json.  Every check that can refuse comes before
-# the first write, so a refused run leaves the stick and the disks as they were.
-# Its log stays in RAM (/run/backotter/stick-backup) until partition 4 is
-# mounted, then goes to backups/machines/<install-id>/logs/<UTC stamp>/ there.
+# and on BACKOTTER, the first time: a stick_id in backotter/stick.json, and a
+# copy of the old GPT and sector 0 in backotter/stick-backup/.  Every check that
+# can refuse comes before the first write, so a refused run leaves the stick
+# and the disks as they were.  Its log stays in RAM (/run/backotter/stick-backup)
+# until partition 4 is mounted, then goes to
+# backups/machines/<install-id>/logs/<UTC stamp>/ there.
 #
 # Handles plain partitions holding ext2/3/4, XFS, vfat and swap.  It stops at
 # LUKS, LVM, md RAID, btrfs, ZFS or anything else on the internal disks; at
-# more than one installed system; and at a filesystem the installed system
-# doesn't mount, since that wouldn't be in the backup.  A disk counts as
-# external if it's on USB, or an SD card (mmcblk*); those are left alone.
+# more than one installed system; at an ext3/4 whose journal needs replaying;
+# and at a filesystem the installed system doesn't mount, since that wouldn't
+# be in the backup.  A disk counts as external if it's on USB, or an SD card
+# (mmcblk*); those are left alone.
 #
 # When the backup won't fit, it offers to leave a folder out (on a terminal; a
-# run without one needs --exclude): a separate mount other than / and /boot*,
-# a top-level folder of / that the system can boot without, or a
-# /home/<user>.  What's left out is said in the snapshot's tags
-# (excluded:PATH), README.txt, the log, and the last line it prints.
+# run without one needs --exclude or --try-anyway): a separate mount, a
+# top-level folder of / or a /home/<user>, never one the system can't boot
+# without.  What's left out is said in the snapshot's tags (excluded:PATH),
+# README.txt, the log, and the last line it prints.
 
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 CFG=/mnt/bko-config SRC=/mnt/bko-src BK=/mnt/bko-stick-backup
 RUN=/run/backotter BIN=$RUN/bin STAMP=$(date -u +%Y%m%d-%H%M%S)
-WORK=$RUN/stick-backup/$STAMP       # RAM: the log until partition 4 is up, the saved table
+WORK=$RUN/stick-backup/$STAMP       # RAM: the log until partition 4 is up, the layout, the saved table
 LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-backup
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json
 SRC_SNAP=/mnt/bko-src               # the path the snapshots hold, as bko-realworld-1a's
 PW= PW_OURS=no DRY=no POWEROFF=no WROTE=no NEW_PART=no NEW_REPO=no ON_STICK=no
-STICK_ID= IMAGE_ID= P4= MDIR=
+TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no S0_PENDING=no SAVED=
+STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
 GIB=1073741824
 EXCL=() PREV=() CAND_DONE=no
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
-usage() { echo "usage: bko-stick-backup [--password-file FILE] [--exclude PATH]... [--poweroff] [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: bko-stick-backup [--password-file FILE] [--exclude PATH]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
         --exclude)
             [[ $# -ge 2 && $2 == /* ]] || { echo "bko-stick-backup: --exclude needs a path in the installed system, from /" >&2; exit 2; }
-            p=$2
-            while [[ $p == */ && $p != / ]]; do p=${p%/}; done
-            EXCL+=("$p")
+            EXCL+=("$2")
             shift 2
             ;;
+        --try-anyway) TRY=yes; shift ;;
+        --wipe-old-backups) WIPE=yes; shift ;;
         --poweroff) POWEROFF=yes; shift ;;
         --dry-run) DRY=yes; shift ;;
         -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
@@ -106,6 +115,13 @@ for p in t.get("partitions", []):
 
 sector0() { dd if="/dev/$STICK" bs="$SECTOR" count=1 iflag=direct status=none; }
 
+# Puts the saved sector 0 back; true if it then reads back as saved.
+restore_sector0() {
+    dd if="$WORK/sector0" of="/dev/$STICK" bs="$SECTOR" count=1 conv=notrunc,fsync oflag=direct status=none
+    blockdev --flushbufs "/dev/$STICK"
+    sector0 | cmp -s "$WORK/sector0" -
+}
+
 json_get() {    # json_get FILE KEY: the value, empty for null or none
     python3 -c 'import json, sys
 v = json.load(open(sys.argv[1])).get(sys.argv[2])
@@ -114,31 +130,78 @@ print("" if v is None else v)' "$1" "$2"
 
 hsize() { awk -v b="$1" 'BEGIN { if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
 
-need_for() { echo $(($1 + $1 / 10 + 4 * GIB)); }   # what backing up N bytes needs on the stick
+# What backing up a system using N bytes needs on the stick.  A new repository
+# takes it all, plus 10% and 4 GiB.  A later run adds only what changed: at
+# most what the system grew since the last snapshot, plus 5% of it for files
+# rewritten in place, plus 4 GiB (rustic's dedup does the rest).
+estimate() {
+    local b=$1 grew
+    if [[ -n $SNAP_BYTES ]]; then
+        grew=$((b - SNAP_BYTES))
+        [[ $grew -gt 0 ]] || grew=0
+        echo $((4 * GIB + grew + b / 20))
+    else
+        echo $((b + b / 10 + 4 * GIB))
+    fi
+}
 
-# The folders it may leave out, with their sizes, into CAND: each mount point
-# but / and /boot*, each top-level folder of / that the system can boot
-# without, and each /home/<user>.
+# Paths in the installed system, one a line, as they really are inside $SRC:
+# its symlinks followed there, not on the stick's own root.
+resolve_in_src() {
+    python3 -c '
+import os, sys
+root = sys.argv[1]
+def real(path):
+    parts, out, hops = [p for p in path.split("/") if p], [], 0
+    while parts:
+        c = parts.pop(0)
+        if c == ".":
+            continue
+        if c == "..":
+            if out:
+                out.pop()
+            continue
+        full = os.path.join(root, *out, c)
+        if os.path.islink(full):
+            hops += 1
+            if hops > 40:
+                return None
+            t = os.readlink(full)
+            if t.startswith("/"):
+                out = []
+            parts = [p for p in t.split("/") if p] + parts
+        else:
+            out.append(c)
+    return "/" + "/".join(out)
+for line in sys.stdin:
+    r = real(line.rstrip("\n"))
+    if r is not None:
+        print(r)' "$SRC"
+}
+
+# The folders it may leave out, with their sizes, into CAND: each mount point,
+# each top-level folder of /, /home and each /home/<user>, by their real paths
+# in the installed system; never / or a folder it can't boot without.
 candidates() {
     [[ $CAND_DONE == no ]] || return 0
     CAND_DONE=yes
     local t rel d b
+    HOME_REAL=$(echo /home | resolve_in_src)
     {
-        while read -r t; do
-            rel=${t#"$SRC"}
-            [[ -n $rel && $rel != /boot* ]] && echo "$rel"
-        done < <(findmnt -R -nro TARGET "$SRC")
-        for d in "$SRC"/* "$SRC"/home/*; do
-            [[ -d $d && ! -L $d ]] || continue
-            rel=${d#"$SRC"}
-            case $rel in
-                /bin | /boot* | /dev | /etc | /lib | /lib32 | /lib64 | /libx32 | /lost+found | /proc | /run | /sbin | /sys | /usr) continue ;;
-            esac
-            echo "$rel"
+        while read -r t; do echo "${t#"$SRC"}"; done < <(findmnt -R -nro TARGET "$SRC")
+        for d in "$SRC"/* "$SRC$HOME_REAL"/*; do
+            [[ -d $d && ! -L $d ]] && echo "${d#"$SRC"}"
         done
-    } | sort -u >"$WORK/candidates.list"
+        echo "$HOME_REAL"
+    } | resolve_in_src | sort -u >"$WORK/candidates.list"
     while IFS= read -r rel; do
-        [[ $rel != *,* ]] || continue       # a tag can't hold it
+        case $rel in
+            "" | / | /bin | /bin/* | /boot | /boot/* | /dev | /dev/* | /efi | /efi/* | /etc | /etc/* | /lib | /lib/* | \
+                /lib32 | /lib32/* | /lib64 | /lib64/* | /libx32 | /libx32/* | /lost+found | /proc | /proc/* | /run | /run/* | \
+                /sbin | /sbin/* | /sys | /sys/* | /usr | /usr/*) continue ;;
+            *,*) continue ;;    # a tag can't hold it
+        esac
+        [[ -d $SRC$rel ]] || continue
         b=$(du -x -s --block-size=1 "$SRC$rel" 2>>"$LOG" | cut -f1)
         [[ $b =~ ^[0-9]+$ ]] && CAND[$rel]=$b
     done <"$WORK/candidates.list"
@@ -175,11 +238,58 @@ menu() {
     PICK=$((a - 1))
 }
 
-read_password() {   # read_password PROMPT VAR
+read_password() {   # read_password PROMPT VAR: as typed, spaces and all
     local v
-    read -r -s -p "$1" v || die "no password given"
+    IFS= read -r -s -p "$1" v || die "no password given"
     echo >&2
     printf -v "$2" '%s' "$v"
+}
+
+# What an earlier partition 4 may have left where this run's would go: a stick
+# the image was written to again has no partition 4 in its GPT, but the old
+# btrfs is still there.  Sets OLD_AT (bytes), OLD_WHAT and OLD_BKO.
+probe_old() {   # probe_old FIRST_SECTOR
+    local off=$(($1 * SECTOR)) t found
+    t=$(blkid -p -O "$off" -s TYPE -o value "/dev/$STICK" 2>/dev/null)
+    if [[ -n $t ]]; then
+        OLD_AT=$off OLD_WHAT=$t
+        [[ $t == btrfs && $(blkid -p -O "$off" -s LABEL -o value "/dev/$STICK" 2>/dev/null) == "$NAME" ]] && OLD_BKO=yes
+        return 0
+    fi
+    # An earlier image may have been smaller: its partition 4 then started
+    # later.  Partitions start on a MiB; a btrfs has its superblock 64 KiB in.
+    found=$(python3 -c '
+import os, sys
+dev, start, end = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+fd = os.open(dev, os.O_RDONLY)
+for off in range(start, end, 1 << 20):
+    os.lseek(fd, off + 65536 + 64, 0)
+    if os.read(fd, 8) == b"_BHRfS_M":
+        os.lseek(fd, off + 65536 + 0x12b, 0)
+        print(off, os.read(fd, 256).split(b"\0")[0].decode("utf-8", "replace"))
+        break' "/dev/$STICK" "$off" "$(( (total - 2048) * SECTOR < off + 4 * GIB ? (total - 2048) * SECTOR : off + 4 * GIB ))")
+    if [[ -n $found ]]; then
+        OLD_AT=${found%% *} OLD_WHAT=btrfs
+        [[ ${found#* } == "$NAME" ]] && OLD_BKO=yes
+    fi
+    return 0
+}
+
+# Makes a mounted, empty or new btrfs at $BK this stick's: the marker first,
+# then the backups subvolume (a run stopped between them leaves a partition
+# that is still provably ours).
+make_ours() {
+    must python3 -c 'import json, os, sys, time
+p = sys.argv[1]
+with open(p + ".new", "w") as f:
+    json.dump({"format": "backotter-stick-backup", "schema": 1, "stick_id": sys.argv[2],
+               "image_id": sys.argv[3], "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+              f, indent=2)
+    f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(p + ".new", p)' "$BK/$MARK" "$STICK_ID" "$IMAGE_ID"
+    must btrfs filesystem sync "$BK"
 }
 
 finish() {
@@ -187,21 +297,32 @@ finish() {
     trap - EXIT INT TERM HUP
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
-    unbind
-    findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
-    release_src
+    if [[ $S0_PENDING == yes ]]; then
+        if restore_sector0; then
+            say "sector 0 put back as it was"
+        else
+            say "SECTOR 0 COULDN'T BE PUT BACK: the stick may not boot by BIOS.  Put it back with: dd if=${SAVED:-$WORK}/sector0 of=/dev/$STICK bs=$SECTOR count=1 conv=notrunc,fsync"
+        fi
+    fi
+    if [[ $OWN_MNT == yes ]]; then
+        unbind
+        findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
+        release_src
+    fi
     if [[ $ON_STICK == yes ]]; then
         printf '\n' | tee -a "$LOG"
         say "==== collecting the logs"
         lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL >"$LOGDIR/lsblk-end.txt" 2>&1
         dmesg -T >"$LOGDIR/dmesg.txt" 2>&1
-        journalctl -b --no-pager 2>/dev/null | gzip -c >"$LOGDIR/journal.txt.gz"
+        # Not sudo's lines: they carry whole command lines, a password among them.
+        journalctl -b --no-pager 2>/dev/null | grep -vE ' sudo(\[[0-9]+\])?: ' | gzip -c >"$LOGDIR/journal.txt.gz"
         [[ -d /run/bko-holt/log ]] && cp -r /run/bko-holt/log "$LOGDIR/bko-holt-log" 2>&1 | tee -a "$LOG"
         {
             echo "$RESULT"
             [[ -z $REASON ]] || echo "$REASON"
             echo "step: $STEP"
             echo "repository: ${MDIR:-none}/repo"
+            [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
         } >"$LOGDIR/RESULT"
     fi
     printf '\n' | tee -a "$LOG"
@@ -226,15 +347,17 @@ finish() {
         say "Logs: $WORK (in RAM: gone at shutdown)."
     fi
     LOG=/dev/null
-    if findmnt -rn "$BK" >/dev/null; then
-        btrfs filesystem sync "$BK" >/dev/null 2>&1
-        umount "$BK" || { RESULT=FAIL; echo "can't unmount $BK" >&2; }
+    if [[ $OWN_MNT == yes ]]; then
+        if findmnt -rn "$BK" >/dev/null; then
+            btrfs filesystem sync "$BK" >/dev/null 2>&1
+            umount "$BK" || { RESULT=FAIL; echo "can't unmount $BK" >&2; }
+        fi
+        release_mnt "$BK"
+        findmnt -rn "$CFG" >/dev/null && umount "$CFG"
     fi
-    findmnt -rn "$CFG" >/dev/null && umount "$CFG"
     sync
     [[ -n $STICK ]] && blockdev --flushbufs "/dev/$STICK" 2>/dev/null
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
-    rmdir "$RUN/stick-backup.lock" 2>/dev/null
     case $RESULT in
         PASS)
             if [[ ${#EXCL[@]} -gt 0 ]]; then
@@ -251,8 +374,9 @@ finish() {
 }
 
 [[ $EUID -eq 0 ]] || { echo "bko-stick-backup: run it as root" >&2; exit 2; }
-mkdir -p -m 700 "$RUN" "$RUN/log" "$WORK"
-mkdir "$RUN/stick-backup.lock" 2>/dev/null || { echo "bko-stick-backup: already running (or remove $RUN/stick-backup.lock)" >&2; exit 2; }
+mkdir -p -m 700 "$RUN" "$RUN/log"
+stick_lock bko-stick-backup
+mkdir -p -m 700 "$WORK"
 trap finish EXIT
 trap 'die "interrupted during: $STEP"' INT TERM HUP
 LOG=$WORK/run.log
@@ -282,6 +406,7 @@ for d in "$CFG" "$SRC" "$BK"; do
     mkdir -p "$d"
     ! findmnt -rn "$d" >/dev/null || die "$d is already mounted; reboot the stick and try again"
 done
+OWN_MNT=yes
 mount -t vfat -o ro "$CONFIG_DEV" "$CFG" || die "can't mount $CONFIG_DEV at $CFG"
 [[ -s $CFG/backotter/stick.json ]] || die "BACKOTTER has no backotter/stick.json"
 [[ $(json_get "$CFG/backotter/stick.json" format) == backotter-stick ]] || die "BACKOTTER's stick.json isn't a BackOtter stick's"
@@ -289,6 +414,9 @@ STICK_ID=$(json_get "$CFG/backotter/stick.json" stick_id) || die "can't read BAC
 say "stick /dev/$STICK, image $IMAGE_ID, stick_id ${STICK_ID:-none yet}"
 
 step "the tools"
+for c in sgdisk sfdisk partx blkid mkfs.btrfs btrfs dumpe2fs du flock; do
+    command -v "$c" >/dev/null || die "this stick has no $c"
+done
 copy_tools "$CFG"
 run cat "$marker"
 run uname -a
@@ -310,17 +438,28 @@ while read -r n start size name _; do
         last_end=$((start + size))
     fi
 done <"$WORK/table-before.txt"
+align=$((1048576 / SECTOR))
+first=$(( (last_end + align - 1) / align * align ))     # where sgdisk -a 2048 puts partition 4
 
 if [[ -z $p4_line ]]; then
     NEW_PART=yes
-    align=$((1048576 / SECTOR))
-    first=$(( (last_end + align - 1) / align * align ))
     # The backup GPT and some slack at the end.
     room=$(( (total - first - 2048) * SECTOR ))
     [[ $room -gt 0 ]] || room=0
     say "no partition $PARTNO yet: $((room / 1048576)) MiB free after partition $cfg_no"
+    probe_old "$first"
+    if [[ -n $OLD_AT ]]; then
+        if [[ $OLD_BKO == yes ]]; then
+            what="an earlier bko-stick-backup partition's btrfs (labelled $NAME) at byte $OLD_AT, which the stick's partition table no longer lists (was the image written to it again?): the OLD BACKUPS ARE STILL ON THE STICK"
+        else
+            what="a $OLD_WHAT filesystem at byte $OLD_AT, where partition $PARTNO would go"
+        fi
+        [[ $WIPE == yes ]] ||
+            die "the stick holds $what.  This won't format over it.  To copy it off first: mount -o ro,offset=$OLD_AT /dev/$STICK /mnt.  To overwrite it, run again with --wipe-old-backups"
+        say "--wipe-old-backups: partition $PARTNO will be formatted over $what"
+    fi
 else
-    read -r p4_start _ p4_name <<<"$p4_line"
+    read -r p4_start p4_size p4_name <<<"$p4_line"
     [[ $p4_name == "$NAME" ]] || die "the stick's partition $PARTNO is named '$p4_name', not $NAME: it isn't bko-stick-backup's, so this leaves it alone"
     [[ $p4_start -ge $last_end ]] || die "the stick's partition $PARTNO overlaps the image's partitions"
     P4=$(part_dev "$PARTNO") || {
@@ -330,18 +469,32 @@ else
     } || die "the kernel doesn't see the stick's partition $PARTNO"
     p4_type=$(blkid -p -s TYPE -o value "$P4")
     p4_label=$(blkid -p -s LABEL -o value "$P4")
-    [[ $p4_type == btrfs && $p4_label == "$NAME" ]] ||
-        die "$P4 holds ${p4_type:-no filesystem} labelled '$p4_label', not a btrfs labelled $NAME: this leaves it alone"
-    # Read-only, and no log replay: this writes nothing yet.
-    run mount -t btrfs -o ro,rescue=nologreplay "$P4" "$BK" || die "can't mount $P4"
-    [[ -s $BK/$MARK ]] || die "$P4 has no /$MARK: it isn't bko-stick-backup's, so this leaves it alone"
-    p4_stick=$(json_get "$BK/$MARK" stick_id) || die "can't read $P4's /$MARK"
-    [[ -n $STICK_ID ]] || die "$P4 belongs to stick $p4_stick, but BACKOTTER's stick.json has no stick_id: was BACKOTTER rewritten?"
-    [[ $p4_stick == "$STICK_ID" ]] || die "$P4 belongs to stick $p4_stick, not this one ($STICK_ID): this leaves it alone"
-    [[ -d $BK/backups ]] || die "$P4 has no backups subvolume"
-    room=$(df -B1 --output=avail "$BK" | tail -n 1 | tr -dc 0-9)
-    say "partition $PARTNO ($P4) is this stick's: $((room / 1048576)) MiB free"
+    if [[ -z $p4_type && $p4_start -eq $first ]]; then
+        # Named and placed as this run would, and nothing on it: a first run
+        # stopped between the GPT and the format.
+        HALF=nofs
+        room=$(( (p4_size - 2048) * SECTOR ))
+        say "partition $PARTNO ($P4) is named $NAME, starts where this run would put it and holds nothing: a stopped run's, to finish"
+    else
+        [[ $p4_type == btrfs && $p4_label == "$NAME" ]] ||
+            die "$P4 holds ${p4_type:-no filesystem} labelled '$p4_label', not a btrfs labelled $NAME: this leaves it alone"
+        # Read-only, and no log replay: this writes nothing yet.
+        run mount -t btrfs -o ro,rescue=nologreplay "$P4" "$BK" || die "can't mount $P4"
+        if [[ ! -e $BK/$MARK ]]; then
+            [[ $p4_start -eq $first && -z $(ls -A "$BK") && -z $(btrfs subvolume list "$BK" 2>&1) ]] ||
+                die "$P4 has no /$MARK and isn't empty: it isn't provably bko-stick-backup's, so this leaves it alone"
+            HALF=empty
+            say "partition $PARTNO ($P4) is an empty btrfs labelled $NAME with no marker: a stopped run's, to finish"
+        else
+            p4_stick=$(json_get "$BK/$MARK" stick_id) || die "can't read $P4's /$MARK"
+            [[ -n $STICK_ID ]] || die "$P4 belongs to stick $p4_stick, but BACKOTTER's stick.json has no stick_id: was BACKOTTER rewritten?"
+            [[ $p4_stick == "$STICK_ID" ]] || die "$P4 belongs to stick $p4_stick, not this one ($STICK_ID): this leaves it alone"
+        fi
+        room=$(df -B1 --output=avail "$BK" | tail -n 1 | tr -dc 0-9)
+        say "partition $PARTNO ($P4) is this stick's: $((room / 1048576)) MiB free"
+    fi
 fi
+[[ $WIPE == no || -n $OLD_AT ]] || say "--wipe-old-backups: nothing to wipe"
 
 # ---- 2. The source -----------------------------------------------------------------
 
@@ -374,51 +527,74 @@ else
 fi
 say "machine: ${host:-no hostname}, $os, folder $mid"
 
-# ---- 3. Room ------------------------------------------------------------------------
+# Into RAM: a dump that fails stops the run before anything is written.
+step "reading the layout"
+chroot_dump "$WORK/layout.json" || die "bko-holt dump failed"
 
-step "checking the stick's room"
 MDIR=$BK/backups/machines/$mid
 REPO=$MDIR/repo
-[[ $NEW_PART == no && -e $REPO/config ]] || NEW_REPO=yes
+[[ $NEW_PART == no && -z $HALF && -e $REPO/config ]] || NEW_REPO=yes
+say "repository: $([[ $NEW_REPO == yes ]] && echo new || echo "this machine's, on partition $PARTNO")"
 used=$(src_used_bytes)
-if [[ $NEW_PART == no && -s $MDIR/excluded.txt ]]; then
+if [[ $NEW_REPO == no && -s $MDIR/excluded.txt ]]; then
     while IFS=$'\t' read -r _ p; do [[ -n $p ]] && PREV+=("$p"); done <"$MDIR/excluded.txt"
     [[ ${#PREV[@]} -eq 0 ]] || say "the last backup left out: ${PREV[*]}"
 fi
-[[ ${#EXCL[@]} -eq 0 && ${#PREV[@]} -eq 0 ]] || candidates
-for p in "${EXCL[@]}"; do
-    [[ -n ${CAND[$p]+x} ]] || die "--exclude $p: not one of the folders this can leave out ($(cut -f2 "$WORK/candidates.txt" | tr '\n' ' '))"
-done
-eff=$((used - $(excl_bytes)))
-need=$(need_for "$eff")
-say "the installed system uses $((used / 1048576)) MiB$([[ ${#EXCL[@]} -eq 0 ]] || echo ", $((eff / 1048576)) MiB without $(excl_text)"); this needs $((need / 1048576)) MiB on the stick, which has $((room / 1048576)) MiB"
-MENU= FITS=()
-if [[ $room -lt $need ]]; then
+if [[ ${#EXCL[@]} -gt 0 ]]; then
     candidates
-    # What one more folder must free for the rest to fit.
-    min=$((eff - (room - 4 * GIB) * 10 / 11))
-    while IFS=$'\t' read -r b p; do
-        [[ $b -ge $min && " ${EXCL[*]} " != *" $p "* ]] && FITS+=("$p")
-    done <"$WORK/candidates.txt"
-    short="the stick hasn't room: it needs $((need / 1048576)) MiB free (what the system uses, plus 10% and 4 GiB), and has $((room / 1048576)) MiB"
-    if [[ ! -t 0 ]]; then
-        if [[ ${#FITS[@]} -gt 0 ]]; then
-            fl=
-            for p in "${FITS[@]}"; do fl+="${fl:+, }$p ($(hsize "${CAND[$p]}"))"; done
-            die "$short.  Leaving out one of these would make it fit: $fl.  Run it again with --exclude PATH (that folder's contents are then NOT backed up), or use a bigger stick"
-        fi
-        die "$short, and leaving out any one folder wouldn't make it fit; use a bigger stick"
-    fi
-    say "$short"
-    MENU=room
-elif [[ ${#PREV[@]} -gt 0 && ${#EXCL[@]} -eq 0 ]]; then
-    if [[ -t 0 ]]; then
-        MENU=prev
-    else
-        say "the last backup left out ${PREV[*]}; this one backs up everything (--exclude leaves a folder out again)"
-    fi
+    mapfile -t EXCL < <(printf '%s\n' "${EXCL[@]}" | resolve_in_src | sort -u)
+    for p in "${EXCL[@]}"; do
+        [[ -n ${CAND[$p]+x} ]] || die "--exclude $p: not one of the folders this can leave out ($(cut -f2 "$WORK/candidates.txt" | tr '\n' ' '))"
+    done
 fi
-say "repository: $([[ $NEW_REPO == yes ]] && echo new || echo "this machine's, on partition $PARTNO")"
+[[ ${#PREV[@]} -eq 0 ]] || candidates
+
+# ---- 3. Room: what it needs, against what the stick has ----------------------------
+
+MENU= FITS=()
+check_room() {
+    local eff need b p fl short
+    eff=$((used - $(excl_bytes)))
+    need=$(estimate "$eff")
+    if [[ -n $SNAP_BYTES ]]; then
+        say "estimate: 4 GiB + what grew since the last snapshot (max(0, $((eff / 1048576)) - $((SNAP_BYTES / 1048576)) MiB)) + 5% of $((eff / 1048576)) MiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+    else
+        say "estimate: what the system uses ($((eff / 1048576)) MiB$([[ ${#EXCL[@]} -eq 0 ]] || echo " without $(excl_text)")) + 10% + 4 GiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+    fi
+    if [[ $room -lt $need ]]; then
+        candidates
+        while IFS=$'\t' read -r b p; do
+            [[ $(estimate $((eff - b))) -le $room && " ${EXCL[*]} " != *" $p "* ]] && FITS+=("$p")
+        done <"$WORK/candidates.txt"
+        short="the stick hasn't room: the estimate is $((need / 1048576)) MiB, and it has $((room / 1048576)) MiB"
+        if [[ ! -t 0 ]]; then
+            if [[ $TRY == yes ]]; then
+                say "$short; --try-anyway: going ahead (if the stick fills up the backup stops, the repository stays consistent, and the internal disks are never touched)"
+                return 0
+            fi
+            if [[ ${#FITS[@]} -gt 0 ]]; then
+                fl=
+                for p in "${FITS[@]}"; do fl+="${fl:+, }$p ($(hsize "${CAND[$p]}"))"; done
+                die "$short.  Leaving out one of these would make it fit: $fl.  Run it again with --exclude PATH (that folder's contents are then NOT backed up), with --try-anyway, or use a bigger stick"
+            fi
+            die "$short, and leaving out any one folder wouldn't make it fit; use a bigger stick, or run it again with --try-anyway"
+        fi
+        say "$short"
+        MENU=room
+    elif [[ ${#PREV[@]} -gt 0 && ${#EXCL[@]} -eq 0 ]]; then
+        if [[ -t 0 ]]; then
+            MENU=prev
+        else
+            say "the last backup left out ${PREV[*]}; this one backs up everything (--exclude leaves a folder out again)"
+        fi
+    fi
+}
+
+# A new repository's estimate needs no password: check it first.
+if [[ $NEW_REPO == yes ]]; then
+    step "checking the stick's room"
+    check_room
+fi
 
 # ---- The password -----------------------------------------------------------------
 
@@ -441,11 +617,32 @@ if [[ -z $PW && ($NEW_REPO == no || $DRY == no) ]]; then
 fi
 RUSTIC=("$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache)
 if [[ $NEW_REPO == no ]]; then
-    "${RUSTIC[@]}" $(rlog open) snapshots >"$WORK/snapshots-before.txt" 2>&1
+    "${RUSTIC[@]}" $(rlog open) snapshots --json >"$WORK/snapshots-before.json" 2>"$WORK/snapshots-before.err"
     rc=$?
-    tee -a "$LOG" <"$WORK/snapshots-before.txt"
+    tee -a "$LOG" <"$WORK/snapshots-before.err"
     [[ $rc -eq 0 ]] || die "the password doesn't open this machine's backup on the stick (rustic-bko exit $rc); nothing was backed up"
     say "the password opens the backup"
+    # The latest snapshot's size: a later run adds only what changed.
+    SNAP_BYTES=$(python3 -c '
+import json, sys
+best = None
+def walk(v):
+    global best
+    if isinstance(v, dict):
+        if "time" in v and isinstance(v.get("summary"), dict):
+            if best is None or v["time"] > best["time"]:
+                best = v
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(json.load(open(sys.argv[1])))
+print(best["summary"].get("total_bytes_processed", "") if best else "")' "$WORK/snapshots-before.json" 2>>"$LOG")
+    [[ $SNAP_BYTES =~ ^[0-9]+$ ]] || SNAP_BYTES=
+    say "the latest snapshot holds ${SNAP_BYTES:+$((SNAP_BYTES / 1048576)) MiB}${SNAP_BYTES:-no size it can read}"
+    step "checking the stick's room"
+    check_room
 fi
 
 # ---- 4. Confirm ---------------------------------------------------------------------
@@ -464,10 +661,13 @@ STEP="waiting for confirmation"
     echo
     if [[ $NEW_PART == yes ]]; then
         echo "Partition $PARTNO will be CREATED on the stick's free space ($((room / GIB)) GiB) and formatted btrfs."
-        [[ -n $STICK_ID ]] || echo "BACKOTTER's stick.json gets this stick's ID."
+        [[ -z $OLD_AT ]] || echo "--wipe-old-backups: it will be formatted OVER $([[ $OLD_BKO == yes ]] && echo "the OLD BACKUPS (a btrfs labelled $NAME)" || echo "a $OLD_WHAT filesystem") at byte $OLD_AT."
+    elif [[ -n $HALF ]]; then
+        echo "Partition $PARTNO ($P4) is there, unfinished: this will finish the partition a stopped run left ($([[ $HALF == nofs ]] && echo "format it btrfs" || echo "mark its empty btrfs as this stick's"))."
     else
         echo "Partition $PARTNO is there already ($P4, $((room / GIB)) GiB free); this adds a snapshot."
     fi
+    [[ -n $STICK_ID ]] || echo "BACKOTTER's stick.json gets this stick's ID."
     [[ ${#EXTERNALS[@]} -eq 0 ]] || echo "Left alone: ${EXTERNALS[*]}."
     if [[ ${#EXCL[@]} -gt 0 ]]; then
         echo
@@ -504,7 +704,7 @@ case $MENU in
         ;;
     prev)
         echo
-        fits_all=$([[ $room -ge $(need_for "$used") ]] && echo "" || echo " (it may not fit)")
+        fits_all=$([[ $room -ge $(estimate "$used") ]] && echo "" || echo " (it may not fit)")
         live=()
         for p in "${PREV[@]}"; do [[ -n ${CAND[$p]+x} ]] && live+=("$p"); done
         if [[ ${#live[@]} -gt 0 ]]; then
@@ -530,13 +730,19 @@ esac
 
 # ---- 5. The stick, first run only -----------------------------------------------------
 
-if [[ -z $STICK_ID ]]; then
-    step "naming the stick"
-    STICK_ID=$(cat /proc/sys/kernel/random/uuid)
+if [[ -z $STICK_ID || $NEW_PART == yes ]]; then
+    step "preparing the stick"
+    if [[ $NEW_PART == yes ]]; then
+        must sgdisk --backup="$WORK/gpt-before.sgdisk" "/dev/$STICK"
+        sector0 >"$WORK/sector0" && [[ $(stat -c %s "$WORK/sector0") -eq $SECTOR ]] || die "can't save the stick's sector 0"
+        run sha256sum "$WORK/sector0"
+    fi
     must umount "$CFG"
     must mount -t vfat -o rw,noatime "$CONFIG_DEV" "$CFG"
     WROTE=yes
-    must python3 -c 'import json, os, sys
+    if [[ -z $STICK_ID ]]; then
+        STICK_ID=$(cat /proc/sys/kernel/random/uuid)
+        must python3 -c 'import json, os, sys
 p = sys.argv[1]
 d = json.load(open(p))
 d["stick_id"] = sys.argv[2]
@@ -545,39 +751,50 @@ with open(p + ".new", "w") as f:
     f.flush()
     os.fsync(f.fileno())
 os.replace(p + ".new", p)' "$CFG/backotter/stick.json" "$STICK_ID"
+        say "stick_id $STICK_ID"
+    fi
+    if [[ $NEW_PART == yes ]]; then
+        # Off RAM: if the run stops after sgdisk, these survive a reboot.
+        must mkdir -p "$CFG/backotter/stick-backup/$STAMP"
+        must cp "$WORK/gpt-before.sgdisk" "$WORK/sector0" "$WORK/table-before.txt" "$CFG/backotter/stick-backup/$STAMP/"
+        SAVED="BACKOTTER's backotter/stick-backup/$STAMP"
+    fi
+    sync
     must umount "$CFG"
     must mount -t vfat -o ro "$CONFIG_DEV" "$CFG"
-    say "stick_id $STICK_ID"
 fi
 
+mkfs_opts=(-L "$NAME" -m dup -d single)
 if [[ $NEW_PART == yes ]]; then
     step "adding partition $PARTNO to the stick"
-    must sgdisk --backup="$WORK/gpt-before.sgdisk" "/dev/$STICK"
-    sector0 >"$WORK/sector0" && [[ $(stat -c %s "$WORK/sector0") -eq $SECTOR ]] || die "can't save the stick's sector 0"
-    run sha256sum "$WORK/sector0"
-    WROTE=yes
+    # From sgdisk to the read-back of sector 0 nothing may stop it half-way:
+    # sgdisk's sector 0 (no bootable entry) would break booting by BIOS.
+    trap '' INT TERM HUP
+    S0_PENDING=yes
     run sgdisk -e "/dev/$STICK" && run sgdisk -a 2048 -n "$PARTNO:0:0" -t "$PARTNO:8300" -c "$PARTNO:$NAME" "/dev/$STICK"
     rc=$?
     # sgdisk rewrites the protective MBR to cover the whole stick (the
     # xorriso image's has a second, bootable entry the BIOS boots through):
     # sector 0 goes back as it was, byte for byte.
     blockdev --flushbufs "/dev/$STICK"
-    if ! sector0 | cmp -s "$WORK/sector0" -; then
+    if sector0 | cmp -s "$WORK/sector0" -; then
+        S0_PENDING=no
+    else
         say "sgdisk rewrote sector 0 (the hybrid MBR): putting the saved copy back"
-        dd if="$WORK/sector0" of="/dev/$STICK" bs="$SECTOR" count=1 conv=notrunc,fsync oflag=direct status=none
-        blockdev --flushbufs "/dev/$STICK"
-        sector0 | cmp -s "$WORK/sector0" - ||
-            die "sector 0 of the stick doesn't read back as it was; put it back by hand: dd if=$WORK/sector0 of=/dev/$STICK bs=$SECTOR count=1 conv=notrunc,fsync"
+        restore_sector0 && S0_PENDING=no
     fi
+    trap 'die "interrupted during: $STEP"' INT TERM HUP
+    [[ $S0_PENDING == no ]] ||
+        die "sector 0 of the stick doesn't read back as it was; put it back by hand: dd if=$WORK/sector0 (also in $SAVED) of=/dev/$STICK bs=$SECTOR count=1 conv=notrunc,fsync"
     say "sector 0 is as it was"
-    [[ $rc -eq 0 ]] || die "sgdisk failed (exit $rc); sector 0 is as it was, the GPT may have been moved to the end of the stick"
+    [[ $rc -eq 0 ]] || die "sgdisk failed (exit $rc); sector 0 is as it was, the GPT may have been moved to the end of the stick (the old one is in $SAVED)"
     run sgdisk -v "/dev/$STICK" || die "sgdisk -v finds the stick's new GPT wrong"
     stick_table >"$WORK/table-after.txt" || die "can't read the stick's new GPT"
     run cat "$WORK/table-after.txt"
     awk -v n="$PARTNO" '$1 != n' "$WORK/table-after.txt" | cmp -s "$WORK/table-before.txt" - ||
         die "the stick's partitions 1-$((PARTNO - 1)) aren't as they were after sgdisk"
-    awk -v n="$PARTNO" -v name="$NAME" '$1 == n && $4 == name { f = 1 } END { exit !f }' "$WORK/table-after.txt" ||
-        die "sgdisk made no partition $PARTNO named $NAME"
+    awk -v n="$PARTNO" -v name="$NAME" -v f="$first" '$1 == n && $4 == name && $2 == f { ok = 1 } END { exit !ok }' "$WORK/table-after.txt" ||
+        die "sgdisk made no partition $PARTNO named $NAME at sector $first"
     # The image's partitions are in use, so the kernel can't re-read the whole
     # table; udev may have added the new one already, else partx adds it alone.
     udevadm settle
@@ -592,43 +809,45 @@ if [[ $NEW_PART == yes ]]; then
     k=/sys/class/block/${P4#/dev/}
     [[ $(<"$k/start") -eq $((p4_start * SECTOR / 512)) && $(<"$k/size") -eq $((p4_size * SECTOR / 512)) ]] ||
         die "the kernel's $P4 ($(<"$k/start")+$(<"$k/size")) isn't the GPT's partition $PARTNO"
-    must mkfs.btrfs -f -L "$NAME" -m dup -d single "$P4"
+    # Rehearsals only: a first run stopped between the GPT and the format.
+    [[ ${BKO_STICK_BACKUP_TEST_STOP:-} != after-partition ]] || die "test hook: stopping after adding partition $PARTNO"
+    # No -f unless asked: mkfs.btrfs then refuses to format over a filesystem.
+    [[ -z $OLD_AT ]] || mkfs_opts+=(-f)
+fi
+if [[ $NEW_PART == yes || $HALF == nofs ]]; then
+    step "formatting partition $PARTNO"
+    WROTE=yes
+    must mkfs.btrfs "${mkfs_opts[@]}" "$P4"
     udevadm settle
     must mount -t btrfs -o noatime "$P4" "$BK"
-    must btrfs subvolume create "$BK/backups"
-    must python3 -c 'import json, os, sys, time
-p = sys.argv[1]
-with open(p + ".new", "w") as f:
-    json.dump({"format": "backotter-stick-backup", "schema": 1, "stick_id": sys.argv[2],
-               "image_id": sys.argv[3], "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
-              f, indent=2)
-    f.write("\n")
-    f.flush()
-    os.fsync(f.fileno())
-os.replace(p + ".new", p)' "$BK/$MARK" "$STICK_ID" "$IMAGE_ID"
-    must btrfs filesystem sync "$BK"
+    make_ours
 else
     step "mounting partition $PARTNO"
     must umount "$BK"
     WROTE=yes
     must mount -t btrfs -o noatime "$P4" "$BK"
+    if [[ $HALF == empty ]]; then
+        [[ -z $(ls -A "$BK") ]] || die "$P4 changed under us"
+        make_ours
+    fi
     [[ $(json_get "$BK/$MARK" stick_id) == "$STICK_ID" ]] || die "$P4 changed under us"
 fi
 findmnt -nro OPTIONS "$BK" | grep -qE '(^|,)rw(,|$)' || die "$P4 mounted read-only"
+[[ -d $BK/backups ]] || must btrfs subvolume create "$BK/backups"
 
 # The log moves to the stick.
 must mkdir -p "$MDIR/layouts" "$MDIR/logs/$STAMP"
 cp "$LOG" "$MDIR/logs/$STAMP/run.log" || die "can't write the log to the stick"
 LOGDIR=$MDIR/logs/$STAMP LOG=$MDIR/logs/$STAMP/run.log ON_STICK=yes
-cp "$WORK"/table-*.txt "$WORK"/gpt-before.sgdisk "$WORK"/sector0 "$LOGDIR/" 2>/dev/null
+cp "$WORK"/table-*.txt "$WORK"/gpt-before.sgdisk "$WORK"/sector0 "$WORK"/layout.json "$LOGDIR/" 2>/dev/null
 cp "$0" "$LOGDIR/bko-stick-backup.script" 2>/dev/null
+cp "$LIB" "$LOGDIR/bko-stick-lib.script" 2>/dev/null
 
 # ---- 6. Back up ---------------------------------------------------------------------
 
 step "saving the layout"
-chroot_dump "$LOGDIR/layout.json" || die "bko-holt dump failed"
-must cp "$LOGDIR/layout.json" "$MDIR/layouts/$STAMP.json"
-must cp "$LOGDIR/layout.json" "$MDIR/layout.json.new"
+must cp "$WORK/layout.json" "$MDIR/layouts/$STAMP.json"
+must cp "$WORK/layout.json" "$MDIR/layout.json.new"
 must mv "$MDIR/layout.json.new" "$MDIR/layout.json"
 
 step "backing up"
@@ -637,11 +856,12 @@ if [[ $NEW_REPO == yes ]]; then
     save_rustic_log init
 fi
 # A folder left out keeps itself, its owner, mode and times; for /home, each
-# /home/<user> too, so the users' logins still work after a restore.
+# /home/<user> too, so the users' logins still work after a restore.  The
+# globs are anchored at the backed-up tree, by the folders' real paths.
 opts=()
 for p in "${EXCL[@]}"; do
     g=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC$p")
-    if [[ $p == /home ]]; then opts+=(--glob "!$g/*/*"); else opts+=(--glob "!$g/*"); fi
+    if [[ $p == "$HOME_REAL" ]]; then opts+=(--glob "!$g/*/*"); else opts+=(--glob "!$g/*"); fi
     opts+=(--tag "excluded:$p")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
 done

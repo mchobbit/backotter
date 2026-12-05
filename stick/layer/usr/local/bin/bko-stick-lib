@@ -115,10 +115,16 @@ is_bko_image() {
 #   - another disk has a partition with /cdrom's PARTUUID: an identical copy
 #     of this stick, and which of the two is /cdrom can't be told;
 #   - there's no live-media= (an older image, or GRUB couldn't tell), and
-#     another disk carries a BackOtter image.
-# Writes nothing: other disks' ISO 9660s are mounted read-only, if at all.
+#     another disk carries a BackOtter image;
+#   - it stopped for one of these before in this boot: unplugging a stick
+#     doesn't change which one the system came up from, only a new boot does.
+# Writes nothing to a disk: other disks' ISO 9660s are mounted read-only, if
+# at all.  A refusal is noted in $RUN/refused-two-sticks, gone at the reboot.
 one_stick() {
     local mine want=no_pin arg d type p u list others=() copies=()
+    if [[ -s $RUN/refused-two-sticks ]]; then
+        die "an earlier run in this boot stopped because of another BackOtter stick, and unplugging one doesn't change which stick this system came up from.  Boot from the stick to use again, with no other BackOtter stick plugged in.  It said: $(<"$RUN/refused-two-sticks")"
+    fi
     mine=$(lsblk -dno PARTUUID "$1" 2>/dev/null)
     mine=${mine,,}
     for arg in $(</proc/cmdline); do
@@ -134,7 +140,7 @@ one_stick() {
         want=$mine
     fi
     if [[ $want != no_pin && $want != "$mine" ]]; then
-        die "this system came up from another stick than the one the computer booted (it booted partition $want; /cdrom is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
+        refuse "this system came up from another stick than the one the computer booted (it booted partition $want; /cdrom is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
     fi
     while read -r d type; do
         [[ $d != "/dev/$STICK" && ($type == disk || $type == rom) ]] || continue
@@ -150,13 +156,19 @@ one_stick() {
     if [[ ${#copies[@]} -gt 0 ]]; then
         list=
         for d in "${copies[@]}"; do list+="${list:+, }$(disk_words "$d")"; done
-        die "an identical copy of this stick is plugged in: $list, beside $(disk_words "/dev/$STICK").  Which of them this system came from can't be told.  Unplug all but the one to use, and boot from it again"
+        refuse "an identical copy of this stick is plugged in: $list, beside $(disk_words "/dev/$STICK").  Which of them this system came from can't be told.  Unplug all but the one to use, and boot from it again"
     fi
     if [[ ${#others[@]} -gt 0 ]]; then
         list=
         for d in "${others[@]}"; do list+="${list:+, }$(disk_words "$d")"; done
-        die "another BackOtter stick is plugged in: $list.  This stick's boot didn't say which stick it came from (an older image, or its boot menu couldn't tell), so this system may be running from either.  Unplug the other one, and boot from this stick, $(disk_words "/dev/$STICK"), again"
+        refuse "another BackOtter stick is plugged in: $list.  This stick's boot didn't say which stick it came from (an older image, or its boot menu couldn't tell), so this system may be running from either.  Unplug the other one, and boot from this stick, $(disk_words "/dev/$STICK"), again"
     fi
+}
+
+# refuse REASON: one_stick's die, noted for the rest of this boot.
+refuse() {
+    mkdir -p "$RUN" && printf '%s\n' "$*" >"$RUN/refused-two-sticks"
+    die "$*"
 }
 
 # copy_tools CFG: bko-holt and rustic-bko into $BIN, from BACKOTTER (mounted

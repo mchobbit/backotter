@@ -25,7 +25,9 @@ and every run is driven over SSH with --password-file in the stick's RAM.
   Q10 a stick too small for the guest with its /home: --exclude /home passes,
       the restored guest has its /home/<user> folders, empty, owner and mode kept
   Q11-Q15: see docs/design/stick-backup.md
-  Q16 an identical copy of the stick plugged in too: refused, nothing written
+  Q16 an identical copy of the stick plugged in too: refused, nothing written;
+      the stick that isn't /cdrom unplugged then (from Linux's view): still
+      refused for the rest of the boot
   Q17 a stick of OLD_IMG (an image from before the two-stick fix: no
       live-media=) booted, with a TEST_IMG stick plugged in: refused, nothing
       written
@@ -34,10 +36,11 @@ and every run is driven over SSH with --password-file in the stick's RAM.
       and only the booted stick grows (IMG2's overlay holds no writes)
   Q19 two sticks of TEST_IMG, one grown by a first run (which gave it its own
       GUIDs), the other not: each, booted beside the other, backs up to
-      itself, and the other holds no writes
+      itself (the grown one beside the other both ungrown and grown), the
+      boot's live-media= names its partition 1, and the other holds no writes
 
 In Q16-Q19 both sticks are on USB, the other on the port before the booted
-one's, with boot index 2 (so that OVMF connects it, and GRUB sees it); which
+one's, with boot index 3 (so that OVMF connects it, and GRUB sees it); which
 one Linux numbers first is a race, and the log says.  Q17 and Q18 run only
 when their image is given; without it a default run says SKIP for them.
 
@@ -788,9 +791,11 @@ def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
 
 
 def two_stick_refusal(a: argparse.Namespace, res: Results, case: str, stick: str, other: str, internal: str,
-                      expect: str) -> None:
+                      expect: str, unplug: bool = False) -> None:
     """Boots STICK with OTHER plugged in too; bko-stick-backup must refuse (EXPECT) and
-    write nothing, to either stick or the internal disk."""
+    write nothing, to either stick or the internal disk.  UNPLUG: then the stick that
+    isn't /cdrom is taken away (deleted from Linux's view, as an unplug does), and a
+    second run must still refuse: which stick the system came up from is the same."""
     vm = VM(a, case, two_sticks(stick, other) + [nvme(internal)])
     try:
         if not res.check(case, vm.wait_ssh(), "the stick boots and answers over SSH"):
@@ -803,6 +808,17 @@ def two_stick_refusal(a: argparse.Namespace, res: Results, case: str, stick: str
         res.check(case, rc == 1 and re.search(expect, out) is not None, f"refused ({expect!r}), exit {rc}")
         res.check(case, "Nothing was written" in out, "says nothing was written")
         res.check(case, vm.root(FINGERPRINT).stdout == before, "stick regions byte-identical (sha256 in the guest)")
+        if unplug:
+            r = vm.root(STICK_DEV + "; for d in $(lsblk -dnro SERIAL,NAME | awk '$1 ~ /^BKO(STICK|OTHER)$/ { print $2 }'); do "
+                        "[ /dev/$d = $s ] || { echo \"unplugging $d\"; echo 1 >/sys/block/$d/device/delete; }; done; "
+                        "sleep 2; lsblk -dnro SERIAL,NAME", 60)
+            log(r.stdout.strip())
+            res.check(case, "unplugging " in r.stdout and len(re.findall(r"^BKO(?:STICK|OTHER) ", r.stdout, re.M)) == 1,
+                      "the stick that isn't /cdrom is gone from Linux's view")
+            rc, out = vm.tool(case, "--password-file /run/sbk-pw")
+            res.check(case, rc == 1 and "an earlier run in this boot stopped because of another BackOtter stick" in out,
+                      f"with it unplugged, the next run is still refused, exit {rc}")
+            res.check(case, vm.root(FINGERPRINT).stdout == before, "stick regions still byte-identical")
     finally:
         vm.stop()
     for f in (stick, other, internal):
@@ -811,11 +827,13 @@ def two_stick_refusal(a: argparse.Namespace, res: Results, case: str, stick: str
 
 def q16(a: argparse.Namespace, res: Results, guest: str) -> None:
     """An identical copy of the stick plugged in too: which one /cdrom is can't be
-    told, so the run is refused."""
+    told, so the run is refused; and still refused once the stick that isn't /cdrom is
+    unplugged."""
     w = a.work
     two_stick_refusal(a, res, "Q16", overlay(f"{w}/q16-stick.qcow2", f"{w}/stick-base.qcow2"),
                       overlay(f"{w}/q16-copy.qcow2", f"{w}/stick-base.qcow2"),
-                      overlay(f"{w}/q16-internal.qcow2", guest), r"an identical copy of this stick is plugged in")
+                      overlay(f"{w}/q16-internal.qcow2", guest), r"an identical copy of this stick is plugged in",
+                      unplug=True)
 
 
 def q17(a: argparse.Namespace, res: Results, guest: str) -> None:
@@ -857,6 +875,10 @@ def q18(a: argparse.Namespace, res: Results, guest: str) -> None:
         res.check("Q18", rc == 1 and "came up from another stick than the one the computer booted" in out,
                   f"a boot naming the other stick's partition is refused, exit {rc}")
         res.check("Q18", "Nothing was written" in out and vm.root(FINGERPRINT).stdout == before, "nothing written (sha256)")
+        # The refusal stands for the rest of the boot; this boot's was faked, so it goes.
+        r = vm.root("cat /run/backotter/refused-two-sticks && rm /run/backotter/refused-two-sticks", 60)
+        res.check("Q18", r.returncode == 0 and "came up from another stick" in r.stdout,
+                  "the refusal is noted for the rest of the boot (removed: the boot was faked)")
         first_run(vm, res, "Q18", "with the other stick plugged in, the run")
         r = vm.root(STICK_DEV + f"; lsblk -no NAME,PARTLABEL $s; {other_dev}; echo other; sfdisk -d $o | grep -c '^/dev'", 60)
         log(r.stdout.strip())
@@ -869,9 +891,11 @@ def q18(a: argparse.Namespace, res: Results, guest: str) -> None:
 
 def q19(a: argparse.Namespace, res: Results, guest: str) -> None:
     """Two sticks of one image: S grown by a first run alone (sgdisk -G gave it its own
-    GUIDs), T not.  T booted beside S: the run passes and grows T; then S booted beside
-    T: the run passes on S, a second snapshot.  Each time the other stick holds no writes
-    (a fresh overlay over it) and /cdrom is the booted one."""
+    GUIDs), T not.  S booted beside an ungrown T: the run passes on S, a second snapshot.
+    T booted beside S: the run passes and grows T; then S booted beside that grown T: the
+    run passes on S, a second snapshot.  Each time the other stick holds no writes (a
+    fresh overlay over it), /cdrom is the booted one, and the boot's live-media= names
+    the booted stick's partition 1 by its PARTUUID now."""
     w = a.work
     s1 = overlay(f"{w}/q19-s1.qcow2", f"{w}/stick-base.qcow2")
     vm = VM(a, "Q19-grow", [usb("stick", s1), nvme(overlay(f"{w}/q19-internal.qcow2", guest))])
@@ -902,12 +926,23 @@ def q19(a: argparse.Namespace, res: Results, guest: str) -> None:
             r = vm.root(f"{STICKS}; cat /proc/cmdline; " + STICK_DEV + "; lsblk -dno SERIAL $s", 60)
             log(r.stdout.strip())
             res.check("Q19", r.stdout.strip().splitlines()[-1:] == ["BKOSTICK"], f"{name}: /cdrom is on the booted stick")
+            # As Q18: the boot named the booted stick's partition 1, by its PARTUUID now.
+            r = vm.root("b=/dev/$(lsblk -dnro SERIAL,NAME | awk '$1 == \"BKOSTICK\" { print $2 }'); "
+                        "echo \"booted $(sfdisk --part-uuid $b 1)\"; "
+                        "echo \"named $(tr ' ' '\\n' </proc/cmdline | sed -n 's|^live-media=/dev/disk/by-partuuid/||p')\"", 60)
+            log(r.stdout.strip())
+            got = dict(ln.split(" ", 1) for ln in r.stdout.strip().splitlines() if ln.startswith(("booted ", "named ")))
+            booted, named = got.get("booted", "").strip().lower(), got.get("named", "").strip().lower()
+            res.check("Q19", bool(named) and named == booted,
+                      f"{name}: live-media= names the booted stick's partition 1 ({named or 'none'}; it is {booted or '?'})")
             first_run(vm, res, "Q19", f"{name}: the run")
             res.check("Q19", snapshots(vm, booted=True) == want_snapshots, f"{name}: {want_snapshots} snapshot(s) on the booted stick")
         finally:
             vm.stop()
         res.check("Q19", own_data(other) == 0, f"{name}: the other stick holds no writes ({own_data(other)} bytes)")
 
+    beside("grown-S-beside-ungrown-T", overlay(f"{w}/q19-s1b.qcow2", s1),
+           overlay(f"{w}/q19-t0.qcow2", f"{w}/stick-base.qcow2"), 2)
     t1 = overlay(f"{w}/q19-t1.qcow2", f"{w}/stick-base.qcow2")
     beside("T-beside-grown-S", t1, overlay(f"{w}/q19-s2.qcow2", s1), 1)
     beside("grown-S-beside-T", overlay(f"{w}/q19-s3.qcow2", f"{w}/q19-s2.qcow2"),

@@ -106,6 +106,64 @@ class Compare(unittest.TestCase):
         self.assertIs(r["ok"], False)
         self.assertIn("the hosts' generations differ", r["why"])
 
+    # A state-less guest (generation null everywhere: an "i" version, keyed by its bytes).  OG4
+    # cycle 1, 2026-12-04: slackware15, slackware15-uefi, solus49, truenas25 and
+    # truenas25-mirror failed identity on the whole farm ("no image-state, and the hosts' sums
+    # differ") because Cinqcent's vms/ still held the raw disks of the published version, while
+    # Chopin and the linked caches held its zstd forms (vm-store compress, 2026-12-01).  Such a
+    # cache is stale against the fleet's bytes just as one at an older generation is.
+
+    def stateless(self, sums, state=True, **d):
+        """A host's answer for a state-less guest whose disk "a" hashed to SUMS["a"]; STATE: a
+        store copy's image-state (generation null, the sums it was linked with), else none."""
+        i = self.info(None, sha256=dict(sums), **d)
+        i["image_state"] = {"generation": None, "updates": None, "sha256": dict(sums)} if state else None
+        return i
+
+    def test_a_stateless_cache_with_other_bytes_is_dropped(self):
+        form, raw = {"a": "f" * 64}, {"a": "1" * 64}
+        r = guest.identity_compare({FLEET: self.stateless(form, state=False), CACHE: self.stateless(form),
+                                    "cinqcent": self.stateless(raw, state=False)},
+                                   hashed=True, optional={CACHE, "cinqcent"})
+        self.assertTrue(r["ok"], r.get("why"))
+        self.assertEqual(r["dropped"], {"cinqcent": "stale:img:" + "1" * 64})
+        self.assertEqual(guest.dropped_why("slackware15", r["dropped"]["cinqcent"]),
+                         "other image bytes (sha256 111111111111) than the fleet's "
+                         "(run vm-store link slackware15 there)")
+
+    def test_a_stateless_guest_hashes_before_any_drop(self):
+        """Unhashed, there are no bytes to compare: the hosts hash first, and nothing is dropped."""
+        form, raw = {"a": "f" * 64}, {"a": "1" * 64}
+        r = guest.identity_compare({FLEET: self.stateless(form, state=False), CACHE: self.stateless(raw)},
+                                   optional={CACHE})
+        self.assertIsNone(r["ok"])
+        self.assertEqual(r["rehash"], [CACHE, FLEET])
+        self.assertNotIn("dropped", r)
+
+    def test_stateless_fleet_hosts_disagreeing_still_fail(self):
+        a, b = {"a": "a" * 64}, {"a": "b" * 64}
+        r = guest.identity_compare({FLEET: self.stateless(a, state=False), "cinqcent": self.stateless(b, state=False),
+                                    CACHE: self.stateless(a)}, hashed=True, optional={CACHE})
+        self.assertIs(r["ok"], False)
+        self.assertIn("no image-state, and the hosts' sums differ", r["why"])
+        self.assertNotIn("dropped", r)
+
+    def test_stateless_caches_only_still_fail(self):
+        a, b = {"a": "a" * 64}, {"a": "b" * 64}
+        r = guest.identity_compare({CACHE: self.stateless(a), OTHER_CACHE: self.stateless(b)},
+                                   hashed=True, optional={CACHE, OTHER_CACHE})
+        self.assertIs(r["ok"], False)
+        self.assertIn("the hosts' sums differ", r["why"])
+
+    def test_a_stateless_cache_that_could_not_hash_is_not_dropped(self):
+        """A missing sum is its own fault ("no sha256 of"), not a stale cache."""
+        form = {"a": "f" * 64}
+        r = guest.identity_compare({FLEET: self.stateless(form, state=False), CACHE: self.stateless({})},
+                                   hashed=True, optional={CACHE})
+        self.assertIs(r["ok"], False)
+        self.assertIn(f"{CACHE}: no sha256 of", r["why"])
+        self.assertNotIn("dropped", r)
+
     def test_a_silent_host_speaks_first(self):
         r = guest.identity_compare({FLEET: self.info(), "cinqcent": {"no_answer": True}, CACHE: self.info(OLD)},
                                    optional={CACHE})
@@ -174,6 +232,31 @@ class Check(unittest.TestCase):
         self.assertEqual(sorted(p.cell("holt:mint22").keys), [FLEET])
         self.assertEqual(holt.only_elsewhere(p.due(), [FLEET, CACHE], {}), {FLEET: [], CACHE: ["mint22"]})
         self.assertIn("stale generation", report.render_plan(p))
+
+    def test_a_stateless_cache_with_other_bytes_is_left_out(self):
+        """The step's two passes for a state-less guest: no image-state anywhere, so every host
+        hashes (--sha256 the second time), then the cache whose bytes differ from the fleet's is
+        dropped, not the guest failed on every host (OG4 cycle 1: Cinqcent's raw slackware15)."""
+        fx = self.w.facts(hosts=[FLEET, CACHE])
+        io = TG.FakeIO()
+        real = io.identity
+
+        def answer(host, name, args):
+            d = dict(real(host, name, args), image_state=None, stat=None)
+            if "--sha256" in args:
+                d["sha256"] = {"a.qcow2": ("r" if host == CACHE else "f") * 64}
+            return d
+        io.identity = answer
+        c = TG.Ctx(TG.RS(TG.Word(), hosts=(FLEET, CACHE)))
+        c.facts = fx
+        lines = []
+        r = guest.identity_check(c, ["mint22"], io=io, log=lines.append)
+        why = "other image bytes (sha256 rrrrrrrrrrrr) than the fleet's (run vm-store link mint22 there)"
+        self.assertEqual(r, {"mint22": {"ok": True, "why": None, "dropped": {CACHE: "stale:img:" + "r" * 64},
+                                        "lacking": {CACHE: why}}}, lines)
+        self.assertNotIn("mint22", c.facts[CACHE]["guests"])
+        self.assertEqual(c.facts[CACHE]["guests_stale"], {"mint22": why})
+        self.assertFalse(io.rows, "no FAIL row for a cache's own stale copy")
 
     def test_the_drop_outlives_a_facts_refresh(self):
         """A stale cache's vms/mint22 is still there -- only its link is old -- so a probe after

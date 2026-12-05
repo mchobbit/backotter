@@ -259,7 +259,9 @@ def identity_compare(per_host, hashed=False, optional=()):
     "dropped" ({host: "dangles"|"gone"|"stale:GENERATION"}) names the hosts left out so.  An
     optional host at another image-state generation than the fleet's is left out the same way
     (_stale_caches), with "stale:" and the generation it has (nothing after "stale:" when it has
-    no image-state of its own, which differs from the fleet's generation just the same).
+    no image-state of its own, which differs from the fleet's generation just the same); for a
+    state-less guest, once HASHED, one whose disks' sums differ from the fleet's, with
+    "stale:img:" and its first disk's sum.
     A disk with a backing file fails, but for a world's thin disk over the fleet's same disk
     (contract 4), whose backing disk passes the fleet's checks, at one generation on every host."""
     dropped = {}
@@ -268,7 +270,7 @@ def identity_compare(per_host, hashed=False, optional=()):
         if lacks and any(i and not i.get("missing") for h, i in per_host.items() if h not in lacks):
             dropped = {h: "dangles" if (per_host[h] or {}).get("dangling") else "gone" for h in sorted(lacks)}
             per_host = {h: i for h, i in per_host.items() if h not in lacks}
-        stale = _stale_caches(per_host, optional)
+        stale = _stale_caches(per_host, optional, hashed)
         if stale:
             dropped.update({h: STALE + (str(gen) if gen else "") for h, gen in sorted(stale.items())})
             per_host = {h: i for h, i in per_host.items() if h not in stale}
@@ -278,7 +280,7 @@ def identity_compare(per_host, hashed=False, optional=()):
     return res
 
 
-def _stale_caches(per_host, optional):
+def _stale_caches(per_host, optional, hashed=False):
     """{host: generation} for each host of OPTIONAL (may_lack_guests: an image cache) whose
     guest is at another image-state generation than the one the hosts outside OPTIONAL hold: its
     vms/GUEST is linked to an older vm-store version (Cage's void-musl was, 2026-11-14) while
@@ -292,10 +294,18 @@ def _stale_caches(per_host, optional):
     with no image-state of its own differs from the fleet's generation as plainly as one at an
     older version, and the same `vm-store link` mends it, so it is dropped too, with no
     generation to name after "stale:".  A host that didn't answer or lacks the guest is
-    _identity_compare's business, so none is dropped here while one of those is in hand."""
+    _identity_compare's business, so none is dropped here while one of those is in hand.
+    A state-less guest (no host has a generation: an "i" version, keyed by its bytes) is
+    judged the same way by its disks' sums once HASHED: a cache whose sums differ from the ones
+    every fleet host of the run agrees on is dropped as "stale:img:SHA256" (its first disk's
+    sum); Cinqcent's raw copies of what Chopin and the caches hold as vm-store compress's zstd
+    forms were, 2026-12-04, and failed five guests on the whole farm.  A host with no sums for
+    all its disks drops nothing (_identity_compare's "no sha256 of")."""
     if any(not i or i.get("missing") or i.get("no_answer") for i in per_host.values()):
         return {}
     gens = {h: (i.get("image_state") or {}).get("generation") for h, i in per_host.items()}
+    if not any(gens.values()):
+        return _stale_bytes(per_host, optional) if hashed else {}
     if len(set(gens.values())) < 2:
         return {}
     fleet = {g for h, g in gens.items() if h not in optional}
@@ -305,6 +315,23 @@ def _stale_caches(per_host, optional):
     if not want:
         return {}
     return {h: g for h, g in sorted(gens.items()) if h in optional and g != want}
+
+
+def _stale_bytes(per_host, optional):
+    """_stale_caches for a state-less guest: {host: "img:SHA256"} for each host of OPTIONAL
+    whose disks' sums differ from the fleet hosts' one set of sums."""
+    sums = {}
+    for h, i in per_host.items():
+        sh, disks = i.get("sha256") or {}, i.get("disks") or {}
+        if not sh or any(not sh.get(n) for n in disks):
+            return {}
+        sums[h] = json.dumps(sh, sort_keys=True)
+    fleet = {s for h, s in sums.items() if h not in optional}
+    if len(fleet) != 1 or len(set(sums.values())) < 2:
+        return {}
+    want = fleet.pop()
+    return {h: "img:" + (per_host[h]["sha256"][sorted(per_host[h]["sha256"])[0]])
+            for h, s in sorted(sums.items()) if h in optional and s != want}
 
 
 def _identity_compare(per_host, hashed):
@@ -591,6 +618,8 @@ def dropped_why(g, how):
     same `vm-store link` mends it."""
     if is_stale(how):
         gen = str(how)[len(STALE):]
+        if gen.startswith("img:"):
+            return f"other image bytes (sha256 {gen[4:16]}) than the fleet's (run vm-store link {g} there)"
         what = f"stale generation {gen[:12]}" if gen else "no image-state of its own"
         return f"{what} (run vm-store link {g} there)"
     return GONE_WORDS.get(how, GONE_WORDS["gone"])

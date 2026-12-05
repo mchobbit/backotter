@@ -164,6 +164,32 @@ class UnitTests(unittest.TestCase):
                 os.environ["T2_SELFTEST_JOBS"] = old
         self.assertEqual(len(res), 3)
 
+    def test_signals_at_their_defaults_whatever_t2_inherited(self):
+        """A t2 started as `nohup t2 ... &` from a script inherits SIGHUP, SIGINT and SIGQUIT
+        ignored, and an ignored signal stays ignored across exec, so a test's child script
+        (bash cannot even trap one ignored on entry) never saw the signal its test sent, and
+        the test timed out (test_bs1_mageia's and test_bs1_pclinuxos's Stopped.test_signals,
+        test_img_round_run's hup, OG4 2026-12-04).  Each test file's process starts with them
+        at their defaults, so its children do too."""
+        import signal
+        sigs = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
+        with open(os.path.join(self.d, "test_d.py"), "w") as f:
+            f.write("import signal, subprocess, unittest\nclass T(unittest.TestCase):\n"
+                    "    def test_defaults(self):\n"
+                    "        for s in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):\n"
+                    "            r = subprocess.run(['/bin/sh', '-c', 'kill -%d $$; echo survived' % s], capture_output=True, text=True)\n"
+                    "            self.assertEqual((r.returncode, r.stdout), (-s, ''), s)\n")
+        old = {s: signal.getsignal(s) for s in sigs}
+        try:
+            for s in sigs:
+                signal.signal(s, signal.SIG_IGN)
+            res = t2.unit_tests(sys.executable, dict(os.environ), tests=self.d, jobs=2)
+        finally:
+            for s, h in old.items():
+                signal.signal(s, h)
+        self.assertEqual([(n, rc) for n, rc, _, _ in res if n == "test_d.py"], [("test_d.py", 0)],
+                         "\n".join(t for n, _, t, _ in res if n == "test_d.py"))
+
 
 class LocalIO:
     """gate's Mac commands, scripted: local() answers by the command's last word."""

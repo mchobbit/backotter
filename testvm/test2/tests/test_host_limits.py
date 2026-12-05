@@ -120,8 +120,9 @@ class Limits(AltTable):
         RAM first, the SSD for overflow (the user's choice, 2026-11-23): both classes set
         scratch_mode overflow, the floor at its default (80 GiB; no size cutoff: RAM first), and
         with scratch off the RAM disk the holt jobs at once went from 3 to 4 on the big hosts and
-        from 1 to 2 on the M900s; choubox keeps its 1, and bigfoot (not a test host of the six)
-        stays as it was: scratch_mode ram, 1 holt job, in its row.
+        from 1 to 2 on the M900s; choubox keeps its 1, and bigfoot (not one of the test hosts)
+        stays as it was: scratch_mode ram, 1 holt job, in its row.  Clementi (2026-12-04), an M900
+        like czerny, takes the small class's limits, none of its own.
         Slots (the user's choice, 2026-11-23 evening): a big host has 2 RAM slots and 4 SSD
         slots (holt_jobs 4), a small one 1 and 2 (holt_jobs 2; the SSD slots equal holt_jobs since later that evening); choubox's holt_jobs 1 is one
         job, a RAM job or an SSD job (its class's slot of each); bigfoot's mode ram counts none.
@@ -144,15 +145,17 @@ class Limits(AltTable):
                "cage": {"base_gib"}}
         self.assertEqual(H.LIMITS, DEFAULTS)
         self.assertEqual([h for h in H.names(all_=True, table=t) if H.limit(h, "scratch_mode", table=t) == "overflow"],
-                         ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox"], "the six test hosts' rows")
+                         ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi"],
+                         "the seven test hosts' rows (clementi since 2026-12-04)")
         self.assertTrue(H.find("copland", table=t), "copland: back since 2026-12-02")
         self.assertEqual({h: H.limit(h, "holt_jobs", table=t) for h in H.names(all_=True, table=t)},
-                         {"chopin": 4, "cinqcent": 4, "copland": 2, "cage": 2, "czerny": 2, "choubox": 1, "bigfoot": 1})
+                         {"chopin": 4, "cinqcent": 4, "copland": 2, "cage": 2, "czerny": 2, "choubox": 1, "clementi": 2,
+                          "bigfoot": 1})
         self.assertEqual({h: (H.holt_scratch(h, table=t),) + H.holt_slots(h, table=t) for h in H.names(all_=True, table=t)},
                          {"chopin": ("overflow", 2, 4), "cinqcent": ("overflow", 2, 4), "copland": ("overflow", 1, 2),
                           "cage": ("overflow", 1, 2), "czerny": ("overflow", 1, 2), "choubox": ("overflow", 1, 1),
-                          "bigfoot": ("ram", 1, 1)}, "MODE, RAM slots, SSD slots, as ht1-queue.sh reads them")
-        for h in H.names(all_=True, table=t):   # (never more of a kind than the total; the six can run a job of either kind)
+                          "clementi": ("overflow", 1, 2), "bigfoot": ("ram", 1, 1)}, "MODE, RAM slots, SSD slots, as ht1-queue.sh reads them")
+        for h in H.names(all_=True, table=t):   # (never more of a kind than the total; the seven can run a job of either kind)
             self.assertLessEqual(max(H.holt_slots(h, table=t)), H.limit(h, "holt_jobs", table=t), h)
         for r in H.rows(all_=True, table=t):
             want = {"choubox": choubox, "bigfoot": bigfoot, "cage": cage, "chopin": dict(big, heat=1, hot_max=95, xz_threads=2)}.get(

@@ -698,7 +698,13 @@ UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "back
 # them), "alone" runs only those, and fails when one names no test.  It prints what
 # python -m unittest prints.
 UNIT_RUNNER = r"""
-import sys, unittest
+import signal, sys, unittest
+# A t2 started as `nohup t2 ... &` hands its children SIGHUP, SIGINT and SIGQUIT ignored, which
+# survives exec: the tests' scripts would never see the signals their tests send (OG4
+# 2026-12-04).  Defaults here, so in each test's children (a handled SIGINT is SIG_DFL after exec).
+for s in (signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM):
+    signal.signal(s, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.default_int_handler)
 tests, name, mode, sel = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 def flat(s):
     for t in s:

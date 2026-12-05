@@ -276,6 +276,39 @@ class Check(unittest.TestCase):
         self.assertEqual(guest.apply_drops(c.facts, drops), {}, "twice says nothing twice")
 
 
+class GuestCells(unittest.TestCase):
+    """GuestTest2's own cells keep off a dropped cache too: t2v-20261205T0612-2ee2 passed the
+    five guests' identity but still ran guest:slackware15-uefi on Cinqcent and
+    guest:truenas25-mirror on Copland, the caches it had just left out (their rows keyed by the
+    cache's other bytes, not the fleet's)."""
+
+    CACHE = "cinqcent"     # a cache in testvm/hosts.json, and a host the fixture's plan keys
+
+    def run_one(self, cache_sum):
+        io, jobs = TG.FakeIO(), TG.FakeJobs()
+        io.summ["debian12"] = TG.summary()
+        real = io.identity
+
+        def answer(host, name, args):
+            d = dict(real(host, name, args), image_state=None, stat=None)
+            if "--sha256" in args:
+                d["sha256"] = {"a.qcow2": (cache_sum if host == self.CACHE else "f") * 64}
+            return d
+        io.identity = answer
+        r, _rs, ctx, _ = TG.make(["debian12"], io, jobs, hosts=(self.CACHE, FLEET))
+        ctx.facts = {h: {"guests": {"debian12": {}}} for h in (self.CACHE, FLEET)}
+        return r.run(), jobs
+
+    def test_the_guest_cell_runs_on_the_fleet_not_the_dropped_cache(self):
+        res, jobs = self.run_one("r")
+        self.assertEqual([(c["guest"], c["host"]) for c in jobs.calls], [("debian12", FLEET)])
+        self.assertEqual(res["cells"][0]["verdict"], "PASS", res["cells"])
+
+    def test_an_agreeing_cache_may_still_run_it(self):
+        _res, jobs = self.run_one("f")
+        self.assertEqual([(c["guest"], c["host"]) for c in jobs.calls], [("debian12", self.CACHE)])
+
+
 class Conductor(unittest.TestCase):
     """The composite's own step 4 (bko.Conductor): its facts refresh after the identity step, and
     the one before the gate child, probe every host afresh, so the drop has to be put back on the

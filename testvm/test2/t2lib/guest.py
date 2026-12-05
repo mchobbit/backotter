@@ -1887,6 +1887,13 @@ class Runner:
         for it in items:
             r = res.get(it.guest) or {"ok": False, "why": "identity not checked", "harness": True}
             if r["ok"]:
+                # an image cache the step left out (entry gone, or stale against the fleet) runs
+                # none of G's cells, this family's as stic's and holt's (placed_by_baseline's way)
+                off = set(r.get("dropped") or ()) & set(it.allowed)
+                keep = [h for h in it.allowed if h not in off]
+                if off and keep and not it.resumed:
+                    self.log(f"{it.cell}: not on {', '.join(sorted(off))}: identity left it out there")
+                    it.allowed = keep
                 out.append(it)
                 continue
             why = str(r["why"])

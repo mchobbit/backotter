@@ -64,7 +64,8 @@ unbind() {
 }
 
 # The disk the live medium was mounted from (casper's /cdrom), and its
-# BACKOTTER partition.  Nothing is guessed: no other disk is looked at.
+# BACKOTTER partition.  Nothing is guessed: the stick is /cdrom's, and other
+# disks are only looked at to refuse (one_stick).
 find_stick() {
     local medium
     medium=$(findmnt -nro SOURCE /cdrom) || die "the live medium isn't mounted at /cdrom"
@@ -72,6 +73,84 @@ find_stick() {
     [[ -n $STICK ]] || die "$medium isn't a partition: this needs the image written to a stick"
     CONFIG_DEV=$(lsblk -lnpo NAME,LABEL "/dev/$STICK" | awk '$2 == "BACKOTTER" { print $1; exit }')
     [[ -n $CONFIG_DEV ]] || die "the stick has no BACKOTTER partition"
+    one_stick "$medium"
+}
+
+# disk_words DEV: how the user tells a disk apart, for "unplug ...".
+disk_words() {
+    local model size serial
+    model=$(lsblk -dno MODEL "$1" 2>/dev/null | sed 's/ *$//')
+    size=$(lsblk -dno SIZE "$1" 2>/dev/null | tr -d ' ')
+    serial=$(lsblk -dno SERIAL "$1" 2>/dev/null | tr -d ' ')
+    echo "$1 (${model:-no model}, ${size:-?}${serial:+, serial $serial})"
+}
+
+# is_bko_image DISK: true if DISK carries a BackOtter image: an ISO 9660 and
+# a BACKOTTER partition, or an ISO 9660 with /.disk/backotter.json (mounted
+# read-only to look: ISO 9660 never writes, docs/design/ro-boot.md).
+is_bko_image() {
+    local p fs isos=() mnt=$RUN/other-medium found=no
+    while read -r p fs; do
+        [[ $fs == iso9660 ]] && isos+=("$p")
+    done < <(lsblk -lnpo NAME,FSTYPE "$1")
+    [[ ${#isos[@]} -gt 0 ]] || return 1
+    lsblk -lnpo NAME,LABEL "$1" | awk '$2 == "BACKOTTER" { f = 1 } END { exit !f }' && return 0
+    mkdir -p "$mnt"
+    for p in "${isos[@]}"; do
+        mount -t iso9660 -o ro "$p" "$mnt" 2>/dev/null || continue
+        [[ -e $mnt/.disk/backotter.json ]] && found=yes
+        umount "$mnt"
+        [[ $found == yes ]] && return 0
+    done
+    return 1
+}
+
+# one_stick MEDIUM: stops unless /cdrom (MEDIUM, a partition of $STICK) is
+# surely the stick that booted (docs/design/ro-boot.md, "Two sticks").  The
+# image's GRUB passes live-media=/dev/disk/by-partuuid/<partition 1 of the
+# stick it was loaded from>, the stick the firmware booted, and casper mounts
+# that at /cdrom.  Stops when:
+#   - live-media= names another partition than /cdrom's: the system came up
+#     from another stick than the one booted;
+#   - another disk has a partition with /cdrom's PARTUUID: an identical copy
+#     of this stick, and which of the two is /cdrom can't be told;
+#   - there's no live-media= (an older image, or GRUB couldn't tell), and
+#     another disk carries a BackOtter image.
+# Writes nothing: other disks' ISO 9660s are mounted read-only, if at all.
+one_stick() {
+    local mine want=no_pin arg d type p u list others=() copies=()
+    mine=$(lsblk -dno PARTUUID "$1" 2>/dev/null)
+    mine=${mine,,}
+    for arg in $(</proc/cmdline); do
+        case $arg in
+            live-media=/dev/disk/by-partuuid/*) want=${arg#live-media=/dev/disk/by-partuuid/}; want=${want,,} ;;
+        esac
+    done
+    say "the stick: /cdrom is $1 (PARTUUID ${mine:-none}) on /dev/$STICK; the boot named ${want/no_pin/no partition (no live-media=)}"
+    if [[ $want != no_pin && $want != "$mine" ]]; then
+        die "this system came up from another stick than the one the computer booted (it booted partition $want; /cdrom is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
+    fi
+    while read -r d type; do
+        [[ $d != "/dev/$STICK" && ($type == disk || $type == rom) ]] || continue
+        if [[ -n $mine ]]; then
+            while read -r p u; do
+                [[ -n $u && ${u,,} == "$mine" ]] && copies+=("$d")
+            done < <(lsblk -lnpo NAME,PARTUUID "$d" 2>/dev/null)
+        fi
+        if [[ $want == no_pin && " ${copies[*]} " != *" $d "* ]] && is_bko_image "$d"; then
+            others+=("$d")
+        fi
+    done < <(lsblk -dnpo NAME,TYPE)
+    if [[ ${#copies[@]} -gt 0 ]]; then
+        list=
+        for d in "${copies[@]}"; do list+="${list:+, }$(disk_words "$d")"; done
+        die "an identical copy of this stick is plugged in: $list, beside $(disk_words "/dev/$STICK").  Which of them this system came from can't be told.  Unplug all but the one to use, and boot from it again"
+    fi
+    if [[ ${#others[@]} -gt 0 ]]; then
+        list=
+        for d in "${others[@]}"; do list+="${list:+, }$(disk_words "$d")"; done
+        die "another BackOtter stick is plugged in: $list.  This stick's boot didn't say which stick it came from (an older image, or its boot menu couldn't tell), so this system may be running from either.  Unplug the other one, and boot from this stick, $(disk_words "/dev/$STICK"), again"
+    fi
 }
 
 # copy_tools CFG: bko-holt and rustic-bko into $BIN, from BACKOTTER (mounted

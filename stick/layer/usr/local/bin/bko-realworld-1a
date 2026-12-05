@@ -44,8 +44,11 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT == PASS ]] || REASON="stopped during: $STEP (exit $rc)"
     # The tree the checks had mounted; a failed restore's stays up to look at.
-    unbind
-    findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
+    # Only this run's: another run's mounts are never touched (OWN_MNT).
+    if [[ $OWN_MNT == yes ]]; then
+        unbind
+        findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
+    fi
     if [[ -n $LOGDIR ]]; then
         printf '\n' | tee -a "$LOG"
         say "==== collecting the logs"
@@ -81,19 +84,18 @@ finish() {
     fi
     say "Logs: backotter/realworld/$STAMP on the stick's BACKOTTER partition."
     sync
-    findmnt -rn "$BK" >/dev/null && umount "$BK"
+    [[ $OWN_MNT == yes ]] && findmnt -rn "$BK" >/dev/null && umount "$BK"
     # Last: the log lives there.
     LOG=/dev/null
-    findmnt -rn "$CFG" >/dev/null && umount "$CFG"
+    [[ $OWN_MNT == yes ]] && findmnt -rn "$CFG" >/dev/null && umount "$CFG"
     sync
-    rmdir "$RUN/realworld.lock" 2>/dev/null
     [[ $RESULT == PASS ]] && exit 0
     exit 1
 }
 
 [[ $EUID -eq 0 ]] || { echo "bko-realworld-1a: run it as root" >&2; exit 2; }
 mkdir -p -m 700 "$RUN" "$RUN/log"
-mkdir "$RUN/realworld.lock" 2>/dev/null || { echo "bko-realworld-1a: already running (or remove $RUN/realworld.lock)" >&2; exit 2; }
+stick_lock bko-realworld-1a
 trap finish EXIT
 trap 'die "interrupted during: $STEP"' INT TERM HUP
 
@@ -105,6 +107,7 @@ for d in "$CFG" "$SRC" "$BK"; do
     mkdir -p "$d"
     ! findmnt -rn "$d" >/dev/null || die "$d is already mounted; reboot the stick and try again"
 done
+OWN_MNT=yes
 mount -t vfat -o rw,noatime "$config" "$CFG" || die "can't mount $config at $CFG"
 free_mib=$(df -BM --output=avail "$CFG" | tail -n 1 | tr -dc 0-9)
 [[ $free_mib -ge $MIN_LOG_MIB ]] ||
@@ -114,6 +117,7 @@ mkdir -p "$LOGDIR" || die "can't make $LOGDIR"
 LOG=$LOGDIR/run.log
 : >"$LOG" || die "can't write $LOG"
 cp "$0" "$LOGDIR/bko-realworld-1a.script" 2>/dev/null
+cp "$LIB" "$LOGDIR/bko-stick-lib.script" 2>/dev/null
 
 step "the tools"
 copy_tools "$CFG"

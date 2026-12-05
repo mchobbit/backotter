@@ -11,11 +11,29 @@
 # and gets STICK, CONFIG_DEV (find_stick), INTERNAL and EXTERNALS (find_disks),
 # ROOTS (find_roots).
 #
+# Both tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
+# stick_lock first, before any mount, and holds it until it exits; its EXIT
+# trap unmounts them only once it has checked they were free (OWN_MNT=yes).
+#
 # Handles plain partitions holding ext2/3/4, XFS, vfat and swap, nothing else.
 # Every function here only reads the internal disks, and mounts them read-only.
 
 INTERNAL=() EXTERNALS=() ROOTS=()
-STICK= CONFIG_DEV=
+STICK= CONFIG_DEV= OWN_MNT=no
+LIB=$(readlink -f "${BASH_SOURCE[0]}")
+
+# stick_lock NAME: one lock for bko-realworld-1a and bko-stick-backup, held
+# (by an open file) until the process exits, so a crashed run leaves none.
+# Run it before the EXIT trap is set: a refused run must unmount nothing.
+stick_lock() {
+    mkdir -p -m 700 "$RUN"
+    exec {STICK_LOCK_FD}>>"$RUN/stick.lock" || { echo "$1: can't open $RUN/stick.lock" >&2; exit 2; }
+    if ! flock -n "$STICK_LOCK_FD"; then
+        echo "$1: another run of bko-stick-backup or bko-realworld-1a is going ($(cat "$RUN/stick.lock.owner" 2>/dev/null || echo unknown)); wait for it to end" >&2
+        exit 2
+    fi
+    echo "$1, pid $$, since $(date -u +%H:%M:%S) UTC" >"$RUN/stick.lock.owner"
+}
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOG"; }
 step() { STEP=$1; sync; printf '\n' | tee -a "$LOG"; say "==== $STEP"; }
@@ -142,13 +160,20 @@ is_internal_dev() {
     return 1
 }
 
+# refuse_dirty DEV FS: an ext3/4 whose journal needs replaying stops the run:
+# mounted without the replay (noload), it would be read as it was before its
+# last writes.
+refuse_dirty() {
+    if [[ $2 == ext3 || $2 == ext4 ]] && dumpe2fs -h "$1" 2>/dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
+        die "$1 wasn't shut down cleanly (its journal needs replaying); boot the installed system and shut it down properly first"
+    fi
+}
+
 # Mounts the installed system read-only at $SRC, by its own fstab.
 mount_installed() {
     local root=$1 fs source target type real
     fs=$(lsblk -no FSTYPE "$root")
-    if [[ $fs == ext3 || $fs == ext4 ]] && dumpe2fs -h "$root" 2>/dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
-        die "$root wasn't shut down cleanly (its journal needs replaying); boot it and shut it down properly first"
-    fi
+    refuse_dirty "$root" "$fs"
     run mount -t "$fs" -o "$(ro_opts "$fs")" "$root" "$SRC" || die "can't mount $root"
     while read -r source target type; do
         case $type in
@@ -160,6 +185,7 @@ mount_installed() {
         [[ -b $real ]] || { say "fstab: not mounting $target ($source isn't a device)"; continue; }
         is_internal_dev "$real" || die "fstab: $target is on $real, which isn't an internal disk"
         fs=$(lsblk -no FSTYPE "$real")
+        refuse_dirty "$real" "$fs"
         [[ -d $SRC$target ]] || die "fstab: $target has no mount point in the installed system"
         run mount -t "$fs" -o "$(ro_opts "$fs")" "$real" "$SRC$target" || die "can't mount $real at $target"
     done < <(findmnt -F "$SRC/etc/fstab" -enro SOURCE,TARGET,FSTYPE | sort -k2,2)
@@ -188,20 +214,21 @@ src_used_bytes() {
     echo "$used"
 }
 
-# A service started while $SRC was mounted has its own copy of the mounts, in
-# its own namespace, and that keeps the partitions busy after our umount.
-release_src() {
+# A service started while a tree was mounted has its own copy of the mounts,
+# in its own namespace, and that keeps the partitions busy after our umount.
+release_src() { release_mnt "$SRC"; }
+release_mnt() {     # release_mnt DIR
     local me f p ns seen=
     me=$(readlink /proc/self/ns/mnt)
     for f in /proc/[0-9]*/mountinfo; do
-        grep -q " ${SRC}[ /]" "$f" 2>/dev/null || continue
+        grep -q " ${1}[ /]" "$f" 2>/dev/null || continue
         p=${f#/proc/}
         p=${p%/mountinfo}
         ns=$(readlink "/proc/$p/ns/mnt") || continue
         [[ $ns != "$me" && " $seen " != *" $ns "* ]] || continue
         seen+=" $ns"
-        say "unmounting $SRC in $ns (pid $p, $(cat "/proc/$p/comm"))"
-        nsenter -t "$p" -m umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
+        say "unmounting $1 in $ns (pid $p, $(cat "/proc/$p/comm"))"
+        nsenter -t "$p" -m umount --recursive "$1" 2>&1 | tee -a "$LOG"
     done
 }
 

@@ -1502,6 +1502,19 @@ class Rows(unittest.TestCase):
         self.assertEqual(r["ram_peak_kib"], 100000)
         self.assertTrue(r["valid"])
 
+    def test_a_stalled_first_boot_is_noted(self):
+        """vm-update booted the guest once more after its first boot stalled (result.json's
+        boot_stalled): the row says so, its verdict the second boot's."""
+        why = "the guest stalled while booting: no console output and no disk write for 300 s; see /o/serial.log"
+        self.result(boot_stalled=why)
+        self.baseline([])
+        self.log("update.log", "Fetched 1 kB in 1s\n")
+        r = self.build()
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertIn("vm-update's first boot stalled, booted once more: " + why, r["note"])
+        self.result()
+        self.assertNotIn("stalled", self.build()["note"] or "")
+
     def new_guest(self, hook, rc=0, **kw):
         g = "ubuntu26-raid"
         os.makedirs(os.path.join(self.work, "vms", g), exist_ok=True)

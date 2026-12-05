@@ -552,6 +552,8 @@ def build(argv, hostctx=None):
         invalid.append("no cell entry (T2_CELLS)")
     valid = not invalid
     write_steps(a.out, merge.get("steps"))
+    if r.get("boot_stalled"):     # vm-update's first boot stalled: the verdict is its second boot's
+        notes.append(f"vm-update's first boot stalled, booted once more: {r['boot_stalled']}"[:400])
     note = "; ".join(notes + invalid)[:1000] or None
     row = dict(common, origin=f"guest:{a.run}:{guest}:{a.attempt}", run=a.run, rule=(ce or {}).get("rule") or "fresh:names",
                reasons=[str(x)[:200] for x in ((ce or {}).get("reasons") or [])][:20], planned_key=planned, valid=valid, verdict=verdict,

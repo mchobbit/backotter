@@ -4665,6 +4665,120 @@ class TestDebugger(unittest.TestCase):
                 v.poweroff()
 
 
+class TestBootStall(unittest.TestCase):
+    """A first boot that stalls: no console output and no write to the run's overlays for
+    BOOT_STALL_S while SSH never answered (openbsd8, GuestTest2 t2v-20261204T0725-2db8 on
+    cinqcent: the console stopped 24 s into the boot, mid rc's relink line, the overlay took its
+    last write 0.2 s later, and vm-update waited out its 900 s for SSH).  wait_ssh(stall_s=...)
+    says so at once, and vm-update boots the guest once more (TestFlow)."""
+
+    # that run's serial.log, its last bytes (no newline after them, nothing for 15 min)
+    OBSD = (b"starting network\r\nreordering: ld.so libc libcryptofd0 at fdc0 drive 1: density unknown\n"
+            b"\r ssh-agent smtpd-ca smtpd-control smtpd-dispatcher smtpd-lka smtpd-queue smtpd-scheduler sshd-auth sshd-session")
+
+    def vm(self, console, disk_at, booted_at=0.0):
+        v = VU.VM.__new__(VU.VM)
+        v.g = VU.Guest.__new__(VU.Guest)
+        v.g.dir, v.g.user, v.g.serial_path = Path("/g"), "root", Path("/x/serial.log")
+        v.notes = []
+        v.g.log, v.g.note = io.StringIO(), v.notes.append
+        v.port, v.console = 2222, console
+        v.booted_at, v.disk_at = booted_at, disk_at
+        v.proc = types.SimpleNamespace(poll=lambda: None)
+        v.stop_typing = lambda: None
+        return v
+
+    def at(self, t):
+        return mock.patch.object(VU, "time", types.SimpleNamespace(monotonic=lambda: t))
+
+    def test_quiet_console_and_disk_is_a_stall(self):
+        with self.at(400.0):
+            why = self.vm((self.OBSD, 24.0), 24.2).stalled(300)
+            self.assertEqual(why, "the guest stalled while booting: no console output and no disk write for 375 s"
+                                  " (the console's last line: ' ssh-agent smtpd-ca smtpd-control smtpd-dispatcher"
+                                  " smtpd-lka smtpd-queue smtpd-scheduler sshd-auth sshd-session')")
+            self.assertIsNone(self.vm((self.OBSD, 24.0), 200.0).stalled(300))     # the disk took a write
+            self.assertIsNone(self.vm((self.OBSD, 200.0), 24.2).stalled(300))     # the console said something
+            # no console output at all: from QEMU's start; no write seen yet: likewise
+            self.assertEqual(self.vm((b"", None), None, booted_at=50.0).stalled(300),
+                             "the guest stalled while booting: no console output and no disk write for 350 s")
+            self.assertIsNone(self.vm((b"", None), None, booted_at=150.0).stalled(300))
+        self.assertIsNone(VU.VM.__new__(VU.VM).stalled(300))                    # not started: nothing known
+
+    def wait(self, v, up_after=None, disk=None, **kw):
+        """wait_ssh under a clock of its own: SSH answers from UP_AFTER on, DISK(now) sets the
+        disk's last write; (how long it took)."""
+        clock = [0.0]
+
+        def ssh(script, timeout, log=True, connect_timeout=None):
+            clock[0] += 1
+            if disk:
+                v.disk_at = disk(clock[0])
+            up = up_after is not None and clock[0] >= up_after
+            return subprocess.CompletedProcess([], 0 if up else 255, "up\n" if up else "", "")
+        v.ssh = ssh
+        fake = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        try:
+            with mock.patch.object(VU, "time", fake):
+                v.wait_ssh(**kw)
+        finally:
+            self.took = clock[0]
+        return clock[0]
+
+    def test_wait_ssh_fails_at_the_stall_not_at_the_timeout(self):
+        v = self.vm((self.OBSD, 24.0), 24.2)
+        with self.assertRaises(VU.Stalled) as c:
+            self.wait(v, stall_s=300)
+        self.assertIsInstance(c.exception, VU.Failed)
+        self.assertEqual(str(c.exception), f"{c.exception.why}; see /x/serial.log")
+        self.assertTrue(str(c.exception).startswith("the guest stalled while booting: no console output and no disk write for 3"))
+        self.assertTrue(str(c.exception).endswith("; see /x/serial.log"), str(c.exception))
+        self.assertLess(self.took, 340)
+        self.assertEqual(len(v.notes), 1)
+        self.assertTrue(v.notes[0].startswith("boot: the guest stalled while booting: "), v.notes)
+        # without stall_s (every wait but the first boot's): the whole timeout, as before
+        v = self.vm((self.OBSD, 24.0), 24.2)
+        with self.assertRaises(VU.Failed) as c:
+            self.wait(v)
+        self.assertNotIsInstance(c.exception, VU.Stalled)
+        self.assertEqual(str(c.exception), f"no SSH as root within {VU.SSH_UP_TIMEOUT} s; see /x/serial.log")
+        self.assertGreaterEqual(self.took, VU.SSH_UP_TIMEOUT)
+
+    def test_a_boot_that_writes_or_answers_is_waited_for(self):
+        # console quiet, the disk busy (a long fsck that writes, a guest whose console is its screen)
+        v = self.vm((self.OBSD, 24.0), 24.2)
+        self.assertGreaterEqual(self.wait(v, up_after=700, disk=lambda now: now - 3, stall_s=300), 700)
+        # an SSH that answers before the stall's time, console and disk quiet as they may be
+        v = self.vm((b"", None), None)
+        self.assertLess(self.wait(v, up_after=200, stall_s=300), 300)
+        self.assertEqual(v.notes, [])
+
+    def test_the_watcher_takes_the_overlays_last_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            v = VU.VM.__new__(VU.VM)
+            v.ram_dir, v.disk_at, v.disk_mtime = d, None, None
+            with self.at(10.0):
+                v.note_disk()
+            self.assertIsNone(v.disk_at)                                       # an empty folder: no write yet
+            o = Path(d) / "vm-run.g1.x.qcow2"
+            o.write_bytes(b"q")
+            with self.at(20.0):
+                v.note_disk()
+            self.assertEqual(v.disk_at, 20.0)
+            with self.at(30.0):
+                v.note_disk()                                                  # no write since
+            self.assertEqual(v.disk_at, 20.0)
+            st = o.stat()
+            os.utime(o, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+            with self.at(40.0):
+                v.note_disk()
+            self.assertEqual(v.disk_at, 40.0)
+            v.ram_dir = str(Path(d) / "gone")
+            with self.at(50.0):
+                v.note_disk()                                                  # a folder removed under it
+            self.assertEqual(v.disk_at, 40.0)
+
+
 class TestJournal(TempDir):
     """GuestTest2's log sweep reads a systemd guest's journal.log in place of its serial.log: where
     it begins (JOURNAL_SINCE), how it is read (journal_script) and kept (save_journal)."""
@@ -5424,18 +5538,30 @@ class FakeVM:
     listings = (BEFORE, AFTER)
     hook_output = "=== end\n"
     fail_in = None
+    stalls = 0                                 # first boots that stall (wait_ssh with stall_s)
+    made = []
 
     def __init__(self, g, memory, cpus, guest_vars=False):
         FakeVM.last = self
+        FakeVM.made.append(self)
         self.guest_vars = guest_vars
-        self.g, self.port, self.ram_dir, self.reserved = g, 2222, str(g.dir / ".vm-update-run.x"), None
+        self.g, self.port, self.ram_dir, self.reserved = g, 2222, str(g.dir / f".vm-update-run.{len(FakeVM.made)}"), None
         self.peak_kib, self.overrun = 123, None
         os.makedirs(self.ram_dir, exist_ok=True)
         self.calls, self.discarded, self.kept = [], False, False
+        self.stall_s = []
         self.queue = list(self.listings)
+        if g.serial_path.parent.is_dir():          # as VM: the console, written afresh
+            g.serial_path.write_bytes(f"boot {len(FakeVM.made)}\n".encode())
 
-    def wait_ssh(self, rebooting=False):
+    def wait_ssh(self, rebooting=False, stall_s=None):
         self.calls.append("reboot-up" if rebooting else "up")
+        self.stall_s.append(stall_s)
+        if stall_s and FakeVM.stalls:
+            FakeVM.stalls -= 1
+            raise VU.Stalled("the guest stalled while booting: no console output and no disk write for 300 s", self.g.serial_path)
+        if not stall_s and not rebooting and FakeVM.stalls:
+            raise VU.Failed(f"no SSH as root within {VU.SSH_UP_TIMEOUT} s; see {self.g.serial_path}")
 
     def ssh_checked(self, script, timeout, log=False):
         if script.startswith("uname"):
@@ -5499,6 +5625,7 @@ class TestFlow(World):
         self.state = {"generation": "a" * 64, "updates": 3, "sha256": {"g1.qcow2": "b" * 64}}
         (self.d / "image-state").write_text(json.dumps(self.state))
         FakeVM.in_guest, FakeVM.listings, FakeVM.hook_output, FakeVM.fail_in = "in-guest: updated\n", (BEFORE, AFTER), "=== end\n", None
+        FakeVM.stalls, FakeVM.made = 0, []
         self.shipped = []
         self.mount_rec = {"ok": True, "why": None, "mounts": ["/tmp/m / ext4"], "warnings": [], "tail": [], "left": None, "by": None}
         self.out = self.tmp / "out"
@@ -5721,6 +5848,46 @@ class TestFlow(World):
         self.assertIn("E: Failed to fetch x", res["tail"])
         self.assertLessEqual(len(res["tail"]), 8)
 
+    def test_a_stalled_first_boot_boots_once_more(self):
+        """TestBootStall's stall on the first boot: that VM goes, its console kept as
+        serial.stalled.log, and a second boot goes on with the update; only the first boot's
+        wait looks for a stall."""
+        FakeVM.stalls = 1
+        msg, res = self.run_update(try_=True)
+        first, second = FakeVM.made
+        self.assertTrue(first.discarded)
+        self.assertFalse(first.kept)
+        self.assertEqual(first.calls, ["up"])
+        self.assertEqual(first.stall_s, [VU.BOOT_STALL_S])
+        self.assertEqual(second.stall_s, [None, None])             # its boot and the update's reboot
+        self.assertEqual([c for c in second.calls if c in ("up", "reboot-up")], ["up", "reboot-up"])
+        self.assertIn("would merge", msg)
+        self.assertEqual(res["phase"], "done")
+        self.assertEqual(res["rc"], 0)
+        self.assertEqual(res["overlay_dir"], second.ram_dir)
+        self.assertEqual(res["boot_stalled"], "the guest stalled while booting: no console output and no disk write for 300 s"
+                                              f"; see {self.out / 'serial.stalled.log'}")
+        self.assertEqual((self.out / "serial.stalled.log").read_bytes(), b"boot 1\n")
+        self.assertEqual((self.out / "serial.log").read_bytes(), b"boot 2\n")
+        self.assertIn("booting it once more", (self.out / "update.log").read_text())
+
+    def test_a_boot_that_stalls_again_fails(self):
+        FakeVM.stalls = 2
+        e, res = self.fails(VU.Failed, try_=True, keep_failed=True)
+        self.assertEqual(len(FakeVM.made), 2)
+        self.assertEqual(str(e), f"no SSH as root within {VU.SSH_UP_TIMEOUT} s; see {self.out / 'serial.log'}")
+        self.assertEqual(res["phase"], "boot")
+        self.assertEqual(res["rc"], 1)
+        self.assertTrue(res["boot_stalled"])
+        self.assertFalse(FakeVM.made[0].kept)                      # the stalled one's writes: gone
+        self.assertTrue(FakeVM.made[1].kept)
+
+    def test_a_boot_that_comes_up_says_no_stall(self):
+        msg, res = self.run_update(try_=True)
+        self.assertEqual(len(FakeVM.made), 1)
+        self.assertIsNone(res["boot_stalled"])
+        self.assertFalse((self.out / "serial.stalled.log").exists())
+
     def test_try_failure_without_keep(self):
         FakeVM.fail_in = 1
         e, res = self.fails(VU.Failed, try_=True)
@@ -5872,7 +6039,7 @@ class TestFlow(World):
 
     def test_an_overrun_is_recorded(self):
         class Over(FakeVM):
-            def wait_ssh(self, rebooting=False):
+            def wait_ssh(self, rebooting=False, stall_s=None):
                 self.overrun = "over its reservation"
                 raise VU.Failed("the VM stopped while booting")
         with mock.patch.object(VU, "VM", Over):

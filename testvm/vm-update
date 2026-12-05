@@ -299,6 +299,13 @@ GATE_BLOCKED = 10                       # --merge-gate's "don't merge"
 WATCH_INTERVAL = 5
 RESERVE_WAIT = 3600                     # at most this long for room on another host
 SSH_UP_TIMEOUT = 900
+# The first boot's wait (wait_ssh's stall_s): this long with no console output and no write to
+# the run's overlays, SSH never up, is a stalled boot (VM.stalled), and vm-update boots the guest
+# once more.  openbsd8, GuestTest2 t2v-20261204T0725-2db8 on cinqcent: the console stopped 24 s
+# into the boot, mid rc's relink line, the overlay took its last write 0.2 s later, and nothing
+# came for 900 s (one such hang in ~150 OpenBSD cells; the host logged nothing).  Only the
+# first boot: a reboot after an update that never comes up is the update's finding.
+BOOT_STALL_S = 300
 SSH_SHORT_TRIES_S = 60                  # wait_ssh's first minute: 5 s ssh tries (vm-lib.sh's vm_boot)
 SSH_SHORT_CONNECT = 5
 UPDATE_TIMEOUT = 3 * 3600
@@ -318,6 +325,14 @@ stopping = threading.Event()
 class Failed(Exception):
     rc = 1
     status = None                              # the exit status of what failed, when that was a command
+
+
+class Stalled(Failed):
+    """wait_ssh(stall_s=...): the guest's boot stalled; WHY is VM.stalled's."""
+
+    def __init__(self, why: str, serial: os.PathLike | str):
+        super().__init__(f"{why}; see {serial}")
+        self.why = why
 
 
 class OverlayLost(Failed):
@@ -890,6 +905,10 @@ class VM:
 
     # The console's last output (4 KiB of it, ANSI sequences taken out) and when it came.
     console: tuple[bytes, float | None] = (b"", None)
+    # VM.stalled's clocks: QEMU's start, and when the overlays last took a write (note_disk).
+    booted_at: float | None = None
+    disk_at: float | None = None
+    disk_mtime: int | None = None
 
     def __init__(self, g: Guest, memory: int | None, cpus: int | None = None, guest_vars: bool = False):
         if guest_vars:
@@ -952,6 +971,7 @@ class VM:
                                          env=dict(os.environ, SSH_PORT=str(self.port), RAM_DIR=self.ram_dir),
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          start_new_session=True)
+            self.booted_at = time.monotonic()
             running.add(self)
             (Path(self.ram_dir) / "owner.json").write_text(json.dumps({
                 "run": run_id(),
@@ -969,6 +989,7 @@ class VM:
         misses = 0
         limit = os.environ.get("VM_UPDATE_LIMIT_KIB")
         while not self.watch_end.wait(WATCH_INTERVAL):
+            self.note_disk()
             kib = tree_kib(self.ram_dir)
             self.peak_kib = max(self.peak_kib, kib)
             if self.reserved is None:
@@ -982,6 +1003,30 @@ class VM:
                 say(self.g.name, f"stopping the VM: {why}")
                 self.signal()
                 return
+
+    def note_disk(self) -> None:
+        """When the run's overlays last took a write, as their newest mtime shows it: disk_at
+        moves to now when that mtime changed since the last look."""
+        try:
+            newest = max((e.stat().st_mtime_ns for e in os.scandir(self.ram_dir) if e.is_file()), default=None)
+        except OSError:
+            return
+        if newest is not None and newest != self.disk_mtime:
+            self.disk_mtime, self.disk_at = newest, time.monotonic()
+
+    def stalled(self, limit: float) -> str | None:
+        """Why the boot has stalled, if it has: no console output and no write to the overlays
+        (note_disk) for LIMIT s or more, each counted from QEMU's start when there was none."""
+        start = self.booted_at
+        if start is None:
+            return None
+        tail, said = self.console
+        quiet = time.monotonic() - max(said if said is not None else start, self.disk_at if self.disk_at is not None else start)
+        if quiet < limit:
+            return None
+        why = f"the guest stalled while booting: no console output and no disk write for {int(quiet)} s"
+        lines = [l.strip(b"\r") for l in tail.split(b"\n") if l.strip()]
+        return why + (f" (the console's last line: {lines[-1].decode(errors='replace')!r})" if lines else "")
 
     def _send(self, data: bytes, gap: float) -> bool:
         """Type DATA on the serial console one key at a time, GAP s apart:
@@ -1188,13 +1233,14 @@ class VM:
                 pass
         return debugger_why(tail, log)
 
-    def wait_ssh(self, rebooting: bool = False) -> None:
+    def wait_ssh(self, rebooting: bool = False, stall_s: float | None = None) -> None:
         """Wait until the guest answers on SSH, twice in a row (an sshd that
         starts before the network is done can lose its connections);
         REBOOTING, until it has stopped answering first.  (Not by a boot id:
         the BSDs' kern.boottime moves when ntpd steps the clock.)  A guest
         whose kernel waits in its debugger (VM.debugger) fails at once, with
-        its panic in the message: it would only be waited out."""
+        its panic in the message: it would only be waited out.  STALL_S (the
+        first boot's): a boot quiet that long (VM.stalled) raises Stalled."""
         began = time.monotonic()
         deadline = began + SSH_UP_TIMEOUT
         down, answers = not rebooting, 0
@@ -1225,6 +1271,9 @@ class VM:
                 if why := self.debugger():
                     self.g.note(f"console: {why}")
                     raise Failed(f"{why}; see {self.g.serial_path}")
+                if stall_s and (why := self.stalled(stall_s)):
+                    self.g.note(f"boot: {why}")
+                    raise Stalled(why, self.g.serial_path)
             time.sleep(2 if not down else 5)
         raise Failed(f"no SSH as {self.g.user} within {SSH_UP_TIMEOUT} s; see {self.g.serial_path}")
 
@@ -2467,7 +2516,8 @@ def new_result(name: str, mode: str) -> dict:
             "merged": False, "overlay_mib": None, "overlay_dir": None, "ram_peak_kib": None,
             "reserved_gib": None, "overrun": False, "overrun_why": None, "generation_before": None,
             "generation_after": None, "trim_rc": None, "wall_s": None, "tail": [], "hooks": {},
-            "kept_failed": False, "fingerprint": None, "fingerprint_why": None, "host_mount": None}
+            "kept_failed": False, "fingerprint": None, "fingerprint_why": None, "host_mount": None,
+            "boot_stalled": None}
 
 
 def write_result(out: Path, res: dict) -> None:
@@ -2863,7 +2913,22 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
     keep = False
     try:
         say(name, f"booting (SSH port {vm.port})")
-        vm.wait_ssh()
+        try:
+            vm.wait_ssh(stall_s=BOOT_STALL_S)
+        except Stalled as e:
+            # Nothing has run in it yet: that VM and its writes go, its console is kept
+            # beside the new one's, and the guest boots once more (a second stall is
+            # waited out, as any boot).
+            stalled_log = g.serial_path.with_name(f"{g.serial_path.stem}.stalled{g.serial_path.suffix}")
+            res["boot_stalled"] = f"{e.why}; see {stalled_log}"
+            say(name, f"{e.why}: booting it once more")
+            g.note(f"boot: booting it once more; the stalled boot's console is in {stalled_log.name}")
+            vm.discard()
+            g.serial_path.replace(stalled_log)
+            vm = VM(g, args.memory, args.cpus, guest_vars=args.guest_vars)
+            res["overlay_dir"], res["reserved_gib"] = vm.ram_dir, vm.reserved
+            say(name, f"booting (SSH port {vm.port})")
+            vm.wait_ssh()
         vm.journal_start()
         for spec in args.push or ():
             local, _, remote = spec.partition("=")

@@ -12,6 +12,12 @@
 # runs/RUN/restores/STAMP/, where RESTORED marks success (STAMP-plan for a
 # --plan-only).
 #
+# On Linux any disk besides the internal disk, the drive and the stick is a
+# bystander: logged (name, size, model, serial), never a target of load
+# (--only-disk), and outside every step here, which acts on the internal
+# disk's own stack alone.  That needs a bko-holt whose load has --only-disk;
+# with an older one, and on FreeBSD (D3, below), the three-disk guard.
+#
 # --detach starts the restore apart from this session, so a dropped connection
 # can't stop it halfway: output in /run/backotter/restore.out, and its exit status
 # in /run/backotter/restore.exit once it ends.
@@ -148,6 +154,12 @@ if [[ -n $FREEBSD ]]; then sum=$(sha256 -q "$RUN/layout.json"); else sum=$(sha25
 [[ -z $FREEBSD ]] || must sh "$HERE/bs1-lane" guard --lane
 disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
 drive=$(backup_disk "$disk") || die "LABEL=$BACKUP_LABEL isn't a USB drive apart from $disk"
+# Other disks may be here now (Linux), so one more with the drive's label
+# would leave blkid -L to pick either.
+if [[ -z $FREEBSD ]]; then
+    n=$(blkid -c /dev/null -o device -t "LABEL=$BACKUP_LABEL" | wc -l)
+    [[ $n -eq 1 ]] || die "$n filesystems are labelled $BACKUP_LABEL: can't tell which is the backup drive"
+fi
 if [[ -n $FREEBSD ]]; then
     # The stick's root is its UFS slice, by label (/dev/ufs/...); a ZFS
     # root's (a rescue system on ZFS, the rehearsal's guest) by its pool's
@@ -162,13 +174,38 @@ medium=$(findmnt -nro SOURCE /cdrom) || die "the live medium isn't mounted"
 fi
 stick=$(disk_of "$medium")
 [[ -n $stick && $stick != "$disk" && $stick != "$drive" ]] || die "can't tell the stick ($stick) from the disks"
+bystanders=
+# Linux: bystanders need a bko-holt whose load has --only-disk (0.2.6 from
+# 2026-12-05 on); with an older one staged, the three-disk guard as before.
+ONLY_DISK=no
+# (The help captured first: grep -q leaving early under pipefail would make a
+# match look like none.)
+if [[ -z $FREEBSD ]]; then
+    load_help=$("$BIN/bko-holt" load --help 2>&1)
+    ! grep -qE '^ +--only-disk[ =]' <<<"$load_help" || ONLY_DISK=yes
+fi
 if [[ -n $FREEBSD ]]; then
     others=$(bsd_disks | awk -v a="$disk" -v b="$drive" -v c="$stick" '$1 !~ /^cd[0-9]/ && $1 != a && $1 != b && $1 != c')
     others=${others//$'\n'/ }
+    [[ -z $others ]] || die "unexpected disks here: $others"
+elif [[ $ONLY_DISK == no ]]; then
+    others=$(lsblk -dnro NAME,TYPE,TRAN | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }')
+    [[ -z $others ]] || die "unexpected disks here: $others (this bko-holt has no load --only-disk; unplug them, or stage a newer bko-holt)"
 else
-others=$(lsblk -dnro NAME,TYPE,TRAN | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }')
+    # Linux: any other disk (a second USB stick, a card reader) is a
+    # bystander.  It is logged, load gets --only-disk $disk so it is never a
+    # target nor written, and every step below is scoped to $disk.  One with
+    # the internal disk's serial is no bystander (internal_disk refuses two
+    # by lsblk; this catches one that only sysfs names so).
+    bystanders=$(lsblk -dnro NAME,TYPE | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }')
+    for o in $bystanders; do
+        serial=$(lsblk -dno SERIAL "/dev/$o" | tr -d ' ')
+        [[ -n $serial ]] || serial=$(cat "/sys/block/$o/serial" "/sys/block/$o/device/serial" 2>/dev/null | tr -d ' \n')
+        [[ $serial != "$INTERNAL_SERIAL" ]] || die "$o has the internal disk's serial $INTERNAL_SERIAL too: can't tell which is the internal disk"
+        model=$(lsblk -dno MODEL "/dev/$o" | sed 's/^ *//; s/ *$//')
+        say "bystander, left alone: $o, $(lsblk -dno SIZE "/dev/$o" | tr -d ' '), model ${model:-unknown}, serial ${serial:-none}"
+    done
 fi
-[[ -z $others ]] || die "unexpected disks here: $others"
 if [[ -n $FREEBSD ]]; then
     busy=$(bsd_busy "$disk")
     [[ -z $busy ]] || die "something on $disk is in use: ${busy//$'\n'/; }"
@@ -197,6 +234,9 @@ fi
 LOAD=("$BIN/bko-holt" load "$RUN/layout.json" --map "$disk=/dev/$disk" --erase "/dev/$disk"
       --repo "$RUN/repo" --password-file "$RUN/repo-password"
       --snapshot "latest:$SNAP" --archiver "$BIN/rustic-bko")
+# Linux: load may use and write the internal disk alone; every other disk
+# here (the drive, the stick, any bystander) is one of its bystanders.
+[[ $ONLY_DISK == no ]] || LOAD+=(--only-disk "$disk")
 [[ -z $FIT ]] || LOAD+=(--fit-largest "$FIT")
 for r in ${REFORMAT[@]+"${REFORMAT[@]}"}; do LOAD+=(--reformat "$r"); done
 while read -r k; do
@@ -209,9 +249,20 @@ LOADED=yes
 rc=$?
 tee -a "$LOG" <"$ATTEMPT/plan.txt"
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
-for d in "$drive" "$stick"; do
-    ! grep -qE "/dev/$d([^a-z0-9]|$)" "$ATTEMPT/plan.txt" || die "the plan touches /dev/$d; nothing has been erased"
-done
+if [[ -n $FREEBSD || $ONLY_DISK == no ]]; then
+    for d in "$drive" "$stick"; do
+        ! grep -qE "/dev/$d([^a-z0-9]|$)" "$ATTEMPT/plan.txt" || die "the plan touches /dev/$d; nothing has been erased"
+    done
+else
+    # Linux with load --only-disk: a disk, or a partition of it, that the
+    # plan maps to ("# ... -> /dev/X") or a command names.
+    # Not the plan's other comments: under --only-disk its notes list the
+    # disks it leaves alone, the drive and the stick among them.
+    for d in "$drive" "$stick" $bystanders; do
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
+            die "the plan touches /dev/$d; nothing has been erased"
+    done
+fi
 if [[ $PLAN_ONLY == yes ]]; then
     say "plan only: nothing has been erased"
     exit 0
@@ -242,9 +293,28 @@ if [[ -n $FREEBSD ]]; then
 else
 [[ -n $(lsblk -dno SERIAL "/dev/$disk") && $(lsblk -dno SERIAL "/dev/$disk") == "$ERASE" ]] || die "$disk's serial changed"
 # Whatever the rescue system's udev assembled from the old disk holds it busy.
-command -v vgchange >/dev/null && run vgchange -an
-command -v mdadm >/dev/null && run mdadm --stop --scan
-command -v zpool >/dev/null && run zpool export -a
+# Only what rests on $disk (on_disk: through partitions, md, LUKS, LVM or a
+# pool) is stopped, never a bystander's: no vgchange -an, mdadm --stop --scan
+# or zpool export -a of everything (an export writes the pool's labels).
+# Volume groups by UUID, which two disks' groups needn't share as they may a
+# name; then arrays, the outermost first; then pools.
+if command -v pvs >/dev/null; then
+    for u in $(pvs --noheadings -o pv_name,vg_uuid 2>/dev/null | while read -r pv vg; do
+                   [[ -n $vg ]] && on_disk "$pv" "$disk" && echo "$vg"
+               done | sort -u); do
+        run vgchange -an -S "vg_uuid=$u"
+    done
+fi
+if command -v mdadm >/dev/null; then
+    for md in $(lsblk -lnpo NAME,TYPE "/dev/$disk" | awk '$2 ~ /^raid/ && !seen[$1]++ { print $1 }' | tac); do
+        run mdadm --stop "$md"
+    done
+fi
+if command -v zpool >/dev/null; then
+    for pool in $(zpool list -Ho name 2>/dev/null); do
+        on_disk "$pool" "$disk" && run zpool export "$pool"
+    done
+fi
 must udevadm settle
 stacked=$(lsblk -lnpo NAME,TYPE "/dev/$disk" | awk '$2 != "disk" && $2 != "part" { print $1 }')
 [[ -z $stacked ]] || die "still active on $disk: $stacked; nothing has been erased"

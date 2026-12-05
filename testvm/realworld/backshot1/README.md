@@ -1749,9 +1749,27 @@ The same order holds for BackShot2's runs on the Thinkpad (its tier 3).
 - `bs1-restore` wipes only with `--erase-serial` naming this machine's disk.
 - Phase 1's `PHASE1_OK` must exist and match `layout.json`.
 - The whole backup is read again from the rescue system first.
-- The restore plan must not mention the backup drive or the stick.
-- No disks may be present besides those three, and nothing on the internal disk
-  may be mounted.
+- The restore plan must not map to or command the backup drive, the stick or
+  any bystander (below).
+- Exactly one disk has the internal disk's serial, and exactly one
+  filesystem the drive's label; the stick is `/cdrom`'s disk, neither of
+  the other two.  Nothing on the internal disk may be mounted.
+- Any other disk (a second USB stick, a card reader) is a bystander, since
+  2026-12-05: it used to stop the restore ("unexpected disks here"), which
+  meant unplugging it first.  Now each is logged with its name, size, model
+  and serial (`bystander, left alone: ...` in `restore.log`), load gets
+  `--only-disk` naming the internal disk, so it may use and write that disk
+  alone, and the wipe stops only the volume groups, md arrays and ZFS pools
+  that rest on the internal disk (by `on_disk`), never with `vgchange -an`,
+  `mdadm --stop --scan` or `zpool export -a` of everything.  A bystander
+  with the internal disk's serial still stops it.  `bs1-qemu.py
+  --bystander` proves it.  This needs a staged `bko-holt` whose `load
+  --help` lists `--only-disk`; with an older one the three-disk guard
+  holds as before ("unexpected disks here: ... (this bko-holt has no load
+  --only-disk; unplug them, or stage a newer bko-holt)"), and so does the
+  old whole-plan check.
+- On the FreeBSD stick none of that: no disks may be present besides those
+  three, by D3's rule (`docs/design/freebsd-bs1.md`).
 
 ## What's expected to differ after the restore
 
@@ -1804,7 +1822,12 @@ baseline taken before this has no attributes, and only the rest is compared.
 test guest, as three boots: source, rescue, restored.  `--bios` is for a guest
 that doesn't boot by UEFI, `--virtio` for one whose initramfs has no NVMe driver,
 `--nic-slot2` for one whose firewall names its network card as vm-run's slot
-2 gives it (`enp0s2`: mageia10's shorewall).
+2 gives it (`enp0s2`: mageia10's shorewall).  `--bystander` attaches one
+more USB disk at the rescue boots, 2 GiB, raw (a btrfs labelled
+`BKOBACKUP`, an ext4, and an LVM PV of the group `bkobystander` with an
+ext4 LV): `bs1-restore` must log it as a bystander, never make it a target,
+leave its LV as active as it was, and leave the file's sha256 as it was.
+Add 2 to D for it.
 
 **Where to run one.**  On any amd64 farm host that caches the guest, not
 just Chopin and Cinqcent, where the rehearsals below ran by habit.  Place it

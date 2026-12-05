@@ -4,10 +4,14 @@
 #   boot-modes.sh [--width N] [--ram DIR] [--ram-gib G] [--sha256 HEX] [--manifest FILE]
 #                 PLATFORM IMG OUT MODE...
 #
-# MODE: bios, uefi, uefi-secureboot, or cdrom (BIOS, the image as a CD); bios-2stick and
-# uefi-2stick (Linux) boot it with a second stick of the same image, which Linux finds
-# first (boot-test.py --other-stick IMG: docs/design/ro-boot.md, "Two sticks"; a copy
-# of the image in TMPDIR for the second stick, removed after).  For each,
+# MODE: bios, uefi, uefi-secureboot, cdrom (BIOS, the image as a CD, as a BMC's virtual
+# media may attach it), or cdrom-uefi (the same under UEFI); bios-2stick, uefi-2stick and
+# uefi-secureboot-2stick (Linux) boot it with a second stick of the same image, which
+# Linux finds first (boot-test.py --other-stick IMG: docs/design/ro-boot.md, "Two
+# sticks"; a copy of the image in TMPDIR for the second stick, removed after), and
+# uefi-2stick-oldmenu the same with the booted stick's EFI partition as on an image from
+# before the fix (--no-esp-menu: the system comes up from the other stick, which must
+# name no partition, and bko-stick-backup must refuse).  For each,
 # boot-test.py (beside this script) writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc (its exit status).  At most N
 # modes run at once (default 1: one after another, in the order given).  Each guest has its
@@ -52,9 +56,10 @@ MODES=("$@")
 [[ -z $RAMGIB || $RAMGIB =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "boot-modes: --ram-gib: GiB, not '$RAMGIB'" >&2; exit 2; }
 [[ -z $SUM || $SUM =~ ^[0-9a-f]{64}$ ]] || { echo "boot-modes: --sha256: 64 hex, not '$SUM'" >&2; exit 2; }
 for m in "${MODES[@]}"; do
-    case $m in bios|uefi|uefi-secureboot|cdrom) ;;
-    bios-2stick|uefi-2stick) [[ $P == linux ]] || { echo "boot-modes: $m is for the Linux image" >&2; exit 2; } ;;
-    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, bios-2stick or uefi-2stick, not '$m'" >&2; exit 2 ;;
+    case $m in bios|uefi|uefi-secureboot|cdrom|cdrom-uefi) ;;
+    bios-2stick|uefi-2stick|uefi-secureboot-2stick|uefi-2stick-oldmenu)
+        [[ $P == linux ]] || { echo "boot-modes: $m is for the Linux image" >&2; exit 2; } ;;
+    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick or uefi-2stick-oldmenu, not '$m'" >&2; exit 2 ;;
     esac
 done
 [[ -f $IMG ]] || { echo "boot-modes: no $IMG" >&2; exit 2; }
@@ -109,8 +114,12 @@ note "width: $WIDTH, modes: ${MODES[*]}"
 # boot MODE LOG OUTFILE [--manifest FILE]: boot-test.py in the background (its PID in $!).
 boot() {
     local m=$1 log=$2 out=$3 media=usb mm=$1; shift 3
-    [[ $m == cdrom ]] && { media=cdrom; mm=bios; }
-    [[ $m == *-2stick ]] && { mm=${m%-2stick}; set -- --other-stick "$SRC" "$@"; }
+    case $m in
+    cdrom) media=cdrom mm=bios ;;
+    cdrom-uefi) media=cdrom mm=uefi ;;
+    *-2stick) mm=${m%-2stick}; set -- --other-stick "$SRC" "$@" ;;
+    *-2stick-oldmenu) mm=${m%-2stick-oldmenu}; set -- --other-stick "$SRC" --no-esp-menu "$@" ;;
+    esac
     python3 -B "$HERE/boot-test.py" "$SRC" "$mm" --platform "$P" --media "$media" --log "$log" "$@" >"$out" 2>&1 &
 }
 # reap: each finished mode's rc, into OUT/boot-MODE.rc.  Echoes how many still run.

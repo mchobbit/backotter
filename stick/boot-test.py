@@ -32,7 +32,11 @@ only GRUB's live-media= tells apart.  The disks' serials say which is which:
 BKOBOOT the booted one, BKOOTHER the other.  --no-esp-menu removes
 boot/grub from IMG's EFI partition (in a copy too), as on an image from
 before ESP_CFG, so that its GRUB searches the disks itself and, under UEFI,
-finds IMG2's menu, which must then name no partition (no live-media=).
+finds IMG2's menu: the system comes up from IMG2, by design.  So under UEFI
+PLATFORM/oldmenu-checks.sh replaces two-stick-checks.sh and the hostname and
+live-media checks: IMG2's menu (hostname=bkoothers) named no partition (no
+live-media=), and bko-stick-backup --dry-run refuses.  Under BIOS GRUB doesn't
+search, and the usual checks apply.
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -432,7 +436,8 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
             # result: the guest's tty buffers little input (4 KB on Linux, 1 KB
             # on NetBSD), and drops what's typed beyond that while a slow
             # check runs.
-            script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id)
+            script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
+                                                   old_menu=no_esp_menu and mode != "bios")
             if manifest:
                 script += MANIFEST_FUNCTION + manifest_script(platform)
             script += DONE_LINE
@@ -494,15 +499,26 @@ def image_id(img: str, tmp: str) -> str:
         return json.load(f)["image_id"]
 
 
-def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None) -> str:
+# The checks oldmenu-checks.sh replaces: an older stick's GRUB, booted under
+# UEFI beside another stick, comes up through that one's menu by design.
+OLD_MENU_DROPS = {"hostname", "live-media"}
+
+
+def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None,
+                 old_menu: bool = False) -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
     prefix for ARCH's image, and left out for the other's.  With BOOTED_ID
     (--other-stick: the booted image's image_id), PLATFORM/two-stick-checks.sh
-    too, @BOOTED_ID@ in it replaced by it."""
+    too, @BOOTED_ID@ in it replaced by it.  OLD_MENU (--no-esp-menu under
+    UEFI): PLATFORM/oldmenu-checks.sh instead of two-stick-checks.sh, and
+    none of OLD_MENU_DROPS."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
-    names += ["two-stick-checks.sh"] if booted_id else []
+    if old_menu:
+        names += ["oldmenu-checks.sh"]
+    elif booted_id:
+        names += ["two-stick-checks.sh"]
     parts = []
     for name in names:
         with open(os.path.join(HERE, platform, name), encoding="utf-8") as f:
@@ -513,6 +529,9 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
         for line in lines:
             m = ARCH_LINE.match(line)
             if m and m[1] != arch:
+                continue
+            c = re.match(r"(?:\[\w+\] )?check (\S+) ", line)
+            if old_menu and c and c[1] in OLD_MENU_DROPS and name != "oldmenu-checks.sh":
                 continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))

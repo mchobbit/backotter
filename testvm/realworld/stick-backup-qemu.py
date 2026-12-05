@@ -514,7 +514,7 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
     used = int(re.findall(r"^(\d+)$", homes, re.M)[-1])
     without = used - (6 << 30)
     need_without = without + without // 10 + (4 << 30)
-    size = (1300 << 20) + need_without + (3 << 30)
+    size = ((1300 << 20) + need_without + (3 << 30)) >> 20 << 20   # qemu-img wants whole sectors
     stick = overlay(f"{w}/q10-stick.qcow2", f"{w}/q10-base.qcow2")
     qimg("resize", "-q", stick, str(size))
     log(f"Q10: guest uses {used >> 20} MiB, {without >> 20} without /home; stick {size >> 20} MiB")

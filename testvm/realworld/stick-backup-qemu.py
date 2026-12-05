@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup in QEMU: cases Q1-Q10 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup in QEMU: cases Q1-Q18 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
+                            [--other-img IMG2] [--old-img OLD_IMG]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
 guest (vms/ubuntu26-uefi), LUKS_GUEST_DIR one with LUKS or LVM
@@ -23,6 +24,18 @@ and every run is driven over SSH with --password-file in the stick's RAM.
   Q4  restore onto a blank disk from partition 4 (bko-holt load), compare, boot it
   Q10 a stick too small for the guest with its /home: --exclude /home passes,
       the restored guest has its /home/<user> folders, empty, owner and mode kept
+  Q11-Q15: see docs/design/stick-backup.md
+  Q16 an identical copy of the stick plugged in too: refused, nothing written
+  Q17 a stick of OLD_IMG (an image from before the two-stick fix: no
+      live-media=) booted, with a TEST_IMG stick plugged in: refused, nothing
+      written
+  Q18 a stick of IMG2 (another make-img.sh build: another image_id) plugged in
+      too: a boot faked to name IMG2's partition is refused; then a run passes,
+      and only the booted stick grows (IMG2's overlay holds no writes)
+
+In Q16-Q18 both sticks are on USB, the other on the port before the booted
+one's; which one Linux numbers first is a race, and the log says.  Q17 and Q18 run only when their
+image is given.
 
 "Nothing written" is checked twice: in the guest, by sha256 of the stick's
 first 2 MiB, BACKOTTER, its last 2 MiB and the 1 GiB after the image (and of
@@ -55,7 +68,8 @@ SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
-ALL = ["Q6", "Q7", "Q5", "Q13", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12", "Q15", "Q10"]
+ALL = ["Q6", "Q7", "Q5", "Q13", "Q16", "Q17", "Q18", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12",
+       "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The stick's device, its regions the tool may write, and their hashes.
 STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
@@ -180,6 +194,23 @@ def usb(name: str, path: str, serial: str = "BKOSTICK") -> list[str]:
             "-device", f"usb-storage,bus=usb.0,drive={name},serial={serial},bootindex=1"]
 
 
+def two_sticks(stick: str, other: str) -> list[list[str]]:
+    """STICK, the one booted (serial BKOSTICK), on USB root port 2, and OTHER (BKOOTHER),
+    with no boot index, on port 1.  Both on USB, as real sticks, so that OTHER is an
+    external disk to the tools.  Which one Linux numbers first is a race (usb-storage
+    scans each a second after it enumerates); stick/boot-test.py --other-stick puts the
+    other one on SATA to make it first every time, and behind a hub OVMF would ignore
+    STICK's boot index."""
+    return [["-drive", f"if=none,id=other,format=qcow2,file={other}",
+             "-device", "usb-storage,bus=usb.0,port=1,drive=other,serial=BKOOTHER"],
+            ["-drive", f"if=none,id=stick,format=qcow2,file={stick}",
+             "-device", "usb-storage,bus=usb.0,port=2,drive=stick,serial=BKOSTICK,bootindex=1"]]
+
+
+# The sticks as the guest sees them: "SERIAL NAME" a line, in /sys/block order.
+STICKS = "lsblk -dnro SERIAL,NAME | awk '$1 ~ /^BKO(STICK|OTHER)$/'"
+
+
 def nvme2(path: str, serial: str = "BKODATA") -> list[str]:
     return ["-drive", f"if=none,id=data,format=qcow2,file={path}", "-device", f"nvme,drive=data,serial={serial}"]
 
@@ -298,9 +329,17 @@ def main() -> int:
     ap.add_argument("luks_dir")
     ap.add_argument("work")
     ap.add_argument("--port", type=int, default=2691)
-    ap.add_argument("--cases", default=",".join(ALL))
+    ap.add_argument("--cases")
+    ap.add_argument("--other-img", help="another make-img.sh --test build, for Q18")
+    ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     a = ap.parse_args()
-    cases = a.cases.split(",")
+    if a.cases:
+        cases = a.cases.split(",")
+        for c, opt, img in (("Q17", "--old-img", a.old_img), ("Q18", "--other-img", a.other_img)):
+            if c in cases and not img:
+                ap.error(f"{c} needs {opt}")
+    else:
+        cases = [c for c in ALL if not (c == "Q17" and not a.old_img or c == "Q18" and not a.other_img)]
     a.work = os.path.abspath(a.work)
     os.makedirs(a.work, exist_ok=True)
 
@@ -343,6 +382,16 @@ def main() -> int:
         qimg("convert", "-O", "qcow2", raw, f"{w}/stick-base.qcow2")
         qimg("resize", "-q", f"{w}/stick-base.qcow2", "256G")
         # Kept: Q12 writes the image over a used stick again.
+    # Q17's and Q18's other sticks: OLD_IMG's booted (an SSH key on it), IMG2's not.
+    for c, img, base, key in (("Q17", a.old_img, "old-base.qcow2", True), ("Q18", a.other_img, "other-base.qcow2", False)):
+        if c in cases and not os.path.exists(f"{w}/{base}"):
+            raw = f"{w}/{base}.raw"
+            subprocess.run(["cp", "--sparse=always", img, raw], check=True)
+            if key:
+                subprocess.run([ADD_KEY, raw, a.key + ".pub"], check=True, capture_output=True)
+            qimg("convert", "-O", "qcow2", raw, f"{w}/{base}")
+            qimg("resize", "-q", f"{w}/{base}", "256G")
+            os.remove(raw)
     if not os.path.exists(a.vars):
         shutil.copy(f"{OVMF}/{VARS}", a.vars)
     stick = f"{w}/stick.qcow2"
@@ -361,6 +410,12 @@ def main() -> int:
 
     if "Q13" in cases:
         q13(a, res, guest)
+    if "Q16" in cases:
+        q16(a, res, guest)
+    if "Q17" in cases:
+        q17(a, res, guest)
+    if "Q18" in cases:
+        q18(a, res, guest)
 
     # ---- Q1: the first run -------------------------------------------------------
     if "Q1" in cases:
@@ -714,6 +769,86 @@ def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
     # The data disk too: with the journal left alone, nothing writes it at all.
     for f in (stick, internal2, data2):
         res.check("Q13", own_data(f) == 0, f"{os.path.basename(f)} holds no writes")
+
+
+def two_stick_refusal(a: argparse.Namespace, res: Results, case: str, stick: str, other: str, internal: str,
+                      expect: str) -> None:
+    """Boots STICK with OTHER plugged in too; bko-stick-backup must refuse (EXPECT) and
+    write nothing, to either stick or the internal disk."""
+    vm = VM(a, case, two_sticks(stick, other) + [nvme(internal)])
+    try:
+        if not res.check(case, vm.wait_ssh(), "the stick boots and answers over SSH"):
+            return
+        vm.inject()
+        r = vm.root(f"{STICKS}; cat /proc/cmdline; findmnt -nro SOURCE /cdrom", 60)
+        log(r.stdout.strip())
+        before = vm.root(FINGERPRINT).stdout
+        rc, out = vm.tool(case, "--password-file /run/sbk-pw")
+        res.check(case, rc == 1 and re.search(expect, out) is not None, f"refused ({expect!r}), exit {rc}")
+        res.check(case, "Nothing was written" in out, "says nothing was written")
+        res.check(case, vm.root(FINGERPRINT).stdout == before, "stick regions byte-identical (sha256 in the guest)")
+    finally:
+        vm.stop()
+    for f in (stick, other, internal):
+        res.check(case, own_data(f) == 0, f"{os.path.basename(f)} holds no writes ({own_data(f)} bytes)")
+
+
+def q16(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """An identical copy of the stick plugged in too: which one /cdrom is can't be
+    told, so the run is refused."""
+    w = a.work
+    two_stick_refusal(a, res, "Q16", overlay(f"{w}/q16-stick.qcow2", f"{w}/stick-base.qcow2"),
+                      overlay(f"{w}/q16-copy.qcow2", f"{w}/stick-base.qcow2"),
+                      overlay(f"{w}/q16-internal.qcow2", guest), r"an identical copy of this stick is plugged in")
+
+
+def q17(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """An older stick (no live-media=) booted, with a stick of this build plugged in:
+    the system may be running from either, so the run is refused."""
+    w = a.work
+    two_stick_refusal(a, res, "Q17", overlay(f"{w}/q17-stick.qcow2", f"{w}/old-base.qcow2"),
+                      overlay(f"{w}/q17-other.qcow2", f"{w}/stick-base.qcow2"),
+                      overlay(f"{w}/q17-internal.qcow2", guest), r"another BackOtter stick is plugged in")
+
+
+def q18(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A stick of another build plugged in too.  A boot that named the other stick's
+    partition (live-media=, faked by a bind mount over /proc/cmdline) is refused;
+    then a run passes, and only the booted stick grows."""
+    w = a.work
+    stick = overlay(f"{w}/q18-stick.qcow2", f"{w}/stick-base.qcow2")
+    other = overlay(f"{w}/q18-other.qcow2", f"{w}/other-base.qcow2")
+    internal = overlay(f"{w}/q18-internal.qcow2", guest)
+    vm = VM(a, "Q18", two_sticks(stick, other) + [nvme(internal)])
+    other_dev = "o=/dev/$(lsblk -dnro SERIAL,NAME | awk '$1 == \"BKOOTHER\" { print $2 }')"
+    try:
+        if not res.check("Q18", vm.wait_ssh(), "the stick boots and answers over SSH"):
+            return
+        vm.inject()
+        r = vm.root(f"{STICKS}; cat /proc/cmdline; " + STICK_DEV + "; lsblk -dno SERIAL $s", 60)
+        log(r.stdout.strip())
+        res.check("Q18", r.stdout.strip().splitlines()[-1:] == ["BKOSTICK"], "/cdrom is on the booted stick")
+        res.check("Q18", "live-media=/dev/disk/by-partuuid/" in r.stdout, "the boot named its partition (live-media=)")
+        sticks = [ln.split()[0] for ln in r.stdout.splitlines() if ln.startswith("BKO")]
+        log(f"Q18: Linux numbered the sticks {sticks}" + ("" if sticks[:1] == ["BKOOTHER"] else " (the booted one first)"))
+        # A boot that named the other stick's partition 1.
+        vm.root(f"{other_dev}; u=$(sfdisk --part-uuid $o 1); "
+                "sed \"s|live-media=[^ ]*|live-media=/dev/disk/by-partuuid/$u|\" /proc/cmdline >/run/fake-cmdline && "
+                "mount --bind /run/fake-cmdline /proc/cmdline && cat /proc/cmdline", 60, check=True)
+        before = vm.root(FINGERPRINT).stdout
+        rc, out = vm.tool("Q18", "--password-file /run/sbk-pw")
+        vm.root("umount /proc/cmdline", 60, check=True)
+        res.check("Q18", rc == 1 and "came up from another stick than the one the computer booted" in out,
+                  f"a boot naming the other stick's partition is refused, exit {rc}")
+        res.check("Q18", "Nothing was written" in out and vm.root(FINGERPRINT).stdout == before, "nothing written (sha256)")
+        first_run(vm, res, "Q18", "with the other stick plugged in, the run")
+        r = vm.root(STICK_DEV + f"; lsblk -no NAME,PARTLABEL $s; {other_dev}; echo other; sfdisk -d $o | grep -c '^/dev'", 60)
+        log(r.stdout.strip())
+        res.check("Q18", "BKOBACKUP" in r.stdout.split("other")[0], "partition 4 BKOBACKUP on the booted stick")
+        res.check("Q18", r.stdout.strip().splitlines()[-1:] == ["3"], "the other stick still has 3 partitions")
+    finally:
+        vm.stop()
+    res.check("Q18", own_data(other) == 0, f"the other stick's overlay holds no writes ({own_data(other)} bytes)")
 
 
 def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:

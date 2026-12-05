@@ -84,7 +84,21 @@
 #
 # Nothing starts unless it fits, so neither the RAM disk nor memory runs out:
 #   RAM disk: the DISK_GIB (default 8) of everything running stays within
-#     the tmpfs, less 1 GiB;
+#     the tmpfs, less 1 GiB and less what is on it that no running job wrote
+#     (a leftover: a debug session's folder, an earlier run's; and what a job
+#     wrote past its DISK_GIB).  What a job has written so far is its cgroup's
+#     tmpfs pages, memory.stat's shmem, and its swap, at most its DISK_GIB: a
+#     queue job's SCOPE, a --reserve's the scopes under JOB_SLICE (default
+#     system.slice) its CMD's tree runs in, other than its holder's own (the
+#     scope systemd-run made below).  A job none can be read for (WEAR_LOG=off,
+#     a scope not made yet, cgroup v1) has written all of its DISK_GIB, as the
+#     rule had it before 2026-12-05: the room was then the smaller of the
+#     tmpfs less 1 GiB less the rows' DISK_GIB and its free space less 1 GiB,
+#     which on cinqcent on 2026-12-04 let a 13.6 GiB GateTest2 job beside an
+#     11.4 GiB vm-update that had written 2, with 12 GiB of 12-01's debug
+#     folder in the 30 GiB tmpfs: at 09:24 it was full, and QEMU paused the
+#     VMs whose overlays were on it (ENOSPC; GuestTest2 t2v-20261204T0725-2db8,
+#     endeavouros and openbsd8);
 #   memory, charged D + M: a job's RAM disk is memory too (tmpfs pages), so
 #     the memory rules below count a new job's DISK_GIB and MEM_GIB together,
 #     and a running job's RAM disk as what it reserved.  Until 2026-11-24 the
@@ -249,7 +263,9 @@
 # (cmp-run-test.sh): a ledger of its own, beside the real one; CMP_SSD_DIR
 # (default /bkoscratch) likewise: the directory whose file system is the SSD;
 # and CMP_MEMINFO (default /proc/meminfo): the file budget() and ceiling() read
-# the memory from (test_runner_hosts.py's, on a Mac).
+# the memory from (test_runner_hosts.py's, on a Mac); CMP_PROC (default /proc)
+# and CMP_CGROUP_ROOT (default /sys/fs/cgroup) likewise, where budget() finds
+# what each row has written.
 set -u
 HERE=$(dirname "$(realpath "${BASH_SOURCE[0]}")")   # before the cd: $0 may be relative
 cd ~/backotter-work
@@ -321,7 +337,8 @@ budget() {  # [ROWS] -> "MAXDISK MAXMEM" in GiB for one more job (ledger locked;
     # default the ledger's live rows, which is all it holds once prune has run).
     # MAXMEM is for the job's DISK and MEM together (the header's "memory,
     # charged D + M"): a job D M fits when D <= MAXDISK and D + M <= MAXMEM.
-    local arc_max arc_size unused=0 pid d m scope rest anon trees base=${BASE_GIB:-} rows size avail
+    local arc_max arc_size unused=0 written=0 pid d m scope rest anon shm trees shms base=${BASE_GIB:-} rows size avail
+    local cgroot=${CMP_CGROUP_ROOT:-/sys/fs/cgroup} slice=${JOB_SLICE:-system.slice}
     rows=${1-$(live_rows)}
     [ -n "$base" ] || base=$(python3 -I -B "${BKO_HOSTS_PY:-$HOME/backotter-work/testvm/test2/t2lib/hosts.py}" \
                                 limit "$(hostname -s)" base_gib 2>/dev/null)
@@ -331,19 +348,64 @@ budget() {  # [ROWS] -> "MAXDISK MAXMEM" in GiB for one more job (ledger locked;
     read -r size avail < <(df -Pk $RAM | awk 'NR == 2 { print $2, $4 }')
     # shellcheck disable=SC2046  # the PIDs are meant to split
     trees=$(tree_anon $(awk '$4 == "-" && $1 ~ /^[0-9]+$/ { print $1 }' <<<"$rows"))
+    # What a --reserve has written to the RAM disk (the header's "RAM disk"): "PID BYTES" for
+    # each whose CMD's tree runs in a scope under the slice other than the holder's own
+    # cgroup, the tmpfs pages and swap of those scopes; a process counts for its nearest
+    # holder, so a --reserve inside another's tree isn't counted twice, and a scope once.
+    # shellcheck disable=SC2016  # awk's own $1 and $2
+    shms=$(cat "${CMP_PROC:-/proc}"/[0-9]*/status 2>/dev/null |
+        awk -v roots="$(awk '$4 == "-" && $1 ~ /^[0-9]+$/ { printf "%s ", $1 }' <<<"$rows")" \
+            -v proc="${CMP_PROC:-/proc}" -v cgroot="$cgroot" -v slice="/$slice/" '
+            function cg(p,   f, l, c) {   # the v2 cgroup P runs in ("" if none)
+                if (p in cgs) return cgs[p]
+                f = proc "/" p "/cgroup"; c = ""
+                while ((getline l < f) > 0) if (substr(l, 1, 3) == "0::") c = substr(l, 4)
+                close(f); cgs[p] = c; return c
+            }
+            function wrote(c,   f, l, a, s, w) {   # its tmpfs pages and swap, bytes ("" if unread)
+                f = cgroot c "/memory.stat"; s = ""
+                while ((getline l < f) > 0) { split(l, a, " "); if (a[1] == "shmem") s = a[2] }
+                close(f)
+                if (s == "") return ""
+                f = cgroot c "/memory.swap.current"; w = 0
+                if ((getline l < f) > 0) w = l + 0
+                close(f)
+                return s + w
+            }
+            $1 == "Pid:" { p = $2 } $1 == "PPid:" { pp[p] = $2 }
+            END {
+                n = split(roots, r, " "); for (i = 1; i <= n; i++) root[r[i]] = 1
+                for (p in pp) {
+                    k = 0; for (x = p; x > 1 && k++ < 256 && !(x in root); x = pp[x]) ;
+                    if (!(x in root)) continue
+                    c = cg(p)
+                    if (c == "" || c == cg(x) || index(c, slice) != 1 || c !~ /\.scope$/ || (c in seen)) continue
+                    seen[c] = 1
+                    if ((b = wrote(c)) != "") { got[x] = 1; sum[x] += b }
+                }
+                for (x in got) printf "%s %.0f\n", x, sum[x]
+            }')
     while read -r pid d m scope rest; do
         [ -n "$pid" ] || continue
         anon=0
         if [ "$scope" != - ]; then
             anon=$(awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/${JOB_SLICE:-system.slice}/$scope/memory.stat 2>/dev/null)
+            shm=$(awk '$1 == "shmem" { print $2 }' "$cgroot/$slice/$scope/memory.stat" 2>/dev/null)
+            [ -z "$shm" ] || shm=$(awk -v s="$shm" -v w="$(cat "$cgroot/$slice/$scope/memory.swap.current" 2>/dev/null)" \
+                                       'BEGIN { printf "%.0f\n", s + w }')
         else   # a --reserve: what its CMD's tree uses
             anon=$(awk -v p="$pid" '$1 == p { print $2 }' <<<"$trees")
+            shm=$(awk -v p="$pid" '$1 == p { print $2 }' <<<"$shms")
         fi
         unused=$(awk -v u="$unused" -v m="$m" -v a="${anon:-0}" \
             'BEGIN { x = m - a / 1073741824; if (x < 0) x = 0; print u + x }')
+        # What it has written, at most its DISK; all of its DISK if that can't be read.
+        written=$(awk -v w="$written" -v d="$d" -v s="$shm" \
+            'BEGIN { x = (s == "") ? d + 0 : s / 1073741824; if (x > d + 0) x = d + 0; print w + x }')
     done <<<"$rows"
     awk -v size_k="${size:-0}" -v avail_k="${avail:-0}" -v arc_max="${arc_max:-0}" -v arc_size="${arc_size:-0}" \
-        -v base="$base" -v arc_room="${ARC_ROOM_GIB:-1}" -v unused="$unused" -v meminfo="${CMP_MEMINFO:-/proc/meminfo}" '
+        -v base="$base" -v arc_room="${ARC_ROOM_GIB:-1}" -v unused="$unused" -v written="$written" \
+        -v meminfo="${CMP_MEMINFO:-/proc/meminfo}" '
         # Down to a tenth, a MiB of tolerance first (EPS_GIB; see the header):
         # the bookkeeping sits on this tmpfs, and 2.99999 is 3.0 of room.
         function fl(x) { return int((x + 0.001) * 10 + (x < 0 ? -1 : 0)) / 10 }
@@ -363,13 +425,16 @@ budget() {  # [ROWS] -> "MAXDISK MAXMEM" in GiB for one more job (ledger locked;
             arcroom = (arc_max - arc_size) / G; if (arcroom < 0) arcroom = 0
             if (arcroom > arc_room) arcroom = arc_room
             arc = arc_size / G + arcroom
-            disk = size - 1 - rd; if (avail - 1 < disk) disk = avail - 1
+            # The RAM disk: less 1 GiB, the DISK of the rows and what none of them
+            # wrote (the "RAM disk" rule above), never more than its free space less 1 GiB.
+            used = size - avail
+            nobodys = used - written; if (nobodys < 0) nobodys = 0
+            disk = size - 1 - rd - nobodys; if (avail - 1 < disk) disk = avail - 1
             # The RAM disk as memory: the static rule charges what is reserved or
             # written, whichever is more (writes outside the ledger, or past a
             # reservation, count); the live one what reservations may still write,
             # the rest being off MemAvailable already.  A new job asks MAXMEM for
             # its own D too (D + M), so that is not here.
-            used = size - avail
             ram = (rd > used) ? rd : used
             togo = rd - used; if (togo < 0) togo = 0
             mem = total - ram - arc - base - rm

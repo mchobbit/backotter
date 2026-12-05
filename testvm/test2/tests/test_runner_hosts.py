@@ -144,12 +144,16 @@ class CmpRunMemory(unittest.TestCase):
     def budget(self, size, used, avail_mem, rows="", total_k=28476964, swap_used=0.0, base=4):
         """budget ROWS's "DISK MEM" on a SIZE GiB tmpfs with USED GiB in it, MemAvailable AVAIL_MEM
         GiB, MemTotal TOTAL_K KiB (an M900's) and SWAP_USED GiB of swap in use; no ZFS (no ARC):
-        the cut budget() reads a missing file for arcstats, on a ZFS host too."""
+        the cut budget() reads a missing file for arcstats, on a ZFS host too.  Its /proc and
+        cgroup tree are this test's (CMP_PROC, CMP_CGROUP_ROOT: empty unless a test fills them
+        with proc() and cgroup()), so the rows' PIDs and scopes are only what the test made."""
         g = self.G
         wr(self.meminfo, f"MemTotal: {total_k} kB\nMemAvailable: {int(avail_mem * g)} kB\n"
                          f"SwapTotal: {8 * g} kB\nSwapFree: {int((8 - swap_used) * g)} kB\n")
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], CMP_MEMINFO=self.meminfo,
-                   DF_SIZE_K=str(int(size * g)), DF_USED_K=str(int(used * g)), DF_AVAIL_K=str(int((size - used) * g)))
+                   DF_SIZE_K=str(int(size * g)), DF_USED_K=str(int(used * g)), DF_AVAIL_K=str(int((size - used) * g)),
+                   CMP_PROC=os.path.join(self.t, "proc"), CMP_CGROUP_ROOT=os.path.join(self.t, "cgroup"))
+        env.pop("JOB_SLICE", None)
         sh = ('eval "$(sed -n "s#$4#$5#g; /^tree_anon()/,/^}/p; /^budget()/,/^}/p" "$1")"; '
               'RAM=/mnt/bko-ram BASE_GIB=$2; budget "$3"')
         p = subprocess.run([BASH, "-c", sh, "-", CMP_RUN, str(base), rows, self.ARCSTATS,
@@ -208,6 +212,68 @@ class CmpRunMemory(unittest.TestCase):
             if old_d >= 0 and old_m >= 0:
                 self.assertGreaterEqual(m + 0.1, old_d + old_m, (size, used, avail, rows, d, m))
             self.assertAlmostEqual(d, math.floor((old_d + 0.001) * 10) / 10, 6, "the RAM disk's room is as it was")
+
+    # The RAM disk's room with something on the tmpfs that no row of the ledger wrote (a
+    # leftover: a debug session's folder, an earlier run's): what each row has written so far
+    # is its cgroup's tmpfs pages (memory.stat's shmem) and swap, at most its DISK, and the rest
+    # of the tmpfs's used space is nobody's, off the room as the rows' DISK are.
+    def proc(self, pid, ppid, cgroup):
+        wr(os.path.join(self.t, "proc", str(pid), "status"), f"Name:\tx\nPid:\t{pid}\nPPid:\t{ppid}\nRssAnon:\t4 kB\n")
+        wr(os.path.join(self.t, "proc", str(pid), "cgroup"), f"0::{cgroup}\n")
+
+    def cgroup(self, path, shmem_gib, swap_gib=0.0):
+        g = 1 << 30
+        wr(os.path.join(self.t, "cgroup", path.lstrip("/"), "memory.stat"),
+           f"anon 4096\nfile 0\nshmem {int(shmem_gib * g)}\nfile_mapped 0\n")
+        wr(os.path.join(self.t, "cgroup", path.lstrip("/"), "memory.swap.current"), f"{int(swap_gib * g)}\n")
+
+    def test_cinqcent_20261204_a_leftover_outside_the_ledger_is_off_the_room(self):
+        """cinqcent, 2026-12-04 09:20: a 12 GiB folder a debug session had left in its 30 GiB RAM
+        disk on 12-01, and endeavouros's vm-update (11.4 reserved, 2 written so far): the room
+        was min(29 - 11.4, 16 - 1) = 15, and GateTest2's loop:linux (13.6) started; at 09:24 the
+        tmpfs was full, and QEMU paused endeavouros's and openbsd8's VMs on ENOSPC (GuestTest2
+        t2v-20261204T0725-2db8).  The room is 29 - 11.4 - the 12 nobody reserved: 5.6."""
+        self.cgroup("/system.slice/bko-guest-5-1.scope", 2.0)
+        self.assertEqual(self.budget(30, 14, 50, "999991 11.4 3 bko-guest-5-1.scope guest eos")[0], 5.6)
+        # The same without the leftover: the rows' room, as before.
+        self.assertEqual(self.budget(30, 2, 50, "999991 11.4 3 bko-guest-5-1.scope guest eos")[0], 17.6)
+
+    def test_a_reserves_writes_are_its_cmds_scopes(self):
+        """A --reserve's row names no scope: its CMD's tree runs in the scope systemd-run made
+        (system.slice/run-*.scope), the holder itself in its caller's cgroup, which isn't the
+        row's (a login session's, another job's).  Each scope counts once, for the nearest row."""
+        self.proc(4242, 1, "/user.slice/user-1000.slice/session-7.scope")     # the row's holder (sudo)
+        self.proc(4243, 4242, "/system.slice/run-r1.scope")                   # its CMD, in the scope
+        self.proc(4244, 4243, "/system.slice/run-r1.scope")                   # QEMU, in the same one
+        self.proc(4250, 4244, "/system.slice/run-r1.scope")                   # a nested --reserve's holder
+        self.proc(4251, 4250, "/system.slice/run-r3.scope")                   # and its CMD
+        self.proc(4300, 1, "/user.slice/user-1000.slice/session-7.scope")     # a leftover's writer, no row
+        self.cgroup("/user.slice/user-1000.slice/session-7.scope", 12.0)      # the session wrote the leftover
+        self.cgroup("/system.slice/run-r1.scope", 1.5, swap_gib=0.5)
+        self.cgroup("/system.slice/run-r3.scope", 1.0)
+        rows = "4242 11.4 3 - reserve a\n4250 2 1 - reserve b\n"
+        # written: 2 (1.5 + 0.5 swapped) and 1, so 15 - 3 = 12 nobody's: 29 - 13.4 - 12 = 3.6
+        self.assertEqual(self.budget(30, 15, 50, rows)[0], 3.6)
+
+    def test_written_past_a_reservation_is_nobodys(self):
+        """A row counts at most its DISK: a job past its reservation (a --reserve has no watcher)
+        takes the rest of the room like a leftover."""
+        self.cgroup("/system.slice/bko-x-5-1.scope", 4.0)
+        # 1 reserved, 4 written: 3 past it; 10 - 1 - 1 - 3 = 5, as the free space less 1 says too
+        self.assertEqual(self.budget(10, 4, 25, "999991 1 2 bko-x-5-1.scope x")[0], 5.0)
+        self.cgroup("/system.slice/bko-x-5-1.scope", 0.5)
+        # 0.5 of 1 written, 3.5 nobody's: 10 - 1 - 1 - 3.5 = 4.5
+        self.assertEqual(self.budget(10, 4, 25, "999991 1 2 bko-x-5-1.scope x")[0], 4.5)
+
+    def test_a_row_whose_cgroup_cant_be_read_has_written_its_disk(self):
+        """No scope found (a WEAR_LOG=off --reserve, a queue job's scope not made yet, cgroup v1):
+        the row counts as having written all of its DISK, the old rule's min(size - 1 - rd,
+        free - 1); never more room than that."""
+        self.assertEqual(self.budget(30, 14, 50, "999991 11.4 3 bko-gone-5-1.scope guest eos")[0], 15.0)
+        self.proc(4242, 1, "/user.slice/user-1000.slice/session-7.scope")
+        self.cgroup("/user.slice/user-1000.slice/session-7.scope", 12.0)
+        self.assertEqual(self.budget(30, 14, 50, "4242 11.4 3 - reserve a")[0], 15.0,
+                         "its holder's own cgroup is not the row's")
 
     def after_line(self, maxd, maxm, ledger, waits):
         sh = 'eval "$(sed -n "/^after_line()/,/^}/p" "$1")"; after_line 0 "$2" "$3" "$4" "$5"'

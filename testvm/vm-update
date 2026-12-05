@@ -593,7 +593,19 @@ SBIN = "PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH; export PATH\n"
 # Haiku has only shutdown: -q, at once, without asking its applications.
 # sync first: a shutdown an update broke (artix-s6's, once its s6-rc
 # needed the skalibs the update replaced) then loses no data.
-REBOOT = SBIN + ("(sleep 1; sync; if [ $(uname) = Haiku ]; then shutdown -r -q; else reboot; fi)"
+# Then, on Linux with /boot on XFS, a freeze and thaw of /boot's file system:
+# sync only forces XFS's log, whose metadata reaches its place on the disk
+# when the log worker pushes it (every 30 s, fs.xfs.xfssyncd_centisecs) or
+# the file system is frozen, unmounted or remounted read-only; GRUB reads
+# /boot without replaying the log.  Alpine 3.24's shutdown never remounts /
+# read-only (its serial console ends at killprocs: mount-ro doesn't run), so
+# alpine324-lvm rebooted within those 30 s of its kernel upgrade booted the
+# old kernel, whose modules the upgrade had removed: no vfat, no AF_PACKET
+# for udhcpc, no SSH (GuestTest2 t2v-20261204T0725-2db8).  in-guest.sh
+# gives Alpine its fsfreeze; a guest without one reboots as before.
+REBOOT = SBIN + ("(sleep 1; sync; if [ $(uname) = Linux ] && command -v fsfreeze >/dev/null &&"
+                 " [ \"$(stat -f -c %T /boot 2>/dev/null)\" = xfs ]; then fsfreeze -f /boot; fsfreeze -u /boot; fi;"
+                 " if [ $(uname) = Haiku ]; then shutdown -r -q; else reboot; fi)"
                  " >/dev/null 2>&1 </dev/null &")
 # How long init has run, as ps prints it: [[DD-]HH:]MM:SS.  (Haiku's ps
 # has no -o: no answer, and the reboot is taken from SSH going down and up.)

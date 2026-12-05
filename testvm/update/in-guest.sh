@@ -2016,6 +2016,12 @@ EOF
         if grep -qs '^ID=alpine$' /etc/os-release && ! apk info -e findmnt >/dev/null 2>&1; then
             apk add findmnt || exit 1
         fi
+        # Alpine with /boot on XFS (alpine324-lvm): fsfreeze, util-linux-misc's
+        # (busybox has none), for vm-update's reboot to freeze /boot's file
+        # system first (its REBOOT says why).  Installed only when missing.
+        if grep -qs '^ID=alpine$' /etc/os-release && [ "$(stat -f -c %T /boot 2>/dev/null)" = xfs ] && ! has fsfreeze; then
+            apk add util-linux-misc || exit 1
+        fi
     # t2-section: Linux.common
     elif has eopkg; then
         # t2-section: Linux.eopkg

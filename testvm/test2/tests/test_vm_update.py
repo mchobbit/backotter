@@ -2273,6 +2273,45 @@ esac"""
         self.assertNotIn("fell-through", out)
         self.assertNotIn("reset-failed xfs_healer@-.service", calls)
 
+    def run_apk_fsfreeze(self, fstype="xfs", alpine=True, fsfreeze=False, add_rc=0):
+        """Linux.apk's fsfreeze block under stub stat and apk: FSTYPE, stat's file system type of
+        /boot; ALPINE, os-release says ID=alpine; FSFREEZE, there is one.  PATH holds the stubs
+        only.  (exit status, output, apk calls)"""
+        d = Path(tempfile.mkdtemp(prefix="t2-apk-fsfreeze-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        (d / "os-release").write_text("ID=alpine\n" if alpine else "ID=postmarketos\n")
+        stubs = {"stat": f'[ "$*" = "-f -c %T /boot" ] && echo {fstype}',
+                 "apk": f'echo "$*" >>{d}/calls; exit {add_rc}',
+                 "grep": f'exec {shutil.which("grep")} "$@"'}
+        if fsfreeze:
+            stubs["fsfreeze"] = "exit 0"
+        for name, body in stubs.items():
+            (d / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+            (d / "bin" / name).chmod(0o755)
+        sec = self.sections()["Linux.apk"]
+        block = sec[sec.index("        if grep -qs '^ID=alpine$' /etc/os-release && [ \"$(stat -f -c %T /boot"):]
+        block = block.replace("/etc/os-release", str(d / "os-release"))
+        code = 'has() { command -v "$1" >/dev/null 2>&1; }\n' + block + "\necho fell-through\n"
+        r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
+        calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        return r.returncode, r.stdout, calls
+
+    def test_apk_fsfreeze_on_an_xfs_boot(self):
+        """vm-update's REBOOT freezes an XFS /boot with fsfreeze, which busybox lacks: Alpine
+        gets util-linux-misc's (alpine324-lvm)."""
+        rc, out, calls = self.run_apk_fsfreeze()
+        self.assertEqual((rc, out, calls), (0, "fell-through\n", ["add util-linux-misc"]))
+
+    def test_apk_fsfreeze_left_alone_elsewhere(self):
+        for kw in ({"fstype": "ext2/ext3"}, {"fsfreeze": True}, {"alpine": False}):
+            with self.subTest(**kw):
+                self.assertEqual(self.run_apk_fsfreeze(**kw), (0, "fell-through\n", []))
+
+    def test_apk_fsfreeze_add_that_fails_fails_the_update(self):
+        rc, out, calls = self.run_apk_fsfreeze(add_rc=1)
+        self.assertEqual((rc, out), (1, ""))
+
     def run_snapd_refresh(self, refresh_out, *more):
         """Linux.apt's snap refresh after apt under a stub snap that prints REFRESH_OUT; given
         MORE, (output, exit status) pairs, it prints and exits with each of them in turn first.
@@ -4977,6 +5016,59 @@ class TestSnapcoreSettle(unittest.TestCase):
         with self.assertRaises(VU.Failed) as e:
             self.settle(["restart 7:Wait\nchange Wait"])
         self.assertIn("reboots more", str(e.exception))
+
+
+class TestRebootScript(unittest.TestCase):
+    """REBOOT under stub commands: on Linux with /boot on XFS it freezes and thaws /boot's file
+    system after the sync, so that GRUB, which never replays XFS's log, reads what the update
+    wrote (alpine324-lvm, GuestTest2 t2v-20261204T0725-2db8: the old kernel booted without its
+    modules, no AF_PACKET for udhcpc, no SSH)."""
+
+    TAIL = " >/dev/null 2>&1 </dev/null &"
+
+    def run_reboot(self, system="Linux", fstype="xfs", fsfreeze=True, freeze_rc=0):
+        """(exit status, the stubs' calls in order)."""
+        self.assertTrue(VU.REBOOT.startswith(VU.SBIN) and VU.REBOOT.endswith(self.TAIL))
+        body = VU.REBOOT[len(VU.SBIN):-len(self.TAIL)]     # in the foreground, on the stubs' PATH
+        d = Path(tempfile.mkdtemp(prefix="t2-reboot-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        log = f'echo "${{0##*/}} $*" >>{d}/calls'
+        stubs = {"uname": f"echo {system}", "sleep": log, "sync": log, "reboot": log, "shutdown": log,
+                 "stat": f'{log}; [ "$*" = "-f -c %T /boot" ] && echo {fstype}'}
+        if fsfreeze:
+            stubs["fsfreeze"] = f'{log}; [ "$1" = -f ] && exit {freeze_rc}; exit 0'
+        for name, text in stubs.items():
+            (d / "bin" / name).write_text("#!/bin/sh\n" + text + "\n")
+            (d / "bin" / name).chmod(0o755)
+        r = subprocess.run(["/bin/sh", "-c", body], capture_output=True, text=True,
+                           env={"PATH": str(d / "bin")}, timeout=30)
+        calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        return r.returncode, calls
+
+    def test_xfs_boot_frozen_and_thawed_before_the_reboot(self):
+        rc, calls = self.run_reboot()
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in calls if c != "stat -f -c %T /boot"],
+                         ["sleep 1", "sync ", "fsfreeze -f /boot", "fsfreeze -u /boot", "reboot "])
+
+    def test_thawed_and_rebooted_when_the_freeze_fails(self):
+        rc, calls = self.run_reboot(freeze_rc=1)
+        self.assertEqual(calls[-3:], ["fsfreeze -f /boot", "fsfreeze -u /boot", "reboot "])
+
+    def test_no_freeze_elsewhere(self):
+        for kw, last in (({"fstype": "ext2/ext3"}, "reboot "), ({"fstype": "btrfs"}, "reboot "),
+                         ({"fsfreeze": False}, "reboot "), ({"system": "FreeBSD"}, "reboot "),
+                         ({"system": "Haiku"}, "shutdown -r -q")):
+            with self.subTest(**kw):
+                rc, calls = self.run_reboot(**kw)
+                self.assertEqual(rc, 0)
+                self.assertFalse([c for c in calls if c.startswith("fsfreeze")], calls)
+                self.assertEqual(calls[-1], last)
+
+    def test_parses_as_sh(self):
+        r = subprocess.run(["sh", "-n"], input=VU.REBOOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class TestGate(unittest.TestCase):

@@ -209,6 +209,11 @@ The fix is as proposed above, with these differences:
   every host's Linux base digest changes once.  All six hosts have
   cpio 2.15+dfsg-2 and initramfs-tools-bin 0.148.4.
 - The layer's checks also die if a rule mask is missing (`MASK_RULES`).
+- boot-test.py's `stick/linux/checks.sh` now checks every booted image too:
+  `ro-boot-units-masked`, `ro-boot-udev-masked` and `ro-boot-initrd`.  I
+  added them after the proof below.  All three pass on a rebuilt
+  dev.20261205 in all four boot modes.  The initrd check's text appears
+  once in that image and not at all in dev.20261201.bf65165.
 
 Proof, all on Chopin with a private image built from this tree
 (dev.20261205, the layer and `make-img.sh --test`; no `images/` set

@@ -28,6 +28,11 @@ check bcachefs-module 'v=$(modinfo -F vermagic bcachefs) && test "${v%% *}" = "$
 check bcachefs-load 'sb=$(od -An -t u1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | awk "{print \$5}"); test "$sb" = 1 && m=on || m=off; if modprobe bcachefs 2>/run/modprobe.err; then echo "loaded, Secure Boot $m"; test $m = off && grep -qw bcachefs /proc/filesystems; else echo "refused, Secure Boot $m: $(tail -n 1 /run/modprobe.err)"; test $m = on && grep -q "Key was rejected" /run/modprobe.err; fi'
 check dpkg-audit 'test -z "$(dpkg --audit)"'
 check zfs-no-autoimport 'for u in zfs-import-cache zfs-import-scan zfs-mount; do s=$(systemctl is-enabled $u.service 2>/dev/null); test "$s" = masked || { echo "$u: $s"; exit 1; }; done; echo masked'
+# Booting writes to no disk but the stick (docs/design/ro-boot.md): the layer
+# masks these units and udev rules, and make-img.sh appends a patched casper.
+check ro-boot-units-masked 'n=0; for u in e2scrub_reap.service e2scrub_all.timer fstrim.timer xfs_scrub_all.timer systemd-pstore.service systemd-hibernate-clear.service; do s=$(systemctl is-enabled $u 2>/dev/null); test "$s" = masked || { echo "$u: ${s:-unknown}"; exit 1; }; n=$((n + 1)); done; echo "$n masked"'
+check ro-boot-udev-masked 'for r in 64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules; do f=/etc/udev/rules.d/$r; test -f $f || { echo "$f missing"; exit 1; }; ! grep -Eqv "^[[:space:]]*(#|\$)" $f || { echo "$f has rules"; exit 1; }; if udevadm cat --help >/dev/null 2>&1; then udevadm cat $r 2>/dev/null | grep -qx "# $f" || { echo "udevadm cat $r: not $f"; exit 1; }; v="udevadm cat shows /etc"; else v="no udevadm cat, file test only"; fi; done; echo "3 empty, $v"'
+check ro-boot-initrd 'n=$(grep -acF "[ \"\${1}\" = iso9660 ]" /cdrom/casper/initrd); echo "patched is_supported_fs ${n:-0} time(s)"; test "$n" = 1'
 check wait-online-masked 'test "$(systemctl is-enabled systemd-networkd-wait-online.service 2>/dev/null)" = masked'
 check cloud-init-off 'test -e /etc/cloud/cloud-init.disabled'
 check cdrom-source-gone 'test ! -e /etc/apt/sources.list.d/cdrom.sources'

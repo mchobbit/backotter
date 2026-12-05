@@ -463,7 +463,10 @@ class HostReservation(unittest.TestCase):
                 mock.patch.object(H.subprocess, "run", run), mock.patch.object(H.time, "sleep", lambda s: None), \
                 mock.patch.object(H, "SSD_POLL_S", 0), contextlib.redirect_stdout(io.StringIO()):
             H.cmd_queue(args)
-        self.assertEqual(order, ["vanilla3.case", "alpine324.case", "vanilla3-2.case"])
+        # (Which of the first two reaches its command first is the threads' race, time.sleep
+        # being mocked: alpine324 first, twice, at a load of 28 on the Mac, 2026-12-05.  The lane
+        # is run's check above, and the RAM case beside the SSD one its ram_ran wait.)
+        self.assertEqual((sorted(order[:2]), order[2:]), (["alpine324.case", "vanilla3.case"], ["vanilla3-2.case"]))
         with open(f"{rd}/queue.next") as f:
             self.assertEqual(f.read(), "3")
         with mock.patch.object(H, "ROOT", self.d):

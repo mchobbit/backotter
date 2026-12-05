@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import resource
 import shutil
 import statistics
 import sys
@@ -749,16 +750,24 @@ class Performance(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    @staticmethod
+    def cpu():
+        """This process's CPU seconds and its waited-for children's (the plans' git runs)."""
+        c = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return time.process_time() + c.ru_utime + c.ru_stime
+
     def best_of(self, fn, bound, tries=3):
-        """FN's best wall time over up to TRIES runs, stopping at the first under BOUND: a run
-        slowed by a Mac busy with other work (2.03 s against 2.0 in t2 self-test, 2026-11-19) is
-        tried again, while a real slowdown fails every try.  Each run plans afresh (a Ctx and
-        its caches are per plan), so a retry measures the same work."""
+        """FN's best CPU time (this process's and its git children's) over up to TRIES runs,
+        stopping at the first under BOUND: the work, not the wait for a CPU.  Wall time was
+        the Mac's load more than the plans' (2.03 s against 2.0 in t2 self-test, 2026-11-19;
+        3.17 s and 5.70 s at a load of 28 on 18 CPUs with OG4's runs, 2026-12-05, whose CPU
+        was about a third of that), while a real slowdown costs CPU in every try.  Each run
+        plans afresh (a Ctx and its caches are per plan), so a retry measures the same work."""
         best = None
         for _ in range(tries):
-            t0 = time.perf_counter()
+            t0 = self.cpu()
             fn()
-            took = time.perf_counter() - t0
+            took = self.cpu() - t0
             best = took if best is None else min(best, took)
             if best < bound:
                 break
@@ -790,8 +799,8 @@ class Performance(unittest.TestCase):
                 p = self.w.plan(word, allrows)
                 p.render()
                 p.to_json()
-        took = self.best_of(three, 2.0)     # 0.63 s on the Mac, 2026-11-19
-        self.assertLess(took, 2.0, f"three plans took {took:.2f} s (best of 3)")
+        took = self.best_of(three, 2.0)     # 0.63 s wall on the Mac, 2026-11-19; 0.8-1.0 s CPU 2026-12-05
+        self.assertLess(took, 2.0, f"three plans took {took:.2f} s of CPU (best of 3)")
 
     def test_rows_at_many_commits(self):
         """The current PASS rows at 12 distinct commits (cells that stopped rerunning keep old
@@ -826,9 +835,9 @@ class Performance(unittest.TestCase):
             # The scaling check, free of the Mac's load: git runs go with (plan, commit), two
             # each, not with rows (87 in all, 2026-11-19; one or two per row would be 185-370).
             self.assertLessEqual(calls[-1], 3 * 3 * len(commits), calls)
-            # Most of the 1.55 s (2026-11-19) is those 87 git processes, which a loaded Mac slows
-            # (2.03 s in a full t2 self-test): the wall bound is twice that, for gross slowdowns.
-            self.assertLess(took, 3.0, f"three nothing-due plans over 12 commits took {took:.2f} s (best of 3)")
+            # Most of the 1.55 s (2026-11-19) is those 87 git processes (1.8 s of CPU with them,
+            # 2026-12-05): the bound is about twice that, for gross slowdowns.
+            self.assertLess(took, 3.0, f"three nothing-due plans over 12 commits took {took:.2f} s of CPU (best of 3)")
         finally:
             self.w.reset(base)
 

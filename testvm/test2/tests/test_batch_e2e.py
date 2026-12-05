@@ -245,8 +245,13 @@ class E2E(Base):
                       and self.state()["003-t2-stictest2-rel6"].get("run")
                       and self.state()["004-cmd-long"]["status"] == "running", what="everything in flight")
         bid = os.path.basename(self.bdir())
-        # the beacon: every entry in flight, with its hosts; refreshed
-        with open(os.path.join(self.root, "batches", ".running")) as fh:
+        # the beacon: every entry in flight, with its hosts; refreshed.  (It is written at a start
+        # or a tick, so 001-cmd-quick, reaped after the last start, may linger in it until the
+        # next tick: OG4's gate:selftest at a load of 28 on the Mac, 2026-12-05.)
+        beacon = os.path.join(self.root, "batches", ".running")
+        self.wait_for(lambda: {r["entry"] for r in (json.loads(rd(beacon) or "{}").get("running") or [])}
+                      == {"002-t2-holttest2", "003-t2-stictest2-rel6", "004-cmd-long"}, what="the beacon of the three")
+        with open(beacon) as fh:
             b1 = json.load(fh)
         self.assertEqual(b1["batch"], bid)
         inflight = {r["entry"]: r["hosts"] for r in b1["running"]}

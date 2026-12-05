@@ -2390,8 +2390,12 @@ SunOS)
     # Boot environments: each update that makes one leaves the last behind,
     # so only the newest two are kept (the running one and the one before),
     # never one marked N (running) or R (next boot).  beadm list -H:
-    # name;uuid;flags;mountpoint;space;policy;created (seconds).
-    beadm list -H 2>/dev/null | awk -F';' '{ print $7, $3, $1 }' | sort -rn | awk 'NR > 2 && $2 !~ /[NR]/ { print $3 }' |
+    # name;uuid;flags;mountpoint;space;policy;created (seconds).  The
+    # fields stay ;-separated through the sort: an inactive one's flags
+    # are empty, which whitespace would fold away (OpenIndiana 2026.10's
+    # beadm, GuestTest2 t2v-20261204T0725-2db8: it destroyed "").
+    beadm list -H 2>/dev/null | awk -F';' '{ print $7 ";" $3 ";" $1 }' | sort -t';' -k1,1rn |
+        awk -F';' 'NR > 2 && $3 != "" && $2 !~ /[NR]/ { print $3 }' |
     while read -r be; do
         say "removing the old boot environment $be"
         beadm destroy -Ffs "$be" || exit 1

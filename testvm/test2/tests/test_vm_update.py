@@ -2569,6 +2569,61 @@ esac""",
                 self.assertEqual(calls.count(f"refresh --{arg}"), 1, calls)
                 self.assertNotIn("didn't answer", out)
 
+    def run_be_prune(self, listing):
+        """The SunOS section's boot-environment pruning (its lines up to the first `done || exit 1`)
+        over a stand-in beadm whose `list -H` prints LISTING: (exit status, output, beadm's calls)."""
+        lines = self.sections()["SunOS"].splitlines()
+        start = next(i for i, x in enumerate(lines) if "beadm list -H" in x)
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == "done || exit 1")
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "listing").write_text(listing)
+            (d / "beadm").write_text(f'#!/bin/sh\necho "$*" >>{d}/calls\n'
+                                     f'case "$1" in list) cat {d}/listing ;; destroy) [ -n "$3" ] && [ "$3" != fails ] || exit 1 ;; esac\n')
+            (d / "beadm").chmod(0o755)
+            script = 'say() { echo "in-guest: $*"; }\n' + "\n".join(lines[start:end + 1]) + "\necho fell-through\n"
+            p = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"})
+            calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        return p.returncode, p.stdout + p.stderr, calls
+
+    def test_sunos_be_prune_inactive_flags_empty(self):
+        """oi2610's beadm list -H (OI 2026.10, t2v-20261204T0725-2db8): an inactive boot environment's
+        flags field is empty, which once shifted the name out of the awk's fields and destroyed ""."""
+        listing = ("openindiana;be64f0b3-2972-49a8-acee-36c2834559b6;;;7495680;static;1794638400\n"
+                   "openindiana-2026:11:16;2c9ba27e-1243-417d-9e94-c83c5ec74b37;;;8406528;static;1794823356\n"
+                   "openindiana-2026:12:02;7797c209-04dc-49eb-8f30-2dabf5ea807a;NR;/;8629478400;static;1796188376\n")
+        rc, out, calls = self.run_be_prune(listing)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls, ["list -H", "destroy -Ffs openindiana"], out)
+        self.assertIn("in-guest: removing the old boot environment openindiana\n", out)
+        self.assertIn("fell-through", out)
+
+    def test_sunos_be_prune_keeps_newest_two_and_marked(self):
+        """Only the newest two are kept, never one marked N or R (an old one marked R: next boot);
+        a name with N or R in it is a name, not a flag."""
+        listing = ("NR-old;u1;;;1;static;100\n"
+                   "R-boot;u2;R;;1;static;200\n"
+                   "mid;u3;;;1;static;300\n"
+                   "prev;u4;;;1;static;400\n"
+                   "cur;u5;N;/;1;static;500\n")
+        rc, out, calls = self.run_be_prune(listing)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls, ["list -H", "destroy -Ffs mid", "destroy -Ffs NR-old"], out)
+
+    def test_sunos_be_prune_two_or_fewer_does_nothing(self):
+        rc, out, calls = self.run_be_prune("a;u1;;;1;static;100\nb;u2;NR;/;1;static;200\n")
+        self.assertEqual((rc, calls), (0, ["list -H"]), out)
+
+    def test_sunos_be_prune_destroy_failure_stops(self):
+        rc, out, calls = self.run_be_prune("a;u1;;;1;static;100\nfails;u2;;;1;static;150\nb;u3;;;1;static;200\nc;u4;NR;/;1;static;300\n")
+        self.assertEqual((rc, calls), (1, ["list -H", "destroy -Ffs fails"]), out)
+        self.assertNotIn("fell-through", out)
+
+    def test_sunos_be_prune_never_destroys_an_empty_name(self):
+        rc, out, calls = self.run_be_prune("\n\n\nb;u3;;;1;static;200\nc;u4;NR;/;1;static;300\n")
+        self.assertEqual((rc, calls), (0, ["list -H"]), out)
+
 
 # --- pkgset.sh under stub commands --------------------------------------------------------------
 

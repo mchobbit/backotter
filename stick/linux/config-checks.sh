@@ -51,3 +51,7 @@ EOF
 check config-partition 'sh /run/bko-config.sh find'
 check config-rw 'sh /run/bko-config.sh rw'
 check config-settings 'sh /run/bko-config.sh settings'
+# GRUB pins casper to the stick it was loaded from (docs/design/ro-boot.md,
+# "Two sticks"): live-media= is /cdrom's partition, by its PARTUUID, and
+# /cdrom's source the kernel's name for it (bko-holt stick reads it).
+check live-media 'p=$(tr " " "\n" </proc/cmdline | sed -n "s|^live-media=/dev/disk/by-partuuid/||p"); t=$(tr " " "\n" </proc/cmdline | sed -n "s|^live-media-timeout=||p"); s=$(findmnt -nro SOURCE /cdrom); u=$(lsblk -no PARTUUID $s); echo "live-media ${p:-none} (timeout ${t:-none}), /cdrom $s ${u:-no PARTUUID}"; test -n "$p" && test "$p" = "$u" && test -n "$t" && test "$(readlink -f $s)" = "$s"'

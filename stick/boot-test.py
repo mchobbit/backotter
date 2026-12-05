@@ -3,6 +3,7 @@
 
 Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
+                     [--other-stick IMG2]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -14,6 +15,13 @@ By default the image is a 16 GB USB stick, as if written to one raw: writes go
 to a throwaway copy-on-write overlay, and the config partition checks run.
 --media cdrom attaches it as a CD instead (as a BMC's virtual media may),
 which has no partitions.
+
+--other-stick IMG2 (Linux, USB) plugs a second stick in too, IMG2 behind its
+own overlay, with no boot index, on SATA (SCSI on arm64): the firmware boots
+IMG, but Linux (and casper's search) finds IMG2 first, every time; then
+PLATFORM/two-stick-checks.sh checks that the system came up from IMG
+(docs/design/ro-boot.md, "Two sticks").  The disks' serials say which is
+which: BKOBOOT the booted one, BKOOTHER the other.
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -223,7 +231,34 @@ def host_arch() -> str:
     return "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
 
 
-def qemu_command_arm64(img: str, mode: str, media: str, tmp: str) -> list[str]:
+def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64") -> list[str]:
+    """IMG as a 16 GB USB stick on bus usb.0, writes to an overlay, the boot device.  With
+    OTHER, that one too, with no boot index, as a SATA disk (amd64: the machine's AHCI or
+    IDE bus) or a SCSI one (arm64: virtio-scsi): Linux names it sda, before IMG, every
+    time.  Two USB sticks race: usb-storage scans each a second after it enumerates, and
+    either may come first; behind a hub, which would delay IMG, OVMF ignores IMG's boot
+    index and boots OTHER.  Each stick bigger than its image, like a real one: the
+    image's backup GPT header then isn't at the end of the disk."""
+    def overlay(name: str, path: str) -> str:
+        o = os.path.join(tmp, name + ".qcow2")
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
+                        "-b", os.path.abspath(path), o, "16G"], check=True)
+        return o
+    cmd = []
+    if other is not None:
+        cmd += ["-drive", f"if=none,id=other,format=qcow2,file={overlay('other', other)}"]
+        if arch == "arm64":
+            cmd += ["-device", "virtio-scsi-pci,id=oscsi",
+                    "-device", "scsi-hd,bus=oscsi.0,drive=other,serial=BKOOTHER"]
+        else:
+            cmd += ["-device", "ide-hd,bus=ide.0,drive=other,serial=BKOOTHER"]
+    return cmd + ["-drive", f"if=none,id=stick,format=qcow2,file={overlay('stick', img)}",
+                  "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1"
+                  + (",serial=BKOBOOT" if other is not None else "")]
+
+
+def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
+                       other: str | None = None) -> list[str]:
     """arm64's QEMU: the virt machine with the host's GIC and CPU, AAVMF in flash (its code
     read-only, a copy of its variables), as vm-run boots an arm64 guest."""
     if mode not in FIRMWARE_ARM64:
@@ -242,14 +277,7 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str) -> list[str]:
             "-device", "scsi-cd,bus=scsi0.0,drive=cd,bootindex=1",
         ]
     else:
-        overlay = os.path.join(tmp, "stick.qcow2")
-        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
-                        "-b", os.path.abspath(img), overlay, "16G"], check=True)
-        cmd += [
-            "-device", "qemu-xhci,id=usb",
-            "-drive", f"if=none,id=stick,format=qcow2,file={overlay}",
-            "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1",
-        ]
+        cmd += ["-device", "qemu-xhci,id=usb"] + usb_sticks(img, other, tmp, "arm64")
     code, vars_template = FIRMWARE_ARM64[mode]
     vars_copy = os.path.join(tmp, "AAVMF_VARS.fd")
     shutil.copy(os.path.join(AAVMF, vars_template), vars_copy)
@@ -260,11 +288,11 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str) -> list[str]:
 
 
 def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
-                 arch: str = "amd64") -> list[str]:
+                 arch: str = "amd64", other: str | None = None) -> list[str]:
     if arch == "arm64":
         if platform != "linux":
             raise ValueError(f"arm64 has no {platform} image: linux only")
-        return qemu_command_arm64(img, mode, media, tmp)
+        return qemu_command_arm64(img, mode, media, tmp, other)
     cmd = [
         "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "4096",
         "-display", "none", "-serial", "stdio", "-monitor", "none",
@@ -272,16 +300,8 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
     if media == "cdrom":
         cmd += ["-drive", f"file={img},media=cdrom,readonly=on"]
     else:
-        # A stick bigger than the image, like a real one: the image's backup
-        # GPT header then isn't at the end of the disk.
-        overlay = os.path.join(tmp, "stick.qcow2")
-        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
-                        "-b", os.path.abspath(img), overlay, "16G"], check=True)
-        cmd += [
-            "-device", USB_CONTROLLER.get(platform, "qemu-xhci") + ",id=usb",
-            "-drive", f"if=none,id=stick,format=qcow2,file={overlay}",
-            "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1",
-        ]
+        cmd += ["-device", USB_CONTROLLER.get(platform, "qemu-xhci") + ",id=usb"]
+        cmd += usb_sticks(img, other, tmp)
     machine = MACHINE.get(platform, "q35")
     if mode == "bios":
         return cmd + ["-machine", machine]
@@ -302,9 +322,11 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
 
 
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
-        user: str, manifest: str | None = None, arch: str = "amd64") -> bool:
+        user: str, manifest: str | None = None, arch: str = "amd64",
+        other: str | None = None) -> bool:
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
-        proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch),
+        booted_id = image_id(img, tmp) if other else None
+        proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch, other),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
         start = time.monotonic()
@@ -337,7 +359,7 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
             # result: the guest's tty buffers little input (4 KB on Linux, 1 KB
             # on NetBSD), and drops what's typed beyond that while a slow
             # check runs.
-            script = CHECK_FUNCTION + check_script(platform, media, arch)
+            script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id)
             if manifest:
                 script += MANIFEST_FUNCTION + manifest_script(platform)
             script += DONE_LINE
@@ -390,12 +412,24 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
 ARCH_LINE = re.compile(r"\[(amd64|arm64)\] ")
 
 
-def check_script(platform: str, media: str, arch: str = "amd64") -> str:
+def image_id(img: str, tmp: str) -> str:
+    """The Linux image's marker's image_id, read off IMG with xorriso."""
+    out = os.path.join(tmp, "backotter.json")
+    subprocess.run(["xorriso", "-osirrox", "on", "-indev", img, "-extract", "/.disk/backotter.json", out],
+                   check=True, capture_output=True)
+    with open(out, encoding="utf-8") as f:
+        return json.load(f)["image_id"]
+
+
+def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None) -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
-    prefix for ARCH's image, and left out for the other's."""
+    prefix for ARCH's image, and left out for the other's.  With BOOTED_ID
+    (--other-stick: the booted image's image_id), PLATFORM/two-stick-checks.sh
+    too, @BOOTED_ID@ in it replaced by it."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
+    names += ["two-stick-checks.sh"] if booted_id else []
     parts = []
     for name in names:
         with open(os.path.join(HERE, platform, name), encoding="utf-8") as f:
@@ -409,7 +443,7 @@ def check_script(platform: str, media: str, arch: str = "amd64") -> str:
                 continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
-    return "\n".join(parts) + "\n"
+    return "\n".join(parts).replace("@BOOTED_ID@", booted_id or "") + "\n"
 
 
 def manifest_script(platform: str) -> str:
@@ -459,6 +493,9 @@ def main() -> int:
                     help="also type PLATFORM/manifest.sh and write its fields to FILE (JSON)")
     ap.add_argument("--arch", choices=ARCHES, default=host_arch(),
                     help="the image's architecture (default: this host's, %(default)s)")
+    ap.add_argument("--other-stick", metavar="IMG2",
+                    help="a second stick, ahead of IMG on the USB bus but not booted; "
+                         "then check that the system came up from IMG (Linux, USB)")
     args = ap.parse_args()
     # A stop (stick/boot-modes.sh's, or a job's) unwinds run(): its finally kills QEMU.  Once:
     # a second signal (the group's TERM after boot-modes.sh's) must not cut that finally short.
@@ -474,9 +511,11 @@ def main() -> int:
         ap.error(f"arm64 has no {args.mode} mode: uefi or uefi-secureboot")
     if args.arch == "arm64" and args.platform != "linux":
         ap.error(f"arm64 has no {args.platform} image: linux only")
+    if args.other_stick and (args.platform != "linux" or args.media != "usb"):
+        ap.error("--other-stick is for the Linux image as a USB stick")
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
-             args.manifest, args.arch)
+             args.manifest, args.arch, other=args.other_stick)
     return 0 if ok else 1
 
 

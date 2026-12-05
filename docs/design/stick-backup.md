@@ -273,6 +273,18 @@ updated; in short:
   ISO 9660, and Q13 dirties the data ext4's journal before the stick
   boots (the seed boot's `xfs_io -x -c 'shutdown -f'`), checks the boot
   left it dirty, and checks nothing wrote the data disk at all.
+- **Two sticks (2026-12-05, found on real hardware):** with two BackOtter
+  sticks plugged in, the system could come up from the other stick than the
+  one the firmware booted, so this command would have grown the wrong one.
+  The image now boots from, and mounts at /cdrom, the stick it was loaded
+  from (docs/design/ro-boot.md, "Two sticks"), and `find_stick`
+  (bko-stick-lib, shared with `bko-realworld-1a`) refuses before any
+  write, naming what to unplug, when the boot's `live-media=` isn't
+  /cdrom's partition, when an identical copy of the stick is plugged in,
+  or, with no `live-media=` (an older image), when any other BackOtter
+  stick is.  Q16-Q18, PASS with Q1 on Cinqcent 2026-12-05 (run
+  20261205-213223).  Q10's backup half passed again after that change; its
+  restore half was cut short when the RAM disk filled.
 - No unit test against `testvm/rescue/fake-bin`: the refusals are tested
   for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
   blkid and mount would only imitate.
@@ -304,6 +316,9 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q13 | A non-root ext4 in fstab with its journal dirty before the stick boots (the seed boot's `shutdown -f`, then a clean poweroff) | the boot replays nothing (`needs_recovery` still set, no "recovery required" in dmesg or on the console); refused, naming it; stick and disks byte-identical, the data disk's overlay empty |
 | Q14 | A second `--dry-run` while a run is going | refused for the lock; the first run still passes |
 | Q15 | A later run where the system uses more than half the btrfs's free space | passes without the menu (the later-run estimate) |
+| Q16 | An identical copy of the stick plugged in too (ahead of it on the USB bus) | refused ("an identical copy of this stick is plugged in"); both sticks and the disk hold no writes |
+| Q17 | A stick of an image from before the two-stick fix (no `live-media=`) booted, with a current stick plugged in | refused ("another BackOtter stick is plugged in"); nothing written anywhere |
+| Q18 | A stick of another build plugged in too | a boot faked to name the other stick's partition (a bind mount over /proc/cmdline) is refused; then a run passes; partition 4 only on the booted stick, the other's overlay holds no writes |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
 `testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into

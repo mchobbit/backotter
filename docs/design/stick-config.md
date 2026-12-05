@@ -732,7 +732,12 @@ On the stick, the restore code looks only at the disk it booted from:
 1. The medium casper mounted at `/cdrom` gives the boot disk: `findmnt`'s
    SOURCE, then `lsblk`'s PKNAME, or SOURCE itself if casper mounted the whole
    disk (the hybrid image is valid ISO9660 from sector 0 too).  Its
-   `/.disk/backotter.json` gives the config partition's number.  The BSD
+   `/.disk/backotter.json` gives the config partition's number.  That
+   /cdrom is the stick the firmware booted, even with other sticks plugged
+   in, is the image's doing since 2026-12-05: each build has its own casper
+   UUID, and GRUB passes casper `live-media=` with its own stick's partition 1
+   (ro-boot.md, "Two sticks").  `bko-stick-backup` and `bko-realworld-1a`
+   also refuse when that can't be trusted.  The BSD
    images find the boot disk from the device their root is mounted from, the
    Haiku image from the device of `/boot` (its marker is
    `/boot/.disk/backotter.json`).

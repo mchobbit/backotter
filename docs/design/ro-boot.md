@@ -233,6 +233,151 @@ touched):
     disk and the data disk hold no writes.
 - Not tested: arm64.  The same code path runs there, on Bigfoot's slim.
 
+## Two sticks (2026-12-05)
+
+Found on real hardware the same day: with two BackOtter Linux sticks
+plugged in, the firmware booted stick B's loader (UEFI BootNext), but the
+system had stick A's ISO mounted at /cdrom.  `bko-stick-backup` takes the
+stick from /cdrom, so it would have grown partition 4 on A and written the
+backup there.  `bko-realworld-1a` and BackShot1 read their config from
+/cdrom's BACKOTTER the same way.
+
+### Why
+
+Every build carried the stock ISO's identity: ISO 9660 UUID
+`2026-10-11-00-23-25-00`, and `.disk/casper-uuid-generic`
+`5f037186-…`, the same value as the slim initrd's `conf/uuid.conf`.  So:
+
+- **GRUB.**  Ubuntu's signed `grubx64.efi` has a memdisk config.  It
+  takes `/boot/grub` on the partition it was loaded from as its prefix.
+  The EFI partition has no `/boot/grub`, so the config runs
+  `search --file --set=root /.disk/info`.  That takes the first disk with
+  the file, any BackOtter or stock Ubuntu stick, and reads that disk's
+  menu, kernel and initrd.  BIOS GRUB is rooted on BIOS drive 0x80, the
+  booted disk, so it never searched.
+- **casper.**  `find_livefs` mounts the first ISO 9660, in `/sys/block`
+  order, whose `.disk/casper-uuid-*` matches the initrd's.  Every stick
+  matched.
+- GPT GUIDs already differed per build: xorriso draws them at random.
+  Only byte-identical copies share them.
+
+### The fix (make-img.sh, "Which stick boots")
+
+1. **Each build has its own identity.**  The marker's `image_id` goes
+   into `.disk/casper-uuid-generic` and into the appended initrd archive's
+   `conf/uuid.conf`.  So casper's own search accepts only sticks of this
+   build.  The GPT disk GUID is set to the image_id as well
+   (`-boot_image any gpt_disk_guid=`), and xorriso derives the partition
+   GUIDs from it.  md5sum.txt is updated.  The build dies unless the ISO
+   has exactly one `.disk/casper-uuid*` and the initrd exactly one
+   `conf/uuid.conf`.
+2. **GRUB roots on its own stick.**  The EFI partition (appended
+   partition 2, also the UEFI El Torito image) gets `boot/grub/grub.cfg`.
+   So the prefix exists and the memdisk config never searches.  That file
+   takes the disk from `$cmdpath` (`(hd1,gpt2)/EFI/boot`), roots on that
+   disk's ISO 9660 (`,gpt1`, else the whole disk, whichever has
+   `.disk/backotter.json`), and sources its `boot/grub/grub.cfg`.
+   Nothing else in the partition changes, and no signature covers that
+   file, so shim and GRUB boot under Secure Boot as before.  The build
+   checks the result: the partition must be byte-identical to the one it
+   made, and the GPT disk GUID must be the image_id.
+3. **The menu pins casper.**  `grub.cfg` (UEFI and BIOS, amd64 and
+   arm64) compares `$cmdpath`'s disk with `$root`'s.  If they differ (an
+   older stick's GRUB searched and landed here), it hands over once to
+   the booted disk's `grub.cfg` (`configfile`; `bko_handed_over` guards
+   against a loop).  Then `probe --part-uuid (hdN,gpt1)` gives
+   `live-media=/dev/disk/by-partuuid/<uuid> live-media-timeout=30` to
+   every BackOtter entry.  If anything is missing (no `$cmdpath` disk, a
+   CD, no GPT, probe fails), the entries boot as before, without them.
+   `regexp`, `probe`, `part_gpt` and `test` are built into Ubuntu 26.10's
+   signed `grubx64.efi` (read from its module list), and the Secure Boot
+   boot below passes.  BIOS GRUB loads them from the ISO's
+   `boot/grub/i386-pc`.
+4. **casper takes live-media= first.**  `find_livefs` tries `LIVEMEDIA`
+   first, skipping the UUID check, and autodetects only once its try count
+   reaches `LIVEMEDIA_TIMEOUT`.  But casper 26.10.2 never sets
+   `LIVEMEDIA_TIMEOUT` from the command line.  So the appended archive adds
+   `conf/conf.d/backotter-live-media.conf`, which init sources before
+   mountroot and which sets it from `live-media-timeout=`.  The archive
+   also carries a copy of `scripts/casper` with one line changed: it
+   mounts `readlink -f` of `LIVEMEDIA`.  Mounted by the by-partuuid link,
+   /proc/self/mountinfo names /cdrom's source `/dev/disk/by-partuuid/…`,
+   and `bko-holt stick` takes the disk from that name.  The build dies
+   unless that line, the `LIVEMEDIA_TIMEOUT` test and init's conf.d loop
+   are there exactly as expected.
+
+### The guard (bko-stick-lib, `one_stick`)
+
+`find_stick`, used by both `bko-stick-backup` and `bko-realworld-1a`
+before anything is written, now refuses, naming what to unplug (device,
+model, size, serial), when:
+
+- `live-media=/dev/disk/by-partuuid/X` is on the command line and /cdrom's
+  partition isn't X.  The system came up from another stick than the one
+  booted.
+- Another disk has a partition with /cdrom's PARTUUID.  That is an
+  identical copy, and which of the two /cdrom is can't be told.
+- There's no `live-media=` (an older image, or GRUB couldn't tell), and
+  another disk carries a BackOtter image: an ISO 9660 and a BACKOTTER
+  partition, or an ISO 9660 with `.disk/backotter.json`, mounted
+  read-only to look.
+
+A stick of another build is allowed when the pin matches: its own UUID
+keeps casper off it.
+
+### Not covered
+
+- Two sticks made before this fix: whichever system comes up is an old
+  one, without the guard.  A new stick and an old one are covered both
+  ways.  A new stick booted always comes up as itself.  An old stick
+  booted hands over to itself if its GRUB lands on the new stick (step 3).
+  Then the guard, if it's injected, sees no `live-media=` and refuses
+  (Q17).
+- `bko-holt stick` and bko-rescue still take /cdrom at its word.  They
+  read the config there and never write a stick's partition table.  The
+  guard is in the shell tools only.
+- arm64: the same code, untested.  Its `grubaa64.efi` module list wasn't
+  read (no arm64 ISO on the build hosts used).  If `regexp` or `probe` is
+  missing there, the menu boots as before.
+- The ISO 9660 volume UUID is still the stock one.  Nothing of ours reads
+  it, but `/dev/disk/by-uuid/2026-10-11-00-23-25-00` is ambiguous with
+  two sticks.
+
+### Tests
+
+- boot-test.py `--other-stick IMG2`: IMG2 as a SATA disk with no boot
+  index, so Linux numbers it sda, ahead of the USB stick the firmware
+  boots.  Two USB sticks race: usb-storage scans each one a second after
+  it enumerates, and either may come first.  Behind a USB hub, OVMF
+  ignores the stick's boot index and boots the other one.
+  `stick/linux/two-stick-checks.sh` checks that the order came out that
+  way (`other-stick-first`), that /cdrom is on the booted stick (by its
+  serial), and that /cdrom's marker is the booted image's.  `checks.sh`
+  gains `casper-identity` and `config-checks.sh` gains `live-media` for
+  every boot.
+- stick-backup-qemu.py Q16-Q18 (stick-backup.md).  There both sticks are
+  on USB, so that the other one is external to the tools.
+
+Results, 2026-12-05 on Cinqcent, with two `make-img.sh --test` builds of
+this tree (A, B) and the Dec 1 layer:
+
+- A booted with B as the other disk, and A with dev.20261201 as the
+  other: uefi, uefi-secureboot and bios all come up from A.  The other
+  disk is sda; `live-media=` names A's partition 1, and /cdrom is
+  /dev/sdb1.  The UEFI CD boot has no `live-media=` and passes.
+- Control: dev.20261201 booted beside a copy of itself.  Under both UEFI
+  and BIOS, /cdrom is the copy: the bug, reproduced.
+- A with its EFI partition's `boot/grub` removed, beside dev.20261201,
+  still came up from A under OVMF.  So in QEMU GRUB's search found the
+  booted stick first anyway, and that part is proven only by reading
+  GRUB's memdisk config.  With `boot/grub` there but no grub.cfg in it,
+  GRUB stops at its prompt.  So the file is what GRUB reads when it's
+  there.
+- The only failing checks were `ro-boot-units-masked` and
+  `ro-boot-udev-masked`.  Both come from the Dec 1 layer the test builds
+  reused, which predates the ro-boot masks.
+- stick-backup-qemu.py Q16, Q17, Q18 and Q1: PASS.
+
 ## Other images (survey only)
 
 None of them sets up a mount, swap, fsck or import of an internal disk.

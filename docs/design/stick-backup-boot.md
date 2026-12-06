@@ -146,3 +146,31 @@ another system.
 SB1-SB3 are source changes, done by High-effort subagents and reviewed.
 They are small: a few dozen lines of bash in `console`, a dozen in
 make-img.sh.
+
+## As built (2026-12-06)
+
+SB1-SB4 and D5's prompt placement: 56503500, 7e37072e, 309003bb, e69b0113,
+f5b205e9.  QEMU: Q21-Q24 and every boot mode PASS (stick-backup.md).
+SB5: image round round-20261206b, all seven platforms rebuilt and identical
+on seven hosts; Linux is backotter-live-linux-dev.20261206.f5b205e.
+
+The Thinkpad run (Lenovo A100, UEFI), that image dd'd over the SanDisk
+128 GB that held two earlier backups:
+
+- **The old backups found:** the user picked the entry. The run started
+  once, at boot, and refused: the image's tail had taken the old partition
+  4's first superblock, and the mirror was found (189cb92c).  Nothing was
+  written.  The printed copy-off, run as printed into a tmpfs, gave both
+  old snapshots back in 9 s; `check --read-data` passed.  Then the mirror
+  superblock was zeroed by hand (the user agreed to lose those backups).
+- **Another BackOtter disk:** mybig512 is one now (rescue-disk.md).  The
+  firmware started its loader (an older image, no ESP menu) instead of the
+  SanDisk's.  That GRUB searched, found the SanDisk's menu, and the user's
+  backup entry came up with no `live-media=`.  The guard refused ("another
+  BackOtter stick is plugged in: /dev/sda"), nothing written.
+- **PASS** with mybig512 unplugged: pinned boot, the user's entry, a first
+  run (partition 4 made, a new password typed twice, `YES`), backed up and
+  checked by reading it all back, then "Enter: power off".  40 s from start
+  to PASS, the typing included.
+- Not checked on hardware: the US-layout note's place above the password
+  prompt (seen in QEMU on a VT, Q22).

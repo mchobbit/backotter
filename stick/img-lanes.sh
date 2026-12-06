@@ -12,7 +12,11 @@
 # (linux 1), and never less than the last test image + 0.5 GiB: the boot tests
 # copy the image there and boot it from the RAM disk (img-speed.md §9), as many
 # modes at once as the 10 GiB holds at 4.5 GiB each, two (BKO_BOOT_RAM,
-# BKO_BOOT_RAM_GIB and BKO_BOOT_WIDTH to img-one.sh).
+# BKO_BOOT_RAM_GIB and BKO_BOOT_WIDTH to img-one.sh).  Each *-2stick* mode
+# among img-one.sh's modes for P copies the test image once more, for its
+# second stick (boot-test.py --other-stick, in TMPDIR): the floor holds as many
+# more copies as run at once, min(2, their number).  With no test image yet,
+# a platform with such modes counts its image as 1.6 GB (the largest, §9).
 # TMPDIR=/mnt/bko-ram/img-RUN-P is set inside the reservation (its
 # sudo -E drops one given to cmp-run.sh), so a BUILD_VM_MODE=snapshot build's
 # QEMU file is inside what's reserved; the directory's peak, with what a QEMU
@@ -44,24 +48,34 @@ if [[ ${T2_HOST_ROOT:-/bkoscratch/test2} != /bkoscratch/test2 ]] && same_dir "$I
     echo "img-lanes: T2_HOST_ROOT=$T2_HOST_ROOT is a test's, and $I is the real set: set BKO_IMG_DIR to a world's" >&2; exit 2
 fi
 rm -f "$I/lanes.done"
-# 1.1 x the last peak + 0.25 GiB, else the default; and at least the test
-# image's size + 0.5 GiB (its copy for the boot tests); rounded up to a tenth.
-size() {  # P
-    local k b t
-    k=$(cat "$I/$1/peak-kib" 2>/dev/null)
-    t=$(ls "$I/$1"/test/*.img 2>/dev/null | tail -n 1)
-    b=$( [[ -n $t ]] && stat -Lc %s -- "$t" 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] || b=0
-    if [[ $k =~ ^[0-9]+$ && $k -gt 0 ]]; then
-        awk -v k="$k" -v b="$b" 'BEGIN { d = 1.1 * k / 1048576 + 0.25; i = b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
-            c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", (c < 10 ? 10 : c) / 10 }'
-    else
-        awk -v d="$([[ $1 == linux ]] && echo 1 || echo 6)" -v b="$b" 'BEGIN { i = b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
-            c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", c / 10 }'
-    fi
-}
 # The boot tests' width: as many modes as MEM holds at 4.5 GiB each (D8).
 MEM=10
 WIDTH=$(awk -v m="$MEM" 'BEGIN { w = int(m / 4.5); print (w < 1 ? 1 : w) }')
+# twostick P: how many of img-one.sh's boot modes for P (its MODES_ line) are *-2stick*.
+twostick() {
+    local v=MODES_other
+    [[ $1 == linux ]] && v=MODES_linux
+    sed -n "s/^$v=\"\(.*\)\".*/\1/p" "$HERE/img-one.sh" | head -n 1 | tr -s ' ' '\n' | grep -c -- '-2stick'
+}
+# 1.1 x the last peak + 0.25 GiB, else the default; and at least the test
+# image's size + 0.5 GiB (its copy for the boot tests), plus a copy more for
+# each 2-stick mode that runs at once; rounded up to a tenth.
+size() {  # P
+    local k b t n
+    k=$(cat "$I/$1/peak-kib" 2>/dev/null)
+    t=$(ls "$I/$1"/test/*.img 2>/dev/null | tail -n 1)
+    b=$( [[ -n $t ]] && stat -Lc %s -- "$t" 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] || b=0
+    n=$(twostick "$1"); [[ $n =~ ^[0-9]+$ ]] || n=0
+    ((n > WIDTH)) && n=$WIDTH
+    ((n > 0 && b == 0)) && b=1600000000
+    if [[ $k =~ ^[0-9]+$ && $k -gt 0 ]]; then
+        awk -v k="$k" -v b="$b" -v n="$n" 'BEGIN { d = 1.1 * k / 1048576 + 0.25; i = (1 + n) * b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
+            c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", (c < 10 ? 10 : c) / 10 }'
+    else
+        awk -v d="$([[ $1 == linux ]] && echo 1 || echo 6)" -v b="$b" -v n="$n" 'BEGIN { i = (1 + n) * b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
+            c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", c / 10 }'
+    fi
+}
 # The lane's image now: what clean removes, once this lane owns it.
 tmp="" pf="" sampler=""
 clean() {

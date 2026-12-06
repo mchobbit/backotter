@@ -406,8 +406,12 @@ partition (or picks bs1.conf's `STICK_SERIAL`).
   boot.  boot-modes.sh has `uefi-2stick`, `uefi-secureboot-2stick`,
   `bios-2stick` (IMG beside a copy of itself) and `uefi-2stick-oldmenu`
   for an image round, and `cdrom-uefi` (the image as a CD under UEFI, as a
-  BMC's virtual media may attach it, beside `cdrom`, its BIOS boot); they
-  aren't in img-one.sh's mode list yet (the user's call).
+  BMC's virtual media may attach it, beside `cdrom`, its BIOS boot).
+  Since 2026-12-06 (the user's "Yes. Add them") img-one.sh's Linux modes
+  are `bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick`, so every
+  image round boots both; img-lanes.sh's RAM-disk reservation holds their
+  second sticks (img-speed.md §9, "Two sticks in the round").  The other
+  two-stick modes and `cdrom-uefi` stay out of the round.
 - make-img.sh runs `grub-script-check` (grub-common) on both GRUB configs,
   the EFI partition's and the menu, and stops on a syntax error; without
   the tool it warns and builds.  test_arm64_image.py's MakeImgMenu builds

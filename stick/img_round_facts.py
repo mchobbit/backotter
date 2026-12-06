@@ -9,8 +9,9 @@ What it gives, per platform: img_inputs.py's three digests (the host's own stick
 builder, host tools, ISO and slim), the host's current image (images/P, not prev-*) with its
 provenance, done.exit, the test image's SHA-256 (its ImgTest2 pin's while the pin is the
 image's, else hashed through the cache) and the release's SHA256SUMS line, the RAM-disk
-reservation img-lanes.sh would ask (images/P/peak-kib), and whether this stick/ can refresh the
-platform yet (I3, I4).  And the host's bko-bin and holt-bin SHA256SUMS digests (C1, C10), and
+reservation img-lanes.sh would ask (images/P/peak-kib, the test image and img-one.sh's 2-stick
+modes; also in reserve_gib.P, there when images/P isn't), and whether this stick/ can refresh
+the platform yet (I3, I4).  And the host's bko-bin and holt-bin SHA256SUMS digests (C1, C10), and
 each platform's binaries' sizes (bin_sizes: whether a VM platform's refresh fits, §4.2).
 
 From outside: S (the stick/ to read, default BKO_WORK/stick), BKO_WORK, BKO_IMG_DIR (default
@@ -74,9 +75,17 @@ def sums_img(path):
     return None, None
 
 
-def reserve_gib(d, plat):
+# img-lanes.sh's boot width (WIDTH: as many 4.5 GiB modes as its MEM=10 holds), and the image
+# size its floor counts when a platform with 2-stick modes has no test image yet.
+LANES_WIDTH = 2
+GUESS_IMG_BYTES = 1600000000
+
+
+def reserve_gib(d, plat, modes=()):
     """img-lanes.sh's RAM-disk figure for PLAT: 1.1 x the last peak + 0.25 GiB, else 6 (linux 1),
-    and at least the test image + 0.5 GiB (the boot tests' copy in the RAM disk, img-speed.md §9)."""
+    and at least the test image + 0.5 GiB (the boot tests' copy in the RAM disk, img-speed.md §9),
+    plus a copy more for each of MODES (img-one.sh's for PLAT) that is a 2-stick mode, as many
+    as run at once (LANES_WIDTH)."""
     k = first_line(os.path.join(d, "peak-kib"))
     if k and k.isdigit() and int(k) > 0:
         g = round(int(k) * 1.1 / 1048576 + 0.25, 1)
@@ -87,9 +96,17 @@ def reserve_gib(d, plat):
         b = os.stat(tests[-1]).st_size if tests else 0
     except OSError:
         b = 0
+    n = min(LANES_WIDTH, sum(1 for m in modes or () if "-2stick" in m))
+    if n and not b:
+        b = GUESS_IMG_BYTES
     if b:
-        g = max(g, math.ceil((b / 1073741824 + 0.5) * 10 - 1e-9) / 10)
+        g = max(g, math.ceil(((1 + n) * b / 1073741824 + 0.5) * 10 - 1e-9) / 10)
     return g
+
+
+def modes_for(II, plat):
+    """img-one.sh's boot modes for PLAT (img_inputs.modes_of, as the tests digest reads them)."""
+    return II.modes_of(II.repo_root()).get("linux" if plat == "linux" else "other") or []
 
 
 def pin_sha(host_root, plat, path):
@@ -129,7 +146,7 @@ def image(II, cache, images, host_root, plat):
     if not os.path.isdir(d):
         return None
     out = {"done_exit": None, "provenance": None, "test_sha256": None, "release_sha256": None,
-           "reserve_gib": reserve_gib(d, plat), "why": None}
+           "reserve_gib": reserve_gib(d, plat, modes_for(II, plat)), "why": None}
     done = first_line(os.path.join(d, "done.exit"))
     out["done_exit"] = int(done) if done and done.lstrip("-").isdigit() else None
     rel_name, rel_sha = sums_img(os.path.join(d, "SHA256SUMS"))
@@ -168,7 +185,7 @@ def main():
          "sets": {"bko-bin": file_sha(os.path.join(env("BKO_BIN", os.path.join(work, "bko-bin")), "SHA256SUMS")),
                   "holt-bin": file_sha(os.path.join(env("BKO_HOLT_BIN", os.path.join(work, "holt-bin")),
                                                     "SHA256SUMS"))},
-         "digests": {}, "images": {}, "refresh": refresh_ready(stick), "bin_sizes": {}}
+         "digests": {}, "images": {}, "reserve_gib": {}, "refresh": refresh_ready(stick), "bin_sizes": {}}
     os.environ["S"] = stick
     try:
         spec = importlib.util.spec_from_file_location("img_inputs", os.path.join(stick, "img_inputs.py"))
@@ -194,6 +211,11 @@ def main():
             im = {"why": f"{type(e).__name__}: {e}"}
         if im is not None:
             f["images"][p] = im
+        # (Also where there is no image yet: the reservation of its first build.)
+        try:
+            f["reserve_gib"][p] = reserve_gib(os.path.join(images, p), p, modes_for(II, p))
+        except Exception as e:
+            f["errors"].append(f"reserve_gib {p}: {type(e).__name__}: {e}")
     cache.save()
     print("facts " + json.dumps(f, sort_keys=True))
     return 0

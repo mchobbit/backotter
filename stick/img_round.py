@@ -398,7 +398,8 @@ def host_able(name, g, ref_dig, plat, action, holders):
     """(why-not or None, fits_now, reserve) for HOST taking PLAT's unit."""
     f, p = g.get("facts") or {}, g.get("probe") or {}
     why = digest_why(ref_dig, (f.get("digests") or {}).get(plat))
-    d = ((f.get("images") or {}).get(plat) or {}).get("reserve_gib") or (1.0 if plat == "linux" else 6.0)
+    d = ((f.get("images") or {}).get(plat) or {}).get("reserve_gib") or (f.get("reserve_gib") or {}).get(plat) \
+        or (1.0 if plat == "linux" else 6.0)
     res = (float(d), IMG_MEM_GIB)
     fits_now = False
     if why is None:

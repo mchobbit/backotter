@@ -1455,6 +1455,35 @@ whenever a guest is updated.
   0 of 0); 45 reservations, none over its host's ceiling, the largest
   scope peak 0.64 of its D + M. Linux's four modes took 46-48 s together
   (151-164 s one by one), the BSDs about half.
+- **Two sticks in the round (2026-12-06).** `img-one.sh`'s `MODES_linux` is
+  now `bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick`
+  (ro-boot.md, "Two sticks"; the tests digest changes, so the next round
+  retests Linux everywhere). `stick/linux/two-stick-checks.sh` is a Linux
+  `tests` input in `img-inputs.tsv`; `oldmenu-checks.sh` is listed as none
+  (its mode isn't in the round). Each 2-stick mode's `boot-test.py
+  --other-stick` copies the test image once more, into TMPDIR (the lane's
+  RAM directory), for the length of the mode. So `img-lanes.sh size()`
+  counts, for a platform whose modes (read from img-one.sh's `MODES_` line,
+  no second list) include `*-2stick*`, min(WIDTH, their number) more copies
+  of the test image in its floor: (1 + n) × image + 0.5 GiB. With no test
+  image yet such a platform counts 1.6 GB. The peak rule is unchanged: the
+  sampler's peak includes the copies from the next round on, and the floor
+  holds them from the first. On the 2026-12-06 numbers (Chopin and
+  Cinqcent: peak-kib 1021400, test image 1,278,279,680 bytes) Linux's D goes
+  from 1.7 to 4.1 GiB (3 × 1.19 + 0.5 = 4.07; the peak rule gives 1.32).
+  `img_round_facts.reserve_gib` mirrors it (LANES_WIDTH 2) and also gives
+  `reserve_gib.P` where `images/P` doesn't exist yet, which the planner
+  uses before its old 1.0/6.0 default. `boot-modes.sh`'s `--ram-gib` check
+  stays the main copy's alone (the second sticks go to TMPDIR whether or
+  not it is made); when TMPDIR is its `--ram` DIR it passes `--tmp-gib G`
+  to the 2-stick modes, and `boot-test.py` then makes each copy only when
+  it fits in what TMPDIR has left of G GiB (du, as boot-modes.sh counts)
+  and in the file system's free space; else the mode fails at once, before
+  QEMU starts, with "no room for the other stick's copy" in its `.out`,
+  rather than fill the shared RAM disk. Two modes that check at the same
+  moment can both pass; D holds both. Not yet measured: the round's boot
+  time with six Linux modes at width 2 (deal-units.py's 8.5 minutes is the
+  four-mode figure), and the real peak with the copies.
 
 ## 10. Speedup 7: proof cells on all six amd64 hosts
 

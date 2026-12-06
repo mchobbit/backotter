@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -115,6 +116,54 @@ class BootTest(unittest.TestCase):
             if p != "haiku":
                 self.assertIn("bin:restic-bko", keys, p)
             self.assertTrue(all(x.startswith("mf ") or p == "illumos" for x in lines), p)
+
+    def test_the_other_sticks_copy_must_fit_in_what_tmpdir_has_left(self):
+        bt = load_boot_test()
+        top = tempfile.mkdtemp(prefix="t2-2stick-room-")
+        self.addCleanup(shutil.rmtree, top, True)
+        img = os.path.join(top, "src.img")      # (outside: TMPDIR's tree is what's counted)
+        with open(img, "wb") as f:
+            f.write(b"x" * (1 << 20))
+        tdir = os.path.join(top, "tmpdir")
+        tmp = os.path.join(tdir, "tmpabc")
+        os.makedirs(tmp)
+        with open(os.path.join(tdir, "boot-modes.1.x.img"), "wb") as f:   # the main copy, 1 MiB
+            f.write(b"y" * (1 << 20))
+        used = bt.tmp_used(tdir)
+        self.assertGreaterEqual(used, 1 << 20)
+        bt.room_for(img, tmp, None)
+        bt.room_for(img, tmp, (used + (1 << 20)) / 1073741824)
+        with self.assertRaises(bt.NoRoom) as e:
+            bt.room_for(img, tmp, (used + (1 << 20) - 4096) / 1073741824)
+        self.assertIn(f"{tdir} holds {used} of its", str(e.exception))
+        # No copy is made, for either copy, when it doesn't fit.
+        with self.assertRaises(bt.NoRoom):
+            bt.other_copy(img, tmp, True, gib=0.001)
+        with self.assertRaises(bt.NoRoom):
+            bt.without_esp_menu(img, tmp, gib=0.001)
+        self.assertEqual(os.listdir(tmp), [])
+
+    def test_no_room_fails_the_mode_before_qemu(self):
+        bt = load_boot_test()
+        d = tempfile.mkdtemp(prefix="t2-2stick-run-")
+        self.addCleanup(shutil.rmtree, d, True)
+        img = os.path.join(d, "x.img")
+        wr(img, "image\n")
+        started = []
+        bt.image_id = lambda i, t: "id"
+        bt.subprocess = type("S", (), {"Popen": lambda *a, **k: started.append(a), "PIPE": -1, "run": subprocess.run})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ok = bt.run(img, "linux", "uefi", "usb", os.path.join(d, "log"), 5, "u", other=img, tmp_gib=1e-9)
+        self.assertFalse(ok)
+        self.assertEqual(started, [])
+        self.assertRegex(out.getvalue(), r"^uefi: no room for the other stick's copy: .* \(see .*/log\)\n$")
+
+    def test_tmp_gib_goes_with_other_stick(self):
+        r = subprocess.run([sys.executable, os.path.join(WT, "stick", "boot-test.py"), "x.img", "uefi", "--tmp-gib", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--tmp-gib goes with --other-stick", r.stderr)
 
     def test_a_command_gets_no_terminal_stdin(self):
         self.assertIn("</dev/null", load_boot_test().MANIFEST_FUNCTION)
@@ -1948,6 +1997,27 @@ class BootModes(unittest.TestCase):
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(bsd.returncode, 2, bsd.stderr)
 
+    def test_two_stick_copies_are_held_to_the_ram_gib_when_tmpdir_is_the_ram_dir(self):
+        ram = os.path.join(self.t, "ram")
+        os.makedirs(ram)
+        modes = ("bios", "uefi-2stick", "bios-2stick", "uefi-2stick-oldmenu")
+        for tmpdir, want in ((ram, True), (self.t, False)):
+            env = dict(os.environ, STUB="{}", STUB_LOG=self.log, TMPDIR=tmpdir)
+            r = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "--width", "2", "--ram", ram, "--ram-gib", "4.1",
+                                "linux", self.img, self.out] + list(modes), env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for m in modes:
+                out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
+                self.assertEqual("--tmp-gib" in out, want and m != "bios", (tmpdir, m, out))
+                if "--tmp-gib" in out:
+                    self.assertEqual(out[out.index("--tmp-gib") + 1], "4.1")
+        # No --ram-gib: nothing to hold them to.
+        env = dict(os.environ, STUB="{}", STUB_LOG=self.log, TMPDIR=ram)
+        r = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "--ram", ram, "linux", self.img, self.out, "uefi-2stick"],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--tmp-gib", rd(os.path.join(self.out, "boot-uefi-2stick.out")))
+
     def test_cdrom_modes_attach_the_image_as_a_cd(self):
         r = self.run_modes(modes=("cdrom", "cdrom-uefi"))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1975,6 +2045,64 @@ class BootModes(unittest.TestCase):
         self.assertEqual(p.wait(30), 143)
         self.assertEqual(sorted(l for l in rd(self.log).splitlines() if l.startswith("term")), ["term bios", "term uefi"])
         self.assertEqual(os.listdir(ram), [])
+
+
+class LanesSize(unittest.TestCase):
+    """stick/img-lanes.sh's size(): D GiB of RAM disk for a platform's lane (img-speed.md §9), with a
+    copy more of the test image for each of img-one.sh's 2-stick modes that run at once."""
+
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-lanes-size-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.here = os.path.join(self.t, "stick")
+        self.i = os.path.join(self.t, "images")
+        self.one = rd(os.path.join(WT, "stick", "img-one.sh"))
+        wr(os.path.join(self.here, "img-one.sh"), self.one)
+        # GNU stat's -Lc %s, wherever the test runs.
+        self.path = os.path.join(self.t, "path")
+        wr(os.path.join(self.path, "stat"), '#!/bin/sh\nfor a; do f=$a; done\nwc -c <"$f" | tr -d " "\n', 0o755)
+
+    def size(self, p):
+        fns = subprocess.run(["sed", "-n", "/^MEM=/p;/^WIDTH=/p;/^twostick() {/,/^}/p;/^size() {/,/^}/p",
+                              os.path.join(WT, "stick", "img-lanes.sh")], capture_output=True, text=True, check=True).stdout
+        self.assertIn("size() {", fns)
+        r = subprocess.run([BASH, "-c", f'set -uo pipefail; HERE={self.here}; I={self.i}\n{fns}\nsize {p}'],
+                           env=dict(os.environ, PATH=self.path + ":" + os.environ["PATH"]), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def image(self, p, size):
+        os.makedirs(os.path.join(self.i, p, "test"), exist_ok=True)
+        with open(os.path.join(self.i, p, "test", "t.img"), "wb") as f:
+            f.truncate(size)
+
+    def modes(self, line):
+        wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
+
+    def test_the_round_tests_the_two_stick_modes(self):
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick"$')
+        self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
+
+    def test_two_stick_copies_on_the_current_numbers(self):
+        self.image("linux", 1278279680)
+        wr(os.path.join(self.i, "linux", "peak-kib"), "1021400\n")
+        self.assertEqual(self.size("linux"), "4.1")      # 3 x 1.19 + 0.5 = 4.07; the peak's 1.32
+        self.modes("bios uefi uefi-secureboot cdrom")
+        self.assertEqual(self.size("linux"), "1.7")      # the image + 0.5, as before
+        self.modes("bios uefi-2stick cdrom")
+        self.assertEqual(self.size("linux"), "2.9")
+        self.modes("uefi-2stick bios-2stick uefi-secureboot-2stick uefi")
+        self.assertEqual(self.size("linux"), "4.1")      # two at once: WIDTH
+        wr(os.path.join(self.i, "linux", "peak-kib"), str(4 << 20) + "\n")
+        self.assertEqual(self.size("linux"), "4.7")      # a peak that measured them is larger
+
+    def test_no_peak_and_no_image(self):
+        self.assertEqual(self.size("linux"), "5.0")      # 1.6 GB counted: 3 x 1.49 + 0.5 = 4.97
+        self.modes("bios uefi")
+        self.assertEqual(self.size("linux"), "1.0")
+        self.assertEqual(self.size("netbsd"), "6.0")
+        self.image("netbsd", 400 << 20)
+        self.assertEqual(self.size("netbsd"), "6.0")     # the BSDs have no 2-stick modes
 
 
 class BootTestSignals(unittest.TestCase):

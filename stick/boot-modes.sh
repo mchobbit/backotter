@@ -23,7 +23,11 @@
 # boot the copy, which is removed at the end.  --sha256 HEX: the copy must have that
 # SHA-256.  --ram-gib G: the copy is made only when IMG + 0.5 GiB fits in what DIR has
 # left of G GiB.  Where no copy is made (no room, a failed copy, another SHA-256), the
-# modes boot IMG itself, as before, and OUT/boot-modes.txt says why.
+# modes boot IMG itself, as before, and OUT/boot-modes.txt says why.  That check is for
+# this copy alone: a 2-stick mode's second stick is copied into TMPDIR whether or not it
+# is made, and when TMPDIR is DIR, boot-test.py --tmp-gib G makes that copy only when it
+# fits in what DIR has left of G GiB then, else fails the mode before its guest starts.
+# (img-lanes.sh's G holds a copy for each 2-stick mode that runs at once.)
 #
 # --manifest FILE: the first MODE named also types PLATFORM/manifest.sh (FILE, JSON).  When
 # it wrote none (it failed before or during its checks), the next mode in order that
@@ -110,6 +114,10 @@ else
     note "image: $IMG itself"
 fi
 note "width: $WIDTH, modes: ${MODES[*]}"
+# The 2-stick modes' second sticks go to TMPDIR (boot-test.py): when that is DIR, they are
+# held to G too.
+TG=()
+[[ -n $RAM && -n $RAMGIB && $RAM -ef ${TMPDIR:-/tmp} ]] && TG=(--tmp-gib "$RAMGIB")
 
 # boot MODE LOG OUTFILE [--manifest FILE]: boot-test.py in the background (its PID in $!).
 boot() {
@@ -117,8 +125,8 @@ boot() {
     case $m in
     cdrom) media=cdrom mm=bios ;;
     cdrom-uefi) media=cdrom mm=uefi ;;
-    *-2stick) mm=${m%-2stick}; set -- --other-stick "$SRC" "$@" ;;
-    *-2stick-oldmenu) mm=${m%-2stick-oldmenu}; set -- --other-stick "$SRC" --no-esp-menu "$@" ;;
+    *-2stick) mm=${m%-2stick}; set -- --other-stick "$SRC" ${TG[@]+"${TG[@]}"} "$@" ;;
+    *-2stick-oldmenu) mm=${m%-2stick-oldmenu}; set -- --other-stick "$SRC" --no-esp-menu ${TG[@]+"${TG[@]}"} "$@" ;;
     esac
     python3 -B "$HERE/boot-test.py" "$SRC" "$mm" --platform "$P" --media "$media" --log "$log" "$@" >"$out" 2>&1 &
 }

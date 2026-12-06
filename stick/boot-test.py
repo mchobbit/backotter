@@ -3,7 +3,7 @@
 
 Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
-                     [--other-stick IMG2 [--no-esp-menu]]
+                     [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -37,6 +37,11 @@ PLATFORM/oldmenu-checks.sh replaces two-stick-checks.sh and the hostname and
 live-media checks: IMG2's menu (hostname=bkoothers) named no partition (no
 live-media=), and bko-stick-backup --dry-run refuses.  Under BIOS GRUB doesn't
 search, and the usual checks apply.
+
+Each such copy is made only when it fits in its file system's free space and,
+with --tmp-gib G (stick/boot-modes.sh gives it when TMPDIR is its reservation's
+RAM directory), in what TMPDIR has left of G GiB; else the mode fails at once,
+before QEMU starts, and says so, rather than fill a shared RAM disk.
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -250,11 +255,52 @@ def host_arch() -> str:
 OTHER_HOSTNAME = b"hostname=bkoothers "    # as long as "hostname=backotter "
 
 
-def other_copy(img: str, tmp: str, uefi: bool) -> str:
+class NoRoom(Exception):
+    """A copy for TMP that doesn't fit (room_for)."""
+
+
+def tmp_used(top: str) -> int:
+    """Bytes TOP holds, as du counts them: allocated blocks, a hard link once, this file
+    system only.  Files that go while it looks (another mode's) are skipped."""
+    seen, n = set(), 0
+    dev = os.lstat(top).st_dev
+    for root, dirs, files in os.walk(top):
+        for name in dirs + files:
+            try:
+                st = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            if st.st_dev != dev:
+                if name in dirs:
+                    dirs.remove(name)
+                continue
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                n += st.st_blocks * 512
+    return n
+
+
+def room_for(src: str, tmp: str, gib: float | None) -> None:
+    """Raises NoRoom unless a copy of SRC fits in TMP: in its file system's free space, and
+    with GIB, in what TMPDIR (TMP's parent: tempfile's directory) has left of GIB GiB."""
+    size = os.stat(src).st_size
+    st = os.statvfs(tmp)
+    free = st.f_bavail * st.f_frsize
+    if size > free:
+        raise NoRoom(f"{src} is {size} bytes, and {tmp}'s file system has {free} free")
+    if gib is not None:
+        top = os.path.dirname(os.path.abspath(tmp))
+        used = tmp_used(top)
+        if used + size > gib * 1073741824:
+            raise NoRoom(f"{src} is {size} bytes, and {top} holds {used} of its {gib:g} GiB")
+
+
+def other_copy(img: str, tmp: str, uefi: bool, gib: float | None = None) -> str:
     """IMG as the other stick, a copy in TMP: its own GPT GUIDs (sgdisk -G; sector 0, the
     hybrid MBR, put back), and its menu's "hostname=backotter " made OTHER_HOSTNAME, so
     that /proc/cmdline says whose menu GRUB booted.  UEFI: no EFI/ on its EFI partition,
     so that the firmware can't boot it."""
+    room_for(img, tmp, gib)
     o = os.path.join(tmp, "other.img")
     subprocess.run(["cp", "--sparse=always", img, o], check=True)
     with open(o, "r+b") as f:
@@ -285,9 +331,10 @@ def patch_bytes(f, old: bytes, new: bytes) -> int:
     return n
 
 
-def without_esp_menu(img: str, tmp: str) -> str:
+def without_esp_menu(img: str, tmp: str, gib: float | None = None) -> str:
     """A copy of IMG in TMP whose EFI partition (GPT partition 2) has no boot/grub: its
     GRUB then finds no prefix there and searches every disk for /.disk/info."""
+    room_for(img, tmp, gib)
     o = os.path.join(tmp, "booted.img")
     subprocess.run(["cp", "--sparse=always", img, o], check=True)
     delete_on_esp(o, "::/boot")
@@ -396,13 +443,17 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
 
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
         user: str, manifest: str | None = None, arch: str = "amd64",
-        other: str | None = None, no_esp_menu: bool = False) -> bool:
+        other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None) -> bool:
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
-        if other:
-            other = other_copy(other, tmp, uefi=mode != "bios")
-        if no_esp_menu:
-            img = without_esp_menu(img, tmp)
+        try:
+            if other:
+                other = other_copy(other, tmp, uefi=mode != "bios", gib=tmp_gib)
+            if no_esp_menu:
+                img = without_esp_menu(img, tmp, gib=tmp_gib)
+        except NoRoom as e:
+            print(f"{mode}: no room for the other stick's copy: {e} (see {log_path})")
+            return False
         proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch, other),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
@@ -590,6 +641,9 @@ def main() -> int:
                          "Linux finds first; then check that the system came up from IMG (Linux, USB)")
     ap.add_argument("--no-esp-menu", action="store_true",
                     help="with --other-stick: boot a copy of IMG without boot/grub on its EFI partition")
+    ap.add_argument("--tmp-gib", type=float, metavar="G",
+                    help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
+                         "of G GiB, else fail the mode before QEMU starts")
     args = ap.parse_args()
     # A stop (stick/boot-modes.sh's, or a job's) unwinds run(): its finally kills QEMU.  Once:
     # a second signal (the group's TERM after boot-modes.sh's) must not cut that finally short.
@@ -609,9 +663,12 @@ def main() -> int:
         ap.error("--other-stick is for the Linux image as a USB stick")
     if args.no_esp_menu and not args.other_stick:
         ap.error("--no-esp-menu goes with --other-stick")
+    if args.tmp_gib is not None and not args.other_stick:
+        ap.error("--tmp-gib goes with --other-stick")
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
-             args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu)
+             args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
+             tmp_gib=args.tmp_gib)
     return 0 if ok else 1
 
 

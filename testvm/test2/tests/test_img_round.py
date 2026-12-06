@@ -433,6 +433,14 @@ class Hosts(unittest.TestCase):
         r = plan(g, rows, opts={"full": {"illumos"}, "no_refresh": False})["platforms"]["illumos"]
         self.assertIn("is over its ceiling 3 6", r["able"]["czerny"])
 
+    def test_a_host_without_the_image_reserves_its_first_builds_figure(self):
+        g, rows, _ = fresh_world()
+        del g["czerny"]["facts"]["images"]["linux"]
+        g["czerny"]["facts"]["reserve_gib"] = {"linux": 5.0}   # img_round_facts.py: no test image, two 2-stick modes
+        g["czerny"]["probe"] = probe(ceiling=(4.0, 10.1))
+        r = plan(g, rows, opts={"full": {"linux"}, "no_refresh": False})["platforms"]["linux"]
+        self.assertIn("--reserve 5 10 is over its ceiling 4 10.1", r["able"]["czerny"])
+
     def test_every_unit_unplaceable_is_said(self):
         g, rows, _ = fresh_world()
         for h in BUILDERS:
@@ -524,6 +532,22 @@ class ReserveGib(unittest.TestCase):
         self.assertEqual(self.F.reserve_gib(d, "linux"), 4.7)
         self.assertEqual(self.F.reserve_gib(os.path.join(self.t, "netbsd"), "netbsd"), 6.0)
 
+    def test_two_stick_modes_add_a_copy_each_as_many_as_run_at_once(self):
+        d = os.path.join(self.t, "linux")
+        os.makedirs(os.path.join(d, "test"))
+        modes = ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-2stick", "bios-2stick"]
+        # No test image yet: counted as 1.6 GB, 3 x 1.49 + 0.5 = 4.97.
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 5.0)
+        with open(os.path.join(d, "test", "t.img"), "wb") as f:
+            f.truncate(1278279680)                      # the 2026-12 image, 1.19 GiB
+        TI.wr(os.path.join(d, "peak-kib"), "1021400\n")  # 1.1 x 0.97 + 0.25 = 1.32
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes[:4]), 1.7)
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 4.1)          # 3 x 1.19 + 0.5 = 4.07
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes[:5]), 2.9)      # one: 2 x 1.19 + 0.5 = 2.88
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes + ["uefi-secureboot-2stick"]), 4.1)  # width 2
+        TI.wr(os.path.join(d, "peak-kib"), str(4 << 20) + "\n")   # the copies measured: the peak's larger
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 4.7)
+
 
 class FactsScript(TI.EnvCase):
     """img_round_facts.py on a fixture host: what the planner reads, and it reads only."""
@@ -556,6 +580,11 @@ class FactsScript(TI.EnvCase):
         self.assertEqual((nb["done_exit"], nb["test_sha256"], nb["release_sha256"]),
                          (0, sha("test image\n"), sha("release image\n")))
         self.assertEqual(nb["reserve_gib"], 1.4)
+        self.assertEqual(f["reserve_gib"]["netbsd"], 1.4)
+        # No images/linux: its first build's figure, from img-one.sh's modes (two 2-stick ones).
+        self.assertNotIn("linux", f["images"])
+        two = sum("-2stick" in m for m in TI.II.modes_of(w)["linux"])
+        self.assertEqual(f["reserve_gib"]["linux"], {0: 1.0, 1: 3.5}.get(two, 5.0))
         self.assertNotIn("trees", nb["provenance"]["base"])
         self.assertEqual(f["images"]["haiku"]["why"], "no test image (a build moved it away)")
         self.assertEqual(f["sets"]["bko-bin"], sha("sums\n"))

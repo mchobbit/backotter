@@ -55,6 +55,10 @@
 # in test/.  With BKO_BOOT_RAM (a directory in the reservation's RAM disk) the
 # test image is first copied there and the modes boot the copy, when it fits in
 # BKO_BOOT_RAM_GIB and has test/SHA256SUMS' SHA-256; else the image itself.
+# Linux's uefi-2stick and bios-2stick boot it beside a second stick, a copy of
+# the image in TMPDIR (docs/design/ro-boot.md, "Two sticks"), which must fit in
+# what BKO_BOOT_RAM has left of BKO_BOOT_RAM_GIB when TMPDIR is that directory
+# (img-lanes.sh's D holds it), else the mode fails.
 #
 # Provenance (docs/design/img-speed.md §3, C7): the inputs' digests are taken
 # when the build starts (img_inputs.py digest; for FreeBSD once its builder is
@@ -80,7 +84,7 @@
 # build's own lock); BKO_IMG_RETAIN=0 skips it.
 set -u
 # The boot modes each image is tested in (img_inputs.py's tests digest reads these two lines).
-MODES_linux="bios uefi uefi-secureboot cdrom"
+MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick"
 MODES_other="bios uefi"
 REFRESH=""
 if [[ ${1:-} == --refresh-from ]]; then REFRESH=${2:-}; shift 2 || exit 2; fi

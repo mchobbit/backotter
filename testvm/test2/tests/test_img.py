@@ -25,8 +25,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 WT = os.path.dirname(os.path.dirname(T2))
 sys.path.insert(0, T2)
+sys.path.insert(0, HERE)
 
 from t2lib import hostjob, img, run as runmod, tool_img  # noqa: E402
+import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo)
 
 FX = os.path.join(HERE, "fixtures", "img")
 _SAVED, _TMP = {}, None
@@ -1429,6 +1431,7 @@ class ImgOne(unittest.TestCase):
         # The digests and the provenance (I1) are the real ones', and so is the boot runner (I6).
         for f in ("img_inputs.py", "img-inputs.tsv", "img-swap.tsv", "boot-modes.sh"):
             shutil.copy2(os.path.join(WT, "stick", f), os.path.join(self.s, f))
+        TI.stub_zoo(self.s)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
 
     def run_one(self, env=None):
@@ -1803,6 +1806,7 @@ class BootSh(unittest.TestCase):
         shutil.copy(os.path.join(T2, "img", "boot.sh"), os.path.join(self.root, "testvm", "test2", "img", "boot.sh"))
         os.makedirs(os.path.join(self.root, "stick"))
         shutil.copy(os.path.join(WT, "stick", "boot-modes.sh"), os.path.join(self.root, "stick", "boot-modes.sh"))
+        TI.stub_zoo(os.path.join(self.root, "stick"))
         wr(os.path.join(self.root, "stick", "boot-test.py"),
            "import json, sys\nprint(' '.join(sys.argv[1:]))\n"
            "if '--manifest' in sys.argv:\n    json.dump({'kernel': 'k'}, open(sys.argv[sys.argv.index('--manifest') + 1], 'w'))\n"
@@ -1878,6 +1882,7 @@ class BootModes(unittest.TestCase):
         self.s = os.path.join(self.t, "stick")
         os.makedirs(self.s)
         shutil.copy(os.path.join(WT, "stick", "boot-modes.sh"), os.path.join(self.s, "boot-modes.sh"))
+        TI.stub_zoo(self.s)
         wr(os.path.join(self.s, "boot-test.py"), self.STUB)
         self.img = os.path.join(self.t, "x.img")
         wr(self.img, "image bytes\n")

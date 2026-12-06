@@ -44,11 +44,30 @@ def wr(path, text, mode=None):
         os.chmod(path, mode)
 
 
+# stick/boot-modes.sh's zoo (docs/design/ro-boot-other.md, "Regression guard"): a stand-in for
+# testvm/vm-store's ensure of the pin's ro-boot-zoo@VID, which makes a folder as ensure does (empty
+# disks: the stub boot-test.py never opens them) and prints it.
+ZOO_VM_STORE = r"""#!/bin/sh
+[ "$1" = ensure ] || exit 2
+v=${2#ro-boot-zoo@}
+d=$(cd "$(dirname "$0")" && pwd)/zoo-$v
+mkdir -p "$d" && : >"$d/zoo.qcow2" && : >"$d/usbzoo.qcow2" && echo "{\"version\": \"$v\"}" >"$d/.vm-store.json"
+echo "$d"
+"""
+
+
+def stub_zoo(stick):
+    """The zoo boot-modes.sh in STICK attaches: the repo's pin there, a stub vm-store in ../testvm."""
+    shutil.copy2(os.path.join(STICK, "ro-boot-zoo.pin"), os.path.join(stick, "ro-boot-zoo.pin"))
+    wr(os.path.join(os.path.dirname(stick), "testvm", "vm-store"), ZOO_VM_STORE, 0o755)
+
+
 def copy_repo(dst):
-    """The repo's stick/ and testvm/vm-run under DST, as a host's copy has them."""
+    """The repo's stick/ and testvm/vm-run under DST, as a host's copy has them (and stub_zoo's vm-store)."""
     shutil.copytree(STICK, os.path.join(dst, "stick"), ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     os.makedirs(os.path.join(dst, "testvm"))
     shutil.copy2(os.path.join(WT, "testvm", "vm-run"), os.path.join(dst, "testvm", "vm-run"))
+    wr(os.path.join(dst, "testvm", "vm-store"), ZOO_VM_STORE, 0o755)
 
 
 def make_world(root, gen="ab" * 32):

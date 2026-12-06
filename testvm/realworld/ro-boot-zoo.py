@@ -46,6 +46,29 @@ Overlays are mapped (qemu-img map: written extents) at the shell, 60 s later
 and after power-off; then exported and compared with the seed: sha256 per
 partition and of the rest, 4 KiB blocks, superblock facts.  results.txt;
 exits 0 only if nothing changed for any platform but the Linux control.
+
+The regression guard (docs/design/ro-boot-other.md, "Regression guard";
+stick/zoo_guard.py) attaches this seed to every image boot test: the disk set
+ro-boot-zoo in the image store, pinned in stick/ro-boot-zoo.pin.  Only a
+change to LAYOUT or to a seeder needs a new seed.  Then, on Chopin (the only
+publisher), under cmp-run.sh --reserve:
+  1. ro-boot-zoo.py WORK --seed-only --img ... (every seeder's test image);
+     check seed-*.log, then keep seed.raw, usbzoo.raw and seed.json.
+  2. sha256sum seed.raw usbzoo.raw (the pin's provenance lines).
+  3. In a new dir outside vms/: qemu-img convert -f raw -O qcow2 -c -o
+     compression_type=zstd seed.raw zoo.qcow2 (and usbzoo.raw to
+     usbzoo.qcow2); qemu-img compare each raw with its qcow2; write
+     vm-run-options "--disk usbzoo.qcow2"; copy seed.json beside them.
+  4. testvm/vm-store publish --from DIR --diskset --no-relink ro-boot-zoo,
+     then testvm/vm-store push (--now outside its window).  publish prints
+     "ro-boot-zoo VID".  A new seed is an i VID of its own; latest doesn't
+     move to it by itself: add --set-latest.
+  5. In stick/ro-boot-zoo.pin: vid VID and the two sha256 lines; commit it.
+     The pin is an img-inputs.tsv tests input, so the next round boots every
+     image with the new seed; boot-modes.sh's ensure fetches it on each host.
+The mirror keeps one version per name (VM_STORE_KEEP), so once Bigfoot holds
+the new one the old VID is pruned on Chopin, and an old pin then fails ensure
+on a host that doesn't hold it already.
 """
 
 from __future__ import annotations

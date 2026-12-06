@@ -115,6 +115,7 @@ The test scripts' host table, `testvm/hosts.json` (testvm/HOSTS.md), gives these
 - `chain` runs from base to top. M1 writes only one-element chains.
 - **Disk names are kept exactly** (for example `freebsd15.qcow2` in `freebsd15-ufs`, `zroot-b.qcow2`), so `vm-run-options`' relative `--disk X` keeps working.
 - The manifest is never rewritten after publish.
+- **`kind`** (since 2026-12-06): absent for a guest, so every older manifest reads as one. `"diskset"` marks disks a test attaches to its own guests, never a guest of their own: `ro-boot-zoo`, the seeded disks stick/boot-modes.sh attaches to every image boot test (docs/design/ro-boot-other.md, "Regression guard"). `publish --from DIR --diskset NAME` writes it; a name keeps its kind (publish refuses the other). `ensure`, `fetch`, `push`, `verify`, gc and retention treat a disk set as any version; `link` refuses one, named or met by `--all` (exit 1, before any fetch of its objects); `relink-caches` leaves it out of its default list (saying so) and refuses it named; a disk set's publish never relinks; `status --farm` leaves it out (no row, no skew). `compress --all --stateless` may replace its objects with zstd forms like any state-less guest's: the disks' content, which is what a test reads through QEMU and `qemu-img`, stays the same.
 
 ### 1.6 The `latest` rule (decided at publish, under `.publish.lock`)
 
@@ -406,6 +407,7 @@ The M900s (cage, copland) run the test scripts unchanged on a `vms/` of links: `
 - **gc** keeps whatever the links use (rule f, §2.7): a linked guest is never evicted, and the version a re-point leaves behind ages out by its stamps. A cache's cap must hold every linked guest plus one new version.
 - **After a publish** run `link --all` on each cache host. Nothing schedules it yet.
 - **State-less guests** reach the caches once published: by name, or weekly with `publish --changed --stateless G,...` (opt-in, §1.6).
+- **Disk sets** (manifest `kind` `diskset`, §1.5) never reach `vms/`: link refuses one, and neither publish's relink nor `relink-caches` sends one to a host. A test gets one with `ensure NAME@VID`.
 - When the pins land, `link` stays for the hosts whose test scripts read `vms/` directly.
 
 ### 3.0a Chopin's full `vms/`: `share` (the cutover, 2026-11-30)

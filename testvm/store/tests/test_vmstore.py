@@ -4235,5 +4235,126 @@ class TestRetention(StoreTest):
         self.assertIn(f"r1@{v1}", out + err)
 
 
+# --- disk sets (manifest kind "diskset", section 1.5) ------------------------------------
+
+class TestDiskset(StoreTest):
+    """A test's disks published with --diskset: stored, pushed, ensured and gc'd as any version,
+    never linked into a vms/, never relinked, never in status --farm."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / "zoo-src"           # outside vms/: publish --from
+        self.src.mkdir()
+        make_disk(self.src / "zoo.qcow2", 701, snapshot=False)
+        make_disk(self.src / "usbzoo.qcow2", 702, snapshot=False)
+        (self.src / "vm-run-options").write_text("--disk usbzoo.qcow2\n")
+
+    def publish_zoo(self, *extra):
+        rc, out, err = self.run_vs("publish", "--from", str(self.src), "--diskset", "ro-boot-zoo", *extra)
+        self.assertEqual(rc, 0, err)
+        return out.split()[1]
+
+    def test_publish_marks_the_manifest_and_relinks_nothing(self):
+        self.guest("g1")
+        self.assertNotIn("kind", self.manifest(self.mirror, "g1") if self.run_vs("publish", "g1")[0] == 0 else {})
+        fake = FakeFarm({"m@cage.local": all_ok})
+        with mock.patch.object(vs, "run_lines", fake), \
+                mock.patch.dict(os.environ, {"VM_STORE_CACHE_HOSTS": "cage=m@cage.local"}):
+            rc, out, err = self.run_vs("publish", "--from", str(self.src), "--diskset", "ro-boot-zoo")
+        self.assertEqual(rc, 0, err)
+        vid = out.split()[1]
+        self.assertTrue(vid.startswith("i"), vid)
+        m = self.manifest(self.mirror, "ro-boot-zoo")
+        self.assertEqual((m["kind"], [d["name"] for d in m["disks"]]), ("diskset", ["zoo.qcow2", "usbzoo.qcow2"]))
+        self.assertEqual(fake.calls, [])               # a first version moves latest, yet no relink
+        self.assertIn("ro-boot-zoo: a disk set: no cache host links it", err)
+        self.assertEqual(vs.disksets(vs.Store(self.mirror, vs.Config(os.environ))), {"ro-boot-zoo"})
+        # Republishing the same disks: already there, and still no relink.
+        self.assertEqual(self.publish_zoo(), vid)
+
+    def test_diskset_goes_with_from_and_a_name_keeps_its_kind(self):
+        self.guest("g1")
+        self.assertEqual(self.run_vs("publish", "--diskset", "g1")[0], 2)
+        self.assertEqual(self.run_vs("publish", "g1")[0], 0)
+        rc, _, err = self.run_vs("publish", "--from", str(self.vms / "g1"), "--diskset", "g1")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("g1's latest is a guest, not a diskset", err)
+        self.publish_zoo()
+        rc, _, err = self.run_vs("publish", "--from", str(self.src), "ro-boot-zoo", "--set-latest")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("ro-boot-zoo's latest is a diskset, not a guest", err)
+
+    def test_old_manifests_read_as_guests(self):
+        self.assertEqual(vs.manifest_kind({"schema": 1}), "guest")
+        self.assertEqual(vs.manifest_kind({"schema": 1, "kind": "diskset"}), "diskset")
+        self.guest("g1")
+        self.run_vs("publish", "g1")
+        st = vs.Store(self.mirror, vs.Config(os.environ))
+        self.assertEqual((vs.latest_kind(st, "g1"), vs.latest_kind(st, "nosuch"), vs.disksets(st)),
+                         ("guest", "guest", set()))
+
+    def test_ensure_gives_the_folder_and_link_refuses(self):
+        vid = self.publish_zoo()
+        self.init_cache()
+        cwork = self.tmp / "cwork"
+        (cwork / "vms").mkdir(parents=True)
+        rc, out, err = self.run_vs("ensure", f"ro-boot-zoo@{vid}", root=self.cache)
+        self.assertEqual(rc, 0, err)
+        leaf = Path(out.strip())
+        self.assertEqual(sha(leaf / "zoo.qcow2"), sha(self.src / "zoo.qcow2"))
+        self.assertEqual(sha(leaf / "usbzoo.qcow2"), sha(self.src / "usbzoo.qcow2"))
+        with mock.patch.dict(os.environ, {"BKO_WORK": str(cwork)}):
+            for ref in ("ro-boot-zoo", f"ro-boot-zoo@{vid}"):
+                for dry in ((), ("--dry-run",)):
+                    rc, out, err = self.run_vs("link", ref, *dry, root=self.cache)
+                    self.assertEqual((rc, out), (1, ""), err)
+                    self.assertIn("ro-boot-zoo is a disk set (a test's disks, not a guest): link never puts it", err)
+            self.assertFalse(os.path.lexists(cwork / "vms" / "ro-boot-zoo"))
+            # A link made by hand (or by an older vm-store): link --all refuses it too.
+            (cwork / "vms" / "ro-boot-zoo").symlink_to(leaf)
+            rc, out, err = self.run_vs("link", "--all", root=self.cache)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("is a disk set", err)
+
+    def test_relink_skips_it_and_refuses_it_named(self):
+        self.guest("g1")
+        self.run_vs("publish", "g1")
+        self.publish_zoo()
+        fake = FakeFarm({"m@cage.local": all_ok})
+        FakeFarm.vids = {"g1": self.latest(self.mirror, "g1")}
+        with mock.patch.object(vs, "run_lines", fake), \
+                mock.patch.dict(os.environ, {"VM_STORE_CACHE_HOSTS": "cage=m@cage.local"}):
+            rc, out, err = self.run_vs("relink-caches")
+            self.assertEqual((rc, out.splitlines()), (0, ["cage: 1 linked"]), err)
+            self.assertEqual([c["args"]["guests"] for c in fake.calls], [["g1"]])
+            self.assertIn("skipping ro-boot-zoo: a disk set, not a guest (never linked)", err)
+            rc, out, err = self.run_vs("relink-caches", "ro-boot-zoo")
+            self.assertEqual(rc, 1, err)
+            self.assertIn("ro-boot-zoo: a disk set, not a guest: relink-caches never links it", err)
+            self.assertEqual(len(fake.calls), 1)
+
+    def test_status_farm_leaves_it_out(self):
+        self.guest("g1")
+        self.run_vs("publish", "g1")
+        self.publish_zoo()
+        hvms = self.tmp / "cage" / "vms"
+        hvms.mkdir(parents=True)
+        leaf = self.tmp / "croot" / "live" / "g1" / self.latest(self.mirror, "g1") / "g1"
+        leaf.mkdir(parents=True)
+        (leaf / ".vm-store.json").write_text(json.dumps({"version": self.latest(self.mirror, "g1")}))
+        (hvms / "g1").symlink_to(leaf)
+        orig = vs.remote_py
+
+        def fake(host, script, args, timeout=vs.REMOTE_TIMEOUT):
+            return orig(None, script, dict(args, vms=str(hvms)) if host else args, timeout)
+        with mock.patch.object(vs, "remote_py", fake), \
+                mock.patch.dict(os.environ, {"VM_STORE_CACHE_HOSTS": "cage=m@cage.local"}):
+            rc, out, err = self.run_vs("status", "--farm", "--json")
+        f = json.loads(out)
+        self.assertEqual((rc, f["skew"]), (0, 0), err)
+        self.assertNotIn("ro-boot-zoo", f["latest"])
+        self.assertNotIn("ro-boot-zoo", f["hosts"]["cage"]["guests"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 
 Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
-                     [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]]
+                     [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -43,6 +43,20 @@ with --tmp-gib G (stick/boot-modes.sh gives it when TMPDIR is its reservation's
 RAM directory), in what TMPDIR has left of G GiB; else the mode fails at once,
 before QEMU starts, and says so, rather than fill a shared RAM disk.
 
+--zoo DIR (stick/boot-modes.sh gives it to every mode: docs/design/ro-boot-other.md,
+"Regression guard") attaches ro-boot-zoo's seeded disks from DIR, the folder
+`vm-store ensure ro-boot-zoo@VID` prints: zoo.qcow2 on NVMe (serial BKOZOO) and
+usbzoo.qcow2 as a removable USB stick (BKOUSBZOO; under --media cdrom on a USB
+controller of its own, the CD still booting first), as testvm/realworld/ro-boot-zoo.py attached them, each
+through its own writethrough overlay in TMPDIR (stick/zoo_guard.py).  Once QEMU
+has exited, each written extent of an overlay is mapped to the partition (or the
+GPT and gaps) it falls in: any fails the mode, one "ro-boot-zoo: FAIL pN (GPT
+NAME) B blocks (...)" line each; else "ro-boot-zoo: ok".  The power-off: after
+the checks the guest is told to power off and QEMU gets 60 s to end; only then,
+or at once after a failed boot, a timeout or a stop, is QEMU killed.  Every
+write QEMU was given is in the overlay by then (writethrough); a write the guest
+still held in its own cache when QEMU was killed is not seen.
+
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
 manifest: testvm/test2/t2lib/img.py compares them with the last one).
@@ -76,6 +90,8 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import zoo_guard  # noqa: E402  (stick/zoo_guard.py, beside this script)
 PLATFORMS = ("linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku")
 OVMF = "/usr/share/OVMF"
 FIRMWARE = {
@@ -418,7 +434,10 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
         "-display", "none", "-serial", "stdio", "-monitor", "none",
     ]
     if media == "cdrom":
-        cmd += ["-drive", f"file={img},media=cdrom,readonly=on"]
+        # bootindex: the CD boots first, before any disk the caller adds (--zoo's NVMe disk
+        # has a protective MBR, which SeaBIOS would boot ahead of a CD with no bootindex).
+        cmd += ["-drive", f"if=none,id=cd,file={img},format=raw,media=cdrom,readonly=on",
+                "-device", "ide-cd,drive=cd,bootindex=1"]
     else:
         cmd += ["-device", USB_CONTROLLER.get(platform, "qemu-xhci") + ",id=usb" + (",addr=0x10" if other else "")]
         cmd += usb_sticks(img, other, tmp, uefi=mode != "bios")
@@ -443,7 +462,37 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
 
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
         user: str, manifest: str | None = None, arch: str = "amd64",
-        other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None) -> bool:
+        other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
+        zoo: str | None = None) -> bool:
+    """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
+    in a TMPDIR folder of their own; once QEMU has exited, their verdict."""
+    if not zoo:
+        return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib)
+    with tempfile.TemporaryDirectory() as ztmp:
+        try:
+            extra, ovl = zoo_guard.overlays(zoo, ztmp)
+        except (ValueError, OSError, subprocess.CalledProcessError) as e:
+            print(f"{mode}: ro-boot-zoo: FAIL: can't attach {zoo}: {e}")
+            return False
+        if media == "cdrom":
+            # No stick, so no USB controller: one for the zoo's USB stick.
+            extra = ["-device", ("qemu-xhci" if arch == "arm64" else USB_CONTROLLER.get(platform, "qemu-xhci"))
+                     + ",id=usb"] + extra
+        ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
+                  extra)
+        # QEMU has exited (boot() kills it if it hasn't): the overlays hold all it was given.
+        zoo_ok, lines = zoo_guard.verdict(ovl)
+        for line in lines:
+            print(line)
+        return ok and zoo_ok
+
+
+def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
+         user: str, manifest: str | None = None, arch: str = "amd64",
+         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
+         extra: list[str] = ()) -> bool:
+    """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
+    exited when it returns."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -454,7 +503,7 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
         except NoRoom as e:
             print(f"{mode}: no room for the other stick's copy: {e} (see {log_path})")
             return False
-        proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch, other),
+        proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch, other) + list(extra),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
         start = time.monotonic()
@@ -641,6 +690,9 @@ def main() -> int:
                          "Linux finds first; then check that the system came up from IMG (Linux, USB)")
     ap.add_argument("--no-esp-menu", action="store_true",
                     help="with --other-stick: boot a copy of IMG without boot/grub on its EFI partition")
+    ap.add_argument("--zoo", metavar="DIR",
+                    help="attach ro-boot-zoo's seeded disks (DIR: `vm-store ensure ro-boot-zoo@VID`'s folder) "
+                         "through overlays, and fail the mode if the boot wrote to them (stick/zoo_guard.py)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
                          "of G GiB, else fail the mode before QEMU starts")
@@ -668,7 +720,7 @@ def main() -> int:
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
              args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
-             tmp_gib=args.tmp_gib)
+             tmp_gib=args.tmp_gib, zoo=args.zoo)
     return 0 if ok else 1
 
 

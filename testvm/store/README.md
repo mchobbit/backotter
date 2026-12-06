@@ -254,6 +254,22 @@ hand on either role, saying what each kept version waits for.  Since every
 new zstd version is a full copy that shares no blocks with the one before,
 this is what stops the mirror from growing by a guest's size per publish.
 
+## Disk sets: a test's disks, not a guest
+
+`vm-store publish --from DIR --diskset NAME` stores DIR's disks (one boot
+`*.qcow2` and vm-run-options' `--disk` ones, as for a guest) as a version
+whose manifest says `"kind": "diskset"` (spec section 1.5).  The one disk set
+today is `ro-boot-zoo`, the seeded disks every image boot test attaches
+(stick/boot-modes.sh, docs/design/ro-boot-other.md, "Regression guard"; its
+VID is pinned in stick/ro-boot-zoo.pin).  A test gets it with `vm-store ensure
+ro-boot-zoo@VID`, whose folder it attaches through its own overlays; ensure,
+fetch, push, verify and gc treat it as any version, and a running test's
+overlays and QEMU keep its objects from gc.  It is never a guest: `link`
+refuses it (named, or a link `--all` meets), `relink-caches` leaves it out
+(and refuses it named), its publish relinks nothing, and `status --farm`
+shows no row for it.  Publish it with `--no-relink` too while any host's
+synced vm-store predates disk sets: an older relink would link it.
+
 ## The guest folder
 
 `ensure` prints `ROOT/live/GUEST/VID/GUEST/`: the disks as relative links to

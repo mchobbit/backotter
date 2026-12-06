@@ -869,6 +869,33 @@ def check_manifest(m: dict, guest: str, vid: str) -> None:
             raise StoreError(f"manifest {guest}@{vid} names a bad object {o!r}")
 
 
+# A version's manifest "kind" (section 1.5): absent for a guest (every manifest before it),
+# DISKSET for disks a test attaches to its own guests (ro-boot-zoo: stick/boot-modes.sh's
+# seeded disks), never a guest of their own: link refuses one, relink never sends one,
+# status --farm leaves one out.  ensure, fetch, push, verify and gc treat it as any version.
+DISKSET = "diskset"
+
+
+def manifest_kind(m: dict) -> str:
+    return m.get("kind") or "guest"
+
+
+def latest_kind(store: Store, guest: str) -> str:
+    """The kind of GUEST's latest version here ("guest" when it has none, or no manifest)."""
+    try:
+        cur = store.latest(guest)
+    except StoreError:
+        return "guest"
+    got = store.manifest(guest, cur[0]) if cur else None
+    return manifest_kind(got[0]) if got else "guest"
+
+
+def disksets(store: Store) -> set[str]:
+    """The names here whose latest version is a disk set."""
+    return {p.name for p in store.guests.iterdir() if p.is_dir() and latest_kind(store, p.name) == DISKSET} \
+        if store.guests.is_dir() else set()
+
+
 def parse_ref(ref: str) -> tuple[str, str | None]:
     guest, _, vid = ref.partition("@")
     if not GUEST_RE.fullmatch(guest):
@@ -1328,6 +1355,9 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
         raise Usage(f"not a guest name: {guest!r}")
     if not gdir.is_dir():
         raise StoreError(f"no such guest folder: {gdir}")
+    kind = DISKSET if getattr(a, "diskset", False) else "guest"
+    if store.latest(guest) and latest_kind(store, guest) != kind:
+        raise StoreError(f"{guest}'s latest is a {latest_kind(store, guest)}, not a {kind}: a name stays one kind")
     state = read_state(gdir)
     if a.expect_generation and (not state or not state["generation"].startswith(a.expect_generation)):
         raise StoreError(f"{guest}: generation {(state or {}).get('generation')} is not {a.expect_generation}")
@@ -1461,6 +1491,8 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
                         "file_size": os.path.getsize(copies[n]), "chain": [f"sha256-{sums[n]}.qcow2"],
                         "snapshots": infos[n]["snapshots"]} for n, r in disks],
              "files": files}
+        if kind == DISKSET:
+            m["kind"] = DISKSET
         for d in m["disks"]:
             if d["name"] in src_sums:
                 d["encoding"] = {"form": FORM, "from_sha256": src_sums[d["name"]],
@@ -1492,6 +1524,8 @@ def cmd_publish(cfg: Config, a) -> int:
         raise Usage("--changed takes no GUEST or --from")
     if a.from_dir and len(a.guests) > 1:
         raise Usage("--from takes one GUEST")
+    if getattr(a, "diskset", False) and not a.from_dir:
+        raise Usage("--diskset goes with --from")
     stateless = [g for v in a.stateless for g in v.replace(",", " ").split()]
     if stateless and not a.changed:
         raise Usage("--stateless goes with --changed (publish GUEST publishes a state-less guest by name)")
@@ -1554,6 +1588,9 @@ def cmd_publish(cfg: Config, a) -> int:
     # The caches follow: each cache host links the guests whose latest moved, while push
     # (if asked) runs; publish's own locks are released by now.
     moved = [g for g in names if latest_vid(store, g) not in (None, before[g])]
+    for g in [g for g in moved if latest_kind(store, g) == DISKSET]:
+        say(f"{g}: a disk set: no cache host links it")
+        moved.remove(g)
     remotes, box, bg = Remotes(), {}, None
     if moved and not a.no_relink and not a.dry_run:
         def relink_bg() -> None:
@@ -2320,6 +2357,12 @@ def link_one(cfg: Config, store: Store, ref: str, offline: bool, dry: bool) -> s
                        + "; link it later")
 
     cur = current()                            # before fetching anything
+    srcs = [] if offline else [s for s in cfg.sources if not (s.host is None and os.path.realpath(s.path)
+                                                               == os.path.realpath(store.root))]
+    vid, sha = (want, None) if want else resolve_latest(store, guest, srcs, offline)[:2]
+    if manifest_kind(resolve_manifest(store, guest, vid, sha, srcs)[0]) == DISKSET:
+        raise StoreError(f"{guest} is a disk set (a test's disks, not a guest): link never puts it in "
+                         f"{cfg.vms}; `vm-store ensure {guest}@{vid}` gives its folder")
     if dry:
         if want is None:
             srcs = [] if offline else [s for s in cfg.sources if not (s.host is None and os.path.realpath(s.path)
@@ -3856,7 +3899,13 @@ def cmd_relink_caches(cfg: Config, a) -> int:
     missing = [g for g in a.guests if g not in pub]
     if missing:
         raise StoreError(f"not published here: {' '.join(missing)}")
-    guests = list(dict.fromkeys(a.guests)) or sorted(pub)
+    ds = disksets(store)
+    named_ds = [g for g in dict.fromkeys(a.guests) if g in ds]
+    if named_ds:
+        raise StoreError(f"{' '.join(named_ds)}: a disk set, not a guest: relink-caches never links it")
+    if ds and not a.guests:
+        say(f"skipping {' '.join(sorted(ds))}: a disk set, not a guest (never linked)")
+    guests = list(dict.fromkeys(a.guests)) or sorted(g for g in pub if g not in ds)
     if not hosts or not guests:
         say("no cache hosts" if not hosts else "no guest is published here")
         if a.json:
@@ -3957,7 +4006,8 @@ def mirror_cell(e: dict, latest: str) -> str:
 
 
 def farm(cfg: Config, store: Store, hosts: list[tuple[str, str]]) -> dict:
-    pub = published(store)
+    ds = disksets(store)                       # a disk set is never in vms/: no cell, no skew
+    pub = {g: v for g, v in published(store).items() if g not in ds}
     guests = sorted(pub)
     looks: dict[str, dict] = {}
 
@@ -4954,6 +5004,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--stateless", action="append", default=[], metavar="GUEST[,GUEST...]")
     s.add_argument("--no-relink", action="store_true", help="don't relink the cache hosts to what moved")
+    s.add_argument("--diskset", action="store_true",
+                   help="with --from: a test's disks, not a guest (manifest kind diskset: never linked into vms/)")
     s = sub.add_parser("push", help="send Bigfoot what it lacks (Chopin)")
     s.add_argument("--now", action="store_true")
     s.add_argument("--dry-run", action="store_true")

@@ -2,7 +2,7 @@
 # The boot tests of one image, its modes side by side (docs/design/img-speed.md §9, D8):
 #
 #   boot-modes.sh [--width N] [--ram DIR] [--ram-gib G] [--sha256 HEX] [--manifest FILE]
-#                 PLATFORM IMG OUT MODE...
+#                 [--no-zoo] PLATFORM IMG OUT MODE...
 #
 # MODE: bios, uefi, uefi-secureboot, cdrom (BIOS, the image as a CD, as a BMC's virtual
 # media may attach it), or cdrom-uefi (the same under UEFI); bios-2stick, uefi-2stick and
@@ -34,14 +34,31 @@
 # completed its checks in the batch is booted once more, alone, with --manifest, into
 # OUT/manifest-MODE.log and OUT/manifest-MODE.out: the verdicts stay the batch's.
 #
+# The zoo (docs/design/ro-boot-other.md, "Regression guard"): every mode boots with
+# ro-boot-zoo's seeded disks attached, a 4 GiB GPT disk of six OSes' volumes, several
+# dirty, on NVMe (serial BKOZOO) and a 256 MiB BFS disk as a USB stick (BKOUSBZOO).  This
+# script runs `testvm/vm-store ensure ro-boot-zoo@VID` once (VID: stick/ro-boot-zoo.pin;
+# the testvm/ beside stick/, else BKO_WORK's) and passes its folder to each mode's
+# boot-test.py --zoo, which boots the disks behind overlays in TMPDIR and fails the mode,
+# with a "ro-boot-zoo: FAIL pN (NAME) ..." line in OUT/boot-MODE.out, when the boot wrote
+# to them; else that file says "ro-boot-zoo: ok".  It sees every write QEMU got: boot-test.py
+# powers the guest off after its checks and waits up to 60 s for QEMU to end, and kills QEMU
+# only when that wait runs out, or at once after a failed boot, a timeout or a stop; a write
+# the guest still held in its own cache then is never seen.  When ensure fails, or its folder
+# isn't the pin's VID, the modes boot without the zoo and every one fails, with a line in
+# OUT/boot-modes.txt and each OUT/boot-MODE.out saying why.  --no-zoo (by hand only;
+# img-one.sh never gives it) attaches nothing.  amd64 only: on an arm64 host (Bigfoot, which
+# holds no image store) the zoo isn't attached, and OUT/boot-modes.txt says so.
+#
 # OUT/boot-modes.txt: the width, what was booted, each mode's start, end and rc.  A stop
 # (TERM, INT, HUP) stops the modes' boot-test.py (each powers its QEMU off) and removes the
 # copy.  Exit 0 when every mode passed, 1 when one failed, 2 on bad usage.
 set -u
 HERE=$(dirname "$(realpath "$0")")
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-WIDTH=1 RAM="" RAMGIB="" SUM="" MF=""
+WIDTH=1 RAM="" RAMGIB="" SUM="" MF="" ZOO=1
 while [[ ${1:-} == --* ]]; do
+    if [[ $1 == --no-zoo ]]; then ZOO=""; shift; continue; fi
     [[ $# -ge 2 ]] || usage
     case $1 in
     --width) WIDTH=$2 ;;
@@ -114,6 +131,30 @@ else
     note "image: $IMG itself"
 fi
 note "width: $WIDTH, modes: ${MODES[*]}"
+# The zoo: its folder (ZDIR) for every mode, or why there is none (ZFAIL: every mode fails).
+ZDIR="" ZFAIL=""
+if [[ -z $ZOO ]]; then
+    note "zoo: none (--no-zoo)"
+elif [[ $(uname -m) == aarch64 || $(uname -m) == arm64 ]]; then
+    note "zoo: none: an arm64 host (the guard is amd64 only: no image store here)"
+else
+    pin=$HERE/ro-boot-zoo.pin
+    vid=$(awk '$1 == "vid" { print $2 }' "$pin" 2>/dev/null)
+    vs=$HERE/../testvm/vm-store
+    [[ -x $vs ]] || vs=${BKO_WORK:-$HOME/backotter-work}/testvm/vm-store
+    if [[ ! $vid =~ ^i[0-9a-f]{16}$ ]]; then
+        ZFAIL="no VID in $pin"
+    elif ! out=$("$vs" ensure "ro-boot-zoo@$vid" 2>"$OUT/zoo-ensure.err"); then
+        ZFAIL="vm-store ensure ro-boot-zoo@$vid failed: $(tail -n 1 "$OUT/zoo-ensure.err")"
+    elif [[ $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("version"))' \
+                  "$out/.vm-store.json" 2>/dev/null) != "$vid" || ! -f $out/zoo.qcow2 || ! -f $out/usbzoo.qcow2 ]]; then
+        ZFAIL="$out is not ro-boot-zoo@$vid (the pin) with zoo.qcow2 and usbzoo.qcow2"
+    else
+        ZDIR=$out
+        note "zoo: ro-boot-zoo@$vid, $ZDIR"
+    fi
+    [[ -z $ZFAIL ]] || note "zoo: FAIL: $ZFAIL; the modes boot without it, and every one fails"
+fi
 # The 2-stick modes' second sticks go to TMPDIR (boot-test.py): when that is DIR, they are
 # held to G too.
 TG=()
@@ -128,6 +169,7 @@ boot() {
     *-2stick) mm=${m%-2stick}; set -- --other-stick "$SRC" ${TG[@]+"${TG[@]}"} "$@" ;;
     *-2stick-oldmenu) mm=${m%-2stick-oldmenu}; set -- --other-stick "$SRC" --no-esp-menu ${TG[@]+"${TG[@]}"} "$@" ;;
     esac
+    [[ -z $ZDIR ]] || set -- --zoo "$ZDIR" "$@"
     python3 -B "$HERE/boot-test.py" "$SRC" "$mm" --platform "$P" --media "$media" --log "$log" "$@" >"$out" 2>&1 &
 }
 # reap: each finished mode's rc, into OUT/boot-MODE.rc.  Echoes how many still run.
@@ -170,6 +212,12 @@ if [[ -n $MF && ! -s $MF ]]; then
     done
 fi
 [[ -z $copy ]] || rm -f -- "$copy"
+if [[ -n $ZFAIL ]]; then
+    for m in "${MODES[@]}"; do
+        echo "ro-boot-zoo: FAIL: not attached: $ZFAIL" >>"$OUT/boot-$m.out"
+        [[ $(cat "$OUT/boot-$m.rc" 2>/dev/null) != 0 ]] || echo 1 >"$OUT/boot-$m.rc"
+    done
+fi
 fails=0
 for m in "${MODES[@]}"; do
     [[ $(cat "$OUT/boot-$m.rc" 2>/dev/null) == 0 ]] || fails=$((fails + 1))

@@ -3,7 +3,8 @@
 Status: approved by the user 2026-12-06 ("Approve as drafted").  Built and
 tested the same day for FreeBSD, Haiku and NetBSD (see "As built").  OpenBSD,
 first left as an exception, was then patched too, at the user's request, and
-built and tested the same day ("OpenBSD").
+built and tested the same day ("OpenBSD").  The regression guard is built
+too ("Regression guard").
 
 ro-boot.md gave the Linux image this guarantee and listed suspects for the
 others from reading their builds.  This note measures them, then proposes the
@@ -332,19 +333,71 @@ No `images/` set was touched.
 The runs are on Chopin under `~/backotter-work/ro-fix-openbsd-wt/` and
 `/bkoscratch/holttest1d/rofixobsd/`.
 
-## Regression guard (proposed, for every image round)
+## Regression guard (built 2026-12-06)
 
-- **The seed as a rebuild input.**  `seed.raw.zst` and `usbzoo.raw.zst` are
-  listed with their sha256 in `img-inputs.tsv` and stored with the other
-  rebuild inputs on Bigfoot.  They are made again only when the zoo's layout
-  changes, by `ro-boot-zoo.py --seed-only`.
-- **boot-modes.sh attaches the zoo.**  It unpacks the seed once per round
-  into the RAM copy, read-only.  boot-test.py then attaches it to every
-  mode of every platform, through qcow2 overlays.  After the power-off, a
-  mode fails when its overlays hold any write (`qemu-img map`, depth 0),
-  naming the partition.  The overlay catches every write, including bytes
-  rewritten unchanged, so the round needs no full sha256.
-- **Haiku's prep boot** costs a boot each round.  So the round checks
-  `ro-boot-mount-server` instead, and the zoo boot catches the rest.
-- **Cost:** about a minute per round to unpack the seed, and a 4 GiB
-  sparse disk shared by every guest.  The overlays stay a few MB.
+The user approved it ("Build the guard").  As proposed, with these changes.
+
+**The seed is a disk set in the image store**, not a rebuild input listed in
+`img-inputs.tsv` (that file lists stick/ files only).
+
+- `ro-boot-zoo` holds `zoo.qcow2` and `usbzoo.qcow2`, converted from the
+  measured seed (`qemu-img compare` equal).  It was published on Chopin
+  with `vm-store publish --from DIR --diskset --no-relink` and pushed to
+  Bigfoot.
+- `stick/ro-boot-zoo.pin` names its version (`i9250496601aab0c0`) and the
+  raw seeds' sha256.  The pin and the new `stick/zoo_guard.py` are tests
+  inputs: the guard forces no rebuild.  ro-boot-zoo.py's docstring says how
+  to publish a new seed and change the pin.
+- **vm-store gained a manifest `kind`, `diskset`** (image-store.md §1.5).
+  Without it, relink-caches would have linked the zoo into every cache
+  host's `vms/`, and the guest audit would have booted it.  `link` refuses a
+  disk set, relink never sends one, and `status --farm` leaves it out.
+  ensure, fetch, push, verify and gc treat it as any version.
+
+**boot-modes.sh attaches it, through boot-test.py `--zoo`.**
+
+- boot-modes.sh runs `vm-store ensure ro-boot-zoo@VID` once.  No unpacking:
+  each mode's overlays (qcow2, 4 KiB clusters, writethrough, in TMPDIR) are
+  backed by the store's read-only objects.
+- The disks: NVMe serial BKOZOO, and a removable usb-storage stick
+  BKOUSBZOO (on a controller of its own in the cdrom modes).  That is every
+  mode img-one.sh runs, on every platform.
+- Once QEMU has exited, each overlay's depth-0 extents are mapped to the
+  zoo's GPT partitions.  A write fails the mode with a line like
+  `ro-boot-zoo: FAIL p17 (zoo-fb-graid-a) 2 blocks (...)`; else
+  `ro-boot-zoo: ok`.
+- boot-test.py powers the guest off after its checks and gives QEMU 60 s to
+  end.  It kills QEMU at once only after a failed boot, a timeout or a stop.
+  A write the guest still held in its own cache at a kill is not seen.
+- A failed ensure, or a folder that isn't the pin's version, fails every
+  mode with a line saying why.  `--no-zoo` is for runs by hand;
+  img-one.sh is unchanged.
+- **A bug the guard found in boot-test.py:** with the zoo attached, SeaBIOS
+  booted the NVMe disk's protective MBR ahead of the CD, which had no
+  bootindex.  The cdrom modes now attach the CD as `ide-cd` with
+  `bootindex=1`.
+- amd64 only: on an arm64 host boot-modes.txt says the zoo wasn't attached.
+
+**Haiku's prep boot** is not in the round: `ro-boot-mount-server` checks the
+switches, and the zoo boot catches the rest.
+
+Proof, on the farm, every mode img-one.sh runs:
+
+| Images | Result |
+|---|---|
+| From HEAD 0d677229 (Linux, FreeBSD, Haiku built privately; NetBSD and OpenBSD from the fix runs; DragonFly and illumos from dev.20261201) | every mode `ro-boot-zoo: ok`, overlays about 44 KiB |
+| dev.20261201 Linux | FAIL p1, p2, p4–p9 (bios, uefi, uefi-secureboot, both 2-stick modes, cdrom, cdrom-uefi) |
+| dev.20261201 FreeBSD | FAIL p17 2 blocks, p18 8194 blocks |
+| dev.20261201 NetBSD | FAIL p22, p23, 1 block each at +0x4000 |
+| dev.20261201 OpenBSD | FAIL p24, 24 blocks |
+
+- **Linux cdrom on the new image:** rc 1, with or without the zoo (its zoo
+  verdict is ok).  casper says "Unable to find a medium containing a live
+  file system".  The cause is a7051321 (GRUB's `live-media=` names the
+  stick's PARTUUID, which a CD doesn't have), not the guard.  It needs its
+  own fix before the next round.
+- **Cost:** 0–3 s a mode (e.g. FreeBSD bios 46 s against 44 s), and 44 KiB
+  of overlays per clean mode, up to 133 MiB when an old Linux image writes.
+- **Tests:** testvm/store's unit tests (202 run, OK); img_inputs.py's lint;
+  test2's `test_img*` (8 failures, the same before this change).
+- The runs are on the farm hosts under `~/backotter-work/ro-guard-wt/`.

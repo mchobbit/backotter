@@ -1,6 +1,6 @@
 # Starting the stick backup at boot
 
-Status: draft 2026-12-06, for the user's decisions D1-D5 below.  Builds on
+Status: approved 2026-12-06 by the user with every recommendation (D1-D5).  Builds on
 `bko-stick-backup` (stick-backup.md, built, shipped in round-20261206,
 proven on the Thinkpad); changes only how it is started.
 

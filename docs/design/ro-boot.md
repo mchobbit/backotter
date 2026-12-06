@@ -541,6 +541,35 @@ Czerny, logs in `~/backotter-work/cdfix-wt/logs/` there:
 - The casper half alone (GRUB's CD test taken out, Czerny `norule-*`):
   the CD gets `live-media=` and still reaches login, in 50 s (30 tries),
   and only `cd-unpinned` fails.
+
+### On real hardware (2026-12-06)
+
+The Thinkpad (Lenovo A100, UEFI, Secure Boot off) with the round-20261206
+image on a SanDisk 128 GB stick (after its first bko-stick-backup run, so
+with its own GUIDs) and the BackShot1 stick (a PNY 64 GB, dev.20261201,
+before this fix) both plugged in.  Logs on mybig512,
+`backshot1/stick-backup-r/20261206-071817/twostick-*`.
+
+- Booted by the firmware's entry for the SanDisk's ESP: GRUB read the
+  ESP's grub.cfg with `$root` `hd0,gpt2`, `$prefix` `(hd0,gpt2)/boot/grub`
+  and `$cmdpath` empty (a temporary menu put them on the kernel's command
+  line), saw both sticks' partition 1 (hd0 the SanDisk, hd1 the PNY), and
+  pinned `live-media=` to the SanDisk's partition 1.  bko-stick-backup found
+  the stick from the pin, left the PNY and mybig512 alone, and added a
+  snapshot: PASS.
+- The firmware's one-time boot is not to be trusted with a second stick:
+  at power-on it made its own "UEFI: <device>, Partition 2" entries for the
+  plugged-in sticks and dropped the entry `efibootmgr -C` had made for the
+  SanDisk, and BootNext's number then named the PNY's.  So the PNY's old
+  GRUB ran, searched, found the SanDisk's menu first, and booted it with no
+  `live-media=`.  casper's per-build UUID still took the SanDisk's
+  squashfs, and the guard refused: "another BackOtter stick is plugged in
+  ... Unplug the other one", nothing written.  The covered case "an old
+  stick booted whose GRUB lands on the new stick's menu", on hardware.
+  After a stick's first run (`sgdisk -G`) the entry made before it is stale
+  too; read the entry number from `efibootmgr -v` by the ESP's PARTUUID
+  just before setting BootNext.
+
 ## Other images (survey only)
 
 Since measured, and fixed for FreeBSD, Haiku, NetBSD and OpenBSD:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup in QEMU: cases Q1-Q19 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup in QEMU: cases Q1-Q20 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed]
@@ -38,6 +38,12 @@ and every run is driven over SSH with --password-file in the stick's RAM.
       GUIDs), the other not: each, booted beside the other, backs up to
       itself (the grown one beside the other both ungrown and grown), the
       boot's live-media= names its partition 1, and the other holds no writes
+  Q20 a used stick with the image written over it again, the image's tail over
+      the old partition 4's first superblock (zeros added up to it when this
+      image's tail stops short): refused, naming the superblock's mirror; the
+      copy-off command it prints, run as printed, copies the repository onto
+      another disk, where it checks clean (--read-data); nothing written to the
+      stick; --wipe-old-backups passes
 
 In Q16-Q19 both sticks are on USB, the other on the port before the booted
 one's, with boot index 3 (so that OVMF connects it, and GRUB sees it); which
@@ -91,7 +97,7 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "User
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
 ALL = ["Q6", "Q7", "Q5", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12",
-       "Q15", "Q10"]
+       "Q20", "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The stick's device, its regions the tool may write, and their hashes.
 STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
@@ -542,7 +548,7 @@ def main() -> int:
         os.remove(foreign)
         qimg("convert", "-O", "qcow2", raw, f"{w}/stick-base.qcow2")
         qimg("resize", "-q", f"{w}/stick-base.qcow2", "256G")
-        # Kept: Q12 writes the image over a used stick again.
+        # Kept: Q12 and Q20 write the image over a used stick again.
     # Q17's and Q18's other sticks: OLD_IMG's booted (an SSH key on it), IMG2's not.
     for c, img, base, key in (("Q17", a.old_img, "old-base.qcow2", True), ("Q18", a.other_img, "other-base.qcow2", False)):
         if c in cases and not os.path.exists(f"{w}/{base}"):
@@ -722,11 +728,11 @@ def main() -> int:
         restored_boot(a, res, "Q4", blank)
     jan.done(("Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4"), "stick.qcow2", "q4-*.qcow2")
 
-    for c, fn in (("Q11", q11), ("Q12", q12), ("Q15", q15), ("Q10", q10)):
+    for c, fn in (("Q11", q11), ("Q12", q12), ("Q20", q20), ("Q15", q15), ("Q10", q10)):
         if case(c):
             fn(a, res, guest)
             jan.done((c,), f"{c.lower()}-*.qcow2")
-        if c == "Q12":
+        if c == "Q20":
             # Q15's and Q10's sticks are made over q10-base.
             jan.bases_done("stick-base.qcow2", "stick.raw", "image-sector0")
         elif c == "Q10":
@@ -879,6 +885,81 @@ def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.inject()
         out = first_run(vm, res, "Q12", "--wipe-old-backups", "--wipe-old-backups")
         res.check("Q12", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
+    finally:
+        vm.stop()
+
+
+def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """A used stick with the image written over it again, over the old partition
+    4's first superblock: the 2026-12-06 image's tail (xorriso's padding and the
+    backup GPT) runs 0.19 MiB past the MiB where partition 4 starts, so it takes
+    the superblock 64 KiB in, and only its mirror (64 MiB in) is left.  Refused,
+    naming the mirror; the copy-off command the refusal prints copies the
+    repository onto another disk, where it checks clean; nothing written to the
+    stick; --wipe-old-backups passes."""
+    w = a.work
+    used = overlay(f"{w}/q20-used.qcow2", f"{w}/stick-base.qcow2")
+    internal = overlay(f"{w}/q20-internal.qcow2", guest)
+    vm = VM(a, "Q20-first", [usb("stick", used), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        first_run(vm, res, "Q20", "the stick's first run")
+    finally:
+        vm.stop()
+    raw = f"{w}/stick.raw"
+    size = os.path.getsize(raw)
+    sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+    j = json.loads(subprocess.run([sfdisk, "-J", raw], capture_output=True, text=True, check=True).stdout)
+    end = max(p["start"] + p["size"] for p in j["partitiontable"]["partitions"]) * 512
+    p4 = (end + (1 << 20) - 1) >> 20 << 20
+    sb_end = p4 + (64 << 10) + 4096
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {raw} 0 {size}", used], check=True, capture_output=True)
+    if size < sb_end:
+        subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -z {size} {sb_end - size}", used], check=True, capture_output=True)
+    log(f"   the image ({size} bytes) written over the used stick; partition 4 was at {p4}, its first superblock ends at "
+        f"{sb_end}: " + (f"zeros from {size} to there" if size < sb_end else "the image's tail covers it"))
+    stick = overlay(f"{w}/q20-stick.qcow2", used)
+    data = f"{w}/q20-data.qcow2"
+    qimg("create", "-q", "-f", "qcow2", data, "16G")
+    vm = VM(a, "Q20", [usb("stick", stick), nvme(internal), nvme2(data)])
+    try:
+        res.check("Q20", vm.wait_ssh(), "the rewritten stick boots")
+        vm.inject()
+        r = vm.root(STICK_DEV + "; sfdisk -d $s | grep -c '^/dev'; blkid -p -O " + str(p4) + " $s; echo blkid=$?")
+        res.check("Q20", r.stdout.split()[:1] == ["3"] and "blkid=2" in r.stdout,
+                  f"the rewritten stick's GPT has 3 partitions, and blkid finds nothing where partition 4 was ({r.stdout.split()})")
+        before = vm.root(FINGERPRINT).stdout
+        rc, out = vm.tool("Q20", "--password-file /run/sbk-pw")
+        res.check("Q20", rc == 1 and "OLD BACKUPS ARE STILL ON THE STICK" in out and "superblock's mirror" in out
+                  and "--wipe-old-backups" in out and f"at byte {p4}," in out,
+                  f"refused, naming the old backups at byte {p4} and the superblock's mirror, exit {rc}")
+        res.check("Q20", "Nothing was written" in out, "says nothing was written")
+        m = re.search(r"To copy its files off first \(this writes nothing to the stick\): (.+?) DIR, with DIR", out)
+        res.check("Q20", m is not None, "the refusal gives a copy-off command")
+        if m:
+            log(f"   the copy-off command: {m.group(1)} DIR")
+            r = vm.root("set -u; d=/dev/$(lsblk -dnro SERIAL,NAME | awk '$1 == \"BKODATA\" { print $2 }'); "
+                        "mkfs.ext4 -q $d && mkdir -p /mnt/q20 && mount $d /mnt/q20 || exit 9; "
+                        + re.sub(r"\bDIR\b", "/mnt/q20/copy", m.group(1)) + " /mnt/q20/copy; echo restore=$?; losetup -d $l; "
+                        "M=$(ls -d /mnt/q20/copy/backups/machines/*/repo | head -n 1); du -sh $M; "
+                        "rustic-bko -r $M --password-file /run/sbk-pw --no-cache --no-progress snapshots; "
+                        "rustic-bko -r $M --password-file /run/sbk-pw --no-cache --no-progress check --read-data; echo check=$?; "
+                        "umount /mnt/q20", 3600)
+            with open(f"{w}/Q20.out", "a") as f:
+                f.write("### the copy-off command, then rustic-bko check --read-data of the copy\n" + r.stdout + r.stderr + "\n")
+            res.check("Q20", "restore=0" in r.stdout and "check=0" in r.stdout and re.search(r"^1 snapshot", r.stdout, re.M) is not None,
+                      "the copy-off command copies the repository: one snapshot, check --read-data exit 0")
+        res.check("Q20", vm.root(FINGERPRINT).stdout == before, "nothing written to the stick, by the run or the copy (sha256)")
+    finally:
+        vm.stop()
+    res.check("Q20", own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
+    vm = VM(a, "Q20-wipe", [usb("stick", stick), nvme(internal)])
+    try:
+        vm.wait_ssh()
+        vm.inject()
+        out = first_run(vm, res, "Q20", "--wipe-old-backups", "--wipe-old-backups")
+        res.check("Q20", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
     finally:
         vm.stop()
 

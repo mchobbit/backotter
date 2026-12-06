@@ -137,6 +137,17 @@ backup header sits at the end of the image, not of the stick.
   written; if it is a btrfs labelled `BKOBACKUP` the message says the old
   backups are still on the stick and how to mount them read-only.
   `--wipe-old-backups`, named on the confirm screen, is the only way past.
+  The probe also finds a btrfs by a superblock mirror alone (64 MiB or
+  256 GiB in, its bytenr checked), from 64 MiB before that offset on.
+  That is the usual re-flash: the 2026-12-06 image's tail (padding, backup
+  GPT) runs 0.19 MiB past partition 4's start, over the first superblock,
+  and on the real stick the probe missed it.  The message then says so and
+  gives a copy-off that writes nothing to the stick (a read-only mount
+  can't work: the kernel reads only the first superblock):
+  `mkdir -p DIR && l=$(losetup -r -f --show -o OFFSET /dev/sdX) &&
+  btrfs restore -u 1 $l DIR`, DIR on another disk with the old btrfs's used
+  bytes free (Q20 runs it; btrfs restore needs DIR to exist).
+  `--wipe-old-backups` still formats over it, with `mkfs.btrfs -f`.
 - Before the first write: `sgdisk`, `partx`, `mkfs.btrfs` and `btrfs` (and
   the other tools it calls) must all be there.
 - Before writing: `sgdisk --backup` of the table and a copy of sector 0, both
@@ -345,6 +356,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q17 | A stick of an image from before the two-stick fix (no `live-media=`) booted, with a current stick plugged in | refused ("another BackOtter stick is plugged in"); nothing written anywhere |
 | Q18 | A stick of another build plugged in too | a boot faked to name the other stick's partition (a bind mount over /proc/cmdline) is refused; then a run passes; partition 4 only on the booted stick, the other's overlay holds no writes |
 | Q19 | Two sticks of one image: S grown by a first run alone, T not; S booted beside the ungrown T, T booted beside S, then S beside the grown T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; S's runs pass on S (two snapshots) and T's passes (no refusal: the GUIDs differ); each time /cdrom is the booted stick, `live-media=` names its partition 1's PARTUUID, and the other holds no writes |
+| Q20 | A used stick with the image written over it again, its tail over the old partition 4's first superblock (zeros added up to it if the image's tail stops short) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
 `testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into

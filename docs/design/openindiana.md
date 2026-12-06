@@ -620,6 +620,19 @@ All runs are by-hand single runs. Test2 batches stay the user's
     513bc64de92, sha256 2de652f5..., fanned out to the seven amd64 hosts.
   - illumos OS updates now come only from `vm-update omnios60`. Its r151060.5
     kernel (2026-11-30) is not in this image.
+  - omnios60 was updated the same day:
+    - `vm-update --ship` on cinqcent, merged on Chopin: 10 packages, release
+      151060.5, kernel 3895157fa95. Generation g49b86255.
+    - Published, with all six caches relinked and fingerprints synced.
+    - `--try` boots it, with nothing left to merge.
+    - The Bigfoot push waits for its window (00:30-07:30).
+    - The next full illumos build takes the new kernel: the builder's
+      generation is in the base digest.
+  - Gap: `update/pkgset.sh` lists illumos packages without timestamps
+    (`pkg list -H`). An update that only republishes a package at the same
+    version (the 11-30 kernel) leaves the listing unchanged, so vm-update
+    would throw it away as "nothing to merge". This one merged because
+    release/name and nine other packages changed version.
   - Left: `oi2610+img`.
 
 ### Decisions for the user

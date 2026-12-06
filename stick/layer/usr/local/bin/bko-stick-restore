@@ -162,7 +162,24 @@ machine_rest() {
         disks+="${disks:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
     done < <(layout_info "$d/layout.json" | tail -n +2)
     last=$(sed -n 's/^Last backup: *\([0-9-]*\).*/\1/p' "$d/README.txt" | head -n 1)
-    echo "newest backup ${last:+$(stamp_text "$last")}${last:-unknown}; disks: ${disks:-none}"
+    if [[ -n $last ]]; then last=$(stamp_text "$last"); else last=unknown; fi
+    echo "newest backup $last; disks: ${disks:-none}"
+}
+
+# machine_id ID: "host<TAB>os" of the installed system backed up, from
+# README.txt's "Machine:" line, which bko-stick-backup takes from its
+# /etc/hostname and os-release; the layout's own (the dump's host is the
+# system the dump ran on: the stick) only when README.txt has none.
+machine_id() {
+    local d=$BK/backups/machines/$1 m host os
+    m=$(sed -n 's/^Machine: *//p' "$d/README.txt" 2>/dev/null | head -n 1)
+    if [[ $m == *", "* ]]; then
+        host=${m%%, *} os=${m#*, }
+        [[ $host != "no hostname" ]] || host=-
+        printf '%s\t%s\n' "$host" "$os"
+    else
+        layout_info "$d/layout.json" | head -n 1
+    fi
 }
 
 # machine_text ID: "host, OS, newest backup DATE; disks: ..." for the list.

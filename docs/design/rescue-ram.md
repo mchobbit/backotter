@@ -1,0 +1,175 @@
+# Linux rescue image: less RAM
+
+Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). Nothing has been built.
+
+## Goal
+
+The Ubuntu-based Linux rescue image should be able to run entirely from RAM, so the stick
+can be pulled after boot. It should also compress the memory it uses while it runs.
+
+## Decided: keep all firmware and drivers
+
+On 2026-12-06 the user decided that the image keeps all firmware and loads every driver as
+it does today. This is a disaster recovery stick: it must work on hardware we have never
+seen, at the worst possible moment.
+
+An earlier draft cut NVIDIA, AMDGPU and sound firmware (about 200 MB) and blacklisted
+`amdgpu` and `nouveau`. The blacklist was needed because without their firmware those
+drivers leave a black screen. Both changes were dropped, for three reasons:
+
+- **They save almost no RAM in a normal boot.** Firmware is read from the stick only when a
+  driver asks for it, and it is page cache the kernel can drop.
+- **They only matter in run-from-RAM mode.** Even there, R3 and R4 below save memory without
+  touching hardware support.
+- **They cost too much at the wrong time.** Blocking the GPU drivers can leave a desktop
+  whose monitor hangs off the graphics card, or a dock setup, with a blank screen or a
+  fallback-resolution screen.
+
+The existing firmware tiers 2 (ARM SoC firmware on amd64, x86 SoC firmware on arm64) and 3
+(switch ASICs) stay. They cover hardware that cannot be in the machine the stick boots.
+
+Background: `docs/design/rescue-base-eval.md`.
+
+## Where the RAM goes
+
+These are from the shared slim on Chopin (`slim-20261120`, kernel 7.3.0-11, Ubuntu 26.10):
+
+- Base squashfs: 780 MB (1.35 GB unpacked, of which 506 MB is firmware).
+- initrd: 80 MB.
+- vmlinuz: 17 MB.
+- Layer squashfs: about 69 MB.
+- The whole image: about 1.28 GB.
+
+A normal boot reads the squashfs on demand. Its pages are page cache the kernel can drop, so
+the image's size costs little RAM. What does hold RAM:
+
+- the writable overlay, which lives in tmpfs;
+- the processes themselves.
+
+The image's size becomes resident only with `toram`.
+
+## R3. Run from RAM
+
+### R3a. A GRUB entry
+
+Add **"BackOtter rescue (run from RAM)"** to `make-img.sh`'s menu:
+
+- id `bko-rescue-toram`, kernel line `toram`, plus a serial twin;
+- not the default entry (Q1).
+
+casper's own `toram`:
+
+- copies the live medium into a tmpfs, unmounts the stick, and moves the copy to `/cdrom`;
+- turns persistence off;
+- falls back to the stick, with a warning, when `MemFree + Cached` is smaller than the copy.
+
+These were checked in the slim's `scripts/casper`: `copy_live_to`, and the caller near line
+938.
+
+### R3b. Copy only what is mounted
+
+casper's `copy_live_to` copies all of p1:
+
+- the 80 MB initrd and the kernel;
+- `boot/` and `EFI/`;
+- md5sum.txt.
+
+The appended initrd cpio (where `find_livefs` and `13swap` are already patched) gets one more
+patch. In the RAM case, `copy_live_to` should copy only:
+
+- `casper/*.squashfs` (base and layer) and the files casper reads next to them;
+- `.disk/`.
+
+The build check that refuses a changed casper text covers this hunk too. Expected saving is
+about 100 MB. That puts the RAM copy at about 0.9-1.0 GB; S4 measures it.
+
+### R3c. Finding the stick after `toram`
+
+After `toram`, `/cdrom` is a tmpfs. The tools that ask `findmnt -nro SOURCE /cdrom` for the
+stick would get `tmpfs`:
+
+- `bko-stick-lib` (stick backup and restore, and the two-stick guard);
+- `console`;
+- `key-access`.
+
+Add one function to `bko-stick-lib`, `live_medium`, and use it in all three:
+
+1. If `/cdrom`'s source is a block device, use it, as today.
+2. Otherwise, take `live-media=/dev/disk/by-partuuid/<p1>` from `/proc/cmdline`. make-img
+   writes it on every stick boot.
+3. Otherwise (a CD boot with `toram`), report "no stick", and the stick-only menu items are
+   hidden, as they already are on a CD.
+
+The two-stick guard keeps its rules, checked against that partition instead of `/cdrom`.
+A second check is worth adding: the marker's `image_id` in `/cdrom/.disk/backotter.json` (the
+RAM copy) must match the stick's p1. Otherwise a swapped stick would go unnoticed.
+
+`bko-holt stick` and `bko-rescue` read their config from p3, found through the stick, so they
+follow the same function.
+
+The stick can be pulled once the system is up. Backup to the stick (p4), restore from it and
+the config partition (p3) still need it plugged in, and the menu says so.
+
+## R4. Compress memory at run time: zram
+
+Install `systemd-zram-generator` in the layer, with `/etc/systemd/zram-generator.conf`:
+
+```
+[zram0]
+zram-size = min(ram / 2, 8192)
+compression-algorithm = zstd
+swap-priority = 100
+```
+
+zram compresses into RAM; nothing touches a disk. Typical ratio is 2.5-3× for this kind of
+data. It helps most on 2-4 GB machines during large restores and with `toram`.
+
+It must not break the rule that the rescue system never turns on the target machine's swap:
+
+- casper's `13swap` stays a no-op;
+- the live system has no `/etc/fstab` entries for target disks;
+- `systemd-gpt-auto-generator` must be checked to activate nothing on a live overlay root, and
+  masked if it does.
+
+The boot tests assert that `swapon --show` lists only `/dev/zram0`.
+
+## Tests
+
+1. **Image build, then `boot-modes.sh`** in all modes (bios, uefi, uefi-secureboot, cdrom,
+   cdrom-uefi, two-stick).
+2. **New `toram` mode in `boot-test.py`:**
+   - p1 is unmounted;
+   - `/cdrom` is tmpfs and holds only `casper/` and `.disk/`;
+   - the stick backup and restore entries still find the stick;
+   - pulling the stick (detaching the QEMU drive) leaves a working shell and SSH;
+   - the RAM used by the tmpfs is recorded.
+3. **Low memory:** `toram` in a 1.5 GB guest falls back to the stick and boots.
+4. **zram:** `swapon --show` lists zram0 only, in every mode. Add a guest disk carrying a swap
+   partition to prove it is left off.
+5. **Hardware:** BackShot1 on the A100 from the new image, then one `toram` boot with the stick
+   pulled after boot.
+
+## Steps
+
+| Step | What | Where |
+|---|---|---|
+| S1 | `live_medium` in `bko-stick-lib`; console and key-access use it | `stick/layer/` |
+| S2 | `toram` menu entry + the `copy_live_to` patch in the appended cpio | `make-img.sh` |
+| S3 | zram-generator + config; swap assertion in boot tests | layer, `boot-test.py` |
+| S4 | `toram` and low-memory boot modes; RAM copy size measured | `boot-modes.sh`, `boot-test.py` |
+| S5 | Full image round + ImgTest2All, then the hardware checks | farm, A100 |
+
+S1 must land before S2's entry is offered. S3 is independent of both. Source changes run at
+High effort.
+
+## Open questions (recommendations first)
+
+- **Q1.** Is "run from RAM" the default entry? **No:** it adds the copy time (10-60 s,
+  depending on the stick) and about 1 GB of RAM. Offer it as entry 2.
+- **Q2.** zram size cap. **Half of RAM, at most 8 GB.**
+
+## Not covered
+
+- **Restore memory use** (rustic-bko's index, bko-holt). It is likely the real peak on a big
+  restore, and is worth measuring separately.
+- **Cutting firmware, drivers, packages or kernel modules.** Decided against (see above).

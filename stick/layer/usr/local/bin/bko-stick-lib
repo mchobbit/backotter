@@ -474,10 +474,11 @@ walk(json.load(open(sys.argv[1])))' "$1"
 #
 # Expected, and listed as such: what the snapshot has that a restore never
 # makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
-# to its 2 s; a FAT root's times, which it doesn't keep; bko-holt's own log
-# (/var/log/bko-holt); and what is mounted over TREE that isn't a block
-# device's (a bind of the rescue system's /dev, /proc, ...).  Anything else
-# is unexpected.  Writes OUTDIR/compare-unexpected.txt and
+# to its 2 s; a FAT root's times, which it doesn't keep; and what is mounted
+# over TREE that isn't a block device's (a bind of the rescue system's /dev,
+# /proc, ...).  Anything else is unexpected, bko-holt's own log
+# (/var/log/bko-holt) too: the compare runs before load's boot stage, which
+# is where load writes it.  Writes OUTDIR/compare-unexpected.txt and
 # compare-expected.txt, a line each, and prints the totals.  Returns 0 when
 # nothing is unexpected, 1 when something is, 2 when it couldn't compare.
 meta_compare() {
@@ -489,7 +490,6 @@ import calendar, io, json, re, subprocess, sys
 
 rustic, repo, pw, snap, tree, out = sys.argv[1:7]
 FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
-LOG_DIR = "var/log/bko-holt"
 CAP = 20000
 
 def unescape(s):
@@ -615,10 +615,6 @@ def compare(r, s, l):
         return
     if r in virtual:
         note(expected, r, "mounted over (%s), not the restored system" % virtual[r])
-        return
-    if under(r, [LOG_DIR]):
-        if s is None or l is None or s != l:
-            note(expected, r, "bko-holt load: its own log")
         return
     if l is None:
         if s["kind"][0] == "socket":

@@ -243,14 +243,20 @@ show_status() {
         echo
         cat /run/backotter/remote-access
     fi
-    local p what
+    local p what said=no
     if what=$(boot_run_asked) && p=$(primary_console) && [[ $(this_tty) != "$p" ]]; then
         echo
         if [[ -e $BOOT_MARK/ended ]]; then
             echo "The $what started at boot on $p has ended; its result is there."
         else
             echo "The $what is running on $p."
+            said=yes
         fi
+    fi
+    # One started from a menu (item 5 or 6) on another console, or a shell.
+    if [[ $said == no ]] && stick_run_going; then
+        echo
+        echo "A backup or restore is running on another console: don't reboot or power off now."
     fi
     echo
 }

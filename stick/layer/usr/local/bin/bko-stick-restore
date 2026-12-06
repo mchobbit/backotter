@@ -274,7 +274,7 @@ snap_text() {
 finish() {
     local rc=$?
     trap - EXIT
-    trap '' INT HUP PIPE
+    trap '' INT HUP PIPE TERM
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again

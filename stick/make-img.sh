@@ -412,7 +412,11 @@ grep -q '^prereqs)$' "$swap" || die "the slim's 13swap has no prereqs) case to c
 # mountroot); and find_livefs mounts live-media='s device by the kernel's
 # name for it.  casper mounts the path it is given, and /proc/self/mountinfo
 # then names /cdrom's source by it: given /dev/disk/by-partuuid/..., bko-holt
-# stick, which takes the disk from that name, wouldn't find the stick.
+# stick, which takes the disk from that name, wouldn't find the stick.  And
+# find_livefs asks check_dev only once live-media='s device is there:
+# check_dev's "[ -e "$devname" ] || continue", run by the initrd's busybox
+# ash inside mountroot's while loop, ends find_livefs at once, so a device
+# that never comes (a partition of a CD) kept casper from ever searching.
 uuid_conf=$(one '*/conf/uuid.conf')
 [[ $(<"$uuid_conf") =~ ^[0-9a-f-]{36}$ ]] || die "the slim's conf/uuid.conf isn't a UUID"
 [[ $(find "$work/initrd.x" -path '*/conf/conf.d' -type d | wc -l) -eq 1 ]] ||
@@ -425,7 +429,7 @@ mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
     grep -qxF 'for conf in conf/conf.d/*; do' "${init_script[0]}" ||
         die 'the initrd'\''s init doesn'\''t source conf/conf.d/*: see docs/design/ro-boot.md, "Two sticks"'
     stock_lm='        if check_dev "null" "${LIVEMEDIA}" "skip_uuid_check"; then'
-    ours_lm='        if check_dev "null" "$(readlink -f "${LIVEMEDIA}" 2>/dev/null || echo "${LIVEMEDIA}")" "skip_uuid_check"; then'
+    ours_lm='        if [ -e "${LIVEMEDIA}" ] && check_dev "null" "$(readlink -f "${LIVEMEDIA}" 2>/dev/null || echo "${LIVEMEDIA}")" "skip_uuid_check"; then'
     [[ $(grep -cxF "$stock_lm" "$casper_script") -eq 1 &&
         $(grep -cF 'if [ "${timeout}" -lt "${LIVEMEDIA_TIMEOUT}" ]; then' "$casper_script") -eq 1 ]] ||
         die 'scripts/casper'\''s find_livefs doesn'\''t try ${LIVEMEDIA} first, as one line, and wait ${LIVEMEDIA_TIMEOUT}: see docs/design/ro-boot.md, "Two sticks"'

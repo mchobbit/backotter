@@ -366,24 +366,35 @@ is_supported_fs(){
     return 1
 }
 """,
+    # check_dev's "|| continue" and find_livefs's order as casper's; its
+    # autodetection a stand-in (MakeImgMenu.test_live_media_that_never_comes).
     "scripts/casper": """#!/bin/sh
 check_dev ()
 {
+    devname="${2}"
+    [ -e "$devname" ] || continue
     if is_supported_fs ${fstype}; then
         mount -t ${fstype} -o ro,noatime "${devname}" $mountpoint || return 1
     fi
+    return 1
 }
 
 find_livefs() {
     timeout="${1}"
-    if [ -n "${LIVEMEDIA}" ]; then
+    # first look at the one specified in the command line
+    if [ ! -z "${LIVEMEDIA}" ]; then
         if check_dev "null" "${LIVEMEDIA}" "skip_uuid_check"; then
             return 0
         fi
+    fi
+    # don't start autodetection before timeout has expired
+    if [ -n "${LIVEMEDIA_TIMEOUT}" ]; then
         if [ "${timeout}" -lt "${LIVEMEDIA_TIMEOUT}" ]; then
             return 1
         fi
     fi
+    echo autodetected
+    return 0
 }
 """,
     "scripts/casper-bottom/13swap": """#!/bin/sh
@@ -548,6 +559,38 @@ class MakeImgMenu(unittest.TestCase):
         self.assertNotIn("-partition_offset 16", self.layout)
         self.assertIn("  ./boot/grub/grub.cfg\n", md5)
         self.assertNotIn("./pool/", md5)
+
+    @unittest.skipUnless(shutil.which("busybox"), "needs busybox, whose ash is the initrd's shell")
+    def test_live_media_that_never_comes(self):
+        # A CD under BIOS got live-media= naming a partition Linux never shows
+        # (ro-boot.md, "Two sticks"), and casper never searched: under busybox
+        # ash, check_dev's "[ -e ] || continue", inside mountroot's while loop,
+        # ends find_livefs at once, every try.  The patched find_livefs asks
+        # check_dev only once the device is there, so casper searches after
+        # LIVEMEDIA_TIMEOUT tries.
+        tmp, out, r = self.make("amd64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (img,) = os.listdir(out)
+        initrd = os.path.join(tmp, "got-initrd")
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", os.path.join(out, img),
+                        "-extract", "/casper/initrd", initrd], check=True, capture_output=True)
+        with open(os.path.join(tmp, "slim", "initrd"), "rb") as f:
+            at = -(-len(f.read()) // 512) * 512   # make-img.sh pads it to 512
+        with open(initrd, "rb") as f:
+            f.seek(at)
+            extra = f.read()
+        ours = subprocess.run(["cpio", "-i", "--to-stdout", "--quiet", "scripts/casper"], input=extra,
+                              check=True, capture_output=True).stdout.decode()
+
+        def search(casper):
+            """mountroot's loop, 5 tries, with live-media= a device that never comes."""
+            script = casper + ('i=0\nwhile [ "$i" -lt 5 ]; do\n    r=$(find_livefs $i)\n'
+                               '    [ -n "$r" ] && break\n    i=$((i + 1))\ndone\necho "$i $r"\n')
+            env = dict(os.environ, LIVEMEDIA="/nonexistent/by-partuuid/x", LIVEMEDIA_TIMEOUT="2")
+            return subprocess.run(["busybox", "sh", "-c", script], env=env, capture_output=True,
+                                  text=True).stdout.strip()
+        self.assertEqual(search(SLIM_INITRD["scripts/casper"]), "5")   # the stock line: never
+        self.assertEqual(search(ours), "2 autodetected")
 
     def test_amd64_test_menu(self):
         self.assertEqual(self.build("amd64", "--test")[1], menu("amd64", 3, 2))

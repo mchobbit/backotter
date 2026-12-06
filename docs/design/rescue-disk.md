@@ -1,6 +1,6 @@
 # One disk for rescue and backups (`mybig512` as the rescue disk)
 
-Status: draft, 2026-12-06.  The user's decisions, the same day:
+Status: built 2026-12-06 (R0-R6, R8 PASS); R7 and R9 not built.  The user's decisions, the same day:
 
 - Rework **mybig512 itself** (not a new drive): back it up (to Chopin; see below), make
   it a copy of the 64 GB rescue stick, add an XFS partition in the space
@@ -200,6 +200,19 @@ This is the "future mybig512-type" path.
    stick and the drive merged.
 2. **The A100:** one BackShot1 round with mybig512 as the only USB device,
    with the stick unplugged.  PASS ends the build.
+
+Done 2026-12-06, **PASS** on the A100 (Alpine 3.24, ext4 + ESP, unlock
+none), both sticks unplugged, mybig512 the only BackOtter disk: the repo's
+BackShot1 scripts staged on it (the older ones kept in
+backshot1/prev-20261206), phase 1 took run alpine-3.24.4-20261206-115029
+(428 MiB), and `backshot1 cycle ... 1 --erase-serial S7XMNF0Y787118` ran
+to-stick, plan, phase2, reboot and verify hands-free: "internal: nvme0n1;
+backup drive: sda; stick: sda (the same disk)"; 9,424 files compared,
+0 unexpected; the firmware's boot entries stayed at 42.  The step 2 QEMU
+rehearsal was skipped: the real run came first.
+
+The A100's own USB ports are all USB 2, so mybig512 runs at 480 Mb/s
+there (about 36 MB/s); on Chopin it links at 10 Gb/s.
 
 ### R9. Later: refresh the image in place
 

@@ -235,7 +235,8 @@ reused the stored seed.
   new image.  The labels' Mod Counter went from 21 to 27: the write the user
   asked for.
 - **OpenBSD:** patched afterwards; see "OpenBSD" below.
-- **Where the runs are:** on Chopin, under `~/backotter-work/ro-fix-*-wt/runs/`.
+- **Where the runs were:** on Chopin, under `~/backotter-work/ro-fix-*-wt/runs/`,
+  deleted 2026-12-06 once the logs were copied to the session notes.
 
 ## OpenBSD (2026-12-06)
 
@@ -330,7 +331,8 @@ No `images/` set was touched.
 | By hand, on a throwaway overlay | `bioctl -c 1` attached the RAID1 as sd3, and `bioctl -c C -k` the CRYPTO volume as sd4.  The `roaming` lines came only then, on request |
 | CRYPTO restore from the new image | PASS: `HT_VARIANT=img ht1.sh openbsd8-crypt` (run rofixobsd), as O6's proof ran it.  Test2 has no `openbsd8-crypt+img` cell: openbsd8-crypt is a GuestTest2 guest only.  The restored volume attached with load's passphrase, the dumps agree, and the disk boots by itself |
 
-The runs are on Chopin under `~/backotter-work/ro-fix-openbsd-wt/` and
+The runs were on Chopin under `~/backotter-work/ro-fix-openbsd-wt/` (deleted
+2026-12-06, logs kept with the session notes) and
 `/bkoscratch/holttest1d/rofixobsd/`.
 
 ## Regression guard (built 2026-12-06)
@@ -400,4 +402,5 @@ Proof, on the farm, every mode img-one.sh runs:
   of overlays per clean mode, up to 133 MiB when an old Linux image writes.
 - **Tests:** testvm/store's unit tests (202 run, OK); img_inputs.py's lint;
   test2's `test_img*` (8 failures, the same before this change).
-- The runs are on the farm hosts under `~/backotter-work/ro-guard-wt/`.
+- The runs were on the farm hosts under `~/backotter-work/ro-guard-wt/`,
+  deleted 2026-12-06 once the logs were copied to the session notes.

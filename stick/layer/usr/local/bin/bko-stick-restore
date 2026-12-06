@@ -40,8 +40,9 @@
 # bko-holt load writes it (/var/log/bko-holt).
 #
 # Exit status: 0 PASS (or a dry run's end); 1 refused or stopped before
-# anything was written; 2 failed after erasing began: the disks won't start
-# as they are.
+# anything was written; 2 failed after erasing began: the disks may have been
+# erased and won't start as they are; 3 restored, boot loader set up, but a
+# check after (the compare with the backup, or load's status) failed.
 
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -312,9 +313,9 @@ finish() {
             if [[ $ERASING == no ]]; then
                 say "Nothing was changed: the disks are as they were."
             elif [[ $LOADED == yes ]]; then
-                say "The disks ($(targets_text)) were erased and restored, and their boot loader set up, but the check of the restored files failed: don't trust them as they are."
+                say "The disks ($(targets_text)) were erased and restored, and their boot loader set up, but the check after failed: read compare-unexpected.txt and the log in $WORK before trusting them."
             else
-                say "The disks ($(targets_text)) were erased and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in backups/machines/$MID on the stick's partition $PARTNO."
+                say "The disks ($(targets_text)) may have been erased, and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in backups/machines/$MID on the stick's partition $PARTNO."
             fi
             ;;
     esac
@@ -330,6 +331,7 @@ finish() {
     [[ $PW_OURS == yes ]] && rm -f "$PWF"
     sync
     case $RESULT in PASS | DRY) exit 0 ;; esac
+    [[ $LOADED == yes ]] && exit 3
     [[ $ERASING == yes ]] && exit 2
     exit 1
 }
@@ -702,6 +704,8 @@ crc=${PIPESTATUS[0]}
 
 step "setting up the boot loader"
 run "${LOAD[@]}" --through close --commit || die "bko-holt load --through close failed (exit $?)"
+# Restored, boot loader and all: a failure from here on is a check's (exit 3).
+LOADED=yes
 
 step "checking the disks against the layout"
 "${LOAD[@]}" --only status >"$WORK/status.txt" 2>&1
@@ -709,7 +713,6 @@ rc=$?
 tee -p -a "$LOG" <"$WORK/status.txt"
 [[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$WORK/status.txt" ||
     die "the disks don't match the layout (bko-holt load --only status, exit $rc: status.txt)"
-LOADED=yes
 
 # D8's verdict, now that the boot loader is set up as well.
 case $crc in

@@ -117,8 +117,12 @@ restore_result_screen() {
     local k
     echo
     if [[ $1 -eq 2 ]]; then
-        echo "The disk was erased and won't start as it is.  Run the restore again (menu item 6),"
-        echo "or restore by hand: README.txt on partition 4"
+        echo "The disk may have been erased, and won't start as it is.  Run the restore again"
+        echo "(menu item 6), or restore by hand: README.txt on partition 4"
+        echo
+    elif [[ $1 -eq 3 ]]; then
+        echo "The disk was restored and its boot loader set up, but the check after failed."
+        echo "Read compare-unexpected.txt or the log (named above) before trusting it."
         echo
     elif [[ $1 -ne 0 && $1 -ne 1 ]]; then
         # Not a status it gives (killed, or not there): it may have got as

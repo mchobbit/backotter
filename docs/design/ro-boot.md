@@ -479,6 +479,9 @@ stick-backup runs in `~/backotter-work/twostick3-wt/runs/`:
   stick's partition 1 in every boot) PASS, no failed check.
 ## Other images (survey only)
 
+Since measured, and fixed for FreeBSD, Haiku and NetBSD:
+`ro-boot-other.md` (2026-12-06).  The survey below is as written before.
+
 None of them sets up a mount, swap, fsck or import of an internal disk.
 Each roots on the stick by label or DUID, or on a RAM disk, with dump and
 swap off.  What's left is OS defaults the builds don't touch.  This is

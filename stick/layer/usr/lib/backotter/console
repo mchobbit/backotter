@@ -4,6 +4,79 @@
 # A placeholder until BackOtter's restore interface exists: it shows what the
 # stick can see and offers a shell.  agetty starts it as root, ignoring the
 # "-f root" arguments agetty passes, and starts it again whenever it exits.
+#
+# The GRUB entries "Back up this PC to this stick" put bko.stick-backup on the
+# kernel's command line (docs/design/stick-backup-boot.md).  Then, before
+# anything else, the kernel's primary console runs bko-stick-backup in the
+# foreground, once per boot, and shows its result; menu item 5 runs the same.
+
+BOOT_ARG=bko.stick-backup
+BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts the boot's run
+BACKUP=/usr/local/bin/bko-stick-backup
+
+boot_backup_asked() { [[ " $(cat /proc/cmdline 2>/dev/null) " == *" $BOOT_ARG "* ]]; }
+
+# The kernel's primary console (/dev/console): the last name in
+# /sys/class/tty/console/active, where tty0, the foreground VT, means tty1.
+primary_console() {
+    local names
+    read -r -a names </sys/class/tty/console/active 2>/dev/null
+    [[ ${#names[@]} -gt 0 ]] || return 1
+    local p=${names[${#names[@]} - 1]}
+    [[ $p == tty0 ]] && p=tty1
+    echo "$p"
+}
+
+this_tty() { local t; t=$(tty 2>/dev/null) && echo "${t#/dev/}"; }
+
+# Whether this console starts the boot's run: asked for, the primary console,
+# and the first time in this boot (agetty restarts this script whenever it exits).
+boot_backup_here() {
+    boot_backup_asked || return 1
+    local p
+    p=$(primary_console) && [[ $(this_tty) == "$p" ]] || return 1
+    { [[ -d /run/backotter ]] || mkdir -m 700 /run/backotter; } && mkdir -m 700 "$BOOT_MARK" 2>/dev/null
+}
+
+# run_backup [boot]: bko-stick-backup in the foreground on this tty (it reads
+# the password and YES from the person; Ctrl-C reaches it), then its result
+# screen.  "boot": the boot's run, whose end the other consoles are told.
+run_backup() {
+    local rc
+    clear 2>/dev/null
+    echo "BackOtter: backing this PC up to this stick.  The keyboard is the US layout:"
+    echo "type the password with it."
+    echo
+    "$BACKUP"
+    rc=$?
+    [[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"
+    result_screen "$rc"
+}
+
+# result_screen STATUS: what next.  After a PASS Enter powers off; after
+# anything else bko-stick-backup's last lines stay on screen, and Enter goes
+# to the menu, so the person can read the reason or open a shell.
+result_screen() {
+    local k
+    echo
+    while :; do
+        if [[ $1 -eq 0 ]]; then
+            read -r -p "Enter: power off   r: reboot   m: menu " k || exit 0
+            case $k in
+                "") systemctl poweroff; return ;;
+                r | R) systemctl reboot; return ;;
+                m | M) return ;;
+            esac
+        else
+            read -r -p "Enter: menu   r: reboot   p: power off " k || exit 0
+            case $k in
+                "") return ;;
+                r | R) systemctl reboot; return ;;
+                p | P) systemctl poweroff; return ;;
+            esac
+        fi
+    done
+}
 
 show_status() {
     echo "BackOtter rescue stick (placeholder console) on $(hostname)"
@@ -19,8 +92,19 @@ show_status() {
         echo
         cat /run/backotter/remote-access
     fi
+    local p
+    if boot_backup_asked && p=$(primary_console) && [[ $(this_tty) != "$p" ]]; then
+        echo
+        if [[ -e $BOOT_MARK/ended ]]; then
+            echo "The backup started at boot on $p has ended; its result is there."
+        else
+            echo "The backup is running on $p."
+        fi
+    fi
     echo
 }
+
+boot_backup_here && run_backup boot
 
 while :; do
     clear 2>/dev/null
@@ -29,13 +113,15 @@ while :; do
     echo "  2) Allow remote access (SSH)"
     echo "  3) Reboot"
     echo "  4) Power off"
+    echo "  5) Back up this PC to this stick"
     echo
     # No terminal to read from: let agetty start a fresh one.
-    read -r -p "Choose [1-4]: " choice || exit 0
+    read -r -p "Choose [1-5]: " choice || exit 0
     case $choice in
         1) bash --login ;;
         2) /usr/lib/backotter/remote-access; read -r -p "Press Enter to continue. " _ ;;
         3) systemctl reboot ;;
         4) systemctl poweroff ;;
+        5) run_backup ;;
     esac
 done

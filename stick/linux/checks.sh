@@ -44,6 +44,11 @@ check cloud-init-off 'test -e /etc/cloud/cloud-init.disabled'
 check cdrom-source-gone 'test ! -e /etc/apt/sources.list.d/cdrom.sources'
 check network 'ip -brief -4 address show scope global | grep .'
 check tty1-console 'systemctl cat getty@tty1.service | grep -q "login-program /usr/lib/backotter/console"'
+# The backup at boot (docs/design/stick-backup-boot.md): item 5 of the console's
+# menu (on tty1's screen when it shows the menu), and no bko.stick-backup on a
+# normal boot, so no run started.
+check console-item5 'f=/usr/lib/backotter/console; grep -qF "5) Back up this PC to this stick" $f && grep -qF "Choose [1-5]: " $f || { echo "not in $f"; exit 1; }; if grep -aqF "Choose [1-" /dev/vcs1 2>/dev/null; then grep -aqF "5) Back up this PC to this stick" /dev/vcs1 && echo "on tty1 and in $f"; else echo "in $f (tty1 shows no menu)"; fi'
+check no-boot-backup '! grep -qw "bko[.]stick-backup" /proc/cmdline && test ! -e /run/backotter/boot-backup && echo "not on the command line, no run started"'
 check tty2-root-shell 'systemctl cat autovt@tty2.service | grep -q "autologin root"'
 check sshd-off-at-boot '! systemctl is-active -q ssh.service && ! systemctl is-active -q ssh.socket && ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
 check remote-access '/usr/lib/backotter/remote-access >/run/ra.out 2>&1 || { tail -n 3 /run/ra.out; exit 1; }; pw=$(sed -n "s/^Password: //p" /run/backotter/remote-access); printf "#!/bin/sh\necho %s\n" "$pw" >/root/.askpass; chmod 700 /root/.askpass; who=$(SSH_ASKPASS=/root/.askpass SSH_ASKPASS_REQUIRE=force setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null backotter@127.0.0.1 whoami </dev/null 2>/run/ssh.err); rm -f /root/.askpass; if test "$who" = backotter; then echo "password login over SSH works"; else tail -n 3 /run/ssh.err; journalctl -u ssh -n 4 --no-pager -o cat; exit 1; fi'

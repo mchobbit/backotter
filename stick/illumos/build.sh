@@ -28,9 +28,16 @@
 #   3 (s2)  V_ROOT, UFS: /boot, the kernel, the boot archive, the marker
 #   4 (s3)  BackOtter's config partition (marker.py's config.img, byte for byte)
 #
-# The image's system is pinned to the VM's own version (osnet-incorporation
-# and release/name), so that the VM's svccfg matches the image's repository
-# and the marker's kernel is the VM's.  Update the VM (testvm/vm-update) to
+# The image's system is pinned to the VM's own packages, so that the VM's
+# svccfg matches the image's repository and the marker's kernel and ZFS
+# features are the image's.  The pin is a pkg freeze in the image before the
+# install: every package the VM has at its exact version and timestamp, and
+# every other at its newest version no newer than the VM's newest package.
+# Pinning osnet-incorporation and release/name alone wasn't enough: OmniOS
+# republishes a package within a release at the same version with a newer
+# timestamp, and the incorporation's dependencies carry no timestamp, so the
+# install took a newer kernel than the VM's.  The image's packages are
+# checked against the VM's after kayak.  Update the VM (testvm/vm-update) to
 # build from newer packages.
 #
 # KAYAK_FROM=STEP (cull, strip, sanity, ...) runs kayak again from that step
@@ -106,9 +113,37 @@ json_field() { sed -n "s/^  \"$1\": \"\([^\"]*\)\",*\$/\1/p" "$2"; }
 # The FMRI, without the publisher, of an installed package of the VM's.
 installed() { pkg list -Hv "$1" | awk '{ sub("^pkg://[^/]*/", "", $1); print $1 }'; }
 
-# Change kayak to build BackOtter's system: its lists, and five changes to
+# newest LIST: the newest timestamp (after the last ":") of LIST's FMRIs.
+# They are YYYYMMDDTHHMMSSZ: compared as strings.
+newest() { awk '{ t = $1; sub(".*:", "", t); if (t > n) n = t } END { print n }' "$1"; }
+
+# check_pin: the image's packages, as hook.sh listed them, against the VM's
+# (vm-pkgs.txt): each the VM has at its exact version and timestamp, each
+# other no newer than the VM's newest package, and the VM's kernel.
+check_pin() {
+    t=$(newest vm-pkgs.txt)
+    awk -v T="$t" 'NR == FNR { n = $1; sub("@.*", "", n); vm[n] = $1; next }
+        { f = $1; omnios = sub("^pkg://omnios/", "", f); sub("^pkg://[^/]*/", "", f)
+          n = f; sub("@.*", "", n); ts = f; sub(".*:", "", ts)
+          if (n == "system/kernel") kernel = f
+          if (omnios && (n in vm)) { if (f != vm[n]) print "B " f " (the VM has " vm[n] ")"; else same++ }
+          else if (ts > T) print "B " f " (newer than " T ")"
+          else older++ }
+        END { if (kernel == "") print "B system/kernel: not in the image (the VM has " vm["system/kernel"] ")"
+              print "S " same + 0 " " older + 0 }' vm-pkgs.txt image-pkgs.txt >pin-check.txt
+    if grep -q '^B ' pin-check.txt; then
+        sed -n 's/^B //p' pin-check.txt | head -n 20 >&2
+        die "$(grep -c '^B ' pin-check.txt) of the image's packages aren't pinned to the VM's (pin-check.txt)"
+    fi
+    echo "Pinned: $(sed -n 's/^S \([0-9]*\) .*/\1/p' pin-check.txt) packages at the VM's versions," \
+        "$(sed -n 's/^S [0-9]* //p' pin-check.txt) it lacks at or before $t"
+}
+
+# Change kayak to build BackOtter's system: its lists, and six changes to
 # build/miniroot, each checked:
 #   - the publisher requires signatures, from OmniOS's CA (the VM's copy)
+#   - BKO_PIN runs right after the image is made, to freeze every package
+#     at the VM's version (the pin)
 #   - no "pkg update" after the install, which would undo the pin
 #   - BKO_HOOK runs before the SMF repository is made, to add our services
 #   - the sanity step stops only at a missing library that isn't lazily
@@ -132,25 +167,55 @@ prepare_kayak() {
     mv $d/services.new $d/miniroot.services
     cp in/keep.backotter $d/keep.backotter
 
+    # The VM's packages from OmniOS's publisher, name@version:timestamp: the pin.
+    pkg list -Hv >vm-all.txt || die "pkg list failed"
+    awk 'index($1, "pkg://omnios/") == 1 { print substr($1, 14) }' vm-all.txt >vm-pkgs.txt
+    grep -q '^system/kernel@' vm-pkgs.txt || die "the VM's package list (vm-pkgs.txt) has no system/kernel"
+    pin_t=$(newest vm-pkgs.txt)
+    # Run by kayak's step_pkg, in its shell (bash, PKG_IMAGE the image), right
+    # after the image is made: each package the VM has frozen at its version,
+    # and each other at its newest no newer than the VM's newest (pin_t).
+    # pkg freeze takes packages that aren't installed yet.
+    {
+        echo "bko_vm=$here/vm-pkgs.txt bko_t=$pin_t"
+        cat <<'EOF'
+pkg list -afHv >$WORKDIR/bko-catalog.txt || fail "BackOtter pin: the catalog"
+/usr/xpg4/bin/awk -v T=$bko_t 'NR == FNR { n = $1; sub("@.*", "", n); vm[n] = $1; next }
+    { f = $1; sub("^pkg://[^/]*/", "", f); n = f; sub("@.*", "", n); ts = f; sub(".*:", "", ts)
+      if (ts <= T && ts > best[n]) { best[n] = ts; v[n] = f } }
+    END { for (n in vm) print vm[n]; for (n in v) if (!(n in vm)) print v[n] }' \
+    $bko_vm $WORKDIR/bko-catalog.txt >$WORKDIR/bko-freeze.new || fail "BackOtter pin: the list"
+sort $WORKDIR/bko-freeze.new >$WORKDIR/bko-freeze.txt && rm $WORKDIR/bko-freeze.new || fail "BackOtter pin: the list"
+pkg freeze -c BackOtter $(cat $WORKDIR/bko-freeze.txt) >$WORKDIR/bko-freeze.log 2>&1 ||
+    { tail -n 20 $WORKDIR/bko-freeze.log; fail "BackOtter pin: pkg freeze"; }
+bko_n=$(($(wc -l <$WORKDIR/bko-freeze.txt))) bko_m=$(($(wc -l <$bko_vm)))
+echo "BackOtter pin: $bko_n packages frozen, $bko_m the VM's and $((bko_n - bko_m)) more at or before $bko_t"
+EOF
+    } >pin.sh
+
     m=kayak/build/miniroot
     sed -e '/|| fail "image-create"$/a\
     pkg set-publisher --approve-ca-cert /etc/ssl/pkg/OmniOSce_CA.pem \\\
-        --set-property signature-policy=require-signatures $OOCEPUB || fail "signature policy"' \
+        --set-property signature-policy=require-signatures $OOCEPUB || fail "signature policy"\
+    [ -z "$BKO_PIN" ] || . "$BKO_PIN" || fail "BackOtter pin"' \
         -e 's/^    pkg update$/    : BackOtter: no update, the packages are pinned/' \
         -e '/^function step_smf {$/a\
     [ -z "$BKO_HOOK" ] || . "$BKO_HOOK" || fail "BackOtter hook"' \
         -e 's|^        diff -U0 \$DATADIR/baseline \$of$|        cp $of $WORKDIR/sanity.txt; ! grep "^Missing" $of \| grep -v "LAZY]$"|' \
         -e '/^function step_sanity {$/,/^}$/s/^    chkpt mkfs$/    exit 0/' \
         $m >$m.new
-    for want in 'signature-policy=require-signatures' 'BackOtter: no update' 'BKO_HOOK' \
+    for want in 'signature-policy=require-signatures' 'BKO_PIN' 'BackOtter: no update' 'BKO_HOOK' \
         'sanity.txt' '^    exit 0$'; do
         [ "$(grep -c -- "$want" $m.new)" = 1 ] || die "couldn't change kayak's build/miniroot ($want)"
     done
     mv $m.new $m
     chmod 755 $m
 
-    # Run by kayak's step_smf, in its shell, before it seeds the repository.
+    # Run by kayak's step_smf, in its shell, before it seeds the repository
+    # (and before step_cull removes /var/pkg): the image's packages, for
+    # check_pin.
     cat >hook.sh <<EOF
+pkg list -Hv >$here/image-pkgs.txt || fail "BackOtter hook: pkg list"
 mkdir -p \$ROOTDIR/lib/svc/manifest/application/backotter \$ROOTDIR/$console_dir
 cp $here/in/console.xml $here/in/network.xml \$ROOTDIR/lib/svc/manifest/application/backotter/
 chmod 444 \$ROOTDIR/lib/svc/manifest/application/backotter/*
@@ -172,8 +237,8 @@ assemble() {
     fi
     root=$(zfs get -Ho value mountpoint $DATASET)/miniroot
     echo "Building the system with kayak, from its $from step (log: kayak.log)"
-    rm -f "$(dirname "$root")/sanity.txt"
-    BKO_HOOK=$here/hook.sh bash kayak/build/miniroot $DATASET "$from" >kayak.log 2>&1 ||
+    rm -f "$(dirname "$root")/sanity.txt" image-pkgs.txt pin-check.txt
+    BKO_PIN=$here/pin.sh BKO_HOOK=$here/hook.sh bash kayak/build/miniroot $DATASET "$from" >kayak.log 2>&1 ||
         { grep -Ev '^(Download|Actions)' kayak.log | tail -n 40 >&2; die "kayak failed"; }
     [ -f "$(dirname "$root")/sanity.txt" ] || { tail -n 20 kayak.log >&2; die "kayak stopped before its sanity step"; }
     # Every real report lists unused libraries: an empty one means the
@@ -182,6 +247,16 @@ assemble() {
         { tail -n 20 kayak.log >&2; die "kayak's sanity check reported nothing"; }
     echo "$(grep -c '^Missing.*LAZY]$' "$(dirname "$root")/sanity.txt") lazily loaded libraries are missing, as in OmniOS's installer"
     grep -E '^ --- (removed|stripped|discarding)' kayak.log || true     # none when KAYAK_FROM skips them
+    grep '^BackOtter pin: ' kayak.log || true                           # none when KAYAK_FROM skips it
+    # hook.sh lists the image's packages in step_smf: a KAYAK_FROM after it
+    # keeps the packages of an earlier run, unlisted.
+    if [ -f image-pkgs.txt ]; then
+        check_pin
+    elif [ "$from" = begin ]; then
+        die "kayak's step_smf didn't list the image's packages (hook.sh)"
+    else
+        echo "Pin check skipped: kayak ran from its $from step, after the image's packages were listed"
+    fi
 
     # --- BackOtter's -------------------------------------------------------------------
     (cd "$root"; configure)

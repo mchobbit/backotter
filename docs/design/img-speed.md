@@ -204,15 +204,31 @@ Some inputs can be hashed: the ISO, slim, the media, the builder guest's
 vm-store generation and the stick/ files. Others arrive over the network at
 build time: Linux's layer from the -updates and -security pockets and from
 apt.bcachefs.org (a pinned `BCACHEFS_DEB_VERSION`, but a third-party
-repository), FreeBSD's `freebsd-update -b`, OpenBSD's syspatches (their
-signed list is fetched afresh by every `fetch`), and illumos packages from
-the repository under its pinned incorporation. NetBSD and DragonFly have no
-binary updates. Haiku's updates come from the haiku6 guest's packages, so
-they follow its generation. **A digest therefore cannot prove that a Linux,
-FreeBSD, OpenBSD or illumos base is current.** The planner never runs
-`fetch`, so new media, syspatches or a moved kayak branch are seen only by
-the next full build. The OS-update cadence (D3) decides when the network is
-consulted again.
+repository), FreeBSD's `freebsd-update -b` and OpenBSD's syspatches (their
+signed list is fetched afresh by every `fetch`). NetBSD and DragonFly have no
+binary updates. Haiku's updates come from the haiku6 guest's packages, and
+illumos's from the omnios60 builder's (below), so they follow its generation.
+**A digest therefore cannot prove that a Linux, FreeBSD or OpenBSD base is
+current.** The planner never runs `fetch`, so new media, syspatches or a
+moved kayak branch are seen only by the next full build. The OS-update
+cadence (D3) decides when the network is consulted again.
+
+**illumos's pin (2026-12-06).** `stick/illumos/build.sh` freezes kayak's
+image (`pkg freeze`, before its install) at the builder's installed
+versions, timestamps included, and any package the builder lacks at its
+newest version no later than the builder's newest package. After kayak, it
+refuses an image whose packages differ. The old pin, the builder's
+osnet-incorporation and release/name FMRIs, held nothing within a release:
+OmniOS republishes an updated r151060 package at the same version with a new
+timestamp, and the incorporation's dependencies carry no timestamp
+(`system/kernel@0.5.11,5.11-151060.0`). So round-20261206's image took
+system/kernel 20261130T231402Z (r151060.5, `omnios-r151060-3895157fa95`)
+while omnios60 runs 20261022T131301Z (`513bc64de92`, the marker's kernel),
+and both boot modes failed the kernel check. The 2026-12-01 image passed only
+because that kernel was not yet published. The image must be the builder:
+the marker's kernel and ZFS features are read in it, and its svccfg writes
+the image's SMF repository. So illumos takes OS updates only from
+`vm-update omnios60`, as Haiku does from haiku6.
 
 Some image bytes come from **host tools**, not from any hashed file: on
 Linux `make-img.sh` runs the host's xorriso, mksquashfs, mkfs.vfat and

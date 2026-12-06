@@ -46,16 +46,21 @@ of packages into a fresh image (`pkg image-create`), seeds the SMF repository
 from a list of services, then removes every file no keep list names (about 90
 % of them), strips the binaries, and checks that what's left has the
 libraries it links.  `build.sh` runs it from the pinned commit, changed in
-five checked places:
+six checked places:
 
 - the publisher requires signatures (`signature-policy=require-signatures`,
   with OmniOS's CA approved from the VM's `/etc/ssl/pkg`);
-- the packages are pinned to the VM's own version (its
-  `osnet-incorporation` and `release/name`), and kayak's `pkg update` after
-  the install is skipped, so that the VM's `svccfg` matches the image's
-  repository (kayak warns that a mismatched one can hang) and the marker's
-  kernel is the VM's.  Update the VM (`testvm/vm-update`) to build from
-  newer packages;
+- the packages are pinned to the VM's own: right after the image is made,
+  `pkg freeze` holds every package the VM has at its exact version and
+  timestamp, and every other at its newest no newer than the VM's newest
+  package; kayak's `pkg update` after the install is skipped, and after kayak
+  `build.sh` refuses an image whose packages differ.  So the VM's `svccfg`
+  matches the image's repository (kayak warns that a mismatched one can
+  hang) and the marker's kernel is the VM's.  Pinning `osnet-incorporation`
+  and `release/name` alone held nothing within a release: OmniOS republishes
+  an updated package at the same version with a newer timestamp
+  (round-20261206: a newer kernel than the VM's).  Update the VM
+  (`testvm/vm-update`) to build from newer packages;
 - BackOtter's services and their scripts go in before the repository is
   seeded (kayak imports manifests once, at build time; the image never runs
   `manifest-import`);

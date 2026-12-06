@@ -54,8 +54,10 @@ class BootTestQemu(unittest.TestCase):
             "-machine", "q35,smm=on", "-global", "driver=cfi.pflash01,property=secure,value=on",
             "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
             "-drive", "if=pflash,format=raw,unit=1,file=/t/OVMF_VARS.fd"])
+        # The CD with bootindex=1 since cb2da703 (the zoo's disks).
         self.assertEqual(command("linux", "bios", "cdrom")[0], X86_HEAD + [
-            "-drive", "file=/x/i.img,media=cdrom,readonly=on", "-machine", "q35"])
+            "-drive", "if=none,id=cd,file=/x/i.img,format=raw,media=cdrom,readonly=on",
+            "-device", "ide-cd,drive=cd,bootindex=1", "-machine", "q35"])
         self.assertEqual(command("dragonfly", "bios", "usb")[0], X86_HEAD + [
             "-device", "usb-ehci,id=usb", "-drive", "if=none,id=stick,format=qcow2,file=/t/stick.qcow2",
             "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1", "-machine", "pc"])

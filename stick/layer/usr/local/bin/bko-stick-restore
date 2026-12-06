@@ -185,7 +185,8 @@ machine_id() {
 # machine_text ID: "host, OS, newest backup DATE; disks: ..." for the list.
 machine_text() {
     local host os
-    IFS=$'\t' read -r host os < <(layout_info "$BK/backups/machines/$1/layout.json")
+    IFS=$'\t' read -r host os < <(machine_id "$1")
+    [[ $host != - ]] || host="no hostname"
     echo "$host, $os, $(machine_rest "$1")"
 }
 
@@ -445,7 +446,7 @@ else
 fi
 MDIR=$BK/backups/machines/$MID
 REPO=$MDIR/repo
-IFS=$'\t' read -r HOST OS < <(layout_info "$MDIR/layout.json")
+IFS=$'\t' read -r HOST OS < <(machine_id "$MID")
 [[ $HOST != - ]] || HOST=
 say "the backup: folder $MID: $(machine_text "$MID")"
 printf '\nThe backup of %s (%s) on this stick: %s.\n' "${HOST:-this PC}" "$OS" "$(machine_rest "$MID")" | tee -p -a "$LOG"

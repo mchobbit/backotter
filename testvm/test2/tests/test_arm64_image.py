@@ -311,27 +311,48 @@ def make_img_cfg(name):
     return cfg.replace("@TIMEOUT@", timeout)
 
 
+# The hook after "set default" (stick-backup-boot.md): $bko_entry, which only
+# the QEMU tests set, picks an entry by its --id.
+HOOK = ('# An entry by its --id, for the QEMU tests (docs/design/stick-backup-boot.md).\n'
+        'if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi\n')
+
+
 def menu(arch, timeout=10, default=0):
     """The menu make-img.sh writes: amd64's is what it wrote before A4, with
-    ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05."""
+    ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05, and
+    stick-backup-boot.md's ids, hook and two backup entries since 2026-12-06."""
     serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
     pre = "$cmdline " if arch == "arm64" else ""
 
-    def entry(title, args):
-        return (f'menuentry "{title}" {{\n    set gfxpayload=keep\n'
+    def entry(title, eid, args):
+        return (f'menuentry "{title}" --id {eid} {{\n    set gfxpayload=keep\n'
                 f"    linux  /casper/vmlinuz {pre}layerfs-path=ubuntu-server-minimal.backotter.squashfs "
                 f"hostname=backotter nopersistent $bko_media {args} ---\n    initrd /casper/initrd\n}}\n")
     stock = STOCK_GRUB[arch]
-    head = (f"set timeout={timeout}\nset default={default}\n\nloadfont unicode\n\n"
+    head = (f"set timeout={timeout}\nset default={default}\n{HOOK}\nloadfont unicode\n\n"
             "set menu_color_normal=white/black\nset menu_color_highlight=black/light-gray\n\n")
     head += make_img_cfg("PIN_CFG")
     if arch == "arm64":
         head += stock[stock.index("set cmdline="):stock.index("\nfi\n") + 4] + "\n"
     firmware = stock[stock.index("grub_platform"):] if arch == "amd64" else \
         stock[stock.index("menuentry 'Boot from next volume'"):]
-    return (head + entry("BackOtter rescue", "") + entry("BackOtter rescue (safe graphics)", "nomodeset")
-            + entry(f"BackOtter rescue (serial console {serial})", f"console=tty0 console={serial},115200n8")
+    sc = f"console=tty0 console={serial},115200n8"
+    return (head + entry("BackOtter rescue", "bko-rescue", "")
+            + entry("BackOtter rescue (safe graphics)", "bko-rescue-nomodeset", "nomodeset")
+            + entry(f"BackOtter rescue (serial console {serial})", "bko-rescue-serial", sc)
+            + entry("Back up this PC to this stick", "bko-backup", "bko.stick-backup")
+            + entry(f"Back up this PC to this stick (serial console {serial})", "bko-backup-serial",
+                    sc + " bko.stick-backup")
             + firmware)
+
+
+def entries(grub):
+    """The menu's entries: {id: (title, the linux line's words)}."""
+    got = {}
+    for m in re.finditer(r'^menuentry "([^"]*)" --id (\S+) \{\n(.*?)^\}', grub, re.S | re.M):
+        line = re.search(r"^\s*linux\s+(.*)$", m.group(3), re.M).group(1)
+        got[m.group(2)] = (m.group(1), line.split())
+    return got
 
 
 def wr(path, data, mode=0o644):
@@ -594,6 +615,29 @@ class MakeImgMenu(unittest.TestCase):
 
     def test_amd64_test_menu(self):
         self.assertEqual(self.build("amd64", "--test")[1], menu("amd64", 3, 2))
+
+    def test_backup_entries(self):
+        # stick-backup-boot.md, test 1: two backup entries, each its rescue
+        # twin plus bko.stick-backup; the default and timeout as before, and
+        # the hook after them.  Both arches, the stock and the --test menu.
+        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 2)):
+            with self.subTest(arch=arch):
+                grub = self.build(arch, *opts)[1]
+                serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
+                got = entries(grub)
+                self.assertEqual(list(got), ["bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial",
+                                             "bko-backup", "bko-backup-serial"])
+                self.assertEqual(got["bko-backup"][0], "Back up this PC to this stick")
+                self.assertEqual(got["bko-backup-serial"][0], f"Back up this PC to this stick (serial console {serial})")
+                for backup, twin in (("bko-backup", "bko-rescue"), ("bko-backup-serial", "bko-rescue-serial")):
+                    words = got[twin][1]
+                    self.assertEqual(words[-1], "---")
+                    self.assertEqual(got[backup][1], words[:-1] + ["bko.stick-backup", "---"])
+                for eid in ("bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial"):
+                    self.assertNotIn("bko.stick-backup", got[eid][1])
+                self.assertTrue(grub.startswith(f"set timeout={timeout}\nset default={default}\n{HOOK}"), grub[:300])
+                # The backup entries come before the firmware's.
+                self.assertLess(grub.index("bko-backup-serial"), grub.index("menuentry 'Boot from next volume'"))
 
     def test_arm64(self):
         img, grub, md5 = self.build("arm64", "--test")

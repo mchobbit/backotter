@@ -27,7 +27,14 @@
 #     base's manifest.full (slim-base-layer.sh writes a new .manifest)
 #   - gets a GRUB menu with BackOtter entries only: normal, safe graphics,
 #     and serial console (console=ttyS0, for IPMI serial-over-LAN and tests;
-#     ttyAMA0 on arm64, whose image also keeps the stock menu's $cmdline)
+#     ttyAMA0 on arm64, whose image also keeps the stock menu's $cmdline);
+#     then "Back up this PC to this stick", normal and serial console, the
+#     same with bko.stick-backup, on which the console starts bko-stick-backup
+#     (docs/design/stick-backup-boot.md).  Each has an --id (bko-rescue,
+#     bko-rescue-nomodeset, bko-rescue-serial, bko-backup,
+#     bko-backup-serial); the default stays the first, and $bko_entry, which
+#     nothing in an image sets, picks another (the QEMU tests set it in their
+#     stick copy's EFI partition grub.cfg)
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -277,11 +284,11 @@ elif [ -e "$cmdpath/grub.cfg" ]; then
 fi
 EOF
 
-entry() {   # entry TITLE EXTRA_KERNEL_ARGS
+entry() {   # entry TITLE ID EXTRA_KERNEL_ARGS
     cat <<EOF
-menuentry "$1" {
+menuentry "$1" --id $2 {
     set gfxpayload=keep
-    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media $2 ---
+    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media $3 ---
     initrd /casper/initrd
 }
 EOF
@@ -290,6 +297,8 @@ EOF
     cat <<EOF
 set timeout=$TIMEOUT
 set default=$DEFAULT
+# An entry by its --id, for the QEMU tests (docs/design/stick-backup-boot.md).
+if [ -n "\$bko_entry" ]; then set default="\$bko_entry"; set timeout=1; fi
 
 loadfont unicode
 
@@ -302,9 +311,13 @@ EOF
         sed -n '/^set cmdline=/,/^fi$/p' "$work/grub.cfg.stock"
         echo
     fi
-    entry "BackOtter rescue" ""
-    entry "BackOtter rescue (safe graphics)" "nomodeset"
-    entry "BackOtter rescue (serial console $serial)" "console=tty0 console=$serial,115200n8"
+    entry "BackOtter rescue" bko-rescue ""
+    entry "BackOtter rescue (safe graphics)" bko-rescue-nomodeset "nomodeset"
+    entry "BackOtter rescue (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
+    # The console starts bko-stick-backup on bko.stick-backup (stick-backup-boot.md).
+    entry "Back up this PC to this stick" bko-backup "bko.stick-backup"
+    entry "Back up this PC to this stick (serial console $serial)" bko-backup-serial \
+        "console=tty0 console=$serial,115200n8 bko.stick-backup"
     # The stock menu's firmware entries (UEFI only; arm64's menu, UEFI-only,
     # has no grub_platform test).
     if [[ $arch == arm64 ]]; then

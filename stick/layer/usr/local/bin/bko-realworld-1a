@@ -240,7 +240,9 @@ for d in "${INTERNAL[@]}"; do LOAD+=(--map "$d=/dev/$d" --erase "/dev/$d"); done
 # A bko-holt whose load has --only-disk leaves every other disk (the stick, the
 # external drive) alone: never a target, never written.  Without it, the
 # check of the plan below is all.
+ONLY_DISK=no
 if holt_has_only_disk; then
+    ONLY_DISK=yes
     for d in "${INTERNAL[@]}"; do LOAD+=(--only-disk "$d"); done
     say "this bko-holt's load takes --only-disk: only ${INTERNAL[*]} can be written"
 else
@@ -253,7 +255,15 @@ rc=$?
 tee -a "$LOG" <"$LOGDIR/plan.txt"
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
 for d in "$EXTERNAL" "$STICK"; do
-    ! grep -qE "/dev/$d([^a-z0-9]|$)" "$LOGDIR/plan.txt" || die "the plan touches /dev/$d, which must be left alone; nothing has been erased"
+    if [[ $ONLY_DISK == no ]]; then
+        ! grep -qE "/dev/$d([^a-z0-9]|$)" "$LOGDIR/plan.txt" || die "the plan touches /dev/$d, which must be left alone; nothing has been erased"
+    else
+        # A disk, or a partition of it, that the plan maps to ("# ... ->
+        # /dev/X") or a command names; not the plan's other comments, which
+        # under --only-disk list the disks it leaves alone (bs1-restore's test).
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$LOGDIR/plan.txt" ||
+            die "the plan touches /dev/$d, which must be left alone; nothing has been erased"
+    fi
 done
 
 step "wiping the internal disks"

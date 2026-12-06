@@ -406,11 +406,13 @@ if [ "$(uname)" = Linux ] && [ -e /etc/slackware-version ] && has slackpkg; then
         [ -d "/lib/modules/$k/kernel" ] || { say "no modules for the new kernel ($k)"; exit 1; }
         if [ -e /boot/initrd.gz ]; then
             # The command the initrd was made with, for the new kernel; else
-            # the command generator's for this root.
+            # the command generator's for this root.  command_line is
+            # mkinitrd's "$0 $*": "/sbin/mkinitrd -c -k ...", its path first
+            # when it was run from PATH.
             cmd=""
             [ -s /boot/initrd-tree/command_line ] && cmd=$(sed 's/ -k [^ ]*//' /boot/initrd-tree/command_line)
             [ -n "$cmd" ] || cmd=$(/usr/share/mkinitrd/mkinitrd_command_generator.sh -r -k "$k" | grep '^mkinitrd ')
-            case $cmd in mkinitrd\ *) ;; *) say "no mkinitrd command for kernel $k"; exit 1 ;; esac
+            case $cmd in mkinitrd\ *|*/mkinitrd\ *) ;; *) say "no mkinitrd command for kernel $k"; exit 1 ;; esac
             sh -c "$cmd -k $k" || { say "mkinitrd failed for kernel $k"; exit 1; }
         fi
         if [ -e /boot/efi/EFI/Slackware/elilo.conf ]; then

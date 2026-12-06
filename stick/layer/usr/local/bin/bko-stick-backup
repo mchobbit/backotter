@@ -544,7 +544,7 @@ say "machine: ${host:-no hostname}, $os, folder $mid"
 
 # Into RAM: a dump that fails stops the run before anything is written.
 step "reading the layout"
-chroot_dump "$WORK/layout.json" || die "bko-holt dump failed"
+chroot_dump "$WORK/layout.json" || die "$DUMP_WHY"
 
 MDIR=$BK/backups/machines/$mid
 REPO=$MDIR/repo
@@ -904,6 +904,10 @@ must "${RUSTIC[@]}" $(rlog check) check --read-data
 save_rustic_log check
 
 step "the README"
+# The README's command is run later with this stick's bko-holt, the one in
+# $BIN: --only-disk only when its load takes it.
+ONLY_DISK=no
+! holt_has_only_disk || ONLY_DISK=yes
 if [[ ${#EXCL[@]} -gt 0 ]]; then
     for p in "${EXCL[@]}"; do printf '%s\t%s\n' "${CAND[$p]}" "$p"; done >"$MDIR/excluded.txt"
 else
@@ -936,10 +940,18 @@ fi
     echo "     put the password in a file in RAM, e.g. /run/pw, then"
     load="     bko-holt load \$M/layout.json"
     for d in "${INTERNAL[@]}"; do load+=" --map $d=/dev/$d --erase /dev/$d"; done
-    echo "$load --repo \$M/repo \\"
-    echo "       --password-file /run/pw --snapshot latest:$SRC_SNAP --archiver rustic-bko"
+    echo "$load \\"
+    if [[ $ONLY_DISK == yes ]]; then
+        only="      "
+        for d in "${INTERNAL[@]}"; do only+=" --only-disk $d"; done
+        echo "$only \\"
+    fi
+    echo "       --repo \$M/repo --password-file /run/pw --snapshot latest:$SRC_SNAP \\"
+    echo "       --archiver rustic-bko"
     echo "     prints the plan; check the disks it names, then run it again with"
     echo "     --through restore --commit, then --through close --commit."
+    [[ $ONLY_DISK != yes ]] ||
+        echo "     (--only-disk: it writes to no other disk, this stick included.)"
     echo "logs/ has each run's log, layouts/ each run's disk layout."
 } >"$MDIR/README.txt.new" && mv "$MDIR/README.txt.new" "$MDIR/README.txt" || die "can't write README.txt"
 

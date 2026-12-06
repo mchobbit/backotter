@@ -93,7 +93,12 @@ machine leaves the stick and the disks byte-for-byte as they were.
    `ro,rescue=nologreplay`), so a wrong one stops the run here.
 4. **Dump the layout** to RAM (`bko-holt dump` in the chroot, into
    `/run/backotter/stick-backup/<stamp>/`), so a dump that fails stops the
-   run before any write; it is copied to partition 4 later.
+   run before any write; it is copied to partition 4 later.  The dump gets
+   `--only-disk` for each internal disk.  A bko-holt from 2026-12-05 on
+   refuses it when the installed system mounts something at a system path
+   from another disk ("--only-disk leaves out D, which the system being
+   dumped needs (why): name it too"); the run stops with that message, not
+   just "bko-holt dump failed" (bko-realworld-1a likewise).
 5. **Confirm**: one screen naming the installed system, its disks (model,
    serial, size), the stick, and what happens to partition 4: created,
    created over old backups (`--wipe-old-backups`), "finish the partition
@@ -202,6 +207,11 @@ untouched in v1: writing `machines/<install-id>/system.json` for bko-rescue
 needs the backup tool's system.json writer (`bko-holt`'s `stick_write`
 exists as a library function, no command yet), so restoring from the stick
 goes through `bko-holt load` directly, as in `bko-realworld-1a`.
+README.txt's command adds `--only-disk <disk>` for each internal disk when
+the stick's bko-holt load takes it (layload.md; bko-holt from 2026-12-05 on,
+so not before the next image round), and then load writes to no other disk,
+the stick included.  bko-realworld-1a's load gets the same, gated the same
+way (`holt_has_only_disk` in bko-stick-lib).
 
 The password is never written anywhere.  It is the only way into the
 backup; README.txt says so.

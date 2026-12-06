@@ -329,20 +329,48 @@ release_mnt() {     # release_mnt DIR
     done
 }
 
+# Whether $BIN/bko-holt's load takes --only-disk (bko-holt from 2026-12-05
+# on): with it, a disk load isn't given is never a target and never written.
+# The images and BACKOTTER partitions before the next image round carry one
+# without it; then load runs as before.  (The help captured first: grep -q
+# leaving early under pipefail would make a match look like none.)
+holt_has_only_disk() {
+    local h
+    h=$("$BIN/bko-holt" load --help 2>&1)
+    grep -qE '^ +--only-disk[ =]' <<<"$h"
+}
+
 # Runs the tested dump inside the installed system, where /etc and the mounts
 # are its own.  The stick's kernel and command line are what it reports as
-# running; load uses neither.
+# running; load uses neither.  On a failure DUMP_WHY says why, for die:
+# bko-holt's own words when it refused the disks (from 2026-12-05 on, a system
+# that mounts something at a system path from a disk outside INTERNAL is
+# refused, "--only-disk leaves out D, which the system being dumped needs
+# (why): name it too"), else "bko-holt dump failed".
+# shellcheck disable=SC2034  # DUMP_WHY is the callers'
 chroot_dump() {     # chroot_dump OUTPUT
-    local args=() d b rc
+    local args=() d b rc err why
+    DUMP_WHY="bko-holt dump failed"
     for d in "${INTERNAL[@]}"; do args+=(--only-disk "$d"); done
     for b in dev proc sys run; do
         mount --rbind --make-rslave "/$b" "$SRC/$b" || { unbind; return 1; }
     done
+    err=$RUN/dump.err
     say "\$ chroot $SRC $BIN/bko-holt dump ${args[*]} > $1"
-    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chroot "$SRC" "$BIN/bko-holt" dump "${args[@]}" >"$1" 2>>"$LOG"
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chroot "$SRC" "$BIN/bko-holt" dump "${args[@]}" >"$1" 2>"$err"
     rc=$?
+    cat "$err" >>"$LOG"
     say "  exit $rc, $(wc -c <"$1") bytes"
     unbind
+    if [[ $rc -ne 0 ]]; then
+        # "bko-holt dump: A; B": each refusal of the disks on its own line.
+        why=$(sed -n 's/^bko-holt dump: //p' "$err" | sed 's/; /\n/g' |
+            grep -E -e '--only-disk leaves out ' -e '^--exclude-disk .*needs this disk')
+        if [[ -n $why ]]; then
+            DUMP_WHY="the installed system needs a disk besides the internal ones (${INTERNAL[*]}), which are all this backs up: ${why//$'\n'/; }"
+        fi
+    fi
+    rm -f "$err"
     return "$rc"
 }
 

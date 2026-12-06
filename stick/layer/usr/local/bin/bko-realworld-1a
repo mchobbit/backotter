@@ -213,7 +213,7 @@ for d in sys.argv[1:]:
 
 step "saving the layout"
 LAYOUT=$LOGDIR/layout.json
-chroot_dump "$LAYOUT" || die "bko-holt dump failed"
+chroot_dump "$LAYOUT" || die "$DUMP_WHY"
 must cp "$LAYOUT" "$REPO_DIR/layout.json"
 LAYOUT=$REPO_DIR/layout.json
 
@@ -237,6 +237,15 @@ must umount --recursive "$SRC"
 release_src
 LOAD=("$BIN/bko-holt" load "$LAYOUT")
 for d in "${INTERNAL[@]}"; do LOAD+=(--map "$d=/dev/$d" --erase "/dev/$d"); done
+# A bko-holt whose load has --only-disk leaves every other disk (the stick, the
+# external drive) alone: never a target, never written.  Without it, the
+# check of the plan below is all.
+if holt_has_only_disk; then
+    for d in "${INTERNAL[@]}"; do LOAD+=(--only-disk "$d"); done
+    say "this bko-holt's load takes --only-disk: only ${INTERNAL[*]} can be written"
+else
+    say "this bko-holt's load has no --only-disk: the plan is checked for the other disks instead"
+fi
 LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "latest:$SRC" --archiver "$BIN/rustic-bko")
 LOADED=yes
 "${LOAD[@]}" >"$LOGDIR/plan.txt" 2>&1
@@ -313,7 +322,7 @@ step "reading the restored system's layout"
 find_roots
 [[ ${#ROOTS[@]} -eq 1 && ${ROOTS[0]} == "$ROOT" ]] || die "the restored system's root isn't on $ROOT"
 mount_installed "$ROOT"
-chroot_dump "$LOGDIR/after.json" || die "bko-holt dump of the restored system failed"
+chroot_dump "$LOGDIR/after.json" || die "the restored system: $DUMP_WHY"
 must umount --recursive "$SRC"
 run efibootmgr -v
 

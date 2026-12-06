@@ -65,6 +65,8 @@
 #     headers, DKMS) happens in a throwaway overlay; only the module lands
 #     in the layer.
 #   - adds restic-bko, rustic-bko and bko-holt in /usr/local/bin
+#   - swap in compressed RAM only: systemd-zram-generator's zram0, half of
+#     RAM at most 8 GiB (docs/design/rescue-ram.md, R4); never a disk's
 #   - tty1 and serial consoles run /usr/lib/backotter/console as root;
 #     tty2-tty6 are root shells
 #   - DHCP on wired interfaces; nothing waits for the network at boot
@@ -92,7 +94,9 @@ PACKAGES=(wpasupplicant efibootmgr zfsutils-linux openssh-server jfsutils)
 # From Ubuntu's archive, release pocket, main and universe: only these may
 # come from there (apt preferences pin everything else away).
 ARCHIVE=http://archive.ubuntu.com/ubuntu/
-ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools)
+# systemd-zram-generator (universe): compressed swap in RAM, zram0
+# (docs/design/rescue-ram.md, R4; its config is stick/layer's).
+ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator)
 # The release's -updates and -security pockets, whatever they have newer than
 # the above: the base is up to date with them (slim-base-layer.sh), so the
 # layer must be too.  Through another host of Ubuntu's, which serves the same
@@ -528,6 +532,12 @@ in_root dpkg --audit | grep . && die "dpkg --audit reports problems"
 for c in wpa_supplicant efibootmgr zpool zfs sshd mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do
     in_root sh -c "command -v $c" >/dev/null || die "missing $c after install"
 done
+# zram (docs/design/rescue-ram.md, R4): the generator, and stick/layer's config for it.
+[[ -x $root/usr/lib/systemd/system-generators/zram-generator ]] ||
+    die "systemd-zram-generator installed no /usr/lib/systemd/system-generators/zram-generator"
+grep -qx '\[zram0\]' "$root/etc/systemd/zram-generator.conf" 2>/dev/null &&
+    grep -qx 'zram-size = min(ram / 2, 8192)' "$root/etc/systemd/zram-generator.conf" ||
+    die "/etc/systemd/zram-generator.conf is missing, or isn't stick/layer's"
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"
 [[ $vermagic == "$KVER "* ]] || die "the bcachefs module is for ${vermagic%% *}, not $KVER"
 for u in "${MASK_UNITS[@]}"; do

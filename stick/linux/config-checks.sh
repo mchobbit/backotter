@@ -2,10 +2,18 @@
 # partitions).
 #
 # Finds the config partition the way docs/design/stick-config.md says: on the
-# disk casper mounted at /cdrom only, as the marker describes it.  "rw" also
+# disk casper mounted at /cdrom only (run from RAM, the stick live_medium
+# names), as the marker describes it.  "rw" also
 # checks stick.json, writes a file and reads it back after remounting.
 cat >/run/bko-config.sh <<'EOF'
 src=$(findmnt -n -o SOURCE /cdrom) || { echo "nothing mounted on /cdrom"; exit 1; }
+# Run from RAM (toram), /cdrom is a tmpfs: the stick is the one bko-stick-lib's live_medium names (docs/design/rescue-ram.md, R3c).
+where="/cdrom is $src"
+if ! test -b "$src"; then
+  where="/cdrom is $src (run from RAM)"
+  src=$(bash -c '. /usr/local/bin/bko-stick-lib && live_medium') || { echo "$where, and live_medium finds no stick"; exit 1; }
+  where="$where, live_medium names $src"
+fi
 parent=$(lsblk -no PKNAME "$src" | head -n 1)
 disk=/dev/${parent:-${src#/dev/}}
 eval "$(python3 -c 'import json; m = json.load(open("/cdrom/.disk/backotter.json")); p = m["config_partition"]; print("num=%s sectors=%s label=%s serial=%s image_id=%s" % (p["number"], p["sectors"], p["label"], p["fat_serial"], m["image_id"]))')"
@@ -13,13 +21,13 @@ part=
 for f in /sys/class/block/${disk#/dev/}/*/partition; do
   test "$(cat "$f")" = "$num" && part=/dev/$(basename "$(dirname "$f")")
 done
-test -n "$part" || { echo "no partition $num on $disk (/cdrom is $src)"; exit 1; }
+test -n "$part" || { echo "no partition $num on $disk ($where)"; exit 1; }
 test "$(cat /sys/class/block/${part#/dev/}/size)" = "$sectors" || { echo "$part: not $sectors sectors"; exit 1; }
 test "$(blkid -o value -s TYPE "$part")" = vfat || { echo "$part: not FAT"; exit 1; }
 test "$(blkid -o value -s LABEL "$part")" = "$label" || { echo "$part: label is not $label"; exit 1; }
 test "$(blkid -o value -s UUID "$part")" = "$serial" || { echo "$part: serial is not $serial"; exit 1; }
 case ${1:-find} in
-find) echo "/cdrom is $src; config is $part, $label $serial" ;;
+find) echo "$where; config is $part, $label $serial" ;;
 rw)
   mnt=/run/bko-cfg; mkdir -p $mnt
   mount -o flush,nosuid,nodev,noexec "$part" $mnt || exit 1

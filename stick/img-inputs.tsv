@@ -33,6 +33,10 @@ linux	stick/linux/config-checks.sh	tests
 linux	stick/linux/manifest.sh	tests
 linux	stick/linux/two-stick-checks.sh	tests
 -	stick/linux/oldmenu-checks.sh	none	uefi-2stick-oldmenu's checks; that mode isn't in img-one.sh's list
+linux	stick/linux/swapdisk-checks.sh	tests
+-	stick/linux/toram-checks.sh	none	the toram modes' checks (rescue-ram.md); those modes aren't in img-one.sh's list
+-	stick/linux/toram-pulled-checks.sh	none	the toram modes' checks (rescue-ram.md); those modes aren't in img-one.sh's list
+-	stick/linux/lowmem-checks.sh	none	the toram-lowmem modes' checks (rescue-ram.md); those modes aren't in img-one.sh's list
 freebsd	stick/freebsd/checks.sh	tests
 freebsd	stick/freebsd/config-checks.sh	tests
 freebsd	stick/freebsd/manifest.sh	tests

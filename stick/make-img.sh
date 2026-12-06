@@ -18,16 +18,20 @@
 #     the casper initrd slim-base-layer.sh made for it
 #   - appends a small archive to that initrd, so that it looks at no disk but
 #     the live medium (docs/design/ro-boot.md): casper probe-mounts only ISO
-#     9660, sets up no swap, and udev's md, LVM and bcache rules are masked
+#     9660, sets up no swap, and udev's md, LVM and bcache rules are masked;
+#     and with toram casper copies only the squashfs files and .disk/ to RAM
+#     (docs/design/rescue-ram.md, R3b)
 #   - adds casper/ubuntu-server-minimal.backotter.squashfs on top of it
 #   - drops the stock ubuntu-server and installer layers (their copies of
 #     /var/lib/dpkg/status don't match the slimmed base, and Subiquity needs
 #     snapd), pool/ and dists/ (packages for offline installs),
 #     install-sources.yaml (the installer's list of layers), and the stock
 #     base's manifest.full (slim-base-layer.sh writes a new .manifest)
-#   - gets a GRUB menu with BackOtter entries only: normal, safe graphics,
-#     and serial console (console=ttyS0, for IPMI serial-over-LAN and tests;
-#     ttyAMA0 on arm64, whose image also keeps the stock menu's $cmdline);
+#   - gets a GRUB menu with BackOtter entries only: normal, run from RAM
+#     (toram, docs/design/rescue-ram.md), safe graphics, serial console
+#     (console=ttyS0, for IPMI serial-over-LAN and tests; ttyAMA0 on arm64,
+#     whose image also keeps the stock menu's $cmdline), and run from RAM on
+#     the serial console;
 #     then "Back up this PC to this stick", normal and serial console, the
 #     same with bko.stick-backup, on which the console starts bko-stick-backup
 #     (docs/design/stick-backup-boot.md); then "Restore this PC from this
@@ -42,8 +46,9 @@
 #     the ISO's menu and loads it from the ISO's boot/grub/i386-pc if it is
 #     there.  If the disk can't be told (a CD, an older stick's GRUB) or
 #     btrfs can't be read, the test is false and the entries stay hidden.
-#     Each entry has an --id (bko-rescue, bko-rescue-nomodeset,
-#     bko-rescue-serial, bko-backup, bko-backup-serial, bko-restore,
+#     Each entry has an --id (bko-rescue, bko-rescue-toram,
+#     bko-rescue-nomodeset, bko-rescue-serial, bko-rescue-toram-serial,
+#     bko-backup, bko-backup-serial, bko-restore,
 #     bko-restore-serial); the default stays the first, and $bko_entry, which
 #     nothing in an image sets, picks another (the QEMU tests set it in their
 #     stick copy's EFI partition grub.cfg)
@@ -87,7 +92,7 @@ die() { echo "make-img: $*" >&2; exit 1; }
 
 if [[ ${1:-} == --test ]]; then
     TIMEOUT=3
-    DEFAULT=2   # the serial-console entry
+    DEFAULT=3   # the serial-console entry
     shift
 fi
 [[ $# -eq 3 || $# -eq 4 ]] || die "usage: $0 [--test] SOURCE_ISO SLIM_DIR LAYER_DIR [OUT_IMG]"
@@ -347,8 +352,14 @@ EOF
         echo
     fi
     entry "BackOtter rescue" bko-rescue ""
+    # casper's toram: the squashfs files copied to RAM, so the stick can be
+    # pulled once the system is up (docs/design/rescue-ram.md, R3a); the
+    # serial twin beside the rescue's.  Never the default (Q1).
+    entry "BackOtter rescue (run from RAM)" bko-rescue-toram "toram"
     entry "BackOtter rescue (safe graphics)" bko-rescue-nomodeset "nomodeset"
     entry "BackOtter rescue (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
+    entry "BackOtter rescue (run from RAM, serial console $serial)" bko-rescue-toram-serial \
+        "console=tty0 console=$serial,115200n8 toram"
     # The console starts bko-stick-backup on bko.stick-backup (stick-backup-boot.md).
     entry "Back up this PC to this stick" bko-backup "bko.stick-backup"
     entry "Back up this PC to this stick (serial console $serial)" bko-backup-serial \
@@ -500,14 +511,108 @@ mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
         $(grep -cF 'if [ "${timeout}" -lt "${LIVEMEDIA_TIMEOUT}" ]; then' "$casper_script") -eq 1 ]] ||
         die 'scripts/casper'\''s find_livefs doesn'\''t try ${LIVEMEDIA} first, as one line, and wait ${LIVEMEDIA_TIMEOUT}: see docs/design/ro-boot.md, "Two sticks"'
 }
+# Run from RAM (docs/design/rescue-ram.md, R3b): the toram entry's casper
+# copies the live medium into a tmpfs, but all of it, the kernel, the 80 MB
+# initrd, boot/ and EFI/ too.  In the RAM case copy_live_to copies only what
+# the system mounts from it, casper/*.squashfs (setup_overlay mounts the
+# layerfs-path= chain and reads nothing beside it), and .disk/ (the marker,
+# the casper UUID, and .disk/info, which casper-bottom reads), and sizes the
+# tmpfs, and its test of MemFree + Cached (too little, and it warns and stays
+# on the stick), to that, with fs_size's 5% on top.  The stock function,
+# whole and whitespace-exact (casper 26.10.2), and its toram caller, once
+# each; anything else stops the build.
+IFS= read -r -d '' stock_copy <<'EOF' || true
+copy_live_to() {
+    copyfrom="${1}"
+    copytodev="${2}"
+    copyto="${copyfrom}_swap"
+
+    size=$(fs_size "" ${copyfrom} "used")
+
+    if [ "${copytodev}" = "ram" ]; then
+        # copying to ram:
+        freespace=$(awk '/^MemFree:/{f=$2} /^Cached:/{c=$2} END{print f+c}' /proc/meminfo)
+        mount_options="-o size=${size}k"
+        free_string="memory"
+        fstype="tmpfs"
+        dev="/dev/shm"
+    else
+        # it should be a writable block device
+        if [ -b "${copytodev}" ]; then
+            dev="${copytodev}"
+            free_string="space"
+            fstype=$(get_fstype "${dev}")
+            freespace=$(fs_size "${dev}")
+        else
+            [ "$quiet" != "y" ] && log_warning_msg "${copytodev} is not a block device."
+            return 1
+        fi
+    fi
+    if [ "${freespace}" -lt "${size}" ] ; then
+        [ "$quiet" != "y" ] && log_warning_msg "Not enough free ${free_string} (${freespace}k < ${size}k) to copy live media in ${copytodev}."
+        return 1
+    fi
+
+    # begin copying..
+    mkdir "${copyto}"
+    echo "mount -t ${fstype} ${mount_options} ${dev} ${copyto}"
+    mount -t "${fstype}" ${mount_options} "${dev}" "${copyto}"
+    cp -a ${copyfrom}/* ${copyto}
+    if [ -e ${copyfrom}/.disk ]; then
+        cp -a ${copyfrom}/.disk ${copyto}
+    fi
+    umount ${copyfrom}
+    mount -r -o move ${copyto} ${copyfrom}
+    rmdir ${copyto}
+    return 0
+}
+EOF
+# shellcheck disable=SC2016  # casper's text, not ours
+{
+    stock_copy=$'\n'$stock_copy
+    stock_size='    size=$(fs_size "" ${copyfrom} "used")'
+    stock_cp='    cp -a ${copyfrom}/* ${copyto}'
+    IFS= read -r -d '' ours_size <<'EOF' || true
+    if [ "${copytodev}" = "ram" ]; then
+        # BackOtter (docs/design/rescue-ram.md, R3b): what the RAM copy holds.
+        size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyfrom}/.disk" | awk '{ s += $1 } END { print s + int(s / 20) }')
+    else
+        size=$(fs_size "" ${copyfrom} "used")
+    fi
+EOF
+    IFS= read -r -d '' ours_cp <<'EOF' || true
+    if [ "${copytodev}" = "ram" ]; then
+        # BackOtter (docs/design/rescue-ram.md, R3b): the squashfs files only.
+        mkdir -p "${copyto}/${LIVE_MEDIA_PATH}"
+        cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyto}/${LIVE_MEDIA_PATH}/"
+    else
+        cp -a ${copyfrom}/* ${copyto}
+    fi
+EOF
+    ours_copy=${stock_copy/$'\n'"$stock_size"$'\n'/$'\n'"$ours_size"}
+    ours_copy=${ours_copy/$'\n'"$stock_cp"$'\n'/$'\n'"$ours_cp"}
+    copy_text=$(cat "$casper_script"; echo .)
+    copy_text=${copy_text%.}
+    copy_rest=${copy_text//"$stock_copy"/}
+    (( ${#copy_text} - ${#copy_rest} == ${#stock_copy} )) ||
+        die "scripts/casper's copy_live_to isn't the stock function, once: see docs/design/rescue-ram.md"
+    [[ $(grep -cxF '        live_dest="ram"' "$casper_script") -eq 1 &&
+        $(grep -cxF '        copy_live_to "${livefs_root}" "${live_dest}"' "$casper_script") -eq 1 ]] ||
+        die 'scripts/casper doesn'\''t set live_dest="ram" for toram and call copy_live_to with it, once each: see docs/design/rescue-ram.md'
+}
 
 stage=$work/initrd.stage
 mkdir -p "$stage/scripts/casper-bottom" "$stage/etc/udev/rules.d" "$stage/conf/conf.d"
 cp -p "$casper_script" "$stage/scripts/casper"
 casper_text=$(cat "$casper_script"; echo .)
 casper_text=${casper_text%.}
-printf '%s' "${casper_text/$'\n'"$stock_lm"$'\n'/$'\n'"$ours_lm"$'\n'}" >"$stage/scripts/casper"
+casper_text=${casper_text/$'\n'"$stock_lm"$'\n'/$'\n'"$ours_lm"$'\n'}
+printf '%s' "${casper_text/"$stock_copy"/"$ours_copy"}" >"$stage/scripts/casper"
 [[ $(grep -cxF "$ours_lm" "$stage/scripts/casper") -eq 1 ]] || die "couldn't patch scripts/casper's find_livefs"
+# shellcheck disable=SC2016  # casper's text, not ours
+[[ $(grep -cF 'size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 ]] ||
+    die "couldn't patch scripts/casper's copy_live_to"
 cp -p "$uuid_conf" "$stage/conf/uuid.conf"
 echo "$image_id" >"$stage/conf/uuid.conf"
 cat >"$stage/conf/conf.d/backotter-live-media.conf" <<'EOF'

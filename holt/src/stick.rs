@@ -1626,36 +1626,81 @@ fn dmi_uuid_here(sys: &Sys, fam: Option<Family>) -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
+/// The disk SRC (a /dev path, or a kernel name) is, or is a partition of,
+/// as /sys/block lists them.
+fn disk_of_linux(sys: &Sys, src: &str) -> Option<String> {
+    let name = src.strip_prefix("/dev/").unwrap_or(src);
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    if sys.is_dir(&format!("/sys/block/{name}")) {
+        return Some(name.to_string());
+    }
+    sys.list("/sys/block")
+        .into_iter()
+        .find(|d| sys.is_dir(&format!("/sys/block/{d}/{name}")))
+}
+
+/// The partition the command line's live-media=/dev/disk/by-partuuid/UUID
+/// names, by the kernel's name for it (/dev/NAME), when this system has it.
+/// make-img.sh's menu passes it on every stick boot: the stick's partition 1.
+/// Once bko-stick-backup gave the stick new GUIDs (sgdisk -G), the UUID is
+/// the new one its /run/backotter/moved-partuuids maps it to ("OLD NEW" a line).
+fn live_media_linux(sys: &Sys) -> Option<String> {
+    let cmdline = sys.read("/proc/cmdline")?;
+    let mut uuid = cmdline
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("live-media=/dev/disk/by-partuuid/"))?
+        .to_ascii_lowercase();
+    for line in sys
+        .read("/run/backotter/moved-partuuids")
+        .unwrap_or_default()
+        .lines()
+    {
+        let mut w = line.split_whitespace();
+        if let (Some(old), Some(new)) = (w.next(), w.next()) {
+            if old == uuid {
+                uuid = new.to_string();
+            }
+        }
+    }
+    if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let target = sys.readlink(&format!("/dev/disk/by-partuuid/{uuid}"))?;
+    let name = target.rsplit('/').next().unwrap_or("");
+    (!name.is_empty()).then(|| format!("/dev/{name}"))
+}
+
 /// Linux: the disk casper mounted at /cdrom, and its partition N, as the
-/// kernel numbers them (stick/linux/config-checks.sh does the same).
+/// kernel numbers them (stick/linux/config-checks.sh does the same).  After
+/// `toram` /cdrom is a tmpfs, a copy in RAM (docs/design/rescue-ram.md, R3c):
+/// then the disk of the partition the command line's live-media= names, as
+/// bko-stick-lib's `live_medium`.  A stick of another image swapped in since
+/// the boot is `damaged`: its config partition's FAT serial and stick.json
+/// aren't the marker's, the RAM copy's (`check_identity`, `read_config`).
 fn locate_linux(sys: &Sys, m: &Marker) -> Result<Located, NotOk> {
     let missing = |why: String| not_ok("missing", why);
     let mounts =
         crate::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default());
     let src = mounts.iter().find(|x| x.target == "/cdrom").map(|x| x.source.clone()).ok_or_else(|| missing("nothing is mounted on /cdrom: this system wasn't started from a BackOtter rescue stick".into()))?;
-    let name = src.strip_prefix("/dev/").unwrap_or(&src).to_string();
-    let disk = if sys.is_dir(&format!("/sys/block/{name}")) {
-        name.clone()
+    let (disk, found_by, whence) = if let Some(d) = disk_of_linux(sys, &src) {
+        (d, "cdrom_mount", "/cdrom".to_string())
+    } else if let Some((p, d)) =
+        live_media_linux(sys).and_then(|p| disk_of_linux(sys, &p).map(|d| (p, d)))
+    {
+        (d, "live_media", format!("live-media= ({p})"))
     } else {
-        sys.list("/sys/block")
-            .into_iter()
-            .find(|d| {
-                !name.is_empty()
-                    && !name.contains('/')
-                    && sys.is_dir(&format!("/sys/block/{d}/{name}"))
-            })
-            .ok_or_else(|| {
-                missing(format!(
-                    "/cdrom is {src}, which is on no disk this system lists"
-                ))
-            })?
+        return Err(missing(format!(
+            "/cdrom is {src}, which is on no disk this system lists, and the command line names no partition (live-media=) that is: run from RAM (toram) off a CD, or the stick was unplugged"
+        )));
     };
     let base = format!("/sys/block/{disk}");
     let part = sys
         .list(&base)
         .into_iter()
         .find(|c| sys.read_u64(&format!("{base}/{c}/partition")) == Some(u64::from(m.number)))
-        .ok_or_else(|| missing(format!("{disk} (where /cdrom is) has no partition {}: the image was copied by a tool that copies files (Rufus in ISO mode, Ventoy), not written raw, or it was started from a CD", m.number)))?;
+        .ok_or_else(|| missing(format!("{disk} (where {whence} is) has no partition {}: the image was copied by a tool that copies files (Rufus in ISO mode, Ventoy), not written raw, or it was started from a CD", m.number)))?;
     let sectors = |p: &str| sys.read_u64(&format!("{p}/size"));
     let (start, size) = match (
         sys.read_u64(&format!("{base}/{part}/start")),
@@ -1678,7 +1723,7 @@ fn locate_linux(sys: &Sys, m: &Marker) -> Result<Located, NotOk> {
         .unwrap_or(512);
     Ok(Located {
         node: disk.clone(),
-        found_by: "cdrom_mount",
+        found_by,
         disk: RawDisk {
             name: disk.clone(),
             path: format!("/dev/{disk}"),
@@ -2197,6 +2242,99 @@ mod tests {
             Some("4c4c4544-0000-1111-2222-333344445555")
         );
         crate::testutil::golden_json("stick-json", "three", &v);
+    }
+
+    /// `linux_tree` after `toram` (docs/design/rescue-ram.md, R3c): /cdrom a
+    /// tmpfs, as casper's `copy_live_to` mounts it, and the command line's
+    /// live-media= naming sdc1 by PARTUUID; LINK false: no such partition
+    /// (the stick unplugged).
+    fn toram(t: &Tree, link: bool) {
+        t.file("/proc/self/mountinfo", "29 1 7:0 / / ro - squashfs /dev/loop0 ro\n30 29 0:40 / /cdrom ro,relatime - tmpfs /dev/shm rw,size=930000k\n")
+            .file("/proc/cmdline", "BOOT_IMAGE=/casper/vmlinuz layerfs-path=ubuntu-server-minimal.backotter.squashfs hostname=backotter nopersistent live-media=/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-000000000001 live-media-timeout=30 toram console=ttyS0,115200n8 ---\n");
+        if link {
+            t.symlink(
+                "/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-000000000001",
+                "../../sdc1",
+            );
+        }
+    }
+
+    #[test]
+    fn run_from_ram_finds_the_stick_by_live_media() {
+        let t = linux_tree(&config(three()), None);
+        toram(&t, true);
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.str_at(&["config", "state"]), Some("ok"));
+        assert_eq!(v.str_at(&["config", "dev"]), Some("/dev/sdc3"));
+        assert_eq!(v.str_at(&["boot_disk", "node"]), Some("sdc"));
+        assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("live_media"));
+        assert_eq!(v.arr_at(&["machines"]).len(), 3);
+        // bko-stick-backup's first run gave the stick new GUIDs since the
+        // boot: live-media='s UUID through its map.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        t.file("/run/backotter/moved-partuuids", "0a1b2c3d-0000-4000-8000-000000000002 0a1b2c3d-0000-4000-8000-000000000003\n0a1b2c3d-0000-4000-8000-000000000001 0a1b2c3d-0000-4000-8000-0000000000ff\n")
+            .symlink("/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-0000000000ff", "../../sdc1");
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("live_media"));
+        // A /cdrom on a disk is taken as before: live-media= isn't asked.
+        let t = linux_tree(&config(three()), None);
+        t.file(
+            "/proc/cmdline",
+            "live-media=/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-000000000001\n",
+        )
+        .symlink(
+            "/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-000000000001",
+            "../../nvme0n1",
+        );
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("cdrom_mount"));
+        assert_eq!(v.str_at(&["config", "dev"]), Some("/dev/sdc3"));
+    }
+
+    #[test]
+    fn run_from_ram_without_the_stick() {
+        // The stick unplugged since the boot: live-media='s partition is gone.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("missing")));
+        let why = v.str_at(&["config", "why"]).unwrap();
+        assert!(
+            why.contains("/cdrom is /dev/shm") && why.contains("live-media="),
+            "{why}"
+        );
+        // Off a CD: no live-media= at all.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, true);
+        t.file(
+            "/proc/cmdline",
+            "BOOT_IMAGE=/casper/vmlinuz hostname=backotter toram ---\n",
+        );
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("missing")));
+        // live-media= names something other than a partition by PARTUUID.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, true);
+        t.file("/proc/cmdline", "live-media=/dev/sdc1 toram\n");
+        let (_, code) = doc(&t);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn run_from_ram_with_another_stick_swapped_in() {
+        // Another image's stick in the booted one's place: its config
+        // partition isn't the RAM copy's marker's.
+        let mut c = config(three());
+        c[39] ^= 1;
+        let t = linux_tree(&c, None);
+        toram(&t, true);
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
+        assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("live_media"));
     }
 
     #[test]

@@ -14,7 +14,10 @@ set -euo pipefail
 user=backotter
 run=/run/backotter
 
-medium=$(findmnt -nro SOURCE /cdrom) || exit 0
+# The stick's partition 1: /cdrom's, or run from RAM the one the command line
+# names (bko-stick-lib's live_medium, docs/design/rescue-ram.md); none off a CD.
+# shellcheck source=/dev/null
+medium=$(. /usr/local/bin/bko-stick-lib && live_medium) || exit 0
 disk=$(lsblk -no PKNAME "$medium" | head -n 1)
 [[ -n $disk ]] || exit 0        # booted as a CD: no writable partition
 

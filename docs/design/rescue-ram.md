@@ -1,6 +1,6 @@
 # Linux rescue image: less RAM
 
-Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). Nothing has been built.
+Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open.
 
 ## Goal
 

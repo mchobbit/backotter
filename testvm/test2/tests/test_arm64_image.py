@@ -324,7 +324,8 @@ def menu(arch, timeout=10, default=0):
     ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05,
     stick-backup-boot.md's ids, hook and two backup entries since 2026-12-06,
     and stick-restore-boot.md's two restore entries, inside RESTORE_CFG's
-    restorable.json test, since the same day."""
+    restorable.json test, since the same day; rescue-ram.md's two toram
+    entries since 2026-12-06."""
     serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
     pre = "$cmdline " if arch == "arm64" else ""
 
@@ -343,8 +344,11 @@ def menu(arch, timeout=10, default=0):
         stock[stock.index("menuentry 'Boot from next volume'"):]
     sc = f"console=tty0 console={serial},115200n8"
     return (head + entry("BackOtter rescue", "bko-rescue", "")
+            + entry("BackOtter rescue (run from RAM)", "bko-rescue-toram", "toram")
             + entry("BackOtter rescue (safe graphics)", "bko-rescue-nomodeset", "nomodeset")
             + entry(f"BackOtter rescue (serial console {serial})", "bko-rescue-serial", sc)
+            + entry(f"BackOtter rescue (run from RAM, serial console {serial})", "bko-rescue-toram-serial",
+                    sc + " toram")
             + entry("Back up this PC to this stick", "bko-backup", "bko.stick-backup")
             + entry(f"Back up this PC to this stick (serial console {serial})", "bko-backup-serial",
                     sc + " bko.stick-backup")
@@ -426,6 +430,61 @@ find_livefs() {
     fi
     echo autodetected
     return 0
+}
+
+copy_live_to() {
+    copyfrom="${1}"
+    copytodev="${2}"
+    copyto="${copyfrom}_swap"
+
+    size=$(fs_size "" ${copyfrom} "used")
+
+    if [ "${copytodev}" = "ram" ]; then
+        # copying to ram:
+        freespace=$(awk '/^MemFree:/{f=$2} /^Cached:/{c=$2} END{print f+c}' /proc/meminfo)
+        mount_options="-o size=${size}k"
+        free_string="memory"
+        fstype="tmpfs"
+        dev="/dev/shm"
+    else
+        # it should be a writable block device
+        if [ -b "${copytodev}" ]; then
+            dev="${copytodev}"
+            free_string="space"
+            fstype=$(get_fstype "${dev}")
+            freespace=$(fs_size "${dev}")
+        else
+            [ "$quiet" != "y" ] && log_warning_msg "${copytodev} is not a block device."
+            return 1
+        fi
+    fi
+    if [ "${freespace}" -lt "${size}" ] ; then
+        [ "$quiet" != "y" ] && log_warning_msg "Not enough free ${free_string} (${freespace}k < ${size}k) to copy live media in ${copytodev}."
+        return 1
+    fi
+
+    # begin copying..
+    mkdir "${copyto}"
+    echo "mount -t ${fstype} ${mount_options} ${dev} ${copyto}"
+    mount -t "${fstype}" ${mount_options} "${dev}" "${copyto}"
+    cp -a ${copyfrom}/* ${copyto}
+    if [ -e ${copyfrom}/.disk ]; then
+        cp -a ${copyfrom}/.disk ${copyto}
+    fi
+    umount ${copyfrom}
+    mount -r -o move ${copyto} ${copyfrom}
+    rmdir ${copyto}
+    return 0
+}
+
+# mountroot's toram lines (rescue-ram.md, R3b), cut down.
+toram_stand_in() {
+    if [ "${TORAM}" ]; then
+        live_dest="ram"
+    fi
+    if [ "${live_dest}" ]; then
+        copy_live_to "${livefs_root}" "${live_dest}"
+    fi
 }
 """,
     "scripts/casper-bottom/13swap": """#!/bin/sh
@@ -623,19 +682,93 @@ class MakeImgMenu(unittest.TestCase):
         self.assertEqual(search(SLIM_INITRD["scripts/casper"]), "5")   # the stock line: never
         self.assertEqual(search(ours), "2 autodetected")
 
+    @unittest.skipUnless(shutil.which("busybox"), "needs busybox, whose ash is the initrd's shell")
+    def test_toram_copies_only_what_is_mounted(self):
+        # rescue-ram.md, R3b: with toram, the patched copy_live_to copies
+        # casper/*.squashfs and .disk/ to RAM, not the kernel, the initrd,
+        # boot/ or EFI/, and sizes the tmpfs and the free-memory test to that
+        # (fs_size's 5% on top); too little memory, and it stays on the stick.
+        tmp, out, r = self.make("amd64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (img,) = os.listdir(out)
+        initrd = os.path.join(tmp, "got-initrd")
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", os.path.join(out, img),
+                        "-extract", "/casper/initrd", initrd], check=True, capture_output=True)
+        with open(os.path.join(tmp, "slim", "initrd"), "rb") as f:
+            at = -(-len(f.read()) // 512) * 512   # make-img.sh pads it to 512
+        with open(initrd, "rb") as f:
+            f.seek(at)
+            extra = f.read()
+        ours = subprocess.run(["cpio", "-i", "--to-stdout", "--quiet", "scripts/casper"], input=extra,
+                              check=True, capture_output=True).stdout.decode()
+        self.assertEqual(ours.count("\ncopy_live_to() {\n"), 1)
+        base = "ubuntu-server-minimal"
+        medium = os.path.join(tmp, "cdrom")
+        for p, kib in ((f"casper/{base}.squashfs", 160), (f"casper/{base}.backotter.squashfs", 40),
+                       ("casper/initrd", 2048), ("casper/vmlinuz", 1024), (f"casper/{base}.manifest", 4),
+                       ("boot/grub/grub.cfg", 4), ("EFI/boot/bootx64.efi", 512), ("md5sum.txt", 4),
+                       (".disk/info", 1), (".disk/backotter.json", 1)):
+            wr(os.path.join(medium, p), os.urandom(kib * 1024))
+        # mount and umount stand-ins (the copy goes to a plain directory);
+        # awk's /proc/meminfo answer is $FREE (KiB).
+        stubs = ('fs_size() { echo 99999999; }\nlog_warning_msg() { echo "WARN $*"; }\n'
+                 'mount() { :; }\numount() { :; }\n'
+                 'awk() { case "$*" in *meminfo*) echo "$FREE" ;; *) command awk "$@" ;; esac; }\n'
+                 'LIVE_MEDIA_PATH=casper\ncopy_live_to "$MEDIUM" ram\necho "rc=$?"\n')
+
+        def run(free):
+            shutil.rmtree(medium + "_swap", ignore_errors=True)
+            return subprocess.run(["busybox", "sh", "-c", ours + stubs], capture_output=True, text=True,
+                                  env=dict(os.environ, MEDIUM=medium, FREE=str(free))).stdout
+        got = run(10 ** 7)
+        self.assertIn("rc=0", got)
+        size = int(re.search(r"-o size=(\d+)k /dev/shm ", got).group(1))
+        self.assertTrue(200 <= size <= 260, got)   # 202 KiB and 5%: not the 3.6 MiB of the rest
+        copied = sorted(os.path.relpath(os.path.join(d, f), medium + "_swap")
+                        for d, _, fs in os.walk(medium + "_swap") for f in fs)
+        self.assertEqual(copied, [".disk/backotter.json", ".disk/info", f"casper/{base}.backotter.squashfs",
+                                  f"casper/{base}.squashfs"])
+        # Less free memory than that: a warning, no copy, and casper goes on from the stick.
+        got = run(size - 1)
+        self.assertIn("rc=1", got)
+        self.assertIn(f"WARN Not enough free memory ({size - 1}k < {size}k)", got)
+        self.assertFalse(os.path.exists(medium + "_swap"))
+
+    def test_toram_entries(self):
+        # rescue-ram.md, R3a: "run from RAM" is entry 2, its serial twin
+        # beside the rescue's serial entry, each its rescue twin plus toram;
+        # never the default (Q1), and --test's default still the serial entry.
+        for arch, opts, default in (("amd64", (), 0), ("arm64", ("--test",), 3)):
+            with self.subTest(arch=arch):
+                grub = self.build(arch, *opts)[1]
+                serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
+                got = entries(grub)
+                ids = list(got)
+                self.assertEqual(ids[1], "bko-rescue-toram")
+                self.assertEqual(got["bko-rescue-toram"][0], "BackOtter rescue (run from RAM)")
+                self.assertEqual(got["bko-rescue-toram-serial"][0],
+                                 f"BackOtter rescue (run from RAM, serial console {serial})")
+                self.assertEqual(ids.index("bko-rescue-toram-serial"), ids.index("bko-rescue-serial") + 1)
+                for toram, twin in (("bko-rescue-toram", "bko-rescue"), ("bko-rescue-toram-serial", "bko-rescue-serial")):
+                    self.assertEqual(got[toram][1], got[twin][1][:-1] + ["toram", "---"])
+                self.assertEqual([i for i in ids if "toram" in got[i][1]], ["bko-rescue-toram", "bko-rescue-toram-serial"])
+                self.assertEqual(ids[default], "bko-rescue" if default == 0 else "bko-rescue-serial")
+                self.assertTrue(grub.startswith(f"set timeout={3 if opts else 10}\nset default={default}\n"), grub[:80])
+
     def test_amd64_test_menu(self):
-        self.assertEqual(self.build("amd64", "--test")[1], menu("amd64", 3, 2))
+        self.assertEqual(self.build("amd64", "--test")[1], menu("amd64", 3, 3))
 
     def test_backup_entries(self):
         # stick-backup-boot.md, test 1: two backup entries, each its rescue
         # twin plus bko.stick-backup; the default and timeout as before, and
         # the hook after them.  Both arches, the stock and the --test menu.
-        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 2)):
+        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 3)):
             with self.subTest(arch=arch):
                 grub = self.build(arch, *opts)[1]
                 serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
                 got = entries(grub)
-                self.assertEqual(list(got), ["bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial",
+                self.assertEqual(list(got), ["bko-rescue", "bko-rescue-toram", "bko-rescue-nomodeset",
+                                             "bko-rescue-serial", "bko-rescue-toram-serial",
                                              "bko-backup", "bko-backup-serial", "bko-restore",
                                              "bko-restore-serial"])
                 self.assertEqual(got["bko-backup"][0], "Back up this PC to this stick")
@@ -644,7 +777,8 @@ class MakeImgMenu(unittest.TestCase):
                     words = got[twin][1]
                     self.assertEqual(words[-1], "---")
                     self.assertEqual(got[backup][1], words[:-1] + ["bko.stick-backup", "---"])
-                for eid in ("bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial"):
+                for eid in ("bko-rescue", "bko-rescue-toram", "bko-rescue-nomodeset", "bko-rescue-serial",
+                            "bko-rescue-toram-serial"):
                     self.assertNotIn("bko.stick-backup", got[eid][1])
                 self.assertTrue(grub.startswith(f"set timeout={timeout}\nset default={default}\n{HOOK}"), grub[:300])
                 # The backup entries come before the firmware's.
@@ -656,7 +790,7 @@ class MakeImgMenu(unittest.TestCase):
         # booted stick's partition 4, which no other entry is in; the default
         # and timeout as before.  Both arches, the stock and the --test menu.
         test = 'if [ -e "($bko_disk,gpt4)/restorable.json" ]; then\n'
-        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 2)):
+        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 3)):
             with self.subTest(arch=arch):
                 grub = self.build(arch, *opts)[1]
                 serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
@@ -682,7 +816,8 @@ class MakeImgMenu(unittest.TestCase):
                 self.assertIn("insmod btrfs", block)
                 self.assertIn('elif [ -e "$prefix/i386-pc/btrfs.mod" ]; then', block)
                 outside = grub[:start] + grub[end:]
-                self.assertEqual(list(entries(outside)), ["bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial",
+                self.assertEqual(list(entries(outside)), ["bko-rescue", "bko-rescue-toram", "bko-rescue-nomodeset",
+                                                          "bko-rescue-serial", "bko-rescue-toram-serial",
                                                           "bko-backup", "bko-backup-serial"])
                 self.assertNotIn("restorable.json", outside)
                 # After the backup entries, before the firmware's.
@@ -693,7 +828,7 @@ class MakeImgMenu(unittest.TestCase):
     def test_arm64(self):
         img, grub, md5 = self.build("arm64", "--test")
         self.assertTrue(img.endswith("-arm64.img"), img)
-        self.assertEqual(grub, menu("arm64", 3, 2))
+        self.assertEqual(grub, menu("arm64", 3, 3))
         self.assertIn("console=tty0 console=ttyAMA0,115200n8 ---", grub)
         self.assertNotIn("ttyS0", grub)
         # amd64's firmware-entries test; PIN_CFG's own "pc" test is shared.
@@ -707,7 +842,7 @@ class MakeImgMenu(unittest.TestCase):
         api = holt_api("arm64").replace('"dump_schemas":[1]', '"dump_schemas":[1,2]')
         img, grub, md5 = self.build("arm64", "--test", holt_runs=False, api_file=api)
         self.assertEqual(self.marker["dump_schemas"], [1, 2])
-        self.assertEqual(grub, menu("arm64", 3, 2))
+        self.assertEqual(grub, menu("arm64", 3, 3))
 
     def test_a_layer_from_before_holt_api_json(self):
         # Its bko-holt runs here when it can, as before ...

@@ -4,6 +4,7 @@
 Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
                      [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
+                     [--toram | --low-memory] [--swap-disk]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -56,6 +57,26 @@ the checks the guest is told to power off and QEMU gets 60 s to end; only then,
 or at once after a failed boot, a timeout or a stop, is QEMU killed.  Every
 write QEMU was given is in the overlay by then (writethrough); a write the guest
 still held in its own cache when QEMU was killed is not seen.
+
+--toram (Linux, USB; docs/design/rescue-ram.md) boots the "run from RAM" serial
+entry, bko-rescue-toram-serial: the menu's "set default=N" (make-img.sh --test's
+serial entry) is made that entry's number in the stick's overlay, the image
+untouched.  linux/toram-checks.sh then checks that casper copied only the
+squashfs files and .disk/ into a tmpfs at /cdrom and let go of the stick, that
+the stick tools still find it (bko-stick-lib's live_medium), and records the RAM
+the copy takes.  Then the stick is unplugged (QMP device_del, on a socket in
+TMPDIR) and linux/toram-pulled-checks.sh checks that the system and SSH go on,
+and that the stick tools say the stick is gone.  The live-media, marker and
+initrd checks, which read the stick's /cdrom, are left out (TORAM_DROPS).
+--low-memory boots the same entry in a guest with less memory than casper's
+copy needs (low_memory_mib: the squashfs files and .disk/, rounded up to 64
+MiB, and 64 MiB more): casper must warn, stay on the stick and boot
+(linux/lowmem-checks.sh, with all the usual checks).
+
+--swap-disk (Linux) attaches a 64 MiB virtio disk (serial BKOSWAP) whose GPT
+partition 1 is a Linux swap partition, and linux/swapdisk-checks.sh checks that
+it is seen and left off (rescue-ram.md, R4; checks.sh asserts in every mode
+that swapon lists only /dev/zram0).
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -171,6 +192,11 @@ MANIFEST_FUNCTION = r"""
 mf() { n=$1; shift; out=$(sh -c "$*" 2>/dev/null </dev/null); echo "BKO-MF $n $(echo "${out:--}" | tr '\n' ' ' | cut -c1-200)"; }
 """
 DONE_LINE = "echo BKO-$((6 * 7))-DONE"
+# The menu entry --toram and --low-memory boot (make-img.sh), and the checks they leave
+# out: these read the stick's own /cdrom, which run from RAM is a copy of only its
+# squashfs files and .disk/ (docs/design/rescue-ram.md).
+TORAM_ENTRY = b"bko-rescue-toram-serial"
+TORAM_DROPS = {"ro-boot-initrd", "casper-identity", "marker", "live-media"}
 
 
 class Console:
@@ -368,7 +394,8 @@ def delete_on_esp(img: str, path: str) -> None:
     subprocess.run(["mdeltree", "-i", f"{img}@@{first * 512}", path], check=True, capture_output=True, env=env)
 
 
-def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64", uefi: bool = True) -> list[str]:
+def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64", uefi: bool = True,
+               patches: list[tuple[int, bytes]] = ()) -> list[str]:
     """IMG as a 16 GB USB stick on bus usb.0, writes to an overlay, the boot device.  With
     OTHER (other_copy's), that one too, as a SCSI disk on virtio-scsi in PCI slot 3,
     before the USB controller's (qemu_command puts it in slot 16 then): Linux names it
@@ -378,7 +405,9 @@ def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64", uefi:
     OTHER 2.  Two USB sticks race: usb-storage scans each a second after it
     enumerates, and either may come first; behind a hub, which would delay IMG, OVMF
     ignores IMG's boot index and boots OTHER.  Each stick bigger than its image, like a
-    real one: the image's backup GPT header then isn't at the end of the disk."""
+    real one: the image's backup GPT header then isn't at the end of the disk.  PATCHES
+    (--toram's: OFFSET, BYTES) are written into IMG's overlay, and the stick then has the
+    device id stickdev, for QMP's device_del."""
     def overlay(name: str, path: str) -> str:
         o = os.path.join(tmp, name + ".qcow2")
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
@@ -390,13 +419,129 @@ def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64", uefi:
         cmd += ["-drive", f"if=none,id=other,format=qcow2,file={overlay('other', other)}"]
         cmd += ["-device", "virtio-scsi-pci,id=oscsi,addr=0x3",
                 "-device", f"scsi-hd,bus=oscsi.0,drive=other,serial=BKOOTHER,bootindex={its}"]
-    return cmd + ["-drive", f"if=none,id=stick,format=qcow2,file={overlay('stick', img)}",
+    stick = overlay('stick', img)
+    for off, data in patches:
+        write_overlay(stick, img, off, data, tmp)
+    return cmd + ["-drive", f"if=none,id=stick,format=qcow2,file={stick}",
                   "-device", f"usb-storage,bus=usb.0,drive=stick,bootindex={mine}"
-                  + (",serial=BKOBOOT" if other is not None else "")]
+                  + (",serial=BKOBOOT" if other is not None else "") + (",id=stickdev" if patches else "")]
+
+
+def write_overlay(qcow: str, backing: str, off: int, data: bytes, tmp: str) -> None:
+    """DATA at byte OFF of the new qcow2 QCOW, through qemu-io, in whole 512-byte sectors:
+    read from BACKING, its raw backing file, and changed here."""
+    first, end = off // 512 * 512, -(-(off + len(data)) // 512) * 512
+    raw = os.path.join(tmp, "sectors.bin")
+    with open(backing, "rb") as f:
+        f.seek(first)
+        sectors = bytearray(f.read(end - first))
+    sectors[off - first:off - first + len(data)] = data
+    with open(raw, "wb") as f:
+        f.write(sectors)
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {raw} {first} {end - first}", qcow],
+                   check=True, capture_output=True)
+    os.remove(raw)
+
+
+def toram_patches(img: str, tmp: str) -> list[tuple[int, bytes]]:
+    """Where IMG's menu (/boot/grub/grub.cfg, read with xorriso) says "set default=N", and the
+    bytes that make N the index of TORAM_ENTRY among its entries, as GRUB numbers them: in
+    their order (the toram entries come before the restore entries' test)."""
+    cfg = os.path.join(tmp, "grub.cfg")
+    subprocess.run(["xorriso", "-osirrox", "on", "-indev", img, "-extract", "/boot/grub/grub.cfg", cfg],
+                   check=True, capture_output=True)
+    with open(cfg, "rb") as f:
+        text = f.read()
+    m = re.match(rb"set timeout=\d+\nset default=(\d+)\n", text)
+    ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) \{', text, re.M)
+    if not m or TORAM_ENTRY not in ids:
+        raise RuntimeError(f"{img}: its menu has no numbered default or no {TORAM_ENTRY.decode()} entry")
+    want = str(ids.index(TORAM_ENTRY)).encode()
+    if len(want) != len(m[1]):
+        raise RuntimeError(f"{img}: default {m[1].decode()} and {TORAM_ENTRY.decode()}'s {want.decode()} differ in length")
+    head = text[:min(len(text), 512)]
+    at = m.start(1)
+    found = []
+    with open(img, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        i = mm.find(head)
+        while i >= 0:
+            found.append((i + at, want))
+            i = mm.find(head, i + 1)
+    if not found:
+        raise RuntimeError(f"{img}: can't find its menu's bytes")
+    return found
+
+
+def squashfs_bytes(img: str) -> int:
+    """What casper's toram copies of IMG (make-img.sh's copy_live_to): /casper/*.squashfs
+    and /.disk/, as xorriso lists them."""
+    r = subprocess.run(["xorriso", "-indev", img, "-find", "/casper", "-type", "f", "-exec", "lsdl", "--",
+                        "-find", "/.disk", "-type", "f", "-exec", "lsdl", "--"],
+                       check=True, capture_output=True, text=True)
+    n = 0
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 9 and f[0].startswith("-") and (f[-1].endswith(".squashfs'") or "/.disk/" in f[-1]):
+            n += int(f[4])
+    return n
+
+
+def low_memory_mib(img: str) -> int:
+    """--low-memory's guest: casper's copy of IMG rounded up to 64 MiB, and 64 MiB more.
+    casper copies when MemFree + Cached is at least the copy and 5%; with the kernel and the
+    unpacked initrd in it, this guest is well short of that (docs/design/rescue-ram.md)."""
+    return -(-squashfs_bytes(img) // (64 << 20)) * 64 + 64
+
+
+def swap_disk(tmp: str) -> list[str]:
+    """--swap-disk's: a 64 MiB raw disk in TMP, a GPT whose partition 1 is Linux swap with
+    mkswap's signature, on virtio-blk with serial BKOSWAP."""
+    d, p = os.path.join(tmp, "swap.raw"), os.path.join(tmp, "swap-part.raw")
+    with open(d, "wb") as f:
+        f.truncate(64 << 20)
+    sgdisk = shutil.which("sgdisk") or "/sbin/sgdisk"
+    subprocess.run([sgdisk, "-n", "1:2048:0", "-t", "1:8200", "-c", "1:bkoswap", d], check=True, capture_output=True)
+    r = subprocess.run([sgdisk, "-i", "1", d], check=True, capture_output=True, text=True)
+    first = int(re.search(r"^First sector: (\d+)", r.stdout, re.M)[1])
+    last = int(re.search(r"^Last sector: (\d+)", r.stdout, re.M)[1])
+    with open(p, "wb") as f:
+        f.truncate((last - first + 1) * 512)
+    subprocess.run([shutil.which("mkswap") or "/sbin/mkswap", "-L", "BKOSWAP", p], check=True, capture_output=True)
+    with open(p, "rb") as src, open(d, "r+b") as dst:
+        dst.seek(first * 512)
+        shutil.copyfileobj(src, dst)
+    os.remove(p)
+    return ["-drive", f"if=none,id=swapdisk,format=raw,file={d}",
+            "-device", "virtio-blk-pci,drive=swapdisk,serial=BKOSWAP"]
+
+
+def qmp(sock: str, command: str, arguments: dict | None = None, timeout: float = 30) -> dict:
+    """One QMP command on QEMU's socket SOCK, a connection of its own; its return."""
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock)
+        f = s.makefile("rwb")
+        json.loads(f.readline())   # the greeting
+        r: dict = {}
+        for c in ({"execute": "qmp_capabilities"},
+                  {"execute": command, **({"arguments": arguments} if arguments else {})}):
+            f.write(json.dumps(c).encode() + b"\n")
+            f.flush()
+            while True:
+                line = f.readline()
+                if not line:
+                    raise EOFError(f"QMP {c['execute']}: QEMU closed the socket")
+                r = json.loads(line)
+                if "error" in r:
+                    raise RuntimeError(f"QMP {c['execute']}: {r['error']}")
+                if "return" in r:
+                    break   # anything else is an event
+        return r["return"]
 
 
 def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
-                       other: str | None = None) -> list[str]:
+                       other: str | None = None, patches: list[tuple[int, bytes]] = ()) -> list[str]:
     """arm64's QEMU: the virt machine with the host's GIC and CPU, AAVMF in flash (its code
     read-only, a copy of its variables), as vm-run boots an arm64 guest."""
     if mode not in FIRMWARE_ARM64:
@@ -415,7 +560,8 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
             "-device", "scsi-cd,bus=scsi0.0,drive=cd,bootindex=1",
         ]
     else:
-        cmd += ["-device", "qemu-xhci,id=usb" + (",addr=0x10" if other else "")] + usb_sticks(img, other, tmp, "arm64")
+        cmd += ["-device", "qemu-xhci,id=usb" + (",addr=0x10" if other else "")] + usb_sticks(img, other, tmp, "arm64",
+                                                                                              patches=patches)
     code, vars_template = FIRMWARE_ARM64[mode]
     vars_copy = os.path.join(tmp, "AAVMF_VARS.fd")
     shutil.copy(os.path.join(AAVMF, vars_template), vars_copy)
@@ -426,11 +572,11 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
 
 
 def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
-                 arch: str = "amd64", other: str | None = None) -> list[str]:
+                 arch: str = "amd64", other: str | None = None, patches: list[tuple[int, bytes]] = ()) -> list[str]:
     if arch == "arm64":
         if platform != "linux":
             raise ValueError(f"arm64 has no {platform} image: linux only")
-        return qemu_command_arm64(img, mode, media, tmp, other)
+        return qemu_command_arm64(img, mode, media, tmp, other, patches)
     cmd = [
         "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "4096",
         "-display", "none", "-serial", "stdio", "-monitor", "none",
@@ -442,7 +588,7 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
                 "-device", "ide-cd,drive=cd,bootindex=1"]
     else:
         cmd += ["-device", USB_CONTROLLER.get(platform, "qemu-xhci") + ",id=usb" + (",addr=0x10" if other else "")]
-        cmd += usb_sticks(img, other, tmp, uefi=mode != "bios")
+        cmd += usb_sticks(img, other, tmp, uefi=mode != "bios", patches=patches)
     machine = MACHINE.get(platform, "q35")
     if mode == "bios":
         return cmd + ["-machine", machine]
@@ -465,11 +611,12 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
         user: str, manifest: str | None = None, arch: str = "amd64",
         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
-        zoo: str | None = None) -> bool:
+        zoo: str | None = None, ram: str | None = None, swap: bool = False) -> bool:
     """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
     in a TMPDIR folder of their own; once QEMU has exited, their verdict."""
     if not zoo:
-        return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib)
+        return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
+                    ram=ram, swap=swap)
     with tempfile.TemporaryDirectory() as ztmp:
         try:
             extra, ovl = zoo_guard.overlays(zoo, ztmp)
@@ -481,7 +628,7 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
             extra = ["-device", ("qemu-xhci" if arch == "arm64" else USB_CONTROLLER.get(platform, "qemu-xhci"))
                      + ",id=usb"] + extra
         ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
-                  extra)
+                  extra, ram=ram, swap=swap)
         # QEMU has exited (boot() kills it if it hasn't): the overlays hold all it was given.
         zoo_ok, lines = zoo_guard.verdict(ovl)
         for line in lines:
@@ -492,9 +639,10 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
 def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
          user: str, manifest: str | None = None, arch: str = "amd64",
          other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
-         extra: list[str] = ()) -> bool:
+         extra: list[str] = (), ram: str | None = None, swap: bool = False) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
-    exited when it returns."""
+    exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
+    --swap-disk."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -505,8 +653,23 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
         except NoRoom as e:
             print(f"{mode}: no room for the other stick's copy: {e} (see {log_path})")
             return False
-        proc = subprocess.Popen(qemu_command(img, platform, mode, media, tmp, arch, other) + list(extra),
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        patches, sock, more = [], os.path.join(tmp, "qmp.sock"), list(extra)
+        try:
+            if ram:
+                patches = toram_patches(img, tmp)
+            if ram == "toram":
+                more += ["-qmp", f"unix:{sock},server=on,wait=off"]
+            if swap:
+                more = swap_disk(tmp) + more
+            cmd = qemu_command(img, platform, mode, media, tmp, arch, other, patches) + more
+            if ram == "lowmem":
+                mib = low_memory_mib(img)
+                cmd[cmd.index("-m") + 1] = str(mib)
+                print(f"{mode}: low memory: a {mib} MiB guest, casper's copy {squashfs_bytes(img) >> 20} MiB")
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+            print(f"{mode}: can't set the guest up: {e} (see {log_path})")
+            return False
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
         start = time.monotonic()
         try:
@@ -538,24 +701,34 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             # result: the guest's tty buffers little input (4 KB on Linux, 1 KB
             # on NetBSD), and drops what's typed beyond that while a slow
             # check runs.
+            def type_script(script: str) -> None:
+                for line in script.strip().splitlines():
+                    con.send(line + "\n")
+                    m = re.match(r"check (\S+) ", line)
+                    mf = re.match(r"mf (\S+) ", line)
+                    if m:
+                        con.expect(re.compile(rb"BKO-CHECK " + re.escape(m[1].encode()) + rb" .*\n"),
+                                   timeout=120)
+                    elif mf:
+                        con.expect(re.compile(rb"BKO-MF " + re.escape(mf[1].encode()) + rb" .*\n"),
+                                   timeout=120)
+                    else:
+                        time.sleep(0.1)
+                con.expect(DONE, timeout=120)
             script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
-                                                   old_menu=no_esp_menu and mode != "bios")
+                                                   old_menu=no_esp_menu and mode != "bios", ram=ram,
+                                                   swap=swap)
             if manifest:
                 script += MANIFEST_FUNCTION + manifest_script(platform)
-            script += DONE_LINE
-            for line in script.strip().splitlines():
-                con.send(line + "\n")
-                m = re.match(r"check (\S+) ", line)
-                mf = re.match(r"mf (\S+) ", line)
-                if m:
-                    con.expect(re.compile(rb"BKO-CHECK " + re.escape(m[1].encode()) + rb" .*\n"),
-                               timeout=120)
-                elif mf:
-                    con.expect(re.compile(rb"BKO-MF " + re.escape(mf[1].encode()) + rb" .*\n"),
-                               timeout=120)
-                else:
-                    time.sleep(0.1)
-            con.expect(DONE, timeout=120)
+            type_script(script + DONE_LINE)
+            if ram == "toram":
+                # Pull the stick (rescue-ram.md): the system goes on from RAM.
+                try:
+                    qmp(sock, "device_del", {"id": "stickdev"})
+                except (OSError, RuntimeError, ValueError) as e:
+                    raise EOFError(f"can't unplug the stick: {e}") from e
+                print(f"{mode}: the stick unplugged (QMP device_del stickdev)")
+                type_script(named_script(platform, "toram-pulled-checks.sh") + DONE_LINE)
             results = re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n",
                                  log_contents(log_path))
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
@@ -607,7 +780,7 @@ OLD_MENU_DROPS = {"hostname", "live-media"}
 
 
 def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None,
-                 old_menu: bool = False) -> str:
+                 old_menu: bool = False, ram: str | None = None, swap: bool = False) -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
@@ -615,12 +788,18 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
     (--other-stick: the booted image's image_id), PLATFORM/two-stick-checks.sh
     too, @BOOTED_ID@ in it replaced by it.  OLD_MENU (--no-esp-menu under
     UEFI): PLATFORM/oldmenu-checks.sh instead of two-stick-checks.sh, and
-    none of OLD_MENU_DROPS."""
+    none of OLD_MENU_DROPS.  RAM "toram": PLATFORM/toram-checks.sh too, and none of
+    TORAM_DROPS; "lowmem": PLATFORM/lowmem-checks.sh too.  SWAP:
+    PLATFORM/swapdisk-checks.sh too."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
     if old_menu:
         names += ["oldmenu-checks.sh"]
     elif booted_id:
         names += ["two-stick-checks.sh"]
+    if ram:
+        names += [{"toram": "toram-checks.sh", "lowmem": "lowmem-checks.sh"}[ram]]
+    if swap:
+        names += ["swapdisk-checks.sh"]
     parts = []
     for name in names:
         with open(os.path.join(HERE, platform, name), encoding="utf-8") as f:
@@ -635,6 +814,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
             c = re.match(r"(?:\[\w+\] )?check (\S+) ", line)
             if old_menu and c and c[1] in OLD_MENU_DROPS and name != "oldmenu-checks.sh":
                 continue
+            if ram == "toram" and c and c[1] in TORAM_DROPS and name in ("checks.sh", "config-checks.sh"):
+                continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
     return "\n".join(parts).replace("@BOOTED_ID@", booted_id or "") + "\n"
@@ -642,7 +823,12 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
 
 def manifest_script(platform: str) -> str:
     """PLATFORM/manifest.sh, without its leading comments."""
-    with open(os.path.join(HERE, platform, "manifest.sh"), encoding="utf-8") as f:
+    return named_script(platform, "manifest.sh")
+
+
+def named_script(platform: str, name: str) -> str:
+    """PLATFORM/NAME, without its leading comments."""
+    with open(os.path.join(HERE, platform, name), encoding="utf-8") as f:
         lines = f.read().splitlines()
     while lines and (lines[0].startswith("#") or not lines[0].strip()):
         lines.pop(0)
@@ -695,6 +881,15 @@ def main() -> int:
     ap.add_argument("--zoo", metavar="DIR",
                     help="attach ro-boot-zoo's seeded disks (DIR: `vm-store ensure ro-boot-zoo@VID`'s folder) "
                          "through overlays, and fail the mode if the boot wrote to them (stick/zoo_guard.py)")
+    ram = ap.add_mutually_exclusive_group()
+    ram.add_argument("--toram", action="store_true",
+                     help="boot the \"run from RAM\" serial entry, check the copy, then unplug the stick "
+                          "and check again (Linux, USB)")
+    ram.add_argument("--low-memory", action="store_true",
+                     help="boot the \"run from RAM\" serial entry in a guest too small for the copy: casper "
+                          "must stay on the stick (Linux, USB)")
+    ap.add_argument("--swap-disk", action="store_true",
+                    help="attach a disk with a swap partition, and check that it is left off (Linux)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
                          "of G GiB, else fail the mode before QEMU starts")
@@ -719,10 +914,15 @@ def main() -> int:
         ap.error("--no-esp-menu goes with --other-stick")
     if args.tmp_gib is not None and not args.other_stick:
         ap.error("--tmp-gib goes with --other-stick")
+    if (args.toram or args.low_memory) and (args.platform != "linux" or args.media != "usb" or args.other_stick):
+        ap.error("--toram and --low-memory are for the Linux image as one USB stick")
+    if args.swap_disk and args.platform != "linux":
+        ap.error("--swap-disk is for the Linux image")
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
              args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
-             tmp_gib=args.tmp_gib, zoo=args.zoo)
+             tmp_gib=args.tmp_gib, zoo=args.zoo,
+             ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk)
     return 0 if ok else 1
 
 

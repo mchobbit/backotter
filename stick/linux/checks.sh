@@ -39,6 +39,12 @@ check casper-identity 'i=$(python3 -c "import json; print(json.load(open(\"/cdro
 # A CD gets no live-media= (docs/design/ro-boot.md, "Two sticks"): Linux shows
 # a CD no partitions, so a pin would name one that never comes.
 check cd-unpinned 's=$(findmnt -nro SOURCE /cdrom); p=$(tr " " "\n" </proc/cmdline | grep "^live-media="); case $s in /dev/sr*) echo "CD $s, ${p:-no live-media=}"; test -z "$p" ;; *) echo "not a CD: $s" ;; esac'
+# Swap in compressed RAM only (docs/design/rescue-ram.md, R4): zram0, half of
+# RAM at most 8 GiB, zstd; never a disk's (casper's 13swap is a no-op), and no
+# unit from systemd-gpt-auto-generator, which finds no disk under the overlay root.
+check swap-zram-only 's=$(swapon --show=NAME --noheadings | tr "\n" " "); echo "swap: ${s:-none}"; test "$s" = "/dev/zram0 "'
+check zram0 'm=$(awk "/^MemTotal:/{print int(\$2 / 1024)}" /proc/meminfo); z=$(($(cat /sys/block/zram0/disksize) / 1048576)); a=$(grep -o "\[[a-z0-9-]*\]" /sys/block/zram0/comp_algorithm); echo "zram0 $z MiB $a, RAM $m MiB"; w=$((m / 2)); test $w -gt 8192 && w=8192; test "$a" = "[zstd]" && test $((z - w)) -le 2 && test $((w - z)) -le 2'
+check gpt-auto-none 'f=$(grep -rls "systemd-gpt-auto-generator" /run/systemd/generator /run/systemd/generator.early /run/systemd/generator.late 2>/dev/null | tr "\n" " "); echo "${f:-no units from systemd-gpt-auto-generator}"; test -z "$f"'
 check wait-online-masked 'test "$(systemctl is-enabled systemd-networkd-wait-online.service 2>/dev/null)" = masked'
 check cloud-init-off 'test -e /etc/cloud/cloud-init.disabled'
 check cdrom-source-gone 'test ! -e /etc/apt/sources.list.d/cdrom.sources'

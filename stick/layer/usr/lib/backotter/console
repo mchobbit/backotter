@@ -183,17 +183,20 @@ stick_run_going() {
 # only when the stick holds a backup"): its partition 4 has bko-stick-backup's
 # marker, backotter-backup.json, and a machine folder with README.txt, which
 # is written only once the backup was read back and checked.  The booted
-# stick is the disk whose partition 1 is /cdrom, as bko-stick-lib's
-# find_stick has it.  Looked at each time the menu is drawn: partition 4
+# stick is the disk whose partition 1 bko-stick-lib's live_medium names, as
+# its find_stick has it: /cdrom's, or run from RAM (toram) the one the
+# command line names.  Looked at each time the menu is drawn: partition 4
 # mounted read-only without log replay in a directory of our own under /run,
 # and unmounted at once.  Anything unsure says no: a CD, a stick that
 # one_stick refused this boot, a stick tool running (which may be making or
-# mounting partition 4), a mount that fails.
+# mounting partition 4), a mount that fails, run from RAM with the stick
+# unplugged.
 stick_has_backup() {
     local medium dev disk f p4= mnt found=no
     [[ ! -e /run/backotter/refused-two-sticks ]] || return 1
     ! stick_run_going || return 1
-    medium=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $medium ]] || return 1
+    # shellcheck source=/dev/null
+    medium=$(. /usr/local/bin/bko-stick-lib && live_medium 2>/dev/null) && [[ -n $medium ]] || return 1
     dev=$(readlink -f "$medium") && dev=${dev#/dev/} || return 1
     [[ $(cat "/sys/class/block/$dev/partition" 2>/dev/null) == 1 ]] || return 1
     disk=$(lsblk -no PKNAME "/dev/$dev" 2>/dev/null | head -n 1)
@@ -239,6 +242,12 @@ show_status() {
     echo "Disks:"
     lsblk --nodeps --noheadings --exclude 7,11 -o NAME,SIZE,TRAN,MODEL 2>/dev/null |
         sed 's/^/  /' | grep . || echo "  none found"
+    # Run from RAM (toram, docs/design/rescue-ram.md): /cdrom is a tmpfs.
+    if [[ $(findmnt -nro FSTYPE /cdrom 2>/dev/null) == tmpfs ]]; then
+        echo
+        echo "Running from RAM: the stick can be unplugged.  Backing up to it, restoring"
+        echo "from it and its settings need it plugged in."
+    fi
     if [[ -s /run/backotter/remote-access ]]; then
         echo
         cat /run/backotter/remote-access

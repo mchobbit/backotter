@@ -309,7 +309,7 @@ MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "
                                            "code": Or(NULL, Enum(*LEFT_OUT_CODES)), "bytes": I_})))})
 STICK = header(
     "bko-holt-stick",
-    boot_disk=Or(NULL, Obj({"node": STR, "found_by": Enum("cdrom_mount", "root_mount", "boot_mount", "marker_scan")})),
+    boot_disk=Or(NULL, Obj({"node": STR, "found_by": Enum("cdrom_mount", "live_media", "root_mount", "boot_mount", "marker_scan")})),
     config=Obj({"state": Enum(*CONFIG_STATES), "partition": I_, "label": S_, "why": S_, "dev": S_}),
     image=Or(NULL, Obj({"image_id": STR, "platform": S_, "built": S_, "system_schemas": List(INT),
                             "dump_schemas": Opt(Or(NULL, List(INT)))})),

@@ -2002,6 +2002,28 @@ class BootModes(unittest.TestCase):
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(bsd.returncode, 2, bsd.stderr)
 
+    def test_toram_modes_and_the_swap_disk(self):
+        # docs/design/rescue-ram.md: --toram, --low-memory; --swap-disk on uefi and the *-toram modes.
+        modes = {"bios-toram": ("bios", "--toram", True), "uefi-secureboot-toram": ("uefi-secureboot", "--toram", True),
+                 "uefi-toram-lowmem": ("uefi", "--low-memory", False), "bios": ("bios", None, False)}
+        r = self.run_modes(modes=tuple(modes))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for m, (fw, flag, swap) in modes.items():
+            out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
+            self.assertEqual(out[1], fw, out)
+            self.assertEqual([f for f in out if f in ("--toram", "--low-memory")], [flag] if flag else [], out)
+            self.assertEqual("--swap-disk" in out, swap, out)
+        r = self.run_modes(modes=("uefi",))
+        self.assertIn("--swap-disk", rd(os.path.join(self.out, "boot-uefi.out")).split())
+        for m in ("uefi-toram", "bios-toram-lowmem"):
+            bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, m],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(bsd.returncode, 2, bsd.stderr)
+        bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "--no-zoo", "freebsd", self.img, self.out, "uefi"],
+                             env=dict(os.environ, STUB="{}", STUB_LOG=self.log), capture_output=True, text=True, timeout=60)
+        self.assertEqual(bsd.returncode, 0, bsd.stderr)
+        self.assertNotIn("--swap-disk", rd(os.path.join(self.out, "boot-uefi.out")).split())
+
     def test_two_stick_copies_are_held_to_the_ram_gib_when_tmpdir_is_the_ram_dir(self):
         ram = os.path.join(self.t, "ram")
         os.makedirs(ram)

@@ -967,7 +967,10 @@ reads boot sectors only, the *Check* settled at RT10k).
 
 - **The boot disk** (`found_by`): Linux, the disk casper mounted at
   /cdrom (`cdrom_mount`, mountinfo, then sysfs for partition N's start and
-  size, as `stick/linux/config-checks.sh`); FreeBSD, NetBSD, OpenBSD and
+  size, as `stick/linux/config-checks.sh`), or, run from RAM (`toram`:
+  /cdrom a tmpfs), the disk of the partition the command line's
+  `live-media=/dev/disk/by-partuuid/…` names (`live_media`,
+  docs/design/rescue-ram.md, R3c); FreeBSD, NetBSD, OpenBSD and
   DragonFly, the disk the root file system is on (`root_mount`: a GEOM
   label through `glabel status`, a wedge through `dkctl`, a DUID through
   `hw.disknames`, a devfs alias through its link or its device number);

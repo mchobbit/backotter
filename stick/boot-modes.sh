@@ -11,7 +11,13 @@
 # sticks"; a copy of the image in TMPDIR for the second stick, removed after), and
 # uefi-2stick-oldmenu the same with the booted stick's EFI partition as on an image from
 # before the fix (--no-esp-menu: the system comes up from the other stick, which must
-# name no partition, and bko-stick-backup must refuse).  For each,
+# name no partition, and bko-stick-backup must refuse).  bios-toram, uefi-toram and
+# uefi-secureboot-toram (Linux) boot the "run from RAM" entry and pull the stick out after
+# the checks (--toram: docs/design/rescue-ram.md), and bios-toram-lowmem, uefi-toram-lowmem
+# and uefi-secureboot-toram-lowmem the same entry in a guest too small for the copy, which
+# must boot from the stick as before (--low-memory).  On the Linux image uefi and the
+# *-toram modes also attach a disk with a swap partition, which must stay off
+# (--swap-disk).  For each,
 # boot-test.py (beside this script) writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc (its exit status).  At most N
 # modes run at once (default 1: one after another, in the order given).  Each guest has its
@@ -78,9 +84,10 @@ MODES=("$@")
 [[ -z $SUM || $SUM =~ ^[0-9a-f]{64}$ ]] || { echo "boot-modes: --sha256: 64 hex, not '$SUM'" >&2; exit 2; }
 for m in "${MODES[@]}"; do
     case $m in bios|uefi|uefi-secureboot|cdrom|cdrom-uefi) ;;
-    bios-2stick|uefi-2stick|uefi-secureboot-2stick|uefi-2stick-oldmenu)
+    bios-2stick|uefi-2stick|uefi-secureboot-2stick|uefi-2stick-oldmenu|\
+    bios-toram|uefi-toram|uefi-secureboot-toram|bios-toram-lowmem|uefi-toram-lowmem|uefi-secureboot-toram-lowmem)
         [[ $P == linux ]] || { echo "boot-modes: $m is for the Linux image" >&2; exit 2; } ;;
-    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick or uefi-2stick-oldmenu, not '$m'" >&2; exit 2 ;;
+    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram or {bios,uefi,uefi-secureboot}-toram-lowmem, not '$m'" >&2; exit 2 ;;
     esac
 done
 [[ -f $IMG ]] || { echo "boot-modes: no $IMG" >&2; exit 2; }
@@ -168,7 +175,10 @@ boot() {
     cdrom-uefi) media=cdrom mm=uefi ;;
     *-2stick) mm=${m%-2stick}; set -- --other-stick "$SRC" ${TG[@]+"${TG[@]}"} "$@" ;;
     *-2stick-oldmenu) mm=${m%-2stick-oldmenu}; set -- --other-stick "$SRC" --no-esp-menu ${TG[@]+"${TG[@]}"} "$@" ;;
+    *-toram) mm=${m%-toram}; set -- --toram "$@" ;;
+    *-toram-lowmem) mm=${m%-toram-lowmem}; set -- --low-memory "$@" ;;
     esac
+    [[ $P != linux || ! $m =~ ^(uefi|.*-toram)$ ]] || set -- --swap-disk "$@"
     [[ -z $ZDIR ]] || set -- --zoo "$ZDIR" "$@"
     python3 -B "$HERE/boot-test.py" "$SRC" "$mm" --platform "$P" --media "$media" --log "$log" "$@" >"$out" 2>&1 &
 }

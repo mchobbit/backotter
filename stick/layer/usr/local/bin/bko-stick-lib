@@ -66,12 +66,65 @@ unbind() {
     done
 }
 
-# The disk the live medium was mounted from (casper's /cdrom), and its
-# BACKOTTER partition.  Nothing is guessed: the stick is /cdrom's, and other
-# disks are only looked at to refuse (one_stick).
+# live_medium: the partition the live medium came from (the stick's partition
+# 1), printed as /dev/NAME (docs/design/rescue-ram.md, R3c):
+#   - /cdrom's source, as casper mounted it, when that is a block device (on
+#     a CD, the CD's: no stick);
+#   - else, run from RAM (toram: /cdrom is a tmpfs holding casper's copy of
+#     the squashfs files and .disk/), the partition the command line's
+#     live-media=/dev/disk/by-partuuid/<p1> names, which make-img.sh's menu
+#     writes on every stick boot (through $RUN/moved-partuuids once
+#     bko-stick-backup gave the stick new GUIDs), and only if its marker,
+#     mounted read-only to look (ISO 9660 never writes,
+#     docs/design/ro-boot.md), has the RAM copy's image_id: a stick of
+#     another image plugged in its place since the boot isn't taken for it.
+# Fails, printing nothing: 1 when nothing is mounted at /cdrom; 2 when run
+# from RAM with no such partition (off a CD, or the stick unplugged); 3 when
+# that partition's marker isn't the RAM copy's.  Uses no say, die or LOG: the
+# console and key-access run it too, in a subshell of their own.
+live_medium() {
+    local src arg uuid= old new part dir want got=
+    src=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $src ]] || return 1
+    if [[ -b $src ]]; then
+        echo "$src"
+        return 0
+    fi
+    for arg in $(</proc/cmdline); do
+        case $arg in
+            live-media=/dev/disk/by-partuuid/*) uuid=${arg#live-media=/dev/disk/by-partuuid/}; uuid=${uuid,,} ;;
+        esac
+    done
+    [[ $uuid =~ ^[0-9a-f-]+$ ]] || return 2
+    if [[ -s ${RUN:-/run/backotter}/moved-partuuids ]]; then
+        while read -r old new; do
+            [[ $old == "$uuid" && $new =~ ^[0-9a-f-]+$ ]] && uuid=$new
+        done <"${RUN:-/run/backotter}/moved-partuuids"
+    fi
+    part=$(readlink -f "/dev/disk/by-partuuid/$uuid" 2>/dev/null) && [[ -b $part ]] || return 2
+    want=$(json_get /cdrom/.disk/backotter.json image_id 2>/dev/null) && [[ -n $want ]] || return 3
+    mkdir -p -m 700 /run/backotter && dir=$(mktemp -d /run/backotter/live-medium.XXXXXX) || return 2
+    if mount -t iso9660 -o ro,nosuid,nodev,noexec "$part" "$dir" 2>/dev/null; then
+        got=$(json_get "$dir/.disk/backotter.json" image_id 2>/dev/null)
+        umount "$dir" 2>/dev/null || umount -l "$dir" 2>/dev/null
+    fi
+    rmdir "$dir" 2>/dev/null || true
+    [[ -n $got && $got == "$want" ]] || return 3
+    echo "$part"
+}
+
+# The disk the live medium was mounted from (casper's /cdrom, or after toram
+# the stick live_medium names), and its BACKOTTER partition.  Nothing is
+# guessed: the stick is the live medium's, and other disks are only looked at
+# to refuse (one_stick).
 find_stick() {
-    local medium
-    medium=$(findmnt -nro SOURCE /cdrom) || die "the live medium isn't mounted at /cdrom"
+    local medium rc=0
+    medium=$(live_medium) || rc=$?
+    case $rc in
+        0) ;;
+        1) die "the live medium isn't mounted at /cdrom" ;;
+        2) die "this system runs from RAM, and the stick it was started from isn't plugged in (or it was started from a CD): plug that stick in again" ;;
+        *) die "this system runs from RAM, and the stick plugged in where it was started from isn't that stick (its image isn't this system's): plug in the stick this system was started from" ;;
+    esac
     STICK=$(lsblk -no PKNAME "$medium" | head -n 1)
     [[ -n $STICK ]] || die "$medium isn't a partition: this needs the image written to a stick"
     CONFIG_DEV=$(lsblk -lnpo NAME,LABEL "/dev/$STICK" | awk '$2 == "BACKOTTER" { print $1; exit }')
@@ -166,8 +219,9 @@ is_bko_image() {
     return 1
 }
 
-# one_stick MEDIUM: stops unless /cdrom (MEDIUM, a partition of $STICK) is
-# surely the stick that booted (docs/design/ro-boot.md, "Two sticks").  The
+# one_stick MEDIUM: stops unless /cdrom (MEDIUM, a partition of $STICK;
+# run from RAM, the partition live_medium names) is surely the stick that
+# booted (docs/design/ro-boot.md, "Two sticks").  The
 # image's GRUB passes live-media=/dev/disk/by-partuuid/<partition 1 of the
 # stick it was loaded from>, the stick the firmware booted, and casper mounts
 # that at /cdrom.  Stops when:
@@ -193,7 +247,7 @@ one_stick() {
             live-media=/dev/disk/by-partuuid/*) want=${arg#live-media=/dev/disk/by-partuuid/}; want=${want,,} ;;
         esac
     done
-    say "the stick: /cdrom is $1 (PARTUUID ${mine:-none}) on /dev/$STICK; the boot named ${want/no_pin/no partition (no live-media=)}"
+    say "the stick: the live medium is $1 (PARTUUID ${mine:-none}) on /dev/$STICK; the boot named ${want/no_pin/no partition (no live-media=)}"
     # bko-stick-backup's first run gave the stick new GUIDs since this boot.
     if [[ $want != no_pin && $want != "$mine" && -s $RUN/moved-partuuids ]] &&
         grep -qx "$want $mine" "$RUN/moved-partuuids"; then
@@ -201,7 +255,7 @@ one_stick() {
         want=$mine
     fi
     if [[ $want != no_pin && $want != "$mine" ]]; then
-        refuse "this system came up from another stick than the one the computer booted (it booted partition $want; /cdrom is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
+        refuse "this system came up from another stick than the one the computer booted (it booted partition $want; the live medium is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
     fi
     while read -r d type; do
         [[ $d != "/dev/$STICK" && ($type == disk || $type == rom) ]] || continue

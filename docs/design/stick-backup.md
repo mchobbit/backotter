@@ -11,12 +11,24 @@ stick, a script before any bko-rescue screen, a restore to prove the backup).
 
 1. Write the stock Linux image (`backotter-live-linux-<version>-amd64.img`)
    to a large stick, e.g. 256 GB.  The image fills its first few GB.
-2. Boot the machine from it, open the stick's shell, run `bko-stick-backup`.
+2. Boot the machine from it and start `bko-stick-backup`, one of two ways
+   (docs/design/stick-backup-boot.md, since 2026-12-06):
+   - at the GRUB menu, pick **Back up this PC to this stick** (or its
+     serial-console twin): the stick starts it by itself on its console,
+     once, before anything else;
+   - or boot a rescue entry and pick **5) Back up this PC to this stick** in
+     the console's menu.  Its options (`--exclude`, `--dry-run`, ...) are for
+     the shell, the menu's item **1) Shell**: run `bko-stick-backup` there.
+   It asks for the password (twice on a first run, US keyboard layout) and
+   `YES` on its confirm screen, which names the disks.
 3. On the first run the stick adds a fourth partition on the rest of itself,
    formats it btrfs, and backs up the machine's internal disks to it.  Later
    runs reuse the partition and add a snapshot to the same repository.
 4. When it prints `Done: the backup is checked.  You can shut down and
-   remove the stick.`, shut down and take the stick away.
+   remove the stick.`, shut down and take the stick away.  Started from the
+   GRUB entry or item 5, the result screen says what next: after a PASS,
+   Enter powers the PC off (`r` reboots, `m` shows the menu); after
+   anything else Enter shows the menu, its reason still on screen above.
 
 Today none of this exists: the GRUB entries pass `nopersistent` so casper
 never adds a partition, stick-config.md promises nothing but BACKOTTER is
@@ -357,6 +369,10 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q18 | A stick of another build plugged in too | a boot faked to name the other stick's partition (a bind mount over /proc/cmdline) is refused; then a run passes; partition 4 only on the booted stick, the other's overlay holds no writes |
 | Q19 | Two sticks of one image: S grown by a first run alone, T not; S booted beside the ungrown T, T booted beside S, then S beside the grown T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; S's runs pass on S (two snapshots) and T's passes (no refusal: the GUIDs differ); each time /cdrom is the booted stick, `live-media=` names its partition 1's PARTUUID, and the other holds no writes |
 | Q20 | A used stick with the image written over it again, its tail over the old partition 4's first superblock (zeros added up to it if the image's tail stops short) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
+| Q21 | The GRUB entry "Back up this PC to this stick (serial console)" (picked through stick-backup-boot.md's `bko_entry` hook), a first run, everything typed on the serial console | the console starts the run at boot; password twice, `YES`, PASS, and Enter on the result screen powers the VM off; Q1's checks; exactly one run (one log dir in RAM, one on partition 4) though tty1 ran the console too, which says "The backup is running on ttyS0."; a restore from a rescue-entry boot, compared and booted |
+| Q22 | Q21's stick from the rescue entry (serial console), menu item 5 | no run at boot, the menu `[1-5]`; item 5's run PASSes and adds a snapshot; `m` returns to the menu |
+| Q23 | Q6's 4 GiB stick from the backup entry | "the stick hasn't room" at boot; at a terminal bko-stick-backup offers its folder menu, where the test picks Stop; the failure's result screen, Enter shows the menu; nothing written (overlays) |
+| Q24 | `no` at the confirm screen of the run at boot | "nothing was changed", Enter shows the menu; `^D` there ends the console and systemd restarts its getty: the menu again, no second run (one log dir); nothing written |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
 `testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into
@@ -380,7 +396,9 @@ restored disk at once; next comes Q1-Q4's chain, ~11 GiB with the bases
 then left: its stick held 8.2 GiB with Q4's restored disk), and took 37
 minutes.  Run it with `cmp-run.sh --reserve 17 8` (the peak plus ~10%; 8 GiB
 of memory for the one 6 GiB guest at a time), which only the big hosts'
-ceilings (29 GiB) hold, not the small hosts' (9).
+ceilings (29 GiB) hold, not the small hosts' (9).  Each base is made only
+for the cases that use it, so a run of a few cases needs less: Q21 and Q22
+together peaked at 10.0 GiB, Q23 and Q24 at 2.9 GiB (2026-12-06, Chopin).
 
 ### R: The real run (the user's 256 GB stick)
 

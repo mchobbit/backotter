@@ -296,7 +296,10 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
    is on that disk, `probe --part-uuid` of the GPT partition GRUB rooted
    on (or, rooted on the whole disk, partition 1 if it has
    `.disk/backotter.json`) gives `live-media=/dev/disk/by-partuuid/<uuid>
-   live-media-timeout=30` to every BackOtter entry.  An older stick's
+   live-media-timeout=30` to every BackOtter entry (since 2026-12-06 the
+   two "Back up this PC to this stick" entries of stick-backup-boot.md too:
+   their boot is a rescue boot plus `bko.stick-backup`, and writes nothing
+   before bko-stick-backup's `YES`).  An older stick's
    GRUB, which searched and found this menu on another stick, gives no
    booted disk: no `live-media=`, so bko-stick-lib refuses.  If anything
    else is missing (a CD, no GPT, probe fails), the entries boot as before,

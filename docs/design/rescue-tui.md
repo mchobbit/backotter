@@ -134,7 +134,11 @@ source, and putting anything bigger in bko-holt itself (D11).
 
 All three launchers (`stick/layer/usr/lib/backotter/console`,
 `stick/bsd/console`, `stick/haiku/console`) are today's placeholder: a status
-screen and a menu ending `Choose [1-4]: `.
+screen and a menu ending `Choose [1-4]: `; Linux's ends `Choose [1-5]: `
+since 2026-12-06 (item 5, the stick backup).  There, on `bko.stick-backup`,
+the console starts `bko-stick-backup` on the primary console once per boot
+before anything else (stick-backup-boot.md): when the TUI becomes the
+console, that start stays first, before the TUI.
 
 Three findings that shape the plan:
 

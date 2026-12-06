@@ -240,8 +240,13 @@ show_status() {
         echo "  no IPv4 address yet"
     echo
     echo "Disks:"
+    # Not loop (7) or CD (11) devices, nor any made-up disk (bko-stick-lib's
+    # real_disk): zram0, the stick's own swap, nbd*, dm-*, md*.
+    local d
     lsblk --nodeps --noheadings --exclude 7,11 -o NAME,SIZE,TRAN,MODEL 2>/dev/null |
-        sed 's/^/  /' | grep . || echo "  none found"
+        while IFS= read -r d; do
+            [[ -e /sys/block/${d%% *}/device ]] && echo "  $d"
+        done | grep . || echo "  none found"
     # Run from RAM (toram, docs/design/rescue-ram.md): /cdrom is a tmpfs.
     if [[ $(findmnt -nro FSTYPE /cdrom 2>/dev/null) == tmpfs ]]; then
         echo

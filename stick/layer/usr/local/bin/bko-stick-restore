@@ -644,6 +644,7 @@ if [[ $rc -ne 0 ]]; then
     die "bko-holt load's plan refuses (exit $rc): ${why:-see plan.txt}; nothing was changed"
 fi
 others=()
+# Every other disk, made-up ones (real_disk) too: they are only looked for in the plan.
 while read -r n type; do
     [[ $type == disk && " ${TARGETS[*]} " != *" $n "* ]] && others+=("$n")
 done < <(lsblk -dnro NAME,TYPE)

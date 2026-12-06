@@ -259,6 +259,7 @@ one_stick() {
     fi
     while read -r d type; do
         [[ $d != "/dev/$STICK" && ($type == disk || $type == rom) ]] || continue
+        real_disk "${d#/dev/}" || continue
         if [[ -n $mine ]]; then
             while read -r p u; do
                 [[ -n $u && ${u,,} == "$mine" ]] && copies+=("$d")
@@ -308,13 +309,22 @@ copy_tools() {
     done
 }
 
+# real_disk NAME: whether the kernel's disk NAME (sda, not /dev/sda) has
+# hardware behind it: only then has it /sys/block/NAME/device (an NVMe
+# multipath head too, whose device is its subsystem).  lsblk calls some made-up
+# block devices TYPE disk as well: the stick's own swap, zram0
+# (docs/design/rescue-ram.md), ram* (brd), nbd*, ublk; never an internal
+# disk, nor a stick.  (loop, dm and md have no device either, but other TYPEs.)
+real_disk() { [[ -e /sys/block/$1/device ]]; }
+
 # Internal disks are those that aren't the stick and aren't on USB or an SD
-# card (mmcblk*); those are EXTERNALS.
+# card (mmcblk*); those are EXTERNALS.  Neither takes a made-up disk (real_disk).
 find_disks() {
     local name type tran ro
     INTERNAL=() EXTERNALS=()
     while read -r name type tran ro; do
         [[ $type == disk && $ro == 0 && $name != "$STICK" ]] || continue
+        real_disk "$name" || continue
         if [[ $tran == usb || $name == mmcblk* ]]; then
             EXTERNALS+=("$name")
         else

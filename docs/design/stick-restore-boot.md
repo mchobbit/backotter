@@ -68,9 +68,16 @@ already do.
    - None matches (a new disk, or a new PC): restoring onto other disks is
      D4.
 4. **Which backup (D3).**
-   - The default is the newest snapshot.
+   - The default is the newest snapshot whose read-back check passed: the
+     one `bko-stick-backup` names, at each PASS, in README.txt ("Checked
+     snapshot: ID") and restorable.json (`snapshot`).  A run whose check
+     failed, or whose stick was pulled during it, leaves its snapshot in the
+     repository; such a newer snapshot is never the default (the review of
+     SR1-SR3, 2026-12-06).
    - `o` lists the others (`rustic-bko snapshots --json`) by date, size and
-     tags.
+     tags, a newer one marked "not checked".
+   - A stick backed up before the ID was recorded keeps the newest as the
+     default, with a line that its check can't be confirmed.
    - A snapshot tagged `excluded:PATH` says so: "This backup left out the
      contents of PATH: it comes back as an empty folder."
 5. **Password.**
@@ -114,7 +121,9 @@ already do.
 
     Partition 4 stays read-only, so the stick isn't written at all (D5).
 11. **Exit status** for the console: 0 PASS; 1 refused before any write;
-    2 failed after erasing started.
+    2 failed after erasing started (the disks may have been erased); 3
+    restored and the boot loader set up, but a check after (D8's compare,
+    or load's status) failed.
 
 ### The console (`console`)
 
@@ -129,11 +138,20 @@ general:
   becomes `Choose [1-6]`. The other images keep `[1-4]`.
 - **The result screen:**
   - PASS: "Take the stick out, then press Enter to start the restored
-    system.  p: power off   m: menu".
+    system.  p: power off   m: menu".  Enter and `p` reboot and power off
+    through `/proc/sysrq-trigger` (bash builtins: after a restore bigger
+    than RAM, with the stick out, systemctl may no longer be cached), and
+    `systemctl` only if that fails.
   - Refused (1): its reason, then `Enter: menu   r: reboot   p: power off`.
-  - Failed after erasing (2): its reason, plus "The disk was erased and
-    won't start as it is.  Run the restore again (menu item 6), or restore
-    by hand: README.txt on partition 4", then the same keys.
+  - Failed after erasing (2): its reason, plus "The disk may have been
+    erased, and won't start as it is.  Run the restore again (menu item 6),
+    or restore by hand: README.txt on partition 4", then the same keys.
+  - Restored, but the check after failed (3): "The disk was restored and
+    its boot loader set up, but the check after failed.  Read
+    compare-unexpected.txt or the log (named above) before trusting it",
+    then the same keys.
+- **The other console** says "A backup or restore is running on another
+  console" while a run started from a menu holds the stick lock.
 
 ### GRUB entries (make-img.sh)
 
@@ -260,6 +278,9 @@ their next backup.
         stick): item 6 shows, the GRUB entries don't.
    - **Q31:** a backup tagged `excluded:/home`. The confirm screen says so,
      and the restored /home/<user> is empty, with owner and mode kept.
+   - **Q33:** a later backup stopped during its read-back check (QEMU
+     killed): Enter restores the last checked snapshot; the newer one is
+     offered only under `o`, marked "not checked".
 4. **Real hardware:** the Thinkpad, with the SanDisk's Alpine backup (made
    2026-12-06 13:56 UTC with the password the user typed) restored over
    whatever runs then.

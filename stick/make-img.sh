@@ -30,9 +30,21 @@
 #     ttyAMA0 on arm64, whose image also keeps the stock menu's $cmdline);
 #     then "Back up this PC to this stick", normal and serial console, the
 #     same with bko.stick-backup, on which the console starts bko-stick-backup
-#     (docs/design/stick-backup-boot.md).  Each has an --id (bko-rescue,
-#     bko-rescue-nomodeset, bko-rescue-serial, bko-backup,
-#     bko-backup-serial); the default stays the first, and $bko_entry, which
+#     (docs/design/stick-backup-boot.md); then "Restore this PC from this
+#     stick", normal and serial console, the same with bko.stick-restore, on
+#     which the console starts bko-stick-restore
+#     (docs/design/stick-restore-boot.md).  The restore entries are shown
+#     only when the booted stick holds a backup: they sit inside
+#     `if [ -e (DISK,gpt4)/restorable.json ]`, the file bko-stick-backup
+#     writes after each PASS, DISK being the booted stick's disk as the menu
+#     finds it for live-media= (see "Which stick boots" below).  Under UEFI
+#     the btrfs module is built into Ubuntu's signed GRUB; a BIOS boot reads
+#     the ISO's menu and loads it from the ISO's boot/grub/i386-pc if it is
+#     there.  If the disk can't be told (a CD, an older stick's GRUB) or
+#     btrfs can't be read, the test is false and the entries stay hidden.
+#     Each entry has an --id (bko-rescue, bko-rescue-nomodeset,
+#     bko-rescue-serial, bko-backup, bko-backup-serial, bko-restore,
+#     bko-restore-serial); the default stays the first, and $bko_entry, which
 #     nothing in an image sets, picks another (the QEMU tests set it in their
 #     stick copy's EFI partition grub.cfg)
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
@@ -284,6 +296,29 @@ elif [ -e "$cmdpath/grub.cfg" ]; then
 fi
 EOF
 
+# The restore entries' test (docs/design/stick-restore-boot.md, "Offered only
+# when the stick holds a backup"), between the backup entries and the
+# firmware's, closed by "    fi" and "fi" after the two entries.  The disk is
+# PIN_CFG's bko_disk, and only when PIN_CFG pinned a partition on it
+# (bko_pin): the booted disk under UEFI (ESP_CFG's bko_boot_disk) and BIOS
+# ($root, hd0 to hd15), with this menu on it; never a CD, never the menu of
+# another stick.  btrfs is in the CD_MODULES Ubuntu builds into its signed
+# grubx64.efi and grubaa64.efi, as regexp and probe are; BIOS GRUB loads it
+# from $prefix/i386-pc, the ISO's, only if it is there.  A missing module or
+# an unknown disk: the test is false, and the entries stay hidden.
+IFS= read -r -d '' RESTORE_CFG <<'EOF' || true
+# Restore entries only when the booted stick holds a backup
+# (docs/design/stick-restore-boot.md): bko-stick-backup writes
+# restorable.json at the top of partition 4 after each PASS.
+if [ -n "$bko_pin" ]; then
+    if [ "$grub_platform" != "pc" ]; then
+        insmod btrfs
+    elif [ -e "$prefix/i386-pc/btrfs.mod" ]; then
+        insmod btrfs
+    fi
+    if [ -e "($bko_disk,gpt4)/restorable.json" ]; then
+EOF
+
 entry() {   # entry TITLE ID EXTRA_KERNEL_ARGS
     cat <<EOF
 menuentry "$1" --id $2 {
@@ -318,6 +353,15 @@ EOF
     entry "Back up this PC to this stick" bko-backup "bko.stick-backup"
     entry "Back up this PC to this stick (serial console $serial)" bko-backup-serial \
         "console=tty0 console=$serial,115200n8 bko.stick-backup"
+    # The console starts bko-stick-restore on bko.stick-restore
+    # (stick-restore-boot.md); the entries only with a backup on the stick.
+    printf '%s' "$RESTORE_CFG"
+    {
+        entry "Restore this PC from this stick" bko-restore "bko.stick-restore"
+        entry "Restore this PC from this stick (serial console $serial)" bko-restore-serial \
+            "console=tty0 console=$serial,115200n8 bko.stick-restore"
+    } | sed 's/^/        /'
+    printf '    fi\nfi\n'
     # The stock menu's firmware entries (UEFI only; arm64's menu, UEFI-only,
     # has no grub_platform test).
     if [[ $arch == arm64 ]]; then

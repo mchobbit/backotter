@@ -321,15 +321,18 @@ HOOK = ('# An entry by its --id, for the QEMU tests (docs/design/stick-backup-bo
 
 def menu(arch, timeout=10, default=0):
     """The menu make-img.sh writes: amd64's is what it wrote before A4, with
-    ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05, and
-    stick-backup-boot.md's ids, hook and two backup entries since 2026-12-06."""
+    ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05,
+    stick-backup-boot.md's ids, hook and two backup entries since 2026-12-06,
+    and stick-restore-boot.md's two restore entries, inside RESTORE_CFG's
+    restorable.json test, since the same day."""
     serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
     pre = "$cmdline " if arch == "arm64" else ""
 
-    def entry(title, eid, args):
-        return (f'menuentry "{title}" --id {eid} {{\n    set gfxpayload=keep\n'
+    def entry(title, eid, args, indent=""):
+        text = (f'menuentry "{title}" --id {eid} {{\n    set gfxpayload=keep\n'
                 f"    linux  /casper/vmlinuz {pre}layerfs-path=ubuntu-server-minimal.backotter.squashfs "
                 f"hostname=backotter nopersistent $bko_media {args} ---\n    initrd /casper/initrd\n}}\n")
+        return "".join(indent + line for line in text.splitlines(True))
     stock = STOCK_GRUB[arch]
     head = (f"set timeout={timeout}\nset default={default}\n{HOOK}\nloadfont unicode\n\n"
             "set menu_color_normal=white/black\nset menu_color_highlight=black/light-gray\n\n")
@@ -345,13 +348,18 @@ def menu(arch, timeout=10, default=0):
             + entry("Back up this PC to this stick", "bko-backup", "bko.stick-backup")
             + entry(f"Back up this PC to this stick (serial console {serial})", "bko-backup-serial",
                     sc + " bko.stick-backup")
+            + make_img_cfg("RESTORE_CFG")
+            + entry("Restore this PC from this stick", "bko-restore", "bko.stick-restore", " " * 8)
+            + entry(f"Restore this PC from this stick (serial console {serial})", "bko-restore-serial",
+                    sc + " bko.stick-restore", " " * 8)
+            + "    fi\nfi\n"
             + firmware)
 
 
 def entries(grub):
     """The menu's entries: {id: (title, the linux line's words)}."""
     got = {}
-    for m in re.finditer(r'^menuentry "([^"]*)" --id (\S+) \{\n(.*?)^\}', grub, re.S | re.M):
+    for m in re.finditer(r'^ *menuentry "([^"]*)" --id (\S+) \{\n(.*?)^ *\}', grub, re.S | re.M):
         line = re.search(r"^\s*linux\s+(.*)$", m.group(3), re.M).group(1)
         got[m.group(2)] = (m.group(1), line.split())
     return got
@@ -628,7 +636,8 @@ class MakeImgMenu(unittest.TestCase):
                 serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
                 got = entries(grub)
                 self.assertEqual(list(got), ["bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial",
-                                             "bko-backup", "bko-backup-serial"])
+                                             "bko-backup", "bko-backup-serial", "bko-restore",
+                                             "bko-restore-serial"])
                 self.assertEqual(got["bko-backup"][0], "Back up this PC to this stick")
                 self.assertEqual(got["bko-backup-serial"][0], f"Back up this PC to this stick (serial console {serial})")
                 for backup, twin in (("bko-backup", "bko-rescue"), ("bko-backup-serial", "bko-rescue-serial")):
@@ -640,6 +649,46 @@ class MakeImgMenu(unittest.TestCase):
                 self.assertTrue(grub.startswith(f"set timeout={timeout}\nset default={default}\n{HOOK}"), grub[:300])
                 # The backup entries come before the firmware's.
                 self.assertLess(grub.index("bko-backup-serial"), grub.index("menuentry 'Boot from next volume'"))
+
+    def test_restore_entries(self):
+        # stick-restore-boot.md, test 1: two restore entries, each its rescue
+        # twin plus bko.stick-restore, inside the restorable.json test on the
+        # booted stick's partition 4, which no other entry is in; the default
+        # and timeout as before.  Both arches, the stock and the --test menu.
+        test = 'if [ -e "($bko_disk,gpt4)/restorable.json" ]; then\n'
+        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 2)):
+            with self.subTest(arch=arch):
+                grub = self.build(arch, *opts)[1]
+                serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
+                got = entries(grub)
+                self.assertEqual(got["bko-restore"][0], "Restore this PC from this stick")
+                self.assertEqual(got["bko-restore-serial"][0],
+                                 f"Restore this PC from this stick (serial console {serial})")
+                for restore, twin in (("bko-restore", "bko-rescue"), ("bko-restore-serial", "bko-rescue-serial")):
+                    words = got[twin][1]
+                    self.assertEqual(got[restore][1], words[:-1] + ["bko.stick-restore", "---"])
+                for eid in ("bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial", "bko-backup",
+                            "bko-backup-serial"):
+                    self.assertNotIn("bko.stick-restore", got[eid][1])
+                # The test's block: RESTORE_CFG (its comment, the pin test
+                # around it, btrfs) to its "fi", which closes nothing else.
+                self.assertEqual(grub.count(test), 1, grub)
+                start = grub.index(make_img_cfg("RESTORE_CFG"))
+                self.assertLess(start, grub.index('if [ -n "$bko_pin" ]; then\n    if [ "$grub_platform" != "pc" ]', start))
+                self.assertLess(start, grub.index(test))
+                end = grub.index("    fi\nfi\n", grub.index(test)) + len("    fi\nfi\n")
+                block = grub[start:end]
+                self.assertEqual(sorted(entries(block)), ["bko-restore", "bko-restore-serial"])
+                self.assertIn("insmod btrfs", block)
+                self.assertIn('elif [ -e "$prefix/i386-pc/btrfs.mod" ]; then', block)
+                outside = grub[:start] + grub[end:]
+                self.assertEqual(list(entries(outside)), ["bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial",
+                                                          "bko-backup", "bko-backup-serial"])
+                self.assertNotIn("restorable.json", outside)
+                # After the backup entries, before the firmware's.
+                self.assertLess(grub.index("bko-backup-serial"), start)
+                self.assertLessEqual(end, grub.index("menuentry 'Boot from next volume'"))
+                self.assertTrue(grub.startswith(f"set timeout={timeout}\nset default={default}\n{HOOK}"), grub[:300])
 
     def test_arm64(self):
         img, grub, md5 = self.build("arm64", "--test")

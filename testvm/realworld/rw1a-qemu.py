@@ -42,7 +42,7 @@ import time
 OVMF = "/usr/share/OVMF"
 CODE = "OVMF_CODE_4M.fd"
 VARS = "OVMF_VARS_4M.fd"
-MENU = "Choose \\[1-[45]\\]:"   # [1-5] since stick-backup-boot.md
+MENU = "Choose \\[1-[456]\\]:"   # [1-5] since stick-backup-boot.md, [1-6] with a backup on the stick
 PROMPT = r"root@backotter[^\r\n]*[#$] $"
 SSH = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
        "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]

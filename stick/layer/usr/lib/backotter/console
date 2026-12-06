@@ -9,12 +9,31 @@
 # kernel's command line (docs/design/stick-backup-boot.md).  Then, before
 # anything else, the kernel's primary console runs bko-stick-backup in the
 # foreground, once per boot, and shows its result; menu item 5 runs the same.
+# "Restore this PC from this stick" does the same with bko.stick-restore and
+# bko-stick-restore (docs/design/stick-restore-boot.md), and menu item 6,
+# shown only when the stick holds a backup.  One run per boot either way: a
+# command line naming both starts only the first named.
 
-BOOT_ARG=bko.stick-backup
+BACKUP_ARG=bko.stick-backup
+RESTORE_ARG=bko.stick-restore
 BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts the boot's run
 BACKUP=/usr/local/bin/bko-stick-backup
+RESTORE=/usr/local/bin/bko-stick-restore
+STICK_LOCK=/run/backotter/stick.lock     # bko-stick-lib's stick_lock: held while a stick tool runs
 
-boot_backup_asked() { [[ " $(cat /proc/cmdline 2>/dev/null) " == *" $BOOT_ARG "* ]]; }
+# The run the command line asks for at boot, backup or restore: the first of
+# the two arguments it names.  False if it names neither.
+boot_run_asked() {
+    local words w
+    read -r -a words 2>/dev/null </proc/cmdline || return 1
+    for w in "${words[@]}"; do
+        case $w in
+            "$BACKUP_ARG") echo backup; return 0 ;;
+            "$RESTORE_ARG") echo restore; return 0 ;;
+        esac
+    done
+    return 1
+}
 
 # The kernel's primary console (/dev/console): the last name in
 # /sys/class/tty/console/active, where tty0, the foreground VT, means tty1.
@@ -31,8 +50,8 @@ this_tty() { local t; t=$(tty 2>/dev/null) && echo "${t#/dev/}"; }
 
 # Whether this console starts the boot's run: asked for, the primary console,
 # and the first time in this boot (agetty restarts this script whenever it exits).
-boot_backup_here() {
-    boot_backup_asked || return 1
+boot_run_here() {
+    boot_run_asked >/dev/null || return 1
     local p
     p=$(primary_console) && [[ $(this_tty) == "$p" ]] || return 1
     { [[ -d /run/backotter ]] || mkdir -m 700 /run/backotter; } && mkdir -m 700 "$BOOT_MARK" 2>/dev/null
@@ -77,6 +96,108 @@ result_screen() {
     done
 }
 
+# run_restore [boot]: bko-stick-restore in the foreground on this tty (it
+# reads the password and ERASE from the person), then its result screen.
+# "boot" as for run_backup.
+run_restore() {
+    local rc
+    clear 2>/dev/null
+    echo "BackOtter: restoring this PC from this stick."
+    echo
+    "$RESTORE"
+    rc=$?
+    [[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"
+    restore_result_screen "$rc"
+}
+
+# restore_result_screen STATUS: what next, from bko-stick-restore's exit
+# status (stick-restore-boot.md): 0 PASS, 1 refused before writing anything,
+# 2 failed after erasing began.  Its last lines, the reason, stay on screen.
+restore_result_screen() {
+    local k
+    echo
+    if [[ $1 -eq 2 ]]; then
+        echo "The disk was erased and won't start as it is.  Run the restore again (menu item 6),"
+        echo "or restore by hand: README.txt on partition 4"
+        echo
+    elif [[ $1 -ne 0 && $1 -ne 1 ]]; then
+        # Not a status it gives (killed, or not there): it may have got as
+        # far as erasing, so the same advice.
+        echo "bko-stick-restore ended with status $1.  If it had begun erasing, the disk won't"
+        echo "start as it is: run the restore again (menu item 6), or restore by hand: README.txt"
+        echo "on partition 4"
+        echo
+    fi
+    while :; do
+        if [[ $1 -eq 0 ]]; then
+            echo "Take the stick out, then press Enter to start the restored system."
+            read -r -p "p: power off   m: menu " k || exit 0
+            case $k in
+                "") systemctl reboot; return ;;
+                p | P) systemctl poweroff; return ;;
+                m | M) return ;;
+            esac
+        else
+            read -r -p "Enter: menu   r: reboot   p: power off " k || exit 0
+            case $k in
+                "") return ;;
+                r | R) systemctl reboot; return ;;
+                p | P) systemctl poweroff; return ;;
+            esac
+        fi
+    done
+}
+
+# Whether a stick tool (bko-stick-backup, bko-stick-restore,
+# bko-realworld-1a) holds the stick lock now, read from /proc/locks without
+# taking it: taking it, even for a moment, could make a run starting on the
+# other console refuse.
+stick_run_going() {
+    local ino
+    [[ -e $STICK_LOCK ]] || return 1
+    ino=$(stat -c %i "$STICK_LOCK" 2>/dev/null) || return 0
+    grep -q ":$ino " /proc/locks 2>/dev/null
+}
+
+# Whether the booted stick holds a backup (stick-restore-boot.md, "Offered
+# only when the stick holds a backup"): its partition 4 has bko-stick-backup's
+# marker, backotter-backup.json, and a machine folder with README.txt, which
+# is written only once the backup was read back and checked.  The booted
+# stick is the disk whose partition 1 is /cdrom, as bko-stick-lib's
+# find_stick has it.  Looked at each time the menu is drawn: partition 4
+# mounted read-only without log replay in a directory of our own under /run,
+# and unmounted at once.  Anything unsure says no: a CD, a stick that
+# one_stick refused this boot, a stick tool running (which may be making or
+# mounting partition 4), a mount that fails.
+stick_has_backup() {
+    local medium dev disk f p4= mnt found=no
+    [[ ! -e /run/backotter/refused-two-sticks ]] || return 1
+    ! stick_run_going || return 1
+    medium=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $medium ]] || return 1
+    dev=$(readlink -f "$medium") && dev=${dev#/dev/} || return 1
+    [[ $(cat "/sys/class/block/$dev/partition" 2>/dev/null) == 1 ]] || return 1
+    disk=$(lsblk -no PKNAME "/dev/$dev" 2>/dev/null | head -n 1)
+    [[ -n $disk ]] || return 1
+    for f in /sys/class/block/"$disk"/*/partition; do
+        [[ -r $f && $(<"$f") == 4 ]] || continue
+        f=${f%/partition}
+        p4=/dev/${f##*/}
+    done
+    [[ -n $p4 && -b $p4 ]] || return 1
+    { [[ -d /run/backotter ]] || mkdir -m 700 /run/backotter; } || return 1
+    mnt=$(mktemp -d /run/backotter/console-p4.XXXXXX) || return 1
+    if mount -t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec "$p4" "$mnt" 2>/dev/null; then
+        if [[ -f $mnt/backotter-backup.json ]]; then
+            for f in "$mnt"/backups/machines/*/README.txt; do
+                [[ -f $f ]] && { found=yes; break; }
+            done
+        fi
+        umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null
+    fi
+    rmdir "$mnt" 2>/dev/null
+    [[ $found == yes ]]
+}
+
 show_status() {
     echo "BackOtter rescue stick (placeholder console) on $(hostname)"
     echo
@@ -91,36 +212,49 @@ show_status() {
         echo
         cat /run/backotter/remote-access
     fi
-    local p
-    if boot_backup_asked && p=$(primary_console) && [[ $(this_tty) != "$p" ]]; then
+    local p what
+    if what=$(boot_run_asked) && p=$(primary_console) && [[ $(this_tty) != "$p" ]]; then
         echo
         if [[ -e $BOOT_MARK/ended ]]; then
-            echo "The backup started at boot on $p has ended; its result is there."
+            echo "The $what started at boot on $p has ended; its result is there."
         else
-            echo "The backup is running on $p."
+            echo "The $what is running on $p."
         fi
     fi
     echo
 }
 
-boot_backup_here && run_backup boot
+if boot_run_here; then
+    case $(boot_run_asked) in
+        backup) run_backup boot ;;
+        restore) run_restore boot ;;
+    esac
+fi
 
 while :; do
     clear 2>/dev/null
     show_status
+    restorable=no
+    stick_has_backup && restorable=yes
     echo "  1) Shell"
     echo "  2) Allow remote access (SSH)"
     echo "  3) Reboot"
     echo "  4) Power off"
     echo "  5) Back up this PC to this stick"
+    last=5
+    if [[ $restorable == yes ]]; then
+        echo "  6) Restore this PC from this stick"
+        last=6
+    fi
     echo
     # No terminal to read from: let agetty start a fresh one.
-    read -r -p "Choose [1-5]: " choice || exit 0
+    read -r -p "Choose [1-$last]: " choice || exit 0
     case $choice in
         1) bash --login ;;
         2) /usr/lib/backotter/remote-access; read -r -p "Press Enter to continue. " _ ;;
         3) systemctl reboot ;;
         4) systemctl poweroff ;;
         5) run_backup ;;
+        6) [[ $restorable == yes ]] && run_restore ;;
     esac
 done

@@ -47,8 +47,14 @@ check tty1-console 'systemctl cat getty@tty1.service | grep -q "login-program /u
 # The backup at boot (docs/design/stick-backup-boot.md): item 5 of the console's
 # menu (on tty1's screen when it shows the menu), and no bko.stick-backup on a
 # normal boot, so no run started.
-check console-item5 'f=/usr/lib/backotter/console; grep -qF "5) Back up this PC to this stick" $f && grep -qF "Choose [1-5]: " $f || { echo "not in $f"; exit 1; }; if grep -aqF "Choose [1-" /dev/vcs1 2>/dev/null; then grep -aqF "5) Back up this PC to this stick" /dev/vcs1 && echo "on tty1 and in $f"; else echo "in $f (tty1 shows no menu)"; fi'
+check console-item5 'f=/usr/lib/backotter/console; grep -qF "5) Back up this PC to this stick" $f && grep -qF "Choose [1-\$last]: " $f || { echo "not in $f"; exit 1; }; if grep -aqF "Choose [1-" /dev/vcs1 2>/dev/null; then grep -aqF "5) Back up this PC to this stick" /dev/vcs1 && echo "on tty1 and in $f"; else echo "in $f (tty1 shows no menu)"; fi'
 check no-boot-backup '! grep -qw "bko[.]stick-backup" /proc/cmdline && test ! -e /run/backotter/boot-backup && echo "not on the command line, no run started"'
+# The restore at boot (docs/design/stick-restore-boot.md): item 6 is shown only
+# when the stick holds a backup, and a fresh image's stick has no partition 4,
+# so tty1's menu has no item 6 and asks [1-5]; and no bko.stick-restore on a
+# normal boot.
+check console-no-item6 'f=/usr/lib/backotter/console; grep -qF "6) Restore this PC from this stick" $f || { echo "not in $f"; exit 1; }; if grep -aqF "Choose [1-" /dev/vcs1 2>/dev/null; then ! grep -aqF "6) Restore this PC from this stick" /dev/vcs1 && grep -aqF "Choose [1-5]: " /dev/vcs1 && echo "tty1: no item 6, [1-5]"; else echo "in $f (tty1 shows no menu)"; fi'
+check no-boot-restore '! grep -qw "bko[.]stick-restore" /proc/cmdline && echo "not on the command line"'
 check tty2-root-shell 'systemctl cat autovt@tty2.service | grep -q "autologin root"'
 check sshd-off-at-boot '! systemctl is-active -q ssh.service && ! systemctl is-active -q ssh.socket && ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
 check remote-access '/usr/lib/backotter/remote-access >/run/ra.out 2>&1 || { tail -n 3 /run/ra.out; exit 1; }; pw=$(sed -n "s/^Password: //p" /run/backotter/remote-access); printf "#!/bin/sh\necho %s\n" "$pw" >/root/.askpass; chmod 700 /root/.askpass; who=$(SSH_ASKPASS=/root/.askpass SSH_ASKPASS_REQUIRE=force setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null backotter@127.0.0.1 whoami </dev/null 2>/run/ssh.err); rm -f /root/.askpass; if test "$who" = backotter; then echo "password login over SSH works"; else tail -n 3 /run/ssh.err; journalctl -u ssh -n 4 --no-pager -o cat; exit 1; fi'

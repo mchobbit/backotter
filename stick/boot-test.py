@@ -146,8 +146,9 @@ POWEROFF = {"linux": "poweroff", "illumos": "poweroff", "haiku": "shutdown -q"}
 # /etc/casper.conf says "ubuntu", but that copy isn't the one casper reads).
 LIVE_USER = "ubuntu-server"
 PROMPT = re.compile(rb"[$#] $")
-# Linux's console has [1-5] since stick-backup-boot.md (item 5, the backup), the others [1-4].
-MENU = re.compile(rb"Choose \[1-[45]\]: ")
+# Linux's console has [1-5] since stick-backup-boot.md (item 5, the backup), and [1-6]
+# when the stick holds a backup (stick-restore-boot.md, item 6, the restore); the others [1-4].
+MENU = re.compile(rb"Choose \[1-[456]\]: ")
 LOGIN = re.compile(rb"login: ")
 # Linux, then the BSDs' panics (at a line's start, or after NetBSD's
 # timestamp: not NetBSD's "ddb.onpanic: 1 -> 0"), debugger and root-device

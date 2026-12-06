@@ -299,7 +299,10 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
    live-media-timeout=30` to every BackOtter entry (since 2026-12-06 the
    two "Back up this PC to this stick" entries of stick-backup-boot.md too:
    their boot is a rescue boot plus `bko.stick-backup`, and writes nothing
-   before bko-stick-backup's `YES`).  An older stick's
+   before bko-stick-backup's `YES`; and the two "Restore this PC from this
+   stick" entries of stick-restore-boot.md, shown only when the stick's
+   partition 4 holds `restorable.json`: `bko.stick-restore`, nothing
+   written before its `ERASE`, partition 4 only ever mounted read-only).  An older stick's
    GRUB, which searched and found this menu on another stick, gives no
    booted disk: no `live-media=`, so bko-stick-lib refuses.  If anything
    else is missing (a CD, no GPT, probe fails), the entries boot as before,

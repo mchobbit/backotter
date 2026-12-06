@@ -138,7 +138,11 @@ screen and a menu ending `Choose [1-4]: `; Linux's ends `Choose [1-5]: `
 since 2026-12-06 (item 5, the stick backup).  There, on `bko.stick-backup`,
 the console starts `bko-stick-backup` on the primary console once per boot
 before anything else (stick-backup-boot.md): when the TUI becomes the
-console, that start stays first, before the TUI.
+console, that start stays first, before the TUI.  Item 6 and `bko.stick-restore` start
+`bko-stick-restore` the same way (stick-restore-boot.md); item 6 shows only
+when the stick holds a finished backup, and the TUI's own restore screen,
+when it has one, follows the same rule: no restore is offered from a stick
+that holds no backup.
 
 Three findings that shape the plan:
 

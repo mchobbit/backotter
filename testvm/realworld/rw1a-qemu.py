@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run bko-realworld-1a in QEMU, the way it runs on a laptop.
 
-Usage: rw1a-qemu.py TEST_IMG GUEST_DIR WORK_DIR [--port N]
+Usage: rw1a-qemu.py TEST_IMG GUEST_DIR WORK_DIR [--port N] [--inject DIR [--holt BKO_HOLT]]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test
 guest (vms/ubuntu26-uefi): GUEST_DIR/*.qcow2 is the internal disk, attached as
@@ -19,13 +19,17 @@ Exits 0 if all of that held.  Nothing outside WORK_DIR is written.
 --inject DIR tests this checkout's scripts without a new image: the stick gets
 an SSH key (stick/add-ssh-key.sh, on a copy of TEST_IMG), and each boot copies
 DIR's bko-realworld-1a and bko-stick-lib into the stick's /usr/local/bin (its
-root is in RAM) before running it.
+root is in RAM) before running it.  --holt BKO_HOLT (with --inject) puts that
+bko-holt in the stick copy's BACKOTTER backotter/bin, where the test takes it
+from, in place of the image's; the run's log then says whether its load took
+--only-disk, which is checked against what BKO_HOLT's load --help offers.
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import re
 import select
@@ -176,6 +180,22 @@ def inject(a: argparse.Namespace) -> None:
                    check=True)
 
 
+def put_holt(raw: str, holt: str) -> None:
+    """HOLT as the bko-holt in RAW's BACKOTTER (partition 3), where copy_tools takes it
+    from; as stick/add-ssh-key.sh writes its keys there."""
+    sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+    j = json.loads(subprocess.run([sfdisk, "-J", raw], capture_output=True, text=True, check=True).stdout)
+    start = next(p["start"] for p in j["partitiontable"]["partitions"] if p["node"].endswith("3"))
+    target = f"{raw}@@{start * 512}"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mdir", "-i", target, "::/backotter/bin/bko-holt"], check=True, capture_output=True, env=env)
+    subprocess.run(["mcopy", "-o", "-i", target, holt, "::/backotter/bin/bko-holt"], check=True, capture_output=True, env=env)
+    h = subprocess.run([holt, "load", "--help"], capture_output=True, text=True)
+    takes = re.search(r"^ +--only-disk[ =]", h.stdout + h.stderr, re.M) is not None
+    sha = subprocess.run(["sha256sum", holt], capture_output=True, text=True, check=True).stdout.split()[0]
+    print(f"--holt {holt}: sha256 {sha}, load {'takes' if takes else 'has no'} --only-disk", flush=True)
+
+
 def format_backup(con: Console, serial: str) -> None:
     dev = f"$(ls /dev/disk/by-id/usb-*{serial}*-0:0 | head -n 1)"
     con.shell(f"d={dev}; echo ',,L' | sfdisk -q --label gpt $d && udevadm settle && mkfs.ext4 -q -F -L {serial} ${{d}}-part1 && udevadm settle; echo formatted", 120)
@@ -216,9 +236,12 @@ def main() -> int:
     ap.add_argument("work")
     ap.add_argument("--port", type=int, default=2696)
     ap.add_argument("--inject", metavar="DIR", help="copy DIR's bko-realworld-1a and bko-stick-lib into each boot")
+    ap.add_argument("--holt", metavar="BKO_HOLT", help="with --inject: this bko-holt on the stick, in place of the image's")
     ap.add_argument("--restored-only", action="store_true",
                     help="only the last boot, of the disks an earlier run left in WORK_DIR")
     a = ap.parse_args()
+    if a.holt and not a.inject:
+        ap.error("--holt needs --inject")
     os.makedirs(a.work, exist_ok=True)
     guest = glob.glob(os.path.join(a.guest_dir, "*.qcow2"))
     guest = [g for g in guest if "overlay" not in os.path.basename(g)]
@@ -240,6 +263,8 @@ def main() -> int:
         subprocess.run(["cp", "--sparse=always", a.img, raw], check=True)
         subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "stick", "add-ssh-key.sh"),
                         raw, a.stick_key + ".pub"], check=True, capture_output=True)
+        if a.holt:
+            put_holt(raw, a.holt)
         a.img = raw
     overlay(stick, a.img, "16G", "raw")
     overlay(internal, guest[0], "32G")
@@ -290,6 +315,14 @@ def main() -> int:
     logs = con.capture("cd /mnt/c/backotter/realworld; d=$(ls -d 2* | tail -n 1); for f in RESULT run.log layout.json after.json lsblk-end.txt dmesg.txt journal.txt.gz rustic-backup.log.gz rustic-check.log.gz; do [ -s $d/$f ] && echo have:$f; done; cd /")
     for f in ("RESULT", "run.log", "layout.json", "after.json", "lsblk-end.txt", "dmesg.txt", "journal.txt.gz", "rustic-backup.log.gz", "rustic-check.log.gz"):
         check(f"have:{f}" in logs, f"log saved: {f}", fails)
+    # Whether load took --only-disk: as the stick's bko-holt (BACKOTTER's) offers it.
+    gate = con.capture("cd /mnt/c/backotter/realworld; d=$(ls -d 2* | tail -n 1); grep -h -e 'load takes --only-disk' -e 'load has no --only-disk' $d/run.log; "
+                       "cp /mnt/c/backotter/bin/bko-holt /root/h && chmod 700 /root/h && echo \"offers=$(/root/h load --help 2>&1 | grep -cE '^ +--only-disk[ =]')\"; rm -f /root/h; cd /")
+    print(gate, flush=True)
+    offers = re.search(r"offers=(\d+)", gate)
+    took = "load takes --only-disk" in gate
+    check(offers is not None and took == (offers.group(1) != "0") and (took or "load has no --only-disk" in gate),
+          f"load {'took' if took else 'did without'} --only-disk, as the stick's bko-holt offers it", fails)
     con.send("umount /mnt/c; poweroff")
     con.close()
     if got != 0:

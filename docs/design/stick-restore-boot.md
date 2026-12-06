@@ -316,3 +316,38 @@ SR1-SR3 are source changes, done by High-effort subagents and reviewed.
 SR1 is the bulk: a few hundred lines of bash. Most of it is screens around
 the `bko-holt load` calls README.txt already makes. SR2 and SR3 are a few
 dozen lines each.
+
+## As built (2026-12-06)
+
+SR1-SR5 on main:
+- d6b9660c, SR1;
+- 5db08c6d, SR2;
+- 1054b482, SR3;
+- the review and test fixes, 7a43bef2..cae7766d;
+- the tests, 169c2650 (Q25-Q33, plus case R);
+- the docs, 638880dc.
+
+Changes from the text above:
+- **Exit 3:** restored, but the check after it failed. Status 2's text says
+  the disk "may have been" erased.
+- **The default restore** is the last snapshot whose read-back check
+  passed. bko-stick-backup records its ID in README.txt and in
+  `restorable.json`. Newer snapshots appear only under `o`, marked "not
+  checked" (Q33).
+- **After PASS,** Enter reboots and `p` powers off through sysrq, since the
+  stick is already out and nothing can be read from its squashfs.
+- **The password comes before the choice of backup:** listing snapshots
+  needs it.
+- **D8** uses `rustic-bko ls --json --long` on both sides, compared by
+  `meta_compare` in bko-stick-lib. `diff --metadata` also compares inode
+  numbers and ctimes, which no restore can match.
+
+QEMU: every case passed in its last run, on chopin and cinqcent: Q25-Q33,
+R, and Q1, Q4, Q14 and Q21-Q24 again. MakeImgMenu passed, and so did
+boot-test UEFI and BIOS. GRUB shows the restore entries under both OVMF and
+SeaBIOS only when the stick holds a finished backup.
+
+Left:
+- SR6, the image round;
+- the Thinkpad run;
+- the close stage takes about 3 min per restore (not looked into).

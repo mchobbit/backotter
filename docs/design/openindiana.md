@@ -608,6 +608,19 @@ All runs are by-hand single runs. Test2 batches stay the user's
   it once), so load found one target for two disks and refused. A disk named
   twice is one disk now, as `illumos::disks()` reads it.
 - Not done: the illumos rescue image with this bko-holt and `oi2610+img`.
+- The illumos image with bko-holt 590a15e4 (2026-12-06):
+  - round-20261206's build (czerny) failed both boot modes: the kernel
+    3895157fa95, its marker 513bc64de92. The pin to omnios60's
+    osnet-incorporation held nothing within r151060. OmniOS republished
+    system/kernel at the same version with a newer timestamp on 2026-11-30.
+  - `stick/illumos/build.sh` now `pkg freeze`s the image to the builder's
+    exact packages, and checks them after kayak (e7b810aa;
+    [img-speed.md §1.5](img-speed.md#15-where-an-images-os-bits-come-from)).
+  - Rebuilt alone on cinqcent: both modes 26 ok, ro-boot-zoo ok, kernel
+    513bc64de92, sha256 2de652f5..., fanned out to the seven amd64 hosts.
+  - illumos OS updates now come only from `vm-update omnios60`. Its r151060.5
+    kernel (2026-11-30) is not in this image.
+  - Left: `oi2610+img`.
 
 ### Decisions for the user
 

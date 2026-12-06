@@ -2,14 +2,23 @@
 
 Status: draft, 2026-12-06.  The user's decisions, the same day:
 
-- Rework **mybig512 itself** (not a new drive): back it up to Bigfoot, make
+- Rework **mybig512 itself** (not a new drive): back it up (to Chopin; see below), make
   it a copy of the 64 GB rescue stick, add an XFS partition in the space
-  left, restore the backups from Bigfoot.
+  left, restore the backups from that copy.
 - The 64 GB stick stays as a **spare** boot medium.
 - This becomes the **standard layout** for any future backup drive of this
   kind ("rescue disk" below).
 
 Nothing touches mybig512 or the stick until the user says "Proceed" on R3.
+
+**Where it runs (user, 2026-12-06):** R1-R5 run on **Chopin**, with mybig512
+plugged straight into one of Chopin's USB 3 root ports (first planned for
+the Thinkpad, then Bigfoot).  On the Thinkpad mybig512 sat behind a USB 2
+hub (36 MB/s); its first cable on Chopin also linked at 480 Mb/s, and the
+user's replacement cable gives 10 Gb/s UAS.  The stick never leaves the
+Thinkpad: its image area is copied once to a file on Chopin (R0), and R4
+writes that file.  A udev rule in /run (gone at reboot) keeps udisks from
+mounting mybig512 or a `BACKOTTER` partition on Chopin meanwhile.
 
 ## The layout
 
@@ -38,23 +47,45 @@ ISO 9660 (read-only, casper), 2 the EFI partition, 3 `BACKOTTER` (FAT16,
   bko-stick-backup partition 4 is on it (it isn't copied either way).
 - mybig512: its USB serial, size, bytes used, and whether any file there
   carries ACLs or other xattrs (decides the copy flags).
-- Bigfoot: which pool has room for about 215 GB plus a manifest, and the
-  host mybig512 is plugged into for the copy (the A100 booted from the
-  stick, by default).
+- Chopin: room for about 240 GB beside the farm's work.
 
-### R1. Back up mybig512 to Bigfoot
+**Found, 2026-12-06:**
 
-- `rsync -aHAXS --numeric-ids` over SSH into a new dataset,
-  `<pool>/mybig512-20261207`, with mybig512 mounted read-only.
-- Beside it, a manifest made on the source: `sha256sum` of every file, plus
-  `find -printf` of every path's type, mode, owner, size and mtime.
-- A ZFS snapshot of the dataset once the copy ends, so nothing changes it
-  later by mistake.
+- The 64 GB stick (PNY, USB serial 07188A90D1861099): GPT, partitions 1-3
+  only (no bko-stick-backup partition 4); the image area, through the
+  backup GPT at the image's end, is sectors 0-2,490,403 (1.19 GiB).
+  Copied to `/bkoscratch/mybig512-20261206/stick-head.img` on Chopin,
+  sha256 `45d07ed6...7f6052ee`, the same as read on the Thinkpad.
+- mybig512: Realtek RTL9210 NVMe bridge, USB serial `012345678921` (a
+  generic serial, so R6 can't trust it alone), 1,000,215,216 sectors of
+  512 bytes (logical and physical), one XFS partition: 239.5 GB in 34,007
+  entries (16,625 files, 17,382 dirs, no symlinks, hard links or special
+  files; owners root, 3 of `m`).  3,975 entries carry `security.selinux`,
+  and no other xattr or ACL.
+- Chopin: 502 GB free on `/` (XFS, the P3); 278 GB after R1.
+
+### R1. Back up mybig512 to Chopin
+
+- `rsync -aHAXS --numeric-ids`, local, from mybig512 mounted read-only
+  into `/bkoscratch/mybig512-20261206/tree/`.
+- A manifest made on the source (`manifest/make.sh`): `sha256sum` of every
+  file, `find -printf` of every path's type, mode, owner, size, mtime and
+  link count, and `getfattr -d -m -` of every xattr.
+- Chopin's disk is XFS, not ZFS, so no snapshot: once R2 passes, the copy
+  is made immutable (`chattr -R +i`) until the user says to drop it.
+
+Done 2026-12-06: 239,472,987,228 bytes in 20 min 15 s, rsync exit 0.
 
 ### R2. Check the copy
 
-- `rsync -aHAXSc --dry-run` from mybig512 to Bigfoot lists nothing.
-- The manifest checks on Bigfoot's side (`sha256sum -c`), 0 failures.
+- The same manifest made of the copy matches the source's: every file's
+  sha256, every path's listing (directories' sizes aside: they are the
+  file system's, not content), and every xattr compared file by file.
+- `rsync -aHAXS --dry-run -i` from mybig512 to the copy lists nothing.
+
+Done 2026-12-06: all identical (16,625 sha256 lines, 34,007 listing
+lines, 3,975 xattr records); the copy, its manifests and stick-head.img are
+`chattr +i`, and mybig512 is unmounted.
 
 ### R3. The user's go
 
@@ -63,12 +94,12 @@ in chat lets R4 wipe mybig512.
 
 ### R4. Make mybig512 a rescue disk
 
-On a Linux host with both plugged in (the A100, booted from the stick):
+On Chopin, from stick-head.img:
 
 1. `sgdisk --zap-all` on mybig512 (by its serial, never a `/dev` name
    alone).
-2. Copy the stick's first sectors, through the end of partition 3, onto
-   mybig512 (`dd`, read-only from the stick).
+2. Write stick-head.img to mybig512's first sectors (`dd`), and check them
+   back against its sha256.
 3. `sgdisk -e` (move GPT's backup header to the disk's end), then `-G`.
    New GUIDs are required: the menu hands casper `live-media=` by PARTUUID,
    and a byte-identical spare would collide (ro-boot.md, "Two sticks").
@@ -79,9 +110,10 @@ On a Linux host with both plugged in (the A100, booted from the stick):
 
 ### R5. Restore the backups
 
-`rsync -aHAXS --numeric-ids` from Bigfoot back to partition 4, then the
-manifest checks on mybig512 (`sha256sum -c`, 0 failures) and the `find`
-listing compares equal.
+Mount the new XFS once on the Thinkpad's kernel first (Chopin's
+`mkfs.xfs` made it).  Then `rsync -aHAXS --numeric-ids` from Chopin's copy
+back to partition 4, and the R2 comparison against the source manifest:
+0 differences.
 
 ### R6. Tool changes (a High-effort subagent, with tests)
 
@@ -132,18 +164,17 @@ before 16 GiB.  Built when the next image round needs it.
 
 ## Rules
 
-- **The Bigfoot copy stays** (dataset plus snapshot) until the user says to
-  drop it.  Not before R8 passes.
+- **Chopin's copy stays** (immutable) until the user says to drop it.
+  Not before R8 passes.
 - **Don't boot with the spare stick and mybig512 both plugged in.**
   - After R4's `-G` they have different PARTUUIDs, so GRUB and casper pick
     the booted disk (the "Two sticks" fix).
   - The BackShot1 tools refuse anyway (R6).
 - **No Secure Boot,** the same as the stick on the A100.
 - **mybig512 becomes a single point of failure** for boot plus backups.
-  The spare stick covers boot.  The backups have no second copy once R8's
-  Bigfoot copy is dropped; that's the user's call then.
+  The spare stick covers boot.  The backups have no second copy once
+  Chopin's copy is dropped; that's the user's call then.
 
 ## Open
 
-- Which Bigfoot pool (R0).
 - Whether R7's rescue disk gets its own bko-rescue TUI entry. Not planned.

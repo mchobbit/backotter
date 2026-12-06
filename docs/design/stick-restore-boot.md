@@ -1,0 +1,253 @@
+# Restoring from the stick, started at boot
+
+Status: proposed 2026-12-06, waiting for the user's decisions (D1-D8).
+The restore half of stick-backup.md and stick-backup-boot.md: same stick,
+same partition 4, same console. It adds one command, `bko-stick-restore`,
+and a way to start it at boot. It changes neither how backups are made nor
+what they hold.
+
+## Today
+
+`bko-stick-backup` writes the backup to the stick's partition 4
+(`BKOBACKUP`, btrfs), in `backups/machines/<install-id>/`. That folder holds
+`repo/`, `layout.json`, `layouts/`, `logs/` and `README.txt`. The GRUB menu
+and the console menu (item 5) can start a backup.
+
+Nothing starts a restore. The only way is README.txt's steps, typed in the
+stick's shell:
+
+1. Mount `LABEL=BKOBACKUP`.
+2. Put the password in a file in RAM.
+3. Run `bko-holt load ... --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1
+   --only-disk nvme0n1 --repo ... --snapshot latest:/mnt/bko-src
+   --archiver rustic-bko`, which prints the plan.
+4. Run it again with `--through restore --commit`, then with
+   `--through close --commit`.
+
+That's four long commands to type exactly, with a password file to make by
+hand. On 2026-12-06 the user booted the SanDisk to restore its Alpine backup
+and found no option for it in either menu.
+
+## What the user does
+
+1. Boot the PC from the stick. At the GRUB menu, pick **Restore this PC
+   from this stick**. Or pick a rescue entry, then **6) Restore this PC from
+   this stick** in the console menu.
+2. The screen names the backup it found for this PC: hostname, OS, the date
+   of the newest backup, and its size. The person may pick an older backup
+   instead.
+3. Type the backup's password.
+4. The confirm screen names each disk it will erase (model, size, serial,
+   and what is on it now) and what goes onto it. Type `ERASE` to go on.
+5. It restores, sets up the boot loader again, and says PASS or why not. On
+   PASS: take the stick out and press Enter. The PC reboots into the
+   restored system.
+
+## The design
+
+### `bko-stick-restore` (new, stick/layer/usr/local/bin)
+
+It is a script beside `bko-stick-backup`, sharing `bko-stick-lib`. It
+drives `bko-holt load` as README.txt does, and does nothing load doesn't
+already do.
+
+1. **Guards, before anything is read:**
+   - `stick_lock`, so it can't run beside a backup;
+   - `one_stick`, the two-stick guard, so the backup it reads is this
+     stick's own;
+   - partition 4 exists and holds `backotter-backup.json`.
+
+   Otherwise it refuses, writes nothing, and says why.
+2. **Mount partition 4 read-only (D5)**, at `/run/backotter/stick-restore/bk`.
+3. **Which machine.** Each `machines/*/layout.json` names its disks by
+   serial and size. A folder matches when every one of its disks is an
+   internal disk here, by serial.
+   - One match: that's the machine.
+   - Several matches, or none: a numbered list of the stick's machines
+     (hostname, OS, newest backup, disks).
+   - None matches (a new disk, or a new PC): restoring onto other disks is
+     D4.
+4. **Which backup (D3).**
+   - The default is the newest snapshot.
+   - `o` lists the others (`rustic-bko snapshots --json`) by date, size and
+     tags.
+   - A snapshot tagged `excluded:PATH` says so: "This backup left out the
+     contents of PATH: it comes back as an empty folder."
+5. **Password.**
+   - Read with `read_password`, which moves from `bko-stick-backup` into the
+     lib, with the US-layout note on a VT.
+   - Kept in `/run/backotter/stick-restore/pw` (umask 077, RAM), and
+     removed on every exit.
+   - Checked at once with `rustic-bko snapshots`. A wrong one is asked
+     again, up to D7's limit.
+6. **The plan.** `bko-holt load` without `--commit`, with `--only-disk` for
+   each target where this bko-holt takes it (`holt_has_only_disk`).
+   Otherwise the plan is checked for writes to any other disk, as
+   `bko-realworld-1a` does. A plan that fails stops it here, with load's
+   reason, and nothing written.
+7. **The confirm screen.**
+   - For each target: `/dev` name, model, size and serial.
+   - Its partitions now, with their filesystem types and labels.
+   - Where a root filesystem can be mounted read-only with `ro_opts` (no
+     journal replay, as ro-boot.md requires), the name of the OS on it,
+     from os-release.
+   - Then the backup: hostname, OS and date.
+   - "Everything on the disks above will be erased.  Type ERASE to go on:"
+     (D2). Anything else leaves the disks as they were and goes back to
+     the menu.
+8. **The restore:** `--through restore --commit`, then
+   `--through close --commit`, as README.txt says.
+   - Once the first commit starts, Ctrl-C and hangups are ignored, with a
+     line saying why: a half-restored disk won't boot.
+   - A power cut leaves the disk unbootable. Running the restore again
+     starts over from the partition stage.
+9. **The check (D8).** With the restored tree still mounted, it compares
+   the tree with the snapshot: names, types, sizes, modes, owners and
+   mtimes. That uses `rustic-bko diff` against the local path if its flags
+   allow a metadata-only compare (SR1 checks), and a small walker in the
+   lib if not. Only the differences bko-holt itself makes are expected
+   (fstab's UUIDs where the target differs, the restore log), and they're
+   listed as expected. Anything else turns PASS into FAIL, with the list.
+10. **Logs:**
+    - in RAM (`/run/backotter/stick-restore/<stamp>/`);
+    - on the restored system, as load writes them today (`/var/log/bko-holt`).
+
+    Partition 4 stays read-only, so the stick isn't written at all (D5).
+11. **Exit status** for the console: 0 PASS; 1 refused before any write;
+    2 failed after erasing started.
+
+### The console (`console`)
+
+It is the same machinery as the backup start (stick-backup-boot.md), made
+general:
+
+- `bko.stick-restore` on `/proc/cmdline` starts `bko-stick-restore`, under
+  the same rules: once per boot (the same `BOOT_MARK`, so a boot with both
+  arguments starts only the first), on the primary console, in the
+  foreground. The other console shows "The restore is running on ttyS0".
+- **The menu** gets `6) Restore this PC from this stick`, and the prompt
+  becomes `Choose [1-6]`. The other images keep `[1-4]`.
+- **The result screen:**
+  - PASS: "Take the stick out, then press Enter to start the restored
+    system.  p: power off   m: menu".
+  - Refused (1): its reason, then `Enter: menu   r: reboot   p: power off`.
+  - Failed after erasing (2): its reason, plus "The disk was erased and
+    won't start as it is.  Run the restore again (menu item 6), or restore
+    by hand: README.txt on partition 4", then the same keys.
+
+### GRUB entries (make-img.sh)
+
+They go after the two backup entries, before the firmware's:
+
+- "Restore this PC from this stick": the plain rescue line plus
+  `bko.stick-restore` (`--id bko-restore`).
+- "Restore this PC from this stick (serial console ttyS0)" (`ttyAMA0` on
+  arm64; `--id bko-restore-serial`).
+
+The default stays entry 0, and the `bko_entry` test hook is unchanged. The
+GRUB pick is not consent. The password and `ERASE` are.
+
+### README.txt (bko-stick-backup)
+
+Step 1 becomes: "Boot the machine from this stick and choose 'Restore this
+PC from this stick'.  Or, by hand: ..." The by-hand steps stay below, for a
+stick whose image predates the restore. Existing sticks get the new text at
+their next backup.
+
+### What doesn't change
+
+- **Backups and their format:** partition 4's layout, the repository, the
+  tags, `bko-stick-backup`'s checks.
+- **Scope:** what v1 backs up (plain partitions) is what this restores.
+  When backups widen (LUKS, LVM, btrfs...), the restore follows, since
+  `bko-holt load` already does those stacks.
+- **The rescue TUI (rescue-tui.md):** it can call `bko-stick-restore` later,
+  or replace it once BACKOTTER carries a system.json for partition 4's
+  backups (stick-backup.md, "Later").
+- **No countdown** before the start, as D4 of stick-backup-boot.md.
+
+## Decisions for the user
+
+| | Question | Recommended | Other choices |
+|---|---|---|---|
+| D1 | Where the option is | **Both** GRUB entries (plain + serial) and console menu item 6 | Menu item 6 only (an erase is never one GRUB pick away); GRUB only |
+| D2 | The word that consents to erasing | **`ERASE`** (not the backup's `YES`, so a habit from backing up can't erase) | `YES`; the last 4 characters of the disk's serial |
+| D3 | Which backup | **The newest, with `o` for the older ones** | The newest only |
+| D4 | No backup on the stick matches this PC's disks (a new disk, a new PC) | **Offer the stick's machines.** Then: (a) the person picks each target among the internal disks; (b) the plan maps them with `--map`, and with `--fit-largest` where a target is another size (layload.md, "Fitting a disk of another size": the largest partition takes the difference, and load refuses if the data won't fit); (c) the confirm screen also says "This backup was made on another disk (serial ...)" and names any partition the fit resized | Refuse: matching serials only (a new disk needs README.txt by hand) |
+| D5 | Partition 4 during a restore | **Read-only.** A restore can't change or harm the backups. Its logs stay in RAM and on the restored system | Read-write, with logs in `logs/<stamp>-restore/` beside the backup logs |
+| D6 | After PASS | **Wait for Enter (stick out first), then reboot** into the restored system | Power off; reboot by itself after 60 s |
+| D7 | Wrong passwords | **3 tries, then back to the menu** (nothing written) | Unlimited tries |
+| D8 | Checking the result | **Compare metadata** (names, types, sizes, modes, owners, mtimes) of the restored tree with the snapshot, without reading the content again (decryption already authenticates every blob it restores) | Also re-read every file's content (about doubles the time); no check beyond load's own |
+
+## Tests
+
+1. **The menu** (test_arm64_image.py's `MakeImgMenu`, both arches):
+   - the two restore entries exist, each line its rescue twin's plus
+     `bko.stick-restore`;
+   - the default and timeout are unchanged.
+2. **boot-test.py:**
+   - `MENU` takes `[1-4]`, `[1-5]` or `[1-6]`;
+   - the Linux check script sees item 6;
+   - `bko.stick-restore` is absent on every normal boot.
+3. **stick-backup-qemu.py** (UEFI, entry picked through the `bko_entry`
+   hook, typed over the serial console), after a Q21-style backup:
+   - **Q25:** from `bko-restore-serial`:
+     1. the found backup is named; the password; `ERASE`; PASS;
+     2. Enter reboots into the restored guest, which boots;
+     3. the D8 compare and Q4's compare both find 0 unexpected
+        differences;
+     4. partition 4 is byte-identical before and after (sha256 of the
+        partition);
+     5. exactly one run, though tty1 ran `console` too.
+   - **Q26:** menu item 6 after a rescue-entry boot:
+     1. a wrong password twice, then the right one;
+     2. `no` at the confirm screen: "Nothing was changed", the menu;
+     3. the guest's disk is byte-identical;
+     4. agetty's restart doesn't start a second run.
+   - **Q27:** two guests backed up to one stick. Each guest's restore
+     finds its own folder by serial, without a list.
+   - **Q28:** a replacement disk (new serial, larger). There's no match, so
+     the list, then the second warning. Restored with `--map` and
+     `--fit-largest`, it boots, and its largest partition has grown (D4).
+   - **Q29:** an older snapshot picked with `o`. The restored files are
+     that snapshot's, not the newest's.
+   - **Q30:** refusals, each with nothing written:
+     - another BackOtter stick plugged in;
+     - a stick with no partition 4;
+     - a target disk too small for the data (load's fit refuses);
+     - three wrong passwords.
+   - **Q31:** a backup tagged `excluded:/home`. The confirm screen says so,
+     and the restored /home/<user> is empty, with owner and mode kept.
+4. **Real hardware:** the Thinkpad, with the SanDisk's Alpine backup (made
+   2026-12-06 13:56 UTC with the password the user typed) restored over
+   whatever runs then.
+   - The user picks the GRUB entry and types the password and `ERASE`.
+     This is the only attended step, so it goes first in that day's tests.
+   - Then BackShot1's checks: it boots, answers SSH, and D8's compare is
+     clean.
+   - `bs1-manifest` is compared too where a manifest of that backup's tree
+     was taken. If none was, the restored tree is compared with the
+     snapshot restored to a scratch directory on another machine.
+
+## Order of work
+
+- **SR1:** `bko-stick-restore`.
+  - `read_password` and the confirm helpers move into `bko-stick-lib`.
+  - README.txt's new first step.
+  - Check `rustic-bko diff`'s flags against a read-only repository.
+- **SR2:** `console`: the second boot argument, item 6, and the three
+  result screens.
+- **SR3:** make-img.sh: the two entries, their ids, and the header comment.
+- **SR4:** the tests in 1-3, run on the farm (Q25-Q31 under `cmp-run.sh
+  --reserve`, big hosts: Q27 holds two guests).
+- **SR5:** docs:
+  - stick-backup.md's "What the user does" gets the restore;
+  - ro-boot.md and rescue-tui.md get one line each;
+  - this file's "As built".
+- **SR6:** the next Linux image round (the tests digest changes, so Linux
+  is retested everywhere), then the Thinkpad run.
+
+SR1-SR3 are source changes, done by High-effort subagents and reviewed.
+SR1 is the bulk: a few hundred lines of bash. Most of it is screens around
+the `bko-holt load` calls README.txt already makes. SR2 and SR3 are a few
+dozen lines each.

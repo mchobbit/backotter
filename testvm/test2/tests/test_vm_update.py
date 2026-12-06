@@ -2937,9 +2937,37 @@ class TestPkgset(TempDir):
     def test_alpinebsd(self):
         self.check(self.run_script("NetBSD", {"apk": "echo netbsd-base-11.1-r0"}), ["base pm alpinebsd", "pkg netbsd-base 11.1-r0"])
 
+    # pkg list -Hv on omnios60 (2026-12-06) and an oi2610-style FMRI.
+    PKG_HV = textwrap.dedent("""\
+        pkg://omnios/consolidation/osnet/osnet-incorporation@0.5.11-151060.0:20261120T145318Z i--
+        pkg://omnios/system/kernel@0.5.11-151060.0:20261022T131301Z                  i--
+        pkg://omnios/release/name@0.5.11-151060.4:20261120T142635Z                   i--
+        pkg://openindiana.org/system/file-system/zfs@0.5.11,5.11-2026.0.0.23456:20261030T101112Z i--
+        """)
+
+    def illumos(self, listing):
+        return self.run_script("SunOS", {"pkg": f"[ \"$*\" = 'list -Hv' ] || exit 9\ncat <<'EOF'\n{listing}EOF"})
+
     def test_illumos(self):
-        out = self.run_script("SunOS", {"pkg": "echo 'system/kernel  0.5.11-151058.0 i--'; echo 'x/y (extra)  1.0 i--'"})
-        self.check(out, ["base pm illumos", "pkg system/kernel 0.5.11-151058.0", "pkg x/y 1.0"])
+        """The version with its timestamp: OmniOS republishes a fix at the same version."""
+        out = self.illumos(self.PKG_HV)
+        self.check(out, ["base pm illumos", "pkg consolidation/osnet/osnet-incorporation 0.5.11-151060.0:20261120T145318Z",
+                         "pkg system/kernel 0.5.11-151060.0:20261022T131301Z", "pkg release/name 0.5.11-151060.4:20261120T142635Z",
+                         "pkg system/file-system/zfs 0.5.11,5.11-2026.0.0.23456:20261030T101112Z"])
+        self.assertEqual(len(out.splitlines()), 5, out)
+        ls = FP.parse_pkgset(out)
+        self.assertEqual((ls.kind, ls.unknown, ls.version(["system/kernel"])), ("illumos", None, "0.5.11-151060.0:20261022T131301Z"))
+        new = self.illumos(self.PKG_HV.replace("20261022T131301Z", "20261130T231402Z"))
+        self.assertTrue(VU.merge_decision(out, new, [])["pkg_changed"])
+
+    def test_illumos_another_line_is_unknown_alone(self):
+        for extra in ("system/kernel  0.5.11-151060.0 i--\n", "garbage\n"):
+            out = self.illumos(self.PKG_HV + extra)
+            self.assertEqual(out, f"unknown pkg list -Hv printed: {extra.strip()[:60]}\n")
+            self.assertIsNone(VU.listing_lines(out))
+
+    def test_illumos_listing_nothing_is_unknown(self):
+        self.assertEqual(self.illumos(""), "unknown pkg list -Hv listed nothing\n")
 
     def test_haiku(self):
         out = self.run_script("Haiku", {}, files=[("/boot/system/packages/haiku-r1~beta6_hrev1-1-x86_64.hpkg", ""),

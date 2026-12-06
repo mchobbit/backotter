@@ -327,9 +327,13 @@ listing() {
         fi ;;
     SunOS)
         echo "base pm illumos"
-        x=$(pkg list -H) || fail "pkg list -H failed"
-        # NAME [(PUBLISHER)] VERSION IFO
-        lines "$x" | awk '{ if ($2 ~ /^\(/) print "pkg", $1, $3; else print "pkg", $1, $2 }' ;;
+        # -v for the FMRI, pkg://PUBLISHER/NAME@VERSION:TIMESTAMP IFO: OmniOS
+        # republishes a fix at the same version, newer timestamp only.
+        x=$(pkg list -Hv) || fail "pkg list -Hv failed"
+        lines "$x" | awk 'NF == 2 && $1 ~ /^pkg:\/\/[^\/]+\/[^@]+@./ { s = substr($1, 7); s = substr(s, index(s, "/") + 1)
+                                                                    i = index(s, "@"); n++; print "pkg", substr(s, 1, i - 1), substr(s, i + 1); next }
+                          { bad = 1; print "unknown pkg list -Hv printed:", substr($0, 1, 60); exit 1 }
+                          END { if (!bad && !n) { print "unknown pkg list -Hv listed nothing"; exit 1 } }' ;;
     Haiku)
         echo "base pm haiku"
         x=$(ls /boot/system/packages/*.hpkg) || fail "no packages in /boot/system/packages"

@@ -628,11 +628,15 @@ All runs are by-hand single runs. Test2 batches stay the user's
     - The Bigfoot push waits for its window (00:30-07:30).
     - The next full illumos build takes the new kernel: the builder's
       generation is in the base digest.
-  - Gap: `update/pkgset.sh` lists illumos packages without timestamps
-    (`pkg list -H`). An update that only republishes a package at the same
-    version (the 11-30 kernel) leaves the listing unchanged, so vm-update
-    would throw it away as "nothing to merge". This one merged because
-    release/name and nine other packages changed version.
+  - Gap, fixed the same day: `update/pkgset.sh` listed illumos packages
+    without timestamps (`pkg list -H`). An update that only republishes a
+    package at the same version (the 11-30 kernel) left the listing
+    unchanged, so vm-update would have thrown it away as "nothing to merge".
+    This one merged because release/name and nine other packages changed
+    version. It now lists `pkg list -Hv`, `pkg NAME VERSION:TIMESTAMP`, and
+    any other line makes the listing unknown. Fingerprints that hold exact
+    versions (holt.digest, stic.fine) move once on illumos guests at their
+    next update, and pkgdiff across that change lists every package once.
   - Left: `oi2610+img`.
 
 ### Decisions for the user

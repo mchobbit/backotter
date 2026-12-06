@@ -442,6 +442,23 @@ chroot_dump() {     # chroot_dump OUTPUT
 export RUSTIC_STRICT_EXIT=true
 rlog() { echo --log-level-logfile debug --log-file "$RUN/log/$1.log"; }
 
+# snapshot_ids FILE: the snapshot IDs in FILE, `rustic-bko snapshots --json`'s
+# output (grouped or not), one a line.
+snapshot_ids() {
+    python3 -c 'import json, sys
+def walk(v):
+    if isinstance(v, dict):
+        if "time" in v and "tree" in v and "id" in v:
+            print(v["id"])
+            return
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(json.load(open(sys.argv[1])))' "$1"
+}
+
 # meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR: the restored
 # TREE against the snapshot, by metadata only (stick-restore-boot.md, D8):
 # each entry's name, type (a link's target, a device's number), a file's

@@ -460,7 +460,37 @@ step "which backup"
 mapfile -t SNAPS < <(snapshot_list "$WORK/snapshots.json" 2>>"$LOG")
 [[ ${#SNAPS[@]} -gt 0 ]] || die "the backup's repository holds no snapshot"
 for s in "${SNAPS[@]}"; do say "snapshot: ${s//$'\t'/ }"; done
-pick=0
+# The snapshot the last PASS checked by reading it back: README.txt's
+# "Checked snapshot:", else restorable.json's when it names this folder.  A
+# snapshot newer than it was saved by a run whose check failed or that was
+# stopped: never the default, and marked "not checked".  A stick backed up
+# before bko-stick-backup recorded it has neither: the newest is the default.
+CHECKED=$(sed -n 's/^Checked snapshot: *\([0-9a-f]\{64\}\)$/\1/p' "$MDIR/README.txt" | tail -n 1)
+if [[ -z $CHECKED && -f $BK/restorable.json && $(json_get "$BK/restorable.json" machine 2>/dev/null) == "backups/machines/$MID" ]]; then
+    CHECKED=$(json_get "$BK/restorable.json" snapshot 2>/dev/null)
+    [[ $CHECKED =~ ^[0-9a-f]{64}$ ]] || CHECKED=
+fi
+def=0 UNCONFIRMED=no
+if [[ -n $CHECKED ]]; then
+    def=
+    for i in "${!SNAPS[@]}"; do [[ ${SNAPS[$i]} == "$CHECKED"$'\t'* ]] && def=$i; done
+    if [[ -n $def ]]; then
+        say "the last checked snapshot: $CHECKED; newer, not checked: $def"
+    else
+        say "the checked snapshot $CHECKED isn't in the repository"
+        def=0 UNCONFIRMED=yes
+    fi
+else
+    say "neither README.txt nor restorable.json names a checked snapshot (a backup from before they did)"
+    UNCONFIRMED=yes
+fi
+# snap_line I: snapshot I for the list, "not checked" when newer than the default.
+snap_line() {
+    local when bytes tags
+    IFS=$'\t' read -r _ when _ bytes tags _ <<<"${SNAPS[$1]}"
+    echo "$when$(snap_text "$bytes" "$tags")$([[ $1 -lt $def ]] && echo ", not checked")"
+}
+pick=$def
 if [[ -n $OPT_SNAP ]]; then
     pick=
     for i in "${!SNAPS[@]}"; do
@@ -470,28 +500,36 @@ if [[ -n $OPT_SNAP ]]; then
         fi
     done
     [[ -n $pick ]] || die "--snapshot $OPT_SNAP: no such snapshot in this backup"
+    [[ $pick -ge $def ]] || say "--snapshot $OPT_SNAP: this snapshot's read-back check didn't pass (or didn't finish)"
 else
-    IFS=$'\t' read -r _ when _ bytes tags _ <<<"${SNAPS[0]}"
     echo
-    echo "The newest backup: $when$(snap_text "$bytes" "$tags")."
+    if [[ $def -eq 0 ]]; then
+        echo "The newest backup: $(snap_line 0)."
+    else
+        echo "The newest checked backup: $(snap_line "$def")."
+        echo "$def newer backup(s) didn't pass their read-back check (or it didn't finish): only under o."
+    fi
+    [[ $UNCONFIRMED == no ]] ||
+        echo "This backup's read-back check can't be confirmed: the stick doesn't record which backup passed it."
     if [[ ${#SNAPS[@]} -gt 1 ]]; then
-        read -r -p "Enter: restore it   o: an older one " a || die "no answer"
+        read -r -p "Enter: restore it   o: another one " a || die "no answer"
         say "answer: $a"
         case $a in
             "") ;;
             o | O)
-                opts=()
-                for s in "${SNAPS[@]:1}"; do
-                    IFS=$'\t' read -r _ when _ bytes tags _ <<<"$s"
-                    opts+=("$when$(snap_text "$bytes" "$tags")")
+                opts=() idx=()
+                for i in "${!SNAPS[@]}"; do
+                    [[ $i -eq $def ]] && continue
+                    opts+=("$(snap_line "$i")") idx+=("$i")
                 done
                 menu "" "${opts[@]}"
-                pick=$((PICK + 1))
+                pick=${idx[$PICK]}
                 ;;
             *) REASON="not chosen; nothing was changed"; say "$REASON"; exit 1 ;;
         esac
     fi
 fi
+[[ $pick -ge $def ]] || say "restoring a snapshot newer than the last checked one: its read-back check didn't pass"
 IFS=$'\t' read -r SNAP_ID SNAP_WHEN snap_stamp SNAP_BYTES SNAP_TAGS SNAP_PATH <<<"${SNAPS[$pick]}"
 [[ $SNAP_PATH == /* ]] || die "snapshot $SNAP_ID holds no path to restore from"
 say "restoring snapshot $SNAP_ID of $SNAP_WHEN, $SNAP_PATH"

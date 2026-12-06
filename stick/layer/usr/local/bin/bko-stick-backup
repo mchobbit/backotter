@@ -884,6 +884,17 @@ done
 must "${RUSTIC[@]}" $(rlog backup) backup --set-atime yes "${opts[@]}" "$SRC"
 save_rustic_log backup
 must "${RUSTIC[@]}" snapshots
+# This run's snapshot: the one ID that wasn't there before.  README.txt and
+# restorable.json name it once the check below passes, and bko-stick-restore
+# restores no newer snapshot by default: one saved by a run whose check
+# failed, or whose stick was pulled, stays in the repository unchecked.
+"${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-after.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup"
+mapfile -t NEW_SNAPS < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2>/dev/null | sort) \
+    <(snapshot_ids "$WORK/snapshots-after.json" | sort))
+[[ ${#NEW_SNAPS[@]} -eq 1 && ${NEW_SNAPS[0]} =~ ^[0-9a-f]{64}$ ]] ||
+    die "can't tell this run's snapshot: ${#NEW_SNAPS[@]} new snapshot IDs (${NEW_SNAPS[*]})"
+SNAP_ID=${NEW_SNAPS[0]}
+say "this run's snapshot: $SNAP_ID"
 
 step "checking the backup (reading all of its data)"
 must "${RUSTIC[@]}" $(rlog check) check --read-data
@@ -910,6 +921,7 @@ fi
     echo "Machine:     ${host:-no hostname}, $os"
     echo "Folder:      $mid"
     echo "Last backup: $STAMP (UTC), checked by reading all of it back"
+    echo "Checked snapshot: $SNAP_ID"
     echo
     echo "Disks backed up:"
     for d in "${INTERNAL[@]}"; do lsblk -dno NAME,SIZE,MODEL,SERIAL "/dev/$d"; done
@@ -950,12 +962,13 @@ must umount --recursive "$SRC"
 release_src
 # The flag that this stick holds a finished backup, at one fixed path GRUB
 # can test (stick-restore-boot.md, "Offered only when the stick holds a
-# backup"): this run's stamp and machine folder.
+# backup"): this run's stamp, machine folder and checked snapshot.
 must python3 -c 'import json, os, sys, time
 p = sys.argv[1]
 with open(p + ".new", "w") as f:
     json.dump({"format": "backotter-stick-restorable", "schema": 1, "stamp": sys.argv[2],
-               "machine": sys.argv[3], "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+               "machine": sys.argv[3], "snapshot": sys.argv[4],
+               "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
               f, indent=2)
     f.write("\n")
     f.flush()
@@ -963,7 +976,7 @@ with open(p + ".new", "w") as f:
 os.replace(p + ".new", p)
 d = os.open(os.path.dirname(p), os.O_RDONLY)
 os.fsync(d)
-os.close(d)' "$BK/restorable.json" "$STAMP" "backups/machines/$mid"
+os.close(d)' "$BK/restorable.json" "$STAMP" "backups/machines/$mid" "$SNAP_ID"
 must btrfs filesystem sync "$BK"
 STEP=done RESULT=PASS REASON=
 exit 0

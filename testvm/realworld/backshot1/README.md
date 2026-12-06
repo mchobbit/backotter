@@ -1755,8 +1755,14 @@ The same order holds for BackShot2's runs on the Thinkpad (its tier 3).
 - The restore plan must not map to or command the backup drive, the stick or
   any bystander (below).
 - Exactly one disk has the internal disk's serial, and exactly one
-  filesystem the drive's label; the stick is `/cdrom`'s disk, neither of
-  the other two.  Nothing on the internal disk may be mounted.
+  filesystem the drive's label; the stick is `/cdrom`'s disk, never the
+  internal disk.  Nothing on the internal disk may be mounted.
+- The stick may be the backup drive, since 2026-12-06: mybig512 is a
+  rescue disk (`docs/design/rescue-disk.md`), the Linux image in
+  partitions 1-3 and the backups in partition 4, so `/cdrom`'s disk is the
+  drive's.  `restore.log` says so ("the stick is the backup drive, ...")
+  and its summary line marks the stick "(the same disk)".  The guards
+  above treat that one disk as both.
 - Any other disk (a second USB stick, a card reader) is a bystander, since
   2026-12-05: it used to stop the restore ("unexpected disks here"), which
   meant unplugging it first.  Now each is logged with its name, size, model

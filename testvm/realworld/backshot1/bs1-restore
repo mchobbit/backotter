@@ -139,6 +139,23 @@ bsd_busy() {
     done
 }
 
+# stick_role STICK DISK DRIVE: whether the live medium's disk STICK can be
+# told from the internal disk DISK.  It may be the backup drive DRIVE: on a
+# rescue disk (docs/design/rescue-disk.md) the image's partitions and the
+# backups' share one USB disk.  Prints why it refuses, or the note for the
+# log when STICK is the drive; nothing when it is a disk of its own.
+stick_role() {
+    if [[ -z $1 ]]; then
+        echo "can't tell which disk the stick is: the live medium has no parent disk"
+        return 1
+    fi
+    if [[ $1 == "$2" ]]; then
+        echo "the stick ($1) is the internal disk: it would be wiped"
+        return 1
+    fi
+    [[ $1 != "$3" ]] || echo "the stick is the backup drive, $3 (a rescue disk, docs/design/rescue-disk.md)"
+}
+
 step "preflight"
 say "restoring run $RUN_NAME, attempt $(basename "$ATTEMPT")"
 MARKER=/cdrom/.disk/backotter.json
@@ -173,7 +190,10 @@ else
 medium=$(findmnt -nro SOURCE /cdrom) || die "the live medium isn't mounted"
 fi
 stick=$(disk_of "$medium")
-[[ -n $stick && $stick != "$disk" && $stick != "$drive" ]] || die "can't tell the stick ($stick) from the disks"
+role=$(stick_role "$stick" "$disk" "$drive") || die "$role"
+[[ -z $role ]] || say "$role"
+# When the stick is the drive, the filters and the plan's checks below name
+# that one disk twice, which changes nothing.
 bystanders=
 # Linux: bystanders need a bko-holt whose load has --only-disk (0.2.6 from
 # 2026-12-05 on); with an older one staged, the three-disk guard as before.
@@ -210,7 +230,7 @@ if [[ -n $FREEBSD ]]; then
     busy=$(bsd_busy "$disk")
     [[ -z $busy ]] || die "something on $disk is in use: ${busy//$'\n'/; }"
 elif lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q .; then die "something on $disk is mounted"; fi
-say "internal: $disk; backup drive: $drive; stick: $stick"
+say "internal: $disk; backup drive: $drive; stick: $stick$([[ $stick != "$drive" ]] || echo " (the same disk)")"
 run "$BIN/bko-holt" --version
 if [[ -n $FREEBSD ]]; then
     run gpart show -lp

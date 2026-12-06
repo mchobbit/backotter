@@ -349,7 +349,26 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 
 `testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into
 the backup step (the boot medium can't really be pulled from a live system
-that reads its squashfs from it).
+that reads its squashfs from it).  `--holt BKO_HOLT` runs them with that
+bko-holt on the stick (BACKOTTER's backotter/bin and /usr/local/bin) in
+place of the image's; Q1 then checks the run used it and that README.txt
+has `--only-disk` exactly when its load takes it, and Q4's and Q10's
+restores add `--only-disk` as README.txt does.
+
+**RAM disk.**  The harness keeps every case's logs (`*.out`,
+`console-*.log`, `ssh-*.log`, `results.txt`) and deletes its disk images and
+overlays as soon as it ends, pass or fail; each shared base (the stick
+copies) goes after its last case.  `--keep-failed` keeps a failed case's
+files, and then every base, for debugging.  Before this a full run held
+everything to the end and needed ~26 GiB, which overflowed Chopin's 30 GiB
+tmpfs on 2026-12-05.  The harness logs WORK_DIR's peak (allocated bytes,
+sampled every 2 s): the full Q1-Q19 run of 2026-12-06 on Cinqcent peaked at
+**15.3 GiB, in Q10** (its 6 GiB seeded /home, the stick's backup and the
+restored disk at once; next comes Q1-Q4's chain, ~11 GiB with the bases
+then left: its stick held 8.2 GiB with Q4's restored disk), and took 37
+minutes.  Run it with `cmp-run.sh --reserve 17 8` (the peak plus ~10%; 8 GiB
+of memory for the one 6 GiB guest at a time), which only the big hosts'
+ceilings (29 GiB) hold, not the small hosts' (9).
 
 ### R: The real run (the user's 256 GB stick)
 

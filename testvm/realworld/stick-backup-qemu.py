@@ -2,7 +2,7 @@
 """Rehearse bko-stick-backup in QEMU: cases Q1-Q19 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
-                            [--other-img IMG2] [--old-img OLD_IMG]
+                            [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
 guest (vms/ubuntu26-uefi), LUKS_GUEST_DIR one with LUKS or LVM
@@ -49,6 +49,21 @@ first 2 MiB, BACKOTTER, its last 2 MiB and the 1 GiB after the image (and of
 the whole internal disk for Q5); on the host, by the overlays holding no data
 of their own after the boot.  Nothing outside WORK_DIR is written.  Exits 0 if
 every case asked for passed.
+
+--holt BKO_HOLT puts that bko-holt on the stick, in place of the image's: in
+BACKOTTER's backotter/bin (where the tools take it from) on the stick copy,
+before the first boot, and in /usr/local/bin over SSH at each boot (for the
+restores, which run bko-holt as the README says).  Q1 checks that the run used
+it, and that README.txt has --only-disk exactly when its load takes it.
+
+Each case's disk images and overlays are deleted as soon as it ends, pass or
+fail, and the shared bases (the stick copies) once their last case has run;
+its logs (*.out, console-*.log, ssh-*.log, results.txt) stay.  --keep-failed
+keeps a failed case's files, and then every base too (its overlays need
+them).  The run's peak use of WORK_DIR (allocated bytes, sampled every 2 s) is
+logged at the end: a full run peaked at 15.3 GiB, in Q10 (2026-12-06), so
+run it under `cmp-run.sh --reserve 17 8` (docs/design/stick-backup.md, "RAM
+disk").
 """
 
 from __future__ import annotations
@@ -88,6 +103,96 @@ FINGERPRINT = (STICK_DEV + "; n=$(blockdev --getsz $s); { dd if=$s bs=512 count=
 
 def log(msg: str) -> None:
     print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+# The stick copies the cases' overlays are made over; each is deleted once the
+# last case that uses it has run (Janitor.bases_done).
+BASES = ("stick.raw", "image-sector0", "small-base.qcow2", "q10-base.qcow2", "foreign-base.qcow2",
+         "stick-base.qcow2", "old-base.qcow2", "other-base.qcow2")
+
+
+class Janitor:
+    """Frees each case's big files when it ends, and measures WORK_DIR's peak use.
+
+    A case's files are its disk images and overlays (never its logs).  With
+    --keep-failed a failed case keeps them, and then no base is deleted: the
+    kept overlays are made over them."""
+
+    def __init__(self, a: argparse.Namespace, res: "Results"):
+        self.a, self.res = a, res
+        self.kept: list[str] = []
+        self.case = "setup"
+        self.peak, self.peak_at, self.peak_case = 0, "", ""
+        self.stop = threading.Event()
+        threading.Thread(target=self._sample, daemon=True).start()
+
+    def used(self) -> int:
+        """Bytes WORK_DIR's files take (allocated: sparse files count what they hold)."""
+        n = 0
+        for d, _, files in os.walk(self.a.work):
+            for f in files:
+                try:
+                    n += os.lstat(os.path.join(d, f)).st_blocks * 512
+                except OSError:
+                    pass
+        return n
+
+    def _sample(self) -> None:
+        while not self.stop.wait(2):
+            n = self.used()
+            if n > self.peak:
+                self.peak, self.peak_at, self.peak_case = n, time.strftime("%H:%M:%S"), self.case
+
+    def _rm(self, paths: list[str]) -> None:
+        freed, gone = 0, []
+        for p in paths:
+            try:
+                n = os.lstat(p).st_blocks * 512
+                os.remove(p)
+            except FileNotFoundError:
+                continue
+            freed += n
+            gone.append(os.path.basename(p))
+        if gone:
+            log(f"   freed {freed / 2**30:.1f} GiB: {' '.join(gone)}")
+
+    def done(self, cases: tuple[str, ...], *patterns: str) -> None:
+        """CASES have ended: deletes WORK_DIR's files matching PATTERNS (never a base),
+        unless --keep-failed and one of CASES failed."""
+        paths = sorted({p for pat in patterns for p in glob.glob(os.path.join(self.a.work, pat))
+                        if os.path.basename(p) not in BASES})
+        failed = [c for c in cases if self.res.fails.get(c)]
+        if failed and self.a.keep_failed:
+            if paths:
+                log(f"   kept for {','.join(failed)} (--keep-failed): {' '.join(os.path.basename(p) for p in paths)}")
+            self.kept += paths
+            return
+        self._rm(paths)
+
+    def bases_done(self, *names: str) -> None:
+        """No case left uses the bases NAMES: deleted, unless a kept overlay may need them."""
+        if not self.kept:
+            self._rm([os.path.join(self.a.work, n) for n in names])
+
+    def finish(self, crashed: bool = False) -> None:
+        """The run's end: the bases left go too, and the peak is logged.  CRASHED: every
+        disk image goes, unless --keep-failed."""
+        self.stop.set()
+        n = self.used()
+        if n > self.peak:
+            self.peak, self.peak_at, self.peak_case = n, time.strftime("%H:%M:%S"), self.case
+        if crashed and self.a.keep_failed:
+            log("   the run crashed: every file kept (--keep-failed)")
+        elif crashed:
+            self._rm(sorted(set(glob.glob(os.path.join(self.a.work, "*.qcow2")) + glob.glob(os.path.join(self.a.work, "*.raw"))
+                                + [os.path.join(self.a.work, b) for b in BASES])))
+        else:
+            self.bases_done(*BASES, "vars.fd")
+        log(f"peak use of WORK_DIR: {self.peak / 2**30:.1f} GiB at {self.peak_at} (during {self.peak_case}); "
+            f"{self.used() / 2**30:.1f} GiB left now" + (f", {len(self.kept)} files kept (--keep-failed)" if self.kept else ""))
+
+
+JANITOR: Janitor | None = None
 
 
 class VM:
@@ -148,6 +253,10 @@ class VM:
                         "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
         self.root("install -m 644 /tmp/bko-stick-lib /usr/local/bin/ && install -m 755 /tmp/bko-stick-backup /usr/local/bin/",
                   check=True)
+        if self.a.holt:
+            subprocess.run(["timeout", "120", "scp", *SSH_OPTS, "-i", self.a.key, "-P", str(self.port), self.a.holt,
+                            "backotter@127.0.0.1:/tmp/bko-holt"], check=True, capture_output=True)
+            self.root("install -m 755 /tmp/bko-holt /usr/local/bin/bko-holt && rm /tmp/bko-holt", check=True)
         # On stdin: sudo logs its command lines, and the journal goes to the stick.
         for f, pw in (("/run/sbk-pw", PW), ("/run/sbk-wrong", "wrong-password")):
             self.ssh(f"sudo sh -c 'umask 077; cat >{f}'", 30, check=True, input=pw)
@@ -181,6 +290,18 @@ def sh_quote(s: str) -> str:
 
 def qimg(*args: str) -> None:
     subprocess.run(["qemu-img", *args], check=True, capture_output=True)
+
+
+def put_holt(raw: str, holt: str) -> None:
+    """HOLT as the bko-holt in RAW's BACKOTTER (partition 3), where copy_tools takes it
+    from; as stick/add-ssh-key.sh writes its keys there."""
+    sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+    j = json.loads(subprocess.run([sfdisk, "-J", raw], capture_output=True, text=True, check=True).stdout)
+    start = next(p["start"] for p in j["partitiontable"]["partitions"] if p["node"].endswith("3"))
+    target = f"{raw}@@{start * 512}"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mdir", "-i", target, "::/backotter/bin/bko-holt"], check=True, capture_output=True, env=env)
+    subprocess.run(["mcopy", "-o", "-i", target, holt, "::/backotter/bin/bko-holt"], check=True, capture_output=True, env=env)
 
 
 def overlay(path: str, backing: str, size: str | None = None) -> str:
@@ -283,6 +404,9 @@ mkdir -p /mnt/q4 && mount -o ro LABEL=BKOBACKUP /mnt/q4 || exit 9
 M=$(ls -d /mnt/q4/backups/machines/*/ | head -n 1); M=${M%/}
 L=(bko-holt load "$M/layout.json" --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1 --repo "$M/repo"
    --password-file /run/sbk-pw --snapshot latest:/mnt/bko-src --archiver /usr/local/bin/rustic-bko)
+# As README.txt has it: --only-disk when this bko-holt's load takes it.
+h=$(bko-holt load --help 2>&1)
+if grep -qE '^ +--only-disk[ =]' <<<"$h"; then L+=(--only-disk nvme0n1); echo "only-disk=yes"; else echo "only-disk=no"; fi
 export RUSTIC_STRICT_EXIT=true
 "${L[@]}" >/run/q4-plan.txt 2>&1; echo "plan=$?"; tail -n 30 /run/q4-plan.txt
 "${L[@]}" --through restore --commit >/run/q4-restore.txt 2>&1; echo "restore=$?"; tail -n 30 /run/q4-restore.txt
@@ -307,6 +431,9 @@ umount /mnt/q4
         f.write("### restore\n" + out + "\n")
     for step in ("plan", "restore", "diff", "close"):
         res.check(case, f"{step}=0" in out, f"bko-holt load / rustic {step} exit 0")
+    if vm.a.holt:
+        res.check(case, f"only-disk={'yes' if vm.a.holt_only_disk else 'no'}" in out,
+                  f"load {'with' if vm.a.holt_only_disk else 'without'} --only-disk, as --holt's bko-holt takes it")
     m = re.search(r"changes=(\d+)", out)
     res.check(case, m is not None and m.group(1) == "0", f"compare: {m.group(1) if m else '?'} unexpected differences")
     vm.root("cat /run/q4-diff.txt", 60)
@@ -342,7 +469,17 @@ def main() -> int:
     ap.add_argument("--cases")
     ap.add_argument("--other-img", help="another make-img.sh --test build, for Q18")
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
+    ap.add_argument("--holt", help="a bko-holt for the stick, in place of the image's")
+    ap.add_argument("--keep-failed", action="store_true",
+                    help="keep a failed case's disk images and overlays (and the bases) for debugging")
     a = ap.parse_args()
+    a.holt_only_disk = False
+    if a.holt:
+        a.holt = os.path.abspath(a.holt)
+        h = subprocess.run([a.holt, "load", "--help"], capture_output=True, text=True)
+        a.holt_only_disk = re.search(r"^ +--only-disk[ =]", h.stdout + h.stderr, re.M) is not None
+        a.holt_sha = subprocess.run(["sha256sum", a.holt], capture_output=True, text=True, check=True).stdout.split()[0]
+        log(f"--holt {a.holt}: sha256 {a.holt_sha}, load {'takes' if a.holt_only_disk else 'has no'} --only-disk")
     skipped: list[str] = []
     if a.cases:
         cases = a.cases.split(",")
@@ -369,15 +506,24 @@ def main() -> int:
     a.vars = f"{a.work}/vars.fd"
     res = Results(a.work)
     w = a.work
+    global JANITOR
+    JANITOR = jan = Janitor(a, res)
+
+    def case(c: str) -> bool:
+        if c in cases:
+            jan.case = c
+        return c in cases
 
     # ---- The sticks --------------------------------------------------------------
-    if not os.path.exists(f"{w}/stick-base.qcow2"):
+    if not all(os.path.exists(f"{w}/{b}") for b in BASES if not b.startswith(("old-", "other-"))):
         log("== making the sticks")
         if not os.path.exists(a.key):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", a.key], check=True)
         raw = f"{w}/stick.raw"
         subprocess.run(["cp", "--sparse=always", a.img, raw], check=True)
         subprocess.run([ADD_KEY, raw, a.key + ".pub"], check=True, capture_output=True)
+        if a.holt:
+            put_holt(raw, a.holt)
         with open(raw, "rb") as f:
             open(f"{w}/image-sector0", "wb").write(f.read(512))
         qimg("convert", "-O", "qcow2", raw, f"{w}/small-base.qcow2")
@@ -413,29 +559,31 @@ def main() -> int:
     internal = f"{w}/internal.qcow2"
 
     # ---- Refusals ----------------------------------------------------------------
-    if "Q6" in cases:
+    # Each case's files go as it ends (jan.done), each base after its last case.
+    if case("Q6"):
         refused_case(a, res, "Q6", overlay(f"{w}/q6-stick.qcow2", f"{w}/small-base.qcow2"),
                      overlay(f"{w}/q6-internal.qcow2", guest), r"the stick hasn't room")
-    if "Q7" in cases:
+        jan.done(("Q6",), "q6-*.qcow2")
+    jan.bases_done("small-base.qcow2")
+    if case("Q7"):
         refused_case(a, res, "Q7", overlay(f"{w}/q7-stick.qcow2", f"{w}/foreign-base.qcow2"),
                      overlay(f"{w}/q7-internal.qcow2", guest), r"partition 4 is named 'DATA'")
-    if "Q5" in cases:
+        jan.done(("Q7",), "q7-*.qcow2")
+    jan.bases_done("foreign-base.qcow2")
+    if case("Q5"):
         refused_case(a, res, "Q5", overlay(f"{w}/q5-stick.qcow2", f"{w}/stick-base.qcow2"),
                      overlay(f"{w}/q5-internal.qcow2", luks), r"holds (crypto_LUKS|LVM2_member)")
+        jan.done(("Q5",), "q5-*.qcow2")
 
-    if "Q13" in cases:
-        q13(a, res, guest)
-    if "Q16" in cases:
-        q16(a, res, guest)
-    if "Q17" in cases:
-        q17(a, res, guest)
-    if "Q18" in cases:
-        q18(a, res, guest)
-    if "Q19" in cases:
-        q19(a, res, guest)
+    for c, fn in (("Q13", q13), ("Q16", q16), ("Q17", q17), ("Q18", q18), ("Q19", q19)):
+        if case(c):
+            fn(a, res, guest)
+            jan.done((c,), f"{c.lower()}-*.qcow2")
+        if c in ("Q17", "Q18"):
+            jan.bases_done({"Q17": "old-base.qcow2", "Q18": "other-base.qcow2"}[c])
 
     # ---- Q1: the first run -------------------------------------------------------
-    if "Q1" in cases:
+    if case("Q1"):
         overlay(stick, f"{w}/stick-base.qcow2")
         overlay(internal, guest)
         vm = VM(a, "Q1", [usb("stick", stick), nvme(internal)])
@@ -454,7 +602,9 @@ def main() -> int:
             res.check("Q1", out.rstrip().splitlines()[-2:-1] == [DONE] or DONE in out, "prints the Done line")
             r = vm.root(STICK_DEV + "; sgdisk -p $s; sgdisk -v $s; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL $s; "
                         "dd if=$s bs=512 count=1 status=none | sha256sum; "
-                        "mkdir -p /mnt/c && mount -o ro ${s}3 /mnt/c && cat /mnt/c/backotter/stick.json; umount /mnt/c; "
+                        "mkdir -p /mnt/c && mount -o ro ${s}3 /mnt/c && cat /mnt/c/backotter/stick.json; "
+                        "cp /mnt/c/backotter/bin/bko-holt /root/q1-holt; umount /mnt/c; chmod 700 /root/q1-holt; "
+                        "h=$(/root/q1-holt load --help 2>&1); rm -f /root/q1-holt; echo \"holt-only-disk=$(grep -cE '^ +--only-disk[ =]' <<<\"$h\")\"; "
                         "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && cat /mnt/p/backotter-backup.json && "
                         "btrfs subvolume list /mnt/p && find /mnt/p/backups -maxdepth 4 | head -n 40 && "
                         "cat /mnt/p/backups/machines/*/README.txt && cat /mnt/p/backups/machines/*/logs/*/RESULT; "
@@ -467,11 +617,20 @@ def main() -> int:
             sid = re.search(r'"stick_id": "([0-9a-f-]{36})"', r.stdout)
             res.check("Q1", sid is not None and r.stdout.count(sid.group(1)) >= 2, "stick_id in stick.json and backotter-backup.json")
             res.check("Q1", re.search(r"^PASS", r.stdout, re.M) is not None, "RESULT PASS saved on partition 4")
+            # README.txt's restore command: --only-disk exactly when the stick's bko-holt load takes it.
+            m = re.search(r"^holt-only-disk=(\d+)$", r.stdout, re.M)
+            takes = m is not None and m.group(1) != "0"
+            readme = re.search(r"--only-disk nvme0n1 ", r.stdout) is not None
+            res.check("Q1", m is not None and readme == takes,
+                      f"README.txt {'has' if readme else 'has no'} --only-disk; the stick's bko-holt load "
+                      f"{'takes' if takes else 'has no'} it")
+            if a.holt:
+                res.check("Q1", a.holt_sha in out, "the run used --holt's bko-holt (its sha256 in the log)")
         finally:
             vm.stop()
 
     # ---- Q2: BIOS boot of the grown stick ---------------------------------------
-    if "Q2" in cases:
+    if case("Q2"):
         vm = VM(a, "Q2-bios", [usb("stick", stick), nvme(internal)], uefi=False)
         try:
             ok = vm.wait_ssh()
@@ -481,7 +640,7 @@ def main() -> int:
             vm.stop()
 
     # ---- Q2 (UEFI), Q8, Q3 -------------------------------------------------------
-    if any(c in cases for c in ("Q2", "Q8", "Q3")):
+    if any(case(c) for c in ("Q2", "Q8", "Q3")):
         vm = VM(a, "Q3", [usb("stick", stick), nvme(internal)])
         try:
             ok = vm.wait_ssh()
@@ -504,11 +663,11 @@ def main() -> int:
         finally:
             vm.stop()
 
-    if "Q14" in cases:
+    if case("Q14"):
         q14(a, res, stick, internal)
 
     # ---- Q9: killed mid-backup, then a rerun ------------------------------------
-    if "Q9" in cases:
+    if case("Q9"):
         vm = VM(a, "Q9-kill", [usb("stick", stick), nvme(internal)])
         killed = False
         try:
@@ -546,8 +705,11 @@ def main() -> int:
         finally:
             vm.stop()
 
+    # Q4 needs the stick only.
+    jan.done(("Q1", "Q2", "Q8", "Q3", "Q14", "Q9"), "internal.qcow2")
+
     # ---- Q4: restore from partition 4, and boot it ------------------------------
-    if "Q4" in cases:
+    if case("Q4"):
         blank = f"{w}/q4-internal.qcow2"
         qimg("create", "-q", "-f", "qcow2", blank, str(virtual_size(guest)))
         vm = VM(a, "Q4", [usb("stick", stick), nvme(blank)])
@@ -558,16 +720,20 @@ def main() -> int:
         finally:
             vm.stop()
         restored_boot(a, res, "Q4", blank)
+    jan.done(("Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4"), "stick.qcow2", "q4-*.qcow2")
 
-    if "Q11" in cases:
-        q11(a, res, guest)
-    if "Q12" in cases:
-        q12(a, res, guest)
-    if "Q15" in cases:
-        q15(a, res, guest)
-    if "Q10" in cases:
-        q10(a, res, guest)
+    for c, fn in (("Q11", q11), ("Q12", q12), ("Q15", q15), ("Q10", q10)):
+        if case(c):
+            fn(a, res, guest)
+            jan.done((c,), f"{c.lower()}-*.qcow2")
+        if c == "Q12":
+            # Q15's and Q10's sticks are made over q10-base.
+            jan.bases_done("stick-base.qcow2", "stick.raw", "image-sector0")
+        elif c == "Q10":
+            jan.bases_done("q10-base.qcow2")
 
+    jan.case = "the end"
+    jan.finish()
     log("== results")
     bad = {c: f for c, f in res.fails.items() if f}
     for c in cases:
@@ -1018,3 +1184,7 @@ if __name__ == "__main__":
         for v in VM.running:
             if v.proc.poll() is None:
                 v.proc.kill()
+                v.proc.wait()
+        # Nor its disk images (unless --keep-failed).
+        if JANITOR is not None and not JANITOR.stop.is_set():
+            JANITOR.finish(crashed=True)

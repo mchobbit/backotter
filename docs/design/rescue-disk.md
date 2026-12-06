@@ -108,12 +108,35 @@ On Chopin, from stick-head.img:
 5. Add partition 4 at 16 GiB to the end, then `mkfs.xfs -L mybig512`.
 6. Read back: the GPT, partition 1's ISO marker, BACKOTTER's keys.
 
+Done 2026-12-06 on Chopin (the old GPT, first and last MiB saved beside the
+copy as r4-*):
+
+- stick-head.img written, read back with the same sha256.
+- `sgdisk -e`, partition 4 (`-a 2048 -n 4:33554432:0 -t 4:8300 -c
+  4:bko-backups`) and `-G` in one call, as bko-stick-backup does; sgdisk
+  rewrote sector 0 (the image's hybrid MBR), which went back byte for byte.
+  `sgdisk -v`: no problems; partitions 1-3 as on the stick, new GUIDs
+  (partition 1 `052c8a3a-...`).
+- BACKOTTER's stick.json had `stick_id: null` (the stick never ran
+  bko-stick-backup); it is now `8e00c2fc-a5c4-4789-a512-ece5abb8e114`.
+- Partition 4: 461 GB XFS, label mybig512, mkfs.xfs 6.13 defaults
+  (reflink, rmapbt, bigtime, nrext64: kernel 5.19 or newer).
+- **Found:** the stick holds the 2026-11-21 image (image_id
+  a6c57365, kernel 7.3), from before the "Two sticks" fix: its EFI
+  partition has no boot/grub/grub.cfg.  So until R9 puts a current image
+  on mybig512, never boot with mybig512 and the spare stick both plugged in.
+
 ### R5. Restore the backups
 
-Mount the new XFS once on the Thinkpad's kernel first (Chopin's
-`mkfs.xfs` made it).  Then `rsync -aHAXS --numeric-ids` from Chopin's copy
+`rsync -aHAXS --numeric-ids` from Chopin's copy
 back to partition 4, and the R2 comparison against the source manifest:
 0 differences.
+
+Done 2026-12-06 on Chopin: 239,472,987,228 bytes, rsync exit 0 (40 min:
+writes run at ~91 MB/s, the bridge's write cache being off); sha256 of
+16,625 files, 34,007 listing entries and 3,975 xattr records identical to
+the source's (compare.sh), and the dry run lists nothing.  The step's
+"mount it on the Thinkpad first" was dropped: R8 mounts it there anyway.
 
 ### R6. Tool changes (a High-effort subagent, with tests)
 

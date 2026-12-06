@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup in QEMU: cases Q1-Q20 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup in QEMU: cases Q1-Q24 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed]
@@ -44,6 +44,28 @@ and every run is driven over SSH with --password-file in the stick's RAM.
       copy-off command it prints, run as printed, copies the repository onto
       another disk, where it checks clean (--read-data); nothing written to the
       stick; --wipe-old-backups passes
+  Q21 the GRUB entry "Back up this PC to this stick (serial console)": the
+      console starts bko-stick-backup at boot; a first run, the password typed
+      twice and YES over the serial console, PASS, and Enter powers the VM off;
+      Q1's checks, exactly one run (one log dir) though tty1 ran the console
+      too, then a restore onto a blank disk, booted
+  Q22 a later run from the console's menu item 5 after a rescue-entry boot
+      (Q21's stick): a snapshot added; "m" on the result screen returns to the
+      menu
+  Q23 Q6's 4 GiB stick booted from the backup entry: "the stick hasn't room",
+      the password, Stop at its menu; the result screen, Enter shows the menu;
+      nothing written
+  Q24 "no" at the confirm screen of the run at boot: "nothing was changed",
+      Enter shows the menu; the console ended (^D) and started again by
+      systemd starts no second run; nothing written
+
+In Q21-Q24 the entry is picked by docs/design/stick-backup-boot.md's hook:
+"set bko_entry=ID" and "export bko_entry" at the top of the stick copy's EFI
+partition boot/grub/grub.cfg (partition 2, through qemu-img convert, mtools and
+qemu-io), in a base of the case's own under its boot's overlay, so that the
+overlay still shows what the boot wrote.  What the person types goes in over
+the serial console (QEMU's -serial stdio), the password too: it is never
+written to any disk, the stick's included, nor to the logs.
 
 In Q16-Q19 both sticks are on USB, the other on the port before the booted
 one's, with boot index 3 (so that OVMF connects it, and GRUB sees it); which
@@ -69,7 +91,9 @@ keeps a failed case's files, and then every base too (its overlays need
 them).  The run's peak use of WORK_DIR (allocated bytes, sampled every 2 s) is
 logged at the end: a full run peaked at 15.3 GiB, in Q10 (2026-12-06), so
 run it under `cmp-run.sh --reserve 17 8` (docs/design/stick-backup.md, "RAM
-disk").
+disk").  A run of only the cases that use neither (each base is made only for
+the cases that use it) needs less: Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at
+2.9 GiB (2026-12-06).
 """
 
 from __future__ import annotations
@@ -96,9 +120,13 @@ SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
-ALL = ["Q6", "Q7", "Q5", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4", "Q11", "Q12",
-       "Q20", "Q15", "Q10"]
+ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3",
+       "Q14", "Q9", "Q4", "Q11", "Q12", "Q20", "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
+# The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
+MENU5 = r"Choose \[1-5\]: "
+PASS_SCREEN = r"Enter: power off   r: reboot   m: menu "
+FAIL_SCREEN = r"Enter: menu   r: reboot   p: power off "
 # The stick's device, its regions the tool may write, and their hashes.
 STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
 FINGERPRINT = (STICK_DEV + "; n=$(blockdev --getsz $s); { dd if=$s bs=512 count=4096 status=none; "
@@ -205,8 +233,13 @@ class VM:
     running: list["VM"] = []
 
     def __init__(self, a: argparse.Namespace, name: str, disks: list[list[str]], uefi: bool = True,
-                 vars_file: str | None = None, port: int | None = None, extra: list[str] | None = None):
+                 vars_file: str | None = None, port: int | None = None, extra: list[str] | None = None,
+                 serial: bool = False):
+        """SERIAL: the serial console takes input (type) and is watched (expect)."""
         self.a, self.name, self.port = a, name, port or a.port
+        # The serial console's output (all of it), and how far expect has read.
+        self.out, self.seen, self.eof = b"", 0, False
+        self.cond = threading.Condition()
         cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "6144",
                "-display", "none", "-serial", "stdio", "-monitor", "none", "-machine", "q35"]
         if uefi:
@@ -219,14 +252,55 @@ class VM:
         cmd += ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
         log(f"== boot {name}: {' '.join(cmd)}")
         self.console = open(f"{a.work}/console-{name}.log", "ab")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if serial else subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         VM.running.append(self)
         threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self) -> None:
+        # Always read, so that QEMU (and the guest's tty) never waits on a full pipe.
         while chunk := os.read(self.proc.stdout.fileno(), 65536):
             self.console.write(chunk)
             self.console.flush()
+            with self.cond:
+                self.out += chunk
+                self.cond.notify_all()
+        with self.cond:
+            self.eof = True
+            self.cond.notify_all()
+
+    def expect(self, *patterns: str, timeout: float) -> tuple[int, re.Match[bytes]]:
+        """Waits until one of the regexes PATTERNS matches the serial console's output after
+        what the last expect took (the earliest match wins); returns its index and match."""
+        pats = [re.compile(p.encode()) for p in patterns]
+        end = time.monotonic() + timeout
+        with self.cond:
+            while True:
+                found = [(m.start(), i, m) for i, p in enumerate(pats) if (m := p.search(self.out, self.seen))]
+                if found:
+                    _, i, m = min(found, key=lambda f: (f[0], f[1]))
+                    self.seen = m.end()
+                    return i, m
+                if self.eof:
+                    raise EOFError(f"{self.name}: QEMU exited waiting for {patterns}")
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"{self.name}: no {patterns} in {timeout:g} s")
+                self.cond.wait(min(left, 5))
+
+    def since(self, at: int) -> str:
+        """The serial console's output from byte AT to what expect last took."""
+        return self.out[at:self.seen].decode(errors="replace")
+
+    def type(self, text: str) -> None:
+        """TEXT on the serial console, 16 bytes at a time, paced as stick/boot-test.py's Console
+        does for a slow console (the tty drops what its buffer can't hold).  Never logged: it
+        may be the password."""
+        data = text.encode()
+        for i in range(0, len(data), 16):
+            self.proc.stdin.write(data[i:i + 16])
+            self.proc.stdin.flush()
+            time.sleep(0.05)
 
     def ssh(self, command: str, timeout: int = 300, user: str = "backotter", key: str | None = None,
             check: bool = False, input: str | None = None) -> subprocess.CompletedProcess:
@@ -308,6 +382,44 @@ def put_holt(raw: str, holt: str) -> None:
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
     subprocess.run(["mdir", "-i", target, "::/backotter/bin/bko-holt"], check=True, capture_output=True, env=env)
     subprocess.run(["mcopy", "-o", "-i", target, holt, "::/backotter/bin/bko-holt"], check=True, capture_output=True, env=env)
+
+
+def set_entry(a: argparse.Namespace, disk: str, entry: str | None) -> None:
+    """Picks DISK's GRUB entry by its --id (docs/design/stick-backup-boot.md): "set
+    bko_entry=ENTRY" and "export bko_entry" at the top of its EFI partition's
+    boot/grub/grub.cfg (partition 2), which then sources the menu, whose hook makes ENTRY
+    the default with a 1 s timeout.  UEFI only.  None: no bko_entry, the menu's own
+    default.  DISK is a qcow2 (an overlay of the stick); partition 2 is where stick.raw
+    has it (a first run's GPT keeps it there).  Only the EFI partition changes: read
+    through the raw driver's offset and size, written back with qemu-io."""
+    sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+    j = json.loads(subprocess.run([sfdisk, "-J", f"{a.work}/stick.raw"], capture_output=True, text=True,
+                                  check=True).stdout)
+    p2 = next(p for p in j["partitiontable"]["partitions"] if p["node"].endswith("2"))
+    start, size = p2["start"], p2["size"]
+    esp, cfg = f"{disk}.esp", f"{disk}.grub.cfg"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    for f in (esp, cfg):
+        if os.path.exists(f):
+            os.remove(f)
+    try:
+        # (qemu-img dd can't skip that far: "cannot skip to specified offset".)
+        subprocess.run(["qemu-img", "convert", "--image-opts", "-O", "raw",
+                        f"driver=raw,offset={start * 512},size={size * 512},file.driver=qcow2,"
+                        f"file.file.filename={disk.replace(',', ',,')}", esp], check=True, capture_output=True)
+        old = subprocess.run(["mtype", "-i", esp, "::/boot/grub/grub.cfg"], check=True, capture_output=True,
+                             text=True, env=env).stdout
+        kept = [ln for ln in old.splitlines(True) if not ln.startswith(("set bko_entry=", "export bko_entry"))]
+        with open(cfg, "w") as f:
+            f.write((f"set bko_entry={entry}\nexport bko_entry\n" if entry else "") + "".join(kept))
+        subprocess.run(["mcopy", "-o", "-i", esp, cfg, "::/boot/grub/grub.cfg"], check=True, capture_output=True, env=env)
+        subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {esp} {start * 512} {size * 512}", disk],
+                       check=True, capture_output=True)
+    finally:
+        for f in (esp, cfg):
+            if os.path.exists(f):
+                os.remove(f)
+    log(f"   {os.path.basename(disk)}: GRUB entry {entry or '(the default)'}")
 
 
 def overlay(path: str, backing: str, size: str | None = None) -> str:
@@ -492,6 +604,8 @@ def main() -> int:
         for c, opt, img in (("Q17", "--old-img", a.old_img), ("Q18", "--other-img", a.other_img)):
             if c in cases and not img:
                 ap.error(f"{c} needs {opt}")
+        if "Q22" in cases and "Q21" not in cases:
+            ap.error("Q22 needs Q21 (its stick is Q21's)")
     else:
         cases = [c for c in ALL if not (c == "Q17" and not a.old_img or c == "Q18" and not a.other_img)]
         for c, opt in (("Q17", "--old-img"), ("Q18", "--other-img")):
@@ -521,7 +635,15 @@ def main() -> int:
         return c in cases
 
     # ---- The sticks --------------------------------------------------------------
-    if not all(os.path.exists(f"{w}/{b}") for b in BASES if not b.startswith(("old-", "other-"))):
+    # Only the bases the cases asked for use (each is a copy of the image, ~1.3 GiB).
+    need = {"stick.raw", "image-sector0", "stick-base.qcow2"}
+    if any(c in cases for c in ("Q6", "Q23", "Q10", "Q15")):
+        need.add("small-base.qcow2")
+    if any(c in cases for c in ("Q10", "Q15")):
+        need.add("q10-base.qcow2")
+    if "Q7" in cases:
+        need.add("foreign-base.qcow2")
+    if not all(os.path.exists(f"{w}/{b}") for b in need):
         log("== making the sticks")
         if not os.path.exists(a.key):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", a.key], check=True)
@@ -532,20 +654,23 @@ def main() -> int:
             put_holt(raw, a.holt)
         with open(raw, "rb") as f:
             open(f"{w}/image-sector0", "wb").write(f.read(512))
-        qimg("convert", "-O", "qcow2", raw, f"{w}/small-base.qcow2")
-        qimg("resize", "-q", f"{w}/small-base.qcow2", "4G")
-        # Q10's: the image, and room for the guest without its /home only.
-        shutil.copy(f"{w}/small-base.qcow2", f"{w}/q10-base.qcow2")
-        # A partition 4 that isn't ours: sgdisk on the raw file, sector 0 kept.
-        foreign = f"{w}/foreign.raw"
-        subprocess.run(["cp", "--sparse=always", raw, foreign], check=True)
-        os.truncate(foreign, 256 << 30)
-        subprocess.run([SGDISK, "-e", foreign], check=True, capture_output=True)
-        subprocess.run([SGDISK, "-a", "2048", "-n", "4:0:+2G", "-t", "4:8300", "-c", "4:DATA", foreign], check=True, capture_output=True)
-        with open(foreign, "r+b") as f:
-            f.write(open(f"{w}/image-sector0", "rb").read())
-        qimg("convert", "-O", "qcow2", foreign, f"{w}/foreign-base.qcow2")
-        os.remove(foreign)
+        if "small-base.qcow2" in need:
+            qimg("convert", "-O", "qcow2", raw, f"{w}/small-base.qcow2")
+            qimg("resize", "-q", f"{w}/small-base.qcow2", "4G")
+        if "q10-base.qcow2" in need:
+            # Q10's: the image, and room for the guest without its /home only.
+            shutil.copy(f"{w}/small-base.qcow2", f"{w}/q10-base.qcow2")
+        if "foreign-base.qcow2" in need:
+            # A partition 4 that isn't ours: sgdisk on the raw file, sector 0 kept.
+            foreign = f"{w}/foreign.raw"
+            subprocess.run(["cp", "--sparse=always", raw, foreign], check=True)
+            os.truncate(foreign, 256 << 30)
+            subprocess.run([SGDISK, "-e", foreign], check=True, capture_output=True)
+            subprocess.run([SGDISK, "-a", "2048", "-n", "4:0:+2G", "-t", "4:8300", "-c", "4:DATA", foreign], check=True, capture_output=True)
+            with open(foreign, "r+b") as f:
+                f.write(open(f"{w}/image-sector0", "rb").read())
+            qimg("convert", "-O", "qcow2", foreign, f"{w}/foreign-base.qcow2")
+            os.remove(foreign)
         qimg("convert", "-O", "qcow2", raw, f"{w}/stick-base.qcow2")
         qimg("resize", "-q", f"{w}/stick-base.qcow2", "256G")
         # Kept: Q12 and Q20 write the image over a used stick again.
@@ -570,6 +695,9 @@ def main() -> int:
         refused_case(a, res, "Q6", overlay(f"{w}/q6-stick.qcow2", f"{w}/small-base.qcow2"),
                      overlay(f"{w}/q6-internal.qcow2", guest), r"the stick hasn't room")
         jan.done(("Q6",), "q6-*.qcow2")
+    if case("Q23"):
+        q23(a, res, guest)
+        jan.done(("Q23",), "q23-*.qcow2")
     jan.bases_done("small-base.qcow2")
     if case("Q7"):
         refused_case(a, res, "Q7", overlay(f"{w}/q7-stick.qcow2", f"{w}/foreign-base.qcow2"),
@@ -580,6 +708,14 @@ def main() -> int:
         refused_case(a, res, "Q5", overlay(f"{w}/q5-stick.qcow2", f"{w}/stick-base.qcow2"),
                      overlay(f"{w}/q5-internal.qcow2", luks), r"holds (crypto_LUKS|LVM2_member)")
         jan.done(("Q5",), "q5-*.qcow2")
+
+    # ---- The backup at boot (docs/design/stick-backup-boot.md) --------------------
+    if case("Q21"):
+        q21(a, res, guest, "Q22" in cases and case("Q22"))
+        jan.done(("Q21", "Q22"), "q21-*.qcow2", "q22-*.qcow2")
+    if case("Q24"):
+        q24(a, res, guest)
+        jan.done(("Q24",), "q24-*.qcow2")
 
     for c, fn in (("Q13", q13), ("Q16", q16), ("Q17", q17), ("Q18", q18), ("Q19", q19)):
         if case(c):
@@ -606,32 +742,7 @@ def main() -> int:
             rc, out = vm.tool("Q1", "--password-file /run/sbk-pw")
             res.check("Q1", rc == 0 and "RESULT: PASS" in out, f"first run PASS, exit {rc}")
             res.check("Q1", out.rstrip().splitlines()[-2:-1] == [DONE] or DONE in out, "prints the Done line")
-            r = vm.root(STICK_DEV + "; sgdisk -p $s; sgdisk -v $s; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL $s; "
-                        "dd if=$s bs=512 count=1 status=none | sha256sum; "
-                        "mkdir -p /mnt/c && mount -o ro ${s}3 /mnt/c && cat /mnt/c/backotter/stick.json; "
-                        "cp /mnt/c/backotter/bin/bko-holt /root/q1-holt; umount /mnt/c; chmod 700 /root/q1-holt; "
-                        "h=$(/root/q1-holt load --help 2>&1); rm -f /root/q1-holt; echo \"holt-only-disk=$(grep -cE '^ +--only-disk[ =]' <<<\"$h\")\"; "
-                        "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && cat /mnt/p/backotter-backup.json && "
-                        "btrfs subvolume list /mnt/p && find /mnt/p/backups -maxdepth 4 | head -n 40 && "
-                        "cat /mnt/p/backups/machines/*/README.txt && cat /mnt/p/backups/machines/*/logs/*/RESULT; "
-                        "btrfs filesystem df /mnt/p; umount /mnt/p")
-            log(r.stdout)
-            sec0 = subprocess.run(["sha256sum", f"{w}/image-sector0"], capture_output=True, text=True).stdout.split()[0]
-            res.check("Q1", sec0 in r.stdout, "sector 0 is the image's, byte for byte")
-            res.check("Q1", re.search(r"^\s*4\s.*BKOBACKUP", r.stdout, re.M) is not None, "partition 4 BKOBACKUP in the GPT")
-            res.check("Q1", "No problems found" in r.stdout, "sgdisk -v finds no problems")
-            sid = re.search(r'"stick_id": "([0-9a-f-]{36})"', r.stdout)
-            res.check("Q1", sid is not None and r.stdout.count(sid.group(1)) >= 2, "stick_id in stick.json and backotter-backup.json")
-            res.check("Q1", re.search(r"^PASS", r.stdout, re.M) is not None, "RESULT PASS saved on partition 4")
-            # README.txt's restore command: --only-disk exactly when the stick's bko-holt load takes it.
-            m = re.search(r"^holt-only-disk=(\d+)$", r.stdout, re.M)
-            takes = m is not None and m.group(1) != "0"
-            readme = re.search(r"--only-disk nvme0n1 ", r.stdout) is not None
-            res.check("Q1", m is not None and readme == takes,
-                      f"README.txt {'has' if readme else 'has no'} --only-disk; the stick's bko-holt load "
-                      f"{'takes' if takes else 'has no'} it")
-            if a.holt:
-                res.check("Q1", a.holt_sha in out, "the run used --holt's bko-holt (its sha256 in the log)")
+            first_run_checks(vm, res, "Q1", out)
         finally:
             vm.stop()
 
@@ -813,6 +924,38 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
     want = re.search(r"^/home/q10user \S+ \S+ \d+$", homes, re.M)
     res.check("Q10", want is not None and want.group(0) in out, f"/home/q10user restored with its owner and mode ({want.group(0) if want else '?'})")
     res.check("Q10", re.search(r"^0$", out, re.M) is not None, "/home/q10user restored empty")
+
+
+def first_run_checks(vm: VM, res: Results, case: str, out: str) -> None:
+    """Q1's checks of a stick after its first run PASSed (OUT: what the run printed): its GPT,
+    sector 0, stick.json, partition 4's marker, README.txt and RESULT."""
+    a, w = vm.a, vm.a.work
+    r = vm.root(STICK_DEV + "; sgdisk -p $s; sgdisk -v $s; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL $s; "
+                "dd if=$s bs=512 count=1 status=none | sha256sum; "
+                "mkdir -p /mnt/c && mount -o ro ${s}3 /mnt/c && cat /mnt/c/backotter/stick.json; "
+                "cp /mnt/c/backotter/bin/bko-holt /root/q1-holt; umount /mnt/c; chmod 700 /root/q1-holt; "
+                "h=$(/root/q1-holt load --help 2>&1); rm -f /root/q1-holt; echo \"holt-only-disk=$(grep -cE '^ +--only-disk[ =]' <<<\"$h\")\"; "
+                "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && cat /mnt/p/backotter-backup.json && "
+                "btrfs subvolume list /mnt/p && find /mnt/p/backups -maxdepth 4 | head -n 40 && "
+                "cat /mnt/p/backups/machines/*/README.txt && cat /mnt/p/backups/machines/*/logs/*/RESULT; "
+                "btrfs filesystem df /mnt/p; umount /mnt/p")
+    log(r.stdout)
+    sec0 = subprocess.run(["sha256sum", f"{w}/image-sector0"], capture_output=True, text=True).stdout.split()[0]
+    res.check(case, sec0 in r.stdout, "sector 0 is the image's, byte for byte")
+    res.check(case, re.search(r"^\s*4\s.*BKOBACKUP", r.stdout, re.M) is not None, "partition 4 BKOBACKUP in the GPT")
+    res.check(case, "No problems found" in r.stdout, "sgdisk -v finds no problems")
+    sid = re.search(r'"stick_id": "([0-9a-f-]{36})"', r.stdout)
+    res.check(case, sid is not None and r.stdout.count(sid.group(1)) >= 2, "stick_id in stick.json and backotter-backup.json")
+    res.check(case, re.search(r"^PASS", r.stdout, re.M) is not None, "RESULT PASS saved on partition 4")
+    # README.txt's restore command: --only-disk exactly when the stick's bko-holt load takes it.
+    m = re.search(r"^holt-only-disk=(\d+)$", r.stdout, re.M)
+    takes = m is not None and m.group(1) != "0"
+    readme = re.search(r"--only-disk nvme0n1 ", r.stdout) is not None
+    res.check(case, m is not None and readme == takes,
+              f"README.txt {'has' if readme else 'has no'} --only-disk; the stick's bko-holt load "
+              f"{'takes' if takes else 'has no'} it")
+    if a.holt:
+        res.check(case, a.holt_sha in out, "the run used --holt's bko-holt (its sha256 in the log)")
 
 
 def first_run(vm: VM, res: Results, case: str, what: str = "first run", args: str = "") -> str:
@@ -1194,6 +1337,193 @@ def q19(a: argparse.Namespace, res: Results, guest: str) -> None:
     beside("T-beside-grown-S", t1, overlay(f"{w}/q19-s2.qcow2", s1), 1)
     beside("grown-S-beside-T", overlay(f"{w}/q19-s3.qcow2", f"{w}/q19-s2.qcow2"),
            overlay(f"{w}/q19-t2.qcow2", t1), 2)
+
+
+def serial_vm(a: argparse.Namespace, case: str, name: str, base: str, stick_base: str, entry: str,
+              internal: str) -> tuple[VM, str]:
+    """BASE, an overlay of STICK_BASE whose GRUB entry is ENTRY, and the stick, an overlay of
+    BASE, booted with INTERNAL, the serial console watched and typed on.  Returns the VM and
+    the stick."""
+    set_entry(a, overlay(base, stick_base), entry)
+    stick = overlay(base.replace("-base.qcow2", "-stick.qcow2"), base)
+    return VM(a, name, [usb("stick", stick), nvme(internal)], serial=True), stick
+
+
+def type_password(vm: VM, twice: bool) -> None:
+    """The password at bko-stick-backup's prompts, over the serial console."""
+    vm.expect(r"New password: " if twice else r"The backup's password: ", timeout=600)
+    vm.type(PW + "\n")
+    if twice:
+        vm.expect(r"The same again: ", timeout=60)
+        vm.type(PW + "\n")
+
+
+def save_out(a: argparse.Namespace, case: str, what: str, text: str) -> None:
+    with open(f"{a.work}/{case}.out", "a") as f:
+        f.write(f"### {what}\n{text}\n")
+
+
+def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
+    """Q21: the backup entry, a first run typed at the serial console; Q22 (Q22): a later run
+    from the console's menu item 5, booted from the rescue entry."""
+    w = a.work
+    internal = overlay(f"{w}/q21-internal.qcow2", guest)
+    vm, stick = serial_vm(a, "Q21", "Q21", f"{w}/q21-base.qcow2", f"{w}/stick-base.qcow2", "bko-backup-serial", internal)
+    try:
+        i, _ = vm.expect(r"New password: ", MENU5, FAIL_SCREEN, timeout=900)
+        if not res.check("Q21", i == 0, "the backup entry starts bko-stick-backup at boot, before any menu"):
+            save_out(a, "Q21", "the serial console", vm.since(0))
+            return
+        vm.seen = 0     # type_password waits for that prompt itself
+        type_password(vm, twice=True)
+        vm.expect(r"Type YES to go ahead: ", timeout=600)
+        vm.type("YES\n")
+        i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU5, timeout=3600)
+        out = vm.since(0)
+        save_out(a, "Q21", "the serial console, boot to the result screen", out)
+        res.check("Q21", i == 0 and "RESULT: PASS" in out and DONE in out,
+                  "PASS, \"Done\", then the result screen \"Enter: power off   r: reboot   m: menu\"")
+        res.check("Q21", "The keyboard is the US layout" in out, "the keyboard layout named before the password")
+        res.check("Q21", vm.wait_ssh(), "the stick answers over SSH")
+        r = vm.root("echo cmdline=$(cat /proc/cmdline); echo active=$(cat /sys/class/tty/console/active); "
+                    "ls -d /run/backotter/boot-backup /run/backotter/boot-backup/ended; "
+                    "echo runs=$(ls /run/backotter/stick-backup | wc -l); "
+                    "echo tty1=$(systemctl is-active getty@tty1.service); "
+                    "grep -aqF 'The backup is running on ttyS0.' /dev/vcs1 && echo tty1-says-running; "
+                    "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && "
+                    "echo logdirs=$(ls -d /mnt/p/backups/machines/*/logs/*/ | wc -l); umount /mnt/p")
+        log(r.stdout.strip())
+        res.check("Q21", "bko.stick-backup" in r.stdout and "active=tty0 ttyS0" in r.stdout,
+                  "bko.stick-backup on the command line; the primary console ttyS0")
+        res.check("Q21", "runs=1" in r.stdout and "logdirs=1" in r.stdout and "/run/backotter/boot-backup/ended" in r.stdout,
+                  "exactly one run (one log dir in RAM and one on partition 4)")
+        res.check("Q21", "tty1=active" in r.stdout and "tty1-says-running" in r.stdout,
+                  "tty1 ran the console too, which says \"The backup is running on ttyS0.\"")
+        first_run_checks(vm, res, "Q21", out)
+        vm.type("\n")
+        try:
+            vm.proc.wait(timeout=180)
+            off = True
+        except subprocess.TimeoutExpired:
+            off = False
+        res.check("Q21", off, "Enter on the result screen powers the VM off")
+    finally:
+        vm.kill()
+        vm.console.close()
+    # The restore, from a boot of the plain rescue entry (the menu's default).
+    rstick = overlay(f"{w}/q21-rstick.qcow2", stick)
+    set_entry(a, rstick, None)
+    blank = f"{w}/q21-restored.qcow2"
+    qimg("create", "-q", "-f", "qcow2", blank, str(virtual_size(guest)))
+    vm = VM(a, "Q21-restore", [usb("stick", rstick), nvme(blank)])
+    try:
+        res.check("Q21", vm.wait_ssh(), "the rescue entry boots the grown stick")
+        r = vm.root("test -e /run/backotter/boot-backup && echo started || echo none")
+        res.check("Q21", "none" in r.stdout, "no run at boot from the rescue entry")
+        vm.inject()
+        restore(vm, res, "Q21")
+    finally:
+        vm.stop()
+    restored_boot(a, res, "Q21", blank)
+    if not q22:
+        return
+
+    # ---- Q22: a later run from menu item 5 --------------------------------------
+    q22stick = overlay(f"{w}/q22-stick.qcow2", stick)
+    set_entry(a, q22stick, "bko-rescue-serial")
+    vm = VM(a, "Q22", [usb("stick", q22stick), nvme(internal)], serial=True)
+    try:
+        i, _ = vm.expect(MENU5, r"New password: |The backup's password: ", timeout=900)
+        if not res.check("Q22", i == 0, "the rescue entry shows the menu, [1-5], and starts no run"):
+            return
+        res.check("Q22", "5) Back up this PC to this stick" in vm.since(0), "item 5 is on the menu")
+        vm.wait_ssh()
+        n0 = snapshots(vm)
+        mark = vm.seen
+        vm.type("5\n")
+        type_password(vm, twice=False)
+        vm.expect(r"Type YES to go ahead: ", timeout=600)
+        vm.type("YES\n")
+        i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU5, timeout=3600)
+        out = vm.since(mark)
+        save_out(a, "Q22", "the serial console, item 5 to the result screen", out)
+        res.check("Q22", i == 0 and "RESULT: PASS" in out and DONE in out, "item 5's run PASSes, then the result screen")
+        res.check("Q22", "Partition 4 is there already" in out, "it adds a snapshot to partition 4")
+        n1 = snapshots(vm)
+        res.check("Q22", n0 >= 1 and n1 == n0 + 1, f"snapshots {n0} -> {n1}")
+        vm.type("m\n")
+        i, _ = vm.expect(MENU5, PASS_SCREEN, timeout=60)
+        res.check("Q22", i == 0, "\"m\" returns to the menu")
+    finally:
+        vm.stop()
+
+
+def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """Q6's 4 GiB stick from the backup entry: the room refusal, at a terminal (where
+    bko-stick-backup offers its folder menu: Stop), then the menu; nothing written."""
+    w = a.work
+    internal = overlay(f"{w}/q23-internal.qcow2", guest)
+    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", "bko-backup-serial", internal)
+    try:
+        i, _ = vm.expect(r"the stick hasn't room", MENU5, FAIL_SCREEN, timeout=900)
+        if not res.check("Q23", i == 0, "started at boot, it finds the stick hasn't room"):
+            save_out(a, "Q23", "the serial console", vm.since(0))
+            return
+        type_password(vm, twice=True)
+        _, m = vm.expect(r"  (\d+)\. Stop\r?\n", timeout=600)
+        vm.expect(r"Choose 1-\d+: ", timeout=60)
+        vm.type(m.group(1).decode() + "\n")
+        i, _ = vm.expect(FAIL_SCREEN, PASS_SCREEN, MENU5, timeout=600)
+        out = vm.since(0)
+        save_out(a, "Q23", "the serial console, boot to the result screen", out)
+        res.check("Q23", i == 0 and "RESULT: FAIL: stopped; nothing was changed" in out
+                  and "Nothing was written: the stick and the internal disks are as they were." in out,
+                  "the reason, \"nothing was written\", then \"Enter: menu   r: reboot   p: power off\"")
+        vm.type("\n")
+        i, _ = vm.expect(MENU5, r"New password: ", timeout=60)
+        res.check("Q23", i == 0, "Enter shows the menu")
+    finally:
+        vm.stop()
+    res.check("Q23", own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
+    res.check("Q23", own_data(internal) == 0, f"internal overlay holds no writes ({own_data(internal)} bytes)")
+
+
+def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
+    """"no" at the confirm screen of the run at boot; then the console ended and started
+    again (^D at the menu: systemd restarts its getty) starts no second run."""
+    w = a.work
+    internal = overlay(f"{w}/q24-internal.qcow2", guest)
+    vm, stick = serial_vm(a, "Q24", "Q24", f"{w}/q24-base.qcow2", f"{w}/stick-base.qcow2", "bko-backup-serial", internal)
+    try:
+        type_password(vm, twice=True)
+        vm.expect(r"Type YES to go ahead: ", timeout=600)
+        vm.type("no\n")
+        i, _ = vm.expect(FAIL_SCREEN, PASS_SCREEN, MENU5, timeout=600)
+        out = vm.since(0)
+        save_out(a, "Q24", "the serial console, boot to the result screen", out)
+        res.check("Q24", i == 0 and "not confirmed; nothing was changed" in out,
+                  "\"not confirmed; nothing was changed\", then the failure's result screen")
+        vm.type("\n")
+        i, _ = vm.expect(MENU5, r"New password: ", timeout=60)
+        res.check("Q24", i == 0, "Enter shows the menu")
+        res.check("Q24", vm.wait_ssh(), "the stick answers over SSH")
+        restarts = "systemctl show -p NRestarts --value serial-getty@ttyS0.service"
+        r0 = vm.root(restarts).stdout.strip()
+        vm.type("\x04")
+        i, _ = vm.expect(MENU5, r"New password: ", timeout=120)
+        time.sleep(10)
+        later = vm.out[vm.seen:].decode(errors="replace")
+        r = vm.root(f"echo restarts=$({restarts}); echo runs=$(ls /run/backotter/stick-backup | wc -l)")
+        log(f"   NRestarts {r0} -> {r.stdout.strip()}")
+        res.check("Q24", i == 0 and "New password" not in later, "after ^D the console starts again with the menu")
+        m = re.search(r"restarts=(\d+)", r.stdout)
+        res.check("Q24", m is not None and r0.isdigit() and int(m.group(1)) > int(r0),
+                  f"systemd restarted the serial getty (NRestarts {r0} -> {m.group(1) if m else '?'})")
+        res.check("Q24", "runs=1" in r.stdout, "exactly one run in this boot")
+    finally:
+        vm.stop()
+    res.check("Q24", own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
+    res.check("Q24", own_data(internal) == 0, f"internal overlay holds no writes ({own_data(internal)} bytes)")
 
 
 def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:

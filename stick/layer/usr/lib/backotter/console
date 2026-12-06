@@ -110,9 +110,25 @@ run_restore() {
     restore_result_screen "$rc"
 }
 
+# hard_reboot, hard_poweroff: after a PASS the person takes the stick out
+# first, and after a restore bigger than RAM systemctl and systemd-shutdown
+# may no longer be in the page cache: so the kernel's own reboot or power
+# off, through /proc/sysrq-trigger, by bash builtins only (nothing read from
+# the stick).  bko-stick-restore synced the disks before it ended; "s" syncs
+# once more.  systemctl only if the trigger can't be written.
+hard_reboot() {
+    { echo s >/proc/sysrq-trigger && echo b >/proc/sysrq-trigger; } 2>/dev/null
+    systemctl reboot
+}
+hard_poweroff() {
+    { echo s >/proc/sysrq-trigger && echo o >/proc/sysrq-trigger; } 2>/dev/null
+    systemctl poweroff
+}
+
 # restore_result_screen STATUS: what next, from bko-stick-restore's exit
 # status (stick-restore-boot.md): 0 PASS, 1 refused before writing anything,
-# 2 failed after erasing began.  Its last lines, the reason, stay on screen.
+# 2 failed after erasing began, 3 restored but a check after failed.  Its
+# last lines, the reason, stay on screen.
 restore_result_screen() {
     local k
     echo
@@ -137,8 +153,8 @@ restore_result_screen() {
             echo "Take the stick out, then press Enter to start the restored system."
             read -r -p "p: power off   m: menu " k || exit 0
             case $k in
-                "") systemctl reboot; return ;;
-                p | P) systemctl poweroff; return ;;
+                "") hard_reboot; return ;;
+                p | P) hard_poweroff; return ;;
                 m | M) return ;;
             esac
         else

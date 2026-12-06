@@ -51,7 +51,8 @@ and every run is driven over SSH with --password-file in the stick's RAM.
       too, then a restore onto a blank disk, booted
   Q22 a later run from the console's menu item 5 after a rescue-entry boot
       (Q21's stick): a snapshot added; "m" on the result screen returns to the
-      menu
+      menu; then a --dry-run on tty3 (a VT): the keyboard note is the line
+      right before its password prompt (on ttyS0, in Q21, Q22 and Q24, none)
   Q23 Q6's 4 GiB stick booted from the backup entry: "the stick hasn't room",
       the password, Stop at its menu; the result screen, Enter shows the menu;
       nothing written
@@ -126,6 +127,8 @@ DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
 MENU5 = r"Choose \[1-5\]: "
 PASS_SCREEN = r"Enter: power off   r: reboot   m: menu "
+# bko-stick-backup's note before a password prompt, on a Linux VT only (stick-backup-boot.md, D5).
+KEYBOARD = "The keyboard is the US layout (type the password with it)."
 FAIL_SCREEN = r"Enter: menu   r: reboot   p: power off "
 # The stick's device, its regions the tool may write, and their hashes.
 STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
@@ -1383,7 +1386,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         save_out(a, "Q21", "the serial console, boot to the result screen", out)
         res.check("Q21", i == 0 and "RESULT: PASS" in out and DONE in out,
                   "PASS, \"Done\", then the result screen \"Enter: power off   r: reboot   m: menu\"")
-        res.check("Q21", "The keyboard is the US layout" in out, "the keyboard layout named before the password")
+        res.check("Q21", KEYBOARD not in out, "no keyboard note on ttyS0 (the far terminal sends the characters)")
         res.check("Q21", vm.wait_ssh(), "the stick answers over SSH")
         r = vm.root("echo cmdline=$(cat /proc/cmdline); echo active=$(cat /sys/class/tty/console/active); "
                     "ls -d /run/backotter/boot-backup /run/backotter/boot-backup/ended; "
@@ -1449,11 +1452,21 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         save_out(a, "Q22", "the serial console, item 5 to the result screen", out)
         res.check("Q22", i == 0 and "RESULT: PASS" in out and DONE in out, "item 5's run PASSes, then the result screen")
         res.check("Q22", "Partition 4 is there already" in out, "it adds a snapshot to partition 4")
+        res.check("Q22", KEYBOARD not in out, "no keyboard note on ttyS0")
         n1 = snapshots(vm)
         res.check("Q22", n0 >= 1 and n1 == n0 + 1, f"snapshots {n0} -> {n1}")
         vm.type("m\n")
         i, _ = vm.expect(MENU5, PASS_SCREEN, timeout=60)
         res.check("Q22", i == 0, "\"m\" returns to the menu")
+        # On a VT the note comes right before the prompt: a --dry-run with tty3 as its
+        # terminal (no one logs in there), its screen read from /dev/vcs3, then stopped.
+        r = vm.root("setsid bash -c 'exec </dev/tty3 >/dev/tty3 2>&1; exec bko-stick-backup --dry-run' & p=$!; "
+                    "for i in $(seq 120); do grep -aqF \"The backup's password:\" /dev/vcs3 2>/dev/null && break; "
+                    "sleep 1; done; tr -s ' ' </dev/vcs3; echo; kill $p; wait $p; echo stopped=$?", 300)
+        screen = r.stdout
+        k, pw = screen.find(KEYBOARD), screen.find("The backup's password:")
+        res.check("Q22", 0 <= k < pw and not screen[k + len(KEYBOARD):pw].strip(),
+                  "on tty3 (a VT) the keyboard note is the line right before the password prompt")
     finally:
         vm.stop()
 
@@ -1503,6 +1516,7 @@ def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
         save_out(a, "Q24", "the serial console, boot to the result screen", out)
         res.check("Q24", i == 0 and "not confirmed; nothing was changed" in out,
                   "\"not confirmed; nothing was changed\", then the failure's result screen")
+        res.check("Q24", KEYBOARD not in out, "no keyboard note on ttyS0")
         vm.type("\n")
         i, _ = vm.expect(MENU5, r"New password: ", timeout=60)
         res.check("Q24", i == 0, "Enter shows the menu")

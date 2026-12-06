@@ -253,6 +253,15 @@ menu() {
     PICK=$((a - 1))
 }
 
+# keyboard_note: on a Linux VT (tty1-tty63) the stick's keymap is what the
+# password is typed with, the image's US layout (stick-backup-boot.md, D5).
+# Over SSH or a serial console the far terminal sends the characters: no note.
+keyboard_note() {
+    if [[ $(tty 2>/dev/null) =~ ^/dev/tty([1-9]|[1-5][0-9]|6[0-3])$ ]]; then
+        echo "The keyboard is the US layout (type the password with it)."
+    fi
+}
+
 read_password() {   # read_password PROMPT VAR: as typed, spaces and all
     local v
     IFS= read -r -s -p "$1" v || die "no password given"
@@ -645,11 +654,13 @@ if [[ -z $PW && ($NEW_REPO == no || $DRY == no) ]]; then
     if [[ $NEW_REPO == yes ]]; then
         echo "The backup is encrypted with a password.  It's the only way into the backup:"
         echo "it's stored nowhere, so write it down and keep it away from the stick."
+        keyboard_note
         read_password "New password: " pw1
         [[ -n $pw1 ]] || die "the password is empty"
         read_password "The same again: " pw2
         [[ $pw1 == "$pw2" ]] || die "the two passwords differ"
     else
+        keyboard_note
         read_password "The backup's password: " pw1
     fi
     printf '%s' "$pw1" >"$PW"

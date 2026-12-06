@@ -19,7 +19,8 @@ stick, a script before any bko-rescue screen, a restore to prove the backup).
    - or boot a rescue entry and pick **5) Back up this PC to this stick** in
      the console's menu.  Its options (`--exclude`, `--dry-run`, ...) are for
      the shell, the menu's item **1) Shell**: run `bko-stick-backup` there.
-   It asks for the password (twice on a first run, US keyboard layout) and
+   It asks for the password (twice on a first run; on the PC's own screen
+   and keyboard the prompt names the US keyboard layout it is typed with) and
    `YES` on its confirm screen, which names the disks.
 3. On the first run the stick adds a fourth partition on the rest of itself,
    formats it btrfs, and backs up the machine's internal disks to it.  Later
@@ -370,7 +371,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q19 | Two sticks of one image: S grown by a first run alone, T not; S booted beside the ungrown T, T booted beside S, then S beside the grown T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; S's runs pass on S (two snapshots) and T's passes (no refusal: the GUIDs differ); each time /cdrom is the booted stick, `live-media=` names its partition 1's PARTUUID, and the other holds no writes |
 | Q20 | A used stick with the image written over it again, its tail over the old partition 4's first superblock (zeros added up to it if the image's tail stops short) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
 | Q21 | The GRUB entry "Back up this PC to this stick (serial console)" (picked through stick-backup-boot.md's `bko_entry` hook), a first run, everything typed on the serial console | the console starts the run at boot; password twice, `YES`, PASS, and Enter on the result screen powers the VM off; Q1's checks; exactly one run (one log dir in RAM, one on partition 4) though tty1 ran the console too, which says "The backup is running on ttyS0."; a restore from a rescue-entry boot, compared and booted |
-| Q22 | Q21's stick from the rescue entry (serial console), menu item 5 | no run at boot, the menu `[1-5]`; item 5's run PASSes and adds a snapshot; `m` returns to the menu |
+| Q22 | Q21's stick from the rescue entry (serial console), menu item 5 | no run at boot, the menu `[1-5]`; item 5's run PASSes and adds a snapshot; `m` returns to the menu; a `--dry-run` with tty3 as its terminal shows the keyboard note right before the password prompt (read from `/dev/vcs3`), and no run on ttyS0 shows it (Q21, Q22, Q24) |
 | Q23 | Q6's 4 GiB stick from the backup entry | "the stick hasn't room" at boot; at a terminal bko-stick-backup offers its folder menu, where the test picks Stop; the failure's result screen, Enter shows the menu; nothing written (overlays) |
 | Q24 | `no` at the confirm screen of the run at boot | "nothing was changed", Enter shows the menu; `^D` there ends the console and systemd restarts its getty: the menu again, no second run (one log dir); nothing written |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |

@@ -44,8 +44,7 @@ boot_backup_here() {
 run_backup() {
     local rc
     clear 2>/dev/null
-    echo "BackOtter: backing this PC up to this stick.  The keyboard is the US layout:"
-    echo "type the password with it."
+    echo "BackOtter: backing this PC up to this stick."
     echo
     "$BACKUP"
     rc=$?

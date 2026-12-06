@@ -483,7 +483,7 @@ stick-backup runs in `~/backotter-work/twostick3-wt/runs/`:
   stick's partition 1 in every boot) PASS, no failed check.
 ## Other images (survey only)
 
-Since measured, and fixed for FreeBSD, Haiku and NetBSD:
+Since measured, and fixed for FreeBSD, Haiku, NetBSD and OpenBSD:
 `ro-boot-other.md` (2026-12-06).  The survey below is as written before.
 
 None of them sets up a mount, swap, fsck or import of an internal disk.

@@ -84,6 +84,24 @@ is patched (`build.sh` fails if the stock lines it replaces aren't there):
 `rc.conf.local` also turns off sshd, smtpd, sndiod and quota checks;
 `/etc/myname` is `backotter`.
 
+### No softraid assembly at boot
+
+softraid assembles nothing at boot, so the machine's softraid chunks keep
+their metadata as they were (`docs/design/ro-boot-other.md`).  GENERIC has
+no knob for it: `sr_attach` calls `sr_boot_assembly` once, and that call
+assembled every volume on the machine's disks and rewrote each chunk's
+metadata block.  So `build.sh` makes that one call in the image's `/bsd` a
+5-byte NOP, once the kernel is final (the release's `bsd.mp`, or the one
+relinked for errata).  It reads the ELF's symbol table with od, wants exactly
+one `sr_attach` and one `sr_boot_assembly`, functions in `.text`, and exactly
+one `call` from the first to the second; then reads the kernel back (no call
+left, and `cmp` with the unpatched kernel shows only those bytes).  Anything
+else stops the build: a release that inlines the call or renames either
+function never ships unpatched.  softraid0 and bioctl stay: `bioctl -c`
+assembles a volume, or makes one, on request, as bko-holt load does for
+CRYPTO volumes (`bioctl -c C`).  A disk plugged in later isn't assembled
+either.  `refresh` refuses a parent whose `/bsd` still makes the call.
+
 ### Console
 
 OpenBSD's getty can't log in by itself, so `/etc/ttys` runs

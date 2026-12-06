@@ -18,7 +18,9 @@
 # them: each in/syspatchNN-*.tgz in turn, its files over the root's (only
 # those the root has: no X11, no comp set), its kernel objects into the
 # base's relink kit, from which GENERIC.MP is linked anew (as syspatch's
-# reorder_kernel does) whenever a patch changed the kernel.  The root stays read-only: /etc/rc is patched not to
+# reorder_kernel does) whenever a patch changed the kernel.  The kernel's
+# boot-time softraid assembly is patched out (no_boot_assembly below, and
+# docs/design/ro-boot-other.md).  The root stays read-only: /etc/rc is patched not to
 # remount it read-write nor relink the kernel, and /etc, /var, /dev, /tmp,
 # /root and /home become memory file systems at boot.
 #
@@ -45,6 +47,156 @@ in=$PWD/in                              # (stick/bsd/refresh-lib.sh's)
 kernel_version() {
     grep -a -o 'OpenBSD [0-9.]* ([A-Z.]*) #[0-9]*' "$1" | head -n 1 |
         sed 's/^OpenBSD \([0-9.]*\) (\([A-Z.]*\)) /\1 \2/'
+}
+
+# No softraid assembly at boot (docs/design/ro-boot-other.md, "OpenBSD: the
+# plan").  sr_attach (sys/dev/softraid.c) calls sr_boot_assembly once, and
+# nothing else calls it: it assembles every softraid volume on the machine's
+# disks and rewrites each chunk's metadata (its ondisk counter, device names,
+# shutdown state), which the zoo measured.  GENERIC has no knob for it, and
+# disabling softraid0 would take bioctl away, which bko-holt load needs for
+# CRYPTO volumes (bioctl -c C).  So the image's /bsd has that one call made a
+# 5-byte NOP; bioctl -c (sr_bio_ioctl) assembles and creates volumes without
+# it, and sr_disk_attach, for disks that appear later, never assembles.  The
+# patched kernel is the one that boots every time: the image can't relink it.
+# Every step is checked and the build dies on any surprise (the call inlined,
+# a function renamed, more than one call).  The ELF is read with od, awk and dd.
+SR_ATTACH=sr_attach
+SR_BOOT=sr_boot_assembly
+
+# un N FILE OFFSET COUNT: COUNT little-endian N-byte words of FILE from
+# OFFSET, in decimal (od pads with zeros), one a line.
+un() {
+    od -An -v -t "u$1" -j "$3" -N $(($4 * $1)) "$2" | awk '{ for (i = 1; i <= NF; i++) print $i + 0 }'
+}
+u4() { un 4 "$@"; }
+
+# sr_funcs KERNEL: SR_ATTACH and SR_BOOT in KERNEL, an uncompressed amd64
+# ELF64 file, a line each: "NAME OFFSET SIZE ADDR_LO ADDR_HI", the function's
+# file offset, its size and the two 32-bit halves of its address.  Dies
+# unless the symbol table names each exactly once, a function inside .text.
+sr_funcs() {
+    k=$1 t=$PWD/elf
+    rm -rf "$t"; mkdir -p "$t"
+    # \177ELF, ELFCLASS64, ELFDATA2LSB; gzip's 31 139 is a compressed kernel.
+    # shellcheck disable=SC2046
+    set -- $(un 1 "$k" 0 6)
+    [ "$*" = "127 69 76 70 2 1" ] || die "$k is not an uncompressed little-endian ELF64 file (it begins $*)"
+    # shellcheck disable=SC2046
+    set -- $(un 2 "$k" 18 1) $(u4 "$k" 40 2) $(un 2 "$k" 58 3)
+    [ "$1" = 62 ] || die "$k is not an amd64 ELF (e_machine $1)"
+    [ "$3" = 0 ] && [ "$4" = 64 ] && [ "$5" -gt 0 ] && [ "$6" -lt "$5" ] ||
+        die "$k: section headers at $2+$3<<32, $5 of $4 bytes, names in $6: not as expected"
+    shoff=$2 shnum=$5 shstrndx=$6
+    # One line a section: INDEX NAME TYPE FLAGS ADDR_LO ADDR_HI OFF_LO OFF_HI SIZE_LO SIZE_HI LINK.
+    u4 "$k" "$shoff" $((shnum * 16)) | awk '{ w[n++] = $1 }
+        END { for (s = 0; s * 16 < n; s++) { b = s * 16
+            print s, w[b], w[b+1], w[b+2], w[b+4], w[b+5], w[b+6], w[b+7], w[b+8], w[b+9], w[b+10] } }' >"$t/sh"
+    [ "$(wc -l <"$t/sh")" -eq "$shnum" ] || die "$k: short section header table"
+    # The names: NAME's string in the section-name table, appended to each line.
+    # shellcheck disable=SC2046
+    set -- $(awk -v i="$shstrndx" '$1 == i { print $7, $8, $9, $10 }' "$t/sh")
+    [ "$2" = 0 ] && [ "$4" = 0 ] || die "$k: section names past 4 GiB"
+    un 1 "$k" "$1" "$3" | awk -v F="$t/sh" '
+        { b[n++] = $1 }
+        END { while ((getline l < F) > 0) { split(l, f, " "); s = ""
+                for (p = f[2]; p < n && b[p] != 0; p++) s = s sprintf("%c", b[p])
+                print l, (s == "" ? "-" : s) } }' >"$t/shn"
+    [ "$(awk '$3 == 2' "$t/shn" | wc -l)" -eq 1 ] || die "$k: not one symbol table (stripped?)"
+    # shellcheck disable=SC2046
+    set -- $(awk '$3 == 2 { print $7, $8, $9, $10, $11 }' "$t/shn")
+    [ "$2" = 0 ] && [ "$4" = 0 ] && [ $(($3 % 24)) = 0 ] || die "$k: an odd symbol table"
+    symoff=$1 symsize=$3
+    # shellcheck disable=SC2046
+    set -- $(awk -v i="$5" '$1 == i && $3 == 3 { print $7, $8, $9, $10 }' "$t/shn")
+    [ $# = 4 ] && [ "$2" = 0 ] && [ "$4" = 0 ] || die "$k: the symbol table's strings aren't a string table"
+    # Every offset in the string table where "NAME\0" starts, for both names
+    # (the linker may share a tail, so a longer name ending in one counts
+    # too): "OFFSET NAME".  dd reads whole 64 KiB blocks from the one
+    # holding the table's start; awk counts from there.
+    bs=65536
+    dd if="$k" bs=$bs skip=$(($1 / bs)) count=$(( ($1 % bs + $3 + bs - 1) / bs )) status=none |
+        tr '\000' '\n' | LC_ALL=C awk -v base=$(($1 % bs)) -v size="$3" -v names="$SR_ATTACH $SR_BOOT" '
+        BEGIN { nn = split(names, nm, " ") }
+        { for (i = 1; i <= nn; i++) { l = length(nm[i])
+              if (length($0) >= l && substr($0, length($0) - l + 1) == nm[i]) {
+                  o = off + length($0) - l - base
+                  if (o >= 0 && o + l < size) print o, nm[i] } }
+          off += length($0) + 1 }' >"$t/names"
+    for n in $SR_ATTACH $SR_BOOT; do
+        awk -v n=$n '$2 == n' "$t/names" | grep -q . || die "$k: no symbol $n (a release that renamed it?)"
+    done
+    # The symbols with those names: NAME INFO SHNDX VALUE_LO VALUE_HI SIZE_LO SIZE_HI.
+    u4 "$k" "$symoff" $((symsize / 4)) | awk -v F="$t/names" '
+        BEGIN { while ((getline l < F) > 0) { split(l, f, " "); want[f[1]] = f[2] } }
+        { w[n++ % 6] = $1; if (n % 6 == 0 && (w[0] in want))
+            print want[w[0]], w[1] % 256, int(w[1] / 65536), w[2], w[3], w[4], w[5] }' >"$t/syms"
+    for n in $SR_ATTACH $SR_BOOT; do
+        c=$(awk -v n=$n '$1 == n' "$t/syms" | wc -l | tr -d ' ')
+        [ "$c" = 1 ] || die "$k: $c symbols named $n, not one"
+        # shellcheck disable=SC2046
+        set -- $(awk -v n=$n '$1 == n' "$t/syms")
+        [ $(($2 % 16)) = 2 ] && [ "$6" -gt 0 ] && [ "$7" = 0 ] ||
+            die "$k: $n is not a function with a size (st_info $2, size $6+$7<<32)"
+        vlo=$4 vhi=$5 size=$6
+        # shellcheck disable=SC2046
+        set -- $(awk -v i="$3" '$1 == i { print $3, $4, $5, $6, $7, $8, $9, $10, $12 }' "$t/shn")
+        [ "${9:-}" = .text ] && [ "$1" = 1 ] && [ $(($2 & 4)) = 4 ] ||
+            die "$k: $n is in section '${9:-?}' (type ${1:-?}, flags ${2:-?}), not an executable .text"
+        [ "$vhi" = "$4" ] && [ "$6" = 0 ] && [ "$8" = 0 ] && [ "$vlo" -ge "$3" ] &&
+            [ $((vlo + size)) -le $(($3 + $7)) ] ||
+            die "$k: $n at $vhi:$vlo, $size bytes, is not inside .text ($4:$3, $7 bytes)"
+        echo "$n $(($5 + vlo - $3)) $size $vlo $vhi"
+    done
+    rm -rf "$t"
+}
+
+# boot_calls KERNEL OUT: into OUT, the file offset of every 5-byte call rel32
+# (e8) in SR_ATTACH's bytes whose target is SR_BOOT, one a line.
+boot_calls() {
+    sr_funcs "$1" >"$2.funcs"
+    # shellcheck disable=SC2046
+    set -- "$1" "$2" $(awk -v n=$SR_ATTACH '$1 == n { print $2, $3, $4, $5 }' "$2.funcs") \
+        $(awk -v n=$SR_BOOT '$1 == n { print $4, $5 }' "$2.funcs")
+    [ $# = 8 ] || die "$1: can't read $SR_ATTACH and $SR_BOOT"
+    # (A call reaches 2 GiB either way: both in .text, so the same high half.)
+    [ "$6" = "$8" ] || die "$1: $SR_ATTACH and $SR_BOOT have different high halves ($6, $8)"
+    un 1 "$1" "$3" "$4" | awk -v o="$3" -v a="$5" -v b="$7" '
+        { c[n++] = $1 }
+        END { for (i = 0; i + 5 <= n; i++) if (c[i] == 232) {
+                r = c[i+1] + c[i+2] * 256 + c[i+3] * 65536 + c[i+4] * 16777216
+                if (r >= 2147483648) r -= 4294967296
+                if (a + i + 5 + r == b) print o + i } }' >"$2"
+    rm -f "$2.funcs"
+}
+
+# no_boot_assembly KERNEL: SR_ATTACH's one call to SR_BOOT in KERNEL becomes
+# the 5-byte NOP (nopl 0(%rax,%rax,1), 0f 1f 44 00 00), read back.
+no_boot_assembly() {
+    k=$1
+    cp -p "$k" "$k.stock"
+    boot_calls "$k" calls.before
+    c=$(wc -l <calls.before | tr -d ' ')
+    [ "$c" = 1 ] || die "$k: $c calls to $SR_BOOT in $SR_ATTACH, not one (inlined? a new softraid.c?)"
+    off=$(cat calls.before)
+    was=$(od -An -v -t x1 -j "$off" -N 5 "$k" | tr -s ' \n' ' ' | sed 's/^ //; s/ $//')
+    printf '\017\037\104\000\000' | dd of="$k" bs=1 seek="$off" count=5 conv=notrunc status=none ||
+        die "can't write $k"
+    boot_calls "$k" calls.after
+    [ ! -s calls.after ] || die "$k: still calls $SR_BOOT at $(tr '\n' ' ' <calls.after)after the write"
+    now=$(od -An -v -t x1 -j "$off" -N 5 "$k" | tr -s ' \n' ' ' | sed 's/^ //; s/ $//')
+    [ "$now" = "0f 1f 44 00 00" ] || die "$k: offset $off reads '$now' after the write"
+    # cmp -l: every byte that differs from the stock kernel's (1-based), and
+    # exactly those of the five that the NOP changed.
+    cmp -l "$k.stock" "$k" >cmp.out || :
+    nd=$(echo "$was" | awk '{ split("0f 1f 44 00 00", n, " "); for (i = 1; i <= 5; i++) if ($i != n[i]) c++; print c + 0 }')
+    awk -v o="$off" -v w="$nd" '$1 >= o + 1 && $1 <= o + 5 { in5++ } END { exit !(NR == w && in5 == w && w > 0) }' cmp.out ||
+        { head -n 20 cmp.out >&2; die "$k: cmp with the stock kernel shows $(wc -l <cmp.out | tr -d ' ') bytes, not the NOP's $nd at $off"; }
+    rm -f "$k.stock" calls.before calls.after cmp.out
+    # (info runs this, and its output is make-img-bsd.sh's to parse: assemble
+    # prints the line again from kernel-patch.txt, for the build log.)
+    echo "Kernel: $SR_ATTACH's call to $SR_BOOT at offset $off, $was -> $now (cmp: $nd bytes, all in it)" |
+        tee kernel-patch.txt
 }
 
 # headroom: the root's free space the headroom rule asks, in KiB: max(64 MiB,
@@ -125,6 +277,15 @@ refresh() {
     m=$(sed -n 's/.*"kernel": "\([^"]*\)".*/\1/p' in/backotter.json)
     [ -n "$k" ] && [ "$k" = "$m" ] || die "the parent's /bsd is OpenBSD '$k', its marker says '$m'"
     echo "kernel: $k, as the parent's marker says"
+    # A parent whose /bsd still assembles softraid volumes at boot predates
+    # ro-boot-other.md's OpenBSD plan: a refresh swaps binaries, not the
+    # kernel (img_inputs.py parent refuses it first, as this file is in its
+    # base digest).
+    boot_calls mnt/bsd calls.parent
+    [ ! -s calls.parent ] ||
+        die "the parent's /bsd still calls $SR_BOOT from $SR_ATTACH: build it in full (ro-boot-other.md)"
+    rm -f calls.parent
+    echo "kernel: $SR_ATTACH makes no call to $SR_BOOT"
     [ "$(cat mnt/etc/fstab)" = "$old.a / ffs ro 0 0" ] ||
         die "the parent's /etc/fstab doesn't mount the root by its DUID $old: $(cat mnt/etc/fstab)"
     # shellcheck disable=SC2046
@@ -208,6 +369,9 @@ if [ ! -f bsd ]; then
         cp in/bsd.mp bsd.new
     fi
     rm -rf kit errata/usr/share/relink
+    # The kernel is final: no softraid assembly at boot (above, and
+    # ro-boot-other.md).  bsd exists only once that is done.
+    no_boot_assembly bsd.new
     mv bsd.new bsd
 fi
 
@@ -249,6 +413,12 @@ tar -xzpf "$root/var/sysmerge/etc.tgz" -C "$root"
 # The objects for relinking the kernel and libraries at boot, which a
 # read-only root can't do; sysmerge's copies of the etc set.
 rm -rf "$root/usr/share/relink" "$root/var/sysmerge"/*
+boot_calls bsd calls.bsd
+[ ! -s calls.bsd ] && [ -s kernel-patch.txt ] ||
+    die "bsd still calls $SR_BOOT from $SR_ATTACH (at $(tr '\n' ' ' <calls.bsd)), or no kernel-patch.txt: no_boot_assembly didn't run"
+rm -f calls.bsd
+cat kernel-patch.txt
+echo "Kernel: $SR_ATTACH makes no call to $SR_BOOT, read back"
 install -o root -g wheel -m 600 bsd "$root/bsd"
 # The errata's files, where the root has them (syspatch's install_file), and
 # their records in /var/syspatch, so that syspatch -l lists them.

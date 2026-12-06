@@ -1,7 +1,9 @@
 # Booting the other images writes to no disk but the stick
 
 Status: approved by the user 2026-12-06 ("Approve as drafted").  Built and
-tested the same day for FreeBSD, Haiku and NetBSD (see "As built").
+tested the same day for FreeBSD, Haiku and NetBSD (see "As built").  OpenBSD,
+first left as an exception, was then patched too, at the user's request, and
+built and tested the same day ("OpenBSD").
 
 ro-boot.md gave the Linux image this guarantee and listed suspects for the
 others from reading their builds.  This note measures them, then proposes the
@@ -120,7 +122,8 @@ variable `raidautoconfig` to 1.
 RAIDframe.  This also ends a risk not measured here: a machine's
 `-A root` set becoming the stick's root.
 
-**OpenBSD: no fix.  This is a documented exception.**
+**OpenBSD: first no fix, then the kernel patched.**  As drafted, OpenBSD
+was a documented exception:
 
 - softraid assembles volumes at boot in the kernel, with no knob.  The only
   off switch is disabling softraid0 (`config -e`), and that takes bioctl
@@ -130,7 +133,10 @@ RAIDframe.  This also ends a risk not measured here: a machine's
 - What softraid writes is metadata only: a counter, the device names and the
   shutdown state, in one block per chunk.  No data, no rebuild, and the
   keydisk is untouched.
-- The README and ro-boot.md will say so.
+
+The user then asked for the same treatment as NetBSD's kernel: build.sh
+makes `sr_attach`'s one call to `sr_boot_assembly` a no-op in the image's
+`/bsd` ("OpenBSD" below).
 
 **DragonFly and illumos: nothing to do.**
 
@@ -159,9 +165,10 @@ RAIDframe.  This also ends a risk not measured here: a machine's
     autoconfiguration, before rc runs.
 - **OpenBSD:**
   - A kernel with softraid0 disabled: no bioctl, so no CRYPTO restores.
-  - A softraid patched to skip boot assembly: a kernel built from source,
-    with every kernel erratum reapplied from source, for a write of three
-    metadata blocks.
+  - A softraid patched in source to skip boot assembly: a kernel built
+    from source, with every kernel erratum reapplied from source.  The
+    binary patch does the same to the kernel the release and its errata
+    give.
   - Two kernels, one without softraid and one rebooted into for restores:
     too much machinery for the same three blocks.
 
@@ -171,8 +178,8 @@ RAIDframe.  This also ends a risk not measured here: a machine's
    private `BKO_IMG_DIR` on the farm.  No `images/` set changes.
 2. Run ro-boot-zoo.py `--reuse-seed` on them, bios and uefi.  A Haiku prep
    boot comes first, as above.  Every range must be unchanged on FreeBSD,
-   Haiku and NetBSD.  OpenBSD stays as measured, run again only to confirm
-   the exception.
+   Haiku and NetBSD.  (OpenBSD, then the exception, got its own tests later:
+   "OpenBSD" below.)
 3. A new Haiku case: hot-plug the USB BFS at the shell (QMP `device_add`),
    wait 60 s, check it was not mounted and holds no writes.  It runs on the
    old image too, to show what it fixes.
@@ -226,8 +233,104 @@ reused the stored seed.
 - **NetBSD:** `raidctl -c` by hand still configures the zoo's set on the
   new image.  The labels' Mod Counter went from 21 to 27: the write the user
   asked for.
-- **OpenBSD:** still the exception above.
+- **OpenBSD:** patched afterwards; see "OpenBSD" below.
 - **Where the runs are:** on Chopin, under `~/backotter-work/ro-fix-*-wt/runs/`.
+
+## OpenBSD (2026-12-06)
+
+The user asked to plan this "for consistency's sake", as NetBSD's kernel
+was patched, and approved it the same day ("Build it now").  It replaced
+the exception above; built and tested the same day ("As built" at the end
+of this section).
+
+**Where it lands.**  The patch changes only the rescue image's `/bsd`.
+
+- The build VM is a throwaway copy of openbsd8 and keeps its kernel.
+- The test guests are untouched.
+- A machine bko-holt restores gets its own kernel back from its backup;
+  load never copies the stick's.
+- The stick can't relink its kernel: rc's `reorder_kernel` and the relink
+  kit are already gone from the image.  So the patched kernel is the one
+  that boots, every time.
+
+**What softraid does** (sys/dev/softraid.c, current source):
+
+- `sr_attach` calls `sr_boot_assembly(sc)` once, and nothing else calls
+  it.  That call is the boot-time assembly the zoo measured.
+- `sr_disk_attach`, run for every disk that appears later, only tells
+  volumes already assembled about their chunks.  It never assembles one.
+  So without the boot call, a disk plugged in later isn't assembled either.
+- `bioctl -c` (`sr_bio_ioctl`, create or assemble) doesn't go through
+  `sr_boot_assembly`.  bko-holt's `bioctl -c C`, and assembling a
+  machine's volume by hand, keep working.
+
+**The change, in stick/openbsd/build.sh.**  It runs once the kernel is
+final: the release's `bsd.mp`, or the one relinked for errata.
+
+- It reads the symbol table with od, awk and dd, as on NetBSD.  The build
+  dies unless there is exactly one `sr_attach` and
+  exactly one `sr_boot_assembly`, both functions in `.text`.
+- In `sr_attach`'s bytes it finds every 5-byte `call rel32` whose target
+  is `sr_boot_assembly`.  It wants exactly one, and replaces it with the
+  5-byte NOP `0f 1f 44 00 00`.
+- It reads the kernel back: no such call left, and `cmp` with the
+  unpatched kernel shows those 5 bytes alone.
+- A release that inlines the call, renames either function or changes
+  their shape stops the build with a message.  It never silently ships an
+  unpatched kernel.
+- `refresh` refuses a parent whose `/bsd` still makes the call.
+- README: softraid assembles nothing at boot; `bioctl -c` does it on
+  request.
+
+**Tests.**
+
+1. Rebuild the OpenBSD image with img-one.sh in a private `BKO_IMG_DIR`.
+   boot-test must pass in bios and uefi.
+2. ro-boot-zoo.py `--reuse-seed --only openbsd`, bios and uefi:
+   - every range unchanged;
+   - no `not shutdown properly` or `roaming` lines;
+   - `bioctl softraid0` lists no volume.
+3. By hand on the new image, on a throwaway overlay:
+   - `bioctl -c 1` assembles the zoo's RAID1;
+   - `bioctl -c C -k` assembles its CRYPTO volume with the keydisk.
+4. bko-holt's CRYPTO restore from the new image: Test2's
+   `openbsd8-crypt+img` cell.  This proves load's `bioctl -c C` still
+   works.
+
+The boot test gets no runtime check of its own: the stick has no tool that
+reads the running kernel's code.  The zoo run proves the patch, and the
+regression guard below keeps it.
+
+**As built.**  As planned, with these details:
+
+- The ELF must be an uncompressed little-endian amd64 ELF64 with one symbol
+  table.  Both functions must have a size, lie inside an executable
+  `.text` and share the high half of their address.
+- The patch runs in `info`, on the final kernel before it becomes `bsd`.
+  Its line goes to `kernel-patch.txt`, and `assemble` prints it into the
+  build log and checks again that `bsd` makes no call before installing
+  it as `/bsd`.
+- The call was `e8 20 2c 00 00`, so `cmp` shows 3 bytes changed, all inside
+  the 5.
+- On Chopin's Linux tools the patch found the one call objdump shows.  A
+  gzip'd, stripped, renamed or already-patched kernel each stops the build
+  with a message.
+- checks.sh is unchanged.  `refresh`'s new refusal was not exercised.
+
+Proof, on Chopin.  Built by img-one.sh into a private `BKO_IMG_DIR`
+(dev.20261206, run 20261206-015143), with the kernel relinked for 31 errata.
+No `images/` set was touched.
+
+| Test | Result |
+|---|---|
+| Build log | `sr_attach's call to sr_boot_assembly at offset 15847835, e8 20 2c 00 00 -> 0f 1f 44 00 00 (cmp: 3 bytes, all in it)`; the test image's the same at 15187579 |
+| boot-test, bios and uefi | 24 ok each |
+| Zoo run 20261206-020000, `--reuse-seed` | every range unchanged in both modes; no `not shutdown properly` or `roaming` line; `bioctl softraid0` lists no volume |
+| By hand, on a throwaway overlay | `bioctl -c 1` attached the RAID1 as sd3, and `bioctl -c C -k` the CRYPTO volume as sd4.  The `roaming` lines came only then, on request |
+| CRYPTO restore from the new image | PASS: `HT_VARIANT=img ht1.sh openbsd8-crypt` (run rofixobsd), as O6's proof ran it.  Test2 has no `openbsd8-crypt+img` cell: openbsd8-crypt is a GuestTest2 guest only.  The restored volume attached with load's passphrase, the dumps agree, and the disk boots by itself |
+
+The runs are on Chopin under `~/backotter-work/ro-fix-openbsd-wt/` and
+`/bkoscratch/holttest1d/rofixobsd/`.
 
 ## Regression guard (proposed, for every image round)
 
@@ -241,8 +344,6 @@ reused the stored seed.
   mode fails when its overlays hold any write (`qemu-img map`, depth 0),
   naming the partition.  The overlay catches every write, including bytes
   rewritten unchanged, so the round needs no full sha256.
-- **OpenBSD's exception** is an allow-list: p24's three metadata blocks
-  and nothing else.  A new write anywhere still fails.
 - **Haiku's prep boot** costs a boot each round.  So the round checks
   `ro-boot-mount-server` instead, and the zoo boot catches the rest.
 - **Cost:** about a minute per round to unpack the seed, and a 4 GiB

@@ -158,6 +158,28 @@ They assume the stick and the backup drive are two disks:
   Check this, and fix it if not.
 - **README:** the procedure.
 
+Done 2026-12-06:
+
+- **First boot from mybig512 (the A100, both sticks unplugged):** the
+  unchanged `backshot1 to-stick` found one `BACKOTTER` disk, replaced its
+  own "BKO rescue" entry (Boot0005, now mybig512's ESP `8f22adcf-...`) and
+  set BootNext; casper mounted mybig512's partition 1 (`052c8a3a-...`) at
+  /cdrom, and `LABEL=mybig512` mounts from partition 4.  bs1-to-stick
+  replaces its entry each run, so entries don't pile up: the "fallback
+  entry" item above is dropped.
+- **617b2fc5:** bs1-restore's `stick_role` allows the stick being the
+  backup drive (logged, and "(the same disk)" in the summary line); still
+  refuses a stick that is the internal disk or has no disk.  The other
+  BackShot1 tools needed no change.  thinkpad.conf has no STICK_SERIAL.
+- **5d242bb0:** a test that bko-stick-backup refuses the rescue disk's
+  partition 4 before any write; no code change was needed.
+- Staged on mybig512 (the old one kept as bs1-restore.prev-20261206);
+  `backshot1 plan vanilla-3.0-20261201-162746` from the rescue disk: plan
+  only, exit 0, "internal: nvme0n1; backup drive: sda; stick: sda (the
+  same disk)".
+- Left: naming mybig512 beside the spare stick by serial (its bridge's
+  serial is generic), and make-keys / add-ssh-key.sh on mybig512.
+
 ### R7. Standard tool: `stick/make-rescue-disk.sh`
 
 `make-rescue-disk.sh DEVICE IMAGE --label LABEL [--serial SERIAL]`:

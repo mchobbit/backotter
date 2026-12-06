@@ -300,7 +300,10 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
    GRUB, which searched and found this menu on another stick, gives no
    booted disk: no `live-media=`, so bko-stick-lib refuses.  If anything
    else is missing (a CD, no GPT, probe fails), the entries boot as before,
-   without them.  `regexp`, `probe`, `part_gpt` and `test` are built into
+   without them.  A CD under BIOS is GRUB's `hd16` or higher (BIOS drive
+   0x90 and up, GRUB's own test for a CD); a pin needs `hd0` to `hd15`
+   (since 2026-12-06, "CD boots" below).  Under UEFI a CD is `cd0`, which
+   never matched.  `regexp`, `probe`, `part_gpt` and `test` are built into
    Ubuntu 26.10's signed `grubx64.efi` (read from its module list), and
    the Secure Boot boots below pass.  BIOS GRUB loads them from the ISO's
    `boot/grub/i386-pc`.  (A first version handed over to the booted disk's
@@ -313,9 +316,11 @@ Every build carried the stock ISO's identity: ISO 9660 UUID
    `conf/conf.d/backotter-live-media.conf`, which init sources before
    mountroot and which sets it from `live-media-timeout=`.  The archive
    also carries a copy of `scripts/casper` with one line changed: it
-   mounts `readlink -f` of `LIVEMEDIA`.  Mounted by the by-partuuid link,
-   /proc/self/mountinfo names /cdrom's source `/dev/disk/by-partuuid/…`,
-   and `bko-holt stick` takes the disk from that name.  The build dies
+   asks `check_dev` only when `LIVEMEDIA` exists (`[ -e ]`, since
+   2026-12-06, "CD boots" below), and mounts `readlink -f` of it.
+   Mounted by the by-partuuid link, /proc/self/mountinfo names /cdrom's
+   source `/dev/disk/by-partuuid/…`, and `bko-holt stick` takes the disk
+   from that name.  The build dies
    unless that line, the `LIVEMEDIA_TIMEOUT` test and init's conf.d loop
    are there exactly as expected.
 5. **Sticks of one IMG become distinct.**  Every stick written from the
@@ -481,6 +486,61 @@ stick-backup runs in `~/backotter-work/twostick3-wt/runs/`:
   the stick that isn't /cdrom is unplugged), Q18 and Q19 (now also S
   grown beside an ungrown T, and `live-media=` checked against the booted
   stick's partition 1 in every boot) PASS, no failed check.
+
+### CD boots (2026-12-06)
+
+The image built from a7051321 on didn't boot as a CD under BIOS: casper
+stopped with "Unable to find a medium containing a live file system",
+with or without ro-boot-zoo's disks (found by cb2da703's round test; the
+rounds above ran `cdrom-uefi`, never `cdrom`).  Two faults together:
+
+- **GRUB pinned a CD.**  A BIOS boots a CD as a drive from 0x90 up, which
+  BIOS GRUB names `hd16` or higher (and `cd0`); `,gpt1` on it reads the
+  hybrid image's GPT, so the menu gave `live-media=` partition 1's
+  PARTUUID (the GRUB test below removes it, so the name is confirmed only
+  that far).  Linux shows a CD no
+  partitions, so that device never comes.  Under UEFI a CD is `cd0`, never
+  pinned, which is why `cdrom-uefi` passed.
+- **casper never searched.**  `check_dev` starts with
+  `[ -e "$devname" ] || continue`.  Under the initrd's busybox ash a
+  `continue` in a function called inside mountroot's `while` loop (through
+  `$(find_livefs $i)`) ends find_livefs at once, before its
+  `LIVEMEDIA_TIMEOUT` test and its own search, on every try (the slim's
+  busybox 1.38.0; dash and bash go on).  So "after 30 tries casper
+  searches" held only for a device that exists: `timeout-A4-badpin` above
+  named `/dev/disk/by-partuuid/`, a directory.
+
+The fix, keeping the pin on USB, the guard and each build's identity:
+
+- PIN_CFG gives no `live-media=` under BIOS unless the booted disk is
+  `hd0` to `hd15` (GRUB treats a boot drive from 0x90 up as a CD).  A CD
+  boots as it did before the two-stick fix; bko-stick-lib, seeing no
+  `live-media=`, refuses only when another BackOtter disk is there.
+- The patched find_livefs line asks `check_dev` only when `LIVEMEDIA`
+  exists, so a pinned device that never comes (any medium) costs
+  `live-media-timeout=` tries, then casper searches by this build's UUID
+  and bko-stick-lib refuses, /cdrom not being the pinned partition.
+- Tests: checks.sh's `cd-unpinned` (a CD: no `live-media=`);
+  test_arm64_image.py's `test_live_media_that_never_comes` runs the
+  patched and the stock find_livefs under busybox with a `LIVEMEDIA` that
+  doesn't exist (HEAD's make-img.sh fails it: no try ever searches).  A
+  change to the pin or the casper patch reruns `cdrom` and `cdrom-uefi`
+  with the two-stick modes.
+
+Results, `make-img.sh --test` builds of this tree with dev.20261206's layer
+(from cb2da703's round test image), boot-modes.sh with the zoo, on Cage and
+Czerny, logs in `~/backotter-work/cdfix-wt/logs/` there:
+
+- HEAD's image (dev.20261206, Czerny `head-*`, `head-nozoo-*`): `cdrom`
+  fails with and without the zoo (`live-media=` partition 1; 60 silent
+  tries, then casper's message); `cdrom-uefi` passes, no `live-media=`.
+- The fix (Cage `fixed-20261206-063321`): `cdrom`, `cdrom-uefi`, `bios`,
+  `uefi`, `uefi-secureboot`, `uefi-2stick`, `bios-2stick` and
+  `uefi-2stick-oldmenu` all pass, no failed check, zoo ok; the CDs reach
+  login in 21-22 s, no `live-media=`.
+- The casper half alone (GRUB's CD test taken out, Czerny `norule-*`):
+  the CD gets `live-media=` and still reaches login, in 50 s (30 tries),
+  and only `cd-unpinned` fails.
 ## Other images (survey only)
 
 Since measured, and fixed for FreeBSD, Haiku, NetBSD and OpenBSD:

@@ -394,8 +394,8 @@ Proof, on the farm, every mode img-one.sh runs:
 - **Linux cdrom on the new image:** rc 1, with or without the zoo (its zoo
   verdict is ok).  casper says "Unable to find a medium containing a live
   file system".  The cause is a7051321 (GRUB's `live-media=` names the
-  stick's PARTUUID, which a CD doesn't have), not the guard.  It needs its
-  own fix before the next round.
+  stick's PARTUUID, which a CD doesn't have), not the guard.  Fixed:
+  ro-boot.md, "Two sticks", "CD boots".
 - **Cost:** 0–3 s a mode (e.g. FreeBSD bios 46 s against 44 s), and 44 KiB
   of overlays per clean mode, up to 133 MiB when an old Linux image writes.
 - **Tests:** testvm/store's unit tests (202 run, OK); img_inputs.py's lint;

@@ -31,6 +31,15 @@ stick, a script before any bko-rescue screen, a restore to prove the backup).
    Enter powers the PC off (`r` reboots, `m` shows the menu); after
    anything else Enter shows the menu, its reason still on screen above.
 
+5. To restore (docs/design/stick-restore-boot.md, since 2026-12-06):
+   boot the stick and pick **Restore this PC from this stick** at the GRUB
+   menu, or **6) Restore this PC from this stick** in the console's menu.
+   Neither is offered until the stick holds a finished backup.  It names
+   the backup it found (the last one whose read-back check passed; `o`
+   lists the others), asks for the password, and shows the disks it will
+   erase; type `ERASE`.  After PASS, take the stick out and press Enter:
+   the PC starts the restored system.
+
 Today none of this exists: the GRUB entries pass `nopersistent` so casper
 never adds a partition, stick-config.md promises nothing but BACKOTTER is
 ever written, and the stick's only offline backup, `bko-realworld-1a`,

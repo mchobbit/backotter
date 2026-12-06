@@ -83,6 +83,10 @@ aren't signed).  No first-boot resize, unlike NetBSD's own live image.
 - Disk tools are base's: gpt, dkctl, disklabel, fdisk, newfs, fsck_ffs,
   newfs_msdos, zpool/zfs (NetBSD's own ZFS, not OpenZFS, so the marker's `zfs` is
   null), lvm, raidctl, cgdconfig; and `/rescue`.
+- No RAIDframe set is configured at boot: build.sh sets the kernel's
+  `raidautoconfig` to 0, so the kernel leaves a machine's autoconfig sets and
+  their component labels alone (`docs/design/ro-boot-other.md`), and rc.conf
+  says `raidframeparity=NO`.  `raidctl -c` still configures a set by hand.
 - The marker is `/.disk/backotter.json`; its `kernel` is `uname -r` (`11.1`).
 
 ## Checks

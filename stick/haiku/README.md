@@ -100,6 +100,20 @@ What changes from the official image:
   `testvm/haiku/install.sh` copies them into the test guest (English,
   US-International: "Try Haiku"'s defaults).  Haiku has no virtual
   consoles: its desktop is the screen.
+- The stick mounts nothing by itself (`docs/design/ro-boot-other.md`):
+  `home/config/settings/mount_server` has all five of mount_server's
+  switches off (`initialMountRestore`, `initialMountAll`,
+  `initialMountAllBFS`, `autoMountAll`, `autoMountAllBFS`), so neither a
+  boot nor a disk plugged in later mounts, and so writes, a volume on
+  another disk; without the file, Haiku mounts the volumes mounted at the
+  last clean shutdown and any volume that appears, read-write, and BFS
+  replays their journals.  `build.sh` makes the file with Haiku's own
+  `BMessage` (libbe, through Python's ctypes) and reads it back with
+  `message`; the `ro-boot-mount-server` check checks it on the booted
+  stick.  Tracker's Mount menu still mounts a volume on request.  A user
+  who turns automount on in Tracker's Mount settings gets that, and the
+  stick keeps it (the file is on the stick's BFS) until it is turned off
+  again or the stick is written anew.
 - Every shell's prompt ends in `# ` (`non-packaged/data/profile.d`): every
   process on Haiku is uid 0's.
 - `rustic-bko` in `/boot/system/non-packaged/bin`, from

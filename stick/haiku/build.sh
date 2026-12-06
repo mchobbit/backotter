@@ -33,6 +33,9 @@
 # The system itself is read-only all the same (packagefs); what Haiku writes
 # is settings, logs and caches.  BackOtter's boot job (haiku/boot) forgets the
 # last boot's remote access at every boot.
+#
+# mount_server mounts nothing by itself (docs/design/ro-boot-other.md): the
+# image ships its settings with every automatic mount off (configure).
 
 set -euo pipefail
 PATH=/bin:/boot/system/bin
@@ -68,6 +71,63 @@ register() {
     printf -v "$2" %s "$dev"
 }
 mnt() { mount "$@"; mounts=("${@: -1}" "${mounts[@]}"); }
+
+# mount_server's settings (docs/design/ro-boot-other.md).  Without the file,
+# mount_server (r1beta6's src/servers/mount/AutoMounter.cpp) starts with
+# initialMountRestore and autoMountAll: at boot it mounts read-write every
+# volume its record names (mounted at the last clean shutdown), and any volume
+# that appears later (a disk plugged in, or one that enumerates late), and BFS
+# then replays a dirty journal: a write to a disk that is not the stick.  With
+# these five false, _UpdateSettingsFromMessage gives both of its modes
+# kNoVolumes, and _MountVolumes mounts nothing, whatever the record names.
+MOUNT_SWITCHES="initialMountRestore initialMountAll initialMountAllBFS autoMountAll autoMountAllBFS"
+
+# mount_server_settings FILE: the settings file, a flattened BMessage 'stng'
+# (as _ReadSettings unflattens it) holding the five switches, false, and
+# nothing else (no "info" records).  Made by Haiku's own BMessage, in libbe,
+# through Python's ctypes: the VM has no compiler, and what mount_server
+# writes itself (sent its kSetAutomounterParams, 'pmst') carries an "info"
+# record of each volume mounted in the VM.
+mount_server_settings() {
+    # shellcheck disable=SC2086
+    python3 - "$1" $MOUNT_SWITCHES <<'EOF' || die "couldn't make $1"
+import ctypes, sys
+be = ctypes.CDLL("libbe.so")
+def fn(sym, res, *args):
+    f = getattr(be, sym)
+    f.restype, f.argtypes = res, [ctypes.c_void_p, *args]
+    return f
+construct = fn("_ZN8BMessageC1Ej", None, ctypes.c_uint32)              # BMessage(uint32 what)
+add_bool = fn("_ZN8BMessage7AddBoolEPKcb", ctypes.c_int32, ctypes.c_char_p, ctypes.c_bool)
+flattened_size = fn("_ZNK8BMessage13FlattenedSizeEv", ctypes.c_ssize_t)
+flatten = fn("_ZNK8BMessage7FlattenEPcl", ctypes.c_int32, ctypes.c_char_p, ctypes.c_ssize_t)
+destruct = fn("_ZN8BMessageD1Ev", None)
+msg = ctypes.create_string_buffer(4096)     # the object itself is far smaller
+construct(msg, int.from_bytes(b"stng", "big"))
+for name in sys.argv[2:]:
+    if add_bool(msg, name.encode(), False) != 0:
+        sys.exit(f"AddBool({name}) failed")
+n = flattened_size(msg)
+buf = ctypes.create_string_buffer(max(n, 1))
+if n <= 0 or flatten(msg, buf, n) != 0:
+    sys.exit("Flatten failed")
+destruct(msg)
+with open(sys.argv[1], "wb") as f:
+    f.write(buf.raw[:n])
+EOF
+}
+
+# mount_server_check FILE WHAT: dies unless FILE, read back by Haiku's message
+# tool, is a 'stng' with exactly the five switches, each false.
+mount_server_check() {
+    local got want s
+    [ -f "$1" ] || die "$2 has no $1"
+    got=$(message "$1" 2>&1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//') || die "message $1 failed: $got"
+    want="BMessage('stng') {"
+    for s in $MOUNT_SWITCHES; do want+=$'\n'"$s = bool(false)"; done
+    want+=$'\n}'
+    [ "$got" = "$want" ] || { printf '%s\n' "$got" >&2; die "$2's $1 is not mount_server's settings with $MOUNT_SWITCHES all false"; }
+}
 
 # entry N OFFSET: a 32-bit field of MBR entry N of the official image.
 entry() { od -An -t u4 -j $((446 + 16 * ($1 - 1) + $2)) -N 4 "$iso" | tr -d ' '; }
@@ -222,6 +282,14 @@ EOF
         [ -f "/boot/home/config/settings/$f" ] || die "this VM has no ~/config/settings/$f"
         copyattr -d "/boot/home/config/settings/$f" home/config/settings/
     done
+    # mount_server mounts nothing by itself (docs/design/ro-boot-other.md;
+    # MOUNT_SWITCHES above): booting the stick, or plugging a disk into it,
+    # never mounts, and so never writes, a volume on another disk.  Tracker's
+    # Mount menu still mounts on request; a user who turns automount on in
+    # its Mount settings gets that, kept on the stick.
+    mount_server_settings home/config/settings/mount_server
+    mount_server_check home/config/settings/mount_server "the image"
+    echo "mount_server: $MOUNT_SWITCHES all false"
     # On the desktop: the console in a Terminal window.
     cat >>home/config/settings/boot/UserBootscript <<EOF
 
@@ -306,6 +374,13 @@ refresh() {
     fsck_clean "$rf_dev/0" before
     mkdir -p rf
     mnt -t bfs "$rf_dev/0" rf
+    # A parent from before docs/design/ro-boot-other.md has no mount_server
+    # settings, and a refresh changes nothing but the binaries and the marker:
+    # refused, so that it is built in full.  (img-one.sh's parent check
+    # refuses such a parent first: build.sh is a base input.)
+    [ -f rf/home/config/settings/mount_server ] ||
+        die "the parent has no home/config/settings/mount_server (built before docs/design/ro-boot-other.md): build it in full"
+    mount_server_check rf/home/config/settings/mount_server "the parent"
     # The marker's kernel is the parent's (marker.py was given it): it must
     # still be the hrev of the parent's haiku package.
     set -- rf/system/packages/haiku-r1*.hpkg

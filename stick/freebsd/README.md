@@ -79,7 +79,10 @@ What changes from the memstick:
   makes its serial entry the default; `console=` lists the screen as both
   `vidconsole` (the BIOS loader's name) and `efi` (the UEFI loader's).  A
   10-second menu, 3 for `--test`.  The memstick's "Installer" branding is
-  gone.
+  gone.  `kern.geom.raid.enable="0"` keeps graid from tasting the machine's
+  disks at boot, which would start their RAID volumes and rebuild a dirty
+  one (`../../docs/design/ro-boot-other.md`); `sysctl
+  kern.geom.raid.enable=1` and a retaste bring them back.
 - getty runs BackOtter's console (`/usr/local/lib/backotter/console`, from
   `../bsd/`) as root on `ttyv0` and the serial console (`ttyu0`-`ttyu3`, on
   whichever is the console): `gettytab` entries `backotter` and

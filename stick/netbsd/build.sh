@@ -45,6 +45,105 @@ kernel_release() {
     grep -a -o -m 1 'NetBSD [0-9][0-9A-Za-z._-]* ([A-Z0-9_]*) #' "$1" | awk '{ print $2; exit }'
 }
 
+# No RAIDframe autoconfiguration (docs/design/ro-boot-other.md, "NetBSD"):
+# GENERIC's RAID_AUTOCONFIG sets the int raidautoconfig to 1
+# (sys/dev/raidframe/rf_netbsdkintf.c), and the kernel then configures every
+# autoconfig set on the machine's disks at boot and rewrites its component
+# labels, before rc runs.  The image is built from the released sets, so the
+# variable is set to 0 in the kernel file itself.  raidctl -c still
+# configures a set by hand.  The base sets have no nm or readelf: the ELF is
+# read with od, and every step is checked.
+RAID_VAR=raidautoconfig
+
+# un N FILE OFFSET COUNT: COUNT little-endian N-byte words of FILE from
+# OFFSET, in decimal (od pads with zeros), one a line.
+un() {
+    od -An -v -t "u$1" -j "$3" -N $(($4 * $1)) "$2" | awk '{ for (i = 1; i <= NF; i++) print $i + 0 }'
+}
+u4() { un 4 "$@"; }
+
+# raid_var KERNEL: where RAID_VAR is in KERNEL, an uncompressed amd64 ELF64
+# file: "OFFSET VALUE", its file offset and the 4-byte value there.  Dies
+# unless the symbol table names it exactly once, a 4-byte object in .data.
+raid_var() {
+    k=$1 t=$top/elf
+    rm -rf "$t"; mkdir -p "$t"
+    # \177ELF, ELFCLASS64, ELFDATA2LSB; gzip's 31 139 is a compressed kernel.
+    # shellcheck disable=SC2046
+    set -- $(un 1 "$k" 0 6)
+    [ "$*" = "127 69 76 70 2 1" ] || die "$k is not an uncompressed little-endian ELF64 file (it begins $*)"
+    # shellcheck disable=SC2046
+    set -- $(un 2 "$k" 18 1) $(u4 "$k" 40 2) $(un 2 "$k" 58 3)
+    [ "$1" = 62 ] || die "$k is not an amd64 ELF (e_machine $1)"
+    [ "$3" = 0 ] && [ "$4" = 64 ] && [ "$5" -gt 0 ] && [ "$6" -lt "$5" ] ||
+        die "$k: section headers at $2+$3<<32, $5 of $4 bytes, names in $6: not as expected"
+    shoff=$2 shnum=$5 shstrndx=$6
+    # One line a section: INDEX NAME TYPE ADDR_LO ADDR_HI OFF_LO OFF_HI SIZE_LO SIZE_HI LINK.
+    u4 "$k" "$shoff" $((shnum * 16)) | awk '{ w[n++] = $1 }
+        END { for (s = 0; s * 16 < n; s++) { b = s * 16
+            print s, w[b], w[b+1], w[b+4], w[b+5], w[b+6], w[b+7], w[b+8], w[b+9], w[b+10] } }' >"$t/sh"
+    [ "$(wc -l <"$t/sh")" -eq "$shnum" ] || die "$k: short section header table"
+    # The names: NAME's string in the section-name table, appended to each line.
+    # shellcheck disable=SC2046
+    set -- $(awk -v i="$shstrndx" '$1 == i { print $6, $7, $8, $9 }' "$t/sh")
+    [ "$2" = 0 ] && [ "$4" = 0 ] || die "$k: section names past 4 GiB"
+    un 1 "$k" "$1" "$3" | awk -v F="$t/sh" '
+        { b[n++] = $1 }
+        END { while ((getline l < F) > 0) { split(l, f, " "); s = ""
+                for (p = f[2]; p < n && b[p] != 0; p++) s = s sprintf("%c", b[p])
+                print l, (s == "" ? "-" : s) } }' >"$t/shn"
+    [ "$(awk '$3 == 2' "$t/shn" | wc -l)" -eq 1 ] || die "$k: not one symbol table (stripped?)"
+    # shellcheck disable=SC2046
+    set -- $(awk '$3 == 2 { print $6, $7, $8, $9, $10 }' "$t/shn")
+    [ "$2" = 0 ] && [ "$4" = 0 ] && [ $(($3 % 24)) = 0 ] || die "$k: an odd symbol table"
+    symoff=$1 symsize=$3
+    # shellcheck disable=SC2046
+    set -- $(awk -v i="$5" '$1 == i && $3 == 3 { print $6, $7, $8, $9 }' "$t/shn")
+    [ $# = 4 ] && [ "$2" = 0 ] && [ "$4" = 0 ] || die "$k: the symbol table's strings aren't a string table"
+    # Every offset in the string table where "RAID_VAR\0" starts (the linker
+    # may share a tail, so a longer name ending in it counts too).
+    # (grep finds none: exit 1, which the check below reports.)
+    dd if="$k" ibs=1 skip="$1" count="$3" obs=64k 2>/dev/null | tr '\000' '\n' |
+        grep -a -b "$RAID_VAR\$" >"$t/hits" || true
+    awk -v n="$RAID_VAR" '{ c = index($0, ":"); print substr($0, 1, c - 1) + length($0) - c - length(n) }' \
+        "$t/hits" >"$t/names"
+    [ -s "$t/names" ] || die "$k: no symbol $RAID_VAR (a release that renamed it?)"
+    # The symbols with those names: NAME INFO SHNDX VALUE_LO VALUE_HI SIZE_LO SIZE_HI.
+    u4 "$k" "$symoff" $((symsize / 4)) | awk -v F="$t/names" '
+        BEGIN { while ((getline l < F) > 0) want[l + 0] = 1 }
+        { w[n++ % 6] = $1; if (n % 6 == 0 && (w[0] in want))
+            print w[0], w[1] % 256, int(w[1] / 65536), w[2], w[3], w[4], w[5] }' >"$t/syms"
+    [ "$(wc -l <"$t/syms")" -eq 1 ] || die "$k: $(wc -l <"$t/syms" | tr -d ' ') symbols named $RAID_VAR, not one"
+    # shellcheck disable=SC2046
+    set -- $(cat "$t/syms")
+    [ $(($2 % 16)) = 1 ] && [ "$6" = 4 ] && [ "$7" = 0 ] ||
+        die "$k: $RAID_VAR is not a 4-byte object (st_info $2, size $6+$7<<32)"
+    vlo=$4 vhi=$5
+    # shellcheck disable=SC2046
+    set -- $(awk -v i="$3" '$1 == i { print $3, $4, $5, $6, $7, $8, $9, $11 }' "$t/shn")
+    [ "$8" = .data ] && [ "$1" = 1 ] || die "$k: $RAID_VAR is in section '${8:-?}' (type ${1:-?}), not .data"
+    [ "$vhi" = "$3" ] && [ "$5" = 0 ] && [ "$7" = 0 ] && [ "$vlo" -ge "$2" ] && [ $((vlo + 4)) -le $(($2 + $6)) ] ||
+        die "$k: $RAID_VAR's address $vhi:$vlo is not inside .data ($3:$2, $6 bytes)"
+    off=$(($4 + vlo - $2))
+    echo "$off $(u4 "$k" "$off" 1)"
+    rm -rf "$t"
+}
+
+# no_raid_autoconfig KERNEL: RAID_VAR in KERNEL from 1 to 0, read back.
+no_raid_autoconfig() {
+    v=$(raid_var "$1") || exit 1
+    # shellcheck disable=SC2086
+    set -- $v "$1"
+    [ "$2" = 1 ] || die "$3: $RAID_VAR at offset $1 holds $2, not GENERIC's 1"
+    printf '\000\000\000\000' | dd of="$3" bs=1 seek="$1" count=4 conv=notrunc 2>/dev/null ||
+        die "can't write $3"
+    v=$(raid_var "$3") || exit 1
+    # shellcheck disable=SC2086
+    set -- $v "$3"
+    [ "$2" = 0 ] || die "$3: $RAID_VAR at offset $1 reads $2 after the write"
+    echo "Kernel: $RAID_VAR 1 -> 0 at offset $1"
+}
+
 info() {
     xz -dc "$in/kern-GENERIC.tar.xz" | tar -C "$top" -xf - ./netbsd
     k=$(kernel_release "$top/netbsd")
@@ -56,6 +155,9 @@ info() {
 # configure ROOT: everything the image adds or changes in the extracted sets.
 configure() {
     r=$1
+
+    # No RAIDframe autoconfiguration at boot (above, and ro-boot-other.md).
+    no_raid_autoconfig "$r/netbsd"
 
     # /dev: only MAKEDEV.  With no /dev/console, init makes /dev a tmpfs and
     # runs MAKEDEV in it, as it does on NetBSD's install media, so the
@@ -137,6 +239,7 @@ virecover=NO
 postfix=NO
 inetd=NO
 cron=NO
+raidframeparity=NO				# the kernel configures no set: ro-boot-other.md
 EOF
 
     # The console on the screen (ttyE0) and the serial port (tty00), with a
@@ -360,6 +463,14 @@ refresh() {
     m=$(sed -n 's/.*"kernel": "\([^"]*\)".*/\1/p' "$in/backotter.json")
     [ -n "$k" ] && [ "$k" = "$m" ] || die "the parent's /netbsd is NetBSD '$k', its marker says '$m'"
     echo "kernel: $k, as the parent's marker says"
+    # A parent whose kernel still autoconfigures RAIDframe sets predates
+    # ro-boot-other.md: build it in full.  (img_inputs.py parent refuses it
+    # first, as this file is in its base digest.)
+    v=$(raid_var "$top/mnt/netbsd") || exit 1
+    # shellcheck disable=SC2086
+    set -- $v
+    [ "$2" = 0 ] || die "the parent's /netbsd has $RAID_VAR $2, not 0: build it in full (ro-boot-other.md)"
+    echo "kernel: $RAID_VAR 0"
     # shellcheck disable=SC2046
     set -- $(df -k "$top/mnt" | awk 'NR == 2 { print $2 - $3 }')
     rc=0

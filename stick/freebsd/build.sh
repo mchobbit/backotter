@@ -54,6 +54,8 @@ HOME_SECTORS=131072             # 64 MiB
 BINS="restic-bko rustic-bko bko-holt"   # in /usr/local/bin
 HEADROOM_MIN_KIB=65536          # the root's free space: at least this (img-speed.md §4.2)
 in=$PWD/in                      # (refresh-lib.sh's)
+# loader.conf's line that keeps graid from tasting (see the loader below).
+GRAID_OFF='kern.geom.raid.enable="0"'
 
 cmd=${1:-}
 md= md2=
@@ -170,6 +172,11 @@ refresh)
     [ "$old" != "$new" ] || die "the new image_id's label $new is the parent's"
     mkdir -p mnt
     mount -o noatime "$dev" mnt
+    # A parent from before graid was kept from tasting is not refreshed: a
+    # refresh swaps binaries, not the loader's settings (its base digest
+    # differs anyway, so img-one.sh's C5 gives it a full build).
+    grep -qxF "$GRAID_OFF" mnt/boot/loader.conf ||
+        die "the parent's /boot/loader.conf lacks $GRAID_OFF: build in full"
     # The marker's kernel and ZFS are the parent's (marker.py was given them):
     # they must still be the parent's tree's.
     k=$(ROOT=mnt sh mnt/bin/freebsd-version -k)
@@ -313,13 +320,18 @@ EOF
 # --test images make serial primary and show the loader menu there too, as
 # the Linux image's --test makes its serial entry the default: naming
 # comconsole in console= does that.  The UEFI loader calls the screen "efi",
-# the BIOS one "vidconsole"; each skips the name it doesn't have.
+# the BIOS one "vidconsole"; each skips the name it doesn't have.  graid
+# (GEOM_RAID, in GENERIC) doesn't taste at boot: tasting started the internal
+# disks' RAID volumes and rebuilt a dirty one, writing metadata and data
+# (docs/design/ro-boot-other.md).  `sysctl kern.geom.raid.enable=1` and a
+# retaste bring them back for a user who wants one.
 {
     echo '# BackOtter rescue stick.'
     echo 'vfs.mountroot.timeout="10"'
     echo 'kernels_autodetect="NO"'
     echo 'boot_multicons="YES"'
     echo 'hint.uart.0.baud="115200"'
+    echo "$GRAID_OFF"
     if [ "${TEST:-0}" = 1 ]; then
         echo 'autoboot_delay="3"'
         echo 'comconsole_speed="115200"'
@@ -328,6 +340,7 @@ EOF
         echo 'autoboot_delay="10"'
     fi
 } >root/boot/loader.conf
+grep -qxF "$GRAID_OFF" root/boot/loader.conf || die "root/boot/loader.conf lacks $GRAID_OFF"
 
 # BackOtter's console on ttyv0 and the serial console, logged in as root
 # by getty itself, as agetty --autologin --login-program does on Linux; ttyv1

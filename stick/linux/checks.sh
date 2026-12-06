@@ -36,6 +36,9 @@ check ro-boot-initrd 'n=$(grep -acF "[ \"\${1}\" = iso9660 ]" /cdrom/casper/init
 # Each build's own casper UUID (docs/design/ro-boot.md, "Two sticks"): the
 # medium's and the initrd's are the marker's image_id.
 check casper-identity 'i=$(python3 -c "import json; print(json.load(open(\"/cdrom/.disk/backotter.json\"))[\"image_id\"])"); c=$(cat /cdrom/.disk/casper-uuid*); n=$(grep -acF "$i" /cdrom/casper/initrd); echo "image $i, .disk/casper-uuid* $c, in the initrd $n time(s)"; test "$c" = "$i" && test "$n" = 1'
+# A CD gets no live-media= (docs/design/ro-boot.md, "Two sticks"): Linux shows
+# a CD no partitions, so a pin would name one that never comes.
+check cd-unpinned 's=$(findmnt -nro SOURCE /cdrom); p=$(tr " " "\n" </proc/cmdline | grep "^live-media="); case $s in /dev/sr*) echo "CD $s, ${p:-no live-media=}"; test -z "$p" ;; *) echo "not a CD: $s" ;; esac'
 check wait-online-masked 'test "$(systemctl is-enabled systemd-networkd-wait-online.service 2>/dev/null)" = masked'
 check cloud-init-off 'test -e /etc/cloud/cloud-init.disabled'
 check cdrom-source-gone 'test ! -e /etc/apt/sources.list.d/cdrom.sources'

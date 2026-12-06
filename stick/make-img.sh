@@ -39,7 +39,7 @@
 #     initrd's conf/uuid.conf), GPT disk GUID (the image_id too) and ISO 9660
 #     UUID (the build time); the EFI partition gets a boot/grub/grub.cfg that
 #     roots GRUB on its own stick; and the menu passes casper the partition
-#     GRUB rooted on, that stick's partition 1 (live-media=)
+#     GRUB rooted on, that stick's partition 1 (live-media=; none on a CD)
 # The boot setup (BIOS and UEFI El Torito images, hybrid MBR/GPT, the appended
 # EFI partition) is replayed from SOURCE_ISO, so the signed shim and GRUB
 # still boot with Secure Boot on.  The EFI partition's only change is that
@@ -175,7 +175,8 @@ image_id=$(python3 "$(dirname "$0")/marker.py" --platform "$PLATFORM" --base-os 
 #     search), and if so gives casper live-media= with the PARTUUID of the
 #     partition it rooted on, and live-media-timeout=, both read by casper's
 #     find_livefs.  An older stick's GRUB that found this menu on another
-#     stick gets no live-media=, and bko-stick-lib refuses;
+#     stick gets no live-media=, and bko-stick-lib refuses.  Nor does a CD
+#     (under BIOS GRUB's hd16 and up), whose partitions Linux never shows;
 #   - each build has its own casper UUID and GPT disk GUID: the image_id.
 #     Sticks written from one IMG share their PARTUUIDs until
 #     bko-stick-backup's first run gives the stick new ones (sgdisk -G).
@@ -192,8 +193,8 @@ IFS= read -r -d '' PIN_CFG <<'EOF' || true
 # on that disk, casper is told the GPT partition GRUB rooted on (or, rooted
 # on the whole disk, partition 1 if that holds this image), which it mounts
 # at /cdrom.  Otherwise (an older stick's GRUB, which searched every disk and
-# found this menu on another stick): no live-media=, so that bko-stick-lib
-# can tell the system may be running from either.
+# found this menu on another stick, or a CD): no live-media=, so that
+# bko-stick-lib can tell the system may be running from either.
 insmod regexp
 insmod probe
 insmod part_gpt
@@ -210,6 +211,14 @@ fi
 regexp --set=1:bko_root_disk '^([^,]+)' "$root"
 if [ -z "$bko_disk" -a "$grub_platform" = "pc" ]; then
     set bko_disk="$bko_root_disk"
+fi
+# A CD under BIOS: GRUB names a boot drive from 0x90 up hd16 or more (and
+# cd0), and Linux sees no partitions on a CD, so live-media= would name one
+# that never comes.  (Under UEFI a CD is cd0, which the tests below skip.)
+if [ "$grub_platform" = "pc" ]; then
+    if ! regexp '^hd([0-9]|1[0-5])$' "$bko_disk"; then
+        set bko_disk=
+    fi
 fi
 if [ -n "$bko_disk" -a "$bko_disk" = "$bko_root_disk" ]; then
     if regexp '^hd[0-9]+,gpt[0-9]+$' "$root"; then

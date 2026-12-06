@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# BackOtter rescue stick: what bko-realworld-1a and bko-stick-backup share.
+# BackOtter rescue stick: what bko-realworld-1a, bko-stick-backup and
+# bko-stick-restore share.
 #
 # Sourced, never run.  The caller sets, before using these:
 #   LOG      the run's log file (/dev/null until there is one)
@@ -11,7 +12,7 @@
 # and gets STICK, CONFIG_DEV (find_stick), INTERNAL and EXTERNALS (find_disks),
 # ROOTS (find_roots).
 #
-# Both tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
+# The tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
 # stick_lock first, before any mount, and holds it until it exits; its EXIT
 # trap unmounts them only once it has checked they were free (OWN_MNT=yes).
 #
@@ -22,15 +23,17 @@ INTERNAL=() EXTERNALS=() ROOTS=()
 STICK= CONFIG_DEV= OWN_MNT=no
 LIB=$(readlink -f "${BASH_SOURCE[0]}")
 
-# stick_lock NAME: one lock for bko-realworld-1a and bko-stick-backup, held
-# (by an open file) until the process exits, so a crashed run leaves none.
-# Run it before the EXIT trap is set: a refused run must unmount nothing.
+# stick_lock NAME [STATUS]: one lock for bko-realworld-1a, bko-stick-backup
+# and bko-stick-restore, held (by an open file) until the process exits, so a
+# crashed run leaves none.  A refusal exits with STATUS (default 2).  Run it
+# before the EXIT trap is set: a refused run must unmount nothing.
 stick_lock() {
+    local rc=${2:-2}
     mkdir -p -m 700 "$RUN"
-    exec {STICK_LOCK_FD}>>"$RUN/stick.lock" || { echo "$1: can't open $RUN/stick.lock" >&2; exit 2; }
+    exec {STICK_LOCK_FD}>>"$RUN/stick.lock" || { echo "$1: can't open $RUN/stick.lock" >&2; exit "$rc"; }
     if ! flock -n "$STICK_LOCK_FD"; then
-        echo "$1: another run of bko-stick-backup or bko-realworld-1a is going ($(cat "$RUN/stick.lock.owner" 2>/dev/null || echo unknown)); wait for it to end" >&2
-        exit 2
+        echo "$1: another run of bko-stick-backup, bko-stick-restore or bko-realworld-1a is going ($(cat "$RUN/stick.lock.owner" 2>/dev/null || echo unknown)); wait for it to end" >&2
+        exit "$rc"
     fi
     echo "$1, pid $$, since $(date -u +%H:%M:%S) UTC" >"$RUN/stick.lock.owner"
 }
@@ -74,6 +77,64 @@ find_stick() {
     CONFIG_DEV=$(lsblk -lnpo NAME,LABEL "/dev/$STICK" | awk '$2 == "BACKOTTER" { print $1; exit }')
     [[ -n $CONFIG_DEV ]] || die "the stick has no BACKOTTER partition"
     one_stick "$medium"
+}
+
+# The partition of the stick with number N, as the kernel knows it.
+part_dev() {
+    local f
+    for f in /sys/class/block/"$STICK"/*/partition; do
+        [[ -r $f && $(<"$f") == "$1" ]] || continue
+        f=${f%/partition}
+        echo "/dev/${f##*/}"
+        return 0
+    done
+    return 1
+}
+
+json_get() {    # json_get FILE KEY: the value, empty for null or none
+    python3 -c 'import json, sys
+v = json.load(open(sys.argv[1])).get(sys.argv[2])
+print("" if v is None else v)' "$1" "$2"
+}
+
+hsize() { awk -v b="$1" 'BEGIN { if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
+
+# menu DEFAULT OPTION...: numbered; sets PICK to the chosen index from 0.
+# Anything but a number on the list stops the run: nothing was changed.
+menu() {
+    local def=$1 i a
+    shift
+    for ((i = 1; i <= $#; i++)); do echo "  $i. ${!i}"; done | tee -a "$LOG"
+    read -r -p "Choose 1-$#${def:+ [$def]}: " a || die "no answer"
+    say "answer: $a"
+    [[ -z $a && -n $def ]] && a=$def
+    [[ $a =~ ^[0-9]+$ && $a -ge 1 && $a -le $# ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
+    PICK=$((a - 1))
+}
+
+# confirm_word PROMPT WORD: goes on only if the answer is WORD exactly;
+# anything else stops the run, nothing changed.
+confirm_word() {
+    local answer
+    read -r -p "$1" answer || die "no answer"
+    say "answer: $answer"
+    [[ $answer == "$2" ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
+}
+
+# keyboard_note: on a Linux VT (tty1-tty63) the stick's keymap is what the
+# password is typed with, the image's US layout (stick-backup-boot.md, D5).
+# Over SSH or a serial console the far terminal sends the characters: no note.
+keyboard_note() {
+    if [[ $(tty 2>/dev/null) =~ ^/dev/tty([1-9]|[1-5][0-9]|6[0-3])$ ]]; then
+        echo "The keyboard is the US layout (type the password with it)."
+    fi
+}
+
+read_password() {   # read_password PROMPT VAR: as typed, spaces and all
+    local v
+    IFS= read -r -s -p "$1" v || die "no password given"
+    echo >&2
+    printf -v "$2" '%s' "$v"
 }
 
 # disk_words DEV: how the user tells a disk apart, for "unplug ...".
@@ -380,3 +441,234 @@ chroot_dump() {     # chroot_dump OUTPUT
 # variable, not the flag: an older rustic-bko ignores it.
 export RUSTIC_STRICT_EXIT=true
 rlog() { echo --log-level-logfile debug --log-file "$RUN/log/$1.log"; }
+
+# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR: the restored
+# TREE against the snapshot, by metadata only (stick-restore-boot.md, D8):
+# each entry's name, type (a link's target, a device's number), a file's
+# size, mode, owner and group (as numbers) and mtime.  Not the content:
+# decrypting it authenticated every blob the restore wrote.
+#
+# Why not `rustic-bko diff`: its --metadata compares whole nodes (inode,
+# ctime, atime, link count, device id: no restored file can match those),
+# and without it it reads every file's content again; --no-content compares
+# no sizes.  So both sides come from `rustic-bko ls --json --long`, the
+# snapshot's (--recursive) and the local tree's, read the same way the
+# backup read the disk, and are joined here in rustic's own path order.
+#
+# Expected, and listed as such: what the snapshot has that a restore never
+# makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
+# to its 2 s; a FAT root's times, which it doesn't keep; bko-holt's own log
+# (/var/log/bko-holt); and what is mounted over TREE that isn't a block
+# device's (a bind of the rescue system's /dev, /proc, ...).  Anything else
+# is unexpected.  Writes OUTDIR/compare-unexpected.txt and
+# compare-expected.txt, a line each, and prints the totals.  Returns 0 when
+# nothing is unexpected, 1 when something is, 2 when it couldn't compare.
+meta_compare() {
+    local repo=$1 pw=$2 snap=$3 tree=${4%/} out=$5
+    # None when TREE isn't a mount point; then nothing is mounted over it.
+    findmnt -R -nro TARGET,FSTYPE,SOURCE "$tree" >"$out/compare-mounts.txt" 2>>"$LOG" || : >"$out/compare-mounts.txt"
+    python3 -c '
+import calendar, io, json, re, subprocess, sys
+
+rustic, repo, pw, snap, tree, out = sys.argv[1:7]
+FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
+LOG_DIR = "var/log/bko-holt"
+CAP = 20000
+
+def unescape(s):
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+def rel_of(target):
+    if target == tree:
+        return ""
+    return target[len(tree) + 1:] if target.startswith(tree + "/") else None
+
+fat, virtual = [], {}
+for line in open(out + "/compare-mounts.txt"):
+    f = line.split()
+    if len(f) < 3:
+        continue
+    t, fs, src = unescape(f[0]), f[1], unescape(f[2])
+    r = rel_of(t)
+    if r is None or r == "":
+        continue
+    if fs in FAT:
+        fat.append(r)
+    elif not src.startswith("/dev/"):
+        virtual[r] = fs
+
+def under(r, roots):
+    return any(r == x or r.startswith(x + "/") for x in roots)
+
+def below(r, roots):
+    return any(r.startswith(x + "/") for x in roots)
+
+def entries(cmd, errfile):
+    with open(errfile, "w") as err:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+    r = io.TextIOWrapper(p.stdout, encoding="utf-8", errors="surrogateescape")
+    dec = json.JSONDecoder()
+    buf, pos, eof, state = "", 0, False, "start"
+    while True:
+        while pos < len(buf) and buf[pos] in " \t\r\n":
+            pos += 1
+        if pos >= len(buf):
+            if eof:
+                break
+            chunk = r.read(1 << 20)
+            eof = not chunk
+            buf, pos = buf[pos:] + chunk, 0
+            continue
+        c = buf[pos]
+        if state == "start":
+            if c != "[":
+                raise ValueError("%s: not a JSON list" % cmd[-1])
+            pos, state = pos + 1, "list"
+        elif state == "end":
+            raise ValueError("%s: something after the list" % cmd[-1])
+        elif c == "]":
+            pos, state = pos + 1, "end"
+        elif c == ",":
+            pos += 1
+        else:
+            try:
+                obj, end = dec.raw_decode(buf, pos)
+            except ValueError:
+                if eof:
+                    raise
+                chunk = r.read(1 << 20)
+                eof = not chunk
+                buf, pos = buf[pos:] + chunk, 0
+                continue
+            pos = end
+            yield obj
+    rc = p.wait()
+    if rc != 0 or state != "end":
+        raise RuntimeError("rustic-bko ls %s: exit %d (%s)" % (cmd[-1], rc, errfile))
+
+TS = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:?\d\d)?$")
+
+def ns(s):
+    m = TS.match(s or "")
+    if not m:
+        return s
+    y, mo, d, h, mi, se, frac, tz = m.groups()
+    t = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se)))
+    if tz and tz != "Z":
+        z = tz[1:].replace(":", "")
+        t -= (1 if tz[0] == "+" else -1) * (int(z[:2]) * 3600 + int(z[2:]) * 60)
+    return t * 10**9 + int((frac or "0").ljust(9, "0"))
+
+def node(e):
+    kind = (e.get("type"), e.get("linktarget"), e.get("linktarget_raw"), e.get("device"))
+    return {"kind": kind, "size": e.get("size", 0) if e.get("type") == "file" else None,
+            "mode": e.get("mode"), "uid": e.get("uid"), "gid": e.get("gid"), "mtime": ns(e.get("mtime")),
+            "mtime_text": e.get("mtime")}
+
+def shown(k, v, w):
+    """A mode as its permission bits when those differ, else whole, in hex."""
+    if k == "mode" and isinstance(v, int) and isinstance(w, int):
+        return ("%03o" % (v & 0o777), "%03o" % (w & 0o777)) if (v ^ w) & 0o777 else ("0x%x" % v, "0x%x" % w)
+    return v, w
+
+def key(r):
+    return tuple(c.encode("utf-8", "surrogateescape") for c in r.split("/"))
+
+base = ["--no-progress", "--no-cache", "-r", repo, "--password-file", pw]
+snap_side = ((e["path"], e) for e in entries([rustic] + base + ["ls", "--json", "--long", "--recursive", snap], out + "/compare-ls-snapshot.err"))
+
+def local():
+    for e in entries([rustic] + base + ["ls", "--json", "--long", tree], out + "/compare-ls-tree.err"):
+        r = rel_of(e["path"])
+        if r:
+            yield r, e
+
+unexpected, expected, n = [], [], 0
+reasons = {}
+
+def note(lst, r, what):
+    if lst is expected:
+        reasons[what.split(":")[0]] = reasons.get(what.split(":")[0], 0) + 1
+    lst.append("%s: %s" % (r, what))
+
+def compare(r, s, l):
+    global n
+    n += 1
+    if below(r, virtual):
+        return
+    if r in virtual:
+        note(expected, r, "mounted over (%s), not the restored system" % virtual[r])
+        return
+    if under(r, [LOG_DIR]):
+        if s is None or l is None or s != l:
+            note(expected, r, "bko-holt load: its own log")
+        return
+    if l is None:
+        if s["kind"][0] == "socket":
+            note(expected, r, "a socket: a restore never makes one")
+        else:
+            note(unexpected, r, "in the backup, not restored (%s)" % s["kind"][0])
+        return
+    if s is None:
+        note(unexpected, r, "restored, not in the backup (%s)" % l["kind"][0])
+        return
+    onfat = under(r, fat)
+    diffs, fatdiffs = [], []
+    if s["kind"] != l["kind"]:
+        diffs.append("type %s, restored %s" % (s["kind"], l["kind"]))
+    if s["size"] != l["size"]:
+        diffs.append("size %s, restored %s" % (s["size"], l["size"]))
+    for k in ("mode", "uid", "gid"):
+        if s[k] != l[k]:
+            (fatdiffs if onfat else diffs).append("%s %s, restored %s" % ((k,) + shown(k, s[k], l[k])))
+    if s["mtime"] != l["mtime"]:
+        w = "mtime %s, restored %s" % (s["mtime_text"], l["mtime_text"])
+        if onfat and r in fat:
+            fatdiffs.append(w + " (a FAT root keeps no times)")
+        elif onfat and isinstance(s["mtime"], int) and isinstance(l["mtime"], int) and abs(s["mtime"] - l["mtime"]) <= 2 * 10**9:
+            fatdiffs.append(w)
+        else:
+            diffs.append(w)
+    if diffs:
+        note(unexpected, r, "; ".join(diffs + fatdiffs))
+    elif fatdiffs:
+        note(expected, r, "FAT keeps no Unix owners or modes, and mtimes to 2 s: " + "; ".join(fatdiffs))
+
+try:
+    local_side = local()
+    a, b = next(snap_side, None), next(local_side, None)
+    left_s, left_l = {}, {}
+    while a is not None or b is not None:
+        if b is None or (a is not None and key(a[0]) < key(b[0])):
+            left_s[a[0]] = node(a[1])
+            a = next(snap_side, None)
+        elif a is None or key(b[0]) < key(a[0]):
+            left_l[b[0]] = node(b[1])
+            b = next(local_side, None)
+        else:
+            compare(a[0], node(a[1]), node(b[1]))
+            a, b = next(snap_side, None), next(local_side, None)
+    # Both sides come in the same order, rustic diff relies on it; anything
+    # left on one side is matched again by name here, in case it did not.
+    for r in sorted(set(left_s) | set(left_l), key=key):
+        compare(r, left_s.get(r), left_l.get(r))
+except Exception as e:
+    print("the compare could not run: %s" % e)
+    sys.exit(2)
+
+for name, lst in (("unexpected", unexpected), ("expected", expected)):
+    with open("%s/compare-%s.txt" % (out, name), "w", encoding="utf-8", errors="surrogateescape") as f:
+        for line in lst[:CAP]:
+            f.write(line + "\n")
+        if len(lst) > CAP:
+            f.write("... and %d more\n" % (len(lst) - CAP))
+print("compared %d entries: %d unexpected differences, %d expected" % (n, len(unexpected), len(expected)))
+for what, k in sorted(reasons.items()):
+    print("  expected: %d x %s" % (k, what))
+for line in unexpected[:20]:
+    print("  UNEXPECTED: " + line)
+if len(unexpected) > 20:
+    print("  ... and %d more (compare-unexpected.txt)" % (len(unexpected) - 20))
+sys.exit(1 if unexpected else 0)
+' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out"
+}

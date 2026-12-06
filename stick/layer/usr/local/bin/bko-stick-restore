@@ -1,0 +1,684 @@
+#!/bin/bash
+# BackOtter rescue stick: restore this machine from the backup on the stick.
+#
+# Usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID]
+#                          [--map SRC=DEV]... [--dry-run]
+#        (as root: from the stick's shell, menu item 6 or the GRUB entry;
+#        docs/design/stick-restore-boot.md)
+#
+# The restore half of bko-stick-backup.  It finds this machine's backup on the
+# stick's partition 4 (BKOBACKUP) by the serials of the disks it was made on,
+# opens it with the backup's password, shows the disks it will erase, and
+# after ERASE runs bko-holt load as README.txt does: the restore, then the
+# boot loader.  Then it compares the restored files with the backup by their
+# metadata (names, types, sizes, modes, owners, mtimes).
+#
+#   --password-file FILE  the backup's password, from a file in RAM (tmpfs):
+#                         for test benches.  Without it the password is typed,
+#                         3 tries
+#   --machine ID          restore the folder backups/machines/ID, instead of
+#                         the one made on this PC's disks (or the list)
+#   --snapshot ID         restore this snapshot (its ID, or the start of it),
+#                         instead of the newest (or the question)
+#   --map SRC=DEV         the backup's disk SRC (its name in layout.json) goes
+#                         onto the internal disk DEV (sdb or /dev/sdb), instead
+#                         of the disk with its serial (or the question): for a
+#                         new disk.  One for each such disk
+#   --dry-run             every check, the plan and the confirm screen, then
+#                         stops: nothing is written
+#
+# The questions, each a line read from standard input, in this order, and
+# only when needed: which machine (several backups, or none made on this
+# PC's disks); the password; the newest backup or an older one (o); for each
+# disk of the backup that isn't here, which disk takes it; ERASE.
+#
+# Nothing is written to any disk before ERASE.  Before it the internal disks
+# are only read: a partition whose OS it names is mounted read-only, without
+# replaying a journal.  Partition 4 is mounted read-only and never written.
+# The log stays in RAM, in /run/backotter/stick-restore/<UTC stamp>/ (run.log,
+# plan.txt, the compare's lists, RESULT), and on the restored system where
+# bko-holt load writes it (/var/log/bko-holt).
+#
+# Exit status: 0 PASS (or a dry run's end); 1 refused or stopped before
+# anything was written; 2 failed after erasing began: the disks won't start
+# as they are.
+
+set -uo pipefail
+export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+CFG=/mnt/bko-config TGT=/mnt/bko-target
+RUN=/run/backotter BIN=$RUN/bin STAMP=$(date -u +%Y%m%d-%H%M%S)
+HERE=$RUN/stick-restore
+WORK=$HERE/$STAMP BK=$HERE/bk PROBE=$HERE/probe PWF=$HERE/pw
+LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-restore
+NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json FIT_PCT=50
+PW= PW_OURS=no DRY=no ERASING=no BK_MNT=no LOADED=no
+OPT_MACHINE= OPT_SNAP=
+MID= MDIR= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
+FIT=no ONLY_DISK=no
+SRCS=() TARGETS=() OTHER=() LOAD=()
+declare -A OPT_MAP=()
+
+usage() { echo "usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--dry-run]" >&2; exit 1; }
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
+        --machine) [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._-]{1,64}$ && $2 != .* ]] || usage; OPT_MACHINE=$2; shift 2 ;;
+        --snapshot) [[ $# -ge 2 && $2 =~ ^[0-9a-f]{1,64}$ ]] || usage; OPT_SNAP=$2; shift 2 ;;
+        --map)
+            [[ $# -ge 2 && $2 == ?*=?* ]] || usage
+            OPT_MAP[${2%%=*}]=${2#*=}
+            shift 2
+            ;;
+        --dry-run) DRY=yes; shift ;;
+        -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) usage ;;
+    esac
+done
+
+# shellcheck source=bko-stick-lib
+. "$(dirname "$(readlink -f "$0")")/bko-stick-lib" || { echo "bko-stick-restore: no bko-stick-lib beside it" >&2; exit 1; }
+
+# The lib's say and run, with tee -p: once erasing has begun, a terminal that
+# goes away (a hangup, an SSH drop) must not take the log, or load, with it.
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -p -a "$LOG"; }
+run() {
+    say "\$ $*"
+    local t0=$SECONDS rc
+    "$@" 2>&1 | tee -p -a "$LOG"
+    rc=${PIPESTATUS[0]}
+    say "  exit $rc after $((SECONDS - t0)) s"
+    return "$rc"
+}
+
+nobackup() { die "This stick holds no backups: $*"; }
+
+targets_text() { local t o=; for t in "${TARGETS[@]}"; do o+="${o:+ }/dev/$t"; done; echo "${o:-none}"; }
+
+# 20261206-135612 -> 2026-12-06 13:56 UTC
+stamp_text() { sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2}).*/\1-\2-\3 \4:\5 UTC/' <<<"$1"; }
+
+# layout_info LAYOUT: "host<TAB>os", then a line per disk load would make
+# (one with a partition table or content: holt/src/load/layout.rs's "used"):
+# "name<TAB>bytes<TAB>serial<TAB>model", serial and model "-" when none.
+layout_info() {
+    python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+def t(v):
+    v = str(v).strip() if v is not None else ""
+    return " ".join(v.split()) or "-"
+print(t((d.get("host") or {}).get("hostname")) + "\t" + t((d.get("os") or {}).get("pretty_name")))
+for k in (d.get("storage") or {}).get("disks") or []:
+    if k.get("partition_table") is None and k.get("content") is None:
+        continue
+    print("\t".join([t(k.get("name")), str(k.get("size_bytes") or 0), t(k.get("serial")), t(k.get("model"))]))' "$1"
+}
+
+# serials_of DISK: every serial this disk goes by, one a line, as bko-holt
+# reads them (holt/src/disksel.rs): the device's, a virtio disk's own, udev's.
+serials_of() {
+    {
+        lsblk -dno SERIAL "/dev/$1" 2>/dev/null
+        cat "/sys/block/$1/serial" "/sys/block/$1/device/serial" 2>/dev/null
+        udevadm info --query=property --name="/dev/$1" 2>/dev/null | sed -n 's/^ID_SERIAL\(_SHORT\)\{0,1\}=//p'
+    } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort -u
+}
+
+# serial_disk SERIAL: the internal disk with that serial, if any.
+serial_disk() {
+    local d
+    for d in "${INTERNAL[@]}"; do
+        serials_of "$d" | grep -qxF -- "$1" && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+# matches LAYOUT: true if every disk LAYOUT names is an internal disk here,
+# by its serial (stick-restore-boot.md, step 3).
+matches() {
+    local name bytes serial model n=0
+    while IFS=$'\t' read -r name bytes serial model; do
+        n=$((n + 1))
+        [[ $serial != - ]] && serial_disk "$serial" >/dev/null || return 1
+    done < <(layout_info "$1" | tail -n +2)
+    [[ $n -gt 0 ]]
+}
+
+# src_words NAME BYTES SERIAL MODEL: a disk of a backup's layout, for people:
+# "nvme0n1 (512.0 GiB, Samsung SSD 980, serial S123)".
+src_words() {
+    local t
+    t="$1 ($(hsize "$2")"
+    [[ $4 == - ]] || t+=", $4"
+    [[ $3 == - ]] && t+=", no serial" || t+=", serial $3"
+    echo "$t)"
+}
+
+# machine_rest ID: "newest backup DATE; disks: ..."
+machine_rest() {
+    local d=$BK/backups/machines/$1 last disks= name bytes serial model
+    while IFS=$'\t' read -r name bytes serial model; do
+        disks+="${disks:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
+    done < <(layout_info "$d/layout.json" | tail -n +2)
+    last=$(sed -n 's/^Last backup: *\([0-9-]*\).*/\1/p' "$d/README.txt" | head -n 1)
+    echo "newest backup ${last:+$(stamp_text "$last")}${last:-unknown}; disks: ${disks:-none}"
+}
+
+# machine_text ID: "host, OS, newest backup DATE; disks: ..." for the list.
+machine_text() {
+    local host os
+    IFS=$'\t' read -r host os < <(layout_info "$BK/backups/machines/$1/layout.json")
+    echo "$host, $os, $(machine_rest "$1")"
+}
+
+# os_release_name ROOT: PRETTY_NAME of the system whose root is mounted at
+# ROOT, read as text (never sourced: it is the disk's, not ours).
+os_release_name() {
+    local f p t
+    for f in etc/os-release usr/lib/os-release; do
+        p=$1/$f
+        if [[ -L $p ]]; then
+            t=$(readlink "$p")
+            [[ $t == /* ]] && p=$1$t
+        fi
+        [[ -f $p ]] || continue
+        sed -n 's/^PRETTY_NAME=//p' "$p" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+        return 0
+    done
+    return 1
+}
+
+# os_of PARTITION: the OS on it, if it is a root filesystem that can be
+# mounted read-only without replaying a journal (ro_opts; docs/design/
+# ro-boot.md).  A partition mounted already is left alone.
+os_of() {
+    local fs o name= r
+    fs=$(blkid -p -s TYPE -o value "$1" 2>/dev/null)
+    case $fs in
+        ext2 | ext3 | ext4 | xfs) o=$(ro_opts "$fs") ;;
+        btrfs) o=ro,rescue=nologreplay ;;
+        *) return 1 ;;
+    esac
+    ! findmnt -rn -S "$1" >/dev/null || return 1
+    mount -t "$fs" -o "$o,nodev,nosuid,noexec" "$1" "$PROBE" 2>>"$LOG" || return 1
+    for r in "$PROBE" "$PROBE/@"; do
+        name=$(os_release_name "$r") && [[ -n $name ]] && break
+    done
+    umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
+    [[ -n $name ]] && echo "$name"
+}
+
+# open_repo: the snapshots, into $WORK/snapshots.json.  On a failure WHY is
+# "wrong" (the password doesn't open it) or rustic-bko's own words.
+open_repo() {
+    local rc
+    "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache $(rlog restore-open) \
+        snapshots --json >"$WORK/snapshots.json" 2>"$WORK/snapshots.err"
+    rc=$?
+    cat "$WORK/snapshots.err" >>"$LOG"
+    [[ $rc -ne 0 ]] || return 0
+    if grep -q 'No suitable key' "$WORK/snapshots.err"; then
+        WHY=wrong
+    else
+        WHY="rustic-bko can't open the backup (exit $rc): $(grep -v '^\[' "$WORK/snapshots.err" | grep . | grep -v -e '^error:' -e '^Message:' | head -n 2 | tr '\n' ' ')"
+    fi
+    return 1
+}
+
+# The snapshots, newest first: "id<TAB>when (UTC)<TAB>stamp<TAB>bytes<TAB>
+# tags<TAB>path", stamp as a run's (YYYYmmdd-HHMMSS, UTC), tags by commas;
+# "-" for none (read splits on tabs, so no field may be empty).
+snapshot_list() {
+    python3 -c 'import calendar, json, re, sys, time
+TS = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+def utc(s):
+    m = TS.match(s or "")
+    if not m:
+        return 0
+    *f, tz = m.groups()
+    t = calendar.timegm(tuple(int(x) for x in f))
+    if tz and tz != "Z":
+        z = tz[1:].replace(":", "")
+        t -= (1 if tz[0] == "+" else -1) * (int(z[:2]) * 3600 + int(z[2:]) * 60)
+    return t
+out = []
+def walk(v):
+    if isinstance(v, dict):
+        if "time" in v and "tree" in v and "id" in v:
+            out.append(v)
+            return
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(json.load(open(sys.argv[1])))
+for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
+    t = utc(s["time"])
+    print("\t".join([s["id"], time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)),
+                     time.strftime("%Y%m%d-%H%M%S", time.gmtime(t)),
+                     str((s.get("summary") or {}).get("total_bytes_processed") or "-"),
+                     ",".join(s.get("tags") or []) or "-", (s.get("paths") or ["-"])[0]]))' "$1"
+}
+
+# snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"
+snap_text() {
+    local t= p
+    [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
+    for p in ${2//,/ }; do
+        [[ $p == excluded:* ]] && t+="${t:+, }left out: ${p#excluded:}"
+    done
+    [[ -z $t ]] || echo " ($t)"
+}
+
+finish() {
+    local rc=$?
+    trap - EXIT
+    trap '' INT HUP PIPE
+    [[ $rc -eq 0 ]] || RESULT=FAIL
+    [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
+    # A failed restore's tree is let go, so that the restore can run again
+    # in this boot: it starts over from the partition stage.
+    if [[ $ERASING == yes && $RESULT != PASS ]] && findmnt -rn "$TGT" >/dev/null; then
+        say "unmounting the restored tree, so that the restore can be run again"
+        run "${LOAD[@]}" --only close --commit
+        ! findmnt -rn "$TGT" >/dev/null || run umount --recursive "$TGT"
+    fi
+    findmnt -rn "$PROBE" >/dev/null && umount "$PROBE"
+    if [[ -d $WORK ]]; then
+        lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL >"$WORK/lsblk-end.txt" 2>&1
+        dmesg -T >"$WORK/dmesg.txt" 2>&1
+        [[ -d /run/bko-holt/log ]] && cp -r /run/bko-holt/log "$WORK/bko-holt-log" 2>/dev/null
+        {
+            echo "$RESULT"
+            [[ -z $REASON ]] || echo "$REASON"
+            echo "step: $STEP"
+            echo "erased: $ERASING"
+            echo "machine: ${MID:-none}"
+            echo "snapshot: ${SNAP_ID:-none}${SNAP_WHEN:+ ($SNAP_WHEN)}"
+            echo "targets: ${TARGETS[*]:-none}"
+            echo "loaded: $LOADED"
+        } >"$WORK/RESULT"
+    fi
+    printf '\n' | tee -p -a "$LOG"
+    case $RESULT in
+        PASS)
+            say "RESULT: PASS"
+            say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
+            ;;
+        DRY) say "Dry run: nothing was written." ;;
+        *)
+            say "RESULT: FAIL: $REASON"
+            if [[ $ERASING == no ]]; then
+                say "Nothing was changed: the disks are as they were."
+            elif [[ $LOADED == yes ]]; then
+                say "The disks ($(targets_text)) were erased and restored, and their boot loader set up, but the check of the restored files failed: don't trust them as they are."
+            else
+                say "The disks ($(targets_text)) were erased and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in backups/machines/$MID on the stick's partition $PARTNO."
+            fi
+            ;;
+    esac
+    say "Logs: $WORK (in RAM: gone at shutdown)."
+    LOG=/dev/null
+    if [[ $BK_MNT == yes ]]; then
+        umount "$BK" 2>/dev/null || umount -l "$BK" 2>/dev/null
+        release_mnt "$BK"
+    fi
+    if [[ $OWN_MNT == yes ]] && findmnt -rn "$CFG" >/dev/null; then
+        umount "$CFG" 2>/dev/null || umount -l "$CFG" 2>/dev/null
+    fi
+    [[ $PW_OURS == yes ]] && rm -f "$PWF"
+    sync
+    case $RESULT in PASS | DRY) exit 0 ;; esac
+    [[ $ERASING == yes ]] && exit 2
+    exit 1
+}
+
+[[ $EUID -eq 0 ]] || { echo "bko-stick-restore: run it as root" >&2; exit 1; }
+mkdir -p -m 700 "$RUN" "$RUN/log"
+stick_lock bko-stick-restore 1
+mkdir -p -m 700 "$HERE" "$WORK"
+rm -f "$PWF"        # a killed run's
+trap finish EXIT
+trap 'die "interrupted during: $STEP"' INT TERM HUP
+LOG=$WORK/run.log
+: >"$LOG" || die "can't write $LOG"
+cp "$0" "$WORK/bko-stick-restore.script" 2>/dev/null
+[[ $DRY == no ]] || say "dry run: nothing will be written"
+
+if [[ -n $PW ]]; then
+    [[ -s $PW ]] || die "--password-file $PW is empty or missing"
+    fst=$(findmnt -no FSTYPE -T "$PW")
+    [[ $fst == tmpfs || $fst == ramfs ]] || die "--password-file must be in RAM (tmpfs), never on a disk: $PW is on ${fst:-?}"
+fi
+
+# ---- 1. The stick, and its backups ------------------------------------------------
+
+step "finding the stick"
+find_stick
+for d in "$CFG" "$BK" "$PROBE"; do
+    mkdir -p "$d"
+    ! findmnt -rn "$d" >/dev/null || die "$d is already mounted; reboot the stick and try again"
+done
+! findmnt -rn "$TGT" >/dev/null || die "$TGT is mounted (an earlier restore's?); reboot the stick and try again"
+OWN_MNT=yes
+mount -t vfat -o ro "$CONFIG_DEV" "$CFG" || die "can't mount $CONFIG_DEV at $CFG"
+run lsblk -o NAME,SIZE,TYPE,TRAN,RM,RO,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINT,MODEL,SERIAL
+
+step "partition $PARTNO"
+P4=$(part_dev "$PARTNO") || nobackup "the stick has no partition $PARTNO"
+[[ $(blkid -p -s TYPE -o value "$P4" 2>/dev/null) == btrfs && $(blkid -p -s LABEL -o value "$P4" 2>/dev/null) == "$NAME" ]] ||
+    nobackup "its partition $PARTNO ($P4) isn't a btrfs labelled $NAME"
+# Read-only, no log replay: a restore never changes the backups (D5).
+run mount -t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec "$P4" "$BK" || die "can't mount $P4 read-only"
+BK_MNT=yes
+[[ -f $BK/$MARK ]] || nobackup "its partition $PARTNO has no $MARK"
+say "partition $PARTNO is stick $(json_get "$BK/$MARK" stick_id 2>/dev/null)'s; BACKOTTER says $(json_get "$CFG/backotter/stick.json" stick_id 2>/dev/null)"
+# A machine's folder counts once its backup was read back and checked:
+# README.txt is written only then.
+MACHINES=()
+for f in "$BK"/backups/machines/*/README.txt; do
+    d=${f%/README.txt}
+    [[ -f $d/layout.json && -f $d/repo/config ]] && MACHINES+=("${d##*/}")
+done
+[[ ${#MACHINES[@]} -gt 0 ]] || nobackup "partition $PARTNO has no finished backup"
+say "finished backups: ${MACHINES[*]}"
+
+step "the tools"
+copy_tools "$CFG"
+for c in blkid findmnt lsblk udevadm python3; do
+    command -v "$c" >/dev/null || die "this stick has no $c"
+done
+
+# ---- 2. Which machine -------------------------------------------------------------
+
+step "finding this PC's backup"
+find_disks
+[[ ${#INTERNAL[@]} -ge 1 ]] || die "found no internal disk to restore onto"
+[[ ${#EXTERNALS[@]} -eq 0 ]] || say "left alone: ${EXTERNALS[*]} (on USB or an SD card)"
+for d in "${INTERNAL[@]}"; do say "$d: $(disk_words "/dev/$d"); serials: $(serials_of "$d" | tr '\n' ' ')"; done
+if [[ -n $OPT_MACHINE ]]; then
+    [[ " ${MACHINES[*]} " == *" $OPT_MACHINE "* ]] ||
+        die "--machine $OPT_MACHINE: the stick has no finished backup of that name (it has: ${MACHINES[*]})"
+    MID=$OPT_MACHINE
+else
+    found=()
+    for m in "${MACHINES[@]}"; do
+        matches "$BK/backups/machines/$m/layout.json" && found+=("$m")
+    done
+    say "made on this PC's disks, by their serials: ${found[*]:-none}"
+    if [[ ${#found[@]} -eq 1 ]]; then
+        MID=${found[0]}
+    else
+        echo
+        if [[ ${#found[@]} -eq 0 ]]; then
+            echo "None of the backups on this stick was made on this PC's disks (by their serials)."
+            echo "Restoring one here puts it onto other disks than it was made on."
+        else
+            echo "Several backups on this stick were made on this PC's disks."
+        fi
+        echo "The backups on this stick:"
+        opts=()
+        for m in "${MACHINES[@]}"; do opts+=("$(machine_text "$m")"); done
+        menu "" "${opts[@]}"
+        MID=${MACHINES[$PICK]}
+    fi
+fi
+MDIR=$BK/backups/machines/$MID
+REPO=$MDIR/repo
+IFS=$'\t' read -r HOST OS < <(layout_info "$MDIR/layout.json")
+[[ $HOST != - ]] || HOST=
+say "the backup: folder $MID: $(machine_text "$MID")"
+printf '\nThe backup of %s (%s) on this stick: %s.\n' "${HOST:-this PC}" "$OS" "$(machine_rest "$MID")" | tee -p -a "$LOG"
+
+# ---- 3. The password, and which backup --------------------------------------------
+
+step "the password"
+if [[ -z $PW ]]; then
+    PW=$PWF PW_OURS=yes
+    (umask 077; : >"$PW") || die "can't write $PW"
+    keyboard_note
+    for try in 1 2 3; do
+        read_password "The backup's password: " typed
+        printf '%s' "$typed" >"$PW"
+        unset typed
+        open_repo && break
+        [[ $WHY == wrong ]] || die "$WHY"
+        say "the password doesn't open the backup (try $try of 3)"
+        [[ $try -lt 3 ]] || die "the password doesn't open this backup (3 tries); nothing was changed"
+        echo "That password doesn't open this backup.  Try again ($((3 - try)) left)."
+    done
+else
+    open_repo || {
+        [[ $WHY == wrong ]] && die "the password in --password-file doesn't open this backup; nothing was changed"
+        die "$WHY"
+    }
+fi
+say "the password opens the backup"
+
+step "which backup"
+mapfile -t SNAPS < <(snapshot_list "$WORK/snapshots.json" 2>>"$LOG")
+[[ ${#SNAPS[@]} -gt 0 ]] || die "the backup's repository holds no snapshot"
+for s in "${SNAPS[@]}"; do say "snapshot: ${s//$'\t'/ }"; done
+pick=0
+if [[ -n $OPT_SNAP ]]; then
+    pick=
+    for i in "${!SNAPS[@]}"; do
+        if [[ ${SNAPS[$i]} == "$OPT_SNAP"* ]]; then
+            [[ -z $pick ]] || die "--snapshot $OPT_SNAP: more than one snapshot starts so; give more of its ID"
+            pick=$i
+        fi
+    done
+    [[ -n $pick ]] || die "--snapshot $OPT_SNAP: no such snapshot in this backup"
+else
+    IFS=$'\t' read -r _ when _ bytes tags _ <<<"${SNAPS[0]}"
+    echo
+    echo "The newest backup: $when$(snap_text "$bytes" "$tags")."
+    if [[ ${#SNAPS[@]} -gt 1 ]]; then
+        read -r -p "Enter: restore it   o: an older one " a || die "no answer"
+        say "answer: $a"
+        case $a in
+            "") ;;
+            o | O)
+                opts=()
+                for s in "${SNAPS[@]:1}"; do
+                    IFS=$'\t' read -r _ when _ bytes tags _ <<<"$s"
+                    opts+=("$when$(snap_text "$bytes" "$tags")")
+                done
+                menu "" "${opts[@]}"
+                pick=$((PICK + 1))
+                ;;
+            *) REASON="not chosen; nothing was changed"; say "$REASON"; exit 1 ;;
+        esac
+    fi
+fi
+IFS=$'\t' read -r SNAP_ID SNAP_WHEN snap_stamp SNAP_BYTES SNAP_TAGS SNAP_PATH <<<"${SNAPS[$pick]}"
+[[ $SNAP_PATH == /* ]] || die "snapshot $SNAP_ID holds no path to restore from"
+say "restoring snapshot $SNAP_ID of $SNAP_WHEN, $SNAP_PATH"
+EXCLUDED=()
+for t in ${SNAP_TAGS//,/ }; do
+    [[ $t == excluded:* ]] && EXCLUDED+=("${t#excluded:}")
+done
+for p in "${EXCLUDED[@]}"; do
+    say "This backup left out the contents of $p: it comes back as an empty folder."
+done
+
+# The layout of the run that made it: the newest saved no later than the
+# snapshot (a run that failed after saving its layout made no snapshot).
+LAYOUT=$MDIR/layout.json
+for f in "$MDIR"/layouts/*.json; do
+    s=${f##*/}
+    s=${s%.json}
+    [[ $s =~ ^[0-9]{8}-[0-9]{6}$ && ! $s > $snap_stamp ]] && LAYOUT=$f
+done
+say "its layout: ${LAYOUT#"$BK"/}"
+
+# ---- 4. Onto which disks -------------------------------------------------------------
+
+step "the disks to restore onto"
+mapfile -t DISKS < <(layout_info "$LAYOUT" | tail -n +2)
+[[ ${#DISKS[@]} -ge 1 ]] || die "the backup's layout names no disk"
+for k in "${!OPT_MAP[@]}"; do
+    printf '%s\n' "${DISKS[@]}" | cut -f1 | grep -qxF -- "$k" ||
+        die "--map $k=${OPT_MAP[$k]}: the backup has no disk $k (it has: $(printf '%s\n' "${DISKS[@]}" | cut -f1 | tr '\n' ' '))"
+done
+declare -A USED=()
+is_internal() { local i; for i in "${INTERNAL[@]}"; do [[ $i == "$1" ]] && return 0; done; return 1; }
+for line in "${DISKS[@]}"; do
+    IFS=$'\t' read -r name bytes serial model <<<"$line"
+    t=
+    if [[ -n ${OPT_MAP[$name]+x} ]]; then
+        t=${OPT_MAP[$name]#/dev/}
+        is_internal "$t" || die "--map $name=${OPT_MAP[$name]}: $t isn't an internal disk here (${INTERNAL[*]})"
+    elif [[ $serial != - ]]; then
+        t=$(serial_disk "$serial")
+    fi
+    if [[ -z $t ]]; then
+        free=()
+        for d in "${INTERNAL[@]}"; do [[ -n ${USED[$d]+x} ]] || free+=("$d"); done
+        [[ ${#free[@]} -gt 0 ]] || die "no internal disk is left to restore the backup's $name onto"
+        echo
+        echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") isn't in this PC."
+        echo "Restore it onto which disk?  (Everything on it will be erased.)"
+        opts=()
+        for d in "${free[@]}"; do opts+=("$(disk_words "/dev/$d")"); done
+        menu "" "${opts[@]}"
+        t=${free[$PICK]}
+    fi
+    [[ -z ${USED[$t]+x} ]] || die "/dev/$t would take two of the backup's disks"
+    USED[$t]=1
+    tbytes=$(blockdev --getsize64 "/dev/$t") || die "can't read /dev/$t's size"
+    SRCS+=("$name") TARGETS+=("$t")
+    if [[ $serial == - ]] || ! serials_of "$t" | grep -qxF -- "$serial"; then
+        OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
+    fi
+    [[ $tbytes -eq $bytes ]] || FIT=yes
+    say "the backup's $name ($bytes bytes, serial $serial) -> /dev/$t ($tbytes bytes)"
+done
+
+LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")
+for i in "${!SRCS[@]}"; do LOAD+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
+# A bko-holt whose load has --only-disk leaves every other disk (this stick
+# among them) alone.  Without it, the check of the plan below is all.
+if holt_has_only_disk; then
+    ONLY_DISK=yes
+    for t in "${TARGETS[@]}"; do LOAD+=(--only-disk "$t"); done
+    say "this bko-holt's load takes --only-disk: only ${TARGETS[*]} can be written"
+else
+    say "this bko-holt's load has no --only-disk: the plan is checked for the other disks instead"
+fi
+# Another size: the largest partition takes the difference (layload.md,
+# "Fitting a disk of another size"), and load refuses if the data won't fit.
+[[ $FIT == no ]] || LOAD+=(--fit-largest "$FIT_PCT")
+LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAP_ID:$SNAP_PATH" --archiver "$BIN/rustic-bko")
+
+# ---- 5. The plan and the confirm screen ---------------------------------------------
+
+step "planning the restore"
+say "\$ ${LOAD[*]}"
+"${LOAD[@]}" >"$WORK/plan.txt" 2>&1
+rc=$?
+cat "$WORK/plan.txt" >>"$LOG"
+say "  exit $rc (the plan: plan.txt)"
+if [[ $rc -ne 0 ]]; then
+    why=$(sed -n 's/^#   - //p' "$WORK/plan.txt" | head -n 5 | paste -sd ';' | sed 's/;/; /g')
+    [[ -n $why ]] || why=$(grep -v '^#' "$WORK/plan.txt" | grep . | tail -n 2 | paste -sd ' ')
+    die "bko-holt load's plan refuses (exit $rc): ${why:-see plan.txt}; nothing was changed"
+fi
+others=()
+while read -r n type; do
+    [[ $type == disk && " ${TARGETS[*]} " != *" $n "* ]] && others+=("$n")
+done < <(lsblk -dnro NAME,TYPE)
+for d in "${others[@]}"; do
+    if [[ $ONLY_DISK == no ]]; then
+        ! grep -qE "/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" "$WORK/plan.txt" ||
+            die "the plan touches /dev/$d, which must be left alone; nothing was changed"
+    else
+        # A disk, or a partition of it, that the plan maps to ("# ... ->
+        # /dev/X") or a command names; not the plan's other comments, which
+        # under --only-disk list the disks it leaves alone (bko-realworld-1a).
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$WORK/plan.txt" ||
+            die "the plan touches /dev/$d, which must be left alone; nothing was changed"
+    fi
+done
+
+STEP="waiting for confirmation"
+{
+    echo
+    echo "==================== bko-stick-restore ===================="
+    echo "The backup: ${HOST:-no hostname}, $OS, made $SNAP_WHEN$(snap_text "$SNAP_BYTES" "")."
+    for p in "${EXCLUDED[@]}"; do
+        echo "This backup left out the contents of $p: it comes back as an empty folder."
+    done
+    echo
+    echo "THESE DISKS WILL BE ERASED, and the backup restored onto them:"
+    for t in "${TARGETS[@]}"; do
+        echo
+        echo "/dev/$t: $(lsblk -dno MODEL "/dev/$t" | sed 's/ *$//' | grep . || echo no model), $(lsblk -dno SIZE "/dev/$t" | tr -d ' '), serial $(lsblk -dno SERIAL "/dev/$t" | tr -d ' ' | grep . || echo none)"
+        echo "  On it now:"
+        lsblk -o NAME,SIZE,FSTYPE,LABEL "/dev/$t" | sed 's/^/    /'
+        while read -r p type; do
+            [[ $type == part ]] || continue
+            o=$(os_of "$p") && echo "  $p holds $o."
+        done < <(lsblk -lnpo NAME,TYPE "/dev/$t")
+        for x in "${OTHER[@]}"; do
+            [[ ${x%% *} == "$t" ]] && echo "  This backup was made on another disk: ${x#* }."
+        done
+    done
+    echo
+    echo "What goes onto them (bko-holt load's plan):"
+    awk '/^# Disks:/ { f = 1; next } f && /^#   / { print "  " substr($0, 5); next } f { exit }' "$WORK/plan.txt"
+    # What --fit-largest changed: a partition that shrinks or grows.
+    awk '/^# Fit:/ { f = 1; print "  The disk is another size: " substr($0, 8); next }
+         f && /^#   / { print "  " substr($0, 5); next }
+         f { exit }' "$WORK/plan.txt"
+    echo
+    echo "The stick and any other disk are not written to.  The whole plan: $WORK/plan.txt"
+} | tee -p -a "$LOG"
+if [[ $DRY == yes ]]; then
+    STEP=done RESULT=DRY REASON=
+    exit 0
+fi
+echo
+confirm_word "Everything on the disks above will be erased.  Type ERASE to go on: " ERASE
+
+# ---- 6. The restore ------------------------------------------------------------------
+
+# From the first write on, nothing may stop it half-way but a failure: a
+# half-restored disk won't boot.  Ignored, the signals are ignored by load and
+# the archiver too; a power cut still leaves the disks unbootable, and the
+# restore run again starts over from the partition stage.
+trap '' INT HUP PIPE
+trap 'die "stopped (SIGTERM) during: $STEP"' TERM
+ERASING=yes
+say "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."
+
+step "erasing the disks and restoring the backup"
+run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
+
+# D8: with the restored tree still mounted, before the boot stage rewrites
+# the boot loader's files.
+step "checking the restored files against the backup (their metadata)"
+meta_compare "$REPO" "$PW" "$SNAP_ID:$SNAP_PATH" "$TGT" "$WORK" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
+crc=${PIPESTATUS[0]}
+
+step "setting up the boot loader"
+run "${LOAD[@]}" --through close --commit || die "bko-holt load --through close failed (exit $?)"
+
+step "checking the disks against the layout"
+"${LOAD[@]}" --only status >"$WORK/status.txt" 2>&1
+rc=$?
+tee -p -a "$LOG" <"$WORK/status.txt"
+[[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$WORK/status.txt" ||
+    die "the disks don't match the layout (bko-holt load --only status, exit $rc: status.txt)"
+LOADED=yes
+
+# D8's verdict, now that the boot loader is set up as well.
+case $crc in
+    0) ;;
+    1) die "the restored files differ from the backup: $(sed -n 's/^compared [0-9]* entries: \([0-9]*\) unexpected.*/\1/p' "$WORK/compare.txt") unexpected differences (compare-unexpected.txt)" ;;
+    *) die "the restored files couldn't be compared with the backup: $(grep -m 1 'could not run' "$WORK/compare.txt")" ;;
+esac
+
+STEP=done RESULT=PASS REASON=
+exit 0

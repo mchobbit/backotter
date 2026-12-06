@@ -35,7 +35,9 @@
 # backotter/stick-backup/.  Every check that can refuse comes before the first
 # write, so a refused run leaves the stick and the disks as they were.  Its log stays in RAM (/run/backotter/stick-backup)
 # until partition 4 is mounted, then goes to
-# backups/machines/<install-id>/logs/<UTC stamp>/ there.
+# backups/machines/<install-id>/logs/<UTC stamp>/ there.  After a PASS it
+# writes restorable.json at partition 4's top: the stick holds a finished
+# backup, which bko-stick-restore can restore.
 #
 # Handles plain partitions holding ext2/3/4, XFS, vfat and swap.  It stops at
 # LUKS, LVM, md RAID, btrfs, ZFS or anything else on the internal disks; at
@@ -87,18 +89,6 @@ done
 # shellcheck source=bko-stick-lib
 . "$(dirname "$(readlink -f "$0")")/bko-stick-lib" || { echo "bko-stick-backup: no bko-stick-lib beside it" >&2; exit 2; }
 
-# The partition of the stick with number N, as the kernel knows it.
-part_dev() {
-    local f
-    for f in /sys/class/block/"$STICK"/*/partition; do
-        [[ -r $f && $(<"$f") == "$1" ]] || continue
-        f=${f%/partition}
-        echo "/dev/${f##*/}"
-        return 0
-    done
-    return 1
-}
-
 # The stick's GPT as sfdisk reads it off the disk: "N START SIZE NAME TYPE
 # UUID" a line, NAME "-" when empty.  Fails on anything but a GPT.
 stick_table() {
@@ -136,14 +126,6 @@ restore_sector0() {
     blockdev --flushbufs "/dev/$STICK"
     sector0 | cmp -s "$WORK/sector0" -
 }
-
-json_get() {    # json_get FILE KEY: the value, empty for null or none
-    python3 -c 'import json, sys
-v = json.load(open(sys.argv[1])).get(sys.argv[2])
-print("" if v is None else v)' "$1" "$2"
-}
-
-hsize() { awk -v b="$1" 'BEGIN { if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
 
 # What backing up a system using N bytes needs on the stick.  A new repository
 # takes it all, plus 10% and 4 GiB.  A later run adds only what changed: at
@@ -239,34 +221,6 @@ excl_text() {
         t+="$p ($(hsize "${CAND[$p]:-0}"))"
     done
     echo "$t"
-}
-
-# menu DEFAULT OPTION...: numbered; sets PICK to the chosen index from 0.
-menu() {
-    local def=$1 i a
-    shift
-    for ((i = 1; i <= $#; i++)); do echo "  $i. ${!i}"; done | tee -a "$LOG"
-    read -r -p "Choose 1-$#${def:+ [$def]}: " a || die "no answer"
-    say "answer: $a"
-    [[ -z $a && -n $def ]] && a=$def
-    [[ $a =~ ^[0-9]+$ && $a -ge 1 && $a -le $# ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
-    PICK=$((a - 1))
-}
-
-# keyboard_note: on a Linux VT (tty1-tty63) the stick's keymap is what the
-# password is typed with, the image's US layout (stick-backup-boot.md, D5).
-# Over SSH or a serial console the far terminal sends the characters: no note.
-keyboard_note() {
-    if [[ $(tty 2>/dev/null) =~ ^/dev/tty([1-9]|[1-5][0-9]|6[0-3])$ ]]; then
-        echo "The keyboard is the US layout (type the password with it)."
-    fi
-}
-
-read_password() {   # read_password PROMPT VAR: as typed, spaces and all
-    local v
-    IFS= read -r -s -p "$1" v || die "no password given"
-    echo >&2
-    printf -v "$2" '%s' "$v"
 }
 
 # What an earlier partition 4 may have left where this run's would go: a stick
@@ -766,15 +720,11 @@ case $MENU in
                 2) REASON="stopped; nothing was changed"; say "$REASON"; exit 1 ;;
             esac
         else
-            read -r -p "Type YES to go ahead: " answer || die "no answer"
-            say "answer: $answer"
-            [[ $answer == YES ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
+            confirm_word "Type YES to go ahead: " YES
         fi
         ;;
     *)
-        read -r -p "Type YES to go ahead: " answer || die "no answer"
-        say "answer: $answer"
-        [[ $answer == YES ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
+        confirm_word "Type YES to go ahead: " YES
         ;;
 esac
 [[ ${#EXCL[@]} -eq 0 ]] || say "LEAVING OUT: $(excl_text); their contents will NOT be in the backup"
@@ -968,8 +918,10 @@ fi
     echo "made.  That password is stored nowhere, on the stick or anywhere else: without"
     echo "it, nobody (BackOtter included) can read this backup."
     echo
-    echo "To restore this machine (it ERASES the disks named in --erase):"
-    echo "  1. Boot the machine from the BackOtter stick and open its shell."
+    echo "To restore this machine (it ERASES the disks it restores onto):"
+    echo "  1. Boot the machine from this stick and choose 'Restore this PC from this"
+    echo "     stick' (in the boot menu, or item 6 of the stick's menu).  Or, by hand,"
+    echo "     with a stick whose image predates that entry: open the stick's shell, then"
     echo "  2. mkdir -p /mnt/bko-stick-backup; mount LABEL=$NAME /mnt/bko-stick-backup"
     echo "     (the stick's partition $PARTNO; unplug any other disk labelled $NAME first)"
     echo "  3. M=/mnt/bko-stick-backup/backups/machines/$mid"
@@ -996,6 +948,22 @@ fi
 step "finishing"
 must umount --recursive "$SRC"
 release_src
+# The flag that this stick holds a finished backup, at one fixed path GRUB
+# can test (stick-restore-boot.md, "Offered only when the stick holds a
+# backup"): this run's stamp and machine folder.
+must python3 -c 'import json, os, sys, time
+p = sys.argv[1]
+with open(p + ".new", "w") as f:
+    json.dump({"format": "backotter-stick-restorable", "schema": 1, "stamp": sys.argv[2],
+               "machine": sys.argv[3], "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+              f, indent=2)
+    f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(p + ".new", p)
+d = os.open(os.path.dirname(p), os.O_RDONLY)
+os.fsync(d)
+os.close(d)' "$BK/restorable.json" "$STAMP" "backups/machines/$mid"
 must btrfs filesystem sync "$BK"
 STEP=done RESULT=PASS REASON=
 exit 0

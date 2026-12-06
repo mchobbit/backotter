@@ -147,6 +147,38 @@ They go after the two backup entries, before the firmware's:
 The default stays entry 0, and the `bko_entry` test hook is unchanged. The
 GRUB pick is not consent. The password and `ERASE` are.
 
+### Offered only when the stick holds a backup (the user, 2026-12-06)
+
+No front end offers a restore from a stick that holds no backup. That
+covers the GRUB entries, console menu item 6, and bko-rescue's TUI once it
+gains a restore screen (rescue-tui.md).
+
+- **"Holds a backup"** means partition 4 is this stick's (it has
+  `backotter-backup.json`) and has at least one finished backup: a
+  `backups/machines/<id>/` folder with README.txt. README.txt is written
+  only after the backup was read back and checked.
+- **The flag file:** `bko-stick-backup` writes `restorable.json` at the top
+  of partition 4 after each PASS (atomically: `.new`, fsync, rename). It
+  holds the stamp and the machine folder. GRUB can test for one fixed
+  path; it can't walk folders.
+- **GRUB:** the restore entries sit inside
+  `if [ -e (STICK,gpt4)/restorable.json ]`. STICK is the booted stick's
+  disk, as the ESP menu already finds it for `live-media=` (ro-boot.md,
+  "Two sticks"). If GRUB can't read the btrfs or can't tell which disk it
+  booted from, the test is false and the entries stay hidden. BIOS boots
+  read the ISO's menu; there the test loads `btrfs` from the ISO's
+  `i386-pc` modules if they're there, and otherwise the entries stay
+  hidden.
+- **The console:** item 6 is shown when partition 4 holds a backup. The
+  console looks once per menu draw, with partition 4 mounted read-only
+  (`ro,nologreplay`), and unmounts it after. So a backup made in this boot
+  shows item 6 on return to the menu. Sticks backed up before this change
+  have no `restorable.json`: item 6 still shows for them, and their GRUB
+  entries appear after their next backup.
+- **`bko-stick-restore`:** refuses on a stick without a backup ("This
+  stick holds no backups"), with nothing written, however it was started
+  (a shell, an old menu, a GRUB entry typed by hand).
+
 ### README.txt (bko-stick-backup)
 
 Step 1 becomes: "Boot the machine from this stick and choose 'Restore this
@@ -184,7 +216,9 @@ their next backup.
 1. **The menu** (test_arm64_image.py's `MakeImgMenu`, both arches):
    - the two restore entries exist, each line its rescue twin's plus
      `bko.stick-restore`;
-   - the default and timeout are unchanged.
+   - the default and timeout are unchanged;
+   - the restore entries are inside the `restorable.json` test, and the
+     backup and rescue entries aren't.
 2. **boot-test.py:**
    - `MENU` takes `[1-4]`, `[1-5]` or `[1-6]`;
    - the Linux check script sees item 6;
@@ -216,6 +250,14 @@ their next backup.
      - a stick with no partition 4;
      - a target disk too small for the data (load's fit refuses);
      - three wrong passwords.
+   - **Q32:** offered only with a backup:
+     1. a fresh stick (no partition 4): no restore entry in GRUB's menu
+        (read off the serial console, UEFI and SeaBIOS), no item 6, and
+        the prompt reads `[1-5]`;
+     2. after Q21's first backup: both entries and item 6 are there;
+     3. a partition 4 left half-made by Q9's pulled stick: still none;
+     4. `restorable.json` deleted but a finished folder there (an older
+        stick): item 6 shows, the GRUB entries don't.
    - **Q31:** a backup tagged `excluded:/home`. The confirm screen says so,
      and the restored /home/<user> is empty, with owner and mode kept.
 4. **Real hardware:** the Thinkpad, with the SanDisk's Alpine backup (made
@@ -231,14 +273,16 @@ their next backup.
 
 ## Order of work
 
-- **SR1:** `bko-stick-restore`.
+- **SR1:** `bko-stick-restore`, and `bko-stick-backup` writing
+  `restorable.json` after a PASS.
   - `read_password` and the confirm helpers move into `bko-stick-lib`.
   - README.txt's new first step.
   - Check `rustic-bko diff`'s flags against a read-only repository.
-- **SR2:** `console`: the second boot argument, item 6, and the three
-  result screens.
-- **SR3:** make-img.sh: the two entries, their ids, and the header comment.
-- **SR4:** the tests in 1-3, run on the farm (Q25-Q31 under `cmp-run.sh
+- **SR2:** `console`: the second boot argument, item 6 (shown only with a
+  backup), and the three result screens.
+- **SR3:** make-img.sh: the two entries inside the `restorable.json`
+  test, their ids, and the header comment.
+- **SR4:** the tests in 1-3, run on the farm (Q25-Q32 under `cmp-run.sh
   --reserve`, big hosts: Q27 holds two guests).
 - **SR5:** docs:
   - stick-backup.md's "What the user does" gets the restore;

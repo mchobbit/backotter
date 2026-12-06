@@ -205,7 +205,17 @@ stick_has_backup() {
     done
     [[ -n $p4 && -b $p4 ]] || return 1
     { [[ -d /run/backotter ]] || mkdir -m 700 /run/backotter; } || return 1
-    mnt=$(mktemp -d /run/backotter/console-p4.XXXXXX) || return 1
+    # A look that a console killed outright (SIGKILL) left mounted: its
+    # folder names its pid, which is gone.
+    for f in /run/backotter/console-p4.*; do
+        [[ -d $f && $f =~ console-p4\.([0-9]+)\. ]] || continue
+        ! kill -0 "${BASH_REMATCH[1]}" 2>/dev/null || continue
+        umount "$f" 2>/dev/null || umount -l "$f" 2>/dev/null
+        rmdir "$f" 2>/dev/null
+    done
+    mnt=$(mktemp -d "/run/backotter/console-p4.$$.XXXXXX") || return 1
+    # Ctrl-C or a hangup while it's mounted: unmounted all the same.
+    trap 'umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null; rmdir "$mnt" 2>/dev/null; exit 0' INT HUP TERM
     if mount -t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec "$p4" "$mnt" 2>/dev/null; then
         if [[ -f $mnt/backotter-backup.json ]]; then
             for f in "$mnt"/backups/machines/*/README.txt; do
@@ -215,6 +225,7 @@ stick_has_backup() {
         umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null
     fi
     rmdir "$mnt" 2>/dev/null
+    trap - INT HUP TERM
     [[ $found == yes ]]
 }
 

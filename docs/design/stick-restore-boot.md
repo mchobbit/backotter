@@ -1,6 +1,6 @@
 # Restoring from the stick, started at boot
 
-Status: proposed 2026-12-06, waiting for the user's decisions (D1-D8).
+Status: approved 2026-12-06 by the user with every recommendation (D1-D8).
 The restore half of stick-backup.md and stick-backup-boot.md: same stick,
 same partition 4, same console. It adds one command, `bko-stick-restore`,
 and a way to start it at boot. It changes neither how backups are made nor

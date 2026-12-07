@@ -1,0 +1,22 @@
+tools: restic-bko, rustic-bko, stock restic 0.18.0, stock restic 0.20.0, stock rustic 0.12.0
+rustic-bko backup: /.bko-holt/luks-headers from /run/bko/h, read-only (2 files); /.bko-holt/system.json from /run/bko/system.json, read-only; /.bko-holt is the root file system's own (one an older backup left?): left out, the name is the backup tool's; / walked, 6 other mount points kept empty
+  restored by rustic-bko: 188 paths, the added files byte for byte with their metadata
+  restored by restic-bko: 188 paths, the added files byte for byte with their metadata
+  restored by stock rustic 0.12.0: 188 paths, the added files byte for byte with their metadata
+  restored by stock restic 0.20.0: 188 paths, the added files byte for byte with their metadata
+  restored by stock restic 0.18.0: 188 paths, the added files byte for byte with their metadata
+rustic-bko: a second backup's parent is the first (paths ["/"])
+restic-bko backup: /.bko-holt/luks-headers from /run/bko/h, read-only (2 files); /.bko-holt/system.json from /run/bko/system.json, read-only; /.bko-holt is the root file system's own (one an older backup left?): left out, the name is the backup tool's; / walked, 6 other mount points kept empty
+  restored by rustic-bko: 188 paths, the added files byte for byte with their metadata
+  restored by restic-bko: 188 paths, the added files byte for byte with their metadata
+  restored by stock rustic 0.12.0: 188 paths, the added files byte for byte with their metadata
+  restored by stock restic 0.20.0: 188 paths, the added files byte for byte with their metadata
+  restored by stock restic 0.18.0: 188 paths, the added files byte for byte with their metadata
+restic-bko: a second backup's parent is the first (paths ["/"])
+rustic-bko --as-path /sub: the tree under /sub, its /.bko-holt too
+refused (exit 2): restic-bko --as-path: addfile-backup: --as-path /sub: restic-bko has no --as-path, so a SUBPATH backup off Linux needs rustic-bko (holt-json.md's open question 27)
+refused (exit 2): -x: addfile-backup: the archiver can't be given -x: the excludes choose the file systems
+refused (exit 2): no --fs /: addfile-backup: off Linux the backup is of the whole system: give --fs /
+refused (exit 2): --bind: addfile-backup: --bind needs a bind mount: only Linux's staging (stage-backup.sh) has one
+refused (exit 2): on Linux without BKO_ADDFILE_ON_LINUX: addfile-backup: on Linux the backup is staged: use stage-backup.sh
+PASS

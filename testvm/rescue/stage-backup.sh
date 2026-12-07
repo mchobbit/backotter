@@ -5,6 +5,10 @@
 # and this is that, for both archivers).  The backup tool isn't built: when
 # it is, it does what this does, and this script is its test's yardstick.
 #
+# Off Linux it runs addfile-backup.sh, beside it, with the same arguments
+# (open question 23: no staging, the archiver's --add-file; that script
+# refuses --bind and --stage, and wants --fs /).
+#
 # Usage (root, Linux, GNU coreutils and util-linux):
 #   stage-backup.sh [--fs PATH]... [--bind SRC DEST]... [--headers DIR]
 #                   [--system-json FILE] [--stage DIR] [--as-path P]
@@ -95,6 +99,11 @@ usage() {
     exit 2
 }
 
+# Off Linux: no private mount namespace to stage in (open question 23).
+if [ "$(uname -s)" != Linux ]; then
+    exec sh "$(dirname -- "$0")/addfile-backup.sh" "$@"
+fi
+
 ORIG_ARGS=("$@")
 SRCS=() DESTS=() EXCLUDES=() HEADERS='' SYSJSON='' STAGE=/run/bko-holt/stage ASPATH=/
 while [ $# -gt 0 ]; do
@@ -113,7 +122,6 @@ while [ $# -gt 0 ]; do
 done
 [ $# -ge 2 ] || die "no archiver command after --"
 [ ${#DESTS[@]} -gt 0 ] || die "nothing to back up: give --fs or --bind"
-[ "$(uname -s)" = Linux ] || die "needs Linux (a private mount namespace)"
 [ "$(id -u)" = 0 ] || die "needs root (it mounts)"
 
 # A path as the snapshot names it: absolute, no empty, . or .. part, no

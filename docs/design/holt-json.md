@@ -3615,15 +3615,17 @@ recommendation): the backup off Linux, with no staging and no mount.
 
 - **The forks** (branch `backotter`, committed, unpushed, unreleased;
   no version bumped):
-  - rustic_core @@CORE@@: `BackupOptions::add_files` (`AddFile`,
+  - rustic_core fabc1069: `BackupOptions::add_files` (`AddFile`,
     `PATH=FILE`), `ReadSource::added_file` (`LocalSource`'s), and
     `archiver/add_files.rs`, which merges the added files into the walk
     by path before the parent and the tree archiver see it.
-  - rustic @@RUSTIC@@: `backup --add-file PATH=FILE` (repeatable;
+  - rustic 74f17fb: `backup --add-file PATH=FILE` (repeatable;
     config `add-files`).  Its Cargo.lock still pins the released
     rustic_core (0.14.0+backotter.4): it was tested with a path override
-    (`stick/prep-rustic-src.sh`), which isn't committed.
-  - restic @@RESTIC@@: `backup --add-file PATH=FILE` (repeatable),
+    (`stick/prep-rustic-src.sh`), which isn't committed.  So rustic's
+    branch builds only with that override until rustic_core is pushed
+    and the lock moves.
+  - restic 297d0581b: `backup --add-file PATH=FILE` (repeatable),
     `internal/archiver/add_files.go`, merged in `saveDir` and `saveTree`.
   - Each fork's BACKOTTER.md lists it.
 - **bko:** `testvm/rescue/addfile-backup.sh` (POSIX sh), the backup off
@@ -3650,10 +3652,10 @@ recommendation): the backup off Linux, with no staging and no mount.
     regular file (no symlink followed); with stdin or a command's output;
     on Windows; rustic-bko's `--ls`.  No snapshot is saved.
 - **Tested** (cinqcent and copland, 2026-12-07):
-  - rustic_core `cargo test -p rustic_core`: @@CORETESTS@@.
-  - rustic `cargo test`: @@RUSTICTESTS@@.
-  - restic `go test ./...`: @@RESTICTESTS@@.
-  - The round trip, `addfile-test.py`: @@ROUNDTRIP@@.
+  - rustic_core `cargo test -p rustic_core`: 598 passed, 0 failed, 12 of them new (8 unit, 4 integration).  Clippy: nothing in the new code (1 older warning, `repository.rs`); rustfmt: only 2 older diffs.
+  - rustic `cargo test`: 85 passed, 6 ignored, 0 failed, once 6 config snapshots took the new `add-files` field (the one change in each).  `build-backotter.sh` built the musl binary.
+  - restic `go test ./...`: 54 packages ok, 0 failed, gofmt and vet clean (go1.26.10); `internal/archiver` with `-race` passes.  `-race -run AddFile -count=30` found a data race in upstream's `file_saver.go` (`fnr.node` written without the lock after a blob save failed), in stock restic 0.20.0 too, seen only when a refusal cancels the backup: not fixed here.
+  - The round trip, `addfile-test.py`: PASS on cinqcent (`addfile-recorded.txt`).  Each fork backs up through addfile-backup.sh in a chroot (`/` and `/home` given; `/scratch`, `/run`, `/usr`, `/dev`, `/proc`, `/work` not), and both forks, stock rustic 0.12.0 and stock restic 0.20.0 and 0.18.0 restore the same tree (188 paths): the added files byte for byte at their PATHs, with the chosen metadata, an older `/.bko-holt` left out, the mounts not given kept empty.  A second backup finds the first as its parent (`paths` `["/"]`); rustic-bko's `--as-path /sub` puts the tree, `/.bko-holt` too, under `/sub`; 5 refusals exit 2.  stage-backup.sh's dispatch was run on macOS (it ran addfile-backup.sh).
 - **Waits on a release round:** no rustic-bko or restic-bko release has
   `--add-file`, so no image or holt-bin set does.  The round must: push
   rustic_core's `backotter`, bump it to 0.14.0+backotter.5, and in
@@ -4126,7 +4128,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     `no_system_json` is a problem screen, never the stick's copy.  Or
     forget the snapshot (its files are lost too).  Or nothing: the
     failure is said at backup time, and Disks says which copy it used.
-23. **The staging root off Linux** (from open question 14's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, rustic_core @@CORE@@, rustic @@RUSTIC@@, restic @@RESTIC@@ on the forks' `backotter` branches (unpushed, unreleased) and "rescue, stick-config, holt-json: open question 23 built": "What open question 23 built").  The
+23. **The staging root off Linux** (from open question 14's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, rustic_core fabc1069, rustic 74f17fb, restic 297d0581b on the forks' `backotter` branches (unpushed, unreleased) and "rescue, stick-config, holt-json: open question 23 built" (its stick-config.md and rescue-tui.md text, and this file's first draft, went in early with 5b86486a): "What open question 23 built").  The
     staging root needs a private mount namespace (`unshare -m`), and only
     Linux has one.  Open question 15 puts system.json in every machine's
     snapshot, so the BSDs, illumos and Haiku need a way too (their disks

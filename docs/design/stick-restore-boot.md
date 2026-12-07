@@ -347,7 +347,17 @@ R, and Q1, Q4, Q14 and Q21-Q24 again. MakeImgMenu passed, and so did
 boot-test UEFI and BIOS. GRUB shows the restore entries under both OVMF and
 SeaBIOS only when the stick holds a finished backup.
 
+SR6 (2026-12-06/07): round-20261206e built all 7 platforms, PASS, 7
+identical holders; Linux backotter-live-linux-dev.20261206.5388afe (with
+5388afea, `real_disk`: zram is not an internal disk).
+
+Thinkpad run PASS (Lenovo A100, attended): the stock 5388afe image on a
+Gigastone 128 GB stick, nothing injected but SSH keys. The person picked
+"Back up this PC to this stick" in GRUB (Alpine 3.24, plain), then booted
+the stick again, picked "Restore this PC from this stick", typed the
+password and `ERASE`; PASS, and Alpine booted from its restored NVRAM entry
+(0028). bs1-manifest: 9,425 files, 0 missing, 0 added, 315 changed, the one
+unexpected change the manifest file itself (written after the snapshot).
+
 Left:
-- SR6, the image round;
-- the Thinkpad run;
 - the close stage takes about 3 min per restore (not looked into).

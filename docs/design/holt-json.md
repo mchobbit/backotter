@@ -4892,7 +4892,7 @@ warnings in stick.rs's tests (26a79e4a).
     nothing: the backup tool says the read-back failed at backup time,
     and Disks says when the stick's copy was written.
 33. **Desktop layouts at each backup** (from RT10l's build, 2026-12-07;
-    answered: approved 2026-12-07 by the user, the recommendation; the system's own layout (`canonical`, `at_setup`, `boot_prompt`) is in system.json, plain text, at every backup).  `dump --keyboard-desktop` reads the users' own layouts (KDE's
+    answered 2026-12-07 by the user, the other choice: the backup tool always passes `--keyboard-desktop`, so every backup's system.json (plain text, beside the system's own `canonical`, `at_setup` and `boot_prompt`) carries the users' desktop layouts, with no user name; "it costs very little, and it might be beneficial later"; not built yet).  `dump --keyboard-desktop` reads the users' own layouts (KDE's
     kxkbrc, GNOME's dconf, Xfce, sway, Hyprland, COSMIC) under their
     homes, as open question 3 asked: no user name is written, but the
     backup tool would read files under `/home` as root at every backup,

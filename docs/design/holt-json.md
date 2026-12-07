@@ -4790,7 +4790,7 @@ warnings in stick.rs's tests (26a79e4a).
     P and `paths` `["P"]`, as rustic's).  Or a patch that only renames
     `paths`, which would leave the tree at `/`.
 28. **Snapshot's focus on an unchecked newest backup** (from open
-    question 22's build, 2026-12-07; open).  Snapshot's focus starts on
+    question 22's build, 2026-12-07; answered 2026-12-07 by the user, neither listed choice: when the newest backup is tagged `bko-unchecked`, the list gets a first row "(none: choose a backup)" and the focus starts on it; Enter there chooses nothing and says to pick a backup; every backup stays listed and can be chosen; when the newest is checked, no such row and the focus starts on the newest as today; not built yet).  Snapshot's focus starts on
     the newest backup (rescue-screens.md).  Since open question 22 the
     newest may be tagged `bko-unchecked`: its read-back after the backup
     failed.  If it still holds its own system.json (only the headers'

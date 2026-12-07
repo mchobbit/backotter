@@ -2481,6 +2481,16 @@ fn zfs_root() {
             .at(&["imported_pools", "0", "properties", "free"])
             .is_none()
     );
+    // The pool's figures beside its properties (RT10m): those zpool get
+    // gave, null for one it didn't.
+    assert_eq!(u(tools, &["imported_pools", "0", "size"]), 62_277_025_792);
+    assert_eq!(u(tools, &["imported_pools", "0", "free"]), 1);
+    assert!(
+        tools
+            .at(&["imported_pools", "0", "allocated"])
+            .unwrap()
+            .is_null()
+    );
     assert_eq!(
         s(tools, &["imported_pools", "0", "features", "encryption"]),
         "enabled"

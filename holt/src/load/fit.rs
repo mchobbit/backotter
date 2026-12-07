@@ -574,6 +574,81 @@ pub fn mount_of(v: &Value, dev: &str) -> Option<String> {
     mount_entry(v, dev).and_then(|m| s(m, "target"))
 }
 
+/// The space in use at the backup on source partition PART where no mount
+/// of it or of what sits on it says (`mount_entry`), from the figures the
+/// other systems' dumps carry since RT10m: the one device of a ZFS pool
+/// gives the pool's `allocated` (a pool of more devices: None, as their
+/// share isn't known); one holding a BSD disklabel gives its label
+/// partitions' mounts added up (those inside it by start sector, or named
+/// after it, as `DragonFly`'s vbd0s1a is of vbd0s1).  For the screens'
+/// figures only (the verdict's and the plan's `used_bytes`): fit itself
+/// still refuses to shrink either (`member`, `other_family`).
+pub fn used_beyond_mounts(v: &Value, part: &str) -> Option<u64> {
+    let disks = v.at(&["storage", "disks"]).and_then(Value::as_array)?;
+    let (disk, p) = disks.iter().find_map(|d| {
+        d.get("partitions")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|p| s(p, "name").as_deref() == Some(part))
+            .map(|p| (d, p))
+    })?;
+    if let Some(c) = p
+        .get("content")
+        .filter(|c| s(c, "type").as_deref() == Some("zfs_member"))
+    {
+        let pool = s(c, "label")?;
+        let zfs = v.at(&["storage", "zfs"])?;
+        let members = zfs
+            .get("pools_from_labels")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|x| s(x, "name").as_deref() == Some(pool.as_str()))?
+            .get("member_devices")
+            .and_then(Value::as_array)?;
+        if members.len() != 1 || members[0].as_str() != Some(part) {
+            return None;
+        }
+        return zfs
+            .at(&["tools", "imported_pools"])
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|x| s(x, "name").as_deref() == Some(pool.as_str()))
+            .and_then(|x| u(x, "allocated"));
+    }
+    let (start, sectors) = (u(p, "start_lba"), u(p, "sectors"));
+    let inside: Vec<String> = disk
+        .get("label_partitions")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|l| {
+            let named = s(l, "name").is_some_and(|n| n.len() > part.len() && n.starts_with(part));
+            let within = match (u(l, "start_lba"), start, sectors) {
+                (Some(ls), Some(ps), Some(pn)) => ls >= ps && ls < ps + pn,
+                _ => false,
+            };
+            named || within
+        })
+        .filter_map(|l| s(l, "name"))
+        .collect();
+    // Each mounted label partition once (a mount without figures: None,
+    // not a part of the sum).
+    let mut seen: Vec<String> = Vec::new();
+    let mut total = None;
+    for m in v
+        .at(&["storage", "mounts"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(d) = s(m, "device").filter(|d| inside.contains(d) && !seen.contains(d)) else {
+            continue;
+        };
+        total = Some(total.unwrap_or(0u64).saturating_add(u(m, "used_bytes")?));
+        seen.push(d);
+    }
+    total
+}
+
 /// What source device DEV holds, as the plan document says it: its
 /// content and what's inside it ("LUKS2, ext4", "LVM", "btrfs").
 pub fn holds(v: &Value, dev: &str) -> Option<String> {
@@ -733,7 +808,9 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         mount: at.and_then(|m| s(m, "target")),
         old_bytes: big.as_ref().map(|b| b.2),
         new_bytes: None,
-        used_bytes: at.and_then(|m| u(m, "used_bytes")),
+        used_bytes: at
+            .and_then(|m| u(m, "used_bytes"))
+            .or_else(|| big.as_ref().and_then(|b| used_beyond_mounts(v, &b.0))),
         margin_bytes: None,
         needed_bytes: None,
         most_bytes: None,

@@ -330,8 +330,16 @@ KEYBOARD_ROW = Obj({k: Opt(t) for k, t in KEYBOARD_FIELDS.items()})
 TIME_ROW = Obj({k: Opt(t) for k, t in TIME_FIELDS.items()})
 # bko-holt dump's document, as far as this checker reads it: the two
 # sections (Opt: a dump from before RT10l has neither, an offline one too).
+# Each mount's figures and each imported pool's (holt-json.md, "Mount sizes
+# everywhere"; RT10m): numbers where the dump has them, every platform's.
+# Opt: a mount dump can't measure, a kernel's own (devfs), and dumps from
+# before RT10m have none.
+MOUNT = Obj({"target": STR, "size_bytes": Opt(INT), "used_bytes": Opt(INT), "available_bytes": Opt(INT)})
+POOL = Obj({"name": STR, "size": Opt(I_), "allocated": Opt(I_), "free": Opt(I_)})
+STORAGE = Obj({"mounts": Opt(List(MOUNT)),
+               "zfs": Opt(Or(NULL, Obj({"tools": Opt(Or(NULL, Obj({"imported_pools": Opt(List(POOL))})))})))})
 DUMP = Obj({"format": Const("bko-holt"), "schema": Const(SCHEMA), "keyboard": Opt(Or(NULL, KEYBOARD)),
-            "time": Opt(Or(NULL, TIME))})
+            "time": Opt(Or(NULL, TIME)), "storage": Opt(STORAGE)})
 MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "why": S_, "schema": I_,
                "known_schema": BOOL, "hostname": S_, "os": Obj({"id": S_, "version_id": S_}), "written": S_,
                "sequence": I_, "dmi_uuid": S_, "this_computer": BOOL,

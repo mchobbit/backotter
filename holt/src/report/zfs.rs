@@ -48,6 +48,11 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         let mut props = Obj::new();
         let mut local = Obj::new();
         let mut features = Obj::new();
+        // The pool's size and space in use (RT10m): `zpool list`'s SIZE,
+        // ALLOC and FREE, which `zpool get -p` gives exactly.  Kept apart
+        // from `properties` (what `zpool create` takes), and allocated and
+        // free vary as the machine runs (judge.py's IGNORED).
+        let mut space: [Option<u64>; 3] = [None; 3];
         if let Some(out) = sys.run(
             "zpool",
             &[
@@ -64,6 +69,9 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
                 let f: Vec<&str> = l.split('\t').collect();
                 if f.len() < 3 {
                     continue;
+                }
+                if let Some(i) = ["size", "allocated", "free"].iter().position(|k| *k == f[0]) {
+                    space[i] = f[1].parse().ok();
                 }
                 if let Some(feat) = f[0].strip_prefix("feature@") {
                     features.put(feat, f[1]);
@@ -99,6 +107,9 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         pools.push(
             Obj::new()
                 .set("name", name)
+                .set("size", space[0])
+                .set("allocated", space[1])
+                .set("free", space[2])
                 .set("properties", props)
                 .set("local_properties", local)
                 .set("features", features)

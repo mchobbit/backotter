@@ -314,7 +314,7 @@ pub fn report(
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
     }
-    let mounts_json: Vec<Value> = mnttab
+    let mut mounts_json: Vec<Value> = mnttab
         .iter()
         .filter(|m| {
             !matches!(
@@ -341,6 +341,8 @@ pub fn report(
                 .build()
         })
         .collect();
+    // Each mount's size and space used (RT10m).
+    super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
     let member_refs: Vec<(String, &Content)> =
         members.iter().map(|(n, c)| (n.clone(), c)).collect();
     let mut zfs = crate::report::zfs_section(

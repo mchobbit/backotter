@@ -163,6 +163,44 @@ pub fn parse_df(text: &str) -> Vec<(String, String, String)> {
     out
 }
 
+/// The size, free and available bytes of the volume mounted at TARGET
+/// (RT10m): `df TARGET`'s detailed form, which gives the exact block size
+/// and counts (the table's are rounded, "16.0 GiB").  Its `Mounted at` must
+/// be TARGET: df names the volume a path is on, so a volume not mounted
+/// there any more would give another's.  BFS keeps no blocks back for
+/// root, so what's available is what's free.  Checked on haiku6
+/// (hrev59866): "   Block Size:    2.0 KiB (2048 byte)", " Total Blocks:
+/// 16.0 GiB (8388096 blocks)", "  Free Blocks:   13.4 GiB (7038887
+/// blocks)".
+pub fn usage(sys: &Sys, target: &str) -> Option<(u64, u64, u64)> {
+    parse_df_volume(&sys.run("df", &[target])?, target)
+}
+
+/// `usage`'s parse of `df PATH`'s detailed form, for the volume at TARGET.
+pub fn parse_df_volume(text: &str, target: &str) -> Option<(u64, u64, u64)> {
+    let field = |name: &str| -> Option<&str> {
+        text.lines()
+            .find_map(|l| l.trim_start().strip_prefix(name)?.strip_prefix(':'))
+            .map(str::trim)
+    };
+    // The figure in brackets: "(2048 byte)", "(8388096 blocks)".
+    let exact = |name: &str| -> Option<u64> {
+        let v = field(name)?;
+        let inner = &v[v.rfind('(')? + 1..];
+        inner.split_whitespace().next()?.parse().ok()
+    };
+    if field("Mounted at")? != target {
+        return None;
+    }
+    let bs = exact("Block Size")?;
+    let (blocks, free) = (exact("Total Blocks")?, exact("Free Blocks")?);
+    if bs == 0 || free > blocks {
+        return None;
+    }
+    let (total, free) = (blocks.checked_mul(bs)?, free.checked_mul(bs)?);
+    Some((total, free, free))
+}
+
 pub fn report(
     sys: &Sys,
     fam: Family,
@@ -212,7 +250,7 @@ pub fn report(
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
     }
-    let mounts_json: Vec<Value> = df
+    let mut mounts_json: Vec<Value> = df
         .iter()
         .map(|m| {
             Obj::new()
@@ -223,6 +261,8 @@ pub fn report(
                 .build()
         })
         .collect();
+    // Each mount's size and space used (RT10m).
+    super::add_usage(&mut mounts_json, |t| usage(sys, t));
     // The boot volume, mounted at /boot, is the restored system's /.
     let fstab: Vec<Value> = df
         .iter()
@@ -334,6 +374,21 @@ mod tests {
         );
     }
 
+    /// RT10m: `df /boot`'s detailed form on haiku6 (hrev59866), exact to
+    /// the block; another volume's answer, or a broken one, gives none.
+    #[test]
+    fn df_volume() {
+        let t = "   Device No.: 3\n   Mounted at: /boot\n  Volume Name: \"Haiku\"\n  File System: bfs\n       Device: /dev/disk/scsi/2/0/0/0\n        Flags: QAM-P-W\n     I/O Size:   64.0 KiB (65536 byte)\n   Block Size:    2.0 KiB (2048 byte)\n Total Blocks:   16.0 GiB (8388096 blocks)\n  Used Blocks:    2.6 GiB (1349209 blocks)\n  Free Blocks:   13.4 GiB (7038887 blocks)\n      Usage %:   16.1 %\n  Total Nodes: 0\n   Used Nodes: 0\n   Free Nodes: 0\n   Root Inode: 524288\n";
+        assert_eq!(
+            parse_df_volume(t, "/boot"),
+            Some((8_388_096 * 2048, 7_038_887 * 2048, 7_038_887 * 2048))
+        );
+        assert_eq!(parse_df_volume(t, "/Data"), None);
+        assert_eq!(parse_df_volume(&t.replace("(7038887 blocks)", "(9388096 blocks)"), "/boot"), None);
+        assert_eq!(parse_df_volume(&t.replace(" Total Blocks", " Blocks"), "/boot"), None);
+        assert_eq!(parse_df_volume("", "/boot"), None);
+    }
+
     /// `RustAudit1` H9-01: a virtio-blk disk (/`dev/disk/virtual/virtio_block`/
     /// N/raw) is a disk, its name goes back to its directory, and its
     /// partitions are its own; RAM disks and registered disk images under
@@ -404,9 +459,14 @@ mod tests {
         for mounted in [false, true] {
             let t = crate::testutil::Tree::new("haiku-esp");
             t.file("/dev/disk/scsi/2/0/0/raw", img.clone());
+            let boot = "   Mounted at: /boot\n   Block Size:    2.0 KiB (2048 byte)\n Total Blocks:    1.0 MiB (512 blocks)\n  Free Blocks:    0.5 MiB (256 blocks)\n";
             let sys = Sys::new(
                 t.root(),
-                Box::new(crate::sys::FakeRunner::default().with("df", &df(mounted))),
+                Box::new(
+                    crate::sys::FakeRunner::default()
+                        .with("df", &df(mounted))
+                        .with("df /boot", boot),
+                ),
                 true,
             );
             let v = report(&sys, Family::Haiku, None, "x");
@@ -426,6 +486,13 @@ mod tests {
                 "mounted: {mounted}"
             );
             assert!(p("0", "esp_image").is_none());
+            // The mounts' figures (RT10m): /boot's from `df /boot`; the
+            // ESP's df gave none.
+            let m = |i: &str, k: &str| v.at(&["storage", "mounts", i, k]).and_then(Value::as_u64);
+            assert_eq!(m("0", "size_bytes"), Some(512 * 2048));
+            assert_eq!(m("0", "used_bytes"), Some(256 * 2048));
+            assert_eq!(m("0", "available_bytes"), Some(256 * 2048));
+            assert_eq!(m("1", "size_bytes"), None);
         }
     }
 }

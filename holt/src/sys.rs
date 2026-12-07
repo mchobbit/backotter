@@ -685,12 +685,10 @@ impl Sys {
     /// runner like every other tool: from the system directories, with its
     /// time limit, so a hung NFS or FUSE mount can't hang the dump.  No
     /// test of `path.exists()` first: that stat would hang on such a mount
-    /// with no time limit, and df fails on a missing path anyway.
-    #[cfg_attr(
-        all(target_os = "linux", target_pointer_width = "64"),
-        allow(dead_code)
-    )]
-    fn df_usage(&self, abs: &str) -> Option<(u64, u64, u64)> {
+    /// with no time limit, and df fails on a missing path anyway.  The
+    /// BSDs' and illumos' dumps ask it for every mount (RT10m), on any
+    /// build, so their tests answer through the runner too.
+    pub fn df_usage(&self, abs: &str) -> Option<(u64, u64, u64)> {
         let path = self.p(abs);
         let out = self.run("df", &["-Pk", path.to_str()?])?;
         parse_df_pk(&out)
@@ -890,10 +888,6 @@ fn usage_bytes(blocks: u64, bfree: u64, bavail: u64, frsize: u64) -> Option<(u64
 /// when it doesn't say or can't be a filesystem's.  The numbers are the
 /// three before the first "NN%" column that follows three numbers, so a
 /// filesystem name or mount point with spaces in it doesn't shift them.
-#[cfg_attr(
-    all(target_os = "linux", target_pointer_width = "64"),
-    allow(dead_code)
-)]
 fn parse_df_pk(text: &str) -> Option<(u64, u64, u64)> {
     let body: Vec<&str> = text
         .lines()

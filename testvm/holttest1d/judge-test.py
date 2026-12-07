@@ -1070,6 +1070,44 @@ class Geli(unittest.TestCase):
         self.assertIn("DIFF storage.disks.0.partitions.2.content.geli.provsize", out)
 
 
+class PoolFigures(unittest.TestCase):
+    """RT10m: an imported pool's allocated and free may differ between the
+    source's dump and the restored machine's; its size may not; nor may a
+    property, or a mount's device, which sits beside the mount's figures
+    (used_bytes and available_bytes, IGNORED by name since before RT10m)."""
+
+    def judge(self, src, dst):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t = os.path.join(tmp, "src.json"), os.path.join(tmp, "dst.json")
+            for path, d in ((s, src), (t, dst)):
+                with open(path, "w") as f:
+                    json.dump(d, f)
+            r = subprocess.run([sys.executable, "-I", JUDGE, s, t], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def dump(self):
+        return {"format": "bko-holt", "schema": 1, "storage": {
+            "mounts": [{"target": "/", "fstype": "ufs", "device": "vtbd0p3", "size_bytes": 100,
+                        "used_bytes": 40, "available_bytes": 50}],
+            "zfs": {"tools": {"imported_pools": [{"name": "rpool", "size": 1000, "allocated": 300, "free": 700,
+                                                  "properties": {"size": "1000", "ashift": "12"}}]}}}}
+
+    def test_figures_that_vary(self):
+        src, dst = self.dump(), self.dump()
+        dst["storage"]["zfs"]["tools"]["imported_pools"][0].update(allocated=310, free=690)
+        dst["storage"]["mounts"][0].update(used_bytes=45, available_bytes=45, size_bytes=101)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a pool's space in use changes as the machine runs", out)
+
+    def test_size_compared(self):
+        src, dst = self.dump(), self.dump()
+        dst["storage"]["zfs"]["tools"]["imported_pools"][0]["size"] = 2000
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("imported_pools.0.size", out)
+
+
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
 

@@ -272,7 +272,7 @@ pub fn report(
         o.put("mounted_at", mounted_at(&s.d.name));
         disks_json.push(o.build());
     }
-    let mounts_json: Vec<Value> = mount_list
+    let mut mounts_json: Vec<Value> = mount_list
         .iter()
         .map(|m| {
             Obj::new()
@@ -284,6 +284,8 @@ pub fn report(
                 .build()
         })
         .collect();
+    // Each mount's size and space used (RT10m).
+    super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
     let fstab = match sys.read("/etc/fstab") {
         Some(t) => Value::Arr(
             mounts::parse_fstab(&t)
@@ -423,7 +425,13 @@ mod tests {
     #[test]
     fn report_of_a_dragonfly_disk() {
         let t = crate::testutil::Tree::new("dfly-report");
+        // / answers df (RT10m); /boot doesn't, and devfs isn't asked.
+        let df_root = format!("df -Pk {}", t.root().join("").display());
         let runner = crate::sys::FakeRunner::default()
+            .with(
+                &df_root,
+                "Filesystem   1024-blocks Used Available Capacity Mounted on\nvbd0s1d@ROOT 1000 400 500 45% /\n",
+            )
             .with(
                 "dumpfs -m /dev/vbd0s1a",
                 "# newfs command for /dev/vbd0s1a (/dev/vbd0s1a)\nnewfs -b 32768 -f 4096 -m 8 -o time -s 256 /dev/vbd0s1a\n",
@@ -432,6 +440,7 @@ mod tests {
                 "hammer2 pfs-list /",
                 "Type        ClusterId (pfs_clid)                 Label\nMASTER      9a6ba7c6-d687-11f1-a493-010000000000 LOCAL\nMASTER      9a6ba7c6-d687-11f1-a493-010000000001 ROOT\n",
             );
+        let calls = runner.calls.clone();
         let sys = dfly_sys(&t, runner);
         let v = report(&sys, Family::DragonFly, None, "2026-12-04T00:00:00Z");
         let at = |p: &[&str]| v.at(p).cloned();
@@ -535,6 +544,15 @@ mod tests {
             Some("vbd0s1d")
         );
         assert_eq!(at(&["storage", "mounts", "1", "device"]), Some(Value::Null));
+        // The mounts' figures (RT10m).
+        assert_eq!(u(&["storage", "mounts", "0", "size_bytes"]), Some(1000 * 1024));
+        assert_eq!(u(&["storage", "mounts", "0", "used_bytes"]), Some(400 * 1024));
+        assert_eq!(u(&["storage", "mounts", "0", "available_bytes"]), Some(500 * 1024));
+        assert_eq!(at(&["storage", "mounts", "1", "size_bytes"]), None);
+        assert_eq!(at(&["storage", "mounts", "2", "used_bytes"]), None);
+        let calls = calls.borrow();
+        assert!(calls.iter().any(|c| c.starts_with("df -Pk") && c.ends_with("/boot")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("df") && c.ends_with("/dev")), "{calls:?}");
         assert_eq!(
             s(&["storage", "mounts", "2", "device"]).as_deref(),
             Some("vbd0s1a")

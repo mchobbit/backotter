@@ -495,6 +495,62 @@ pub fn mounts_from_p(text: &str) -> Vec<mounts::FstabEntry> {
     mounts::parse_fstab(text)
 }
 
+/// File systems whose figures say nothing of a disk's space: kernel views,
+/// memory, another mount's directory again (nullfs, lofs) and Haiku's
+/// package views.  Their mounts get no `size_bytes`, `used_bytes` or
+/// `available_bytes` (RT10m), as Linux's `mounts::PSEUDO` leaves its own
+/// out of the dump.
+pub const NO_USAGE: [&str; 20] = [
+    "devfs",
+    "fdescfs",
+    "procfs",
+    "linprocfs",
+    "linsysfs",
+    "kernfs",
+    "ptyfs",
+    "tmpfs",
+    "mfs",
+    "nullfs",
+    "lofs",
+    "proc",
+    "mntfs",
+    "ctfs",
+    "objfs",
+    "sharefs",
+    "fd",
+    "dev",
+    "bootfs",
+    "packagefs",
+];
+
+/// Gives each of MOUNTS (the dump's `storage.mounts`, each with `target` and
+/// `fstype`) `size_bytes`, `used_bytes` and `available_bytes`, as Linux's
+/// have them (holt-json.md, "Mount sizes everywhere"; RT10m): USAGE's
+/// size, free and available bytes for its mount point.  None for a file
+/// system in `NO_USAGE`, for one a later mount at the same point hides (a
+/// lookup by path would get that one's), or where USAGE has no answer.
+pub fn add_usage(mounts: &mut [Value], usage: impl Fn(&str) -> Option<(u64, u64, u64)>) {
+    for i in 0..mounts.len() {
+        let (Some(target), Some(fstype)) = (mounts[i].get_str("target"), mounts[i].get_str("fstype"))
+        else {
+            continue;
+        };
+        if NO_USAGE.contains(&fstype)
+            || mounts[i + 1..]
+                .iter()
+                .any(|m| m.get_str("target") == Some(target))
+        {
+            continue;
+        }
+        if let Some((total, free, avail)) = usage(target) {
+            let m = &mut mounts[i];
+            m.put("size_bytes", total);
+            m.put("used_bytes", total.saturating_sub(free));
+            m.put("available_bytes", avail);
+        }
+    }
+}
+
 /// The report's partition JSON: the table's view, the name, the contents.
 pub fn found_json(f: &Found, mounted_at: Vec<String>, extra: Obj) -> Value {
     let mut o = Obj::new().set("name", f.name.as_str());
@@ -803,5 +859,36 @@ mod tests {
         let o = os_release(&sys).unwrap();
         assert_eq!(o.get("ID"), Some("omnios"));
         assert_eq!(o.get("VERSION_ID"), Some("r151058"));
+    }
+
+    /// RT10m: each mount gets its size, space used and space available from
+    /// the answer for its mount point, but a kernel or memory file system,
+    /// one a later mount at the same point hides, and one with no answer.
+    #[test]
+    fn mount_usage() {
+        let m = |t: &str, ty: &str| Obj::new().set("target", t).set("fstype", ty).build();
+        let mut ms = vec![
+            m("/", "ufs"),
+            m("/dev", "devfs"),
+            m("/tmp", "zfs"),
+            m("/tmp", "tmpfs"),
+            m("/home", "zfs"),
+            m("/var", "ufs"),
+        ];
+        add_usage(&mut ms, |t| match t {
+            "/" => Some((1000, 400, 300)),
+            "/tmp" | "/dev" => Some((5, 5, 5)),
+            "/home" => Some((2000, 2000, 1900)),
+            _ => None,
+        });
+        let f = |i: usize| {
+            ["size_bytes", "used_bytes", "available_bytes"].map(|k| ms[i].get(k).and_then(Value::as_u64))
+        };
+        assert_eq!(f(0), [Some(1000), Some(600), Some(300)]);
+        assert_eq!(f(1), [None; 3]);
+        assert_eq!(f(2), [None; 3]);
+        assert_eq!(f(3), [None; 3]);
+        assert_eq!(f(4), [Some(2000), Some(0), Some(1900)]);
+        assert_eq!(f(5), [None; 3]);
     }
 }

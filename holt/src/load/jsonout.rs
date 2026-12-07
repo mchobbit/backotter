@@ -1008,7 +1008,8 @@ pub fn plan_doc(
                         .arr(&["storage", "mounts"])
                         .iter()
                         .find(|m| at.is_some() && m.get_str("target") == at.as_deref())
-                        .and_then(|m| m.get_u64("used_bytes"));
+                        .and_then(|m| m.get_u64("used_bytes"))
+                        .or_else(|| super::fit::used_beyond_mounts(v, &name));
                     Obj::new()
                         .set("partition", name.as_str())
                         .set("size_bytes", bytes)

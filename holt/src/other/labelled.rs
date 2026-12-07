@@ -496,7 +496,7 @@ pub fn report(
             disks_json.push(o.build());
         }
     }
-    let mounts_json: Vec<Value> = mounted
+    let mut mounts_json: Vec<Value> = mounted
         .iter()
         .map(|m| {
             Obj::new()
@@ -508,6 +508,8 @@ pub fn report(
                 .build()
         })
         .collect();
+    // Each mount's size and space used (RT10m).
+    super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
     let fstab = match sys.read("/etc/fstab") {
         Some(t) => Value::Arr(
             mounts::parse_fstab(&t)

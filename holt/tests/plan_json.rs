@@ -657,6 +657,69 @@ fn corpus_size_verdicts_are_fits() {
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
+/// RT10m: the other systems' dumps carry their mounts' figures and their
+/// pools', and the size verdicts give the space used from them: a mount on
+/// the largest partition, its pool's `allocated` when it is the pool's one
+/// device (not a mirror's half), the disklabel's mounts inside it added up.
+/// The verdicts stay fit's: `cant_resize` (`other_family`) smaller and
+/// `bigger` bigger, as fit doesn't change these tables.  The corpus dumps
+/// are from before RT10m, so the figures are put in here as a new dump
+/// would have them.
+#[test]
+fn other_systems_verdicts_use_their_figures() {
+    use bko_holt::load::fit::verdict;
+    let cases: [(&str, &str, Option<u64>); 9] = [
+        ("haiku6", "scsi_2_0_0", Some(1_000_000)),
+        ("omnios60", "c3t0d0", Some(7_000_000)),
+        ("omnios60-mirror", "c3t0d0", None),
+        ("freebsd15", "vtbd0", Some(7_000_000)),
+        ("hardenedbsd15", "vtbd0", Some(1_000_000)),
+        ("openbsd8", "sd0", Some(1_000_000)),
+        ("netbsd11", "ld0", Some(1_000_000)),
+        ("dragonfly6", "vbd0", Some(4_000_000)),
+        ("alpinebsd", "ld0", Some(1_000_000)),
+    ];
+    for (g, disk, want) in cases {
+        let src = std::fs::read_to_string(corpus().join(g).join("src.json")).unwrap();
+        let mut v = json::parse(&src).unwrap();
+        let before = verdict(&v, disk, "sdq", 1 << 30);
+        assert_eq!(before.used_bytes, None, "{g}: a figure before RT10m");
+        // Each mount with a device of its own: 1, 2, 3 ... million bytes in
+        // use, by its place in the list; each pool 7 million allocated.
+        let mounts = v.at_mut(&["storage", "mounts"]).and_then(Value::as_array_mut).unwrap();
+        for (i, m) in mounts.iter_mut().enumerate() {
+            if m.get_str("device").is_some() {
+                m.put("size_bytes", 9_000_000_000u64);
+                m.put("used_bytes", (i as u64 + 1) * 1_000_000);
+                m.put("available_bytes", 1_000_000u64);
+            }
+        }
+        if let Some(pools) = v
+            .at_mut(&["storage", "zfs", "tools", "imported_pools"])
+            .and_then(Value::as_array_mut)
+        {
+            for p in pools {
+                p.put("allocated", 7_000_000u64);
+                p.put("free", 1_000_000u64);
+            }
+        }
+        let size = v
+            .arr_at(&["storage", "disks"])
+            .iter()
+            .find(|d| d.get_str("name") == Some(disk))
+            .and_then(|d| d.get_u64("size_bytes"))
+            .unwrap();
+        let smaller = verdict(&v, disk, "sdq", size / 10 * 9 / 512 * 512);
+        assert_eq!(
+            (smaller.verdict, smaller.reason.as_deref(), smaller.used_bytes),
+            ("cant_resize", Some("other_family"), want),
+            "{g}: {smaller:?}"
+        );
+        let bigger = verdict(&v, disk, "sdq", size / 10 * 11 / 512 * 512);
+        assert_eq!((bigger.verdict, bigger.used_bytes), ("bigger", want), "{g}: {bigger:?}");
+    }
+}
+
 #[test]
 fn private_text_comparison() {
     let plan = "a\ncat > /x <<'EOF'\npassword=1\nimage=/v\nEOF\nb\n";

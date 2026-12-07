@@ -362,6 +362,23 @@ chosen (restic or borg).
   for one from before (below, "A snapshot whose read-back failed").
   `stick --json` passes it on in the machine's row; any other value makes
   the row `unreadable`.
+- `keyboard` and `time` (top level, beside `layout`) are what the stick
+  reads before any password: the layout to offer for the repository
+  password and the zone to show the machine's times in (holt-json.md,
+  "The dump's new facts (J15)"; rescue-screens.md, items 6 and 7).  The
+  backup tool's part: copy the dump's own `keyboard` and `time` sections
+  (`bko-holt dump` writes both on every platform since RT10l), as they
+  are, into system.json's top level, so they survive a `layout` left out
+  for room; and in `keyboard` fill `at_setup` with the layout active when
+  the repository password was typed at set-up (`{"layout": L, "variant":
+  V}` in XKB's names, or `"ssh"`), from a set-up hook that isn't built
+  (rescue-screens.md's open question 12), null until then.  It runs
+  `dump` without `--keyboard-desktop` until holt-json.md's open question
+  33 is answered.  Each section stays under 16 KiB (bko-holt's
+  `SECTION_MAX`; bigger makes the machine's row unreadable).  Until the
+  tool writes them, `stick --json` passes on the sections in `layout`
+  (built at RT10l: a machine whose layout was dumped by a bko-holt with
+  RT10l gets its layout offered and its zone shown already).
 - `sequence` goes up by one with each backup of that machine, so "which copy is
   newer" never depends on clocks.
 - `repository_id` lets the stick confirm it reached the right repository and

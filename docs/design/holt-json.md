@@ -77,7 +77,8 @@ at d001100 plus the uncommitted tree, read 2026-11-24.  "The screens" is
   offers only Start again.
 - **The dump gains** `keyboard` and `time` sections and every platform's
   mount sizes, so the stick can offer the machine's layout and show its
-  times (J15).
+  times (J15).  The two sections are built (RT10l, 2026-12-07: "What
+  RT10l built"); the mount sizes are RT10m's.
 - **Size:** RT10's core (RT10a-RT10j) is ~8 d est., against the 3-4 d
   `rescue-tui.md` counted; with D11's `stick --json`, the dump's new
   sections, per-disk fit, the `open` stage and the recovery-words command
@@ -227,9 +228,11 @@ Read from the code, so the protocol is built on what's there.
   with no size (`holt/src/other/`).  ZFS pool `allocated`/`free` are left
   out.  fit falls back to an ext superblock's free blocks.
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
-  `/etc/default/keyboard` or any keymap file.
+  `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
+  `keyboard` section: `src/keyboard.rs`.)
 - No time zone: only `storage.sys_tz_minuteswest` (Linux's `sys_tz`, for
-  FAT's `time_offset`).
+  FAT's `time_offset`).  (Since RT10l the dump's `time` section:
+  `src/tz.rs`; `sys_tz_minuteswest` stays.)
 - `load` reads the dump by `format` and `schema` (exactly 1) and by path, so
   new top-level keys are ignored (`layout.rs` `from_json`).
 
@@ -1043,8 +1046,12 @@ only when it is a UUID), a string field over 4 KiB
   holds no layout for one from before.  A row from a bko-holt before this
   has no member.
 - `keyboard` and `time` are system.json's top-level sections of those
-  names passed on as they are, null until the backup tool writes them
-  (RT10l's dump sections): the screens then say US English and UTC.
+  names passed on as they are.  Until the backup tool writes them (or
+  where it left one out), the dump's own sections in system.json's
+  `layout` stand in (RT10l; `stick.rs`'s `SECTIONS_FROM_LAYOUT`, a
+  default taken there), `at_setup` null in them.  Null when neither has
+  one (a layout dumped before RT10l): the screens then say US English
+  and UTC.  The 16 KiB limit holds for either.
   `password_hint` is system.json's top-level `password_hint`
   (rescue-screens' open question 2; the key is `stick.rs`'s `HINT_KEY`).
 - `settings.toml` overrides need a TOML reader in bko-holt (open
@@ -1741,10 +1748,14 @@ The shape rescue-screens' item 6 draws (`console`, `boot_prompt`, `xkb`,
 `desktop`, `at_setup`, `canonical`, `notes`), as a new top-level section,
 with every field nullable.  Read by `dump` from the files that item
 lists, per platform, only files that are there, nothing run but
-`svcprop` on illumos (*Check*).  `desktop` reads users' layouts only with
+`svcprop` on illumos (*Check*; settled at RT10l: it works on omnios60).
+`desktop` reads users' layouts only with
 `--keyboard-desktop` (open question 3: new paths under `/home`), and never
 writes a user name.  `at_setup` is the backup tool's to fill, not
-dump's.  Haiku's binary `Key_map`: null in version 1.
+dump's.  Haiku's binary `Key_map`: null in version 1.  Built at RT10l
+(`src/keyboard.rs`), with `boot_prompt.xkb` added: the prompt's layout
+in XKB's names, so bko-rescue needn't map `native` itself ("What RT10l
+built").
 
 ### `time`
 
@@ -1753,7 +1764,9 @@ Rescue-screens' item 7 (`zone`, `zone_from`, `zone_file`, `posix_rule`,
 `posix_rule` is the TZif file's footer, which bko-holt reads itself (no
 zoneinfo needed on the stick); `content-match` compares a copied
 `/etc/localtime` with the zoneinfo tree, `zone1970.tab` names first.
-`storage.sys_tz_minuteswest` stays as it is, for FAT.
+`storage.sys_tz_minuteswest` stays as it is, for FAT.  Built at RT10l
+(`src/tz.rs`), with `rtc_from` `default` where no file says and the
+system's own default is UTC ("What RT10l built").
 
 ### Mount sizes everywhere
 
@@ -1780,8 +1793,9 @@ and `free_blocks` but not a bare `free` or `allocated`.  What must go into
 `IGNORED` in the same commit as the dump change: `time.measured_at`,
 `time.utc_offset_seconds` and `time.abbreviation` (RT10l), and the
 imported pools' `allocated` and `free` (RT10m), which differ between the
-source's dump and the restored machine's.  (*Check* at RT10l; judge.py is
-shared with running work.)
+source's dump and the restored machine's.  (Settled at RT10l: the three
+`time` fields are in `IGNORED`; nothing in `keyboard` differs between two
+dumps of one machine.  RT10m adds the pools'.)
 
 ## The dry run, end to end
 
@@ -2122,7 +2136,7 @@ need; `compact()` gives one line per event.
 | RT10j | `HT_VARIANT=json` and the dry-run check in HoltTest1; recorded runs into the fake's scenarios | ht1.sh, ht1-bsd.sh, scenarios | five guests, both runs | 0.5 d + runs | RT10g, RT10h; pick-host slots |
 | | *Core, what RT12 needs: ≈ 8 d* | | | | |
 | RT10k | `stick --json` (D11) | stick.rs, main.rs | fake config partitions; one image boot-test | 1 d | RT10a; the TOML question |
-| RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
+| RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78: "What RT10l built") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
 | RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
 | RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
 | RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
@@ -4054,6 +4068,128 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
   holt's fixtures and corpus 545 checked, 0 problems.  Not run: a real
   stick.
 
+### What RT10l built
+
+Built 2026-12-07 (aa54ac78).  The dump has two new top-level sections,
+`keyboard` and `time`, after `boot`, on every platform `dump` runs on:
+Linux (`report.rs`), and FreeBSD, NetBSD, OpenBSD, DragonFly, illumos
+and Haiku (`other/mod.rs`'s `frame`).  The offline dumps (Redox, Sculpt,
+Tiny Hat) get neither.  The schema stays 1.
+
+- **`keyboard` (`src/keyboard.rs`):** `console` (the file the console
+  map comes from, its native name, and a `vconsole.keymap` on the
+  kernel command line), `boot_prompt`, `xkb` (X's or the console's XKB
+  setting), `desktop`, `at_setup` (always null from `dump`), `canonical`
+  (`xkb` first, else the console map mapped) and `notes`.  Linux reads,
+  first found: vconsole.conf, conf.d/keymaps, rc.conf, sysconfig/keyboard,
+  conf.d/loadkmap, rc.d/rc.keymap, then `/etc/default/keyboard` (no
+  native name).  FreeBSD and DragonFly read rc.conf(.local) `keymap`,
+  NetBSD wscons.conf `encoding`, OpenBSD `/etc/kbdtype`, illumos
+  `svcprop -p keymap/layout svc:/system/keymap:default`.  Native names
+  map to XKB through systemd's kbd-model-map table (Linux) and word and
+  variant rules (the BSDs and illumos).
+- **`boot_prompt`:** where a start-up passphrase is typed and with which
+  map.  Linux: none unless crypttab, a LUKS container or a ZFS
+  `keylocation=prompt` says one is asked; then GRUB (cryptodisk; US
+  unless grub.cfg loads a keymap) or the initramfs, by builder:
+  initramfs-tools `KEYMAP=y`, dracut's i18n module, mkinitcpio's
+  keymap or sd-vconsole hook before encrypt, booster `vconsole: true`,
+  mkinitfs's keymap feature.  FreeBSD with GELI: the loader, US.
+  OpenBSD with softraid CRYPTO: boot, US.  `boot_prompt.xkb` is new to
+  the spec: the prompt's layout in XKB's names.
+- **`desktop`:** only with `dump --keyboard-desktop` (open question 3).
+  It reads the homes of /etc/passwd's users with uid 1000 to 59999 (at
+  most 64): KDE's kxkbrc, Xfce's keyboard-layout.xml, sway, Hyprland,
+  COSMIC, and GNOME's dconf `user` database (GVDB read by bko-holt).
+  Each layout once, with its source, never a user name or a path.
+- **`time` (`src/tz.rs`):** `zone` and `zone_from` (the
+  `/etc/localtime` link, a hint file, a content match against the
+  zoneinfo tree, or none), `zone_file`, `posix_rule` (the TZif footer,
+  read by bko-holt), `utc_offset_seconds` and `abbreviation` worked out
+  from the rule at `measured_at` (the dump's `generated`), and `rtc` with
+  `rtc_from`.  The BSDs read their own files: `/etc/wall_cmos_clock`,
+  NetBSD's `rtclocaltime`, OpenBSD's `kern.utc_offset`.  illumos reads
+  `/etc/default/init` `TZ=` and `/etc/rtc_config`.  Haiku reads the zone
+  from "Time settings"; no rule.
+- **`stick --json`:** a machine's `keyboard` and `time` are its
+  system.json's own when not null, else the layout's dump's
+  (`SECTIONS_FROM_LAYOUT`).  So the screens use them now, before the
+  backup tool copies them.
+- **bko-rescue:** the start-up keyboard prompt reads
+  `boot_prompt.xkb` first, then the old guess.  The Machine, Repository
+  and Snapshot screens already read `keyboard` and `time` from `stick
+  --json`; they now get real values instead of US English and UTC.
+- **judge.py:** `IGNORED` takes `time.measured_at`,
+  `time.utc_offset_seconds` and `time.abbreviation`.
+- **holt_schema.py:** the two sections' shapes, in the stick's rows and
+  in a dump (`bko-holt` documents).
+- **Fixtures:** `holt/tests/fixtures/dump-sections-json/`, one golden per
+  platform (six Linux ones: Debian, Arch, Fedora, Alpine, GRUB
+  cryptodisk, an empty root).  The arm64 corpus dumps carry the sections
+  now; their plans changed only in `layout.sha256`.
+
+**Defaults chosen** (each said once here):
+
+- `stick --json` falls back to the layout's sections
+  (`SECTIONS_FROM_LAYOUT`, `stick.rs`).
+- `rtc_from` is `default` where no file says, and the system's default
+  is UTC.
+- A Linux system counts as asking at start-up only for crypttab, LUKS or
+  a ZFS prompt key.  Plymouth isn't told apart from the plain prompt.
+- An initramfs builder bko-holt doesn't know gives `us_fallback` null.
+- NetBSD, DragonFly, illumos and Haiku get `boot_prompt.where` none:
+  bko-holt restores no encrypted start-up there.
+- Haiku's zone is read from a binary settings file by looking for an
+  Olson name after `timezone`: low confidence, null when not found.
+- `desktop`'s sources are the six named above.  GNOME reads only the
+  user's dconf file, not system defaults.
+
+**Spec problems:**
+
+- `at_setup` has no reader yet: bko-rescue's offer uses `canonical`
+  (rescue-screens' open question 12).
+- J15's *Check* on illumos is settled: on omnios60, `svcprop` gave
+  `US-English`, which maps to `us`.
+- Haiku's "Time settings" format is unverified: haiku6 has no such file,
+  so its zone is null.
+- On the guests, three facts stay null or unknown, as the files say:
+  freebsd15 and dragonfly6 have no `/etc/localtime` (libc then uses UTC,
+  and bko-rescue shows UTC); omnios60 has no `/etc/rtc_config`, so `rtc`
+  is unknown; haiku6 has neither zone nor RTC setting.
+
+**What waits:**
+
+- The backup tool: copying the dump's sections to system.json's top
+  level and filling `at_setup` (stick-config.md says how), and whether
+  it passes `--keyboard-desktop` (open question 33).
+- An image and release round: holt-bin and rescue-bin aren't rebuilt or
+  promoted, so images still carry a bko-holt without the sections.  Until
+  then a stick's layouts have none and the screens say US English and
+  UTC, as before.
+
+**Tested:**
+
+- The holt gate on cinqcent (holt-test.sh, Rust 1.85.1): cargo test
+  1323 passed, 0 failed, 6 ignored (lib 1252 passed, 3 ignored); 122
+  golden plans of 107 dumps, 0 differ, 0 break an invariant;
+  redact-corpus passed; redact-raw skipped (no raw dumps).  The three
+  `unused_qualifications` warnings in stick.rs's tests are older.
+- bko-rescue on czerny (Rust 1.85.1): cargo build without warnings,
+  cargo test 314 + 2 + 5 + 2 + 6 passed, abi/check.sh ok (54 facts, 10
+  symbols), pty-test.py, demo-test.py and app-test.py each 0 failed;
+  holt_schema.py over the scenarios and holt's fixtures 492 checked, 0
+  problems, and over the corpus dumps 108 checked, 0 problems.
+- HoltTest2 run t2h-20261207T0706-684a, one guest per platform, with
+  this tree's bko-holt (code 1b53ffc): gate:holt PASS; debian13,
+  freebsd15, netbsd11, openbsd8, dragonfly6 and haiku6 PASS; omnios60
+  FLAKY-FAIL: the first run's restored kernel panicked at boot
+  (`hment_remove() missing in hash table`, a guest kernel flake, not
+  the dump), the rerun PASS.  Each judge compared the two dumps with 0
+  differences.  holt_schema.py over the 13 dumps those runs kept: 0
+  problems.
+- Not run: HoltTest1 by hand (HoltTest2's cells run it); a real stick;
+  a desktop machine with `--keyboard-desktop` (fixtures only).
+
 ## Decisions
 
 - **J1. How bko-rescue finds bko-holt's protocol.**  `bko-holt --version
@@ -4233,6 +4369,9 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
    `plan_changed`); open only if J20 isn't taken.
 3. **Desktop layouts** in the dump: read `kxkbrc` and dconf under
    `/home` (rescue-screens' open question 12)?  Specified behind a flag.
+   (Answered with J15, approved with the RT10 steps: behind a flag.
+   Built at RT10l: `dump --keyboard-desktop`; whether the backup tool
+   passes it is open question 33.)
 4. **`stick --json` and `settings.toml`:** a TOML-subset reader in
    bko-holt (rescue-tui's open question 4), or settings in JSON?  Until
    then (RT10k, as specified): ignored, with the note `settings_ignored`;
@@ -4623,3 +4762,15 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     commit (or rescue-bin from a later one), and its checks say so.  Or
     nothing: the backup tool says the read-back failed at backup time,
     and Disks says when the stick's copy was written.
+33. **Desktop layouts at each backup** (from RT10l's build, 2026-12-07;
+    open).  `dump --keyboard-desktop` reads the users' own layouts (KDE's
+    kxkbrc, GNOME's dconf, Xfce, sway, Hyprland, COSMIC) under their
+    homes, as open question 3 asked: no user name is written, but the
+    backup tool would read files under `/home` as root at every backup,
+    and system.json is readable without the password.  The keyboard
+    offer names them after the backup's own ("Its desktop also had
+    ...").  *Recommended:* the backup tool doesn't pass the flag until a
+    `settings.toml` key turns it on (open question 4 first), so the
+    offer rests on `canonical` alone, as today.  Or always pass it: the
+    offer's second line works for every machine, and a German desktop
+    over a US console is caught.

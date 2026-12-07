@@ -1402,13 +1402,22 @@ holt_schema.py over the scenarios.  No holt change.
   `snapshots --json` (a list, or rustic's groups).  Its wrong password is
   rustic_core's error C002 ("No suitable key found"); the other codes are
   told by ssh's and the OS's words (`repo::MARKERS`).
-- **Times:** no `system.json` has a `time` section before RT10l, so the
-  Machine screen says UTC (system.json's `written`), and Snapshot each
-  backup's own offset (`02:00 UTC+01:00`), saying so.  With a section,
-  the zone's TZif footer, else its `posix_rule`, is worked out here
-  (`time::Rule`, no libc); the order is `time::ORDER`.
-- **The keyboard:** no dump records one before RT10l, so there's no
-  offer, and the password screen says the backup doesn't say.  Linux
+- **Times:** `stick --json` gives each machine's `time` section:
+  system.json's own once the backup tool writes it, until then the
+  dump's in its layout (RT10l, built 2026-12-07).  A machine with
+  neither (a layout dumped before RT10l) has the Machine screen say UTC
+  (system.json's `written`), and Snapshot each backup's own offset
+  (`02:00 UTC+01:00`), saying so.  With a section, the zone's TZif
+  footer, else its `posix_rule`, is worked out here (`time::Rule`, no
+  libc); the order is `time::ORDER`.  A Haiku machine's dump names the
+  zone but carries no rule (Haiku has no zoneinfo), so a stick with no
+  zoneinfo of its own (Haiku's) shows each backup's offset for it.
+- **The keyboard:** `keyboard.canonical` comes the same way (RT10l); a
+  machine whose backup has none gets no offer, and the password screen
+  says the backup doesn't say.  The keyboard at start-up reads
+  `boot_prompt.xkb`, the prompt's layout in XKB's names, first.
+  `at_setup` isn't read: it is null until the backup tool's set-up hook
+  (rescue-screens.md's open question 12).  Linux
   changes the layout with `ckbcomp | loadkeys` (by a file in the
   session's directory); the other platforms' mapping table is open
   question 11 (`keyboard::NATIVE`, empty), so there, as on Haiku, the
@@ -1530,9 +1539,11 @@ mount that refuses every mount).
     says "goes on".  A problem the plan still has opens its help screen
     when Restore is pressed (a text line can't take the focus).
   - The keyboard at start-up: `keyboard::boot_prompt` reads RT10l's
-    `boot_prompt` (US for `us_fallback`, the loader and OpenBSD's boot;
-    the console's layout where `native` is named); no dump has it yet,
-    so the Passphrases line says it isn't known.  Its screen has a <
+    `boot_prompt`: its `xkb` when given, else US for `us_fallback`, the
+    loader and OpenBSD's boot, else the console's layout where `native`
+    is named; where none of these is given (`where` `none`, a builder
+    bko-holt doesn't know, a dump before RT10l) the Passphrases line says
+    it isn't known.  Its screen has a <
     Back > so Esc is Back, as the mock's text says.
   - Resume (J14 interim): `status --json` with the map after Disks (a
     resume's passphrase is asked once) and again with the keys; shown

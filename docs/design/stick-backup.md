@@ -438,7 +438,8 @@ BackShot1's standing permission, so it waits for the user's go-ahead.
 
 ## Later (not v1)
 
-- Every stack bko-holt dumps (LUKS, LVM, md RAID, btrfs, ZFS and the rest).
+- Every stack bko-holt dumps (LUKS, LVM, md RAID, btrfs, ZFS and the rest):
+  planned in stick-stacks.md.
 - A bko-rescue screen for it, and `system.json` on BACKOTTER so bko-rescue
   restores from the stick's own partition.
 - Read-only btrfs snapshots of `backups` after each run, and pruning.

@@ -1,0 +1,80 @@
+# One layout for every backup location
+
+Status: approach approved by the user 2026-12-07; details below are
+recommendations, not yet approved. Nothing is built.
+
+## Decision
+
+Every place BackOtter keeps backups (partition 4 of the stick, a partition
+on another disk such as `foo1024`, mybig512, an sftp server) uses the same
+layout, so bko-holt, bko-rescue, bko-stick-backup, bko-stick-restore and a
+person at a shell read all of them one way.
+
+The user first proposed one folder per backup (`bko2612071638/` holding the
+JSON and the backup itself). Chosen instead (2026-12-07): one restic/rustic
+repository per machine per location, where each backup is a snapshot, because
+a folder per backup stores every backup in full. Estimate for a 40 GB machine
+changing about 1 GB between backups: 10 backups take 400 GB as folders and
+about 49 GB as snapshots; on a 512 GB stick that is about 10 backups as
+against well over 100.
+
+## Layout
+
+```
+<top of the filesystem>/backotter/
+  README.txt                       plain text: what this is, how to restore by hand
+  store.json                       {"schema": 1, "created": ...}
+  machines/<install-id>/
+    repo/                          the restic/rustic repository
+    backups.txt                    plain text, one line per snapshot (see below)
+    README.txt                     hostname, OS, disks, how to restore this machine
+    logs/<UTC stamp>/              each run's logs
+```
+
+- **Each snapshot describes itself.** `/.bko-holt/system.json`, the layout
+  dump, LUKS headers and the keyboard layouts (Q33) go inside the snapshot
+  with `--add-file` (holt-json.md open question 23). A snapshot can never be
+  separated from its own layout.
+- **"Checked" is the snapshot's tag**: `bko-unchecked` until the run's
+  read-back passes, then removed. No separate `restorable.json`.
+- **`backups.txt` is for people**, one line per snapshot, e.g.
+  `bko2612071638  checked  thinkpad  1a2b3c4d`. It can always be rebuilt from
+  the repository, and the repository wins where they differ.
+- `<install-id>` as in stick-config.md (`/var/lib/backotter/install-id`, or
+  `root-<root filesystem UUID>` for a machine that never ran BackOtter).
+
+## What it simplifies
+
+- bko-rescue's disk scan ("Scan this computer's disks for backups") looks
+  for `backotter/store.json` on every partition, p4 of its own stick
+  included. The partition 4 source needs no reader of its own (gap survey
+  2026-12-07, decision 1 becomes this).
+- Decisions 2 and 3 of the same survey mostly go away: bko-stick-restore and
+  bko-rescue read the same thing, and bko-stick-restore can retire once
+  bko-rescue passes its Q25-Q33 cases.
+- Open question 28's "(none: choose a backup)" row applies everywhere.
+
+## Open questions
+
+1. **One repository per machine, or one per location?** Recommended: per
+   machine. Each machine keeps its own password, and one machine's owner
+   can't read another's backups. Cost: identical OS files across machines
+   are stored once per machine.
+2. **Old sticks** (round-20261206, mybig512) have
+   `/backups/machines/<install-id>/` with `layouts/` and `restorable.json`.
+   Recommended: bko-stick-backup moves a machine's folder to the new layout
+   at its next run (same repository, rename only); bko-rescue reads the old
+   layout read-only until the next image round after that.
+3. **Where on an sftp server or a plain directory?** Recommended: the
+   `backotter/` folder at the path the user gives, same layout.
+
+## Order
+
+1. Fork release round with `--add-file` (rustic_core fabc1069, rustic
+   74f17fb, restic 297d0581b), holt-json.md open question 23.
+2. bko-stick-backup writes the new layout (stick-backup.md "On the new
+   partition" changes).
+3. bko-rescue's scan and store reader.
+4. Tests: stick-backup-qemu.py's Q cases on the new layout, a migration
+   case from an old stick, a bko-rescue restore from p4 and from a second
+   disk.

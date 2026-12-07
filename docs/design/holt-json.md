@@ -3986,7 +3986,8 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     and at the next start, and no system.json in the snapshot on OpenBSD
     and Haiku (their restores use the stick's copy).
 24. **The whole file before `body` beside the older copies** (from open
-    question 19's build; not answered).  `stick_write` tries, in order:
+    question 19's build; answered: approved 2026-12-07 by the user, the
+    recommendation; not built yet).  `stick_write` tries, in order:
     the whole file beside the older copies, `body` beside them, the whole
     file once they are gone, `body` once they are gone, then nothing.
     Take free 1 MiB, an old system.json of 10 MiB and a new one of 10

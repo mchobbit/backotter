@@ -52,9 +52,9 @@ pub(crate) mod sysupdate;
 pub mod testutil;
 pub(crate) mod transactional;
 pub(crate) mod truenas;
+pub(crate) mod tz;
 pub(crate) mod zfs_be;
 pub(crate) mod zfsbootmenu;
-pub(crate) mod tz;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

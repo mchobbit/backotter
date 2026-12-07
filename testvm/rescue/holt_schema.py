@@ -308,7 +308,7 @@ UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 # until it writes them, the dump's in its layout; recordings and fixtures
 # from before RT10l may give a part of one, so a row's fields are Opt.
 XKB_PAIR = Obj({"layout": STR, "variant": S_})
-PROMPT_WHERE = ("initramfs", "grub", "loader", "boot", "plymouth", "none")
+PROMPT_WHERE = ("initramfs", "grub", "loader", "boot", "system", "plymouth", "none")
 KEYBOARD_FIELDS = {
     "console": Or(NULL, Obj({"source": S_, "native": S_, "cmdline": S_})),
     "boot_prompt": Or(NULL, Obj({"where": Enum(*PROMPT_WHERE), "builder": S_, "native": S_, "us_fallback": B_,

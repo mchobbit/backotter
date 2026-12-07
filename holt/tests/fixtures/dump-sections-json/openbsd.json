@@ -13,7 +13,7 @@
       "builder": "boot",
       "native": null,
       "us_fallback": true,
-      "why": "OpenBSD's boot asks for a softraid CRYPTO passphrase with no keymap",
+      "why": "OpenBSD's boot asks for a softraid CRYPTO or RAID1C passphrase with no keymap",
       "xkb": {
         "layout": "us",
         "variant": null
@@ -28,7 +28,7 @@
       "from": "console"
     },
     "notes": [
-      "the start-up prompt uses US: OpenBSD's boot asks for a softraid CRYPTO passphrase with no keymap"
+      "the start-up prompt uses US: OpenBSD's boot asks for a softraid CRYPTO or RAID1C passphrase with no keymap"
     ]
   },
   "time": {

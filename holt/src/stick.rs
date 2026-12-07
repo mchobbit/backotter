@@ -89,7 +89,9 @@ const SMALL_MAX: u64 = 64 << 10;
 /// URL, the hint): one longer makes the machine `unreadable`.
 pub const FIELD_MAX: usize = 4096;
 
-/// The biggest `keyboard` or `time` section passed on, as compact JSON.
+/// The biggest `keyboard` or `time` section passed on, as compact JSON:
+/// a bigger one of system.json's own makes the machine `unreadable`, a
+/// bigger one in its layout is passed as null.
 pub const SECTION_MAX: usize = 16 << 10;
 
 /// Whether a machine's `keyboard` and `time` come from its layout (the
@@ -1119,18 +1121,24 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
     // system.json's own `keyboard` and `time`, which the backup tool
     // writes (stick-config.md, "system.json"); until it does, or where it
     // left one out, the dump's own in `layout` (RT10l), with `at_setup`
-    // null there: `SECTIONS_FROM_LAYOUT`.
+    // null there: `SECTIONS_FROM_LAYOUT`.  An oversized one of its own
+    // makes the row unreadable; an oversized one from the layout, only a
+    // stand-in, is passed as null (review of RT10l: it once took the
+    // machine off the stick).
     let section = |k: &'static str, big: &mut Option<&str>| -> Value {
-        let own = v.and_then(|v| v.get(k)).filter(|x| !x.is_null());
-        let dumped = v
-            .and_then(|v| v.at(&["layout", k]))
-            .filter(|_| SECTIONS_FROM_LAYOUT);
-        match own.or(dumped) {
-            Some(x @ Value::Obj(_)) if x.compact().len() <= SECTION_MAX => x.clone(),
-            Some(Value::Obj(_)) => {
-                big.get_or_insert(k);
-                Value::Null
-            }
+        let fits = |x: &Value| x.compact().len() <= SECTION_MAX;
+        if let Some(own) = v.and_then(|v| v.get(k)).filter(|x| !x.is_null()) {
+            return match own {
+                Value::Obj(_) if fits(own) => own.clone(),
+                Value::Obj(_) => {
+                    big.get_or_insert(k);
+                    Value::Null
+                }
+                _ => Value::Null,
+            };
+        }
+        match v.and_then(|v| v.at(&["layout", k])).filter(|_| SECTIONS_FROM_LAYOUT) {
+            Some(x @ Value::Obj(_)) if fits(x) => x.clone(),
             _ => Value::Null,
         }
     };
@@ -2818,7 +2826,8 @@ mod tests {
 
     /// RT10l: with no `keyboard` or `time` of its own, a machine's are its
     /// layout's (the dump's); its own win; an oversized one in the layout
-    /// makes the row unreadable as its own would.
+    /// is passed as null and the row stays choosable; an oversized one of
+    /// its own makes the row unreadable.
     #[test]
     fn sections_from_the_layout() {
         let lay = |kb: &str| {
@@ -2855,8 +2864,9 @@ mod tests {
         assert_eq!(b.str_at(&["keyboard", "at_setup"]), Some("ssh"));
         assert_eq!(b.str_at(&["time", "zone"]), Some("Europe/Berlin"));
         let h = row("hopper");
-        assert_eq!(h.get_str("state"), Some("unreadable"));
-        assert!(h.get_str("why").unwrap().contains("keyboard section"));
+        assert_eq!(h.get_str("state"), Some("ok"));
+        assert!(h.get("keyboard").is_some_and(Value::is_null));
+        assert_eq!(h.str_at(&["time", "zone"]), Some("Europe/Berlin"));
     }
 
     #[test]

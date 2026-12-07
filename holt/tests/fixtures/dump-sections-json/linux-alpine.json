@@ -13,7 +13,7 @@
       "builder": "mkinitfs",
       "native": "de-latin1",
       "us_fallback": false,
-      "why": "mkinitfs.conf features has keymap",
+      "why": "mkinitfs.conf features has keymap (cryptroot)",
       "xkb": {
         "layout": "de",
         "variant": null

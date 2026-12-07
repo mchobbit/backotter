@@ -13,7 +13,7 @@
       "builder": "initramfs-tools",
       "native": null,
       "us_fallback": true,
-      "why": "initramfs.conf KEYMAP=n",
+      "why": "initramfs.conf KEYMAP=n (cryptroot)",
       "xkb": {
         "layout": "us",
         "variant": null
@@ -33,7 +33,7 @@
       "variant": "nodeadkeys",
       "from": "xkb"
     },
-    "notes": ["the start-up prompt uses US: initramfs.conf KEYMAP=n"]
+    "notes": ["the start-up prompt uses US: initramfs.conf KEYMAP=n (cryptroot)"]
   },
   "time": {
     "zone": "Europe/Berlin",

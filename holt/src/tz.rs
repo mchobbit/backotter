@@ -245,12 +245,22 @@ fn zone(sys: &Sys, fam: Option<Family>) -> (Option<String>, &'static str, Option
                     return (Some(z), "symlink", Some(lt.to_string()));
                 }
             }
+            // A hint that disagrees with a copied /etc/localtime is stale
+            // (a Gentoo-style copy beside an old /etc/timezone): the copy
+            // is what libc reads, so its bytes decide (review of RT10l).
+            let agrees = |z: &str| {
+                let p = format!("{zi}/{z}");
+                sys.readlink(lt).is_some()
+                    || !sys.is_file(lt)
+                    || !sys.is_file(&p)
+                    || sys.same_bytes(&resolve(sys, lt), &p) != Some(false)
+            };
             for h in HINTS {
                 let z = match sys.readlink(h) {
                     Some(t) => zone_of_target(&t),
                     None => named_in(sys, h),
                 };
-                if let Some(z) = z {
+                if let Some(z) = z.filter(|z| agrees(z)) {
                     let file = if sys.is_file(lt) {
                         lt.to_string()
                     } else {
@@ -261,7 +271,7 @@ fn zone(sys: &Sys, fam: Option<Family>) -> (Option<String>, &'static str, Option
             }
             // Old Red Hat and SUSE: ZONE= / TIMEZONE= in /etc/sysconfig/clock.
             for key in ["ZONE", "TIMEZONE"] {
-                if let Some(z) = assignment(sys, "/etc/sysconfig/clock", key).filter(|z| olson(z)) {
+                if let Some(z) = assignment(sys, "/etc/sysconfig/clock", key).filter(|z| olson(z) && agrees(z)) {
                     return (Some(z), "hint-file", sys.is_file(lt).then(|| lt.to_string()));
                 }
             }
@@ -765,5 +775,29 @@ mod tests {
         assert_eq!(zone_of_target("/etc/elsewhere"), None);
         assert_eq!(parse_utc("2026-11-22T01:00:11Z"), Some(1_795_309_211));
         assert_eq!(parse_utc("2026-11-22 01:00:11"), None);
+    }
+
+    /// Review of RT10l: a hint file that disagrees with a copied
+    /// /etc/localtime (a stale /etc/timezone) yields to its bytes.
+    #[test]
+    fn stale_hint_yields_to_the_copy() {
+        let t = crate::testutil::Tree::new("tz-stale");
+        let ny = tzif("EST5EDT,M3.2.0,M11.1.0");
+        t.file("/etc/timezone", "Europe/Berlin\n")
+            .file("/etc/localtime", &ny)
+            .file("/usr/share/zoneinfo/zone1970.tab", "US\t+404251-0740023\tAmerica/New_York\n")
+            .file("/usr/share/zoneinfo/America/New_York", &ny)
+            .file("/usr/share/zoneinfo/Europe/Berlin", tzif("CET-1CEST,M3.5.0,M10.5.0/3"));
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        assert_eq!(
+            zone(&sys, None),
+            (Some("America/New_York".to_string()), "content-match", Some("/etc/localtime".to_string()))
+        );
+        // A hint that agrees stays the answer.
+        t.file("/etc/timezone", "America/New_York\n");
+        assert_eq!(zone(&sys, None).1, "hint-file");
+        // One whose zone file isn't there can't be checked: kept.
+        t.file("/etc/timezone", "Asia/Tokyo\n");
+        assert_eq!(zone(&sys, None).0.as_deref(), Some("Asia/Tokyo"));
     }
 }

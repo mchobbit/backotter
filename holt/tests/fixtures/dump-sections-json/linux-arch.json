@@ -13,7 +13,7 @@
       "builder": "mkinitcpio",
       "native": "de-latin1-nodeadkeys",
       "us_fallback": false,
-      "why": "mkinitcpio HOOKS has keymap",
+      "why": "mkinitcpio HOOKS has keymap (cryptroot)",
       "xkb": {
         "layout": "de",
         "variant": "nodeadkeys"

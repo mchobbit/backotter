@@ -108,7 +108,7 @@ records and says so under \"warnings\".
   --keyboard-desktop
                   the keyboard section lists the users' own desktop layouts
                   too (KDE, GNOME, Xfce, sway, Hyprland, COSMIC), read from
-                  their homes: no user name is written
+                  their homes: no user name is written; not with --disk
   -h, --help      show this help
 
 Exit status: 0 on success, 2 for bad arguments, 3 when the system isn't
@@ -325,6 +325,11 @@ fn dump(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if keyboard_desktop && !disks.is_empty() {
+        // The systems --disk describes get no keyboard section.
+        eprintln!("bko-holt dump: --keyboard-desktop doesn't go with --disk\n\n{DUMP_USAGE}");
+        return ExitCode::from(2);
     }
     let sys = match sysroot {
         Some(d) => {

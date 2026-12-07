@@ -158,7 +158,10 @@ pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
 /// FreeBSD's loader and OpenBSD's boot, which are US by nature), the
 /// console's own layout where the prompt loads one (`native` named);
 /// None where the dump doesn't say (`where` `none`: nothing is asked at
-/// start-up; a builder bko-holt doesn't know; every dump before RT10l).
+/// start-up; a builder bko-holt doesn't know; two prompts in different
+/// layouts, holt-json.md's open question 34; every dump before RT10l).
+/// `where` `system` (a container the running system opens) gives its
+/// `xkb`, the console's map.
 pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
     let b = kb?.get("boot_prompt").filter(|b| !b.is_null())?;
     if let Some(x) = b.get("xkb") {
@@ -269,6 +272,14 @@ mod tests {
         // Nothing asked at start-up, or a builder bko-holt doesn't know.
         let none = kb(r#"{"boot_prompt": {"where": "none", "builder": null, "native": null, "us_fallback": null, "why": "no encrypted container asks for a passphrase at start-up", "xkb": null}}"#);
         assert_eq!(boot_prompt(Some(&none)), None);
+        // Asked by the running system after start-up (review of RT10l): the
+        // console's map.
+        let sys = kb(r#"{"boot_prompt": {"where": "system", "builder": null, "native": null, "us_fallback": false, "why": "home_crypt: asked after start-up, with the console's map", "xkb": {"layout": "de", "variant": null}}}"#);
+        assert_eq!(boot_prompt(Some(&sys)), Some(Xkb { layout: "de".into(), variant: None }));
+        // Two prompts in different layouts: no answer, so no offer.
+        let two = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": null, "why": "two start-up prompts in different layouts: initramfs us (...), then the running system de (...)", "xkb": null},
+                         "canonical": {"layout": "de", "variant": null, "from": "xkb"}}"#);
+        assert_eq!(boot_prompt(Some(&two)), None);
         // A layout that isn't XKB's form is no answer.
         let bad = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": null, "native": null, "xkb": {"layout": "de; reboot", "variant": null}}}"#);
         assert_eq!(boot_prompt(Some(&bad)), None);

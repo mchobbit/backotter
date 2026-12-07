@@ -444,6 +444,29 @@ impl Sys {
         }
     }
 
+    /// A regular file's bytes, at most MAX, from a file a user of the
+    /// machine owns (--keyboard-desktop): opened without following a link
+    /// in its last part and without waiting (a FIFO or device put in its
+    /// place is refused, not waited on), its type checked on the open
+    /// file.  None: not such a file, bigger than MAX, or a platform whose
+    /// open flags bko-holt doesn't know (review of RT10l).
+    pub fn read_user_file(&self, abs: &str, max: u64) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow_nonblock()?)
+            .open(self.p(abs))
+            .ok()?;
+        let m = f.metadata().ok()?;
+        if !m.is_file() || m.len() > max {
+            return None;
+        }
+        let mut b = Vec::new();
+        f.take(max.saturating_add(1)).read_to_end(&mut b).ok()?;
+        (b.len() as u64 <= max).then_some(b)
+    }
+
     pub fn read(&self, abs: &str) -> Option<String> {
         self.read_bytes(abs)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -671,6 +694,37 @@ impl Sys {
         let path = self.p(abs);
         let out = self.run("df", &["-Pk", path.to_str()?])?;
         parse_df_pk(&out)
+    }
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK`, from each platform's fcntl.h (holt has no
+/// libc crate): Linux's differ by architecture.  None elsewhere.
+#[allow(clippy::unnecessary_wraps)]
+const fn nofollow_nonblock() -> Option<i32> {
+    if cfg!(target_os = "linux") {
+        let nofollow = if cfg!(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )) {
+            0o100_000
+        } else {
+            0o400_000
+        };
+        Some(nofollow | 0o4000)
+    } else if cfg!(any(
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )) {
+        Some(0x0100 | 0x0004)
+    } else if cfg!(any(target_os = "illumos", target_os = "solaris")) {
+        Some(0x2_0000 | 0x80)
+    } else {
+        None
     }
 }
 

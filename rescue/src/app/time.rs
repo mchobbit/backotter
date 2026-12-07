@@ -13,8 +13,10 @@
 //! 3. else each time's own offset, as rustic-bko stored it
 //!    (`2026-11-22T02:00+01:00`), shown as `02:00 UTC+01:00`.
 //!
-//! Before RT10l no `system.json` has a `time` section, so a machine's
-//! times are its offsets (a snapshot) or UTC (system.json's `written`).
+//! Until the backup tool writes system.json's own `time`, `stick --json`
+//! passes its layout's (RT10l); a machine whose layout was dumped by a
+//! bko-holt before RT10l has none, so its times are its offsets (a
+//! snapshot) or UTC (system.json's `written`).
 //! No libc: the rule is evaluated here, so it works the same on all
 //! seven platforms, Haiku's (no zoneinfo tree) included.
 

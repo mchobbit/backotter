@@ -190,6 +190,11 @@ fn sysroot_dump_keyboard_and_time() {
         !text.contains("/home/ada") && !text.contains("\"ada\""),
         "a user's name or home in the dump"
     );
+    // --disk's systems get no keyboard section: the flag is refused there
+    // (review of RT10l).
+    let o = bin(&["dump", "--keyboard-desktop", "--disk", "/dev/null"], &env);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(stderr(&o).contains("--keyboard-desktop doesn't go with --disk"));
 }
 
 /// Dumps the machine the tests run on (a Debian 13 host or guest) and checks

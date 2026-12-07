@@ -13,7 +13,7 @@
       "builder": "grub",
       "native": null,
       "us_fallback": true,
-      "why": "GRUB_ENABLE_CRYPTODISK=y (a LUKS container), and grub.cfg loads no keymap",
+      "why": "GRUB_ENABLE_CRYPTODISK=y (/boot is in a LUKS container), and grub.cfg loads no keymap",
       "xkb": {
         "layout": "us",
         "variant": null
@@ -28,7 +28,7 @@
       "from": "console"
     },
     "notes": [
-      "the start-up prompt uses US: GRUB_ENABLE_CRYPTODISK=y (a LUKS container), and grub.cfg loads no keymap"
+      "the start-up prompt uses US: GRUB_ENABLE_CRYPTODISK=y (/boot is in a LUKS container), and grub.cfg loads no keymap"
     ]
   },
   "time": {

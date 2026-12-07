@@ -1501,6 +1501,13 @@ reverse-video space: the bar is reverse-video spaces in every profile
   then flushed and read-only again), as
   `backotter/machines/<install id>/restore-logs/<time>.log.gz`, and to the
   repository if reachable.
+- A log whose stamp isn't later than every other log there removes none
+  (holt-json.md's open question 26).  Done and Failure then say, after
+  "The log is on the stick, in lovelace's folder.", in place of the path:
+  "A clock looks wrong: another log there is stamped 2026-12-10 09:00:00
+  UTC, later than this one (2026-11-23 14:26:30 UTC), so none was
+  removed: copy old ones off."  Failure's box has no row to spare for
+  both.
 - If the stick is still in when < Restart > is pressed, a message says
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.

@@ -849,7 +849,8 @@ that's there but different means "repartitioned or reformatted since writing".
 
 A system.json is read up to 64 MiB (bko-holt's `SYSTEM_MAX`), and each
 machine's restore logs may take 22 MiB: the 10 newest of 2 MiB, and the
-one being written.  So before step 2, with the partition mounted, the
+one being written (more under a wrong clock: holt-json.md's open question
+26).  So before step 2, with the partition mounted, the
 backup tool calls `stick_write` (below), which checks the room with
 `room_check(marker, len, room)` in bko-holt's `src/stick.rs`
 (holt-json.md's open question 13, approved 2026-11-26):
@@ -1018,7 +1019,13 @@ half-written, and the stick's root filesystem is in RAM: the config partition is
 the only storage left that survives a reboot.  So every restore, successful or
 not, writes `restore-logs/<UTC timestamp>.log.gz` under its machine directory,
 capped at 2 MiB compressed, keeping the 10 newest.  The new log is written
-before the oldest is removed, so a machine's logs take up to 22 MiB.  The
+before the oldest is removed, so a machine's logs take up to 22 MiB.  A log
+whose stamp isn't later than every other log there removes none
+(holt-json.md's open question 26): a clock is wrong, this computer's or the
+one that saved the later log, and the end screen says so, with the latest
+stamp.  The log just written is never removed.  So under a wrong clock a
+machine may keep more than 10 until the far-off log is copied off; the
+backup tool's room check still keeps room for the next one.  The
 backup tool warns when the partition can't hold them (holt-json.md's open
 question 13, "Room on the partition" above).  It's also copied to the
 repository when that's reachable.  Logs name hosts, devices and paths, never

@@ -3265,6 +3265,87 @@ nothing (open question 20)".  Nothing of it waits on the backup tool.
     in the same second after boot); the report stays in RAM.  And
     restore logs under a wrong clock: open question 26.
 
+### What a wrong clock and the restore logs built
+
+Built 2026-12-07 (open question 26, approved 2026-12-07 by the user, the
+recommendation), 9fb733ea, "rescue: a restore log under a wrong clock
+removes none (open question 26)".  Nothing of it waits on the backup tool
+but the room check's warning, which only the backup tool's write shows.
+
+- **bko-rescue:** `restore::logs_to_remove` takes the names in the
+  machine's `restore-logs/` and the new log's.  When another log's stamp
+  isn't earlier than the new one's, none go, and the latest stamp comes
+  back.  Else the others beyond the newest `LOGS_KEPT` - 1 go, by stamp.
+  The new log is never among them.  `prune` removes them and returns a
+  `Pruned` (report.rs's, now shared): how many went, or the two stamps.
+  `save_to_stick_dir` returns it, and `LogAt::Stick` keeps the stamps as
+  `clock`.
+- **Done and Failure:** with `clock`, the log words are "The log is on the
+  stick, in lovelace's folder.  A clock looks wrong: another log there is
+  stamped 2026-12-10 09:00:00 UTC, later than this one (2026-11-23
+  14:26:30 UTC), so none was removed: copy old ones off."  They take the
+  path's rows: Failure's box has no row to spare with a 3-line error.  The
+  new log's stamp names its file.
+- **A log from the future** stops the removal for every later restore,
+  until it is copied off.  Each end screen then says the clock words, with
+  the future stamp.  Once it is gone, the next log removes the oldest down
+  to 10 again.
+- **bko-holt:** `stick.rs`'s `room_check` warned of nothing once a
+  machine's logs took more than 11 x 2 MiB, though the next log still
+  needs its own 2 MiB.  It now keeps room for at least that one (and the
+  folder's cluster when there is none).  Nothing changes with 10 or fewer.
+  `LOGS_KEPT`'s doc says there may be more under a wrong clock.
+- **Defaults chosen** (each in one place):
+  - The clock words show whenever another log is as late or later, even
+    with fewer than 10 logs, when nothing would have gone anyway
+    (`logs_to_remove`'s doc).
+  - A log of the same second (a `.log` beside a `.log.gz`, or two dead
+    clocks) counts as not earlier: none go, and the words say "the same
+    second as this one" (`logs_to_remove`'s doc, `logs_clock`).
+  - The clock words replace the path on both end screens, and are shorter
+    than the reports' (`logs_clock`'s doc in `strings.rs`).
+  - The stamps are shown as `YYYY-MM-DD HH:MM:SS`, UTC (report.rs's
+    `stamp_words`, now shared).
+- **Tested** on czerny (Rust 1.85.1), from a private tree: cargo build
+  without warnings; cargo test 328 + 2 + 5 + 2 + 6 passed, 0 failed (new:
+  `a_wrong_clock_removes_no_log`, `a_wrong_clock_keeps_the_log_just_written`,
+  `only_the_newest_logs_are_kept` now checks what `prune` returns; the
+  app's `a_failed_restore_under_a_wrong_clock_keeps_its_log`, golden
+  `app-failure-log-clock`, new, and
+  `a_restore_under_a_right_clock_removes_the_oldest_log`; no other golden
+  changed); abi/check.sh ok (54 facts, 10 symbols); pty-test.py 117 ok,
+  demo-test.py 383 ok, app-test.py 364 ok, 0 failed each;
+  holt_schema.py 554 checked over testvm/rescue/scenarios and 35 over
+  holt/tests/fixtures, 0 problems.  The holt gate on cinqcent, from a
+  private tree under cmp-run.sh --reserve 2 4 (WEAR_TAG oq26:holt):
+  cargo-test 1417 passed, 0 failed (`write_time_room_check` gained the 12
+  logs case); golden-plans 122 planned, 0 differ; redact-corpus ok;
+  redact-raw skipped (no raw dumps).
+- **Not run:** the header test in the BSD, illumos and Haiku guests (no C
+  fact changed).
+- **Spec problems:**
+  - Failure's box can't hold the path and the clock words together: a
+    message's text past its rows is cut, not scrolled.  So the clock words
+    take the path's place.  The path to the machine's folder is then not on
+    the screen; the folder is named by install id, not hostname.
+  - A clock set ahead (2099) writing onto 10 real logs is later than all of
+    them, so the oldest real log goes at once, with no clock words.  The
+    next restore under a right clock says them.  As for reports.
+  - A log under a dead clock (2000) is the oldest by stamp, so the next
+    log under a right clock removes it first once there are 10 others.  As
+    for reports.
+  - Two restores ending in the same second (two dead clocks) give the same
+    name: `copy_in`'s `create_new` fails with "File exists", and the log
+    stays in RAM with that reason.  Pre-existing, not fixed (the reports'
+    same case was listed in open question 20's review).
+- **Waits on a release round:** no image or rescue-bin set carries this
+  bko-rescue, nor holt-bin this bko-holt.  A later round must build both
+  and the images with them.
+- **Waits on the backup tool:** `room_check`'s warning reaches a user only
+  through the backup tool's `stick_write`, which isn't built.  The new
+  layout (backup-store.md) keeps each machine's `restore-logs/` beside its
+  `repo`: nothing here changes with it.
+
 ### What the snapshot's own layout built
 
 Built 2026-11-26 as far as it can be before the backup tool (open question
@@ -5364,7 +5445,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     container, a VM), on which platforms, and what that costs the families
     that need the host's devices today.  Not started.
 26. **A wrong clock and the restore logs** (from open question 20's
-    review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).  bko-rescue names each restore log by the
+    review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)": "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's
     `restore-logs/`, `prune` keeps the 10 newest by name.  Under a dead
     clock (2000-01-01) the new log sorts first.  With 10 logs already

@@ -2204,6 +2204,38 @@ out with the code and size, or none).
     `app-machine-no-layout.utf8-colour` was re-blessed for that sentence
     alone.
 
+## What RT10o's open stage changed
+
+Built 2026-12-07 with holt's `open` stage (holt-json.md's "What RT10o
+built"):
+
+- `plan::Status` reads status's `resume.stages` (`resume_stages`: only
+  `plan::GO_ON_STAGES`; a stage it doesn't know is no Go on, with a
+  reason) and `earlier`: the targets `ours`, not `same_identity`, not
+  `recorded`.  `work_found` counts them when partition's row is done
+  (`found_earlier`), so after a reboot Resume is offered and a resume's
+  passphrase is asked once.
+- Go on's runs (`App::runs_of`) are `resume.stages`, each `--only STAGE
+  --commit`; from a bko-holt before RT10o (no `stages`), status's `next`
+  to close as before.  Review's plan names `erase_required` for the disks
+  this session has no record of; when Go on opens first, Review passes
+  over it (open's own gate, `open_refused`, is asked of bko-holt when it
+  runs).  Review's "goes on from" names "Open the disks"
+  (`demo::stage_label`).
+- The Restore's rows: `open`'s events go on assemble's row
+  (`restore::row_of`), and the rows Go on doesn't run are as status says
+  (`before_go_on`): ticked when done, else "nothing to do".  Try again
+  runs `resume.stages` when Go on opens, and an `all_done` status after a
+  reboot (its close row reads done when nothing is open) isn't taken as
+  Done while `earlier` names a target.
+- Tests: `go_on_after_a_reboot_opens` (plan.rs) and the app test
+  `go_on_after_a_reboot_opens_first` on the new scenario
+  `app-rec-reboot` (make-disk-fixtures.py's `reboot()`: app-rec-debian13
+  after a reboot, the open stage's events built, not recorded);
+  holt_schema.py knows `resume.stages`.
+- Not changed: Cancel?'s and Power off's words still say a restart means
+  starting again (holt-json.md's open question 40).
+
 ## The app on top (later)
 
 Scoped here so the order is clear; each gets its design when it starts.

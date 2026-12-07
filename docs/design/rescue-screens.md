@@ -1096,13 +1096,15 @@ that the same keys give the same characters there.
 
 ## 7. Resume offer
 
-Shown only when `status` finds bko-holt's work on these disks.  `status`
-can't see inside encrypted containers or an unmounted tree, so bko-rescue
-first gets the passphrases, then opens and mounts what's there (`--only
-assemble`, `--only mount`, which open what exists and never make it anew:
-RT10 is to confirm that), then runs `status --json` again.  A stage still
-"unknown" after that is looked at again after mounting, never taken as
-done.
+Shown only when `status` finds bko-holt's work on these disks: this
+session's records, or after a reboot a disk that holds an earlier
+restore of this layout (its table and identifiers, not the old
+computer's own disk).  `status` can't see inside encrypted containers or
+an unmounted tree, so bko-rescue first gets the passphrases, then runs
+`status --json` with them.  After a reboot Go on opens what is there
+first (`--only open`, which never makes anything anew: holt-json.md's
+J14, built at RT10o), then mounts it.  A stage still "unknown" is never
+taken as done.
 
 ```text
  BackOtter rescue                                                         Resume
@@ -1139,10 +1141,16 @@ done.
   a stopped copy has too, so until that mark exists the copy always runs
   again.
 - Go on leads to Review, which says "Nothing is erased: the restore goes
-  on from "Copy your files back"" and still asks for the serials.  It then
-  runs `load --only STAGE --commit` once per stage, from `status`'s `next`
-  to `close`, with a fresh `status --json` between runs (load has no
-  `--from`; `--through` always starts at `partition`).
+  on from "Copy your files back"" (after a reboot, from "Open the disks")
+  and still asks for the serials.  It then runs `load --only STAGE
+  --commit` once per stage, the stages `status` names for Go on
+  (`resume.stages`: from its `next` to `close`, or after a reboot `open`,
+  then mount, the copy, boot and close), with a fresh `status --json`
+  between runs (load has no `--from`; `--through` always starts at
+  `partition`).
+- After a reboot, on the old computer's own disks, or when a container's
+  only key was a temporary one the reboot lost, there is no Go on: only
+  Start again, with bko-holt's reason.
 - Start again goes to Review as for new disks.
 - Back goes to Passphrases (or Disks, with no encryption).
 

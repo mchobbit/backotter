@@ -166,7 +166,11 @@ system.  It's read-only, so it describes the image, not the stick:
   feature (marker.py refused one without it since 134286f), and the
   warning says it can't tell.  Each image's boot test checks the marker's
   list against its bko-holt's (`holt-features`); a marker with no
-  `holt_features` passes, so the images in use today still pass.
+  `holt_features` passes, so the images in use today still pass.  Since
+  RT10o the list has `open_stage` (`load --only open` and status's
+  `resume.stages`: Go on after a reboot); a stick without it offers Start
+  again alone after a reboot.  The backup tool needn't warn of it: no
+  backup depends on it.
 - `config_partition` describes the config partition as built: its number, size,
   FAT label, and FAT volume serial (random per build, in the form `blkid`
   shows). A stick that was repartitioned or reformatted afterwards no longer

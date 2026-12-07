@@ -72,9 +72,10 @@ at d001100 plus the uncommitted tree, read 2026-11-24.  "The screens" is
   exists, so a stopped copy would be skipped by `--through` and booted.
   Under `--json`, restore is done only with a mark written after the
   stage's last command (J10).  `--only assemble` makes containers anew, so
-  "open what exists" needs a non-creating `open` stage (J14, RT10o); until
-  it lands, and whenever temporary keys were lost to a reboot, Resume
-  offers only Start again.
+  "open what exists" is a non-creating `open` stage (J14, built at RT10o):
+  after a reboot Go on opens what the first session made, then mounts and
+  copies again.  When a temporary key was lost to the reboot, or the disk
+  is the source machine's own, Resume offers only Start again.
 - **The dump gains** `keyboard` and `time` sections and every platform's
   mount sizes, so the stick can offer the machine's layout and show its
   times (J15).  The two sections are built (RT10l, 2026-12-07: "What
@@ -840,7 +841,7 @@ names resolve): `status::rows`, structured.
  "marks": {"partitioned": ["nvme0n1"], "restore_started": true, "restore_complete": false, "boot": false},
  "targets": [{"source": "sda", "node": "nvme0n1", "ours": true, "same_identity": false, "recorded": true}],
  "temporary_keys": [{"name": "cryptsrv", "kept": true}],
- "resume": {"go_on": false, "why": ["assemble would make cryptroot anew: the open stage isn't in this bko-holt"]},
+ "resume": {"go_on": false, "why": ["vda -> /dev/nvme0n1: assemble would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/nvme0n1, which wipes it first"], "stages": []},
  "open": {"containers": [{"source": "dm-1", "node": "/dev/mapper/cryptsrv"}], "pools": [], "mounted": []},
  "problems": []}
 ```
@@ -860,11 +861,21 @@ names resolve): `status::rows`, structured.
   still there.  A reboot loses them; until `boot` has added the restored
   key file, those containers can't be opened again.
 - `resume` (J14): whether "Go on" can be offered, with every reason it
-  can't.  `go_on` is true only when every target is `recorded`, or (with
-  the `open` stage, RT10o) `ours` and not `same_identity`; and no
-  temporary key is lost before `boot` ran; and no stage `--through` would
-  run next makes something anew over this session's restore
-  (`remake_after_restore`).  Otherwise the Resume screen offers only Start
+  can't.  `go_on` is true only when every target is `recorded`, or is an
+  earlier restore's (`target::resumable`: the layout's table, `ours`, not
+  `same_identity`) and Go on opens it (RT10o); and no temporary key is
+  lost before `boot` ran (when Go on opens: `key_lost`'s texts); and no
+  stage `--through` would run next makes something anew over this
+  session's restore (`remake_after_restore`).  `stages` (RT10o): what Go
+  on runs, in order, each `--only STAGE --commit`: when it opens, `open`,
+  then `mount`, `restore` and `boot` unless done (or nothing), then
+  `close`, never `assemble` or `format`; else the writing stages from
+  `next`; empty without Go on.  Go on opens when an unrecorded target is
+  an earlier restore's, or what assemble made is there but closed
+  (`Reading::openable`).  With nothing to open, file systems not all
+  there are no Go on (the first run stopped before format ended); behind
+  containers that can't be told until they're open, and mount then fails
+  on what's missing.  Otherwise the Resume screen offers only Start
   again: `--only close` if anything is open, then `--only partition` with
   every target in `--erase` (it wipes, and clears the copy marks), then
   `--through close`, `--erase` kept.  bko-rescue never works this out
@@ -1518,7 +1529,9 @@ lists every one.
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new, `--json` only (J19): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity` | Review with the disk in the ERASED list, or Start again |
-| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` (RT10o) |
+| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, or it is the source machine's own disk (`same_identity`) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`) | Resume's Start again |
+| `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
 | `archiver_missing` | plan.rs `archiver_problem` | `program` | report |
 | `archiver_not_bko` | plan.rs `archiver_problem` | `program`, `version` | report |
@@ -1738,7 +1751,7 @@ run would refuse):
   (`--only assemble`, `--only format`, or `--through` after `--only
   close` left the containers closed: with this session's record,
   `--through` skips `partition` even with `--erase`) is
-  `remake_after_restore`.  The ways on are `--only open` (RT10o) and
+  `remake_after_restore`.  The ways on are `--only open` and
   `--only mount`, or Start again (`--only partition` with `--erase`, then
   `--through`), which wipes first.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
@@ -1775,11 +1788,13 @@ what exists" needs a stage that only opens:
   can't be opened, and Resume offers only Start again.  Nor when every
   target is `ours` and `same_identity` with no record: the old system's
   own disk and load's work can't be told apart (`resume.go_on` false).
-- *Check* at RT10o each family's (softraid's volume, GELI's providers,
-  Ubuntu Core's kept headers).
-- Until RT10o lands, `resume.go_on` is true only within the session that
-  made the disks (every target `recorded`), and after a reboot Resume
-  offers Start again alone.
+- Checked at RT10o: softraid's volume has no probe, so its opening reads
+  the chunk's metadata magic itself (bioctl would make a new volume on a
+  chunk without); GELI's providers by the probe's `geli`; Ubuntu Core's
+  kept headers through `luks_keep_header`'s own opening.
+- Built at RT10o ("What RT10o built"): `--only open` opens and takes the
+  disks as this session's (their partition records, and the `opened`
+  mark), so the stages after it run as within the first session.
 
 ## The dump's new facts (J15)
 
@@ -1996,8 +2011,8 @@ From rescue-screens' "What the screens need from bko-holt", item by item:
    (RT10e); not on the target (Principle 3).
 3. Safe re-runs of assemble and mount: not today (`--only assemble`
    makes anew, and after a reboot `--through` does too); refused under
-   `--json` by J19's gate (RT10c), with the `open` stage to follow
-   (RT10o).
+   `--json` by J19's gate (RT10c); after a reboot the `open` stage
+   (RT10o) opens instead.
 4. Codes: `target_too_small`, `data_wont_fit` with figures, every code
    above; `keys[].new_ok` for a kept header (RT10b-RT10d).
 5. `ISSUES` to `/issues`; `--no-redact`'s first line naming every kind
@@ -2187,7 +2202,7 @@ need; `compact()` gives one line per event.
 | RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78, review fixes d7bffdb1: "What RT10l built", "What the review of RT10l changed") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
 | RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them (built e1e32776, review fixes 2d497576: "What RT10m built") | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
 | RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section (built ef6b1f6d: "What RT10n built") | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
-| RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
+| RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back (built 2ed75ba4: "What RT10o built") | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
 | RT10p | `recovery-words OUT --json` (J21) | recovery.rs, recoverycmd.rs, main.rs | unit tests on recovery.rs's vectors; NO_COMMIT | 0.5 d | RT10a; J21; needed by RT11's Repository screen |
 | | *All of RT10 ≈ 16 d* | | | | |
 
@@ -4553,6 +4568,128 @@ SRC=PCT|fill`, `--fit-largest` unchanged, so text-mode plans don't change
   HT_FIT=fill` on Chopin, `debian13` and `rocky10-lvm`, PASS.  Not run:
   the BSD and offline drivers (fit is Linux only), HoltTest2.
 
+### What RT10o built
+
+Built 2026-12-07 (2ed75ba4 holt, 4cca9845 bko-rescue, c69a7240
+HoltTest1).  J14 as recommended.  Open's commands are a list of their
+own, so open adds nothing to the text plans, the plan document or
+`plan_sha256`.  The main restore's `--target-metadata` (below) is in
+every plan, so every golden plan was blessed again for that one flag.
+
+- **The stage** (load/mod.rs): `Stage::Open` between assemble and format,
+  not in `Stage::WRITING`: `--only open` runs it, `--through open` is
+  refused.  Its commands are `Built::open`, pushed by each assemble
+  builder beside what it makes (load/open.rs), in assemble's order.
+- **The openers**, each after its members' read-backs and each skipped
+  when it is open already, so open runs again safely:
+  - md: `mdadm --assemble NODE --run --uuid=U MEMBERS`, after stopping an
+    array the rescue system assembled from those members under another
+    name;
+  - LUKS: `cryptsetup open [--key-file=K] DEV NAME` (a kept header's too);
+  - LVM: `vgchange --devicesfile "" --devices PVS --activate y
+    --ignoreactivationskip VG`, and `lvchange -p rw` first for an LV the
+    layout keeps read-only (assemble's closers made it so);
+  - ZFS: `zpool import -f -N -o cachefile=none -R TARGET -d DEV... ID`
+    (`-t ID HERE` for a pool imported under another name; illumos `-d
+    /dev/dsk`), each encryption root's `zfs load-key -L file://KEY`
+    (`--key-file`'s, else load's temporary key), assemble's mountpoint,
+    the zvols' wait on Linux;
+  - GELI: `geli attach` with the key arguments assemble used (none,
+    attended: geli asks);
+  - softraid: `bioctl -c C -l CHUNK [-p PASS] softraid0`, the passphrase
+    through assemble's mode-600 copy, only when the chunk holds softraid
+    metadata (`marcCRAM` at block 16: bko-holt's probe has no softraid,
+    and bioctl would make a new volume on a chunk without).
+- **The read-back** (readback.rs `identity`): a member still holds the
+  layout's container type and identifier (a pool's GUID, or its name
+  where the GUID isn't kept); nothing a run changes (md's events, a
+  pool's txg).  A difference stops the stage, "left alone, nothing
+  opened on it".
+- **The open gate** (target.rs): `resumable` (the layout's table,
+  `is_ours`, not `same_identity`) and, under `--json`, `open_gate` in
+  place of `erase_gate`: a target with no record that isn't resumable is
+  `open_refused` (`why` `table`, `not_ours`, `same_identity`).  Both
+  modes: `key_lost` (status.rs `lost_key_problems`) for a container whose
+  only key was load's temporary one, gone after a reboot, or (LUKS, GELI)
+  replaced by boot's restored key file.
+- **Adoption** (exec.rs): after open's commands and its read-back
+  (assemble's row done), each target with no record that `resumable`
+  takes gets its partition record, as partition writes it, and
+  `RUN_DIR/opened` is written (`status::opened_marker`; partition removes
+  it).  Text mode and `--json` alike, so the stages after it pass J19's
+  gate.
+- **status** (status.rs): `Reading::openable` (what assemble made is there,
+  closed, on the layout's tables); Go on opens when that holds or an
+  unrecorded target is resumable, and `resume.stages` lists what Go on
+  runs ("The documents", `resume`).  The temporary keys' check is
+  `key_lost`'s then.  `remake_after_restore` isn't asked when Go on
+  opens (it runs neither assemble nor format), and its text lost "the
+  open stage isn't in this bko-holt".  With the `opened` mark and no
+  boot mark, `next` is the first of mount, restore and boot not done,
+  else close: after a reboot close's row reads done (nothing is open),
+  which said `all_done`.
+- **The restore's root** (commands.rs): the main restore always passes
+  the archiver's `restore --target-metadata` (rustic-bko and restic-bko,
+  both since November 2026), so the target's root gets the snapshot's
+  root's owner, mode, times, extended attributes, ACLs and flags, set
+  last, whatever is in it.  A fresh root got them without the flag.  A
+  restore run again over a root it already filled (Go on after a reboot,
+  or Try again after a failed restore) didn't: HT_RESUME's first runs
+  found `/`'s mtime and atime as the second session left them (fsmeta
+  `DIFF mtime (dirs): .`), and a run without the reboot didn't.  Before,
+  only a btrfs layout with an alias left out passed it.
+- **The rest:** `wrong_passphrase` for open's `cryptsetup open` (exit 2),
+  open's events on assemble's row in `state_of`, `features` gains
+  `open_stage` (stick-config.md's `holt_features`), holt_schema.py's
+  `resume.stages`.
+- **Defaults chosen here:** open's commands aren't in the text plan, the
+  plan document or `plan_sha256` (open question 38); a target is
+  taken only by `resumable`, never the source's own disk, so the
+  commonest bare-metal case (the machine's own disk, rebooted) gets Start
+  again alone (open question 39); Go on after a reboot never runs
+  format, and with nothing to open the file systems must all be there;
+  adoption writes records in text mode too; the softraid magic check;
+  `found_earlier` in bko-rescue needs partition's row done.
+- **bko-rescue:** rescue-tui.md's "What RT10o's open stage changed".
+- **Tests:** load/mod.rs's stage order and `--through open`; open_stage.rs
+  over every corpus dump (open makes nothing, opens every container
+  assemble makes, each read-back before its opening; luks, md, lvm, zfs
+  and geli all met); status.rs's `a_reboot_goes_on_by_opening`,
+  `the_open_gate`, `a_reboot_with_a_luks_container`; readback.rs's
+  `a_containers_identity`; geli.rs's
+  `open_attaches_with_the_key_it_was_made_with`; softraid.rs's
+  `open_attaches_the_volume_only`; the status goldens' `resume.stages`.
+  HoltTest1 gains `HT_RESUME=1` (ht1.sh, ht1-bsd.sh): after the restore
+  stage the rescuer reboots, `status --json` must say Go on with `open`
+  first, then open, mount, restore (again, over the copy), boot and close
+  run, and verify judges the result.  ht1-bsd.sh's reboot is a power
+  cycle (QEMU stopped and started again on the same disks) through
+  console-boot.py: the rescuer's FreeBSD boot blocks ask for the restored
+  GELI provider's passphrase.  Where no target carries the layout's
+  identifiers (OpenBSD's MBR: open question 42) a reboot would get Start
+  again, so the rescuer stays up, close runs, and open runs next in the
+  same session.
+- **Waits for a release round:** bko-rescue reads `resume.stages`, which
+  only this bko-holt writes, so holt-bin and rescue-bin go out together;
+  the images' markers list `open_stage` from the next image round.
+- **Run 2026-12-07:** `HT_RESUME=1` on five guests.
+  `debian13-stack` (md, LUKS, LVM) and `debian13-zfs` on Chopin: every
+  stage PASS and verify PASS, once the restore passed `--target-metadata`
+  (the first runs found `/`'s times off; a `debian13-zfs` run without the
+  reboot didn't).  `freebsd15-geli` (a power cycle, the passphrase typed),
+  `omnios60` (ZFS) and `openbsd8-crypt` (softraid: close, then open in
+  the same session) on Cinqcent: every stage PASS; verify PASS for mtree,
+  the restored boot, boot state and health, and FAIL only on the dump's
+  `keyboard` and `time` sections, which the source dump lacks (the debug
+  run's setup dumps with holt-bin's older bko-holt).  A `debian13-stack`
+  run without the reboot on Cage failed on two `same_as` fields of the
+  second ESP's files, which a run with it didn't show: not RT10o's.
+  holt's gate on Copland: cargo test 1337 passed, 0 failed, 3 ignored;
+  122 golden plans, 0 differ after blessing; redact-corpus passed.
+  bko-rescue on Czerny: no warnings, cargo test 338 passed, abi/check.sh,
+  pty-test, demo-test and app-test 0 failed, holt_schema.py 681 checked,
+  0 problems.
+
 ## Decisions
 
 - **J1. How bko-rescue finds bko-holt's protocol.**  `bko-holt --version
@@ -4629,7 +4766,8 @@ SRC=PCT|fill`, `--fit-largest` unchanged, so text-mode plans don't change
   structured, with the space used only where a superblock says, never
   mounting (*recommended*: one place reads disks).  Or bko-rescue runs
   `lsblk`, `blkid` and a read-only mount itself.
-- **J14. Resume after a reboot.**  A non-creating `open` stage (RT10o,
+- **J14. Resume after a reboot.**  (Built at RT10o, 2ed75ba4: "What
+  RT10o built".)  A non-creating `open` stage (RT10o,
   ~2.5 d: new opening builders for every family), with status's `resume`
   deciding when Go on is offered (no lost temporary key, not the old
   system's own disk unrecorded); until it lands, Go on only within the
@@ -5179,3 +5317,61 @@ SRC=PCT|fill`, `--fit-largest` unchanged, so text-mode plans don't change
     rescue/src/app/disks.rs and strings.rs, with rescue-screens.md's text
     and app-test.py's screens: about 0.25 d.  Or leave the screens as
     they are: the figure stays for the plan's readers only.
+
+38. **Open's commands in the plan** (from RT10o's build, 2026-12-07;
+    open).  `--only open`'s commands are in no plan: not the text plan,
+    the plan document or `plan_sha256`.  So the Commands screen doesn't
+    show what Go on's open runs, and `--expect-plan` doesn't cover them
+    (they come from the same layout and arguments as assemble's, which it
+    covers).
+    *Recommended:* keep them out of the hash; add them to the plan
+    document as `open` (a stage's list of commands) when bko-rescue shows
+    them, Commands listing them on Go on: about 0.25 d each side.  Or hash
+    them too: every golden plan and recorded hash changes once.
+
+39. **Go on on the machine's own disk after a reboot** (from RT10o's
+    build, 2026-12-07; open).  J14 never takes a disk whose serial or WWID
+    is the dump's: after a reboot its old system and load's work can't be
+    told apart.  So the commonest bare-metal restore, onto the machine's
+    own disk, that reboots part way gets Start again alone, and copies
+    everything again.
+    *Recommended:* keep it so.  Principle 3 keeps load's marks off the
+    target, and a wrong Go on there would treat the old system as load's
+    work.  Or let a typed confirmation on Resume ("this is the restore I
+    started") stand for the record: a new load flag and bko-rescue's
+    screen, about 0.5 d, the risk the user's.
+
+40. **What Cancel? and Power off say of a restart** (from RT10o's
+    build, 2026-12-07; open).  Both say a restart means starting again from
+    the beginning (strings.rs).  Since RT10o that holds only on the
+    machine's own disk or with a lost temporary key; elsewhere Go on
+    opens and copies again.
+    *Recommended:* "after a restart, the restore may have to start again
+    from the beginning", the screens' goldens made again: about 0.1 d.
+    Or leave them: they promise less than there is.
+
+41. **`all_done` after a reboot** (from RT10o's build, 2026-12-07;
+    open).  After any reboot, status's close row reads done (nothing is
+    open), so `next` is null and `all_done` true, though the marks are
+    gone and the copy may not have finished.  `resume.stages` don't use
+    it, and bko-rescue's Try again doesn't take it as Done while a target
+    is `earlier`; a reader that trusts `all_done` alone is misled.
+    *Recommended:* under `--json`, `all_done` false while an unrecorded
+    target is resumable and there is no boot mark (text mode unchanged),
+    with a status test: about 0.25 d.  Or say in the spec that it means
+    "done as far as status can see".
+
+42. **Go on after a reboot on OpenBSD** (from RT10o's build, 2026-12-07;
+    open).  An OpenBSD target never carries the layout's identifiers as
+    J19 reads them: its MBR's signature is 0 and there is no GPT, so
+    `ours` is false and Go on isn't offered after a reboot (Start again).
+    The disk's disklabel DUID could be the one identifier left, but the
+    machine's own disk has it too, and an OpenBSD dump records no serial
+    or WWID, so a DUID match can't tell load's work from the old system
+    (J14's reason for refusing `same_identity`).  Nor can status see a
+    closed softraid volume (bko-holt's probe has no softraid), so it
+    can't offer to open one.  HoltTest1's openbsd8-crypt runs the softraid
+    opener after close in the same session instead.
+    *Recommended:* keep it so: OpenBSD restores are small, and Start
+    again is safe.  Or take a DUID equal to the dump's disk's as `ours`,
+    the risk the user's on Resume: about 0.5 d with tests.

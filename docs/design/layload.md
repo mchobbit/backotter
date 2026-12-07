@@ -82,6 +82,7 @@ The audit of each layer against the Linux image's real tools is
 | `status` | Reports what exists on the target disks, what's mounted where, and which stage comes next | nothing |
 | `partition` | Wipes old signatures; writes each disk's partition table | partition tables |
 | `assemble` | Creates md arrays, LUKS containers, LVM PVs/VGs/LVs and ZFS pools, and opens them | the new block layers |
+| `open` | `--only open` alone (never `--through`): opens what `assemble` made and a reboot or `close` left closed, making nothing (holt-json.md's J14, RT10o) | nothing on disk but a pool's import |
 | `format` | Makes filesystems and swap; creates btrfs subvolumes and ZFS datasets | filesystems |
 | `mount` | Mounts the target tree under the target directory | mounts only |
 | `restore` | Runs the archiver (rustic-bko, `--repo`) to restore a snapshot into the target tree; without `--repo`, the administrator restores by hand | the target tree, by the archiver |
@@ -107,7 +108,13 @@ decides from what is actually there:
 
 `assemble` is the exception: partly done, it can't make again what it made
 (pvcreate refuses a group's PV), so it fails, and the failure says how to
-start again (`--only partition` with `--erase`).
+start again (`--only partition` with `--erase`).  After a reboot, what it
+made is opened by `--only open` instead (RT10o): each array, container,
+volume group and pool read back as the layout's (type and identifier),
+then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
+`zpool import -N`, `geli attach` or `bioctl -c C`, each skipped when it
+is open already.  It takes the disks as this session's (their partition
+records), so the stages after it run as they would have.
 
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
@@ -671,7 +678,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   and `--only close`.  A run that includes `restore` without `--repo` is
   refused (exit 2).
 - `--through STAGE` runs every stage up to and including STAGE, skipping
-  those already done.  `--only STAGE` runs just that stage.
+  those already done.  `--only STAGE` runs just that stage; `open` runs
+  only that way.
 - `--commit` lets the writing stages write.  Without it they print their
   commands.
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
@@ -724,8 +732,11 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   `--repository`), with `--password-file FILE` (else rustic-bko asks),
   `--snapshot ID` (default `latest`) and `--archiver PROGRAM` (default
   `rustic-bko`).  `restore` runs `ARCHIVER --repository REPO restore
-  --numeric-id SNAPSHOT TARGET`, BackOtter's restore flags, and `plan`
-  checks that `ARCHIVER --version` says it's BackOtter's.
+  --numeric-id --target-metadata SNAPSHOT TARGET`, BackOtter's restore
+  flags (`--target-metadata`: the target's root gets the snapshot's root's
+  metadata even when a run before filled it, as Go on after a reboot
+  finds it), and `plan` checks that `ARCHIVER --version` says it's
+  BackOtter's.
 - `--no-nvram`: `boot` writes no UEFI variables (QEMU guests without
   persistent variables).  `--removable` also installs to the removable-media
   path `EFI/BOOT/BOOTX64.EFI`.

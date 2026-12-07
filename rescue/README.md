@@ -23,7 +23,8 @@ the hint after two wrong ones, the recovery key through `bko-holt
 recovery-words --json`), the keyboard offer and the Keyboard screen,
 Which machine?, Snapshot, the problems' help screens and the bug report.
 RT12's first part: Disks (`bko-holt load ... --through plan --json`, the
-size offers and refusals), Passphrases, the Resume offer and Review (the
+size offers and refusals), Passphrases, the Resume offer (after a reboot,
+Go on runs status's `resume.stages`: `--only open` first, RT10o) and Review (the
 typed serials, Commands, Advanced).  RT12's second part
 (`src/app/restore.rs`): the Restore (Review's runs started on their own:
 detached, `systemd-run` or a session of its own, in a restore, a direct

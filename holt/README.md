@@ -380,6 +380,11 @@ stage is next.  The writing stages, `partition`, `assemble`, `format`,
 `mount`, `restore`, `boot` and `close`, run those commands with `--commit`
 (without it they print them), and read the disks back after each stage to
 see it took.  `--through close` with `--repo` is a whole restore.
+`--only open` (never `--through`) opens what `assemble` made after a
+reboot, making nothing: each md array, LUKS container, volume group, pool,
+GELI provider and softraid volume, read back first as the layout's, so a
+resume goes on with `--only mount`, `restore`, `boot` and `close`
+(docs/design/holt-json.md, J14).
 
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and

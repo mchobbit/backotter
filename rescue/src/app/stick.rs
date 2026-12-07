@@ -122,6 +122,10 @@ pub struct Machine {
     /// `layouts_since`, holt-json.md's open question 22), as bko-holt
     /// passed it on: a UTC time, or None when the stick says none.
     pub layouts_since: Option<String>,
+    /// The row has the member at all, null or not: its bko-holt passes
+    /// `layouts_since` on (from 26a79e4a), so a null means none, not
+    /// "can't say" (review of open question 32).
+    pub layouts_since_sent: bool,
 }
 
 impl Machine {
@@ -249,6 +253,7 @@ pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(v.as_str().unwrap_or("").to_string()),
                 },
+                layouts_since_sent: m.get("layouts_since").is_some(),
             });
         }
     }
@@ -297,7 +302,7 @@ mod tests {
         // Open question 22: absent or null is none; a time is its seconds;
         // anything else is the earliest time (fail closed).
         let mut v = scenario("stick-three", "02-stick");
-        assert!(read(&v, None).unwrap().machines.iter().all(|m| m.layouts_since.is_none() && m.layouts_since_secs().is_none()));
+        assert!(read(&v, None).unwrap().machines.iter().all(|m| m.layouts_since.is_none() && m.layouts_since_secs().is_none() && !m.layouts_since_sent));
         let set = |v: &mut Value, x: Value| {
             if let Some(Value::Arr(ms)) = v.get_mut("machines") {
                 ms[0].put("layouts_since", x);
@@ -310,7 +315,9 @@ mod tests {
             set(&mut v, bad.clone());
             assert_eq!(read(&v, None).unwrap().machines[0].layouts_since_secs(), Some(i64::MIN), "{bad:?}");
         }
+        assert!(read(&v, None).unwrap().machines[0].layouts_since_sent);
         set(&mut v, Value::Null);
-        assert_eq!(read(&v, None).unwrap().machines[0].layouts_since_secs(), None);
+        let m = &read(&v, None).unwrap().machines[0];
+        assert!(m.layouts_since_secs().is_none() && m.layouts_since_sent, "null: sent, and none");
     }
 }

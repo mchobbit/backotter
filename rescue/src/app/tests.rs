@@ -2972,7 +2972,7 @@ fn a_backup_without_its_own_layout_uses_the_sticks() {
     // Disks says the stick's copy is used, and when it was written.
     let d = ui.flat("Where each disk goes", 0);
     assert!(d.contains("This backup holds no disk layout of its own (it was made before backups kept one): the stick's copy is used, written"), "{d}");
-    assert!(t.app.holt_since && !d.contains("may be one whose check failed"), "{d}");
+    assert!(t.app.holt_since && !d.contains("can't say when"), "{d}");
     // Neither holds one (stick-three's recorded no_layout): a newer backup
     // does, and the words say so.
     let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
@@ -3001,6 +3001,14 @@ fn snapshots_one_unchecked() -> Vec<u8> {
 fn stick_since(since: &str) -> String {
     let mut v = crate::json::parse(&String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap()).unwrap();
     v.at_mut(&["machines", "0"]).unwrap().put("layouts_since", since);
+    v.compact() + "\n"
+}
+
+/// stick-three's stick document with lovelace's `layouts_since` null, as a
+/// bko-holt from 26a79e4a sends it when system.json has none.
+fn stick_since_null() -> String {
+    let mut v = crate::json::parse(&String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap()).unwrap();
+    v.at_mut(&["machines", "0"]).unwrap().put("layouts_since", crate::json::Value::Null);
     v.compact() + "\n"
 }
 
@@ -3193,7 +3201,7 @@ fn a_bko_holt_without_layouts_since_says_it_cant_tell() {
     assert!(ran(&t).iter().any(|l| l.contains("bko-holt load")), "{:#?}", ran(&t));
     let d = ui.flat("Where each disk goes", 0);
     assert!(d.contains("This backup holds no disk layout of its own: the stick's copy is used, written"), "{d}");
-    assert!(d.contains("This stick's bko-holt can't say when this machine's backups began to keep one, so this backup may be one whose check failed"), "{d}");
+    assert!(d.contains("This stick's bko-holt can't say when this machine's backups began to keep one, so this backup may have been made since then and lost its own"), "{d}");
     assert!(!d.contains("it was made before backups kept one"), "{d}");
     // A time in the row: before it, the stick's copy with the usual words;
     // since it, the problem screen.
@@ -3202,6 +3210,13 @@ fn a_bko_holt_without_layouts_since_says_it_cant_tell() {
     assert!(t.app.layout_none_in_backup && d.contains("(it was made before backups kept one)") && !d.contains("can't say"), "{d}");
     let (_, ui) = run(Some(stick_since("2026-11-21T00:00:00Z")), 0);
     assert!(ui.flat("Problem: this backup's layout is missing", 0).contains("since 21 Nov 2026 00:00 UTC"));
+    // Review of open question 32: a row whose member is null is from a
+    // bko-holt that passes the time on (from 26a79e4a), unlisted: it does
+    // know there is none, so the usual words, not the unsure ones.
+    let (t, ui) = run(Some(stick_since_null()), 0);
+    let d = ui.flat("Where each disk goes", 0);
+    assert!(!t.app.holt_since && t.app.layout_none_in_backup, "{d}");
+    assert!(d.contains("(it was made before backups kept one)") && !d.contains("can't say"), "{d}");
 }
 
 #[test]

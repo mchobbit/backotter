@@ -1605,7 +1605,7 @@ pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
         } else {
             "this stick's bko-holt doesn't list layouts_since among its features, so it"
         };
-        w.push(StickWarning { code: "layouts_since_missing", text: format!("{why} may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick restores it from the stick's copy, another backup's layout, with no warning; write a newer image to the stick") });
+        w.push(StickWarning { code: "layouts_since_missing", text: format!("{why} may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick may restore it from the stick's copy, another backup's layout, and not say so; write a newer image to the stick") });
     }
     w
 }
@@ -3686,7 +3686,7 @@ mod tests {
         // Open question 32: the image's bko-holt may not pass layouts_since on.
         assert_eq!(
             w[1].text,
-            "this stick's image is from before images named their bko-holt's features, so it may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick restores it from the stick's copy, another backup's layout, with no warning; write a newer image to the stick"
+            "this stick's image is from before images named their bko-holt's features, so it may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick may restore it from the stick's copy, another backup's layout, and not say so; write a newer image to the stick"
         );
         // A list without it: it would.
         let short = parse_marker(&marker(3).replace(

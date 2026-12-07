@@ -477,10 +477,11 @@ pub fn layout_from_stick(written: &str) -> String {
     format!("This backup holds no disk layout of its own (it was made before backups kept one): the stick's copy is used, written {written}.")
 }
 /// The same, from a bko-holt that doesn't pass `layouts_since` on
-/// (holt-json.md's open question 32): it can't be told from a backup whose
-/// check failed.
+/// (holt-json.md's open question 32): it can't be told from a backup made
+/// since this machine's backups began to keep one.  (A tagged backup never
+/// gets here: it stops on the problem screen first.)
 pub fn layout_from_stick_unsure(written: &str) -> String {
-    format!("This backup holds no disk layout of its own: the stick's copy is used, written {written}.  This stick's bko-holt can't say when this machine's backups began to keep one, so this backup may be one whose check failed, and the stick's copy another backup's layout.  A newer image on the stick can tell.")
+    format!("This backup holds no disk layout of its own: the stick's copy is used, written {written}.  This stick's bko-holt can't say when this machine's backups began to keep one, so this backup may have been made since then and lost its own, and the stick's copy may be another backup's layout.  A newer image on the stick can tell.")
 }
 pub const HEADERS_NO_REPO: &str = "the backup to fetch them from isn't chosen yet.";
 pub const SNAP_LAYOUT_TITLE: &str = "Reading this backup's layout";

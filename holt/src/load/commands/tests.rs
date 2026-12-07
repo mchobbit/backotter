@@ -509,6 +509,27 @@ fn coded_problems_keep_their_places() {
     assert_eq!(n.texts(), b.notes);
 }
 
+/// --reformat with either fit flag is refused, each text naming its flag
+/// (a new type has no figures to resize from).
+#[test]
+fn reformat_refuses_either_fit() {
+    let b = built(&["--reformat", "/=xfs", "--fit", "vda=fill"]);
+    assert!(
+        b.problems.iter().any(|p| p.starts_with("--reformat and --fit don't go together")),
+        "{:?}",
+        b.problems
+    );
+    assert!(!b.problems.iter().any(|p| p.contains("--fit-largest")), "{:?}", b.problems);
+    let b = built(&["--reformat", "/=xfs", "--fit-largest", "10"]);
+    assert!(
+        b.problems.iter().any(|p| p.starts_with("--reformat and --fit-largest don't go together")),
+        "{:?}",
+        b.problems
+    );
+    let b = built(&["--fit", "vda=fill"]);
+    assert!(!b.problems.iter().any(|p| p.contains("don't go together")), "{:?}", b.problems);
+}
+
 fn built_from(json: &str, extra: &[&str]) -> Built {
     let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
     let mut a = vec!["l.json".to_string()];

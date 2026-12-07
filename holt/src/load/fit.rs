@@ -325,6 +325,11 @@ pub struct DiskFit {
     /// On a bigger target, the room past the last partition (whole MiB)
     /// the fit leaves unused: 0 when the largest takes it all.
     pub unused_bytes: u64,
+    /// On a bigger target, fit's words where what sits on the largest
+    /// partition keeps its size and the room goes elsewhere: free extents
+    /// in the volume group, a thin pool, or the partition past a
+    /// filesystem that didn't fill it.  None where the filesystem grows.
+    pub stays: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -833,7 +838,7 @@ pub fn largest(v: &Value, disk: &str) -> Option<(String, u32, u64)> {
 }
 
 /// The size verdicts search to this percentage, the most `--fit SRC=PCT`
-/// takes; a disk a shrink of more than that would fit is `beyond_limit`.
+/// takes; a shrink of more than that is `--fit SRC=fill`'s (`fill`).
 pub const VERDICT_PCT_MAX: u64 = super::FIT_PCT_MAX;
 
 /// What `--fit SRC=fill` would make of a bigger disk (`sizes[].grow`): the
@@ -843,6 +848,14 @@ pub struct Grow {
     pub possible: bool,
     pub to_bytes: Option<u64>,
     pub why: Option<String>,
+    /// Fit's words where what is mounted on the largest keeps its size
+    /// and only the partition grows (`DiskFit`'s `stays`): an LVM
+    /// physical volume, a thin pool, a filesystem that didn't fill its
+    /// partition.  None where it grows with the partition.
+    pub mount_stays: Option<String>,
+    /// The room past the last partition fill still leaves unused (an MBR
+    /// entry's reach): 0 where the largest takes the whole disk.
+    pub unused_bytes: u64,
 }
 
 /// What a source disk would make of a disk of another size (holt-json.md,
@@ -851,10 +864,14 @@ pub struct Grow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
     pub source: String,
-    /// same, `smaller_slack`, smaller, bigger, `data_wont_fit`, `cant_resize`,
-    /// `beyond_limit`.
+    /// same, `smaller_slack`, smaller, bigger, `data_wont_fit`, `cant_resize`;
+    /// `beyond_limit` is no longer given (a shrink past 99 % is `smaller`
+    /// with `fill`), though a client still reads it from an older bko-holt.
     pub verdict: &'static str,
     pub fit_pct: Option<u64>,
+    /// A smaller disk that only `--fit SRC=fill` takes: the shrink is past
+    /// 99 %, what a percentage reaches, and the data fits (`fit_pct` null).
+    pub fill: bool,
     pub change_pct: Option<f64>,
     pub partition: Option<String>,
     pub mount: Option<String>,
@@ -877,6 +894,7 @@ impl Verdict {
             .set("source", self.source.as_str())
             .set("verdict", self.verdict)
             .set("fit_pct", self.fit_pct)
+            .set("fill", self.fill)
             .set("change_pct", self.change_pct)
             .set("partition", self.partition.clone())
             .set("mount", self.mount.clone())
@@ -895,6 +913,8 @@ impl Verdict {
                         .set("possible", g.possible)
                         .set("to_bytes", g.to_bytes)
                         .set("why", g.why.clone())
+                        .set("mount_stays", g.mount_stays.clone())
+                        .set("unused_bytes", g.unused_bytes)
                         .build()
                 }),
             )
@@ -917,6 +937,8 @@ fn grow(v: &Value, t: &Target) -> Grow {
         possible: false,
         to_bytes: None,
         why: Some(why),
+        mount_stays: None,
+        unused_bytes: 0,
     };
     match one_by(v, t, By::Fill) {
         Ok(Outcome::Fitted(d)) => match &d.part {
@@ -924,6 +946,8 @@ fn grow(v: &Value, t: &Target) -> Grow {
                 possible: true,
                 to_bytes: Some(p.new_sectors * d.sector),
                 why: None,
+                mount_stays: d.stays.clone(),
+                unused_bytes: d.unused_bytes,
             },
             None => no(d.notes.join("; ")),
         },
@@ -961,6 +985,7 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         source: disk.to_string(),
         verdict: "same",
         fit_pct: None,
+        fill: false,
         change_pct: None,
         partition: big.as_ref().map(|b| b.0.clone()),
         mount: at.and_then(|m| s(m, "target")),
@@ -1048,8 +1073,26 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
             }
         }
     }
-    // No percentage fits.  The figures as fit would have them with the
-    // data test only recorded (one_lax), at the most there is (fill's: no
+    // No percentage reaches it: fill, which no percentage caps, takes the
+    // shrink where the data fits (the user's rule: the data decides).
+    if !last.is_empty() && last.iter().all(|p| p.code == ProblemCode::FitOverPct) {
+        match one_by(v, &t, By::Fill) {
+            Ok(Outcome::Fitted(d)) if d.part.is_some() => {
+                out.verdict = "smaller";
+                out.fill = true;
+                out.data_fits = Some(true);
+                part_figures(&mut out, &d);
+                if let Some(f) = d.fits.first() {
+                    figures(&mut out, f);
+                }
+                return out;
+            }
+            Ok(_) => return out,
+            Err(e) => last = e,
+        }
+    }
+    // No flag fits.  The figures as fit would have them with the data
+    // test only recorded (one_lax), at the most there is (fill's: no
     // percentage caps it).
     let lax = one_lax(v, &t, By::Fill);
     if let Ok(Outcome::Fitted(d)) = &lax {
@@ -1072,7 +1115,8 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
             out.most_bytes = n("most_bytes").or(out.most_bytes);
         }
         ProblemCode::FitOverPct => {
-            // More than VERDICT_PCT_MAX: whether the data would fit even so.
+            // Fill has no percentage, so it never says this; kept for a
+            // refusal that does: whether the data would fit even so.
             let fits =
                 matches!(&lax, Ok(Outcome::Fitted(d)) if d.fits.iter().all(|f| f.free >= f.need));
             out.verdict = if fits {
@@ -1163,6 +1207,9 @@ struct One<'a> {
     strict: bool,
     /// Bigger: the room left unused (`DiskFit`'s `unused_bytes`).
     unused: u64,
+    /// Bigger: why what's on the largest keeps its size (`DiskFit`'s
+    /// `stays`).
+    stays: Option<String>,
     by: By,
 }
 
@@ -1336,6 +1383,7 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
         fits: vec![],
         strict,
         unused: 0,
+        stays: None,
         by,
     };
     let mib = (MIB / sector).max(1);
@@ -1629,6 +1677,7 @@ impl One<'_> {
             notes: self.notes,
             edits: self.edits,
             unused_bytes: self.unused,
+            stays: self.stays,
         })
     }
 
@@ -1839,7 +1888,9 @@ impl One<'_> {
         let mut want = if new < old || fills || size == old {
             size.saturating_sub(old.saturating_sub(new)) + new.saturating_sub(old)
         } else {
-            self.notes.push(format!("{dev}: the {kind} was {} in a {} device, so it keeps that size and the spare room grows", human(size), human(old)));
+            let note = format!("{dev}: the {kind} was {} in a {} device, so it keeps that size and the spare room grows", human(size), human(old));
+            self.stays = Some(note.clone());
+            self.notes.push(note);
             size
         };
         if want == 0 || want > new {
@@ -2168,11 +2219,12 @@ impl One<'_> {
             // point 4): lvcreate makes it anew, at the fitted size.
             if new_count > old_count {
                 if let Some(note) = self.grow_pool(&vg, &vp, new_count - old_count, extent) {
+                    self.stays = Some(note.clone());
                     self.notes.push(note);
                     return Ok(format!("LVM ({name})"));
                 }
             }
-            self.notes.push(if new_count > old_count {
+            let note = if new_count > old_count {
                 format!(
                     "the volume group {name} grows by {} ({} extents), which stay free in it: no logical volume changes",
                     human((new_count - old_count) * extent),
@@ -2180,7 +2232,12 @@ impl One<'_> {
                 )
             } else {
                 format!("the volume group {name} doesn't change: {pv_name} gained less than the {} an extent takes", human(extent))
-            });
+            };
+            // No logical volume grows: what is mounted keeps its size.
+            if new > old {
+                self.stays = Some(note.clone());
+            }
+            self.notes.push(note);
             return Ok(format!("LVM ({name})"));
         }
         if new_count >= old_count {
@@ -3802,9 +3859,14 @@ mod tests {
             Some(Grow {
                 possible: true,
                 to_bytes: Some(50 * GIB),
-                why: None
+                why: None,
+                mount_stays: None,
+                unused_bytes: 0,
             })
         );
+        let j = z.to_json();
+        assert_eq!(j.at(&["grow", "mount_stays"]), Some(&Value::Null));
+        assert_eq!(j.at(&["grow", "unused_bytes"]).and_then(Value::as_u64), Some(0));
         // 150 % is past every percentage: no fit_pct uses the whole extra.
         assert_eq!(z.fit_pct, None);
         // 10 GiB more: 50 %, so --fit vda=50 does, and fill comes to the same.
@@ -3824,7 +3886,57 @@ mod tests {
         assert!(z.to_json().get("grow").is_some_and(Value::is_null));
         // A shrink of 70 %, its data fitting: smaller since RT10n, at 70.
         let z = verdict(&v, "vda", "sdb", (total - 14 * G) * 512);
-        assert_eq!((z.verdict, z.fit_pct, z.data_fits), ("smaller", Some(70), Some(true)));
+        assert_eq!((z.verdict, z.fit_pct, z.data_fits, z.fill), ("smaller", Some(70), Some(true), false));
+    }
+
+    /// A shrink past 99 % whose data fits: no percentage reaches it, and
+    /// `--fit SRC=fill` takes it, so the verdict is smaller with `fill`
+    /// (the data decides), never `beyond_limit`.  Past the data, it is
+    /// `data_wont_fit`.
+    #[test]
+    fn a_shrink_past_every_percentage_is_fills() {
+        // A 1000 GiB root holding 1 GiB.
+        let root = 1000 * G;
+        let total = 2048 + root + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 999 * GIB), "")
+            .mount("vda1", root * 512, GIB)
+            .build();
+        // 995 GiB out of the 1000: 99.5 %.
+        let small = (total - 995 * G) * 512;
+        let z = verdict(&v, "vda", "sdb", small);
+        assert_eq!((z.verdict, z.fit_pct, z.fill, z.data_fits), ("smaller", None, true, Some(true)), "{z:?}");
+        assert!(z.change_pct.is_some_and(|c| c > 99.0), "{z:?}");
+        assert!(z.new_bytes.is_some() && z.most_bytes.is_some());
+        let j = z.to_json();
+        assert_eq!(j.get("fill").and_then(Value::as_bool), Some(true));
+        assert_eq!(j.get("fit_pct"), Some(&Value::Null));
+        // And --fit vda=fill writes it: the plan the screen runs agrees.
+        let f = fit_by(&v, small, By::Fill);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        // Holding 99 GiB instead, the data doesn't fit at any flag.
+        let full = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, GIB), "")
+            .mount("vda1", root * 512, 999 * GIB)
+            .build();
+        let z = verdict(&full, "vda", "sdb", small);
+        assert_eq!((z.verdict, z.fill, z.data_fits), ("data_wont_fit", false, Some(false)), "{z:?}");
+    }
+
+    /// Fill on an MBR disk past an entry's reach: possible, and the room
+    /// it still leaves unused said, so a screen doesn't claim the disk is
+    /// filled.
+    #[test]
+    fn the_grow_says_what_an_mbr_leaves_unused() {
+        let root = 3_774_873_600;
+        let total = 2048 + root;
+        let v = D::mbr(total)
+            .part(1, 2048, root, &ext4_on(root, 512 * GIB), "")
+            .mount("vda1", root * 512, 256 * GIB)
+            .build();
+        let z = verdict(&v, "vda", "sdb", 4 << 40);
+        let g = z.grow.unwrap();
+        assert!(g.possible && g.unused_bytes > 0 && g.mount_stays.is_none(), "{g:?}");
     }
 
     #[test]
@@ -4086,6 +4198,7 @@ mod tests {
             "{:?}",
             f.disks[0].notes
         );
+        assert!(f.disks[0].stays.as_deref().is_some_and(|x| x.contains("keeps that size")));
     }
 
     #[test]
@@ -4636,6 +4749,15 @@ mod tests {
             "{:?}",
             f.disks[0].notes
         );
+        // So / keeps its size: the verdict's grow says so, in fit's words
+        // (a screen naming / as what grows would be wrong).
+        assert!(f.disks[0].stays.as_deref().is_some_and(|x| x.contains("stay free in it")));
+        let z = verdict(&v, "vda", "sdb", (LVM_TOTAL + 500 * G) * 512);
+        let g = z.grow.as_ref().unwrap();
+        assert!(g.possible, "{g:?}");
+        assert!(g.mount_stays.as_deref().is_some_and(|x| x.contains("no logical volume changes")), "{g:?}");
+        assert!(z.mount.is_some(), "the root LV's mount names it: {z:?}");
+        assert!(z.to_json().at(&["grow", "mount_stays"]).and_then(Value::as_str).is_some());
     }
 
     #[test]

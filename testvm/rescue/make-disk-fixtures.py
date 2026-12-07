@@ -36,6 +36,16 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      --accept-empty names it
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
+  app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
+                     size (grow.mount_stays: the ext4 in cryptroot didn't
+                     fill its LUKS device, so only sda3 grows)
+  app-lovelace-edge  hand-set verdicts, to reach each size branch: the Crucial
+                     whose Grow the second plan refuses (fit_refused), a
+                     Crucial 2 TB that can't grow (grow.possible false), a
+                     Kingston 8 GB whose shrink only --fit sda=fill takes
+                     (fill: past 99 %; its figures hand-set, the data
+                     fitting) and a Toshiba 4 GB an older bko-holt called
+                     beyond_limit
   app-rec-debian13-again  app-rec-debian13 after a stopped copy: status says
                      only Start again (go_on false, the restore started, a
                      container still open), and the plan with the keys the
@@ -77,7 +87,9 @@ Each call's argv is the shape bko-rescue builds (src/app/holt_args.rs):
 (every fit here is old disk 1's, sda: bko-rescue gives each disk its own
 --fit, RT10n)
 
-so the Rust tests' fake and fake-bko-holt answer the same calls.  Each
+so the Rust tests' fake and fake-bko-holt answer the same calls.  The
+app-lovelace* scenarios' api documents (01-version, recorded before RT10n)
+list fit_per_disk too, as a bko-holt with --fit SRC=... writes them.  Each
 scenario also has `03-copy`, `bko-holt stick --copy` of lovelace's layout
 as record-stick.py recorded it (scenarios/stick-layouts/03-copy: the
 document, and the dump it wrote to OUT as the call's `out`), which
@@ -515,7 +527,7 @@ def size(src, node_bytes):
     }[src]
     v = {"source": src, "verdict": "same", "fit_pct": None, "change_pct": None, "partition": part, "mount": mount,
          "old_bytes": old, "new_bytes": None, "used_bytes": used, "margin_bytes": None, "needed_bytes": None,
-         "most_bytes": None, "data_fits": None, "reason": None, "grow": None, "why": None}
+         "most_bytes": None, "data_fits": None, "reason": None, "fill": False, "grow": None, "why": None}
     if node_bytes == total:
         return v
     if node_bytes > total:
@@ -523,7 +535,8 @@ def size(src, node_bytes):
         pct = -(-extra * 100 // old)
         # --fit SRC=fill: the largest takes the extra, in whole MiB.
         v.update(verdict="bigger", data_fits=True,
-                 grow={"possible": True, "to_bytes": old + extra // (1 << 20) * (1 << 20), "why": None})
+                 grow={"possible": True, "to_bytes": old + extra // (1 << 20) * (1 << 20), "why": None,
+                       "mount_stays": None, "unused_bytes": 0})
         if pct <= 99:
             v.update(fit_pct=pct, new_bytes=old + extra, change_pct=round(extra * 1000 / old) / 10)
         return v
@@ -536,8 +549,8 @@ def size(src, node_bytes):
         return v
     change = round((old - most) * 1000 / old) / 10
     pct = -(-(old - most) * 100 // old)
-    # --fit takes up to 99 % (RT10n); past it, beyond_limit.
-    v.update(verdict="smaller" if pct <= 99 else "beyond_limit", fit_pct=pct if pct <= 99 else None,
+    # --fit SRC=PCT takes up to 99 % (RT10n); past it, --fit SRC=fill.
+    v.update(verdict="smaller", fit_pct=pct if pct <= 99 else None, fill=pct > 99,
              new_bytes=most, change_pct=change)
     return v
 
@@ -615,7 +628,8 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
             c, by = t
             c = next(x for x in cands if x["node"] == c["node"])
             c["target_of"] = src["name"]
-            sz = size(src["name"], c["size_bytes"])
+            # The candidate's own verdict (hand-set ones too).
+            sz = next((z for z in c["sizes"] if z["source"] == src["name"]), None) or size(src["name"], c["size_bytes"])
             target = dict({k: c[k] for k in ("node", "path", "by_id", "size_bytes", "model", "serial", "wwid", "sector", "transport", "removable")},
                           matched_by=by, same_identity=c["serial"] == src["serial"], blank=c["blank"], contents=c["contents"],
                           ours=False, recorded=False, erase=bool(maps), will_erase=True, writes=["partition", "assemble", "format"],
@@ -696,10 +710,12 @@ KG = "*KINGSTON*"
 W3 = "*WD3200AAKX*"
 
 
-def lovelace(scen="app-lovelace", version="stick-three", review=None):
+def lovelace(scen="app-lovelace", version="stick-three", review=None, tweak=None):
     fresh(scen)
     stick(scen, version)
-    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    cands = json.loads(json.dumps([CT1000, WDRED_HERE, KINGSTON, STICK]))
+    if tweak is not None:
+        tweak(cands)
     n = [10]
 
     def w(argv, doc):
@@ -957,6 +973,77 @@ def unshown(doc):
     doc["candidates"] = [c for c in doc["candidates"] if c["node"] != "nvme0n1"]
 
 
+# What fit says of cryptroot's ext4, which was 400 GB in its 465 GB device
+# (resize_fs: a filesystem that didn't fill its device keeps its size).
+STAYS = "dm-0: the ext4 was 373 GiB in a 433 GiB device, so it keeps that size and the spare room grows"
+
+
+def stays(cands):
+    for z in cands[0]["sizes"]:
+        if z["source"] == "sda":
+            z["grow"]["mount_stays"] = STAYS
+
+
+CT2000 = cand("nvme1n1", "/dev/disk/by-id/nvme-CT2000P3PSSD8_2402E1A2B3C4", 2_000_398_934_016, "CT2000P3PSSD8", "2402E1A2B3C4", "nvme")
+for z in CT2000["sizes"]:
+    z["grow"] = {"possible": False, "to_bytes": None, "why": "--fit sda=fill: sda3 holds LUKS, and the dump doesn't say what was opened on it",
+                 "mount_stays": None, "unused_bytes": 0}
+KG8 = cand("sdd", "/dev/disk/by-id/ata-KINGSTON_SA400S37008G_50026B7600000008", 8_002_000_000, "KINGSTON SA400S37008G", "50026B7600000008", "sata")
+for z in KG8["sizes"]:
+    if z["source"] == "sda":
+        # Hand-set: 1.20 GB used of the 465, so the shrink past 99 % fits.
+        z.update(verdict="smaller", fit_pct=None, fill=True, change_pct=99.2, new_bytes=3_700_000_000, used_bytes=1_200_000_000,
+                 margin_bytes=GiB, needed_bytes=1_200_000_000 + GiB + 3_000_000, most_bytes=3_700_000_000, data_fits=True,
+                 reason=None, why=None)
+TS4 = cand("sde", "/dev/disk/by-id/ata-TS4GSSD_F4000004", 4_001_000_000, "TS4GSSD", "F4000004", "sata")
+for z in TS4["sizes"]:
+    if z["source"] == "sda":
+        # An older bko-holt's word for a shrink past what its --fit took.
+        z.update(verdict="beyond_limit", fit_pct=None, fill=False, change_pct=99.6, new_bytes=1_700_000_000, used_bytes=600_000_000,
+                 margin_bytes=GiB, needed_bytes=600_000_000 + GiB + 1_500_000, most_bytes=1_700_000_000, data_fits=True,
+                 reason=None, why="--fit sda=99: sda3 would shrink by 99.6 %, more than 99 %")
+
+
+def lovelace_edge():
+    scen = "app-lovelace-edge"
+    fresh(scen)
+    stick(scen)
+    cands = [CT1000, CT2000, KG8, TS4, WDRED_HERE, STICK]
+    n = [10]
+
+    def w(argv, doc):
+        write(scen, "%02d" % n[0], argv, doc)
+        n[0] += 1
+    w(load("plan"), plan(cands, {"sdb": (WDRED_HERE, "serial")}))
+    # The Crucial's Grow: the second plan refuses it.
+    refused = {"code": "fit_refused", "reason": "other", "disk": "sda",
+               "text": "--fit sda=fill: the layout it fits isn't one load can read back: a partition past the disk's end"}
+    w(load("plan", maps=[("sda", CT)], erase=1, fit="fill"),
+      plan(cands, {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], fit="fill", extra_problems=[refused]))
+    # The Kingston 8 GB: --fit sda=fill shrinks it, the user deciding.
+    w(load("plan", maps=[("sda", "*KINGSTON_SA400S37008G*")], erase=1, fit="fill"),
+      plan(cands, {"sda": (KG8, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], fit="fill"))
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: hand-set verdicts reaching each size branch\n"
+                "(a Grow refused by its second plan, a grow not possible, a shrink only fill takes, an older\n"
+                "bko-holt's beyond_limit).\n")
+
+
+def fit_feature():
+    """Every app-lovelace* scenario's api document lists fit_per_disk:
+    bko-rescue passes --fit SRC=... (RT10n), and the recorded documents are
+    from before it."""
+    for scen in sorted(os.listdir(SC)):
+        p = os.path.join(SC, scen, "01-version", "stdout")
+        if not scen.startswith("app-lovelace") or not os.path.exists(p):
+            continue
+        t = open(p).read()
+        if "fit_per_disk" not in t:
+            t = t.replace('"features":[', '"features":["fit_per_disk",', 1)
+            with open(p, "w") as f:
+                f.write(t)
+
+
 if __name__ == "__main__":
     rec()
     lovelace()
@@ -967,6 +1054,8 @@ if __name__ == "__main__":
     lovelace("app-lovelace-changed", review=plan_changed)
     lovelace_empty()
     lovelace("app-lovelace-unshown", review=unshown)
+    lovelace("app-lovelace-stays", tweak=stays)
+    lovelace_edge()
     lovelace_luks()
     lovelace_luks_older()
     lovelace_unchecked()
@@ -974,3 +1063,4 @@ if __name__ == "__main__":
     restores()
     moved()
     goon()
+    fit_feature()

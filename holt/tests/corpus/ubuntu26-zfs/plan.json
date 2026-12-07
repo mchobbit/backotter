@@ -102,6 +102,7 @@
           "source": "vda",
           "verdict": "same",
           "fit_pct": null,
+          "fill": false,
           "change_pct": null,
           "partition": "vda4",
           "mount": null,

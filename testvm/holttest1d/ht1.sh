@@ -196,14 +196,30 @@ esac
 # disk's largest partition takes the whole extra GiB, no percentage capping
 # it; the fit checks run first and judge.py holds the geometry as for
 # fitbigger, uncapped (no --fit-pct).  Its directory is GUEST-bigger-fill.
-FIT_FILL=""
+# HT_FIT=PCT (1 to 99; RT10n's review fixes): with HT_VARIANT=bigger or
+# smaller, each source disk's own --fit SRC=PCT instead of --fit-largest,
+# judged with --fit-pct PCT (past --fit-largest's 50, so a shrink of 51 to
+# 99 % is tried).  Its directory is GUEST-VARIANT-fitPCT.
+FIT_FILL="" FIT_OWN=""
 case ${HT_FIT:-} in
     "") ;;
     fill) [[ $VARIANT == bigger && $G != tinyhat* ]] ||
               { echo "HT_FIT=fill goes with HT_VARIANT=bigger (not Tiny Hat, which grows THDATA itself)" >&2; exit 2; }
-          FIT_FILL=1 ;;
-    *) echo "HT_FIT: fill, or unset" >&2; exit 2 ;;
+          FIT_FILL=1 FIT_OWN=fill ;;
+    [1-9]|[1-9][0-9])
+          [[ ($VARIANT == bigger || $VARIANT == smaller) && $G != tinyhat* ]] ||
+              { echo "HT_FIT=PCT goes with HT_VARIANT=bigger or smaller (not Tiny Hat)" >&2; exit 2; }
+          FIT_OWN=$HT_FIT ;;
+    *) echo "HT_FIT: fill, a percentage 1 to 99, or unset" >&2; exit 2 ;;
 esac
+# HT_DELTA_GIB=N (RT10n's review fixes): with HT_VARIANT=bigger, fitbigger
+# or smaller, the targets are N GiB bigger or smaller than the source's
+# disks instead of 1, so a fit far past 50 % (or, with fill, past 99 %) is
+# run on a guest.  Its directory gains -Ng.
+if [[ -n ${HT_DELTA_GIB:-} ]]; then
+    [[ $HT_DELTA_GIB =~ ^[1-9][0-9]{0,3}$ && $VARIANT =~ ^(bigger|fitbigger|smaller)$ && $G != tinyhat* ]] ||
+        { echo "HT_DELTA_GIB: a whole number of GiB, with HT_VARIANT=bigger, fitbigger or smaller (not Tiny Hat)" >&2; exit 2; }
+fi
 # HT_REFORMAT: load's --reformat, one per MOUNT=TYPE.
 REFORMAT=()
 for f in ${HT_REFORMAT:-}; do
@@ -215,7 +231,7 @@ done
 # refusal, and stops after plan.
 DELTA=0 FIT="" FITONLY="" FIT_PCT=10
 case $VARIANT in
-    bigger)              DELTA=$((1 << 30)); [[ -z $FIT_FILL ]] || FIT=1 ;;
+    bigger)              DELTA=$((1 << 30)); [[ -z $FIT_OWN ]] || FIT=1 ;;
     fitbigger)           DELTA=$((1 << 30)); FIT=1 ;;
     smaller)             DELTA=-$((1 << 30)); FIT=1 ;;
     nearfull|refuse)     DELTA=-$((1 << 30)); FIT=1; FITONLY=1 ;;
@@ -228,8 +244,10 @@ case $G:$VARIANT in
     tinyhat*:bigger)     DELTA=$((4 << 30)) ;;
     tinyhat*:smaller)    DELTA=-$((2 << 30)) FIT_PCT=30 ;;
 esac
-# FITA: load's fit flags (HT_FIT=fill's are set per source disk once the
-# rebuild knows its map); JPCT: judge.py's cap for them, none for fill.
+[[ -z ${HT_DELTA_GIB:-} ]] || DELTA=$(( (DELTA < 0 ? -1 : 1) * (HT_DELTA_GIB << 30) ))
+[[ $FIT_OWN != [0-9]* ]] || FIT_PCT=$FIT_OWN
+# FITA: load's fit flags (HT_FIT's are set per source disk once the rebuild
+# knows its map); JPCT: judge.py's cap for them, none for fill.
 FITA=(--fit-largest "$FIT_PCT%") JPCT=(--fit-pct "$FIT_PCT")
 [[ -z $FIT_FILL ]] || JPCT=()
 if [[ -n $FITONLY ]]; then
@@ -242,7 +260,9 @@ if [[ -n $FITONLY ]]; then
 else
     [[ ${#PHASES[@]} -gt 0 ]] || PHASES=(source backup rebuild verify)
 fi
-GV=$G${VARIANT:+-$VARIANT}${FIT_FILL:+-fill}
+FIT_SFX=""
+if [[ -n $FIT_FILL ]]; then FIT_SFX=-fill; elif [[ -n $FIT_OWN ]]; then FIT_SFX=-fit$FIT_OWN; fi
+GV=$G${VARIANT:+-$VARIANT}$FIT_SFX${HT_DELTA_GIB:+-${HT_DELTA_GIB}g}
 # t2-only: reformat-*
 [[ -z $RF_VARIANT ]] || GV=$G-$RF_VARIANT
 # t2-only-end
@@ -2571,10 +2591,10 @@ phase_rebuild() {
         [[ -z ${KEEP[i]:-} ]] || continue
         map+=(--map "vd${letters[i+DOFF]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
     done
-    # HT_FIT=fill: each mapped source disk's own --fit SRC=fill.
-    if [[ -n $FIT_FILL ]]; then
+    # HT_FIT: each mapped source disk's own --fit SRC=fill or SRC=PCT.
+    if [[ -n $FIT_OWN ]]; then
         FITA=()
-        for a in "${map[@]}"; do [[ $a == --map ]] || FITA+=(--fit "${a%%=*}=fill"); done
+        for a in "${map[@]}"; do [[ $a == --map ]] || FITA+=(--fit "${a%%=*}=$FIT_OWN"); done
     fi
     ((${#KEEP[@]} == 0)) || say "note: HT_POOLS=$HT_POOLS: disk(s) $(for i in "${!KEEP[@]}"; do echo -n "vd${letters[i]} "; done)kept as the source's (an overlay of each), not rebuilt"
     local disks=()

@@ -306,6 +306,16 @@ impl Options {
         self.fit_largest.is_some() || !self.fits.is_empty()
     }
 
+    /// The fit flags given, as a text names them: `--fit-largest`,
+    /// `--fit`, or both.
+    pub fn fit_flags(&self) -> &'static str {
+        match (self.fit_largest.is_some(), !self.fits.is_empty()) {
+            (true, true) => "--fit-largest and --fit",
+            (true, false) => "--fit-largest",
+            _ => "--fit",
+        }
+    }
+
     pub fn key_file(&self, name: &str) -> Option<&str> {
         self.key_files
             .iter()
@@ -1268,6 +1278,34 @@ mod tests {
             );
         }
         assert_eq!(parse_args(&args(&["--help"])).unwrap(), Parsed::Help);
+    }
+
+    /// `--fit SRC=PCT|fill` (RT10n): 1 to 99, an optional %, or fill; each
+    /// SRC once; beside --fit-largest, a disk's own wins.
+    #[test]
+    fn fit_per_disk_arguments() {
+        let o = opts(&["l", "--fit", "vda=1", "--fit", "vdb=99%", "--fit", "vdc=fill"]);
+        assert_eq!(
+            o.fits,
+            vec![
+                ("vda".to_string(), fit::By::Pct(1)),
+                ("vdb".to_string(), fit::By::Pct(99)),
+                ("vdc".to_string(), fit::By::Fill)
+            ]
+        );
+        assert_eq!((o.fit_by("vdc"), o.fit_by("vdd")), (Some(fit::By::Fill), None));
+        assert_eq!(o.fit_flags(), "--fit");
+        let o = opts(&["l", "--fit-largest", "8", "--fit", "vda=fill"]);
+        assert_eq!(o.fit_by("vda"), Some(fit::By::Fill), "a disk's own --fit wins");
+        assert_eq!(o.fit_by("vdb"), Some(fit::By::Largest(8)));
+        assert_eq!(o.fit_flags(), "--fit-largest and --fit");
+        assert_eq!(opts(&["l", "--fit-largest", "8"]).fit_flags(), "--fit-largest");
+        let err = |a: &[&str]| parse_args(&args(a)).unwrap_err();
+        for v in ["vda=0", "vda=100", "vda=fill%", "vda", "vda=", "=5", "vda=lots", "vda=-5", "vda=5%%"] {
+            assert!(err(&["a", "--fit", v]).contains("give SRC=PCT, PCT a whole percentage 1 to 99, or SRC=fill"), "{v:?}");
+        }
+        assert!(err(&["a", "--fit"]).contains("needs a value"));
+        assert!(err(&["a", "--fit", "vda=5", "--fit", "vda=fill"]).contains("vda is given --fit twice"));
     }
 
     #[test]

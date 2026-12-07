@@ -33,7 +33,8 @@
       "recovery_words",
       "stick_copy",
       "luks_headers",
-      "snapshot_layout"
+      "snapshot_layout",
+      "fit_per_disk"
     ]
   },
   "stick": {

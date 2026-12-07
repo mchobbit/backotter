@@ -993,14 +993,23 @@ mod tests {
             ),
             "{out}"
         );
-        // The least percentage that writes it, either flag's (8 % of
-        // vda3's 13.2 GiB is the first to cover the GiB).
+        // The least percentage that writes it (8 % of vda3's 13.2 GiB is
+        // the first to cover the GiB): one flag, --fit's, so a client can
+        // pass it back; the text says --fit-largest's does the same here.
         assert!(
             out.contains(
-                "run the stages with the fit that wrote it (--fit-largest 8 or --fit vda=8), or --erase /dev/vdb"
+                "run the stages with the fit that wrote it (--fit vda=8, or --fit-largest 8 on this disk), or --erase /dev/vdb"
             ),
             "{out}"
         );
+        let pr = target::prepare(&l, &o(&[]), &s);
+        let p = pr
+            .mapping
+            .problems
+            .iter()
+            .find(|p| p.code == ProblemCode::FittedOtherPct)
+            .expect("fitted_other_pct");
+        assert_eq!(p.str_field("flag"), Some("--fit vda=8"));
         assert!(err.contains("see the problems above"));
         // Nor is another percentage the one that wrote it: 20% would take
         // the same GiB, so that one is the planned table too.

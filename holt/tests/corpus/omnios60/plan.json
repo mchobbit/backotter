@@ -102,6 +102,7 @@
           "source": "c3t0d0",
           "verdict": "same",
           "fit_pct": null,
+          "fill": false,
           "change_pct": null,
           "partition": "c3t0d0s1",
           "mount": null,

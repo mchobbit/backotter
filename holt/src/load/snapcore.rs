@@ -280,7 +280,7 @@ impl Builder<'_> {
                 .and_then(Value::as_u64);
             if let (true, Some(was)) = (r.name != "data", was) {
                 if now != Some(was) {
-                    self.problems.push(format!("Ubuntu Core: {} ({dev}) {} instead of the gadget's {was} bytes: only ubuntu-data may change size (--fit-largest)", r.partlabel, size_change(now, was)));
+                    self.problems.push(format!("Ubuntu Core: {} ({dev}) {} instead of the gadget's {was} bytes: only ubuntu-data may change size (--fit-largest or --fit)", r.partlabel, size_change(now, was)));
                 }
             }
             if p.get("encrypted") == Some(&Value::Bool(true))

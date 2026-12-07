@@ -102,6 +102,7 @@
           "source": "scsi_2_0_0",
           "verdict": "same",
           "fit_pct": null,
+          "fill": false,
           "change_pct": null,
           "partition": "scsi_2_0_0_0",
           "mount": "/boot",

@@ -9,6 +9,7 @@
 //! not done.  Strings are kept as they came; the screens clean them.
 
 use crate::json::Value;
+use super::holt_args::Fit;
 
 /// The schemas these read.
 pub const PLAN_SCHEMA: u64 = 1;
@@ -127,6 +128,17 @@ pub struct Size {
     pub grow_to: Option<u64>,
     /// `grow.why` where it isn't possible: bko-holt's reason.
     pub grow_why: Option<String>,
+    /// `grow.mount_stays` where it is possible: bko-holt's words for why
+    /// what is mounted keeps its size and only the partition grows (an
+    /// LVM physical volume, a thin pool, a filesystem that didn't fill
+    /// its partition).
+    pub grow_stays: Option<String>,
+    /// `grow.unused_bytes`: what fill still leaves unused (an MBR entry's
+    /// reach); 0 where it fills the disk.
+    pub grow_unused: u64,
+    /// `fill`: a shrink past 99 % that only `--fit SRC=fill` takes, the
+    /// data fitting (`fit_pct` null).
+    pub fill: bool,
 }
 
 /// A whole disk of this computer.
@@ -283,6 +295,9 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             why: st(x, "why"),
             grow_to: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get_u64("to_bytes")),
             grow_why: x.get("grow").filter(|g| g.get_bool("possible") == Some(false)).and_then(|g| st(g, "why")),
+            grow_stays: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| st(g, "mount_stays")),
+            grow_unused: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get_u64("unused_bytes")).unwrap_or(0),
+            fill: x.get_bool("fill") == Some(true),
         }
     };
     let disk = |x: &Value| -> Result<Disk, String> {
@@ -428,10 +443,13 @@ pub enum Fits {
     /// Up to OFFER_PCT smaller (or only free space lost), the data
     /// fitting: the offer, with `--fit SRC=PCT`.
     LittleSmaller(u64),
-    /// More than OFFER_PCT smaller, the data fitting: the user decides
-    /// (`--fit` takes up to 99 %, the data deciding).
-    MuchSmaller(u64),
-    /// The data fits, but the shrink is more than `--fit`'s 99 %.
+    /// More than OFFER_PCT smaller, the data fitting: the user decides,
+    /// with `--fit SRC=PCT` up to 99 % and `--fit SRC=fill` past it (the
+    /// data deciding).
+    MuchSmaller(Fit),
+    /// An older bko-holt's `beyond_limit`: the data fits, but the shrink
+    /// is more than its `--fit` took.  This bko-holt says `smaller` with
+    /// `fill` instead.
     BeyondLimit,
     /// Up to OFFER_PCT bigger: the grow offer, with PCT.
     LittleBigger(u64),
@@ -450,7 +468,8 @@ pub fn fits(s: Option<&Size>) -> Fits {
         "smaller_slack" => s.fit_pct.map_or(Fits::Refused, Fits::LittleSmaller),
         "smaller" if s.data_fits == Some(true) => match s.fit_pct {
             Some(p) if pct <= OFFER_PCT => Fits::LittleSmaller(p),
-            Some(p) => Fits::MuchSmaller(p),
+            Some(p) => Fits::MuchSmaller(Fit::Pct(p)),
+            None if s.fill => Fits::MuchSmaller(Fit::Fill),
             None => Fits::Refused,
         },
         "beyond_limit" if s.data_fits == Some(true) => Fits::BeyondLimit,
@@ -572,7 +591,14 @@ mod tests {
         assert_eq!(fits(None), Fits::Same);
         assert_eq!(fits(Some(&size("smaller", Some(5), Some(4.3), Some(true)))), Fits::LittleSmaller(5));
         assert_eq!(fits(Some(&size("smaller", Some(10), Some(10.0), Some(true)))), Fits::LittleSmaller(10), "10 % is still the offer");
-        assert_eq!(fits(Some(&size("smaller", Some(39), Some(38.7), Some(true)))), Fits::MuchSmaller(39));
+        assert_eq!(fits(Some(&size("smaller", Some(39), Some(38.7), Some(true)))), Fits::MuchSmaller(Fit::Pct(39)));
+        assert_eq!(fits(Some(&size("smaller", Some(99), Some(98.6), Some(true)))), Fits::MuchSmaller(Fit::Pct(99)));
+        // Past 99 %: fill's, the data deciding.
+        let mut past = size("smaller", None, Some(99.4), Some(true));
+        past.fill = true;
+        assert_eq!(fits(Some(&past)), Fits::MuchSmaller(Fit::Fill));
+        past.fill = false;
+        assert_eq!(fits(Some(&past)), Fits::Refused, "no percentage and no fill: not taken");
         assert_eq!(fits(Some(&size("smaller", Some(39), Some(38.7), None))), Fits::Refused, "no word on the data: not taken");
         assert_eq!(fits(Some(&size("smaller_slack", Some(1), Some(0.0), Some(true)))), Fits::LittleSmaller(1));
         assert_eq!(fits(Some(&size("beyond_limit", None, Some(60.2), Some(true)))), Fits::BeyondLimit);

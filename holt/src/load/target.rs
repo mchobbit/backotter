@@ -1908,6 +1908,16 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
                 .with("disk", d)
                 .with("reason", "other"),
             );
+        } else if !mapping.pairs.iter().any(|(s, _)| s == d) {
+            // A disk of the layout with no target here (left out, or none
+            // found): nothing is fitted for it, and the plan says so.
+            mapping.notes.push(
+                Note::new(
+                    NoteCode::FitChange,
+                    format!("{}: {d} has no target disk here, so nothing is fitted for it", by.flag(d)),
+                )
+                .with("disk", d),
+            );
         }
     }
     if opts.fitting() {
@@ -1946,7 +1956,8 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         match Layout::from_json(v) {
             Ok(l) => out = Cow::Owned(l),
             Err(e) => mapping.problems.push(format!(
-                "--fit-largest: the layout it fits isn't one load can read back: {e}"
+                "{}: the layout it fits isn't one load can read back: {e}",
+                opts.fit_flags()
             )),
         }
     }
@@ -2125,16 +2136,20 @@ fn fitted_already(
             .find(|q| q.number == n)
             .map_or_else(|| format!("partition {n}"), |q| q.name.clone());
         // The flag: the one this session's record names, else the least
-        // that writes this table (on one disk, --fit-largest's PCT up to
-        // FIT_MAX and --fit's write the same).
-        let flag = recorded_fit(src, d, t, sys).unwrap_or_else(|| match flag {
-            fit::By::Pct(p) if p <= super::FIT_MAX => {
-                format!("{} or {}", fit::By::Largest(p).flag(name), flag.flag(name))
+        // that writes this table, always one flag a client can pass back
+        // (the `--fit` form, which fits this disk alone).  The text adds
+        // that --fit-largest's PCT up to FIT_MAX writes the same on this
+        // disk.
+        let recorded = recorded_fit(src, d, t, sys);
+        let or = match flag {
+            fit::By::Pct(p) if recorded.is_none() && p <= super::FIT_MAX => {
+                format!(", or {} on this disk", fit::By::Largest(p).flag(name))
             }
-            b => b.flag(name),
-        });
+            _ => String::new(),
+        };
+        let flag = recorded.unwrap_or_else(|| flag.flag(name));
         let text = format!(
-            "{name} -> {}: the table there is this layout's, fitted to the disk ({part} is {} {} there); run the stages with the fit that wrote it ({flag}), or --erase {} to start again",
+            "{name} -> {}: the table there is this layout's, fitted to the disk ({part} is {} {} there); run the stages with the fit that wrote it ({flag}{or}), or --erase {} to start again",
             t.path(),
             crate::report::human(by.unsigned_abs() * d.sector_size),
             if by < 0 { "smaller" } else { "bigger" },
@@ -2824,6 +2839,34 @@ mod tests {
         );
         assert!(!p.fit.changed() && p.fit.disks.is_empty() && p.mapping.bigger.is_empty());
         assert!(matches!(p.layout, Cow::Borrowed(_)));
+    }
+
+    /// `--fit SRC=...` for a disk the layout hasn't is refused
+    /// (`fit_refused`, reason `other`); for one it has with no target
+    /// here, the plan notes nothing is fitted for it.
+    #[test]
+    fn fit_for_a_disk_not_restored() {
+        let t = tree();
+        let s = sys(&t);
+        let l = layout();
+        let p = prepare(&l, &opts(&["--map", "vda=vdb", "--fit", "vdz=fill"]), &s);
+        let r = p
+            .mapping
+            .problems
+            .iter()
+            .find(|x| x.code == ProblemCode::FitRefused)
+            .expect("fit_refused");
+        assert_eq!((r.str_field("disk"), r.str_field("reason")), (Some("vdz"), Some("other")));
+        assert!(r.text.contains("--fit vdz=fill: the layout has no disk vdz to fit"), "{}", r.text);
+        // vda left without a target: said, and nothing fitted.
+        let p = prepare(&l, &opts(&["--fit", "vda=5", "--exclude-disk", "vdb", "--exclude-disk", "vdc"]), &s);
+        assert!(
+            p.mapping.notes.iter().any(|n| n.text.contains("--fit vda=5: vda has no target disk here, so nothing is fitted for it")),
+            "{:?} {:?}",
+            p.mapping.notes,
+            p.mapping.problems
+        );
+        assert!(p.fit.disks.is_empty());
     }
 
     #[test]

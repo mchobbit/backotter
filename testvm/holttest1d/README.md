@@ -1028,6 +1028,16 @@ whole gigabyte, rounded down to a MiB.  Tiny Hat is refused (it grows
 THDATA itself).  Run 2026-12-07 on Chopin: `debian13` (btrfs) and
 `rocky10-lvm` (LVM: the PV grows, the group gains free extents).
 
+`HT_FIT=PCT` (a whole number 1 to 99; RT10n's review fixes, 2026-12-07)
+with `HT_VARIANT=bigger` or `smaller` gives load `--fit SRC=PCT` for each
+mapped source disk instead of `--fit-largest`, and judges with `--fit-pct
+PCT`, in `RUN/GUEST-VARIANT-fitPCT`.  `HT_DELTA_GIB=N` (with `bigger`,
+`fitbigger` or `smaller`) makes the targets N GiB bigger or smaller than
+the source's disks instead of 1, so a fit far past `--fit-largest`'s 50 %
+runs on a guest; the directory gains `-Ng`.  Neither goes with Tiny Hat.
+For example `HT_VARIANT=smaller HT_FIT=75 HT_DELTA_GIB=9` shrinks
+`debian13`'s 13 GiB root by 9 GiB, about 68 %.
+
 `judge.py --fit BYTES [--fit-pct PCT]` works the new geometry out from the
 source dump alone, as `load` works it out from the same numbers: the last
 usable LBA the target has, the overrun past it rounded up to a whole MiB

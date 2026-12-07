@@ -287,7 +287,7 @@ impl Builder<'_> {
             if let Some(was) = p.get("size_bytes").and_then(Value::as_u64) {
                 if now != Some(was) {
                     self.problems.push(format!(
-                        "Tiny Hat: {what} ({dev}) would be {} bytes instead of the image's {was}: only THDATA (p3) may change size (--fit-largest)",
+                        "Tiny Hat: {what} ({dev}) would be {} bytes instead of the image's {was}: only THDATA (p3) may change size (--fit-largest or --fit)",
                         now.map_or_else(|| "of no size the layout says".into(), |n| n.to_string())
                     ));
                 }

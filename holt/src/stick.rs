@@ -2440,7 +2440,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"fit_per_disk\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 

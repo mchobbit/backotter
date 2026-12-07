@@ -63,6 +63,10 @@ use strings as s;
 use sys::{Cmd, Output, Session, Sys};
 use time::Zone;
 
+/// The api feature every size change here needs (holt-json.md,
+/// `bko-holt-api`).
+pub const FIT_FEATURE: &str = "fit_per_disk";
+
 /// The api document's schema this reads, and the documents it needs.
 pub const API_SCHEMA: u64 = 1;
 pub const NEEDS: &[(&str, u64)] = &[("stick", 1), ("recovery", 1), ("stick_copy", layout::COPY_SCHEMA), ("plan", plan::PLAN_SCHEMA), ("status", plan::STATUS_SCHEMA)];
@@ -290,6 +294,10 @@ pub struct App {
     /// Its api document lists `snapshot_layout`: a snapshot's own layout
     /// is asked for first (holt-json.md's open question 15).
     pub(crate) snapshot_layouts: bool,
+    /// Its api document lists `fit_per_disk` (RT10n): it takes `--fit
+    /// SRC=PCT|fill`, which every size change here passes.  Without it
+    /// the size screens say "not on this stick" instead of failing.
+    pub(crate) fit_per_disk: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
     /// Files a bug report attaches (a failed run's events).
@@ -356,6 +364,7 @@ impl App {
             boot_offered: false,
             run_dir: None,
             snapshot_layouts: false,
+            fit_per_disk: false,
             restore: None,
             attach: Vec::new(),
         }
@@ -474,10 +483,11 @@ impl App {
             Err(g) => return g,
         };
         match api(&out, self.opts.dry_run) {
-            Ok((v, run_dir, snapshot_layouts)) => {
-                self.version = Some(v);
-                self.run_dir = run_dir;
-                self.snapshot_layouts = snapshot_layouts;
+            Ok(a) => {
+                self.version = Some(a.version);
+                self.run_dir = a.run_dir;
+                self.snapshot_layouts = a.snapshot_layouts;
+                self.fit_per_disk = a.fit_per_disk;
             }
             Err(why) => return self.holt_problem(ui, why),
         }
@@ -1692,11 +1702,22 @@ pub(crate) fn same_version(v: Value, schema: u64, version: Option<&str>) -> Resu
     }
 }
 
-/// `--version --json`: its version, its RUN_DIR and whether it writes
-/// `bko-holt-snapshot-layout` (open question 15: without it, the stick's
-/// copy is the layout, as before), once it says it speaks what this reads
-/// and, in a dry run, that its lock took.
-pub(crate) fn api(x: &Output, dry_run: bool) -> Result<(String, Option<PathBuf>, bool), String> {
+/// What the api document says of the bko-holt this runs.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Api {
+    pub version: String,
+    pub run_dir: Option<PathBuf>,
+    /// It writes `bko-holt-snapshot-layout` (open question 15: without
+    /// it, the stick's copy is the layout, as before).
+    pub snapshot_layouts: bool,
+    /// Its `features` list `fit_per_disk`: `--fit SRC=PCT|fill` (RT10n).
+    pub fit_per_disk: bool,
+}
+
+/// `--version --json`: its version, its RUN_DIR and what of the later
+/// steps it has, once it says it speaks what this reads and, in a dry
+/// run, that its lock took.
+pub(crate) fn api(x: &Output, dry_run: bool) -> Result<Api, String> {
     let v = match document(x, "bko-holt-api") {
         Ok(v) => v,
         // Before RT10 it answered `bko-holt 0.2.6` in text.
@@ -1718,7 +1739,8 @@ pub(crate) fn api(x: &Output, dry_run: bool) -> Result<(String, Option<PathBuf>,
     let run_dir = v.get_str("run_dir").filter(|d| d.starts_with('/') && !d.split('/').any(|c| c == "..")).map(PathBuf::from);
     let version = v.get_str("version").map(str::to_string).ok_or_else(|| s::holt_says("no version"))?;
     let snapshot_layouts = v.at(&["documents", "snapshot_layout"]).and_then(Value::as_array).is_some_and(|a| a.iter().any(|n| n.as_u64() == Some(layout::SNAP_SCHEMA)));
-    Ok((version, run_dir, snapshot_layouts))
+    let fit_per_disk = v.get("features").and_then(Value::as_array).is_some_and(|a| a.iter().any(|f| f.as_str() == Some(FIT_FEATURE)));
+    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk })
 }
 
 /// The recovery document's verdict, in words.

@@ -102,6 +102,7 @@
           "source": "nvme0n1",
           "verdict": "same",
           "fit_pct": null,
+          "fill": false,
           "change_pct": null,
           "partition": "nvme0n1p4",
           "mount": null,

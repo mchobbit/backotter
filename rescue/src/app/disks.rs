@@ -112,21 +112,42 @@ fn mount_of(sz: &Size) -> String {
     Clean::line(sz.mount.as_deref().or(sz.partition.as_deref()).unwrap_or("the largest partition"), 64).as_str().to_string()
 }
 
+/// What a grow changes, as the screens name it: the mount (`mount_of`),
+/// or, where bko-holt says what is mounted keeps its size and only the
+/// partition grows (`grow.mount_stays`: an LVM physical volume, a thin
+/// pool, a filesystem that didn't fill its partition), the partition, with
+/// the sentence that says so.
+fn grow_of(z: &Size) -> (String, Option<String>) {
+    match &z.grow_stays {
+        Some(why) => {
+            let part = Clean::line(z.partition.as_deref().unwrap_or("the largest partition"), 64).as_str().to_string();
+            let keeps = z.mount.as_deref().map(|m| Clean::line(m, 64).as_str().to_string());
+            (part, Some(s::stays(keeps.as_deref(), Clean::line(why, cap::LINE).as_str())))
+        }
+        None => (mount_of(z), None),
+    }
+}
+
 /// A candidate's size line for one old disk, and why it can't be taken
-/// when it can't.
-fn size_line(src: &Pair, c: &Disk) -> (Option<String>, Option<String>) {
+/// when it can't.  FIT: the stick's bko-holt has `--fit SRC=...`
+/// (`fit_per_disk`); without it no size changes, so a smaller disk can't
+/// be taken and a bigger one offers no grow.
+fn size_line(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>) {
     let sz = c.size_for(&src.source.name);
     let diff = gb(c.size_bytes.abs_diff(src.source.size_bytes));
     let Some(z) = sz else { return (None, None) };
     let m = mount_of(z);
     let (old, new) = (z.old_bytes.map(gb).unwrap_or_default(), z.new_bytes.map(gb).unwrap_or_default());
+    let no_fit = (!fit).then(|| s::NO_FIT_SMALLER.to_string());
+    let g = grow_of(z).0;
     match fits(sz) {
         Fits::Same => (None, None),
-        Fits::LittleSmaller(_) if z.verdict == "smaller_slack" => (Some(s::row_slack(&diff)), None),
-        Fits::LittleSmaller(_) => (Some(s::row_smaller(&diff, &m, &old, &new)), None),
-        Fits::MuchSmaller(_) | Fits::BeyondLimit => (Some(s::row_much_smaller(&m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)))), None),
-        Fits::LittleBigger(_) => (Some(s::row_bigger(&diff, &m, &old, &new)), None),
-        Fits::MuchBigger if z.grow_to.is_some() => (Some(s::row_much_bigger_grow(&diff, &m)), None),
+        Fits::LittleSmaller(_) if z.verdict == "smaller_slack" => (Some(s::row_slack(&diff)), no_fit),
+        Fits::LittleSmaller(_) => (Some(s::row_smaller(&diff, &m, &old, &new)), no_fit),
+        Fits::MuchSmaller(_) | Fits::BeyondLimit => (Some(s::row_much_smaller(&m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)))), no_fit),
+        Fits::LittleBigger(_) if !fit => (Some(s::row_much_bigger(&diff)), None),
+        Fits::LittleBigger(_) => (Some(s::row_bigger(&diff, &g, &old, &new)), None),
+        Fits::MuchBigger if fit && z.grow_to.is_some() => (Some(s::row_much_bigger_grow(&diff, &g)), None),
         Fits::MuchBigger => (Some(s::row_much_bigger(&diff)), None),
         Fits::Refused => match z.verdict.as_str() {
             "data_wont_fit" => {
@@ -143,6 +164,11 @@ fn size_line(src: &Pair, c: &Disk) -> (Option<String>, Option<String>) {
             }
         },
     }
+}
+
+#[cfg(test)]
+pub(crate) fn size_line_for_test(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>) {
+    size_line(src, c, fit)
 }
 
 impl App {
@@ -479,7 +505,7 @@ impl App {
         for (j, c) in offered.iter().enumerate() {
             let name = disk_name(c.model.as_deref(), &c.node);
             let serial = serial_of(c.serial.as_deref()).map(|x| format!("serial {x}")).unwrap_or_else(|| s::NO_SERIAL.to_string());
-            let (line, why) = size_line(&pair, c);
+            let (line, why) = size_line(&pair, c, self.fit_per_disk);
             // The serial on a row of its own when it doesn't fit beside
             // the name: never cut.
             let first = format!("{name:<24}{:>7}  {serial}", gb(c.size_bytes));
@@ -552,9 +578,13 @@ impl App {
                 self.map_to(&src, c, None);
                 Ok(true)
             }
-            Fits::MuchBigger => self.much_bigger(ui, p, pair, c),
+            Fits::MuchBigger => self.much_bigger(ui, p, pair, c, s::MUCH_BIGGER_TITLE),
+            // No --fit on this stick (`fit_per_disk`): a bigger disk keeps
+            // the old sizes, and the list doesn't take a smaller one.
+            Fits::LittleBigger(_) if !self.fit_per_disk => self.much_bigger(ui, p, pair, c, s::LITTLE_BIGGER_TITLE),
+            Fits::LittleSmaller(_) | Fits::MuchSmaller(_) | Fits::BeyondLimit if !self.fit_per_disk => Ok(false),
             Fits::LittleSmaller(pc) | Fits::LittleBigger(pc) => self.size_offer(ui, p, pair, c, &z, pc),
-            Fits::MuchSmaller(pc) => self.decide(ui, p, pair, c, &z, Some(pc)),
+            Fits::MuchSmaller(f) => self.decide(ui, p, pair, c, &z, Some(f)),
             Fits::BeyondLimit => self.decide(ui, p, pair, c, &z, None),
             // The list doesn't take a refused row; this is the same.
             Fits::Refused => Ok(false),
@@ -611,8 +641,15 @@ impl App {
             text.push_str("\n\n");
             text.push_str(&s::shrink_text(system, &m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), z.used_bytes.map(gb).as_deref()));
         } else {
+            // What grows: the mount, or the partition alone where what is
+            // mounted keeps its size (bko-holt's `grow.mount_stays`).
+            let (g, stays) = grow_of(z);
             text.push_str("\n\n");
-            text.push_str(&s::grow_text(system, &m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), &diff));
+            text.push_str(&s::grow_text(system && stays.is_none(), &g, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), &diff));
+            if let Some(x) = stays {
+                text.push('\n');
+                text.push_str(&x);
+            }
         }
         if smaller && refused.is_none() {
             text.push_str("\n\n");
@@ -658,13 +695,14 @@ impl App {
     }
 
     /// More than 10 % smaller, the data fitting: the user decides, and
-    /// nothing is chosen at first.  PC None: bko-holt can't shrink this
-    /// far yet (`beyond_limit`), and only another disk is offered.
-    fn decide(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, z: &Size, pc: Option<u64>) -> Result<bool, Go> {
+    /// nothing is chosen at first.  PC the fit (`--fit SRC=PCT` up to 99 %,
+    /// `--fit SRC=fill` past it); None: an older bko-holt's `beyond_limit`,
+    /// and only another disk is offered.
+    fn decide(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, z: &Size, pc: Option<Fit>) -> Result<bool, Go> {
         let src = pair.source.name.clone();
         let mut refused: Option<String> = None;
         if let Some(pc) = pc {
-            match self.fit_plan(ui, &src, c, Fit::Pct(pc)) {
+            match self.fit_plan(ui, &src, c, pc) {
                 Ok(fp) => {
                     refused = Self::fit_refusal(&fp, &src);
                 }
@@ -707,7 +745,7 @@ impl App {
         loop {
             match ui.radio(&r) {
                 Answer::Ok(0) if shrink_row => {
-                    self.map_to(&src, c, pc.map(|x| (Fit::Pct(x), true)));
+                    self.map_to(&src, c, pc.map(|x| (x, true)));
                     return Ok(true);
                 }
                 Answer::Button(B_RAW) => {
@@ -725,26 +763,40 @@ impl App {
     /// the largest partition to fill the disk (`--fit SRC=fill`), where
     /// bko-holt's `sizes[].grow` says it can.  Grow runs a second plan with
     /// it first, which has the last word: refused there, the row goes and
-    /// the text gives bko-holt's reason.  Keeping runs none.
-    fn much_bigger(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk) -> Result<bool, Go> {
+    /// the text gives bko-holt's reason.  Keeping runs none.  Where what
+    /// is mounted keeps its size (`grow.mount_stays`), the row names the
+    /// partition and the text says so; where an MBR entry's reach stops
+    /// it (`grow.unused_bytes`), neither says it fills the disk.  A stick
+    /// whose bko-holt has no `--fit` (`fit_per_disk`) offers Keep alone
+    /// (a little bigger disk too, under TITLE).
+    fn much_bigger(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, title: &str) -> Result<bool, Go> {
         let src = pair.source.name.clone();
         let z = c.size_for(&src).cloned().unwrap_or_default();
         let (old_name, new_name) = (disk_name(pair.source.model.as_deref(), &src), disk_name(c.model.as_deref(), &c.node));
         let n = p.disks.iter().position(|d| d.source.name == src).map_or(1, |k| k + 1);
         let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
-        let m = mount_of(&z);
+        let (m, stays) = grow_of(&z);
         let old = z.old_bytes.map(gb).unwrap_or_default();
+        let unused = (z.grow_unused > 0).then(|| gb(z.grow_unused));
         let mut why_not = z.grow_why.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
         let mut new = z.grow_to.map(gb);
+        if !self.fit_per_disk {
+            new = None;
+            why_not = Some(s::NO_FIT_ON_STICK.to_string());
+        }
         loop {
             let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, false);
             text.push_str("\n\n");
-            text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref()));
+            text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref(), unused.as_deref()));
+            if let (Some(x), Some(_)) = (&stays, &new) {
+                text.push('\n');
+                text.push_str(x);
+            }
             let mut rows = vec![o(&s::keep_row(&diff))];
             if let Some(nw) = &new {
-                rows.push(o(&s::grow_row(&m, nw)));
+                rows.push(o(&s::grow_row(&m, nw, unused.is_some())));
             }
-            let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, s::MUCH_BIGGER_TITLE), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
+            let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, title), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
             r.plain_items = rows;
             r.empty_takes = true;
             r.buttons = vec![Button::ok(), Button::other(s::BTN_RAW, Some('o'), B_RAW), Button::back()];

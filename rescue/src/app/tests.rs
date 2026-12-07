@@ -35,6 +35,16 @@ fn fixture(rel: &str) -> Vec<u8> {
     fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
 }
 
+/// An api document V with `fit_per_disk` in its features, as a bko-holt
+/// with `--fit SRC=...` (RT10n) writes it; anything else as it is.
+fn with_fit(v: Vec<u8>) -> Vec<u8> {
+    let t = String::from_utf8_lossy(&v).to_string();
+    if t.contains("fit_per_disk") || !t.contains("\"features\":[") {
+        return v;
+    }
+    t.replacen("\"features\":[", "\"features\":[\"fit_per_disk\",", 1).into_bytes()
+}
+
 /// A Restore's load: its command line, its environment's additions, how
 /// it was started.
 type Started = (String, Vec<(String, String)>, sys::How);
@@ -81,6 +91,10 @@ struct Fake {
     holt: String,
     /// bko-holt's answers to --version and stick, when not the scenario's.
     version: Option<String>,
+    /// Its api document as written: the recorded ones are from before
+    /// RT10n, so `fit_per_disk` is added to their features unless this is
+    /// set (a stick whose bko-holt has no `--fit`).
+    no_fit: bool,
     stick: Option<String>,
     rustic: String,
     /// rustic-bko's `cat config`, when not the fixture's.
@@ -242,7 +256,10 @@ impl Fake {
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         match prog.as_str() {
             "bko-holt" => match a[0].as_str() {
-                "--version" => ok(self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)))),
+                "--version" => {
+                    let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+                    ok(if self.no_fit { v } else { with_fit(v) })
+                }
                 "stick" if a.get(1).map(String::as_str) == Some("--copy") && self.copy.is_some() => {
                     let (code, doc) = self.copy.clone().unwrap();
                     write_new(Path::new(&a[3]), &fixture("scenarios/stick-layouts/03-copy/out")).unwrap();
@@ -555,6 +572,7 @@ fn t_with(holt: &str, rustic: &str, wh: Where, dry_run: bool, f: impl FnOnce(&mu
         base: base.clone(),
         holt: holt.into(),
         version: None,
+        no_fit: false,
         stick: None,
         rustic: rustic.into(),
         config: None,
@@ -908,7 +926,7 @@ fn rustics_failures_each_have_their_help() {
             }
         }
         let base = t.base.0.clone();
-        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None };
+        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, no_fit: false, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None };
         t.app = App::new(Box::new(Failing(fake, stderr)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
         let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, B(B_RAW), Reply::Ok, Back, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit, "{title}");
@@ -1551,6 +1569,114 @@ fn the_crucial_grown_to_fill_then_review_says_so() {
     let lines = holt_lines(&t);
     assert!(lines.iter().filter(|(l, _)| !l.contains("--only status")).skip(1).all(|(l, _)| l.contains("--fit sda=fill")), "{lines:#?}");
     ui.golden("Ready to restore", 0, "review-grow");
+}
+
+/// The Crucial, much bigger, where bko-holt says / keeps its size
+/// (`grow.mount_stays`: the ext4 in cryptroot didn't fill its device):
+/// every screen names sda3 as what grows, and says / stays, Review too.
+#[test]
+fn a_grow_that_leaves_the_mount_its_size_names_the_partition() {
+    let mut t = disks_t("app-lovelace-stays", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(1), P, P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let one = ui.flat("Old disk 1 of 2: where does it go?", 0);
+    assert!(one.contains("500 GB bigger: left free, or sda3 grows (you choose)") && !one.contains("or / grows"), "{one}");
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("Or the largest partition (sda3) can grow to fill it:"), "{big}");
+    assert!(big.contains("The system partition (/) keeps its size: bko-holt says dm-0: the ext4 was 373 GiB in a 433 GiB device, so it keeps that size and the spare room grows."), "{big}");
+    let rows = ui.text("This disk is much bigger", 0);
+    assert!(rows.contains("( ) Grow sda3 to 965 GB, to fill the disk"), "{rows}");
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Fill, true)]);
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("sda3 grows from 465 GB to 965 GB, to fill the disk, as you chose.  / keeps its size: the new room is left inside sda3."), "{review}");
+    assert!(!review.contains("/ grows"), "{review}");
+}
+
+/// The size branches a hand-set plan reaches (app-lovelace-edge): a Grow
+/// the second plan refuses (the row goes, bko-holt's reason said), a
+/// grow bko-holt says isn't possible (Keep alone), a shrink past 99 %
+/// only `--fit sda=fill` takes (the user decides, fill passed), and an
+/// older bko-holt's `beyond_limit` (another disk only).
+#[test]
+fn the_size_branches_past_the_usual() {
+    let run = |picks: Vec<Reply>| {
+        let mut t = disks_t("app-lovelace-edge", false);
+        let mut ui = Shots::new(script(&[&to_disks(), &picks]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        (t, ui)
+    };
+    // The Crucial: Grow chosen, its second plan refuses it.
+    let (t, ui) = run(vec![Pick(0), Pick(0), Pick(1), P, Reply::Quit]);
+    let one = ui.flat("Old disk 1 of 2: where does it go?", 0);
+    assert!(one.contains("500 GB bigger: left free, or / grows (you choose)"), "{one}");
+    // The rows past the first, as the list draws them (it scrolls).
+    let p = t.app.plan.clone().unwrap();
+    let row = |node: &str| super::disks::size_line_for_test(&p.disks[0], p.candidates.iter().find(|c| c.node == node).unwrap(), true);
+    assert_eq!(row("nvme1n1"), (Some("1.50 TB bigger: left free".to_string()), None));
+    assert_eq!(row("sdd"), (Some("much smaller: / would shrink from 465 GB to 3.70 GB, 99.2 %".to_string()), None));
+    assert_eq!(row("sde"), (Some("much smaller: / would shrink from 465 GB to 1.70 GB, 99.6 %".to_string()), None));
+    let again = ui.flat("This disk is much bigger", 1);
+    assert!(again.contains("The system partition (/) can't grow to fill it: --fit sda=fill: the layout it fits isn't one load can read back"), "{again}");
+    let rows = ui.text("This disk is much bigger", 1);
+    assert!(rows.contains("(*) Keep the old sizes") && !rows.contains("Grow"), "the row goes: {rows}");
+    assert!(t.app.fit.is_empty() && t.app.map.is_empty(), "{:?}", t.app.fit);
+    assert!(holt_lines(&t).iter().any(|(l, _)| l.contains("--fit sda=fill")), "the second plan ran");
+    // The Crucial 2 TB: bko-holt says it can't grow; Keep alone, and why.
+    let (t, ui) = run(vec![Pick(0), Pick(1), Reply::Quit]);
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("can't grow to fill it: --fit sda=fill: sda3 holds LUKS, and the dump doesn't say what was opened on it"), "{big}");
+    assert!(!ui.text("This disk is much bigger", 0).contains("Grow"));
+    assert!(!holt_lines(&t).iter().any(|(l, _)| l.contains("--fit")), "no second plan for a grow not offered");
+    // The Kingston 8 GB: past 99 %, the user decides, and fill does it.
+    let (t, ui) = run(vec![Pick(0), Pick(2), P, Pick(0), P, Reply::Quit]);
+    let decide = ui.flat("This disk is much smaller: you decide", 0);
+    assert!(decide.contains("To fit, the system partition (/) would shrink by 99.2 %:") && decide.contains("New size:    3.70 GB"), "{decide}");
+    let rows = ui.text("This disk is much smaller: you decide", 0);
+    assert!(rows.contains("( ) Shrink / to 3.70 GB and restore onto KINGSTON SA400S37008G"), "{rows}");
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Fill, true)]);
+    let lines = holt_lines(&t);
+    assert!(lines.iter().skip(1).all(|(l, _)| l.contains("--fit sda=fill")), "{lines:#?}");
+    // The Toshiba 4 GB, an older bko-holt's beyond_limit: another disk only.
+    let (t, ui) = run(vec![Pick(0), Pick(3), Reply::Quit]);
+    let decide = ui.flat("This disk is much smaller: you decide", 0);
+    assert!(decide.contains(s::BEYOND_LIMIT), "{decide}");
+    let rows = ui.text("This disk is much smaller: you decide", 0);
+    assert!(rows.contains("Choose another disk") && !rows.contains("Shrink"), "{rows}");
+    assert!(t.app.fit.is_empty() && holt_lines(&t).len() == 1, "no second plan");
+}
+
+/// A stick whose bko-holt lists no `fit_per_disk` (no `--fit`): no size
+/// changes, said, never a usage error.  The Kingston can't be taken; the
+/// Crucial keeps the old sizes, with no Grow.
+#[test]
+fn a_bko_holt_without_fit_keeps_the_sizes() {
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.disks = "app-lovelace".into();
+        f.no_fit = true;
+    });
+    let mut ui = Shots::new(script(&[&to_disks(), &[Pick(0), Pick(1), Pick(0), Pick(0), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert!(!t.app.fit_per_disk);
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("can't grow to fill it: this stick's bko-holt can't change partition sizes (it has no --fit)."), "{big}");
+    let rows = ui.text("This disk is much bigger", 0);
+    assert!(rows.contains("(*) Keep the old sizes") && !rows.contains("Grow"), "{rows}");
+    let one = ui.flat("Old disk 1 of 2: where does it go?", 0);
+    assert!(one.contains("500 GB bigger: left free") && !one.contains("or / grows"), "{one}");
+    assert!(t.app.fit.is_empty() && t.app.map.len() == 1, "{:?} {:?}", t.app.fit, t.app.map);
+    assert!(!holt_lines(&t).iter().any(|(l, _)| l.contains("--fit")), "no --fit ever passed");
+    // Its Kingston row is refused with the reason, as the list's others.
+    let p = t.app.plan.clone().unwrap();
+    let k = p.candidates.iter().find(|c| c.node == "sda").unwrap();
+    let (_, why) = super::disks::size_line_for_test(&p.disks[0], k, false);
+    assert_eq!(why.as_deref(), Some(s::NO_FIT_SMALLER));
 }
 
 #[test]

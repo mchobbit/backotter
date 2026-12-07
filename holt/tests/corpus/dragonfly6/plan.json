@@ -102,6 +102,7 @@
           "source": "vbd0",
           "verdict": "same",
           "fit_pct": null,
+          "fill": false,
           "change_pct": null,
           "partition": "vbd0s1",
           "mount": null,

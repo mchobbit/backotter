@@ -32,7 +32,8 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 
 /// What `features` in the api document names: the parts of the protocol
 /// this bko-holt has, so a screen needing a later one can say "not on this
-/// stick".  Grows with RT10's steps.
+/// stick".  Grows with RT10's steps (`fit_per_disk`: `--fit SRC=PCT|fill`
+/// and the verdicts' `fill` and `grow`, RT10n).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -44,6 +45,7 @@ pub const FEATURES: &[&str] = &[
     "stick_copy",
     "luks_headers",
     "snapshot_layout",
+    "fit_per_disk",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.

@@ -236,10 +236,13 @@ API = header("bko-holt-api", documents=Obj(values=List(INT)), dump_schemas=Opt(L
 DISK = {"node": STR, "path": STR, "by_id": S_, "size_bytes": INT, "model": S_, "serial": S_, "wwid": S_,
         "sector": INT, "transport": S_, "removable": B_}
 CONTENT = Obj({"dev": STR, "type": S_, "label": S_, "size_bytes": I_, "used_bytes": I_})
+# fill, grow's mount_stays and unused_bytes: Opt, as recordings from before
+# the RT10n review fixes don't carry them.
 SIZE = Obj({"source": STR, "verdict": STR, "fit_pct": I_, "change_pct": Or(NUM, NULL), "partition": S_,
             "mount": S_, "old_bytes": I_, "new_bytes": I_, "used_bytes": I_, "margin_bytes": I_,
-            "needed_bytes": I_, "most_bytes": I_, "data_fits": B_, "reason": S_,
-            "grow": Or(NULL, Obj({"possible": BOOL, "to_bytes": I_, "why": S_})), "why": S_})
+            "needed_bytes": I_, "most_bytes": I_, "data_fits": B_, "reason": S_, "fill": Opt(BOOL),
+            "grow": Or(NULL, Obj({"possible": BOOL, "to_bytes": I_, "why": S_, "mount_stays": Opt(S_),
+                                  "unused_bytes": Opt(INT)})), "why": S_})
 TARGET = Obj(dict(DISK, matched_by=Enum("map", "wwid", "serial"), same_identity=BOOL, blank=BOOL,
                   contents=List(CONTENT), ours=BOOL, recorded=BOOL, erase=BOOL, will_erase=BOOL,
                   writes=List(STR), size=Or(NULL, SIZE)))
@@ -268,7 +271,9 @@ PLAN = header(
     keys=List(KEY),
     tokens=List(Obj({"container": STR, "kind": S_})),
     reformat=List(Obj({"mount": STR, "type": S_, "to": Obj(values=Or(NULL, Obj({"code": STR, "reason": STR, "text": STR})))})),
-    fit=List(Obj({"disk": STR, "target": STR})),
+    # pct: --fit-largest's or --fit's percentage, or "fill"; flag the one
+    # given (RT10n: Opt, as older recordings have neither).
+    fit=List(Obj({"disk": STR, "target": STR, "pct": Opt(Or(INT, Const("fill"))), "flag": Opt(Re(r"^--fit(-largest \d+| \S+=(\d+|fill))$", "a fit flag"))})),
     problems=List(CODED), notes=List(CODED),
     stages=List(Obj({"name": Enum(*STAGES), "commands": List(PLAN_CMD)})),
     text=STR)

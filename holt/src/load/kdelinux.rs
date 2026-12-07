@@ -411,7 +411,7 @@ impl Builder<'_> {
             self.problems.push("KDE Linux with --new-uuids isn't restored in version 1: nothing names a UUID (gpt-auto finds the root and the ESP by partition type), but no test has tried it yet".into());
         }
         if self.opts.fitting() {
-            let flag = if self.opts.fit_largest.is_some() { "--fit-largest" } else { "--fit" };
+            let flag = self.opts.fit_flags();
             self.problems.push(format!("KDE Linux with {flag} isn't restored in version 1: no test has tried a grown btrfs top level yet"));
         }
         let homed: Vec<String> = self

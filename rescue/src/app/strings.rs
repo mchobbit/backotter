@@ -611,7 +611,26 @@ pub fn part_name(m: &str) -> String {
 pub const DECIDE_KEYS: &str = "Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back";
 pub const MUCH_BIGGER_KEYS: &str = "Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back";
 pub const DECIDE_WHY: &str = "This stick offers a shrink of up to 10 % with a button.  This is more, so you decide, and nothing is chosen for you.";
-pub const BEYOND_LIMIT: &str = "bko-holt shrinks a partition by 99 % at most, and this would take more, though the data would fit: this disk can't be used.";
+/// An older bko-holt's `beyond_limit` (this one says `smaller`, with
+/// `fill`).
+pub const BEYOND_LIMIT: &str = "This stick's bko-holt can't shrink a partition this far, though the data would fit: this disk can't be used here.  A newer stick image can.";
+/// The stick's bko-holt lists no `fit_per_disk` (it has no `--fit`): no
+/// size changes.  A bigger disk keeps the old sizes; a smaller one can't
+/// be used.
+pub const NO_FIT_ON_STICK: &str = "this stick's bko-holt can't change partition sizes (it has no --fit).  A newer stick image can.";
+pub const NO_FIT_SMALLER: &str = "This stick's bko-holt can't change partition sizes (it has no --fit), so the partitions as they were don't fit this disk.  Choose another disk, or write a newer image to the stick.";
+/// What is mounted keeps its size where only the partition grows
+/// (`grow.mount_stays`): KEEPS the mount, WHY bko-holt's words.
+pub fn stays(keeps: Option<&str>, why: &str) -> String {
+    match keeps {
+        Some(k) => format!("{} keeps its size: bko-holt says {why}.", cap_first(&part_name(k))),
+        None => format!("What is on it keeps its size: bko-holt says {why}."),
+    }
+}
+fn cap_first(x: &str) -> String {
+    let mut c = x.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
 pub fn shrink_row(m: &str, new: &str, disk: &str) -> String {
     format!("Shrink {m} to {new} and restore onto {disk}")
 }
@@ -619,22 +638,30 @@ pub const CHOOSE_ANOTHER: &str = "Choose another disk";
 pub const CHOOSE_ONE_FIRST: &str = "Choose one first: move to it with the arrows.";
 /// A much bigger disk: kept as it was, or (GROW: the old and new size)
 /// the largest partition grown to fill it; WHY_NOT, bko-holt's reason it
-/// can't grow.
-pub fn much_bigger_text(diff: &str, m: &str, grow: Option<(&str, &str)>, why_not: Option<&str>) -> String {
+/// can't grow.  UNUSED: what an MBR entry's reach still leaves unused.
+pub fn much_bigger_text(diff: &str, m: &str, grow: Option<(&str, &str)>, why_not: Option<&str>, unused: Option<&str>) -> String {
     match (grow, why_not) {
         (Some((old, new)), _) => {
-            let what = if m == "/" { "Or the system partition (/) can grow to fill it:".to_string() } else { format!("Or the largest partition ({m}) can grow to fill it:") };
+            let name = if m == "/" { "the system partition (/)".to_string() } else { format!("the largest partition ({m})") };
+            let what = match unused {
+                None => format!("Or {name} can grow to fill it:"),
+                Some(u) => format!("Or {name} can grow as far as an MBR partition reaches, leaving {u} unused:"),
+            };
             format!("The partitions can stay as they were, with the extra {diff} left free at the end of the disk.  {what}\n  Old size:    {old}\n  New size:    {new}\nThe other partitions stay as they were either way.")
         }
-        (None, Some(why)) => format!("The partitions stay as they were, with the extra {diff} left free at the end of the disk, to be used later.  {} can't grow to fill it: {why}", part_name(m)),
+        (None, Some(why)) => format!("The partitions stay as they were, with the extra {diff} left free at the end of the disk, to be used later.  {} can't grow to fill it: {why}", cap_first(&part_name(m))),
         (None, None) => format!("The partitions stay as they were, with the extra {diff} left free at the end of the disk, to be used later."),
     }
 }
 pub fn keep_row(diff: &str) -> String {
     format!("Keep the old sizes, and leave {diff} free")
 }
-pub fn grow_row(m: &str, new: &str) -> String {
-    format!("Grow {m} to {new}, to fill the disk")
+pub fn grow_row(m: &str, new: &str, short: bool) -> String {
+    if short {
+        format!("Grow {m} to {new}, as far as it reaches")
+    } else {
+        format!("Grow {m} to {new}, to fill the disk")
+    }
 }
 
 // ---- 6. Passphrases ----
@@ -809,12 +836,19 @@ pub fn shrinks(m: &str, pct: &str, old: &str, new: &str, decided: bool) -> Strin
         _ => format!("{m} shrinks by {pct} %, {old} to {new}."),
     }
 }
-pub fn grows(m: &str, pct: &str, old: &str, new: &str, fill: bool) -> String {
-    if fill {
-        format!("{m} grows from {old} to {new}, to fill the disk, as you chose.")
-    } else {
-        format!("{m} grows by {pct} %, from {old} to {new}.")
+/// A grown partition in Review: FILL chosen (SHORT: an MBR entry's reach
+/// stops it); KEEPS, the mount that keeps its size where only the
+/// partition grows.
+pub fn grows(m: &str, pct: &str, old: &str, new: &str, fill: bool, short: bool, keeps: Option<&str>) -> String {
+    let mut x = match (fill, short) {
+        (true, false) => format!("{m} grows from {old} to {new}, to fill the disk, as you chose."),
+        (true, true) => format!("{m} grows from {old} to {new}, as far as an MBR partition reaches, as you chose."),
+        _ => format!("{m} grows by {pct} %, from {old} to {new}."),
+    };
+    if let Some(k) = keeps {
+        x.push_str(&format!("  {k} keeps its size: the new room is left inside {m}."));
     }
+    x
 }
 pub fn made_as(m: &str, to: &str, was: &str) -> String {
     format!("{m} is made as {to}, not {was}.")
@@ -1260,7 +1294,7 @@ pub const ALL: &[&str] = &[
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
     TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED,
-    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_DONT, BTN_TO_DISKS, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
+    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_DONT, BTN_TO_DISKS, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
     STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, ATTACHED_NO_RETRY,
@@ -1310,8 +1344,30 @@ mod tests {
             no_layout_todo(NO_LAYOUT_IN_BACKUP_FIRST, ""),
             no_layout_todo(NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, ADVICE_TOO_BIG),
             no_layout_todo(NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, ADVICE_TOO_BIG),
+            stays(Some("/"), "x"),
+            grow_row("sda3", "965 GB", true),
+            much_bigger_text("500 GB", "/", Some(("465 GB", "2.20 TB")), None, Some("1.80 TB")),
+            grows("sda3", "4.0", "465 GB", "965 GB", true, true, Some("/")),
         ] {
             assert_eq!(Clean::text(&s, usize::MAX).as_str(), s);
         }
+    }
+
+    /// The grow's words: never "fills the disk" where an MBR entry's reach
+    /// stops it, and the mount named as keeping its size where only the
+    /// partition grows.
+    #[test]
+    fn a_grow_says_how_far_and_what_stays() {
+        assert_eq!(grow_row("/", "965 GB", false), "Grow / to 965 GB, to fill the disk");
+        assert_eq!(grow_row("/", "2.20 TB", true), "Grow / to 2.20 TB, as far as it reaches");
+        let t = much_bigger_text("2.50 TB", "/", Some(("465 GB", "2.20 TB")), None, Some("1.80 TB"));
+        assert!(t.contains("Or the system partition (/) can grow as far as an MBR partition reaches, leaving 1.80 TB unused:") && !t.contains("fill it"), "{t}");
+        assert!(much_bigger_text("500 GB", "/", Some(("465 GB", "965 GB")), None, None).contains("can grow to fill it:"));
+        assert!(much_bigger_text("500 GB", "/", None, Some("why"), None).contains("used later.  The system partition (/) can't grow"), "a sentence starts with a capital");
+        assert_eq!(stays(Some("/"), "the volume group vg0 grows"), "The system partition (/) keeps its size: bko-holt says the volume group vg0 grows.");
+        assert_eq!(stays(None, "x"), "What is on it keeps its size: bko-holt says x.");
+        assert_eq!(grows("/", "4.0", "465 GB", "965 GB", true, false, None), "/ grows from 465 GB to 965 GB, to fill the disk, as you chose.");
+        assert_eq!(grows("sda3", "4.0", "465 GB", "2.20 TB", true, true, Some("/")), "sda3 grows from 465 GB to 2.20 TB, as far as an MBR partition reaches, as you chose.  / keeps its size: the new room is left inside sda3.");
+        assert_eq!(grows("/", "4.9", "465 GB", "490 GB", false, true, None), "/ grows by 4.9 %, from 465 GB to 490 GB.");
     }
 }

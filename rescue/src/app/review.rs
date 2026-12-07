@@ -704,7 +704,23 @@ impl App {
             let (old, new) = (gb(a * f.sector), gb(b * f.sector));
             let decided = self.fit.iter().any(|x| x.0 == f.disk && x.2);
             let fill = self.fit.iter().any(|x| x.0 == f.disk && x.1 == super::holt_args::Fit::Fill);
-            v.push(if b < a { s::shrinks(&m, &change, &old, &new, decided) } else { s::grows(&m, &change, &old, &new, fill) });
+            if b < a {
+                v.push(s::shrinks(&m, &change, &old, &new, decided));
+                continue;
+            }
+            // Growing, bko-holt's verdict for this pair says whether what is
+            // mounted grows too (`grow.mount_stays`: else the partition is
+            // what grows) and whether an MBR entry's reach stops it.
+            let z = p.target_of(&f.disk).and_then(|c| c.size_for(&f.disk));
+            let keeps = z.filter(|z| z.grow_stays.is_some());
+            let short = z.is_some_and(|z| z.grow_unused > 0);
+            match keeps {
+                Some(z) => {
+                    let part = Clean::line(z.partition.as_deref().unwrap_or("the largest partition"), 64).as_str().to_string();
+                    v.push(s::grows(&part, &change, &old, &new, fill, short, Some(&m)));
+                }
+                None => v.push(s::grows(&m, &change, &old, &new, fill, short, None)),
+            }
         }
         for (m, t) in &self.reformat {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();

@@ -25,10 +25,10 @@
 //! the one device can't take the replay when the filesystem reaches past
 //! it (a btrfs over several devices, whose replay would write the others;
 //! a btrfs whose devices aren't known; an ext3/ext4 journal on another
-//! device): that is handled as no snapshot to be had.  Then nothing is
-//! mounted: dump says why with the code `fs_log` (`FS_LOG`) and leaves the
-//! filesystem unread, and `ro-mount` exits 1, rather than read stale state
-//! or write the source.
+//! device, or one whose journal device isn't known): that is handled as no
+//! snapshot to be had.  Then nothing is mounted: dump says why with the
+//! code `fs_log` (`FS_LOG`) and leaves the filesystem unread, and
+//! `ro-mount` exits 1, rather than read stale state or write the source.
 //!
 //! `bko-holt ro-mount [-t TYPE] DEVICE DIR` (not in the usage; README.md)
 //! is a backup's mount, the same way, decided when it mounts (the state
@@ -155,8 +155,15 @@ fn probe(sys: &Sys, ty: &str, dev: &str, kname: &str) -> (Log, Option<String>) {
             if kname_ok(kname) && sys.is_dir(&format!("/sys/fs/ext4/{kname}")) {
                 return (Log::Active, None);
             }
+            // Not known: nor is whether its journal is on another device.
+            let unknown = |why: String| {
+                (
+                    Log::Unknown(why),
+                    Some("whether its journal is on another device isn't known, and a replay would write that device".to_string()),
+                )
+            };
             if !sys.installed("dumpe2fs") {
-                return (Log::Unknown("no dumpe2fs".into()), None);
+                return unknown("no dumpe2fs".into());
             }
             match sys
                 .run_any("dumpe2fs", &["-h", dev])
@@ -170,10 +177,7 @@ fn probe(sys: &Sys, ty: &str, dev: &str, kname: &str) -> (Log, Option<String>) {
                         "its journal is on another device, which the replay would write".into()
                     }),
                 ),
-                None => (
-                    Log::Unknown(format!("`dumpe2fs -h {dev}` gave no features")),
-                    None,
-                ),
+                None => unknown(format!("`dumpe2fs -h {dev}` gave no features")),
             }
         }
         "btrfs" => {
@@ -711,16 +715,15 @@ mod tests {
         assert_eq!(calls.borrow().len(), 2, "{:?}", calls.borrow());
     }
 
-    /// Dirty (ext4, btrfs, XFS) or not known (ext4): replayed into a
-    /// snapshot, released once mounted, so the umount takes it away; the
-    /// device itself is never mounted.
+    /// Dirty (ext4, btrfs, XFS): replayed into a snapshot, released once
+    /// mounted, so the umount takes it away; the device itself is never
+    /// mounted.
     #[test]
     fn dirty_mounts_a_snapshot() {
         let at = "/run/bko-holt/steamos-var-B";
         for (ty, out) in [
             ("ext4", Some(EXT_DIRTY_OUT.to_string())),
             ("btrfs", Some(btrfs_out(30_490_624, 1))),
-            ("ext4", None),
             (
                 "xfs",
                 Some("    log tail: 26 head: 58 state: <DIRTY>\n".to_string()),
@@ -812,8 +815,8 @@ mod tests {
     }
 
     /// Dirty and no snapshot (no dmsetup; a btrfs over two devices; a btrfs
-    /// whose devices aren't known; an external journal): not mounted at
-    /// all, and why.
+    /// whose devices aren't known; an external journal; an ext4 whose
+    /// journal device isn't known): not mounted at all, and why.
     #[test]
     fn dirty_without_a_snapshot_is_not_read() {
         let at = "/run/bko-holt/abroot-vos-b";
@@ -843,6 +846,16 @@ mod tests {
                     &format!("{EXT_DIRTY_OUT}Journal device:\t0x0803\n"),
                 ),
                 "its journal is on another device",
+            ),
+            (
+                "ext4",
+                snap(),
+                "whether its journal is on another device isn't known",
+            ),
+            (
+                "ext4",
+                snap().without("dumpe2fs"),
+                "whether its journal is on another device isn't known",
             ),
         ];
         for (ty, r, why) in cases {

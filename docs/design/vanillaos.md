@@ -244,7 +244,15 @@ false` first and `true` after).
   `rescue=nologreplay` on btrfs (Linux 5.9+; the bare `nologreplay` is its
   deprecated alias; both need `ro`), since `ro` alone still replays a
   dirty journal or log tree, a write to the source disk after an unclean
-  shutdown; other types get plain `ro`. The lock is looked at **before**
+  shutdown; other types get plain `ro`. **Since 35776dc6 (rolog.md)** those
+  options are used only for a clean log, as they read stale state
+  otherwise: dump asks the log first (`dumpe2fs -h`, `btrfs
+  inspect-internal dump-super`, `xfs_logprint -t`), and replays a dirty
+  one into a throwaway device-mapper snapshot (`holt/src/rolog.rs`); with
+  no snapshot to be had it doesn't read the filesystem and says so in
+  `boot.abroot.warnings`, coded `fs_log` in `warning_codes`. XFS now gets
+  `ro,norecovery,nouuid` (it got plain `ro`, which replayed its log into
+  the source). The lock is looked at **before**
   any mount: with `/run/abroot/operation.lock` there, dump mounts nothing
   of its own (a running `abroot upgrade` would find the init LV or the
   other root busy), warns, and records `mounts_skipped: true`; load
@@ -272,7 +280,11 @@ false` first and `true` after).
   `{"device": "/dev/mapper/vos--root-init", "fstype": "ext4", "options":
   "ro,noload,nodev,nosuid,noexec"}` (the other root's
   `ro,rescue=nologreplay,...`), the mount a backup makes at that path before
-  it reads the tree (and undoes after), with a `note` saying so; an entry
+  it reads the tree (and undoes after), with a `note` saying so; since
+  35776dc6 the object also has `"command": ["bko-holt", "ro-mount", NODE,
+  PATH]`, which a backup runs instead (its last word the mount point: a
+  backup that mounts elsewhere puts its own there), as the log may be dirty
+  by then (rolog.md); an entry
   for a filesystem that is mounted (ABRoot's own mount of the future root
   at `/part-future` during an upgrade) is the running mount instead. The
   `/` entry's `note` says its `/etc` is the overlay, so a backup reads `/`

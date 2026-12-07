@@ -913,6 +913,7 @@ TH6's finding 3 in bko-holt; uncommitted.
 - **Not covered:** the no-dm case on a real host (tests only). Noticed, not
   changed (pre-existing, live paths): `abroot::ro_options` mounts inactive
   XFS roots plain `ro`, replaying their log into the machine's own disk.
+  Fixed since by 35776dc6 (rolog.md).
 
 ## What TH9 did
 

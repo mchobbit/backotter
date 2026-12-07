@@ -106,7 +106,8 @@ Haiku; Redox and Sculpt OS from Linux):
   replays the log; one the kernel has mounted already, from that.  `umount
   DIR` takes the snapshot away too.  With no snapshot to be had (no
   dmsetup, losetup or dm-snapshot; a btrfs over several devices or of
-  unknown devices; an ext journal on another device) it refuses (exit 1).
+  unknown devices; an ext journal on another device, or one whose journal
+  device isn't known: no dumpe2fs answer) it refuses (exit 1).
   A dump's `backup_sources` hint names it for every such filesystem a
   backup mounts itself (`ABRoot`'s init LV and other root, SteamOS's other
   slot, Ubuntu Core's partitions), beside the clean-log `options`, as the

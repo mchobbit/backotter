@@ -727,7 +727,10 @@ built from this tree.
   `pc-kernel_3908.snap`); every snap and revision from state.json (snapd
   2.78 keeps the sequence as `{"revisions": [{"snap": ...}]}`) and the
   `.snap` files alike, hello 42 and 29. backup_sources: the four roots,
-  `from` the run-mode paths, mount hints by filesystem UUID.
+  `from` the run-mode paths, mount hints by filesystem UUID (since
+  35776dc6, rolog.md, each hint also has `command: ["bko-holt",
+  "ro-mount", DEVICE, PATH]`, an offline backup's mount that neither
+  writes the source nor reads a dirty journal stale).
 - **The LUKS2 header backup is 6.5 MiB** (6815744 bytes: two 2 MiB
   metadata areas and the 2.5 MiB keyslots area; the data segment starts at
   7 MiB). Its SHA-256 equals that of the device's first 6815744 bytes, for

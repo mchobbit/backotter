@@ -164,6 +164,7 @@ Restoring the eight raw filesystems restores exactly the composed view that the 
   - var-O: `ro,noload,...`.
   - efi-O: `ro,...`.
   - These are `abroot::ro_options`' rules (`holt/src/abroot.rs:42-49`).
+  - Since 35776dc6 (rolog.md) the rootfs-O and var-O hints also carry `"command": ["bko-holt", "ro-mount", "/dev/disk/by-partlabel/PARTLABEL", PATH]`, which a backup runs instead of the options: they read stale files when the slot wasn't cleanly unmounted. dump's own mounts of the other slot ask the log first and replay a dirty one into a throwaway snapshot; with none to be had, the filesystem isn't read and `boot.steamos.warnings` says so, coded `fs_log` in `warning_codes`.
 - **`/efi` and `/esp`:** dump triggers both automounts (by a `stat` of `SteamOS/` in each) before it reads them. Their entries name the running mount and carry a `note` saying a backup must hold them mounted. A read-only bind of each into the tree keeps the automount busy, so the idle timeout can't unmount it mid-backup (*check*).
 - **The `/` entry's note** says to read it through a non-recursive bind, as on ABRoot.
 - **On a disk**, load and vm-mount derive the same tree from the layout and the partlabels: load from the dump's `self` and `other`, vm-mount from the confs.

@@ -1058,7 +1058,8 @@ restore, boot and close run instead.  verify judges the result.  A plain
 run only: not with `HT_VARIANT`, json, +img, `HT_THROUGH` or Haiku.  Runs:
 2026-12-07 (the first form, a reboot then Go on) `debian13-stack`,
 `debian13-zfs`, `freebsd15-geli`, `openbsd8-crypt`, `omnios60`; after the
-review, `debian13-stack` and `freebsd15-geli` on Chopin.
+review, `debian13-stack`, `freebsd15-geli` and `openbsd8-crypt` on
+Chopin, `omnios60` on Cage.
 
 `judge.py --fit BYTES [--fit-pct PCT]` works the new geometry out from the
 source dump alone, as `load` works it out from the same numbers: the last

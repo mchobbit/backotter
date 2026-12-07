@@ -82,7 +82,7 @@ The audit of each layer against the Linux image's real tools is
 | `status` | Reports what exists on the target disks, what's mounted where, and which stage comes next | nothing |
 | `partition` | Wipes old signatures; writes each disk's partition table | partition tables |
 | `assemble` | Creates md arrays, LUKS containers, LVM PVs/VGs/LVs and ZFS pools, and opens them | the new block layers |
-| `open` | `--only open` alone (never `--through`): opens what `assemble` made and a reboot or `close` left closed, making nothing (holt-json.md's J14, RT10o) | nothing on disk but a pool's import |
+| `open` | `--only open` alone (never `--through`): opens what `assemble` made and a reboot or `close` left closed, making nothing (holt-json.md's J14, RT10o) | no new layer: a pool's import, an md array's start (its superblocks' events), LVs that close made read-only writable again, a renamed pool's mountpoint; it stops arrays the rescue system assembled from the members |
 | `format` | Makes filesystems and swap; creates btrfs subvolumes and ZFS datasets | filesystems |
 | `mount` | Mounts the target tree under the target directory | mounts only |
 | `restore` | Runs the archiver (rustic-bko, `--repo`) to restore a snapshot into the target tree; without `--repo`, the administrator restores by hand | the target tree, by the archiver |

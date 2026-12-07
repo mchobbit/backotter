@@ -2235,6 +2235,18 @@ built"):
   holt_schema.py knows `resume.stages`.
 - Not changed: Cancel?'s and Power off's words still say a restart means
   starting again (holt-json.md's open question 40).
+- RT10o's review (holt-json.md's "RT10o's review fixes"): `earlier`
+  needs status's `resumable` true (known to be another disk than the
+  source's own; a bko-holt without the field gives none), so a disk
+  bko-holt can't tell from the source's never offers Go on; and when Go
+  on opens, Review passes over the plan's `remake_after_restore` too (in
+  the same session after close, the plan has assemble run again, which
+  Go on never runs).  Tests: plan.rs `go_on_after_a_reboot_opens` (no
+  `resumable`, or false: no `earlier`), the app test
+  `go_on_after_a_close_opens_first` on the new scenario `app-rec-closed`
+  (make-disk-fixtures.py's `closed()`).  Practice mode can't go on after
+  a reboot: `--only open` adopts nothing there, so mount's dry run
+  refuses (`erase_required`); it fails closed.
 
 ## The app on top (later)
 

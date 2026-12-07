@@ -1595,10 +1595,11 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 - Mount sizes on the BSDs, illumos and Haiku, and ZFS's pool figures, are
   in the dump since RT10m.  The verdicts take `used_bytes` from them (a
   pool's `allocated` for its one device; a disklabel's mounts added up).
-  The verdict itself stays `cant_resize` (`other_family`, or `member` for
-  a pool) for a smaller disk, as fit refuses, and `bigger` (kept) for a
-  bigger one: fit doesn't change those tables or pools (open question
-  35).
+  The verdict itself stays `cant_resize` (`other_family` on the other
+  systems, a pool there included; `member` for a pool on Linux) for a
+  smaller disk, as fit refuses, and `bigger` (kept) for a bigger one:
+  fit doesn't change those tables or pools (open question 35).  The
+  screens don't show that `used_bytes` yet (open question 36).
 - Per disk and grow-to-fill are new flags (J16): `--fit SRC=PCT` fits one
   disk only, so a shrink on one disk no longer grows another's largest
   partition; `--fit SRC=fill` grows the largest to fill the disk, no upper
@@ -2151,7 +2152,7 @@ need; `compact()` gives one line per event.
 | | *Core, what RT12 needs: ≈ 8 d* | | | | |
 | RT10k | `stick --json` (D11) | stick.rs, main.rs | fake config partitions; one image boot-test | 1 d | RT10a; the TOML question |
 | RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78, review fixes d7bffdb1: "What RT10l built", "What the review of RT10l changed") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
-| RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them (built e1e32776: "What RT10m built") | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
+| RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them (built e1e32776, review fixes 2d497576: "What RT10m built") | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
 | RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
 | RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
 | RT10p | `recovery-words OUT --json` (J21) | recovery.rs, recoverycmd.rs, main.rs | unit tests on recovery.rs's vectors; NO_COMMIT | 0.5 d | RT10a; J21; needed by RT11's Repository screen |
@@ -4340,9 +4341,10 @@ stays 1: new keys only.
   dump), and on Haiku from `df MOUNT`'s exact block counts
   (`other/haiku.rs`'s `usage`).  Every platform shares
   `other::add_usage`.  Left without figures: the file systems in
-  `other::NO_USAGE` (kernel ones, tmpfs and mfs, nullfs and lofs,
-  Haiku's packagefs), a mount another mount at the same point hides, and
-  one df gives no answer for.
+  `other::NO_USAGE` (kernel ones, tmpfs and mfs, nullfs, null and lofs,
+  autofs, mqueuefs, Haiku's packagefs), a mount another mount at the
+  same point hides, and one df gives no answer for (a warning when df
+  ran out of time).
 - **Pools:** each `storage.zfs.tools.imported_pools[]` has `size`,
   `allocated` and `free` in bytes (null where `zpool get` didn't say), on
   Linux too.  `properties` still leaves `allocated` and `free` out.
@@ -4351,8 +4353,10 @@ stays 1: new keys only.
   mount on the partition had them (`fit::used_beyond_mounts`): a pool on
   one partition gives its `allocated`; a partition holding a disklabel
   gives its label partitions' mounts added up.  The verdict stays fit's:
-  `cant_resize` for a smaller disk (`other_family`, `member` for a pool)
-  and `bigger` for a bigger one.
+  `cant_resize` for a smaller disk (`other_family` on the other systems,
+  a pool there included; `member` for a pool on Linux) and `bigger` for
+  a bigger one.  These figures reach `plan --json` only: no screen of
+  bko-rescue shows them yet (open question 36).
 - **judge.py:** `IGNORED` takes `imported_pools.N.allocated` and `free`.
   The mounts' three figures were in it already, by name; a pool's
   `size` is compared.
@@ -4386,9 +4390,19 @@ stays 1: new keys only.
 - The backup tool: nothing of its own.  It runs `dump`; a bko-holt with
   RT10m puts the figures in each new `layout`.
 - An image and release round: holt-bin isn't rebuilt or promoted, so
-  images still dump without the figures, and the stick's verdicts off
-  Linux show no space used until then.
-- Open question 35 (fit for the other systems and for ZFS).
+  images still dump without the figures, and the stick's plans off Linux
+  carry no space used until then.  In that round, each ZFS guest's
+  holt.digest moves once (a pool's `size` is a new, compared key), so
+  those holt cells run again; and `t2 guest-fingerprints --reproject`
+  runs, as judge.py's rules changed (t2h-20261207T0854-2cd5's report
+  says so).
+- DragonFly: `testvm/holttest1d/holt-ref.py run dragonfly --repin`, then
+  HoltTest2 on dragonfly6.  No DragonFly restore was judged at RT10m.
+- The corpus: its dumps of the other systems predate RT10m, so no golden
+  plan carries the figures until a round refreshes them;
+  `plan_json`'s tests put figures in by hand meanwhile.
+- Open question 35 (fit for the other systems and for ZFS) and open
+  question 36 (the space used on the screens).
 
 **Tested:**
 
@@ -4423,6 +4437,33 @@ stays 1: new keys only.
   and tmpfs none; no warnings.  No restore was judged on DragonFly.
 - holt_schema.py over the scenarios and holt's fixtures: 492 checked, 0
   problems.  bko-rescue wasn't rebuilt: nothing in rescue/ changed.
+
+**Review fixes** (2d497576, 2026-12-07):
+
+- `NO_USAGE` takes autofs (OpenIndiana's `/net` and `/home` had got
+  zeros, and a df on a direct map's point could mount a share), NetBSD's
+  and DragonFly's `null` and FreeBSD's mqueuefs.  `add_usage` doesn't
+  ask about them at all.
+- A df that runs out of time warns, as Linux's statvfs does: "MOUNT: no
+  answer from df in 30 s (a hung NFS or FUSE mount?); its usage is left
+  out".
+- `fit::used_beyond_mounts` finds a partition's pool by its GUID (the
+  content's `pool_guid`, `pools_from_labels[].pool_guid`, the imported
+  pool's `properties.guid`), so a stale exported pool of the same name
+  neither lends nor takes a figure; with no GUID, by name only when one
+  pool has it.  A label partition is a slice's when its name is the
+  slice's and one letter (vbd0s10a isn't vbd0s1's), and the start-sector
+  test can't overflow.
+- judge.py's `NEW_FIELDS` takes `imported_pools.N.size`: a source dumped
+  by an older bko-holt lacks it.  `properties.size` is still compared.
+- Tests: `other::tests::mount_usage` (autofs, null, mqueuefs never
+  asked), `sys::tests::df_usage_says_a_hung_mount`,
+  `fit::tests::used_beyond_mounts_matches_pools_by_guid` and
+  `used_beyond_mounts_sums_only_the_slices_label`,
+  `plan_json::other_systems_plan_largest_uses_their_figures` (the plan
+  document's `largest.used_bytes`: freebsd15, omnios60, openbsd8,
+  dragonfly6 with figures, omnios60-mirror none), judge-test.py
+  `PoolFigures.test_source_from_before_rt10m`.
 
 ## Decisions
 
@@ -5022,8 +5063,10 @@ stays 1: new keys only.
     2026-12-07; open).  The dumps now say how much is used on the BSDs,
     illumos and Haiku, and in each pool.  But fit still refuses a smaller
     disk there: it rewrites sfdisk's script, and load writes those tables
-    itself (`other_family`); and it never shrinks a pool (`member`).  So
-    the screens show the space used, then "can't be resized".  load
+    itself (`other_family`, a pool there included); and on Linux it never
+    shrinks a pool (`member`).  So the plan says how much is used, and
+    the screens say "can't be made smaller here", without that figure
+    (open question 36).  load
     makes every file system and pool anew and copies the files back, so
     nothing shrinks in place; the work is fit's sums for each system's
     tables (GPT through gpart, MBR with a disklabel inside, VTOC, Haiku's
@@ -5031,6 +5074,20 @@ stays 1: new keys only.
     with the data test on the mounts' and pools' new figures: about 3 d,
     and a HoltTest `bigger`/smaller cell per family.
     *Recommended:* not in version 1.  A smaller disk stays refused there,
-    a bigger one keeps the old sizes, and the screens say why with the
-    space used beside it.  Or build it for FreeBSD UFS on GPT first (the
-    most common case), the rest later.
+    a bigger one keeps the old sizes, and the screens say why (with the
+    space used beside it if open question 36 is approved).  Or build it
+    for FreeBSD UFS on GPT first (the most common case), the rest later.
+36. **The space used on a disk that can't be resized** (from the review of
+    RT10m, 2026-12-07; open).  Since RT10m, `sizes[].used_bytes` and the
+    plan's `largest.used_bytes` have a figure on the other systems and
+    for a pool on one partition.  But bko-rescue shows `used_bytes` only
+    for `data_wont_fit` and the shrink text; `cant_resize`'s row ("too
+    small: P can't be made smaller here") and text, and the much-bigger
+    row, never read it.  So off Linux, and for any pool, the figure is in
+    the plan and on no screen.
+    *Recommended:* show it.  The `cant_resize` row and text add "N GB in
+    use at the backup" where `used_bytes` is given, and say nothing more
+    where it isn't; the much-bigger row stays as it is.  A small step in
+    rescue/src/app/disks.rs and strings.rs, with rescue-screens.md's text
+    and app-test.py's screens: about 0.25 d.  Or leave the screens as
+    they are: the figure stays for the plan's readers only.

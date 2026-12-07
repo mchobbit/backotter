@@ -923,10 +923,12 @@ not the file system's overhead, so it is never used without the margin.
 - FreeBSD, DragonFly, NetBSD, OpenBSD, illumos and Haiku
   (`holt/src/other/`): since RT10m each mount has the same three figures
   (`df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku), but kernel,
-  memory and nullfs/lofs mounts.  A partition holding a disklabel gives
-  the space used on its label's mounts, added up.  bko-holt doesn't resize their layouts:
-  a smaller disk is refused ("a smaller target is still refused"), a
-  bigger one keeps the old sizes (holt-json.md's open question 35).
+  memory, autofs and nullfs/null/lofs mounts.  A partition holding a
+  disklabel gives the space used on its label's mounts, added up.
+  bko-holt doesn't resize their layouts: a smaller disk is refused ("a
+  smaller target is still refused"), a bigger one keeps the old sizes
+  (holt-json.md's open question 35).  No row shows that space used yet
+  (open question 36).
 
 ### A much bigger disk: keep or grow
 
@@ -2261,14 +2263,14 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      this disk is 380 GB" without reading fit's sentence.  The most is
      wanted for a smaller disk without the flag too, in `plan --json`, so
      the list can say it before a second plan.
-   - Space used for every supported file system and platform.  Today only
-     Linux records it (statvfs, `report.rs`, `mounts.rs`).  The BSDs,
-     illumos and Haiku record mounts with no size (`holt/src/other/`);
-     ZFS's pool `allocated` and `free` are left out; a file system not
-     mounted at the backup has none but ext's free blocks.  Each mount's
-     size, used and available in every platform's dump (statfs on the
-     BSDs, statvfs on illumos, `df` on Haiku), and the pool's figures,
-     come first; fit resizing those layouts is later work.
+   - Space used for every supported file system and platform.  Built at
+     RT10m (2026-12-07): each mount's size, used and available in every
+     platform's dump (statvfs on Linux, `df -Pk` on the BSDs and
+     illumos, `df MOUNT` on Haiku) and each imported pool's `size`,
+     `allocated` and `free`.  A file system not mounted at the backup
+     still has none but ext's free blocks.  Fit resizing those layouts is
+     later work (holt-json.md's open question 35), and so is showing the
+     figure on a disk that can't be resized (open question 36).
 
 The mapping from XKB names to each rescue platform's names belongs on the
 stick, not in the dump, so it can be fixed without a new backup.

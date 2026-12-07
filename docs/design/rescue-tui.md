@@ -1416,9 +1416,12 @@ holt_schema.py over the scenarios.  No holt change.
   and each `sizes[].used_bytes` have figures on the BSDs, illumos and
   Haiku, and for a pool on one partition (its `allocated`), once the
   layout was dumped by a bko-holt with RT10m (built 2026-12-07).  The
-  screens read them as before: no change here.  There a smaller disk
-  stays `cant_resize` and its row says why (holt-json.md's open question
-  35).
+  screens read them as before, which there means not at all: only
+  `data_wont_fit` and the shrink text show `used_bytes`, and off Linux
+  (and for a pool) a smaller disk is `cant_resize`, whose row and text
+  say only why (holt-json.md's open question 35), and a bigger one keeps
+  its sizes.  Whether those rows show the space used is open question
+  36.
 - **The keyboard:** `keyboard.canonical` comes the same way (RT10l; a
   layout's section over 16 KiB is passed as null, the machine still
   choosable, since the review of RT10l); a

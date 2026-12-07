@@ -337,8 +337,10 @@ chosen (restic or borg).
   without `layout` gives the restore no layout from the stick: `stick
   --copy` refuses it (`no_layout`).  Since RT10m the dump has each
   mount's size and space used on every platform and each pool's
-  `allocated`, so the stick's size verdicts show the space used at that
-  backup.  The backup tool's part is only to run a bko-holt with RT10m:
+  `allocated`, so the stick's size verdicts (`plan --json`'s `sizes` and
+  `largest`) carry the space used at that backup.  No screen shows it
+  for a disk that can't be resized yet (holt-json.md's open question
+  36).  The backup tool's part is only to run a bko-holt with RT10m:
   nothing else to copy, and no new section.
 - `layout_left_out` is in the stick's copy only, when the backup tool
   left the layout out for the stick's room (below, "Room on the

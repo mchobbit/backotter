@@ -256,7 +256,8 @@ hand, then `--only boot`.
   resolved to the device it names.  Each mount has `size_bytes`,
   `used_bytes` and `available_bytes` on every platform (statvfs on Linux,
   `df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku; RT10m), but a
-  kernel's, memory's or nullfs/lofs mount off Linux.  A mount that is a
+  kernel's, memory's, the automounter's (autofs) or a nullfs, null or
+  lofs mount off Linux.  A mount that is a
   directory of another mount of the same filesystem (a bind) says which
   (`alias_of`).  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or

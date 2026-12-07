@@ -322,7 +322,7 @@ impl Restore {
 /// A Follow's stages over the rows: what it ran, skipped or failed.
 fn merge(rows: &mut [Row], f: &Follow, ms: u64) {
     for st in &f.stages {
-        let Some(r) = rows.iter_mut().find(|r| r.name == st.name.as_str()) else { continue };
+        let Some(r) = rows.iter_mut().find(|r| r.name == row_of(st.name.as_str())) else { continue };
         let mark = match st.state {
             State::Waiting => continue,
             // Done by an earlier run of this restore (Start again's
@@ -351,6 +351,19 @@ fn merge(rows: &mut [Row], f: &Follow, ms: u64) {
 /// done where status says `done`, else not ticked (Principle 6).
 pub fn before_next(st: &plan::Status, next: &str) -> Vec<(String, Mark)> {
     STAGES.iter().take_while(|x| **x != next).map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect()
+}
+
+/// The rows Go on's runs (status's `resume.stages`) don't run, as they
+/// leave them: done where status says `done`, else not ticked.  `open`
+/// runs on assemble's row (it opens what assemble made).
+pub fn before_go_on(st: &plan::Status) -> Vec<(String, Mark)> {
+    let runs = |x: &str| st.resume_stages.iter().any(|r| r == x || (r == "open" && x == "assemble"));
+    STAGES.iter().filter(|x| !runs(x)).map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect()
+}
+
+/// A stage's row: `open`'s is assemble's (it opens what assemble made).
+fn row_of(name: &str) -> &str {
+    if name == "open" { "assemble" } else { name }
 }
 
 /// Whether a new plan writes only the disks confirmed on Review, each the
@@ -573,6 +586,7 @@ impl App {
             // Go on's runs begin at status's next: the stages before it
             // are as status says.
             let before = match (self.resume, self.status.as_ref()) {
+                (Some(true), Some(st)) if !st.resume_stages.is_empty() => before_go_on(st),
                 (Some(true), Some(st)) => st.next.as_deref().map(|n| before_next(st, n)).unwrap_or_default(),
                 _ => Vec::new(),
             };
@@ -1230,7 +1244,8 @@ impl App {
     }
 
     /// Try again (rescue-screens.md, 10b): `status --json`, then each stage
-    /// from its `next` to `close`, `--only STAGE --commit`, under a new
+    /// from its `next` to `close` (when Go on opens first after a reboot,
+    /// J14: its `resume.stages`), `--only STAGE --commit`, under a new
     /// plan's hash (the plan may change after partition: holt-json.md,
     /// "What RT10j found").  `--erase` only when partition runs again.
     ///
@@ -1243,31 +1258,37 @@ impl App {
             Ok(st) => st,
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
         };
-        let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
-            if st.all_done {
-                let before: Vec<(String, Mark)> = STAGES.iter().map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect();
-                let mut r = Restore::new(Vec::new(), &before);
-                let now = self.sys.now();
-                r.began = now;
-                // The restore's own time and log, as Failure had them.
-                if let Some(old) = self.restore.take() {
-                    r.began = old.began;
-                    r.log = old.log;
-                    r.last = old.last;
-                    r.events = old.events;
+        // After a reboot Go on opens first (J14): status's own stages.
+        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.opens() && st.go_on {
+            (st.resume_stages.clone(), before_go_on(&st), false)
+        } else {
+            let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
+                if st.all_done && st.earlier.is_empty() {
+                    let before: Vec<(String, Mark)> = STAGES.iter().map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect();
+                    let mut r = Restore::new(Vec::new(), &before);
+                    let now = self.sys.now();
+                    r.began = now;
+                    // The restore's own time and log, as Failure had them.
+                    if let Some(old) = self.restore.take() {
+                        r.began = old.began;
+                        r.log = old.log;
+                        r.last = old.last;
+                        r.events = old.events;
+                    }
+                    r.took_ms = Some(u64::try_from(now.saturating_sub(r.began)).unwrap_or(0).saturating_mul(1000));
+                    r.end = Some(End::Done);
+                    self.restore = Some(r);
+                    return Go::Stay;
                 }
-                r.took_ms = Some(u64::try_from(now.saturating_sub(r.began)).unwrap_or(0).saturating_mul(1000));
-                r.end = Some(End::Done);
-                self.restore = Some(r);
-                return Go::Stay;
-            }
-            let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), o(s::NO_NEXT));
-            return match ui.message(&m) {
-                Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
-                a => Go::of(a),
+                let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), o(s::NO_NEXT));
+                return match ui.message(&m) {
+                    Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
+                    a => Go::of(a),
+                };
             };
+            let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
+            (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
         };
-        let erase = next == "partition" && self.confirmed_erase;
         let Some(mut pl) = self.full_load(Stage::Plan, erase) else { return Go::Stay };
         if let Some(rm) = self.restore.as_ref().and_then(|r| r.runs.last()) {
             pl.removable = rm.removable;
@@ -1280,9 +1301,7 @@ impl App {
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
             return self.disks_moved(ui, what);
         }
-        let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
-        let runs: Vec<Load> = STAGES[from..].iter().map(|x| pl.run_of(Stage::Only(x.to_string()), &p.plan_sha256)).collect();
-        let before = before_next(&st, &next);
+        let runs: Vec<Load> = stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect();
         self.plan = Some(p);
         let mut r = Restore::new(runs, &before);
         r.began = self.sys.now();

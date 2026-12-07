@@ -286,7 +286,9 @@ STATUS = header(
     marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL}),
     targets=List(Obj({"source": STR, "node": STR, "ours": BOOL, "same_identity": BOOL, "recorded": BOOL})),
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
-    resume=Obj({"go_on": BOOL, "why": List(STR)}),
+    # stages: what Go on runs, each --only STAGE --commit (RT10o; a
+    # bko-holt before it leaves it out).
+    resume=Obj({"go_on": BOOL, "why": List(STR), "stages": Opt(List(Enum(*STAGES)))}),
     open=Obj({"containers": List(Obj({"source": STR, "node": STR})), "pools": List(STR), "mounted": List(STR)}),
     problems=List(CODED),
     bystanders=Opt(List(Obj({"disk": STR, "flag": Enum("--only-disk", "--exclude-disk"), "about": STR}))))

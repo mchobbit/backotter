@@ -1032,6 +1032,7 @@ pub struct Follow {
 /// The stages' names in plain words (rescue-screens.md, "9. Restore").
 pub fn stage_label(name: &str) -> Option<&'static str> {
     Some(match name {
+        "open" => "Open the disks",
         "partition" => "Make partitions",
         "assemble" => "Set up encryption",
         "format" => "Make filesystems",

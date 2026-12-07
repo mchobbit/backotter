@@ -6,11 +6,16 @@
 //!   containers); each to a new 0600 file in the session's directory,
 //!   passed as `--key-file NAME=FILE` for each of the group's names.  An
 //!   `unlock` this doesn't know blocks (Principle 6).
-//! - Resume (J14 as it is until RT10o): `status --json` with the map
-//!   and the keys; shown only when this session's records show bko-holt's
-//!   work there.  Go on only when status's `resume.go_on` says so, which
-//!   until the `open` stage is only within the session that made the
-//!   disks; else Start again alone.
+//! - Resume (J14): `status --json` with the map and the keys; shown when
+//!   this session's records show bko-holt's work there, or after a reboot
+//!   when a target holds an earlier restore of the layout (`ours`, not the
+//!   source's own disk, unrecorded).  Go on only when status's
+//!   `resume.go_on` says so; else Start again alone.  Go on's runs are
+//!   status's `resume.stages`, each `--only STAGE --commit`: after a
+//!   reboot `open` first (RT10o), which opens what the first session made
+//!   and makes nothing, so Review's plan may name `erase_required` for
+//!   those disks (they have no record until open runs) and Go on passes
+//!   it over.
 //! - Review: `plan --json` with the full argument list (holt_args.rs,
 //!   `full_load`), `--erase` for every target but on Go on.  The ERASED
 //!   list is the plan's `will_erase` (and every target the run writes);
@@ -471,7 +476,16 @@ impl App {
         // first when anything is open, and lets go of what `ours_busy`
         // names (bko-holt's own words for it: "`--only close` first lets
         // go of it").
-        let problems: Vec<plan::Problem> = p.problems.iter().filter(|x| !(again && open && x.code == "ours_busy")).cloned().collect();
+        // Go on that opens first: the plan's erase gate names the disks
+        // this session has no record of, which open takes (`open_refused`
+        // is its own gate's word, asked of bko-holt when it runs).
+        let opens = go_on && self.status.as_ref().is_some_and(plan::Status::opens);
+        let problems: Vec<plan::Problem> = p
+            .problems
+            .iter()
+            .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && x.code == "erase_required"))
+            .cloned()
+            .collect();
         let full = ui.full_screen();
         let host = self.host_name();
         let (when, date, bytes) = self.snap_when();
@@ -483,7 +497,12 @@ impl App {
         plain.push('\n');
         plain.push_str(s::NOTHING_CHANGED);
         text.push_str("\n\n");
-        let next = self.status.as_ref().and_then(|st| st.next.clone()).and_then(|n| crate::demo::stage_label(&n)).unwrap_or("the next stage");
+        let next = self
+            .status
+            .as_ref()
+            .and_then(|st| st.resume_stages.first().cloned().or_else(|| st.next.clone()))
+            .and_then(|n| crate::demo::stage_label(&n))
+            .unwrap_or("the next stage");
         text.push_str(&if go_on { s::review_go_on(next) } else { s::REVIEW_ERASE.to_string() });
         plain.push('\n');
         plain.push_str(&if go_on { s::review_go_on_plain(next) } else { s::REVIEW_ERASE_PLAIN.to_string() });
@@ -661,19 +680,22 @@ impl App {
 
     /// The runs Review's plan stands for, each its arguments with its
     /// stage, `--commit` and the plan's hash (`Load::run_of`): Go on's
-    /// stages from status's next to close, each alone; Start again's `--only close` when anything is open, its
-    /// `--only partition`, then `--through close` (J14), `--erase` kept;
-    /// else `--through close`.
+    /// stages, status's `resume.stages` (from a bko-holt before RT10o,
+    /// from status's next to close), each alone; Start again's `--only
+    /// close` when anything is open, its `--only partition`, then
+    /// `--through close` (J14), `--erase` kept; else `--through close`.
     pub(crate) fn runs_of(&self, l: &Load, sha: &str, open: bool) -> Vec<Load> {
         let only = |x: &str| Stage::Only(x.to_string());
         let through_close = Stage::Through("close".to_string());
         match self.resume {
-            // Go on: each stage from status's next to close, alone (a
-            // `--through` would skip by status's rows, which a resume's
-            // stages already show).
-            Some(true) => match self.status.as_ref().and_then(|st| st.next.clone()).and_then(|n| plan::STAGES.iter().position(|x| *x == n)) {
-                Some(i) => plan::STAGES[i..].iter().map(|x| l.run_of(only(x), sha)).collect(),
-                None => Vec::new(),
+            // Go on: each stage alone (a `--through` would skip by
+            // status's rows, which a resume's stages already show).
+            Some(true) => match self.status.as_ref() {
+                Some(st) if !st.resume_stages.is_empty() => st.resume_stages.iter().map(|x| l.run_of(only(x), sha)).collect(),
+                st => match st.and_then(|st| st.next.clone()).and_then(|n| plan::STAGES.iter().position(|x| *x == n)) {
+                    Some(i) => plan::STAGES[i..].iter().map(|x| l.run_of(only(x), sha)).collect(),
+                    None => Vec::new(),
+                },
             },
             Some(false) => {
                 let mut v = Vec::new();

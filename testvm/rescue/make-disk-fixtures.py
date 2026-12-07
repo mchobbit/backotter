@@ -72,6 +72,10 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      12.9 GB confirmed): bko-rescue writes nothing more
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
+  app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
+                     runs status's resume.stages, open (built) then mount to
+                     close, each alone; Review's plan's erase_required passed
+                     over
 
 The hand-written documents are what bko-holt would write for those disks,
 by fit's own rules (a margin of max(1 GiB, 5 % of the space used), the most
@@ -497,6 +501,91 @@ def goon():
     open(os.path.join(SC, scen, "README"), "w").write(
         "Built by ../../make-disk-fixtures.py: app-rec-debian13's recorded documents, and Go on's\n"
         "runs, each recorded stage from assemble to close alone, to Done.\n")
+
+
+def open_events():
+    """The open stage of rec-debian13-stack's disks after a reboot (RT10o),
+    as bko-holt plans it: each member read back, then md's arrays
+    assembled, the LUKS container opened, the volume group activated;
+    built, not recorded (the names and UUIDs the recorded assemble's)."""
+    made = {}
+    for e in rec_events(STAGE_CALLS["assemble"]):
+        if e["event"] == "cmd" and e["argv"][:2] == ["mdadm", "--create"]:
+            uuid = [a for a in e["argv"] if a.startswith("--uuid=")][0][7:]
+            made[e["argv"][2]] = (uuid, [a for a in e["argv"] if a.startswith("/dev/vd")])
+    cmds = []
+    for node, (uuid, members) in sorted(made.items()):
+        cmds += [("check", [], m, None) for m in members]
+        stop = ("for m in %s; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do "
+                "[ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || exit; done; done; " % " ".join(members))
+        cmds.append(("run", ["sh", "-c", "[ -e %s ] || { %smdadm --assemble %s --run --uuid=%s %s; }" % (node, stop, node, uuid, " ".join(members))], None,
+                     "md array %s: assembled from its members as they are, nothing made (unless %s is there already)" % (node.split("/")[-1], node)))
+    cmds.append(("check", [], "/dev/md/1", None))
+    cmds.append(("run", ["sh", "-c", "[ -e /dev/mapper/md1_crypt ] || cryptsetup open --key-file=/run/ht1-keys/passphrase /dev/md/1 md1_crypt"], None,
+                 "LUKS on /dev/md/1: opened as md1_crypt, nothing made (unless it is open already)"))
+    cmds.append(("check", [], "/dev/mapper/md1_crypt", None))
+    cmds.append(("run", ["vgchange", "--devicesfile", "", "--devices", "/dev/mapper/md1_crypt", "--activate", "y", "--ignoreactivationskip",
+                         "debian13-stack-vg"], None, "volume group debian13-stack-vg: activated as it is, nothing made"))
+    st = dict(start_of(["partition"]))
+    st.update(stages=["open"], stage_commands={"open": len(cmds)})
+    ev = [st, {"event": "stage", "stage": "open", "commands": len(cmds)}]
+    for n, (kind, argv, dev, why) in enumerate(cmds, 1):
+        ev.append({"event": "cmd", "stage": "open", "n": n, "of": len(cmds), "kind": kind, "argv": argv,
+                   "env": [["LC_ALL", "C"]] if argv else [], "why": why, "path": None, "dev": dev, "stdin_bytes": None,
+                   "private": False, "archiver": None, "would": False})
+        ev.append({"event": "cmd_done", "stage": "open", "n": n, "status": 0 if argv else None, "signal": None, "secs": 0.05})
+    ev.append({"event": "stage_done", "stage": "open", "secs": 1.4, "checked": True})
+    return ev + [end(0, secs=1.6)]
+
+
+def reboot_status():
+    """rec-debian13-stack's disks after a reboot mid-copy (J14, RT10o): what
+    assemble made is there but closed, no record or mark of this session;
+    Go on opens first.  Hand-edited from app-rec-goon's status."""
+    st = json.loads(open(os.path.join(SC, "app-rec-debian13", "14-status", "stdout")).read())
+    for r in st["stages"]:
+        if r["name"] == "close":
+            r.update(state="done", why="")
+    st.update(next=None, all_done=True)
+    st["marks"] = {"partitioned": [], "restore_started": False, "restore_complete": False, "boot": False}
+    for t in st["targets"]:
+        t["recorded"] = False
+    st["resume"] = {"go_on": True, "why": [], "stages": ["open", "mount", "restore", "boot", "close"]}
+    st["open"] = {"containers": [], "pools": [], "mounted": []}
+    return st
+
+
+def reboot():
+    """app-rec-debian13 after a reboot mid-copy: Go on opens (RT10o), then
+    mount, restore, boot and close, each alone; Review's plan names
+    erase_required for both disks (no record until open runs)."""
+    scen = "app-rec-reboot"
+    fresh(scen)
+    src = os.path.join(SC, "app-rec-debian13")
+    for c in sorted(os.listdir(src)):
+        if os.path.isdir(os.path.join(src, c)):
+            copy_call("app-rec-debian13", c, scen, c)
+        elif c != "README":
+            shutil.copy(os.path.join(src, c), os.path.join(SC, scen, c))
+    st = reboot_status()
+    write(scen, "14-status", load("status", (), MAPS, 0), st)
+    write(scen, "15-status", load("status", KEY, MAPS, 0), st)
+    plan = json.loads(open(os.path.join(SC, "app-rec-debian13", "13-plan", "stdout")).read())
+    plan["problems"] = [{"code": "erase_required",
+                         "text": "%s -> /dev/%s: it carries this layout's own identifiers (an earlier restore's, or the source's own disk as found), and this session has no record that load wrote it; give --erase /dev/%s to wipe it" % (s, t, t),
+                         "disk": s, "target": t, "ours": True, "same_identity": False} for s, t in (("vda", "vdb"), ("vdb", "vdc"))]
+    plan["ok"] = False
+    plan["exit"] = 4
+    write(scen, "13-plan", load("plan", KEY, MAPS, 0), plan, exit=4)
+    write(scen, "21-open", load("only-open", KEY, MAPS, 0, commit=True),
+          events=stream(open_events(), "Built: the open stage after a reboot (RT10o)."))
+    for n, st_ in enumerate(STAGES[3:], 22):
+        write(scen, "%02d-%s" % (n, st_), load("only-" + st_, KEY, MAPS, 0, commit=True),
+              events=stream(one_stage(st_), "Built: the recorded %s stage alone." % st_))
+    open(os.path.join(SC, scen, "README"), "w").write(
+        "Built by ../../make-disk-fixtures.py: app-rec-debian13 after a reboot mid-copy (RT10o): its\n"
+        "status hand-edited (nothing recorded, Go on opens first), Review's plan with erase_required\n"
+        "for both disks, and Go on's runs: open (built), then the recorded mount to close, each alone.\n")
 
 
 # ---- lovelace: hand-written by fit's rules ---------------------------------
@@ -1063,4 +1152,5 @@ if __name__ == "__main__":
     restores()
     moved()
     goon()
+    reboot()
     fit_feature()

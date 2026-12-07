@@ -2674,6 +2674,40 @@ fn go_on_runs_each_stage_and_ticks_what_status_says_is_done() {
 }
 
 
+#[test]
+fn go_on_after_a_reboot_opens_first() {
+    // After a reboot mid-copy (J14, RT10o): nothing recorded, the disks
+    // ours and not the source's own, status's Go on opens first.  Resume
+    // is offered, the passphrase asked once, Review passes over the
+    // plan's erase_required, and the runs are status's resume.stages,
+    // each alone, never --erase, assemble or format.
+    let mut t = restore_t("app-rec-reboot", false);
+    let pass = b"for md1".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(!ui.text("Passphrase 1 of 1", 0).contains("Type it again"), "the resume's: once");
+    let r = ui.flat("A restore was started here before", 0);
+    assert!(r.contains("< Go on >") && r.contains("< Start again >"), "{r}");
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("No problems found.") && review.contains("Open the disks"), "{review}");
+    let seen = t.seen.borrow();
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 5, "{runs:#?}");
+    for (r, st) in runs.iter().zip(["open", "mount", "restore", "boot", "close"]) {
+        assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
+    }
+    let done = ui.text("lovelace is restored", 0);
+    assert!(done.contains("[x] Make partitions"), "partition as status says: {done}");
+    assert!(done.contains("[x] Set up RAID and encryption"), "open on assemble's row: {done}");
+    assert!(done.contains("[-] Make filesystems"), "format not run, not ticked: {done}");
+    assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish"), "{done}");
+}
+
 /// stick-three's api document as a bko-holt that writes
 /// `bko-holt-snapshot-layout` (open question 15) says it.
 fn version_with_snapshot_layouts() -> String {

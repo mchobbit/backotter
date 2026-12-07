@@ -499,6 +499,14 @@ pub struct Status {
     pub recorded: Vec<String>,
     pub go_on: bool,
     pub why_not: Vec<String>,
+    /// What Go on runs, each `--only STAGE --commit` (status's
+    /// `resume.stages`, RT10o): empty from a bko-holt before it, or
+    /// without Go on.  `open` first after a reboot (J14).
+    pub resume_stages: Vec<String>,
+    /// The targets that hold an earlier restore of the layout with no
+    /// record of this session (`ours`, not the source's own disk:
+    /// `same_identity` false, `recorded` false): a reboot forgot them.
+    pub earlier: Vec<String>,
     /// Something of the layout is open here (containers, pools, mounts
     /// under the target), or status doesn't say: Start again closes
     /// first (J14).
@@ -510,12 +518,29 @@ pub struct Status {
 /// be, as `--only` takes them.
 pub const STAGES: &[&str] = &["partition", "assemble", "format", "mount", "restore", "boot", "close"];
 
+/// The stages Go on may run (status's `resume.stages`): load's writing
+/// ones and `open` (J14, RT10o), which opens what an earlier session's
+/// assemble made, making nothing.
+pub const GO_ON_STAGES: &[&str] = &["open", "partition", "assemble", "format", "mount", "restore", "boot", "close"];
+
 impl Status {
     /// bko-holt's work is on these disks (rescue-screens.md, "7. Resume
     /// offer"): what this session recorded.  The source's own disk is
     /// "ours" too, so `ours` alone is no evidence (J19).
     pub fn work_found(&self) -> bool {
-        !self.recorded.is_empty() || !self.partitioned.is_empty() || self.restore_started
+        !self.recorded.is_empty() || !self.partitioned.is_empty() || self.restore_started || self.found_earlier()
+    }
+
+    /// A target holds an earlier restore this session has no record of (a
+    /// reboot forgot it): `earlier`, on tables that are the layout's
+    /// (partition's row done), as bko-holt's open gate takes them.
+    pub fn found_earlier(&self) -> bool {
+        !self.earlier.is_empty() && self.done("partition")
+    }
+
+    /// Go on opens first: an earlier session's work, after a reboot (J14).
+    pub fn opens(&self) -> bool {
+        self.resume_stages.first().is_some_and(|x| x == "open")
     }
 
     /// A stage is done only when status says `done` (any other word,
@@ -529,6 +554,13 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
     if v.get_u64("schema") != Some(STATUS_SCHEMA) {
         return Err(format!("a status of schema {:?}", v.get("schema").map(Value::compact)));
     }
+    let resume_stages: Vec<String> = v.arr_at(&["resume", "stages"]).iter().filter_map(Value::as_str).map(str::to_string).collect();
+    // Fail closed: a stage this doesn't run is no Go on.
+    let unknown: Vec<&String> = resume_stages.iter().filter(|x| !GO_ON_STAGES.contains(&x.as_str())).collect();
+    let mut why_not: Vec<String> = v.at(&["resume", "why"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    if let Some(x) = unknown.first() {
+        why_not.push(format!("bko-holt's Go on runs a stage this bko-rescue doesn't know ({x})"));
+    }
     Ok(Status {
         stages: v.arr_at(&["stages"]).iter().map(|r| StageRow { name: st(r, "name").unwrap_or_default(), state: st(r, "state").unwrap_or_default(), why: st(r, "why").unwrap_or_default() }).collect(),
         // A stage this doesn't know is no stage to run.
@@ -538,8 +570,15 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         restore_started: v.at(&["marks", "restore_started"]).and_then(Value::as_bool) == Some(true),
         recorded: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("recorded") == Some(true)).filter_map(|t| st(t, "node")).collect(),
         // Fail closed: Go on only when bko-holt says it is safe.
-        go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true),
-        why_not: v.at(&["resume", "why"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true) && unknown.is_empty(),
+        why_not,
+        resume_stages: if unknown.is_empty() { resume_stages.clone() } else { Vec::new() },
+        earlier: v
+            .arr_at(&["targets"])
+            .iter()
+            .filter(|t| t.get_bool("ours") == Some(true) && t.get_bool("same_identity") == Some(false) && t.get_bool("recorded") == Some(false))
+            .filter_map(|t| st(t, "node"))
+            .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
         problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv") }).collect(),
@@ -583,7 +622,36 @@ mod tests {
         assert!(read_status(&doc(r#""open": {"containers": []},"#, r#""close""#)).unwrap().open);
         // A stage this doesn't know never reaches --only.
         assert_eq!(read_status(&doc("", r#""--commit""#)).unwrap().next, None);
-        assert_eq!(read_status(&doc("", r#""open""#)).unwrap().next, None, "RT10o's open isn't a stage this runs yet");
+        assert_eq!(read_status(&doc("", r#""open""#)).unwrap().next, None, "status's next is never open: Go on's stages say it");
+    }
+
+    /// After a reboot (J14, RT10o): Go on's stages begin with open, and a
+    /// target that is ours, not the source's own disk and unrecorded is
+    /// work found; a stage this doesn't know is no Go on.
+    #[test]
+    fn go_on_after_a_reboot_opens() {
+        let doc = |stages: &str, targets: &str| {
+            json::parse(&format!(r#"{{"schema": 1, "next": null, "stages": [{{"name": "partition", "state": "done", "why": ""}}], "targets": {targets}, "resume": {{"go_on": true, "why": [], "stages": {stages}}}}}"#)).unwrap()
+        };
+        let t = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": false, "recorded": false}]"#;
+        let st = read_status(&doc(r#"["open", "mount", "restore", "boot", "close"]"#, t)).unwrap();
+        assert!(st.go_on && st.opens() && st.work_found(), "{st:?}");
+        assert_eq!(st.earlier, ["vdb"]);
+        assert_eq!(st.resume_stages, ["open", "mount", "restore", "boot", "close"]);
+        // The source's own disk is no evidence (J19), nor a disk without
+        // the layout's table.
+        let same = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": true, "recorded": false}]"#;
+        assert!(!read_status(&doc("[]", same)).unwrap().work_found());
+        let mut fresh = read_status(&doc("[]", t)).unwrap();
+        fresh.stages[0].state = "not_done".into();
+        assert!(!fresh.work_found());
+        // From a bko-holt before RT10o: no stages, next's way.
+        let old = json::parse(r#"{"schema": 1, "next": "mount", "stages": [], "resume": {"go_on": true, "why": []}}"#).unwrap();
+        let st = read_status(&old).unwrap();
+        assert!(st.go_on && !st.opens() && st.resume_stages.is_empty());
+        // A stage this doesn't run: no Go on, and why.
+        let st = read_status(&doc(r#"["open", "unlock", "close"]"#, t)).unwrap();
+        assert!(!st.go_on && st.resume_stages.is_empty() && st.why_not[0].contains("(unlock)"), "{st:?}");
     }
 
     #[test]

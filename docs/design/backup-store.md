@@ -1,7 +1,7 @@
 # One layout for every backup location
 
-Status: approach approved by the user 2026-12-07; details below are
-recommendations, not yet approved. Nothing is built.
+Status: approved by the user 2026-12-07, open questions 1-3 as recommended.
+Nothing is built.
 
 ## Decision
 
@@ -54,18 +54,18 @@ against well over 100.
   bko-rescue passes its Q25-Q33 cases.
 - Open question 28's "(none: choose a backup)" row applies everywhere.
 
-## Open questions
+## Open questions (all answered)
 
-1. **One repository per machine, or one per location?** Recommended: per
+1. **One repository per machine, or one per location?** Approved 2026-12-07: per
    machine. Each machine keeps its own password, and one machine's owner
    can't read another's backups. Cost: identical OS files across machines
    are stored once per machine.
 2. **Old sticks** (bko-stick-backup's btrfs BKOBACKUP, e.g. the Gigastone of 2026-12-07; not mybig512, whose XFS p4 holds only BackShot1's `backshot1/runs/`) have
    `/backups/machines/<install-id>/` with `layouts/` and `restorable.json`.
-   Recommended: bko-stick-backup moves a machine's folder to the new layout
+   Approved 2026-12-07: bko-stick-backup moves a machine's folder to the new layout
    at its next run (same repository, rename only); bko-rescue reads the old
    layout read-only until the next image round after that.
-3. **Where on an sftp server or a plain directory?** Recommended: the
+3. **Where on an sftp server or a plain directory?** Approved 2026-12-07: the
    `backotter/` folder at the path the user gives, same layout.
 
 ## BackShot1 and mybig512

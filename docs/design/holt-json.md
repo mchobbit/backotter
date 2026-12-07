@@ -3717,8 +3717,10 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
 
 ### What open question 24 built
 
-Built 2026-12-07 as far as it can be before the backup tool (open
-question 24, approved that day by the user, the recommendation):
+Built 2026-12-07 as far as it can be before the backup tool, in
+a14c8f7d (open question 24, approved that day by the user, the
+recommendation), with its review fixes ("stick, holt-json,
+stick-config: review fixes for oq24"):
 
 - **bko-holt:** `stick_write` now tries, in order: the whole file beside
   the machine's older copies, the whole file once they are gone
@@ -3739,8 +3741,9 @@ question 24, approved that day by the user, the recommendation):
     file didn't, which copies are removed, and that the stick keeps the
     layout (`stick_write`).
   - The words for `body` beside the copies, when there are copies and
-    the whole file was `stick_full`, add "It doesn't fit even once this
-    machine's older copies are gone, so they stay." (`stick_write`).
+    the whole file was `stick_full`, add "It doesn't fit even once
+    COPIES gone, so nothing is removed first.", COPIES the copies the
+    stick holds (`stick_write`).
   - The steps are a list the backup tool follows, `WriteStep` by
     `WriteStep` (`write_steps`).  `PrevAside` removes an old
     `system.prev.json.sha256` when `system.json` has no `.sha256`, so no
@@ -3793,9 +3796,39 @@ question 24, approved that day by the user, the recommendation):
   - `stick_write` removes both older copies when removing only
     `system.prev.json` first would make room for the whole file while
     `system.json` stands.  New: open question 44.
-  - `room_check`'s words say "while the stick still holds its two older
+  - `room_check`'s words said "while the stick still holds its two older
     copies" even when it holds one or none (a new machine).  Older than
-    this build, low severity, not changed.
+    this build, but the question's own case now says it beside "this
+    machine's older copy (system.json) is removed": fixed in the review.
+- **Review fixes** ("stick, holt-json, stick-config: review fixes for
+  oq24"):
+  - `room_check`'s words name the copies the stick holds: "its two
+    older copies", "its older copy", or none for a new machine.  Its
+    second refusal said "once its oldest copy goes"; it is reached only
+    when nothing is freed (freed room comes in whole clusters, and the
+    `.sha256` needs one), so it now says "free".
+  - The sentence for `body` beside the copies names them as
+    `old_copies` does and says "so nothing is removed first": with
+    both copies, `PrevAside` still replaces the old prev.
+  - `WriteStep::SyncDir` says which folder: the machine's, or
+    `machines/` only when `RemoveFolder` removed the machine's.
+    stick-config.md's `RemoveOld` says the same.
+  - `StickWrite`'s doc gives the five-step order.
+  - `write_time_crash_safety` starts each answer from its own room's
+    folder, and has a `RemoveOld` with `restore-logs/` (the folder
+    stays) and one without (it goes).
+  - stick-config.md: the next write gets the whole file back at once
+    when it fits with both copies gone (it said two backups); the
+    built list gives the order and `write_steps`; the not-built list
+    names the backup tool's doing of `write_steps`.
+  - Tests: `cargo test --lib stick::` on the Mac (rustc 1.100): 35
+    passed.  holt's gate on czerny (private tree of HEAD plus stick.rs,
+    `cmp-run.sh --reserve 2 4`, WEAR_TAG oq24fix:holt, Rust 1.85.1):
+    cargo test 1417 passed, 0 failed, 6 ignored (lib 1341 passed, 3
+    ignored); 122 golden plans of 107 dumps, 0 differ, 0 break an
+    invariant; redact-corpus passed; redact-raw skipped.  The same
+    three `unused_qualifications` warnings.  clippy pedantic: only
+    `too_many_lines` counts moved.
 
 ### What open question 23 built
 
@@ -5299,8 +5332,8 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
 24. **The whole file before `body` beside the older copies** (from open
     question 19's build; answered: approved 2026-12-07 by the user, the
     recommendation; built 2026-12-07 as far as it can be before the
-    backup tool, "stick, holt-json, stick-config: open question 24
-    built": "What open question 24 built").  Before the build,
+    backup tool, a14c8f7d and "stick, holt-json, stick-config: review
+    fixes for oq24": "What open question 24 built").  Before the build,
     `stick_write` tried, in order:
     the whole file beside the older copies, `body` beside them, the whole
     file once they are gone, `body` once they are gone, then nothing.

@@ -1749,16 +1749,24 @@ pub fn room_check(
             remedy: remedy.clone(),
         })
     };
+    // The words name the older copies the stick really holds.
+    let held = match (r.current.is_some(), r.prev.is_some()) {
+        (true, true) => " while the stick still holds its two older copies",
+        (false, false) => "",
+        _ => " while the stick still holds its older copy",
+    };
     if free < new {
         return full(format!(
-            "this machine's system.json needs {} while the stick still holds its two older copies, and the stick's config partition has {} free",
+            "this machine's system.json needs {}{held}, and the stick's config partition has {} free",
             mib_tenths(new, true),
             mib_tenths(free, false)
         ));
     }
+    // Only reached when nothing is freed: freed room comes in whole
+    // clusters, and the .sha256 needs one.
     if free + freed < new + sum {
         return full(format!(
-            "this machine's system.json and its checksum need {}, and the stick's config partition has {} once its oldest copy goes",
+            "this machine's system.json and its checksum need {}, and the stick's config partition has {} free",
             mib_tenths(new + sum, true),
             mib_tenths(free + freed, false)
         ));
@@ -1783,10 +1791,12 @@ pub fn room_check(
 pub const LAYOUT_LEFT_OUT_KEY: &str = "layout_left_out";
 
 /// What the backup tool writes to the stick for one machine (holt-json.md's
-/// open question 16): the whole system.json when it fits; else one without
-/// its layout, so the stick still finds the backup and never plans onto an
-/// older layout; else nothing, the machine's older copies removed.
-/// `write_steps` gives each answer's steps.
+/// open questions 16, 19 and 24), in `stick_write`'s order: the whole
+/// system.json beside the machine's older copies; the whole file once they
+/// are gone; else one without its layout (beside them, else once they are
+/// gone), so the stick still finds the backup and never plans onto an
+/// older layout; else nothing, the older copies removed.  `write_steps`
+/// gives each answer's steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StickWrite {
     /// The whole system.json, as "How it writes" does it.  WARNINGS
@@ -1874,7 +1884,7 @@ pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite
     let after = without_old(r);
     // Open question 24: the whole file once the older copies are gone
     // keeps the layout on the stick, so it comes before BODY beside them.
-    let mut gone_too = false;
+    let mut gone_too = None;
     if let (Some(copies), Some(after)) = (copies, &after) {
         if let Ok(warnings) = room_check(m, len, after) {
             let text = format!(
@@ -1887,7 +1897,9 @@ pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite
                 text,
             };
         }
-        gone_too = refused.code == "stick_full";
+        if refused.code == "stick_full" {
+            gone_too = Some(copies);
+        }
     }
     let body = without_layout(system, refused.code, len).pretty();
     let todo = |remedy: &str| {
@@ -1900,11 +1912,9 @@ pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite
     let gets = "the stick gets this machine's system.json without its disk layout. The backup keeps the whole file: the stick still finds the backup, and bko-rescue reads the layout from it at restore time.";
     let bare = match room_check(m, body.len() as u64, r) {
         Ok(warnings) => {
-            let stay = if gone_too {
-                " It doesn't fit even once this machine's older copies are gone, so they stay."
-            } else {
-                ""
-            };
+            let stay = gone_too.map_or(String::new(), |c| {
+                format!(" It doesn't fit even once {c} gone, so nothing is removed first.")
+            });
             let text = format!("{}.{stay} So {gets}{}", refused.text, todo(&refused.remedy));
             return StickWrite::WithoutLayout {
                 body,
@@ -1980,8 +1990,9 @@ pub enum WriteStep {
     NewInPlace,
     /// Write `system.json.sha256`, `sha256sum`'s line for the new file.
     WriteSum,
-    /// fsync the machine's folder (the folder above it after
-    /// `RemoveFolder`).
+    /// fsync the machine's folder.  When `RemoveFolder` came before and
+    /// removed it, fsync the folder above it (`machines/`) instead; when it
+    /// kept it (its `restore-logs/` are there), the machine's folder.
     SyncDir,
 }
 
@@ -3770,7 +3781,7 @@ mod tests {
         assert_eq!(e.code, "stick_full");
         assert_eq!(
             e.text,
-            "this machine's system.json needs 2.1 MiB while the stick still holds its two older copies, and the stick's config partition has 1.0 MiB free"
+            "this machine's system.json needs 2.1 MiB, and the stick's config partition has 1.0 MiB free"
         );
         assert_eq!(
             e.remedy,
@@ -3838,7 +3849,14 @@ mod tests {
         assert_eq!(e.code, "stick_full");
         assert_eq!(
             e.text,
-            "this machine's system.json and its checksum need 5.1 MiB, and the stick's config partition has 5.0 MiB once its oldest copy goes"
+            "this machine's system.json and its checksum need 5.1 MiB, and the stick's config partition has 5.0 MiB free"
+        );
+        // One older copy is named as one.
+        assert_eq!(
+            room_check(&big, 5 * MIB, &room(MIB, None, prev, Some(vec![])))
+                .unwrap_err()
+                .text,
+            "this machine's system.json needs 5.0 MiB while the stick still holds its older copy, and the stick's config partition has 1.0 MiB free"
         );
         // The old prev's .sha256 frees its cluster only when it is there.
         let r = room(4096, Some(4096), Some(0), Some(vec![]));
@@ -4120,7 +4138,7 @@ mod tests {
             ["stick_room_short"],
             "its own write's warning"
         );
-        assert!(text.starts_with("this machine's system.json needs 20.0 MiB while the stick still holds its two older copies, and the stick's config partition has 1.0 MiB free. It doesn't fit even once this machine's older copies are gone, so they stay. So the stick gets this machine's system.json without its disk layout. "), "{text}");
+        assert!(text.starts_with("this machine's system.json needs 20.0 MiB while the stick still holds its two older copies, and the stick's config partition has 1.0 MiB free. It doesn't fit even once this machine's older copies (system.json and system.prev.json) are gone, so nothing is removed first. So the stick gets this machine's system.json without its disk layout. "), "{text}");
         assert!(text.ends_with("bko-rescue reads the layout from it at restore time. To keep the layout on the stick: remove other machines' folders from the stick, or write a newer image to it (this one's config partition is 32.0 MiB, a newer one's 256 MiB), then back the machine up again."), "{text}");
         // A layout_left_out that was there is replaced, not doubled.
         let again = without_layout(&without_layout(&sys, "stick_full", 9), "system_too_big", 7);
@@ -4220,6 +4238,18 @@ mod tests {
             panic!("{w:?}")
         };
         assert!(text.contains("So this machine's older copy (system.json) is removed from the stick first, then the stick gets this machine's system.json without its disk layout"), "{text}");
+        // One older copy: the words name one, and say it isn't removed when
+        // even its room is too little for the whole file.
+        let w = stick_write(&small, &sys, 20 * MIB, &room(MIB, Some(5 * MIB), None, true));
+        let StickWrite::WithoutLayout {
+            remove_old: false,
+            text,
+            ..
+        } = w
+        else {
+            panic!("{w:?}")
+        };
+        assert!(text.starts_with("this machine's system.json needs 20.0 MiB while the stick still holds its older copy, and the stick's config partition has 1.0 MiB free. It doesn't fit even once this machine's older copy (system.json) is gone, so nothing is removed first. So the stick gets "), "{text}");
         // Open question 24: room for BODY beside the older copies no longer
         // keeps them when the whole file fits once they are gone.
         let beside = without_layout(&sys, "stick_full", 5 * MIB).pretty().len() as u64;
@@ -4386,15 +4416,18 @@ mod tests {
         // MiB, a new one of 10 MiB.  BODY fits beside the old copy, but the
         // whole file fits once it is gone: the stick keeps the layout.
         let w = stick_write(&big, &sys, 10 * MIB, &room(MIB, Some(10 * MIB), None));
-        assert!(
-            matches!(
-                w,
-                StickWrite::Whole {
-                    remove_old: true,
-                    ..
-                }
-            ),
-            "{w:?}"
+        let StickWrite::Whole {
+            remove_old: true,
+            text,
+            ..
+        } = &w
+        else {
+            panic!("{w:?}")
+        };
+        // The words name the one copy, in both of their halves.
+        assert_eq!(
+            text,
+            "this machine's system.json needs 10.0 MiB while the stick still holds its older copy, and the stick's config partition has 1.0 MiB free. So this machine's older copy (system.json) is removed from the stick first, then the whole system.json is written: the stick keeps this machine's disk layout."
         );
         assert!(
             room_check(
@@ -4507,23 +4540,27 @@ mod tests {
             others: false,
             reports: vec![],
         };
-        let answers = [
-            stick_write(&big, &sys, 3 * MIB, &room(250 * MIB, Some(MIB), Some(MIB))),
-            stick_write(&big, &sys, 10 * MIB, &room(MIB, Some(10 * MIB), None)),
-            stick_write(
-                &big,
-                &sys,
+        // Each answer with the room it was given: the folder each starts
+        // from is that room's.  The last two are nothing written, with and
+        // without restore-logs/.
+        let rooms = [
+            (3 * MIB, room(250 * MIB, Some(MIB), Some(MIB))),
+            (10 * MIB, room(MIB, Some(10 * MIB), None)),
+            (20 * MIB, room(MIB, Some(5 * MIB), Some(5 * MIB))),
+            (20 * MIB, room(4095, Some(5 * MIB), Some(5 * MIB))),
+            (20 * MIB, room(4095, Some(1), None)),
+            (
                 20 * MIB,
-                &room(MIB, Some(5 * MIB), Some(5 * MIB)),
+                Room {
+                    logs: None,
+                    ..room(4095, Some(1), None)
+                },
             ),
-            stick_write(
-                &big,
-                &sys,
-                20 * MIB,
-                &room(4095, Some(5 * MIB), Some(5 * MIB)),
-            ),
-            stick_write(&big, &sys, 20 * MIB, &room(4095, Some(1), None)),
         ];
+        let answers: Vec<StickWrite> = rooms
+            .iter()
+            .map(|(len, r)| stick_write(&big, &sys, *len, r))
+            .collect();
         let kinds: Vec<(&str, bool)> = answers
             .iter()
             .map(|w| match w {
@@ -4539,6 +4576,7 @@ mod tests {
                 ("whole", true),
                 ("body", false),
                 ("body", true),
+                ("none", true),
                 ("none", true)
             ]
         );
@@ -4547,13 +4585,23 @@ mod tests {
         let old = system(LOVELACE, "lovelace-old", "", "");
         let prev = system(LOVELACE, "lovelace-prev", "", "");
         let new = system(LOVELACE, "lovelace-new", "", "");
-        let start = || -> Folder {
-            Some(BTreeMap::from([
-                ("system.json", old.clone()),
-                ("system.json.sha256", sum(&old)),
-                ("system.prev.json", prev.clone()),
-                ("system.prev.json.sha256", sum(&prev)),
-            ]))
+        // "restore-logs/" stands for that folder, with one log in it.
+        let start = |r: &Room| -> Folder {
+            let mut m = BTreeMap::new();
+            if r.current.is_some() {
+                m.insert("system.json", old.clone());
+                m.insert("system.json.sha256", sum(&old));
+            }
+            if r.prev.is_some() {
+                m.insert("system.prev.json", prev.clone());
+                if r.prev_sum {
+                    m.insert("system.prev.json.sha256", sum(&prev));
+                }
+            }
+            if r.logs.is_some() {
+                m.insert("restore-logs/", "a restore's log\n".to_string());
+            }
+            Some(m)
         };
         let apply = |f: &mut Folder, step: WriteStep| match step {
             WriteStep::RemoveOld => {
@@ -4570,6 +4618,7 @@ mod tests {
                 }
             }
             WriteStep::RemoveFolder => {
+                // Only an empty folder goes: its restore-logs/ keep it.
                 if f.as_ref().is_some_and(BTreeMap::is_empty) {
                     *f = None;
                 }
@@ -4607,7 +4656,16 @@ mod tests {
             }
             let machines: Vec<Node> = f
                 .iter()
-                .map(|m| dir(LOVELACE, m.iter().map(|(n, b)| file(n, b)).collect()))
+                .map(|m| {
+                    let nodes = m
+                        .iter()
+                        .map(|(n, b)| match n.strip_suffix('/') {
+                            Some(d) => dir(d, vec![file("20261201T010203Z.log", b)]),
+                            None => file(n, b),
+                        })
+                        .collect();
+                    dir(LOVELACE, nodes)
+                })
                 .collect();
             let (v, code) = doc(&linux_tree(&config(machines), None));
             assert_eq!(code, 0, "{}", v.pretty());
@@ -4621,9 +4679,9 @@ mod tests {
             cache.insert(key, c.clone());
             c
         };
-        for (w, kind) in answers.iter().zip(&kinds) {
+        for ((w, kind), (_, r)) in answers.iter().zip(&kinds).zip(&rooms) {
             let steps = write_steps(w);
-            let mut f = start();
+            let mut f = start(r);
             // Point i: cut off once i steps are done; "during" is half-way
             // through system.json.new, its first half written.
             let mut points: Vec<(String, Option<String>)> = vec![("start".into(), chosen(&f))];
@@ -4674,7 +4732,16 @@ mod tests {
                 }
                 _ => {
                     assert_eq!(at("after RemoveOld"), None, "{kind:?}");
-                    assert!(f.is_none(), "the empty folder goes too");
+                    assert_eq!(points.last().unwrap().1, None, "{kind:?}");
+                    if r.logs.is_some() {
+                        // Its restore-logs/ stay, and so does the folder.
+                        assert_eq!(
+                            f.as_ref().map(|m| m.keys().copied().collect::<Vec<_>>()),
+                            Some(vec!["restore-logs/"])
+                        );
+                    } else {
+                        assert!(f.is_none(), "the empty folder goes too");
+                    }
                 }
             }
             if kind.0 != "none" {

@@ -911,8 +911,9 @@ backup tool calls `stick_write` (below), which checks the room with
     `system.prev.json`, their `.sha256` files and a `system.json.new`,
     then its folder if nothing else is in it (its `restore-logs/` stay).
     Say `text`: what was removed and why, and that this stick can no
-    longer find the machine's backup.  fsync the directory as step 2
-    does, then unmount.
+    longer find the machine's backup.  fsync the machine's folder, or
+    `machines/` when the folder itself went (`write_steps`' `SyncDir`),
+    then unmount.
   Without `remove_old`, the old `system.json` stands until the new file
   is written and fsynced: a write cut off before then leaves the stick
   as it was.  Only the two renames and the small `.sha256` come after,
@@ -927,10 +928,10 @@ backup tool calls `stick_write` (below), which checks the room with
   enough?" takes what is written: `system` for `Whole`, `body` for
   `WithoutLayout` (it has no dump, so only its own schema is checked),
   nothing for `RemoveOld`.  `system.prev.json` may still hold an older
-  layout after `WithoutLayout`; nothing reads it at restore time.  It
-  stands at the next write too, so a whole file may be refused once
-  more, until `body` has become `system.prev.json`: getting back to the
-  whole file can take two backups.
+  layout after `WithoutLayout`; nothing reads it at restore time.  The
+  next write tries the whole file once both copies are gone before
+  `body` beside them, so the stick gets the whole file back at the first
+  backup where it fits then.
 - It warns `stick_room_short` when, once written, the partition can't
   also hold the machine's 22 MiB of logs (less what its logs take now,
   plus a cluster for `restore-logs/` when it isn't there).  The tool
@@ -1114,9 +1115,11 @@ feature means the stick can't import the pool at all.
   use are older: their next build gets it.
 - What the stick holds after a refused write is built as far as it can be
   before the backup tool: `stick.rs`'s `stick_write` and `without_layout`
-  (the decision and the layout-less copy, with their words, and the
-  older copies removed first when only that makes room, the whole file
-  tried first then: open question 19), `stick --copy`'s words for a
+  (the decision and the layout-less copy, with their words, in the order
+  of open questions 19 and 24: the whole file beside the older copies,
+  the whole file once they are gone, `body` beside them, `body` once
+  they are gone, then nothing), `write_steps` (the steps the backup tool
+  takes for each answer, in order), `stick --copy`'s words for a
   `layout_left_out`, each `stick --json` row's `layout` (open question
   18), and bko-rescue's words for a system.json with no layout: on
   Machine before the password, and on Disks, each with the advice for its
@@ -1170,7 +1173,8 @@ feature means the stick can't import the pool at all.
   system.json ("Which copy wins", steps 1 to 4), its tag and forget rule
   for a snapshot whose read-back failed and its `layouts_since` ("A
   snapshot whose read-back failed", steps 1 to 4), its call of `stick_write` (with `Room.reports` filled
-  from `backotter/reports`) and the write or removal it answers, the rest of the write-time check (ZFS features, kernel,
+  from `backotter/reports`) and its doing of `write_steps` on the mounted
+  partition for the answer, the rest of the write-time check (ZFS features, kernel,
   bcachefs), and `backotter stick repair`.  They come with the backup
   tool.
 

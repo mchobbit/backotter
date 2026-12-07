@@ -28,6 +28,8 @@
 //!   or the one that saved the later pair, and "newest" can't be told.
 //!   "Report saved" says so.  The floor still holds, so a pair stamped in
 //!   the future stops the removal until it is copied off.
+//!   Restore logs keep the same rule (open question 26: restore.rs's
+//!   `logs_to_remove`).
 
 use std::ffi::OsString;
 use std::fs;
@@ -175,10 +177,11 @@ impl App {
 
     /// Copy `file` into `rel` on the config partition, mounted read-write
     /// for this only; with `keep`, the restore logs there beyond the newest
-    /// `keep` removed (stick-config.md, "Restore logs").  Its path there,
-    /// or why not.
-    pub(crate) fn save_to_stick_dir(&mut self, file: &Path, rel: &str, keep: Option<usize>) -> Result<String, String> {
-        self.save_in(file, rel, After::Logs(keep)).map(|(p, _)| p)
+    /// `keep` removed (stick-config.md, "Restore logs"), unless a clock
+    /// looks wrong (holt-json.md's open question 26).  Its path there and
+    /// what went, or why not.
+    pub(crate) fn save_to_stick_dir(&mut self, file: &Path, rel: &str, keep: Option<usize>) -> Result<(String, Pruned), String> {
+        self.save_in(file, rel, After::Logs(keep))
     }
 
     fn save_in(&mut self, file: &Path, rel: &str, after: After) -> Result<(String, Pruned), String> {
@@ -207,11 +210,9 @@ impl App {
         run(self, &mount)?;
         let dir = mnt.join(rel);
         let copied = match after {
-            After::Logs(keep) => copy_in(file, &dir, &name).map_err(|e| e.to_string()).map(|()| {
-                if let Some(k) = keep {
-                    super::restore::prune(&dir, k);
-                }
-                Pruned::default()
+            After::Logs(keep) => copy_in(file, &dir, &name).map_err(|e| e.to_string()).map(|()| match keep {
+                Some(k) => super::restore::prune(&dir, k, &name),
+                None => Pruned::default(),
             }),
             After::Reports => {
                 let room = self.sys.room(&mnt);
@@ -372,14 +373,14 @@ fn split(r: Result<(String, Pruned), String>) -> (Result<String, String>, Pruned
     }
 }
 
-/// What a report's save did after its copy.
+/// What a report's or a restore log's save did after its copy.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Pruned {
-    /// How many older pairs went.
+    /// How many older pairs (or logs) went.
     pub removed: usize,
-    /// When the new report's stamp isn't later than every other pair's
-    /// (holt-json.md's open question 20): the new stamp and the latest
-    /// other, and nothing went.
+    /// When the new stamp isn't later than every other pair's
+    /// (holt-json.md's open question 20) or log's (open question 26): the
+    /// new stamp and the latest other, and nothing went.
     pub clock: Option<(String, String)>,
 }
 
@@ -431,9 +432,9 @@ fn reports_to_remove(files: &[(String, u64)], name: &str) -> (Vec<String>, Optio
     (files.iter().filter(|(n, _)| report_stamp(n).is_some_and(|st| gone.contains(&st))).map(|(n, _)| n.clone()).collect(), None)
 }
 
-/// A stamp (`YYYYMMDD-HHMMSS`, checked by report_stamp) as the screen says
-/// it: `YYYY-MM-DD HH:MM:SS`.
-fn stamp_words(st: &str) -> String {
+/// A stamp (`YYYYMMDD-HHMMSS`, checked by report_stamp, or a restore
+/// log's `YYYYMMDDTHHMMSSZ`) as the screen says it: `YYYY-MM-DD HH:MM:SS`.
+pub(crate) fn stamp_words(st: &str) -> String {
     match (st.get(..4), st.get(4..6), st.get(6..8), st.get(9..11), st.get(11..13), st.get(13..15)) {
         (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) => format!("{y}-{mo}-{d} {h}:{mi}:{se}"),
         _ => st.to_string(),

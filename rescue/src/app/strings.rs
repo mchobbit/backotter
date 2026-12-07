@@ -997,6 +997,15 @@ pub fn log_on_stick(name: &str) -> String {
 pub fn log_on_stick_at(name: &str, dir: &str, file: &str) -> String {
     format!("The log is on the stick, in {name}'s folder:\n  {dir}/\n    {file}")
 }
+/// When the new restore log's stamp isn't later than every other log in
+/// the machine's folder (holt-json.md's open question 26): NEW and LATEST
+/// in UTC, as `YYYY-MM-DD HH:MM:SS`.  After `log_on_stick`, in place of
+/// the path: Failure's box has no row to spare (a default taken).  A log
+/// of the same second says so.
+pub fn logs_clock(new: &str, latest: &str) -> String {
+    let when = if new == latest { "the same second as this one".to_string() } else { format!("later than this one ({new} UTC)") };
+    format!("A clock looks wrong: another log there is stamped {latest} UTC, {when}, so none was removed: copy old ones off.")
+}
 pub fn log_in_ram(path: &str, why: &str) -> String {
     format!("The log couldn't be saved on the stick ({why}).  It is at\n  {path}\nin this computer's memory only: it's lost when the computer is turned off.")
 }
@@ -1321,6 +1330,8 @@ mod tests {
             dry_done(92),
             token_tpm2("cryptroot"),
             log_on_stick_at("lovelace", "backotter/machines/x", "20261123T141812Z.log.gz"),
+            logs_clock("2000-01-01 00:03:12", "2026-11-23 14:18:12"),
+            logs_clock("2000-01-01 00:03:12", "2000-01-01 00:03:12"),
             earlier("lovelace", 4711),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),

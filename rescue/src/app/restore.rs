@@ -24,6 +24,12 @@
 //! - The log (bko-holt's own, `start.log`) is saved on the stick, gzipped,
 //!   in the machine's `restore-logs/` (the newest LOGS_KEPT kept, at most
 //!   LOG_GZ_MAX), and in RAM; a dry run writes nothing to the stick.
+//! - A log whose stamp isn't later than every other log there removes
+//!   none (holt-json.md's open question 26): a clock is wrong, this
+//!   computer's or the one that saved the later log, and "newest" can't be
+//!   told.  The end screen says so, with the latest stamp.  The log just
+//!   written is never removed.  A log from the future stops the removal
+//!   until it is copied off, so there may be more than LOGS_KEPT.
 //! - While a detached load runs, the session's files are kept for it
 //!   (`Session::keep`) and `run.json` beside the sessions says where, so a
 //!   bko-rescue started again follows it and wipes them once it is gone.
@@ -74,7 +80,8 @@ pub const LOG_LINES: usize = 200;
 /// What of a log is read for the view.
 pub const LOG_VIEW_MAX: usize = 512 * 1024;
 /// The restore log on the stick: at most this much compressed, the newest
-/// LOGS_KEPT kept (stick-config.md, "Restore logs").
+/// LOGS_KEPT kept (stick-config.md, "Restore logs"), or more under a wrong
+/// clock (`logs_to_remove`).
 pub const LOG_GZ_MAX: u64 = 2 * 1024 * 1024;
 pub const LOGS_KEPT: usize = 10;
 /// What of bko-holt's log is saved, at most, before compressing.
@@ -154,8 +161,11 @@ pub enum End {
 /// Where the restore log went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogAt {
-    /// On the stick: the machine's folder and the file's name there.
-    Stick { dir: String, file: String },
+    /// On the stick: the machine's folder and the file's name there; and,
+    /// when another log there is stamped as late or later (a wrong clock:
+    /// holt-json.md's open question 26), this log's stamp and the latest
+    /// other, and no log was removed.
+    Stick { dir: String, file: String, clock: Option<(String, String)> },
     /// In RAM only, and why not on the stick.
     Ram { path: String, why: String },
     None(String),
@@ -998,7 +1008,7 @@ impl App {
         let Some(id) = install else { return LogAt::Ram { path: ram, why: s::LOG_NO_FOLDER.to_string() } };
         let rel = format!("backotter/machines/{id}/{LOGS_DIR}");
         match self.save_to_stick_dir(&file, &rel, Some(LOGS_KEPT)) {
-            Ok(_) => LogAt::Stick { dir: format!("backotter/machines/{id}"), file: format!("{LOGS_DIR}/{name}") },
+            Ok((_, pruned)) => LogAt::Stick { dir: format!("backotter/machines/{id}"), file: format!("{LOGS_DIR}/{name}"), clock: pruned.clock },
             Err(why) => LogAt::Ram { path: ram, why },
         }
     }
@@ -1017,7 +1027,12 @@ impl App {
     fn log_words(&self, at_length: bool) -> String {
         let host = self.restore_host();
         match self.restore.as_ref().and_then(|r| r.log.clone()) {
-            Some(LogAt::Stick { dir, file }) if at_length => s::log_on_stick_at(&host, &dir, &file),
+            // A wrong clock: its words take the path's rows (the new log's
+            // stamp names it), so Failure's box still holds them.
+            Some(LogAt::Stick { clock: Some((new, latest)), .. }) => {
+                format!("{}  {}", s::log_on_stick(&host), s::logs_clock(&super::report::stamp_words(&new), &super::report::stamp_words(&latest)))
+            }
+            Some(LogAt::Stick { dir, file, .. }) if at_length => s::log_on_stick_at(&host, &dir, &file),
             Some(LogAt::Stick { .. }) => s::log_on_stick(&host),
             Some(LogAt::Ram { path, why }) => s::log_in_ram(Clean::line(&path, cap::LINE).as_str(), Clean::line(&why, cap::LINE).as_str()),
             Some(LogAt::None(why)) => s::log_none(Clean::line(&why, cap::LINE).as_str()),
@@ -1687,24 +1702,57 @@ fn judge(run: &Run, version: Option<&str>) -> Option<End> {
     }
 }
 
-/// The restore logs in `dir` beyond the newest `keep`, by name (a UTC
-/// timestamp), removed.
-pub(crate) fn prune(dir: &Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut names: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|n| {
-            let b = n.as_bytes();
-            let ts = b.len() >= 16 && b[..8].iter().all(u8::is_ascii_digit) && b[8] == b'T' && b[9..15].iter().all(u8::is_ascii_digit) && b[15] == b'Z';
-            ts && (n.ends_with(".log.gz") || n.ends_with(".log")) && n.len() <= 23
-        })
-        .collect();
-    names.sort();
-    let n = names.len().saturating_sub(keep);
-    for x in &names[..n] {
+/// A restore log's stamp (`YYYYMMDDTHHMMSSZ`, time::stamp_z) from its
+/// name, when it is one of ours: `STAMP.log.gz`, or `STAMP.log` where
+/// there was no gzip.
+fn log_stamp(name: &str) -> Option<&str> {
+    let (stamp, tail) = (name.get(..16)?, name.get(16..)?);
+    let b = stamp.as_bytes();
+    let ok = b[..8].iter().all(u8::is_ascii_digit) && b[8] == b'T' && b[9..15].iter().all(u8::is_ascii_digit) && b[15] == b'Z';
+    (ok && (tail == ".log.gz" || tail == ".log")).then_some(stamp)
+}
+
+/// The logs in NAMES (a machine's `restore-logs/`) that go once NEW is
+/// written there: the others beyond the newest KEEP - 1, by stamp (a UTC
+/// timestamp: fixed-width digits, so by name is by time).  NEW always
+/// stays; files that aren't logs stay.
+///
+/// When another log's stamp isn't earlier than NEW's, none go, and the
+/// latest other stamp comes back (holt-json.md's open question 26): a
+/// clock is wrong, this computer's or the one that saved that log, so
+/// "newest" can't be told, and the log just written would sort first.
+/// Stamps come from the clocks alone (FAT's file times too), so no other
+/// order is safe.  Defaults taken: this holds however few logs there are,
+/// so the end screen says the clock looks wrong even when nothing would
+/// have gone; and a log of the same second (`.log` beside `.log.gz`)
+/// counts as not earlier: two restores never end in one second under a
+/// right clock.
+pub(crate) fn logs_to_remove(names: &[String], new: &str, keep: usize) -> (Vec<String>, Option<String>) {
+    let new_stamp = log_stamp(new);
+    let mut others: Vec<(&str, &String)> = names.iter().filter(|n| n.as_str() != new).filter_map(|n| log_stamp(n).map(|st| (st, n))).collect();
+    others.sort_unstable();
+    if let (Some(n), Some((latest, _))) = (new_stamp, others.last()) {
+        if *latest >= n {
+            return (Vec::new(), Some((*latest).to_string()));
+        }
+    }
+    let room = keep.saturating_sub(usize::from(new_stamp.is_some() && names.iter().any(|x| x == new)));
+    let gone = &others[..others.len().saturating_sub(room)];
+    (gone.iter().map(|(_, n)| (*n).clone()).collect(), None)
+}
+
+/// Once NEW is written in `dir`, the restore logs there beyond the newest
+/// `keep` removed, unless a clock looks wrong (`logs_to_remove`).  How
+/// many went, or NEW's stamp and the latest other when none did.
+pub(crate) fn prune(dir: &Path, keep: usize, new: &str) -> super::report::Pruned {
+    let Ok(rd) = std::fs::read_dir(dir) else { return super::report::Pruned::default() };
+    let names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
+    let (gone, latest) = logs_to_remove(&names, new, keep);
+    for x in &gone {
         let _ = std::fs::remove_file(dir.join(x));
     }
+    let clock = latest.map(|l| (log_stamp(new).unwrap_or_default().to_string(), l));
+    super::report::Pruned { removed: gone.len(), clock }
 }
 
 #[cfg(test)]
@@ -1904,12 +1952,68 @@ mod tests {
             std::fs::write(d.join(format!("202611{:02}T120000Z.log.gz", i + 1)), b"x").unwrap();
         }
         std::fs::write(d.join("notes.txt"), b"x").unwrap();
-        prune(&d, 10);
+        let p = prune(&d, 10, "20261113T120000Z.log.gz");
+        assert_eq!(p, super::super::report::Pruned { removed: 3, clock: None });
         let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         assert_eq!(left.len(), 11);
         assert_eq!(left[0], "20261104T120000Z.log.gz");
+        assert!(left.contains(&"20261113T120000Z.log.gz".to_string()), "the new log stays");
         assert!(left.contains(&"notes.txt".to_string()), "not a log: left alone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn a_wrong_clock_removes_no_log() {
+        // holt-json.md's open question 26.  A dead clock (2000): the new log
+        // sorts first; with 10 later ones there, none go, the new one
+        // stays, and the latest stamp comes back.
+        let mut v: Vec<String> = (1..=10).map(|d| format!("202611{d:02}T120000Z.log.gz")).collect();
+        v.push("20000101T000312Z.log.gz".into());
+        let (gone, latest) = logs_to_remove(&v, "20000101T000312Z.log.gz", 10);
+        assert!(gone.is_empty(), "{gone:?}");
+        assert_eq!(latest.as_deref(), Some("20261110T120000Z"));
+        // A log from the future (2099) and 10 real ones: the new real one
+        // isn't the latest, so none go, though there are 12.
+        let mut v: Vec<String> = (1..=10).map(|d| format!("202611{d:02}T120000Z.log.gz")).collect();
+        v.push("20990101T000000Z.log.gz".into());
+        v.push("20261123T142630Z.log.gz".into());
+        let (gone, latest) = logs_to_remove(&v, "20261123T142630Z.log.gz", 10);
+        assert!(gone.is_empty() && latest.as_deref() == Some("20990101T000000Z"), "{gone:?} {latest:?}");
+        // Once the far-off one is copied off, the oldest go down to 10.
+        v.retain(|x| !x.starts_with("2099"));
+        let (gone, latest) = logs_to_remove(&v, "20261123T142630Z.log.gz", 10);
+        assert_eq!((gone, latest), (names(&["20261101T120000Z.log.gz"]), None));
+        // The same second (a `.log` where there was no gzip, beside a
+        // `.log.gz`): not earlier, so none go, and it says so.
+        let v = names(&["20000101T000005Z.log", "20000101T000005Z.log.gz"]);
+        assert_eq!(logs_to_remove(&v, "20000101T000005Z.log.gz", 1), (Vec::new(), Some("20000101T000005Z".to_string())));
+        // Under a right clock, with fewer than 10, nothing goes and nothing
+        // is said; files that aren't logs never count.
+        let v = names(&["20261101T120000Z.log.gz", "notes.txt", "20991301T000000Z.log.gz.bak", "20261123T142630Z.log"]);
+        assert_eq!(logs_to_remove(&v, "20261123T142630Z.log", 10), (Vec::new(), None));
+        // Keep 1: only the new one stays; it is never among those that go.
+        let v = names(&["20261101T120000Z.log.gz", "20261102T120000Z.log", "20261123T142630Z.log.gz"]);
+        assert_eq!(logs_to_remove(&v, "20261123T142630Z.log.gz", 1).0, names(&["20261101T120000Z.log.gz", "20261102T120000Z.log"]));
+    }
+
+    #[test]
+    fn a_wrong_clock_keeps_the_log_just_written() {
+        let d = std::env::temp_dir().join(format!("bko-rescue-prune-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..10 {
+            std::fs::write(d.join(format!("202611{:02}T120000Z.log.gz", i + 1)), b"x").unwrap();
+        }
+        std::fs::write(d.join("20000101T000312Z.log.gz"), b"the failed restore's log").unwrap();
+        let p = prune(&d, 10, "20000101T000312Z.log.gz");
+        assert_eq!(p, super::super::report::Pruned { removed: 0, clock: Some(("20000101T000312Z".into(), "20261110T120000Z".into())) });
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 11);
+        assert_eq!(std::fs::read(d.join("20000101T000312Z.log.gz")).unwrap(), b"the failed restore's log");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1591,7 +1591,10 @@ pub const CONFIG_BYTES: u64 = 256 << 20;
 /// A restore log on the stick, at most, and how many a machine keeps:
 /// bko-rescue's `LOG_GZ_MAX` and `LOGS_KEPT` (rescue/src/app/restore.rs;
 /// stick-config.md, "Restore logs").  bko-rescue writes the new log before
-/// it removes the oldest, so a machine's logs need room for one more.
+/// it removes the oldest, so a machine's logs need room for one more.  A
+/// log whose stamp isn't later than every other there removes none (a
+/// wrong clock: holt-json.md's open question 26), so there may be more
+/// than LOGS_KEPT; the next still needs room for itself.
 pub const LOG_MAX: u64 = 2 << 20;
 pub const LOGS_KEPT: u64 = 10;
 
@@ -1679,7 +1682,8 @@ fn mib_tenths(n: u128, up: bool) -> String {
 /// take: the write itself would fail.  It warns (`stick_room_short`) when,
 /// once it is written, the partition can't also hold the machine's restore
 /// logs: `LOGS_KEPT` of `LOG_MAX`, plus the one being written, less what its
-/// logs take now.  The write follows the steps of "How it writes": the
+/// logs take now, and never less than the one being written (more than
+/// `LOGS_KEPT` are there under a wrong clock: open question 26).  The write follows the steps of "How it writes": the
 /// machine's folder is made if it isn't there, the new file is written
 /// while the old two stand, then system.json becomes system.prev.json
 /// (freeing the old one and its `.sha256`), then the new `.sha256` is
@@ -1777,9 +1781,12 @@ pub fn room_check(
         None => (0, cl),
     };
     let need = (u128::from(LOGS_KEPT) + 1) * up(LOG_MAX) + logs_dir;
+    // More than LOGS_KEPT under a wrong clock: none goes, and the next log
+    // still needs its own room.
+    let short = need.saturating_sub(logs).max(up(LOG_MAX) + logs_dir);
     let mut w = Vec::new();
-    if after + logs < need {
-        w.push(StickWarning { code: "stick_room_short", text: format!("once this machine's system.json is written, the stick's config partition has {} free, and its restore logs may need {}: a restore may not keep its log on the stick. {}", mib_tenths(after, false), mib_tenths(need - logs, true), cap_first(&remedy)) });
+    if after < short {
+        w.push(StickWarning { code: "stick_room_short", text: format!("once this machine's system.json is written, the stick's config partition has {} free, and its restore logs may need {}: a restore may not keep its log on the stick. {}", mib_tenths(after, false), mib_tenths(short, true), cap_first(&remedy)) });
     }
     Ok(w)
 }
@@ -3943,6 +3950,25 @@ mod tests {
             )),
             "stick_room_short"
         );
+        // More than 10 (a wrong clock: open question 26): the next log
+        // still needs its 2 MiB.
+        let twelve = vec![2 * MIB; 12];
+        assert_eq!(
+            codes(room_check(
+                &big,
+                4 * MIB,
+                &room(free(2 * MIB), None, None, Some(twelve.clone()))
+            )),
+            ""
+        );
+        let w = room_check(
+            &big,
+            4 * MIB,
+            &room(free(2 * MIB - 4096), None, None, Some(twelve)),
+        )
+        .unwrap();
+        assert_eq!(w[0].code, "stick_room_short");
+        assert!(w[0].text.contains("has 1.9 MiB free, and its restore logs may need 2.0 MiB"), "{}", w[0].text);
         // Logs take whole clusters too: ten of one byte take 40 KiB.
         assert_eq!(
             codes(room_check(

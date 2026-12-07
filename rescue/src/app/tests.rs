@@ -2534,6 +2534,75 @@ fn a_failed_boot_has_its_help_raw_output_and_try_again() {
     ui.golden("Problem: the boot loader couldn't be installed", 0, "help-boot");
 }
 
+/// Restore logs already in lovelace's folder on the stick, as FILES.
+fn logs_on_stick(t: &T, files: &[String]) {
+    let mnt = t.app.session.path("mnt");
+    fs::DirBuilder::new().mode(0o700).create(&mnt).unwrap();
+    let d = mnt.join("backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs");
+    fs::create_dir_all(&d).unwrap();
+    for f in files {
+        fs::write(d.join(f), b"an older log\n").unwrap();
+    }
+}
+
+#[test]
+fn a_failed_restore_under_a_wrong_clock_keeps_its_log() {
+    // holt-json.md's open question 26: 10 logs on the stick, each later
+    // than this computer's clock (it is behind).  The failed restore's log
+    // would sort first; none go, it stays, and Failure says the clock
+    // looks wrong, with the latest stamp.
+    let mut t = restore_t("app-rec-fail", false);
+    let old: Vec<String> = (1..=10).map(|d| format!("202612{d:02}T090000Z.log.gz")).collect();
+    logs_on_stick(&t, &old);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let on = t.base.0.join("stick/backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs");
+    let mut left: Vec<String> = fs::read_dir(&on).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    let mut want = old.clone();
+    want.insert(0, "20261123T142630Z.log.gz".into());
+    assert_eq!(left, want);
+    assert_eq!(fs::read(on.join("20261123T142630Z.log.gz")).unwrap(), format!("gzip:{FAKE_LOG}").into_bytes());
+    let title = "Problem: the restore stopped at \"Make it bootable\"";
+    let flat = ui.flat(title, 0);
+    // The clock's words take the path's rows: the box has none to spare.
+    assert!(flat.contains("The log is on the stick, in lovelace's folder.  A clock looks wrong: another log there is stamped 2026-12-10 09:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC), so none was removed: copy old ones off."), "{flat}");
+    assert!(!flat.contains("restore-logs/") && flat.contains("copy old ones off. < Help >"), "{flat}");
+    ui.golden(title, 0, "failure-log-clock");
+}
+
+#[test]
+fn a_restore_under_a_right_clock_removes_the_oldest_log() {
+    // 10 older logs: the new one is the latest, so the oldest goes, and
+    // Done says nothing of a clock.  And a log from the future (2099)
+    // stops the removal, and Done says so.
+    for future in [false, true] {
+        let mut t = restore_t("app-rec-restore", false);
+        let mut old: Vec<String> = (1..=10).map(|d| format!("202611{d:02}T090000Z.log.gz")).collect();
+        if future {
+            old.push("20990101T000000Z.log.gz".into());
+        }
+        logs_on_stick(&t, &old);
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+        ui.done();
+        let on = t.base.0.join("stick/backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs");
+        let mut left: Vec<String> = fs::read_dir(&on).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        let mut want = old.clone();
+        want.push("20261123T142630Z.log.gz".into());
+        want.sort();
+        if !future {
+            want.remove(0);
+        }
+        assert_eq!(left, want, "future {future}");
+        let flat = ui.flat("lovelace is restored", 0);
+        assert!(flat.contains("The log is on the stick, in lovelace's folder."), "{flat}");
+        assert_eq!(flat.contains("A clock looks wrong: another log there is stamped 2099-01-01 00:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC), so none was removed: copy old ones off."), future, "{flat}");
+    }
+}
+
 #[test]
 fn install_without_an_entry_asks_then_runs_boot_and_close() {
     let mut t = restore_t("app-rec-fail", false);

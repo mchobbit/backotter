@@ -152,8 +152,9 @@ impl Stage {
         Self::WRITING.contains(&self)
     }
 
-    /// Whether a run of it is a writing run as exec runs one (the lock,
-    /// --commit, events, the log): a writing stage, or open.
+    /// Whether status's `resume.stages` may name it (the tests' check of
+    /// the document): a writing stage, or open.
+    #[cfg(test)]
     pub fn runs(self) -> bool {
         self.writes() || self == Self::Open
     }

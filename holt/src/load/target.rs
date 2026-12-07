@@ -525,6 +525,23 @@ pub(crate) fn same_identity(src: &Disk, t: &BlockDev) -> bool {
     matches!((&src.serial, &t.serial, &src.model, &t.model), (Some(a), Some(b), Some(m), Some(n)) if !a.is_empty() && a == b && m == n)
 }
 
+/// Whether SRC and T are known to be two disks: both have a WWID and
+/// they differ, or both a serial and those differ.  Where either side
+/// lacks them (a virtio disk with no serial, a USB bridge that hides it,
+/// a dump that has none), they can't be told apart, and the open stage
+/// takes the target for the source's own disk (J14, J19).
+pub(crate) fn other_disk(src: &Disk, t: &BlockDev) -> bool {
+    if let (Some(a), Some(b)) = (known(&src.wwid), known(&t.wwid)) {
+        return a != b;
+    }
+    matches!((known(&src.serial), known(&t.serial)), (Some(a), Some(b)) if a != b)
+}
+
+/// An identity field with something in it.
+fn known(x: &Option<String>) -> Option<&str> {
+    x.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
 /// Maps source disks to target disks: by --map, else by identity
 /// (WWID, or serial and model); never by size or order.  `ours` says
 /// whether the layout's own identifiers on a target (from an earlier stage)
@@ -1704,6 +1721,9 @@ pub enum NotResumable {
     /// It is the source machine's own disk (`same_identity`): the old
     /// system's and load's work there can't be told apart.
     SameIdentity,
+    /// It can't be told from the source machine's own disk (`other_disk`):
+    /// the dump or the target has no WWID and no serial to compare.
+    UnknownIdentity,
     /// It doesn't carry the layout's identifiers (`TargetDisk::is_ours`).
     NotOurs,
 }
@@ -1713,6 +1733,7 @@ impl NotResumable {
         match self {
             Self::Table => "table",
             Self::SameIdentity => "same_identity",
+            Self::UnknownIdentity => "unknown_identity",
             Self::NotOurs => "not_ours",
         }
     }
@@ -1722,6 +1743,7 @@ impl NotResumable {
         match self {
             Self::Table => "its partition table isn't this layout's, so it holds no earlier restore to open",
             Self::SameIdentity => "it is the source machine's own disk (its serial or WWID is the dump's), so an earlier restore there can't be told from the old system",
+            Self::UnknownIdentity => "it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system",
             Self::NotOurs => "it doesn't carry this layout's identifiers, so it holds no earlier restore to open",
         }
     }
@@ -1730,16 +1752,20 @@ impl NotResumable {
 /// Whether D's target T, with no record of this session (a reboot forgot
 /// it), holds an earlier session's restore the open stage may open and
 /// take as load's own (holt-json.md, J14): the layout's table on it (as
-/// fit made it), the layout's identifiers (`TargetDisk::is_ours`), and not
-/// the source machine's own disk (`same_identity`), whose old system and
-/// load's work can't be told apart.  A disk cloned from the source by
-/// another tool passes too: it is the restore's own kind of copy.
+/// fit made it), the layout's identifiers (`TargetDisk::is_ours`), and
+/// known to be another disk than the source machine's own (`other_disk`:
+/// not `same_identity`, and not unknown), whose old system and load's
+/// work can't be told apart.  A disk cloned from the source by another
+/// tool passes too: it is the restore's own kind of copy.
 pub fn resumable(layout: &Layout, d: &Disk, t: &TargetDisk) -> Result<(), NotResumable> {
     if !partition_done(d, t) {
         return Err(NotResumable::Table);
     }
     if same_identity(d, &t.b) {
         return Err(NotResumable::SameIdentity);
+    }
+    if !other_disk(d, &t.b) {
+        return Err(NotResumable::UnknownIdentity);
     }
     if !t.is_ours(d, &layout_uuids(layout)) {
         return Err(NotResumable::NotOurs);

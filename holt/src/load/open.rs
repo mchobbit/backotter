@@ -15,7 +15,9 @@
 //! - the opening command, guarded so that what is open already is left as
 //!   it is: `mdadm --assemble`, `cryptsetup open`, `vgchange -ay` with
 //!   `--devices`, `zpool import -N` (and `zfs load-key`), `geli attach`,
-//!   `bioctl -c C` on a chunk with softraid metadata.
+//!   `bioctl -c C` on a chunk with softraid metadata;
+//! - for md and LUKS, after the opening or its skip: the node is open on
+//!   the members just read back (`on_members`), never another disk's.
 //!
 //! Nothing is created, formatted or wiped: no step here takes a `--uuid`,
 //! a `create`, a `-C force` or an `init`.  After its commands the stage's
@@ -46,6 +48,27 @@ pub(crate) fn is_container(ty: &str) -> bool {
     matches!(
         ty,
         "crypto_LUKS" | "linux_raid_member" | "LVM2_member" | "zfs_member" | "geli"
+    )
+}
+
+/// The check after an md or LUKS opening (sh): NODE is open on each of
+/// MEMBERS (sysfs: each member's `holders` names NODE's device).  A node of
+/// the layout's name may be there already, not opened by this stage: an
+/// old disk's array that udev assembled at the same node (load keeps the
+/// md UUID), or a container the user opened by hand under the crypttab
+/// name.  The stages after open would then write into it, so it stops
+/// here, named.  It also stops an array mdadm started without one of the
+/// members (degraded, a member it found stale).
+pub(crate) fn on_members(node: &str, members: &[&str]) -> String {
+    let qn = shell_quote(node);
+    let ms = members
+        .iter()
+        .map(|d| shell_quote(d))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "n=$(basename \"$(readlink -f {qn})\"); for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ echo \"{} is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }}; done",
+        node.replace(['"', '\\', '$', '`'], "")
     )
 }
 
@@ -101,11 +124,12 @@ impl Builder<'_> {
             .collect::<Vec<_>>()
             .join(" ");
         let script = format!(
-            "[ -e {qn} ] || {{ for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${{h##*/}}\" || exit; done; done; {assemble}; }}"
+            "[ -e {qn} ] || {{ for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${{h##*/}}\" || exit; done; done; {assemble} || exit; }}; {}",
+            on_members(node, &devs)
         );
         self.openers.push(
             Cmd::new(&["sh", "-c", &script]).why(format!(
-                "md array {name}: assembled from its members as they are, nothing made (unless {node} is there already)"
+                "md array {name}: assembled from its members as they are, nothing made (unless {node} is there already); then each member must be in it"
             )),
         );
     }
@@ -123,10 +147,16 @@ impl Builder<'_> {
         o.push(dev.to_string());
         o.push(open_as.to_string());
         let open = o.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-        let node = shell_quote(&format!("/dev/mapper/{open_as}"));
+        let mapper = format!("/dev/mapper/{open_as}");
+        let node = shell_quote(&mapper);
         self.openers.push(
-            Cmd::new(&["sh", "-c", &format!("[ -e {node} ] || {open}")]).why(format!(
-                "LUKS on {dev}: opened as {open_as}, nothing made (unless it is open already)"
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!("[ -e {node} ] || {open} || exit; {}", on_members(&mapper, &[dev])),
+            ])
+            .why(format!(
+                "LUKS on {dev}: opened as {open_as}, nothing made (unless it is open already); then it must be open on {dev}"
             )),
         );
     }
@@ -308,5 +338,64 @@ impl Builder<'_> {
                 "{name}: the softraid CRYPTO volume on {chunk} attached, nothing made (unless it is attached already)"
             )),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_members;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// `on_members` run by sh over a tree standing for /dev and sysfs:
+    /// whether it passes, and what it says.
+    fn check(root: &Path, node: &str, members: &[&str]) -> (bool, String) {
+        let node = format!("{}{node}", root.display());
+        let ms: Vec<String> = members.iter().map(|m| format!("{}{m}", root.display())).collect();
+        let refs: Vec<&str> = ms.iter().map(String::as_str).collect();
+        let script = on_members(&node, &refs).replace(
+            "/sys/class/block/",
+            &format!("{}/sys/class/block/", root.display()),
+        );
+        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// An md node that is there already must be the array on the members
+    /// open just read back: another disk's array at the same node (udev's
+    /// assembly of an old disk, same md UUID) stops open, named; and so
+    /// does an array started without one of them.  The same for LUKS.
+    #[test]
+    fn a_node_there_already_must_be_on_the_members() {
+        let root = std::env::temp_dir().join(format!("bko-open-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |p: &str| {
+            let f = root.join(p.trim_start_matches('/'));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        };
+        for d in ["/dev/md127", "/dev/vdb1", "/dev/vdc1", "/dev/sda1", "/dev/vdb3", "/dev/dm-0"] {
+            mk(d);
+        }
+        std::fs::create_dir_all(root.join("dev/md")).unwrap();
+        std::os::unix::fs::symlink("../md127", root.join("dev/md/root")).unwrap();
+        std::fs::create_dir_all(root.join("dev/mapper")).unwrap();
+        std::os::unix::fs::symlink("../dm-0", root.join("dev/mapper/cryptroot")).unwrap();
+        // The old disk's array at the layout's node: on sda1, not on the targets.
+        mk("/sys/class/block/sda1/holders/md127");
+        let (ok, err) = check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]);
+        assert!(!ok && err.contains("/dev/md/root is open, but not on ") && err.contains("/dev/vdb1"), "{err}");
+        // One member in it, the other not (degraded, or a stale member).
+        mk("/sys/class/block/vdb1/holders/md127");
+        let (ok, err) = check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]);
+        assert!(!ok && err.contains("/dev/vdc1"), "{err}");
+        mk("/sys/class/block/vdc1/holders/md127");
+        assert_eq!(check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]), (true, String::new()));
+        // LUKS: /dev/mapper/NAME open on another device, then on the target's.
+        let (ok, err) = check(&root, "/dev/mapper/cryptroot", &["/dev/vdb3"]);
+        assert!(!ok && err.contains("not on ") && err.contains("/dev/vdb3"), "{err}");
+        mk("/sys/class/block/vdb3/holders/dm-0");
+        assert_eq!(check(&root, "/dev/mapper/cryptroot", &["/dev/vdb3"]), (true, String::new()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

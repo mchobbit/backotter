@@ -793,13 +793,24 @@ pub fn json_run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, Stri
 
 /// The stages Go on runs, each `--only STAGE --commit`, when it opens
 /// (J14): open, then mount unless the tree is up, restore unless this
-/// session's copy is complete and seen, boot unless done or nothing, and
-/// close.  Never assemble or format: what they made is opened.
-fn resume_stages_opening(rows: &[(Stage, State, String)]) -> Vec<&'static str> {
+/// session's copy is complete (its mark, COMPLETE: the row can't see a
+/// closed tree) or seen, boot unless this session's boot ran (BOOTED) or
+/// its row is done or nothing, and close.  Never assemble or format: what
+/// they made is opened.
+fn resume_stages_opening(
+    rows: &[(Stage, State, String)],
+    complete: bool,
+    booted: bool,
+) -> Vec<&'static str> {
     let st = |s: Stage| rows.iter().find(|r| r.0 == s).map(|r| r.1);
     let mut out = vec![Stage::Open.name()];
     for s in [Stage::Mount, Stage::Restore, Stage::Boot] {
-        if !matches!(st(s), Some(State::Done | State::Nothing)) {
+        let marked = match s {
+            Stage::Restore => complete,
+            Stage::Boot => booted,
+            _ => false,
+        };
+        if !marked && !matches!(st(s), Some(State::Done | State::Nothing)) {
             out.push(s.name());
         }
     }
@@ -858,6 +869,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .collect();
     let booted = sys.exists(&boot_marker());
     let started = restore_started_here(layout, sys);
+    let complete = restore_complete(layout, &r.mapping, sys);
+    // This session's copy complete and its boot run (both marks; a
+    // restore's start removes them): nothing is left but close, which
+    // needs nothing opened, so Go on never opens (nor needs a key).
+    let finished = complete && booted;
 
     let stages: Vec<Value> = if ok {
         r.rows
@@ -874,6 +890,9 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         Vec::new()
     };
     let mut next = if ok { next_stage(&r.rows) } else { None };
+    if ok && finished && next.is_some() {
+        next = Some(Stage::Close);
+    }
     if ok && next.is_none() && !booted && sys.exists(&opened_marker()) {
         next = Some(
             [Stage::Mount, Stage::Restore, Stage::Boot]
@@ -886,10 +905,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let marks = Obj::new()
         .set("partitioned", recorded.clone())
         .set("restore_started", started)
-        .set(
-            "restore_complete",
-            restore_complete(layout, &r.mapping, sys),
-        )
+        .set("restore_complete", complete)
         .set("boot", booted);
     let targets: Vec<Value> = pairs
         .iter()
@@ -900,6 +916,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
                 .set("ours", t.is_ours(d, &uuids))
                 .set("same_identity", target::same_identity(d, &t.b))
                 .set("recorded", recorded.contains(&t.b.name.as_str()))
+                // Whether open may take it with no record (J14).
+                .set("resumable", target::resumable(layout, d, t).is_ok())
                 .build()
         })
         .collect();
@@ -920,6 +938,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let assembled_row = row(Stage::Assemble);
     let opening = ok
         && refused.is_empty()
+        && !finished
         && (r.openable
             || (!unrecorded.is_empty() && matches!(assembled_row, Some(State::Done | State::Nothing))));
 
@@ -978,6 +997,10 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         let mut through = opts.clone();
         through.only = None;
         through.through = Some(Stage::Close);
+        if finished {
+            through.only = Some(Stage::Close);
+            through.through = None;
+        }
         let would = super::plan::would_run(
             layout,
             &through,
@@ -995,7 +1018,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let runs: Vec<&str> = if !go_on {
         Vec::new()
     } else if opening {
-        resume_stages_opening(&r.rows)
+        resume_stages_opening(&r.rows, complete, booted)
     } else {
         next.map_or_else(Vec::new, |n| {
             Stage::WRITING
@@ -1468,6 +1491,13 @@ mod tests {
 
     /// A rescue system: vdb 16 GiB (the sample's size) holding TABLE, every
     /// tool, `BackOtter`'s rustic-bko, and a private password file /k/pw.
+    /// The sample layout with the source disk's serial, and the target
+    /// vdb with another: known to be two disks (`target::other_disk`).
+    fn known_disks(t: &Tree) -> String {
+        t.file("/sys/block/vdb/device/serial", "BKOTGT-1\n");
+        sample::bios_mbr().replacen(r#""serial": null"#, r#""serial": "BKOSRC-1""#, 1)
+    }
+
     fn rescue_j(name: &str, table: &[u8]) -> Tree {
         let t = Tree::new(name);
         t.disk("vdb", "253:16", table, 512)
@@ -1678,7 +1708,8 @@ mod tests {
                     && t.get_str("node").is_some()
                     && t.get_bool("ours").is_some()
                     && t.get_bool("same_identity").is_some()
-                    && t.get_bool("recorded").is_some(),
+                    && t.get_bool("recorded").is_some()
+                    && t.get_bool("resumable").is_some(),
                 "{t:?}"
             );
         }
@@ -1779,7 +1810,7 @@ mod tests {
         );
         assert_eq!(
             v.at(&["targets"]).unwrap().compact(),
-            r#"[{"source":"vda","node":"vdb","ours":false,"same_identity":false,"recorded":false}]"#
+            r#"[{"source":"vda","node":"vdb","ours":false,"same_identity":false,"recorded":false,"resumable":false}]"#
         );
         assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false));
         assert_eq!(
@@ -1845,7 +1876,7 @@ mod tests {
         assert_eq!(strs(&v, &["marks", "partitioned"]), ["vdb"]);
         assert_eq!(
             v.at(&["targets", "0"]).unwrap().compact(),
-            r#"{"source":"vda","node":"vdb","ours":true,"same_identity":false,"recorded":true}"#
+            r#"{"source":"vda","node":"vdb","ours":true,"same_identity":false,"recorded":true,"resumable":false}"#
         );
         assert_eq!(
             (v.bool_at(&["resume", "go_on"]), v.get_str("next")),
@@ -2264,7 +2295,7 @@ mod tests {
     fn a_reboot_goes_on_by_opening() {
         let t = rescue_j("status-json-reboot", &source_mbr());
         let s = sys_j(&t, FakeRunner::default());
-        let l = sample::bios_mbr();
+        let l = known_disks(&t);
         let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw"];
         let a = [&base[..], &["--only", "status", "--json"]].concat();
         let v = doc_of(&l, &a, &s).1;
@@ -2280,12 +2311,33 @@ mod tests {
         schema(&v);
         assert_eq!(
             v.at(&["targets"]).unwrap().compact(),
-            r#"[{"source":"vda","node":"vdb","ours":true,"same_identity":false,"recorded":false}]"#
+            r#"[{"source":"vda","node":"vdb","ours":true,"same_identity":false,"recorded":false,"resumable":true}]"#
         );
         assert_eq!(
             v.at(&["resume"]).unwrap().compact(),
             r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
         );
+        // Without the dump's serial, or the target's, the disk can't be
+        // told from the source's own (a VM's virtio disk, a bridge that
+        // hides it): no Go on, and open refuses it.
+        for (lay, gone) in [(sample::bios_mbr(), false), (l.clone(), true)] {
+            if gone {
+                std::fs::remove_file(t.p("/sys/block/vdb/device/serial")).unwrap();
+            }
+            let v = doc_of(&lay, &a, &s).1;
+            assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false));
+            assert_eq!(v.bool_at(&["targets", "0", "resumable"]), Some(false));
+            assert!(
+                strs(&v, &["resume", "why"])[0].contains("can't be told from the source machine's own disk"),
+                "{:?}",
+                v.get("resume")
+            );
+            let (code, p, out) = run_problems(&lay, &[&base[..], &["--only", "open", "--json", "--commit"]].concat(), &s);
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+            assert_eq!(p[0].get_str("why"), Some("unknown_identity"), "{out}");
+            assert!(!s.exists(&target::table_record("vdb")), "{out}");
+        }
+        t.file("/sys/block/vdb/device/serial", "BKOTGT-1\n");
         // The plan of `--only open` has no problems: its gate takes the
         // disk, no --erase.
         let (code, p, out) = run_problems(&l, &[&base[..], &["--only", "open", "--json"]].concat(), &s);
@@ -2360,7 +2412,8 @@ mod tests {
     fn a_reboot_with_a_luks_container() {
         let t = rescue_j("status-json-reboot-luks", &source_mbr());
         let s = sys_j(&t, FakeRunner::default());
-        let l = luks_keyfile();
+        t.file("/sys/block/vdb/device/serial", "BKOTGT-1\n");
+        let l = luks_keyfile().replacen(r#""serial": null"#, r#""serial": "BKOSRC-1""#, 1);
         formatted(&t);
         t.file(
             "/dev/vdb3",
@@ -2404,5 +2457,49 @@ mod tests {
             "{open:?}"
         );
         assert_eq!(open.len(), 2, "{open:?}");
+    }
+
+    /// In the same session, after close (or a close that stopped part
+    /// way): the containers closed, the records and marks still here.  Go
+    /// on opens, but a copy this session completed isn't made again (the
+    /// rows can't see a closed tree; its mark can), and once boot ran too
+    /// only close is left: no opening, so no key is needed.
+    #[test]
+    fn go_on_in_the_same_session_reads_the_marks() {
+        let t = rescue_j("status-json-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = luks_keyfile();
+        formatted(&t);
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        record(&t, &l, &s);
+        let key = format!("{RUN_DIR}/keys/cryptroot");
+        t.file(&key, "k");
+        t.file(&restore_started_marker(), mark(&l, &s));
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "status", "--json"];
+        let resume = |s: &Sys| doc_of(&l, &a, s).1.at(&["resume"]).unwrap().compact();
+        // The copy begun, not complete: open, mount, restore, boot, close.
+        assert_eq!(
+            resume(&s),
+            r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
+        );
+        // Complete: no restore.
+        t.file(&restore_done_marker(), mark(&l, &s));
+        assert_eq!(
+            resume(&s),
+            r#"{"go_on":true,"why":[],"stages":["open","mount","boot","close"]}"#
+        );
+        // Boot ran (and replaced the temporary key), all closed: done.
+        t.file(&boot_marker(), "");
+        std::fs::remove_file(t.p(&key)).unwrap();
+        assert_eq!(resume(&s), r#"{"go_on":true,"why":[],"stages":[]}"#);
+        assert_eq!(doc_of(&l, &a, &s).1.get_bool("all_done"), Some(true));
+        // A close that stopped part way (/boot still mounted): close alone,
+        // nothing opened.
+        t.file("/proc/self/mountinfo", "37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
+        assert_eq!(resume(&s), r#"{"go_on":true,"why":[],"stages":["close"]}"#);
+        assert_eq!(doc_of(&l, &a, &s).1.get_str("next"), Some("close"));
     }
 }

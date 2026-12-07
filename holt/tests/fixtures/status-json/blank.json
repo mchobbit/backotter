@@ -57,7 +57,8 @@
       "node": "vdb",
       "ours": false,
       "same_identity": false,
-      "recorded": false
+      "recorded": false,
+      "resumable": false
     }
   ],
   "temporary_keys": [],

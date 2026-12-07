@@ -4761,7 +4761,7 @@ warnings in stick.rs's tests (26a79e4a).
     container, a VM), on which platforms, and what that costs the families
     that need the host's devices today.  Not started.
 26. **A wrong clock and the restore logs** (from open question 20's
-    review, 2026-12-07; open).  bko-rescue names each restore log by the
+    review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's
     `restore-logs/`, `prune` keeps the 10 newest by name.  Under a dead
     clock (2000-01-01) the new log sorts first.  With 10 logs already
@@ -4873,7 +4873,7 @@ warnings in stick.rs's tests (26a79e4a).
     system.json alone (it holds no secret), and keep refusing headers
     there.
 32. **A stick that knows nothing of `bko-unchecked` or `layouts_since`**
-    (from the review of open questions 21 and 22, 2026-12-07; open).
+    (from the review of open questions 21 and 22, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).
     Open question 21's write-time check asks only whether the stick's
     bko-holt has `snapshot_layout`.  Every image built from 134286f up
     to 26a79e4a has it, but not open question 22: round-20261206 and the
@@ -4904,7 +4904,7 @@ warnings in stick.rs's tests (26a79e4a).
     offer's second line works for every machine, and a German desktop
     over a US console is caught.
 34. **Two start-up prompts in different layouts** (from the review of
-    RT10l, 2026-12-07; open).  One `boot_prompt` per machine can't say
+    RT10l, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).  One `boot_prompt` per machine can't say
     which passphrase takes which layout.  Debian with LUKS / (the
     initramfs asks, US with `KEYMAP=n`) and LUKS /home in crypttab
     (systemd-cryptsetup asks, in German) is one such machine.  Today the

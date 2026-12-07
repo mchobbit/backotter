@@ -8,12 +8,14 @@
 # Usage: ./make-bootstrap.sh [--arch amd64|arm64] DISTRO WORK_DIR
 #   e.g. ./make-bootstrap.sh alpine vms/alpine324
 #        ./make-bootstrap.sh --arch arm64 alpine vms/alpine324-arm64
+#        ./make-bootstrap.sh alpine325 vms/alpine325
 #
 #   DISTRO        guest name      /          installed from
 #   alpine        alpine324       XFS        Alpine 3.24's minirootfs (musl, OpenRC)
 #   alpine-uefi   alpine324-uefi  ext4       the same, for UEFI (below)
 #   alpine-lvm    alpine324-lvm   XFS        the same, for UEFI, / on LVM
 #   alpine-luks   alpine324-luks  ext4       the same, for UEFI, / on LVM on LUKS2
+#   alpine325     alpine325       XFS        alpine's guest from Alpine 3.25's minirootfs (BIOS only, below)
 #   void          void-musl       btrfs      Void's musl ROOTFS tarball (runit)
 #   chimera       chimera         XFS        Chimera Linux's full ROOTFS tarball (dinit)
 #   chimera-uefi  chimera-uefi    ext4       the same, for UEFI, / on LVM on LUKS2 (below)
@@ -107,6 +109,11 @@
 # bootstrap/common.sh partitions the disk; bootstrap/DISTRO.sh installs.
 # Run it with vm-run, and look inside it while it's off with vm-mount.
 #
+# alpine325: alpine324's guest (BIOS + MBR, GRUB, / on XFS) from Alpine
+# 3.25 (ALPINE325_VERSION; linux-lts 7.3, GRUB 2.16), its minirootfs
+# signed by the same key, apk's packages from v3.25.  amd64 BIOS only: no
+# -uefi, -lvm, -luks or arm64 variant of it.
+#
 # --arch arm64 (docs/design/arm64.md A5; DISTRO alpine only) builds
 # alpine324-arm64 on an aarch64 host (Bigfoot): alpine-uefi's disk (GPT, the
 # ESP at /boot/efi, swap, the rest /) with / on XFS as alpine324's, from
@@ -139,6 +146,7 @@ ARCH_ISO_CURRENT=2026.10.01
 ARCH_ISO_LINUX_6_12=2024.12.01         # linux 6.12.1: still has bcachefs
 
 ALPINE_VERSION=3.24.3
+ALPINE325_VERSION=3.25.0               # alpine325's (DISTRO alpine325)
 # Natanael Copa, who signs Alpine's releases (https://alpinelinux.org/downloads/)
 ALPINE_KEY=0482D84022F52DF1C4E7CD43293ACD0907D9495A
 VOID_DATE=20250202
@@ -182,7 +190,7 @@ die() { echo "make-bootstrap: $*" >&2; exit 1; }
 
 arch=amd64
 if [[ ${1:-} == --arch ]]; then arch=${2:-}; shift 2 || die "--arch takes amd64 or arm64"; fi
-[[ $# -eq 2 ]] || die "usage: $0 [--arch amd64|arm64] alpine|alpine-uefi|alpine-lvm|alpine-luks|void|chimera|chimera-uefi|gentoo|gentoo-systemd|artix-dinit|artix-s6|nixos|slackware|slackware-uefi|pclinuxos|pclinuxos-bios WORK_DIR"
+[[ $# -eq 2 ]] || die "usage: $0 [--arch amd64|arm64] alpine|alpine-uefi|alpine-lvm|alpine-luks|alpine325|void|chimera|chimera-uefi|gentoo|gentoo-systemd|artix-dinit|artix-s6|nixos|slackware|slackware-uefi|pclinuxos|pclinuxos-bios WORK_DIR"
 distro=$1
 case $arch in
     amd64) ;;
@@ -202,6 +210,9 @@ case $distro in
         layout=${distro#alpine-} name=alpine324-${distro#alpine-} script=alpine firmware=uefi
         if [[ $layout == lvm ]]; then root_fs=xfs; else root_fs=ext4; fi
         extra=("ALPINE_BRANCH=v${ALPINE_VERSION%.*}") ;;
+    alpine325) name=alpine325 root_fs=xfs script=alpine ALPINE_VERSION=$ALPINE325_VERSION
+        extra=("ALPINE_BRANCH=v${ALPINE_VERSION%.*}") ;;
+    alpine325-*) die "$distro: alpine325 is BIOS only (DISTRO alpine325); the UEFI, LVM and LUKS ones are Alpine 3.24's (alpine-uefi, alpine-lvm, alpine-luks)" ;;
     void) name=void-musl root_fs=btrfs ;;
     chimera) name=chimera root_fs=xfs ;;
     chimera-uefi) name=chimera-uefi root_fs=ext4 script=chimera firmware=uefi layout=luks-esp ;;

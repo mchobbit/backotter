@@ -52,6 +52,7 @@ shares() {
     mageia10-luks) echo mageia10 ;;         # its Live ISO is in mageia10's folder
     guix15-lvm|guix15-zfs) echo guix15 ;;   # built from guix15's installation ISO
     tinyhat64|tinyhat32) echo tinyhat ;;    # built from the tinyhat folder's written images
+    alpine325) echo alpine324 ;;            # built with alpine324's Arch ISO and keys
     esac
 }
 MODE=build
@@ -137,6 +138,11 @@ microos)    cmd=(asm $T/make-opensuse.sh microos 20261111 "$W") ;;
 # current snapshot's is served), on a new swtpm TPM; the packages as on the stick.
 aeon)       cmd=(asm $T/make-opensuse.sh aeon 20261111 "$W") ;;
 alpine324)  cmd=(asm $T/make-bootstrap.sh alpine "$W") ;;
+# alpine325: alpine324's from Alpine 3.25.0's minirootfs (pinned in
+# make-bootstrap.sh, checked against Alpine's key), with the Arch ISO taken
+# from alpine324's rebuild-inputs folder (shares()), the minirootfs
+# downloaded; apk's v3.25 packages as they are at the rebuild.
+alpine325)  cmd=(asm $T/make-bootstrap.sh alpine325 "$W") ;;
 void-musl)  cmd=(asm $T/make-bootstrap.sh void "$W") ;;
 # void-zbm: glibc Void on ZFS, booted by ZFSBootMenu; a root builder, its inputs
 # (Void's ROOTFS, ZBM's release EFI, zbm-kcl, all pinned in the builder) from

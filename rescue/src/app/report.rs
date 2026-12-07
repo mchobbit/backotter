@@ -22,7 +22,12 @@
 //!   writes a new one, as it does the restore logs.  Before it saves one,
 //!   it refuses when the save would leave the partition under
 //!   REPORT_ROOM_MIN free (holt-json.md's open question 17): the report
-//!   stays in RAM, and the screen says to copy old reports off.
+//!   stays in RAM, and the screen says to copy the other reports off.
+//! - A report whose stamp isn't later than every other pair on the stick
+//!   removes nothing (open question 20): a clock is wrong, this computer's
+//!   or the one that saved the later pair, and "newest" can't be told.
+//!   "Report saved" says so.  The floor still holds, so a pair stamped in
+//!   the future stops the removal until it is copied off.
 
 use std::ffi::OsString;
 use std::fs;
@@ -162,9 +167,9 @@ impl App {
 
     /// Copy the report `file` into `backotter/reports` on the config
     /// partition, if the room it leaves allows, then the reports beyond
-    /// the newest REPORTS_KEPT removed: its path there and how many older
-    /// reports went, or why not.
-    pub(crate) fn save_to_stick(&mut self, file: &Path) -> Result<(String, usize), String> {
+    /// the newest REPORTS_KEPT removed: its path there and what went, or
+    /// why not.
+    pub(crate) fn save_to_stick(&mut self, file: &Path) -> Result<(String, Pruned), String> {
         self.save_in(file, REPORTS, After::Reports)
     }
 
@@ -176,7 +181,7 @@ impl App {
         self.save_in(file, rel, After::Logs(keep)).map(|(p, _)| p)
     }
 
-    fn save_in(&mut self, file: &Path, rel: &str, after: After) -> Result<(String, usize), String> {
+    fn save_in(&mut self, file: &Path, rel: &str, after: After) -> Result<(String, Pruned), String> {
         if self.opts.dry_run && !DRY_RUN_TO_STICK {
             return Err(s::REPORT_DRY_RUN.to_string());
         }
@@ -203,7 +208,7 @@ impl App {
                 if let Some(k) = keep {
                     super::restore::prune(&dir, k);
                 }
-                0
+                Pruned::default()
             }),
             After::Reports => {
                 let room = self.sys.room(&mnt);
@@ -212,9 +217,9 @@ impl App {
         };
         let un = run(self, &umount);
         let _ = fs::remove_dir(&mnt);
-        let removed = copied?;
+        let pruned = copied?;
         un?;
-        Ok((format!("{rel}/{name}"), removed))
+        Ok((format!("{rel}/{name}"), pruned))
     }
 
     /// `r` or < Report >: make it, save it, say where.  None to go back to
@@ -236,11 +241,11 @@ impl App {
         if let Err(g) = self.make_report(ui, &path, false) {
             return (g != Go::Stay).then_some(g);
         }
-        let (first, mut removed) = split(self.save_to_stick(&path));
+        let (first, mut pruned) = split(self.save_to_stick(&path));
         let mut second: Option<Result<String, String>> = None;
         let mut second_path: Option<PathBuf> = None;
         loop {
-            let text = saved_text(&path, &first, second_path.as_deref().zip(second.as_ref()), removed);
+            let text = saved_text(&path, &first, second_path.as_deref().zip(second.as_ref()), &pruned);
             let mut m = Message::new(Chrome::ours(s::SCR_REPORT, s::REPORT_TITLE), Clean::text(&text, cap::PROBLEM));
             m.buttons = vec![Button::ok(), Button::other(s::BTN_VIEW, Some('v'), B_VIEW)];
             if second.is_none() {
@@ -272,7 +277,8 @@ impl App {
                         match self.make_report(ui, &p, true) {
                             Ok(()) => {
                                 let (r, n) = split(self.save_to_stick(&p));
-                                removed += n;
+                                pruned.removed += n.removed;
+                                pruned.clock = pruned.clock.or(n.clock);
                                 second = Some(r);
                                 second_path = Some(p);
                             }
@@ -313,12 +319,23 @@ impl App {
     }
 }
 
-/// A save's path, or why not, and how many older reports it removed.
-fn split(r: Result<(String, usize), String>) -> (Result<String, String>, usize) {
+/// A save's path, or why not, and what it removed.
+fn split(r: Result<(String, Pruned), String>) -> (Result<String, String>, Pruned) {
     match r {
         Ok((p, n)) => (Ok(p), n),
-        Err(e) => (Err(e), 0),
+        Err(e) => (Err(e), Pruned::default()),
     }
+}
+
+/// What a report's save did after its copy.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Pruned {
+    /// How many older pairs went.
+    pub removed: usize,
+    /// When the new report's stamp isn't later than every other pair's
+    /// (holt-json.md's open question 20): the new stamp and the latest
+    /// other, and nothing went.
+    pub clock: Option<(String, String)>,
 }
 
 /// What a save does after its copy.
@@ -343,16 +360,39 @@ fn report_stamp(name: &str) -> Option<&str> {
 /// The reports in FILES (each name and size in `backotter/reports`) that
 /// go once NAME is written: every one whose stamp isn't NAME's or among
 /// the newest REPORTS_KEPT - 1 others, by name (a UTC timestamp).  NAME's
-/// own pair always stays, even when the clock made its stamp older than
-/// the others'.  Files that aren't reports stay.
-fn reports_to_remove(files: &[(String, u64)], name: &str) -> Vec<String> {
+/// own pair always stays.  Files that aren't reports stay.
+///
+/// When another pair's stamp is later than NAME's, none go, and
+/// the latest other stamp comes back (holt-json.md's open question 20): a
+/// clock is wrong, this computer's or the one that saved that pair, so
+/// "newest" can't be told.  Stamps come from the clocks alone (FAT's file
+/// times too), so no other order is safe.  A default taken: this holds
+/// however few pairs there are, so "Report saved" says the clock looks
+/// wrong even when nothing would have gone.
+fn reports_to_remove(files: &[(String, u64)], name: &str) -> (Vec<String>, Option<String>) {
     let new = report_stamp(name);
     let mut stamps: Vec<&str> = files.iter().filter_map(|(n, _)| report_stamp(n)).filter(|st| Some(*st) != new).collect();
     stamps.sort_unstable();
     stamps.dedup();
+    if let (Some(n), Some(latest)) = (new, stamps.last()) {
+        // Fixed-width digits: by name is by time.  NAME's own stamp isn't
+        // among the others, so one as late is never there.
+        if *latest > n {
+            return (Vec::new(), Some((*latest).to_string()));
+        }
+    }
     let others = REPORTS_KEPT.saturating_sub(usize::from(new.is_some()));
     let gone = &stamps[..stamps.len().saturating_sub(others)];
-    files.iter().filter(|(n, _)| report_stamp(n).is_some_and(|st| gone.contains(&st))).map(|(n, _)| n.clone()).collect()
+    (files.iter().filter(|(n, _)| report_stamp(n).is_some_and(|st| gone.contains(&st))).map(|(n, _)| n.clone()).collect(), None)
+}
+
+/// A stamp (`YYYYMMDD-HHMMSS`, checked by report_stamp) as the screen says
+/// it: `YYYY-MM-DD HH:MM:SS`.
+fn stamp_words(st: &str) -> String {
+    match (st.get(..4), st.get(4..6), st.get(6..8), st.get(9..11), st.get(11..13), st.get(13..15)) {
+        (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) => format!("{y}-{mo}-{d} {h}:{mi}:{se}"),
+        _ => st.to_string(),
+    }
 }
 
 /// N bytes in MiB to a tenth, rounded down (UP false) or up, as bko-holt's
@@ -371,8 +411,8 @@ fn mib(n: u128, up: bool) -> String {
 /// save is the copy and the removal after it: the room it leaves counts
 /// the files it removes, and it must fit beside them first.  Each file
 /// and folder takes whole clusters.  Why not, in words: they name the
-/// older reports to copy off only when there are some (OLDER).
-fn report_room(files: Option<&[(String, u64)]>, remove: &[String], len: u64, free: u64, cluster: u64, older: bool) -> Result<(), String> {
+/// other reports to copy off only when there are some (OTHERS).
+fn report_room(files: Option<&[(String, u64)]>, remove: &[String], len: u64, free: u64, cluster: u64, others: bool) -> Result<(), String> {
     if len > REPORT_MAX {
         return Err(s::report_too_big(&mib(len.into(), true), &mib(REPORT_MAX.into(), false)));
     }
@@ -383,10 +423,10 @@ fn report_room(files: Option<&[(String, u64)]>, remove: &[String], len: u64, fre
     let free = u128::from(free);
     let min = u128::from(REPORT_ROOM_MIN);
     if free < new {
-        return Err(s::report_no_room(&mib(new, true), &mib(free, false), older));
+        return Err(s::report_no_room(&mib(new, true), &mib(free, false), others));
     }
     if free - new + freed < min {
-        return Err(s::report_short(&mib(free - new + freed, false), &mib(min, true), older));
+        return Err(s::report_short(&mib(free - new + freed, false), &mib(min, true), others));
     }
     Ok(())
 }
@@ -413,23 +453,25 @@ fn list_files(dir: &Path) -> std::io::Result<Option<Vec<(String, u64)>>> {
 /// Save the report FILE as NAME in DIR (the partition's
 /// `backotter/reports`, mounted), with ROOM the partition's (free, cluster)
 /// as statvfs gives it: refused when its room is short, then copied, then
-/// the older reports removed and DIR synced.  How many older reports
-/// (pairs) went.  When the room can't be read, the copy goes ahead, as it
+/// the older reports removed and DIR synced.  What went: how many older
+/// reports (pairs), or none when the stamps say a clock is wrong
+/// (reports_to_remove).  When the room can't be read, the copy goes ahead, as it
 /// did before the check (a default taken: refusing would keep every
 /// report off the stick where statvfs fails); a copy the partition can't
 /// take still fails.  So does a folder that can't be listed: the copy
 /// goes ahead unchecked, and nothing is removed.
-fn save_report(file: &Path, dir: &Path, name: &str, room: Option<(u64, u64)>) -> Result<usize, String> {
+fn save_report(file: &Path, dir: &Path, name: &str, room: Option<(u64, u64)>) -> Result<Pruned, String> {
     let len = fs::metadata(file).map_err(|e| e.to_string())?.len();
     let (room, files) = match list_files(dir) {
         Ok(files) => (room, files),
         Err(_) => (None, Some(Vec::new())),
     };
-    let remove = reports_to_remove(files.as_deref().unwrap_or(&[]), name);
+    // Under a wrong clock nothing goes, so the floor counts nothing freed.
+    let (remove, latest) = reports_to_remove(files.as_deref().unwrap_or(&[]), name);
     if let Some((free, cluster)) = room {
         let new = report_stamp(name);
-        let older = files.as_deref().unwrap_or(&[]).iter().filter_map(|(n, _)| report_stamp(n)).any(|st| Some(st) != new);
-        report_room(files.as_deref(), &remove, len, free, cluster, older)?;
+        let others = files.as_deref().unwrap_or(&[]).iter().filter_map(|(n, _)| report_stamp(n)).any(|st| Some(st) != new);
+        report_room(files.as_deref(), &remove, len, free, cluster, others)?;
     }
     copy_in(file, dir, name).map_err(|e| e.to_string())?;
     let mut pairs: Vec<&str> = remove.iter().filter_map(|n| report_stamp(n)).collect();
@@ -443,12 +485,14 @@ fn save_report(file: &Path, dir: &Path, name: &str, room: Option<(u64, u64)>) ->
             let _ = d.sync_all();
         }
     }
-    Ok(pairs.len())
+    let clock = latest.map(|l| (report_stamp(name).unwrap_or_default().to_string(), l));
+    Ok(Pruned { removed: pairs.len(), clock })
 }
 
-/// "Report saved"'s text: where each is, and what to do with it; REMOVED
-/// older reports went to make way.
-fn saved_text(path: &Path, first: &Result<String, String>, second: Option<(&Path, &Result<String, String>)>, removed: usize) -> String {
+/// "Report saved"'s text: where each is, and what to do with it; PRUNED
+/// says how many older reports went to make way, or that none did as a
+/// clock looks wrong.
+fn saved_text(path: &Path, first: &Result<String, String>, second: Option<(&Path, &Result<String, String>)>, pruned: &Pruned) -> String {
     let where_ = |p: &Path, r: &Result<String, String>| match r {
         Ok(on) => on.clone(),
         Err(_) => p.display().to_string(),
@@ -478,9 +522,13 @@ fn saved_text(path: &Path, first: &Result<String, String>, second: Option<(&Path
             t
         }
     };
-    if removed > 0 {
+    if let Some((new, latest)) = &pruned.clock {
         t.push('\n');
-        t.push_str(&s::reports_removed(removed));
+        t.push_str(&s::reports_clock(&stamp_words(new), &stamp_words(latest)));
+    }
+    if pruned.removed > 0 {
+        t.push('\n');
+        t.push_str(&s::reports_removed(pruned.removed));
     }
     t.push_str("\n\n");
     if second.is_some() {
@@ -543,18 +591,44 @@ mod tests {
         let pair = |d: u32| [format!("bko-report-202611{d:02}-090000.txt"), format!("bko-report-202611{d:02}-090000-UNREDACTED.txt")];
         let mut v: Vec<(String, u64)> = (1..=5).flat_map(pair).map(|n| (n, 10)).collect();
         v.push(("README.txt".into(), 10));
+        let gone = |v: &[(String, u64)], name: &str| {
+            let (r, clock) = reports_to_remove(v, name);
+            assert_eq!(clock, None, "{name}");
+            r
+        };
         // Five pairs and a sixth: the oldest pair goes, both of its files.
-        assert_eq!(reports_to_remove(&v, "bko-report-20261123-142630.txt"), pair(1));
+        assert_eq!(gone(&v, "bko-report-20261123-142630.txt"), pair(1));
         // The sixth's twin joins its pair: the same go.
-        assert_eq!(reports_to_remove(&v, "bko-report-20261123-142630-UNREDACTED.txt"), pair(1));
-        // Already among them (its twin saved first): nothing goes.
-        assert!(reports_to_remove(&v, "bko-report-20261105-090000-UNREDACTED.txt").is_empty());
-        // A clock that makes the new one the oldest: it stays all the same.
-        assert_eq!(reports_to_remove(&v, "bko-report-19700101-000000.txt"), pair(1));
+        assert_eq!(gone(&v, "bko-report-20261123-142630-UNREDACTED.txt"), pair(1));
         // Fewer than five: none go; many: all but the four newest.
-        assert!(reports_to_remove(&v[..6], "bko-report-20261123-142630.txt").is_empty());
+        assert!(gone(&v[..6], "bko-report-20261123-142630.txt").is_empty());
         let many: Vec<(String, u64)> = (1..=9).flat_map(pair).map(|n| (n, 10)).collect();
-        assert_eq!(reports_to_remove(&many, "bko-report-20261123-142630.txt").len(), 10);
+        assert_eq!(gone(&many, "bko-report-20261123-142630.txt").len(), 10);
+    }
+
+    #[test]
+    fn a_wrong_clock_removes_nothing() {
+        let pair = |d: u32| [format!("bko-report-202611{d:02}-090000.txt"), format!("bko-report-202611{d:02}-090000-UNREDACTED.txt")];
+        let v: Vec<(String, u64)> = (1..=5).flat_map(pair).map(|n| (n, 10)).collect();
+        let latest = Some("20261105-090000".to_string());
+        // A dead clock makes the new one the oldest: nothing goes.
+        assert_eq!(reports_to_remove(&v, "bko-report-20000101-000000.txt"), (vec![], latest.clone()));
+        // One between the others: nothing goes either.
+        assert_eq!(reports_to_remove(&v, "bko-report-20261103-120000.txt"), (vec![], latest.clone()));
+        // A twin of one there (its own pair isn't counted), with the
+        // others later: nothing goes.
+        assert_eq!(reports_to_remove(&v, "bko-report-20261101-090000-UNREDACTED.txt"), (vec![], latest.clone()));
+        // ...and with fewer than five pairs, the clock is still said.
+        assert_eq!(reports_to_remove(&v[..2], "bko-report-20000101-000000.txt"), (vec![], Some("20261101-090000".to_string())));
+        // A pair from the future stops the removal for every later save...
+        let mut fut = v.clone();
+        fut.extend(pair(1).map(|n| (n.replace("202611", "209901"), 10)));
+        assert_eq!(reports_to_remove(&fut, "bko-report-20261123-142630.txt"), (vec![], Some("20990101-090000".to_string())));
+        // ...until it is copied off: then the oldest go again.
+        assert_eq!(reports_to_remove(&v, "bko-report-20261123-142630.txt"), (pair(1).to_vec(), None));
+        // Newer than all, by a second: the plain rule.
+        assert_eq!(reports_to_remove(&v, "bko-report-20261105-090001.txt"), (pair(1).to_vec(), None));
+        assert_eq!(stamp_words("20990101-090000"), "2099-01-01 09:00:00");
     }
 
     #[test]
@@ -591,19 +665,52 @@ mod tests {
         }
         let src = d.join("new.txt");
         fs::write(&src, b"new\n").unwrap();
+        let went = |n| Ok(Pruned { removed: n, clock: None });
         // Refused: nothing written, nothing removed.
         assert!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN - 1, 4096))).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
-        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN + 4096, 4096))), Ok(1));
+        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN + 4096, 4096))), went(1));
         assert!(!dir.join("bko-report-20261101-090000.txt").exists() && dir.join("bko-report-20261123-142630.txt").is_file());
         // Its twin: nothing more goes; a room unread doesn't stop it.
-        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", None), Ok(0));
+        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", None), went(0));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
         // A first report makes the folder.
         let fresh = d.join("fresh/reports");
         fs::create_dir_all(d.join("fresh")).unwrap();
-        assert_eq!(save_report(&src, &fresh, "bko-report-20261123-142630.txt", Some((u64::MAX, 4096))), Ok(0));
+        assert_eq!(save_report(&src, &fresh, "bko-report-20261123-142630.txt", Some((u64::MAX, 4096))), went(0));
         assert!(fresh.join("bko-report-20261123-142630.txt").is_file());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_clock_keeps_every_report_and_the_floor() {
+        let d = std::env::temp_dir().join(format!("bko-rescue-report-clock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let dir = d.join("reports");
+        fs::create_dir_all(&dir).unwrap();
+        for day in 1..=5 {
+            fs::write(dir.join(format!("bko-report-202611{day:02}-090000.txt")), b"old\n").unwrap();
+        }
+        fs::write(dir.join("bko-report-20990101-000000.txt"), b"future\n").unwrap();
+        let src = d.join("new.txt");
+        fs::write(&src, b"new\n").unwrap();
+        let clock = |new: &str| Ok(Pruned { removed: 0, clock: Some((new.to_string(), "20990101-000000".to_string())) });
+        // A cluster short of the copy and the floor: enough under a right
+        // clock (two pairs would be freed), not under this one (none is).
+        let tight = Some((REPORT_ROOM_MIN + 4096 - 1, 4096));
+        let e = save_report(&src, &dir, "bko-report-20261123-142630.txt", tight).unwrap_err();
+        assert!(e.contains("the restore logs need 22.0 MiB there") && e.contains("copy the other reports in backotter/reports off the stick"), "{e}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
+        // With room: saved, and nothing removed, the future pair too.
+        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN + 4096, 4096))), clock("20261123-142630"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 7);
+        // Its twin: the same.
+        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", None), clock("20261123-142630"));
+        // The future pair copied off: the next save removes the oldest
+        // pairs again, down to five (the 1st, 2nd and 3rd).
+        fs::remove_file(dir.join("bko-report-20990101-000000.txt")).unwrap();
+        assert_eq!(save_report(&src, &dir, "bko-report-20261124-080000.txt", None), Ok(Pruned { removed: 2, clock: None }));
+        assert!(!dir.join("bko-report-20261102-090000.txt").exists() && dir.join("bko-report-20261103-090000.txt").exists());
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -619,18 +726,18 @@ mod tests {
         // No reports there, only notes: the words name other files.
         fs::write(dir.join("notes.txt"), b"x").unwrap();
         let e = save_report(&src, &dir, "bko-report-20261123-142630.txt", short).unwrap_err();
-        assert!(e.contains("copy files you don't need off the stick's BACKOTTER partition") && !e.contains("older reports"), "{e}");
+        assert!(e.contains("copy files you don't need off the stick's BACKOTTER partition") && !e.contains("other reports"), "{e}");
         assert!(e.contains("and the restore logs need 22.0 MiB there."), "{e}");
         // Its own twin is no older report.
         fs::write(dir.join("bko-report-20261123-142630.txt"), b"x").unwrap();
         let e = save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", short).unwrap_err();
-        assert!(!e.contains("older reports"), "{e}");
+        assert!(!e.contains("other reports"), "{e}");
         // An older one: named.
         fs::write(dir.join("bko-report-20261101-090000.txt"), b"x").unwrap();
         let e = save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", short).unwrap_err();
-        assert!(e.contains("copy the older reports in backotter/reports off the stick"), "{e}");
+        assert!(e.contains("copy the other reports in backotter/reports off the stick"), "{e}");
         let e = save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", Some((1, 4096))).unwrap_err();
-        assert!(e.starts_with("it needs 0.1 MiB") && e.contains("older reports"), "{e}");
+        assert!(e.starts_with("it needs 0.1 MiB") && e.contains("other reports"), "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -654,7 +761,7 @@ mod tests {
         let r = save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((1, 4096)));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         if unlisted {
-            assert_eq!(r, Ok(0));
+            assert_eq!(r, Ok(Pruned::default()));
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 7);
         }
         fs::remove_dir_all(&d).unwrap();
@@ -679,13 +786,19 @@ mod tests {
         let p = Path::new("/run/bko-rescue/reports/bko-report-20261123-142630.txt");
         let p2 = Path::new("/run/bko-rescue/reports/bko-report-20261123-142630-UNREDACTED.txt");
         let (room, big): (Result<String, String>, Result<String, String>) = (Err("no room".into()), Err("too big".into()));
-        let t = saved_text(p, &room, Some((p2, &big)), 0);
+        let none = Pruned::default();
+        let t = saved_text(p, &room, Some((p2, &big)), &none);
         assert!(t.contains(&s::report_why_ram_each("no room", "too big")), "{t}");
-        let t = saved_text(p, &room, Some((p2, &room)), 0);
+        let t = saved_text(p, &room, Some((p2, &room)), &none);
         assert!(t.contains(&s::report_why_ram("no room")) && !t.contains("UNREDACTED one couldn't"), "{t}");
         let ok: Result<String, String> = Ok("backotter/reports/x.txt".into());
-        assert!(saved_text(p, &ok, Some((p2, &big)), 0).contains(&s::report_why_ram("too big")));
-        assert!(saved_text(p, &room, Some((p2, &ok)), 0).contains(&s::report_why_ram("no room")));
+        assert!(saved_text(p, &ok, Some((p2, &big)), &none).contains(&s::report_why_ram("too big")));
+        assert!(saved_text(p, &room, Some((p2, &ok)), &none).contains(&s::report_why_ram("no room")));
+        // The clock's words, once for both, with the stamps as times.
+        let clock = Pruned { removed: 0, clock: Some(("20000101-001000".into(), "20261123-142630".into())) };
+        let t = saved_text(p, &ok, Some((p2, &ok)), &clock);
+        assert_eq!(t.matches("a clock looks wrong").count(), 1, "{t}");
+        assert!(t.contains(&s::reports_clock("2000-01-01 00:10:00", "2026-11-23 14:26:30")) && !t.contains("were removed"), "{t}");
     }
 
     #[test]

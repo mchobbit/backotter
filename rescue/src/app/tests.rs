@@ -1003,6 +1003,32 @@ fn a_report_keeps_the_five_newest_pairs() {
 }
 
 #[test]
+fn a_report_under_a_wrong_clock_removes_nothing() {
+    // A report stamped 2099 (a clock set ahead) and six real pairs: the new
+    // one (2026-11-23) isn't the latest, so none go (holt-json.md's open
+    // question 20).
+    let mut t = tt("stick-three", "mismatch");
+    let mut old: Vec<String> = (1..=6).map(|d| format!("bko-report-202611{d:02}-090000.txt")).collect();
+    old.push("bko-report-20990101-000000.txt".into());
+    old.push("bko-report-20990101-000000-UNREDACTED.txt".into());
+    let names: Vec<&str> = old.iter().map(String::as_str).collect();
+    reports_on_stick(&t, &names);
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, B(B_REPORT), P, Reply::Ok, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let on = t.base.0.join("stick/backotter/reports");
+    let mut left: Vec<String> = fs::read_dir(&on).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    old.push("bko-report-20261123-142630.txt".into());
+    old.sort();
+    assert_eq!(left, old);
+    let saved = ui.flat("Report saved", 0);
+    assert!(saved.contains("backotter/reports/bko-report-20261123-142630.txt") && saved.contains("stamped 2099-01-01 00:00:00 UTC, later than this one (2026-11-23 14:26:30)") && saved.contains("So the older reports stayed"), "{saved}");
+    assert!(!saved.contains("were removed") && !saved.contains("was removed"), "{saved}");
+    ui.golden("Report saved", 0, "report-saved-clock");
+}
+
+#[test]
 fn a_report_that_would_leave_under_22_mib_stays_in_ram() {
     // The report (25 bytes) and the folder it makes take a 4 KiB cluster
     // each: 22 MiB and two clusters free saves it, a byte less doesn't.

@@ -1143,20 +1143,28 @@ pub fn report_why_ram(why: &str) -> String {
 pub fn report_too_big(size: &str, cap: &str) -> String {
     format!("it is {size}, over the {cap} the stick takes for one file")
 }
-/// What makes room for a report: the older reports, when there are some
-/// (OLDER), else whatever else is on the partition.
-fn report_room_way(older: bool) -> &'static str {
-    if older {
-        "To make room, copy the older reports in backotter/reports off the stick on another computer, then remove them there"
+/// What makes room for a report: the other reports, when there are some
+/// (OTHERS), else whatever else is on the partition.  "Other", not
+/// "older": under a wrong clock they may be stamped later (holt-json.md's
+/// open question 20).
+fn report_room_way(others: bool) -> &'static str {
+    if others {
+        "To make room, copy the other reports in backotter/reports off the stick on another computer, then remove them there"
     } else {
         "To make room, copy files you don't need off the stick's BACKOTTER partition on another computer, then remove them there"
     }
 }
-pub fn report_no_room(need: &str, free: &str, older: bool) -> String {
-    format!("it needs {need}, and the stick's BACKOTTER partition has {free} free.  {}", report_room_way(older))
+pub fn report_no_room(need: &str, free: &str, others: bool) -> String {
+    format!("it needs {need}, and the stick's BACKOTTER partition has {free} free.  {}", report_room_way(others))
 }
-pub fn report_short(after: &str, min: &str, older: bool) -> String {
-    format!("it would leave the stick's BACKOTTER partition {after} free, and the restore logs need {min} there.  {}", report_room_way(older))
+pub fn report_short(after: &str, min: &str, others: bool) -> String {
+    format!("it would leave the stick's BACKOTTER partition {after} free, and the restore logs need {min} there.  {}", report_room_way(others))
+}
+/// When the new report's stamp isn't later than every other on the stick
+/// (holt-json.md's open question 20): NEW and LATEST in UTC, as
+/// `YYYY-MM-DD HH:MM:SS`.
+pub fn reports_clock(new: &str, latest: &str) -> String {
+    format!("A report on the stick is stamped {latest} UTC, later than this one ({new}), so a clock looks wrong: this computer's, or the one that saved that report.  So the older reports stayed.  Copy reports off the stick on another computer before it fills.")
 }
 /// Why neither report was saved, when the two reasons differ.
 pub fn report_why_ram_each(first: &str, second: &str) -> String {

@@ -1199,8 +1199,10 @@ pub const LOGS_KEPT: u64 = 10;
 /// holt-json.md's open question 17): it keeps the REPORTS_KEPT newest in
 /// `backotter/reports`, each with its `-UNREDACTED` twin as one pair, each
 /// file at most REPORT_MAX, and refuses a save that would leave the
-/// partition under (LOGS_KEPT + 1) x LOG_MAX free.  So reports never take
-/// the room a machine's logs need, and room_check keeps no room for
+/// partition under (LOGS_KEPT + 1) x LOG_MAX free.  A save whose stamp
+/// isn't later than every other pair's removes none (a wrong clock: open
+/// question 20), so there may be more pairs than that.  So reports never
+/// take the room a machine's logs need, and room_check keeps no room for
 /// reports to come: those it finds are in `free` already, and its words
 /// say how much copying them off would give back.
 pub const REPORTS_KEPT: u64 = 5;
@@ -1232,8 +1234,9 @@ pub struct Room {
     /// remove them only then.
     pub others: bool,
     /// The size of each of bko-rescue's bug reports in `backotter/reports`
-    /// (`bko-report-*.txt`, at most REPORTS_KEPT pairs): the words say to
-    /// copy them off only when there are some, and how much room they take.
+    /// (`bko-report-*.txt`, REPORTS_KEPT pairs, or more under a wrong
+    /// clock): the words say to copy them off only when there are some,
+    /// and how much room they take.
     pub reports: Vec<u64>,
 }
 

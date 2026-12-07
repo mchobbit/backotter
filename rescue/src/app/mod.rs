@@ -67,6 +67,10 @@ use time::Zone;
 /// `bko-holt-api`).
 pub const FIT_FEATURE: &str = "fit_per_disk";
 
+/// The api feature that says `stick --json` passes each machine's
+/// `layouts_since` on (holt-json.md's open question 32).
+pub const SINCE_FEATURE: &str = "layouts_since";
+
 /// The api document's schema this reads, and the documents it needs.
 pub const API_SCHEMA: u64 = 1;
 pub const NEEDS: &[(&str, u64)] = &[("stick", 1), ("recovery", 1), ("stick_copy", layout::COPY_SCHEMA), ("plan", plan::PLAN_SCHEMA), ("status", plan::STATUS_SCHEMA)];
@@ -298,6 +302,12 @@ pub struct App {
     /// SRC=PCT|fill`, which every size change here passes.  Without it
     /// the size screens say "not on this stick" instead of failing.
     pub(crate) fit_per_disk: bool,
+    /// Its api document lists `layouts_since` (open question 32): its
+    /// `stick --json` passes each machine's `layouts_since` on.  Without
+    /// it, a machine's row has none whatever its system.json says, so the
+    /// stick's copy for a backup that holds no layout says it can't tell
+    /// whether the backup's check failed.
+    pub(crate) holt_since: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
     /// Files a bug report attaches (a failed run's events).
@@ -365,6 +375,7 @@ impl App {
             run_dir: None,
             snapshot_layouts: false,
             fit_per_disk: false,
+            holt_since: false,
             restore: None,
             attach: Vec::new(),
         }
@@ -488,6 +499,7 @@ impl App {
                 self.run_dir = a.run_dir;
                 self.snapshot_layouts = a.snapshot_layouts;
                 self.fit_per_disk = a.fit_per_disk;
+                self.holt_since = a.holt_since;
             }
             Err(why) => return self.holt_problem(ui, why),
         }
@@ -1719,6 +1731,8 @@ pub(crate) struct Api {
     pub snapshot_layouts: bool,
     /// Its `features` list `fit_per_disk`: `--fit SRC=PCT|fill` (RT10n).
     pub fit_per_disk: bool,
+    /// Its `features` list `layouts_since` (open question 32).
+    pub holt_since: bool,
 }
 
 /// `--version --json`: its version, its RUN_DIR and what of the later
@@ -1746,8 +1760,9 @@ pub(crate) fn api(x: &Output, dry_run: bool) -> Result<Api, String> {
     let run_dir = v.get_str("run_dir").filter(|d| d.starts_with('/') && !d.split('/').any(|c| c == "..")).map(PathBuf::from);
     let version = v.get_str("version").map(str::to_string).ok_or_else(|| s::holt_says("no version"))?;
     let snapshot_layouts = v.at(&["documents", "snapshot_layout"]).and_then(Value::as_array).is_some_and(|a| a.iter().any(|n| n.as_u64() == Some(layout::SNAP_SCHEMA)));
-    let fit_per_disk = v.get("features").and_then(Value::as_array).is_some_and(|a| a.iter().any(|f| f.as_str() == Some(FIT_FEATURE)));
-    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk })
+    let has = |name: &str| v.get("features").and_then(Value::as_array).is_some_and(|a| a.iter().any(|f| f.as_str() == Some(name)));
+    let (fit_per_disk, holt_since) = (has(FIT_FEATURE), has(SINCE_FEATURE));
+    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, holt_since })
 }
 
 /// The recovery document's verdict, in words.

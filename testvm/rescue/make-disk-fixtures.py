@@ -1085,6 +1085,44 @@ def newest_unchecked():
                 f.write("\n")
 
 
+def lovelace_nosince():
+    """app-lovelace-nosince: app-lovelace-unchecked's bko-holt as it was
+    recorded, before open question 32: it lists snapshot_layout but not
+    layouts_since (round-20261206's, the mybig512 rescue disk's), so its
+    stick --json drops each machine's layouts_since.  With ../rustic/lovelace
+    (no tags), a backup that holds no layout of its own is planned from the
+    stick's copy, and Disks says it can't tell whether that backup's check
+    failed.  Made before since_feature() adds layouts_since to the others."""
+    scen = "app-lovelace-nosince"
+    if os.path.exists(os.path.join(SC, scen)):
+        shutil.rmtree(os.path.join(SC, scen))
+    shutil.copytree(os.path.join(SC, "app-lovelace-unchecked"), os.path.join(SC, scen))
+    with open(os.path.join(SC, scen, "01-version", "stdout")) as f:
+        assert "layouts_since" not in f.read()
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: app-lovelace-unchecked's bko-holt as recorded, its api\n"
+                "listing snapshot_layout but not layouts_since (from before holt-json.md's open question 32), so a\n"
+                "backup that holds no layout of its own is planned from the stick's copy, and Disks says it can't\n"
+                "tell whether that backup's check failed.  With ../../rustic/lovelace.\n")
+
+
+def since_feature():
+    """The api document of every app-lovelace* scenario whose bko-holt asks
+    each snapshot for its own layout lists layouts_since: today's bko-holt
+    passes each machine's layouts_since on (holt-json.md's open question
+    32), and the recorded documents are from before it.  Not
+    app-lovelace-nosince, which is from before on purpose."""
+    for scen in sorted(os.listdir(SC)):
+        p = os.path.join(SC, scen, "01-version", "stdout")
+        if not scen.startswith("app-lovelace") or scen == "app-lovelace-nosince" or not os.path.exists(p):
+            continue
+        t = open(p).read()
+        if '"snapshot_layout":[' in t and "layouts_since" not in t:
+            t = t.replace('"features":[', '"features":["layouts_since",', 1)
+            with open(p, "w") as f:
+                f.write(t)
+
+
 def plan_changed(doc):
     doc["problems"].append({"code": "plan_changed", "text": "--expect-plan %s: this run's plan is %s: a command or a disk's identity changed since the plan was reviewed" % (sha(1), sha(2)),
                             "expected": sha(1), "got": sha(2), "targets": None})
@@ -1206,6 +1244,8 @@ if __name__ == "__main__":
     lovelace_luks()
     lovelace_luks_older()
     lovelace_unchecked()
+    lovelace_nosince()
+    since_feature()
     newest_unchecked()
     rec_again()
     restores()

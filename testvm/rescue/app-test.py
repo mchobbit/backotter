@@ -583,6 +583,30 @@ def test_disks_unchecked():
     check(not [c for c in calls if c["argv"][:1] == ["load"]], "unchecked: nothing planned")
 
 
+def test_disks_nosince():
+    """A stick whose bko-holt doesn't list layouts_since (holt-json.md's
+    open question 32): the newest backup holds no layout of its own, so
+    the stick's copy is used, as before, but Disks says it can't tell
+    whether that backup's check failed."""
+    r = Run("disks-nosince", holt="app-lovelace-nosince", fake_mount=True)
+    d = r.d
+    to_password(r)
+    password(r, PASSWORD, "Which backup?")
+    d.keys("Enter")
+    d.wait("Where each disk goes")
+    check(r.says("the stick's copy is used, written") and r.says("can't say when this machine's backups began to keep one"),
+          "nosince: Disks says it can't tell")
+    check(not r.says("it was made before backups kept one"), "nosince: not that it is from before")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = r.secrets_checked(None)
+    own = [c for c in calls if c["argv"][:1] == ["snapshot-layout"]]
+    copies = [c for c in calls if c["argv"][:2] == ["stick", "--copy"]]
+    check(len(own) == 1 and len(copies) == 1 and calls.index(own[0]) < calls.index(copies[0]),
+          "nosince: the backup's own asked, then the stick's copy (%s)" % [c["argv"][:2] for c in calls])
+    check([c for c in calls if c["argv"][:1] == ["load"]] != [], "nosince: planned from the stick's copy")
+
+
 def snapshot_none_row(r, keep):
     """Snapshot with the newest tagged bko-unchecked (open question 28):
     the first row chooses nothing and has the focus; Enter there says so
@@ -862,7 +886,7 @@ def test_restore_plain():
 
 
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
-         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked,
+         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
          test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
          test_restore_to_done, test_restore_dry_run, test_restore_fail_help_try_again, test_restore_stop, test_restore_plain]
 

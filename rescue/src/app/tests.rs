@@ -2866,8 +2866,18 @@ fn go_on_after_a_close_opens_first() {
 }
 
 /// stick-three's api document as a bko-holt that writes
-/// `bko-holt-snapshot-layout` (open question 15) says it.
+/// `bko-holt-snapshot-layout` (open question 15) and passes `layouts_since`
+/// on (open question 32) says it.
 fn version_with_snapshot_layouts() -> String {
+    let v = version_without_since();
+    assert!(!v.contains("layouts_since"), "recorded before open question 32");
+    v.replacen("\"features\":[", "\"features\":[\"layouts_since\",", 1)
+}
+
+/// The same, from a bko-holt that doesn't list `layouts_since` (from
+/// 134286f up to open question 32: round-20261206, the mybig512 rescue
+/// disk).
+fn version_without_since() -> String {
     let v = String::from_utf8(fixture("scenarios/stick-three/01-version/stdout")).unwrap();
     assert!(!v.contains("snapshot_layout"), "recorded before open question 15");
     v.replace("\"stick_copy\":[1],", "\"stick_copy\":[1],\"luks_headers\":[1],\"snapshot_layout\":[1],")
@@ -2961,7 +2971,8 @@ fn a_backup_without_its_own_layout_uses_the_sticks() {
     assert!(ran(&t).iter().any(|l| l.contains("bko-holt load")), "{:#?}", ran(&t));
     // Disks says the stick's copy is used, and when it was written.
     let d = ui.flat("Where each disk goes", 0);
-    assert!(d.contains("This backup holds no disk layout of its own") && d.contains("the stick's copy is used, written"), "{d}");
+    assert!(d.contains("This backup holds no disk layout of its own (it was made before backups kept one): the stick's copy is used, written"), "{d}");
+    assert!(t.app.holt_since && !d.contains("may be one whose check failed"), "{d}");
     // Neither holds one (stick-three's recorded no_layout): a newer backup
     // does, and the words say so.
     let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
@@ -3155,6 +3166,42 @@ fn a_backup_since_layouts_since_must_hold_its_own() {
     t.app.run(&mut ui);
     let p = ui.flat("Problem: this backup's layout is missing", 0);
     assert!(p.contains("since a time this stick can't read"), "{p}");
+}
+
+#[test]
+fn a_bko_holt_without_layouts_since_says_it_cant_tell() {
+    // Open question 32: a stick's bko-holt that doesn't list layouts_since
+    // drops the time, so a backup that holds no layout may be one whose
+    // check failed.  The stick's copy is still used (as before), and Disks
+    // says it can't tell.  A row that has a time anyway (a bko-holt from
+    // 26a79e4a, which passes it on unlisted) is judged by it as ever.
+    let run = |stick: Option<String>, snap: usize| {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.disks = "app-lovelace".into();
+            f.version = Some(version_without_since());
+            f.copy = Some((0, copy_with_headers(0)));
+            f.snaplayout = Some(SnapAns::Says(1, NO_SYSTEM_JSON.into()));
+            f.stick = stick;
+        });
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(snap), P, P, Reply::Quit]]));
+        t.app.run(&mut ui);
+        (t, ui)
+    };
+    let (t, ui) = run(None, 0);
+    assert!(!t.app.holt_since && t.app.snapshot_layouts);
+    assert!(t.app.layout.is_some() && !t.app.layout_own && t.app.layout_none_in_backup);
+    assert!(ran(&t).iter().any(|l| l.contains("bko-holt load")), "{:#?}", ran(&t));
+    let d = ui.flat("Where each disk goes", 0);
+    assert!(d.contains("This backup holds no disk layout of its own: the stick's copy is used, written"), "{d}");
+    assert!(d.contains("This stick's bko-holt can't say when this machine's backups began to keep one, so this backup may be one whose check failed"), "{d}");
+    assert!(!d.contains("it was made before backups kept one"), "{d}");
+    // A time in the row: before it, the stick's copy with the usual words;
+    // since it, the problem screen.
+    let (t, ui) = run(Some(stick_since("2026-11-21T00:00:00Z")), 2);
+    let d = ui.flat("Where each disk goes", 0);
+    assert!(t.app.layout_none_in_backup && d.contains("(it was made before backups kept one)") && !d.contains("can't say"), "{d}");
+    let (_, ui) = run(Some(stick_since("2026-11-21T00:00:00Z")), 0);
+    assert!(ui.flat("Problem: this backup's layout is missing", 0).contains("since 21 Nov 2026 00:00 UTC"));
 }
 
 #[test]

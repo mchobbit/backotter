@@ -22,7 +22,9 @@ when a stick can't read a machine's dump.  A bko-holt from before 2026-11-26
 names none; it reads dump schema 1 only, and the marker says [1].  Its
 `features` go in as `holt_features` (holt-json.md's open question 21), so the
 backup tool can warn when a stick's bko-holt lacks one its backups need
-(`snapshot_layout`); the image's boot test checks them against its bko-holt's.
+(`snapshot_layout`, `layouts_since`); the image's boot test checks them
+against its bko-holt's.  A bko-holt without `layouts_since` (open question
+32) is said on standard error, not refused.
 
 Needs: python3 3.11 or later, mkfs.vfat (dosfstools), mtools.
 """
@@ -59,6 +61,15 @@ REQUIRED_FEATURES = {
     "luks_headers": ("restore a machine whose dump kept LUKS2 headers (holt-json.md's open question 12)", "3100b25"),
     "snapshot_layout": ("restore a backup from its own layout, nor leave its system.json out of the restored "
                         "disks (holt-json.md's open question 15)", "134286f"),
+}
+# What it should list, said on standard error but not refused: layouts_since,
+# so a backup whose check failed isn't planned from the stick's copy
+# (holt-json.md's open question 32).  A bko-holt from 26a79e4a passes the
+# time on without listing it, and an image build shouldn't stop for that;
+# the backup tool warns of such a stick at every write (layouts_since_missing).
+WANTED_FEATURES = {
+    "layouts_since": ("tell a backup whose check failed from an older one (holt-json.md's open question 32)",
+                      "385dda00"),
 }
 PLATFORMS = ("linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -108,6 +119,11 @@ def holt_api(path: str, unnamed_ok: bool = False) -> tuple[list[int], list[str] 
         what, since = REQUIRED_FEATURES[f]
         die(f"--holt-api {path}: bko-holt {doc.get('version')} lists no {f} in its features, "
             f"so its image couldn't {what}: refresh holt-bin (img-refresh-holt.sh) to a bko-holt at or after {since}")
+    for f, (what, since) in WANTED_FEATURES.items():
+        if isinstance(have, list) and f not in have:
+            print(f"marker: warning: bko-holt {doc.get('version')} lists no {f} in its features, so its image "
+                  f"may not {what}; the backup tool warns at each write to such a stick; refresh holt-bin "
+                  f"(img-refresh-holt.sh) to a bko-holt at or after {since}", file=sys.stderr)
     return s, features(doc, path, unnamed_ok)
 
 

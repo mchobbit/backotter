@@ -34,7 +34,7 @@ def wr(path, data, mode=None):
 def api(**over):
     """A bko-holt-api document, as `bko-holt --version --json` prints it."""
     doc = {"format": "bko-holt-api", "schema": 1, "version": "0.3.0", "generated": "2026-11-26T10:00:00Z",
-           "dry_run": False, "documents": {"plan": [1]}, "dump_schemas": [1], "features": ["stick", "luks_headers", "snapshot_layout"]}
+           "dry_run": False, "documents": {"plan": [1]}, "dump_schemas": [1], "features": ["stick", "luks_headers", "snapshot_layout", "layouts_since"]}
     doc.update(over)
     return json.dumps(doc, separators=(",", ":"))
 
@@ -158,6 +158,25 @@ class Marker(unittest.TestCase):
         self.assertIn("lists no snapshot_layout in its features", r.stderr)
         self.assertIn("134286f", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "out", "backotter.json")))
+
+    def test_a_bko_holt_that_names_no_layouts_since(self):
+        """features without layouts_since (a bko-holt from before open
+        question 32, round-20261206's): said on standard error, not
+        refused; the marker lists what it has, so the backup tool warns
+        (layouts_since_missing)."""
+        doc = json.loads(api())
+        doc["features"] = ["stick", "luks_headers", "snapshot_layout"]
+        r, m = self.run_marker(json.dumps(doc))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("marker: warning: bko-holt 0.3.0 lists no layouts_since in its features", r.stderr)
+        self.assertIn("img-refresh-holt.sh", r.stderr)
+        self.assertEqual(m["holt_features"], doc["features"])
+        # A recording with no features says nothing of it.
+        del doc["features"]
+        subprocess.run(["rm", "-rf", os.path.join(self.tmp, "out")])
+        r, m = self.run_marker(json.dumps(doc), "--holt-api-unnamed-ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("layouts_since", r.stderr)
 
     def test_config_partition_is_256_mib(self):
         # Every image's since open question 13: the marker says so, and
@@ -299,6 +318,7 @@ class BootCheck(unittest.TestCase):
             body = re.search(r"pub const FEATURES: &\[&str\] = &\[(.*?)\];", f.read(), re.S)[1]
         feats = re.findall(r'"([a-z0-9_]+)"', body)
         self.assertIn("snapshot_layout", feats)
+        self.assertIn("layouts_since", feats)
         with open(os.path.join(STICK, "boot-test.py")) as f:
             fn = re.search(r'CHECK_FUNCTION = r"""(.*?)"""', f.read(), re.S)[1]
         (cut,) = re.findall(r"cut -c1-(\d+)", fn)

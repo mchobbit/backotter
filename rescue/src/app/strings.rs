@@ -476,6 +476,12 @@ pub const LAYOUT_DIFFERS: &str = "This backup's disk layout differs from the sti
 pub fn layout_from_stick(written: &str) -> String {
     format!("This backup holds no disk layout of its own (it was made before backups kept one): the stick's copy is used, written {written}.")
 }
+/// The same, from a bko-holt that doesn't pass `layouts_since` on
+/// (holt-json.md's open question 32): it can't be told from a backup whose
+/// check failed.
+pub fn layout_from_stick_unsure(written: &str) -> String {
+    format!("This backup holds no disk layout of its own: the stick's copy is used, written {written}.  This stick's bko-holt can't say when this machine's backups began to keep one, so this backup may be one whose check failed, and the stick's copy another backup's layout.  A newer image on the stick can tell.")
+}
 pub const HEADERS_NO_REPO: &str = "the backup to fetch them from isn't chosen yet.";
 pub const SNAP_LAYOUT_TITLE: &str = "Reading this backup's layout";
 pub const SNAP_LAYOUT_TEXT: &str = "bko-holt is reading the old disks' layout from the backup you chose.  Nothing is written to a disk.";

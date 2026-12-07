@@ -32,7 +32,10 @@
 //! backup's is used"; and the stick's copy for a backup that holds none,
 //! with when the stick's copy was written (stick-config.md's "Which copy
 //! wins", step 3).  A layout from a bko-holt that can't ask, or for a
-//! typed address, says nothing.
+//! typed address, says nothing.  When the stick's bko-holt doesn't list
+//! `layouts_since` (open question 32) and the machine's row has none, the
+//! stick's copy is still used, but Disks says the backup may be one whose
+//! check failed: such a bko-holt drops the time.
 //!
 //! The stick's copy: `bko-holt stick --copy INSTALL_ID OUT --json`
 //! (holt-json.md's open question 8, approved 2026-11-26).
@@ -197,7 +200,14 @@ impl App {
         if asked {
             self.layout_none_in_backup = true;
             if let Some(m) = self.chosen().cloned() {
-                self.layout_note = Some(s::layout_from_stick(&self.machine_when(&m)));
+                // A bko-holt that doesn't pass layouts_since on (open
+                // question 32): the backup may be one whose check failed.
+                let when = self.machine_when(&m);
+                self.layout_note = Some(if self.holt_since || m.layouts_since.is_some() {
+                    s::layout_from_stick(&when)
+                } else {
+                    s::layout_from_stick_unsure(&when)
+                });
             }
         }
         Ok(p)

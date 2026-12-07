@@ -111,6 +111,13 @@ pub const DMI_UUID_PLACEHOLDERS: &[&str] = &[
 /// `bko-holt dump` document, as this top-level member.
 pub const LAYOUT_KEY: &str = "layout";
 
+/// Where system.json says when the machine's backups began to hold their
+/// own system.json (holt-json.md's open question 22): the time of the
+/// first snapshot whose read-back passed, `YYYY-MM-DDTHH:MM:SSZ`; absent
+/// until there is one.  The stick's copy carries it; `stick --json` passes
+/// it on in the machine's row.
+pub const LAYOUTS_SINCE_KEY: &str = "layouts_since";
+
 /// The config partition's directory, and the machines' under it.
 const DIR: &str = "backotter";
 const MACHINES: &str = "backotter/machines";
@@ -271,6 +278,11 @@ pub struct Marker {
     /// took them from its `bko-holt --version --json`; None in a marker
     /// from before they were recorded (see `dump_schemas_read`).
     pub dump_schemas: Option<Vec<u64>>,
+    /// The image's bko-holt's api `features`, as the image build took them
+    /// from its `bko-holt --version --json`; None in a marker from before
+    /// they were recorded (holt-json.md's open question 21), whose image
+    /// predates them all as far as the write-time check is concerned.
+    pub holt_features: Option<Vec<String>>,
 }
 
 impl Marker {
@@ -331,6 +343,12 @@ pub fn parse_marker(text: &str) -> Result<Marker, String> {
         dump_schemas: v
             .get_arr("dump_schemas")
             .map(|a| a.iter().filter_map(Value::as_u64).collect()),
+        holt_features: v.get_arr("holt_features").map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        }),
     })
 }
 
@@ -762,6 +780,7 @@ fn read(sys: &Sys, fam: Option<Family>, d: &mut Doc) -> Result<(), NotOk> {
         .set("built", m.built.clone())
         .set("system_schemas", m.system_schemas.clone())
         .set("dump_schemas", m.dump_schemas.clone())
+        .set("holt_features", m.holt_features.clone())
         .build();
     if !sys.privileged {
         return Err(not_ok(
@@ -1102,6 +1121,12 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
     };
     let keyboard = section("keyboard", &mut big);
     let time = section("time", &mut big);
+    // When this machine's backups began to hold their own system.json
+    // (open question 22): bko-rescue takes a backup at or after it that
+    // holds none for a failed one.  Passed on only as a time it can
+    // compare; any other value fails closed, as the machine's.
+    let since = v.and_then(|v| v.get(LAYOUTS_SINCE_KEY));
+    let since_bad = since.is_some_and(|x| !x.as_str().is_some_and(is_utc_stamp));
     if state == "ok" || state == "schema_unknown" {
         if let Some(f) = long {
             state = "unreadable".into();
@@ -1111,8 +1136,17 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
             why = Some(format!(
                 "its {k} section is bigger than {SECTION_MAX} bytes"
             ));
+        } else if since_bad {
+            state = "unreadable".into();
+            why = Some(format!(
+                "its {LAYOUTS_SINCE_KEY} isn't a time in UTC (YYYY-MM-DDTHH:MM:SSZ)"
+            ));
         }
     }
+    let since = since
+        .and_then(Value::as_str)
+        .filter(|t| is_utc_stamp(t))
+        .map(str::to_string);
     o.set("state", state)
         .set("why", why)
         .set("schema", schema)
@@ -1129,14 +1163,52 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
         .set("time", time)
         .set(HINT_KEY, hint)
         .set("layout", v.map_or(Value::Null, layout_row))
+        .set(LAYOUTS_SINCE_KEY, since)
         .build()
 }
+
+/// Whether T is a time as the backup tool writes `layouts_since`:
+/// `YYYY-MM-DDTHH:MM:SSZ`, in UTC, whole seconds, a real day of a year
+/// from 1970.
+pub fn is_utc_stamp(t: &str) -> bool {
+    let b = t.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if b.len() != 20
+        || !(digits(0..4) && digits(5..7) && digits(8..10))
+        || !(digits(11..13) && digits(14..16) && digits(17..19))
+        || (b[4], b[7], b[10], b[13], b[16], b[19]) != (b'-', b'-', b'T', b':', b':', b'Z')
+    {
+        return false;
+    }
+    let n = |r: std::ops::Range<usize>| t[r].parse::<u32>().unwrap_or(u32::MAX);
+    let (y, mo, d) = (n(0..4), n(5..7), n(8..10));
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match mo {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    y >= 1970 && (1..=days).contains(&d) && n(11..13) < 24 && n(14..16) < 60 && n(17..19) < 60
+}
+
+/// The api feature a stick's bko-holt must have for the backups the backup
+/// tool makes (holt-json.md's open question 21): `snapshot_layout`
+/// (134286f), with which load leaves the snapshot's own
+/// `/.bko-holt/system.json` out of the restored disks and bko-rescue
+/// restores each backup from its own layout.  An image whose marker names
+/// no `holt_features` predates the marker's list, so its bko-holt is
+/// taken to lack it (images built before it may have it: the warning says
+/// it can't tell).
+pub const STICK_FEATURE: &str = "snapshot_layout";
 
 /// A warning of the write-time check, stick-config.md's "Is this stick good
 /// enough?": the backup tool still writes system.json, and says TEXT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickWarning {
-    /// `system_schema_unread`, `dump_schema_unread` or `stick_room_short`.
+    /// `system_schema_unread`, `dump_schema_unread`,
+    /// `snapshot_layout_missing` or `stick_room_short`.
     pub code: &'static str,
     pub text: String,
 }
@@ -1147,8 +1219,12 @@ pub struct StickWarning {
 /// `layout`'s (the dump's) schema in the marker's `dump_schemas`
 /// (holt-json.md's open question 11), or that stick's restore refuses them.
 /// A SYSTEM with no `layout`, or one that isn't an object, has no dump to
-/// check.  Only the schema is checked, not the dump's `format`.  The backup tool isn't
-/// built: this is the check it calls, here where the marker is read.
+/// check.  Only the schema is checked, not the dump's `format`.  And the
+/// marker's `holt_features` must list `STICK_FEATURE` (open question 21):
+/// every snapshot the backup tool makes holds `/.bko-holt/system.json`, and
+/// an older bko-holt restores it onto the disks.  That warning doesn't
+/// depend on SYSTEM.  The backup tool isn't built: this is the check it
+/// calls, here where the marker is read.
 pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
     let list = |l: &[u64]| {
         if l.is_empty() {
@@ -1179,6 +1255,18 @@ pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
             };
             w.push(StickWarning { code: "dump_schema_unread", text: format!("this stick's image reads dump schema {}{from}, and this machine's layout {is}: the stick's restore would refuse it (layout_refused); write a newer image to the stick", list(read)) });
         }
+    }
+    let has = m
+        .holt_features
+        .as_ref()
+        .map(|f| f.iter().any(|x| x == STICK_FEATURE));
+    if has != Some(true) {
+        let why = if has.is_none() {
+            "this stick's image is from before images named their bko-holt's features, so it may"
+        } else {
+            "this stick's bko-holt doesn't list snapshot_layout among its features, so it would"
+        };
+        w.push(StickWarning { code: "snapshot_layout_missing", text: format!("{why} restore every backup from the stick's copy of the disk layout, not the backup's own, and bring the backup's /.bko-holt/system.json back onto the restored disks; write a newer image to the stick") });
     }
     w
 }
@@ -2040,7 +2128,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -2343,12 +2431,15 @@ mod tests {
     #[test]
     fn an_old_marker_names_no_dump_schemas() {
         // Every stick built before 2026-11-26: image.dump_schemas is null,
-        // never made up as [1] or [] (holt-json.md's stick --json).
+        // never made up as [1] or [] (holt-json.md's stick --json).  Its
+        // marker names no holt_features either (from before open question 21).
         let t = linux_tree(&config(three()), None);
-        t.file(
-            "/cdrom/.disk/backotter.json",
-            marker(3).replace("  \"dump_schemas\": [1],\n", ""),
-        );
+        let old: String = marker(3)
+            .lines()
+            .filter(|l| !l.contains("dump_schemas") && !l.contains("holt_features"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        t.file("/cdrom/.disk/backotter.json", old);
         let (v, code) = doc(&t);
         assert_eq!(code, 0, "{}", v.pretty());
         assert!(
@@ -2362,8 +2453,22 @@ mod tests {
                 .map(Vec::len),
             Some(1)
         );
+        // Nor its bko-holt's features (open question 21).
+        assert!(
+            v.at(&["image", "holt_features"]).is_some_and(Value::is_null),
+            "{}",
+            v.pretty()
+        );
         // A new one names its list.
         let (v, _) = doc(&linux_tree(&config(three()), None));
+        let f: Vec<&str> = v
+            .at(&["image", "holt_features"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(f, crate::load::jsonout::FEATURES);
         let l: Vec<u64> = v
             .at(&["image", "dump_schemas"])
             .and_then(Value::as_array)
@@ -2804,6 +2909,122 @@ mod tests {
                 .text
                 .starts_with("this stick's image reads system.json schema none,")
         );
+    }
+
+    #[test]
+    fn write_time_feature_check() {
+        // Open question 21: a stick whose bko-holt lacks snapshot_layout
+        // restores the backup's own system.json onto the disks.
+        let sys = crate::json::parse(&system(
+            LOVELACE,
+            "lovelace",
+            "4c4c4544-0000",
+            ", \"layout\": {\"format\": \"bko-holt\", \"schema\": 1}",
+        ))
+        .unwrap();
+        let line = marker(3)
+            .lines()
+            .find(|l| l.contains("holt_features"))
+            .unwrap()
+            .to_string()
+            + "\n";
+        // The sample marker is marker.py's: this bko-holt's features.
+        let m = parse_marker(&marker(3)).unwrap();
+        assert_eq!(
+            m.holt_features.as_deref().unwrap(),
+            crate::load::jsonout::FEATURES
+        );
+        assert!(crate::load::jsonout::FEATURES.contains(&STICK_FEATURE));
+        assert!(schema_warnings(&m, &sys).is_empty());
+        // A marker from before holt_features: warned, as it may lack it,
+        // with or without a layout to write.
+        let old = parse_marker(&marker(3).replace(&line, "")).unwrap();
+        assert_eq!(old.holt_features, None);
+        let w = schema_warnings(&old, &sys);
+        assert_eq!(w.iter().map(|w| w.code).collect::<Vec<_>>(), ["snapshot_layout_missing"]);
+        assert_eq!(
+            w[0].text,
+            "this stick's image is from before images named their bko-holt's features, so it may restore every backup from the stick's copy of the disk layout, not the backup's own, and bring the backup's /.bko-holt/system.json back onto the restored disks; write a newer image to the stick"
+        );
+        let body = without_layout(&sys, "stick_full", 9);
+        assert_eq!(schema_warnings(&old, &body).len(), 1);
+        // A list without it: it would.
+        let short = parse_marker(&marker(3).replace(
+            &line,
+            "  \"holt_features\": [\"stick\", \"luks_headers\"],\n",
+        ))
+        .unwrap();
+        let w = schema_warnings(&short, &sys);
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].text.starts_with("this stick's bko-holt doesn't list snapshot_layout among its features, so it would restore every backup"),
+            "{}",
+            w[0].text
+        );
+        // An empty list, or one of no strings, has none either; after the
+        // schema warnings.
+        let empty =
+            parse_marker(&marker(3).replace(&line, "  \"holt_features\": [1, null],\n")).unwrap();
+        assert_eq!(empty.holt_features.as_deref(), Some(&[][..]));
+        let v2 = crate::json::parse(
+            &system(LOVELACE, "lovelace", "4c4c4544-0000", "").replacen("\"schema\": 1", "\"schema\": 2", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            schema_warnings(&empty, &v2).iter().map(|w| w.code).collect::<Vec<_>>(),
+            ["system_schema_unread", "snapshot_layout_missing"]
+        );
+    }
+
+    #[test]
+    fn layouts_since_is_passed_on_as_a_time() {
+        // Open question 22: the row's layouts_since, null when system.json
+        // has none; one that isn't a UTC time makes the machine unreadable.
+        let row = |extra: &str| {
+            let body = system(LOVELACE, "lovelace", "4c4c4544-0000", extra);
+            let t = linux_tree(&config(vec![machine_dir(LOVELACE, &body, Some(&sum(&body)))]), None);
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{}", v.pretty());
+            v.at(&["machines", "0"]).cloned().unwrap()
+        };
+        let r = row(", \"layouts_since\": \"2026-12-01T02:00:03Z\"");
+        assert_eq!(r.get_str("state"), Some("ok"));
+        assert_eq!(r.get_str("layouts_since"), Some("2026-12-01T02:00:03Z"));
+        let r = row("");
+        assert!(r.get("layouts_since").is_some_and(Value::is_null), "{}", r.pretty());
+        for bad in ["\"2026-12-01T02:00:03+01:00\"", "\"2026-12-01 02:00:03Z\"", "\"yesterday\"", "1764554403", "null", "\"2026-02-30T00:00:00Z\""] {
+            let r = row(&format!(", \"layouts_since\": {bad}"));
+            assert_eq!(r.get_str("state"), Some("unreadable"), "{bad}");
+            assert_eq!(
+                r.get_str("why"),
+                Some("its layouts_since isn't a time in UTC (YYYY-MM-DDTHH:MM:SSZ)"),
+                "{bad}"
+            );
+            assert!(r.get("layouts_since").is_some_and(Value::is_null), "{bad}");
+        }
+    }
+
+    #[test]
+    fn utc_stamps() {
+        for ok in ["2026-12-01T02:00:03Z", "1970-01-01T00:00:00Z", "2028-02-29T23:59:59Z"] {
+            assert!(is_utc_stamp(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "2026-12-01T02:00:03",
+            "2026-12-01T02:00:03.5Z",
+            "2026-12-01T02:00:03z",
+            "2026-13-01T02:00:03Z",
+            "2027-02-29T00:00:00Z",
+            "2026-12-01T24:00:00Z",
+            "2026-12-01T02:60:00Z",
+            "2026-12-01T02:00:60Z",
+            "1969-12-31T23:59:59Z",
+            "2026-12-0１T02:00:0Z",
+            "+026-12-01T02:00:03Z",
+        ] {
+            assert!(!is_utc_stamp(bad), "{bad}");
+        }
     }
 
     #[test]

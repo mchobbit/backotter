@@ -37,6 +37,15 @@ m=$(d <$f); h=$(/usr/local/bin/bko-holt --version --json | d)
 echo "marker ${m:-none}, bko-holt ${h:-none}"
 test "$m" = "$h" && { test -n "$m" || ! grep -q dump_schemas $f; }
 EOF
+cat >/tmp/bko-hf.sh <<'EOF'
+# The marker's holt_features against bko-holt's api features; a marker with
+# none passes: an image from before markers named them (holt-json.md, oq21).
+f=/.disk/backotter.json
+g() { tr -d " \011\012\015" | sed -n "s/.*\"$1\":\(\[[^]]*]\).*/\1/p"; }
+m=$(g holt_features <$f); h=$(/usr/local/bin/bko-holt --version --json | g features)
+echo "marker ${m:-none}, bko-holt ${h:-none}"
+{ test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; }
+EOF
 cat >/tmp/bko-ssh.sh <<'EOF'
 pw=$(awk '/^Password: / { print $2 }' /var/run/backotter/remote-access)
 printf '#!/bin/sh\necho %s\n' "$pw" >/tmp/bko-askpass
@@ -56,6 +65,7 @@ check restic-bko '/usr/local/bin/restic-bko version'
 check rustic-bko '/usr/local/bin/rustic-bko --version'
 check bko-holt '/usr/local/bin/bko-holt --version | grep "^bko-holt [0-9]"'
 check dump-schemas 'sh /tmp/bko-ds.sh'
+check holt-features 'sh /tmp/bko-hf.sh'
 check zfs-no-autoimport 'test "$(sysrc -n zfs_enable)" = NO && ! kldstat -q -n zfs.ko && echo "zfs_enable is NO, zfs.ko not loaded"'
 check ro-boot-graid 'v=$(sysctl -n kern.geom.raid.enable) || exit 1; echo "kern.geom.raid.enable: $v"; test "$v" = 0'
 check geli-module 'geli load || { echo "geli load failed"; exit 1; }; kldstat -q -m g_eli || { echo "geli load ran, no g_eli module"; exit 1; }; echo "geli load: g_eli loaded"'

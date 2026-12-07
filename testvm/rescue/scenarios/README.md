@@ -177,7 +177,9 @@ password (a call's `password` file: `correct horse`, or the recovery key's
 password, which `app-three`'s `recovery-words` writes), and rustic_core's
 wrong-password error (C002, exit 1) otherwise: `lovelace` (its ID the
 stick's, 14 backups), `mismatch` (another repository's ID), `shared`
-(lovelace's and babbage's backups, for "Which machine?").
+(lovelace's and babbage's backups, for "Which machine?"), `unchecked`
+(lovelace's, the second newest tagged `weekly` and `bko-unchecked`:
+holt-json.md's open question 22; made by `make-disk-fixtures.py`).
 
 ## The disks scenarios (RT12)
 
@@ -205,6 +207,7 @@ only, and checks a copy by its exit, schema, version, install ID and
 | `app-lovelace-dry` | the same, its api `no_commit` true |
 | `app-lovelace-luks` | app-lovelace, its layout keeping the 2 LUKS2 headers luks-headers' `02-fetch` returns and the copy counting them (hand-made), luks-headers' recorded `02-fetch` (any snapshot) as `04-luks-headers`, and `--luks-header-dir *` in every load: the fetch before the first plan |
 | `app-lovelace-luks-older` | app-lovelace-luks, its api document snapshot-layout's (it lists `snapshot_layout`), and snapshot-layout's recorded `02-older` (any snapshot, `out` app-lovelace-luks' layout) as `05-snapshot-layout`: Disks asks the chosen backup for its own layout, then its headers; `03-copy` is never asked |
+| `app-lovelace-unchecked` | app-lovelace, its api document snapshot-layout's, and snapshot-layout's recorded `05-before` (`no_system_json`, any snapshot) as `05-snapshot-layout`: with `../rustic/unchecked`, the backup tagged `bko-unchecked` stops on Disks' problem screen; `03-copy` and the plans are never asked (open question 22) |
 | `app-lovelace-small` | hand-written: a WDC 320 GB (38.7 % smaller: the user decides) and a Transcend 64 GB (the data doesn't fit) |
 | `app-rec-restore` | built from rec-debian13-stack: a fresh status, then the Restore's one `--through close --commit` run, its stream the recorded stages' under one start and end, the copy's progress a second apart: Done |
 | `app-rec-dry` | the same with app-dry's api, its run the recorded dry run (05-dry) as it is: the dry run's Done |

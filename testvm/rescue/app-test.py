@@ -560,6 +560,28 @@ def test_disks_older_backup():
     check(not os.path.exists(a[1]), "older: the layout gone with the session")
 
 
+def test_disks_unchecked():
+    """A backup the backup tool tagged bko-unchecked (open question 22):
+    Snapshot marks it, and since it holds no layout of its own (its
+    snapshot-layout says no_system_json) Disks stops on a problem screen.
+    The stick's copy is never asked for, and nothing is planned."""
+    r = Run("disks-unchecked", holt="app-lovelace-unchecked", rustic="unchecked", fake_mount=True)
+    d = r.d
+    to_password(r)
+    password(r, PASSWORD, "Which backup?")
+    check(r.says("unchecked") and r.says("the check after that backup failed"), "unchecked: Snapshot marks it")
+    d.keys("Down", "Enter")
+    r.wait_says("this backup's layout is missing")
+    check(r.says("It is marked unchecked") and r.says("choose another backup"), "unchecked: the problem screen's words")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = r.secrets_checked(None)
+    own = [c for c in calls if c["argv"][:1] == ["snapshot-layout"]]
+    check(len(own) == 1 and own[0]["call"] == "05-snapshot-layout", "unchecked: one snapshot-layout (%s)" % [c["argv"][:2] for c in own])
+    check(not [c for c in calls if c["argv"][:2] == ["stick", "--copy"]], "unchecked: never the stick's copy")
+    check(not [c for c in calls if c["argv"][:1] == ["load"]], "unchecked: nothing planned")
+
+
 def test_network():
     r = Run("network", reach=False)
     d = r.d
@@ -798,7 +820,7 @@ def test_restore_plain():
 
 
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
-         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup,
+         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked,
          test_restore_to_done, test_restore_dry_run, test_restore_fail_help_try_again, test_restore_stop, test_restore_plain]
 
 

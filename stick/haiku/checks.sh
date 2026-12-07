@@ -72,6 +72,13 @@ dump-schemas)
   m=$(d <$f); h=$(bko-holt --version --json | d)
   echo "marker ${m:-none}, bko-holt ${h:-none}"
   test "$m" = "$h" && { test -n "$m" || ! grep -q dump_schemas $f; } || exit 1 ;;
+holt-features)
+  # The marker's holt_features against bko-holt's api features; a marker
+  # with none passes: an image from before markers named them (oq21).
+  g() { tr -d " \011\012\015" | sed -n "s/.*\"$1\":\(\[[^]]*]\).*/\1/p"; }
+  m=$(g holt_features <$f); h=$(bko-holt --version --json | g features)
+  echo "marker ${m:-none}, bko-holt ${h:-none}"
+  { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; } || exit 1 ;;
 esac
 EOF
 check kernel 'bash /tmp/bko-checks.sh kernel'
@@ -83,6 +90,7 @@ check filesystems 'cd /boot/system/add-ons/kernel/file_systems && for fs in bfs 
 check binaries 'rustic-bko --version | grep backotter && ! command -v restic-bko >/dev/null'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
 check dump-schemas 'bash /tmp/bko-checks.sh dump-schemas'
+check holt-features 'bash /tmp/bko-checks.sh holt-features'
 check network 'i=0; until a=$(ifconfig | awk "\$1 == \"inet\" && \$2 == \"addr:\" && \$3 !~ /^127\./ { sub(\",\", \"\", \$3); print \$3 }"); test -n "$a"; do i=$((i + 1)); test $i -lt 30 || exit 1; sleep 1; done; echo $a'
 check console-screen 'bash /tmp/bko-checks.sh console-screen'
 check console-serial 'ps | grep -q "^/bin/python3 /boot/system/non-packaged/lib/backotter/on-serial" && echo "on-serial.py bridges pc_serial0 and $(tty)"'

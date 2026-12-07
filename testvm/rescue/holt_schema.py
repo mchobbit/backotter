@@ -298,6 +298,9 @@ SYSTEM_MAX = 64 << 20
 # LEFT_OUT_CODES when this runs from a whole tree (open question 18's
 # review): (file from the tree's top, the constant's name).
 CODE_LISTS = (("holt/src/stick.rs", "LAYOUT_LEFT_OUT_CODES"), ("rescue/src/app/stick.rs", "LEFT_OUT_CODES"))
+# A machine's layouts_since as bko-holt passes it on (stick.rs's
+# is_utc_stamp; open question 22): whole seconds, UTC.
+UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "why": S_, "schema": I_,
                "known_schema": BOOL, "hostname": S_, "os": Obj({"id": S_, "version_id": S_}), "written": S_,
                "sequence": I_, "dmi_uuid": S_, "this_computer": BOOL,
@@ -306,13 +309,19 @@ MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "
                # layout: Opt, as recordings from before open question 18
                # don't carry it; null when the file couldn't be judged.
                "layout": Opt(Or(NULL, Obj({"state": Enum(*LAYOUT_STATES),
-                                           "code": Or(NULL, Enum(*LEFT_OUT_CODES)), "bytes": I_})))})
+                                           "code": Or(NULL, Enum(*LEFT_OUT_CODES)), "bytes": I_}))),
+               # layouts_since: Opt, as recordings from before open question
+               # 22 don't carry it; a UTC time (UTC_STAMP) or null.
+               "layouts_since": Opt(S_)})
 STICK = header(
     "bko-holt-stick",
     boot_disk=Or(NULL, Obj({"node": STR, "found_by": Enum("cdrom_mount", "live_media", "root_mount", "boot_mount", "marker_scan")})),
     config=Obj({"state": Enum(*CONFIG_STATES), "partition": I_, "label": S_, "why": S_, "dev": S_}),
     image=Or(NULL, Obj({"image_id": STR, "platform": S_, "built": S_, "system_schemas": List(INT),
-                            "dump_schemas": Opt(Or(NULL, List(INT)))})),
+                            "dump_schemas": Opt(Or(NULL, List(INT))),
+                            # Opt, as recordings from before open question 21
+                            # don't carry it; null for a marker that names none.
+                            "holt_features": Opt(Or(NULL, List(STR)))})),
     stick=Or(NULL, Obj({"stick_id": S_, "name": S_})),
     here=Obj({"dmi_uuid": S_}),
     machines=List(MACHINE), notes=List(CODED))
@@ -417,6 +426,10 @@ def check_document(v, where):
                 errs.append("%s: machines[%d]: layout %s" % (where, i, json.dumps(lay, sort_keys=True)))
             if lay is None and "layout" in m and m["state"] == "ok":
                 errs.append("%s: machines[%d]: state ok, yet layout null" % (where, i))
+            # layouts_since is a time bko-holt checked (open question 22).
+            since = m.get("layouts_since")
+            if since is not None and not UTC_STAMP.fullmatch(since):
+                errs.append("%s: machines[%d]: layouts_since %s isn't a UTC time" % (where, i, json.dumps(since)))
             # system_too_big's size is over SYSTEM_MAX, or not given.
             if lay is not None and lay["code"] == "system_too_big" and lay["bytes"] is not None and lay["bytes"] <= SYSTEM_MAX:
                 errs.append("%s: machines[%d]: layout system_too_big of %d bytes, not over %d" % (where, i, lay["bytes"], SYSTEM_MAX))

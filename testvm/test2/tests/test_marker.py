@@ -1,5 +1,6 @@
-"""stick/marker.py's dump_schemas (holt-json.md's open question 11), every
-platform's dump-schemas boot check (stick/PLATFORM/checks.sh), and the config
+"""stick/marker.py's dump_schemas (holt-json.md's open question 11) and
+holt_features (open question 21), every platform's dump-schemas and
+holt-features boot checks (stick/PLATFORM/checks.sh), and the config
 partition's size: 256 MiB on every image, as each build script and bko-holt's
 room check take it (open question 13).
 
@@ -72,6 +73,30 @@ class Marker(unittest.TestCase):
         self.assertEqual(keys.index("dump_schemas"), keys.index("system_schemas") + 1)
         r, m = self.run_marker(api(dump_schemas=[1, 2]))
         self.assertEqual(m["dump_schemas"], [1, 2])
+
+    def test_holt_features(self):
+        """Open question 21: the api's features, in its order, after
+        dump_schemas; a list that isn't names is refused; a recording's
+        bko-holt with none gives a marker without the key."""
+        feats = ["no_commit_env", "stick", "luks_headers", "snapshot_layout"]
+        r, m = self.run_marker(api(features=feats))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(m["holt_features"], feats)
+        keys = list(m)
+        self.assertEqual(keys.index("holt_features"), keys.index("dump_schemas") + 1)
+        self.assertEqual(keys[-1], "config_partition")
+        for bad in (feats + [1], feats + ["Not A Name"], feats + [""]):
+            with self.subTest(features=bad):
+                subprocess.run(["rm", "-rf", os.path.join(self.tmp, "out")])
+                r, m = self.run_marker(api(features=bad))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("features isn't a list of feature names", r.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "out", "backotter.json")))
+        doc = json.loads(api())
+        del doc["features"]
+        r, m = self.run_marker(json.dumps(doc), "--holt-api-unnamed-ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("holt_features", m)
 
     def test_a_bko_holt_that_names_none(self):
         doc = json.loads(api())
@@ -154,14 +179,14 @@ class Marker(unittest.TestCase):
 HEREDOC = re.compile(r"^cat >(/tmp/\S+) <<'EOF'\n(.*?)^EOF\n", re.M | re.S)
 
 
-def check_parts(platform):
-    """PLATFORM/checks.sh's dump-schemas check: its command, the helpers it
-    runs (typed earlier as heredocs: {path: text}), and the marker path and
+def check_parts(platform, name="dump-schemas"):
+    """PLATFORM/checks.sh's check NAME: its command, the helpers it runs
+    (typed earlier as heredocs: {path: text}), and the marker path and
     bko-holt it names."""
     with open(os.path.join(STICK, platform, "checks.sh")) as f:
         text = f.read()
-    (line,) = [l for l in text.splitlines() if l.startswith("check dump-schemas ")]
-    (cmd,) = shlex.split(line[len("check dump-schemas "):])
+    (line,) = [l for l in text.splitlines() if l.startswith("check %s " % name)]
+    (cmd,) = shlex.split(line[len("check %s " % name):])
     helpers = {p: t for p, t in HEREDOC.findall(text) if p in cmd}
     body = "\n".join([cmd, *helpers.values()])
     marker = re.search(r"\bf=(\S+backotter\.json)", body)[1]
@@ -173,8 +198,8 @@ class BootCheck(unittest.TestCase):
     """The check as boot-test.py runs it (`sh -c`, after its heredocs), against
     a marker as marker.py writes it and a bko-holt that prints its api document."""
 
-    def run_check(self, platform, marker_doc, holt_api):
-        cmd, helpers, marker, holt = check_parts(platform)
+    def run_check(self, platform, marker_doc, holt_api, name="dump-schemas"):
+        cmd, helpers, marker, holt = check_parts(platform, name)
         with tempfile.TemporaryDirectory(prefix="bko-dscheck-") as t:
             m = os.path.join(t, "backotter.json")
             with open(m, "w") as f:
@@ -226,16 +251,51 @@ class BootCheck(unittest.TestCase):
                 r = self.run_check(p, dict(base, dump_schemas="1"), old_holt)
                 self.assertEqual((r.returncode, r.stdout), (1, "marker none, bko-holt none\n"))
 
+    def test_holt_features_every_platform(self):
+        """Open question 21: the marker's holt_features against the api's
+        features.  A marker without the key passes (every image built
+        before it), whatever bko-holt says."""
+        helper = {"freebsd", "dragonfly", "illumos", "haiku"}
+        base = {"format": "backotter-image", "schema": 1, "image_id": "x", "platform": "p",
+                "zfs": {"version": "2.4.1", "features": ["a", "b"]}, "system_schemas": [1], "dump_schemas": [1]}
+        feats = json.loads(api())["features"]
+        want = json.dumps(feats, separators=(",", ":"))
+        no_features = json.loads(api())
+        del no_features["features"]
+        no_features = json.dumps(no_features, separators=(",", ":"))
+        hf = "holt-features"
+        for p in PLATFORMS:
+            with self.subTest(platform=p):
+                cmd, helpers, _, _ = check_parts(p, hf)
+                self.assertEqual(bool(helpers), p in helper, cmd)
+                r = self.run_check(p, dict(base, holt_features=feats, config_partition={"number": 3}), api(), hf)
+                self.assertEqual((r.returncode, r.stdout), (0, "marker %s, bko-holt %s\n" % (want, want)), r.stderr)
+                r = self.run_check(p, dict(base, holt_features=feats[:-1]), api(), hf)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                r = self.run_check(p, dict(base, holt_features=feats), no_features, hf)
+                self.assertEqual((r.returncode, r.stdout), (1, "marker %s, bko-holt none\n" % want))
+                r = self.run_check(p, dict(base, holt_features=feats), "bko-holt 0.2.6", hf)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                # Images from before holt_features: no key, and that passes.
+                r = self.run_check(p, base, api(), hf)
+                self.assertEqual((r.returncode, r.stdout), (0, "marker none, bko-holt %s\n" % want), r.stderr)
+                r = self.run_check(p, base, "bko-holt 0.2.6", hf)
+                self.assertEqual((r.returncode, r.stdout), (0, "marker none, bko-holt none\n"), r.stderr)
+                # The key with no list it can read is no such image.
+                r = self.run_check(p, dict(base, holt_features="stick"), api(), hf)
+                self.assertEqual(r.returncode, 1, r.stdout)
+
     def test_typed_lines_stay_short(self):
         # The lines boot-test.py types (review of oq11): FreeBSD's uart(4)
         # keeps 300 characters; DragonFly, illumos and Haiku stay at their
         # old longest, under a 256-byte canonical line.
         limit = {"freebsd": 299, "dragonfly": 250, "illumos": 250, "haiku": 250}
         for p in PLATFORMS:
-            with open(os.path.join(STICK, p, "checks.sh")) as f:
-                (line,) = [l for l in f.read().splitlines() if l.startswith("check dump-schemas ")]
-            with self.subTest(platform=p):
-                self.assertLessEqual(len(line), limit.get(p, 400))
+            for name in ("dump-schemas", "holt-features"):
+                with open(os.path.join(STICK, p, "checks.sh")) as f:
+                    (line,) = [l for l in f.read().splitlines() if l.startswith("check %s " % name)]
+                with self.subTest(platform=p, check=name):
+                    self.assertLessEqual(len(line), limit.get(p, 400))
 
 
 def assigned(path, name):

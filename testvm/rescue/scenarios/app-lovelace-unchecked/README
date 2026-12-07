@@ -1,0 +1,3 @@
+Hand-written by ../../make-disk-fixtures.py: app-lovelace, its bko-holt asking the chosen
+snapshot for its own layout and told no_system_json (snapshot-layout's recorded 05-before, any
+snapshot).  With ../../rustic/unchecked (the second newest tagged bko-unchecked): open question 22.

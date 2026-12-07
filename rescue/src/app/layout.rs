@@ -17,6 +17,14 @@
 //! screen, never that fallback.  A bko-holt whose api document doesn't list
 //! `snapshot_layout` isn't asked: the stick's copy, as before.
 //!
+//! Not every snapshot without one is from before (holt-json.md's open
+//! question 22, approved 2026-11-26): the backup tool tags a snapshot whose
+//! read-back failed `bko-unchecked`, and the stick's system.json says since
+//! when the machine's backups hold their own (`layouts_since`).  For a
+//! snapshot so tagged, or one at or after that time, `no_system_json` is a
+//! problem screen ("this backup's layout is missing"), never the stick's
+//! copy: that is some other backup's layout.
+//!
 //! Disks says where the layout came from (rescue-screens.md, Snapshot):
 //! the backup's own, when the stick's copy of the chosen machine (`stick
 //! --copy` into a second file, compared as JSON and wiped) is another
@@ -273,9 +281,13 @@ impl App {
             }
             Err(_) if is_refusal(&x, "no_system_json") => {
                 // A backup from before the backup tool kept one: the
-                // stick's copy, as before.
+                // stick's copy, as before.  Unless it should hold one
+                // (open question 22).
                 sys::wipe_file(&out);
-                Ok(Own::NoneThere)
+                match self.layout_missing(&snap) {
+                    Some(what) => Err(self.layout_missing_problem(ui, what)),
+                    None => Ok(Own::NoneThere),
+                }
             }
             Err(why) => {
                 sys::wipe_file(&out);
@@ -283,6 +295,49 @@ impl App {
                 Err(self.snapshot_layout_failed(ui, &why))
             }
         }
+    }
+
+    /// Why the snapshot SNAP, which holds no system.json, should have held
+    /// one (open question 22): it is tagged `bko-unchecked`, or it is at or
+    /// after the chosen machine's `layouts_since`.  None: a backup from
+    /// before, which the stick's copy serves.  A snapshot not in the list
+    /// is judged by neither.
+    pub(crate) fn layout_missing(&self, snap: &str) -> Option<String> {
+        let s = self.snaps.iter().find(|x| x.id == snap)?;
+        if s.unchecked() {
+            return Some(s::LAYOUT_MISSING_UNCHECKED.to_string());
+        }
+        let m = self.chosen()?;
+        let since = m.layouts_since_secs()?;
+        if s.time < since {
+            return None;
+        }
+        let when = if since == i64::MIN {
+            "a time this stick can't read".to_string()
+        } else {
+            match self.zone_of(m) {
+                super::time::Zone::Offset => super::time::Zone::Utc.show(since, 0),
+                z => z.show(since, 0),
+            }
+        };
+        Some(s::layout_missing_since(&when))
+    }
+
+    /// The snapshot holds no layout, though it should: WHAT, Back, Report.
+    /// Never the stick's copy, and Try again would say the same.
+    fn layout_missing_problem(&mut self, ui: &mut dyn Ui, what: String) -> Go {
+        let p = Problem {
+            code: "layout_missing",
+            screen: s::SCR_DISKS,
+            title: s::LAYOUT_MISSING_TITLE.to_string(),
+            what,
+            why: s::LAYOUT_MISSING_WHY.to_string(),
+            todo: s::LAYOUT_MISSING_TODO.to_string(),
+            fixes: Vec::new(),
+            again: false,
+            back: Some(Go::Back),
+        };
+        self.problem(ui, p)
     }
 
     /// The snapshot's layout couldn't be had: why, Try again, Back, Report.

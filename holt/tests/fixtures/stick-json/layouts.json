@@ -20,7 +20,19 @@
     "platform": "linux",
     "built": "2026-11-20T10:00:00Z",
     "system_schemas": [1],
-    "dump_schemas": [1]
+    "dump_schemas": [1],
+    "holt_features": [
+      "no_commit_env",
+      "stop",
+      "progress",
+      "candidates",
+      "sizes",
+      "stick",
+      "recovery_words",
+      "stick_copy",
+      "luks_headers",
+      "snapshot_layout"
+    ]
   },
   "stick": {
     "stick_id": "9d8c7b6a-0000-4000-8000-000000000001",
@@ -58,7 +70,8 @@
         "state": "present",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5",
@@ -88,7 +101,8 @@
         "state": "left_out",
         "code": "stick_full",
         "bytes": 20971520
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6",
@@ -118,7 +132,8 @@
         "state": "left_out",
         "code": "system_too_big",
         "bytes": 67108865
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7",
@@ -148,7 +163,8 @@
         "state": "left_out",
         "code": "system_too_big",
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "4f5a6b7c-8d9e-4fa0-b1c2-d3e4f5a6b7c8",
@@ -178,7 +194,8 @@
         "state": "left_out",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "5a6b7c8d-9eaf-4b01-c2d3-e4f5a6b7c8d9",
@@ -208,7 +225,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "6b7c8d9e-afb0-4c12-d3e4-f5a6b7c8d9ea",
@@ -238,7 +256,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "7c8d9eaf-b0c1-4d23-e4f5-a6b7c8d9eafb",
@@ -261,7 +280,8 @@
       "keyboard": null,
       "time": null,
       "password_hint": null,
-      "layout": null
+      "layout": null,
+      "layouts_since": null
     }
   ],
   "notes": [

@@ -104,6 +104,8 @@ struct Fake {
     /// `snapshot-layout`'s answer (open question 15): asked only when the
     /// api document lists it (`version`), else a call panics.
     snaplayout: Option<SnapAns>,
+    /// rustic-bko's `snapshots --json`, when not the fixture's.
+    snapshots: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -360,6 +362,9 @@ impl Fake {
                 if let (Some(c), "01-config") = (&self.config, call) {
                     return ok(c.clone());
                 }
+                if let (Some(c), "02-snapshots") = (&self.snapshots, call) {
+                    return ok(c.clone());
+                }
                 ok(fixture(&format!("rustic/{}/{call}/stdout", self.rustic)))
             }
             "ckbcomp" => {
@@ -557,6 +562,7 @@ fn t_with(holt: &str, rustic: &str, wh: Where, dry_run: bool, f: impl FnOnce(&mu
         copy: None,
         luks: None,
         snaplayout: None,
+        snapshots: None,
     };
     f(&mut fake);
     let session = Session::new(&base).unwrap();
@@ -896,7 +902,7 @@ fn rustics_failures_each_have_their_help() {
             }
         }
         let base = t.base.0.clone();
-        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None };
+        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None };
         t.app = App::new(Box::new(Failing(fake, stderr)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
         let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, B(B_RAW), Reply::Ok, Back, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit, "{title}");
@@ -2549,6 +2555,107 @@ fn a_backup_without_its_own_layout_uses_the_sticks() {
     let p = ui.flat("Problem: the old disks' layout isn't here", 0);
     assert!(p.contains("carries no disk layout") && p.contains("This backup holds none of its own") && p.contains("choose a newer backup"), "{p}");
     assert!(!p.contains("can't take it from the backup yet"), "{p}");
+}
+
+/// lovelace's backups with the second newest (3be04d2a, 21 Nov 01:00 UTC)
+/// tagged `bko-unchecked` (open question 22).
+fn snapshots_one_unchecked() -> Vec<u8> {
+    let s = String::from_utf8(fixture("rustic/lovelace/02-snapshots/stdout")).unwrap();
+    let at = s.match_indices("\"tags\": []").nth(1).unwrap().0;
+    let mut out = s.clone();
+    out.replace_range(at..at + "\"tags\": []".len(), "\"tags\": [\"weekly\", \"bko-unchecked\"]");
+    out.into_bytes()
+}
+
+/// stick-three's stick document with lovelace's `layouts_since` SINCE.
+fn stick_since(since: &str) -> String {
+    let mut v = crate::json::parse(&String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap()).unwrap();
+    v.at_mut(&["machines", "0"]).unwrap().put("layouts_since", since);
+    v.compact() + "\n"
+}
+
+#[test]
+fn an_unchecked_backup_is_marked_and_never_planned_from_the_sticks() {
+    // Open question 22: Snapshot marks it; it holds no system.json, and
+    // that is a problem screen, never the stick's copy.  Back: the newest,
+    // which holds its own.
+    let own = String::from_utf8(fixture("scenarios/stick-layouts/03-copy/out")).unwrap();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.disks = "app-lovelace".into();
+        f.version = Some(version_with_snapshot_layouts());
+        f.copy = Some((0, copy_with_headers(0)));
+        f.snaplayout = Some(SnapAns::Says(1, NO_SYSTEM_JSON.into()));
+        f.snapshots = Some(snapshots_one_unchecked());
+    });
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(1), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("22 Nov 2026 02:00 UTC+01:00    61.2 GB   newest       a7f3c901"), "{snap}");
+    assert!(snap.contains("21 Nov 2026 02:00 UTC+01:00    61.0 GB   unchecked    3be04d2a"), "{snap}");
+    let flat = ui.flat("Which backup?", 0);
+    assert!(flat.contains("\"unchecked\": the check after that backup failed."), "{flat}");
+    let p = ui.flat("Problem: this backup's layout is missing", 0);
+    assert!(p.contains("It is marked unchecked") && p.contains("isn't used for this backup") && p.contains("choose another backup"), "{p}");
+    let r = ran(&t);
+    assert!(r.iter().any(|l| l.contains(" snapshot-layout ")), "{r:#?}");
+    assert!(!r.iter().any(|l| l.contains("stick --copy") || l.contains("bko-holt load")), "never the stick's copy: {r:#?}");
+    assert!(t.app.layout.is_none());
+    // The same list, the newest chosen: its own layout, as ever.
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.disks = "app-lovelace".into();
+        f.version = Some(version_with_snapshot_layouts());
+        f.copy = Some((0, copy_with_headers(0)));
+        f.snaplayout = Some(SnapAns::Own(own.clone().into_bytes(), 0));
+        f.snapshots = Some(snapshots_one_unchecked());
+    });
+    let mut ui = Shots::new(script(&[&to_disks(), &[P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(t.app.layout_own, "{:?}", ui.titles());
+    // No backup unchecked: no line under the list.
+    let mut t = tt("stick-three", "lovelace");
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(!ui.flat("Which backup?", 0).contains("unchecked"));
+}
+
+#[test]
+fn a_backup_since_layouts_since_must_hold_its_own() {
+    // Open question 22: the stick says lovelace's backups hold their own
+    // layout since 21 Nov 00:00 UTC.  The newest (22 Nov) holds none: a
+    // problem screen naming that time.  The 20 Nov one holds none: from
+    // before, the stick's copy, as ever.
+    let since = |snap: usize| {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.disks = "app-lovelace".into();
+            f.version = Some(version_with_snapshot_layouts());
+            f.copy = Some((0, copy_with_headers(0)));
+            f.snaplayout = Some(SnapAns::Says(1, NO_SYSTEM_JSON.into()));
+            f.stick = Some(stick_since("2026-11-21T00:00:00Z"));
+        });
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(snap), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        (t, ui)
+    };
+    let (t, ui) = since(0);
+    let p = ui.flat("Problem: this backup's layout is missing", 0);
+    assert!(p.contains("though this machine's backups have kept one since 21 Nov 2026 00:00 UTC"), "{p}");
+    assert!(!ran(&t).iter().any(|l| l.contains("stick --copy") || l.contains("bko-holt load")), "{:#?}", ran(&t));
+    let (t, ui) = since(2);
+    assert!(!ui.titles().iter().any(|x| x.starts_with("Problem")), "{:?}", ui.titles());
+    assert!(t.app.layout.is_some() && !t.app.layout_own && t.app.layout_none_in_backup);
+    // One the stick's bko-holt passed on, yet this can't read: every
+    // backup must hold its own (fail closed).
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.disks = "app-lovelace".into();
+        f.version = Some(version_with_snapshot_layouts());
+        f.copy = Some((0, copy_with_headers(0)));
+        f.snaplayout = Some(SnapAns::Says(1, NO_SYSTEM_JSON.into()));
+        f.stick = Some(stick_since("soon"));
+    });
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(2), P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    let p = ui.flat("Problem: this backup's layout is missing", 0);
+    assert!(p.contains("since a time this stick can't read"), "{p}");
 }
 
 #[test]

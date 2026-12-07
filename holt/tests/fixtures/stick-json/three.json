@@ -20,7 +20,19 @@
     "platform": "linux",
     "built": "2026-11-20T10:00:00Z",
     "system_schemas": [1],
-    "dump_schemas": [1]
+    "dump_schemas": [1],
+    "holt_features": [
+      "no_commit_env",
+      "stop",
+      "progress",
+      "candidates",
+      "sizes",
+      "stick",
+      "recovery_words",
+      "stick_copy",
+      "luks_headers",
+      "snapshot_layout"
+    ]
   },
   "stick": {
     "stick_id": "9d8c7b6a-0000-4000-8000-000000000001",
@@ -58,7 +70,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5",
@@ -88,7 +101,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6",
@@ -118,7 +132,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     }
   ],
   "notes": [

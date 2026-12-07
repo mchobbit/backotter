@@ -20,7 +20,19 @@
     "platform": "linux",
     "built": "2026-11-20T10:00:00Z",
     "system_schemas": [1],
-    "dump_schemas": [1]
+    "dump_schemas": [1],
+    "holt_features": [
+      "no_commit_env",
+      "stop",
+      "progress",
+      "candidates",
+      "sizes",
+      "stick",
+      "recovery_words",
+      "stick_copy",
+      "luks_headers",
+      "snapshot_layout"
+    ]
   },
   "stick": {
     "stick_id": "9d8c7b6a-0000-4000-8000-000000000001",
@@ -58,7 +70,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5",
@@ -88,7 +101,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "c0000000-0000-0000-0000-000000000000",
@@ -118,7 +132,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     },
     {
       "install_id": "d0000000-0000-0000-0000-000000000000",
@@ -141,7 +156,8 @@
       "keyboard": null,
       "time": null,
       "password_hint": null,
-      "layout": null
+      "layout": null,
+      "layouts_since": null
     },
     {
       "install_id": "e0000000-0000-0000-0000-000000000000",
@@ -164,7 +180,8 @@
       "keyboard": null,
       "time": null,
       "password_hint": null,
-      "layout": null
+      "layout": null,
+      "layouts_since": null
     },
     {
       "install_id": "f0000000-0000-0000-0000-000000000000",
@@ -194,7 +211,8 @@
         "state": "none",
         "code": null,
         "bytes": null
-      }
+      },
+      "layouts_since": null
     }
   ],
   "notes": [

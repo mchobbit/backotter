@@ -863,6 +863,43 @@ def lovelace_luks_older():
                 "layout), then fetching the headers from the same snapshot; its stick --copy never asked.\n")
 
 
+def lovelace_unchecked():
+    """app-lovelace whose bko-holt asks each snapshot for its own layout
+    (holt-json.md's open question 22): snapshot-layout's recorded
+    01-version (it lists snapshot_layout) and its recorded 05-before
+    (no_system_json, any snapshot) as 05-snapshot-layout.  And
+    ../rustic/unchecked: lovelace's backups, the second newest tagged
+    bko-unchecked (and weekly).  Disks for that backup stops on a problem
+    screen, and never runs stick --copy or a plan."""
+    scen = "app-lovelace-unchecked"
+    if os.path.exists(os.path.join(SC, scen)):
+        shutil.rmtree(os.path.join(SC, scen))
+    shutil.copytree(os.path.join(SC, "app-lovelace"), os.path.join(SC, scen))
+    shutil.rmtree(os.path.join(SC, scen, "01-version"))
+    copy_call("snapshot-layout", "01-version", scen, "01-version")
+    copy_call("snapshot-layout", "05-before", scen, "05-snapshot-layout")
+    a = os.path.join(SC, scen, "05-snapshot-layout", "argv")
+    words = open(a).read().rstrip("\n").split("\n")
+    words[words.index("--snapshot") + 1] = "*"
+    with open(a, "w") as f:
+        f.write("\n".join(words) + "\n")
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: app-lovelace, its bko-holt asking the chosen\n"
+                "snapshot for its own layout and told no_system_json (snapshot-layout's recorded 05-before, any\n"
+                "snapshot).  With ../../rustic/unchecked (the second newest tagged bko-unchecked): open question 22.\n")
+    r = os.path.join(HERE, "rustic")
+    dst = os.path.join(r, "unchecked")
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(os.path.join(r, "lovelace"), dst)
+    snaps = os.path.join(dst, "02-snapshots", "stdout")
+    text = open(snaps).read()
+    empty = '"tags": []'
+    at = [i for i in range(len(text)) if text.startswith(empty, i)][1]
+    with open(snaps, "w") as f:
+        f.write(text[:at] + '"tags": ["weekly", "bko-unchecked"]' + text[at + len(empty):])
+
+
 def plan_changed(doc):
     doc["problems"].append({"code": "plan_changed", "text": "--expect-plan %s: this run's plan is %s: a command or a disk's identity changed since the plan was reviewed" % (sha(1), sha(2)),
                             "expected": sha(1), "got": sha(2), "targets": None})
@@ -910,6 +947,7 @@ if __name__ == "__main__":
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace_luks()
     lovelace_luks_older()
+    lovelace_unchecked()
     rec_again()
     restores()
     moved()

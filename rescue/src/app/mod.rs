@@ -1222,7 +1222,14 @@ impl App {
             .enumerate()
             .map(|(i, (x, t))| {
                 let size = x.bytes.map(crate::demo::size).unwrap_or_default();
-                let tag = if i == 0 { s::NEWEST.to_string() } else { x.tags.join(",") };
+                // An unchecked backup says so before all else (open question 22).
+                let tag = if x.unchecked() {
+                    s::UNCHECKED.to_string()
+                } else if i == 0 {
+                    s::NEWEST.to_string()
+                } else {
+                    x.tags.join(",")
+                };
                 let tag = Clean::line(&tag, 12);
                 o(&format!("{t:<tw$}{size:>7}   {:<13}", tag.as_str())).join("", &x.short_id())
             })
@@ -1240,6 +1247,10 @@ impl App {
             _ => s::zone_offsets(name.as_str()),
         };
         after.push_str(s::NEWEST_USUAL);
+        if list.iter().any(Snap::unchecked) {
+            after.push('\n');
+            after.push_str(s::UNCHECKED_AFTER);
+        }
         if self.unread > 0 {
             after.push('\n');
             after.push_str(&s::some_unread(self.unread));

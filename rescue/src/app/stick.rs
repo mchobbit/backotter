@@ -118,6 +118,10 @@ pub struct Machine {
     pub hint: Option<String>,
     /// Whether its system.json carries the disk layout.
     pub layout: OnStick,
+    /// When its backups began to hold their own system.json (the row's
+    /// `layouts_since`, holt-json.md's open question 22), as bko-holt
+    /// passed it on: a UTC time, or None when the stick says none.
+    pub layouts_since: Option<String>,
 }
 
 impl Machine {
@@ -149,6 +153,15 @@ impl Machine {
     /// another stick can't hold it either, so the advice never offers one.
     pub fn layout_too_big(&self) -> bool {
         matches!(self.layout, OnStick::LeftOut { code: Some("system_too_big"), .. })
+    }
+
+    /// `layouts_since` as seconds since 1970: a backup at or after it
+    /// holds its own layout, or failed its check (open question 22).  One
+    /// this can't read is taken as the earliest time (fail closed: every
+    /// backup then must hold its own).
+    pub fn layouts_since_secs(&self) -> Option<i64> {
+        let t = self.layouts_since.as_deref()?;
+        Some(super::time::parse_rfc3339(t).map_or(i64::MIN, |(s, _)| s))
     }
 
     /// The hostname, cleaned, or `(no name)`.
@@ -227,6 +240,11 @@ pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
                 time: m.get("time").filter(|t| !t.is_null()).cloned(),
                 hint: opt_str(m, "password_hint"),
                 layout: OnStick::read(m.get("layout")),
+                // A string bko-holt checked, or a value it didn't send.
+                layouts_since: match m.get("layouts_since") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().unwrap_or("").to_string()),
+                },
             });
         }
     }
@@ -267,5 +285,27 @@ mod tests {
         assert_eq!((st.state.as_str(), st.machines.len()), ("missing", 0));
         assert!(read(&scenario("stick-three", "02-stick"), Some("0.3.0")).is_err(), "another version");
         assert!(read(&crate::json::parse(r#"{"format":"bko-holt-stick","schema":2}"#).unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn layouts_since_as_a_time() {
+        // Open question 22: absent or null is none; a time is its seconds;
+        // anything else is the earliest time (fail closed).
+        let mut v = scenario("stick-three", "02-stick");
+        assert!(read(&v, None).unwrap().machines.iter().all(|m| m.layouts_since.is_none() && m.layouts_since_secs().is_none()));
+        let set = |v: &mut Value, x: Value| {
+            if let Some(Value::Arr(ms)) = v.get_mut("machines") {
+                ms[0].put("layouts_since", x);
+            }
+        };
+        set(&mut v, Value::from("2026-11-21T00:00:00Z"));
+        let m = &read(&v, None).unwrap().machines[0];
+        assert_eq!(m.layouts_since_secs(), Some(1_795_219_200));
+        for bad in [Value::from("yesterday"), Value::from(7u64), Value::from("")] {
+            set(&mut v, bad.clone());
+            assert_eq!(read(&v, None).unwrap().machines[0].layouts_since_secs(), Some(i64::MIN), "{bad:?}");
+        }
+        set(&mut v, Value::Null);
+        assert_eq!(read(&v, None).unwrap().machines[0].layouts_since_secs(), None);
     }
 }

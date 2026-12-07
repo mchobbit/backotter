@@ -19,7 +19,10 @@ the marker says the image has no OpenZFS.  --holt-api is what the image's
 own bko-holt prints to `bko-holt --version --json`: its `dump_schemas` (the
 dump schemas its load reads) go into the marker, so the backup tool can warn
 when a stick can't read a machine's dump.  A bko-holt from before 2026-11-26
-names none; it reads dump schema 1 only, and the marker says [1].
+names none; it reads dump schema 1 only, and the marker says [1].  Its
+`features` go in as `holt_features` (holt-json.md's open question 21), so the
+backup tool can warn when a stick's bko-holt lacks one its backups need
+(`snapshot_layout`); the image's boot test checks them against its bko-holt's.
 
 Needs: python3 3.11 or later, mkfs.vfat (dosfstools), mtools.
 """
@@ -30,6 +33,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -70,13 +74,15 @@ def write_json(path: str, doc: dict) -> None:
         f.write("\n")
 
 
-def dump_schemas(path: str, unnamed_ok: bool = False) -> list[int]:
-    """The dump schemas bko-holt load reads, from PATH: that bko-holt's
-    `--version --json` document (bko-holt-api, holt-json.md).  A bko-holt
-    from before dump_schemas is refused, since its image would fail the boot
-    check dump-schemas, and one whose features lack REQUIRED_FEATURES (from
-    before 3100b25 or 134286f), unless UNNAMED_OK (record-stick.py's recordings): then
-    one with no dump_schemas reads DUMP_SCHEMAS_UNNAMED."""
+def holt_api(path: str, unnamed_ok: bool = False) -> tuple[list[int], list[str] | None]:
+    """The dump schemas bko-holt load reads and its api features, from PATH:
+    that bko-holt's `--version --json` document (bko-holt-api, holt-json.md).
+    A bko-holt from before dump_schemas is refused, since its image would fail
+    the boot check dump-schemas, and one whose features lack REQUIRED_FEATURES
+    (from before 3100b25 or 134286f), unless UNNAMED_OK (record-stick.py's
+    recordings): then one with no dump_schemas reads DUMP_SCHEMAS_UNNAMED, and
+    one with no list of features gives None (the marker then has no
+    holt_features, as an image from before them)."""
     try:
         with open(path) as f:
             doc = json.load(f)
@@ -91,7 +97,7 @@ def dump_schemas(path: str, unnamed_ok: bool = False) -> list[int]:
                 "to a bko-holt at or after ae051fb")
         print(f"marker: bko-holt {doc.get('version')} names no dump_schemas (it predates them): "
               f"it reads dump schema {DUMP_SCHEMAS_UNNAMED[0]} only", file=sys.stderr)
-        return list(DUMP_SCHEMAS_UNNAMED)
+        return list(DUMP_SCHEMAS_UNNAMED), features(doc, path, unnamed_ok)
     s = doc["dump_schemas"]
     if not (isinstance(s, list) and s and all(type(x) is int and x > 0 for x in s)):
         die(f"--holt-api {path}: dump_schemas isn't a list of schema numbers ({s!r})")
@@ -102,7 +108,19 @@ def dump_schemas(path: str, unnamed_ok: bool = False) -> list[int]:
         what, since = REQUIRED_FEATURES[f]
         die(f"--holt-api {path}: bko-holt {doc.get('version')} lists no {f} in its features, "
             f"so its image couldn't {what}: refresh holt-bin (img-refresh-holt.sh) to a bko-holt at or after {since}")
-    return s
+    return s, features(doc, path, unnamed_ok)
+
+
+def features(doc: dict, path: str, unnamed_ok: bool) -> list[str] | None:
+    """The api document DOC's `features`, as the marker's holt_features: a
+    list of names, in bko-holt's order.  Anything else is refused, or None
+    with UNNAMED_OK (a recording: its marker then has no holt_features)."""
+    f = doc.get("features")
+    if isinstance(f, list) and all(isinstance(x, str) and re.fullmatch(r"[a-z0-9_]{1,64}", x) for x in f):
+        return f
+    if unnamed_ok:
+        return None
+    die(f"--holt-api {path}: features isn't a list of feature names ({f!r})")
 
 
 def main() -> int:
@@ -117,7 +135,7 @@ def main() -> int:
     ap.add_argument("--config-bin", action="append", default=[], metavar="FILE",
                     help="a program to put in the config partition's backotter/bin/")
     ap.add_argument("--holt-api", required=True, metavar="FILE",
-                    help="the image's `bko-holt --version --json`, for the marker's dump_schemas")
+                    help="the image's `bko-holt --version --json`, for the marker's dump_schemas and holt_features")
     ap.add_argument("--holt-api-unnamed-ok", action="store_true",
                     help="take a bko-holt from before dump_schemas as reading dump schema 1 (recordings only; "
                          "an image build refuses it)")
@@ -130,7 +148,7 @@ def main() -> int:
     for c in ("mkfs.vfat", "mmd", "mcopy"):
         if not shutil.which(c, path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin"):
             die(f"missing {c}")
-    dumps = dump_schemas(a.holt_api, a.holt_api_unnamed_ok)
+    dumps, holt_features = holt_api(a.holt_api, a.holt_api_unnamed_ok)
     os.makedirs(a.out_dir, exist_ok=True)
     config_sectors = a.config_mib * 2048
 
@@ -145,14 +163,17 @@ def main() -> int:
     image_id = str(uuid.uuid4())
     serial = secrets.token_hex(4).upper()
     built = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    write_json(os.path.join(a.out_dir, "backotter.json"), {
+    marker = {
         "format": "backotter-image", "schema": 1, "image_id": image_id,
         "built": built, "platform": a.platform,
         "base": {"os": a.base_os, "release": a.base_release}, "kernel": a.kernel,
         "zfs": zfs, "system_schemas": SYSTEM_SCHEMAS, "dump_schemas": dumps,
-        "config_partition": {"number": a.config_part, "sectors": config_sectors,
-                             "label": CONFIG_LABEL, "fat_serial": f"{serial[:4]}-{serial[4:]}"},
-    })
+    }
+    if holt_features is not None:
+        marker["holt_features"] = holt_features
+    marker["config_partition"] = {"number": a.config_part, "sectors": config_sectors,
+                                  "label": CONFIG_LABEL, "fat_serial": f"{serial[:4]}-{serial[4:]}"}
+    write_json(os.path.join(a.out_dir, "backotter.json"), marker)
     stick_json = os.path.join(a.out_dir, "stick.json")
     write_json(stick_json, {"format": "backotter-stick", "schema": 1,
                             "image_id": image_id, "stick_id": None})

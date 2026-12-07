@@ -214,7 +214,16 @@ pub struct Snap {
     pub bytes: Option<u64>,
 }
 
+/// The tag the backup tool gives a snapshot whose read-back after the
+/// backup failed (holt-json.md's open question 22, stick-config.md).
+pub const UNCHECKED_TAG: &str = "bko-unchecked";
+
 impl Snap {
+    /// Its check after the backup failed (`UNCHECKED_TAG`).
+    pub fn unchecked(&self) -> bool {
+        self.tags.iter().any(|t| t == UNCHECKED_TAG)
+    }
+
     pub fn short_id(&self) -> Clean {
         Clean::line(&self.id.chars().take(8).collect::<String>(), 8)
     }

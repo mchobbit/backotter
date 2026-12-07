@@ -276,6 +276,41 @@ def nvram_kept(d):
         ld.pop("evidence", None)
 
 
+def fallback_boot(src, dst):
+    """A restored disk's first boot on a blank NVRAM, by the removable path:
+    shim's fallback (fallback.efi, fbBOOT.efi) adds the machine's entry, puts
+    it first in the boot order and, with no TPM, starts it without a reset,
+    so BootCurrent stays the firmware's own entry for the disk.  A source
+    rebooted since its own first boot (MicroOS's prep) booted through that
+    entry.  Only when the restored boot order's first entry is byte for byte
+    the one the source booted, the restored BootCurrent is no file on a disk
+    and a restored ESP holds shim's fallback: BootCurrent and the loader's
+    evidence, which follows from it, are dropped from both, and the note
+    saying so is returned (else None).  The entries and the order are
+    compared as ever."""
+    def current(efi, n):
+        return next((e for e in efi.get("entries") or [] if e.get("number") == n), None)
+    es, ed = ((d.get("boot") or {}).get("efi") for d in (src, dst))
+    if not isinstance(es, dict) or not isinstance(ed, dict) or es.get("boot_current") == ed.get("boot_current"):
+        return None
+    s, d = current(es, es.get("boot_current")), current(ed, ed.get("boot_current"))
+    first = current(ed, (ed.get("boot_order") or [None])[0])
+    if not (s and d and first and s.get("file") and s.get("load_option_hex")):
+        return None
+    if first.get("load_option_hex") != s["load_option_hex"] or d.get("file") or any("HD(" in str(p) for p in d.get("device_path") or []):
+        return None
+    files = (str(f.get("path")) for e in dst["boot"].get("esps") or [] for f in (e.get("contents") or {}).get("files") or [])
+    if not any(re.fullmatch(r"(?i)efi/boot/(fallback|fb[a-z0-9]+)\.efi", f) for f in files):
+        return None
+    for x in (src, dst):
+        x["boot"]["efi"].pop("boot_current", None)
+        if isinstance(x["boot"].get("loader"), dict):
+            x["boot"]["loader"].pop("evidence", None)
+    return (f"the restored disk's first boot went by the removable path ({d.get('description')}): shim's fallback added "
+            f"\"{s.get('description')}\", the entry the source booted, first in the boot order, and started it without a reset "
+            "(BootCurrent and the loader's evidence not compared)")
+
+
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.
 # An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
 # bko-holt lacks it; properties.size, compared, says the same.
@@ -3278,6 +3313,9 @@ def main():
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+    fb = fallback_boot(src, dst)
+    if fb:
+        print(fb)
     # Lists whose order is the boot's, not the layout's: ZFS mounts its
     # datasets in parallel.
     for d in (src, dst):

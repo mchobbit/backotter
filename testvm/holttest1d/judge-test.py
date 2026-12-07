@@ -4858,5 +4858,43 @@ class AdjtimeMadeAtShutdown(unittest.TestCase):
         self.assertIn("time.rtc_from", out)
 
 
+class FallbackFirstBoot(unittest.TestCase):
+    """MicroOS since its 2026-12-06 image: shim's fallback is on the ESP."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    DISK = {"number": "0001", "load_option_hex": "01aa", "description": "UEFI Misc Device",
+            "device_path": ["PciRoot(0x0)/Pci(0x3,0x0)"], "file": None}
+    ENTRY = {"number": "0006", "load_option_hex": "01bb", "description": "opensuse-secureboot",
+             "device_path": ["HD(2,GPT,b41f,0x1800,0xa000)/File(\\EFI\\opensuse\\shim.efi)"], "file": "\\EFI\\opensuse\\shim.efi"}
+
+    def dump(self, current, evidence, order=("0006", "0001"), esp="EFI/BOOT/fallback.efi", entry=None):
+        return {"boot": {"efi": {"boot_current": current, "boot_order": list(order), "entries": [self.DISK, entry or self.ENTRY]},
+                         "loader": {"name": "grub", "evidence": [evidence]},
+                         "esps": [{"mounted_at": "/boot/efi", "contents": {"files": [{"path": esp, "size": 1}]}}]}}
+
+    def src(self, **kw):
+        return self.dump("0006", "firmware booted shim.efi", **kw)
+
+    def dst(self, **kw):
+        return self.dump("0001", "an ESP holds grubx64.efi", **kw)
+
+    def test_first_boot_by_the_removable_path(self):
+        out = self.good(self.src(), self.dst())
+        self.assertIn("went by the removable path", out)
+        self.assertNotIn("DIFF", out)
+        self.good(self.src(esp="EFI/BOOT/fbx64.efi"), self.dst(esp="EFI/BOOT/fbx64.efi"))
+
+    def test_otherwise_compared(self):
+        # No shim fallback on the ESP; the entry not first; another entry in its place.
+        cases = [(self.src(esp="EFI/BOOT/grub.efi"), self.dst(esp="EFI/BOOT/grub.efi")),
+                 (self.src(), self.dst(order=("0001", "0006"))),
+                 (self.src(), self.dst(entry=dict(self.ENTRY, load_option_hex="01cc")))]
+        for src, dst in cases:
+            self.assertIn("boot_current", self.bad(src, dst))
+        # The other way round: the source by the removable path, the restored disk not.
+        self.assertIn("boot_current", self.bad(self.dst(), self.src()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

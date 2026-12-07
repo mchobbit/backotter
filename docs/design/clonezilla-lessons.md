@@ -1,9 +1,22 @@
 # Lessons from Clonezilla: what BackOtter could take from it
 
-2026-11-27. Proposed, not approved. Nothing is built. This spec compares
+2026-11-27. Proposed, not approved; the user's answers so far are under
+"User decisions" below. Nothing is built. This spec compares
 BackOtter (bko) with Clonezilla, keeps the features of Clonezilla's that
 would help bko most, and plans them. It ranks them by what they do for
 restore fidelity and safety first, then automation, then convenience.
+
+**User decisions** (2026-12-01 and 2026-12-07; the build waits for the
+user's "Proceed"):
+- Build CL1-CL9, CL8 included (not deferred), plus CL10 and CL11 below.
+- Windows ISO: yes, but the user has no licence and will fetch a
+  no-licence ISO; step W waits for it. Until then CL2 is tested on
+  synthetic NTFS, exFAT and BitLocker fixtures.
+- Q1: no dual-boot machine to protect, but build dual-boot support anyway.
+- Q5: restoring onto different hardware is a potential goal, so CL9's
+  "other machine" notes are built in full.
+- The mounted-NTFS question is settled (CL1d below): a live bug, and a
+  partition mounted read-write gets option (a) of CL2j, with (b) opt-in.
 
 **Conventions.** est. marks an estimate. *Check* marks a fact to settle
 before the code that depends on it. [inferred] marks a claim from general
@@ -129,10 +142,30 @@ CL8 first.
     boot sector [inferred: BitLocker's volume header], content type
     `bitlocker`, version, no keys read. Also `FVE`'s "To Go" variant for
     removable drives [inferred].
-  - CL1d. Settle the mounted-NTFS case: the restore must not write a
-    foreign filesystem's files into the root. Either leave that path out of
-    the restore (a `!` glob, as `raw_globs` does) with a `not_restored`
-    note, or, with CL2, take the partition raw and leave its files out.
+  - CL1d. The mounted-NTFS case, settled 2026-12-01 by a real load run
+    on Cinqcent (null_blk target, holt-bin bf65165; files in
+    `~/backotter-work/clonezilla/ntfs-test`). It is a live bug, the same
+    for exFAT:
+    - With an fstab line (the usual case), the plan exits 0 with only the
+      "left empty" note. The run partitions and zeroes the target
+      (`zero_parts`), then `mount()` (`load/commands.rs` ~5481) mounts the
+      blank partition, because it never asks whether the device's content
+      was made and `mount_options` strips `nofail` and `noauto`. The mount
+      fails and load stops with exit 1, after the disks are wiped. A rerun
+      fails the same way.
+    - With no fstab line (udisks `/media/u/X`, a `.mount` unit, a manual
+      mount, or an unmapped disk), nothing leaves the path out of the
+      restore, so its files are written into the root filesystem, which
+      usually fills.
+    - The fix: `mount()` skips an fstab line whose device holds content
+      `format()` doesn't make (anything not in `self.filesystems`), but
+      still makes the mount point; `restore()` adds `!PATH/**` for every
+      backup source that no load mount covers, as `raw_globs` does; the
+      plan gives `not_restored` with the path, and warns when the
+      restored fstab line lacks `nofail` (the boot would wait, then drop
+      to emergency mode). fstab itself is restored as the source had it.
+      With CL2j (a), the partition is re-made and its files restored
+      instead, so the skip and the glob apply only where CL2j doesn't.
   - CL1e. `erase_required`'s text names the target by `describe()`
     (size, model, serial), as the plan's disk lines do.
 - **Platforms:** all. `format()` and `leaves()` are shared; the BSD,
@@ -443,6 +476,79 @@ CL8 first.
   (`check_plan`) on dumps with the new section; HoltTest2's dump judge
   ignores `host.hardware` when the guest's virtual NIC changes.
 
+### CL2j. A foreign filesystem mounted read-write (decided 2026-12-07)
+
+- A raw image of a filesystem mounted read-write is inconsistent: Linux
+  can't snapshot NTFS or exFAT, so the image would catch it mid-write.
+  GN3's rule (d2e34664) already refuses a partition mounted read-write.
+- **(a), the default (the user's choice):** load re-makes the filesystem
+  and restores its files from the snapshot, as it does for vfat: `mkntfs`
+  then `ntfslabel --new-serial` with the source's serial, or `mkfs.exfat`
+  then `tune.exfat -I` with the source's volume serial; label, cluster
+  size and sector size as the dump recorded them. The files come back
+  through the Linux view, so Windows ACLs, alternate data streams and
+  reparse points are lost: the plan says so in a `not_restored`-style
+  note of its own (`what: ntfs_files_only`). Needs ntfs-3g's `mkntfs` and
+  exfatprogs on the Linux stick.
+- **(b), opt-in:** a setting in the backup config (`raw_rw = [PARTUUID]`
+  or `raw_rw = foreign`): at backup time bko remounts the partition
+  read-only (or unmounts it) for the moment of the raw copy and remounts
+  it as it was. It refuses, and falls back to (a), when the remount fails
+  because files are open. This intrudes on the running system, so never
+  by default.
+- **Platforms:** Linux (the only system that mounts NTFS read-write in our
+  set); FreeBSD's fusefs-ntfs later.
+- **Tests:** the CL1d cases on `debian13-stack` (fstab line, no fstab
+  line, exFAT), with (a) bringing every file back and (b) giving a raw
+  image whose SHA-256 matches a read-only re-read.
+
+### CL10. Rescue a failing disk
+
+- **Clonezilla:** `-rescue` keeps going past read errors and records the
+  bad sectors, so a dying disk can still be saved.
+- **bko today:** a read error aborts or skips at the archiver's
+  discretion; nothing collects them, and nothing reads a disk that no
+  longer boots (that is CL8).
+- **Design:** with CL8's offline backup, a `--rescue` mode:
+  - the dump and the archiver keep going past read errors; each failed
+    file is listed with its path and error, never fatal;
+  - raw images (CL2) read in large blocks, then retry failed blocks in
+    small ones, recording bad ranges as holes in a map stored beside the
+    image, as ddrescue does [inferred];
+  - SMART status (`smartctl -H -A`) and the kernel's I/O errors go into
+    the dump;
+  - the order of work puts the user's files first and system files last,
+    since the disk may die mid-run;
+  - the report ends with the list of what was not saved.
+- **Platforms:** Linux first (the stick), then FreeBSD.
+- **Effort:** M, 2 d est., after CL8.
+- **Tests:** a QEMU disk with injected read errors (a dm-error or
+  dm-flakey table over a loop device in /mnt/bko-ram); every bad file
+  listed, every good file restored, no abort.
+
+### CL11. Restore into a VM image
+
+- **Clonezilla:** cannot; its images go back onto disks.
+- **bko today:** load targets block devices; HoltTest2 already restores
+  into QEMU guests' virtual disks from the host side.
+- **Design:** `bko-holt load --to-image FILE.qcow2 [--size N]`: load makes
+  a qcow2 (or raw) file, attaches it with `qemu-nbd` (or a loop device for
+  raw), restores into it as into a disk, detaches, and prints the QEMU
+  command line that boots it (OVMF for UEFI sources, with a copy of the
+  NVRAM entries in an OVMF vars file; SeaBIOS for BIOS). Uses:
+  - prove last night's backup restores and boots, without touching
+    hardware (a "virtual restore" check, the next step up from CL3);
+  - move a machine into a VM.
+  The plan notes what can't follow: TPM-sealed keys (offered a swtpm
+  state only if the source used none), Secure Boot keys, hardware the
+  restored system's config names (CL9's notes).
+- **Platforms:** Linux hosts with qemu-img and qemu-nbd; FreeBSD later
+  (`mdconfig` for raw).
+- **Effort:** M, 2 d est.
+- **Tests:** HoltTest2 cells restore into a qcow2 and boot it headless to
+  the login prompt on two pick-host hosts; one BIOS and one UEFI source;
+  a LUKS source unlocking with its key file.
+
 ## Decisions
 
 - **D1. Scope and order.** CL1, CL2, CL3, CL4 first; CL5, CL6 next; CL7
@@ -511,13 +617,17 @@ CL8 first.
 | CL6 | Done's "run this again" script (High subagent) | unit and pty tests; no secret in it | 0.75 d |
 | CL7 | the recipe, the boot entry, the one-shot (High subagents) | ImgTest2 unattended cell and refusals PASS; one BackShot1 cycle on the A100 | 3.5 d |
 | CL9 | `host.hardware` and the "other machine" notes | unit tests; redaction proof; HoltTest2 dump judge clean | 1 d |
+| CL2j | a read-write foreign filesystem: re-made with its files (a), raw by opt-in (b) | the CL1d cases on `debian13-stack` PASS both ways | 1 d |
+| CL8 | the offline backup from the stick (High subagents) | an offline dump and backup of a QEMU guest's disks restore by load; Linux first | 5 d |
+| CL10 | `--rescue` past read errors (High subagent) | dm-error/dm-flakey disk: bad files listed, good files restored, no abort | 2 d |
+| CL11 | `load --to-image` (High subagent) | HoltTest2 restore into qcow2, boots to login, BIOS and UEFI | 2 d |
 
 CL1 comes first: CL2 and CL3 report through its notes. CL3 needs nothing
 else. CL2 waits for GN3's `rawpart.rs` to land on main, and builds on it,
 not beside it. W can run beside CL2's code. CL7 needs CL6. Every source
 change goes through a High-effort subagent with tests, on main, committed
-when the user asks; farm jobs go through pick-host. Total 17 d est.,
-CL8 not counted.
+when the user asks; farm jobs go through pick-host. CL2j goes with CL2, CL10 after CL8. Total about 27 d est.,
+CL8 included.
 
 ## Test plan
 
@@ -594,7 +704,9 @@ CL8 not counted.
 6. CL6, the run as a command line (automation; S).
 7. CL7, the unattended restore (automation; L).
 8. CL9, the hardware inventory (convenience; S-M).
-9. CL8, the offline backup, in the backup tool's spec.
+9. CL8, the offline backup (rescue; L), built now (user, 2026-12-01).
+10. CL10, rescuing a failing disk, after CL8 (rescue; M).
+11. CL11, restoring into a VM image (safety, convenience; M).
 
 | | Feature | Clonezilla | Benefit | Effort | Platforms |
 |---|---|---|---|---|---|
@@ -606,4 +718,6 @@ CL8 not counted.
 | CL6 | Run as a command line | prints its `ocs-sr` line | automation | S | all |
 | CL7 | Unattended restore | `ocs_live_run`, `-batch` | automation | L | Linux, then FreeBSD |
 | CL9 | Hardware inventory | lshw, dmidecode | convenience | S-M | Linux first |
-| CL8 | Offline backup | its main mode | rescue | L | deferred |
+| CL8 | Offline backup | its main mode | rescue | L | Linux first |
+| CL10 | Failing-disk rescue | `-rescue` | rescue | M | Linux, then FreeBSD |
+| CL11 | Restore into a VM image | (none) | safety, convenience | M | Linux hosts |

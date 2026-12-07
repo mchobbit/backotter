@@ -755,6 +755,15 @@ RT3 found") and into `profile.rs`'s table, before RT4:
 - Images carry it as a tool from RT9: optional until RT13 (a missing binary
   is a warning, as `RUSTIC_REQUIRED` works for rustic-bko), required after.
   Its checks run in every boot-test from then on (D6).
+- Each image round builds rescue-bin and holt-bin from the same commit, or
+  rescue-bin from a later one (holt-json.md's open question 32, approved
+  2026-12-07).  The round reads both sets' `COMMIT` and refuses unless
+  holt-bin's is rescue-bin's or an ancestor of it (`git merge-base
+  --is-ancestor HOLT RESCUE` in the repository).  bko-rescue's knowledge
+  of the `bko-unchecked` tag isn't in the marker; the marker's
+  `holt_features` lists bko-holt's `layouts_since`, and this check makes
+  that name true of the image's bko-rescue too.  Not built: it comes with
+  RT9's rescue-bin set.
 
 ### Files that change
 
@@ -2127,7 +2136,8 @@ machine's backups hold their own (`layouts_since`, passed on by `stick
   since, and one a second before falls back (cargo test 313 + 15 on
   czerny); bko-holt now reads a null `layouts_since` as none, so such a
   machine is no longer unreadable.  A stick from before this knows
-  nothing of the tag or the time: holt-json.md's open question 32.
+  nothing of the tag or the time: holt-json.md's open question 32, built
+  2026-12-08 (below, "What open question 32 built").
 
 ## What open question 28 built
 
@@ -2169,6 +2179,36 @@ first row "(none: choose a backup)" with the focus.
 - The demo (`--demo`) has no Snapshot screen, so nothing changed there.
   A stick image built before this lacks the row: the next image round's
   rescue-bin brings it.
+
+## What open question 32 built
+
+2026-12-08, holt-json.md's open question 32 (approved 2026-12-07, the
+recommendation; b90af307, bko-holt's half 385dda00): a stick whose
+bko-holt doesn't pass `layouts_since` on.
+
+- `App::holt_since` (`app/mod.rs`): the api's `features` list
+  `layouts_since` (`SINCE_FEATURE`).  `Api` reads it beside
+  `fit_per_disk`.
+- Disks (`layout_file` in `layout.rs`): for a backup that holds no layout
+  of its own, when `holt_since` is false and the chosen machine's row has
+  no `layouts_since`, the stick's copy is still used, and the line is
+  `layout_from_stick_unsure` (`strings.rs`): the stick's bko-holt can't
+  say when the machine's backups began to keep one, so this backup may be
+  one whose check failed, and a newer image on the stick can tell.
+  Otherwise the line is `layout_from_stick`, as before.  A default
+  chosen: the stick's copy, not a refusal, since refusing would block
+  every backup from before the backup tool on such a stick.
+- Fixtures: `app-lovelace-nosince` (make-disk-fixtures.py's
+  `lovelace_nosince`); `since_feature` adds `layouts_since` to the other
+  app-lovelace scenarios that list `snapshot_layout`.
+- Tested on czerny (Rust 1.85.1): cargo build without warnings, cargo
+  test 335 + 15 passed
+  (`a_bko_holt_without_layouts_since_says_it_cant_tell` new),
+  abi/check.sh ok, pty-test.py, demo-test.py and app-test.py 0 failed
+  (`test_disks_nosince` new), holt_schema.py 575 checked, 0 problems.
+  No screen golden changed.
+- Waits on RT9: the image round's check that rescue-bin and holt-bin go
+  together ("The set and the images", above).
 
 ## What the staging root changed
 

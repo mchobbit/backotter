@@ -122,7 +122,7 @@ system.  It's read-only, so it describes the image, not the stick:
   "zfs": {"version": "2.4.1", "features": ["allocation_classes", "..."]},
   "system_schemas": [1],
   "dump_schemas": [1],
-  "holt_features": ["no_commit_env", "stop", "…", "luks_headers", "snapshot_layout"],
+  "holt_features": ["no_commit_env", "stop", "…", "luks_headers", "snapshot_layout", "…", "layouts_since"],
   "config_partition": {"number": 3, "sectors": 524288, "label": "BACKOTTER",
                        "fat_serial": "3F2A-9C71"}
 }
@@ -369,7 +369,10 @@ chosen (restic or borg).
   open question 22).  Absent until there is one: the tool leaves the key
   out (bko-holt reads a null as absent).  bko-rescue takes a
   backup at or after it that holds no system.json for a failed one, never
-  for one from before (below, "A snapshot whose read-back failed").
+  for one from before (below, "A snapshot whose read-back failed").  A
+  stick's bko-holt passes it on only from 26a79e4a; its api lists the
+  feature `layouts_since` from 385dda00 (holt-json.md's open question
+  32), and the backup tool warns of a stick whose marker lacks it.
   `stick --json` passes it on in the machine's row; any other value makes
   the row `unreadable`.
 - `keyboard` and `time` (top level, beside `layout`) are what the stick
@@ -803,7 +806,11 @@ of a machine whose stick copy names none, falls back to the stick's copy
 as before.  A typed address has no `layouts_since`: only the tag tells
 there.  A
 `layouts_since` bko-rescue can't read counts as the earliest time (every
-backup must then hold its own).
+backup must then hold its own).  A stick's bko-holt whose api doesn't
+list `layouts_since` drops the time (holt-json.md's open question 32,
+built 2026-12-08): when the machine's row then has none, the stick's
+copy is still used, and Disks says the backup may be one whose check
+failed and that a newer image on the stick can tell.
 
 bko-stick-backup (docs/design/stick-backup.md) doesn't do the same, and
 needn't: its snapshots hold no `/.bko-holt/system.json` (each run's
@@ -1085,6 +1092,15 @@ compares `system.json`'s `requirements` with the marker:
   stick's copy.  `schema_warnings` gives `snapshot_layout_missing`, on any
   document (with or without `layout`), with its words; a marker with no
   `holt_features` (from before 2026-12-07) is warned too, as it can't tell;
+- the marker's `holt_features` should list `layouts_since` (holt-json.md's
+  open question 32, built 2026-12-08, 385dda00): a stick's bko-holt
+  without it drops the machine's `layouts_since`, and an older bko-rescue
+  doesn't know `bko-unchecked`, so a backup whose read-back failed and
+  that holds no system.json is planned from the stick's copy with no
+  warning.  `schema_warnings` gives `layouts_since_missing`, on any
+  document, with its words; a marker with no `holt_features` is warned
+  too.  marker.py only says so on standard error, so an image built from
+  an older holt-bin is still made;
 - for kernel modules, the backup tool can't check the stick's module list from
   the marker alone; schema 1 only warns when the machine runs a newer kernel
   series than the stick (say 7.2 against 7.0);
@@ -1192,7 +1208,11 @@ feature means the stick can't import the pool at all.
   mark on Snapshot and its problem screen for such a backup.  Its review
   (4edd89f8): a null `layouts_since` is read as absent; a lost state
   file never moves it later (step 4).  A stick built before open
-  question 22 knows nothing of either: holt-json.md's open question 32.
+  question 22 knows nothing of either: holt-json.md's open question 32,
+  built 2026-12-08 (385dda00, b90af307): the api feature `layouts_since`,
+  the write-time warning `layouts_since_missing`, and bko-rescue's words
+  on Disks when its bko-holt lacks the feature.  The image round's check
+  that holt-bin and rescue-bin go together waits for RT9.
 - Not built: the backup tool's stick module (and so no system.json carries a
   `layout` yet), its keeping of the LUKS2 headers in the snapshot (steps
   1 to 4 above, step 2's staging as stage-backup.sh does it), its

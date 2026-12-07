@@ -508,7 +508,8 @@ Unchanged, plus one under `--json` only:
  "dump_schemas": [1],
  "features": ["no_commit_env", "stop", "progress", "candidates", "sizes",
               "stick", "recovery_words", "stick_copy", "luks_headers",
-              "snapshot_layout", "open_stage", "fit_per_disk"],
+              "snapshot_layout", "open_stage", "fit_per_disk",
+              "layouts_since"],
  "platform": {"os": "linux", "arch": "x86_64"},
  "run_dir": "/run/bko-holt", "no_commit": false}
 ```
@@ -518,8 +519,10 @@ Unchanged, plus one under `--json` only:
   instead of failing.  `no_commit` is whether `BKO_HOLT_NO_COMMIT` is in
   force for this process.  An image build copies `features` into the
   stick's marker as `holt_features` (open question 21), so the backup
-  tool can warn when a stick's bko-holt lacks `snapshot_layout`, and the
-  image's boot test checks the two lists are the same (`holt-features`).
+  tool can warn when a stick's bko-holt lacks `snapshot_layout` or
+  `layouts_since` (open question 32: its `stick --json` passes each
+  machine's `layouts_since` on), and the image's boot test checks the
+  two lists are the same (`holt-features`).
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn
@@ -1098,7 +1101,8 @@ only when it is a UUID), a string field over 4 KiB
   makes the row `unreadable` ("its layouts_since isn't a time in UTC"),
   and the member null: bko-rescue would otherwise take a backup that
   holds no layout for one from before.  A row from a bko-holt before this
-  has no member.
+  has no member.  The api's `features` lists `layouts_since` since open
+  question 32 (385dda00); bko-rescue says on Disks when it can't tell.
 - `keyboard` and `time` are system.json's top-level sections of those
   names passed on as they are.  Until the backup tool writes them (or
   where it left one out), the dump's own sections in system.json's
@@ -3836,6 +3840,117 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
 
+### What open question 32 built
+
+Built 2026-12-08 (open question 32, approved 2026-12-07 by the user, the
+recommendation; 385dda00 and b90af307), as far as it can be before RT9
+puts bko-rescue on the images and before the backup tool.
+
+- **The api feature (bko-holt):** `features` lists `layouts_since`
+  (`jsonout.rs`'s `FEATURES`, last): this bko-holt's `stick --json`
+  passes each machine's `layouts_since` on.  A bko-holt from 26a79e4a
+  passes it on but doesn't list it.
+- **The marker:** marker.py copies `features` into `holt_features` as
+  before, so a marker made with this bko-holt lists it.  When the image's
+  bko-holt lacks it, marker.py says so on standard error
+  (`WANTED_FEATURES`), and still writes the marker.
+- **The write-time check:** `schema_warnings` gives
+  `layouts_since_missing` when the marker's `holt_features` lacks
+  `layouts_since` or names none (`stick.rs`'s `SINCE_FEATURE`), on any
+  document, after `snapshot_layout_missing`.  Its words: "this stick's
+  bko-holt doesn't list layouts_since among its features, so it may not
+  tell a backup whose check failed (bko-unchecked, or made since this
+  machine's backups began to hold their own layout) from an older one:
+  if such a backup holds no layout of its own, the stick restores it
+  from the stick's copy, another backup's layout, with no warning; write
+  a newer image to the stick".  A marker with no list begins "this
+  stick's image is from before images named their bko-holt's features,
+  so it may not tell".
+- **bko-rescue:** `App::holt_since`, from the api's `features`
+  (`SINCE_FEATURE`).  When it is false and the chosen machine's row has
+  no `layouts_since`, a backup that holds no layout of its own is still
+  planned from the stick's copy, but Disks' line says: "This backup
+  holds no disk layout of its own: the stick's copy is used, written
+  ....  This stick's bko-holt can't say when this machine's backups
+  began to keep one, so this backup may be one whose check failed, and
+  the stick's copy another backup's layout.  A newer image on the stick
+  can tell." (`strings.rs`'s `layout_from_stick_unsure`).  A row with a
+  time (a bko-holt from 26a79e4a) is judged by it as before.  The tag
+  check is bko-rescue's own and needs nothing from bko-holt.
+- **The boot check:** unchanged.  `holt-features` already compares the
+  marker's list with bko-holt's, so a new image's `layouts_since` is
+  checked with the rest.
+- **The image round's check of the two sets:** not built.  No image
+  carries bko-rescue yet (RT9), and there is no rescue-bin set.  The
+  check is specified in rescue-tui.md, "The set and the images": the
+  round refuses unless holt-bin's `COMMIT` is rescue-bin's or an
+  ancestor of it.
+- **Defaults chosen** (each in one place):
+  - marker.py warns, and doesn't refuse, a bko-holt without
+    `layouts_since` (`WANTED_FEATURES`).  A holt-bin from 26a79e4a
+    passes the time on without listing it, and an image build shouldn't
+    stop for a name.  The backup tool's warning covers such a stick.
+  - A marker with no `holt_features` gets both `snapshot_layout_missing`
+    and `layouts_since_missing` (`schema_warnings`): each feature is
+    checked on its own.
+  - bko-rescue with a bko-holt without the feature uses the stick's copy,
+    with its words, and doesn't refuse (`layout.rs`'s `layout_file`):
+    refusing would block every backup from before the backup tool on
+    such a stick.
+  - One name stands for both halves, bko-holt's `layouts_since` and
+    bko-rescue's tag check (`stick.rs`'s `SINCE_FEATURE` comment): the
+    marker doesn't name bko-rescue's version, so the paired build (the
+    check above) makes the name true for both.
+- **Fixtures:** `make-disk-fixtures.py`'s `app-lovelace-nosince` (app-lovelace-unchecked's bko-holt as recorded, no
+  `layouts_since`; with `rustic/lovelace`), and `since_feature`, which
+  adds `layouts_since` to the api of the other app-lovelace scenarios
+  that list `snapshot_layout` (`app-lovelace-unchecked`,
+  `app-lovelace-luks-older`).  Regenerated in a scratch copy: nothing
+  else changed.  The Rust tests' `version_with_snapshot_layouts` lists
+  it; `version_without_since` doesn't.
+- **Tested:**
+  - holt's gate on chopin (holt-test.sh from a private tree of b1354878
+    plus these files, under `cmp-run.sh --reserve 2 4`, WEAR_TAG
+    `oq32:holt`): cargo-test 0 (1417 passed, 0 failed, 6 ignored),
+    golden-plans 0 (122 plans of 107 dumps, 0 differ, 0 break an
+    invariant), redact-corpus 0; redact-raw skipped (no raw dumps).  The
+    seven `stick-json` goldens re-blessed on purpose: `layouts_since` in
+    `image.holt_features`, nothing else.  `write_time_feature_check`
+    covers the new warning: no list, a list without either, a list with
+    `snapshot_layout` alone (round-20261206's), on `body` too.
+  - bko-rescue on czerny (Rust 1.85.1): cargo build with no warnings,
+    cargo test 335 + 15 passed (new:
+    `a_bko_holt_without_layouts_since_says_it_cant_tell`), abi/check.sh
+    ok (54 facts, 10 symbols), pty-test.py, demo-test.py and app-test.py
+    0 failed (new `test_disks_nosince`: the stick's copy after the
+    backup's own, a plan, and the words), holt_schema.py over the
+    scenarios 575 checked, 0 problems.  No screen golden changed.
+  - On the Mac: `test_marker.py` 16 tests OK (new
+    `test_a_bko_holt_that_names_no_layouts_since`;
+    `test_holt_features_detail_is_kept_whole` with 13 features still
+    fits the 400-character cut); `test_img.py` and
+    `test_boot_console.py` 181 tests OK (18 skipped); holt_schema.py over
+    the scenarios, holt's fixtures and corpus 717 checked, 0 problems.
+- **Waits on an image round:** no image or holt-bin set was rebuilt.
+  The next round's holt-bin must be from 385dda00 or later, and its
+  rescue-bin from b90af307 or later, for markers that list
+  `layouts_since` and for the Disks words.  round-20261206 and the
+  mybig512 rescue disk keep the hole until a newer image is written to
+  them; once the backup tool exists, each write to them warns.
+- **Waits on the backup tool:** calling `schema_warnings` before each
+  write and saying its warnings, as before.
+- **Waits on RT9:** the round's check that holt-bin and rescue-bin go
+  together.
+- **backup-store.md:** nothing changes.  `layouts_since` comes from the
+  stick's config partition, as before.  A location found by the disk
+  scan, or typed, has no machine row, so only the tag tells there.
+- **Not run:** a real image boot (none built).
+- **Spec problems:**
+  - The question has "its checks say so" for rescue-bin, but no image
+    round builds rescue-bin yet.  The check is specified, not built.
+  - Every image built before this has no `layouts_since`, so every write
+    warns until the next round, as with `snapshot_layout_missing` before.
+
 ### What open question 28 built
 
 Built 2026-12-07 in 4c472ad1 and 1273d33a (open question 28, the user's
@@ -5631,7 +5746,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     system.json alone (it holds no secret), and keep refusing headers
     there.
 32. **A stick that knows nothing of `bko-unchecked` or `layouts_since`**
-    (from the review of open questions 21 and 22, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).
+    (from the review of open questions 21 and 22, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-08 as far as it can be before RT9 and the backup tool, 385dda00 and b90af307: "What open question 32 built").
     Open question 21's write-time check asks only whether the stick's
     bko-holt has `snapshot_layout`.  Every image built from 134286f up
     to 26a79e4a has it, but not open question 22: round-20261206 and the

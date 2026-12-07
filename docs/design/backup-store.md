@@ -65,6 +65,11 @@ against well over 100.
    Approved 2026-12-07: bko-stick-backup moves a machine's folder to the new layout
    at its next run (same repository, rename only); bko-rescue reads the old
    layout read-only until the next image round after that.
+   On an old stick a failed read-back leaves its snapshot untagged; only
+   README.txt's "Checked snapshot:" says which passed.  The old-layout
+   reader treats newer snapshots as `bko-unchecked` (stick-config.md).
+   A rename alone would make them count as checked: holt-json.md open
+   question 46 (2026-12-08, open) asks what the move does.
 3. **Where on an sftp server or a plain directory?** Approved 2026-12-07: the
    `backotter/` folder at the path the user gives, same layout.
 

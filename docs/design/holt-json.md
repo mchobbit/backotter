@@ -3838,8 +3838,10 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
 
 ### What open question 28 built
 
-Built 2026-12-07 in 4c472ad1 (open question 28, the user's own
-design).  Only bko-rescue changed; bko-holt and the backup tool didn't.
+Built 2026-12-07 in 4c472ad1 and 1273d33a (open question 28, the user's
+own design), with review fixes 8703ff63 and "holt-json, stick-config,
+backup-store: review fixes for oq28".  Only bko-rescue changed;
+bko-holt and the backup tool didn't.
 
 - **Snapshot:** when the newest backup is tagged `bko-unchecked`, the
   list's first row is "(none: choose a backup)" and the focus starts on
@@ -3858,7 +3860,12 @@ design).  Only bko-rescue changed; bko-holt and the backup tool didn't.
   rescue-tui.md, "What open question 28 built", has the results.
 - **backup-store.md** (approved 2026-12-07, not built): its one layout
   keeps "checked" as no `bko-unchecked` tag, so the row needs no change
-  there.
+  there.  An old stick is different (the review, 2026-12-08): there a
+  failed read-back leaves its snapshot untagged, and only README.txt's
+  "Checked snapshot:" says which passed.  bko-rescue's old-layout reader
+  (backup-store.md, open question 2) treats newer snapshots as
+  `bko-unchecked` (stick-config.md).  What the move to the new layout
+  does with them is open question 46.
 - **Waits for:** the backup tool, which tags a backup `bko-unchecked`
   (until then no real backup has the tag); and the next image round's
   rescue-bin, which brings the row to a stick.
@@ -5541,7 +5548,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     P and `paths` `["P"]`, as rustic's).  Or a patch that only renames
     `paths`, which would leave the tree at `/`.
 28. **Snapshot's focus on an unchecked newest backup** (from open
-    question 22's build, 2026-12-07; answered 2026-12-07 by the user, neither listed choice: when the newest backup is tagged `bko-unchecked`, the list gets a first row "(none: choose a backup)" and the focus starts on it; Enter there chooses nothing and says to pick a backup; every backup stays listed and can be chosen; when the newest is checked, no such row and the focus starts on the newest as today; built 2026-12-07, 4c472ad1 and "holt-json, stick-config, rescue-tui, rescue-screens: open question 28 built": "What open question 28 built").  Snapshot's focus starts on
+    question 22's build, 2026-12-07; answered 2026-12-07 by the user, neither listed choice: when the newest backup is tagged `bko-unchecked`, the list gets a first row "(none: choose a backup)" and the focus starts on it; Enter there chooses nothing and says to pick a backup; every backup stays listed and can be chosen; when the newest is checked, no such row and the focus starts on the newest as today; built 2026-12-07, 4c472ad1 and 1273d33a, review fixes 8703ff63 and "holt-json, stick-config, backup-store: review fixes for oq28": "What open question 28 built"; an old stick's checked snapshots: open question 46).  Snapshot's focus starts on
     the newest backup (rescue-screens.md).  Since open question 22 the
     newest may be tagged `bko-unchecked`: its read-back after the backup
     failed.  If it still holds its own system.json (only the headers'
@@ -5807,3 +5814,31 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     stamped before 2001 until it is copied off, and say so on the end
     screens as for a log from the future (about 0.25 d; the logs may
     then pass 10, as under open question 26).
+46. **An old stick's checked snapshots** (from open question 28's
+    review, 2026-12-08; open).  On a stick of today's layout
+    (bko-stick-backup's BKOBACKUP, e.g. the Gigastone) no snapshot is
+    tagged `bko-unchecked`.  A run whose read-back failed leaves its
+    snapshot untagged; only the machine's README.txt "Checked snapshot:
+    ID" (and restorable.json, for the last run) says which passed.
+    backup-store.md's open question 2 has bko-stick-backup move a
+    machine's folder to the new layout at its next run, "same
+    repository, rename only", and there "checked" is the tag alone.
+    Take the Gigastone with lovelace's newest run failed in its
+    read-back: after a rename-only move that snapshot counts as checked.
+    Snapshot then shows no "(none: choose a backup)" row, the focus is
+    on it, and Enter restores the backup whose check failed.  The
+    old-layout reader in bko-rescue (not built) treats it as unchecked
+    (stick-config.md); the move has no such rule.  A folder that names
+    no checked snapshot (backed up before the ID was recorded, or the
+    line names a snapshot the repository no longer has) has no rule
+    either; with no README.txt at all no check ever passed.
+    *Recommended:* before it renames, the move tags `bko-unchecked`
+    every snapshot newer than the checked one; with no README.txt,
+    every snapshot; with a README.txt but no usable ID, the newest only
+    (it gets the row; bko-stick-restore today just says its check can't
+    be confirmed).  bko-rescue's old-layout reader treats the same ones
+    as unchecked, writing nothing.  It is one `tag --add` on a
+    repository the run writes to anyway.  stick-backup-qemu.py's
+    migration case gains a failed newest and a folder with no ID.
+    Or rename only, as approved, and let a failed run's snapshot count
+    as checked after the move.

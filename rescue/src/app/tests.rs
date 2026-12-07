@@ -120,6 +120,8 @@ struct Fake {
     snaplayout: Option<SnapAns>,
     /// rustic-bko's `snapshots --json`, when not the fixture's.
     snapshots: Option<Vec<u8>>,
+    /// The plans' `tokens`, in place of the scenario's (`[]`).
+    tokens: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -361,7 +363,11 @@ impl Fake {
                 "load" => match self.call_seen(&a) {
                     Some(c) => {
                         let code = fs::read_to_string(c.join("exit")).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-                        Output { code: Some(code), stdout: fs::read(c.join("stdout")).unwrap_or_default(), ..Output::default() }
+                        let mut stdout = fs::read(c.join("stdout")).unwrap_or_default();
+                        if let Some(t) = self.tokens {
+                            stdout = String::from_utf8(stdout).unwrap().replace("\"tokens\":[]", &format!("\"tokens\":{t}")).into_bytes();
+                        }
+                        Output { code: Some(code), stdout, ..Output::default() }
                     }
                     None => Output { code: Some(98), stderr: format!("fake: no call of {} matches {a:?}", self.disks).into_bytes(), ..Output::default() },
                 },
@@ -584,6 +590,7 @@ fn t_with(holt: &str, rustic: &str, wh: Where, dry_run: bool, f: impl FnOnce(&mu
         luks: None,
         snaplayout: None,
         snapshots: None,
+        tokens: None,
     };
     f(&mut fake);
     let session = Session::new(&base).unwrap();
@@ -926,7 +933,7 @@ fn rustics_failures_each_have_their_help() {
             }
         }
         let base = t.base.0.clone();
-        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, no_fit: false, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None };
+        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, no_fit: false, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None, tokens: None };
         t.app = App::new(Box::new(Failing(fake, stderr)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
         let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, B(B_RAW), Reply::Ok, Back, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit, "{title}");
@@ -2566,9 +2573,9 @@ fn a_failed_restore_under_a_wrong_clock_keeps_its_log() {
     assert_eq!(fs::read(on.join("20261123T142630Z.log.gz")).unwrap(), format!("gzip:{FAKE_LOG}").into_bytes());
     let title = "Problem: the restore stopped at \"Make it bootable\"";
     let flat = ui.flat(title, 0);
-    // The clock's words take the path's rows: the box has none to spare.
-    assert!(flat.contains("The log is on the stick, in lovelace's folder.  A clock looks wrong: another log there is stamped 2026-12-10 09:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC), so none was removed: copy old ones off."), "{flat}");
-    assert!(!flat.contains("restore-logs/") && flat.contains("copy old ones off. < Help >"), "{flat}");
+    // The clock's words take the path's rows.
+    assert!(flat.contains("The log is on the stick, in lovelace's folder.  A clock looks wrong: another log there is stamped 2026-12-10 09:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC), so none was removed.  If that time is still to come, copy that log off."), "{flat}");
+    assert!(!flat.contains("restore-logs/") && flat.contains("copy that log off. < Help >"), "{flat}");
     ui.golden(title, 0, "failure-log-clock");
 }
 
@@ -2599,8 +2606,36 @@ fn a_restore_under_a_right_clock_removes_the_oldest_log() {
         assert_eq!(left, want, "future {future}");
         let flat = ui.flat("lovelace is restored", 0);
         assert!(flat.contains("The log is on the stick, in lovelace's folder."), "{flat}");
-        assert_eq!(flat.contains("A clock looks wrong: another log there is stamped 2099-01-01 00:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC), so none was removed: copy old ones off."), future, "{flat}");
+        assert_eq!(flat.contains("A clock looks wrong: another log there is stamped 2099-01-01 00:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC), so none was removed.  If that time is still to come, copy that log off."), future, "{flat}");
     }
+}
+
+#[test]
+fn a_full_done_under_a_wrong_clock_still_says_to_remove_the_stick() {
+    // Done with its passphrase line and a TPM2 token's note is 16 rows of
+    // the box's 17.  A log from the future (2099): the clock's long words
+    // would push "Remove the stick" out of the box, so the short ones
+    // show, and the last line is still there.
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.disks = "app-rec-restore".into();
+        f.in_turn = true;
+        f.tokens = Some(r#"[{"container":"md1_crypt","kind":"systemd-tpm2"}]"#);
+    });
+    let mut old: Vec<String> = (1..=10).map(|d| format!("202611{d:02}T090000Z.log.gz")).collect();
+    old.push("20990101T000000Z.log.gz".into());
+    logs_on_stick(&t, &old);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    let on = t.base.0.join("stick/backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs");
+    assert_eq!(fs::read_dir(&on).unwrap().count(), 12, "none removed");
+    let title = "lovelace is restored";
+    let flat = ui.flat(title, 0);
+    assert!(flat.contains("systemd-cryptenroll --tpm2-device=auto DEVICE"), "{flat}");
+    assert!(flat.contains("The log is on the stick, in lovelace's folder.  A clock looks wrong, so no old log was removed."), "{flat}");
+    assert!(!flat.contains("2099-01-01"), "{flat}");
+    assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{flat}");
+    ui.golden(title, 0, "done-log-clock");
 }
 
 #[test]

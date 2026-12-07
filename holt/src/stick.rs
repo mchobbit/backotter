@@ -1683,17 +1683,18 @@ fn mib_tenths(n: u128, up: bool) -> String {
 /// once it is written, the partition can't also hold the machine's restore
 /// logs: `LOGS_KEPT` of `LOG_MAX`, plus the one being written, less what its
 /// logs take now, and never less than the one being written (more than
-/// `LOGS_KEPT` are there under a wrong clock: open question 26).  The write follows the steps of "How it writes": the
-/// machine's folder is made if it isn't there, the new file is written
-/// while the old two stand, then system.json becomes system.prev.json
-/// (freeing the old one and its `.sha256`), then the new `.sha256` is
-/// written.  Each file and folder takes whole clusters, each `.sha256`
-/// one.  The words say what makes room: other machines' folders and
-/// bko-rescue's bug reports (with the room they take), when there are
-/// some; else free room on the partition; and a newer image, on an older
-/// image's smaller partition.  The backup tool isn't built: `stick_write` is
-/// what it calls, which calls this for the whole file and, on a refusal,
-/// for the file without its layout (holt-json.md's open question 16).
+/// `LOGS_KEPT` are there under a wrong clock: open question 26).  The
+/// write follows the steps of "How it writes": the machine's folder is
+/// made if it isn't there, the new file is written while the old two
+/// stand, then system.json becomes system.prev.json (freeing the old one
+/// and its `.sha256`), then the new `.sha256` is written.  Each file and
+/// folder takes whole clusters, each `.sha256` one.  The words say what
+/// makes room: other machines' folders and bko-rescue's bug reports (with
+/// the room they take), when there are some; else free room on the
+/// partition; and a newer image, on an older image's smaller partition.
+/// The backup tool isn't built: `stick_write` is what it calls, which
+/// calls this for the whole file and, on a refusal, for the file without
+/// its layout (holt-json.md's open question 16).
 pub fn room_check(
     m: &Marker,
     system_len: u64,

@@ -152,8 +152,9 @@ password read's too) and on a panic's unwinding.  Bug reports go to
 isn't later than every other on the stick removes none: a clock is wrong,
 and "Report saved" says so.  Restore logs keep the same rule: each
 machine's 10 newest, and a log whose stamp isn't later than every other
-there removes none, and Done or Failure says so.  For the tests, which don't run as root:
-`BKO_RESCUE_RUN_DIR` names that directory, and
+there removes none, and Done or Failure says so (in short when the box
+has no room for the long words).  For the tests, which don't run as
+root: `BKO_RESCUE_RUN_DIR` names that directory, and
 `BKO_RESCUE_ASSUME_REACHABLE=1` counts every server as reachable (the
 fakes have none); nothing on a stick sets either.
 

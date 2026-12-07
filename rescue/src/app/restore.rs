@@ -27,9 +27,10 @@
 //! - A log whose stamp isn't later than every other log there removes
 //!   none (holt-json.md's open question 26): a clock is wrong, this
 //!   computer's or the one that saved the later log, and "newest" can't be
-//!   told.  The end screen says so, with the latest stamp.  The log just
-//!   written is never removed.  A log from the future stops the removal
-//!   until it is copied off, so there may be more than LOGS_KEPT.
+//!   told.  The end screen says so, with the latest stamp, or in short
+//!   when its box has no room (`fit_log`).  The log just written is never
+//!   removed.  A log from the future stops the removal until it is copied
+//!   off, so there may be more than LOGS_KEPT.
 //! - While a detached load runs, the session's files are kept for it
 //!   (`Session::keep`) and `run.json` beside the sessions says where, so a
 //!   bko-rescue started again follows it and wipes them once it is gone.
@@ -1024,19 +1025,24 @@ impl App {
         }
     }
 
-    fn log_words(&self, at_length: bool) -> String {
+    /// The log's words for an end screen, the longest first: the screen
+    /// takes the first that fits its box (`fit_log`).  AT_LENGTH gives the
+    /// path first (Failure).  A wrong clock's words (open question 26)
+    /// take the path's place, then go short, then go: the screen's last
+    /// line (Done's "Remove the stick") must never be cut for them.
+    fn log_words(&self, at_length: bool) -> Vec<String> {
         let host = self.restore_host();
         match self.restore.as_ref().and_then(|r| r.log.clone()) {
-            // A wrong clock: its words take the path's rows (the new log's
-            // stamp names it), so Failure's box still holds them.
             Some(LogAt::Stick { clock: Some((new, latest)), .. }) => {
-                format!("{}  {}", s::log_on_stick(&host), s::logs_clock(&super::report::stamp_words(&new), &super::report::stamp_words(&latest)))
+                let on = s::log_on_stick(&host);
+                let long = s::logs_clock(&super::report::stamp_words(&new), &super::report::stamp_words(&latest));
+                vec![format!("{on}  {long}"), format!("{on}  {}", s::LOGS_CLOCK_SHORT), on]
             }
-            Some(LogAt::Stick { dir, file, .. }) if at_length => s::log_on_stick_at(&host, &dir, &file),
-            Some(LogAt::Stick { .. }) => s::log_on_stick(&host),
-            Some(LogAt::Ram { path, why }) => s::log_in_ram(Clean::line(&path, cap::LINE).as_str(), Clean::line(&why, cap::LINE).as_str()),
-            Some(LogAt::None(why)) => s::log_none(Clean::line(&why, cap::LINE).as_str()),
-            None => String::new(),
+            Some(LogAt::Stick { dir, file, .. }) if at_length => vec![s::log_on_stick_at(&host, &dir, &file), s::log_on_stick(&host)],
+            Some(LogAt::Stick { .. }) => vec![s::log_on_stick(&host)],
+            Some(LogAt::Ram { path, why }) => vec![s::log_in_ram(Clean::line(&path, cap::LINE).as_str(), Clean::line(&why, cap::LINE).as_str())],
+            Some(LogAt::None(why)) => vec![s::log_none(Clean::line(&why, cap::LINE).as_str())],
+            None => vec![String::new()],
         }
     }
 
@@ -1046,24 +1052,23 @@ impl App {
         let r = self.restore.as_ref().expect("a restore ended");
         let assemble = self.assemble();
         let took = r.took_ms.map(dur);
-        let mut text = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
-        text.push('\n');
+        let mut head = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
+        head.push('\n');
         if !self.keys.is_empty() {
-            text.push_str(s::DONE_PASSPHRASE);
-            text.push_str("\n\n");
+            head.push_str(s::DONE_PASSPHRASE);
+            head.push_str("\n\n");
         }
         let after = self.after_first();
         if !after.is_empty() {
-            text.push_str(s::AFTER_FIRST);
+            head.push_str(s::AFTER_FIRST);
             for a in &after {
-                text.push('\n');
-                text.push_str(a);
+                head.push('\n');
+                head.push_str(a);
             }
-            text.push_str("\n\n");
+            head.push_str("\n\n");
         }
-        text.push_str(&self.log_words(false));
-        text.push_str("\n\n");
-        text.push_str(&s::remove_stick(&host));
+        let tail = s::remove_stick(&host);
+        let text = fit_log(full, self.log_words(false), |log| format!("{head}{log}\n\n{tail}"));
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
         m.chrome.keys = Some(o(s::DONE_KEYS));
@@ -1189,20 +1194,23 @@ impl App {
             None => s::STOPPED_EARLY.to_string(),
         };
         let r = self.restore.as_ref().expect("a restore ended");
-        let mut text = if full { format!("{}\n", rows_two(&r.rows, &assemble, None)) } else { String::new() };
-        text.push_str(&body);
-        text.push_str("\n\n");
-        text.push_str(s::BACKUP_SAFE);
-        let log = self.log_words(true);
-        if !log.is_empty() {
-            text.push_str("\n\n");
-            text.push_str(&log);
-        }
+        let mut head = if full { format!("{}\n", rows_two(&r.rows, &assemble, None)) } else { String::new() };
+        head.push_str(&body);
+        head.push_str("\n\n");
+        head.push_str(s::BACKUP_SAFE);
         let attached = r.attached.is_some() || self.reviewed.is_empty();
-        if attached {
-            text.push_str("\n\n");
-            text.push_str(s::ATTACHED_NO_RETRY);
-        }
+        let text = fit_log(full, self.log_words(true), |log| {
+            let mut t = head.clone();
+            if !log.is_empty() {
+                t.push_str("\n\n");
+                t.push_str(log);
+            }
+            if attached {
+                t.push_str("\n\n");
+                t.push_str(s::ATTACHED_NO_RETRY);
+            }
+            t
+        });
         let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(&title), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
         m.buttons = vec![Button::other(s::BTN_HELP, Some('h'), B_HELP)];
         if !attached {
@@ -1633,6 +1641,23 @@ fn screen_text(r: &Restore, assemble: &[String], full: bool, host: &str, dry: bo
     Clean::text(&t, cap::PROBLEM)
 }
 
+/// An end screen's text, from BUILD with the first of the log's WORDS
+/// (`log_words`, the longest first) whose text fits the box: text past
+/// MAX_BODY rows is cut, not scrolled.  The last words when none fits (as
+/// before open question 26), and the first on a line Ui, which cuts
+/// nothing.
+fn fit_log(full: bool, words: Vec<String>, build: impl Fn(&str) -> String) -> String {
+    let fits = |t: &str| crate::text::wrap(&Clean::text(t, cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY);
+    let mut last = String::new();
+    for w in &words {
+        last = build(w);
+        if !full || fits(&last) {
+            break;
+        }
+    }
+    last
+}
+
 /// A failed stage's error as Failure shows it: `grub-install failed (exit
 /// status 1):` and bko-holt's lines under it, at most ERROR_LINES.
 fn failure_text(what: &str, f: Option<&Failure>) -> String {
@@ -1746,13 +1771,12 @@ pub(crate) fn logs_to_remove(names: &[String], new: &str, keep: usize) -> (Vec<S
 /// many went, or NEW's stamp and the latest other when none did.
 pub(crate) fn prune(dir: &Path, keep: usize, new: &str) -> super::report::Pruned {
     let Ok(rd) = std::fs::read_dir(dir) else { return super::report::Pruned::default() };
-    let names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
+    // Files only: a folder with a log's name is no log, and can't go.
+    let names: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
     let (gone, latest) = logs_to_remove(&names, new, keep);
-    for x in &gone {
-        let _ = std::fs::remove_file(dir.join(x));
-    }
+    let removed = gone.iter().filter(|x| std::fs::remove_file(dir.join(x)).is_ok()).count();
     let clock = latest.map(|l| (log_stamp(new).unwrap_or_default().to_string(), l));
-    super::report::Pruned { removed: gone.len(), clock }
+    super::report::Pruned { removed, clock }
 }
 
 #[cfg(test)]
@@ -2015,5 +2039,38 @@ mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 11);
         assert_eq!(std::fs::read(d.join("20000101T000312Z.log.gz")).unwrap(), b"the failed restore's log");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_named_as_a_log_is_no_log() {
+        // A folder with a log's name: never counted, never "removed".
+        let d = std::env::temp_dir().join(format!("bko-rescue-prune-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("20990101T000000Z.log")).unwrap();
+        std::fs::create_dir_all(d.join("20200101T000000Z.log")).unwrap();
+        for i in 0..11 {
+            std::fs::write(d.join(format!("202611{:02}T120000Z.log.gz", i + 1)), b"x").unwrap();
+        }
+        let p = prune(&d, 10, "20261111T120000Z.log.gz");
+        assert_eq!(p, super::super::report::Pruned { removed: 1, clock: None });
+        assert!(!d.join("20261101T120000Z.log.gz").exists() && d.join("20990101T000000Z.log").is_dir() && d.join("20200101T000000Z.log").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_end_screen_takes_the_longest_log_words_that_fit() {
+        let rows = |n: usize| (1..=n).map(|i| format!("row {i}")).collect::<Vec<_>>().join("\n");
+        let words = || vec!["long ".repeat(40).trim_end().to_string(), "short words".to_string(), "least".to_string()];
+        // 15 rows and the last: the long words (3 rows) don't fit, the
+        // short ones do.
+        let build = |head: String| move |log: &str| format!("{head}\n{log}\nRemove the stick.");
+        assert!(fit_log(true, words(), build(rows(14))).contains("short words\nRemove"));
+        assert!(fit_log(true, words(), build(rows(12))).contains("long long\nRemove"));
+        // None fits: the last, as before.
+        assert!(fit_log(true, words(), build(rows(20))).contains("least\nRemove"));
+        // A line Ui cuts nothing: the first.
+        assert!(fit_log(false, words(), build(rows(20))).contains("long long\nRemove"));
+        let t = fit_log(true, words(), build(rows(14)));
+        assert!(crate::text::wrap(&Clean::text(&t, usize::MAX), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY));
     }
 }

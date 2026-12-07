@@ -14,16 +14,18 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      computer with a Crucial P3 1 TB, the WD Red moved over, a
                      Kingston 480 GB with photos and the stick: the Disks
                      mock's, the offer's (the Kingston, 4.3 % smaller) and the
-                     much bigger disk's (the Crucial)
+                     much bigger disk's (the Crucial: kept, or / grown to fill
+                     it with --fit sda=fill, RT10n)
   app-lovelace-dry   app-lovelace, its api document app-dry's (no_commit true)
   app-lovelace-small hand-written: the "Too small for the data" variant, a WDC
                      320 GB (38.7 % smaller: the user decides) and a Transcend
                      64 GB (the data doesn't fit)
   app-lovelace-sizes hand-written: the size screens' other rows, on a computer
                      with a Samsung 525 GB (4.9 % bigger: the grow offer), a
-                     Kingston 200 GB (64.6 % smaller, the data fitting:
-                     beyond bko-holt's 50 %), a Toshiba 400 GB bko-holt
-                     can't resize onto (cant_resize) and the stick
+                     Kingston 200 GB (64.6 % smaller, the data fitting: past
+                     --fit-largest's 50 %, so the user decides, --fit sda=65),
+                     a Toshiba 400 GB bko-holt can't resize onto
+                     (cant_resize) and the stick
   app-lovelace-trouble hand-written: lovelace's key kept elsewhere once both
                      disks are named (key_blocked), and no answer to the
                      Kingston's second plan (plan_failed)
@@ -69,8 +71,11 @@ none is recorded.  Every one passes holt_schema.py, as bko-holt's own do.
 Each call's argv is the shape bko-rescue builds (src/app/holt_args.rs):
 
     load LAYOUT --json STAGE --repo R --password-file F [--key-file N=F]...
-         [--map S=T]... [--erase T]... --snapshot ID [--fit-largest P]
+         [--map S=T]... [--erase T]... --snapshot ID [--fit sda=P|fill]
          [--reformat M=T]...
+
+(every fit here is old disk 1's, sda: bko-rescue gives each disk its own
+--fit, RT10n)
 
 so the Rust tests' fake and fake-bko-holt answer the same calls.  Each
 scenario also has `03-copy`, `bko-holt stick --copy` of lovelace's layout
@@ -116,7 +121,7 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
     if stage not in ("plan", "status"):
         a += ["--expect-plan", "*"]
     if fit is not None:
-        a += ["--fit-largest", str(fit)]
+        a += ["--fit", "sda=%s" % fit]
     for m in reformat:
         a += ["--reformat", m]
     for lv in empty:
@@ -516,8 +521,10 @@ def size(src, node_bytes):
     if node_bytes > total:
         extra = node_bytes - total
         pct = -(-extra * 100 // old)
-        v.update(verdict="bigger", data_fits=True)
-        if pct <= 50:
+        # --fit SRC=fill: the largest takes the extra, in whole MiB.
+        v.update(verdict="bigger", data_fits=True,
+                 grow={"possible": True, "to_bytes": old + extra // (1 << 20) * (1 << 20), "why": None})
+        if pct <= 99:
             v.update(fit_pct=pct, new_bytes=old + extra, change_pct=round(extra * 1000 / old) / 10)
         return v
     most = (node_bytes - other) // (1 << 20) * (1 << 20)
@@ -529,7 +536,8 @@ def size(src, node_bytes):
         return v
     change = round((old - most) * 1000 / old) / 10
     pct = -(-(old - most) * 100 // old)
-    v.update(verdict="smaller" if pct <= 50 else "beyond_limit", fit_pct=pct if pct <= 50 else None,
+    # --fit takes up to 99 % (RT10n); past it, beyond_limit.
+    v.update(verdict="smaller" if pct <= 99 else "beyond_limit", fit_pct=pct if pct <= 99 else None,
              new_bytes=most, change_pct=change)
     return v
 
@@ -613,25 +621,28 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
                           ours=False, recorded=False, erase=bool(maps), will_erase=True, writes=["partition", "assemble", "format"],
                           size=None if sz["verdict"] == "same" else sz)
             if sz["verdict"] != "same" and fit is None and sz["verdict"] != "bigger":
-                problems.append({"code": "target_too_small", "text": "%s -> %s: the target is smaller than the source (%d < %d bytes); --fit-largest %s would fit it"
-                                 % (src["name"], c["path"], c["size_bytes"], src["size_bytes"], sz["fit_pct"]),
+                problems.append({"code": "target_too_small", "text": "%s -> %s: the target is smaller than the source (%d < %d bytes); --fit %s=%s would fit it"
+                                 % (src["name"], c["path"], c["size_bytes"], src["size_bytes"], src["name"], sz["fit_pct"]),
                                  "disk": src["name"], "target": c["node"], "target_bytes": c["size_bytes"], "source_bytes": src["size_bytes"]})
-            if fit is not None:
+            # Old disk 1's own --fit: no other disk changes (RT10n).
+            if fit is not None and src["name"] == "sda":
                 old = src["largest"]["size_bytes"]
-                if sz["verdict"] == "bigger":
+                if sz["verdict"] == "bigger" and fit == "fill":
+                    new = sz["grow"]["to_bytes"]
+                elif sz["verdict"] == "bigger":
                     new = old + min(c["size_bytes"] - src["size_bytes"], old * fit // 100)
                 elif sz["verdict"] == "same":
                     new = old
                 else:
                     new = sz["new_bytes"]
-                fits.append({"disk": src["name"], "target": c["node"], "pct": fit, "sector": 512,
+                fits.append({"disk": src["name"], "target": c["node"], "pct": fit, "flag": "--fit sda=%s" % fit, "sector": 512,
                              "old_bytes": src["size_bytes"], "new_bytes": c["size_bytes"],
                              "old_last_sector": src["size_bytes"] // 512 - 34, "new_last_sector": c["size_bytes"] // 512 - 34,
                              "partition": {"number": 3 if src["name"] == "sda" else 1, "name": src["largest"]["partition"], "what": "ext4 in LUKS2",
                                            "old_sectors": old // 512, "new_sectors": new // 512},
                              "moved": [], "data": [], "notes": []})
                 if new != old:
-                    notes.append({"code": "fit_change", "text": "%s -> %s: %s from %d to %d bytes (--fit-largest %d)" % (src["name"], c["path"], src["largest"]["partition"], old, new, fit),
+                    notes.append({"code": "fit_change", "text": "%s -> %s: %s from %d to %d bytes (--fit sda=%s)" % (src["name"], c["path"], src["largest"]["partition"], old, new, fit),
                                   "disk": src["name"], "target": c["node"]})
         else:
             problems.append({"code": "not_mapped", "text": "%s: no target disk; give --map %s=DEV" % (src["name"], src["name"]), "disk": src["name"]})
@@ -645,7 +656,7 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
     tg = {s: (targets[s][0]["path"] if s in targets else "/dev/" + s) for s in ("sda", "sdb")}
     return {
         "format": "bko-holt-plan", "schema": 1, "version": "0.2.6", "generated": GEN, "dry_run": False,
-        "ok": not problems, "exit": 4 if problems else 0, "plan_sha256": sha(len(maps) * 7 + (fit or 0) + 3 * len(reformat) + int(keys_given)),
+        "ok": not problems, "exit": 4 if problems else 0, "plan_sha256": sha(len(maps) * 7 + {None: 0, "fill": 100}.get(fit, fit) + 3 * len(reformat) + int(keys_given)),
         "layout": {"path": "/run/bko-rescue/s-1-0/layout.json", "sha256": sha(1)},
         "args": ["load", "/run/bko-rescue/s-1-0/layout.json", "--json"],
         "source": {"hostname": "lovelace", "os": {"id": "debian", "version_id": "13", "name": "Debian GNU/Linux 13 (trixie)"},
@@ -711,9 +722,16 @@ def lovelace(scen="app-lovelace", version="stick-three", review=None):
     kg2 = {"sda": (KINGSTON, "map"), "sdb": (WDRED_HERE, "map")}
     w(load("plan", maps=[("sda", KG), ("sdb", WD)], erase=2, fit=5), plan(cands, kg2, maps=[1, 2], fit=5))
     w(load("plan", keys, [("sda", KG), ("sdb", WD)], 2, fit=5), plan(cands, kg2, maps=[1, 2], keys_given=True, fit=5))
+    # The Crucial grown to fill (--fit sda=fill): the much bigger disk's
+    # second plan, then on to Review.
+    ct = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "serial")}
+    w(load("plan", maps=[("sda", CT)], erase=1, fit="fill"), plan(cands, ct, maps=[1], fit="fill"))
+    w(load("plan", maps=[("sda", CT), ("sdb", WD)], erase=2, fit="fill"), plan(cands, both, maps=[1, 2], fit="fill"))
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, fit="fill"), plan(cands, both, maps=[1, 2], keys_given=True, fit="fill"))
     for k in ((), keys):
         w(load("status", k, [("sda", CT), ("sdb", WD)]), STATUS_FRESH)
         w(load("status", k, [("sda", KG), ("sdb", WD)], fit=5), STATUS_FRESH)
+        w(load("status", k, [("sda", CT), ("sdb", WD)], fit="fill"), STATUS_FRESH)
     with open(os.path.join(SC, scen, "README"), "w") as f:
         f.write("Hand-written by ../../make-disk-fixtures.py: rescue-screens.md's lovelace.\n")
 
@@ -763,6 +781,10 @@ def lovelace_sizes():
     pct = size("sda", SAMSUNG525["size_bytes"])["fit_pct"]
     w(load("plan", maps=[("sda", "*Samsung_SSD_525GB*")], erase=1, fit=pct), plan(cands, {"sda": (SAMSUNG525, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], fit=pct))
     w(load("plan", maps=[("sda", "*Samsung_SSD_525GB*")], erase=1), plan(cands, {"sda": (SAMSUNG525, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1]))
+    # The Kingston 200 GB: past --fit-largest's 50 %, the decision's second
+    # plan with --fit sda=65.
+    kp = size("sda", KG200["size_bytes"])["fit_pct"]
+    w(load("plan", maps=[("sda", "*KINGSTON_SA400S37200G*")], erase=1, fit=kp), plan(cands, {"sda": (KG200, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], fit=kp))
     with open(os.path.join(SC, scen, "README"), "w") as f:
         f.write("Hand-written by ../../make-disk-fixtures.py: the size screens' other rows.\n")
 

@@ -585,6 +585,7 @@ impl Builder<'_> {
         let opt = [
             ("--new-uuids", self.opts.new_uuids),
             ("--fit-largest", self.opts.fit_largest.is_some()),
+            ("--fit", !self.opts.fits.is_empty()),
             ("--new-machine", self.opts.new_machine),
         ];
         for (o, _) in opt.iter().filter(|(_, on)| *on) {

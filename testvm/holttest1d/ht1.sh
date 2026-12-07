@@ -191,6 +191,19 @@ JSON_RUN=""
 case $VARIANT in ""|bigger|oneshot|degraded|img|smaller|fitbigger|nearfull|refuse|bs2) ;;
     *) echo "HT_VARIANT: bigger, oneshot, degraded, img, smaller, fitbigger, nearfull, refuse or bs2" >&2; exit 2 ;;
 esac
+# HT_FIT=fill (holt-json.md's RT10n, J16): with HT_VARIANT=bigger, load is
+# given --fit SRC=fill for each source disk instead of nothing, so each
+# disk's largest partition takes the whole extra GiB, no percentage capping
+# it; the fit checks run first and judge.py holds the geometry as for
+# fitbigger, uncapped (no --fit-pct).  Its directory is GUEST-bigger-fill.
+FIT_FILL=""
+case ${HT_FIT:-} in
+    "") ;;
+    fill) [[ $VARIANT == bigger && $G != tinyhat* ]] ||
+              { echo "HT_FIT=fill goes with HT_VARIANT=bigger (not Tiny Hat, which grows THDATA itself)" >&2; exit 2; }
+          FIT_FILL=1 ;;
+    *) echo "HT_FIT: fill, or unset" >&2; exit 2 ;;
+esac
 # HT_REFORMAT: load's --reformat, one per MOUNT=TYPE.
 REFORMAT=()
 for f in ${HT_REFORMAT:-}; do
@@ -202,7 +215,7 @@ done
 # refusal, and stops after plan.
 DELTA=0 FIT="" FITONLY="" FIT_PCT=10
 case $VARIANT in
-    bigger)              DELTA=$((1 << 30)) ;;
+    bigger)              DELTA=$((1 << 30)); [[ -z $FIT_FILL ]] || FIT=1 ;;
     fitbigger)           DELTA=$((1 << 30)); FIT=1 ;;
     smaller)             DELTA=-$((1 << 30)); FIT=1 ;;
     nearfull|refuse)     DELTA=-$((1 << 30)); FIT=1; FITONLY=1 ;;
@@ -215,6 +228,10 @@ case $G:$VARIANT in
     tinyhat*:bigger)     DELTA=$((4 << 30)) ;;
     tinyhat*:smaller)    DELTA=-$((2 << 30)) FIT_PCT=30 ;;
 esac
+# FITA: load's fit flags (HT_FIT=fill's are set per source disk once the
+# rebuild knows its map); JPCT: judge.py's cap for them, none for fill.
+FITA=(--fit-largest "$FIT_PCT%") JPCT=(--fit-pct "$FIT_PCT")
+[[ -z $FIT_FILL ]] || JPCT=()
 if [[ -n $FITONLY ]]; then
     HT_DONE_PHASE=rebuild   # ht1-lib's ht_end: the run is whole after it
     [[ ${#PHASES[@]} -gt 0 ]] || PHASES=(source rebuild)
@@ -225,7 +242,7 @@ if [[ -n $FITONLY ]]; then
 else
     [[ ${#PHASES[@]} -gt 0 ]] || PHASES=(source backup rebuild verify)
 fi
-GV=$G${VARIANT:+-$VARIANT}
+GV=$G${VARIANT:+-$VARIANT}${FIT_FILL:+-fill}
 # t2-only: reformat-*
 [[ -z $RF_VARIANT ]] || GV=$G-$RF_VARIANT
 # t2-only-end
@@ -2438,8 +2455,8 @@ fit_checks() {
     # judge.py works the fit out from the source's layout, as load does from
     # the same numbers and as the judging will: an amount here is the one the
     # whole run is held to, and a stack load won't fit is a problem.
-    plan=$(python3 "$HERE/judge.py" --fit-plan "$DELTA" --fit-pct "$FIT_PCT" "$R/dumps/src.json" 2>&1) || rc=$?
-    say "the fit here, targets $DELTA bytes and --fit-largest $FIT_PCT%: ${plan//$'\n'/; }"
+    plan=$(python3 "$HERE/judge.py" --fit-plan "$DELTA" "${JPCT[@]}" "$R/dumps/src.json" 2>&1) || rc=$?
+    say "the fit here, targets $DELTA bytes and ${FITA[*]}: ${plan//$'\n'/; }"
     # The stacks the plan names on the largest partitions, for the refusal
     # check below to grep for.  A disk with no partition to fit prints "-"
     # there, and judge.py's own stderr is in $plan too: either in the
@@ -2485,7 +2502,7 @@ fit_checks() {
             { grep -qiE "($want)" "$R/logs/rebuild-refuse-fit".{out,err} ||
                 bad "load refuse-fit: refused, but not for $VARIANT's reason ($want): $(grep -v '^$' "$R/logs/rebuild-refuse-fit".{out,err} | tail -3 | tr '\n' ' ')"; }
     else
-        load_step 0 fit-plan "$@" --fit-largest "$FIT_PCT%" --only plan
+        load_step 0 fit-plan "$@" "${FITA[@]}" --only plan
     fi
     h2=$(md5sum "${dst[@]}" | cut -d' ' -f1 | paste -sd' ' -)
     if [[ $h1 == "$h2" ]]; then
@@ -2554,6 +2571,11 @@ phase_rebuild() {
         [[ -z ${KEEP[i]:-} ]] || continue
         map+=(--map "vd${letters[i+DOFF]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
     done
+    # HT_FIT=fill: each mapped source disk's own --fit SRC=fill.
+    if [[ -n $FIT_FILL ]]; then
+        FITA=()
+        for a in "${map[@]}"; do [[ $a == --map ]] || FITA+=(--fit "${a%%=*}=fill"); done
+    fi
     ((${#KEEP[@]} == 0)) || say "note: HT_POOLS=$HT_POOLS: disk(s) $(for i in "${!KEEP[@]}"; do echo -n "vd${letters[i]} "; done)kept as the source's (an overlay of each), not rebuilt"
     local disks=()
     for ((i = 0; i < n; i++)); do
@@ -2688,7 +2710,7 @@ PY
     fi
     # From here every call carries the flag, the dry run, each stage and each
     # `status` alike: a stage run without it after a fit must not go on.
-    [[ -z $FIT ]] || flags+=(--fit-largest "$FIT_PCT%")
+    [[ -z $FIT ]] || flags+=("${FITA[@]}")
     if [[ -n $FITONLY ]]; then
         # The refusal was the whole run: nothing may have been written.
         [[ $(sshk "$rkey" "blkid -o value -s LABEL $decoy") == ht1decoy ]] || bad "the decoy lost its filesystem"
@@ -2976,7 +2998,7 @@ phase_verify() {
     [[ $VARIANT == degraded ]] && how=(--degraded)
     # The fitting variants: judge.py works the new geometry out as load did,
     # and lets nothing else differ.
-    [[ -z $FIT ]] || how=(--fit "$DELTA" --fit-pct "$FIT_PCT")
+    [[ -z $FIT ]] || how=(--fit "$DELTA" "${JPCT[@]}")
     # bs2: the restored dump against the drifted layout the case asked for.
     local jsrc=$R/dumps/src.json
     [[ $VARIANT != bs2 ]] || { how=("${BS2_JUDGE[@]}"); jsrc=$R/dumps/drifted.json; }

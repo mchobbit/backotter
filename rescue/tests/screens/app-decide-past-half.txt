@@ -1,5 +1,4 @@
  BackOtter rescue                                                          Disks
-                                                                                
   ┌───────────────── This disk is much smaller: you decide ──────────────────┐  
   │                                                                          │  
   │ Old disk 1 (Samsung SSD 870 EVO 500GB) was 500 GB.  The disk you chose,  │  
@@ -8,13 +7,14 @@
   │ To fit, the system partition (/) would shrink by 64.5 %:                 │  
   │   Old size:    465 GB                                                    │  
   │   New size:    165 GB                                                    │  
-  │   Space used:  41.7 GB at the backup, so it would fit                    │  
+  │   Space used:  41.7 GB at the backup, so it fits with room to spare      │  
   │ The other partitions stay as they were.                                  │  
   │                                                                          │  
-  │ This stick's bko-holt can't shrink a partition this far yet, though the  │  
-  │ data would fit: this disk can't be used for now.                         │  
+  │ This stick offers a shrink of up to 10 % with a button.  This is more,   │  
+  │ so you decide, and nothing is chosen for you.                            │  
   │                                                                          │  
   │  ┌────────────────────────────────────────────────────────────────────┐  │  
+  │  │ ( ) Shrink / to 165 GB and restore onto KINGSTON SA400S37200G      │  │  
   │  │ ( ) Choose another disk                                            │  │  
   │  └────────────────────────────────────────────────────────────────────┘  │  
   │                                                                          │  
@@ -24,8 +24,8 @@
  Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back          
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -52,7 +52,6 @@ b 0;37;44
 d 0;30;47
 s 0;40
  BackOtter rescue                                                          Disks
-                                                                                
   +----------------- This disk is much smaller: you decide ------------------+  
   |                                                                          |  
   | Old disk 1 (Samsung SSD 870 EVO 500GB) was 500 GB.  The disk you chose,  |  
@@ -61,13 +60,14 @@ s 0;40
   | To fit, the system partition (/) would shrink by 64.5 %:                 |  
   |   Old size:    465 GB                                                    |  
   |   New size:    165 GB                                                    |  
-  |   Space used:  41.7 GB at the backup, so it would fit                    |  
+  |   Space used:  41.7 GB at the backup, so it fits with room to spare      |  
   | The other partitions stay as they were.                                  |  
   |                                                                          |  
-  | This stick's bko-holt can't shrink a partition this far yet, though the  |  
-  | data would fit: this disk can't be used for now.                         |  
+  | This stick offers a shrink of up to 10 % with a button.  This is more,   |  
+  | so you decide, and nothing is chosen for you.                            |  
   |                                                                          |  
   |  +--------------------------------------------------------------------+  |  
+  |  | ( ) Shrink / to 165 GB and restore onto KINGSTON SA400S37200G      |  |  
   |  | ( ) Choose another disk                                            |  |  
   |  +--------------------------------------------------------------------+  |  
   |                                                                          |  

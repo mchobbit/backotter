@@ -1019,6 +1019,15 @@ does, and give `load --fit-largest 10%`; none of them needs more room than
   there.  (`ht1-bsd.sh` doesn't: its rescuer is built in the backup phase,
   so a BSD refusal would have to back the guest up first.)
 
+`HT_FIT=fill` with `HT_VARIANT=bigger` (holt-json.md's RT10n, built
+2026-12-07) tests `--fit SRC=fill`: `bigger`'s targets, and load gets
+`--fit SRC=fill` for each mapped source disk instead of no flag, in
+`RUN/GUEST-bigger-fill`.  It is judged as `fitbigger` is, with `judge.py
+--fit +1073741824` and no `--fit-pct`: the largest partition takes the
+whole gigabyte, rounded down to a MiB.  Tiny Hat is refused (it grows
+THDATA itself).  Run 2026-12-07 on Chopin: `debian13` (btrfs) and
+`rocky10-lvm` (LVM: the PV grows, the group gains free extents).
+
 `judge.py --fit BYTES [--fit-pct PCT]` works the new geometry out from the
 source dump alone, as `load` works it out from the same numbers: the last
 usable LBA the target has, the overrun past it rounded up to a whole MiB

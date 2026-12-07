@@ -532,7 +532,7 @@ pub(crate) fn same_identity(src: &Disk, t: &BlockDev) -> bool {
 pub fn map(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Mapping {
     let mut m = map_disks(layout, opts, system, sys);
     release_holders(layout, opts, system, sys, &mut m);
-    m.records = records(layout, system, &m, sys);
+    m.records = records(layout, system, &m, sys, &Fit::default());
     m
 }
 
@@ -1151,25 +1151,63 @@ fn record_text(
     s
 }
 
-/// The record of each target, for the partition stage to write.
-fn records(layout: &Layout, system: &System, m: &Mapping, sys: &Sys) -> Vec<(String, String)> {
+/// The record of each target, for the partition stage to write: with a
+/// fitted table, a last line naming the flag that fitted it (`fit
+/// --fit vda=60`), so a later run (and its client) can pass the same one.
+fn records(
+    layout: &Layout,
+    system: &System,
+    m: &Mapping,
+    sys: &Sys,
+    fit: &Fit,
+) -> Vec<(String, String)> {
     m.pairs
         .iter()
         .filter_map(|(s, t)| Some((layout.disk(s)?, system.disk(t)?)))
         .map(|(d, t)| {
-            (
-                table_record(&t.b.name),
-                table_record_text(layout, d, t, sys),
-            )
+            let mut text = table_record_text(layout, d, t, sys);
+            if let Some(f) = fit.disks.iter().find(|f| f.disk == d.name) {
+                text += &format!("{FIT_LINE}{}\n", f.by.flag(&d.name));
+            }
+            (table_record(&t.b.name), text)
         })
         .collect()
+}
+
+/// The record's line naming the fit that wrote the table.
+const FIT_LINE: &str = "fit ";
+
+/// A record's text without its fit line: what `table_record_text` gives.
+/// Which flag fitted a table doesn't change what the table is, and the
+/// partition lines already say the sizes, so a record still matches when
+/// the same geometry is asked for by another flag.
+fn without_fit(record: &str) -> String {
+    record
+        .lines()
+        .filter(|l| !l.starts_with(FIT_LINE))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The flag the record on T names as the fit that wrote its table
+/// (`records`), when it names one and is a record of LAYOUT's disk D.
+pub fn recorded_fit(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> Option<String> {
+    let r = sys.read(&table_record(&t.b.name))?;
+    // Its layout and source lines are this layout's and D's.
+    let want = table_record_text(layout, d, t, sys);
+    let head: Vec<&str> = want.lines().take(2).collect();
+    if r.lines().take(2).ne(head.iter().copied()) {
+        return None;
+    }
+    r.lines()
+        .find_map(|l| l.strip_prefix(FIT_LINE).map(str::to_string))
 }
 
 /// Whether this rescue session's partition stage wrote D's table on T (or,
 /// with no table, wiped T for D's content).
 pub fn load_wrote(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
     sys.read(&table_record(&t.b.name))
-        .is_some_and(|r| r == table_record_text(layout, d, t, sys))
+        .is_some_and(|r| without_fit(&r) == table_record_text(layout, d, t, sys))
 }
 
 /// Whether the partition stage counts as done on T: `partition_done`, and,
@@ -1711,9 +1749,9 @@ fn check_target(src: &Disk, t: &TargetDisk, opts: &Options, ours: &[String], m: 
         ));
         return;
     }
-    // With --fit-largest the sizes are the fit's business (fit.rs), which
-    // says what it changes and refuses what it can't fit.
-    if t.b.size_bytes < src.size_bytes && opts.fit_largest.is_none() {
+    // With --fit-largest or --fit the sizes are the fit's business (fit.rs),
+    // which says what it changes and refuses what it can't fit.
+    if t.b.size_bytes < src.size_bytes && opts.fit_by(&src.name).is_none() {
         m.problems.push(
             about(
                 ProblemCode::TargetTooSmall,
@@ -1790,7 +1828,7 @@ fn check_target(src: &Disk, t: &TargetDisk, opts: &Options, ours: &[String], m: 
             .with("contents", t.signatures.clone()),
         );
     }
-    if t.b.size_bytes > src.size_bytes && opts.fit_largest.is_none() {
+    if t.b.size_bytes > src.size_bytes && opts.fit_by(&src.name).is_none() {
         m.notes.push(
             Note::new(
                 NoteCode::TargetBigger,
@@ -1859,19 +1897,38 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         mapping.problems.extend(p);
     }
     let mut fit = Fit::default();
-    if let Some(pct) = opts.fit_largest {
-        let targets: Vec<fit::Target> = mapping
+    // --fit SRC=...: SRC is a disk of the layout as it is restored.
+    for (d, by) in &opts.fits {
+        if src.disk(d).is_none() {
+            mapping.problems.push(
+                Problem::new(
+                    ProblemCode::FitRefused,
+                    format!("{}: the layout has no disk {d} to fit", by.flag(d)),
+                )
+                .with("disk", d)
+                .with("reason", "other"),
+            );
+        }
+    }
+    if opts.fitting() {
+        let targets: Vec<(fit::Target, fit::By)> = mapping
             .pairs
             .iter()
             .filter_map(|(src, t)| {
-                system.disk(t).map(|t| fit::Target {
-                    disk: src.clone(),
-                    path: t.path(),
-                    size_bytes: t.b.size_bytes,
+                let by = opts.fit_by(src)?;
+                system.disk(t).map(|t| {
+                    (
+                        fit::Target {
+                            disk: src.clone(),
+                            path: t.path(),
+                            size_bytes: t.b.size_bytes,
+                        },
+                        by,
+                    )
                 })
             })
             .collect();
-        fit = fit::fit(&src.v, &targets, pct);
+        fit = fit::fit_each(&src.v, &targets);
         mapping.problems.extend(fit.problems.iter().cloned());
         mapping.notes.extend(fit.notes.iter().cloned());
         for d in &fit.new_end {
@@ -1893,11 +1950,11 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             )),
         }
     }
-    for p in fitted_already(src, &out, &system, &o2, &mapping) {
+    for p in fitted_already(src, &out, &system, &o2, &mapping, sys) {
         mapping.problems.push(p);
     }
     release_holders(&out, &o2, &system, sys, &mut mapping);
-    mapping.records = records(&out, &system, &mapping, sys);
+    mapping.records = records(&out, &system, &mapping, sys, &fit);
     Prepared {
         system,
         mapping,
@@ -2013,16 +2070,18 @@ pub fn left_out_disk_problems(
     out
 }
 
-/// A table an earlier stage wrote with another --fit-largest: without the
-/// same one again, every later stage would read the disk as the source's and
-/// write over what's on it.  `planned` is the layout this run would write,
-/// fitted or not; a target that already holds it has nothing wrong with it.
+/// A table an earlier stage wrote with another --fit-largest or --fit:
+/// without the same one again, every later stage would read the disk as the
+/// source's and write over what's on it.  `planned` is the layout this run
+/// would write, fitted or not; a target that already holds it has nothing
+/// wrong with it.
 fn fitted_already(
     src: &Layout,
     planned: &Layout,
     system: &System,
     opts: &Options,
     m: &Mapping,
+    sys: &Sys,
 ) -> Vec<Problem> {
     let mut out = Vec::new();
     for (name, tgt) in &m.pairs {
@@ -2057,7 +2116,7 @@ fn fitted_already(
             path: t.path(),
             size_bytes: t.b.size_bytes,
         };
-        let Some((n, by)) = fit::wrote(&src.v, &target, &ext) else {
+        let Some((n, by, flag)) = fit::wrote(&src.v, &target, &ext) else {
             continue;
         };
         let part = d
@@ -2065,20 +2124,31 @@ fn fitted_already(
             .iter()
             .find(|q| q.number == n)
             .map_or_else(|| format!("partition {n}"), |q| q.name.clone());
+        // The flag: the one this session's record names, else the least
+        // that writes this table (on one disk, --fit-largest's PCT up to
+        // FIT_MAX and --fit's write the same).
+        let flag = recorded_fit(src, d, t, sys).unwrap_or_else(|| match flag {
+            fit::By::Pct(p) if p <= super::FIT_MAX => {
+                format!("{} or {}", fit::By::Largest(p).flag(name), flag.flag(name))
+            }
+            b => b.flag(name),
+        });
         let text = format!(
-            "{name} -> {}: the table there is this layout's, fitted to the disk ({part} is {} {} there); run the stages with the --fit-largest PCT that wrote it, or --erase {} to start again",
+            "{name} -> {}: the table there is this layout's, fitted to the disk ({part} is {} {} there); run the stages with the fit that wrote it ({flag}), or --erase {} to start again",
             t.path(),
             crate::report::human(by.unsigned_abs() * d.sector_size),
             if by < 0 { "smaller" } else { "bigger" },
             t.path()
         );
-        // bytes: how much the partition differs, below 0 smaller.
+        // bytes: how much the partition differs, below 0 smaller; flag:
+        // the fit that writes it.
         out.push(
             Problem::new(ProblemCode::FittedOtherPct, text)
                 .with("disk", name)
                 .with("target", tgt)
                 .with("partition", &part)
-                .with("bytes", by * d.sector_size as i64),
+                .with("bytes", by * d.sector_size as i64)
+                .with("flag", flag),
         );
     }
     out

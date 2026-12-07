@@ -238,7 +238,8 @@ DISK = {"node": STR, "path": STR, "by_id": S_, "size_bytes": INT, "model": S_, "
 CONTENT = Obj({"dev": STR, "type": S_, "label": S_, "size_bytes": I_, "used_bytes": I_})
 SIZE = Obj({"source": STR, "verdict": STR, "fit_pct": I_, "change_pct": Or(NUM, NULL), "partition": S_,
             "mount": S_, "old_bytes": I_, "new_bytes": I_, "used_bytes": I_, "margin_bytes": I_,
-            "needed_bytes": I_, "most_bytes": I_, "data_fits": B_, "reason": S_, "grow": ANY, "why": S_})
+            "needed_bytes": I_, "most_bytes": I_, "data_fits": B_, "reason": S_,
+            "grow": Or(NULL, Obj({"possible": BOOL, "to_bytes": I_, "why": S_})), "why": S_})
 TARGET = Obj(dict(DISK, matched_by=Enum("map", "wwid", "serial"), same_identity=BOOL, blank=BOOL,
                   contents=List(CONTENT), ours=BOOL, recorded=BOOL, erase=BOOL, will_erase=BOOL,
                   writes=List(STR), size=Or(NULL, SIZE)))

@@ -74,6 +74,9 @@ pub const DEFAULT_SNAPSHOT: &str = "latest";
 /// The most --fit-largest takes: half a partition is as far as version 1
 /// goes either way.
 pub const FIT_MAX: u64 = 50;
+/// The most --fit SRC=PCT takes (J16): fit's data check decides how far a
+/// shrink may go; 100 would be no partition at all.
+pub const FIT_PCT_MAX: u64 = 99;
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAILED: u8 = 1;
@@ -157,6 +160,11 @@ pub struct Options {
     /// contracting or expanding each disk's largest partition by at most
     /// this many percent (fit.rs).
     pub fit_largest: Option<u64>,
+    /// --fit SRC=PCT|fill (J16): source disk SRC alone has its largest
+    /// partition contracted or expanded by at most PCT percent (1 to
+    /// `FIT_PCT_MAX`), or (fill) take the whole target, the data deciding a
+    /// shrink.  A disk named here doesn't take --fit-largest's PCT.
+    pub fits: Vec<(String, fit::By)>,
     pub new_uuids: bool,
     /// --reformat MOUNT=TYPE: the filesystem mounted at MOUNT is made as
     /// TYPE instead of its own (reformat.rs).
@@ -230,6 +238,7 @@ impl Options {
             erase: vec![],
             target: DEFAULT_TARGET.to_string(),
             fit_largest: None,
+            fits: vec![],
             new_uuids: false,
             reformats: vec![],
             key_files: vec![],
@@ -282,6 +291,21 @@ impl Options {
         }
     }
 
+    /// How source disk DISK is fitted: its own --fit, else --fit-largest's
+    /// PCT, else not at all.
+    pub fn fit_by(&self, disk: &str) -> Option<fit::By> {
+        self.fits
+            .iter()
+            .find(|(d, _)| d == disk)
+            .map(|(_, b)| *b)
+            .or(self.fit_largest.map(fit::By::Largest))
+    }
+
+    /// Whether any disk is fitted: --fit-largest, or a --fit.
+    pub fn fitting(&self) -> bool {
+        self.fit_largest.is_some() || !self.fits.is_empty()
+    }
+
     pub fn key_file(&self, name: &str) -> Option<&str> {
         self.key_files
             .iter()
@@ -293,6 +317,7 @@ impl Options {
 pub const USAGE: &str =
     "Usage: bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
                      [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
+                     [--fit SRC=PCT|SRC=fill]...
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
@@ -328,6 +353,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     contracts or expands by at most PCT percent (1 to 50),
                     and everything else keeps its size.  Linux layouts
                     only; plan prints what changes
+  --fit SRC=PCT     the same for source disk SRC alone, PCT 1 to 99: a
+                    shrink goes as far as the data on the partition lets
+                    it; no other disk changes
+  --fit SRC=fill    source disk SRC's largest partition takes the whole
+                    target disk: grows to fill a bigger one, or shrinks to
+                    a smaller one as far as its data lets it
   --target DIR      where mount builds the tree (default /mnt/bko-target)
   --new-uuids       new identifiers everywhere instead of the original ones
   --reformat MOUNT=TYPE
@@ -429,6 +460,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--erase",
     "--target",
     "--fit-largest",
+    "--fit",
     "--reformat",
     "--accept-empty",
     "--key-file",
@@ -517,6 +549,28 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     ));
                 }
                 o.fit_largest = Some(n);
+            }
+            "--fit" => {
+                let v = value(&mut it, a)?;
+                let bad = || format!("--fit {v}: give SRC=PCT, PCT a whole percentage 1 to {FIT_PCT_MAX}, or SRC=fill");
+                let (src, how) = pair(a, &v).map_err(|_| bad())?;
+                let by = if how == "fill" {
+                    fit::By::Fill
+                } else {
+                    let n: u64 = how
+                        .strip_suffix('%')
+                        .unwrap_or(&how)
+                        .parse()
+                        .map_err(|_| bad())?;
+                    if !(1..=FIT_PCT_MAX).contains(&n) {
+                        return Err(bad());
+                    }
+                    fit::By::Pct(n)
+                };
+                if o.fits.iter().any(|(s, _)| *s == src) {
+                    return Err(format!("--fit {v}: {src} is given --fit twice"));
+                }
+                o.fits.push((src, by));
             }
             "--new-uuids" => o.new_uuids = true,
             "--reformat" => {

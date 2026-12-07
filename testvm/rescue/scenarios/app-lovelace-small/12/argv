@@ -17,5 +17,5 @@ sdb=*WDC_WD20EFRX*
 *
 --snapshot
 *
---fit-largest
-39
+--fit
+sda=39

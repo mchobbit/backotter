@@ -1067,11 +1067,11 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
             None => out += &format!("#   {} -> (no target)\n", d.describe()),
         }
     }
-    // What --fit-largest made of each disk: the plan says so plainly, since
-    // the result isn't the source's own geometry.
-    if let (Some(pct), false) = (opts.fit_largest, p.fit.disks.is_empty()) {
+    // What --fit-largest or --fit made of each disk: the plan says so
+    // plainly, since the result isn't the source's own geometry.
+    if opts.fitting() && !p.fit.disks.is_empty() {
         out += "#\n# Fit: this is not the source's geometry\n";
-        for l in p.fit.report(pct) {
+        for l in p.fit.report() {
             out += &format!("#   {l}\n");
         }
     }

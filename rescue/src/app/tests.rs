@@ -1504,22 +1504,53 @@ fn the_kingstons_offer_then_review_says_the_shrink() {
     assert!(offer.contains("Space used on /: 41.7 GB, so it fits with room to spare."), "{offer}");
     let screen = ui.text("This disk is a little smaller", 0);
     assert!(screen.contains("< Shrink the system partition >") && screen.contains("< Another disk >"), "{screen}");
-    assert_eq!(t.app.fit, vec![("sda".to_string(), 5, false)]);
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Pct(5), false)]);
     let review = ui.flat("Ready to restore", 0);
     assert!(review.contains("/ (the system partition) shrinks by 4.3 %, 465 GB to 445 GB."), "{review}");
     assert!(review.contains("The encrypted disks open with the passphrase you typed."), "{review}");
     let cmds = ui.text("Every command, in order", 0);
     assert!(cmds.contains("# ---- partition ----") && cmds.contains("wipefs --all /dev/sda"), "{cmds}");
     let lines = holt_lines(&t);
-    assert!(lines.iter().filter(|(l, _)| !l.contains("--only status")).skip(1).all(|(l, _)| l.contains("--fit-largest 5")), "{lines:#?}");
+    assert!(lines.iter().filter(|(l, _)| !l.contains("--only status")).skip(1).all(|(l, _)| l.contains("--fit sda=5")), "{lines:#?}");
+    assert!(!lines.iter().any(|(l, _)| l.contains("--fit-largest") || l.contains("--fit sdb")), "old disk 1's fit alone: {lines:#?}");
     let run = only_run(&t);
-    assert_eq!(run.fit_largest, Some(5));
-    // A shrink agreed: bko-holt takes no --reformat with --fit-largest, so
-    // Review offers no Advanced.
+    assert_eq!(run.fit, vec![("sda".to_string(), holt_args::Fit::Pct(5))]);
+    // A shrink agreed: bko-holt takes no --reformat with --fit, so Review
+    // offers no Advanced.
     assert!(!ui.text("Ready to restore", 0).contains("< Advanced >"), "{}", ui.text("Ready to restore", 0));
     ui.golden("This disk is a little smaller", 0, "offer-smaller");
     ui.golden("Ready to restore", 0, "review-fit");
     ui.golden("Every command, in order", 0, "commands");
+}
+
+/// The Crucial, much bigger: / grown to fill it (`--fit sda=fill`,
+/// RT10n), and Review says so.
+#[test]
+fn the_crucial_grown_to_fill_then_review_says_so() {
+    let mut t = disks_t("app-lovelace", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        // Old disk 1's list, the Crucial: grow, its second plan
+        // (--fit sda=fill), then the overview's.
+        &[Pick(0), Pick(0), Pick(1), P, P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let one = ui.flat("Old disk 1 of 2: where does it go?", 0);
+    assert!(one.contains("500 GB bigger: left free, or / grows (you choose)"), "{one}");
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("Or the system partition (/) can grow to fill it:") && big.contains("New size:    965 GB"), "{big}");
+    let rows = ui.text("This disk is much bigger", 0);
+    assert!(rows.contains("(*) Keep the old sizes, and leave 500 GB free") && rows.contains("( ) Grow / to 965 GB, to fill the disk"), "keeping is chosen at first: {rows}");
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Fill, true)]);
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("/ grows from 465 GB to 965 GB, to fill the disk, as you chose."), "{review}");
+    let lines = holt_lines(&t);
+    assert!(lines.iter().filter(|(l, _)| !l.contains("--only status")).skip(1).all(|(l, _)| l.contains("--fit sda=fill")), "{lines:#?}");
+    ui.golden("Ready to restore", 0, "review-grow");
 }
 
 #[test]
@@ -1540,7 +1571,7 @@ fn too_small_for_the_data_and_the_users_decision() {
     assert!(decide.contains("To fit, the system partition (/) would shrink by 38.7 %:") && decide.contains("New size:    285 GB") && decide.contains("Space used:  41.7 GB at the backup"), "{decide}");
     let rows = ui.text("This disk is much smaller: you decide", 0);
     assert!(rows.contains("( ) Shrink / to 285 GB and restore onto WDC WD3200AAKX") && rows.contains("( ) Choose another disk"), "nothing chosen at first: {rows}");
-    assert_eq!(t.app.fit, vec![("sda".to_string(), 39, true)], "the user's decision");
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Pct(39), true)], "the user's decision");
     assert_eq!(t.app.map.len(), 1);
     ui.golden("Old disk 1 of 2: where does it go?", 0, "too-small");
     ui.golden("This disk is much smaller: you decide", 0, "decide");
@@ -1798,10 +1829,11 @@ fn the_size_screens_other_rows() {
         let mut t = disks_t("app-lovelace-sizes", false);
         let mut ui = Shots::new(script(&[
             &to_disks(),
-            // Old disk 1: the Kingston 200 GB (beyond the limit: only
-            // another disk), the Toshiba (can't be taken), then the
-            // Samsung 525 GB's offer.
-            &[Pick(0), Pick(1), Pick(0), Pick(2), Pick(0), P],
+            // Old disk 1: the Kingston 200 GB (64.5 % smaller: past
+            // --fit-largest's 50 %, the user decides on --fit sda=65's
+            // second plan, and chooses another disk), the Toshiba (can't
+            // be taken), then the Samsung 525 GB's offer.
+            &[Pick(0), Pick(1), P, Pick(1), Pick(2), Pick(0), P],
             &[B(if grow { B_SHRINK } else { B_KEEP }), P, Reply::Quit],
         ]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit);
@@ -1814,19 +1846,21 @@ fn the_size_screens_other_rows() {
         assert!(one.contains("KINGSTON SA400S37200G    200 GB  serial 50026B7682B05D11") && one.contains("much smaller: / would shrink from 465 GB to 165 GB, 64.5 %"), "{one}");
         let one = ui.flat("Old disk 1 of 2: where does it go?", 2);
         assert!(one.contains("too small: / can't be made smaller here"), "{one}");
-        let beyond = ui.flat("This disk is much smaller: you decide", 0);
-        assert!(beyond.contains("can't shrink a partition this far yet") && !beyond.contains("Shrink /"), "{beyond}");
+        // Since RT10n, a shrink past 50 % whose data fits is the user's
+        // decision, not "can't yet".
+        let decide = ui.flat("This disk is much smaller: you decide", 0);
+        assert!(decide.contains("Shrink / to 165 GB and restore onto KINGSTON SA400S37200G") && !decide.contains("99 %"), "{decide}");
         let offer = ui.text("This disk is a little bigger", 0);
         assert!(offer.contains("< Grow the system partition >") && offer.contains("< Keep the old sizes >"), "{offer}");
         assert_eq!(t.app.map.len(), 1);
         if grow {
-            assert_eq!(t.app.fit, vec![("sda".to_string(), 6, false)]);
+            assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Pct(6), false)]);
         } else {
             assert!(t.app.fit.is_empty(), "kept: {:?}", t.app.fit);
             ui.golden("Old disk 1 of 2: where does it go?", 0, "one-disk-sizes");
             ui.golden("Old disk 1 of 2: where does it go?", 2, "one-disk-cant-resize");
             ui.golden("This disk is a little bigger", 0, "offer-bigger");
-            ui.golden("This disk is much smaller: you decide", 0, "beyond-limit");
+            ui.golden("This disk is much smaller: you decide", 0, "decide-past-half");
         }
     }
 }

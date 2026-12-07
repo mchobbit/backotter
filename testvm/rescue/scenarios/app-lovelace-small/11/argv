@@ -13,5 +13,5 @@ sda=*WD3200AAKX*
 *
 --snapshot
 *
---fit-largest
-39
+--fit
+sda=39

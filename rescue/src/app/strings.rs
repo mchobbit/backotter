@@ -519,9 +519,14 @@ pub fn row_much_smaller(m: &str, old: &str, new: &str, pct: &str) -> String {
 pub fn row_bigger(diff: &str, m: &str, old: &str, new: &str) -> String {
     format!("{diff} bigger: {m} would grow from {old} to {new} (you choose)")
 }
-/// Until RT10n's grow to fill, "left free" only (rescue-screens.md).
+/// "Left free", or "left free, or / grows" where bko-holt's `--fit
+/// SRC=fill` can grow it (rescue-screens.md): one line, so the list's
+/// other disks stay in view.
 pub fn row_much_bigger(diff: &str) -> String {
     format!("{diff} bigger: left free")
+}
+pub fn row_much_bigger_grow(diff: &str, m: &str) -> String {
+    format!("{diff} bigger: left free, or {m} grows (you choose)")
 }
 pub fn row_wont_fit(m: &str, used: &str, most: &str) -> String {
     format!("too small: {m} uses {used}; the most it could get is {most}")
@@ -578,9 +583,6 @@ pub fn grow_text(system: bool, m: &str, old: &str, new: &str, pct: &str, diff: &
     let what = if system { format!("Or the system partition ({m}) can grow:") } else { format!("Or the largest partition ({m}) can grow:") };
     format!("The partitions can stay as they were, with the extra {diff} left free at the end of the disk.  {what}\n  {m} will grow from {old} to {new}, by {pct} %.\n  The other partitions stay as they were either way.")
 }
-pub fn grows_elsewhere(disk: &str, m: &str, old: &str, new: &str) -> String {
-    format!("  On {disk}, {m} grows from {old} to {new} too: the same change applies to every disk.")
-}
 pub const OR_ANOTHER: &str = "Or choose another disk.";
 pub fn fit_refused(text: &str) -> String {
     format!("bko-holt can't fit it there: {text}")
@@ -609,17 +611,30 @@ pub fn part_name(m: &str) -> String {
 pub const DECIDE_KEYS: &str = "Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back";
 pub const MUCH_BIGGER_KEYS: &str = "Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back";
 pub const DECIDE_WHY: &str = "This stick offers a shrink of up to 10 % with a button.  This is more, so you decide, and nothing is chosen for you.";
-pub const BEYOND_LIMIT: &str = "This stick's bko-holt can't shrink a partition this far yet, though the data would fit: this disk can't be used for now.";
+pub const BEYOND_LIMIT: &str = "bko-holt shrinks a partition by 99 % at most, and this would take more, though the data would fit: this disk can't be used.";
 pub fn shrink_row(m: &str, new: &str, disk: &str) -> String {
     format!("Shrink {m} to {new} and restore onto {disk}")
 }
 pub const CHOOSE_ANOTHER: &str = "Choose another disk";
 pub const CHOOSE_ONE_FIRST: &str = "Choose one first: move to it with the arrows.";
-pub fn much_bigger_text(diff: &str) -> String {
-    format!("The partitions stay as they were, with the extra {diff} left free at the end of the disk, to be used later.  Growing the system partition to fill the disk isn't in this stick's bko-holt yet.")
+/// A much bigger disk: kept as it was, or (GROW: the old and new size)
+/// the largest partition grown to fill it; WHY_NOT, bko-holt's reason it
+/// can't grow.
+pub fn much_bigger_text(diff: &str, m: &str, grow: Option<(&str, &str)>, why_not: Option<&str>) -> String {
+    match (grow, why_not) {
+        (Some((old, new)), _) => {
+            let what = if m == "/" { "Or the system partition (/) can grow to fill it:".to_string() } else { format!("Or the largest partition ({m}) can grow to fill it:") };
+            format!("The partitions can stay as they were, with the extra {diff} left free at the end of the disk.  {what}\n  Old size:    {old}\n  New size:    {new}\nThe other partitions stay as they were either way.")
+        }
+        (None, Some(why)) => format!("The partitions stay as they were, with the extra {diff} left free at the end of the disk, to be used later.  {} can't grow to fill it: {why}", part_name(m)),
+        (None, None) => format!("The partitions stay as they were, with the extra {diff} left free at the end of the disk, to be used later."),
+    }
 }
 pub fn keep_row(diff: &str) -> String {
     format!("Keep the old sizes, and leave {diff} free")
+}
+pub fn grow_row(m: &str, new: &str) -> String {
+    format!("Grow {m} to {new}, to fill the disk")
 }
 
 // ---- 6. Passphrases ----
@@ -794,8 +809,12 @@ pub fn shrinks(m: &str, pct: &str, old: &str, new: &str, decided: bool) -> Strin
         _ => format!("{m} shrinks by {pct} %, {old} to {new}."),
     }
 }
-pub fn grows(m: &str, pct: &str, old: &str, new: &str) -> String {
-    format!("{m} grows by {pct} %, from {old} to {new}.")
+pub fn grows(m: &str, pct: &str, old: &str, new: &str, fill: bool) -> String {
+    if fill {
+        format!("{m} grows from {old} to {new}, to fill the disk, as you chose.")
+    } else {
+        format!("{m} grows by {pct} %, from {old} to {new}.")
+    }
 }
 pub fn made_as(m: &str, to: &str, was: &str) -> String {
     format!("{m} is made as {to}, not {was}.")

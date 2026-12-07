@@ -13,5 +13,5 @@ sda=*KINGSTON*
 *
 --snapshot
 *
---fit-largest
-5
+--fit
+sda=5

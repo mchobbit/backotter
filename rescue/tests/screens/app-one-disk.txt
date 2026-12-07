@@ -10,7 +10,7 @@
   │  ┌────────────────────────────────────────────────────────────────────┐  │  
   │  │ (*) CT1000P3PSSD8           1.00 TB  serial 2318E6F3A9C1           │  │  
   │  │       blank: nothing on it                                         │  │  
-  │  │       500 GB bigger: left free                                     │  │  
+  │  │       500 GB bigger: left free, or / grows (you choose)            │  │  
   │  │ ( ) KINGSTON SA400S37480G    480 GB  serial 50026B7782A1F3C4       │  │  
   │  │       has data: 1 partition, ext4 "photos", 312 GB used            │  │  
   │  │       20.0 GB smaller: / would shrink from 465 GB to 445 GB        │  │  
@@ -64,7 +64,7 @@ s 0;40
   |  +--------------------------------------------------------------------+  |  
   |  | (*) CT1000P3PSSD8           1.00 TB  serial 2318E6F3A9C1           |  |  
   |  |       blank: nothing on it                                         |  |  
-  |  |       500 GB bigger: left free                                     |  |  
+  |  |       500 GB bigger: left free, or / grows (you choose)            |  |  
   |  | ( ) KINGSTON SA400S37480G    480 GB  serial 50026B7782A1F3C4       |  |  
   |  |       has data: 1 partition, ext4 "photos", 312 GB used            |  |  
   |  |       20.0 GB smaller: / would shrink from 465 GB to 445 GB        |  |  

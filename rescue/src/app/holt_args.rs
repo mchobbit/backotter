@@ -37,6 +37,25 @@ pub enum Stage {
     Only(String),
 }
 
+/// How one old disk is fitted to the disk chosen for it: `--fit SRC=PCT`
+/// (a shrink or grow the user agreed to on Disks), or `--fit SRC=fill`
+/// (grown to fill a much bigger disk).  Per disk, so no other disk's
+/// partitions change (holt-json.md's J16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    Pct(u64),
+    Fill,
+}
+
+impl std::fmt::Display for Fit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fit::Pct(p) => write!(f, "{p}"),
+            Fit::Fill => f.write_str("fill"),
+        }
+    }
+}
+
 /// A load run's arguments.  `commit` is what the caller asks for; in a
 /// dry run it is never passed.
 #[derive(Clone, Debug)]
@@ -53,8 +72,8 @@ pub struct Load {
     /// from the backup into the session's directory (layout.rs).
     pub luks_header_dir: Option<PathBuf>,
     pub expect_plan: Option<String>,
-    /// `--fit-largest PCT`: a shrink or grow the user agreed to on Disks.
-    pub fit_largest: Option<u64>,
+    /// `--fit SRC=PCT|fill`: each old disk's shrink or grow agreed on Disks.
+    pub fit: Vec<(String, Fit)>,
     /// `--reformat MOUNT=TYPE`, from Advanced.
     pub reformat: Vec<(String, String)>,
     /// `--accept-empty VG/LV`: the LVs whose content the dump couldn't
@@ -78,7 +97,7 @@ impl Load {
             snapshot: None,
             luks_header_dir: None,
             expect_plan: None,
-            fit_largest: None,
+            fit: Vec::new(),
             reformat: Vec::new(),
             accept_empty: Vec::new(),
             removable: false,
@@ -213,8 +232,8 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             if let Some(h) = &l.expect_plan {
                 v.extend([os("--expect-plan"), os(h)]);
             }
-            if let Some(p) = l.fit_largest {
-                v.extend([os("--fit-largest"), os(&p.to_string())]);
+            for (d, f) in &l.fit {
+                v.extend([os("--fit"), os(&format!("{d}={f}"))]);
             }
             for (m, t) in &l.reformat {
                 v.extend([os("--reformat"), os(&format!("{m}={t}"))]);
@@ -276,7 +295,8 @@ mod tests {
             l.snapshot = Some("1a2b3c4d".into());
             l.luks_header_dir = Some("/run/bko-rescue/s-1-0/h".into());
             l.expect_plan = Some("ab".repeat(32));
-            l.fit_largest = Some(5);
+            l.fit.push(("sda".into(), Fit::Pct(5)));
+            l.fit.push(("sdb".into(), Fit::Fill));
             l.reformat.push(("/srv".into(), "xfs".into()));
             l.accept_empty.push("pve/vm-101-disk-0".into());
             l.removable = true;
@@ -306,7 +326,7 @@ mod tests {
         let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
         review.map.push(("sda".into(), "/dev/disk/by-id/nvme-X".into()));
         review.erase.push("/dev/disk/by-id/nvme-X".into());
-        review.fit_largest = Some(39);
+        review.fit.push(("sda".into(), Fit::Pct(39)));
         let words = |l: &Load, dry: bool| argv(&HoltCmd::Load(l), dry).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>();
         let r = words(&review, false);
         assert_eq!(&r[3..5], &["--through".to_string(), "plan".to_string()]);
@@ -315,7 +335,7 @@ mod tests {
         // The same list, its stage swapped, the hash and --commit added.
         let mut want = r.clone();
         want[4] = "close".into();
-        let at = want.iter().position(|x| x == "--fit-largest").unwrap();
+        let at = want.iter().position(|x| x == "--fit").unwrap();
         want.splice(at..at, ["--expect-plan".to_string(), "cd".repeat(32)]);
         want.push("--commit".into());
         assert_eq!(w, want);
@@ -340,7 +360,7 @@ mod tests {
                 "load /run/bko-rescue/layout.json --json --through close --repo sftp://nas.local/backotter/lovelace \
                  --password-file /run/bko-rescue/s-1-0/password --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
                  --map sda=nvme0n1 --erase nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
-                 --expect-plan {} --fit-largest 5 --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --removable --no-nvram",
+                 --expect-plan {} --fit sda=5 --fit sdb=fill --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --removable --no-nvram",
                 "ab".repeat(32)
             )
         );

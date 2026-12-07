@@ -251,9 +251,10 @@ pub struct App {
     /// Each old disk put on a disk here: (old disk, node, what `--map`
     /// names it by).
     pub(crate) map: Vec<(String, String, String)>,
-    /// The shrinks and grows agreed: (old disk, `--fit-largest` PCT,
-    /// decided on the "you decide" screen).
-    pub(crate) fit: Vec<(String, u64, bool)>,
+    /// The shrinks and grows agreed: (old disk, its `--fit`, chosen on a
+    /// screen where nothing was chosen for the user: "you decide", or
+    /// grow to fill).
+    pub(crate) fit: Vec<(String, holt_args::Fit, bool)>,
     /// The passphrases typed: (group, its names, the 0600 file).
     pub(crate) keys: Vec<(String, Vec<String>, PathBuf)>,
     /// Advanced's filesystems: (mount point, type).

@@ -993,9 +993,11 @@ mod tests {
             ),
             "{out}"
         );
+        // The least percentage that writes it, either flag's (8 % of
+        // vda3's 13.2 GiB is the first to cover the GiB).
         assert!(
             out.contains(
-                "run the stages with the --fit-largest PCT that wrote it, or --erase /dev/vdb"
+                "run the stages with the fit that wrote it (--fit-largest 8 or --fit vda=8), or --erase /dev/vdb"
             ),
             "{out}"
         );
@@ -1005,6 +1007,29 @@ mod tests {
         let (code, out, _) = run(&l, &o(&["--fit-largest", "20"]), &s);
         assert_eq!(code, EXIT_OK, "{out}");
         assert!(out.contains("partition  done"), "{out}");
+        // And so is the disk's own --fit, at 51 to 99 % and with fill
+        // (RT10n): a shrink takes what it must, whatever the percentage.
+        for f in ["vda=8", "vda=51", "vda=99", "vda=fill"] {
+            let (code, out, _) = run(&l, &o(&["--fit", f]), &s);
+            assert_eq!(code, EXIT_OK, "--fit {f}: {out}");
+            assert!(out.contains("partition  done"), "--fit {f}: {out}");
+        }
+        // A record of this session naming the fit (target::records): the
+        // problem names that one.
+        t.file(
+            &target::table_record("vdb"),
+            format!(
+                "layout {} {}\nsource vda\ntarget vdb size=1 serial= wwid=\nfit --fit vda=fill\n",
+                l.hostname(),
+                l.str_at(&["generated"]).unwrap_or("-")
+            ),
+        );
+        let (code, out, _) = run(&l, &o(&[]), &s);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+        assert!(
+            out.contains("run the stages with the fit that wrote it (--fit vda=fill), or --erase /dev/vdb"),
+            "{out}"
+        );
     }
 
     /// A rescue system whose vdb is a GiB bigger than the sample layout's

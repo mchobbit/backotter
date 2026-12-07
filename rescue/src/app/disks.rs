@@ -7,9 +7,11 @@
 //!   built in holt_args.rs); the overview runs one on each visit, so
 //!   what it shows is bko-holt's for the choices made.
 //! - Every figure is bko-holt's (`sizes`, `fit`, the refusals); the 10 %
-//!   line is `plan::OFFER_PCT`.  Growing to fill a disk waits for RT10n's
-//!   `--fit SRC=fill`: until then the extra stays free and the screen
-//!   says so.  The BSDs', illumos's and Haiku's layouts (and any pool)
+//!   line is `plan::OFFER_PCT`.  Each fit is one old disk's own (`--fit
+//!   SRC=PCT`, RT10n), so no other disk changes; a shrink goes as far as
+//!   the data lets it (99 % at most), and a much bigger disk can be grown
+//!   to fill (`--fit SRC=fill`) where `sizes[].grow` says it can.  The
+//!   BSDs', illumos's and Haiku's layouts (and any pool)
 //!   are bko-holt's `cant_resize` for a smaller disk; since RT10m their
 //!   `used_bytes` is in the plan, but no row here shows it yet
 //!   (holt-json.md's open question 36).
@@ -18,7 +20,7 @@
 use crate::text::{cap, Clean};
 use crate::ui::{Answer, Button, Chrome, Menu, Message, Radio, Ui};
 
-use super::holt_args::{HoltCmd, Load, Stage};
+use super::holt_args::{Fit, HoltCmd, Load, Stage};
 use super::plan::{self, fits, gb, pct, Disk, Fits, Pair, Plan, Size};
 use super::strings as s;
 use super::{document, same_version, App, Go, B_RAW};
@@ -124,6 +126,7 @@ fn size_line(src: &Pair, c: &Disk) -> (Option<String>, Option<String>) {
         Fits::LittleSmaller(_) => (Some(s::row_smaller(&diff, &m, &old, &new)), None),
         Fits::MuchSmaller(_) | Fits::BeyondLimit => (Some(s::row_much_smaller(&m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)))), None),
         Fits::LittleBigger(_) => (Some(s::row_bigger(&diff, &m, &old, &new)), None),
+        Fits::MuchBigger if z.grow_to.is_some() => (Some(s::row_much_bigger_grow(&diff, &m)), None),
         Fits::MuchBigger => (Some(s::row_much_bigger(&diff)), None),
         Fits::Refused => match z.verdict.as_str() {
             "data_wont_fit" => {
@@ -172,7 +175,7 @@ impl App {
                 l.erase.push(arg.clone());
             }
         }
-        l.fit_largest = self.fit.iter().map(|f| f.1).max();
+        l.fit = self.fit.iter().map(|(s, f, _)| (s.clone(), *f)).collect();
         l.reformat = self.reformat.clone();
         l.accept_empty = self.accept_empty.clone();
         Some(l)
@@ -284,13 +287,13 @@ impl App {
 
     /// Put old disk SRC on candidate C, with the fit agreed (None: as it
     /// is).
-    fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(u64, bool)>) {
+    fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
         self.map.retain(|(s, n, _)| s != src && *n != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
         self.fit.retain(|(s, _, _)| s != src);
         if let Some((p, decided)) = fit {
             self.fit.push((src.to_string(), p, decided));
-            // bko-holt refuses --reformat with --fit-largest (a new type
+            // bko-holt refuses --reformat with --fit (a new type
             // has no figures to resize from): Advanced's choice goes, and
             // Review doesn't offer it again.
             self.reformat.clear();
@@ -418,7 +421,7 @@ impl App {
             let Some(c) = p.target_of(&d.source.name) else { continue };
             if !self.map.iter().any(|(s, n, _)| *s == d.source.name && *n == c.node) {
                 let src = d.source.name.clone();
-                let keep: Vec<(String, u64, bool)> = self.fit.iter().filter(|f| f.0 == src).cloned().collect();
+                let keep: Vec<(String, Fit, bool)> = self.fit.iter().filter(|f| f.0 == src).cloned().collect();
                 let c = c.clone();
                 self.map_to(&src, &c, keep.first().map(|f| (f.1, f.2)));
             }
@@ -558,40 +561,31 @@ impl App {
         }
     }
 
-    /// A second plan with the fit asked, the pair mapped: its plan, or
-    /// where to go.  Its run's output is Raw output's.
-    fn fit_plan(&mut self, ui: &mut dyn Ui, src: &str, c: &Disk, pc: u64) -> Result<Plan, Go> {
+    /// A second plan with the fit asked for SRC alone (`--fit SRC=...`),
+    /// the pair mapped: its plan, or where to go.  Its run's output is Raw
+    /// output's.
+    fn fit_plan(&mut self, ui: &mut dyn Ui, src: &str, c: &Disk, fit: Fit) -> Result<Plan, Go> {
         let mut l = self.full_load(Stage::Plan, true).ok_or(Go::Back)?;
         l.map.retain(|(s, _)| s != src);
         l.erase.retain(|e| *e != c.arg());
         l.map.push((src.to_string(), c.arg()));
         l.erase.push(c.arg());
-        l.fit_largest = Some(l.fit_largest.unwrap_or(0).max(pc));
+        l.fit.retain(|(s, _)| s != src);
+        l.fit.push((src.to_string(), fit));
         self.plan_run(ui, &l, s::PLANNING_FIT)
     }
 
-    /// The lines the second plan adds: another disk's largest partition
-    /// growing too, as `--fit-largest` applies to every mapped disk.
-    fn elsewhere(&self, fp: &Plan, src: &str) -> Vec<String> {
-        let mut v = Vec::new();
-        for f in fp.fit.iter().filter(|f| f.disk != src) {
-            let (Some(a), Some(b)) = (f.old_sectors, f.new_sectors) else { continue };
-            if b <= a {
-                continue;
-            }
-            let pair = fp.disks.iter().find(|d| d.source.name == f.disk);
-            let m = pair.and_then(|d| d.source.largest.as_ref()).and_then(|l| l.mount.clone().or(l.partition.clone())).unwrap_or_else(|| "the largest partition".into());
-            let name = fp.candidate(&f.target).map(|c| disk_name(c.model.as_deref(), &c.node)).unwrap_or_else(|| f.target.clone());
-            v.push(s::grows_elsewhere(&name, Clean::line(&m, 64).as_str(), &gb(a * f.sector), &gb(b * f.sector)));
-        }
-        v
+    /// bko-holt's refusal of SRC's fit in the second plan FP, if any: its
+    /// text.
+    fn fit_refusal(fp: &Plan, src: &str) -> Option<String> {
+        fp.problems.iter().find(|x| x.disk.as_deref() == Some(src) && plan::DISK_CODES.contains(&x.code.as_str())).map(|x| x.text.clone())
     }
 
     /// The offer: a disk up to 10 % smaller (or only free space lost),
     /// or up to 10 % bigger.
     fn size_offer(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, z: &Size, pc: u64) -> Result<bool, Go> {
         let src = pair.source.name.clone();
-        let fp = match self.fit_plan(ui, &src, c, pc) {
+        let fp = match self.fit_plan(ui, &src, c, Fit::Pct(pc)) {
             Ok(x) => x,
             Err(Go::Stay) => return Ok(false),
             Err(g) => return Err(g),
@@ -620,10 +614,6 @@ impl App {
             text.push_str("\n\n");
             text.push_str(&s::grow_text(system, &m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), &diff));
         }
-        for e in self.elsewhere(&fp, &src) {
-            text.push('\n');
-            text.push_str(&e);
-        }
         if smaller && refused.is_none() {
             text.push_str("\n\n");
             text.push_str(s::OR_ANOTHER);
@@ -649,7 +639,7 @@ impl App {
         loop {
             match ui.message(&msg) {
                 Answer::Button(B_SHRINK) => {
-                    self.map_to(&src, c, Some((pc, false)));
+                    self.map_to(&src, c, Some((Fit::Pct(pc), false)));
                     return Ok(true);
                 }
                 Answer::Button(B_KEEP) => {
@@ -674,9 +664,9 @@ impl App {
         let src = pair.source.name.clone();
         let mut refused: Option<String> = None;
         if let Some(pc) = pc {
-            match self.fit_plan(ui, &src, c, pc) {
+            match self.fit_plan(ui, &src, c, Fit::Pct(pc)) {
                 Ok(fp) => {
-                    refused = fp.problems.iter().find(|x| x.disk.as_deref() == Some(src.as_str()) && plan::DISK_CODES.contains(&x.code.as_str())).map(|x| x.text.clone());
+                    refused = Self::fit_refusal(&fp, &src);
                 }
                 Err(Go::Stay) => return Ok(false),
                 Err(g) => return Err(g),
@@ -717,7 +707,7 @@ impl App {
         loop {
             match ui.radio(&r) {
                 Answer::Ok(0) if shrink_row => {
-                    self.map_to(&src, c, pc.map(|x| (x, true)));
+                    self.map_to(&src, c, pc.map(|x| (Fit::Pct(x), true)));
                     return Ok(true);
                 }
                 Answer::Button(B_RAW) => {
@@ -731,36 +721,62 @@ impl App {
         }
     }
 
-    /// More than 10 % bigger: keep the old sizes, chosen at first.  Grow
-    /// to fill waits for `--fit SRC=fill` (RT10n): until bko-holt gives
-    /// `sizes[].grow`, its row isn't there and the text says so.
+    /// More than 10 % bigger: keep the old sizes, chosen at first, or grow
+    /// the largest partition to fill the disk (`--fit SRC=fill`), where
+    /// bko-holt's `sizes[].grow` says it can.  Grow runs a second plan with
+    /// it first, which has the last word: refused there, the row goes and
+    /// the text gives bko-holt's reason.  Keeping runs none.
     fn much_bigger(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk) -> Result<bool, Go> {
         let src = pair.source.name.clone();
+        let z = c.size_for(&src).cloned().unwrap_or_default();
         let (old_name, new_name) = (disk_name(pair.source.model.as_deref(), &src), disk_name(c.model.as_deref(), &c.node));
         let n = p.disks.iter().position(|d| d.source.name == src).map_or(1, |k| k + 1);
         let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
-        let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, false);
-        text.push_str("\n\n");
-        text.push_str(&s::much_bigger_text(&diff));
-        let rows = vec![o(&s::keep_row(&diff))];
-        let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, s::MUCH_BIGGER_TITLE), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
-        r.plain_items = rows;
-        r.empty_takes = true;
-        r.buttons = vec![Button::ok(), Button::other(s::BTN_RAW, Some('o'), B_RAW), Button::back()];
-        r.chrome.keys = Some(o(s::MUCH_BIGGER_KEYS));
+        let m = mount_of(&z);
+        let old = z.old_bytes.map(gb).unwrap_or_default();
+        let mut why_not = z.grow_why.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+        let mut new = z.grow_to.map(gb);
         loop {
-            match ui.radio(&r) {
-                Answer::Ok(_) => {
-                    self.map_to(&src, c, None);
-                    return Ok(true);
-                }
-                Answer::Button(B_RAW) => {
-                    if let Some(g) = self.raw_view(ui) {
-                        return Err(g);
+            let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, false);
+            text.push_str("\n\n");
+            text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref()));
+            let mut rows = vec![o(&s::keep_row(&diff))];
+            if let Some(nw) = &new {
+                rows.push(o(&s::grow_row(&m, nw)));
+            }
+            let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, s::MUCH_BIGGER_TITLE), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
+            r.plain_items = rows;
+            r.empty_takes = true;
+            r.buttons = vec![Button::ok(), Button::other(s::BTN_RAW, Some('o'), B_RAW), Button::back()];
+            r.chrome.keys = Some(o(s::MUCH_BIGGER_KEYS));
+            loop {
+                match ui.radio(&r) {
+                    Answer::Ok(1) if new.is_some() => {
+                        let fp = match self.fit_plan(ui, &src, c, Fit::Fill) {
+                            Ok(x) => x,
+                            Err(Go::Stay) => return Ok(false),
+                            Err(g) => return Err(g),
+                        };
+                        if let Some(why) = Self::fit_refusal(&fp, &src) {
+                            new = None;
+                            why_not = Some(Clean::line(&why, cap::LINE).as_str().to_string());
+                            break;
+                        }
+                        self.map_to(&src, c, Some((Fit::Fill, true)));
+                        return Ok(true);
                     }
+                    Answer::Ok(_) => {
+                        self.map_to(&src, c, None);
+                        return Ok(true);
+                    }
+                    Answer::Button(B_RAW) => {
+                        if let Some(g) = self.raw_view(ui) {
+                            return Err(g);
+                        }
+                    }
+                    Answer::Back | Answer::Button(_) => return Ok(false),
+                    a => return Err(Go::of(a)),
                 }
-                Answer::Back | Answer::Button(_) => return Ok(false),
-                a => return Err(Go::of(a)),
             }
         }
     }

@@ -1,8 +1,8 @@
 load
 *
 --json
---only
-status
+--through
+plan
 --repo
 *
 --password-file
@@ -15,7 +15,13 @@ cryptsrv=*
 sda=*nvme-CT1000P3PSSD8*
 --map
 sdb=*WDC_WD20EFRX*
+--erase
+*
+--erase
+*
 --snapshot
 *
 --luks-header-dir
 *
+--fit
+sda=fill

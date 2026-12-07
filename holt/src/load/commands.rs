@@ -594,6 +594,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     if !opts.reformats.is_empty() && opts.fit_largest.is_some() {
         b.problems.push("--reformat and --fit-largest don't go together: a reformatted filesystem fills its partition as it is, and --fit-largest would resize it from figures the new type doesn't have".into());
     }
+    if !opts.reformats.is_empty() && !opts.fits.is_empty() {
+        b.problems.push("--reformat and --fit don't go together: a reformatted filesystem fills its partition as it is, and --fit would resize it from figures the new type doesn't have".into());
+    }
     if opts.new_uuids {
         b.coded(Problem::new(ProblemCode::Unsupported, "--new-uuids isn't built yet: it also has to rewrite the restored fstab, crypttab and boot configuration").with("what", "--new-uuids"));
     }

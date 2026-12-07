@@ -13,5 +13,5 @@ sda=*Samsung_SSD_525GB*
 *
 --snapshot
 *
---fit-largest
-6
+--fit
+sda=6

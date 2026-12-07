@@ -105,6 +105,7 @@ bko-holt load layout.json --only status --map vda=/dev/sdb
 bko-holt load layout.json --map vda=/dev/sdb --erase /dev/sdb \
     --repo /srv/backup --password-file /run/pw --through close --commit
 bko-holt load layout.json --map vda=/dev/sdb --fit-largest 5   # onto a smaller disk
+bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a bigger disk
 ```
 
 `dump` refuses to run (exit 3) on a system it doesn't support, and `load`
@@ -410,7 +411,10 @@ fit only chooses other numbers, once, before anything is erased, and `plan`
 prints what it changed.  It's for Linux layouts, one filesystem, LUKS or LVM
 on the partition, and it refuses the shrink unless the dump's own figures
 show the data still fits with room to spare (`src/load/fit.rs`,
-`docs/design/layload.md`).
+`docs/design/layload.md`).  `--fit SRC=PCT` does the same for one source
+disk, by at most PCT percent (1 to 99), and `--fit SRC=fill` without a cap:
+the largest partition fills a bigger disk, or shrinks as far as the data
+lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
 
 ## Reporting a bug
 

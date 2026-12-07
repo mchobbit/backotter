@@ -581,7 +581,7 @@ impl App {
             plain: Clean::text(&plain, cap::PROBLEM * 4),
             buttons: Vec::new(),
         };
-        // bko-holt refuses --reformat with --fit-largest: no Advanced once
+        // bko-holt refuses --reformat with --fit: no Advanced once
         // a shrink or a grow is agreed on Disks.
         // Nor on Go on: what is formatted already stays as it is.
         let advanced = p.reformat_possible && !p.reformat.is_empty() && self.fit.is_empty() && !go_on;
@@ -703,7 +703,8 @@ impl App {
             let change = pct((a.abs_diff(b) as f64) * 100.0 / a as f64);
             let (old, new) = (gb(a * f.sector), gb(b * f.sector));
             let decided = self.fit.iter().any(|x| x.0 == f.disk && x.2);
-            v.push(if b < a { s::shrinks(&m, &change, &old, &new, decided) } else { s::grows(&m, &change, &old, &new) });
+            let fill = self.fit.iter().any(|x| x.0 == f.disk && x.1 == super::holt_args::Fit::Fill);
+            v.push(if b < a { s::shrinks(&m, &change, &old, &new, decided) } else { s::grows(&m, &change, &old, &new, fill) });
         }
         for (m, t) in &self.reformat {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();

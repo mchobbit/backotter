@@ -34,8 +34,8 @@ Non-goals for version 1:
   hand, between `mount` and `boot`.
 - Disks of another shape: fewer or more disks.  Bigger disks are accepted,
   with the extra space left unused (see "Mapping disks"), and a disk a little
-  smaller or bigger can be used with `--fit-largest PCT`, which resizes one
-  partition per disk (see "Fitting a disk of another size").  Resizing
+  smaller or bigger can be used with `--fit-largest PCT` or `--fit
+  SRC=PCT|fill`, which resize one partition per disk (see "Fitting a disk of another size").  Resizing
   anything else is version 2's, carefully.
 - Changing the layout: another filesystem, another RAID level, dropping
   encryption.  (Another filesystem type on the same partition is
@@ -119,8 +119,8 @@ Checks, in this order, and reports all failures at once:
 1. The JSON's format, schema and source system are ones load supports.
 2. Every source disk maps to exactly one target disk (see "Mapping disks"),
    each at least as big, with the same logical sector size.  With
-   `--fit-largest PCT` a target a little smaller is allowed too, and the
-   layout is fitted to it (see "Fitting a disk of another size").
+   `--fit-largest PCT` or `--fit SRC=PCT|fill` a smaller target is allowed
+   too, and the layout is fitted to it (see "Fitting a disk of another size").
 3. No target disk is in use, and each is named with `--erase` unless it's
    blank (see "Safety").
 4. The stick's tools can recreate every feature the source had: ext4, XFS
@@ -137,7 +137,7 @@ Checks, in this order, and reports all failures at once:
 5. Everything in the layout is something version 1 can build (see "Out of
    scope").
 6. Each mounted filesystem's recorded used space fits in its new size.  With
-   same-size or bigger disks it always does; with `--fit-largest` it's the
+   same-size or bigger disks it always does; with a fit it's the
    check that decides whether a shrink is allowed at all.
 
 Then it prints the commands of every later stage, with the target devices
@@ -655,6 +655,7 @@ keys or passphrases.  They go to:
 ```
 bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
+            [--fit SRC=PCT|SRC=fill]...
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
             [--accept-empty VG/LV]... [--no-inactive-bes]
             [--no-nvram] [--removable]
@@ -681,6 +682,12 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   source may be used, by contracting or expanding each disk's largest
   partition by at most PCT percent (1 to 50).  Linux layouts only; `plan`
   prints what it changed (see "Fitting a disk of another size").
+- `--fit SRC=PCT` and `--fit SRC=fill` (2026-12-07, RT10n): the same fit
+  for one source disk SRC, by at most PCT percent (1 to 99), or `fill`: no
+  cap, so the largest partition takes all a bigger disk's room, or shrinks
+  as far as the data lets it.  Once per disk; a disk's own `--fit` wins over
+  `--fit-largest`.  An SRC that isn't a disk of the layout is refused, and so
+  is `--fit` with `--reformat`.
 - `--target DIR`: where `mount` builds the tree, default `/mnt/bko-target`.
 - `--new-uuids`: give every layer new identifiers, and have `boot` rewrite
   everything that names them.  Off by default.
@@ -850,7 +857,7 @@ The tool erases disks.  So:
    end are seen only by a new partition ending there, whose last 1 MiB is
    zeroed too.
 5. A target disk smaller than its source is refused unless `--fit-largest
-   PCT` says by how much the layout may be fitted to it (see "Fitting a disk
+   PCT` or `--fit SRC=PCT|fill` says by how much the layout may be fitted to it (see "Fitting a disk
    of another size"); one with another logical sector size is always refused.
 6. `boot` refuses to run on a target root that doesn't hold the restored
    system (see `boot`).
@@ -863,7 +870,7 @@ In QEMU guests the same rules hold.  Test harnesses pass `--map` and
 ## Mapping disks
 
 Version 1 needs the same number of disks as the source, each at least as big
-(or within `--fit-largest PCT` of it), with the same logical sector size.
+(or within a fit of it), with the same logical sector size.
 
 A source disk maps to a target disk:
 
@@ -879,8 +886,8 @@ QEMU guests' disks have QEMU's serials, so test restores always use `--map`.
 
 A bigger target keeps the source's partitions where they were and leaves the
 rest unused.  For GPT that means a new backup header and last usable LBA at
-the new disk's end.  For MBR nothing changes.  `--fit-largest PCT` will grow
-the largest partition into that space instead; growing a pool, an md array or
+the new disk's end.  For MBR nothing changes.  `--fit-largest PCT` or `--fit
+SRC=PCT|fill` will grow the largest partition into that space instead; growing a pool, an md array or
 anything else is version 2's job.
 
 ## Fitting a disk of another size
@@ -891,6 +898,15 @@ largest partition contracts or expands by at most PCT percent of its own
 size, and everything else keeps the size it had.  The motivating case is a
 replacement disk a gigabyte smaller than the one that died: `/boot` 300 MB,
 swap 16 GB, `/` the rest.
+
+`--fit SRC=PCT` (1 to 99) is the same for one source disk, and `--fit
+SRC=fill` takes off the cap: a bigger disk's room all goes to the largest
+partition (still within an MBR's reach), and a smaller disk shrinks it as
+far as the data lets it ("Does the data still fit" is then the only limit).
+That is what bko-rescue passes (rescue-screens.md).  Each disk takes its own
+`--fit` if it has one, else `--fit-largest`'s PCT; the rules below are the
+same for all three, with "PCT percent" read as no limit for `fill`.  The
+problems and notes name the flag the disk was given.
 
 Nothing is resized in place.  `load` remakes every filesystem with mkfs and
 the archiver refills it, so the fit only chooses other numbers before
@@ -976,13 +992,19 @@ except that the "target is smaller" problem now names the flag.
   capacity accounts for each filesystem's own overhead.
 - **Reporting.** `plan` prints a `# Fit` block: each disk's old and new
   geometry, what shrank or grew, what moved, and the data-fit figures.  A
-  table an earlier stage wrote with `--fit-largest` is recognised on the disk
+  table an earlier stage wrote with a fit is recognised on the disk
   (`fit::wrote`: the geometry a fit of this layout onto a disk of that size
-  comes to, for some PCT and no other, so a partition somebody resized by
+  comes to, for some PCT from 1 to 99 or for `fill`, and no other, so a partition somebody resized by
   hand is nothing of ours and keeps the rows it always had), so a later
   stage run without the same flag is refused with that reason instead of
   reading the disk as the source's.  `--erase` for that disk clears the
-  refusal, since the table is then wiped anyway.
+  refusal, since the table is then wiped anyway.  The partition record
+  (`target::records`) keeps a `fit FLAG` line for each fitted disk, so the
+  refusal names the very flag that wrote it; without that line (a table one
+  of the forms writes the same) it names every form that gives that table,
+  e.g. `--fit-largest 8 or --fit vda=8`.  The fit line is left out when a
+  stage compares the record, so a run with the same fit by the other form
+  goes on.
 
 ## Identity
 
@@ -1089,7 +1111,7 @@ pclinuxos-bios's XFS has metadir (Linux 6.13), and on the Debian 13
 rescuer's 6.12 load partitioned and formatted the disk, then failed in the
 mount stage.  Every plan now asks first, before any stage writes
 (`holt/src/load/kernelfs.rs`), for each filesystem that format makes and a
-`mount` command names: what --reformat and --fit-largest made of the
+`mount` command names: what --reformat and a fit made of the
 layout, not the source's.
 
 - **The type.** ext4, XFS, btrfs, F2FS, bcachefs, NILFS2, JFS or FAT that
@@ -1359,7 +1381,8 @@ btrfs geometry and features.
 `plan` refuses layouts that need any of these, and says which:
 
 - a different number of disks, or a different logical sector size; a disk
-  smaller than the source, unless `--fit-largest PCT` fits the layout to it;
+  smaller than the source, unless a fit (`--fit-largest PCT`, `--fit
+  SRC=PCT|fill`) fits the layout to it;
 - LVM cache volumes, RAID LVs and (classic) snapshots, and external
   origins and thin pools on RAID or cache (version 1 builds linear and
   striped LVs, and thin pools on them by lvcreate, with their thin

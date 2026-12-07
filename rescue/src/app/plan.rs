@@ -122,8 +122,11 @@ pub struct Size {
     pub data_fits: Option<bool>,
     pub reason: Option<String>,
     pub why: Option<String>,
-    /// `grow.possible`, with RT10n's `--fit SRC=fill`: null today.
+    /// `grow.to_bytes` where `grow.possible`: the largest partition's size
+    /// with `--fit SRC=fill` (RT10n).
     pub grow_to: Option<u64>,
+    /// `grow.why` where it isn't possible: bko-holt's reason.
+    pub grow_why: Option<String>,
 }
 
 /// A whole disk of this computer.
@@ -279,6 +282,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             reason: st(x, "reason"),
             why: st(x, "why"),
             grow_to: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get_u64("to_bytes")),
+            grow_why: x.get("grow").filter(|g| g.get_bool("possible") == Some(false)).and_then(|g| st(g, "why")),
         }
     };
     let disk = |x: &Value| -> Result<Disk, String> {
@@ -422,16 +426,17 @@ pub enum Fits {
     /// As it is: the same size.
     Same,
     /// Up to OFFER_PCT smaller (or only free space lost), the data
-    /// fitting: the offer, with `--fit-largest` PCT.
+    /// fitting: the offer, with `--fit SRC=PCT`.
     LittleSmaller(u64),
-    /// More than OFFER_PCT smaller, the data fitting: the user decides.
+    /// More than OFFER_PCT smaller, the data fitting: the user decides
+    /// (`--fit` takes up to 99 %, the data deciding).
     MuchSmaller(u64),
-    /// The data fits, but bko-holt can't shrink this far yet.
+    /// The data fits, but the shrink is more than `--fit`'s 99 %.
     BeyondLimit,
     /// Up to OFFER_PCT bigger: the grow offer, with PCT.
     LittleBigger(u64),
-    /// More bigger, or no percentage fills it: keep the old sizes (grow
-    /// to fill waits for RT10n).
+    /// More bigger, or no percentage fills it: keep the old sizes, or
+    /// grow to fill (`--fit SRC=fill`) where `grow_to` says it can.
     MuchBigger,
     /// Can't be taken, and why: the figures, or bko-holt's reason.
     Refused,

@@ -920,11 +920,12 @@ fn reformat_json(layout: &Layout, layout_text: &str, opts: &Options) -> Value {
     Value::Arr(out)
 }
 
-/// What --fit-largest makes of each disk (`Fit::report`'s figures).
+/// What --fit-largest or --fit makes of each disk (`Fit::report`'s
+/// figures); `pct` is the disk's own, or "fill", and `flag` the flag.
 fn fit_json(opts: &Options, fit: &super::fit::Fit) -> Value {
-    let Some(pct) = opts.fit_largest else {
+    if !opts.fitting() {
         return Value::Arr(Vec::new());
-    };
+    }
     let disks: Vec<Value> = fit
         .disks
         .iter()
@@ -961,7 +962,8 @@ fn fit_json(opts: &Options, fit: &super::fit::Fit) -> Value {
             Obj::new()
                 .set("disk", d.disk.as_str())
                 .set("target", d.target.as_str())
-                .set("pct", pct)
+                .set("pct", d.by.to_json())
+                .set("flag", d.by.flag(&d.disk))
                 .set("sector", d.sector)
                 .set("old_bytes", d.old_size)
                 .set("new_bytes", d.new_size)
@@ -1971,7 +1973,8 @@ mod tests {
         );
         assert!(ct.get_u64("used_bytes").is_some(), "{ct:?}");
         // Half the size: the 13 GiB root would have to give up 8 GiB of 13,
-        // more than --fit-largest takes, and its 2 GiB fit: beyond_limit.
+        // more than --fit-largest takes, and its 2 GiB fit: since RT10n
+        // `--fit vda=61` takes it, so it's smaller, not beyond_limit.
         let z = &vdc.arr_at(&["sizes"])[0];
         assert_eq!(
             (
@@ -1979,7 +1982,7 @@ mod tests {
                 z.get_str("verdict"),
                 z.get_bool("data_fits")
             ),
-            (Some("vda"), Some("beyond_limit"), Some(true)),
+            (Some("vda"), Some("smaller"), Some(true)),
             "{z:?}"
         );
         assert!(z.get_u64("fit_pct").is_some_and(|p| p > 50), "{z:?}");

@@ -303,7 +303,7 @@ impl Builder<'_> {
         }
         self.tinyhat_area_problems(th, i686);
         let disk = s(th, "disk").unwrap_or_default();
-        if self.names.mapping.bigger.contains(&disk) && self.opts.fit_largest.is_none() {
+        if self.names.mapping.bigger.contains(&disk) && self.opts.fit_by(&disk).is_none() {
             self.notes.push(format!("Tiny Hat: the target is bigger than {disk}; Tiny Hat itself grows THDATA (p3) over the free space at its first boot when 64 MiB or more follows it (tinyhat-persist's grow: sfdisk, then xfs_growfs at the next mount)"));
         }
         if self.opts.no_nvram || self.opts.removable {

@@ -1,8 +1,10 @@
-//! `--fit-largest PCT`: the dump rewritten for a target disk a little
-//! smaller or bigger than the source's (layload.md, "Fitting a disk of
-//! another size").  Per disk, one partition, the largest, loses or gains the
-//! difference; every other partition keeps its size, and every identifier
-//! stays the source's.
+//! `--fit-largest PCT` and `--fit SRC=PCT|fill`: the dump rewritten for a
+//! target disk smaller or bigger than the source's (layload.md, "Fitting a
+//! disk of another size").  Per disk, one partition, the largest, loses or
+//! gains the difference; every other partition keeps its size, and every
+//! identifier stays the source's.  `--fit-largest` takes one PCT for every
+//! mapped disk, 1 to 50; `--fit` one disk's own, 1 to 99, or `fill`, which
+//! has no percentage at all: the data decides how far a shrink goes (J16).
 //!
 //! Nothing here shrinks a live filesystem: `load` remakes every filesystem
 //! with mkfs and the archiver refills it, so the fit only chooses other
@@ -222,7 +224,70 @@ pub struct Target {
     pub size_bytes: u64,
 }
 
-/// What `--fit-largest` makes of a dump and its targets.
+/// How a disk is fitted: the flag that asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// `--fit-largest PCT`: every mapped disk, by at most PCT percent.
+    Largest(u64),
+    /// `--fit SRC=PCT`: this disk alone, by at most PCT percent.
+    Pct(u64),
+    /// `--fit SRC=fill`: this disk alone, its largest partition taking the
+    /// whole target, a shrink as far as the data lets it.
+    Fill,
+}
+
+impl By {
+    /// The percentage that caps the change; none for fill.
+    pub fn pct(self) -> Option<u64> {
+        match self {
+            By::Largest(p) | By::Pct(p) => Some(p),
+            By::Fill => None,
+        }
+    }
+
+    /// The flag as given for source disk DISK: `--fit-largest 10`,
+    /// `--fit vda=60`, `--fit vda=fill`.
+    pub fn flag(self, disk: &str) -> String {
+        match self {
+            By::Largest(p) => format!("--fit-largest {p}"),
+            By::Pct(p) => format!("--fit {disk}={p}"),
+            By::Fill => format!("--fit {disk}=fill"),
+        }
+    }
+
+    /// The flag as the plan's report and fit's messages name it: as
+    /// `flag`, but `--fit-largest 10%`, as they always have.
+    fn shown(self, disk: &str) -> String {
+        match self {
+            By::Largest(p) => format!("--fit-largest {p}%"),
+            b => b.flag(disk),
+        }
+    }
+
+    /// `pct` in the plan document's `fit[]`: a number, or "fill".
+    pub fn to_json(self) -> Value {
+        match self.pct() {
+            Some(p) => Value::from(p),
+            None => Value::from("fill"),
+        }
+    }
+
+    /// A text of fit's, written for `--fit-largest PCT`, as it reads for this
+    /// flag on DISK: its "--fit-largest PCT%" and bare "--fit-largest"
+    /// become `--fit DISK=PCT` (or `=fill`) and `--fit`.
+    fn relabel(self, text: &str, disk: &str) -> String {
+        match self {
+            By::Largest(_) => text.to_string(),
+            b => {
+                let pct = b.pct().map(|p| format!("--fit-largest {p}%"));
+                let t = pct.map_or_else(|| text.to_string(), |p| text.replace(&p, &b.flag(disk)));
+                t.replace("--fit-largest", "--fit")
+            }
+        }
+    }
+}
+
+/// What `--fit-largest` or `--fit` makes of a dump and its targets.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fit {
     /// The dump the stages work from, where the fit changed anything.
@@ -240,6 +305,8 @@ pub struct Fit {
 pub struct DiskFit {
     pub disk: String,
     pub target: String,
+    /// The flag it was fitted by.
+    pub by: By,
     pub sector: u64,
     pub old_size: u64,
     pub new_size: u64,
@@ -292,13 +359,14 @@ impl Fit {
 
     /// plan's report: what each disk's geometry was and is, what shrank or
     /// grew, what moved, and the data-fit figures.
-    pub fn report(&self, pct: u64) -> Vec<String> {
+    pub fn report(&self) -> Vec<String> {
         let mut out = Vec::new();
         for d in &self.disks {
             out.push(format!(
-                "{} -> {}: fitted with --fit-largest {pct}%: {} -> {}, last usable sector {} -> {}",
+                "{} -> {}: fitted with {}: {} -> {}, last usable sector {} -> {}",
                 d.disk,
                 d.target,
+                d.by.shown(&d.disk),
                 human(d.old_size),
                 human(d.new_size),
                 d.old_last,
@@ -393,12 +461,22 @@ fn set_path(v: &mut Value, p: &[String], x: Value) -> Result<(), String> {
 }
 
 /// The dump rewritten for TARGETS, each partition's largest contracted or
-/// expanded by at most PCT percent.
+/// expanded by at most PCT percent (`--fit-largest PCT`).
 pub fn fit(v: &Value, targets: &[Target], pct: u64) -> Fit {
+    let each: Vec<(Target, By)> = targets
+        .iter()
+        .map(|t| (t.clone(), By::Largest(pct)))
+        .collect();
+    fit_each(v, &each)
+}
+
+/// The dump rewritten for TARGETS, each disk's largest partition fitted as
+/// its own flag asks.
+pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
     let mut f = Fit::default();
     let mut out = v.clone();
-    for t in targets {
-        match one(v, t, pct) {
+    for (t, by) in targets {
+        match one_by(v, t, *by) {
             Err(problems) => f.problems.extend(problems),
             Ok(Outcome::Same) => {}
             Ok(Outcome::Unused(note)) => {
@@ -420,9 +498,10 @@ pub fn fit(v: &Value, targets: &[Target], pct: u64) -> Fit {
                             Problem::new(
                                 ProblemCode::FitRefused,
                                 format!(
-                                    "{} -> {}: --fit-largest can't rewrite {}: {e}",
+                                    "{} -> {}: {} can't rewrite {}: {e}",
                                     d.disk,
                                     d.target,
+                                    d.by.shown(&d.disk),
                                     p.join(".")
                                 ),
                             )
@@ -455,22 +534,33 @@ fn source_size(v: &Value, disk: &str) -> u64 {
 }
 
 /// Whether the table HAVE, found on a target of T's size, is one a fit of
-/// this dump wrote: the geometry `fit` comes to for some PCT and no other.
-/// A disk someone resized by hand, or an older restore of the same machine,
-/// is nothing of ours, so it's left to the usual checks.  Gives the
-/// partition that changed size and the sectors it changed by.
-pub fn wrote(v: &Value, t: &Target, have: &[(u32, u64, u64)]) -> Option<(u32, i64)> {
-    for pct in 1..=super::FIT_MAX {
-        let f = fit(v, std::slice::from_ref(t), pct);
-        let (Some(out), Some(d)) = (&f.v, f.disks.first()) else {
+/// this dump wrote: the geometry `fit` comes to for some PCT, 1 to
+/// `FIT_PCT_MAX` (`--fit-largest`'s and `--fit`'s), or for fill, and no
+/// other.  A disk someone resized by hand, or an older restore of the same
+/// machine, is nothing of ours, so it's left to the usual checks.  Gives the
+/// partition that changed size, the sectors it changed by, and the least
+/// flag that writes it (`By::Pct`: on one disk `--fit-largest` writes the
+/// same; `By::Fill` only where no percentage does).
+pub fn wrote(v: &Value, t: &Target, have: &[(u32, u64, u64)]) -> Option<(u32, i64, By)> {
+    let tries = (1..=super::FIT_PCT_MAX).map(By::Pct).chain([By::Fill]);
+    // Percentages that come to the same partition size come to the same
+    // table: each is rewritten and compared once.
+    let mut seen: Vec<u64> = Vec::new();
+    for by in tries {
+        let Ok(Outcome::Fitted(d)) = one_by(v, t, by) else {
             continue;
         };
         let Some(p) = &d.part else { continue };
-        let Some(g) = geometry(out, &t.disk) else {
+        if seen.contains(&p.new_sectors) {
+            continue;
+        }
+        seen.push(p.new_sectors);
+        let f = fit_each(v, &[(t.clone(), by)]);
+        let Some(g) = f.v.as_ref().and_then(|out| geometry(out, &t.disk)) else {
             continue;
         };
         if g.len() == have.len() && g.iter().all(|x| have.contains(x)) {
-            return Some((p.number, p.new_sectors as i64 - p.old_sectors as i64));
+            return Some((p.number, p.new_sectors as i64 - p.old_sectors as i64, by));
         }
     }
     None
@@ -742,9 +832,18 @@ pub fn largest(v: &Value, disk: &str) -> Option<(String, u32, u64)> {
     big.next().is_none().then_some(first)
 }
 
-/// The size verdicts search to this percentage: `RT10n`'s --fit takes up to
-/// 99; a disk a shrink of more than that would fit is no fit at all.
-pub const VERDICT_PCT_MAX: u64 = 99;
+/// The size verdicts search to this percentage, the most `--fit SRC=PCT`
+/// takes; a disk a shrink of more than that would fit is `beyond_limit`.
+pub const VERDICT_PCT_MAX: u64 = super::FIT_PCT_MAX;
+
+/// What `--fit SRC=fill` would make of a bigger disk (`sizes[].grow`): the
+/// largest partition's new size, or why it can't grow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grow {
+    pub possible: bool,
+    pub to_bytes: Option<u64>,
+    pub why: Option<String>,
+}
 
 /// What a source disk would make of a disk of another size (holt-json.md,
 /// "Disks of another size"): fit's own outcome for the pair, at the least
@@ -767,6 +866,8 @@ pub struct Verdict {
     pub most_bytes: Option<u64>,
     pub data_fits: Option<bool>,
     pub reason: Option<String>,
+    /// A bigger disk's grow to fill; None for any other.
+    pub grow: Option<Grow>,
     pub why: Option<String>,
 }
 
@@ -787,8 +888,16 @@ impl Verdict {
             .set("most_bytes", self.most_bytes)
             .set("data_fits", self.data_fits)
             .set("reason", self.reason.clone())
-            // --fit SRC=fill's figures (RT10n): not in this bko-holt.
-            .set("grow", Value::Null)
+            .set(
+                "grow",
+                self.grow.as_ref().map(|g| {
+                    crate::json::Obj::new()
+                        .set("possible", g.possible)
+                        .set("to_bytes", g.to_bytes)
+                        .set("why", g.why.clone())
+                        .build()
+                }),
+            )
             .set("why", self.why.clone())
             .build()
     }
@@ -798,6 +907,32 @@ impl Verdict {
 /// OLD, to one decimal.
 fn change_pct(old: u64, new: u64) -> Option<f64> {
     (old > 0).then(|| ((old.abs_diff(new) as f64) * 1000.0 / old as f64).round() / 10.0)
+}
+
+/// What `--fit SRC=fill` makes of the pair T, a bigger disk: the largest
+/// partition's new size, or why it doesn't grow (fit's own words: another
+/// system's layout, no table, a stack fit refuses, an MBR entry's reach).
+fn grow(v: &Value, t: &Target) -> Grow {
+    let no = |why: String| Grow {
+        possible: false,
+        to_bytes: None,
+        why: Some(why),
+    };
+    match one_by(v, t, By::Fill) {
+        Ok(Outcome::Fitted(d)) => match &d.part {
+            Some(p) => Grow {
+                possible: true,
+                to_bytes: Some(p.new_sectors * d.sector),
+                why: None,
+            },
+            None => no(d.notes.join("; ")),
+        },
+        Ok(Outcome::Unused(n)) => no(n),
+        Ok(Outcome::Same) => no("the target is the same size".into()),
+        Err(e) => no(e
+            .first()
+            .map_or_else(|| "fit refuses it".to_string(), |p| p.text.clone())),
+    }
 }
 
 /// The verdict for source disk DISK of V onto a disk NODE of `SIZE_BYTES`
@@ -839,6 +974,7 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         most_bytes: None,
         data_fits: None,
         reason: None,
+        grow: None,
         why: None,
     };
     if new == src {
@@ -862,9 +998,10 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
     if new > src {
         out.verdict = "bigger";
         out.data_fits = Some(true);
+        out.grow = Some(grow(v, &t));
         // The least percentage that has the largest take the whole extra.
-        for pct in 1..=super::FIT_MAX {
-            match one(v, &t, pct) {
+        for pct in 1..=super::FIT_PCT_MAX {
+            match one_by(v, &t, By::Pct(pct)) {
                 Ok(Outcome::Fitted(d)) if d.part.is_none() => break,
                 Ok(Outcome::Fitted(d)) if d.unused_bytes == 0 => {
                     out.fit_pct = Some(pct);
@@ -881,7 +1018,7 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
     // small (fit_over_pct) depends on it; any other refusal is the pair's.
     let mut last = Vec::new();
     for pct in 1..=VERDICT_PCT_MAX {
-        match one(v, &t, pct) {
+        match one_by(v, &t, By::Pct(pct)) {
             Ok(Outcome::Fitted(d)) => {
                 out.fit_pct = Some(pct);
                 out.data_fits = Some(true);
@@ -892,22 +1029,10 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
                         out.change_pct = out.old_bytes.map(|_| 0.0);
                     }
                     Some(_) => {
-                        out.verdict = if pct <= super::FIT_MAX {
-                            "smaller"
-                        } else {
-                            "beyond_limit"
-                        };
+                        out.verdict = "smaller";
                         part_figures(&mut out, &d);
                         if let Some(f) = d.fits.first() {
                             figures(&mut out, f);
-                        }
-                        if pct > super::FIT_MAX {
-                            out.why = Some(format!(
-                                "{} would shrink by {}%, more than --fit-largest's {}% takes",
-                                out.partition.as_deref().unwrap_or("the largest partition"),
-                                out.change_pct.unwrap_or(0.0),
-                                super::FIT_MAX
-                            ));
                         }
                     }
                 }
@@ -924,8 +1049,9 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         }
     }
     // No percentage fits.  The figures as fit would have them with the
-    // data test only recorded (one_lax), at the most there is.
-    let lax = one_lax(v, &t, 100);
+    // data test only recorded (one_lax), at the most there is (fill's: no
+    // percentage caps it).
+    let lax = one_lax(v, &t, By::Fill);
     if let Ok(Outcome::Fitted(d)) = &lax {
         part_figures(&mut out, d);
         if let Some(f) = d.fits.first() {
@@ -1037,21 +1163,46 @@ struct One<'a> {
     strict: bool,
     /// Bigger: the room left unused (`DiskFit`'s `unused_bytes`).
     unused: u64,
+    by: By,
 }
 
-/// One disk's fit (fit's own, per pair): its outcome, or the problems that
-/// refuse it.
-pub(crate) fn one(v: &Value, t: &Target, pct: u64) -> Result<Outcome, Vec<Problem>> {
-    one_with(v, t, pct, true)
+/// One disk's fit (fit's own, per pair) as BY asks: its outcome, or the
+/// problems that refuse it.
+pub(crate) fn one_by(v: &Value, t: &Target, by: By) -> Result<Outcome, Vec<Problem>> {
+    one_with(v, t, by, true)
 }
 
-/// `one()`, where data that wouldn't fit refuses nothing: its `DataFit` says
-/// so.  For the size verdicts' figures only; never a plan's.
-fn one_lax(v: &Value, t: &Target, pct: u64) -> Result<Outcome, Vec<Problem>> {
-    one_with(v, t, pct, false)
+/// `one_by()`, where data that wouldn't fit refuses nothing: its `DataFit`
+/// says so.  For the size verdicts' figures only; never a plan's.
+fn one_lax(v: &Value, t: &Target, by: By) -> Result<Outcome, Vec<Problem>> {
+    one_with(v, t, by, false)
 }
 
-fn one_with(v: &Value, t: &Target, pct: u64, strict: bool) -> Result<Outcome, Vec<Problem>> {
+/// `one_raw`, its texts naming the flag BY is (`By::relabel`).
+fn one_with(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<Problem>> {
+    let name = |x: &str| by.relabel(x, &t.disk);
+    match one_raw(v, t, by, strict) {
+        Err(ps) => Err(ps
+            .into_iter()
+            .map(|mut p| {
+                p.text = name(&p.text);
+                p
+            })
+            .collect()),
+        Ok(Outcome::Unused(n)) => Ok(Outcome::Unused(name(&n))),
+        Ok(Outcome::Fitted(mut d)) => {
+            for n in &mut d.notes {
+                *n = name(n);
+            }
+            Ok(Outcome::Fitted(d))
+        }
+        Ok(Outcome::Same) => Ok(Outcome::Same),
+    }
+}
+
+fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<Problem>> {
+    // None: fill, which no percentage caps.
+    let pct = by.pct();
     let who = format!("{} -> {}", t.disk, t.path);
     let no = |w: Why| -> Result<Outcome, Vec<Problem>> { Err(vec![w.problem(&who, t)]) };
     let disks = v.at(&["storage", "disks"]).and_then(Value::as_array);
@@ -1185,6 +1336,7 @@ fn one_with(v: &Value, t: &Target, pct: u64, strict: bool) -> Result<Outcome, Ve
         fits: vec![],
         strict,
         unused: 0,
+        by,
     };
     let mib = (MIB / sector).max(1);
     let last_end = parts.iter().map(P::end).max().unwrap_or(0);
@@ -1298,7 +1450,7 @@ fn one_with(v: &Value, t: &Target, pct: u64, strict: bool) -> Result<Outcome, Ve
 
     // How much the largest gives up or takes on, in whole MiB.
     let room = new_last.saturating_sub(last_end) / mib * mib;
-    let cap = big.sectors * pct / 100 / mib * mib;
+    let cap = pct.map_or(u64::MAX, |p| big.sectors * p / 100 / mib * mib);
     // An MBR entry holds a 32-bit start and a 32-bit sector count, so
     // nothing may grow or move past the last sector one can reach; sfdisk
     // refuses such a table outright.  A GPT's are 64-bit.
@@ -1339,7 +1491,7 @@ fn one_with(v: &Value, t: &Target, pct: u64, strict: bool) -> Result<Outcome, Ve
         let why = if entry_room < mib {
             format!("an MBR partition entry reaches no further than sector {MBR_LAST}")
         } else if cap < mib {
-            format!("{pct}% of {} is less than 1 MiB", big.name)
+            format!("{}% of {} is less than 1 MiB", pct.unwrap_or(0), big.name)
         } else {
             "there's less than 1 MiB to grow into".to_string()
         };
@@ -1348,7 +1500,7 @@ fn one_with(v: &Value, t: &Target, pct: u64, strict: bool) -> Result<Outcome, Ve
         return Ok(o.done(None, vec![]));
     }
     o.notes.extend(unused);
-    if shrink > 0 && shrink * 100 > pct * big.sectors {
+    if let Some(pct) = pct.filter(|&p| shrink > 0 && shrink * 100 > p * big.sectors) {
         let text = format!(
             "--fit-largest {pct}%: {} would have to shrink by {} of its {}, more than {pct}%",
             big.name,
@@ -1465,6 +1617,7 @@ impl One<'_> {
         Outcome::Fitted(DiskFit {
             disk: self.t.disk.clone(),
             target: self.t.path.clone(),
+            by: self.by,
             sector: self.sector,
             old_size: self.old_size,
             new_size: self.new_size,
@@ -1482,7 +1635,7 @@ impl One<'_> {
     /// What the largest partition holds, resized with it: a filesystem, a
     /// LUKS container with one inside, or LVM (item 8 of the design).
     /// Gives what it holds, as the report names it.
-    fn resize_inside(&mut self, p: &P, old: u64, new: u64, pct: u64) -> Result<String, Why> {
+    fn resize_inside(&mut self, p: &P, old: u64, new: u64, pct: Option<u64>) -> Result<String, Why> {
         let at = under(&self.at, &["partitions", &p.i.to_string(), "content"]);
         let c = self
             .part_json(p)
@@ -1595,7 +1748,7 @@ impl One<'_> {
         at: &[String],
         old: u64,
         new: u64,
-        pct: u64,
+        pct: Option<u64>,
     ) -> Result<String, Why> {
         let kind = s(c, "type").unwrap_or_default();
         match kind.as_str() {
@@ -1935,7 +2088,7 @@ impl One<'_> {
     /// LVM on the largest partition, or inside its LUKS: the physical volume
     /// grows or shrinks with it, free extents go first, and the largest
     /// logical volume gives up the rest.
-    fn resize_vg(&mut self, dev: &str, old: u64, new: u64, pct: u64) -> Result<String, Why> {
+    fn resize_vg(&mut self, dev: &str, old: u64, new: u64, pct: Option<u64>) -> Result<String, Why> {
         let vgs = self
             .v
             .at(&["storage", "lvm", "volume_groups"])
@@ -2053,7 +2206,8 @@ impl One<'_> {
         if want > freed {
             let need = want - freed;
             let big = self.largest_lv(&lvs, &name)?;
-            if (need * extent) * 100 > pct * (lvs[big].extents * extent) {
+            // --fit SRC=fill has no percentage: the data decides.
+            if let Some(pct) = pct.filter(|&p| (need * extent) * 100 > p * (lvs[big].extents * extent)) {
                 let text = format!(
                     "--fit-largest {pct}%: {name}/{} would have to shrink by {} of its {}, more than {pct}%",
                     lvs[big].name,
@@ -3080,7 +3234,7 @@ mod tests {
         let p = f.disks[0].part.as_ref().unwrap();
         assert_eq!((p.number, p.what.as_str()), (3, "btrfs"));
         assert!(f.disks[0].moved.is_empty());
-        let r = f.report(5).join("\n");
+        let r = f.report().join("\n");
         assert!(
             r.contains("vda -> /dev/sdb: fitted with --fit-largest 5%: 64 GiB -> 63 GiB"),
             "{r}"
@@ -3446,7 +3600,7 @@ mod tests {
             argv.contains(&format!("-N {} -g 32768 ", groups * 32096)),
             "{argv}"
         );
-        let r = f.report(9).join("\n");
+        let r = f.report().join("\n");
         assert!(r.contains(&format!("vda1: the ext4 keeps 32096 inodes a group: {groups} groups, {} inodes (was 3466368)", groups * 32096)), "{r}");
     }
 
@@ -3504,11 +3658,11 @@ mod tests {
             f.disks[0].notes
         );
         assert!(
-            f.report(10)
+            f.report()
                 .iter()
                 .any(|l| l.contains("the extra 14 GiB stays unused")),
             "{:?}",
-            f.report(10)
+            f.report()
         );
         // Room first: one GiB of disk, where 10% would allow two.
         let (out, _) = fitted(&v, (total + G) * 512, 10);
@@ -3521,6 +3675,156 @@ mod tests {
             "{:?}",
             f.disks[0].notes
         );
+    }
+
+    /// The fit of V onto a target of SIZE bytes as BY asks (`--fit`).
+    fn fit_by(v: &Value, size: u64, by: By) -> Fit {
+        fit_each(v, &[(one_target(size).remove(0), by)])
+    }
+
+    /// `--fit SRC=fill` (J16): the largest takes the whole extra, past any
+    /// percentage; `--fit SRC=PCT` goes to 99; a shrink goes as far as the
+    /// data lets it, and its texts name the flag given.
+    #[test]
+    fn fill_and_a_disks_own_percentage() {
+        let (total, d) = one_root(4 * GIB);
+        let v = d.build();
+        let root = 20 * G;
+        // 30 GiB more: 150 % of the root, more than any percentage.
+        let f = fit_by(&v, (total + 30 * G) * 512, By::Fill);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        assert_eq!(geom(f.v.as_ref().unwrap())[0], (1, 2048, root + 30 * G));
+        assert_eq!((f.disks[0].unused_bytes, f.disks[0].by), (0, By::Fill));
+        assert!(
+            f.report()[0].starts_with("vda -> /dev/sdb: fitted with --fit vda=fill: "),
+            "{:?}",
+            f.report()
+        );
+        assert!(
+            f.disks[0].notes.iter().all(|n| !n.contains("unused")),
+            "{:?}",
+            f.disks[0].notes
+        );
+        // --fit vda=99 stops at 99 % of it, the rest said to stay unused.
+        let f = fit_by(&v, (total + 30 * G) * 512, By::Pct(99));
+        let grown = root * 99 / 100 / 2048 * 2048;
+        assert_eq!(geom(f.v.as_ref().unwrap())[0], (1, 2048, root + grown));
+        assert!(f.disks[0].unused_bytes > 0);
+        assert!(f.report()[0].contains("fitted with --fit vda=99: "));
+        // A shrink of 14 GiB of the 20 (70 %): 16 GiB used, 4 free, so the
+        // data doesn't fit, whatever the flag; fill says so, never a
+        // percentage.
+        let small = (total - 14 * G) * 512;
+        let e = fit_by(&v, small, By::Fill);
+        assert_eq!(e.problems[0].code, ProblemCode::DataWontFit, "{:?}", e.problems);
+        // 4 GiB used of 20 (16 free): 14 GiB out needs 15 free, and has it.
+        let (total, d) = one_root(16 * GIB);
+        let v = d.build();
+        let small = (total - 14 * G) * 512;
+        // --fit-largest stops at 50 %; the disk's own --fit takes 70.
+        let e = fit_by(&v, small, By::Pct(69));
+        assert_eq!(e.problems[0].code, ProblemCode::FitOverPct);
+        assert!(
+            e.problems[0].text.starts_with("vda -> /dev/sdb: --fit vda=69: vda1 would have to shrink by 14 GiB of its 20 GiB, more than 69%"),
+            "{}",
+            e.problems[0].text
+        );
+        for by in [By::Pct(70), By::Pct(99), By::Fill] {
+            let f = fit_by(&v, small, by);
+            assert!(f.problems.is_empty(), "{by:?}: {:?}", f.problems);
+            assert_eq!(geom(f.v.as_ref().unwrap())[0], (1, 2048, root - 14 * G), "{by:?}");
+            assert_eq!(f.disks[0].fits[0].shrink, 14 * GIB);
+        }
+        // A refusal in fit's words names the flag given: --fit, never
+        // --fit-largest, which wasn't.
+        let blind = D::gpt(total)
+            .part(1, 2048, 20 * G, &ext4(20 * G / 8, None), "")
+            .build();
+        let e = fit_by(&blind, (total - M) * 512, By::Fill);
+        assert_eq!(e.problems[0].code, ProblemCode::DataUnknown);
+        assert!(
+            e.problems.iter().all(|p| !p.text.contains("--fit-largest")),
+            "{:?}",
+            e.problems
+        );
+        // --fit-largest's own texts are as they were.
+        let e = fit(&blind, &one_target((total - M) * 512), 50);
+        assert!(e.problems[0].text.contains("--fit-largest"), "{:?}", e.problems);
+    }
+
+    /// `fitted_already`'s test (`wrote`): a table a fit wrote at 51 to 99 %,
+    /// or with fill, is recognised as this layout's, with the least flag
+    /// that writes it (RT10n).
+    #[test]
+    fn a_table_fitted_by_fit_is_recognised() {
+        let (total, d) = one_root(16 * GIB);
+        let v = d.build();
+        let t = |size: u64| one_target(size).remove(0);
+        let sectors = |x: &Value| -> Vec<(u32, u64, u64)> {
+            geom(x)
+                .into_iter()
+                .map(|(n, s, l)| (n as u32, s, l))
+                .collect()
+        };
+        // A shrink of 14 GiB of the 20: 70 %, past --fit-largest's 50.
+        let small = (total - 14 * G) * 512;
+        let f = fit_by(&v, small, By::Pct(80));
+        let have = sectors(f.v.as_ref().unwrap());
+        assert_eq!(wrote(&v, &t(small), &have), Some((1, -14 * G as i64, By::Pct(70))));
+        // Grown by 30 GiB, 150 % of the root: fill alone writes it.
+        let big = (total + 30 * G) * 512;
+        let f = fit_by(&v, big, By::Fill);
+        let have = sectors(f.v.as_ref().unwrap());
+        assert_eq!(wrote(&v, &t(big), &have), Some((1, 30 * G as i64, By::Fill)));
+        // Grown by 99 % of it: that percentage, and no other.
+        let f = fit_by(&v, big, By::Pct(99));
+        let have = sectors(f.v.as_ref().unwrap());
+        let grown = (20 * G * 99 / 100 / 2048 * 2048) as i64;
+        assert_eq!(wrote(&v, &t(big), &have), Some((1, grown, By::Pct(99))));
+        // Grown by 60 %: 60.
+        let f = fit_by(&v, big, By::Pct(60));
+        let have = sectors(f.v.as_ref().unwrap());
+        assert_eq!(wrote(&v, &t(big), &have).map(|w| w.2), Some(By::Pct(60)));
+        // The source's own table on that disk is no fit's.
+        assert_eq!(wrote(&v, &t(big), &sectors(&v)), None);
+    }
+
+    /// `sizes[].grow`: fill's new size for a bigger disk, or why it can't
+    /// grow; none for a smaller one.
+    #[test]
+    fn the_verdict_says_how_far_fill_grows() {
+        let (total, d) = one_root(16 * GIB);
+        let v = d.build();
+        let z = verdict(&v, "vda", "sdb", (total + 30 * G) * 512);
+        assert_eq!(z.verdict, "bigger");
+        assert_eq!(
+            z.grow,
+            Some(Grow {
+                possible: true,
+                to_bytes: Some(50 * GIB),
+                why: None
+            })
+        );
+        // 150 % is past every percentage: no fit_pct uses the whole extra.
+        assert_eq!(z.fit_pct, None);
+        // 10 GiB more: 50 %, so --fit vda=50 does, and fill comes to the same.
+        let z = verdict(&v, "vda", "sdb", (total + 10 * G) * 512);
+        assert_eq!((z.fit_pct, z.new_bytes), (Some(50), Some(30 * GIB)));
+        assert_eq!(z.grow.as_ref().and_then(|g| g.to_bytes), Some(30 * GIB));
+        let j = z.to_json();
+        assert_eq!(j.at(&["grow", "possible"]).and_then(Value::as_bool), Some(true));
+        // Less than a MiB more: nothing grows, and fit says why.
+        let z = verdict(&v, "vda", "sdb", (total + 1024) * 512);
+        let g = z.grow.unwrap();
+        assert!(!g.possible && g.to_bytes.is_none());
+        assert!(g.why.unwrap().contains("less than 1 MiB"));
+        // Smaller: no grow.
+        let z = verdict(&v, "vda", "sdb", (total - G) * 512);
+        assert_eq!((z.verdict, &z.grow), ("smaller", &None));
+        assert!(z.to_json().get("grow").is_some_and(Value::is_null));
+        // A shrink of 70 %, its data fitting: smaller since RT10n, at 70.
+        let z = verdict(&v, "vda", "sdb", (total - 14 * G) * 512);
+        assert_eq!((z.verdict, z.fit_pct, z.data_fits), ("smaller", Some(70), Some(true)));
     }
 
     #[test]
@@ -4518,7 +4822,7 @@ mod tests {
         // The root a GiB smaller, as a fit onto a 63 GiB disk wrote it.
         let (out, _) = fitted(&v, 63 * GIB, 5);
         let after = sectors(&out);
-        assert_eq!(wrote(&v, &t(63 * GIB), &after), Some((3, -(G as i64))));
+        assert_eq!(wrote(&v, &t(63 * GIB), &after), Some((3, -(G as i64), By::Pct(3))));
         // On that disk the source's own table is no fit of it either: every
         // percentage takes the GiB out of the root.
         assert_eq!(wrote(&v, &t(63 * GIB), &same), None);

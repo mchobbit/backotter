@@ -3080,7 +3080,9 @@ fn a_newest_unchecked_backup_gets_a_row_that_chooses_nothing() {
     // The second newest chosen: the row's offset is taken off.
     let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_newest_unchecked(14)));
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(2), P, Reply::Quit]]));
-    t.app.run(&mut ui);
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password", "Which backup?", "Where each disk goes"]);
     assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("3be04d2a"));
 }
 

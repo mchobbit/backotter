@@ -19,6 +19,7 @@
 family	cell	gm	wall_s	gb	gb_disk	src
 stic	stic:aerynos	2.17	130	0.00	-	st1_marks.tsv: median of 2 exit-0 runs
 stic	stic:alpine324	2.57	154	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
+stic	stic:alpine325	2.57	154	0.00	-	as stic:alpine324 (its in-guest part), until measured
 stic	stic:alpinebsd	6.65	399	0.00	-	st1_marks.tsv: median of 7 exit-0 runs
 stic	stic:arch	2.28	137	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:artix-dinit	2.83	170	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
@@ -69,6 +70,7 @@ stic	stic:void-musl	1.87	112	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:zorin18	9.77	586	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 holt	holt:aerynos	5.98	359	0.00	3.15	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.48 GiB
 holt	holt:alpine324	1.90	114	0.00	0.66	ht_rows.json r3all chopin PASS; r3all_files.tsv left 0.52 GiB
+holt	holt:alpine325	1.90	114	0.00	0.66	as holt:alpine324, until measured
 holt	holt:alpinebsd	3.70	222	0.00	0.01	ht_rows.json r3all chopin PASS; r3all_files.tsv left 0.00 GiB
 holt	holt:arch	2.43	146	0.00	2.98	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.35 GiB
 holt	holt:artix-dinit	2.78	167	0.00	1.88	ht_rows.json r3all chopin PASS; r3all_files.tsv left 1.48 GiB
@@ -184,6 +186,7 @@ gate	gate:loop:sparse@cinqcent	0.00	900	0.05	-	cheap.md (a): sparse-rt.sh 10-20 
 gate	gate:selftest	0.00	60	0.00	-	t2 self-test and drive.py --self-test: about a minute (est.)
 guest	guest:aerynos	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:alpine324	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
+guest	guest:alpine325	3.30	198	0.00	-	as guest:alpine324 (1.8) + 1.5 for a new guest's smoke backup, until measured
 guest	guest:alpinebsd	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:anduinos2	9.00	540	0.00	-	anduinos.md A3: A1's vm-update --try, ~7 min, + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:arch	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks

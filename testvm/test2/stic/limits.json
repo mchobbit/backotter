@@ -30,6 +30,13 @@
   "project-ids-ext4": "the guest's ext4 (/boot) has no project feature: chattr -p refused; project IDs are checked on XFS",
   "selinux-labels": "no SELinux on Alpine (LSMs landlock,lockdown,yama,loadpin,safesetid,integrity)"
  },
+ "alpine325": {
+  "birth-times": "XFS/ext4 keep birth times but Linux can't set them (BACKOTTER.md)",
+  "bsd-file-flags": "Linux guest: no BSD file flags",
+  "nfsv4-acls": "Linux XFS/ext4 have no NFSv4 ACLs",
+  "project-ids-ext4": "the guest's ext4 (/boot) has no project feature: chattr -p refused; project IDs are checked on XFS",
+  "selinux-labels": "no SELinux on Alpine (LSMs landlock,lockdown,yama,loadpin,safesetid,integrity; as alpine324's, until alpine325 has run)"
+ },
  "alpinebsd": {
   "linux/selinux/capabilities/zfs/btrfs/bcachefs attributes": "not on AlpineBSD (NetBSD kernel, FFS and tmpfs only; no MAC labels, no capabilities; secmodel securelevel -1)"
  },

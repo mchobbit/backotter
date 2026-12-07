@@ -126,6 +126,11 @@ UEFI |= set(HOLT_ONLY)
 NEW_GUESTS |= set(HOLT_ONLY)
 PM["apt"] += " " + " ".join(HOLT_ONLY)
 PM_OF.update({g: "apt" for g in HOLT_ONLY})
+# alpine325 (2026-12-07): SticTest2's and GuestTest2's, and a HoltTest2 source; BIOS, like alpine324.
+GUESTS.append("alpine325")
+NEW_GUESTS.add("alpine325")
+PM["apk"] += " alpine325"
+PM_OF["alpine325"] = "apk"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

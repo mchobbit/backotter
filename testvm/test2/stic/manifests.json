@@ -97,6 +97,23 @@
     "entry:testvm/test2/stic/limits.json#alpine324-arm64"
    ]
   },
+  "alpine325": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/alpine325/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/stictest1/alpine324/check-inner.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#alpine325"
+   ]
+  },
   "alpinebsd": {
    "os": "netbsd",
    "bins": [

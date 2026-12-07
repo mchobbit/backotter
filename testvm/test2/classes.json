@@ -39,7 +39,7 @@
       "H": ["haiku6"],
       "U": ["ubuntu24", "ubuntu24-uefi", "ubuntu24-luks", "ubuntu26-uefi", "ubuntu26-zfsmirror", "ubuntu26-raid", "ubuntu26-zfs", "ubuntu26-luks", "anduinos2", "neon24", "elementary8", "elementary8-luks", "uc24"],
       "F": ["fedora44", "fedora44-uefi", "fedora44-raid", "rocky10", "rocky10-lvm", "rocky10-raid5", "kinoite44"],
-      "A": ["arch", "alpine324", "aerynos", "artix-dinit", "artix-s6", "endeavouros", "endeavouros-grub", "manjaro", "garuda", "biglinux"],
+      "A": ["arch", "alpine324", "alpine325", "aerynos", "artix-dinit", "artix-s6", "endeavouros", "endeavouros-grub", "manjaro", "garuda", "biglinux"],
       "C": ["cachyos", "mx25", "cachyos-zfs"],
       "I": ["omnios60", "omnios60-mirror", "oi2610", "oi2610-bios"],
       "G": ["gentoo", "gentoo-systemd"],

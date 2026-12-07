@@ -139,6 +139,7 @@
     "cachyos-zfs": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "omarchy": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/omarchy/type-luks-passphrase.py"]},
     "alpine324": {"kind": "linux"},
+    "alpine325": {"kind": "linux"},
     "aerynos": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "void-musl": {"kind": "linux"},
     "void-zbm": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/vanilla/console-keys.py"],

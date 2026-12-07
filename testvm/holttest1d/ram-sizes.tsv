@@ -23,6 +23,7 @@
 guest	variant	host	left_bytes	proposed_D_GiB	proposed_MEM_GiB	source
 aerynos	-	chopin	2660667392	4	4	chopin:/bkoscratch/holttest1d/r3all/aerynos du -s -B1 (RESULT: PASS); D: left 2.48 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 alpine324	-	chopin	553926656	2	4	chopin:/bkoscratch/holttest1d/r3all/alpine324 du -s -B1 (RESULT: PASS); D: left 0.52 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
+alpine325	-	chopin	553926656	2	4	estimate, as alpine324 until measured (its chopin:/bkoscratch/holttest1d/r3all/alpine324 left 0.52 GiB); D: left 0.52 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 alpinebsd	-	chopin	2007040	3	4	chopin:/bkoscratch/holttest1d/r3all/alpinebsd du -s -B1 (RESULT: PASS); D: est. 1.6 x image 0.33 GiB + 0.3 (omnios58 ratio; pass deletes its qcow2s, ht1-bsd.sh:696), x1.1, floor 3
 arch	-	chopin	2517708800	4	4	chopin:/bkoscratch/holttest1d/r3all/arch du -s -B1 (RESULT: PASS); D: left 2.34 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 artix-dinit	-	chopin	1586864128	3	4	chopin:/bkoscratch/holttest1d/r3all/artix-dinit du -s -B1 (RESULT: PASS); D: left 1.48 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1

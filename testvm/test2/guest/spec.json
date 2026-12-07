@@ -285,6 +285,34 @@
    },
    "notes": "BackShot2Alpine's plain UEFI source (make-bootstrap.sh alpine-uefi: GPT, GRUB in a 512 MiB ESP at /boot/efi, swap, / on ext4; vm-run-options --uefi --no-secure-boot; docs/design/backshot2.md B7); established false until its first GuestTest2 run"
   },
+  "alpine325": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
   "alpinebsd": {
    "kind": "ssh",
    "plat": "netbsd",

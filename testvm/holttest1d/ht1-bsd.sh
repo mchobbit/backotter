@@ -1655,6 +1655,14 @@ phase_rebuild() {
     # t2-only-end
     local stages=(partition assemble format mount restore boot close)
     [[ $VARIANT == oneshot ]] && stages=(oneshot)
+    # HT_RESUME=1 (ht1.sh's; J14, RT10o): a reboot after restore, then Go
+    # on by opening.
+    if [[ ${HT_RESUME:-} == 1 ]]; then
+        [[ $VARIANT == "" && -z $JSON_RUN && -z ${HT_THROUGH:-} && $PLAT != haiku ]] && ((IMG == 0)) ||
+            { bad "HT_RESUME=1 goes with a plain run (no HT_VARIANT, json, +img or HT_THROUGH; not Haiku)"; vm_down "$rkey"; return; }
+        stages=(partition assemble format mount restore reboot open mount restore boot close)
+    fi
+    local resumed=0
     if [[ -n ${HT_THROUGH:-} ]]; then
         [[ " ${stages[*]} " == *" $HT_THROUGH "* ]] || { bad "HT_THROUGH=$HT_THROUGH: not one of ${stages[*]}"; vm_down "$rkey"; return; }
         local upto=() st; for st in "${stages[@]}"; do upto+=("$st"); [[ $st == "$HT_THROUGH" ]] && break; done; stages=("${upto[@]}")
@@ -1663,10 +1671,15 @@ phase_rebuild() {
     [[ -z ${JPASS:-} ]] || json_before_stages || { kept_or_down; return; }
     # t2-only-end
     for s in "${stages[@]}"; do
-        local how=(--only "$s") extra=()
+        if [[ $s == reboot ]]; then
+            resume_reboot "${map[@]}" || { kept_or_down; return; }
+            resumed=1; continue
+        fi
+        local how=(--only "$s") extra=() tag=$s
+        ((resumed)) && tag=$s-2
         [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
-        TMO=7200 load_step 0 "$s" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
+        TMO=7200 load_step 0 "$tag" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
             sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log"
             sshk "$rkey" "set -x; mount; df; fstat | awk -v m=/mnt/bko-target 'NR == 1 { print; next } { for (i = 5; i <= NF; i++) if (\$i == m) { print; next } }'; gpart show; disklabel ${RN[1]}; dkctl ${RN[1]} listwedges; zpool status; zpool list -v; zfs list -o name,mounted,mountpoint,canmount; glabel status; swapctl -l" > "$R/logs/rebuild-failed-state.txt" 2>&1
             # (The rescuer's sshd log, as the rebuild's end keeps it below.)
@@ -1689,8 +1702,8 @@ phase_rebuild() {
                 put "$rkey" "$HOLT" $RH/bko-holt
             fi
         fi
-        ht_status_read "$R/logs/rebuild-status-after-$s.txt" sshk "$rkey" "$RHOLT load $RH/layout.json ${map[*]} --only status" ||
-            { harness "the load status after $s couldn't be read: ssh got no answer (logs/rebuild-status-after-$s.txt)"; continue; }
+        ht_status_read "$R/logs/rebuild-status-after-$tag.txt" sshk "$rkey" "$RHOLT load $RH/layout.json ${map[*]} --only status" ||
+            { harness "the load status after $tag couldn't be read: ssh got no answer (logs/rebuild-status-after-$tag.txt)"; continue; }
         if [[ $s == oneshot ]]; then
             local st
             for st in partition format close; do
@@ -1698,7 +1711,9 @@ phase_rebuild() {
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep '^next' "$R/logs/rebuild-status-after-$s.txt")"
         else
-            grep -q "^$s  *done" "$R/logs/rebuild-status-after-$s.txt" || [[ $s == assemble ]] || bad "status after $s: $(grep "^$s " "$R/logs/rebuild-status-after-$s.txt")"
+            # (open's row is assemble's: what it opened.)
+            local row=$s; [[ $s == open ]] && row=assemble
+            grep -q "^$row  *done" "$R/logs/rebuild-status-after-$tag.txt" || [[ $row == assemble ]] || bad "status after $tag: $(grep "^$row " "$R/logs/rebuild-status-after-$tag.txt")"
         fi
         # t2-only: json
         [[ -z ${JPASS:-} ]] || json_status_after "$s"
@@ -1729,6 +1744,68 @@ phase_rebuild() {
     # t2-only-end
 }
 # HT_KEEP=1: the rescuer stays up, as the stage left it; else it goes down.
+# HT_RESUME (J14, RT10o): the rescuer powered off after restore and booted
+# again on the same disks (its tmpfs or mfs with the GELI or softraid
+# passphrase put back), then `status --json` with the run's arguments (ARGS)
+# must say Go on, and open first (logs/rebuild-resume-status.json).  Exit 1
+# (a FAIL said) when it doesn't.  A power cycle, not the guest's own
+# reboot, and through console-boot.py with the passphrase when the source
+# has GELI or softraid (as the backup's rescuer): the restored provider is
+# on the rescuer's disks now, and its boot blocks ask for that
+# passphrase before the loader (freebsd15-geli, cinqcent 2026-12-07: after
+# `shutdown -r now`, and after a plain power cycle, QEMU at 100% CPU and
+# nothing on the serial console).  rebuild's locals (try, rfw, s_decoy,
+# all_dst, geli, sr) are the first boot's.
+# A layout whose targets carry none of its identifiers (OpenBSD's MBR,
+# signature 0, no GPT: openbsd8-crypt) is never taken after a reboot (J19:
+# Start again; holt-json.md's open question 42), so there the rescuer
+# stays up, close runs, and open runs next in the same session, its own
+# way on: status can't see a closed softraid volume (bko-holt's probe has
+# none), and after close in the same session Go on lists nothing (open
+# question 41).  logs/rebuild-resume-before.json says which way it took.
+resume_reboot() {
+    local f=$R/logs/rebuild-resume-status.json
+    local log=$R/logs/rescuer-serial.log why
+    TMO=600 sshk "$rkey" "$RHOLT load $RH/layout.json $* --only status --json" > "$R/logs/rebuild-resume-before.json" 2>/dev/null
+    if python3 - "$R/logs/rebuild-resume-before.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1])).get("targets") or []
+sys.exit(0 if t and not any(x.get("ours") for x in t) else 1)
+PY
+    then
+        ht_note "no target carries the layout's identifiers: a reboot would get Start again (J19), so close, then open in the same session"
+        TMO=7200 load_step 0 close-1 "$@" --only close --commit || return 1
+        return 0
+    fi
+    vm_down "$rkey"
+    [[ -z $(ht_qemus "$R") ]] || { bad "the rescuer's power-off after restore (HT_RESUME)"; return 1; }
+    mv -f "$log" "$log.before-reboot"
+    local ck=""; [[ -n $geli$sr ]] && ck=$gpass
+    CONSOLE_KEY=$ck resc_up "$rkey" "$try" "$log" "${rfw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2" ||
+        { bad "the rescuer's boot after restore (no SSH; logs/rescuer-serial.log)"; return 1; }
+    rescuer_ready $((n + 2)) || { harness "the rescuer's reboot after restore (its disks: $RR_WHY)"; return 1; }
+    if [[ -n $geli$sr ]]; then
+        geli_key_put "$rkey" "$geli" || { bad "the GELI or softraid passphrase after the rescuer's reboot${GELI_WHY:+: $GELI_WHY}"; return 1; }
+    fi
+    resume_check "$f" "$@" "after the rescuer's reboot"
+}
+# resume_check FILE ARGS... WHEN: `status --json` with ARGS into FILE must
+# say Go on, open first.  Exit 1 (a FAIL said) when it doesn't.
+resume_check() {
+    local f=$1 when=${*: -1} why
+    set -- "${@:2:$#-2}"
+    TMO=600 sshk "$rkey" "$RHOLT load $RH/layout.json $* --only status --json" > "$f" 2> "${f%.json}.err"
+    why=$(python3 - "$f" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("resume") or {}
+if r.get("go_on") is not True or (r.get("stages") or [None])[0] != "open":
+    print("resume %s; targets %s" % (json.dumps(r), json.dumps(d.get("targets"))))
+PY
+) || why="its document can't be read ($(tail -n 1 "${f%.json}.err"))"
+    [[ -z $why ]] || { bad "status --json $when doesn't go on by opening: $why"; return 1; }
+    ok "$when, status --json goes on by opening: $(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"]))' "$f")"
+}
 kept_or_down() {
     if [[ ${HT_KEEP:-} == 1 ]]; then
         say "rescuer kept up: ssh -i $rkey -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $GUSER@127.0.0.1 (load: $RHOLT load $RH/layout.json ...)"

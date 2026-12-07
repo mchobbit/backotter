@@ -99,6 +99,11 @@
 # is copied as the run starts, and that copy serves the whole run);
 # HT_QUICK=1 leaves out rebuild's refusals, dry
 # run and edge checks; HT_THROUGH=STAGE ends rebuild after that load stage;
+# HT_RESUME=1 (holt-json.md's J14, RT10o) reboots the rescuer after the
+# restore stage, so nothing load made is open and the session's records and
+# marks are gone: `status --json` must offer Go on by opening (resume.go_on,
+# resume.stages from open), and rebuild goes on with open, mount, restore
+# again, boot and close, each --only STAGE --commit (logs rebuild-STAGE-2);
 # HT_KEEP=1 leaves the rescuer running after rebuild, its disks and load's
 # state as they are, for a look inside.  A rebuild first stops a rescuer
 # kept up by the last try; on /bkoscratch a run from source refuses while
@@ -512,7 +517,7 @@ HT_ZIP=(src-meta.json dst-meta.json)
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
-dbg=""; for v in HT_QUICK HT_THROUGH HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
+dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -2777,6 +2782,12 @@ PY
     # oneshot: the whole rebuild as one command; `status` after it must show
     # every stage it can see done.
     [[ $VARIANT == oneshot ]] && stages=(oneshot)
+    # HT_RESUME: a reboot after restore, then Go on by opening.
+    if [[ ${HT_RESUME:-} == 1 ]]; then
+        [[ $VARIANT == "" && -z $JSON_RUN && -z ${HT_THROUGH:-} ]] || { bad "HT_RESUME=1 goes with a plain run (no HT_VARIANT, json or HT_THROUGH)"; vm_down "$rkey"; return; }
+        stages=(partition assemble format mount restore reboot open mount restore boot close)
+    fi
+    local resumed=0
     if [[ -n ${HT_THROUGH:-} ]]; then
         [[ " ${stages[*]} " == *" $HT_THROUGH "* ]] || { bad "HT_THROUGH=$HT_THROUGH: not one of ${stages[*]}"; vm_down "$rkey"; return; }
         local upto=() st; for st in "${stages[@]}"; do upto+=("$st"); [[ $st == "$HT_THROUGH" ]] && break; done; stages=("${upto[@]}")
@@ -2785,16 +2796,21 @@ PY
     [[ -z ${JPASS:-} ]] || json_before_stages || { kept_or_down; return; }
     # t2-only-end
     for s in "${stages[@]}"; do
-        local how=(--only "$s") extra=()
+        if [[ $s == reboot ]]; then
+            resume_reboot "${map[@]}" || { kept_or_down; return; }
+            resumed=1; continue
+        fi
+        local how=(--only "$s") extra=() tag=$s
+        ((resumed)) && tag=$s-2
         [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
-        TMO=3600 load_step 0 "$s" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
+        TMO=3600 load_step 0 "$tag" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
             sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
             # What the rescuer looked like when the stage failed.
             sshk "$rkey" 'set -x; findmnt -R /mnt/bko-target; grep -E "zfs|/mnt/bko" /proc/mounts; zpool list -v; zfs list -o name,mounted,mountpoint,canmount; fuser -vm /mnt/bko-target 2>&1; lsblk -f; cat /proc/swaps; ls -l /dev/zvol 2>&1; dmsetup ls; cat /proc/mdstat; for f in /proc/[0-9]*/mountinfo; do grep -q bko-target $f 2>/dev/null && p=${f#/proc/} && p=${p%/mountinfo} && echo "mount namespace with bko-target: pid $p $(cat /proc/$p/comm) $(readlink /proc/$p/ns/mnt)"; done; findmnt -t nsfs; for b in $(findmnt -n -t nsfs -o TARGET); do nsenter --mount=$b cat /proc/self/mountinfo 2>/dev/null | grep bko-target | sed "s|^|mount namespace bound at $b: |"; done; readlink /proc/self/ns/mnt' > "$R/logs/rebuild-failed-state.txt" 2>&1
             kept_or_down; return; }
-        ht_status_read "$R/logs/rebuild-status-after-$s.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} --only status" ||
-            { harness "the load status after $s couldn't be read: ssh got no answer (logs/rebuild-status-after-$s.txt)"; continue; }
+        ht_status_read "$R/logs/rebuild-status-after-$tag.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} --only status" ||
+            { harness "the load status after $tag couldn't be read: ssh got no answer (logs/rebuild-status-after-$tag.txt)"; continue; }
         if [[ $s == oneshot ]]; then
             # Once closed, mount, restore and boot can't be seen (status
             # says so), just as after the staged run's close.
@@ -2804,7 +2820,9 @@ PY
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep '^next' "$R/logs/rebuild-status-after-$s.txt")"
         else
-            grep -q "^$s  *done" "$R/logs/rebuild-status-after-$s.txt" || [[ $s == assemble ]] || bad "status after $s: $(grep "^$s " "$R/logs/rebuild-status-after-$s.txt")"
+            # (open's row is assemble's: what it opened.)
+            local row=$s; [[ $s == open ]] && row=assemble
+            grep -q "^$row  *done" "$R/logs/rebuild-status-after-$tag.txt" || [[ $row == assemble ]] || bad "status after $tag: $(grep "^$row " "$R/logs/rebuild-status-after-$tag.txt")"
         fi
         # t2-only: json
         [[ -z ${JPASS:-} ]] || json_status_after "$s"
@@ -2825,6 +2843,28 @@ PY
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_rebuild
     # t2-only-end
 }
+# HT_RESUME (J14, RT10o): the rescuer rebooted after restore, its share
+# mounted again, then `status --json` with the run's arguments (ARGS) must
+# say Go on, and open first (logs/rebuild-resume-status.json).  Exit 1 (a
+# FAIL said) when it doesn't.
+resume_reboot() {
+    local f=$R/logs/rebuild-resume-status.json why
+    vm_reboot "$rkey" || { bad "the rescuer's reboot after restore (HT_RESUME)"; return 1; }
+    sshk "$rkey" 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' >> "$R/logs/rescuer-setup.log" 2>&1 ||
+        { bad "the share after the rescuer's reboot (HT_RESUME)"; return 1; }
+    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only status --json" > "$f" 2> "$R/logs/rebuild-resume-status.err"
+    why=$(python3 - "$f" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("resume") or {}
+if r.get("go_on") is not True or (r.get("stages") or [None])[0] != "open":
+    print("resume %s; targets %s" % (json.dumps(r), json.dumps(d.get("targets"))))
+PY
+) || why="its document can't be read ($(tail -n 1 "$R/logs/rebuild-resume-status.err"))"
+    [[ -z $why ]] || { bad "status --json after the rescuer's reboot doesn't go on by opening: $why"; return 1; }
+    ok "after the rescuer's reboot, status --json goes on by opening: $(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"]))' "$f")"
+}
+
 # HT_KEEP=1: the rescuer stays up, as the stage left it; else it goes down.
 kept_or_down() {
     if [[ ${HT_KEEP:-} == 1 ]]; then

@@ -1995,8 +1995,10 @@ leaves the restore logs their room.
   `LOGS_KEPT`, unless another log's stamp isn't earlier than the new
   one's: then none go, and the latest stamp comes back (`LogAt::Stick`'s
   `clock`).  The log just written is never removed.  Done and Failure
-  then say a clock looks wrong, with both stamps, in place of the path
-  (Failure's box has no row to spare).  Golden `app-failure-log-clock`.
+  then say a clock looks wrong, with both stamps, in place of the path;
+  in short, or not at all, when the box has no room for them (`fit_log`,
+  review fixes 67bf0283).  Goldens `app-failure-log-clock` and
+  `app-done-log-clock`.
 - `ffi.rs` gained statvfs, the one new C function: only `f_frsize` and
   `f_bavail` are read, at each family's offsets, from an 8 KiB buffer.
   NetBSD's link name is `__statvfs90`.  The header test checks the two

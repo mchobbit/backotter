@@ -1506,8 +1506,11 @@ reverse-video space: the bar is reverse-video spaces in every profile
   "The log is on the stick, in lovelace's folder.", in place of the path:
   "A clock looks wrong: another log there is stamped 2026-12-10 09:00:00
   UTC, later than this one (2026-11-23 14:26:30 UTC), so none was
-  removed: copy old ones off."  Failure's box has no row to spare for
-  both.
+  removed.  If that time is still to come, copy that log off."  When the
+  text would pass the box's 17 rows (a token's note, a long hostname, a
+  long error), the words go short: "A clock looks wrong, so no old log
+  was removed."; and when that doesn't fit either, they go.  The
+  screen's last line is never cut for them.
 - If the stick is still in when < Restart > is pressed, a message says
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.

@@ -2859,7 +2859,10 @@ recommendation):
   - The logs' room is 11 logs of 2 MiB (`LOGS_KEPT` + 1 of `LOG_MAX`),
     22 MiB, less what the logs take now: bko-rescue copies the new log
     before it removes the oldest (`report.rs`), so 20 MiB isn't enough at
-    that moment.  `LOG_MAX` and `LOGS_KEPT` copy bko-rescue's
+    that moment.  It is never less than one more log (and the folder's
+    cluster when there is none): under a wrong clock more than 10 may be
+    there, none goes, and the next log still needs its own 2 MiB (open
+    question 26).  `LOG_MAX` and `LOGS_KEPT` copy bko-rescue's
     `LOG_GZ_MAX` and `LOGS_KEPT` (no shared crate); test_marker.py checks
     they agree.
   - The write as "How it writes" does it: the new file goes down while the
@@ -3283,9 +3286,13 @@ but the room check's warning, which only the backup tool's write shows.
 - **Done and Failure:** with `clock`, the log words are "The log is on the
   stick, in lovelace's folder.  A clock looks wrong: another log there is
   stamped 2026-12-10 09:00:00 UTC, later than this one (2026-11-23
-  14:26:30 UTC), so none was removed: copy old ones off."  They take the
-  path's rows: Failure's box has no row to spare with a 3-line error.  The
-  new log's stamp names its file.
+  14:26:30 UTC), so none was removed.  If that time is still to come,
+  copy that log off."  On Failure they take the path's place.  The new
+  log's stamp names its file.  When the screen's text would pass the
+  box's 17 rows, `fit_log` takes "The log is on the stick, in lovelace's
+  folder.  A clock looks wrong, so no old log was removed." instead, and
+  else the first sentence alone: the screen's last line (Done's "Remove
+  the stick") is never cut for the clock's words (review fixes).
 - **A log from the future** stops the removal for every later restore,
   until it is copied off.  Each end screen then says the clock words, with
   the future stamp.  Once it is gone, the next log removes the oldest down
@@ -3302,8 +3309,10 @@ but the room check's warning, which only the backup tool's write shows.
   - A log of the same second (a `.log` beside a `.log.gz`, or two dead
     clocks) counts as not earlier: none go, and the words say "the same
     second as this one" (`logs_to_remove`'s doc, `logs_clock`).
-  - The clock words replace the path on both end screens, and are shorter
-    than the reports' (`logs_clock`'s doc in `strings.rs`).
+  - The clock words replace the path on Failure (Done never shows it),
+    and are shorter than the reports' (`logs_clock`'s doc in
+    `strings.rs`).  The long words, the short ones, the first sentence:
+    the first that fits (`fit_log`'s doc in `restore.rs`).
   - The stamps are shown as `YYYY-MM-DD HH:MM:SS`, UTC (report.rs's
     `stamp_words`, now shared).
 - **Tested** on czerny (Rust 1.85.1), from a private tree: cargo build
@@ -3324,20 +3333,51 @@ but the room check's warning, which only the backup tool's write shows.
 - **Not run:** the header test in the BSD, illumos and Haiku guests (no C
   fact changed).
 - **Spec problems:**
-  - Failure's box can't hold the path and the clock words together: a
-    message's text past its rows is cut, not scrolled.  So the clock words
-    take the path's place.  The path to the machine's folder is then not on
-    the screen; the folder is named by install id, not hostname.
+  - A message's text past its 17 rows is cut, not scrolled.  The path and
+    the clock words together fit Failure's box only with a short error
+    and no attached note.  So the clock words take the path's place.  The
+    path to the machine's folder is then not on the screen; the folder is
+    named by install id, not hostname.
   - A clock set ahead (2099) writing onto 10 real logs is later than all of
     them, so the oldest real log goes at once, with no clock words.  The
     next restore under a right clock says them.  As for reports.
   - A log under a dead clock (2000) is the oldest by stamp, so the next
     log under a right clock removes it first once there are 10 others.  As
-    for reports.
-  - Two restores ending in the same second (two dead clocks) give the same
-    name: `copy_in`'s `create_new` fails with "File exists", and the log
-    stays in RAM with that reason.  Pre-existing, not fixed (the reports'
-    same case was listed in open question 20's review).
+    for reports.  Whether to keep it: open question 45.
+  - Two restores ending in the same second give the same name:
+    `copy_in`'s `create_new` fails with "File exists", and the log stays
+    in RAM with that reason.  Two dead clocks do it, and so does a "Try
+    again" that fails again within the second, under any clock.  Nothing
+    on the stick is lost.  Pre-existing, not fixed (the reports' same case
+    was listed in open question 20's review).
+- **Review fixes** (2026-12-07, 67bf0283, "rescue: review fixes for
+  oq26"):
+  - Done showed the long clock words after its one log sentence.  With
+    the passphrase line and a TPM2 or FIDO2 token's note, its text was 18
+    rows and the box's 17th, "Remove the stick, then press Enter to
+    restart into lovelace.", was cut.  A long hostname did the same on
+    Failure with a 3-line error and the attached note.  Now `log_words`
+    gives the words longest first and `fit_log` takes the first that
+    fits (above).  On a line Ui, which cuts nothing, the long words
+    always show.
+  - "copy old ones off" was wrong for a log from the future: copying off
+    the oldest real logs never lets removal go on.  The words now say to
+    copy off the later log if its time is still to come.
+  - `prune` counts only files (a folder with a log's name is no log) and
+    only the removals that worked.
+  - stick-config.md's "Room on the partition" now gives `room_check`'s
+    floor of one more log.
+  - Tested on czerny (Rust 1.85.1), from a private tree: cargo build
+    without warnings; cargo test 331 + 2 + 5 + 2 + 6 passed, 0 failed
+    (new: `a_full_done_under_a_wrong_clock_still_says_to_remove_the_stick`
+    with golden `app-done-log-clock`,
+    `the_end_screen_takes_the_longest_log_words_that_fit`,
+    `a_folder_named_as_a_log_is_no_log`; golden `app-failure-log-clock`
+    re-blessed for the new words; no other golden changed); abi/check.sh
+    ok (54 facts, 10 symbols); pty-test.py 117 ok, demo-test.py 383 ok
+    (holt_schema 554 scenarios and 142 golden documents, 0 problems),
+    app-test.py 364 ok, 0 failed each.  bko-holt's change is a rewrapped
+    doc comment only: its gate wasn't run again.
 - **Waits on a release round:** no image or rescue-bin set carries this
   bko-rescue, nor holt-bin this bko-holt.  A later round must build both
   and the images with them.
@@ -5445,7 +5485,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     container, a VM), on which platforms, and what that costs the families
     that need the host's devices today.  Not started.
 26. **A wrong clock and the restore logs** (from open question 20's
-    review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)": "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
+    review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)", review fixes 67bf0283: "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's
     `restore-logs/`, `prune` keeps the 10 newest by name.  Under a dead
     clock (2000-01-01) the new log sorts first.  With 10 logs already
@@ -5725,3 +5765,18 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     crash gap); not for `body`, a few KiB.  `stick_write` gains a
     `Whole` with a `remove_prev`, `write_steps` its steps, and the
     tests one more case each: about 0.25 d.  Or keep removing both.
+45. **A dead clock's log of a failed restore** (from open question 26's
+    review, 2026-12-07; open).  A restore that fails under a dead clock
+    (2000-01-01) saves its log, and open question 26 keeps it then.  But
+    its stamp is the oldest, so the next restore of that machine under a
+    right clock removes it first once 10 other logs are there.  Take a
+    failed restore on one computer with a flat CMOS battery, then a good
+    restore of the same machine on another: the failed one's log goes,
+    though it may be the one that says what went wrong.  Reports do the
+    same (open question 20).
+    *Recommended:* keep it as built.  It goes only at a later restore of
+    the same machine, once 10 other logs are there, and its end screen
+    said where it was, so it could be copied off first.  Or keep a log
+    stamped before 2001 until it is copied off, and say so on the end
+    screens as for a log from the future (about 0.25 d; the logs may
+    then pass 10, as under open question 26).

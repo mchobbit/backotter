@@ -850,10 +850,10 @@ that's there but different means "repartitioned or reformatted since writing".
 A system.json is read up to 64 MiB (bko-holt's `SYSTEM_MAX`), and each
 machine's restore logs may take 22 MiB: the 10 newest of 2 MiB, and the
 one being written (more under a wrong clock: holt-json.md's open question
-26).  So before step 2, with the partition mounted, the
-backup tool calls `stick_write` (below), which checks the room with
-`room_check(marker, len, room)` in bko-holt's `src/stick.rs`
-(holt-json.md's open question 13, approved 2026-11-26):
+26).  So before step 2, with the partition mounted, the backup tool calls
+`stick_write` (below), which checks the room with `room_check(marker,
+len, room)` in bko-holt's `src/stick.rs` (holt-json.md's open question
+13, approved 2026-11-26):
 
 - `len` is the new system.json's size in bytes.
 - `room` is what the mounted partition says: `free` (statvfs `f_bavail`
@@ -934,10 +934,12 @@ backup tool calls `stick_write` (below), which checks the room with
   `body` beside them, so the stick gets the whole file back at the first
   backup where it fits then.
 - It warns `stick_room_short` when, once written, the partition can't
-  also hold the machine's 22 MiB of logs (less what its logs take now,
-  plus a cluster for `restore-logs/` when it isn't there).  The tool
-  writes, and says the warning's words, as for "Is this stick good
-  enough?".
+  also hold the machine's 22 MiB of logs, less what its logs take now,
+  but never less than one more log of 2 MiB (under a wrong clock more
+  than 10 may be there, none goes, and the next log still needs its own
+  room: holt-json.md's open question 26); plus a cluster for
+  `restore-logs/` when it isn't there.  The tool writes, and says the
+  warning's words, as for "Is this stick good enough?".
 - Each file and folder is counted in whole clusters, each `.sha256` as
   one.  The words round the room down and the need up to 0.1 MiB, so the
   two never print equal.  They say to remove other machines' folders,

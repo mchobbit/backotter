@@ -9,7 +9,7 @@
   "plan_sha256": "PLAN_SHA256",
   "layout": {
     "path": "layout.json",
-    "sha256": "25684c7c135c3d1346f6b7c594a8fb7be658e26989d8d5dd3b5408b591fff5a3"
+    "sha256": "f324c2ede29836aeb6defe2874e971b13ec4d247954f65e11185a8fad4ef3040"
   },
   "args": ["load", "layout.json", "--map", "vda=sdq", "--repo", "/srv/bko-repo", "--json"],
   "source": {

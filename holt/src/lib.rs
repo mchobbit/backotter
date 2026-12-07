@@ -21,6 +21,7 @@ pub mod disksel;
 pub(crate) mod efi;
 pub mod fatfs;
 pub mod json;
+pub(crate) mod keyboard;
 pub mod load;
 pub mod luksfetch;
 pub mod luksheader;
@@ -53,6 +54,7 @@ pub(crate) mod transactional;
 pub(crate) mod truenas;
 pub(crate) mod zfs_be;
 pub(crate) mod zfsbootmenu;
+pub(crate) mod tz;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

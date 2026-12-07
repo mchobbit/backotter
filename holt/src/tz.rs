@@ -1,0 +1,769 @@
+//! The dump's `time` section (holt-json.md, "The dump's new facts (J15)",
+//! `time`; rescue-screens.md, "What the screens need from bko-holt", item 7):
+//! the machine's time zone, so the stick can show its backups' times in it.
+//!
+//! ```text
+//! "time": {"zone": "Europe/Berlin", "zone_from": "symlink",
+//!          "zone_file": "/etc/localtime",
+//!          "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+//!          "utc_offset_seconds": 3600, "abbreviation": "CET",
+//!          "measured_at": "2026-11-22T01:00:00Z",
+//!          "rtc": "utc", "rtc_from": "/etc/adjtime"}
+//! ```
+//!
+//! - `zone`: an Olson name or null; `zone_from` says how it was found:
+//!   `symlink` (/etc/localtime's link into a zoneinfo tree), `hint-file`
+//!   (a file that names it: Debian's /etc/timezone, Slackware's
+//!   /etc/localtime-copied-from, FreeBSD's /var/db/zoneinfo, illumos'
+//!   `TZ=` in /etc/default/init, Haiku's Time settings), `content-match`
+//!   (a copied /etc/localtime compared with the zoneinfo tree, the names
+//!   of zone1970.tab first) or `none`.
+//! - `zone_file`: the TZif file the rule was read from, null when none.
+//! - `posix_rule`: that file's footer (TZif version 2 and later), read
+//!   here: the stick needs no zoneinfo of its own to work out the offset.
+//! - `utc_offset_seconds` and `abbreviation`: the rule worked out at
+//!   `measured_at` (the dump's `generated`), a last resort only (wrong
+//!   across a change to or from summer time).  judge.py ignores these
+//!   three, which differ between two dumps of one machine.
+//! - `rtc`: whether the hardware clock keeps `utc` or `local` time, or
+//!   `unknown`; `rtc_from` is the file that says so, or `default` when no
+//!   file does and the system's own default is UTC (systemd and hwclock(8)
+//!   without /etc/adjtime, FreeBSD without /etc/wall_cmos_clock, NetBSD's
+//!   rc.conf without `rtclocaltime`, OpenBSD without `kern.utc_offset`).
+//!   Never from the kernel's `sys_tz`, which stays where it is
+//!   (`storage.sys_tz_minuteswest`, for FAT).
+//!
+//! Files only: nothing is run.
+
+use crate::json::{Obj, Value};
+use crate::other::Family;
+use crate::sys::Sys;
+
+/// The most of a TZif file read (`/etc/localtime`, a zoneinfo file).
+pub(crate) const TZIF_MAX: u64 = 256 << 10;
+
+/// The most zoneinfo files compared with a copied /etc/localtime.
+pub(crate) const MATCH_MAX: usize = 1200;
+
+/// The zoneinfo tree of the system dumped.
+pub(crate) fn zoneinfo_dir(fam: Option<Family>) -> &'static str {
+    if fam == Some(Family::Illumos) {
+        "/usr/share/lib/zoneinfo"
+    } else {
+        "/usr/share/zoneinfo"
+    }
+}
+
+/// A valid Olson name: letters, digits, `/`, `_`, `-`, `+`, no `..`, not
+/// absolute (bko-rescue's `time::olson`).
+pub(crate) fn olson(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('/')
+        && !name
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+'))
+}
+
+/// The zone a link target names: the part after its last `zoneinfo/`,
+/// `posix/` and `right/` taken off (`../usr/share/zoneinfo/Europe/Berlin`,
+/// NixOS's `/etc/zoneinfo/Europe/Berlin`).
+pub(crate) fn zone_of_target(target: &str) -> Option<String> {
+    let (_, after) = target.rsplit_once("zoneinfo/")?;
+    let after = after
+        .strip_prefix("posix/")
+        .or_else(|| after.strip_prefix("right/"))
+        .unwrap_or(after);
+    olson(after).then(|| after.to_string())
+}
+
+/// ABS with its symbolic links followed inside the system's own tree (an
+/// absolute target is the dumped system's path, not this one's under
+/// `--sysroot`), at most 8 deep.
+fn resolve(sys: &Sys, abs: &str) -> String {
+    let mut p = abs.to_string();
+    for _ in 0..8 {
+        let Some(t) = sys.readlink(&p) else {
+            return p;
+        };
+        p = if t.starts_with('/') {
+            t
+        } else {
+            let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+            normalize(&format!("{dir}/{t}"))
+        };
+    }
+    p
+}
+
+/// An absolute path with its `.` and `..` worked out.
+fn normalize(p: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in p.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            x => out.push(x),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// A TZif file's bytes, read only when it is one and small enough.
+fn tzif(sys: &Sys, abs: &str) -> Option<Vec<u8>> {
+    let p = resolve(sys, abs);
+    if sys.file_size(&p)? > TZIF_MAX {
+        return None;
+    }
+    let b = sys.read_bytes(&p)?;
+    b.starts_with(b"TZif").then_some(b)
+}
+
+/// A TZif file's footer, its POSIX rule (version 2 and later): the text
+/// between the file's last two newlines (RFC 8536, section 3.3).
+pub(crate) fn tzif_rule(b: &[u8]) -> Option<String> {
+    if !b.starts_with(b"TZif") || b.get(4).is_none_or(|v| *v < b'2') || b.last() != Some(&b'\n')
+    {
+        return None;
+    }
+    let body = &b[..b.len() - 1];
+    let nl = body.iter().rposition(|c| *c == b'\n')?;
+    let r = std::str::from_utf8(&body[nl + 1..]).ok()?;
+    (!r.is_empty() && r.len() <= 128 && r.is_ascii() && !r.contains(char::is_control))
+        .then(|| r.to_string())
+}
+
+/// The first line of a file, trimmed, when it is an Olson name.
+fn named_in(sys: &Sys, abs: &str) -> Option<String> {
+    if sys.file_size(abs)? > 4096 {
+        return None;
+    }
+    let t = sys.read(abs)?;
+    let l = t.lines().next()?.trim();
+    olson(l).then(|| l.to_string())
+}
+
+/// Linux's and the BSDs' hint files that name the zone, in order: a link
+/// among them names it by its target (Slackware's).
+const HINTS: &[&str] = &[
+    "/etc/timezone",
+    "/etc/localtime-copied-from",
+    "/var/db/zoneinfo",
+];
+
+/// `KEY=value` (quotes off) from a shell-like file.
+fn assignment(sys: &Sys, abs: &str, key: &str) -> Option<String> {
+    let t = sys.read(abs)?;
+    crate::boot::parse_shell_assignments(&t)
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+/// A copied /etc/localtime's zone: the first zoneinfo file with the same
+/// bytes, zone1970.tab's names first, then zone.tab's, then UTC's.
+fn content_match(sys: &Sys, zi: &str, file: &str) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for tab in ["zone1970.tab", "zone.tab", "tzdata.zi"] {
+        let Some(t) = sys.read(&format!("{zi}/{tab}")) else {
+            continue;
+        };
+        for l in t.lines() {
+            if l.starts_with('#') {
+                continue;
+            }
+            let name = if tab == "tzdata.zi" {
+                // Its zone lines: "Z Europe/Berlin ...".
+                match l.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["Z", n, ..] => (*n).to_string(),
+                    _ => continue,
+                }
+            } else {
+                match l.split('\t').nth(2) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                }
+            };
+            if olson(&name) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    for n in ["UTC", "Etc/UTC"] {
+        if !names.iter().any(|x| x == n) {
+            names.push(n.to_string());
+        }
+    }
+    let src = resolve(sys, file);
+    let size = sys.file_size(&src)?;
+    names
+        .iter()
+        .take(MATCH_MAX)
+        .find(|n| {
+            let p = format!("{zi}/{n}");
+            sys.file_size(&p) == Some(size) && sys.same_bytes(&src, &p) == Some(true)
+        })
+        .cloned()
+}
+
+/// Where the zone came from: (zone, `zone_from`, `zone_file`).
+fn zone(sys: &Sys, fam: Option<Family>) -> (Option<String>, &'static str, Option<String>) {
+    let zi = zoneinfo_dir(fam);
+    match fam {
+        Some(Family::Illumos) => {
+            // init(8): TZ= in /etc/default/init.  A name the zoneinfo tree
+            // has; a POSIX string (EST5EDT, as some installs write) is
+            // the rule itself, read by `json`.
+            let tz = assignment(sys, "/etc/default/init", "TZ");
+            match tz.filter(|t| olson(t)) {
+                Some(t) if sys.is_file(&format!("{zi}/{t}")) => {
+                    let f = format!("{zi}/{t}");
+                    (Some(t), "hint-file", Some(f))
+                }
+                _ => (None, "none", None),
+            }
+        }
+        Some(Family::Haiku) => {
+            // The Time preferences' flattened BMessage (low confidence:
+            // its "timezone" field read as text).  Haiku has no zoneinfo
+            // tree, so no TZif file and no rule.
+            match haiku_zone(sys) {
+                Some(z) => (Some(z), "hint-file", None),
+                None => (None, "none", None),
+            }
+        }
+        _ => {
+            let lt = "/etc/localtime";
+            if let Some(t) = sys.readlink(lt) {
+                if let Some(z) = zone_of_target(&t) {
+                    return (Some(z), "symlink", Some(lt.to_string()));
+                }
+            }
+            for h in HINTS {
+                let z = match sys.readlink(h) {
+                    Some(t) => zone_of_target(&t),
+                    None => named_in(sys, h),
+                };
+                if let Some(z) = z {
+                    let file = if sys.is_file(lt) {
+                        lt.to_string()
+                    } else {
+                        format!("{zi}/{z}")
+                    };
+                    return (Some(z), "hint-file", Some(file));
+                }
+            }
+            // Old Red Hat and SUSE: ZONE= / TIMEZONE= in /etc/sysconfig/clock.
+            for key in ["ZONE", "TIMEZONE"] {
+                if let Some(z) = assignment(sys, "/etc/sysconfig/clock", key).filter(|z| olson(z)) {
+                    return (Some(z), "hint-file", sys.is_file(lt).then(|| lt.to_string()));
+                }
+            }
+            if sys.is_file(lt) {
+                if let Some(z) = content_match(sys, zi, lt) {
+                    return (Some(z), "content-match", Some(lt.to_string()));
+                }
+                return (None, "none", Some(lt.to_string()));
+            }
+            (None, "none", None)
+        }
+    }
+}
+
+/// Haiku's zone from `~/config/settings/Time settings` (the dump runs as
+/// the one user, home /boot/home): the first Olson name after the field
+/// name "timezone".
+fn haiku_zone(sys: &Sys) -> Option<String> {
+    let p = "/boot/home/config/settings/Time settings";
+    if sys.file_size(p)? > 64 << 10 {
+        return None;
+    }
+    let b = sys.read_bytes(p)?;
+    let at = b.windows(8).position(|w| w == b"timezone")? + 8;
+    b[at..]
+        .split(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+')))
+        .filter_map(|w| std::str::from_utf8(w).ok())
+        .find(|w| w.contains('/') && olson(w))
+        .map(str::to_string)
+}
+
+/// The hardware clock: (`rtc`, `rtc_from`).
+fn rtc(sys: &Sys, fam: Option<Family>) -> (&'static str, Option<String>) {
+    let from = |p: &str| Some(p.to_string());
+    match fam {
+        None => {
+            // hwclock(8): /etc/adjtime's third line, UTC or LOCAL.
+            if let Some(t) = sys.read("/etc/adjtime") {
+                match t.lines().nth(2).map(str::trim) {
+                    Some("UTC") => return ("utc", from("/etc/adjtime")),
+                    Some("LOCAL") => return ("local", from("/etc/adjtime")),
+                    _ => {}
+                }
+            }
+            // Void's rc.conf, OpenRC's conf.d/hwclock, Debian's old rcS.
+            let tries: [(&str, &str); 3] = [
+                ("/etc/rc.conf", "HARDWARECLOCK"),
+                ("/etc/conf.d/hwclock", "clock"),
+                ("/etc/default/rcS", "UTC"),
+            ];
+            for (f, k) in tries {
+                if let Some(v) = assignment(sys, f, k) {
+                    match v.to_ascii_lowercase().as_str() {
+                        "utc" | "yes" => return ("utc", from(f)),
+                        "local" | "localtime" | "no" => return ("local", from(f)),
+                        _ => {}
+                    }
+                }
+            }
+            ("utc", from("default"))
+        }
+        Some(Family::FreeBsd | Family::DragonFly) => {
+            // adjkerntz(8): the file's presence says the clock is local.
+            if sys.exists("/etc/wall_cmos_clock") {
+                ("local", from("/etc/wall_cmos_clock"))
+            } else {
+                ("utc", from("default"))
+            }
+        }
+        Some(Family::NetBsd) => {
+            for f in ["/etc/rc.conf", "/etc/defaults/rc.conf"] {
+                if let Some(v) = assignment(sys, f, "rtclocaltime") {
+                    return match v.to_ascii_lowercase().as_str() {
+                        "yes" | "true" | "on" | "1" => ("local", from(f)),
+                        _ => ("utc", from(f)),
+                    };
+                }
+            }
+            ("utc", from("default"))
+        }
+        Some(Family::OpenBsd) => {
+            // sysctl.conf(5): kern.utc_offset, minutes west, 0 for UTC.
+            let line = sys.read("/etc/sysctl.conf").and_then(|t| {
+                t.lines()
+                    .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+                    .filter_map(|l| {
+                        l.strip_prefix("kern.utc_offset=")
+                            .map(|v| v.trim().to_string())
+                    })
+                    .last()
+            });
+            match line.and_then(|v| v.parse::<i64>().ok()) {
+                Some(0) => ("utc", from("/etc/sysctl.conf")),
+                Some(_) => ("local", from("/etc/sysctl.conf")),
+                None => ("utc", from("default")),
+            }
+        }
+        Some(Family::Illumos) => {
+            // rtc(8): zone_info= names the zone the clock keeps.
+            match assignment(sys, "/etc/rtc_config", "zone_info") {
+                Some(z) if matches!(z.as_str(), "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "UTC0" | "GMT0") => {
+                    ("utc", from("/etc/rtc_config"))
+                }
+                Some(_) => ("local", from("/etc/rtc_config")),
+                None => ("unknown", None),
+            }
+        }
+        Some(_) => ("unknown", None),
+    }
+}
+
+/// The `time` section of the system SYS, FAM its family (None: Linux),
+/// GENERATED the dump's time (RFC 3339, UTC).
+pub(crate) fn json(sys: &Sys, fam: Option<Family>, generated: &str) -> Value {
+    let (zone, zone_from, mut zone_file) = zone(sys, fam);
+    let mut rule = zone_file
+        .as_deref()
+        .and_then(|f| tzif(sys, f))
+        .and_then(|b| tzif_rule(&b));
+    if rule.is_none() {
+        // The zoneinfo tree's own file, when /etc/localtime is a version 1
+        // TZif or not readable.
+        if let Some(z) = &zone {
+            let f = format!("{}/{z}", zoneinfo_dir(fam));
+            if let Some(r) = tzif(sys, &f).and_then(|b| tzif_rule(&b)) {
+                rule = Some(r);
+                zone_file = Some(f);
+            }
+        }
+    }
+    if rule.is_none() && fam == Some(Family::Illumos) {
+        // TZ= set to a POSIX string rather than a name.
+        rule = assignment(sys, "/etc/default/init", "TZ").filter(|t| Rule::parse(t).is_some());
+    }
+    let now = parse_utc(generated);
+    let at = rule
+        .as_deref()
+        .and_then(Rule::parse)
+        .zip(now)
+        .map(|(r, t)| {
+            let (off, name) = r.at(t);
+            (off, name.to_string())
+        });
+    let (rtc, rtc_from) = rtc(sys, fam);
+    Obj::new()
+        .set("zone", zone)
+        .set("zone_from", zone_from)
+        .set("zone_file", zone_file)
+        .set("posix_rule", rule)
+        .set("utc_offset_seconds", at.as_ref().map(|a| a.0))
+        .set("abbreviation", at.map(|a| a.1))
+        .set("measured_at", generated)
+        .set("rtc", rtc)
+        .set("rtc_from", rtc_from)
+        .build()
+}
+
+/// Seconds since 1970 of `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn parse_utc(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, se) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    Some(days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + se)
+}
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The year of a day since 1970-01-01.
+fn year_of_day(z: i64) -> i64 {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let y = yoe + era * 400;
+    if mp >= 10 { y + 1 } else { y }
+}
+
+fn leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// When a POSIX rule's change happens in a year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Date {
+    /// `Jn`: day 1-365, February 29 never counted.
+    Julian(u32),
+    /// `n`: day 0-365, February 29 counted.
+    Zero(u32),
+    /// `Mm.w.d`: day d (0 Sunday) of week w (5 the last) of month m.
+    Month(u32, u32, u32),
+}
+
+/// A POSIX TZ rule (`CET-1CEST,M3.5.0,M10.5.0/3`), as a TZif file's footer
+/// holds it: bko-rescue's `time::Rule`, which reads the same text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rule {
+    std: String,
+    /// Seconds east of UTC (POSIX writes west).
+    std_off: i32,
+    dst: Option<Dst>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Dst {
+    name: String,
+    off: i32,
+    start: (Date, i32),
+    end: (Date, i32),
+}
+
+struct P<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl P<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn name(&mut self) -> Option<String> {
+        let (start, end);
+        if self.peek() == Some(b'<') {
+            self.i += 1;
+            start = self.i;
+            while self
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'-')
+            {
+                self.i += 1;
+            }
+            end = self.i;
+            if self.peek() != Some(b'>') {
+                return None;
+            }
+            self.i += 1;
+        } else {
+            start = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                self.i += 1;
+            }
+            end = self.i;
+        }
+        (end - start >= 3 && end - start <= 16)
+            .then(|| String::from_utf8_lossy(&self.b[start..end]).to_string())
+    }
+
+    fn num(&mut self, max: u32) -> Option<u32> {
+        let start = self.i;
+        let mut n: u32 = 0;
+        while let Some(c) = self.peek().filter(u8::is_ascii_digit) {
+            n = n.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+            self.i += 1;
+        }
+        (self.i > start && n <= max).then_some(n)
+    }
+
+    /// `[+-]hh[:mm[:ss]]`, in seconds; hours up to `max_h`.
+    fn time(&mut self, max_h: u32) -> Option<i32> {
+        let sign = match self.peek() {
+            Some(b'-') => {
+                self.i += 1;
+                -1
+            }
+            Some(b'+') => {
+                self.i += 1;
+                1
+            }
+            _ => 1,
+        };
+        let h = self.num(max_h)?;
+        let mut s = h * 3600;
+        for unit in [60, 1] {
+            if self.peek() != Some(b':') {
+                break;
+            }
+            self.i += 1;
+            s += self.num(59)? * unit;
+        }
+        Some(sign * i32::try_from(s).ok()?)
+    }
+
+    fn date(&mut self) -> Option<(Date, i32)> {
+        let d = match self.peek()? {
+            b'J' => {
+                self.i += 1;
+                Date::Julian(self.num(365).filter(|n| *n >= 1)?)
+            }
+            b'M' => {
+                self.i += 1;
+                let m = self.num(12).filter(|n| *n >= 1)?;
+                if self.peek() != Some(b'.') {
+                    return None;
+                }
+                self.i += 1;
+                let w = self.num(5).filter(|n| *n >= 1)?;
+                if self.peek() != Some(b'.') {
+                    return None;
+                }
+                self.i += 1;
+                Date::Month(m, w, self.num(6)?)
+            }
+            _ => Date::Zero(self.num(365)?),
+        };
+        let at = if self.peek() == Some(b'/') {
+            self.i += 1;
+            // RFC 8536's extension: -167 to 167 hours.
+            self.time(167)?
+        } else {
+            7200
+        };
+        Some((d, at))
+    }
+}
+
+impl Rule {
+    pub(crate) fn parse(s: &str) -> Option<Rule> {
+        let s = s.trim();
+        if s.len() > 128 {
+            return None;
+        }
+        let mut p = P {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        let std = p.name()?;
+        let std_off = -p.time(24)?;
+        if p.peek().is_none() {
+            return Some(Rule {
+                std,
+                std_off,
+                dst: None,
+            });
+        }
+        let name = p.name()?;
+        let off = if matches!(p.peek(), Some(b',') | None) {
+            std_off + 3600
+        } else {
+            -p.time(24)?
+        };
+        // No dates given: the US's, as glibc takes them.
+        let (start, end) = if p.peek() == Some(b',') {
+            p.i += 1;
+            let a = p.date()?;
+            if p.peek() != Some(b',') {
+                return None;
+            }
+            p.i += 1;
+            (a, p.date()?)
+        } else {
+            ((Date::Month(3, 2, 0), 7200), (Date::Month(11, 1, 0), 7200))
+        };
+        if p.peek().is_some() {
+            return None;
+        }
+        Some(Rule {
+            std,
+            std_off,
+            dst: Some(Dst {
+                name,
+                off,
+                start,
+                end,
+            }),
+        })
+    }
+
+    /// The offset (seconds east) and the abbreviation at time `t`.
+    pub(crate) fn at(&self, t: i64) -> (i32, &str) {
+        let Some(d) = &self.dst else {
+            return (self.std_off, &self.std);
+        };
+        let y = year_of_day((t + i64::from(self.std_off)).div_euclid(86_400));
+        // The changes in this year, in UTC: the start is given in standard
+        // time, the end in summer time.
+        let start = day_of(y, d.start.0) * 86_400 + i64::from(d.start.1) - i64::from(self.std_off);
+        let end = day_of(y, d.end.0) * 86_400 + i64::from(d.end.1) - i64::from(d.off);
+        let summer = if start < end {
+            t >= start && t < end
+        } else {
+            !(t >= end && t < start)
+        };
+        if summer {
+            (d.off, &d.name)
+        } else {
+            (self.std_off, &self.std)
+        }
+    }
+}
+
+/// The day since 1970 of a rule's date in year `y`.
+fn day_of(y: i64, d: Date) -> i64 {
+    let jan1 = days_from_civil(y, 1, 1);
+    match d {
+        Date::Julian(n) => {
+            let n = i64::from(n) - 1;
+            // February 29 isn't counted: from March on, a leap year's day
+            // is one later.
+            jan1 + n + i64::from(leap(y) && n >= 59)
+        }
+        Date::Zero(n) => jan1 + i64::from(n),
+        Date::Month(m, w, wd) => {
+            let first = days_from_civil(y, m, 1);
+            // 1970-01-01 was a Thursday (4).
+            let first_wd = (first + 4).rem_euclid(7);
+            let mut day = first + (i64::from(wd) - first_wd).rem_euclid(7) + (i64::from(w) - 1) * 7;
+            let next = if m == 12 {
+                days_from_civil(y + 1, 1, 1)
+            } else {
+                days_from_civil(y, m + 1, 1)
+            };
+            while day >= next {
+                day -= 7;
+            }
+            day
+        }
+    }
+}
+
+/// A TZif version 2 file with no transitions and FOOTER, for the tests:
+/// enough for `tzif_rule` (the v1 and v2 blocks each one ttinfo and its
+/// abbreviation).
+#[cfg(test)]
+pub(crate) fn tzif_fixture(footer: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    for _ in 0..2 {
+        b.extend_from_slice(b"TZif2");
+        b.extend_from_slice(&[0; 15]);
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+        for n in [0u32, 0, 0, 0, 1, 4] {
+            b.extend_from_slice(&n.to_be_bytes());
+        }
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        b.extend_from_slice(b"UTC\0");
+    }
+    b.push(b'\n');
+    b.extend_from_slice(footer.as_bytes());
+    b.push(b'\n');
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tzif(footer: &str) -> Vec<u8> {
+        tzif_fixture(footer)
+    }
+
+    #[test]
+    fn rules_worked_out() {
+        let r = Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        // 2026-11-22T01:00:00Z: winter.
+        let t = parse_utc("2026-11-22T01:00:00Z").unwrap();
+        assert_eq!(r.at(t), (3600, "CET"));
+        // 2026-07-01: summer.
+        assert_eq!(r.at(parse_utc("2026-07-01T12:00:00Z").unwrap()), (7200, "CEST"));
+        // The change in 2026: 29 March 01:00 UTC.
+        assert_eq!(r.at(parse_utc("2026-03-29T00:59:59Z").unwrap()).0, 3600);
+        assert_eq!(r.at(parse_utc("2026-03-29T01:00:00Z").unwrap()).0, 7200);
+        // The southern hemisphere: summer across the new year.
+        let nz = Rule::parse("NZST-12NZDT,M9.5.0,M4.1.0/3").unwrap();
+        assert_eq!(nz.at(parse_utc("2026-01-10T00:00:00Z").unwrap()), (46800, "NZDT"));
+        assert_eq!(nz.at(parse_utc("2026-06-10T00:00:00Z").unwrap()), (43200, "NZST"));
+        assert_eq!(Rule::parse("<+0530>-5:30").unwrap().at(0), (19800, "+0530"));
+        assert_eq!(Rule::parse("UTC0").unwrap().at(0), (0, "UTC"));
+        for bad in ["", "C-1", "CET-1CEST,M3.5.0", "CET-1CEST,M13.5.0,M10.5.0", "CET-1 x"] {
+            assert!(Rule::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn footers_and_names() {
+        assert_eq!(tzif_rule(&tzif("EST5EDT,M3.2.0,M11.1.0")).as_deref(), Some("EST5EDT,M3.2.0,M11.1.0"));
+        let mut v1 = tzif("X");
+        v1[4] = 0;
+        assert_eq!(tzif_rule(&v1), None);
+        assert_eq!(tzif_rule(b"not a tzif\nCET-1\n"), None);
+        assert_eq!(zone_of_target("../usr/share/zoneinfo/Europe/Berlin").as_deref(), Some("Europe/Berlin"));
+        assert_eq!(zone_of_target("/etc/zoneinfo/America/New_York").as_deref(), Some("America/New_York"));
+        assert_eq!(zone_of_target("/usr/share/zoneinfo/posix/Asia/Tokyo").as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(zone_of_target("/usr/share/zoneinfo/../../etc/passwd"), None);
+        assert_eq!(zone_of_target("/etc/elsewhere"), None);
+        assert_eq!(parse_utc("2026-11-22T01:00:11Z"), Some(1_795_309_211));
+        assert_eq!(parse_utc("2026-11-22 01:00:11"), None);
+    }
+}

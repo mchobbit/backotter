@@ -3,9 +3,11 @@
 //! once before the first password, never applied by itself.
 //!
 //! - Layouts are XKB names (layout and variant), as the dump records
-//!   them (`keyboard.canonical`, RT10l: null until the backup tool
-//!   writes it, so until then there is no offer and the keyboard line
-//!   says the backup doesn't say).
+//!   them (`keyboard.canonical`, RT10l).  `stick --json` passes on
+//!   system.json's own section, or the dump's in its layout until the
+//!   backup tool writes one; a machine whose backup has neither (a dump
+//!   from before RT10l) gets no offer, and the keyboard line says the
+//!   backup doesn't say.
 //! - Changing it: on Linux, `ckbcomp -layout L [-variant V]` compiles the
 //!   layout to a console keymap and `loadkeys` loads it.  The BSDs' and
 //!   illumos's tools need the mapping table (open question 11, `NATIVE`
@@ -151,12 +153,20 @@ pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
 
 /// The layout the machine's start-up prompt takes the disk passphrase in
 /// (`keyboard.boot_prompt`, RT10l; rescue-screens.md, "The keyboard at
-/// start-up"): US where no map is loaded there (`us_fallback`, and
+/// start-up"): the dump's own answer in XKB's names (`xkb`) when it gives
+/// one; else US where no map is loaded there (`us_fallback`, and
 /// FreeBSD's loader and OpenBSD's boot, which are US by nature), the
 /// console's own layout where the prompt loads one (`native` named);
-/// None where the dump doesn't say, as every dump before RT10l.
+/// None where the dump doesn't say (`where` `none`: nothing is asked at
+/// start-up; a builder bko-holt doesn't know; every dump before RT10l).
 pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
     let b = kb?.get("boot_prompt").filter(|b| !b.is_null())?;
+    if let Some(x) = b.get("xkb") {
+        if let Some(layout) = x.get_str("layout").filter(|l| xkb_name(l)) {
+            let variant = x.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string);
+            return Some(Xkb { layout: layout.to_string(), variant });
+        }
+    }
     if b.get_bool("us_fallback") == Some(true) || matches!(b.get_str("where"), Some("loader" | "boot")) {
         return Some(Xkb::of(&US));
     }
@@ -241,5 +251,26 @@ mod tests {
         assert_eq!(boot_prompt(Some(&kb(&format!(r#"{{{de}, "boot_prompt": null}}"#)))), None);
         assert_eq!(boot_prompt(Some(&kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": false, "native": null}}"#))), None);
         assert_eq!(boot_prompt(None), None);
+    }
+
+    /// bko-holt's sections as RT10l writes them (holt/tests/fixtures/
+    /// dump-sections-json): `boot_prompt.xkb` is the prompt's layout.
+    #[test]
+    fn the_start_up_prompt_as_bko_holt_writes_it() {
+        let kb = |t: &str| crate::json::parse(t).unwrap();
+        // Arch, mkinitcpio's keymap hook: the console's map at the prompt.
+        let arch = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "mkinitcpio", "native": "de-latin1-nodeadkeys", "us_fallback": false, "why": "mkinitcpio HOOKS has keymap", "xkb": {"layout": "de", "variant": "nodeadkeys"}},
+                          "canonical": {"layout": "de", "variant": "nodeadkeys", "from": "console"}, "notes": []}"#);
+        assert_eq!(boot_prompt(Some(&arch)), Some(Xkb { layout: "de".into(), variant: Some("nodeadkeys".into()) }));
+        // Debian, initramfs-tools with KEYMAP=y: setupcon's map, no native name.
+        let deb = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": false, "why": "initramfs.conf KEYMAP=y", "xkb": {"layout": "fr", "variant": null}},
+                         "canonical": {"layout": "fr", "variant": null, "from": "xkb"}}"#);
+        assert_eq!(boot_prompt(Some(&deb)), Some(Xkb { layout: "fr".into(), variant: None }));
+        // Nothing asked at start-up, or a builder bko-holt doesn't know.
+        let none = kb(r#"{"boot_prompt": {"where": "none", "builder": null, "native": null, "us_fallback": null, "why": "no encrypted container asks for a passphrase at start-up", "xkb": null}}"#);
+        assert_eq!(boot_prompt(Some(&none)), None);
+        // A layout that isn't XKB's form is no answer.
+        let bad = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": null, "native": null, "xkb": {"layout": "de; reboot", "variant": null}}}"#);
+        assert_eq!(boot_prompt(Some(&bad)), None);
     }
 }

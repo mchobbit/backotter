@@ -145,6 +145,7 @@ IGNORED = [
     (r"(^|\.)(sync_action|degraded)$", "md's background state"),
     (r"^storage\.loop_devices\.", "loop devices are attached at run time (snaps), in no fixed order"),
     (r"^storage\.mounts\.\d+\.(devno|size_bytes)$", "a mount's device number and size are the running system's (ZFS's change at each boot)"),
+    (r"^time\.(measured_at|utc_offset_seconds|abbreviation)$", "when the dump was made, and the zone's offset and name then (summer or winter time); the zone and its rule are compared (RT10l)"),
     (r"^storage\.disks\.\d+\.partitions\.\d+\.content\.device_uuid$", "an md member's own Device UUID: mdadm --create can't set it"),
     (r"\.content\.internal_uuid$", "bcachefs's internal UUID: bcachefs format sets only the user-visible one"),
     (r"\.content\.u64s$", "the bcachefs superblock's size, which grows with what the kernel records in it"),

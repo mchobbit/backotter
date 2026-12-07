@@ -1,0 +1,47 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "linux-fedora",
+  "keyboard": {
+    "console": {
+      "source": "/etc/vconsole.conf",
+      "native": "fr",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "no encrypted container asks for a passphrase at start-up",
+      "xkb": null
+    },
+    "xkb": {
+      "source": "/etc/X11/xorg.conf.d/00-keyboard.conf",
+      "model": "pc105",
+      "layout": "fr",
+      "variant": null,
+      "options": null
+    },
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "fr",
+      "variant": null,
+      "from": "xkb"
+    },
+    "notes": []
+  },
+  "time": {
+    "zone": "Europe/Berlin",
+    "zone_from": "content-match",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "utc_offset_seconds": 3600,
+    "abbreviation": "CET",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "local",
+    "rtc_from": "/etc/adjtime"
+  }
+}
+

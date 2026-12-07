@@ -9,7 +9,8 @@ can't drift from bko-holt.
 Each PATH is a file or a directory:
 
   - a document (`bko-holt-plan`, `-status`, `-stick`, `-stick-copy`,
-    `-luks-headers`, `-snapshot-layout`, `-recovery`, `-error`, `-api`): one JSON
+    `-luks-headers`, `-snapshot-layout`, `-recovery`, `-error`, `-api`, and
+    a dump's `keyboard` and `time` sections, `bko-holt`): one JSON
     value, on one line or pretty-printed (a golden's `version` VERSION lets
     GENERATED and PLAN_SHA256 stand in for the run's own);
   - an events stream (a file named `events` or `*.events`/`*.ndjson`): one
@@ -301,11 +302,41 @@ CODE_LISTS = (("holt/src/stick.rs", "LAYOUT_LEFT_OUT_CODES"), ("rescue/src/app/s
 # A machine's layouts_since as bko-holt passes it on (stick.rs's
 # is_utc_stamp; open question 22): whole seconds, UTC.
 UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+# The dump's keyboard and time sections (holt-json.md, "The dump's new facts
+# (J15)"; RT10l): every field is there, each may be null.  A stick's row
+# passes system.json's own on (the backup tool's, with at_setup filled) or,
+# until it writes them, the dump's in its layout; recordings and fixtures
+# from before RT10l may give a part of one, so a row's fields are Opt.
+XKB_PAIR = Obj({"layout": STR, "variant": S_})
+PROMPT_WHERE = ("initramfs", "grub", "loader", "boot", "plymouth", "none")
+KEYBOARD_FIELDS = {
+    "console": Or(NULL, Obj({"source": S_, "native": S_, "cmdline": S_})),
+    "boot_prompt": Or(NULL, Obj({"where": Enum(*PROMPT_WHERE), "builder": S_, "native": S_, "us_fallback": B_,
+                                 "why": S_, "xkb": Opt(Or(NULL, XKB_PAIR))})),
+    "xkb": Or(NULL, Obj({"source": S_, "model": S_, "layout": S_, "variant": S_, "options": S_})),
+    "desktop": Or(NULL, List(Obj({"source": STR, "layouts": List(XKB_PAIR)}))),
+    # at_setup: the backup tool's (the layout when the repository password
+    # was typed, or "ssh"); always null in a dump.
+    "at_setup": Or(NULL, STR, XKB_PAIR),
+    "canonical": Or(NULL, Obj({"layout": STR, "variant": S_, "from": Enum("xkb", "console")})),
+    "notes": List(STR)}
+TIME_FIELDS = {
+    "zone": S_, "zone_from": Enum("symlink", "hint-file", "content-match", "none"), "zone_file": S_,
+    "posix_rule": S_, "utc_offset_seconds": I_, "abbreviation": S_, "measured_at": STAMP,
+    "rtc": Enum("utc", "local", "unknown"), "rtc_from": S_}
+KEYBOARD = Obj(KEYBOARD_FIELDS)
+TIME = Obj(TIME_FIELDS)
+KEYBOARD_ROW = Obj({k: Opt(t) for k, t in KEYBOARD_FIELDS.items()})
+TIME_ROW = Obj({k: Opt(t) for k, t in TIME_FIELDS.items()})
+# bko-holt dump's document, as far as this checker reads it: the two
+# sections (Opt: a dump from before RT10l has neither, an offline one too).
+DUMP = Obj({"format": Const("bko-holt"), "schema": Const(SCHEMA), "keyboard": Opt(Or(NULL, KEYBOARD)),
+            "time": Opt(Or(NULL, TIME))})
 MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "why": S_, "schema": I_,
                "known_schema": BOOL, "hostname": S_, "os": Obj({"id": S_, "version_id": S_}), "written": S_,
                "sequence": I_, "dmi_uuid": S_, "this_computer": BOOL,
                "repository": Or(NULL, Obj({"kind": S_, "url": S_})), "repository_id": S_,
-               "keyboard": Or(NULL, Obj()), "time": Or(NULL, Obj()), "password_hint": S_,
+               "keyboard": Or(NULL, KEYBOARD_ROW), "time": Or(NULL, TIME_ROW), "password_hint": S_,
                # layout: Opt, as recordings from before open question 18
                # don't carry it; null when the file couldn't be judged.
                "layout": Opt(Or(NULL, Obj({"state": Enum(*LAYOUT_STATES),
@@ -359,7 +390,7 @@ RECOVERY = header(
 DOCUMENTS = {"bko-holt-plan": PLAN, "bko-holt-status": STATUS, "bko-holt-stick": STICK, "bko-holt-stick-copy": STICK_COPY,
              "bko-holt-luks-headers": LUKS_HEADERS, "bko-holt-snapshot-layout": SNAPSHOT_LAYOUT,
              "bko-holt-recovery": RECOVERY,
-             "bko-holt-error": ERROR, "bko-holt-api": API}
+             "bko-holt-error": ERROR, "bko-holt-api": API, "bko-holt": DUMP}
 
 # ---- the events -------------------------------------------------------------
 

@@ -1,0 +1,46 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "openbsd",
+  "keyboard": {
+    "console": {
+      "source": "/etc/kbdtype",
+      "native": "sg",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "boot",
+      "builder": "boot",
+      "native": null,
+      "us_fallback": true,
+      "why": "OpenBSD's boot asks for a softraid CRYPTO passphrase with no keymap",
+      "xkb": {
+        "layout": "us",
+        "variant": null
+      }
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "ch",
+      "variant": null,
+      "from": "console"
+    },
+    "notes": [
+      "the start-up prompt uses US: OpenBSD's boot asks for a softraid CRYPTO passphrase with no keymap"
+    ]
+  },
+  "time": {
+    "zone": "Europe/Zurich",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "utc_offset_seconds": 3600,
+    "abbreviation": "CET",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "local",
+    "rtc_from": "/etc/sysctl.conf"
+  }
+}
+

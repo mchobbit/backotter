@@ -1,0 +1,33 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "linux-empty",
+  "keyboard": {
+    "console": null,
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "no encrypted container asks for a passphrase at start-up",
+      "xkb": null
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": null,
+    "notes": []
+  },
+  "time": {
+    "zone": null,
+    "zone_from": "none",
+    "zone_file": null,
+    "posix_rule": null,
+    "utc_offset_seconds": null,
+    "abbreviation": null,
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "utc",
+    "rtc_from": "default"
+  }
+}
+

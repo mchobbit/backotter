@@ -1,0 +1,50 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "linux-debian",
+  "keyboard": {
+    "console": {
+      "source": "/etc/default/keyboard",
+      "native": null,
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "initramfs",
+      "builder": "initramfs-tools",
+      "native": null,
+      "us_fallback": true,
+      "why": "initramfs.conf KEYMAP=n",
+      "xkb": {
+        "layout": "us",
+        "variant": null
+      }
+    },
+    "xkb": {
+      "source": "/etc/default/keyboard",
+      "model": "pc105",
+      "layout": "de",
+      "variant": "nodeadkeys",
+      "options": null
+    },
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "de",
+      "variant": "nodeadkeys",
+      "from": "xkb"
+    },
+    "notes": ["the start-up prompt uses US: initramfs.conf KEYMAP=n"]
+  },
+  "time": {
+    "zone": "Europe/Berlin",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "utc_offset_seconds": 3600,
+    "abbreviation": "CET",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "utc",
+    "rtc_from": "/etc/adjtime"
+  }
+}
+

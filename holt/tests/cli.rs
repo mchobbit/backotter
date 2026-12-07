@@ -137,6 +137,61 @@ fn sysroot_dump_is_json() {
     assert_eq!(stdout(&again), text);
 }
 
+/// The keyboard and time sections (RT10l) in a --sysroot dump, and
+/// --keyboard-desktop: the users' layouts only with it, no user named.
+#[test]
+fn sysroot_dump_keyboard_and_time() {
+    let t = Tree::new("cli-keyboard");
+    t.debian13()
+        .disk("vda", "254:0", &vec![0u8; 1 << 20], 512)
+        .file(
+            "/etc/default/keyboard",
+            "XKBMODEL=pc105\nXKBLAYOUT=de,us\nXKBVARIANT=nodeadkeys,\n",
+        )
+        .file("/etc/timezone", "Europe/Berlin\n")
+        .file("/etc/passwd", "ada:x:1000:1000::/home/ada:/bin/bash\n")
+        .file(
+            "/home/ada/.config/kxkbrc",
+            "[Layout]\nLayoutList=fr\nUse=true\n",
+        );
+    let root = t.root().to_str().unwrap();
+    let env = [("SOURCE_DATE_EPOCH", "1793828645")];
+    let v = json::parse(&stdout(&bin(&["dump", "--sysroot", root], &env))).unwrap();
+    let s = |p: &[&str]| v.at(p).and_then(Value::as_str).map(str::to_string);
+    assert_eq!(s(&["keyboard", "canonical", "layout"]).as_deref(), Some("de"));
+    assert_eq!(
+        s(&["keyboard", "canonical", "variant"]).as_deref(),
+        Some("nodeadkeys")
+    );
+    assert_eq!(s(&["keyboard", "boot_prompt", "where"]).as_deref(), Some("none"));
+    assert!(v.at(&["keyboard", "desktop"]).is_some_and(Value::is_null));
+    assert!(v.at(&["keyboard", "at_setup"]).is_some_and(Value::is_null));
+    assert_eq!(s(&["time", "zone"]).as_deref(), Some("Europe/Berlin"));
+    assert_eq!(s(&["time", "zone_from"]).as_deref(), Some("hint-file"));
+    assert_eq!(
+        s(&["time", "measured_at"]).as_deref(),
+        Some("2026-11-04T21:44:05Z")
+    );
+    let o = bin(&["dump", "--keyboard-desktop", "--sysroot", root], &env);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = stdout(&o);
+    let d = json::parse(&text).unwrap();
+    assert_eq!(
+        d.at(&["keyboard", "desktop", "0", "source"])
+            .and_then(Value::as_str),
+        Some("kxkbrc")
+    );
+    assert_eq!(
+        d.at(&["keyboard", "desktop", "0", "layouts", "0", "layout"])
+            .and_then(Value::as_str),
+        Some("fr")
+    );
+    assert!(
+        !text.contains("/home/ada") && !text.contains("\"ada\""),
+        "a user's name or home in the dump"
+    );
+}
+
 /// Dumps the machine the tests run on (a Debian 13 host or guest) and checks
 /// it against lsblk.  As root this compares our own superblock reading with
 /// udev/blkid's; as another user, the udev fallback.

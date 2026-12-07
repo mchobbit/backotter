@@ -345,6 +345,9 @@ pub struct Sys {
     /// FAT's local-time stamps through it (`crate::report` records it, load
     /// mounts the FAT targets with it).  None for a --sysroot or a test.
     sys_tz: Option<i32>,
+    /// dump's --keyboard-desktop: the keyboard section reads the users'
+    /// own desktop layouts under their homes (`crate::keyboard`).
+    keyboard_desktop: bool,
 }
 
 impl Sys {
@@ -355,6 +358,7 @@ impl Sys {
             privileged,
             warnings: RefCell::new(Vec::new()),
             sys_tz: None,
+            keyboard_desktop: false,
         }
     }
 
@@ -375,6 +379,17 @@ impl Sys {
     pub fn with_sys_tz(mut self, minuteswest: Option<i32>) -> Self {
         self.sys_tz = minuteswest;
         self
+    }
+
+    /// With dump's --keyboard-desktop: the users' desktop layouts read too.
+    pub fn with_keyboard_desktop(mut self, on: bool) -> Self {
+        self.keyboard_desktop = on;
+        self
+    }
+
+    /// Whether the users' desktop layouts are read (--keyboard-desktop).
+    pub fn keyboard_desktop(&self) -> bool {
+        self.keyboard_desktop
     }
 
     /// The running kernel's `sys_tz` minutes west of UTC (`hwclock --systz`

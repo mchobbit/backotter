@@ -1,0 +1,41 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "netbsd",
+  "keyboard": {
+    "console": {
+      "source": "/etc/wscons.conf",
+      "native": "de.nodead",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "bko-holt restores no encrypted start-up on this system",
+      "xkb": null
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "de",
+      "variant": "nodeadkeys",
+      "from": "console"
+    },
+    "notes": []
+  },
+  "time": {
+    "zone": "Europe/Zurich",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "utc_offset_seconds": 3600,
+    "abbreviation": "CET",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "utc",
+    "rtc_from": "/etc/rc.conf"
+  }
+}
+

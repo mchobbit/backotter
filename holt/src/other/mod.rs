@@ -553,6 +553,17 @@ pub fn frame(
     storage: Obj,
     boot: Obj,
 ) -> Value {
+    // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).
+    let storage = Value::from(storage);
+    let keyboard = crate::keyboard::json(
+        sys,
+        &crate::keyboard::Input {
+            fam: Some(fam),
+            generator: None,
+            storage: &storage,
+        },
+    );
+    let time = crate::tz::json(sys, Some(fam), generated);
     let mut out = Obj::new()
         .set("format", crate::report::FORMAT)
         .set("schema", crate::report::SCHEMA)
@@ -568,7 +579,9 @@ pub fn frame(
         .set("os", os_json(sys, fam, os))
         .set("firmware", Obj::new().set("mode", firmware))
         .set("storage", storage)
-        .set("boot", boot);
+        .set("boot", boot)
+        .set("keyboard", keyboard)
+        .set("time", time);
     out.put("warnings", sys.warnings());
     out.build()
 }

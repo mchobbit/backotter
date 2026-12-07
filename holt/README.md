@@ -259,6 +259,22 @@ hand, then `--only boot`.
   own time zone), and its files come back with the source's on-disk
   stamps. An older dump without it: nothing added. fstab's `auto` counts
   when the source had vfat/msdos mounted there.
+- `keyboard` (every platform, `src/keyboard.rs`): the console's keymap in
+  the system's own name (`console`), the X11 default (`xkb`), the layout in
+  XKB's names (`canonical`, from `xkb` or the console's name by a table),
+  where a disk passphrase is typed at start-up and in which layout
+  (`boot_prompt`: the initramfs builder's keymap rule, GRUB's own prompt,
+  FreeBSD's loader, OpenBSD's boot), and with `dump --keyboard-desktop`
+  the users' own desktop layouts (`desktop`: KDE, GNOME's dconf, Xfce,
+  sway, Hyprland, COSMIC; no user named).  `at_setup` is always null: the
+  backup tool's.  Haiku's binary `Key_map` isn't read.
+- `time` (every platform, `src/tz.rs`): the zone's Olson name and how it
+  was found (`zone_from`: a link, a hint file, a copied file matched with
+  the zoneinfo tree), its TZif file's POSIX rule, the offset and
+  abbreviation when the dump was made, and whether the hardware clock
+  keeps UTC or local time (`rtc`, `rtc_from`).  Files only; nothing run.
+  The stick shows the machine's times in this zone (`stick --json`
+  passes both sections on).
 - `storage.backup_sources`: the filesystems a whole-system backup reads,
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at

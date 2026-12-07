@@ -2488,6 +2488,17 @@ pub fn build_with(
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);
+    // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).
+    let storage = Value::from(storage);
+    let keyboard = crate::keyboard::json(
+        sys,
+        &crate::keyboard::Input {
+            fam: None,
+            generator: boot.str_at(&["initramfs", "generator"]),
+            storage: &storage,
+        },
+    );
+    let time = crate::tz::json(sys, None, generated);
 
     let mut out = Obj::new()
         .set("format", FORMAT)
@@ -2504,7 +2515,9 @@ pub fn build_with(
         .set("os", os_json)
         .set("firmware", crate::efi::firmware_json(sys))
         .set("storage", storage)
-        .set("boot", boot);
+        .set("boot", boot)
+        .set("keyboard", keyboard)
+        .set("time", time);
     drop(activated); // deactivated before the warnings are taken
     out.put("warnings", sys.warnings());
     out.build()

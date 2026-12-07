@@ -1,0 +1,33 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "haiku",
+  "keyboard": {
+    "console": null,
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "bko-holt restores no encrypted start-up on this system",
+      "xkb": null
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": null,
+    "notes": ["Haiku's Key_map is binary: not read in version 1"]
+  },
+  "time": {
+    "zone": "Europe/Berlin",
+    "zone_from": "hint-file",
+    "zone_file": null,
+    "posix_rule": null,
+    "utc_offset_seconds": null,
+    "abbreviation": null,
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "unknown",
+    "rtc_from": null
+  }
+}
+

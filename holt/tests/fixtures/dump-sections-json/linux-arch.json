@@ -1,0 +1,71 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "linux-arch",
+  "keyboard": {
+    "console": {
+      "source": "/etc/vconsole.conf",
+      "native": "de-latin1-nodeadkeys",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "initramfs",
+      "builder": "mkinitcpio",
+      "native": "de-latin1-nodeadkeys",
+      "us_fallback": false,
+      "why": "mkinitcpio HOOKS has keymap",
+      "xkb": {
+        "layout": "de",
+        "variant": "nodeadkeys"
+      }
+    },
+    "xkb": null,
+    "desktop": [
+      {
+        "source": "kxkbrc",
+        "layouts": [
+          {
+            "layout": "de",
+            "variant": "nodeadkeys"
+          },
+          {
+            "layout": "us",
+            "variant": null
+          }
+        ]
+      },
+      {
+        "source": "dconf",
+        "layouts": [
+          {
+            "layout": "de",
+            "variant": "nodeadkeys"
+          },
+          {
+            "layout": "us",
+            "variant": null
+          }
+        ]
+      }
+    ],
+    "at_setup": null,
+    "canonical": {
+      "layout": "de",
+      "variant": "nodeadkeys",
+      "from": "console"
+    },
+    "notes": []
+  },
+  "time": {
+    "zone": "America/New_York",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "EST5EDT,M3.2.0,M11.1.0",
+    "utc_offset_seconds": -18000,
+    "abbreviation": "EST",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "utc",
+    "rtc_from": "default"
+  }
+}
+

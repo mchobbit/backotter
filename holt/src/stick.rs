@@ -92,6 +92,13 @@ pub const FIELD_MAX: usize = 4096;
 /// The biggest `keyboard` or `time` section passed on, as compact JSON.
 pub const SECTION_MAX: usize = 16 << 10;
 
+/// Whether a machine's `keyboard` and `time` come from its layout (the
+/// dump's own sections, RT10l) when system.json has none of its own: a
+/// default taken at RT10l, so the stick offers the machine's layout and
+/// shows its zone before the backup tool writes them (holt-json.md,
+/// "What RT10l built").
+pub const SECTIONS_FROM_LAYOUT: bool = true;
+
 /// Where system.json keeps the password hint (rescue-screens' open
 /// question 2, a new field the backup tool isn't writing yet): top level.
 pub const HINT_KEY: &str = "password_hint";
@@ -1109,8 +1116,16 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
     let repo_id = s("repository_id", &["backup", "repository_id"]);
     let hint = s(HINT_KEY, &[HINT_KEY]);
     let mut big: Option<&str> = None;
+    // system.json's own `keyboard` and `time`, which the backup tool
+    // writes (stick-config.md, "system.json"); until it does, or where it
+    // left one out, the dump's own in `layout` (RT10l), with `at_setup`
+    // null there: `SECTIONS_FROM_LAYOUT`.
     let section = |k: &'static str, big: &mut Option<&str>| -> Value {
-        match v.and_then(|v| v.get(k)) {
+        let own = v.and_then(|v| v.get(k)).filter(|x| !x.is_null());
+        let dumped = v
+            .and_then(|v| v.at(&["layout", k]))
+            .filter(|_| SECTIONS_FROM_LAYOUT);
+        match own.or(dumped) {
             Some(x @ Value::Obj(_)) if x.compact().len() <= SECTION_MAX => x.clone(),
             Some(Value::Obj(_)) => {
                 big.get_or_insert(k);
@@ -2799,6 +2814,49 @@ mod tests {
             ms[2].str_at(&["keyboard", "canonical", "layout"]),
             Some("de")
         );
+    }
+
+    /// RT10l: with no `keyboard` or `time` of its own, a machine's are its
+    /// layout's (the dump's); its own win; an oversized one in the layout
+    /// makes the row unreadable as its own would.
+    #[test]
+    fn sections_from_the_layout() {
+        let lay = |kb: &str| {
+            format!(
+                ", \"layout\": {{\"format\": \"bko-holt\", \"schema\": 1, \"keyboard\": {kb}, \"time\": {{\"zone\": \"Europe/Berlin\", \"posix_rule\": \"CET-1CEST,M3.5.0,M10.5.0/3\"}}}}"
+            )
+        };
+        let de = "{\"canonical\": {\"layout\": \"de\", \"variant\": null, \"from\": \"xkb\"}}";
+        let a = system(LOVELACE, "lovelace", "", &lay(de));
+        let own = format!(
+            ", \"keyboard\": {{\"at_setup\": \"ssh\", \"canonical\": {{\"layout\": \"fr\"}}}}{}",
+            lay(de)
+        );
+        let b = system(BABBAGE, "babbage", "", &own);
+        let huge = format!("{{\"notes\": [\"{}\"]}}", "n".repeat(SECTION_MAX));
+        let id = "2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6";
+        let c = system(id, "hopper", "", &lay(&huge));
+        let (v, _) = doc(&linux_tree(
+            &config(vec![
+                machine_dir(LOVELACE, &a, Some(&sum(&a))),
+                machine_dir(BABBAGE, &b, Some(&sum(&b))),
+                machine_dir(id, &c, Some(&sum(&c))),
+            ]),
+            None,
+        ));
+        let ms = v.arr_at(&["machines"]);
+        let row = |h: &str| ms.iter().find(|m| m.get_str("hostname") == Some(h)).unwrap();
+        let l = row("lovelace");
+        assert_eq!(l.get_str("state"), Some("ok"));
+        assert_eq!(l.str_at(&["keyboard", "canonical", "layout"]), Some("de"));
+        assert_eq!(l.str_at(&["time", "zone"]), Some("Europe/Berlin"));
+        let b = row("babbage");
+        assert_eq!(b.str_at(&["keyboard", "canonical", "layout"]), Some("fr"));
+        assert_eq!(b.str_at(&["keyboard", "at_setup"]), Some("ssh"));
+        assert_eq!(b.str_at(&["time", "zone"]), Some("Europe/Berlin"));
+        let h = row("hopper");
+        assert_eq!(h.get_str("state"), Some("unreadable"));
+        assert!(h.get_str("why").unwrap().contains("keyboard section"));
     }
 
     #[test]

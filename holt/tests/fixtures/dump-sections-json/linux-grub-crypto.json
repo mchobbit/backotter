@@ -1,0 +1,46 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "linux-grub-crypto",
+  "keyboard": {
+    "console": {
+      "source": "/etc/vconsole.conf",
+      "native": "uk",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "grub",
+      "builder": "grub",
+      "native": null,
+      "us_fallback": true,
+      "why": "GRUB_ENABLE_CRYPTODISK=y (a LUKS container), and grub.cfg loads no keymap",
+      "xkb": {
+        "layout": "us",
+        "variant": null
+      }
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "gb",
+      "variant": null,
+      "from": "console"
+    },
+    "notes": [
+      "the start-up prompt uses US: GRUB_ENABLE_CRYPTODISK=y (a LUKS container), and grub.cfg loads no keymap"
+    ]
+  },
+  "time": {
+    "zone": null,
+    "zone_from": "none",
+    "zone_file": null,
+    "posix_rule": null,
+    "utc_offset_seconds": null,
+    "abbreviation": null,
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "utc",
+    "rtc_from": "default"
+  }
+}
+

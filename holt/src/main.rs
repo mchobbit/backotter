@@ -61,6 +61,7 @@ const DUMP_USAGE: &str =
     "Usage: bko-holt dump [--compact] [--only-disk DISK]... [--exclude-disk DISK]...
                      [--sysroot DIR | --disk DEV...]
                      [--keep-luks-header DEV]... [--luks-header-dir DIR]
+                     [--keyboard-desktop]
 
 Writes a JSON description of this system's disk layout and boot
 setup to standard output: disks and partition tables, boot code, md RAID,
@@ -104,6 +105,10 @@ records and says so under \"warnings\".
                   keep them with the dump: load looks beside it, or in its
                   --luks-header-dir; the backup keeps them in the snapshot at
                   /.bko-holt/luks-headers, where `bko-holt luks-headers` reads them
+  --keyboard-desktop
+                  the keyboard section lists the users' own desktop layouts
+                  too (KDE, GNOME, Xfce, sway, Hyprland, COSMIC), read from
+                  their homes: no user name is written
   -h, --help      show this help
 
 Exit status: 0 on success, 2 for bad arguments, 3 when the system isn't
@@ -267,10 +272,12 @@ fn dump(args: &[String]) -> ExitCode {
     let mut only: Vec<String> = Vec::new();
     let mut exclude: Vec<String> = Vec::new();
     let mut luks = bko_holt::luksheader::Options::default();
+    let mut keyboard_desktop = false;
     let mut args = args.iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--compact" => compact = true,
+            "--keyboard-desktop" => keyboard_desktop = true,
             "--disk" => match args.next() {
                 Some(d) => disks.push(d.clone()),
                 None => {
@@ -332,7 +339,8 @@ fn dump(args: &[String]) -> ExitCode {
             )
         }
         None => Sys::host(),
-    };
+    }
+    .with_keyboard_desktop(keyboard_desktop);
     if !disks.is_empty() {
         for (flag, l) in [("--only-disk", &only), ("--exclude-disk", &exclude)] {
             if !l.is_empty() {

@@ -1,0 +1,44 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "freebsd",
+  "keyboard": {
+    "console": {
+      "source": "/etc/rc.conf",
+      "native": "de.noacc",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "loader",
+      "builder": "loader",
+      "native": null,
+      "us_fallback": true,
+      "why": "FreeBSD's loader asks for GELI passphrases with no keymap",
+      "xkb": {
+        "layout": "us",
+        "variant": null
+      }
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "de",
+      "variant": "nodeadkeys",
+      "from": "console"
+    },
+    "notes": ["the start-up prompt uses US: FreeBSD's loader asks for GELI passphrases with no keymap"]
+  },
+  "time": {
+    "zone": "Europe/Berlin",
+    "zone_from": "hint-file",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "utc_offset_seconds": 3600,
+    "abbreviation": "CET",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "utc",
+    "rtc_from": "default"
+  }
+}
+

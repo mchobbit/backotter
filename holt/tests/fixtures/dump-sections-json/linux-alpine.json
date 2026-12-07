@@ -1,0 +1,44 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "platform": "linux-alpine",
+  "keyboard": {
+    "console": {
+      "source": "/etc/conf.d/loadkmap",
+      "native": "de-latin1",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "initramfs",
+      "builder": "mkinitfs",
+      "native": "de-latin1",
+      "us_fallback": false,
+      "why": "mkinitfs.conf features has keymap",
+      "xkb": {
+        "layout": "de",
+        "variant": null
+      }
+    },
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "de",
+      "variant": null,
+      "from": "console"
+    },
+    "notes": []
+  },
+  "time": {
+    "zone": "Europe/Vienna",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "utc_offset_seconds": 3600,
+    "abbreviation": "CET",
+    "measured_at": "2026-11-22T01:00:00Z",
+    "rtc": "local",
+    "rtc_from": "/etc/conf.d/hwclock"
+  }
+}
+

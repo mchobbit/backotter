@@ -1515,12 +1515,25 @@ pub fn is_utc_stamp(t: &str) -> bool {
 /// it can't tell).
 pub const STICK_FEATURE: &str = "snapshot_layout";
 
+/// The api feature that says a stick's bko-holt passes each machine's
+/// `layouts_since` on in `stick --json` (holt-json.md's open question 32;
+/// the passing on is open question 22's, 26a79e4a).  Without it, a backup
+/// whose read-back failed and that holds no system.json looks like one
+/// from before the backup tool kept one, and is planned from the stick's
+/// copy.  bko-rescue's knowledge of the `bko-unchecked` tag isn't in the
+/// marker: an image whose bko-holt lists this has a bko-rescue built with
+/// it (rescue-tui.md, RT9), so this one name stands for both.  A bko-holt
+/// from 26a79e4a until this feature passes the time on but doesn't list
+/// it: such a stick is warned too.
+pub const SINCE_FEATURE: &str = "layouts_since";
+
 /// A warning of the write-time check, stick-config.md's "Is this stick good
 /// enough?": the backup tool still writes system.json, and says TEXT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickWarning {
     /// `system_schema_unread`, `dump_schema_unread`,
-    /// `snapshot_layout_missing` or `stick_room_short`.
+    /// `snapshot_layout_missing`, `layouts_since_missing` or
+    /// `stick_room_short`.
     pub code: &'static str,
     pub text: String,
 }
@@ -1534,9 +1547,11 @@ pub struct StickWarning {
 /// check.  Only the schema is checked, not the dump's `format`.  And the
 /// marker's `holt_features` must list `STICK_FEATURE` (open question 21):
 /// every snapshot the backup tool makes holds `/.bko-holt/system.json`, and
-/// an older bko-holt restores it onto the disks.  That warning doesn't
-/// depend on SYSTEM.  The backup tool isn't built: this is the check it
-/// calls, here where the marker is read.
+/// an older bko-holt restores it onto the disks.  And `SINCE_FEATURE`
+/// (open question 32): without it, a backup whose read-back failed is
+/// planned from the stick's copy.  Neither warning depends on SYSTEM.  The
+/// backup tool isn't built: this is the check it calls, here where the
+/// marker is read.
 pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
     let list = |l: &[u64]| {
         if l.is_empty() {
@@ -1579,6 +1594,18 @@ pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
             "this stick's bko-holt doesn't list snapshot_layout among its features, so it would"
         };
         w.push(StickWarning { code: "snapshot_layout_missing", text: format!("{why} restore every backup from the stick's copy of the disk layout, not the backup's own, and bring the backup's /.bko-holt/system.json back onto the restored disks; write a newer image to the stick") });
+    }
+    let since = m
+        .holt_features
+        .as_ref()
+        .map(|f| f.iter().any(|x| x == SINCE_FEATURE));
+    if since != Some(true) {
+        let why = if since.is_none() {
+            "this stick's image is from before images named their bko-holt's features, so it"
+        } else {
+            "this stick's bko-holt doesn't list layouts_since among its features, so it"
+        };
+        w.push(StickWarning { code: "layouts_since_missing", text: format!("{why} may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick restores it from the stick's copy, another backup's layout, with no warning; write a newer image to the stick") });
     }
     w
 }
@@ -2528,7 +2555,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"layouts_since\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -3639,19 +3666,28 @@ mod tests {
             crate::load::jsonout::FEATURES
         );
         assert!(crate::load::jsonout::FEATURES.contains(&STICK_FEATURE));
+        assert!(crate::load::jsonout::FEATURES.contains(&SINCE_FEATURE));
         assert!(schema_warnings(&m, &sys).is_empty());
         // A marker from before holt_features: warned, as it may lack it,
         // with or without a layout to write.
         let old = parse_marker(&marker(3).replace(&line, "")).unwrap();
         assert_eq!(old.holt_features, None);
         let w = schema_warnings(&old, &sys);
-        assert_eq!(w.iter().map(|w| w.code).collect::<Vec<_>>(), ["snapshot_layout_missing"]);
+        assert_eq!(
+            w.iter().map(|w| w.code).collect::<Vec<_>>(),
+            ["snapshot_layout_missing", "layouts_since_missing"]
+        );
         assert_eq!(
             w[0].text,
             "this stick's image is from before images named their bko-holt's features, so it may restore every backup from the stick's copy of the disk layout, not the backup's own, and bring the backup's /.bko-holt/system.json back onto the restored disks; write a newer image to the stick"
         );
         let body = without_layout(&sys, "stick_full", 9);
-        assert_eq!(schema_warnings(&old, &body).len(), 1);
+        assert_eq!(schema_warnings(&old, &body).len(), 2);
+        // Open question 32: the image's bko-holt may not pass layouts_since on.
+        assert_eq!(
+            w[1].text,
+            "this stick's image is from before images named their bko-holt's features, so it may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick restores it from the stick's copy, another backup's layout, with no warning; write a newer image to the stick"
+        );
         // A list without it: it would.
         let short = parse_marker(&marker(3).replace(
             &line,
@@ -3659,12 +3695,27 @@ mod tests {
         ))
         .unwrap();
         let w = schema_warnings(&short, &sys);
-        assert_eq!(w.len(), 1);
+        assert_eq!(w.len(), 2);
         assert!(
             w[0].text.starts_with("this stick's bko-holt doesn't list snapshot_layout among its features, so it would restore every backup"),
             "{}",
             w[0].text
         );
+        assert!(
+            w[1].text.starts_with("this stick's bko-holt doesn't list layouts_since among its features, so it may not tell"),
+            "{}",
+            w[1].text
+        );
+        // An image from 134286f up to open question 32 (round-20261206,
+        // the mybig512 rescue disk): snapshot_layout, but not layouts_since.
+        let mid = parse_marker(&marker(3).replace(", \"layouts_since\"]", "]")).unwrap();
+        assert!(mid.holt_features.as_ref().is_some_and(|f| f.iter().any(|x| x == STICK_FEATURE) && !f.iter().any(|x| x == SINCE_FEATURE)));
+        assert_eq!(
+            schema_warnings(&mid, &sys).iter().map(|w| w.code).collect::<Vec<_>>(),
+            ["layouts_since_missing"]
+        );
+        let body = without_layout(&sys, "stick_full", 9);
+        assert_eq!(schema_warnings(&mid, &body).len(), 1, "on any document");
         // An empty list, or one of no strings, has none either; after the
         // schema warnings.
         let empty =
@@ -3676,7 +3727,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             schema_warnings(&empty, &v2).iter().map(|w| w.code).collect::<Vec<_>>(),
-            ["system_schema_unread", "snapshot_layout_missing"]
+            ["system_schema_unread", "snapshot_layout_missing", "layouts_since_missing"]
         );
     }
 

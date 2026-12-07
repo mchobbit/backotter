@@ -34,7 +34,9 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// this bko-holt has, so a screen needing a later one can say "not on this
 /// stick".  Grows with RT10's steps (`fit_per_disk`: `--fit SRC=PCT|fill`
 /// and the verdicts' `fill` and `grow`, RT10n; `open_stage`: `--only open`
-/// and status's `resume.stages`, RT10o).
+/// and status's `resume.stages`, RT10o; `layouts_since`: `stick --json`
+/// passes each machine's `layouts_since` on, holt-json.md's open questions
+/// 22 and 32).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -48,6 +50,7 @@ pub const FEATURES: &[&str] = &[
     "snapshot_layout",
     "open_stage",
     "fit_per_disk",
+    "layouts_since",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.

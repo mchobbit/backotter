@@ -35,7 +35,8 @@
       "luks_headers",
       "snapshot_layout",
       "open_stage",
-      "fit_per_disk"
+      "fit_per_disk",
+      "layouts_since"
     ]
   },
   "stick": null,

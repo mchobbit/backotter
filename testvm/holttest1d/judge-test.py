@@ -4838,6 +4838,25 @@ class Tinyhat(unittest.TestCase):
         Fit.bad(self, src, self.dump(p3=7821328384 + g - (1 << 20), disk=8589934592 + g, links=False), "--grow", str(g))
         Fit.bad(self, src, dst, "--grow", str(1 << 30))
 
+class AdjtimeMadeAtShutdown(unittest.TestCase):
+    """slackware15: the source's live dump has no /etc/adjtime; its shutdown makes it."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    @staticmethod
+    def dump(rtc_from, rtc="utc"):
+        return {"time": {"zone": "UTC", "rtc": rtc, "rtc_from": rtc_from}}
+
+    def test_made_at_shutdown(self):
+        out = self.good(self.dump("default"), self.dump("/etc/adjtime"))
+        self.assertIn("1 ignored", out)
+
+    def test_nothing_else(self):
+        self.bad(self.dump("/etc/adjtime"), self.dump("default"))
+        self.bad(self.dump("default"), self.dump("/etc/rc.conf"))
+        out = self.bad(self.dump("default"), self.dump("/etc/adjtime", "local"))
+        self.assertIn("time.rtc_from", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

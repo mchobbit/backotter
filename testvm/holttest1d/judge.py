@@ -3374,6 +3374,9 @@ def main():
                 and a.get(m.group(1) + ".file") == b.get(m.group(1) + ".file") \
                 and isinstance(va, int) and isinstance(vb, int) and 0 < va - vb <= va // 1024:
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
+        if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
+            why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
+                   "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")
         if not why and k not in a and any(re.search(r, kk) for r in NEW_FIELDS):
             why = "a field bko-holt began recording after the source's dump was made"
         if not why and re.match(r"^storage\.zfs\.tools\.datasets\.\d+\.origin$", k) and va and vb is None:

@@ -2122,10 +2122,9 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
    redacted: it holds this machine's hostnames, UUIDs, serials and
    labels") is to name every kind the Advanced screen lists.
 6. **The keyboard layout, in the dump.**  A `keyboard` section in
-   `system.json`, so the stick can read it before any password.  Today the
-   dump records none: `holt/src` has no read of `vconsole.conf`,
-   `/etc/default/keyboard` or any other keymap file, only test fixtures
-   in `scenarios.rs`.  The shape, for lovelace:
+   `system.json`, so the stick can read it before any password.  The
+   dump writes it since RT10l (`holt/src/keyboard.rs`; holt-json.md,
+   "What RT10l built").  The shape, for lovelace:
 
    ```text
    "keyboard": {
@@ -2133,7 +2132,8 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
                  "cmdline": null},
      "boot_prompt": {"where": "initramfs", "builder": "initramfs-tools",
                      "native": null, "us_fallback": true,
-                     "why": "initramfs.conf KEYMAP=n"},
+                     "why": "initramfs.conf KEYMAP=n (vda3_crypt)",
+                     "xkb": {"layout": "us", "variant": null}},
      "xkb": {"source": "/etc/default/keyboard", "model": "pc105",
              "layout": "de", "variant": "nodeadkeys", "options": null},
      "desktop": [{"source": "kxkbrc", "layouts": [
@@ -2147,13 +2147,17 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
    ```
 
    - `console`: what the console loads at boot, in the platform's own
-     name (`native`), and a keymap argument on the kernel command line.
+     name (`native`), and a keymap argument the boot entries put on the
+     kernel command line (not /proc/cmdline, the running kernel's).
      On Debian the console map is compiled from the XKB values by
      `setupcon`, so `native` is null and `xkb` holds the layout.
    - `boot_prompt`: where an encrypted root's passphrase is typed
-     (`initramfs`, `grub`, `loader`, `boot`, `plymouth`, `none`), by which
-     builder, with which map, and `us_fallback` when no map is loaded
-     there.
+     (`initramfs`, `grub`, `loader`, `boot`, `system`, `plymouth`,
+     `none`), by which builder, with which map, `us_fallback` when no map
+     is loaded there, and `xkb`, the prompt's layout in XKB's names.
+     `system`: a container the running system opens after switch-root,
+     with the console's map.  Two prompts in different layouts give no
+     layout (holt-json.md's open question 34).
    - `xkb`: the system default; `desktop`: the users' own layouts, in
      order, deduplicated and with no user names (`system.json` is readable
      before the password, `stick-config.md`).  A `/home` that isn't
@@ -2164,8 +2168,9 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
    - `canonical`: the dump's own XKB (layout, variant), using systemd's
      `kbd-model-map` rules for console names.  The stick maps it to its
      platform's names (open question 11).
-   - Every field may be null.  The schema version goes up; a stick that
-     doesn't know the section uses `us`, as today.
+   - Every field may be null.  The dump's schema stays 1 (holt-json.md,
+     J15: new keys, which load ignores); a stick that doesn't know the
+     section uses `us`, as before.
 
    Where each system keeps it:
 

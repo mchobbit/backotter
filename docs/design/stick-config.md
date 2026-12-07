@@ -375,10 +375,15 @@ chosen (restic or borg).
   (rescue-screens.md's open question 12), null until then.  It runs
   `dump` without `--keyboard-desktop` until holt-json.md's open question
   33 is answered.  Each section stays under 16 KiB (bko-holt's
-  `SECTION_MAX`; bigger makes the machine's row unreadable).  Until the
-  tool writes them, `stick --json` passes on the sections in `layout`
-  (built at RT10l: a machine whose layout was dumped by a bko-holt with
-  RT10l gets its layout offered and its zone shown already).
+  `SECTION_MAX`).  The dump keeps them well under it (`desktop` at most 16
+  lists of 8 layouts, each value in `why` at most 64 bytes; the review of
+  RT10l); should one still be bigger, the tool leaves that section out of
+  system.json: one of system.json's own over the limit makes the
+  machine's row unreadable.  Until the tool writes them, `stick --json`
+  passes on the sections in `layout` (built at RT10l: a machine whose
+  layout was dumped by a bko-holt with RT10l gets its layout offered and
+  its zone shown already); one there over the limit is passed as null,
+  and the row stays choosable.
 - `sequence` goes up by one with each backup of that machine, so "which copy is
   newer" never depends on clocks.
 - `repository_id` lets the stick confirm it reached the right repository and

@@ -421,6 +421,9 @@ keeps today's behaviour.
   `bystander_touched`, their note `bystanders` (the plan document's
   `notes`; the status document's own `bystanders` field); bko-rescue
   doesn't pass them yet.
+- `dump --keyboard-desktop` (RT10l): the `keyboard` section's `desktop`
+  too (open questions 3 and 33).  Refused with `--disk` (exit 2): the
+  systems it describes get no `keyboard` section.
 
 ### Standard input, output and error
 
@@ -1755,7 +1758,10 @@ writes a user name.  `at_setup` is the backup tool's to fill, not
 dump's.  Haiku's binary `Key_map`: null in version 1.  Built at RT10l
 (`src/keyboard.rs`), with `boot_prompt.xkb` added: the prompt's layout
 in XKB's names, so bko-rescue needn't map `native` itself ("What RT10l
-built").
+built").  Since the review of RT10l each Linux container is placed:
+`where` `system` for one the running system opens after switch-root, and
+no layout when two prompts take different ones (open question 34; "What
+the review of RT10l changed").
 
 ### `time`
 
@@ -2100,7 +2106,7 @@ RT10h:
 
 | File | Change |
 |---|---|
-| `src/main.rs` | `--version --json` in the `-V\|--version` arm; `stick`; `recovery-words`; `--json` refused on dump and report-bug; NO_COMMIT for the helpers; the panic hook under `--json` |
+| `src/main.rs` | `--version --json` in the `-V\|--version` arm; `stick`; `recovery-words`; `--json` refused on dump and report-bug; NO_COMMIT for the helpers; the panic hook under `--json`; `dump --keyboard-desktop` (RT10l) |
 | `src/load/mod.rs` | `--json` (found by parse_args's own flag table), `--expect-plan`, `--only open`, `--fit`; `Options.json`; NO_COMMIT check; the error document; no `last-load.json` for plan and status under `--json` |
 | `src/load/codes.rs` (new) | `Problem`, `Note`, `Refusal`, `Failure` and their codes |
 | `src/load/jsonout.rs` (new) | the documents and the event sink (json.rs's `Obj`); `plan_sha256` |
@@ -2110,12 +2116,12 @@ RT10h:
 | `src/load/status.rs` | status document; `marks`, `targets`, `temporary_keys`, `resume`; restore's row with its mark under `--json`; `open` |
 | `src/load/exec.rs` | the sink; streaming children (stdout and stderr read on threads); `/dev/null` stdin, a process group per child, `RLIMIT_CORE` 0 under `--json`; the archiver's progress and warnings; the log's filter; SIGTERM; the lock (and text mode's refusal beside it); `restore.started`/`restore.done`; `--expect-plan`; dry-run `boot` |
 | `src/load/commands.rs`, `src/other/{geli,softraid}.rs` | `key_needed` under `--json`; the archiver's flag and tag; key groups; `open`'s commands (RT10o) |
-| `src/sys.rs` | `signal`, `kill`, `setrlimit` FFI |
-| `src/report.rs`, `src/other/*.rs` | `keyboard`, `time`, mount sizes (RT10l, RT10m) |
+| `src/sys.rs` | `signal`, `kill`, `setrlimit` FFI; `read_user_file` (the review of RT10l) |
+| `src/keyboard.rs`, `src/tz.rs` (new); `src/report.rs`, `src/other/*.rs` | the `keyboard` and `time` sections (RT10l); mount sizes (RT10m) |
 | `src/bugreport.rs`, `src/redact.rs` | `--attach`, `--strip-file`; the Collector on plan documents; `ISSUES`; `--no-redact`'s line; `-o` new-file-only under NO_COMMIT |
 | `src/snapcore.rs` | `recovery-key-file` new-file-only under NO_COMMIT |
 | `src/recovery.rs`, `src/recoverycmd.rs` (new) | `recovery-words OUT --json` (RT10p) |
-| `src/stick.rs` (new) | `stick --json` (RT10k); `stick --copy` (open question 8) |
+| `src/stick.rs` (new) | `stick --json` (RT10k); `stick --copy` (open question 8); the machines' `keyboard` and `time` (RT10l) |
 
 json.rs's writer (`Obj`, `compact`) already does what the documents
 need; `compact()` gives one line per event.
@@ -2136,7 +2142,7 @@ need; `compact()` gives one line per event.
 | RT10j | `HT_VARIANT=json` and the dry-run check in HoltTest1; recorded runs into the fake's scenarios | ht1.sh, ht1-bsd.sh, scenarios | five guests, both runs | 0.5 d + runs | RT10g, RT10h; pick-host slots |
 | | *Core, what RT12 needs: ≈ 8 d* | | | | |
 | RT10k | `stick --json` (D11) | stick.rs, main.rs | fake config partitions; one image boot-test | 1 d | RT10a; the TOML question |
-| RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78: "What RT10l built") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
+| RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78, review fixes d7bffdb1: "What RT10l built", "What the review of RT10l changed") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
 | RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
 | RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
 | RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
@@ -4136,6 +4142,7 @@ Tiny Hat) get neither.  The schema stays 1.
   is UTC.
 - A Linux system counts as asking at start-up only for crypttab, LUKS or
   a ZFS prompt key.  Plymouth isn't told apart from the plain prompt.
+  (The review of RT10l places each container instead: below.)
 - An initramfs builder bko-holt doesn't know gives `us_fallback` null.
 - NetBSD, DragonFly, illumos and Haiku get `boot_prompt.where` none:
   bko-holt restores no encrypted start-up there.
@@ -4189,6 +4196,128 @@ Tiny Hat) get neither.  The schema stays 1.
   problems.
 - Not run: HoltTest1 by hand (HoltTest2's cells run it); a real stick;
   a desktop machine with `--keyboard-desktop` (fixtures only).
+
+### What the review of RT10l changed
+
+Built 2026-12-07 (d7bffdb1), from two reviews of aa54ac78 and 52cfda14.
+
+- **Who asks at start-up (Linux, `keyboard.rs`'s `linux_asks`):** each
+  container is placed.  The initramfs asks for the containers under / and
+  /usr (found through the dump's `slaves` from the mount's device, a
+  btrfs or bcachefs file system's other members, a ZFS pool's), for
+  crypttab's entries with `initramfs`, and for a ZFS root's key (a
+  `prompt`, or Ubuntu's keystore, `file:///run/keystore/...`).  The
+  running system asks after switch-root, with the console's map, for
+  crypttab's other entries and for other ZFS keys read at a prompt:
+  `boot_prompt.where` `system` (new), its `xkb` the console's keymap,
+  else Debian's setupcon map, else US.  Nothing is asked for a crypttab
+  entry with `noauto` or with a key (a key file, random keys for swap),
+  or for a LUKS container no one opens at start-up.  Both prompts in one
+  layout: the initramfs's answer, its `why` naming both.  In different
+  layouts, or one not known: `xkb` and `us_fallback` null, a note, and
+  bko-rescue offers neither (open question 34).  A dump with nothing
+  mounted at /: the old rule.
+- **GRUB:** its own prompt only with `GRUB_ENABLE_CRYPTODISK=y` and a
+  LUKS container under /boot (under / when /boot isn't its own).  A
+  grub.cfg `keymap` counts only with `terminal_input at_keyboard`, and
+  `.gkb` comes off the keymap's name.
+- **`console.cmdline`:** from the boot entries (/etc/kernel/cmdline,
+  /etc/default/grub's `GRUB_CMDLINE_LINUX` and `_DEFAULT`, the BLS
+  entries' `options`), not /proc/cmdline, which is the running kernel's
+  (in a stick's chroot, the stick's).  None when they disagree.
+- **`why`:** each value taken from a file is at most 64 printable bytes,
+  else `?`; `builder` too.
+- **The BSDs:** FreeBSD counts only GELI providers a passphrase unlocks
+  (`keyed_by` not `keyfile`).  OpenBSD counts softraid CRYPTO and RAID1C,
+  not one with a key disk.
+- **`desktop`:** at most 16 lists of 8 layouts, with a note when cut;
+  null when no user's home is there; illumos's users from uid 100.  The
+  users' files are opened with `O_NOFOLLOW | O_NONBLOCK` and their type
+  checked on the open file (`Sys::read_user_file`), so a link or a FIFO
+  put there is refused, not followed or waited on.
+- **`dump --keyboard-desktop --disk`:** refused, exit 2.
+- **`time`:** a hint file (/etc/timezone, /var/db/zoneinfo,
+  sysconfig/clock) that disagrees with a copied /etc/localtime yields to
+  the content match; one whose zone file isn't there is kept.
+- **`stick --json`:** a layout's section over `SECTION_MAX` is passed as
+  null, and the row stays choosable.  One of system.json's own over it
+  still makes the row unreadable.
+- **bko-rescue and holt_schema.py:** `system` is a known `where`; the
+  tests cover it and the two-prompt case.  time.rs's comment says what a
+  machine has before the backup tool.
+- **Docs:** this file's flags list and code table, rescue-screens.md's
+  item 6, rescue-tui.md, stick-config.md, holt/README.md.  lib.rs's
+  module order.
+
+**Defaults chosen** (each said once here):
+
+- A crypttab entry with a key file asks nothing, for / too: its key is
+  in the initramfs, as on the test guests (chimera-uefi,
+  gentoo-systemd).
+- The initramfs's containers are those under / and /usr, crypttab's
+  `initramfs` ones and a ZFS root's key.  A resume device the initramfs
+  also opens isn't counted.
+- A LUKS container under / that crypttab doesn't name is asked for by
+  the initramfs (Arch's `cryptdevice=`, `rd.luks.uuid=`).
+- When GRUB asks, its prompt is the answer, as before; an initramfs
+  prompt after it isn't compared.
+- Ubuntu Core's FDE and the ostree systems (no / in their dumps' mounts)
+  keep the old rule.
+
+**Declined:**
+
+- An explicit `keyboard: null` in system.json stopping the layout's
+  fallback (the second review's finding 1): with an oversized layout
+  section passed as null nothing needs it, and a null stays absent, as
+  `layouts_since`'s does.
+- Refusing links in a home's middle parts (a `.config` that is a link):
+  only XKB names after known keys come out, so little can leak; the
+  final-link and FIFO checks close the hang.
+- More HoltTest2 cells for the Linux prompt rules (the second review's
+  finding 6): the guests' restored dumps carry the same files, so a
+  judge can't tell a wrong rule from a right one.  A test over the
+  corpus dumps' real storage (`corpus_storage_placed`) covers the
+  placing; the builders' file rules stay fixture-tested.
+
+**Pre-existing, low, not fixed:** the three `unused_qualifications`
+warnings in stick.rs's tests (26a79e4a).
+
+**What waits:**
+
+- The fingerprints: judge.py's `IGNORED` change (RT10l) moves
+  fingerprint.py's `rules` hash, so the next t2 plan says "fingerprint
+  rules changed: run t2 guest-fingerprints --reproject".  `keyboard.*`
+  and `time.*` enter the layout digest (`LAYOUT_DROP`), so every guest's
+  `holt.digest` moves once, when the next image round's dumps carry the
+  sections.
+- Ubuntu 24.04 (initramfs-tools): whether its initramfs loads a keymap
+  with `KEYMAP=n` is unverified.  packages.ubuntu.com's noble file lists
+  of console-setup and console-setup-linux show no initramfs hook;
+  initramfs-tools' own list didn't load.  Ubuntu 26.04 and later use
+  dracut.  Check on ubuntu24-luks before an image round ships the
+  sections.
+- An image and release round, as for RT10l.
+
+**Tested:**
+
+- The holt gate on chopin (holt-test.sh, from a private tree of HEAD
+  and these changes, Rust 1.94.1): cargo test 1332 passed, 0 failed, 6
+  ignored (lib 1261 passed, 3 ignored); 122 golden plans of 107 dumps, 0
+  differ, 0 break an invariant; redact-corpus passed; redact-raw skipped
+  (no raw dumps).  `cargo +1.85.1 test` (every target but the golden
+  plans): the same counts.  The three `unused_qualifications` warnings
+  are the older ones.
+- The goldens re-blessed on purpose: linux-debian, linux-arch,
+  linux-alpine and linux-grub-crypto (`why` names the container; the
+  fixtures now carry real mounts and dm devices), openbsd (`why` names
+  RAID1C).
+- bko-rescue on czerny (Rust 1.85.1): cargo build without warnings,
+  cargo test 314 + 2 + 5 + 2 + 6 passed, abi/check.sh ok (54 facts, 10
+  symbols), pty-test.py, demo-test.py and app-test.py each 0 failed.
+  holt_schema.py over the scenarios and holt's fixtures: 492 checked, 0
+  problems; over the corpus dumps: 108 checked, 0 problems.
+- Not run: HoltTest2 or HoltTest1 (see "Declined"), a real stick, a real
+  desktop machine with `--keyboard-desktop`, an Ubuntu 24.04 guest.
 
 ## Decisions
 
@@ -4774,3 +4903,13 @@ Tiny Hat) get neither.  The schema stays 1.
     offer rests on `canonical` alone, as today.  Or always pass it: the
     offer's second line works for every machine, and a German desktop
     over a US console is caught.
+34. **Two start-up prompts in different layouts** (from the review of
+    RT10l, 2026-12-07; open).  One `boot_prompt` per machine can't say
+    which passphrase takes which layout.  Debian with LUKS / (the
+    initramfs asks, US with `KEYMAP=n`) and LUKS /home in crypttab
+    (systemd-cryptsetup asks, in German) is one such machine.  Today the
+    dump gives no layout there and bko-rescue offers neither.
+    *Recommended:* a `prompts` list beside `boot_prompt`, one entry per
+    container (its UUID or name, `where`, `xkb`), schema still 1, and
+    bko-rescue offers the layout before each passphrase from it.  Or keep
+    one answer: the Passphrases line says the layout isn't known.

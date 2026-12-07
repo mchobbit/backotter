@@ -263,11 +263,15 @@ hand, then `--only boot`.
   the system's own name (`console`), the X11 default (`xkb`), the layout in
   XKB's names (`canonical`, from `xkb` or the console's name by a table),
   where a disk passphrase is typed at start-up and in which layout
-  (`boot_prompt`: the initramfs builder's keymap rule, GRUB's own prompt,
-  FreeBSD's loader, OpenBSD's boot), and with `dump --keyboard-desktop`
-  the users' own desktop layouts (`desktop`: KDE, GNOME's dconf, Xfce,
-  sway, Hyprland, COSMIC; no user named).  `at_setup` is always null: the
-  backup tool's.  Haiku's binary `Key_map` isn't read.
+  (`boot_prompt`: the initramfs builder's keymap rule for a container
+  under / or /usr, GRUB's own prompt for one under /boot, the console's
+  map for one the running system opens (`system`), FreeBSD's loader,
+  OpenBSD's boot; a key file, random keys or `noauto` ask nothing), and
+  with `dump --keyboard-desktop` (not with `--disk`) the users' own
+  desktop layouts (`desktop`: KDE, GNOME's dconf, Xfce, sway, Hyprland,
+  COSMIC; no user named; at most 16 lists of 8; their files opened
+  without following a final link or waiting on a FIFO).  `at_setup` is
+  always null: the backup tool's.  Haiku's binary `Key_map` isn't read.
 - `time` (every platform, `src/tz.rs`): the zone's Olson name and how it
   was found (`zone_from`: a link, a hint file, a copied file matched with
   the zoneinfo tree), its TZif file's POSIX rule, the offset and

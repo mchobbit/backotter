@@ -1412,7 +1412,9 @@ holt_schema.py over the scenarios.  No holt change.
   libc); the order is `time::ORDER`.  A Haiku machine's dump names the
   zone but carries no rule (Haiku has no zoneinfo), so a stick with no
   zoneinfo of its own (Haiku's) shows each backup's offset for it.
-- **The keyboard:** `keyboard.canonical` comes the same way (RT10l); a
+- **The keyboard:** `keyboard.canonical` comes the same way (RT10l; a
+  layout's section over 16 KiB is passed as null, the machine still
+  choosable, since the review of RT10l); a
   machine whose backup has none gets no offer, and the password screen
   says the backup doesn't say.  The keyboard at start-up reads
   `boot_prompt.xkb`, the prompt's layout in XKB's names, first.
@@ -1542,8 +1544,10 @@ mount that refuses every mount).
     `boot_prompt`: its `xkb` when given, else US for `us_fallback`, the
     loader and OpenBSD's boot, else the console's layout where `native`
     is named; where none of these is given (`where` `none`, a builder
-    bko-holt doesn't know, a dump before RT10l) the Passphrases line says
-    it isn't known.  Its screen has a <
+    bko-holt doesn't know, two prompts in different layouts, a dump
+    before RT10l) the Passphrases line says it isn't known.  `where`
+    `system` (a container the running system opens after switch-root,
+    since the review of RT10l) gives the console's map in its `xkb`.  Its screen has a <
     Back > so Esc is Back, as the mock's text says.
   - Resume (J14 interim): `status --json` with the map after Disks (a
     resume's passphrase is asked once) and again with the keys; shown

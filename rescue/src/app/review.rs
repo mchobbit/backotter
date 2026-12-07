@@ -9,13 +9,14 @@
 //! - Resume (J14): `status --json` with the map and the keys; shown when
 //!   this session's records show bko-holt's work there, or after a reboot
 //!   when a target holds an earlier restore of the layout (`ours`, not the
-//!   source's own disk, unrecorded).  Go on only when status's
-//!   `resume.go_on` says so; else Start again alone.  Go on's runs are
-//!   status's `resume.stages`, each `--only STAGE --commit`: after a
-//!   reboot `open` first (RT10o), which opens what the first session made
-//!   and makes nothing, so Review's plan may name `erase_required` for
-//!   those disks (they have no record until open runs) and Go on passes
-//!   it over.
+//!   source's own disk, unrecorded, and `resumable`: known to be another
+//!   disk).  Go on only when status's `resume.go_on` says so; else Start
+//!   again alone.  Go on's runs are status's `resume.stages`, each `--only
+//!   STAGE --commit`: when they begin with `open` (RT10o), which opens
+//!   what the first session made and makes nothing, Review's plan may
+//!   name `erase_required` for those disks (they have no record until
+//!   open runs) and `remake_after_restore` (the plan runs every stage,
+//!   assemble and format too), and Go on passes both over.
 //! - Review: `plan --json` with the full argument list (holt_args.rs,
 //!   `full_load`), `--erase` for every target but on Go on.  The ERASED
 //!   list is the plan's `will_erase` (and every target the run writes);
@@ -478,12 +479,15 @@ impl App {
         // go of it").
         // Go on that opens first: the plan's erase gate names the disks
         // this session has no record of, which open takes (`open_refused`
-        // is its own gate's word, asked of bko-holt when it runs).
+        // is its own gate's word, asked of bko-holt when it runs); and the
+        // plan, over every stage, has assemble and format run again
+        // (`remake_after_restore`), which Go on's runs never do (status's
+        // `resume.stages`).
         let opens = go_on && self.status.as_ref().is_some_and(plan::Status::opens);
         let problems: Vec<plan::Problem> = p
             .problems
             .iter()
-            .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && x.code == "erase_required"))
+            .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && ["erase_required", "remake_after_restore"].contains(&x.code.as_str())))
             .cloned()
             .collect();
         let full = ui.full_screen();

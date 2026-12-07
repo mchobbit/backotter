@@ -576,7 +576,10 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         earlier: v
             .arr_at(&["targets"])
             .iter()
-            .filter(|t| t.get_bool("ours") == Some(true) && t.get_bool("same_identity") == Some(false) && t.get_bool("recorded") == Some(false))
+            // Fail closed: only a disk bko-holt says open may take (`resumable`:
+            // known to be another disk than the source's own); a bko-holt
+            // that doesn't say gives none.
+            .filter(|t| t.get_bool("ours") == Some(true) && t.get_bool("same_identity") == Some(false) && t.get_bool("recorded") == Some(false) && t.get_bool("resumable") == Some(true))
             .filter_map(|t| st(t, "node"))
             .collect(),
         // Fail closed: what isn't said is taken as open.
@@ -633,7 +636,7 @@ mod tests {
         let doc = |stages: &str, targets: &str| {
             json::parse(&format!(r#"{{"schema": 1, "next": null, "stages": [{{"name": "partition", "state": "done", "why": ""}}], "targets": {targets}, "resume": {{"go_on": true, "why": [], "stages": {stages}}}}}"#)).unwrap()
         };
-        let t = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": false, "recorded": false}]"#;
+        let t = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": false, "recorded": false, "resumable": true}]"#;
         let st = read_status(&doc(r#"["open", "mount", "restore", "boot", "close"]"#, t)).unwrap();
         assert!(st.go_on && st.opens() && st.work_found(), "{st:?}");
         assert_eq!(st.earlier, ["vdb"]);
@@ -642,6 +645,13 @@ mod tests {
         // the layout's table.
         let same = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": true, "recorded": false}]"#;
         assert!(!read_status(&doc("[]", same)).unwrap().work_found());
+        // Nor one bko-holt can't tell from it (no serial or WWID to
+        // compare: `resumable` false), nor one it says nothing of.
+        for r in [r#", "resumable": false"#, ""] {
+            let unknown = format!(r#"[{{"source": "vda", "node": "vdb", "ours": true, "same_identity": false, "recorded": false{r}}}]"#);
+            let st = read_status(&doc("[]", &unknown)).unwrap();
+            assert!(st.earlier.is_empty() && !st.work_found(), "{unknown}");
+        }
         let mut fresh = read_status(&doc("[]", t)).unwrap();
         fresh.stages[0].state = "not_done".into();
         assert!(!fresh.work_found());

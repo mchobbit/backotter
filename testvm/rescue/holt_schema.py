@@ -284,7 +284,8 @@ STATUS = header(
     stages=List(Obj({"name": Enum(*STAGES), "state": Enum(*STATES), "why": STR})),
     next=Or(Enum(*STAGES), NULL), all_done=BOOL,
     marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL}),
-    targets=List(Obj({"source": STR, "node": STR, "ours": BOOL, "same_identity": BOOL, "recorded": BOOL})),
+    targets=List(Obj({"source": STR, "node": STR, "ours": BOOL, "same_identity": BOOL, "recorded": BOOL,
+                      "resumable": Opt(BOOL)})),
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
     # stages: what Go on runs, each --only STAGE --commit (RT10o; a
     # bko-holt before it leaves it out).

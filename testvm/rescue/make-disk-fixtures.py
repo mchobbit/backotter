@@ -76,6 +76,9 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      runs status's resume.stages, open (built) then mount to
                      close, each alone; Review's plan's erase_required passed
                      over
+  app-rec-closed     app-rec-reboot in the same session after close, the copy
+                     begun: records and marks kept, Review's plan's
+                     remake_after_restore passed over
 
 The hand-written documents are what bko-holt would write for those disks,
 by fit's own rules (a margin of max(1 GiB, 5 % of the space used), the most
@@ -549,7 +552,7 @@ def reboot_status():
     st.update(next=None, all_done=True)
     st["marks"] = {"partitioned": [], "restore_started": False, "restore_complete": False, "boot": False}
     for t in st["targets"]:
-        t["recorded"] = False
+        t.update(recorded=False, resumable=True)
     st["resume"] = {"go_on": True, "why": [], "stages": ["open", "mount", "restore", "boot", "close"]}
     st["open"] = {"containers": [], "pools": [], "mounted": []}
     return st
@@ -586,6 +589,38 @@ def reboot():
         "Built by ../../make-disk-fixtures.py: app-rec-debian13 after a reboot mid-copy (RT10o): its\n"
         "status hand-edited (nothing recorded, Go on opens first), Review's plan with erase_required\n"
         "for both disks, and Go on's runs: open (built), then the recorded mount to close, each alone.\n")
+
+
+def closed():
+    """app-rec-debian13 in the same session after close, the copy begun
+    (RT10o's review): status's records and marks still here, Go on opens
+    first; Review's plan, over every stage, has assemble run again
+    (remake_after_restore), which Go on's runs never do."""
+    scen = "app-rec-closed"
+    fresh(scen)
+    src = os.path.join(SC, "app-rec-reboot")
+    for c in sorted(os.listdir(src)):
+        if os.path.isdir(os.path.join(src, c)):
+            copy_call("app-rec-reboot", c, scen, c)
+        elif c != "README":
+            shutil.copy(os.path.join(src, c), os.path.join(SC, scen, c))
+    st = reboot_status()
+    st["marks"].update(partitioned=["vdb", "vdc"], restore_started=True)
+    for t in st["targets"]:
+        t["recorded"] = True
+    write(scen, "14-status", load("status", (), MAPS, 0), st)
+    write(scen, "15-status", load("status", KEY, MAPS, 0), st)
+    plan = json.loads(open(os.path.join(SC, "app-rec-debian13", "13-plan", "stdout")).read())
+    plan["problems"] = [{"code": "remake_after_restore",
+                         "text": "%s -> /dev/%s: assemble would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/%s, which wipes it first" % (s, t, t),
+                         "disk": s, "target": t, "stage": "assemble"} for s, t in (("vda", "vdb"), ("vdb", "vdc"))]
+    plan["ok"] = False
+    plan["exit"] = 4
+    write(scen, "13-plan", load("plan", KEY, MAPS, 0), plan, exit=4)
+    open(os.path.join(SC, scen, "README"), "w").write(
+        "Built by ../../make-disk-fixtures.py: app-rec-reboot in the same session after close, the copy\n"
+        "begun (RT10o's review): status with the records and marks, Go on opening first, Review's plan\n"
+        "with remake_after_restore for both disks, and Go on's runs as app-rec-reboot's.\n")
 
 
 # ---- lovelace: hand-written by fit's rules ---------------------------------
@@ -1153,4 +1188,5 @@ if __name__ == "__main__":
     moved()
     goon()
     reboot()
+    closed()
     fit_feature()

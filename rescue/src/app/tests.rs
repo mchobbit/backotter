@@ -2708,6 +2708,32 @@ fn go_on_after_a_reboot_opens_first() {
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish"), "{done}");
 }
 
+#[test]
+fn go_on_after_a_close_opens_first() {
+    // In the same session after close, the copy begun (RT10o's review):
+    // status's Go on opens first; Review's plan, over every stage, has
+    // assemble run again (remake_after_restore), which Go on's runs never
+    // do: passed over, so Review offers the run, and the runs are
+    // status's resume.stages, never assemble or format.
+    let mut t = restore_t("app-rec-closed", false);
+    let pass = b"for md1".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("No problems found.") && review.contains("Open the disks"), "{review}");
+    let seen = t.seen.borrow();
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 5, "{runs:#?}");
+    for (r, st) in runs.iter().zip(["open", "mount", "restore", "boot", "close"]) {
+        assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
+    }
+}
+
 /// stick-three's api document as a bko-holt that writes
 /// `bko-holt-snapshot-layout` (open question 15) says it.
 fn version_with_snapshot_layouts() -> String {

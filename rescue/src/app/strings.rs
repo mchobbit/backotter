@@ -1164,7 +1164,7 @@ pub fn report_short(after: &str, min: &str, others: bool) -> String {
 /// (holt-json.md's open question 20): NEW and LATEST in UTC, as
 /// `YYYY-MM-DD HH:MM:SS`.
 pub fn reports_clock(new: &str, latest: &str) -> String {
-    format!("A report on the stick is stamped {latest} UTC, later than this one ({new}), so a clock looks wrong: this computer's, or the one that saved that report.  So the older reports stayed.  Copy reports off the stick on another computer before it fills.")
+    format!("A report on the stick is stamped {latest} UTC, later than this one ({new} UTC), so a clock looks wrong: this computer's, or the one that saved that report.  So the older reports stayed.  Copy reports off the stick on another computer before it fills.")
 }
 /// Why neither report was saved, when the two reasons differ.
 pub fn report_why_ram_each(first: &str, second: &str) -> String {

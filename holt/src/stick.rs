@@ -1199,12 +1199,12 @@ pub const LOGS_KEPT: u64 = 10;
 /// holt-json.md's open question 17): it keeps the REPORTS_KEPT newest in
 /// `backotter/reports`, each with its `-UNREDACTED` twin as one pair, each
 /// file at most REPORT_MAX, and refuses a save that would leave the
-/// partition under (LOGS_KEPT + 1) x LOG_MAX free.  A save whose stamp
-/// isn't later than every other pair's removes none (a wrong clock: open
-/// question 20), so there may be more pairs than that.  So reports never
-/// take the room a machine's logs need, and room_check keeps no room for
-/// reports to come: those it finds are in `free` already, and its words
-/// say how much copying them off would give back.
+/// partition under (LOGS_KEPT + 1) x LOG_MAX free.  So reports never
+/// take the room a machine's logs need.  A save whose stamp isn't later
+/// than every other pair's removes none (a wrong clock: open question
+/// 20), so there may be more pairs than REPORTS_KEPT.  room_check keeps
+/// no room for reports to come: those it finds are in `free` already, and
+/// its words say how much copying them off would give back.
 pub const REPORTS_KEPT: u64 = 5;
 pub const REPORT_MAX: u64 = 64 << 20;
 

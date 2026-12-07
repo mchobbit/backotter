@@ -1023,7 +1023,7 @@ fn a_report_under_a_wrong_clock_removes_nothing() {
     old.sort();
     assert_eq!(left, old);
     let saved = ui.flat("Report saved", 0);
-    assert!(saved.contains("backotter/reports/bko-report-20261123-142630.txt") && saved.contains("stamped 2099-01-01 00:00:00 UTC, later than this one (2026-11-23 14:26:30)") && saved.contains("So the older reports stayed"), "{saved}");
+    assert!(saved.contains("backotter/reports/bko-report-20261123-142630.txt") && saved.contains("stamped 2099-01-01 00:00:00 UTC, later than this one (2026-11-23 14:26:30 UTC)") && saved.contains("So the older reports stayed"), "{saved}");
     assert!(!saved.contains("were removed") && !saved.contains("was removed"), "{saved}");
     ui.golden("Report saved", 0, "report-saved-clock");
 }

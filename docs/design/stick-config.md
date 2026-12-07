@@ -73,7 +73,7 @@ the backup location by hand.
 /backotter/machines/<install-id>/system.prev.json
 /backotter/machines/<install-id>/system.prev.json.sha256
 /backotter/machines/<install-id>/restore-logs/<timestamp>.log
-/backotter/reports/bko-report-<date-time>.txt  bko-rescue's 5 newest bug reports (and -UNREDACTED)
+/backotter/reports/bko-report-<date-time>.txt  bko-rescue's bug reports, 5 newest kept (and -UNREDACTED)
 /backotter/bin/{bko-holt,rustic-bko}     Linux image only
 /backotter/realworld/<date-time>/...     Linux image only; bko-realworld-1a's logs
 /backotter/authorized_keys               Linux and FreeBSD images; optional, see below
@@ -87,7 +87,8 @@ system.json of up to 64 MiB, the one before it, and each machine's restore
 logs ("Room on the partition" below).  bko-rescue's bug reports take what
 is left: the 5 newest, each with its `-UNREDACTED` twin, each file up to
 64 MiB, and never a save that leaves under 22 MiB free, the restore logs'
-room (holt-json.md's open question 17).  The GRUB entries pass `nopersistent`, or casper would
+room (holt-json.md's open question 17).  Under a wrong clock there may be
+more than 5 (open question 20).  The GRUB entries pass `nopersistent`, or casper would
 add a partition in the stick's free space on first boot, moving the backup GPT.
 
 `authorized_keys` is for driving a restore from another machine.  With it,
@@ -396,7 +397,7 @@ What the backup tool must do (not built: it comes with the backup tool):
       file systems busy (a `cryptsetup close` or `zpool export` after the
       backup works).  Only a tool killed by SIGKILL can't: the archiver
       then gets SIGTERM, but what it started may stay.  Linux only: off
-      Linux, open question 23 (approved 2026-11-26: `--add-file` in both archivers).
+      Linux, sub-step 10 (no staging: the archiver's `--add-file`).
    2. Mount a tmpfs (64 MiB, mode 0700) at `/run/bko-holt/stage`.  Before
       that, the nearest of it and its parents that is there (`/run` on a
       normal boot, which has no `/run/bko-holt` until a dump made it) must
@@ -484,6 +485,69 @@ What the backup tool must do (not built: it comes with the backup tool):
       backup after unstaged ones (`paths` `["/"]`) finds no parent, and
       reads every file once; the backup tool can name one (`--parent
       ID`).
+  10. Off Linux (the BSDs, illumos, Haiku) there is no private mount
+      namespace: a nullfs or lofs mount would be seen by the whole system,
+      and OpenBSD and Haiku have no bind mount.  So nothing is staged and
+      nothing is mounted (holt-json.md's open question 23, approved
+      2026-11-26; built for reference as `testvm/rescue/addfile-backup.sh`,
+      which stage-backup.sh runs off Linux, "What open question 23
+      built").  The archiver walks the system's own paths from `/`, and
+      adds the tool's files with `--add-file PATH=FILE`, an option of
+      both our archivers (a BackOtter patch of each fork): FILE is read
+      read-only, from outside the tree, and goes in the same snapshot at
+      PATH:
+      1. `--add-file /.bko-holt/system.json=FILE` for the system.json in
+         RAM, and `--add-file /.bko-holt/luks-headers/NAME=D/NAME` for
+         each file of D (none off Linux today: those disks keep no LUKS2
+         header).  FILE and D must be in RAM, on a mount that isn't
+         backed up (below), so they aren't in the snapshot a second time
+         at their own path.
+      2. Each added file keeps FILE's own mode, owner, times, extended
+         attributes and flags, as the Linux bind keeps them.  The
+         directories on its way that the tree hasn't (`/.bko-holt`,
+         `/.bko-holt/luks-headers`) are made: mode 0700, the owner of the
+         first FILE below them (by PATH), and that file's mtime as each
+         of their times.  A directory the tree has keeps its own.  An
+         added file is never taken from the parent snapshot: it is read
+         every backup, and counted as new.
+      3. The archiver refuses (exit 1, no snapshot saved) a PATH the tree
+         has (unless an exclude or a read error left it out), a PATH
+         with a non-directory of the tree on its way, a PATH not below
+         the snapshot's path (`/`, or P under `--as-path P`), a PATH
+         given twice or below another's, and a FILE that isn't a regular
+         file (a symbolic link isn't followed).  PATH is absolute, with no
+         empty, `.` or `..` part, and no `=` (the first `=` splits).  It
+         refuses `--add-file` with stdin or a command's output, on
+         Windows, and (rustic-bko) with `--ls`.
+      4. A `/.bko-holt` of the root file system's own is excluded, with a
+         note (rustic-bko `--glob '!/.bko-holt'`, restic-bko `--exclude
+         /.bko-holt`); the made `/.bko-holt` takes its place.
+      5. The file systems backed up are the ones given, `/` always among
+         them.  Every other mount point in the mount table (FreeBSD and
+         DragonFly `mount -p`, NetBSD and OpenBSD `mount`, illumos
+         `/etc/mnttab`, Haiku `df`) keeps its directory, its contents
+         excluded (rustic-bko `--glob '!M/*'`, restic-bko `--exclude
+         'M/*'`), as `-x` keeps a mount point.  Unlike Linux's binds, the
+         directory's node is the mounted file system's root's, not the
+         one under it.  A file system given below a mount that isn't is
+         refused (only a bind could take it alone), and so is a mount
+         point an exclude pattern can't name exactly (`*`, `?`, `[` or
+         `\`).  Neither archiver gets `-x` (sub-step 8).
+      6. Excludes are system paths, as the archiver reads them: no TOP
+         before them (sub-step 7 is the staging's).
+      7. rustic-bko: `rustic-bko ... backup [OPTIONS] --add-file ... /`
+         (`paths` `["/"]`); with a `SNAPSHOT:SUBPATH` backup P, `--as-path
+         P /` and each PATH under P.  restic-bko: `restic-bko ... backup
+         [OPTIONS] --add-file ... /` (`paths` `["/"]`); a SUBPATH backup is
+         refused, since restic-bko has no `--as-path` (holt-json.md's open
+         question 27).
+      8. The archiver runs as the tool's child and gets its SIGTERM and
+         SIGHUP.  Nothing was mounted, so nothing is unmounted; a process
+         the archiver leaves (an sftp backend's ssh) isn't stopped, as
+         there is no namespace to sweep.
+      Stock restic and rustic read such a snapshot as any other (a plain
+      tree; `paths` `["/"]`): tested with stock restic 0.18.0 and 0.20.0
+      and stock rustic 0.12.0.
 
    load's restore leaves `/.bko-holt/luks-headers`, its files, and
    `/.bko-holt` when no raw volume is under it out of every tree, whatever
@@ -875,8 +939,9 @@ feature means the stick can't import the pool at all.
   Machine before the password, and on Disks, each with the advice for its
   reason (holt-json.md's open questions 16 and 18).
 - Bug reports on the stick (holt-json.md's open question 17): bko-rescue
-  keeps the 5 newest pairs and refuses a save that would leave under
-  22 MiB (`report.rs`, statvfs in `ffi.rs`); `room_check` takes the
+  keeps the 5 newest pairs (more under a wrong clock: open question 20)
+  and refuses a save that would leave under 22 MiB (`report.rs`, statvfs
+  in `ffi.rs`); `room_check` takes the
   reports' sizes in `Room.reports` for its words.
 - The restore side of "LUKS2 headers in the backup": `bko-holt
   luks-headers` (`src/luksfetch.rs`, also the backup tool's read-back),
@@ -889,6 +954,12 @@ feature means the stick can't import the pool at all.
   `stage-recorded.txt`): the default stage path, excludes at S's path,
   SUBPATH backups with paths of their own, the archiver's leftovers
   stopped.  The backup tool's own staging waits for it.
+- Off Linux (step 2, sub-step 10; holt-json.md's open question 23):
+  `--add-file PATH=FILE` in both our archivers, and for reference
+  `testvm/rescue/addfile-backup.sh` (stage-backup.sh runs it off Linux),
+  proven on Linux by `addfile-test.py` (`addfile-recorded.txt`).  It
+  needs new releases of both forks before any image has it; the backup
+  tool's own call waits for the backup tool.
 - "Which copy wins" step 2 on the restore side (holt-json.md's open
   question 15): `bko-holt snapshot-layout` (`src/snaplayout.rs`, also the
   backup tool's read-back), load's restore leaving `/.bko-holt/system.json`

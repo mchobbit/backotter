@@ -3131,9 +3131,32 @@ nothing (open question 20)".  Nothing of it waits on the backup tool.
   - Under a future pair, reports only pile up until the 22 MiB floor
     refuses the next save.  That is the approved design: the words say
     to copy reports off.
+  - A clock set ahead (2099) saving onto 5 real pairs is later than all
+    of them, so the oldest real pair goes at once, with no clock words.
+    The next save under a right clock says them, with the 2099 stamp.
+    Only network time could tell a clock that is ahead; the approved
+    text allows this (found in review).
 - **Waits on a release round:** no image or rescue-bin set carries this
   bko-rescue.  A later round must build rescue-bin and the images with
   it.
+- **Review fixes** (2026-12-07, "rescue, holt, docs: review fixes for
+  oq20"):
+  - The clock words mark this report's stamp as UTC too.  Golden
+    `app-report-saved-clock` re-blessed for that one change.
+  - `REPORTS_KEPT`'s doc in `stick.rs`: the clock sentence moved after
+    "So reports never take the room a machine's logs need".
+  - rescue-tui.md's open question 17 bullet and stick-config.md's "5
+    newest" lines now match: "the other reports", and more than 5 pairs
+    under a wrong clock.
+  - Declined: changing "So the older reports stayed" when fewer than 5
+    pairs were there.  The words are the approved text, and they are
+    true in real time: a report saved under a dead clock was made after
+    the ones on the stick.
+  - Listed, not fixed (pre-existing, low): a pair stamped the same second
+    as the new one counts as its twin, and `copy_in`'s `create_new`
+    then fails with a raw "File exists" (two dead-clock machines saving
+    in the same second after boot); the report stays in RAM.  And
+    restore logs under a wrong clock: open question 26.
 
 ### What the snapshot's own layout built
 
@@ -3585,6 +3608,79 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
 
+### What open question 23 built
+
+Built 2026-12-07 (open question 23, approved 2026-11-26 by the user, the
+recommendation): the backup off Linux, with no staging and no mount.
+
+- **The forks** (branch `backotter`, committed, unpushed, unreleased;
+  no version bumped):
+  - rustic_core @@CORE@@: `BackupOptions::add_files` (`AddFile`,
+    `PATH=FILE`), `ReadSource::added_file` (`LocalSource`'s), and
+    `archiver/add_files.rs`, which merges the added files into the walk
+    by path before the parent and the tree archiver see it.
+  - rustic @@RUSTIC@@: `backup --add-file PATH=FILE` (repeatable;
+    config `add-files`).  Its Cargo.lock still pins the released
+    rustic_core (0.14.0+backotter.4): it was tested with a path override
+    (`stick/prep-rustic-src.sh`), which isn't committed.
+  - restic @@RESTIC@@: `backup --add-file PATH=FILE` (repeatable),
+    `internal/archiver/add_files.go`, merged in `saveDir` and `saveTree`.
+  - Each fork's BACKOTTER.md lists it.
+- **bko:** `testvm/rescue/addfile-backup.sh` (POSIX sh), the backup off
+  Linux for reference, which `stage-backup.sh` now runs off Linux;
+  `addfile-test.py` proves it on Linux (`BKO_ADDFILE_ON_LINUX=1`, a
+  chroot in a private mount namespace), `addfile-recorded.txt` its run.
+  stick-config.md, step 2, sub-step 10 specs it.
+- **Defaults chosen** (each in one place: rustic_core's BACKOTTER.md for
+  the archivers, sub-step 10 for the backup):
+  - an added file keeps FILE's own mode, owner, times, extended
+    attributes and flags, as the Linux bind keeps them;
+  - a made directory is mode 0700 (Go's directory bit, as restic stores
+    one), with the uid, gid, user and group of the first FILE below it by
+    PATH, and that FILE's mtime as its mtime, atime and ctime;
+  - a directory the backup has keeps its own node;
+  - an added file is never taken from the parent snapshot: read every
+    backup, counted as new;
+  - an entry an exclude or a read error left out is no conflict, so a
+    root file system's own `/.bko-holt` is excluded and replaced;
+  - PATH is split from FILE at the first `=`, so PATH has no `=`;
+  - refused: a PATH the backup has, a non-directory on its way, a PATH
+    not strictly below the snapshot's path (after rustic's `--as-path`;
+    restic's targets), given twice or below another, a FILE that isn't a
+    regular file (no symlink followed); with stdin or a command's output;
+    on Windows; rustic-bko's `--ls`.  No snapshot is saved.
+- **Tested** (cinqcent and copland, 2026-12-07):
+  - rustic_core `cargo test -p rustic_core`: @@CORETESTS@@.
+  - rustic `cargo test`: @@RUSTICTESTS@@.
+  - restic `go test ./...`: @@RESTICTESTS@@.
+  - The round trip, `addfile-test.py`: @@ROUNDTRIP@@.
+- **Waits on a release round:** no rustic-bko or restic-bko release has
+  `--add-file`, so no image or holt-bin set does.  The round must: push
+  rustic_core's `backotter`, bump it to 0.14.0+backotter.5, and in
+  rustic run `cargo update -p rustic_core --precise SHA` (its Cargo.lock
+  pins the commit) and bump to 0.12.0+backotter.5; bump restic to
+  0.20.0+backotter.2 (go1.26.10 or later: NetBSD's AVX bug); build relN
+  of both for every platform, with their proofs; then the images and
+  their bins as the round does.
+- **Waits on the backup tool:** calling stage-backup.sh's or
+  addfile-backup.sh's equivalent (sub-step 10), keeping the system.json
+  and headers in a RAM file system the backup doesn't include, and the
+  read-back (step 3) off Linux.
+- **Spec problems:**
+  - A SUBPATH backup off Linux under restic-bko: restic-bko has no
+    `--as-path`.  Refused for now; new: open question 27.
+  - Off Linux a mount point that isn't backed up keeps the mounted file
+    system's root's node (mode, owner, times), not the directory under
+    it, which Linux's binds keep.  Only a bind could reach it.
+  - Off Linux a process the archiver leaves (an sftp backend's ssh)
+    isn't stopped: there is no namespace to sweep.
+  - Haiku's mount table (`df`) and the BSDs' and illumos' readers were
+    not run on those systems.
+- **Not run:** a guest off Linux (FreeBSD, NetBSD, OpenBSD, DragonFly,
+  illumos, Haiku); bko-holt's `snapshot-layout` and `luks-headers`
+  read-back of an `--add-file` snapshot (stage-test.py's reads are of the
+  same tree shape).
+
 ### What the review of open questions 18 and 19 changed
 
 Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: review fixes for oq18-19"):
@@ -4030,7 +4126,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     `no_system_json` is a problem screen, never the stick's copy.  Or
     forget the snapshot (its files are lost too).  Or nothing: the
     failure is said at backup time, and Disks says which copy it used.
-23. **The staging root off Linux** (from open question 14's build; answered: approved 2026-11-26 by the user, the recommendation; not built yet).  The
+23. **The staging root off Linux** (from open question 14's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, rustic_core @@CORE@@, rustic @@RUSTIC@@, restic @@RESTIC@@ on the forks' `backotter` branches (unpushed, unreleased) and "rescue, stick-config, holt-json: open question 23 built": "What open question 23 built").  The
     staging root needs a private mount namespace (`unshare -m`), and only
     Linux has one.  Open question 15 puts system.json in every machine's
     snapshot, so the BSDs, illumos and Haiku need a way too (their disks
@@ -4078,3 +4174,32 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     with only the target disks' device nodes and no host `/run`, a
     container, a VM), on which platforms, and what that costs the families
     that need the host's devices today.  Not started.
+26. **A wrong clock and the restore logs** (from open question 20's
+    review, 2026-12-07; open).  bko-rescue names each restore log by the
+    clock (`time::stamp_z`) and, after it copies one into the machine's
+    `restore-logs/`, `prune` keeps the 10 newest by name.  Under a dead
+    clock (2000-01-01) the new log sorts first.  With 10 logs already
+    there, `prune` removes the log it just wrote, and the end screen
+    still points at it: the log of a failed restore is lost.
+    *Recommended:* the same rule as reports: a log whose stamp isn't
+    later than every other log there removes none, and the end screen
+    says a clock looks wrong, with the latest stamp; the just-written
+    log is never removed.  Logs may then pass 10 until the far-off one is
+    copied off; each is at most 2 MiB, and `room_check` already takes the
+    size of each log in the folder (`Room.logs`).  Or keep today's build.
+27. **A SUBPATH backup off Linux with restic-bko** (from open question
+    23's build, 2026-12-07; open).  On Linux the staging root gives a
+    `SNAPSHOT:SUBPATH` backup P its own `paths` under both archivers
+    (stick-config.md, step 2, sub-step 9: restic-bko backs up S/P's
+    relative path from S).  Off Linux nothing is staged: rustic-bko gets
+    `--as-path P /`, but restic-bko has no `--as-path` (stock restic
+    hasn't either), and backing up `/` gives `paths` `["/"]` with the
+    tree at `/`, not P.  So `addfile-backup.sh` refuses a SUBPATH backup
+    under restic-bko off Linux.  Whether bko offers SUBPATH backups off
+    Linux at all is the backup tool's (not designed yet).
+    *Recommended:* refuse it for now, as built: a FreeBSD, NetBSD or
+    DragonFly machine whose archiver is restic-bko backs up whole, and a
+    SUBPATH backup there needs rustic-bko.  If the backup tool ever needs
+    it, give restic-bko `--as-path` as a fork patch (the tree built under
+    P and `paths` `["P"]`, as rustic's).  Or a patch that only renames
+    `paths`, which would leave the tree at `/`.

@@ -1946,8 +1946,9 @@ leaves the restore logs their room.
   the removal, and a sync of the folder.  Restore logs are saved as
   before.
 - A refusal keeps the report in RAM, and "Report saved" says why and to
-  copy the older reports in `backotter/reports` off the stick on another
-  computer, or, when there are none, files not needed.  When both
+  copy the other reports in `backotter/reports` off the stick on another
+  computer, or, when there are none, files not needed ("the older
+  reports" until open question 20 changed it).  When both
   reports were made and one couldn't be saved, the screen now says why
   too; both reasons when both failed for different ones.  A folder that
   can't be listed doesn't stop the save: it goes ahead unchecked, and
@@ -2073,6 +2074,23 @@ changed.
   so Snapshot shows the same.  The review fixes ("rescue, holt-json,
   stick-config: review fixes for oq14") changed nothing in bko-rescue
   either.
+
+## What the backup off Linux changed
+
+2026-12-07, holt-json.md's open question 23 (approved 2026-11-26 with its
+recommendation; built in both forks, unreleased): off Linux the backup
+tool stages nothing, and the archiver adds `/.bko-holt/system.json` and
+the headers itself (`--add-file PATH=FILE`; stick-config.md, "LUKS2
+headers in the backup", step 2, sub-step 10).  Nothing in bko-rescue
+changed.
+
+- The tree is the same shape as a staged one: the system's paths at the
+  top, `/.bko-holt` beside them, made mode 0700.  So `snapshot-layout`,
+  `luks-headers` and load's globs read it as they read a staged one.
+- A restic-bko backup made off Linux has `paths` `["/"]`, not the staging
+  path.  bko-rescue reads no `paths`, so Snapshot shows the same.
+- A mount point not backed up keeps the mounted file system's root's
+  mode, owner and times, not the directory under it (no bind off Linux).
 
 ## What the stick's reason for no layout changed
 

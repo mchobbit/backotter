@@ -4,9 +4,9 @@
   │ The report is on this stick, in its BACKOTTER partition:                 │  
   │   backotter/reports/bko-report-20261123-142630.txt                       │  
   │ A report on the stick is stamped 2099-01-01 00:00:00 UTC, later than     │  
-  │ this one (2026-11-23 14:26:30), so a clock looks wrong: this computer's, │  
-  │ or the one that saved that report.  So the older reports stayed.  Copy   │  
-  │ reports off the stick on another computer before it fills.               │  
+  │ this one (2026-11-23 14:26:30 UTC), so a clock looks wrong: this         │  
+  │ computer's, or the one that saved that report.  So the older reports     │  
+  │ stayed.  Copy reports off the stick on another computer before it fills. │  
   │                                                                          │  
   │ Plug the stick into another computer, open an issue at                   │  
   │   github.com/mchobbit/backotter/issues                                   │  
@@ -58,9 +58,9 @@ s 0;40
   | The report is on this stick, in its BACKOTTER partition:                 |  
   |   backotter/reports/bko-report-20261123-142630.txt                       |  
   | A report on the stick is stamped 2099-01-01 00:00:00 UTC, later than     |  
-  | this one (2026-11-23 14:26:30), so a clock looks wrong: this computer's, |  
-  | or the one that saved that report.  So the older reports stayed.  Copy   |  
-  | reports off the stick on another computer before it fills.               |  
+  | this one (2026-11-23 14:26:30 UTC), so a clock looks wrong: this         |  
+  | computer's, or the one that saved that report.  So the older reports     |  
+  | stayed.  Copy reports off the stick on another computer before it fills. |  
   |                                                                          |  
   | Plug the stick into another computer, open an issue at                   |  
   |   github.com/mchobbit/backotter/issues                                   |  

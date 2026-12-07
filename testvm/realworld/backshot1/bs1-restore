@@ -188,10 +188,21 @@ if [[ -n $FREEBSD ]]; then
     [[ $medium == /dev/* ]] || die "the stick's root isn't mounted from a disk ($(root_source))"
 else
 medium=$(findmnt -nro SOURCE /cdrom) || die "the live medium isn't mounted"
+# Run from RAM (casper toram, docs/design/rescue-ram.md R3): /cdrom is a
+# tmpfs; the stick is the live-media= partition, if it is still plugged in.
+if [[ $(findmnt -nro FSTYPE /cdrom) == tmpfs ]]; then
+    lm=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^live-media=//p' | head -n1)
+    if [[ -n $lm && -b $lm ]]; then medium=$(readlink -f "$lm"); else medium=; fi
 fi
+fi
+if [[ -z $FREEBSD && -z $medium ]]; then
+    stick=
+    say "running from RAM and the stick is unplugged: no stick to leave alone"
+else
 stick=$(disk_of "$medium")
 role=$(stick_role "$stick" "$disk" "$drive") || die "$role"
 [[ -z $role ]] || say "$role"
+fi
 # When the stick is the drive, the filters and the plan's checks below name
 # that one disk twice, which changes nothing.
 bystanders=
@@ -230,7 +241,7 @@ if [[ -n $FREEBSD ]]; then
     busy=$(bsd_busy "$disk")
     [[ -z $busy ]] || die "something on $disk is in use: ${busy//$'\n'/; }"
 elif lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q .; then die "something on $disk is mounted"; fi
-say "internal: $disk; backup drive: $drive; stick: $stick$([[ $stick != "$drive" ]] || echo " (the same disk)")"
+say "internal: $disk; backup drive: $drive; stick: ${stick:-unplugged (run from RAM)}$([[ -z $stick || $stick != "$drive" ]] || echo " (the same disk)")"
 run "$BIN/bko-holt" --version
 if [[ -n $FREEBSD ]]; then
     run gpart show -lp
@@ -270,7 +281,7 @@ rc=$?
 tee -a "$LOG" <"$ATTEMPT/plan.txt"
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
 if [[ -n $FREEBSD || $ONLY_DISK == no ]]; then
-    for d in "$drive" "$stick"; do
+    for d in "$drive" ${stick:+"$stick"}; do
         ! grep -qE "/dev/$d([^a-z0-9]|$)" "$ATTEMPT/plan.txt" || die "the plan touches /dev/$d; nothing has been erased"
     done
 else
@@ -278,7 +289,7 @@ else
     # plan maps to ("# ... -> /dev/X") or a command names.
     # Not the plan's other comments: under --only-disk its notes list the
     # disks it leaves alone, the drive and the stick among them.
-    for d in "$drive" "$stick" $bystanders; do
+    for d in "$drive" ${stick:+"$stick"} $bystanders; do
         ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
             die "the plan touches /dev/$d; nothing has been erased"
     done

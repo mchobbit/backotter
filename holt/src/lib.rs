@@ -39,6 +39,7 @@ pub mod recovery;
 pub mod recoverycmd;
 pub mod redact;
 pub mod report;
+pub mod rolog;
 #[cfg(test)]
 mod scenarios;
 pub mod snapcore;

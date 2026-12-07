@@ -536,6 +536,20 @@ fn snapcore_guest() {
         s(&bs[3], &["mount", "options"]),
         "ro,noload,nodev,nosuid,noexec"
     );
+    // ext4 ones with `bko-holt ro-mount` (asking the journal when a backup
+    // mounts them offline); the vfat seed without.
+    assert_eq!(
+        arr(&bs[3], &["mount", "command"]),
+        &[
+            "bko-holt",
+            "ro-mount",
+            "/dev/disk/by-uuid/0aa850ad-0ffb-41a5-ba7a-9479f0fb1d79",
+            "/run/mnt/data"
+        ]
+        .map(Value::from)
+        .to_vec()
+    );
+    assert!(bs[0].at(&["mount", "command"]).is_none(), "{:?}", bs[0]);
     assert!(
         v.at(&["storage", "physical_root"])
             .is_some_and(Value::is_null)

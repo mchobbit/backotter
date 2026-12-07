@@ -767,6 +767,36 @@ class TestTree(unittest.TestCase):
             f"-t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec /dev/mapper/vos--root-root--a {self.ro}/part-future"])
         self.assertTrue((self.ro / "boot" / "init").is_dir())
 
+    def test_mount_hints_command(self):
+        # A hint with a command (bko-holt ro-mount DEVICE PATH, since the
+        # rolog change): run with $BIN/bko-holt, its last word our mount
+        # point; one without is mounted with its options as before.
+        d = corpus()
+        for x in d["storage"]["backup_sources"]:
+            m = x.get("mount")
+            if x.get("from") is None and m and m.get("fstype") == "btrfs":
+                m["command"] = ["bko-holt", "ro-mount", m["device"], x["path"]]
+        self.layout.write_text(json.dumps(d))
+        hb = self.t / "hb"
+        hb.mkdir()
+        exe(hb / "bko-holt", f'#!/bin/sh\necho "bko-holt $*" >>"{self.log}"\n')
+        r = self.sh(f'BIN="{hb}"\nmount_hints vda "{self.layout}"; echo done')
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "done", r.stdout + r.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"-t ext4 -o ro,noload,nodev,nosuid,noexec /dev/mapper/vos--root-init {self.ro}/boot/init",
+            f"bko-holt ro-mount /dev/mapper/vos--root-root--a {self.ro}/part-future"])
+        self.assertTrue((self.ro / "part-future").is_dir())
+        # A command it can't run: a stop, nothing mounted.
+        self.log.unlink()
+        for x in d["storage"]["backup_sources"]:
+            if (x.get("mount") or {}).get("command"):
+                x["mount"]["command"] = ["sh", "-c", "x", x["path"]]
+        self.layout.write_text(json.dumps(d))
+        r = self.sh(f'BIN="{hb}"\nmount_hints vda "{self.layout}"; echo done')
+        self.assertIn("DIE: can't read the mount hints", r.stdout)
+        self.assertIn("a mount command this script cannot run", r.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_mount_hints_only_on_the_disk(self):
         r = self.sh(f'mount_hints vda "{self.layout}"; echo done', on_disk='[[ $1 != *root--a ]]')
         self.assertIn("done", r.stdout, r.stderr)

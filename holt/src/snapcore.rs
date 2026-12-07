@@ -350,7 +350,7 @@ pub struct Dump {
     pub refusals: Vec<String>,
 }
 
-const SOURCE_NOTE: &str = "Ubuntu Core: snap-bootstrap's run-mode mount point, the backup tree's path; back up one file system (the snaps loop-mounted inside ubuntu-data are its .snap files). Offline, mount it read-only here as `mount` says";
+const SOURCE_NOTE: &str = "Ubuntu Core: snap-bootstrap's run-mode mount point, the backup tree's path; back up one file system (the snaps loop-mounted inside ubuntu-data are its .snap files). Offline, mount it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for an ext4: the options alone read stale files if it wasn't cleanly unmounted)";
 const LUKS_NOTE: &str = " (its LUKS2 volume first: `bko-holt recovery-key-file` makes the recovery key's key file for `cryptsetup open --key-file`)";
 
 /// The four roles' partitions among the dump's disks (and the dm devices
@@ -599,10 +599,10 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
                 source: node,
                 subvol: None,
                 mount: Some(MountHint {
+                    command: crate::rolog::hint_command(&fstype, &hint_dev, r.at),
                     device: hint_dev,
                     fstype: fstype.clone(),
                     options: crate::abroot::ro_options(&fstype),
-                    command: None,
                 }),
                 note: Some(format!(
                     "{SOURCE_NOTE}{}",

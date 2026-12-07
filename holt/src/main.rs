@@ -201,6 +201,10 @@ fn main() -> ExitCode {
         // Nor here: a backup's read-only mount of an XFS that isn't mounted
         // (a dump's mount hint names it; README.md).  It writes no disk.
         Some("xfs-mount") => ExitCode::from(bko_holt::xfslog::main(&args[1..])),
+        // Nor here: a backup's read-only mount of an XFS, ext3, ext4 or
+        // btrfs that isn't mounted (a dump's mount hint names it; README.md).
+        // It writes no disk.
+        Some("ro-mount") => ExitCode::from(bko_holt::rolog::main(&args[1..])),
         Some("-h" | "--help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS

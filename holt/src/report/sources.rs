@@ -34,10 +34,15 @@ pub struct MountHint {
     pub device: String,
     pub fstype: String,
     pub options: String,
-    /// The whole command (`bko-holt zfs-mount -r DATASET PATH`), where the
-    /// system's mount won't do it: an illumos boot environment's dataset
-    /// whose mountpoint isn't `legacy` (`crate::load::zfsmount`).  In the
-    /// JSON only when set.
+    /// The whole command, where the system's mount won't do it: `bko-holt
+    /// zfs-mount -r DATASET PATH` for an illumos boot environment's dataset
+    /// whose mountpoint isn't `legacy` (`crate::load::zfsmount`); `bko-holt
+    /// ro-mount DEVICE PATH` for an XFS, ext3, ext4 or btrfs, whose
+    /// `options` (no log replay) read stale files if it wasn't cleanly
+    /// unmounted (`crate::rolog`); `bko-holt xfs-mount DEVICE PATH` for an
+    /// offline Tiny Hat's XFS (`crate::xfslog`).  Its last word is always
+    /// the mount point: a backup that mounts elsewhere puts its own there.
+    /// In the JSON only when set.
     pub command: Option<Vec<String>>,
 }
 

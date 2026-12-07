@@ -95,6 +95,26 @@ Haiku; Redox and Sculpt OS from Linux):
   wasn't clean (THDATA, which Tiny Hat never unmounts cleanly); `dump
   --disk` reads such an XFS the same way, and refuses (`xfs_log`) when it
   can't.
+- `bko-holt ro-mount [-t TYPE] DEVICE DIR` (Linux; `src/rolog.rs`) is
+  the same read-only mount for an XFS, ext3, ext4 or btrfs (TYPE: blkid's
+  unless given), so that what is read is its current state and nothing is
+  written to DEVICE: one cleanly unmounted (`xfs_logprint -t`; `dumpe2fs
+  -h` without `needs_recovery`, `orphan_present` or orphans; `btrfs
+  inspect-internal dump-super`'s `log_root` 0) with the options that replay
+  nothing (`norecovery,nouuid`, `noload`, `rescue=nologreplay`); any other
+  from a throwaway device-mapper snapshot of DEVICE where the kernel
+  replays the log; one the kernel has mounted already, from that.  `umount
+  DIR` takes the snapshot away too.  With no snapshot to be had (no
+  dmsetup, losetup or dm-snapshot; a btrfs over several devices or of
+  unknown devices; an ext journal on another device) it refuses (exit 1).
+  A dump's `backup_sources` hint names it for every such filesystem a
+  backup mounts itself (`ABRoot`'s init LV and other root, SteamOS's other
+  slot, Ubuntu Core's partitions), beside the clean-log `options`, as the
+  state may change between dump and backup; its last word is the mount
+  point, which a backup mounting elsewhere replaces with its own.  dump's
+  own mounts of those filesystems go the same way, and leave one unread
+  with a warning coded `fs_log` (the section's `warning_codes`) when no
+  snapshot can be had.
 
 ```
 sudo bko-holt dump > layout.json

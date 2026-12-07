@@ -382,12 +382,29 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
     t
 }
 
-/// What btrfs, compsize, du, systemctl and mount answer.
+/// What btrfs, compsize, du, systemctl and mount answer; the other slot's
+/// rootfs and var cleanly unmounted (btrfs's dump-super, dumpe2fs).
 pub(super) fn steamos_runner(st: Steam) -> FakeRunner {
+    let o = 1 - st.booted();
+    steamos_runner_logs(
+        st,
+        &crate::rolog::samples::btrfs(st.fsid(o), 0, 1),
+        crate::rolog::samples::EXT_CLEAN,
+    )
+}
+
+/// `steamos_runner`, with what btrfs's dump-super says of the other slot's
+/// rootfs (ROOTFS) and dumpe2fs of its var (VAR).
+pub(super) fn steamos_runner_logs(st: Steam, rootfs: &str, var: &str) -> FakeRunner {
     let b = st.booted();
     let o = 1 - b;
     let total = "Processed 41234 files, 39012 regular extents (39500 refs), 18000 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       46%      1649267441   3584327680   3600000000  \nzstd        39%      1249267441   3184327680   3200000000  \n";
     let mut r = FakeRunner::default()
+        .with(
+            &format!("btrfs inspect-internal dump-super /dev/vda{}", 4 + o),
+            rootfs,
+        )
+        .with(&format!("dumpe2fs -h /dev/vda{}", 6 + o), var)
         .with("btrfs subvolume list -a -p -u -q /", "")
         .with("btrfs subvolume list -a -r /", "")
         .with("btrfs subvolume get-default /", "ID 5 (FS_TREE)\n");
@@ -474,12 +491,17 @@ impl Runner for SysfsMounts {
 
 /// The dump of the install ST, and its warnings.
 pub(super) fn steamos_dump(st: Steam) -> (Value, Vec<String>) {
+    steamos_dump_with(st, steamos_runner(st))
+}
+
+/// `steamos_dump`, with the runner R.
+fn steamos_dump_with(st: Steam, r: FakeRunner) -> (Value, Vec<String>) {
     let t = steamos_tree(st);
     let o = 1 - st.booted();
     let sys = Sys::new(
         t.root(),
         Box::new(SysfsMounts {
-            inner: steamos_runner(st),
+            inner: r,
             at: format!("{MNT}rootfs-{}", SLOT[o]),
             sysfs: (!st.equal_fsids).then(|| t.p(&format!("/sys/fs/btrfs/{}", st.fsid(o)))),
         }),
@@ -640,7 +662,30 @@ fn steamos_fresh_install() {
             format!("/dev/disk/by-partlabel/{label}")
         );
         assert_eq!(s(x, &["mount", "options"]), opts);
+        // The btrfs and the ext4 with `bko-holt ro-mount`, which asks
+        // their logs when the backup mounts; the vfat without.
+        let cmd = x.at(&["mount", "command"]);
+        if label == "efi-B" {
+            assert!(cmd.is_none(), "{x:?}");
+        } else {
+            assert_eq!(
+                cmd.and_then(Value::as_array).cloned().unwrap_or_default(),
+                [
+                    "bko-holt".to_string(),
+                    "ro-mount".into(),
+                    format!("/dev/disk/by-partlabel/{label}"),
+                    p.into()
+                ]
+                .map(Value::from)
+                .to_vec()
+            );
+        }
     }
+    assert!(
+        arr(&v, &["boot", "steamos", "warning_codes"]).is_empty(),
+        "{:?}",
+        v.at(&["boot", "steamos", "warnings"])
+    );
     // The other slot's kernel, at the tree's path.
     let ks = arr(&v, &["boot", "kernels", "installed"]);
     assert!(
@@ -669,6 +714,83 @@ fn steamos_fresh_install() {
     assert_eq!(fa.at(&["top_level", "readonly"]), Some(&Value::Bool(true)));
     // The pacman database inside the image.
     assert_eq!(s(&v, &["boot", "packages", "grub"]), "2:2.12-holo1");
+}
+
+/// The other slot not cleanly unmounted (a hard power-off mid-update):
+/// rootfs-B's log tree is replayed into a throwaway snapshot, never into
+/// rootfs-B; var-B's journal needs recovery, but its journal is on another
+/// device, which a replay would write: not mounted, not read, a warning
+/// coded `fs_log` in boot.steamos; both still in `backup_sources` with
+/// `bko-holt ro-mount`.
+#[test]
+fn steamos_other_slot_not_cleanly_unmounted() {
+    let st = Steam::default();
+    let r = steamos_runner_logs(
+        st,
+        &crate::rolog::samples::btrfs(st.fsid(1), 30_490_624, 1),
+        &format!(
+            "{}Journal device:\t0x0803\n",
+            crate::rolog::samples::EXT_DIRTY
+        ),
+    );
+    let name = format!("bko-holt-{}-steamos-rootfs-B", std::process::id());
+    let at = format!("{MNT}rootfs-B");
+    let r = r
+        .with("blockdev --getsz /dev/vda5", "16384\n")
+        .with(
+            &format!("losetup --find --show /run/bko-holt/{name}.cow"),
+            "/dev/loop7\n",
+        )
+        .with(
+            &format!("dmsetup create {name} --table 0 16384 snapshot /dev/vda5 /dev/loop7 N 8"),
+            "",
+        )
+        .with("losetup -d /dev/loop7", "")
+        .with(
+            &format!("mount -t btrfs -o ro,nodev,nosuid,noexec /dev/mapper/{name} {at}"),
+            "",
+        )
+        .with(&format!("dmsetup remove --deferred {name}"), "");
+    let calls = r.calls.clone();
+    let (v, w) = steamos_dump_with(st, r);
+    let b = arr(&v, &["boot", "steamos", "slots"])
+        .iter()
+        .find(|x| s(x, &["slot"]) == "B")
+        .unwrap();
+    assert_eq!(b.at(&["read", "rootfs"]), Some(&Value::Bool(true)));
+    assert_eq!(b.at(&["read", "var"]), Some(&Value::Bool(false)));
+    assert_eq!(b.at(&["read", "efi"]), Some(&Value::Bool(true)));
+    assert_eq!(
+        arr(&v, &["boot", "steamos", "warning_codes"]),
+        &vec![Value::from("fs_log")]
+    );
+    let text = s(&v, &["boot", "steamos", "warnings", "0"]);
+    assert!(
+        text.starts_with(
+            "SteamOS: var-B (vda7): /dev/vda7: its journal (or orphan list) needs recovery"
+        ) && text.contains("its journal is on another device")
+            && text.contains("it isn't read"),
+        "{text}"
+    );
+    assert_eq!(w, vec![text.to_string()]);
+    let calls = calls.borrow();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("mount")
+                && (c.contains("/dev/vda5 ") || c.contains("/dev/vda7 "))),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("dmsetup create"))
+            .count(),
+        1
+    );
+    for p in ["/var/mnt", "/var/mnt/var"] {
+        assert_eq!(s(source(&v, p), &["mount", "command", "1"]), "ro-mount");
+    }
 }
 
 /// After the update, B booted: B's own fsid, kernel and variant; A at /var/mnt.

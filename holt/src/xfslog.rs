@@ -206,18 +206,25 @@ fn plain_dir(dir: &str) -> Option<String> {
 
 /// The command's arguments: DEVICE and DIR.
 fn parse_args(args: &[String]) -> Result<(String, String), String> {
+    device_and_dir(args, USAGE)
+}
+
+/// ARGS as DEVICE and DIR (a device under /dev, a mount point), or why
+/// not, ending with USAGE: `xfs-mount`'s and `ro-mount`'s
+/// (`crate::rolog`).
+pub(crate) fn device_and_dir(args: &[String], usage: &str) -> Result<(String, String), String> {
     let [dev, dir] = args else {
-        return Err(USAGE.to_string());
+        return Err(usage.to_string());
     };
     if args.iter().any(|a| a.contains('\0')) {
-        return Err(format!("a NUL in an argument\n{USAGE}"));
+        return Err(format!("a NUL in an argument\n{usage}"));
     }
     if !dev.starts_with("/dev/") || dev.len() == "/dev/".len() {
-        return Err(format!("{dev:?} isn't a device (/dev/...)\n{USAGE}"));
+        return Err(format!("{dev:?} isn't a device (/dev/...)\n{usage}"));
     }
     let dir = plain_dir(dir).ok_or_else(|| {
         format!(
-            "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{USAGE}"
+            "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{usage}"
         )
     })?;
     Ok((dev.clone(), dir))

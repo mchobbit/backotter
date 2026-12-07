@@ -1537,6 +1537,12 @@ const VANILLA_INIT: &str = "20111213-1415-1617-1819-1a1b1c1d1e1f";
 /// there).  `B_USED`: vos-b filled by an `abroot upgrade` (its kernel and
 /// an upgrade's abroot.cfg in init/vos-b), else a fresh install's empty B.
 fn vanilla_tree(b_used: bool) -> Tree {
+    vanilla_tree_b(b_used, false)
+}
+
+/// `vanilla_tree`, vos-b an XFS when `B_XFS` (a root no `ABRoot` makes, but
+/// what dump's mount of an XFS it doesn't have looks like).
+fn vanilla_tree_b(b_used: bool, b_xfs: bool) -> Tree {
     use crate::efi::GLOBAL;
     let t = Tree::new("scn-vanilla");
     let mut img = vec![0u8; 80 * MIB];
@@ -1608,6 +1614,9 @@ fn vanilla_tree(b_used: bool) -> Tree {
     let mut root_b = root_a.clone();
     root_b[0x10020] = 0xc0;
     root_b[0x1012b..0x10130].copy_from_slice(b"vos-b");
+    if b_xfs {
+        root_b = crate::probe::xfs::sample::image("vos-b");
+    }
     let mut var = btrfs::sample::image("vos-var", 0x1 | 0x2 | 0x40 | 0x100 | 0x200);
     var[0x10020] = 0xd0;
     let lv = |id: &str| format!("LVM-{THIN_VG}{id}aaaabbbbccccddddeeeeffffff");
@@ -1769,9 +1778,24 @@ fn vanilla_tree(b_used: bool) -> Tree {
 }
 
 /// What btrfs answers for / and /var (no subvolumes), and the read-only
-/// mounts dump makes of the init LV and vos-b.
+/// mounts dump makes of the init LV and vos-b, both cleanly unmounted
+/// (dumpe2fs, btrfs's dump-super).
 fn vanilla_runner() -> FakeRunner {
-    let mut r = FakeRunner::default();
+    vanilla_runner_logs(
+        crate::rolog::samples::EXT_CLEAN,
+        &crate::rolog::samples::btrfs(VANILLA_B, 0, 1),
+    )
+}
+
+/// `vanilla_runner`, with what dumpe2fs says of the init LV (INIT) and
+/// btrfs's dump-super of vos-b (B).
+fn vanilla_runner_logs(init: &str, b: &str) -> FakeRunner {
+    let mut r = FakeRunner::default()
+        .with("dumpe2fs -h /dev/mapper/vos--root-init", init)
+        .with(
+            "btrfs inspect-internal dump-super /dev/mapper/vos--root-root--b",
+            b,
+        );
     for m in ["/", "/var"] {
         r = r
             .with(&format!("btrfs subvolume list -a -p -u -q {m}"), "")
@@ -1963,7 +1987,20 @@ fn vanilla_guest() {
             (node, ty, o)
         );
         assert!(s(&bs[i], &["note"]).starts_with("not mounted on the running system"));
+        // And `bko-holt ro-mount`, which asks the log again when the
+        // backup mounts it there.
+        assert_eq!(
+            arr(&bs[i], &["mount", "command"]),
+            &["bko-holt", "ro-mount", node, s(&bs[i], &["path"])]
+                .map(Value::from)
+                .to_vec()
+        );
     }
+    assert!(
+        arr(&v, &["boot", "abroot", "warning_codes"]).is_empty(),
+        "{:?}",
+        v.at(&["boot", "abroot", "warnings"])
+    );
     assert!(bs[5].get("mount").is_none() && s(&bs[5], &["from"]) == "/var");
 
     let b = vanilla_plan(&v, &[]);
@@ -2209,6 +2246,221 @@ fn vanilla_future_root_btrfs_profiles() {
             .unwrap_or_else(|| panic!("{end}: {fmt}"));
         assert!(l.contains(" -d single -m dup "), "{l}");
     }
+}
+
+/// The snapshot calls of a dump's mount of DEV at `/run/bko-holt/TAG`,
+/// mounted as TY with OPTS: and the snapshot's name.
+fn snapshot_calls(
+    r: FakeRunner,
+    dev: &str,
+    tag: &str,
+    ty: &str,
+    opts: &str,
+) -> (FakeRunner, String) {
+    let name = format!("bko-holt-{}-{tag}", std::process::id());
+    let at = format!("/run/bko-holt/{tag}");
+    let r = r
+        .with(&format!("blockdev --getsz {dev}"), "16384\n")
+        .with(
+            &format!("losetup --find --show /run/bko-holt/{name}.cow"),
+            "/dev/loop7\n",
+        )
+        .with(
+            &format!("dmsetup create {name} --table 0 16384 snapshot {dev} /dev/loop7 N 8"),
+            "",
+        )
+        .with("losetup -d /dev/loop7", "")
+        .with(
+            &format!("mount -t {ty} -o {opts} /dev/mapper/{name} {at}"),
+            "",
+        )
+        .with(&format!("dmsetup remove --deferred {name}"), "")
+        .with(&format!("umount {at}"), "");
+    (r, name)
+}
+
+/// vos-b (the future root) wasn't cleanly unmounted (a log tree in its
+/// btrfs superblock): dump reads it through a throwaway snapshot where the
+/// kernel replays the log, never mounting vos-b itself, the snapshot let go
+/// with the umount; read as ever, no warning; its hint as ever.
+#[test]
+fn vanilla_dirty_future_root_replayed() {
+    let r = vanilla_runner_logs(
+        crate::rolog::samples::EXT_CLEAN,
+        &crate::rolog::samples::btrfs(VANILLA_B, 30_490_624, 1),
+    );
+    let (r, name) = snapshot_calls(
+        r,
+        "/dev/mapper/vos--root-root--b",
+        "abroot-vos-b",
+        "btrfs",
+        "ro,nodev,nosuid,noexec",
+    );
+    let calls = r.calls.clone();
+    let v = run(&vanilla_tree(true), true, r);
+    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+    let rb = v.at(&["boot", "abroot", "roots", "1"]).unwrap();
+    assert_eq!(rb.get("read"), Some(&Value::Bool(true)));
+    assert!(s(rb, &["abimage", "digest"]).starts_with("sha256:b2b2"));
+    let calls = calls.borrow();
+    let at = |p: &str| {
+        calls
+            .iter()
+            .position(|c| c.starts_with(p))
+            .unwrap_or_else(|| panic!("{p}: {calls:?}"))
+    };
+    assert!(
+        at("btrfs inspect-internal dump-super /dev/mapper/vos--root-root--b")
+            < at("dmsetup create")
+    );
+    assert!(
+        at("dmsetup create")
+            < at(&format!(
+                "mount -t btrfs -o ro,nodev,nosuid,noexec /dev/mapper/{name}"
+            ))
+    );
+    assert!(
+        at(&format!("dmsetup remove --deferred {name}")) < at("umount /run/bko-holt/abroot-vos-b")
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("mount") && c.contains("/dev/mapper/vos--root-root--b")),
+        "{calls:?}"
+    );
+    // The init LV was clean: mounted itself, no replay.
+    assert!(calls.iter().any(|c| c
+        == "mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/mapper/vos--root-init /run/bko-holt/abroot-vos-init"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("dmsetup create"))
+            .count(),
+        1
+    );
+    let bs = arr(&v, &["storage", "backup_sources"]);
+    assert_eq!(s(&bs[4], &["path"]), "/part-future");
+    assert_eq!(
+        s(&bs[4], &["mount", "options"]),
+        "ro,rescue=nologreplay,nodev,nosuid,noexec"
+    );
+    assert_eq!(s(&bs[4], &["mount", "command", "1"]), "ro-mount");
+}
+
+/// An XFS future root (no `ABRoot` makes one) whose log is dirty: read
+/// through a snapshot mounted `ro,nouuid` (the kernel replays the log
+/// there), never `ro` on vos-b itself, which would replay into it.  Its
+/// hint: `norecovery`, and `bko-holt ro-mount`.
+#[test]
+fn vanilla_dirty_xfs_future_root() {
+    let r = vanilla_runner().with(
+        "xfs_logprint -t /dev/mapper/vos--root-root--b",
+        "    log tail: 26 head: 58 state: <DIRTY>\n",
+    );
+    let (r, _) = snapshot_calls(
+        r,
+        "/dev/mapper/vos--root-root--b",
+        "abroot-vos-b",
+        "xfs",
+        "ro,nouuid,nodev,nosuid,noexec",
+    );
+    let calls = r.calls.clone();
+    let v = run(&vanilla_tree_b(true, true), true, r);
+    let rb = v.at(&["boot", "abroot", "roots", "1"]).unwrap();
+    assert_eq!(s(rb, &["fstype"]), "xfs", "{rb:?}");
+    assert_eq!(
+        rb.get("read"),
+        Some(&Value::Bool(true)),
+        "{:?}",
+        v.get("warnings")
+    );
+    assert!(
+        arr(&v, &["boot", "abroot", "warning_codes"]).is_empty(),
+        "{:?}",
+        v.at(&["boot", "abroot", "warnings"])
+    );
+    let calls = calls.borrow();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "xfs_logprint -t /dev/mapper/vos--root-root--b")
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("mount") && c.contains("/dev/mapper/vos--root-root--b")),
+        "{calls:?}"
+    );
+    let fb = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .find(|b| s(b, &["path"]) == "/part-future")
+        .unwrap();
+    assert_eq!(
+        (s(fb, &["mount", "fstype"]), s(fb, &["mount", "options"])),
+        ("xfs", "ro,norecovery,nouuid,nodev,nosuid,noexec")
+    );
+    assert_eq!(
+        arr(fb, &["mount", "command"]),
+        &[
+            "bko-holt",
+            "ro-mount",
+            "/dev/mapper/vos--root-root--b",
+            "/part-future"
+        ]
+        .map(Value::from)
+        .to_vec()
+    );
+}
+
+/// Both the init LV and vos-b dirty, and no snapshot to be had (no
+/// dmsetup): neither mounted nor read, each a warning coded `fs_log` in
+/// `boot.abroot` (and in the dump's warnings); both still in
+/// `backup_sources`.
+#[test]
+fn vanilla_dirty_without_dm_is_not_read() {
+    let r = vanilla_runner_logs(
+        crate::rolog::samples::EXT_DIRTY,
+        &crate::rolog::samples::btrfs(VANILLA_B, 30_490_624, 1),
+    )
+    .without("dmsetup");
+    let calls = r.calls.clone();
+    let v = run(&vanilla_tree(true), true, r);
+    let a = v.at(&["boot", "abroot"]).unwrap();
+    assert_eq!(a.at(&["init", "read"]), Some(&Value::Bool(false)));
+    assert_eq!(a.at(&["roots", "1", "read"]), Some(&Value::Bool(false)));
+    assert_eq!(
+        arr(a, &["warning_codes"]),
+        &vec![Value::from("fs_log"), Value::from("fs_log")]
+    );
+    let warns = arr(&v, &["warnings"]);
+    for (i, start) in [
+        "ABRoot: vos-init (dm-0): /dev/mapper/vos--root-init: its journal (or orphan list) needs recovery",
+        "ABRoot: vos-b (dm-5): /dev/mapper/vos--root-root--b: its log tree needs replaying",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = s(a, &["warnings", &i.to_string()]);
+        assert!(
+            text.starts_with(start) && text.contains("no dmsetup") && text.contains("it isn't read"),
+            "{text}"
+        );
+        assert!(
+            warns.iter().any(|x| x.as_str() == Some(text)),
+            "{warns:?}"
+        );
+    }
+    assert!(
+        !calls.borrow().iter().any(|c| c.starts_with("mount")
+            && (c.contains("vos--root-init") || c.contains("vos--root-root--b"))),
+        "{:?}",
+        calls.borrow()
+    );
+    let paths: Vec<&str> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|b| s(b, &["path"]))
+        .collect();
+    assert!(paths.contains(&"/boot/init") && paths.contains(&"/part-future"));
 }
 
 /// A fresh install: vos-b formatted but empty, init/vos-b empty.  The dump

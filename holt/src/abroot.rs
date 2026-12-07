@@ -33,19 +33,45 @@ pub(crate) const LOCK: &str = "/run/abroot/operation.lock";
 /// backup tree has them.
 pub(crate) const INIT_AT: &str = "/boot/init";
 pub(crate) const FUTURE_AT: &str = "/part-future";
-/// The options of dump's read-only mounts of a filesystem of type TY, and
-/// of those `backup_sources` asks a backup to make: `ro` alone still replays
-/// a dirty ext4 journal or a btrfs log tree (a write to the source disk
-/// after an unclean shutdown), so ext3/ext4 get `noload` and btrfs
-/// `rescue=nologreplay` (the bare `nologreplay` is its deprecated alias;
-/// both need `ro`; Linux 5.9 and later).  Other types: plain ro.
+/// The options of a read-only mount of a filesystem of type TY that
+/// replays no log (`crate::rolog::clean_options`): ext3/ext4 `noload`,
+/// btrfs `rescue=nologreplay`, XFS `norecovery,nouuid`; other types plain
+/// ro.  They never write the source disk (`ro` alone replays a dirty log
+/// into it), but on a filesystem that wasn't cleanly unmounted they read
+/// stale state, leaving out what is only in the log: so they are right for
+/// a clean log only.  dump's own mounts ask the log first and replay a
+/// dirty one into a throwaway snapshot (`crate::rolog::with_ro_mount`);
+/// `backup_sources` gives these options with `bko-holt ro-mount`, which
+/// does the same when the backup mounts (`crate::rolog::hint_command`).
 pub(crate) fn ro_options(ty: &str) -> String {
-    let extra = match ty {
-        "ext4" | "ext3" => "noload,",
-        "btrfs" => "rescue=nologreplay,",
-        _ => "",
-    };
-    format!("ro,{extra}nodev,nosuid,noexec")
+    crate::rolog::clean_options(ty).to_string()
+}
+
+/// Warnings of a section (boot.abroot, boot.steamos) with their codes
+/// (`warnings` and `warning_codes`, in the same order), as boot.tinyhat
+/// has: today only `crate::rolog::FS_LOG`.
+#[derive(Default)]
+pub(crate) struct Coded(std::cell::RefCell<Vec<(&'static str, String)>>);
+
+impl Coded {
+    /// MSG, coded CODE: in the dump's warnings and the section's.
+    pub(crate) fn warn(&self, sys: &Sys, code: &'static str, msg: String) {
+        sys.warn(msg.clone());
+        let mut v = self.0.borrow_mut();
+        if !v.iter().any(|(_, m)| *m == msg) {
+            v.push((code, msg));
+        }
+    }
+
+    /// The section's `warnings`.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.0.borrow().iter().map(|(_, m)| m.clone()).collect()
+    }
+
+    /// The section's `warning_codes`, in the same order.
+    pub(crate) fn codes(&self) -> Vec<&'static str> {
+        self.0.borrow().iter().map(|(c, _)| *c).collect()
+    }
 }
 
 /// The merged abroot.json, keys as written, the later file's last.
@@ -308,13 +334,21 @@ pub(crate) struct Dump {
 
 /// The note for the `/` entry of `backup_sources`.
 const ROOT_NOTE: &str = "ABRoot's present root: its /etc is an overlay (upper /var/lib/abroot/etc/LABEL), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
-const HINT_NOTE: &str = "not mounted on the running system: a backup mounts it read-only here as `mount` says, reads it, and unmounts it";
+const HINT_NOTE: &str = "not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for an XFS, ext3, ext4 or btrfs: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
 
 /// F(BASE) with FS readable at BASE: where the running system mounts it,
 /// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
-/// upgrade is running), removed after.  None when it can't be read (not
-/// root, or the mount failed: said).
-fn with_mounted<R>(sys: &Sys, fs: &Fs, may_mount: bool, f: impl FnOnce(&str) -> R) -> Option<R> {
+/// upgrade is running), removed after, which reads its current state and
+/// writes nothing (`crate::rolog`).  None when it can't be read (not root,
+/// or the mount failed: said; its log needs a replay and no snapshot can
+/// take it: said in SAID, coded `fs_log`).
+fn with_mounted<R>(
+    sys: &Sys,
+    fs: &Fs,
+    may_mount: bool,
+    said: &Coded,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
     if let Some(m) = &fs.mounted_at {
         return Some(f(m));
     }
@@ -337,7 +371,14 @@ fn with_mounted<R>(sys: &Sys, fs: &Fs, may_mount: bool, f: impl FnOnce(&str) -> 
             fs.label
         ),
     };
-    sys.with_ro_mount(&ty, &ro_options(&ty), &fs.node(), &at, &words, f)
+    crate::rolog::with_ro_mount(sys, &ty, &fs.node(), &fs.dev, &at, &words, f).unwrap_or_else(|e| {
+        said.warn(
+            sys,
+            crate::rolog::FS_LOG,
+            format!("ABRoot: {} ({}): {e}", fs.label, fs.dev),
+        );
+        None
+    })
 }
 
 /// What `init/LABEL/` holds, read at BASE (init's mount): its files, the
@@ -466,8 +507,9 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
     // init: both roots' directories, from one read.
     let mut init_dirs: Vec<(String, Value, Vec<(String, Option<u64>, Option<u64>, bool)>)> =
         Vec::new();
+    let said = Coded::default();
     let init_read = init.and_then(|f| {
-        with_mounted(sys, f, !locked, |base| {
+        with_mounted(sys, f, !locked, &said, |base| {
             for l in &labels {
                 let (v, k) = init_dir(sys, base, l);
                 init_dirs.push((l.clone(), v, k));
@@ -484,7 +526,7 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
         // (A btrfs root mounted by dump itself: its allocation profiles too,
         // read from sysfs while the mount is there.)
         let state = fs.and_then(|f| {
-            with_mounted(sys, f, !locked, |base| {
+            with_mounted(sys, f, !locked, &said, |base| {
                 let alloc = if f.mounted_at.is_none() && f.fstype.as_deref() == Some("btrfs") {
                     f.uuid.as_deref().and_then(|u| {
                         crate::report::btrfs_allocation(sys, u).map(|v| (u.to_string(), v))
@@ -588,6 +630,8 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
         .set("operation_lock", locked)
         // Whether dump left its own read-only mounts out (the lock).
         .set("mounts_skipped", locked)
+        .set("warnings", said.warnings())
+        .set("warning_codes", said.codes())
         .build();
 
     // backup_sources: init and the future root where ABRoot mounts them,
@@ -604,7 +648,7 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
             device: f.node(),
             fstype: f.fstype.clone().unwrap_or_default(),
             options: ro_options(f.fstype.as_deref().unwrap_or("")),
-            command: None,
+            command: crate::rolog::hint_command(f.fstype.as_deref().unwrap_or(""), &f.node(), path),
         }),
         note: Some(HINT_NOTE.to_string()),
     };
@@ -768,7 +812,11 @@ mod tests {
             ro_options("btrfs"),
             "ro,rescue=nologreplay,nodev,nosuid,noexec"
         );
-        assert_eq!(ro_options("xfs"), "ro,nodev,nosuid,noexec");
+        assert_eq!(
+            ro_options("xfs"),
+            "ro,norecovery,nouuid,nodev,nosuid,noexec"
+        );
+        assert_eq!(ro_options("vfat"), "ro,nodev,nosuid,noexec");
     }
 
     /// The installer's /etc/abroot/abroot.json is the image's with its last
@@ -878,6 +926,18 @@ mod tests {
                 )
             })
             .collect();
+        // Each with `bko-holt ro-mount DEVICE PATH`, which asks the log
+        // when the backup mounts.
+        assert_eq!(
+            d.sources
+                .iter()
+                .map(|b| b.mount.as_ref().unwrap().command.clone().unwrap().join(" "))
+                .collect::<Vec<_>>(),
+            [
+                "bko-holt ro-mount /dev/mapper/vos--root-init /boot/init",
+                "bko-holt ro-mount /dev/mapper/vos--root-root--b /part-future"
+            ]
+        );
         assert_eq!(
             paths,
             vec![
@@ -895,9 +955,21 @@ mod tests {
                 )
             ]
         );
-        // Without the lock, dump does mount them (here the mounts fail).
+        // Without the lock, dump does mount them, both cleanly unmounted
+        // (here the mounts fail).
         std::fs::remove_file(t.p(LOCK)).unwrap();
-        let s2 = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let clean = || {
+            FakeRunner::default()
+                .with(
+                    "dumpe2fs -h /dev/mapper/vos--root-init",
+                    crate::rolog::samples::EXT_CLEAN,
+                )
+                .with(
+                    "btrfs inspect-internal dump-super /dev/mapper/vos--root-root--b",
+                    &crate::rolog::samples::btrfs("vos-b-uuid", 0, 1),
+                )
+        };
+        let s2 = Sys::new(t.root(), Box::new(clean()), true);
         let d2 = read(&s2, &c, &fss);
         assert_eq!(d2.json.get("mounts_skipped"), Some(&Value::Bool(false)));
         assert!(
@@ -911,6 +983,50 @@ mod tests {
             "{:?}",
             s2.warnings()
         );
+        assert!(
+            d2.json
+                .get("warning_codes")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        );
+        // Neither cleanly unmounted, and no snapshot to replay them into
+        // (no dmsetup): neither mounted nor read, each said with its code;
+        // still in backup_sources, whose command asks again at the backup.
+        let s3 = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with(
+                        "dumpe2fs -h /dev/mapper/vos--root-init",
+                        crate::rolog::samples::EXT_DIRTY,
+                    )
+                    .with(
+                        "btrfs inspect-internal dump-super /dev/mapper/vos--root-root--b",
+                        &crate::rolog::samples::btrfs("vos-b-uuid", 30_490_624, 1),
+                    )
+                    .with("blockdev --getsz /dev/mapper/vos--root-init", "16384\n")
+                    .with("blockdev --getsz /dev/mapper/vos--root-root--b", "16384\n")
+                    .without("dmsetup"),
+            ),
+            true,
+        );
+        let d3 = read(&s3, &c, &fss);
+        let j3 = &d3.json;
+        assert_eq!(j3.at(&["init", "read"]), Some(&Value::Bool(false)));
+        assert_eq!(j3.at(&["roots", "1", "read"]), Some(&Value::Bool(false)));
+        assert_eq!(
+            j3.get("warning_codes"),
+            Some(&Value::from(vec!["fs_log", "fs_log"]))
+        );
+        let w3 = j3.get("warnings").and_then(Value::as_array).unwrap();
+        assert!(
+            w3[0].as_str().unwrap().starts_with("ABRoot: vos-init (dm-0): /dev/mapper/vos--root-init: its journal (or orphan list) needs recovery")
+                && w3[1].as_str().unwrap().starts_with("ABRoot: vos-b (dm-5): /dev/mapper/vos--root-root--b: its log tree needs replaying")
+                && w3.iter().all(|w| w.as_str().unwrap().contains("no dmsetup")),
+            "{w3:?}"
+        );
+        assert_eq!(s3.warnings().len(), 2, "{:?}", s3.warnings());
+        assert_eq!(d3.sources.len(), 2);
         t.file(LOCK, "");
         assert!(d.kernels.is_empty());
         // The other root mounted by ABRoot at /part-future: read there.

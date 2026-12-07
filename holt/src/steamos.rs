@@ -24,6 +24,7 @@
 //! (by partlabel: an installer install's filesystem labels repeat), removed
 //! at once, as `crate::abroot` does.
 
+use crate::abroot::Coded;
 use crate::json::{Obj, Value};
 use crate::report::{BackupSource, MountHint};
 use crate::sys::{RUN_DIR, RoMountWords, Sys, safe_name};
@@ -384,7 +385,7 @@ pub(crate) struct Dump {
 
 const ROOT_NOTE: &str = "SteamOS's booted rootfs, the btrfs top level: its /etc is an overlay (upper /var/lib/overlays/etc/upper), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
 const AUTOMOUNT_NOTE: &str = "SteamOS: an automount that unmounts after a minute idle; a backup holds it mounted while it reads it (a read-only bind of it into the backup tree keeps it busy), or mounts it read-only here as `mount` says";
-const HINT_NOTE: &str = "SteamOS's other slot, not mounted on the running system: a backup mounts it read-only here as `mount` says, reads it, and unmounts it";
+const HINT_NOTE: &str = "SteamOS's other slot, not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for the btrfs and ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
 const PLAIN_NOTE: &str = "SteamOS: one of the eight partitions, at its path in the backup tree; mount it read-only here as `mount` says where nothing mounts it";
 
 /// A boot record's lines, by slot.
@@ -453,8 +454,16 @@ fn on_disk<'a>(d: &'a Value, roles: &'a [Role]) -> impl Iterator<Item = &'a Role
 
 /// F(BASE) with ROLE readable at BASE: where the running system mounts it,
 /// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
-/// update is running), removed after.  None when it can't be read.
-fn with_mounted<R>(sys: &Sys, r: &Role, may_mount: bool, f: impl FnOnce(&str) -> R) -> Option<R> {
+/// update is running), removed after, which reads its current state and
+/// writes nothing (`crate::rolog`).  None when it can't be read (a log that
+/// needs a replay no snapshot can take: said in SAID, coded `fs_log`).
+fn with_mounted<R>(
+    sys: &Sys,
+    r: &Role,
+    may_mount: bool,
+    said: &Coded,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
     if let Some(m) = &r.mounted_at {
         return Some(f(m));
     }
@@ -478,14 +487,14 @@ fn with_mounted<R>(sys: &Sys, r: &Role, may_mount: bool, f: impl FnOnce(&str) ->
             r.partlabel
         ),
     };
-    sys.with_ro_mount(
-        &ty,
-        &crate::abroot::ro_options(&ty),
-        &r.node(),
-        &at,
-        &words,
-        f,
-    )
+    crate::rolog::with_ro_mount(sys, &ty, &r.node(), &r.dev, &at, &words, f).unwrap_or_else(|e| {
+        said.warn(
+            sys,
+            crate::rolog::FS_LOG,
+            format!("SteamOS: {} ({}): {e}", r.partlabel, r.dev),
+        );
+        None
+    })
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -724,9 +733,10 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
     }
 
     // The ESP.
+    let said = Coded::default();
     let mut confs = Vec::new();
     let esp = role("esp").and_then(|r| {
-        with_mounted(sys, r, !skip, |base| {
+        with_mounted(sys, r, !skip, &said, |base| {
             let (o, c) = esp_json(sys, base);
             confs = c;
             o
@@ -742,7 +752,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             .iter()
             .find(|(x, _)| *x == s)
             .and_then(|(_, c)| conf_loader(c));
-        let r = read_slot(sys, s, s == slf, &role, !skip, loader);
+        let r = read_slot(sys, s, s == slf, &role, !skip, &said, loader);
         if let Some(p) = r.profiles {
             profiles.push(p);
         }
@@ -797,6 +807,8 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .set("slots", slots)
         .set("pending", pending)
         .set("mounts_skipped", skip)
+        .set("warnings", said.warnings())
+        .set("warning_codes", said.codes())
         .build();
 
     // backup_sources: the eight at the tree's paths.
@@ -810,7 +822,11 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
                 device: format!("/dev/disk/by-partlabel/{}", r.partlabel),
                 fstype: fstype.clone(),
                 options: crate::abroot::ro_options(&fstype),
-                command: None,
+                command: crate::rolog::hint_command(
+                    &fstype,
+                    &format!("/dev/disk/by-partlabel/{}", r.partlabel),
+                    path,
+                ),
             };
             let note = match path {
                 "/" => ROOT_NOTE,
@@ -848,6 +864,7 @@ fn read_slot<'a>(
     booted: bool,
     role: &dyn Fn(&str) -> Option<&'a Role>,
     may_mount: bool,
+    said: &Coded,
     loader: Option<&str>,
 ) -> SlotRead {
     let mut o = Obj::new().set("slot", s).set("booted", booted);
@@ -855,8 +872,12 @@ fn read_slot<'a>(
     let efi = role(&format!("efi-{s}"));
     read.put(
         "efi",
-        efi.and_then(|r| with_mounted(sys, r, may_mount, |b| efi_json(sys, b, loader, &mut o)))
-            .is_some(),
+        efi.and_then(|r| {
+            with_mounted(sys, r, may_mount, said, |b| {
+                efi_json(sys, b, loader, &mut o);
+            })
+        })
+        .is_some(),
     );
     let dir = if booted { "/boot" } else { "/var/mnt/boot" };
     let mut kernels = Vec::new();
@@ -864,7 +885,7 @@ fn read_slot<'a>(
     let mut top_level = None;
     let rootfs = role(&format!("rootfs-{s}"));
     let rootfs_read = rootfs.and_then(|r| {
-        with_mounted(sys, r, may_mount, |b| {
+        with_mounted(sys, r, may_mount, said, |b| {
             kernels = rootfs_json(sys, b, s, dir, &mut o);
             // The other rootfs, mounted by dump itself: its allocation
             // profiles and top level while sysfs and the mount are there.
@@ -885,7 +906,7 @@ fn read_slot<'a>(
     let var = role(&format!("var-{s}"));
     read.put(
         "var",
-        var.and_then(|r| with_mounted(sys, r, may_mount, |b| var_json(sys, b, &mut o)))
+        var.and_then(|r| with_mounted(sys, r, may_mount, said, |b| var_json(sys, b, &mut o)))
             .is_some(),
     );
     o.put("read", read);

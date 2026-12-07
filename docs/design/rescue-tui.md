@@ -1953,6 +1953,12 @@ leaves the restore logs their room.
   can't be listed doesn't stop the save: it goes ahead unchecked, and
   nothing is removed.  When older reports went, it says how many
   ("The stick keeps its 5 newest reports, so the 2 oldest were removed").
+- Since open question 20 (2026-12-07, 17df585b): a save whose stamp isn't later
+  than every other pair's removes nothing, and "Report saved" says a
+  clock looks wrong, with the latest stamp, so the older reports stayed.
+  The 22 MiB floor still holds; its refusal says to copy "the other
+  reports" off.  A pair from the future stops the removal until it is
+  copied off.  Golden `app-report-saved-clock`.
 - `ffi.rs` gained statvfs, the one new C function: only `f_frsize` and
   `f_bavail` are read, at each family's offsets, from an 8 KiB buffer.
   NetBSD's link name is `__statvfs90`.  The header test checks the two

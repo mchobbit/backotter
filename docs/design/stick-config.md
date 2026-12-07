@@ -709,13 +709,18 @@ backup tool calls `stick_write` (below), which checks the room with
   built that day as far as it can be before the backup tool).  bko-rescue keeps the 5 newest (`REPORTS_KEPT`), each
   `bko-report-STAMP.txt` with its `bko-report-STAMP-UNREDACTED.txt` as one
   pair, newest by STAMP (a UTC time); the pair it just wrote always stays.
-  It removes older pairs after it writes a new file, as it does the logs.
+  It removes older pairs after it writes a new file, as it does the logs,
+  but only when the new stamp is later than every other pair's: else a
+  clock is wrong, it removes nothing, and the screen says so (open
+  question 20, built 2026-12-07, 17df585b).  So a pair stamped in the future
+  stops the removal until it is copied off, and there may be more than 5
+  pairs.
   Before it saves one, it refuses when the save would leave the partition
   under 22 MiB free (`REPORT_ROOM_MIN`, `LOG_MAX` x (`LOGS_KEPT` + 1)),
   the pairs it removes after counted as freed, and when the file doesn't
   fit beside them first; the report stays in RAM, and the screen says to
-  copy old reports off the stick on another computer (when there are
-  none, files not needed).  A folder it can't list doesn't stop the save:
+  copy the other reports off the stick on another computer (when there
+  are none, files not needed).  A folder it can't list doesn't stop the save:
   the copy goes ahead unchecked and nothing is removed, as when statvfs
   fails.  A file over 64 MiB
   (`REPORT_MAX`) isn't copied.  Each file and folder counts in whole

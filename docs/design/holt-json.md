@@ -2983,7 +2983,8 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   - The room a save leaves counts the pairs it removes after the copy as
     freed; the file must fit beside them first (`report_room`'s doc).
   - The pair just written always stays, even when the clock made its
-    stamp older than the others' (`reports_to_remove`'s doc).
+    stamp older than the others' (`reports_to_remove`'s doc).  Since
+    open question 20 (17df585b) nothing else goes then either.
   - Only names of the two forms count and go; other files in
     `backotter/reports` stay (`report_stamp`).
   - When statvfs fails, the copy goes ahead, as before the check: refusing
@@ -3072,6 +3073,67 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
     11 OK on the Mac.  No holt code changed, so no holt gate; the header
     test in the BSD, illumos and Haiku guests wasn't rerun (no C fact
     changed).
+
+### What a wrong clock and the newest reports built
+
+Built 2026-12-07 (open question 20, approved 2026-11-26 by the user, the
+recommendation), 17df585b, "rescue: a report under a wrong clock removes
+nothing (open question 20)".  Nothing of it waits on the backup tool.
+
+- **bko-rescue:** `reports_to_remove` in `report.rs` compares the new
+  stamp with every other pair's (its own twin left out).  When one is
+  later, it removes nothing and gives back the latest stamp.  Stamps are
+  fixed-width digits, so by name is by time.  `save_report` then returns
+  `Pruned { removed: 0, clock: Some((new, latest)) }`.  The floor check
+  counts nothing as freed, so the 22 MiB floor still holds.
+- **"Report saved":** after where the report is, `reports_clock` says
+  the latest stamp, this one's, that a clock looks wrong (this
+  computer's, or the one that saved that report), "So the older reports
+  stayed", and to copy reports off the stick on another computer before
+  it fills.  Said once when the twin is saved too.
+- **The floor's refusal:** it now says to copy "the other reports" off,
+  not "the older reports": under a wrong clock the others may be stamped
+  later.  When there are none, it still says files not needed.
+- **A pair from the future** stops the removal for every later save,
+  until it is copied off.  Each save then says the clock words, with the
+  future stamp, so the user can find it.  Once it is gone, the next save
+  removes the oldest pairs down to five again.
+- **bko-holt:** `stick.rs`'s `REPORTS_KEPT` and `Room.reports` docs say
+  there may be more than 5 pairs under a wrong clock.  No code changed.
+  `room_check` already counts every report it finds; its words don't
+  speak of pruning.
+- **Defaults chosen** (each in one place):
+  - The clock words show whenever another pair is later, even with fewer
+    than 5 pairs, when nothing would have gone anyway
+    (`reports_to_remove`'s doc).
+  - A refused save (room short) says only the room words, not the clock
+    words: copying reports off fixes both (`save_report`'s comment).
+  - The stamps are shown as `YYYY-MM-DD HH:MM:SS`, UTC (`stamp_words`).
+  - "Other reports", not "older", in the refusal (`report_room_way`'s
+    doc in `strings.rs`).
+- **Tested** on czerny (Rust 1.85.1), from a private tree: cargo build
+  without warnings; cargo test 309 + 2 + 5 + 2 + 6 passed, 0 failed (new:
+  `a_wrong_clock_removes_nothing`, `a_wrong_clock_keeps_every_report_and_the_floor`,
+  the clock words in `both_reasons_show_when_both_saves_fail`, and the
+  app's `a_report_under_a_wrong_clock_removes_nothing`, golden
+  `app-report-saved-clock`, new; no other golden changed); abi/check.sh
+  ok (54 facts, 10 symbols); pty-test.py 117 ok, demo-test.py 383 ok,
+  app-test.py 348 ok, 0 failed each; holt_schema.py 443 checked over
+  testvm/rescue/scenarios and 22 over holt/tests/fixtures, 0 problems.
+  test_marker.py 12 OK on the Mac.
+- **Not run:** the holt gate (only doc comments changed in stick.rs);
+  the header test in the BSD, illumos and Haiku guests (no C fact
+  changed).
+- **Spec problems:**
+  - A report saved under a dead clock (2000) is the oldest by stamp, so
+    the next save under a right clock removes it first, though it was
+    made later.  The approved text allows it; no order on FAT avoids it.
+  - Under a future pair, reports only pile up until the 22 MiB floor
+    refuses the next save.  That is the approved design: the words say
+    to copy reports off.
+- **Waits on a release round:** no image or rescue-bin set carries this
+  bko-rescue.  A later round must build rescue-bin and the images with
+  it.
 
 ### What the snapshot's own layout built
 
@@ -3923,7 +3985,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     `RemoveOld` (restore fidelity first).  Or keep `body` there, as the
     approved text says.
 20. **A wrong clock and the newest reports** (from open question 17's
-    review; answered: approved 2026-11-26 by the user, the recommendation; not built yet).  bko-rescue keeps the 5 newest report pairs by their stamp:
+    review; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, 17df585b, "rescue: a report under a wrong clock removes nothing (open question 20)": "What a wrong clock and the newest reports built").  bko-rescue keeps the 5 newest report pairs by their stamp:
     the clock of the computer that saved each one.  On a computer whose
     clock is wrong, "newest" is wrong too.  A dead clock (2000-01-01)
     saves report A, which stays; ten minutes later report B removes A,

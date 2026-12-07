@@ -66,7 +66,7 @@ class Spec(unittest.TestCase):
 
     def test_every_rule_is_the_judges(self):
         loaders, sources = set(J.LOADER_RULES) | {"L-none"}, set(J.SOURCE_RULES) | {"S-none"}
-        kernels = set(J.KERNELS_MAX) | {"K-none", "K-abroot", "K-snapcore", "K-steamos"}     # (K-abroot's limit is per root:
+        kernels = set(J.KERNELS_MAX) | {"K-none", "K-abroot", "K-snapcore", "K-steamos", "K-tinyhat"}     # (K-abroot's limit is per root:
         # ABROOT_KERNELS_PER_ROOT; K-snapcore's is SNAPCORE_KERNELS_MAX, modeenv's current kernels)
         boots = {"B-lin", "B-bsd", "B-obsd", "B-ill", "B-alpbsd", "B-none"}
         mounts = {"M-lin", "M-zfs", "M-alp", "M-bsd", "M-ill", "M-haiku", "M-none"}

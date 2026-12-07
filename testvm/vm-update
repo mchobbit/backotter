@@ -287,6 +287,19 @@ SNAPSHOT = "fresh-install"
 STATE_FILE = "image-state"
 PENDING_FILE = ".vm-update.pending"     # a merge step 5 left undone, for --finish
 FP_FILE = "image-fingerprint.json"      # beside image-state: see update/fingerprint.py
+# Guests vm-update refuses by name, and what takes their place: no marker file in vms/GUEST (as
+# no-ssh's and no-vm-update's) for a guest whose builder writes none.  --probe goes on (it updates
+# nothing: the hooks, the listing and a fingerprint).
+NOT_UPDATED = {
+    # Tiny Hat (docs/design/tinyhat.md, decision 6): no updates between releases (pacman -Syu leaves
+    # its own packages, kernel and squashfs alone, and upstream warns it breaks things); a release
+    # is a new image, so a rebuild.
+    "tinyhat64": "Tiny Hat has no updates between releases (docs/design/tinyhat.md, decision 6): a new "
+                 "release is a rebuild; testvm/tinyhat-update --check says when to re-pin make-tinyhat.sh",
+    "tinyhat32": "Tiny Hat has no updates between releases (docs/design/tinyhat.md, decision 6): a new "
+                 "release is a rebuild; testvm/tinyhat-update --check says when to re-pin make-tinyhat.sh "
+                 "(tinyhat32's image in its flavor table)",
+}
 STAT_FILE = "image-stat.json"           # each disk's size, mtime and inode at its last merge
 FLEET_LOCK = ".vm-update.fleet.lock"
 FLEET_ROUND = ".vm-update.fleet.round"
@@ -2872,6 +2885,8 @@ def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, ho
     no_update = g.dir / "no-vm-update"
     if no_update.exists() and not args.probe:
         raise Failed(f"not updated by vm-update: {no_update.read_text().strip()}")
+    if name in NOT_UPDATED and not args.probe:
+        raise Failed(f"not updated by vm-update: {NOT_UPDATED[name]}")
     # A guest that boots on its own TPM (vm-run-options' --guest-tpm: Aeon's
     # LUKS2 by systemd-pcrlock) has its disk's key policy in the TPM, which
     # sdbootutil rewrites when an update brings a new kernel or initrd.  The

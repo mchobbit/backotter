@@ -179,6 +179,40 @@ pkg_sysupdate() {
     echo "base sysupdate-versions $vs"
 }
 
+# Tiny Hat (docs/design/tinyhat.md): an image, not an installation.  No
+# update between releases (vm-update refuses tinyhat64); a release is a new
+# squashfs.  So besides pacman's database (the squashfs's, with what the
+# overlay upper installed), what boots, from TINYHAT (p2, which the initramfs
+# detaches; /run/tinyhat/bootdev names it): "base tinyhat-version"
+# (os-release's VERSION_ID), "base tinyhat-sfs" (tinyhat/root.sfs's
+# SHA-256) and "base tinyhat-kernel" (boot/vmlinuz's version, from its
+# bzImage header), read through a read-only mount of p2 in a mount namespace
+# of its own.
+pkg_tinyhat() {
+    x=$(pacman -Q) || fail "pacman -Q failed"
+    [ -n "$x" ] || fail "pacman -Q lists nothing"
+    lines "$x" | sed 's/^/pkg /'
+    x=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"')
+    [ -n "$x" ] || fail "no VERSION_ID in /etc/os-release"
+    echo "base tinyhat-version $x"
+    dev=$(cat /run/tinyhat/bootdev 2>/dev/null)
+    [ -b "$dev" ] || fail "no TINYHAT device in /run/tinyhat/bootdev"
+    x=$(unshare -m sh -c 'd=$(mktemp -d) && mount -o ro "$1" "$d" || exit 1
+        s=$(sha256sum <"$d/tinyhat/root.sfs" | cut -d" " -f1)
+        k=$d/boot/vmlinuz
+        o=$(od -An -tu2 -j526 -N2 "$k" 2>/dev/null | tr -d " ")
+        v=$([ "$(od -An -c -j514 -N4 "$k" 2>/dev/null | tr -d " ")" = HdrS ] && [ -n "$o" ] &&
+            dd if="$k" bs=1 skip=$((o + 512)) count=128 2>/dev/null | tr "\0" "\n" | head -n 1 | cut -d" " -f1)
+        umount "$d"; rmdir "$d"
+        echo "$s ${v:--}"' sh "$dev" 2>/dev/null) || fail "TINYHAT ($dev) can't be read"
+    s=${x%% *} v=${x#* }
+    case $s in *[!0-9a-f]* | '') s= ;; esac
+    [ ${#s} -eq 64 ] || fail "no SHA-256 of TINYHAT's tinyhat/root.sfs"
+    [ "$v" != - ] && [ -n "$v" ] || fail "no kernel version in TINYHAT's boot/vmlinuz"
+    echo "base tinyhat-sfs $s"
+    echo "base tinyhat-kernel $v"
+}
+
 listing() {
     if [ -e /etc/NIXOS ]; then
         echo "base pm nixos"
@@ -214,6 +248,12 @@ listing() {
         grep -qsE '^PathRelativeTo=(boot|esp|xbootldr)' /etc/sysupdate.d/*.transfer /usr/lib/sysupdate.d/*.transfer; then
         echo "base pm sysupdate"
         pkg_sysupdate
+        return
+    fi
+    # Tiny Hat, before pacman: what boots is the image on TINYHAT.
+    if [ "$(uname)" = Linux ] && grep -qsE '^ID="?tinyhat"?$' /etc/os-release; then
+        echo "base pm tinyhat"
+        pkg_tinyhat
         return
     fi
     # SteamOS, before pacman.

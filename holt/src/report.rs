@@ -2252,6 +2252,21 @@ pub fn build_with(
     if let Some(sc) = &snapcore {
         sources = sc.sources.clone();
     }
+    // Tiny Hat (crate::tinyhat): the backup's tree is its three partitions
+    // (TINYHAT, the ESP, THDATA at /persist), nothing under the overlay `/`.
+    let tinyhat = crate::tinyhat::live(
+        sys,
+        &crate::tinyhat::LiveInput {
+            os_id: os.and_then(|o| o.get("ID")),
+            disks: &disks,
+            loops: &loops,
+            mounts: &mountinfo,
+            sources: &sources,
+        },
+    );
+    if let Some(th) = &tinyhat {
+        sources = th.sources.clone();
+    }
     // systemd-sysupdate (crate::sysupdate): its transfers, versions and
     // UKIs; on KDE Linux the backup tree is the btrfs top level and the
     // ESP, replacing the generic sources.
@@ -2485,6 +2500,7 @@ pub fn build_with(
     let boot = crate::truenas::add_to_boot(boot, truenas.as_ref());
     let boot = crate::transactional::add_to_boot(boot, transactional);
     let boot = crate::snapcore::add_to_boot(boot, snapcore.as_ref());
+    let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);

@@ -327,7 +327,7 @@ pub fn node_path(sys: &Sys, node: &str) -> String {
 /// Core ubuntu-data's modeenv (load/snapcore.rs), or on KDE Linux the
 /// installer's @system/etc/machine-id under the btrfs top level
 /// (load/kdelinux.rs), or on `SteamOS` the image's manifest.json
-/// (load/steamos.rs).
+/// (load/steamos.rs), or on Tiny Hat TINYHAT's squashfs (load/tinyhat.rs).
 pub fn restored_marker(layout: &Value) -> &'static str {
     if crate::load::ostree::of(layout).is_some() {
         return crate::load::ostree::MARKER;
@@ -343,6 +343,9 @@ pub fn restored_marker(layout: &Value) -> &'static str {
     }
     if crate::load::steamos::of(layout).is_some() {
         return crate::load::steamos::MARKER;
+    }
+    if crate::load::tinyhat::of(layout).is_some() {
+        return crate::load::tinyhat::MARKER;
     }
     match Family::of_layout(layout) {
         Some(Family::Haiku) => "system",

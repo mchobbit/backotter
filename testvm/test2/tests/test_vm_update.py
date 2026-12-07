@@ -6027,6 +6027,21 @@ class TestFlow(World):
         self.assertEqual(res["phase"], "done")
         self.assertFalse((self.d / VU.FP_FILE).exists())
 
+    def test_a_guest_refused_by_name(self):
+        """NOT_UPDATED (Tiny Hat, tinyhat.md decision 6): an update or --try is refused with the
+        pointer before any boot; --probe updates nothing, so it goes on."""
+        self.assertIn("tinyhat64", VU.NOT_UPDATED)
+        self.assertIn("tinyhat-update --check", VU.NOT_UPDATED["tinyhat64"])
+        with mock.patch.dict(VU.NOT_UPDATED, {"g1": "a rebuild, see tinyhat-update"}):
+            for kw in ({}, {"try_": True}):
+                FakeVM.last = None
+                e, res = self.fails(VU.Failed, **kw)
+                self.assertIn("not updated by vm-update: a rebuild, see tinyhat-update", str(e))
+                self.assertIsNone(FakeVM.last)          # refused before any boot
+            msg, res = self.run_update(probe=True)
+            self.assertEqual(res["phase"], "done")
+            self.assertNotIn("in-guest", self.calls())
+
     def test_probe_writes_the_fingerprint(self):
         msg, res = self.run_update(probe=True, write_fingerprint=True)
         self.assertEqual([x for x in self.calls() if x in ("pkgset", "dump")], ["pkgset", "dump"])

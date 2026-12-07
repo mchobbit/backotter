@@ -51,7 +51,12 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     for (stage, cmds) in &built.stages {
         for c in cmds.iter().filter(|c| !c.argv.is_empty()) {
-            let prog = &c.argv[0];
+            // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
+            // program env runs.
+            let behind = (c.argv[0] == "env")
+                .then(|| super::jsonout::program_of(c))
+                .flatten();
+            let prog = behind.as_ref().unwrap_or(&c.argv[0]);
             if !on_path(sys, prog) && !out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
                 out.push(
                     Problem::new(

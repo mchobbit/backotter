@@ -55,7 +55,8 @@ busy() {
 # "md DEVICE", "dm NAME" (a RAID 10 read as a RAID 0, or a logical volume
 # set up by hand; its "lv" lines are records only, and its "lvm" line takes
 # down what the host's LVM may have activated of it), "cow NAME LOOP
-# FILE" (a RAID member's throwaway snapshot),
+# FILE" (a throwaway snapshot: a RAID member's, a thin pool's PV, or a
+# Tiny Hat XFS whose log --ro replays),
 # "loop DEVICE" or "nbd DEVICE" (a bare
 # name is a pool, as vm-mount once wrote them).
 while read -r kind name; do

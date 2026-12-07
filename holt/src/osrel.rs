@@ -162,7 +162,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// boots Xen through GRUB 2 without shim, with dracut and grub2-mkconfig's
 /// `20_linux_xen`; its qubes' volumes are thin LVs and their snapshots, taken
 /// as raw images (`crate::qubes`, docs/design/qubes.md); its test is `qubes43`
-/// in `HoltTest1Obscure`.
+/// in `HoltTest1Obscure`.  Tiny Hat 1 (a written image: an MBR disk with
+/// TINYHAT, its squashfs root, and THDATA's overlay upper) is the files on
+/// its three partitions (`crate::tinyhat`), restored as they were with its
+/// MBR code and GRUB's core.img in the gap after it (docs/design/tinyhat.md).
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
@@ -317,6 +320,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // The base snap's os-release (core24): VERSION_ID="24".  Not 20 or 22,
     // whose FDE keys live otherwise, nor 26 until a guest shows it.
     ("ubuntu-core", "24", "Ubuntu Core 24"),
+    // A written image, not an installed system (crate::tinyhat): its
+    // /etc/os-release (ID=tinyhat, ID_LIKE=arch, VERSION_ID=1.0.8, from
+    // 1.0.7 on) by the major; the layout is checked by its own markers (the
+    // MBR id, TINYHAT, root.sfs, arch.cfg).  1.0.6 and older have none of
+    // their own and are refused by those markers (docs/design/tinyhat.md,
+    // decision 4).  Never by ID_LIKE=arch.
+    ("tinyhat", "1", "Tiny Hat 1"),
 ];
 
 /// The `VERSION_ID` majors Slackware -current's os-release has carried
@@ -518,7 +528,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS or Ubuntu Core 24"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1366,7 +1376,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS or Ubuntu Core 24"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(
@@ -1381,6 +1391,34 @@ pub(crate) mod tests {
         }
         // Ubuntu's own row is another.
         assert!(check_supported(Some(&parse("ID=ubuntu\nVERSION_ID=\"24\"\n"))).is_ok());
+    }
+
+    /// Tiny Hat 1.0.8's /etc/os-release, as its squashfs has it
+    /// (docs/design/tinyhat.md, "What TH1 found"; its usr/lib/os-release
+    /// is archlinux32's).
+    pub(crate) const TINYHAT: &str = "NAME=\"Tiny Hat\"\nPRETTY_NAME=\"Tiny Hat\"\nID=tinyhat\nID_LIKE=arch\nBUILD_ID=rolling\nVERSION_ID=1.0.8\n";
+
+    #[test]
+    fn tinyhat() {
+        let o = parse(TINYHAT);
+        assert_eq!(
+            (o.get("ID"), o.get("VERSION_ID")),
+            (Some("tinyhat"), Some("1.0.8"))
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("tinyhat", "1.0.7"));
+        assert!(supported("tinyhat", "1.0.9"));
+        // A Tiny Hat 2 is checked before it's claimed; ID_LIKE=arch counts
+        // for nothing, and archlinux32's os-release (the squashfs's
+        // usr/lib/os-release) isn't supported.
+        let e = check_supported(Some(&parse(&TINYHAT.replace("1.0.8", "2.0.0")))).unwrap_err();
+        assert!(e.contains("(ID=tinyhat, VERSION_ID=2.0.0)"), "{e}");
+        assert!(
+            check_supported(Some(&parse(
+                "NAME=\"Arch Linux 32\"\nID=arch32\nID_LIKE=arch\nBUILD_ID=rolling\n"
+            )))
+            .is_err()
+        );
     }
 
     /// Qubes OS 4.3.2's dom0 (docs/design/qubes.md, "What Q0 found").

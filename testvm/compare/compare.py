@@ -112,6 +112,21 @@ the guest's mkfs.btrfs), both rootfs mounted with zstd forced, as Valve's
 images are (5 GiB each, over that uncompressed), and given their read-only
 property once restored.  torture.sh writes under home's .steamos/offload,
 whose root/ is the running system's /root.
+Tiny Hat (tinyhat64; docs/design/tinyhat.md) has no root filesystem either:
+its tree is vm-mount's tinyhat mode, a tmpfs holding the disk's three
+partitions at run/tinyhat/esp (the ESP), run/tinyhat/boot (TINYHAT: the
+kernel, GRUB's configuration and the squashfs of /) and persist (THDATA: the
+overlay upper of /, and the state bound over /home and the rest), and the
+restore's is the same.  The host's mkfs makes them, with the source's
+features: FAT16 with its volume ID, and each XFS with its UUID, label,
+geometry and log size (TINYHAT's 4 MiB log and THDATA's 16 MiB one, under
+what a plain mkfs.xfs makes: with mkfs.xfs's test variables, as Tiny Hat's
+own persist script makes THDATA), mounted with XFS's reserved block pool
+released (xfs_io resblks 0: TINYHAT's 25 MiB free are less than the 32 MiB
+a read-write mount holds back).  The MBR's boot code and GRUB's core
+image in the gap after it come over with the first MiB.  torture.sh writes
+into THDATA's current upper (root-<the squashfs's mkfs time>/upper, the
+running system's /).
 
 COMPARE_SLOT=N (0-9, default 0) gives a run its own mount points, pool
 name and SSH port (2230 + N), so that runs on different guests can go at
@@ -634,7 +649,7 @@ def kdelinux(root: Path) -> bool:
 def rootless(root: Path) -> bool:
     """Whether the tree at root has no system to run tools from (tools_root() of no use): the
     host's are run instead."""
-    return snapcore(root) or kdelinux(root)
+    return snapcore(root) or kdelinux(root) or tinyhat(root)
 
 
 def kdelinux_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
@@ -649,6 +664,88 @@ def kdelinux_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None
         raise SystemExit(f"btrfs inspect-internal dump-super {src} gave no nodesize")
     return (["mkfs.btrfs", "-q", "-f", "-U", f["UUID"]] + (["-L", f["LABEL"]] if f.get("LABEL") else [])
             + ["-n", node] + (["-O", "squota"] if "SIMPLE_QUOTA" in sb else []) + [dev])
+
+
+# Tiny Hat (docs/design/tinyhat.md): vm-mount's tinyhat mode, its tmpfs's three mount points
+# (the ESP, TINYHAT, THDATA), and the squashfs that tells.
+TINYHAT_DIRS = ("run/tinyhat/esp", "run/tinyhat/boot", "persist")
+TINYHAT_SFS = "run/tinyhat/boot/tinyhat/root.sfs"
+# Under these mkfs.xfs makes nothing without its test variables (xfsprogs' minimums: a 300 MiB
+# filesystem, a 64 MiB log), which Tiny Hat's own persist script sets for THDATA's 16 MiB log.
+XFS_MIN_FS = 300 << 20
+XFS_MIN_LOG = 64 << 20
+XFS_TEST_ENV = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs"]
+
+
+def tinyhat(root: Path) -> bool:
+    """Whether vm-mount mounted Tiny Hat at root: no root filesystem (no etc/), its three
+    partitions on a tmpfs, TINYHAT holding the squashfs."""
+    return not (root / "etc").exists() and (root / TINYHAT_SFS).is_file()
+
+
+def tinyhat_upper(root: Path) -> Path:
+    """THDATA's current overlay upper: root-<the squashfs's mkfs time>/upper, as the initramfs
+    names it (the squashfs superblock's mkfs_time, bytes 8-11, little-endian)."""
+    with open(root / TINYHAT_SFS, "rb") as f:
+        sb = f.read(12)
+    if len(sb) < 12 or sb[:4] != b"hsqs":
+        raise SystemExit(f"{root / TINYHAT_SFS} is no squashfs")
+    up = root / "persist" / f"root-{int.from_bytes(sb[8:12], 'little')}" / "upper"
+    if not up.is_dir():
+        raise SystemExit(f"Tiny Hat: no {up.relative_to(root)} (THDATA's upper for this squashfs)")
+    return up
+
+
+def xfs_geometry(info: str) -> dict[str, str]:
+    """xfs_info's KEY=VALUE pairs by section (meta-data's, data's, naming's, log's), as
+    "data.bsize", "meta-data.crc", "log.blocks"...  A section's later lines (no name before
+    their "=") are its own."""
+    out, sec = {}, ""
+    for line in info.splitlines():
+        m = re.match(r"^([a-z-]+)\s*=", line)
+        if m:
+            sec, line = m.group(1), line[m.end():]
+        for k, v in re.findall(r"([a-z0-9_-]+)=([^\s,]+)", line):
+            out.setdefault(f"{sec}.{k}", v)
+    return out
+
+
+def tinyhat_xfs_cmd(info: str, f: dict[str, str], dev: str) -> list[str]:
+    """The host's mkfs.xfs for one of Tiny Hat's XFS, from xfs_info's INFO of the source: its
+    UUID, label, block, sector and inode sizes, AG count, size, log size and every feature
+    xfs_info names (the host's defaults may differ: TINYHAT has finobt, rmapbt and reflink off),
+    under the test variables when it is under mkfs.xfs's minimums (XFS_MIN_FS, XFS_MIN_LOG)."""
+    g = xfs_geometry(info)
+    need = ("data.bsize", "data.blocks", "meta-data.agcount", "meta-data.isize", "meta-data.sectsz",
+            "log.blocks", "log.bsize")
+    if any(k not in g for k in need):
+        raise SystemExit(f"xfs_info gave no {', '.join(k for k in need if k not in g)}")
+    bsize, lbsize = int(g["data.bsize"]), int(g["log.bsize"])
+    size, log = int(g["data.blocks"]) * bsize, int(g["log.blocks"]) * lbsize
+    m = [f"uuid={f['UUID']}"] + [f"{k}={g['meta-data.' + k]}" for k in
+                                 ("crc", "finobt", "rmapbt", "reflink", "bigtime", "inobtcount", "metadir")
+                                 if "meta-data." + k in g]
+    i = [f"size={g['meta-data.isize']}"] + [f"{k}={g['meta-data.' + k]}" for k in ("sparse", "nrext64", "exchange")
+                                            if "meta-data." + k in g]
+    n = [f"parent={g['naming.parent']}"] if "naming.parent" in g else []
+    cmd = (["mkfs.xfs", "-q", "-f", "-m", ",".join(m), "-i", ",".join(i)] + (["-n", ",".join(n)] if n else [])
+           + ["-b", f"size={bsize}", "-s", f"size={g['meta-data.sectsz']}",
+              "-d", f"agcount={g['meta-data.agcount']},size={size}", "-l", f"size={log}"]
+           + (["-L", f["LABEL"]] if f.get("LABEL") else []) + [dev])
+    return (XFS_TEST_ENV + cmd) if size < XFS_MIN_FS or log < XFS_MIN_LOG else cmd
+
+
+def tinyhat_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
+    """The host's mkfs for Tiny Hat's filesystems: the ESP's FAT as Ubuntu Core's
+    (snapcore_mkfs_cmd: its FAT size, FAT16, which blkid tells only when probing, and its volume
+    ID), each XFS by tinyhat_xfs_cmd() from xfs_info of the source (mounted read-only below
+    SRC_MP).  None for anything else."""
+    if f.get("TYPE") == "vfat":
+        ver = out(["blkid", "-p", "-o", "value", "-s", "VERSION", src], check=False).strip()
+        return snapcore_mkfs_cmd(src, dict(f, VERSION=ver or f.get("VERSION", "")), dev)
+    if f.get("TYPE") == "xfs":
+        return tinyhat_xfs_cmd(out(["xfs_info", src]), f, dev)
+    return None
 
 
 # SteamOS 3 (docs/design/steamos.md): where vm-mount puts the other slot's rootfs.
@@ -678,10 +775,10 @@ def steamos_read_only(root: Path) -> None:
 
 def torture_root(root: Path) -> Path:
     """Where torture.sh writes: on Ubuntu Core ubuntu-data (the top is vm-mount's read-only tmpfs),
-    on SteamOS home's offload (/ is read-only), on KDE Linux @system (the running system's /),
-    else /."""
+    on SteamOS home's offload (/ is read-only), on KDE Linux @system (the running system's /), on
+    Tiny Hat THDATA's current upper (the running system's /, over the squashfs), else /."""
     return (root / "run/mnt/data" if snapcore(root) else root / "home/.steamos/offload" if steamos(root) else
-            root / "@system" if kdelinux(root) else root)
+            root / "@system" if kdelinux(root) else tinyhat_upper(root) if tinyhat(root) else root)
 
 
 def fstab_options(root: Path) -> dict[str, list[str]]:
@@ -1145,6 +1242,7 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         dst.dev[src] = kdev
     sc = snapcore(SRC_MP)       # Ubuntu Core: kept LUKS2 headers, the host's mkfs, a tmpfs at /
     kde = kdelinux(SRC_MP)      # KDE Linux: the host's mkfs and btrfs
+    th = tinyhat(SRC_MP)        # Tiny Hat: the host's mkfs, with the source's XFS geometry; a tmpfs at /
     for n, (src, luks) in enumerate(layout.luks.items()):
         name = f"{DST_NAME}-luks{n}"
         if sc:
@@ -1199,6 +1297,8 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 run(cmd)
             elif kde and (cmd := kdelinux_mkfs_cmd(src, f, dev)):
                 run(cmd)
+            elif th and (cmd := tinyhat_mkfs_cmd(src, f, dev)):
+                run(cmd)
             elif steamos(SRC_MP) and (cmd := steamos_mkfs_cmd(src, f, dev)):
                 run(cmd)
             elif cmd := mkfs_cmd(f, dev):
@@ -1227,12 +1327,13 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         target = DST_MP / os.path.relpath(m["TARGET"], SRC_MP)
         if m["FSTYPE"] == "zfs":
             continue
-        if sc and m["FSTYPE"] == "tmpfs" and Path(m["TARGET"]) == SRC_MP:
-            # Ubuntu Core: vm-mount's tmpfs at the top, a tmpfs here too, with the mount points
-            # (the restore gives them src's metadata).
+        if (sc or th) and m["FSTYPE"] == "tmpfs" and Path(m["TARGET"]) == SRC_MP:
+            # Ubuntu Core, Tiny Hat: vm-mount's tmpfs at the top, a tmpfs here too, with the mount
+            # points (the restore gives them src's metadata).
             DST_MP.mkdir(parents=True, exist_ok=True)
-            run(["mount", "-t", "tmpfs", "-o", "mode=0755,size=1m", f"{DST_NAME}-snapcore", str(DST_MP)])
-            for d in SNAPCORE_DIRS:
+            run(["mount", "-t", "tmpfs", "-o", "mode=0755,size=1m", f"{DST_NAME}-{'snapcore' if sc else 'tinyhat'}",
+                 str(DST_MP)])
+            for d in SNAPCORE_DIRS if sc else TINYHAT_DIRS:
                 (DST_MP / d).mkdir(parents=True)
             continue
         dev = dst.dev[os.path.realpath(m["SOURCE"].split("[")[0])]
@@ -1273,6 +1374,12 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         target.mkdir(parents=True, exist_ok=True)
         # The type explicitly: right after mkfs, mount can't always probe it.
         run(["mount", "-t", m["FSTYPE"]] + (["-o", ",".join(opts)] if opts else []) + [dev, str(target)])
+        if th and m["FSTYPE"] == "xfs":
+            # Tiny Hat: TINYHAT has 25 MiB free, under the 32 MiB (8192 blocks) XFS holds back on a
+            # read-write mount (its reserved block pool), so not even a cp of its files fits a
+            # remade one: the pool goes for this mount (it isn't kept on disk; the guest mounts
+            # TINYHAT read-only, where XFS holds none back).
+            run(["xfs_io", "-x", "-c", "resblks 0", str(target)])
         if kde and m["FSTYPE"] == "btrfs":
             for sv in subvols:                  # the top level is what is mounted
                 (target / sv).parent.mkdir(parents=True, exist_ok=True)

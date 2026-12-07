@@ -23,6 +23,7 @@ mod rawpart;
 mod rawvol;
 mod slackware;
 mod steamos;
+mod tinyhat;
 mod truenas;
 mod ubuntu_core;
 mod zfsbootmenu;

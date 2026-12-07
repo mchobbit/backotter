@@ -53,6 +53,10 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
                 .trim_start_matches("/dev/")
                 .to_string()
         });
+        // A Tiny Hat disk (crate::tinyhat): its ESP is in the backup tree
+        // as files, and boot.tinyhat has its MBR code and gap, so neither
+        // the ESP's image nor gap_b64 is kept here.
+        let tinyhat = is_tinyhat(table.as_ref(), &found);
         let mut parts = Vec::new();
         for f in &found {
             let mut extra = Obj::new();
@@ -71,7 +75,9 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
                     ),
                 );
             }
-            super::esp_image(&src, f, &[], &mut extra);
+            if !tinyhat {
+                super::esp_image(&src, f, &[], &mut extra);
+            }
             if ty == crate::parttable::ESP || ty == "0xef" {
                 let esp = OffsetSource {
                     inner: &src,
@@ -127,6 +133,7 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
                     .set(
                         "gap_b64",
                         match t {
+                            Table::Mbr(_) if tinyhat => None,
                             Table::Mbr(m) => m
                                 .parts
                                 .iter()
@@ -148,7 +155,12 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         o.put("mounted_at", Vec::<String>::new());
         disks_json.push(o.build());
     }
-    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox) nor a GENODE partition with ext2 (Sculpt OS): bko-holt dump --disk reads only those")?;
+    // Tiny Hat (crate::tinyhat): read off its three partitions.
+    if let Some(th) = crate::tinyhat::offline(sys, &disks_json) {
+        let v = tinyhat_report(sys, &th, disks_json, (bios, uefi), evidence, generated);
+        return crate::tinyhat::refusal(&v).map_or(Ok(v), Err);
+    }
+    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
     let (rootdev, rootfs, _uuid) = root.unwrap_or_default();
     let (id, name) = match fam {
         Family::Redox => ("redox", "Redox"),
@@ -210,6 +222,97 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         .set("boot", boot);
     out.put("warnings", sys.warnings());
     Ok(out.build())
+}
+
+/// Whether TABLE and FOUND are a Tiny Hat disk's: an MBR with its id and
+/// a TINYHAT XFS as partition 2 (`crate::tinyhat::is_tinyhat_disk`, on
+/// what `read_disk` found).
+fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
+    let id = matches!(table, Some(Table::Mbr(m))
+        if format!("{:08x}", m.disk_signature) == crate::tinyhat::DISK_ID);
+    id && found.iter().any(|f| {
+        f.number == 2
+            && f.contents.first().is_some_and(|c| {
+                c.kind == "xfs" && c.label.as_deref() == Some(crate::tinyhat::BOOT_LABEL)
+            })
+    })
+}
+
+/// The firmware a disk boots with as `report` tells it: "uefi" only where
+/// UEFI is all it boots with.
+fn firmware_of(bios: bool, uefi: bool) -> (&'static str, Vec<String>) {
+    let mode = if uefi && !bios { "uefi" } else { "bios" };
+    let boots = [(bios, "bios"), (uefi, "uefi")]
+        .into_iter()
+        .filter(|(b, _)| *b)
+        .map(|(_, m)| m.to_string())
+        .collect();
+    (mode, boots)
+}
+
+/// The report of a Tiny Hat disk read offline: os-release and the
+/// architecture out of its squashfs and arch.cfg, the three roots as the
+/// backup's sources (each with the read-only mount a backup makes for
+/// it), boot.tinyhat.  No fstab: Tiny Hat's is comments only.
+pub(crate) fn tinyhat_report(
+    sys: &Sys,
+    th: &crate::tinyhat::Dump,
+    disks_json: Vec<Value>,
+    (bios, uefi): (bool, bool),
+    evidence: Vec<String>,
+    generated: &str,
+) -> Value {
+    let g = |k: &str| th.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let arch = th.arch.clone().unwrap_or_else(|| "x86_64".to_string());
+    let os = Obj::new()
+        .set("id", g("ID"))
+        .set("id_like", g("ID_LIKE"))
+        .set("version_id", g("VERSION_ID"))
+        .set("pretty_name", g("PRETTY_NAME"))
+        .set("read_offline", true)
+        .set("architecture", arch.as_str())
+        .set("machine", arch.as_str());
+    let (mode, boots) = firmware_of(bios, uefi);
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set(
+            "backup_sources",
+            th.sources
+                .iter()
+                .map(crate::report::BackupSource::to_json)
+                .collect::<Vec<_>>(),
+        )
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", Vec::<Value>::new());
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new()
+                .set("name", "grub")
+                .set("firmware", mode)
+                .set("evidence", evidence),
+        )
+        .build();
+    let boot = crate::tinyhat::add_to_boot(boot, Some(th));
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    out.build()
 }
 
 #[cfg(test)]

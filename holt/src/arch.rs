@@ -9,7 +9,10 @@
 //! the dumping binary's own (`x86_64` in every such dump), or else `x86_64`.
 //!
 //! `load` refuses a dump of another architecture than the rescue system it
-//! runs on (`check_load`), before it plans, reads or writes any disk.
+//! runs on (`check_load`), before it plans, reads or writes any disk.  The
+//! one exception: Tiny Hat's 32-bit (i686) image, dumped offline from the
+//! 64-bit rescue image, is restored from that `x86_64` image
+//! (docs/design/tinyhat.md, TH9); bko-holt has no 32-bit build.
 //!
 //! Every boot path reads its names from `Names`, one row an architecture,
 //! instead of naming x64 files itself: `x86_64`'s row is the names bko-holt
@@ -234,7 +237,8 @@ pub(crate) fn names_of_dump(v: &Value) -> &'static Names {
 
 /// Whether `load` may restore the dump V from the rescue system SYS: the
 /// same architecture, one load knows, and on ARM64 a source that booted by
-/// UEFI.  The message names both machines.
+/// UEFI; or Tiny Hat's 32-bit image dumped offline, on `x86_64`
+/// (`check_x86_32`).  The message names both machines.
 pub(crate) fn check_load(v: &Value, sys: &Sys) -> Result<(), String> {
     let (dm, rm) = (dump_machine(v), machine(sys));
     let known = ALL
@@ -242,6 +246,9 @@ pub(crate) fn check_load(v: &Value, sys: &Sys) -> Result<(), String> {
         .map(|n| n.machine)
         .collect::<Vec<_>>()
         .join(" and ");
+    if X86_32.contains(&dm.as_str()) {
+        return check_x86_32(v, &dm, &rm, &known);
+    }
     let Some(da) = Arch::parse(&dm) else {
         return Err(format!(
             "the source system's architecture is {dm}; bko-holt load restores {known} systems only"
@@ -270,6 +277,51 @@ pub(crate) fn check_load(v: &Value, sys: &Sys) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// 32-bit x86 as `uname -m` names it.
+const X86_32: [&str; 4] = ["i386", "i486", "i586", "i686"];
+
+/// `check_load` of a dump of a 32-bit x86 machine DM on the rescue system's
+/// RM: only Tiny Hat's 32-bit image, dumped offline (its arch.cfg i686,
+/// boot.tinyhat.live false), and only from an `x86_64` rescue system: load
+/// restores it as files and the MBR's code and gap, nothing run in it.
+fn check_x86_32(v: &Value, dm: &str, rm: &str, known: &str) -> Result<(), String> {
+    let th = v
+        .at(&["boot", "tinyhat"])
+        .filter(|t| t.as_object().is_some());
+    let th_i686 = th.is_some_and(|t| {
+        t.at(&["boot", "arch_cfg", "arch"]).and_then(Value::as_str) == Some("i686")
+    });
+    let offline = th.and_then(|t| t.get("live")).and_then(Value::as_bool) == Some(false);
+    if dm == "i686" && th_i686 && offline {
+        return if Arch::parse(rm) == Some(Arch::X86_64) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the dump is of Tiny Hat's 32-bit (i686) image, and this rescue system is {rm}: load restores it only from BackOtter's 64-bit x86_64 rescue image (backotter-live-linux-VERSION-amd64.img)"
+            ))
+        };
+    }
+    if dm == "i686" && th_i686 {
+        return Err("the dump is of Tiny Hat's 32-bit (i686) image, and says it was made live, on the running system: bko-holt is a 64-bit program, which its 32-bit kernel can't run; dump its disk offline with `bko-holt dump --disk /dev/DISK` from BackOtter's 64-bit rescue image, and load that dump".into());
+    }
+    Err(format!(
+        "the source system's architecture is {dm} (32-bit x86): bko-holt has no 32-bit build, so it can't dump a 32-bit system live, and load restores {known} systems only; the one 32-bit system it restores is Tiny Hat's 32-bit image, dumped offline with `bko-holt dump --disk` from BackOtter's 64-bit rescue image"
+    ))
+}
+
+/// The machine of the rescue system load restores the dump V from: the
+/// dump's own (`dump_machine`), and `x86_64` for a 32-bit x86 one (Tiny
+/// Hat's 32-bit image, which `check_load` takes from the 64-bit rescue image
+/// only).
+pub(crate) fn rescue_machine(v: &Value) -> String {
+    let m = dump_machine(v);
+    if X86_32.contains(&m.as_str()) {
+        "x86_64".into()
+    } else {
+        m
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +492,66 @@ mod tests {
                 .unwrap_err()
                 .contains("didn't boot by UEFI (firmware mode bios)")
         );
+    }
+
+    /// 32-bit x86 (docs/design/tinyhat.md, TH9): only Tiny Hat's 32-bit
+    /// image dumped offline, and only on an `x86_64` rescue system; every
+    /// other i686 dump is refused, saying why.
+    #[test]
+    fn load_takes_tiny_hats_i686_offline_dump_only() {
+        let t = Tree::new("arch-i686");
+        let dump = |machine: &str, th: &str| {
+            parse(&format!(
+                r#"{{"os": {{"machine": "{machine}"}}, "firmware": {{"mode": "bios"}}, "boot": {{{th}}}}}"#
+            ))
+            .unwrap()
+        };
+        let tinyhat = |live: bool, arch: &str| {
+            format!(
+                r#""tinyhat": {{"live": {live}, "boot": {{"arch_cfg": {{"arch": "{arch}"}}}}}}"#
+            )
+        };
+        let offline = dump("i686", &tinyhat(false, "i686"));
+        let on = |m: &str| {
+            t.file("/proc/sys/kernel/arch", format!("{m}\n"));
+            sys_of(&t, FakeRunner::default())
+        };
+        assert_eq!(check_load(&offline, &on("x86_64")), Ok(()));
+        assert_eq!(rescue_machine(&offline), "x86_64");
+        assert_eq!(names_of_dump(&offline).machine, "x86_64");
+        // On an ARM64 rescue system.
+        let e = check_load(&offline, &on("aarch64")).unwrap_err();
+        assert_eq!(
+            e,
+            "the dump is of Tiny Hat's 32-bit (i686) image, and this rescue system is aarch64: load restores it only from BackOtter's 64-bit x86_64 rescue image (backotter-live-linux-VERSION-amd64.img)"
+        );
+        // Dumped live (which the 32-bit kernel can't run).
+        let e = check_load(&dump("i686", &tinyhat(true, "i686")), &on("x86_64")).unwrap_err();
+        assert!(
+            e.contains("says it was made live")
+                && e.contains("bko-holt is a 64-bit program, which its 32-bit kernel can't run")
+                && e.contains("`bko-holt dump --disk /dev/DISK`"),
+            "{e}"
+        );
+        // A 32-bit system that isn't Tiny Hat's 32-bit image, or one whose
+        // arch.cfg doesn't say i686.
+        for d in [
+            dump("i686", ""),
+            dump("i586", ""),
+            dump("i686", &tinyhat(false, "x86_64")),
+            dump("i386", &tinyhat(false, "i686")),
+        ] {
+            let e = check_load(&d, &on("x86_64")).unwrap_err();
+            assert!(
+                e.contains("(32-bit x86): bko-holt has no 32-bit build")
+                    && e.contains("restores x86_64 and aarch64 systems only")
+                    && e.contains("the one 32-bit system it restores is Tiny Hat's 32-bit image, dumped offline with `bko-holt dump --disk`"),
+                "{e}"
+            );
+        }
+        // Every other dump's rescue machine is its own.
+        assert_eq!(rescue_machine(&dump("aarch64", "")), "aarch64");
+        assert_eq!(rescue_machine(&dump("riscv64", "")), "riscv64");
     }
 
     // --- Whole fake ARM64 systems: dump, then load's plan -----------------

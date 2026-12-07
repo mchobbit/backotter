@@ -207,6 +207,22 @@ if ! has_rule K-none && ! has_rule K-haiku; then
         [ -z "$l" ] || echo "link ${l##*/}"
         s=$(sed -n 's/^kernel_status=//p' "$b/grubenv" 2>/dev/null | head -n 1)
         echo "status ${s:--}"
+    elif has_rule K-tinyhat; then
+        # Tiny Hat (tinyhat.md): the kernel GRUB boots is TINYHAT's boot/vmlinuz ("boot V", its
+        # bzImage header's version, read as check-image.sh does; "boot none": unreadable), and the
+        # modules are the squashfs's /usr/lib/modules/V.
+        echo "running $r"
+        v=$(unshare -m sh -c 'd=$(mktemp -d) && mount -o ro "$1" "$d" || exit 1
+            k=$d/boot/vmlinuz o=$(od -An -tu2 -j526 -N2 "$d/boot/vmlinuz" 2>/dev/null | tr -d " ")
+            [ "$(od -An -c -j514 -N4 "$k" 2>/dev/null | tr -d " ")" = HdrS ] && [ -n "$o" ] &&
+                dd if="$k" bs=1 skip=$((o + 512)) count=128 2>/dev/null | tr "\0" "\n" | head -n 1 | cut -d" " -f1
+            umount "$d"; rmdir "$d"' sh "$(cat /run/tinyhat/bootdev 2>/dev/null)" 2>/dev/null)
+        echo "boot ${v:-none}"
+        for d in /usr/lib/modules/*/; do
+            [ -e "${d}modules.dep" ] || [ -e "${d}modules.order" ] || [ -e "${d}kernel" ] || continue
+            d=${d%/}
+            echo "installed ${d##*/}"
+        done
     elif has_rule K-uki; then
         # systemd-sysupdate (KDE Linux, GNOME OS; kde-linux.md): the version booted, each version
         # installed (newest first; "unfinished" one whose download was cut off, which sysupdate's

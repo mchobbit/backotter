@@ -104,6 +104,16 @@ UKI_NOT_NEWEST = "the booted version isn't the newest installed"
 UKI_UNBLESSED = "the booted version's UKI still has a boot counter"
 UKI_COUNTER = re.compile(r"\+\d+(-\d+)?\.efi\Z")
 UKI_EXTENSION = re.compile(r"/(extensions|confexts|portables)/")
+# K-tinyhat (Tiny Hat, tinyhat.md): one kernel, TINYHAT's boot/vmlinuz (p2: the image's, no package
+# of the root's), with boot/initramfs.img beside it, and its modules only in the squashfs
+# (/usr/lib/modules/V).  check-image.sh lists "kernel V [no-initrd] [no-modules]" ("kernel none":
+# p2 or its kernel unreadable); check-after.sh "running R", "boot V" ("boot none") and "installed
+# M" for each modules directory.  A release replaces all three at once (a rebuild: vm-update
+# refuses tinyhat64), so the running kernel must be TINYHAT's, with its modules.
+TINYHAT_UNREAD = "TINYHAT's boot/vmlinuz can't be read"
+TINYHAT_NO_INITRD = "no boot/initramfs.img beside TINYHAT's boot/vmlinuz"
+TINYHAT_NO_MODULES = "TINYHAT's kernel has no modules in the squashfs (/usr/lib/modules/V)"
+TINYHAT_NOT_BOOT = "the running kernel isn't TINYHAT's boot/vmlinuz"
 # K-slackware (Slackware, slackware.md): /boot/vmlinuz-TYPE-VERSION (huge or generic: upgradepkg
 # replaces a kernel package in place, so one of each at most), and the one the loader boots must
 # be the newest: LILO's /boot/map written after it (the map holds the kernel's sectors), or
@@ -1419,6 +1429,8 @@ def judge_kernels(sec, checks):
         return _snapcore_kernels(ks, (checks or {}).get("kernels_max") or SNAPCORE_KERNELS_MAX)
     if rule == "K-uki":
         return _uki_kernels(ks, limit)
+    if rule == "K-tinyhat":
+        return _tinyhat_kernels(ks)
     if limit and len(ks) > int(limit):
         return Need("FAIL", None, ["more kernels than the updater keeps"])
     if rule == "K-pve" and any(not x.endswith("-pve") for x in ks):
@@ -1540,6 +1552,34 @@ def _snapcore_kernels(ks, limit):
     if len(kernels) > int(limit):
         lines.append("more kernels than the updater keeps")
     return verdict_lines(lines, f"{len(kernels)} kernel{'s' if len(kernels) != 1 else ''}")
+
+
+def _tinyhat_kernels(ks):
+    """K-tinyhat's image check: check-image.sh's one "kernel V [no-initrd] [no-modules]" line."""
+    kernels = [x.split() for x in ks if x.split()[0] == "kernel" and len(x.split()) >= 2]
+    if not kernels:
+        return Need("FAIL", None, ["no kernel found"])
+    if len(kernels) > 1:
+        return Need("FAIL", None, ["more kernels than the updater keeps"])
+    f = kernels[0]
+    if f[1] == "none":
+        return Need("FAIL", None, [TINYHAT_UNREAD])
+    lines = [why for mark, why in (("no-initrd", TINYHAT_NO_INITRD), ("no-modules", TINYHAT_NO_MODULES))
+             if mark in f[2:]]
+    return verdict_lines(lines, f"1 kernel ({f[1]})")
+
+
+def _tinyhat_kernel_lines(kv, installed):
+    """K-tinyhat after the update: the running kernel is TINYHAT's boot/vmlinuz, with its modules."""
+    run, boot = kv.get("running"), kv.get("boot")
+    if not run:
+        return ["kernel unverified: no running kernel listed"]
+    if not boot or boot == "none":
+        return [f"kernel unverified: {TINYHAT_UNREAD}"]
+    out = [] if run == boot else [TINYHAT_NOT_BOOT]
+    if run not in installed:
+        out.append(NO_MODULES)
+    return out
 
 
 def _uki_kernels(ks, limit):
@@ -1777,6 +1817,8 @@ def newest_kernel_lines(lines, rule, sec=None, steps=None):
         return _snapcore_kernel_lines(kv, installed)
     if rule == "K-uki":
         return _uki_kernel_lines(kv, installed)
+    if rule == "K-tinyhat":
+        return _tinyhat_kernel_lines(kv, installed)
     if rule in ("K-deb", "K-fed", "K-void", "K-moss", "K-ostree", "K-gentoo", "K-anduinos", "K-abroot", "K-pve", "K-pika", "K-steamos",
                 "K-slackware", "K-sdbu", "K-mga", "K-pclos"):
         run = kv.get("running")

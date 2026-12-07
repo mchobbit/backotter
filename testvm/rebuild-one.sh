@@ -51,6 +51,7 @@ shares() {
     omnios60-mirror) echo omnios60 ;;       # built from omnios60's cloud image
     mageia10-luks) echo mageia10 ;;         # its Live ISO is in mageia10's folder
     guix15-lvm|guix15-zfs) echo guix15 ;;   # built from guix15's installation ISO
+    tinyhat64|tinyhat32) echo tinyhat ;;    # built from the tinyhat folder's written images
     esac
 }
 MODE=build
@@ -244,6 +245,20 @@ guix15|guix15-bios|guix15-luks|guix15-lvm|guix15-zfs) cmd=(asm $T/make-guix.sh -
 # every test boot of it does: the same machine, so it unlocks unattended.
 uc24)       cmd=(asm $T/make-ubuntu-core.sh uc24 /bkoscratch/rebuild-inputs/ubuntu-core24/ubuntu-core-24-amd64.img.xz "$W") ;;
 uc24-fde)   cmd=(asm $T/make-ubuntu-core.sh --recovery-key-file "$W.recovery" uc24-fde /bkoscratch/rebuild-inputs/ubuntu-core24/ubuntu-core-24-amd64.img.xz "$W") ;;
+# tinyhat64: Tiny Hat 1.0.8's written x86_64 image in /bkoscratch/rebuild-inputs/tinyhat
+# (its SHA-256 pinned in the builder; SHA256SUMS beside it, whose .asc was
+# checked with the signer's key from Arch Linux's keyring when it was fetched):
+# THDATA made by Tiny Hat's first boot, the key and dropbear put on it offline
+# (sudo: losetup, mount), then the package tree from Arch's mirrors as they
+# are at the rebuild, and the marks.  ~1 GiB of scratch in /mnt/bko-ram:
+# reserve 6 2.
+tinyhat64)  cmd=(asm $T/make-tinyhat.sh tinyhat64 $IN/tinyhat/tinyhat64-1.0.8.img.gz "$W") ;;
+# tinyhat32: the same from Tiny Hat 1.0.8's written i686 image beside it (its
+# SHA-256 pinned in the builder, in the same SHA256SUMS), every boot under
+# SeaBIOS (its kernel has no EFI; vm-run-options without --uefi, so the boot
+# check below is SeaBIOS too); the package tree from archlinux32's mirrors as
+# they are at the rebuild.  ~1 GiB of scratch in /mnt/bko-ram: reserve 6 2.
+tinyhat32)  cmd=(asm $T/make-tinyhat.sh tinyhat32 $IN/tinyhat/tinyhat32-1.0.8.img.gz "$W") ;;
 # gnomeos51, gnomeos51-tpm: upstream's raw pre-install (systemd-repart --image)
 # of GNOME OS 51.1's ISO in /bkoscratch/rebuild-inputs/gnomeos51 (its SHA-256
 # pinned in make-gnomeos.sh; GNOME publishes none), then the one update into
@@ -318,6 +333,8 @@ proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;
 qubes43) ISO=$IN/qubes43/Qubes-R4.3.2-x86_64.iso ;;
 uc24|uc24-fde) ISO=$IN/ubuntu-core24/ubuntu-core-24-amd64.img.xz what=image ;;
+tinyhat64) ISO=$IN/tinyhat/tinyhat64-1.0.8.img.gz what=image ;;
+tinyhat32) ISO=$IN/tinyhat/tinyhat32-1.0.8.img.gz what=image ;;
 steamos3) ISO=$IN/steamos3/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2 what=image ;;
 gnomeos51|gnomeos51-tpm) ISO=$IN/gnomeos51/gnome_os_51.1-x86_64.iso ;;
 esac

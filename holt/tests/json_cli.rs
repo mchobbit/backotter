@@ -690,6 +690,7 @@ fn no_commit_refuses_commit() {
 fn no_commit_stops_the_writing_helpers() {
     for h in [
         "snapcore-boot-areas",
+        "boot-areas",
         "md-lbs",
         "umount-tree",
         "efi-dedupe",

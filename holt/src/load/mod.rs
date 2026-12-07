@@ -43,6 +43,7 @@ pub mod snapcore;
 pub mod status;
 pub mod steamos;
 pub mod target;
+pub mod tinyhat;
 pub mod transactional;
 pub mod truenas;
 pub mod umounttree;

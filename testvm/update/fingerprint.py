@@ -99,8 +99,13 @@ LSM_NAMES = ("selinux-policy-targeted", "selinux-policy", "apparmor")
 # abroot: Vanilla OS, the present root's dpkg database (pkgset.sh), and its image's digest.
 # steamos: SteamOS 3, the booted slot's pacman database, the slot booted and both slots' builds.
 # snapcore: Ubuntu Core, its snaps' revisions and modeenv's picks (pkgset.sh; snapcore_facts()).
+# tinyhat: Tiny Hat, the pacman database (its whole list a digest of the boot facts) and the image
+# on TINYHAT: its release (VERSION_ID), the squashfs's SHA-256 and boot/vmlinuz's version
+# (docs/design/tinyhat.md).
 LINUX_KINDS = ("dpkg", "rpm", "pacman", "apk", "xbps", "eopkg", "moss", "portage", "pkgtools", "nixos", "guix", "abroot",
-               "steamos", "snapcore", "sysupdate")
+               "steamos", "snapcore", "sysupdate", "tinyhat")
+TINYHAT_BASE = (("version", "the release (os-release's VERSION_ID)"), ("sfs", "the squashfs's SHA-256 (TINYHAT's tinyhat/root.sfs)"),
+                ("kernel", "TINYHAT's boot/vmlinuz's version"))
 # sysupdate: KDE Linux and GNOME OS, whole OS images by systemd-sysupdate (sysupdate_facts()).
 # Ubuntu Core's modeenv keys that pkgset.sh lists (base snapcore-KEY VALUE), and the snaps
 # besides the ones those name that are its boot: snapd, which makes the boot chain and seals.
@@ -301,6 +306,13 @@ def read_facts(dump, ls):
             # Each slot's image is its kernel and boot files (the other's are no package here).
             for k in ("booted", "A", "B"):
                 f["boot"][f"steamos-{k}"] = need(ls.base.get(f"steamos-{k}"), f"SteamOS's {k} ({'slot' if k == 'booted' else 'build'})")
+        if kind == "tinyhat":
+            # The image is the boot: no package of the root's has the kernel, the initramfs or GRUB.
+            for k, what in TINYHAT_BASE:
+                f["boot"][f"tinyhat-{k}"] = need(ls.base.get(f"tinyhat-{k}"), what)
+            # The whole pacman list (the squashfs's and what the upper installed): a rebuild's
+            # packages, whichever moved.
+            f["boot"]["tinyhat-pacman"] = sha({n: sorted(v) for n, v in ls.pkgs.items()})
         f["zfs"] = ls.version(ZFS_NAMES)
         f["bcachefs"] = ls.version(["bcachefs-tools"])
         f["lsm"] = {n: ls.version([n]) for n in LSM_NAMES if ls.version([n]) is not None}

@@ -1180,10 +1180,10 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
     t.file("/proc/self/mountinfo", "")
         .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
     // A rescue system of the dump's own architecture (crate::arch), which
-    // load holds it to.
+    // load holds it to (x86_64 for Tiny Hat's 32-bit image).
     t.file(
         "/proc/sys/kernel/arch",
-        format!("{}\n", crate::arch::dump_machine(&v)),
+        format!("{}\n", crate::arch::rescue_machine(&v)),
     );
     let mut args = vec!["layout.json".to_string()];
     let disks = v

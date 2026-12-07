@@ -333,6 +333,24 @@ if ! has_rule K-none; then
         l=$(readlink "$b/kernel.efi" 2>/dev/null) l=${l%/kernel.efi}
         echo "link ${l##*/}" | sed 's/^link $/link none/'
     fi
+    # Tiny Hat (tinyhat.md): the one kernel is TINYHAT's boot/vmlinuz (p2, which the initramfs
+    # detaches: read through a read-only mount of /run/tinyhat/bootdev's device in a mount
+    # namespace of its own), "kernel V" by its bzImage header's version, marked "no-initrd" without
+    # boot/initramfs.img beside it and "no-modules" without /usr/lib/modules/V in the root (the
+    # squashfs's, the upper over it); "kernel none" when p2 or its kernel can't be read.
+    if has_rule K-tinyhat; then
+        v=$(unshare -m sh -c 'd=$(mktemp -d) && mount -o ro "$1" "$d" || exit 1
+            k=$d/boot/vmlinuz o=$(od -An -tu2 -j526 -N2 "$d/boot/vmlinuz" 2>/dev/null | tr -d " ")
+            [ "$(od -An -c -j514 -N4 "$k" 2>/dev/null | tr -d " ")" = HdrS ] && [ -n "$o" ] &&
+                dd if="$k" bs=1 skip=$((o + 512)) count=128 2>/dev/null | tr "\0" "\n" | head -n 1 | cut -d" " -f1
+            [ -s "$d/boot/initramfs.img" ] || echo no-initrd
+            umount "$d"; rmdir "$d"' sh "$(cat /run/tinyhat/bootdev 2>/dev/null)" 2>/dev/null)
+        k=$(printf '%s\n' "$v" | sed -n 1p) m=
+        case $k in '' | no-initrd) k=none ;; esac
+        case $v in *no-initrd) m=" no-initrd" ;; esac
+        [ "$k" = none ] || [ -d "/usr/lib/modules/$k" ] || m="$m no-modules"
+        echo "kernel $k$m"
+    fi
     # systemd-sysupdate (KDE Linux, GNOME OS; kde-linux.md): "uki NAME OSREL" for each UKI on the
     # ESP, OSREL the IMAGE_VERSION its .osrel section has ("-": none; the section is plain text,
     # before the kernel and the initrd, which are compressed), and "version JSON" for each version

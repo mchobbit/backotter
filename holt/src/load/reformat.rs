@@ -563,6 +563,8 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("KDE Linux".to_string())
     } else if id == Some(crate::steamos::OS_ID) {
         Some("SteamOS".to_string())
+    } else if crate::load::tinyhat::of(v).is_some() {
+        Some("Tiny Hat".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
     };

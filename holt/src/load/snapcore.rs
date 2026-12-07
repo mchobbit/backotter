@@ -381,15 +381,19 @@ fn boot_areas_script(exe: &str, layout: &str, disk: &str, dev: &str) -> String {
     )
 }
 
-/// `bko-holt snapcore-boot-areas LAYOUT DISK DEVICE` (not in the usage: run
-/// by load's boot stage): writes `boot.snapcore.boot_areas` back on DEVICE,
-/// the target of DISK: the MBR's first 440 bytes (GRUB's boot.img; the
-/// partition table after them is left alone), and the BIOS Boot
-/// partition's core.img at that partition's start, each checked against
-/// its SHA-256 in the dump first.
+/// `bko-holt snapcore-boot-areas LAYOUT DISK DEVICE`, and the same as
+/// `bko-holt boot-areas` (not in the usage: run by load's boot stage):
+/// writes the layout's boot areas back on DEVICE, the target of DISK: the
+/// MBR's first 440 bytes (GRUB's boot.img; the disk id and the partition
+/// table after them, bytes 440-511, are never written), and GRUB's core.img
+/// where it was: Ubuntu Core's (`boot.snapcore.boot_areas`) at its BIOS Boot
+/// partition's start, Tiny Hat's (`boot.tinyhat.boot_areas`) in the gap
+/// after the MBR, up to the first partition, which must start where it did
+/// (sector 2048) on DEVICE's own table.  Each is checked against its
+/// SHA-256 in the dump first.
 pub fn boot_areas_main(args: &[String]) -> u8 {
     let [layout, disk, dev] = args else {
-        eprintln!("usage: bko-holt snapcore-boot-areas LAYOUT DISK DEVICE");
+        eprintln!("usage: bko-holt boot-areas LAYOUT DISK DEVICE");
         return 2;
     };
     let run = || -> Result<String, String> {
@@ -398,6 +402,22 @@ pub fn boot_areas_main(args: &[String]) -> u8 {
                 .map_err(|e| format!("{layout}: {e}"))?;
         let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
         let writes = boot_area_writes(&v, disk)?;
+        // Tiny Hat's gap ends where the first partition starts: the table
+        // the partition stage wrote on DEVICE must say so, or nothing is
+        // written.
+        if let Some(first) = gap_first_partition(&v) {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::File::open(dev).map_err(|e| format!("{dev}: {e}"))?;
+            let mut mbr = [0u8; 512];
+            f.read_exact_at(&mut mbr, 0)
+                .map_err(|e| format!("{dev}: reading its MBR: {e}"))?;
+            let have = mbr_first_start(&mbr).map_err(|e| format!("{dev}: {e}"))?;
+            if have != first {
+                return Err(format!(
+                    "{dev}: its first partition starts at sector {have}, not at {first} as the dump's did: the gap's core.img isn't written over it"
+                ));
+            }
+        }
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(dev)
@@ -431,14 +451,53 @@ pub fn boot_areas_main(args: &[String]) -> u8 {
 /// One write snapcore-boot-areas makes: (offset, bytes, what).
 pub type Write = (u64, Vec<u8>, &'static str);
 
+/// The layout's boot areas: Ubuntu Core's, else Tiny Hat's.
+fn areas(v: &Value) -> Option<&Value> {
+    of(v)
+        .or_else(|| super::tinyhat::of(v))
+        .and_then(|x| x.get("boot_areas"))
+        .filter(|a| !a.is_null())
+}
+
+/// Where the first partition starts (in sectors) when the layout's boot
+/// areas have a gap to write (Tiny Hat's): what the target's own table must
+/// say before the gap is written.
+pub fn gap_first_partition(v: &Value) -> Option<u64> {
+    let a = areas(v)?;
+    a.get("gap").filter(|g| !g.is_null())?;
+    Some(
+        a.get("first_partition_lba")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    )
+}
+
+/// The lowest start (in sectors) of an MBR's primary partitions that are
+/// in use, from sector 0 as read: no 55AA signature, or no partition, is
+/// an error.
+pub fn mbr_first_start(mbr: &[u8]) -> Result<u64, String> {
+    if mbr.len() < 512 || mbr[510..512] != [0x55, 0xaa] {
+        return Err("its first sector has no MBR (no 55AA signature)".into());
+    }
+    (0..4)
+        .map(|i| &mbr[446 + 16 * i..446 + 16 * (i + 1)])
+        .filter(|e| e[4] != 0)
+        .map(|e| u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]])))
+        .filter(|&s| s > 0)
+        .min()
+        .ok_or_else(|| "its MBR has no partition".into())
+}
+
 /// The writes snapcore-boot-areas makes.  An empty BIOS Boot (the UC24 pc
 /// gadget's: it is UEFI only, and its MBR code says "Please boot in EFI
-/// mode") writes nothing there.
+/// mode") writes nothing there.  Tiny Hat's gap (sectors 1 up to its last
+/// non-zero one, GRUB's core.img) is written at sector 1, and the sectors
+/// after it up to the first partition with zeros, as the source had them:
+/// refused unless that partition started at sector 2048 and the gap ends
+/// before it.
 pub fn boot_area_writes(v: &Value, disk: &str) -> Result<Vec<Write>, String> {
-    let a = of(v)
-        .and_then(|sc| sc.get("boot_areas"))
-        .filter(|a| !a.is_null())
-        .ok_or("the layout has no boot.snapcore.boot_areas")?;
+    let a =
+        areas(v).ok_or("the layout has no boot.snapcore.boot_areas nor boot.tinyhat.boot_areas")?;
     if a.get("disk").and_then(Value::as_str) != Some(disk) {
         return Err(format!(
             "the layout's boot areas are {}'s, not {disk}'s",
@@ -480,6 +539,37 @@ pub fn boot_area_writes(v: &Value, disk: &str) -> Result<Vec<Write>, String> {
                 return Err("BIOS Boot's core.img doesn't fit where it was".into());
             }
             out.push((start, img, "BIOS Boot's core.img"));
+        }
+    }
+    if let Some(g) = a.get("gap").filter(|g| !g.is_null()) {
+        if let Some(img) = bytes(g.get("image_b64"), g.get("sha256"), "the gap's core.img")? {
+            let first = a
+                .get("first_partition_lba")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if first != crate::tinyhat::P1_START {
+                return Err(format!(
+                    "the first partition started at sector {first}, not at {}: the gap after the MBR isn't the one Tiny Hat's image has, and isn't written",
+                    crate::tinyhat::P1_START
+                ));
+            }
+            if g.get("first_sector").and_then(Value::as_u64) != Some(1) || img.len() % 512 != 0 {
+                return Err("the gap's core.img doesn't start at sector 1 in whole sectors".into());
+            }
+            let end = first * 512;
+            if 512 + img.len() as u64 > end {
+                return Err(format!(
+                    "the gap's core.img ({} bytes from sector 1) would reach the first partition at sector {first}",
+                    img.len()
+                ));
+            }
+            let mut b = img;
+            b.resize((end - 512) as usize, 0);
+            out.push((
+                512,
+                b,
+                "the gap's core.img (sectors 1 to the first partition)",
+            ));
         }
     }
     Ok(out)
@@ -649,9 +739,14 @@ mod tests {
             .file("/etc/x", "x");
         let root = t.root().to_string_lossy().into_owned();
         let list = |run_mnt: bool| {
-            let cmd = super::super::commands::atimes_cmd_in(&root, "before", &[], run_mnt)
-                .replace(&format!("{RUN_DIR}/atimes.before"), &format!("{root}/list"))
-                .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "");
+            let cmd = super::super::commands::atimes_cmd_in(
+                &root,
+                "before",
+                &[],
+                run_mnt.then_some("mnt"),
+            )
+            .replace(&format!("{RUN_DIR}/atimes.before"), &format!("{root}/list"))
+            .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "");
             assert!(run(&cmd).0, "{cmd}");
             std::fs::read(t.p("/list"))
                 .unwrap()

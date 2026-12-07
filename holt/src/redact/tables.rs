@@ -37,7 +37,7 @@ pub(super) const WELL_KNOWN: [&str; 7] = [
     "ffffffff-ffff-ffff-ffff-ffffffffffff",
 ];
 /// Hostnames installers give and live systems use: they identify no one.
-pub(super) const GENERIC_HOSTS: [&str; 43] = [
+pub(super) const GENERIC_HOSTS: [&str; 44] = [
     "",
     "(none)",
     "localhost",
@@ -93,10 +93,12 @@ pub(super) const GENERIC_HOSTS: [&str; 43] = [
     "dom0",
     // SteamOS: the hostname of every Deck image (docs/design/steamos.md).
     "steamdeck",
+    // Tiny Hat: the hostname of every image (docs/design/tinyhat.md).
+    "tinyhat",
 ];
 /// Labels (lower case, trailing digits and '*' dropped) that installers
 /// and partitioners write: kept, because they help and identify no one.
-pub(super) const GENERIC_LABELS: [&str; 97] = [
+pub(super) const GENERIC_LABELS: [&str; 100] = [
     "",
     "efi",
     "esp",
@@ -214,6 +216,12 @@ pub(super) const GENERIC_LABELS: [&str; 97] = [
     "kdelinux",
     "kdelinuxlive",
     "kdelinuxliveext",
+    // Tiny Hat: the labels of its boot partition and data partition, and
+    // of machine mode's save file, the same on every disk
+    // (docs/design/tinyhat.md).
+    "tinyhat",
+    "thdata",
+    "thconfig",
 ];
 /// The qubes Qubes OS 4.3 makes itself (its initial setup's system and
 /// default qubes, its templates, Whonix's): kept in qube names

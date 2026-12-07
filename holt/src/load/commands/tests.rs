@@ -851,6 +851,65 @@ fn mkfs_xfs_keeps_data_and_ag_size() {
     );
 }
 
+/// A small XFS (under 300 MiB, or with an internal log under 64 MiB:
+/// docs/design/tinyhat.md) is made with fstests' variables, which mkfs.xfs
+/// needs to make it at all; every other XFS's command is as it was.
+#[test]
+fn mkfs_xfs_small_ones_behind_the_test_variables() {
+    let xfs = |blocks: u64, log: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":{blocks},"ag_blocks":{},"log_blocks":{log},"label":"X"}}"#,
+            blocks / 4
+        ))
+        .unwrap()
+    };
+    let env = [
+        "env",
+        "TEST_DIR=1",
+        "TEST_DEV=1",
+        "QA_CHECK_FS=xfs",
+        "mkfs.xfs",
+    ];
+    for (what, c, logdev, want) in [
+        // Tiny Hat's TINYHAT: 716 MiB, a 4 MiB log.
+        ("TINYHAT", xfs(183_296, 1024), None, true),
+        // THDATA: 7.3 GiB, a 16 MiB log; and 64 MiB, the least persist makes.
+        ("THDATA", xfs(1_918_720, 4096), None, true),
+        ("THDATA 64 MiB", xfs(16_384, 4096), None, true),
+        // 200 MiB with a 64 MiB log: the size alone.
+        ("small", xfs(51_200, 16_384), None, true),
+        // Exactly the minimums, and a big one: as before.
+        ("300 MiB, 64 MiB log", xfs(76_800, 16_384), None, false),
+        ("rocky10 /", xfs(3_407_616, 16_384), None, false),
+        // An external log isn't the -l size= mkfs is given.
+        ("external log", xfs(3_407_616, 1024), Some("/dev/y"), false),
+    ] {
+        let a = mkfs_xfs("/dev/x", &c, logdev);
+        if want {
+            assert_eq!(a[..5], env, "{what}: {a:?}");
+        } else {
+            assert_eq!(a[0], "mkfs.xfs", "{what}: {a:?}");
+            assert!(!a.iter().any(|w| w.contains("TEST_")), "{what}: {a:?}");
+        }
+        assert_eq!(a.last().map(String::as_str), Some("/dev/x"));
+    }
+    // Without its sizes (--reformat's xfs, the kernel check's scratch
+    // image): as before.
+    let c = crate::json::parse(r#"{"block_size":4096,"ag_count":8}"#).unwrap();
+    assert_eq!(mkfs_xfs("/dev/x", &c, None)[0], "mkfs.xfs");
+    // The plan's program is mkfs.xfs, through env.
+    let cmd = Cmd::new(
+        &mkfs_xfs("/dev/x", &xfs(183_296, 1024), None)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        crate::load::jsonout::program_of(&cmd).as_deref(),
+        Some("mkfs.xfs")
+    );
+}
+
 /// PCLinuxOS's ESP (mkfs.vfat of dosfstools 3.0.28) has a FAT of 571
 /// sectors, 8 to a cluster, which mkfs.fat 4.2 makes 576 without `-a`;
 /// every other ESP's FAT is whole clusters, and gets no `-a`.
@@ -868,6 +927,56 @@ fn mkfs_fat_keeps_an_unaligned_fat() {
     );
     for (fat, spc) in [(576, 8), (561, 1), (8066, 1)] {
         assert!(!esp(fat, spc).contains(" -a "), "{fat} {spc}");
+    }
+}
+
+/// Tiny Hat's ESP (TH6): mkfs.fat in a 16 MiB image file, 32768 sectors,
+/// which mkfs.fat 4.2 on a disk of 63-sector tracks (a QEMU disk) made
+/// 32760 (520 tracks) without `-g`.  A FAT whose count isn't whole 63-sector
+/// tracks is told a geometry dividing it, mkfs.fat's own for an image file
+/// where that one does (2/32 here, as the source's boot sector has it);
+/// one of whole 63-sector tracks, or with no count, gets no `-g`, as before.
+#[test]
+fn mkfs_fat_keeps_a_sector_count_of_part_tracks() {
+    let fat = |total: Option<u64>, bps: u64| {
+        let t = total.map_or(String::new(), |t| format!(r#","total_sectors":{t}"#));
+        let c = format!(
+            r#"{{"fat_bits":16,"uuid":"1234-ABCD","bytes_per_sector":{bps},"sectors_per_cluster":4,"fats":2,"fat_sectors":32,"reserved_sectors":4,"root_entries":512,"hidden_sectors":0,"media":"0xf8"{t}}}"#
+        );
+        mkfs_fat("/dev/vdb1", &crate::json::parse(&c).unwrap()).join(" ")
+    };
+    assert_eq!(
+        fat(Some(32_768), 512),
+        "mkfs.fat -F 16 -i 1234ABCD -S 512 -s 4 -f 2 -R 4 -r 512 -h 0 -g 2/32 -M 0xf8 /dev/vdb1"
+    );
+    // Whole 63-sector tracks (QEMU's disks' ESPs), or no count: no -g.
+    for t in [Some(32_760), Some(1_048_572), None] {
+        assert!(!fat(t, 512).contains(" -g "), "{t:?}");
+    }
+    let g = |t: u64, bps: u64| {
+        let f = fat(Some(t), bps);
+        let w: Vec<&str> = f.split(' ').collect();
+        let i = w.iter().position(|&x| x == "-g").unwrap_or_else(|| panic!("{f}"));
+        w[i + 1].to_string()
+    };
+    // mkfs.fat's own geometry for an image file of that size, where its
+    // sectors per track divide the count (seen with mkfs.fat 4.2).
+    assert_eq!(g(4_096, 512), "2/16"); // 2 MiB
+    assert_eq!(g(71_680, 512), "8/32"); // 35 MiB
+    assert_eq!(g(524_288, 512), "16/32"); // 256 MiB
+    // Else Linux's 64/32, where 32 divides it (the Thinkpad's NVMe ESPs).
+    assert_eq!(g(1_048_576, 512), "64/32"); // 512 MiB: 32/63 by the table
+    assert_eq!(g(2_201_600, 512), "64/32"); // bs1-ubuntu2610-zfsenc's
+    assert_eq!(g(16_777_216, 512), "64/32"); // 8 GiB: 255/63 by the table
+    // Else the largest sectors per track up to 63 that divide it.
+    assert_eq!(g(1_000_005, 512), "16/15"); // 3 x 5 x 163 x 409
+    assert_eq!(g(32_755, 512), "2/5"); // 5 x 6551
+    assert_eq!(g(2_053, 512), "2/1"); // a prime
+    // The table counts bytes: 4096-byte sectors make a bigger disk.
+    assert_eq!(g(4_096, 4_096), "2/32"); // 16 MiB
+    for t in [4_096_u64, 32_768, 71_680, 524_288, 1_048_576, 1_228_672, 1_000_005, 32_755, 2_053] {
+        let s: u64 = g(t, 512).split_once('/').unwrap().1.parse().unwrap();
+        assert!(s <= 63 && t % s == 0, "{t}: {s}");
     }
 }
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
@@ -1059,13 +1168,15 @@ fn a_4kn_layout_makes_what_the_source_had() {
             set(&mut v, &at("end_lba"), (start + sectors - 1).into());
         }
         // The ESP's FAT32 as mkfs.fat makes it on 4096-byte sectors: one a
-        // cluster, its sector counts an eighth, its start in them.
+        // cluster, its sector counts an eighth, its start in them, its size
+        // whole 63-sector tracks of them (the corpus's debian13-4kn: 2080
+        // tracks of its 131072-sector partition).
         let esp = |k: &str| disk(&["partitions", "0", "content", k]);
         for (k, x) in [
             ("bytes_per_sector", 4096u64),
             ("sectors_per_cluster", 1),
             ("fat_sectors", 128),
-            ("total_sectors", 131_071),
+            ("total_sectors", 131_040),
             ("hidden_sectors", 256),
         ] {
             set(&mut v, &esp(k), x.into());

@@ -68,6 +68,22 @@
 # running system has /system, and the same disk's ESP at
 # MOUNTPOINT/@system/boot: the tree bko-holt's dump lists (mount_kdelinux
 # below).  vm-chroot runs commands in the composed system.
+# Tiny Hat (docs/design/tinyhat.md: tinyhat64), found by its MBR disk id
+# 0x7417a700 and an XFS labelled TINYHAT as partition 2: there is no root
+# filesystem (/ is an overlay the initramfs makes of TINYHAT's
+# tinyhat/root.sfs, a squashfs, and THDATA's root-<time>/upper), so
+# MOUNTPOINT gets a read-only tmpfs (dated 1970) with partition 1 (the ESP)
+# at run/tinyhat/esp, partition 2 (TINYHAT) at run/tinyhat/boot and
+# partition 3 (THDATA) at persist: the tree bko-holt's dump lists
+# (mount_tinyhat below).  By device, XFS with nouuid: every Tiny Hat disk has
+# the same labels and XFS UUID.  vm-chroot refuses it: there is no root to
+# enter.  With --ro, an XFS whose log isn't clean (THDATA's, after every
+# poweroff) is read through a throwaway snapshot where the log is replayed,
+# so the tree is the guest's true state; the image is never written.
+# VM_MOUNT_TINYHAT_ESP_OPTS=OPTS mounts the ESP with OPTS too (uid=,
+# gid=, fmask=, dmask=, tz=: the options a live dump read it through, udev's
+# automount's, so a backup records the owners load's restore can set on a
+# vfat mounted the same way: HoltTest1's tinyhat64, ht1.sh).
 # SteamOS 3 (docs/design/steamos.md: steamos3), found by its eight GPT names
 # (esp, efi-A, efi-B, rootfs-A, rootfs-B, var-A, var-B, home): MOUNTPOINT
 # gets the slot steamcl would boot by the ESP's records (steamos/confs.py),
@@ -373,6 +389,24 @@ if [[ ${#steamos_part[@]} -eq 8 ]]; then
     [[ ${#steamos_twice[@]} -eq 0 ]] || { undo; die "SteamOS: more than one partition named ${!steamos_twice[*]}: one SteamOS disk at a time"; }
     steamos=yes
 fi
+# Tiny Hat (above): the XFS labelled TINYHAT that is partition 2 of an MBR
+# disk whose id is 0x7417a700, once; THDATA is partition 3 of that disk and
+# the ESP partition 1.  By device, never by label or UUID: every Tiny Hat
+# disk has the same label and XFS UUID.
+tinyhat="" tinyhat_esp="" tinyhat_boot="" tinyhat_data=""
+for p in "${parts[@]}"; do
+    [[ $(blkid -p -s TYPE -o value "$p" 2>/dev/null || true) == xfs &&
+       $(blkid -p -s LABEL -o value "$p" 2>/dev/null || true) == TINYHAT &&
+       $(blkid -p -s PART_ENTRY_NUMBER -o value "$p" 2>/dev/null || true) == 2 ]] || continue
+    th_disk=${p%p2}
+    [[ $th_disk != "$p" && $(blkid -p -s PTTYPE -o value "$th_disk" 2>/dev/null || true) == dos &&
+       $(blkid -p -s PTUUID -o value "$th_disk" 2>/dev/null || true) == 7417a700 ]] || continue
+    [[ -z $tinyhat ]] || { undo; die "Tiny Hat: two TINYHAT disks ($tinyhat_boot, $p): one Tiny Hat disk at a time"; }
+    tinyhat=yes tinyhat_esp=${th_disk}p1 tinyhat_boot=$p tinyhat_data=""
+    if [[ -b ${th_disk}p3 && $(blkid -p -s LABEL -o value "${th_disk}p3" 2>/dev/null || true) == THDATA ]]; then
+        tinyhat_data=${th_disk}p3
+    fi
+done
 # snapcore_key: the recovery key in $key as the 16 bytes its LUKS2 keyslot
 # holds, on stdout (a pipe to cryptsetup): converted from the dashed digits
 # by recovery-key-bytes.py's convert(), or a file of 16 bytes as it is.
@@ -1153,6 +1187,74 @@ mount_snapcore() {
         { undo; die "Ubuntu Core: ubuntu-data holds no system-data/var/lib/snapd/modeenv"; }
 }
 
+# xfs_log_clean DEVICE: whether the XFS on DEVICE has a clean log, by
+# xfs_logprint -t's "state: <CLEAN>" (it only reads).  No xfs_logprint, or
+# no answer, counts as not clean.
+xfs_log_clean() {
+    local s=""
+    command -v xfs_logprint >/dev/null || return 1
+    s=$(xfs_logprint -t "$1" 2>/dev/null | sed -n 's/.*state: <\([A-Z]*\)>.*/\1/p' | head -n 1) || true
+    [[ $s == CLEAN ]]
+}
+# xfs_replay_snapshot DEVICE: a throwaway writable snapshot of DEVICE
+# (device-mapper's snapshot target, which reads its origin only: here the
+# read-only nbd partition), its copy-on-write space a sparse file vm-umount
+# deletes ("cow" in the state file, as a RAID member's); its device on stdout.
+xfs_replay_snapshot() {
+    local f l c
+    f=$(mktemp -p "${TMPDIR:-/tmp}" vm-mount-cow.XXXXXX) || return 1
+    truncate -s 1G "$f"
+    l=$(losetup --find --show "$f") || { rm -f "$f"; return 1; }
+    c=vm-mount-$$-cow-${1##*/}
+    dmsetup create "$c" --table "0 $(blockdev --getsz "$1") snapshot $1 $l N 8" ||
+        { losetup -d "$l"; rm -f "$f"; return 1; }
+    echo "cow $c $l $f" >>"$state"
+    udevadm settle
+    realpath "/dev/mapper/$c"
+}
+
+# Tiny Hat (above): a read-only tmpfs at MP, dated 1970 as Ubuntu Core's,
+# holding the three mount points of docs/design/tinyhat.md's tree, each
+# partition mounted there by device (mount_fs: XFS with nouuid, so a second
+# Tiny Hat disk's, or a restore's, mounts beside it).  THDATA is made at
+# the first boot: a disk never booted has none, and its /persist stays empty.
+# Tiny Hat never unmounts THDATA cleanly at poweroff: its XFS log is left
+# dirty, and with --ro mount_fs's norecovery would show THDATA without the
+# logged changes (stale times and files: HoltTest1's tinyhat64, TH6).  So
+# with --ro an XFS of the disk whose log isn't clean is mounted (ro, nouuid,
+# with recovery) from a throwaway snapshot of its partition, where the
+# kernel replays the log: the true state, the image never written.  One
+# with a clean log (a restore never booted; TINYHAT so far) is mounted as
+# ever.  Without --ro the mount replays the log into the image itself.
+mount_tinyhat() {
+    local r dev at t
+    mount -t tmpfs -o mode=0755,size=1m vm-mount-tinyhat "$mp" || { undo; die "Tiny Hat: could not mount a tmpfs at $mp"; }
+    mkdir -p "$mp"/run/tinyhat/{esp,boot} "$mp/persist"
+    touch -d @0 "$mp" "$mp/run" "$mp/run/tinyhat" "$mp"/run/tinyhat/* "$mp/persist"
+    mount -o remount,ro "$mp"
+    for r in "$tinyhat_esp:run/tinyhat/esp:vfat" "$tinyhat_boot:run/tinyhat/boot:xfs" "$tinyhat_data:persist:xfs"; do
+        IFS=: read -r dev at t <<<"$r"
+        if [[ -z $dev ]]; then
+            echo "vm-mount: Tiny Hat: no THDATA (partition 3) on the disk: never booted; /persist left empty" >&2
+            continue
+        fi
+        [[ $(blkid -s TYPE -o value "$dev" 2>/dev/null || true) == "$t" ]] ||
+            { undo; die "Tiny Hat: $dev holds $(blkid -s TYPE -o value "$dev" 2>/dev/null || echo nothing), not $t"; }
+        local o=""; [[ $t != vfat ]] || o=${VM_MOUNT_TINYHAT_ESP_OPTS:-}
+        [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "Tiny Hat: VM_MOUNT_TINYHAT_ESP_OPTS: not mount options: $o"; }
+        if [[ $ro == yes && $t == xfs ]] && ! xfs_log_clean "$dev"; then
+            local snap
+            snap=$(xfs_replay_snapshot "$dev") || { undo; die "Tiny Hat: could not make a throwaway snapshot of $dev"; }
+            echo "vm-mount: Tiny Hat: $dev's XFS log needs recovery: replayed into a throwaway snapshot ($snap), the image untouched" >&2
+            mount -t xfs -o ro,nouuid "$snap" "$mp/$at" || { undo; die "Tiny Hat: could not mount $dev (its snapshot $snap, log replayed) at /$at"; }
+        else
+            mount_fs "$dev" "$mp/$at" "$o" || { undo; die "Tiny Hat: could not mount $dev at /$at"; }
+        fi
+    done
+    [[ -f $mp/run/tinyhat/boot/tinyhat/root.sfs ]] ||
+        { undo; die "Tiny Hat: TINYHAT ($tinyhat_boot) holds no tinyhat/root.sfs"; }
+}
+
 # KDE Linux (above): no partition holds an fstab.  The root is what gpt-auto
 # finds: the btrfs on the root-x86-64 partition, or on the LUKS volume in it
 # (open_luks's vm-mount-PID-PARTITION).  Looked at read-only first, so a
@@ -1236,6 +1338,10 @@ fi
 if [[ -n $snapcore ]]; then
     mount_snapcore
     root=${snapcore_part[ubuntu-data]}
+fi
+if [[ -z $root && -n $tinyhat ]]; then
+    mount_tinyhat
+    root=$tinyhat_boot
 fi
 # (Not under the ERR trap: mount_abroot fails by itself, through undo and die.)
 [[ -n $root ]] || { mount_abroot && root=$abroot_root; }
@@ -1335,11 +1441,12 @@ if command -v zpool >/dev/null; then
 fi
 
 # The guest's other filesystems, parents before children.
-[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $steamos ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
+[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $steamos || -n $tinyhat ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
 [[ -z $abroot_present ]] || fstab_file=/dev/null     # mount_abroot mounted the tree
 [[ -z $snapcore ]] || fstab_file=/dev/null           # mount_snapcore did: Ubuntu Core has no fstab of them
 [[ -z $kdelinux_root ]] || fstab_file=/dev/null      # mount_kdelinux did: KDE Linux has no fstab
 [[ -z $steamos ]] || fstab_file=/dev/null            # mount_steamos did: its fstab names by-partsets links only
+[[ -z $tinyhat ]] || fstab_file=/dev/null            # mount_tinyhat did: Tiny Hat's fstab is comments only
 # The spec fstab gives /: whatever else it names is on the root's device,
 # whatever resolve makes of the name (Guix's installer names every
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
@@ -1481,3 +1588,4 @@ findmnt -R -n -o TARGET,SOURCE,FSTYPE "$mp" | sed 's/^/  /'
 [[ -z $kdelinux_root ]] || echo "KDE Linux: the btrfs top level (the running system's /system), with the ESP at /@system/boot; vm-chroot runs commands in the composed system"
 [[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"
+[[ -z $tinyhat ]] || echo "Tiny Hat: no root filesystem (/ is an overlay of TINYHAT's tinyhat/root.sfs and THDATA's root-*/upper); its three partitions at /run/tinyhat/esp, /run/tinyhat/boot and /persist on a read-only tmpfs"

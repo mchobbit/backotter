@@ -90,8 +90,8 @@ records and says so under \"warnings\".
                   /dev path, a /dev/disk/by-id link or the disk's serial.
                   Linux and FreeBSD only
   --disk DEV      describe the system on these disks instead (Linux only):
-                  one that can't run bko-holt itself (Redox, Sculpt OS),
-                  read off its disks attached here
+                  one that can't run bko-holt itself (Redox, Sculpt OS), or
+                  Tiny Hat offline, read off its disks attached here
   --sysroot DIR   describe the tree under DIR (its own sys/, proc/, dev/,
                   etc/, run/ and boot/) instead of this system, running no
                   commands; for tests
@@ -120,8 +120,9 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 12] = [
+const WRITING_HELPERS: [&str; 13] = [
     "snapcore-boot-areas",
+    "boot-areas",
     "md-lbs",
     "umount-tree",
     "efi-dedupe",
@@ -177,7 +178,7 @@ fn main() -> ExitCode {
         Some("luks-headers") => ExitCode::from(bko_holt::luksfetch::main(&args[1..])),
         Some("snapshot-layout") => ExitCode::from(bko_holt::snaplayout::main(&args[1..])),
         // Not in the usage: run by load's close, partition and boot stages.
-        Some("snapcore-boot-areas") => {
+        Some("snapcore-boot-areas" | "boot-areas") => {
             ExitCode::from(bko_holt::load::snapcore::boot_areas_main(&args[1..]))
         }
         Some("md-lbs") => ExitCode::from(bko_holt::mdsb::main(&args[1..])),
@@ -195,6 +196,9 @@ fn main() -> ExitCode {
         // Nor here: an illumos backup's (README.md) and load's mount stage's.
         // Its read-write form refuses under BKO_HOLT_NO_COMMIT itself.
         Some("zfs-mount") => ExitCode::from(bko_holt::load::zfsmount::main(&args[1..])),
+        // Nor here: a backup's read-only mount of an XFS that isn't mounted
+        // (a dump's mount hint names it; README.md).  It writes no disk.
+        Some("xfs-mount") => ExitCode::from(bko_holt::xfslog::main(&args[1..])),
         Some("-h" | "--help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS

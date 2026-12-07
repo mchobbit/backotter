@@ -207,6 +207,14 @@ case $VARIANT in
     smaller)             DELTA=-$((1 << 30)); FIT=1 ;;
     nearfull|refuse)     DELTA=-$((1 << 30)); FIT=1; FITONLY=1 ;;
 esac
+# Tiny Hat (docs/design/tinyhat.md, HoltTest1's cells c and d): an 8 GiB
+# guest restored onto 12 GiB, which Tiny Hat grows THDATA into at its first
+# boot (no --fit-largest), and onto 6 GiB under --fit-largest, which takes
+# 2 GiB (27 %) of THDATA's 7.3: 30 %.
+case $G:$VARIANT in
+    tinyhat*:bigger)     DELTA=$((4 << 30)) ;;
+    tinyhat*:smaller)    DELTA=-$((2 << 30)) FIT_PCT=30 ;;
+esac
 if [[ -n $FITONLY ]]; then
     HT_DONE_PHASE=rebuild   # ht1-lib's ht_end: the run is whole after it
     [[ ${#PHASES[@]} -gt 0 ]] || PHASES=(source rebuild)
@@ -460,6 +468,7 @@ ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
 HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
+HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
 HT_ZIP=(src-meta.json dst-meta.json)
 # t2-only: json
@@ -497,6 +506,9 @@ ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; };
 # own TMO=8, so a guest not up yet costs no more.
 sshk() { local key=$1; shift; timeout "${TMO:-600}" ssh -q -i "$key" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=$SSH_CTO -o ServerAliveInterval=15 root@127.0.0.1 "$@"; }
 scpk() { local key=$1; shift; timeout 300 scp -q -i "$key" -P "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$@"; }
+# gput KEY FILE PATH: FILE to the guest's PATH, executable; over ssh's stdin
+# when scp fails (Tiny Hat's dropbear has no sftp-server, nor scp).
+gput() { scpk "$1" "$2" "root@127.0.0.1:$3" 2>/dev/null || sshk "$1" "cat > '$3' && chmod 755 '$3'" < "$2"; }
 # edges_read KEY CMD FILE WANT: the disks' first and last MiB (CMD, which only
 # reads) into FILE, WANT lines, one a disk.  sshk waits SSH_CTO seconds for the
 # sshd to answer, and on a loaded host a slow one answers nothing at all, so an
@@ -638,7 +650,7 @@ if command -v zpool >/dev/null && [ -n "$(zpool list -H -o name 2>/dev/null)" ];
 [ -r /proc/mdstat ] && command -v mdadm >/dev/null && for a in $(awk "/^md/ {print \$1}" /proc/mdstat); do st=$(mdadm --detail /dev/$a | sed -n "s/^ *State : *//p" | sed "s/ *$//"); case $st in clean|active|"active, resyncing"|"clean, resyncing") echo "$a $st" ;; "clean, degraded"|"active, degraded") [ "${DEGRADED:-0}" = 1 ] && echo "$a $st" || no "$a: $st" ;; *) no "$a: $st" ;; esac; done
 [ -f /etc/crypttab ] && awk "\$1 !~ /^#/ && NF" /etc/crypttab | grep -q . && ! command -v cryptsetup >/dev/null && gone cryptsetup
 [ -f /etc/crypttab ] && command -v cryptsetup >/dev/null && for c in $(awk "\$1 !~ /^#/ && NF {print \$1}" /etc/crypttab); do cryptsetup status "$c" 2>/dev/null | grep -q "is active" && echo "$c open" || no "LUKS $c not open"; done
-ls /var/log/bko-holt/load.log >/dev/null 2>&1 && echo "load log kept" || no "/var/log/bko-holt/load.log missing"
+{ ls /var/log/bko-holt/load.log || ls /var/lib/tinyhat/bko-holt/load.log; } >/dev/null 2>&1 && echo "load log kept" || no "/var/log/bko-holt/load.log missing"
 exit $f'
 # HT_REFORMAT's /=TYPE of another type than ext4: load's fstab rewrite gives
 # / pass 0 (judge.py reformat_expect), which findmnt --verify before
@@ -1188,6 +1200,285 @@ EOF
         fi
     done
 done'
+# Tiny Hat (docs/design/tinyhat.md, "Tests": HoltTest1 1Obscure, TH6;
+# tinyhat64): / is an overlay of TINYHAT's squashfs and THDATA's upper, so
+# the restore's proof is what the system shows, not what a root holds.
+# TINYHAT_PROBE's "TH key=value" lines (read-only) are recorded on the source
+# (logs/source-tinyhat.txt) and on each restored boot and held to the
+# source's (tinyhat_compare): the marks, the whiteout, the opaque directory,
+# the package, the home file, THDATA's one root and one THDATA, the machine
+# ID and dropbear's host key (made once, at the build's first boot).  Then
+# tinyhat_verify: the MBR code and the gap as the source's (cell b), the
+# restored disk booted on an overlay of its own (twice for `bigger`, cell c:
+# Tiny Hat grows THDATA at its first boot and the filesystem at the next),
+# judged block by block (p2: only its superblock and log; sectors 0-2047:
+# nothing, but `bigger`'s partition entry) and file by file (judge.py fs
+# --tinyhat-booted: the settled churn of a boot), and the plain run's
+# restored disk booted by SeaBIOS too (cell b).
+tinyhat=0; case $G in tinyhat*) tinyhat=1 ;; esac
+TINYHAT_PROBE='kv() { printf "TH %s=%s\n" "$1" "$2"; }
+kv firmware "$([ -d /sys/firmware/efi ] && echo uefi || echo bios)"
+kv machine "$(uname -m)"
+kv kernel "$(uname -r)"
+kv version_id "$(. /etc/os-release; echo "$VERSION_ID")"
+kv persistroot "$(cat /run/tinyhat/persistroot 2>/dev/null)"
+kv roots "$(cd /persist 2>/dev/null && echo $(ls -d root-* 2>/dev/null))"
+kv thdata "$(blkid -o device -t LABEL=THDATA 2>/dev/null | sort | tr "\n" " ")"
+kv tinyhat "$(blkid -o device -t LABEL=TINYHAT 2>/dev/null | sort | tr "\n" " ")"
+kv mark "$(cat /etc/bko-mark 2>/dev/null)"
+kv home_mark "$(cat /home/tinyhat/bko-home 2>/dev/null)"
+kv home_mark_owner "$(stat -c %U:%G:%a /home/tinyhat/bko-home 2>/dev/null)"
+kv whiteout_gone "$([ -e /usr/share/licenses/dropbear/LICENSE ] && echo no || echo yes)"
+kv opaque_dir "$(echo $(ls -A /usr/share/licenses/zlib 2>/dev/null))"
+kv package "$(pacman -Q tree 2>/dev/null)"
+kv packages "$(pacman -Q 2>/dev/null | md5sum | cut -c1-32)"
+kv machine_id "$(cat /etc/machine-id 2>/dev/null)"
+kv dropbear_keys "$(cat /etc/dropbear/*_host_key 2>/dev/null | md5sum | cut -c1-32) $(ls /etc/dropbear 2>/dev/null | tr "\n" " ")"
+kv persist_service "$(systemctl is-active tinyhat-persist.service 2>/dev/null)"
+kv thdata_part_bytes "$(( $(cat /sys/class/block/vda3/size 2>/dev/null || echo 0) * 512 ))"
+kv thdata_fs_bytes "$(xfs_info /persist 2>/dev/null | sed -n "s/^data *= *bsize=\([0-9]*\) *blocks=\([0-9]*\),.*/\1 \2/p" | { read -r b n && echo $((b * n)); })"
+kv disk_bytes "$(( $(cat /sys/class/block/vda/size 2>/dev/null || echo 0) * 512 ))"
+kv grow_pending "$([ -e /persist/.tinyhat-grow ] && echo yes || echo no)"
+kv load_log "$(ls /var/lib/tinyhat/bko-holt/ 2>/dev/null | tr "\n" " ")"
+kv grubenv "$(tr -d "#" < "$(findmnt -rno TARGET -S /dev/vda1 | head -1)/tinyhat/grubenv" 2>/dev/null | tr -s "\n" " ")"'
+# The fields held to the source's on every restored boot.
+TINYHAT_SAME="kernel version_id persistroot roots thdata tinyhat mark home_mark home_mark_owner whiteout_gone opaque_dir package packages machine_id dropbear_keys persist_service"
+tinyhat_record() {  # WHO KEY
+    ((tinyhat)) || return 0
+    sshk "$2" "$TINYHAT_PROBE" > "$R/logs/$1-tinyhat.txt" 2>&1
+}
+th_val() { sed -n "s/^TH $2=//p" "$1" | head -1; }   # FILE KEY
+tinyhat_compare() {  # WHO FIRMWARE: logs/WHO-tinyhat.txt against the source's
+    ((tinyhat)) || return 0
+    local s=$R/logs/source-tinyhat.txt f=$R/logs/$1-tinyhat.txt k bad_=() got
+    for k in $TINYHAT_SAME; do
+        [[ $(th_val "$f" "$k") == "$(th_val "$s" "$k")" ]] || bad_+=("$k: \"$(th_val "$f" "$k")\", source \"$(th_val "$s" "$k")\"")
+    done
+    [[ $(th_val "$f" firmware) == "$2" ]] || bad_+=("firmware $(th_val "$f" firmware), want $2")
+    [[ $(th_val "$s" roots) == root-* && $(th_val "$s" roots) != *" "* ]] || bad_+=("the source's THDATA holds \"$(th_val "$s" roots)\", not one root-<time>")
+    [[ -n $(th_val "$s" mark) && $(th_val "$s" whiteout_gone) == yes && -n $(th_val "$s" opaque_dir) && -n $(th_val "$s" package) && -n $(th_val "$s" home_mark) ]] ||
+        bad_+=("the source lacks a test mark (logs/source-tinyhat.txt)")
+    [[ $(th_val "$f" load_log) == *load.log* ]] || bad_+=("no load.log in /var/lib/tinyhat/bko-holt (THDATA's state/bko-holt)")
+    if ((${#bad_[@]})); then
+        bad "Tiny Hat, $1 ($2): $(printf '%s; ' "${bad_[@]}")(logs/$1-tinyhat.txt)"
+    else
+        got="mark, whiteout, opaque $(th_val "$f" opaque_dir), $(th_val "$f" package), home file, $(th_val "$f" roots) alone, THDATA $(th_val "$f" thdata), machine ID and dropbear's host key as the source's"
+        ok "Tiny Hat, $1 ($2): $got"
+    fi
+}
+# Tiny Hat's 32-bit image (tinyhat32; docs/design/tinyhat.md, "The i686,
+# aarch64 and rpi4 images", TH9): bko-holt is a 64-bit program its kernel
+# can't run, so th_offline (the source's uname -m, logs/source-tinyhat.txt,
+# not x86_64) has both dumps made by `bko-holt dump --disk` in the rescuer,
+# the disk attached as vdb on a throwaway overlay (tinyhat_offline_dump), never
+# in the guest; the dump names that disk vdb, so load maps vdb (DOFF: the
+# dump's disks start one letter on).  Its kernel has no EFI: it boots by
+# SeaBIOS only (vm-run-options without --uefi), so cell b is its every boot.
+# The Debian 13 rescuer has no unsquashfs (squashfs-tools), which dump reads
+# the squashfs's os-release with: THDEBS's squashfs-tools deb (Debian 13's
+# own, 4.6.1-1; its libraries are in the rescuer) is installed in that
+# throwaway rescuer when it lacks it.
+THDEBS=$BIN/tinyhat
+th_offline() {
+    local m
+    ((tinyhat)) && m=$(th_val "$R/logs/source-tinyhat.txt" machine 2>/dev/null) && [[ -n $m && $m != x86_64 ]]
+}
+tinyhat_offline_dump() {  # IMAGE OUT NAME
+    local o=$R/tmp/rescuer-dump-$3.qcow2 ov=$R/tmp/disk-dump-$3.qcow2 rc
+    mkdir -p "$R/tmp"; rm -f "$o" "$ov"; rm -rf "$S/th-debs"
+    mkdir -p "$S/th-debs" && cp "$THDEBS"/squashfs-tools_*.deb "$S/th-debs/" && chmod -R a+rX "$S" ||
+        { echo "no $THDEBS/squashfs-tools_*.deb (Debian 13's squashfs-tools, for the rescuer)" > "$R/logs/dump-$3.err"; return 1; }
+    qemu-img create -q -f qcow2 -b "$RESCUER_IMG" -F qcow2 "$o" && qemu-img create -q -f qcow2 -b "$(realpath "$1")" -F qcow2 "$ov" ||
+        { echo "the throwaway overlays" > "$R/logs/dump-$3.err"; return 1; }
+    vm_up "$o" "$R/logs/dump-$3-serial.log" "${rfw[@]}" --memory 3072 --disk "$ov" -- \
+        -virtfs "local,path=$S,mount_tag=bkoshare,security_model=none,readonly=on"
+    if ! vm_wait "$rkey"; then echo "the rescuer didn't answer SSH (logs/dump-$3-serial.log)" > "$R/logs/dump-$3.err"; vm_down "$rkey"; rm -f "$o" "$ov"; return 1; fi
+    sshk "$rkey" 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share || exit 1
+command -v unsquashfs >/dev/null && { echo "setup: unsquashfs there"; exit 0; }
+echo "setup: installing" /mnt/share/th-debs/*.deb; dpkg -i /mnt/share/th-debs/*.deb >/dev/null && unsquashfs -version | head -n 1' > "$R/logs/dump-$3-setup.log" 2>&1 ||
+        { echo "rescuer setup (share, squashfs-tools): $(tail -n 1 "$R/logs/dump-$3-setup.log")" > "$R/logs/dump-$3.err"; vm_down "$rkey"; rm -f "$o" "$ov"; return 1; }
+    sshk "$rkey" "$RHOLT dump --disk /dev/vdb" > "$2" 2> "$R/logs/dump-$3.err"; rc=$?
+    vm_down "$rkey"
+    # What the dump wrote to the disk: nothing (its overlay holds no data).
+    if [[ -n $(ht_qemus "$R") ]]; then
+        echo "the rescuer didn't power off" >> "$R/logs/dump-$3.err"; rc=1
+    elif qemu-img map --output=json "$ov" > "$R/tmp/dump-$3-map.json" && python3 -I -c 'import json, sys; sys.exit(1 if any(e.get("depth") == 0 and e.get("data") for e in json.load(open(sys.argv[1]))) else 0)' "$R/tmp/dump-$3-map.json"; then
+        :
+    else
+        echo "the dump wrote to the disk it read (its throwaway overlay has data: logs/dump-$3-map.json)" >> "$R/logs/dump-$3.err"
+        cp "$R/tmp/dump-$3-map.json" "$R/logs/"; rc=1
+    fi
+    rm -f "$o" "$ov" "$R/tmp/dump-$3-map.json"; rm -rf "$S/th-debs"
+    return $rc
+}
+# ESP_OPTS: the options the source's live dump read the ESP through (udev's
+# automount at /media/vda1: uid, gid, fmask, dmask), with tz=UTC, for every
+# vm-mount of a Tiny Hat disk here (VM_MOUNT_TINYHAT_ESP_OPTS): the backup
+# then records the owners load's restore sets on a vfat it mounts the same
+# way (a chown to root fails there), and FAT's local times read alike.
+tinyhat_env() {
+    ((tinyhat)) || return 0
+    local o
+    o=$(python3 -I - "$R/dumps/src.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+st = d["storage"]
+src = next((b for b in st.get("backup_sources") or [] if b.get("path") == "/run/tinyhat/esp"), {})
+m = next((m for m in st.get("mounts") or [] if src.get("from") and m.get("target") == src["from"]), None)
+keep = [o for o in ((m or {}).get("options", "") + "," + (m or {}).get("super_options", "")).split(",")
+        if o.split("=")[0] in ("uid", "gid", "fmask", "dmask", "umask")]
+print(",".join(list(dict.fromkeys(keep)) + ["tz=UTC"]))
+PY
+) || { bad "Tiny Hat: the ESP's options from the source's dump (dumps/src.json)"; return 1; }
+    export VM_MOUNT_TINYHAT_ESP_OPTS=$o
+    say "note: Tiny Hat: the ESP mounted here with -o $o (the source dump's, and tz=UTC)"
+}
+# tinyhat_blocks MODE BASE OTHER: two disks read off their images (qemu-img
+# dd).  MODE restore (BASE the source's, OTHER the restored disk): the MBR's
+# boot code (bytes 0-439), its disk and boot signatures and the gap after it
+# (sectors 1-2047, GRUB's core image) byte for byte; the table's entries are
+# load's (sfdisk writes its own CHS bytes) and the dumps judge them.  MODE
+# boot (BASE the restored disk, OTHER an overlay of it a boot wrote to): the
+# same, the four table entries too, and every 4 KiB block of p2 (TINYHAT,
+# mounted read-only by the initramfs) but its primary superblock and its log
+# (docs/design/tinyhat.md, "What TH1 found": they change at every boot).
+# `bigger` (cell c): p3's entry may change its CHS end and its sector count
+# (Tiny Hat's grow), nothing else.
+tinyhat_blocks() {
+    python3 -I - "$R/dumps/src.json" "$1" "$2" "$3" "$R/tmp" "$VARIANT" <<'PY'
+import json, os, struct, subprocess, sys
+src, mode, base, other, tmp, variant = sys.argv[1:7]
+d = json.load(open(src))
+p2 = next(p for p in d["boot"]["tinyhat"]["partitions"] if p["role"] == "boot")
+def dd(img, out, start, size):
+    # (qemu-img dd's count ends the copy at that block of the input: it
+    # counts the skipped blocks too, QEMU 11.1's as before it.)
+    bs = 1 << 20 if start % (1 << 20) == 0 and size % (1 << 20) == 0 else 512
+    subprocess.run(["qemu-img", "dd", "-f", "qcow2", "-O", "raw", f"bs={bs}", f"skip={start // bs}", f"count={(start + size) // bs}",
+                    f"if={img}", f"of={out}"], check=True, stdout=subprocess.DEVNULL)
+    with open(out, "rb") as f:
+        b = f.read()
+    os.unlink(out)
+    if len(b) != size:
+        sys.exit(f"HARNESS: qemu-img dd read {len(b)} bytes of {img} at {start}, not {size}")
+    return b
+os.makedirs(tmp, exist_ok=True)
+bad, said = [], []
+a, b = dd(base, f"{tmp}/th-a", 0, 1 << 20), dd(other, f"{tmp}/th-b", 0, 1 << 20)
+if a[:440] != b[:440]:
+    bad.append("the MBR's boot code (bytes 0-439)")
+if a[440:446] != b[440:446] or a[510:512] != b[510:512]:
+    bad.append("the MBR's disk signature (bytes 440-445) or boot signature")
+if mode == "boot":
+    for i in range(4):
+        ea, eb = a[446 + 16 * i:462 + 16 * i], b[446 + 16 * i:462 + 16 * i]
+        if ea == eb:
+            continue
+        if variant == "bigger" and i == 2 and ea[:5] == eb[:5] and ea[8:12] == eb[8:12]:
+            said.append(f"p3's entry {struct.unpack('<I', ea[12:16])[0]} -> {struct.unpack('<I', eb[12:16])[0]} sectors (Tiny Hat's grow)")
+        else:
+            bad.append(f"the table's entry {i + 1}")
+gap = [s for s in range(1, 2048) if a[512 * s:512 * s + 512] != b[512 * s:512 * s + 512]]
+if gap:
+    bad.append(f"{len(gap)} sectors of the gap (first {gap[0]})")
+print(f"sectors 0-2047: MBR code {'same' if a[:440] == b[:440] else 'CHANGED'}, gap {'same' if not gap else 'CHANGED'}"
+      f"{', table entries ' + ('same' if a[446:510] == b[446:510] else 'differ') if mode == 'boot' else ''}{'; ' + '; '.join(said) if said else ''}")
+if mode == "boot":
+    x, y = dd(base, f"{tmp}/th-c", p2["start_bytes"], p2["size_bytes"]), dd(other, f"{tmp}/th-d", p2["start_bytes"], p2["size_bytes"])
+    logstart, = struct.unpack(">Q", x[48:56]); logblocks, = struct.unpack(">I", x[96:100])
+    agblocks, = struct.unpack(">I", x[84:88]); agblklog = x[124]
+    ls = (logstart >> agblklog) * agblocks + (logstart & ((1 << agblklog) - 1))
+    changed = [i for i in range(len(x) // 4096) if x[4096 * i:4096 * i + 4096] != y[4096 * i:4096 * i + 4096]]
+    out = [i for i in changed if i != 0 and not ls <= i < ls + logblocks]
+    print(f"p2: {len(changed)} of {len(x) // 4096} blocks changed, {sum(1 for i in changed if i == 0)} the superblock, "
+          f"{sum(1 for i in changed if ls <= i < ls + logblocks)} in the log [{ls},{ls + logblocks - 1}], {len(out)} elsewhere{': ' + str(out[:10]) if out else ''}")
+    if out:
+        bad.append(f"p2: {len(out)} blocks outside the superblock and the log ({out[:5]})")
+for m in bad:
+    print("DIFF " + m)
+sys.exit(1 if bad else 0)
+PY
+}
+tinyhat_verify() {
+    ((tinyhat)) || return 0
+    local ov=$R/dst-booted.qcow2 n_=1 i rc
+    # MBR code and gap: the restored disk's as the source's, before any boot.
+    if tinyhat_blocks restore "${src[0]}" "${dst[0]}" > "$R/logs/tinyhat-mbr-gap.txt" 2>&1; then
+        ok "Tiny Hat: the restored MBR's boot code and the gap (sectors 1-2047) byte for byte the source's ($(head -1 "$R/logs/tinyhat-mbr-gap.txt"))"
+    else
+        bad "Tiny Hat: MBR code or gap: $(grep '^DIFF' "$R/logs/tinyhat-mbr-gap.txt" | head -3 | tr '\n' ' ')(logs/tinyhat-mbr-gap.txt)"
+    fi
+    # The restored disk's boots, kept on an overlay of 4 KiB clusters.
+    rm -f "$ov"; (cd "$R" && qemu-img create -q -f qcow2 -o cluster_size=4096 -b dst-0.qcow2 -F qcow2 dst-booted.qcow2) || { bad "Tiny Hat: an overlay of dst-0.qcow2"; return; }
+    [[ $VARIANT == bigger ]] && n_=2
+    for ((i = 1; i <= n_; i++)); do
+        vm_up "$ov" "$R/logs/restored-booted-$i-serial.log" "${fw[@]}"
+        if ! vm_wait "$gkey"; then bad "Tiny Hat: the restored disk's boot $i on its overlay (no SSH; logs/restored-booted-$i-serial.log)"; vm_down "$gkey"; return; fi
+        bootstate "$gkey" > "$R/logs/restored-booted-$i-bootstate.txt"
+        tinyhat_record "restored-booted-$i" "$gkey"
+        vm_down "$gkey"
+        [[ -z $(ht_qemus "$R") ]] || { bad "Tiny Hat: boot $i on the overlay didn't power off"; return; }
+        tinyhat_compare "restored-booted-$i" "$( ((uefi)) && echo uefi || echo bios)"
+    done
+    if [[ $VARIANT == bigger ]]; then
+        local f1=$R/logs/restored-booted-1-tinyhat.txt f2=$R/logs/restored-booted-2-tinyhat.txt s=$R/logs/source-tinyhat.txt
+        local disk part1 part2 fs1 fs2 start
+        disk=$(th_val "$f2" disk_bytes) part1=$(th_val "$f1" thdata_part_bytes) part2=$(th_val "$f2" thdata_part_bytes) fs1=$(th_val "$f1" thdata_fs_bytes) fs2=$(th_val "$f2" thdata_fs_bytes)
+        start=$(python3 -I -c 'import json, sys; print(next(p["start_bytes"] for p in json.load(open(sys.argv[1]))["boot"]["tinyhat"]["partitions"] if p["role"] == "data"))' "$R/dumps/src.json")
+        # (Tiny Hat grows the partition and, remounting it, the XFS in one
+        # boot; a grow left pending is done at the next mount: either way
+        # both are grown by the second boot, the partition by the first.)
+        if [[ $part1 == "$part2" && $((start + part1)) -le $disk && $((disk - start - part1)) -lt $((64 << 20)) && $part1 -ge $(( $(th_val "$s" thdata_part_bytes) + DELTA - (1 << 20) )) && $fs2 -gt $(th_val "$s" thdata_fs_bytes) && $((part2 - fs2)) -lt $((64 << 20)) && $(th_val "$f2" grow_pending) == no ]]; then
+            ok "Tiny Hat grew THDATA at the first boot: p3 $(th_val "$s" thdata_part_bytes) -> $part1 bytes (disk $disk), its XFS $(th_val "$s" thdata_fs_bytes) -> $fs1 at boot 1, $fs2 at boot 2 (grow pending after boot 1: $(th_val "$f1" grow_pending))"
+        else
+            bad "Tiny Hat's grow: source p3 $(th_val "$s" thdata_part_bytes); boot 1 p3 $part1, XFS $fs1; boot 2 p3 $part2, XFS $fs2; disk $disk"
+        fi
+    fi
+    if tinyhat_blocks boot "$R/dst-0.qcow2" "$ov" > "$R/logs/tinyhat-booted-blocks.txt" 2>&1; then
+        ok "Tiny Hat: the boot$( ((n_ > 1)) && echo s) wrote nothing of sectors 0-2047$([[ $VARIANT == bigger ]] && echo " but p3's table entry") and of p2 but its superblock and log ($(grep '^p2:' "$R/logs/tinyhat-booted-blocks.txt"))"
+    else
+        bad "Tiny Hat: what the boot wrote: $(grep '^DIFF' "$R/logs/tinyhat-booted-blocks.txt" | head -3 | tr '\n' ' ')(logs/tinyhat-booted-blocks.txt)"
+    fi
+    if (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "$ov" "$DST_MP") > "$R/logs/booted-mount.log" 2>&1; then
+        HT_MOUNTED=$DST_MP
+        python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new booted)" > "$R/logs/fsmeta-booted.log" 2>&1
+        (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/booted-mount.log" 2>&1; HT_MOUNTED=
+        local grow=(); [[ $VARIANT == bigger ]] && grow=(--tinyhat-grow)
+        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta booted)" --tinyhat-booted "${grow[@]}" --tinyhat-dump "$R/dumps/src.json" > "$R/logs/fsjudge-booted.txt" 2>&1; then
+            ok "Tiny Hat after the boot$( ((n_ > 1)) && echo s): p1, p2 and THDATA as the source's but a boot's settled churn ($(tail -1 "$R/logs/fsjudge-booted.txt"); logs/fsjudge-booted.txt)"
+        else
+            bad "Tiny Hat after the boot: $(grep '^DIFF' "$R/logs/fsjudge-booted.txt" | head -5 | tr '\n' ' ')(logs/fsjudge-booted.txt)"
+        fi
+    else
+        bad "Tiny Hat: mount the booted overlay (logs/booted-mount.log)"
+    fi
+    # The 32-bit image's restored disk dumped as the source's was: offline,
+    # in the rescuer, after a boot and its poweroff (which leaves THDATA's
+    # log dirty, as the source's: the dump's backup hint follows the log).
+    if th_offline; then
+        if tinyhat_offline_dump "$ov" "$R/dumps/dst.json" restored; then
+            ok "dump of the restored disk offline, after its boot: bko-holt dump --disk in the rescuer"
+        else
+            bad "dump of the restored disk offline, in the rescuer: $(tail -n 1 "$R/logs/dump-restored.err")"
+        fi
+    fi
+    rm -f "$ov"
+    # Cell b: the same restored disk by SeaBIOS (writes thrown away).  (A
+    # source that boots by SeaBIOS alone, the 32-bit image, had every boot
+    # above by SeaBIOS: that is its cell b.)
+    if [[ -z $VARIANT ]] && ((uefi)); then
+        local bfw=() o; for o in "${fw[@]}"; do [[ $o == --uefi || $o == --no-secure-boot ]] || bfw+=("$o"); done
+        vm_up "${dst[0]}" "$R/logs/restored-bios-serial.log" --snapshot "${bfw[@]}"
+        if vm_wait "$gkey"; then
+            bootstate "$gkey" > "$R/logs/restored-bios-bootstate.txt"
+            tinyhat_record restored-bios "$gkey"
+            vm_down "$gkey"
+            tinyhat_compare restored-bios bios
+        else
+            bad "Tiny Hat: the restored disk boots by SeaBIOS (no SSH; logs/restored-bios-serial.log)"; vm_down "$gkey"
+        fi
+    fi
+}
 # The restored read-only snapshots against the source's: each still there and
 # read-only, its exclusive bytes at most twice the source's plus 64 MiB (a
 # snapshot restored in full would have nearly all of its total exclusive),
@@ -2049,6 +2340,7 @@ phase_source() {
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
     bootstate "$gkey" > "$R/logs/source-bootstate.txt"
+    tinyhat_record source "$gkey"
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
     keyfiles_record source "$gkey" "$R/logs/source-serial.log"
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
@@ -2061,7 +2353,20 @@ phase_source() {
     snapmgr_record source "$gkey"
     sshk "$gkey" "$HEALTH" 2>&1 | grep -v 'bko-holt/load.log' > "$R/logs/source-health.txt"
     solus_mount_boot source "$gkey" || { vm_down "$gkey"; return; }
-    scpk "$gkey" "$S/bko-holt" root@127.0.0.1:/root/bko-holt
+    if th_offline; then
+        # (Tiny Hat's 32-bit image: its disk dumped in the rescuer once it is down.)
+        vm_down "$gkey"
+        [[ -z $(ht_qemus "$R") ]] || { bad "the source didn't power off"; return; }
+        if tinyhat_offline_dump "${src[0]}" "$R/dumps/src.json" source; then
+            ok "dump of the source's disk offline: bko-holt dump --disk in the rescuer (its $(th_val "$R/logs/source-tinyhat.txt" machine) kernel can't run bko-holt)"
+            if grep -q i686_offline "$R/dumps/src.json"; then ok "the offline dump says i686_offline"; else bad "the offline dump has no warning i686_offline (dumps/src.json, logs/dump-source.err)"; fi
+        else
+            bad "dump of the source's disk offline, in the rescuer: $(tail -n 1 "$R/logs/dump-source.err")"
+        fi
+        cp "$R/dumps/src.json" "$S/layout.json"
+        return
+    fi
+    gput "$gkey" "$S/bko-holt" /root/bko-holt
     # A guest whose disk's key is sealed to its own TPM (GTPM: aeon) keeps
     # its LUKS2 headers (dump --keep-luks-header, in /run/bko-holt/luks-headers,
     # RAM, never in the backup): load restores them, so the recovery key
@@ -2094,6 +2399,7 @@ phase_source() {
 phase_backup() {
     [[ $VARIANT != bs2 ]] || { phase_backup_bs2; return; }
     say "== backup"
+    tinyhat_env || return
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -2241,10 +2547,12 @@ phase_rebuild() {
     fi
     # HT_POOLS: the disks of the pools it leaves out are kept, not targets.
     pools_keep
+    # (DOFF: an offline dump's disks are named as the rescuer saw them, vdb on: th_offline.)
+    local DOFF=0; ! th_offline || DOFF=1
     map=() erase=()
     for ((i = 0; i < n; i++)); do
         [[ -z ${KEEP[i]:-} ]] || continue
-        map+=(--map "vd${letters[i]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
+        map+=(--map "vd${letters[i+DOFF]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
     done
     ((${#KEEP[@]} == 0)) || say "note: HT_POOLS=$HT_POOLS: disk(s) $(for i in "${!KEEP[@]}"; do echo -n "vd${letters[i]} "; done)kept as the source's (an overlay of each), not rebuilt"
     local disks=()
@@ -2348,10 +2656,10 @@ phase_rebuild() {
     fi
     # Safety first: each refuses and writes nothing.
     load_step 4 refuse-nomap
-    load_step 4 refuse-root --map vda=vda --erase vda
+    load_step 4 refuse-root --map "vd${letters[DOFF]}=vda" --erase vda
     # The decoy, mapped without --erase, must be refused for holding a
     # filesystem (the other disks map to their blank targets).
-    load_step 4 refuse-decoy "--map vda=${decoy#/dev/}" "${map[@]:2}" \
+    load_step 4 refuse-decoy "--map vd${letters[DOFF]}=${decoy#/dev/}" "${map[@]:2}" \
         && { cat "$R/logs/rebuild-refuse-decoy".{out,err} | grep -q "isn't blank" || bad "load refuse-decoy: refused, but not for the decoy's filesystem"; }
     fi
     [[ -n $gpass ]] && flags+=($(python3 - "$S/layout.json" <<'PY'
@@ -2532,6 +2840,7 @@ restored_journal() {
 
 phase_verify() {
     say "== verify"
+    tinyhat_env || return
     pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
     [[ $VARIANT != bs2 ]] || bs2_verify_begin
     # A rescuer HT_KEEP left up has the targets open.
@@ -2553,7 +2862,9 @@ phase_verify() {
         python3 "$T/compare/fsmeta.py" compare "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsmeta-compare.txt" 2>&1
         # (--reformat onto btrfs: the source's swap files, which load makes again NOCOW.)
         swapsof=(); [[ ${#REFORMAT[@]} -eq 0 || ! -f $R/dumps/src.json ]] || swapsof=(--swap-files-of "$R/dumps/src.json")
-        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
+        # (Tiny Hat: the source's dump says its architecture, and so the ESP's loader.)
+        local thdump=(); ((tinyhat)) && thdump=(--tinyhat-dump "$R/dumps/src.json")
+        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
             bad "fsmeta: $(grep '^DIFF' "$R/logs/fsjudge.txt" | head -5 | tr '\n' ' ')"
@@ -2609,6 +2920,7 @@ phase_verify() {
     else
         bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
     fi
+    tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
     lvmid_check "$gkey"
     keyfiles_check "$gkey"
     sb_check "$gkey"
@@ -2634,9 +2946,11 @@ phase_verify() {
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_restored_log "$gkey"
     # t2-only-end
-    scpk "$gkey" "$S/bko-holt" root@127.0.0.1:/root/bko-holt
+    if ! th_offline; then   # (Tiny Hat's 32-bit image: dumped offline by tinyhat_verify)
+    gput "$gkey" "$S/bko-holt" /root/bko-holt
     solus_mount_boot restored "$gkey"
     sshk "$gkey" '/root/bko-holt dump; rm -f /root/bko-holt' > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
+    fi
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.
     [[ ! -f $R/logs/source-ostree-rollback.txt ]] || ostree_verify
@@ -2657,7 +2971,8 @@ phase_verify() {
         1) ((nb > 1)) && boot_each_disk ;;
         auto) ((nb > 1)) && multi_esp && boot_each_disk ;;
     esac
-    local how=(); [[ $VARIANT == bigger ]] && how=(--grow $((1 << 30)))
+    tinyhat_verify
+    local how=(); [[ $VARIANT == bigger ]] && how=(--grow "$DELTA")
     [[ $VARIANT == degraded ]] && how=(--degraded)
     # The fitting variants: judge.py works the new geometry out as load did,
     # and lets nothing else differ.

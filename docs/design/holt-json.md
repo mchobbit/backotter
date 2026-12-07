@@ -93,8 +93,8 @@ Read from the code, so the protocol is built on what's there.
 ### The commands
 
 - `main.rs`: `dump`, `load`, `report-bug`, `recovery-key-file`, `-V`,
-  `--license`, and hidden helpers the stages run (`snapcore-boot-areas`,
-  `md-lbs`, `umount-tree`, `efi-dedupe`, `grub-prefix`, `luks1-digest`,
+  `--license`, and hidden helpers the stages run (`snapcore-boot-areas`
+  and its alias `boot-areas`, which Tiny Hat's boot stage runs, `md-lbs`, `umount-tree`, `efi-dedupe`, `grub-prefix`, `luks1-digest`,
   `raw-write`, `write-table`, `rewrite`, `fat-set`, `clear-restricting-flags`,
   `log-copy`).  It dispatches on the first argument alone
   (`-V|--version` included).  `dump` already writes JSON (`format`
@@ -1828,8 +1828,8 @@ their `size` is compared.)
   (the value as found replaces `1`; the run is still recorded in
   `RUN_DIR/last-load.json`, in RAM, hence "to any disk").  The hidden
   helpers that write (`raw-write`, `write-table`, `rewrite`, `md-lbs`,
-  `snapcore-boot-areas`, `umount-tree`, `efi-dedupe`, `grub-prefix`,
-  `luks1-digest`, `fat-set`, `clear-restricting-flags`, `log-copy`)
+  `snapcore-boot-areas`, `boot-areas`, `umount-tree`, `efi-dedupe`,
+  `grub-prefix`, `luks1-digest`, `fat-set`, `clear-restricting-flags`, `log-copy`)
   refuse to run at all under it, exit 2, `bko-holt HELPER:
   BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written`: load
   never runs them without `--commit`, so only a bug or a hand would.

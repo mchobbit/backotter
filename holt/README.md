@@ -82,6 +82,19 @@ Haiku; Redox and Sculpt OS from Linux):
   the boot environments that aren't booted.  `umount DIR` takes it off.  A
   dataset already at DIR is success; one mounted elsewhere, or anything else
   at DIR, an error.  Without `-r` it refuses under `BKO_HOLT_NO_COMMIT`.
+- `bko-holt xfs-mount DEVICE DIR` (Linux; `src/xfslog.rs`) mounts the XFS
+  on DEVICE at DIR read-only for a backup, so that what is read is its
+  current state and nothing is written to DEVICE: a clean log
+  (`xfs_logprint -t`) `ro,norecovery`; a dirty one (or one not known clean)
+  from a throwaway device-mapper snapshot of DEVICE (copy-on-write in a
+  sparse file under /run/bko-holt), where the kernel replays the log; one
+  the kernel has mounted already, from that.  `umount DIR` takes the
+  snapshot away too.  With no snapshot to be had (no dmsetup, losetup or
+  dm-snapshot) it refuses (exit 1) rather than read stale files or write
+  DEVICE.  An offline Tiny Hat dump's hint names it for an XFS whose log
+  wasn't clean (THDATA, which Tiny Hat never unmounts cleanly); `dump
+  --disk` reads such an XFS the same way, and refuses (`xfs_log`) when it
+  can't.
 
 ```
 sudo bko-holt dump > layout.json
@@ -109,7 +122,11 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
   16.0 and on x86_64 only; any other development tree refused,
   docs/design/slackware.md), Qubes OS 4.3 (dom0, `src/qubes.rs`; 4.2 and
-  older refused) and Ubuntu Core 24 (`src/snapcore.rs`);
+  older refused), Ubuntu Core 24 (`src/snapcore.rs`) and Tiny Hat 1 (1.0.7
+  and later, x86_64, and the 32-bit i686 image offline only, restored from
+  the 64-bit rescue image: a written image whose backup is its three partitions,
+  TINYHAT, the ESP and THDATA, `src/tinyhat.rs`; live, or offline by `dump
+  --disk` from the rescue system, docs/design/tinyhat.md);
 - ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses

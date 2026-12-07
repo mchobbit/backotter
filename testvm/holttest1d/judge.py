@@ -6,7 +6,7 @@ exits 1 if any field outside IGNORED differs.
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
                 [--grow BYTES | --fit BYTES [--fit-pct PCT] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
-               [--swap-files-of SRC.json]
+               [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -69,6 +69,12 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                and XFS's copies of the ACLs (reformat_why); onto btrfs, with
                --swap-files-of the source's dump, its swap files' no-copy-on-
                write flag, which load's rewrite sets as it makes them again
+--tinyhat-dump SRC.json
+               (fs form) a Tiny Hat source's dump: its arch.cfg
+               (boot.tinyhat.boot.arch_cfg.arch) says which GRUB loader the
+               ESP must have in the source's record (TINYHAT_LOADER: the
+               32-bit image's EFI/BOOT/BOOTIA32.EFI for i686); without it, or
+               with no arch there, x86_64's BOOTX64.EFI
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -614,6 +620,150 @@ SNAPCORE_REQUIRED = (SNAPCORE_SOURCE, "run/mnt/data/system-data/var/lib/snapd/st
 SNAPCORE_GLOBS = [(r"^run/mnt/ubuntu-seed/snaps/[^/]+\.snap$", "run/mnt/ubuntu-seed/snaps/*.snap"),
                   (r"^run/mnt/data/system-data/var/lib/snapd/snaps/[^/]+\.snap$", "run/mnt/data/system-data/var/lib/snapd/snaps/*.snap"),
                   (r"^run/mnt/ubuntu-boot/EFI/ubuntu/[^/]+\.snap/kernel\.efi$", "run/mnt/ubuntu-boot/EFI/ubuntu/*.snap/kernel.efi")]
+
+
+# A Tiny Hat source (docs/design/tinyhat.md, TH6): vm-mount's tree has the
+# ESP at run/tinyhat/esp, TINYHAT (p2) at run/tinyhat/boot and THDATA (p3) at
+# persist.  Load's tinyhat boot stage regenerates nothing either: it writes
+# the boot areas back and copies its log into THDATA's state/bko-holt (the
+# running system's /var/lib/tinyhat/bko-holt).  So p1, p2 and THDATA are held
+# file by file to the source's, and TINYHAT_REQUIRED must be in the source's
+# record, with one root-<time>/upper on THDATA.
+TINYHAT_SOURCE = "run/tinyhat/boot/tinyhat/root.sfs"   # (load's tinyhat marker)
+TINYHAT_STAGE = [
+    (r"^persist/state/bko-holt(/|$)", _WRITTEN, "load's own log, copied into THDATA's state/bko-holt (Tiny Hat's /var/lib/tinyhat/bko-holt) by the tinyhat boot stage"),
+    (r"^persist/state$", {"mtime (dirs)", "atime (dirs)"}, "state/bko-holt made"),
+]
+TINYHAT_REQUIRED = (TINYHAT_SOURCE, "run/tinyhat/boot/boot/vmlinuz", "run/tinyhat/boot/boot/grub/grub.cfg",
+                    "run/tinyhat/esp/tinyhat/grubenv")
+# The ESP's GRUB loader by arch.cfg's architecture (the source's dump:
+# --tinyhat-dump): the 32-bit image has BOOTIA32.EFI and no BOOTX64.EFI
+# (docs/design/tinyhat.md, TH9).  The x86_64 one when the dump isn't given.
+TINYHAT_LOADER = {"x86_64": "run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI", "i686": "run/tinyhat/esp/EFI/BOOT/BOOTIA32.EFI"}
+# judge.py fs --tinyhat-booted: the restored disk after Tiny Hat booted it
+# (ht1.sh's tinyhat_verify), against the source's record before its backup:
+# what any boot of Tiny Hat changes (settled in TH6 from the source's own
+# boots and the restored disk's).  `R` is THDATA's root-<time> (the upper and
+# work of the overlay at /).  The journal is volatile (/run/log/journal), and
+# timesyncd never runs (timesync/ stays empty), so neither shows here.
+# Dropbear's host key, made once at the build's first boot, gets no excuse.
+TH_R = r"^persist/root-\d+"
+TINYHAT_BOOTED = [
+    (r"^run/tinyhat/esp/tinyhat/grubenv$", {"content", "mtime", "atime"}, "GRUB's save_env writes th_mode into grubenv at every boot"),
+    (TH_R + r"/upper/(etc|var)$", {"mtime (dirs)", "atime (dirs)"}, "a boot replaces files in the upper's etc and var"),
+    (TH_R + r"/upper/var/lib/lastlog/lastlog2\.db$", _WRITTEN, "a login (the harness's SSH) updates lastlog2.db"),
+    (TH_R + r"/upper/var/lib/systemd/random-seed$", _WRITTEN, "systemd-random-seed refreshes the seed at every boot"),
+    (TH_R + r"/upper/var/lib/systemd/catalog/database$", _WRITTEN, "journalctl --update-catalog rebuilds the catalog database at every boot"),
+    (TH_R + r"/upper/var/lib/(lastlog|systemd/catalog)$", {"mtime (dirs)", "atime (dirs)"}, "lastlog2.db and the catalog database are replaced in their directories"),
+    (TH_R + r"/upper/var/log/wtmp$", _WRITTEN, "every boot and login is logged in wtmp"),
+    (TH_R + r"/upper/var/tmp(/systemd-private-[^/]+(/.*)?)?$", _WRITTEN | {"missing", "mtime (dirs)", "atime (dirs)", "mode", "owner"}, "systemd's PrivateTmp directories, made and removed by each boot's services"),
+    (TH_R + r"/work(/work(/.*)?)?$", _WRITTEN | {"missing", "mtime (dirs)", "atime (dirs)", "hard links"}, "overlayfs's work directory, which it empties and uses at every mount"),
+    (r"^persist/pacman-gnupg(/S\.[^/]+)?$", _WRITTEN | {"missing", "type"}, "gpg-agent's sockets, made again by the boot's socket units in THDATA's pacman-gnupg (bound over /etc/pacman.d/gnupg)"),
+    (TH_R + r"/upper/", {"atime", "atime (dirs)", "atime (symlinks)"}, "reads through the overlay at / (relatime, its upper on THDATA, which the initramfs mounted) set the atime of an upper file whose atime is older than its ctime (every restored file's: a ctime can't be restored) or a day old"),
+]
+# --tinyhat-grow (cell c, `bigger`): Tiny Hat's grow at the first boot
+# leaves a mark for xfs_growfs at the next mount, which removes it.
+# The grow boot unmounts THDATA, grows it and mounts it again, and for that
+# while the binds over /etc/pacman.d/gnupg and /var/lib/tinyhat are down:
+# gpg-agent's socket units and tinyhat-crashlogs write into the upper's own
+# directories there (hidden under the binds afterwards).  (Its reads set
+# atimes as any boot's do: TINYHAT_BOOTED.)
+TINYHAT_GROW = [
+    (r"^persist$", {"mtime (dirs)", "atime (dirs)"}, "Tiny Hat's grow left /persist/.tinyhat-grow at the first boot and the next mount's xfs_growfs removed it"),
+    (TH_R + r"/upper/etc/pacman\.d/gnupg(/S\.[^/]+)?$", _WRITTEN | {"missing"}, "the grow boot's gpg-agent sockets, made in the upper while THDATA's bind over /etc/pacman.d/gnupg was down"),
+    (TH_R + r"/upper/var/lib/tinyhat(/crashlogs)?$", {"extra"}, "tinyhat-crashlogs ran in the grow boot while THDATA's bind over /var/lib/tinyhat was down"),
+]
+
+
+def tinyhat_arch(dump_path):
+    """A Tiny Hat dump's arch.cfg architecture (boot.tinyhat.boot.arch_cfg.arch); x86_64 without a dump."""
+    if not dump_path:
+        return "x86_64"
+    th = ((load_json(dump_path).get("boot") or {}).get("tinyhat") or {})
+    return (((th.get("boot") or {}).get("arch_cfg") or {}).get("arch")) or "x86_64"
+
+
+def tinyhat_missing(before, arch="x86_64"):
+    """What a Tiny Hat source's record lacks of TINYHAT_REQUIRED, the ESP's
+    loader for ARCH (TINYHAT_LOADER) and THDATA's root-<time>/upper."""
+    if arch not in TINYHAT_LOADER:
+        return [f"a loader for arch.cfg's {arch} (judge.py knows {', '.join(TINYHAT_LOADER)})"]
+    out = [p for p in TINYHAT_REQUIRED + (TINYHAT_LOADER[arch],) if before.get(p, {}).get("type") != "file"]
+    if not any(re.search(TH_R + r"/upper$", p) and m.get("type") == "dir" for p, m in before.items()):
+        out.append("persist/root-*/upper")
+    return out
+
+
+def xfs_attr_bit(src, dst):
+    """A restored XFS whose superblock has the ATTR feature bit where the
+    source's hasn't: the kernel sets it when the restore makes the first
+    inode (xfs_init_new_inode gives every new inode an empty attribute fork
+    while an LSM is loaded, Ubuntu's and Debian's kernels alike: TH6), on a
+    source filled offline and only ever mounted read-only (Tiny Hat's
+    TINYHAT).  Nothing else of the flags may differ: the restored list is
+    put back to the source's, and a note says which filesystems."""
+    out = []
+    def walk(a, b, path):
+        if isinstance(a, dict) and isinstance(b, dict):
+            for k in a:
+                if k in b:
+                    walk(a[k], b[k], f"{path}.{k}" if path else k)
+            fa, fb = a.get("version_flags"), b.get("version_flags")
+            if a.get("type") == "xfs" and isinstance(fa, list) and isinstance(fb, list) \
+                    and "attr" not in fa and [f for f in fb if f != "attr"] == fa and "attr" in fb:
+                b["version_flags"] = list(fa)
+                out.append(path)
+        elif isinstance(a, list) and isinstance(b, list):
+            for i, (x, y) in enumerate(zip(a, b)):
+                walk(x, y, f"{path}.{i}")
+    walk(src, dst, "")
+    return out
+
+
+# Tiny Hat's grow (docs/design/tinyhat.md, cell c): on a target bigger than
+# the source (--grow, no --fit-largest), load keeps THDATA's size and Tiny
+# Hat's tinyhat-persist grows it over the free space at the first boot
+# (sfdisk -N on the mounted disk, then xfs_growfs), before the restored
+# dump.  udev then has no by-partuuid links for the resized partition
+# (/dev/disk/by-partuuid/ and by-path/...-part/by-partuuid/: the restored
+# boot's `ls /dev/disk/by-partuuid` lacks 7417a700-03 while udevadm info has
+# its PARTUUID), which the source, never grown, has.  tinyhat_grown says why field K may differ, or None.
+def tinyhat_grown(k, va, vb, grow, a, b):
+    t = "boot.tinyhat.partitions."
+    data = next((a[k2[:-len("role")] + "device"] for k2 in a if k2.startswith(t) and k2.endswith(".role") and a[k2] == "data"), None)
+    if not data:
+        return None
+    m = re.match(r"^(storage\.disks\.\d+\.partitions\.\d+)\.(size_bytes|sectors|links\.\d+)$", k)
+    if m and a.get(m.group(1) + ".name") == data:
+        ss = a.get(m.group(1).rsplit(".partitions.", 1)[0] + ".logical_sector_size", 512)
+        if m.group(2) == "size_bytes" and isinstance(va, int) and isinstance(vb, int) and vb - va == grow:
+            return "Tiny Hat grew THDATA over the bigger target at its first boot (tinyhat-persist: sfdisk -N, xfs_growfs)"
+        if m.group(2) == "sectors" and isinstance(va, int) and isinstance(vb, int) and vb - va == grow // ss:
+            return "Tiny Hat grew THDATA over the bigger target at its first boot (tinyhat-persist: sfdisk -N, xfs_growfs)"
+        if m.group(2).startswith("links."):
+            la = sorted(v for x, v in a.items() if x.startswith(m.group(1) + ".links."))
+            lb = sorted(v for x, v in b.items() if x.startswith(m.group(1) + ".links."))
+            if [x for x in la if "/by-partuuid/" not in x] == lb and len(la) > len(lb):
+                return "udev made no by-partuuid links for THDATA after Tiny Hat resized it on the running disk (the source was never grown)"
+    m = re.match(r"^boot\.tinyhat\.partitions\.\d+\.size_bytes$", k)
+    if m and a.get(k[:-len("size_bytes")] + "role") == "data" and isinstance(va, int) and isinstance(vb, int) and vb - va == grow:
+        return "THDATA's size in boot.tinyhat, grown by Tiny Hat as on storage"
+    if k == "boot.tinyhat.data.size_bytes" and isinstance(va, int) and isinstance(vb, int) and 0 < vb - va <= grow:
+        return "THDATA's filesystem size (statfs), grown by Tiny Hat's xfs_growfs with its partition"
+    return None
+
+
+def tinyhat_fitted(k, va, vb, a, b):
+    """Under --fit: boot.tinyhat's copies of THDATA's size, which follow the
+    fitted partition (judged on storage), or None."""
+    if re.match(r"^boot\.tinyhat\.partitions\.\d+\.size_bytes$", k) and a.get(k[:-len("size_bytes")] + "role") == "data":
+        dev = a.get(k[:-len("size_bytes")] + "device")
+        p = next((x[:-len(".name")] for x, v in b.items() if x.startswith("storage.disks.") and x.endswith(".name") and v == dev and ".partitions." in x), None)
+        if p and b.get(p + ".size_bytes") == vb:
+            return "THDATA's size in boot.tinyhat: the fitted partition's (judged on storage)"
+    if k == "boot.tinyhat.data.size_bytes" and isinstance(va, int) and isinstance(vb, int):
+        return "THDATA's filesystem size (statfs), the fitted partition's filesystem (its geometry judged on storage)"
+    return None
 
 
 def snapcore_missing(before):
@@ -1183,7 +1333,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
     return live
 
 
-def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=()):
+def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64"):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -1199,6 +1349,9 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     solus = any(re.search(SOLUS_SOURCE, p) for p in before)
     tu = any(re.search(TU_SOURCE, p) for p in before)
     snapcore = before.get(SNAPCORE_SOURCE, {}).get("type") == "file"
+    tinyhat = before.get(TINYHAT_SOURCE, {}).get("type") == "file"
+    if (th_booted or th_grow) and not tinyhat:
+        sys.exit(f"judge.py fs: --tinyhat-booted and --tinyhat-grow are for a Tiny Hat source, and {src_path} has no {TINYHAT_SOURCE}")
     opensuse = not tu and any(re.search(OPENSUSE_SOURCE, p) for p in before)
     mageia = any(re.search(MAGEIA_SOURCE, p) for p in before)
     zbm = any(re.search(ZBM_SOURCE, p) for p in before)
@@ -1208,6 +1361,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     elilo = any(re.search(ELILO_SOURCE, p) for p in before)
     copies = elilo_initrd_copies(before) if elilo else set()
     own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else []) + (MAGEIA_STAGE if mageia else [])
+    if tinyhat:
+        own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
     real, allowed = {}, {}
     renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
     if mageia:
@@ -1272,6 +1427,9 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if snapcore:
         for p in snapcore_missing(before):
             real.setdefault("not in the source's record (Ubuntu Core's seed, boot and snaps)", []).append(p)
+    if tinyhat:
+        for p in tinyhat_missing(before, th_arch):
+            real.setdefault("not in the source's record (Tiny Hat's ESP, TINYHAT and THDATA)", []).append(p)
     def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
@@ -1279,7 +1437,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else BOOT_STAGE)
+        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE)
                      if kind in kinds and re.search(r, q)), None)
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
@@ -1293,7 +1451,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -1326,6 +1484,12 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # deployment, come back as separate symlinks, each with its
                 # target and metadata (SticTest1's kinoite44 LIMIT).
                 why = "a hardlinked symlink restored as separate symlinks: the archivers relink regular files only"
+            if not why and kind == "hard links" and before.get(p, {}).get("type") in ("chardev", "blockdev", "fifo", "socket") \
+                    and not after.get(p, {}).get("links"):
+                # Overlayfs makes a whiteout (a 0:0 character device) a hard
+                # link of work/work/#N; both archivers restore each name as a
+                # device of its own (SticTest1's tinyhat64 and vanilla3 LIMIT).
+                why = "a hardlinked device, FIFO or socket restored as separate ones: the archivers relink regular files only"
             if not why and kind == "inode flags":
                 # btrfs sets FS_NOCOMP_FL itself on a file whose data didn't
                 # compress, as it was written: not the restore's to keep.
@@ -1373,6 +1537,10 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if tu:
         held = [p for p in before if re.search(TU_HELD, p)]
         print(f"transactional-update: no boot-stage excuse but load's log and health-check.state: {len(held)} paths of the ESP and every slot's /boot and /usr held to the source's")
+    if tinyhat:
+        held = [p for p in before if p.startswith(("run/tinyhat/", "persist/"))]
+        print(f"Tiny Hat: no boot-stage excuse but load's log{' and a boot' + chr(39) + 's churn (--tinyhat-booted)' if th_booted else ''}: "
+              f"{len(held)} paths of the ESP, TINYHAT and THDATA held to the source's")
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")
@@ -3052,8 +3220,10 @@ def main():
     if sys.argv[1] == "fs":
         rest = sys.argv[5:]
         swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None
+        th_dump = rest[rest.index("--tinyhat-dump") + 1] if "--tinyhat-dump" in rest[:-1] else None
         judge_fs(*sys.argv[2:5], no_atime="--no-atime" in rest, new_uuids="--new-uuids" in rest,
-                 reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump))
+                 reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
+                 th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump))
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
@@ -3118,6 +3288,9 @@ def main():
     # The fit is worked out from the source's layout alone, before anything is
     # compared, as load works it out from the same numbers.
     plan = fit_plan(src, fit, pct) if fit is not None else None
+    xattr_fs = xfs_attr_bit(src, dst)
+    if xattr_fs:
+        print(f"XFS's ATTR feature bit set on the restored {', '.join(xattr_fs)} (the kernel's, when the restore made the first inode: xfs_attr_bit)")
     a, b = {}, {}
     flatten(src, "", a)
     flatten(dst, "", b)
@@ -3153,6 +3326,10 @@ def main():
         va, vb = a.get(k), b.get(k)
         if not why and grow:
             why = grown(k, va, vb, grow, a)
+        if not why and grow and "boot.tinyhat.live" in a:
+            why = tinyhat_grown(k, va, vb, grow, a, b)
+        if not why and plan is not None and "boot.tinyhat.live" in a:
+            why = tinyhat_fitted(k, va, vb, a, b)
         if not why and plan is not None:
             if k in want and b.get(k, ABSENT) == want[k]:
                 why = "the fit's own: the size judge.py works out for it (checked below)"

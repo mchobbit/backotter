@@ -50,9 +50,11 @@ pub mod sys;
 pub(crate) mod sysupdate;
 #[doc(hidden)]
 pub mod testutil;
+pub mod tinyhat;
 pub(crate) mod transactional;
 pub(crate) mod truenas;
 pub(crate) mod tz;
+pub mod xfslog;
 pub(crate) mod zfs_be;
 pub(crate) mod zfsbootmenu;
 
@@ -157,12 +159,25 @@ pub fn dump_with(
         return other::dump(sys, fam, &timestamp(), only);
     }
     let os = osrel::read(sys);
+    // Tiny Hat 1.0.6 and older have no os-release of their own (the
+    // squashfs's usr/lib/os-release is archlinux32's, ID=arch32; a 64-bit
+    // one could say arch): refused by their markers, never taken for Arch
+    // (docs/design/tinyhat.md, decision 4).
+    if os.as_ref().and_then(|o| o.get("ID")) != Some(tinyhat::OS_ID)
+        && tinyhat::looks_like_tinyhat(sys)
+    {
+        return Err(format!(
+            "this is Tiny Hat without an os-release of its own (ID={}): Tiny Hat 1.0.6 and older are refused; bko-holt dump supports Tiny Hat 1 from 1.0.7 (docs/design/tinyhat.md)",
+            os.as_ref().and_then(|o| o.get("ID")).unwrap_or("")
+        ));
+    }
     osrel::check_supported(os.as_ref())?;
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
     let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks);
     // What the report found that a backup can't follow (Solus's ESP, not
     // mounted: report::refusal).
     match snapcore::refusal(&v)
+        .or_else(|| tinyhat::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| report::refusal(&v))
     {

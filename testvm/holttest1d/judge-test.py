@@ -1107,6 +1107,22 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("imported_pools.0.size", out)
 
+    def test_source_from_before_rt10m(self):
+        # A source dumped by an older bko-holt has no figures; the restored
+        # machine's newer one has them.  Its properties.size still counts.
+        src, dst = self.dump(), self.dump()
+        for k in ("size", "allocated", "free"):
+            del src["storage"]["zfs"]["tools"]["imported_pools"][0][k]
+        for k in ("size_bytes", "used_bytes", "available_bytes"):
+            del src["storage"]["mounts"][0][k]
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a field bko-holt began recording after the source's dump was made", out)
+        dst["storage"]["zfs"]["tools"]["imported_pools"][0]["properties"]["size"] = "2000"
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("imported_pools.0.properties.size", out)
+
 
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
@@ -4669,6 +4685,158 @@ BKO-QUBES-CHECK DONE PASS
             rc, out = self.check(dst)
             self.assertEqual(rc, 1, out)
             self.assertIn(want, out)
+
+
+class Tinyhat(unittest.TestCase):
+    """Tiny Hat (docs/design/tinyhat.md, TH6): judge.py fs's tinyhat stage
+    and --tinyhat-booted / --tinyhat-grow, and the dump form's XFS ATTR bit
+    and Tiny Hat's grow (cell c) and fit (cell d)."""
+
+    R = "persist/root-1795643898"
+    SRC = {"run": meta("dir"), "run/tinyhat": meta("dir"), "run/tinyhat/boot": meta("dir"),
+           "run/tinyhat/boot/tinyhat": meta("dir"), "run/tinyhat/boot/tinyhat/root.sfs": meta("file"),
+           "run/tinyhat/boot/boot": meta("dir"), "run/tinyhat/boot/boot/vmlinuz": meta("file"),
+           "run/tinyhat/boot/boot/grub": meta("dir"), "run/tinyhat/boot/boot/grub/grub.cfg": meta("file"),
+           "run/tinyhat/esp": meta("dir"), "run/tinyhat/esp/EFI": meta("dir"), "run/tinyhat/esp/EFI/BOOT": meta("dir"),
+           "run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI": meta("file"), "run/tinyhat/esp/tinyhat": meta("dir"),
+           "run/tinyhat/esp/tinyhat/grubenv": meta("file"), "persist": meta("dir"), "persist/state": meta("dir"),
+           R: meta("dir"), f"{R}/upper": meta("dir"), f"{R}/upper/etc": meta("dir"), f"{R}/upper/etc/bko-mark": meta("file"),
+           f"{R}/upper/var": meta("dir"), f"{R}/upper/var/lib": meta("dir"), f"{R}/upper/var/lib/systemd": meta("dir"),
+           f"{R}/upper/var/lib/systemd/random-seed": meta("file"), f"{R}/work": meta("dir"), f"{R}/work/work": meta("dir"),
+           "persist/dropbear": meta("dir"), "persist/dropbear/dropbear_ed25519_host_key": meta("file")}
+
+    def fs(self, before, after, *args):
+        return FsReformat.judge(self, before, after, *args)
+
+    judge = Fit.judge
+
+    def restored(self):
+        a = copy.deepcopy(self.SRC)
+        a["persist/state/bko-holt"] = meta("dir")
+        a["persist/state/bko-holt/load.log"] = meta("file")
+        a["persist/state"]["mtime"] = 2
+        return a
+
+    def test_restore_holds_all_but_loads_log(self):
+        rc, out = self.fs(self.SRC, self.restored())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Tiny Hat: no boot-stage excuse but load's log", out)
+        a = self.restored()
+        a["run/tinyhat/boot/boot/grub/grub.cfg"].update(sha256="cd")
+        a[f"{self.R}/upper/var/lib/systemd/random-seed"].update(sha256="cd")
+        rc, out = self.fs(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 2:", out)
+
+    def test_booted_churn_and_the_host_key(self):
+        a = self.restored()
+        a["run/tinyhat/esp/tinyhat/grubenv"].update(sha256="cd")
+        a[f"{self.R}/upper/var/lib/systemd/random-seed"].update(sha256="cd", mtime=3)
+        a[f"{self.R}/upper/var"]["mtime"] = 3
+        a[f"{self.R}/work/work/#5"] = meta("chardev", rdev=[0, 0])
+        rc, out = self.fs(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        rc, out = self.fs(self.SRC, a, "--tinyhat-booted")
+        self.assertEqual(rc, 0, out)
+        a["persist/dropbear/dropbear_ed25519_host_key"].update(sha256="cd")
+        rc, out = self.fs(self.SRC, a, "--tinyhat-booted")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 1: persist/dropbear/dropbear_ed25519_host_key", out)
+
+    def test_grow_churn_only_with_its_flag(self):
+        a = self.restored()
+        a[f"{self.R}/upper/etc/bko-mark"]["atime"] = 9
+        a[f"{self.R}/upper/var/lib/tinyhat"] = meta("dir")
+        rc, out = self.fs(self.SRC, a, "--tinyhat-booted")
+        self.assertEqual(rc, 1, out)
+        rc, out = self.fs(self.SRC, a, "--tinyhat-booted", "--tinyhat-grow")
+        self.assertEqual(rc, 0, out)
+
+    def test_whiteout_hard_links_and_required_files(self):
+        b = copy.deepcopy(self.SRC)
+        b[f"{self.R}/upper/etc/gone"] = meta("chardev", rdev=[0, 0], links=[f"{self.R}/work/work/#c"])
+        a = self.restored()
+        a[f"{self.R}/upper/etc/gone"] = meta("chardev", rdev=[0, 0])
+        rc, out = self.fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("the archivers relink regular files only", out)
+        src = {p: m for p, m in self.SRC.items() if p != "run/tinyhat/esp/tinyhat/grubenv"}
+        rc, out = self.fs(src, copy.deepcopy(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not in the source's record (Tiny Hat's", out)
+        rc, out = self.fs({"etc": meta("dir")}, {"etc": meta("dir")}, "--tinyhat-booted")
+        self.assertNotEqual(rc, 0, out)
+
+    def fs_arch(self, before, after, arch, *args):
+        """judge.py fs with --tinyhat-dump of a dump whose arch.cfg says ARCH (None: no arch_cfg)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "src.json")
+            th = {"live": arch != "i686", "boot": {"arch_cfg": {"present": True, "arch": arch}} if arch else {}}
+            with open(p, "w") as f:
+                json.dump({"boot": {"tinyhat": th}}, f)
+            return self.fs(before, after, *args, "--tinyhat-dump", p)
+
+    def test_loader_by_the_dumps_arch(self):
+        """TH9: the 32-bit image's ESP has BOOTIA32.EFI and no BOOTX64.EFI;
+        the source's dump (--tinyhat-dump) says which loader must be there."""
+        ia32 = "run/tinyhat/esp/EFI/BOOT/BOOTIA32.EFI"
+        src32 = {p: m for p, m in self.SRC.items() if p != "run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI"}
+        src32[ia32] = meta("file")
+        dst32 = copy.deepcopy(src32)
+        dst32.update({p: m for p, m in self.restored().items() if p.startswith("persist/state")})
+        rc, out = self.fs_arch(src32, dst32, "i686")
+        self.assertEqual(rc, 0, out)
+        # Without the dump (or an x86_64 one) BOOTX64.EFI is wanted, as before TH9.
+        for rc, out in (self.fs(src32, dst32), self.fs_arch(src32, dst32, "x86_64")):
+            self.assertEqual(rc, 1, out)
+            self.assertIn("run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI", out)
+        rc, out = self.fs_arch(src32, dst32, None)
+        self.assertEqual(rc, 1, out)
+        # The 64-bit image's record held to the i686 loader lacks BOOTIA32.EFI.
+        rc, out = self.fs_arch(self.SRC, self.restored(), "i686")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(ia32, out)
+        rc, out = self.fs_arch(self.SRC, self.restored(), "x86_64")
+        self.assertEqual(rc, 0, out)
+        # An architecture judge.py has no loader for is a difference, not a pass.
+        rc, out = self.fs_arch(src32, dst32, "aarch64")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a loader for arch.cfg's aarch64", out)
+        # The booted form takes the dump too.
+        b = copy.deepcopy(dst32)
+        b["run/tinyhat/esp/tinyhat/grubenv"].update(sha256="cd")
+        rc, out = self.fs_arch(src32, b, "i686", "--tinyhat-booted")
+        self.assertEqual(rc, 0, out)
+
+    @staticmethod
+    def dump(p3=7821328384, disk=8589934592, flags=("nlink", "align"), links=True):
+        p3l = ["/dev/disk/by-partuuid/7417a700-03", "/dev/disk/by-uuid/8ebe"] if links else ["/dev/disk/by-uuid/8ebe"]
+        parts = [{"name": "vda1", "number": 1, "start_bytes": 1048576, "size_bytes": 16777216, "sectors": 32768,
+                  "links": [], "content": {"type": "vfat"}},
+                 {"name": "vda2", "number": 2, "start_bytes": 17825792, "size_bytes": 750780416, "sectors": 1466368,
+                  "links": [], "content": {"type": "xfs", "version_flags": list(flags)}},
+                 {"name": "vda3", "number": 3, "start_bytes": 768606208, "size_bytes": p3, "sectors": p3 // 512,
+                  "links": p3l, "content": {"type": "xfs", "version_flags": ["attr", "nlink"]}}]
+        return {"storage": {"disks": [{"name": "vda", "size_bytes": disk, "logical_sector_size": 512, "partitions": parts}]},
+                "boot": {"tinyhat": {"live": True, "partitions": [
+                    {"role": r, "device": p["name"], "size_bytes": p["size_bytes"]} for r, p in zip(("esp", "boot", "data"), parts)],
+                    "data": {"size_bytes": p3 - 16777216}}}}
+
+    def test_attr_bit_alone(self):
+        src = self.dump()
+        out = Fit.good(self, src, self.dump(flags=("attr", "nlink", "align")))
+        self.assertIn("XFS's ATTR feature bit set on the restored storage.disks.0.partitions.1.content", out)
+        out = Fit.bad(self, src, self.dump(flags=("attr", "nlink")))
+        self.assertIn("version_flags", out)
+
+    def test_grow_by_tiny_hat(self):
+        g = 4 << 30
+        src = self.dump()
+        dst = self.dump(p3=7821328384 + g, disk=8589934592 + g, links=False)
+        out = Fit.good(self, src, dst, "--grow", str(g))
+        self.assertNotIn("DIFF", out)
+        Fit.bad(self, src, self.dump(p3=7821328384 + g - (1 << 20), disk=8589934592 + g, links=False), "--grow", str(g))
+        Fit.bad(self, src, dst, "--grow", str(1 << 30))
 
 
 if __name__ == "__main__":

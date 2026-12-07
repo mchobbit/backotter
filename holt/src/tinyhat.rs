@@ -1,0 +1,1481 @@
+//! Tiny Hat (docs/design/tinyhat.md): how to tell a disk is one, and what
+//! the dump records of it (boot.tinyhat).
+//!
+//! Tiny Hat is a written image, not an installed system: an MBR disk (its
+//! id 0x7417a700, the same on every disk) with a FAT ESP (p1), an XFS
+//! labelled TINYHAT (p2: the kernel, the initramfs, GRUB's configuration
+//! and `tinyhat/root.sfs`, a squashfs of the whole root) and an XFS
+//! labelled THDATA (p3, which the initramfs makes at the first boot, or
+//! `/usr/lib/tinyhat/persist` when the initramfs didn't).  `/` is an overlay: the squashfs below,
+//! `THDATA/root-<squashfs mkfs time>/upper` above.  The boot sector holds
+//! GRUB's boot.img and the gap after it core.img, which exist as no file.
+//!
+//! The backup's tree is the three partitions, and nothing under `/`:
+//! `/run/tinyhat/boot` (p2, the initramfs's own mount point, which it
+//! detaches), `/run/tinyhat/esp` (p1, which nothing mounts) and `/persist`
+//! (THDATA, where tinyhat-persist.service mounts it).  storage.
+//! `backup_sources` is replaced by them, each not mounted there with the
+//! read-only mount a backup makes for it.  dump reads p2 through a
+//! read-only mount of its own, p1 off the partition (`crate::fatfs`).
+//!
+//! Live (`live`), the running system is told by os-release's ID=tinyhat;
+//! offline (`offline`, `dump --disk` from the rescue system), by the disk:
+//! the id, a TINYHAT XFS at p2 with `tinyhat/root.sfs` and
+//! `boot/grub/arch.cfg` on it, and os-release read out of the squashfs
+//! with `unsquashfs -cat`.  1.0.6 and older have no os-release of their
+//! own and are refused (decision 4).
+
+use crate::json::{Obj, Value};
+use crate::mounts::Mount;
+use crate::report::{BackupSource, MountHint};
+use crate::snapcore::{Env, parse_grubenv};
+use crate::sys::{RUN_DIR, RoMountWords, Sys};
+
+/// os-release's ID (the squashfs's /etc/os-release; its usr/lib/os-release
+/// is archlinux32's filesystem package's, ID=arch32).
+pub const OS_ID: &str = "tinyhat";
+/// The MBR's disk id, as `parttable` writes `disk_signature`.
+pub const DISK_ID: &str = "7417a700";
+/// Where p1 starts (mkdisk.sh): the gap after the MBR, which holds GRUB's
+/// core.img, is sectors 1 to 2047.
+pub const P1_START: u64 = 2048;
+/// p2's XFS label, THDATA's, and machine mode's save file's.
+pub const BOOT_LABEL: &str = "TINYHAT";
+pub const DATA_LABEL: &str = "THDATA";
+pub const SAVE_FILE_LABEL: &str = "THCONFIG";
+/// The backup tree's three roots.
+pub const BOOT_AT: &str = "/run/tinyhat/boot";
+pub const ESP_AT: &str = "/run/tinyhat/esp";
+pub const DATA_AT: &str = "/persist";
+/// On p2.
+pub const ROOT_SFS: &str = "tinyhat/root.sfs";
+pub const ARCH_CFG: &str = "boot/grub/arch.cfg";
+pub const KERNEL: &str = "boot/vmlinuz";
+pub const INITRAMFS: &str = "boot/initramfs.img";
+pub const GRUB_CFG: &str = "boot/grub/grub.cfg";
+/// On p1: GRUB's environment (`th_mode`, `th_cmdline`), and the loaders.
+pub const GRUBENV: &str = "tinyhat/grubenv";
+pub const BOOTX64: &str = "EFI/BOOT/BOOTX64.EFI";
+pub const BOOTIA32: &str = "EFI/BOOT/BOOTIA32.EFI";
+/// The initramfs's notes for the running system: the THDATA root it put
+/// the upper in (only when it found THDATA), and the boot partition.
+pub const PERSISTROOT: &str = "/run/tinyhat/persistroot";
+pub const BOOTDEV: &str = "/run/tinyhat/bootdev";
+/// pacman's lock, held while it changes the database.
+pub const PACMAN_LOCK: &str = "var/lib/pacman/db.lck";
+pub const PACMAN_LOCAL: &str = "var/lib/pacman/local";
+/// The architectures arch.cfg names that this reads: `x86_64`, and i686
+/// read offline only (docs/design/tinyhat.md, TH9).
+pub const ARCHES: [&str; 2] = ["x86_64", "i686"];
+/// Why the 32-bit image is never dumped live (dump's refusal, and load's of
+/// a dump that says it was).
+pub const I686_LIVE: &str = "Tiny Hat: the 32-bit (i686) image can't be dumped live: bko-holt is a 64-bit program, which its 32-bit kernel can't run; shut it down and dump its disk offline with `bko-holt dump --disk /dev/DISK` from BackOtter's 64-bit rescue image";
+/// Under this share of /persist free, the dump warns.
+pub const LOW_FREE_PERCENT: u64 = 5;
+
+/// The codes of boot.tinyhat's refusals (`refusal_codes`, beside
+/// `refusals`, in the same order) and of its warnings (`warning_codes`).
+pub mod code {
+    /// Booted from the .iso: no writable disk, nothing to restore.
+    pub const ISO: &str = "iso";
+    /// Mode `machine` with a save file (its config.img on another system's
+    /// partition, which is that system's backup's).
+    pub const MACHINE_SAVE_FILE: &str = "machine_save_file";
+    /// No THDATA: mode `none`, or never booted (nothing is kept).
+    pub const NO_THDATA: &str = "no_thdata";
+    /// /persist is mounted, but not from the THDATA on the Tiny Hat disk.
+    pub const PERSIST_NOT_THDATA: &str = "persist_not_thdata";
+    /// An aarch64 or rpi4 image (or one with no arch.cfg).
+    pub const ARCH: &str = "arch";
+    /// More than one TINYHAT or THDATA found.
+    pub const DUPLICATE: &str = "duplicate";
+    /// The disk isn't laid out as a Tiny Hat image is (the id, p1, p2,
+    /// root.sfs).
+    pub const LAYOUT: &str = "layout";
+    /// TINYHAT couldn't be read (not mounted, and not mountable here).
+    pub const BOOT_UNREAD: &str = "boot_unread";
+    /// THDATA couldn't be read offline.
+    pub const DATA_UNREAD: &str = "data_unread";
+    /// Offline, an XFS (THDATA, which Tiny Hat never unmounts cleanly, or
+    /// TINYHAT) whose log isn't clean, and no throwaway snapshot to replay
+    /// it into (`crate::xfslog`): not read, rather than read stale or
+    /// written.
+    pub const XFS_LOG: &str = "xfs_log";
+    /// The squashfs's os-release isn't Tiny Hat's (1.0.6 and older have
+    /// none), or couldn't be read.
+    pub const OS_RELEASE: &str = "os_release";
+
+    /// Warnings.
+    pub const PACMAN_LOCKED: &str = "pacman_locked";
+    pub const PERSIST_LOW_FREE: &str = "persist_low_free";
+    pub const OTHER_MOUNT: &str = "other_mount";
+    pub const UPPER_IN_RAM: &str = "upper_in_ram";
+    pub const MACHINE_MODE: &str = "machine_mode";
+    pub const I686_OFFLINE: &str = "i686_offline";
+    pub const NO_CURRENT_ROOT: &str = "no_current_root";
+}
+
+// ---- parsers ------------------------------------------------------------
+
+/// arch.cfg's `set tinyhat_arch=VALUE` (quotes dropped).
+pub fn parse_arch_cfg(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let l = l.trim();
+        let v = l
+            .strip_prefix("set ")
+            .unwrap_or(l)
+            .trim()
+            .strip_prefix("tinyhat_arch=")?;
+        let v = v.trim().trim_matches(['"', '\'']);
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+/// A squashfs 4.0 superblock's fields the dump records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SquashfsSuper {
+    pub inodes: u32,
+    /// `mkfs_time`: the creation time, which names THDATA's `root-` directory.
+    pub mkfs_time: u32,
+    pub block_size: u32,
+    pub compression: u16,
+    pub version: (u16, u16),
+    pub bytes_used: u64,
+}
+
+/// The superblock at B's start (its first 96 bytes), None for anything
+/// but squashfs ("hsqs", little-endian).
+pub fn parse_squashfs_super(b: &[u8]) -> Option<SquashfsSuper> {
+    use crate::bytes::{le16, le32, le64};
+    if b.len() < 96 || &b[..4] != b"hsqs" {
+        return None;
+    }
+    Some(SquashfsSuper {
+        inodes: le32(b, 4),
+        mkfs_time: le32(b, 8),
+        block_size: le32(b, 12),
+        compression: le16(b, 20),
+        version: (le16(b, 28), le16(b, 30)),
+        bytes_used: le64(b, 40),
+    })
+}
+
+/// squashfs's compressor ids.
+pub fn compression_name(id: u16) -> &'static str {
+    match id {
+        1 => "gzip",
+        2 => "lzma",
+        3 => "lzo",
+        4 => "xz",
+        5 => "lz4",
+        6 => "zstd",
+        _ => "unknown",
+    }
+}
+
+/// Whether AVAIL of SIZE bytes is under `LOW_FREE_PERCENT`.
+pub fn low_free(size: u64, avail: u64) -> bool {
+    size > 0 && avail.saturating_mul(100) < size.saturating_mul(LOW_FREE_PERCENT)
+}
+
+/// The THDATA directory the initramfs puts the upper of the squashfs made
+/// at `MKFS_TIME` in.
+pub fn root_dir_name(mkfs_time: u32) -> String {
+    format!("root-{mkfs_time}")
+}
+
+/// A bzImage's version string's first word (the setup header's `HdrS` at
+/// 0x202, at 0x20e the offset less 0x200 of the string).
+pub fn bzimage_version(b: &[u8]) -> Option<String> {
+    if b.get(0x202..0x206) != Some(b"HdrS".as_slice()) {
+        return None;
+    }
+    let at = usize::from(u16::from_le_bytes([*b.get(0x20e)?, *b.get(0x20f)?])) + 0x200;
+    let s = b.get(at..b.len().min(at + 256))?;
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    String::from_utf8_lossy(&s[..end])
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
+/// The persistence mode the kernel's command line asks for, as
+/// `/usr/lib/tinyhat/persist` reads it: `stick` unless `tinyhat.persist=`
+/// says otherwise; `tinyhat.nopersist` is `none`.
+pub fn cmdline_mode(cmdline: &str) -> String {
+    let mut mode = "stick".to_string();
+    for a in cmdline.split_whitespace() {
+        if a == "tinyhat.nopersist" {
+            mode = "none".into();
+        } else if let Some(m) = a.strip_prefix("tinyhat.persist=").filter(|m| !m.is_empty()) {
+            mode = m.to_string();
+        }
+    }
+    mode
+}
+
+/// A pacman database directory's name, `NAME-PKGVER-PKGREL`, as
+/// (name, "PKGVER-PKGREL").
+pub fn pacman_dir(d: &str) -> Option<(String, String)> {
+    let (rest, rel) = d.rsplit_once('-')?;
+    let (name, ver) = rest.rsplit_once('-')?;
+    (!name.is_empty() && !ver.is_empty() && !rel.is_empty())
+        .then(|| (name.to_string(), format!("{ver}-{rel}")))
+}
+
+/// The database directories `unsquashfs -l SFS var/lib/pacman/local` lists
+/// (`squashfs-root/var/lib/pacman/local/DIR/...`).
+pub fn squashfs_pacman_dirs(listing: &str) -> Vec<String> {
+    let mut out: Vec<String> = listing
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("squashfs-root/")?;
+            let rest = rest.strip_prefix(PACMAN_LOCAL)?.strip_prefix('/')?;
+            let d = rest.split('/').next()?;
+            (!d.is_empty()).then(|| d.to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+// ---- finding the disk ---------------------------------------------------
+
+fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    v.at(path).and_then(Value::as_str)
+}
+
+fn parts(d: &Value) -> impl Iterator<Item = &Value> {
+    d.get("partitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn is_xfs_labelled(p: &Value, label: &str) -> bool {
+    s(p, &["content", "type"]) == Some("xfs") && s(p, &["content", "label"]) == Some(label)
+}
+
+fn mounted_at(p: &Value) -> Vec<String> {
+    p.get("mounted_at")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn name(v: &Value) -> String {
+    s(v, &["name"]).unwrap_or("").to_string()
+}
+
+/// The node a partition is read through.
+fn node(p: &Value) -> String {
+    s(p, &["path"]).map_or_else(|| format!("/dev/{}", name(p)), str::to_string)
+}
+
+/// What `find` found: the Tiny Hat disk and its three partitions.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub disk: Value,
+    pub boot: Value,
+    pub esp: Option<Value>,
+    pub data: Option<Value>,
+}
+
+/// Refusals and warnings, each with its code.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    pub refusals: Vec<(&'static str, String)>,
+    pub warnings: Vec<(&'static str, String)>,
+}
+
+impl Said {
+    fn refuse(&mut self, code: &'static str, msg: impl Into<String>) {
+        let msg = msg.into();
+        if !self.refusals.iter().any(|(_, m)| *m == msg) {
+            self.refusals.push((code, msg));
+        }
+    }
+
+    fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
+        let msg = msg.into();
+        sys.warn(msg.clone());
+        if !self.warnings.iter().any(|(_, m)| *m == msg) {
+            self.warnings.push((code, msg));
+        }
+    }
+}
+
+/// Whether the disk D is laid out as Tiny Hat's image is: an MBR with the
+/// id, and a TINYHAT XFS as partition 2.
+pub fn is_tinyhat_disk(d: &Value) -> bool {
+    s(d, &["partition_table", "type"]) == Some("dos")
+        && s(d, &["partition_table", "disk_signature"]) == Some(DISK_ID)
+        && parts(d).any(|p| {
+            p.get("number").and_then(Value::as_u64) == Some(2) && is_xfs_labelled(p, BOOT_LABEL)
+        })
+}
+
+/// The Tiny Hat disk among DISKS (a dump's storage.disks): its TINYHAT,
+/// p1 and THDATA.  More than one TINYHAT or THDATA, or a THDATA off that
+/// disk, is said in SAID; None when there's no TINYHAT to go by.
+pub fn find(disks: &[Value], said: &mut Said) -> Option<Found> {
+    let mut boots = Vec::new();
+    let mut datas = Vec::new();
+    for d in disks {
+        // A whole-disk XFS too (no table): counted, never the system's.
+        for (label, into) in [(BOOT_LABEL, &mut boots), (DATA_LABEL, &mut datas)] {
+            if is_xfs_labelled(d, label) {
+                into.push((d.clone(), d.clone()));
+            }
+        }
+        for p in parts(d) {
+            if is_xfs_labelled(p, BOOT_LABEL) {
+                boots.push((d.clone(), p.clone()));
+            }
+            if is_xfs_labelled(p, DATA_LABEL) {
+                datas.push((d.clone(), p.clone()));
+            }
+        }
+    }
+    let names = |v: &[(Value, Value)]| {
+        v.iter()
+            .map(|(_, p)| name(p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut dup = false;
+    for (label, v) in [(BOOT_LABEL, &boots), (DATA_LABEL, &datas)] {
+        if v.len() > 1 {
+            dup = true;
+            said.refuse(code::DUPLICATE, format!("Tiny Hat: {} XFS file systems are labelled {label} ({}): another Tiny Hat disk is attached (every one has the same labels, XFS UUID and disk id); dump with --only-disk naming the system's own, or detach the other", v.len(), names(v)));
+        }
+    }
+    if dup || boots.is_empty() {
+        return None;
+    }
+    let (disk, boot) = boots.remove(0);
+    if !is_tinyhat_disk(&disk) || boot == disk {
+        said.refuse(code::LAYOUT, format!("Tiny Hat: {} is labelled {BOOT_LABEL}, but isn't partition 2 of an MBR disk with the id 0x{DISK_ID} (the layout every Tiny Hat image has)", name(&boot)));
+    }
+    let esp = parts(&disk)
+        .find(|p| p.get("number").and_then(Value::as_u64) == Some(1))
+        .cloned();
+    match &esp {
+        Some(p)
+            if matches!(s(p, &["type"]), Some("0xef" | "0x0c"))
+                && s(p, &["content", "type"]) == Some("vfat") => {}
+        _ => said.refuse(code::LAYOUT, format!("Tiny Hat: partition 1 of {} isn't a FAT ESP (type ef): not the layout of a Tiny Hat image for x86 (an rpi4 image's p1 is the Pi's firmware)", name(&disk))),
+    }
+    let data = match datas.pop() {
+        Some((d, p)) if name(&d) == name(&disk) => Some(p),
+        Some((_, p)) => {
+            said.refuse(code::LAYOUT, format!("Tiny Hat: {DATA_LABEL} is {}, not on the Tiny Hat disk {}: Tiny Hat uses only the THDATA of its own disk", name(&p), name(&disk)));
+            None
+        }
+        None => None,
+    };
+    Some(Found {
+        disk,
+        boot,
+        esp,
+        data,
+    })
+}
+
+// ---- reading -------------------------------------------------------------
+
+fn join(base: &str, rel: &str) -> String {
+    format!("{}/{rel}", base.trim_end_matches('/'))
+}
+
+/// XFS read-only, for dump's own mounts: no log recovery (nothing written
+/// to the source), and nouuid (every TINYHAT has the same UUID, and a
+/// THDATA restored from this one has its UUID too).  Offline, only for an
+/// XFS whose log is clean (`crate::xfslog`): a dirty one is read through a
+/// throwaway snapshot where its log is replayed.
+pub const OWN_XFS_OPTIONS: &str = crate::xfslog::CLEAN_OPTIONS;
+/// The read-only mount a live backup makes for TINYHAT (nouuid, as above),
+/// which the running system has (its initramfs detaches the mount, and the
+/// squashfs's loop device keeps it in use): a second mount takes the
+/// kernel's own and replays nothing.
+pub const HINT_XFS_OPTIONS: &str = "ro,nouuid,nodev,nosuid,noexec";
+pub const HINT_VFAT_OPTIONS: &str = "ro,nodev,nosuid,noexec";
+
+/// What an offline dump found of each XFS's log as it read it (by device,
+/// for the backup's mount hint), and why one couldn't be read.
+#[derive(Default)]
+struct Logs {
+    seen: Vec<(String, crate::xfslog::Log)>,
+    refusals: Vec<String>,
+}
+
+impl Logs {
+    fn of(&self, dev: &str) -> Option<&crate::xfslog::Log> {
+        self.seen.iter().find(|(d, _)| d == dev).map(|(_, l)| l)
+    }
+}
+
+/// F(Some(BASE)) with the partition P readable at BASE: where it is mounted
+/// at AT, else a read-only mount of dump's own under `RUN_DIR`, removed
+/// after; F(None) when that can't be made.  OFFLINE (`dump --disk`): an XFS
+/// whose log isn't clean is mounted from a throwaway snapshot, its log
+/// replayed there (`crate::xfslog`), never with `norecovery` (stale) nor
+/// with recovery on the source (a write); what the log needed is noted in
+/// OFFLINE, and why when it can't be read so.
+fn with_read<R: Default>(
+    sys: &Sys,
+    p: &Value,
+    at: &str,
+    tag: &str,
+    offline: Option<&std::cell::RefCell<Logs>>,
+    f: impl FnOnce(Option<&str>) -> R,
+) -> R {
+    if mounted_at(p).iter().any(|m| m == at) {
+        return f(Some(at));
+    }
+    let dev = node(p);
+    if !sys.privileged || !crate::sys::safe_name(&name(p), b"-_") {
+        return f(None);
+    }
+    let own = format!("{RUN_DIR}/tinyhat-{tag}");
+    let label = s(p, &["content", "label"]).unwrap_or("?");
+    let (from, opts, snap) = match offline {
+        None => (dev.clone(), OWN_XFS_OPTIONS, None),
+        Some(logs) => {
+            let (log, how) = crate::xfslog::ready(sys, &dev, &name(p), &format!("tinyhat-{tag}"));
+            let why = crate::xfslog::why_replay(&log);
+            logs.borrow_mut().seen.push((dev.clone(), log));
+            match how {
+                Ok(h) => h,
+                Err(e) => {
+                    logs.borrow_mut().refusals.push(format!(
+                        "Tiny Hat: {label} ({dev}): {why}, and no throwaway snapshot to replay it into could be made here ({e}; device-mapper's snapshot target, dmsetup and losetup are needed): it isn't read, as a read without the log would miss its last changes and one with it would write the source disk"
+                    ));
+                    return f(None);
+                }
+            }
+        }
+    };
+    let through = snap
+        .as_ref()
+        .map(|x| format!(" (through {}, a throwaway snapshot of it where its log is replayed)", x.dev))
+        .unwrap_or_default();
+    let words = RoMountWords {
+        cant_make: format!("Tiny Hat: can't make {own} to read {label} ({dev})"),
+        mount_failed: format!(
+            "Tiny Hat: a read-only mount of {label} ({dev}){through} at {own} failed, so boot.tinyhat doesn't say what it holds"
+        ),
+        still_mounted: format!(
+            "Tiny Hat: {from} is still mounted read-only at {own}; `umount {own}` when this dump is done"
+        ),
+    };
+    let mut f = Some(f);
+    let r = sys
+        .with_ro_mount("xfs", opts, &from, &own, &words, |b| {
+            // Mounted: the snapshot goes with the mount.
+            if let Some(x) = &snap {
+                if !crate::xfslog::release_when_unmounted(sys, x) {
+                    sys.warn(format!("Tiny Hat: {} (a throwaway snapshot of {dev}) isn't set to go when unmounted: `dmsetup remove {}` after this dump", x.dev, x.name));
+                }
+            }
+            f.take().map(|g| g(Some(b)))
+        })
+        .flatten();
+    if r.is_none() && f.is_some() {
+        if let Some(x) = &snap {
+            crate::xfslog::remove(sys, x);
+        }
+    }
+    match (r, f) {
+        (Some(r), _) => r,
+        (None, Some(g)) => g(None),
+        (None, None) => R::default(),
+    }
+}
+
+/// The squashfs superblock of the file at ABS (its first 96 bytes).
+fn read_super(sys: &Sys, abs: &str) -> Option<SquashfsSuper> {
+    use std::io::Read;
+    let mut fh = std::fs::File::open(sys.p(abs)).ok()?;
+    let mut b = vec![0u8; 96];
+    fh.read_exact(&mut b).ok()?;
+    parse_squashfs_super(&b)
+}
+
+/// The ESP's part of boot.tinyhat, read off the partition P of the disk
+/// at `DISK_PATH` (FAT, `crate::fatfs`): its loaders and GRUB's environment.
+fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> (Value, Env) {
+    use crate::bytes::OffsetSource;
+    let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let base = Obj::new()
+        .set("device", name(p))
+        .set("fstype", s(p, &["content", "type"]))
+        .set("volume_id", s(p, &["content", "uuid"]))
+        .set("label", s(p, &["content", "label"]));
+    let Some(src) = sys.open_dev(disk_path) else {
+        return (base.set("read", false).build(), Env::default());
+    };
+    let part = OffsetSource {
+        inner: &src,
+        start,
+        len: size,
+    };
+    let vol = match crate::fatfs::Volume::open(&part) {
+        Ok(v) => v,
+        Err(e) => {
+            sys.warn(format!(
+                "Tiny Hat: the ESP {} can't be read ({e}), so its grubenv isn't in the dump",
+                name(p)
+            ));
+            return (base.set("read", false).build(), Env::default());
+        }
+    };
+    let has = |path: &str| matches!(vol.find(path), Ok(Some(e)) if !e.dir);
+    let env_bytes = match vol.find(GRUBENV) {
+        Ok(Some(e)) if !e.dir => vol.read_file(&e, 64 << 10).ok(),
+        _ => None,
+    };
+    let env = env_bytes.as_deref().map(parse_grubenv).unwrap_or_default();
+    (
+        base.set("read", true)
+            .set("bootx64", has(BOOTX64))
+            .set("bootia32", has(BOOTIA32))
+            .set("grubenv", env_bytes.is_some())
+            .build(),
+        env,
+    )
+}
+
+/// The MBR's boot code and the gap after it up to the first partition
+/// (GRUB's core.img, which exists as no file), for load to write back:
+/// the 440 bytes, and sectors 1 to the last non-zero one, each base64 with
+/// its SHA-256.  Bytes 440-511 (the id and the table) are never in it.
+fn boot_areas(sys: &Sys, disk: &Value) -> Value {
+    use crate::bytes::{ByteSource, OffsetSource};
+    let path = node(disk);
+    let Some(src) = sys.open_dev(&path) else {
+        sys.warn(format!("Tiny Hat: {path} couldn't be read, so the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it (BIOS boot of the restored disk needs them; UEFI doesn't)"));
+        return Value::Null;
+    };
+    let first = parts(disk)
+        .filter_map(|p| p.get("start_lba").and_then(Value::as_u64))
+        .min();
+    let mbr = src.read_at(0, 512);
+    let code = crate::bytes::sub(&mbr, 0, 440).to_vec();
+    let bc = crate::bootcode::identify(&mbr);
+    let gap = first.filter(|&f| f > 1).map(|f| {
+        let img = crate::other::image_b64(&OffsetSource {
+            inner: &src,
+            start: 512,
+            len: (f - 1) * 512,
+        });
+        let bytes = crate::bytes::unbase64(&img).unwrap_or_default();
+        Obj::new()
+            .set("first_sector", 1u64)
+            .set("sectors", bytes.len() / 512)
+            .set("last_sector", (bytes.len() / 512) as u64)
+            .set("bytes", bytes.len())
+            .set("sha256", crate::bytes::sha256_hex(&bytes))
+            .set("image_b64", img)
+            .build()
+    });
+    let nonzero = !crate::bytes::is_zero(&code);
+    Obj::new()
+        .set("disk", name(disk))
+        .set("first_partition_lba", first)
+        .set("mbr_code_kind", bc.kind)
+        .set("grub_core_lba", bc.grub_core_lba)
+        .set(
+            "mbr_code_sha256",
+            nonzero.then(|| crate::bytes::sha256_hex(&code)),
+        )
+        .set("mbr_code_b64", nonzero.then(|| crate::bytes::base64(&code)))
+        .set("gap", gap)
+        .build()
+}
+
+/// One of the tree's roots in boot.tinyhat.partitions.
+fn part_json(role: &str, disk: &Value, p: &Value, at: &str) -> Value {
+    let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
+    Obj::new()
+        .set("role", role)
+        .set("device", name(p))
+        .set("disk", name(disk))
+        .set("number", g("number"))
+        .set("partuuid", g("uuid"))
+        .set("type", g("type"))
+        .set("bootable", g("bootable"))
+        .set("start_bytes", g("start_bytes"))
+        .set("size_bytes", g("size_bytes"))
+        .set("fstype", s(p, &["content", "type"]))
+        .set("fs_label", s(p, &["content", "label"]))
+        .set("fs_uuid", s(p, &["content", "uuid"]))
+        .set("at", at)
+        .set("mounted_there", mounted_at(p).iter().any(|m| m == at))
+        .build()
+}
+
+/// The source of one root, at AT, with the mount a backup makes for it
+/// when the running system has it nowhere.  ELSEWHERE: a mount of it at
+/// another place is the one read (the ESP, which Tiny Hat's udev rule
+/// 90-tinyhat-automount.rules mounts read-write at /media/NAME, so that a
+/// second, read-only mount of it fails); for TINYHAT and THDATA a mount
+/// elsewhere may be a bind of a directory of it, never the whole.
+/// The mount hint's COMMAND, where there is one: offline, an XFS whose log
+/// wasn't clean as dump read it (`crate::xfslog`), mounted by `bko-holt
+/// xfs-mount` from a throwaway snapshot where its log is replayed; its
+/// `options` then are those of a clean log, which never write the source.
+fn source(
+    p: &Value,
+    at: &str,
+    hint_options: &str,
+    command: Option<Vec<String>>,
+    note: &str,
+    elsewhere: bool,
+) -> BackupSource {
+    let fstype = s(p, &["content", "type"]).unwrap_or("").to_string();
+    let all = mounted_at(p);
+    let from = if all.iter().any(|m| m == at) {
+        Some(at.to_string())
+    } else if elsewhere {
+        all.first().cloned()
+    } else {
+        None
+    };
+    BackupSource {
+        path: at.to_string(),
+        mount: from.is_none().then(|| MountHint {
+            device: node(p),
+            fstype: fstype.clone(),
+            options: hint_options.to_string(),
+            command,
+        }),
+        from,
+        device: Some(name(p)),
+        fstype,
+        source: node(p),
+        subvol: None,
+        note: Some(note.to_string()),
+    }
+}
+
+/// The backup's sources: the three roots, sorted by path.  Live, TINYHAT's
+/// hint as ever (the running system has it); offline, a clean log's
+/// options, or `bko-holt xfs-mount` for an XFS whose log wasn't clean as
+/// dump read it (LOGS).
+fn sources_of(f: &Found, live: bool, logs: &Logs) -> Vec<BackupSource> {
+    let xfs = |p: &Value, at: &str, note: &str| {
+        if live {
+            return source(p, at, HINT_XFS_OPTIONS, None, note, false);
+        }
+        let dev = node(p);
+        let replay = !logs.of(&dev).is_some_and(crate::xfslog::Log::plain);
+        let cmd = ["bko-holt", "xfs-mount", dev.as_str(), at].map(str::to_string);
+        source(p, at, OWN_XFS_OPTIONS, replay.then(|| cmd.to_vec()), note, false)
+    };
+    let mut sources = vec![xfs(&f.boot, BOOT_AT, BOOT_NOTE)];
+    if let Some(p) = &f.esp {
+        sources.push(source(p, ESP_AT, HINT_VFAT_OPTIONS, None, ESP_NOTE, true));
+    }
+    if let Some(p) = &f.data {
+        sources.push(xfs(p, DATA_AT, DATA_NOTE));
+    }
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
+    sources
+}
+
+const BOOT_NOTE: &str = "Tiny Hat: TINYHAT (p2: kernel, initramfs, GRUB's configuration, tinyhat/root.sfs), at the initramfs's own mount point, which it detaches; back it up read-only (in a VM it may still be mounted, read-only, behind the squashfs's loop device: mount it ro again here). Its files keep their owner (uid 1014, gid 984), mode and fixed times as they are";
+const ESP_NOTE: &str = "Tiny Hat: the ESP (p1: shim, GRUB, tinyhat/grubenv), which the system itself mounts nowhere (its udev rule automounts it read-write at /media/NAME, which is read when there); else back it up read-only here";
+const DATA_NOTE: &str = "Tiny Hat: THDATA (p3), where tinyhat-persist.service mounts it: every root-* directory's overlay upper and work, and the state bind-mounted over /home and the rest. The running system's upper is read here, never through /";
+
+/// What the dump read off TINYHAT, at BASE.
+struct BootRead {
+    json: Value,
+    arch: Option<String>,
+    sfs: Option<SquashfsSuper>,
+    os_release: Option<crate::osrel::OsRelease>,
+    sfs_path: String,
+}
+
+fn read_boot(
+    sys: &Sys,
+    base: &str,
+    offline: bool,
+    data: Option<&str>,
+    current: Option<&str>,
+) -> BootRead {
+    let sfs_path = join(base, ROOT_SFS);
+    let size = sys.file_size(&sfs_path);
+    let sb = read_super(sys, &sfs_path);
+    let sha = size.and_then(|_| crate::bytes::sha256_file(&sys.p(&sfs_path)).ok());
+    let arch_text = sys.read(&join(base, ARCH_CFG));
+    let arch = arch_text.as_deref().and_then(parse_arch_cfg);
+    let kernel = sys
+        .read_bytes(&join(base, KERNEL))
+        .as_deref()
+        .and_then(bzimage_version);
+    // os-release: the upper's /etc/os-release (offline, the current root's)
+    // over the squashfs's /etc/os-release, then its usr/lib/os-release.
+    let os_release = offline
+        .then(|| {
+            let upper = data
+                .zip(current)
+                .map(|(d, c)| join(d, &format!("{c}/upper/etc/os-release")))
+                .and_then(|f| {
+                    sys.read(&f)
+                        .map(|t| (format!("THDATA {c}/upper", c = current.unwrap_or("")), t))
+                });
+            let from_sfs = || {
+                ["etc/os-release", "usr/lib/os-release"]
+                    .iter()
+                    .find_map(|f| {
+                        sys.run("unsquashfs", &["-cat", &sfs_path, f])
+                            .filter(|t| t.contains("ID="))
+                            .map(|t| (format!("{ROOT_SFS} {f}"), t))
+                    })
+            };
+            upper.or_else(from_sfs)
+        })
+        .flatten();
+    let os = os_release.as_ref().map(|(_, t)| crate::osrel::parse(t));
+    let g = |k: &str| os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let os_json = os_release.as_ref().map(|(src, _)| {
+        Obj::new()
+            .set("source", src.as_str())
+            .set("id", g("ID"))
+            .set("version_id", g("VERSION_ID"))
+            .set("pretty_name", g("PRETTY_NAME"))
+            .build()
+    });
+    let json = Obj::new()
+        .set("read", true)
+        .set(
+            "squashfs",
+            Obj::new()
+                .set("path", ROOT_SFS)
+                .set("size_bytes", size)
+                .set("sha256", sha)
+                .set("superblock", sb.is_some())
+                .set("mkfs_time", sb.as_ref().map(|x| x.mkfs_time))
+                .set(
+                    "created",
+                    sb.as_ref()
+                        .map(|x| crate::report::rfc3339(u64::from(x.mkfs_time))),
+                )
+                .set("inodes", sb.as_ref().map(|x| x.inodes))
+                .set("block_size", sb.as_ref().map(|x| x.block_size))
+                .set(
+                    "compression",
+                    sb.as_ref().map(|x| compression_name(x.compression)),
+                )
+                .set("bytes_used", sb.as_ref().map(|x| x.bytes_used))
+                .set("root_dir", sb.as_ref().map(|x| root_dir_name(x.mkfs_time)))
+                .build(),
+        )
+        .set(
+            "arch_cfg",
+            Obj::new()
+                .set("present", arch_text.is_some())
+                .set("text", arch_text.as_deref().map(str::trim))
+                .set("arch", arch.clone())
+                .build(),
+        )
+        .set(
+            "kernel",
+            Obj::new()
+                .set("path", KERNEL)
+                .set("present", sys.is_file(&join(base, KERNEL)))
+                .set("version", kernel)
+                .build(),
+        )
+        .set(
+            "files",
+            Obj::new()
+                .set("initramfs", sys.is_file(&join(base, INITRAMFS)))
+                .set("grub_cfg", sys.is_file(&join(base, GRUB_CFG)))
+                .build(),
+        )
+        .set_some("os_release", os_json)
+        .build();
+    BootRead {
+        json,
+        arch,
+        sfs: sb,
+        os_release: os,
+        sfs_path,
+    }
+}
+
+/// THDATA's `root-*` directories (at DATA), each with whether it has an
+/// upper and a work directory and whether it is CURRENT.
+fn roots_json(sys: &Sys, data: &str, current: Option<&str>) -> Vec<Value> {
+    sys.list(data)
+        .into_iter()
+        .filter(|n| n.starts_with("root-") && sys.is_dir(&join(data, n)))
+        .map(|n| {
+            Obj::new()
+                .set("name", n.as_str())
+                .set("current", current == Some(n.as_str()))
+                .set("upper", sys.is_dir(&join(data, &format!("{n}/upper"))))
+                .set("work", sys.is_dir(&join(data, &format!("{n}/work"))))
+                .build()
+        })
+        .collect()
+}
+
+/// Whether ABS is an overlay whiteout (a character device 0:0).
+fn whiteout(sys: &Sys, abs: &str) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(sys.p(abs))
+        .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == 0)
+}
+
+/// The installed packages offline: the squashfs's database directories,
+/// with the upper's over them (a directory added, a whiteout removed).
+/// An opaque database directory in the upper isn't told (its
+/// `trusted.overlay.opaque` isn't read).
+fn offline_packages(sys: &Sys, sfs: &str, upper: Option<&str>) -> Option<Vec<(String, String)>> {
+    let listing = sys.run("unsquashfs", &["-l", sfs, PACMAN_LOCAL])?;
+    let entries: Vec<(String, bool)> = upper
+        .map(|u| {
+            let local = join(u, PACMAN_LOCAL);
+            sys.list(&local)
+                .into_iter()
+                .filter_map(|d| {
+                    let at = join(&local, &d);
+                    if whiteout(sys, &at) {
+                        Some((d, true))
+                    } else {
+                        sys.is_dir(&at).then_some((d, false))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dirs = merge_upper(squashfs_pacman_dirs(&listing), &entries);
+    let mut out: Vec<(String, String)> = dirs.iter().filter_map(|d| pacman_dir(d)).collect();
+    out.sort();
+    Some(out)
+}
+
+/// LOWER's database directories with the upper's ENTRIES over them: a
+/// directory added, a whiteout (true) taking the lower's away.
+pub fn merge_upper(mut lower: Vec<String>, entries: &[(String, bool)]) -> Vec<String> {
+    for (d, gone) in entries {
+        if *gone {
+            lower.retain(|x| x != d);
+        } else if !lower.contains(d) {
+            lower.push(d.clone());
+        }
+    }
+    lower.sort();
+    lower
+}
+
+fn packages_json(source: &str, list: &[(String, String)]) -> Value {
+    Obj::new()
+        .set("source", source)
+        .set("count", list.len())
+        .set(
+            "list",
+            list.iter()
+                .map(|(n, v)| format!("{n} {v}"))
+                .collect::<Vec<_>>(),
+        )
+        .build()
+}
+
+/// boot.tinyhat and what goes with it in the rest of the dump.
+pub struct Dump {
+    pub json: Value,
+    /// `storage.backup_sources`: the three roots, in place of the mounts'.
+    pub sources: Vec<BackupSource>,
+    /// The tree's devices (kernel names).
+    pub devices: Vec<String>,
+    /// For an offline dump: os-release's fields and the architecture.
+    pub os: Option<crate::osrel::OsRelease>,
+    pub arch: Option<String>,
+    pub refusals: Vec<String>,
+}
+
+/// What the live or offline caller knows of the running system.
+struct Seen {
+    live: bool,
+    /// The mode in effect: the kernel's command line's live, grubenv's
+    /// `th_mode` offline.
+    persist_mode: Option<String>,
+    /// Live: /run/tinyhat/persistroot.
+    persistroot: Option<String>,
+    /// Live: the squashfs's loop device's backing file.
+    lower: Option<String>,
+}
+
+fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
+    let Some(f) = f else {
+        if said.refusals.is_empty() {
+            said.refuse(
+                code::NO_THDATA,
+                format!("Tiny Hat: no XFS file system labelled {BOOT_LABEL} was found, so there is no Tiny Hat disk to back up"),
+            );
+        }
+        return finish(Obj::new(), &said, Vec::new(), Vec::new(), None, None);
+    };
+    let disk_name = name(&f.disk);
+    // p1: off the partition.
+    let (esp, env) = f.esp.as_ref().map_or((Value::Null, Env::default()), |p| {
+        esp_json(sys, &node(&f.disk), p)
+    });
+    let th_mode = env.some("th_mode");
+    let mode = if m.live {
+        m.persist_mode.clone()
+    } else {
+        Some(th_mode.clone().unwrap_or_else(|| "stick".into()))
+    };
+    // THDATA: where it is, and which root is the running one.
+    let data_mounted = f
+        .data
+        .as_ref()
+        .is_some_and(|p| mounted_at(p).iter().any(|x| x == DATA_AT));
+    match (&f.data, mode.as_deref()) {
+        (None, Some("machine")) => said.refuse(code::MACHINE_SAVE_FILE, format!("Tiny Hat: mode machine and no {DATA_LABEL} on {disk_name}: its files are in a save file (tinyhat/config.img, XFS {SAVE_FILE_LABEL}) on another system's partition, which that system's backup has; back up from a Tiny Hat disk in mode stick (with {DATA_LABEL})")),
+        (None, mode) => said.refuse(code::NO_THDATA, format!("Tiny Hat: {disk_name} has no {DATA_LABEL} partition (mode {}, or never booted): nothing of this system is kept on the disk, so there is nothing a restore would bring back that a fresh image doesn't", mode.unwrap_or("stick"))),
+        (Some(_), Some("none")) if m.live => said.refuse(code::NO_THDATA, format!("Tiny Hat: running in mode none (tinyhat.persist=none or tinyhat.nopersist): {DATA_LABEL} isn't in use and the running system is in RAM; boot in mode stick to dump it, or dump it offline from the rescue system")),
+        (Some(_), Some("machine")) if !m.live => said.warn(sys, code::MACHINE_MODE, format!("Tiny Hat: GRUB's th_mode is machine: on a removable drive that mode keeps the files in a save file on another system's partition, not in {DATA_LABEL}, and that file isn't in this backup")),
+        _ => {}
+    }
+    let data_part = f.data.clone();
+    let mut said_mut = said;
+    let boot_part = f.boot.clone();
+    // Offline, what each XFS's log needed as dump read it.
+    let logs = std::cell::RefCell::new(Logs::default());
+    let offline = (!m.live).then_some(&logs);
+    let collected = with_read(sys, &boot_part, BOOT_AT, "boot", offline, |boot_base| {
+        let read_data = |data_base: Option<&str>, said: &mut Said| {
+            collect(sys, &f, m, boot_base, data_base, said)
+        };
+        match (&data_part, m.live) {
+            // Live, THDATA is read where tinyhat-persist.service has it.
+            (Some(_), true) => read_data(data_mounted.then_some(DATA_AT), &mut said_mut),
+            (Some(p), false) => with_read(sys, p, DATA_AT, "data", offline, |b| {
+                read_data(b, &mut said_mut)
+            }),
+            (None, _) => read_data(None, &mut said_mut),
+        }
+    });
+    let mut said = said_mut;
+    // The live /persist must be THDATA's own mount (machine mode's save
+    // file is a loop device; nothing else is ours to back up).
+    if m.live && f.data.is_some() && !data_mounted && mode.as_deref() != Some("none") {
+        if mode.as_deref() == Some("machine") {
+            said.refuse(code::MACHINE_SAVE_FILE, format!("Tiny Hat: mode machine, and /persist isn't {DATA_LABEL}: its files are in a save file (tinyhat/config.img, XFS {SAVE_FILE_LABEL}) on another system's partition, which that system's backup has"));
+        } else {
+            said.refuse(code::PERSIST_NOT_THDATA, format!("Tiny Hat: {DATA_LABEL} ({}) isn't mounted at {DATA_AT} (tinyhat-persist.service didn't run, or failed): dump once it has, or offline from the rescue system", f.data.as_ref().map(name).unwrap_or_default()));
+        }
+    }
+    let logs = logs.into_inner();
+    for r in &logs.refusals {
+        said.refuse(code::XFS_LOG, r.clone());
+    }
+    let sources = sources_of(&f, m.live, &logs);
+    let devices: Vec<String> = sources.iter().filter_map(|x| x.device.clone()).collect();
+    let mut partitions = vec![part_json("boot", &f.disk, &f.boot, BOOT_AT)];
+    if let Some(p) = &f.esp {
+        partitions.insert(0, part_json("esp", &f.disk, p, ESP_AT));
+    }
+    if let Some(p) = &f.data {
+        partitions.push(part_json("data", &f.disk, p, DATA_AT));
+    }
+    let o = Obj::new()
+        .set("live", m.live)
+        .set("disk", disk_name.as_str())
+        .set("disk_id", DISK_ID)
+        .set("partitions", partitions)
+        .set("mode", mode)
+        .set(
+            "grubenv",
+            Obj::new()
+                .set("th_mode", th_mode)
+                .set("th_cmdline", env.get("th_cmdline").map(str::to_string))
+                .build(),
+        )
+        .set("esp", esp)
+        .set("boot", collected.boot)
+        .set("data", collected.data)
+        .set("lower", m.lower.clone())
+        .set("packages", collected.packages)
+        .set("boot_areas", boot_areas(sys, &f.disk));
+    finish(o, &said, sources, devices, collected.os, collected.arch)
+}
+
+fn finish(
+    o: Obj,
+    said: &Said,
+    sources: Vec<BackupSource>,
+    devices: Vec<String>,
+    os: Option<crate::osrel::OsRelease>,
+    arch: Option<String>,
+) -> Dump {
+    let refusals: Vec<String> = said.refusals.iter().map(|(_, m)| m.clone()).collect();
+    let json = o
+        .set("refusals", refusals.clone())
+        .set(
+            "refusal_codes",
+            said.refusals.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        )
+        .set(
+            "warning_codes",
+            said.warnings.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        )
+        .build();
+    Dump {
+        json,
+        sources,
+        devices,
+        os,
+        arch,
+        refusals,
+    }
+}
+
+/// What `collect` read off TINYHAT and THDATA.
+struct Collected {
+    boot: Value,
+    data: Value,
+    packages: Value,
+    os: Option<crate::osrel::OsRelease>,
+    arch: Option<String>,
+}
+
+impl Default for Collected {
+    fn default() -> Self {
+        Self {
+            boot: Value::Null,
+            data: Value::Null,
+            packages: Value::Null,
+            os: None,
+            arch: None,
+        }
+    }
+}
+
+fn collect(
+    sys: &Sys,
+    f: &Found,
+    m: &Seen,
+    boot_base: Option<&str>,
+    data_base: Option<&str>,
+    said: &mut Said,
+) -> Collected {
+    let mut c = Collected::default();
+    // THDATA first: offline, the current root's upper has os-release.
+    let current_guess = |sb: Option<&SquashfsSuper>| -> Option<String> {
+        if m.live {
+            return m.persistroot.clone();
+        }
+        sb.map(|x| root_dir_name(x.mkfs_time))
+    };
+    // The squashfs's superblock, for the current root's name, read first.
+    let sb = boot_base.and_then(|b| read_super(sys, &join(b, ROOT_SFS)));
+    let current =
+        current_guess(sb.as_ref()).filter(|c| data_base.is_some_and(|d| sys.is_dir(&join(d, c))));
+    let Some(base) = boot_base else {
+        said.refuse(code::BOOT_UNREAD, format!("Tiny Hat: {BOOT_LABEL} ({}) couldn't be read (not mounted at {BOOT_AT}, and a read-only mount failed or dump isn't root): the squashfs, arch.cfg and kernel can't be recorded", name(&f.boot)));
+        c.boot = Obj::new().set("read", false).build();
+        return c;
+    };
+    let br = read_boot(sys, base, !m.live, data_base, current.as_deref());
+    if !sys.is_file(&br.sfs_path) {
+        said.refuse(
+            code::LAYOUT,
+            format!(
+                "Tiny Hat: {BOOT_LABEL} ({}) has no {ROOT_SFS}: not a Tiny Hat boot partition",
+                name(&f.boot)
+            ),
+        );
+    } else if br.sfs.is_none() {
+        said.refuse(
+            code::LAYOUT,
+            format!("Tiny Hat: {ROOT_SFS} on {BOOT_LABEL} isn't a squashfs 4.0"),
+        );
+    }
+    match br.arch.as_deref() {
+        None => said.refuse(code::ARCH, format!("Tiny Hat: {BOOT_LABEL} has no {ARCH_CFG} naming tinyhat_arch (aarch64 and rpi4 images aren't supported)")),
+        Some("x86_64") => {}
+        Some("i686") if !m.live => said.warn(sys, code::I686_OFFLINE, "Tiny Hat: the 32-bit (i686) image, read offline: bko-holt load restores it from BackOtter's 64-bit (x86_64) rescue image; it boots by BIOS only (its kernel has no EFI), from the MBR's boot code and GRUB's core.img in the gap"),
+        Some("i686") => said.refuse(code::ARCH, I686_LIVE),
+        Some(a) => said.refuse(code::ARCH, format!("Tiny Hat: arch.cfg says tinyhat_arch={a}: only x86_64 is supported (and i686 offline); not aarch64 or rpi4")),
+    }
+    if !m.live {
+        match br.os_release.as_ref().and_then(|o| o.get("ID")) {
+            Some(OS_ID) => {}
+            Some(id) => said.refuse(code::OS_RELEASE, format!("Tiny Hat: the squashfs's os-release says ID={id}, not {OS_ID}: Tiny Hat 1.0.6 and older have no os-release of their own, and are refused (docs/design/tinyhat.md, decision 4)")),
+            None => said.refuse(code::OS_RELEASE, format!("Tiny Hat: the squashfs's os-release couldn't be read (`unsquashfs -cat {ROOT_SFS} etc/os-release`: is squashfs-tools installed?), so which release this is isn't known")),
+        }
+        if let Some(o) = &br.os_release {
+            if !crate::osrel::supported(
+                o.get("ID").unwrap_or(""),
+                o.get("VERSION_ID").unwrap_or(""),
+            ) && o.get("ID") == Some(OS_ID)
+            {
+                said.refuse(
+                    code::OS_RELEASE,
+                    format!(
+                        "Tiny Hat: VERSION_ID={} isn't one bko-holt supports (Tiny Hat 1)",
+                        o.get("VERSION_ID").unwrap_or("")
+                    ),
+                );
+            }
+        }
+    }
+    c.arch.clone_from(&br.arch);
+    c.os.clone_from(&br.os_release);
+    c.boot = br.json;
+    // THDATA.
+    if let Some(d) = data_base {
+        let expected = sb.as_ref().map(|x| root_dir_name(x.mkfs_time));
+        let roots = roots_json(sys, d, current.as_deref());
+        if current.is_none() && !roots.is_empty() {
+            said.warn(sys, code::NO_CURRENT_ROOT, format!("Tiny Hat: no {DATA_LABEL} root-* directory is this squashfs's ({}): the next boot makes it and pacman-restore then reinstalls the old upper's packages and deletes it", expected.as_deref().unwrap_or("?")));
+        }
+        if m.live && m.persistroot.is_none() {
+            said.warn(sys, code::UPPER_IN_RAM, format!("Tiny Hat: /run/tinyhat/persistroot is missing: this boot's overlay upper is in RAM ({DATA_LABEL} was made during this boot, or wasn't found by the initramfs), so what changed under / since boot isn't in {DATA_LABEL} and isn't backed up"));
+        }
+        let lock = if m.live {
+            sys.exists(&format!("/{PACMAN_LOCK}"))
+        } else {
+            current
+                .as_ref()
+                .is_some_and(|c| sys.exists(&join(d, &format!("{c}/upper/{PACMAN_LOCK}"))))
+        };
+        if lock {
+            said.warn(sys, code::PACMAN_LOCKED, format!("Tiny Hat: pacman's lock (/{PACMAN_LOCK}) is there: pacman is running (or was killed), so the package database in the upper may be half-written; let it finish, then dump again"));
+        }
+        let usage = sys.statvfs(d);
+        if let Some((size, _, avail)) = usage.filter(|(s, _, _)| *s > 0) {
+            if low_free(size, avail) {
+                said.warn(sys, code::PERSIST_LOW_FREE, format!("Tiny Hat: {DATA_LABEL} has under {LOW_FREE_PERCENT} % free ({avail} of {size} bytes): a restore onto a smaller p3 may not fit, and Tiny Hat itself may fail to write its state"));
+            }
+        }
+        c.data = Obj::new()
+            .set("read", true)
+            .set("current_root", current.clone())
+            .set("expected_root", expected)
+            .set("persistroot", m.persistroot.clone())
+            .set("roots", roots)
+            .set("pacman_locked", lock)
+            .set("size_bytes", usage.map(|u| u.0))
+            .set("available_bytes", usage.map(|u| u.2))
+            .build();
+    } else if f.data.is_some() && !m.live {
+        said.refuse(
+            code::DATA_UNREAD,
+            format!(
+                "Tiny Hat: {DATA_LABEL} ({}) couldn't be mounted read-only to read it",
+                f.data.as_ref().map(name).unwrap_or_default()
+            ),
+        );
+    }
+    // Packages: the live pacman database; offline, the squashfs's and the
+    // current upper's.
+    c.packages = if m.live {
+        let p = crate::boot::pacman_packages_in(sys, &format!("/{PACMAN_LOCAL}"));
+        let list: Vec<(String, String)> = p.into_iter().map(|x| (x.name, x.version)).collect();
+        packages_json("pacman database", &list)
+    } else {
+        let upper = data_base
+            .zip(current.as_ref())
+            .map(|(d, c)| join(d, &format!("{c}/upper")));
+        offline_packages(sys, &join(base, ROOT_SFS), upper.as_deref())
+            .map_or(Value::Null, |l| packages_json("squashfs and upper", &l))
+    };
+    c
+}
+
+/// The live input from the report.
+pub struct LiveInput<'a> {
+    pub os_id: Option<&'a str>,
+    pub disks: &'a [Value],
+    pub loops: &'a [Value],
+    pub mounts: &'a [Mount],
+    /// The generic `backup_sources`, for the warning about what isn't in the tree.
+    pub sources: &'a [BackupSource],
+}
+
+/// boot.tinyhat of a running Tiny Hat (os-release's ID=tinyhat), None
+/// for any other system.
+pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
+    if i.os_id != Some(OS_ID) {
+        return None;
+    }
+    let mut said = Said::default();
+    // Booted from the .iso: TINYHAT is iso9660, and nothing is kept.
+    let boot_mount = i.mounts.iter().find(|m| m.target == BOOT_AT);
+    let bootdev = sys.read_trim(BOOTDEV);
+    let bootdev_iso = bootdev.as_deref().is_some_and(|b| {
+        let n = b.trim_start_matches("/dev/");
+        i.disks.iter().any(|d| {
+            (name(d) == n && s(d, &["content", "type"]) == Some("iso9660"))
+                || parts(d).any(|p| name(p) == n && s(p, &["content", "type"]) == Some("iso9660"))
+        })
+    });
+    if boot_mount.is_some_and(|m| m.fstype == "iso9660") || bootdev_iso {
+        said.refuse(code::ISO, "Tiny Hat: booted from the .iso (its TINYHAT is iso9660): nothing is kept and there is no disk to restore; write the .img to a disk to have one");
+        return Some(finish(
+            Obj::new().set("live", true),
+            &said,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        ));
+    }
+    let found = find(i.disks, &mut said);
+    let lower = i.loops.iter().find_map(|l| {
+        s(l, &["backing_file"])
+            .filter(|b| b.trim_end_matches(" (deleted)").ends_with("root.sfs"))
+            .map(str::to_string)
+    });
+    let mode = Seen {
+        live: true,
+        persist_mode: Some(cmdline_mode(&sys.read("/proc/cmdline").unwrap_or_default())),
+        persistroot: sys.read_trim(PERSISTROOT),
+        lower,
+    };
+    let mut d = build(sys, found, said, &mode);
+    // Every other file system mounted: not in the tree, said now.
+    let others: Vec<&BackupSource> = i
+        .sources
+        .iter()
+        .filter(|x| x.device.as_ref().is_none_or(|dv| !d.devices.contains(dv)))
+        .collect();
+    for x in &others {
+        sys.warn(format!("Tiny Hat: {} ({}) is not in the backup tree, which is the three Tiny Hat partitions only (TINYHAT, the ESP, THDATA; docs/design/tinyhat.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));
+    }
+    if !others.is_empty() {
+        add_warning_code(&mut d.json, code::OTHER_MOUNT);
+    }
+    Some(d)
+}
+
+fn add_warning_code(v: &mut Value, c: &str) {
+    if let Some(Value::Arr(a)) = v.get_mut("warning_codes") {
+        if !a.iter().any(|x| x.as_str() == Some(c)) {
+            a.push(Value::from(c));
+        }
+    }
+}
+
+/// boot.tinyhat of the disks DISKS read offline (`dump --disk`), None when
+/// none is a Tiny Hat disk (the id and a TINYHAT at p2).
+pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
+    if !disks.iter().any(is_tinyhat_disk) {
+        return None;
+    }
+    let mut said = Said::default();
+    let found = find(disks, &mut said);
+    let mode = Seen {
+        live: false,
+        persist_mode: None,
+        persistroot: None,
+        lower: None,
+    };
+    Some(build(sys, found, said, &mode))
+}
+
+/// BOOT (the dump's boot section) with boot.tinyhat in it.
+pub fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
+    if let Some(d) = d {
+        boot.put("tinyhat", d.json.clone());
+    }
+    boot
+}
+
+/// Why a dump can't be used, when it's Tiny Hat's and refused.
+pub fn refusal(v: &Value) -> Option<String> {
+    let r: Vec<&str> = v
+        .at(&["boot", "tinyhat", "refusals"])
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!r.is_empty()).then(|| r.join("; "))
+}
+
+/// Whether the running system looks like Tiny Hat whatever its os-release
+/// says (its persist script, or the initramfs's note of the boot
+/// partition): 1.0.6 and older have no os-release of their own, and the
+/// 64-bit squashfs's usr/lib/os-release is archlinux32's.
+pub fn looks_like_tinyhat(sys: &Sys) -> bool {
+    sys.exists("/usr/lib/tinyhat/persist") || sys.exists(BOOTDEV)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The mkfs time of 1.0.8's root.sfs (2026-11-25 21:58:18 UTC, 22:58:18
+    /// CET as unsquashfs -s printed it on Chopin;
+    /// docs/design/tinyhat.md, "What TH1 found").
+    pub(crate) const MKFS_TIME: u32 = 0x6b07_59fa;
+
+    /// A squashfs 4.0 superblock as 1.0.8's root.sfs starts (xz, 65 346
+    /// inodes, 128 KiB blocks), padded to LEN bytes.
+    pub(crate) fn squashfs(len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len.max(96)];
+        b[..4].copy_from_slice(b"hsqs");
+        b[4..8].copy_from_slice(&65_346u32.to_le_bytes());
+        b[8..12].copy_from_slice(&MKFS_TIME.to_le_bytes());
+        b[12..16].copy_from_slice(&131_072u32.to_le_bytes());
+        b[20..22].copy_from_slice(&4u16.to_le_bytes());
+        b[28..30].copy_from_slice(&4u16.to_le_bytes());
+        b[40..48].copy_from_slice(&682_455_147u64.to_le_bytes());
+        b
+    }
+
+    /// A bzImage's setup header naming VERSION.
+    pub(crate) fn bzimage(version: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0x600];
+        b[0x202..0x206].copy_from_slice(b"HdrS");
+        b[0x20e..0x210].copy_from_slice(&0x200u16.to_le_bytes());
+        b[0x400..0x400 + version.len()].copy_from_slice(version.as_bytes());
+        b
+    }
+
+    #[test]
+    fn arch_cfg() {
+        assert_eq!(
+            parse_arch_cfg("set tinyhat_arch=x86_64\n").as_deref(),
+            Some("x86_64")
+        );
+        assert_eq!(
+            parse_arch_cfg("# x\nset tinyhat_arch=\"i686\"\n").as_deref(),
+            Some("i686")
+        );
+        assert_eq!(
+            parse_arch_cfg("tinyhat_arch=aarch64").as_deref(),
+            Some("aarch64")
+        );
+        assert_eq!(parse_arch_cfg("set tinyhat_arch=\n"), None);
+        assert_eq!(parse_arch_cfg("set other=1\n"), None);
+    }
+
+    #[test]
+    fn squashfs_superblock() {
+        let sb = parse_squashfs_super(&squashfs(96)).unwrap();
+        assert_eq!(sb.mkfs_time, MKFS_TIME);
+        assert_eq!(sb.inodes, 65_346);
+        assert_eq!(sb.version, (4, 0));
+        assert_eq!(compression_name(sb.compression), "xz");
+        assert_eq!(sb.bytes_used, 682_455_147);
+        assert_eq!(root_dir_name(sb.mkfs_time), "root-1795643898");
+        assert_eq!(
+            crate::report::rfc3339(u64::from(sb.mkfs_time)),
+            "2026-11-25T21:58:18Z"
+        );
+        assert_eq!(parse_squashfs_super(&[0u8; 96]), None);
+        assert_eq!(parse_squashfs_super(b"hsqs"), None);
+    }
+
+    #[test]
+    fn kernel_version() {
+        assert_eq!(
+            bzimage_version(&bzimage(
+                "7.3.5-tinyhat64 (tinyhat@tinyhat) #1 SMP PREEMPT @1795256159\0"
+            ))
+            .as_deref(),
+            Some("7.3.5-tinyhat64")
+        );
+        assert_eq!(bzimage_version(&[0u8; 0x600]), None);
+        // An offset past the end, a header cut short.
+        let mut b = bzimage("x");
+        b[0x20e..0x210].copy_from_slice(&0xfff0u16.to_le_bytes());
+        assert_eq!(bzimage_version(&b), None);
+        assert_eq!(bzimage_version(&b[..0x208]), None);
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(cmdline_mode("quiet tinyhat.label=TINYHAT"), "stick");
+        assert_eq!(
+            cmdline_mode("tinyhat.label=TINYHAT tinyhat.persist=machine quiet"),
+            "machine"
+        );
+        assert_eq!(cmdline_mode("tinyhat.persist= x"), "stick");
+        assert_eq!(
+            cmdline_mode("tinyhat.persist=stick tinyhat.nopersist"),
+            "none"
+        );
+        // The last word wins, as persist's loop has it.
+        assert_eq!(
+            cmdline_mode("tinyhat.nopersist tinyhat.persist=stick"),
+            "stick"
+        );
+    }
+
+    #[test]
+    fn pacman_names() {
+        assert_eq!(
+            pacman_dir("7zip-26.04-2"),
+            Some(("7zip".into(), "26.04-2".into()))
+        );
+        assert_eq!(
+            pacman_dir("lib32-glibc-2.42+r3-1"),
+            Some(("lib32-glibc".into(), "2.42+r3-1".into()))
+        );
+        assert_eq!(
+            pacman_dir("python-1:3.14.1-1"),
+            Some(("python".into(), "1:3.14.1-1".into()))
+        );
+        assert_eq!(pacman_dir("nodash"), None);
+        assert_eq!(pacman_dir("-1-2"), None);
+        let listing = "squashfs-root\nsquashfs-root/var\nsquashfs-root/var/lib/pacman/local\nsquashfs-root/var/lib/pacman/local/7zip-26.04-2\nsquashfs-root/var/lib/pacman/local/7zip-26.04-2/desc\nsquashfs-root/var/lib/pacman/local/7zip-26.04-2/files\nsquashfs-root/var/lib/pacman/local/ALPM_DB_VERSION\nsquashfs-root/var/lib/pacman/local/zstd-1.5.7-5/desc\n";
+        let dirs = squashfs_pacman_dirs(listing);
+        assert_eq!(dirs, ["7zip-26.04-2", "ALPM_DB_VERSION", "zstd-1.5.7-5"]);
+        // The upper: an update's new directory and its old one's whiteout.
+        let merged = merge_upper(
+            dirs,
+            &[
+                ("zstd-1.5.7-5".into(), true),
+                ("zstd-1.5.8-1".into(), false),
+                ("htop-3.4.1-1".into(), false),
+                ("7zip-26.04-2".into(), false),
+            ],
+        );
+        assert_eq!(
+            merged,
+            [
+                "7zip-26.04-2",
+                "ALPM_DB_VERSION",
+                "htop-3.4.1-1",
+                "zstd-1.5.8-1"
+            ]
+        );
+        let pk: Vec<_> = merged.iter().filter_map(|d| pacman_dir(d)).collect();
+        assert_eq!(pk.len(), 3, "{pk:?}");
+    }
+
+    #[test]
+    fn persist_free_space() {
+        assert!(low_free(1000, 49));
+        assert!(!low_free(1000, 50));
+        assert!(!low_free(0, 0));
+        assert!(!low_free(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn refusal_reads_the_section() {
+        let v = crate::json::parse(
+            r#"{"boot": {"tinyhat": {"refusals": ["a", "b"], "refusal_codes": ["iso", "arch"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(refusal(&v).as_deref(), Some("a; b"));
+        let none = crate::json::parse(r#"{"boot": {"tinyhat": {"refusals": []}}}"#).unwrap();
+        assert_eq!(refusal(&none), None);
+        assert_eq!(refusal(&crate::json::parse("{}").unwrap()), None);
+    }
+}

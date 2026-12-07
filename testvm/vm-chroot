@@ -112,6 +112,14 @@ fi
 if [[ ! -e $mp/etc && -f $mp/run/mnt/data/system-data/var/lib/snapd/modeenv ]]; then
     die "$mp is Ubuntu Core's four partitions (run/mnt/ubuntu-seed, ubuntu-boot, ubuntu-save, data), with no root filesystem to chroot into: its / is the base snap (run/mnt/data/system-data/var/lib/snapd/snaps/core*.snap, a squashfs) with ubuntu-data's binds, which only its boot puts together; read the partitions where they are, or boot the guest"
 fi
+# Tiny Hat (vm-mount's tinyhat mode: a tmpfs with its three partitions at
+# run/tinyhat/esp, run/tinyhat/boot and persist): no root filesystem either.
+# Its / is an overlay of the squashfs TINYHAT holds and THDATA's upper,
+# which only its initramfs puts together (and whose upper an overlay mounted
+# here would change: index and xino records, work/ entries).
+if [[ ! -e $mp/etc && -f $mp/run/tinyhat/boot/tinyhat/root.sfs ]]; then
+    die "$mp is Tiny Hat's three partitions (run/tinyhat/esp, run/tinyhat/boot, persist), with no root filesystem to chroot into: its / is an overlay of run/tinyhat/boot/tinyhat/root.sfs (a squashfs) and persist/root-*/upper, which only its initramfs puts together; read the partitions where they are (unsquashfs -l, -cat for the image's files), or boot the guest"
+fi
 [[ -n $kdelinux || -e $root/etc/fstab || -L $root/etc/fstab ]] || die "$mp does not look like a mounted guest (run vm-mount first)"
 # The guest's machine, from its /bin/sh's ELF header (its links followed
 # inside the guest), against this host's: x86_64 62, aarch64 183.

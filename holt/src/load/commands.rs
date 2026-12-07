@@ -3808,6 +3808,32 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     a
 }
 
+/// mkfs.xfs's minimums for a new filesystem (xfsprogs 5.19 and newer):
+/// its size, and its internal log's.
+pub const XFS_FS_MIN: u64 = 300 << 20;
+pub const XFS_LOG_MIN: u64 = 64 << 20;
+/// What a mkfs.xfs under those runs behind: fstests' variables, which
+/// mkfs.xfs reads as "a test filesystem" and so allows both.
+pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs"];
+
+/// The words before mkfs.xfs for the XFS C (with its log on LOGDEV, or
+/// internal): fstests' variables (`XFS_TEST_ENV`) when it is smaller than
+/// mkfs.xfs makes (300 MiB), or has an internal log under 64 MiB, which
+/// mkfs.xfs refuses ("Log size must be at least 64MB.") since xfsprogs
+/// 5.19: such a one is made as xfsprogs' own tests and Tiny Hat's persist
+/// make theirs (docs/design/tinyhat.md, "What TH1 found"), with fstests'
+/// variables set, which lift those two minimums and nothing else.  Only
+/// then: every other XFS's command is as before.
+fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
+    let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n * b);
+    let small_log = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
+    if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) {
+        XFS_TEST_ENV.iter().map(|x| (*x).to_string()).collect()
+    } else {
+        vec![]
+    }
+}
+
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     let f: Vec<&str> = c
         .get("features")
@@ -3854,16 +3880,20 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         n.push(format!("size={d}"));
     }
     n.push(format!("parent={}", on("parent")));
-    let mut a = vec![
-        "mkfs.xfs".to_string(),
-        "-f".into(),
-        "-m".into(),
-        m.join(","),
-        "-i".into(),
-        i.join(","),
-        "-n".into(),
-        n.join(","),
-    ];
+    let mut a = [
+        xfs_test_env(c, logdev),
+        vec![
+            "mkfs.xfs".to_string(),
+            "-f".into(),
+            "-m".into(),
+            m.join(","),
+            "-i".into(),
+            i.join(","),
+            "-n".into(),
+            n.join(","),
+        ],
+    ]
+    .concat();
     if let Some(b) = num(c, "block_size") {
         a.extend(["-b".into(), format!("size={b}")]);
     }
@@ -4035,6 +4065,8 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// clusters and the sectors down to whole tracks by itself, so a FAT the
 /// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
 /// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
+/// A FAT whose sector count isn't whole 63-sector tracks takes `-g`
+/// (`fat_geometry`), or it comes out short.
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
     let spc = num(c, "sectors_per_cluster").unwrap_or(0);
@@ -4062,11 +4094,62 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
+    if let Some((heads, spt)) = fat_geometry(c) {
+        a.extend(["-g".into(), format!("{heads}/{spt}")]);
+    }
     if let Some(m) = num(c, "media") {
         a.extend(["-M".into(), format!("0x{m:02x}")]);
     }
     a.push(dev.to_string());
     a
+}
+
+/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C, if any.
+/// mkfs.fat (dosfstools 4.x) rounds the filesystem's sector count down to
+/// whole tracks of the disk's geometry (its man page, `-g`), which the
+/// target reports: QEMU's disks and the BIOS translation have 63 sectors to
+/// a track.  A source FAT of whole 63-sector tracks keeps its size there
+/// and is told nothing, as before, its geometry the target's.  Any other is
+/// told a geometry whose sectors per track divide its count, the one its
+/// source most likely had: mkfs.fat's own for a disk without one, where
+/// that divides it (`mkfs_fat_default_geometry`: an image file's, as Tiny
+/// Hat's 16 MiB ESP of 32768 sectors has, 2/32, which a 63-sector disk made
+/// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
+/// virtio disk's without one), where 32 divides it; else the largest
+/// sectors per track up to 63 that do.
+fn fat_geometry(c: &Value) -> Option<(u64, u64)> {
+    let total = num(c, "total_sectors").filter(|&t| t > 0 && t % 63 != 0)?;
+    let bps = num(c, "bytes_per_sector").filter(|&b| b > 0).unwrap_or(512);
+    let (heads, spt) = mkfs_fat_default_geometry(total.saturating_mul(bps));
+    Some(if total % spt == 0 {
+        (heads, spt)
+    } else if total % 32 == 0 {
+        (64, 32)
+    } else {
+        (heads, (1..=63).rev().find(|s| total % s == 0).unwrap_or(1))
+    })
+}
+
+/// The heads and sectors per track mkfs.fat 4.2 gives a disk of BYTES that
+/// reports no geometry (an image file): the SD Card File System
+/// Specification's table up to 256 MiB, then LBA-Assist Translation's, as
+/// it writes them (seen on Chopin 2026-12-07).
+fn mkfs_fat_default_geometry(bytes: u64) -> (u64, u64) {
+    const MIB: u64 = 1 << 20;
+    [
+        (2, 2, 16),
+        (16, 2, 32),
+        (32, 4, 32),
+        (128, 8, 32),
+        (256, 16, 32),
+        (504, 16, 63),
+        (1008, 32, 63),
+        (2016, 64, 63),
+        (4032, 128, 63),
+    ]
+    .into_iter()
+    .find(|&(mib, _, _)| bytes <= mib * MIB)
+    .map_or((255, 63), |(_, h, s)| (h, s))
 }
 
 /// F2FS features mkfs.f2fs -O can set; the rest of the superblock's bits
@@ -5808,7 +5891,10 @@ impl Builder<'_> {
                 if files.len() == 1 { "is" } else { "are" }
             ));
         }
-        let fstab = if super::snapcore::of(&self.layout.v).is_some() || own_fstab.is_some() {
+        let fstab = if super::snapcore::of(&self.layout.v).is_some()
+            || super::tinyhat::of(&self.layout.v).is_some()
+            || own_fstab.is_some()
+        {
             &[][..]
         } else {
             self.layout.arr(&["storage", "fstab"])
@@ -6091,6 +6177,13 @@ impl Builder<'_> {
             let extra = self.snapcore_mounts(sc);
             ms.extend(extra);
         }
+        // Tiny Hat (load/tinyhat.rs): the ESP, TINYHAT and THDATA at the
+        // backup's tree; it has no fstab and no `/` either.
+        let tinyhat = super::tinyhat::of(&self.layout.v).cloned();
+        if let Some(th) = &tinyhat {
+            let extra = self.tinyhat_mounts(th);
+            ms.extend(extra);
+        }
         // Solus: the ESP at /boot, which fstab leaves out
         // (docs/design/solus.md): the restore puts its files back on it.
         if self.solus_cbm() && !ms.iter().any(|(p, _)| p == "/boot") {
@@ -6101,7 +6194,7 @@ impl Builder<'_> {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
-        if !ms.iter().any(|(p, _)| p == "/") && snapcore.is_none() {
+        if !ms.iter().any(|(p, _)| p == "/") && snapcore.is_none() && tinyhat.is_none() {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
@@ -6118,6 +6211,10 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
             out.push(c);
+            // Tiny Hat's TINYHAT: no reserve on this mount (load/tinyhat.rs).
+            if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
+                out.push(super::tinyhat::no_reserve(&dir));
+            }
         }
         out
     }
@@ -6696,23 +6793,30 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// (testing a symlink with -L first: -e would follow it, and reading a
 /// symlink bumps its atime, perhaps after it was put back).
 pub(crate) fn atimes_cmd(t: &str, what: &str, prune: &[String]) -> String {
-    atimes_cmd_in(t, what, prune, false)
+    atimes_cmd_in(t, what, prune, None)
 }
 
-/// `atimes_cmd`; with `RUN_MNT`, T/run/mnt is listed, not pruned with the rest
-/// of T/run: Ubuntu Core's whole tree is there (load/snapcore.rs).
-pub(crate) fn atimes_cmd_in(t: &str, what: &str, prune: &[String], run_mnt: bool) -> String {
+/// `atimes_cmd`; with `RUN_KEEP` (a directory of T/run), that directory is
+/// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
+/// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
+/// (load/tinyhat.rs).
+pub(crate) fn atimes_cmd_in(
+    t: &str,
+    what: &str,
+    prune: &[String],
+    run_keep: Option<&str>,
+) -> String {
     let more: String = prune
         .iter()
         .map(|p| format!(" -o -path {}", shell_quote(p)))
         .collect();
     let qt = shell_quote(t);
-    let run = if run_mnt {
+    let run = if let Some(k) = run_keep {
         format!(
             "\\( -path {} ! -path {} ! -path {} \\)",
             shell_quote(&format!("{t}/run/*")),
-            shell_quote(&format!("{t}/run/mnt")),
-            shell_quote(&format!("{t}/run/mnt/*"))
+            shell_quote(&format!("{t}/run/{k}")),
+            shell_quote(&format!("{t}/run/{k}/*"))
         )
     } else {
         format!("-path {}", shell_quote(&format!("{t}/run")))
@@ -6763,6 +6867,9 @@ impl Builder<'_> {
         }
         if let Some(sc) = super::snapcore::of(&self.layout.v) {
             return self.snapcore_boot(&sc.clone());
+        }
+        if let Some(th) = super::tinyhat::of(&self.layout.v) {
+            return self.tinyhat_boot(&th.clone());
         }
         if let Some(x) = super::transactional::of(&self.layout.v) {
             return self.transactional_boot(&x.clone());
@@ -7641,14 +7748,17 @@ impl Builder<'_> {
         })
     }
 
-    /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt).
+    /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt,
+    /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
-        atimes_cmd_in(
-            t,
-            what,
-            &self.ro_shared(),
-            super::snapcore::of(&self.layout.v).is_some(),
-        )
+        let keep = if super::snapcore::of(&self.layout.v).is_some() {
+            Some("mnt")
+        } else if super::tinyhat::of(&self.layout.v).is_some() {
+            Some("tinyhat")
+        } else {
+            None
+        };
+        atimes_cmd_in(t, what, &self.ro_shared(), keep)
     }
 
     /// The dump's `storage.btrfs` entry of the filesystem on source device

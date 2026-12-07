@@ -840,7 +840,9 @@ that's there but different means "repartitioned or reformatted since writing".
    `nosuid,nodev,noexec`).
 2. Write `system.json.new`, fsync it, rename the current file to
    `system.prev.json` (with its `.sha256`), rename `.new` into place, write the
-   new `.sha256`, fsync the directory.
+   new `.sha256`, fsync the directory.  bko-holt's `write_steps` gives these
+   steps for each answer of `stick_write` (below), in order (holt-json.md's
+   open question 24).
 3. Unmount, mount again read-only, check the sha256, unmount.
 
 ### Room on the partition
@@ -878,15 +880,20 @@ backup tool calls `stick_write` (below), which checks the room with
   `stick_write(marker, system, len, room)` (holt-json.md's open question
   16, approved 2026-11-26), `system` the machine's system.json as it
   wrote it into the backup and `len` its size as printed.  The answer is
-  one of three:
+  one of three.  It tries, in order (holt-json.md's open question 24,
+  approved 2026-12-07): the whole file beside the machine's older copies,
+  the whole file once they are gone, `body` beside them, `body` once they
+  are gone, then nothing.
   - `Whole`: `room_check` took the file.  Write it as "How it writes"
     says, and say its warnings.  With `remove_old` (holt-json.md's open
-    question 19, approved 2026-11-26): it fits only once the machine's
-    older copies are gone, and not even `body` fits beside them.  Remove
-    them first, as for `WithoutLayout`'s `remove_old` (the folder stays),
-    fsync the directory, then write the whole file as above (nothing
-    becomes `system.prev.json`), and say `text`.
-  - `WithoutLayout`: the whole file was refused.  Write `body` in its
+    questions 19 and 24, approved 2026-11-26 and 2026-12-07): it fits
+    only once the machine's older copies are gone (`body` may fit beside
+    them; the layout comes first).  Remove them first, as for
+    `WithoutLayout`'s `remove_old` (the folder stays), fsync the
+    directory, then write the whole file as above (nothing becomes
+    `system.prev.json`), and say `text`.
+  - `WithoutLayout`: the whole file was refused, even once the older
+    copies are gone.  Write `body` in its
     place, as "How it writes" says, its `.sha256` of `body`'s bytes.
     `body` is system.json without `layout`, with `layout_left_out`
     saying why (a few KiB; `without_layout` makes it).  So the stick
@@ -906,6 +913,15 @@ backup tool calls `stick_write` (below), which checks the room with
     Say `text`: what was removed and why, and that this stick can no
     longer find the machine's backup.  fsync the directory as step 2
     does, then unmount.
+  Without `remove_old`, the old `system.json` stands until the new file
+  is written and fsynced: a write cut off before then leaves the stick
+  as it was.  Only the two renames and the small `.sha256` come after,
+  when the stick can choose no copy for the machine.  With `remove_old`,
+  it can choose none from the removal until the new `.sha256` is
+  written, the whole write of the new file included; if the power goes
+  or the stick is pulled then, the stick can't find that machine's
+  backup until the next backup writes one.  That is the price of keeping
+  the layout (restore fidelity first).
   On any answer the backup itself succeeds: its own system.json, layout
   and all, was written first.  The schema check of "Is this stick good
   enough?" takes what is written: `system` for `Whole`, `body` for

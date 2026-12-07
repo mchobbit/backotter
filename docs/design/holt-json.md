@@ -3715,6 +3715,88 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
 
+### What open question 24 built
+
+Built 2026-12-07 as far as it can be before the backup tool (open
+question 24, approved that day by the user, the recommendation):
+
+- **bko-holt:** `stick_write` now tries, in order: the whole file beside
+  the machine's older copies, the whole file once they are gone
+  (`Whole` with `remove_old`), `body` beside them, `body` once they are
+  gone, then nothing (`RemoveOld`).  When the whole file fits once the
+  copies go, the stick keeps the layout, even where `body` would fit
+  beside them.
+- **bko-holt:** `write_steps` gives each answer's steps in order
+  (`WriteStep`).  Without `remove_old`: write `system.json.new` and
+  fsync it, rename `system.json` and its `.sha256` to
+  `system.prev.json`, rename `.new` into place, write the `.sha256`,
+  fsync the folder.  With it: remove the older copies and fsync the
+  folder first, then the same without the rename to prev.  `RemoveOld`:
+  remove them, remove the folder when nothing else is in it, fsync.
+- **Defaults chosen** (each in `stick.rs`):
+  - The words for `Whole` with `remove_old` no longer say why `body`
+    didn't fit beside the copies (it may now): they say why the whole
+    file didn't, which copies are removed, and that the stick keeps the
+    layout (`stick_write`).
+  - The words for `body` beside the copies, when there are copies and
+    the whole file was `stick_full`, add "It doesn't fit even once this
+    machine's older copies are gone, so they stay." (`stick_write`).
+  - The steps are a list the backup tool follows, `WriteStep` by
+    `WriteStep` (`write_steps`).  `PrevAside` removes an old
+    `system.prev.json.sha256` when `system.json` has no `.sha256`, so no
+    stale checksum stays beside the new prev.
+- **What the crash test shows:** without `remove_old`, a write cut off
+  before the new file is written and fsynced leaves the old
+  `system.json`, and the stick still chooses it.  Between the rename to
+  prev and the new `.sha256` it can choose none: two renames and one
+  small write.  With `remove_old`, it can choose none from the removal
+  until the `.sha256` is written, the whole write of the new file
+  included.  `RemoveOld` leaves none, and the empty folder goes.
+- **Tested:**
+  - `write_time_order`: the question's own case (1 MiB free, an old
+    system.json of 10 MiB, a new one of 10 MiB) is `Whole` with
+    `remove_old`, though `body` fits beside the old copy; the same with
+    a 10 MiB system.prev.json too.  Over a grid of 1000 rooms (five
+    sizes, eight free rooms, five sizes each for the two copies), every
+    answer is the first of the five that `room_check` takes; all five
+    answers are met, and some cases are ones where `body` beside the
+    copies lost to the whole file.
+  - `write_time_crash_safety`: each answer's `write_steps`, done one by
+    one on the machine's folder, the stick read as bko-holt reads it
+    (`stick --json` on a FAT image) after each step and half-way
+    through `system.json.new`.  The results are as "What the crash test
+    shows" says.
+  - `write_time_stick_write` changed where the order changed: room for
+    `body` beside the copies now gives the whole file once they go; the
+    words of two cases.
+  - With the old order put back, `write_time_order`,
+    `write_time_crash_safety` and `write_time_stick_write` fail.
+  - holt's gate on cinqcent (holt-test.sh from a private tree of HEAD
+    plus stick.rs, under `cmp-run.sh --reserve 2 4`, WEAR_TAG oq24:holt,
+    Rust 1.85.1): cargo test 1417 passed, 0 failed, 6 ignored (lib 1341
+    passed, 3 ignored); 122 golden plans of 107 dumps, 0 differ, 0
+    break an invariant; redact-corpus passed; redact-raw skipped (no raw
+    dumps).  The three `unused_qualifications` warnings are the older
+    ones.  clippy's pedantic lints: none new in this change but
+    `too_many_lines` on the two tests.
+
+- **Waits on the backup tool:** calling `stick_write`, then doing
+  `write_steps` on the mounted partition, and step 3 of "How it writes"
+  (read back the sha256).
+- **backup-store.md** (approved 2026-12-07) doesn't touch this: its
+  layout is for backup locations.  The config partition's
+  `backotter/machines/<install-id>/system.json` stays as it is.
+- **Spec problems:**
+  - "How it writes" didn't say that even the order that keeps the
+    copies has a short gap, between the rename to prev and the new
+    `.sha256`.  stick-config.md says so now.  Left as it is.
+  - `stick_write` removes both older copies when removing only
+    `system.prev.json` first would make room for the whole file while
+    `system.json` stands.  New: open question 44.
+  - `room_check`'s words say "while the stick still holds its two older
+    copies" even when it holds one or none (a new machine).  Older than
+    this build, low severity, not changed.
+
 ### What open question 23 built
 
 Built 2026-12-07 (open question 23, approved 2026-11-26 by the user, the
@@ -5216,7 +5298,10 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     and Haiku (their restores use the stick's copy).
 24. **The whole file before `body` beside the older copies** (from open
     question 19's build; answered: approved 2026-12-07 by the user, the
-    recommendation; not built yet).  `stick_write` tries, in order:
+    recommendation; built 2026-12-07 as far as it can be before the
+    backup tool, "stick, holt-json, stick-config: open question 24
+    built": "What open question 24 built").  Before the build,
+    `stick_write` tried, in order:
     the whole file beside the older copies, `body` beside them, the whole
     file once they are gone, `body` once they are gone, then nothing.
     Take free 1 MiB, an old system.json of 10 MiB and a new one of 10
@@ -5510,3 +5595,19 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     `HT_RESUME` gives its guests serials again to show Go on after a
     reboot: about 0.5 d with a HoltTest1 round.  Or leave VMs without Go
     on after a reboot: they Start again.
+
+44. **Only `system.prev.json` first** (from open question 24's build,
+    2026-12-07; open).  When the whole file doesn't fit beside the
+    machine's older copies, `stick_write` removes both before writing
+    it.  Often removing only `system.prev.json` (and its `.sha256`)
+    would do: the new file is then written while the old `system.json`
+    stands, and becomes `system.prev.json` as usual.  Take free 1 MiB,
+    an old system.json and a system.prev.json of 10 MiB each, a new one
+    of 10 MiB: removing the prev alone makes room.  The stick then keeps
+    the layout and never has a moment without a copy it can choose
+    while the new file is written (open question 24's risk).
+    *Recommended:* try the whole file once only `system.prev.json` is
+    gone, before once both are gone (restore fidelity first, and no
+    crash gap); not for `body`, a few KiB.  `stick_write` gains a
+    `Whole` with a `remove_prev`, `write_steps` its steps, and the
+    tests one more case each: about 0.25 d.  Or keep removing both.

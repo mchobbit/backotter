@@ -39,10 +39,12 @@ Haiku; Redox and Sculpt OS from Linux):
   one that leaves no room for the machine's restore logs warns (open
   question 13; stick-config.md, "Room on the partition").
   `stick::stick_write` is what the backup tool calls: the whole file; else
-  one without its layout (`layout_left_out` says why), so the stick still
-  finds the backup, with the machine's older copies removed first when
-  only that makes room (the whole file tried first then, open question
-  19); else nothing, the older copies removed (open question 16).
+  the whole file once the machine's older copies are removed (open
+  questions 19 and 24); else one without its layout (`layout_left_out`
+  says why), so the stick still finds the backup, beside the older
+  copies, else once they are removed; else nothing, the older copies
+  removed (open question 16).  `stick::write_steps` gives each answer's
+  steps in order.
 - `bko-holt recovery-words OUT --json` checks a BackOtter recovery key, its
   words on standard input, and writes the repository password it stands
   for to a new private file OUT, for bko-rescue (`src/recoverycmd.rs`;

@@ -505,7 +505,10 @@ Unchanged, plus one under `--json` only:
 - `features` names what this bko-holt has of the later steps, so a screen
   that needs `fit_per_disk` or `open_stage` can say "not on this stick"
   instead of failing.  `no_commit` is whether `BKO_HOLT_NO_COMMIT` is in
-  force for this process.
+  force for this process.  An image build copies `features` into the
+  stick's marker as `holt_features` (open question 21), so the backup
+  tool can warn when a stick's bko-holt lacks `snapshot_layout`, and the
+  image's boot test checks the two lists are the same (`holt-features`).
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn
@@ -948,7 +951,8 @@ reads boot sectors only, the *Check* settled at RT10k).
 {"format": "bko-holt-stick", "schema": 1, "version": "0.3.0", "generated": "…", "dry_run": false,
  "boot_disk": {"node": "sdc", "found_by": "cdrom_mount"},
  "config": {"state": "ok", "partition": 3, "label": "BACKOTTER", "why": null, "dev": "/dev/sdc3"},
- "image": {"image_id": "6f1c…", "platform": "linux", "built": "…", "system_schemas": [1], "dump_schemas": [1]},
+ "image": {"image_id": "6f1c…", "platform": "linux", "built": "…", "system_schemas": [1], "dump_schemas": [1],
+           "holt_features": ["no_commit_env", "…", "snapshot_layout"]},
  "stick": {"stick_id": "…", "name": null},
  "here": {"dmi_uuid": "5a6b…"},
  "machines": [
@@ -960,7 +964,8 @@ reads boot sectors only, the *Check* settled at RT10k).
     "repository": {"kind": "sftp", "url": "sftp://nas.local/backotter/lovelace"},
     "repository_id": "a3f9…", "keyboard": null, "time": null,
     "password_hint": null,
-    "layout": {"state": "present", "code": null, "bytes": null}}
+    "layout": {"state": "present", "code": null, "bytes": null},
+    "layouts_since": "2026-12-01T02:00:03Z"}
  ],
  "notes": [{"code": "settings_ignored", "text": "backotter/settings.toml isn't read yet …"}]}
 ```
@@ -1027,6 +1032,15 @@ only when it is a UUID), a string field over 4 KiB
   read here: `present` doesn't say load takes it (`stick --copy`'s
   `layout_refused` does), so the scan costs no more than the parse it
   already does.  A row from a bko-holt before this has no member.
+- `layouts_since` (open question 22): system.json's `layouts_since`, the
+  time of the machine's first snapshot that held its own system.json
+  (stick-config.md's "system.json"), as `YYYY-MM-DDTHH:MM:SSZ` (UTC,
+  whole seconds; `stick.rs`'s `is_utc_stamp`).  Null when system.json has
+  none (every machine until the backup tool writes it).  Any other value
+  makes the row `unreadable` ("its layouts_since isn't a time in UTC"),
+  and the member null: bko-rescue would otherwise take a backup that
+  holds no layout for one from before.  A row from a bko-holt before this
+  has no member.
 - `keyboard` and `time` are system.json's top-level sections of those
   names passed on as they are, null until the backup tool writes them
   (RT10l's dump sections): the screens then say US English and UTC.
@@ -1048,8 +1062,11 @@ only when it is a UUID), a string field over 4 KiB
   (the dump schemas the image's bko-holt load reads, open question 11),
   null when the marker is from before markers named them.  Such an image
   reads dump schema 1 only (`stick.rs`'s `DUMP_SCHEMAS_UNNAMED`).
-  Informational: the running bko-holt is the image's, and `stick --copy`
-  refuses a layout it can't read (`layout_refused`).
+  `holt_features` (open question 21) is the image's bko-holt's api
+  `features`, as the image build took them (`marker.py --holt-api`); null
+  when the marker is from before markers named them.  Informational: the
+  running bko-holt is the image's, and `stick --copy` refuses a layout it
+  can't read (`layout_refused`).
 - `password_hint` is text the user wrote and may name things a report
   shouldn't hold: bko-rescue gives it to report-bug as text to strip
   (`--strip-file`, RT10i: a file of strings the Redactor replaces as
@@ -3683,6 +3700,139 @@ recommendation): the backup off Linux, with no staging and no mount.
   read-back of an `--add-file` snapshot (stage-test.py's reads are of the
   same tree shape).
 
+### What open questions 21 and 22 built
+
+Built 2026-12-07 (open questions 21 and 22, approved 2026-11-26 by the
+user, each recommendation; 26a79e4a).  Open question 22's backup-tool
+half waits for the backup tool: stick-config.md, "A snapshot whose
+read-back failed", says exactly what it must do.
+
+- **The marker's `holt_features` (21):** `marker.py` writes the image's
+  bko-holt api `features` (from the `--holt-api` document it already
+  reads), in bko-holt's order, after `dump_schemas`.  It refuses a list
+  that isn't feature names (`[a-z0-9_]`, 1 to 64 bytes); with
+  `--holt-api-unnamed-ok` (recordings) such a document gives a marker
+  without the key.  No build script changed: each passes `--holt-api`
+  already.
+- **`stick --json` (21):** `image.holt_features`, the marker's list, null
+  for a marker that names none (`Marker::holt_features`).
+- **The write-time check (21):** `schema_warnings` gives
+  `snapshot_layout_missing` when the marker's `holt_features` lacks
+  `snapshot_layout` (`stick.rs`'s `STICK_FEATURE`), and when the marker
+  names none: such an image predates the list, and the words say it
+  "may" restore every backup from the stick's copy and bring the
+  backup's `/.bko-holt/system.json` back; a list without it "would".  It
+  doesn't depend on the document (`body` warns too).  So `stick_write`'s
+  callers get it where they get the schema warnings.
+- **The boot check (21), every platform:** `holt-features`, the marker's
+  `holt_features` equal to `bko-holt --version --json`'s `features`
+  (sed over the text, as `dump-schemas`).  A marker with no key passes
+  ("marker none"), whatever bko-holt says, so every image in use today
+  passes; a key with no list it can read fails.  Linux, NetBSD and
+  OpenBSD type it as one line; FreeBSD runs `/tmp/bko-hf.sh`, DragonFly,
+  illumos and Haiku an arm of `/tmp/bko-checks.sh`, so no typed line
+  grows past the old limits.
+- **`layouts_since` (22):** each `stick --json` machine row has it
+  (`stick.rs`'s `LAYOUTS_SINCE_KEY`): system.json's `layouts_since` when it
+  is `YYYY-MM-DDTHH:MM:SSZ` (`is_utc_stamp`: a real UTC day from 1970,
+  whole seconds), null when there is none.  Any other value makes the row
+  `unreadable` ("its layouts_since isn't a time in UTC
+  (YYYY-MM-DDTHH:MM:SSZ)") and the member null: a value bko-rescue
+  couldn't compare would turn a failed backup into one "from before".
+  The backup tool writes it (stick-config.md, "system.json").
+- **bko-rescue (22):** `Snap::unchecked` (`repo.rs`'s `UNCHECKED_TAG`,
+  `bko-unchecked`).  Snapshot shows "unchecked" in such a row's tag
+  column, before "newest" and its other tags, and under the list:
+  "unchecked": the check after that backup failed.  Its files may
+  still be good, but it may hold no disk layout of its own."
+  `stick::Machine::layouts_since` (a string bko-holt checked, or a value it
+  didn't send).  On Disks, `layout_missing`: for a snapshot that's
+  tagged, or at or after the chosen machine's `layouts_since`, bko-holt's
+  `no_system_json` is the problem screen "this backup's layout is
+  missing" (`layout_missing`: Back, Report; no Try again, which would get
+  the same answer), with words for the tag or for the time (in the
+  machine's zone).  Never the stick's copy.  A backup before it, or of a
+  machine with none, falls back as before.
+- **Defaults chosen** (each in one place):
+  - An image whose marker names no `holt_features` is warned
+    (`schema_warnings`' words say it can't tell), as the approved text
+    says; since every image built before 2026-12-07 has no key, each
+    write to such a stick warns until the next image round.
+  - A backup at `layouts_since` itself counts as after it (`s.time <
+    since` alone falls back, `layout.rs`'s `layout_missing`): the first
+    snapshot that held its own system.json is that time.
+  - A `layouts_since` bko-rescue can't read is the earliest time
+    (`Machine::layouts_since_secs`, `i64::MIN`): every backup must then
+    hold its own (fail closed), and the words say "since a time this
+    stick can't read".
+  - The tag column shows "unchecked" alone (its other tags, `weekly`,
+    aren't shown beside it); the column is 12 wide.
+  - The backup tool's side (stick-config.md): the tag and the forget
+    flags (rustic-bko `--keep-tags bko-unchecked`, restic-bko
+    `--keep-tag bko-unchecked`), no stick write for that backup, and
+    `layouts_since` kept in `/var/lib/backotter/layouts-since` beside the
+    install ID, reset with a new `repository_id`.
+- **bko-stick-backup:** not changed, and needn't be (stick-config.md says
+  why): its snapshots hold no system.json, bko-rescue never reads its
+  repository, it forgets nothing, and bko-stick-restore already restores
+  the last checked snapshot by default, marking newer ones "not
+  checked".
+- **Fixtures:** `make-disk-fixtures.py`'s `app-lovelace-unchecked`
+  (app-lovelace, snapshot-layout's api document and its recorded
+  `05-before`, `no_system_json`, as `05-snapshot-layout`) and
+  `rustic/unchecked` (lovelace's backups, the second newest tagged
+  `weekly` and `bko-unchecked`).  The Rust tests' fake takes a
+  `snapshots` answer of its own (`Fake::snapshots`).  holt_schema.py
+  checks `image.holt_features` (optional, null or names) and each row's
+  `layouts_since` (optional, null or a UTC time).
+- **Tested:**
+  - holt's gate on chopin (holt-test.sh from a private tree of 4393aa4a
+    plus these files, under `cmp-run.sh --reserve 2 4`, WEAR_TAG
+    `oq2122:holt`): cargo-test 0 (1314 passed, 0 failed, 6 ignored),
+    golden-plans 0 (122 plans of 107 dumps, 0 differ, 0 break an
+    invariant), redact-corpus 0.  New tests: `write_time_feature_check`,
+    `layouts_since_is_passed_on_as_a_time`, `utc_stamps`, and
+    `an_old_marker_names_no_dump_schemas` now pins a null
+    `holt_features`.  The six `stick-json` goldens re-blessed on purpose:
+    `image.holt_features` and each row's `layouts_since` (null), nothing
+    else.  0 golden plans differ.
+  - bko-rescue on czerny (Rust 1.85.1): cargo build without warnings,
+    cargo test 312 + 15 passed (new:
+    `an_unchecked_backup_is_marked_and_never_planned_from_the_sticks`,
+    `a_backup_since_layouts_since_must_hold_its_own`,
+    `layouts_since_as_a_time`), abi/check.sh ok (54 facts, 10 symbols),
+    pty-test.py, demo-test.py and app-test.py 0 failed (new
+    `test_disks_unchecked`: Snapshot marks it, the problem screen, one
+    `snapshot-layout`, never `stick --copy` or a plan).  No screen golden
+    changed.
+  - `test_marker.py` (marker.py's `holt_features`, its refusals and a
+    recording's; every platform's `holt-features` check as `sh -c` runs
+    it, old markers passing; typed line lengths): 14 tests OK.
+    holt_schema.py over the scenarios, holt's fixtures and corpus: 587
+    checked, 0 problems.
+- **Waits on the backup tool:** the tag after a failed read-back, the
+  forget rule, no stick write for that backup, writing `layouts_since`,
+  and calling `schema_warnings` before each write.  Until then no
+  snapshot is tagged and no system.json has `layouts_since`, so
+  bko-rescue behaves as before but for the parsing.
+- **Waits on an image round:** no image was rebuilt.  The next round's
+  markers carry `holt_features` (marker.py, with any holt-bin from
+  134286f on) and its boot tests run `holt-features` on every platform;
+  its bko-rescue (rescue-bin) and bko-holt (holt-bin) must be built from
+  26a79e4a or later for the Snapshot mark, the problem screen and
+  `layouts_since`.
+- **Not run:** a boot test of a real image (none built); the boot check
+  on the real BSDs', illumos' and Haiku's `sed` and `tr` (only on the
+  Mac's and Linux's `sh`, as `dump-schemas` was tested).
+- **Spec problems:**
+  - bko-holt's `no_system_json` words say the snapshot is "a backup made
+    before the backup tool kept the machine's system.json": wrong for
+    an unchecked one.  bko-holt can't tell (it sees no tags), and
+    bko-rescue shows its own words there, so they reach only logs and
+    reports.  Left as they are.
+  - Open question 28 (new): Snapshot's focus on an unchecked newest
+    backup.
+
 ### What the review of open questions 18 and 19 changed
 
 Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: review fixes for oq18-19"):
@@ -4098,7 +4248,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     is copied off.  Or keep today's build: the new pair always stays, the
     others go by stamp.
 21. **A stick whose bko-holt restores system.json** (from open question
-    15's build; answered: approved 2026-11-26 by the user, the recommendation; not built yet).  load leaves `/.bko-holt/system.json` out of every
+    15's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, 26a79e4a: "What open questions 21 and 22 built").  load leaves `/.bko-holt/system.json` out of every
     restore since 134286f, but an image built before it doesn't: restoring
     a backup the backup tool made (every snapshot holds the file) onto
     such a stick brings back `/.bko-holt/system.json` and `/.bko-holt` on
@@ -4110,7 +4260,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     `snapshot_layout`, as it does for `dump_schemas`.  Or nothing: the
     files are small and hold no secret, and judge-like checks see them.
 22. **A snapshot whose read-back failed** (from open question 15's
-    review; answered: approved 2026-11-26 by the user, the recommendation; not built yet).  The backup tool's read-backs (`snapshot-layout`, then
+    review; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07 as far as it can be before the backup tool, 26a79e4a: "What open questions 21 and 22 built").  The backup tool's read-backs (`snapshot-layout`, then
     `luks-headers`) make a failure "a failed backup of that machine", but
     the snapshot stays in the repository, and bko-rescue's Snapshot screen
     lists it like any other.  If the staging failed, it holds no
@@ -4205,3 +4355,16 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     it, give restic-bko `--as-path` as a fork patch (the tree built under
     P and `paths` `["P"]`, as rustic's).  Or a patch that only renames
     `paths`, which would leave the tree at `/`.
+28. **Snapshot's focus on an unchecked newest backup** (from open
+    question 22's build, 2026-12-07; open).  Snapshot's focus starts on
+    the newest backup (rescue-screens.md).  Since open question 22 the
+    newest may be tagged `bko-unchecked`: its read-back after the backup
+    failed.  If it still holds its own system.json (only the headers'
+    read-back failed, or the layout's failed for a passing reason), Disks
+    plans from it with no word but the Snapshot row's "unchecked", and a
+    user who presses Enter restores a backup whose check failed.  The
+    built screen keeps the focus on the newest and says what "unchecked"
+    means under the list.  *Recommended:* focus starts on the newest
+    backup not tagged `bko-unchecked` (the newest when every one is); the
+    unchecked ones stay listed and can be chosen.  Or keep today's build:
+    the newest, marked.

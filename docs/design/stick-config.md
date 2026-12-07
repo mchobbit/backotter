@@ -122,6 +122,7 @@ system.  It's read-only, so it describes the image, not the stick:
   "zfs": {"version": "2.4.1", "features": ["allocation_classes", "..."]},
   "system_schemas": [1],
   "dump_schemas": [1],
+  "holt_features": ["no_commit_env", "stop", "…", "luks_headers", "snapshot_layout"],
   "config_partition": {"number": 3, "sectors": 524288, "label": "BACKOTTER",
                        "fat_serial": "3F2A-9C71"}
 }
@@ -155,6 +156,17 @@ system.  It's read-only, so it describes the image, not the stick:
   theirs in the build VM.  Each image's boot test checks the marker's list
   against its bko-holt's (`dump-schemas`); none on both sides passes only
   for a marker with no `dump_schemas` (an image from before them).
+- `holt_features` is the image's bko-holt's api `features`, in its order,
+  taken from the same `--version --json` (holt-json.md's open question 21,
+  approved 2026-11-26).  The backup tool warns when it lacks
+  `snapshot_layout`: such a stick restores every backup from the stick's
+  copy of the layout and brings the backup's `/.bko-holt/system.json` back
+  onto the restored disks (below, "Is this stick good enough?").  A marker
+  without it is from before 2026-12-07; its image may or may not have the
+  feature (marker.py refused one without it since 134286f), and the
+  warning says it can't tell.  Each image's boot test checks the marker's
+  list against its bko-holt's (`holt-features`); a marker with no
+  `holt_features` passes, so the images in use today still pass.
 - `config_partition` describes the config partition as built: its number, size,
   FAT label, and FAT volume serial (random per build, in the form `blkid`
   shows). A stick that was repartitioned or reformatted afterwards no longer
@@ -309,7 +321,8 @@ chosen (restic or borg).
     "zfs_features": ["encryption", "draid"],
     "kernel_modules": ["nvme", "e1000e", "iwlwifi"]
   },
-  "layout": {"format": "bko-holt", "schema": 1, "…": "the bko-holt dump of this machine, whole"}
+  "layout": {"format": "bko-holt", "schema": 1, "…": "the bko-holt dump of this machine, whole"},
+  "layouts_since": "2026-12-01T02:00:03Z"
 }
 ```
 
@@ -339,6 +352,15 @@ chosen (restic or borg).
   on the stick (below, "LUKS2 headers in the backup"; holt-json.md's open
   question 12, built 2026-11-26).
 
+- `layouts_since` is the time of the machine's first snapshot that held its
+  own system.json: the `time` the archiver recorded for the first snapshot
+  whose `snapshot-layout` read-back passed ("Which copy wins", step 3), in
+  UTC, whole seconds rounded down, `YYYY-MM-DDTHH:MM:SSZ` (holt-json.md's
+  open question 22).  Absent until there is one.  bko-rescue takes a
+  backup at or after it that holds no system.json for a failed one, never
+  for one from before (below, "A snapshot whose read-back failed").
+  `stick --json` passes it on in the machine's row; any other value makes
+  the row `unreadable`.
 - `sequence` goes up by one with each backup of that machine, so "which copy is
   newer" never depends on clocks.
 - `repository_id` lets the stick confirm it reached the right repository and
@@ -562,9 +584,10 @@ What the backup tool must do (not built: it comes with the backup tool):
    "What the snapshot's own layout built"), and rustic-bko reads
    restic-bko's repository (stage-test.py).
    Anything else is a failed backup of that machine: the restore couldn't
-   keep the disks' keys.  What becomes of that snapshot (it stays in the
-   repository, and bko-rescue lists it) is holt-json.md's open question
-   22.  Then wipe D and DIR (each file zeroed, then removed).
+   keep the disks' keys.  The snapshot stays in the repository, tagged
+   `bko-unchecked` and never forgotten (below, "A snapshot whose read-back
+   failed"; holt-json.md's open question 22).  Then wipe D and DIR (each
+   file zeroed, then removed).
 4. Only then write system.json (with that `layout`) to the stick, as
    below.  The backup's own copy went in the snapshot with the headers
    ("Which copy wins", step 1).
@@ -617,16 +640,17 @@ What the backup tool must do (not built: it comes with the backup tool):
    machine's layout, one load takes.  Anything else is a failed backup of
    that machine.  Then the headers' read-back ("LUKS2 headers in the
    backup", step 3) against that OUT.  A failed read-back leaves the
-   snapshot in the repository; if it holds no system.json (the staging
-   failed), bko-rescue takes it for a backup from before and uses the
-   stick's copy.  What the backup tool does with it is holt-json.md's
-   open question 22 (approved 2026-11-26).
+   snapshot in the repository, tagged `bko-unchecked` and never forgotten
+   (below, "A snapshot whose read-back failed").  The first read-back
+   that passes sets the machine's `layouts_since`.
 4. Only then write system.json to the stick (below, "How it writes").
 
 load's restore leaves `/.bko-holt/system.json` out of every tree, and
 `/.bko-holt` when no raw volume is under it (built, 134286f), so the
 record never lands on the restored disks.  An image built before that
-doesn't (holt-json.md's open question 21, approved 2026-11-26).
+doesn't (holt-json.md's open question 21, approved 2026-11-26): the
+write-time check warns of such a stick (`snapshot_layout_missing`, below,
+"Is this stick good enough?"), by the marker's `holt_features`.
 
 At restore time:
 
@@ -650,6 +674,71 @@ At restore time:
    used (rescue-screens.md, Snapshot).  A kept header then may be another
    backup's: the fetch is `header_mismatch`, and bko-rescue says to
    choose the newest backup.
+
+### A snapshot whose read-back failed
+
+Approved 2026-11-26 by the user (holt-json.md's open question 22).  A
+read-back after the backup that fails ("Which copy wins" step 3,
+`snapshot-layout`; "LUKS2 headers in the backup" step 3, `luks-headers`)
+makes it a failed backup of that machine.  The snapshot stays in the
+repository, and bko-rescue lists it.  If its staging failed, it holds no
+`/.bko-holt/system.json`, and bko-rescue would take it for a backup from
+before and plan it from the stick's copy: some other backup's layout.
+
+What the backup tool must do (not built: it comes with the backup tool):
+
+1. Tag the snapshot `bko-unchecked`: `rustic-bko ... tag --add
+   bko-unchecked ID`, or `restic-bko ... tag --add bko-unchecked ID`.
+   Both archivers save the tagged snapshot anew, under a new ID, and
+   remove the old one; its `time`, tree, `paths` and other tags stay.  The
+   tool says the backup failed, that the snapshot stays in the
+   repository tagged `bko-unchecked` (its files may still be good), and
+   names both IDs.  If the tag fails too (the repository can't be reached
+   any more, say), it says that as well; `layouts_since` (step 4) still
+   catches the snapshot when it holds no system.json.
+2. Never forget it: every `forget` the tool runs keeps such snapshots,
+   whatever its policy says: rustic-bko `forget --keep-tags bko-unchecked`
+   and restic-bko `forget --keep-tag bko-unchecked`, beside the policy's
+   own keep options (a snapshot so kept stays, both archivers' rule).  The
+   tool never forgets one by ID, and never removes the tag.  Only the user
+   removes one, by hand (`forget ID`).  The tool's status says how many it
+   keeps.  (The tool's forget policy itself isn't designed yet; this is
+   the one rule it must keep.)
+3. Write nothing to the stick for that backup (step 4 of "Which copy
+   wins" isn't reached): the stick keeps the copy of the last backup that
+   passed.
+4. `layouts_since`: once a `snapshot-layout` read-back passes for the
+   first time, keep that snapshot's `time` (UTC, whole seconds rounded
+   down) in the tool's own state (`/var/lib/backotter/layouts-since`,
+   beside the install ID), and write it as `layouts_since` in every
+   system.json after (the stick's copy and the backup's own), never
+   moved.  It belongs to the repository: a machine moved to another
+   repository (another `repository_id`) gets it again from that
+   repository's first such snapshot.  The snapshot's time is the
+   machine's clock: a clock set back after it can make a later failed
+   backup look older, which the tag (step 1) still catches.
+
+At the restore (built 2026-12-07, bko-rescue): Snapshot shows
+"unchecked" in a tagged backup's tag column, before "newest" or its other
+tags, and a line under the list says what it means.  On Disks, for a
+snapshot tagged `bko-unchecked`, or one at or after the chosen machine's
+`layouts_since`, bko-holt's `no_system_json` is a problem screen ("this
+backup's layout is missing": Back, Report; no Try again, which would say
+the same), never the stick's copy.  A backup before `layouts_since`, or
+of a machine whose stick copy names none, falls back to the stick's copy
+as before.  A typed address has no `layouts_since`: only the tag tells
+there.  A
+`layouts_since` bko-rescue can't read counts as the earliest time (every
+backup must then hold its own).
+
+bko-stick-backup (docs/design/stick-backup.md) doesn't do the same, and
+needn't: its snapshots hold no `/.bko-holt/system.json` (each run's
+layout is saved beside the repository, `layouts/STAMP.json` and
+`layout.json`), bko-rescue never reads its repository, it forgets
+nothing, and bko-stick-restore already restores the last snapshot whose
+read-back passed (README.txt's "Checked snapshot:", restorable.json),
+marking newer ones "not checked".  A tag would be one more write to a
+repository whose check just failed, for nothing that reads it.
 
 ## Finding the stick at backup time
 
@@ -874,6 +963,13 @@ compares `system.json`'s `requirements` with the marker:
   layout out).  A
   `layout` that isn't an object gets no dump warning, and the dump's
   `format` isn't checked here (the restore refuses a foreign one);
+- the marker's `holt_features` must list `snapshot_layout` (holt-json.md's
+  open question 21, built 2026-12-07): every snapshot the backup tool makes
+  holds `/.bko-holt/system.json`, and a stick's bko-holt without it
+  restores the file onto the disks and plans every backup from the
+  stick's copy.  `schema_warnings` gives `snapshot_layout_missing`, on any
+  document (with or without `layout`), with its words; a marker with no
+  `holt_features` (from before 2026-12-07) is warned too, as it can't tell;
 - for kernel modules, the backup tool can't check the stick's module list from
   the marker alone; schema 1 only warns when the machine runs a newer kernel
   series than the stick (say 7.2 against 7.0);
@@ -966,11 +1062,21 @@ feature means the stick can't import the pool at all.
   out of every tree, and bko-rescue asking the chosen snapshot for its own
   layout, then its headers, before the first plan; the stick's copy only
   for a snapshot without one.
+- The marker's `holt_features` (holt-json.md's open question 21):
+  marker.py writes it, every platform's boot test checks it
+  (`holt-features`), `stick --json` gives it in `image`, and
+  `schema_warnings` warns when it lacks `snapshot_layout`.  The images in
+  use are older: their next build gets it.
+- "A snapshot whose read-back failed" on the restore side (holt-json.md's
+  open question 22): `stick --json`'s `layouts_since`, and bko-rescue's
+  mark on Snapshot and its problem screen for such a backup.
 - Not built: the backup tool's stick module (and so no system.json carries a
   `layout` yet), its keeping of the LUKS2 headers in the snapshot (steps
   1 to 4 above, step 2's staging as stage-backup.sh does it), its
   staging and read-back of each snapshot's
-  system.json ("Which copy wins", steps 1 to 4), its call of `stick_write` (with `Room.reports` filled
+  system.json ("Which copy wins", steps 1 to 4), its tag and forget rule
+  for a snapshot whose read-back failed and its `layouts_since` ("A
+  snapshot whose read-back failed", steps 1 to 4), its call of `stick_write` (with `Room.reports` filled
   from `backotter/reports`) and the write or removal it answers, the rest of the write-time check (ZFS features, kernel,
   bcachefs), and `backotter stick repair`.  They come with the backup
   tool.

@@ -2053,6 +2053,37 @@ and Disks plans from the chosen snapshot's own layout.
     `test_disks_older_backup` now allows the one `stick --copy` to
     compare, after the backup's, into its own file, wiped.
 
+## What a failed backup's mark changed
+
+2026-12-07, holt-json.md's open question 22 (approved 2026-11-26 with its
+recommendation; 26a79e4a): a snapshot whose read-back after the backup
+failed stays in the repository, tagged `bko-unchecked` by the backup tool
+(not built yet), and the stick's system.json says since when the
+machine's backups hold their own (`layouts_since`, passed on by `stick
+--json`).
+
+- Snapshot: `Snap::unchecked` (`repo.rs`'s `UNCHECKED_TAG`).  Such a row's
+  tag column says "unchecked" (`UNCHECKED`), before "newest" and its
+  other tags; when the list has one, a line under it says what it means
+  (`UNCHECKED_AFTER`).  The focus still starts on the newest (open
+  question 28 asks whether it should skip an unchecked one).
+- Disks: `layout_missing` in `layout.rs`.  When `snapshot-layout` says
+  `no_system_json` for a snapshot that's tagged, or at or after the
+  chosen machine's `layouts_since` (`Machine::layouts_since_secs`; one it
+  can't read is the earliest time), the problem screen "this backup's
+  layout is missing" (`layout_missing`: Back, Report, no Try again), never
+  the stick's copy.  A backup before it, or a machine with none, falls
+  back as before; a typed address has no `layouts_since`, so only the tag
+  tells there.
+- Fixtures: `app-lovelace-unchecked` and `rustic/unchecked`
+  (make-disk-fixtures.py); the Rust tests' `Fake::snapshots`.
+- Tested on czerny (Rust 1.85.1): cargo build without warnings, cargo
+  test 312 + 15 passed (`an_unchecked_backup_is_marked_and_never_planned_from_the_sticks`,
+  `a_backup_since_layouts_since_must_hold_its_own`,
+  `layouts_since_as_a_time` new), abi/check.sh ok, pty-test.py,
+  demo-test.py and app-test.py 0 failed (`test_disks_unchecked` new),
+  holt_schema.py 0 problems.  No screen golden changed.
+
 ## What the staging root changed
 
 2026-11-26, holt-json.md's open question 14 (approved that day with its

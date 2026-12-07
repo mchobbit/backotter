@@ -710,7 +710,10 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   third case.  Open question 6 is on these fallbacks.
 - Fed by `rustic-bko snapshots --json`, filtered to the machine's
   hostname (and its install ID tag), or to the hostname picked on "Which
-  machine?".  Tags such as `weekly` are shown.
+  machine?".  Tags such as `weekly` are shown.  A backup the backup tool
+  tagged `bko-unchecked` (its check after the backup failed; holt-json.md's
+  open question 22) shows "unchecked" there instead, before "newest", and
+  a line under the list says what it means.
 - The layout comes from the chosen backup's `system.json` (built:
   holt-json.md's open question 15).  On Disks, once the backup is chosen,
   `bko-holt snapshot-layout` reads it from that backup, the newest too.
@@ -721,9 +724,13 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   kept one (`no_system_json`) uses the stick's copy, and the line says
   "This backup holds no disk layout of its own (it was made before
   backups kept one): the stick's copy is used, written 20 Nov 2026 03:00
-  CET." (the stick's `written`, in the machine's zone).  Every other
-  failure is a problem screen, never the stick's copy.  A bko-holt that
-  can't read a backup's own layout (no `snapshot_layout` in its api), or
+  CET." (the stick's `written`, in the machine's zone).  But a backup
+  tagged `bko-unchecked`, or one at or after the machine's
+  `layouts_since` (when its backups began to hold their own), that holds
+  none stops on the problem screen "this backup's layout is missing"
+  (Back, Report): the stick's copy is another backup's (open question
+  22).  Every other failure is a problem screen, never the stick's copy.
+  A bko-holt that can't read a backup's own layout (no `snapshot_layout` in its api), or
   a typed address, says nothing.  Until the backup tool exists, every
   backup is from before.
 - A machine with one backup still gets this screen, so the date is seen.

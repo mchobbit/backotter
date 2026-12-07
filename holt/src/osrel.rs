@@ -541,6 +541,8 @@ pub(crate) mod tests {
             assert!(check_supported(Some(&parse(t))).is_ok(), "{t}");
         }
         assert!(check_supported(Some(&parse("ID=alpine\nVERSION_ID=3.24.3\n"))).is_ok());
+        // alpine325's (Alpine 3.25.0): the major still covers it.
+        assert!(check_supported(Some(&parse("ID=alpine\nVERSION_ID=3.25.0\n"))).is_ok());
         assert!(check_supported(Some(&parse("ID=artix\nNAME=\"Artix Linux\"\n"))).is_ok());
         // A real xfce-dinit install from artix-xfce-dinit-20261102.
         assert!(check_supported(Some(&parse("NAME=\"Artix Linux\"\nID=artix\nBUILD_ID=rolling\nVERSION_ID=20261102\nVARIANT=xfce-dinit\n"))).is_ok());

@@ -99,11 +99,14 @@
 # is copied as the run starts, and that copy serves the whole run);
 # HT_QUICK=1 leaves out rebuild's refusals, dry
 # run and edge checks; HT_THROUGH=STAGE ends rebuild after that load stage;
-# HT_RESUME=1 (holt-json.md's J14, RT10o) reboots the rescuer after the
-# restore stage, so nothing load made is open and the session's records and
-# marks are gone: `status --json` must offer Go on by opening (resume.go_on,
-# resume.stages from open), and rebuild goes on with open, mount, restore
-# again, boot and close, each --only STAGE --commit (logs rebuild-STAGE-2);
+# HT_RESUME=1 (holt-json.md's J14, RT10o) closes after the restore stage:
+# `status --json` must offer Go on by opening (resume.go_on, resume.stages
+# from open), and rebuild goes on with those stages, each --only STAGE
+# --commit (logs rebuild-STAGE-2); then the rescuer reboots, so the
+# session's records and marks are gone, and status must refuse Go on: the
+# VM's disks have no serial or WWID bko-holt reads, so they can't be told
+# from the source's own (every target `resumable` false), and `--only open
+# --json --commit` must exit 4 with open_refused;
 # HT_KEEP=1 leaves the rescuer running after rebuild, its disks and load's
 # state as they are, for a look inside.  A rebuild first stops a rescuer
 # kept up by the last try; on /bkoscratch a run from source refuses while
@@ -2782,10 +2785,11 @@ PY
     # oneshot: the whole rebuild as one command; `status` after it must show
     # every stage it can see done.
     [[ $VARIANT == oneshot ]] && stages=(oneshot)
-    # HT_RESUME: a reboot after restore, then Go on by opening.
+    # HT_RESUME: close after restore, Go on by opening (goon: status's
+    # resume.stages, run in its place), then a reboot and Go on refused.
     if [[ ${HT_RESUME:-} == 1 ]]; then
         [[ $VARIANT == "" && -z $JSON_RUN && -z ${HT_THROUGH:-} ]] || { bad "HT_RESUME=1 goes with a plain run (no HT_VARIANT, json or HT_THROUGH)"; vm_down "$rkey"; return; }
-        stages=(partition assemble format mount restore reboot open mount restore boot close)
+        stages=(partition assemble format mount restore close goon reboot)
     fi
     local resumed=0
     if [[ -n ${HT_THROUGH:-} ]]; then
@@ -2795,10 +2799,17 @@ PY
     # t2-only: json
     [[ -z ${JPASS:-} ]] || json_before_stages || { kept_or_down; return; }
     # t2-only-end
-    for s in "${stages[@]}"; do
+    local k s
+    for ((k = 0; k < ${#stages[@]}; k++)); do
+        s=${stages[k]}
+        if [[ $s == goon ]]; then
+            resume_goon "${map[@]}" || { kept_or_down; return; }
+            stages=("${stages[@]:0:k+1}" "${GOON[@]}" "${stages[@]:k+1}")
+            resumed=1; continue
+        fi
         if [[ $s == reboot ]]; then
             resume_reboot "${map[@]}" || { kept_or_down; return; }
-            resumed=1; continue
+            continue
         fi
         local how=(--only "$s") extra=() tag=$s
         ((resumed)) && tag=$s-2
@@ -2843,15 +2854,12 @@ PY
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_rebuild
     # t2-only-end
 }
-# HT_RESUME (J14, RT10o): the rescuer rebooted after restore, its share
-# mounted again, then `status --json` with the run's arguments (ARGS) must
-# say Go on, and open first (logs/rebuild-resume-status.json).  Exit 1 (a
+# HT_RESUME (J14, RT10o): after close, in the same session, `status
+# --json` with the run's arguments (ARGS) must say Go on, and open first
+# (logs/rebuild-resume-status.json); GOON is its resume.stages.  Exit 1 (a
 # FAIL said) when it doesn't.
-resume_reboot() {
+resume_goon() {
     local f=$R/logs/rebuild-resume-status.json why
-    vm_reboot "$rkey" || { bad "the rescuer's reboot after restore (HT_RESUME)"; return 1; }
-    sshk "$rkey" 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' >> "$R/logs/rescuer-setup.log" 2>&1 ||
-        { bad "the share after the rescuer's reboot (HT_RESUME)"; return 1; }
     TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only status --json" > "$f" 2> "$R/logs/rebuild-resume-status.err"
     why=$(python3 - "$f" <<'PY'
 import json, sys
@@ -2861,10 +2869,29 @@ if r.get("go_on") is not True or (r.get("stages") or [None])[0] != "open":
     print("resume %s; targets %s" % (json.dumps(r), json.dumps(d.get("targets"))))
 PY
 ) || why="its document can't be read ($(tail -n 1 "$R/logs/rebuild-resume-status.err"))"
-    [[ -z $why ]] || { bad "status --json after the rescuer's reboot doesn't go on by opening: $why"; return 1; }
-    ok "after the rescuer's reboot, status --json goes on by opening: $(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"]))' "$f")"
+    [[ -z $why ]] || { bad "status --json after close doesn't go on by opening: $why"; return 1; }
+    read -ra GOON < <(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"]))' "$f")
+    ok "after close, status --json goes on by opening: ${GOON[*]}"
 }
-
+# HT_RESUME (J14, RT10o, and its review): the rescuer rebooted at the end,
+# its share mounted again, so this session's records and marks are gone.
+# The VM's disks have no serial or WWID bko-holt reads, so no target can be
+# told from the source's own: `status --json` with ARGS must refuse Go on,
+# every target `resumable` false (logs/rebuild-reboot-status.json), and
+# `--only open --json --commit` must exit 4 with open_refused for each
+# (logs/rebuild-reboot-open.json).  Exit 1 (a FAIL said) when not.
+resume_reboot() {
+    local f=$R/logs/rebuild-reboot-status.json o=$R/logs/rebuild-reboot-open.json why rc
+    sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load-before-reboot.log"
+    vm_reboot "$rkey" || { bad "the rescuer's reboot after the rebuild (HT_RESUME)"; return 1; }
+    sshk "$rkey" 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' >> "$R/logs/rescuer-setup.log" 2>&1 ||
+        { bad "the share after the rescuer's reboot (HT_RESUME)"; return 1; }
+    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only status --json" > "$f" 2> "${f%.json}.err"
+    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only open --json --commit" > "$o" 2> "${o%.json}.err"; rc=$?
+    why=$(resume_refused "$f" "$o" "$rc") || why="its documents can't be read ($(tail -n 1 "${f%.json}.err"))"
+    [[ -z $why ]] || { bad "after the rescuer's reboot, Go on isn't refused on disks that can't be told from the source's: $why"; return 1; }
+    ok "after the rescuer's reboot, Go on refused and open refused (no target known to be another disk than the source's)"
+}
 # HT_KEEP=1: the rescuer stays up, as the stage left it; else it goes down.
 kept_or_down() {
     if [[ ${HT_KEEP:-} == 1 ]]; then

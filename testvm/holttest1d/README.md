@@ -1038,20 +1038,27 @@ runs on a guest; the directory gains `-Ng`.  Neither goes with Tiny Hat.
 For example `HT_VARIANT=smaller HT_FIT=75 HT_DELTA_GIB=9` shrinks
 `debian13`'s 13 GiB root by 9 GiB, about 68 %.
 
-`HT_RESUME=1` (holt-json.md's RT10o, J14, built 2026-12-07) tests Go on
-after a reboot: after the restore stage the rescuer reboots (ht1.sh: the
-guest's own reboot; ht1-bsd.sh: a power cycle through `console-boot.py`,
-since FreeBSD's boot blocks ask for the restored GELI provider's
-passphrase), `status --json` must say Go on with `open` first
-(`logs/rebuild-resume-status.json`), then open, mount, restore (again,
-over the copy), boot and close run, tagged `-2` (`rebuild-open-2.out`
-...), and verify judges the result.  Where no target carries the
-layout's identifiers (OpenBSD's MBR: holt-json.md's open question 42),
-the rescuer stays up, close runs (`close-1`), and open runs next in the
-same session.  A plain run only: not with `HT_VARIANT`, json, +img,
-`HT_THROUGH` or Haiku.  Run 2026-12-07: `debian13-stack` (md, LUKS, LVM)
-and `debian13-zfs` on Chopin, `freebsd15-geli`, `openbsd8-crypt`
-(softraid) and `omnios60` on Cinqcent.
+`HT_RESUME=1` (holt-json.md's RT10o, J14, built 2026-12-07, changed by
+its review) tests Go on by opening.  After the restore stage, close runs;
+`status --json` must then say Go on with `open` first
+(`logs/rebuild-resume-status.json`), and the stages it lists run, tagged
+`-2` (`rebuild-open-2.out` ...): open, mount, boot and close, the copy
+complete.  Then the rescuer reboots (ht1.sh: the guest's own reboot;
+ht1-bsd.sh: a power cycle through `console-boot.py`, since FreeBSD's boot
+blocks ask for the restored GELI provider's passphrase), so the session's
+records and marks are gone.  The guests' disks have no serial or WWID
+bko-holt reads, so no target can be told from the source's own: status
+must refuse Go on, every target `resumable` false
+(`logs/rebuild-reboot-status.json`), and `--only open --json --commit`
+must exit 4 with an `open_refused` per target
+(`logs/rebuild-reboot-open.json`; ht1-lib.sh's `resume_refused`).  Where
+no target carries the layout's identifiers (OpenBSD's MBR: holt-json.md's
+open question 42), status can't offer open after close, so open, mount,
+restore, boot and close run instead.  verify judges the result.  A plain
+run only: not with `HT_VARIANT`, json, +img, `HT_THROUGH` or Haiku.  Runs:
+2026-12-07 (the first form, a reboot then Go on) `debian13-stack`,
+`debian13-zfs`, `freebsd15-geli`, `openbsd8-crypt`, `omnios60`; after the
+review, `debian13-stack` and `freebsd15-geli` on Chopin.
 
 `judge.py --fit BYTES [--fit-pct PCT]` works the new geometry out from the
 source dump alone, as `load` works it out from the same numbers: the last

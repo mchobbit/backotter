@@ -1371,6 +1371,25 @@ ht_sweep_one() {  # R K GV: under K's run lock, a dead run's R: released, its re
     return 0
 }
 
+# resume_refused STATUS.json OPEN.json RC: what isn't as a refused Go on
+# after a reboot wants it (nothing when all is): status's go_on false, each
+# target `resumable` false; open's exit 4 with an open_refused per target.
+resume_refused() {
+    python3 - "$@" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("resume") or {}
+t = d.get("targets") or []
+out = []
+if r.get("go_on") is not False or not t or any(x.get("resumable") is not False for x in t):
+    out.append("status: resume %s; targets %s" % (json.dumps(r), json.dumps(t)))
+o = open(sys.argv[2]).read()
+if sys.argv[3] != "4" or o.count('"open_refused"') < len(t):
+    out.append("--only open --commit: exit %s, %d open_refused for %d targets" % (sys.argv[3], o.count('"open_refused"'), len(t)))
+print("; ".join(out))
+PY
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     set -uo pipefail
     [[ ${1:-} == --sweep && $# -le 2 ]] || { echo "usage: ${0##*/} --sweep [HT_WORK]" >&2; exit 2; }

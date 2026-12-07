@@ -6793,8 +6793,10 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// stage, right after the archiver: nothing has read the tree yet);
 /// "if-missing" does so unless it's done (boot, after a restore made some
 /// other way); "restore" lists them again and puts back each that changed
-/// (testing a symlink with -L first: -e would follow it, and reading a
-/// symlink bumps its atime, perhaps after it was put back).
+/// with `bko-holt atimes-back` (atimesback.rs: one utimensat a path, a
+/// symlink's own atime, what is gone skipped, an immutable or append-only
+/// one's flags off for the moment), which reads `comm`'s records of the
+/// paths whose atime moved.
 pub(crate) fn atimes_cmd(t: &str, what: &str, prune: &[String]) -> String {
     atimes_cmd_in(t, what, prune, None)
 }
@@ -6836,10 +6838,11 @@ pub(crate) fn atimes_cmd_in(
     } else if what == "if-missing" {
         format!("[ -s {b} ] || {{ mkdir -p -m 700 {RUN_DIR} && {list} > {b}; }}")
     } else {
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
         format!(
-            "{list} > {RUN_DIR}/atimes.after && LC_ALL=C comm -z -23 {b} {RUN_DIR}/atimes.after | \\
-             while IFS=$'\\t' read -r -d '' a p; do [ -L \"$p\" ] || [ -e \"$p\" ] || continue; touch -a -h -d \"@$a\" -- \"$p\" 2>/dev/null || \
-             {{ [ ! -L \"$p\" ] && lsattr -d -- \"$p\" 2>/dev/null | cut -d' ' -f1 | grep -q i && {{ chattr -i -- \"$p\"; touch -a -h -d \"@$a\" -- \"$p\"; chattr +i -- \"$p\"; }}; }}; done"
+            "{list} > {RUN_DIR}/atimes.after && LC_ALL=C comm -z -23 {b} {RUN_DIR}/atimes.after | {} atimes-back",
+            shell_quote(&exe)
         )
     }
 }

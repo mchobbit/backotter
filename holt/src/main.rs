@@ -120,7 +120,7 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 13] = [
+const WRITING_HELPERS: [&str; 14] = [
     "snapcore-boot-areas",
     "boot-areas",
     "md-lbs",
@@ -134,6 +134,7 @@ const WRITING_HELPERS: [&str; 13] = [
     "fat-set",
     "clear-restricting-flags",
     "log-copy",
+    "atimes-back",
 ];
 
 /// The flags dump takes a value after, for `--json`'s first pass.
@@ -193,6 +194,7 @@ fn main() -> ExitCode {
         Some("fat-set") => ExitCode::from(bko_holt::load::fatset::main(&args[1..])),
         Some("clear-restricting-flags") => ExitCode::from(bko_holt::load::unflag::main(&args[1..])),
         Some("log-copy") => ExitCode::from(bko_holt::load::logcopy::main(&args[1..])),
+        Some("atimes-back") => ExitCode::from(bko_holt::load::atimesback::main(&args[1..])),
         // Nor here: an illumos backup's (README.md) and load's mount stage's.
         // Its read-write form refuses under BKO_HOLT_NO_COMMIT itself.
         Some("zfs-mount") => ExitCode::from(bko_holt::load::zfsmount::main(&args[1..])),

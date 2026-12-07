@@ -2845,7 +2845,7 @@ fn mount_restore_boot_close() {
     assert!(bt.contains("chroot /mnt/bko-target update-initramfs -u -k all\n"));
     let before = bt.find("atimes.before").expect(&bt);
     assert!(before < bt.find("update-initramfs").unwrap());
-    assert!(bt.contains("touch -a -h -d"), "{bt}");
+    assert!(bt.contains("/run/bko-holt/atimes.after | ") && bt.contains(" atimes-back'\n"), "{bt}");
     assert!(
         bt.contains("chroot /mnt/bko-target env LANG=C update-grub\n"),
         "{bt}"

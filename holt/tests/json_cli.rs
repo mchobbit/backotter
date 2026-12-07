@@ -702,6 +702,7 @@ fn no_commit_stops_the_writing_helpers() {
         "fat-set",
         "clear-restricting-flags",
         "log-copy",
+        "atimes-back",
     ] {
         for args in [vec![h], vec![h, "--help"], vec![h, "/dev/null", "x"]] {
             let o = run(&args, &[("BKO_HOLT_NO_COMMIT", "1")], None);

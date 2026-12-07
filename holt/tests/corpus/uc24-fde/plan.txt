@@ -136,8 +136,7 @@ sh -c 'bko-holt snapcore-boot-areas layout.json vda /dev/sdq'
 # this restore's log, on the restored system (/var/log is ubuntu-data's system-data/var/log)
 bko-holt log-copy /mnt/bko-target/run/mnt/data/system-data /mnt/bko-target/run/mnt/data/system-data/var/log/bko-holt
 # the atimes this stage's reads changed, put back
-bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o \( -path '\''/mnt/bko-target/run/*'\'' ! -path /mnt/bko-target/run/mnt ! -path '\''/mnt/bko-target/run/mnt/*'\'' \) \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | \
-             while IFS=$'\''\t'\'' read -r -d '\'''\'' a p; do [ -L "$p" ] || [ -e "$p" ] || continue; touch -a -h -d "@$a" -- "$p" 2>/dev/null || { [ ! -L "$p" ] && lsattr -d -- "$p" 2>/dev/null | cut -d'\'' '\'' -f1 | grep -q i && { chattr -i -- "$p"; touch -a -h -d "@$a" -- "$p"; chattr +i -- "$p"; }; }; done'
+bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o \( -path '\''/mnt/bko-target/run/*'\'' ! -path /mnt/bko-target/run/mnt ! -path '\''/mnt/bko-target/run/mnt/*'\'' \) \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | bko-holt atimes-back'
 
 # ---- close ----
 # nothing is mounted at /mnt/bko-target itself: every mount under it, read from /proc/self/mountinfo, each before the one it's on

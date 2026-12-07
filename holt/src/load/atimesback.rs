@@ -222,7 +222,7 @@ impl Real {
 mod sys {
     use std::os::raw::{c_char, c_int, c_long};
 
-    /// `struct timespec` on 64-bit Linux, glibc's and musl's: time_t and
+    /// `struct timespec` on 64-bit Linux, glibc's and musl's: `time_t` and
     /// the nanoseconds both a long.
     #[repr(C)]
     pub(super) struct Timespec {

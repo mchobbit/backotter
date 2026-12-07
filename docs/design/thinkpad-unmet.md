@@ -7,7 +7,7 @@ estimates.
 
 | # | Goal | Work | When |
 |---|---|---|---|
-| U1 | Finish Gentoo | gentoo-finish.md, GF1-GF11 | 2026-12-13 21:00 (moved 2026-12-06 and 2026-12-07), task `gentoo-finish-build` |
+| U1 | Finish Gentoo | gentoo-finish.md, GF1-GF11 | 2026-12-13 04:00 (moved 2026-12-06 and 2026-12-07), task `gentoo-finish-build` |
 | U2 | SSH drops during BackShot1 runs (Guix, PikaOS; cause not found) | GF3's detached phase1; `plan` resumable the same way; link state logged on both ends during the next run | after GF3, 0.5 unit |
 | U3 | BackShot1All made ready (bs1-all.md) | rows for the A100 passes after 2026-11-24 (Omarchy, TrueNAS, Guix, PikaOS on LUKS, both Gentoos, Vanilla OS); the staged tools read again; `--hold`, `--load-wipes`, `bs1-hold` and the rest of its Tooling; QEMU rehearsals | after U1, 1-1.5 units |
 | U4 | BackShot1All run | attended rows first, then unattended | **the user's "run it"** |

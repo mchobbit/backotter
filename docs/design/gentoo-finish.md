@@ -2,7 +2,7 @@
 
 2026-12-01. Approved by the user on 2026-12-02 with every recommended
 decision (the last section); the user's go-ahead came on 2026-12-03:
-building starts on Sunday 2026-12-13 at 21:00 (moved by the user on
+building starts on Sunday 2026-12-13 at 04:00 (moved by the user on
 2026-12-06 and again on 2026-12-07).
 docs/design/gentoo.md (approved 2026-11-12)
 built G1-G7, and BackShot1 has since passed twice on the A100: systemd with

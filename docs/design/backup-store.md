@@ -60,13 +60,22 @@ against well over 100.
    machine. Each machine keeps its own password, and one machine's owner
    can't read another's backups. Cost: identical OS files across machines
    are stored once per machine.
-2. **Old sticks** (round-20261206, mybig512) have
+2. **Old sticks** (bko-stick-backup's btrfs BKOBACKUP, e.g. the Gigastone of 2026-12-07; not mybig512, whose XFS p4 holds only BackShot1's `backshot1/runs/`) have
    `/backups/machines/<install-id>/` with `layouts/` and `restorable.json`.
    Recommended: bko-stick-backup moves a machine's folder to the new layout
    at its next run (same repository, rename only); bko-rescue reads the old
    layout read-only until the next image round after that.
 3. **Where on an sftp server or a plain directory?** Recommended: the
    `backotter/` folder at the path the user gives, same layout.
+
+## BackShot1 and mybig512
+
+Unaffected. BackShot1 keeps its own `backshot1/runs/DISTRO-STAMP/` with a fresh
+repository per run: a test harness wants each run independent, and it restores
+through bs1-restore, not bko-rescue. bko-rescue's scan won't list those runs
+(no `backotter/store.json`), which is right. A later hardware test restoring
+through bko-rescue backs up into a `backotter/` folder on mybig512's p4
+beside `backshot1/`.
 
 ## Order
 

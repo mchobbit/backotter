@@ -359,5 +359,8 @@ password and `ERASE`; PASS, and Alpine booted from its restored NVRAM entry
 (0028). bs1-manifest: 9,425 files, 0 missing, 0 added, 315 changed, the one
 unexpected change the manifest file itself (written after the snapshot).
 
-Left:
-- the close stage takes about 3 min per restore (not looked into).
+The slow close stage (205-225 s in QEMU's Q25, ubuntu26-uefi): ~165 s of it
+was the boot stage putting back ~28,000 atimes with one `touch` each (every
+directory: relatime bumps an old restored atime on the first readdir).
+b54f719e moved that into `bko-holt atimes-back` (one utimensat a path):
+Q25's close 38 s, PASS. It ships with the next bko-holt promotion.

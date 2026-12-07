@@ -4803,7 +4803,7 @@ warnings in stick.rs's tests (26a79e4a).
     unchecked ones stay listed and can be chosen.  Or keep today's build:
     the newest, marked.
 29. **Haiku's packagefs off Linux** (from open question 23's review,
-    2026-12-07; open).  On a running Haiku, `/boot/system` and
+    2026-12-07; answered 2026-12-07 by the user: the recommendation for now, Haiku being low priority; if the guest check fails (a shine-through directory doesn't come through packagefs as it is on BFS, or the restore doesn't boot), take the other choice: back a Haiku up only from a booted stick and refuse a running Haiku's own backup; not built yet).  On a running Haiku, `/boot/system` and
     `/boot/home/config` are packagefs: a read-only view of the installed
     packages' contents, with the BFS directories under the mount point
     (packagefs' shine-through directories: `packages`, the .hpkg files
@@ -4828,7 +4828,7 @@ warnings in stick.rs's tests (26a79e4a).
     (its disk's BFS volume mounted with no packagefs on it), and refuse
     a running Haiku's own backup.
 30. **What lies under a mount point off Linux** (from open question 23's
-    review, 2026-12-07; open).  Linux's staging binds each file system
+    review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation).  Linux's staging binds each file system
     alone, so a mount point not backed up comes back as the directory
     under it, its own node and anything in it.  Off Linux the archiver
     walks the live tree, and under a mount point it sees only the
@@ -4852,7 +4852,7 @@ warnings in stick.rs's tests (26a79e4a).
     directory in RAM only to read what lies under the mount points,
     undone at the end (open question 23's other choice).
 31. **Where the backup tool keeps its files off Linux** (from open
-    question 23's review, 2026-12-07; open).  Sub-step 10.1 says
+    question 23's review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).  Sub-step 10.1 says
     system.json and the headers' directory must be in RAM, on a mount
     that isn't backed up; `addfile-backup.sh` now refuses them on a
     file system the backup walks (else they come back twice, the second

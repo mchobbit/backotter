@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# The dirty maker (docs/design/rolog.md, "Round-trip plan", R1): a throwaway
+# overlay of a test guest whose filesystems were not cleanly unmounted.
+#
+#   make-dirty [--out DIR] [--port N] [--marker NAME] [--base IMAGE]
+#              [--key FILE] GUEST TARGET...
+#   make-dirty --check DIR [--image IMAGE] [--key FILE]
+#
+# GUEST and its TARGETs:
+#   vanilla3           future (the root not booted, btrfs), init (the init
+#                      LV, ext4)
+#   steamos3           rootfs-other, var-other (the slot not booted)
+#   uc24, uc24-fde     ubuntu-data
+#
+# Run as m on a test host with the guest, under a reservation, e.g.
+#   ./cmp-run.sh --reserve 4 6 .../testvm/rolog/make-dirty \
+#       --out /mnt/bko-ram/rolog/vanilla3 vanilla3 future init
+#
+# It makes DIR/GUEST.qcow2, an overlay of the guest's image (--base: of
+# IMAGE instead), which is only read; boots it with -no-reboot; has
+# dirty-guest.sh write /bko-rolog-NAME (a random token each) to every target,
+# fsync it and reset the machine (sysrq b: QEMU exits); then checks the
+# overlay on the host, read-only (vm-mount --ro, sudo):
+#   - the log is dirty: btrfs log_root not 0, ext3/4 needs_recovery, XFS
+#     <DIRTY>;
+#   - the token isn't there without a replay (the vm-mount view, which skips
+#     the log: absent, or the file empty), and is there after one (a
+#     throwaway device-mapper snapshot of the device, mounted ro);
+#   - the target's size and sha256, over its whole device.
+# DIR (default /mnt/bko-ram/rolog/GUEST; it must not hold an overlay yet)
+# gets targets.tsv (target, fstype, uuid, marker file, token, log state,
+# bytes, sha256, view without replay, view after replay), guest, and logs/.
+# uc24-fde boots on copies of the guest's own TPM and firmware variables
+# (DIR/tpm, DIR/uefi-vars.fd: its disk's key is sealed to them), which stay
+# in DIR for a later boot of the overlay (vm-run --uefi-vars and --tpm).
+# --port: the guest's SSH port (default 2695).  --marker: NAME, else random.
+# --key: uc24-fde's recovery key file (default
+# /bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery).
+#
+# --check DIR reads DIR/targets.tsv and looks again, at DIR/GUEST.qcow2 or
+# at --image IMAGE (an overlay of it that was booted since, say): every
+# target must still be dirty, with the same sha256, and show the same two
+# views.  Nothing is written to the image.
+#
+# BKO_WORK: where vms/ is (default ~/backotter-work).  Exit 0 all as above,
+# 1 a failure, 2 bad arguments or the host lacks something.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+TESTVM=$(dirname "$HERE")
+PROG=make-dirty
+KEY_DEFAULT=/bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+refuse() { echo "$PROG: $*" >&2; exit 2; }
+usage() { sed -n '2,/^set -/p' "${BASH_SOURCE[0]}" | sed '/^set -/d; s/^# \{0,1\}//'; }
+
+# GUEST: its target names; fails for a guest this doesn't know.
+targets_of() {
+    case $1 in
+        vanilla3) echo "future init" ;;
+        steamos3) echo "rootfs-other var-other" ;;
+        uc24|uc24-fde) echo "ubuntu-data" ;;
+        *) return 1 ;;
+    esac
+}
+
+# log_state TYPE, the filesystem's own tool's output on stdin (btrfs: `btrfs
+# inspect-internal dump-super`, ext: `dumpe2fs -h`, XFS: `xfs_logprint -t`):
+# one line, "dirty WHY", "clean WHY" or "unknown WHY".
+log_state() {
+    local out v
+    out=$(cat)
+    case $1 in
+        btrfs)
+            v=$(awk '$1 == "log_root" { print $2; exit }' <<<"$out")
+            case $v in
+                0) echo "clean log_root=0" ;;
+                ""|*[!0-9]*) echo "unknown no log_root" ;;
+                *) echo "dirty log_root=$v" ;;
+            esac ;;
+        ext3|ext4)
+            v=$(sed -n 's/^Filesystem features: *//p' <<<"$out")
+            case " $v " in
+                "  ") echo "unknown no features" ;;
+                *" needs_recovery "*) echo "dirty needs_recovery" ;;
+                *) echo "clean no needs_recovery" ;;
+            esac ;;
+        xfs)
+            case $out in
+                *"<DIRTY>"*) echo "dirty <DIRTY>" ;;
+                *"<CLEAN>"*) echo "clean <CLEAN>" ;;
+                *) echo "unknown no log state" ;;
+            esac ;;
+        *) echo "unknown type $1" ;;
+    esac
+}
+
+# view FILE TOKEN: what FILE holds: token, empty, absent or other.
+view() {
+    local v
+    sudo test -e "$1" || { echo absent; return; }
+    v=$(sudo cat "$1")
+    case $v in
+        "$2") echo token ;;
+        "") echo empty ;;
+        *) echo other ;;
+    esac
+}
+
+# --- Arguments -----------------------------------------------------------------
+parse_args() {
+    out="" port="" marker="" base="" key="" check="" image="" guest=""
+    targets=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --out|--port|--marker|--base|--key|--check|--image)
+                [[ $# -ge 2 && -n $2 ]] || refuse "$1 needs a value"
+                case $1 in
+                    --out) out=$2 ;;
+                    --port) port=$2 ;;
+                    --marker) marker=$2 ;;
+                    --base) base=$2 ;;
+                    --key) key=$2 ;;
+                    --check) check=$2 ;;
+                    --image) image=$2 ;;
+                esac
+                shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            -*) refuse "unknown option $1" ;;
+            *) if [[ -z $guest ]]; then guest=$1; else targets+=("$1"); fi; shift ;;
+        esac
+    done
+    if [[ -n $check ]]; then
+        [[ -z $guest ]] || refuse "--check takes no GUEST or TARGET: it reads them from DIR"
+        [[ -z $out$port$marker$base ]] || refuse "--check goes with --image and --key only"
+        [[ $check == /* ]] || refuse "--check needs an absolute directory"
+        [[ -z $image || $image == /* ]] || refuse "--image needs an absolute path"
+        return 0
+    fi
+    [[ -z $image ]] || refuse "--image goes with --check only"
+    [[ -n $guest ]] || refuse "usage: $PROG [options] GUEST TARGET... (--help)"
+    local known t seen=" "
+    known=$(targets_of "$guest") || refuse "unknown guest '$guest': vanilla3, steamos3, uc24 or uc24-fde"
+    [[ ${#targets[@]} -gt 0 ]] || refuse "no TARGET: $guest has $known"
+    for t in "${targets[@]}"; do
+        case " $known " in *" $t "*) ;; *) refuse "$guest has no target '$t': $known" ;; esac
+        case $t in *" "*) refuse "$guest has no target '$t': $known" ;; esac
+        case $seen in *" $t "*) refuse "target $t given twice" ;; esac
+        seen+="$t "
+    done
+    [[ -z $key || $guest == uc24-fde ]] || refuse "--key is for uc24-fde only"
+    [[ -z $out || $out == /* ]] || refuse "--out needs an absolute directory"
+    [[ -z $base || $base == /* ]] || refuse "--base needs an absolute path"
+    if [[ -n $port ]]; then
+        [[ $port =~ ^[1-9][0-9]{3,4}$ ]] && ((port >= 1024 && port <= 65535)) || refuse "--port: a port from 1024 to 65535, not '$port'"
+    fi
+    [[ -z $marker || $marker =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] ||
+        refuse "--marker: up to 32 of [A-Za-z0-9._-], not starting with . or -, not '$marker'"
+}
+
+# Sourced (make-dirty-test.sh): the functions only.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
+# --- The host side of the check --------------------------------------------------
+mp="" snap="" loop="" cow="" replay=""
+
+check_cleanup() {
+    [[ -z $replay ]] || ! mountpoint -q "$replay" 2>/dev/null || sudo umount "$replay" || true
+    [[ -z $snap ]] || sudo dmsetup remove --retry "$snap" || true
+    snap=""
+    [[ -z $loop ]] || sudo losetup -d "$loop" || true
+    loop=""
+    [[ -z $cow ]] || rm -f "$cow"
+    cow=""
+    [[ -z $replay ]] || rmdir "$replay" 2>/dev/null || true
+    replay=""
+    if [[ -n $mp ]]; then
+        sudo "$TESTVM/vm-umount" "$mp" >/dev/null || echo "$PROG: vm-umount $mp failed" >&2
+        rmdir "$mp" 2>/dev/null || true
+    fi
+    mp=""
+}
+
+# look IMAGE DIR LIST: for each "target marker-file token uuid" line of LIST,
+# one line "target type uuid file token state bytes sha256 before after" on
+# stdout (tab-separated), from a read-only attach of IMAGE; DIR for scratch.
+look() {
+    local img=$1 dir=$2 list=$3 keyopt=() t file token uuid hit i dev at
+    local ts=() files=() toks=() uuids=() devs=() ats=() types=() states=() sizes=() shas=() befores=()
+    if [[ -n $key ]]; then keyopt=(--key "$key"); fi
+    mp=$dir/mnt
+    sudo env TMPDIR="$dir" "$TESTVM/vm-mount" --ro ${keyopt[@]+"${keyopt[@]}"} "$img" "$mp" >&2 || { mp=""; die "vm-mount --ro $img failed"; }
+    while read -r t file token uuid; do
+        hit=$(findmnt -rno TARGET,SOURCE,UUID | awk -v m="$mp" -v u="$uuid" '($1 == m || index($1, m "/") == 1) && $3 == u { print $1, $2; exit }')
+        [[ -n $hit ]] || die "$t: vm-mount mounted no filesystem $uuid"
+        at=${hit% *} dev=${hit##* }
+        dev=${dev%%[*}
+        ts+=("$t") files+=("$file") toks+=("$token") uuids+=("$uuid") devs+=("$dev") ats+=("$at")
+    done <"$list"
+    for i in "${!ts[@]}"; do
+        types+=("$(sudo blkid -p -s TYPE -o value "${devs[i]}")")
+        befores+=("$(view "${ats[i]}/${files[i]}" "${toks[i]}")")
+    done
+    # The log state, size and sha256, and the replay views (each from a
+    # snapshot), with nothing of the target's still mounted: while it is, the
+    # device's cache holds what the mount changed in memory only (ext4's, even
+    # ro,noload), not the disk's bytes; and a btrfs snapshot has its origin's
+    # fsid.
+    for ((i = ${#ts[@]} - 1; i >= 0; i--)); do
+        ! mountpoint -q "${ats[i]}" || sudo umount -R "${ats[i]}" || die "${ts[i]}: could not unmount ${ats[i]}"
+    done
+    for i in "${!ts[@]}"; do
+        dev=${devs[i]}
+        sudo blockdev --flushbufs "$dev"
+        case ${types[i]} in
+            btrfs) states+=("$(sudo btrfs inspect-internal dump-super "$dev" | log_state btrfs)") ;;
+            ext3|ext4) states+=("$(sudo dumpe2fs -h "$dev" 2>/dev/null | log_state "${types[i]}")") ;;
+            xfs) states+=("$({ sudo xfs_logprint -t "$dev" 2>&1 || true; } | log_state xfs)") ;;
+            *) states+=("unknown type ${types[i]}") ;;
+        esac
+        sizes+=("$(sudo blockdev --getsize64 "$dev")")
+        shas+=("$(sudo cat "$dev" | sha256sum | cut -d' ' -f1)")
+        [[ ${types[i]} != btrfs ]] || sudo btrfs device scan --forget "$dev" >/dev/null 2>&1 || true
+        cow=$(mktemp -p "$dir" cow.XXXXXX)
+        truncate -s 2G "$cow"
+        loop=$(sudo losetup --find --show "$cow")
+        snap=rolog-$$-$i
+        sudo dmsetup create "$snap" --table "0 $(sudo blockdev --getsz "$dev") snapshot $dev $loop N 8" || { snap=""; die "${ts[i]}: no snapshot of $dev"; }
+        replay=$dir/replay
+        mkdir -p "$replay"
+        at=ro
+        [[ ${types[i]} != xfs ]] || at=ro,nouuid
+        sudo mount -t "${types[i]}" -o "$at" "/dev/mapper/$snap" "$replay" || die "${ts[i]}: the replayed snapshot didn't mount"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${ts[i]}" "${types[i]}" "${uuids[i]}" "${files[i]}" "${toks[i]}" \
+            "${states[i]}" "${sizes[i]}" "${shas[i]}" "${befores[i]}" "$(view "$replay/${files[i]}" "${toks[i]}")"
+        sudo umount "$replay"
+        [[ ${types[i]} != btrfs ]] || sudo btrfs device scan --forget "/dev/mapper/$snap" >/dev/null 2>&1 || true
+        sudo dmsetup remove --retry "$snap"; snap=""
+        sudo losetup -d "$loop"; loop=""
+        rm -f "$cow"; cow=""
+    done
+    check_cleanup
+}
+
+# judge LIST: say each of look's lines and fail on one that isn't a dirty log
+# with the token only in it.
+judge() {
+    local rc=0 t type uuid file token state size sha before after
+    while IFS=$'\t' read -r t type uuid file token state size sha before after; do
+        echo "$PROG: $t: $type $uuid: $state; $size bytes, sha256 $sha; /$file without replay: $before, after replay: $after"
+        [[ $state == "dirty "* ]] || { echo "$PROG: FAIL $t: the log is not dirty ($state)"; rc=1; }
+        [[ $before == absent || $before == empty ]] || { echo "$PROG: FAIL $t: the token is read without a replay ($before)"; rc=1; }
+        [[ $after == token ]] || { echo "$PROG: FAIL $t: the replay does not give the token ($after)"; rc=1; }
+    done <"$1"
+    return $rc
+}
+
+parse_args "$@"
+WORK=${BKO_WORK:-$HOME/backotter-work}
+
+for t in qemu-img sudo findmnt dmsetup losetup blockdev; do
+    command -v "$t" >/dev/null || [[ -x /usr/sbin/$t ]] || HOST_LACKS=${HOST_LACKS:-$t}
+done
+
+# --- --check ---------------------------------------------------------------------
+if [[ -n $check ]]; then
+    [[ -s $check/targets.tsv && -s $check/guest ]] || refuse "$check has no targets.tsv of a run"
+    guest=$(cat "$check/guest")
+    img=${image:-$check/$guest.qcow2}
+    [[ -f $img ]] || refuse "no image $img"
+    [[ -z ${HOST_LACKS:-} ]] || refuse "this host has no $HOST_LACKS"
+    if [[ $guest == uc24-fde ]]; then key=${key:-$KEY_DEFAULT}; [[ -r $key ]] || refuse "no recovery key file $key"; fi
+    scratch=$(mktemp -d "${TMPDIR:-$check}/rolog-check.XXXXXX")
+    trap 'check_cleanup; rm -rf "$scratch"' EXIT
+    awk -F'\t' '{ print $1, $4, $5, $3 }' "$check/targets.tsv" >"$scratch/list"
+    look "$img" "$scratch" "$scratch/list" >"$scratch/now.tsv"
+    rc=0
+    judge "$scratch/now.tsv" || rc=1
+    while IFS=$'\t' read -r t _ _ _ _ _ _ sha before _; do
+        now=$(awk -F'\t' -v t="$t" '$1 == t { print $8, $9 }' "$scratch/now.tsv")
+        if [[ $now == "$sha $before" ]]; then
+            echo "$PROG: $t: sha256 and views as recorded"
+        else
+            echo "$PROG: FAIL $t: CHANGED since recorded: sha256 $sha, view $before; now $now"; rc=1
+        fi
+    done <"$check/targets.tsv"
+    exit $rc
+fi
+
+# --- Make one ----------------------------------------------------------------------
+vmdir=$WORK/vms/$guest
+base=${base:-$vmdir/$guest.qcow2}
+[[ -f $base ]] || refuse "no guest image $base"
+sshkey=$vmdir/id_ed25519
+[[ -f $sshkey ]] || refuse "no $sshkey"
+[[ -z ${HOST_LACKS:-} ]] || refuse "this host has no $HOST_LACKS"
+if [[ $guest == uc24-fde ]]; then key=${key:-$KEY_DEFAULT}; [[ -r $key ]] || refuse "no recovery key file $key"; fi
+port=${port:-2695}
+out=${out:-/mnt/bko-ram/rolog/$guest}
+case $(realpath -m "$out")/ in
+    "$(realpath -m "$WORK/vms")"/*|*/objects/*) refuse "--out $out is among the guests' images" ;;
+esac
+[[ ! -e $out/$guest.qcow2 ]] || refuse "$out/$guest.qcow2 is there already: remove it, or name another --out"
+mkdir -p "$out/logs"
+base=$(realpath "$base")
+base_was=$(stat -c '%s %Y %i' "$base")
+marker=${marker:-$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')}
+echo "$guest" >"$out/guest"
+rm -f "$out/targets.tsv"
+qemu-img create -q -f qcow2 -b "$base" -F qcow2 "$out/$guest.qcow2"
+echo "-no-reboot" >"$out/qemu-options"
+echo "$PROG: $guest: overlay $out/$guest.qcow2 on $base, marker /bko-rolog-$marker"
+
+# shellcheck source=../vm-lib.sh
+. "$TESTVM/vm-lib.sh"
+bootopts=(--qemu-options "$out/qemu-options")
+if [[ $guest == uc24-fde ]]; then
+    # Its vm-run-options may name neither (a cache built before 2026-11-15
+    # doesn't); --uefi-vars and --tpm win over any it names.
+    [[ -d $vmdir/tpm && -f $vmdir/uefi-vars.fd ]] || refuse "no $vmdir/tpm and uefi-vars.fd"
+    rm -rf "$out/tpm"
+    cp -RL "$vmdir/tpm" "$out/tpm"
+    cp -L "$vmdir/uefi-vars.fd" "$out/uefi-vars.fd"
+    chmod -R u+w "$out/tpm" "$out/uefi-vars.fd"
+    bootopts+=(--uefi-vars "$out/uefi-vars.fd" --tpm "$out/tpm")
+fi
+trap 'check_cleanup; vm_halt' EXIT
+VM_IMAGE=$out/$guest.qcow2 VM_IMAGE_KEY=$sshkey vm_boot "$guest" "$port" "$out/logs" "${bootopts[@]}" ||
+    die "$guest did not boot (serial console: $out/logs/serial.log)"
+# Let the boot finish, so that its own writes are behind it.
+state=$(T=600 vm_ssh 'systemctl is-system-running --wait 2>/dev/null || true' </dev/null) || state=unknown
+echo "$PROG: booted: $state"
+
+args=()
+for t in "${targets[@]}"; do
+    token=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    args+=("$t=$token")
+done
+vm_put "$HERE/dirty-guest.sh" /run/dirty-guest.sh
+# The reset takes the connection with it: judged by what was said before it.
+T=120 vm_ssh "bash /run/dirty-guest.sh $guest $marker ${args[*]} 2>&1" </dev/null >"$out/logs/dirty-guest.txt" 2>&1 || true
+grep -qx 'BKO reset' "$out/logs/dirty-guest.txt" || { cat "$out/logs/dirty-guest.txt" >&2; die "dirty-guest.sh did not reach its reset"; }
+for _ in $(seq 60); do kill -0 "$VM_PID" 2>/dev/null || break; sleep 1; done
+! kill -0 "$VM_PID" 2>/dev/null || die "QEMU did not exit at the reset"
+wait "$VM_PID" 2>/dev/null || true
+VM_PID=""
+echo "$PROG: the guest reset with no unmount; QEMU exited"
+trap check_cleanup EXIT
+[[ $(stat -c '%s %Y %i' "$base") == "$base_was" ]] || die "the base image $base changed"
+
+: >"$out/list"
+for a in "${args[@]}"; do
+    t=${a%%=*}
+    uuid=$(awk -v t="$t" '$1 == "BKO" && $2 == "target" && $3 == t { print $6 }' "$out/logs/dirty-guest.txt")
+    [[ -n $uuid ]] || die "$t: dirty-guest.sh named no filesystem"
+    echo "$t bko-rolog-$marker ${a#*=} $uuid" >>"$out/list"
+done
+look "$out/$guest.qcow2" "$out" "$out/list" >"$out/targets.tsv.part"
+mv "$out/targets.tsv.part" "$out/targets.tsv"
+rm -f "$out/list" "$out/qemu-options"
+judge "$out/targets.tsv" || exit 1
+[[ $(stat -c '%s %Y %i' "$base") == "$base_was" ]] || die "the base image $base changed"
+echo "$PROG: PASS: ${targets[*]} dirty on $out/$guest.qcow2 (records: $out/targets.tsv)"

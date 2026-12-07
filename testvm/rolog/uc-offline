@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Ubuntu Core, offline (docs/design/rolog.md, "Round-trip plan", R7): do the
+# dump's mount hints read a not-cleanly-unmounted ubuntu-data from a rescue
+# system, without writing the disk?
+#
+#   uc-offline [--port N] [--out DIR] [--holt FILE] [--rescuer IMAGE] GUEST
+#
+# GUEST: uc24 or uc24-fde.  Run as m on a test host with the guest, under a
+# reservation, e.g.
+#   ./cmp-run.sh --reserve 6 5 .../testvm/rolog/uc-offline \
+#       --holt .../holt-bin/linux/bko-holt uc24
+#
+# 1. make-dirty makes DIR/dirty/GUEST.qcow2: ubuntu-data dirty after a reset.
+# 2. The hints: a live `bko-holt dump` in run mode, on a throwaway overlay of
+#    the dirty one (its boot replays the journal there, not in the dirty one),
+#    on copies of the TPM and firmware variables for uc24-fde.
+# 3. The rescuer (a throwaway overlay of HoltTest1's rescuer.qcow2) with a
+#    throwaway overlay of the dirty disk as vdb, writable, so that a write
+#    would show: uc-offline-guest.sh there (`dump --disk`, uc24-fde's
+#    recovery key and LUKS open, each hint's ro-mount, umount, sha256s).
+# 4. That overlay must hold no cluster at all (nothing was written to the
+#    disk), and make-dirty --check must find it dirty and as recorded.
+# 5. Control: another overlay, ubuntu-data mounted plain `ro`: it must show
+#    the marker and leave data in the overlay, or step 4 proves nothing.
+#
+# The recovery key goes to the rescuer on stdin only.  DIR (default
+# /mnt/bko-ram/rolog-r7/GUEST) keeps logs/, dump.json and hints.tsv.
+# Exit 0 all as above, 1 a failure, 2 bad arguments.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+TESTVM=$(dirname "$HERE")
+PROG=uc-offline
+KEY=/bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery
+
+die() { echo "$PROG: FAIL $*" >&2; exit 1; }
+refuse() { echo "$PROG: $*" >&2; exit 2; }
+
+port=2697 out="" holt="" rescuer=/bkoscratch/holttest1d/rescuer/rescuer.qcow2 guest=""
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --port|--out|--holt|--rescuer)
+            [[ $# -ge 2 && -n $2 ]] || refuse "$1 needs a value"
+            case $1 in
+                --port) port=$2 ;;
+                --out) out=$2 ;;
+                --holt) holt=$2 ;;
+                --rescuer) rescuer=$2 ;;
+            esac
+            shift 2 ;;
+        -*) refuse "unknown option $1" ;;
+        *) [[ -z $guest ]] || refuse "one GUEST"; guest=$1; shift ;;
+    esac
+done
+case $guest in uc24|uc24-fde) ;; *) refuse "GUEST: uc24 or uc24-fde, not '$guest'" ;; esac
+[[ $port =~ ^[1-9][0-9]{3,4}$ ]] || refuse "--port: a port, not '$port'"
+
+WORK=${BKO_WORK:-$HOME/backotter-work}
+vmdir=$WORK/vms/$guest
+holt=${holt:-$HERE/../../holt-bin/linux/bko-holt}
+out=${out:-/mnt/bko-ram/rolog-r7/$guest}
+rkey=$WORK/vms/debian13/id_ed25519
+[[ -x $holt ]] || refuse "no bko-holt $holt (--holt)"
+[[ -f $rescuer ]] || refuse "no rescuer image $rescuer"
+[[ -f $rkey && -f $vmdir/$guest.qcow2 ]] || refuse "no $guest or debian13 guest under $WORK/vms"
+[[ $guest != uc24-fde || -r $KEY ]] || refuse "no recovery key file $KEY"
+[[ ! -e $out ]] || refuse "$out is there already: remove it, or name another --out"
+mkdir -p "$out/logs"
+echo "$PROG: $guest: bko-holt $(sha256sum "$holt" | cut -d' ' -f1)"
+
+# shellcheck source=../vm-lib.sh
+. "$TESTVM/vm-lib.sh"
+trap 'vm_halt' EXIT
+
+# --- 1. The dirty overlay --------------------------------------------------------
+"$HERE/make-dirty" --out "$out/dirty" --port "$port" "$guest" ubuntu-data 2>&1 | tee "$out/logs/make-dirty.txt"
+dirty=$out/dirty/$guest.qcow2
+dirty_was=$(stat -c '%s %Y %i' "$dirty")
+IFS=$'\t' read -r _ _ uuid file token _ _ sha _ _ <"$out/dirty/targets.tsv"
+
+# --- 2. The hints, from a live dump in run mode ---------------------------------
+qemu-img create -q -f qcow2 -b "$dirty" -F qcow2 "$out/live.qcow2"
+bootopts=()
+if [[ $guest == uc24-fde ]]; then
+    cp -R "$out/dirty/tpm" "$out/live-tpm"
+    cp "$out/dirty/uefi-vars.fd" "$out/live-vars.fd"
+    bootopts=(--uefi-vars "$out/live-vars.fd" --tpm "$out/live-tpm")
+fi
+VM_IMAGE=$out/live.qcow2 VM_IMAGE_KEY=$vmdir/id_ed25519 vm_boot "$guest" "$port" "$out/logs/live" ${bootopts[@]+"${bootopts[@]}"} ||
+    die "$guest did not boot for the live dump"
+state=$(T=600 vm_ssh 'systemctl is-system-running --wait 2>/dev/null || true' </dev/null) || state=unknown
+echo "$PROG: live: booted: $state"
+vm_put "$holt" /root/bko-holt
+rc=0
+T=600 vm_ssh '/root/bko-holt dump' </dev/null >"$out/dump.json" 2>"$out/logs/live-dump.err" || rc=$?
+echo "$PROG: live: bko-holt dump: exit $rc, $(stat -c %s "$out/dump.json") bytes"
+[[ $rc == 0 ]] || { cat "$out/logs/live-dump.err" >&2; die "the live dump failed"; }
+vm_halt
+rm -rf "$out/live.qcow2" "$out/live-tpm" "$out/live-vars.fd"
+python3 -I - "$out/dump.json" >"$out/hints.tsv" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["storage"]["backup_sources"]:
+    m = s["mount"]
+    print("\t".join([s["path"], m["fstype"], m["device"], m["options"], " ".join(m.get("command") or []) or "-"]))
+PY
+echo "$PROG: the hints (path, type, device, options, command):"
+sed "s/^/$PROG:   /" "$out/hints.tsv"
+grep -q "/dev/disk/by-uuid/$uuid"$'\t' "$out/hints.tsv" || die "no hint names ubuntu-data's filesystem $uuid"
+
+# --- 3. The rescuer ---------------------------------------------------------------
+# boot_rescuer DISK LOGDIR: a throwaway rescuer with DISK as vdb.
+boot_rescuer() {
+    rm -f "$out/rescuer.qcow2"
+    qemu-img create -q -f qcow2 -b "$rescuer" -F qcow2 "$out/rescuer.qcow2"
+    VM_IMAGE=$out/rescuer.qcow2 VM_IMAGE_KEY=$rkey vm_boot debian13 "$port" "$2" --memory 3072 --disk "$1" ||
+        die "the rescuer did not boot"
+    vm_put "$holt" /root/bko-holt
+    if [[ $guest == uc24-fde ]]; then
+        T=300 vm_ssh '/root/bko-holt recovery-key-file /run/uc.key' <"$KEY" 2>&1 | sed 's/^/R7 recovery-key-file: /'
+    fi
+}
+# written OVERLAY: the bytes of the clusters OVERLAY itself holds.
+written() {
+    qemu-img map --output=json "$1" |
+        python3 -I -c 'import json, sys; print(sum(e["length"] for e in json.load(sys.stdin) if e.get("depth") == 0 and e.get("present", e.get("data"))))'
+}
+
+qemu-img create -q -f qcow2 -b "$dirty" -F qcow2 "$out/disk.qcow2"
+boot_rescuer "$out/disk.qcow2" "$out/logs/rescuer"
+vm_put "$HERE/uc-offline-guest.sh" /root/uc-offline-guest.sh
+vm_put "$out/hints.tsv" /root/hints.tsv 644
+grc=0
+T=900 vm_ssh "bash /root/uc-offline-guest.sh /root/hints.tsv $uuid $file $token $sha 2>&1" </dev/null >"$out/logs/guest.txt" || grc=$?
+cat "$out/logs/guest.txt"
+vm_halt
+fail=0
+[[ $grc == 0 ]] || { echo "$PROG: FAIL uc-offline-guest.sh exit $grc"; fail=1; }
+
+# --- 4. Nothing written -----------------------------------------------------------
+n=$(written "$out/disk.qcow2")
+echo "$PROG: the rescuer's overlay of the disk holds $n bytes of its own"
+[[ $n == 0 ]] || { echo "$PROG: FAIL something wrote to the disk"; fail=1; }
+"$HERE/make-dirty" --check "$out/dirty" --image "$out/disk.qcow2" 2>&1 | tee "$out/logs/check.txt" || { echo "$PROG: FAIL make-dirty --check"; fail=1; }
+
+# --- 5. Control: plain ro writes --------------------------------------------------
+qemu-img create -q -f qcow2 -b "$dirty" -F qcow2 "$out/control.qcow2"
+boot_rescuer "$out/control.qcow2" "$out/logs/control"
+open=""
+[[ $guest != uc24-fde ]] || open='p=$(blkid -t PARTLABEL=ubuntu-data -o device /dev/vdb*) && cryptsetup open --key-file /run/uc.key $p ubuntu-data && '
+got=$(T=300 vm_ssh "${open}udevadm settle && mkdir -p /mnt/pc && mount -t ext4 -o ro /dev/disk/by-uuid/$uuid /mnt/pc && cat /mnt/pc/$file && umount /mnt/pc" </dev/null) || got="(failed)"
+vm_halt
+n=$(written "$out/control.qcow2")
+echo "$PROG: control: plain ro read the token: $([[ $got == "$token" ]] && echo yes || echo no); its overlay holds $n bytes of its own"
+[[ $got == "$token" && $n != 0 ]] || { echo "$PROG: FAIL control: plain ro should read the token and write the disk"; fail=1; }
+
+[[ $(stat -c '%s %Y %i' "$dirty") == "$dirty_was" ]] || { echo "$PROG: FAIL the dirty overlay itself changed"; fail=1; }
+rm -f "$out/rescuer.qcow2" "$out/disk.qcow2" "$out/control.qcow2"
+[[ $fail == 0 ]] || die "$guest (logs in $out/logs; the dirty overlay is kept)"
+rm -rf "$out/dirty/$guest.qcow2" "$out/dirty/tpm" "$out/dirty/uefi-vars.fd"
+echo "$PROG: PASS: $guest"

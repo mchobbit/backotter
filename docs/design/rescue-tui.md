@@ -2083,6 +2083,12 @@ machine's backups hold their own (`layouts_since`, passed on by `stick
   `layouts_since_as_a_time` new), abi/check.sh ok, pty-test.py,
   demo-test.py and app-test.py 0 failed (`test_disks_unchecked` new),
   holt_schema.py 0 problems.  No screen golden changed.
+- The review (4edd89f8): `a_backup_at_layouts_since_itself_must_hold_its_own`
+  pins the default that a backup at `layouts_since` itself counts as
+  since, and one a second before falls back (cargo test 313 + 15 on
+  czerny); bko-holt now reads a null `layouts_since` as none, so such a
+  machine is no longer unreadable.  A stick from before this knows
+  nothing of the tag or the time: holt-json.md's open question 32.
 
 ## What the staging root changed
 

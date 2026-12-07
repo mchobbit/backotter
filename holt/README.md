@@ -19,7 +19,10 @@ Haiku; Redox and Sculpt OS from Linux):
   mounting it, for bko-rescue (`src/stick.rs`, `src/fatfs.rs`;
   docs/design/holt-json.md, "bko-holt-stick").  Each machine's row says
   whether its system.json carries the disk layout (`layout`: present,
-  left out and why, or none; open question 18).
+  left out and why, or none; open question 18), and since when its
+  backups hold their own (`layouts_since`, a UTC time or null; open
+  question 22).  `image.holt_features` is the marker's copy of bko-holt's
+  api `features` (open question 21).
 - `bko-holt stick --copy INSTALL_ID OUT --json` reads it the same way (that
   machine's system.json only) and writes its disk layout to a new private
   file OUT for `load`: the `bko-holt dump` its system.json carries as
@@ -29,7 +32,9 @@ Haiku; Redox and Sculpt OS from Linux):
   (`dump_schemas`), which an image build copies into the stick's marker.
   `stick::schema_warnings` is the backup tool's write-time check against
   that marker: system.json's schema and its layout's (holt-json.md, open
-  question 11).  `stick::room_check` is its room half: a system.json over
+  question 11), and `snapshot_layout_missing` when the marker's
+  `holt_features` lacks `snapshot_layout` or names none (open question
+  21).  `stick::room_check` is its room half: a system.json over
   `SYSTEM_MAX` (64 MiB), or one the partition can't take, is refused, and
   one that leaves no room for the machine's restore logs warns (open
   question 13; stick-config.md, "Room on the partition").

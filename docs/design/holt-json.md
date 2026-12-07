@@ -1036,7 +1036,8 @@ only when it is a UUID), a string field over 4 KiB
   time of the machine's first snapshot that held its own system.json
   (stick-config.md's "system.json"), as `YYYY-MM-DDTHH:MM:SSZ` (UTC,
   whole seconds; `stick.rs`'s `is_utc_stamp`).  Null when system.json has
-  none (every machine until the backup tool writes it).  Any other value
+  none (every machine until the backup tool writes it); a null there is
+  read as none (the writer leaves the key out).  Any other value
   makes the row `unreadable` ("its layouts_since isn't a time in UTC"),
   and the member null: bko-rescue would otherwise take a backup that
   holds no layout for one from before.  A row from a bko-holt before this
@@ -3735,7 +3736,8 @@ read-back failed", says exactly what it must do.
 - **`layouts_since` (22):** each `stick --json` machine row has it
   (`stick.rs`'s `LAYOUTS_SINCE_KEY`): system.json's `layouts_since` when it
   is `YYYY-MM-DDTHH:MM:SSZ` (`is_utc_stamp`: a real UTC day from 1970,
-  whole seconds), null when there is none.  Any other value makes the row
+  whole seconds), null when there is none (since the review, a null in
+  system.json too).  Any other value makes the row
   `unreadable` ("its layouts_since isn't a time in UTC
   (YYYY-MM-DDTHH:MM:SSZ)") and the member null: a value bko-rescue
   couldn't compare would turn a failed backup into one "from before".
@@ -3832,6 +3834,65 @@ read-back failed", says exactly what it must do.
     reports.  Left as they are.
   - Open question 28 (new): Snapshot's focus on an unchecked newest
     backup.
+
+### What the review of open questions 21 and 22 changed
+
+Fixed 2026-12-07, after two reviews of 26a79e4a and 1544ad8e (4edd89f8,
+"holt, stick, rescue: review fixes for oq21-22"):
+
+- **A null `layouts_since`:** bko-holt reads it as absent, so the row is
+  `ok` and its member null.  It made the whole machine `unreadable`
+  before, and a backup tool writing null for "not yet" would have hidden
+  every machine on the stick.  It says no more than no key would.
+  stick-config.md says the tool leaves the key out.
+- **A lost `layouts-since` state file** (stick-config.md, "A snapshot
+  whose read-back failed", step 4): the file is part of the backed-up
+  system, so a restore or a reinstall can take it back or remove it.
+  The spec now has the tool take the earliest time it can find for the
+  same `repository_id` (its state, the stick's copy, else the newest
+  snapshot's own system.json) before it sets a new one.  So it never
+  moves later.  Spec only: it waits for the backup tool.
+- **The boot check's detail:** boot-test.py keeps 400 characters of
+  each check's detail, not 200.  With today's 10 features the
+  `holt-features` detail is 272, and a FAIL now shows both lists whole.
+  `test_holt_features_detail_is_kept_whole` checks bko-holt's
+  `FEATURES` against the cut.
+- **Two defaults now tested:** a snapshot exactly at `layouts_since`
+  counts as since, and one second later falls back
+  (`a_backup_at_layouts_since_itself_must_hold_its_own`).  An empty
+  marker list against an empty bko-holt list passes, and against a
+  bko-holt that names some fails (`test_holt_features_every_platform`).
+- **holt/README.md** names `image.holt_features`, the rows'
+  `layouts_since` and `snapshot_layout_missing`.
+- **Declined:**
+  - The `holt-features` check passes when the marker can't be read
+    ("marker none").  The `marker` check in the same boot test fails
+    then, so the run fails anyway.  Changing the typed line on all 7
+    platforms would need a real-image run.
+  - Every stick with no `holt_features` key gets `snapshot_layout_missing`,
+    though images built from 134286f on do have `snapshot_layout`.  This
+    is the approved text, the words say "may", and the next image round
+    ends it.
+  - In a `schema_unknown` row, a bad `layouts_since` makes it
+    `unreadable`, and the "write a newer image" advice is lost.  The
+    oversized fields and sections do the same.  Schema 2 can relax it.
+- **New:** open question 32, a stick that knows nothing of
+  `bko-unchecked` or `layouts_since`.  (Open questions 29 to 31 are
+  named by another session's work not yet committed.)
+- **Tested:**
+  - holt's gate on cinqcent (holt-test.sh from a private tree of
+    bbe7d882 plus these files, under `cmp-run.sh --reserve 2 4`, WEAR_TAG
+    `oq2122rev:holt`): cargo-test 0 (1314 passed, 0 failed, 6 ignored),
+    golden-plans 0 (122 plans of 107 dumps, 0 differ, 0 break an
+    invariant), redact-corpus 0.  redact-raw skipped (no raw dumps).
+  - bko-rescue on czerny (Rust 1.85.1): cargo build without warnings,
+    cargo test 313 + 15 passed, abi/check.sh ok (54 facts, 10 symbols),
+    pty-test.py, demo-test.py and app-test.py 0 failed, holt_schema.py
+    over the scenarios 459 checked, 0 problems.
+  - On the Mac: test_marker.py, test_img.py and test_boot_console.py,
+    196 tests OK (18 skipped).
+- **Not run:** a real image boot (none rebuilt).  The next image round
+  takes boot-test.py's new cut with it.
 
 ### What the review of open questions 18 and 19 changed
 
@@ -4248,7 +4309,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     is copied off.  Or keep today's build: the new pair always stays, the
     others go by stamp.
 21. **A stick whose bko-holt restores system.json** (from open question
-    15's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, 26a79e4a: "What open questions 21 and 22 built").  load leaves `/.bko-holt/system.json` out of every
+    15's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, 26a79e4a, review fixes 4edd89f8: "What open questions 21 and 22 built", "What the review of open questions 21 and 22 changed").  load leaves `/.bko-holt/system.json` out of every
     restore since 134286f, but an image built before it doesn't: restoring
     a backup the backup tool made (every snapshot holds the file) onto
     such a stick brings back `/.bko-holt/system.json` and `/.bko-holt` on
@@ -4260,7 +4321,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     `snapshot_layout`, as it does for `dump_schemas`.  Or nothing: the
     files are small and hold no secret, and judge-like checks see them.
 22. **A snapshot whose read-back failed** (from open question 15's
-    review; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07 as far as it can be before the backup tool, 26a79e4a: "What open questions 21 and 22 built").  The backup tool's read-backs (`snapshot-layout`, then
+    review; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07 as far as it can be before the backup tool, 26a79e4a, review fixes 4edd89f8: "What open questions 21 and 22 built", "What the review of open questions 21 and 22 changed").  The backup tool's read-backs (`snapshot-layout`, then
     `luks-headers`) make a failure "a failed backup of that machine", but
     the snapshot stays in the repository, and bko-rescue's Snapshot screen
     lists it like any other.  If the staging failed, it holds no
@@ -4368,3 +4429,22 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     backup not tagged `bko-unchecked` (the newest when every one is); the
     unchecked ones stay listed and can be chosen.  Or keep today's build:
     the newest, marked.
+32. **A stick that knows nothing of `bko-unchecked` or `layouts_since`**
+    (from the review of open questions 21 and 22, 2026-12-07; open).
+    Open question 21's write-time check asks only whether the stick's
+    bko-holt has `snapshot_layout`.  Every image built from 134286f up
+    to 26a79e4a has it, but not open question 22: round-20261206 and the
+    mybig512 rescue disk among them.  On such a stick, bko-rescue doesn't
+    know the tag, and bko-holt drops `layouts_since`.  So a failed backup
+    that holds no system.json is planned from the stick's copy (another
+    backup's layout), with no warning at write time or at restore time.
+    That is the hole open question 22 closes, open again on those
+    sticks.  *Recommended:* bko-holt's api gets a feature
+    `layouts_since` (bko-holt passes the time on), the marker carries it
+    in `holt_features` as it does today, and `schema_warnings` warns
+    `layouts_since_missing` when a stick's list lacks it ("write a newer
+    image to this stick").  bko-rescue's tag check isn't in the marker,
+    so each image round builds rescue-bin and holt-bin from the same
+    commit (or rescue-bin from a later one), and its checks say so.  Or
+    nothing: the backup tool says the read-back failed at backup time,
+    and Disks says when the stick's copy was written.

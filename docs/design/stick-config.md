@@ -356,7 +356,8 @@ chosen (restic or borg).
   own system.json: the `time` the archiver recorded for the first snapshot
   whose `snapshot-layout` read-back passed ("Which copy wins", step 3), in
   UTC, whole seconds rounded down, `YYYY-MM-DDTHH:MM:SSZ` (holt-json.md's
-  open question 22).  Absent until there is one.  bko-rescue takes a
+  open question 22).  Absent until there is one: the tool leaves the key
+  out (bko-holt reads a null as absent).  bko-rescue takes a
   backup at or after it that holds no system.json for a failed one, never
   for one from before (below, "A snapshot whose read-back failed").
   `stick --json` passes it on in the machine's row; any other value makes
@@ -714,7 +715,18 @@ What the backup tool must do (not built: it comes with the backup tool):
    system.json after (the stick's copy and the backup's own), never
    moved.  It belongs to the repository: a machine moved to another
    repository (another `repository_id`) gets it again from that
-   repository's first such snapshot.  The snapshot's time is the
+   repository's first such snapshot.  The state file is part of the
+   system the tool backs up, so a restore or a reinstall can take it
+   back or remove it (review of open question 22).  So before it writes
+   a system.json, the tool takes the earliest `layouts_since` it can find
+   for the same `repository_id`: its state file's (kept with the
+   `repository_id` it is for), the stick's copy's, and, when neither has
+   one, the newest own system.json among the machine's snapshots (read
+   by `snapshot-layout`).  It sets a new time only when none has one,
+   and keeps the earliest in its state.  Otherwise a lost state file
+   would move `layouts_since` later, and a failed backup between the two
+   times whose tag (step 1) failed too would look older.  The snapshot's
+   time is the
    machine's clock: a clock set back after it can make a later failed
    backup look older, which the tag (step 1) still catches.
 
@@ -1069,7 +1081,10 @@ feature means the stick can't import the pool at all.
   use are older: their next build gets it.
 - "A snapshot whose read-back failed" on the restore side (holt-json.md's
   open question 22): `stick --json`'s `layouts_since`, and bko-rescue's
-  mark on Snapshot and its problem screen for such a backup.
+  mark on Snapshot and its problem screen for such a backup.  Its review
+  (4edd89f8): a null `layouts_since` is read as absent; a lost state
+  file never moves it later (step 4).  A stick built before open
+  question 22 knows nothing of either: holt-json.md's open question 32.
 - Not built: the backup tool's stick module (and so no system.json carries a
   `layout` yet), its keeping of the LUKS2 headers in the snapshot (steps
   1 to 4 above, step 2's staging as stage-backup.sh does it), its

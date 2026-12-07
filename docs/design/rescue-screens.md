@@ -800,7 +800,7 @@ identity come chosen and say so.
   │  ┌────────────────────────────────────────────────────────────────────┐  │
   │  │ (*) CT1000P3PSSD8           1.00 TB  serial 2318E6F3A9C1           │  │
   │  │       blank: nothing on it                                         │  │
-  │  │       500 GB bigger: left free, or / grows to fill it (you choose) │  │
+  │  │       500 GB bigger: left free, or / grows (you choose)            │  │
   │  │ ( ) KINGSTON SA400S37480G    480 GB  serial 50026B7782A1F3C4       │  │
   │  │       has data: 1 partition, ext4 "photos", 312 GB used            │  │
   │  │       20 GB smaller: / would shrink from 465 GB to 445 GB          │  │
@@ -847,7 +847,8 @@ identity come chosen and say so.
   limit (decided 2026-11-24).  Its row says the extra is left free or /
   grows, and taking it opens "This disk is much bigger" (below), where
   keeping the old sizes is chosen at first.  (A shrink chosen for another
-  disk can still grow it: see "This disk is a little smaller".)
+  disk no longer grows it: each disk gets its own `--fit SRC=PCT`, since
+  RT10n.)
 - Enter or OK goes back to the overview, which runs `plan --json` with the
   new `--map`.  Back goes to the overview with nothing changed.
 
@@ -961,20 +962,21 @@ Old disk 1 put on the CT1000P3PSSD8, 500 GB bigger.
  Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back
 ```
 
-- Until that option exists, the list row says "500 GB bigger: left free"
-  only.
+- The list row says "500 GB bigger: left free, or / grows (you choose)"
+  when bko-holt's `sizes[].grow` says it can grow, else "500 GB bigger:
+  left free" only.
 - Keeping the old sizes is chosen at first, as bko-holt does without a
   flag: nothing is lost either way, and space left free can be used
   later.  Enter alone keeps them.
-- Growing has no upper limit (decided 2026-11-24).  bko-holt can't do it
-  yet: `--fit-largest` grows by at most its percentage, and 50 % at most,
-  so 465 GB would reach 697 GB.  The grow row waits for a grow-to-fill
-  option ("What the screens need from bko-holt"); until then it isn't
-  shown, and the body says the extra stays free.
-- Grow keeps the mapping with that option; Review says "/ grows from
-  465 GB to 965 GB, to fill the disk, as you chose".
-- When bko-holt can't grow the layout (fit's notes give the reason: a ZFS
-  pool, another system's layout, an MBR entry's limit), the grow row isn't
+- Growing has no upper limit (decided 2026-11-24): `--fit SRC=fill`
+  (built RT10n, 2026-12-07).  The new size is `sizes[].grow.to_bytes`.
+- Grow runs a second `plan --json` with `--fit SRC=fill` and keeps the
+  mapping with it; Review says "/ grows from 465 GB to 965 GB, to fill
+  the disk, as you chose".  The second plan runs only when Grow is
+  chosen; if it refuses, the grow row goes, the body says why, and the
+  screen is shown again.
+- When bko-holt can't grow the layout (`sizes[].grow.why`: a ZFS pool,
+  another system's layout, an MBR entry's limit), the grow row isn't
   there and the body gives the reason in words.
 - A disk 10 % bigger or less gets the offer instead, worded for growing.
 - OK takes the choice and goes back to the overview, as Enter on the disk
@@ -1190,8 +1192,7 @@ confirmation before anything is written.
   its line and blocks < Restore >; Enter on that line opens its help screen.
 - The erase list scrolls when there are more disks than fit.  "Changes:"
   lists, one per line, what differs from the old machine: a partition that
-  shrinks or grows on any disk (from fit's notes, since `--fit-largest`
-  applies to every mapped disk), a filesystem made as another type, a new
+  shrinks or grows on any disk (from the plan's `fit`), a filesystem made as another type, a new
   passphrase.  The fullest case is drawn below.  A shrink of more than
   10 %, chosen on the decision screen, says so: "/ shrinks by 38.7 %, from
   465 GB to 285 GB, as you chose", and a disk it grows says by how much.
@@ -1261,7 +1262,7 @@ bko-holt load /run/bko-rescue/layout.json
   --erase /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL
   --key-file cryptroot=/run/bko-rescue/k/0
   --key-file cryptsrv=/run/bko-rescue/k/0
-  [--fit-largest PCT] [--reformat MOUNT=TYPE ...] [--removable --no-nvram]
+  [--fit SRC=PCT|SRC=fill ...] [--reformat MOUNT=TYPE ...] [--removable --no-nvram]
   --json
 ```
 
@@ -1621,22 +1622,19 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
 
 - Focus starts on < Another disk >: a fix is never the default.
 - Fed by the `too_small` refusal (how much smaller), and by a second
-  `plan --json` with `--fit-largest PCT`, PCT being the smallest whole
+  `plan --json` with `--fit SRC=PCT`, PCT being the smallest whole
   percentage that fits (here 5; the partition shrinks by 4.3 %).  Its
   notes give the new sizes and its problems say whether the files fit.
 - The offer is made up to 10 %, when the data fits (decided 2026-11-24).
   Beyond 10 % the decision screen below is shown instead, when the data
   fits with the margin.  When it doesn't fit, the disk can't be chosen,
-  however small the shrink ("Too small for the data").  bko-holt's own
-  limit of 50 % (`FIT_MAX`, `load/mod.rs`) is a code limit, not a safety
-  rule: a shrink beyond it waits for bko-holt ("What the screens need
-  from bko-holt").  When bko-holt can't fit the layout at all (fit's
+  however small the shrink ("Too small for the data").  `--fit` takes up
+  to 99 % (`FIT_PCT_MAX`, `load/mod.rs`, since RT10n), so the data
+  decides.  When bko-holt can't fit the layout at all (fit's
   notes give the reason, for the layouts it doesn't resize), there's no
   shrink button, and the text gives that reason in words.
-- `--fit-largest` applies to every mapped disk: on another disk a little
-  bigger, its largest partition would grow by up to the same percentage.
-  The screen adds a line when that happens ("On CT1000P3PSSD8, / grows
-  from 465 GB to 488 GB"), and Review lists it under "Changes:".
+- `--fit SRC=PCT` fits that disk only, so no other disk grows with it
+  (before RT10n, `--fit-largest` grew the others and the screen said so).
 - < Shrink the system partition > keeps the mapping with the flag; Review
   then says "/ (the system partition) shrinks from 465 GB to 445 GB".  The
   grow offer for a disk a little bigger is the same screen, worded "This
@@ -1684,18 +1682,15 @@ system partition would lose 38.7 %, more than the offer's 10 %, and the
   is no upper limit on the percentage: the data decides.  A disk the data
   wouldn't fit never gets this screen ("Too small for the data").
 - Fed as the offer is: `too_small`, then `plan --json` with
-  `--fit-largest 39`, the smallest whole percentage that fits.
-- `--fit-largest` applies to every mapped disk, so a disk a little bigger
-  elsewhere would grow by up to 39 %: the body adds that line, as the
-  offer does.
+  `--fit SRC=39`, the smallest whole percentage that fits.
 - Shrink keeps the mapping with the flag; Review says "/ shrinks by
   38.7 %, from 465 GB to 285 GB, as you chose".  Choose another disk,
   Back and Esc go to the disk's list.
-- Until bko-holt shrinks by more than 50 % (`FIT_MAX`, a code limit, not
-  the rule), a shrink beyond that whose data fits can't be planned yet:
-  the row says "much smaller", and this screen still states the sizes
-  and the space used, says bko-holt can't shrink this far yet, and has
-  only the Choose another disk row.
+- A shrink of 51 to 99 % whose data fits gets this screen like any other
+  (since RT10n).  Only past 99 % (`beyond_limit`, a shrink the data would
+  allow but `--fit` can't take) does the row say "much smaller", and this
+  screen states the sizes and the space used, says the disk can't be
+  used, and has only the Choose another disk row.
 
 ### A stage's command failed
 
@@ -2244,6 +2239,8 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      rustic-bko under `TZ=UTC0`; only the test rigs do.
 8. **A disk of another size** (decided 2026-11-24; "One disk", "Too
    small for the data", "A much bigger disk: keep or grow"):
+   - Built at RT10n (2026-12-07), the first three below: `--fit
+     SRC=PCT|fill`, per disk, 1 to 99 or no cap, and `sizes[].grow`.
    - Growing beyond 50 %.  `--fit-largest` takes 1 to 50 (`FIT_MAX` in
      `load/mod.rs`, checked when the option is read), and fit grows the
      largest partition by at most that share of it (`cap` in `fit.rs`),
@@ -2290,7 +2287,8 @@ Answered on 2026-11-24:
   margin, it is the user's decision on its own screen ("A bigger
   difference: the user decides"), never a default; when the data doesn't
   fit, the disk is refused with the figures ("Too small for the data").
-  bko-holt's 50 % is a code limit, not a safety rule.  This replaces the
+  bko-holt's 50 % was a code limit, not a safety rule (`--fit` takes 99
+  since RT10n).  This replaces the
   earlier rule that over 50 % is refused.
 - **5. The stick's keyboard default.**  US English.  bko-holt's dump
   records the machine's layout, and the stick offers it before the first

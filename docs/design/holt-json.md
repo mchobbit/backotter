@@ -80,6 +80,9 @@ at d001100 plus the uncommitted tree, read 2026-11-24.  "The screens" is
   times (J15).  The two sections are built (RT10l, 2026-12-07: "What
   RT10l built"), and the mount sizes and pool figures (RT10m, 2026-12-07:
   "What RT10m built").
+- **Disks of another size:** `--fit SRC=PCT|fill` per disk, up to 99 %
+  or no cap, and `sizes[].grow` are built (RT10n, 2026-12-07: "What
+  RT10n built").
 - **Size:** RT10's core (RT10a-RT10j) is ~8 d est., against the 3-4 d
   `rescue-tui.md` counted; with D11's `stick --json`, the dump's new
   sections, per-disk fit, the `open` stage and the recovery-words command
@@ -794,7 +797,9 @@ Field by field:
 - `fit`: with `--fit-largest` or `--fit` (J16), per disk what
   `Fit::report` prints, structured: disk, target, old and new size,
   partition, old and new sectors, moved partitions, and the data-fit
-  figures.  Review's "Changes:" lines come from here.
+  figures.  `pct` is the disk's percentage, or `"fill"`; `flag` is the
+  flag that fitted it (`--fit-largest 10`, `--fit vda=60`, `--fit
+  vda=fill`).  Review's "Changes:" lines come from here.
 - `problems`, `notes`: below ("Codes").
 - `stages`: what the writing stages would run, in order, from
   `Built.stages`.  Each command's `kind`: `run` (argv, env, optional
@@ -1492,7 +1497,7 @@ lists every one.
 | `not_blank` | target.rs `check_target` | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |
 | `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first (Try again offers it) |
-| `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage) | `disk`, `target`, `partition`, `bytes` | the same `--fit-largest` as before, or `--erase` to start again |
+| `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage, or with `fill`) | `disk`, `target`, `partition`, `bytes`, `flag` (the flag that wrote it: from the record's `fit` line, else every form that gives that table, `--fit-largest 8 or --fit vda=8`) | the same fit as before, or `--erase` to start again |
 | `erase_not_target` | target.rs `map_disks` | `target` | internal |
 | `duplicate_vg` | target.rs `map_disks` | `vg`, `dev`, `disks` | disconnect that disk, or the shell |
 | `target_bystander` | target.rs `map_disks`: `--map SRC=DST` with DST a disk `--exclude-disk` names or `--only-disk` doesn't (a bystander, never a target) | `disk`, `target`, `flag` (`--exclude-disk` or `--only-disk`) | another disk, or other flags |
@@ -1591,7 +1596,7 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 
 | Field | Meaning |
 |---|---|
-| `verdict` | `same`; `smaller_slack` (only unused space is lost: `--fit-largest 1` suffices, no partition changes); `smaller` (the largest partition shrinks, data fits); `bigger` (the extra stays free without a flag); `data_wont_fit`; `cant_resize` (fit can't change this layout: `reason` and `why` say, from `fit_refused`'s); `beyond_limit` (fits by the data, but the percentage is over what the flag takes: `FIT_MAX`, 50, until RT10n's `--fit` takes 99) |
+| `verdict` | `same`; `smaller_slack` (only unused space is lost: `--fit-largest 1` suffices, no partition changes); `smaller` (the largest partition shrinks, data fits); `bigger` (the extra stays free without a flag); `data_wont_fit`; `cant_resize` (fit can't change this layout: `reason` and `why` say, from `fit_refused`'s); `beyond_limit` (fits by the data, but the shrink is over 99 %, what `--fit` takes: `FIT_PCT_MAX`.  Since RT10n a shrink over 50 % is `smaller`, with `fit_pct` 51 to 99) |
 | `fit_pct` | the smallest whole percentage `--fit-largest` (or `--fit SRC=PCT`) that makes the fit succeed, for a smaller disk; for a bigger one, the percentage that would use the whole extra; null where none does |
 | `change_pct` | how much the largest partition changes, as a percentage of its size (one decimal): the figure the screens show ("/ by 4.3 %") and compare with 10 % |
 | `partition`, `mount` | the largest partition and what's mounted on it (or on the file system inside it) |
@@ -1602,12 +1607,12 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 | `most_bytes` | the most the file system could get on this disk: the disk less the other partitions as they are, rounded down to fit's MiB, less what its container takes (LUKS header, LVM metadata) |
 | `data_fits` | fit's own data test (the `data_fits` fit::one calls) on the shrink this disk needs, whatever the percentage: so `beyond_limit` has it true and `data_wont_fit` false.  Null when fit has no usage (`reason` `no_usage`).  A unit test holds it equal to `needed_bytes <= most_bytes` over the corpus |
 | `reason` | for `cant_resize` and `data_wont_fit`, `fit_refused`'s reason code (or `data`), else null |
-| `grow` | for a bigger disk: `{"to_bytes": …, "possible": true}` with `--fit SRC=fill` (J16), or `possible: false` and `why` (ZFS, another family, an MBR entry's reach) |
+| `grow` | for a bigger disk, `{"possible", "to_bytes", "why"}`: `possible` true and `to_bytes` the largest partition's size with `--fit SRC=fill` (J16), or `possible` false and `why`, fit's sentence (ZFS, another family, an MBR entry's reach, no room past a whole MiB).  Null for any other disk (built RT10n) |
 | `why` | a sentence, bko-holt's, for `cant_resize`, `data_wont_fit` and `beyond_limit` |
 
 - Worked out by calling `fit::one` (private today: made `pub(crate)`)
-  for the single pair at increasing percentages, 1 to `FIT_MAX` (50; 99
-  after RT10n), not `fit::fit`, which clones the whole dump per call.  It
+  for the single pair at increasing percentages, 1 to `FIT_PCT_MAX` (99,
+  since RT10n: `fit::one_by` with `By::Pct`), not `fit::fit`, which clones the whole dump per call.  It
   is a pure function of the dump and a size, so the figures are fit's own
   and the plan that follows agrees.  `most_bytes` and `margin_bytes` need
   fit to return figures it computes and drops today (`DataFit` has `used`,
@@ -1639,6 +1644,7 @@ fit's own (one rule, fit's, so the stick never does its own sums):
   be recognised.  `wrote` learns the per-disk percentage, `fill`, and 1 to
   99, and the partition record (`table_record_text`) names the flag that
   wrote it, so a resume passes the same one.
+- Built (RT10n, ef6b1f6d: "What RT10n built").
 
 ## Stopping, resuming, the copy marks and the erase gate
 
@@ -2180,7 +2186,7 @@ need; `compact()` gives one line per event.
 | RT10k | `stick --json` (D11) | stick.rs, main.rs | fake config partitions; one image boot-test | 1 d | RT10a; the TOML question |
 | RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78, review fixes d7bffdb1: "What RT10l built", "What the review of RT10l changed") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
 | RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them (built e1e32776, review fixes 2d497576: "What RT10m built") | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
-| RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
+| RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section (built ef6b1f6d: "What RT10n built") | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
 | RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
 | RT10p | `recovery-words OUT --json` (J21) | recovery.rs, recoverycmd.rs, main.rs | unit tests on recovery.rs's vectors; NO_COMMIT | 0.5 d | RT10a; J21; needed by RT11's Repository screen |
 | | *All of RT10 ≈ 16 d* | | | | |
@@ -4491,6 +4497,61 @@ stays 1: new keys only.
   document's `largest.used_bytes`: freebsd15, omnios60, openbsd8,
   dragonfly6 with figures, omnios60-mirror none), judge-test.py
   `PoolFigures.test_source_from_before_rt10m`.
+
+### What RT10n built
+
+Built 2026-12-07 (ef6b1f6d).  J16 as recommended: a new `--fit
+SRC=PCT|fill`, `--fit-largest` unchanged, so text-mode plans don't change
+(0 golden plans differ).
+
+- **The flag** (load/mod.rs): `--fit SRC=PCT`, PCT 1 to 99 with an
+  optional `%` (`FIT_PCT_MAX`), or `--fit SRC=fill`, once per source disk.
+  `Opts::fit_by` gives a disk its own `--fit`, else `--fit-largest`'s.
+  Defaults chosen here: the two flags may be given together, a disk's own
+  `--fit` winning; an SRC that isn't a disk of the layout is refused
+  (`fit_refused`, reason `other`); `--fit` with `--reformat` is refused as
+  `--fit-largest` is; SteamOS refuses `--fit` as it refuses
+  `--fit-largest`; KDE Linux's problem names the flag given.
+- **fit.rs:** a `By` (`Largest(pct)`, `Pct(pct)`, `Fill`) goes with each
+  pair (`fit_each`).  `Fill` has no cap: a bigger disk's room all goes to
+  the largest partition (an MBR's reach still limits it), and a smaller
+  disk shrinks as far as the data test lets it.  An LV that gives up
+  extents has no cap either.  Problems and notes name the disk's flag
+  (`By::relabel`); `--fit-largest`'s texts are as they were.
+- **`wrote`** tries `Pct` 1 to 99, then `Fill`, and says which (`By`);
+  sizes that come out the same are tried once.  The partition record
+  gains a `fit FLAG` line per fitted disk; `load_wrote` compares the
+  record without it, and `fitted_already` names it (`flag`).  A table
+  written at 51 to 99 %, with `fill` or with one disk's own percentage is
+  recognised (status.rs's `a_fitted_table_needs_the_same_flag_again`).
+- **The verdicts:** a smaller disk's `fit_pct` is searched 1 to 99, so a
+  shrink of 51 to 99 % is `smaller`; `beyond_limit` is only past 99 %.
+  A bigger disk gets `grow` (above) from a `Fill` trial.
+- **bko-rescue:** `holt_args::Load.fit` is per disk (`--fit sda=5`,
+  `--fit sda=fill`), and a fix fits only that disk, so the "grows
+  elsewhere" line is gone.  The much bigger screen offers "Grow / to N, to
+  fill the disk" where `grow.possible`; the second plan with `--fit
+  SRC=fill` runs only when that row is chosen, and if it's refused the row
+  goes and the screen says why.  Review: "/ grows from X to Y, to fill the
+  disk, as you chose."  `BEYOND_LIMIT` now says 99 %.
+- **Tests:** fit's `fill_and_a_disks_own_percentage`,
+  `a_table_fitted_by_fit_is_recognised` (70 %, fill, 99 %, 60 %),
+  `the_verdict_says_how_far_fill_grows`; status.rs's fitted-table test at
+  8, 51, 99 % and fill, and the record's flag; plan_json's past-half
+  verdict.  bko-rescue's `the_crucial_grown_to_fill_then_review_says_so`
+  and the sizes test's past-half decide screen (goldens
+  `app-decide-past-half`, `app-review-grow`; `app-beyond-limit` dropped).
+  The fixtures (make-disk-fixtures.py) and holt_schema.py's `grow`.
+  HoltTest1 gains `HT_FIT=fill` with `HT_VARIANT=bigger`: load gets
+  `--fit SRC=fill` per disk and judge.py no `--fit-pct`.
+- **Waits for a release round:** bko-rescue now passes `--fit`, which the
+  shipped bko-holt lacks, so holt-bin and rescue-bin go out together.
+- **Run 2026-12-07:** holt's gate on Chopin (1308 unit tests pass, 122
+  golden plans of 107 dumps, 0 differ); bko-rescue on Czerny (build with
+  no warnings, cargo test, abi/check.sh, pty-, demo- and app-test.py, the
+  schema check over 500 scenario files); HoltTest1 `HT_VARIANT=bigger
+  HT_FIT=fill` on Chopin, `debian13` and `rocky10-lvm`, PASS.  Not run:
+  the BSD and offline drivers (fit is Linux only), HoltTest2.
 
 ## Decisions
 

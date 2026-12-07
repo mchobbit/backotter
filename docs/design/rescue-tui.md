@@ -1528,11 +1528,15 @@ mount that refuses every mount).
     says how it carries the dump: bko-holt then refuses it
     (`layout_refused`), and Disks shows that as its problem (gone with
     "What stick --copy changed": a system.json carries it as `layout`).
-  - The size line (J5): `plan::OFFER_PCT`, 10.  `--fit-largest` is the
-    largest percentage agreed for any disk (it applies to every disk);
-    Review's "as you chose" marks a decided shrink.  Grow to fill isn't
-    offered (RT10n): the much bigger screen keeps the old sizes and says
-    so (open question 16: shown every time, as drawn).
+  - The size line (J5): `plan::OFFER_PCT`, 10.  Each disk agreed gets its
+    own `--fit SRC=PCT` (since RT10n, 2026-12-07; before it one
+    `--fit-largest`, the largest percentage, applied to every disk);
+    Review's "as you chose" marks a decided shrink.  The much bigger
+    screen keeps the old sizes at first and offers "Grow / to N, to fill
+    the disk" where `sizes[].grow` says it can (`--fit SRC=fill`, run as
+    a second plan only when chosen); Review says "/ grows from X to Y, to
+    fill the disk, as you chose" (open question 16: shown every time, as
+    drawn).
   - A disk a little bigger: the offer has < Keep the old sizes > beside
     < Grow the system partition >, the focus on Keep (the mock's offer
     worded for growing had no way to take the disk as it is), and no <

@@ -687,10 +687,19 @@ impl Sys {
     /// test of `path.exists()` first: that stat would hang on such a mount
     /// with no time limit, and df fails on a missing path anyway.  The
     /// BSDs' and illumos' dumps ask it for every mount (RT10m), on any
-    /// build, so their tests answer through the runner too.
+    /// build, so their tests answer through the runner too.  A df that
+    /// gets no answer within the limit is said, as statvfs's is: the dump
+    /// then took that long, and the mount has no figures.
     pub fn df_usage(&self, abs: &str) -> Option<(u64, u64, u64)> {
         let path = self.p(abs);
-        let out = self.run("df", &["-Pk", path.to_str()?])?;
+        let start = Instant::now();
+        let Some(out) = self.run("df", &["-Pk", path.to_str()?]) else {
+            let limit = self.runner.time_limit();
+            if start.elapsed() >= limit {
+                self.warn(format!("{abs}: no answer from df in {} s (a hung NFS or FUSE mount?); its usage is left out", limit.as_secs()));
+            }
+            return None;
+        };
         parse_df_pk(&out)
     }
 }
@@ -1631,6 +1640,30 @@ mod tests {
         assert_eq!(
             rooted.df_usage("/mnt/data"),
             Some((1_024_000, 614_400, 512_000))
+        );
+        // A df that failed at once isn't a hung mount: no warning.
+        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    }
+
+    /// A df that outlasts the runner's time limit: no usage, and the dump
+    /// says which mount didn't answer.
+    #[test]
+    fn df_usage_says_a_hung_mount() {
+        struct Hung;
+        impl Runner for Hung {
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                std::thread::sleep(Duration::from_millis(30));
+                None
+            }
+            fn time_limit(&self) -> Duration {
+                Duration::from_millis(10)
+            }
+        }
+        let s = Sys::new("/", Box::new(Hung), false);
+        assert_eq!(s.df_usage("/net/nfs"), None);
+        assert_eq!(
+            s.warnings(),
+            ["/net/nfs: no answer from df in 0 s (a hung NFS or FUSE mount?); its usage is left out"]
         );
     }
 

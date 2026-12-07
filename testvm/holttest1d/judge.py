@@ -277,7 +277,10 @@ def nvram_kept(d):
 
 
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.
-NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$"]
+# An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
+# bko-holt lacks it; properties.size, compared, says the same.
+NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$",
+              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$"]
 
 # Paths (relative to /) load's boot stage writes, and the kinds of difference
 # each may show.  Anything else that differs is the restore's fault.

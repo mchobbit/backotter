@@ -665,6 +665,66 @@ fn corpus_size_verdicts_are_fits() {
 /// `bigger` bigger, as fit doesn't change these tables.  The corpus dumps
 /// are from before RT10m, so the figures are put in here as a new dump
 /// would have them.
+/// Gives V (a corpus dump from before RT10m) the figures an RT10m dump has:
+/// each mount with a device of its own 1, 2, 3 ... million bytes in use,
+/// by its place in the list; each pool 7 million allocated.
+fn with_figures(v: &mut Value) {
+    let mounts = v.at_mut(&["storage", "mounts"]).and_then(Value::as_array_mut).unwrap();
+    for (i, m) in mounts.iter_mut().enumerate() {
+        if m.get_str("device").is_some() {
+            m.put("size_bytes", 9_000_000_000u64);
+            m.put("used_bytes", (i as u64 + 1) * 1_000_000);
+            m.put("available_bytes", 1_000_000u64);
+        }
+    }
+    if let Some(pools) = v
+        .at_mut(&["storage", "zfs", "tools", "imported_pools"])
+        .and_then(Value::as_array_mut)
+    {
+        for p in pools {
+            p.put("allocated", 7_000_000u64);
+            p.put("free", 1_000_000u64);
+        }
+    }
+}
+
+/// The plan document's `disks[].source.largest.used_bytes` on the other
+/// systems, where the largest partition is a pool's one device or holds a
+/// disklabel: `used_beyond_mounts`' figure (none for a pool of more
+/// devices), and none from a dump without the figures.
+#[test]
+fn other_systems_plan_largest_uses_their_figures() {
+    let cases: [(&str, Option<u64>); 5] = [
+        ("freebsd15", Some(7_000_000)),
+        ("omnios60", Some(7_000_000)),
+        ("omnios60-mirror", None),
+        ("openbsd8", Some(1_000_000)),
+        ("dragonfly6", Some(4_000_000)),
+    ];
+    let largest = |src: &str, g: &str| -> Vec<Value> {
+        let p = common::plan_onto(src, &|_, size| size, &["--json".to_string()])
+            .unwrap_or_else(|e| panic!("{g}: {e}"));
+        let doc = json::parse(p.out.lines().next().unwrap_or_default()).unwrap();
+        doc.arr_at(&["disks"])
+            .iter()
+            .map(|d| d.at(&["source", "largest", "used_bytes"]).cloned().unwrap_or(Value::Null))
+            .collect()
+    };
+    for (g, want) in cases {
+        let src = std::fs::read_to_string(corpus().join(g).join("src.json")).unwrap();
+        assert!(largest(&src, g).iter().all(Value::is_null), "{g}: a figure before RT10m");
+        let mut v = json::parse(&src).unwrap();
+        with_figures(&mut v);
+        let got = largest(&v.compact(), g);
+        assert_eq!(
+            got.first().and_then(Value::as_u64),
+            want,
+            "{g}: {}",
+            got.iter().map(Value::compact).collect::<Vec<_>>().join(", ")
+        );
+    }
+}
+
 #[test]
 fn other_systems_verdicts_use_their_figures() {
     use bko_holt::load::fit::verdict;
@@ -684,25 +744,7 @@ fn other_systems_verdicts_use_their_figures() {
         let mut v = json::parse(&src).unwrap();
         let before = verdict(&v, disk, "sdq", 1 << 30);
         assert_eq!(before.used_bytes, None, "{g}: a figure before RT10m");
-        // Each mount with a device of its own: 1, 2, 3 ... million bytes in
-        // use, by its place in the list; each pool 7 million allocated.
-        let mounts = v.at_mut(&["storage", "mounts"]).and_then(Value::as_array_mut).unwrap();
-        for (i, m) in mounts.iter_mut().enumerate() {
-            if m.get_str("device").is_some() {
-                m.put("size_bytes", 9_000_000_000u64);
-                m.put("used_bytes", (i as u64 + 1) * 1_000_000);
-                m.put("available_bytes", 1_000_000u64);
-            }
-        }
-        if let Some(pools) = v
-            .at_mut(&["storage", "zfs", "tools", "imported_pools"])
-            .and_then(Value::as_array_mut)
-        {
-            for p in pools {
-                p.put("allocated", 7_000_000u64);
-                p.put("free", 1_000_000u64);
-            }
-        }
+        with_figures(&mut v);
         let size = v
             .arr_at(&["storage", "disks"])
             .iter()

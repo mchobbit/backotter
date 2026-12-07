@@ -499,11 +499,13 @@ pub fn mounts_from_p(text: &str) -> Vec<mounts::FstabEntry> {
 }
 
 /// File systems whose figures say nothing of a disk's space: kernel views,
-/// memory, another mount's directory again (nullfs, lofs) and Haiku's
+/// memory, another mount's directory again (nullfs, NetBSD's and
+/// `DragonFly`'s null, lofs), the automounter's trigger points (autofs: a
+/// df there answers zeros, or mounts a share during the dump) and Haiku's
 /// package views.  Their mounts get no `size_bytes`, `used_bytes` or
 /// `available_bytes` (RT10m), as Linux's `mounts::PSEUDO` leaves its own
 /// out of the dump.
-pub const NO_USAGE: [&str; 20] = [
+pub const NO_USAGE: [&str; 23] = [
     "devfs",
     "fdescfs",
     "procfs",
@@ -514,7 +516,10 @@ pub const NO_USAGE: [&str; 20] = [
     "tmpfs",
     "mfs",
     "nullfs",
+    "null",
     "lofs",
+    "autofs",
+    "mqueuefs",
     "proc",
     "mntfs",
     "ctfs",
@@ -877,13 +882,23 @@ mod tests {
             m("/tmp", "tmpfs"),
             m("/home", "zfs"),
             m("/var", "ufs"),
+            m("/net", "autofs"),
+            m("/mnt/again", "null"),
+            m("/dev/mqueue", "mqueuefs"),
         ];
-        add_usage(&mut ms, |t| match t {
-            "/" => Some((1000, 400, 300)),
-            "/tmp" | "/dev" => Some((5, 5, 5)),
-            "/home" => Some((2000, 2000, 1900)),
-            _ => None,
+        let asked = std::cell::RefCell::new(Vec::new());
+        add_usage(&mut ms, |t| {
+            asked.borrow_mut().push(t.to_string());
+            match t {
+                "/" => Some((1000, 400, 300)),
+                "/tmp" | "/dev" | "/net" | "/mnt/again" | "/dev/mqueue" => Some((5, 5, 5)),
+                "/home" => Some((2000, 2000, 1900)),
+                _ => None,
+            }
         });
+        // Never asked about an automounter's point (a df there could mount
+        // a share), a kernel view or another mount again.
+        assert_eq!(asked.into_inner(), ["/", "/home", "/var"]);
         let f = |i: usize| {
             ["size_bytes", "used_bytes", "available_bytes"].map(|k| ms[i].get(k).and_then(Value::as_u64))
         };
@@ -893,5 +908,8 @@ mod tests {
         assert_eq!(f(3), [None; 3]);
         assert_eq!(f(4), [Some(2000), Some(0), Some(1900)]);
         assert_eq!(f(5), [None; 3]);
+        for i in 6..9 {
+            assert_eq!(f(i), [None; 3], "{}", ms[i].compact());
+        }
     }
 }

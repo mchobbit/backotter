@@ -574,6 +574,29 @@ pub fn mount_of(v: &Value, dev: &str) -> Option<String> {
     mount_entry(v, dev).and_then(|m| s(m, "target"))
 }
 
+/// The one pool of POOLS (`pools_from_labels` or `imported_pools`) that
+/// zfs_member CONTENT belongs to: by the pool's GUID (GUID of each) where
+/// the content has one, as a stale exported pool may share the name; else
+/// by name, and None when two pools have it.
+fn one_pool<'a>(
+    pools: Option<&'a Value>,
+    content: &Value,
+    guid: impl Fn(&Value) -> Option<u64>,
+) -> Option<&'a Value> {
+    let pools = pools.and_then(Value::as_array)?;
+    let mut found = match u(content, "pool_guid").or_else(|| u(content, "uuid")) {
+        Some(g) => pools.iter().filter(|x| guid(x) == Some(g)).collect::<Vec<_>>(),
+        None => {
+            let name = s(content, "pool_name").or_else(|| s(content, "label"))?;
+            pools
+                .iter()
+                .filter(|x| s(x, "name").as_deref() == Some(name.as_str()))
+                .collect()
+        }
+    };
+    (found.len() == 1).then(|| found.remove(0))
+}
+
 /// The space in use at the backup on source partition PART where no mount
 /// of it or of what sits on it says (`mount_entry`), from the figures the
 /// other systems' dumps carry since RT10m: the one device of a ZFS pool
@@ -596,24 +619,17 @@ pub fn used_beyond_mounts(v: &Value, part: &str) -> Option<u64> {
         .get("content")
         .filter(|c| s(c, "type").as_deref() == Some("zfs_member"))
     {
-        let pool = s(c, "label")?;
         let zfs = v.at(&["storage", "zfs"])?;
-        let members = zfs
-            .get("pools_from_labels")
-            .and_then(Value::as_array)?
-            .iter()
-            .find(|x| s(x, "name").as_deref() == Some(pool.as_str()))?
+        let members = one_pool(zfs.get("pools_from_labels"), c, |x| u(x, "pool_guid"))?
             .get("member_devices")
             .and_then(Value::as_array)?;
         if members.len() != 1 || members[0].as_str() != Some(part) {
             return None;
         }
-        return zfs
-            .at(&["tools", "imported_pools"])
-            .and_then(Value::as_array)?
-            .iter()
-            .find(|x| s(x, "name").as_deref() == Some(pool.as_str()))
-            .and_then(|x| u(x, "allocated"));
+        return one_pool(zfs.at(&["tools", "imported_pools"]), c, |x| {
+            x.get("properties").and_then(|p| u(p, "guid"))
+        })
+        .and_then(|x| u(x, "allocated"));
     }
     let (start, sectors) = (u(p, "start_lba"), u(p, "sectors"));
     let inside: Vec<String> = disk
@@ -621,9 +637,16 @@ pub fn used_beyond_mounts(v: &Value, part: &str) -> Option<u64> {
         .and_then(Value::as_array)?
         .iter()
         .filter(|l| {
-            let named = s(l, "name").is_some_and(|n| n.len() > part.len() && n.starts_with(part));
+            // The slice's name and one letter (vbd0s1a of vbd0s1, not
+            // vbd0s10a).
+            let named = s(l, "name").is_some_and(|n| {
+                n.strip_prefix(part)
+                    .is_some_and(|r| r.len() == 1 && r.bytes().all(|b| b.is_ascii_lowercase()))
+            });
             let within = match (u(l, "start_lba"), start, sectors) {
-                (Some(ls), Some(ps), Some(pn)) => ls >= ps && ls < ps + pn,
+                (Some(ls), Some(ps), Some(pn)) => {
+                    ls >= ps && ps.checked_add(pn).is_some_and(|end| ls < end)
+                }
                 _ => false,
             };
             named || within
@@ -4982,5 +5005,62 @@ mod tests {
         // sectors and the largest still loses one whole MiB (256 sectors).
         let (out, _) = fitted(&v, total * SS - MIB + SS + 100, 10);
         assert_eq!(geom(&out)[1].2, root - 256);
+    }
+
+    /// `used_beyond_mounts` takes a pool by its GUID, so a stale exported
+    /// pool of the same name on another disk neither lends its partition
+    /// the imported pool's figure nor hides it; with no GUID, a name two
+    /// pools share gives nothing.
+    #[test]
+    fn used_beyond_mounts_matches_pools_by_guid() {
+        let member = |name: &str, guid: &str| {
+            format!(
+                r#"{{"name":"{name}","start_lba":2048,"sectors":1000000,"content":{{"type":"zfs_member","label":"zroot","pool_name":"zroot","uuid":"{guid}","pool_guid":"{guid}"}}}}"#
+            )
+        };
+        let dump = |labels: &str, a: &str, b: &str| {
+            crate::json::parse(&format!(
+                r#"{{"storage":{{"disks":[{{"name":"vtbd0","partitions":[{a}]}},{{"name":"vtbd1","partitions":[{b}]}}],
+                "zfs":{{"pools_from_labels":[{labels}],
+                "tools":{{"imported_pools":[{{"name":"zroot","properties":{{"guid":"111"}},"allocated":7000000,"free":1}}]}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let stale = r#"{"name":"zroot","pool_guid":"222","member_devices":["vtbd1p3"]}"#;
+        let live = r#"{"name":"zroot","pool_guid":"111","member_devices":["vtbd0p3"]}"#;
+        let v = dump(&format!("{stale},{live}"), &member("vtbd0p3", "111"), &member("vtbd1p3", "222"));
+        assert_eq!(used_beyond_mounts(&v, "vtbd0p3"), Some(7_000_000));
+        assert_eq!(used_beyond_mounts(&v, "vtbd1p3"), None);
+        // No GUID in the content: by name, and only when one pool has it.
+        let bare = r#"{"name":"vtbd0p3","content":{"type":"zfs_member","label":"zroot"}}"#;
+        let v = dump(live, bare, r#"{"name":"vtbd1p1"}"#);
+        assert_eq!(used_beyond_mounts(&v, "vtbd0p3"), Some(7_000_000));
+        let v = dump(&format!("{stale},{live}"), bare, r#"{"name":"vtbd1p1"}"#);
+        assert_eq!(used_beyond_mounts(&v, "vtbd0p3"), None);
+    }
+
+    /// A slice's disklabel partitions are its name and one letter, or start
+    /// inside it: `DragonFly`'s vbd0s10a isn't vbd0s1's, and a start or size
+    /// near u64's end doesn't wrap into a match.
+    #[test]
+    fn used_beyond_mounts_sums_only_the_slices_label() {
+        let v = crate::json::parse(
+            r#"{"storage":{"disks":[{"name":"vbd0",
+            "partitions":[{"name":"vbd0s1","start_lba":63,"sectors":1000},
+                          {"name":"vbd0s10","start_lba":2000,"sectors":1000},
+                          {"name":"vbd0s2","start_lba":18446744073709551000,"sectors":18446744073709551000}],
+            "label_partitions":[{"name":"vbd0s1a","start_lba":null},{"name":"vbd0s1d","start_lba":null},
+                                {"name":"vbd0s10a","start_lba":null},{"name":"x0","start_lba":100},
+                                {"name":"y0","start_lba":18446744073709551100}]}],
+            "mounts":[{"device":"vbd0s1d","target":"/","used_bytes":3000000},
+                      {"device":"vbd0s1a","target":"/boot","used_bytes":1000000},
+                      {"device":"vbd0s10a","target":"/data","used_bytes":5000000},
+                      {"device":"x0","target":"/x","used_bytes":9},
+                      {"device":"y0","target":"/y","used_bytes":7}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(used_beyond_mounts(&v, "vbd0s1"), Some(4_000_009));
+        assert_eq!(used_beyond_mounts(&v, "vbd0s10"), Some(5_000_000));
+        assert_eq!(used_beyond_mounts(&v, "vbd0s2"), None);
     }
 }

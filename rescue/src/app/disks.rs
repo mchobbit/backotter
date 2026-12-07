@@ -9,8 +9,10 @@
 //! - Every figure is bko-holt's (`sizes`, `fit`, the refusals); the 10 %
 //!   line is `plan::OFFER_PCT`.  Growing to fill a disk waits for RT10n's
 //!   `--fit SRC=fill`: until then the extra stays free and the screen
-//!   says so.  The BSDs', illumos's and Haiku's mounts have no sizes
-//!   before RT10m, so their verdicts are bko-holt's `cant_resize`.
+//!   says so.  The BSDs', illumos's and Haiku's layouts (and any pool)
+//!   are bko-holt's `cant_resize` for a smaller disk; since RT10m their
+//!   `used_bytes` is in the plan, but no row here shows it yet
+//!   (holt-json.md's open question 36).
 //! - Nothing here writes: a plan never does.
 
 use crate::text::{cap, Clean};

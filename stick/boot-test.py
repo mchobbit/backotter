@@ -4,7 +4,7 @@
 Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
                      [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
-                     [--toram | --low-memory] [--swap-disk]
+                     [--toram [--repo-disk] | --low-memory] [--swap-disk]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -72,6 +72,19 @@ initrd checks, which read the stick's /cdrom, are left out (TORAM_DROPS).
 copy needs (low_memory_mib: the squashfs files and .disk/, rounded up to 64
 MiB, and 64 MiB more): casper must warn, stay on the stick and boot
 (linux/lowmem-checks.sh, with all the usual checks).
+
+--repo-disk (with --toram; docs/design/rescue-ram.md, R5) seeds the stick's
+config partition, in its overlay, with machine REPO_ID, whose system.json names
+a rustic-bko repository, and makes that repository: a small backup (a text file
+and a 3 MiB blob) by the image's own rustic-bko (backotter/bin/ on its config
+partition, read with mtools), in an ext4 file system (mkfs.ext4 -d) on a 256
+MiB raw disk in TMPDIR.  Before the stick is pulled, linux/ramcopy-checks.sh
+checks the copy key-access made of the partition at boot and that nothing of it
+is mounted; after toram-pulled-checks.sh the repository disk is plugged in (QMP
+blockdev-add and device_add, a USB disk, serial BKOREPO), and
+linux/toram-repo-checks.sh checks that bko-holt stick reads the copy
+(config_from ram_copy) with that machine, that nothing of the config partition
+is mounted, and that the backup restores from that disk with no stick.
 
 --swap-disk (Linux) attaches a 64 MiB virtio disk (serial BKOSWAP) whose GPT
 partition 1 is a Linux swap partition, and linux/swapdisk-checks.sh checks that
@@ -199,6 +212,13 @@ DONE_LINE = "echo BKO-$((6 * 7))-DONE"
 # squashfs files and .disk/ (docs/design/rescue-ram.md).
 TORAM_ENTRY = b"bko-rescue-toram-serial"
 TORAM_DROPS = {"ro-boot-initrd", "casper-identity", "marker", "live-media"}
+# --repo-disk's machine (rescue-ram.md, R5d): its install ID, hostname, the
+# repository's password, where the guest mounts the disk, and its file's text.
+REPO_ID = "5d5d5d5d-0000-4000-8000-000000000005"
+REPO_HOST = "r5d-repo"
+REPO_PASSWORD = "bko-r5d-test"
+REPO_URL = "/mnt/bko-repo/repo"
+REPO_HELLO = "BackOtter R5d: restored with no stick"
 
 
 class Console:
@@ -517,6 +537,91 @@ def swap_disk(tmp: str) -> list[str]:
             "-device", "virtio-blk-pci,drive=swapdisk,serial=BKOSWAP"]
 
 
+def partition_extent(img: str, n: int) -> tuple[int, int]:
+    """IMG's partition N: its offset and size in bytes, as sgdisk reads its GPT."""
+    sgdisk = shutil.which("sgdisk") or "/sbin/sgdisk"
+    r = subprocess.run([sgdisk, "-i", str(n), img], check=True, capture_output=True, text=True)
+    first = int(re.search(r"^First sector: (\d+)", r.stdout, re.M)[1])
+    last = int(re.search(r"^Last sector: (\d+)", r.stdout, re.M)[1])
+    return first * 512, (last - first + 1) * 512
+
+
+def repo_system_json() -> str:
+    """REPO_ID's system.json: no layout, its repository REPO_URL."""
+    return json.dumps({
+        "format": "backotter-system", "schema": 1, "sequence": 1, "written": "2026-12-07T09:00:00Z",
+        "written_by": "boot-test.py --repo-disk",
+        "machine": {"install_id": REPO_ID, "hostname": REPO_HOST, "dmi": {"system_uuid": None}},
+        "os": {"id": "debian", "version_id": "13"},
+        "backup": {"engine": "rustic", "repository": {"kind": "local", "url": REPO_URL},
+                   "repository_id": None, "credential": {"kind": "prompt"}},
+    }, indent=2) + "\n"
+
+
+def repo_setup(img: str, tmp: str) -> tuple[list[tuple[int, bytes]], str, str]:
+    """--repo-disk's: the patches that put REPO_ID's system.json and its .sha256 in IMG's
+    config partition (partition 3: a sparse copy in TMP changed with mtools, compared 64 KiB
+    at a time), the repository disk (a raw file in TMP) and its blob's SHA-256."""
+    import hashlib
+    off, size = partition_extent(img, 3)
+    part, chunk = os.path.join(tmp, "config.raw"), 64 << 10
+    with open(img, "rb") as src, open(part, "wb") as dst:
+        src.seek(off)
+        for _ in range(0, size, chunk):
+            b = src.read(chunk)
+            if b.count(0) == len(b):
+                dst.seek(len(b), 1)
+            else:
+                dst.write(b)
+        dst.truncate(size)
+    body = repo_system_json()
+    files = {"system.json": body,
+             "system.json.sha256": hashlib.sha256(body.encode()).hexdigest() + "  system.json\n"}
+    mdir = f"::/backotter/machines/{REPO_ID}"
+    subprocess.run(["mmd", "-i", part, mdir], check=True, capture_output=True)
+    for name, text in files.items():
+        f = os.path.join(tmp, name)
+        with open(f, "w", encoding="utf-8") as w:
+            w.write(text)
+        subprocess.run(["mcopy", "-i", part, f, f"{mdir}/{name}"], check=True, capture_output=True)
+        os.remove(f)
+    rustic = os.path.join(tmp, "rustic-bko")
+    subprocess.run(["mcopy", "-i", part, "::/backotter/bin/rustic-bko", rustic], check=True, capture_output=True)
+    os.chmod(rustic, 0o755)
+    patches = []
+    with open(img, "rb") as a, open(part, "rb") as b:
+        a.seek(off)
+        for i in range(0, size, chunk):
+            x, y = a.read(chunk), b.read(chunk)
+            if x != y:
+                patches.append((off + i, y))
+    os.remove(part)
+    # The backup: hello.txt and a blob of 3 MiB, made the same every time.
+    src, root = os.path.join(tmp, "repo-src"), os.path.join(tmp, "repo-root")
+    os.makedirs(os.path.join(src, "data"))
+    with open(os.path.join(src, "data", "hello.txt"), "w", encoding="utf-8") as f:
+        f.write(REPO_HELLO + "\n")
+    blob = b"".join(hashlib.sha256(b"r5d %d" % i).digest() for i in range((3 << 20) // 32))
+    with open(os.path.join(src, "data", "blob"), "wb") as f:
+        f.write(blob)
+    pw = os.path.join(tmp, "repo.pw")
+    with open(pw, "w", encoding="utf-8") as f:
+        f.write(REPO_PASSWORD + "\n")
+    r = [rustic, "-r", os.path.join(root, "repo"), "--password-file", pw, "--no-progress", "--no-cache"]
+    subprocess.run(r + ["init"], check=True, capture_output=True)
+    subprocess.run(r + ["backup", "data"], check=True, capture_output=True, cwd=src)
+    disk = os.path.join(tmp, "repo.raw")
+    with open(disk, "wb") as f:
+        f.truncate(256 << 20)
+    subprocess.run([shutil.which("mkfs.ext4") or "/sbin/mkfs.ext4", "-q", "-F", "-L", "BKOREPO",
+                    "-E", "root_owner=0:0", "-d", root, disk], check=True, capture_output=True)
+    for d in (src, root):
+        shutil.rmtree(d)
+    for f in (pw, rustic):
+        os.remove(f)
+    return patches, disk, hashlib.sha256(blob).hexdigest()
+
+
 def qmp(sock: str, command: str, arguments: dict | None = None, timeout: float = 30) -> dict:
     """One QMP command on QEMU's socket SOCK, a connection of its own; its return."""
     import socket
@@ -613,12 +718,12 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
         user: str, manifest: str | None = None, arch: str = "amd64",
         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
-        zoo: str | None = None, ram: str | None = None, swap: bool = False) -> bool:
+        zoo: str | None = None, ram: str | None = None, swap: bool = False, repo: bool = False) -> bool:
     """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
     in a TMPDIR folder of their own; once QEMU has exited, their verdict."""
     if not zoo:
         return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
-                    ram=ram, swap=swap)
+                    ram=ram, swap=swap, repo=repo)
     with tempfile.TemporaryDirectory() as ztmp:
         try:
             extra, ovl = zoo_guard.overlays(zoo, ztmp)
@@ -630,7 +735,7 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
             extra = ["-device", ("qemu-xhci" if arch == "arm64" else USB_CONTROLLER.get(platform, "qemu-xhci"))
                      + ",id=usb"] + extra
         ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
-                  extra, ram=ram, swap=swap)
+                  extra, ram=ram, swap=swap, repo=repo)
         # QEMU has exited (boot() kills it if it hasn't): the overlays hold all it was given.
         zoo_ok, lines = zoo_guard.verdict(ovl)
         for line in lines:
@@ -641,10 +746,10 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
 def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
          user: str, manifest: str | None = None, arch: str = "amd64",
          other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
-         extra: list[str] = (), ram: str | None = None, swap: bool = False) -> bool:
+         extra: list[str] = (), ram: str | None = None, swap: bool = False, repo: bool = False) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
     exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
-    --swap-disk."""
+    --swap-disk; REPO: --repo-disk (with "toram")."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -656,9 +761,13 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             print(f"{mode}: no room for the other stick's copy: {e} (see {log_path})")
             return False
         patches, sock, more = [], os.path.join(tmp, "qmp.sock"), list(extra)
+        repo_disk, repo_sha = None, ""
         try:
             if ram:
                 patches = toram_patches(img, tmp)
+            if repo:
+                seed, repo_disk, repo_sha = repo_setup(img, tmp)
+                patches += seed
             if ram == "toram":
                 more += ["-qmp", f"unix:{sock},server=on,wait=off"]
             if swap:
@@ -719,7 +828,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 con.expect(DONE, timeout=120)
             script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
                                                    old_menu=no_esp_menu and mode != "bios", ram=ram,
-                                                   swap=swap)
+                                                   swap=swap, repo=repo)
             if manifest:
                 script += MANIFEST_FUNCTION + manifest_script(platform)
             type_script(script + DONE_LINE)
@@ -731,6 +840,18 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     raise EOFError(f"can't unplug the stick: {e}") from e
                 print(f"{mode}: the stick unplugged (QMP device_del stickdev)")
                 type_script(named_script(platform, "toram-pulled-checks.sh") + DONE_LINE)
+            if repo_disk:
+                # Plug the repository disk in (rescue-ram.md, R5d): a USB disk, as a USB SSD
+                # holding the backup would be.
+                try:
+                    qmp(sock, "blockdev-add", {"driver": "raw", "node-name": "repo",
+                                               "file": {"driver": "file", "filename": repo_disk}})
+                    qmp(sock, "device_add", {"driver": "usb-storage", "id": "repodev", "bus": "usb.0",
+                                             "drive": "repo", "serial": "BKOREPO"})
+                except (OSError, RuntimeError, ValueError) as e:
+                    raise EOFError(f"can't plug the repository disk in: {e}") from e
+                print(f"{mode}: the repository disk plugged in (QMP device_add repodev)")
+                type_script(repo_vars(named_script(platform, "toram-repo-checks.sh"), repo_sha) + DONE_LINE)
             results = re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n",
                                  log_contents(log_path))
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
@@ -781,8 +902,13 @@ def image_id(img: str, tmp: str) -> str:
 OLD_MENU_DROPS = {"hostname", "live-media"}
 
 
+def repo_vars(text: str, sha: str = "") -> str:
+    """TEXT with --repo-disk's @REPO_ID@ and @REPO_SHA@ (the blob's SHA-256) filled in."""
+    return text.replace("@REPO_ID@", REPO_ID).replace("@REPO_SHA@", sha)
+
+
 def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None,
-                 old_menu: bool = False, ram: str | None = None, swap: bool = False) -> str:
+                 old_menu: bool = False, ram: str | None = None, swap: bool = False, repo: bool = False) -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
@@ -791,8 +917,9 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
     too, @BOOTED_ID@ in it replaced by it.  OLD_MENU (--no-esp-menu under
     UEFI): PLATFORM/oldmenu-checks.sh instead of two-stick-checks.sh, and
     none of OLD_MENU_DROPS.  RAM "toram": PLATFORM/toram-checks.sh too, and none of
-    TORAM_DROPS; "lowmem": PLATFORM/lowmem-checks.sh too.  SWAP:
-    PLATFORM/swapdisk-checks.sh too."""
+    TORAM_DROPS; "lowmem": PLATFORM/lowmem-checks.sh too.  REPO (with "toram"):
+    PLATFORM/ramcopy-checks.sh after toram-checks.sh.  SWAP: PLATFORM/swapdisk-checks.sh
+    too."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
     if old_menu:
         names += ["oldmenu-checks.sh"]
@@ -800,6 +927,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
         names += ["two-stick-checks.sh"]
     if ram:
         names += [{"toram": "toram-checks.sh", "lowmem": "lowmem-checks.sh"}[ram]]
+    if repo:
+        names += ["ramcopy-checks.sh"]
     if swap:
         names += ["swapdisk-checks.sh"]
     parts = []
@@ -820,7 +949,7 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
                 continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
-    return "\n".join(parts).replace("@BOOTED_ID@", booted_id or "") + "\n"
+    return repo_vars("\n".join(parts).replace("@BOOTED_ID@", booted_id or "")) + "\n"
 
 
 def manifest_script(platform: str) -> str:
@@ -890,6 +1019,10 @@ def main() -> int:
     ram.add_argument("--low-memory", action="store_true",
                      help="boot the \"run from RAM\" serial entry in a guest too small for the copy: casper "
                           "must stay on the stick (Linux, USB)")
+    ap.add_argument("--repo-disk", action="store_true",
+                    help="with --toram: seed a machine whose backup is on a disk plugged in after the stick "
+                         "is pulled, and check that bko-holt stick reads the copy made at boot and that the "
+                         "backup restores with no stick (Linux, USB)")
     ap.add_argument("--swap-disk", action="store_true",
                     help="attach a disk with a swap partition, and check that it is left off (Linux)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
@@ -918,13 +1051,16 @@ def main() -> int:
         ap.error("--tmp-gib goes with --other-stick")
     if (args.toram or args.low_memory) and (args.platform != "linux" or args.media != "usb" or args.other_stick):
         ap.error("--toram and --low-memory are for the Linux image as one USB stick")
+    if args.repo_disk and not args.toram:
+        ap.error("--repo-disk goes with --toram")
     if args.swap_disk and args.platform != "linux":
         ap.error("--swap-disk is for the Linux image")
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
              args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
              tmp_gib=args.tmp_gib, zoo=args.zoo,
-             ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk)
+             ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk,
+             repo=args.repo_disk)
     return 0 if ok else 1
 
 

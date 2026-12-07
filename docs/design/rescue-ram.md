@@ -1,6 +1,6 @@
 # Linux rescue image: less RAM
 
-Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open. R5 (a RAM copy of the config partition) added 2026-12-07 at the user's request, not built.
+Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open. R5 (a RAM copy of the config partition) added 2026-12-07 at the user's request; S6 (R5) built and tested 2026-12-07 ("What S6 built" below): a --test image on Chopin with this key-access and bko-holt passed all 18 Linux boot modes, including the 3 new toram-repo modes (bios-toram-repo, uefi-toram-repo, uefi-secureboot-toram-repo: config copied to RAM at boot, read with the stick pulled, rustic-bko restore from a second disk with no stick). Open: whole-machine restore with no stick, saving pending files when the stick returns, ordering key-access before tty1.
 
 ## Goal
 
@@ -232,6 +232,57 @@ The RAM copy is never written back to the stick.
 
 S1 must land before S2's entry is offered. S6 waits for the X13 session's `find_disks` fix in the stick tools. S3 is independent of both. Source changes run at
 High effort.
+
+## What S6 built
+
+- **R5a**, `key-access`: while it has the partition mounted (read-only,
+  once), `copy_config` copies `backotter/stick.json`, `settings.toml` and
+  each install-ID directory's `system.json`, `system.prev.json` and their
+  `.sha256` (the first 64 by name) into a new 0700 directory, put in place
+  whole as `/run/backotter/config/`, every file 0600.  Each file keeps
+  `bko-holt stick`'s limit (64 KiB, 64 MiB for the system files); a file
+  over it is left out and logged.  The whole copy is held to a quarter of
+  `MemAvailable`: every machine's `system.json` first, then the previous
+  ones, and anything left out makes `source.json`'s `complete` false.
+  `source.json` (format `backotter-config-copy`): `partuuid`,
+  `fat_serial`, `label` (blkid, low-level probe), `image_id` (the marker),
+  `copied`, `complete`, `bytes`.  A failed copy leaves none and says so; the
+  SSH keys go on as before.
+- **R5b**, `bko-holt stick` (`stick.rs`): the stick first, always.  When the
+  stick this system was started from can't be read (no partition where
+  /cdrom or `live-media=` says, or, found by `live_media`, a partition that
+  isn't the marker's), the copy is read the same way (`read_config` over a
+  `Store`: fatfs's `Volume` or `RamDir`), and the document says
+  `config_from` `ram_copy`, with `ram_copy` (source.json's fields),
+  `boot_disk` and `config.dev` null, and the note `config_from_ram_copy`
+  first.  The copy is refused (`damaged`) unless its directory is this
+  user's and no one else may write it, and its source.json names the
+  marker's image, serial and label; no file is read through a link.  A
+  normal boot (the stick at /cdrom) never falls back.  Golden
+  `holt/tests/fixtures/stick-json/ram-copy.json`.
+- **R5c**: the stick tools (`bko-stick-backup`, `-restore`,
+  `bko-realworld-1a`) all need the stick (`find_stick` stops with "plug
+  that stick in again"), and none writes to the config partition without
+  it.  bko-rescue's restore log and bug reports: with `config_from`
+  `ram_copy`, or the stick's partition gone since bko-rescue read it (it
+  starts at boot, the stick in) while the copy made at boot is there,
+  nothing is mounted; a copy goes to `/run/backotter/pending/`,
+  at its path on the partition, and the screen says the stick isn't
+  plugged in and where the copy is.  Saving it when the stick comes back
+  is left: bko-rescue has no hook for a plugged-in stick yet.
+- **R5d**: boot modes `bios-toram-repo`, `uefi-toram-repo`,
+  `uefi-secureboot-toram-repo` (`boot-test.py --toram --repo-disk`).  The
+  stick's overlay gets machine `REPO_ID` (its system.json names a local
+  repository); a 256 MiB ext4 disk holds a rustic-bko backup made by the
+  image's own rustic-bko.  `linux/ramcopy-checks.sh` (stick in): the copy
+  at boot, nothing of the partition mounted, `stick --json` from the stick.
+  The stick is pulled, the disk plugged in by QMP as a USB disk, and
+  `linux/toram-repo-checks.sh`: `stick --json` from the copy with the
+  machine, no vfat mount and no BACKOTTER partition, and the backup
+  restored with rustic-bko from that disk with no stick, its files
+  compared.  A whole-machine restore (`bko-holt load` of a layout from the
+  copy onto a disk) with no stick isn't in it: it needs a dumped machine
+  and its backup on the second disk, which no harness piece makes yet.
 
 ## Open questions (recommendations first)
 

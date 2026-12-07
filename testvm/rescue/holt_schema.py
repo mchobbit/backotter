@@ -356,6 +356,11 @@ STICK = header(
     "bko-holt-stick",
     boot_disk=Or(NULL, Obj({"node": STR, "found_by": Enum("cdrom_mount", "live_media", "root_mount", "boot_mount", "marker_scan")})),
     config=Obj({"state": Enum(*CONFIG_STATES), "partition": I_, "label": S_, "why": S_, "dev": S_}),
+    # Opt, as recordings from before rescue-ram.md's R5 don't carry them:
+    # where the config was read, and the copy made at boot's source.json.
+    config_from=Opt(Or(NULL, Enum("stick", "ram_copy"))),
+    ram_copy=Opt(Or(NULL, Obj({"partuuid": S_, "fat_serial": STR, "label": STR, "image_id": STR, "copied": S_,
+                               "complete": BOOL}))),
     image=Or(NULL, Obj({"image_id": STR, "platform": S_, "built": S_, "system_schemas": List(INT),
                             "dump_schemas": Opt(Or(NULL, List(INT))),
                             # Opt, as recordings from before open question 21
@@ -452,6 +457,16 @@ def check_document(v, where):
             errs.append("%s: config %s, yet machines or stick given" % (where, state))
         if (state == "ok") != (v["config"]["why"] is None):
             errs.append("%s: config %s with why %s" % (where, state, json.dumps(v["config"]["why"])))
+        # R5: read from somewhere only when ok; the copy's fields only with
+        # it, and then nothing to write to.
+        if "config_from" in v:
+            src = v["config_from"]
+            if (state == "ok") != (src is not None) or (src == "ram_copy") != (v.get("ram_copy") is not None):
+                errs.append("%s: config %s, config_from %s, ram_copy %s" % (where, state, json.dumps(src),
+                                                                          json.dumps(v.get("ram_copy"))))
+            if src == "ram_copy" and (v["config"]["dev"] is not None or v["boot_disk"] is not None):
+                errs.append("%s: read from the copy made at boot, yet dev %s, boot_disk %s" % (
+                    where, json.dumps(v["config"]["dev"]), json.dumps(v["boot_disk"])))
         for i, m in enumerate(v["machines"]):
             if (m["state"] == "ok") != (m["why"] is None) or (m["state"] == "ok" and not m["known_schema"]):
                 errs.append("%s: machines[%d]: state %s, why %s, known_schema %s" % (where, i, m["state"], json.dumps(m["why"]), m["known_schema"]))

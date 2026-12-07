@@ -15,6 +15,8 @@
     "why": null,
     "dev": "/dev/sdc3"
   },
+  "config_from": "stick",
+  "ram_copy": null,
   "image": {
     "image_id": "6f1c2c1e-5b0e-4a51-9d8e-2a3c8f4e7b10",
     "platform": "linux",

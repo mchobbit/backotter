@@ -185,6 +185,9 @@ impl App {
         if self.opts.dry_run && !DRY_RUN_TO_STICK {
             return Err(s::REPORT_DRY_RUN.to_string());
         }
+        if self.stick_gone() {
+            return Err(self.keep_pending(file, rel));
+        }
         let dev = self.stick.as_ref().and_then(|st| st.dev.clone()).filter(|d| plain_dev(d)).ok_or("this stick has no BACKOTTER partition here")?;
         let name = file.file_name().and_then(|n| n.to_str()).ok_or("no name")?.to_string();
         let mnt = self.session.path("mnt");
@@ -220,6 +223,48 @@ impl App {
         let pruned = copied?;
         un?;
         Ok((format!("{rel}/{name}"), pruned))
+    }
+
+    /// Whether the stick this system was started from is gone, so nothing
+    /// can be saved to it (docs/design/rescue-ram.md, R5c): its config was
+    /// read from the copy made at boot, or, read from the stick when
+    /// bko-rescue started (it starts at boot, the stick in), the stick's
+    /// partition is gone since, on the Linux image that made that copy
+    /// (run from RAM, the stick pulled).
+    fn stick_gone(&self) -> bool {
+        self.stick.as_ref().is_some_and(|st| {
+            st.from_ram_copy
+                || (self.wh.os == Os::Linux
+                    && st.dev.as_deref().is_some_and(|d| !self.sys.exists(Path::new(d)))
+                    && self.sys.exists(Path::new(sys::RAM_COPY_SOURCE)))
+        })
+    }
+
+    /// The stick is gone (`stick_gone`, docs/design/rescue-ram.md, R5c):
+    /// a copy of FILE waits under
+    /// `pending_base` at REL, as on the partition, for the user to copy
+    /// onto the stick (nothing saves it there by itself yet).  Why it isn't
+    /// on the stick, and where it is.
+    fn keep_pending(&mut self, file: &Path, rel: &str) -> String {
+        let base = self.sys.pending_base();
+        let kept = (|| -> std::io::Result<PathBuf> {
+            let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::other("no name"))?;
+            sys::own_dir(&base, None)?;
+            let mut dir = base.clone();
+            for part in rel.split('/') {
+                if part.is_empty() || part == "." || part == ".." {
+                    return Err(std::io::Error::other("not a plain path"));
+                }
+                dir.push(part);
+                sys::own_dir(&dir, None)?;
+            }
+            copy_in(file, &dir, name)?;
+            Ok(dir.join(name))
+        })();
+        match kept {
+            Ok(p) => s::stick_gone_pending(&p.display().to_string()),
+            Err(_) => s::STICK_GONE.to_string(),
+        }
     }
 
     /// `r` or < Report >: make it, save it, say where.  None to go back to

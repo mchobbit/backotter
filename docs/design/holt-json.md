@@ -958,6 +958,7 @@ reads boot sectors only, the *Check* settled at RT10k).
 {"format": "bko-holt-stick", "schema": 1, "version": "0.3.0", "generated": "…", "dry_run": false,
  "boot_disk": {"node": "sdc", "found_by": "cdrom_mount"},
  "config": {"state": "ok", "partition": 3, "label": "BACKOTTER", "why": null, "dev": "/dev/sdc3"},
+ "config_from": "stick", "ram_copy": null,
  "image": {"image_id": "6f1c…", "platform": "linux", "built": "…", "system_schemas": [1], "dump_schemas": [1],
            "holt_features": ["no_commit_env", "…", "snapshot_layout"]},
  "stick": {"stick_id": "…", "name": null},
@@ -992,6 +993,32 @@ reads boot sectors only, the *Check* settled at RT10k).
   Partition N is the table's entry N (MBR slot N-1).  The marker is
   `/cdrom/.disk/backotter.json` on Linux, `/boot/.disk/…` on Haiku,
   `/.disk/…` elsewhere.
+- **The copy made at boot** (`config_from`, `ram_copy`; rescue-ram.md,
+  R5): on Linux, key-access copies the config partition's stick.json,
+  settings.toml and each machine's system.json, system.prev.json and
+  their `.sha256` into `/run/backotter/config/` (`stick.rs`'s
+  `RAM_COPY`, root only), each within the limit below, with
+  `source.json` (format `backotter-config-copy`: `partuuid`,
+  `fat_serial`, `label`, `image_id`, `copied`, `complete`, `bytes`).
+  The stick is read whenever it is there: `config_from` `stick`.  When
+  the stick this system was started from isn't there (none where /cdrom
+  or `live-media=` says, or, found by `live_media`, a partition there
+  that isn't the marker's: another stick in its place), the copy is
+  read instead, the same way (each file its limit, each system.json its
+  checksum): `config_from` `ram_copy`, `ram_copy` the copy's
+  `partuuid`, `fat_serial`, `label`, `image_id` (the marker's, which
+  source.json must match, with the serial and label, or the copy is
+  `damaged`), `copied` (UTC, null when not one) and `complete` (false:
+  the copy left files out for this computer's memory, with the note
+  `ram_copy_incomplete`); `boot_disk` and `config.dev` are null (there
+  is nothing to write to), and the first note, `config_from_ram_copy`,
+  says why the stick wasn't read.  The copy is taken only from a
+  directory of this user's that no one else may write, and no file in
+  it is read through a link.  Neither (no stick, no copy): the stick's
+  own `missing` or `damaged`, as before.  `config_from` is null when
+  `config.state` isn't `ok`, `ram_copy` null unless it is `ram_copy`.
+  The BSDs', Haiku's and illumos' images make no copy.  A document from
+  a bko-holt before R5 has neither member.
 - `config.state`: `ok`; `missing` (no marker: not started from a stick;
   no partition N: a file-copying writer, or a CD); `damaged` (partition N
   of another size, not FAT, another FAT serial or label, stick.json

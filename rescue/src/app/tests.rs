@@ -511,6 +511,9 @@ impl Sys for Fake {
     fn run_base(&self) -> PathBuf {
         self.base.clone()
     }
+    fn pending_base(&self) -> PathBuf {
+        self.base.join("pending")
+    }
     fn sleep_ms(&mut self, _: u64) {}
     fn room(&self, _: &Path) -> Option<(u64, u64)> {
         let s = self.seen.borrow();
@@ -877,6 +880,9 @@ fn rustics_failures_each_have_their_help() {
             }
             fn run_base(&self) -> PathBuf {
                 self.0.run_base()
+            }
+            fn pending_base(&self) -> PathBuf {
+                self.0.pending_base()
             }
             fn sleep_ms(&mut self, _: u64) {}
             fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
@@ -2226,6 +2232,68 @@ fn a_restore_runs_to_done_and_saves_its_log() {
     let dir = t.app.session.dir.clone();
     drop(t.app);
     assert!(!dir.exists(), "the session's files wiped once the load is gone");
+}
+
+#[test]
+fn run_from_ram_with_the_stick_pulled_keeps_the_log_pending() {
+    // docs/design/rescue-ram.md, R5c: bko-holt stick read the copy made at
+    // boot (config_from ram_copy, no partition to write to): the log goes
+    // nowhere near a mount, and waits under the pending directory, at its
+    // path on the partition.
+    let doc = String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap();
+    let doc = doc
+        .replacen(r#""boot_disk":{"node":"sdc","found_by":"cdrom_mount"}"#, r#""boot_disk":null"#, 1)
+        .replacen(r#""dev":"/dev/sdc3"}"#, r#""dev":null},"config_from":"ram_copy""#, 1);
+    assert!(doc.contains(r#""config_from":"ram_copy""#) && doc.contains(r#""dev":null"#), "{doc}");
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, move |f| {
+        f.disks = "app-rec-restore".into();
+        f.in_turn = true;
+        f.stick = Some(doc);
+    });
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    assert!(t.app.stick.as_ref().is_some_and(|st| st.from_ram_copy));
+    let rel = "backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs/20261123T142630Z.log.gz";
+    let pending = t.base.0.join("pending").join(rel);
+    assert_eq!(fs::read(&pending).unwrap(), format!("gzip:{FAKE_LOG}").into_bytes());
+    assert!(!t.base.0.join("stick").exists());
+    let seen = t.seen.borrow();
+    assert!(!seen.ran.iter().any(|(l, _, _)| l.contains("/fake/bin/mount ")), "nothing mounted: {:#?}", seen.ran);
+    drop(seen);
+    let flat = ui.flat("lovelace is restored", 0);
+    assert!(flat.contains("The log couldn't be saved on the stick (the stick this system was started from isn't plugged in (it runs from RAM); a copy for it waits in "), "{flat}");
+    // The path, wrapped where the screen wraps it.
+    assert!(flat.contains("/pending/backotter/machines/") && flat.contains("restore-logs/20261123T142630Z.log.gz).  It is at"), "{flat}");
+}
+
+#[test]
+fn the_stick_pulled_after_bko_rescue_read_it_keeps_the_log_pending() {
+    // bko-rescue starts at boot, the stick in: its document is the
+    // stick's (config_from stick, dev /dev/sdc3).  Run from RAM, the stick
+    // is pulled before the restore ends: its partition is gone, and the
+    // copy made at boot is there, so the log waits under the pending
+    // directory, and nothing is mounted (rescue-ram.md, R5c).
+    let mut t = restore_t("app-rec-restore", false);
+    t.seen.borrow_mut().exists.push(PathBuf::from(super::sys::RAM_COPY_SOURCE));
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    assert!(t.app.stick.as_ref().is_some_and(|st| !st.from_ram_copy && st.dev.as_deref() == Some("/dev/sdc3")));
+    let rel = "backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs/20261123T142630Z.log.gz";
+    assert_eq!(fs::read(t.base.0.join("pending").join(rel)).unwrap(), format!("gzip:{FAKE_LOG}").into_bytes());
+    let seen = t.seen.borrow();
+    assert!(!seen.ran.iter().any(|(l, _, _)| l.contains("/fake/bin/mount ")), "nothing mounted: {:#?}", seen.ran);
+    drop(seen);
+    assert!(ui.flat("lovelace is restored", 0).contains("isn't plugged in (it runs from RAM); a copy for it waits in "));
+    // The stick still in: saved on it, as before, even with the copy there.
+    let mut t = restore_t("app-rec-restore", false);
+    t.seen.borrow_mut().exists.extend([PathBuf::from(super::sys::RAM_COPY_SOURCE), PathBuf::from("/dev/sdc3")]);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART), B(super::restore::B_ANYWAY)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    assert!(!t.base.0.join("pending").exists());
+    assert!(t.seen.borrow().ran.iter().any(|(l, _, _)| l.contains("/fake/bin/mount ")));
 }
 
 #[test]

@@ -11,6 +11,7 @@ runs on the farm hosts, and is skipped elsewhere).  No VM."""
 import importlib.util
 import json
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -166,6 +167,111 @@ class CheckScript(unittest.TestCase):
         old = names(BT.check_script("linux", "usb", booted_id="x", old_menu=True))
         self.assertEqual(old, [n for n in base if n not in ("hostname", "live-media")]
                          + ["other-stick-first", "other-stick-menu", "no-live-media", "stick-backup-refuses"])
+
+
+class RepoDisk(unittest.TestCase):
+    """boot-test.py --repo-disk (docs/design/rescue-ram.md, R5d): the toram modes' copy of
+    the config partition made at boot, and a restore from a disk plugged in after the
+    stick is pulled."""
+    names = staticmethod(lambda s: [l.split()[1] for l in s.splitlines() if l.startswith("check ")])
+
+    def test_the_checks(self):
+        toram = BT.check_script("linux", "usb", ram="toram")
+        repo = BT.check_script("linux", "usb", ram="toram", repo=True)
+        self.assertEqual(self.names(repo), self.names(toram) + ["config-unmounted", "ram-copy-at-boot",
+                                                                "ram-copy-machine", "stick-json-from-stick"])
+        self.assertNotIn("@REPO", repo)
+        self.assertIn(f"backotter/machines/{BT.REPO_ID};", repo)
+        after = BT.repo_vars(BT.named_script("linux", "toram-repo-checks.sh"), "ab" * 32)
+        self.assertEqual(self.names(after), ["stick-json-ram-copy", "no-config-mount", "repo-disk",
+                                             "restore-without-stick", "repo-unmounted"])
+        self.assertNotIn("@REPO", after)
+        self.assertIn(f"r5d-repo,ok,{BT.REPO_ID},{BT.REPO_URL}", after)
+        self.assertIn('test "$s" = ' + "ab" * 32, after)
+        self.assertIn(BT.REPO_HELLO, after)
+        self.assertIn(BT.REPO_PASSWORD, after)
+        # Each line is a check, typed one at a time (the tty's 4 KB).
+        for line in (repo + after).splitlines():
+            self.assertLess(len(line), 3000, line[:60])
+
+    def test_main(self):
+        with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi", "--repo-disk"]), \
+                mock.patch.object(BT, "run") as run, mock.patch("sys.stderr"), \
+                self.assertRaises(SystemExit) as e:
+            BT.main()
+        self.assertEqual(e.exception.code, 2)
+        run.assert_not_called()
+        with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi", "--toram", "--repo-disk"]), \
+                mock.patch.object(BT, "run", return_value=True) as run:
+            self.assertEqual(BT.main(), 0)
+        self.assertEqual((run.call_args.kwargs["ram"], run.call_args.kwargs["repo"]), ("toram", True))
+
+    def test_the_system_json(self):
+        d = json.loads(BT.repo_system_json())
+        self.assertEqual((d["format"], d["machine"]["install_id"], d["machine"]["hostname"]),
+                         ("backotter-system", BT.REPO_ID, BT.REPO_HOST))
+        self.assertEqual(d["backup"]["repository"], {"kind": "local", "url": BT.REPO_URL})
+        self.assertNotIn("layout", d)
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("sgdisk", "mkfs.vfat", "mmd", "mcopy", "mtype", "mkfs.ext4",
+                                                      "debugfs")),
+                         "needs sgdisk, dosfstools, mtools and e2fsprogs (the farm hosts)")
+    def test_repo_setup(self):
+        tmp = tempfile.mkdtemp(prefix="r5d-repo-")
+        self.addCleanup(shutil.rmtree, tmp)
+        # An image: a GPT whose partition 3 is a FAT holding backotter/machines and a
+        # stand-in rustic-bko in backotter/bin, which records its arguments and makes
+        # repo/config on init.
+        img, fat = os.path.join(tmp, "i.img"), os.path.join(tmp, "p3.raw")
+        with open(img, "wb") as f:
+            f.truncate(48 << 20)
+        subprocess.run(["sgdisk", "-n", "1:2048:+4M", "-n", "2:0:+4M", "-n", "3:0:+32M", img],
+                       check=True, capture_output=True)
+        off, size = BT.partition_extent(img, 3)
+        self.assertEqual(size, 32 << 20)
+        with open(fat, "wb") as f:
+            f.truncate(size)
+        subprocess.run(["mkfs.vfat", "-F", "16", "-n", "BACKOTTER", fat], check=True, capture_output=True)
+        stand_in = os.path.join(tmp, "rustic-bko")
+        with open(stand_in, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >>\"$RUSTIC_ARGS\"\n"
+                    "case \" $* \" in *\" init \"*) mkdir -p \"$2\" && echo cfg >\"$2/config\";; esac\n")
+        subprocess.run(["mmd", "-i", fat, "::/backotter", "::/backotter/machines", "::/backotter/bin"], check=True)
+        subprocess.run(["mcopy", "-i", fat, stand_in, "::/backotter/bin/rustic-bko"], check=True)
+        with open(fat, "rb") as src, open(img, "r+b") as dst:
+            dst.seek(off)
+            shutil.copyfileobj(src, dst)
+        before = pathlib.Path(img).read_bytes()
+        work = os.path.join(tmp, "work")
+        os.makedirs(work)
+        args = os.path.join(tmp, "args")
+        with mock.patch.dict(os.environ, {"RUSTIC_ARGS": args}):
+            patches, disk, sha = BT.repo_setup(img, work)
+        self.assertEqual(pathlib.Path(img).read_bytes(), before)
+        self.assertTrue(patches and all(off <= o < off + size for o, _ in patches))
+        # Only the repository disk is left in TMP.
+        self.assertEqual(sorted(os.listdir(work)), ["repo.raw"])
+        after = bytearray(before)
+        for o, b in patches:
+            after[o:o + len(b)] = b
+        with open(fat, "wb") as f:
+            f.write(after[off:off + size])
+        m = f"::/backotter/machines/{BT.REPO_ID}"
+        body = subprocess.run(["mtype", "-i", fat, f"{m}/system.json"], check=True, capture_output=True).stdout
+        line = subprocess.run(["mtype", "-i", fat, f"{m}/system.json.sha256"], check=True,
+                              capture_output=True, text=True).stdout
+        import hashlib
+        self.assertEqual(line, hashlib.sha256(body).hexdigest() + "  system.json\n")
+        self.assertEqual(json.loads(body)["machine"]["install_id"], BT.REPO_ID)
+        calls = pathlib.Path(args).read_text().splitlines()
+        self.assertEqual([c.split()[-1] for c in calls], ["init", "data"])
+        self.assertTrue(all(" --password-file " in c and c.endswith(("init", "backup data")) for c in calls), calls)
+        self.assertEqual(len(sha), 64)
+        # The disk: ext4 labelled BKOREPO, the repository at /repo.
+        r = subprocess.run(["debugfs", "-R", "cat /repo/config", disk], capture_output=True, text=True)
+        self.assertEqual(r.stdout, "cfg\n", r.stderr)
+        lab = subprocess.run(["blkid", "-o", "value", "-s", "LABEL", disk], capture_output=True, text=True).stdout
+        self.assertEqual(lab.strip(), "BKOREPO")
 
 
 def settings(script, *args, env=None):

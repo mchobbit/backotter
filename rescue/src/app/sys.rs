@@ -169,12 +169,30 @@ pub trait Sys {
     fn reachable(&mut self, host: &str, port: u16, ms: u64) -> bool;
     /// Where bko-rescue keeps its files in RAM: `/run/bko-rescue`.
     fn run_base(&self) -> PathBuf;
+    /// Where a file for the stick waits while the stick is gone
+    /// (docs/design/rescue-ram.md, R5c): PENDING_DIR, its paths as on the
+    /// config partition.
+    fn pending_base(&self) -> PathBuf {
+        PathBuf::from(PENDING_DIR)
+    }
     /// Wait a little (a gauge's step).
     fn sleep_ms(&mut self, ms: u64);
     /// The room on the file system `dir` is on (statvfs): bytes free and
     /// the fragment size (FAT's cluster); None when it can't be read.
     fn room(&self, dir: &Path) -> Option<(u64, u64)>;
 }
+
+/// Where files for the stick wait while it is gone: the restore log and
+/// bug reports of a system run from RAM whose stick was pulled
+/// (docs/design/rescue-ram.md, R5c).  Under key-access's /run/backotter,
+/// root's alone.
+pub const PENDING_DIR: &str = "/run/backotter/pending";
+
+/// The source.json of the copy key-access makes of the config partition at
+/// boot (docs/design/rescue-ram.md, R5a; bko-holt's stick.rs `RAM_COPY`):
+/// there, this is the Linux image, which may run from RAM with its stick
+/// pulled.
+pub const RAM_COPY_SOURCE: &str = "/run/backotter/config/source.json";
 
 /// The real system.
 pub struct RealSys {

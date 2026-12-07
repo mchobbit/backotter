@@ -181,6 +181,10 @@ pub struct Stick {
     pub why: Option<String>,
     /// Partition N's device, for the reports.
     pub dev: Option<String>,
+    /// Read from the copy made at boot, the stick this system was started
+    /// from gone (`config_from` `ram_copy`, docs/design/rescue-ram.md, R5b):
+    /// nothing can be saved to the stick (R5c).
+    pub from_ram_copy: bool,
     pub machines: Vec<Machine>,
 }
 
@@ -254,7 +258,8 @@ pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
             m.this_computer = false;
         }
     }
-    Ok(Stick { state, why: opt_str(config, "why"), dev: opt_str(config, "dev"), machines })
+    let from_ram_copy = v.get_str("config_from") == Some("ram_copy");
+    Ok(Stick { state, why: opt_str(config, "why"), dev: opt_str(config, "dev"), from_ram_copy, machines })
 }
 
 #[cfg(test)]

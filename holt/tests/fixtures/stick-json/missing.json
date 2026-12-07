@@ -12,6 +12,8 @@
     "why": "this system wasn't started from a BackOtter rescue stick: it has no /cdrom/.disk/backotter.json",
     "dev": null
   },
+  "config_from": null,
+  "ram_copy": null,
   "image": null,
   "stick": null,
   "here": {

@@ -8,6 +8,15 @@
 # has backotter/ssh_host_ed25519_key, the stick presents that host key instead of
 # making a new one.  Nothing survives a reboot: the stick's root filesystem lives
 # in RAM.
+#
+# While the partition is mounted (read-only, once, and unmounted at once:
+# docs/design/rescue-ram.md, R5), it also copies the stick's settings into
+# RAM, /run/backotter/config/ (root only), for when the stick is pulled after
+# a run from RAM: backotter/stick.json, settings.toml, and each machine's
+# system.json, system.prev.json and their .sha256, nothing else (no keys, no
+# reports, no logs), each within the size bko-holt stick reads, and
+# source.json, which partition the copy came from.  bko-holt stick reads the
+# copy only once that stick is gone (R5b); nothing writes it back.
 
 set -euo pipefail
 
@@ -31,10 +40,118 @@ while read -r part type; do
 done < <(lsblk -lnpo NAME,TYPE "/dev/$disk")
 [[ -n $config ]] || exit 0
 
+# The limits bko-holt stick reads the partition by (holt/src/stick.rs's
+# SMALL_MAX, SYSTEM_MAX, MACHINES_MAX).
+small_max=$((64 << 10))
+system_max=$((64 << 20))
+machines_max=64
+uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+# ci_find DIR NAME: DIR's entry named NAME, case aside (FAT may show a short
+# name in capitals), printed; fails when there is none.
+ci_find() {
+    local e n
+    for e in "$1"/*; do
+        n=${e##*/}
+        [[ ${n,,} == "${2,,}" ]] || continue
+        printf '%s\n' "$e"
+        return 0
+    done
+    return 1
+}
+
+# copy_one FROM-DIR NAME TO-DIR MAX: FROM-DIR's NAME (case aside) into TO-DIR
+# under NAME, when it is a regular file no bigger than MAX and the copy's
+# memory budget has room for it.  Not there is no fault; too big for the
+# budget makes the copy incomplete.
+copy_one() {
+    local f size
+    f=$(ci_find "$1" "$2") || return 0
+    [[ -f $f && ! -L $f ]] || return 0
+    size=$(stat -c %s -- "$f") || return 1
+    if ((size > $4)); then
+        echo "key-access: ${f#"$mnt"/} is $size bytes, over bko-holt's $4: not copied" >&2
+        return 0
+    fi
+    if ((copied + size > budget)); then
+        complete=false
+        return 0
+    fi
+    install -m 600 -- "$f" "$3/$2" || return 1
+    copied=$((copied + size))
+}
+
+# copy_config MNT DEV: the copy in RAM of the config partition DEV, mounted
+# at MNT (docs/design/rescue-ram.md, R5a), made in a new directory and put in
+# place whole.  Its memory budget is a quarter of the memory available.
+copy_config() {
+    local from=$1 dev=$2 new top m d id ids=() avail partuuid serial label image_id
+    local copied=0 complete=true budget
+    top=$(ci_find "$from" backotter) && [[ -d $top && ! -L $top ]] || return 0
+    avail=$(awk '/^MemAvailable:/ { print $2 * 1024; exit }' /proc/meminfo)
+    budget=$((${avail:-0} / 4))
+    new=$(mktemp -d "$run/config.new.XXXXXX") || return 1
+    mkdir -m 700 "$new/backotter" "$new/backotter/machines" || { rm -rf "$new"; return 1; }
+    if ! { copy_one "$top" stick.json "$new/backotter" "$small_max" &&
+        copy_one "$top" settings.toml "$new/backotter" "$small_max"; }; then
+        rm -rf "$new"
+        return 1
+    fi
+    if m=$(ci_find "$top" machines) && [[ -d $m && ! -L $m ]]; then
+        # Install IDs only (stick.rs's is_uuid), the first MACHINES_MAX by name.
+        for d in "$m"/*; do
+            id=${d##*/}
+            [[ -d $d && ! -L $d && $id =~ $uuid_re ]] && ids+=("$id")
+        done
+        if ((${#ids[@]})); then
+            mapfile -t ids < <(printf '%s\n' "${ids[@]}" | LC_ALL=C sort | head -n "$machines_max")
+        fi
+        # Every machine's system.json before any machine's previous one.
+        for id in "${ids[@]}"; do
+            if ! { mkdir -m 700 "$new/backotter/machines/$id" &&
+                copy_one "$m/$id" system.json "$new/backotter/machines/$id" "$system_max" &&
+                copy_one "$m/$id" system.json.sha256 "$new/backotter/machines/$id" "$small_max"; }; then
+                rm -rf "$new"
+                return 1
+            fi
+        done
+        for id in "${ids[@]}"; do
+            if ! { copy_one "$m/$id" system.prev.json "$new/backotter/machines/$id" "$system_max" &&
+                copy_one "$m/$id" system.prev.json.sha256 "$new/backotter/machines/$id" "$small_max"; }; then
+                rm -rf "$new"
+                return 1
+            fi
+        done
+    fi
+    partuuid=$(blkid -p -o value -s PART_ENTRY_UUID "$dev" 2>/dev/null) || partuuid=
+    serial=$(blkid -p -o value -s UUID "$dev" 2>/dev/null) || serial=
+    label=$(blkid -p -o value -s LABEL "$dev" 2>/dev/null) || label=
+    image_id=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("image_id") or "")' \
+        /cdrom/.disk/backotter.json 2>/dev/null) || image_id=
+    python3 -c 'import json, sys, time
+keys = ("partuuid", "fat_serial", "label", "image_id")
+d = {"format": "backotter-config-copy", "schema": 1}
+d.update({k: (v or None) for k, v in zip(keys, sys.argv[2:6])})
+d["copied"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+d["complete"] = sys.argv[6] == "true"
+d["bytes"] = int(sys.argv[7])
+with open(sys.argv[1], "x") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")' "$new/source.json" "$partuuid" "$serial" "$label" "$image_id" "$complete" "$copied" ||
+        { rm -rf "$new"; return 1; }
+    chmod 600 "$new/source.json"
+    rm -rf "$run/config"
+    mv -T "$new" "$run/config" || { rm -rf "$new"; return 1; }
+    [[ $complete == true ]] ||
+        echo "key-access: the copy of the stick's settings in RAM left files out: over a quarter of the memory available" >&2
+}
+
 mkdir -p -m 700 "$run"
 mnt=$(mktemp -d "$run/config.XXXXXX")
 trap 'umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true' EXIT
 mount -t vfat -o ro,nosuid,nodev,noexec "$config" "$mnt"
+(umask 077; copy_config "$mnt" "$config") ||
+    echo "key-access: no copy of the stick's settings in RAM: bko-holt stick reads the stick only" >&2
 keys=$run/authorized_keys
 : >"$keys"
 chmod 600 "$keys"

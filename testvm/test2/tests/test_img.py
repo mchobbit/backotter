@@ -2004,8 +2004,11 @@ class BootModes(unittest.TestCase):
 
     def test_toram_modes_and_the_swap_disk(self):
         # docs/design/rescue-ram.md: --toram, --low-memory; --swap-disk on uefi and the *-toram modes.
+        # R5d: *-toram-repo, the toram modes with --repo-disk.
         modes = {"bios-toram": ("bios", "--toram", True), "uefi-secureboot-toram": ("uefi-secureboot", "--toram", True),
-                 "uefi-toram-lowmem": ("uefi", "--low-memory", False), "bios": ("bios", None, False)}
+                 "uefi-toram-lowmem": ("uefi", "--low-memory", False), "bios": ("bios", None, False),
+                 "uefi-toram-repo": ("uefi", "--toram", True), "uefi-secureboot-toram-repo": ("uefi-secureboot", "--toram", True),
+                 "bios-toram-repo": ("bios", "--toram", True)}
         r = self.run_modes(modes=tuple(modes))
         self.assertEqual(r.returncode, 0, r.stderr)
         for m, (fw, flag, swap) in modes.items():
@@ -2013,9 +2016,10 @@ class BootModes(unittest.TestCase):
             self.assertEqual(out[1], fw, out)
             self.assertEqual([f for f in out if f in ("--toram", "--low-memory")], [flag] if flag else [], out)
             self.assertEqual("--swap-disk" in out, swap, out)
+            self.assertEqual("--repo-disk" in out, m.endswith("-toram-repo"), out)
         r = self.run_modes(modes=("uefi",))
         self.assertIn("--swap-disk", rd(os.path.join(self.out, "boot-uefi.out")).split())
-        for m in ("uefi-toram", "bios-toram-lowmem"):
+        for m in ("uefi-toram", "bios-toram-lowmem", "uefi-toram-repo"):
             bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, m],
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(bsd.returncode, 2, bsd.stderr)

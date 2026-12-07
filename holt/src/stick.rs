@@ -11,6 +11,14 @@
 //! mounted nowhere, and nothing on it is trusted: each file has its limit,
 //! each machine's system.json its checksum.
 //!
+//! Linux, when the stick this system was started from isn't there to read
+//! (pulled after a run from RAM, or another stick in its place), the copy
+//! key-access made of the partition at boot (`RAM_COPY`,
+//! docs/design/rescue-ram.md, R5) is read instead, the same way: each file
+//! its limit, each system.json its checksum.  `config_from` says which was
+//! read, `ram_copy` the copy's source.json.  A stick that is there is
+//! always read: it is the fresher copy.
+//!
 //! The layout isn't in the document: only what the Machine screen shows of
 //! each machine, its state, and whether its system.json carries a layout
 //! (`layout`: present, left out and why, or none; holt-json.md's open
@@ -40,7 +48,8 @@ pub const USAGE: &str = "Usage: bko-holt stick --json
 
 Reads the BackOtter rescue stick's config partition (backotter/ on its
 BACKOTTER partition) off the disk this system was started from, without
-mounting it, and writes what it holds as one JSON document
+mounting it (on Linux, once that stick is gone, the copy made of it at
+boot in /run/backotter/config), and writes what it holds as one JSON document
 (`bko-holt-stick`, docs/design/holt-json.md) on standard output: the
 partition's state, and each machine's hostname, OS, backup time and
 sequence, DMI UUID, repository, checksum state and whether its system.json
@@ -422,6 +431,8 @@ fn scan(sys: &Sys, fam: Option<Family>, keep: Option<&str>) -> Scan {
         keep: keep.map(str::to_string),
         kept: Vec::new(),
         others: 0,
+        from: None,
+        ram_copy: Value::Null,
     };
     let r = read(sys, fam, &mut d);
     let (state, why) = match &r {
@@ -433,6 +444,7 @@ fn scan(sys: &Sys, fam: Option<Family>, keep: Option<&str>) -> Scan {
         d.machines.clear();
         d.kept.clear();
         d.others = 0;
+        d.from = None;
     }
     let here_uuid = dmi_uuid_here(sys, fam);
     let mine = this_computer(&d.machines, here_uuid.as_deref());
@@ -453,6 +465,8 @@ fn scan(sys: &Sys, fam: Option<Family>, keep: Option<&str>) -> Scan {
     let doc = jsonout::header("bko-holt-stick")
         .set("boot_disk", d.boot_disk)
         .set("config", config)
+        .set("config_from", d.from)
+        .set("ram_copy", d.ram_copy)
         .set("image", d.image)
         .set("stick", d.stick)
         .set("here", Obj::new().set("dmi_uuid", here_uuid))
@@ -746,6 +760,11 @@ struct Doc {
     kept: Vec<(String, Option<Vec<u8>>)>,
     /// With `keep`, the machine directories not read.
     others: usize,
+    /// Where the config was read from when it was (`config_from`):
+    /// `stick`, or `ram_copy` (docs/design/rescue-ram.md, R5b).
+    from: Option<&'static str>,
+    /// The RAM copy's source.json fields, when the config is read from it.
+    ram_copy: Value,
 }
 
 fn note(code: &str, text: impl Into<String>) -> Value {
@@ -797,20 +816,52 @@ fn read(sys: &Sys, fam: Option<Family>, d: &mut Doc) -> Result<(), NotOk> {
             "the config partition is read off the stick's device: run bko-holt stick as root",
         ));
     }
-    let loc = match fam {
-        None => locate_linux(sys, &m)?,
-        Some(Family::Illumos) => locate_by_marker(sys, &m)?,
-        Some(f) => locate_by_root(sys, f, &m)?,
+    let gone = match read_stick(sys, fam, &m, d) {
+        Ok(()) => {
+            d.from = Some("stick");
+            return Ok(());
+        }
+        Err((n, false)) => return Err(n),
+        Err((n, true)) => n,
     };
+    // Linux only: the BSDs', Haiku's and illumos' images make no copy.
+    if fam.is_some() {
+        return Err(gone);
+    }
+    read_ram_copy(sys, &m, d, &gone).unwrap_or(Err(gone))
+}
+
+/// The config partition of the stick this system was started from, read
+/// off its device.  Err's flag: the stick this system was started from
+/// isn't the one read (Linux: none where /cdrom or live-media= says, or,
+/// run from RAM, a partition there that isn't the marker's), so the copy
+/// made at boot may stand in (`read_ram_copy`).
+fn read_stick(
+    sys: &Sys,
+    fam: Option<Family>,
+    m: &Marker,
+    d: &mut Doc,
+) -> Result<(), (NotOk, bool)> {
+    let loc = match fam {
+        None => locate_linux(sys, m).map_err(|n| (n, true))?,
+        Some(Family::Illumos) => locate_by_marker(sys, m).map_err(|n| (n, false))?,
+        Some(f) => locate_by_root(sys, f, m).map_err(|n| (n, false))?,
+    };
+    // Run from RAM, the stick is found by the partition the command line
+    // names: another stick plugged in its place has a partition there too.
+    let swapped = loc.found_by == "live_media";
     d.boot_disk = Obj::new()
         .set("node", loc.node.as_str())
         .set("found_by", loc.found_by)
         .build();
     d.dev = loc.dev.clone();
     let src = crate::other::open(sys, &loc.disk).ok_or_else(|| {
-        not_ok(
-            "unreadable",
-            format!("{} can't be opened for reading", loc.disk.path),
+        (
+            not_ok(
+                "unreadable",
+                format!("{} can't be opened for reading", loc.disk.path),
+            ),
+            false,
         )
     })?;
     let part = OffsetSource {
@@ -820,25 +871,259 @@ fn read(sys: &Sys, fam: Option<Family>, d: &mut Doc) -> Result<(), NotOk> {
     };
     let want = m.sectors.saturating_mul(512);
     if loc.size != want {
-        return Err(not_ok(
-            "damaged",
-            format!(
-                "partition {} of {} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
-                m.number, loc.node, loc.size
+        return Err((
+            not_ok(
+                "damaged",
+                format!(
+                    "partition {} of {} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
+                    m.number, loc.node, loc.size
+                ),
             ),
+            swapped,
         ));
     }
-    let vol = Volume::open(&part).map_err(|e| not_ok("damaged", format!("partition {} of {} isn't a FAT file system this can read ({e}): reformatted, or damaged", m.number, loc.node)))?;
-    check_identity(&vol, &m).map_err(|e| {
-        not_ok(
-            "damaged",
-            format!(
-                "partition {} of {}: {e}: it was reformatted after the stick was written",
-                m.number, loc.node
+    let vol = Volume::open(&part).map_err(|e| (not_ok("damaged", format!("partition {} of {} isn't a FAT file system this can read ({e}): reformatted, or damaged", m.number, loc.node)), swapped))?;
+    check_identity(&vol, m).map_err(|e| {
+        (
+            not_ok(
+                "damaged",
+                format!(
+                    "partition {} of {}: {e}: it was reformatted after the stick was written",
+                    m.number, loc.node
+                ),
             ),
+            swapped,
         )
     })?;
-    read_config(&vol, &m, d)
+    read_config(&vol, m, d).map_err(|n| {
+        let s = swapped && n.state == "damaged";
+        (n, s)
+    })
+}
+
+/// Where the Linux image's key-access copies the config partition at boot
+/// (docs/design/rescue-ram.md, R5a): `backotter/` as on the partition (only
+/// stick.json, settings.toml and each machine's system.json,
+/// system.prev.json and their .sha256), and source.json beside it.
+pub const RAM_COPY: &str = "/run/backotter/config";
+
+/// source.json's `format`.
+pub const RAM_COPY_FORMAT: &str = "backotter-config-copy";
+
+/// The config from the copy made at boot, the stick it was made from being
+/// gone (GONE says why the stick wasn't read): None when there is no copy
+/// (no source.json), else as `read_config` (rescue-ram.md, R5b).  The copy
+/// is ours only in a directory of this user's that no one else may write,
+/// made from a partition with the marker's image, serial and label.
+fn read_ram_copy(sys: &Sys, m: &Marker, d: &mut Doc, gone: &NotOk) -> Option<Result<(), NotOk>> {
+    use std::os::unix::fs::MetadataExt;
+    let src = sys.read_user_file(&format!("{RAM_COPY}/source.json"), SMALL_MAX)?;
+    d.boot_disk = Value::Null;
+    d.dev = None;
+    d.stick = Value::Null;
+    d.machines.clear();
+    d.notes.clear();
+    d.kept.clear();
+    d.others = 0;
+    let damaged = |e: String| {
+        Some(Err(not_ok(
+            "damaged",
+            format!(
+                "the stick isn't read ({}), and the copy of its config made at boot ({RAM_COPY}) {e}",
+                gone.why
+            ),
+        )))
+    };
+    match std::fs::symlink_metadata(sys.p(RAM_COPY)) {
+        Ok(md) if md.is_dir() && md.uid() == crate::sys::euid() && md.mode() & 0o022 == 0 => {}
+        _ => return damaged("isn't a directory of this user's that no one else may write".into()),
+    }
+    let Some(v) = std::str::from_utf8(&src)
+        .ok()
+        .and_then(|t| crate::json::parse(t).ok())
+    else {
+        return damaged("has a source.json that isn't JSON".into());
+    };
+    if v.get_str("format") != Some(RAM_COPY_FORMAT) {
+        return damaged(format!(
+            "has a source.json that isn't a {RAM_COPY_FORMAT} document"
+        ));
+    }
+    let field = |k: &str| v.get_str(k).filter(|x| x.len() <= 64);
+    if field("image_id") != Some(m.image_id.as_str())
+        || !field("fat_serial").is_some_and(|x| x.eq_ignore_ascii_case(&m.fat_serial))
+        || !field("label").is_some_and(|x| x.eq_ignore_ascii_case(&m.label))
+    {
+        return damaged(format!(
+            "was made from another partition than the image's (image {}, serial {}, label {})",
+            m.image_id, m.fat_serial, m.label
+        ));
+    }
+    let copied = field("copied").filter(|t| is_utc_stamp(t));
+    let partuuid = field("partuuid").filter(|u| is_uuid(u));
+    let complete = v.get_bool("complete") != Some(false);
+    if let Err(n) = read_config(&RamDir::new(sys, RAM_COPY), m, d) {
+        return Some(Err(not_ok(
+            n.state,
+            format!(
+                "the stick isn't read ({}), and the copy of its config made at boot: {}",
+                gone.why, n.why
+            ),
+        )));
+    }
+    d.from = Some("ram_copy");
+    d.ram_copy = Obj::new()
+        .set("partuuid", partuuid)
+        .set("fat_serial", m.fat_serial.as_str())
+        .set("label", m.label.as_str())
+        .set("image_id", m.image_id.as_str())
+        .set("copied", copied)
+        .set("complete", complete)
+        .build();
+    d.notes.insert(0, note(
+        "config_from_ram_copy",
+        format!(
+            "the stick isn't read ({}): this is the copy of its config made at boot{}; nothing is saved to the stick until it is plugged in again",
+            gone.why,
+            copied.map(|c| format!(", {c}")).unwrap_or_default()
+        ),
+    ));
+    if !complete {
+        d.notes.insert(1, note(
+            "ram_copy_incomplete",
+            "the copy made at boot left files out (too big for this computer's memory): a machine may be missing, or its previous system.json",
+        ));
+    }
+    Some(Ok(()))
+}
+
+/// What `read_config` reads: the partition (fatfs.rs's `Volume`), or the
+/// copy made at boot (`RamDir`).
+trait Store {
+    /// The entries of directory DIR (the top when None).
+    fn read_dir(&self, dir: Option<&Entry>) -> Result<Vec<Entry>, String>;
+    /// File E's bytes, an error when it is bigger than MAX.
+    fn read_file(&self, e: &Entry, max: u64) -> Result<Vec<u8>, String>;
+    /// The entry at PATH (slash-separated, from the top), its names
+    /// compared without regard to ASCII case.
+    fn find(&self, path: &str) -> Result<Option<Entry>, String> {
+        let mut at: Option<Entry> = None;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            if at.as_ref().is_some_and(|e| !e.dir) {
+                return Ok(None);
+            }
+            match self
+                .read_dir(at.as_ref())?
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(part))
+            {
+                Some(e) => at = Some(e),
+                None => return Ok(None),
+            }
+        }
+        Ok(at)
+    }
+}
+
+impl Store for Volume<'_> {
+    fn read_dir(&self, dir: Option<&Entry>) -> Result<Vec<Entry>, String> {
+        Volume::read_dir(self, dir)
+    }
+    fn read_file(&self, e: &Entry, max: u64) -> Result<Vec<u8>, String> {
+        Volume::read_file(self, e, max)
+    }
+    fn find(&self, path: &str) -> Result<Option<Entry>, String> {
+        Volume::find(self, path)
+    }
+}
+
+/// The copy made at boot, a directory tree under ROOT read as the
+/// partition is: an entry's `cluster` is its path's index in `paths`, and
+/// only directories and regular files are entries (never a link: each
+/// file is opened without following one, `Sys::read_user_file`).
+struct RamDir<'a> {
+    sys: &'a Sys,
+    root: String,
+    paths: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> RamDir<'a> {
+    fn new(sys: &'a Sys, root: &str) -> Self {
+        Self {
+            sys,
+            root: root.to_string(),
+            paths: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn path(&self, e: &Entry) -> Option<String> {
+        self.paths.borrow().get(e.cluster as usize).cloned()
+    }
+}
+
+impl Store for RamDir<'_> {
+    fn read_dir(&self, dir: Option<&Entry>) -> Result<Vec<Entry>, String> {
+        let base = match dir {
+            None => self.root.clone(),
+            Some(e) if !e.dir => return Err(format!("{} isn't a directory", e.name)),
+            Some(e) => self
+                .path(e)
+                .ok_or_else(|| format!("{}: not a directory of the copy", e.name))?,
+        };
+        match std::fs::symlink_metadata(self.sys.p(&base)) {
+            Ok(md) if md.is_dir() => {}
+            _ => return Err(format!("{base} isn't a directory")),
+        }
+        let names = self.sys.list(&base);
+        if names.len() > crate::fatfs::DIR_ENTRIES_MAX {
+            return Err(format!(
+                "a directory has more than {} entries",
+                crate::fatfs::DIR_ENTRIES_MAX
+            ));
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let path = format!("{base}/{name}");
+            let Ok(md) = std::fs::symlink_metadata(self.sys.p(&path)) else {
+                continue;
+            };
+            let (dir, size) = if md.is_dir() {
+                (true, 0)
+            } else if md.is_file() {
+                (false, u32::try_from(md.len()).unwrap_or(u32::MAX))
+            } else {
+                continue;
+            };
+            let mut paths = self.paths.borrow_mut();
+            let Ok(cluster) = u32::try_from(paths.len()) else {
+                return Err("too many entries".into());
+            };
+            paths.push(path);
+            out.push(Entry {
+                name,
+                dir,
+                cluster,
+                size,
+            });
+        }
+        Ok(out)
+    }
+
+    fn read_file(&self, e: &Entry, max: u64) -> Result<Vec<u8>, String> {
+        if e.dir {
+            return Err(format!("{} is a directory", e.name));
+        }
+        let size = u64::from(e.size);
+        if size > max {
+            return Err(format!("{} is {size} bytes, more than {max}", e.name));
+        }
+        let path = self
+            .path(e)
+            .ok_or_else(|| format!("{}: not a file of the copy", e.name))?;
+        self.sys
+            .read_user_file(&path, max)
+            .ok_or_else(|| format!("{} can't be read, or is more than {max} bytes", e.name))
+    }
 }
 
 /// Whether VOL is the partition the image made: its volume serial and label.
@@ -874,7 +1159,7 @@ fn check_identity(vol: &Volume<'_>, m: &Marker) -> Result<(), String> {
 }
 
 /// stick.json, the note on settings.toml, and every machine.
-fn read_config(vol: &Volume<'_>, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
+fn read_config(vol: &dyn Store, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
     let damaged = |e: String| not_ok("damaged", e);
     let dir = vol
         .find(DIR)
@@ -965,7 +1250,7 @@ fn read_config(vol: &Volume<'_>, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
 
 /// One machine's entry, from its directory E, and the system.json bytes it
 /// was judged by, when they could be read.
-fn machine(vol: &Volume<'_>, e: &Entry, m: &Marker) -> (Value, Option<Vec<u8>>) {
+fn machine(vol: &dyn Store, e: &Entry, m: &Marker) -> (Value, Option<Vec<u8>>) {
     let id = e.name.as_str();
     let path = format!("{MACHINES}/{id}/system.json");
     let o = Obj::new().set("install_id", id).set("path", path.as_str());
@@ -995,7 +1280,7 @@ fn machine(vol: &Volume<'_>, e: &Entry, m: &Marker) -> (Value, Option<Vec<u8>>) 
 /// The row of machine ID, whose system.json at PATH is BODY and whose
 /// .sha256 is SUM.
 fn judge(
-    vol: &Volume<'_>,
+    vol: &dyn Store,
     o: Obj,
     id: &str,
     path: &str,
@@ -2453,6 +2738,265 @@ mod tests {
         let (v, code) = doc(&t);
         assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
         assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("live_media"));
+    }
+
+    /// The copy key-access makes at boot (docs/design/rescue-ram.md, R5a)
+    /// of `config(three())`, under /run/backotter/config: SOURCE is its
+    /// source.json.
+    fn ram_copy(t: &Tree, source: &str) {
+        let c = "/run/backotter/config";
+        t.file(&format!("{c}/source.json"), source)
+            .file(&format!("{c}/backotter/stick.json"), stick_json())
+            .file(
+                &format!("{c}/backotter/settings.toml"),
+                "format = \"backotter-settings\"\nschema = 1\n",
+            );
+        let rows = [
+            (
+                LOVELACE,
+                system(
+                    LOVELACE,
+                    "lovelace",
+                    "4C4C4544-0000-1111-2222-333344445555",
+                    ", \"password_hint\": \"the boat's name\"",
+                ),
+            ),
+            (
+                BABBAGE,
+                system(
+                    BABBAGE,
+                    "babbage",
+                    "11111111-2222-3333-4444-555555555555",
+                    "",
+                ),
+            ),
+            (
+                "2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6",
+                system("2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6", "hopper", "", ""),
+            ),
+        ];
+        for (id, body) in rows {
+            t.file(&format!("{c}/backotter/machines/{id}/system.json"), &body)
+                .file(
+                    &format!("{c}/backotter/machines/{id}/system.json.sha256"),
+                    sum(&body),
+                );
+        }
+    }
+
+    fn source(image_id: &str, serial: &str) -> String {
+        format!(
+            "{{\"format\": \"backotter-config-copy\", \"schema\": 1, \"partuuid\": \"0a1b2c3d-0000-4000-8000-000000000003\", \"fat_serial\": \"{serial}\", \"label\": \"BACKOTTER\", \"image_id\": \"{image_id}\", \"copied\": \"2026-12-07T09:00:00Z\", \"complete\": true}}\n"
+        )
+    }
+
+    #[test]
+    fn run_from_ram_with_the_stick_pulled_reads_the_copy_made_at_boot() {
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(&t, &source(IMAGE_ID, "3f2a-9c71"));
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.str_at(&["config", "state"]), Some("ok"));
+        assert_eq!(v.get_str("config_from"), Some("ram_copy"));
+        // Nothing to write to, and no boot disk read.
+        assert!(v.at(&["config", "dev"]).is_some_and(Value::is_null));
+        assert!(v.get("boot_disk").is_some_and(Value::is_null));
+        assert_eq!(v.u64_at(&["config", "partition"]), Some(3));
+        assert_eq!(v.str_at(&["ram_copy", "fat_serial"]), Some("3F2A-9C71"));
+        assert_eq!(v.str_at(&["ram_copy", "image_id"]), Some(IMAGE_ID));
+        assert_eq!(
+            v.str_at(&["ram_copy", "copied"]),
+            Some("2026-12-07T09:00:00Z")
+        );
+        assert_eq!(
+            v.str_at(&["ram_copy", "partuuid"]),
+            Some("0a1b2c3d-0000-4000-8000-000000000003")
+        );
+        assert_eq!(
+            v.at(&["ram_copy", "complete"]).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            v.str_at(&["stick", "stick_id"]),
+            Some("9d8c7b6a-0000-4000-8000-000000000001")
+        );
+        let ms = v.arr_at(&["machines"]);
+        let names: Vec<&str> = ms.iter().filter_map(|m| m.get_str("hostname")).collect();
+        assert_eq!(names, ["lovelace", "babbage", "hopper"]);
+        assert!(ms.iter().all(|m| m.get_str("state") == Some("ok")));
+        let notes: Vec<&str> = v
+            .arr_at(&["notes"])
+            .iter()
+            .filter_map(|n| n.get_str("code"))
+            .collect();
+        assert_eq!(notes, ["config_from_ram_copy", "settings_ignored"]);
+        let text = v.arr_at(&["notes"])[0].get_str("text").unwrap().to_string();
+        assert!(
+            text.contains("live-media=") && text.contains("2026-12-07T09:00:00Z"),
+            "{text}"
+        );
+        crate::testutil::golden_json("stick-json", "ram-copy", &v);
+        // A copy that left files out says so.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(
+            &t,
+            &source(IMAGE_ID, "3F2A-9C71").replace("\"complete\": true", "\"complete\": false"),
+        );
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(
+            v.arr_at(&["notes"])[1].get_str("code"),
+            Some("ram_copy_incomplete")
+        );
+        // The machine's copy (--copy) reads it the same way.
+        let d = private_dir();
+        let out = d.path().join("layout.json");
+        let r = copy_layout(&sys_of(&t), None, LOVELACE, &out);
+        let (code, _) = r.expect_err("lovelace's copy has no layout");
+        assert_eq!(code, jsonout::ErrorCode::NoLayout);
+    }
+
+    #[test]
+    fn the_stick_when_it_is_in_the_copy_only_when_it_is_gone() {
+        // Plugged in (by /cdrom, or run from RAM by live-media=): the stick,
+        // the fresher copy.
+        for link in [None, Some(true)] {
+            let t = linux_tree(&config(three()), None);
+            if link.is_some() {
+                toram(&t, true);
+            }
+            ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+            t.file(
+                "/run/backotter/config/backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/system.json",
+                "{}",
+            );
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{}", v.pretty());
+            assert_eq!(v.get_str("config_from"), Some("stick"));
+            assert!(v.get("ram_copy").is_some_and(Value::is_null));
+            assert_eq!(v.str_at(&["config", "dev"]), Some("/dev/sdc3"));
+            assert!(
+                v.arr_at(&["machines"])
+                    .iter()
+                    .all(|m| m.get_str("state") == Some("ok"))
+            );
+        }
+        // Another image's stick in its place: the copy of the one booted.
+        let mut c = config(three());
+        c[39] ^= 1;
+        let t = linux_tree(&c, None);
+        toram(&t, true);
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.get_str("config_from"), Some("ram_copy"));
+        assert!(v.get("boot_disk").is_some_and(Value::is_null));
+        let text = v.arr_at(&["notes"])[0].get_str("text").unwrap().to_string();
+        assert!(text.contains("FAT serial"), "{text}");
+        // Booted normally (no toram), a /cdrom on the stick that reads
+        // damaged is reported, never covered by the copy.
+        let t = linux_tree(&c, None);
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
+        assert!(v.get("config_from").is_some_and(Value::is_null));
+        // Neither: no copy, no stick, as before.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("missing")));
+        assert!(v.get("config_from").is_some_and(Value::is_null));
+        assert!(v.get("ram_copy").is_some_and(Value::is_null));
+    }
+
+    #[test]
+    fn the_copy_made_at_boot_is_checked_as_the_stick_is() {
+        use std::os::unix::fs::PermissionsExt;
+        // A checksum that doesn't match: the row says so, as on the stick.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        t.file(
+            &format!("/run/backotter/config/backotter/machines/{BABBAGE}/system.json.sha256"),
+            sum("something else"),
+        );
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        let ms = v.arr_at(&["machines"]);
+        assert_eq!(ms[1].get_str("state"), Some("checksum_bad"));
+        assert_eq!(ms[0].get_str("state"), Some("ok"));
+        // A link in the copy is no file of it.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        let f = format!("/run/backotter/config/backotter/machines/{LOVELACE}/system.json");
+        std::fs::remove_file(t.p(&f)).unwrap();
+        t.symlink(&f, "/etc/shadow");
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        let m = &v.arr_at(&["machines"])[0];
+        assert_eq!(m.get_str("state"), Some("unreadable"));
+        assert!(
+            m.get_str("why").unwrap().contains("is missing"),
+            "{}",
+            v.pretty()
+        );
+        // Each file's limit: a stick.json over 64 KiB.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        t.file(
+            "/run/backotter/config/backotter/stick.json",
+            " ".repeat(usize::try_from(SMALL_MAX + 1).unwrap()),
+        );
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
+        let why = v.str_at(&["config", "why"]).unwrap();
+        assert!(
+            why.contains("copy of its config made at boot") && why.contains("stick.json"),
+            "{why}"
+        );
+        // A copy of another image's partition, or another serial: damaged.
+        for src in [source(BABBAGE, "3F2A-9C71"), source(IMAGE_ID, "3F2A-9C72")] {
+            let t = linux_tree(&config(three()), None);
+            toram(&t, false);
+            ram_copy(&t, &src);
+            let (v, code) = doc(&t);
+            assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
+            assert!(
+                v.str_at(&["config", "why"])
+                    .unwrap()
+                    .contains("another partition")
+            );
+            assert!(
+                v.arr_at(&["machines"]).is_empty()
+                    && v.get("config_from").is_some_and(Value::is_null)
+            );
+        }
+        // source.json that isn't one.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(&t, "{\"format\": \"something\"}");
+        let (_, code) = doc(&t);
+        assert_eq!(code, 1);
+        // A directory others may write isn't taken.
+        let t = linux_tree(&config(three()), None);
+        toram(&t, false);
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        std::fs::set_permissions(
+            t.p("/run/backotter/config"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let (v, code) = doc(&t);
+        assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
+        assert!(
+            v.str_at(&["config", "why"])
+                .unwrap()
+                .contains("no one else may write")
+        );
     }
 
     #[test]

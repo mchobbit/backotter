@@ -4774,7 +4774,7 @@ warnings in stick.rs's tests (26a79e4a).
     copied off; each is at most 2 MiB, and `room_check` already takes the
     size of each log in the folder (`Room.logs`).  Or keep today's build.
 27. **A SUBPATH backup off Linux with restic-bko** (from open question
-    23's build, 2026-12-07; open).  On Linux the staging root gives a
+    23's build, 2026-12-07; answered 2026-12-07 by the user: refuse it, as built; bko backs up whole machines only for now, so no SUBPATH backup is offered on any platform until the user widens bko).  On Linux the staging root gives a
     `SNAPSHOT:SUBPATH` backup P its own `paths` under both archivers
     (stick-config.md, step 2, sub-step 9: restic-bko backs up S/P's
     relative path from S).  Off Linux nothing is staged: rustic-bko gets
@@ -4892,7 +4892,7 @@ warnings in stick.rs's tests (26a79e4a).
     nothing: the backup tool says the read-back failed at backup time,
     and Disks says when the stick's copy was written.
 33. **Desktop layouts at each backup** (from RT10l's build, 2026-12-07;
-    open).  `dump --keyboard-desktop` reads the users' own layouts (KDE's
+    answered: approved 2026-12-07 by the user, the recommendation; the system's own layout (`canonical`, `at_setup`, `boot_prompt`) is in system.json, plain text, at every backup).  `dump --keyboard-desktop` reads the users' own layouts (KDE's
     kxkbrc, GNOME's dconf, Xfce, sway, Hyprland, COSMIC) under their
     homes, as open question 3 asked: no user name is written, but the
     backup tool would read files under `/home` as root at every backup,

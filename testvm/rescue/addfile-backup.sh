@@ -12,6 +12,9 @@
 #                     [--system-json FILE] [--as-path P]
 #                     [--exclude /PATTERN]...
 #                     -- ARCHIVER [ARGS...] backup [BACKUP-ARGS...]
+#   addfile-backup.sh --parse-mounts OS < TABLE
+#                     (tests: TABLE's mounts as this reads them, one a
+#                     line, TYPE<tab>MOUNT POINT; OS as uname -s says it)
 #
 # Off Linux there is no private mount namespace (FreeBSD's nullfs or
 # illumos' lofs would be seen by the whole system; OpenBSD and Haiku have no
@@ -27,7 +30,11 @@
 #     attributes; /.bko-holt and /.bko-holt/luks-headers are made, mode
 #     0700, owned and timed as the first file below them (by path).  A
 #     /.bko-holt of the root file system's own (one an older backup left?)
-#     is excluded, with a note: the name is the backup tool's;
+#     is excluded, with a note: the name is the backup tool's.  FILE and
+#     DIR must be on a mount that isn't backed up (else they would be in
+#     the snapshot twice, the second time at their own path), or this
+#     refuses them; that it is in RAM is the backup tool's (holt-json.md's
+#     open question 31);
 #   - the file systems backed up are the --fs ones, / among them.  Every
 #     other mount point in the mount table is kept as a directory, its
 #     contents excluded (rustic-bko --glob '!M/*', restic-bko --exclude
@@ -35,6 +42,20 @@
 #     system's root's (no bind shows the directory under it off Linux).  A
 #     --fs below a mount that isn't given is refused, and so is a mount
 #     point an exclude pattern can't name exactly (one with * ? [ or \);
+#   - a mount point that isn't a directory (illumos mounts some on files)
+#     and isn't below another mount not given: the file under it can't be
+#     read off Linux, so the archiver would keep the mounted one in its
+#     place.  illumos' mntfs (/etc/mnttab) and sharefs
+#     (/etc/dfs/sharetab), which the kernel and SMF mount over the file
+#     at every boot, are kept so, with a note: the restored file is the
+#     table as it was, under the mount.  Any other is refused
+#     (holt-json.md's open question 30: what lies under a mount point off
+#     Linux);
+#   - Haiku's packagefs (/boot/system, /boot/home/config) is refused: the
+#     system's packages, settings and the rest lie under it, which off
+#     Linux can't be read but through it, and through it they come mixed
+#     with the packages' read-only contents (holt-json.md's open question
+#     29).  So no Haiku backup is made here yet;
 #   - --exclude /PATTERN, a system path, is the archiver's own: rustic-bko
 #     --glob '!/PATTERN', restic-bko --exclude /PATTERN.
 #
@@ -52,13 +73,20 @@
 # --exclude after -- (give --exclude before --, so one command line works
 # on Linux too).  Which archiver it is comes from what it says it is
 # (rustic-bko's --version, restic-bko's `version`).  The archiver runs as
-# this script's child and gets its SIGTERM and SIGHUP; a terminal's ^C
-# reaches it itself.  Nothing is mounted, so nothing is left to unmount; a
-# process the archiver leaves (an sftp backend's ssh) isn't stopped.  Its
+# this script's child, with this script's stdin (a password piped in, or
+# restic-bko's prompt), and gets its SIGTERM and SIGHUP.  A terminal's ^C
+# reaches it itself, in our process group: a command sh starts in the
+# background has SIGINT ignored, but both archivers set their own handler
+# (Go's signal.Notify, rustic's ctrlc), which undoes that.  Nothing is
+# mounted, so nothing is left to unmount; a process the archiver leaves
+# (an sftp backend's ssh) isn't stopped.  Its
 # exit status is the archiver's (2 when this refuses its arguments, 1 when
 # what it finds is wrong).
 #
-# POSIX sh and the base system's own tools (mount, awk, sed, ls, id, uname).
+# POSIX sh and the base system's own tools (mount, df, awk, sed, ls, id,
+# uname, dirname).  stage-backup.sh hands over to this off Linux only
+# where bash is installed (it is a bash script): FreeBSD, NetBSD, OpenBSD
+# and DragonFly have none in base, so there run this one itself.
 set -eu
 umask 022
 
@@ -67,13 +95,55 @@ die() { echo "$prog: $*" >&2; exit 2; }
 fail() { echo "$prog: $*" >&2; exit 1; }
 say() { echo "$prog: $*" >&2; }
 
+nl='
+'
+tab=$(printf '\t')
+esc=$(printf '\033')
+
+# The mount table's text (OS's: Linux /proc/self/mountinfo, FreeBSD and
+# DragonFly `mount -p`, NetBSD and OpenBSD `mount`, illumos /etc/mnttab,
+# Haiku `df`) on stdin; out, one line a mount, TYPE<tab>MOUNT POINT, the
+# escapes (\040 for a space) decoded where the table has them.  Haiku's
+# df prints each mount point alone on a line, in bold (ESC[1m ... ESC[0m,
+# through a pipe too), padded with spaces, its type first on the next.
+octal_awk='
+function dec(s,    out, i, c) {
+    out = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" && substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+            out = out sprintf("%c", (substr(s, i + 1, 1) * 64) + (substr(s, i + 2, 1) * 8) + substr(s, i + 3, 1))
+            i += 3
+        } else out = out c
+    }
+    return out
+}'
+parse_mounts() {
+    case $1 in
+        Linux) awk "$octal_awk"' { for (i = 7; i < NF && $i != "-"; i++) ; print $(i + 1) "\t" dec($5) }' ;;
+        FreeBSD|DragonFly) awk "$octal_awk"' NF >= 3 { print $3 "\t" dec($2) }' ;;
+        NetBSD|OpenBSD) sed -n "s/^.* on \(\/.*\) type \([^ ]*\) (.*)\$/\2$tab\1/p" ;;
+        SunOS) awk -F "$tab" 'NF >= 3 { print $3 "\t" $2 }' ;;
+        Haiku)
+            awk -v esc="$esc" '
+                { gsub(esc "\\[[0-9;]*m", "") }
+                /^\// { mp = $0; sub(/[ \t]+$/, "", mp); next }
+                mp != "" && NF { print $1 "\t" mp }
+                { mp = "" }' ;;
+        *) return 1 ;;
+    esac
+}
+if [ "${1:-}" = --parse-mounts ]; then
+    [ $# -eq 2 ] || die "--parse-mounts OS, the table on stdin"
+    parse_mounts "$2" || die "no mount table reader for $2"
+    exit 0
+fi
+
 usage() {
     sed -n '/^# Usage/,/-- ARCHIVER/p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
-nl='
-'
 FS='' EXCLUDES='' HEADERS='' SYSJSON='' ASPATH=/
 while [ $# -gt 0 ]; do
     case $1 in
@@ -175,38 +245,37 @@ if [ -n "$SYSJSON" ]; then
     case $SYSJSON in *"$nl"*) die "--system-json: a path with a newline" ;; esac
 fi
 
-# The mount table's mount points, one a line (escapes such as \040 for a
-# space decoded where the table has them).
-octal_awk='
-function dec(s,    out, i, c) {
-    out = ""
-    for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == "\\" && substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
-            out = out sprintf("%c", (substr(s, i + 1, 1) * 64) + (substr(s, i + 2, 1) * 8) + substr(s, i + 3, 1))
-            i += 3
-        } else out = out c
-    }
-    return out
-}'
+# The mount table: TYPE<tab>MOUNT POINT, one a line.
 mounts() {
     case $os in
-        Linux) awk "$octal_awk"' { print dec($5) }' /proc/self/mountinfo ;;
-        FreeBSD|DragonFly) mount -p | awk "$octal_awk"' { print dec($2) }' ;;
-        NetBSD|OpenBSD) mount | sed -n 's/^.* on \(\/.*\) type [^ ]* (.*)$/\1/p' ;;
-        SunOS) awk -F '	' '{ print $2 }' /etc/mnttab ;;
-        Haiku) df | awk 'NR > 1 && $1 ~ /^\// { print $1 }' ;;
+        Linux) parse_mounts Linux </proc/self/mountinfo ;;
+        FreeBSD|DragonFly) mount -p | parse_mounts "$os" ;;
+        NetBSD|OpenBSD) mount | parse_mounts "$os" ;;
+        SunOS) parse_mounts SunOS </etc/mnttab ;;
+        Haiku) df | parse_mounts Haiku ;;
         *) fail "no mount table reader for $os" ;;
     esac
 }
 table=$(mounts) || fail "can't read the mount table"
 [ -n "$table" ] || fail "the mount table is empty"
+# The type of the mount at $1 (the last, the one on top, of two there).
+mount_type() {
+    printf '%s\n' "$table" | awk -F "$tab" -v m="$1" '$2 == m { t = $1 } END { print t }'
+}
+
+# Haiku's packagefs: what lies under it can't be backed up off Linux
+# (holt-json.md's open question 29).
+IFS=$nl
+set -f
+for l in $table; do
+    case ${l%%"$tab"*} in
+        packagefs) fail "${l#*"$tab"} is packagefs: Haiku's packages and settings lie under it, which can't be backed up off Linux but through it, mixed with the packages' contents (holt-json.md's open question 29)" ;;
+    esac
+done
 
 # Mount points not given: their contents excluded, the outermost ones only.
 SKIP=''
-IFS=$nl
-set -f
-for m in $(printf '%s\n' "$table" | sort -u); do
+for m in $(printf '%s\n' "$table" | sed "s/^[^$tab]*$tab//" | sort -u); do
     [ "$m" != / ] || continue
     canon "$m" || fail "mount point $m: an exclude pattern can't name it exactly"
     given=
@@ -216,6 +285,16 @@ for m in $(printf '%s\n' "$table" | sort -u); do
     for s in $SKIP; do at_or_below "$m" "$s" && covered=1; done
     [ -z "$covered" ] || continue
     case $m in *[*?[\\]*) fail "mount point $m: an exclude pattern can't name it exactly" ;; esac
+    if [ ! -d "$m" ]; then
+        # Mounted on a file: M/* would leave out nothing.
+        t=$(mount_type "$m")
+        case $t in
+            mntfs|sharefs)
+                say "$m: $t, mounted on a file, kept as the file it shows (the table as it is now); the system mounts $t over it at every boot"
+                continue ;;
+        esac
+        fail "$m: a mount (${t:-of no type}) on a file, not given: off Linux the file under it can't be read, and the archiver would keep the mounted one in its place (holt-json.md's open question 30)"
+    fi
     SKIP=$SKIP$m$nl
 done
 for d in $FS; do
@@ -225,6 +304,22 @@ for d in $FS; do
 done
 IFS=$old_ifs
 set +f
+
+# FILE and DIR must be on a mount that isn't backed up: else the archiver
+# walks them too, and they are in the snapshot twice, the second time at
+# their own path (key material, with headers), and back on the restored
+# disk.  Their real directories (cd -P), as the mount table has them.
+not_walked() {
+    printf '%s' "$SKIP" | { while IFS= read -r s; do at_or_below "$1" "$s" && exit 0; done; exit 1; }
+}
+if [ -n "$HEADERS" ]; then
+    hdir=$(cd -P -- "$HEADERS" && pwd -P) || die "--headers $HEADERS: can't find its directory"
+    not_walked "$hdir" || die "--headers $HEADERS ($hdir) is on a file system that is backed up: it would be in the snapshot at its own path too; keep it on a mount that isn't given (in RAM)"
+fi
+if [ -n "$SYSJSON" ]; then
+    sdir=$(cd -P -- "$(dirname -- "$SYSJSON")" && pwd -P) || die "--system-json $SYSJSON: can't find its directory"
+    not_walked "$sdir" || die "--system-json $SYSJSON ($sdir) is on a file system that is backed up: it would be in the snapshot at its own path too; keep it on a mount that isn't given (in RAM)"
+fi
 
 # The tree's top in the snapshot: P under rustic-bko's --as-path, else /.
 TOP=
@@ -275,10 +370,14 @@ else
     set -- "$@" /
 fi
 
-# The archiver, as our child: our TERM and HUP are passed on to it; a
-# terminal's ^C reaches it itself, in our process group, so we outlive it.
-"$@" &
+# The archiver, as our child, with our stdin (sh gives a command it starts
+# in the background /dev/null, unless told): our TERM and HUP are passed
+# on to it; a terminal's ^C reaches it itself, in our process group, so we
+# outlive it.
+exec 3<&0
+"$@" <&3 3<&- &
 apid=$!
+exec 3<&-
 trap 'kill -TERM "$apid" 2>/dev/null || :' TERM
 trap 'kill -HUP "$apid" 2>/dev/null || :' HUP
 trap : INT

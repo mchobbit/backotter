@@ -512,9 +512,11 @@ What the backup tool must do (not built: it comes with the backup tool):
       namespace: a nullfs or lofs mount would be seen by the whole system,
       and OpenBSD and Haiku have no bind mount.  So nothing is staged and
       nothing is mounted (holt-json.md's open question 23, approved
-      2026-11-26; built for reference as `testvm/rescue/addfile-backup.sh`,
-      which stage-backup.sh runs off Linux, "What open question 23
-      built").  The archiver walks the system's own paths from `/`, and
+      2026-11-26; built for reference as `testvm/rescue/addfile-backup.sh`
+      (POSIX sh), "What open question 23 built" and "What the review of
+      open question 23 changed"; stage-backup.sh hands over to it off
+      Linux only where bash is installed, which the BSDs' base systems
+      don't have).  The archiver walks the system's own paths from `/`, and
       adds the tool's files with `--add-file PATH=FILE`, an option of
       both our archivers (a BackOtter patch of each fork): FILE is read
       read-only, from outside the tree, and goes in the same snapshot at
@@ -524,7 +526,11 @@ What the backup tool must do (not built: it comes with the backup tool):
          each file of D (none off Linux today: those disks keep no LUKS2
          header).  FILE and D must be in RAM, on a mount that isn't
          backed up (below), so they aren't in the snapshot a second time
-         at their own path.
+         at their own path.  The script refuses (exit 2) a FILE or D whose
+         real directory (`cd -P`) is on a file system the backup walks;
+         that it is in RAM, and where that is on systems that mount no
+         tmpfs by default, is the backup tool's (holt-json.md's open
+         question 31).
       2. Each added file keeps FILE's own mode, owner, times, extended
          attributes and flags, as the Linux bind keeps them.  The
          directories on its way that the tree hasn't (`/.bko-holt`,
@@ -541,7 +547,11 @@ What the backup tool must do (not built: it comes with the backup tool):
          file (a symbolic link isn't followed).  PATH is absolute, with no
          empty, `.` or `..` part, and no `=` (the first `=` splits).  It
          refuses `--add-file` with stdin or a command's output, on
-         Windows, and (rustic-bko) with `--ls`.
+         Windows, and (rustic-bko) with `--ls`.  An added file that can't
+         be opened or read when it is saved fails the backup too (exit 1,
+         no snapshot), though a file of the tree's own that can't is
+         only warned about and left out (restic-bko's exit 3): a snapshot
+         without its system.json would be planned from the stick's copy.
       4. A `/.bko-holt` of the root file system's own is excluded, with a
          note (rustic-bko `--glob '!/.bko-holt'`, restic-bko `--exclude
          /.bko-holt`); the made `/.bko-holt` takes its place.
@@ -555,7 +565,21 @@ What the backup tool must do (not built: it comes with the backup tool):
          one under it.  A file system given below a mount that isn't is
          refused (only a bind could take it alone), and so is a mount
          point an exclude pattern can't name exactly (`*`, `?`, `[` or
-         `\`).  Neither archiver gets `-x` (sub-step 8).
+         `\`).  Neither archiver gets `-x` (sub-step 8).  What lies under
+         a mount point (files hidden there) can't be read off Linux, and
+         isn't backed up (holt-json.md's open question 30).  A mount
+         point that is a file, not given and not below another mount
+         that isn't (`M/*` would leave out nothing): illumos' mntfs
+         (`/etc/mnttab`) and sharefs (`/etc/dfs/sharetab`) are kept as
+         the file they show, with a note (the restored file is the table
+         at backup time, under the mount the system makes over it at
+         every boot); any other is refused (exit 1), since the archiver
+         would keep the mounted file in place of the one under it.
+         Haiku's packagefs (`/boot/system`, `/boot/home/config`) is
+         refused (exit 1): the packages, settings and the rest of the
+         system lie under it, readable off Linux only through it, mixed
+         with the packages' contents (holt-json.md's open question 29).
+         So no Haiku backup is made yet.
       6. Excludes are system paths, as the archiver reads them: no TOP
          before them (sub-step 7 is the staging's).
       7. rustic-bko: `rustic-bko ... backup [OPTIONS] --add-file ... /`
@@ -564,13 +588,16 @@ What the backup tool must do (not built: it comes with the backup tool):
          [OPTIONS] --add-file ... /` (`paths` `["/"]`); a SUBPATH backup is
          refused, since restic-bko has no `--as-path` (holt-json.md's open
          question 27).
-      8. The archiver runs as the tool's child and gets its SIGTERM and
-         SIGHUP.  Nothing was mounted, so nothing is unmounted; a process
-         the archiver leaves (an sftp backend's ssh) isn't stopped, as
-         there is no namespace to sweep.
+      8. The archiver runs as the tool's child, with the tool's stdin (a
+         password piped in, restic-bko's prompt; sh gives a command it
+         starts in the background /dev/null unless told), and gets its
+         SIGTERM and SIGHUP.  Nothing was mounted, so nothing is
+         unmounted; a process the archiver leaves (an sftp backend's ssh)
+         isn't stopped, as there is no namespace to sweep.
       Stock restic and rustic read such a snapshot as any other (a plain
       tree; `paths` `["/"]`): tested with stock restic 0.18.0 and 0.20.0
-      and stock rustic 0.12.0.
+      and stock rustic 0.12.0 (restores), and since the review with stock
+      restic 0.20.0's and stock rustic 0.12.0's `check --read-data`.
 
    load's restore leaves `/.bko-holt/luks-headers`, its files, and
    `/.bko-holt` when no raw volume is under it out of every tree, whatever
@@ -1064,10 +1091,13 @@ feature means the stick can't import the pool at all.
   stopped.  The backup tool's own staging waits for it.
 - Off Linux (step 2, sub-step 10; holt-json.md's open question 23):
   `--add-file PATH=FILE` in both our archivers, and for reference
-  `testvm/rescue/addfile-backup.sh` (stage-backup.sh runs it off Linux),
-  proven on Linux by `addfile-test.py` (`addfile-recorded.txt`).  It
-  needs new releases of both forks before any image has it; the backup
-  tool's own call waits for the backup tool.
+  `testvm/rescue/addfile-backup.sh` (stage-backup.sh runs it off Linux
+  where bash is installed), proven on Linux by `addfile-test.py`
+  (`addfile-recorded.txt`); its mount table readers are checked on each
+  system's format by `addfile-mounts-test.py`, not yet on the systems.
+  It needs new releases of both forks before any image has it; the
+  backup tool's own call waits for the backup tool.  Haiku is refused
+  until open question 29 is answered.
 - "Which copy wins" step 2 on the restore side (holt-json.md's open
   question 15): `bko-holt snapshot-layout` (`src/snaplayout.rs`, also the
   backup tool's read-back), load's restore leaving `/.bko-holt/system.json`

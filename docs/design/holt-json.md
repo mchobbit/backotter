@@ -3701,6 +3701,111 @@ recommendation): the backup off Linux, with no staging and no mount.
   read-back of an `--add-file` snapshot (stage-test.py's reads are of the
   same tree shape).
 
+### What the review of open question 23 changed
+
+Fixed 2026-12-07, after two reviews of the build (rustic_core fabc1069,
+rustic 74f17fb, restic 297d0581b, bko 4393aa4a): rustic_core 787c0125
+and restic f4ff16773 on the forks' `backotter` branches (unpushed,
+unreleased; rustic unchanged), and "rescue, holt-json, stick-config,
+rescue-tui: review fixes for oq23".
+
+- **An added file that can't be read fails the backup** (both forks).
+  Before, a read error on FILE while it was saved was handled as any
+  file's: warned about, left out, and the snapshot saved without it
+  (restic-bko exit 3).  The backup tool would then have had a snapshot
+  with no `/.bko-holt/system.json`.  Now no snapshot is saved (exit 1).
+  rustic_core marks the added files through the file archiver, and an
+  error of one ends the backup.  restic's tree saver gets its own
+  handler (`treeSaverError`), which knows the FILEs; a file of the
+  backup's own is still only warned about.  restic's errors from
+  opening FILE at save time (gone since the checks) go through the same
+  first-error record, so they aren't reported as "context canceled".
+- **"The first FILE below" is the same in both forks.**  restic sorted
+  PATHs as strings, rustic by parts.  restic now compares parts too
+  (`addPathLess`): for `/x/a-b/f` and `/x/a/g`, both give the made `/x`
+  the owner and times of `g`.  bko's own names never differed.
+- **The Haiku mount table reader** never worked: Haiku's df prints each
+  mount point alone on a line, in bold, its type on the next.  It reads
+  that now.  But a Haiku backup is refused: `/boot/system` and
+  `/boot/home/config` are packagefs, and the system's packages and
+  settings lie under them (new: open question 29).
+- **A mount on a file** (illumos' `/etc/mnttab`, `/etc/dfs/sharetab`, a
+  lofs file mount): `M/*` left out nothing, so the archiver kept the
+  mounted file in place of the one under it.  mntfs and sharefs are now
+  kept as the file they show, with a note (the system mounts over them
+  at every boot); any other file mount not given is refused (new: open
+  question 30, with what lies under a mount point off Linux).
+- **FILE and D on a file system the backup walks** are refused (exit 2):
+  they would be in the snapshot twice, the second time at their own path,
+  and back on the restored disk.  Where they live in RAM is the backup
+  tool's (new: open question 31).
+- **The archiver gets the script's stdin.**  sh gives a command it starts
+  in the background `/dev/null`, so a password piped in or restic-bko's
+  prompt failed off Linux.  As stage-backup.sh does, it is passed on.
+  The comment on ^C now says why it works: both archivers set their own
+  SIGINT handler.
+- **Each mount table reader runs on its system's format:**
+  `addfile-backup.sh --parse-mounts OS` reads a table on stdin, and
+  `addfile-mounts-test.py` (no root) feeds it FreeBSD's, DragonFly's,
+  NetBSD's, OpenBSD's, illumos', Haiku's and Linux's.
+- **stage-backup.sh needs bash**, which FreeBSD, NetBSD, OpenBSD and
+  DragonFly don't have in base: its hand-over helps only where bash is
+  installed.  Its header, sub-step 10 and the scenarios README say so;
+  run addfile-backup.sh itself there.
+- **Docs:** open question 23 now says it is built as far as it can be
+  before the backup tool and a release round; rescue-tui.md says the
+  read-back of an `--add-file` snapshot is expected, not yet run.
+- **Tests added:** restic `TestAddFileReadErrorFails` (a read error, and
+  FILE gone before the save), `TestAddFileMadeDirOrder`,
+  `TestBackupCheckAddFile` (the command's checks); rustic_core
+  `test_add_file_unreadable_fails_the_backup` (not as root: it skips
+  where a file of mode 0 can be read).  addfile-test.py now also runs
+  each tool's `check --read-data` on both repositories, a backup with
+  the password on the script's stdin, the archivers' own refusals as
+  the backup tool runs them (a PATH in the backup, a non-directory on
+  its way, a FILE that is a directory, stdin: exit 1 each, no snapshot
+  saved), and the script's new refusals.
+- **Tested:**
+  - restic (copland, go1.26.10): `go test ./...` 54 packages ok, 0
+    failed (python on PATH for the stdin-from-command tests); gofmt
+    lists only upstream's `internal/backend/s3/s3_test.go`; vet clean;
+    `internal/archiver` with `-race` ok.  `-race -run AddFile -count=30`
+    once hit upstream's `file_saver.go` race (below), a second time none.
+  - rustic_core (chopin, Rust 1.94.1): `cargo test -p rustic_core` 599
+    passed, 0 failed (13 of them `--add-file`'s; the new one ran, not
+    skipped); clippy only the older `repository.rs` warning; rustfmt
+    clean on the changed files.  rustic `cargo test` (with the path
+    override): 85 passed, 6 ignored, 0 failed; `build-backotter.sh`
+    built the musl binary.
+  - `addfile-test.py` (cinqcent, root, in RAM, `cmp-run.sh --reserve 3
+    4`, WEAR_TAG `oq23rf:addfile`): PASS (`addfile-recorded.txt`).  Both
+    forks' backups restored by both forks, stock restic 0.20.0 and stock
+    rustic 0.12.0 (188 paths each); `check --read-data` of both
+    repositories by all four; the password on stdin; 4 refusals of each
+    archiver exit 1 with no snapshot saved; 6 of the script's exit 2 and
+    the mount on a file exit 1.
+  - `addfile-mounts-test.py`: PASS on the Mac (sh, dash) and cinqcent
+    (sh, dash, busybox sh): 7 formats each.  shellcheck clean on
+    addfile-backup.sh and stage-backup.sh, `dash -n` passes.
+- **Declined:** the late refusals (restic finds a file on PATH's way
+  only once the whole tree is saved; both leave the packs written before
+  a refusal unindexed until a prune): like any aborted backup, and a
+  refusal is a setup error the backup tool's first run shows.  Listed,
+  not fixed (pre-existing, upstream): restic's data race in `internal/archiver/file_saver.go`
+  (`fnr.node = node` written without the lock while a failed blob save
+  writes it under the lock), in stock restic 0.20.0 too, seen only when
+  a backup is cancelled: one `-race -count=30` run of the `AddFile`
+  tests hit it once, a second none.  Not fixed either (as the review
+  said, like any aborted backup): restic finds a file on PATH's way only
+  once the whole tree is saved, and both leave the packs written before
+  a refusal unindexed until a prune.
+- **Waits on a release round:** as "What open question 23 built" says,
+  with rustic_core's `backotter` at 787c0125 and restic's at f4ff16773.
+- **Not run:** a guest off Linux (each reader ran on its format only);
+  bko-holt's `snapshot-layout` and `luks-headers` on an `--add-file`
+  snapshot; stock restic 0.18.0 this time (its modules aren't in any
+  farm host's Go cache, and nothing was downloaded).
+
 ### What open questions 21 and 22 built
 
 Built 2026-12-07 (open questions 21 and 22, approved 2026-11-26 by the
@@ -4339,7 +4444,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     `no_system_json` is a problem screen, never the stick's copy.  Or
     forget the snapshot (its files are lost too).  Or nothing: the
     failure is said at backup time, and Disks says which copy it used.
-23. **The staging root off Linux** (from open question 14's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07, rustic_core fabc1069, rustic 74f17fb, restic 297d0581b on the forks' `backotter` branches (unpushed, unreleased) and "rescue, stick-config, holt-json: open question 23 built" (its stick-config.md and rescue-tui.md text, and this file's first draft, went in early with 5b86486a): "What open question 23 built").  The
+23. **The staging root off Linux** (from open question 14's build; answered: approved 2026-11-26 by the user, the recommendation; built 2026-12-07 as far as it can be before the backup tool and a release round of both forks, rustic_core fabc1069, rustic 74f17fb, restic 297d0581b on the forks' `backotter` branches (unpushed, unreleased) and "rescue, stick-config, holt-json: open question 23 built" (its stick-config.md and rescue-tui.md text, and this file's first draft, went in early with 5b86486a): "What open question 23 built"; review fixes rustic_core 787c0125, restic f4ff16773 and "rescue, holt-json, stick-config, rescue-tui: review fixes for oq23": "What the review of open question 23 changed").  The
     staging root needs a private mount namespace (`unshare -m`), and only
     Linux has one.  Open question 15 puts system.json in every machine's
     snapshot, so the BSDs, illumos and Haiku need a way too (their disks
@@ -4429,6 +4534,76 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
     backup not tagged `bko-unchecked` (the newest when every one is); the
     unchecked ones stay listed and can be chosen.  Or keep today's build:
     the newest, marked.
+29. **Haiku's packagefs off Linux** (from open question 23's review,
+    2026-12-07; open).  On a running Haiku, `/boot/system` and
+    `/boot/home/config` are packagefs: a read-only view of the installed
+    packages' contents, with the BFS directories under the mount point
+    (packagefs' shine-through directories: `packages`, the .hpkg files
+    that are the OS; `settings`; `var`; `cache`; `non-packaged`) shown
+    through it.  Off Linux nothing under a mount point can be read but
+    through the mount.  So sub-step 10's rule (a mount not given keeps
+    its directory, its contents left out) gives a backup with no
+    packages, no settings and nothing non-packaged: the restored Haiku
+    doesn't boot.  Giving `--fs /boot/system` would store the packages'
+    unpacked contents as plain files beside the real ones.
+    `addfile-backup.sh` refuses packagefs, so no Haiku backup is made
+    off Linux today.  *Recommended:* back up each packagefs mount point
+    by its shine-through directories only: walk `/boot/system` and
+    `/boot/home/config` through packagefs, keep `packages`, `settings`,
+    `var`, `cache` and `non-packaged`, and leave every other entry out
+    (the packages' contents); the mount point's own node is packagefs's
+    root's, as sub-step 10.5 says of any mount.  Restore writes them to
+    the BFS directories, and packagefs mounts the packages again at boot.
+    Before building: check on a Haiku guest that each of the five comes
+    through packagefs as it is on BFS (owner, mode, attributes), and
+    that a restore boots.  Or back a Haiku up only from a booted stick
+    (its disk's BFS volume mounted with no packagefs on it), and refuse
+    a running Haiku's own backup.
+30. **What lies under a mount point off Linux** (from open question 23's
+    review, 2026-12-07; open).  Linux's staging binds each file system
+    alone, so a mount point not backed up comes back as the directory
+    under it, its own node and anything in it.  Off Linux the archiver
+    walks the live tree, and under a mount point it sees only the
+    mounted file system.  So (a) the mount point's node is the mounted
+    root's (mode, owner, times); (b) files hidden under a mount point
+    are lost; (c) a mount on a file can only be read as the mounted
+    file: illumos' mntfs on `/etc/mnttab`, sharefs on
+    `/etc/dfs/sharetab`, and a lofs mount of a file (a hardware-
+    capability libc over `/lib/libc.so.1`, where a system has one; not
+    checked on omnios60).  Built: (a) and (b) as they were, written
+    down; for (c), mntfs and sharefs are kept as the file they show
+    (the restored file holds the table at backup time, under the mount
+    the system makes over it at every boot), and any other file mount
+    not given is refused.  *Recommended:* keep that.  A root file
+    system's directories under mount points are almost always empty,
+    and (b) can't be seen without a mount, which open question 23 ruled
+    out.  If a supported system turns out to mount a file by default
+    (check omnios60 and OpenIndiana: `grep lofs /etc/mnttab`), give it
+    its own rule then.  Or, where nullfs or lofs exist (FreeBSD, NetBSD,
+    DragonFly, illumos), mount the root file system read-only in a 0700
+    directory in RAM only to read what lies under the mount points,
+    undone at the end (open question 23's other choice).
+31. **Where the backup tool keeps its files off Linux** (from open
+    question 23's review, 2026-12-07; open).  Sub-step 10.1 says
+    system.json and the headers' directory must be in RAM, on a mount
+    that isn't backed up; `addfile-backup.sh` now refuses them on a
+    file system the backup walks (else they come back twice, the second
+    time at their own path).  Not every system has such a mount:
+    illumos' `/var/run` and `/tmp` are tmpfs, but FreeBSD, NetBSD and
+    DragonFly mount no tmpfs by default (`/tmp` is on disk unless the
+    installer chose otherwise), OpenBSD has only mfs, and Haiku's
+    `/boot/system/var` is on disk.  Sub-step 10 says nothing is mounted,
+    and the backup tool writes nothing to the system's disks.
+    *Recommended:* use a RAM mount the system has and the backup doesn't
+    walk (illumos `/var/run`; `/tmp` where it is tmpfs); else mount one
+    of the tool's own (tmpfs; OpenBSD mfs; Haiku ramfs) at
+    `/var/run/bko-holt`, mode 0700, unmounted at the end and at the next
+    start.  The mount point is the one thing written to disk, once, and
+    it is kept empty in the backup as any other mount point.  It holds
+    no system file, so unlike a bind it exposes nothing.  Or allow a
+    directory on a walked file system that the tool excludes, for
+    system.json alone (it holds no secret), and keep refusing headers
+    there.
 32. **A stick that knows nothing of `bko-unchecked` or `layouts_since`**
     (from the review of open questions 21 and 22, 2026-12-07; open).
     Open question 21's write-time check asks only whether the stick's

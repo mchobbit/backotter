@@ -7,7 +7,9 @@
 #
 # Off Linux it runs addfile-backup.sh, beside it, with the same arguments
 # (open question 23: no staging, the archiver's --add-file; that script
-# refuses --bind and --stage, and wants --fs /).
+# refuses --bind and --stage, and wants --fs /).  Only where bash is
+# installed: FreeBSD, NetBSD, OpenBSD and DragonFly have none in base, so
+# there run addfile-backup.sh (POSIX sh) itself.
 #
 # Usage (root, Linux, GNU coreutils and util-linux):
 #   stage-backup.sh [--fs PATH]... [--bind SRC DEST]... [--headers DIR]

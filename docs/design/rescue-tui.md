@@ -2123,7 +2123,11 @@ changed.
 
 - The tree is the same shape as a staged one: the system's paths at the
   top, `/.bko-holt` beside them, made mode 0700.  So `snapshot-layout`,
-  `luks-headers` and load's globs read it as they read a staged one.
+  `luks-headers` and load's globs are expected to read it as they read a
+  staged one (stage-test.py ran them on a staged tree); not yet run on
+  an `--add-file` snapshot.
+- No Haiku backup is made off Linux yet (holt-json.md's open question
+  29), so bko-rescue meets none.
 - A restic-bko backup made off Linux has `paths` `["/"]`, not the staging
   path.  bko-rescue reads no `paths`, so Snapshot shows the same.
 - A mount point not backed up keeps the mounted file system's root's

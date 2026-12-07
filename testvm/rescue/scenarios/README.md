@@ -146,12 +146,17 @@ no scenario.  Excludes go to the script (`--exclude /PATH`, a system
 path), never to the archiver after `--`: both archivers match an absolute
 pattern against S's path, so the script puts S's path before it.
 Off Linux (holt-json.md's open question 23) stage-backup.sh runs
-`../addfile-backup.sh`: no staging, the archiver's `--add-file PATH=FILE`
-(both forks) for `/.bko-holt/system.json` and the headers, and the mounts
-not backed up excluded by path.  `../addfile-test.py` proves it on Linux
-(root, a chroot in a private mount namespace) for both archivers,
-restoring each backup with both forks and stock restic and rustic;
-`../addfile-recorded.txt` is its passing run.
+`../addfile-backup.sh` where bash is installed (the BSDs' base systems
+have none: run it directly there): no staging, the archiver's
+`--add-file PATH=FILE` (both forks) for `/.bko-holt/system.json` and the
+headers, and the mounts not backed up excluded by path.
+`../addfile-test.py` proves it on Linux (root, a chroot in a private
+mount namespace) for both archivers, restoring each backup with both
+forks and stock restic and rustic, each tool's `check --read-data` of
+both repositories, and the archivers' and the script's refusals;
+`../addfile-recorded.txt` is its passing run.  `../addfile-mounts-test.py`
+(no root) feeds each system's mount table format to the script's
+readers.
 
 The recovery calls (`stick-three`, `stick-this-computer`): `good` (exit 0,
 OUT written), `unknown` (word 9 `ribbx`, suggest ribbon), `checksum` (two

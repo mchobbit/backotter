@@ -27,9 +27,14 @@ Linux: nothing staged, the archiver walks /.  For each archiver:
     its FILE's mode, owner and mtime; /.bko-holt and its luks-headers
     0700, owned as the first file below them, that file's mtime;
   - a second backup finds the first as its parent;
-then rustic-bko with --as-path /sub (the files under /sub), and refusals:
-restic-bko --as-path, -x, no --fs /, --bind, and on Linux without
-BKO_ADDFILE_ON_LINUX (exit 2 each).
+then each tool's `check --read-data` of both repositories; rustic-bko
+with --as-path /sub (the files under /sub); a backup with the password on
+stdin, through the script (the archiver gets its stdin); the archivers'
+own --add-file refusals, each exit 1 and no snapshot saved: a PATH in the
+backup, a non-directory on its way, a FILE that is a directory, with
+stdin; and the script's refusals: restic-bko --as-path, -x, no --fs /,
+--bind, a --system-json on a file system backed up, on Linux without
+BKO_ADDFILE_ON_LINUX (exit 2 each), and a mount on a file (exit 1).
 """
 
 import hashlib
@@ -53,8 +58,8 @@ def say(line):
     print(line, flush=True)
 
 
-def run(*cmd, ok=(0,), env=None):
-    p = subprocess.run([str(c) for c in cmd], capture_output=True, env=env)
+def run(*cmd, ok=(0,), env=None, input=None):
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, env=env, input=input)
     if p.returncode not in ok:
         sys.exit("addfile-test: %s: exit %d: %s%s" % (" ".join(map(str, cmd)), p.returncode,
                                                       p.stdout.decode(errors="replace")[-600:],
@@ -170,14 +175,21 @@ def main_inner(rustic, restic, stocks, out):
             return tool(name, repo, "restore", "--numeric-id", snap, dest)
         return tool(name, repo, "restore", snap, "--target", dest)
 
-    def chroot_backup(kind, repo, *extra, ok=(0,)):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "BKO_ADDFILE_ON_LINUX": "1", "HOME": "/work",
+           "TMPDIR": "/work/tmp"}
+
+    def chroot_backup(kind, repo, *extra, ok=(0,), pw=("--password-file", "/work/pw"), input=None):
         inner = {"rustic": ["/work/rustic-bko", "--no-progress", "--no-cache"],
                  "restic": ["/work/restic-bko", "--no-cache"]}[kind]
         cmd = ["chroot", R, "/bin/sh", "/work/addfile-backup.sh", *extra, "--",
-               *inner, "-r", "/work/" + repo, "--password-file", "/work/pw", "backup"]
-        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "BKO_ADDFILE_ON_LINUX": "1", "HOME": "/work",
-               "TMPDIR": "/work/tmp"}
-        return run(*cmd, ok=ok, env=env)
+               *inner, "-r", "/work/" + repo, *pw, "backup"]
+        return run(*cmd, ok=ok, env=env, input=input)
+
+    def snapshots(kind, repo):
+        snaps = json.loads(tool(kind + "-bko", os.path.join(W, repo), "snapshots", "--json").stdout)
+        if kind == "rustic":
+            snaps = [s for g in snaps for s in g["snapshots"]] if snaps and "snapshots" in snaps[0] else snaps
+        return sorted(snaps, key=lambda s: s["time"])
 
     full = ["--fs", "/", "--fs", "/home", "--headers", "/run/bko/h", "--system-json", "/run/bko/system.json",
             "--exclude", "/var/cache/*"]
@@ -232,14 +244,17 @@ def main_inner(rustic, restic, stocks, out):
             shutil.rmtree(dest)
         # A second backup finds the first as its parent.
         chroot_backup(kind, repo, *full)
-        snaps = json.loads(tool(kind + "-bko", os.path.join(W, repo), "snapshots", "--json").stdout)
-        if kind == "rustic":
-            snaps = [s for g in snaps for s in g["snapshots"]] if snaps and "snapshots" in snaps[0] else snaps
-        snaps.sort(key=lambda s: s["time"])
+        snaps = snapshots(kind, repo)
         if len(snaps) != 2 or snaps[1].get("parent") != snaps[0]["id"] or snaps[1]["paths"] != ["/"]:
             sys.exit("addfile-test: %s's second backup: parent %s, paths %s" % (
                 kind, snaps[-1].get("parent"), snaps[-1].get("paths")))
         say("%s-bko: a second backup's parent is the first (paths [\"/\"])" % kind)
+
+    # Each tool reads both repositories whole: stock ones too.
+    for name in sorted(tools):
+        for repo in ("repo-rustic", "repo-restic"):
+            tool(name, os.path.join(W, repo), "check", "--read-data")
+    say("check --read-data of both repositories: PASS by " + ", ".join(sorted(tools)))
 
     # rustic-bko --as-path /sub: the added files under /sub.
     chroot_backup("rustic", "repo-rustic", *full, "--as-path", "/sub")
@@ -250,8 +265,49 @@ def main_inner(rustic, restic, stocks, out):
         sys.exit("addfile-test: --as-path /sub: top %s" % top)
     say("rustic-bko --as-path /sub: the tree under /sub, its /.bko-holt too")
 
+    # The archiver gets the script's stdin: restic-bko reads its password
+    # there (no --password-file); sh would give it /dev/null otherwise.
+    n = len(snapshots("restic", "repo-restic"))
+    chroot_backup("restic", "repo-restic", *full, pw=(), input=PASSWORD + b"\n")
+    if len(snapshots("restic", "repo-restic")) != n + 1:
+        sys.exit("addfile-test: the backup with the password on stdin saved no snapshot")
+    say("restic-bko, its password on the script's stdin: a snapshot saved")
+
+    # The archivers' own refusals, run as the backup tool runs them: exit
+    # 1, and no snapshot saved.  A backup of /etc, so nothing else is read.
+    for kind in ("rustic", "restic"):
+        repo = os.path.join("/work", "repo-" + kind)
+        before = len(snapshots(kind, "repo-" + kind))
+        base_cmd = {"rustic": ["/work/rustic-bko", "--no-progress", "--no-cache"],
+                    "restic": ["/work/restic-bko", "--no-cache"]}[kind] + [
+            "-r", repo, "--password-file", "/work/pw", "backup"]
+        cases = [("a PATH in the backup", ["--add-file", "/etc/hostname=/run/bko/system.json", "/etc"],
+                  "in the backup already"),
+                 ("a non-directory on its way", ["--add-file", "/etc/hostname/x=/run/bko/system.json", "/etc"],
+                  "isn't a directory" if kind == "rustic" else "not added"),
+                 ("a FILE that is a directory", ["--add-file", "/etc/new=/run/bko/h", "/etc"],
+                  "isn't a regular file")]
+        if kind == "rustic":
+            # Named /in, so PATH is below the snapshot's path and the
+            # refusal is stdin's own.
+            cases.append(("stdin", ["--stdin-filename", "/in", "--add-file", "/in/new=/run/bko/system.json", "-"],
+                          "not stdin"))
+        else:
+            cases.append(("stdin", ["--stdin", "--add-file", "/new=/run/bko/system.json"], "--stdin"))
+        for what, args, want in cases:
+            p = run("chroot", R, *base_cmd, *args, ok=(1,), env=env, input=b"data")
+            err = p.stderr.decode(errors="replace")
+            if want not in err:
+                sys.exit("addfile-test: %s-bko, %s: exit 1 but not %r: %s" % (kind, what, want, err[-800:]))
+            say("%s-bko refused (exit 1): %s" % (kind, what))
+        if len(snapshots(kind, "repo-" + kind)) != before:
+            sys.exit("addfile-test: %s-bko saved a snapshot it refused" % kind)
+        say("%s-bko: no snapshot saved by a refusal" % kind)
+
     # Refusals.
     for what, extra in (("restic-bko --as-path", ("restic", "--as-path", "/sub")),
+                        ("--system-json on a file system backed up",
+                         ("rustic", "--system-json", "/etc/hostname")),
                         ("-x", ("rustic", "--", "-x")),
                         ("no --fs /", ("rustic", "--fs", "/home")),
                         ("--bind", ("rustic", "--bind", "/x", "/"))):
@@ -268,6 +324,17 @@ def main_inner(rustic, restic, stocks, out):
     p = run("chroot", R, "/bin/sh", "/work/addfile-backup.sh", "--fs", "/", "--", "/work/rustic-bko", "backup",
             ok=(2,), env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
     say("refused (exit 2): on Linux without BKO_ADDFILE_ON_LINUX: " + p.stderr.decode().strip().splitlines()[-1])
+    # A mount on a file, not given (as illumos' lofs can mount one): the
+    # file under it can't be read off Linux.
+    bound = os.path.join(R, "etc/bound")
+    write(bound, b"under the mount\n")
+    run("mount", "--bind", os.path.join(R, "etc/hostname"), bound)
+    p = chroot_backup("rustic", "repo-rustic", "--fs", "/", ok=(1,))
+    run("umount", bound)
+    os.unlink(bound)
+    if "on a file" not in p.stderr.decode():
+        sys.exit("addfile-test: a mount on a file: " + p.stderr.decode())
+    say("refused (exit 1): a mount on a file: " + p.stderr.decode().strip().splitlines()[-1])
 
     # The mounts are this namespace's own and go with it; a busy one (no
     # process holds it, by fuser) is detached lazily.

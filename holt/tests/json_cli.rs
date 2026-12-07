@@ -880,7 +880,9 @@ fn no_commit_writes_only_new_files() {
 /// recovery-key-file OUT without the lock (ext-audit 004): a link to a
 /// regular file or to nothing is refused before the key is read, the target
 /// untouched; a regular file is rewritten at 0600; /dev/null and a pipe
-/// (/dev/stdout) are written to.  A block device's refusal is
+/// (/dev/stdout) are written to.  The status line is on standard output,
+/// except where that is OUT, which then gets the key alone.  A block
+/// device's refusal is
 /// `snapcore::tests::recovery_key_file_out_refusals`'s: never a real disk.
 #[test]
 fn recovery_key_file_out() {
@@ -917,6 +919,9 @@ fn recovery_key_file_out() {
     // A regular file: rewritten, 0600.
     let o = run(&["recovery-key-file", &keep], &[], Some(key));
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let said = format!("wrote {keep}: 16 bytes, sha256 ");
+    assert!(out(&o).starts_with(&said), "{}", out(&o));
+    assert!(err(&o).is_empty(), "{}", err(&o));
     assert_eq!(std::fs::read(&keep).unwrap().len(), 16);
     assert_eq!(
         std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
@@ -934,14 +939,32 @@ fn recovery_key_file_out() {
     // /proc/self/fd/1, on the BSDs and illumos a node whose open copies fd 1
     // (that path is in snapcore's `opened_refusal` table, as these tests
     // run on Linux).
+    let bytes = bko_holt::snapcore::recovery_key_bytes(key).unwrap();
     if std::path::Path::new("/dev/stdout").exists() {
         let o = run(&["recovery-key-file", "/dev/stdout"], &[], Some(key));
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-        assert_eq!(
-            o.stdout.get(..16),
-            Some(&bko_holt::snapcore::recovery_key_bytes(key).unwrap()[..])
+        assert_eq!(o.stdout, bytes);
+        assert!(
+            err(&o).starts_with("wrote /dev/stdout: 16 bytes, sha256 "),
+            "{}",
+            err(&o)
         );
     }
+    // Standard output redirected to OUT's own file (`... k >k`): the key
+    // alone there too, not overwritten by the status line.
+    let input = t.p("/input.txt");
+    std::fs::write(&input, key).unwrap();
+    let o = Command::new(exe())
+        .args(["recovery-key-file", &keep])
+        .env_remove("BKO_HOLT_NO_COMMIT")
+        .stdin(std::fs::File::open(&input).unwrap())
+        .stdout(std::fs::File::create(&keep).unwrap())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(std::fs::read(&keep).unwrap(), bytes);
+    assert!(err(&o).starts_with(&said), "{}", err(&o));
 }
 
 /// `bko-holt stick --json` (`RT10k`) on a Linux tree booted from a stick

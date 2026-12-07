@@ -1463,7 +1463,9 @@ in the environment, in a document or in an event.  Only their paths do.
     name's own).  The block-device refusal doesn't see a disk that is a
     character device (every disk on FreeBSD and DragonFly, the raw
     /dev/rsd0c or /dev/rdsk/* nodes elsewhere): such an OUT is written as
-    any other character device is.
+    any other character device is.  Where OUT is standard output (the
+    same dev and ino), `recovery-key-file`'s status line goes to standard
+    error, so that stream carries the key alone.
 12. **The LUKS2 headers a dump kept** are key material too: with an old
     passphrase, a header opens its volume.  `luks-headers` writes them
     only to a new 0700 DIR, each 0600 (open question 12); bko-rescue's DIR

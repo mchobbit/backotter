@@ -1141,9 +1141,25 @@ fn opened_refusal(
     }
 }
 
+/// Whether OPENED (OUT's descriptor) is standard output's own file, by
+/// (dev, ino): /dev/stdout, /dev/fd/1, or the file or pipe fd 1 is on
+/// under any other name.  `NetBSD` and `OpenBSD` give every anonymous pipe
+/// (0, 0), so there another pipe counts too while fd 1 is one: only the
+/// status line's stream depends on this.
+fn is_stdout(opened: &std::fs::Metadata) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .is_ok_and(|m| (m.dev(), m.ino()) == (opened.dev(), opened.ino()))
+}
+
 /// The KEY at OUT, where THERE is whether `out_seen` found something
-/// (false: nothing, or a dry run's new file).
-fn write_key(out: &str, there: bool, key: &[u8]) -> std::io::Result<()> {
+/// (false: nothing, or a dry run's new file).  Ok: whether OUT is standard
+/// output (`is_stdout`).
+fn write_key(out: &str, there: bool, key: &[u8]) -> std::io::Result<bool> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut o = std::fs::OpenOptions::new();
@@ -1173,7 +1189,20 @@ fn write_key(out: &str, there: bool, key: &[u8]) -> std::io::Result<()> {
     if file {
         f.sync_all()?;
     }
-    Ok(())
+    Ok(is_stdout(&m))
+}
+
+/// `recovery-key-file`'s status line: DIGEST is the key's SHA-256 in hex.
+/// Standard output that is OUT carries the key and nothing else (a reader
+/// of the pipe would take the line as part of the key file), so the line
+/// is then on standard error.
+fn say_written(out: &str, digest: &str, to_stdout: bool) {
+    let status = format!("wrote {out}: 16 bytes, sha256 {}...", &digest[..12]);
+    if to_stdout {
+        eprintln!("{status}");
+    } else {
+        println!("{status}");
+    }
 }
 
 /// `bko-holt recovery-key-file OUT`.
@@ -1275,14 +1304,17 @@ pub fn recovery_key_main(args: &[String]) -> u8 {
         }
     };
     crate::recovery::zeroize_string(&mut text);
-    if let Err(e) = write_key(&out, seen, &key) {
-        crate::recovery::zeroize_bytes(&mut key);
-        eprintln!("bko-holt recovery-key-file: {out}: {e}");
-        return 1;
-    }
+    let to_stdout = match write_key(&out, seen, &key) {
+        Ok(to_stdout) => to_stdout,
+        Err(e) => {
+            crate::recovery::zeroize_bytes(&mut key);
+            eprintln!("bko-holt recovery-key-file: {out}: {e}");
+            return 1;
+        }
+    };
     let digest = crate::bytes::sha256_hex(&key);
     crate::recovery::zeroize_bytes(&mut key);
-    println!("wrote {out}: 16 bytes, sha256 {}...", &digest[..12]);
+    say_written(&out, &digest, to_stdout);
     0
 }
 

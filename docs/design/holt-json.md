@@ -3843,8 +3843,10 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
 ### What open question 32 built
 
 Built 2026-12-08 (open question 32, approved 2026-12-07 by the user, the
-recommendation; 385dda00 and b90af307), as far as it can be before RT9
-puts bko-rescue on the images and before the backup tool.
+recommendation; 385dda00, b90af307 and ebd2ce7b, with review fixes
+78522663 and "holt-json, stick-config, rescue-tui, rescue-screens:
+review fixes for oq32"), as far as it can be before RT9 puts bko-rescue
+on the images and before the backup tool.
 
 - **The api feature (bko-holt):** `features` lists `layouts_since`
   (`jsonout.rs`'s `FEATURES`, last): this bko-holt's `stick --json`
@@ -3861,30 +3863,38 @@ puts bko-rescue on the images and before the backup tool.
   bko-holt doesn't list layouts_since among its features, so it may not
   tell a backup whose check failed (bko-unchecked, or made since this
   machine's backups began to hold their own layout) from an older one:
-  if such a backup holds no layout of its own, the stick restores it
-  from the stick's copy, another backup's layout, with no warning; write
-  a newer image to the stick".  A marker with no list begins "this
+  if such a backup holds no layout of its own, the stick may restore it
+  from the stick's copy, another backup's layout, and not say so; write
+  a newer image to the stick".  ("May": an image whose bko-rescue is
+  newer than its bko-holt does say so on Disks, below.)  A marker with
+  no list begins "this
   stick's image is from before images named their bko-holt's features,
   so it may not tell".
 - **bko-rescue:** `App::holt_since`, from the api's `features`
   (`SINCE_FEATURE`).  When it is false and the chosen machine's row has
-  no `layouts_since`, a backup that holds no layout of its own is still
-  planned from the stick's copy, but Disks' line says: "This backup
-  holds no disk layout of its own: the stick's copy is used, written
-  ....  This stick's bko-holt can't say when this machine's backups
-  began to keep one, so this backup may be one whose check failed, and
-  the stick's copy another backup's layout.  A newer image on the stick
-  can tell." (`strings.rs`'s `layout_from_stick_unsure`).  A row with a
-  time (a bko-holt from 26a79e4a) is judged by it as before.  The tag
-  check is bko-rescue's own and needs nothing from bko-holt.
+  no `layouts_since` member at all (not even null), a backup that holds
+  no layout of its own is still planned from the stick's copy, but
+  Disks' line says: "This backup holds no disk layout of its own: the
+  stick's copy is used, written ....  This stick's bko-holt can't say
+  when this machine's backups began to keep one, so this backup may
+  have been made since then and lost its own, and the stick's copy may
+  be another backup's layout.  A newer image on the stick can tell."
+  (`strings.rs`'s `layout_from_stick_unsure`).  A tagged backup never
+  gets there: it stops on the problem screen first.  A row with the
+  member is from a bko-holt that passes the time on (from 26a79e4a,
+  which sends null when there is none), so it is trusted: a time is
+  judged as before, and a null gets the usual words
+  (`stick.rs`'s `Machine::layouts_since_sent`).  The tag check is
+  bko-rescue's own and needs nothing from bko-holt.
 - **The boot check:** unchanged.  `holt-features` already compares the
   marker's list with bko-holt's, so a new image's `layouts_since` is
   checked with the rest.
 - **The image round's check of the two sets:** not built.  No image
   carries bko-rescue yet (RT9), and there is no rescue-bin set.  The
-  check is specified in rescue-tui.md, "The set and the images": the
-  round refuses unless holt-bin's `COMMIT` is rescue-bin's or an
-  ancestor of it.
+  check is specified in rescue-tui.md, "The set and the images": for
+  each platform the image carries, the round refuses unless that
+  platform's holt-bin `COMMIT` is its rescue-bin's or an ancestor of
+  it.
 - **Defaults chosen** (each in one place):
   - marker.py warns, and doesn't refuse, a bko-holt without
     `layouts_since` (`WANTED_FEATURES`).  A holt-bin from 26a79e4a
@@ -3941,6 +3951,31 @@ puts bko-rescue on the images and before the backup tool.
   write and saying its warnings, as before.
 - **Waits on RT9:** the round's check that holt-bin and rescue-bin go
   together.
+- **For the next image round** (review of open question 32): marker.py
+  only warns of a bko-holt without `layouts_since`, and the boot check
+  passes when neither side lists it.  So the round must look at
+  `make-img.sh`'s log, or the marker, and stop if `holt_features` lacks
+  it.  Once every platform's holt-bin is from 385dda00 or later, move
+  `layouts_since` from marker.py's `WANTED_FEATURES` to
+  `REQUIRED_FEATURES`, so an older holt-bin can't make an image again.
+- **Review fixes** (78522663):
+  - bko-rescue tells a row with a null `layouts_since` (a bko-holt from
+    26a79e4a, which knows there is none) from a row without the member
+    (an older bko-holt): only the second gets the unsure words.  New
+    test: the null case in
+    `a_bko_holt_without_layouts_since_says_it_cant_tell`, and
+    `layouts_since_as_a_time` checks `layouts_since_sent`.
+  - The unsure words say "may have been made since then and lost its
+    own", not "may be one whose check failed": a tagged backup never
+    reaches them.
+  - `layouts_since_missing` says the stick "may restore it ... and not
+    say so", not "with no warning": rescue-tui.md lets rescue-bin be
+    newer than holt-bin, and such a bko-rescue does say so.
+  - Declined: boot-test.py's 400-character cut (13 features use 360).
+    `test_holt_features_detail_is_kept_whole` fails before it overflows,
+    and a change to the check function typed into guests needs a real
+    boot to test.  Declined: marker.py's warning for record-stick.py's
+    recordings (standard error only; the image scripts read stdout).
 - **backup-store.md:** nothing changes.  `layouts_since` comes from the
   stick's config partition, as before.  A location found by the disk
   scan, or typed, has no machine row, so only the tag tells there.
@@ -3948,6 +3983,8 @@ puts bko-rescue on the images and before the backup tool.
 - **Spec problems:**
   - The question has "its checks say so" for rescue-bin, but no image
     round builds rescue-bin yet.  The check is specified, not built.
+    "Its checks" is read as the round's check, per platform, when it
+    builds the images: the boot test can't see bko-rescue's commit.
   - Every image built before this has no `layouts_since`, so every write
     warns until the next round, as with `snapshot_layout_missing` before.
 
@@ -5746,7 +5783,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     system.json alone (it holds no secret), and keep refusing headers
     there.
 32. **A stick that knows nothing of `bko-unchecked` or `layouts_since`**
-    (from the review of open questions 21 and 22, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-08 as far as it can be before RT9 and the backup tool, 385dda00 and b90af307: "What open question 32 built").
+    (from the review of open questions 21 and 22, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-08 as far as it can be before RT9 and the backup tool, 385dda00, b90af307 and ebd2ce7b; review fixes 78522663 and "holt-json, stick-config, rescue-tui, rescue-screens: review fixes for oq32": "What open question 32 built").
     Open question 21's write-time check asks only whether the stick's
     bko-holt has `snapshot_layout`.  Every image built from 134286f up
     to 26a79e4a has it, but not open question 22: round-20261206 and the

@@ -161,8 +161,12 @@ system.  It's read-only, so it describes the image, not the stick:
   approved 2026-11-26).  The backup tool warns when it lacks
   `snapshot_layout`: such a stick restores every backup from the stick's
   copy of the layout and brings the backup's `/.bko-holt/system.json` back
-  onto the restored disks (below, "Is this stick good enough?").  A marker
-  without it is from before 2026-12-07; its image may or may not have the
+  onto the restored disks (below, "Is this stick good enough?").  It
+  warns on its own when the list lacks `layouts_since` (open question 32,
+  `layouts_since_missing`): such a stick can't tell a backup made since
+  the machine's backups began to keep their own layout (below, "Is this
+  stick good enough?").  A marker without `snapshot_layout` is from
+  before 2026-12-07; its image may or may not have the
   feature (marker.py refused one without it since 134286f), and the
   warning says it can't tell.  Each image's boot test checks the marker's
   list against its bko-holt's (`holt-features`); a marker with no
@@ -1096,8 +1100,9 @@ compares `system.json`'s `requirements` with the marker:
   open question 32, built 2026-12-08, 385dda00): a stick's bko-holt
   without it drops the machine's `layouts_since`, and an older bko-rescue
   doesn't know `bko-unchecked`, so a backup whose read-back failed and
-  that holds no system.json is planned from the stick's copy with no
-  warning.  `schema_warnings` gives `layouts_since_missing`, on any
+  that holds no system.json is planned from the stick's copy, perhaps
+  with no warning (a bko-rescue newer than the image's bko-holt says it
+  can't tell).  `schema_warnings` gives `layouts_since_missing`, on any
   document, with its words; a marker with no `holt_features` is warned
   too.  marker.py only says so on standard error, so an image built from
   an older holt-bin is still made;

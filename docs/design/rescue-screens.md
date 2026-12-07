@@ -731,15 +731,19 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   none stops on the problem screen "this backup's layout is missing"
   (Back, Report): the stick's copy is another backup's (open question
   22).  A stick's bko-holt that doesn't pass `layouts_since` on (no
-  `layouts_since` in its api's `features`: images before 2026-12-08,
-  round-20261206 among them) can't say which backups are "since": when
+  `layouts_since` in its api's `features`: images whose bko-holt is
+  older than 385dda00, round-20261206 among them) can't say which
+  backups are "since": when
   the machine's row has none, the stick's copy is still used, and the
   line says "This backup holds no disk layout of its own: the stick's
   copy is used, written 20 Nov 2026 03:00 CET.  This stick's bko-holt
   can't say when this machine's backups began to keep one, so this
-  backup may be one whose check failed, and the stick's copy another
-  backup's layout.  A newer image on the stick can tell." (open question
-  32).  Every other failure is a problem screen, never the stick's copy.
+  backup may have been made since then and lost its own, and the
+  stick's copy may be another backup's layout.  A newer image on the
+  stick can tell." (open question 32).  A row with `layouts_since` null
+  is from a bko-holt that passes the time on (from 26a79e4a), so it gets
+  the usual line.  Every other failure is a problem screen, never the
+  stick's copy.
   A bko-holt that can't read a backup's own layout (no `snapshot_layout` in its api), or
   a typed address, says nothing.  Until the backup tool exists, every
   backup is from before.

@@ -757,9 +757,17 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   Its checks run in every boot-test from then on (D6).
 - Each image round builds rescue-bin and holt-bin from the same commit, or
   rescue-bin from a later one (holt-json.md's open question 32, approved
-  2026-12-07).  The round reads both sets' `COMMIT` and refuses unless
-  holt-bin's is rescue-bin's or an ancestor of it (`git merge-base
-  --is-ancestor HOLT RESCUE` in the repository).  bko-rescue's knowledge
+  2026-12-07).  The check is per platform: for each platform the image
+  carries, the round reads `holt-bin/PLATFORM/COMMIT` and
+  `rescue-bin/PLATFORM/COMMIT`, and refuses unless holt-bin's is
+  rescue-bin's or an ancestor of it (`git merge-base --is-ancestor HOLT
+  RESCUE` in the repository).  A platform with bko-holt and no
+  bko-rescue passes until RT13 (bko-rescue is optional until then, and
+  its own warning says it is missing); from RT13 it refuses, as any
+  missing binary does.  A platform with bko-rescue and no bko-holt
+  refuses.  This round-time check is how open question 32's "its checks
+  say so" is read: the boot test can't see bko-rescue's commit.
+  bko-rescue's knowledge
   of the `bko-unchecked` tag isn't in the marker; the marker's
   `holt_features` lists bko-holt's `layouts_since`, and this check makes
   that name true of the image's bko-rescue too.  Not built: it comes with

@@ -570,6 +570,7 @@ def test_disks_unchecked():
     to_password(r)
     password(r, PASSWORD, "Which backup?")
     check(r.says("unchecked") and r.says("the check after that backup failed"), "unchecked: Snapshot marks it")
+    check(not r.says("(none: choose a backup)") and r.says("(*) 22 Nov 2026"), "unchecked: the newest checked, no row that chooses nothing (oq28)")
     d.keys("Down", "Enter")
     r.wait_says("this backup's layout is missing")
     check(r.says("It is marked unchecked") and r.says("choose another backup"), "unchecked: the problem screen's words")
@@ -580,6 +581,47 @@ def test_disks_unchecked():
     check(len(own) == 1 and own[0]["call"] == "05-snapshot-layout", "unchecked: one snapshot-layout (%s)" % [c["argv"][:2] for c in own])
     check(not [c for c in calls if c["argv"][:2] == ["stick", "--copy"]], "unchecked: never the stick's copy")
     check(not [c for c in calls if c["argv"][:1] == ["load"]], "unchecked: nothing planned")
+
+
+def snapshot_none_row(r, keep):
+    """Snapshot with the newest tagged bko-unchecked (open question 28):
+    the first row chooses nothing and has the focus; Enter there says so
+    and stays; Down and Enter take the newest.  KEEP backups listed."""
+    d = r.d
+    to_password(r)
+    password(r, PASSWORD, "Which backup?")
+    check(r.says("(*) (none: choose a backup)"), "%s: the row first, focused" % r.name)
+    check(r.says("( ) 22 Nov 2026 02:00 UTC+01:00 61.2 GB unchecked a7f3c901"), "%s: the newest second, unchecked" % r.name)
+    check(r.says("The newest is marked unchecked, so none is chosen for you."), "%s: the words under the list" % r.name)
+    check(r.says("3be04d2a") == (keep > 1), "%s: %d backups listed" % (r.name, keep))
+    golden("app-%s.utf8-colour" % r.name, d.dump())
+    d.keys("Enter")
+    r.wait_says("This row chooses no backup.  Pick one of the backups under it.")
+    check(r.says("(*) (none: choose a backup)") and not r.says("Planning"), "%s: Enter chose nothing" % r.name)
+    if keep > 1:
+        golden("app-snapshot-none-chosen.utf8-colour", d.dump())
+    d.keys("Down", "Enter")
+    r.wait_says("this backup's layout is missing")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = r.secrets_checked(None)
+    own = [c for c in calls if c["argv"][:1] == ["snapshot-layout"]]
+    a = own[0]["argv"] if own else []
+    check(len(own) == 1 and a[a.index("--snapshot") + 1].startswith("a7f3c901"), "%s: the newest's layout asked for (%s)" % (r.name, a))
+    check(not [c for c in calls if c["argv"][:1] == ["load"]], "%s: nothing planned" % r.name)
+
+
+def test_snapshot_newest_unchecked():
+    """The newest backup tagged bko-unchecked (open question 28), with
+    app-lovelace-unchecked's bko-holt: it holds no layout, so Disks stops
+    on the problem screen once it is chosen."""
+    snapshot_none_row(Run("snapshot-unchecked", holt="app-lovelace-unchecked", rustic="unchecked-newest", fake_mount=True), 14)
+
+
+def test_snapshot_lone_unchecked():
+    """Only one backup, and it tagged bko-unchecked: the row still comes
+    first (open question 28)."""
+    snapshot_none_row(Run("snapshot-lone-unchecked", holt="app-lovelace-unchecked", rustic="unchecked-only", fake_mount=True), 1)
 
 
 def test_network():
@@ -821,6 +863,7 @@ def test_restore_plain():
 
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
          test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked,
+         test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
          test_restore_to_done, test_restore_dry_run, test_restore_fail_help_try_again, test_restore_stop, test_restore_plain]
 
 

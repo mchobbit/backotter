@@ -184,7 +184,10 @@ wrong-password error (C002, exit 1) otherwise: `lovelace` (its ID the
 stick's, 14 backups), `mismatch` (another repository's ID), `shared`
 (lovelace's and babbage's backups, for "Which machine?"), `unchecked`
 (lovelace's, the second newest tagged `weekly` and `bko-unchecked`:
-holt-json.md's open question 22; made by `make-disk-fixtures.py`).
+holt-json.md's open question 22; made by `make-disk-fixtures.py`),
+`unchecked-newest` (lovelace's, the newest tagged `bko-unchecked`: open
+question 28) and `unchecked-only` (that newest alone; both made by
+`make-disk-fixtures.py` too).
 
 ## The disks scenarios (RT12)
 

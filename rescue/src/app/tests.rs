@@ -603,15 +603,18 @@ fn tt(holt: &str, rustic: &str) -> T {
 }
 
 /// The scripted Ui, with each dialog's screen kept (UTF-8 colour, as the
-/// goldens are) and its kind and title.
+/// goldens are) and its kind and title.  OK on a radio's blocked row also
+/// keeps the screen the full screen's runner then shows: that row
+/// focused, its why as the notice (`notices`).
 struct Shots {
     inner: Scripted,
     shots: Vec<(String, Canvas)>,
+    notices: Vec<(String, Canvas)>,
 }
 
 impl Shots {
     fn new(r: impl IntoIterator<Item = Reply>) -> Shots {
-        Shots { inner: Scripted::new(r), shots: Vec::new() }
+        Shots { inner: Scripted::new(r), shots: Vec::new(), notices: Vec::new() }
     }
 
     fn shot(&mut self, title: &str, mut d: Dialog) {
@@ -641,16 +644,30 @@ impl Shots {
     }
 
     fn golden(&self, title: &str, n: usize, name: &str) {
-        let c = &self.shots.iter().filter(|(t, _)| t == title).nth(n).unwrap().1;
-        let mut s = c.dump(Lines::Utf8, true);
-        s.push_str(&c.dump(Lines::Ascii, false).lines().take(24).collect::<Vec<_>>().join("\n"));
-        s.push('\n');
-        golden(&format!("tests/screens/app-{name}.txt"), &s);
+        golden_canvas(&self.shots.iter().filter(|(t, _)| t == title).nth(n).unwrap().1, name);
+    }
+
+    /// The n-th blocked row's notice screen under `title`, as text.
+    fn notice(&self, title: &str, n: usize) -> String {
+        let c = &self.notices.iter().filter(|(t, _)| t == title).nth(n).unwrap_or_else(|| panic!("no notice on {title:?} {n}")).1;
+        c.dump(Lines::Utf8, true).lines().take(24).collect::<Vec<_>>().join("\n")
+    }
+
+    fn notice_golden(&self, title: &str, n: usize, name: &str) {
+        golden_canvas(&self.notices.iter().filter(|(t, _)| t == title).nth(n).unwrap().1, name);
     }
 
     fn done(&self) {
         assert!(self.inner.replies.is_empty(), "replies left: {:?}", self.inner.replies);
     }
+}
+
+/// A screen's golden: UTF-8 colour, then ASCII mono.
+fn golden_canvas(c: &Canvas, name: &str) {
+    let mut s = c.dump(Lines::Utf8, true);
+    s.push_str(&c.dump(Lines::Ascii, false).lines().take(24).collect::<Vec<_>>().join("\n"));
+    s.push('\n');
+    golden(&format!("tests/screens/app-{name}.txt"), &s);
 }
 
 impl Ui for Shots {
@@ -660,7 +677,17 @@ impl Ui for Shots {
     }
     fn radio(&mut self, d: &Radio) -> Answer<usize> {
         self.shot(d.chrome.title.as_str(), Dialog::radio(d));
-        self.inner.radio(d)
+        let a = self.inner.radio(d);
+        if let Answer::Ok(i) = a {
+            if let Some((_, why)) = d.blocked.iter().find(|(b, _)| *b == i) {
+                let mut r = d.clone();
+                r.chosen = Some(i);
+                let mut n = Dialog::radio(&r);
+                n.notice = Some(why.clone());
+                self.notices.push((d.chrome.title.as_str().to_string(), n.canvas()));
+            }
+        }
+        a
     }
     fn input(&mut self, d: &Input) -> Answer<String> {
         self.shot(d.chrome.title.as_str(), Dialog::input(d));
@@ -2982,10 +3009,14 @@ fn an_unchecked_backup_is_marked_and_never_planned_from_the_sticks() {
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(1), P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     let snap = ui.text("Which backup?", 0);
-    assert!(snap.contains("22 Nov 2026 02:00 UTC+01:00    61.2 GB   newest       a7f3c901"), "{snap}");
-    assert!(snap.contains("21 Nov 2026 02:00 UTC+01:00    61.0 GB   unchecked    3be04d2a"), "{snap}");
+    // The newest is checked: no row that chooses nothing (open question
+    // 28), the focus on the newest as ever.
+    assert!(snap.contains("(*) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   newest       a7f3c901"), "{snap}");
+    assert!(snap.contains("( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB   unchecked    3be04d2a"), "{snap}");
+    assert!(!snap.contains(s::NONE_ROW), "{snap}");
     let flat = ui.flat("Which backup?", 0);
     assert!(flat.contains("\"unchecked\": the check after that backup failed."), "{flat}");
+    assert!(flat.contains("The newest is usually the one you want."), "{flat}");
     let p = ui.flat("Problem: this backup's layout is missing", 0);
     assert!(p.contains("It is marked unchecked") && p.contains("isn't used for this backup") && p.contains("choose another backup"), "{p}");
     let r = ran(&t);
@@ -3008,6 +3039,80 @@ fn an_unchecked_backup_is_marked_and_never_planned_from_the_sticks() {
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(!ui.flat("Which backup?", 0).contains("unchecked"));
+}
+
+/// lovelace's backups, the first KEEP of them, the newest tagged
+/// `bko-unchecked` (open question 28).
+fn snapshots_newest_unchecked(keep: usize) -> Vec<u8> {
+    use crate::json::Value;
+    let mut v = crate::json::parse(&String::from_utf8(fixture("rustic/lovelace/02-snapshots/stdout")).unwrap()).unwrap();
+    let snaps = v.at_mut(&["0", "snapshots"]).and_then(Value::as_array_mut).unwrap();
+    snaps.truncate(keep);
+    snaps[0].put("tags", Value::Arr(vec![Value::Str("bko-unchecked".into())]));
+    (v.pretty() + "\n").into_bytes()
+}
+
+#[test]
+fn a_newest_unchecked_backup_gets_a_row_that_chooses_nothing() {
+    // Open question 28, the user's design: the first row "(none: choose a
+    // backup)" takes the focus; OK there chooses nothing and says to pick
+    // one; every backup stays listed and can be chosen, the newest too.
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_newest_unchecked(14)));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Pick(1), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password", "Which backup?", "Which backup?", "Where each disk goes"]);
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("(*) (none: choose a backup)"), "{snap}");
+    assert!(snap.contains("( ) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901"), "{snap}");
+    assert!(snap.contains("( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB                3be04d2a"), "{snap}");
+    let flat = ui.flat("Which backup?", 0);
+    assert!(flat.contains("The newest is marked unchecked, so none is chosen for you.") && !flat.contains("usually the one you want"), "{flat}");
+    assert!(flat.contains("\"unchecked\": the check after that backup failed."), "{flat}");
+    // OK on the row: the same screen, its why under the list; nothing chosen.
+    let n = ui.notice("Which backup?", 0);
+    assert!(n.contains("(*) (none: choose a backup)") && n.contains("This row chooses no backup.  Pick one of the backups under it."), "{n}");
+    // Asked again, the focus on the row once more; the second row is the newest.
+    assert!(ui.text("Which backup?", 1).contains("(*) (none: choose a backup)"));
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+    ui.golden("Which backup?", 0, "snapshot-unchecked");
+    ui.notice_golden("Which backup?", 0, "snapshot-none-chosen");
+    // The second newest chosen: the row's offset is taken off.
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_newest_unchecked(14)));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(2), P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("3be04d2a"));
+}
+
+#[test]
+fn a_lone_unchecked_backup_gets_the_row_too() {
+    // Only one backup, and it unchecked: the row still comes first.
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_newest_unchecked(1)));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Pick(1), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("(*) (none: choose a backup)"), "{snap}");
+    assert!(snap.contains("( ) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901"), "{snap}");
+    assert!(!snap.contains("3be04d2a") && !snap.contains("more below"), "{snap}");
+    assert!(ui.notice("Which backup?", 0).contains("This row chooses no backup."));
+    assert_eq!(ui.titles().last().map(String::as_str), Some("Where each disk goes"));
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+}
+
+#[test]
+fn plain_mode_says_the_row_chooses_nothing() {
+    // Open question 28 in plain mode: the row is 1), the newest 2).
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_newest_unchecked(3)));
+    let mut pl = Plain::new(FakeLine::typed("1\ncorrect horse\n1\n2\n"), Lines::Utf8);
+    t.app.run(&mut pl);
+    let out = pl.into_line().out;
+    assert!(out.contains("  1) (none: choose a backup)\n  2) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901"), "{out}");
+    assert!(out.contains("Choose [1-4, b]: This row chooses no backup.  Pick one of the backups under it.\nWhich backup?"), "{out}");
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+    let at = out.find("Which backup?").unwrap();
+    let end = out.find("Planning").unwrap_or(out.len());
+    golden("tests/screens/app-plain-snapshot-unchecked.txt", &out[at..end]);
 }
 
 #[test]

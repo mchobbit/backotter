@@ -1,0 +1,79 @@
+ BackOtter rescue                                                       Snapshot
+  ┌───────────────────────────── Which backup? ──────────────────────────────┐  
+  │                                                                          │  
+  │ lovelace's backups, newest first:                                        │  
+  │                                                                          │  
+  │  ┌────────────────────────────────────────────────────────────────────┐  │  
+  │  │ (*) (none: choose a backup)                                        │  │  
+  │  │ ( ) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901 │  │  
+  │  │ ( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB                3be04d2a │  │  
+  │  │ ( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB                d1185e77 │  │  
+  │  │ ( ) 15 Nov 2026 02:00 UTC+01:00    60.4 GB   weekly       4e6f1d08 │  │  
+  │  │ ( ) 01 Nov 2026 02:00 UTC+01:00    59.8 GB   monthly      c03a77b2 │  │  
+  │  │ ( ) 01 Oct 2026 02:00 UTC+02:00    58.9 GB   monthly      5d2e90af │  │  
+  │  │ v more below                                                       │  │  
+  │  └────────────────────────────────────────────────────────────────────┘  │  
+  │                                                                          │  
+  │ Times are lovelace's offset from UTC, as each backup recorded it.  The   │  
+  │ newest is marked unchecked, so none is chosen for you.                   │  
+  │ "unchecked": the check after that backup failed.  Its files may still be │  
+  │ good, but it may hold no disk layout of its own.                         │  
+  │ This row chooses no backup.  Pick one of the backups under it.           │  
+  │                           <  OK  >    < Back >                           │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Arrows: choose | Tab: next | Enter: OK | Esc: back                             
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssssssssssssssssssssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+h 0;1;30;47
+s 0;40
+ BackOtter rescue                                                       Snapshot
+  +----------------------------- Which backup? ------------------------------+  
+  |                                                                          |  
+  | lovelace's backups, newest first:                                        |  
+  |                                                                          |  
+  |  +--------------------------------------------------------------------+  |  
+  |  | (*) (none: choose a backup)                                        |  |  
+  |  | ( ) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901 |  |  
+  |  | ( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB                3be04d2a |  |  
+  |  | ( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB                d1185e77 |  |  
+  |  | ( ) 15 Nov 2026 02:00 UTC+01:00    60.4 GB   weekly       4e6f1d08 |  |  
+  |  | ( ) 01 Nov 2026 02:00 UTC+01:00    59.8 GB   monthly      c03a77b2 |  |  
+  |  | ( ) 01 Oct 2026 02:00 UTC+02:00    58.9 GB   monthly      5d2e90af |  |  
+  |  | v more below                                                       |  |  
+  |  +--------------------------------------------------------------------+  |  
+  |                                                                          |  
+  | Times are lovelace's offset from UTC, as each backup recorded it.  The   |  
+  | newest is marked unchecked, so none is chosen for you.                   |  
+  | "unchecked": the check after that backup failed.  Its files may still be |  
+  | good, but it may hold no disk layout of its own.                         |  
+  | This row chooses no backup.  Pick one of the backups under it.           |  
+  |                           <  OK  >    < Back >                           |  
+  +--------------------------------------------------------------------------+  
+ Arrows: choose | Tab: next | Enter: OK | Esc: back                             

@@ -1227,25 +1227,31 @@ impl App {
         }
         let times: Vec<String> = list.iter().map(|x| zone.show(x.time, x.offset)).collect();
         let tw = times.iter().map(String::len).max().unwrap_or(0).max(21) + 4;
-        let items: Vec<Clean> = list
-            .iter()
-            .zip(&times)
-            .enumerate()
-            .map(|(i, (x, t))| {
-                let size = x.bytes.map(crate::demo::size).unwrap_or_default();
-                // An unchecked backup says so before all else (open question 22).
-                let tag = if x.unchecked() {
-                    s::UNCHECKED.to_string()
-                } else if i == 0 {
-                    s::NEWEST.to_string()
-                } else {
-                    x.tags.join(",")
-                };
-                let tag = Clean::line(&tag, 12);
-                o(&format!("{t:<tw$}{size:>7}   {:<13}", tag.as_str())).join("", &x.short_id())
-            })
-            .collect();
+        // The newest unchecked: a first row that chooses nothing takes the
+        // focus, so Enter alone restores no backup whose check failed
+        // (holt-json.md's open question 28, the user's design).
+        let none_row = usize::from(list.first().is_some_and(Snap::unchecked));
+        let mut items: Vec<Clean> = Vec::with_capacity(list.len() + none_row);
+        if none_row == 1 {
+            items.push(o(s::NONE_ROW));
+        }
+        items.extend(list.iter().zip(&times).enumerate().map(|(i, (x, t))| {
+            let size = x.bytes.map(crate::demo::size).unwrap_or_default();
+            // An unchecked backup says so before all else (open question 22).
+            let tag = if x.unchecked() {
+                s::UNCHECKED.to_string()
+            } else if i == 0 {
+                s::NEWEST.to_string()
+            } else {
+                x.tags.join(",")
+            };
+            let tag = Clean::line(&tag, 12);
+            o(&format!("{t:<tw$}{size:>7}   {:<13}", tag.as_str())).join("", &x.short_id())
+        }));
         let mut r = Radio::new(Chrome::ours(s::SCR_SNAPSHOT, s::SNAPSHOT_TITLE), o(&s::snapshots_of(name.as_str())), items, Some(0));
+        if none_row == 1 {
+            r.blocked = vec![(0, o(s::NONE_ROW_WHY))];
+        }
         let mut after = match &zone {
             Zone::Rule { name: Some(z), rule, .. } => {
                 let (std, dst) = rule.names();
@@ -1257,7 +1263,7 @@ impl App {
             }
             _ => s::zone_offsets(name.as_str()),
         };
-        after.push_str(s::NEWEST_USUAL);
+        after.push_str(if none_row == 1 { s::NEWEST_UNCHECKED } else { s::NEWEST_USUAL });
         if list.iter().any(Snap::unchecked) {
             after.push('\n');
             after.push_str(s::UNCHECKED_AFTER);
@@ -1268,7 +1274,8 @@ impl App {
         }
         r.after = Clean::text(&after, cap::PROBLEM);
         match ui.radio(&r) {
-            Answer::Ok(i) => match list.get(i) {
+            // The row that chooses nothing: the Ui said why; stay.
+            Answer::Ok(i) => match i.checked_sub(none_row).and_then(|j| list.get(j)) {
                 Some(x) => {
                     if self.snap.as_ref() != Some(&x.id) {
                         self.forget_disks();

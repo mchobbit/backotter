@@ -1062,6 +1062,29 @@ def lovelace_unchecked():
         f.write(text[:at] + '"tags": ["weekly", "bko-unchecked"]' + text[at + len(empty):])
 
 
+def newest_unchecked():
+    """../rustic/unchecked-newest: lovelace's backups, the newest tagged
+    bko-unchecked, so Snapshot's first row chooses nothing (holt-json.md's
+    open question 28).  ../rustic/unchecked-only: the newest alone, tagged
+    the same.  Both with app-lovelace-unchecked's bko-holt."""
+    r = os.path.join(HERE, "rustic")
+    for name, keep in (("unchecked-newest", None), ("unchecked-only", 1)):
+        dst = os.path.join(r, name)
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(os.path.join(r, "lovelace"), dst)
+        for call in ("02-snapshots", "04-snapshots-recovery"):
+            p = os.path.join(dst, call, "stdout")
+            doc = json.load(open(p))
+            snaps = doc[0]["snapshots"]
+            if keep:
+                del snaps[keep:]
+            snaps[0]["tags"] = ["bko-unchecked"]
+            with open(p, "w") as f:
+                json.dump(doc, f, indent=2)
+                f.write("\n")
+
+
 def plan_changed(doc):
     doc["problems"].append({"code": "plan_changed", "text": "--expect-plan %s: this run's plan is %s: a command or a disk's identity changed since the plan was reviewed" % (sha(1), sha(2)),
                             "expected": sha(1), "got": sha(2), "targets": None})
@@ -1183,6 +1206,7 @@ if __name__ == "__main__":
     lovelace_luks()
     lovelace_luks_older()
     lovelace_unchecked()
+    newest_unchecked()
     rec_again()
     restores()
     moved()

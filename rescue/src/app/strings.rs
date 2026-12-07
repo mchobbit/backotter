@@ -260,6 +260,12 @@ pub const NEWEST_USUAL: &str = "  The newest is usually the one you want.";
 /// (holt-json.md's open question 22), and the line under the list.
 pub const UNCHECKED: &str = "unchecked";
 pub const UNCHECKED_AFTER: &str = "\"unchecked\": the check after that backup failed.  Its files may still be good, but it may hold no disk layout of its own.";
+/// The newest unchecked (holt-json.md's open question 28): the first row,
+/// which chooses nothing, what OK there says, and the words under the
+/// list in place of `NEWEST_USUAL`.
+pub const NONE_ROW: &str = "(none: choose a backup)";
+pub const NONE_ROW_WHY: &str = "This row chooses no backup.  Pick one of the backups under it.";
+pub const NEWEST_UNCHECKED: &str = "  The newest is marked unchecked, so none is chosen for you.";
 pub const NO_SNAPSHOTS_TITLE: &str = "No backups";
 pub fn no_snapshots(name: &str) -> String {
     format!("These backups hold none of {name}.  Its backups may be elsewhere: go back, and pick another machine or type the address.")
@@ -1301,7 +1307,7 @@ pub const ALL: &[&str] = &[
     OPENING_TITLE, FROM_DEFAULT, FROM_CHOSEN, K_CHANGES, KEYBOARD_SSH, KEYBOARD_SERIAL, KEYBOARD_FIXED, OFFER_TITLE,
     OFFER_DESKTOP, BTN_ANOTHER_LAYOUT, LAYOUT_TITLE, LAYOUT_TEXT, TRY_IT, LAYOUT_FAILED_TITLE, RECOVERY_TITLE, RECOVERY_TEXT,
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
-    WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
+    WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, NEWEST_UNCHECKED, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
     UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, MISMATCH_WHY,
     MISMATCH_TODO, MISMATCH_TITLE, ERROR_WHY, ERROR_TODO, ERROR_TITLE, UNREADABLE_LIST, MAKING_REPORT_TITLE, MAKING_REPORT,

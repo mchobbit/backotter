@@ -1,0 +1,24 @@
+Which backup?
+lovelace's backups, newest first:
+  1) (none: choose a backup)
+  2) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901
+  3) 21 Nov 2026 02:00 UTC+01:00    61.0 GB                3be04d2a
+  4) 20 Nov 2026 02:00 UTC+01:00    60.9 GB                d1185e77
+Times are lovelace's offset from UTC, as each backup recorded it.  The
+newest is marked unchecked, so none is chosen for you.
+"unchecked": the check after that backup failed.  Its files may still be
+good, but it may hold no disk layout of its own.
+  b) back
+Choose [1-4, b]: This row chooses no backup.  Pick one of the backups under it.
+Which backup?
+lovelace's backups, newest first:
+  1) (none: choose a backup)
+  2) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901
+  3) 21 Nov 2026 02:00 UTC+01:00    61.0 GB                3be04d2a
+  4) 20 Nov 2026 02:00 UTC+01:00    60.9 GB                d1185e77
+Times are lovelace's offset from UTC, as each backup recorded it.  The
+newest is marked unchecked, so none is chosen for you.
+"unchecked": the check after that backup failed.  Its files may still be
+good, but it may hold no disk layout of its own.
+  b) back
+Choose [1-4, b]: 

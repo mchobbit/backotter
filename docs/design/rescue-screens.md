@@ -914,15 +914,19 @@ not the file system's overhead, so it is never used without the margin.
   superblock's free blocks.  Any other one not mounted has no figure, and
   fit refuses the shrink ("the dump doesn't say how much of it is used").
 - ZFS on Linux: each mounted dataset has its own figure (statvfs: what
-  the dataset itself refers to, not its children or snapshots).  The
-  pool's `allocated` and `free` are left out of the dump on purpose.
+  the dataset itself refers to, not its children or snapshots).  Since
+  RT10m each imported pool has `size`, `allocated` and `free` too, beside
+  its properties (which still leave out `allocated` and `free`).  A pool
+  on one partition gives that partition's space used (its `allocated`).
   bko-holt doesn't resize a pool, so a ZFS disk keeps its sizes: a smaller
   one is refused, a bigger one isn't grown.
 - FreeBSD, DragonFly, NetBSD, OpenBSD, illumos and Haiku
-  (`holt/src/other/`): mounts are recorded with no size or space used.
-  bko-holt doesn't resize their layouts either: a smaller disk is refused
-  ("a smaller target is still refused"), a bigger one keeps the old
-  sizes.  So today a disk of another size changes nothing there.
+  (`holt/src/other/`): since RT10m each mount has the same three figures
+  (`df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku), but kernel,
+  memory and nullfs/lofs mounts.  A partition holding a disklabel gives
+  the space used on its label's mounts, added up.  bko-holt doesn't resize their layouts:
+  a smaller disk is refused ("a smaller target is still refused"), a
+  bigger one keeps the old sizes (holt-json.md's open question 35).
 
 ### A much bigger disk: keep or grow
 

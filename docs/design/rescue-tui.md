@@ -1412,6 +1412,13 @@ holt_schema.py over the scenarios.  No holt change.
   libc); the order is `time::ORDER`.  A Haiku machine's dump names the
   zone but carries no rule (Haiku has no zoneinfo), so a stick with no
   zoneinfo of its own (Haiku's) shows each backup's offset for it.
+- **Space used off Linux:** the plan's `disks[].source.largest.used_bytes`
+  and each `sizes[].used_bytes` have figures on the BSDs, illumos and
+  Haiku, and for a pool on one partition (its `allocated`), once the
+  layout was dumped by a bko-holt with RT10m (built 2026-12-07).  The
+  screens read them as before: no change here.  There a smaller disk
+  stays `cant_resize` and its row says why (holt-json.md's open question
+  35).
 - **The keyboard:** `keyboard.canonical` comes the same way (RT10l; a
   layout's section over 16 KiB is passed as null, the machine still
   choosable, since the review of RT10l); a

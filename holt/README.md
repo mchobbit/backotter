@@ -229,14 +229,19 @@ hand, then `--only boot`.
 - `storage.zfs`: pools from their vdev labels (works for exported pools),
   `/etc/zfs/zpool.cache`, and, for imported pools, properties (and those set
   locally), features, the whole vdev tree (log, cache, spare, special and
-  dedup vdevs too) and datasets with every local and received property.
+  dedup vdevs too) and datasets with every local and received property;
+  each imported pool's `size`, `allocated` and `free` in bytes (RT10m).
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
-  resolved to the device it names; a mount that is a directory of another
-  mount of the same filesystem (a bind) says which (`alias_of`).  An fstab
+  resolved to the device it names.  Each mount has `size_bytes`,
+  `used_bytes` and `available_bytes` on every platform (statvfs on Linux,
+  `df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku; RT10m), but a
+  kernel's, memory's or nullfs/lofs mount off Linux.  A mount that is a
+  directory of another mount of the same filesystem (a bind) says which
+  (`alias_of`).  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
   udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
   one, that two or more filesystems or partitions hold names the one the

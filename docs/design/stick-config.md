@@ -335,7 +335,11 @@ chosen (restic or borg).
   printed it.  Approved 2026-11-26 by the user (holt-json.md's open questions 8
   and 10).  A system.json
   without `layout` gives the restore no layout from the stick: `stick
-  --copy` refuses it (`no_layout`).
+  --copy` refuses it (`no_layout`).  Since RT10m the dump has each
+  mount's size and space used on every platform and each pool's
+  `allocated`, so the stick's size verdicts show the space used at that
+  backup.  The backup tool's part is only to run a bko-holt with RT10m:
+  nothing else to copy, and no new section.
 - `layout_left_out` is in the stick's copy only, when the backup tool
   left the layout out for the stick's room (below, "Room on the
   partition"; holt-json.md's open question 16): `{"code": CODE, "bytes":

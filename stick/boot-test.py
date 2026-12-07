@@ -180,10 +180,12 @@ DONE = re.compile(rb"BKO-42-DONE\r?\n")
 
 # Each check prints one line: "BKO-CHECK <name> <ok|FAIL> <detail>".  The
 # checks themselves are per platform: PLATFORM/checks.sh, then, on a USB
-# stick, PLATFORM/config-checks.sh (the config partition).
+# stick, PLATFORM/config-checks.sh (the config partition).  The detail is cut
+# to 400 characters: holt-features prints two whole feature lists
+# (test_marker.py's test_holt_features_detail_is_kept_whole).
 CHECK_FUNCTION = r"""
 check() { n=$1; shift; if out=$(sh -c "$*" 2>&1); then r=ok; else r=FAIL; fi
-          echo "BKO-CHECK $n $r $(echo "$out" | tr '\n' ' ' | cut -c1-200)"; }
+          echo "BKO-CHECK $n $r $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; }
 """
 # The manifest's lines (--manifest): "BKO-MF <key> <value>", one per mf, "-" for
 # what its command didn't print.  (Its stdin is /dev/null: a command that reads

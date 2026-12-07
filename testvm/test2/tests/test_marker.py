@@ -284,6 +284,27 @@ class BootCheck(unittest.TestCase):
                 # The key with no list it can read is no such image.
                 r = self.run_check(p, dict(base, holt_features="stick"), api(), hf)
                 self.assertEqual(r.returncode, 1, r.stdout)
+                # Review of oq21 (a default chosen): an empty list against a
+                # bko-holt naming none passes; against one naming some, not.
+                r = self.run_check(p, dict(base, holt_features=[]), api(features=[]), hf)
+                self.assertEqual((r.returncode, r.stdout), (0, "marker [], bko-holt []\n"), r.stderr)
+                r = self.run_check(p, dict(base, holt_features=[]), api(), hf)
+                self.assertEqual((r.returncode, r.stdout), (1, "marker [], bko-holt %s\n" % want))
+
+    def test_holt_features_detail_is_kept_whole(self):
+        """Review of oq21: boot-test.py cuts each check's detail; the
+        holt-features one, with bko-holt's own list (src/load/jsonout.rs's
+        FEATURES) on both sides, must fit, so a FAIL shows both lists."""
+        with open(os.path.join(REPO, "holt", "src", "load", "jsonout.rs")) as f:
+            body = re.search(r"pub const FEATURES: &\[&str\] = &\[(.*?)\];", f.read(), re.S)[1]
+        feats = re.findall(r'"([a-z0-9_]+)"', body)
+        self.assertIn("snapshot_layout", feats)
+        with open(os.path.join(STICK, "boot-test.py")) as f:
+            fn = re.search(r'CHECK_FUNCTION = r"""(.*?)"""', f.read(), re.S)[1]
+        (cut,) = re.findall(r"cut -c1-(\d+)", fn)
+        lst = json.dumps(feats, separators=(",", ":"))
+        detail = "marker %s, bko-holt %s" % (lst, lst)
+        self.assertLessEqual(len(detail), int(cut))
 
     def test_typed_lines_stay_short(self):
         # The lines boot-test.py types (review of oq11): FreeBSD's uart(4)

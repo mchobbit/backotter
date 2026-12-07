@@ -114,8 +114,8 @@ pub const LAYOUT_KEY: &str = "layout";
 /// Where system.json says when the machine's backups began to hold their
 /// own system.json (holt-json.md's open question 22): the time of the
 /// first snapshot whose read-back passed, `YYYY-MM-DDTHH:MM:SSZ`; absent
-/// until there is one.  The stick's copy carries it; `stick --json` passes
-/// it on in the machine's row.
+/// until there is one (a null is read as absent).  The stick's copy
+/// carries it; `stick --json` passes it on in the machine's row.
 pub const LAYOUTS_SINCE_KEY: &str = "layouts_since";
 
 /// The config partition's directory, and the machines' under it.
@@ -1124,8 +1124,12 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
     // When this machine's backups began to hold their own system.json
     // (open question 22): bko-rescue takes a backup at or after it that
     // holds none for a failed one.  Passed on only as a time it can
-    // compare; any other value fails closed, as the machine's.
-    let since = v.and_then(|v| v.get(LAYOUTS_SINCE_KEY));
+    // compare; any other value fails closed, as the machine's.  A null is
+    // read as absent (the writer leaves the key out; review of open
+    // question 22): it says no more than no key would.
+    let since = v
+        .and_then(|v| v.get(LAYOUTS_SINCE_KEY))
+        .filter(|x| !x.is_null());
     let since_bad = since.is_some_and(|x| !x.as_str().is_some_and(is_utc_stamp));
     if state == "ok" || state == "schema_unknown" {
         if let Some(f) = long {
@@ -2979,7 +2983,8 @@ mod tests {
     #[test]
     fn layouts_since_is_passed_on_as_a_time() {
         // Open question 22: the row's layouts_since, null when system.json
-        // has none; one that isn't a UTC time makes the machine unreadable.
+        // has none or a null (its review); one that isn't a UTC time makes
+        // the machine unreadable.
         let row = |extra: &str| {
             let body = system(LOVELACE, "lovelace", "4c4c4544-0000", extra);
             let t = linux_tree(&config(vec![machine_dir(LOVELACE, &body, Some(&sum(&body)))]), None);
@@ -2990,9 +2995,13 @@ mod tests {
         let r = row(", \"layouts_since\": \"2026-12-01T02:00:03Z\"");
         assert_eq!(r.get_str("state"), Some("ok"));
         assert_eq!(r.get_str("layouts_since"), Some("2026-12-01T02:00:03Z"));
-        let r = row("");
-        assert!(r.get("layouts_since").is_some_and(Value::is_null), "{}", r.pretty());
-        for bad in ["\"2026-12-01T02:00:03+01:00\"", "\"2026-12-01 02:00:03Z\"", "\"yesterday\"", "1764554403", "null", "\"2026-02-30T00:00:00Z\""] {
+        for none in ["", ", \"layouts_since\": null"] {
+            let r = row(none);
+            assert_eq!(r.get_str("state"), Some("ok"), "{none}");
+            assert!(r.get("why").is_some_and(Value::is_null), "{none}");
+            assert!(r.get("layouts_since").is_some_and(Value::is_null), "{}", r.pretty());
+        }
+        for bad in ["\"2026-12-01T02:00:03+01:00\"", "\"2026-12-01 02:00:03Z\"", "\"yesterday\"", "1764554403", "\"\"", "false", "[]", "\"2026-02-30T00:00:00Z\""] {
             let r = row(&format!(", \"layouts_since\": {bad}"));
             assert_eq!(r.get_str("state"), Some("unreadable"), "{bad}");
             assert_eq!(

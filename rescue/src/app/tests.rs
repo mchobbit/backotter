@@ -2659,6 +2659,33 @@ fn a_backup_since_layouts_since_must_hold_its_own() {
 }
 
 #[test]
+fn a_backup_at_layouts_since_itself_must_hold_its_own() {
+    // Review of open question 22 (a default chosen): the second newest
+    // backup's time is 21 Nov 01:00:02 UTC.  At that very second it is
+    // "since" (the first snapshot that held its own has that time); one
+    // second later it is from before, and the stick's copy serves it.
+    let at = |since: &str| {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.disks = "app-lovelace".into();
+            f.version = Some(version_with_snapshot_layouts());
+            f.copy = Some((0, copy_with_headers(0)));
+            f.snaplayout = Some(SnapAns::Says(1, NO_SYSTEM_JSON.into()));
+            f.stick = Some(stick_since(since));
+        });
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(1), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        (t, ui)
+    };
+    let (t, ui) = at("2026-11-21T01:00:02Z");
+    let p = ui.flat("Problem: this backup's layout is missing", 0);
+    assert!(p.contains("since 21 Nov 2026 01:00 UTC"), "{p}");
+    assert!(!ran(&t).iter().any(|l| l.contains("stick --copy") || l.contains("bko-holt load")), "{:#?}", ran(&t));
+    let (t, ui) = at("2026-11-21T01:00:03Z");
+    assert!(!ui.titles().iter().any(|x| x.starts_with("Problem")), "{:?}", ui.titles());
+    assert!(t.app.layout.is_some() && !t.app.layout_own && t.app.layout_none_in_backup);
+}
+
+#[test]
 fn a_backup_layout_unlike_the_sticks_says_so() {
     // The snapshot's own layout isn't the stick's copy: the backup's is
     // used, and Disks says so.  The same, but unasked (a bko-holt without

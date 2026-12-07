@@ -350,7 +350,7 @@ fn pass_file(name: &str) -> String {
 /// ("invalid passphrase length", OpenBSD 8.0), where cryptsetup and geli
 /// take a file without one: so one is added when the file has none, and the
 /// passphrase is the same either way.
-fn pass_copy(from: &str, to: &str) -> String {
+pub(crate) fn pass_copy(from: &str, to: &str) -> String {
     let (f, t) = (crate::load::shell_quote(from), crate::load::shell_quote(to));
     format!(
         "rm -f {t} && umask 077 && {{ cat {f} && if [ -n \"$(tail -c 1 {f})\" ]; then echo; fi; }} > {t} && chmod 600 {t}"
@@ -550,6 +550,10 @@ impl Builder<'_> {
                 why: Some(why),
                 ..Cmd::default()
             });
+            // open (load/open.rs): attached from its metadata, the same
+            // passphrase file made the same way, never made.
+            let pf = pass_file(&v.name);
+            self.open_softraid(&v.name, &node, given.as_deref().map(|f| (f, pf.as_str())));
             if given.is_some() {
                 out.push(Cmd::new(&["rm", "-f", &pass_file(&v.name)]).why(format!(
                     "{}'s passphrase is in the volume's metadata now",
@@ -1228,6 +1232,32 @@ mod tests {
             assert_eq!(a[3], format!("rm -f {p}"));
             assert!(stage(&b, Stage::Close).contains(&format!("rm -f {p}")));
         }
+    }
+
+    /// The open stage (J14): `bioctl -c C` on the chunk, never `-C force`,
+    /// only when the chunk holds softraid metadata and no volume on it is
+    /// attached; with --key-file through the same mode-600 copy as
+    /// assemble's, removed after.
+    #[test]
+    fn open_attaches_the_volume_only() {
+        let p = format!("{RUN_DIR}/keys/sd1.pass");
+        let b = plan(dump(), &["--key-file", "sd1=/media/k/pass"]);
+        let o = stage(&b, Stage::Open);
+        assert_eq!(o[0], format!("mkdir -p -m 700 {RUN_DIR}/keys"));
+        assert_eq!(o.len(), 2, "{o:?}");
+        let script = &b.stage(Stage::Open)[1].argv[2];
+        assert_eq!(
+            script,
+            &format!(
+                "if bioctl softraid0 2>/dev/null | grep -qF '<sd2a>'; then :; else [ \"$(dd if=/dev/rsd2a bs=512 skip=16 count=1 2>/dev/null | dd bs=8 count=1 2>/dev/null)\" = marcCRAM ] || {{ echo '/dev/sd2a: no softraid metadata on it, so there is no volume to attach; left alone' >&2; exit 1; }}; {} && bioctl -c C -l /dev/sd2a -p {p} softraid0; s=$?; rm -f {p}; exit $s; fi",
+                pass_copy("/media/k/pass", &p)
+            )
+        );
+        assert!(!o.iter().any(|x| x.contains("-C force") || x.contains("-r 242")), "{o:?}");
+        // Attended: bioctl asks.
+        let o = stage(&plan(dump(), &[]), Stage::Open);
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert!(o[0].contains("bioctl -c C -l /dev/sd2a softraid0; fi"), "{o:?}");
     }
 
     /// close's unmount on a softraid layout: -f only when umount fails and

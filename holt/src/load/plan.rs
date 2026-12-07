@@ -890,8 +890,21 @@ fn check_listed(
     // Under --json (holt-json.md, J19, J20 and "Secrets"): the erase gate,
     // the run's own arguments, and the plan's hash.  Text mode never comes
     // here.
+    // open (J14): a container whose only key was load's temporary one can't
+    // be opened once that key is gone (a reboot), or once boot replaced it
+    // with the restored key file, which is inside it.
+    let only_open = opts.only == Some(Stage::Open);
+    if only_open {
+        problems.extend(super::status::lost_key_problems(layout, opts, &built, sys));
+    }
     let json = opts.json.then(|| {
-        problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
+        // open wipes nothing: its gate takes an earlier restore's disks
+        // (J14) in place of --erase's.
+        if only_open {
+            problems.extend(target::open_gate(layout, &system, sys, &mapping));
+        } else {
+            problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
+        }
         problems.extend(json_problems(layout, opts, sys, &built));
         let plan_sha256 = super::jsonout::plan_sha256(&built, &mapping, &system, sys);
         if let Some(want) = opts.expect_plan.as_deref().filter(|w| **w != plan_sha256) {
@@ -949,6 +962,13 @@ pub(crate) fn would_run(
     built: &Built,
     rows: impl FnOnce() -> Vec<(Stage, super::status::State, String)>,
 ) -> WouldRun {
+    // open makes nothing and wipes nothing (J14).
+    if opts.only == Some(Stage::Open) {
+        return WouldRun {
+            writes: mapping.pairs.iter().map(|(_, t)| (t.clone(), Vec::new())).collect(),
+            ..WouldRun::default()
+        };
+    }
     let only = opts.only.filter(|s| s.writes());
     let through = opts.through.filter(|s| s.writes());
     let runs_stage = |s: Stage| only.is_none_or(|o| o == s) && through.is_none_or(|t| s <= t);

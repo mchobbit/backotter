@@ -847,6 +847,13 @@ impl Builder<'_> {
                 why: Some(why),
                 ..Cmd::default()
             });
+            // open (load/open.rs): attached with the same key, or asked
+            // for on the terminal where assemble asked for a new one.
+            let open_key = if pass_made.is_some() {
+                Vec::new()
+            } else {
+                attach_key.clone()
+            };
             let mut at: Vec<String> = vec!["geli".into(), "attach".into()];
             at.extend(attach_key);
             at.push(dev.clone());
@@ -855,6 +862,7 @@ impl Builder<'_> {
                 ..Cmd::default()
             });
             self.closers.push(Cmd::new(&["geli", "detach", &eli]));
+            self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);
                 let mins = p.size / (100 << 20) / 60;
@@ -2195,6 +2203,51 @@ mod tests {
             let b = plan(zfs_on_geli(change), &[]);
             assert_eq!(b.problems, vec![want.to_string()]);
         }
+    }
+
+    /// The open stage (J14): each provider read back, then attached with
+    /// the key assemble made it with, unless its .eli node is there; never
+    /// `geli init`.  The pool on it is imported after.
+    #[test]
+    fn open_attaches_with_the_key_it_was_made_with() {
+        use crate::load::Stage;
+        let attach = |b: &crate::load::commands::Built| {
+            let o = b.stage(Stage::Open);
+            assert_eq!(
+                o[0].check.as_ref().map(|(d, v)| (d.as_str(), v.get("type").and_then(Value::as_str))),
+                Some(("/dev/vtbd1p3", Some("geli"))),
+                "{o:?}"
+            );
+            let all: Vec<String> = o.iter().map(|c| c.argv.join(" ")).collect();
+            assert!(!all.iter().any(|x| x.contains("geli init")), "{all:?}");
+            let i = all.iter().position(|x| x.contains("geli attach")).unwrap();
+            assert!(all.iter().position(|x| x.contains("zpool import")).unwrap() > i, "{all:?}");
+            all[i].clone()
+        };
+        let b = plan(zfs_on_geli(|_| {}), &["--key-file", "vtbd0p3=/media/k/pass"]);
+        assert_eq!(
+            attach(&b),
+            "sh -c [ -e /dev/vtbd1p3.eli ] || geli attach -j /media/k/pass /dev/vtbd1p3"
+        );
+        // Attended: geli asks on the terminal (text mode; --json needs the
+        // key, key_needed).
+        let b = plan(zfs_on_geli(|_| {}), &[]);
+        assert_eq!(attach(&b), "sh -c [ -e /dev/vtbd1p3.eli ] || geli attach /dev/vtbd1p3");
+        // A key file alone: load's temporary key, which a reboot loses
+        // (status's key_lost).
+        let b = plan(
+            zfs_on_geli(|r: &mut Value| {
+                put(r, "keyed_by", Value::from("keyfile"));
+                put(r, "keyfiles", Value::from(vec!["/boot/keys/root.key"]));
+                put(r, "iterations", Value::from(-1i64));
+            }),
+            &[],
+        );
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        assert_eq!(
+            attach(&b),
+            format!("sh -c [ -e /dev/vtbd1p3.eli ] || geli attach -p -k {tmp} /dev/vtbd1p3")
+        );
     }
 
     #[test]

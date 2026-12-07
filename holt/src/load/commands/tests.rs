@@ -2530,13 +2530,10 @@ fn btrfs_top_level_root_makes_its_subvolumes() {
     // /nix are covered by their own mounts, not aliases.
     let r = text(b.stage(Stage::Restore));
     assert!(
-        r.contains("restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"),
+        r.contains("restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"),
         "{r}"
     );
-    assert!(
-        !r.contains("--glob-file") && !r.contains("--target-metadata"),
-        "{r}"
-    );
+    assert!(!r.contains("--glob-file"), "{r}");
 }
 
 /// The Thinkpad's layout as dumped before NixOS's tools were on the
@@ -2836,7 +2833,7 @@ fn mount_restore_boot_close() {
     assert!(root < boot);
     assert!(!m.contains("swap"));
     let r = text(b.stage(Stage::Restore));
-    assert!(r.contains("RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"), "{r}");
+    assert!(r.contains("RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"), "{r}");
     let bt = text(b.stage(Stage::Boot));
     assert!(
         bt.contains("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n"),
@@ -3147,6 +3144,7 @@ fn leap16_uefi_grub_through_shim() {
         codes: vec![],
         note_codes: vec![],
         closers: vec![],
+        openers: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -4149,6 +4147,7 @@ fn zfs_create_time_properties() {
         codes: vec![],
         note_codes: vec![],
         closers: vec![],
+        openers: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -4905,6 +4904,7 @@ fn vg_text() {
             codes: vec![],
             note_codes: vec![],
             closers: vec![],
+            openers: vec![],
             pools: vec![],
             filesystems: vec![],
             datasets: vec![],

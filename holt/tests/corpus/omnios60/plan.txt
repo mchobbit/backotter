@@ -50,7 +50,7 @@ bko-holt zfs-mount rpool/ROOT/omnios-r151060-backup-1 /mnt/bko-target/var/run/bk
 mkdir -p /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
 bko-holt zfs-mount rpool/ROOT/omnios-r151060-backup-1 /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
-RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --glob '**' --glob '!/var/run/bko-be/**' --glob /var/run/bko-be/omnios-r151060-backup-1 --glob '/var/run/bko-be/omnios-r151060-backup-1/**' --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
+RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '**' --glob '!/var/run/bko-be/**' --glob /var/run/bko-be/omnios-r151060-backup-1 --glob '/var/run/bko-be/omnios-r151060-backup-1/**' --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table

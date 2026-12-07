@@ -92,6 +92,8 @@ codes! {
         RepoHasPassword => "repo_has_password",
         EraseRequired => "erase_required",
         RemakeAfterRestore => "remake_after_restore",
+        OpenRefused => "open_refused",
+        KeyLost => "key_lost",
         PlanChanged => "plan_changed",
         ArchiverMissing => "archiver_missing",
         ArchiverNotBko => "archiver_not_bko",

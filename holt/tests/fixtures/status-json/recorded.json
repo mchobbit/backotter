@@ -63,7 +63,8 @@
   "temporary_keys": [],
   "resume": {
     "go_on": true,
-    "why": []
+    "why": [],
+    "stages": ["format", "mount", "restore", "boot", "close"]
   },
   "open": {
     "containers": [],

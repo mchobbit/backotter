@@ -64,8 +64,9 @@
   "resume": {
     "go_on": false,
     "why": [
-      "/dev/vdb: this session has no record that load's partition stage wrote it (a reboot forgets them), so what's there can't be told from the old system's"
-    ]
+      "/dev/vdb: its partition table isn't this layout's, so it holds no earlier restore to open, and this session has no record that load's partition stage wrote it (a reboot forgets them)"
+    ],
+    "stages": []
   },
   "open": {
     "containers": [],

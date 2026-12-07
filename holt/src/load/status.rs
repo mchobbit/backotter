@@ -31,6 +31,15 @@ pub fn restore_started_marker() -> String {
     format!("{RUN_DIR}/restore.started")
 }
 
+/// Written by the open stage (J14) with `restore_mark_text`: this session
+/// opened an earlier one's work, so close's row reads done (nothing open)
+/// though the stages after open haven't run; until the boot stage's mark,
+/// status's `next` is the first of mount, restore and boot not done, else
+/// close.  A partition stage that runs removes it.
+pub fn opened_marker() -> String {
+    format!("{RUN_DIR}/opened")
+}
+
 /// The copy's complete mark: see `restore_started_marker`.
 pub fn restore_done_marker() -> String {
     format!("{RUN_DIR}/restore.done")
@@ -95,6 +104,50 @@ fn temporary_key(k: &commands::KeyAsk) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// The open stage's refusals for keys (J14, `key_lost`): a container
+/// whose only key is load's temporary one (no --key-file for it) when that
+/// key's file is gone (a reboot loses `RUN_DIR`), or, for LUKS and GELI,
+/// once this session's boot stage replaced it with the restored key file,
+/// which is inside the container.
+pub(crate) fn lost_key_problems(
+    layout: &Layout,
+    opts: &Options,
+    built: &commands::Built,
+    sys: &Sys,
+) -> Vec<Problem> {
+    let booted = sys.exists(&boot_marker());
+    let zfs = super::jsonout::zfs_key_asks(layout, opts, built, &Problems::new());
+    let mut out = Vec::new();
+    for k in built
+        .keys
+        .iter()
+        .chain(&zfs)
+        .filter(|k| k.unlock == "temporary" && !k.given)
+    {
+        let Some(path) = temporary_key(k) else {
+            continue;
+        };
+        let name = k.names.first().cloned().unwrap_or_default();
+        let why = if !sys.exists(&path) {
+            format!("its temporary key {path} is gone (a reboot loses it)")
+        } else if booted && matches!(k.kind, "luks" | "geli") {
+            format!("boot replaced its temporary key {path} with the restored key file, which is inside it")
+        } else {
+            continue;
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::KeyLost,
+                format!("{name}: {why}, so it can't be opened; start again, or give --key-file {name}=FILE with a key it opens with"),
+            )
+            .with("name", name.as_str())
+            .with("kind", k.kind)
+            .with("path", path.as_str()),
+        );
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +272,11 @@ pub(crate) struct Reading<'a> {
     pub built: commands::Built,
     /// The layout's pools imported from the target disks.
     pub imported: Vec<String>,
+    /// What assemble makes is there on the targets but not all open
+    /// (assemble's row not done), and the open stage can open it: every
+    /// target's table is the layout's and every partition the layout gives
+    /// an identifier carries it (J14).
+    pub openable: bool,
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
@@ -571,6 +629,19 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             r.1 == State::Done || (r.1 == State::Nothing && sys.privileged && checked > 0)
         });
     let closed = partitioned && unsigned.is_empty() && !open;
+    // The open stage's way on (J14): assemble isn't done, and what it made
+    // is there, closed, on tables that are the layout's.
+    let tables = mapping.pairs.iter().all(|(src, tgt)| {
+        matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if target::partition_done(d, t))
+    });
+    let openable = sys.privileged
+        && tables
+        && checked > 0
+        && unsigned.is_empty()
+        && out
+            .iter()
+            .find(|r| r.0 == Stage::Assemble)
+            .is_some_and(|r| matches!(r.1, State::NotDone | State::Partly));
     let why = if closed || !partitioned {
         String::new()
     } else if open {
@@ -601,6 +672,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         layout: prepared,
         built,
         imported,
+        openable,
     }
 }
 
@@ -719,6 +791,22 @@ pub fn json_run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, Stri
     (code, super::jsonout::line(&doc), err)
 }
 
+/// The stages Go on runs, each `--only STAGE --commit`, when it opens
+/// (J14): open, then mount unless the tree is up, restore unless this
+/// session's copy is complete and seen, boot unless done or nothing, and
+/// close.  Never assemble or format: what they made is opened.
+fn resume_stages_opening(rows: &[(Stage, State, String)]) -> Vec<&'static str> {
+    let st = |s: Stage| rows.iter().find(|r| r.0 == s).map(|r| r.1);
+    let mut out = vec![Stage::Open.name()];
+    for s in [Stage::Mount, Stage::Restore, Stage::Boot] {
+        if !matches!(st(s), Some(State::Done | State::Nothing)) {
+            out.push(s.name());
+        }
+    }
+    out.push(Stage::Close.name());
+    out
+}
+
 /// The status document's `temporary_keys`: the builders' asks and each
 /// ZFS encryption root's (as the plan's `keys` gives them) whose only key
 /// is load's, with whether its file is still there; and, when `LOST_MATTERS`
@@ -785,7 +873,15 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else {
         Vec::new()
     };
-    let next = if ok { next_stage(&r.rows) } else { None };
+    let mut next = if ok { next_stage(&r.rows) } else { None };
+    if ok && next.is_none() && !booted && sys.exists(&opened_marker()) {
+        next = Some(
+            [Stage::Mount, Stage::Restore, Stage::Boot]
+                .into_iter()
+                .find(|s| !matches!(row(*s), Some(State::Done | State::Nothing)))
+                .unwrap_or(Stage::Close),
+        );
+    }
     let all_done = ok && next.is_none();
     let marks = Obj::new()
         .set("partitioned", recorded.clone())
@@ -808,41 +904,111 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         })
         .collect();
 
+    // Go on opens first (J14, the open stage): the targets this session
+    // has no record of hold an earlier restore (`target::resumable`), or
+    // what assemble made is there, closed (`openable`).
+    let unrecorded: Vec<&target::TargetDisk> = pairs
+        .iter()
+        .filter(|(_, t)| !recorded.contains(&t.b.name.as_str()))
+        .map(|(_, t)| *t)
+        .collect();
+    let refused: Vec<(&target::TargetDisk, target::NotResumable)> = pairs
+        .iter()
+        .filter(|(_, t)| !recorded.contains(&t.b.name.as_str()))
+        .filter_map(|(d, t)| target::resumable(layout, d, t).err().map(|w| (*t, w)))
+        .collect();
+    let assembled_row = row(Stage::Assemble);
+    let opening = ok
+        && refused.is_empty()
+        && (r.openable
+            || (!unrecorded.is_empty() && matches!(assembled_row, Some(State::Done | State::Nothing))));
+
     // The containers whose only key is one load made: lost (gone before
     // boot added the restored key file) once the copy began on them or
-    // they're open, since then a rerun can't make them anew.
-    let assembled = matches!(row(Stage::Assemble), Some(State::Done | State::Partly));
-    let (temporary, mut why) = temporary_keys(opts, &r, sys, !booted && (started || assembled));
+    // they're open, since then a rerun can't make them anew; and when Go
+    // on opens, every one the open stage couldn't open (`key_lost`).
+    let assembled = matches!(assembled_row, Some(State::Done | State::Partly));
+    let (temporary, mut why) =
+        temporary_keys(opts, &r, sys, !opening && !booted && (started || assembled));
+    if opening {
+        why.extend(lost_key_problems(layout, opts, &r.built, sys).into_iter().map(|p| p.text));
+    }
 
-    // Whether "Go on" (--through close as it stands) is safe: only on
-    // disks this session's partition stage wrote (the old system's own
-    // disk carries the layout's identifiers too, J19), no temporary key
-    // lost, and nothing made anew over this session's restore (J14).
+    // Whether "Go on" is safe: only on disks this session's partition
+    // stage wrote, or an earlier restore's that open takes (never the old
+    // system's own disk, J19), no temporary key lost, and nothing made anew
+    // over this session's restore (J14).
     if !ok {
         why.insert(0, "the disks can't all be matched to the layout".into());
     }
-    for (_, t) in pairs
-        .iter()
-        .filter(|(_, t)| !recorded.contains(&t.b.name.as_str()))
+    for (t, w) in &refused {
+        why.push(format!(
+            "{}: {}, and this session has no record that load's partition stage wrote it (a reboot forgets them)",
+            t.path(),
+            w.text()
+        ));
+    }
+    if ok && refused.is_empty() && !unrecorded.is_empty() && !opening {
+        let missing = r
+            .rows
+            .iter()
+            .find(|x| x.0 == Stage::Assemble)
+            .map(|x| x.2.clone())
+            .unwrap_or_default();
+        why.push(format!("what assemble made isn't all there to open, and this session has no record that load's partition stage wrote the disks, so it can't be made again over them ({missing})"));
+    }
+    // Go on never runs assemble or format when it opens.  With nothing to
+    // open, format's row reads the file systems as they are: not all
+    // there means the first run stopped before format ended, and only
+    // Start again makes them (behind containers the row can't tell until
+    // they're open; mount then fails on what's missing).
+    if opening
+        && matches!(assembled_row, Some(State::Nothing))
+        && !matches!(row(Stage::Format), Some(State::Done | State::Nothing))
     {
-        why.push(format!("{}: this session has no record that load's partition stage wrote it (a reboot forgets them), so what's there can't be told from the old system's", t.path()));
+        let missing = r
+            .rows
+            .iter()
+            .find(|x| x.0 == Stage::Format)
+            .map(|x| x.2.clone())
+            .unwrap_or_default();
+        why.push(format!("the file systems format makes aren't all there ({missing}), and Go on after a reboot opens what's there without making anything; start again"));
     }
-    let mut through = opts.clone();
-    through.only = None;
-    through.through = Some(Stage::Close);
-    let would = super::plan::would_run(
-        layout,
-        &through,
-        sys,
-        &r.system,
-        &r.mapping,
-        &r.built,
-        || r.rows.clone(),
-    );
-    for p in remake_problems(&r.mapping, &r.system, &would, sys) {
-        why.push(format!("{}: the open stage isn't in this bko-holt", p.text));
+    if !opening {
+        let mut through = opts.clone();
+        through.only = None;
+        through.through = Some(Stage::Close);
+        let would = super::plan::would_run(
+            layout,
+            &through,
+            sys,
+            &r.system,
+            &r.mapping,
+            &r.built,
+            || r.rows.clone(),
+        );
+        for p in remake_problems(&r.mapping, &r.system, &would, sys) {
+            why.push(p.text);
+        }
     }
-    let resume = Obj::new().set("go_on", why.is_empty()).set("why", why);
+    let go_on = why.is_empty();
+    let runs: Vec<&str> = if !go_on {
+        Vec::new()
+    } else if opening {
+        resume_stages_opening(&r.rows)
+    } else {
+        next.map_or_else(Vec::new, |n| {
+            Stage::WRITING
+                .iter()
+                .filter(|s| **s >= n)
+                .map(|s| s.name())
+                .collect()
+        })
+    };
+    let resume = Obj::new()
+        .set("go_on", go_on)
+        .set("why", why)
+        .set("stages", runs);
 
     // What of the layout is open now (as close reads it).
     let containers: Vec<Value> = r
@@ -1530,6 +1696,13 @@ mod tests {
             v.bool_at(&["resume", "go_on"]),
             Some(v.arr_at(&["resume", "why"]).is_empty())
         );
+        // What Go on runs (J14): stage names, none without Go on.
+        let runs = v.arr_at(&["resume", "stages"]);
+        assert!(runs.iter().all(|x| x
+            .as_str()
+            .and_then(Stage::parse)
+            .is_some_and(Stage::runs)));
+        assert!(v.bool_at(&["resume", "go_on"]) == Some(true) || runs.is_empty());
         for k in ["containers", "pools", "mounted"] {
             assert!(
                 v.at(&["open", k]).and_then(Value::as_array).is_some(),
@@ -1612,7 +1785,7 @@ mod tests {
         assert_eq!(
             strs(&v, &["resume", "why"]),
             [
-                "/dev/vdb: this session has no record that load's partition stage wrote it (a reboot forgets them), so what's there can't be told from the old system's"
+                "/dev/vdb: its partition table isn't this layout's, so it holds no earlier restore to open, and this session has no record that load's partition stage wrote it (a reboot forgets them)"
             ]
         );
         assert_eq!(
@@ -1714,7 +1887,7 @@ mod tests {
         assert_eq!(
             strs(&v, &["resume", "why"]),
             [
-                "vda -> /dev/vdb: format would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/vdb, which wipes it first: the open stage isn't in this bko-holt"
+                "vda -> /dev/vdb: format would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/vdb, which wipes it first"
             ]
         );
         golden("copy-begun", &v);
@@ -1871,18 +2044,8 @@ mod tests {
         );
     }
 
-    /// A copy that stopped (the archiver killed, the rescue system still
-    /// up): every stage before restore done, the start mark and no
-    /// complete one.  Restore is next and partly, and Go on is offered:
-    /// --through close skips what's done, so nothing is made anew over it.
-    #[test]
-    fn a_stopped_copy_goes_on() {
-        let t = rescue_j("status-json-stopped", &source_mbr());
-        let s = sys_j(&t, FakeRunner::default());
-        let l = sample::bios_mbr();
-        record(&t, &l, &s);
-        mounted(&t);
-        // format's filesystems, each with the source's UUID.
+    /// format's file systems on vdb, each with the source's UUID.
+    fn formatted(t: &Tree) {
         let with_uuid = |mut img: Vec<u8>, at: usize, uuid: &str| {
             let hex: String = uuid.chars().filter(|c| *c != '-').collect();
             for i in 0..16 {
@@ -1914,6 +2077,20 @@ mod tests {
                 "b7b7b7b7-0000-4000-8000-000000000003",
             ),
         );
+    }
+
+    /// A copy that stopped (the archiver killed, the rescue system still
+    /// up): every stage before restore done, the start mark and no
+    /// complete one.  Restore is next and partly, and Go on is offered:
+    /// --through close skips what's done, so nothing is made anew over it.
+    #[test]
+    fn a_stopped_copy_goes_on() {
+        let t = rescue_j("status-json-stopped", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        record(&t, &l, &s);
+        mounted(&t);
+        formatted(&t);
         t.file(&restore_started_marker(), mark(&l, &s));
         let (code, v, _) = doc_of(
             &l,
@@ -1963,7 +2140,7 @@ mod tests {
         );
         assert_eq!(
             v.at(&["resume"]).unwrap().compact(),
-            r#"{"go_on":true,"why":[]}"#
+            r#"{"go_on":true,"why":[],"stages":["restore","boot","close"]}"#
         );
     }
 
@@ -2054,5 +2231,178 @@ mod tests {
             code == EXIT_OK && !err.contains("anew there"),
             "{code}: {out}{err}"
         );
+    }
+
+    /// A writing run with A (under --json, its event stream as `load`
+    /// writes it): its exit, its `problems` event's problems (none when it
+    /// has none), and its output and standard error.
+    fn run_problems(layout: &str, a: &[&str], s: &Sys) -> (u8, Vec<Value>, String) {
+        let o = opts_j(a);
+        if !o.json {
+            let (code, out, err) = crate::load::run(&o, layout, s);
+            return (code, Vec::new(), format!("{out}{err}"));
+        }
+        let lay = Layout::from_json(crate::json::parse(layout).unwrap()).unwrap();
+        let mut lines = Vec::new();
+        let (code, _, err) =
+            crate::load::exec::json_run(&lay, &o, s, &o.stages(), &mut |l: &str| lines.push(l.to_string()));
+        let probs = lines
+            .iter()
+            .filter_map(|x| crate::json::parse(x).ok())
+            .find(|e| e.get_str("event") == Some("problems"))
+            .map(|e| e.arr_at(&["problems"]).to_vec())
+            .unwrap_or_default();
+        (code, probs, format!("{}{err}", lines.join("\n")))
+    }
+
+    /// After a reboot (no record, no marks; J14): a target with the
+    /// layout's table and identifiers that isn't the source's own disk
+    /// goes on by opening: Go on runs open first, never assemble or
+    /// format, and open takes the disk as this session's (its record).
+    /// With nothing to open, file systems not all there are no Go on.
+    #[test]
+    fn a_reboot_goes_on_by_opening() {
+        let t = rescue_j("status-json-reboot", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw"];
+        let a = [&base[..], &["--only", "status", "--json"]].concat();
+        let v = doc_of(&l, &a, &s).1;
+        schema(&v);
+        assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false));
+        assert!(
+            strs(&v, &["resume", "why"])[0].starts_with("the file systems format makes aren't all there"),
+            "{:?}",
+            v.get("resume")
+        );
+        formatted(&t);
+        let v = doc_of(&l, &a, &s).1;
+        schema(&v);
+        assert_eq!(
+            v.at(&["targets"]).unwrap().compact(),
+            r#"[{"source":"vda","node":"vdb","ours":true,"same_identity":false,"recorded":false}]"#
+        );
+        assert_eq!(
+            v.at(&["resume"]).unwrap().compact(),
+            r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
+        );
+        // The plan of `--only open` has no problems: its gate takes the
+        // disk, no --erase.
+        let (code, p, out) = run_problems(&l, &[&base[..], &["--only", "open", "--json"]].concat(), &s);
+        assert!(code == EXIT_OK && p.is_empty(), "{out}");
+        // open runs (nothing to open here) and writes the record.
+        let (code, _, out) = run_problems(&l, &[&base[..], &["--only", "open", "--commit", "--json"]].concat(), &s);
+        assert_eq!(code, EXIT_OK, "{out}");
+        assert!(s.exists(&target::table_record("vdb")) && s.exists(&opened_marker()), "{out}");
+        let v = doc_of(&l, &a, &s).1;
+        assert_eq!(v.str_at(&["targets", "0", "recorded"]), None);
+        assert_eq!(v.bool_at(&["targets", "0", "recorded"]), Some(true));
+        assert_eq!(
+            v.at(&["resume"]).unwrap().compact(),
+            r#"{"go_on":true,"why":[],"stages":["mount","restore","boot","close"]}"#,
+            "{}",
+            v.compact()
+        );
+    }
+
+    /// The disks open refuses, under --json (`open_refused`, J14): one
+    /// without the layout's table, and the source machine's own disk (its
+    /// WWID the dump's), whose old system can't be told from load's work.
+    #[test]
+    fn the_open_gate() {
+        let l = sample::bios_mbr();
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "open", "--json"];
+        let refused = |v: &[Value]| {
+            v.iter()
+                .filter(|p| p.get_str("code") == Some("open_refused"))
+                .map(|p| format!("{} {} {}", p.get_str("disk").unwrap(), p.get_str("target").unwrap(), p.get_str("why").unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let t = rescue_j("status-json-open-blank", &[]);
+        let s = sys_j(&t, FakeRunner::default());
+        let c = [&a[..], &["--commit"]].concat();
+        let (code, v, out) = run_problems(&l, &c, &s);
+        assert_eq!((code, refused(&v)), (EXIT_PLAN_PROBLEMS, vec!["vda vdb table".to_string()]), "{out}");
+        // A dry run's the same.
+        let (code, v, out) = run_problems(&l, &a, &s);
+        assert!(code == EXIT_PLAN_PROBLEMS && refused(&v).len() == 1, "{code} {out}");
+        // Text mode has no such gate (it has no --erase one either).
+        let (_, _, out) = run_problems(&l, &a[..a.len() - 1], &s);
+        assert!(!out.contains("open opens only"), "{out}");
+
+        let t = rescue_j("status-json-open-same", &source_mbr());
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        formatted(&t);
+        let s = sys_j(&t, FakeRunner::default());
+        let same = l.replacen(r#""wwid": null"#, r#""wwid": "naa.5000c500a1b2c3d4""#, 1);
+        let (code, v, out) = run_problems(&same, &c, &s);
+        assert_eq!((code, refused(&v)), (EXIT_PLAN_PROBLEMS, vec!["vda vdb same_identity".to_string()]), "{out}");
+        let st = [&a[..6], &["--only", "status", "--json"]].concat();
+        let v = doc_of(&same, &st, &s).1;
+        assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false));
+        assert!(
+            strs(&v, &["resume", "why"])[0].contains("the source machine's own disk"),
+            "{:?}",
+            v.get("resume")
+        );
+        // Its record (this session partitioned it): open runs.
+        record(&t, &same, &s);
+        let (code, v, out) = run_problems(&same, &c, &s);
+        assert!(code == EXIT_OK && v.is_empty(), "{out}");
+    }
+
+    /// A LUKS container after a reboot (J14): closed, the layout's UUID on
+    /// its partition.  With its only key load's temporary one, which the
+    /// reboot lost, it can't be opened (`key_lost`, no Go on); with
+    /// --key-file for it, Go on opens it, and `--only open` plans
+    /// cryptsetup open after the read-back.
+    #[test]
+    fn a_reboot_with_a_luks_container() {
+        let t = rescue_j("status-json-reboot-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = luks_keyfile();
+        formatted(&t);
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw"];
+        let st = [&base[..], &["--only", "status", "--json"]].concat();
+        let v = doc_of(&l, &st, &s).1;
+        schema(&v);
+        assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false));
+        let key = format!("{RUN_DIR}/keys/cryptroot");
+        assert_eq!(
+            strs(&v, &["resume", "why"]),
+            [format!("cryptroot: its temporary key {key} is gone (a reboot loses it), so it can't be opened; start again, or give --key-file cryptroot=FILE with a key it opens with")]
+        );
+        let (code, p, out) = run_problems(&l, &[&base[..], &["--only", "open", "--json", "--commit"]].concat(), &s);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+        assert_eq!(
+            p.iter().map(|x| x.get_str("code").unwrap().to_string()).collect::<Vec<_>>(),
+            ["key_lost"],
+            "{out}"
+        );
+        assert_eq!(p[0].get_str("path"), Some(key.as_str()));
+        // Given a key: Go on opens.
+        let k = ["--key-file", "cryptroot=/k/pw"];
+        let v = doc_of(&l, &[&st[..], &k[..]].concat(), &s).1;
+        schema(&v);
+        assert_eq!(
+            v.at(&["resume"]).unwrap().compact(),
+            r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
+        );
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts_j(&[&base[..], &["--only", "open"], &k[..]].concat());
+        let m = target::prepare(&lay, &o, &s).mapping;
+        let built = commands::build(&lay, &o, &m);
+        let open = built.stage(Stage::Open);
+        assert!(open[0].check.is_some(), "{open:?}");
+        assert_eq!(open[0].check.as_ref().unwrap().0, "/dev/vdb3");
+        assert!(
+            open[1].argv.join(" ").contains("|| cryptsetup open --key-file=/k/pw /dev/vdb3 cryptroot"),
+            "{open:?}"
+        );
+        assert_eq!(open.len(), 2, "{open:?}");
     }
 }

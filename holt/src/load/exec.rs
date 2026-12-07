@@ -549,6 +549,15 @@ fn failure_code(c: &Cmd, s: Stage, f: &StepFail, sys: &Sys) -> FailureCode {
     {
         return FailureCode::WrongPassphrase;
     }
+    // The open stage's `cryptsetup open`, inside its guard (load/open.rs):
+    // its exit is the script's.
+    if s == Stage::Open
+        && prog == "sh"
+        && c.argv.get(2).is_some_and(|x| x.contains("|| cryptsetup open "))
+        && f.facts.status == Some(2)
+    {
+        return FailureCode::WrongPassphrase;
+    }
     // A step that writes UEFI variables on a machine that can't.
     if writes_efi_vars(c) && jsonout::efivars_here(sys) == Some(false) {
         return FailureCode::EfiVars;
@@ -593,6 +602,8 @@ fn asks_restore_help(c: &Cmd) -> bool {
 
 fn state_of(layout: &Layout, opts: &Options, sys: &Sys, s: Stage) -> (State, String) {
     let (rows, _) = status::rows(layout, opts, sys);
+    // open's read-back is assemble's row: every node there, every pool in.
+    let s = if s == Stage::Open { Stage::Assemble } else { s };
     rows.into_iter()
         .find(|r| r.0 == s)
         .map_or((State::Unknown, String::new()), |r| (r.1, r.2))
@@ -958,6 +969,7 @@ fn run_core(
             for m in [
                 status::restore_started_marker(),
                 status::restore_done_marker(),
+                status::opened_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
@@ -1178,6 +1190,53 @@ fn run_core(
                 t0,
             );
             return (EXIT_FAILED, out, format!("bko-holt load: {msg}\n"));
+        }
+        // open (J14): what it opened is load's own, an earlier session's:
+        // each target it opened with no record of this session gets one,
+        // as the partition stage writes it, so the runs after it take the
+        // disks as this session's (the erase gate, partition's skip).  Only
+        // a target the open gate takes (`target::resumable`): never the
+        // source's own disk.
+        if s == Stage::Open {
+            // (Read as status reads them: the layout as fitted, the disks
+            // as they are now.)
+            let r = status::read(layout, opts, sys);
+            let adopt: Vec<(String, String)> = r
+                .mapping
+                .pairs
+                .iter()
+                .filter_map(|(src, tgt)| {
+                    let (d, t) = (r.layout.disk(src)?, r.system.disk(tgt)?);
+                    (!super::target::load_wrote(&r.layout, d, t, sys)
+                        && super::target::resumable(&r.layout, d, t).is_ok())
+                    .then(|| {
+                        let path = super::target::table_record(&t.b.name);
+                        r.mapping.records.iter().find(|(x, _)| *x == path).cloned()
+                    })
+                    .flatten()
+                })
+                .collect();
+            let wrote = write_records(sys, &adopt)
+                .and_then(|()| write_mark(sys, &status::opened_marker(), &mark));
+            if let Err(e) = wrote {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: open: {e}\n"));
+            }
+            for (path, _) in &adopt {
+                log_line(&mut log, &format!("adopted: {path} (an earlier session's restore, opened)"));
+            }
         }
         // The copy is complete: after the stage's last command (the shared
         // snapshots' flags, thin_restore, the atimes' capture all come

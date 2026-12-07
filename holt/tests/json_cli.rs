@@ -1597,7 +1597,7 @@ fn luks_headers_fetches_what_load_reads() {
     // left out, so they are --glob arguments, with no glob file.
     assert!(
         with.get_str("text").unwrap().contains(
-            "restore --numeric-id --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' "
+            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' "
         ) && !with.get_str("text").unwrap().contains("restore.globs"),
         "{}",
         with.get_str("text").unwrap()

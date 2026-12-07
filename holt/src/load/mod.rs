@@ -28,6 +28,7 @@ pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
 pub mod mkinitrd_rh;
+pub mod open;
 pub mod ostree;
 pub mod plan;
 pub mod qubes;
@@ -93,6 +94,10 @@ pub enum Stage {
     Status,
     Partition,
     Assemble,
+    /// Opens what assemble made, never making anything (holt-json.md, J14):
+    /// a resume's way on after a reboot or `--only close`.  Not one of
+    /// `WRITING`, so `--through` never runs it: only `--only open`.
+    Open,
     Format,
     Mount,
     Restore,
@@ -101,11 +106,12 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Plan,
         Self::Status,
         Self::Partition,
         Self::Assemble,
+        Self::Open,
         Self::Format,
         Self::Mount,
         Self::Restore,
@@ -129,6 +135,7 @@ impl Stage {
             Self::Status => "status",
             Self::Partition => "partition",
             Self::Assemble => "assemble",
+            Self::Open => "open",
             Self::Format => "format",
             Self::Mount => "mount",
             Self::Restore => "restore",
@@ -143,6 +150,12 @@ impl Stage {
 
     pub fn writes(self) -> bool {
         Self::WRITING.contains(&self)
+    }
+
+    /// Whether a run of it is a writing run as exec runs one (the lock,
+    /// --commit, events, the log): a writing stage, or open.
+    pub fn runs(self) -> bool {
+        self.writes() || self == Self::Open
     }
 }
 
@@ -345,6 +358,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
   status     what's on the target disks now, and which stage comes next
   partition  partition tables
   assemble   md arrays, LUKS containers, LVM, ZFS pools
+  open       (--only open) opens what assemble made and a reboot or
+             close left closed, making nothing: a resume's way on
   format     filesystems, swap, btrfs subvolumes, ZFS datasets
   mount      the target tree under --target, for the archiver to fill
   restore    the archiver restores the backup into it (needs --repo;
@@ -524,6 +539,10 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--through" | "--only" => {
                 let v = value(&mut it, a)?;
                 let st = Stage::parse(&v).ok_or_else(|| format!("{a}: no stage called {v:?}"))?;
+                // open is a stage of its own, never part of a --through run.
+                if a == "--through" && st == Stage::Open {
+                    return Err("--through open: open only opens what assemble made; give --only open".into());
+                }
                 if a == "--through" {
                     o.through = Some(st);
                 } else {
@@ -1162,6 +1181,10 @@ mod tests {
         assert!(Stage::Mount < Stage::Restore && Stage::Restore < Stage::Boot);
         assert!(Stage::Partition < Stage::Close);
         assert!(!Stage::Plan.writes() && !Stage::Status.writes() && Stage::Boot.writes());
+        // open runs as a writing stage does, but --through never runs it.
+        assert!(!Stage::Open.writes() && Stage::Open.runs() && !Stage::Plan.runs());
+        assert!(!Stage::WRITING.contains(&Stage::Open));
+        assert!(Stage::Assemble < Stage::Open && Stage::Open < Stage::Format);
     }
 
     #[test]
@@ -1193,6 +1216,11 @@ mod tests {
         assert_eq!(
             opts(&["l", "--through", "plan"]).stages(),
             vec![Stage::Plan]
+        );
+        assert_eq!(opts(&["l", "--only", "open"]).stages(), vec![Stage::Open]);
+        assert!(
+            parse_args(&["l".to_string(), "--through".into(), "open".into()])
+                .is_err_and(|e| e.contains("--only open"))
         );
     }
 

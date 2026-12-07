@@ -64,8 +64,9 @@
   "resume": {
     "go_on": false,
     "why": [
-      "vda -> /dev/vdb: format would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/vdb, which wipes it first: the open stage isn't in this bko-holt"
-    ]
+      "vda -> /dev/vdb: format would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/vdb, which wipes it first"
+    ],
+    "stages": []
   },
   "open": {
     "containers": [],

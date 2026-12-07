@@ -1695,6 +1695,90 @@ pub fn erase_gate(
     out
 }
 
+/// Why a target with no record of this session can't be opened and taken
+/// as load's own by the open stage (J14): `resumable`'s refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotResumable {
+    /// Its partition table isn't the layout's (as fit made it).
+    Table,
+    /// It is the source machine's own disk (`same_identity`): the old
+    /// system's and load's work there can't be told apart.
+    SameIdentity,
+    /// It doesn't carry the layout's identifiers (`TargetDisk::is_ours`).
+    NotOurs,
+}
+
+impl NotResumable {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::SameIdentity => "same_identity",
+            Self::NotOurs => "not_ours",
+        }
+    }
+
+    /// The sentence status and the open gate give, after the target's path.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Table => "its partition table isn't this layout's, so it holds no earlier restore to open",
+            Self::SameIdentity => "it is the source machine's own disk (its serial or WWID is the dump's), so an earlier restore there can't be told from the old system",
+            Self::NotOurs => "it doesn't carry this layout's identifiers, so it holds no earlier restore to open",
+        }
+    }
+}
+
+/// Whether D's target T, with no record of this session (a reboot forgot
+/// it), holds an earlier session's restore the open stage may open and
+/// take as load's own (holt-json.md, J14): the layout's table on it (as
+/// fit made it), the layout's identifiers (`TargetDisk::is_ours`), and not
+/// the source machine's own disk (`same_identity`), whose old system and
+/// load's work can't be told apart.  A disk cloned from the source by
+/// another tool passes too: it is the restore's own kind of copy.
+pub fn resumable(layout: &Layout, d: &Disk, t: &TargetDisk) -> Result<(), NotResumable> {
+    if !partition_done(d, t) {
+        return Err(NotResumable::Table);
+    }
+    if same_identity(d, &t.b) {
+        return Err(NotResumable::SameIdentity);
+    }
+    if !t.is_ours(d, &layout_uuids(layout)) {
+        return Err(NotResumable::NotOurs);
+    }
+    Ok(())
+}
+
+/// The open stage's gate (J14; under --json, in place of `erase_gate`):
+/// every target has this session's partition record, or is `resumable`.
+/// --erase plays no part: open wipes nothing.
+pub fn open_gate(layout: &Layout, system: &System, sys: &Sys, m: &Mapping) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (src, tgt) in &m.pairs {
+        let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
+            continue;
+        };
+        if load_wrote(layout, d, t, sys) {
+            continue;
+        }
+        if let Err(why) = resumable(layout, d, t) {
+            out.push(
+                Problem::new(
+                    ProblemCode::OpenRefused,
+                    format!(
+                        "{src} -> {}: {}, and this session has no record that load wrote it; open opens only an earlier restore's disks: start again (--only partition with --erase {})",
+                        t.path(),
+                        why.text(),
+                        t.path()
+                    ),
+                )
+                .with("disk", src)
+                .with("target", tgt)
+                .with("why", why.word()),
+            );
+        }
+    }
+    out
+}
+
 fn names(layout: &Layout) -> String {
     layout
         .disks

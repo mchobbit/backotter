@@ -92,6 +92,15 @@ fn geometry(ty: &str) -> &'static [&'static str] {
 /// The step's line in the plan.
 pub fn line(dev: &str, content: &Value) -> String {
     let ty = content.get("type").and_then(Value::as_str).unwrap_or("?");
+    // The open stage's read-back of a container's member (load/open.rs).
+    if super::open::is_container(ty) {
+        let what = match (content.get("uuid").and_then(Value::as_str), content.get("label").and_then(Value::as_str)) {
+            (Some(u), _) => format!(" {u}"),
+            (None, Some(l)) => format!(" named {l}"),
+            _ => String::new(),
+        };
+        return format!("# check: {dev} is still the layout's {ty}{what} (read back by bko-holt's own probe), before it is opened\n");
+    }
     let what = match ty {
         "vfat" | "msdos" => "with the source's FAT size, sector and cluster size",
         "swap" => "with the source's UUID, label and page size",
@@ -114,10 +123,50 @@ fn shown(v: Option<&Value>) -> String {
     }
 }
 
+/// The open stage's read-back (load/open.rs): DEV still holds the
+/// layout's container WANT, as GOT reads.  Its type and identifier (an md
+/// array's, a LUKS container's, an LVM physical volume's, a pool's GUID),
+/// and where the open stage cleared the identifier (a pool that has a new
+/// GUID here), the pool's name; nothing a run changes (md's event count,
+/// a pool's txg).
+pub fn identity(dev: &str, want: &Value, got: &Value) -> Vec<String> {
+    let ty = want.get("type").and_then(Value::as_str).unwrap_or_default();
+    let got_ty = got.get("type").and_then(Value::as_str).unwrap_or_default();
+    if ty != got_ty {
+        return vec![format!(
+            "{dev}: holds {}, not the layout's {ty}; left alone, nothing opened on it",
+            if got_ty.is_empty() { "nothing bko-holt's probe knows" } else { got_ty }
+        )];
+    }
+    let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_ascii_lowercase);
+    if let Some(w) = field(want, "uuid") {
+        if field(got, "uuid").as_deref() != Some(w.as_str()) {
+            return vec![format!(
+                "{dev}: its {ty} is {}, not the layout's {w}; left alone, nothing opened on it",
+                field(got, "uuid").unwrap_or_else(|| "without an identifier".into())
+            )];
+        }
+    } else if ty == "zfs_member" {
+        if let Some(w) = want.get("label").and_then(Value::as_str) {
+            let g = got.get("label").and_then(Value::as_str);
+            if g != Some(w) {
+                return vec![format!(
+                    "{dev}: a member of pool {}, not the layout's {w}; left alone, nothing opened on it",
+                    g.unwrap_or("(no name)")
+                )];
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// What differs between the source's content WANT and GOT, what the probe
 /// reads from DEV now: one sentence each, naming DEV.
 pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
     let ty = want.get("type").and_then(Value::as_str).unwrap_or_default();
+    if super::open::is_container(ty) {
+        return identity(dev, want, got);
+    }
     let got_ty = got.get("type").and_then(Value::as_str).unwrap_or_default();
     let kind = |t: &str| {
         if t == "msdos" {
@@ -211,6 +260,11 @@ pub fn check(sys: &Sys, dev: &str, want: &Value) -> Result<(), String> {
     // The signature of the source's type, ahead of any other the probe
     // finds there; without one, the first, which is the difference.
     let Some(made) = found.iter().find(|c| c.kind == ty).or(found.first()) else {
+        if super::open::is_container(ty) {
+            return Err(format!(
+                "{dev}: bko-holt's probe finds nothing on it, not the layout's {ty}; left alone, nothing opened on it"
+            ));
+        }
         return Err(format!(
             "{dev}: bko-holt's probe finds nothing on it, not the source's {ty}"
         ));
@@ -610,6 +664,51 @@ mod tests {
         assert_eq!(
             check(&s, "/dev/sdq9", &src).unwrap_err(),
             "/dev/sdq9: can't be read back"
+        );
+    }
+
+    /// The open stage's read-back of a container's member (J14): its type
+    /// and identifier, or a pool member's pool name where the layout keeps
+    /// no GUID; nothing a run changes.
+    #[test]
+    fn a_containers_identity() {
+        let v = |t: &str| crate::json::parse(t).unwrap();
+        let md = v(r#"{"type":"linux_raid_member","uuid":"0a0b0c0d-1111-2222-3333-444455556666","events":7}"#);
+        assert!(identity("/dev/sdq1", &md, &with(&md, "events", Value::from(90u64))).is_empty());
+        let upper = with(&md, "uuid", Value::from("0A0B0C0D-1111-2222-3333-444455556666"));
+        assert!(identity("/dev/sdq1", &md, &upper).is_empty());
+        assert_eq!(
+            one(identity("/dev/sdq1", &md, &with(&md, "uuid", Value::from("ffffffff-1111-2222-3333-444455556666")))),
+            "/dev/sdq1: its linux_raid_member is ffffffff-1111-2222-3333-444455556666, not the layout's 0a0b0c0d-1111-2222-3333-444455556666; left alone, nothing opened on it"
+        );
+        assert_eq!(
+            one(differences("/dev/sdq1", &md, &v(r#"{"type":"ext4","uuid":"0a0b0c0d-1111-2222-3333-444455556666"}"#))),
+            "/dev/sdq1: holds ext4, not the layout's linux_raid_member; left alone, nothing opened on it"
+        );
+        let pool = v(r#"{"type":"zfs_member","label":"rpool","txg":5}"#);
+        assert!(identity("/dev/sdq2", &pool, &v(r#"{"type":"zfs_member","label":"rpool","uuid":"123","txg":99}"#)).is_empty());
+        assert_eq!(
+            one(identity("/dev/sdq2", &pool, &v(r#"{"type":"zfs_member","label":"bpool"}"#))),
+            "/dev/sdq2: a member of pool bpool, not the layout's rpool; left alone, nothing opened on it"
+        );
+        assert_eq!(
+            line("/dev/sdq2", &pool),
+            "# check: /dev/sdq2 is still the layout's zfs_member named rpool (read back by bko-holt's own probe), before it is opened\n"
+        );
+        // Read from the device itself: a LUKS header, then nothing.
+        use crate::sys::FakeRunner;
+        let t = crate::testutil::Tree::new("load-readback-open");
+        let u = "a3a3a3a3-0000-4000-8000-000000000003";
+        t.file("/dev/sdq3", probe::luks::sample::luks2(u, ""));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let luks = v(&format!(r#"{{"type":"crypto_LUKS","uuid":"{u}","version":"2"}}"#));
+        assert_eq!(check(&s, "/dev/sdq3", &luks), Ok(()));
+        let other = with(&luks, "uuid", Value::from("b4b4b4b4-0000-4000-8000-000000000003"));
+        assert!(check(&s, "/dev/sdq3", &other).unwrap_err().contains("not the layout's b4b4b4b4"));
+        t.file("/dev/sdq3", vec![0u8; 65536]);
+        assert_eq!(
+            check(&s, "/dev/sdq3", &luks).unwrap_err(),
+            "/dev/sdq3: bko-holt's probe finds nothing on it, not the layout's crypto_LUKS; left alone, nothing opened on it"
         );
     }
 

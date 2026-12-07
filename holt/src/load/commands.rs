@@ -49,7 +49,7 @@ fn settled(argv: &[&str]) -> Cmd {
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
 /// after `zfs create -V` returns: what's made on it next (Ubuntu's keystore
 /// LUKS, a swap) fails without it.  Up to 30 s.
-fn zvol_wait(ds: &str) -> Cmd {
+pub(crate) fn zvol_wait(ds: &str) -> Cmd {
     let p = shell_quote(&format!("/dev/zvol/{ds}"));
     Cmd::new(&["sh", "-c", &format!("i=0; until udevadm settle; [ -b {p} ]; do i=$((i + 1)); [ $i -lt 30 ] || {{ echo {p}\": no such block device 30 s after zfs create (udev never linked it)\" >&2; exit 1; }}; sleep 1; done")])
         .why(format!("udev links /dev/zvol/{ds} a moment after zfs create"))
@@ -360,10 +360,17 @@ pub struct Built {
     pub mount_points: Vec<String>,
     /// The keys it asks for (`KeyAsk`), in the order it meets them.
     pub keys: Vec<KeyAsk>,
+    /// The open stage's steps (load/open.rs): what assemble makes, opened
+    /// again.  Not among `stages`, so neither the text plan nor
+    /// `plan_sha256` has them.
+    pub open: Vec<Cmd>,
 }
 
 impl Built {
     pub fn stage(&self, s: Stage) -> &[Cmd] {
+        if s == Stage::Open {
+            return &self.open;
+        }
         self.stages
             .iter()
             .find(|(st, _)| *st == s)
@@ -537,6 +544,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         codes: vec![],
         note_codes: vec![],
         closers: vec![],
+        openers: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -638,6 +646,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         datasets: b.datasets,
         mount_points: b.mount_points,
         keys: b.key_asks,
+        open: b.openers,
     }
 }
 
@@ -652,6 +661,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) note_codes: Vec<Note>,
     /// What close undoes, in the order assemble made it.
     pub(crate) closers: Vec<Cmd>,
+    /// What the open stage runs, in the order assemble made it
+    /// (load/open.rs).
+    pub(crate) openers: Vec<Cmd>,
     pub(crate) pools: Vec<String>,
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
@@ -2420,6 +2432,8 @@ impl Builder<'_> {
         let n = num(&md, "raid_disks").unwrap_or(0) as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
         let mut first_member = None;
+        // (source device, node here) of each member, for open.
+        let mut members: Vec<(String, String)> = Vec::new();
         for m in md
             .get("members")
             .and_then(Value::as_array)
@@ -2429,6 +2443,7 @@ impl Builder<'_> {
             let dev = s(m, "device").unwrap_or_default();
             first_member.get_or_insert(dev.clone());
             let node = self.names.dev(&dev).unwrap_or_else(|| format!("<{dev}>"));
+            members.push((dev.clone(), node.clone()));
             match s(m, "slot").and_then(|x| x.parse::<usize>().ok()) {
                 Some(i) if i < n => slots[i] = node,
                 _ => slots.push(node), // a spare
@@ -2490,6 +2505,7 @@ impl Builder<'_> {
             ..Cmd::default()
         });
         self.closers.push(settled(&["mdadm", "--stop", &node]));
+        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
     }
 
     fn luks(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
@@ -2822,7 +2838,7 @@ impl Builder<'_> {
         if let Some(k) = &key {
             o.push(format!("--key-file={k}"));
         }
-        o.push(dev);
+        o.push(dev.clone());
         o.push(open_as.clone());
         out.push(Cmd {
             argv: o,
@@ -2830,6 +2846,7 @@ impl Builder<'_> {
         });
         self.closers
             .push(settled(&["cryptsetup", "close", &open_as]));
+        self.open_luks(&under, &dev, &open_as, key.as_deref());
     }
 
     /// Whether GRUB reads /boot through the device-mapper device NAME: the
@@ -2984,6 +3001,7 @@ impl Builder<'_> {
         ]));
         self.closers
             .push(settled(&["cryptsetup", "close", open_as]));
+        self.open_luks(under, dev, open_as, Some(&key));
     }
 
     fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
@@ -3237,6 +3255,22 @@ impl Builder<'_> {
             &devices,
             &["--activate", "n", &name],
         )));
+        // open: the PVs read back, close's read-only LVs writable again,
+        // the group active (load/open.rs).
+        let read_only: Vec<String> = later
+            .iter()
+            .filter(|c| c.argv.windows(2).any(|w| w[0] == "--permission" && w[1] == "r"))
+            .filter_map(|c| c.argv.last().cloned())
+            .collect();
+        let pv_srcs: Vec<(String, String)> = vg
+            .get("physical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|pv| s(pv, "device").unwrap_or_default())
+            .zip(pvs.iter().map(|(d, _)| d.clone()))
+            .collect();
+        self.open_vg(&name, &devices, &pv_srcs, &read_only);
         self.closers.extend(later);
     }
 
@@ -3410,13 +3444,13 @@ impl Builder<'_> {
                         .or_else(|| g.as_u64().map(|n| n.to_string()))
                 })
             });
-        match guid {
+        match &guid {
             // illumos' zpool reguid has no -g.
             Some(_) if self.fam == Some(crate::other::Family::Illumos) => self.notes.push(format!(
                 "ZFS pool {name}: illumos can't set a pool's GUID; it gets a new one"
             )),
             Some(g) => out.push(
-                Cmd::new(&["zpool", "reguid", "-g", &g, &here])
+                Cmd::new(&["zpool", "reguid", "-g", g, &here])
                     .why("the source pool's GUID (vdev GUIDs can't be kept)"),
             ),
             None => self.notes.push(format!(
@@ -3449,6 +3483,7 @@ impl Builder<'_> {
         // Under another name here, the pool's own dataset would mount at
         // /<that name>: at the source's default place while load works,
         // inherited again before the export (closers run last first).
+        let mut set_mp = false;
         if here != name
             && p.get("local_properties")
                 .and_then(|l| l.get("mountpoint"))
@@ -3460,6 +3495,7 @@ impl Builder<'_> {
                     .map(str::to_string)
             });
             if local_mp.as_deref() != Some("local") {
+                set_mp = true;
                 out.push(
                     Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), &here])
                         .why(format!("{here} mounts where {name} does")),
@@ -3487,6 +3523,35 @@ impl Builder<'_> {
                 }
             }
         }
+        // open: the pool imported, its keys loaded (load/open.rs).
+        let leaf_devs: Vec<(String, String)> = leaves
+            .iter()
+            .map(|l| (l.clone(), self.names.dev(l).unwrap_or_else(|| format!("<{l}>"))))
+            .collect();
+        let keys: Vec<(String, String)> = self
+            .layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|ds| {
+                let n = s(ds, "name")?;
+                let in_pool = n == name || n.starts_with(&format!("{name}/"));
+                let root = s(ds, "encryptionroot").as_deref() == Some(n.as_str());
+                if !in_pool || !root {
+                    return None;
+                }
+                let key = match self.opts.key_file(&n) {
+                    Some(f) => f.to_string(),
+                    None => format!("{RUN_DIR}/keys/{}", n.replace('/', "_")),
+                };
+                Some((self.zname(&n), key))
+            })
+            .collect();
+        let zvols: Vec<String> = self
+            .zvols_of(&name)
+            .into_iter()
+            .map(|(_, ds)| self.zname(&ds))
+            .collect();
+        self.open_pool(&name, &here, guid.as_deref(), &leaf_devs, &keys, set_mp, &zvols);
     }
 
     /// A pool's zvols that are devices in the layout: (zdN, dataset).
@@ -6354,9 +6419,15 @@ impl Builder<'_> {
                 .archiver(),
             );
         }
-        if aliases {
-            a.push("--target-metadata".into());
-        }
+        // The target's root gets the snapshot's root's metadata (owner,
+        // mode, times, extended attributes, ACLs, flags), set last, whatever
+        // is in it.  A fresh root (a new file system's, with only mount
+        // points below it) got it without the flag; a restore run again on
+        // a root it already filled (Go on after a reboot, J14, or Try again
+        // after a failed restore) didn't, and kept the times its own writes
+        // and listings gave it.  Also where a btrfs alias is left out, whose
+        // root the backup holds only so.
+        a.push("--target-metadata".into());
         if args_only {
             for g in &globs {
                 a.extend(["--glob".into(), g.clone()]);

@@ -697,8 +697,9 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
  Arrows: choose | Tab: buttons | Enter: OK | Esc: back
 ```
 
-- Focus starts on the newest backup.  Each row's snapshot ID comes last,
-  for anyone matching it against a log; nothing asks for it.
+- Focus starts on the newest backup, unless it is unchecked (below).
+  Each row's snapshot ID comes last, for anyone matching it against a
+  log; nothing asks for it.
 - Times are shown in the machine's zone, each with its own abbreviation,
   so a summer backup says CEST.  Which zone, in this order: the `time`
   section's `zone`, when the image has zoneinfo for it (the TUI runs with
@@ -735,6 +736,59 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   backup is from before.
 - A machine with one backup still gets this screen, so the date is seen.
 - Back goes to Repository, with the password kept.
+
+### The newest backup unchecked
+
+```text
+ BackOtter rescue                                                       Snapshot
+
+  ┌───────────────────────────── Which backup? ──────────────────────────────┐
+  │                                                                          │
+  │ lovelace's backups, newest first:                                        │
+  │                                                                          │
+  │  ┌────────────────────────────────────────────────────────────────────┐  │
+  │  │ (*) (none: choose a backup)                                        │  │
+  │  │ ( ) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   unchecked    a7f3c901 │  │
+  │  │ ( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB                3be04d2a │  │
+  │  │ ( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB                d1185e77 │  │
+  │  │ ( ) 15 Nov 2026 02:00 UTC+01:00    60.4 GB   weekly       4e6f1d08 │  │
+  │  │ ( ) 01 Nov 2026 02:00 UTC+01:00    59.8 GB   monthly      c03a77b2 │  │
+  │  │ ( ) 01 Oct 2026 02:00 UTC+02:00    58.9 GB   monthly      5d2e90af │  │
+  │  │ v more below                                                       │  │
+  │  └────────────────────────────────────────────────────────────────────┘  │
+  │                                                                          │
+  │ Times are lovelace's offset from UTC, as each backup recorded it.  The   │
+  │ newest is marked unchecked, so none is chosen for you.                   │
+  │ "unchecked": the check after that backup failed.  Its files may still be │
+  │ good, but it may hold no disk layout of its own.                         │
+  │                                                                          │
+  │                           <  OK  >    < Back >                           │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+ Arrows: choose | Tab: buttons | Enter: OK | Esc: back
+```
+
+- holt-json.md's open question 28, the user's design (built 2026-12-07,
+  4c472ad1).  When the newest backup is tagged `bko-unchecked`, the
+  first row is "(none: choose a backup)" and the focus starts on it.
+- Enter or OK there chooses nothing.  The line above the buttons says
+  "This row chooses no backup.  Pick one of the backups under it.", each
+  time, and the screen stays.
+- Every backup stays listed and can be chosen, the unchecked newest too.
+  Its tag column says "unchecked", as above.
+- The words under the list say "The newest is marked unchecked, so none
+  is chosen for you." in place of "The newest is usually the one you
+  want."
+- When the newest is checked there is no such row, even if an older one
+  is unchecked: the focus starts on the newest, as above.
+- A machine whose one backup is unchecked gets the row too.
+- Plain mode lists the row as 1) and the newest as 2).  Typing 1 says
+  the same line and asks again.
+- Back from Disks starts on the row again (as it starts on the newest
+  otherwise).
+- backup-store.md's one layout (approved 2026-12-07, not built) keeps
+  "checked" as no `bko-unchecked` tag, so this row stays as it is there.
 
 ## 5. Disks
 

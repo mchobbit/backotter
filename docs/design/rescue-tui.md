@@ -2104,8 +2104,8 @@ machine's backups hold their own (`layouts_since`, passed on by `stick
 - Snapshot: `Snap::unchecked` (`repo.rs`'s `UNCHECKED_TAG`).  Such a row's
   tag column says "unchecked" (`UNCHECKED`), before "newest" and its
   other tags; when the list has one, a line under it says what it means
-  (`UNCHECKED_AFTER`).  The focus still starts on the newest (open
-  question 28 asks whether it should skip an unchecked one).
+  (`UNCHECKED_AFTER`).  When the newest is unchecked, the focus starts
+  on a row that chooses nothing (open question 28, below).
 - Disks: `layout_missing` in `layout.rs`.  When `snapshot-layout` says
   `no_system_json` for a snapshot that's tagged, or at or after the
   chosen machine's `layouts_since` (`Machine::layouts_since_secs`; one it
@@ -2128,6 +2128,47 @@ machine's backups hold their own (`layouts_since`, passed on by `stick
   czerny); bko-holt now reads a null `layouts_since` as none, so such a
   machine is no longer unreadable.  A stick from before this knows
   nothing of the tag or the time: holt-json.md's open question 32.
+
+## What open question 28 built
+
+2026-12-07, holt-json.md's open question 28 (the user's design; 4c472ad1):
+when the newest backup is tagged `bko-unchecked`, Snapshot's list gets a
+first row "(none: choose a backup)" with the focus.
+
+- `snapshot()` in `app/mod.rs`: `none_row` is 1 when the newest is
+  unchecked.  The row is a blocked row of the radio (`Radio::blocked`),
+  so the full screen and plain mode say why on OK and ask again, as
+  Machine does for a machine that can't be chosen.  The answer's index
+  is taken back by `none_row`; an answer on the row itself stays.
+- Strings (`strings.rs`, the defaults chosen, each in one place):
+  `NONE_ROW` "(none: choose a backup)", `NONE_ROW_WHY` "This row chooses
+  no backup.  Pick one of the backups under it.", and `NEWEST_UNCHECKED`
+  "The newest is marked unchecked, so none is chosen for you." in place
+  of `NEWEST_USUAL`.  Plain mode lists the row too, as 1), so a user who
+  types 1 for the newest is told.
+- Tests: `a_newest_unchecked_backup_gets_a_row_that_chooses_nothing`,
+  `a_lone_unchecked_backup_gets_the_row_too`,
+  `plain_mode_says_the_row_chooses_nothing` (new), and
+  `an_unchecked_backup_is_marked_and_never_planned_from_the_sticks` now
+  checks that a checked newest has no row and keeps the focus.  The
+  test Ui (`Shots`) keeps a blocked row's notice screen.  Goldens
+  `app-snapshot-unchecked`, `app-snapshot-none-chosen`,
+  `app-plain-snapshot-unchecked`.
+- Fixtures `rustic/unchecked-newest` (the newest tagged) and
+  `rustic/unchecked-only` (that one alone), by make-disk-fixtures.py.
+  app-test.py's `test_snapshot_newest_unchecked` and
+  `test_snapshot_lone_unchecked`: the row focused, Enter says why and
+  stays, Down and Enter take the newest, whose layout is missing there;
+  `test_disks_unchecked` now checks there's no row.  pty goldens
+  `app-snapshot-unchecked`, `app-snapshot-none-chosen`,
+  `app-snapshot-lone-unchecked`.
+- Tested on czerny (Rust 1.85.1): cargo build without warnings, cargo
+  test 334 + 15 passed, abi/check.sh ok, pty-test.py, demo-test.py and
+  app-test.py 0 failed, holt_schema.py 554 checked, 0 problems.  No
+  existing golden changed.
+- The demo (`--demo`) has no Snapshot screen, so nothing changed there.
+  A stick image built before this lacks the row: the next image round's
+  rescue-bin brings it.
 
 ## What the staging root changed
 

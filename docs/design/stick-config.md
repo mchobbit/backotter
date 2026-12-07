@@ -791,7 +791,10 @@ What the backup tool must do (not built: it comes with the backup tool):
 
 At the restore (built 2026-12-07, bko-rescue): Snapshot shows
 "unchecked" in a tagged backup's tag column, before "newest" or its other
-tags, and a line under the list says what it means.  On Disks, for a
+tags, and a line under the list says what it means.  When the newest is
+unchecked, a first row "(none: choose a backup)" takes the focus, and
+Enter there chooses nothing and says to pick a backup (holt-json.md's
+open question 28, built 2026-12-07).  On Disks, for a
 snapshot tagged `bko-unchecked`, or one at or after the chosen machine's
 `layouts_since`, bko-holt's `no_system_json` is a problem screen ("this
 backup's layout is missing": Back, Report; no Try again, which would say

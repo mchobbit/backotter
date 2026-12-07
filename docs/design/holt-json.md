@@ -3836,6 +3836,33 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
 
+### What open question 28 built
+
+Built 2026-12-07 in 4c472ad1 (open question 28, the user's own
+design).  Only bko-rescue changed; bko-holt and the backup tool didn't.
+
+- **Snapshot:** when the newest backup is tagged `bko-unchecked`, the
+  list's first row is "(none: choose a backup)" and the focus starts on
+  it.  OK there chooses nothing and says "This row chooses no backup.
+  Pick one of the backups under it."  Every backup stays listed and can
+  be chosen.  When the newest is checked there is no row, as before.
+- **Defaults chosen** (each in `rescue/src/app/strings.rs`): the row's
+  words, what OK there says (`NONE_ROW_WHY`), and "The newest is marked
+  unchecked, so none is chosen for you." under the list in place of
+  "The newest is usually the one you want."  Plain mode lists the row
+  too, as 1).
+- **Tests:** a newest unchecked (row present, focused, OK picks nothing
+  and says so), a newest checked (no row), and a lone backup that is
+  unchecked; Rust tests and goldens, pty tests in app-test.py over the
+  new fixtures `rustic/unchecked-newest` and `rustic/unchecked-only`.
+  rescue-tui.md, "What open question 28 built", has the results.
+- **backup-store.md** (approved 2026-12-07, not built): its one layout
+  keeps "checked" as no `bko-unchecked` tag, so the row needs no change
+  there.
+- **Waits for:** the backup tool, which tags a backup `bko-unchecked`
+  (until then no real backup has the tag); and the next image round's
+  rescue-bin, which brings the row to a stick.
+
 ### What open question 24 built
 
 Built 2026-12-07 as far as it can be before the backup tool, in
@@ -5514,7 +5541,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     P and `paths` `["P"]`, as rustic's).  Or a patch that only renames
     `paths`, which would leave the tree at `/`.
 28. **Snapshot's focus on an unchecked newest backup** (from open
-    question 22's build, 2026-12-07; answered 2026-12-07 by the user, neither listed choice: when the newest backup is tagged `bko-unchecked`, the list gets a first row "(none: choose a backup)" and the focus starts on it; Enter there chooses nothing and says to pick a backup; every backup stays listed and can be chosen; when the newest is checked, no such row and the focus starts on the newest as today; not built yet).  Snapshot's focus starts on
+    question 22's build, 2026-12-07; answered 2026-12-07 by the user, neither listed choice: when the newest backup is tagged `bko-unchecked`, the list gets a first row "(none: choose a backup)" and the focus starts on it; Enter there chooses nothing and says to pick a backup; every backup stays listed and can be chosen; when the newest is checked, no such row and the focus starts on the newest as today; built 2026-12-07, 4c472ad1 and "holt-json, stick-config, rescue-tui, rescue-screens: open question 28 built": "What open question 28 built").  Snapshot's focus starts on
     the newest backup (rescue-screens.md).  Since open question 22 the
     newest may be tagged `bko-unchecked`: its read-back after the backup
     failed.  If it still holds its own system.json (only the headers'

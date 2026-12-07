@@ -1,6 +1,6 @@
 # Linux rescue image: less RAM
 
-Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open.
+Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open. R5 (a RAM copy of the config partition) added 2026-12-07 at the user's request, not built.
 
 ## Goal
 
@@ -133,6 +133,76 @@ It must not break the rule that the rescue system never turns on the target mach
 
 The boot tests assert that `swapon --show` lists only `/dev/zram0`.
 
+## R5. The config partition: read at boot, unmount at once
+
+The user's rule (2026-12-07): BACKOTTER is mounted as briefly as possible, and mounted again
+only when something must write to it or restore from the stick.
+
+The image already keeps it unmounted:
+
+- `key-access` mounts it read-only at boot, copies the SSH keys and host key, and unmounts it.
+- `bko-holt stick` reads the FAT partition without mounting it.
+- The stick tools mount `/mnt/bko-config` for one run, under `stick_lock`, and unmount it when
+  the run ends.
+
+What is missing: once the stick is pulled (R3), the settings go with it. bko-rescue can no
+longer see the machine list, where each machine's backup lives, or the keyboard layout and
+time zone to offer. A restore from another disk, such as a USB SSD holding the repository,
+then starts from nothing.
+
+### R5a. A copy in RAM
+
+At boot, right after `key-access` (or in the same unit), copy these from the config partition
+to `/run/backotter/config/` (tmpfs, mode 700, root only):
+
+- `backotter/stick.json` and `backotter/settings.toml`;
+- `backotter/machines/<install-id>/system.json`, `system.prev.json` and their `.sha256`.
+
+Copy nothing else: not `bin/`, `reports/`, `realworld/`, `restore-logs/`, `authorized_keys`
+or the host key. Each file keeps the size limit `bko-holt stick` already applies, and the
+copy is made with the same read-only mount options. Then unmount right away.
+
+Next to the copy, `/run/backotter/config/source.json` records where it came from: the
+partition's PARTUUID, the FAT serial and label, the image_id, and the time it was copied.
+
+The config partition never holds repository passwords (stick-config.md), so the copy holds
+no secret.
+
+### R5b. Which copy is read
+
+`bko-holt stick` and bko-rescue choose:
+
+1. **The stick is in** (`live_medium` finds it and its image_id matches): read the partition,
+   as today. It is the fresher copy, and settings may have been edited on another computer.
+2. **The stick is gone:** read `/run/backotter/config/`, and report
+   `"config_from": "ram_copy"` with `source.json`'s fields in the JSON (holt-json.md).
+3. **Neither:** no config, as on a CD boot.
+
+The checksums are checked the same way for both copies.
+
+### R5c. Writes need the stick
+
+Anything that writes to the config partition still mounts it, for that write only:
+
+- "Remember this backup";
+- a restore log;
+- a bug report;
+- repairing the partition.
+
+With the stick gone, bko-rescue keeps the restore log and bug report in
+`/run/backotter/pending/`. It offers to save them when a BackOtter stick with the same FAT
+serial is plugged in again. Otherwise it says where they are, so the user can copy them.
+
+The RAM copy is never written back to the stick.
+
+### R5d. Tests
+
+- A boot-test mode extending `toram`: boot, pull the stick, attach a second disk that holds a
+  rustic-bko repository, and check that `bko-holt stick --json` reports `ram_copy` with the
+  stick's machines.
+- Then restore one machine from the second disk, with no stick, in QEMU.
+- After boot, `findmnt` shows nothing from the config partition mounted.
+
 ## Tests
 
 1. **Image build, then `boot-modes.sh`** in all modes (bios, uefi, uefi-secureboot, cdrom,
@@ -158,8 +228,9 @@ The boot tests assert that `swapon --show` lists only `/dev/zram0`.
 | S3 | zram-generator + config; swap assertion in boot tests | layer, `boot-test.py` |
 | S4 | `toram` and low-memory boot modes; RAM copy size measured | `boot-modes.sh`, `boot-test.py` |
 | S5 | Full image round + ImgTest2All, then the hardware checks | farm, A100 |
+| S6 | R5: RAM copy at boot, `bko-holt stick` fallback, pending writes, boot test | `key-access`, `holt/src/stick.rs`, `boot-test.py` |
 
-S1 must land before S2's entry is offered. S3 is independent of both. Source changes run at
+S1 must land before S2's entry is offered. S6 waits for the X13 session's `find_disks` fix in the stick tools. S3 is independent of both. Source changes run at
 High effort.
 
 ## Open questions (recommendations first)

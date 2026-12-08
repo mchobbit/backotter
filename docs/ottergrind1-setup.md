@@ -64,7 +64,7 @@ run cannot be launched). It runs unattended for days, so:
    "Bash(python3 *)", "Bash(nohup *)", "Bash(cd *)", "Bash(sleep *)", "Bash(date *)",
    "Bash(git status*)", "Bash(git log *)", "Bash(git diff*)", "Bash(git show *)",
    "Bash(git -C *)", "Bash(git add *)", "Bash(git commit *)", "Bash(git fetch *)",
-   "Bash(git merge *)", "Bash(git push origin og1/*)", "Bash(git worktree *)",
+   "Bash(git merge *)", "Bash(git push origin og1/*)", "Bash(git push origin og2/*)", "Bash(git worktree *)",
    "Bash(mkdir *)", "Bash(rmdir /tmp/bko-commit.lock)", "Bash(until *)",
    "Bash(grep *)", "Bash(tail *)", "Bash(head *)", "Bash(wc *)", "Bash(jq *)",
    "Bash(kill -TERM *)", "Bash(kill -0 *)"]

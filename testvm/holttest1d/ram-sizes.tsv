@@ -13,6 +13,13 @@
 # source column says how each row was made.
 # Two or more whole passes in /bkoscratch/holttest1d/peaks.tsv (PASS, all
 # four phases, not seeded) replace a row in ram-size.sh; one never lowers it.
+# A run stopped over its RAM-disk reservation voids the passes before it, and
+# keeps D at least 1.10 x its peak + 0.25 GiB until two passes follow it.
+# peaks_since (optional, an end_utc time): runs of that guest (its variants
+# too, without a row of their own) that ended before it count for nothing, on
+# every host: the harness changed what a run writes (oi2610: FO3, e53f8d52,
+# three full-copy boot environments; the older 4.2 GiB passes sized
+# oi2610-bios 5, and it stopped at 6.4 in rebuild, 12-05 and 12-08).
 # host: the host that measured the row, or class:C, a row for every host of
 # class C in testvm/hosts.json (class:small: copland, cage, czerny, choubox, bigfoot)
 # that has no row of its own; a host with neither gets the largest of its rows.
@@ -20,7 +27,7 @@
 # (Choubox's, its only row, so every host takes it).  For every other guest
 # the small hosts get the big hosts' largest until their own peaks.tsv has
 # 2 passes, or a row is added from them.
-guest	variant	host	left_bytes	proposed_D_GiB	proposed_MEM_GiB	source
+guest	variant	host	left_bytes	proposed_D_GiB	proposed_MEM_GiB	source	peaks_since
 aerynos	-	chopin	2660667392	4	4	chopin:/bkoscratch/holttest1d/r3all/aerynos du -s -B1 (RESULT: PASS); D: left 2.48 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 alpine324	-	chopin	553926656	2	4	chopin:/bkoscratch/holttest1d/r3all/alpine324 du -s -B1 (RESULT: PASS); D: left 0.52 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 alpine325	-	chopin	553926656	2	4	estimate, as alpine324 until measured (its chopin:/bkoscratch/holttest1d/r3all/alpine324 left 0.52 GiB); D: left 0.52 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
@@ -51,8 +58,8 @@ mx25	-	cinqcent	13319610368	15	4	cinqcent:/bkoscratch/holttest1d/r3all/mx25 du -
 netbsd11	-	chopin	2211840	3	4	chopin:/bkoscratch/holttest1d/r3all/netbsd11 du -s -B1 (RESULT: PASS); D: est. 1.6 x image 0.72 GiB + 0.3 (omnios58 ratio; pass deletes its qcow2s, ht1-bsd.sh:696), x1.1, floor 3
 nixos2605	-	chopin	2954178560	5	4	chopin:/bkoscratch/holttest1d/r3all/nixos2605 du -s -B1 (RESULT: PASS); D: left 2.75 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 omarchy	-	cinqcent	16536236032	19	4	cinqcent:/bkoscratch/holttest1d/r3all/omarchy du -s -B1 (RESULT: PASS); D: left 15.40 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
-oi2610	-	chopin	12267520	17	4	FO3, 2026-12-03 (report.txt RAM disk line; RESULT: PASS): chopin fo3e 14.6 GiB (reserved 16), cage fo3e 14.5; three BEs, all full copies; x1.1, rounded up.  Before: chopin:/bkoscratch/holttest1d/o5d/oi2610 du -s -B1 (RESULT: PASS); D: peak 6.0 GiB (report.txt's RAM disk line, reserved 9) x1.1, as the pass deletes its disks
-oi2610-bios	-	chopin	11878400	11	4	FO3, 2026-12-03 (report.txt RAM disk line; RESULT: PASS): cage fo3e 9.4 GiB, cinqcent fo3e 9.1; three BEs, all full copies; x1.1, rounded up.  Before: chopin:/bkoscratch/holttest1d/o5d/oi2610-bios du -s -B1 (RESULT: PASS); D: peak 4.6 GiB (report.txt's RAM disk line, reserved 7) x1.1, rounded up
+oi2610	-	chopin	12267520	17	4	FO3, 2026-12-03 (report.txt RAM disk line; RESULT: PASS): chopin fo3e 14.6 GiB (reserved 16), cage fo3e 14.5; three BEs, all full copies; x1.1, rounded up.  Before: chopin:/bkoscratch/holttest1d/o5d/oi2610 du -s -B1 (RESULT: PASS); D: peak 6.0 GiB (report.txt's RAM disk line, reserved 9) x1.1, as the pass deletes its disks	2026-12-03T10:33:50Z
+oi2610-bios	-	chopin	11878400	11	4	FO3, 2026-12-03 (report.txt RAM disk line; RESULT: PASS): cage fo3e 9.4 GiB, cinqcent fo3e 9.1; three BEs, all full copies; x1.1, rounded up.  Before: chopin:/bkoscratch/holttest1d/o5d/oi2610-bios du -s -B1 (RESULT: PASS); D: peak 4.6 GiB (report.txt's RAM disk line, reserved 7) x1.1, rounded up	2026-12-03T10:33:50Z
 omnios58	-	chopin	28626944	4	4	chopin:/bkoscratch/holttest1d/r3all/omnios58 du -s -B1 (RESULT: PASS); D: peak <= written: jobs.log raid6 pass wrote 3.35 GB (raid4 3.20); x1.1
 omnios60	-	chopin	28626944	5	4	FO3, 2026-12-03 (report.txt RAM disk line; RESULT: PASS): chopin fo3b 4.5 GiB, cage fo3c 4.5; two BEs; x1.1, rounded up.  Before: as omnios58's row until its own peaks.tsv passes (a fresh make-omnios.sh r151060 guest, 2026-11-27): chopin:/bkoscratch/holttest1d/r3all/omnios58 du -s -B1 (RESULT: PASS); D: peak <= written: jobs.log raid6 pass wrote 3.35 GB (raid4 3.20); x1.1
 openbsd8	-	chopin	4067328	5	4	chopin:/bkoscratch/holttest1d/r3all/openbsd8 du -s -B1 (RESULT: PASS); D: est. 1.6 x image 2.28 GiB + 0.3 (omnios58 ratio; pass deletes its qcow2s, ht1-bsd.sh:696), x1.1, floor 3

@@ -19,6 +19,14 @@
 #                      3 GiB VM the most of it: about 3.6 now.)
 #       table+peaks:1  one such pass: the larger of its D and M and the table's
 #                      (the default's, without a row)
+#       ...+overrun    a run stopped over its RAM-disk reservation (not a PASS,
+#                      peak_disk past reserved_gib > 0) voids the passes before
+#                      it; until two passes follow, D is at least 1.10 x its
+#                      peak + 0.25 GiB (oi2610-bios: three pre-FO3 passes sized
+#                      it 5, and it stopped at 6.4 on 12-05 and 12-08)
+#                      Runs that ended before the table's peaks_since for the
+#                      name (any host's row; a variant without one: its
+#                      guest's) count for nothing, passes or overruns.
 #       table          its row in ram-sizes.tsv: this host's (--host H: H's),
 #                      else its class's (a row whose host is class:C, C the
 #                      class testvm/hosts.json gives the host: class:small),
@@ -69,13 +77,13 @@ if grep -q $'^[^#][^\t]*\t[^\t]*\tclass:' "$TABLE" && [[ -f $HERE/../test2/t2lib
     CLASS=$(python3 -I -B "$HERE/../test2/t2lib/hosts.py" get "$HOST" class 2>/dev/null) || CLASS=""
 fi
 
-# ram-sizes.tsv: guest variant host left_bytes D MEM source ("#" comments, a
-# header).  peaks.tsv (ht1-lib.sh): end_utc host driver run gv phases seeded
+# ram-sizes.tsv: guest variant host left_bytes D MEM source [peaks_since]
+# ("#" comments, a header).  peaks.tsv (ht1-lib.sh): end_utc host driver run gv phases seeded
 # rc result mode reserved_gib peak_disk_kib peak_anon_kib wall_s, a header
 # first; its columns are found by name, else taken in that order.
 awk -F'\t' -v host="$HOST" -v cls="$CLASS" -v big="$BIG" -v names="$*" '
     function fam(g) {   # as ht1.sh picks the driver: 1 ht1-bsd.sh, 2 ht1-offline.sh, 0 Linux
-        if (g ~ /^(freebsd|hardenedbsd|ghostbsd|netbsd|alpinebsd|openbsd|dragonfly|omnios|haiku)/) return 1
+        if (g ~ /^(freebsd|hardenedbsd|ghostbsd|netbsd|alpinebsd|openbsd|dragonfly|omnios|oi|haiku)/) return 1
         if (g == "redox" || g ~ /^sculpt/) return 2
         return 0
     }
@@ -95,29 +103,43 @@ awk -F'\t' -v host="$HOST" -v cls="$CLASS" -v big="$BIG" -v names="$*" '
         if (v == "nearfull") { split(r, p, " "); r = (p[1] + 4) " " p[2] " " p[3] "+nearfull" }
         return r
     }
-    function runsize(n,   g, v, gv, i, k, p, a, d, m, fl, tb) {   # GUEST[+VARIANT] -> "D M FROM"
+    function runsize(n,   g, v, gv, i, k, p, a, d, m, fl, tb, src) {   # GUEST[+VARIANT] -> "D M FROM"
         g = n; v = ""; i = index(n, "+"); if (i) { g = substr(n, 1, i - 1); v = substr(n, i + 1) }
         gv = g (v != "" ? "-" v : "")
-        if (!(gv in np)) return table(n, g)
-        p = 0; a = 0
-        for (k = 0; k < 3; k++) if ((gv, k) in pd) {
-            if (pd[gv, k] > p) p = pd[gv, k]
-            if (pa[gv, k] > a) a = pa[gv, k]
-        }
         fl = fam(g) == 1 ? 3 : 2
-        d = up(1.10 * p / 1048576 + 0.25); if (d < fl) d = fl
-        m = (a > 0) ? up10(1.10 * a / 1048576 + 0.25) : 4; if (m < 3.5) m = 3.5
-        if (np[gv] >= 2) return d " " m " peaks:" (np[gv] < 3 ? np[gv] : 3)
-        split(table(n, g), tb, " ")   # one pass only: never under the table
-        return (tb[1] + 0 > d ? tb[1] : d) " " (tb[2] + 0 > m ? tb[2] : m) " table+peaks:1"
+        if ((gv in np) && np[gv] > 0) {
+            p = 0; a = 0
+            for (k = 0; k < 3; k++) if ((gv, k) in pd) {
+                if (pd[gv, k] > p) p = pd[gv, k]
+                if (pa[gv, k] > a) a = pa[gv, k]
+            }
+            d = up(1.10 * p / 1048576 + 0.25); if (d < fl) d = fl
+            m = (a > 0) ? up10(1.10 * a / 1048576 + 0.25) : 4; if (m < 3.5) m = 3.5
+            if (np[gv] >= 2) return d " " m " peaks:" (np[gv] < 3 ? np[gv] : 3)
+        }
+        split(table(n, g), tb, " "); src = tb[3]
+        if ((gv in np) && np[gv] == 1) {   # one pass only: never under the table
+            if (tb[1] + 0 > d) d = tb[1]; if (tb[2] + 0 > m) m = tb[2]; src = "table+peaks:1"
+        } else { d = tb[1]; m = tb[2] }
+        if (gv in ov) {   # stopped over its reservation since its last whole passes: at least 1.10 x that peak + 0.25
+            p = up(1.10 * ov[gv] / 1048576 + 0.25); if (p < fl) p = fl
+            if (p > d + 0) d = p
+            src = src "+overrun"
+        }
+        return d " " m " " src
     }
-    BEGIN { cg = 5; cp = 6; cs = 7; cr = 9; cd = 12; ca = 13 }
+    function vname(gv,   n) {   # peaks.tsv gv -> GUEST[+VARIANT]
+        n = gv; if (match(n, /-(bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+)$/)) n = substr(n, 1, RSTART - 1) "+" substr(n, RSTART + 1)
+        return n
+    }
+    BEGIN { ce = 1; cg = 5; cp = 6; cs = 7; cr = 9; cv = 11; cd = 12; ca = 13 }
     t {   # the table: per name, the largest D among the rows for this host, and among all
         if ($1 ~ /^#/ || $5 !~ /^[0-9]+([.][0-9]+)?$/) next      # comments, the header
         n = $1 ($2 != "-" && $2 != "" ? "+" $2 : ""); d = $5 + 0; m = ($6 ~ /^[0-9]/) ? $6 + 0 : 4
         if (!(n in ad) || d > ad[n] || (d == ad[n] && m > am[n])) { ad[n] = d; am[n] = m }
         if ($3 == host && (!(n in hd) || d > hd[n] || (d == hd[n] && m > hm[n]))) { hd[n] = d; hm[n] = m }
         if (cls != "" && $3 == "class:" cls && (!(n in cd_) || d > cd_[n] || (d == cd_[n] && m > cm_[n]))) { cd_[n] = d; cm_[n] = m }
+        if ($8 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ && $8 > since[n]) since[n] = $8   # of any host row
         next
     }
     {   # the header (a field "gv"): where the columns are
@@ -127,16 +149,27 @@ awk -F'\t' -v host="$HOST" -v cls="$CLASS" -v big="$BIG" -v names="$*" '
             cg = col["gv"]; cs = ("seeded" in col) ? col["seeded"] : 0
             if ("phases" in col) cp = col["phases"]; if ("result" in col) cr = col["result"]
             if ("peak_disk_kib" in col) cd = col["peak_disk_kib"]; if ("peak_anon_kib" in col) ca = col["peak_anon_kib"]
+            if ("end_utc" in col) ce = col["end_utc"]; if ("reserved_gib" in col) cv = col["reserved_gib"]
             next
         }
     }
-    {   # a run: kept when it is a whole pass; three per guest, the latest
+    {   # a run that ended at or after its peaks_since (of its name, else of its guest): a whole
+        # pass is kept, three per name, the latest; one stopped over its RAM-disk reservation
+        # (not a PASS, its peak past reserved_gib > 0) voids the passes before it
+        gv = $cg; if (gv == "" || $cd !~ /^[0-9]+$/) next
+        n = vname(gv); g = n; sub(/[+].*/, "", g)
+        s = (n in since) ? since[n] : (g in since) ? since[g] : ""
+        if (s != "" && $ce < s) next
         ph = $cp; gsub(/[ ,]+/, ",", ph)
-        if ($cg == "" || $cd !~ /^[0-9]+$/ || ph != "source,backup,rebuild,verify" || $cr != "PASS" || (cs && $cs != "0")) next
-        gv = $cg; k = np[gv]++ % 3
-        pd[gv, k] = $cd + 0; pa[gv, k] = ($ca ~ /^[0-9]+$/) ? $ca + 0 : -1   # anon "-": none
-        n = gv; if (match(n, /-(bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+)$/)) n = substr(n, 1, RSTART - 1) "+" substr(n, RSTART + 1)
-        known[n] = 1
+        if (ph == "source,backup,rebuild,verify" && $cr == "PASS" && !(cs && $cs != "0")) {
+            k = np[gv]++ % 3
+            pd[gv, k] = $cd + 0; pa[gv, k] = ($ca ~ /^[0-9]+$/) ? $ca + 0 : -1   # anon "-": none
+            known[n] = 1
+        } else if ($cr != "PASS" && $cv ~ /^[0-9]+([.][0-9]+)?$/ && $cv + 0 > 0 && $cd + 0 > ($cv + 0) * 1048576) {
+            np[gv] = 0; for (k = 0; k < 3; k++) { delete pd[gv, k]; delete pa[gv, k] }
+            if (!(gv in ov) || $cd + 0 > ov[gv]) ov[gv] = $cd + 0
+            known[n] = 1
+        }
     }
     END {
         for (n in ad) if (n in hd) { td[n] = hd[n]; tm[n] = hm[n] }

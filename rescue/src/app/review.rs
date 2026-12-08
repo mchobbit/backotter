@@ -227,7 +227,7 @@ impl App {
     /// layouts (then the passphrase screen says so).  With more than one
     /// passphrase it names what this one opens.
     fn boot_keyboard(&mut self, ui: &mut dyn Ui, k: &Key, many: bool) -> Option<Go> {
-        if !self.keyboard.can_change || self.wh.ssh || self.wh.serial || self.boot_offered.contains(&k.group) {
+        if !self.keyboard.can_change || self.wh.ssh || self.wh.serial || self.boot_offered.iter().any(|(kind, g)| *kind == k.kind && *g == k.group) {
             return None;
         }
         let m = self.chosen()?.clone();
@@ -236,7 +236,7 @@ impl App {
         if want == self.keyboard.set {
             return None;
         }
-        self.boot_offered.push(k.group.clone());
+        self.boot_offered.push((k.kind.clone(), k.group.clone()));
         let short = self.keyboard.set.short();
         // The machine's own layout, when its backup names it and it isn't
         // the start-up prompt's.
@@ -264,7 +264,7 @@ impl App {
             }
             Answer::Ok(false) => None,
             a => {
-                self.boot_offered.retain(|g| *g != k.group);
+                self.boot_offered.retain(|(kind, g)| !(*kind == k.kind && *g == k.group));
                 Some(Go::of(a))
             }
         }
@@ -286,6 +286,7 @@ impl App {
             keyboard::At::Layout(x) => s::kb_not_at_start(&set, &name, &x.name()),
             keyboard::At::Differ(v) => s::kb_start_differs(&set, &name, &v.iter().take(4).map(keyboard::Xkb::name).collect::<Vec<_>>()),
             keyboard::At::Unknown => s::kb_start_unknown(&set, &name),
+            keyboard::At::NotAtStart => s::kb_not_asked_at_start(&set, &name),
         }
     }
 

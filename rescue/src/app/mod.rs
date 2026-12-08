@@ -291,9 +291,10 @@ pub struct App {
     pub(crate) confirmed_erase: bool,
     /// Why the Disks overview didn't go on, for its notice.
     pub(crate) disks_notice: Option<String>,
-    /// The keys (plan groups) the keyboard at start-up was offered for:
-    /// once each (holt-json.md's open question 34).
-    pub(crate) boot_offered: Vec<String>,
+    /// The keys (plan kind and group, as bko-holt groups them) the keyboard
+    /// at start-up was offered for: once each (holt-json.md's open question
+    /// 34).
+    pub(crate) boot_offered: Vec<(String, String)>,
     /// bko-holt's RUN_DIR, from its api document: where its lock is.
     pub(crate) run_dir: Option<PathBuf>,
     /// Its api document lists `snapshot_layout`: a snapshot's own layout

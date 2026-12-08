@@ -216,6 +216,10 @@ def renumber_part(d, dk, p, to):
         if k != "topology":
             st[k] = _rename_strings(st[k], old, new)
     d["boot"] = _rename_strings(d.get("boot"), old, new)
+    # keyboard.prompts names the partition a container sits on (and a
+    # GELI provider by it): holt-json.md's open question 34.
+    if d.get("keyboard") is not None:
+        d["keyboard"] = _rename_strings(d["keyboard"], old, new)
     topo = st.get("topology") or {}
     st["topology"] = _rename_topology(topo, old, new)
 

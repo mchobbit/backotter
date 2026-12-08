@@ -70,6 +70,19 @@ class TestApply(unittest.TestCase):
         self.assertEqual(next(f for f in d["storage"]["fstab"] if f["file"] == "/")["resolves_to"], "vda4")
         self.assertNotIn("vda3", json.dumps(d["storage"]))
 
+    def test_renumber_renames_keyboard_prompts(self):
+        # Review of open question 34: keyboard.prompts names the partition
+        # a LUKS container sits on; the expected dump must follow it.
+        d = copy.deepcopy(LUKS)
+        d["keyboard"] = {"boot_prompt": None, "prompts": [
+            {"kind": "luks", "name": "dm_crypt-0", "uuid": None, "device": "vda3", "where": "initramfs", "xkb": None}]}
+        e = E.build(d, "renumber", {"disk": "vda", "from": 3, "to": 4})
+        out = E.apply(d, [e])
+        self.assertEqual(out["keyboard"]["prompts"][0]["device"], "vda4")
+        self.assertEqual(out["keyboard"]["prompts"][0]["name"], "dm_crypt-0")
+        # A dump without the section is left as it is.
+        self.assertNotIn("keyboard", E.apply(copy.deepcopy(ALPINE), [E.build(ALPINE, "renumber", {"disk": "vda", "from": 3, "to": 4})]))
+
     def test_gap_and_swap_order(self):
         e = E.build(ALPINE, "resize", {"disk": "vda", "partition": 3, "by_sectors": -4096})
         d = E.apply(ALPINE, [e])

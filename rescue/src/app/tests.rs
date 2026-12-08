@@ -1986,6 +1986,66 @@ fn one_passphrase_at_two_layouts_is_said_not_offered() {
     assert!(pp.contains("Keyboard: German (de).  lovelace asks for this passphrase at start-up in English (US), then in German (de): plain letters and digits that type the same in each are the safest."), "{pp}");
 }
 
+/// Review of open question 34: a key `prompts` doesn't name isn't asked at
+/// start-up (here /srv's, opened later), even though `boot_prompt` says US:
+/// no offer for it, and its line says so.
+#[test]
+fn a_key_no_prompt_asks_gets_no_offer() {
+    let stick = String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap().replacen(
+        r#""keyboard":null"#,
+        r#""keyboard":{"canonical":{"layout":"de","variant":null,"from":"xkb"},"boot_prompt":{"where":"initramfs","us_fallback":true,"native":null},"prompts":[{"kind":"luks","name":"cryptroot","uuid":null,"device":"sda3","where":"initramfs","xkb":{"layout":"us","variant":null}}],"desktop":[]}"#,
+        1,
+    );
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(TWO_KEYS);
+    });
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        // US for /; nothing offered for /srv.
+        &[Reply::Yes, Secrets(vec![pass.clone(), pass.clone()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let titles = ui.titles();
+    assert_eq!(titles.iter().filter(|x| *x == "Keyboard for the disk passphrase").count(), 1, "{titles:?}");
+    let pp = ui.flat("Passphrase 2 of 2", 0);
+    assert!(pp.contains("Keyboard: English (US).  lovelace doesn't ask for this passphrase at start-up: it is typed later, in whichever layout is set then."), "{pp}");
+}
+
+/// Review of open question 34: bko-holt groups keys by kind and group, so a
+/// LUKS container and a ZFS root both named `tank` are two keys, each
+/// offered its own layout.
+#[test]
+fn same_group_other_kind_is_offered_again() {
+    let stick = String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap().replacen(
+        r#""keyboard":null"#,
+        r#""keyboard":{"canonical":{"layout":"de","variant":null,"from":"xkb"},"boot_prompt":{"where":"initramfs","us_fallback":null,"native":null,"xkb":null},"prompts":[{"kind":"luks","name":"tank","uuid":null,"device":"sda3","where":"initramfs","xkb":{"layout":"us","variant":null}},{"kind":"zfs","name":"tank","uuid":null,"device":null,"where":"system","xkb":{"layout":"de","variant":null}}],"desktop":[]}"#,
+        1,
+    );
+    const KEYS: &str = r#"[{"group": "tank", "kind": "luks", "names": ["tank"], "devices": ["sda3"], "holds": ["/"], "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false}, {"group": "tank", "kind": "zfs", "names": ["tank"], "devices": [], "holds": ["/srv"], "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 8, "max_bytes": 512, "shared_at_boot": false}]"#;
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(KEYS);
+    });
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Reply::Yes, Secrets(vec![pass.clone(), pass.clone()])],
+        &[Reply::Yes, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let titles = ui.titles();
+    assert_eq!(titles.iter().filter(|x| *x == "Keyboard for the disk passphrase").count(), 2, "{titles:?}");
+    assert!(ui.flat("Keyboard for the disk passphrase", 1).contains("< Switch to German (de) >"));
+}
+
 #[test]
 fn start_again_asks_the_passphrase_twice_and_wipes_first() {
     let mut t = disks_t("app-rec-debian13", false);

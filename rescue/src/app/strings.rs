@@ -722,6 +722,11 @@ pub fn kb_not_at_start(set: &str, host: &str, there: &str) -> String {
 pub fn kb_start_unknown(set: &str, host: &str) -> String {
     format!("Keyboard: {set}.  Which layout {host}'s start-up prompt uses isn't known; plain letters and digits are the safest.")
 }
+/// No start-up prompt asks this passphrase (the dump's `prompts` names it
+/// nowhere; review of open question 34).
+pub fn kb_not_asked_at_start(set: &str, host: &str) -> String {
+    format!("Keyboard: {set}.  {host} doesn't ask for this passphrase at start-up: it is typed later, in whichever layout is set then.  Plain letters and digits are the safest.")
+}
 /// THERE: the layouts of the prompts that ask it, in order (holt-json.md's
 /// open question 34: GRUB's US, then the initramfs's German).
 pub fn kb_start_differs(set: &str, host: &str, there: &[String]) -> String {

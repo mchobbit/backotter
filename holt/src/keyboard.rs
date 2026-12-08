@@ -53,9 +53,14 @@
 //!   the softraid volume), `uuid` (LUKS's, the volume's DUID), `device`
 //!   (what it sits on), `where` and `xkb` as in `boot_prompt`.  In order:
 //!   GRUB's, the initramfs's, the running system's; a container GRUB opens
-//!   and the initramfs asks again is in it twice.  Empty when nothing is
-//!   asked; null when the dump names no /.  At most 32 entries.  It names
-//!   nothing `storage` doesn't.
+//!   and the initramfs asks again is in it twice, unless the initramfs
+//!   has a key for it (crypttab's, `cryptkey=`, `rd.luks.key=`,
+//!   mkinitcpio's /crypto_keyfile.bin).  FreeBSD: the loader's for a
+//!   GELIBOOT provider, else `system`; OpenBSD: /'s volume only.  A
+//!   container it doesn't name isn't asked at start-up.  Empty when
+//!   nothing is asked; null when not known: the dump names no /, more
+//!   than 32 entries, or too big for the section.  It names nothing
+//!   `storage` doesn't.
 //! - `desktop`: the users' own layouts (KDE's kxkbrc, GNOME's dconf, Xfce's
 //!   xfconf, sway, Hyprland, COSMIC), only with dump's
 //!   `--keyboard-desktop` (open question 3); a list of `{source, layouts}`,
@@ -153,6 +158,31 @@ fn keymap_name(p: &str) -> Option<String> {
 /// stick's chroot, the stick's (review of RT10l).  None when no entry
 /// names one, or when entries name different ones.
 fn boot_cmdline_keymap(sys: &Sys) -> Option<String> {
+    let lines = boot_cmdlines(sys);
+    let mut found: Vec<String> = Vec::new();
+    for l in &lines {
+        // The last one on a line wins, as the kernel's.
+        let k = l
+            .split_whitespace()
+            .filter_map(|w| {
+                w.strip_prefix("rd.vconsole.keymap=")
+                    .or_else(|| w.strip_prefix("vconsole.keymap="))
+            })
+            .last()
+            .and_then(word);
+        if let Some(k) = k {
+            if !found.contains(&k) {
+                found.push(k);
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// The kernel command lines the machine's own boot entries give:
+/// /etc/kernel/cmdline, /etc/default/grub's GRUB_CMDLINE_LINUX and
+/// _DEFAULT, the Boot Loader Specification entries' `options`.
+fn boot_cmdlines(sys: &Sys) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if let Some(t) = small(sys, "/etc/kernel/cmdline") {
         lines.push(t);
@@ -172,24 +202,29 @@ fn boot_cmdline_keymap(sys: &Sys) -> Option<String> {
             }
         }
     }
-    let mut found: Vec<String> = Vec::new();
-    for l in &lines {
-        // The last one on a line wins, as the kernel's.
-        let k = l
-            .split_whitespace()
-            .filter_map(|w| {
-                w.strip_prefix("rd.vconsole.keymap=")
-                    .or_else(|| w.strip_prefix("vconsole.keymap="))
-            })
-            .last()
-            .and_then(word);
-        if let Some(k) = k {
-            if !found.contains(&k) {
-                found.push(k);
-            }
-        }
-    }
-    (found.len() == 1).then(|| found.remove(0))
+    lines
+}
+
+/// The initramfs opens the containers under / with a key, not a prompt,
+/// when crypttab doesn't name them (review of open question 34): a key on
+/// the kernel command line (Arch's `cryptkey=`, systemd's and dracut's
+/// `rd.luks.key=`), or mkinitcpio's `FILES` carrying
+/// /crypto_keyfile.bin, which Arch's encrypt hook takes by itself.
+fn initramfs_keyed(sys: &Sys) -> bool {
+    let on_cmdline = boot_cmdlines(sys)
+        .iter()
+        .any(|l| l.split_whitespace().any(|w| w.starts_with("cryptkey=") || w.starts_with("rd.luks.key=")));
+    let conf = with_dropins(sys, "/etc/mkinitcpio.conf", &["/etc/mkinitcpio.conf.d"], ".conf");
+    let files = conf
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter_map(|l| l.strip_prefix("FILES="))
+        .last()
+        .is_some_and(|f| {
+            f.split_whitespace()
+                .any(|w| w.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')) == "/crypto_keyfile.bin")
+        });
+    on_cmdline || files
 }
 
 fn linux_console(sys: &Sys) -> Console {
@@ -811,6 +846,10 @@ struct Ask {
     name: Option<String>,
     uuid: Option<String>,
     device: Option<String>,
+    /// The prompt that asks it, when not the one it is listed under (a
+    /// FreeBSD provider without GELIBOOT: the kernel or rc.d/geli, not
+    /// the loader).
+    at: Option<&'static str>,
 }
 
 impl Ask {
@@ -839,6 +878,7 @@ impl Ask {
             name: word(name),
             uuid: uuid.and_then(word),
             device: under.and_then(word),
+            at: None,
         }
     }
 }
@@ -876,7 +916,9 @@ struct Asks {
 /// Asks nothing: a crypttab entry with `noauto`, or with a key (a key
 /// file, or random keys for swap and /tmp); a LUKS container no one opens
 /// at start-up (no crypttab entry, not under /).
-fn linux_asks(storage: &Value) -> Asks {
+/// KEYED: the initramfs has a key for the containers under / that
+/// crypttab doesn't name (`initramfs_keyed`).
+fn linux_asks(storage: &Value, keyed: bool) -> Asks {
     let devs = devices(storage);
     let mut a = Asks::default();
     let Some((root_starts, root_ds)) = mounted(storage, &devs, "/") else {
@@ -973,6 +1015,7 @@ fn linux_asks(storage: &Value) -> Asks {
                     name: word(name),
                     uuid: uuid.and_then(word),
                     device: under.and_then(word),
+                    at: None,
                 }
             }
         };
@@ -984,9 +1027,10 @@ fn linux_asks(storage: &Value) -> Asks {
     }
     // Containers under / that crypttab doesn't name: opened by the
     // initramfs from the kernel command line (Arch's cryptdevice=,
-    // rd.luks.uuid=).
+    // rd.luks.uuid=), asking unless it has a key for them (cryptkey=,
+    // rd.luks.key=, mkinitcpio's /crypto_keyfile.bin).
     for d in &early_crypt {
-        if !handled.contains(&d.name) {
+        if !keyed && !handled.contains(&d.name) {
             a.early.push(Ask::luks(&devs, d, d.crypt.unwrap_or(d.name)));
         }
     }
@@ -1227,8 +1271,9 @@ struct Entry {
     xkb: Option<Xkb>,
 }
 
-/// The most entries `prompts` keeps (the section stays under the stick's
-/// 16 KiB, `stick::SECTION_MAX`).
+/// The most entries `prompts` lists; with more it is null (the section
+/// stays under the stick's 16 KiB, `stick::SECTION_MAX`; a list that
+/// doesn't fit is null too).
 const PROMPTS_MAX: usize = 32;
 
 /// The objects in V, at any depth, that pass `f`.
@@ -1253,6 +1298,10 @@ fn objs<'a>(v: &'a Value, f: &dyn Fn(&Value) -> bool, out: &mut Vec<&'a Value>) 
 
 /// FreeBSD's GELI providers a passphrase unlocks (`keyed_by` passphrase or
 /// both; with no `keyed_by`, as a dump before it: any), each by its device.
+/// The loader asks only those with GELIBOOT; the kernel (BOOT) or
+/// rc.d/geli asks the others, in the running system before rc.d/syscons
+/// loads the keymap: US too, but `where` `system` (review of open question
+/// 34).  With no `flags`, as a dump before them: the loader's.
 fn geli_asks(storage: &Value) -> Vec<Ask> {
     let mut found = Vec::new();
     objs(storage, &|o| o.str_at(&["content", "type"]) == Some("geli"), &mut found);
@@ -1261,20 +1310,34 @@ fn geli_asks(storage: &Value) -> Vec<Ask> {
         .filter(|o| o.str_at(&["geli", "keyed_by"]).is_none_or(|k| k != "keyfile"))
         .map(|o| {
             let dev = o.get_str("name").and_then(word);
+            let flags = o.get("geli").and_then(|g| g.get("flags")).and_then(Value::as_array);
+            let later = flags.is_some_and(|f| !f.iter().any(|x| x.as_str() == Some("GELIBOOT")));
             Ask {
                 label: dev.clone().unwrap_or_else(|| "a GELI provider".to_string()),
                 kind: "geli",
                 name: dev.clone(),
                 uuid: None,
                 device: dev,
+                at: later.then_some("system"),
             }
         })
         .collect()
 }
 
 /// OpenBSD's softraid CRYPTO and RAID1C volumes a passphrase unlocks (not
-/// a key disk), each by its volume, DUID and first chunk.
+/// a key disk), each by its volume, DUID and first chunk.  boot asks only
+/// for the volume it starts from, the one holding /; OpenBSD attaches no
+/// other at start-up (bioctl, by hand or from rc.local, later): with / in
+/// the dump, only its volume (review of open question 34).
 fn softraid_asks(storage: &Value) -> Vec<Ask> {
+    // / on sd1a: the volume sd1.
+    let root = storage
+        .arr_at(&["mounts"])
+        .iter()
+        .filter(|m| m.get_str("target") == Some("/"))
+        .last()
+        .and_then(|m| m.get_str("device"))
+        .and_then(|d| d.strip_suffix(|c: char| ('a'..='p').contains(&c)));
     let mut found = Vec::new();
     objs(
         storage,
@@ -1287,6 +1350,7 @@ fn softraid_asks(storage: &Value) -> Vec<Ask> {
     );
     found
         .into_iter()
+        .filter(|o| root.is_none_or(|r| o.get_str("name") == Some(r)))
         .map(|o| {
             let name = o.get_str("name").and_then(word);
             Ask {
@@ -1299,6 +1363,7 @@ fn softraid_asks(storage: &Value) -> Vec<Ask> {
                     .first()
                     .and_then(Value::as_str)
                     .and_then(word),
+                at: None,
             }
         })
         .collect()
@@ -1327,14 +1392,14 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
         asks.iter()
             .map(|a| Entry {
                 ask: a.clone(),
-                where_: p.where_,
+                where_: a.at.unwrap_or(p.where_),
                 xkb: p.xkb.clone(),
             })
             .collect()
     };
     match inp.fam {
         None => {
-            let a = linux_asks(inp.storage);
+            let a = linux_asks(inp.storage, initramfs_keyed(sys));
             let grub = with_dropins(sys, "/etc/default/grub", &["/etc/default/grub.d"], ".cfg");
             let cryptodisk = last_assign(&grub, "GRUB_ENABLE_CRYPTODISK")
                 .is_some_and(|v| matches!(v.as_str(), "y" | "true"));
@@ -1357,8 +1422,9 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
             let later = (!a.late.is_empty()).then(|| system_prompt(console, xkb, &names(&a.late)));
             // Each container at each prompt that asks it: GRUB's, then the
             // initramfs's (a container GRUB opened is asked again there
-            // unless crypttab gives it a key file), then the running
-            // system's.  Not known without a /.
+            // unless the initramfs has a key for it: crypttab's key file,
+            // `initramfs_keyed`), then the running system's.  Not known
+            // without a /.
             let list = (!a.no_root).then(|| {
                 let mut v = Vec::new();
                 if let Some(p) = &grub_p {
@@ -1814,11 +1880,17 @@ pub(crate) fn json(sys: &Sys, inp: &Input<'_>) -> Value {
     if p.where_ != "none" && p.xkb.is_none() && p.why.starts_with("two start-up prompts") {
         notes.push("two start-up prompts take different layouts: prompts says which takes which".to_string());
     }
-    let prompts = list.map(|mut v| {
-        if v.len() > PROMPTS_MAX {
-            notes.push(format!("the start-up prompts are cut to {PROMPTS_MAX}"));
-            v.truncate(PROMPTS_MAX);
+    // More than PROMPTS_MAX: null, not cut (review of open question 34: a
+    // cut list would say a container isn't asked, or is asked at one
+    // prompt only); bko-rescue then takes `boot_prompt`.
+    let list = list.filter(|v| {
+        let fits = v.len() <= PROMPTS_MAX;
+        if !fits {
+            notes.push(format!("more than {PROMPTS_MAX} start-up prompts: prompts is null"));
         }
+        fits
+    });
+    let prompts = list.map(|v| {
         v.into_iter()
             .map(|e| {
                 Obj::new()
@@ -1846,33 +1918,43 @@ pub(crate) fn json(sys: &Sys, inp: &Input<'_>) -> Value {
             .set("variant", c.variant)
             .set("options", c.options)
     });
-    Obj::new()
-        .set("console", console_v)
-        .set(
-            "boot_prompt",
-            Obj::new()
-                .set("where", p.where_)
-                .set("builder", p.builder)
-                .set("native", p.native)
-                .set("us_fallback", p.us_fallback)
-                .set("why", p.why)
-                .set("xkb", p.xkb.map(xkb_obj)),
-        )
-        .set("prompts", prompts)
-        .set("xkb", xkb_v)
-        .set("desktop", desktop)
-        .set("at_setup", Value::Null)
-        .set(
-            "canonical",
-            canonical.map(|((l, v), from)| {
+    let doc = |prompts: Option<Vec<Value>>, notes: &[String]| {
+        Obj::new()
+            .set("console", console_v.clone())
+            .set(
+                "boot_prompt",
                 Obj::new()
-                    .set("layout", l)
-                    .set("variant", v)
-                    .set("from", from)
-            }),
-        )
-        .set("notes", notes)
-        .build()
+                    .set("where", p.where_)
+                    .set("builder", p.builder.clone())
+                    .set("native", p.native.clone())
+                    .set("us_fallback", p.us_fallback)
+                    .set("why", p.why.clone())
+                    .set("xkb", p.xkb.clone().map(xkb_obj)),
+            )
+            .set("prompts", prompts)
+            .set("xkb", xkb_v.clone())
+            .set("desktop", desktop.clone())
+            .set("at_setup", Value::Null)
+            .set(
+                "canonical",
+                canonical.clone().map(|((l, v), from)| {
+                    Obj::new()
+                        .set("layout", l)
+                        .set("variant", v)
+                        .set("from", from)
+                }),
+            )
+            .set("notes", notes.to_vec())
+            .build()
+    };
+    let whole = doc(prompts.clone(), &notes);
+    // The section must fit the stick's 16 KiB or it is dropped whole:
+    // long names JSON escapes can pass it, so `prompts` goes first.
+    if prompts.is_some() && whole.compact().len() > crate::stick::SECTION_MAX {
+        notes.push("the start-up prompts don't fit the section: prompts is null".to_string());
+        return doc(None, &notes);
+    }
+    whole
 }
 
 #[cfg(test)]
@@ -2425,7 +2507,7 @@ mod tests {
     }
 
     /// The BSDs: each GELI provider a passphrase unlocks, each softraid
-    /// volume; at most 32 entries.
+    /// volume; more than 32 entries, or more than the section holds: null.
     #[test]
     fn bsd_prompts_list_and_cap() {
         let t = crate::testutil::Tree::new("kb-bsd-list");
@@ -2438,10 +2520,13 @@ mod tests {
         let parts: Vec<String> = (0..40)
             .map(|i| format!(r#"{{"name": "ada0p{i}", "content": {{"type": "geli"}}, "geli": {{"keyed_by": "both"}}}}"#))
             .collect();
-        let (v, notes) = list(Family::FreeBsd, &format!(r#"{{"disks": [{{"partitions": [{}]}}]}}"#, parts.join(", ")));
+        let st = crate::json::parse(&format!(r#"{{"disks": [{{"partitions": [{}]}}]}}"#, parts.join(", "))).unwrap();
+        let kb = json(&sys, &Input { fam: Some(Family::FreeBsd), generator: None, storage: &st });
+        assert!(kb.get("prompts").is_some_and(Value::is_null), "{}", kb.compact());
+        assert!(kb.arr_at(&["notes"]).iter().any(|n| n.as_str() == Some("more than 32 start-up prompts: prompts is null")));
+        let (v, _) = list(Family::FreeBsd, &format!(r#"{{"disks": [{{"partitions": [{}]}}]}}"#, parts[..32].join(", ")));
         assert_eq!(v.len(), PROMPTS_MAX);
         assert_eq!(v[0].get_str("device"), Some("ada0p0"));
-        assert!(notes.iter().any(|n| n.as_str() == Some("the start-up prompts are cut to 32")));
         let (v, _) = list(
             Family::OpenBsd,
             r#"{"softraid_volumes": [{"name": "sd2", "softraid": {"level": "CRYPTO", "key": "keydisk"}},
@@ -2465,13 +2550,100 @@ mod tests {
         }
         t.file("/etc/passwd", &pw);
         let long = |i: usize| format!("{i:02}{}", "p".repeat(62));
-        let parts: Vec<String> = (0..40)
+        let parts: Vec<String> = (0..32)
             .map(|i| format!(r#"{{"name": "{}", "content": {{"type": "geli"}}}}"#, long(i)))
             .collect();
         let st = crate::json::parse(&format!(r#"{{"disks": [{{"partitions": [{}]}}]}}"#, parts.join(", "))).unwrap();
-        let doc = json(&sys_of(&t).with_keyboard_desktop(true), &Input { fam: Some(Family::FreeBsd), generator: None, storage: &st });
+        let kb_sys = sys_of(&t).with_keyboard_desktop(true);
+        let doc = json(&kb_sys, &Input { fam: Some(Family::FreeBsd), generator: None, storage: &st });
         assert_eq!(doc.arr_at(&["prompts"]).len(), PROMPTS_MAX);
         assert!(doc.compact().len() < crate::stick::SECTION_MAX, "{}", doc.compact().len());
+        // The worst: 32 volumes whose name, DUID and chunk are 64 bytes
+        // JSON escapes to 128 each.  Too big for the section: prompts is
+        // null, never the section dropped.
+        let bad = "\\\\".repeat(64);
+        let vols: Vec<String> = (0..32)
+            .map(|_| format!(r#"{{"name": "{bad}", "duid": "{bad}", "softraid": {{"level": "CRYPTO", "key": "passphrase", "chunks": ["{bad}"]}}}}"#))
+            .collect();
+        let st = crate::json::parse(&format!(r#"{{"softraid_volumes": [{}]}}"#, vols.join(", "))).unwrap();
+        let doc = json(&kb_sys, &Input { fam: Some(Family::OpenBsd), generator: None, storage: &st });
+        assert!(doc.get("prompts").is_some_and(Value::is_null), "{}", doc.compact().len());
+        assert!(doc.arr_at(&["notes"]).iter().any(|n| n.as_str() == Some("the start-up prompts don't fit the section: prompts is null")));
+        assert!(doc.compact().len() <= crate::stick::SECTION_MAX, "{}", doc.compact().len());
+        assert_eq!(doc.str_at(&["boot_prompt", "where"]), Some("boot"));
+    }
+
+    /// Review of open question 34: a key for the initramfs drops its
+    /// prompt; GELI's `where` by GELIBOOT; OpenBSD's boot asks only for /'s
+    /// volume.
+    #[test]
+    fn prompts_review_fixes() {
+        // Arch, GRUB opens / (cryptodisk), the encrypt hook with German;
+        // the initramfs has a key: GRUB's prompt only.
+        let arch = |extra: &[(&str, &str)]| {
+            let t = crate::testutil::Tree::new("kb-prompts-keyed");
+            t.file("/etc/vconsole.conf", "KEYMAP=de-latin1\n")
+                .file("/etc/mkinitcpio.conf", "HOOKS=(base udev keymap encrypt)\n")
+                .file("/etc/default/grub", "GRUB_ENABLE_CRYPTODISK=y\n");
+            for (f, c) in extra {
+                t.file(f, *c);
+            }
+            prompts(&sys_of(&t), Some("mkinitcpio"), &storage("", &[("/", "dm-0")], ""))
+        };
+        let grub_only = Some(vec![row(["luks", "cryptroot", UUID_A, "vda2", "grub", "us"])]);
+        assert_eq!(arch(&[("/etc/default/grub", "GRUB_ENABLE_CRYPTODISK=y\nGRUB_CMDLINE_LINUX=\"cryptdevice=UUID=x:cryptroot cryptkey=rootfs:/crypto_keyfile.bin\"\n")]), grub_only);
+        assert_eq!(
+            arch(&[("/etc/mkinitcpio.conf", "FILES=(/crypto_keyfile.bin)\nHOOKS=(base udev keymap encrypt)\n")]),
+            grub_only
+        );
+        assert_eq!(arch(&[("/etc/kernel/cmdline", "root=/dev/mapper/cryptroot rd.luks.key=/crypto_keyfile.bin\n")]), grub_only);
+        // A commented FILES, or another file: asked again.
+        assert_eq!(arch(&[("/etc/mkinitcpio.conf", "#FILES=(/crypto_keyfile.bin)\nFILES=(/etc/x)\nHOOKS=(base udev keymap encrypt)\n")]).map(|v| v.len()), Some(2));
+        // crypttab names it with no key file: asked, whatever the cmdline.
+        let t = crate::testutil::Tree::new("kb-prompts-keyed-ct");
+        t.file("/etc/default/grub", "GRUB_CMDLINE_LINUX=\"cryptkey=rootfs:/k\"\n");
+        let ct = r#"{"name": "cryptroot", "key_file": null, "options": ["luks"], "resolves_to": "vda2"}"#;
+        assert_eq!(prompts(&sys_of(&t), Some("mkinitcpio"), &storage(ct, &[("/", "dm-0")], "")).map(|v| v.len()), Some(1));
+
+        let t = crate::testutil::Tree::new("kb-prompts-bsd");
+        let sys = sys_of(&t);
+        let list = |fam, st: &str| {
+            let st = crate::json::parse(st).unwrap();
+            json(&sys, &Input { fam: Some(fam), generator: None, storage: &st })
+        };
+        let wheres = |kb: &Value| -> Vec<(String, String)> {
+            kb.arr_at(&["prompts"])
+                .iter()
+                .map(|e| (e.get_str("name").unwrap_or("").to_string(), e.get_str("where").unwrap_or("").to_string()))
+                .collect()
+        };
+        let p = |n: &str, f: &str| format!(r#"{{"name": "{n}", "content": {{"type": "geli"}}, "geli": {{"keyed_by": "passphrase"{f}}}}}"#);
+        let kb = list(
+            Family::FreeBsd,
+            &format!(
+                r#"{{"disks": [{{"partitions": [{}, {}, {}]}}]}}"#,
+                p("ada0p3", r#", "flags": ["BOOT", "GELIBOOT"]"#),
+                p("ada0p4", r#", "flags": ["BOOT"]"#),
+                p("ada0p5", "")
+            ),
+        );
+        assert_eq!(
+            wheres(&kb),
+            vec![("ada0p3".into(), "loader".into()), ("ada0p4".into(), "system".into()), ("ada0p5".into(), "loader".into())]
+        );
+        assert!(kb.arr_at(&["prompts"]).iter().all(|e| e.str_at(&["xkb", "layout"]) == Some("us")));
+        // OpenBSD: / on sd1a; sd2 is attached later, by hand.
+        let vols = r#""softraid_volumes": [{"name": "sd1", "duid": "1111111111111111", "softraid": {"level": "CRYPTO", "key": "passphrase", "chunks": ["sd0a"]}},
+                                            {"name": "sd2", "duid": "2222222222222222", "softraid": {"level": "CRYPTO", "key": "passphrase", "chunks": ["sd0d"]}}]"#;
+        let kb = list(Family::OpenBsd, &format!(r#"{{"mounts": [{{"target": "/", "device": "sd1a"}}], {vols}}}"#));
+        assert_eq!(wheres(&kb), vec![("sd1".into(), "boot".into())]);
+        // / not on one: boot asks nothing.
+        let kb = list(Family::OpenBsd, &format!(r#"{{"mounts": [{{"target": "/", "device": "sd0a"}}], {vols}}}"#));
+        assert!(wheres(&kb).is_empty());
+        assert_eq!(kb.str_at(&["boot_prompt", "where"]), Some("none"));
+        // No / in the dump: each, as before.
+        let kb = list(Family::OpenBsd, &format!("{{{vols}}}"));
+        assert_eq!(wheres(&kb).len(), 2);
     }
 
     /// Review of RT10l: what asks nothing isn't a prompt.
@@ -2671,7 +2843,7 @@ mod tests {
                 .join(guest)
                 .join("src.json");
             let v = crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
-            let a = linux_asks(v.get("storage").unwrap());
+            let a = linux_asks(v.get("storage").unwrap(), false);
             let l = |v: &[Ask]| v.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
             (l(&a.early), l(&a.late), a.boot_encrypted, a.no_root)
         };

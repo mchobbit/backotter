@@ -2221,6 +2221,35 @@ bko-holt doesn't pass `layouts_since` on.
 - Waits on RT9: the image round's check that rescue-bin and holt-bin go
   together ("The set and the images", above).
 
+## What open question 47 built
+
+2026-12-08, holt-json.md's open question 47 (approved 2026-12-08, the
+recommendation; db8ebd35): one passphrase typed at start-up prompts in
+two layouts.  holt-json.md, "What open question 47 built", has the
+whole of it.
+
+- `keyboard::moved_chars` (`app/keyboard.rs`): the characters of a
+  passphrase on other keys in two of the prompts' layouts, for the pairs
+  this stick knows: plain US against de, at or ch, from the main keys'
+  plain and Shift levels (`KEYS_US`, `KEYS_DE`, `KEYS_CH`).  Each once,
+  in Unicode's order.  Empty for any other pair.
+- `review::keys_differ`: in `passphrase`, after the length check and
+  before the key file is written, for a new passphrase only.  The
+  screen "Keys that differ at start-up" (`strings::keys_differ`,
+  `strings::moved_list`): < Type another > asks again with a notice
+  (`PASS_TYPE_ANOTHER`), < Keep this one > goes on.  Never refused.
+- Tested on czerny (Rust 1.85.1): cargo build without warnings, cargo
+  test 344 + 15 passed (`the_characters_that_move`,
+  `the_moved_characters_named`,
+  `a_passphrase_whose_keys_differ_is_warned_of`,
+  `a_passphrase_whose_keys_differ_may_be_kept` new; golden
+  `app-passphrase-keys-differ` new), abi/check.sh ok (54 facts, 10
+  symbols), pty-test.py, demo-test.py and app-test.py 0 failed,
+  holt_schema.py 610 checked, 0 problems.  No other screen golden
+  changed.
+- Waits on an image round: rescue-bin with it on the sticks, and
+  backups whose dump has `prompts` (a holt-bin release).
+
 ## What open question 34 built
 
 2026-12-08, holt-json.md's open question 34 (approved 2026-12-07, the

@@ -1109,7 +1109,58 @@ has already partitioned (see "Resume offer").
   in order (holt-json.md's open question 34).  When no start-up prompt
   asks it (a `noauto` container, a ZFS key loaded later), the line says
   it is typed later, in whichever layout is set then.
+- When a new passphrase is asked at prompts in different layouts and it
+  has characters on other keys in them, it is warned of, never refused
+  (below, "Keys that differ at start-up").
 - Back goes to the previous passphrase, then to Disks.
+
+### Keys that differ at start-up
+
+Shown after OK on a passphrase screen, when that passphrase is asked at
+start-up prompts in different layouts (holt-json.md's open question 47:
+GRUB's cryptodisk prompt in US, then the initramfs's German one) and
+some of its characters are on other keys in them.  Typed with the same
+keys at both prompts, it unlocks at one and not the other.
+
+```text
+ BackOtter rescue                                                    Passphrases
+
+
+
+
+
+  ┌────────────────────── Keys that differ at start-up ──────────────────────┐
+  │                                                                          │
+  │ lovelace asks for this passphrase at start-up in English (US), then in   │
+  │ German (de).  These characters in it are on other keys in one than in    │
+  │ the other: @ and Z.                                                      │
+  │                                                                          │
+  │ Typed with the same keys each time, it unlocks at one prompt and not at  │
+  │ the other.  Keep it only if you know where each is at every prompt.      │
+  │                                                                          │
+  │                  < Type another >    < Keep this one >                   │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+ Tab: buttons | Enter: press
+```
+
+- Focus starts on < Type another >: back to the passphrase screen, its
+  fields empty, with "Type another passphrase, or the same one again and
+  then Keep this one."  < Keep this one > takes it.  Esc does nothing
+  here.
+- Only the characters that move are named, each once, in Unicode's
+  order, at most 12; the passphrase itself is never shown.
+- Only the pairs this stick knows: US against German, Austrian and
+  Swiss (the start-up keyboard's "Y and Z are swapped" pairs).  Against
+  German, Y, Z and every symbol but `! $ % , .` move; against Swiss
+  German `!` and `$` too.  Any other pair: the passphrase line alone.
+- Not for an old passphrase (a kept header, a resume): it was typed at
+  those prompts before.
 
 ### The keyboard at start-up
 

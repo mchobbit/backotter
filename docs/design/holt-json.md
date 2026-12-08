@@ -3842,6 +3842,69 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
 
+### What open question 47 built
+
+Built 2026-12-08 (open question 47, approved 2026-12-08 by the user, the
+recommendation; db8ebd35 and "holt-json, rescue-tui, rescue-screens:
+open question 47 built").  bko-rescue only: the dump's `prompts` (open
+question 34) already lists a container twice when GRUB opens it and the
+initramfs asks again, each entry with its layout.  Nothing waits on the
+backup tool.
+
+- **The warning:** a new passphrase whose key is asked at start-up
+  prompts of different layouts (`At::Differ`) is checked when it is
+  typed, once the two fields match and its length is right.  If it has a
+  character on other keys in two of those layouts, a screen "Keys that
+  differ at start-up" names those characters and offers < Type another >
+  (the focus) or < Keep this one >.  Type another clears the fields and
+  says so.  Keep this one takes it.  It is never refused.  The
+  passphrase line stays as built.
+- **The pairs:** plain US against de, at or ch
+  (`keyboard::moved_chars`; the layouts `strings::layout_moves` names,
+  and a test keeps the two together).  Variants that move no key a US
+  character is on count as their base: de and at plain, `nodeadkeys`,
+  `deadacute`, `deadgraveacute`, `sundeadkeys`; ch plain,
+  `de_nodeadkeys`, `de_sundeadkeys`, `fr`, `fr_nodeadkeys`,
+  `fr_sundeadkeys`.  Any other pair (US against fr, de's `neo`, two
+  layouts neither of them US) gets no warning: the line alone.  With
+  three or more prompts, each known pair with US counts.
+- **What moves:** a character whose keys (the 49 main keys, plain or
+  Shift) differ between the two layouts, or that one of them can't type
+  with a key and Shift (AltGr's characters, dead keys, anything US
+  lacks, such as ä).  Against German that is Y, Z and every symbol but
+  `! $ % , .` and space.  Against Swiss German `!` and `$` move too.
+- **Privacy:** the passphrase is never shown, logged or kept.  Only the
+  characters that move are named, on the screen only, each once, in
+  Unicode's order (not the passphrase's), at most 12, then "and N more".
+  Bytes that aren't UTF-8 show as U+FFFD, a control or space-like
+  character by its code.  That screen text is an ordinary string, not
+  wiped as a `Secret` is.
+- **Defaults chosen** (each in one place): only a new passphrase is
+  checked, not an old one (a kept header, a resume: it was typed at
+  those prompts before) (`passphrase`, rescue/src/app/review.rs); the
+  focus on Type another, and Esc does nothing there (no Back on that
+  screen) (`keys_differ`, the same file); the characters' order and the
+  cap of 12 (`moved_list`, `MOVED_MAX`, rescue/src/app/strings.rs); the
+  variants taken as their base layout (`keys_of`,
+  rescue/src/app/keyboard.rs).
+- **Tests** (czerny, Rust 1.85.1): cargo build, no warnings; cargo test
+  --locked --offline 344 + 15 passed (`the_characters_that_move`,
+  `the_moved_characters_named`, `a_passphrase_whose_keys_differ_is_warned_of`
+  and `a_passphrase_whose_keys_differ_may_be_kept` new; golden
+  `app-passphrase-keys-differ` new, no other golden changed);
+  abi/check.sh ok (54 facts, 10 symbols); pty-test.py, demo-test.py and
+  app-test.py 0 failed; holt_schema.py 610 checked, 0 problems.
+  bko-holt is unchanged, so its gate wasn't run.
+- **Not run:** no guest, and not the A100, has GRUB's cryptodisk prompt
+  in US and a German initramfs, so nothing was typed at real prompts.
+- **Spec problems:** the warning is only as good as `prompts`.  Where
+  the initramfs has a key the dump can't see, the second entry is a
+  guess (the question's own text), and so is the warning.  Guix's GRUB
+  prompt isn't in `prompts` (open question 34), so Guix gets none.
+- **Waits for:** an image round (rescue-bin on the sticks) and backups
+  whose dump has `prompts` (a holt-bin release, as for open question
+  34).  Not the backup tool.
+
 ### What open question 44 built
 
 Built 2026-12-08 as far as it can be before the backup tool, in 10bee771
@@ -6184,7 +6247,10 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     Or rename only, as approved, and let a failed run's snapshot count
     as checked after the move.
 47. **One passphrase typed in two layouts** (from open question 34's
-    build, 2026-12-08; approved by the user 2026-12-08 as recommended).  A container GRUB opens
+    build, 2026-12-08; approved by the user 2026-12-08 as recommended;
+    built 2026-12-08, db8ebd35 and "holt-json, rescue-tui,
+    rescue-screens: open question 47 built": "What open question 47
+    built").  A container GRUB opens
     (`GRUB_ENABLE_CRYPTODISK=y`) is asked again by the initramfs unless
     the initramfs has a key for it: crypttab's key file, or since the
     review of open question 34 `cryptkey=` or `rd.luks.key=` on the

@@ -1172,6 +1172,39 @@ class Fs(unittest.TestCase):
         self.assertIn("DIFF symlink target: 1", out)
 
 
+class FsAllocation(unittest.TestCase):
+    """fsmeta.py's "allocation lost": a fully allocated file (a swap file)
+    restored sparse, not a source whose holes st_blocks hides behind its
+    extent-tree blocks (mx25's usr/lib/locale/locale-archive) restored with
+    them."""
+
+    def differences(self, b, a):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fsmeta", FSMETA)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m.differences({"f": b}, {"f": a})
+
+    SIZE = 74216944
+
+    def test_source_with_holes_restored_sparse(self):
+        b = meta("file", size=self.SIZE, blocks=145040, holes=True, hole_blocks=72)
+        a = meta("file", size=self.SIZE, blocks=145040 - 280 * 8, holes=True, hole_blocks=280)
+        self.assertEqual(self.differences(b, a), {})
+
+    def test_fully_allocated_source_restored_sparse(self):
+        b = meta("file", size=self.SIZE, blocks=145040, holes=False)
+        a = meta("file", size=self.SIZE, blocks=1000, holes=False)
+        self.assertEqual(self.differences(b, a), {"allocation lost": ["f"]})
+        a = meta("file", size=self.SIZE, blocks=1000, holes=True, hole_blocks=10)
+        self.assertEqual(self.differences(b, a), {"holes gained": ["f"], "allocation lost": ["f"]})
+
+    def test_not_on_zfs(self):
+        b = meta("file", size=self.SIZE, blocks=145040, holes=False)
+        a = meta("file", size=self.SIZE, blocks=1000, holes=False, zfs=True)
+        self.assertEqual(self.differences(b, a), {})
+
+
 
 def _have_zstd():
     try:

@@ -3842,6 +3842,78 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
 
+### What open question 44 built
+
+Built 2026-12-08 as far as it can be before the backup tool, in 10bee771
+(open question 44, approved 2026-12-08 by the user, the recommendation):
+
+- **bko-holt:** `stick_write` now tries, in order: the whole file beside
+  the machine's older copies; the whole file once only its
+  `system.prev.json` is gone (`Whole` with `remove_prev`, new); the
+  whole file once both are gone (`remove_old`); `body` beside them;
+  `body` once they are gone; then nothing (`RemoveOld`).  The new try
+  needs both copies: with one, removing it is `remove_old`.  It is not
+  tried for `body`, a few KiB.
+- **bko-holt:** `write_steps` for `remove_prev`: remove
+  `system.prev.json` and its `.sha256` (`WriteStep::RemovePrev`, new),
+  fsync the folder, then the usual steps: write `system.json.new` and
+  fsync it, rename `system.json` and its `.sha256` to prev, rename
+  `.new` into place, write the `.sha256`, fsync the folder.
+- **bko-holt:** `without_prev` is the room once the prev and its
+  `.sha256` are gone (their clusters free, `system.json` kept);
+  `room_check` takes it as it is.
+- **Defaults chosen** (each in `stick.rs`):
+  - The words for `remove_prev` (`whole_without_prev`): why the whole
+    file didn't fit beside both copies, then "So this machine's oldest
+    copy (system.prev.json) is removed from the stick first. Then the
+    whole system.json is written, and the old one becomes
+    system.prev.json: the stick keeps this machine's disk layout."
+  - The folder is fsynced after `RemovePrev`, before the new file is
+    written, as after `RemoveOld` (`write_steps`).
+  - `Whole` keeps two flags, `remove_old` and `remove_prev`, never both
+    true (`StickWrite`'s doc).
+- **What the crash test shows:** with `remove_prev`, the stick chooses
+  the old `system.json` from the start through the write of the new
+  file.  Only the two renames and the small `.sha256` come between, as
+  without it.  At the end the old `system.json` is `system.prev.json`,
+  with its `.sha256`.
+- **Tested:**
+  - `write_time_order`: the question's own case (1 MiB free, an old
+    system.json and a system.prev.json of 10 MiB each, a new one of 10
+    MiB) is `Whole` with `remove_prev`, with its words, its
+    `stick_room_short` and its seven steps.  The edge: with none free, a
+    10 MiB prev and its `.sha256` make exactly the room; a prev one
+    cluster smaller, or one without its `.sha256`, gives `remove_old`.
+    `body` that fits once only the prev is gone still removes both.
+    Over the same grid of 1000 rooms, every answer is the first of the
+    six that `room_check` takes; all six are met; every `remove_prev`
+    case would also have fit with both gone.
+  - `write_time_crash_safety`: a seventh answer, `remove_prev`, from the
+    question's room.  The stick still chooses the old file after
+    `RemovePrev`, half-way through `system.json.new` and after it; the
+    prev and its `.sha256` are gone; the old file and its `.sha256`
+    become the prev.
+  - `write_time_stick_write`: only the new field.
+  - With `remove_prev` turned off, `write_time_order` and
+    `write_time_crash_safety` fail.
+  - `cargo test --lib stick::` on the Mac: 35 passed.
+  - holt's gate on chopin (holt-test.sh from a private tree of HEAD
+    plus stick.rs, under `cmp-run.sh --reserve 2 4`, WEAR_TAG oq44:holt,
+    Rust 1.85.1): cargo test 1420 passed, 0 failed, 6 ignored (lib 1344
+    passed, 3 ignored); 123 golden plans of 108 dumps, 0 differ, 0
+    break an invariant; redact-corpus passed; redact-raw skipped (no raw
+    dumps).  The four `unused_qualifications` warnings are older ones,
+    none in this change.
+- **Waits on the backup tool:** calling `stick_write` and doing
+  `write_steps` on the mounted partition, `RemovePrev` included.
+- **Waits on a release round:** nothing on the images: bko-holt on a
+  stick only reads.  The holt-bin set gets it at its next build.
+- **backup-store.md** (approved 2026-12-07) doesn't touch this: the
+  config partition's `backotter/machines/<install-id>/` keeps its two
+  copies.
+- **Spec problems:** none found.  Not run: a real stick, clippy beyond
+  the pedantic lints on `stick.rs` (none new).
+
 ### What open question 34 built
 
 Built 2026-12-08 (open question 34, approved 2026-12-07 by the user, the
@@ -6052,7 +6124,9 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     on after a reboot: they Start again.
 
 44. **Only `system.prev.json` first** (from open question 24's build,
-    2026-12-07; approved by the user 2026-12-08 as recommended).  When the whole file doesn't fit beside the
+    2026-12-07; approved by the user 2026-12-08 as recommended; built
+    2026-12-08 as far as it can be before the backup tool, 10bee771: "What
+    open question 44 built").  When the whole file doesn't fit beside the
     machine's older copies, `stick_write` removes both before writing
     it.  Often removing only `system.prev.json` (and its `.sha256`)
     would do: the new file is then written while the old `system.json`

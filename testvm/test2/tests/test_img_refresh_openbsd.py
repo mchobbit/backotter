@@ -70,6 +70,36 @@ STUBS = {
 }
 
 
+def kernel(boot_call=False):
+    """A /bsd for the refresh's reads, in small: an amd64 ELF64 whose .text holds sr_attach and
+    sr_boot_assembly, its symbol table naming each once, and uname's version string.  sr_attach makes
+    the call to sr_boot_assembly (a rel32 call, e8) only with BOOT_CALL, as a parent built before
+    ro-boot-other.md's OpenBSD plan does; without it, the 5-byte NOP build.sh writes in its place."""
+    addr = 0xffffffff81001000
+    call = b"\xe8" + struct.pack("<i", 0x40 - (0x10 + 5)) if boot_call else b"\x0f\x1f\x44\x00\x00"
+    text = (b"\x55\x48\x89\xe5" + bytes(12) + call + b"\x5d\xc3").ljust(0x40, b"\xcc") + b"\x55\x5d\xc3"
+    strtab = b"\0sr_attach\0sr_boot_assembly\0"
+    shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    sym = bytes(24) + b"".join(struct.pack("<IBBHQQ", name, 0x12, 0, 1, addr + value, size)
+                               for name, value, size in ((1, 0, 0x40), (11, 0x40, 3)))
+    data = b"\0OpenBSD 8.0 (GENERIC.MP) #84: Mon Nov  9 2026\n\0"
+    off_text = 64
+    off_sym = off_text + len(text) + 5
+    off_str = off_sym + len(sym)
+    off_shstr = off_str + len(strtab)
+    off_data = off_shstr + len(shstr)
+    shoff = (off_data + len(data) + 7) // 8 * 8
+    sh = [bytes(64)]
+    for name, typ, flags, a, off, size, link, align, ent in (
+            (1, 1, 6, addr, off_text, len(text), 0, 16, 0), (7, 2, 0, 0, off_sym, len(sym), 3, 8, 24),
+            (15, 3, 0, 0, off_str, len(strtab), 0, 1, 0), (23, 3, 0, 0, off_shstr, len(shstr), 0, 1, 0)):
+        sh.append(struct.pack("<IIQQQQIIQQ", name, typ, flags, a, off, size, link, 0, align, ent))
+    hdr = (b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, addr, 0, shoff, 0, 64, 56, 0,
+                                                                64, len(sh), 4))
+    body = hdr + text.ljust(off_sym - off_text, b"\0") + sym + strtab + shstr + data
+    return body.ljust(shoff, b"\0") + b"".join(sh)
+
+
 class Build(unittest.TestCase):
     def setUp(self):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-i4o-"))
@@ -79,7 +109,9 @@ class Build(unittest.TestCase):
         for n, s in STUBS.items():
             wr(os.path.join(self.bin, n), s, 0o755)
         r = os.path.join(self.fake, "root")
-        wr(os.path.join(r, "bsd"), "\0\0OpenBSD 8.0 (GENERIC.MP) #84: Mon Nov  9 2026\n\0")
+        os.makedirs(r)
+        with open(os.path.join(r, "bsd"), "wb") as f:
+            f.write(kernel())
         wr(os.path.join(r, "etc", "fstab"), f"{OLD}.a / ffs ro 0 0\n")
         wr(os.path.join(r, "usr", "local", "bin", "restic-bko"), "old restic\n", 0o755)
         wr(os.path.join(r, "usr", "local", "bin", "rustic-bko"), "old rustic\n", 0o755)
@@ -102,6 +134,8 @@ class Build(unittest.TestCase):
     def run_(self, cmd, **env):
         e = dict(os.environ, FAKE=self.fake, PATH=self.bin + ":" + os.environ["PATH"], FREE="", FSCK_BAD="",
                  LABEL_DRIFT="")
+        # The kernel is read as bytes (tr over its string table): byte-wise tools, as OpenBSD's are.
+        e["LC_ALL"] = "C"
         e.update(env)
         return subprocess.run(["sh", "in/build.sh", cmd], cwd=self.d, env=e, capture_output=True, text=True)
 
@@ -135,6 +169,7 @@ class Build(unittest.TestCase):
         self.assertEqual(os.stat(self.root("usr", "local", "bin", "restic-bko")).st_ino, restic_ino)
         self.assertFalse(os.path.exists(self.root("usr", "local", "bin", "rustic-bko")))   # the set has none
         self.assertIn('"image_id": "new"', rd(self.root(".disk", "backotter.json")))
+        self.assertIn("kernel: sr_attach makes no call to sr_boot_assembly", r.stdout)
         self.assertIn(f"disklabel: DUID {OLD} -> {new}, the rest as it was", r.stdout)
         log = rd(os.path.join(self.fake, "log")).splitlines()
         # fsck before the mount and after the label; the label written with the root unmounted.
@@ -171,6 +206,15 @@ class Build(unittest.TestCase):
         r = self.run_("refresh")
         self.assertEqual(r.returncode, 1)
         self.assertIn("its marker says '8.0 GENERIC.MP#85'", r.stderr)
+        self.assertEqual(self.duid(), OLD)
+
+    def test_a_parent_whose_kernel_still_assembles_softraid_is_refused(self):
+        with open(self.root("bsd"), "wb") as f:
+            f.write(kernel(boot_call=True))
+        r = self.run_("refresh")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the parent's /bsd still calls sr_boot_assembly from sr_attach: build it in full", r.stderr)
+        self.assertEqual(rd(self.root("usr", "local", "bin", "restic-bko")), "old restic\n")
         self.assertEqual(self.duid(), OLD)
 
     def test_an_fstab_not_by_the_labels_duid_is_refused(self):

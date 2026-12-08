@@ -1730,8 +1730,12 @@ class TestFsrtInGuest(unittest.TestCase):
     file system's run finds the root's room again.  ubuntu26-zfs on Choubox
     (t2s-20261204T0706-0abd): zfs-ds ran past vm_ssh's T=420, which only cut
     the ssh; fs_roundtrip.py ran on in the guest, its repositories stayed, and
-    zfs, ext4, real.sh and the non-root run all ended on a full rpool."""
-    GUESTS = ("ubuntu26-zfs",)
+    zfs, ext4, real.sh and the non-root run all ended on a full rpool.
+    debian13-zfs on a loaded Chopin (t2s-20261208T0552-6a22, 3.17 GiB swapped
+    out in 10 min): zfs ran past T=420 (passes take 250-280 s), went on in the
+    guest, and ext4, run beside it, timed out too.  ubuntu24 and
+    debian13-zfs-arm64 have the same loop."""
+    GUESTS = ("ubuntu26-zfs", "debian13-zfs", "debian13-zfs-arm64", "ubuntu24")
 
     def test_stopped_in_the_guest_and_cleared(self):
         import re

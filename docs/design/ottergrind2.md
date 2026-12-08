@@ -1,11 +1,12 @@
 # Spec: OtterGrind2, a find-and-fix loop that grinds for obscure bugs
 
-Status: **DRAFT 2026-12-08, rev 4**: after three adversarial reviews and
-the user's decisions of 2026-12-08 (no fork work; the fault guest is
-debian13-stack; `og2/<YYYYMMDD>` branches on Bigfoot; the `[bb]` checks
-kept; fork items handed off by a prompt the user pastes). For the user's
-remaining decisions (§13) and open items (§14). Approving this spec also
-approves what §12 lists under "Covered by the approval". Nothing built, no
+Status: **APPROVED by the user 2026-12-08, rev 4**: after three adversarial
+reviews and the user's decisions of 2026-12-08 (no fork work; the fault
+guest is debian13-stack; `og2/<YYYYMMDD>` branches on Bigfoot; the `[bb]`
+checks kept; fork items handed off by a prompt the user pastes). The
+approval covers the decisions in §13 as recommended and what §12 lists
+under "Covered by the approval"; §14's open items are checks made during
+the build, none needing the user. Nothing built, no
 host touched (OtterGrind1 holds the farm); facts come from the tree and the
 controller's host facts; *unverified* ones get a check in OG2-1.
 

@@ -390,11 +390,14 @@ chosen (restic or borg).
   the repository password was typed at set-up (`{"layout": L, "variant":
   V}` in XKB's names, or `"ssh"`), from a set-up hook that isn't built
   (rescue-screens.md's open question 12), null until then.  It runs
-  `dump` without `--keyboard-desktop` until holt-json.md's open question
-  33 is answered.  Each section stays under 16 KiB (bko-holt's
-  `SECTION_MAX`).  The dump keeps them well under it (`desktop` at most 16
-  lists of 8 layouts, each value in `why` at most 64 bytes; the review of
-  RT10l); should one still be bigger, the tool leaves that section out of
+  `dump --keyboard-desktop` at every backup (holt-json.md's open question
+  33, answered 2026-12-07: always; not built yet).  `keyboard.prompts`
+  (which start-up prompt asks for which container's passphrase, in which
+  layout; open question 34, built 2026-12-08) comes with the section as
+  it is: the tool adds nothing to it.  Each section stays under 16 KiB
+  (bko-holt's `SECTION_MAX`).  The dump keeps them well under it
+  (`desktop` at most 16 lists of 8 layouts, `prompts` at most 32 entries,
+  each value in `why` at most 64 bytes; the review of RT10l); should one still be bigger, the tool leaves that section out of
   system.json: one of system.json's own over the limit makes the
   machine's row unreadable.  Until the tool writes them, `stick --json`
   passes on the sections in `layout` (built at RT10l: a machine whose

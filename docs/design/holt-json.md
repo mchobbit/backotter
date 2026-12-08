@@ -1830,7 +1830,9 @@ in XKB's names, so bko-rescue needn't map `native` itself ("What RT10l
 built").  Since the review of RT10l each Linux container is placed:
 `where` `system` for one the running system opens after switch-root, and
 no layout when two prompts take different ones (open question 34; "What
-the review of RT10l changed").
+the review of RT10l changed").  Since open question 34 `prompts`, beside
+`boot_prompt`, says which prompt asks for which container's passphrase,
+in which layout ("What open question 34 built").
 
 ### `time`
 
@@ -2004,7 +2006,7 @@ once.
 | A much bigger disk: grow | grow to fill | `--fit SRC=fill`, `sizes[].grow` | RT10n |
 | With a fix: a little smaller | the new sizes, another disk growing too | second plan's `fit`, note `fit_grow_elsewhere`; per disk with `--fit` | RT10d, RT10n |
 | 6. Passphrases | groups, shared names, kept header, temporary keys, limits | plan `keys`, `tokens`; `key_needed` | RT10c |
-| The keyboard at start-up | the boot prompt's layout | dump `keyboard.boot_prompt` | RT10l |
+| The keyboard at start-up | the boot prompt's layout, per passphrase | dump `keyboard.prompts`, else `keyboard.boot_prompt` | RT10l; open question 34 |
 | 7. Resume offer | whether Go on is safe and why not, what's open, the copy marks | status `resume`, `targets`, `temporary_keys`, `open`, `marks`; the `open` stage | RT10e, RT10o |
 | 8. Review | source, this computer, the ERASED list, changes, problems; the run bound to what was reviewed | plan `source`, `here`, `disks[].target.will_erase`/`writes`, `fit`, `notes`, `problems`, `plan_sha256` (`--expect-plan`) | RT10c |
 | Commands | the text plan | plan `text` | RT10c |
@@ -3839,6 +3841,78 @@ Built 2026-11-26 as far as it can be before the backup tool (open question
   copies before the whole file without them.  Then the stick gets no
   layout though the whole file would fit, only to keep a
   system.prev.json nothing reads.  New: open question 24.
+
+### What open question 34 built
+
+Built 2026-12-08 (open question 34, approved 2026-12-07 by the user, the
+recommendation; 3f96935f, 6072e989 and "holt-json, rescue-tui,
+rescue-screens, holt: open question 34 built").  Nothing in it waits on
+the backup tool: it writes the dump as it is.
+
+- **The dump (`src/keyboard.rs`):** `keyboard.prompts`, beside
+  `boot_prompt`: one entry for each container at each prompt that asks
+  its passphrase, `{kind, name, uuid, device, where, xkb}`.  `kind` is
+  the plan key's (`luks`, `zfs`, `geli`, `softraid`).  `name`: the
+  dm-crypt or crypttab name, the ZFS encryption root, Ubuntu's keystore
+  as `keystore-POOL`, the GELI provider's device, the softraid volume.
+  `uuid`: LUKS's (`dm.luks_uuid`, else the device's content, else
+  crypttab's `UUID=`), the softraid volume's DUID.  `device`: what it
+  sits on.  `where` and `xkb` as in `boot_prompt`.  In order: GRUB's,
+  the initramfs's, the running system's.  A container GRUB opens and the
+  initramfs asks again (no key file in crypttab) is there twice.  Schema
+  still 1.
+- **Every platform:** Linux from `linux_asks`, whose asks now carry their
+  container.  FreeBSD: each GELI provider a passphrase unlocks (loader,
+  US).  OpenBSD: each softraid CRYPTO or RAID1C volume not on a key disk
+  (boot, US).  NetBSD, DragonFly, illumos and Haiku: an empty list.  Null
+  only when the dump names no / (the old rule places nothing).
+- **Limits:** at most 32 entries, with a note when cut (`PROMPTS_MAX`).
+  A name, UUID or device that isn't one printable word of at most 64
+  bytes is null.  An entry names nothing `storage` doesn't, so open
+  question 33's rule (no user names) holds; the redactor treats its
+  `uuid` as every other.
+- **`boot_prompt`** is unchanged, for older sticks: two prompts in
+  different layouts still give it no layout.  Its note now says
+  `prompts` tells which takes which.
+- **bko-rescue:** the start-up keyboard is offered before each
+  passphrase, once for each key, from that key's entries (by its kind,
+  and a `name` in its `names` or a `device` in its `devices`).  One
+  layout: offered as before.  Different layouts for one passphrase
+  (GRUB's US, then the initramfs's German; or a group whose containers
+  are asked at different prompts): no offer, and the passphrase line
+  names them in order.  rescue-tui.md, "What open question 34 built".
+- **Defaults chosen** (each in one place): a key no entry names, and a
+  dump without `prompts`, take `boot_prompt`'s one answer
+  (`keyboard::key_prompt`, rescue/src/app/keyboard.rs); one passphrase at
+  prompts of different layouts gets the line, not an offer
+  (`kb_start_differs`, rescue/src/app/strings.rs; open question 47); with
+  more than one passphrase the offer names what it opens, by its mount
+  points, else its containers (`passphrase_for`, the same file).
+- **Tests:** bko-holt: `prompts_say_which_takes_which` and
+  `bsd_prompts_list_and_cap` (new); the dump-sections goldens re-blessed
+  (each gains `prompts`; FreeBSD's and OpenBSD's fixtures now name their
+  provider and volume, the LUKS ones a UUID), `linux-two-prompts` new;
+  the two arm64 corpus dumps re-blessed (`"prompts": []` added, nothing
+  else), and so their plan documents' layout `sha256`.  The largest
+  section (32 entries of 64-byte names beside the most desktop lists)
+  stays under 16 KiB.  The gate on Chopin (testvm/test2/gate/holt-test.sh,
+  from HEAD with these files): cargo test 1419 passed, 0 failed (3
+  ignored); golden plans: 123 plans of 108 dumps, 0 differ, 0 break an
+  invariant; redact-corpus 2 passed.  holt_schema.py checks
+  `prompts` (588 checked, 0 problems over the fixtures and scenarios;
+  a bad `where` fails).  judge.py needs nothing new: every field is the
+  same in the restored machine's dump (UUIDs and device names are kept).
+- **HoltTest1:** not run.  No guest has two prompts in different
+  layouts: in the corpus each container is asked at one prompt the dump
+  sees (guix15-luks's GRUB prompt it doesn't see; below).
+- **Spec problems:** FreeBSD's loader asks only for providers with
+  GELIBOOT; others are attached later by rc.d/geli.  `prompts` lists
+  them all as the loader's (US), as `boot_prompt` did.  *Check* their
+  layout at a later FreeBSD round.  Guix opens / from GRUB with no
+  /etc/default/grub, so `prompts` misses GRUB's prompt there (as
+  `boot_prompt` did).
+- **Waits for:** a holt-bin release round (backups whose dump has
+  `prompts`) and an image round (rescue-bin and holt-bin on the sticks).
 
 ### What open question 32 built
 
@@ -5814,7 +5888,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     offer's second line works for every machine, and a German desktop
     over a US console is caught.
 34. **Two start-up prompts in different layouts** (from the review of
-    RT10l, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; not built yet).  One `boot_prompt` per machine can't say
+    RT10l, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-08, 3f96935f and 6072e989: "What open question 34 built").  One `boot_prompt` per machine can't say
     which passphrase takes which layout.  Debian with LUKS / (the
     initramfs asks, US with `KEYMAP=n`) and LUKS /home in crypttab
     (systemd-cryptsetup asks, in German) is one such machine.  Today the
@@ -5994,3 +6068,20 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     migration case gains a failed newest and a folder with no ID.
     Or rename only, as approved, and let a failed run's snapshot count
     as checked after the move.
+47. **One passphrase typed in two layouts** (from open question 34's
+    build, 2026-12-08; open).  A container GRUB opens
+    (`GRUB_ENABLE_CRYPTODISK=y`) is asked again by the initramfs unless
+    crypttab gives it a key file (Arch's `cryptdevice=`).  GRUB's prompt
+    is US unless grub.cfg loads a keymap for `at_keyboard`; the initramfs
+    may load German.  A group of containers that shares one passphrase
+    (keyctl) can be asked at prompts in different layouts too.  Take a
+    German Arch with LUKS / inside /boot's container and the `keymap`
+    hook: `prompts` gives GRUB us, then the initramfs de.  bko-rescue now
+    offers no layout there; the passphrase line says it is asked in
+    English (US), then in German (de).  A passphrase with a Y, a Z or most
+    symbols then opens the disk at one prompt and not the other.
+    *Recommended:* keep the line, and when the passphrase is typed, warn
+    (not refuse) if it has a character whose key differs between the two
+    layouts, for the pairs the stick knows (US against de, at, ch: the
+    `layout_moves` table), naming the characters; about 0.5 d.  Or keep
+    it as built: the line alone.

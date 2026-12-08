@@ -1443,8 +1443,9 @@ holt_schema.py over the scenarios.  No holt change.
   layout's section over 16 KiB is passed as null, the machine still
   choosable, since the review of RT10l); a
   machine whose backup has none gets no offer, and the password screen
-  says the backup doesn't say.  The keyboard at start-up reads
-  `boot_prompt.xkb`, the prompt's layout in XKB's names, first.
+  says the backup doesn't say.  The keyboard at start-up reads each
+  passphrase's entries in `prompts` (holt-json.md's open question 34),
+  else `boot_prompt.xkb`, the prompt's layout in XKB's names, first.
   `at_setup` isn't read: it is null until the backup tool's set-up hook
   (rescue-screens.md's open question 12).  Linux
   changes the layout with `ckbcomp | loadkeys` (by a file in the
@@ -1579,7 +1580,9 @@ mount that refuses every mount).
     before RT10l) the Passphrases line says it isn't known.  `where`
     `system` (a container the running system opens after switch-root,
     since the review of RT10l) gives the console's map in its `xkb`.  Its screen has a <
-    Back > so Esc is Back, as the mock's text says.
+    Back > so Esc is Back, as the mock's text says.  Since open question
+    34 (below, "What open question 34 built") it is offered before each
+    passphrase, from that passphrase's entries in `prompts`.
   - Resume (J14 interim): `status --json` with the map after Disks (a
     resume's passphrase is asked once) and again with the keys; shown
     when this session's records show work (`recorded`, `partitioned`,
@@ -2217,6 +2220,39 @@ bko-holt doesn't pass `layouts_since` on.
   No screen golden changed.
 - Waits on RT9: the image round's check that rescue-bin and holt-bin go
   together ("The set and the images", above).
+
+## What open question 34 built
+
+2026-12-08, holt-json.md's open question 34 (approved 2026-12-07, the
+recommendation; bko-holt's half 3f96935f, this half 6072e989): two
+start-up prompts in different layouts.
+
+- `keyboard::key_prompt` (`app/keyboard.rs`): a plan key's layout at
+  start-up from the dump's `keyboard.prompts`: the entries of its kind (a
+  kept header's is `luks`) whose `name` is one of the key's `names` or
+  whose `device` is one of its `devices` (`plan::Key` reads `devices`
+  now).  `At::Layout` when they agree, `At::Differ` (in the prompts'
+  order) when they don't, `At::Unknown` when one has no layout.  No
+  entry, or no `prompts` (a dump before it), gives `boot_prompt`'s one
+  answer, as before.
+- The offer (`boot_keyboard` in `review.rs`) moved from `after_disks`
+  into `passphrase`: before each passphrase, once for each key
+  (`App::boot_offered` is the plan groups now, cleared as before).  Back
+  from it goes to the step before, as before.  With more than one
+  passphrase its text names what this one opens
+  (`strings::passphrase_for`: "the passphrase for /srv").  `At::Differ`
+  is never offered; the passphrase line says it
+  (`strings::kb_start_differs`).
+- Tested on czerny (Rust 1.85.1): cargo build without warnings, cargo
+  test 338 + 15 passed (`each_key_from_the_prompts`,
+  `each_passphrase_gets_its_own_prompts_layout`,
+  `one_passphrase_at_two_layouts_is_said_not_offered` new; golden
+  `app-boot-keyboard-second` new), abi/check.sh ok (54 facts, 10
+  symbols), pty-test.py, demo-test.py and app-test.py 0 failed,
+  holt_schema.py 575 checked, 0 problems.  No other screen golden
+  changed.
+- Waits on an image round: rescue-bin and holt-bin with it on the
+  sticks, and backups whose dump has `prompts` (a holt-bin release).
 
 ## What the staging root changed
 

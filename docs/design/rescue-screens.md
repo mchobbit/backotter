@@ -1104,13 +1104,20 @@ has already partitioned (see "Resume offer").
   lovelace's start-up prompt uses (below).  When the dump doesn't know
   that prompt's layout, the line says so: "Which layout lovelace's
   start-up prompt uses isn't known; plain letters and digits are the
-  safest".
+  safest".  When one passphrase is asked at two prompts in different
+  layouts (GRUB's US, then the initramfs's German), the line names both
+  in order (holt-json.md's open question 34).
 - Back goes to the previous passphrase, then to Disks.
 
 ### The keyboard at start-up
 
-Shown once, before the first passphrase screen, when the layout set now
-isn't the one the machine's start-up prompt uses.  The passphrase typed
+Shown before a passphrase screen, once for each passphrase, when the
+layout set now isn't the one the machine's start-up prompt takes that
+passphrase in (holt-json.md's open question 34: two prompts may take
+two layouts, the initramfs's US for / and the running system's German
+for /home).  With more than one passphrase the text names what this one
+opens: "When lovelace starts, it asks for the passphrase for /srv with
+the keyboard acting as German (de)."  The passphrase typed
 here is typed again at every start, at that prompt, so what matters is
 that the same keys give the same characters there.
 
@@ -1144,8 +1151,10 @@ that the same keys give the same characters there.
 - Focus starts on < Switch to English (US) >, the choice that makes the
   start-up prompt take what is typed here.  Esc is Back (to Disks), not
   Keep, since keeping is the choice that can lock the disks.
-- Fed by `keyboard.boot_prompt`: where the passphrase is typed at start
-  and with which map.  lovelace is Debian: initramfs-tools loads the
+- Fed by `keyboard.prompts` (open question 34): the entries of this
+  passphrase's containers, by name or device, give where it is typed at
+  start and with which map; a dump without `prompts`, or one that names
+  none of them, by `keyboard.boot_prompt`, the machine's one answer.  lovelace is Debian: initramfs-tools loads the
   console map only with `KEYMAP=y` in `initramfs.conf` (initramfs.conf(5)),
   and it has the default, `n`, so the prompt is US (`us_fallback`).  On a
   system whose prompt loads the map (dracut's i18n module, mkinitcpio's
@@ -1154,8 +1163,9 @@ that the same keys give the same characters there.
   (GELI), OpenBSD's boot (softraid) and GRUB's own prompt without a GRUB
   keymap (Manjaro's LUKS1) are always US.
 - Not shown when the layouts already agree, when the dump doesn't know the
-  prompt's layout (the Passphrases line says so instead), over ssh or
-  serial, or on Haiku.
+  prompt's layout or the passphrase is asked at prompts of different
+  layouts (the Passphrases line says so instead), over ssh or serial, or
+  on Haiku.
 - The same holds for an old passphrase typed here (a kept header, a
   resume): it was set up at that prompt.
 - The layout stays as chosen afterwards.  Review's serial fields show
@@ -2220,6 +2230,10 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
                      "native": null, "us_fallback": true,
                      "why": "initramfs.conf KEYMAP=n (vda3_crypt)",
                      "xkb": {"layout": "us", "variant": null}},
+     "prompts": [{"kind": "luks", "name": "vda3_crypt",
+                  "uuid": "6c1e…", "device": "vda3",
+                  "where": "initramfs",
+                  "xkb": {"layout": "us", "variant": null}}],
      "xkb": {"source": "/etc/default/keyboard", "model": "pc105",
              "layout": "de", "variant": "nodeadkeys", "options": null},
      "desktop": [{"source": "kxkbrc", "layouts": [
@@ -2243,7 +2257,11 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      is loaded there, and `xkb`, the prompt's layout in XKB's names.
      `system`: a container the running system opens after switch-root,
      with the console's map.  Two prompts in different layouts give no
-     layout (holt-json.md's open question 34).
+     layout here.
+   - `prompts`: each container at each prompt that asks its passphrase
+     (holt-json.md's open question 34, built 2026-12-08): `kind` (the
+     plan key's), `name`, `uuid`, `device`, `where`, `xkb`.  bko-rescue
+     finds a passphrase's layout there by its containers.
    - `xkb`: the system default; `desktop`: the users' own layouts, in
      order, deduplicated and with no user names (`system.json` is readable
      before the password, `stick-config.md`).  A `/home` that isn't

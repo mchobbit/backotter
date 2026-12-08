@@ -1384,6 +1384,68 @@ class TestInGuest(unittest.TestCase):
         rc, out, calls, after, cfg = self.run_kho(grub=False)
         self.assertEqual((rc, out, calls, cfg), (4, [self.KHO_PBT, self.KHO_REBOOT], ["proxmox-boot-tool refresh"], False))
 
+    APT_JOBS_BLOCK = r"^( *)if \[ -d /run/systemd/system \]; then\n\1    systemctl mask --runtime --now packagekit\.service.*?\n\1fi\n"
+
+    def run_apt_jobs(self, states):
+        """Linux.apt's block that holds the guest's own apt jobs, with systemctl and sleep
+        stand-ins: STATES are what `systemctl is-active apt-daily.service
+        apt-daily-upgrade.service` prints at each ask (the last one again after them).
+        Returns (stdout, systemctl's calls, sleeps)."""
+        m = re.search(self.APT_JOBS_BLOCK, self.sections()["Linux.apt"], re.M | re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "run/systemd/system").mkdir(parents=True)
+            Path(d, "states").write_text("".join(s.replace(" ", "\\n") + "\n" for s in states))
+            block = textwrap.dedent(m[0]).replace("/run/systemd/system", d + "/run/systemd/system")
+            script = textwrap.dedent(f"""\
+                say() {{ echo "in-guest: $*"; }}
+                has() {{ return 1; }}
+                sleep() {{ echo "$*" >>{d}/sleeps; }}
+                systemctl() {{
+                    echo "$*" >>{d}/calls
+                    case "$1" in
+                    is-active)
+                        s=$(head -n 1 {d}/states)
+                        [ "$(wc -l <{d}/states)" -gt 1 ] && sed -i 1d {d}/states
+                        printf "$s\\n"
+                        case $s in active*) return 0 ;; *) return 3 ;; esac ;;
+                    esac
+                }}
+                """) + block
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            read = lambda f: Path(d, f).read_text().splitlines() if Path(d, f).exists() else []
+            return r.stdout.splitlines(), read("calls"), read("sleeps")
+
+    def test_apt_jobs_running_are_waited_for_not_killed(self):
+        """A boot's apt-daily.service (a oneshot the timer's catch-up starts at boot) that
+        systemctl stop kills fails "with result 'signal'" (Main process exited,
+        code=killed, status=15/TERM) in the guest's journal: ubuntu24-luks, GuestTest2
+        t2v-20261208T0611-2f86, killed the second in-guest.sh started.  So the timers are
+        stopped first, a run they started is waited for (5 s apart, 15 min at most), and
+        only then are the services stopped: a no-op once they ended, or a queued start
+        cancelled.  Nothing is printed and no step is taken."""
+        timers = "stop apt-daily.timer apt-daily-upgrade.timer"
+        ask = "is-active apt-daily.service apt-daily-upgrade.service"
+        services = "stop apt-daily.service apt-daily-upgrade.service"
+        mask = "mask --runtime --now packagekit.service"
+        # nothing running: no wait
+        self.assertEqual(self.run_apt_jobs(["inactive inactive"]), ([], [mask, timers, ask, services], []))
+        self.assertEqual(self.run_apt_jobs(["failed inactive"]), ([], [mask, timers, ask, services], []))
+        # apt-daily running (a oneshot is "activating" while it runs), then apt-daily-upgrade
+        # after it (After=apt-daily.service): waited out, the services stopped only then
+        out, calls, sleeps = self.run_apt_jobs(["activating inactive", "activating inactive",
+                                                "inactive activating", "deactivating inactive",
+                                                "inactive inactive"])
+        self.assertEqual((out, calls, sleeps), ([], [mask, timers] + [ask] * 5 + [services], ["5"] * 4))
+        # one still running after 15 min: stopped as before
+        out, calls, sleeps = self.run_apt_jobs(["inactive active"])
+        self.assertEqual((out, calls[:2], calls[-1], sleeps), ([], [mask, timers], services, ["5"] * 180))
+        self.assertEqual(calls.count(ask), 180)
+        apt = re.search(self.APT_JOBS_BLOCK, self.sections()["Linux.apt"], re.M | re.S)[0]
+        self.assertNotRegex(apt, r"\bstep ")
+        self.assertNotRegex(apt, r"systemctl stop [^\n]*timer[^\n]*\.service")
+
     WATCHDOG_BLOCK = r"^( *)if \[ -d /run/systemd/system \] && \[ -x /usr/sbin/watchdog-mux \].*?\n\1fi\n"
 
     def run_watchdog(self, mux=True, active=True, client=False, states=("inactive",), systemd=True):

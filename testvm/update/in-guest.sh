@@ -1011,8 +1011,21 @@ Linux)
             if has pop-system-updater || has pop-upgrade; then
                 systemctl mask --runtime --now com.system76.SystemUpdater.service pop-upgrade.service >/dev/null 2>&1
             fi
-            systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service \
-                >/dev/null 2>&1
+            # apt's timers first; a run they already started is left to end,
+            # 15 min at most: both services are oneshots, and one stop kills
+            # fails "with result 'signal'" in the guest's journal (apt-daily,
+            # the timer's catch-up at boot, killed the second this script
+            # started: ubuntu24-luks, GuestTest2 t2v-20261208T0611-2f86).  A
+            # oneshot is "activating" while it runs.  Then the services are
+            # stopped: a no-op once they ended (a queued start is cancelled),
+            # and as before for one still running.
+            systemctl stop apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+            w=0
+            while [ $w -lt 900 ] && systemctl is-active apt-daily.service apt-daily-upgrade.service 2>/dev/null |
+                grep -qxE 'active|activating|deactivating|reloading'; do
+                sleep 5; w=$((w + 5))
+            done
+            systemctl stop apt-daily.service apt-daily-upgrade.service >/dev/null 2>&1
         fi
         # Pop!_OS: systemd-boot's menu has kernelstub's two entries, the
         # newest kernel (Pop_OS-current) and the one before (Pop_OS-oldkern),

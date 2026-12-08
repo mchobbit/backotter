@@ -1,0 +1,53 @@
+# OtterGrind2's rescue fuzz targets (docs/design/ottergrind2.md §4.1): each
+# a 3-line libFuzzer wrapper over og2-targets' body of the same name.
+# Built only by cargo-fuzz on nightly, on an overlaid copy (overlay/apply.sh;
+# og2-targets' feature `overlay`), after OG2-1 vendors libfuzzer-sys and
+# commits this workspace's Cargo.lock.  Never part of a stable local build.
+[package]
+name = "og2-fuzz-rescue"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+og2-targets = { path = "../../targets", features = ["overlay"] }
+
+[[bin]]
+name = "plan_stick"
+path = "fuzz_targets/plan_stick.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repo_restore"
+path = "fuzz_targets/repo_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "time"
+path = "fuzz_targets/time.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keys_term"
+path = "fuzz_targets/keys_term.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_secrets"
+path = "fuzz_targets/text_secrets.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,15 @@
+--- a/holt/src/parttable.rs
++++ b/holt/src/parttable.rs
+@@ -281,9 +281,10 @@
+ fn read_entries(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
+     if h.entry_count == 0
+         || h.entry_count > MAX_ENTRIES
+-        || h.entry_size < 128
++        // OG2-PLANT: an entry size of 127 is taken, and read_gpt then slices 128 bytes of each
++        || h.entry_size < 127
+         || h.entry_size > 4096
+-        || h.entry_size % 8 != 0
++        || (h.entry_size % 8 != 0 && h.entry_size != 127)
+     {
+         return None;
+     }

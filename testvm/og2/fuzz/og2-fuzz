@@ -1,0 +1,153 @@
+#!/bin/sh
+# OtterGrind2's S1 job runner (docs/design/ottergrind2.md §4.1, §5): cargo
+# fuzz over this workspace, with the job's dirs, -max_len, the known-panic
+# hook's env, and the fork fallback.  Runs in an OVERLAID copy (og2-wt, a
+# plant copy: overlay/apply.sh), never in the repo; refuses otherwise.
+# Needs OG2-1's nightly and vendored libfuzzer-sys; `seeds` and `replay`
+# need only stable (og2-replay).
+#
+#   og2-fuzz build [holt|rescue]
+#   og2-fuzz run TARGET JOB [SECONDS] [-- LIBFUZZER-ARGS...]
+#       JOB/corpus (merged corpus copy, grows), JOB/artifacts/ (crashes),
+#       JOB/known-hits.tsv and JOB/known/ (the hook's), JOB/weak.tsv,
+#       JOB/tmp (scratch device files), JOB/fuzz.log; SECONDS default 3600.
+#       OG2_FORK=N: -fork=N -ignore_crashes=1 (if the hook cannot stack:
+#       crashes deduplicated by SIG afterwards, `og2-replay sig`)
+#   og2-fuzz cmin TARGET CORPUS [MERGED]
+#       cargo fuzz cmin of CORPUS in place; with MERGED: CORPUS's new inputs
+#       added to MERGED (-merge=1), MERGED left minimal
+#   og2-fuzz tmin TARGET INPUT [SECONDS]
+#       cargo fuzz tmin, capped (default 1200 s, §5.3); the smallest input
+#       left as INPUT.min
+#   og2-fuzz seeds TARGET DIR      the target's seeds into DIR (og2-replay)
+#   og2-fuzz replay TARGET FILE... each input through the body (og2-replay,
+#                                  stable): verdict, finding, SIG
+#
+# Env: OG2_NIGHTLY (toolchain, default nightly), OG2_FORK, OG2_RSS_MB
+# (-rss_limit_mb, default 2048), OG2_TIMEOUT (-timeout, default 30 s),
+# CARGO_TARGET_DIR (default: JOB-independent, the copy's fuzz/target).
+# Exit: cargo fuzz's; 2 bad arguments; 3 not an overlaid copy.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+og2=$(dirname "$here")
+copy=$(cd "$og2/../.." && pwd)
+nightly=${OG2_NIGHTLY:-nightly}
+
+usage() { sed -n '9,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -ge 1 ] || usage
+
+overlaid() {
+    if ! grep -q 'OG2-OVERLAY' "$copy/holt/src/lib.rs" "$copy/rescue/src/lib.rs" 2>/dev/null; then
+        echo "og2-fuzz: $copy is not an overlaid copy (overlay/apply.sh)" >&2
+        exit 3
+    fi
+    if git -C "$copy" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "og2-fuzz: $copy is a git work tree; fuzz an overlaid copy" >&2
+        exit 3
+    fi
+}
+
+krate_of() {
+    for k in holt rescue; do
+        if [ -f "$here/$k/fuzz_targets/$1.rs" ]; then
+            echo "$k"
+            return
+        fi
+    done
+    echo "og2-fuzz: no target $1" >&2
+    exit 2
+}
+
+maxlen() { # libFuzzer's -max_len for TARGET: json and layout 1 MiB (§4.1)
+    case $1 in
+        json | layout) echo "-max_len=1048576" ;;
+    esac
+}
+
+replay_bin() {
+    (cd "$og2/targets" && cargo build --offline -q --release --features overlay --bin og2-replay) >&2 || exit 1
+    echo "${CARGO_TARGET_DIR:-$og2/targets/target}/release/og2-replay"
+}
+
+cmd=$1
+shift
+case $cmd in
+    build)
+        overlaid
+        for k in ${1:-holt rescue}; do
+            cargo "+$nightly" fuzz build --fuzz-dir "$here/$k" --debug-assertions || exit $?
+        done
+        ;;
+    run)
+        [ $# -ge 2 ] || usage
+        overlaid
+        t=$1 job=$2 secs=3600
+        shift 2
+        if [ $# -ge 1 ] && [ "$1" != "--" ]; then
+            secs=$1
+            shift
+        fi
+        [ "${1:-}" = "--" ] && shift
+        k=$(krate_of "$t") || exit 2
+        mkdir -p "$job/corpus" "$job/artifacts" "$job/tmp" "$job/known"
+        job=$(cd "$job" && pwd)
+        fork=
+        [ -n "${OG2_FORK:-}" ] && fork="-fork=$OG2_FORK -ignore_crashes=1"
+        # shellcheck disable=SC2086,SC2046 # fork and max_len: words or nothing
+        {
+            OG2_JOB_DIR=$job OG2_TMP=$job/tmp OG2_REPO=$copy RUST_BACKTRACE=1 \
+                nice -n 19 cargo "+$nightly" fuzz run --fuzz-dir "$here/$k" --debug-assertions "$t" "$job/corpus" -- \
+                $(maxlen "$t") -max_total_time="$secs" -timeout="${OG2_TIMEOUT:-30}" \
+                -rss_limit_mb="${OG2_RSS_MB:-2048}" -artifact_prefix="$job/artifacts/" \
+                -print_final_stats=1 $fork "$@"
+            echo $? >"$job/.status"
+        } 2>&1 | tee "$job/fuzz.log"
+        exit "$(cat "$job/.status")"
+        ;;
+    cmin)
+        [ $# -ge 2 ] || usage
+        overlaid
+        t=$1 corpus=$2
+        k=$(krate_of "$t") || exit 2
+        if [ $# -ge 3 ]; then
+            mkdir -p "$3"
+            # shellcheck disable=SC2046
+            OG2_REPO=$copy cargo "+$nightly" fuzz run --fuzz-dir "$here/$k" --debug-assertions "$t" "$3" "$corpus" -- \
+                -merge=1 $(maxlen "$t")
+        else
+            # shellcheck disable=SC2046
+            OG2_REPO=$copy cargo "+$nightly" fuzz cmin --fuzz-dir "$here/$k" --debug-assertions "$t" "$corpus" -- $(maxlen "$t")
+        fi
+        ;;
+    tmin)
+        [ $# -ge 2 ] || usage
+        overlaid
+        t=$1 input=$2 secs=${3:-1200}
+        k=$(krate_of "$t") || exit 2
+        tmp=$(mktemp -d)
+        cp "$input" "$tmp/input"
+        # shellcheck disable=SC2046
+        OG2_REPO=$copy timeout "$secs" cargo "+$nightly" fuzz tmin --fuzz-dir "$here/$k" --debug-assertions "$t" "$tmp/input" -- \
+            $(maxlen "$t") -exact_artifact_path="$tmp/min" -max_total_time="$secs"
+        st=$?
+        if [ -s "$tmp/min" ]; then
+            cp "$tmp/min" "$input.min"
+            echo "og2-fuzz: $(wc -c <"$input") -> $(wc -c <"$input.min") bytes: $input.min"
+        fi
+        rm -rf "$tmp"
+        exit $st
+        ;;
+    seeds)
+        [ $# -eq 2 ] || usage
+        overlaid
+        b=$(replay_bin) || exit 1
+        OG2_REPO=$copy "$b" seeds "$1" "$2"
+        ;;
+    replay)
+        [ $# -ge 2 ] || usage
+        overlaid
+        b=$(replay_bin) || exit 1
+        OG2_REPO=$copy "$b" run "$@"
+        ;;
+    *) usage ;;
+esac

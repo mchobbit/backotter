@@ -1,0 +1,14 @@
+--- a/holt/src/json.rs
++++ b/holt/src/json.rs
+@@ -538,9 +538,8 @@
+     }
+     fn enter(&mut self) -> Result<(), ParseError> {
+         self.depth += 1;
+-        if self.depth > MAX_DEPTH {
+-            return Err(self.err("nested too deeply"));
+-        }
++        // OG2-PLANT: the depth check removed (MAX_DEPTH is no longer checked)
++        let _ = MAX_DEPTH;
+         Ok(())
+     }
+     fn object(&mut self) -> Result<Value, ParseError> {

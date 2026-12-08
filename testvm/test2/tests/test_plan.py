@@ -1199,6 +1199,16 @@ class ImgRefusal(ImgCase):
         self.assertEqual(st(p, "img:netbsd"), ("due", "fresh:names"))
         self.assertEqual({r["state"] for r in p.cell("img:netbsd").binaries.values()}, {"real"})
 
+    def test_an_image_carrying_bko_rescue_is_not_refused_for_it(self):
+        """rescue-tui.md RT9: no family writes rows for bko-rescue until RT13, so the image's
+        own checks vouch for it, not a PASS at its digest."""
+        im = self.w.images()
+        im["netbsd"]["bins"]["bko-rescue"] = "7" * 64
+        p = self.plan_img(self.good(images=im, skip=("bko-rescue",)), facts=self.w.facts(images=im))
+        pc = p.cell("img:netbsd")
+        self.assertEqual(pc.status, "due", pc.reasons)
+        self.assertNotIn("bko-rescue", pc.binaries)
+
     def test_bare_runs_its_due_image(self):
         p = self.plan_img(self.good(), text="ImgTest2 plan")
         self.assertEqual(st(p, "img:netbsd"), ("due", "img:new"))

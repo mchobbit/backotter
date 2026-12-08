@@ -30,22 +30,27 @@
 # default BKO_WORK/images), S (the stick/ to build with, default
 # BKO_WORK/stick), ISO and SL (Linux's source ISO, by default the one SL's
 # report.txt names, and slimmed base),
-# BKO_HOLT_BIN (default BKO_WORK/holt-bin).  stick/img-lanes.sh runs it under
-# a reservation.
+# BKO_HOLT_BIN (default BKO_WORK/holt-bin), BKO_RESCUE_BIN (default
+# BKO_WORK/rescue-bin; bko-rescue is optional until rescue-tui.md's RT13).
+# stick/img-lanes.sh runs it under a reservation.
 #
 # A flock on images/.lock-PLATFORM is held for the whole build, and done.exit
 # is absent until it ends: `t2-host tool img pin` refuses either way.
 # images/P/bko-holt.commit gets the 40 hex of holt-bin/P/COMMIT, written after
 # bko-bin.sha256 and only when holt-bin/P/bko-holt still is what that file
 # records: ImgTest2's refusal looks a bko-holt up by this commit, and an image
-# without the file is refused.  A stopped build (TERM, INT, HUP) shuts down the
+# without the file is refused.  bko-rescue the same, when rescue-bin/P has one:
+# bko-bin.sha256's ./bko-rescue line and images/P/bko-rescue.commit (from
+# rescue-bin/P/COMMIT); none, a warning in result.txt (optional until RT13).
+# A stopped build (TERM, INT, HUP) shuts down the
 # FreeBSD builder it started and leaves no done.exit.  Exit 0 with done.exit
 # written (0, or how many boot modes failed), 1 on a failed build (done.exit
 # 1), 2 on bad usage or when T2_HOST_ROOT is a test's and the images
 # directory is the real one, 3 when a build of this platform is already under
 # way, 4 when a refresh's parent is refused (nothing moved, no done.exit
 # written), 5 when the host's bko-bin or holt-bin set is not the plan's
-# (BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN below; nothing moved either), 6 when a
+# (BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN, BKO_PLAN_RESCUE_BIN below; nothing
+# moved either), 6 when a
 # VM platform's refresh found that the new binaries don't fit the parent's
 # free space (done.exit 1: the planner then builds the platform in full).
 #
@@ -107,6 +112,7 @@ SL=${SL:-$W/server/slim}
 ISO=${ISO:-$(sed -n 's/^Source ISO: *//p' "$SL/report.txt" 2>/dev/null | head -n 1)}
 ISO=${ISO:-$W/server/ubuntu-26.04.1-live-server-amd64.iso}
 H=${BKO_HOLT_BIN:-$W/holt-bin}; export BKO_HOLT_BIN=$H
+RB=${BKO_RESCUE_BIN:-$W/rescue-bin}; export BKO_RESCUE_BIN=$RB
 B=${BKO_BIN:-$W/bko-bin}; export BKO_BIN=$B
 mkdir -p "$D" || exit 1
 # (Fd 9 is closed for what outlives this script: the FreeBSD builder.)
@@ -135,14 +141,23 @@ if [[ -n $REFRESH ]]; then
     pdir=$(pj 'd["dir"]') && prel=$(pj 'd["release"]["file"]') && ptst=$(pj 'd["test"]["file"]') ||
         { echo "img-one: can't read the parent check: $pjson" >&2; exit 4; }
 fi
-# C10: a round's unit is built from the round's sets.  BKO_PLAN_BKO_BIN and
-# BKO_PLAN_HOLT_BIN (the SHA-256 of the plan's bko-bin and holt-bin SHA256SUMS,
-# as its facts took them) refuse a host whose sets moved since (a promotion, an
-# img-refresh-holt.sh): exit 5, nothing moved, no done.exit written.
-for v in BKO_PLAN_BKO_BIN:$B BKO_PLAN_HOLT_BIN:$H; do
+# C10: a round's unit is built from the round's sets.  BKO_PLAN_BKO_BIN,
+# BKO_PLAN_HOLT_BIN and BKO_PLAN_RESCUE_BIN (the SHA-256 of the plan's bko-bin,
+# holt-bin and rescue-bin SHA256SUMS, as its facts took them; "none" for a
+# rescue-bin the plan's host had none of) refuse a host whose sets moved since
+# (a promotion, an img-refresh-holt.sh or img-refresh-rescue.sh): exit 5,
+# nothing moved, no done.exit written.  "none" with a rescue-bin/P/bko-rescue
+# and no SHA256SUMS (a refresh cut short) is refused the same way.
+for v in BKO_PLAN_BKO_BIN:$B BKO_PLAN_HOLT_BIN:$H BKO_PLAN_RESCUE_BIN:$RB; do
     k=${v%%:*} want=${!k:-} f=${v#*:}/SHA256SUMS
     [[ -n $want ]] || continue
     got=$(sha256sum <"$f" 2>/dev/null | cut -d' ' -f1)
+    if [[ $want == none && ! -e $f ]]; then
+        # (bko-rescue there with no sums is a refresh cut short, not "none": unsealed, unchecked)
+        [[ $k == BKO_PLAN_RESCUE_BIN && -e $RB/$P/bko-rescue ]] || continue
+        echo "img-one: $RB/$P/bko-rescue is there and $f isn't (a refresh cut short): rerun stick/img-refresh-rescue.sh; not built" >&2
+        exit 5
+    fi
     if [[ $got != "$want" ]]; then
         g=${got:0:12}; [[ -n $g ]] || g=missing
         echo "img-one: $f is $g, the plan's is ${want:0:12}: the host's sets changed since the plan (C10); not built" >&2
@@ -162,22 +177,30 @@ if [[ -n $pdir ]]; then
     [[ -f $pdir/provenance.json && -f $pdir/$prel ]] || fail "the parent set is gone from $pdir"
     echo "refresh of $pdir: $(pj '"test image " + d["test"]["sha256"][:12] + ", OS epoch " + str(d["os_epoch"])')" >>"$r"
 fi
-bins() { (cd "$B/$P" && sha256sum ./*-bko) && (cd "$H/$P" && sha256sum ./bko-holt); }
+# (bko-rescue only when rescue-bin/P has one: optional until RT13.)
+bins() {
+    (cd "$B/$P" && sha256sum ./*-bko) && (cd "$H/$P" && sha256sum ./bko-holt) &&
+        { [[ ! -f $RB/$P/bko-rescue ]] || (cd "$RB/$P" && sha256sum ./bko-rescue); }
+}
 bins >bko-bin.sha256 || fail "no bko-bin/$P or holt-bin/$P"
-{ head -n 1 "$B/BUILD-INFO"; echo "bko-holt from holt-bin, commit $(cut -c1-7 "$H/$P/COMMIT")"; } >>"$r"
-# The commit of the bko-holt this image carries, or no file (and the image is refused).
+{ head -n 1 "$B/BUILD-INFO"; echo "bko-holt from holt-bin, commit $(cut -c1-7 "$H/$P/COMMIT")"
+  if [[ -f $RB/$P/bko-rescue ]]; then echo "bko-rescue from rescue-bin, commit $(cut -c1-7 "$RB/$P/COMMIT" 2>/dev/null)"
+  else echo "warning: no bko-rescue (no $RB/$P/bko-rescue; optional until RT13)"; fi; } >>"$r"
+# commit_file NAME SET: the commit of the NAME this image carries, in NAME.commit,
+# or no file (bko-holt's: the image is refused).
 commit_file() {
     local want got c
-    want=$(awk '$2 == "./bko-holt" { print $1 }' bko-bin.sha256)
-    got=$(sha256sum "$H/$P/bko-holt" 2>/dev/null | cut -d' ' -f1)
-    c=$(head -c 41 "$H/$P/COMMIT" 2>/dev/null | head -n 1)
+    want=$(awk -v n="./$1" '$2 == n { print $1 }' bko-bin.sha256)
+    got=$(sha256sum "$2/$P/$1" 2>/dev/null | cut -d' ' -f1)
+    c=$(head -c 41 "$2/$P/COMMIT" 2>/dev/null | head -n 1)
     if [[ -n $want && $got == "$want" && $c =~ ^[0-9a-f]{40}$ ]]; then
-        echo "$c" >bko-holt.commit
+        echo "$c" >"$1.commit"
     else
-        echo "no bko-holt.commit: holt-bin/$P/bko-holt is ${got:0:12}, bko-bin.sha256 says ${want:0:12}, COMMIT says '${c:0:40}'" >>"$r"
+        echo "no $1.commit: ${2##*/}/$P/$1 is ${got:0:12}, bko-bin.sha256 says ${want:0:12}, COMMIT says '${c:0:40}'" >>"$r"
     fi
 }
-commit_file
+commit_file bko-holt "$H"
+[[ ! -f $RB/$P/bko-rescue ]] || commit_file bko-rescue "$RB"
 
 # The builder's identity now, against the plan's when one was given.
 plan_check() {
@@ -243,11 +266,11 @@ if [[ $P == linux ]]; then
     dig digest "$P" >.inputs-start.json 2>>inputs.log || fail "no input digest (inputs.log)"
     sudo -n rm -rf layer
     if [[ -n $pdir ]]; then
-        sudo -n env BKO_HOLT_BIN="$H" BKO_BIN="$B" BKO_DIGEST_CACHE="${BKO_DIGEST_CACHE:-$W/.img-digest-cache.json}" \
+        sudo -n env BKO_HOLT_BIN="$H" BKO_RESCUE_BIN="$RB" BKO_BIN="$B" BKO_DIGEST_CACHE="${BKO_DIGEST_CACHE:-$W/.img-digest-cache.json}" \
             BKO_PARENT_PROVENANCE="$pdir/provenance.json" BKO_PARENT_REPORT="$pdir/layer-report.txt" \
             "$S/build-backotter-layer.sh" --refresh-from "$pdir/$prel" "$ISO" "$SL" layer >layer.log 2>&1 || fail "layer refresh (layer.log)"
     else
-        sudo -n env BKO_HOLT_BIN="$H" BKO_BIN="$B" "$S/build-backotter-layer.sh" "$ISO" "$SL" layer >layer.log 2>&1 || fail "layer (layer.log)"
+        sudo -n env BKO_HOLT_BIN="$H" BKO_RESCUE_BIN="$RB" BKO_BIN="$B" "$S/build-backotter-layer.sh" "$ISO" "$SL" layer >layer.log 2>&1 || fail "layer (layer.log)"
     fi
     sudo -n chown -R m:m layer; cp layer/report.txt layer-report.txt
     "$S/make-img.sh" "$ISO" "$SL" layer . >build.log 2>&1 || fail "make-img (build.log)"
@@ -294,7 +317,7 @@ else
     refresh_check
     modes=$MODES_other
 fi
-bins | cmp -s - bko-bin.sha256 || fail "bko-bin/$P or holt-bin/$P changed during the build"
+bins | cmp -s - bko-bin.sha256 || fail "bko-bin/$P, holt-bin/$P or rescue-bin/$P changed during the build"
 why=$(dig moved .inputs-start.json 2>&1); case $? in
     0) ;; 3) fail "the build's inputs moved: ${why#img_inputs: }" ;; *) fail "couldn't check the inputs: $why" ;;
 esac
@@ -336,7 +359,7 @@ fails=0 boots=()
 for m in $modes; do
     rc=$(cat "test/boot-$m.rc" 2>/dev/null); [[ $rc =~ ^[0-9]+$ ]] || rc=2
     [[ $rc -eq 0 ]] || fails=$((fails + 1)); boots+=(--boot "$m=$rc")
-    echo "boot $m rc=$rc ($(grep -c '^  ok' "test/boot-$m.out") ok, $(grep -c '^  FAIL' "test/boot-$m.out") FAIL$(notes "$m")) $(grep -E '^  FAIL|^  ok +(binaries|restic-bko|rustic-bko|bko-holt) ' "test/boot-$m.out" | tr -s ' ' | tr '\n' ' ')" >>"$r"
+    echo "boot $m rc=$rc ($(grep -c '^  ok' "test/boot-$m.out") ok, $(grep -c '^  FAIL' "test/boot-$m.out") FAIL$(notes "$m")) $(grep -E '^  FAIL|^  ok +(binaries|restic-bko|rustic-bko|bko-holt|bko-rescue) ' "test/boot-$m.out" | tr -s ' ' | tr '\n' ' ')" >>"$r"
 done
 # A build that passed: with BKO_IMG_COMPRESS=1, its .xz for download and this
 # platform's old images compressed; then, once the provenance is written, the

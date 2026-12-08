@@ -21,8 +21,9 @@
 # sudo -E drops one given to cmp-run.sh), so a BUILD_VM_MODE=snapshot build's
 # QEMU file is inside what's reserved; the directory's peak, with what a QEMU
 # holds open there unlinked, is sampled every 5 s, as build-holt.sh --reserved
-# does.  S, ISO, SL, BKO_WORK, BKO_IMG_DIR, BKO_HOLT_BIN, BKO_BIN, BKO_IMG_COMPRESS, BKO_IMG_RETAIN,
-# BKO_DIGEST_CACHE and a round's BKO_PLAN_BKO_BIN and BKO_PLAN_HOLT_BIN (C10)
+# does.  S, ISO, SL, BKO_WORK, BKO_IMG_DIR, BKO_HOLT_BIN, BKO_RESCUE_BIN, BKO_BIN, BKO_IMG_COMPRESS,
+# BKO_IMG_RETAIN, BKO_DIGEST_CACHE and a round's BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN and
+# BKO_PLAN_RESCUE_BIN (C10)
 # pass through to img-one.sh, and BKO_PLAN_BUILDER_P (P's builder identity in
 # the plan) goes to P's build as BKO_PLAN_BUILDER; RUN defaults to the time,
 # and goes to img-one.sh as BKO_IMG_RUN (the provenance's built.run).
@@ -95,7 +96,7 @@ one() {  # P or P@SHA256 (a refresh)
     mkdir "$t" || { echo "img-lanes: can't make $t: this RUN's $p is running, or was cut short" >&2; return 1; }
     tmp=$t pf=$I/.peak-$p.$$
     for v in S ISO SL BKO_WORK BKO_IMG_DIR BKO_HOLT_BIN BKO_BIN BKO_IMG_COMPRESS BKO_IMG_RETAIN BKO_DIGEST_CACHE \
-             BKO_PLAN_BKO_BIN BKO_PLAN_HOLT_BIN; do [[ -z ${!v:-} ]] || env+=("$v=${!v}"); done
+             BKO_RESCUE_BIN BKO_PLAN_BKO_BIN BKO_PLAN_HOLT_BIN BKO_PLAN_RESCUE_BIN; do [[ -z ${!v:-} ]] || env+=("$v=${!v}"); done
     bv=BKO_PLAN_BUILDER_$p; [[ -z ${!bv:-} ]] || env+=("BKO_PLAN_BUILDER=${!bv}")
     ( set +e; m=0
       while [[ ! -e $pf.done ]] && kill -0 "$me" 2>/dev/null; do

@@ -11,11 +11,14 @@ provenance, done.exit, the test image's SHA-256 (its ImgTest2 pin's while the pi
 image's, else hashed through the cache) and the release's SHA256SUMS line, the RAM-disk
 reservation img-lanes.sh would ask (images/P/peak-kib, the test image and img-one.sh's 2-stick
 modes; also in reserve_gib.P, there when images/P isn't), and whether this stick/ can refresh
-the platform yet (I3, I4).  And the host's bko-bin and holt-bin SHA256SUMS digests (C1, C10), and
-each platform's binaries' sizes (bin_sizes: whether a VM platform's refresh fits, §4.2).
+the platform yet (I3, I4).  And the host's bko-bin, holt-bin and rescue-bin SHA256SUMS digests (C1,
+C10; rescue-bin's None when it has none), each platform's binaries' sizes (bin_sizes: whether a VM
+platform's refresh fits, §4.2), and each platform's bko-holt and bko-rescue commits (commits.P:
+holt-bin/P/COMMIT and rescue-bin/P/COMMIT, and whether each binary is there), which img_round.py's
+rescue_check holds to docs/design/rescue-tui.md's rule (holt's commit is rescue's or an ancestor of it).
 
 From outside: S (the stick/ to read, default BKO_WORK/stick), BKO_WORK, BKO_IMG_DIR (default
-BKO_WORK/images), BKO_BIN, BKO_HOLT_BIN, T2_HOST_ROOT (the pins, default /bkoscratch/test2),
+BKO_WORK/images), BKO_BIN, BKO_HOLT_BIN, BKO_RESCUE_BIN, T2_HOST_ROOT (the pins, default /bkoscratch/test2),
 BKO_DIGEST_CACHE, SL and ISO, as img_inputs.py and img-lanes.sh read them.
 """
 
@@ -52,6 +55,12 @@ def read_json(path):
         return d if isinstance(d, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def commit_of(path):
+    """The 40 hex on a COMMIT file's first line, or None."""
+    c = first_line(path)
+    return c if c and re.fullmatch(r"[0-9a-f]{40}", c) else None
 
 
 def file_sha(path):
@@ -181,11 +190,14 @@ def main():
     stick = env("S", os.path.join(work, "stick"))
     images = env("BKO_IMG_DIR", os.path.join(work, "images"))
     host_root = env("T2_HOST_ROOT", "/bkoscratch/test2")
+    rb = env("BKO_RESCUE_BIN", os.path.join(work, "rescue-bin"))
     f = {"host": socket.gethostname().split(".")[0], "stick": stick, "images": images, "errors": [],
          "sets": {"bko-bin": file_sha(os.path.join(env("BKO_BIN", os.path.join(work, "bko-bin")), "SHA256SUMS")),
                   "holt-bin": file_sha(os.path.join(env("BKO_HOLT_BIN", os.path.join(work, "holt-bin")),
-                                                    "SHA256SUMS"))},
-         "digests": {}, "images": {}, "reserve_gib": {}, "refresh": refresh_ready(stick), "bin_sizes": {}}
+                                                    "SHA256SUMS")),
+                  "rescue-bin": file_sha(os.path.join(rb, "SHA256SUMS"))},
+         "digests": {}, "images": {}, "reserve_gib": {}, "refresh": refresh_ready(stick), "bin_sizes": {},
+         "commits": {}}
     os.environ["S"] = stick
     try:
         spec = importlib.util.spec_from_file_location("img_inputs", os.path.join(stick, "img_inputs.py"))
@@ -200,7 +212,12 @@ def main():
     for p in II.PLATFORMS:
         f["bin_sizes"][p] = {n: os.path.getsize(x) for n, x in (
             ("restic-bko", os.path.join(bb, p, "restic-bko")), ("rustic-bko", os.path.join(bb, p, "rustic-bko")),
-            ("bko-holt", os.path.join(hb, p, "bko-holt"))) if os.path.isfile(x)}
+            ("bko-holt", os.path.join(hb, p, "bko-holt")), ("bko-rescue", os.path.join(rb, p, "bko-rescue")))
+            if os.path.isfile(x)}
+        f["commits"][p] = {"holt": commit_of(os.path.join(hb, p, "COMMIT")),
+                           "holt_bin": os.path.isfile(os.path.join(hb, p, "bko-holt")),
+                           "rescue": commit_of(os.path.join(rb, p, "COMMIT")),
+                           "rescue_bin": os.path.isfile(os.path.join(rb, p, "bko-rescue"))}
         try:
             f["digests"][p] = II.digest(p, cache)
         except Exception as e:   # (one platform's failure leaves the others standing)

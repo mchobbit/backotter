@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9 and RT13 on are not.  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); RT13 on are not.  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -770,8 +770,9 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   bko-rescue's knowledge
   of the `bko-unchecked` tag isn't in the marker; the marker's
   `holt_features` lists bko-holt's `layouts_since`, and this check makes
-  that name true of the image's bko-rescue too.  Not built: it comes with
-  RT9's rescue-bin set.
+  that name true of the image's bko-rescue too.  Built 2026-12-08 (RT9):
+  `stick/img_round.py`'s `rescue_check`, over the platforms the round
+  builds, from the reference host's facts.
 
 ### Files that change
 
@@ -790,6 +791,48 @@ RT9, the binary on the images:
 | `stick/*/checks.sh` (seven) | `bko-rescue --version`, `--check-tty`, `--profile` expecting serial and ASCII |
 | `stick/*/manifest.sh` | `mf bin:bko-rescue` |
 | `testvm/test2/gate/bincheck.sh` | bko-rescue in the static, ABI and version checks (*Check* with Test2's owners) |
+
+### What RT9 built
+
+Code only, 2026-12-08; no bko-rescue built, no rescue-bin filled, no
+image built.  Left: the eight builds (`build-holt.sh` with
+`HOLT_CRATE=rescue`, through `pick-host` and `--reserved`; linux-arm64 on
+Bigfoot), one `img-refresh-rescue.sh` per host, and one image round's
+boot tests on every image (BIOS and UEFI).
+
+- `stick/img-refresh-rescue.sh COMMIT [PLATFORM...]` copies the builds
+  (`RESCUE_BUILD`, default `/bkoscratch/rescue-build/bin`, build-holt.sh's
+  output) to `RESCUE_BIN` (default `~/backotter-work/rescue-bin`), each
+  checked by its header test's `bko-rescue.abi.txt`, with `COMMIT` and
+  `SHA256SUMS` written as `img-refresh-holt.sh` writes holt-bin's.
+  `RESCUE_BIN` naming another directory is a staging set: no image lock
+  is taken for it.  Eight platforms, linux-arm64 included.
+- Every image build takes bko-rescue when the set has the platform, and
+  warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
+  the ELF-machine check and `bko-rescue --version` in the chroot, each
+  `build.sh`'s `BINS` and install; a refresh adds or removes it, mode 755
+  as a full build).  `img-one.sh` puts `./bko-rescue` in
+  `bko-bin.sha256`, writes `bko-rescue.commit`, and checks
+  `BKO_PLAN_RESCUE_BIN` (C10; `none` when the plan's host had no set);
+  the provenance records `rescue_commit`.  `img-swap.tsv` lists it,
+  optional, on every platform, so images without it keep their OS
+  manifests.
+- The round: the builders' rescue-bin `SHA256SUMS` must match, as
+  bko-bin's and holt-bin's do; `rescue_check` refuses the plan when a
+  platform it builds has a bko-rescue without a bko-holt, a missing
+  `COMMIT`, or a holt-bin commit that isn't rescue-bin's or an ancestor
+  of it in the Mac's repository; a bko-holt without a bko-rescue is a
+  warning in the plan.  A fan-out never refuses a host for bko-rescue,
+  and ImgTest2's pin takes it when it can and is never stale for it.
+- Checks: `bko-rescue`, `rescue-tty` (`--check-tty`) and
+  `rescue-profile` (`--profile`: a rule naming a serial console, lines
+  ascii) on all seven, each ok with a warning when the image has none;
+  `mf bin:bko-rescue` in every manifest.
+- `bincheck.sh --rescue DIR [--rescue-version V]`: abi of
+  `freebsd/bko-rescue`, static of `linux/` and `linux-arm64/`, version of
+  all eight; a missing one is a SKIP.  GateTest2 doesn't pass `--rescue`
+  yet (*Check* with Test2's owners).
+- Tests: `testvm/test2/tests/test_rescue_bin.py`.
 
 RT13, bko-rescue as the console:
 

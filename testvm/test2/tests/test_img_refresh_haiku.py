@@ -111,7 +111,7 @@ class BuildShParts(unittest.TestCase):
         self.assertNotIn("GPT_IDS", rd(os.path.join(STICK, "haiku", "platform.conf")))
         # The binaries' directory is the swap list's.
         bins = {r["path"] for r in II.swap_rows("haiku", REPO) if r["kind"] == "bin"}
-        self.assertEqual(bins, {f"{BINDIR}/rustic-bko", f"{BINDIR}/bko-holt"})
+        self.assertEqual(bins, {f"{BINDIR}/rustic-bko", f"{BINDIR}/bko-holt", f"{BINDIR}/bko-rescue"})
         self.assertIn(f"BINDIR={BINDIR}\n", text)
 
     def test_the_swap_keeps_each_inode_and_checks_read_only_before_and_after(self):

@@ -28,6 +28,12 @@ check root-ssh-refused '! sh /tmp/bko-ssh.sh root >/dev/null && grep -i -m 1 "de
 check restic-bko 'restic-bko version'
 check rustic-bko 'rustic-bko --version'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
+# without it passes with a warning; its own checks on this serial console: the raw-mode
+# round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --check-tty'
+check rescue-profile 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; p=$(bko-rescue --profile) || exit 1; r=$(echo "$p" | sed -n "s/^rule //p"); l=$(echo "$p" | sed -n "s/^lines //p"); echo "rule $r; lines $l"; case $r in *"serial console"*) ;; *) exit 1 ;; esac; case $l in "ascii "*) ;; *) exit 1 ;; esac'
 check dump-schemas 'd() { tr -d " \011\012\015" | sed -n "s/.*\"dump_schemas\":\(\[[0-9,]*]\).*/\1/p"; }; f=/.disk/backotter.json; m=$(d <$f); h=$(bko-holt --version --json | d); echo "marker ${m:-none}, bko-holt ${h:-none}"; test "$m" = "$h" && { test -n "$m" || ! grep -q dump_schemas $f; }'
 check holt-features 'g() { tr -d " \011\012\015" | sed -n "s/.*\"$1\":\(\[[^]]*]\).*/\1/p"; }; f=/.disk/backotter.json; m=$(g holt_features <$f); h=$(bko-holt --version --json | g features); echo "marker ${m:-none}, bko-holt ${h:-none}"; { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; }'
 check tools 'for c in gpt dkctl disklabel fdisk newfs newfs_msdos fsck_ffs mount_msdos zpool zfs lvm raidctl cgdconfig ssh pax; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; echo all present'

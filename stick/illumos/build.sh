@@ -53,7 +53,7 @@ DATASET=rpool/bko-build
 CONFIG_SECTORS=524288           # marker.py's config.img, 256 MiB
 ESP_SECTORS=69632               # mkgpt.py's 34 MiB
 BA_ROOM_KB=49152                # free space in the RAM disk's file system
-BINS="restic-bko rustic-bko bko-holt"   # in /usr/local/bin, in the boot archive
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin, in the boot archive; bko-rescue optional until RT13
 HEADROOM_MIN_KIB=65536          # free in the archive and on s2: at least this (img-speed.md §4.2)
 console_dir=usr/local/lib/backotter
 here=$(pwd)
@@ -378,6 +378,9 @@ configure() {
     mkdir -p usr/local/bin
     cp "$here/in/restic-bko" "$here/in/rustic-bko" "$here/in/bko-holt" usr/local/bin/
     chmod 755 usr/local/bin/restic-bko usr/local/bin/rustic-bko usr/local/bin/bko-holt
+    if [ -f "$here/in/bko-rescue" ]; then
+        cp "$here/in/bko-rescue" usr/local/bin/ && chmod 755 usr/local/bin/bko-rescue
+    fi
     mkdir -p .disk home
     cp "$here/in/backotter.json" .disk/
     chmod 444 .disk/backotter.json
@@ -558,8 +561,9 @@ refresh() {
     check_marker "$here/ba"
     # shellcheck disable=SC2086
     bko_fit "$here/ba" /usr/local/bin "$(free_kib "$here/ba")" $BINS || exit $?
+    # (A binary new to the parent, bko-rescue, gets the full build's mode, 755.)
     # shellcheck disable=SC2086
-    bko_swap "$here/ba" /usr/local/bin $BINS || die "the swap failed"
+    BKO_BIN_MODE=755 bko_swap "$here/ba" /usr/local/bin $BINS || die "the swap failed"
     zero_free "$here/ba"
     unmnt "$here/ba"
     fsck_clean "$rba" "the boot archive" after

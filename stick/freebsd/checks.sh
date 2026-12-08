@@ -46,6 +46,17 @@ m=$(g holt_features <$f); h=$(/usr/local/bin/bko-holt --version --json | g featu
 echo "marker ${m:-none}, bko-holt ${h:-none}"
 { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; }
 EOF
+cat >/tmp/bko-rp.sh <<'EOF'
+# bko-rescue's profile on this serial console (rescue-tui.md, RT9): a serial
+# console's rule, drawing ASCII; optional until RT13, so none is a warning.
+b=/usr/local/bin/bko-rescue
+test -x $b || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }
+p=$($b --profile) || exit 1
+r=$(echo "$p" | sed -n 's/^rule //p'); l=$(echo "$p" | sed -n 's/^lines //p')
+echo "rule $r; lines $l"
+case $r in *"serial console"*) ;; *) exit 1 ;; esac
+case $l in "ascii "*) ;; *) exit 1 ;; esac
+EOF
 cat >/tmp/bko-ssh.sh <<'EOF'
 pw=$(awk '/^Password: / { print $2 }' /var/run/backotter/remote-access)
 printf '#!/bin/sh\necho %s\n' "$pw" >/tmp/bko-askpass
@@ -64,6 +75,12 @@ check tools 'for c in gpart zpool zfs newfs newfs_msdos fsck_ffs fsck_msdosfs gr
 check restic-bko '/usr/local/bin/restic-bko version'
 check rustic-bko '/usr/local/bin/rustic-bko --version'
 check bko-holt '/usr/local/bin/bko-holt --version | grep "^bko-holt [0-9]"'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
+# without it passes with a warning; its own checks on this serial console: the raw-mode
+# round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'test -x /usr/local/bin/bko-rescue || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; /usr/local/bin/bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'test -x /usr/local/bin/bko-rescue || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; /usr/local/bin/bko-rescue --check-tty'
+check rescue-profile 'sh /tmp/bko-rp.sh'
 check dump-schemas 'sh /tmp/bko-ds.sh'
 check holt-features 'sh /tmp/bko-hf.sh'
 check zfs-no-autoimport 'test "$(sysrc -n zfs_enable)" = NO && ! kldstat -q -n zfs.ko && echo "zfs_enable is NO, zfs.ko not loaded"'

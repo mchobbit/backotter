@@ -9,6 +9,7 @@ mf image_id 'sed -n "s/.*\"image_id\": \"\([^\"]*\)\".*/\1/p" /.disk/backotter.j
 mf bin:restic-bko 'f=$(command -v restic-bko) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'
 mf bin:rustic-bko 'f=$(command -v rustic-bko) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'
 mf bin:bko-holt 'f=$(command -v bko-holt) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'
+mf bin:bko-rescue 'f=$(command -v bko-rescue) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'
 mf tool:format 'f=$(command -v format) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'
 mf tool:fdisk 'f=$(command -v fdisk) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'
 mf tool:fmthard 'f=$(command -v fmthard) && /usr/gnu/bin/sha256sum "$f" | cut -d" " -f1'

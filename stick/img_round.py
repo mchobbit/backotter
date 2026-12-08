@@ -17,9 +17,15 @@ platform's action, deals the build units and writes RUN/plan.json.
    plan's inputs are its (C7: Chopin's working copy of a guest, its server/slim link, the
    stick/ synced there).  --remote-env sets the hosts' S, BKO_IMG_DIR, BKO_DIGEST_CACHE ...
    (a trial from a private copy); --facts-dir reads HOST.facts instead (tests).
-2. The round's sets.  Every reached builder's bko-bin and holt-bin SHA256SUMS must be the
-   reference's, or the plan is refused and names the host (C1, C7, C10).  A host that isn't
-   reached, or whose stick/ can't give facts, is named and gets nothing.
+2. The round's sets.  Every reached builder's bko-bin, holt-bin and rescue-bin SHA256SUMS must be
+   the reference's (rescue-bin's: none on each, or the same), or the plan is refused and names the
+   host (C1, C7, C10); a rescue-bin with a bko-rescue and no SHA256SUMS (a refresh cut short) is
+   refused too, not taken for none.  A host that isn't reached, or whose stick/ can't give facts, is named and
+   gets nothing.  And bko-rescue goes with bko-holt (docs/design/rescue-tui.md, "The set and the
+   images", RT9: rescue_check): for each platform the plan builds, the reference's holt-bin/P/COMMIT
+   must be its rescue-bin/P/COMMIT or an ancestor of it (`git merge-base --is-ancestor` in this
+   repository), or the plan is refused; a bko-rescue without a bko-holt is refused; a bko-holt
+   without a bko-rescue is a warning (bko-rescue is optional until RT13).
 3. Plan.  Per platform, the newest current image that passed its proof (C4: a valid,
    committed ImgTest2 PASS of its test image's SHA-256 in the Mac's ledger whose +img panel
    passed or wasn't needed, with no FAIL of it since) is compared with the reference's
@@ -416,9 +422,70 @@ def host_able(name, g, ref_dig, plat, action, holders):
     return why, fits_now, res
 
 
-def plan_round(gathered, builders, ref, rows, opts, today, table=None):
+def is_ancestor(a, b, repo=REPO):
+    """`git merge-base --is-ancestor A B` in REPO: True, False, or why git couldn't tell (a str:
+    a commit it doesn't have, say)."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b], capture_output=True,
+                           text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"git: {e}"
+    if r.returncode in (0, 1):
+        return r.returncode == 0
+    return (r.stderr.strip().splitlines() or [f"git merge-base exited {r.returncode}"])[-1][:200]
+
+
+def rescue_check(commits, plats, ancestor=is_ancestor):
+    """docs/design/rescue-tui.md, "The set and the images" (RT9): for each of PLATS, the reference's
+    holt-bin/P/COMMIT must be its rescue-bin/P/COMMIT or an ancestor of it.  COMMITS is the facts'
+    commits ({P: {holt, holt_bin, rescue, rescue_bin}}; None from a stick/ that gives none).  A
+    bko-rescue without a bko-holt refuses; a bko-holt without a bko-rescue is a warning until RT13.
+    Returns ({P: why refused}, [warnings])."""
+    bad, warn = {}, []
+    if not plats:
+        return bad, warn
+    if commits is None:
+        return bad, ["the reference's facts give no bko-holt or bko-rescue commits (an older stick/ there):"
+                     " bko-rescue's commit not checked"]
+    missing = []
+    for p in plats:
+        c = commits.get(p) or {}
+        hc, rc = c.get("holt"), c.get("rescue")
+        if not c.get("rescue_bin"):
+            if c.get("holt_bin"):
+                missing.append(p)
+            continue
+        if not c.get("holt_bin"):
+            bad[p] = "rescue-bin has a bko-rescue and holt-bin no bko-holt"
+        elif not rc:
+            bad[p] = "rescue-bin has no COMMIT for its bko-rescue (img-refresh-rescue.sh writes it)"
+        elif not hc:
+            bad[p] = "holt-bin has no COMMIT for its bko-holt, so bko-rescue's can't be checked against it"
+        elif hc != rc:
+            a = ancestor(hc, rc)
+            if a is False:
+                bad[p] = (f"holt-bin's commit {hc[:7]} is neither rescue-bin's {rc[:7]} nor an ancestor of it: "
+                          f"refresh rescue-bin from a commit at or after {hc[:7]} (stick/img-refresh-rescue.sh)")
+            elif a is not True:
+                bad[p] = f"can't tell whether {hc[:7]} is an ancestor of {rc[:7]}: {a} (fetch both into {REPO})"
+    if missing:
+        warn.append(f"no bko-rescue in rescue-bin for {', '.join(missing)}: their images go without it "
+                    "(optional until RT13)")
+    return bad, warn
+
+
+def unsealed_rescue(facts):
+    """True when FACTS (a host's) give a bko-rescue in rescue-bin and no rescue-bin SHA256SUMS:
+    img-refresh-rescue.sh removes the sums before its first copy and writes them last."""
+    if not facts or facts.get("errors") or (facts.get("sets") or {}).get("rescue-bin"):
+        return False
+    return any((c or {}).get("rescue_bin") for c in (facts.get("commits") or {}).values())
+
+
+def plan_round(gathered, builders, ref, rows, opts, today, table=None, ancestor=is_ancestor):
     """The whole decision, touching nothing: GATHERED {host: {"probe", "facts", "error"?}} (the
-    builders and REF), BUILDERS in tie order, ROWS the ledger.  Returns the plan dict."""
+    builders and REF), BUILDERS in tie order, ROWS the ledger.  ANCESTOR is rescue_check's (tests).
+    Returns the plan dict."""
     plan = {"schema": SCHEMA, "ref": ref, "builders": list(builders), "refused": None, "hosts": {}, "platforms": {},
             "deal": None, "left": [], "today": today.isoformat(),
             "options": {"full": sorted(opts["full"]), "no_refresh": bool(opts["no_refresh"])}}
@@ -450,7 +517,7 @@ def plan_round(gathered, builders, ref, rows, opts, today, table=None):
         elif f.get("errors"):
             hp["why"] = "; ".join(f["errors"])
         else:
-            diff = [k for k in ("bko-bin", "holt-bin") if (f.get("sets") or {}).get(k) != sets.get(k)]
+            diff = [k for k in ("bko-bin", "holt-bin", "rescue-bin") if (f.get("sets") or {}).get(k) != sets.get(k)]
             if diff:
                 hp["why"] = " and ".join(f"its {k} SHA256SUMS {_short((f.get('sets') or {}).get(k))} is not {ref}'s "
                                          f"{_short(sets.get(k))}" for k in diff)
@@ -462,6 +529,14 @@ def plan_round(gathered, builders, ref, rows, opts, today, table=None):
     if bad_sets:
         plan["refused"] = ("the builders' sets differ (C1, C7): " + "; ".join(bad_sets)
                            + " -- promote the same sets everywhere, or leave the host out with --hosts")
+        return plan
+    # (A rescue-bin with a bko-rescue and no SHA256SUMS is a refresh cut short, not "no set": its
+    # binaries are unsealed, and builders could differ in them while their None sets compare equal.)
+    unsealed = [h for h in dict.fromkeys([ref] + list(builders))
+                if unsealed_rescue((gathered.get(h) or {}).get("facts"))]
+    if unsealed:
+        plan["refused"] = (f"rescue-bin has binaries and no SHA256SUMS on {', '.join(unsealed)} (a refresh cut short): "
+                           "rerun stick/img-refresh-rescue.sh")
         return plan
     refresh_ready = rf.get("refresh") or {}
     usable = [h for h in builders if plan["hosts"][h]["why"] is None]
@@ -493,6 +568,12 @@ def plan_round(gathered, builders, ref, rows, opts, today, table=None):
             # exits 1, as for a unit no host can take.)
             plan["left"].append({"platform": p, "why": row["why"]})
         plan["platforms"][p] = row
+    built = [p for p in PLATFORMS if (plan["platforms"].get(p) or {}).get("action") in ("full", "refresh")]
+    bad, plan["warnings"] = rescue_check(rf.get("commits"), built, ancestor)
+    if bad:
+        plan["refused"] = ("bko-rescue doesn't go with bko-holt (rescue-tui.md, RT9): "
+                           + "; ".join(f"{p}: {w}" for p, w in bad.items()))
+        return plan
     ihosts = [DEAL.ImgHost(h, plan["hosts"][h]["class"], lpc[h], fits[h]) for h in usable]
     ihosts, placed, left = DEAL.deal_images(ihosts, units)
     for p, h in placed.items():
@@ -513,8 +594,11 @@ def render(plan):
     if plan.get("refused"):
         return [f"img-round plan: refused: {plan['refused']}"]
     s = plan.get("sets") or {}
+    rescue = f", rescue-bin {_short(s.get('rescue-bin'))}" if s.get("rescue-bin") else ""
     out.append(f"img-round plan (inputs: {plan['ref']}'s; bko-bin {_short(s.get('bko-bin'))}, "
-               f"holt-bin {_short(s.get('holt-bin'))}; {plan['today']})")
+               f"holt-bin {_short(s.get('holt-bin'))}{rescue}; {plan['today']})")
+    for w in plan.get("warnings") or ():
+        out.append(f"  warning: {w}")
     out.append(f"  {'PLATFORM':<10} {'ACTION':<8} {'HOST':<9} {'EST':>5}  {'EPOCH':<10} {'AGE':>3}  WHY")
     for p in PLATFORMS:
         r = plan["platforms"].get(p)
@@ -832,6 +916,8 @@ def build_units(plan, ref_digests):
             continue
         ls = lanes_of([(u["platform"], u["action"], u["minutes"]) for u in d["units"]], d["lanes"])
         env = [("BKO_PLAN_BKO_BIN", sets["bko-bin"]), ("BKO_PLAN_HOLT_BIN", sets["holt-bin"])]
+        if "rescue-bin" in sets:   # ("none": the plan's host had no rescue-bin; img-one.sh holds a host to that too)
+            env.append(("BKO_PLAN_RESCUE_BIN", sets["rescue-bin"] or "none"))
         for u in d["units"]:
             b = builder_line(ref_digests.get(u["platform"]))
             if b is not None and u["platform"] != "linux":
@@ -1184,7 +1270,8 @@ def dest_why(dest_facts, p, row, plan_holt):
     if not (dest_facts.get("holt_sums") == plan_holt or (holt and d.get("bko-holt") == holt)):
         return (f"its holt-bin is neither the plan's set ({_short(dest_facts.get('holt_sums'))} vs {_short(plan_holt)}) "
                 f"nor the image's bko-holt ({_short(d.get('bko-holt'))} vs {_short(holt)}): a copy could roll it back")
-    bad = [n for n, s in want.items() if n != "bko-holt" and (d.get("bins") or {}).get(n) != s]
+    # (bko-rescue is neither: optional until RT13, a pin that can't have it isn't stale, tool_img.py.)
+    bad = [n for n, s in want.items() if n not in ("bko-holt", "bko-rescue") and (d.get("bins") or {}).get(n) != s]
     if bad:
         return f"its bko-bin/{p} is not the image's ({', '.join(bad)}): its pin would write bins-stale"
     return None

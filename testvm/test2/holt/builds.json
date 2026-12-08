@@ -23,7 +23,7 @@
      ]
     }
    ],
-   "kind": "cross:1.94.1:dragonfly6@57e4b2ad557d",
+   "kind": "cross:1.94.1:dragonfly6@a5a8a165ee96",
    "since": "2026-11-27"
   },
   "freebsd": {

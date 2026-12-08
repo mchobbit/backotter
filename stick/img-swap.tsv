@@ -7,7 +7,8 @@
 # C2 compares them byte for byte, the config partition aside.  Tree `layout` (img_inputs.py layout: the
 # MBR and GPT, each partition's bytes, the system area, the El Torito images, positions and ids masked)
 # names the partitions a refresh rewrites, /gpt/part/N (or /mbr/part/N on a disk with no GPT, FreeBSD's,
-# whose slices it hashes); layout rows never enter the OS manifest.
+# whose slices it hashes); layout rows never enter the OS manifest.  bko-rescue is optional until
+# docs/design/rescue-tui.md's RT13 (an image built from a rescue-bin without the platform has none).
 # Linux's /boot.catalog holds only the boot images' positions, which move with the layer's size: the
 # layout compares it with those masked.
 linux	iso	/.disk/backotter.json	marker
@@ -18,29 +19,34 @@ linux	iso	/casper/ubuntu-server-minimal.backotter.size	rewritten
 linux	layer	/usr/local/bin/restic-bko	bin
 linux	layer	/usr/local/bin/rustic-bko	bin
 linux	layer	/usr/local/bin/bko-holt	bin
+linux	layer	/usr/local/bin/bko-rescue	bin	optional
 linux	layout	/gpt/part/1	rewritten
 linux	layout	/gpt/part/3	rewritten
 freebsd	root	/usr/local/bin/restic-bko	bin
 freebsd	root	/usr/local/bin/rustic-bko	bin	optional
 freebsd	root	/usr/local/bin/bko-holt	bin
+freebsd	root	/usr/local/bin/bko-rescue	bin	optional
 freebsd	root	/.disk/backotter.json	marker
 freebsd	layout	/mbr/part/2	rewritten
 freebsd	layout	/mbr/part/3	rewritten
 netbsd	root	/usr/local/bin/restic-bko	bin
 netbsd	root	/usr/local/bin/rustic-bko	bin	optional
 netbsd	root	/usr/local/bin/bko-holt	bin
+netbsd	root	/usr/local/bin/bko-rescue	bin	optional
 netbsd	root	/.disk/backotter.json	marker
 netbsd	layout	/gpt/part/2	rewritten
 netbsd	layout	/gpt/part/3	rewritten
 openbsd	root	/usr/local/bin/restic-bko	bin
 openbsd	root	/usr/local/bin/rustic-bko	bin	optional
 openbsd	root	/usr/local/bin/bko-holt	bin
+openbsd	root	/usr/local/bin/bko-rescue	bin	optional
 openbsd	root	/.disk/backotter.json	marker
 openbsd	layout	/mbr/part/2	rewritten
 openbsd	layout	/mbr/part/4	rewritten
 dragonfly	root	/usr/local/bin/restic-bko	bin
 dragonfly	root	/usr/local/bin/rustic-bko	bin	optional
 dragonfly	root	/usr/local/bin/bko-holt	bin
+dragonfly	root	/usr/local/bin/bko-rescue	bin	optional
 dragonfly	root	/.disk/backotter.json	marker
 freebsd	root	/etc/fstab	id
 freebsd	root	/conf/base/etc/fstab	id
@@ -56,11 +62,13 @@ illumos	stick	/.disk/backotter.json	marker	optional
 illumos	archive	/usr/local/bin/restic-bko	bin
 illumos	archive	/usr/local/bin/rustic-bko	bin
 illumos	archive	/usr/local/bin/bko-holt	bin
+illumos	archive	/usr/local/bin/bko-rescue	bin	optional
 illumos	archive	/.disk/backotter.json	marker
 illumos	layout	/gpt/part/3	rewritten
 illumos	layout	/gpt/part/4	rewritten
 haiku	bfs	/system/non-packaged/bin/rustic-bko	bin
 haiku	bfs	/system/non-packaged/bin/bko-holt	bin
+haiku	bfs	/system/non-packaged/bin/bko-rescue	bin	optional
 haiku	bfs	/.disk/backotter.json	marker
 haiku	layout	/mbr/part/1	rewritten
 haiku	layout	/mbr/part/3	rewritten

@@ -13,6 +13,12 @@ The catalog is what each budget item (budgets.ITEMS) grinds: units of (class,
 target), rotated by dispatch.  Target names follow the spec's tables; the
 steps that build them (OG2-4..10) own the final names and keep this list in
 step with theirs.
+
+Job JSON fields beyond make_job's (OG2-3): `round_bin` (the round's bin dir its tools are checked
+against, guard.py; default the .../round<R>/bin they lie in), `wt` (the tree to build and run
+from; og2-wt when absent, a patch plant's copy plant-NAME), and on a plant job only (`plant`
+NAME, made by `og2 prove`, never by dispatch) `plant_kind` (patch or wrap), `plant_real` ({tool:
+the round binary its wrapper runs}) and `plant_sha256` (the wrapper's).
 """
 
 import os

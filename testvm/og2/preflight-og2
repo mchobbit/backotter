@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""preflight-og2: is this controller ready for OtterGrind2?  OtterGrind2's own checks
+(docs/design/ottergrind2.md §8.2 "preflight --og2", §4.1, §10).  Checks only; it fixes, makes,
+syncs and starts nothing, and asks no host.
+
+    testvm/og2/preflight-og2 [--hosts H,H,...] [--checkout DIR] [--json]
+    testvm/og2/og2 preflight ...          (the same)
+
+testvm/ottergrind/preflight is shared with OtterGrind1 and synced to the farm: §18 holds its
+edits for Phase 2.  Until then these checks live here; in Phase 2 `preflight --og2` runs this
+script and adds its lines (testvm/og2/phase2/preflight-og2.diff).
+
+Prints one line per check, PASS, WARN or FAIL (preflight's format), exits 1 when any FAILs.
+
+Checks:
+  og2:root        OG2_ROOT (~/backotter-work/og2) and its prove/, findings/, fork-items/, runs/
+                  are writable dirs (WARN when not made yet: og2 makes them on first use)
+  og2:wt          OG2_WT's parent is writable; an og2-wt there holds no OG2-PLANT
+  og2:leaks       no OG2-OVERLAY or OG2-PLANT in the checkout's holt/ or rescue/ (§4.1)
+  og2:plants      every testvm/og2/plants/*.diff adds OG2-PLANT to holt/ or rescue/ only, every
+                  *.wrap is a marked #!/bin/sh wrapper that runs @OG2_REAL@ (§10); a plant
+                  without NAME.json is WARN (not provable yet)
+  og2:overlay     every overlay/APPEND line carries OG2-OVERLAY
+  og2:wrap-files  no *.wrap file in the checkout outside testvm/og2/plants/ and testvm/og2/tests/
+  og2:host-check  per host, OG2_ROOT/host-check/HOST.json ({"t": UTC, "ok": true}, written by
+                  testvm/og2/host-check, OG2-1) not older than 7 days
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from og2lib import (REPO, guard as G, lanes as L, og2_root, parse_utc, plants as PL, read_json,  # noqa: E402
+                    wt as WT, wt_dir)
+
+HOST_CHECK_MAX_AGE_S = 7 * 86400
+STORE_DIRS = ("prove", "findings", "fork-items", "runs")
+results = []
+
+
+def report(status, name, detail):
+    results.append({"status": status, "check": name, "detail": detail})
+
+
+def writable_dir(p):
+    return os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)
+
+
+def nearest_existing(p):
+    while not os.path.exists(p):
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+    return p
+
+
+def check_root(a):
+    root = og2_root()
+    if not os.path.exists(root):
+        base = nearest_existing(root)
+        if writable_dir(base):
+            report("WARN", "og2:root", f"{root} not made yet (og2 makes it on first use)")
+        else:
+            report("FAIL", "og2:root", f"{root} missing and {base} is not writable")
+        return
+    if not writable_dir(root):
+        report("FAIL", "og2:root", f"{root} is not a writable dir")
+        return
+    bad = [d for d in STORE_DIRS if os.path.exists(os.path.join(root, d)) and not writable_dir(os.path.join(root, d))]
+    if bad:
+        report("FAIL", "og2:root", f"not writable dirs in {root}: {', '.join(bad)}")
+    else:
+        report("PASS", "og2:root", root)
+
+
+def check_wt(a):
+    w = wt_dir()
+    base = nearest_existing(os.path.dirname(w))
+    if not writable_dir(base):
+        report("FAIL", "og2:wt", f"{base} (for {w}) is not writable")
+        return
+    if os.path.isdir(w):
+        hits = G.tree_plants(w)
+        if hits:
+            report("FAIL", "og2:wt", f"{w} holds {G.PLANT_MARK} ({', '.join(hits[:3])}): a leaked plant; og2 dispatch "
+                                     "remakes og2-wt from the checkout")
+            return
+    report("PASS", "og2:wt", w + ("" if os.path.isdir(w) else " (made by og2 dispatch)"))
+
+
+def check_leaks(a):
+    hits = WT.leak_check(a.checkout)
+    if hits:
+        report("FAIL", "og2:leaks", f"{len(hits)} hit(s) in holt/ or rescue/: "
+                                    + ", ".join(f"{p} ({m})" for p, m in hits[:4]) + "; overlays and plants are "
+                                    "for copies only")
+    else:
+        report("PASS", "og2:leaks", f"no {G.OVERLAY_MARK} or {G.PLANT_MARK} in {a.checkout}'s holt/ and rescue/")
+
+
+def check_plants(a):
+    pdir = os.path.join(a.checkout, "testvm", "og2", "plants")
+    bad = G.plant_files(pdir)
+    if bad:
+        report("FAIL", "og2:plants", "; ".join(why for _, why in bad[:4]))
+        return
+    rows = PL.listing(pdir)
+    unready = [n for n, spec, why in rows if why]
+    if unready:
+        report("WARN", "og2:plants", f"{len(rows) - len(unready)} of {len(rows)} provable; not yet: "
+                                     + ", ".join(unready[:6]) + (" ..." if len(unready) > 6 else ""))
+    else:
+        report("PASS", "og2:plants", f"{len(rows)} plant(s), each provable")
+
+
+def check_overlay(a):
+    bad = G.overlay_lines(os.path.join(a.checkout, "testvm", "og2", "overlay", "APPEND"))
+    if bad:
+        report("FAIL", "og2:overlay", "; ".join(bad[:4]))
+    else:
+        report("PASS", "og2:overlay", f"overlay/APPEND's lines all carry {G.OVERLAY_MARK}")
+
+
+def check_wrap_files(a):
+    r = subprocess.run(["git", "-C", a.checkout, "ls-files", "-co", "--exclude-standard", "*.wrap"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        report("WARN", "og2:wrap-files", f"git ls-files: {r.stderr.strip()[-200:]}")
+        return
+    stray = [p for p in r.stdout.splitlines()
+             if p and not p.startswith(("testvm/og2/plants/", "testvm/og2/tests/"))]
+    if stray:
+        report("FAIL", "og2:wrap-files", "wrappers outside testvm/og2/plants/: " + ", ".join(stray[:4]))
+    else:
+        report("PASS", "og2:wrap-files", "no *.wrap outside testvm/og2/plants/ and tests/")
+
+
+def check_host_check(a):
+    now = time.time()
+    for h in a.hosts:
+        p = os.path.join(og2_root(), "host-check", f"{h}.json")
+        rec = read_json(p)
+        if not isinstance(rec, dict):
+            report("FAIL", f"og2:host-check:{h}", f"no {p} (testvm/og2/host-check, OG2-1)")
+            continue
+        t = parse_utc(rec.get("t"))
+        if t is None or now - t > HOST_CHECK_MAX_AGE_S:
+            report("FAIL", f"og2:host-check:{h}",
+                   f"{rec.get('t') or 'no time'}: older than 7 days; run host-check again")
+        elif not rec.get("ok"):
+            report("FAIL", f"og2:host-check:{h}", f"not green ({rec.get('t')}): "
+                                                  + "; ".join(str(x) for x in (rec.get("fails") or [])[:3]))
+        else:
+            report("PASS", f"og2:host-check:{h}", f"green {rec.get('t')}")
+
+
+CHECKS = (check_root, check_wt, check_leaks, check_plants, check_overlay, check_wrap_files, check_host_check)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="preflight-og2", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--hosts", default=",".join(L.GRIND_HOSTS), help="grind hosts (default %(default)s)")
+    ap.add_argument("--checkout", default=REPO, help="the checkout to check (default this one)")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    a.hosts = [h.strip() for h in a.hosts.split(",") if h.strip()]
+    del results[:]
+    for f in CHECKS:
+        try:
+            f(a)
+        except Exception as e:   # a check that breaks is a FAIL, never a crash (as preflight)
+            report("FAIL", f.__name__, f"{type(e).__name__}: {e}")
+    fails = sum(r["status"] == "FAIL" for r in results)
+    warns = sum(r["status"] == "WARN" for r in results)
+    if a.json:
+        print(json.dumps(results, indent=1))
+    else:
+        for r in results:
+            print("%-4s %-28s %s" % (r["status"], r["check"], r["detail"]))
+    print("preflight-og2: %s (%d FAIL, %d WARN, %d checks)" % ("FAIL" if fails else "PASS", fails, warns, len(results)),
+          file=sys.stderr if a.json else sys.stdout)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

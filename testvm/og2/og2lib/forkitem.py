@@ -7,7 +7,9 @@ write(): OG2_ROOT/fork-items/SIG/, self-contained (the forks' repos have no og2 
   replay.sh   the replay command, with the og2 files it runs copied beside it (files/)
 Severity: high silent-wrong, repo-broken; medium a metadata, parity or re-restore difference;
 low an uncoded or misnamed failure.  Then the SIG is fork-reported (counted, replayed, not
-re-filed).  A plant's item goes to the prove store (OG2-3), never here.  t2-row items (a
+re-filed).  A plant's item goes to its prove store (ROOT = OG2_ROOT/prove/RUN, plants.py), never
+to OG2_ROOT/fork-items/: write() refuses a plant SIG or plant=True anywhere else, and prompt()
+reads OG2_ROOT's items only.  t2-row items (a
 fork:* gate FAIL, its cell, run and `t2 explain` excerpt) are OG2-11's.
 
 prompt(): at Report, the items copied to NOTES_DIR/out/fork-items/ and PROMPT.md written there
@@ -41,12 +43,16 @@ def severity(rec):
 
 def write(sig, meta=None, evidence=(), inputs=(), replay=None, replay_files=(), root=None, plant=False):
     """The item dir of fork SIG; its path."""
-    if plant:
-        raise Og2Error("a plant's fork item goes to the prove store (OG2-3), never fork-items/")
+    from .plants import is_store
+    if plant and not is_store(root):
+        raise Og2Error("a plant's fork item goes to its prove store (og2 fork-item SIG --prove RUN), "
+                       "never fork-items/")
     recs = findings.state(root)
     rec = recs.get(sig)
     if not rec:
         raise Og2Error(f"no finding {sig}")
+    if rec.get("plant") and not is_store(root):
+        raise Og2Error(f"{sig} is plant {rec['plant']}'s: its fork item goes to the prove store only")
     if not rec.get("fork"):
         raise Og2Error(f"{sig} is not a fork finding (no tool): the loop fixes it, no fork item")
     meta = dict(meta or {})

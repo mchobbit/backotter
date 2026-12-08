@@ -14,6 +14,8 @@ asked.  Dispatcher.run() is the live loop: lock, og2-wt, --after-net, then every
 hosts' probes, the net's state, waiting jobs over a lane that narrowed told to leave
 (CMP_RESERVE_STOP, exit 75, their share re-queued), a fill, starts; a TERM (or OG2_ROOT/
 runs/RUN/stop) touches the stop files on every host and waits up to 10 min for the jobs.
+Before each start the wrapper guard (guard.dispatch_refusals, §10): no plant job, no `*.wrap` or
+non-round tool path; og2-host checks the tools' sha256 and the job dir again on the host.
 """
 
 import base64
@@ -23,7 +25,7 @@ import shlex
 import signal
 import time
 
-from . import Og2Error, budgets as B, canonical, jobs, lanes as L, og2_root, read_json, utc_now, write_json
+from . import Og2Error, budgets as B, canonical, guard, jobs, lanes as L, og2_root, read_json, utc_now, write_json
 
 POLL_S = 60
 STOP_WAIT_S = 600
@@ -34,7 +36,7 @@ FIRST = ("RM", "RMvm")
 
 class Planner:
     def __init__(self, table, hosts, shares, run, cycle, cutoff, window_end, catalog=None, classes=None,
-                 tools=None, prefer=None):
+                 tools=None, prefer=None, round_bin=None):
         self.table, self.hosts = table, list(hosts)
         self.left = {k: float(v) for k, v in shares.items()}
         self.run, self.cycle = run, cycle
@@ -45,6 +47,7 @@ class Planner:
         self.ptr = {k: 0 for k in self.left}
         self.n = 0
         self.tools = dict(tools or {})
+        self.round_bin = round_bin
         self.prefer = prefer          # (hosts, unit) -> ranked hosts (pick-host), or None
         self.used = {k: 0.0 for k in self.left}
 
@@ -87,6 +90,8 @@ class Planner:
                     self.n += 1
                     j = jobs.make_job(self.run, self.cycle, item, B.source_of(item) if item in B.ITEMS else item,
                                       u, self.n, host, w, tools=self.tools, now=now)
+                    if self.round_bin:
+                        j["round_bin"] = self.round_bin
                     j["end_by"] = now + w
                     live_by_host.setdefault(host, []).append(j)
                     sh = jobs.slots_of(u) * w / B.HOUR
@@ -278,6 +283,11 @@ class Dispatcher:
                 self._narrowed(net, live)
                 if now < self.p.window_end:
                     for j in self.p.fill(now, net, live):
+                        refused = guard.dispatch_refusals(j)
+                        if refused:
+                            self.say(f"og2: {j['job']} refused, not started: {'; '.join(refused[:3])}")
+                            self.p.refund(j)
+                            continue
                         keep, line = start_line(j)
                         rc, _, err = self.remote.start(j["host"], line, keep + "/launcher.log")
                         if rc:

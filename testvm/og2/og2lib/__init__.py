@@ -19,6 +19,8 @@ Modules (OG2-2 builds these; later steps add theirs):
 - forkitem.py  fork-item dirs and PROMPT.md (§5.5)
 - ledger.py    og2 rows in t2's ledger (§6)
 - janitor.py   og2's janitor rows and the verdict its `fails` keep reads
+- guard.py     tools by absolute path and their round sha256, the wrapper, plant and overlay guards
+- plants.py    planted bugs, `og2 prove` (host and controller sides), the prove store, proofs.jsonl
 
 Roots (each overridable; tests never use the defaults):
   OG2_ROOT       ~/backotter-work/og2 on the controller (findings, locks, runs)

@@ -12,8 +12,9 @@ starts from: the first example's input, its replay command (replay.txt) and log 
 testvm/og2/known.tsv (committed; its columns are `sig status file line message note`, OG2-4's
 targets/src/known.rs) holds known and fork-reported SIGs as rows with a SIG and `-` for file,
 line and message; its panic rows (sig `-`: a known panic site and message) are the fuzz hooks'
-and not read here.  A plant job's finding never reaches
-this store (§10): add() refuses it (the prove store is OG2-3's).
+and not read here.  A plant job's finding never reaches this store (§10): its events carry
+`plant` and add() refuses them anywhere but a prove store (OG2_ROOT/prove/RUN/, plants.py), which
+has this store's layout and is passed as ROOT.
 """
 
 import os
@@ -75,7 +76,8 @@ def state(root=None, known=None):
             else:
                 r = recs[s] = {"sig": s, "kind": e.get("kind"), "fields": e.get("fields"), "fork": e.get("fork"),
                                "summary": e.get("summary"), "status": "open", "count": 1, "first": e.get("t"),
-                               "sources": [], "targets": [], "examples": [], "parent": e.get("parent")}
+                               "sources": [], "targets": [], "examples": [], "parent": e.get("parent"),
+                               "plant": e.get("plant")}
             _example(r, e)
         elif e.get("ev") == "seen" and s in recs:
             recs[s]["count"] += 1
@@ -100,23 +102,30 @@ def _example(r, e):
 
 
 def add(events, root=None):
+    from .plants import is_store
+    prove = is_store(root)
     for e in events:
-        if e.get("plant"):
-            raise Og2Error(f"a plant job's finding ({e.get('sig')}) never reaches findings.jsonl (§10)")
+        if e.get("plant") and not prove:
+            raise Og2Error(f"a plant job's finding ({e.get('sig')}) never reaches findings.jsonl (§10): "
+                           "the prove store only")
     if events:
         append_jsonl(store_path(root), events)
+
+
+def _plant(job):
+    return {"plant": job["plant"]} if job.get("plant") else {}
 
 
 def new_event(sig, raw, fields, job, host):
     return _event("new", sig, kind=raw.get("kind"), fields=fields, fork=raw.get("fork"),
                   summary=(raw.get("summary") or "")[:200], source=job.get("source"), target=job.get("target"),
                   run=job.get("run"), host=host, job=job.get("job"), input=raw.get("input"),
-                  parent=raw.get("parent"))
+                  parent=raw.get("parent"), **_plant(job))
 
 
 def seen_event(sig, raw, job, host):
     return _event("seen", sig, source=job.get("source"), target=job.get("target"), run=job.get("run"),
-                  host=host, job=job.get("job"), input=raw.get("input"))
+                  host=host, job=job.get("job"), input=raw.get("input"), **_plant(job))
 
 
 def status_event(sig, status, note=None, commit=None):
@@ -165,7 +174,8 @@ def merge(other_root, root=None):
     """`og2 merge-findings DIR`: DIR's events not in ours (by id) appended, its findings/SIG/ and
     fork-items/SIG/ dirs copied where ours has none; (events added, dirs copied)."""
     mine = {e.get("id") for e in read_jsonl(store_path(root))}
-    theirs = [e for e in read_jsonl(store_path(other_root)) if e.get("id") and e["id"] not in mine]
+    theirs = [e for e in read_jsonl(store_path(other_root))
+              if e.get("id") and e["id"] not in mine and not e.get("plant")]      # a plant's: never (§10)
     if theirs:
         append_jsonl(store_path(root), theirs)
     copied = 0

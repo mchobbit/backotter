@@ -12,14 +12,22 @@
                                     --hosts, the stop files on those hosts instead
   og2 collect RUN [--hosts H,H]     the run's small results from the hosts, indexed
   og2 dedup RUN [--out PATH]        SIGs for the collected findings, the store's events, the TSV
-  og2 fork-item SIG [...]           a fork item dir (og2lib/forkitem.py)
+  og2 fork-item SIG [--prove RUN] [...]   a fork item dir (og2lib/forkitem.py); --prove: a plant's,
+                                    in that prove store (OG2_ROOT/prove/RUN), never fork-items/
   og2 fork-prompt --notes DIR --label L --round R [--restic-ver V --rustic-ver V]
                   [--controller linux-og|mac-main] [--handoff-ssh DEST]   PROMPT.md (§5.5)
   og2 grind CYCLE --wall W --hosts H,H   by hand (§8.8): dispatch, collect, dedup, ledger rows
   og2 merge-findings DIR            union another controller's store into ours (the user's OK)
   og2 ledger-flush RUN              write a run's held ledger rows once t2 knows family og2
+  og2 prove NAME... | --canary | --list   (--host H | --local) [--tools restic=ABS,rustic=ABS]
+        [--round-bin ABS] [--run RUN] [--no-sync] [--plants DIR --from TREE (--local only)]
+        planted bugs (§10, og2lib/plants.py): each plant's job on a throwaway copy (patch) or with
+        its wrapper (wrap) on host H (or here), found or not, in the prove store OG2_ROOT/prove/RUN
+        and OG2_ROOT/proofs.jsonl; the copy deleted.  --canary: two plants rotated per launch.
+        Exit 0 every plant found, 1 one missed
+  og2 preflight [--hosts H,H] [--json]   testvm/og2/preflight-og2: og2's controller checks (§8.2)
   og2 self-test                     og2's unit tests (testvm/og2/tests)
-  og2 regress | replay | check-weak | prove   built in later steps (each says which)
+  og2 regress | replay | check-weak   built in later steps (each says which)
 
 Roots: OG2_ROOT (~/backotter-work/og2), T2_MAC_ROOT (t2's, for its locks and ledger).
 Exit: 0 fine, 1 failed, 2 usage or a refusal, 3 a word built in a later step, 5 stopped.
@@ -36,10 +44,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from og2lib import (Og2Error, budgets as B, collect as C, dedup as D, dispatch as DP, findings as F,  # noqa: E402
-                    forkitem as FI, jobs as J, lanes as L, ledger as LG, mac_root, og2_root, parse_duration,
-                    parse_utc, pid_alive, read_json, read_jsonl, remote as R, wt as WT)
+                    forkitem as FI, guard as G, jobs as J, lanes as L, ledger as LG, mac_root, og2_root,
+                    parse_duration, parse_utc, pid_alive, plants as PL, read_json, read_jsonl, remote as R,
+                    short_host, wt as WT)
 
-LATER = {"regress": "OG2-11", "replay": "OG2-11", "check-weak": "OG2-10", "prove": "OG2-3"}
+LATER = {"regress": "OG2-11", "replay": "OG2-11", "check-weak": "OG2-10"}
 
 
 def say(*a):
@@ -133,6 +142,11 @@ def cmd_dispatch(a):
     if a.dry:
         return dry(a, table, hosts, shares, run)
     WT.refuse_leaks()
+    tools = tools_arg(a.tools)
+    for k, v in sorted(tools.items()):
+        why = G.tool_refusal(k, v, a.round_bin, need_file=False)
+        if why:
+            raise Og2Error(f"--tools: {why}")
     built = [c for c in J.BUILT if c != "noop"]
     if not built and not a.classes:
         raise Og2Error("no grind class is built yet (fuzz OG2-4, prop OG2-5, guest OG2-6, faultguest/rescuer OG2-7, "
@@ -161,7 +175,7 @@ def cmd_dispatch(a):
             return rem.pick_host(ok, J.reserve_of(u), u.get("guest"), needs)
 
         p = DP.Planner(table, hosts, shares, run, a.cycle, cut, now + window_s, classes=classes,
-                       tools=tools_arg(a.tools), prefer=prefer)
+                       tools=tools, prefer=prefer, round_bin=a.round_bin)
         return DP.Dispatcher(p, rem, hosts, run, mac_root()).run_loop()
     finally:
         lock.release()
@@ -263,7 +277,13 @@ def cmd_dedup(a):
 
 def cmd_fork_item(a):
     meta = {k: getattr(a, k) for k in ("round", "host", "os", "fs", "summary") if getattr(a, k)}
-    d = FI.write(a.sig, meta, evidence=a.evidence or (), inputs=a.input or (), replay=a.replay)
+    root = None
+    if a.prove:
+        root = PL.store_dir(a.prove)
+        if not PL.is_store(root):
+            raise Og2Error(f"--prove {a.prove}: no prove store {root}")
+    d = FI.write(a.sig, meta, evidence=a.evidence or (), inputs=a.input or (), replay=a.replay, root=root,
+                 plant=bool(a.prove))
     say(d)
     return 0
 
@@ -313,6 +333,114 @@ def cmd_flush(a):
     return 0
 
 
+PROVE_WAIT_POLL_S = 30
+
+
+def prove_remote(rem, host, name, run, tools, round_bin, wall_s, say_=None):
+    """One plant's job on HOST (og2-host prove under cmp-run.sh --reserve), waited for; its
+    prove.json (or None when it never wrote one)."""
+    import shlex
+    spec = PL.load(name)
+    jid = f"prove-{name}"
+    keep = f"{DP.HOST_ROOT_REMOTE}/runs/{run}/{jid}"
+    q = shlex.quote
+    d, m = J.reserve_of(PL.unit_of(spec))
+    extra = "".join(f" --tools {q(k + '=' + v)}" for k, v in sorted(tools.items()))
+    extra += f" --round-bin {q(round_bin)}" if round_bin else ""
+    line = (f"cd ~/backotter-work && mkdir -p {q(keep)} && WEAR_TAG={q(J.wear_tag(run, jid))} "
+            f"CMP_RESERVE_STOP={q(keep + '/stop')} ./cmp-run.sh --reserve {d:g} {m:g} nice -n 19 "
+            f"python3 {DP.HOST_OG2} prove {q(name)} {q(run)}{extra}; echo $? >{q(keep)}/launcher.exit")
+    rc, _, err = rem.start(host, line, keep + "/launcher.log")
+    if rc:
+        raise Og2Error(f"{host}: prove {name} not started: {err.strip()[-200:]}")
+    end = time.time() + wall_s + J.OVERRUN_S + 900
+    while True:
+        rc, out, _ = rem.run(host, f"cat {q(keep)}/prove.json 2>/dev/null || cat {q(keep)}/launcher.exit")
+        try:
+            got = json.loads(out) if rc == 0 and out.strip() else None
+        except ValueError:
+            got = None
+        if isinstance(got, dict):
+            return got
+        if rc == 0 and out.strip().isdigit():
+            return None                    # og2-host ended without a prove.json
+        if time.time() > end:
+            return None
+        time.sleep(PROVE_WAIT_POLL_S)
+
+
+def cmd_prove(a):
+    pdir = a.plants or PL.plants_dir()
+    if a.list:
+        for n, spec, why in PL.listing(pdir):
+            last = [p for p in read_jsonl(PL.proofs_path()) if p.get("plant") == n]
+            st = ("found" if last[-1].get("found") else "MISSED") + f" {last[-1].get('t')}" if last else "never proven"
+            say(f"{n:32} {(spec or {}).get('kind', '-'):5} {(spec or {}).get('harness', '-'):10} "
+                f"{why or st}")
+        return 0
+    if bool(a.host) == bool(a.local):
+        raise Og2Error("og2 prove: say where: --host H (a grind host) or --local (here)")
+    if (a.plants or a.src) and not a.local:
+        raise Og2Error("--plants and --from are --local's (a host proves its og2-wt's plants)")
+    names = PL.canary(pdir) if a.canary else list(a.names or ())
+    if not names:
+        raise Og2Error("og2 prove: name a plant (or --canary, --list)")
+    specs = [PL.load(n, pdir) for n in names]
+    tools = tools_arg(a.tools)
+    for k, v in sorted(tools.items()):
+        why = G.tool_refusal(k, v, a.round_bin, need_file=bool(a.local))
+        if why:
+            raise Og2Error(f"--tools: {why}")
+    WT.refuse_leaks()
+    run = a.run or PL.new_run()
+    store = PL.open_store(run, names)
+    commit = None
+    if not a.no_sync:
+        rec = WT.make(WT_DIR(), worktree=a.worktree)
+        commit = rec.get("commit") if not rec.get("worktree") else None
+        if a.host:
+            rc, err = WT.push(R.Remote(), [a.host], WT_DIR())[a.host]
+            if rc:
+                raise Og2Error(f"{a.host}: og2-wt push failed: {err}")
+    missed = 0
+    for spec in specs:
+        n = spec["name"]
+        if a.local:
+            out = PL.prove_here(n, run, pdir, src=a.src, tools=tools, round_bin=a.round_bin)
+            host = short_host()
+            from og2lib import host_root
+            keep = J.keep_dir(host_root(), run, f"prove-{n}")
+            jd = os.path.join(store, "hosts", host, f"prove-{n}")
+            PL.copy_small(keep, jd)
+        else:
+            rem = R.Remote()
+            host = a.host
+            out = prove_remote(rem, host, n, run, tools, a.round_bin, PL.wall_of(spec))
+            filt = ("+ */",) + tuple(f"+ {x}" for x in PL.SMALL) + ("+ artifacts/**", "- *")
+            rem.pull(host, f"{C.HOST_RUNS}/{run}", os.path.join(store, "hosts", host), filters=filt,
+                     max_size=C.MAX_SIZE)
+            jd = os.path.join(store, "hosts", host, f"prove-{n}")
+            if out is None:
+                out = {"plant": n, "run": run, "job": f"prove-{n}", "kind": spec["kind"], "found": False,
+                       "verdict": "HARNESS", "reason": f"{host}: og2-host prove wrote no prove.json"}
+        proof = PL.record(store, host, jd, out, canary_run=a.canary, commit=commit)
+        missed += not proof["found"]
+        say(f"og2 prove {n}: {'found' if proof['found'] else 'MISSED'} ({proof.get('verdict')}"
+            + (f", SIG {proof['sig']}" if proof.get("sig") else "")
+            + (f", {proof['reason']}" if proof.get("reason") and not proof["found"] else "")
+            + ("" if proof.get("cleaned", True) else ", COPY LEFT") + f") on {host}; store {store}")
+    return 1 if missed else 0
+
+
+def cmd_preflight(a):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("og2_preflight", os.path.join(HERE, "preflight-og2"))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("og2_preflight", loader))
+    loader.exec_module(m)
+    return m.main(list(a.rest or ()))
+
+
 def cmd_self_test(a):
     tests = os.path.join(HERE, "tests")
     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", tests, "-t", tests] +
@@ -345,6 +473,7 @@ def parser():
         p.add_argument("--classes", help="job classes to plan (live default: the built ones)")
         p.add_argument("--cutoff", help="UTC ISO: no job's wall past cutoff - 30 min")
         p.add_argument("--tools", help="restic=ABS,rustic=ABS: the round's binaries")
+        p.add_argument("--round-bin", help="the round's bin dir (default: the .../round<R>/bin the tools are in)")
         p.add_argument("--no-sync", action="store_true")
         p.add_argument("--worktree", action="store_true")
         if dry:
@@ -380,6 +509,7 @@ def parser():
     p.set_defaults(fn=cmd_dedup)
     p = sp.add_parser("fork-item")
     p.add_argument("sig")
+    p.add_argument("--prove", metavar="RUN", help="a plant's SIG: write into that prove store")
     for k in ("round", "host", "os", "fs", "summary", "replay"):
         p.add_argument(f"--{k}")
     p.add_argument("--evidence", action="append")
@@ -400,6 +530,23 @@ def parser():
     p = sp.add_parser("ledger-flush")
     p.add_argument("run")
     p.set_defaults(fn=cmd_flush)
+    p = sp.add_parser("prove")
+    p.add_argument("names", nargs="*", metavar="NAME")
+    p.add_argument("--canary", action="store_true")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--host")
+    p.add_argument("--local", action="store_true")
+    p.add_argument("--tools")
+    p.add_argument("--round-bin")
+    p.add_argument("--run")
+    p.add_argument("--no-sync", action="store_true")
+    p.add_argument("--worktree", action="store_true", help="og2-wt from the working tree, not HEAD")
+    p.add_argument("--plants", help="a plants dir (--local; og2's self-tests)")
+    p.add_argument("--from", dest="src", help="the tree to copy (--local; default og2-wt)")
+    p.set_defaults(fn=cmd_prove)
+    p = sp.add_parser("preflight")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_preflight)
     p = sp.add_parser("self-test")
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(fn=cmd_self_test)
@@ -411,6 +558,9 @@ def parser():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["preflight"]:              # its options are preflight-og2's own
+        return cmd_preflight(argparse.Namespace(rest=argv[1:]))
     a = parser().parse_args(argv)
     try:
         return a.fn(a)

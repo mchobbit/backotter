@@ -97,7 +97,7 @@ class ForkItems(og2test.Og2Case):
 
 class Cli(og2test.Og2Case):
     def test_later_words_name_their_step(self):
-        for w, step in (("regress", "OG2-11"), ("replay", "OG2-11"), ("check-weak", "OG2-10"), ("prove", "OG2-3")):
+        for w, step in (("regress", "OG2-11"), ("replay", "OG2-11"), ("check-weak", "OG2-10")):
             rc, out, err = og2test.run_cli([w, "x"])
             self.assertEqual(rc, 3, w)
             self.assertIn(f"built in {step}", err)

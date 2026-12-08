@@ -71,9 +71,17 @@ days=7; FAIL (a finding) holds it until the file is 14 days old (§5.1 "7 days; 
 finding"), then EXPIRED releases it. og2lib/janitor.py has the same rule; test_og2_janitor applies
 the diff to a scratch copy of the janitor and checks both agree.
 
-## 5. Not here
+## 5. preflight `--og2` (testvm/ottergrind/preflight)
 
-preflight `--og2` is OG2-12's (§8.2), also a Phase 2 commit.
+OG2-3 wrote og2's checks as `testvm/og2/preflight-og2` (also `og2 preflight`): og2's controller
+dirs, host-check results not older than 7 days, no OG2-PLANT or OG2-OVERLAY in holt/ or rescue/
+(nor in og2-wt), the plants' and the overlay's markers, no stray `*.wrap`.  preflight itself is
+OtterGrind1's, synced to the farm and in use, so §18 holds its edit for Phase 2:
+`preflight-og2.diff` beside this file (`patch -p1` from the repo root) adds `--og2`, which runs
+preflight-og2 and adds its lines; without `--og2` preflight runs exactly the checks it runs today.
+preflight is no Test2 digest input (layers.json names no testvm/ottergrind path), so the edit
+re-keys nothing.  test_og2_plants' test_phase2_preflight_diff applies it to a scratch copy.
+OG2-12 (`ottergrind2.js`, docs) calls `preflight --og2` once it is in.
 
 ## Contradictions found while building OG2-2 (the spec is not edited)
 

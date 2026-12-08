@@ -11,14 +11,22 @@ verdict.json, findings.jsonl, artifacts/), RAM /mnt/bko-ram/og2-RUN-JOB (the liv
 PASS deletes it, otherwise its artifacts/ move to KEEP first).
 
 run_job(): refuses a bad job JSON; ends at once (STOPPED) when RUN/stop or KEEP/stop is there;
-starts the class's handler as a child in a session of its own, records it in KEEP/pids
-("PID proc"; a handler adds "PID root" for a root child and "PID qmp SOCKET" for a guest), and
+then the wrapper and plant guard (guard.job_refusals, §4, §10) before the first call: a refused
+job is HARNESS with reason "refused: ..." and runs nothing; then it starts the class's handler
+as a child in a session of its own, records it in KEEP/pids ("PID proc"; a handler adds "PID
+root" for a root child and "PID qmp SOCKET" for a guest), and
 polls every POLL_S (30 s) for the stop files and its wall: on a stop, or past wall + 10 min, it
 ends only the pids in KEEP/pids: fuzzers (proc) SIGINT, then SIGKILL after GRACE_S (30 s);
 root children `sudo -n kill`; guests QMP quit.  The verdict: PASS (exit 0, no finding), FAIL
 (raw findings in KEEP/findings.jsonl), HARNESS (another exit, a class not built yet, the
 overrun), STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT); today only og2's
-test class `noop` (sleep; params: seconds, exit, finding, ignore_int).
+test class `noop` (sleep; params: seconds, exit, finding, ignore_int; cmd: an argv run once with
+{tree}, {keep}, {ram} and {tool:NAME} filled in, and crash_on_fail: its failing output is a crash
+finding: og2's plant self-tests use it as a harness).
+
+A handler's environment: OG2_JOB (KEEP/job.json, its tools map: call tools only by those absolute
+paths, §4), OG2_KEEP, OG2_RAM, OG2_WALL_S, OG2_PARAMS, and OG2_TREE: the tree to build and run
+from: og2-wt, or a patch plant's copy plant-NAME (the job's `wt`).
 """
 
 import json
@@ -30,8 +38,8 @@ import subprocess
 import sys
 import time
 
-from . import (Og2Error, canonical, host_root, jobs, pid_alive, ram_root, read_json, read_jsonl, short_host,
-               utc_now, write_json)
+from . import (Og2Error, canonical, guard, host_root, jobs, pid_alive, ram_root, read_json, read_jsonl,
+               short_host, utc_now, write_json, wt_dir)
 
 POLL_S = float(os.environ.get("OG2_POLL_S") or 30)
 GRACE_S = float(os.environ.get("OG2_GRACE_S") or 30)
@@ -66,6 +74,25 @@ if p.get("finding"):
     with open(os.path.join(os.environ["OG2_KEEP"], "findings.jsonl"), "a") as f:
         for r in (p["finding"] if isinstance(p["finding"], list) else [p["finding"]]):
             f.write(json.dumps(r) + "\n")
+if p.get("cmd"):
+    import subprocess
+    tools = json.loads(os.environ.get("OG2_TOOLS") or "{}")
+    def fill(x):
+        for k, v in (("{tree}", "OG2_TREE"), ("{keep}", "OG2_KEEP"), ("{ram}", "OG2_RAM")):
+            x = x.replace(k, os.environ[v])
+        for k, v in tools.items():
+            x = x.replace("{tool:" + k + "}", v)
+        return x
+    r = subprocess.run([fill(x) for x in p["cmd"]], capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    sys.stdout.write(r.stderr)
+    if r.returncode and p.get("crash_on_fail"):
+        out = r.stdout + r.stderr
+        with open(os.path.join(os.environ["OG2_KEEP"], "findings.jsonl"), "a") as f:
+            f.write(json.dumps({"kind": "crash", "report": out[-20000:],
+                                "summary": (out.strip().splitlines() or ["exit %d" % r.returncode])[0][:200]}) + "\n")
+    elif r.returncode:
+        sys.exit(r.returncode)
 end = time.time() + float(p.get("seconds", 0))
 while time.time() < end:
     time.sleep(0.05)
@@ -170,12 +197,16 @@ def end_pids(keep, grace=None, sleep=time.sleep):
 
 # --- the job ---------------------------------------------------------------------------------
 
-def _result(job, keep, verdict, rc, reason, start, ram):
+def _result(job, keep, verdict, rc, reason, start, ram, refused=None):
     n = len(read_jsonl(os.path.join(keep, "findings.jsonl")))
     end = time.time()
     res = {"job": job["job"], "run": job["run"], "cls": job["cls"], "source": job.get("source"),
            "target": job.get("target"), "host": short_host(), "verdict": verdict, "exit": rc, "reason": reason,
            "findings": n, "start": utc_now(start), "end": utc_now(end), "wall_s": int(end - start)}
+    if job.get("plant"):
+        res["plant"] = job["plant"]
+    if refused:
+        res["refused"] = refused
     write_json(os.path.join(keep, "result.json"), res)
     write_json(os.path.join(keep, "verdict.json"), {"case": job["job"], "verdict": verdict, "t": utc_now(end)})
     write_json(os.path.join(keep, "state.json"), {"status": "done", "pid": os.getpid(), "verdict": verdict,
@@ -203,12 +234,16 @@ def run_job(path, poll=None, now=time.time):
         write_json(os.path.join(keep, "job.json"), job)
     if stopped(job):
         return _result(job, keep, "STOPPED", None, "a stop file was there before the job started", start, ram)
+    refused = guard.job_refusals(job, keep, ram, default_tree=wt_dir())
+    if refused:
+        return _result(job, keep, "HARNESS", None, "refused: " + "; ".join(refused[:3]), start, ram, refused)
     argv, why = handler_argv(job)
     if argv is None:
         return _result(job, keep, "HARNESS", None, why, start, ram)
     os.makedirs(os.path.join(ram, "artifacts"), exist_ok=True)
     env = dict(os.environ, OG2_JOB=os.path.join(keep, "job.json"), OG2_KEEP=keep, OG2_RAM=ram,
-               OG2_WALL_S=str(job["wall_s"]), OG2_PARAMS=canonical(job.get("params") or {}), TMPDIR=ram)
+               OG2_WALL_S=str(job["wall_s"]), OG2_PARAMS=canonical(job.get("params") or {}), TMPDIR=ram,
+               OG2_TREE=job.get("wt") or wt_dir(), OG2_TOOLS=canonical(job.get("tools") or {}))
     with open(os.path.join(keep, "handler.log"), "ab") as log:
         p = subprocess.Popen(argv, cwd=ram, env=env, stdout=log, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=_child_signals)

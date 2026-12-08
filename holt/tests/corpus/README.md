@@ -764,6 +764,12 @@ made (no initrd).  slackware15-uefi's reruns the source's mkinitrd command
 (`/boot/initrd-tree/command_line`, with `-k 5.15.19`), copies the new
 `/boot/initrd.gz` over the ESP's EFI/BOOT and EFI/Slackware copies, and
 makes the `Slackware` NVRAM entry for `\EFI\Slackware\elilo.efi`.
+alpine325 (`make-bootstrap.sh alpine325`: alpine324's layout from Alpine
+3.25.0's minirootfs; BIOS, GRUB on the MBR, / on XFS, an ext4 /boot, swap,
+OpenRC; linux-lts 7.3), built on 2026-12-07, was added the next day from its
+HoltTest2 run `t2h-20261207T2305-5977` on chopin, PASS, dumped by the
+bko-holt 0.2.6 that run built.  Its golden plan differs from alpine324's only
+in its header's source line.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -1071,6 +1077,13 @@ with 130 of its 135, copland with 123 of its 128, cage with 120 of its 125,
 czerny with 118 of its 123, choubox with 96 of its 100, the Mac with the git
 e-mail, 0 findings (its plans scanned too); the same sha256 from both builds
 (src.json `ea3317b6...`, the row's index.tsv `20326c8c...`).
+So did alpine325 (2026-12-08), collected and built twice from a private
+directory on chopin (/bkoscratch/c325, the holt build in its RAM disk):
+chopin with 132 of its 137 strings and the raw dump's identifiers, cinqcent
+with 133 of its 138, copland, cage and czerny with 127 of their 132, choubox
+with 105 of its 109, the Mac with the git e-mail, 0 findings (its plans
+scanned on the Mac too); the same sha256 from both
+builds (src.json `7fcf313e...`, the row's index.tsv `806c3dab...`).
 
 ## The golden plans
 

@@ -422,8 +422,14 @@ def differences(before: dict[str, dict], after: dict[str, dict]) -> dict[str, li
             # hole. Not on ZFS, where st_blocks counts what compression left
             # and is a guess until the write is committed (debian13-zfs's
             # restores gave one 1274-byte file 10 blocks, or 2); Linux takes
-            # no swap file there anyway.
+            # no swap file there anyway. Nor for a source with holes (its own
+            # FIEMAP/SEEK_HOLE answer): ext4 and XFS count a file's extent-tree
+            # or mapping blocks in st_blocks, which can hide real holes behind
+            # blocks*512 >= size (mx25's locale-archive: 9 holes of 4 KiB), and
+            # the archivers keep those holes (their S3 rule 3, restic-bko
+            # 0.20.0+backotter.4, rustic-bko 0.12.0+backotter.7).
             if ("blocks" in b and "blocks" in a and b["size"] > 0 and not a.get("zfs")
+                    and not b["holes"]
                     and b["blocks"] * 512 >= b["size"] and a["blocks"] * 512 < a["size"]):
                 note("allocation lost", path)
         if b.get("target") != a.get("target"):

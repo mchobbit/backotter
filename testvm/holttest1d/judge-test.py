@@ -1172,6 +1172,39 @@ class Fs(unittest.TestCase):
         self.assertIn("DIFF symlink target: 1", out)
 
 
+class FsAllocation(unittest.TestCase):
+    """fsmeta.py's "allocation lost": a fully allocated file (a swap file)
+    restored sparse, not a source whose holes st_blocks hides behind its
+    extent-tree blocks (mx25's usr/lib/locale/locale-archive) restored with
+    them."""
+
+    def differences(self, b, a):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fsmeta", FSMETA)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m.differences({"f": b}, {"f": a})
+
+    SIZE = 74216944
+
+    def test_source_with_holes_restored_sparse(self):
+        b = meta("file", size=self.SIZE, blocks=145040, holes=True, hole_blocks=72)
+        a = meta("file", size=self.SIZE, blocks=145040 - 280 * 8, holes=True, hole_blocks=280)
+        self.assertEqual(self.differences(b, a), {})
+
+    def test_fully_allocated_source_restored_sparse(self):
+        b = meta("file", size=self.SIZE, blocks=145040, holes=False)
+        a = meta("file", size=self.SIZE, blocks=1000, holes=False)
+        self.assertEqual(self.differences(b, a), {"allocation lost": ["f"]})
+        a = meta("file", size=self.SIZE, blocks=1000, holes=True, hole_blocks=10)
+        self.assertEqual(self.differences(b, a), {"holes gained": ["f"], "allocation lost": ["f"]})
+
+    def test_not_on_zfs(self):
+        b = meta("file", size=self.SIZE, blocks=145040, holes=False)
+        a = meta("file", size=self.SIZE, blocks=1000, holes=False, zfs=True)
+        self.assertEqual(self.differences(b, a), {})
+
+
 
 def _have_zstd():
     try:
@@ -3876,6 +3909,113 @@ class ThinCounters(unittest.TestCase):
         self.assertIn("logical_volumes.2.data_used_bytes:", out)
 
 
+class Holders(unittest.TestCase):
+    """qf6b qubes43 (2026-12-03): sysfs lists a device's holders in the order
+    they were made, load's order of lvcreates on the restored disk: the set
+    is compared, not the order; a holder gone or new still counts."""
+
+    judge = Geli.judge
+
+    @staticmethod
+    def held(holders, renumber=False):
+        d = lvm_guest()
+        if renumber:
+            d = renumbered(d, {"dm-0": "dm-1", "dm-1": "dm-0"})
+            d["storage"]["dm_devices"].reverse()
+        d["storage"]["disks"][0]["partitions"][2]["holders"] = list(holders)
+        return d
+
+    def test_another_order_is_the_same_set(self):
+        rc, out = self.judge(self.held(["dm-0", "dm-1"]), self.held(["dm-1", "dm-0"]))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("holders", out)
+
+    def test_renumbered_and_reordered(self):
+        """After dm_by_name: the holders' names, in another order."""
+        rc, out = self.judge(self.held(["dm-0", "dm-1"]), self.held(["dm-0", "dm-1"], renumber=True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("compared by name", out)
+
+    def test_another_set_still_counts(self):
+        for dst in (["dm-1"], ["dm-1", "dm-0", "dm-2"]):
+            rc, out = self.judge(self.held(["dm-0", "dm-1"]), self.held(dst))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DIFF storage.disks.0.partitions.2.holders.", out)
+
+
+class ThinPoolData(unittest.TestCase):
+    """qf6b qubes43 (2026-12-03): a thin pool's data device (tdata, and the
+    tpool and pool devices over it) starts with whichever thin LV's blocks
+    the pool placed first, so its boot_code is what the restore wrote; and
+    lvcreate may split the pool's data or metadata LV into several segments
+    (8826 extents -> 5120 + 3706): their total and their kinds still count."""
+
+    judge = Geli.judge
+    BOOT = "a thin pool's data (its tdata, tpool and pool devices) starts with whichever thin LV's blocks"
+    SPLIT = "and in how many segments (their extents in all and their segments' types are the source's)"
+
+    @staticmethod
+    def pool(gap=296, layer="tdata", ids="s", tdata=None):
+        d = ThinPoolMade.thin(ids=ids) if ids == "s" else ThinPoolMade.thin(**ThinCounters.DST)
+        dm = {"name": "dm-2", "dm": {"dm_name": "vos--root-root_tdata", "vg": "vos-root", "lv": "root_tdata"},
+              "boot_code": {"kind": "grub2", "first_bytes": "eb639000", "grub_core_present": False,
+                            "post_mbr_gap": {"sectors": 2047, "nonzero_sectors_in_first_mib": gap}}}
+        if layer:
+            dm["dm"]["lv_layer"] = layer
+        d["storage"]["dm_devices"].append(dm)
+        if tdata is not None:
+            lv = next(x for x in d["storage"]["lvm"]["volume_groups"][0]["logical_volumes"] if x["name"] == "root_tdata")
+            lv["segments"] = tdata
+        return d
+
+    @staticmethod
+    def segs(*parts):
+        """Striped segments of (extents, PE, type) each, one after another."""
+        out, at = [], 0
+        for n, pe, *kind in parts:
+            out.append({"start_extent": at, "extent_count": n, "type": kind[0] if kind else "striped", "stripe_count": 1, "stripes": ["pv0", pe]})
+            at += n
+        return out
+
+    def test_pool_data_boot_code(self):
+        for layer in ("tdata", "tpool", "pool"):
+            rc, out = self.judge(self.pool(layer=layer), self.pool(gap=328, layer=layer, ids="d"))
+            self.assertEqual(rc, 0, out)
+            self.assertIn(self.BOOT, out)
+            self.assertIn("storage.dm_devices.2.boot_code.post_mbr_gap.nonzero_sectors_in_first_mib", out)
+
+    def test_other_boot_code_still_counts(self):
+        """A thin LV's own device (no layer), or the pool's metadata: compared."""
+        for layer in (None, "tmeta"):
+            rc, out = self.judge(self.pool(layer=layer), self.pool(gap=328, layer=layer, ids="d"))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DIFF storage.dm_devices.2.boot_code.post_mbr_gap.nonzero_sectors_in_first_mib: 296 -> 328", out)
+            self.assertNotIn(self.BOOT, out)
+
+    def test_split_data_lv(self):
+        rc, out = self.judge(self.pool(tdata=self.segs((4864, 256))), self.pool(ids="d", tdata=self.segs((2864, 512), (2000, 9000))))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(self.SPLIT, out)
+        self.assertIn("storage.lvm.volume_groups.0.logical_volumes.4.segments.1.extent_count", out)
+
+    def test_split_data_lv_of_another_size_or_kind_still_counts(self):
+        for dst in (self.segs((2864, 512), (1000, 9000)),
+                    self.segs((2864, 512), (2000, 9000, "raid1"))):
+            rc, out = self.judge(self.pool(tdata=self.segs((4864, 256))), self.pool(ids="d", tdata=dst))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DIFF storage.lvm.volume_groups.0.logical_volumes.4.segments.", out)
+            self.assertNotIn(self.SPLIT, out)
+
+    def test_split_plain_lv_still_counts(self):
+        """An LV not of a thin pool (init), split by the restore: compared."""
+        src, dst = self.pool(), self.pool(ids="d")
+        init = next(x for x in dst["storage"]["lvm"]["volume_groups"][0]["logical_volumes"] if x["name"] == "init")
+        init["segments"] = self.segs((128, 0), (128, 9000))
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.lvm.volume_groups.0.logical_volumes.0.segments.", out)
+
+
 class FsSnapshotHoles(unittest.TestCase):
     """anduinos2 (2026-11-17): load makes a deployment's snapshot from the
     restored live tree, and the restore keeps a file whose bytes match
@@ -4769,8 +4909,8 @@ class ZfsBootMenuBoot(unittest.TestCase):
 
 class Qubes(unittest.TestCase):
     """Qubes OS (docs/design/qubes.md, Q7): judge.py qubes holds a thin
-    snapshot's origin and new LV UUID, activation skip, a pool's used data
-    within 5 % and each raw volume's checksum; judge.py qubes-check the
+    snapshot's origin and new LV UUID, activation skip, a pool's sharing
+    and growth within 5 % and each raw volume's checksum; judge.py qubes-check the
     restored boot's bko-qubes-check lines; main lets a pool with snapshots
     renumber its thin devices.  The field names are bko-holt Q2-Q4's."""
 
@@ -4781,7 +4921,7 @@ class Qubes(unittest.TestCase):
             if origin:
                 seg["origin"] = origin
             return {"name": name, "id": f"{ids}{name}", "flags": list(flags), "creation_host": "dom0" if ids == "s" else "rescuer",
-                    "segments": [seg], "mapped_bytes": 100 * MIB if ids == "s" else 90 * MIB}
+                    "segments": [seg], "mapped_bytes": 6 * GIB if ids == "s" else 6 * GIB - 100 * MIB}
         lvs = [
             {"name": "vm-pool", "id": f"{ids}pool", "flags": [], "data_used_bytes": used, "metadata_used_bytes": 9 * MIB,
              "segments": [{"start_extent": 0, "extent_count": 8826, "type": "thin-pool", "metadata": "vm-pool_tmeta", "pool": "vm-pool_tdata",
@@ -4819,7 +4959,7 @@ class Qubes(unittest.TestCase):
         rc, out = self.run_judge(src=self.layout(), dst=self.layout(ids="d", used=12 * GIB + 50 * MIB, dev=7, tid=4))
         self.assertEqual(rc, 0, out)
         self.assertIn("a thin LV's device id in a pool with snapshots", out)
-        self.assertIn("a thin pool's used data and metadata, within 5 % of the source's", out)
+        self.assertIn("a thin pool's used data and metadata (judge.py qubes holds its sharing and its growth within 5 %)", out)
         self.assertIn("a thin LV's mapped blocks: a zero run the source had provisioned stays unprovisioned", out)
         self.assertNotIn("holds a filesystem the backup reads", out)
 
@@ -4852,7 +4992,7 @@ class Qubes(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("a thin LV's mapped blocks, where it holds a filesystem the backup reads", out)
         self.assertIn("a thin pool's used data and metadata, where its every thin LV holds a filesystem the backup reads", out)
-        self.assertIn("a thin pool's used data and metadata, within 5 % of the source's", out)
+        self.assertIn("a thin pool's used data and metadata (judge.py qubes holds its sharing and its growth within 5 %)", out)
         self.assertIn("a thin LV's mapped blocks: a zero run the source had provisioned stays unprovisioned", out)
         fs_lines = [l for l in out.splitlines() if "holds a filesystem the backup reads" in l]
         self.assertEqual(len(fs_lines), 2, out)
@@ -4874,13 +5014,15 @@ class Qubes(unittest.TestCase):
         rc, out = self.run_judge("qubes", src=self.layout(), dst=self.layout(ids="d", used=12 * GIB + 50 * MIB, dev=7))
         self.assertEqual(rc, 0, out)
         self.assertIn("2 thin snapshots made anew", out)
+        self.assertIn("pool qubes_dom0/vm-pool sharing 1.50 -> 1.47", out)
         self.assertIn("1 raw volumes' checksums as the source's", out)
 
     def test_qubes_diffs(self):
         cases = (
             (dict(dst=self.layout(ids="d", origin="vm-work-private-1-back")), "origin"),
             (dict(dst=self.layout(ids="s")), "the source's LV UUID"),
-            (dict(dst=self.layout(ids="d", used=14 * GIB)), "more than 5 % apart"),
+            (dict(dst=self.layout(ids="d", used=14 * GIB)), "data_used_bytes 12884901888 -> 15032385536, grown more than 5 %"),
+            (dict(dst=self.layout(ids="d", used=14 * GIB)), "sharing (its thin LVs' mapped bytes over its used data) 1.50 -> 1.26, down more than 5 %"),
             (dict(dst=self.layout(ids="d", skip=True)), "activation skip"),
             (dict(dst=self.layout(ids="d"), draw="qubes_dom0/vm-work-private bb\n"), "raw volume qubes_dom0/vm-work-private"),
         )
@@ -4929,6 +5071,78 @@ BKO-QUBES-CHECK DONE PASS
             rc, out = self.check(dst)
             self.assertEqual(rc, 1, out)
             self.assertIn(want, out)
+
+
+class QubesPools(unittest.TestCase):
+    """judge.py qubes over a Qubes thin pool's figures (qf6b qubes43,
+    2026-12-03): the restored pool may hold less data and metadata (a zero
+    run the source had provisioned stays unprovisioned) while its snapshots
+    share their origins' blocks as before; sharing that fell more than 5 %,
+    or data or metadata grown more than 5 %, fails."""
+
+    @staticmethod
+    def qubes(data, meta, mapped, ids="s"):
+        """A vm-pool of DATA and META used bytes holding an origin and its
+        snapshot, each of MAPPED bytes."""
+        lvs = [{"name": "vm-pool", "id": f"{ids}pool", "flags": [], "data_used_bytes": data, "metadata_used_bytes": meta,
+                "segments": [{"type": "thin-pool", "metadata": "vm-pool_tmeta", "pool": "vm-pool_tdata"}]},
+               {"name": "vm-a-private", "id": f"{ids}a", "flags": [], "mapped_bytes": mapped,
+                "segments": [{"type": "thin", "thin_pool": "vm-pool"}]},
+               {"name": "vm-a-private-1-back", "id": f"{ids}b", "flags": ["ACTIVATION_SKIP"], "mapped_bytes": mapped,
+                "segments": [{"type": "thin", "thin_pool": "vm-pool", "origin": "vm-a-private"}]}]
+        d = dump([], lvm={"volume_groups": [{"name": "qubes_dom0", "logical_volumes": lvs}]}, dm_devices=[])
+        d["storage"]["qubes"] = {"pools": ["vm-pool"]}
+        d["boot"] = {"xen": {"version": "4.19.5"}}
+        return d
+
+    SRC = (12702515200, 8065024, 15483994112)       # sharing 2.44
+
+    def judge(self, src, dst):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [os.path.join(tmp, n) for n in ("src.json", "dst.json", "src-raw.txt", "dst-raw.txt")]
+            for path, d in zip(paths, (src, dst)):
+                with open(path, "w") as f:
+                    json.dump(d, f)
+            for path in paths[2:]:
+                with open(path, "w") as f:
+                    f.write("qubes_dom0/vm-a-volatile " + "ab" * 32 + "\n")
+            r = subprocess.run([sys.executable, "-I", JUDGE, "qubes", *paths], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_qf6b_less_used_sharing_kept(self):
+        rc, out = self.judge(self.qubes(*self.SRC), self.qubes(12086083584, 7585792, 15035662336, ids="d"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pool qubes_dom0/vm-pool data_used_bytes 12702515200 -> 12086083584", out)
+        self.assertIn("pool qubes_dom0/vm-pool metadata_used_bytes 8065024 -> 7585792", out)
+        self.assertIn("pool qubes_dom0/vm-pool sharing 2.44 -> 2.49", out)
+
+    def test_sharing_lost(self):
+        """The snapshot's blocks copied, not shared: the pool's data about
+        doubles, and so its sharing halves."""
+        rc, out = self.judge(self.qubes(*self.SRC), self.qubes(24172167168, 8065024, 15035662336, ids="d"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF pool qubes_dom0/vm-pool: data_used_bytes 12702515200 -> 24172167168, grown more than 5 %", out)
+        self.assertIn("DIFF pool qubes_dom0/vm-pool: sharing (its thin LVs' mapped bytes over its used data) 2.44 -> 1.24, down more than 5 %", out)
+
+    def test_sharing_down_alone(self):
+        """Less data used, but the thin LVs map less still: sharing down 12 %."""
+        rc, out = self.judge(self.qubes(*self.SRC), self.qubes(12086083584, 7585792, 12950000000, ids="d"))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("DIFF "), 1, out)
+        self.assertIn("sharing (its thin LVs' mapped bytes over its used data) 2.44 -> 2.14", out)
+
+    def test_metadata_grown(self):
+        rc, out = self.judge(self.qubes(*self.SRC), self.qubes(12702515200, 8600000, 15483994112, ids="d"))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("DIFF "), 1, out)
+        self.assertIn("DIFF pool qubes_dom0/vm-pool: metadata_used_bytes 8065024 -> 8600000, grown more than 5 %", out)
+
+    def test_mapped_bytes_missing(self):
+        dst = self.qubes(12086083584, 7585792, 15035662336, ids="d")
+        del dst["storage"]["lvm"]["volume_groups"][0]["logical_volumes"][2]["mapped_bytes"]
+        rc, out = self.judge(self.qubes(*self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the restored dump: no mapped_bytes for its thin LV vm-a-private-1-back", out)
 
 
 class Tinyhat(unittest.TestCase):

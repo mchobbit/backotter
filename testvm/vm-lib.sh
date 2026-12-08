@@ -13,7 +13,8 @@
 #             throwaway copy), and wait for its sshd (VM_BOOT_TIMEOUT seconds,
 #             default 600).  The serial console goes to LOGDIR/serial.log,
 #             vm-run's output to LOGDIR/vm-run.log.  A guest whose disk asks
-#             for a passphrase on the console (vms/GUEST/console-passphrase)
+#             for a passphrase on the console (vms/GUEST/console-passphrase,
+#             or the file VM_CONSOLE_KEY names: a ZFS guest's zfs-passphrase)
 #             gets it typed there (console-boot.py).  Returns 1 if the guest
 #             didn't come up (QEMU is stopped then).
 #   vm_ssh COMMAND
@@ -91,10 +92,11 @@ vm_boot() {
     VM_GUEST=$guest VM_PORT=$port VM_KEY=$key
     # setsid: Ctrl-C here doesn't reach QEMU, and vm_halt does the stopping.
     # Not setsid -f: $! has to be vm-run itself.
-    if [[ -z ${VM_IMAGE:-} && -f $dir/console-passphrase ]]; then
+    local ckey=${VM_CONSOLE_KEY:-$dir/console-passphrase}
+    if [[ -z ${VM_IMAGE:-} && -f $ckey ]]; then
         # The console on a pipe, where console-boot.py logs it and types the
         # passphrase at each prompt for it.
-        SSH_PORT=$port setsid python3 "$VM_LIB_DIR/console-boot.py" "$logdir/serial.log" "$dir/console-passphrase" -- \
+        SSH_PORT=$port setsid python3 "$VM_LIB_DIR/console-boot.py" "$logdir/serial.log" "$ckey" -- \
             "$VM_LIB_DIR/vm-run" "${opts[@]}" "$@" "$image" </dev/null 2>"$logdir/vm-run.log" &
     else
         SSH_PORT=$port setsid "$VM_LIB_DIR/vm-run" "${opts[@]}" "$@" --serial-log "$logdir/serial.log" \

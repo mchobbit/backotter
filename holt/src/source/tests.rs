@@ -1,0 +1,2436 @@
+//! `source open` and `close` on fake machines: every command answered from
+//! tables (lsblk's JSON, mdadm, cryptsetup, LVM, zpool, btrfs), mounts and
+//! device nodes modelled so that what one step makes, the next sees.
+
+#![allow(clippy::many_single_char_names)]
+
+use super::host::{Host, Out};
+use super::open::Opts;
+use super::parse::LSBLK_COLUMNS;
+use crate::json::{Obj, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+const ALT: &str = "/mnt/bko-src";
+const STATE: &str = "/run/bko-holt/source.json";
+const WORK: &str = "/run/bko-holt/source";
+const SECRET: &str = "correct horse battery staple";
+
+#[derive(Clone)]
+enum Effect {
+    /// The answer of the command with this exact key from now on.
+    Answer(String, Out),
+    /// A path that is there now (a device node).
+    Node(String),
+    Gone(String),
+}
+
+#[derive(Clone)]
+struct MountRec {
+    source: String,
+    target: String,
+    fstype: String,
+    /// The subvolume's path (btrfs), "" for the top level or none.
+    sub: String,
+}
+
+/// A machine in tables (hooks fire when every word is in the command line).
+/// Commands: an exact answer, else one whose words
+/// all appear (the last added first), else the built-in ones (mount,
+/// umount, the closing commands, blockdev...), else exit 1.
+#[derive(Default)]
+struct Fake {
+    exact: RefCell<BTreeMap<String, Out>>,
+    words: RefCell<Vec<(Vec<String>, Out)>>,
+    hooks: Vec<(Vec<String>, Vec<Effect>)>,
+    files: RefCell<BTreeMap<String, String>>,
+    dirs: RefCell<BTreeSet<String>>,
+    nodes: RefCell<BTreeSet<String>>,
+    links: BTreeMap<String, String>,
+    real: BTreeMap<String, String>,
+    /// A filesystem's files, by its source device (btrfs: paths start
+    /// with the subvolume's).
+    content: BTreeMap<String, BTreeMap<String, String>>,
+    /// btrfs: the subvolume a mount without subvol= gets, and each ID's path.
+    default_sub: BTreeMap<String, String>,
+    subvol_ids: BTreeMap<u64, String>,
+    /// ZFS: each dataset's mount point (under the altroot).
+    zfs_mp: BTreeMap<String, String>,
+    mounts: RefCell<Vec<MountRec>>,
+    calls: RefCell<Vec<String>>,
+    /// Mounts that refuse to go: their targets.
+    stuck: RefCell<BTreeSet<String>>,
+    /// sysfs holders directories: what each lists.
+    holders: RefCell<BTreeMap<String, Vec<String>>>,
+    /// Devices' first bytes (`read_dev`).
+    dev_bytes: BTreeMap<String, Vec<u8>>,
+    /// Another `source open` or `close` holds the lock.
+    lock_held: bool,
+}
+
+fn key(argv: &[&str]) -> String {
+    argv.join(" ")
+}
+
+fn lsblk_key(paths: &[&str]) -> String {
+    let mut v = vec!["lsblk", "-J", "-p", "-o", LSBLK_COLUMNS];
+    v.extend(paths);
+    key(&v)
+}
+
+impl Fake {
+    fn new() -> Self {
+        let f = Self::default();
+        f.files.borrow_mut().insert("/run/k".into(), SECRET.into());
+        f
+    }
+    fn exact(self, k: &str, out: Out) -> Self {
+        self.exact.borrow_mut().insert(k.to_string(), out);
+        self
+    }
+    fn text(self, argv: &[&str], t: &str) -> Self {
+        self.exact(&key(argv), Out::text(t))
+    }
+    fn words(self, w: &[&str], out: Out) -> Self {
+        self.words
+            .borrow_mut()
+            .push((w.iter().map(ToString::to_string).collect(), out));
+        self
+    }
+    fn on(mut self, w: &[&str], e: Vec<Effect>) -> Self {
+        self.hooks
+            .push((w.iter().map(ToString::to_string).collect(), e));
+        self
+    }
+    fn file(self, p: &str, t: &str) -> Self {
+        self.files.borrow_mut().insert(p.into(), t.into());
+        self
+    }
+    fn content(mut self, src: &str, files: &[(&str, &str)]) -> Self {
+        let m = self.content.entry(src.to_string()).or_default();
+        for (p, t) in files {
+            m.insert((*p).to_string(), (*t).to_string());
+        }
+        self
+    }
+    fn real(mut self, a: &str, b: &str) -> Self {
+        self.real.insert(a.into(), b.into());
+        self
+    }
+    fn called(&self, w: &str) -> bool {
+        self.calls.borrow().iter().any(|c| c.contains(w))
+    }
+    fn index(&self, w: &str) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .position(|c| c.contains(w))
+            .unwrap_or_else(|| panic!("never ran {w:?}: {:#?}", self.calls.borrow()))
+    }
+    fn mounted(&self) -> Vec<String> {
+        self.mounts
+            .borrow()
+            .iter()
+            .map(|m| m.target.clone())
+            .collect()
+    }
+
+    fn mount_rec(&self, argv: &[&str]) -> Option<MountRec> {
+        let n = argv.len();
+        if argv.first() == Some(&"zfs") {
+            let ds = argv[n - 1];
+            return Some(MountRec {
+                source: ds.into(),
+                target: self.zfs_mp.get(ds)?.clone(),
+                fstype: "zfs".into(),
+                sub: String::new(),
+            });
+        }
+        let ty = argv
+            .iter()
+            .position(|a| *a == "-t")
+            .map_or("", |i| argv[i + 1]);
+        let opts = argv
+            .iter()
+            .position(|a| *a == "-o")
+            .map_or("", |i| argv[i + 1]);
+        let source = argv[n - 2].to_string();
+        let mut sub = String::new();
+        if ty == "btrfs" {
+            sub = self.default_sub.get(&source).cloned().unwrap_or_default();
+            for o in opts.split(',') {
+                if let Some(s) = o.strip_prefix("subvol=") {
+                    sub = s.trim_start_matches('/').to_string();
+                }
+                if let Some(id) = o
+                    .strip_prefix("subvolid=")
+                    .and_then(|i| i.parse::<u64>().ok())
+                {
+                    sub = if id == 5 {
+                        String::new()
+                    } else {
+                        self.subvol_ids.get(&id).cloned().unwrap_or_default()
+                    };
+                }
+            }
+        }
+        Some(MountRec {
+            source,
+            target: argv[n - 1].to_string(),
+            fstype: ty.to_string(),
+            sub,
+        })
+    }
+
+    fn builtin(&self, argv: &[&str]) -> Out {
+        let w = |s: &str| argv.contains(&s);
+        match argv[0] {
+            "mount" => match self.mount_rec(argv) {
+                Some(m) if self.content.contains_key(&m.source) || m.fstype == "zfs" => {
+                    self.mounts.borrow_mut().push(m);
+                    Out::text("")
+                }
+                _ => Out::fail(32, "mount: wrong fs type"),
+            },
+            "zfs" if w("mount") => match self.mount_rec(argv) {
+                Some(m) => {
+                    self.mounts.borrow_mut().push(m);
+                    Out::text("")
+                }
+                None => Out::fail(1, "cannot mount"),
+            },
+            "umount" => {
+                let t = argv[argv.len() - 1];
+                if self.stuck.borrow().contains(t) {
+                    return Out::fail(32, "umount: target is busy");
+                }
+                let mut m = self.mounts.borrow_mut();
+                match m.iter().rposition(|x| x.target == t) {
+                    Some(i) => {
+                        m.remove(i);
+                        Out::text("")
+                    }
+                    None => Out::fail(32, "not mounted"),
+                }
+            }
+            "zpool" if w("export") => {
+                let p = argv[argv.len() - 1];
+                self.mounts.borrow_mut().retain(|m| {
+                    m.fstype != "zfs" || !(m.source == p || m.source.starts_with(&format!("{p}/")))
+                });
+                Out::text("")
+            }
+            "blockdev" if w("--getro") => Out::text("1\n"),
+            "blockdev" | "udevadm" | "nsenter" => Out::text(""),
+            "btrfs" if w("scan") => Out::text(""),
+            "dmsetup" if w("mknodes") => Out::text(""),
+            "dmsetup" if w("create") => {
+                let i = argv.iter().position(|a| *a == "create").unwrap_or(0);
+                let name = argv[i + 1..]
+                    .iter()
+                    .find(|a| !a.starts_with("--"))
+                    .copied()
+                    .unwrap_or("");
+                self.nodes
+                    .borrow_mut()
+                    .insert(format!("/dev/mapper/{name}"));
+                Out::text("")
+            }
+            "dmsetup" if w("remove") => {
+                self.nodes
+                    .borrow_mut()
+                    .remove(&format!("/dev/mapper/{}", argv[argv.len() - 1]));
+                Out::text("")
+            }
+            "cryptsetup" if w("close") => {
+                self.nodes
+                    .borrow_mut()
+                    .remove(&format!("/dev/mapper/{}", argv[argv.len() - 1]));
+                Out::text("")
+            }
+            "mdadm" if w("--stop") => {
+                let d = argv[argv.len() - 1];
+                let real = self.real.get(d).map_or(d, String::as_str);
+                let k = real.rsplit('/').next().unwrap_or(real).to_string();
+                if self
+                    .mounts
+                    .borrow()
+                    .iter()
+                    .any(|m| m.source == d || m.source == real)
+                {
+                    return Out::fail(
+                        1,
+                        &format!(
+                            "mdadm: Cannot get exclusive access to {d}: Device or resource busy"
+                        ),
+                    );
+                }
+                self.nodes.borrow_mut().remove(d);
+                for v in self.holders.borrow_mut().values_mut() {
+                    v.retain(|x| *x != k);
+                }
+                Out::text("")
+            }
+            "vgchange" if w("-an") => Out::text(""),
+            _ => Out::fail(1, &format!("fake: no answer for {}", key(argv))),
+        }
+    }
+
+    /// Where PATH falls in a mount: the mount's files and PATH's part
+    /// below its target (with the subvolume's path in front).
+    fn in_mount(&self, path: &str) -> Option<(BTreeMap<String, String>, String)> {
+        let mounts = self.mounts.borrow();
+        let m = mounts
+            .iter()
+            .rev()
+            .filter(|m| path == m.target || path.starts_with(&format!("{}/", m.target)))
+            .max_by_key(|m| m.target.len())?;
+        let rel = path[m.target.len()..].trim_start_matches('/');
+        let rel = if m.sub.is_empty() {
+            rel.to_string()
+        } else if rel.is_empty() {
+            m.sub.clone()
+        } else {
+            format!("{}/{rel}", m.sub)
+        };
+        Some((
+            self.content.get(&m.source).cloned().unwrap_or_default(),
+            rel,
+        ))
+    }
+}
+
+impl Host for Fake {
+    fn run(&self, argv: &[&str]) -> Out {
+        let k = key(argv);
+        self.calls.borrow_mut().push(k.clone());
+        let out = if let Some(o) = self.exact.borrow().get(&k) {
+            o.clone()
+        } else if let Some((_, o)) = self
+            .words
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(w, _)| w.iter().all(|x| argv.contains(&x.as_str())))
+        {
+            o.clone()
+        } else {
+            self.builtin(argv)
+        };
+        if out.ok() && argv[0] == "cryptsetup" && argv.contains(&"open") {
+            self.nodes
+                .borrow_mut()
+                .insert(format!("/dev/mapper/{}", argv[argv.len() - 1]));
+        }
+        // An assembly holds its members as md127.  udev makes the
+        // /dev/md/NAME link only for an array that started: one mdadm
+        // can't start is left inactive, with no link.
+        if (out.ok() || out.code == Some(1)) && argv[0] == "mdadm" && argv.contains(&"--assemble") {
+            let i = argv
+                .iter()
+                .position(|a| a.starts_with("/dev/md"))
+                .unwrap_or(0);
+            if out.ok() && i > 0 {
+                self.nodes.borrow_mut().insert(argv[i].to_string());
+            }
+            self.nodes.borrow_mut().insert("/dev/md127".into());
+            for m in argv[i + 1..].iter().filter(|a| a.starts_with("/dev/")) {
+                let k = m.rsplit('/').next().unwrap_or(m);
+                self.holders
+                    .borrow_mut()
+                    .entry(format!("/sys/class/block/{k}/holders"))
+                    .or_default()
+                    .push("md127".into());
+            }
+        }
+        if out.ok() {
+            for (w, effects) in &self.hooks {
+                if w.iter().all(|x| k.contains(x.as_str())) {
+                    for e in effects {
+                        match e {
+                            Effect::Answer(k, o) => {
+                                self.exact.borrow_mut().insert(k.clone(), o.clone());
+                            }
+                            Effect::Node(p) => {
+                                self.nodes.borrow_mut().insert(p.clone());
+                            }
+                            Effect::Gone(p) => {
+                                self.nodes.borrow_mut().remove(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        if path == "/proc/self/mountinfo" {
+            return Some(self.mounts.borrow().iter().enumerate().fold(
+                String::new(),
+                |mut s, (i, m)| {
+                    let _ = writeln!(
+                        s,
+                        "{} 1 0:{} /{} {} ro - {} {} ro",
+                        i + 30,
+                        i + 30,
+                        m.sub,
+                        m.target,
+                        m.fstype,
+                        m.source
+                    );
+                    s
+                },
+            ));
+        }
+        if let Some(t) = self.files.borrow().get(path) {
+            return Some(t.clone());
+        }
+        let (files, rel) = self.in_mount(path)?;
+        files.get(&rel).cloned()
+    }
+
+    fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>> {
+        self.dev_bytes
+            .get(path)
+            .map(|b| b[..len.min(b.len())].to_vec())
+    }
+
+    fn lexists(&self, path: &str) -> bool {
+        if self.files.borrow().contains_key(path)
+            || self.nodes.borrow().contains(path)
+            || self.links.contains_key(path)
+        {
+            return true;
+        }
+        self.in_mount(path).is_some_and(|(f, rel)| {
+            rel.is_empty()
+                || f.contains_key(&rel)
+                || f.keys().any(|k| k.starts_with(&format!("{rel}/")))
+        })
+    }
+
+    fn is_real_dir(&self, path: &str) -> bool {
+        if self.dirs.borrow().contains(path)
+            || self.mounts.borrow().iter().any(|m| m.target == path)
+        {
+            return true;
+        }
+        self.in_mount(path).is_some_and(|(f, rel)| {
+            rel.is_empty() || f.keys().any(|k| k.starts_with(&format!("{rel}/")))
+        })
+    }
+
+    fn readlink(&self, path: &str) -> Option<String> {
+        self.links.get(path).cloned()
+    }
+
+    fn realpath(&self, path: &str) -> Option<String> {
+        self.real.get(path).cloned()
+    }
+
+    fn list(&self, path: &str) -> Vec<String> {
+        if let Some(v) = self.holders.borrow().get(path) {
+            return v.clone();
+        }
+        let Some((files, rel)) = self.in_mount(path) else {
+            return Vec::new();
+        };
+        let pre = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{rel}/")
+        };
+        let mut v: Vec<String> = files
+            .keys()
+            .filter_map(|k| k.strip_prefix(&pre))
+            .filter_map(|k| k.split('/').next())
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn mkdir(&self, path: &str) -> Result<(), String> {
+        self.dirs.borrow_mut().insert(path.to_string());
+        Ok(())
+    }
+
+    fn write_private(&self, path: &str, text: &str, new: bool) -> Result<(), String> {
+        let mut f = self.files.borrow_mut();
+        if new && f.contains_key(path) {
+            return Err(format!("{path}: File exists"));
+        }
+        f.insert(path.to_string(), text.to_string());
+        Ok(())
+    }
+
+    fn remove(&self, path: &str) {
+        self.files.borrow_mut().remove(path);
+    }
+
+    fn lock(&self, _path: &str) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        if self.lock_held {
+            Ok(None)
+        } else {
+            Ok(Some(Box::new(())))
+        }
+    }
+
+    fn key_problem(&self, _path: &str) -> Option<String> {
+        None
+    }
+
+    fn sleep(&self, _secs: u64) {}
+
+    fn log(&self, _line: &str) {}
+}
+
+// ---- lsblk trees ------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct N {
+    o: Vec<(String, Value)>,
+    kids: Vec<N>,
+}
+
+/// A device as `lsblk -J -p` prints it: NAME and KNAME both paths.
+fn n(name: &str, ty: &str, fstype: &str) -> N {
+    let kname = format!("/dev/{}", name.rsplit('/').next().unwrap_or(name));
+    let mut o = N::default();
+    o.o.push(("name".into(), Value::from(name)));
+    o.o.push(("kname".into(), Value::from(kname)));
+    o.o.push(("type".into(), Value::from(ty)));
+    o.o.push((
+        "fstype".into(),
+        if fstype.is_empty() {
+            Value::Null
+        } else {
+            Value::from(fstype)
+        },
+    ));
+    o.o.push(("ro".into(), Value::Bool(false)));
+    o.o.push(("mountpoints".into(), Value::Arr(vec![Value::Null])));
+    o
+}
+
+impl N {
+    fn set(mut self, k: &str, v: impl Into<Value>) -> Self {
+        let v = v.into();
+        match self.o.iter_mut().find(|(x, _)| x == k) {
+            Some(s) => s.1 = v,
+            None => self.o.push((k.into(), v)),
+        }
+        self
+    }
+    fn uuid(self, u: &str) -> Self {
+        self.set("uuid", u)
+    }
+    fn kid(mut self, k: N) -> Self {
+        self.kids.push(k);
+        self
+    }
+    fn kname(self, k: &str) -> Self {
+        self.set("kname", format!("/dev/{k}"))
+    }
+    fn json(&self) -> Value {
+        let mut o = Obj(self.o.clone());
+        if !self.kids.is_empty() {
+            o.put(
+                "children",
+                self.kids.iter().map(N::json).collect::<Vec<_>>(),
+            );
+        }
+        o.build()
+    }
+}
+
+fn tree(roots: &[N]) -> String {
+    Obj::new()
+        .set(
+            "blockdevices",
+            roots.iter().map(N::json).collect::<Vec<_>>(),
+        )
+        .build()
+        .compact()
+}
+
+fn stick() -> N {
+    n("/dev/sda", "disk", "")
+        .set("serial", "STICK")
+        .kid(n("/dev/sda1", "part", "iso9660").set("mountpoints", vec![Value::from("/cdrom")]))
+        .kid(n("/dev/sda3", "part", "vfat").set("label", "BACKOTTER"))
+}
+
+fn opts(disks: &[&str], keys: &[(&str, &str)]) -> Opts {
+    Opts {
+        disks: disks.iter().map(ToString::to_string).collect(),
+        keys: keys
+            .iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect(),
+        altroot: ALT.into(),
+        allow_uncovered: false,
+        state_path: STATE.into(),
+        work: WORK.into(),
+    }
+}
+
+fn open(f: &Fake, o: &Opts) -> (u8, Value) {
+    let (c, v) = super::open(f, o);
+    // Never a key's contents, in the document or any command.
+    assert!(!v.compact().contains(SECRET), "{}", v.pretty());
+    assert!(!f.calls.borrow().iter().any(|c| c.contains(SECRET)));
+    (c, v)
+}
+
+fn refusal(v: &Value) -> (String, String) {
+    let r = &v.get_arr("refused").unwrap()[0];
+    (
+        r.get_str("code").unwrap().into(),
+        r.get_str("text").unwrap().into(),
+    )
+}
+
+fn ok_or_show(c: u8, v: &Value, f: &Fake) {
+    assert_eq!(c, 0, "{}\n{:#?}", v.pretty(), f.calls.borrow());
+}
+
+/// Nothing left: no mount, no state file, every disk set read-write again
+/// after every other close.
+fn all_closed(f: &Fake, disks: &[&str]) {
+    assert!(f.mounted().is_empty(), "{:?}", f.mounted());
+    assert!(!f.files.borrow().contains_key(STATE));
+    let calls = f.calls.borrow();
+    for d in disks {
+        let rw = calls
+            .iter()
+            .rposition(|c| *c == format!("blockdev --setrw {d}"))
+            .unwrap_or_else(|| panic!("{d} never set rw: {calls:#?}"));
+        let ro = calls
+            .iter()
+            .position(|c| *c == format!("blockdev --setro {d}"))
+            .unwrap();
+        // Read-only before any tool read the disk; read-write after the rest.
+        for (i, c) in calls.iter().enumerate() {
+            let tool = [
+                "cryptsetup",
+                "mdadm",
+                "vgchange",
+                "lvchange",
+                "zpool",
+                "btrfs",
+                "mount ",
+                "dumpe2fs",
+                "xfs_logprint",
+                "pvs",
+                "vgs",
+                "lvs",
+            ]
+            .iter()
+            .any(|t| c.starts_with(t));
+            if tool {
+                assert!(i > ro && i < rw, "{c} outside the guard: {calls:#?}");
+            }
+        }
+    }
+}
+
+// ---- LUKS and LVM -------------------------------------------------------------
+
+const L1: &str = "1b2c3d4e-0000-4000-8000-00000000000a";
+
+fn luks_tree(map: &str, lvs: bool) -> String {
+    let mut crypt = n(&format!("/dev/mapper/{map}"), "crypt", "LVM2_member").kname("dm-0");
+    if lvs {
+        crypt = crypt
+            .kid(
+                n("/dev/mapper/vg0-root", "lvm", "ext4")
+                    .kname("dm-1")
+                    .uuid("R1")
+                    .set("maj:min", "253:1"),
+            )
+            .kid(n("/dev/mapper/vg0-swap", "lvm", "swap").kname("dm-2"));
+    }
+    tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("E1"))
+        .kid(n("/dev/vda2", "part", "ext4").uuid("B1"))
+        .kid(
+            n("/dev/vda3", "part", "crypto_LUKS")
+                .uuid(L1)
+                .set("fsver", "2")
+                .kid(crypt),
+        )])
+}
+
+fn luks_json() -> &'static str {
+    r#"{"keyslots":{"0":{"type":"luks2"}},"tokens":{},"segments":{}}"#
+}
+
+fn lvm_vgs() -> String {
+    r#"{"report":[{"vg":[{"vg_name":"vg0","vg_uuid":"AAAA-BBBB","vg_attr":"wz--n-"}]}]}"#.into()
+}
+
+fn lvm_lvs() -> String {
+    r#"{"report":[{"lv":[{"vg_name":"vg0","lv_name":"root","segtype":"linear","lv_attr":"-wi-------","lv_uuid":"r1","pool_lv":"","thin_id":"","lv_size":"100","chunk_size":"0","lv_health_status":""},
+    {"vg_name":"vg0","lv_name":"swap","segtype":"linear","lv_attr":"-wi-------","lv_uuid":"s1","pool_lv":"","thin_id":"","lv_size":"10","chunk_size":"0","lv_health_status":""}]}]}"#.into()
+}
+
+const FSTAB: &str = "/dev/mapper/vg0-root / ext4 errors=remount-ro 0 1\nUUID=B1 /boot ext4 defaults 0 2\nUUID=E1 /boot/efi vfat umask=0077 0 1\n/dev/mapper/vg0-swap none swap sw 0 0\n";
+
+fn root_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("etc/fstab", FSTAB),
+        (
+            "etc/os-release",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nPRETTY_NAME=\"Ubuntu 26.04\"\n",
+        ),
+        (
+            "etc/crypttab",
+            "dm_crypt-0 UUID=1b2c3d4e-0000-4000-8000-00000000000a none luks,discard\n",
+        ),
+        ("boot/.keep", ""),
+        ("boot/efi/.keep", ""),
+    ]
+}
+
+fn clean_ext(f: Fake, devs: &[&str]) -> Fake {
+    let mut f = f;
+    for d in devs {
+        f = f.text(
+            &["dumpe2fs", "-h", d],
+            "Filesystem features:      has_journal ext_attr\n",
+        );
+    }
+    f
+}
+
+/// ubuntu26-luks, as S1 found it: LUKS2 holding a VG; crypttab names the
+/// mapping dm_crypt-0, so it is opened as luks-UUID, then again under that.
+/// lsblk's tree follows: the bare mapping once open, its LVs once the VG
+/// is active (under whichever name the mapping has then).
+#[allow(clippy::too_many_lines)]
+fn luks_lvm() -> Fake {
+    let none = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("E1"))
+        .kid(n("/dev/vda2", "part", "ext4").uuid("B1"))
+        .kid(
+            n("/dev/vda3", "part", "crypto_LUKS")
+                .uuid(L1)
+                .set("fsver", "2"),
+        )]);
+    let vda = lsblk_key(&["/dev/vda"]);
+    let mut f = Fake::new()
+        .exact(
+            &lsblk_key(&[]),
+            Out::text(&tree(&[
+                stick(),
+                n("/dev/vda", "disk", "").set("serial", "QM001"),
+            ])),
+        )
+        .exact(&vda, Out::text(&none))
+        .text(
+            &[
+                "cryptsetup",
+                "luksDump",
+                "--dump-json-metadata",
+                "/dev/vda3",
+            ],
+            luks_json(),
+        )
+        .words(&["vgs", "--reportformat"], Out::text(&lvm_vgs()))
+        .words(&["lvs", "--reportformat"], Out::text(&lvm_lvs()))
+        .words(&["vgchange", "-ay"], Out::text(""))
+        .words(
+            &[
+                "cryptsetup",
+                "open",
+                "--readonly",
+                "--key-file",
+                "/run/k",
+                "/dev/vda3",
+            ],
+            Out::text(""),
+        )
+        .content("/dev/mapper/vg0-root", &root_files())
+        .content("/dev/vda2", &[("grub/grub.cfg", ""), ("efi/.keep", "")])
+        .content("/dev/vda1", &[("EFI/x", "")])
+        .on(
+            &["cryptsetup", "close"],
+            vec![Effect::Answer(vda.clone(), Out::text(&none))],
+        )
+        .on(
+            &["vgchange", "-an"],
+            vec![
+                Effect::Gone("/dev/mapper/vg0-root".into()),
+                Effect::Gone("/dev/mapper/vg0-swap".into()),
+            ],
+        )
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/vda2",
+            ],
+            &tree(&[n("/dev/vda2", "part", "").kid(n("/dev/vda", "disk", ""))]),
+        )
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/vda1",
+            ],
+            &tree(&[n("/dev/vda1", "part", "").kid(n("/dev/vda", "disk", ""))]),
+        )
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/mapper/vg0-root",
+            ],
+            &tree(&[n("/dev/mapper/vg0-root", "lvm", "")
+                .kid(n("/dev/vda3", "part", "").kid(n("/dev/vda", "disk", "")))]),
+        );
+    for name in [format!("luks-{L1}"), "dm_crypt-0".to_string()] {
+        f = f
+            .on(
+                &["cryptsetup", "open", &name],
+                vec![Effect::Answer(
+                    vda.clone(),
+                    Out::text(&luks_tree(&name, false)),
+                )],
+            )
+            .on(
+                &["vgchange", "-ay", &format!("/dev/mapper/{name}$")],
+                vec![
+                    Effect::Answer(vda.clone(), Out::text(&luks_tree(&name, true))),
+                    Effect::Node("/dev/mapper/vg0-root".into()),
+                    Effect::Node("/dev/mapper/vg0-swap".into()),
+                ],
+            );
+    }
+    clean_ext(f, &["/dev/vda2", "/dev/mapper/vg0-root"])
+}
+
+#[test]
+fn luks_lvm_opens_reopens_under_crypttab_names_and_closes() {
+    let f = luks_lvm();
+    let o = opts(&["QM001"], &[("any", "/run/k")]);
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    // Opened first as luks-UUID, closed, opened again as crypttab's name.
+    let first = f.index(&format!(
+        "cryptsetup open --readonly --key-file /run/k /dev/vda3 luks-{L1}"
+    ));
+    let closed = f.index(&format!("cryptsetup close luks-{L1}"));
+    let again = f.index("cryptsetup open --readonly --key-file /run/k /dev/vda3 dm_crypt-0");
+    assert!(first < closed && closed < again);
+    assert!(f.index("blockdev --setro /dev/vda") < first);
+    // LVM: no devices file, only the mapping's PV, read-only, no archive.
+    let vgc = f
+        .calls
+        .borrow()
+        .iter()
+        .rfind(|c| c.starts_with("vgchange --devicesfile") && c.contains("-ay"))
+        .unwrap()
+        .clone();
+    for w in [
+        "metadata_read_only=1",
+        "archive=0",
+        "read_only_volume_list=[ \"vg0/root\", \"vg0/swap\" ]",
+        "\"a|^/dev/mapper/dm_crypt-0$|\"",
+        "\"r|.*|\"",
+        "-ay --ignoremonitoring --poll n vg0",
+    ] {
+        assert!(vgc.contains(w), "{w} not in {vgc}");
+    }
+    // Mounted by fstab: root, /boot, /boot/efi, read-only, no replay.
+    assert_eq!(
+        f.mounted(),
+        [
+            ALT.to_string(),
+            format!("{ALT}/boot"),
+            format!("{ALT}/boot/efi")
+        ]
+    );
+    assert!(f.called(&format!(
+        "mount -t ext4 -o ro,noload /dev/mapper/vg0-root {ALT}"
+    )));
+    // fstab's own options where they shape the tree or its mount (S3): /
+    // mounted again with its errors=, the ESP with its umask and utf8.
+    let again = f.index(&format!(
+        "mount -t ext4 -o ro,noload,errors=remount-ro /dev/mapper/vg0-root {ALT}"
+    ));
+    assert!(f.index(&format!("umount {ALT}")) < again);
+    assert!(f.called(&format!("mount -t ext4 -o ro,noload /dev/vda2 {ALT}/boot")));
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,umask=0077,utf8 /dev/vda1 {ALT}/boot/efi"
+    )));
+    let opts = |t: &str| {
+        v.get_arr("mounts")
+            .unwrap()
+            .iter()
+            .find(|m| m.get_str("target") == Some(t))
+            .and_then(|m| m.get_str("options"))
+            .map(str::to_string)
+    };
+    assert_eq!(opts("/").as_deref(), Some("ro,noload,errors=remount-ro"));
+    assert_eq!(opts("/boot/efi").as_deref(), Some("ro,umask=0077,utf8"));
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/mapper/vg0-root"));
+    assert_eq!(v.str_at(&["root", "os", "id"]), Some("ubuntu"));
+    let swap: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("kind"))
+        .collect();
+    assert_eq!(swap, ["swap"]);
+    let kinds: Vec<&str> = v
+        .get_arr("opened")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("kind"))
+        .collect();
+    assert_eq!(kinds, ["set_ro", "luks", "vg"]);
+    assert_eq!(
+        v.at(&["opened"]).unwrap().as_array().unwrap()[1].get_str("name"),
+        Some("dm_crypt-0")
+    );
+    assert_eq!(
+        v.get_arr("disks").unwrap()[0].get_str("serial"),
+        Some("QM001")
+    );
+    // The state, in order.
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    let kinds: Vec<String> = st
+        .steps
+        .iter()
+        .map(|s| s.to_json().get_str("kind").unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, ["set_ro", "luks", "vg", "mount", "mount", "mount"]);
+    // Close: last first, the guard last of all; then nothing to do.
+    let n0 = f.calls.borrow().len();
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", d.pretty());
+    let after: Vec<String> = f.calls.borrow()[n0..]
+        .iter()
+        .filter(|c| !c.starts_with("zpool list"))
+        .cloned()
+        .collect();
+    let order: Vec<&str> = after.iter().map(|c| c.split(' ').next().unwrap()).collect();
+    assert_eq!(
+        order,
+        [
+            "umount",
+            "umount",
+            "umount",
+            "vgchange",
+            "cryptsetup",
+            "blockdev"
+        ]
+    );
+    all_closed(&f, &["/dev/vda"]);
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!((c, d.get_bool("nothing_open")), (0, Some(true)));
+}
+
+#[test]
+fn the_stick_and_disks_in_use_are_refused() {
+    let f = luks_lvm();
+    let (c, v) = open(&f, &opts(&["sda"], &[]));
+    assert_eq!(c, 1);
+    assert_eq!(refusal(&v).0, "is_stick");
+    assert!(!f.called("blockdev"));
+    assert!(!f.files.borrow().contains_key(STATE));
+    // A disk with a mount on it.
+    let f = Fake::new().exact(
+        &lsblk_key(&[]),
+        Out::text(&tree(&[n("/dev/vdb", "disk", "").kid(
+            n("/dev/vdb1", "part", "ext4").set("mountpoints", vec![Value::from("/media/x")]),
+        )])),
+    );
+    let (_, v) = open(&f, &opts(&["/dev/vdb"], &[]));
+    assert_eq!(refusal(&v).0, "in_use");
+    // Something open on it already, a partition, a disk not here.
+    let f = Fake::new().exact(
+        &lsblk_key(&[]),
+        Out::text(&tree(&[n("/dev/vdb", "disk", "").kid(
+            n("/dev/vdb1", "part", "crypto_LUKS").kid(n("/dev/mapper/x", "crypt", "")),
+        )])),
+    );
+    assert_eq!(refusal(&open(&f, &opts(&["vdb"], &[])).1).0, "in_use");
+    assert_eq!(refusal(&open(&f, &opts(&["vdb1"], &[])).1).0, "not_a_disk");
+    assert_eq!(
+        refusal(&open(&f, &opts(&["SERIAL9"], &[])).1).0,
+        "no_such_disk"
+    );
+    assert!(!f.called("blockdev"));
+}
+
+#[test]
+fn a_second_open_is_refused_and_leaves_the_first_alone() {
+    let f = luks_lvm().file(STATE, "{\"format\": \"bko-holt-source-state\"}");
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "already_open"));
+    assert_eq!(
+        f.files.borrow().get(STATE).map(String::as_str),
+        Some("{\"format\": \"bko-holt-source-state\"}")
+    );
+    assert!(!f.called("blockdev"));
+}
+
+#[test]
+fn luks_without_a_typable_keyslot_stops_d5() {
+    let f = luks_lvm().text(
+        &[
+            "cryptsetup",
+            "luksDump",
+            "--dump-json-metadata",
+            "/dev/vda3",
+        ],
+        r#"{"keyslots":{"1":{}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"]}}}"#,
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    assert_eq!(c, 1);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "luks_machine_only");
+    assert!(
+        text.contains("systemd-tpm2") && text.contains("D5"),
+        "{text}"
+    );
+    assert!(!f.called("cryptsetup open"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn luks_with_no_key_that_opens_it_closes_everything() {
+    let f = luks_lvm().words(
+        &["cryptsetup", "open"],
+        Out::fail(2, "No key available with this passphrase."),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("a", "/run/k"), ("b", "/run/k2")]));
+    assert_eq!(c, 1);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "no_key");
+    assert!(text.contains("No key available"), "{text}");
+    // Both files tried; no mapping left.
+    assert!(f.called("--key-file /run/k /dev/vda3") && f.called("--key-file /run/k2 /dev/vda3"));
+    all_closed(&f, &["/dev/vda"]);
+    // No key file at all.
+    let f = luks_lvm();
+    assert_eq!(refusal(&open(&f, &opts(&["vda"], &[])).1).0, "no_key");
+}
+
+#[test]
+fn the_key_named_for_a_volume_is_tried_first() {
+    let mut f = luks_lvm();
+    f.hooks
+        .retain(|(w, _)| !w.contains(&"vgchange".to_string()));
+    let o = opts(&["vda"], &[("other", "/run/k2"), (L1, "/run/k")]);
+    let f = f.words(
+        &["cryptsetup", "open", "/run/k2"],
+        Out::fail(2, "No key available"),
+    );
+    let _ = open(&f, &o);
+    let calls = f.calls.borrow();
+    let first = calls
+        .iter()
+        .find(|c| c.starts_with("cryptsetup open"))
+        .unwrap();
+    assert!(first.contains("/run/k /dev/vda3"), "{first}");
+}
+
+// ---- md -------------------------------------------------------------------------
+
+const MD_U: &str = "aaaaaaaa:bbbbbbbb:cccccccc:dddddddd";
+
+fn md_fake(members: &[(&str, u64)], ndev: u32, assemble: Out) -> Fake {
+    let disks: Vec<N> = members
+        .iter()
+        .map(|(p, _)| {
+            let d = p.trim_end_matches('1');
+            n(d, "disk", "").kid(n(p, "part", "linux_raid_member").uuid(MD_U))
+        })
+        .collect();
+    let with_md: Vec<N> = members
+        .iter()
+        .map(|(p, _)| {
+            let d = p.trim_end_matches('1');
+            n(d, "disk", "").kid(
+                n(p, "part", "linux_raid_member").kid(
+                    n("/dev/md127", "raid1", "ext4")
+                        .uuid("M1")
+                        .set("maj:min", "9:127"),
+                ),
+            )
+        })
+        .collect();
+    let paths: Vec<&str> = members
+        .iter()
+        .map(|(p, _)| p.trim_end_matches('1'))
+        .collect();
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&tree(&disks)))
+        .exact(&lsblk_key(&paths), Out::text(&tree(&disks)))
+        .words(&["mdadm", "--assemble"], assemble)
+        .on(
+            &["mdadm", "--assemble"],
+            vec![Effect::Answer(
+                lsblk_key(&paths),
+                Out::text(&tree(&with_md)),
+            )],
+        )
+        .on(
+            &["mdadm", "--stop"],
+            vec![Effect::Answer(lsblk_key(&paths), Out::text(&tree(&disks)))],
+        )
+        .real("/dev/md/root", "/dev/md127")
+        .file("/sys/block/md127/md/array_state", "readonly\n")
+        .file("/sys/block/md127/md/sync_action", "idle\n")
+        .content(
+            "/dev/md127",
+            &[
+                ("etc/fstab", "UUID=M1 / ext4 defaults 0 1\n"),
+                ("usr/lib/os-release", "ID=debian\n"),
+                (
+                    "etc/mdadm/mdadm.conf",
+                    "ARRAY /dev/md/root metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n",
+                ),
+            ],
+        )
+        .text(
+            &["dumpe2fs", "-h", "/dev/md127"],
+            "Filesystem features:      has_journal\n",
+        )
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/md127",
+            ],
+            &tree(&[n("/dev/md127", "raid1", "")]),
+        );
+    for (p, ev) in members {
+        f = f.text(
+            &["mdadm", "--examine", "--export", p],
+            &format!("MD_LEVEL=raid1\nMD_DEVICES={ndev}\nMD_NAME=host:root\nMD_UUID={MD_U}\nMD_EVENTS={ev}\n"),
+        );
+    }
+    f
+}
+
+#[test]
+fn a_degraded_array_is_assembled_read_only_with_run_never_force() {
+    let f = md_fake(&[("/dev/vda1", 40)], 2, Out::text(""));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!(
+        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/vda1"
+    )));
+    assert!(!f.called("--force"));
+    let d = &v.get_arr("degraded").unwrap()[0];
+    assert_eq!(d.get_str("kind"), Some("md"));
+    assert_eq!(d.get_u64("missing"), Some(1));
+    assert_eq!(d.get_u64("raid_devices"), Some(2));
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127"));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    assert!(f.called("mdadm --stop /dev/md/root"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_stale_member_is_left_out() {
+    let f = md_fake(&[("/dev/vda1", 40), ("/dev/vdb1", 31)], 2, Out::text(""));
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    let a = f.calls.borrow()[f.index("mdadm --assemble")].clone();
+    assert!(a.contains("--run") && a.ends_with("/dev/vda1"), "{a}");
+    let d = &v.get_arr("degraded").unwrap()[0];
+    assert!(
+        d.get_arr("stale").unwrap()[0]
+            .as_str()
+            .unwrap()
+            .starts_with("/dev/vdb1")
+    );
+}
+
+#[test]
+fn an_array_that_needs_force_stops_the_run() {
+    let f = md_fake(
+        &[("/dev/vda1", 40)],
+        3,
+        Out::fail(
+            1,
+            "mdadm: /dev/md/root assembled from 1 drive - not enough to start the array.",
+        ),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "needs_force");
+    assert!(
+        text.contains("never used") && text.contains("not enough"),
+        "{text}"
+    );
+    // The inactive leftover (no /dev/md/root link: udev makes none for an
+    // inactive array) stopped by its member's holder; the guard lifted.
+    assert!(f.called("mdadm --stop /dev/md127"));
+    assert!(f.index("mdadm --stop /dev/md127") < f.index("blockdev --setrw /dev/vda"));
+    assert!(f.holders.borrow().values().all(Vec::is_empty));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn mdadm_conf_names_the_array() {
+    let f = md_fake(&[("/dev/vda1", 40), ("/dev/vdb1", 40)], 2, Out::text(""));
+    let f = f
+        .content(
+            "/dev/md127",
+            &[(
+                "etc/mdadm/mdadm.conf",
+                "ARRAY /dev/md0 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n",
+            )],
+        )
+        .real("/dev/md0", "/dev/md127");
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(
+        f.index("mdadm --stop /dev/md/root")
+            < f.index("--assemble --readonly --config=none --run /dev/md0")
+    );
+    assert_eq!(v.get_arr("degraded").unwrap().len(), 0);
+}
+
+#[test]
+fn a_degraded_array_renamed_by_mdadm_conf_is_noted_once_by_its_name() {
+    // ubuntu26-raid drop 1 (S2's QEMU check): the first pass's degraded
+    // note named /dev/md/root, the second pass's /dev/md0; only the latter.
+    let f = md_fake(&[("/dev/vda1", 40)], 2, Out::text(""));
+    let f = f
+        .content(
+            "/dev/md127",
+            &[(
+                "etc/mdadm/mdadm.conf",
+                "ARRAY /dev/md0 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n",
+            )],
+        )
+        .real("/dev/md0", "/dev/md127");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let notes: Vec<&str> = v
+        .get_arr("notes")
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let deg: Vec<&&str> = notes.iter().filter(|n| n.contains("degraded")).collect();
+    assert_eq!(deg.len(), 1, "{notes:?}");
+    assert!(deg[0].contains("/dev/md0"), "{notes:?}");
+    assert_eq!(v.get_arr("degraded").unwrap().len(), 1);
+}
+
+// ---- thin LVM ---------------------------------------------------------------
+
+fn thin_sb(needs_check: bool) -> Vec<u8> {
+    let mut sb = vec![0u8; 4096];
+    sb[32..40].copy_from_slice(&27_022_010u64.to_le_bytes());
+    sb[4] = u8::from(needs_check);
+    sb
+}
+
+fn thin_fake(health: &str) -> Fake {
+    thin_fake_with(health, "")
+}
+
+/// `thin_fake` with EXTRA rows (each starting with a comma) in lvs's report.
+fn thin_fake_with(health: &str, extra: &str) -> Fake {
+    let bare = tree(&[n("/dev/vda", "disk", "").kid(n("/dev/vda2", "part", "LVM2_member"))]);
+    let open = tree(&[n("/dev/vda", "disk", "").kid(
+        n("/dev/vda2", "part", "LVM2_member")
+            .kid(n("/dev/mapper/vg-boot", "lvm", "ext4").uuid("VB"))
+            .kid(n("/dev/mapper/vg-root", "lvm", "ext4").uuid("VR")),
+    )]);
+    let lvs = format!(
+        r#"{{"report":[{{"lv":[
+ {{"vg_name":"vg","lv_name":"boot","segtype":"linear","lv_attr":"-wi-------","lv_uuid":"b-1","pool_lv":"","thin_id":"","lv_size":"2048","chunk_size":"0","lv_health_status":""}},
+ {{"vg_name":"vg","lv_name":"pool","segtype":"thin-pool","lv_attr":"twi---tz--","lv_uuid":"p-1","pool_lv":"","thin_id":"","lv_size":"8192","chunk_size":"128","lv_health_status":"{health}"}},
+ {{"vg_name":"vg","lv_name":"[pool_tmeta]","segtype":"linear","lv_attr":"ewi-------","lv_uuid":"m-1","pool_lv":"","thin_id":"","lv_size":"64","chunk_size":"0","lv_health_status":""}},
+ {{"vg_name":"vg","lv_name":"[pool_tdata]","segtype":"linear","lv_attr":"Twi-------","lv_uuid":"d-1","pool_lv":"","thin_id":"","lv_size":"8192","chunk_size":"0","lv_health_status":""}},
+ {{"vg_name":"vg","lv_name":"root","segtype":"thin","lv_attr":"Vwi---tz--","lv_uuid":"r-1","pool_lv":"pool","thin_id":"1","lv_size":"4096","chunk_size":"0","lv_health_status":""}}{extra}]}}]}}"#
+    );
+    let mut f = Fake::new();
+    f.dev_bytes
+        .insert("/dev/mapper/vg-pool_tmeta".into(), thin_sb(false));
+    f.exact(&lsblk_key(&[]), Out::text(&bare))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&bare))
+        .words(&["thin_check", "-q"], Out::text(""))
+        .words(
+            &["vgs", "--reportformat"],
+            Out::text(
+                r#"{"report":[{"vg":[{"vg_name":"vg","vg_uuid":"V-G","vg_attr":"wz--n-"}]}]}"#,
+            ),
+        )
+        .words(&["lvs", "--reportformat"], Out::text(&lvs))
+        .words(&["lvchange", "-ay"], Out::text(""))
+        .text(
+            &["blockdev", "--getsz", "/dev/mapper/vg-pool_tdata"],
+            "8192\n",
+        )
+        .on(
+            &["dmsetup", "create", "vg-root"],
+            vec![Effect::Answer(lsblk_key(&["/dev/vda"]), Out::text(&open))],
+        )
+        .on(
+            &["lvchange", "vg/boot"],
+            vec![Effect::Node("/dev/mapper/vg-boot".into())],
+        )
+        .content(
+            "/dev/mapper/vg-root",
+            &[
+                ("etc/fstab", "UUID=VB /boot ext4 defaults 0 2\n"),
+                ("etc/os-release", "ID=vanilla\n"),
+                ("boot/x", ""),
+            ],
+        )
+        .content("/dev/mapper/vg-boot", &[("vmlinuz", "")])
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/mapper/vg-boot",
+            ],
+            &tree(&[n("/dev/mapper/vg-boot", "lvm", "")
+                .kid(n("/dev/vda2", "part", "").kid(n("/dev/vda", "disk", "")))]),
+        )
+        .text(
+            &["dumpe2fs", "-h", "/dev/mapper/vg-boot"],
+            "Filesystem features: has_journal\n",
+        )
+        .text(
+            &["dumpe2fs", "-h", "/dev/mapper/vg-root"],
+            "Filesystem features: has_journal\n",
+        )
+}
+
+#[test]
+fn thin_lvs_are_made_by_hand_read_only() {
+    let f = thin_fake("");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let l = f.calls.borrow()[f.index("lvchange --devicesfile")].clone();
+    assert!(
+        l.contains("read_only_volume_list=[ \"vg/boot\" ]")
+            && l.contains("use_lvmpolld=0")
+            && l.ends_with("-ay --ignoremonitoring --poll n vg/boot"),
+        "{l}"
+    );
+    assert!(f.called("-ay -y --ignoremonitoring --poll n vg/pool_tmeta"));
+    assert!(f.index("thin_check -q /dev/mapper/vg-pool_tmeta") < f.index("dmsetup create"));
+    assert!(f.called("dmsetup create vg-pool-tpool --uuid LVM-VGp1-tpool --table 0 8192 thin-pool /dev/mapper/vg-pool_tmeta /dev/mapper/vg-pool_tdata 128 0 1 read_only"));
+    assert!(f.called("dmsetup create --readonly vg-root --uuid LVM-VGr1 --table 0 4096 thin /dev/mapper/vg-pool-tpool 1"));
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/mapper/vg-root"));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    // The thin LV, then the pool, then the VG.
+    let a = f.index("dmsetup remove vg-root");
+    let b = f.index("dmsetup remove vg-pool-tpool");
+    let c = f.index(" -an ");
+    assert!(a < b && b < c);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_thin_pool_that_needs_repair_stops_the_run() {
+    // Offline, lvs gives no health for an inactive pool: the metadata
+    // superblock's needs_check flag tells.
+    let mut f = thin_fake("");
+    f.dev_bytes
+        .insert("/dev/mapper/vg-pool_tmeta".into(), thin_sb(true));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "thin_pool_unhealthy"));
+    assert!(text.contains("needs_check"), "{text}");
+    assert!(!f.called("dmsetup create"));
+    all_closed(&f, &["/dev/vda"]);
+    // thin_check finding damage stops it too.
+    let f = thin_fake("").words(
+        &["thin_check", "-q"],
+        Out::fail(1, "bad checksum in metadata index block"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "thin_pool_unhealthy"));
+    assert!(text.contains("bad checksum"), "{text}");
+    assert!(!f.called("dmsetup create"));
+    all_closed(&f, &["/dev/vda"]);
+    // No superblock there at all: refused, never guessed.
+    let mut f = thin_fake("");
+    f.dev_bytes.clear();
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "thin_pool_unhealthy"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+// ---- ZFS --------------------------------------------------------------------------
+
+fn zfs_fake(health: &str) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+        .kid(n("/dev/vda3", "part", "zfs_member"))]);
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(&["zpool", "import", "-d", "/dev/vda3"], &format!("   pool: rpool\n     id: 777\n  state: {health}\n status: One or more devices are missing.\n action: The pool can be imported.\n"))
+        .text(&["zpool", "import", "-f", "-N", "-o", "readonly=on", "-R", ALT, "-d", "/dev/vda3", "777"], "")
+        .text(&["zpool", "get", "-H", "-o", "value", "readonly", "rpool"], "on\n")
+        .text(&["zpool", "list", "-H", "-o", "health", "rpool"], &format!("{health}\n"))
+        .text(&["zpool", "list", "-H", "-o", "name", "rpool"], "rpool\n")
+        .text(&["zpool", "status", "-P", "rpool"], "config:\n\tNAME STATE\n\trpool DEGRADED\n\t  mirror-0 DEGRADED\n\t    /dev/vda3 ONLINE\n\t    9988 UNAVAIL\nerrors: none\n")
+        .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "-\n")
+        .text(
+            &["zfs", "get", "-r", "-H", "-p", "-o", "name,property,value", "encryptionroot,keystatus,keyformat,keylocation", "-t", "filesystem,volume", "rpool"],
+            "rpool\tencryptionroot\t-\nrpool/ROOT/void\tencryptionroot\trpool/ROOT\nrpool/ROOT\tencryptionroot\trpool/ROOT\nrpool/ROOT\tkeystatus\tunavailable\nrpool/ROOT\tkeyformat\tpassphrase\nrpool/ROOT\tkeylocation\tfile:///etc/zfs/zroot.key\n",
+        )
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+            &format!("rpool\tnone\toff\t-\nrpool/ROOT\tnone\toff\t-\nrpool/ROOT/void\t{ALT}\tnoauto\ton\nrpool/ROOT/old\t{ALT}\tnoauto\toff\nrpool/home\t{ALT}/home\ton\t-\n"),
+        )
+        .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", "rpool/ROOT/void"], "/\n")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
+        )
+        .words(&["zfs", "load-key", "-L", "file:///run/k", "rpool/ROOT"], Out::text(""))
+        .content("rpool/ROOT/void", &[("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\n"), ("etc/os-release", "ID=void\n"), ("boot/efi/.k", ""), ("home/.k", "")])
+        .content("rpool/home", &[("m/x", "")])
+        .content("/dev/vda1", &[("EFI/x", "")])
+        .text(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda1"], &tree(&[n("/dev/vda1", "part", "").kid(n("/dev/vda", "disk", ""))]));
+    f.zfs_mp.insert("rpool/ROOT/void".into(), ALT.into());
+    f.zfs_mp.insert("rpool/home".into(), format!("{ALT}/home"));
+    f
+}
+
+#[test]
+fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
+    let f = zfs_fake("DEGRADED");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!(
+        "zpool import -f -N -o readonly=on -R {ALT} -d /dev/vda3 777"
+    )));
+    assert!(f.called("zfs load-key -L file:///run/k rpool/ROOT"));
+    assert!(
+        !["scrub", "resilver", "clear", "replace", "online"]
+            .iter()
+            .any(|w| f.called(&format!("zpool {w}")))
+    );
+    let d = &v.get_arr("degraded").unwrap()[0];
+    assert_eq!(
+        (d.get_str("kind"), d.get_str("health")),
+        (Some("zfs"), Some("DEGRADED"))
+    );
+    assert_eq!(d.get_arr("vdevs").unwrap().len(), 2);
+    // The root by mountpoint / (no bootfs), ZBM's inactive one passed over.
+    assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    assert_eq!(
+        f.mounted(),
+        [
+            ALT.to_string(),
+            format!("{ALT}/home"),
+            format!("{ALT}/boot/efi")
+        ]
+    );
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert_eq!(un, ["rpool/ROOT/old"]);
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    assert!(f.called("zpool export rpool"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_pool_that_wont_import_stops_the_run() {
+    let f = zfs_fake("UNAVAIL");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+    assert!(!f.called("zpool import -f"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn an_encrypted_dataset_without_a_key_stops_the_run() {
+    let f = zfs_fake("ONLINE").words(
+        &["zfs", "load-key"],
+        Out::fail(255, "Key load error: Incorrect key provided"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("x", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "no_key"));
+    assert!(f.called("zpool export rpool"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+// ---- btrfs and D3 -----------------------------------------------------------------
+
+fn btrfs_fake(log_root: u64) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"))
+        .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))]);
+    let fstab = "UUID=FS1 / btrfs subvol=root,compress=zstd:1,defaults 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=home,compress=zstd:1 0 0\n";
+    let top = format!("{WORK}/top-FS1");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], &format!("csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t{log_root}\nnum_devices\t1\n"))
+        .text(&["btrfs", "subvolume", "get-default", &top], "ID 5 (FS_TREE)\n")
+        .text(&["btrfs", "subvolume", "list", "-q", &top], "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\nID 258 gen 9 top level 5 parent_uuid 1-2 path snap\nID 259 gen 9 top level 256 parent_uuid - path root/var/lib/machines\n")
+        .text(&["btrfs", "inspect-internal", "rootid", ALT], "256\n")
+        .text(&["dumpe2fs", "-h", "/dev/vda1"], "Filesystem features: has_journal\n")
+        .content("/dev/vda2", &[("root/etc/fstab", fstab), ("root/etc/os-release", "ID=fedora\n"), ("root/boot/.k", ""), ("root/home/.k", ""), ("home/m/x", ""), ("snap/etc/fstab", fstab), ("snap/etc/os-release", "ID=fedora\n")])
+        .content("/dev/vda1", &[("vmlinuz", "")])
+        .text(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda1"], &tree(&[n("/dev/vda1", "part", "").kid(n("/dev/vda", "disk", ""))]))
+        .text(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda2"], &tree(&[n("/dev/vda2", "part", "").kid(n("/dev/vda", "disk", ""))]));
+    f.subvol_ids.insert(256, "root".into());
+    f
+}
+
+#[test]
+fn btrfs_subvolumes_mount_by_fstab_and_unmounted_ones_are_named() {
+    let f = btrfs_fake(0);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    // The internal devices only, after forgetting the rest.
+    assert!(f.index("btrfs device scan --forget") < f.index("btrfs device scan /dev/vda2"));
+    assert!(f.called(&format!(
+        "mount -t btrfs -o ro,rescue=nologreplay,subvolid=5 /dev/vda2 {WORK}/top-FS1"
+    )));
+    assert!(f.called(&format!(
+        "mount -t btrfs -o subvol=root,compress=zstd:1,ro,rescue=nologreplay /dev/vda2 {ALT}"
+    )));
+    assert!(f.called(&format!(
+        "mount -t btrfs -o subvol=home,compress=zstd:1,ro,rescue=nologreplay /dev/vda2 {ALT}/home"
+    )));
+    // The top level is gone before the dump; the snapshot is named (D8),
+    // the nested subvolume isn't.
+    assert_eq!(
+        f.mounted(),
+        [
+            ALT.to_string(),
+            format!("{ALT}/boot"),
+            format!("{ALT}/home")
+        ]
+    );
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert_eq!(un, ["snap"]);
+    assert_eq!(v.str_at(&["root", "subvol"]), Some("root"));
+    // The top level's unmount (our own, in WORK) leaves the root's "/" in
+    // the document (S2's QEMU check: fedora44 and leap16 had lost it).
+    let targets: Vec<&str> = v
+        .get_arr("mounts")
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get_str("target"))
+        .collect();
+    assert_eq!(targets.first(), Some(&"/"), "{targets:?}");
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+    assert!(
+        f.calls
+            .borrow()
+            .iter()
+            .rev()
+            .take(3)
+            .any(|c| c == "btrfs device scan --forget")
+    );
+}
+
+#[test]
+fn logs_that_need_replaying_stop_the_run_d3() {
+    let f = btrfs_fake(30_408_704);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "log_replay"));
+    assert!(!f.called("mount "));
+    all_closed(&f, &["/dev/vda"]);
+    let f = btrfs_fake(0).text(
+        &["dumpe2fs", "-h", "/dev/vda1"],
+        "Filesystem features: has_journal needs_recovery\n",
+    );
+    let (_, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(refusal(&v).0, "log_replay");
+    all_closed(&f, &["/dev/vda"]);
+    let t = tree(&[n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "xfs"))]);
+    let f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(
+            &["xfs_logprint", "-t", "/dev/vda1"],
+            "    log tail: 2 head: 9 state: <DIRTY>\n",
+        );
+    let (_, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(refusal(&v).0, "log_replay");
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_filesystem_nothing_mounts_stops_the_run_or_is_listed() {
+    let f = btrfs_fake(0);
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"))
+        .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))
+        .kid(n("/dev/vda3", "part", "vfat").uuid("OLD"))]);
+    let f = f
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .exact(&lsblk_key(&[]), Out::text(&t));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "uncovered"));
+    assert!(text.contains("/dev/vda3 (vfat)"), "{text}");
+    all_closed(&f, &["/dev/vda"]);
+    let mut o = opts(&["vda"], &[]);
+    o.allow_uncovered = true;
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert!(
+        v.get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .any(|u| u.get_str("name") == Some("/dev/vda3"))
+    );
+}
+
+// ---- review fixes (f676ca61) ------------------------------------------------------
+
+#[test]
+fn disk_paths_and_links_resolve_to_bare_kernel_names() {
+    // lsblk -p prints KNAME as /dev/vda: the disk is still "vda", and its
+    // /dev path is /dev/vda, by path, link or kernel name.
+    for spec in ["/dev/vda", "/dev/disk/by-id/virtio-QM001", "vda", "QM001"] {
+        let f = luks_lvm().real("/dev/disk/by-id/virtio-QM001", "/dev/vda");
+        let (c, v) = open(&f, &opts(&[spec], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let d = &v.get_arr("disks").unwrap()[0];
+        assert_eq!(
+            (d.get_str("name"), d.get_str("dev")),
+            (Some("vda"), Some("/dev/vda")),
+            "{spec}"
+        );
+        assert!(f.called("blockdev --setro /dev/vda"));
+        assert!(!f.called("/dev//dev/"));
+    }
+}
+
+#[test]
+fn the_kernels_count_of_missing_members_tells_degraded() {
+    // Two members found for two raid devices, one of them a spare: the
+    // kernel says one is missing.
+    let f = md_fake(&[("/dev/vda1", 40), ("/dev/vdb1", 40)], 2, Out::text(""))
+        .file("/sys/block/md127/md/degraded", "1\n");
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!(
+        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/vda1 /dev/vdb1"
+    )));
+    let d = &v.get_arr("degraded").unwrap()[0];
+    assert_eq!(d.get_u64("missing"), Some(1));
+    // The link gone by close time: the array is found by its members.
+    f.nodes.borrow_mut().remove("/dev/md/root");
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    assert!(f.called("mdadm --stop /dev/md127"));
+    all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+}
+
+#[test]
+fn lvm_kinds_lvm_keeps_writable_stop_the_run() {
+    let row = |name: &str, seg: &str, attr: &str| {
+        format!(
+            r#",{{"vg_name":"vg","lv_name":"{name}","segtype":"{seg}","lv_attr":"{attr}","lv_uuid":"x-1","pool_lv":"","thin_id":"","lv_size":"10","chunk_size":"0","lv_health_status":""}}"#
+        )
+    };
+    for (name, seg, attr) in [
+        ("data", "raid1", "rwi---r---"),
+        ("[pvmove0]", "mirror", "p-C---m---"),
+        ("[data_rimage_0]", "linear", "iwi---r---"),
+        ("snap", "snapshot", "swi---s---"),
+        ("cached", "cache", "Cwi---C---"),
+        ("vpool", "vdo-pool", "dwi-------"),
+    ] {
+        let f = thin_fake_with("", &row(name, seg, attr));
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "lvm_unhandled"), "{name}");
+        assert!(text.contains(seg), "{text}");
+        assert!(!f.called(" -ay "), "{name}");
+        assert!(!f.called("dmsetup create"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+#[test]
+fn lvs_lvm_skips_are_left_closed() {
+    // A thin snapshot (activation skip, 'k'): never made, and named.
+    let f = thin_fake_with(
+        "",
+        r#",{"vg_name":"vg","lv_name":"root_snap","segtype":"thin","lv_attr":"Vwi---tz-k","lv_uuid":"s-1","pool_lv":"pool","thin_id":"2","lv_size":"4096","chunk_size":"0","lv_health_status":""}"#,
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(!f.called("vg-root_snap"));
+    assert!(f.called("dmsetup create --readonly vg-root "));
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("kind") == Some("lv"))
+        .unwrap();
+    assert_eq!(u.get_str("name"), Some("vg/root_snap"));
+}
+
+#[test]
+fn filesystems_without_a_write_free_mount_stop_the_run_or_are_listed() {
+    let f = thin_fake("").content(
+        "/dev/mapper/vg-root",
+        &[("etc/fstab", "UUID=VB /boot bcachefs defaults 0 2\n")],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "fs_unhandled"));
+    assert!(text.contains("bcachefs"), "{text}");
+    assert!(!f.called("-t bcachefs"));
+    all_closed(&f, &["/dev/vda"]);
+    let mut o = opts(&["vda"], &[]);
+    o.allow_uncovered = true;
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert!(!f.called("-t bcachefs"));
+    let named: Vec<&Value> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter(|u| u.get_str("name") == Some("/dev/mapper/vg-boot"))
+        .collect();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].get_str("fstype"), Some("bcachefs"));
+}
+
+#[test]
+fn a_missing_noauto_device_is_listed() {
+    let f = thin_fake("").content(
+        "/dev/mapper/vg-root",
+        &[(
+            "etc/fstab",
+            "UUID=VB /boot ext4 defaults 0 2\nUUID=USB1 /mnt/usb ext4 noauto,user 0 0\n",
+        )],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("kind") == Some("missing"))
+        .unwrap();
+    assert_eq!(u.get_str("name"), Some("/mnt/usb"));
+    assert!(u.get_str("why").unwrap().contains("noauto"));
+}
+
+#[test]
+fn open_and_close_wait_for_each_other() {
+    let mut f = luks_lvm();
+    f.lock_held = true;
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "busy"));
+    assert!(f.calls.borrow().is_empty());
+    let f = f.file(STATE, "{}");
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert_eq!(
+        d.get_arr("refused").unwrap()[0].get_str("code"),
+        Some("busy")
+    );
+    assert!(f.calls.borrow().is_empty());
+    assert!(f.files.borrow().contains_key(STATE));
+}
+
+#[test]
+fn luks_with_integrity_stops_the_run() {
+    let f = luks_lvm().text(
+        &[
+            "cryptsetup",
+            "luksDump",
+            "--dump-json-metadata",
+            "/dev/vda3",
+        ],
+        r#"{"keyslots":{"0":{"type":"luks2"}},"tokens":{},"segments":{"0":{"type":"crypt","integrity":{"type":"hmac(sha256)"}}}}"#,
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "luks_unhandled"));
+    assert!(!f.called("cryptsetup open"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_loader_entry_on_the_esp_names_the_mapping() {
+    // No crypttab line: systemd-boot's entry on the ESP (not mounted when
+    // the names are read) names the mapping cryptroot.
+    let vda = lsblk_key(&["/dev/vda"]);
+    let name = "cryptroot";
+    let f = luks_lvm()
+        .content("/dev/mapper/vg0-root", &[("etc/crypttab", "")])
+        .content(
+            "/dev/vda1",
+            &[(
+                "loader/entries/arch.conf",
+                &format!(
+                    "title Arch\noptions rd.luks.name={L1}={name} root=/dev/mapper/vg0-root rw\n"
+                ),
+            )],
+        )
+        .on(
+            &["cryptsetup", "open", name],
+            vec![Effect::Answer(
+                vda.clone(),
+                Out::text(&luks_tree(name, false)),
+            )],
+        )
+        .on(
+            &["vgchange", "-ay", &format!("/dev/mapper/{name}$")],
+            vec![
+                Effect::Answer(vda.clone(), Out::text(&luks_tree(name, true))),
+                Effect::Node("/dev/mapper/vg0-root".into()),
+                Effect::Node("/dev/mapper/vg0-swap".into()),
+            ],
+        );
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!("/dev/vda3 {name}")));
+    let l = v
+        .get_arr("opened")
+        .unwrap()
+        .iter()
+        .find(|o| o.get_str("kind") == Some("luks"))
+        .unwrap();
+    assert_eq!(l.get_str("name"), Some(name));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_root_inside_another_btrfs_root_is_its_content() {
+    // An nspawn machine under the root subvolume has its own fstab and
+    // os-release: still one installed system.
+    let f = btrfs_fake(0).content(
+        "/dev/vda2",
+        &[
+            ("root/var/lib/machines/etc/fstab", "\n"),
+            ("root/var/lib/machines/etc/os-release", "ID=debian\n"),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "subvol"]), Some("root"));
+}
+
+#[test]
+fn other_boot_environments_and_their_children_stay_unmounted() {
+    // The OpenZFS HOWTO's layout, two boot environments, no bootfs: the
+    // canmount=on one is the root, and only its own var/lib is mounted.
+    let a = "rpool/ROOT/ubuntu_a";
+    let b = "rpool/ROOT/ubuntu_b";
+    let files = [
+        ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\n"),
+        ("etc/os-release", "ID=ubuntu\n"),
+        ("boot/efi/.k", ""),
+        ("home/.k", ""),
+        ("var/lib/.k", ""),
+    ];
+    let mut f = zfs_fake("ONLINE")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+            &format!("rpool\tnone\toff\t-\nrpool/ROOT\tnone\toff\t-\n{a}\t{ALT}\ton\t-\n{b}\t{ALT}\tnoauto\t-\n{b}/var/lib\t{ALT}/var/lib\ton\t-\n{a}/var/lib\t{ALT}/var/lib\ton\t-\nrpool/home\t{ALT}/home\ton\t-\n"),
+        )
+        .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", a], "/\n")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!("rpool\toff\tnone\t-\tno\n{a}\ton\t{ALT}\tavailable\tyes\n{b}\tnoauto\t{ALT}\tavailable\tno\n{b}/var/lib\ton\t{ALT}/var/lib\tavailable\tno\n{a}/var/lib\ton\t{ALT}/var/lib\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
+        )
+        .content(a, &files)
+        .content(b, &files);
+    for ds in [a, b] {
+        f.zfs_mp.insert(ds.into(), ALT.into());
+        f.zfs_mp
+            .insert(format!("{ds}/var/lib"), format!("{ALT}/var/lib"));
+    }
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some(a));
+    assert!(f.called(&format!("zfs mount {a}/var/lib")));
+    assert!(!f.called(&format!("zfs mount {b}")));
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert!(
+        un.contains(&b) && un.contains(&format!("{b}/var/lib").as_str()),
+        "{un:?}"
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn ubuntus_zfs_containers_at_slash_are_no_boot_environments() {
+    // ubuntu26-zfs (S2's QEMU check): rpool and rpool/USERDATA are
+    // canmount=off at /, containers of the root and of the homes; the root's
+    // own children and USERDATA's are the installed system's, mounted.
+    let a = "rpool/ROOT/ubuntu_a";
+    let home = "rpool/USERDATA/home_a";
+    let files = [
+        ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\n"),
+        ("etc/os-release", "ID=ubuntu\n"),
+        ("boot/efi/.k", ""),
+        ("home/.k", ""),
+        ("var/.k", ""),
+    ];
+    let mut f = zfs_fake("ONLINE")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+            &format!("rpool\t{ALT}\toff\t-\nrpool/ROOT\tnone\toff\t-\n{a}\t{ALT}\ton\t-\n{a}/var\t{ALT}/var\ton\t-\nrpool/USERDATA\t{ALT}\toff\t-\n{home}\t{ALT}/home\ton\t-\n"),
+        )
+        .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", a], "/\n")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!("rpool\toff\t{ALT}\t-\tno\nrpool/ROOT\toff\tnone\t-\tno\n{a}\ton\t{ALT}\tavailable\tyes\n{a}/var\ton\t{ALT}/var\tavailable\tno\nrpool/USERDATA\toff\t{ALT}\t-\tno\n{home}\ton\t{ALT}/home\tavailable\tno\n"),
+        )
+        .content(a, &files);
+    f.zfs_mp.insert(a.into(), ALT.into());
+    f.zfs_mp.insert(format!("{a}/var"), format!("{ALT}/var"));
+    f.zfs_mp.insert(home.into(), format!("{ALT}/home"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some(a));
+    assert!(f.called(&format!("zfs mount {a}/var")));
+    assert!(f.called(&format!("zfs mount {home}")));
+    let un: Vec<(&str, &str)> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| Some((u.get_str("name")?, u.get_str("why")?)))
+        .collect();
+    for (name, why) in &un {
+        assert!(
+            !why.contains("boot environment"),
+            "{name} taken for a boot environment: {un:?}"
+        );
+    }
+    assert!(un.iter().any(|(n, _)| *n == "rpool"), "{un:?}");
+    assert!(
+        !un.iter().any(|(n, _)| n.starts_with(a) || *n == home),
+        "{un:?}"
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_gpt_name_ending_in_a_quote_is_found() {
+    // debian13-hostile (S2's QEMU check): /data by PARTLABEL=data,\040"x"
+    // in fstab, the GPT name `data, "x"`; only a pair of quotes is taken off.
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("R"))
+        .kid(
+            n("/dev/vda2", "part", "ext4")
+                .uuid("D")
+                .set("partlabel", "data, \"x\""),
+        )
+        .kid(
+            n("/dev/vda3", "part", "ext4")
+                .uuid("Q")
+                .set("partlabel", "q"),
+        )]);
+    let root = [
+        (
+            "etc/fstab",
+            "UUID=R / ext4 defaults 0 1\nPARTLABEL=data,\\040\"x\" /data ext4 defaults 0 2\nPARTLABEL=\"q\" /q ext4 defaults 0 2\n",
+        ),
+        ("etc/os-release", "ID=debian\n"),
+        ("data/.k", ""),
+        ("q/.k", ""),
+    ];
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda1", &root)
+        .content("/dev/vda2", &[("partition-name.txt", "")])
+        .content("/dev/vda3", &[("x", "")]);
+    for d in ["/dev/vda1", "/dev/vda2", "/dev/vda3"] {
+        f = f.text(
+            &["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", d],
+            &tree(&[n(d, "part", "").kid(n("/dev/vda", "disk", ""))]),
+        );
+    }
+    let f = clean_ext(f, &["/dev/vda1", "/dev/vda2", "/dev/vda3"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        f.mounted(),
+        [ALT.to_string(), format!("{ALT}/data"), format!("{ALT}/q")]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn abroot_mounts_the_present_root_and_lists_the_other() {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(
+            n("/dev/vda2", "part", "ext4")
+                .set("label", "vos-boot")
+                .uuid("VBOOT"),
+        )
+        .kid(
+            n("/dev/vda3", "part", "ext4")
+                .set("label", "vos-a")
+                .uuid("VA"),
+        )
+        .kid(
+            n("/dev/vda4", "part", "ext4")
+                .set("label", "vos-b")
+                .uuid("VB"),
+        )
+        .kid(
+            n("/dev/vda5", "part", "ext4")
+                .set("label", "vos-var")
+                .uuid("VV"),
+        )]);
+    let grub = "set default=0\nmenuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\nmenuentry 'Previous' {\n  configfile \"/abroot/vos-a/grub.cfg\"\n}\n";
+    let root = [
+        (
+            "etc/fstab",
+            "LABEL=vos-boot /boot ext4 defaults 0 2\nLABEL=vos-var /var ext4 defaults 0 2\n",
+        ),
+        ("etc/os-release", "ID=vanilla\n"),
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda2", &[("grub/grub.cfg", grub)])
+        .content("/dev/vda3", &root)
+        .content("/dev/vda4", &root)
+        .content("/dev/vda5", &[("lib/x", "")])
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/vda2",
+            ],
+            &tree(&[n("/dev/vda2", "part", "").kid(n("/dev/vda", "disk", ""))]),
+        );
+    let f = clean_ext(f, &["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda4"));
+    assert_eq!(v.str_at(&["root", "abroot"]), Some("vos-b"));
+    assert_eq!(
+        f.mounted(),
+        [ALT.to_string(), format!("{ALT}/var"), format!("{ALT}/boot")]
+    );
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("name") == Some("/dev/vda3"))
+        .unwrap();
+    assert!(u.get_str("why").unwrap().contains("ABRoot"));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
+    // vanilla3 (S2's QEMU check): ABRoot's roots are btrfs, labelled vos-a
+    // and vos-b, each with the installed system in its top level.
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(
+            n("/dev/vda2", "part", "ext4")
+                .set("label", "vos-boot")
+                .uuid("VBOOT"),
+        )
+        .kid(
+            n("/dev/vda3", "part", "btrfs")
+                .set("label", "vos-a")
+                .uuid("FA"),
+        )
+        .kid(
+            n("/dev/vda4", "part", "btrfs")
+                .set("label", "vos-b")
+                .uuid("FB"),
+        )
+        .kid(
+            n("/dev/vda5", "part", "ext4")
+                .set("label", "vos-var")
+                .uuid("VV"),
+        )]);
+    let grub =
+        "set default=0\nmenuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\n";
+    let root = [
+        ("etc/fstab", "LABEL=vos-boot /boot ext4 defaults 0 2\n"),
+        ("etc/os-release", "ID=vanilla\n"),
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda2", &[("grub/grub.cfg", grub)])
+        .content("/dev/vda3", &root)
+        .content("/dev/vda4", &root)
+        .content(
+            "/dev/vda5",
+            &[("lib/x", ""), ("lib/abroot/etc/vos-b/machine-id", "5bb3\n")],
+        )
+        .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n");
+    for (d, u) in [("/dev/vda3", "FA"), ("/dev/vda4", "FB")] {
+        let top = format!("{WORK}/top-{u}");
+        f = f
+            .text(
+                &["btrfs", "inspect-internal", "dump-super", d],
+                &format!("magic\t\t_BHRfS_M [match]\nfsid\t\t{u}\nlog_root\t0\nnum_devices\t1\n"),
+            )
+            .text(
+                &["btrfs", "subvolume", "get-default", &top],
+                "ID 5 (FS_TREE)\n",
+            )
+            .text(&["btrfs", "subvolume", "list", "-q", &top], "");
+    }
+    for d in ["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5"] {
+        f = f.text(
+            &["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", d],
+            &tree(&[n(d, "part", "").kid(n("/dev/vda", "disk", ""))]),
+        );
+    }
+    let f = clean_ext(f, &["/dev/vda2", "/dev/vda5"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda4"));
+    assert_eq!(v.str_at(&["root", "abroot"]), Some("vos-b"));
+    assert_eq!(
+        f.mounted(),
+        [ALT.to_string(), format!("{ALT}/var"), format!("{ALT}/boot")]
+    );
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("name") == Some("/dev/vda3"))
+        .unwrap();
+    assert!(u.get_str("why").unwrap().contains("ABRoot"));
+    // The present root's /etc overlay upper, on /var: recorded for the
+    // dump (sys::SourceChroot), nothing mounted over the tree's /etc.
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(st.etc_upper.as_deref(), Some("var/lib/abroot/etc/vos-b"));
+    assert!(!f.mounted().iter().any(|m| m.ends_with("/etc")));
+    let src = super::state_source(f.files.borrow().get(STATE).unwrap()).unwrap();
+    assert_eq!(
+        src,
+        (
+            ALT.to_string(),
+            Some("var/lib/abroot/etc/vos-b".to_string())
+        )
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn chrooted_source_is_the_altroot_seen_from_init_never_the_running_system() {
+    let state = format!(
+        "{{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"{ALT}\", \"etc_upper\": \"var/lib/abroot/etc/vos-b\", \"steps\": []}}"
+    );
+    let (alt, up) = super::state_source(&state).unwrap();
+    let of = |me, init, at| super::chroot_source_of(me, init, at, alt.clone(), up.clone());
+    // Chrooted into the altroot: / is ALT as init sees it.
+    let s = of((8, 2), Some((259, 2)), Some((8, 2))).unwrap();
+    assert_eq!(s.altroot, ALT);
+    assert_eq!(s.etc_upper.as_deref(), Some("var/lib/abroot/etc/vos-b"));
+    // The running system (a source open or not): / is init's root.
+    assert_eq!(of((259, 2), Some((259, 2)), Some((8, 2))), None);
+    assert_eq!(of((259, 2), Some((259, 2)), None), None);
+    // Chrooted somewhere else (a dump of a restored target).
+    assert_eq!(of((9, 2), Some((259, 2)), Some((8, 2))), None);
+    // State files that name no usable altroot or upper.
+    for bad in [
+        "{}",
+        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/\"}",
+        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"rel\"}",
+        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/mnt/../x\"}",
+        "not json",
+    ] {
+        assert_eq!(super::state_source(bad), None, "{bad}");
+    }
+    for up in ["/abs", "../x", "a/../b", "a//b", ""] {
+        let t = format!(
+            "{{\"format\": \"bko-holt-source-state\", \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
+        );
+        assert_eq!(
+            super::state_source(&t),
+            Some((ALT.to_string(), None)),
+            "{up}"
+        );
+    }
+}
+
+#[test]
+fn fstab_options_the_stick_kernel_refuses_fall_back_to_the_clean_ones() {
+    let f = luks_lvm().words(
+        &["mount", "-t", "vfat", "-o", "ro,umask=0077,utf8"],
+        Out::fail(32, "mount: bad option"),
+    );
+    let o = opts(&["QM001"], &[("any", "/run/k")]);
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    // The clean options, and the utf8 fstab's line got (names outside
+    // ASCII read as on the running system).
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,utf8 /dev/vda1 {ALT}/boot/efi"
+    )));
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().is_some_and(|n| n.contains("with ro,utf8 alone"))),
+        "{notes:?}"
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+}
+
+// ---- close ------------------------------------------------------------------------
+
+#[test]
+fn close_keeps_what_it_cant_undo_and_the_guard_then_finishes() {
+    let f = md_fake(&[("/dev/vda1", 40)], 1, Out::text(""));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    f.stuck.borrow_mut().insert(ALT.to_string());
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert!(!f.called("blockdev --setrw"));
+    // The array under the busy mount stays (mdadm refuses it).
+    assert!(f.nodes.borrow().contains("/dev/md/root"));
+    assert_eq!(f.mounted(), [ALT.to_string()]);
+    let left: Vec<&str> = d
+        .get_arr("left")
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.get_str("kind"))
+        .collect();
+    assert_eq!(left, ["set_ro", "md", "mount"]);
+    assert!(
+        d.get_arr("close_problems")
+            .unwrap()
+            .iter()
+            .any(|p| p.get_str("why").unwrap().contains("busy"))
+    );
+    // Freed: a second close does the rest.
+    f.stuck.borrow_mut().clear();
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_state_file_this_bko_holt_cant_read_is_left_alone() {
+    let f = Fake::new().file(
+        STATE,
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 9}",
+    );
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert_eq!(
+        d.get_arr("refused").unwrap()[0].get_str("code"),
+        Some("state_unreadable")
+    );
+    assert!(f.files.borrow().contains_key(STATE));
+}
+
+#[test]
+fn shell_words_quote_what_needs_it() {
+    assert_eq!(
+        super::shell_words(&[
+            "vgchange",
+            "--devicesfile",
+            "",
+            "--config",
+            "a { b=1 }",
+            "vg0"
+        ]),
+        "vgchange --devicesfile '' --config 'a { b=1 }' vg0"
+    );
+}
+
+#[test]
+fn fs_options_keep_what_shapes_the_tree_and_its_mount() {
+    use super::parse::{btrfs_options, fs_options};
+    // vfat: owner, modes, names as the running system reads them; utf8
+    // unless fstab says otherwise; nothing that writes.
+    assert_eq!(fs_options("vfat", "umask=0077"), "ro,umask=0077,utf8");
+    assert_eq!(fs_options("vfat", "defaults"), "ro,utf8");
+    assert_eq!(
+        fs_options(
+            "vfat",
+            "utf8=0,iocharset=iso8859-1,shortname=mixed,flush,discard,x-systemd.automount,nofail,uid=1000,errors=remount-ro"
+        ),
+        "ro,utf8=0,iocharset=iso8859-1,shortname=mixed,uid=1000,errors=remount-ro"
+    );
+    assert_eq!(fs_options("vfat", "rw,uni_xlate"), "ro,uni_xlate");
+    // ext: errors= and the atime and nosuid flags, ACLs and xattrs; never
+    // the journal's or discard.
+    assert_eq!(
+        fs_options(
+            "ext4",
+            "noatime,errors=remount-ro,discard,commit=60,data=journal,user_xattr,nosuid,rw"
+        ),
+        "ro,noload,noatime,errors=remount-ro,user_xattr,nosuid"
+    );
+    assert_eq!(fs_options("ext4", "defaults"), "ro,noload");
+    assert_eq!(fs_options("ext2", "errors=continue"), "ro,errors=continue");
+    // XFS: its external log and realtime devices, nothing of the log's size.
+    assert_eq!(
+        fs_options(
+            "xfs",
+            "defaults,logbufs=8,logdev=/dev/vdb1,nouuid,norecovery"
+        ),
+        "ro,norecovery,logdev=/dev/vdb1,nouuid"
+    );
+    // btrfs: as before.
+    assert_eq!(
+        fs_options("btrfs", "subvol=@,compress=zstd,discard=async"),
+        btrfs_options("subvol=@,compress=zstd,discard=async")
+    );
+    // A type with nothing of its own kept: the clean options and flags.
+    assert_eq!(fs_options("ext3", "noatime,barrier=1"), "ro,noload,noatime");
+    // Never what would hide the disk's ACLs or user xattrs from the
+    // backup, nor errors=panic on the stick.
+    assert_eq!(
+        fs_options("ext4", "noacl,nouser_xattr,errors=panic,acl"),
+        "ro,noload,acl"
+    );
+    assert_eq!(fs_options("ext2", "nouser_xattr"), "ro");
+    assert_eq!(
+        fs_options("vfat", "errors=panic,umask=022"),
+        "ro,umask=022,utf8"
+    );
+}
+
+#[test]
+fn vfat_silent_lines_get_the_installed_kernels_fat_defaults() {
+    use super::parse::{FatDefaults, fat_defaults, fs_options_fat};
+    // Debian's (utf8, ascii), Ubuntu's (neither: iso8859-1), a config
+    // without vfat, and none at all.
+    let debian = "CONFIG_VFAT_FS=m\nCONFIG_FAT_DEFAULT_CODEPAGE=437\nCONFIG_FAT_DEFAULT_IOCHARSET=\"ascii\"\nCONFIG_FAT_DEFAULT_UTF8=y\n";
+    let ubuntu = "CONFIG_VFAT_FS=y\nCONFIG_FAT_DEFAULT_IOCHARSET=\"iso8859-1\"\n# CONFIG_FAT_DEFAULT_UTF8 is not set\n";
+    let d = fat_defaults(debian).unwrap();
+    assert_eq!(
+        d,
+        FatDefaults {
+            utf8: true,
+            iocharset: Some("ascii".into())
+        }
+    );
+    let u = fat_defaults(ubuntu).unwrap();
+    assert!(!u.utf8);
+    assert_eq!(fat_defaults("# CONFIG_VFAT_FS is not set\n"), None);
+    assert_eq!(fat_defaults("not a config"), None);
+    assert_eq!(
+        fat_defaults("CONFIG_VFAT_FS=y\nCONFIG_FAT_DEFAULT_IOCHARSET=\"x,y\"\n")
+            .unwrap()
+            .iocharset,
+        None
+    );
+    assert_eq!(
+        fs_options_fat("vfat", "umask=0077,shortname=mixed", Some(&d)),
+        "ro,umask=0077,shortname=mixed,utf8,iocharset=ascii"
+    );
+    assert_eq!(
+        fs_options_fat("vfat", "umask=0077", Some(&u)),
+        "ro,umask=0077,iocharset=iso8859-1"
+    );
+    // What fstab says wins.
+    assert_eq!(
+        fs_options_fat("vfat", "utf8=0,iocharset=koi8-r", Some(&d)),
+        "ro,utf8=0,iocharset=koi8-r"
+    );
+    assert_eq!(fs_options_fat("vfat", "defaults", None), "ro,utf8");
+    // Only vfat's.
+    assert_eq!(
+        fs_options_fat("ext4", "noatime", Some(&d)),
+        "ro,noload,noatime"
+    );
+}
+
+#[test]
+fn fallback_options_keep_vfat_utf8() {
+    use super::parse::fallback_options;
+    // A codepage the stick's kernel lacks: dropped, utf8 kept.
+    assert_eq!(fallback_options("vfat", "ro,codepage=850,utf8"), "ro,utf8");
+    assert_eq!(fallback_options("vfat", "ro,utf8=1"), "ro,utf8");
+    assert_eq!(fallback_options("vfat", "ro,utf8=0,iocharset=koi8-r"), "ro");
+    assert_eq!(
+        fallback_options("ext4", "ro,noload,errors=remount-ro"),
+        "ro,noload"
+    );
+    assert_eq!(
+        fallback_options("xfs", "ro,norecovery,logdev=/dev/x"),
+        "ro,norecovery"
+    );
+}

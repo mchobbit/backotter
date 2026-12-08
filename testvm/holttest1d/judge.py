@@ -1282,6 +1282,53 @@ def lvcreate_made(d):
     return names, uuids
 
 
+# A dm device's LVM layer (dm.lv_layer, its dm UUID's suffix) that reads a
+# thin pool's data: the data LV, the pool's target, and the pool LV's own.
+THIN_POOL_LAYERS = ("tdata", "tpool", "pool")
+
+
+def pool_sub_lvs(d):
+    """{(VG, LV): (its extents in all, {(segment type, stripe count)})} of
+    dump D's thin pools' data and metadata LVs and the groups' pool metadata
+    spares: lvcreate places them, and may split one into several segments
+    (qf6b qubes43: the source's vm-pool_tdata one segment of 8826 extents,
+    the restored one 5120 + 3706), so only their total and their segments'
+    kinds are layout."""
+    out = {}
+    for vg in ((d.get("storage") or {}).get("lvm") or {}).get("volume_groups") or []:
+        lvs = vg.get("logical_volumes") or []
+        subs = set()
+        for lv in lvs:
+            for s in lv.get("segments") or []:
+                if s.get("type") == "thin-pool":
+                    subs |= {s.get("metadata"), s.get("pool")}
+        if not subs:
+            continue
+        for lv in lvs:
+            if lv.get("name") in subs or re.fullmatch(r"lvol\d+_pmspare", lv.get("name") or ""):
+                segs = lv.get("segments") or []
+                out[(vg.get("name"), lv.get("name"))] = (
+                    sum(s.get("extent_count") or 0 for s in segs),
+                    {(s.get("type"), s.get("stripe_count")) for s in segs})
+    return out
+
+
+def sort_holders(v):
+    """Every holders list in V sorted, in place: sysfs lists a device's
+    holders in the order they were made (qf6b qubes43: the restored LUKS
+    device's root-pool_tmeta, root-pool_tdata and swap in load's order of
+    lvcreates, not the installer's), so the set is compared, not the order."""
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k == "holders" and isinstance(x, list) and all(isinstance(h, str) for h in x):
+                x.sort()
+            else:
+                sort_holders(x)
+    elif isinstance(v, list):
+        for x in v:
+            sort_holders(x)
+
+
 def fs_thin_lvs(d):
     """{(VG, LV)} of dump D's thin LVs that hold a filesystem the backup
     reads: its dm device has a filesystem content, isn't a raw volume, and
@@ -3102,7 +3149,7 @@ def judge_zbm(src_path, dst_path, smeta_path, dmeta_path):
 # data_used_bytes and metadata_used_bytes, a thin LV's mapped_bytes, a
 # dm device's raw_volume, storage.qubes, boot.xen.  If Q2-Q4 change a name,
 # change it here too.
-QUBES_POOL_PCT = 5      # a pool's used data, restored, within this much of the source's (sharing kept)
+QUBES_POOL_PCT = 5      # a pool's sharing, restored, no more than this much below the source's, its used data and metadata no more above
 
 
 def thin_lvs(d):
@@ -3124,9 +3171,9 @@ def qubes_thin_why(k, va, vb, a, snap_pools):
     (Qubes's vm-pool), or None.  Load makes a snapshot with lvcreate -s after
     its origin's content is restored (Q2), so in such a pool the thin device
     ids and the transaction ids are load's order; a pool's used data and
-    metadata may move a little (judge.py qubes holds them within
-    QUBES_POOL_PCT), and a thin LV's own mapping more (a zero run the source
-    had provisioned stays unprovisioned)."""
+    metadata may move (judge.py qubes holds its sharing and its growth
+    within QUBES_POOL_PCT), and a thin LV's own mapping more (a zero run the
+    source had provisioned stays unprovisioned)."""
     m = re.match(r"^(storage\.lvm\.volume_groups\.\d+)\.logical_volumes\.(\d+)\.(.+)$", k)
     if not m or not snap_pools:
         return None
@@ -3137,13 +3184,28 @@ def qubes_thin_why(k, va, vb, a, snap_pools):
         if re.fullmatch(r"(segments\.\d+\.)?transaction_id", field):
             return "a thin pool with snapshots counts load's own lvcreates (Qubes: snapshots made after their origins' restore)"
         if re.fullmatch(r"(segments\.\d+\.)?(data|metadata)_used_bytes", field) and isinstance(va, int) and isinstance(vb, int):
-            return f"a thin pool's used data and metadata, within {QUBES_POOL_PCT} % of the source's or not (judge.py qubes holds them)"
+            return f"a thin pool's used data and metadata (judge.py qubes holds its sharing and its growth within {QUBES_POOL_PCT} %)"
     if seg_type == "thin" and (vg, pool) in snap_pools:
         if re.fullmatch(r"segments\.\d+\.(device_id|transaction_id)", field):
             return "a thin LV's device id in a pool with snapshots is load's order of lvcreates (Qubes: snapshots made after their origins' restore)"
         if re.fullmatch(r"(segments\.\d+\.)?mapped_bytes", field):
             return "a thin LV's mapped blocks: a zero run the source had provisioned stays unprovisioned (the pool's total is held by judge.py qubes)"
     return None
+
+
+def pool_sharing(lvs, vg, pool, data_used):
+    """The sharing of thin pool VG/POOL in LVS (thin_lvs): the sum of its
+    thin LVs' mapped_bytes over its DATA_USED bytes (1 where nothing is
+    shared, more where snapshots share their origins' blocks); None for an
+    empty pool, a message where a thin LV has no mapped_bytes."""
+    total = 0
+    for (v, name), (lv, seg) in lvs.items():
+        if v == vg and seg.get("type") == "thin" and seg.get("thin_pool") == pool:
+            n = lv.get("mapped_bytes", seg.get("mapped_bytes"))
+            if not isinstance(n, int):
+                return f"no mapped_bytes for its thin LV {name} (bko-holt's Q2)"
+            total += n
+    return total / data_used if data_used else None
 
 
 def read_sums(path):
@@ -3165,10 +3227,13 @@ def judge_qubes(src_path, dst_path, sraw_path, draw_path):
     restored disk's (docs/design/qubes.md, Tests): each thin snapshot (an LV
     with an origin) has a new LV UUID (made by lvcreate -s, not vgcfgrestore)
     and its origin by name; every LV's activation-skip flag is the source's;
-    each thin pool's used data and metadata are within QUBES_POOL_PCT % of
-    the source's (the snapshots share their origins' blocks again); each raw
-    volume's SHA-256 (ht1-offline.sh's, read from the LVs) is the source's;
-    the raw volumes, storage.qubes and boot.xen are the source's."""
+    each thin pool's sharing (its thin LVs' mapped bytes over its used data)
+    is no more than QUBES_POOL_PCT % below the source's (the snapshots share
+    their origins' blocks again), and its used data and metadata no more
+    than QUBES_POOL_PCT % above (less is fine: a zero run the source had
+    provisioned stays unprovisioned); each raw volume's SHA-256
+    (ht1-offline.sh's, read from the LVs) is the source's; the raw volumes,
+    storage.qubes and boot.xen are the source's."""
     src, dst = load_json(src_path), load_json(dst_path)
     sl, dl = thin_lvs(src), thin_lvs(dst)
     bad, out = [], []
@@ -3195,15 +3260,32 @@ def judge_qubes(src_path, dst_path, sraw_path, draw_path):
         if not got:
             bad.append(f"pool {vg}/{name}: not in the restored dump")
             continue
+        used = {}
         for f in ("data_used_bytes", "metadata_used_bytes"):
             va = lv.get(f, seg.get(f))
             vb = got[0].get(f, got[1].get(f))
             if not isinstance(va, int) or not isinstance(vb, int):
                 bad.append(f"pool {vg}/{name}: no {f} in {'the source' if not isinstance(va, int) else 'the restored'} dump (bko-holt's Q2)")
-            elif abs(vb - va) > va * QUBES_POOL_PCT / 100:
-                bad.append(f"pool {vg}/{name}: {f} {va} -> {vb}, more than {QUBES_POOL_PCT} % apart (sharing lost?)")
+                continue
+            used[f] = (va, vb)
+            if vb > va * (100 + QUBES_POOL_PCT) / 100:
+                bad.append(f"pool {vg}/{name}: {f} {va} -> {vb}, grown more than {QUBES_POOL_PCT} % (sharing lost?)")
             else:
                 out.append(f"pool {vg}/{name} {f} {va} -> {vb}")
+        # Sharing: the pool's thin LVs map more than the pool holds where
+        # snapshots share their origins' blocks.  Less used data is fine (a
+        # zero run the source had provisioned stays unprovisioned), less
+        # sharing isn't.
+        if "data_used_bytes" in used:
+            rs, rd = (pool_sharing(t, vg, name, n) for t, n in zip((sl, dl), used["data_used_bytes"]))
+            missing = next((f"{side} dump: {r}" for side, r in (("the source", rs), ("the restored", rd)) if isinstance(r, str)), None)
+            if missing:
+                bad.append(f"pool {vg}/{name}: {missing}")
+            elif rs is not None and (rd is None or rd < rs * (100 - QUBES_POOL_PCT) / 100):
+                bad.append(f"pool {vg}/{name}: sharing (its thin LVs' mapped bytes over its used data) {rs:.2f} -> "
+                           f"{'none' if rd is None else format(rd, '.2f')}, down more than {QUBES_POOL_PCT} % (sharing lost?)")
+            elif rs is not None:
+                out.append(f"pool {vg}/{name} sharing {rs:.2f} -> {rd:.2f}")
     sraw, draw = read_sums(sraw_path), read_sums(draw_path)
     if not sraw:
         bad.append(f"no raw volumes' checksums in {sraw_path}")
@@ -3415,6 +3497,7 @@ def main():
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])
     made_src, made_uuid_src = lvcreate_made(src)
     made_dst, made_uuid_dst = lvcreate_made(dst)
+    subs_src, subs_dst = pool_sub_lvs(src), pool_sub_lvs(dst)
     snap_pools = thin_snapshot_pools(src)
     # Thin LVs holding a backed-up filesystem on both sides, and the pools
     # (without snapshots: Qubes's keep qubes_thin_why) holding only those.
@@ -3440,6 +3523,7 @@ def main():
             st["swaps"].sort(key=lambda w: w.get("file") or "")
         if isinstance(st.get("mounts"), list):
             st["mounts"].sort(key=lambda m: (m.get("target") or "", m.get("source") or ""))
+        sort_holders(st)
     # The fit is worked out from the source's layout alone, before anything is
     # compared, as load works it out from the same numbers.
     plan = fit_plan(src, fit, pct) if fit is not None else None
@@ -3513,6 +3597,13 @@ def main():
         if not why and m and b.get(m.group(1) + ".boot_code.kind") == "none" \
                 and any(str(v).startswith("/dev/zvol/") for x, v in a.items() if x.startswith(m.group(1) + ".links.")):
             why = "a zvol's bytes: load makes it empty (archivers back up files, not zvols: the plan's note)"
+        # A thin pool's data device (and the pool's own, which read the same
+        # blocks) starts with whichever thin LV's blocks landed first in it.
+        m = re.match(r"^(storage\.dm_devices\.\d+)\.boot_code\.", k)
+        if not why and m and a.get(m.group(1) + ".dm.lv_layer") in THIN_POOL_LAYERS \
+                and b.get(m.group(1) + ".dm.lv_layer") == a.get(m.group(1) + ".dm.lv_layer"):
+            why = ("a thin pool's data (its tdata, tpool and pool devices) starts with whichever thin LV's blocks "
+                   "the pool placed first: what the restore wrote, not a boot record")
         m = re.match(r"^(storage\.swaps\.\d+)\.size_bytes$", k)
         if not why and m and str(a.get(m.group(1) + ".device") or "").startswith("zram"):
             why = "a swap on zram is made anew at each boot, sized from MemTotal (zram-tools' PERCENT), which moves with the initramfs's size (pikaos4)"
@@ -3550,6 +3641,9 @@ def main():
                     why = "a thin pool, its data and metadata LVs, the pool metadata spare and the thin LVs are made anew by lvcreate: new LV UUIDs, the rescuer's host and time"
                 elif re.fullmatch(r"segments\.\d+\.stripes\.\d+", m.group(3)) and isinstance(va, int) and isinstance(vb, int):
                     why = "where lvcreate puts a thin pool's data, metadata and spare LVs on the PV is its own"
+                elif re.fullmatch(r"segments\.\d+\..+", m.group(3)) and who in subs_src and subs_src.get(who) == subs_dst.get(who):
+                    why = ("where lvcreate puts a thin pool's data, metadata and spare LVs on the PV is its own, "
+                           "and in how many segments (their extents in all and their segments' types are the source's)")
                 elif re.fullmatch(r"(segments\.\d+\.)?mapped_bytes", m.group(3)) and who in fs_thins and isinstance(va, int) and isinstance(vb, int):
                     why = ("a thin LV's mapped blocks, where it holds a filesystem the backup reads (judge.py fs compares its files): "
                            "what the restore wrote into a new LV, not the source's history of writes and discards")

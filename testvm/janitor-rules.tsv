@@ -70,6 +70,8 @@
 /bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/h1-raw-*	record	days=7	archive-then-delete	results
+/bkoscratch/stickstacks/*	record	days=7	archive-then-delete	results	*	stacks-spike.py's runs whose disks changed (disk copies, stick)
+{HOME}/backotter-work/stickstacks/*	record	days=21	archive-then-delete	results	*	stacks-spike.py's run logs (stick-stacks.md S1)
 
 # ---- rebuildable caches: deleted
 /bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold

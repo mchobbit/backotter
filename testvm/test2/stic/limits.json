@@ -479,6 +479,12 @@
   "SELinux labels": "not applicable; the guest has no SELinux (LSMs capability,landlock,lockdown,yama,bpf,apparmor): no labels on disk",
   "Whole-disk needs (GPT, the BIOS boot partition, shim's NVRAM entry, Secure Boot and the MOK, clr-boot-manager's kernel sync)": "out of scope: whole-disk (HoltTest1 1Obscure recreates the disk, boots it alone under Secure Boot with the guest's vm-run-options); here the scratch disk is laid out like the guest's and only its file systems' contents are restored"
  },
+ "tinyhat64": {
+  "birth times (statx btime on XFS and vfat)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",
+  "hard links of devices, FIFOs and symlinks": "both tools restore hard links of regular files only (restic's restorer, rustic_core's hardlink_key, as upstream; docs/design/vanillaos.md, open, low): each comes back a node of its own; both snapshots record the links",
+  "hard-linked whiteouts (overlayfs links each whiteout it makes to work/work's one)": "both tools restore hard links of regular files only (restic's restorer, rustic_core's hardlink_key, as upstream): each whiteout comes back a char 0:0 node of its own, which overlayfs treats the same (the composed views pass); both snapshots record the links",
+  "whole-disk needs (the MBR's id and boot code, GRUB's core image in the gap, the boot)": "out of scope: whole-disk (HoltTest1 1Obscure cells a-d: bko-holt's boot_areas, the boot); here inner.sh makes the targets' file systems as load's plan does"
+ },
  "tumbleweed": {
   "[btrfs] an inode without security.selinux (a new btrfs subvolume's root": "btrfs labels none): ['up1/up2/tree/subvol']: every restore labels it (the kernel labels each new inode under SELinux; removing security.selinux is refused, EACCES); judged under 'exit 0 without war...",
   "[btrfs] birth times (statx btime on btrfs and ext4)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",

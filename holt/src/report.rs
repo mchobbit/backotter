@@ -1299,8 +1299,15 @@ fn topology(ctx: &Ctx<'_>, sys: &Sys) -> Value {
 
 fn host_json(sys: &Sys) -> Value {
     let dmi = |f: &str| sys.read_trim(&format!("/sys/class/dmi/id/{f}"));
+    // The running kernel's; in a source the stick opened, the kernel's is
+    // the stick's own ("backotter"), so the one the system sets at boot.
+    let hostname = if sys.offline_source() {
+        installed_hostname(sys)
+    } else {
+        sys.read_trim("/proc/sys/kernel/hostname")
+    };
     Obj::new()
-        .set("hostname", sys.read_trim("/proc/sys/kernel/hostname"))
+        .set("hostname", hostname)
         .set("machine_id", sys.read_trim("/etc/machine-id"))
         .set(
             "dmi",
@@ -1322,6 +1329,37 @@ fn host_json(sys: &Sys) -> Value {
                 .map(|s| s.trim().to_string()),
         )
         .build()
+}
+
+/// The hostname the installed system gives its kernel at boot, from its
+/// files: /etc/hostname's first word (systemd, and most init systems
+/// since), else Slackware's /etc/HOSTNAME up to its first dot (rc.M sets
+/// that), else `hostname=` in `OpenRC`'s /etc/conf.d/hostname.  None when
+/// none of them names one.
+pub(crate) fn installed_hostname(sys: &Sys) -> Option<String> {
+    let first_word = |t: &str| {
+        t.lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .find(|l| !l.is_empty())
+            .and_then(|l| l.split_whitespace().next())
+            .map(str::to_string)
+    };
+    if let Some(h) = sys.read("/etc/hostname").and_then(|t| first_word(&t)) {
+        return Some(h);
+    }
+    if let Some(h) = sys.read("/etc/HOSTNAME").and_then(|t| first_word(&t)) {
+        return h
+            .split('.')
+            .next()
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+    }
+    let conf = sys.read("/etc/conf.d/hostname")?;
+    crate::boot::parse_shell_assignments(&conf)
+        .into_iter()
+        .rev()
+        .find(|(k, v)| k == "hostname" && !v.is_empty())
+        .map(|(_, v)| v)
 }
 
 fn is_whole_disk(b: &BlockDev) -> bool {
@@ -2424,6 +2462,18 @@ pub fn build_with(
                 .map(|bc| (d.b.name.clone(), bc.kind.to_string()))
         })
         .collect();
+    // How the machine boots: on the running system, how it booted; in a
+    // source the stick opened, what its disks say (efi::machine_is_uefi),
+    // and a BIOS machine's dump then has no boot entries, the stick's.
+    let esp_devs: Vec<String> = esps.iter().map(|(d, _)| d.clone()).collect();
+    let uefi = crate::efi::machine_is_uefi(sys, &efi_boot, &mbr_codes, &esp_devs);
+    // And a UEFI machine's keeps NVRAM's, not what the stick's boot set
+    // (efi::offline_boot).
+    let efi_boot = if uefi {
+        crate::efi::offline_boot(sys, efi_boot)
+    } else {
+        Value::Null
+    };
 
     let known: Vec<Record> = abroot
         .iter()
@@ -2561,7 +2611,7 @@ pub fn build_with(
         .set("privileged", sys.privileged)
         .set("host", host_json(sys))
         .set("os", os_json)
-        .set("firmware", crate::efi::firmware_json(sys))
+        .set("firmware", crate::efi::firmware_json_as(sys, uefi))
         .set("storage", storage)
         .set("boot", boot)
         .set("keyboard", keyboard)
@@ -2606,6 +2656,50 @@ mod tests {
     }
 
     use super::*;
+
+    /// In a source the stick opened, the hostname is the installed
+    /// system's, from its files; on the running system the kernel's, as
+    /// before (stick-stacks S3: every offline dump said "backotter").
+    #[test]
+    fn hostname_offline_from_the_installed_system() {
+        let src = || {
+            Some(crate::sys::SourceChroot {
+                altroot: "/mnt/bko-src".into(),
+                etc_upper: None,
+            })
+        };
+        let host = |t: &crate::testutil::Tree, off: bool| {
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true)
+                .with_source(if off { src() } else { None });
+            host_json(&s).get_str("hostname").map(str::to_string)
+        };
+        let t = crate::testutil::Tree::new("hostname-etc");
+        t.file("/proc/sys/kernel/hostname", "backotter\n")
+            .file("/etc/hostname", "# set by the installer\n\nrocky10-lvm\n");
+        assert_eq!(host(&t, false).as_deref(), Some("backotter"));
+        assert_eq!(host(&t, true).as_deref(), Some("rocky10-lvm"));
+        // Slackware: /etc/HOSTNAME's first label, as rc.M sets it.
+        let t = crate::testutil::Tree::new("hostname-slack");
+        t.file("/proc/sys/kernel/hostname", "backotter\n")
+            .file("/etc/HOSTNAME", "darkstar.example.net\n");
+        assert_eq!(host(&t, false).as_deref(), Some("backotter"));
+        // (On a file system that ignores case, /etc/hostname is this file.)
+        if !t.p("/etc/hostname").exists() {
+            assert_eq!(host(&t, true).as_deref(), Some("darkstar"));
+        }
+        // OpenRC's conf.d.
+        let t = crate::testutil::Tree::new("hostname-openrc");
+        t.file("/proc/sys/kernel/hostname", "backotter\n").file(
+            "/etc/conf.d/hostname",
+            "# hostname\nhostname=\"gentoo-a\"\n",
+        );
+        assert_eq!(host(&t, true).as_deref(), Some("gentoo-a"));
+        // None of them: no name, never the stick's.
+        let t = crate::testutil::Tree::new("hostname-none");
+        t.file("/proc/sys/kernel/hostname", "backotter\n");
+        assert_eq!(host(&t, true), None);
+        assert_eq!(host(&t, false).as_deref(), Some("backotter"));
+    }
 
     #[test]
     fn human_sizes() {

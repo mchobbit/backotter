@@ -44,11 +44,7 @@ CLEAN = """        386 nodes checked,
 
 # Haiku's tools as build.sh calls them, on a plain directory ($FS) as the BFS: a mount makes the
 # mount point a link to it (and logs whether read-only), checkfs prints $CHECKFS_OUT, stat -f gives
-# 2048-byte blocks, $FREE_BLOCKS of them free, and message prints the file (MOUNT_SERVER: what
-# Haiku's message prints for build.sh's mount_server settings).
-MOUNT_SERVER = ("BMessage('stng') {\n" + "".join(f"    {n} = bool(false)\n" for n in (
-    "initialMountRestore", "initialMountAll", "initialMountAllBFS", "autoMountAll", "autoMountAllBFS")) + "}\n")
-
+# 2048-byte blocks, $FREE_BLOCKS of them free.
 FAKES = r'''
 register() { printf -v "$2" %s /dev/disk/virtual/files/9; disks=("$1" "${disks[@]}"); }
 mount() { local d=${@: -1}; echo "mount $1" >>"$LOG"; rmdir "$d" && ln -s "$FS" "$d"; }
@@ -58,6 +54,13 @@ diskimage() { :; }
 stat() { if [ "$1" = -f ]; then echo "2048 $FREE_BLOCKS"; else command stat "$@"; fi; }
 message() { cat "$1"; }
 '''
+
+# Haiku's message tool on the mount_server settings build.sh writes (docs/design/ro-boot-other.md): the
+# fake message prints the file, so the parent's settings file holds what message would print.
+MOUNT_SERVER = "BMessage('stng') {\n" + "".join(
+    f"        {s} = bool(false)\n" for s in ("initialMountRestore", "initialMountAll", "initialMountAllBFS",
+                                            "autoMountAll", "autoMountAllBFS")) + "}\n"
+MOUNT_SERVER_FILE = os.path.join("home", "config", "settings", "mount_server")
 
 
 def build_lib(dst):
@@ -81,8 +84,7 @@ class BuildShParts(unittest.TestCase):
         # (0644, not the image's 0444: Haiku's builder writes as uid 0, these tests don't.)
         wr(os.path.join(self.fs, ".disk", "backotter.json"), '{"image_id": "old"}\n', 0o644)
         wr(os.path.join(self.fs, "trash", ".keep"), "")
-        # (a parent built since docs/design/ro-boot-other.md: mount_server mounts nothing itself)
-        wr(os.path.join(self.fs, "home", "config", "settings", "mount_server"), MOUNT_SERVER)
+        wr(os.path.join(self.fs, MOUNT_SERVER_FILE), MOUNT_SERVER)
         wr(os.path.join(self.w, "in", "refresh-lib.sh"), rd(os.path.join(STICK, "bsd", "refresh-lib.sh")))
         for n in ("rustic-bko", "bko-holt"):
             wr(os.path.join(self.w, "in", n), f"new {n}, longer\n", 0o755)
@@ -139,16 +141,18 @@ class BuildShParts(unittest.TestCase):
         self.assertIn("the parent's haiku package is hrev59866+101, its marker says 'hrev59866+79'", r.stderr)
         self.assertEqual(rd(self.bin("rustic-bko")), "old rustic-bko\n")
 
-    def test_a_parent_whose_mount_server_may_mount_is_refused(self):
-        ms = os.path.join(self.fs, "home", "config", "settings", "mount_server")
-        wr(ms, MOUNT_SERVER.replace("autoMountAll = bool(false)", "autoMountAll = bool(true)"))
-        r = self.run_sub("refresh")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("the parent's rf/home/config/settings/mount_server is not mount_server's settings", r.stderr)
-        os.remove(ms)
+    def test_a_parent_without_mount_servers_settings_is_refused(self):
+        os.remove(os.path.join(self.fs, MOUNT_SERVER_FILE))
         r = self.run_sub("refresh")
         self.assertEqual(r.returncode, 1)
         self.assertIn("the parent has no home/config/settings/mount_server", r.stderr)
+        self.assertEqual(rd(self.bin("rustic-bko")), "old rustic-bko\n")
+        # Settings with an automatic mount on: refused too.
+        wr(os.path.join(self.fs, MOUNT_SERVER_FILE), MOUNT_SERVER.replace("autoMountAll = bool(false)",
+                                                                          "autoMountAll = bool(true)"))
+        r = self.run_sub("refresh")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the parent's rf/home/config/settings/mount_server is not mount_server's settings", r.stderr)
         self.assertEqual(rd(self.bin("rustic-bko")), "old rustic-bko\n")
 
     def test_binaries_that_dont_fit_exit_3_and_change_nothing(self):

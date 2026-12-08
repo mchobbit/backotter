@@ -1,8 +1,10 @@
 # Stick backup and restore beyond plain disks
 
 Status: approved 2026-12-08 with every recommendation (D1-D8; Q1: ahead of
-the rest of the Clonezilla plan, CL8's opener first as S2).  Q2, the
-installs for the hardware runs, is settled at S7.  Nothing is built.
+the rest of the Clonezilla plan, CL8's opener first as S2); D2 changed the
+same day by the user: a degraded array or pool is backed up, not refused.  Q2, the
+installs for the hardware runs, is settled at S7.  S1 done 2026-12-08
+(every guest held; see "S1 results"); nothing else is built.
 
 `bko-stick-backup` and `bko-stick-restore` (stick-backup.md,
 stick-restore-boot.md) handle plain partitions only: ext2/3/4, XFS, vfat and
@@ -42,6 +44,11 @@ A bko-holt subcommand opens the internal disks layer by layer, never
 writing, and records what it opened in `/run/bko-holt/source.json` for
 `close` and for the stick's scripts.  Each layer:
 
+- **First:** `blockdev --setro` on every internal disk (partitions
+  inherit it), before any cryptsetup, mdadm, LVM or ZFS command and the
+  dump; `--setrw` after the close.  libcryptsetup writes a repaired LUKS2
+  header back even on `open --readonly` (S1).
+
 - **LUKS:** `cryptsetup open --readonly`.  The passphrase is asked per
   volume on the terminal (or read from a file in /run); the last one typed
   is tried first on the next volume, so a machine with one passphrase
@@ -52,21 +59,33 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   passphrase opens (TPM2, FIDO2 or clevis only) stops the run, naming it
   (D5).  Plain dm-crypt swap with a random key is left closed and noted.
 - **md:** `mdadm --assemble --readonly` per array, by its superblock UUID,
-  only from internal members.  A degraded or resyncing array stops the
-  run (D2).
+  only from internal members.  A degraded array is backed up (D2): it is
+  assembled read-only from the members it has (`--run`), never with
+  `--force`, never with a stale or kicked member, and no resync or
+  recovery is started.  An array mid-resync or mid-reshape is assembled
+  read-only the same way and nothing resumes it.  An array that won't
+  start without `--force` (too few members, members that disagree)
+  stops the run, naming its disks.
 - **LVM:** `vgchange -ay` with `--devicesfile ""`, a `--config` that makes
   every LV read-only (`activation/read_only_volume_list`) and turns off
   metadata archiving and backup, only on internal PVs.  A thin pool that
-  needs repair stops the run.  [check: that activation writes no metadata
-  at all, by the sha256 test below.]
+  needs repair stops the run.  Activation writes no metadata (S1).  A
+  thin pool can't go in that list (the kernel refuses a read-only
+  thin-pool table): its `_tmeta`/`_tdata` are activated read-only and the
+  pool and thin LVs made by `dmsetup` with the pool's `read_only` feature
+  (S1's THIN=dm).
 - **ZFS:** `zpool import -N -o readonly=on -R /mnt/bko-src POOL` (with
-  `-f` when the pool's hostid isn't the stick's: a read-only import
-  writes nothing [check]), `zfs load-key` for each encryption root with
+  `-f` when the pool's hostid isn't the stick's, which every guest pool
+  needed: a read-only import writes nothing, labels and hostid unchanged,
+  S1), `zfs load-key` for each encryption root with
   a typed passphrase, then each `canmount=on` dataset mounted by its
   `mountpoint`, parents first.  The root dataset is the pool's `bootfs`,
-  or ZFSBootMenu's `org.zfsbootmenu` properties.
+  or ZFSBootMenu's `org.zfsbootmenu` properties, else the one dataset
+  with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).  A DEGRADED pool is
+  imported the same way and backed up (D2); no resilver, scrub, `clear`
+  or `replace` runs.  A pool that won't import read-only stops the run.
 - **btrfs:** `btrfs device scan` of internal devices only, then mounts by
-  fstab's own options plus `ro,nologreplay` (so `subvol=` lines mount the
+  fstab's own options plus `ro,rescue=nologreplay` (so `subvol=` lines mount the
   right subvolume).  Subvolumes nothing mounts (snapper's snapshots, for
   one) are named in run.log and not backed up, as BackShot1 does (D8).
 - **Logs that need replaying** stop the run with v1's "boot it and shut it
@@ -85,6 +104,13 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   trap): unmount, export pools, deactivate VGs, stop arrays, close LUKS.
   Nothing stays active, so the restore's own arrays and pools never meet
   stale ones.
+
+- **Degraded, as built (D2):** the run goes on with a warning on screen
+  and in run.log naming the array or pool and its missing members; the
+  snapshot is tagged `degraded:<name>` and `layouts/<stamp>.json` keeps
+  the full member list.  A file that can't be read (a failing member) is
+  skipped and listed in run.log and on the result screen, and the run
+  ends PARTIAL, not PASS; the backup is kept.
 
 ### 2. The dump
 
@@ -112,13 +138,19 @@ used bytes, and `--exclude` works as before.
   restored disk then has the same UUIDs, the same keyslots and the same
   passphrases, so crypttab and the initramfs are as they were.  The
   person types the old passphrase once, so load can open it.  LUKS1 has
-  no kept header in load today [check]; there load makes a new volume
+  no kept header in load today (holt/src/luksheader.rs keeps LUKS2
+  only; S1 read the code); there load makes a new volume
   with the dumped UUID and the typed passphrase.
 - TPM2 or FIDO2 enrolments can't follow a restore (they're sealed to the
   old machine's state).  The result screen says to re-enrol, naming the
   volumes.
 - The restored system's first boot asks for its passphrase as it always
   did (attended), unless the install unlocks some other way.
+- A backup made from a degraded array or pool (D2) restores the healthy
+  layout, every member from the layout.  With fewer target disks than
+  members, the restore says so and asks before building it degraded.
+  The menu marks such backups "degraded source"; PARTIAL backups say
+  how many files are missing.
 - Several internal disks: `--map` by serial for each, as v1 already does
   for one disk, and `--fit-largest` for a smaller target.
 - D8's compare (`meta_compare`) is unchanged: it compares trees.
@@ -135,9 +167,9 @@ backup password's prompt.
 - **D1. Where the opener lives.** A bko-holt subcommand, shared with CL8,
   the rescue TUI and CL10 (*recommended*).  Or bash in bko-stick-lib:
   quicker to ship, but a second implementation to keep right.
-- **D2. A degraded md array or ZFS mirror.** Stop the run
-  (*recommended*: a backup should start from a healthy machine).  Or back
-  it up read-only with a warning, which belongs with CL10's rescue mode.
+- **D2. A degraded md array or ZFS mirror.** Back it up read-only with a
+  warning, as in section 1 (*decided by the user, 2026-12-08*: a degraded
+  machine is the one that most needs a backup).  Was: stop the run.
 - **D3. Logs that need replaying.** Stop the run, as v1 does for ext
   (*recommended*).  Or back up without the replay, with a warning.
 - **D4. LUKS on restore.** Keep the headers: same UUIDs, keyslots and
@@ -155,13 +187,454 @@ backup password's prompt.
 - **D8. btrfs subvolumes nothing mounts.** Not backed up, named in
   run.log, as BackShot1 (*recommended*).  Or stop the run.
 
+## S1 results (2026-12-08)
+
+**Runner:** `testvm/realworld/stacks-spike.py` copies each guest disk
+(`qemu-img convert -O raw`) into /mnt/bko-ram and hashes it, boots the
+Linux stick image (dev.20261207.3bf42c7, its bko-holt 0.2.6) under OVMF
+with the copies as NVMe (serial `BKOS1D<N>`), runs a layer script from
+`testvm/realworld/stacks-spike/` as root, powers off and hashes again.
+Each script opens the layers, runs `bko-holt dump --only-disk` in a
+chroot of the opened root (as bko-stick-backup does) and closes in
+lib.sh's EXIT trap.  `--drop-disk N` leaves a disk out (degraded).  The
+negative control (`write-control.sh`, 1 MiB to disk 0) gives
+`same=false`.  Hosts: chopin, cinqcent, cage, czerny, copland.
+
+**Every guest held:** every attached disk the same, script rc 0 (bar the
+two refusals meant to fail), clean poweroff, nothing left open.
+
+| Guest | Layers (script) | Disks | Runs | Same |
+|---|---|---|---|---|
+| ubuntu26-uefi | plain (`dump-plain.sh`) | 1 | noop, dump, write control | yes; control no, as meant |
+| ubuntu26-luks | LUKS2, LVM (`luks.sh`) | 1 | 3, with and without setro | yes |
+| alpine324-luks | LUKS2, LVM | 1 | 3 + 2 lab | yes |
+| debian13-hostile | LUKS1, ext4 (added LUKS1 case) | 1 | 3 | yes |
+| rocky10-lvm | LVM linear, BIOS (`lvm.sh`) | 1 | 2 | yes |
+| alpine324-lvm | LVM linear | 1 | 2 | yes |
+| vanilla3 | LVM thin, ABRoot (added thin case) | 1 | THIN=dm, THIN=lvm, THIN=ro | yes; THIN=ro rc 1, kernel refuses |
+| fedora44 | btrfs subvolumes, BIOS (`btrfs.sh`) | 1 | 2 + log-tree lab | yes |
+| leap16 | btrfs, snapper, quotas | 1 | 2 | yes |
+| ubuntu26-raid | md RAID10, LVM (`md.sh`) | 4 | 2 whole, drop 1 | yes |
+| rocky10-raid5 | md RAID1 /boot + RAID5, bitmaps, LVM | 3 | whole, drop 0, drop 2, drop 0+1 | yes; drop 0+1 refused, rc 1 as meant |
+| debian13-stack | md RAID1, LUKS2, LVM (`stack.sh`) | 2 | 2 whole, drop 1, drop 0 | yes |
+| ubuntu26-zfs | ZFS bpool + rpool (`zfs.sh`) | 1 | 2 | yes |
+| ubuntu26-zfsmirror | ZFS mirror, keystore, md RAID1 /boot, BIOS | 2 | 2 whole, drop 1 | yes |
+| void-zbm-enc | ZFS native encryption, ZBM | 1 | 2 | yes |
+
+**Open and close that held** (log dirs in `~/backotter-work/stickstacks/`
+on the hosts; full commands in each script's header):
+
+- **Guard:** `blockdev --setro` on each internal disk first (luks.sh);
+  `--setrw` the last close step.
+- **LUKS:** `cryptsetup open --readonly --key-file /run/... DEV
+  luks-<UUID>`; LUKS2 shows `ro 1`, attr `L--r`.
+- **LVM:** every command with `--devicesfile ""` and `--config 'devices
+  { use_devicesfile=0 global_filter=[ "a|^PV$|"..., "r|.*|" ] scan_lvs=0
+  hints="none" } global { metadata_read_only=1 event_activation=0
+  thin_check_options=[ "-q" ] } backup { backup=0 archive=0 } activation
+  { monitoring=0 read_only_volume_list=[...] }'`, then `vgchange -ay
+  --ignoremonitoring`; LVs `-Ri-a-----`.  Thin (THIN=dm): `lvchange -ay
+  -y` of `_tmeta` and `_tdata` (read-only component activation), `dmsetup
+  create VG-POOL-tpool` with table `thin-pool ... 0 1 read_only`, each
+  thin LV `dmsetup create --readonly ... thin ... <thin_id>`.  Close:
+  `dmsetup remove` thin LVs, tpool, then `vgchange -an`.
+- **md:** `mdadm --assemble --readonly --config=none /dev/md/<name>
+  --uuid=<UUID> <internal members>`, `--run` when short, never `--force`;
+  then `array_state` readonly, `ro` 1, `sync_action` idle after 5 s.
+  Close `mdadm --stop`.  Superblocks, event counts and bitmaps unchanged.
+- **btrfs:** `btrfs device scan --forget`, scan of internal members,
+  `dump-super` (`log_root`), a private `subvolid=5` mount to find the
+  root, then fstab's options less the writing and control ones plus
+  `ro,rescue=nologreplay`.  Close: umount, `btrfs device scan --forget`.
+- **ZFS:** `zpool import -f -N -o readonly=on -R /mnt/bko-src -d DEV...
+  POOL` (internal devices only); `zfs load-key` (void: `-L
+  file:///run/...`, its keylocation is inside the encrypted root; Ubuntu:
+  `cryptsetup open --readonly` of the keystore zvol, ext4 `ro,noload` on
+  /run/keystore/rpool, then `zfs load-key`); `zfs mount` the root, then
+  canmount=on datasets parents first.  Close: keystore umount and close,
+  `zpool export`.
+- **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
+  `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
+  `ro,rescue=nologreplay`, vfat `ro`.  Internal = every disk under it
+  by `lsblk -s`.
+- **Names:** pass 1 under neutral names, mount the root alone, read
+  crypttab and mdadm.conf, `release_mnt`, close everything, pass 2 under
+  the installed names, then mount by fstab.  Held on luks, md and stack.
+- **Close order:** `release_mnt` first (mounts spread into chronyd,
+  udevd, logind, resolved, networkd, dbus-broker), `umount -R`, then the
+  layers in reverse.
+
+**Writes found and stopped:**
+- LUKS2 header auto-repair: with one header copy damaged, `luksDump` and
+  `open --readonly` both write the repaired header back (cryptsetup
+  2.8.7; `--readonly` only makes the dm table read-only).  `blockdev
+  --setro` on the whole disk stops it; the volume still opens.  Healthy
+  headers wrote nothing even unguarded (luks-lab.sh, RAM loop files).
+- btrfs: a plain `ro` mount replays a log tree (the image changes,
+  `log_root` goes to 0).  `ro,rescue=nologreplay` writes nothing.  Bare
+  `nologreplay` is gone from the stick's kernel 7.3 (mount fails).
+- Nothing else wrote: no md resync or recovery, VG seqno unchanged, ZFS
+  labels L0-L3 (uberblocks included) identical, LUKS header regions
+  identical after every step.
+- The stick opened nothing at boot (md and LVM udev masks hold, no pool
+  imported); udev only registers btrfs devices.
+
+**[check] marks:**
+- LVM activation writes no metadata: yes, for linear LVM alone, on LUKS,
+  on md and on md + LUKS; thin only as THIN=dm (THIN=lvm wrote nothing
+  but nothing stops a write; `read_only_volume_list` on a pool: EINVAL).
+- ZFS read-only import with `-f` writes nothing: yes, healthy and
+  DEGRADED; the pool keeps the guest's hostid; `-R` gives
+  `cachefile=none`.
+- LUKS1 has no kept header in load: confirmed from the code
+  (luksheader.rs:187-188), not a run.  LUKS1 open and dump work.
+- [inferred] ZFS intent log not replayed: untested (guests shut down
+  cleanly).
+
+**S2 must:**
+- Set every internal disk read-only first (above).  Covers bko-holt's
+  own cryptsetup in the chroot (`--keep-luks-header`, untested under it).
+- Use `ro,rescue=nologreplay`; `btrfs device scan --forget` first; find
+  the root from a private top-level mount (the default subvolume, or the
+  non-snapshot one with /etc/fstab and os-release), released and
+  unmounted before the dump; keep fstab's options; keep `degraded` once
+  multi-device btrfs is in scope (D2).
+- Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
+  `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
+  loader entries, grub.cfg), else `luks-<UUID>`; alpine has no crypttab.
+  Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
+- md: `--config=none`, assemble under mdadm.conf's names (else the dump
+  carries the invented ones), stop any inactive leftover of a failed
+  assembly.
+- LVM: one `--config` string per VG (two `activation {}` blocks merge
+  badly); name non-thin LVs, not the VG, when a thin pool is there; THIN=dm
+  in Rust (sizes from `_tdata`, chunk in sectors, `thin_id`, `--`
+  escaping, LVM-style dm UUIDs); refuse a pool whose health is F/D or
+  needs_check.
+- ZFS: always `-f` (guests are never exported); root fallback to the
+  dataset at `/`; open md beside pools (zfsmirror's /boot); order md,
+  pools, keystore and keys, datasets, fstab; keep the altroot out of the
+  dump, or S3 strips it.
+- Internal test by `lsblk -s` down to the disks (PKNAME fails on dm, md,
+  zvol and whole-disk filesystems); match disks by serial.
+- D5 from `luksDump --dump-json-metadata` tokens (or bko-holt's own
+  probe/luks.rs tokens), never luksDump's text; LUKS1 clevis by the
+  LUKSMETA magic.
+
+**S3 must allow or fix:**
+- Running-system fields: `read_only` on dm, md (`array_state` readonly)
+  and disks; `ro` mounts with norecovery/noload/rescue=nologreplay;
+  btrfs `compress=` absent from read-only super_options; dm and md
+  numbering in the stick's order; THIN=dm leaves the pool LV's device
+  out.
+- The stick shows through: `host.hostname` "backotter", `swaps` the
+  stick's zram0 (the guest's swap is absent), loop0/1, sr0, zram0,
+  `boot.cmdline`, kernel release.  Filter offline in bko-holt (read
+  /etc/hostname, honour `--only-disk`) or allow them.
+- Wrong, not allowed: BIOS guests (rocky10-lvm, fedora44) dump as UEFI
+  via shim from the stick VM's NVRAM.  Boot BIOS guests' sticks under
+  SeaBIOS in QEMU, or detect the installed loader.
+- ZFS: altroot `/mnt/bko-src` in dataset mountpoints and pool
+  properties; `cachefile=none`, `readonly=on`; the image's zpool.cache
+  carries the installer's hostid.
+- Degraded: `md.members` and `disks` lack the missing members and the
+  missing disk's partition table, and `warnings` is empty.  D2's full
+  member list and warning come from the opener (`mdadm --examine` slots,
+  the ZFS labels' vdev tree).
+- btrfs subvolume paths mix `<FS_TREE>/x` and `x/y` forms: check on the
+  running guest.
+
+**S4 must:**
+- Replace `refuse_unhandled`, `find_roots`, `is_internal_dev`,
+  `refuse_unmounted` and `mount_installed`: all stop at dm, md, LVM,
+  btrfs subvolumes or ZFS.
+- Fix v1's `mount_installed`: `findmnt -enro SOURCE,TARGET,...` shifts
+  columns when SOURCE is empty (a nofail line whose disk is missing); put
+  SOURCE last or use `-P`.
+- `release_mnt` before every close, the btrfs top-level and
+  /run/keystore mounts included.
+- Coverage exceptions to decide: ubuntu26-raid's three unmounted ESP
+  copies (grub-multi-install; stock Ubuntu RAID is refused otherwise),
+  ABRoot's future root and `init`, ZFS noauto boot environments
+  (void-zbm-enc's `void-6.18`, to be named in run.log like D8).
+- D2 gap: a plain partition fstab needs, on the missing disk
+  (debian13-stack drop 0: /boot/efi, not nofail).  stack.sh warns and
+  skips it when an array is degraded; decide.
+- Don't read btrfs "state E" in dmesg (every rescue=nologreplay mount
+  prints it) as an error.
+- Stick (S4/S7, stick/): mask lvm2-monitor.service (its boot `vgchange
+  --monitor y` runs without metadata_read_only), set event_activation=0
+  in lvm.conf, mask the mdcheck timers.
+
+**S5 must:** decide snapper snapshots under a mounted /.snapshots
+(backed up as plain directories today; rustic runs without
+`--one-file-system`) and leap16's qgroups; recreate Ubuntu's ZFS keystore
+zvol with its LUKS header (D4); try `--keep-luks-header` under setro.
+
+**Still open:** ZIL replay; a degraded VG (missing PV,
+`--activationmode`), thin pools needing repair or with external origins;
+stale or kicked md members, mid-resync arrays, 0.90 metadata; multi-device
+and degraded btrfs; qubes43 (thin behind LUKS and Xen) and guix15-lvm not
+run; TPM-only LUKS only in the lab; the `blkdebug` read-error case (S6);
+copland has no stick image in `~/backotter-work/images/linux/test`.
+
+**Commits:** runner c099d2af; btrfs e4f8cb2b; stack 235a6c84; luks
+ac37746a; md f5209428; zfs 3e2b1a7a; lvm 105cfe78.
+
+## S2 built (2026-12-08)
+
+`bko-holt source open --disk DISK... [--key-file NAME=FILE]... [--altroot
+DIR] [--allow-uncovered] [--json]` and `bko-holt source close [--json]`
+(holt `src/source/`; document `bko-holt-source`, holt-json.md).  It does
+section 1's order with S1's commands and "S2 must" above; every command
+goes through an injectable host, and the unit tests run each layer on fake
+devices (degraded md and ZFS, thin LVM, crypttab renames, D3 and D5
+refusals, partial opens closed again, close twice, the stick refused).
+Where it departs from the plan:
+
+- Key files only: no passphrase prompt (S4's stick script prompts and
+  hands the file over).  `NAME` matches a UUID, `luks-UUID`, a crypttab
+  name, a device, a ZFS dataset or `POOL/keystore`; the files named for a
+  volume are tried first, then the rest.
+- A filesystem on the disks that the installed system doesn't mount
+  stops the open (`uncovered`) unless `--allow-uncovered`, which lists it
+  in `unmounted` instead.
+- Refusals are the `bko-holt-source` document itself (`ok` false,
+  `refused`, exit 1), not a `bko-holt-error`; bad arguments and
+  `not_root` (new) are `bko-holt-error`, exit 2.
+- Refused for now: a partial VG (`vg_partial`), a multi-device btrfs with
+  a device missing, IMSM and DDF md containers (`md_unhandled`).  A stale
+  md member (fewer events) is left out and named in `degraded`.
+- D3 is checked up front for every ext3/4, XFS and btrfs on the stack,
+  mounted or not; D5 for LUKS2 from `luksDump --dump-json-metadata`, for
+  LUKS1 from luksDump's keyslots plus clevis's LUKSMETA slots.
+- md names: mdadm.conf's, else the superblock's name (`/dev/md/NAME`),
+  else `/dev/md/bko-<uuid8>`.  ABRoot's present root from `vos-boot`'s
+  grub.cfg, as lvm.sh does.
+- Inactive boot environments (canmount noauto, mountpoint /) are listed in
+  `unmounted`, so the caller can say they aren't backed up.
+
+Review fixes (2026-12-08, after f676ca61's two reviews):
+
+- lsblk `-p` prints KNAME as a path: kernel names are kept bare (every
+  `--disk` form panicked or missed on a real host; the fakes now print
+  what lsblk prints).
+- md: `--run` always (spares made the member count wrong); `missing` from
+  the kernel's `md/degraded`; an array a failed assembly left inactive
+  (no `/dev/md/NAME`: udev skips inactive arrays) is stopped through its
+  members' sysfs holders before the guard lifts, and close finds an array
+  the same way when its link is gone.  Members one event behind are still
+  left out as stale (S1's rule; mdadm would take them).
+- LVM: any LV, hidden ones included, other than linear, striped, thin and
+  a thin pool's own parts stops the run (`lvm_unhandled`): LVM keeps RAID
+  and mirror sub-LVs, snapshot COW, VDO and pvmove writable whatever
+  `read_only_volume_list` says.  `--poll n` on every activation and
+  `use_lvmpolld=0`.  LVs LVM skips at activation (thin snapshots, `k`)
+  stay closed and are listed (`lv`).  A thin pool's health is read off
+  its metadata superblock (`needs_check`) and `thin_check -q` on the
+  read-only `_tmeta`: LVM's health columns are blank offline.
+- LUKS2 with integrity (dm-integrity) is refused (`luks_unhandled`).
+- Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
+  type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
+  `--allow-uncovered`.
+- `source open` and `close` hold a lock (`source.json.lock`) for their
+  whole run; one meeting the other's is `busy`.
+- Names: when the root names no mapping, the installed system's /boot,
+  /efi and /boot/efi are probed for loader entries and grub.cfg.
+- Roots: a btrfs root inside another (nspawn, containers) is content; with
+  several ZFS boot environments at `/` and no bootfs, the canmount=on one;
+  other boot environments' children are left unmounted and listed.
+- fstab `noauto` lines whose device is away are listed like nofail ones.
+- Coverage exception decided here (reversible): ABRoot's other root is
+  listed in `unmounted`, like another boot environment, not refused.
+
+## S2 results (2026-12-08)
+
+**Runner:** S1's `stacks-spike.py`, image dev.20261207.3bf42c7, with
+`--holt` a static linux-amd64 build of this head (holt-warm's tree on
+cinqcent, Rust 1.94.1, `+crt-static`) and `stacks-spike/source.sh`
+(73725279), which does only `bko-holt source open --disk SERIAL...
+--key-file NAME=FILE... --json`, `bko-holt dump --only-disk` in a chroot
+of the opened root, and `bko-holt source close --json`; then it checks no
+state file, md, dm, pool or mount is left and every disk is read-write
+again.  Strict coverage first; when `uncovered` is the only refusal, the
+open is run again with `--allow-uncovered`.  Hosts by pick-host:
+cinqcent, chopin.  First pass with f676ca61+dcad6125's build; five bugs
+found, fixed in d02bf24b, and the affected guests run again with its build
+(sha256 a2a9b2aa...).
+
+**Every guest held:** every attached disk hashed the same, clean poweroff,
+nothing left open after close or after a refused open.
+
+| Guest | Run | Same | Open | What the document says |
+|---|---|---|---|---|
+| ubuntu26-luks | whole | yes | ok | luks, vg; reopened under crypttab's name |
+| alpine324-luks | whole | yes | ok | luks (luks-keyfile), vg |
+| debian13-hostile | whole | yes | ok (2nd) | LUKS1 `vda2_crypt`; /data by `PARTLABEL=data,\040"x"` (1st: fstab_device_missing, bug) |
+| rocky10-lvm | whole | yes | ok | vg; XFS `ro,norecovery` |
+| alpine324-lvm | whole | yes | ok | vg; swap listed |
+| vanilla3 | whole | yes | ok (2nd), allow-uncovered | thin by hand; root vos-b (btrfs), vos-a listed as ABRoot's other root; `init` LV uncovered (1st: two_roots, bug) |
+| fedora44 | whole | yes | ok | btrfs subvol root, /home; "/" in `mounts` (1st: missing, bug) |
+| leap16 | whole | yes | ok | btrfs `@/.snapshots/1/snapshot`, 10 subvolume mounts; `@` listed (D8) |
+| ubuntu26-raid | whole | yes | ok, allow-uncovered | md0 (mdadm.conf's name), vg; 3 ESP copies uncovered |
+| ubuntu26-raid | drop 1 | yes | ok, allow-uncovered | `degraded` md0 raid10 3 of 4, `missing` 1; note once (1st: twice, bug) |
+| rocky10-raid5 | whole | yes | ok | md boot + pv00, vg |
+| rocky10-raid5 | drop 0, drop 2 | yes | ok | both arrays in `degraded`, 2 of 3 |
+| rocky10-raid5 | drop 0+1 | yes | refused, as meant | `needs_force` (pv00, 1 of 3); boot listed degraded; everything closed |
+| ubuntu26-zfs | whole | yes | ok (2nd) | bpool, rpool; /home, /root, /srv, /usr/local, /var/* mounted (1st: all "inside another boot environment", bug) |
+| ubuntu26-zfsmirror | whole | yes | ok | md /boot, pool, keystore, zfs_key |
+| ubuntu26-zfsmirror | drop 1 | yes | ok | `degraded` md0 and rpool (DEGRADED, vdev UNAVAIL) |
+| void-zbm-enc | whole | yes | ok | zfs_key; `void-6.18` listed as another boot environment |
+| debian13-stack | whole | yes | ok | md 0/1, LUKS, vg; /boot/efi and /boot/efi2 |
+| debian13-stack | drop 0 | yes | ok | both md degraded; /boot/efi `missing` with the WARNING (D2 gap: listed, not refused) |
+| debian13-stack | drop 1 | yes | ok | both md degraded; /boot/efi2 `missing` (nofail) |
+
+**Bugs found and fixed (d02bf24b, each with a unit test):**
+- ZFS: Ubuntu's `rpool` and `rpool/USERDATA` (canmount=off, mountpoint /)
+  were taken for other boot environments, so the root's own /var, /srv,
+  /usr/local and the homes were left unmounted: a backup would have
+  missed them.  A canmount=off dataset or an ancestor of the root is no
+  boot environment; a dataset goes with its nearest one.
+- fstab `KEY="VALUE"`: only a pair of quotes is taken off (the GPT name
+  `data, "x"` lost its last quote); by-* link names decode udev's `\xNN`.
+- btrfs: unmounting our own top level dropped the root's "/" from
+  `mounts`.
+- ABRoot on btrfs (vanilla3's thin LVs): the candidates now carry the
+  filesystem label (was `two_roots`).
+- The second pass's notes replace the first's (degraded md noted twice).
+
+**Departures and harness notes:**
+- Two zfsmirror runs never booted: the run name (`--tag` repeating the
+  guest) made QMP's socket path longer than 108 bytes.  Use short tags;
+  the runner could cap the name.  Their saved copies were removed.
+- Strict coverage refuses stock ubuntu26-raid (three unmounted ESP copies)
+  and vanilla3 (`init`): S4's coverage exceptions, still to decide; the
+  rest of each run is with `--allow-uncovered`.
+- Not rerun on d02bf24b (paths unchanged): ubuntu26-luks, alpine324-luks,
+  rocky10-lvm, alpine324-lvm, rocky10-raid5 (4 runs).
+
+**S3 needs:** the dumps above come through the command now (layout.json
+per run in the logs); compare them with the running guests' dumps, with
+S1's "S3 must" list (running-system fields, the stick showing through,
+ZFS altroot in mountpoints, degraded members).  ubuntu26-zfs's dump now
+holds every dataset of the root, which S1's never had by this command.
+
+## S3 results (2026-12-08)
+
+**Runner:** for each S1 guest, the running dump (`stacks-running.sh`:
+the guest booted with `vm-run --snapshot`, disk serials BKOS1D<N>,
+`bko-holt dump --only-disk`) against the offline dump (`stacks-spike.py
+--bus virtio [--bios]` with `stacks-spike/source.sh`: `bko-holt source
+open`, `dump --only-disk` in a chroot of the opened root, `source close`),
+compared by `stacks-dumpdiff.py`, whose normalizer takes out the
+booted-environment fields (`--rules` lists each with its reason).  BIOS
+guests' sticks boot under SeaBIOS (`--bios`); rocky10-lvm also once under
+OVMF.  Stick image dev.20261207.3bf42c7; bko-holt static linux-amd64
+(holt-warm's tree on cinqcent, Rust 1.94.1, `+crt-static`).  Hosts by
+pick-host: cinqcent, chopin.
+
+**Rounds:** Compare (0716dfa3, d02bf24b's build) found six offline-only
+bugs (A-F below); fixed in 1f34befb, reviewed, review fixes a2da6f63;
+rerun of every guest on a2da6f63's build; two more fixes 04e4507f and two
+normalizer rules fd59807a; rerun of the ten guests with a vfat mount plus
+rocky10-raid5 as the control on 04e4507f's build (sha256 e8f6c412...).
+The running dumps were not made again: every change is in `source open`
+or behind the offline test (`Sys::source`), so the running dump is
+unchanged (unit tests dump the same trees both ways).
+
+**Every run held:** disks hashed the same before and after, the script
+exited 0, clean poweroff (15 runs on a2da6f63, 11 on 04e4507f).
+
+| Guest | Stick | Compare | Now | Normalized beyond run_time, kernel, cmdline |
+|---|---|---|---|---|
+| ubuntu26-luks | UEFI | 1 | 0 | nvram, loader_evidence, firmware_live, rig_machine, runtime_devices, swaps, read_only, mount_state, fs_live, udev_links, kernel_names, devno, dm_discard, zone_alias |
+| alpine324-luks | UEFI | 4 | 0 | as ubuntu26-luks, bar fs_live and zone_alias |
+| debian13-hostile | UEFI | 3 | 0 | as ubuntu26-luks |
+| rocky10-lvm | BIOS | 1 | 0 | nvram, loader_evidence, rig_machine, runtime_devices, swaps, read_only, mount_state, udev_links, kernel_names, devno, dm_discard |
+| rocky10-lvm | UEFI | 1 | 0 | as with the BIOS stick (firmware.mode bios, loader grub from the disks) |
+| alpine324-lvm | UEFI | 4 | 0 | as alpine324-luks |
+| vanilla3 | UEFI | 12 | 0 | as ubuntu26-luks, plus thin_pool_dev |
+| fedora44 | BIOS | 1 | 0 | nvram, loader_evidence, rig_machine, runtime_devices, swaps, read_only, mount_state, fs_live, udev_links, devno |
+| leap16 | UEFI | 2 | 0 | as fedora44, plus firmware_live |
+| ubuntu26-raid | UEFI | 1 | 0 | as ubuntu26-luks |
+| rocky10-raid5 | BIOS | 1 | 0 | as rocky10-lvm, plus fs_live (md events) |
+| ubuntu26-zfs | UEFI | 36 | 0 | as ubuntu26-luks bar kernel_names and dm_discard, plus zfs_live, zfs_alloc |
+| ubuntu26-zfsmirror | BIOS | 9 | 0 | as rocky10-raid5, plus zfs_live, zfs_alloc, zone_alias |
+| void-zbm-enc | UEFI | 18 | 0 | as ubuntu26-zfs bar zone_alias |
+| debian13-stack | UEFI | 5 | **1** | as ubuntu26-luks; left: `boot.esps` order (class 3 below) |
+
+**Bugs fixed (offline only, each with unit tests):**
+- A hostname: the stick kernel's "backotter"; now the installed system's
+  (/etc/hostname, Slackware's /etc/HOSTNAME, OpenRC's conf.d/hostname).
+- B loader and firmware: BootCurrent, LoaderInfo and shim's MOK
+  variables were the stick's boot (via_shim true on Alpine and Void, a
+  BIOS machine reported UEFI from a UEFI stick).  Now NVRAM's first entry
+  for the system's own ESPs (Windows Boot Manager's passed over), else the
+  ESP's files, shim beside GRUB (shimx64.efi, SUSE's shim.efi) meaning
+  shim; UEFI vs BIOS from the disks (`efi::machine_is_uefi`: an NVRAM
+  entry for a system ESP, else MBR boot code without an ESP is BIOS, an
+  ESP without it UEFI, else as the stick booted); the stick's volatile
+  variables are dropped from `boot.efi` (`efi::offline_boot`).
+- C fstab options: `source open` mounted non-btrfs filesystems with the
+  clean options alone (vfat lost umask/fmask/dmask and utf8, ext4 errors=
+  and noatime).  Now fstab's options that shape the tree or the mount
+  (`parse::fs_options_fat`), never noacl, nouser_xattr or errors=panic;
+  a vfat line silent on utf8 and iocharset gets the installed kernel's
+  defaults from its config (`parse::fat_defaults`: Ubuntu's no utf8 and
+  iso8859-1, Debian's and Vanilla's utf8 and ascii; utf8 without a
+  config); a refused mount falls back to the clean options, keeping utf8.
+- D ZFS altroot: dataset mountpoints carried /mnt/bko-src, hiding the boot
+  environments (ZFSBootMenu bes, inactive-BE backup_sources); stripped.
+- E ZFS read-only import: allocated 0; now the root dataset's used
+  (within 1% of the running value; raidz parity and thick zvols' reservations
+  make it rougher; normalized as zfs_alloc, load's one-disk fit reads it).
+- F ABRoot: the dump read the lower /etc (empty fstab, no machine-id, no
+  abroot.json); `source open` records the overlay upper and the offline
+  dump reads /etc through it (upper wins, whiteouts and opaque directories
+  hide, links resolved from their place in /etc).  Nothing is mounted over
+  the tree: the backup still reads the lower /etc.
+
+**Normalizer rules added in the reprove** (`stacks-dumpdiff.py`):
+`loader_evidence` (the reasons name the running system's own boot or the
+disks; name, package and via_shim still compared) and `zfs_alloc`.
+
+**For the user:**
+- Class 3, the running dump: debian13-stack lists `boot.esps` in mount
+  order (systemd mounted /boot/efi2 first), and load runs grub-install on
+  `esps[0]`.  Ordering by fstab or by BootOrder's ESP changes the running
+  dump, so it waits for your approval.  It is S3's only open difference.
+- C changes what a stick backup reads (vfat modes and names, as the
+  running system has them).  No production path uses `source open` yet;
+  before S4 wires it into `bko-stick-backup`, it needs your approval and
+  an fsmeta/judge comparison.
+- Fields load reads that an offline dump cannot have: `os.kernel_release`
+  (reformat's oldest kernel), `boot.cmdline` (resume_offset, LILO's root),
+  `storage.swaps` (a swap file not in fstab is lost offline), devno
+  (LILO's numbers).
+- A UEFI machine read from a BIOS-booted stick records no firmware
+  variables (a warning says so).
+
+**S4 and S5 need:**
+- `bko-stick-backup` on `bko-holt source open`: the offline fixes key on
+  its state file (/run/bko-holt/source.json); the stick's own
+  `mount_installed` path writes none, so A, B, D, E and F do nothing
+  there yet, and C lives only in the opener.
+- ESPs not in fstab (systemd's gpt-auto /efi, clr-boot-manager's /boot,
+  proxmox-boot-tool's) are not mounted by the opener, so the offline dump
+  has no inventory of them and falls back to how the stick booted.
+- A dual-boot ESP whose first NVRAM entry is another distribution's loader
+  names that loader offline.
+- TrueNAS data pools (altroot /mnt on the running system) would still
+  differ after the strip (unchecked).
+- S2's coverage exceptions (ubuntu26-raid's ESP copies, vanilla3's init).
+
 ## Steps
 
 | | What | Done when | est. |
 |---|---|---|---|
-| S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close | 0.5 d |
-| S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command | 2 d |
-| S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields | 1 d |
+| S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
+| S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **done 2026-12-08**: every S1 guest held through the command (S2 results) | 2 d |
+| S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields; 2026-12-08: 13 of 14 guests match (15 runs, S3 results); debian13-stack's `boot.esps` order waits for the user | 1 d |
 | S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below | 1 d |
 | S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below | 1 d |
 | S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts | 1.5 d |
@@ -184,8 +657,13 @@ About 8 days est., in D6's order, one layer at a time.
   `testvm/console-boot.py`.
 - **Writes nothing:** every round trip hashes the internal disks before
   the backup and after it (sha256): identical.
-- **Refusals**, each with the disks and the stick unchanged: a degraded
-  array, a dirty XFS log, a btrfs with a log tree, a TPM-only LUKS volume
+- **Degraded:** `ubuntu26-raid` and `ubuntu26-zfsmirror` with one disk
+  detached: the backup PASSes with the warning and the tag, the disks
+  hash unchanged, and the restore to two disks builds a healthy array or
+  mirror.  One case with a member that returns read errors (a QEMU
+  `blkdebug` disk) ends PARTIAL, listing the files.
+- **Refusals**, each with the disks and the stick unchanged: an array
+  that won't start without `--force`, a dirty XFS log, a btrfs with a log tree, a TPM-only LUKS volume
   (`uc24-fde` or a swtpm-enrolled `ubuntu26-luks`), three wrong
   passphrases, a filesystem nothing mounts.
 - **Regression:** Q1-Q33 and R on plain guests, unchanged.
@@ -195,12 +673,14 @@ About 8 days est., in D6's order, one layer at a time.
 - **LVM or md writing behind our back** (metadata backups, a resync,
   autoactivation by udev on the stick).  S1 hashes every disk, and the
   stick's udev rules may need autoactivation off; v1's ro-boot work
-  (ro-boot.md) already keeps casper from mounting internal disks.
+  (ro-boot.md) already keeps casper from mounting internal disks.  S1:
+  none seen; the stick's udev masks hold (nothing opened at boot).
 - **Name drift.** A mapping opened under another name than crypttab's
   would put the wrong name in the layout, and the restored initramfs
   wouldn't find its root.  S3's comparison catches it.
 - **ZFS hostid and cachefile.** A read-only import from the stick must
-  not leave the pool marked as the stick's.  S1 checks the labels' hash.
+  not leave the pool marked as the stick's.  S1: labels L0-L3 hash the
+  same and `zdb -l` keeps the guest's hostid, state and txg.
 - **Passphrases on a VT.** Non-US layouts: the existing note on the
   password prompt covers it; the restored system's own prompt is its own.
 

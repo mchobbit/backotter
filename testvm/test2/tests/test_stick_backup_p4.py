@@ -89,10 +89,10 @@ def partitions_block():
     assert head and block, "bko-stick-backup's globals or its partitions block moved"
     # The refusal this test is about must still be in the block.
     assert "it isn't bko-stick-backup's, so this leaves it alone" in block.group(0)
-    # (part_dev is bko-stick-lib's since bko-stick-restore, d6b9660c: inlined after the sourced
-    # lib all the same, so its /sys/ is the fake one)
-    funcs = (function(LIB.read_text(), "part_dev", "bko-stick-lib")
-             + "".join(function(text, n) for n in ("stick_table", "probe_old")))
+    # (part_dev moved to bko-stick-lib with bko-stick-restore, d6b9660c; taken
+    # from there and defined again after the lib, so its /sys/ is the fake's)
+    funcs = function(LIB.read_text(), "part_dev", "bko-stick-lib")
+    funcs += "".join(function(text, n) for n in ("stick_table", "probe_old"))
     return head.group(0), funcs, block.group(0)
 
 

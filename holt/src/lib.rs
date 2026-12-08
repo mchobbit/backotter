@@ -44,6 +44,7 @@ pub mod rolog;
 mod scenarios;
 pub mod snapcore;
 pub mod snaplayout;
+pub mod source;
 pub(crate) mod steamos;
 pub mod stick;
 pub(crate) mod store;

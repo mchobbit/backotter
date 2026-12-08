@@ -7322,7 +7322,7 @@ impl Builder<'_> {
             ("grub", true) => {
                 let esp = self
                     .layout
-                    .str_at(&["boot", "esps", "0", "mounted_at"])
+                    .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                     .filter(|m| safe_target_subpath(m))
                     .unwrap_or("/boot/efi")
                     .to_string();
@@ -8768,12 +8768,27 @@ impl Builder<'_> {
         crate::arch::names_of_dump(&self.layout.v)
     }
 
-    /// The path on the first ESP, as the dump listed it, of the file whose
-    /// name ends in `suffix` (any case), outside EFI/BOOT.
+    /// The index in boot.esps of the ESP GRUB's boot stage installs on:
+    /// the one at /boot/efi when the source mounted one there (its
+    /// grub-install's default --efi-directory, which the distribution's
+    /// package hooks run it with), else the first.  The dump lists ESPs in
+    /// the source's mount order, which its boot decides: a second ESP (a
+    /// copy at /boot/efi2, for the other disk) may come first.
+    fn grub_esp(&self) -> String {
+        self.layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .position(|e| s(e, "mounted_at").as_deref() == Some("/boot/efi"))
+            .unwrap_or(0)
+            .to_string()
+    }
+
+    /// The path on GRUB's ESP (`grub_esp`), as the dump listed it, of the
+    /// file whose name ends in `suffix` (any case), outside EFI/BOOT.
     fn esp_file(&self, suffix: &str) -> Option<String> {
         let files = self
             .layout
-            .arr(&["boot", "esps", "0", "contents", "files"])
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
             .to_vec();
         files.iter().filter_map(|f| s(f, "path")).find(|p| {
             p.to_ascii_lowercase().ends_with(suffix)
@@ -8805,11 +8820,13 @@ impl Builder<'_> {
         self.esp_files_same(n.fallback, &format!("EFI/{id}/{}", n.grub))
     }
 
-    /// Whether the source's ESP held A and B (paths on it, any case) as
-    /// byte copies of each other, as the dump's ESP inventory says (its
-    /// `same_as`: either way round, or both naming a third).
+    /// Whether the source's ESP (GRUB's, `grub_esp`) held A and B (paths on
+    /// it, any case) as byte copies of each other, as the dump's ESP
+    /// inventory says (its `same_as`: either way round, or both naming a
+    /// third).
     fn esp_files_same(&self, a: &str, b: &str) -> bool {
-        let files = self.layout.arr(&["boot", "esps", "0", "contents", "files"]);
+        let esp = self.grub_esp();
+        let files = self.layout.arr(&["boot", "esps", &esp, "contents", "files"]);
         let find = |p: &str| {
             files
                 .iter()
@@ -8933,7 +8950,7 @@ impl Builder<'_> {
         let Some(dev) = dev else { return Vec::new() };
         let esp_dev = self
             .layout
-            .str_at(&["boot", "esps", "0", "device"])
+            .str_at(&["boot", "esps", &self.grub_esp(), "device"])
             .map(str::to_string);
         let found = self
             .layout
@@ -8955,7 +8972,7 @@ impl Builder<'_> {
             "{}{}",
             self.opts.target,
             self.layout
-                .str_at(&["boot", "esps", "0", "mounted_at"])
+                .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                 .filter(|m| safe_target_subpath(m))
                 .unwrap_or("/boot")
                 .trim_end_matches('/')
@@ -9030,7 +9047,7 @@ impl Builder<'_> {
             "{}{}",
             self.opts.target,
             self.layout
-                .str_at(&["boot", "esps", "0", "mounted_at"])
+                .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                 .filter(|m| safe_target_subpath(m))
                 .unwrap_or("/boot")
                 .trim_end_matches('/')

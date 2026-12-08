@@ -485,6 +485,12 @@
   "[btrfs] project IDs (and P inheritance)": "btrfs takes no project ID here (chattr -p fails: btrfs has none; /boot's ext4 has no project feature): fixture: skipped: chattr -p 42 /mnt/btrfs-src/up1/up2/tree/projid-file",
   "[ext4] project IDs (and P inheritance)": "ext4 takes no project ID here (chattr -p fails: btrfs has none; /boot's ext4 has no project feature): fixture: skipped: chattr -p 42 /mnt/ext4-src/up1/up2/tree/projid-file"
  },
+ "tinyhat64": {
+  "birth times (statx btime on XFS and vfat)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",
+  "hard links of devices, FIFOs and symlinks": "both tools restore hard links of regular files only (restic's restorer, rustic_core's hardlink_key, as upstream; docs/design/vanillaos.md, open, low): each comes back a node of its own; both snapshots record the links (TH5, docs/design/tinyhat.md)",
+  "hard-linked whiteouts (overlayfs links each whiteout it makes to work/work's one)": "both tools restore hard links of regular files only (restic's restorer, rustic_core's hardlink_key, as upstream): each whiteout comes back a char 0:0 node of its own, which overlayfs treats the same (the composed views pass); both snapshots record the links",
+  "whole-disk needs (the MBR's id and boot code, GRUB's core image in the gap, the boot)": "out of scope: whole-disk (HoltTest1 1Obscure cells a-d: bko-holt's boot_areas, the boot); here inner.sh makes the targets' file systems as load's plan does"
+ },
  "truenas25": {
   "POSIX ACLs on the datasets without them (acltype off)": "boot-pool and every dataset but var/log/journal have acltype off as the guest's (/, /audit, /boot/grub, /conf, /data, /etc, /home, /mnt, /opt, /root, /usr, /var, /var/lib, /var/lib/incus, /var/local/ca-certificates, /var/log, /var/db/system and its children): no ACL made there, none restored; only boot-pool/ROOT/25.10.N/var/log/journal has acltype=posix",
   "backups on relatime (as the guest mounts /, /etc, /conf, /home, /opt, /root, grub and .system) leave the source's atimes alone": "only symlinks' atimes move: readlink(2) has no O_NOATIME (both BACKOTTER.md), source and its mounts on relatime",

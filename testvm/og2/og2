@@ -26,7 +26,9 @@
         and OG2_ROOT/proofs.jsonl; the copy deleted.  --canary: two plants rotated per launch.
         Exit 0 every plant found, 1 one missed
   og2 preflight [--hosts H,H] [--json]   testvm/og2/preflight-og2: og2's controller checks (§8.2)
-  og2 self-test                     og2's unit tests (testvm/og2/tests)
+  og2 self-test [--no-inventory]    og2's unit tests (testvm/og2/tests), then inventory.tsv's check
+        (og2-targets' `og2-replay inventory`, built offline in OG2_CARGO_TARGET_DIR, default
+        ~/backotter-work/og2-local/target; --no-inventory: the unit tests only)
   og2 regress | replay | check-weak   built in later steps (each says which)
 
 Roots: OG2_ROOT (~/backotter-work/og2), T2_MAC_ROOT (t2's, for its locks and ledger).
@@ -445,7 +447,19 @@ def cmd_self_test(a):
     tests = os.path.join(HERE, "tests")
     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", tests, "-t", tests] +
                        (["-v"] if a.verbose else []), cwd=tests)
-    return r.returncode
+    if r.returncode or a.no_inventory:
+        return r.returncode
+    # inventory.tsv's check lives in og2-targets (§4.1): every parser the grep finds mapped
+    env = dict(os.environ, CARGO_TARGET_DIR=os.environ.get("OG2_CARGO_TARGET_DIR") or
+               os.path.expanduser("~/backotter-work/og2-local/target"))
+    try:
+        i = subprocess.run(["cargo", "run", "--quiet", "--offline", "--locked", "--manifest-path",
+                            os.path.join(HERE, "targets", "Cargo.toml"), "--bin", "og2-replay", "--", "inventory"],
+                           env=env)
+    except FileNotFoundError:
+        print("og2 self-test: no cargo: the inventory check needs it (--no-inventory skips it)", file=sys.stderr)
+        return 1
+    return 1 if i.returncode else 0
 
 
 def later(word):
@@ -549,6 +563,7 @@ def parser():
     p.set_defaults(fn=cmd_preflight)
     p = sp.add_parser("self-test")
     p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--no-inventory", action="store_true", help="the unit tests only")
     p.set_defaults(fn=cmd_self_test)
     for w in LATER:
         p = sp.add_parser(w)

@@ -1905,10 +1905,10 @@ pub fn without_layout(system: &Value, code: &str, bytes: u64) -> Value {
 /// whole file once both are gone (`remove_old`), which keeps the layout on
 /// the stick; SYSTEM `without_layout` (BODY, printed as `Value::pretty`
 /// prints it) beside them; BODY once they are gone; else nothing, and the
-/// older copies go.  Only the first three leave the old system.json in
-/// place until the new file is written (`write_steps`): the third takes
-/// that risk to keep the layout (restore fidelity first).  A refusal is never a failed
-/// backup.  The schema warnings are the tool's to add: `schema_warnings`
+/// older copies go.  Only the first, second and fourth leave the old
+/// system.json in place until the new file is written (`write_steps`): the
+/// third takes that risk to keep the layout (restore fidelity first).  A
+/// refusal is never a failed backup.  The schema warnings are the tool's to add: `schema_warnings`
 /// of SYSTEM for `Whole`, of BODY for `WithoutLayout` (it has no dump to
 /// check), none for `RemoveOld`.
 pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite {
@@ -4770,8 +4770,8 @@ mod tests {
     fn write_time_crash_safety() {
         // holt-json.md's open questions 24 and 44: only the answers that
         // keep the old system.json (removing at most system.prev.json
-        // first) leave it in place until the new file is written.  Each step of write_steps is applied in turn to
-        // the machine's folder, and the stick is read at each point a write
+        // first) leave it in place until the new file is written.  Each
+        // step of write_steps is applied in turn to the machine's folder, and the stick is read at each point a write
         // could be cut off (and half-way through writing system.json.new),
         // as bko-holt reads a stick.
         use crate::fatfs::testimg::Node;
@@ -4955,6 +4955,7 @@ mod tests {
             // Point i: cut off once i steps are done; "during" is half-way
             // through system.json.new, its first half written.
             let mut points: Vec<(String, Option<String>)> = vec![("start".into(), chosen(&f))];
+            let mut after_remove_prev: Folder = None;
             for &step in steps {
                 if step == WriteStep::WriteNew {
                     let mut half = f.clone();
@@ -4963,6 +4964,9 @@ mod tests {
                     points.push((format!("during {step:?}"), chosen(&half)));
                 }
                 apply(&mut f, step);
+                if step == WriteStep::RemovePrev {
+                    after_remove_prev.clone_from(&f);
+                }
                 points.push((format!("after {step:?}"), chosen(&f)));
             }
             let at = |p: &str| {
@@ -4977,9 +4981,11 @@ mod tests {
                     if kind.1 == "prev" {
                         // Only the prev goes first: the old file stands.
                         assert_eq!(at("after RemovePrev"), Some("lovelace-old"), "{kind:?}");
-                        let m = f.as_ref().unwrap();
-                        assert!(!m.values().any(|b| b == &prev), "the old prev is gone");
-                        assert!(!m.values().any(|b| b == &sum(&prev)), "and its .sha256");
+                        // Gone right after RemovePrev, not only at the end.
+                        for m in [after_remove_prev.as_ref().unwrap(), f.as_ref().unwrap()] {
+                            assert!(!m.values().any(|b| b == &prev), "the old prev is gone");
+                            assert!(!m.values().any(|b| b == &sum(&prev)), "and its .sha256");
+                        }
                     }
                     // The old file stands while the new one is written.
                     assert_eq!(at("during WriteNew"), Some("lovelace-old"), "{kind:?}");

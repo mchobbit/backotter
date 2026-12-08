@@ -5913,3 +5913,43 @@ fn grub_install_goes_on_boot_efi_whatever_the_mount_order() {
     assert!(t.contains(want), "{t}");
     assert!(!t.contains("--efi-directory=/boot/efi2"), "{t}");
 }
+
+/// Review D1 of c1-holt-d13stack-esp: with no NVRAM entry naming a file,
+/// --bootloader-id is read off GRUB's own ESP (`grub_esp`, /boot/efi), the
+/// one --efi-directory names, not off whichever ESP the dump lists first:
+/// else a /boot/efi2 listed first, its loader in EFI/other, would have the
+/// plan write EFI/other onto /boot/efi, which the source never had there.
+#[test]
+fn bootloader_id_comes_from_grub_esp_whatever_the_mount_order() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-stack/src.json"
+    ))
+    .unwrap();
+    let mut v = crate::json::parse(&j).unwrap();
+    let Some(Value::Arr(esps)) = v.at_mut(&["boot", "esps"]) else {
+        panic!("no boot.esps")
+    };
+    assert_eq!(esps.len(), 2);
+    esps.reverse();
+    assert_eq!(s(&esps[0], "mounted_at").as_deref(), Some("/boot/efi2"));
+    let Some(Value::Arr(files)) = esps[0].at_mut(&["contents", "files"]) else {
+        panic!("no files on /boot/efi2")
+    };
+    let mut renamed = 0;
+    for f in files {
+        if let Some(Value::Str(p)) = f.get_mut("path") {
+            if let Some(rest) = p.strip_prefix("EFI/debian/") {
+                *p = format!("EFI/other/{rest}");
+                renamed += 1;
+            }
+        }
+    }
+    assert!(renamed > 0);
+    let t = text(built_from(&v.compact(), &[]).stage(Stage::Boot));
+    assert!(
+        t.contains("grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --no-nvram\n"),
+        "{t}"
+    );
+    assert!(!t.contains("--bootloader-id=other"), "{t}");
+}

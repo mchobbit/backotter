@@ -9139,7 +9139,8 @@ impl Builder<'_> {
     /// an entry on the layout's own disks can say: NVRAM outlives reinstalls,
     /// and can list other disks' loaders and long-gone systems'.  The entry
     /// that booted comes first, then `BootOrder`, then the rest; with none of
-    /// those, what's on the ESP.
+    /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
+    /// --efi-directory names) first.
     fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
@@ -9195,7 +9196,15 @@ impl Builder<'_> {
         }
         let n = self.boot_names();
         let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
-        for esp in self.layout.arr(&["boot", "esps"]) {
+        let esps = self.layout.arr(&["boot", "esps"]);
+        let first = self.grub_esp().parse().unwrap_or(0);
+        let ordered = esps.get(first).into_iter().chain(
+            esps.iter()
+                .enumerate()
+                .filter(|&(i, _)| i != first)
+                .map(|(_, e)| e),
+        );
+        for esp in ordered {
             let files = esp
                 .at(&["contents", "files"])
                 .and_then(Value::as_array)

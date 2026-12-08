@@ -229,7 +229,7 @@ class Driver(unittest.TestCase):
         self.assertLess(loop.index("iostat -En"), loop.index("(( ${#RN[@]} >= want )) && break"))
         self.assertIn("return 1", ready)
         calls = re.findall(r"^.*\brescuer_ready \$\(\(.*$", ht, re.M)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)   # (the fifth: HT_RESUME's reboot after the rebuild, RT10o)
         for c in calls:
             self.assertRegex(c, r"rescuer_ready \$\(\([^)]*\)\) \|\| \{ harness .*\$RR_WHY|if ! rescuer_ready ", c)
         # ht_end: a run cut short says so in a FAIL line, counted in its RESULT's.

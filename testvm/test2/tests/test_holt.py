@@ -2114,5 +2114,78 @@ class HookShell(unittest.TestCase):
             self.assertEqual((p.stderr.strip(), args), ("", None), env)
 
 
+# --- build-holt.sh: a build guest that hangs at boot ---------------------------------------------
+
+class BuildGuestBoot(unittest.TestCase):
+    """2026-12-08, t2h-20261208T0552-b6e0 on czerny: haiku6's boot stopped in driver init (its
+    serial log ends at auich's init_hardware, where the three good builds before it go on to
+    register_domain), vm_boot waited out its 600 s and the haiku build failed, skipping
+    holt:haiku6.  A fresh --snapshot boot is a new machine: build-holt.sh boots once more after
+    a boot whose sshd never answered, and only then; vm_boot's other failures (no guest, the port
+    taken, QEMU gone) are not a hang a second boot mends."""
+
+    BUILD_HOLT = os.path.join(WT, "testvm", "holttest1d", "build-holt.sh")
+
+    def run_fn(self, answers):
+        """boot_build_guest with a vm_boot that answers ANSWERS in turn ("up", "hang", "port"):
+        (rc, stderr, calls, files in LOGS)."""
+        with open(self.BUILD_HOLT, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"^boot_build_guest\(\) \{\n.*?^\}\n", text, re.S | re.M)
+        self.assertIsNotNone(m, "build-holt.sh defines boot_build_guest")
+        d = tempfile.mkdtemp(prefix="t2-bh-boot-")
+        self.addCleanup(shutil.rmtree, d, True)
+        logs = os.path.join(d, "logs")
+        os.makedirs(logs)
+        stub = r'''
+n=0
+vm_boot() {
+    n=$((n + 1)); echo "$n $*" >>"$D/calls"
+    local a; a=$(sed -n "${n}p" "$D/answers")
+    echo "serial of boot $n" >"$LOGS/serial.log"; echo "qemu $n" >"$LOGS/vm-run.log"
+    case $a in
+        up) return 0 ;;
+        hang) echo "vm_boot: $1's sshd didn't come up (serial console: $LOGS/serial.log)" >&2; return 1 ;;
+        *) echo "vm_boot: port $2 is in use" >&2; return 1 ;;
+    esac
+}
+'''
+        with open(os.path.join(d, "answers"), "w") as f:
+            f.write("\n".join(answers) + "\n")
+        script = stub + m.group(0) + "boot_build_guest\n"
+        env = dict(os.environ, D=d, LOGS=logs, VM="haiku6", PORT="2600", WORK=d)
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, env=env, timeout=30)
+        calls = []
+        if os.path.exists(os.path.join(d, "calls")):
+            with open(os.path.join(d, "calls"), encoding="utf-8") as f:
+                calls = f.read().splitlines()
+        return p.returncode, p.stderr, calls, sorted(os.listdir(logs))
+
+    def test_a_hang_boots_once_more(self):
+        rc, err, calls, files = self.run_fn(["hang", "up"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("haiku6's sshd didn't come up", err)
+        self.assertIn("build-holt: booting haiku6 once more", err)
+        self.assertEqual(files, ["serial-try1.log", "serial.log", "vm-run-try1.log", "vm-run.log"])
+        self.assertIn("--snapshot", calls[1])
+
+    def test_two_hangs_fail(self):
+        rc, err, calls, _ = self.run_fn(["hang", "hang", "up"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_other_failures_are_not_retried(self):
+        rc, err, calls, files = self.run_fn(["port", "up"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("port 2600 is in use", err)
+        self.assertNotIn("once more", err)
+
+    def test_up_at_once(self):
+        rc, err, calls, _ = self.run_fn(["up"])
+        self.assertEqual((rc, len(calls), err), (0, 1, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

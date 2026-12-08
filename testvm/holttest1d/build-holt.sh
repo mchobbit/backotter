@@ -399,6 +399,34 @@ VM_LIB_DIR=$(dirname "$VM_LIB")
 . "$VM_LIB"
 key=$WORK/vms/$VM/id_ed25519
 [[ -f $WORK/vms-bko-build/$VM-rust.qcow2 ]] && key=$WORK/vms-bko-build/$VM.id_ed25519
+# Boot the build guest (its -rust image when there is one), on a throwaway
+# overlay.  A boot whose sshd never answered is booted once more, a new
+# machine: haiku6 hung in driver init on Czerny 2026-12-08 (its serial log
+# stopped a minute in) and the build failed after vm_boot's 600 s, where the
+# three builds before it had booted.  The first try's serial.log and
+# vm-run.log stay as serial-try1.log and vm-run-try1.log.  vm_boot's other
+# failures (no guest, the port taken, QEMU gone) are no hang: not retried.
+boot_build_guest() {
+    local try rc err hang
+    for try in 1 2; do
+        rc=0 err=$LOGS/vm-boot-try$try.err
+        mkdir -p "$LOGS"
+        if [[ -f $WORK/vms-bko-build/$VM-rust.qcow2 ]]; then
+            VM_IMAGE=$WORK/vms-bko-build/$VM-rust.qcow2 VM_IMAGE_KEY=$key \
+                vm_boot "$VM" "$PORT" "$LOGS" --snapshot --cpus 4 --memory 4096 2>"$err" || rc=$?
+        else
+            vm_boot "$VM" "$PORT" "$LOGS" --snapshot --cpus 4 --memory 4096 2>"$err" || rc=$?
+        fi
+        cat "$err" >&2
+        hang=no; grep -q "sshd didn't come up" "$err" && hang=yes
+        rm -f "$err"
+        ((rc != 0)) || return 0
+        [[ $try == 1 && $hang == yes ]] || return "$rc"
+        echo "build-holt: booting $VM once more (the first try's console: $LOGS/serial-try1.log)" >&2
+        mv -f "$LOGS/serial.log" "$LOGS/serial-try1.log" 2>/dev/null || true
+        mv -f "$LOGS/vm-run.log" "$LOGS/vm-run-try1.log" 2>/dev/null || true
+    done
+}
 # A kept build guest already on PORT.
 up=no
 if [[ -n $(ss -Hltn "sport = :$PORT" 2>/dev/null) ]]; then
@@ -415,12 +443,7 @@ if [[ $up == yes && $keep == yes ]]; then
 else
     [[ $up == yes ]] && { echo "build-holt: port $PORT is in use (a kept build guest? --keep uses it, --stop stops it)" >&2; exit 1; }
     [[ $keep == yes ]] || trap vm_halt EXIT
-    if [[ -f $WORK/vms-bko-build/$VM-rust.qcow2 ]]; then
-        VM_IMAGE=$WORK/vms-bko-build/$VM-rust.qcow2 VM_IMAGE_KEY=$key \
-            vm_boot "$VM" "$PORT" "$LOGS" --snapshot --cpus 4 --memory 4096
-    else
-        vm_boot "$VM" "$PORT" "$LOGS" --snapshot --cpus 4 --memory 4096
-    fi
+    boot_build_guest
 fi
 env="PATH=$GUEST_PATH; export PATH"
 if ! vm_ssh "$env; command -v cargo && command -v cc" >/dev/null 2>&1; then

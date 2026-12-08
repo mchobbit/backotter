@@ -69,7 +69,10 @@ against well over 100.
    README.txt's "Checked snapshot:" says which passed.  The old-layout
    reader treats newer snapshots as `bko-unchecked` (stick-config.md).
    A rename alone would make them count as checked: holt-json.md open
-   question 46 (2026-12-08, open) asks what the move does.
+   question 46, approved 2026-12-08: before it renames, the move tags
+   `bko-unchecked` every snapshot newer than README.txt's "Checked
+   snapshot:" (every snapshot with no README.txt; the newest only with a
+   README.txt but no usable ID), so the rename is no longer "rename only".
 3. **Where on an sftp server or a plain directory?** Approved 2026-12-07: the
    `backotter/` folder at the path the user gives, same layout.
 

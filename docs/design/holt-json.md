@@ -6052,7 +6052,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     on after a reboot: they Start again.
 
 44. **Only `system.prev.json` first** (from open question 24's build,
-    2026-12-07; open).  When the whole file doesn't fit beside the
+    2026-12-07; approved by the user 2026-12-08 as recommended).  When the whole file doesn't fit beside the
     machine's older copies, `stick_write` removes both before writing
     it.  Often removing only `system.prev.json` (and its `.sha256`)
     would do: the new file is then written while the old `system.json`
@@ -6067,7 +6067,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     `Whole` with a `remove_prev`, `write_steps` its steps, and the
     tests one more case each: about 0.25 d.  Or keep removing both.
 45. **A dead clock's log of a failed restore** (from open question 26's
-    review, 2026-12-07; open).  A restore that fails under a dead clock
+    review, 2026-12-07; approved by the user 2026-12-08 as recommended: keep as built).  A restore that fails under a dead clock
     (2000-01-01) saves its log, and open question 26 keeps it then.  But
     its stamp is the oldest, so the next restore of that machine under a
     right clock removes it first once 10 other logs are there.  Take a
@@ -6082,7 +6082,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     screens as for a log from the future (about 0.25 d; the logs may
     then pass 10, as under open question 26).
 46. **An old stick's checked snapshots** (from open question 28's
-    review, 2026-12-08; open).  On a stick of today's layout
+    review, 2026-12-08; approved by the user 2026-12-08 as recommended).  On a stick of today's layout
     (bko-stick-backup's BKOBACKUP, e.g. the Gigastone) no snapshot is
     tagged `bko-unchecked`.  A run whose read-back failed leaves its
     snapshot untagged; only the machine's README.txt "Checked snapshot:
@@ -6110,7 +6110,7 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     Or rename only, as approved, and let a failed run's snapshot count
     as checked after the move.
 47. **One passphrase typed in two layouts** (from open question 34's
-    build, 2026-12-08; open).  A container GRUB opens
+    build, 2026-12-08; approved by the user 2026-12-08 as recommended).  A container GRUB opens
     (`GRUB_ENABLE_CRYPTODISK=y`) is asked again by the initramfs unless
     the initramfs has a key for it: crypttab's key file, or since the
     review of open question 34 `cryptkey=` or `rd.luks.key=` on the

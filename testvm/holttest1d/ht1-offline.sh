@@ -325,6 +325,24 @@ qubes_mount() { # IMAGE MP [rw]
     QMOUNTED=$2
     (trap '' TERM INT HUP; exec "$T/vm-mount" "${ro[@]}" --key "$gpass" "$1" "$2")
 }
+# Every filesystem mounted at or under MP remounted noatime: vm-mount's
+# read-write mount is relatime, so fsmeta's record (which reads every file)
+# and the backup's reads would set the atimes the backup keeps (qf6b
+# qubes43: every restored atime the record's minute).  A bind remount sets
+# the mount's own noatime alone (mount_setattr), its other flags and the
+# filesystem's options (vfat's, ext4's) untouched.  Fails, saying which, if
+# one isn't noatime after.
+qubes_noatime() { # MP
+    local mp n=0
+    while IFS= read -r mp; do
+        mp=$(printf '%b' "$mp")     # findmnt -r writes a space as \x20
+        mount -o remount,bind,noatime "$mp" || { echo "qubes_noatime: mount -o remount,bind,noatime $mp failed"; return 1; }
+        findmnt -n -o VFS-OPTIONS --mountpoint "$mp" | grep -qw noatime || { echo "qubes_noatime: $mp isn't noatime after its remount: $(findmnt -n -o VFS-OPTIONS --mountpoint "$mp")"; return 1; }
+        echo "qubes_noatime: $mp noatime"
+        n=$((n + 1))
+    done < <(findmnt -R -r -n -o TARGET --mountpoint "$1")
+    [[ $n -gt 0 ]] || { echo "qubes_noatime: no filesystem mounted at $1"; return 1; }
+}
 qubes_umount() { # MP
     if mountpoint -q "$1/.bko-holt/raw" 2>/dev/null; then umount "$1/.bko-holt/raw"; fi
     (trap '' TERM INT HUP; exec "$T/vm-umount" "$1"); local s=$?
@@ -457,6 +475,11 @@ qubes_backup() {
     local bk=$R/tmp-backup.qcow2
     rm -f "$bk"; qemu-img create -q -f qcow2 -b "$SRC" -F qcow2 "$bk"
     qubes_mount "$bk" "$SRC_MP" rw > "$R/logs/backup-mount.log" 2>&1 || { bad "mount the source here (vm-mount --key: logs/backup-mount.log)"; return; }
+    if ! qubes_noatime "$SRC_MP" >> "$R/logs/backup-mount.log" 2>&1; then
+        bad "remount the source's filesystems noatime: $(tail -1 "$R/logs/backup-mount.log")"
+        qubes_umount "$SRC_MP" >> "$R/logs/backup-mount.log" 2>&1; rm -f "$bk"
+        return
+    fi
     mkdir -p "$SRC_MP/.bko-holt/raw" "$R/raw"
     python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     mount --bind "$R/raw" "$SRC_MP/.bko-holt/raw"

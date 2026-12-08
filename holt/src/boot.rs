@@ -1372,11 +1372,14 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
                 // Also when NVRAM's entry named nothing known (a shared
                 // ESP's Windows Boot Manager, the fallback path).
                 if e.offline && !shim {
+                    // shim.efi: SUSE's name for it (EFI/opensuse/shim.efi).
                     let beside = lc.iter().find_map(|f| {
                         let dir = f.strip_suffix(&format!("/{}", n.grub))?;
-                        let s = format!("{dir}/{}", n.shim);
-                        let i = lc.iter().position(|x| *x == s)?;
-                        e.esp_files.get(i).cloned()
+                        [n.shim, "shim.efi"].iter().find_map(|sh| {
+                            let s = format!("{dir}/{sh}");
+                            let i = lc.iter().position(|x| *x == s)?;
+                            e.esp_files.get(i).cloned()
+                        })
                     });
                     if let Some(s) = beside {
                         shim = true;
@@ -2149,6 +2152,18 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let v = detect_loader(&ev(true));
         assert_eq!(v.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
+        // SUSE's shim.efi beside grubx64.efi (leap16), with no entry.
+        let mut e = ev(true);
+        e.current_file = None;
+        e.esp_files = vec![
+            "EFI/opensuse/grub.efi".into(),
+            "EFI/opensuse/grubx64.efi".into(),
+            "EFI/opensuse/shim.efi".into(),
+        ];
+        let v = detect_loader(&e);
+        assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
+        e.esp_files.pop();
+        assert_eq!(detect_loader(&e).get("via_shim"), Some(&Value::Bool(false)));
         // The running system: as before (its MOK variables tell).
         let v = detect_loader(&ev(false));
         assert_eq!(v.get("via_shim"), Some(&Value::Bool(false)));

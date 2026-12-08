@@ -544,39 +544,92 @@ fn keep_for(fstype: &str) -> &'static [&'static str] {
 }
 
 /// fstab's options (FSTAB) for a read-only mount of a FSTYPE line that
+/// replays no log: `fs_options_fat` without the installed kernel's FAT
+/// defaults.
+pub fn fs_options(fstype: &str, fstab: &str) -> String {
+    fs_options_fat(fstype, fstab, None)
+}
+
+/// The installed kernel's defaults for a vfat mount whose fstab line
+/// doesn't say (its config's CONFIG_FAT_DEFAULT_UTF8 and
+/// CONFIG_FAT_DEFAULT_IOCHARSET): the stick's kernel has its own, which
+/// can differ (Debian's and Alpine's utf8, Ubuntu's and the stick's not;
+/// Alpine's iocharset ascii, the others' iso8859-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FatDefaults {
+    pub utf8: bool,
+    pub iocharset: Option<String>,
+}
+
+/// A kernel config's (TEXT, /boot/config-VERSION or
+/// /usr/lib/modules/VERSION/config) FAT defaults; None when it builds no
+/// vfat (no CONFIG_VFAT_FS) or isn't a kernel config.
+pub fn fat_defaults(text: &str) -> Option<FatDefaults> {
+    let mut vfat = false;
+    let mut utf8 = false;
+    let mut iocharset = None;
+    for l in text.lines().map(str::trim) {
+        if let Some(v) = l.strip_prefix("CONFIG_VFAT_FS=") {
+            vfat = v == "y" || v == "m";
+        } else if l == "CONFIG_FAT_DEFAULT_UTF8=y" {
+            utf8 = true;
+        } else if let Some(v) = l.strip_prefix("CONFIG_FAT_DEFAULT_IOCHARSET=") {
+            let v = v.trim_matches('"');
+            if !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                iocharset = Some(v.to_string());
+            }
+        }
+    }
+    vfat.then_some(FatDefaults { utf8, iocharset })
+}
+
+/// fstab's options (FSTAB) for a read-only mount of a FSTYPE line that
 /// replays no log: btrfs's `btrfs_options`; any other's `clean_options`
 /// plus those of its own that shape what is read or how the mount shows
 /// (`KEEP_ANY`, `keep_for`), so the tree and the dump read as on the
 /// running system (S3: vfat's umask and utf8, ext4's errors= and noatime).
 /// Whatever writes, repairs or only matters read-write is left out, and
 /// so are what would hide what the disk holds (`noacl`, `nouser_xattr`)
-/// or panic the stick (`errors=panic`).  A
-/// vfat line that doesn't say gets `utf8`, as the distributions' kernels
-/// default to (CONFIG_FAT_DEFAULT_UTF8) and the stick's doesn't: without
-/// it a name outside ASCII reads in the stick's iocharset, not as the
-/// running system's.
-pub fn fs_options(fstype: &str, fstab: &str) -> String {
+/// or panic the stick (`errors=panic`).  A vfat line that doesn't say
+/// gets the installed kernel's defaults (FAT, `fat_defaults`), as the
+/// running system mounts it: `utf8` when it defaults to it, its
+/// iocharset; without a config to read, `utf8` (most distributions'
+/// kernels default to it, the stick's doesn't).  Without them a name
+/// outside ASCII would read in the stick's way, not the running system's.
+pub fn fs_options_fat(fstype: &str, fstab: &str, fat: Option<&FatDefaults>) -> String {
     if fstype == "btrfs" {
         return btrfs_options(fstab);
     }
     let base = clean_options(fstype);
-    let mut out: Vec<&str> = base.split(',').collect();
+    let mut out: Vec<String> = base.split(',').map(str::to_string).collect();
     let keep = keep_for(fstype);
     for o in fstab.split(',').map(str::trim).filter(|o| !o.is_empty()) {
         let k = o.split('=').next().unwrap_or(o);
         // errors=panic would panic the stick on a damaged filesystem in
         // the middle of the backup; its read-only mount returns the error.
-        if (KEEP_ANY.contains(&o) || keep.contains(&k)) && o != "errors=panic" && !out.contains(&o)
+        if (KEEP_ANY.contains(&o) || keep.contains(&k))
+            && o != "errors=panic"
+            && !out.iter().any(|x| x == o)
         {
-            out.push(o);
+            out.push(o.to_string());
         }
     }
-    if fstype == "vfat"
-        && !out
-            .iter()
-            .any(|o| o.starts_with("utf8") || *o == "uni_xlate")
-    {
-        out.push("utf8");
+    if fstype == "vfat" {
+        let says = |out: &[String], p: &str| {
+            out.iter()
+                .any(|o| o == p || o.starts_with(&format!("{p}=")))
+        };
+        if !says(&out, "utf8") && !says(&out, "uni_xlate") && fat.is_none_or(|f| f.utf8) {
+            out.push("utf8".into());
+        }
+        if let Some(cs) = fat.and_then(|f| f.iocharset.as_deref()) {
+            if !says(&out, "iocharset") {
+                out.push(format!("iocharset={cs}"));
+            }
+        }
     }
     out.join(",")
 }

@@ -2373,6 +2373,52 @@ fn fs_options_keep_what_shapes_the_tree_and_its_mount() {
 }
 
 #[test]
+fn vfat_silent_lines_get_the_installed_kernels_fat_defaults() {
+    use super::parse::{FatDefaults, fat_defaults, fs_options_fat};
+    // Debian's (utf8, ascii), Ubuntu's (neither: iso8859-1), a config
+    // without vfat, and none at all.
+    let debian = "CONFIG_VFAT_FS=m\nCONFIG_FAT_DEFAULT_CODEPAGE=437\nCONFIG_FAT_DEFAULT_IOCHARSET=\"ascii\"\nCONFIG_FAT_DEFAULT_UTF8=y\n";
+    let ubuntu = "CONFIG_VFAT_FS=y\nCONFIG_FAT_DEFAULT_IOCHARSET=\"iso8859-1\"\n# CONFIG_FAT_DEFAULT_UTF8 is not set\n";
+    let d = fat_defaults(debian).unwrap();
+    assert_eq!(
+        d,
+        FatDefaults {
+            utf8: true,
+            iocharset: Some("ascii".into())
+        }
+    );
+    let u = fat_defaults(ubuntu).unwrap();
+    assert!(!u.utf8);
+    assert_eq!(fat_defaults("# CONFIG_VFAT_FS is not set\n"), None);
+    assert_eq!(fat_defaults("not a config"), None);
+    assert_eq!(
+        fat_defaults("CONFIG_VFAT_FS=y\nCONFIG_FAT_DEFAULT_IOCHARSET=\"x,y\"\n")
+            .unwrap()
+            .iocharset,
+        None
+    );
+    assert_eq!(
+        fs_options_fat("vfat", "umask=0077,shortname=mixed", Some(&d)),
+        "ro,umask=0077,shortname=mixed,utf8,iocharset=ascii"
+    );
+    assert_eq!(
+        fs_options_fat("vfat", "umask=0077", Some(&u)),
+        "ro,umask=0077,iocharset=iso8859-1"
+    );
+    // What fstab says wins.
+    assert_eq!(
+        fs_options_fat("vfat", "utf8=0,iocharset=koi8-r", Some(&d)),
+        "ro,utf8=0,iocharset=koi8-r"
+    );
+    assert_eq!(fs_options_fat("vfat", "defaults", None), "ro,utf8");
+    // Only vfat's.
+    assert_eq!(
+        fs_options_fat("ext4", "noatime", Some(&d)),
+        "ro,noload,noatime"
+    );
+}
+
+#[test]
 fn fallback_options_keep_vfat_utf8() {
     use super::parse::fallback_options;
     // A codepage the stick's kernel lacks: dropped, utf8 kept.

@@ -2882,10 +2882,42 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            let o = parse::fs_options(&fstype, &e.options);
+            let fat = if fstype == "vfat" {
+                self.fat_defaults(&alt)
+            } else {
+                None
+            };
+            let o = parse::fs_options_fat(&fstype, &e.options, fat.as_ref());
             self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
         }
         Ok(())
+    }
+
+    /// The installed kernel's vfat defaults (`parse::fat_defaults`), from
+    /// the config of the newest kernel the root holds (/boot/config-*,
+    /// /usr/lib/modules/*/config, /lib/modules/*/config; /boot is mounted
+    /// before an ESP below it, fstab's lines go in path order); None when
+    /// none is there (Arch keeps it in /proc/config.gz only).
+    fn fat_defaults(&self, alt: &str) -> Option<parse::FatDefaults> {
+        let mut found: Vec<(String, String)> = Vec::new();
+        if let Some(dir) = self.in_root(alt, "boot") {
+            for f in self.h.list(&dir) {
+                if let Some(v) = f.strip_prefix("config-") {
+                    found.push((v.to_string(), format!("boot/{f}")));
+                }
+            }
+        }
+        for m in ["usr/lib/modules", "lib/modules"] {
+            if let Some(dir) = self.in_root(alt, m) {
+                for v in self.h.list(&dir) {
+                    found.push((v.clone(), format!("{m}/{v}/config")));
+                }
+            }
+        }
+        found.sort_by(|a, b| crate::sys::natural_cmp(&b.0, &a.0));
+        found
+            .iter()
+            .find_map(|(_, rel)| parse::fat_defaults(&self.read_in(alt, rel)?))
     }
 
     /// `ABRoot`'s /etc overlay: the running system mounts its present

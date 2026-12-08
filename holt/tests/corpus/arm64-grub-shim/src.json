@@ -481,6 +481,7 @@
       "why": "no encrypted container asks for a passphrase at start-up",
       "xkb": null
     },
+    "prompts": [],
     "xkb": null,
     "desktop": null,
     "at_setup": null,

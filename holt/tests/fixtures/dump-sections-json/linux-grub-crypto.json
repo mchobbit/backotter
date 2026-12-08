@@ -19,6 +19,30 @@
         "variant": null
       }
     },
+    "prompts": [
+      {
+        "kind": "luks",
+        "name": "cryptroot",
+        "uuid": "0d2c6a1e-6f4b-4b8e-9a51-3c2e7d1f0a02",
+        "device": "vda2",
+        "where": "grub",
+        "xkb": {
+          "layout": "us",
+          "variant": null
+        }
+      },
+      {
+        "kind": "luks",
+        "name": "cryptroot",
+        "uuid": "0d2c6a1e-6f4b-4b8e-9a51-3c2e7d1f0a02",
+        "device": "vda2",
+        "where": "initramfs",
+        "xkb": {
+          "layout": "us",
+          "variant": null
+        }
+      }
+    ],
     "xkb": null,
     "desktop": null,
     "at_setup": null,

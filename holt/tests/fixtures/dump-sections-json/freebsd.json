@@ -19,6 +19,19 @@
         "variant": null
       }
     },
+    "prompts": [
+      {
+        "kind": "geli",
+        "name": "ada0p4",
+        "uuid": null,
+        "device": "ada0p4",
+        "where": "loader",
+        "xkb": {
+          "layout": "us",
+          "variant": null
+        }
+      }
+    ],
     "xkb": null,
     "desktop": null,
     "at_setup": null,

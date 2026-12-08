@@ -322,6 +322,12 @@ KEYBOARD_FIELDS = {
     "console": Or(NULL, Obj({"source": S_, "native": S_, "cmdline": S_})),
     "boot_prompt": Or(NULL, Obj({"where": Enum(*PROMPT_WHERE), "builder": S_, "native": S_, "us_fallback": B_,
                                  "why": S_, "xkb": Opt(Or(NULL, XKB_PAIR))})),
+    # prompts: each container a start-up prompt asks the passphrase of, at
+    # each prompt (holt-json.md's open question 34); null with no / in the
+    # dump.  Opt: dumps from before it have none.
+    "prompts": Opt(Or(NULL, List(Obj({"kind": Enum("luks", "zfs", "geli", "softraid"), "name": S_, "uuid": S_,
+                                       "device": S_, "where": Enum(*PROMPT_WHERE),
+                                       "xkb": Or(NULL, XKB_PAIR)})))),
     "xkb": Or(NULL, Obj({"source": S_, "model": S_, "layout": S_, "variant": S_, "options": S_})),
     "desktop": Or(NULL, List(Obj({"source": STR, "layouts": List(XKB_PAIR)}))),
     # at_setup: the backup tool's (the layout when the repository password

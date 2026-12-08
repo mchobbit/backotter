@@ -11,6 +11,9 @@
 //!                   "native": null, "us_fallback": true,
 //!                   "why": "initramfs.conf KEYMAP=n",
 //!                   "xkb": {"layout": "us", "variant": null}},
+//!   "prompts": [{"kind": "luks", "name": "vda3_crypt", "uuid": "...",
+//!                "device": "vda3", "where": "initramfs",
+//!                "xkb": {"layout": "us", "variant": null}}],
 //!   "xkb": {"source": "/etc/default/keyboard", "model": "pc105",
 //!           "layout": "de", "variant": "nodeadkeys", "options": null},
 //!   "desktop": null,
@@ -40,9 +43,19 @@
 //!   start-up".  On Linux each container is placed (`linux_asks`): under
 //!   / or /usr, or crypttab's `initramfs`, the initramfs's; crypttab's
 //!   others the running system's; `noauto`, key files and random keys ask
-//!   nothing.  Two prompts in different layouts give no layout (open
-//!   question 34).  Plymouth isn't told apart from its initramfs: it takes
-//!   the keymap the initramfs loaded.
+//!   nothing.  Two prompts in different layouts give no layout here; the
+//!   `prompts` list says which takes which.  Plymouth isn't told apart from
+//!   its initramfs: it takes the keymap the initramfs loaded.
+//! - `prompts`: each container a start-up prompt asks the passphrase of,
+//!   at each prompt that asks it (open question 34): `kind` (the plan's
+//!   key kind: `luks`, `zfs`, `geli`, `softraid`), `name` (the dm-crypt or
+//!   crypttab name, the ZFS encryption root, the GELI provider's device,
+//!   the softraid volume), `uuid` (LUKS's, the volume's DUID), `device`
+//!   (what it sits on), `where` and `xkb` as in `boot_prompt`.  In order:
+//!   GRUB's, the initramfs's, the running system's; a container GRUB opens
+//!   and the initramfs asks again is in it twice.  Empty when nothing is
+//!   asked; null when the dump names no /.  At most 32 entries.  It names
+//!   nothing `storage` doesn't.
 //! - `desktop`: the users' own layouts (KDE's kxkbrc, GNOME's dconf, Xfce's
 //!   xfconf, sway, Hyprland, COSMIC), only with dump's
 //!   `--keyboard-desktop` (open question 3); a list of `{source, layouts}`,
@@ -675,8 +688,8 @@ fn shown(s: &str) -> String {
 }
 
 /// Names for `why`: at most four, then how many more.
-fn names(v: &[String]) -> String {
-    let mut s = v.iter().take(4).map(|n| shown(n)).collect::<Vec<_>>().join(", ");
+fn names(v: &[Ask]) -> String {
+    let mut s = v.iter().take(4).map(|n| shown(&n.label)).collect::<Vec<_>>().join(", ");
     if v.len() > 4 {
         s.push_str(&format!(" and {} more", v.len() - 4));
     }
@@ -684,12 +697,14 @@ fn names(v: &[String]) -> String {
 }
 
 /// A block device in the dump's `storage`: its name, what it sits on, its
-/// content, and its dm-crypt name when it is an open container.
+/// content, and its dm-crypt name and LUKS UUID when it is an open
+/// container.
 struct Dev<'a> {
     name: &'a str,
     slaves: Vec<&'a str>,
     content: Option<&'a Value>,
     crypt: Option<&'a str>,
+    luks_uuid: Option<&'a str>,
 }
 
 fn push_dev<'a>(out: &mut Vec<Dev<'a>>, d: &'a Value) {
@@ -704,6 +719,7 @@ fn push_dev<'a>(out: &mut Vec<Dev<'a>>, d: &'a Value) {
         slaves: d.arr_at(&["slaves"]).iter().filter_map(Value::as_str).collect(),
         content: d.get("content").filter(|c| !c.is_null()),
         crypt,
+        luks_uuid: crypt.and_then(|_| d.str_at(&["dm", "luks_uuid"])),
     });
 }
 
@@ -782,19 +798,73 @@ fn zfs_key<'a>(storage: &'a Value, dataset: &str) -> Option<(&'a str, &'a str)> 
     Some((root, loc))
 }
 
+/// One container a start-up prompt asks the passphrase of: `label` in
+/// words for `why`, and what names it for the `prompts` list (holt-json.md's
+/// open question 34): the plan's key `kind` (`luks`, `zfs`, `geli`,
+/// `softraid`), its `name` (the dm-crypt or crypttab name, the ZFS
+/// encryption root, the GELI provider's device, the softraid volume), its
+/// `uuid` (LUKS's, the softraid volume's DUID) and the `device` it sits on.
+#[derive(Default, Debug, PartialEq, Clone)]
+struct Ask {
+    label: String,
+    kind: &'static str,
+    name: Option<String>,
+    uuid: Option<String>,
+    device: Option<String>,
+}
+
+impl Ask {
+    /// Named in words only (a dump without a /).
+    fn label(label: String) -> Ask {
+        Ask { label, ..Ask::default() }
+    }
+
+    /// A ZFS encryption root read at a prompt.
+    fn zfs(root: &str) -> Ask {
+        Ask {
+            label: format!("ZFS {root}"),
+            kind: "zfs",
+            name: word(root),
+            ..Ask::default()
+        }
+    }
+
+    /// An open LUKS container (its dm-crypt name NAME, or crypttab's).
+    fn luks(devs: &[Dev<'_>], d: &Dev<'_>, name: &str) -> Ask {
+        let under = d.slaves.first().copied();
+        let uuid = d.luks_uuid.or_else(|| under.and_then(|u| luks_uuid_of(devs, u)));
+        Ask {
+            label: name.to_string(),
+            kind: "luks",
+            name: word(name),
+            uuid: uuid.and_then(word),
+            device: under.and_then(word),
+        }
+    }
+}
+
+/// The LUKS UUID of the device named NAME, from its content.
+fn luks_uuid_of<'a>(devs: &[Dev<'a>], name: &str) -> Option<&'a str> {
+    let c = devs.iter().find(|d| d.name == name)?.content?;
+    (c.get_str("type") == Some("crypto_LUKS")).then(|| c.get_str("uuid")).flatten()
+}
+
 /// Who asks for a disk passphrase when the Linux system starts.
 #[derive(Default, Debug, PartialEq)]
 struct Asks {
     /// What the initramfs asks for: the containers under / and /usr (and
     /// a ZFS root's key: a prompt, or Ubuntu's LUKS keystore), crypttab's
     /// `initramfs` ones.
-    early: Vec<String>,
+    early: Vec<Ask>,
     /// What the running system asks for after switch-root, with the
     /// console's map loaded: crypttab's other entries, other ZFS keys read
     /// at a prompt.
-    late: Vec<String>,
-    /// A container under /boot (or under / with no /boot of its own):
-    /// what GRUB's own prompt opens with GRUB_ENABLE_CRYPTODISK.
+    late: Vec<Ask>,
+    /// The open containers under /boot (or under / with no /boot of its
+    /// own): what GRUB's own prompt opens with `GRUB_ENABLE_CRYPTODISK`.
+    boot: Vec<Ask>,
+    /// A container is under /boot (or under / with no /boot of its own);
+    /// always with no / in the dump.
     boot_encrypted: bool,
     /// The dump names no file system on /: every container counts as the
     /// initramfs's, as before the review of RT10l.
@@ -812,11 +882,11 @@ fn linux_asks(storage: &Value) -> Asks {
     let Some((root_starts, root_ds)) = mounted(storage, &devs, "/") else {
         a.no_root = true;
         if !storage.arr_at(&["crypttab"]).is_empty() {
-            a.early.push("crypttab's entries".to_string());
+            a.early.push(Ask::label("crypttab's entries".to_string()));
         } else if any_str(storage, &|k, s| k == "type" && s == "crypto_LUKS") {
-            a.early.push("a LUKS container".to_string());
+            a.early.push(Ask::label("a LUKS container".to_string()));
         } else if any_str(storage, &|k, s| k == "keylocation" && s == "prompt") {
-            a.early.push("a ZFS key read at a prompt".to_string());
+            a.early.push(Ask::label("a ZFS key read at a prompt".to_string()));
         }
         a.boot_encrypted = true;
         return a;
@@ -834,12 +904,24 @@ fn linux_asks(storage: &Value) -> Asks {
         };
         zfs_roots.push(er);
         if loc == "prompt" {
-            a.early.push(format!("ZFS {er}"));
+            a.early.push(Ask::zfs(er));
         } else if let Some(path) = loc.strip_prefix("file://") {
             // Ubuntu's keystore: a LUKS volume in the pool the initramfs
             // opens (asking its passphrase) and mounts at /run/keystore.
+            // Its dm-crypt name is keystore-POOL (Ubuntu's zfs-initramfs).
             if path.starts_with("/run/keystore/") {
-                a.early.push(format!("the keystore of {}", er.split('/').next().unwrap_or(er)));
+                let pool = er.split('/').next().unwrap_or(er);
+                let dm = format!("keystore-{pool}");
+                let mut ask = match devs.iter().find(|d| d.crypt == Some(dm.as_str())) {
+                    Some(d) => Ask::luks(&devs, d, &dm),
+                    None => Ask {
+                        kind: "luks",
+                        name: word(&dm),
+                        ..Ask::default()
+                    },
+                };
+                ask.label = format!("the keystore of {pool}");
+                a.early.push(ask);
             }
         }
     }
@@ -848,9 +930,12 @@ fn linux_asks(storage: &Value) -> Asks {
         Some((s, _)) => chain(&devs, &s),
         None => chain(&devs, &root_starts),
     };
-    a.boot_encrypted = devs
+    a.boot = devs
         .iter()
-        .any(|d| d.crypt.is_some() && boot_chain.contains(&d.name));
+        .filter(|d| boot_chain.contains(&d.name))
+        .filter_map(|d| Some(Ask::luks(&devs, d, d.crypt?)))
+        .collect();
+    a.boot_encrypted = !a.boot.is_empty();
     // The open containers under / and /usr, by dm name and what they sit on.
     let early_crypt: Vec<&Dev<'_>> = devs
         .iter()
@@ -872,25 +957,44 @@ fn linux_asks(storage: &Value) -> Asks {
         if opts.contains(&"noauto") || keyed {
             continue;
         }
+        // What names it: the open container's own, else crypttab's (its
+        // device by `resolves_to`, its UUID by that device or `UUID=`).
+        let open = ours.copied().or_else(|| devs.iter().find(|d| d.crypt == Some(name)));
+        let ask = match open {
+            Some(d) => Ask::luks(&devs, d, name),
+            None => {
+                let under = e.get_str("resolves_to");
+                let uuid = under
+                    .and_then(|u| luks_uuid_of(&devs, u))
+                    .or_else(|| e.get_str("device").and_then(|x| x.strip_prefix("UUID=")));
+                Ask {
+                    label: name.to_string(),
+                    kind: "luks",
+                    name: word(name),
+                    uuid: uuid.and_then(word),
+                    device: under.and_then(word),
+                }
+            }
+        };
         if ours.is_some() || opts.contains(&"initramfs") {
-            a.early.push(name.to_string());
+            a.early.push(ask);
         } else {
-            a.late.push(name.to_string());
+            a.late.push(ask);
         }
     }
     // Containers under / that crypttab doesn't name: opened by the
     // initramfs from the kernel command line (Arch's cryptdevice=,
     // rd.luks.uuid=).
-    for d in early_crypt {
+    for d in &early_crypt {
         if !handled.contains(&d.name) {
-            a.early.push(d.crypt.unwrap_or(d.name).to_string());
+            a.early.push(Ask::luks(&devs, d, d.crypt.unwrap_or(d.name)));
         }
     }
     // Other ZFS keys read at a prompt: zfs-load-key, after switch-root.
     for d in storage.arr_at(&["zfs", "tools", "datasets"]) {
         if let (Some(n), Some("prompt")) = (d.get_str("name"), d.get_str("keylocation")) {
             if !zfs_roots.contains(&n) {
-                a.late.push(format!("ZFS {n}"));
+                a.late.push(Ask::zfs(n));
             }
         }
     }
@@ -1114,7 +1218,95 @@ fn system_prompt(console: &Console, xkb: Option<&Xkb>, what: &str) -> Prompt {
     }
 }
 
-fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>) -> Prompt {
+/// One entry of the `prompts` list: a container, the prompt that asks its
+/// passphrase (`where`) and that prompt's layout (holt-json.md's open
+/// question 34).
+struct Entry {
+    ask: Ask,
+    where_: &'static str,
+    xkb: Option<Xkb>,
+}
+
+/// The most entries `prompts` keeps (the section stays under the stick's
+/// 16 KiB, `stick::SECTION_MAX`).
+const PROMPTS_MAX: usize = 32;
+
+/// The objects in V, at any depth, that pass `f`.
+fn objs<'a>(v: &'a Value, f: &dyn Fn(&Value) -> bool, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Arr(a) => {
+            for x in a {
+                objs(x, f, out);
+            }
+        }
+        Value::Obj(o) => {
+            if f(v) {
+                out.push(v);
+            }
+            for (_, x) in o {
+                objs(x, f, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// FreeBSD's GELI providers a passphrase unlocks (`keyed_by` passphrase or
+/// both; with no `keyed_by`, as a dump before it: any), each by its device.
+fn geli_asks(storage: &Value) -> Vec<Ask> {
+    let mut found = Vec::new();
+    objs(storage, &|o| o.str_at(&["content", "type"]) == Some("geli"), &mut found);
+    found
+        .into_iter()
+        .filter(|o| o.str_at(&["geli", "keyed_by"]).is_none_or(|k| k != "keyfile"))
+        .map(|o| {
+            let dev = o.get_str("name").and_then(word);
+            Ask {
+                label: dev.clone().unwrap_or_else(|| "a GELI provider".to_string()),
+                kind: "geli",
+                name: dev.clone(),
+                uuid: None,
+                device: dev,
+            }
+        })
+        .collect()
+}
+
+/// OpenBSD's softraid CRYPTO and RAID1C volumes a passphrase unlocks (not
+/// a key disk), each by its volume, DUID and first chunk.
+fn softraid_asks(storage: &Value) -> Vec<Ask> {
+    let mut found = Vec::new();
+    objs(
+        storage,
+        &|o| {
+            o.get("softraid").is_some_and(|r| {
+                matches!(r.get_str("level"), Some("CRYPTO" | "RAID1C")) && r.get_str("key") != Some("keydisk")
+            })
+        },
+        &mut found,
+    );
+    found
+        .into_iter()
+        .map(|o| {
+            let name = o.get_str("name").and_then(word);
+            Ask {
+                label: name.clone().unwrap_or_else(|| "a softraid volume".to_string()),
+                kind: "softraid",
+                name,
+                uuid: o.get_str("duid").and_then(word),
+                device: o
+                    .arr_at(&["softraid", "chunks"])
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(word),
+            }
+        })
+        .collect()
+}
+
+/// The section's `boot_prompt`, and its `prompts` (None: not known, a dump
+/// with no /).
+fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>) -> (Prompt, Option<Vec<Entry>>) {
     let none = |why: &str| Prompt {
         where_: "none",
         builder: None,
@@ -1131,6 +1323,15 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
         why: why.to_string(),
         xkb: us(),
     };
+    let entries = |asks: &[Ask], p: &Prompt| -> Vec<Entry> {
+        asks.iter()
+            .map(|a| Entry {
+                ask: a.clone(),
+                where_: p.where_,
+                xkb: p.xkb.clone(),
+            })
+            .collect()
+    };
     match inp.fam {
         None => {
             let a = linux_asks(inp.storage);
@@ -1140,22 +1341,39 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
             // GRUB asks first when it must open /boot's container itself.
             // (Without a / in the dump, as before the review of RT10l: the
             // setting alone, when anything is encrypted.)
-            let first = if cryptodisk && a.boot_encrypted && (!a.no_root || !a.early.is_empty()) {
+            let grub_p = (cryptodisk && a.boot_encrypted && (!a.no_root || !a.early.is_empty())).then(|| {
                 let what = if a.no_root {
                     names(&a.early)
                 } else {
                     "/boot is in a LUKS container".to_string()
                 };
-                Some(grub_prompt(sys, &what))
-            } else if !a.early.is_empty() {
+                grub_prompt(sys, &what)
+            });
+            let early_p = (!a.early.is_empty()).then(|| {
                 let mut p = initramfs_prompt(sys, inp.generator, console, xkb);
                 p.why = format!("{} ({})", p.why, names(&a.early));
-                Some(p)
-            } else {
-                None
-            };
+                p
+            });
             let later = (!a.late.is_empty()).then(|| system_prompt(console, xkb, &names(&a.late)));
-            match (first, later) {
+            // Each container at each prompt that asks it: GRUB's, then the
+            // initramfs's (a container GRUB opened is asked again there
+            // unless crypttab gives it a key file), then the running
+            // system's.  Not known without a /.
+            let list = (!a.no_root).then(|| {
+                let mut v = Vec::new();
+                if let Some(p) = &grub_p {
+                    v.extend(entries(&a.boot, p));
+                }
+                if let Some(p) = &early_p {
+                    v.extend(entries(&a.early, p));
+                }
+                if let Some(p) = &later {
+                    v.extend(entries(&a.late, p));
+                }
+                v
+            });
+            let first = grub_p.or(early_p);
+            let p = match (first, later) {
                 (None, None) => none("no encrypted container asks for a passphrase at start-up"),
                 (Some(p), None) => p,
                 (None, Some(q)) => q,
@@ -1165,7 +1383,8 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
                 },
                 // Two prompts in different layouts (or one not known): one
                 // `boot_prompt` can't say which passphrase takes which, so
-                // it names no layout (holt-json.md's open question 34).
+                // it names no layout; `prompts` says (holt-json.md's open
+                // question 34).
                 (Some(p), Some(q)) => {
                     let l = |x: &Option<Xkb>| x.as_ref().map_or("an unknown layout".to_string(), |x| x.0.clone());
                     Prompt {
@@ -1184,42 +1403,30 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
                         xkb: None,
                     }
                 }
-            }
+            };
+            (p, list)
         }
         Some(Family::FreeBsd) => {
-            // A GELI provider a passphrase unlocks (`keyed_by` passphrase
-            // or both; a dump before `keyed_by`: any GELI provider).
-            let keyed = any_str(inp.storage, &|k, _| k == "keyed_by");
-            let asks = if keyed {
-                any_str(inp.storage, &|k, s| k == "keyed_by" && s != "keyfile")
+            let asks = geli_asks(inp.storage);
+            if asks.is_empty() {
+                (none("no GELI provider asks for a passphrase"), Some(Vec::new()))
             } else {
-                any_str(inp.storage, &|k, s| k == "type" && s == "geli")
-            };
-            if asks {
-                us_at("loader", "loader", "FreeBSD's loader asks for GELI passphrases with no keymap")
-            } else {
-                none("no GELI provider asks for a passphrase")
+                let p = us_at("loader", "loader", "FreeBSD's loader asks for GELI passphrases with no keymap");
+                let v = entries(&asks, &p);
+                (p, Some(v))
             }
         }
         Some(Family::OpenBsd) => {
-            if any_obj(inp.storage, &|o| {
-                matches!(o.get_str("level"), Some("CRYPTO" | "RAID1C")) && o.get_str("key") != Some("keydisk")
-            }) {
-                us_at("boot", "boot", "OpenBSD's boot asks for a softraid CRYPTO or RAID1C passphrase with no keymap")
+            let asks = softraid_asks(inp.storage);
+            if asks.is_empty() {
+                (none("no softraid CRYPTO or RAID1C volume asks for a passphrase"), Some(Vec::new()))
             } else {
-                none("no softraid CRYPTO or RAID1C volume asks for a passphrase")
+                let p = us_at("boot", "boot", "OpenBSD's boot asks for a softraid CRYPTO or RAID1C passphrase with no keymap");
+                let v = entries(&asks, &p);
+                (p, Some(v))
             }
         }
-        Some(_) => none("bko-holt restores no encrypted start-up on this system"),
-    }
-}
-
-/// Whether any object in V, at any depth, passes `f`.
-fn any_obj(v: &Value, f: &dyn Fn(&Value) -> bool) -> bool {
-    match v {
-        Value::Arr(a) => a.iter().any(|x| any_obj(x, f)),
-        Value::Obj(o) => f(v) || o.iter().any(|(_, x)| any_obj(x, f)),
-        _ => false,
+        Some(_) => (none("bko-holt restores no encrypted start-up on this system"), Some(Vec::new())),
     }
 }
 
@@ -1582,7 +1789,7 @@ pub(crate) fn json(sys: &Sys, inp: &Input<'_>) -> Value {
         }
         (None, None) => None,
     };
-    let p = boot_prompt(sys, inp, &console, xkb_first.as_ref().or(console_xkb.as_ref().map(|c| &c.0)));
+    let (p, list) = boot_prompt(sys, inp, &console, xkb_first.as_ref().or(console_xkb.as_ref().map(|c| &c.0)));
     if p.us_fallback == Some(true) {
         if let Some(((l, _), _)) = &canonical {
             if l != "us" {
@@ -1605,8 +1812,26 @@ pub(crate) fn json(sys: &Sys, inp: &Input<'_>) -> Value {
         Value::Null
     };
     if p.where_ != "none" && p.xkb.is_none() && p.why.starts_with("two start-up prompts") {
-        notes.push("two start-up prompts take different layouts: the stick offers neither".to_string());
+        notes.push("two start-up prompts take different layouts: prompts says which takes which".to_string());
     }
+    let prompts = list.map(|mut v| {
+        if v.len() > PROMPTS_MAX {
+            notes.push(format!("the start-up prompts are cut to {PROMPTS_MAX}"));
+            v.truncate(PROMPTS_MAX);
+        }
+        v.into_iter()
+            .map(|e| {
+                Obj::new()
+                    .set("kind", e.ask.kind)
+                    .set("name", e.ask.name)
+                    .set("uuid", e.ask.uuid)
+                    .set("device", e.ask.device)
+                    .set("where", e.where_)
+                    .set("xkb", e.xkb.map(xkb_obj))
+                    .build()
+            })
+            .collect::<Vec<Value>>()
+    });
     let console_v = (console.source.is_some() || console.cmdline.is_some()).then(|| {
         Obj::new()
             .set("source", console.source)
@@ -1633,6 +1858,7 @@ pub(crate) fn json(sys: &Sys, inp: &Input<'_>) -> Value {
                 .set("why", p.why)
                 .set("xkb", p.xkb.map(xkb_obj)),
         )
+        .set("prompts", prompts)
         .set("xkb", xkb_v)
         .set("desktop", desktop)
         .set("at_setup", Value::Null)
@@ -1847,9 +2073,9 @@ mod tests {
             r#"{{"crypttab": [{crypttab}],
                 "disks": [{{"name": "vda", "partitions": [
                     {{"name": "vda1", "content": {{"type": "ext4"}}}},
-                    {{"name": "vda2", "content": {{"type": "crypto_LUKS"}}}},
+                    {{"name": "vda2", "content": {{"type": "crypto_LUKS", "uuid": "0d2c6a1e-6f4b-4b8e-9a51-3c2e7d1f0a02"}}}},
                     {{"name": "vda3", "content": {{"type": "ext4"}}}}]}},
-                  {{"name": "vdb", "partitions": [{{"name": "vdb1", "content": {{"type": "crypto_LUKS"}}}}]}}],
+                  {{"name": "vdb", "partitions": [{{"name": "vdb1", "content": {{"type": "crypto_LUKS", "uuid": "5e8f2b47-1c3d-4a6e-8b90-7f1a2c3d4e05"}}}}]}}],
                 "dm_devices": [
                     {{"name": "dm-0", "slaves": ["vda2"], "content": {{"type": "ext4"}}, "dm": {{"target": "crypt", "dm_name": "cryptroot"}}}},
                     {{"name": "dm-1", "slaves": ["vdb1"], "content": {{"type": "ext4"}}, "dm": {{"target": "crypt", "dm_name": "home_crypt"}}}}],
@@ -1946,6 +2172,21 @@ mod tests {
             Some("mkinitcpio"),
             &storage("", &[("/", "dm-0")], ""),
         );
+        // Two prompts in different layouts (open question 34): Debian,
+        // German, LUKS / asked by initramfs-tools without KEYMAP=y (US),
+        // LUKS /home in crypttab asked by the running system (German).
+        let t = debian_de("kb-two-prompts");
+        golden(
+            "linux-two-prompts",
+            &sys_of(&t),
+            None,
+            Some("initramfs-tools"),
+            &storage(
+                &format!("{ROOT}, {HOME}"),
+                &[("/", "dm-0"), ("/boot", "vda1"), ("/home", "dm-1")],
+                "",
+            ),
+        );
     }
 
     #[test]
@@ -1962,7 +2203,9 @@ mod tests {
             &sys_of(&t),
             Some(Family::FreeBsd),
             None,
-            r#"{"disks": [{"partitions": [{"content": {"type": "geli"}}]}]}"#,
+            r#"{"disks": [{"name": "ada0", "partitions": [
+                {"name": "ada0p3", "content": {"type": "geli"}, "geli": {"keyed_by": "keyfile"}},
+                {"name": "ada0p4", "content": {"type": "geli"}, "geli": {"keyed_by": "passphrase"}}]}]}"#,
         );
         let t = Tree::new("kb-dragonfly");
         t.file("/etc/rc.conf", "keymap=\"german.iso\"\n")
@@ -1986,7 +2229,9 @@ mod tests {
             &sys_of(&t),
             Some(Family::OpenBsd),
             None,
-            r#"{"disks": [{"kind": "softraid", "softraid": {"level": "CRYPTO"}}]}"#,
+            r#"{"disks": [{"name": "sd0", "kind": "disk"}],
+                "softraid_volumes": [{"name": "sd1", "kind": "softraid", "duid": "217f006caef0ad87",
+                    "softraid": {"level": "CRYPTO", "chunks": ["sd0a"], "key": "passphrase"}}]}"#,
         );
         let t = Tree::new("kb-illumos");
         t.file("/etc/default/init", "TZ=Europe/Berlin\nCMASK=022\n")
@@ -2080,6 +2325,153 @@ mod tests {
         assert_eq!(p.get_str("where"), Some("system"));
         assert_eq!(p.get_bool("us_fallback"), Some(true));
         assert_eq!(layout(&p), Some("us"));
+    }
+
+    /// The `prompts` SYS gives for STORAGE: (kind, name, uuid, device,
+    /// where, layout) each.
+    fn prompts(sys: &Sys, generator: Option<&str>, storage: &str) -> Option<Vec<[Option<String>; 6]>> {
+        let storage = crate::json::parse(storage).unwrap();
+        let kb = json(sys, &Input { fam: None, generator, storage: &storage });
+        let v = kb.get("prompts")?.as_array()?.clone();
+        let s = |e: &Value, k: &[&str]| e.str_at(k).map(str::to_string);
+        Some(
+            v.iter()
+                .map(|e| {
+                    [
+                        s(e, &["kind"]),
+                        s(e, &["name"]),
+                        s(e, &["uuid"]),
+                        s(e, &["device"]),
+                        s(e, &["where"]),
+                        s(e, &["xkb", "layout"]),
+                    ]
+                })
+                .collect(),
+        )
+    }
+
+    fn row(v: [&str; 6]) -> [Option<String>; 6] {
+        v.map(|x| (!x.is_empty()).then(|| x.to_string()))
+    }
+
+    const UUID_A: &str = "0d2c6a1e-6f4b-4b8e-9a51-3c2e7d1f0a02";
+    const UUID_B: &str = "5e8f2b47-1c3d-4a6e-8b90-7f1a2c3d4e05";
+
+    /// Open question 34: each container at each prompt, with its layout.
+    #[test]
+    fn prompts_say_which_takes_which() {
+        let t = debian_de("kb-prompts");
+        let sys = sys_of(&t);
+        // LUKS / (US: KEYMAP=n), LUKS /home in crypttab (German).
+        let st = storage(&format!("{ROOT}, {HOME}"), &[("/", "dm-0"), ("/boot", "vda1"), ("/home", "dm-1")], "");
+        assert_eq!(
+            prompts(&sys, Some("initramfs-tools"), &st),
+            Some(vec![
+                row(["luks", "cryptroot", UUID_A, "vda2", "initramfs", "us"]),
+                row(["luks", "home_crypt", UUID_B, "vdb1", "system", "de"]),
+            ])
+        );
+        // /home's container not open: crypttab's name, its device by
+        // resolves_to and that device's UUID; or crypttab's UUID=.
+        let st = storage(&format!("{ROOT}, {HOME}"), &[("/", "dm-0"), ("/boot", "vda1")], "")
+            .replace(r#""dm_name": "home_crypt""#, r#""dm_name": "other""#);
+        assert_eq!(
+            prompts(&sys, Some("initramfs-tools"), &st).unwrap()[1],
+            row(["luks", "home_crypt", UUID_B, "vdb1", "system", "de"])
+        );
+        let by_uuid = r#"{"name": "data", "device": "UUID=11111111-2222-4333-8444-555555555555", "key_file": null, "options": ["luks"]}"#;
+        assert_eq!(
+            prompts(&sys, Some("initramfs-tools"), &storage(by_uuid, &[("/", "vda3")], "")),
+            Some(vec![row(["luks", "data", "11111111-2222-4333-8444-555555555555", "", "system", "de"])])
+        );
+        // Nothing asked: an empty list; no / in the dump: null.
+        assert_eq!(prompts(&sys, Some("initramfs-tools"), &storage("", &[("/", "vda3")], "")), Some(Vec::new()));
+        assert_eq!(prompts(&sys, Some("initramfs-tools"), r#"{"crypttab": [{"name": "x"}]}"#), None);
+        // ZFS: the encryption roots; Ubuntu's keystore by its dm name.
+        let ds = r#"{"name": "rpool", "keylocation": "prompt", "encryptionroot": "rpool"},
+                    {"name": "rpool/ROOT/debian", "keylocation": "none", "encryptionroot": "rpool"},
+                    {"name": "tank/secret", "keylocation": "prompt", "encryptionroot": "tank/secret"}"#;
+        assert_eq!(
+            prompts(&sys, Some("initramfs-tools"), &storage("", &[("/", "rpool/ROOT/debian")], ds)),
+            Some(vec![
+                row(["zfs", "rpool", "", "", "initramfs", "us"]),
+                row(["zfs", "tank/secret", "", "", "system", "de"]),
+            ])
+        );
+        let ds = r#"{"name": "rpool", "keylocation": "file:///run/keystore/rpool/system.key", "encryptionroot": "rpool"}"#;
+        assert_eq!(
+            prompts(&sys, Some("initramfs-tools"), &storage("", &[("/", "rpool")], ds)),
+            Some(vec![row(["luks", "keystore-rpool", "", "", "initramfs", "us"])])
+        );
+        // GRUB opens / (no /boot of its own) and the initramfs asks again:
+        // twice, each in its own layout.
+        let t = crate::testutil::Tree::new("kb-prompts-grub");
+        t.file("/etc/vconsole.conf", "KEYMAP=de-latin1\n")
+            .file("/etc/mkinitcpio.conf", "HOOKS=(base udev keymap encrypt)\n")
+            .file("/etc/default/grub", "GRUB_ENABLE_CRYPTODISK=y\n");
+        assert_eq!(
+            prompts(&sys_of(&t), Some("mkinitcpio"), &storage("", &[("/", "dm-0")], "")),
+            Some(vec![
+                row(["luks", "cryptroot", UUID_A, "vda2", "grub", "us"]),
+                row(["luks", "cryptroot", UUID_A, "vda2", "initramfs", "de"]),
+            ])
+        );
+        // A name that isn't one word is null, never copied raw.
+        let odd = HOME.replace("home_crypt", "home crypt").replace(r#""resolves_to": "vdb1""#, r#""resolves_to": "x y""#);
+        assert_eq!(
+            prompts(&sys, Some("initramfs-tools"), &storage(&odd, &[("/", "vda3")], "")),
+            Some(vec![row(["luks", "", "", "", "system", "de"])])
+        );
+    }
+
+    /// The BSDs: each GELI provider a passphrase unlocks, each softraid
+    /// volume; at most 32 entries.
+    #[test]
+    fn bsd_prompts_list_and_cap() {
+        let t = crate::testutil::Tree::new("kb-bsd-list");
+        let sys = sys_of(&t);
+        let list = |fam, st: &str| {
+            let st = crate::json::parse(st).unwrap();
+            let kb = json(&sys, &Input { fam: Some(fam), generator: None, storage: &st });
+            (kb.arr_at(&["prompts"]).to_vec(), kb.arr_at(&["notes"]).to_vec())
+        };
+        let parts: Vec<String> = (0..40)
+            .map(|i| format!(r#"{{"name": "ada0p{i}", "content": {{"type": "geli"}}, "geli": {{"keyed_by": "both"}}}}"#))
+            .collect();
+        let (v, notes) = list(Family::FreeBsd, &format!(r#"{{"disks": [{{"partitions": [{}]}}]}}"#, parts.join(", ")));
+        assert_eq!(v.len(), PROMPTS_MAX);
+        assert_eq!(v[0].get_str("device"), Some("ada0p0"));
+        assert!(notes.iter().any(|n| n.as_str() == Some("the start-up prompts are cut to 32")));
+        let (v, _) = list(
+            Family::OpenBsd,
+            r#"{"softraid_volumes": [{"name": "sd2", "softraid": {"level": "CRYPTO", "key": "keydisk"}},
+                                     {"name": "sd3", "duid": "0123456789abcdef", "softraid": {"level": "RAID1C", "key": "passphrase", "chunks": ["sd0d", "sd1d"]}}]}"#,
+        );
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].get_str("name"), v[0].get_str("device"), v[0].get_str("where")), (Some("sd3"), Some("sd0d"), Some("boot")));
+        let (v, _) = list(Family::Illumos, PLAIN);
+        assert!(v.is_empty());
+        // The most: 32 entries of 64-byte names beside the most desktop
+        // lists still fit the stick's section.
+        let t = crate::testutil::Tree::new("kb-bsd-most");
+        let many: Vec<String> = (0..40).map(|i| format!("l{i}")).collect();
+        let mut pw = String::new();
+        for i in 0..30 {
+            pw.push_str(&format!("u{i}:x:{}:100::/home/u{i}:/bin/sh\n", 2000 + i));
+            t.file(
+                &format!("/home/u{i}/.config/kxkbrc"),
+                format!("[Layout]\nLayoutList={},{}\n", "x".repeat(30 + i), many.join(",")),
+            );
+        }
+        t.file("/etc/passwd", &pw);
+        let long = |i: usize| format!("{i:02}{}", "p".repeat(62));
+        let parts: Vec<String> = (0..40)
+            .map(|i| format!(r#"{{"name": "{}", "content": {{"type": "geli"}}}}"#, long(i)))
+            .collect();
+        let st = crate::json::parse(&format!(r#"{{"disks": [{{"partitions": [{}]}}]}}"#, parts.join(", "))).unwrap();
+        let doc = json(&sys_of(&t).with_keyboard_desktop(true), &Input { fam: Some(Family::FreeBsd), generator: None, storage: &st });
+        assert_eq!(doc.arr_at(&["prompts"]).len(), PROMPTS_MAX);
+        assert!(doc.compact().len() < crate::stick::SECTION_MAX, "{}", doc.compact().len());
     }
 
     /// Review of RT10l: what asks nothing isn't a prompt.
@@ -2279,13 +2671,12 @@ mod tests {
                 .join(guest)
                 .join("src.json");
             let v = crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
-            linux_asks(v.get("storage").unwrap())
+            let a = linux_asks(v.get("storage").unwrap());
+            let l = |v: &[Ask]| v.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
+            (l(&a.early), l(&a.late), a.boot_encrypted, a.no_root)
         };
-        let a = |early: &[&str], boot_encrypted: bool| Asks {
-            early: early.iter().map(|s| (*s).to_string()).collect(),
-            late: Vec::new(),
-            boot_encrypted,
-            no_root: false,
+        let a = |early: &[&str], boot_encrypted: bool| {
+            (early.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), Vec::<String>::new(), boot_encrypted, false)
         };
         assert_eq!(asks("ubuntu24-luks"), a(&["dm_crypt-0"], false));
         assert_eq!(asks("debian13-stack"), a(&["md1_crypt"], false));

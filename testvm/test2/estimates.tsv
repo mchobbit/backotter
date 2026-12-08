@@ -59,6 +59,7 @@ stic	stic:rocky10	1.83	110	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:rocky10-lvm	2.23	134	0.00	-	st1_marks.tsv: median of 1 exit-0 runs
 stic	stic:sculpt2610	0.83	50	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:solus49	6.83	410	0.00	-	solus.md S4: SticTest1 solus49 PASS on both hosts (cinqcent s4solus-20261114-203739, chopin s4solusc-20261114-204727), stictest1/README.md's 410 s
+stic	stic:tinyhat64	2.67	160	0.00	-	tinyhat.md TH5 (chopin and cinqcent), until measured by Test2
 stic	stic:tumbleweed	3.13	188	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
 stic	stic:ubuntu24	15.95	957	0.00	-	st1_marks.tsv: median of 6 exit-0 runs
 stic	stic:ubuntu26-uefi	6.23	374	0.00	-	st1_marks.tsv: median of 5 exit-0 runs

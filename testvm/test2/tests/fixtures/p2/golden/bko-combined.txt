@@ -17,7 +17,7 @@ current: 0   not runnable: gate:loop:linux@copland (copland is not in --hosts); 
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 SticTest2 plan: round rel4 (~/backotter-work/roundrel4/bin), base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 85 of 85 checks, est. 591.3 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 85 of 85 checks, est. 589.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:aeon                any      new       no PASS yet  5.0 gm  tsv
   stic:aerynos             any      new       no PASS yet  2.2 gm  tsv
   stic:alpine324           any      new       no PASS yet  2.6 gm  tsv
@@ -89,7 +89,7 @@ due: 85 of 85 checks, est. 591.3 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:slackware15         any      new       no PASS yet  5.5 gm  README
   stic:slackware15-uefi    any      new       no PASS yet  4.2 gm  README
   stic:solus49             any      new       no PASS yet  6.8 gm  tsv
-  stic:tinyhat64           any      new       no PASS yet  5.0 gm  default
+  stic:tinyhat64           any      new       no PASS yet  2.7 gm  tsv
   stic:truenas25           any      new       no PASS yet  20.0 gm  README
   stic:tumbleweed          any      new       no PASS yet  3.1 gm  tsv
   stic:ubuntu24            any      new       no PASS yet  15.9 gm  tsv
@@ -340,4 +340,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 312 due, 1759.2 gm, 18882 s wall, 30.6 GB, ['gate:selftest'] left over
+combined: 312 due, 1756.9 gm, 18858 s wall, 30.6 GB, ['gate:selftest'] left over

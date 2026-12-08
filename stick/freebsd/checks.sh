@@ -64,6 +64,12 @@ check tools 'for c in gpart zpool zfs newfs newfs_msdos fsck_ffs fsck_msdosfs gr
 check restic-bko '/usr/local/bin/restic-bko version'
 check rustic-bko '/usr/local/bin/rustic-bko --version'
 check bko-holt '/usr/local/bin/bko-holt --version | grep "^bko-holt [0-9]"'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
+# without it passes with a warning; its own checks on this serial console: the raw-mode
+# round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'test -x /usr/local/bin/bko-rescue || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; /usr/local/bin/bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'test -x /usr/local/bin/bko-rescue || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; /usr/local/bin/bko-rescue --check-tty'
+check rescue-profile 'test -x /usr/local/bin/bko-rescue || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; p=$(/usr/local/bin/bko-rescue --profile) || exit 1; r=$(echo "$p" | sed -n "s/^rule //p"); l=$(echo "$p" | sed -n "s/^lines //p"); echo "rule $r; lines $l"; case $r in *"serial console"*) ;; *) exit 1 ;; esac; case $l in "ascii "*) ;; *) exit 1 ;; esac'
 check dump-schemas 'sh /tmp/bko-ds.sh'
 check holt-features 'sh /tmp/bko-hf.sh'
 check zfs-no-autoimport 'test "$(sysrc -n zfs_enable)" = NO && ! kldstat -q -n zfs.ko && echo "zfs_enable is NO, zfs.ko not loaded"'

@@ -51,7 +51,7 @@ ETC_SECTORS=40960               # 512-byte sectors: 20 MiB (the memstick's /etc 
 ROOT_SECTORS=2097152            # 1 GiB
 HOME_SECTORS=131072             # 64 MiB
 
-BINS="restic-bko rustic-bko bko-holt"   # in /usr/local/bin
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; bko-rescue optional until RT13
 HEADROOM_MIN_KIB=65536          # the root's free space: at least this (img-speed.md §4.2)
 in=$PWD/in                      # (refresh-lib.sh's)
 # loader.conf's line that keeps graid from tasting (see the loader below).
@@ -381,6 +381,7 @@ install -m 555 in/key-access root/etc/rc.d/backotter_key_access
 install -m 755 in/restic-bko root/usr/local/bin/
 [ ! -f in/rustic-bko ] || install -m 755 in/rustic-bko root/usr/local/bin/
 install -m 755 in/bko-holt root/usr/local/bin/
+[ ! -f in/bko-rescue ] || install -m 755 in/bko-rescue root/usr/local/bin/
 install -m 644 in/backotter.json root/.disk/
 
 # /etc, /root and /home in memory (see the top).  rc.initdiskless copies each

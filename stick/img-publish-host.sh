@@ -10,8 +10,8 @@
 # For each P: under a shared flock of IMAGES/.lock-P (refused while a build of P
 # runs; img-one.sh holds it), IMAGES/P/done.exit must be 0, and IMAGES/P/NAME is
 # hard-linked (or, across file systems, copied) into OUT/.SET.part/P/ and must
-# have SHA256, the image the Mac proved (C4); its provenance.json, bko-bin.sha256
-# and bko-holt.commit go along.  Then, under `cmp-run.sh --reserve 0 MEM`
+# have SHA256, the image the Mac proved (C4); its provenance.json, bko-bin.sha256,
+# bko-holt.commit and bko-rescue.commit (when there is one) go along.  Then, under `cmp-run.sh --reserve 0 MEM`
 # (BKO_PUBLISH_MEM, default 8 GiB; xz's memory limit is a GiB under it, which
 # lowers its thread count to fit), WEAR_TAG=publish:SET:P, it is compressed
 # there with xz -9 -T0; the .xz must decompress to SHA256 (C8), and
@@ -60,7 +60,7 @@ for e in "$@"; do
     [[ $(cat "$I/$p/done.exit" 2>/dev/null) == 0 ]] || fail "$p: $I/$p/done.exit is not 0"
     ln "$I/$p/$name" "$o/$name" 2>/dev/null || cp --reflink=auto "$I/$p/$name" "$o/$name" ||
         fail "$p: can't copy $I/$p/$name"
-    for f in provenance.json bko-bin.sha256 bko-holt.commit; do
+    for f in provenance.json bko-bin.sha256 bko-holt.commit bko-rescue.commit; do
         [[ ! -f $I/$p/$f ]] || cp "$I/$p/$f" "$o/$f" || fail "$p: can't copy $f"
     done
     exec 7>&-

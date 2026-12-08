@@ -7,6 +7,7 @@ mf image_id 'sed -n "s/.*\"image_id\": \"\([^\"]*\)\".*/\1/p" /.disk/backotter.j
 mf bin:restic-bko 'f=$(command -v restic-bko) && sha256 -q "$f"'
 mf bin:rustic-bko 'f=$(command -v rustic-bko) && sha256 -q "$f"'
 mf bin:bko-holt 'f=$(command -v bko-holt) && sha256 -q "$f"'
+mf bin:bko-rescue 'f=$(command -v bko-rescue) && sha256 -q "$f"'
 mf tool:fdisk 'f=$(command -v fdisk) && sha256 -q "$f"'
 mf tool:disklabel64 'f=$(command -v disklabel64) && sha256 -q "$f"'
 mf tool:gpt 'f=$(command -v gpt) && sha256 -q "$f"'

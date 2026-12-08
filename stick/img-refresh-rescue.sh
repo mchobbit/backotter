@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# img-refresh-rescue.sh COMMIT [PLATFORM...]: the bko-rescue the next images
+# are built with (docs/design/rescue-tui.md, "The set and the images", RT9).
+# Copies build-holt.sh's HOLT_CRATE=rescue builds, RESCUE_BUILD/PLATFORM/
+# bko-rescue (default /bkoscratch/rescue-build/bin, build-holt.sh's default
+# HOLT_OUT), to RESCUE_BIN/PLATFORM/bko-rescue (default BKO_WORK/rescue-bin)
+# by temp name and rename, and writes RESCUE_BIN/PLATFORM/COMMIT: COMMIT's 40
+# hex, the commit the binary was built from.  Nothing else writes that file.
+# Then it writes RESCUE_BIN/SHA256SUMS anew, by temp name and rename: a
+# "SHA256  PLATFORM/bko-rescue" line for every PLATFORM/bko-rescue there,
+# refreshed or not.  The old one goes before the first copy, so a refresh cut
+# short leaves none, not a wrong one; the set's directory is flocked while it
+# does, so two refreshes don't cross.  As img-refresh-holt.sh writes holt-bin.
+#
+# PLATFORMs default to all eight: linux, linux-arm64 (built natively on an
+# arm64 host, then copied into RESCUE_BUILD), freebsd, netbsd, openbsd,
+# dragonfly, illumos and haiku.  Every source is checked before anything is
+# written: there, against RESCUE_BUILD/SHA256SUMS when that has its line, and
+# its header test passed (build-holt.sh's PLATFORM/bko-rescue.abi.txt beside
+# it says "abi: ok" and no "abi: FAIL"; build-holt.sh exits 3 otherwise).
+# COMMIT goes before the new binary lands and comes back after it: a refresh
+# cut short leaves no COMMIT, and the image round's check (img_round.py's
+# rescue_check: holt-bin/P/COMMIT must be rescue-bin/P/COMMIT or an ancestor
+# of it) then refuses the platform.
+#
+# Staging: RESCUE_BIN names another directory (a staging set, say, while the
+# real one must not move).  Writing the real set (BKO_WORK/rescue-bin, under
+# any of its names) is refused while a build of the platform holds
+# images/.lock-PLATFORM, which this script then holds until it ends, and while
+# an image round holds this host (images/.round.lock, img-speed.md C10, D16; a
+# shared flock on it held to the end, so no round starts meanwhile), as
+# img-refresh-holt.sh does; a staging set takes neither lock (no build reads
+# it).  Refused too when T2_HOST_ROOT isn't the default and RESCUE_BIN is the
+# real set (a test writing to production's set), and when RESCUE_BUILD is
+# RESCUE_BIN itself.  Exit 0, 1 when a copy failed, 2 on bad usage or a
+# refusal.
+set -uo pipefail
+die() { echo "img-refresh-rescue: $*" >&2; exit 2; }
+ALL="linux linux-arm64 freebsd netbsd openbsd dragonfly illumos haiku"
+[[ $# -ge 1 ]] || die "usage: img-refresh-rescue.sh COMMIT [PLATFORM...]"
+COMMIT=$1; shift
+[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || die "COMMIT: 40 hex, not '$COMMIT'"
+W=${BKO_WORK:-/home/m/backotter-work}
+I=${BKO_IMG_DIR:-$W/images}
+SRC=${RESCUE_BUILD:-/bkoscratch/rescue-build/bin}
+DST=${RESCUE_BIN:-$W/rescue-bin}
+same_dir() { local a b; a=$(stat -Lc %d:%i -- "$1" 2>/dev/null) && b=$(stat -Lc %d:%i -- "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
+# is_dir A B: A and B are the same directory, by device and inode when A is there, else by path.
+is_dir() { if [[ -d $1 ]]; then same_dir "$1" "$2"; else [[ $(realpath -m -- "$1") == "$(realpath -m -- "$2")" ]]; fi; }
+# The real set: BKO_WORK's, or production's, by any name.
+real=no
+{ is_dir "$DST" "$W/rescue-bin" || is_dir "$DST" /home/m/backotter-work/rescue-bin; } && real=yes
+if [[ ${T2_HOST_ROOT:-/bkoscratch/test2} != /bkoscratch/test2 ]] && is_dir "$DST" /home/m/backotter-work/rescue-bin; then
+    die "T2_HOST_ROOT=$T2_HOST_ROOT is a test's, and $DST is the real set: set BKO_WORK or RESCUE_BIN to a world's"
+fi
+[[ -d $SRC ]] || die "no $SRC (RESCUE_BUILD: build-holt.sh's HOLT_CRATE=rescue output, PLATFORM/bko-rescue)"
+! same_dir "$SRC" "$DST" || die "RESCUE_BUILD and RESCUE_BIN are the same directory, $DST"
+[[ $# -gt 0 ]] || set -- $ALL
+if [[ $real == yes && -d $I ]]; then   # (C10: a round's lock, shared and held to the end of this script)
+    exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"
+    flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"
+fi
+for p; do
+    [[ " $ALL " == *" $p "* ]] || die "PLATFORM: one of $ALL, not '$p'"
+    f=$SRC/$p/bko-rescue
+    [[ -f $f ]] || die "no $f"
+    want=$(awk -v f="$p/bko-rescue" '{ n = $2; sub(/^\*/, "", n) } n == f { print $1; exit }' "$SRC/SHA256SUMS" 2>/dev/null)
+    if [[ -n $want ]]; then
+        got=$(sha256sum "$f" | cut -d' ' -f1)
+        [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
+    fi
+    a=$f.abi.txt
+    [[ -f $a ]] || die "no $a: its header test's output (build-holt.sh HOLT_CRATE=rescue writes it beside the binary)"
+    if grep -q '^abi: FAIL' "$a" || ! grep -q '^abi: ok' "$a"; then
+        die "$f's header test didn't pass ($a): $(grep -m 1 '^abi: FAIL' "$a" || echo 'no "abi: ok" line')"
+    fi
+    if [[ $real == yes && -d $I ]]; then   # (held to the end of this script: no build starts under the copy)
+        exec {lk}>>"$I/.lock-$p" || die "can't open $I/.lock-$p"
+        flock -n "$lk" || die "a build of $p is under way ($I/.lock-$p is held)"
+    fi
+done
+# The set's SHA256SUMS: held from here to the end (a second refresh waits), gone until rewritten.
+mkdir -p "$DST" && exec {sl}<"$DST" || die "can't open $DST"
+flock -w 300 "$sl" || die "another refresh holds $DST"
+rm -f "$DST/SHA256SUMS" || die "can't remove $DST/SHA256SUMS"
+ex=0
+for p; do
+    d=$DST/$p
+    if mkdir -p "$d" && cp "$SRC/$p/bko-rescue" "$d/.bko-rescue.tmp.$$" && chmod 755 "$d/.bko-rescue.tmp.$$" &&
+       echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" &&
+       mv -f "$d/.bko-rescue.tmp.$$" "$d/bko-rescue" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT"; then
+        echo "$p: bko-rescue $(sha256sum "$d/bko-rescue" | cut -c1-12), commit ${COMMIT:0:7}"
+    else
+        rm -f "$d/.bko-rescue.tmp.$$" "$d/.COMMIT.tmp.$$"
+        echo "img-refresh-rescue: $p: not refreshed" >&2; ex=1
+    fi
+done
+t=$DST/.SHA256SUMS.tmp.$$
+if (cd "$DST" && for q in $(printf '%s\n' $ALL | LC_ALL=C sort); do
+        [[ ! -f $q/bko-rescue ]] || sha256sum "$q/bko-rescue" || exit 1
+    done) >"$t" && (cd "$DST" && sha256sum -c --quiet --strict "${t##*/}") && mv -f "$t" "$DST/SHA256SUMS"; then
+    n=$(wc -l <"$DST/SHA256SUMS" | tr -d ' ')
+    if [[ $real == yes ]]; then echo "SHA256SUMS: $n platforms"; else echo "SHA256SUMS: $n platforms (a staging set, $DST)"; fi
+else
+    rm -f "$t"; echo "img-refresh-rescue: $DST/SHA256SUMS not written" >&2; ex=1
+fi
+exit "$ex"

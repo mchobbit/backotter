@@ -35,7 +35,7 @@ HEADS=256 SECTORS=63            # nrelease's geometry: 16128-sector cylinders
 CONFIG_SECTORS=524288           # marker.py's config.img, 256 MiB
 ROOM_MB=256                     # free space in the root file system
 console_dir=usr/local/lib/backotter
-BINS="restic-bko rustic-bko bko-holt"   # in /usr/local/bin
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; bko-rescue optional until RT13
 
 vns=
 mounts=
@@ -107,6 +107,7 @@ assemble() {
         die "the official image's slice 2 isn't where expected"
     used_kb=$(du -skx src | cut -f1)
     ours_kb=$(du -skL in/restic-bko in/rustic-bko in/bko-holt | awk '{ n += $1 } END { print n }')
+    [ ! -f in/bko-rescue ] || ours_kb=$((ours_kb + $(du -skL in/bko-rescue | cut -f1)))
     root_sectors=$(( ((used_kb + ours_kb) * 11 / 10 + (ROOM_MB + 2) * 1024) * 2 ))
     root_sectors=$(( (root_sectors + cyl - 1) / cyl * cyl ))
     config_start=$((root_start + root_sectors))
@@ -243,6 +244,7 @@ EOF
     install -m 755 ../in/restic-bko usr/local/bin/
     install -m 755 ../in/rustic-bko usr/local/bin/
     install -m 755 ../in/bko-holt usr/local/bin/
+    [ ! -f ../in/bko-rescue ] || install -m 755 ../in/bko-rescue usr/local/bin/
     install -m 444 ../in/backotter.json .disk/
 }
 

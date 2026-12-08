@@ -54,7 +54,9 @@
 #                   sshd_config.backotter (from stick/bsd/), BUILD_FILES,
 #                   restic-bko (unless RESTIC_REQUIRED=no and there is none)
 #                   and rustic-bko (if there is one for this platform, and
-#                   always with RUSTIC_REQUIRED=yes), bko-holt, and for
+#                   always with RUSTIC_REQUIRED=yes), bko-holt, bko-rescue
+#                   (if there is one for this platform: optional until
+#                   RT13), and for
 #                   assemble also backotter.json and config.img (marker.py's),
 #                   and refresh-lib.sh (from stick/bsd/), which room and
 #                   refresh source.  TEST=1 in its environment for --test
@@ -68,7 +70,11 @@
 # every image has, comes from $BKO_HOLT_BIN/PLATFORM/ (default
 # ~/backotter-work/holt-bin: a pinned set of holt/'s builds, as
 # testvm/holttest1d/build-holt.sh makes them, each PLATFORM/ with the COMMIT
-# it was built from, and SHA256SUMS).
+# it was built from, and SHA256SUMS).  bko-rescue comes from
+# $BKO_RESCUE_BIN/PLATFORM/ (default ~/backotter-work/rescue-bin, the same
+# shape, written only by stick/img-refresh-rescue.sh): optional until
+# docs/design/rescue-tui.md's RT13, so an image without it is built, with a
+# warning (as rustic-bko is where RUSTIC_REQUIRED=no).
 #
 # The builder (docs/design/img-speed.md C7): a snapshot builder's
 # vms/BUILD_VM/.vm-update.lock is held from before its VM boots until this
@@ -106,6 +112,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 WORK=${BKO_WORK:-$HOME/backotter-work}
 BKO_BIN=${BKO_BIN:-$WORK/bko-bin}
 BKO_HOLT_BIN=${BKO_HOLT_BIN:-$WORK/holt-bin}
+BKO_RESCUE_BIN=${BKO_RESCUE_BIN:-$WORK/rescue-bin}
 SSH_WAIT=600                    # seconds for the VM's sshd to come up
 die() { echo "make-img-bsd: $*" >&2; exit 1; }
 
@@ -243,6 +250,11 @@ else
     echo "make-img-bsd: no rustic-bko for $PLATFORM; the image will have restic-bko only" >&2
 fi
 cp "$BKO_HOLT_BIN/$PLATFORM/bko-holt" "$work/in/"
+if [[ -x $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]]; then
+    cp "$BKO_RESCUE_BIN/$PLATFORM/bko-rescue" "$work/in/"
+else
+    echo "make-img-bsd: warning: no $BKO_RESCUE_BIN/$PLATFORM/bko-rescue; the image will have no bko-rescue (optional until RT13)" >&2
+fi
 for m in "${MEDIA[@]}"; do ln -s "$media_dir/$m" "$work/in/${m##*/}"; done
 [[ -z $parent ]] || ln -s "$parent" "$work/in/parent.img"
 echo "Copying $(du -shL "$work/in" | cut -f1) into $BUILD_VM"
@@ -324,7 +336,7 @@ fi
 if has room; then
     ssh_vm "cd $rdir && sh in/build.sh room" >"$work/room" || die "build.sh room failed"
     python3 - "$work/room" "$work/room.json" "$( [[ -n $parent ]] && echo refresh || echo full)" \
-        "$work"/in/restic-bko "$work"/in/rustic-bko "$work/in/bko-holt" <<'PY' || die "the room check failed"
+        "$work"/in/restic-bko "$work"/in/rustic-bko "$work/in/bko-holt" "$work/in/bko-rescue" <<'PY' || die "the room check failed"
 import json, os, re, sys
 m = re.search(r"BKO-ROOM free_kib=(\d+) total_kib=(\d+) bins_kib=(\d+)", open(sys.argv[1]).read())
 assert m, "build.sh room gave no BKO-ROOM line"

@@ -27,7 +27,7 @@ _spec = importlib.util.spec_from_file_location("img_inputs", os.path.join(STICK,
 II = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(II)
 
-ENV_KEYS = ("BKO_WORK", "S", "BKO_BIN", "BKO_HOLT_BIN", "SL", "ISO", "BKO_DIGEST_CACHE", "BKO_IMG_HOST_TOOLS",
+ENV_KEYS = ("BKO_WORK", "S", "BKO_BIN", "BKO_HOLT_BIN", "BKO_RESCUE_BIN", "SL", "ISO", "BKO_DIGEST_CACHE", "BKO_IMG_HOST_TOOLS",
             "BKO_IMG_DIR", "T2_HOST_ROOT", "BKO_PLAN_BUILDER", "BKO_BUILDER_ID", "BKO_TREE_OUT")
 
 

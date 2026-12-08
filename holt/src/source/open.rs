@@ -1,0 +1,2779 @@
+//! `source open`: the internal disks opened layer by layer, read-only, and
+//! the installed system mounted under the altroot (stick-stacks.md section
+//! 1, as S1's scripts in testvm/realworld/stacks-spike/ did it on the
+//! guests).  Every step is recorded in the state file before it is taken;
+//! on any refusal `super::open` closes what was opened, last first.
+
+use super::close::{self, is_mounted};
+use super::host::{Host, Out};
+use super::parse::{self, Dev, norm_uuid};
+use super::state::{State, Step};
+use crate::json::{Obj, Value};
+use crate::sys::safe_dev_name;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// An md array being put together: its UUID, its members with their event
+/// counts, and the first member's `mdadm --examine --export`.
+type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
+
+/// What `source open` was asked.
+#[derive(Debug, Clone, Default)]
+pub struct Opts {
+    /// The internal disks as given: kernel names, /dev paths, /dev/disk/by-*
+    /// links or serials.
+    pub disks: Vec<String>,
+    /// --key-file NAME=FILE, in order.
+    pub keys: Vec<(String, String)>,
+    pub altroot: String,
+    pub allow_uncovered: bool,
+    pub state_path: String,
+    /// Our own mount points (btrfs top levels, the probe), under /run.
+    pub work: String,
+}
+
+/// Why open stopped: a code (holt-json.md, "bko-holt-source"), its line,
+/// and the device or volume it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub text: String,
+    pub dev: Option<String>,
+}
+
+pub type R<T> = Result<T, Refusal>;
+
+fn refuse<T>(code: &'static str, text: impl Into<String>) -> R<T> {
+    Err(Refusal {
+        code,
+        text: text.into(),
+        dev: None,
+    })
+}
+
+fn refuse_dev<T>(code: &'static str, dev: &str, text: impl Into<String>) -> R<T> {
+    Err(Refusal {
+        code,
+        text: text.into(),
+        dev: Some(dev.to_string()),
+    })
+}
+
+/// The filesystem types a root is looked for on, besides btrfs and ZFS.
+const ROOT_TYPES: &[&str] = &["ext2", "ext3", "ext4", "xfs"];
+
+/// Types that are a layer's member, not a filesystem: covered by opening
+/// the layer.
+const CONTAINERS: &[&str] = &[
+    "linux_raid_member",
+    "crypto_LUKS",
+    "LVM2_member",
+    "zfs_member",
+];
+
+/// fstab types never mounted from a device here.
+const NOT_MOUNTED: &[&str] = &[
+    "swap",
+    "tmpfs",
+    "proc",
+    "sysfs",
+    "devpts",
+    "devtmpfs",
+    "none",
+    "squashfs",
+    "efivarfs",
+    "debugfs",
+    "securityfs",
+    "cgroup",
+    "cgroup2",
+    "mqueue",
+    "hugetlbfs",
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "sshfs",
+    "fuse",
+    "overlay",
+    "ramfs",
+    "binfmt_misc",
+    "tracefs",
+    "configfs",
+    "pstore",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootAt {
+    Dev {
+        dev: String,
+        fstype: String,
+    },
+    Btrfs {
+        dev: String,
+        uuid: String,
+        id: u64,
+        path: String,
+    },
+    Zfs {
+        dataset: String,
+        legacy: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub at: RootAt,
+    /// `ABRoot`'s present root's label (`vos-a` or `vos-b`).
+    pub abroot: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BtrfsFs {
+    uuid: String,
+    members: Vec<String>,
+    top: Option<String>,
+    subvols: Vec<parse::Subvol>,
+}
+
+#[derive(Debug, Clone)]
+struct MdOpen {
+    dev: String,
+    uuid: String,
+}
+
+#[derive(Debug, Clone)]
+struct LuksOpen {
+    name: String,
+    uuid: String,
+}
+
+pub struct Opener<'a> {
+    h: &'a dyn Host,
+    o: &'a Opts,
+    pub state: State,
+    /// The internal disks' kernel names.
+    pub disks: Vec<String>,
+    pub disk_info: Vec<Value>,
+    devs: Vec<Dev>,
+    done: Vec<String>,
+    md_open: Vec<MdOpen>,
+    luks_open: Vec<LuksOpen>,
+    pools: Vec<String>,
+    btrfs: Vec<BtrfsFs>,
+    names_md: BTreeMap<String, String>,
+    names_luks: BTreeMap<String, String>,
+    last_key: Option<usize>,
+    pub opened: Vec<Value>,
+    pub degraded: Vec<Value>,
+    pub unmounted: Vec<Value>,
+    pub notes: Vec<String>,
+    pub mounts: Vec<Value>,
+    pub root: Option<Value>,
+    /// Whether this open made the state file (else it closes nothing).
+    pub created: bool,
+}
+
+impl<'a> Opener<'a> {
+    pub fn new(h: &'a dyn Host, o: &'a Opts) -> Self {
+        Self {
+            h,
+            o,
+            state: State {
+                path: o.state_path.clone(),
+                altroot: o.altroot.clone(),
+                steps: Vec::new(),
+            },
+            disks: Vec::new(),
+            disk_info: Vec::new(),
+            devs: Vec::new(),
+            done: Vec::new(),
+            md_open: Vec::new(),
+            luks_open: Vec::new(),
+            pools: Vec::new(),
+            btrfs: Vec::new(),
+            names_md: BTreeMap::new(),
+            names_luks: BTreeMap::new(),
+            last_key: None,
+            opened: Vec::new(),
+            degraded: Vec::new(),
+            unmounted: Vec::new(),
+            notes: Vec::new(),
+            mounts: Vec::new(),
+            root: None,
+            created: false,
+        }
+    }
+
+    fn note(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        self.h.log(&format!("note: {s}"));
+        self.notes.push(s);
+    }
+
+    /// The whole open.
+    ///
+    /// # Errors
+    ///
+    /// The refusal that stopped it; the caller closes what `state` holds.
+    pub fn run(&mut self) -> R<()> {
+        self.check_keys()?;
+        self.start()?;
+        self.created = true;
+        self.guard()?;
+        self.open_layers()?;
+        let mut root = self.find_root()?;
+        self.mount_root(&root)?;
+        if self.read_names() {
+            self.note("names differ from the installed system's: closing and opening again under its names");
+            self.reopen()?;
+            root = self.find_root()?;
+            self.mount_root(&root)?;
+            if self.read_names() {
+                return refuse(
+                    "names_differ",
+                    "after opening again under the installed system's names, they still differ",
+                );
+            }
+        }
+        self.mount_rest(&root)?;
+        self.subvolumes_and_tops()?;
+        self.coverage()?;
+        self.final_checks()
+    }
+
+    // ---- steps -------------------------------------------------------------
+
+    fn save(&self) -> R<()> {
+        self.state.save(self.h, false).map_err(|e| Refusal {
+            code: "state_unwritable",
+            text: format!("the state file can't be written: {e}"),
+            dev: None,
+        })
+    }
+
+    fn record(&mut self, s: Step) -> R<()> {
+        self.state.steps.push(s);
+        self.save()
+    }
+
+    fn unrecord(&mut self, s: &Step) {
+        if let Some(i) = self.state.steps.iter().rposition(|x| x == s) {
+            self.state.steps.remove(i);
+        }
+        let _ = self.state.save(self.h, false);
+    }
+
+    /// STEP recorded, then ARGV run; when it fails, whatever it left is
+    /// undone and the record dropped, and its output given back.
+    #[allow(clippy::needless_pass_by_value)]
+    fn act(&mut self, step: Step, argv: &[&str]) -> R<Result<Out, Out>> {
+        self.record(step.clone())?;
+        let out = self.h.run(argv);
+        if out.ok() {
+            return Ok(Ok(out));
+        }
+        let _ = close::undo(self.h, &step);
+        self.unrecord(&step);
+        Ok(Err(out))
+    }
+
+    fn cmd(&self, argv: &[&str]) -> Out {
+        self.h.run(argv)
+    }
+
+    /// ARGV's output; a refusal CODE naming it when it fails.
+    fn must(&self, code: &'static str, argv: &[&str]) -> R<String> {
+        let o = self.h.run(argv);
+        if o.ok() {
+            Ok(o.stdout)
+        } else {
+            refuse(
+                code,
+                format!("{} failed: {}", super::shell_words(argv), o.why()),
+            )
+        }
+    }
+
+    fn settle(&self) {
+        let _ = self.h.run(&["udevadm", "settle", "--timeout=60"]);
+    }
+
+    fn lsblk_argv(paths: &[String]) -> Vec<String> {
+        let mut v: Vec<String> = ["lsblk", "-J", "-p", "-o", parse::LSBLK_COLUMNS]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        v.extend(paths.iter().cloned());
+        v
+    }
+
+    fn lsblk(&self, paths: &[String]) -> R<Vec<Dev>> {
+        let argv = Self::lsblk_argv(paths);
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let out = self.must("command_failed", &a)?;
+        parse::lsblk(&out).ok_or_else(|| Refusal {
+            code: "command_failed",
+            text: "lsblk's JSON can't be read".into(),
+            dev: None,
+        })
+    }
+
+    fn refresh(&mut self) -> R<()> {
+        self.settle();
+        let paths: Vec<String> = self.disks.iter().map(|k| format!("/dev/{k}")).collect();
+        self.devs = self.lsblk(&paths)?;
+        Ok(())
+    }
+
+    fn dev(&self, name: &str) -> Option<&Dev> {
+        self.devs.iter().find(|d| d.name == name)
+    }
+
+    // ---- keys --------------------------------------------------------------
+
+    fn check_keys(&self) -> R<()> {
+        for (name, file) in &self.o.keys {
+            if let Some(why) = self.h.key_problem(file) {
+                return refuse(
+                    "key_file_unsafe",
+                    format!("--key-file {name}=...: {file} {why}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The key files to try, in order: those whose NAME is one of NAMES,
+    /// then the last one that opened something, then the rest (so one
+    /// passphrase everywhere needs one file).
+    fn key_order(&self, names: &[String]) -> Vec<usize> {
+        let mut v: Vec<usize> = Vec::new();
+        for (i, (n, _)) in self.o.keys.iter().enumerate() {
+            if names.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+                v.push(i);
+            }
+        }
+        if let Some(l) = self.last_key {
+            if !v.contains(&l) {
+                v.push(l);
+            }
+        }
+        for i in 0..self.o.keys.len() {
+            if !v.contains(&i) {
+                v.push(i);
+            }
+        }
+        v
+    }
+
+    // ---- the disks ---------------------------------------------------------
+
+    fn subtree<'d>(devs: &'d [Dev], name: &str) -> Vec<&'d Dev> {
+        let mut out: Vec<&Dev> = Vec::new();
+        let mut todo = vec![name.to_string()];
+        while let Some(n) = todo.pop() {
+            if out.iter().any(|d| d.name == n) {
+                continue;
+            }
+            if let Some(d) = devs.iter().find(|d| d.name == n) {
+                todo.extend(d.children.iter().cloned());
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    fn serials(&self, d: &Dev) -> Vec<String> {
+        let mut v = vec![d.serial.clone()];
+        for p in [
+            format!("/sys/block/{}/serial", d.kname),
+            format!("/sys/block/{}/device/serial", d.kname),
+        ] {
+            if let Some(s) = self.h.read(&p) {
+                v.push(s.trim().to_string());
+            }
+        }
+        v.retain(|s| !s.is_empty());
+        v
+    }
+
+    fn resolve_disk(&self, all: &[Dev], spec: &str) -> R<String> {
+        let real = if spec.starts_with('/') {
+            self.h.realpath(spec)
+        } else {
+            None
+        };
+        let hit = |d: &&Dev| {
+            d.kname == spec
+                || d.name == spec
+                || real
+                    .as_deref()
+                    .is_some_and(|r| r == d.name || r == format!("/dev/{}", d.kname))
+        };
+        if let Some(d) = all.iter().find(hit) {
+            if d.ty != "disk" {
+                return refuse_dev(
+                    "not_a_disk",
+                    &d.name,
+                    format!("{spec} is {} ({}), not a whole disk", d.name, d.ty),
+                );
+            }
+            return Ok(d.kname.clone());
+        }
+        let by_serial: Vec<&Dev> = all
+            .iter()
+            .filter(|d| d.ty == "disk" && self.serials(d).iter().any(|s| s == spec))
+            .collect();
+        match by_serial.as_slice() {
+            [d] => Ok(d.kname.clone()),
+            [] => refuse(
+                "no_such_disk",
+                format!(
+                    "no disk here is {spec} (a kernel name, /dev path, /dev/disk/by-* link or serial)"
+                ),
+            ),
+            _ => refuse(
+                "no_such_disk",
+                format!("serial {spec} is two disks' here: give their kernel names"),
+            ),
+        }
+    }
+
+    /// The disks resolved and checked (never the stick's, nothing of them
+    /// open or mounted), the state file made.
+    fn start(&mut self) -> R<()> {
+        if self.o.disks.is_empty() {
+            return refuse("no_such_disk", "no internal disk given (--disk)");
+        }
+        let all = self.lsblk(&[])?;
+        for spec in &self.o.disks {
+            let k = self.resolve_disk(&all, spec)?;
+            if !self.disks.contains(&k) {
+                self.disks.push(k);
+            }
+        }
+        for k in &self.disks {
+            let name = format!("/dev/{k}");
+            let tree = Self::subtree(&all, &name);
+            if let Some(d) = tree.iter().find(|d| d.label == "BACKOTTER") {
+                return refuse_dev(
+                    "is_stick",
+                    &name,
+                    format!(
+                        "{name} holds {} (label BACKOTTER): it is the rescue stick, never an internal disk",
+                        d.name
+                    ),
+                );
+            }
+            if let Some(d) = tree.iter().find(|d| !d.mountpoints.is_empty()) {
+                return refuse_dev(
+                    "in_use",
+                    &name,
+                    format!(
+                        "{} is in use here ({}): {name} isn't an internal disk of an offline machine (the stick's own?)",
+                        d.name,
+                        d.mountpoints.join(", ")
+                    ),
+                );
+            }
+            if let Some(d) = tree.iter().find(|d| d.ty != "disk" && d.ty != "part") {
+                return refuse_dev(
+                    "in_use",
+                    &name,
+                    format!(
+                        "{} ({}) is open on {name} already: close it first (bko-holt source close, or by hand)",
+                        d.name, d.ty
+                    ),
+                );
+            }
+            let d = tree[0];
+            self.disk_info.push(
+                Obj::new()
+                    .set("name", k.as_str())
+                    .set("dev", name.as_str())
+                    .set("serial", self.serials(d).first().cloned())
+                    .build(),
+            );
+        }
+        for dir in [&self.o.work, &self.o.altroot] {
+            self.h.mkdir(dir).map_err(|e| Refusal {
+                code: "state_unwritable",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+        }
+        if !self.h.is_real_dir(&self.o.altroot) {
+            return refuse(
+                "altroot_unsafe",
+                format!("{} isn't a directory", self.o.altroot),
+            );
+        }
+        if is_mounted(self.h, &self.o.altroot) {
+            return refuse(
+                "altroot_unsafe",
+                format!("{} is a mount point already", self.o.altroot),
+            );
+        }
+        self.state.save(self.h, true).map_err(|e| Refusal {
+            code: "already_open",
+            text: format!("{e}: a source is open already (bko-holt source close), or its state file is left over"),
+            dev: None,
+        })
+    }
+
+    /// `blockdev --setro` on each disk, before anything reads it with a
+    /// tool that might write (S1: libcryptsetup writes a repaired LUKS2
+    /// header back even on `open --readonly`).
+    fn guard(&mut self) -> R<()> {
+        self.refresh()?;
+        for k in self.disks.clone() {
+            let dev = format!("/dev/{k}");
+            if self.dev(&dev).is_some_and(|d| d.ro) {
+                self.note(format!("{dev} was read-only already: left so"));
+                continue;
+            }
+            if let Err(o) = self.act(
+                Step::SetRo { dev: dev.clone() },
+                &["blockdev", "--setro", &dev],
+            )? {
+                return refuse_dev(
+                    "guard_failed",
+                    &dev,
+                    format!("blockdev --setro {dev}: {}", o.why()),
+                );
+            }
+            let ro = self.cmd(&["blockdev", "--getro", &dev]);
+            if ro.stdout.trim() != "1" {
+                return refuse_dev(
+                    "guard_failed",
+                    &dev,
+                    format!("{dev} isn't read-only after blockdev --setro"),
+                );
+            }
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "set_ro")
+                    .set("dev", dev.as_str())
+                    .build(),
+            );
+        }
+        Ok(())
+    }
+
+    // ---- the layers --------------------------------------------------------
+
+    fn open_layers(&mut self) -> R<()> {
+        self.refresh()?;
+        for _ in 0..4 {
+            let n = self.state.steps.len();
+            self.md_layer()?;
+            self.refresh()?;
+            self.luks_layer()?;
+            self.refresh()?;
+            self.lvm_layer()?;
+            self.refresh()?;
+            if self.state.steps.len() == n {
+                break;
+            }
+        }
+        self.zfs_layer()?;
+        self.refresh()?;
+        self.btrfs_layer()?;
+        self.d3()
+    }
+
+    /// Everything but the guards undone, for the second pass.
+    fn reopen(&mut self) -> R<()> {
+        let c = close::close_steps(self.h, &mut self.state, true);
+        if let Some((w, e)) = c.problems.first() {
+            return refuse("close_failed", format!("{w}: {e}"));
+        }
+        self.done.clear();
+        self.md_open.clear();
+        self.luks_open.clear();
+        self.pools.clear();
+        self.btrfs.clear();
+        self.degraded.clear();
+        self.unmounted.clear();
+        self.mounts.clear();
+        self.opened.retain(|v| v.get_str("kind") == Some("set_ro"));
+        self.open_layers()
+    }
+
+    // md -------------------------------------------------------------------
+
+    fn md_dev(&self, uuid: &str, md_name: &str, taken: &[String]) -> String {
+        if let Some(n) = self.names_md.get(uuid) {
+            return n.clone();
+        }
+        let short = md_name.rsplit(':').next().unwrap_or("");
+        let want = format!("/dev/md/{short}");
+        if !short.is_empty() && safe_dev_name(short) && !taken.contains(&want) {
+            return want;
+        }
+        format!("/dev/md/bko-{}", uuid.get(..8).unwrap_or(uuid))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn md_layer(&mut self) -> R<()> {
+        // UUID -> (members with their event counts, the export of the first).
+        let mut groups: Vec<MdGroup> = Vec::new();
+        let cands: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|d| d.fstype == "linux_raid_member" && d.children.is_empty())
+            .filter(|d| !self.done.contains(&d.name))
+            .map(|d| d.name.clone())
+            .collect();
+        for m in cands {
+            let ex = parse::export(
+                &self.must("md_unreadable", &["mdadm", "--examine", "--export", &m])?,
+            );
+            let Some(uuid) = ex.get("MD_UUID").map(|u| norm_uuid(u)) else {
+                self.note(format!(
+                    "{m} says linux_raid_member, but mdadm finds no superblock: left alone"
+                ));
+                self.done.push(m);
+                continue;
+            };
+            let events: u64 = match ex
+                .get("MD_EVENTS")
+                .and_then(|e| e.rsplit('.').next()?.parse().ok())
+            {
+                Some(e) => e,
+                None => parse::examine_events(&self.cmd(&["mdadm", "--examine", &m]).stdout)
+                    .unwrap_or(0),
+            };
+            match groups.iter_mut().find(|g| g.0 == uuid) {
+                Some(g) => g.1.push((m, events)),
+                None => groups.push((uuid, vec![(m, events)], ex)),
+            }
+        }
+        for (uuid, members, ex) in groups {
+            let level = ex.get("MD_LEVEL").cloned().unwrap_or_default();
+            let mdname = ex.get("MD_NAME").cloned().unwrap_or_default();
+            let names: Vec<String> = members.iter().map(|m| m.0.clone()).collect();
+            if level == "container"
+                || ex
+                    .get("MD_METADATA")
+                    .is_some_and(|m| m == "imsm" || m == "ddf")
+            {
+                return refuse_dev(
+                    "md_unhandled",
+                    &names.join(" "),
+                    format!(
+                        "md {mdname} ({uuid}) is an IMSM or DDF container, which this doesn't open yet"
+                    ),
+                );
+            }
+            let ndev: usize = ex
+                .get("MD_DEVICES")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let max = members.iter().map(|m| m.1).max().unwrap_or(0);
+            let (good, stale): (Vec<_>, Vec<_>) = members.iter().partition(|m| m.1 == max);
+            let good: Vec<String> = good.iter().map(|m| m.0.clone()).collect();
+            let stale: Vec<String> = stale
+                .iter()
+                .map(|m| format!("{} (events {} < {max})", m.0, m.1))
+                .collect();
+            let taken: Vec<String> = self.md_open.iter().map(|m| m.dev.clone()).collect();
+            let dev = self.md_dev(&uuid, &mdname, &taken);
+            let short = good.len() < ndev;
+            let uuid_arg = format!("--uuid={}", ex.get("MD_UUID").cloned().unwrap_or_default());
+            let mut argv: Vec<&str> = vec!["mdadm", "--assemble", "--readonly", "--config=none"];
+            if short {
+                argv.push("--run");
+            }
+            argv.push(&dev);
+            argv.push(&uuid_arg);
+            argv.extend(good.iter().map(String::as_str));
+            if let Err(o) = self.act(Step::Md { dev: dev.clone() }, &argv)? {
+                return refuse_dev(
+                    "needs_force",
+                    &names.join(" "),
+                    format!(
+                        "md {mdname} ({level}, UUID {uuid}) won't start read-only from {} without --force, which is never used: {}",
+                        good.join(" "),
+                        o.why()
+                    ),
+                );
+            }
+            for m in &names {
+                self.done.push(m.clone());
+            }
+            let kname = self
+                .h
+                .realpath(&dev)
+                .and_then(|r| r.rsplit('/').next().map(str::to_string))
+                .unwrap_or_default();
+            let st = self
+                .h
+                .read(&format!("/sys/block/{kname}/md/array_state"))
+                .unwrap_or_default();
+            if st.trim() != "readonly" {
+                return refuse_dev(
+                    "not_read_only",
+                    &dev,
+                    format!("md {dev} came up {:?}, not readonly", st.trim()),
+                );
+            }
+            self.md_open.push(MdOpen {
+                dev: dev.clone(),
+                uuid: uuid.clone(),
+            });
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "md")
+                    .set("dev", dev.as_str())
+                    .set("uuid", uuid.as_str())
+                    .set("level", level.as_str())
+                    .set("members", good.clone())
+                    .set("raid_devices", ndev)
+                    .build(),
+            );
+            if short || !stale.is_empty() {
+                self.degraded.push(
+                    Obj::new()
+                        .set("kind", "md")
+                        .set("name", dev.as_str())
+                        .set("uuid", uuid.as_str())
+                        .set("level", level.as_str())
+                        .set("raid_devices", ndev)
+                        .set("present", good.clone())
+                        .set("missing", ndev.saturating_sub(good.len()))
+                        .set("stale", stale.clone())
+                        .build(),
+                );
+                self.note(format!(
+                    "md {dev} is degraded: {} of {ndev} members ({}), assembled read-only from those (D2){}",
+                    good.len(),
+                    good.join(" "),
+                    if stale.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; stale members left out: {}", stale.join(", "))
+                    }
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // LUKS -----------------------------------------------------------------
+
+    /// D5: a volume with no keyslot a passphrase or key file opens.
+    fn d5(&mut self, dev: &str, fsver: &str) -> R<()> {
+        let json = if fsver == "1" {
+            None
+        } else {
+            let o = self.cmd(&["cryptsetup", "luksDump", "--dump-json-metadata", dev]);
+            if o.ok() {
+                parse::luks2_keyslots(&o.stdout)
+            } else {
+                None
+            }
+        };
+        if let Some(k) = json {
+            if k.typable.is_empty() {
+                let m: Vec<String> = k
+                    .machine
+                    .iter()
+                    .map(|(s, t)| format!("{s} ({})", t.join(", ")))
+                    .collect();
+                return refuse_dev(
+                    "luks_machine_only",
+                    dev,
+                    format!(
+                        "{dev} opens only with a machine's key (keyslots {}): no passphrase or key file opens it; add a passphrase or recovery keyslot on the installed system first (D5)",
+                        if m.is_empty() {
+                            "none".into()
+                        } else {
+                            m.join(", ")
+                        }
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        let text = self.must("luks_unreadable", &["cryptsetup", "luksDump", dev])?;
+        let (slots, payload) = parse::luks1_dump(&text);
+        let len = usize::try_from(payload.unwrap_or(4096).saturating_mul(512))
+            .unwrap_or(usize::MAX)
+            .min(16 << 20);
+        let clevis = self
+            .h
+            .read_dev(dev, len)
+            .and_then(|b| parse::luksmeta_clevis(&b))
+            .unwrap_or_default();
+        let typable: Vec<&String> = slots.iter().filter(|s| !clevis.contains(s)).collect();
+        if typable.is_empty() {
+            return refuse_dev(
+                "luks_machine_only",
+                dev,
+                format!(
+                    "{dev} (LUKS1) has no keyslot a passphrase opens (enabled: {}; clevis holds: {}): add a passphrase keyslot on the installed system first (D5)",
+                    if slots.is_empty() {
+                        "none".into()
+                    } else {
+                        slots.join(" ")
+                    },
+                    if clevis.is_empty() {
+                        "none".into()
+                    } else {
+                        clevis.join(" ")
+                    }
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// DEV opened read-only as NAME with the first key file that opens it.
+    fn luks_open(&mut self, dev: &str, name: &str, names: &[String]) -> R<String> {
+        if self.o.keys.is_empty() {
+            return refuse_dev(
+                "no_key",
+                dev,
+                format!("{dev} is LUKS and needs a key: give --key-file NAME=FILE"),
+            );
+        }
+        if !safe_dev_name(name) {
+            return refuse_dev(
+                "name_unsafe",
+                dev,
+                format!("{name:?} can't be a mapping's name"),
+            );
+        }
+        let step = Step::Luks {
+            name: name.to_string(),
+        };
+        self.record(step.clone())?;
+        let mut why = String::new();
+        let mut opened = None;
+        for i in self.key_order(names) {
+            let (kn, file) = &self.o.keys[i];
+            let o = self.cmd(&[
+                "cryptsetup",
+                "open",
+                "--readonly",
+                "--key-file",
+                file,
+                dev,
+                name,
+            ]);
+            if o.ok() {
+                opened = Some((i, kn.clone()));
+                break;
+            }
+            why = o.why();
+        }
+        let Some((i, kn)) = opened else {
+            let _ = close::undo(self.h, &step);
+            self.unrecord(&step);
+            return refuse_dev(
+                "no_key",
+                dev,
+                format!("no key file given opens {dev} (the last try: {why})"),
+            );
+        };
+        self.last_key = Some(i);
+        let ro = self.cmd(&["blockdev", "--getro", &format!("/dev/mapper/{name}")]);
+        if ro.stdout.trim() != "1" {
+            return refuse_dev(
+                "not_read_only",
+                dev,
+                format!("/dev/mapper/{name} isn't read-only"),
+            );
+        }
+        Ok(kn)
+    }
+
+    fn luks_layer(&mut self) -> R<()> {
+        let cands: Vec<Dev> = self
+            .devs
+            .iter()
+            .filter(|d| d.fstype == "crypto_LUKS" && d.children.is_empty())
+            .filter(|d| !self.done.contains(&d.name))
+            .cloned()
+            .collect();
+        for d in cands {
+            let uuid = if d.uuid.is_empty() {
+                self.must("luks_unreadable", &["cryptsetup", "luksUUID", &d.name])?
+                    .trim()
+                    .to_string()
+            } else {
+                d.uuid.clone()
+            };
+            self.d5(&d.name, &d.fsver)?;
+            let name = self
+                .names_luks
+                .get(&norm_uuid(&uuid))
+                .cloned()
+                .unwrap_or_else(|| format!("luks-{uuid}"));
+            let names = vec![
+                uuid.clone(),
+                format!("luks-{uuid}"),
+                name.clone(),
+                d.kname.clone(),
+                d.name.clone(),
+            ];
+            let key = self.luks_open(&d.name, &name, &names)?;
+            self.done.push(d.name.clone());
+            self.luks_open.push(LuksOpen {
+                name: name.clone(),
+                uuid: norm_uuid(&uuid),
+            });
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "luks")
+                    .set("name", name.as_str())
+                    .set("dev", d.name.as_str())
+                    .set("uuid", uuid.as_str())
+                    .set("version", (!d.fsver.is_empty()).then(|| d.fsver.clone()))
+                    .set("key", key)
+                    .build(),
+            );
+        }
+        Ok(())
+    }
+
+    // LVM ------------------------------------------------------------------
+
+    fn lvm_base(pvs: &[String]) -> String {
+        let accept = pvs.iter().fold(String::new(), |mut s, p| {
+            let _ = write!(s, "\"a|{}|\", ", parse::regex_exact(p));
+            s
+        });
+        format!(
+            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" }} global {{ metadata_read_only=1 use_lvmlockd=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
+        )
+    }
+
+    fn lvm_cfg(base: &str, ro: &[String]) -> String {
+        if ro.is_empty() {
+            format!("{base} activation {{ monitoring=0 }}")
+        } else {
+            let l: Vec<String> = ro.iter().map(|x| format!("\"{x}\"")).collect();
+            format!(
+                "{base} activation {{ monitoring=0 read_only_volume_list=[ {} ] }}",
+                l.join(", ")
+            )
+        }
+    }
+
+    fn lvm(&self, cfg: &str, args: &[&str]) -> Out {
+        let mut argv: Vec<&str> = vec![args[0], "--devicesfile", "", "--config", cfg];
+        argv.extend(&args[1..]);
+        self.cmd(&argv)
+    }
+
+    fn lvm_must(&self, cfg: &str, args: &[&str]) -> R<String> {
+        let o = self.lvm(cfg, args);
+        if o.ok() {
+            Ok(o.stdout)
+        } else {
+            refuse(
+                "lvm_failed",
+                format!("{} failed: {}", args.join(" "), o.why()),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lvm_layer(&mut self) -> R<()> {
+        let pvs: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|d| d.fstype == "LVM2_member" && d.children.is_empty())
+            .filter(|d| !self.done.contains(&d.name))
+            .map(|d| d.name.clone())
+            .collect();
+        if pvs.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = pvs.iter().find(|p| p.contains(['"', '|'])) {
+            return refuse_dev("name_unsafe", p, format!("{p} can't go in an LVM filter"));
+        }
+        self.done.extend(pvs.iter().cloned());
+        let base = Self::lvm_base(&pvs);
+        let q = Self::lvm_cfg(&base, &[]);
+        let vgs = parse::lvm_report(
+            &self.lvm_must(
+                &q,
+                &[
+                    "vgs",
+                    "--reportformat",
+                    "json",
+                    "-o",
+                    "vg_name,vg_uuid,vg_attr",
+                ],
+            )?,
+            "vg",
+        )
+        .unwrap_or_default();
+        let lvs = parse::lvm_report(
+            &self.lvm_must(
+                &q,
+                &[
+                    "lvs",
+                    "-a",
+                    "--reportformat",
+                    "json",
+                    "--units",
+                    "s",
+                    "--nosuffix",
+                    "-o",
+                    "vg_name,lv_name,segtype,lv_attr,lv_uuid,pool_lv,thin_id,lv_size,chunk_size,lv_health_status",
+                ],
+            )?,
+            "lv",
+        )
+        .unwrap_or_default();
+        for vg in &vgs {
+            let name = vg.get("vg_name").cloned().unwrap_or_default();
+            if !crate::sys::safe_lvm_name(&name) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &name,
+                    format!("VG {name:?} isn't a name LVM makes"),
+                );
+            }
+            if vg.get("vg_attr").and_then(|a| a.chars().nth(3)) == Some('p') {
+                return refuse_dev(
+                    "vg_partial",
+                    &name,
+                    format!(
+                        "VG {name} is missing a PV: a degraded VG isn't opened yet (still open after S1)"
+                    ),
+                );
+            }
+            let vguuid = vg
+                .get("vg_uuid")
+                .cloned()
+                .unwrap_or_default()
+                .replace('-', "");
+            let mine: Vec<&BTreeMap<String, String>> = lvs
+                .iter()
+                .filter(|l| l.get("vg_name") == Some(&name))
+                .collect();
+            let field =
+                |l: &BTreeMap<String, String>, k: &str| l.get(k).cloned().unwrap_or_default();
+            let visible: Vec<&&BTreeMap<String, String>> = mine
+                .iter()
+                .filter(|l| !field(l, "lv_name").starts_with('['))
+                .collect();
+            let mut plain = Vec::new();
+            let mut pools = Vec::new();
+            let mut thins = Vec::new();
+            for l in &visible {
+                let lv = field(l, "lv_name");
+                if !crate::sys::safe_lvm_name(&lv) {
+                    return refuse_dev(
+                        "name_unsafe",
+                        &lv,
+                        format!("LV {name}/{lv:?} isn't a name LVM makes"),
+                    );
+                }
+                match field(l, "segtype").as_str() {
+                    "thin-pool" => pools.push(**l),
+                    "thin" => thins.push(**l),
+                    _ => plain.push(lv),
+                }
+            }
+            for p in &pools {
+                let attr = field(p, "lv_attr");
+                let health = field(p, "lv_health_status");
+                if matches!(attr.chars().nth(8), Some('F' | 'D'))
+                    || ["needs_check", "failed", "out_of_data"]
+                        .iter()
+                        .any(|h| health.contains(h))
+                {
+                    return refuse_dev(
+                        "thin_pool_unhealthy",
+                        &format!("{name}/{}", field(p, "lv_name")),
+                        format!(
+                            "thin pool {name}/{} needs repair (attr {attr}, health {health:?}): it isn't opened",
+                            field(p, "lv_name")
+                        ),
+                    );
+                }
+            }
+            let ro: Vec<String> = plain.iter().map(|lv| format!("{name}/{lv}")).collect();
+            let cfg = Self::lvm_cfg(&base, &ro);
+            self.record(Step::Vg {
+                vg: name.clone(),
+                config: cfg.clone(),
+            })?;
+            if pools.is_empty() {
+                if !ro.is_empty() {
+                    self.lvm_must(
+                        &cfg,
+                        &[
+                            "vgchange",
+                            "-ay",
+                            "--ignoremonitoring",
+                            "--poll",
+                            "n",
+                            &name,
+                        ],
+                    )?;
+                }
+            } else {
+                for lv in &ro {
+                    self.lvm_must(&cfg, &["lvchange", "-ay", "--ignoremonitoring", lv])?;
+                }
+                self.thin_pools(&name, &vguuid, &base, &pools, &thins)?;
+            }
+            let mut check: Vec<String> = plain.iter().map(|lv| parse::dm_name(&name, lv)).collect();
+            check.extend(
+                thins
+                    .iter()
+                    .map(|t| parse::dm_name(&name, &field(t, "lv_name"))),
+            );
+            for dm in &check {
+                let p = format!("/dev/mapper/{dm}");
+                if !self.h.lexists(&p) {
+                    self.note(format!("{p}: not activated (an LV LVM skips?)"));
+                    continue;
+                }
+                if self.cmd(&["blockdev", "--getro", &p]).stdout.trim() != "1" {
+                    return refuse_dev("not_read_only", &p, format!("{p} came up writable"));
+                }
+            }
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "vg")
+                    .set("vg", name.as_str())
+                    .set("lvs", plain.clone())
+                    .set(
+                        "thin_pools",
+                        pools
+                            .iter()
+                            .map(|p| field(p, "lv_name"))
+                            .collect::<Vec<_>>(),
+                    )
+                    .set(
+                        "thin_lvs",
+                        thins
+                            .iter()
+                            .map(|p| field(p, "lv_name"))
+                            .collect::<Vec<_>>(),
+                    )
+                    .build(),
+            );
+        }
+        Ok(())
+    }
+
+    /// S1's THIN=dm: each pool's `_tmeta` and `_tdata` activated as
+    /// components (LVM makes them read-only), a thin-pool table with the
+    /// `read_only` feature over them and a read-only `thin` table per thin
+    /// LV, by dmsetup, with LVM's own names and UUIDs.  The kernel refuses
+    /// a thin pool in `read_only_volume_list` (EINVAL).
+    fn thin_pools(
+        &mut self,
+        vg: &str,
+        vguuid: &str,
+        base: &str,
+        pools: &[&BTreeMap<String, String>],
+        thins: &[&BTreeMap<String, String>],
+    ) -> R<()> {
+        let q = Self::lvm_cfg(base, &[]);
+        let field = |l: &BTreeMap<String, String>, k: &str| l.get(k).cloned().unwrap_or_default();
+        for p in pools {
+            let pool = field(p, "lv_name");
+            for part in ["_tmeta", "_tdata"] {
+                self.lvm_must(
+                    &q,
+                    &[
+                        "lvchange",
+                        "-ay",
+                        "-y",
+                        "--ignoremonitoring",
+                        &format!("{vg}/{pool}{part}"),
+                    ],
+                )?;
+            }
+            let meta = format!(
+                "/dev/mapper/{}",
+                parse::dm_name(vg, &format!("{pool}_tmeta"))
+            );
+            let data = format!(
+                "/dev/mapper/{}",
+                parse::dm_name(vg, &format!("{pool}_tdata"))
+            );
+            let dsz = self
+                .must("lvm_failed", &["blockdev", "--getsz", &data])?
+                .trim()
+                .to_string();
+            let chunk = field(p, "chunk_size");
+            let tpool = format!("{}-tpool", parse::dm_name(vg, &pool));
+            let uuid = format!("LVM-{vguuid}{}-tpool", field(p, "lv_uuid").replace('-', ""));
+            let table = format!("0 {dsz} thin-pool {meta} {data} {chunk} 0 1 read_only");
+            if let Err(o) = self.act(
+                Step::Dm {
+                    name: tpool.clone(),
+                },
+                &[
+                    "dmsetup", "create", &tpool, "--uuid", &uuid, "--table", &table,
+                ],
+            )? {
+                return refuse_dev(
+                    "lvm_failed",
+                    &format!("{vg}/{pool}"),
+                    format!("thin pool {vg}/{pool} read_only: {}", o.why()),
+                );
+            }
+            for t in thins.iter().filter(|t| field(t, "pool_lv") == pool) {
+                let lv = field(t, "lv_name");
+                let name = parse::dm_name(vg, &lv);
+                let uuid = format!("LVM-{vguuid}{}", field(t, "lv_uuid").replace('-', ""));
+                let table = format!(
+                    "0 {} thin /dev/mapper/{tpool} {}",
+                    field(t, "lv_size"),
+                    field(t, "thin_id")
+                );
+                if let Err(o) = self.act(
+                    Step::Dm { name: name.clone() },
+                    &[
+                        "dmsetup",
+                        "create",
+                        "--readonly",
+                        &name,
+                        "--uuid",
+                        &uuid,
+                        "--table",
+                        &table,
+                    ],
+                )? {
+                    return refuse_dev(
+                        "lvm_failed",
+                        &format!("{vg}/{lv}"),
+                        format!("thin LV {vg}/{lv}: {}", o.why()),
+                    );
+                }
+            }
+        }
+        let _ = self.cmd(&["dmsetup", "mknodes"]);
+        Ok(())
+    }
+
+    // ZFS ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn zfs_layer(&mut self) -> R<()> {
+        let members: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|d| d.fstype == "zfs_member")
+            .map(|d| d.name.clone())
+            .collect();
+        if members.is_empty() {
+            return Ok(());
+        }
+        let mut dargs: Vec<&str> = Vec::new();
+        for m in &members {
+            dargs.extend(["-d", m.as_str()]);
+        }
+        let mut argv = vec!["zpool", "import"];
+        argv.extend(&dargs);
+        let scan = self.cmd(&argv);
+        let pools = parse::import_scan(&scan.stdout);
+        if pools.is_empty() {
+            return refuse_dev(
+                "pool_import_failed",
+                &members.join(" "),
+                format!(
+                    "zpool import finds no pool on {} ({})",
+                    members.join(" "),
+                    scan.why()
+                ),
+            );
+        }
+        for (i, p) in pools.iter().enumerate() {
+            if pools[..i].iter().any(|q| q.name == p.name) {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!("two pools here are named {}", p.name),
+                );
+            }
+            if !matches!(p.state.as_str(), "ONLINE" | "DEGRADED") {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!("pool {} is {}: {}", p.name, p.state, p.said),
+                );
+            }
+        }
+        for p in &pools {
+            let alt = self.o.altroot.clone();
+            let mut argv = vec![
+                "zpool",
+                "import",
+                "-f",
+                "-N",
+                "-o",
+                "readonly=on",
+                "-R",
+                alt.as_str(),
+            ];
+            argv.extend(&dargs);
+            argv.push(if p.id.is_empty() { &p.name } else { &p.id });
+            if let Err(o) = self.act(
+                Step::Pool {
+                    pool: p.name.clone(),
+                },
+                &argv,
+            )? {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!("pool {} won't import read-only: {}", p.name, o.why()),
+                );
+            }
+            self.pools.push(p.name.clone());
+            let ro = self.cmd(&["zpool", "get", "-H", "-o", "value", "readonly", &p.name]);
+            if ro.stdout.trim() != "on" {
+                return refuse_dev(
+                    "not_read_only",
+                    &p.name,
+                    format!("pool {} isn't readonly=on", p.name),
+                );
+            }
+            let health = self
+                .cmd(&["zpool", "list", "-H", "-o", "health", &p.name])
+                .stdout
+                .trim()
+                .to_string();
+            if health != "ONLINE" {
+                let st = self.cmd(&["zpool", "status", "-P", &p.name]);
+                let vdevs: Vec<Value> = parse::status_not_online(&st.stdout, &p.name)
+                    .into_iter()
+                    .map(|(v, s)| Obj::new().set("vdev", v).set("state", s).build())
+                    .collect();
+                self.degraded.push(
+                    Obj::new()
+                        .set("kind", "zfs")
+                        .set("name", p.name.as_str())
+                        .set("health", health.as_str())
+                        .set("vdevs", vdevs)
+                        .build(),
+                );
+                self.note(format!(
+                    "pool {} is {health}: imported read-only as it is; no resilver, scrub, clear or replace (D2)",
+                    p.name
+                ));
+            }
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "pool")
+                    .set("pool", p.name.as_str())
+                    .set("id", p.id.as_str())
+                    .set("health", health.as_str())
+                    .build(),
+            );
+        }
+        self.settle();
+        self.keystores()?;
+        self.zfs_keys()
+    }
+
+    /// Ubuntu's keystore: POOL/keystore, a zvol holding LUKS, opened
+    /// read-only as keystore-POOL, its ext4 mounted `ro,noload` at
+    /// /run/keystore/POOL, where the encryption roots' keylocation names it.
+    fn keystores(&mut self) -> R<()> {
+        for pool in self.pools.clone() {
+            let ds = format!("{pool}/keystore");
+            if !self
+                .cmd(&["zfs", "list", "-H", "-o", "name", "-t", "volume", &ds])
+                .ok()
+            {
+                continue;
+            }
+            let dev = format!("/dev/zvol/{ds}");
+            for _ in 0..30 {
+                if self.h.lexists(&dev) {
+                    break;
+                }
+                self.settle();
+                self.h.sleep(1);
+            }
+            if !self.h.lexists(&dev) {
+                return refuse_dev("keystore_missing", &ds, format!("{ds} has no device {dev}"));
+            }
+            self.d5(&dev, "")?;
+            let name = format!("keystore-{pool}");
+            let key = self.luks_open(&dev, &name, &[ds.clone(), name.clone()])?;
+            let dir = format!("/run/keystore/{pool}");
+            self.h.mkdir(&dir).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+            let mapper = format!("/dev/mapper/{name}");
+            if let Err(o) = self.act(
+                Step::Mount {
+                    target: dir.clone(),
+                },
+                &["mount", "-t", "ext4", "-o", "ro,noload", &mapper, &dir],
+            )? {
+                return refuse_dev(
+                    "mount_failed",
+                    &mapper,
+                    format!("{pool}'s keystore won't mount: {}", o.why()),
+                );
+            }
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "keystore")
+                    .set("pool", pool.as_str())
+                    .set("name", name.as_str())
+                    .set("mounted", dir.as_str())
+                    .set("key", key)
+                    .build(),
+            );
+        }
+        Ok(())
+    }
+
+    fn zfs_keys(&mut self) -> R<()> {
+        let mut argv = vec![
+            "zfs",
+            "get",
+            "-r",
+            "-H",
+            "-p",
+            "-o",
+            "name,property,value",
+            "encryptionroot,keystatus,keyformat,keylocation",
+            "-t",
+            "filesystem,volume",
+        ];
+        let pools = self.pools.clone();
+        argv.extend(pools.iter().map(String::as_str));
+        let props = parse::zfs_get(&self.must("zfs_failed", &argv)?);
+        for (ds, m) in props {
+            let g = |k: &str| m.get(k).cloned().unwrap_or_default();
+            if g("encryptionroot") != ds || g("keystatus") != "unavailable" {
+                continue;
+            }
+            let kl = g("keylocation");
+            let key = if let Some(path) = kl
+                .strip_prefix("file://")
+                .filter(|p| p.starts_with("/run/keystore/") && self.h.lexists(p))
+            {
+                let o = self.cmd(&["zfs", "load-key", &ds]);
+                if !o.ok() {
+                    return refuse_dev(
+                        "no_key",
+                        &ds,
+                        format!("{ds}'s key in {path} doesn't load: {}", o.why()),
+                    );
+                }
+                path.to_string()
+            } else {
+                if self.o.keys.is_empty() {
+                    return refuse_dev(
+                        "no_key",
+                        &ds,
+                        format!("ZFS {ds} is encrypted and needs a key: give --key-file {ds}=FILE"),
+                    );
+                }
+                let mut got = None;
+                let mut why = String::new();
+                for i in self.key_order(std::slice::from_ref(&ds)) {
+                    let (kn, file) = &self.o.keys[i];
+                    let o = self.cmd(&["zfs", "load-key", "-L", &format!("file://{file}"), &ds]);
+                    if o.ok() {
+                        got = Some((i, kn.clone()));
+                        break;
+                    }
+                    why = o.why();
+                }
+                let Some((i, kn)) = got else {
+                    return refuse_dev(
+                        "no_key",
+                        &ds,
+                        format!("no key file given opens ZFS {ds} (the last try: {why})"),
+                    );
+                };
+                self.last_key = Some(i);
+                kn
+            };
+            self.opened.push(
+                Obj::new()
+                    .set("kind", "zfs_key")
+                    .set("dataset", ds.as_str())
+                    .set("key", key)
+                    .build(),
+            );
+        }
+        Ok(())
+    }
+
+    // btrfs and D3 -----------------------------------------------------------
+
+    fn btrfs_layer(&mut self) -> R<()> {
+        let members: Vec<(String, String)> = self
+            .devs
+            .iter()
+            .filter(|d| d.fstype == "btrfs")
+            .map(|d| (d.name.clone(), d.uuid.clone()))
+            .collect();
+        if members.is_empty() {
+            return Ok(());
+        }
+        if let Err(o) = self.act(Step::BtrfsScan, &["btrfs", "device", "scan", "--forget"])? {
+            return refuse(
+                "command_failed",
+                format!("btrfs device scan --forget: {}", o.why()),
+            );
+        }
+        for (m, _) in &members {
+            self.must("command_failed", &["btrfs", "device", "scan", m])?;
+        }
+        for (m, uuid) in &members {
+            let out = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
+            let Some(sb) = crate::rolog::parse_dump_super(&out.stdout) else {
+                return refuse_dev(
+                    "log_unknown",
+                    m,
+                    format!("{m}'s btrfs superblock can't be read: {}", out.why()),
+                );
+            };
+            if sb.log_root != 0 {
+                return refuse_dev(
+                    "log_replay",
+                    m,
+                    format!(
+                        "{m}'s btrfs has a log tree to replay (log_root {}): it wasn't shut down cleanly; boot the installed system and shut it down properly first",
+                        sb.log_root
+                    ),
+                );
+            }
+            let here = members.iter().filter(|x| x.1 == *uuid).count();
+            if sb.num_devices > here as u64 {
+                return refuse_dev(
+                    "btrfs_missing_device",
+                    m,
+                    format!(
+                        "btrfs {uuid} has {} devices and {here} are here: a degraded btrfs isn't opened yet (still open after S1)",
+                        sb.num_devices
+                    ),
+                );
+            }
+            match self.btrfs.iter_mut().find(|f| f.uuid == *uuid) {
+                Some(f) => f.members.push(m.clone()),
+                None => self.btrfs.push(BtrfsFs {
+                    uuid: uuid.clone(),
+                    members: vec![m.clone()],
+                    top: None,
+                    subvols: Vec::new(),
+                }),
+            }
+        }
+        self.opened.push(
+            Obj::new()
+                .set("kind", "btrfs_scan")
+                .set(
+                    "devs",
+                    members.iter().map(|m| m.0.clone()).collect::<Vec<_>>(),
+                )
+                .build(),
+        );
+        Ok(())
+    }
+
+    /// D3: an ext3/4 journal or XFS log that needs replaying stops the run.
+    fn d3(&mut self) -> R<()> {
+        let devs: Vec<Dev> = self.devs.clone();
+        for d in devs {
+            match d.fstype.as_str() {
+                "ext3" | "ext4" => {
+                    let o = self.cmd(&["dumpe2fs", "-h", &d.name]);
+                    match crate::rolog::parse_dumpe2fs(&o.stdout) {
+                        Some(s) if s.dirty => {
+                            return refuse_dev(
+                                "log_replay",
+                                &d.name,
+                                format!(
+                                    "{} ({}) wasn't shut down cleanly (its journal needs replaying); boot the installed system and shut it down properly first",
+                                    d.name, d.fstype
+                                ),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            return refuse_dev(
+                                "log_unknown",
+                                &d.name,
+                                format!("{}'s superblock can't be read: {}", d.name, o.why()),
+                            );
+                        }
+                    }
+                }
+                "xfs" => {
+                    let o = self.cmd(&["xfs_logprint", "-t", &d.name]);
+                    match crate::xfslog::parse_logprint(&o.stdout) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return refuse_dev(
+                                "log_replay",
+                                &d.name,
+                                format!(
+                                    "{}'s XFS log needs replaying; boot the installed system and shut it down properly first",
+                                    d.name
+                                ),
+                            );
+                        }
+                        None => {
+                            return refuse_dev(
+                                "log_unknown",
+                                &d.name,
+                                format!(
+                                    "xfs_logprint -t {} gave no log state ({})",
+                                    d.name,
+                                    o.why()
+                                ),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // the root ---------------------------------------------------------------
+
+    /// A path under ROOT, through its symbolic links as the installed
+    /// system would see them (an absolute link is ROOT's, never the host's).
+    fn in_root(&self, root: &str, rel: &str) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut todo: Vec<String> = rel
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .rev()
+            .map(str::to_string)
+            .collect();
+        let mut hops = 0;
+        while let Some(c) = todo.pop() {
+            match c.as_str() {
+                "." => continue,
+                ".." => {
+                    parts.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            parts.push(c);
+            let p = format!("{root}/{}", parts.join("/"));
+            if let Some(t) = self.h.readlink(&p) {
+                hops += 1;
+                if hops > 16 {
+                    return None;
+                }
+                parts.pop();
+                if t.starts_with('/') {
+                    parts.clear();
+                }
+                todo.extend(
+                    t.split('/')
+                        .filter(|s| !s.is_empty())
+                        .rev()
+                        .map(str::to_string),
+                );
+            }
+        }
+        Some(format!("{root}/{}", parts.join("/")))
+    }
+
+    fn read_in(&self, root: &str, rel: &str) -> Option<String> {
+        self.h.read(&self.in_root(root, rel)?)
+    }
+
+    fn is_root(&self, dir: &str) -> bool {
+        let has = |rel: &str| self.in_root(dir, rel).is_some_and(|p| self.h.lexists(&p));
+        has("etc/fstab") && (has("etc/os-release") || has("usr/lib/os-release"))
+    }
+
+    fn os_of(&self, dir: &str) -> Value {
+        let text = self
+            .read_in(dir, "etc/os-release")
+            .or_else(|| self.read_in(dir, "usr/lib/os-release"))
+            .unwrap_or_default();
+        let os = crate::osrel::parse(&text);
+        Obj::new()
+            .set("id", os.get("ID"))
+            .set("version_id", os.get("VERSION_ID"))
+            .set("pretty_name", os.get("PRETTY_NAME"))
+            .build()
+    }
+
+    fn probe_dir(&self) -> String {
+        format!("{}/probe", self.o.work)
+    }
+
+    /// Mounts DEV at DIR with ARGV's options, runs F on it, unmounts.
+    fn probe<T>(&mut self, argv: &[&str], dir: &str, f: impl FnOnce(&Self) -> T) -> R<Option<T>> {
+        let step = Step::Mount {
+            target: dir.to_string(),
+        };
+        if self.act(step.clone(), argv)?.is_err() {
+            return Ok(None);
+        }
+        let v = f(self);
+        close::release(self.h, &[dir.to_string()]);
+        if let Err(e) = close::undo(self.h, &step) {
+            return refuse("close_failed", e);
+        }
+        self.unrecord(&step);
+        Ok(Some(v))
+    }
+
+    fn zfs_root_candidates(&self) -> Vec<String> {
+        let mut c = Vec::new();
+        for p in &self.pools {
+            let b = self
+                .cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p])
+                .stdout
+                .trim()
+                .to_string();
+            if !b.is_empty() && b != "-" {
+                c.push(b);
+            }
+        }
+        if !c.is_empty() || self.pools.is_empty() {
+            return c;
+        }
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-o",
+            "name,mountpoint,canmount,org.zfsbootmenu:active",
+            "-t",
+            "filesystem",
+        ];
+        argv.extend(self.pools.iter().map(String::as_str));
+        for r in parse::tab_rows(&self.cmd(&argv).stdout) {
+            let [ds, mp, cm, act] = r.as_slice() else {
+                continue;
+            };
+            if (*mp == self.o.altroot || mp == "/") && cm != "off" && act != "off" {
+                c.push(ds.clone());
+            }
+        }
+        c
+    }
+
+    fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
+        if legacy {
+            vec!["mount", "-t", "zfs", "-o", "ro", ds, at]
+        } else {
+            vec!["zfs", "mount", ds]
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn find_root(&mut self) -> R<Root> {
+        let mut cands: Vec<(Root, String)> = Vec::new();
+        let alt = self.o.altroot.clone();
+        for ds in self.zfs_root_candidates() {
+            let legacy = self
+                .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
+                .stdout
+                .trim()
+                == "legacy";
+            let argv: Vec<String> = Self::zfs_mount_argv(&ds, legacy, &alt)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            match self.probe(&a, &alt, |s| s.is_root(&alt))? {
+                Some(true) => cands.push((
+                    Root {
+                        at: RootAt::Zfs {
+                            dataset: ds.clone(),
+                            legacy,
+                        },
+                        abroot: None,
+                    },
+                    String::new(),
+                )),
+                Some(false) => self.note(format!(
+                    "ZFS {ds} has no /etc/fstab and os-release: not the installed system"
+                )),
+                None => self.note(format!("ZFS {ds} won't mount to look")),
+            }
+        }
+        for i in 0..self.btrfs.len() {
+            let (uuid, dev) = (self.btrfs[i].uuid.clone(), self.btrfs[i].members[0].clone());
+            let top = format!("{}/top-{uuid}", self.o.work);
+            self.h.mkdir(&top).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+            if !is_mounted(self.h, &top) {
+                if let Err(o) = self.act(
+                    Step::Mount {
+                        target: top.clone(),
+                    },
+                    &[
+                        "mount",
+                        "-t",
+                        "btrfs",
+                        "-o",
+                        "ro,rescue=nologreplay,subvolid=5",
+                        &dev,
+                        &top,
+                    ],
+                )? {
+                    return refuse_dev(
+                        "mount_failed",
+                        &dev,
+                        format!("{dev}'s btrfs top level won't mount read-only: {}", o.why()),
+                    );
+                }
+            }
+            let def = parse::get_default(
+                &self
+                    .cmd(&["btrfs", "subvolume", "get-default", &top])
+                    .stdout,
+            )
+            .unwrap_or(5);
+            let list =
+                parse::subvol_list(&self.cmd(&["btrfs", "subvolume", "list", "-q", &top]).stdout);
+            self.btrfs[i].top = Some(top.clone());
+            self.btrfs[i].subvols.clone_from(&list);
+            let def_path = if def == 5 {
+                Some(String::new())
+            } else {
+                list.iter().find(|s| s.id == def).map(|s| s.path.clone())
+            };
+            let at = |p: &str| {
+                if p.is_empty() {
+                    top.clone()
+                } else {
+                    format!("{top}/{p}")
+                }
+            };
+            if let Some(p) = def_path.filter(|p| self.is_root(&at(p))) {
+                cands.push((
+                    Root {
+                        at: RootAt::Btrfs {
+                            dev: dev.clone(),
+                            uuid: uuid.clone(),
+                            id: def,
+                            path: p,
+                        },
+                        abroot: None,
+                    },
+                    String::new(),
+                ));
+                continue;
+            }
+            for s in list.iter().filter(|s| s.parent_uuid == "-") {
+                if self.is_root(&at(&s.path)) {
+                    cands.push((
+                        Root {
+                            at: RootAt::Btrfs {
+                                dev: dev.clone(),
+                                uuid: uuid.clone(),
+                                id: s.id,
+                                path: s.path.clone(),
+                            },
+                            abroot: None,
+                        },
+                        String::new(),
+                    ));
+                }
+            }
+        }
+        let probe = self.probe_dir();
+        let plain: Vec<Dev> = self
+            .devs
+            .iter()
+            .filter(|d| ROOT_TYPES.contains(&d.fstype.as_str()))
+            .cloned()
+            .collect();
+        if !plain.is_empty() {
+            self.h.mkdir(&probe).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+        }
+        for d in plain {
+            let opts = parse::clean_options(&d.fstype);
+            match self.probe(
+                &["mount", "-t", &d.fstype, "-o", opts, &d.name, &probe],
+                &probe,
+                |s| s.is_root(&probe),
+            )? {
+                Some(true) => cands.push((
+                    Root {
+                        at: RootAt::Dev {
+                            dev: d.name.clone(),
+                            fstype: d.fstype.clone(),
+                        },
+                        abroot: None,
+                    },
+                    d.label.clone(),
+                )),
+                Some(false) => {}
+                None => self.note(format!("{} ({}) won't mount to look", d.name, d.fstype)),
+            }
+        }
+        let labels: Vec<&str> = cands.iter().map(|c| c.1.as_str()).collect();
+        if cands.len() == 2 && labels.contains(&"vos-a") && labels.contains(&"vos-b") {
+            let present = self.abroot_present()?;
+            let (mut r, _) = cands
+                .into_iter()
+                .find(|c| c.1 == present)
+                .ok_or_else(|| Refusal {
+                    code: "no_root",
+                    text: "ABRoot: the present root isn't among the two".into(),
+                    dev: None,
+                })?;
+            r.abroot = Some(present);
+            return Ok(r);
+        }
+        match cands.len() {
+            1 => Ok(cands.remove(0).0),
+            0 => refuse(
+                "no_root",
+                "no installed system here: no filesystem on the internal disks has /etc/fstab and an os-release",
+            ),
+            _ => refuse(
+                "two_roots",
+                format!(
+                    "want one installed system, found {}: {}",
+                    cands.len(),
+                    cands
+                        .iter()
+                        .map(|c| root_words(&c.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+        }
+    }
+
+    /// `ABRoot` (Vanilla OS): the present root's label from `vos-boot`'s
+    /// `grub.cfg`.
+    fn abroot_present(&mut self) -> R<String> {
+        let Some(boot) = self.devs.iter().find(|d| d.label == "vos-boot").cloned() else {
+            return refuse(
+                "no_root",
+                "ABRoot: two roots (vos-a, vos-b) and no vos-boot",
+            );
+        };
+        let probe = self.probe_dir();
+        let opts = parse::clean_options(&boot.fstype);
+        let cfg = self.probe(
+            &["mount", "-t", &boot.fstype, "-o", opts, &boot.name, &probe],
+            &probe,
+            |s| {
+                s.h.read(&format!("{probe}/grub/grub.cfg"))
+                    .or_else(|| s.h.read(&format!("{probe}/boot/grub/grub.cfg")))
+            },
+        )?;
+        cfg.flatten()
+            .as_deref()
+            .and_then(parse::abroot_present)
+            .ok_or_else(|| Refusal {
+                code: "no_root",
+                text: format!(
+                    "ABRoot: can't tell the present root from {}'s grub.cfg",
+                    boot.name
+                ),
+                dev: Some(boot.name.clone()),
+            })
+    }
+
+    fn mount_at(
+        &mut self,
+        code: &'static str,
+        src: &str,
+        target: &str,
+        argv: &[&str],
+        fstype: &str,
+        options: &str,
+    ) -> R<()> {
+        if let Err(o) = self.act(
+            Step::Mount {
+                target: target.to_string(),
+            },
+            argv,
+        )? {
+            return refuse_dev(
+                code,
+                src,
+                format!("{src} won't mount at {target}: {}", o.why()),
+            );
+        }
+        let rel = target
+            .strip_prefix(&self.o.altroot)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("/");
+        self.mounts.push(
+            Obj::new()
+                .set("target", rel)
+                .set("source", src)
+                .set("fstype", fstype)
+                .set("options", options)
+                .build(),
+        );
+        Ok(())
+    }
+
+    fn fstab_path(&self, root: &Root) -> String {
+        if let Some(l) = &root.abroot {
+            let p = format!("var/lib/abroot/etc/{l}/fstab");
+            if self
+                .in_root(&self.o.altroot, &p)
+                .is_some_and(|x| self.h.lexists(&x))
+            {
+                return p;
+            }
+        }
+        "etc/fstab".into()
+    }
+
+    fn mount_root(&mut self, root: &Root) -> R<()> {
+        let alt = self.o.altroot.clone();
+        match &root.at {
+            RootAt::Dev { dev, fstype } => {
+                let opts = parse::clean_options(fstype);
+                self.mount_at(
+                    "mount_failed",
+                    dev,
+                    &alt,
+                    &["mount", "-t", fstype, "-o", opts, dev, &alt],
+                    fstype,
+                    opts,
+                )?;
+            }
+            RootAt::Zfs { dataset, legacy } => {
+                let argv: Vec<String> = Self::zfs_mount_argv(dataset, *legacy, &alt)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                self.mount_at("mount_failed", dataset, &alt, &a, "zfs", "ro")?;
+            }
+            RootAt::Btrfs {
+                dev,
+                uuid,
+                id,
+                path,
+            } => {
+                let top = format!("{}/top-{uuid}", self.o.work);
+                let base = if path.is_empty() {
+                    top.clone()
+                } else {
+                    format!("{top}/{path}")
+                };
+                let fstab = self.read_in(&base, "etc/fstab").unwrap_or_default();
+                let own = crate::mounts::parse_fstab(&fstab)
+                    .into_iter()
+                    .find(|e| e.file == "/" && e.vfstype == "btrfs")
+                    .map(|e| e.options)
+                    .unwrap_or_default();
+                let opts = parse::btrfs_options(&own);
+                self.mount_at(
+                    "mount_failed",
+                    dev,
+                    &alt,
+                    &["mount", "-t", "btrfs", "-o", &opts, dev, &alt],
+                    "btrfs",
+                    &opts,
+                )?;
+                let got = self
+                    .cmd(&["btrfs", "inspect-internal", "rootid", &alt])
+                    .stdout
+                    .trim()
+                    .to_string();
+                if got != id.to_string() {
+                    self.note(format!("fstab's / options mount subvolume {got}, not {id} ({path}): mounted by subvolid"));
+                    self.unmount_last(&alt)?;
+                    let kept: Vec<&str> = opts
+                        .split(',')
+                        .filter(|o| !o.starts_with("subvol=") && !o.starts_with("subvolid="))
+                        .collect();
+                    let opts = format!("{},subvolid={id}", kept.join(","));
+                    self.mount_at(
+                        "mount_failed",
+                        dev,
+                        &alt,
+                        &["mount", "-t", "btrfs", "-o", &opts, dev, &alt],
+                        "btrfs",
+                        &opts,
+                    )?;
+                }
+            }
+        }
+        self.root = Some(root_json(root, &self.os_of(&alt)));
+        if let Some(l) = root.abroot.clone() {
+            self.note(format!("ABRoot: the present root is {l}"));
+            if let Some(var) = self.devs.iter().find(|d| d.label == "vos-var").cloned() {
+                let target = format!("{alt}/var");
+                let opts = parse::clean_options(&var.fstype);
+                self.mount_at(
+                    "mount_failed",
+                    &var.name,
+                    &target,
+                    &["mount", "-t", &var.fstype, "-o", opts, &var.name, &target],
+                    &var.fstype,
+                    opts,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unmount_last(&mut self, target: &str) -> R<()> {
+        let step = Step::Mount {
+            target: target.to_string(),
+        };
+        close::release(self.h, &[target.to_string()]);
+        close::undo(self.h, &step).map_err(|e| Refusal {
+            code: "close_failed",
+            text: e,
+            dev: None,
+        })?;
+        self.unrecord(&step);
+        let rel = target
+            .strip_prefix(&self.o.altroot)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("/")
+            .to_string();
+        if let Some(i) = self
+            .mounts
+            .iter()
+            .rposition(|m| m.get_str("target") == Some(&rel))
+        {
+            self.mounts.remove(i);
+        }
+        Ok(())
+    }
+
+    // names ------------------------------------------------------------------
+
+    /// The installed system's own names (mdadm.conf's arrays, crypttab's
+    /// mappings, else the kernel command line's), read off the mounted
+    /// root; whether any opened array or mapping has another.
+    fn read_names(&mut self) -> bool {
+        let alt = self.o.altroot.clone();
+        let conf = self
+            .read_in(&alt, "etc/mdadm/mdadm.conf")
+            .or_else(|| self.read_in(&alt, "etc/mdadm.conf"));
+        for (dev, uuid) in parse::mdadm_conf_arrays(conf.as_deref().unwrap_or("")) {
+            let ok = dev.strip_prefix("/dev/md/").is_some_and(safe_dev_name)
+                || dev
+                    .strip_prefix("/dev/md")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if ok {
+                self.names_md.insert(norm_uuid(&uuid), dev);
+            } else {
+                self.note(format!(
+                    "mdadm.conf names an array {dev:?}, which isn't used"
+                ));
+            }
+        }
+        let crypttab = self.read_in(&alt, "etc/crypttab").unwrap_or_default();
+        for e in crate::mounts::parse_crypttab(&crypttab) {
+            if matches!(e.key.as_str(), "/dev/urandom" | "/dev/random") {
+                self.note(format!(
+                    "crypttab: {} is plain dm-crypt with a random key (swap): left closed",
+                    e.name
+                ));
+                continue;
+            }
+            let Some(d) = self.resolve_spec(&e.device) else {
+                continue;
+            };
+            if d.fstype != "crypto_LUKS" {
+                continue;
+            }
+            if safe_dev_name(&e.name) {
+                self.names_luks.insert(norm_uuid(&d.uuid), e.name.clone());
+            } else {
+                self.note(format!(
+                    "crypttab names a mapping {:?}, which can't be used",
+                    e.name
+                ));
+            }
+        }
+        let mut files: Vec<String> = [
+            "etc/default/grub",
+            "etc/kernel/cmdline",
+            "boot/grub/grub.cfg",
+            "boot/grub2/grub.cfg",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        if let Some(dir) = self.in_root(&alt, "boot/loader/entries") {
+            for f in self.h.list(&dir) {
+                if std::path::Path::new(&f)
+                    .extension()
+                    .is_some_and(|e| e == "conf")
+                {
+                    files.push(format!("boot/loader/entries/{f}"));
+                }
+            }
+        }
+        for l in self.luks_open.clone() {
+            if self.names_luks.contains_key(&l.uuid) || l.name.starts_with("keystore-") {
+                continue;
+            }
+            for f in &files {
+                if let Some(n) = self
+                    .read_in(&alt, f)
+                    .and_then(|t| parse::cmdline_luks_name(&t, &l.uuid))
+                    .filter(|n| safe_dev_name(n))
+                {
+                    self.names_luks.insert(l.uuid.clone(), n);
+                    break;
+                }
+            }
+        }
+        let md = self
+            .md_open
+            .iter()
+            .any(|m| self.names_md.get(&m.uuid).is_some_and(|n| *n != m.dev));
+        let luks = self
+            .luks_open
+            .iter()
+            .any(|l| self.names_luks.get(&l.uuid).is_some_and(|n| *n != l.name));
+        md || luks
+    }
+
+    /// The device of ours an fstab or crypttab SPEC names.
+    fn resolve_spec(&self, spec: &str) -> Option<Dev> {
+        let tag = |key: &str| -> Option<(String, String)> {
+            let v = spec.strip_prefix(&format!("{key}="))?;
+            Some((key.to_string(), v.trim_matches('"').to_string()))
+        };
+        let by = |k: &str, v: &str| -> Option<Dev> {
+            self.devs
+                .iter()
+                .find(|d| {
+                    let f = match k {
+                        "UUID" => &d.uuid,
+                        "LABEL" => &d.label,
+                        "PARTUUID" => &d.partuuid,
+                        _ => &d.partlabel,
+                    };
+                    !f.is_empty() && (f == v || (k.contains("UUID") && f.eq_ignore_ascii_case(v)))
+                })
+                .cloned()
+        };
+        for k in ["UUID", "LABEL", "PARTUUID", "PARTLABEL"] {
+            if let Some((k, v)) = tag(k) {
+                return by(&k, &v);
+            }
+        }
+        for (dir, k) in [
+            ("/dev/disk/by-uuid/", "UUID"),
+            ("/dev/disk/by-label/", "LABEL"),
+            ("/dev/disk/by-partuuid/", "PARTUUID"),
+            ("/dev/disk/by-partlabel/", "PARTLABEL"),
+        ] {
+            if let Some(v) = spec.strip_prefix(dir) {
+                return by(k, &v.replace("\\x2f", "/").replace("\\x20", " "));
+            }
+        }
+        if !spec.starts_with("/dev/") {
+            return None;
+        }
+        if let Some(d) = self.dev(spec) {
+            return Some(d.clone());
+        }
+        let rest = &spec[5..];
+        if let Some((vg, lv)) = rest.split_once('/') {
+            if !["mapper", "md", "disk", "zvol"].contains(&vg) && !lv.contains('/') {
+                if let Some(d) = self.dev(&format!("/dev/mapper/{}", parse::dm_name(vg, lv))) {
+                    return Some(d.clone());
+                }
+            }
+        }
+        let real = self.h.realpath(spec)?;
+        self.devs
+            .iter()
+            .find(|d| d.name == real || format!("/dev/{}", d.kname) == real)
+            .cloned()
+    }
+
+    // the rest of the tree ---------------------------------------------------
+
+    /// Whether every directory on the way to TARGET (absolute, in the
+    /// installed system) is a real directory under the altroot: a mount
+    /// over a symbolic link would follow it, maybe out of the tree.
+    fn safe_target(&self, target: &str) -> bool {
+        let mut p = self.o.altroot.clone();
+        for c in target.split('/').filter(|c| !c.is_empty()) {
+            if c == "." || c == ".." {
+                return false;
+            }
+            p.push('/');
+            p.push_str(c);
+            if !self.h.is_real_dir(&p) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn mount_datasets(&mut self, root: &Root) -> R<()> {
+        if self.pools.is_empty() {
+            return Ok(());
+        }
+        let alt = self.o.altroot.clone();
+        let root_ds = match &root.at {
+            RootAt::Zfs { dataset, .. } => dataset.clone(),
+            _ => String::new(),
+        };
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-o",
+            "name,canmount,mountpoint,keystatus,mounted",
+            "-t",
+            "filesystem",
+        ];
+        let pools = self.pools.clone();
+        argv.extend(pools.iter().map(String::as_str));
+        let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
+        rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
+        for r in rows {
+            let [ds, cm, mp, ks, mounted] = r.as_slice() else {
+                continue;
+            };
+            if *ds == root_ds {
+                continue;
+            }
+            let real_mp = !matches!(mp.as_str(), "none" | "legacy" | "-");
+            if cm == "off" || cm == "noauto" {
+                if real_mp {
+                    let why = if *mp == alt {
+                        format!(
+                            "canmount={cm}, mountpoint /: another boot environment, not backed up"
+                        )
+                    } else {
+                        format!("canmount={cm}: not mounted, not backed up")
+                    };
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "dataset")
+                            .set("name", ds.as_str())
+                            .set("why", why)
+                            .build(),
+                    );
+                }
+                continue;
+            }
+            if !real_mp || mounted == "yes" {
+                continue;
+            }
+            if ks == "unavailable" {
+                return refuse_dev("no_key", ds, format!("ZFS {ds}'s key isn't loaded"));
+            }
+            let Some(rel) = mp.strip_prefix(&alt).filter(|r| r.starts_with('/')) else {
+                self.note(format!(
+                    "ZFS {ds}'s mountpoint {mp} isn't under {alt}: not mounted"
+                ));
+                continue;
+            };
+            if is_mounted(self.h, mp) {
+                self.note(format!(
+                    "ZFS {ds}: {rel} is mounted already, not mounted again"
+                ));
+                continue;
+            }
+            if !self.safe_target(rel) {
+                return refuse_dev(
+                    "target_unsafe",
+                    ds,
+                    format!(
+                        "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
+                    ),
+                );
+            }
+            let mp = mp.clone();
+            self.mount_at("mount_failed", ds, &mp, &["zfs", "mount", ds], "zfs", "ro")?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn mount_rest(&mut self, root: &Root) -> R<()> {
+        self.mount_datasets(root)?;
+        let alt = self.o.altroot.clone();
+        let fstab_rel = self.fstab_path(root);
+        let text = self.read_in(&alt, &fstab_rel).unwrap_or_default();
+        let mut lines = crate::mounts::parse_fstab(&text);
+        lines.sort_by(|a, b| a.file.cmp(&b.file));
+        let root_dev = match &root.at {
+            RootAt::Dev { dev, .. } => dev.clone(),
+            _ => String::new(),
+        };
+        for e in lines {
+            let opts: Vec<&str> = e.options.split(',').collect();
+            if e.file == "/" || e.file == "none" || !e.file.starts_with('/') {
+                continue;
+            }
+            if root.abroot.is_some() && e.file == "/var" {
+                continue;
+            }
+            if NOT_MOUNTED.contains(&e.vfstype.as_str())
+                || e.vfstype.starts_with("fuse")
+                || e.vfstype.starts_with("nfs")
+            {
+                continue;
+            }
+            if opts.iter().any(|o| *o == "bind" || *o == "rbind") {
+                self.note(format!(
+                    "fstab: {} is a bind mount: not mounted (what it shows is in the tree)",
+                    e.file
+                ));
+                continue;
+            }
+            let target = format!("{alt}{}", e.file);
+            if is_mounted(self.h, &target) {
+                continue;
+            }
+            if e.vfstype == "zfs" {
+                let pool = e.spec.split('/').next().unwrap_or("");
+                if !self.pools.iter().any(|p| p == pool) {
+                    return refuse_dev(
+                        "not_internal",
+                        &e.spec,
+                        format!(
+                            "fstab: {} is ZFS {}, which isn't in a pool on the internal disks",
+                            e.file, e.spec
+                        ),
+                    );
+                }
+                if !self.safe_target(&e.file) {
+                    return refuse_dev(
+                        "target_unsafe",
+                        &e.spec,
+                        format!(
+                            "fstab: {} isn't a directory in the installed system (or goes through a link)",
+                            e.file
+                        ),
+                    );
+                }
+                self.mount_at(
+                    "mount_failed",
+                    &e.spec,
+                    &target,
+                    &["mount", "-t", "zfs", "-o", "ro", &e.spec, &target],
+                    "zfs",
+                    "ro",
+                )?;
+                continue;
+            }
+            let Some(d) = self.resolve_spec(&e.spec) else {
+                let why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
+                if opts.contains(&"nofail") {
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "missing")
+                            .set("name", e.file.as_str())
+                            .set(
+                                "why",
+                                format!("{} isn't here; nofail, so not mounted", e.spec),
+                            )
+                            .build(),
+                    );
+                    continue;
+                }
+                if !self.degraded.is_empty() {
+                    self.note(format!(
+                        "WARNING: {why}, and the machine is degraded: not mounted, not backed up"
+                    ));
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "missing")
+                            .set("name", e.file.as_str())
+                            .set(
+                                "why",
+                                format!(
+                                    "{} isn't here (a degraded machine's missing disk?)",
+                                    e.spec
+                                ),
+                            )
+                            .build(),
+                    );
+                    continue;
+                }
+                let code = if e.spec.starts_with('/') && self.h.realpath(&e.spec).is_some() {
+                    "not_internal"
+                } else {
+                    "fstab_device_missing"
+                };
+                return refuse_dev(code, &e.spec, why);
+            };
+            if d.name == root_dev {
+                self.note(format!(
+                    "fstab: {} is the root's own device: not mounted again",
+                    e.file
+                ));
+                continue;
+            }
+            self.check_internal(&d.name)?;
+            let fstype = if e.vfstype == "auto" {
+                d.fstype.clone()
+            } else {
+                e.vfstype.clone()
+            };
+            if !self.safe_target(&e.file) {
+                return refuse_dev(
+                    "target_unsafe",
+                    &d.name,
+                    format!(
+                        "fstab: {} isn't a directory in the installed system (or goes through a link)",
+                        e.file
+                    ),
+                );
+            }
+            let o = if fstype == "btrfs" {
+                parse::btrfs_options(&e.options)
+            } else {
+                parse::clean_options(&fstype).to_string()
+            };
+            self.mount_at(
+                "mount_failed",
+                &d.name,
+                &target,
+                &["mount", "-t", &fstype, "-o", &o, &d.name, &target],
+                &fstype,
+                &o,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every disk under DEV (`lsblk -s`, through every layer) is one of
+    /// the internal disks.
+    fn check_internal(&self, dev: &str) -> R<()> {
+        let out = self.must(
+            "command_failed",
+            &["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", dev],
+        )?;
+        let disks = parse::disks_under(&out).unwrap_or_default();
+        if disks.is_empty() || disks.iter().any(|d| !self.disks.contains(d)) {
+            return refuse_dev(
+                "not_internal",
+                dev,
+                format!(
+                    "{dev} stands on {}, not only on the internal disks given",
+                    if disks.is_empty() {
+                        "no disk".into()
+                    } else {
+                        disks.join(" ")
+                    }
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// D8: btrfs subvolumes neither mounted nor inside a mounted one are
+    /// named; then the top-level mounts go, so the dump sees only the tree.
+    fn subvolumes_and_tops(&mut self) -> R<()> {
+        let alt = self.o.altroot.clone();
+        let mi = crate::mounts::parse_mountinfo(
+            &self.h.read("/proc/self/mountinfo").unwrap_or_default(),
+        );
+        for f in self.btrfs.clone() {
+            let mounted: Vec<String> = mi
+                .iter()
+                .filter(|m| {
+                    m.fstype == "btrfs"
+                        && (m.target == alt || m.target.starts_with(&format!("{alt}/")))
+                })
+                .filter(|m| {
+                    self.resolve_spec(&m.source)
+                        .is_some_and(|d| d.uuid == f.uuid)
+                })
+                .map(|m| m.root.trim_start_matches('/').to_string())
+                .collect();
+            for s in &f.subvols {
+                let shown = mounted
+                    .iter()
+                    .any(|m| m.is_empty() || s.path == *m || s.path.starts_with(&format!("{m}/")));
+                if !shown {
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "subvolume")
+                            .set("name", s.path.as_str())
+                            .set("fs", f.uuid.as_str())
+                            .set("id", s.id)
+                            .set("why", "neither mounted nor inside a mounted subvolume: not backed up (D8)")
+                            .build(),
+                    );
+                }
+            }
+            if let Some(top) = &f.top {
+                self.unmount_last(top)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every filesystem on the internal disks, through the stack, is
+    /// mounted in the tree, but swap; else the run stops naming them (or,
+    /// with --allow-uncovered, they are listed).
+    fn coverage(&mut self) -> R<()> {
+        let alt = self.o.altroot.clone();
+        let mi = crate::mounts::parse_mountinfo(
+            &self.h.read("/proc/self/mountinfo").unwrap_or_default(),
+        );
+        let ours: Vec<&crate::mounts::Mount> = mi
+            .iter()
+            .filter(|m| m.target == alt || m.target.starts_with(&format!("{alt}/")))
+            .collect();
+        let mut missing = Vec::new();
+        for d in self.devs.clone() {
+            if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {
+                continue;
+            }
+            if d.fstype == "swap" {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "swap")
+                        .set("name", d.name.as_str())
+                        .set("why", "swap: nothing to back up")
+                        .build(),
+                );
+                continue;
+            }
+            let covered = ours.iter().any(|m| {
+                if d.fstype == "btrfs" {
+                    m.fstype == "btrfs"
+                        && self
+                            .resolve_spec(&m.source)
+                            .is_some_and(|x| x.uuid == d.uuid)
+                } else {
+                    m.source == d.name
+                        || m.devno == d.majmin
+                        || self
+                            .h
+                            .realpath(&m.source)
+                            .is_some_and(|r| r == format!("/dev/{}", d.kname))
+                }
+            });
+            if covered {
+                continue;
+            }
+            if self.o.allow_uncovered {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "filesystem")
+                        .set("name", d.name.as_str())
+                        .set("fstype", d.fstype.as_str())
+                        .set(
+                            "why",
+                            "the installed system doesn't mount it: not backed up",
+                        )
+                        .build(),
+                );
+            } else {
+                missing.push(format!("{} ({})", d.name, d.fstype));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        refuse(
+            "uncovered",
+            format!(
+                "the installed system doesn't mount {}, so it wouldn't be backed up (--allow-uncovered lists it instead)",
+                missing.join(", ")
+            ),
+        )
+    }
+
+    /// Nothing started on an array while the rest opened; the state saved.
+    fn final_checks(&mut self) -> R<()> {
+        for m in self.md_open.clone() {
+            let k = self
+                .h
+                .realpath(&m.dev)
+                .and_then(|r| r.rsplit('/').next().map(str::to_string))
+                .unwrap_or_default();
+            let st = self
+                .h
+                .read(&format!("/sys/block/{k}/md/array_state"))
+                .unwrap_or_default();
+            let sa = self
+                .h
+                .read(&format!("/sys/block/{k}/md/sync_action"))
+                .unwrap_or_default();
+            if st.trim() != "readonly" || !matches!(sa.trim(), "" | "idle" | "frozen") {
+                return refuse_dev(
+                    "md_busy",
+                    &m.dev,
+                    format!(
+                        "md {} is {}/{}: something started on it",
+                        m.dev,
+                        st.trim(),
+                        sa.trim()
+                    ),
+                );
+            }
+        }
+        self.save()
+    }
+}
+
+fn root_words(r: &Root) -> String {
+    match &r.at {
+        RootAt::Dev { dev, fstype } => format!("{dev} ({fstype})"),
+        RootAt::Btrfs { dev, path, .. } => format!(
+            "{dev} subvolume {}",
+            if path.is_empty() { "<top>" } else { path }
+        ),
+        RootAt::Zfs { dataset, .. } => format!("ZFS {dataset}"),
+    }
+}
+
+fn root_json(r: &Root, os: &Value) -> Value {
+    let o = match &r.at {
+        RootAt::Dev { dev, fstype } => Obj::new()
+            .set("kind", "dev")
+            .set("dev", dev.as_str())
+            .set("fstype", fstype.as_str()),
+        RootAt::Btrfs {
+            dev,
+            uuid,
+            id,
+            path,
+        } => Obj::new()
+            .set("kind", "btrfs")
+            .set("dev", dev.as_str())
+            .set("fstype", "btrfs")
+            .set("uuid", uuid.as_str())
+            .set("subvol", path.as_str())
+            .set("subvol_id", *id),
+        RootAt::Zfs { dataset, .. } => Obj::new()
+            .set("kind", "zfs")
+            .set("dataset", dataset.as_str())
+            .set("fstype", "zfs"),
+    };
+    o.set("abroot", r.abroot.clone())
+        .set("os", os.clone())
+        .build()
+}

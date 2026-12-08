@@ -381,12 +381,45 @@ copland has no stick image in `~/backotter-work/images/linux/test`.
 **Commits:** runner c099d2af; btrfs e4f8cb2b; stack 235a6c84; luks
 ac37746a; md f5209428; zfs 3e2b1a7a; lvm 105cfe78.
 
+## S2 built (2026-12-08)
+
+`bko-holt source open --disk DISK... [--key-file NAME=FILE]... [--altroot
+DIR] [--allow-uncovered] [--json]` and `bko-holt source close [--json]`
+(holt `src/source/`; document `bko-holt-source`, holt-json.md).  It does
+section 1's order with S1's commands and "S2 must" above; every command
+goes through an injectable host, and the unit tests run each layer on fake
+devices (degraded md and ZFS, thin LVM, crypttab renames, D3 and D5
+refusals, partial opens closed again, close twice, the stick refused).
+Where it departs from the plan:
+
+- Key files only: no passphrase prompt (S4's stick script prompts and
+  hands the file over).  `NAME` matches a UUID, `luks-UUID`, a crypttab
+  name, a device, a ZFS dataset or `POOL/keystore`; the files named for a
+  volume are tried first, then the rest.
+- A filesystem on the disks that the installed system doesn't mount
+  stops the open (`uncovered`) unless `--allow-uncovered`, which lists it
+  in `unmounted` instead.
+- Refusals are the `bko-holt-source` document itself (`ok` false,
+  `refused`, exit 1), not a `bko-holt-error`; bad arguments and
+  `not_root` (new) are `bko-holt-error`, exit 2.
+- Refused for now: a partial VG (`vg_partial`), a multi-device btrfs with
+  a device missing, IMSM and DDF md containers (`md_unhandled`).  A stale
+  md member (fewer events) is left out and named in `degraded`.
+- D3 is checked up front for every ext3/4, XFS and btrfs on the stack,
+  mounted or not; D5 for LUKS2 from `luksDump --dump-json-metadata`, for
+  LUKS1 from luksDump's keyslots plus clevis's LUKSMETA slots.
+- md names: mdadm.conf's, else the superblock's name (`/dev/md/NAME`),
+  else `/dev/md/bko-<uuid8>`.  ABRoot's present root from `vos-boot`'s
+  grub.cfg, as lvm.sh does.
+- Inactive boot environments (canmount noauto, mountpoint /) are listed in
+  `unmounted`, so the caller can say they aren't backed up.
+
 ## Steps
 
 | | What | Done when | est. |
 |---|---|---|---|
 | S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
-| S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command | 2 d |
+| S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **built 2026-12-08** (unit tests pass; the hash check in QEMU not run yet) | 2 d |
 | S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields | 1 d |
 | S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below | 1 d |
 | S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below | 1 d |

@@ -597,7 +597,9 @@ and `copy_failed` ("bko-holt-stick-copy"), and `luks-headers`' refusals,
 exit 1: `header_fetch_failed`, `header_mismatch`, and the layout's and
 `copy_failed` ("bko-holt-luks-headers"), and `snapshot-layout`'s, exit 1:
 `no_system_json`, `system_fetch_failed`, `system_refused`, `no_layout`,
-`layout_refused` and `copy_failed` ("bko-holt-snapshot-layout").  `text` is the line text mode prints on stderr, without the
+`layout_refused` and `copy_failed` ("bko-holt-snapshot-layout"), and
+`not_root` (exit 2: `source open` or `close` run by another user than
+root).  `text` is the line text mode prints on stderr, without the
 usage that follows it.  A reader following an events file must take a
 first line with `format` `bko-holt-error` as the whole stream and show its
 `text` (the demo fails it today as "an event with no \"event\"").
@@ -1337,6 +1339,96 @@ for `load` (`src/snaplayout.rs`; stick-config.md's "Which copy wins", step
 - The layout names hosts, disks and paths as a dump does; no secret is in
   it.  bko-rescue keeps OUT in the session's 0700 directory, as it keeps
   the stick's copy.
+
+### `bko-holt-source` (stick-stacks S2)
+
+`bko-holt source open --disk DISK... [--key-file NAME=FILE]... [--altroot
+DIR] [--allow-uncovered] --json` and `bko-holt source close --json`: a
+machine's internal disks opened offline, read-only, layer by layer, and its
+installed system mounted read-only at the altroot (`/mnt/bko-src`) by its
+own fstab and ZFS properties, for the stick's backup or a dump to read
+(`src/source/`; stick-stacks.md section 1 and S2, the first part of
+clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
+`not_root` or `bad_args`).
+
+```json
+{"format": "bko-holt-source", "schema": 1, "version": "0.3.0", "generated": "…", "dry_run": false,
+ "action": "open", "ok": true, "altroot": "/mnt/bko-src",
+ "state_file": "/run/bko-holt/source.json",
+ "disks": [{"name": "vda", "dev": "/dev/vda", "serial": "QM001"}],
+ "opened": [{"kind": "set_ro", "dev": "/dev/vda"},
+            {"kind": "luks", "name": "dm_crypt-0", "dev": "/dev/vda3", "uuid": "…", "version": "2", "key": "any"},
+            {"kind": "vg", "vg": "vg0", "lvs": ["root", "swap"]}],
+ "root": {"kind": "dev", "dev": "/dev/mapper/vg0-root", "fstype": "ext4", "abroot": null,
+          "os": {"id": "ubuntu", "version_id": "26.04", "pretty_name": "Ubuntu 26.04"}},
+ "mounts": [{"target": "/", "source": "/dev/mapper/vg0-root", "fstype": "ext4", "options": "ro,noload"},
+            {"target": "/boot", "source": "/dev/vda2", "fstype": "ext4", "options": "ro,noload"}],
+ "degraded": [], "unmounted": [{"kind": "swap", "name": "/dev/mapper/vg0-swap", "why": "swap: nothing to back up"}],
+ "notes": [], "refused": [], "closed": [], "close_problems": []}
+```
+
+- Order (S1's): every disk `blockdev --setro` (checked with `--getro`)
+  before any tool reads it; then md (`--assemble --readonly
+  --config=none` by UUID from the internal members only, `--run` when
+  degraded, never `--force`), LUKS (`open --readonly`, as `luks-UUID`),
+  LVM (`--devicesfile ""`, a filter accepting only the PVs found,
+  `read_only_volume_list`, no backup or archive; thin LVs by hand with
+  dmsetup and the pool's `read_only` feature), repeated while a layer
+  shows another; then ZFS (`import -f -N -o readonly=on -R ALTROOT`, keys
+  loaded from the key files or Ubuntu's keystore), btrfs (`device scan
+  --forget`, then the internal devices only).  The one root: the
+  filesystem with `/etc/fstab` and an os-release (a pool's `bootfs`, ZFS
+  Boot Menu's active one or the dataset at `/`; ABRoot's present root by
+  `vos-boot`'s grub.cfg); two are `two_roots`.  When the installed system's
+  crypttab, mdadm.conf or kernel command line names a mapping or array
+  otherwise, everything is closed and opened again under those names, so
+  that a dump sees what the system sees.  Then the rest by fstab (devices
+  that resolve outside the named disks refused) and the pools' datasets,
+  parents first.
+- `opened`: what was opened, in order (`set_ro`, `md`, `luks`, `vg`,
+  `pool`, `keystore`, `zfs_key`, `btrfs_scan`).  `key` is the key file's
+  NAME, never its contents: no key or passphrase is read by bko-holt, put
+  in a document or written to the log (`/run/bko-holt/source.log`).
+- `degraded`: `{"kind": "md", "name", "uuid", "level", "raid_devices",
+  "present", "missing", "stale"}` (a member with fewer events is left out
+  and named in `stale`), `{"kind": "zfs", "name", "health", "vdevs"}`.
+  Open goes on; the caller warns.
+- `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
+  outside the mounted trees: snapshots, other roots), `dataset`
+  (canmount off or noauto, other boot environments), `swap`, `missing`
+  (a nofail fstab entry whose device isn't here), `filesystem` (with
+  `--allow-uncovered`).
+- Refusals, exit 1, everything opened closed again (`closed`,
+  `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
+  `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk
+  with a BACKOTTER partition), `in_use` (anything mounted or open on it),
+  `altroot_unsafe`, `already_open` (a state file is there: close first;
+  the other open's things are left alone), `state_unwritable`,
+  `guard_failed`, `md_unreadable`, `md_unhandled` (IMSM and DDF
+  containers), `needs_force`, `not_read_only`, `md_busy`,
+  `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
+  PKCS#11 or clevis tokens), `luks_unreadable`, `no_key`, `name_unsafe`,
+  `lvm_failed`, `vg_partial`, `thin_pool_unhealthy`, `pool_import_failed`,
+  `keystore_missing`, `zfs_failed`, `command_failed`, `log_replay` (D3:
+  an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
+  `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
+  `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  `fstab_device_missing`, `target_unsafe`, `uncovered` (a filesystem on
+  the disks the installed system doesn't mount; `--allow-uncovered` lists
+  it in `unmounted` instead).
+- The state file (`/run/bko-holt/source.json`, 0600, format
+  `bko-holt-source-state`) records each step before it is taken.
+  `source close` undoes them last first (unmount, after unmounting them
+  in other mount namespaces too; dmsetup remove, `vgchange -an`, cryptsetup
+  close, `mdadm --stop`, `zpool export`, `btrfs device scan --forget`),
+  and sets the disks read-write again last, only when everything else
+  closed.  Its document: `action` `close`, `ok`, `nothing_open` (no state
+  file: exit 0), `closed`, `close_problems` (`[{"step", "why"}]`, exit 1),
+  `left` (the steps still recorded: run close again), `refused`
+  (`state_unreadable`).  Closing is idempotent: what is already gone
+  counts as closed.
+- Text mode: one line per mount, degraded layer and unmounted item on
+  stdout; refusals on stderr.
 
 ### `bko-holt-recovery` (J21, RT10p)
 

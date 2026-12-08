@@ -147,6 +147,7 @@ fn version_json_is_the_api_document() {
             "stick_copy",
             "luks_headers",
             "snapshot_layout",
+            "source",
             "error",
         ] {
             assert!(v.get("documents").and_then(|x| x.get(d)).is_some(), "{d}");
@@ -2139,4 +2140,114 @@ fn snapshot_layout_writes_the_snapshots_own_layout() {
     assert!(out(&o).contains(&format!("machine {ID}")), "{}", out(&o));
     let o = run(&["snapshot-layout", "--help"], &[], None);
     assert!(o.status.success() && out(&o).starts_with("Usage: bko-holt snapshot-layout"));
+}
+
+#[test]
+fn source_refuses_its_arguments() {
+    // Refused before anything is looked at, as root or not.
+    for (args, text) in [
+        (
+            &["source", "--json"][..],
+            "bko-holt source: say open or close",
+        ),
+        (
+            &["source", "mount", "--json"],
+            "bko-holt source: say open or close",
+        ),
+        (
+            &["source", "open", "--json"],
+            "bko-holt source open: name the internal disks with --disk",
+        ),
+        (
+            &[
+                "source",
+                "open",
+                "--disk",
+                "vda",
+                "--key-file",
+                "k",
+                "--json",
+            ],
+            "bko-holt source open: --key-file takes NAME=FILE",
+        ),
+        (
+            &[
+                "source",
+                "open",
+                "--disk",
+                "vda",
+                "--key-file",
+                "k=rel/key",
+                "--json",
+            ],
+            "bko-holt source open: --key-file k=...: give the file's absolute path",
+        ),
+        (
+            &[
+                "source",
+                "open",
+                "--disk",
+                "vda",
+                "--key-file",
+                "k=/a",
+                "--key-file",
+                "k=/b",
+                "--json",
+            ],
+            "bko-holt source open: --key-file k=...: k is given twice",
+        ),
+        (
+            &[
+                "source",
+                "open",
+                "--disk",
+                "vda",
+                "--altroot",
+                "/",
+                "--json",
+            ],
+            "bko-holt source open: --altroot needs an absolute directory, not /",
+        ),
+        (
+            &["source", "open", "--disk", "vda", "--frob", "--json"],
+            "bko-holt source open: unknown argument \"--frob\"",
+        ),
+        (
+            &["source", "close", "--disk", "vda", "--json"],
+            "bko-holt source close: unknown argument \"--disk\"",
+        ),
+    ] {
+        let v = assert_error(&run(args, &[], None), 2, "bad_args");
+        assert_eq!(v.get_str("text"), Some(text), "{args:?}");
+    }
+    let v = assert_error(
+        &run(&["source", "close", "--json=2"], &[], None),
+        2,
+        "schema_unknown",
+    );
+    assert!(
+        v.get_str("text").unwrap().contains("--json=2"),
+        "{}",
+        v.pretty()
+    );
+    // Root only (and Linux only).
+    let o = run(&["source", "close", "--json"], &[], None);
+    if !cfg!(target_os = "linux") {
+        assert_error(&o, 2, "bad_args");
+    } else if bko_holt::sys::euid() != 0 {
+        let v = assert_error(&o, 2, "not_root");
+        assert_eq!(
+            v.get_str("text"),
+            Some("bko-holt source close: run it as root")
+        );
+    }
+    // The help.
+    for a in [&["source", "--help"][..], &["source", "open", "-h"]] {
+        let o = run(a, &[], None);
+        assert!(
+            o.status.success() && out(&o).starts_with("Usage: bko-holt source open"),
+            "{}",
+            out(&o)
+        );
+    }
 }

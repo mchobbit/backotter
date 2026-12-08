@@ -56,7 +56,8 @@ pub const FEATURES: &[&str] = &[
 /// The documents this bko-holt writes, each with the schemas it writes.
 /// Grows with RT10's steps (plan: `RT10c`, status: `RT10e`, events: `RT10f`,
 /// stick: `RT10k`, recovery: `RT10p`, `stick_copy`: open question 8,
-/// `luks_headers`: open question 12, `snapshot_layout`: open question 15).
+/// `luks_headers`: open question 12, `snapshot_layout`: open question 15,
+/// `source`: stick-stacks.md's S2, `bko-holt source open` and `close`).
 pub const DOCUMENTS: &[(&str, &[u64])] = &[
     ("plan", &[SCHEMA]),
     ("status", &[SCHEMA]),
@@ -66,6 +67,7 @@ pub const DOCUMENTS: &[(&str, &[u64])] = &[
     ("stick_copy", &[SCHEMA]),
     ("luks_headers", &[SCHEMA]),
     ("snapshot_layout", &[SCHEMA]),
+    ("source", &[SCHEMA]),
     ("error", &[SCHEMA]),
 ];
 
@@ -104,10 +106,12 @@ pub enum ErrorCode {
     NoSystemJson,
     SystemFetchFailed,
     SystemRefused,
+    /// `source open` and `close` run as another user than root (exit 2).
+    NotRoot,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -128,6 +132,7 @@ impl ErrorCode {
         Self::NoSystemJson,
         Self::SystemFetchFailed,
         Self::SystemRefused,
+        Self::NotRoot,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -152,6 +157,7 @@ impl ErrorCode {
             Self::NoSystemJson => "no_system_json",
             Self::SystemFetchFailed => "system_fetch_failed",
             Self::SystemRefused => "system_refused",
+            Self::NotRoot => "not_root",
         }
     }
 }
@@ -1593,7 +1599,8 @@ mod tests {
                 "header_mismatch",
                 "no_system_json",
                 "system_fetch_failed",
-                "system_refused"
+                "system_refused",
+                "not_root"
             ]
         );
         let d = error_doc(

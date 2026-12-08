@@ -81,6 +81,18 @@ Haiku; Redox and Sculpt OS from Linux):
   caller bind-mounts DIR at `TREE/.bko-holt/rawpart` while it backs up
   TREE.  load writes the images back (`raw-write --size --sha256`), zeros
   an empty slot, and leaves `/.bko-holt/rawpart` out of the tree.
+- `bko-holt source open --disk DISK... [--key-file NAME=FILE]...
+  [--altroot DIR] [--allow-uncovered] [--json]` opens a machine's internal
+  disks offline and read-only, layer by layer (md RAID, LUKS, LVM with thin
+  pools, ZFS, btrfs), and mounts its one installed system read-only at
+  `/mnt/bko-src` by its own fstab and ZFS properties, for the rescue stick's
+  backup or a dump to read; `bko-holt source close [--json]` closes it all
+  again, last first, from the state file in `/run/bko-holt` (`src/source/`;
+  holt-json.md, "bko-holt-source"; docs/design/stick-stacks.md, S2).  Every
+  disk is set read-only (`blockdev --setro`) before any tool reads it;
+  nothing is forced, resynced or replayed, and a journal or log that needs
+  replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, or an
+  array that needs `--force` stops it.  Root and Linux only.
 - `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; `src/load/zfsmount.rs`)
   mounts a ZFS dataset at DIR whatever its mountpoint says, which illumos'
   own `mount -F zfs` does for legacy ones only, and changes no property:

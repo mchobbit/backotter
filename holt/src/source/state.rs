@@ -1,0 +1,155 @@
+//! The state file, `/run/bko-holt/source.json`: every step `source open`
+//! took, in order, each recorded before it is taken, so `close` (or open's
+//! own clean-up) undoes them last first, after a crash too.
+
+use super::host::Host;
+use crate::json::{Obj, Value};
+
+pub const FORMAT: &str = "bko-holt-source-state";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// `blockdev --setro` on a disk; undone by `--setrw`, last of all.
+    SetRo { dev: String },
+    /// `btrfs device scan --forget`, then the internal members scanned;
+    /// undone by forgetting again.
+    BtrfsScan,
+    /// An md array assembled read-only; `mdadm --stop`.
+    Md { dev: String },
+    /// A LUKS mapping opened read-only; `cryptsetup close`.
+    Luks { name: String },
+    /// A volume group's LVs activated read-only; `vgchange -an` with the
+    /// same `--config` (only the internal PVs seen).
+    Vg { vg: String, config: String },
+    /// A device-mapper device made by hand (a read-only thin pool or thin
+    /// LV); `dmsetup remove`.
+    Dm { name: String },
+    /// A pool imported read-only; `zpool export`.
+    Pool { pool: String },
+    /// A read-only mount; `umount`.
+    Mount { target: String },
+}
+
+impl Step {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::SetRo { dev } => Obj::new().set("kind", "set_ro").set("dev", dev.as_str()),
+            Self::BtrfsScan => Obj::new().set("kind", "btrfs_scan"),
+            Self::Md { dev } => Obj::new().set("kind", "md").set("dev", dev.as_str()),
+            Self::Luks { name } => Obj::new().set("kind", "luks").set("name", name.as_str()),
+            Self::Vg { vg, config } => Obj::new()
+                .set("kind", "vg")
+                .set("vg", vg.as_str())
+                .set("config", config.as_str()),
+            Self::Dm { name } => Obj::new().set("kind", "dm").set("name", name.as_str()),
+            Self::Pool { pool } => Obj::new().set("kind", "pool").set("pool", pool.as_str()),
+            Self::Mount { target } => Obj::new()
+                .set("kind", "mount")
+                .set("target", target.as_str()),
+        }
+        .build()
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let s = |k: &str| v.get_str(k).map(str::to_string);
+        Some(match v.get_str("kind")? {
+            "set_ro" => Self::SetRo { dev: s("dev")? },
+            "btrfs_scan" => Self::BtrfsScan,
+            "md" => Self::Md { dev: s("dev")? },
+            "luks" => Self::Luks { name: s("name")? },
+            "vg" => Self::Vg {
+                vg: s("vg")?,
+                config: s("config")?,
+            },
+            "dm" => Self::Dm { name: s("name")? },
+            "pool" => Self::Pool { pool: s("pool")? },
+            "mount" => Self::Mount {
+                target: s("target")?,
+            },
+            _ => return None,
+        })
+    }
+
+    /// The command that undoes it, as the log and the documents show it.
+    pub fn undo_words(&self) -> String {
+        match self {
+            Self::SetRo { dev } => format!("blockdev --setrw {dev}"),
+            Self::BtrfsScan => "btrfs device scan --forget".into(),
+            Self::Md { dev } => format!("mdadm --stop {dev}"),
+            Self::Luks { name } => format!("cryptsetup close {name}"),
+            Self::Vg { vg, .. } => format!("vgchange -an {vg}"),
+            Self::Dm { name } => format!("dmsetup remove {name}"),
+            Self::Pool { pool } => format!("zpool export {pool}"),
+            Self::Mount { target } => format!("umount {target}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub path: String,
+    pub altroot: String,
+    pub steps: Vec<Step>,
+}
+
+impl State {
+    pub fn to_json(&self) -> Value {
+        Obj::new()
+            .set("format", FORMAT)
+            .set("schema", 1u64)
+            .set("version", env!("CARGO_PKG_VERSION"))
+            .set("altroot", self.altroot.as_str())
+            .set(
+                "steps",
+                self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
+            )
+            .build()
+    }
+
+    /// PATH's state; Ok(None) when there is no file.
+    ///
+    /// # Errors
+    ///
+    /// Why the file there can't be read as one.
+    pub fn load(h: &dyn Host, path: &str) -> Result<Option<Self>, String> {
+        if !h.lexists(path) {
+            return Ok(None);
+        }
+        let text = h
+            .read(path)
+            .ok_or_else(|| format!("{path} can't be read"))?;
+        let v =
+            crate::json::parse(&text).map_err(|e| format!("{path} isn't JSON: {}", e.message))?;
+        if v.get_str("format") != Some(FORMAT) || v.get_u64("schema") != Some(1) {
+            return Err(format!("{path} isn't a {FORMAT} document of schema 1"));
+        }
+        let altroot = v
+            .get_str("altroot")
+            .ok_or_else(|| format!("{path} names no altroot"))?
+            .to_string();
+        let mut steps = Vec::new();
+        for s in v.get_arr("steps").map(Vec::as_slice).unwrap_or_default() {
+            steps.push(Step::from_json(s).ok_or_else(|| {
+                format!(
+                    "{path} has a step this bko-holt doesn't know: {}",
+                    s.compact()
+                )
+            })?);
+        }
+        Ok(Some(Self {
+            path: path.to_string(),
+            altroot,
+            steps,
+        }))
+    }
+
+    /// Writes the file.  NEW: the first write, which fails when a file is
+    /// there already (another open).
+    ///
+    /// # Errors
+    ///
+    /// Why it couldn't be written.
+    pub fn save(&self, h: &dyn Host, new: bool) -> Result<(), String> {
+        h.write_private(&self.path, &self.to_json().pretty(), new)
+    }
+}

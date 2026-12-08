@@ -17,6 +17,8 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR]
        bko-holt luks-headers LAYOUT DIR --repo REPO [--password-file FILE] [--json] ...
        bko-holt snapshot-layout OUT --repo REPO [--password-file FILE] [--json] ...
        bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR
+       bko-holt source open --disk DISK... [--key-file NAME=FILE]... [--json] ...
+       bko-holt source close [--json]
        bko-holt -h | --help | -V | --version | --license
 
   dump        writes a JSON description of this system's disk layout
@@ -44,9 +46,12 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR]
               copies the raw partitions a dump lists (sparse, checked
               against its sizes and SHA-256s) into DIR, for a backup to
               take with DIR bind-mounted at TREE/.bko-holt/rawpart
+  source      opens a machine's internal disks read-only, layer by layer
+              (md, LUKS, LVM, ZFS, btrfs), and mounts its installed system
+              read-only for a backup to read; `source close` closes it all
 
-`bko-holt dump --help`, `bko-holt load --help` and `bko-holt report-bug --help`
-say more.
+`bko-holt dump --help`, `bko-holt load --help`, `bko-holt report-bug --help`
+and `bko-holt source --help` say more.
 
 bko-holt is free software under the GNU GPL, version 3 or later, and comes
 with NO WARRANTY.  `bko-holt --license` prints the license.
@@ -178,6 +183,7 @@ fn main() -> ExitCode {
         Some("recovery-words") => ExitCode::from(bko_holt::recoverycmd::main(&args[1..])),
         Some("luks-headers") => ExitCode::from(bko_holt::luksfetch::main(&args[1..])),
         Some("snapshot-layout") => ExitCode::from(bko_holt::snaplayout::main(&args[1..])),
+        Some("source") => ExitCode::from(bko_holt::source::main(&args[1..])),
         // Not in the usage: run by load's close, partition and boot stages.
         Some("snapcore-boot-areas" | "boot-areas") => {
             ExitCode::from(bko_holt::load::snapcore::boot_areas_main(&args[1..]))

@@ -1,0 +1,219 @@
+//! Undoing what `source open` did, last first: unmount (after taking the
+//! mounts out of every other mount namespace that copied them: S1 saw them
+//! spread into chronyd, udevd, logind and others), export pools, remove the
+//! hand-made device-mapper devices, deactivate VGs, stop arrays, close LUKS,
+//! and only when all of that went, `blockdev --setrw`.  Each step checks
+//! first whether its thing is still there, so a second close, or a close
+//! after a partial open or a crash, does what is left and nothing more.
+
+use super::host::Host;
+use super::state::{State, Step};
+use crate::mounts::parse_mountinfo;
+
+/// Whether TARGET is a mount point here (this namespace's mountinfo).
+pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
+    h.read("/proc/self/mountinfo")
+        .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
+}
+
+/// Undoes STEP if its thing is still there.
+///
+/// # Errors
+///
+/// The undoing command's failure, said.
+pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
+    let run = |argv: &[&str]| {
+        let o = h.run(argv);
+        if o.ok() {
+            Ok(())
+        } else {
+            Err(format!("{}: {}", super::shell_words(argv), o.why()))
+        }
+    };
+    match step {
+        Step::SetRo { dev } => run(&["blockdev", "--setrw", dev]),
+        Step::BtrfsScan => run(&["btrfs", "device", "scan", "--forget"]),
+        Step::Md { dev } => {
+            if h.lexists(dev) {
+                run(&["mdadm", "--stop", dev])
+            } else {
+                Ok(())
+            }
+        }
+        Step::Luks { name } | Step::Dm { name } => {
+            if !h.lexists(&format!("/dev/mapper/{name}")) {
+                return Ok(());
+            }
+            if matches!(step, Step::Luks { .. }) {
+                run(&["cryptsetup", "close", name])
+            } else {
+                run(&["dmsetup", "remove", name])
+            }
+        }
+        Step::Vg { vg, config } => {
+            let argv = [
+                "vgchange",
+                "-an",
+                "--devicesfile",
+                "",
+                "--config",
+                config.as_str(),
+                vg.as_str(),
+            ];
+            let o = h.run(&argv);
+            // Its PVs gone already: nothing of it can be active.
+            if o.ok() || o.stderr.contains("not found") {
+                Ok(())
+            } else {
+                Err(format!("vgchange -an {vg}: {}", o.why()))
+            }
+        }
+        Step::Pool { pool } => {
+            if h.run(&["zpool", "list", "-H", "-o", "name", pool]).ok() {
+                run(&["zpool", "export", pool])
+            } else {
+                Ok(())
+            }
+        }
+        Step::Mount { target } => {
+            if is_mounted(h, target) {
+                run(&["umount", target])
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Takes each of ROOTS (and what is under it) out of every other mount
+/// namespace that has it: a service started while the tree was mounted got
+/// a copy, which holds the filesystem (and the stack under it) open.
+pub fn release(h: &dyn Host, roots: &[String]) {
+    if roots.is_empty() {
+        return;
+    }
+    let me = h.readlink("/proc/self/ns/mnt");
+    let mut seen: Vec<String> = me.iter().cloned().collect();
+    for pid in h.list("/proc") {
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(info) = h.read(&format!("/proc/{pid}/mountinfo")) else {
+            continue;
+        };
+        let mounts = parse_mountinfo(&info);
+        let has: Vec<&String> = roots
+            .iter()
+            .filter(|r| {
+                mounts
+                    .iter()
+                    .any(|m| m.target == **r || m.target.starts_with(&format!("{r}/")))
+            })
+            .collect();
+        if has.is_empty() {
+            continue;
+        }
+        let Some(ns) = h.readlink(&format!("/proc/{pid}/ns/mnt")) else {
+            continue;
+        };
+        if seen.contains(&ns) {
+            continue;
+        }
+        seen.push(ns.clone());
+        for r in has {
+            h.log(&format!(
+                "taking {r} out of mount namespace {ns} (pid {pid})"
+            ));
+            let _ = h.run(&["nsenter", "-t", &pid, "-m", "umount", "--recursive", r]);
+        }
+    }
+}
+
+/// The mount steps' targets that aren't under another's: what `release`
+/// takes out of the other namespaces.
+pub fn mount_roots(steps: &[Step]) -> Vec<String> {
+    let targets: Vec<&String> = steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Mount { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    let mut out: Vec<String> = targets
+        .iter()
+        .filter(|t| {
+            !targets
+                .iter()
+                .any(|o| o != *t && t.starts_with(&format!("{}/", o.trim_end_matches('/'))))
+        })
+        .map(|t| (*t).clone())
+        .collect();
+    out.dedup();
+    out
+}
+
+/// What a close did: each step undone (its words), and each that couldn't
+/// be, with why.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub undone: Vec<String>,
+    pub problems: Vec<(String, String)>,
+}
+
+/// Undoes STATE's steps, last first, saving the state file as they go:
+/// all but the `SetRo` ones when `keep_guard`; else those too, but only when
+/// everything else went (a disk keeps its guard while anything on it is
+/// still open).  A step that can't be undone stays in the file and the
+/// close goes on with the others.  The file is removed once no step is
+/// left (and not `keep_guard`).
+pub fn close_steps(h: &dyn Host, state: &mut State, keep_guard: bool) -> Closed {
+    let mut c = Closed::default();
+    release(h, &mount_roots(&state.steps));
+    let mut i = state.steps.len();
+    while i > 0 {
+        i -= 1;
+        let step = state.steps[i].clone();
+        if matches!(step, Step::SetRo { .. }) {
+            continue;
+        }
+        match undo(h, &step) {
+            Ok(()) => {
+                c.undone.push(step.undo_words());
+                state.steps.remove(i);
+                let _ = state.save(h, false);
+            }
+            Err(e) => c.problems.push((step.undo_words(), e)),
+        }
+    }
+    if keep_guard {
+        return c;
+    }
+    if !c.problems.is_empty() {
+        for s in &state.steps {
+            if matches!(s, Step::SetRo { .. }) {
+                c.problems.push((
+                    s.undo_words(),
+                    "left read-only: something on it couldn't be closed".into(),
+                ));
+            }
+        }
+        return c;
+    }
+    let mut i = state.steps.len();
+    while i > 0 {
+        i -= 1;
+        let step = state.steps[i].clone();
+        match undo(h, &step) {
+            Ok(()) => {
+                c.undone.push(step.undo_words());
+                state.steps.remove(i);
+                let _ = state.save(h, false);
+            }
+            Err(e) => c.problems.push((step.undo_words(), e)),
+        }
+    }
+    if state.steps.is_empty() {
+        h.remove(&state.path);
+    }
+    c
+}

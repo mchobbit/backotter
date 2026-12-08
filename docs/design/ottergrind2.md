@@ -1,6 +1,7 @@
 # Spec: OtterGrind2, a find-and-fix loop that grinds for obscure bugs
 
-Status: **rev 5, approved rev 4 + build corrections**. Rev 4 was
+Status: **rev 5, approved rev 4 + build corrections** (rev 5: fixers
+pinned to Opus High, user 2026-12-08). Rev 4 was
 APPROVED by the user 2026-12-08: after three adversarial
 reviews and the user's decisions of 2026-12-08 (no fork work; the fault
 guest is debian13-stack; `og2/<YYYYMMDD>` branches on Bigfoot; the `[bb]`
@@ -10,7 +11,7 @@ under "Covered by the approval"; §14's open items are checks made during
 the build, none needing the user. Rev 5 (2026-12-08) brings the text in
 line with what OG2-2, OG2-3 and OG2-4 built (the SIG text, the overlay's
 shims, the plant copies, the held Phase 2 files, ledger and rebalance
-rules); no policy changes. No host touched (OtterGrind1 holds the farm);
+rules); no other policy change. No host touched (OtterGrind1 holds the farm);
 facts come from the tree and the controller's host facts; *unverified*
 ones get a check in OG2-1.
 
@@ -709,7 +710,7 @@ matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2).
 
 | Piece | Change |
 |---|---|
-| `testvm/ottergrind/ottergrind2.js` | a copy of ottergrind1.js's skeleton with the phases below and OG2's args; shared helpers stay duplicated (no edit to ottergrind1.js while OG1 may run). `FORK_FIXES = false` hard-wired, with no arg; the `ON_MAIN` grants of `vm-store publish` and new guests dropped. Its RULES say, on either branch: "No fork commits on either controller. A t2 row or og2 finding whose cause is in restic-bko or rustic-bko is Classify kind `user-fork` → `og2 fork-item`. No new guests, no vm-store publish." (§15 tests it) |
+| `testvm/ottergrind/ottergrind2.js` | a copy of ottergrind1.js's skeleton with the phases below and OG2's args; shared helpers stay duplicated (no edit to ottergrind1.js while OG1 may run). `FORK_FIXES = false` hard-wired, with no arg; the `ON_MAIN` grants of `vm-store publish` and new guests dropped. It keeps OtterGrind1's `M_FIX`: fixers, re-fixers and adversarial reviewers run as Opus at High effort (`model_fix` `opus`, `effort_fix` `high`), never max, xhigh or ultra; light models only for Start, Classify, waiters and lines review. Its RULES say, on either branch: "No fork commits on either controller. A t2 row or og2 finding whose cause is in restic-bko or rustic-bko is Classify kind `user-fork` → `og2 fork-item`. No new guests, no vm-store publish." (§15 tests it) |
 | `testvm/ottergrind/preflight` | `--og2` (Phase 2) runs OG2-3's `testvm/og2/preflight-og2` (also `og2 preflight`): og2's controller dirs, `host-check` results not older than 7 days, no `OG2-PLANT` or `OG2-OVERLAY` in holt/ or rescue/ (nor og2-wt), the plants' and overlay's markers, no stray `*.wrap`. The preflight edit is held as `testvm/og2/phase2/preflight-og2.diff`, applied with Phase 2; OG2-12 only calls it |
 | `testvm/og2/og2` | `dispatch`, `status`, `stop`, `collect`, `dedup`, `regress`, `replay`, `fork-item`, `fork-prompt`, `check-weak`, `prove`, `grind`, `merge-findings`, `self-test`; host job classes `fuzz`, `prop`, `guest`, `fault`, `faultguest`, `rescuer`, `layout`, `san`, `mutants`, `minimize`, `replay`, `build` |
 | CLS, FIX schemas | CLS adds kinds `weak-test`, `output-change`, `known`, `regressed`, `unminimized`, `user-fork` (any restic-bko or rustic-bko finding, og2's or a t2 row's), and `sig`, `source`; FIX adds `regress_test` (the failing test written first) and `sig` |
@@ -723,8 +724,8 @@ matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2).
 | 3 Cycles, `c` from `start`: Start (light) | OtterGrind1's Start (claim, locks, beacons, on Bigfoot the merge of `origin/main` into `og2/<YYYYMMDD>`, `loop-wt`, sync and reproject, the due t2 words detached), then `og2 dispatch c --wall W --hosts GRIND_HOSTS --after-net 20m`, detached, pid in `cN.pids` with family `og2`. The window opens with `replay` and `minimize` jobs; console jobs first among the VM jobs (§11) |
 | Wait, Collect | scripted waiters on `cN.pids`; `og2 collect && og2 dedup` writes `out/cN-findings.tsv` |
 | Classify (light) | t2's non-PASS rows as OtterGrind1, but a FAIL in a fork:\* or fork-root:\* gate layer (§2.30), or a stic or other cell, whose cause is in restic-bko or rustic-bko (not the harness) is `user-fork`, never a fixer's; og2 findings as bug, weak-test, flake, harness, upstream, infra, output-change, user-fork, unminimized or known |
-| Triage (background) | a High fixer per SIG group: `og2 regress SIG` first, root cause, smallest fix, local checks only (`holt-warm test CLAIM-og2-SIG8`, a tag per fixer, CLAUDE.md:134; `og2 replay SIG`); commit; no farm rerun. weak-test: the test only, then `og2 check-weak`. output-change: a user item (§9). user-fork: `og2 fork-item SIG` (light), no code change, no fork touched (§12) |
-| Review | High, read-only, when a commit touches non-test holt/src or restore output (CLAUDE.md:92-93); S1/S2 go to a refixer. A new `mutants-skip.tsv` line: a light lines-review |
+| Triage (background) | an Opus High fixer per SIG group (`model_fix`, `effort_fix`): `og2 regress SIG` first, root cause, smallest fix, local checks only (`holt-warm test CLAIM-og2-SIG8`, a tag per fixer, CLAUDE.md:134; `og2 replay SIG`); commit; no farm rerun. weak-test: the test only, then `og2 check-weak`. output-change: a user item (§9). user-fork: `og2 fork-item SIG` (light), no code change, no fork touched (§12) |
+| Review | Opus High, read-only, when a commit touches non-test holt/src or restore output (CLAUDE.md:92-93); S1/S2 go to a refixer. A new `mutants-skip.tsv` line: a light lines-review |
 | 4 Close | as OtterGrind1, plus the corpus merge and the fork items |
 | 5 Freeze | BkoTest2All as OtterGrind1 (no round to build), `og2 replay --all` beside it (§8.4) |
 | 6 Report | OtterGrind1's, plus per source slot-hours, targets, coverage end points, SIGs found, fixed and open, known-site counts, user items, weak tests, proofs, and "For the forks' team" listing every fork item and pointing to `out/fork-items/PROMPT.md` (`og2 fork-prompt`, §5.5). `smoke: true` skips the freeze |
@@ -780,6 +781,8 @@ of SSD writes per host per day by `og2:` tags (t2's 50 GB is shared,
 (`WORK/og2`), `canary_plants` 2, `handoff_ssh` (§5.5; required on the
 Mac), `smoke` (false); `branch`: `main` on the Mac, `og2/<YYYYMMDD>` on
 Bigfoot (§8.7). No `fork_fixes` arg: fork fixes are off (§8.2).
+OtterGrind1's `model_fix` (`opus`) and `effort_fix` (`high`) stay as they
+are (§8.2).
 
 ### 8.7 Two controllers
 

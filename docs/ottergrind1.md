@@ -56,6 +56,8 @@ set), `notes_dir` (`WORK/og-LABEL`), `loop_wt`
 (`WORK/loop-wt`), `remote` (`origin`), `forks_dir` (`~/git`), `fork_fixes`
 (true on main, false on a branch), `coauthor` (the Co-Authored-By name),
 `model_light` (`sonnet`), `model_wait` (`haiku`), `effort_fix` (`high`),
+`model_fix` (`opus`: the model of fixers, re-fixers, reviews, the coverage
+planner, the freeze start and the report),
 `wait_rounds` (20), `freeze_wait_rounds` (14), `usage_pause_pct` (90; 0 turns
 the guard off), `usage_wait_checks` (5), `claim_hours` (8), `resume_c1`
 (`{runs, pidfile}`: classify a paused cycle 1 without rerunning it),
@@ -216,7 +218,8 @@ physical testbeds.
      a line shows an error our code could cause; all benign: accept. Anything
      else, rejected lines, flakes and infra: one High fixer per grouped entry
      (infra: confirm it is the host or network, else fix the missing retry or
-     timeout).
+     timeout). Fixers run as Opus at High effort (`model_fix`,
+     `effort_fix`).
    - **Fixer rules**: confirm from the records (reproduce only if they cannot
      show the cause); root cause; failing test first where there are tests;
      smallest fix; unit and local checks only (t2 self-test,

@@ -1601,6 +1601,27 @@ print(d[0]["checksum"] if d else "")' "$1"
                 step "GRUB's default entry is kernel $v's"
             fi
         fi
+        # The UEFI guest's copy of GRUB at the fallback path (install.sh's
+        # grub2-install --removable: EFI/BOOT/BOOTX64.EFI, which vm-run's
+        # fresh variable store boots, having no pclinuxos entry): grub2-efi's
+        # update rewrites only EFI/pclinuxos/grubx64.efi and /boot/grub2's
+        # modules, so the copy stayed the install's core under the new
+        # modules (pclinuxos's 2026-12-06 update; the trap that broke
+        # guix15-lvm and guix15-zfs, see Guix above).  So the copy follows the
+        # binary, after everything here that installs GRUB.  The ESP is at
+        # /boot/EFI (mylive-install's), the others in case; pclinuxos-bios
+        # has none.  Its names are found case-blind (vfat) and kept.
+        for e in /boot/EFI /boot/efi /efi; do
+            g=$(find "$e" -maxdepth 3 -ipath "$e/EFI/pclinuxos/grubx64.efi" -type f 2>/dev/null | head -n 1)
+            b=$(find "$e" -maxdepth 3 -ipath "$e/EFI/BOOT/BOOTX64.EFI" -type f 2>/dev/null | head -n 1)
+            [ -n "$g" ] && [ -n "$b" ] || continue
+            if ! cmp -s "$g" "$b"; then
+                cp "$g" "$b.new" && mv -f "$b.new" "$b" && sync || exit 1
+                cmp -s "$g" "$b" || exit 1
+                step "${b#"$e"/} is ${g#"$e"/} again"
+            fi
+            break
+        done
         dnf clean all || exit 1
     # t2-section: Linux.dnf
     # Not BigLinux's dnf (and yum), a script that only execs pamac.

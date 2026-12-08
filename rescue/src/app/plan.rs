@@ -192,6 +192,8 @@ pub struct Key {
     pub group: String,
     pub kind: String,
     pub names: Vec<String>,
+    /// The source devices it sits on (the start-up prompts' `device`).
+    pub devices: Vec<String>,
     pub holds: Vec<String>,
     pub unlock: String,
     pub new_ok: bool,
@@ -363,6 +365,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             group: st(k, "group").unwrap_or_default(),
             kind: st(k, "kind").unwrap_or_default(),
             names: strs(k, "names"),
+            devices: strs(k, "devices"),
             holds: strs(k, "holds"),
             unlock: st(k, "unlock").unwrap_or_default(),
             new_ok: k.get_bool("new_ok") == Some(true),

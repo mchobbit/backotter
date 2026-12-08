@@ -122,7 +122,12 @@ struct Fake {
     snapshots: Option<Vec<u8>>,
     /// The plans' `tokens`, in place of the scenario's (`[]`).
     tokens: Option<&'static str>,
+    /// The plans' `keys`, in place of lovelace's one group (`LOVELACE_KEYS`).
+    keys: Option<&'static str>,
 }
+
+/// lovelace's plans' `keys`, as recorded: cryptroot and cryptsrv, one group.
+const LOVELACE_KEYS: &str = r#"[{"group": "cryptroot", "kind": "luks", "names": ["cryptroot", "cryptsrv"], "devices": ["sda3", "sdb1"], "holds": ["/", "/srv"], "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": true}]"#;
 
 #[derive(Clone)]
 enum Luks {
@@ -367,6 +372,9 @@ impl Fake {
                         if let Some(t) = self.tokens {
                             stdout = String::from_utf8(stdout).unwrap().replace("\"tokens\":[]", &format!("\"tokens\":{t}")).into_bytes();
                         }
+                        if let Some(k) = self.keys {
+                            stdout = String::from_utf8(stdout).unwrap().replace(LOVELACE_KEYS, k).into_bytes();
+                        }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
                     None => Output { code: Some(98), stderr: format!("fake: no call of {} matches {a:?}", self.disks).into_bytes(), ..Output::default() },
@@ -591,6 +599,7 @@ fn t_with(holt: &str, rustic: &str, wh: Where, dry_run: bool, f: impl FnOnce(&mu
         snaplayout: None,
         snapshots: None,
         tokens: None,
+        keys: None,
     };
     f(&mut fake);
     let session = Session::new(&base).unwrap();
@@ -960,7 +969,7 @@ fn rustics_failures_each_have_their_help() {
             }
         }
         let base = t.base.0.clone();
-        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, no_fit: false, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None, tokens: None };
+        let fake = Fake { base: base.clone(), holt: "stick-three".into(), version: None, no_fit: false, stick: None, rustic: "lovelace".into(), disks: "app-lovelace".into(), config: None, seen: t.seen.clone(), tools: vec!["bko-holt", "rustic-bko"], in_turn: false, copy: None, luks: None, snaplayout: None, snapshots: None, tokens: None, keys: None };
         t.app = App::new(Box::new(Failing(fake, stderr)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
         let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, B(B_RAW), Reply::Ok, Back, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit, "{title}");
@@ -1912,6 +1921,69 @@ fn the_keyboard_at_start_up_is_offered_before_the_passphrase() {
     assert_eq!(t.app.keyboard.set, keyboard::Xkb::of(&keyboard::US));
     assert!(t.seen.borrow().layouts.last().is_some_and(|l| l == "-layout us"), "{:?}", t.seen.borrow().layouts);
     ui.golden("Keyboard for the disk passphrase", 0, "boot-keyboard");
+}
+
+/// lovelace's stick with two start-up prompts (holt-json.md's open
+/// question 34): cryptroot asked by the initramfs in US, cryptsrv by the
+/// running system in German.
+fn two_prompts_stick() -> String {
+    String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap().replacen(
+        r#""keyboard":null"#,
+        r#""keyboard":{"canonical":{"layout":"de","variant":null,"from":"xkb"},"boot_prompt":{"where":"initramfs","builder":"initramfs-tools","native":null,"us_fallback":null,"why":"two start-up prompts in different layouts","xkb":null},"prompts":[{"kind":"luks","name":"cryptroot","uuid":null,"device":"sda3","where":"initramfs","xkb":{"layout":"us","variant":null}},{"kind":"luks","name":"cryptsrv","uuid":null,"device":"sdb1","where":"system","xkb":{"layout":"de","variant":null}}],"desktop":[]}"#,
+        1,
+    )
+}
+
+/// lovelace's two containers as two keys, each its own passphrase.
+const TWO_KEYS: &str = r#"[{"group": "cryptroot", "kind": "luks", "names": ["cryptroot"], "devices": ["sda3"], "holds": ["/"], "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false}, {"group": "cryptsrv", "kind": "luks", "names": ["cryptsrv"], "devices": ["sdb1"], "holds": ["/srv"], "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false}]"#;
+
+#[test]
+fn each_passphrase_gets_its_own_prompts_layout() {
+    let stick = two_prompts_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(TWO_KEYS);
+    });
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        // US for /, then German for /srv.
+        &[Reply::Yes, Secrets(vec![pass.clone(), pass.clone()])],
+        &[Reply::Yes, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let titles = ui.titles();
+    assert_eq!(titles.iter().filter(|x| *x == "Keyboard for the disk passphrase").count(), 2, "{titles:?}");
+    let first = ui.flat("Keyboard for the disk passphrase", 0);
+    assert!(first.contains("When lovelace starts, it asks for the passphrase for / before its German layout is loaded, so the keyboard acts as English (US) there."), "{first}");
+    let second = ui.flat("Keyboard for the disk passphrase", 1);
+    assert!(second.contains("When lovelace starts, it asks for the passphrase for /srv with the keyboard acting as German (de).  This stick is set to English (US)."), "{second}");
+    assert!(second.contains("< Switch to German (de) >") && second.contains("< Keep English (US) >"), "{second}");
+    assert!(ui.flat("Passphrase 1 of 2", 0).contains("Keyboard: English (US), as at lovelace's start-up prompt."));
+    assert!(ui.flat("Passphrase 2 of 2", 0).contains("Keyboard: German (de), as at lovelace's start-up prompt."));
+    let layouts = t.seen.borrow().layouts.clone();
+    assert_eq!(layouts.iter().rev().take(2).cloned().collect::<Vec<_>>(), ["-layout de", "-layout us"], "{layouts:?}");
+    ui.golden("Keyboard for the disk passphrase", 1, "boot-keyboard-second");
+}
+
+#[test]
+fn one_passphrase_at_two_layouts_is_said_not_offered() {
+    let stick = two_prompts_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(!ui.titles().iter().any(|x| x == "Keyboard for the disk passphrase"), "{:?}", ui.titles());
+    let pp = ui.flat("Passphrase 1 of 1", 0);
+    assert!(pp.contains("Keyboard: German (de).  lovelace asks for this passphrase at start-up in English (US), then in German (de): plain letters and digits that type the same in each are the safest."), "{pp}");
 }
 
 #[test]

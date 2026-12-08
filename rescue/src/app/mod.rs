@@ -291,8 +291,9 @@ pub struct App {
     pub(crate) confirmed_erase: bool,
     /// Why the Disks overview didn't go on, for its notice.
     pub(crate) disks_notice: Option<String>,
-    /// The keyboard at start-up was offered.
-    pub(crate) boot_offered: bool,
+    /// The keys (plan groups) the keyboard at start-up was offered for:
+    /// once each (holt-json.md's open question 34).
+    pub(crate) boot_offered: Vec<String>,
     /// bko-holt's RUN_DIR, from its api document: where its lock is.
     pub(crate) run_dir: Option<PathBuf>,
     /// Its api document lists `snapshot_layout`: a snapshot's own layout
@@ -371,7 +372,7 @@ impl App {
             confirmed: Vec::new(),
             confirmed_erase: false,
             disks_notice: None,
-            boot_offered: false,
+            boot_offered: Vec::new(),
             run_dir: None,
             snapshot_layouts: false,
             fit_per_disk: false,
@@ -711,7 +712,7 @@ impl App {
         self.confirmed.clear();
         self.disks_notice = None;
         // Another machine's start-up prompt, or the same one's again.
-        self.boot_offered = false;
+        self.boot_offered.clear();
     }
 
     /// The machine chosen, if one is.

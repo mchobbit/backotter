@@ -722,13 +722,29 @@ pub fn kb_not_at_start(set: &str, host: &str, there: &str) -> String {
 pub fn kb_start_unknown(set: &str, host: &str) -> String {
     format!("Keyboard: {set}.  Which layout {host}'s start-up prompt uses isn't known; plain letters and digits are the safest.")
 }
+/// THERE: the layouts of the prompts that ask it, in order (holt-json.md's
+/// open question 34: GRUB's US, then the initramfs's German).
+pub fn kb_start_differs(set: &str, host: &str, there: &[String]) -> String {
+    format!("Keyboard: {set}.  {host} asks for this passphrase at start-up in {}: plain letters and digits that type the same in each are the safest.", there.join(", then in "))
+}
+/// What a passphrase opens, for the start-up keyboard's screen when there
+/// is more than one: `the passphrase for /home`.
+pub fn passphrase_for(names: &[String], holds: &[String]) -> String {
+    if holds.is_empty() {
+        format!("the passphrase of {}", names.join(", "))
+    } else {
+        format!("the passphrase for {}", holds.join(", "))
+    }
+}
 pub const BOOT_KB_TITLE: &str = "Keyboard for the disk passphrase";
 /// OWN is the machine's own layout (`keyboard.canonical`), when the
-/// backup names it; MOVES what differs between the two, when known.
-pub fn boot_kb(host: &str, now: &str, there: &str, own: Option<&str>, moves: Option<&str>) -> String {
+/// backup names it; MOVES what differs between the two, when known; WHICH
+/// the passphrase (`passphrase_for`) when there is more than one.
+pub fn boot_kb(host: &str, now: &str, there: &str, own: Option<&str>, moves: Option<&str>, which: Option<&str>) -> String {
+    let which = which.unwrap_or("the disk passphrase");
     let first = match own {
-        Some(own) => format!("When {host} starts, it asks for the disk passphrase before its {own} layout is loaded, so the keyboard acts as {there} there."),
-        None => format!("When {host} starts, it asks for the disk passphrase with the keyboard acting as {there}.  This stick is set to {now}."),
+        Some(own) => format!("When {host} starts, it asks for {which} before its {own} layout is loaded, so the keyboard acts as {there} there."),
+        None => format!("When {host} starts, it asks for {which} with the keyboard acting as {there}.  This stick is set to {now}."),
     };
     let last = match moves {
         Some(m) => format!("With {there} on a {now} keyboard, {m}.  A passphrase of the other letters, digits and spaces types the same with either layout."),
@@ -1354,7 +1370,10 @@ mod tests {
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
             review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
-            boot_kb("lovelace", "German", "English (US)", Some("German"), Some(YZ_SWAPPED_BOOT)),
+            boot_kb("lovelace", "German", "English (US)", Some("German"), Some(YZ_SWAPPED_BOOT), None),
+            boot_kb("lovelace", "English (US)", "German", None, None, Some("the passphrase for /home")),
+            kb_start_differs("English (US)", "lovelace", &["English (US)".to_string(), "German".to_string()]),
+            passphrase_for(&["cryptroot".to_string()], &[]),
             by_size_text("12.9 GB vdb"),
             by_size_tail("12.9 GB vdb", true),
             review_unshown("sdq"),

@@ -198,9 +198,6 @@ impl App {
         if keys.is_empty() {
             return self.after_keys(ui);
         }
-        if let Some(g) = self.boot_keyboard(ui) {
-            return g;
-        }
         Go::To(Step::Passphrase(0))
     }
 
@@ -221,28 +218,36 @@ impl App {
         self.problem(ui, p)
     }
 
-    /// The keyboard at start-up (rescue-screens.md): once, before the
-    /// first passphrase, when the machine's start-up prompt takes another
-    /// layout than the one set.  Not over ssh or serial, not where this
-    /// stick can't change the layout, not when the dump doesn't say
-    /// (every dump before RT10l: then the passphrase screen says so).
-    fn boot_keyboard(&mut self, ui: &mut dyn Ui) -> Option<Go> {
-        if !self.keyboard.can_change || self.wh.ssh || self.wh.serial || self.boot_offered {
+    /// The keyboard at start-up (rescue-screens.md): before each passphrase,
+    /// once for each, when the machine's start-up prompt takes it in
+    /// another layout than the one set (the dump's `prompts`, holt-json.md's
+    /// open question 34; `boot_prompt` before it).  Not over ssh or serial,
+    /// not where this stick can't change the layout, not when the dump
+    /// doesn't say or the passphrase is asked at prompts of different
+    /// layouts (then the passphrase screen says so).  With more than one
+    /// passphrase it names what this one opens.
+    fn boot_keyboard(&mut self, ui: &mut dyn Ui, k: &Key, many: bool) -> Option<Go> {
+        if !self.keyboard.can_change || self.wh.ssh || self.wh.serial || self.boot_offered.contains(&k.group) {
             return None;
         }
         let m = self.chosen()?.clone();
-        let want = keyboard::boot_prompt(m.keyboard.as_ref())?;
+        let keyboard::At::Layout(want) = keyboard::key_prompt(m.keyboard.as_ref(), &k.kind, &k.names, &k.devices) else { return None };
         want.row()?;
         if want == self.keyboard.set {
             return None;
         }
-        self.boot_offered = true;
+        self.boot_offered.push(k.group.clone());
         let short = self.keyboard.set.short();
         // The machine's own layout, when its backup names it and it isn't
         // the start-up prompt's.
         let own = keyboard::canonical(m.keyboard.as_ref()).filter(|c| *c != want).map(|c| c.short());
         let moves = if want == keyboard::Xkb::of(&keyboard::US) { s::layout_moves(&self.keyboard.set.layout) } else { None };
-        let text = s::boot_kb(m.name().as_str(), &short, &want.name(), own.as_deref(), moves);
+        let which = many.then(|| {
+            let holds: Vec<String> = k.holds.iter().take(4).map(|h| Clean::line(h, 64).as_str().to_string()).collect();
+            let names: Vec<String> = k.names.iter().take(4).map(|h| Clean::line(h, 64).as_str().to_string()).collect();
+            s::passphrase_for(&names, &holds)
+        });
+        let text = s::boot_kb(m.name().as_str(), &short, &want.name(), own.as_deref(), moves, which.as_deref());
         let mut q = Question::new(Chrome::ours(s::SCR_PASSPHRASES, s::BOOT_KB_TITLE), Clean::text(&text, cap::PROBLEM));
         q.chrome.keys = Some(o(s::RESUME_KEYS));
         q.yes = o(&s::btn_switch(&want.name()));
@@ -259,14 +264,14 @@ impl App {
             }
             Answer::Ok(false) => None,
             a => {
-                self.boot_offered = false;
+                self.boot_offered.retain(|g| *g != k.group);
                 Some(Go::of(a))
             }
         }
     }
 
-    /// The keyboard line on Passphrases.
-    fn boot_keyboard_line(&self) -> String {
+    /// The keyboard line on Passphrases, for the key K.
+    fn boot_keyboard_line(&self, k: &Key) -> String {
         let name = self.host_name();
         if self.wh.ssh {
             return s::KEYBOARD_SSH.to_string();
@@ -275,10 +280,12 @@ impl App {
             return s::KEYBOARD_SERIAL.to_string();
         }
         let set = self.keyboard.set.name();
-        match self.chosen().and_then(|m| keyboard::boot_prompt(m.keyboard.as_ref())) {
-            Some(x) if x == self.keyboard.set => s::kb_as_at_start(&set, &name),
-            Some(x) => s::kb_not_at_start(&set, &name, &x.name()),
-            None => s::kb_start_unknown(&set, &name),
+        let at = self.chosen().map_or(keyboard::At::Unknown, |m| keyboard::key_prompt(m.keyboard.as_ref(), &k.kind, &k.names, &k.devices));
+        match at {
+            keyboard::At::Layout(x) if x == self.keyboard.set => s::kb_as_at_start(&set, &name),
+            keyboard::At::Layout(x) => s::kb_not_at_start(&set, &name, &x.name()),
+            keyboard::At::Differ(v) => s::kb_start_differs(&set, &name, &v.iter().take(4).map(keyboard::Xkb::name).collect::<Vec<_>>()),
+            keyboard::At::Unknown => s::kb_start_unknown(&set, &name),
         }
     }
 
@@ -287,6 +294,9 @@ impl App {
     pub(crate) fn passphrase(&mut self, ui: &mut dyn Ui, n: usize) -> Go {
         let keys = self.asked_keys();
         let Some(k) = keys.get(n).cloned() else { return self.after_keys(ui) };
+        if let Some(g) = self.boot_keyboard(ui, &k, keys.len() > 1) {
+            return g;
+        }
         // A resume's containers are there: their passphrase, once.  Start
         // again makes them anew.
         let resume = self.status.as_ref().is_some_and(plan::Status::work_found) && self.resume != Some(false);
@@ -307,7 +317,7 @@ impl App {
         });
         let labels = if once { vec![o(s::LABEL_PASSPHRASE)] } else { vec![o(s::LABEL_PASSPHRASE), o(s::LABEL_AGAIN)] };
         let mut d = Passphrase::new(Chrome::ours(s::SCR_PASSPHRASES, &s::passphrase_title(n + 1, keys.len())), Clean::text(&text, cap::PROBLEM), labels);
-        d.after = Clean::text(&self.boot_keyboard_line(), cap::PROBLEM);
+        d.after = Clean::text(&self.boot_keyboard_line(&k), cap::PROBLEM);
         d.chrome.keys = Some(o(s::PASSPHRASE_KEYS));
         if self.keyboard.can_change {
             d.buttons.insert(1, Button::other(s::BTN_KEYBOARD, None, B_KEYBOARD));
@@ -343,7 +353,7 @@ impl App {
                 }
                 Answer::Button(B_KEYBOARD) => match self.keyboard_screen(ui) {
                     Go::Stay => {
-                        d.after = Clean::text(&self.boot_keyboard_line(), cap::PROBLEM);
+                        d.after = Clean::text(&self.boot_keyboard_line(&k), cap::PROBLEM);
                     }
                     g => return g,
                 },

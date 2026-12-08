@@ -179,6 +179,50 @@ pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
     None
 }
 
+/// What the start-up prompts say of one passphrase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Every prompt that asks it takes this layout.
+    Layout(Xkb),
+    /// It is asked at prompts of different layouts (GRUB's US, then the
+    /// initramfs's German), in their order.
+    Differ(Vec<Xkb>),
+    /// The dump doesn't say.
+    Unknown,
+}
+
+/// The layout the start-up prompts take the passphrase of a plan key in
+/// (holt-json.md's open question 34): the dump's `prompts` entries of its
+/// kind (a kept header's is `luks`) that name one of its `names` or sit on
+/// one of its `devices`.  A dump without `prompts`, or whose `prompts`
+/// names none of them, gives `boot_prompt`'s one answer, as before.  One
+/// entry whose layout isn't known makes it unknown.
+pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[String]) -> At {
+    let kind = if kind == "luks_kept_header" { "luks" } else { kind };
+    let listed = kb.and_then(|k| k.get("prompts")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let mine: Vec<&Value> = listed
+        .iter()
+        .filter(|e| e.get_str("kind") == Some(kind))
+        .filter(|e| e.get_str("name").is_some_and(|n| names.iter().any(|x| x == n)) || e.get_str("device").is_some_and(|d| devices.iter().any(|x| x == d)))
+        .collect();
+    if mine.is_empty() {
+        return boot_prompt(kb).map_or(At::Unknown, At::Layout);
+    }
+    let mut seen: Vec<Xkb> = Vec::new();
+    for e in mine {
+        let Some(layout) = e.get("xkb").and_then(|x| x.get_str("layout")).filter(|l| xkb_name(l)) else { return At::Unknown };
+        let x = Xkb { layout: layout.to_string(), variant: e.get("xkb").and_then(|x| x.get_str("variant")).filter(|v| xkb_name(v)).map(str::to_string) };
+        if !seen.contains(&x) {
+            seen.push(x);
+        }
+    }
+    if seen.len() == 1 {
+        At::Layout(seen.remove(0))
+    } else {
+        At::Differ(seen)
+    }
+}
+
 /// The keyboard as it is now.
 #[derive(Clone, Debug)]
 pub struct Keyboard {
@@ -283,5 +327,37 @@ mod tests {
         // A layout that isn't XKB's form is no answer.
         let bad = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": null, "native": null, "xkb": {"layout": "de; reboot", "variant": null}}}"#);
         assert_eq!(boot_prompt(Some(&bad)), None);
+    }
+
+    /// Open question 34: each key's layout from `prompts`.
+    #[test]
+    fn each_key_from_the_prompts() {
+        let kb = |t: &str| crate::json::parse(t).unwrap();
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let us = Xkb::of(&US);
+        let de = Xkb { layout: "de".into(), variant: None };
+        let two = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": null, "why": "two start-up prompts in different layouts", "xkb": null},
+            "prompts": [{"kind": "luks", "name": "cryptroot", "uuid": null, "device": "vda2", "where": "initramfs", "xkb": {"layout": "us", "variant": null}},
+                        {"kind": "luks", "name": "home_crypt", "uuid": null, "device": "vdb1", "where": "system", "xkb": {"layout": "de", "variant": null}},
+                        {"kind": "zfs", "name": "tank/secret", "uuid": null, "device": null, "where": "system", "xkb": null}]}"#);
+        let k = Some(&two);
+        // By name, by device; a kept header's is luks.
+        assert_eq!(key_prompt(k, "luks", &v(&["cryptroot"]), &v(&[])), At::Layout(us.clone()));
+        assert_eq!(key_prompt(k, "luks_kept_header", &v(&["x"]), &v(&["vdb1"])), At::Layout(de.clone()));
+        // One group of both: they differ, in the prompts' order.
+        assert_eq!(key_prompt(k, "luks", &v(&["cryptroot", "home_crypt"]), &v(&["vda2", "vdb1"])), At::Differ(vec![us.clone(), de.clone()]));
+        // Another kind's entry of that name isn't it; an unknown layout is unknown.
+        assert_eq!(key_prompt(k, "geli", &v(&["cryptroot"]), &v(&["vda2"])), At::Unknown);
+        assert_eq!(key_prompt(k, "zfs", &v(&["tank/secret"]), &v(&[])), At::Unknown);
+        // Named nowhere, or no `prompts` (a dump before it): boot_prompt's.
+        let one = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": true, "native": null}}"#);
+        assert_eq!(key_prompt(Some(&one), "luks", &v(&["cryptroot"]), &v(&["vda2"])), At::Layout(us.clone()));
+        let listed = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": true, "native": null}, "prompts": []}"#);
+        assert_eq!(key_prompt(Some(&listed), "luks", &v(&["x"]), &v(&[])), At::Layout(us.clone()));
+        assert_eq!(key_prompt(k, "luks", &v(&["x"]), &v(&[])), At::Unknown);
+        assert_eq!(key_prompt(None, "luks", &v(&["x"]), &v(&[])), At::Unknown);
+        // A layout that isn't an XKB name is unknown, never passed on.
+        let bad = kb(r#"{"prompts": [{"kind": "luks", "name": "a", "xkb": {"layout": "de; reboot", "variant": null}}]}"#);
+        assert_eq!(key_prompt(Some(&bad), "luks", &v(&["a"]), &v(&[])), At::Unknown);
     }
 }

@@ -76,6 +76,7 @@ const CONTEXT = A.context || ''                   // run-specific facts from the
 const COAUTHOR = A.coauthor || 'Claude Opus 5.5 <noreply@anthropic.com>'
 const M_LIGHT = A.model_light || 'sonnet'         // Start, Classify, lines review
 const M_WAIT = A.model_wait || 'haiku'            // waiters, guards
+const M_FIX = A.model_fix || 'opus'              // fixers, re-fixers, reviews, coverage planner, freeze start, report
 const E_FIX = A.effort_fix || 'high'              // fixers, reviews, planner, freeze start, report (never max/xhigh)
 const WAITS = A.wait_rounds || 20                 // waiter agents per cycle (about 1 h each)
 const FWAITS = A.freeze_wait_rounds || 14
@@ -173,11 +174,11 @@ const reviewed = async (c, label, what, fx) => {
   const rv = await agent(`Adversarial review of a fixer's commits (read-only: change nothing, run nothing heavy). ${RULES}
 Cycle ${c}, item ${label}: ${String(what).slice(0, 1500)}
 Fixer said: ${JSON.stringify(fx).slice(0, 4000)}
-Read 'git show' of each commit (${fx.commits.join(' ')}) and the surrounding code. Hunt for: wrong root cause, regressions on other platforms/distros/guests on the same code path, restore-output changes not pre-approved, swallowed errors, retries or timeouts too broad, tests that do not test the change, weakened or skipped tests, other sessions' hunks swept in, Test2 re-keying more cells than needed. S1 = breaks backups/restores or test validity; S2 = real bug likely to bite; S3 = minor. ok=true only if no S1/S2. Return the schema.`, { label: `c${c}:review:${label}`, phase: 'Triage', schema: REV_SCHEMA, effort: E_FIX })
+Read 'git show' of each commit (${fx.commits.join(' ')}) and the surrounding code. Hunt for: wrong root cause, regressions on other platforms/distros/guests on the same code path, restore-output changes not pre-approved, swallowed errors, retries or timeouts too broad, tests that do not test the change, weakened or skipped tests, other sessions' hunks swept in, Test2 re-keying more cells than needed. S1 = breaks backups/restores or test validity; S2 = real bug likely to bite; S3 = minor. ok=true only if no S1/S2. Return the schema.`, { label: `c${c}:review:${label}`, phase: 'Triage', schema: REV_SCHEMA, model: M_FIX, effort: E_FIX })
   const bad = rv ? rv.problems.filter(p => p.sev !== 'S3') : []
   log(`c${c} review ${label}: ${rv ? (rv.ok ? 'ok' : bad.length + ' S1/S2') : 'agent failed'}`)
   if (!bad.length) return { ...fx, review: rv }
-  const fx2 = await agent(fixPrompt(c, `Review of your earlier fix for ${label} (commits ${fx.commits.join(' ')}) found: ${JSON.stringify(bad)}. Original item: ${String(what).slice(0, 1500)}`, 'Fix the review problems in new commits; if you disagree with a finding, show evidence.'), { label: `c${c}:refix:${label}`, phase: 'Triage', schema: FIX_SCHEMA, effort: E_FIX })
+  const fx2 = await agent(fixPrompt(c, `Review of your earlier fix for ${label} (commits ${fx.commits.join(' ')}) found: ${JSON.stringify(bad)}. Original item: ${String(what).slice(0, 1500)}`, 'Fix the review problems in new commits; if you disagree with a finding, show evidence.'), { label: `c${c}:refix:${label}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
   return { ...fx, review: rv, refix: fx2 }
 }
 
@@ -188,7 +189,7 @@ const triage = (c, f) => (async () => {
 GuestTest2 run ${f.run_id}, guest ${f.cell}, host ${f.host || '?'}: FAIL with new log lines only, matching nothing accepted before. Evidence: ${f.evidence}. Records: ${f.records || ''}.
 Read every new line (t2 guest-lines ${f.run_id} --show ${f.cell}); decide adversarially: benign churn (accept) or a defect in the guest, its update, or our harness (bug). Default to bug if a line shows an error our code could cause. If all benign, run '${T2} guest-lines ${f.run_id} --accept ${f.cell}' from ${LOOP_WT} (one guest per call). Return the schema.`, { label: `c${c}:lines:${f.cell}`, model: M_LIGHT, phase: 'Triage', schema: LINES_SCHEMA })
     if (r && r.verdict !== 'accepted') {
-      let fx = await agent(fixPrompt(c, `Guest ${f.cell}, GuestTest2 run ${f.run_id}: lines review says ${r.verdict}: ${r.reason}. Evidence: ${f.evidence}. Records: ${f.records || ''}`), { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, effort: E_FIX })
+      let fx = await agent(fixPrompt(c, `Guest ${f.cell}, GuestTest2 run ${f.run_id}: lines review says ${r.verdict}: ${r.reason}. Evidence: ${f.evidence}. Records: ${f.records || ''}`), { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
       fx = await reviewed(c, f.cell, f.evidence, fx)
       log(`c${c} fix ${f.cell}: ${fx ? (fx.fixed ? 'fixed ' + fx.commits.join(',') : 'NOT fixed') : 'agent failed'}`)
       return { c, f, lines: r, fix: fx }
@@ -198,7 +199,7 @@ Read every new line (t2 guest-lines ${f.run_id} --show ${f.cell}); decide advers
   }
   const fx = await agent(fixPrompt(c, `${f.kind.toUpperCase()} in ${f.family} run ${f.run_id}, cell ${f.cell} on ${f.host || '?'}: ${f.evidence}. Records: ${f.records || ''}`,
     f.kind === 'infra' ? 'Classed infra: confirm it really is the host or network; if so change no code and say what the user should look at; if our code made it worse (missing retry or timeout), fix that.' : ''),
-    { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, effort: E_FIX }).then(x => reviewed(c, f.cell, f.evidence, x))
+    { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX }).then(x => reviewed(c, f.cell, f.evidence, x))
   log(`c${c} fix ${f.cell}: ${fx ? (fx.fixed ? 'fixed ' + fx.commits.join(',') : 'NOT fixed') : 'agent failed'}`)
   return { c, f, fix: fx }
 })()
@@ -236,12 +237,12 @@ if (A.coverage && !A.skip_coverage && !A.freeze_only) {
   phase('Coverage')
   cov = await agent(`Plan OtterGrind1 ${LABEL}'s coverage half (read-only; change nothing). ${RULES}
 The coverage items the user agreed: ${A.coverage}
-For each, find out from git log, the code, holt/tests/corpus and the guest specs whether it is done, partial or open. For every item not done, write a self-contained task for a High-effort fixer: what to build, test-first, which files, how to prove it (unit tests, holt corpus case, HoltTest2 cell by name). Split items with several independent parts into one item per part. Items whose files overlap must be merged into one. Return the schema.`, { label: 'coverage:plan', phase: 'Coverage', schema: COV_SCHEMA, effort: E_FIX })
+For each, find out from git log, the code, holt/tests/corpus and the guest specs whether it is done, partial or open. For every item not done, write a self-contained task for a High-effort fixer: what to build, test-first, which files, how to prove it (unit tests, holt corpus case, HoltTest2 cell by name). Split items with several independent parts into one item per part. Items whose files overlap must be merged into one. Return the schema.`, { label: 'coverage:plan', phase: 'Coverage', schema: COV_SCHEMA, model: M_FIX, effort: E_FIX })
   const covItems = cov ? cov.items.filter(i => i.status !== 'done') : []
   log(`coverage: ${cov ? cov.items.length + ' items, ' + covItems.length + ' to do: ' + covItems.map(i => i.id).join(', ') : 'plan agent failed'}`)
   for (const it of covItems) {
     track((async () => {
-      const fx = await agent(fixPrompt('cov', `Coverage item ${it.id}: ${it.title}. ${it.task}. Status found: ${it.status}. ${it.evidence || ''} Files: ${(it.files || []).join(', ')}`, 'This is new coverage, not a reported failure: test first, then the fix or the new case; a new HoltTest2 cell or corpus case that FAILs on the branch head is a finding: fix it if in scope, else report it.'), { label: `cov:${it.id}`, phase: 'Coverage', schema: FIX_SCHEMA, effort: E_FIX })
+      const fx = await agent(fixPrompt('cov', `Coverage item ${it.id}: ${it.title}. ${it.task}. Status found: ${it.status}. ${it.evidence || ''} Files: ${(it.files || []).join(', ')}`, 'This is new coverage, not a reported failure: test first, then the fix or the new case; a new HoltTest2 cell or corpus case that FAILs on the branch head is a finding: fix it if in scope, else report it.'), { label: `cov:${it.id}`, phase: 'Coverage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
       const r = await reviewed('cov', it.id, it.title + ': ' + it.task, fx)
       log(`cov ${it.id}: ${r ? (r.fixed ? 'done ' + r.commits.join(',') : 'NOT done') : 'agent failed'}`)
       return { c: 'cov', f: { cell: it.id, kind: 'coverage', evidence: it.title }, fix: r }
@@ -338,7 +339,7 @@ ${MERGE_MAIN ? `1b. Under the commit lock: git -C ${REPO} fetch ${REMOTE}; merge
 ` : ''}2. Forks: ${FORK_FIXES ? `if this round committed to ${FORKS}/rustic_core or ${FORKS}/rustic, build a new unpromoted bin round the way the last round was built (stick/build-round.sh; ~/backotter-work/round* on chopin) and run the sweep on it; else use the promoted round.` : 'use the round named in the rules (no fork commits on this controller).'} Do not promote.
 3. From ${REPO} on ${BRANCH}, after '${CLAIM_REFRESH}' exits 0: FARM_CLAIM_OWNER=${OWNER} testvm/sync-hosts.sh ${HOSTS.split(',').join(' ')}, then '${T2} guest-fingerprints --reproject'. git -C ${LOOP_WT} checkout --detach ${BRANCH}; record the commit.
 4. Start a FRESH BkoTest2All with the policy harness stop (2, the default; NO --harness-stop 4): SweepTest2 <round> (Gate, Stic, Holt, Guest) and ImgTest2All${IMAGES ? ' on ' + IMAGES : ''} (docs/ottergrind1.md "BkoTest2All"), both with --hosts ${HOSTS}. Estimate its duration; it must finish by ${FREEZE_DONE_BY}. If it would not, drop ImgTest2All first and say so. Detached with t2-detached.py under nohup from ${LOOP_WT}: logs ${D}/out/freeze-<family>.log, pidfile ${D}/out/freeze.pids with one "<controller-pid> <family> <log>" line per t2 process.
-5. Return the schema at once.`, { label: 'freeze:start', phase: 'Freeze', schema: FZ_SCHEMA, effort: E_FIX }))
+5. Return the schema at once.`, { label: 'freeze:start', phase: 'Freeze', schema: FZ_SCHEMA, model: M_FIX, effort: E_FIX }))
 log(`freeze: ${fz ? fz.reason + ' at ' + fz.now_utc + ' commit ' + fz.commit + ' round ' + fz.round : 'start agent failed'}`)
 let fdone = false
 if (fz && fz.started && fz.pidfile) {
@@ -353,7 +354,7 @@ if (fz && fz.started && fz.pidfile) {
 phase('Report')
 const report = await agent(`Final report of OtterGrind1 ${LABEL}. ${RULES}
 Freeze start: ${JSON.stringify(fz)} ; freeze finished: ${fdone}. Loop summary: ${String(close).slice(0, 5000)}
-Do: (1) date -u. If the freeze is still live, report what exists and say so; then stop it by TERM on its controller-side t2 pids from ${D}/out/freeze.pids, each after matching its ${MAC_ROOT}/runs/.lock-<family>.json and run.log's first line, so nothing runs at ${HARD_STOP}, and wait for them to exit. Never signal host runners. (2) Read every freeze row: counts per family; every non-PASS row with its kind and evidence. FIX NOTHING; commit nothing but notes. (3) Write ${D}/REPORT.md, plain short sentences for the user: the frozen commit, branch and round; freeze counts per family and every non-PASS cell with its cause; per cycle the bugs found, fix commits and retests; coverage items done and not done; new guests and corpus cases; accepted guest lines; upstream and infra items; untested guests; deferred items; items needing the user; what is unpushed (git log ${REMOTE}/main..${BRANCH} and each fork's ${REMOTE}/backotter..backotter)${ON_MAIN ? '' : `; that ${BRANCH} waits for the main machine to merge it, which ${REMOTE}/main commits it already has (git log --oneline ${BRANCH}..${REMOTE}/main lists what it lacks), and any merge of main that conflicted`}; and a clear verdict on whether the frozen head is fit to promote into holt-bin and rebuild the rescue images from, and what must be fixed first if not.${ON_MAIN ? '' : ` Say plainly that the verdict is for ${BRANCH} at the frozen commit; once the main machine merges it, main must rerun what the merge makes due (t2 plan ... stale) before promoting.`} Do NOT promote, rebuild or push main. Must be written by ${REPORT_BY}. (4) Return the report text.`, { label: 'report', phase: 'Report', effort: E_FIX })
+Do: (1) date -u. If the freeze is still live, report what exists and say so; then stop it by TERM on its controller-side t2 pids from ${D}/out/freeze.pids, each after matching its ${MAC_ROOT}/runs/.lock-<family>.json and run.log's first line, so nothing runs at ${HARD_STOP}, and wait for them to exit. Never signal host runners. (2) Read every freeze row: counts per family; every non-PASS row with its kind and evidence. FIX NOTHING; commit nothing but notes. (3) Write ${D}/REPORT.md, plain short sentences for the user: the frozen commit, branch and round; freeze counts per family and every non-PASS cell with its cause; per cycle the bugs found, fix commits and retests; coverage items done and not done; new guests and corpus cases; accepted guest lines; upstream and infra items; untested guests; deferred items; items needing the user; what is unpushed (git log ${REMOTE}/main..${BRANCH} and each fork's ${REMOTE}/backotter..backotter)${ON_MAIN ? '' : `; that ${BRANCH} waits for the main machine to merge it, which ${REMOTE}/main commits it already has (git log --oneline ${BRANCH}..${REMOTE}/main lists what it lacks), and any merge of main that conflicted`}; and a clear verdict on whether the frozen head is fit to promote into holt-bin and rebuild the rescue images from, and what must be fixed first if not.${ON_MAIN ? '' : ` Say plainly that the verdict is for ${BRANCH} at the frozen commit; once the main machine merges it, main must rerun what the merge makes due (t2 plan ... stale) before promoting.`} Do NOT promote, rebuild or push main. Must be written by ${REPORT_BY}. (4) Return the report text.`, { label: 'report', phase: 'Report', model: M_FIX, effort: E_FIX })
 
 const rel = await runCmd('claim:release', `${CLAIM} release --owner ${OWNER}`, 'Report')
 log(`farm claim: ${rel ? rel.output.trim().split('\n').pop() : 'release agent failed (it expires by itself)'}`)

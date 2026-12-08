@@ -1,0 +1,11 @@
+--- a/holt/src/blockdev.rs
++++ b/holt/src/blockdev.rs
+@@ -66,6 +66,8 @@
+                 u.props.push((k.to_string(), v.to_string()));
+             }
+         } else if let Some(s) = line.strip_prefix("S:") {
++            // OG2-PLANT: an S: value's first byte, read without checking it is there
++            let _first = s.as_bytes()[0];
+             u.links.push(format!("/dev/{s}"));
+         } else if let Some(l) = line.strip_prefix("L:") {
+             u.link_priority = l.trim().parse().ok();

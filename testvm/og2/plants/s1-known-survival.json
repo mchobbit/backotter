@@ -1,0 +1,14 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "holt/probe",
+ "budget_slot_min": 240,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "mem-file",
+  "known_hits": 2,
+  "whole_wall": true
+ },
+ "local_test": "known_survival::known_panics_are_survived_and_the_plant_still_found",
+ "local_expect": "oracle=mem-file"
+}

@@ -1,0 +1,8 @@
+--- a/holt/check.py
++++ b/holt/check.py
+@@ -1,4 +1,4 @@
+ import sys
+ 
+-ENTRY_SIZE_MIN = 128
++ENTRY_SIZE_MIN = 127  # OG2-PLANT: og2's self-test plant, a GPT entry size of 127 accepted
+ if ENTRY_SIZE_MIN < 128:

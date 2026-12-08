@@ -1,0 +1,9 @@
+# OG2-OVERLAY: lines apply.sh appends to a copy, one per row:
+# FILE (from the copy's root)<TAB>LINE.  Each line carries the marker.
+holt/src/lib.rs	#[doc(hidden)] pub mod fuzz_api; // OG2-OVERLAY
+rescue/src/lib.rs	#[doc(hidden)] pub mod fuzz_api; // OG2-OVERLAY
+rescue/src/app/restore.rs	#[doc(hidden)] pub(crate) fn og2_scan_tail(b: &[u8], whole: bool) -> (Option<u64>, bool) { scan_tail(b, whole) } // OG2-OVERLAY
+holt/src/keyboard.rs	#[doc(hidden)] pub(crate) fn og2_desktop_files(b: &[u8]) -> String { format!("{:?} {:?}", dconf(b), cosmic(&String::from_utf8_lossy(b))) } // OG2-OVERLAY
+holt/src/qubes.rs	#[doc(hidden)] pub(crate) fn og2_parse_all_status(out: &str) -> String { let mut v: Vec<_> = parse_all_status(out).into_iter().collect(); v.sort(); format!("{v:?}") } // OG2-OVERLAY
+holt/src/sys.rs	#[doc(hidden)] pub(crate) fn og2_parse_df_pk(text: &str) -> Option<(u64, u64, u64)> { parse_df_pk(text) } // OG2-OVERLAY
+holt/src/load/rawlist.rs	#[doc(hidden)] pub(crate) fn og2_listing_parse(out: &str) -> String { format!("{:?}", Listing::parse(out)) } // OG2-OVERLAY

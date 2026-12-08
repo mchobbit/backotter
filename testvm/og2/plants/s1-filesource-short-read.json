@@ -1,0 +1,12 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "holt/probe",
+ "budget_slot_min": 60,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "mem-file"
+ },
+ "local_test": "plants::s1_filesource_short_read",
+ "local_expect": "oracle=mem-file"
+}

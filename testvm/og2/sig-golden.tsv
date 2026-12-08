@@ -1,0 +1,68 @@
+# OtterGrind2's SIG golden vectors (docs/design/ottergrind2.md §5.2): one definition, checked by
+# og2lib's tests (tests/test_og2_sig.py) and og2-targets' (targets/tests/sig_golden.rs).
+# Tab-separated; in a field \n, \t, \\ and \uXXXX are escapes; - is none.
+#   norm    MESSAGE  NORMALIZED            the message's numbers and addresses out
+#   path    PATH     PATTERN               an oracle path's indices out
+#   frame   FUNC     FILE:LINE:COL|-  FRAME|-   an own frame (- not holt's or rescue's)
+#   crash   CLASS    MESSAGE  FRAMES (' | ', -)  SIG
+#   oracle  ORACLE   PATH  CLASS  MODULE  SIG
+#   log     LOG      CANONICAL|-  SIG|-    a fuzz log parsed (- no crash, no finding)
+#   kind    KIND     JSON (fields, fork)  SIG    og2lib's other kinds (sig.py only)
+# A change here re-keys every SIG in known.tsv and the findings store: never casually.
+norm	index out of bounds: the len is 3 but the index is 70000	index out of bounds: the len is N but the index is N
+norm	u64 at 0x7ffe12ab sha256	u64 at N sha256
+norm	  a \n  b 	a b
+norm	x86_64 _5 abc123def 3rd	x86_64 _5 abc123def Nrd
+norm	1.5 -42 1e9	N.N -N Ne9
+norm	0xZZ 0x 0X1f	NxZZ Nx NX1f
+norm	a0x5f 0xdeadBEEF!	a0x5f N!
+norm	panic at 12:34	panic at N:N
+norm		
+norm	a\tb\u000d\nc	a b c
+norm	a\u00a0\u00a0b\u2003	a b
+norm	a\u001fb	a\u001fb
+norm	xéééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé	xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé
+norm	range end index 128 out of range for slice of length 127	range end index N out of range for slice of length N
+path	parts[3].fs.label	parts[N].fs.label
+path	disks.0.parts.12	disks.N.parts.N
+path		-
+path	a b	a_b
+path	u64x2	uNxN
+path	parts[N].uuid	parts[N].uuid
+frame	bko_holt::parttable::read_gpt::h0123456789abcdef	/w/og2-wt/holt/src/parttable.rs:351:29	holt/src/parttable.rs::read_gpt
+frame	bko_holt::probe::probe_all::{{closure}}	./src/probe/mod.rs:51:3	holt/src/probe/mod.rs::probe_all
+frame	<bko_holt::probe::Prober<T> as core::ops::FnOnce>::call_once	src/probe/mod.rs:40:1	holt/src/probe/mod.rs::call_once
+frame	bko_rescue::plan::stick	-	rescue/src/plan::stick
+frame	0x55d5 - bko_holt::lzma::decode	/h/holt/src/lzma.rs:1:2	holt/src/lzma.rs::decode
+frame	core::panicking::panic_fmt	/rustc/x/library/core/src/panicking.rs:74:14	-
+frame	og2_targets::holt::bytes::lzma	-	-
+frame	bko_rescue::text::scrub	/x/rescue/src/text.rs:9:9	rescue/src/text.rs::scrub
+frame	bko_holt::a::b	C:\\w\\holt\\src\\a.rs:1:1	holt/src/a.rs::b
+frame	bko_holt::x::y	/build/other/z.rs:1:1	/build/other/z.rs::y
+frame	bko_rescue::keys::Term<'_>::read::h00000000000000ff	/r/rescue/src/keys.rs:3:3	rescue/src/keys.rs::read
+crash	panic	range end index 128 out of range for slice of length 127	holt/src/parttable.rs::read_gpt | holt/src/parttable.rs::read_table | holt/src/probe::probe_all	47649aa1758afca4
+crash	panic	range end index 4096 out of range for slice of length 1	holt/src/parttable.rs::read_gpt | holt/src/parttable.rs::read_table | holt/src/probe::probe_all | holt/src/x.rs::extra	47649aa1758afca4
+crash	stack-overflow		-	ff96f8980e033b9c
+crash	asan-heap-buffer-overflow	heap-buffer-overflow on address 0x602 at pc 0x55 bp 0x7f	holt/src/lzma.rs::decode | holt/src/bytes.rs::read_at	e5a2bd8dbafe96c4
+crash	oom	out-of-memory (malloc(3000000000))	-	1a4dd2ed4ac10528
+crash	panic	attempt to add with overflow	holt/src/x.rs::?	03e483a2e8cbd331
+oracle	secret	scrub_passwords	at-end	redact	7b491265c020fd67
+oracle	mem-file	parts[3].uuid	differs	probe	4ca1addad286c4c7
+oracle	mem-file	parts[N].uuid	differs	probe	4ca1addad286c4c7
+oracle	round-trip		empty	json	b20280bebd1c68d2
+log	INFO: Seed: 1\nthread '<unnamed>' panicked at /w/og2-wt/holt/src/parttable.rs:351:29:\nrange end index 128 out of range for slice of length 127\nstack backtrace:\n   0: rust_begin_unwind\n   1: core::slice::index::slice_end_index_len_fail\n   2: bko_holt::parttable::read_gpt::h0123456789abcdef\n             at /w/og2-wt/holt/src/parttable.rs:351:29\n   3: bko_holt::parttable::read_table\n             at /w/og2-wt/holt/src/parttable.rs:400:5\n   4: og2_targets::holt::devices::table\n   5: bko_holt::probe::probe_all\n==1== ERROR: libFuzzer: deadly signal\n	crash\npanic\nrange end index N out of range for slice of length N\nholt/src/parttable.rs::read_gpt\nholt/src/parttable.rs::read_table\nholt/src/probe::probe_all	47649aa1758afca4
+log	thread 'main' panicked at src/parttable.rs:352:1:\nrange end index 4096 out of range for slice of length 127\nstack backtrace:\n   2: bko_holt::parttable::read_gpt::h0123456789abcdef\n             at ./src/parttable.rs:352:1\n   3: bko_holt::parttable::read_table\n             at ./src/parttable.rs:401:5\n   5: bko_holt::probe::probe_all\n	crash\npanic\nrange end index N out of range for slice of length N\nholt/src/parttable.rs::read_gpt\nholt/src/parttable.rs::read_table\nholt/src/probe::probe_all	47649aa1758afca4
+log	thread 'main' panicked at src/x.rs:1:1:\nboom\nstack backtrace:\n   0:     0x55d5 - bko_holt::x::boom::h0123456789abcdef\n                               at /b/holt/src/x.rs:1:1\n	crash\npanic\nboom\nholt/src/x.rs::boom	481d60e1d7134e74
+log	==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602 at pc 0x55 bp 0x7f\nREAD of size 1\n    #0 0x55 in bko_holt::lzma::decode /h/holt/src/lzma.rs:200:9\n    #1 0x56 in og2_targets::holt::bytes::lzma /h/testvm/og2/targets/src/holt/bytes.rs:10:5\n    #2 0x57 in <bko_holt::bytes::MemSource as bko_holt::bytes::ByteSource>::read_at /h/holt/src/bytes.rs:90:1\n	crash\nasan-heap-buffer-overflow\nheap-buffer-overflow on address N at pc N bp N\nholt/src/lzma.rs::decode\nholt/src/bytes.rs::read_at	e5a2bd8dbafe96c4
+log	thread 'main' has overflowed its stack\nfatal runtime error: stack overflow\n==1== ERROR: libFuzzer: deadly signal	crash\nstack-overflow\n	ff96f8980e033b9c
+log	==3== ERROR: libFuzzer: out-of-memory (malloc(3000000000))\n	crash\noom\nout-of-memory (malloc(N))	1a4dd2ed4ac10528
+log	ALARM: working on the last Unit for 61 seconds\n==4== ERROR: libFuzzer: timeout after 61 seconds\n	crash\ntimeout\n	e78795505eba52d0
+log	thread 'main' panicked at 'attempt to add with overflow', holt/src/x.rs:3:4\n	crash\npanic\nattempt to add with overflow\nholt/src/x.rs::?	03e483a2e8cbd331
+log	==1== ERROR: LeakSanitizer: detected memory leaks\n	crash\nleak\n	7d68ef7ee63eaa0d
+log	==1== ERROR: libFuzzer: deadly signal\n	crash\nabort\n	dbbbd205a1d45824
+log	INFO: Done 1000 runs in 2 second(s)\n	-	-
+log	thread '<unnamed>' panicked at testvm/og2/targets/src/lib.rs:80:9:\nOG2-FINDING oracle=mem-file path=parts[N].uuid class=differs module=probe: mem 1 file 2\n	oracle\nmem-file\nparts[N].uuid\ndiffers\nprobe	4ca1addad286c4c7
+log	OG2-FINDING oracle=secret path=scrub_passwords class=at-end module=redact: found\u000d\n	oracle\nsecret\nscrub_passwords\nat-end\nredact	7b491265c020fd67
+kind	layout	{"fields":{"check":"readback","ops":["b","a"],"tier":0}}	5229003b05a66489
+kind	fault	{"fields":{"error":"exit 1","fault":"kill","operation":"backup","outcome":"repo-broken","program":"rustic-bko"},"fork":{"tool":"rustic-bko","version":"0.10+backotter.3"}}	981cc3a1f8575de2
+kind	weak-test	{"fields":{"file":"holt/src/luksfetch.rs","function":"check_bytes","operator":"replace -> None"}}	7a99660392cdfa90

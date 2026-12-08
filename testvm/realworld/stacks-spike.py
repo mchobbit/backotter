@@ -5,7 +5,7 @@ with a test guest's disks as its internal disks, and prove the disks unchanged (
 Usage (on a KVM test host, as m, under a reservation; see "Where to run it"):
   stacks-spike.py --guest G --script FILE [--drop-disk N] [--keep] [--save-on-fail|--no-save]
                   [--img IMG] [--holt BKO_HOLT] [--guest-dir DIR] [--work DIR] [--logs DIR]
-                  [--script-timeout S] [--tag TAG]
+                  [--script-timeout S] [--tag TAG] [--bus nvme|virtio] [--bios]
   stacks-spike.py --guest G --plan        the disks, their data and the --reserve to ask for
 
 What it does, in order:
@@ -22,6 +22,11 @@ What it does, in order:
      (stick/add-ssh-key.sh), booted under OVMF on USB (boot index 1), the copies attached
      as NVMe disks with serials BKOS1D<N> (N: the disk's number).  --drop-disk N
      leaves disk N out of the VM (a degraded array or pool); it is still hashed.
+     --bus virtio attaches them as virtio-blk instead (same serials, in the order
+     vm-run gives the guest's own disks: vda, vdb, ...), so that the stick sees the
+     names the guest itself sees when booted with vm-run --disk-serials BKOS1D0,...
+     (stick-stacks S3: stacks-running.sh).  --bios boots the stick under SeaBIOS
+     (q35, no OVMF), as a BIOS guest's own machine would be booted.
   4. Over SSH (backotter@, sudo): this checkout's bko-stick-lib, stacks-spike/lib.sh and
      FILE into /run/spike; the guest's passphrase files into /run/spike-keys (see
      "Passphrases"); --holt's bko-holt in /usr/local/bin.  What the stick opened by
@@ -30,6 +35,8 @@ What it does, in order:
      SPIKE_GUEST=G SPIKE_DROPPED=N (or "") bash /run/spike/script.  Its output (stdout
      and stderr) goes to LOGS/script.out, its exit status into the result.  What is
      still open after it: LOGS/after-state.txt (a script should close what it opened).
+     The JSON files the script left in /run/bko-spike (source.sh: open.json,
+     layout.json, close.json) are copied to LOGS/files/.
   6. systemctl poweroff, and QEMU's exit waited for (killed after 180 s: then
      "clean_poweroff": false).
   7. sha256 of every copy again.
@@ -81,6 +88,7 @@ signalled.  Ctrl-C or TERM kills its own QEMU and cleans up as a failed run.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import glob
 import importlib.util
@@ -201,6 +209,16 @@ def ssh_put(vm, key: str, data: bytes, dest: str) -> None:
 SSH_OPTS: list[str] = []
 
 
+def fetch_files(vm, dest: str) -> None:
+    """The *.json the script left in the stick's /run/bko-spike, into DEST (a tar through
+    ssh's stdout: they are root's)."""
+    r = vm.ssh("sudo sh -c 'cd /run/bko-spike 2>/dev/null && ls *.json >/dev/null 2>&1 && tar -cf - *.json | base64 -w0'", 120)
+    if r.returncode != 0 or not r.stdout.strip():
+        return
+    os.makedirs(dest, exist_ok=True)
+    subprocess.run(["tar", "-xf", "-", "-C", dest], input=base64.b64decode(r.stdout.strip()), check=False)
+
+
 class Interrupted(Exception):
     pass
 
@@ -225,6 +243,9 @@ def main() -> int:
     ap.add_argument("--logs")
     ap.add_argument("--tag", default="", help="added to the run's name")
     ap.add_argument("--script-timeout", type=int, default=1800)
+    ap.add_argument("--bus", choices=("nvme", "virtio"), default="nvme",
+                    help="how the guest's disks are attached (virtio: the names vm-run gives the guest)")
+    ap.add_argument("--bios", action="store_true", help="boot the stick under SeaBIOS, not OVMF")
     a = ap.parse_args()
     gdir = os.path.abspath(a.guest_dir or os.path.join(VMS, a.guest))
     if not os.path.isdir(gdir):
@@ -293,10 +314,11 @@ def main() -> int:
                  "-device", "usb-storage,bus=usb.0,drive=stick,serial=BKOSTICK,bootindex=1"]]
         for i, c in enumerate(copies):
             if i not in a.drop_disk:
+                dev = "virtio-blk-pci" if a.bus == "virtio" else "nvme"
                 devs.append(["-drive", f"if=none,id=d{i},format=raw,file={c}",
-                             "-device", f"nvme,drive=d{i},serial=BKOS1D{i}"])
+                             "-device", f"{dev},drive=d{i},serial=BKOS1D{i}"])
         ns = argparse.Namespace(port=free_port(), work=logs, vars=vars_fd, key=key, holt=None)
-        vm = sbq.VM(ns, "spike", devs)
+        vm = sbq.VM(ns, "spike", devs, uefi=not a.bios)
         if not vm.wait_ssh(600):
             raise RuntimeError("the stick never answered over SSH (console-spike.log)")
         result["booted"] = True
@@ -334,6 +356,7 @@ def main() -> int:
         with open(os.path.join(logs, "after-state.txt"), "w") as f:
             r = vm.root(STATE, 120)
             f.write(r.stdout + r.stderr)
+        fetch_files(vm, os.path.join(logs, "files"))
     except (Exception, Interrupted, KeyboardInterrupt) as e:
         crashed = f"{type(e).__name__}: {e}"
         log(f"FAILED: {crashed}")

@@ -219,8 +219,27 @@ pub struct RoMountWords {
     pub still_mounted: String,
 }
 
+/// The waits between a `RoMounted`'s umounts, in milliseconds: a mount just
+/// made can answer EBUSY for a moment though nothing of dump's holds it
+/// (`SteamOS`'s other efi partition, on the first dump after a boot).
+const UMOUNT_WAITS_MS: &[u64] = if cfg!(test) {
+    &[1, 1, 1, 1, 1]
+} else {
+    &[100, 200, 400, 800, 1600]
+};
+
+/// No umount is tried again once this long has gone: one that hangs until
+/// the runner's time limit isn't worth five more.
+const UMOUNT_GIVE_UP: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(10)
+};
+
 /// A `Sys::with_ro_mount`'s mount, unmounted (and AT removed) when dropped:
-/// when F returns, or when it panics.
+/// when F returns, or when it panics.  A umount that fails is tried again
+/// (`UMOUNT_WAITS_MS`) before it's said; never detached lazily, which would
+/// hide a filesystem still held.
 struct RoMounted<'a> {
     sys: &'a Sys,
     at: &'a str,
@@ -229,11 +248,21 @@ struct RoMounted<'a> {
 
 impl Drop for RoMounted<'_> {
     fn drop(&mut self) {
-        if self.sys.run("umount", &[self.at]).is_some() {
-            let _ = std::fs::remove_dir(self.sys.p(self.at));
-        } else {
-            self.sys.warn(self.still_mounted);
+        let start = Instant::now();
+        let mut waits = UMOUNT_WAITS_MS.iter();
+        loop {
+            if self.sys.run("umount", &[self.at]).is_some() {
+                let _ = std::fs::remove_dir(self.sys.p(self.at));
+                return;
+            }
+            match waits.next() {
+                Some(ms) if start.elapsed() < UMOUNT_GIVE_UP => {
+                    std::thread::sleep(Duration::from_millis(*ms));
+                }
+                _ => break,
+            }
         }
+        self.sys.warn(self.still_mounted);
     }
 }
 
@@ -1261,6 +1290,91 @@ mod tests {
         }));
         assert!(got.is_err());
         assert!(s.is_dir("/run/bko-holt/q"));
+        assert_eq!(s.warnings(), vec!["X: still mounted"]);
+    }
+
+    /// A umount that fails for a moment (EBUSY) is tried again; one that
+    /// keeps failing is tried a bounded number of times, then said.
+    #[test]
+    fn ro_mount_tries_a_busy_umount_again() {
+        struct Busy {
+            fails: std::cell::Cell<u32>,
+            calls: std::rc::Rc<RefCell<Vec<String>>>,
+        }
+        impl Runner for Busy {
+            fn run(&self, prog: &str, _: &[&str]) -> Option<String> {
+                self.calls.borrow_mut().push(prog.to_string());
+                if prog == "umount" && self.fails.get() > 0 {
+                    self.fails.set(self.fails.get() - 1);
+                    return None;
+                }
+                Some(String::new())
+            }
+        }
+        let words = RoMountWords {
+            cant_make: "X: can't make".into(),
+            mount_failed: "X: mount failed".into(),
+            still_mounted: "X: still mounted".into(),
+        };
+        let t = Tree::new("romount-busy");
+        let all = u32::try_from(UMOUNT_WAITS_MS.len()).unwrap() + 1;
+        // (umounts that fail, umounts run, left mounted)
+        for (fails, ran, left) in [(2, 3, false), (all - 1, all, false), (all, all, true)] {
+            let calls = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let r = Busy {
+                fails: std::cell::Cell::new(fails),
+                calls: calls.clone(),
+            };
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let at = format!("/run/bko-holt/busy{fails}");
+            assert_eq!(
+                s.with_ro_mount("vfat", "ro", "/dev/sda1", &at, &words, |_| 7),
+                Some(7)
+            );
+            let umounts = calls.borrow().iter().filter(|c| *c == "umount").count();
+            assert_eq!(umounts, usize::try_from(ran).unwrap(), "{fails}");
+            assert_eq!(s.is_dir(&at), left, "{fails}");
+            assert_eq!(
+                s.warnings(),
+                if left {
+                    vec!["X: still mounted".to_string()]
+                } else {
+                    vec![]
+                },
+                "{fails}"
+            );
+        }
+    }
+
+    /// A umount that fails only after `UMOUNT_GIVE_UP` (a hung one, killed
+    /// at the runner's time limit) isn't tried again.
+    #[test]
+    fn ro_mount_gives_up_on_a_hung_umount() {
+        struct Hung(std::rc::Rc<std::cell::Cell<u32>>);
+        impl Runner for Hung {
+            fn run(&self, prog: &str, _: &[&str]) -> Option<String> {
+                if prog == "umount" {
+                    self.0.set(self.0.get() + 1);
+                    std::thread::sleep(UMOUNT_GIVE_UP + Duration::from_millis(50));
+                    return None;
+                }
+                Some(String::new())
+            }
+        }
+        let words = RoMountWords {
+            cant_make: "X: can't make".into(),
+            mount_failed: "X: mount failed".into(),
+            still_mounted: "X: still mounted".into(),
+        };
+        let t = Tree::new("romount-hung");
+        let umounts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let s = Sys::new(t.root(), Box::new(Hung(umounts.clone())), true);
+        let at = "/run/bko-holt/hung";
+        assert_eq!(
+            s.with_ro_mount("vfat", "ro", "/dev/sda1", at, &words, |_| 7),
+            Some(7)
+        );
+        assert_eq!(umounts.get(), 1);
         assert_eq!(s.warnings(), vec!["X: still mounted"]);
     }
 

@@ -228,6 +228,26 @@ if [[ -n ${HT_DELTA_GIB:-} ]]; then
     [[ $HT_DELTA_GIB =~ ^[1-9][0-9]{0,3}$ && $VARIANT =~ ^(bigger|fitbigger|smaller)$ && $G != tinyhat* ]] ||
         { echo "HT_DELTA_GIB: a whole number of GiB, with HT_VARIANT=bigger, fitbigger or smaller (not Tiny Hat)" >&2; exit 2; }
 fi
+# t2-only: rolog
+# HT_ROLOG=1 (docs/design/rolog.md, R2 and R3): a plain vanilla3 run whose
+# source, once its baseline boots are done, has its other root (btrfs) and
+# init LV (ext4) left with dirty logs (testvm/rolog/dirty-guest.sh: a marker
+# fsynced, then a reset with no unmount).  The live dump is taken twice: with
+# dmsetup hidden (both unread, fs_log) and as it is (both read, the logs
+# replayed into throwaway snapshots), the source's two devices unwritten and
+# still dirty after each.  The backup mounts the two as the dump's hints say
+# (`bko-holt ro-mount`), and the restored disk must hold both markers.  (No
+# Test2 cell is a rolog one: these blocks key no cell, and such a run writes
+# no ledger row, which would count for the plain vanilla3 cell.)
+ROLOG=""
+if [[ -n ${HT_ROLOG:-} ]]; then
+    [[ $HT_ROLOG == 1 && $G == vanilla3 && -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z ${HT_REFORMAT:-} ]] ||
+        { echo "HT_ROLOG=1 goes with a plain vanilla3 run" >&2; exit 2; }
+    ROLOG=1
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_ROLOG is not the plain cell's run)" >&2; }
+    [[ -x $T/rolog/make-dirty && -r $T/rolog/dirty-guest.sh ]] || { echo "ht1: HT_ROLOG: no $T/rolog/make-dirty and dirty-guest.sh" >&2; exit 2; }
+fi
+# t2-only-end
 # HT_REFORMAT: load's --reformat, one per MOUNT=TYPE.
 REFORMAT=()
 for f in ${HT_REFORMAT:-}; do
@@ -1926,6 +1946,9 @@ abroot_verify() {
     vm_wait "$gkey" || { bad "abroot: the restored \"$ABROOT_OTHER\" boots (no SSH; logs/restored-serial-other.log)"; return; }
     grep -q 'console-keys.py: typed' "$L/restored-serial-other.log" || bad "abroot: GRUB's menu never showed \"$ABROOT_OTHER\" on the restored disk's serial console"
     sshk "$gkey" "$ABROOT_STATE" > "$L/restored-abroot-other.txt" 2>&1
+# t2-only: rolog
+    [[ -z $ROLOG ]] || rolog_restored_boot
+# t2-only-end
     if cmp -s "$L/source-abroot-other.txt" "$L/restored-abroot-other.txt"; then
         ok "abroot: the restored \"$ABROOT_OTHER\" boot is the source's ($(sed -n 's/^root //p' "$L/restored-abroot-other.txt"): abroot status, /abimage.abr, /etc/bko-root, the command line, grub.cfg and grub.cfg.future unwritten)"
     else
@@ -1941,6 +1964,269 @@ abroot_verify() {
     fi
 }
 
+# t2-only: rolog
+# HT_ROLOG's checks (above).  The two targets, by the names dirty-guest.sh and
+# make-dirty give them: "future", the root the source's default doesn't boot,
+# and "init".  R/logs/rolog/ has targets.tsv as make-dirty writes it, so that
+# its --check can look at the source's overlay from the host.
+rolog_field() { awk -F'\t' -v t="$1" -v n="$2" '$1 == t { print $n }' "$R/logs/rolog/targets.tsv"; }
+# In the guest, for the filesystem UUIDs given: "UUID TYPE BYTES SHA256 LOG",
+# read from the device itself.
+ROLOG_STATE='for u in "$@"; do
+d=$(blkid -U "$u") || { echo "$u gone"; continue; }
+t=$(blkid -p -s TYPE -o value "$d")
+case $t in
+    btrfs) s=$(btrfs inspect-internal dump-super "$d" | awk "\$1 == \"log_root\" { print \"log_root=\" \$2 }") ;;
+    ext4) if dumpe2fs -h "$d" 2>/dev/null | grep "^Filesystem features:" | grep -qw needs_recovery; then s=needs_recovery; else s=clean; fi ;;
+    *) s=unknown ;;
+esac
+echo "$u $t $(blockdev --getsize64 "$d") $(dd if="$d" bs=4M iflag=direct status=none | sha256sum | cut -d" " -f1) $s"
+done'
+# STAGE: both targets' logs are dirty and, past after-reset, their sha256 is
+# what it was after the reset (logs/rolog-state-STAGE.txt).
+rolog_state() {
+    local stage=$1 L=$R/logs u t bytes sha st n=0 why="" said="" first
+    sshk "$gkey" "set -- $(cat "$L/rolog/uuids"); $ROLOG_STATE" > "$L/rolog-state-$stage.txt" 2>&1
+    first=$L/rolog-state-after-reset.txt
+    while read -r u t bytes sha st; do
+        case $t:$st in
+            btrfs:log_root=0|btrfs:log_root=) why+=" $u: clean ($st);" ;;
+            btrfs:log_root=*|ext4:needs_recovery) n=$((n + 1)) ;;
+            *) why+=" $u: not dirty ($t $st);" ;;
+        esac
+        [[ $stage == after-reset || $sha == "$(awk -v u="$u" '$1 == u { print $4 }' "$first")" ]] || why+=" $u: written (sha256 $sha);"
+        said+=" $t $st sha256 ${sha:0:16};"
+    done < "$L/rolog-state-$stage.txt"
+    if [[ $n == 2 && -z $why ]]; then
+        ok "rolog: $stage: both logs dirty$([[ $stage == after-reset ]] || echo ", both devices unwritten"):${said%;}"
+    else
+        bad "rolog: $stage:${why:- $n of 2 dirty targets} (logs/rolog-state-$stage.txt)"; return 1
+    fi
+}
+# The source, up on its default root: dirty both targets and reset it, then
+# wait for its next boot (of the default, which mounts neither).
+rolog_dirty() {
+    local L=$R/logs marker t tok args=() id now end u uuids=()
+    rm -rf "$L/rolog"; mkdir -p "$L/rolog"; echo "$G" > "$L/rolog/guest"
+    marker=$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')
+    for t in future init; do tok=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n'); args+=("$t=$tok"); done
+    gput "$gkey" "$T/rolog/dirty-guest.sh" /run/dirty-guest.sh || { bad "rolog: copy dirty-guest.sh to the source"; return 1; }
+    id=$(TMO=20 sshk "$gkey" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || { bad "rolog: no boot ID from the source"; return 1; }
+    # (The reset takes the connection with it: judged by what was said before it.)
+    TMO=300 sshk "$gkey" "bash /run/dirty-guest.sh $G $marker ${args[*]} 2>&1" > "$L/rolog-dirty.txt" 2>&1
+    grep -qx 'BKO reset' "$L/rolog-dirty.txt" || { bad "rolog: dirty-guest.sh did not reach its reset: $(tail -n 1 "$L/rolog-dirty.txt")"; return 1; }
+    end=$((SECONDS + 600))
+    while :; do
+        now=$(TMO=8 sshk "$gkey" cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [[ -n $now && $now != "$id" ]] && break
+        ((SECONDS < end)) || { bad "rolog: the source didn't boot again after its reset (logs/source-serial*.log)"; return 1; }
+        sleep 1
+    done
+    for t in "${args[@]}"; do
+        u=$(awk -v t="${t%%=*}" '$1 == "BKO" && $2 == "target" && $3 == t { print $6 }' "$L/rolog-dirty.txt")
+        [[ -n $u ]] || { bad "rolog: dirty-guest.sh named no filesystem for ${t%%=*}"; return 1; }
+        uuids+=("$u")
+    done
+    echo "${uuids[*]}" > "$L/rolog/uuids"
+    ok "rolog: the source's other root and init LV written (/bko-rolog-$marker, fsynced) and the machine reset with no unmount; it booted again"
+    rolog_state after-reset || return 1
+    local i=0 type bytes sha st
+    : > "$L/rolog/targets.tsv"
+    for t in "${args[@]}"; do
+        read -r _ type bytes sha st < <(awk -v u="${uuids[i]}" '$1 == u' "$L/rolog-state-after-reset.txt")
+        printf '%s\t%s\t%s\tbko-rolog-%s\t%s\tdirty %s\t%s\t%s\tabsent\ttoken\n' "${t%%=*}" "$type" "${uuids[i]}" "$marker" "${t#*=}" "$st" "$bytes" "$sha" >> "$L/rolog/targets.tsv"
+        i=$((i + 1))
+    done
+    sshk "$gkey" "lsblk -dno LABEL \"\$(blkid -U ${uuids[0]})\"" > "$L/rolog/future-label" 2>&1
+    sshk "$gkey" "$ABROOT_STATE" > "$L/rolog-abroot-state.txt" 2>&1
+    if cmp -s "$L/source-abroot.txt" "$L/rolog-abroot-state.txt"; then
+        ok "rolog: after the reset the source's default boot is as before (ABRoot's state), the other root $(cat "$L/rolog/future-label")"
+    else
+        bad "rolog: after the reset the source's default boot differs: $(diff "$L/source-abroot.txt" "$L/rolog-abroot-state.txt" | grep '^[<>]' | head -4 | tr '\n' ' ')"
+    fi
+}
+# FILE (a dump): boot.abroot's codes, what was read, and its warnings.
+rolog_abroot() {
+    python3 -I - "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+a = d["boot"]["abroot"]
+roots = " ".join("%s:%s:%s" % (r["label"], "present" if r["present"] else "future", str(r["read"]).lower()) for r in sorted(a["roots"], key=lambda r: not r["present"]))
+print("codes=%s init=%s %s" % (",".join(a["warning_codes"]), str(a["init"]["read"]).lower(), roots))
+for w in a["warnings"]:
+    print("warning", w)
+top = d.get("warnings") or []
+print("top %d warnings, %d of them boot.abroot's" % (len(top), sum(w in top for w in a["warnings"])))
+PY
+}
+# In the guest, after a dump: what a dump's own mounts or snapshots left.
+ROLOG_LEFT='echo "dm $(dmsetup ls | grep -c bko-holt) loop $(losetup -a | grep -c bko-holt) cow $(ls /run/bko-holt/*.cow 2>/dev/null | wc -l) mounts $(grep -c /run/bko-holt/abroot- /proc/mounts)"'
+# What the kernel said of ext4 and btrfs since the line "bko-rolog: STAGE",
+# and that line: a capture without it says nothing about the stage.
+rolog_kmsg() { sshk "$gkey" "dmesg | sed -n '/bko-rolog: $1\$/,\$p' | grep -E 'bko-rolog: $1\$|EXT4-fs|BTRFS'" > "$R/logs/rolog-kmsg-$1.txt" 2>&1; }
+# R3: the live dump with dmsetup hidden.  bko-holt runs the system's tools by
+# a fixed path of its own, so a PATH shim hides nothing: /dev/null is bound
+# over dmsetup in a mount namespace of the dump's own.
+ROLOG_NODM='unshare -m --propagation private sh -c '\''
+for d in /usr/sbin /usr/bin /sbin /bin; do [ ! -f $d/dmsetup ] || mount --bind /dev/null "$(readlink -f $d/dmsetup)" || exit 9; done
+for d in /usr/sbin /usr/bin /sbin /bin /run/current-system/sw/sbin /run/current-system/sw/bin; do [ ! -f $d/dmsetup ] || { echo "BKO still $d/dmsetup"; exit 9; }; done
+echo "BKO hidden"
+/root/bko-holt dump >/run/rolog-nodm.json 2>/run/rolog-nodm.err
+echo "BKO rc $?"
+echo "BKO mounts $(grep -c /run/bko-holt/abroot- /proc/self/mountinfo)"
+'\'''
+rolog_nodm_dump() {
+    local L=$R/logs got rc left
+    rolog_state before-dumps || return 1
+    sshk "$gkey" 'echo "bko-rolog: nodm" > /dev/kmsg'
+    sshk "$gkey" "$ROLOG_NODM" > "$L/rolog-nodm.txt" 2>&1
+    rolog_kmsg nodm
+    sshk "$gkey" 'cat /run/rolog-nodm.json' > "$R/dumps/src-nodm.json"
+    sshk "$gkey" 'cat /run/rolog-nodm.err; rm -f /run/rolog-nodm.json /run/rolog-nodm.err' > "$L/rolog-nodm.err" 2>&1
+    rc=$(sed -n 's/^BKO rc //p' "$L/rolog-nodm.txt")
+    left=$(sshk "$gkey" "$ROLOG_LEFT")
+    if ! grep -qx 'BKO hidden' "$L/rolog-nodm.txt"; then bad "rolog: R3: dmsetup was not hidden (logs/rolog-nodm.txt)"; return 1; fi
+    ROLOG_NODM_RC=$rc
+    got=$(rolog_abroot "$R/dumps/src-nodm.json" 2>&1); echo "$got" > "$L/rolog-nodm-abroot.txt"
+    if [[ $(head -n 1 <<<"$got") =~ ^codes=fs_log,fs_log\ init=false\ [^:]+:present:true\ [^:]+:future:false$ &&
+          $(grep -c '^warning .*no dmsetup' <<<"$got") == 2 ]] && grep -q ", 2 of them boot.abroot's" <<<"$got"; then
+        ok "rolog: R3: dump without dmsetup: $(head -n 1 <<<"$got"); two fs_log warnings, also top-level (dumps/src-nodm.json)"
+    else
+        bad "rolog: R3: dump without dmsetup: $(head -n 3 <<<"$got" | tr '\n' ' ')"
+    fi
+    if ! grep -q 'bko-rolog: nodm$' "$L/rolog-kmsg-nodm.txt"; then
+        bad "rolog: R3: no kernel log of that dump: its marker line isn't in logs/rolog-kmsg-nodm.txt"
+    elif grep -qx 'BKO mounts 0' "$L/rolog-nodm.txt" && [[ $left == "dm 0 loop 0 cow 0 mounts 0" ]] && ! grep -qE 'mounted filesystem|tree-log replay|recovery complete|first mount' "$L/rolog-kmsg-nodm.txt"; then
+        ok "rolog: R3: nothing mounted: no ext4 or btrfs mount in the kernel's log of that dump, none left ($left)"
+    else
+        bad "rolog: R3: something was mounted or left: $left; $(tr '\n' ' ' < "$L/rolog-kmsg-nodm.txt")"
+    fi
+    rolog_state after-nodm-dump
+}
+# R2: what the dump just taken (dumps/src.json) read, and what it left.
+rolog_dump_checks() {
+    local L=$R/logs got left
+    rolog_kmsg dump
+    left=$(sshk "$gkey" "$ROLOG_LEFT")
+    got=$(rolog_abroot "$R/dumps/src.json" 2>&1); echo "$got" > "$L/rolog-abroot.txt"
+    if [[ $(head -n 1 <<<"$got") =~ ^codes=\ init=true\ [^:]+:present:true\ [^:]+:future:true$ ]]; then
+        ok "rolog: R2: the live dump read init and both roots, no warning_codes: $(head -n 1 <<<"$got")"
+    else
+        bad "rolog: R2: the live dump: $(head -n 3 <<<"$got" | tr '\n' ' ')"
+    fi
+    # (A read without the logs would pass the checks around this one too.)
+    if grep -q 'EXT4-fs (dm-[0-9]*): recovery complete' "$L/rolog-kmsg-dump.txt" && grep -q 'BTRFS.*tree-log replay' "$L/rolog-kmsg-dump.txt"; then
+        ok "rolog: R2: the kernel replayed both logs during the dump: $(grep -E 'recovery complete|tree-log replay' "$L/rolog-kmsg-dump.txt" | sed 's/^\[[^]]*\] *//' | tr '\n' ';' | sed 's/;$//')"
+    else
+        bad "rolog: R2: no replay of both logs in the kernel's log of the dump (logs/rolog-kmsg-dump.txt)"
+    fi
+    if [[ $left == "dm 0 loop 0 cow 0 mounts 0" ]]; then ok "rolog: R2: the dump left nothing ($left)"; else bad "rolog: R2: the dump left: $left"; fi
+    [[ $ROLOG_NODM_RC == "$1" ]] && ok "rolog: R3: the dump without dmsetup exited $ROLOG_NODM_RC, as the dump with it" || bad "rolog: R3: the dump without dmsetup exited ${ROLOG_NODM_RC:-?}, the dump with it $1"
+    rolog_state after-dump
+}
+# The source powered off: make-dirty --check on its overlay, from the host.
+rolog_host_check() {
+    if (trap '' TERM INT HUP; exec "$T/rolog/make-dirty" --check "$R/logs/rolog" --image "${src[0]}") > "$R/logs/rolog-hostcheck.txt" 2>&1; then
+        ok "rolog: from the host, the source powered off: both logs still dirty, sha256 as after the reset, the marker only in the logs (logs/rolog-hostcheck.txt)"
+    else
+        bad "rolog: make-dirty --check of the source's overlay: $(grep -E 'FAIL|make-dirty:|vm-mount:' "$R/logs/rolog-hostcheck.txt" | grep -v 'sha256 and views as recorded' | tail -n 3 | tr '\n' ' ')"
+    fi
+}
+# The backup's mounts of the two: vm-mount's (which skip the log) replaced by
+# the dump's hint, `bko-holt ro-mount DEVICE PATH`, as bs1-backup runs it.
+rolog_backup_mounts() {
+    local L=$R/logs t path m dev file tok before out cmd=()
+    : > "$L/rolog-backup.log"
+    for t in future:/part-future init:/boot/init; do
+        path=${t#*:} t=${t%%:*}
+        m=$SRC_MP$path
+        file=$(rolog_field "$t" 4) tok=$(rolog_field "$t" 5)
+        mapfile -t cmd < <(python3 -I -c 'import json, sys
+for e in json.load(open(sys.argv[1]))["storage"]["backup_sources"]:
+    if e["path"] == sys.argv[2]:
+        print("\n".join(e["mount"]["command"]))' "$R/dumps/src.json" "$path")
+        [[ ${#cmd[@]} == 4 && ${cmd[0]} == bko-holt && ${cmd[1]} == ro-mount && ${cmd[3]} == "$path" ]] ||
+            { bad "rolog: backup: the dump's hint for $path is not \`bko-holt ro-mount DEVICE $path\`: ${cmd[*]}"; return 1; }
+        dev=$(findmnt -vno SOURCE --mountpoint "$m")
+        [[ -n $dev && $(readlink -f "$dev") == "$(readlink -f "${cmd[2]}")" ]] ||
+            { bad "rolog: backup: the hint's ${cmd[2]} is not what vm-mount mounted at $path (${dev:-nothing})"; return 1; }
+        before=absent; [[ ! -e $m/$file ]] || before="there ($(wc -c < "$m/$file") bytes)"
+        umount "$m" || { bad "rolog: backup: umount $m"; return 1; }
+        [[ $(blkid -p -s TYPE -o value "$dev") != btrfs ]] || btrfs device scan --forget "$dev" >/dev/null 2>&1
+        out=$("$S/bko-holt" ro-mount "${cmd[2]}" "$m" 2>&1) || { bad "rolog: backup: bko-holt ro-mount ${cmd[2]}: $out"; return 1; }
+        echo "$out" >> "$L/rolog-backup.log"
+        if [[ $before != there* && $out == *"replayed into a throwaway snapshot"* && $(cat "$m/$file" 2>/dev/null) == "$tok" ]]; then
+            ok "rolog: backup: $path: /$file $before in vm-mount's view; after the hint's \`bko-holt ro-mount ${cmd[2]}\` (replayed into a throwaway snapshot) it holds the token"
+        else
+            bad "rolog: backup: $path: vm-mount's view: $before; ro-mount said: $out; the token $([[ $(cat "$m/$file" 2>/dev/null) == "$tok" ]] && echo there || echo missing)"
+        fi
+    done
+}
+# After the backup's vm-umount: ro-mount's snapshots went with the mounts.
+rolog_backup_left() {
+    local s left=""
+    udevadm settle
+    for s in $(grep -o 'bko-holt-[0-9]*-mount' "$R/logs/rolog-backup.log" | sort -u); do
+        [[ ! -e /dev/mapper/$s ]] || left+=" /dev/mapper/$s"
+        [[ ! -e /run/bko-holt/$s.cow ]] || left+=" /run/bko-holt/$s.cow"
+        ! losetup -a | grep -qF "$s.cow" || left+=" a loop of $s.cow"
+    done
+    if [[ -z $left && -s $R/logs/rolog-backup.log ]]; then ok "rolog: backup: no snapshot, loop or COW file of ro-mount's left after vm-umount"; else bad "rolog: backup: left:${left:- (no ro-mount ran)}"; fi
+}
+# The source's dump was taken with the init LV's log unreplayed, so its ext4
+# features hold needs_recovery and orphan_present: state of the unclean
+# source, which load's mke2fs rightly leaves out.  judge.py gets jsrc less
+# those two of that one filesystem (dumps/src-judged.json); every other field
+# is compared.
+rolog_judge_src() {
+    local said
+    if said=$(python3 -I - "$jsrc" "$R/dumps/src-judged.json" "$(rolog_field init 3)" 2>&1 <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+hit = []
+for x in d["storage"]["dm_devices"]:
+    c = x.get("content") or {}
+    if c.get("uuid") == sys.argv[3]:
+        gone = [f for f in c["features"] if f in ("needs_recovery", "orphan_present")]
+        c["features"] = [f for f in c["features"] if f not in gone]
+        hit.append(gone)
+if len(hit) != 1 or "needs_recovery" not in hit[0]:
+    sys.exit("want one dm device of that filesystem, with needs_recovery: %r" % hit)
+json.dump(d, open(sys.argv[2], "w"), indent=1)
+print(" and ".join(hit[0]))
+PY
+    ); then
+        jsrc=$R/dumps/src-judged.json
+        say "note: rolog: the dumps are compared with $said left out of the source's init LV features (its unclean state; dumps/src-judged.json)"
+    else
+        bad "rolog: the source's dump of the dirty init LV: $said"
+    fi
+}
+# The restored disk mounted on the host: both markers are files in it.
+rolog_restored_tree() {
+    local t path
+    for t in future:/part-future init:/boot/init; do
+        path=${t#*:} t=${t%%:*}
+        if [[ $(cat "$DST_MP$path/$(rolog_field "$t" 4)" 2>/dev/null) == "$(rolog_field "$t" 5)" ]]; then
+            ok "rolog: the restored $path holds /$(rolog_field "$t" 4) with its token (offline)"
+        else
+            bad "rolog: the restored $path has no /$(rolog_field "$t" 4) with its token (offline)"
+        fi
+    done
+}
+# The restored disk booted into GRUB's other entry: that root is the former
+# future one and has the marker, and so has the init LV, read in the guest.
+rolog_restored_boot() {
+    local L=$R/logs ff fi_ label
+    ff=$(rolog_field future 4) fi_=$(rolog_field init 4) label=$(cat "$L/rolog/future-label")
+    sshk "$gkey" "echo \"label \$(lsblk -dno LABEL \"\$(findmnt -vno SOURCE /)\")\"; echo \"root \$(cat /$ff)\"
+d=\$(mktemp -d /run/rolog.XXXXXX) && mount -o ro \"\$(blkid -L vos-init)\" \$d && { echo \"init \$(cat \$d/$fi_)\"; umount \$d; rmdir \$d; }" > "$L/rolog-restored-boot.txt" 2>&1
+    if grep -qx "label $label" "$L/rolog-restored-boot.txt" && grep -qx "root $(rolog_field future 5)" "$L/rolog-restored-boot.txt" && grep -qx "init $(rolog_field init 5)" "$L/rolog-restored-boot.txt"; then
+        ok "rolog: booted into \"$ABROOT_OTHER\" ($label), the restored root has /$ff with its token, and the init LV /$fi_ with its own"
+    else
+        bad "rolog: booted into \"$ABROOT_OTHER\": $(tr '\n' ' ' < "$L/rolog-restored-boot.txt")(want label $label and both tokens)"
+    fi
+}
+# t2-only-end
 # Proxmox (docs/design/proxmox.md): proxmox-boot-tool's ESPs, listed by volume
 # ID in /etc/kernel/proxmox-boot-uuids, are mounted by nothing, so neither the
 # backup nor fsmeta's record of MP holds them.  Each one on the disks vm-mount
@@ -2384,6 +2670,9 @@ phase_source() {
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
+# t2-only: rolog
+    [[ -z $ROLOG ]] || rolog_dirty || { vm_down "$gkey"; return; }
+# t2-only-end
     bootstate "$gkey" > "$R/logs/source-bootstate.txt"
     tinyhat_record source "$gkey"
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
@@ -2421,11 +2710,18 @@ phase_source() {
     if [[ -n $GTPM ]]; then
         read -ra dflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
+# t2-only: rolog
+    [[ -z $ROLOG ]] || { rolog_nodm_dump && sshk "$gkey" 'echo "bko-rolog: dump" > /dev/kmsg'; } || { vm_down "$gkey"; return; }
+# t2-only-end
     if sshk "$gkey" /root/bko-holt dump "${dflags[@]}" > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
         ok "dump on the live source${dflags[*]:+ (${dflags[*]})}"
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
     fi
+# t2-only: rolog
+    # (The dump's exit status is 0 when the report line above says PASS.)
+    [[ -z $ROLOG ]] || rolog_dump_checks "$(grep -q '^PASS dump on the live source' "$R/report.txt" && echo 0 || echo failed)"
+# t2-only-end
     if ((${#dflags[@]})); then
         rm -f "$S"/luks2-header-*.img
         if scpk "$gkey" 'root@127.0.0.1:/run/bko-holt/luks-headers/*' "$S/" && compgen -G "$S/luks2-header-*.img" >/dev/null; then
@@ -2437,6 +2733,9 @@ phase_source() {
     sshk "$gkey" 'rm -f /root/bko-holt'
     if zbm_is "$R/dumps/src.json"; then zbm_source || { vm_down "$gkey"; return; }; fi
     vm_down "$gkey"
+# t2-only: rolog
+    [[ -z $ROLOG ]] || rolog_host_check
+# t2-only-end
     cp "$R/dumps/src.json" "$S/layout.json"
     [[ $VARIANT != bs2 ]] || bs2_after_source
 }
@@ -2455,6 +2754,9 @@ phase_backup() {
     # runs once it returns.
     (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_src[@]}" "${key[@]}" "${src[0]}" "$SRC_MP") > "$R/logs/backup-mount.log" 2>&1 || { bad "mount the source read-only"; return; }
     HT_MOUNTED=$SRC_MP
+# t2-only: rolog
+    [[ -z $ROLOG ]] || rolog_backup_mounts || return
+# t2-only-end
     local rustic=("$RUSTIC" -r "$S/repo" --password-file "$S/repo-password" --no-progress --no-cache)
     if "${rustic[@]}" init > "$R/logs/backup.log" 2>&1 && "${rustic[@]}" backup --set-atime yes "$SRC_MP" >> "$R/logs/backup.log" 2>&1; then
         ok "rustic-bko backup ($(du -sh "$S/repo" | cut -f1))"
@@ -2465,6 +2767,9 @@ phase_backup() {
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
     (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
+# t2-only: rolog
+    [[ -z $ROLOG ]] || rolog_backup_left
+# t2-only-end
     cp "$RUSTIC" "$S/rustic-bko"; [[ $GARCH != amd64 ]] || cp "$BIN"/*.deb "$S/"   # (bko-holt is there from the run's start; bin/'s debs are amd64's)
     [[ ! -f $BIN/bcachefs ]] || cp "$BIN/bcachefs" "$S/"   # make-bcachefs-tools.sh's
     # As typed: without the file's newline (cryptsetup keeps it in a key).
@@ -2965,6 +3270,9 @@ phase_verify() {
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
+# t2-only: rolog
+        [[ -z $ROLOG ]] || rolog_restored_tree
+# t2-only-end
         elilo_check "$DST_MP"
         tu_record_dst "$DST_MP"
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/verify-mount.log" 2>&1; HT_MOUNTED=
@@ -3089,6 +3397,9 @@ phase_verify() {
     # bs2: the restored dump against the drifted layout the case asked for.
     local jsrc=$R/dumps/src.json
     [[ $VARIANT != bs2 ]] || { how=("${BS2_JUDGE[@]}"); jsrc=$R/dumps/drifted.json; }
+# t2-only: rolog
+    [[ -z $ROLOG ]] || rolog_judge_src
+# t2-only-end
     # (--reformat first: --degraded has to come right before the dumps.)
     if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"

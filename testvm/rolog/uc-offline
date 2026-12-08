@@ -24,7 +24,8 @@
 #    the marker and leave data in the overlay, or step 4 proves nothing.
 #
 # The recovery key goes to the rescuer on stdin only.  DIR (default
-# /mnt/bko-ram/rolog-r7/GUEST) keeps logs/, dump.json and hints.tsv.
+# /mnt/bko-ram/rolog-r7/GUEST) keeps logs/ (result.txt: steps 4 and 5),
+# dump.json and hints.tsv.
 # Exit 0 all as above, 1 a failure, 2 bad arguments.
 set -euo pipefail
 
@@ -34,6 +35,8 @@ PROG=uc-offline
 KEY=/bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery
 
 die() { echo "$PROG: FAIL $*" >&2; exit 1; }
+# A result line, kept in logs/result.txt too: the images go on a pass.
+result() { echo "$PROG: $*" | tee -a "$out/logs/result.txt"; }
 refuse() { echo "$PROG: $*" >&2; exit 2; }
 
 port=2697 out="" holt="" rescuer=/bkoscratch/holttest1d/rescuer/rescuer.qcow2 guest=""
@@ -135,13 +138,13 @@ T=900 vm_ssh "bash /root/uc-offline-guest.sh /root/hints.tsv $uuid $file $token 
 cat "$out/logs/guest.txt"
 vm_halt
 fail=0
-[[ $grc == 0 ]] || { echo "$PROG: FAIL uc-offline-guest.sh exit $grc"; fail=1; }
+[[ $grc == 0 ]] || { result "FAIL uc-offline-guest.sh exit $grc"; fail=1; }
 
 # --- 4. Nothing written -----------------------------------------------------------
 n=$(written "$out/disk.qcow2")
-echo "$PROG: the rescuer's overlay of the disk holds $n bytes of its own"
-[[ $n == 0 ]] || { echo "$PROG: FAIL something wrote to the disk"; fail=1; }
-"$HERE/make-dirty" --check "$out/dirty" --image "$out/disk.qcow2" 2>&1 | tee "$out/logs/check.txt" || { echo "$PROG: FAIL make-dirty --check"; fail=1; }
+result "the rescuer's overlay of the disk holds $n bytes of its own"
+[[ $n == 0 ]] || { result "FAIL something wrote to the disk"; fail=1; }
+"$HERE/make-dirty" --check "$out/dirty" --image "$out/disk.qcow2" 2>&1 | tee "$out/logs/check.txt" || { result "FAIL make-dirty --check"; fail=1; }
 
 # --- 5. Control: plain ro writes --------------------------------------------------
 qemu-img create -q -f qcow2 -b "$dirty" -F qcow2 "$out/control.qcow2"
@@ -151,11 +154,11 @@ open=""
 got=$(T=300 vm_ssh "${open}udevadm settle && mkdir -p /mnt/pc && mount -t ext4 -o ro /dev/disk/by-uuid/$uuid /mnt/pc && cat /mnt/pc/$file && umount /mnt/pc" </dev/null) || got="(failed)"
 vm_halt
 n=$(written "$out/control.qcow2")
-echo "$PROG: control: plain ro read the token: $([[ $got == "$token" ]] && echo yes || echo no); its overlay holds $n bytes of its own"
-[[ $got == "$token" && $n != 0 ]] || { echo "$PROG: FAIL control: plain ro should read the token and write the disk"; fail=1; }
+result "control: plain ro read the token: $([[ $got == "$token" ]] && echo yes || echo no); its overlay holds $n bytes of its own"
+[[ $got == "$token" && $n != 0 ]] || { result "FAIL control: plain ro should read the token and write the disk"; fail=1; }
 
-[[ $(stat -c '%s %Y %i' "$dirty") == "$dirty_was" ]] || { echo "$PROG: FAIL the dirty overlay itself changed"; fail=1; }
+[[ $(stat -c '%s %Y %i' "$dirty") == "$dirty_was" ]] || { result "FAIL the dirty overlay itself changed"; fail=1; }
 rm -f "$out/rescuer.qcow2" "$out/disk.qcow2" "$out/control.qcow2"
 [[ $fail == 0 ]] || die "$guest (logs in $out/logs; the dirty overlay is kept)"
 rm -rf "$out/dirty/$guest.qcow2" "$out/dirty/tpm" "$out/dirty/uefi-vars.fd"
-echo "$PROG: PASS: $guest"
+result "PASS: $guest"

@@ -2,6 +2,7 @@
 //! qgroups and properties.
 
 use super::{Ctx, Dev};
+use crate::blockdev::Kind;
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
 use crate::sys::Sys;
@@ -49,18 +50,65 @@ pub(crate) fn top_level_json(sys: &Sys, path: &str, features: Option<&[String]>)
         .build()
 }
 
-/// storage.btrfs.  KNOWN: (UUID, allocation profiles) read earlier while
+/// What dump read of a btrfs through a mount of its own: its fsid, the
+/// kernel name of the device it mounted, and the value.
+#[derive(Debug, Clone)]
+pub(crate) struct Record {
+    pub uuid: String,
+    pub dev: String,
+    pub value: Value,
+}
+
+/// Whether D holds a whole btrfs by itself: its superblock counts one
+/// device, and D is a disk or partition with nothing over it or its disk (a
+/// multipath path, an md member or an LVM layer shows another device's
+/// superblock, and stays with it).
+fn alone(ctx: &Ctx<'_>, d: &Dev) -> bool {
+    let free = |x: &Dev| x.b.holders.is_empty();
+    d.read_ok
+        && matches!(d.b.kind, Kind::Disk | Kind::Partition)
+        && free(d)
+        && d.b
+            .parent
+            .as_deref()
+            .and_then(|p| ctx.dev(p))
+            .is_none_or(free)
+        && d.contents
+            .first()
+            .and_then(|c| c.details.0.iter().find(|(k, _)| k == "num_devices"))
+            .and_then(|(_, v)| v.as_u64())
+            == Some(1)
+}
+
+/// The btrfs mounts of DEVS.
+fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
+    ctx.mounts
+        .iter()
+        .filter(|m| {
+            m.fstype == "btrfs"
+                && devs
+                    .iter()
+                    .any(|d| ctx.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str()))
+        })
+        .collect()
+}
+
+/// storage.btrfs.  One entry per filesystem: per fsid, but for single-device
+/// filesystems that share one (`SteamOS`'s two rootfs from one image, a
+/// cloned partition: `alone`), each its own entry, a mounted one first.
+/// KNOWN: allocation profiles read earlier while
 /// a mount of dump's own was there (`ABRoot`'s future root,
 /// `crate::abroot::Dump::btrfs_profiles`; `SteamOS`'s other slot,
 /// `crate::steamos::Dump::btrfs_profiles`), for a filesystem sysfs no longer
-/// shows; `KNOWN_TOP`: (UUID, `top_level`) read the same way (`SteamOS`'s other
+/// shows; `KNOWN_TOP`: its `top_level` read the same way (`SteamOS`'s other
 /// rootfs, `crate::steamos::Dump::btrfs_top_levels`), for a filesystem no
-/// mount reaches now.
+/// mount reaches now.  Of two entries with one fsid, a record is the one's
+/// whose device it was read from.
 pub(super) fn btrfs_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
-    known: &[(String, Value)],
-    known_top: &[(String, Value)],
+    known: &[Record],
+    known_top: &[Record],
 ) -> Value {
     let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     for d in ctx.devs {
@@ -70,25 +118,34 @@ pub(super) fn btrfs_json(
             }
         }
     }
+    // (uuid, its devices, whether another entry has the uuid too)
+    let mut entries: Vec<(String, Vec<&Dev>, bool)> = Vec::new();
+    for (uuid, mut devs) in fss {
+        if devs.len() > 1 && devs.iter().all(|d| alone(ctx, d)) {
+            devs.sort_by_key(|d| mounts_of(sys, ctx, &[d]).is_empty());
+            entries.extend(devs.into_iter().map(|d| (uuid.clone(), vec![d], true)));
+        } else {
+            entries.push((uuid, devs, false));
+        }
+    }
     let mut out = Vec::new();
-    for (uuid, devs) in fss {
+    for (uuid, devs, twin) in entries {
         let sysfs = format!("/sys/fs/btrfs/{uuid}");
-        let alloc = btrfs_allocation(sys, &uuid).or_else(|| {
-            known
+        let record = |list: &[Record]| {
+            list.iter()
+                .find(|r| r.uuid == uuid && (!twin || devs.iter().any(|d| d.b.name == r.dev)))
+                .map(|r| r.value.clone())
+        };
+        let all = mounts_of(sys, ctx, &devs);
+        // Of two with one fsid, the kernel gives the name to one (the other
+        // gets a temporary one while mounted): sysfs's UUID is this one's
+        // only if it lists the device.
+        let ours = !twin
+            || devs
                 .iter()
-                .find(|(u, _)| *u == uuid)
-                .map(|(_, v)| v.clone())
-        });
-        let all: Vec<&Mount> = ctx
-            .mounts
-            .iter()
-            .filter(|m| {
-                m.fstype == "btrfs"
-                    && devs
-                        .iter()
-                        .any(|d| ctx.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str()))
-            })
-            .collect();
+                .any(|d| sys.exists(&format!("{sysfs}/devices/{}", d.b.name)));
+        let alloc = ours.then(|| btrfs_allocation(sys, &uuid)).flatten();
+        let alloc = alloc.or_else(|| record(known));
         // The mounts of a subvolume's own root: not binds of a directory in
         // one (ostree's /etc, its FSROOT /root/ostree/deploy/.../etc, carries
         // the same subvol=/root as /sysroot, and may come first).
@@ -103,18 +160,12 @@ pub(super) fn btrfs_json(
         let mut subvols = Value::Null;
         let mut default = Value::Null;
         let mut qgroups = Value::Null;
-        let features: Option<Vec<String>> = sys
-            .is_dir(&sysfs)
-            .then(|| sys.list(&format!("{sysfs}/features")));
+        let features: Option<Vec<String>> =
+            (ours && sys.is_dir(&sysfs)).then(|| sys.list(&format!("{sysfs}/features")));
         // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
         // as read earlier through a mount of dump's own.
         let top_level = btrfs_reachable_path(&mounts, "").map_or_else(
-            || {
-                known_top
-                    .iter()
-                    .find(|(u, _)| *u == uuid)
-                    .map_or(Value::Null, |(_, v)| v.clone())
-            },
+            || record(known_top).unwrap_or(Value::Null),
             |p| top_level_json(sys, &p, features.as_deref()),
         );
         if let Some(m) = mounts.first() {
@@ -159,7 +210,7 @@ pub(super) fn btrfs_json(
                 default = parse_btrfs_subvol_line(out.trim()).unwrap_or(Value::from(out.trim()));
             }
             // Quotas: sysfs has a qgroups directory while they're enabled.
-            if sys.is_dir(&format!("{sysfs}/qgroups")) {
+            if ours && sys.is_dir(&format!("{sysfs}/qgroups")) {
                 qgroups = match sys.run(
                     "btrfs",
                     &["qgroup", "show", "-p", "-r", "-e", "--raw", &m.target],
@@ -196,8 +247,7 @@ pub(super) fn btrfs_json(
                 .set("top_level", top_level)
                 .set(
                     "quota_enabled",
-                    sys.is_dir(&sysfs)
-                        .then(|| sys.is_dir(&format!("{sysfs}/qgroups"))),
+                    (ours && sys.is_dir(&sysfs)).then(|| sys.is_dir(&format!("{sysfs}/qgroups"))),
                 )
                 .set("qgroups", qgroups)
                 .build(),

@@ -374,13 +374,13 @@ pub(crate) struct Dump {
     pub devices: Vec<String>,
     /// boot.kernels.installed's entries for the other slot's kernels.
     pub kernels: Vec<Value>,
-    /// (fs UUID, allocation profiles) and (fs UUID, `top_level`) of the
+    /// The allocation profiles and the `top_level` of the
     /// other rootfs, read during dump's own mount of it (sysfs has them only
     /// while it's mounted, and no mount reaches its top level after): to
     /// `crate::report::btrfs_json`, so load's mkfs.btrfs gets its -d/-m and
     /// its ro comes back.
-    pub btrfs_profiles: Vec<(String, Value)>,
-    pub btrfs_top_levels: Vec<(String, Value)>,
+    pub btrfs_profiles: Vec<crate::report::Record>,
+    pub btrfs_top_levels: Vec<crate::report::Record>,
 }
 
 const ROOT_NOTE: &str = "SteamOS's booted rootfs, the btrfs top level: its /etc is an overlay (upper /var/lib/overlays/etc/upper), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
@@ -395,8 +395,8 @@ type Confs = Vec<(&'static str, Vec<(String, String)>)>;
 struct SlotRead {
     json: Obj,
     kernels: Vec<Value>,
-    profiles: Option<(String, Value)>,
-    top_level: Option<(String, Value)>,
+    profiles: Option<crate::report::Record>,
+    top_level: Option<crate::report::Record>,
 }
 
 /// The eight partitions on the disk holding `/`, from the dump's disks:
@@ -884,6 +884,12 @@ fn read_slot<'a>(
     let mut profiles = None;
     let mut top_level = None;
     let rootfs = role(&format!("rootfs-{s}"));
+    // Whether something has the rootfs's fsid mounted already (its twin, the
+    // booted slot): dump's mount then gets a temporary one, and what sysfs
+    // has under this one is the twin's.
+    let held = rootfs
+        .and_then(|r| r.uuid.as_deref())
+        .is_some_and(|u| !sys.list(&format!("/sys/fs/btrfs/{u}/devices")).is_empty());
     let rootfs_read = rootfs.and_then(|r| {
         with_mounted(sys, r, may_mount, said, |b| {
             kernels = rootfs_json(sys, b, s, dir, &mut o);
@@ -891,13 +897,22 @@ fn read_slot<'a>(
             // profiles and top level while sysfs and the mount are there.
             if r.mounted_at.is_none() && r.fstype.as_deref() == Some("btrfs") {
                 if let Some(u) = r.uuid.as_deref() {
-                    profiles = crate::report::btrfs_allocation(sys, u).map(|v| (u.to_string(), v));
+                    let record = |value| crate::report::Record {
+                        uuid: u.to_string(),
+                        dev: r.dev.clone(),
+                        value,
+                    };
+                    profiles = (!held)
+                        .then(|| crate::report::btrfs_allocation(sys, u))
+                        .flatten()
+                        .map(record);
                     let sysfs = format!("/sys/fs/btrfs/{u}/features");
-                    let features = sys.is_dir(&sysfs).then(|| sys.list(&sysfs));
-                    top_level = Some((
-                        u.to_string(),
-                        crate::report::top_level_json(sys, b, features.as_deref()),
-                    ));
+                    let features = (!held && sys.is_dir(&sysfs)).then(|| sys.list(&sysfs));
+                    top_level = Some(record(crate::report::top_level_json(
+                        sys,
+                        b,
+                        features.as_deref(),
+                    )));
                 }
             }
         })

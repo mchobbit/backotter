@@ -53,13 +53,20 @@ for p in "$disk"?*; do
 done
 udevadm settle
 
-declare -A fs_was
+declare -A fs_was was_dirty
 while IFS=$'\t' read -r path fstype dev opts cmd; do
     real=$(readlink -f "$dev")
     [[ -b $real ]] || { fail "$path: the hint's $dev is no block device here"; continue; }
     fs_was[$path]=$(hash_of "$real")
     say "before: $path $dev -> $real$([[ $real == /dev/dm-* ]] && echo " ($(cat "/sys/class/block/${real#/dev/}/dm/name"))") sha256 ${fs_was[$path]}"
-    [[ $fstype == ext4 ]] && say "before: $path $(dumpe2fs -h "$real" 2>/dev/null | grep -qw needs_recovery && echo "needs_recovery" || echo "no needs_recovery")"
+    if [[ $fstype == ext4 ]]; then
+        if dumpe2fs -h "$real" 2>/dev/null | grep -qw needs_recovery; then
+            was_dirty[$path]=yes
+            say "before: $path needs_recovery"
+        else
+            say "before: $path no needs_recovery"
+        fi
+    fi
     [[ $dev != */$uuid ]] || [[ ${fs_was[$path]} == "$sha" ]] || fail "$path: sha256 differs from make-dirty's record $sha"
     # What the hint's options alone (no replay) read.
     if [[ $dev == */$uuid ]]; then
@@ -92,6 +99,8 @@ while IFS=$'\t' read -r path fstype dev opts cmd; do
         out=$("${w[@]}" 2>&1); st=$?
         say "$path: ${w[*]}: exit $st: $out"
         [[ $st == 0 ]] || { fail "$path: ro-mount exit $st"; continue; }
+        [[ -z ${was_dirty[$path]:-} || $out == *"replayed into a throwaway snapshot"* ]] ||
+            fail "$path: it needed recovery, and ro-mount didn't replay into a throwaway snapshot"
     else
         mount -t "$fstype" -o "$opts" "$dev" "$at" || { fail "$path: mount -t $fstype -o $opts"; continue; }
         say "$path: no command; mount -t $fstype -o $opts: exit 0"

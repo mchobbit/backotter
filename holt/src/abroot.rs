@@ -325,11 +325,11 @@ pub(crate) struct Dump {
     pub root_note: String,
     /// boot.kernels.installed's entries for the kernels in `init`.
     pub kernels: Vec<Value>,
-    /// (fs UUID, allocation profiles) of each btrfs root dump mounted
+    /// The allocation profiles of each btrfs root dump mounted
     /// itself (the future root): sysfs has them only while it is mounted,
     /// so storage.btrfs takes them from here (`crate::report::btrfs_json`),
     /// and load's mkfs.btrfs gets -d/-m as for any btrfs.
-    pub btrfs_profiles: Vec<(String, Value)>,
+    pub btrfs_profiles: Vec<crate::report::Record>,
 }
 
 /// The note for the `/` entry of `backup_sources`.
@@ -529,7 +529,11 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
             with_mounted(sys, f, !locked, &said, |base| {
                 let alloc = if f.mounted_at.is_none() && f.fstype.as_deref() == Some("btrfs") {
                     f.uuid.as_deref().and_then(|u| {
-                        crate::report::btrfs_allocation(sys, u).map(|v| (u.to_string(), v))
+                        crate::report::btrfs_allocation(sys, u).map(|value| crate::report::Record {
+                            uuid: u.to_string(),
+                            dev: f.dev.clone(),
+                            value,
+                        })
                     })
                 } else {
                     None

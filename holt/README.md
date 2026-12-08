@@ -278,7 +278,12 @@ hand, then `--only boot`.
   each imported pool's `size`, `allocated` and `free` in bytes (RT10m).
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
-  subvolume, and quotas with their qgroups.
+  subvolume, and quotas with their qgroups.  Single-device filesystems
+  with one fsid, each directly on a disk or partition (SteamOS's two rootfs
+  from one image, a cloned partition or disk), are one entry each, and
+  `load` refuses two of them: dump again with `--exclude-disk` naming a
+  clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
+  dump again.  Clones over LUKS, LVM or md still show as one entry.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  Each mount has `size_bytes`,

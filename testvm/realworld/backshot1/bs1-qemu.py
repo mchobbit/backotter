@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
-Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--bystander]
+Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--bystander] [--rolog DIR]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -83,6 +83,18 @@ name it a bystander with its serial, neither the plan nor the log may make
 it a target, bko-holt's plan must name it in a comment, its LV must be as
 active after the restore as before, and after the rescue powers off the
 file must have the same sha256.
+
+--rolog DIR (docs/design/rolog.md, R4; an ABRoot guest): GUEST_DIR's qcow2
+is testvm/rolog/make-dirty's overlay and DIR its records (targets.tsv: the
+future root and the init LV, not cleanly unmounted, each with a marker only
+its log holds).  Also checked: in the source, each target is unmounted,
+still dirty and of the recorded sha256 before the preflight, after it and
+after bs1-backup; no dm snapshot, loop device, COW file or mount of
+bko-holt's is left after either; the dump read both with no fs_log;
+bs1-backup's log shows ro-mount replaying each into a throwaway snapshot;
+the snapshot holds the markers; the source's disk still passes "make-dirty
+--check" once it is off (sudo); and the restored filesystems hold the
+markers, the future root's also read as / of its own boot.
 
 Exits 0 if all of that held.  Nothing outside WORK_DIR is written.
 """
@@ -198,6 +210,28 @@ LUKS_FILES = ("find /etc/backshot1 /etc/crypttab /etc/crypttab.initramfs /etc/dr
               "while read -r f; do echo \"$f $(sha256sum <\"$f\" | cut -c1-16)\"; done")
 # The families that unlock from the drive (bs1-luks).
 DRIVE_FAMILIES = ("S", "D", "E", "B", "Z", "G", "P")
+# --rolog (docs/design/rolog.md, R4): the dirty maker, and where bs1-backup's
+# tree has each of its ABRoot targets.
+MAKE_DIRTY = os.path.join(HERE, "..", "..", "rolog", "make-dirty")
+ROLOG_AT = {"future": "part-future", "init": "boot/init"}
+# In the running guest, a line per filesystem UUID: "STATE UUID DEVICE
+# MOUNTED-AT LOG SHA256", the sha256 over the whole device, as make-dirty's.
+ROLOG_STATE = r'''for u in %s; do
+    d=$(blkid -U "$u") || { echo "STATE $u - - nodevice -"; continue; }
+    m=$(findmnt -rno TARGET -S "$d" | tr '\n' ',')
+    case $(blkid -p -o value -s TYPE "$d") in
+        btrfs) l=$(btrfs inspect-internal dump-super "$d" | awk '$1 == "log_root" { print ($2 != 0 ? "dirty" : "clean"); exit }') ;;
+        ext*) l=$(dumpe2fs -h "$d" 2>/dev/null | grep -q '^Filesystem features:.* needs_recovery' && echo dirty || echo clean) ;;
+        *) l=unknown ;;
+    esac
+    echo "STATE $u $d ${m:--} ${l:-unknown} $(dd if="$d" iflag=direct bs=4M status=none | sha256sum | cut -d' ' -f1)"
+done'''
+# What a read of a dirty log could leave behind.
+ROLOG_LEFT = r'''echo "dm-snapshot: $(dmsetup ls --target snapshot | grep -v '^No devices' | awk '{ print $1 }' | tr '\n' ' ')"
+echo "dm-bko: $(dmsetup ls | awk '$1 ~ /^bko/ { print $1 }' | tr '\n' ' ')"
+echo "cow: $(find /run/bko-holt -name '*.cow' 2>/dev/null | tr '\n' ' ')"
+echo "mounts: $(findmnt -rno TARGET,SOURCE | grep -E '^/run/(bs1-ro|bko-holt)/|/dev/mapper/bko' | tr '\n' ' ')"
+echo "loop: $(losetup -a | tr '\n' ' ')"'''
 # --bystander: one more USB disk at the rescue boots, which bs1-restore must
 # leave alone.  As the second stick on the Thinkpad was: a btrfs labelled
 # BKOBACKUP (bko-stick-backup's), and also an ext4 and an LVM PV of a group no
@@ -205,6 +239,36 @@ DRIVE_FAMILIES = ("S", "D", "E", "B", "Z", "G", "P")
 BYSTANDER_SERIAL, BYSTANDER_LABEL, BYSTANDER_VG = "BKOBYSTANDER", "BKOBACKUP", "bkobystander"
 GUID_LINUX, GUID_LVM = "0FC63DAF-8483-4772-8E79-3D69D8477DE4", "E6D6D379-F507-44C2-A23C-238F2A3DF928"
 fails = []
+
+
+def rolog_targets(path):
+    """make-dirty's targets.tsv: a dict per target."""
+    names = ("target", "fstype", "uuid", "file", "token", "log", "bytes", "sha256", "before", "after")
+    with open(path) as f:
+        return [dict(zip(names, ln.rstrip("\n").split("\t"))) for ln in f if ln.strip()]
+
+
+def rolog_state(sh, targets, when):
+    """Each target is unmounted, still dirty and byte for byte as recorded."""
+    _, out = sh.run(ROLOG_STATE % " ".join(t["uuid"] for t in targets), 900)
+    got = {w[1]: w[2:] for w in (ln.split() for ln in out.splitlines()) if len(w) == 6 and w[0] == "STATE"}
+    for t in targets:
+        dev, at, log, sha = got.get(t["uuid"], ["?", "?", "?", "?"])
+        check((at, log, sha) == ("-", "dirty", t["sha256"]),
+              f"{when}: {t['target']} ({dev}) is unmounted, its log dirty, sha256 as recorded: mounted at {at}, {log}, {sha}")
+
+
+def rolog_left(sh, loops=None):
+    """No snapshot, COW file or mount of bko-holt's is left, and the loop
+    devices are LOOPS (None: the first look).  Returns the loop devices."""
+    _, out = sh.run(ROLOG_LEFT, 120)
+    got = dict((ln.split(":", 1) + [""])[:2] for ln in out.splitlines() if ln.split(":", 1)[0] in ("dm-snapshot", "dm-bko", "cow", "mounts", "loop"))
+    got = {k: v.strip() for k, v in got.items()}
+    now = got.get("loop", "?")
+    left = {k: got.get(k, "?") for k in ("dm-snapshot", "dm-bko", "cow", "mounts")}
+    check(not any(left.values()) and (loops is None or now == loops) and ".cow" not in now,
+          f"no dm snapshot, COW file, mount or loop device is left: {left}, loop devices: {now or 'none'}")
+    return now
 
 
 def lvm_crc(data):
@@ -543,8 +607,12 @@ def main():
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
     ap.add_argument("--bystander", action="store_true", help="at each rescue boot, one more USB disk that bs1-restore must leave byte for byte as it was")
+    ap.add_argument("--rolog", metavar="DIR", help="testvm/rolog/make-dirty's records of GUEST_DIR's overlay: also check its dirty ABRoot filesystems (rolog.md R4)")
     a = ap.parse_args()
     os.makedirs(a.work, exist_ok=True)
+    dirty = rolog_targets(os.path.join(a.rolog, "targets.tsv")) if a.rolog else []
+    if a.rolog and sorted(t["target"] for t in dirty) != sorted(ROLOG_AT):
+        sys.exit(f"--rolog: want the targets {' '.join(ROLOG_AT)} in {a.rolog}/targets.tsv")
     dev, parts = ("vda", "/dev/vda[0-9]*") if a.virtio else ("nvme0n1", "/dev/nvme0n1p*")
 
     def internal_disk(path, boot=False):
@@ -677,6 +745,8 @@ def main():
         rc, out = root.run(f"grep -c '^root .* empty=yes ' /mnt/bs1-backup/backshot1/runs/{run}/baseline/abroot.txt", 30)
         if out.strip().splitlines()[-1:] != ["0"]:
             print(f"  (the other root is empty or unrecorded ({out.strip()}): not booted)", flush=True)
+            if dirty:
+                check(False, "--rolog needs the other root booted")
             return vm, True
         _, menu = root.run(ABROOT_MENU, 30)
         pick = abroot_pick(menu)
@@ -698,6 +768,9 @@ def main():
         check(typed_it, f"GRUB's menu showed \"{title}\" on the serial console, and it was picked")
         rc, out = root.show(f"{mount_drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}")
         check(rc == 0 and "BOOT: other: PASS" in out, f"bs1-verify --boot: the restored \"{title}\" is the source's other root")
+        for t in (t for t in dirty if t["target"] == "future"):
+            _, out = root.run(f"findmnt -vno UUID /; cat /{t['file']}", 60)
+            check(out.split() == [t["uuid"], t["token"]], f"the restored other root, booted as /, holds /{t['file']} with its token: {' '.join(out.split())}")
         off(vm, root)
         vm = boot("restored-default", disks, typed)
         up = root.up(vm.proc)
@@ -856,8 +929,16 @@ def main():
                        f"echo probe >$p && TZ=UTC touch -a -d '{PROBE_ATIME}' $p && echo PROBE_DIR=$d", 30)
     probe_dir = next((ln[10:].strip().strip("/") for ln in out.splitlines() if ln.startswith("PROBE_DIR=")), None)
     probe = rc == 0 and probe_dir is not None
+    loops = None
+    if dirty:
+        print("== rolog: the dirty filesystems, before the preflight", flush=True)
+        rolog_state(root, dirty, "before the preflight")
+        loops = rolog_left(root)
     rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup --preflight")
     check(rc == 0, "bs1-backup --preflight passes")
+    if dirty:
+        rolog_state(root, dirty, "after the preflight")
+        rolog_left(root, loops)
     mode = next((ln[7:].strip() for ln in out.splitlines() if ln.startswith("UNLOCK=")), None)
     if family in DRIVE_FAMILIES:
         check(mode == "drive", f"the preflight says UNLOCK=drive: {mode}")
@@ -896,8 +977,34 @@ def main():
             check(kept, f"the backup keeps a file's real access time (--set-atime yes): {atime}")
         else:
             print("  (no access-time probe: /var/tmp is in RAM)", flush=True)
+        if dirty:
+            print("== rolog: what bs1-backup did with the dirty filesystems", flush=True)
+            _, out = root.run(f"grep -E 'bko-holt ro-mount|replayed into|/run/bs1-ro/' {r}/run.log", 120)
+            print(out, flush=True)
+            for t in dirty:
+                at = f"/run/bs1-ro/{ROLOG_AT[t['target']]}"
+                said = [ln for ln in out.splitlines() if ln.startswith("bko-holt ro-mount: ") and f" at {at}: " in ln]
+                check(len(said) == 1 and "replayed into a throwaway snapshot" in said[0] and "not written" in said[0],
+                      f"bs1-backup's ro-mount replayed {t['target']} into a throwaway snapshot: {said or 'no line'}")
+            _, out = root.run(f"cat {r}/layout.json", 120)
+            try:
+                ab = json.loads(out)["boot"]["abroot"]
+                read = [x.get("read") for x in ab["roots"]] + [ab["init"]["read"]]
+                codes = ab["warning_codes"]
+            except (ValueError, KeyError, TypeError) as e:
+                read, codes = [], [f"unreadable: {e}"]
+            check(read == [True, True, True] and codes == [], f"the layout read both roots and init, with no warning: read {read}, warning_codes {codes}")
+            for t in dirty:
+                _, out = root.run(f"{rustic} dump latest:/mnt/bs1-src/{ROLOG_AT[t['target']]}/{t['file']} 2>/dev/null", 300)
+                check(out.strip() == t["token"], f"the snapshot holds {ROLOG_AT[t['target']]}/{t['file']} with its token: {out.strip()[:80] or 'nothing'}")
+            rolog_state(root, dirty, "after bs1-backup")
+            rolog_left(root, loops)
     root.run("umount /mnt/bs1-backup; " + POWEROFF)
     vm.wait_off()
+    if dirty:
+        r_ = subprocess.run([MAKE_DIRTY, "--check", os.path.abspath(a.rolog), "--image", os.path.abspath(internal)], capture_output=True, text=True)
+        print(r_.stdout + r_.stderr, flush=True)
+        check(r_.returncode == 0, "make-dirty --check on the source's disk, off: both logs still dirty, sha256 and views as recorded")
     if fails:
         print("FAILED: " + "; ".join(fails), flush=True)
         return 1
@@ -981,6 +1088,10 @@ def main():
             check(rc == 0, "bs1-verify passes")
             if rc != 0:
                 root.show(f"tail -n 60 $(ls -d {restores}/*[0-9] | tail -n 1)/verify.log")
+            for t in dirty:
+                d = f"/run/rolog-{t['target']}"
+                _, out = root.run(f"mkdir -p {d} && mount -o ro UUID={t['uuid']} {d} && cat {d}/{t['file']}; umount {d}; rmdir {d}", 120)
+                check(out.strip() == t["token"], f"the restored {t['target']} filesystem holds /{t['file']} with its token: {out.strip()[:80] or 'nothing'}")
             if mode == "drive":
                 rc, out = unlock(root)
                 check(rc == 0 and "UNLOCK=drive" in out, "the restored system was unlocked by the drive's key, nothing typed: UNLOCK=drive")

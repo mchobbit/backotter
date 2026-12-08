@@ -95,14 +95,26 @@ stops on a command it can't run (not `bko-holt ...`).
 
 ## Not covered
 
-- No guest round trip (Vanilla OS, SteamOS, Ubuntu Core) or hardware run.
-- SteamOS's equal-fsid slots: a snapshot of one btrfs slot while the twin
-  is mounted relies on the kernel's temp-fsid handling (as the old
-  clean-path mount did); not tried.
+- No hardware run. The guest runs are under "What the round trip found".
+- The restore of SteamOS's dirty other slot (waits for SteamOS P4).
+- With the final bko-holt (`2a777eb6`): R7 (Ubuntu Core) and the plain
+  HoltTest2 cells of R8 were not run again.
+- Review fixes that no guest run reaches (unit tests only): the `--reformat`
+  twin refusal, the twin plan problem for a btrfs other than SteamOS's
+  rootfs pair, two unmounted twins, and the umount retry's time bound.
+- (A last read-only review of the review fixes, run after this was written,
+  reported no defects.)
+- `uc-offline`'s changed checks have never run on a guest. No retained run
+  shows any of the new harness checks failing when it should.
+- SteamOS's equal-fsid slots after `btrfstune -M`: B could not be mounted,
+  so B dirty was not tried (not run again since). The raw-clone case passed.
+- A HoltTest2 `uc24-fde` cell: there is none.
 - The external-journal, multi-device and unknown refusals: unit tests only.
+  (The no-`dmsetup` refusal ran on a real guest, R3.)
 - An XFS with an external log device: the mount fails (said), as before.
+- XFS on a guest: crash images only.
 
-## Round-trip plan (approved 2026-12-07, every recommendation; waits for the user's go)
+## Round-trip plan (approved 2026-12-07, every recommendation; run 2026-12-07/08, results below)
 
 Goal: prove on real guests what the unit tests and crash images can't: a
 live dump of a guest whose inactive root was **not** cleanly unmounted
@@ -154,3 +166,83 @@ independent; R5's P4 part waits for P4).
    test of the hint command), or skip it.
 4. **Effort:** the harness code (R1, the ht1 checks) by High subagents, the
    runs at Medium, as usual.
+
+## What the round trip found
+
+Run 2026-12-07/08, on chopin but for R8's `uc24`. The first runs used
+bko-holt `af655a52`, before the fixes below; R2-R6 were run again on
+2026-12-08 with the final one, `2a777eb6` (built from the tree as it is).
+Nothing is committed.
+
+| # | Result |
+|---|---|
+| R1 | Pass: each target's log was dirty, its marker only in the log (vanilla3, steamos3, uc24, uc24-fde). The sha256s R1 first recorded for uc24 and uc24-fde are not the disk's bytes (`make-dirty` hashed ext4 while it was mounted; fixed). R7's records replace them. |
+| R2 | Pass, `2a777eb6` (HoltTest1, vanilla3, `HT_ROLOG=1`, run `rolog-r2c`): the live dump read init and both roots with no warning, both devices stayed dirty and unwritten, the backup went through the `ro-mount` hint, and the restored root and init LV hold their markers. |
+| R3 | Pass, same run: without `dmsetup`, two `fs_log` warnings, both unread, nothing mounted or written, exit 0. |
+| R4 | Pass, `2a777eb6` (BackShot1 rehearsal, vanilla3, unpublished test image): the hints replayed into snapshots, the sources were unwritten, restore and verify passed with both markers. (The first run needed the `bs1-common` fix below.) |
+| R5 | Pass, `2a777eb6`: the other slot was read with no warning and not written, both hints showed their markers, nothing was left over. |
+| R6 | Partial: a raw clone of A onto B passed (a)-(c) with `2a777eb6`, and `load` refuses the two equal-fsid dumps and accepts the two distinct ones. With `btrfstune -M` (first runs only), B was not read and (b) was not run. |
+| R7 | Pass on uc24 and uc24-fde, `af655a52` only: each ext4 hint replayed into a snapshot, the marker was on `ubuntu-data`, nothing was written or left over. The plain-`ro` control (that it writes the disk) is not proven: no retained log shows it. |
+| R8 | Partial: HoltTest2 `vanilla3` and `uc24` passed (run `t2h-20261207T2335-16c6`) with `36442d46`, which predates the review fixes. Golden plans unchanged with the final tree. `uc24-fde` has no cell. |
+
+### Bugs found
+
+- **BackShot1 (`bs1-common`):** `check_coverage` did not count a filesystem
+  mounted from `ro-mount`'s snapshot, so phase 1 stopped on a dirty ABRoot
+  source. Fixed: a snapshot counts its origin.
+- **bko-holt:** dump could leave SteamOS's other efi partition mounted
+  (`umount` EBUSY, tried once). Fixed: bounded retries (`sys.rs`). With
+  `2a777eb6`, 80 dumps over 40 boots left none; 4 hit EBUSY and recovered.
+  What holds the mount is not known.
+- **bko-holt:** two single-device btrfs with one fsid showed in
+  `storage.btrfs` as one two-device filesystem. Fixed: one entry each, and
+  `load` adds a plan problem for the pair (`report/btrfs.rs`,
+  `load/commands.rs`; SteamOS's rootfs pair keeps its own problem). On a
+  guest, only the SteamOS clone; no other cloned disk.
+
+### Review of the two fixes (2026-12-08)
+
+Found and fixed, with unit tests (full suite on chopin: 1437 passed, 0
+failed, 6 ignored):
+
+- The plan problem and README named `--skip-disk`, which no command has.
+  They now say to dump again with `--exclude-disk`, or `btrfstune -u`
+  (twins on one disk: only the latter).
+- `--reformat` of one twin dropped both `storage.btrfs` entries, and with
+  them the refusal. Now refused (`reformat_refused`, `multi_device`).
+- Two unmounted twins lost what dump had read of SteamOS's other rootfs
+  (`top_level`, profiles). The records are now kept by device, and no
+  profiles or features are taken from sysfs when another mount holds the
+  fsid (so that rootfs then has no profiles or `uncompressed_bytes`, as in
+  R6's clone).
+- Test gaps: the mounted-first order, and the umount retry's time bound.
+- Harness: R3's "nothing mounted" check requires its dmesg marker.
+  `steamos-dump` requires one hint per marked filesystem, and its
+  distinct-fsid control and `repeat` check exit statuses. `uc-offline` keeps
+  its step 4 and 5 results in `logs/result.txt`, and requires every ext4
+  hint that needed recovery to replay into a snapshot.
+
+Left:
+
+- Older than this change: clones over LUKS, LVM or md still merge into one
+  entry with no plan problem (holt/README.md says so).
+- Cosmetic: `steamos-dump`'s `storage.btrfs` summary line prints keys the
+  dump doesn't have (`mounted_at`, `allocation`; always None). No check
+  uses them.
+
+### Where the plan was wrong
+
+- **R2:** dirty the source after ht1's ABRoot baseline boots, which would
+  replay the future root's log. ht1's `vm-mount` backup leaves the log out,
+  so `HT_ROLOG=1` mounts through the hint. A dirty ext4 dumps with
+  `needs_recovery` and `orphan_present`, which the restored one lacks; the
+  judge is given the source dump without them.
+- **R3:** a PATH shim hides nothing (bko-holt has a fixed PATH); `/dev/null`
+  is bound over `dmsetup` instead.
+- **R6:** a raw clone is the realistic equal-fsid case, and only there did
+  the kernel give B a temporary fsid. `btrfstune -M` needs B attached alone,
+  and afterwards GRUB no longer boots A.
+- **R7:** `dump --disk` refuses Ubuntu Core. Its hints come from the live
+  dump; they were run in the rescuer. (The same applies to the "offline"
+  bullet above the steps.)
+- **R8:** the `uc24-fde` cell does not exist.

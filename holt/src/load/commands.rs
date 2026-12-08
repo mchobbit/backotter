@@ -578,6 +578,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         b.problems.push("the dump couldn't tell UEFI from BIOS (its firmware mode is unknown; its warnings say why), so load can't choose the boot code to install: dump again once that tool works".into());
     }
     b.btrfs_plans();
+    b.btrfs_twin_problems();
     b.qubes_note();
     b.qubes_problems();
     b.unread_problems();
@@ -7925,6 +7926,37 @@ impl Builder<'_> {
         (feature(self.btrfs_super(fs).as_ref()) || feature(Some(fs)))
             && !Self::btrfs_has_compression_property(fs)
             && !self.btrfs_fstab_compresses(fs)
+    }
+
+    /// Two btrfs of one fsid (a cloned partition or disk: storage.btrfs
+    /// lists each for itself): load finds a btrfs by its fsid, so it can't
+    /// make both.  `SteamOS`'s two rootfs have a problem of their own.
+    fn btrfs_twin_problems(&mut self) {
+        let fss = self.layout.arr(&["storage", "btrfs"]).to_vec();
+        let on = |f: &Value| {
+            f.get("devices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let rootfs = |f: &Value| super::steamos::is_rootfs(&self.layout.v, f);
+        let mut found = Vec::new();
+        for (i, a) in fss.iter().enumerate() {
+            let Some(uuid) = s(a, "uuid") else { continue };
+            for b in &fss[i + 1..] {
+                if s(b, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                    && !(rootfs(a) && rootfs(b))
+                {
+                    found.push(format!("btrfs {uuid}: two separate filesystems have this fsid ({} and {}), and a restore finds a btrfs by its fsid; dump the source again with --exclude-disk naming a clone's disk, or give one a new fsid on the source (btrfstune -u) and dump again", on(a), on(b)));
+                }
+            }
+        }
+        for p in found {
+            self.problem_once(p);
+        }
     }
 
     /// The plan problem for a btrfs whose top level's files can't fit the

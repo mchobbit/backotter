@@ -382,11 +382,18 @@ truenas_esps() {
 # device number as well as by name: Alpine's mdev makes /dev/mapper/root a
 # node of its own, not a link to /dev/dm-0, and the mount table names /
 # /dev/dm-0 (lsblk's KNAME); a btrfs mount's number is an anonymous 0:N, so
-# its source's name still counts.
+# its source's name still counts.  And mount_hints' mount of a filesystem
+# whose log needed a replay is of a throwaway snapshot (bko-holt ro-mount),
+# not of its device: that snapshot's origin counts, by its number.
 check_coverage() {
-    local mounted devnos name kname devno fs uuid
+    local mounted devnos name kname devno fs uuid target src
     mounted=$(findmnt -rno SOURCE | sed 's/\[.*//')
     devnos=$(findmnt -rno MAJ:MIN)
+    while read -r target src; do
+        [[ $target == "$RO_MOUNTS"/* && $src == /dev/mapper/bko-holt-* ]] || continue
+        src=${src%%\[*}
+        devnos+=$'\n'$(dmsetup table "${src#/dev/mapper/}" | awk '$3 == "snapshot" { print $4 }')
+    done < <(findmnt -rno TARGET,SOURCE)
     if [[ -n ${2:-} ]]; then
         mounted+=$'\n'$(python3 -c '
 import json, sys

@@ -705,6 +705,27 @@ class TestTree(unittest.TestCase):
         r = self.sh(f'check_coverage vda "{self.layout}"; echo passed')
         self.assertEqual(r.stdout.strip(), "passed", r.stdout + r.stderr)
 
+    def test_coverage_counts_a_replayed_snapshots_origin(self):
+        # A dirty log: bko-holt ro-mount mounted a throwaway snapshot, so
+        # neither the init LV nor the other root is a mount's source or
+        # number; their snapshots' origins (dmsetup table) are.
+        exe(self.bin / "dmsetup", '#!/bin/sh\ncase "$*" in\ntable\\ bko-holt-1-mount) echo "0 2097152 snapshot 253:0 7:0 N 8" ;;\n'
+                                  'table\\ bko-holt-2-mount) echo "0 39845888 snapshot 253:1 7:1 N 8" ;;\n*) exit 1 ;;\nesac\n')
+
+        def findmnt(at):
+            exe(self.bin / "findmnt", '#!/bin/sh\ncase "$*" in\n-rno\\ SOURCE) printf "%s\\n" /dev/mapper/vos--root-root--b /dev/vda1 /dev/vda2 /dev/mapper/vos--var-var /dev/mapper/bko-holt-1-mount /dev/mapper/bko-holt-2-mount ;;\n'
+                                      '-rno\\ MAJ:MIN) printf "%s\\n" 0:40 254:1 254:2 0:41 253:4 0:42 ;;\n'
+                                      f'-rno\\ TARGET,SOURCE) printf "%s\\n" "/ /dev/mapper/vos--root-root--b" "{at}/boot/init /dev/mapper/bko-holt-1-mount" "{at}/part-future /dev/mapper/bko-holt-2-mount" ;;\n*) exit 1 ;;\nesac\n')
+
+        findmnt(self.ro)
+        r = self.sh('check_coverage vda; echo passed')
+        self.assertEqual(r.stdout.strip(), "passed", r.stdout + r.stderr)
+        # A snapshot mounted anywhere but under RO_MOUNTS is no hint's mount.
+        findmnt(self.t / "elsewhere")
+        r = self.sh('check_coverage vda; echo passed')
+        self.assertIn("DIE: /dev/mapper/vos--root-init (ext4) isn't mounted", r.stdout)
+        self.assertNotIn("passed", r.stdout)
+
     def test_coverage_proxmox_esps(self):
         # proxmox-boot-tool's ESP, out of fstab and unmounted: passed and
         # named when its volume ID is listed (in any case), else a stop.

@@ -1,0 +1,522 @@
+#!/usr/bin/env bash
+# docs/design/rolog.md, "Round-trip plan", R5 and R6: live dumps of steamos3
+# whose other slot wasn't cleanly unmounted (R5), or has the booted rootfs's
+# fsid (R6).  Dump only: nothing is restored.
+#
+#   steamos-dump [--port N] --holt BIN --out DIR r5 DIRTYDIR
+#   steamos-dump [--port N] --holt BIN --out DIR eqfsid tune|clone
+#   steamos-dump [--port N] --holt BIN --out DIR plan DUMP.json...
+#   steamos-dump [--port N] --holt BIN --out DIR repeat N [BOOTS]
+#
+# r5: DIRTYDIR is make-dirty's (rootfs-other var-other).  An overlay of its
+#   overlay is booted (the default slot, B), dumped, and each hint's `bko-holt
+#   ro-mount` run; the other slot must stay dirty with the recorded sha256.
+# eqfsid: an overlay of the guest's disk, switched to slot A (holo-reboot
+#   --reboot-other), rootfs-B given rootfs-A's fsid (tune: `btrfstune -M`, as
+#   the plan says, which leaves B a metadata_uuid; clone: a raw copy of A
+#   under fsfreeze, what an install from Valve's system image is).  Then
+#   dump (a) with B clean, (b) with B dirty (dirty-guest.sh), and (c) a write
+#   and fsync to A, a clean reboot, a scrub.
+# plan: `bko-holt load DUMP.json` (the plan stage: writes nothing) in the
+#   guest, with a blank second disk as the target.
+# repeat: N dumps in a row on each of BOOTS fresh boots, each checked for a
+#   mount of dump's own left behind.
+#
+# DIR gets the overlays (*.qcow2, removed by the caller), logs/ and the
+# dumps.  Run as m on a test host with the guest, under a reservation
+# (cmp-run.sh --reserve 10 5).  BKO_WORK: where vms/ is.  Exit 0: every check
+# held; 1: one didn't.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+TESTVM=$(dirname "$HERE")
+die() { echo "steamos-dump: $*" >&2; exit 1; }
+
+port=2697 holt="" out=""
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --port) port=$2; shift 2 ;;
+        --holt) holt=$2; shift 2 ;;
+        --out) out=$2; shift 2 ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+[[ -x $holt && $out == /* && $# -ge 1 ]] || die "usage: --holt BIN --out DIR r5|eqfsid|plan ... (the header says more)"
+mode=$1; shift
+
+WORK=${BKO_WORK:-$HOME/backotter-work}
+base=$(realpath "$WORK/vms/steamos3/steamos3.qcow2")
+vars=$WORK/vms/steamos3/uefi-vars.fd
+key=$WORK/vms/steamos3/id_ed25519
+mkdir -p "$out/logs"
+base_was="$(stat -c '%s %Y %i' "$base") $(sha256sum <"$vars")"
+
+# shellcheck source=../vm-lib.sh
+. "$TESTVM/vm-lib.sh"
+trap 'nbd_off; vm_halt' EXIT
+
+fails=0
+ok() { echo "ok: $*"; }
+bad() { echo "FAIL: $*"; fails=$((fails + 1)); }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+
+# --- The guest's side ------------------------------------------------------------
+cat >"$out/guest.sh" <<'EOF'
+set -u
+dev() { readlink -f "/dev/disk/by-partlabel/$1"; }
+this_slot() {
+    local c
+    for c in holo-bootconf steamos-bootconf; do
+        command -v "$c" >/dev/null && { "$c" this-image; return; }
+    done
+}
+case $1 in
+    slot) this_slot ;;
+    other) [ "$(this_slot)" = A ] && echo B || echo A ;;
+    where)
+        echo "slot=$(this_slot) kernel=$(uname -r)"
+        echo "/ is $(findmnt -vno SOURCE /) (rootfs-A $(dev rootfs-A), rootfs-B $(dev rootfs-B))"
+        echo "cmdline: $(grep -o 'BOOT_IMAGE=[^ ]*' /proc/cmdline) $(grep -o 'steamos.efi=[^ ]*' /proc/cmdline)"
+        for p in efi-A efi-B rootfs-A rootfs-B var-A var-B; do
+            d=$(dev $p); echo "$p $d uuid=$(blkid -p -s UUID -o value "$d") partuuid=$(blkid -p -s PART_ENTRY_UUID -o value "$d")"
+        done ;;
+    # The state of partition $2: its log, and the sha256 of the whole device.
+    state)
+        d=$(dev "$2"); t=$(blkid -p -s TYPE -o value "$d")
+        case $t in
+            btrfs) l="log_root=$(btrfs inspect-internal dump-super "$d" | awk '$1 == "log_root" { print $2; exit }')" ;;
+            ext4) if dumpe2fs -h "$d" 2>/dev/null | grep -q '^Filesystem features:.* needs_recovery'; then l=needs_recovery; else l=no-needs_recovery; fi ;;
+            *) l=- ;;
+        esac
+        sync
+        echo "$2 $t $l sha256=$(dd if="$d" iflag=direct bs=4M status=none | sha256sum | cut -d' ' -f1)" ;;
+    super) btrfs inspect-internal dump-super "$(dev "$2")" | grep -E '^(fsid|metadata_uuid|num_devices|log_root|flags|incompat_flags|generation)[[:space:]]|METADATA_UUID' ;;
+    sysfs)
+        for d in /sys/fs/btrfs/*-*; do
+            echo "sysfs ${d##*/}: devices=$(ls "$d/devices" | tr '\n' ' ')temp_fsid=$(cat "$d/temp_fsid" 2>/dev/null) metadata_uuid=$(cat "$d/metadata_uuid" 2>/dev/null)"
+        done
+        btrfs filesystem show 2>&1 ;;
+    leftovers)
+        echo "dm: $(dmsetup ls 2>&1 | tr '\n' ' ')"
+        echo "loop: $(losetup -a | tr '\n' ' ')"
+        echo "mounts: $(findmnt -rno TARGET,SOURCE | grep -E 'bko-holt|rolog|/dev/mapper' | tr '\n' ' ')"
+        echo "run: $(ls -A /run/bko-holt 2>/dev/null | tr '\n' ' ')" ;;
+    mark) echo "ROLOG-MARK $2" >/dev/kmsg ;;
+    since) dmesg | sed -n "/ROLOG-MARK $2\$/,\$p" | grep -E 'BTRFS|EXT4-fs|device-mapper|sysfs: cannot|kobject' || true ;;
+esac
+EOF
+
+g() { vm_ssh "bash /run/rolog-guest.sh $*" </dev/null; }
+setup_guest() { vm_put "$out/guest.sh" /run/rolog-guest.sh; }
+settle() {
+    local s
+    s=$(T=900 vm_ssh 'systemctl is-system-running --wait 2>/dev/null || true' </dev/null) || s=unknown
+    echo "booted: $s, slot $(g slot)"
+}
+# boot IMAGE NAME [vm-run options]
+boot() {
+    local img=$1 name=$2; shift 2
+    VM_IMAGE=$img VM_IMAGE_KEY=$key vm_boot steamos3 "$port" "$out/logs/$name" "$@" ||
+        die "no boot (serial: $out/logs/$name/serial.log)"
+    setup_guest
+    settle
+}
+# reboot_by COMMAND: run it in the guest, wait for the next boot's sshd.
+reboot_by() {
+    local old new
+    old=$(vm_ssh 'cat /proc/sys/kernel/random/boot_id' </dev/null)
+    T=180 vm_ssh "$1" </dev/null >"$out/logs/reboot.txt" 2>&1 || true
+    for _ in $(seq 120); do
+        sleep 5
+        if new=$(T=40 VM_SSH_CONNECT_TIMEOUT=10 vm_ssh 'cat /proc/sys/kernel/random/boot_id' </dev/null 2>/dev/null) && [[ -n $new && $new != "$old" ]]; then
+            setup_guest
+            settle
+            return 0
+        fi
+    done
+    die "the guest didn't come back after: $1"
+}
+overlay() { rm -f "$2"; qemu-img create -q -f qcow2 -b "$1" -F qcow2 "$2"; }
+
+# do_dump NAME: dump in the guest to DIR/NAME.json; the kernel's lines meanwhile.
+do_dump() {
+    local rc=0
+    vm_put "$holt" /root/bko-holt
+    g mark "$1"
+    vm_ssh '/root/bko-holt dump' </dev/null >"$out/$1.json" 2>"$out/logs/$1.dump.err" || rc=$?
+    echo "dump $1: exit $rc, $(stat -c %s "$out/$1.json") bytes, stderr $(wc -l <"$out/logs/$1.dump.err") lines"
+    sed 's/^/  stderr: /' "$out/logs/$1.dump.err"
+    echo "--- kernel during dump $1"
+    g since "$1" | tee "$out/logs/$1.kernel.txt"
+    echo "--- boot.steamos of $1"
+    summarize "$out/$1.json" || bad "$1: boot.steamos doesn't read every part of both slots with no warning"
+    [[ $rc == 0 ]] || bad "dump $1 exit $rc"
+}
+
+summarize() {
+    python3 -I - "$1" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+s = d["boot"]["steamos"]
+print(f"self={s['self']} other={s['other']} mounts_skipped={s['mounts_skipped']}")
+print(f"warnings={s['warnings']} warning_codes={s['warning_codes']}")
+for r in s["roles"]:
+    if r["partlabel"].startswith(("rootfs", "var")):
+        print(f"role {r['partlabel']} {r['device']} {r['fstype']} uuid={r['uuid']} mounted_at={r['mounted_at']}")
+for x in s["slots"]:
+    m = x.get("manifest") or {}
+    print(f"slot {x['slot']}: booted={x['booted']} read={x['read']} version={m.get('version')} buildid={m.get('buildid')} "
+          f"ro={x.get('ro')} vmlinuz={x.get('vmlinuz')} modules={x.get('modules')} "
+          f"search={(x.get('grub_cfg') or {}).get('search_value')} compsize={x.get('compsize')}")
+for w in d.get("warnings", []):
+    print("dump warning:", w)
+for b in d["storage"].get("btrfs", []):
+    print("storage.btrfs", {k: b.get(k) for k in ("uuid", "devices", "mounted_at", "allocation", "top_level")})
+for e in d["storage"]["backup_sources"]:
+    if e["path"].startswith("/var/mnt"):
+        print("source", e["path"], e.get("mount"))
+good = not s["warnings"] and not s["warning_codes"] and all(all(x["read"].values()) for x in s["slots"])
+good = good and "fs_log" not in json.dumps(d)
+sys.exit(0 if good else 1)
+EOF
+}
+
+# hints NAME TOKENFILE: each hint's `bko-holt ro-mount` of NAME's dump, the
+# marker's content there, the umount.
+hints() {
+    local dev at label marker tok got
+    python3 -I - "$out/$1.json" >"$out/logs/$1.hints" <<'EOF'
+import json, sys
+for e in json.load(open(sys.argv[1]))["storage"]["backup_sources"]:
+    c = (e.get("mount") or {}).get("command")
+    if c and e["path"].startswith("/var/mnt"):
+        print(c[2], c[3])
+EOF
+    # (No hint, or one of them missing, would leave the loop nothing to fail.)
+    check "$1: one ro-mount hint for each filesystem with a marker" \
+        cmp -s <(awk '{ sub(/.*\//, "", $1); print $1 }' "$out/logs/$1.hints" | sort) <(awk '{ print $1 }' "$2" | sort)
+    while read -r dev at; do
+        label=${dev##*/}
+        read -r marker tok < <(awk -v l="$label" '$1 == l { print $2, $3 }' "$2")
+        got=$(vm_ssh "mkdir -p /run/rolog-hint && /root/bko-holt ro-mount $dev /run/rolog-hint >&2 && cat /run/rolog-hint/$marker; umount /run/rolog-hint" </dev/null 2>"$out/logs/$1.$label.ro-mount" || true)
+        sed 's/^/  ro-mount: /' "$out/logs/$1.$label.ro-mount"
+        check "$1: the hint's ro-mount of $label ($at) shows the marker's token (got '$got')" [ "$got" = "$tok" ]
+    done <"$out/logs/$1.hints"
+}
+
+# --- r5 --------------------------------------------------------------------------
+r5() {
+    local dirty=$1 t l sha token marker
+    [[ -s $dirty/targets.tsv && -f $dirty/steamos3.qcow2 ]] || die "$dirty isn't make-dirty's"
+    : >"$out/logs/tokens"
+    overlay "$dirty/steamos3.qcow2" "$out/boot.qcow2"
+    boot "$out/boot.qcow2" r5
+    g where
+    local o
+    o=$(g other)
+    check "the booted slot is B, the other one A" [ "$o" = A ]
+    g leftovers >"$out/logs/leftovers.before"
+    while IFS=$'\t' read -r t _ _ marker token _ _ sha _ _; do
+        l=${t%-other}-$o
+        echo "$l $marker $token" >>"$out/logs/tokens"
+        echo "$l $sha" >>"$out/logs/recorded"
+        g state "$l" | tee "$out/logs/before.$l"
+        check "before the dump: $l is dirty" grep -qE ' (log_root=[1-9][0-9]*|needs_recovery) ' "$out/logs/before.$l"
+        check "before the dump: $l has make-dirty's sha256" grep -q "sha256=$sha\$" "$out/logs/before.$l"
+    done <"$dirty/targets.tsv"
+    do_dump r5
+    after_checks r5 "after the dump"
+    echo "--- the hints"
+    hints r5 "$out/logs/tokens"
+    after_checks r5-hints "after the hints"
+    vm_halt
+    echo "--- make-dirty --check of the booted overlay, from the host"
+    check "make-dirty --check: still dirty, same sha256 and views" "$HERE/make-dirty" --check "$dirty" --image "$out/boot.qcow2"
+}
+# The targets in logs/before.* are as they were, and nothing of dump's is left.
+after_checks() {
+    local f l
+    for f in "$out"/logs/before.*; do
+        l=${f##*/before.}
+        g state "$l" >"$out/logs/$1.state.$l"
+        cat "$out/logs/$1.state.$l"
+        check "$2: $l's log and sha256 unchanged" cmp -s "$f" "$out/logs/$1.state.$l"
+    done
+    g leftovers >"$out/logs/$1.leftovers"
+    cat "$out/logs/$1.leftovers"
+    check "$2: no dm, loop, mount or RUN_DIR file left over" cmp -s "$out/logs/leftovers.before" "$out/logs/$1.leftovers"
+}
+
+# --- eqfsid ------------------------------------------------------------------------
+# two_btrfs NAME: NAME's dump, of equal fsids, lists the two rootfs as two
+# single-device filesystems in storage.btrfs, A (mounted) first.
+two_btrfs() {
+    check "$1: storage.btrfs has rootfs-A and rootfs-B as two filesystems of one device each" python3 -I - "$out/$1.json" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+role = {r["partlabel"]: r for r in d["boot"]["steamos"]["roles"]}
+u = role["rootfs-A"]["uuid"]
+got = [(b["devices"], b["mounted"], b["mounted_subvolumes"] != []) for b in d["storage"]["btrfs"] if b["uuid"] == u]
+for b in d["storage"]["btrfs"]:
+    print("  storage.btrfs", b["uuid"], b["devices"], "mounted", b["mounted"], "profiles", b["allocation_profiles"], "top_level ro", (b["top_level"] or {}).get("readonly"))
+want = [([role["rootfs-A"]["device"]], True, True), ([role["rootfs-B"]["device"]], False, False)]
+sys.exit(0 if role["rootfs-B"]["uuid"] == u and got == want else 1)
+EOF
+}
+# on_a: / is rootfs-A, booted from efi-A.
+on_a() {
+    g where | tee "$out/logs/where"
+    check "$1: slot A, / is rootfs-A" bash -c 'grep -q "^slot=A " "$1" && awk "/^\/ is /{ gsub(/,/, \"\"); exit !(\$3 == \$5) }" "$1"' _ "$out/logs/where"
+}
+# tune_offline IMAGE FSID: with the guest powered off, `btrfstune -M FSID` on
+# its rootfs-B.  btrfstune refuses an fsid it sees on any block device ("not
+# unique"), so only rootfs-B's bytes of IMAGE are attached.
+nbd=""
+nbd_off() {
+    [[ -n $nbd ]] || return 0
+    sudo btrfs device scan --forget "$nbd" >/dev/null 2>&1 || true
+    sudo qemu-nbd --disconnect "$nbd" >/dev/null || echo "steamos-dump: $nbd is still attached" >&2
+    nbd=""
+}
+tune_offline() {
+    local img=$1 start size
+    read -r start size < <(vm_ssh 'n=$(basename "$(readlink -f /dev/disk/by-partlabel/rootfs-B)"); echo $(($(cat /sys/class/block/$n/start) * 512)) $(($(cat /sys/class/block/$n/size) * 512))' </dev/null)
+    [[ $start =~ ^[0-9]+$ && $size =~ ^[0-9]+$ ]] || die "no offset of rootfs-B"
+    vm_halt
+    # The control: a power-on of A through GRUB before anything is changed.
+    overlay "$img" "$out/grub-control.qcow2"
+    boot "$out/grub-control.qcow2" grub-control
+    on_a "control: a power-on through A's GRUB before btrfstune"
+    vm_halt
+    [[ -d /sys/module/nbd ]] || sudo modprobe nbd max_part=16
+    # As vm-mount does it (root's lock file): a free device found and
+    # attached in one step.
+    nbd=$(sudo bash -c '
+        exec 9>/run/lock/backotter-nbd.lock
+        flock 9
+        for b in /sys/block/nbd*; do
+            [[ -e $b/pid ]] && continue
+            qemu-nbd --connect="/dev/${b##*/}" --image-opts "$1" 9>&- >/dev/null || exit 1
+            echo "/dev/${b##*/}"
+            exit 0
+        done
+        exit 1' _ "driver=raw,offset=$start,size=$size,file.driver=qcow2,file.file.driver=file,file.file.filename=$img") ||
+        { nbd=""; die "qemu-nbd could not attach rootfs-B of $img"; }
+    for _ in $(seq 40); do [[ $(sudo blockdev --getsize64 "$nbd" 2>/dev/null || echo 0) == "$size" ]] && break; sleep 0.25; done
+    echo "rootfs-B alone, offset $start size $size, at $nbd"
+    sudo btrfstune -f -M "$2" "$nbd" 2>&1 | sed 's/^/  btrfstune: /'
+    nbd_off
+}
+# (b): B made dirty in the running guest (dirty-guest.sh resets it), dumped.
+dirty_b() {
+    local l
+    local marker=eq$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n') t1 t2
+    t1=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n') t2=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    vm_put "$HERE/dirty-guest.sh" /run/dirty-guest.sh
+    reboot_by "bash /run/dirty-guest.sh steamos3 $marker rootfs-other=$t1 var-other=$t2 2>&1"
+    sed 's/^/  dirty-guest: /' "$out/logs/reboot.txt"
+    check "(b): dirty-guest.sh wrote both markers and reset" grep -qx 'BKO reset' "$out/logs/reboot.txt"
+    printf '%s %s %s\n' rootfs-B "bko-rolog-$marker" "$t1" var-B "bko-rolog-$marker" "$t2" >"$out/logs/tokens"
+    on_a "(b): after the reset"
+    g sysfs | tee "$out/logs/b.sysfs.before"
+    g leftovers >"$out/logs/leftovers.before"
+    for l in rootfs-B var-B; do g state "$l" | tee "$out/logs/before.$l"; done
+    check "(b): rootfs-B's log is dirty" grep -qE ' log_root=[1-9][0-9]* ' "$out/logs/before.rootfs-B"
+    check "(b): var-B needs recovery" grep -q ' needs_recovery ' "$out/logs/before.var-B"
+    do_dump b
+    two_btrfs b
+    after_checks b "(b) after the dump"
+    g sysfs | tee "$out/logs/b.sysfs.after"
+    check "(b): /sys/fs/btrfs and btrfs filesystem show as before the dump" cmp -s "$out/logs/b.sysfs.before" "$out/logs/b.sysfs.after"
+    echo "--- the hints"
+    g mark hints
+    hints b "$out/logs/tokens"
+    g since hints
+    after_checks b-hints "(b) after the hints"
+}
+eqfsid() {
+    local how=$1 a b l
+    [[ $how == tune || $how == clone ]] || die "eqfsid tune|clone"
+    overlay "$base" "$out/eq.qcow2"
+    boot "$out/eq.qcow2" eqfsid
+    reboot_by 'if command -v holo-reboot >/dev/null; then holo-reboot --reboot-other; else steamos-reboot --reboot-other; fi'
+    on_a "after --reboot-other"
+    a=$(vm_ssh 'blkid -p -s UUID -o value /dev/disk/by-partlabel/rootfs-A' </dev/null)
+    b=$(vm_ssh 'blkid -p -s UUID -o value /dev/disk/by-partlabel/rootfs-B' </dev/null)
+    echo "A_FSID=$a B_FSID=$b"
+    check "the two fsids differ at first" [ "$a" != "$b" ]
+    do_dump distinct
+    echo "--- rootfs-B gets A's fsid ($how)"
+    if [[ $how == tune ]]; then
+        # A's own kernel, initrd and command line, as its GRUB passes them,
+        # for a boot without GRUB should its search find B.
+        vm_ssh 'cat /boot/vmlinuz-linux-neptune-616' </dev/null >"$out/vmlinuz"
+        vm_ssh 'cat /boot/amd-ucode.img /boot/initramfs-linux-neptune-616.img' </dev/null >"$out/initrd"
+        vm_ssh 'sed "s/^BOOT_IMAGE=[^ ]* //" /proc/cmdline' </dev/null >"$out/cmdline"
+        tune_offline "$out/eq.qcow2" "$a"
+        # The control: the same power-on of A's GRUB, before and after.
+        overlay "$out/eq.qcow2" "$out/grub-try.qcow2"
+        if VM_BOOT_TIMEOUT=240 VM_IMAGE=$out/grub-try.qcow2 VM_IMAGE_KEY=$key vm_boot steamos3 "$port" "$out/logs/grub-tuned"; then
+            setup_guest
+            echo "--- A's GRUB booted with B tuned:"
+            g where
+            vm_halt
+        else
+            echo "--- A's GRUB did not boot with B tuned; its serial console:"
+            tr -d '\r' <"$out/logs/grub-tuned/serial.log" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' | grep -aE 'error:|Failed' | sort | uniq -c
+        fi
+        echo "--- booting A by its PARTUUID, without GRUB: $(cat "$out/cmdline")"
+        mkdir -p "$out/vmrun"
+        printf '#!/bin/sh\nexec %q "$@" -- -kernel %q -initrd %q -append "$(cat %q)"\n' \
+            "$TESTVM/vm-run" "$out/vmlinuz" "$out/initrd" "$out/cmdline" >"$out/vmrun/vm-run"
+        chmod +x "$out/vmrun/vm-run"
+        VM_LIB_DIR=$out/vmrun boot "$out/eq.qcow2" eqfsid-direct
+    else
+        vm_ssh 'fsfreeze -f / && { dd if=/dev/disk/by-partlabel/rootfs-A of=/dev/disk/by-partlabel/rootfs-B bs=4M iflag=direct oflag=direct 2>&1; rc=$?; fsfreeze -u /; exit $rc; }' </dev/null | sed 's/^/  dd: /'
+        reboot_by 'systemctl reboot'
+    fi
+    g super rootfs-B
+    check "rootfs-B's fsid is now A's" [ "$(vm_ssh 'blkid -p -s UUID -o value /dev/disk/by-partlabel/rootfs-B' </dev/null)" = "$a" ]
+    on_a "with equal fsids, after a clean boot"
+    echo "--- the kernel's btrfs lines of this boot"
+    vm_ssh 'dmesg | grep -E "BTRFS|sysfs: cannot|kobject" || true' </dev/null | tee "$out/logs/boot-equal.kernel.txt"
+
+    echo "=== (a) B clean"
+    g sysfs | tee "$out/logs/a.sysfs.before"
+    g leftovers >"$out/logs/leftovers.before"
+    for l in rootfs-B var-B; do g state "$l" | tee "$out/logs/before.$l"; done
+    check "(a): rootfs-B's log is clean" grep -q ' log_root=0 ' "$out/logs/before.rootfs-B"
+    do_dump a
+    two_btrfs a
+    after_checks a "(a) after the dump"
+    g sysfs | tee "$out/logs/a.sysfs.after"
+    check "(a): /sys/fs/btrfs and btrfs filesystem show as before the dump" cmp -s "$out/logs/a.sysfs.before" "$out/logs/a.sysfs.after"
+
+    echo "=== (b) B dirty"
+    if python3 -I -c 'import json,sys; sys.exit(not [x for x in json.load(open(sys.argv[1]))["boot"]["steamos"]["slots"] if x["slot"] == "B"][0]["read"]["rootfs"])' "$out/a.json"; then
+        dirty_b
+    else
+        # Nothing can mount B beside A: so it can't be dirtied here either.
+        echo "=== (b) not run: rootfs-B can't be mounted beside A.  The same without bko-holt, and by its ro-mount:"
+        g mark plain
+        vm_ssh 'mkdir -p /run/rolog-plain && mount -t btrfs -o ro,rescue=nologreplay /dev/disk/by-partlabel/rootfs-B /run/rolog-plain 2>&1; echo "mount: exit $?"; /root/bko-holt ro-mount /dev/disk/by-partlabel/rootfs-B /run/rolog-plain 2>&1; echo "ro-mount: exit $?"; rmdir /run/rolog-plain' </dev/null
+        g since plain
+        after_checks plain "after the refused mounts"
+    fi
+
+    echo "=== (c) a write and fsync to A, a clean reboot"
+    local atok
+    atok=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    g mark c
+    check "(c): the write and fsync to A" vm_ssh "btrfs property set -ts / ro false && echo $atok >/bko-rolog-A && sync /bko-rolog-A && btrfs property set -ts / ro true && btrfs property get -ts / ro" </dev/null
+    g since c
+    reboot_by 'systemctl reboot'
+    on_a "(c): after the clean reboot"
+    check "(c): A holds what was written to it" [ "$(vm_ssh 'cat /bko-rolog-A' </dev/null)" = "$atok" ]
+    g sysfs
+    echo "--- the kernel's btrfs lines of this boot"
+    vm_ssh 'dmesg | grep -E "BTRFS|sysfs: cannot|kobject" || true' </dev/null | tee "$out/logs/c.kernel.txt"
+    check "(c): no btrfs error or corruption line this boot" bash -c '! grep -qiE "BTRFS (error|critical)|corrupt|parent transid|csum failed|sysfs: cannot" "$1"' _ "$out/logs/c.kernel.txt"
+    vm_ssh 'btrfs scrub start -Bdr / 2>&1; btrfs device stats /' </dev/null | tee "$out/logs/c.scrub.txt"
+    check "(c): a read-only scrub of A finds no error" grep -q 'no errors found' "$out/logs/c.scrub.txt"
+    for l in rootfs-B var-B; do
+        g state "$l" >"$out/logs/c.state.$l"
+        cat "$out/logs/c.state.$l"
+        check "(c): $l's log and sha256 still as before (c)" cmp -s "$out/logs/before.$l" "$out/logs/c.state.$l"
+    done
+    vm_halt
+}
+
+# --- plan ----------------------------------------------------------------------------
+plan() {
+    local f n target src rc
+    overlay "$base" "$out/plan.qcow2"
+    qemu-img create -q -f qcow2 "$out/blank.qcow2" 64G
+    boot "$out/plan.qcow2" plan --disk "$out/blank.qcow2"
+    vm_put "$holt" /root/bko-holt
+    target=$(vm_ssh 'for d in $(lsblk -dnpo NAME | grep nvme); do [ "$(lsblk -no NAME "$d" | wc -l)" = 1 ] && echo "$d"; done; true' </dev/null)
+    [[ $target == /dev/nvme*n1 ]] || die "no one blank disk in the guest: '$target'"
+    echo "the blank target: $target"
+    for f in "$@"; do
+        n=$(basename "$f" .json)
+        src=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["boot"]["steamos"]["roles"][0]["device"]; print([k["name"] for k in d["storage"]["disks"] if any(p["name"]==r for p in k.get("partitions",[]))][0])' "$f")
+        vm_put "$f" /root/layout.json 600
+        rc=0
+        vm_ssh "/root/bko-holt load /root/layout.json --map $src=$target" </dev/null >"$out/logs/plan.$n.txt" 2>&1 || rc=$?
+        echo "load (plan) of $n: exit $rc, $(wc -l <"$out/logs/plan.$n.txt") lines; its Problems section:"
+        sed -n '/^# Problems/,/^#$/p' "$out/logs/plan.$n.txt"
+        # The plan's problem lines (the boot stage's check script says 'one
+        # fsid' too, in every SteamOS plan).
+        local said=no
+        grep -qE '^#   - SteamOS: rootfs-A and rootfs-B have one fsid' "$out/logs/plan.$n.txt" && said=yes
+        echo "  equal-fsids plan problem: $said"
+        if python3 -I -c 'import json,sys; r={x["partlabel"]: x["uuid"] for x in json.load(open(sys.argv[1]))["boot"]["steamos"]["roles"]}; sys.exit(r["rootfs-A"] != r["rootfs-B"])' "$f"; then
+            check "$n (equal fsids): load refuses with the equal-fsids problem" [ "$said" = yes -a "$rc" != 0 ]
+        else
+            check "$n (distinct fsids, the control): a plan, exit 0, no equal-fsids problem" \
+                [ "$said" = no -a "$rc" = 0 -a "$(grep -c '^# bko-holt load plan for ' "$out/logs/plan.$n.txt")" = 1 ]
+        fi
+    done
+    vm_halt
+}
+
+# --- repeat --------------------------------------------------------------------------
+# N dumps of a fresh overlay's default boot, each followed by a look for a
+# mount left in RUN_DIR; strace, where the guest has it, keeps umount2's
+# answers.
+repeat() {
+    local n=$1 boots=${2:-1} b
+    [[ $n =~ ^[1-9][0-9]*$ && $boots =~ ^[1-9][0-9]*$ ]] || die "repeat N [BOOTS]"
+    cat >"$out/repeat.sh" <<'EOS'
+st=$(command -v strace || true)
+echo "strace: ${st:-none}"
+left=0 failed=0
+for i in $(seq "$1"); do
+    if [ -n "$st" ]; then
+        "$st" -f --seccomp-bpf -qq -y -e trace=umount2 -e signal=none -o /run/rolog-umount.st /root/bko-holt dump >/run/rolog-dump.json
+    else
+        /root/bko-holt dump >/run/rolog-dump.json
+    fi
+    # (strace passes the dump's status through.)
+    rc=$?
+    [ "$rc" = 0 ] || { failed=$((failed + 1)); echo "dump $i: exit $rc"; }
+    m=$(findmnt -rno TARGET | grep '^/run/bko-holt/' | tr '\n' ' ')
+    # A umount that answered EBUSY, whether or not dump's retry then got it.
+    if [ -n "$st" ] && grep -qE 'umount2.*= -1' /run/rolog-umount.st; then
+        echo "dump $i umount2 trace:"
+        cat /run/rolog-umount.st
+    fi
+    if [ -n "$m" ]; then
+        left=$((left + 1))
+        echo "dump $i left: $m"
+        grep -o '"SteamOS: [^"]*still mounted[^"]*"' /run/rolog-dump.json
+        for d in $m; do
+            echo "holders of $d now: $(fuser -m "$d" 2>/dev/null)"
+            umount "$d" && echo "umount $d a moment later: ok"
+        done
+    fi
+done
+echo "repeat: of $1 dumps $failed failed, $left left a mount"
+[ "$left" = 0 ] && [ "$failed" = 0 ]
+EOS
+    for b in $(seq "$boots"); do
+        overlay "$base" "$out/repeat.qcow2"
+        boot "$out/repeat.qcow2" repeat
+        vm_put "$holt" /root/bko-holt
+        vm_put "$out/repeat.sh" /run/rolog-repeat.sh
+        check "boot $b: $n dumps succeed and leave no mount behind" vm_ssh "bash /run/rolog-repeat.sh $n" </dev/null
+        vm_halt
+    done
+}
+
+case $mode in
+    r5) r5 "$@" ;;
+    eqfsid) eqfsid "$@" ;;
+    plan) plan "$@" ;;
+    repeat) repeat "$@" ;;
+    *) die "no mode $mode" ;;
+esac
+check "the cached base image and its firmware variables are unchanged" [ "$(stat -c '%s %Y %i' "$base") $(sha256sum <"$vars")" = "$base_was" ]
+echo "steamos-dump $mode: $fails failed checks"
+[[ $fails == 0 ]]

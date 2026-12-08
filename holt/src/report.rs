@@ -19,7 +19,7 @@ mod sources;
 mod zfs;
 
 use btrfs::btrfs_json;
-pub(crate) use btrfs::{btrfs_allocation, top_level_json};
+pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
@@ -2393,7 +2393,7 @@ pub fn build_with(
         })
         .collect();
 
-    let known: Vec<(String, Value)> = abroot
+    let known: Vec<Record> = abroot
         .iter()
         .flat_map(|a| a.btrfs_profiles.iter())
         .chain(steamos.iter().flat_map(|s| s.btrfs_profiles.iter()))

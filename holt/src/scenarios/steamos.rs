@@ -283,6 +283,8 @@ pub(super) fn steamos_tree(st: Steam) -> Tree {
     ] {
         t.file(&format!("/sys/fs/btrfs/{}/features/{f}", st.fsid(b)), "1\n");
     }
+    // The booted rootfs, which the kernel has under that fsid.
+    t.dir(&format!("/sys/fs/btrfs/{}/devices/vda{r}", st.fsid(b)));
     // Each slot's three, where the running system or dump's mount has them.
     let slot_at = |x: usize, what: &str| -> String {
         if x == b {
@@ -900,9 +902,73 @@ fn steamos_refusable_states() {
     });
     let roles = arr(&v, &["boot", "steamos", "roles"]);
     assert_eq!(s(&roles[3], &["uuid"]), s(&roles[4], &["uuid"]));
-    // storage.btrfs sees one filesystem on two devices.
-    let f = btrfs_fs(&v, FSID[0]);
-    assert_eq!(arr(f, &["devices"]).len(), 2);
+    // storage.btrfs: two single-device filesystems, not one on two devices,
+    // the mounted one first.  Each says only what is its own: sysfs's record
+    // of the fsid is the booted slot's, the top level dump read through its
+    // own mount the other's.
+    let fss = arr(&v, &["storage", "btrfs"]);
+    assert_eq!(fss.len(), 2, "{fss:?}");
+    for (f, dev, mounted) in [(&fss[0], "vda4", true), (&fss[1], "vda5", false)] {
+        assert_eq!(s(f, &["uuid"]), FSID[0]);
+        assert_eq!(arr(f, &["devices"]).len(), 1);
+        assert_eq!(s(f, &["devices", "0"]), dev);
+        assert_eq!(f.get("mounted"), Some(&Value::Bool(mounted)), "{dev}");
+        assert_eq!(arr(f, &["mounted_subvolumes"]).len(), usize::from(mounted));
+        assert_eq!(f.get("features") != Some(&Value::Null), mounted, "{dev}");
+        assert_eq!(
+            f.get("allocation_profiles") != Some(&Value::Null),
+            mounted,
+            "{dev}"
+        );
+        assert_eq!(
+            f.at(&["top_level", "readonly"]),
+            Some(&Value::Bool(true)),
+            "{dev}"
+        );
+    }
+    // The booted slot's is first, whichever device it is: B booted, vda5.
+    let (b_booted, _) = steamos_dump(Steam {
+        equal_fsids: true,
+        updated: true,
+        ..Steam::default()
+    });
+    for (f, dev, mounted) in [(0, "vda5", true), (1, "vda4", false)] {
+        let f = &arr(&b_booted, &["storage", "btrfs"])[f];
+        assert_eq!(s(f, &["devices", "0"]), dev);
+        assert_eq!(f.get("mounted"), Some(&Value::Bool(mounted)), "{dev}");
+    }
+    // The SteamOS problem says it; the general one for a cloned btrfs isn't
+    // added to it, and is there where the two aren't SteamOS's rootfs.
+    let general = "two separate filesystems have this fsid (vda4 and vda5)";
+    let p = plan(&v, &[]).problems;
+    assert!(has(&p, "rootfs-A and rootfs-B have one fsid"), "{p:?}");
+    assert!(!has(&p, general), "{p:?}");
+    let mut other = v.clone();
+    other.at_mut(&["boot"]).unwrap().put("steamos", Value::Null);
+    let p = plan(&other, &[]).problems;
+    assert!(has(&p, general), "{p:?}");
+    // The way out it names is one there is: dump's, not a load flag.
+    assert!(
+        has(&p, "dump the source again with --exclude-disk") && !has(&p, "--skip-disk"),
+        "{p:?}"
+    );
+    let (distinct, _) = steamos_dump(Steam::default());
+    let p = plan(&distinct, &[]).problems;
+    assert!(!has(&p, "two separate filesystems"), "{p:?}");
+
+    // A multipath path, an md member or an LVM layer shows one superblock on
+    // several devices: with something over them they stay one entry.
+    let st = Steam {
+        equal_fsids: true,
+        ..Steam::default()
+    };
+    let t = steamos_tree(st);
+    t.file("/sys/block/vda/holders/dm-9", "");
+    let sys = Sys::new(t.root(), Box::new(steamos_runner(st)), true);
+    let os = crate::osrel::read(&sys);
+    let held = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert_eq!(arr(&held, &["storage", "btrfs"]).len(), 1);
+    assert_eq!(arr(btrfs_fs(&held, FSID[0]), &["devices"]).len(), 2);
 
     let (v, _) = steamos_dump(Steam {
         dirlock: true,
@@ -913,6 +979,59 @@ fn steamos_refusable_states() {
         (sl[0].get("dirlock"), sl[1].get("dirlock")),
         (Some(&Value::Bool(true)), Some(&Value::Bool(false)))
     );
+}
+
+/// A raw clone of rootfs-B on another disk, neither mounted: two entries,
+/// and what dump read through its own mount of rootfs-B stays rootfs-B's, so
+/// leaving the clone's disk out keeps its top level and profiles.
+#[test]
+fn steamos_unmounted_twins() {
+    let st = Steam::default();
+    let t = steamos_tree(st);
+    t.disk("vdb", "254:16", &rootfs(0xc0), 512);
+    let sys = Sys::new(
+        t.root(),
+        Box::new(SysfsMounts {
+            inner: steamos_runner(st),
+            at: format!("{MNT}rootfs-B"),
+            sysfs: Some(t.p(&format!("/sys/fs/btrfs/{}", FSID[1]))),
+        }),
+        true,
+    );
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    let on = |dev: &str| {
+        arr(&v, &["storage", "btrfs"])
+            .iter()
+            .find(|f| arr(f, &["devices"]).iter().any(|d| d.as_str() == Some(dev)))
+            .unwrap_or_else(|| panic!("no btrfs on {dev}"))
+    };
+    assert_eq!(arr(&v, &["storage", "btrfs"]).len(), 3);
+    for (dev, read) in [("vda5", true), ("vdb", false)] {
+        let f = on(dev);
+        assert_eq!(s(f, &["uuid"]), FSID[1]);
+        assert_eq!(arr(f, &["devices"]).len(), 1);
+        assert_eq!(
+            f.at(&["top_level", "readonly"]) == Some(&Value::Bool(true)),
+            read,
+            "{dev}"
+        );
+        assert_eq!(f.get("top_level") != Some(&Value::Null), read, "{dev}");
+        assert_eq!(
+            f.get("allocation_profiles") != Some(&Value::Null),
+            read,
+            "{dev}"
+        );
+    }
+    let l = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+    let general = "two separate filesystems have this fsid (vda5 and vdb)";
+    let read_only = "the dump doesn't say whether rootfs-B was read-only";
+    let p = plan(&v, &[]).problems;
+    assert!(has(&p, general), "{p:?}");
+    let left = l.leave_out_disks(&["vdb".to_string()]);
+    assert!(left.problems.is_empty(), "{:?}", left.problems);
+    let p = plan(&left.layout.v, &[]).problems;
+    assert!(!has(&p, general) && !has(&p, read_only), "{p:?}");
 }
 
 /// The system image's labels (FAT16, `efi-A`/`efi-B`), and /esp's automount

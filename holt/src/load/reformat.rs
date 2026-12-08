@@ -699,7 +699,7 @@ struct Named<'a> {
 /// The filesystem `--reformat MOUNT=TO` (WHAT) names, or why it can't be
 /// reformatted: no fstab entry, no filesystem, a type it doesn't convert or
 /// the same one, no UUID, reformatted twice (CHANGES so far), a btrfs on
-/// more than one device.
+/// more than one device or whose fsid another btrfs has.
 fn validate_entry<'a>(
     v: &'a Value,
     changes: &[Change],
@@ -770,11 +770,23 @@ fn validate_entry<'a>(
             format!("{what}: {src} is reformatted twice"),
         ));
     }
-    let fs = arr(v, &["storage", "btrfs"])
+    let mut same = arr(v, &["storage", "btrfs"])
         .iter()
-        .find(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()))
-        .cloned()
-        .unwrap_or(Value::Null);
+        .filter(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()));
+    let fs = same.next().cloned().unwrap_or(Value::Null);
+    // Two filesystems of one fsid (a clone) have an entry each: `apply`
+    // takes an entry out by its fsid, so a change would drop both, and with
+    // them the plan's refusal of the pair.
+    if from == "btrfs" && same.next().is_some() {
+        return Err(refused(
+            "multi_device",
+            Some(mount),
+            Some(to),
+            format!(
+                "{what}: two separate btrfs filesystems have the fsid {uuid}; --reformat takes a btrfs whose fsid is its own"
+            ),
+        ));
+    }
     if from == "btrfs" && arr(&fs, &["devices"]).len() > 1 {
         return Err(refused(
             "multi_device",
@@ -1710,6 +1722,41 @@ mod tests {
             "{:?}",
             work_out(&nixos, &re(&[("/", "xfs")])).problems
         );
+    }
+
+    /// Another btrfs of the same fsid (a clone, its own storage.btrfs
+    /// entry): refused whichever is listed first, and both entries stay, so
+    /// the plan still says the two can't both be made.
+    #[test]
+    fn a_btrfs_with_a_twin_is_not_reformatted() {
+        for first in [false, true] {
+            let mut v = eos();
+            let list = v
+                .at_mut(&["storage", "btrfs"])
+                .and_then(Value::as_array_mut)
+                .unwrap();
+            let twin = crate::json::parse(
+                r#"{"uuid": "1b64a017-659b-4484-bf36-b97f639c3c35", "devices": ["sdb2"], "default_subvolume": {"id": 5}, "subvolumes": [{"id": 256, "path": "<FS_TREE>/@other"}]}"#,
+            )
+            .unwrap();
+            list.insert(usize::from(!first), twin);
+            let r = work_out(&v, &re(&[("/", "ext4")]));
+            assert!(r.changes.is_empty(), "{:?}", r.changes);
+            assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+            assert_eq!(r.problems[0].str_field("reason"), Some("multi_device"));
+            assert!(
+                r.problems[0]
+                    .text
+                    .contains("two separate btrfs filesystems have the fsid"),
+                "{}",
+                r.problems[0].text
+            );
+            let edited = apply(v.clone(), &r);
+            assert_eq!(
+                edited.at(&["storage", "btrfs"]),
+                v.at(&["storage", "btrfs"])
+            );
+        }
     }
 
     /// A btrfs whose reserved area holds GRUB's environment block (Leap

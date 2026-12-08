@@ -310,9 +310,79 @@ pub(crate) fn is_uefi(sys: &Sys) -> bool {
     sys.is_dir("/sys/firmware/efi")
 }
 
+/// The boot code kinds (`crate::bootcode`) of a BIOS loader in a disk's
+/// MBR, which `crate::boot::detect_loader_on` names.
+const BIOS_LOADER_CODES: [&str; 4] = ["grub2", "grub-legacy", "syslinux", "lilo"];
+
+/// Whether the machine boots by UEFI.  On the running system: whether it
+/// booted so (`is_uefi`), as always.  In a source the rescue stick opened
+/// (`Sys::source`), /sys/firmware/efi says only how the stick booted, so
+/// the disks say: a boot entry in NVRAM (EFI_BOOT's entries, read when the
+/// stick booted by UEFI) for one of the system's ESPs (ESP_DEVS) means
+/// UEFI; else a BIOS loader in a disk's MBR (MBR_CODES, (disk, kind)) and
+/// no ESP means BIOS, an ESP and no such loader UEFI; with both or neither,
+/// as the stick booted.
+pub(crate) fn machine_is_uefi(
+    sys: &Sys,
+    efi_boot: &Value,
+    mbr_codes: &[(String, String)],
+    esp_devs: &[String],
+) -> bool {
+    let booted = is_uefi(sys);
+    if !sys.offline_source() {
+        return booted;
+    }
+    let nvram = efi_boot
+        .get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|a| {
+            a.iter().any(|e| {
+                e.at(&["partition", "device"])
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| esp_devs.iter().any(|x| x == d))
+            })
+        });
+    if nvram {
+        return true;
+    }
+    let code = mbr_codes
+        .iter()
+        .any(|(_, k)| BIOS_LOADER_CODES.contains(&k.as_str()));
+    match (code, !esp_devs.is_empty()) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => booted,
+    }
+}
+
+/// The firmware section of the system as it booted (the tests' word for
+/// `firmware_json_as` on the running system).
+#[cfg(test)]
 pub(crate) fn firmware_json(sys: &Sys) -> Value {
-    if !is_uefi(sys) {
+    firmware_json_as(sys, is_uefi(sys))
+}
+
+/// The firmware section for a machine that boots by UEFI or not
+/// (`machine_is_uefi`): on the running system, `firmware_json`'s.  For a
+/// source the stick opened after booting by BIOS, a UEFI machine's
+/// variables weren't readable: its mode alone.
+pub(crate) fn firmware_json_as(sys: &Sys, uefi: bool) -> Value {
+    if !uefi {
         return Obj::new().set("mode", "bios").build();
+    }
+    if !is_uefi(sys) {
+        sys.warn("the rescue system booted by BIOS, so this UEFI machine's firmware variables (Secure Boot, boot entries) weren't read");
+        return Obj::new()
+            .set("mode", "uefi")
+            .set("platform_size", Value::Null)
+            .set(
+                "efi_arch",
+                crate::arch::efi_arch(&crate::arch::machine(sys), None),
+            )
+            .set("secure_boot", Value::Null)
+            .set("setup_mode", Value::Null)
+            .set("efivars_readable", false)
+            .build();
     }
     let vars = sys.is_dir(EFIVARS) && !sys.list(EFIVARS).is_empty();
     if !vars {
@@ -745,5 +815,73 @@ mod tests {
         assert_eq!(s.warnings().len(), 1);
         let b = boot_json(&s, &|_| None);
         assert_eq!(b.get("entries"), Some(&Value::Arr(vec![])));
+    }
+
+    /// A source the rescue stick opened (stick-stacks S3): the disks say
+    /// how the machine boots, not how the stick booted; on the running
+    /// system the same inputs give what it booted by, as before.
+    #[test]
+    fn machine_is_uefi_offline_by_the_disks_running_as_booted() {
+        let src = || {
+            Some(crate::sys::SourceChroot {
+                altroot: "/mnt/bko-src".into(),
+                etc_upper: None,
+            })
+        };
+        let lookup = |u: &str| {
+            (u == "0b5f04ed-e731-4ac6-933e-83ff25657722").then(|| "nvme1n1p1".to_string())
+        };
+        let uefi_t = efi_tree();
+        let bios_t = Tree::new("efi-bios-stick");
+        let grub = vec![("vda".to_string(), "grub2".to_string())];
+        let none = vec![("vda".to_string(), "none".to_string())];
+        let esp = vec!["nvme1n1p1".to_string()];
+        let other_esp = vec!["vda1".to_string()];
+        for (t, booted) in [(&uefi_t, true), (&bios_t, false)] {
+            let run = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            let off = Sys::new(t.root(), Box::new(FakeRunner::default()), false).with_source(src());
+            let nv = boot_json(&run, &lookup);
+            // Running: as it booted, whatever the disks hold.
+            for (codes, esps) in [(&grub, &vec![]), (&none, &esp), (&grub, &esp)] {
+                assert_eq!(machine_is_uefi(&run, &nv, codes, esps), booted);
+            }
+            assert_eq!(
+                firmware_json_as(&run, booted),
+                firmware_json(&run),
+                "running firmware section unchanged"
+            );
+            // Offline: a boot entry for the system's ESP says UEFI.
+            if booted {
+                assert!(machine_is_uefi(&off, &nv, &grub, &esp));
+                // An entry for another disk's ESP (the stick's) doesn't.
+                assert!(!machine_is_uefi(&off, &nv, &grub, &[]));
+            }
+            // A BIOS loader in the MBR and no ESP: BIOS (rocky10-lvm
+            // through a UEFI stick); an ESP and no loader: UEFI.
+            assert!(!machine_is_uefi(&off, &Value::Null, &grub, &[]));
+            assert!(machine_is_uefi(&off, &Value::Null, &none, &other_esp));
+            // Both, or neither: as the stick booted.
+            assert_eq!(
+                machine_is_uefi(&off, &Value::Null, &grub, &other_esp),
+                booted
+            );
+            assert_eq!(machine_is_uefi(&off, &Value::Null, &none, &[]), booted);
+        }
+        // A BIOS machine read from a UEFI-booted stick: no UEFI section.
+        let off =
+            Sys::new(uefi_t.root(), Box::new(FakeRunner::default()), false).with_source(src());
+        assert_eq!(
+            firmware_json_as(&off, false),
+            Obj::new().set("mode", "bios").build()
+        );
+        // A UEFI machine read from a BIOS-booted stick: its mode, nothing
+        // read of its variables, said.
+        let off =
+            Sys::new(bios_t.root(), Box::new(FakeRunner::default()), false).with_source(src());
+        let fw = firmware_json_as(&off, true);
+        assert_eq!(fw.get("mode").and_then(Value::as_str), Some("uefi"));
+        assert_eq!(fw.get("efivars_readable"), Some(&Value::Bool(false)));
+        assert!(fw.get("secure_boot").unwrap().is_null());
+        assert_eq!(off.warnings().len(), 1);
     }
 }

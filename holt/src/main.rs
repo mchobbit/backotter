@@ -359,7 +359,10 @@ fn dump(args: &[String]) -> ExitCode {
                 bko_holt::sys::euid() == 0,
             )
         }
-        None => Sys::host(),
+        // Chrooted into a system `bko-holt source open` mounted (the
+        // stick's dump), the dump reads from the disks what the stick's own
+        // boot would show; on the running system this is None.
+        None => Sys::host().with_source(bko_holt::source::chrooted_source()),
     }
     .with_keyboard_desktop(keyboard_desktop);
     if !disks.is_empty() {

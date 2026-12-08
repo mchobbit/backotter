@@ -363,11 +363,33 @@ impl Runner for FakeRunner {
     }
 }
 
+/// The installed system the dump describes when it runs chrooted into one
+/// `bko-holt source open` mounted from the rescue stick
+/// (docs/design/stick-stacks.md, step S3), not on the running system:
+/// what the stick's own boot shows (its hostname, its firmware variables,
+/// the opener's altroot in the ZFS mountpoints) is then not the machine's,
+/// and the dump reads those from the disks instead.  None on the running
+/// system, whose dump this never changes (`crate::source::chrooted_source`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceChroot {
+    /// The altroot the opener mounted the system at, as the stick sees it
+    /// (/mnt/bko-src): the pools' altroot, which their datasets' mountpoints
+    /// carry.
+    pub altroot: String,
+    /// The upper directory of the installed system's /etc overlay, relative
+    /// to its root (`ABRoot`'s var/lib/abroot/etc/LABEL), which the running
+    /// system mounts over /etc and the opener doesn't: the dump reads /etc
+    /// through it as the running system would (`Sys::p`).
+    pub etc_upper: Option<String>,
+}
+
 pub struct Sys {
     root: PathBuf,
     runner: Box<dyn Runner>,
     /// Whether we may read block devices and root-only files (euid 0).
     pub privileged: bool,
+    /// Set when the dump runs in a source `bko-holt source open` mounted.
+    source: Option<SourceChroot>,
     warnings: RefCell<Vec<String>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
@@ -385,6 +407,7 @@ impl Sys {
             root: root.into(),
             runner,
             privileged,
+            source: None,
             warnings: RefCell::new(Vec::new()),
             sys_tz: None,
             keyboard_desktop: false,
@@ -421,6 +444,23 @@ impl Sys {
         self.keyboard_desktop
     }
 
+    /// The dump runs chrooted into SOURCE (None: the running system).
+    pub fn with_source(mut self, source: Option<SourceChroot>) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// The source `bko-holt source open` mounted that the dump runs in;
+    /// None on the running system.
+    pub fn source(&self) -> Option<&SourceChroot> {
+        self.source.as_ref()
+    }
+
+    /// Whether the dump runs in an opened source, not on the running system.
+    pub fn offline_source(&self) -> bool {
+        self.source.is_some()
+    }
+
     /// The running kernel's `sys_tz` minutes west of UTC (`hwclock --systz`
     /// sets it, Artix's dinit at every boot): None off Linux, for a
     /// --sysroot, or where it couldn't be read.
@@ -433,7 +473,34 @@ impl Sys {
     }
 
     pub fn p(&self, abs: &str) -> PathBuf {
+        if let Some((upper, rel)) = self.etc_upper_of(abs) {
+            // The overlay's upper layer wins; a whiteout (a 0:0 character
+            // device) hides the lower file: a path that isn't there.
+            match upper.symlink_metadata() {
+                Ok(m) if is_whiteout(&m) => {
+                    return self.root.join(".bko-holt-whiteout").join(rel);
+                }
+                Ok(_) => return upper,
+                Err(_) => {}
+            }
+        }
         self.root.join(abs.trim_start_matches('/'))
+    }
+
+    /// For a path in /etc when /etc is read through an overlay
+    /// (`SourceChroot::etc_upper`): the same path in the upper directory,
+    /// and the path below /etc.  None otherwise (the running system's
+    /// kernel does its own overlay).
+    fn etc_upper_of(&self, abs: &str) -> Option<(PathBuf, String)> {
+        let up = self.source.as_ref()?.etc_upper.as_deref()?;
+        let rel = abs.trim_start_matches('/').strip_prefix("etc")?;
+        if !(rel.is_empty() || rel.starts_with('/')) {
+            return None;
+        }
+        let rel = rel.trim_start_matches('/');
+        let base = self.root.join(up.trim_start_matches('/'));
+        let p = if rel.is_empty() { base } else { base.join(rel) };
+        Some((p, rel.to_string()))
     }
 
     /// The file's bytes; None if it can't be read.  One larger than
@@ -514,14 +581,34 @@ impl Sys {
     }
 
     /// Entry names in a directory, sorted ("naturally": sda2 before sda10).
+    /// In /etc read through an overlay (`SourceChroot::etc_upper`): the
+    /// lower directory's and the upper's, less the upper's whiteouts.
     pub fn list(&self, abs: &str) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(self.p(abs))
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names = |p: &Path| -> Vec<(String, bool)> {
+            std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .map(|e| {
+                            let wh = e.metadata().is_ok_and(|m| is_whiteout(&m));
+                            (e.file_name().to_string_lossy().into_owned(), wh)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut v: Vec<String> = if let Some((upper, _)) = self.etc_upper_of(abs) {
+            let lower = self.root.join(abs.trim_start_matches('/'));
+            let up = names(&upper);
+            let mut all: Vec<String> = names(&lower)
+                .into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| !up.iter().any(|(u, _)| u == n))
+                .collect();
+            all.extend(up.into_iter().filter(|(_, wh)| !wh).map(|(n, _)| n));
+            all
+        } else {
+            names(&self.p(abs)).into_iter().map(|(n, _)| n).collect()
+        };
         v.sort_by(|a, b| natural_cmp(a, b));
         v
     }
@@ -765,6 +852,12 @@ const fn nofollow_nonblock() -> Option<i32> {
 }
 
 /// Compares names with runs of digits as numbers: "sda2" < "sda10".
+/// An overlayfs whiteout: a character device numbered 0:0.
+fn is_whiteout(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    m.file_type().is_char_device() && m.rdev() == 0
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
@@ -1934,5 +2027,49 @@ mod tests {
         b[88..104].fill(0);
         assert_eq!(psinfo_start(&b, 4711), None);
         assert_eq!(boot_time().is_some(), cfg!(target_os = "haiku"));
+    }
+
+    /// ABRoot's /etc overlay, read in a source the stick opened: the
+    /// upper's files win, the lower's show through, a directory lists
+    /// both; on the running system (no source) nothing changes.
+    #[test]
+    fn etc_read_through_the_overlay_upper_only_offline() {
+        let t = Tree::new("etc-upper");
+        let up = "/var/lib/abroot/etc/vos-b";
+        t.file("/etc/fstab", "")
+            .file("/etc/hostname", "lower\n")
+            .file("/etc/abroot/x", "")
+            .file(&format!("{up}/fstab"), "UUID=a / btrfs ro 0 0\n")
+            .file(&format!("{up}/machine-id"), "5bb3\n")
+            .file(&format!("{up}/abroot/abroot.json"), "{}")
+            .file("/var/lib/other", "v");
+        let run = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let off = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(Some(
+            SourceChroot {
+                altroot: "/mnt/bko-src".into(),
+                etc_upper: Some(up.trim_start_matches('/').into()),
+            },
+        ));
+        assert_eq!(run.read("/etc/fstab").as_deref(), Some(""));
+        assert_eq!(run.read("/etc/machine-id"), None);
+        assert_eq!(run.list("/etc/abroot"), vec!["x".to_string()]);
+        assert!(!run.offline_source());
+        assert!(off.offline_source());
+        assert_eq!(
+            off.read("/etc/fstab").as_deref(),
+            Some("UUID=a / btrfs ro 0 0\n")
+        );
+        assert_eq!(off.read_trim("/etc/machine-id").as_deref(), Some("5bb3"));
+        assert_eq!(off.read_trim("/etc/hostname").as_deref(), Some("lower"));
+        assert!(off.is_file("/etc/abroot/abroot.json"));
+        assert_eq!(
+            off.list("/etc/abroot"),
+            vec!["abroot.json".to_string(), "x".to_string()]
+        );
+        assert!(off.list("/etc").contains(&"machine-id".to_string()));
+        assert!(off.list("/etc").contains(&"hostname".to_string()));
+        // Only /etc: /etcetera and the rest read as they are.
+        assert_eq!(off.read("/var/lib/other").as_deref(), Some("v"));
+        assert_eq!(off.p("/etcetera"), run.p("/etcetera"));
     }
 }

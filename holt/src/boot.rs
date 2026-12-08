@@ -1231,6 +1231,12 @@ pub(crate) struct Evidence<'a> {
     /// The ESP paths of the `ZFSBootMenu` images on mounted ESPs
     /// (`crate::zfsbootmenu::find_images`), `EFI/ZBM/VMLINUZ.EFI`.
     pub zbm_images: Vec<String>,
+    /// The dump runs in a source the rescue stick opened (`Sys::source`):
+    /// `current_file` is then the file of NVRAM's first boot entry for the
+    /// system's ESPs (the stick's own boot isn't the system's), and
+    /// `loader_info` and `shim_variables` are left unset; a loader found on
+    /// an ESP with shim beside it is taken as loaded by shim.
+    pub offline: bool,
 }
 
 /// The loader on `x86_64` (`crate::arch::X86_64`'s names), for the tests.
@@ -1249,7 +1255,11 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
     if e.uefi {
         if let Some(f) = &e.current_file {
             let u = f.to_ascii_uppercase().replace('/', "\\");
-            why.push(format!("firmware booted {f}"));
+            why.push(if e.offline {
+                format!("NVRAM's first boot entry for the system's ESPs boots {f}")
+            } else {
+                format!("firmware booted {f}")
+            });
             let zbm = e
                 .zbm_images
                 .iter()
@@ -1355,6 +1365,22 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
             } else if lc.iter().any(|f| f.ends_with(&format!("/{}", n.grub))) {
                 name = Some("grub");
                 why.push(format!("an ESP holds {}", n.grub));
+                // Offline, with no boot entry to tell by: shim in the same
+                // directory loads it (EFI/ubuntu/shimx64.efi beside
+                // EFI/ubuntu/grubx64.efi); the running system's MOK
+                // variables would have said so.
+                if e.offline && e.current_file.is_none() && !shim {
+                    let beside = lc.iter().find_map(|f| {
+                        let dir = f.strip_suffix(&format!("/{}", n.grub))?;
+                        let s = format!("{dir}/{}", n.shim);
+                        let i = lc.iter().position(|x| *x == s)?;
+                        e.esp_files.get(i).cloned()
+                    });
+                    if let Some(s) = beside {
+                        shim = true;
+                        why.push(format!("shim ({s}) is beside it"));
+                    }
+                }
             } else if lc
                 .iter()
                 .any(|f| f.ends_with(&format!("/{}", n.systemd_boot)))
@@ -1460,6 +1486,31 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
     // loader's own tool: clr-boot-manager (Solus), on either firmware.
     o.put_some("manager", has(CBM).then_some(CBM));
     o.set("evidence", why).build()
+}
+
+/// The file of the first boot entry in NVRAM's `BootOrder` (EFI_BOOT,
+/// `crate::efi::boot_json`) whose partition is one of ESP_DEVS, the
+/// system's own ESPs: in a source the stick opened, what the firmware
+/// boots when the stick is gone.
+pub(crate) fn offline_boot_file(efi_boot: &Value, esp_devs: &[String]) -> Option<String> {
+    let mut entries: Vec<(u64, String)> = efi_boot
+        .get("entries")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|e| {
+            e.at(&["partition", "device"])
+                .and_then(Value::as_str)
+                .is_some_and(|d| esp_devs.iter().any(|x| x == d))
+        })
+        .filter_map(|e| {
+            Some((
+                e.get("in_boot_order").and_then(Value::as_u64)?,
+                e.get("file").and_then(Value::as_str)?.to_string(),
+            ))
+        })
+        .collect();
+    entries.sort();
+    entries.into_iter().next().map(|(_, f)| f)
 }
 
 /// clr-boot-manager's package (Solus, docs/design/solus.md).
@@ -1686,25 +1737,38 @@ pub(crate) fn boot_json(
                 .find(|e| e.get("number").and_then(Value::as_str) == Some(cur))
                 .and_then(|e| e.get("file").and_then(Value::as_str).map(str::to_string))
         });
+    // In a source the stick opened, the firmware booted the stick: what
+    // its boot left (BootCurrent, LoaderInfo, shim's MOK variables) isn't
+    // the system's.  NVRAM's boot entries for the system's own ESPs are.
+    let offline = sys.offline_source();
+    let esp_devs: Vec<String> = esps.iter().map(|(d, _)| d.clone()).collect();
+    let current_file = if offline {
+        offline_boot_file(&efi_boot, &esp_devs)
+    } else {
+        current_file
+    };
     let ev = Evidence {
-        uefi: crate::efi::is_uefi(sys),
+        uefi: crate::efi::machine_is_uefi(sys, &efi_boot, &mbr_codes, &esp_devs),
         current_file,
         loader_info: efi_boot
             .at(&["loader_interface", "loader_info"])
             .and_then(Value::as_str)
+            .filter(|_| !offline)
             .map(str::to_string),
-        shim_variables: efi_boot
-            .get("shim_variables")
-            .and_then(Value::as_array)
-            .is_some_and(|a| {
-                a.iter()
-                    .any(|v| v.as_str().is_some_and(|s| s.starts_with("Mok")))
-            }),
+        shim_variables: !offline
+            && efi_boot
+                .get("shim_variables")
+                .and_then(Value::as_array)
+                .is_some_and(|a| {
+                    a.iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.starts_with("Mok")))
+                }),
         mbr_codes,
         packages,
         esp_files,
         fallback_copy_of,
         zbm_images: zbm_images.iter().map(|i| i.path.clone()).collect(),
+        offline,
     };
     let mut loader = detect_loader_on(&ev, names);
     if let (Some(m), Value::Obj(o)) = (mok_json(sys, packages), &mut loader) {
@@ -2015,6 +2079,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: vec![],
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         });
         assert_eq!(v.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
@@ -2041,6 +2106,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: vec![],
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         };
         // systemd-boot by its path, then by LoaderInfo.
         let mut e = base(true);
@@ -2205,6 +2271,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: files.iter().map(ToString::to_string).collect(),
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         };
         let v = detect_loader(&e(&[
             "EFI/BOOT/bootx64.efi",
@@ -2697,6 +2764,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: vec![],
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         });
         assert_eq!(l.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(l.get("via_shim"), Some(&Value::Bool(true)));
@@ -2719,6 +2787,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: vec![],
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         });
         assert!(l.get("shim_package").is_none());
         let v = "7.3.3-200.fc44.x86_64";
@@ -2907,6 +2976,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: vec!["EFI/chimera/grubx64.efi".into()],
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         });
         assert_eq!(l.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(
@@ -2942,6 +3012,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: files(),
             fallback_copy_of: copy.map(str::to_string),
             zbm_images: vec![],
+            offline: false,
         };
         let l = detect_loader(&ev("\\EFI\\AnduinOS\\shimx64.efi", None));
         assert_eq!(l.get("name").and_then(Value::as_str), Some("grub"));
@@ -3026,6 +3097,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             esp_files: vec![],
             fallback_copy_of: None,
             zbm_images: vec![],
+            offline: false,
         };
         let mut e = base(false);
         e.mbr_codes = vec![("vda".into(), "lilo".into())];
@@ -3236,6 +3308,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 esp_files: esp.iter().map(ToString::to_string).collect(),
                 fallback_copy_of: None,
                 zbm_images: vec![],
+                offline: false,
             }
         }
         let p = &pk(&["clr-boot-manager", "shim-signed", "dracut"]);

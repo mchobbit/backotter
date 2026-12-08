@@ -494,6 +494,86 @@ pub fn btrfs_options(fstab: &str) -> String {
     out.join(",")
 }
 
+/// Mount flags fstab gives any filesystem that the read-only mount keeps,
+/// as the running system has them: they change nothing on the disk.
+const KEEP_ANY: &[&str] = &[
+    "noatime",
+    "relatime",
+    "strictatime",
+    "nodiratime",
+    "nodev",
+    "nosuid",
+    "noexec",
+];
+
+/// fstab options of FSTYPE that shape what is read (vfat's owner, modes,
+/// name and time conversions; ext's ACLs and user xattrs; XFS's external
+/// log and realtime devices) or show in the superblock's options as the
+/// running system has them (`errors=`).
+fn keep_for(fstype: &str) -> &'static [&'static str] {
+    match fstype {
+        "vfat" => &[
+            "uid",
+            "gid",
+            "umask",
+            "fmask",
+            "dmask",
+            "allow_utime",
+            "codepage",
+            "iocharset",
+            "utf8",
+            "uni_xlate",
+            "shortname",
+            "nonumtail",
+            "tz",
+            "time_offset",
+            "showexec",
+            "quiet",
+            "sys_immutable",
+            "rodir",
+            "dotsOK",
+            "check",
+            "errors",
+        ],
+        "ext2" | "ext3" | "ext4" => &["errors", "acl", "noacl", "user_xattr", "nouser_xattr"],
+        "xfs" => &["logdev", "rtdev", "nouuid"],
+        _ => &[],
+    }
+}
+
+/// fstab's options (FSTAB) for a read-only mount of a FSTYPE line that
+/// replays no log: btrfs's `btrfs_options`; any other's `clean_options`
+/// plus those of its own that shape what is read or how the mount shows
+/// (`KEEP_ANY`, `keep_for`), so the tree and the dump read as on the
+/// running system (S3: vfat's umask and utf8, ext4's errors= and noatime).
+/// Whatever writes, repairs or only matters read-write is left out.  A
+/// vfat line that doesn't say gets `utf8`, as the distributions' kernels
+/// default to (CONFIG_FAT_DEFAULT_UTF8) and the stick's doesn't: without
+/// it a name outside ASCII reads in the stick's iocharset, not as the
+/// running system's.
+pub fn fs_options(fstype: &str, fstab: &str) -> String {
+    if fstype == "btrfs" {
+        return btrfs_options(fstab);
+    }
+    let base = clean_options(fstype);
+    let mut out: Vec<&str> = base.split(',').collect();
+    let keep = keep_for(fstype);
+    for o in fstab.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        let k = o.split('=').next().unwrap_or(o);
+        if (KEEP_ANY.contains(&o) || keep.contains(&k)) && !out.contains(&o) {
+            out.push(o);
+        }
+    }
+    if fstype == "vfat"
+        && !out
+            .iter()
+            .any(|o| o.starts_with("utf8") || *o == "uni_xlate")
+    {
+        out.push("utf8");
+    }
+    out.join(",")
+}
+
 /// The options of a read-only mount that replays no log (S1): ext3/4
 /// `noload`, XFS `norecovery`, btrfs `rescue=nologreplay`; else plain `ro`.
 pub fn clean_options(fstype: &str) -> &'static str {

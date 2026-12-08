@@ -104,6 +104,10 @@ impl Step {
 pub struct State {
     pub path: String,
     pub altroot: String,
+    /// The installed system's /etc overlay upper directory, relative to
+    /// its root (`ABRoot`'s var/lib/abroot/etc/LABEL): a dump chrooted into
+    /// the altroot reads /etc through it (`crate::sys::SourceChroot`).
+    pub etc_upper: Option<String>,
     pub steps: Vec<Step>,
 }
 
@@ -114,6 +118,7 @@ impl State {
             .set("schema", 1u64)
             .set("version", env!("CARGO_PKG_VERSION"))
             .set("altroot", self.altroot.as_str())
+            .set_some("etc_upper", self.etc_upper.as_deref())
             .set(
                 "steps",
                 self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
@@ -154,6 +159,7 @@ impl State {
         Ok(Some(Self {
             path: path.to_string(),
             altroot,
+            etc_upper: v.get_str("etc_upper").map(str::to_string),
             steps,
         }))
     }

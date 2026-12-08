@@ -188,6 +188,7 @@ impl<'a> Opener<'a> {
             state: State {
                 path: o.state_path.clone(),
                 altroot: o.altroot.clone(),
+                etc_upper: None,
                 steps: Vec::new(),
             },
             disks: Vec::new(),
@@ -2228,6 +2229,20 @@ impl<'a> Opener<'a> {
                     fstype,
                     opts,
                 )?;
+                // fstab's own options for / (errors=remount-ro, noatime),
+                // read from the root itself: mounted again with them, as
+                // the running system has it, when they add any.
+                let own = self
+                    .read_in(&alt, "etc/fstab")
+                    .map(|t| crate::mounts::parse_fstab(&t))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|e| e.file == "/" && (e.vfstype == *fstype || e.vfstype == "auto"))
+                    .map(|e| parse::fs_options(fstype, &e.options));
+                if let Some(o) = own.filter(|o| o != opts) {
+                    self.unmount_last(&alt)?;
+                    self.mount_with_fstab(dev, &alt, fstype, &o)?;
+                }
             }
             RootAt::Zfs { dataset, legacy } => {
                 let argv: Vec<String> = Self::zfs_mount_argv(dataset, *legacy, &alt)
@@ -2719,6 +2734,7 @@ impl<'a> Opener<'a> {
     fn mount_rest(&mut self, root: &Root) -> R<()> {
         self.mount_datasets(root)?;
         let alt = self.o.altroot.clone();
+        self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
         let text = self.read_in(&alt, &fstab_rel).unwrap_or_default();
         let mut lines = crate::mounts::parse_fstab(&text);
@@ -2865,21 +2881,72 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            let o = if fstype == "btrfs" {
-                parse::btrfs_options(&e.options)
-            } else {
-                parse::clean_options(&fstype).to_string()
-            };
-            self.mount_at(
-                "mount_failed",
-                &d.name,
-                &target,
-                &["mount", "-t", &fstype, "-o", &o, &d.name, &target],
-                &fstype,
-                &o,
-            )?;
+            let o = parse::fs_options(&fstype, &e.options);
+            self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
         }
         Ok(())
+    }
+
+    /// `ABRoot`'s /etc overlay: the running system mounts its present
+    /// root's upper directory (/var/lib/abroot/etc/LABEL, on /var, mounted
+    /// by now) over /etc; this mounts nothing over the tree (the backup
+    /// reads the lower /etc, the tree load restores, abroot.rs' ROOT_NOTE)
+    /// but records the upper in the state file, through which a dump
+    /// chrooted into the altroot reads /etc as the running system's
+    /// (`crate::sys::SourceChroot`).
+    fn etc_upper(&mut self, root: &Root) -> R<()> {
+        let Some(l) = &root.abroot else {
+            return Ok(());
+        };
+        let rel = format!("var/lib/abroot/etc/{l}");
+        let at = format!("{}/{rel}", self.o.altroot);
+        if self.in_root(&self.o.altroot, &rel).as_deref() != Some(at.as_str())
+            || !self.h.is_real_dir(&at)
+        {
+            self.note(format!(
+                "ABRoot: no /etc overlay upper {rel} (a real directory) in the root: a dump reads the lower /etc"
+            ));
+            return Ok(());
+        }
+        self.state.etc_upper = Some(rel.clone());
+        self.save()?;
+        self.note(format!(
+            "ABRoot: /etc's overlay upper is {rel}: a dump in the altroot reads /etc through it"
+        ));
+        Ok(())
+    }
+
+    /// SRC mounted at TARGET with OPTS, fstab's options for it
+    /// (`parse::fs_options`); when that mount fails and OPTS aren't
+    /// `parse::clean_options`' alone (an option the stick's kernel doesn't
+    /// take), with those, and a note.  btrfs's are its own either way.
+    fn mount_with_fstab(&mut self, src: &str, target: &str, fstype: &str, opts: &str) -> R<()> {
+        let clean = parse::clean_options(fstype);
+        let first = self.mount_at(
+            "mount_failed",
+            src,
+            target,
+            &["mount", "-t", fstype, "-o", opts, src, target],
+            fstype,
+            opts,
+        );
+        match first {
+            Err(r) if fstype != "btrfs" && opts != clean => {
+                self.note(format!(
+                    "{src} won't mount at {target} with fstab's options ({}): mounted with {clean} alone",
+                    r.text
+                ));
+                self.mount_at(
+                    "mount_failed",
+                    src,
+                    target,
+                    &["mount", "-t", fstype, "-o", clean, src, target],
+                    fstype,
+                    clean,
+                )
+            }
+            r => r,
+        }
     }
 
     /// Every disk under DEV (`lsblk -s`, through every layer) is one of

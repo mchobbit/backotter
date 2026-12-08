@@ -91,6 +91,61 @@ everything opened closed again) or a step couldn't be undone (the state
 file keeps it for another close), 2 bad arguments or not root.
 ";
 
+/// The source the dump runs in when it runs chrooted into the installed
+/// system `source open` mounted (the stick's `chroot_dump`, which binds
+/// /run, and so the state file, into the chroot): the state file names the
+/// altroot, and `/` is that directory as init sees it (`/proc/1/root`
+/// followed by the altroot) but not init's own root.  None on the running
+/// system, whose dump this never changes: there `/` is init's root, open
+/// or not.
+pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let text = std::fs::read_to_string(STATE).ok()?;
+    let (altroot, etc_upper) = state_source(&text)?;
+    chroot_source_of(
+        id("/")?,
+        id("/proc/1/root"),
+        id(&format!("/proc/1/root{altroot}")),
+        altroot,
+        etc_upper,
+    )
+}
+
+/// The state file TEXT's altroot and /etc overlay upper, when it is one
+/// with an absolute altroot other than `/` and an upper that is a plain
+/// relative path.
+fn state_source(text: &str) -> Option<(String, Option<String>)> {
+    let v = crate::json::parse(text).ok()?;
+    if v.get_str("format") != Some(state::FORMAT) {
+        return None;
+    }
+    let altroot = v.get_str("altroot")?.trim_end_matches('/').to_string();
+    if !altroot.starts_with('/') || altroot.split('/').any(|c| c == "..") {
+        return None;
+    }
+    let etc_upper = v.get_str("etc_upper").filter(|u| {
+        !u.is_empty()
+            && !u.starts_with('/')
+            && u.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+    });
+    Some((altroot, etc_upper.map(str::to_string)))
+}
+
+/// The source, from the (device, inode) of `/` (ME), of init's root
+/// (INIT) and of the altroot as init sees it (ALT): the dump runs in the
+/// source when ME is ALT and isn't INIT.
+fn chroot_source_of(
+    me: (u64, u64),
+    init: Option<(u64, u64)>,
+    alt: Option<(u64, u64)>,
+    altroot: String,
+    etc_upper: Option<String>,
+) -> Option<crate::sys::SourceChroot> {
+    (!altroot.is_empty() && init != Some(me) && alt == Some(me))
+        .then_some(crate::sys::SourceChroot { altroot, etc_upper })
+}
+
 /// ARGV as one line for people (the log, the documents): a word with
 /// anything but safe bytes in single quotes.
 pub fn shell_words(argv: &[&str]) -> String {

@@ -872,7 +872,26 @@ fn luks_lvm_opens_reopens_under_crypttab_names_and_closes() {
     assert!(f.called(&format!(
         "mount -t ext4 -o ro,noload /dev/mapper/vg0-root {ALT}"
     )));
-    assert!(f.called(&format!("mount -t vfat -o ro /dev/vda1 {ALT}/boot/efi")));
+    // fstab's own options where they shape the tree or its mount (S3): /
+    // mounted again with its errors=, the ESP with its umask and utf8.
+    let again = f.index(&format!(
+        "mount -t ext4 -o ro,noload,errors=remount-ro /dev/mapper/vg0-root {ALT}"
+    ));
+    assert!(f.index(&format!("umount {ALT}")) < again);
+    assert!(f.called(&format!("mount -t ext4 -o ro,noload /dev/vda2 {ALT}/boot")));
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,umask=0077,utf8 /dev/vda1 {ALT}/boot/efi"
+    )));
+    let opts = |t: &str| {
+        v.get_arr("mounts")
+            .unwrap()
+            .iter()
+            .find(|m| m.get_str("target") == Some(t))
+            .and_then(|m| m.get_str("options"))
+            .map(str::to_string)
+    };
+    assert_eq!(opts("/").as_deref(), Some("ro,noload,errors=remount-ro"));
+    assert_eq!(opts("/boot/efi").as_deref(), Some("ro,umask=0077,utf8"));
     assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/mapper/vg0-root"));
     assert_eq!(v.str_at(&["root", "os", "id"]), Some("ubuntu"));
     let swap: Vec<&str> = v
@@ -2114,7 +2133,10 @@ fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
         .content("/dev/vda2", &[("grub/grub.cfg", grub)])
         .content("/dev/vda3", &root)
         .content("/dev/vda4", &root)
-        .content("/dev/vda5", &[("lib/x", "")])
+        .content(
+            "/dev/vda5",
+            &[("lib/x", ""), ("lib/abroot/etc/vos-b/machine-id", "5bb3\n")],
+        )
         .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n");
     for (d, u) in [("/dev/vda3", "FA"), ("/dev/vda4", "FB")] {
         let top = format!("{WORK}/top-{u}");
@@ -2151,9 +2173,81 @@ fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
         .find(|u| u.get_str("name") == Some("/dev/vda3"))
         .unwrap();
     assert!(u.get_str("why").unwrap().contains("ABRoot"));
+    // The present root's /etc overlay upper, on /var: recorded for the
+    // dump (sys::SourceChroot), nothing mounted over the tree's /etc.
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(st.etc_upper.as_deref(), Some("var/lib/abroot/etc/vos-b"));
+    assert!(!f.mounted().iter().any(|m| m.ends_with("/etc")));
+    let src = super::state_source(f.files.borrow().get(STATE).unwrap()).unwrap();
+    assert_eq!(
+        src,
+        (
+            ALT.to_string(),
+            Some("var/lib/abroot/etc/vos-b".to_string())
+        )
+    );
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn chrooted_source_is_the_altroot_seen_from_init_never_the_running_system() {
+    let state = format!(
+        "{{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"{ALT}\", \"etc_upper\": \"var/lib/abroot/etc/vos-b\", \"steps\": []}}"
+    );
+    let (alt, up) = super::state_source(&state).unwrap();
+    let of = |me, init, at| super::chroot_source_of(me, init, at, alt.clone(), up.clone());
+    // Chrooted into the altroot: / is ALT as init sees it.
+    let s = of((8, 2), Some((259, 2)), Some((8, 2))).unwrap();
+    assert_eq!(s.altroot, ALT);
+    assert_eq!(s.etc_upper.as_deref(), Some("var/lib/abroot/etc/vos-b"));
+    // The running system (a source open or not): / is init's root.
+    assert_eq!(of((259, 2), Some((259, 2)), Some((8, 2))), None);
+    assert_eq!(of((259, 2), Some((259, 2)), None), None);
+    // Chrooted somewhere else (a dump of a restored target).
+    assert_eq!(of((9, 2), Some((259, 2)), Some((8, 2))), None);
+    // State files that name no usable altroot or upper.
+    for bad in [
+        "{}",
+        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/\"}",
+        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"rel\"}",
+        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/mnt/../x\"}",
+        "not json",
+    ] {
+        assert_eq!(super::state_source(bad), None, "{bad}");
+    }
+    for up in ["/abs", "../x", "a/../b", "a//b", ""] {
+        let t = format!(
+            "{{\"format\": \"bko-holt-source-state\", \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
+        );
+        assert_eq!(
+            super::state_source(&t),
+            Some((ALT.to_string(), None)),
+            "{up}"
+        );
+    }
+}
+
+#[test]
+fn fstab_options_the_stick_kernel_refuses_fall_back_to_the_clean_ones() {
+    let f = luks_lvm().words(
+        &["mount", "-t", "vfat", "-o", "ro,umask=0077,utf8"],
+        Out::fail(32, "mount: bad option"),
+    );
+    let o = opts(&["QM001"], &[("any", "/run/k")]);
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!("mount -t vfat -o ro /dev/vda1 {ALT}/boot/efi")));
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().is_some_and(|n| n.contains("with ro alone"))),
+        "{notes:?}"
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
 }
 
 // ---- close ------------------------------------------------------------------------
@@ -2218,4 +2312,47 @@ fn shell_words_quote_what_needs_it() {
         ]),
         "vgchange --devicesfile '' --config 'a { b=1 }' vg0"
     );
+}
+
+#[test]
+fn fs_options_keep_what_shapes_the_tree_and_its_mount() {
+    use super::parse::{btrfs_options, fs_options};
+    // vfat: owner, modes, names as the running system reads them; utf8
+    // unless fstab says otherwise; nothing that writes.
+    assert_eq!(fs_options("vfat", "umask=0077"), "ro,umask=0077,utf8");
+    assert_eq!(fs_options("vfat", "defaults"), "ro,utf8");
+    assert_eq!(
+        fs_options(
+            "vfat",
+            "utf8=0,iocharset=iso8859-1,shortname=mixed,flush,discard,x-systemd.automount,nofail,uid=1000,errors=remount-ro"
+        ),
+        "ro,utf8=0,iocharset=iso8859-1,shortname=mixed,uid=1000,errors=remount-ro"
+    );
+    assert_eq!(fs_options("vfat", "rw,uni_xlate"), "ro,uni_xlate");
+    // ext: errors= and the atime and nosuid flags, ACLs and xattrs; never
+    // the journal's or discard.
+    assert_eq!(
+        fs_options(
+            "ext4",
+            "noatime,errors=remount-ro,discard,commit=60,data=journal,user_xattr,nosuid,rw"
+        ),
+        "ro,noload,noatime,errors=remount-ro,user_xattr,nosuid"
+    );
+    assert_eq!(fs_options("ext4", "defaults"), "ro,noload");
+    assert_eq!(fs_options("ext2", "errors=continue"), "ro,errors=continue");
+    // XFS: its external log and realtime devices, nothing of the log's size.
+    assert_eq!(
+        fs_options(
+            "xfs",
+            "defaults,logbufs=8,logdev=/dev/vdb1,nouuid,norecovery"
+        ),
+        "ro,norecovery,logdev=/dev/vdb1,nouuid"
+    );
+    // btrfs: as before.
+    assert_eq!(
+        fs_options("btrfs", "subvol=@,compress=zstd,discard=async"),
+        btrfs_options("subvol=@,compress=zstd,discard=async")
+    );
+    // A type with nothing of its own kept: the clean options and flags.
+    assert_eq!(fs_options("ext3", "noatime,barrier=1"), "ro,noload,noatime");
 }

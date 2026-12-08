@@ -31,8 +31,7 @@ def run(collected, root=None, known=None):
             plants += 1
             continue
         try:
-            fields = SIG.fields_of(raw)
-            s = SIG.make(raw.get("kind"), fields, raw.get("fork"))
+            raw, fields, s = SIG.of(raw)
         except Og2Error as e:
             problems.append(f"{host}:{job.get('job')}: {e}")
             continue

@@ -288,8 +288,7 @@ def match(expect, raws):
     out = []
     for raw in raws:
         try:
-            fields = SIG.fields_of(raw)
-            s = SIG.make(raw.get("kind"), fields, raw.get("fork"))
+            raw, fields, s = SIG.of(raw)
         except Og2Error:
             continue
         ok = True
@@ -457,8 +456,7 @@ def record(store, host, job_dir, out, canary_run=False, commit=None, root=None):
     events = []
     for raw in read_jsonl(os.path.join(job_dir, "findings.jsonl")):
         try:
-            fields = SIG.fields_of(raw)
-            s = SIG.make(raw.get("kind"), fields, raw.get("fork"))
+            raw, fields, s = SIG.of(raw)
         except Og2Error:
             continue
         if s in recs or any(e["sig"] == s and e["ev"] == "new" for e in events):

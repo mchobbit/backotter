@@ -1,5 +1,8 @@
-"""Signatures (ottergrind2.md §5.2): normalization, own frames, every kind, the fork suffix."""
+"""Signatures (ottergrind2.md §5.2): normalization, own frames, every kind, the fork suffix, and
+sig-golden.tsv (the vectors og2-targets' sig.rs is checked against too)."""
 
+import json
+import os
 import unittest
 
 import og2test  # noqa: F401
@@ -41,15 +44,17 @@ class Normalize(unittest.TestCase):
     def test_path(self):
         self.assertEqual(S.norm_path("parts[3].fs.label"), "parts[N].fs.label")
         self.assertEqual(S.norm_path("disks.0.parts.12"), "disks.N.parts.N")
+        self.assertEqual(S.norm_path(""), "-")
 
     def test_rust_frames(self):
         self.assertEqual(S.own_frames(RUST_BT),
-                         ["src/parttable.rs::read_gpt", "src/parttable.rs::read_table", "src/probe/mod.rs::call_once"])
+                         ["holt/src/parttable.rs::read_gpt", "holt/src/parttable.rs::read_table",
+                          "holt/src/probe/mod.rs::call_once"])
 
     def test_asan_frames_and_class(self):
         c = S.parse_crash(ASAN)
         self.assertEqual(c["class"], "asan-heap-buffer-overflow")
-        self.assertEqual(c["frames"], ["src/lzma.rs::decode", "src/lzma.rs::decode_all"])
+        self.assertEqual(c["frames"], ["holt/src/lzma.rs::decode", "holt/src/lzma.rs::decode_all"])
 
     def test_panic_parse(self):
         c = S.parse_crash(RUST_BT)
@@ -88,8 +93,8 @@ class Make(unittest.TestCase):
     def test_kinds(self):
         self.assertEqual(S.make("layout", {"tier": 0, "check": "readback", "ops": ["b", "a"]}),
                          S.make("layout", {"tier": 0, "check": "readback", "ops": ["a", "b"]}))
-        self.assertEqual(S.make("oracle", {"oracle": "P1", "path": "a[1]", "value_class": "max", "module": "json"}),
-                         S.make("oracle", {"oracle": "P1", "path": "a[7]", "value_class": "max", "module": "json"}))
+        self.assertEqual(S.make("oracle", {"oracle": "P1", "path": "a[1]", "class": "max", "module": "json"}),
+                         S.make("oracle", {"oracle": "P1", "path": "a[7]", "class": "max", "module": "json"}))
         S.make("guest", {"os": "freebsd15", "fs": "ufs", "direction": "restic>restic", "attr": "user.*"})
         S.make("weak-test", {"file": "src/luksfetch.rs", "function": "check_bytes", "operator": "replace -> None"})
         u = S.raw_sig({"kind": "ub", "tool": "miri", "report": "error: Undefined Behavior: out-of-bounds\n"})
@@ -100,6 +105,98 @@ class Make(unittest.TestCase):
             S.make("fault", {"outcome": "weird"})
         with self.assertRaises(Og2Error):
             S.raw_sig({"kind": "oracle"})
+
+
+GOLDEN = os.path.join(og2test.OG2_DIR, "sig-golden.tsv")
+
+
+def unesc(s):
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "u":
+                out.append(chr(int(s[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            out.append({"n": "\n", "t": "\t", "\\": "\\"}[n])
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def golden_rows():
+    with open(GOLDEN, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if line and not line.startswith("#"):
+                yield n, line.split("\t")
+
+
+class Golden(unittest.TestCase):
+    """sig-golden.tsv: the one SIG definition; targets/tests/sig_golden.rs checks the same rows."""
+
+    def test_vectors(self):
+        seen = {}
+        for n, r in golden_rows():
+            t = r[0]
+            seen[t] = seen.get(t, 0) + 1
+            with self.subTest(line=n, kind=t):
+                if t == "norm":
+                    self.assertEqual(S.norm_message(unesc(r[1])), unesc(r[2]))
+                elif t == "path":
+                    self.assertEqual(S.norm_path(unesc(r[1])), unesc(r[2]))
+                elif t == "frame":
+                    fr = S.frame_of(unesc(r[1]), None if r[2] == "-" else unesc(r[2]))
+                    self.assertEqual(fr or "-", r[3])
+                elif t == "crash":
+                    frames = [] if r[3] == "-" else r[3].split(" | ")
+                    self.assertEqual(S.make("crash", {"class": r[1], "message": unesc(r[2]), "frames": frames}), r[4])
+                elif t == "oracle":
+                    f = {"oracle": r[1], "path": unesc(r[2]), "class": r[3], "module": r[4]}
+                    self.assertEqual(S.make("oracle", f), r[5])
+                elif t == "log":
+                    p = S.parse(unesc(r[1]))
+                    if r[3] == "-":
+                        self.assertIsNone(p)
+                    else:
+                        self.assertEqual(S.canonical(*p), unesc(r[2]))
+                        self.assertEqual(S.make(*p), r[3])
+                        self.assertEqual(S.raw_sig({"kind": "crash", "report": unesc(r[1])}), r[3])
+                elif t == "kind":
+                    d = json.loads(r[2])
+                    self.assertEqual(S.make(r[1], d["fields"], d.get("fork")), r[3])
+                else:
+                    self.fail(f"unknown row type {t}")
+        for t in ("norm", "path", "frame", "crash", "oracle", "log", "kind"):
+            self.assertGreater(seen.get(t, 0), 0, t)
+
+    def test_canonical_text(self):
+        self.assertEqual(S.canonical("oracle", {"oracle": "secret", "path": "p", "class": "at-end",
+                                                "module": "redact"}), "oracle\nsecret\np\nat-end\nredact")
+        self.assertEqual(S.canonical("crash", {"class": "panic", "message": "len 3", "frames": ["a", "b", "c", "d"]}),
+                         "crash\npanic\nlen N\na\nb\nc")
+        self.assertEqual(S.canonical("layout", {"tier": 0, "check": "c", "ops": ["b", "a"]}, {"tool": "t", "version": "1"}),
+                         "layout\n0\nc\na\nb\nfork\nt\n1")
+
+    def test_s1_and_s5_share_a_sig(self):
+        logs = [unesc(r[1]) for _, r in golden_rows() if r[0] == "log"]
+        self.assertEqual(S.raw_sig({"kind": "crash", "report": logs[0]}), S.raw_sig({"kind": "crash", "report": logs[1]}))
+
+    def test_og2_replay_json_and_its_sig(self):
+        line = {"kind": "oracle", "sig": "7b491265c020fd67", "oracle": "secret", "path": "scrub_passwords",
+                "class": "at-end", "module": "redact", "detail": "x", "known": False}
+        raw, fields, s = S.of(line)
+        self.assertEqual((s, fields["class"]), ("7b491265c020fd67", "at-end"))
+        with self.assertRaises(Og2Error):
+            S.of(dict(line, sig="0000000000000000"))
+        raw, _, s = S.of({"kind": "crash", "report": "OG2-FINDING oracle=secret path=scrub_passwords class=at-end "
+                                                     "module=redact: found\n"})
+        self.assertEqual((raw["kind"], s), ("oracle", "7b491265c020fd67"))
+        self.assertEqual(S.of({"kind": "crash", "report": "exit 3"})[1]["class"], "abort")
 
 
 if __name__ == "__main__":

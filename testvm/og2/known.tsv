@@ -4,7 +4,8 @@
 #   file     a panic row: source file from the repo root; - on a SIG row
 #   line     a panic row: N, or =TEXT (the line trimmed); -    message  the panic message's start; -
 # A panic row is caught by the fuzz targets' hook (counted in JOB/known-hits.tsv, the job goes on);
-# D9 (holt/src/d9.rs KNOWN) still asserts its five rows exactly.  SIG rows are og2 dedup's.
+# D9 (holt/src/d9.rs KNOWN) still asserts its five rows exactly.  SIG rows are og2 dedup's (§5.2's
+# canonical text, one definition in og2lib/sig.py and targets/src/sig.rs; vectors in sig-golden.tsv).
 -	known	holt/src/probe/bfs.rs	=.set("size_bytes", le64(&b, 48) * block)	attempt to multiply with overflow	D9 KNOWN: a debug build's overflow check, release wraps; ledger H2-03 (changes-output open)
 -	known	holt/src/probe/ext.rs	=.set("size_bytes", blocks * block_size)	attempt to multiply with overflow	D9 KNOWN: a debug build's overflow check, release wraps; ledger H2-03 (changes-output open)
 -	known	holt/src/probe/f2fs.rs	=.set("size_bytes", blocks * block)	attempt to multiply with overflow	D9 KNOWN: a debug build's overflow check, release wraps; ledger H2-03 (changes-output open)

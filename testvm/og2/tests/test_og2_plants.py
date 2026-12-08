@@ -466,7 +466,7 @@ class Prove(PlantCase):
             self.assertIsNone(why, n)                                      # og2's plants all load
 
     def test_expect_prefix_known_hits_and_whole_wall(self):
-        raw = {"kind": "oracle", "fields": {"oracle": "invariant", "path": "quoting.name", "value_class": "x",
+        raw = {"kind": "oracle", "fields": {"oracle": "invariant", "path": "quoting.name", "class": "x",
                                             "module": "m"}}
         self.assertEqual(len(PL.match({"kind": "oracle", "path_prefix": "quoting"}, [raw])), 1)
         self.assertEqual(PL.match({"kind": "oracle", "path_prefix": "plan"}, [raw]), [])

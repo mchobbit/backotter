@@ -4,25 +4,28 @@
 //! og2 oracle's `OG2-FINDING` line; `Parsed::canonical` is the text the SIG
 //! hashes, `Parsed::sig` the SIG: the first 16 hex digits of its SHA-256.
 //!
-//! The canonical text, one field a line (og2lib computes SIGs of other
-//! kinds the same way; a crash's and an oracle finding's are these):
+//! The canonical text: the kind, then its inputs, one a line (joined by
+//! `\n`, no final newline).  One definition with og2lib's sig.py, which
+//! computes the other kinds the same way; testvm/og2/sig-golden.tsv holds
+//! vectors both sides' tests check (tests/sig_golden.rs here).
 //!
-//!   crash  `crash`, CLASS, MESSAGE, FRAME1, FRAME2, FRAME3
+//!   crash  `crash`, CLASS, MESSAGE, then FRAME1..FRAME3
 //!          CLASS: panic, abort, stack-overflow, oom, timeout, leak,
 //!          asan-KIND (KIND as ASan names it, lower case);
 //!          MESSAGE: the panic's or sanitizer's message, numbers and
-//!          addresses replaced by `N`, blanks collapsed, at most 300 bytes
-//!          (empty when there is none);
+//!          addresses replaced by `N` (`normalize`), blanks collapsed, at
+//!          most 300 bytes (empty when there is none);
 //!          FRAMEn: the top frames in holt's or rescue's own code, as
-//!          `FILE::FN` (FILE from the repo root, `holt/src/probe/ext.rs`;
-//!          FN the function's last name, generics and hash left out), no
-//!          line; fewer than 3 lines when fewer are there.  With no stack
-//!          in the log, the panic's own file stands for the top frame.
-//!   oracle `oracle`, ORACLE, PATH, CLASS, MODULE (a `Finding`'s fields).
+//!          `FILE::FN` (FILE from the repo root, `holt/src/probe/ext.rs`, a
+//!          crate-relative `src/...` given its crate's dir; FN the
+//!          function's last name, generics and hash left out), no line;
+//!          fewer than 3 lines when fewer are there.  With no stack in the
+//!          log, the panic's own file stands for the top frame (`FILE::?`).
+//!   oracle `oracle`, ORACLE, PATH (`indices_out`), CLASS, MODULE.
 //!
 //! Not the source or the target: S1 and S5 hitting one panic share a SIG.
 
-use crate::finding::{Finding, MARK};
+use crate::finding::{indices_out, Finding, MARK};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crash {
@@ -46,19 +49,13 @@ pub enum Parsed {
 impl Parsed {
     pub fn canonical(&self) -> String {
         match self {
-            Parsed::Crash(c) => {
-                let mut v = vec!["crash".to_string(), c.class.clone(), c.message.clone()];
-                v.extend(c.frames.iter().take(3).cloned());
-                v.join("\n")
-            }
-            Parsed::Oracle(f) => {
-                ["oracle", &f.oracle, &f.path, &f.class, &f.module].join("\n")
-            }
+            Parsed::Crash(c) => crash_canonical(&c.class, &c.message, &c.frames),
+            Parsed::Oracle(f) => oracle_canonical(&f.oracle, &f.path, &f.class, &f.module),
         }
     }
 
     pub fn sig(&self) -> String {
-        crate::util::sha256_hex(self.canonical().as_bytes())[..16].to_string()
+        sig_of(&self.canonical())
     }
 
     /// As one line of JSON: kind, sig, the fields, and whether a panic row
@@ -109,6 +106,23 @@ impl Parsed {
             Parsed::Oracle(_) => false,
         }
     }
+}
+
+/// A crash's canonical text: MESSAGE normalized here, at most 3 frames.
+pub fn crash_canonical(class: &str, message: &str, frames: &[String]) -> String {
+    let mut v = vec!["crash".to_string(), class.to_string(), normalize(message)];
+    v.extend(frames.iter().take(3).cloned());
+    v.join("\n")
+}
+
+/// An oracle finding's canonical text: PATH's indices out here.
+pub fn oracle_canonical(oracle: &str, path: &str, class: &str, module: &str) -> String {
+    ["oracle", oracle, &indices_out(path), class, module].join("\n")
+}
+
+/// The SIG of a canonical text: the first 16 hex digits of its SHA-256.
+pub fn sig_of(canonical: &str) -> String {
+    crate::util::sha256_hex(canonical.as_bytes())[..16].to_string()
 }
 
 /// A message with every number and address replaced by `N`: a run of
@@ -180,7 +194,7 @@ pub fn repo_path(file: &str) -> String {
 /// A frame's function as `FN`: the last path part of a demangled name,
 /// its hash (`::h0123456789abcdef`) and generics left out; a closure keeps
 /// its function (`probe::{{closure}}` is `probe`).
-fn fn_name(func: &str) -> String {
+pub fn fn_name(func: &str) -> String {
     let mut f = func.trim().to_string();
     if let Some(i) = f.rfind("::h") {
         if f.len() - i == 19 && f[i + 3..].bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -202,15 +216,61 @@ fn fn_name(func: &str) -> String {
     parts.last().map_or_else(|| out.clone(), |s| (*s).to_string())
 }
 
-/// Whether a frame's function is holt's or rescue's own.
-fn own(func: &str) -> bool {
+/// The repo dir of an own frame's crate (`holt`, `rescue`), None when the
+/// function is not holt's or rescue's.
+fn crate_dir(func: &str) -> Option<&'static str> {
     let f = func.trim_start_matches('<');
-    f.starts_with("bko_holt::") || f.starts_with("bko_rescue::")
+    if f.starts_with("bko_holt::") {
+        Some("holt")
+    } else if f.starts_with("bko_rescue::") {
+        Some("rescue")
+    } else {
+        None
+    }
+}
+
+/// An own frame's file from the repo root; a crate-relative one (`src/..`,
+/// `./src/..`: bko-holt built in holt/) takes its crate's dir from the
+/// function's crate.
+pub fn own_file(file: &str, func: &str) -> String {
+    let p = repo_path(file);
+    if p.starts_with("holt/src/") || p.starts_with("rescue/src/") {
+        return p;
+    }
+    let i = if p.starts_with("src/") {
+        0
+    } else {
+        match p.rfind("/src/") {
+            Some(i) => i + 1,
+            None => return p,
+        }
+    };
+    match crate_dir(func) {
+        Some(d) => format!("{d}/{}", &p[i..]),
+        None => p,
+    }
+}
+
+/// An own frame as `FILE::FN` (FILE: the stack's `FILE:LINE:COL`, or None),
+/// None when the function is not holt's or rescue's.  A leading `0xADDR - `
+/// (a full backtrace's) is left out.
+pub fn frame_of(func: &str, file: Option<&str>) -> Option<String> {
+    let mut func = func.trim();
+    if let Some(rest) = func.strip_prefix("0x") {
+        if let Some((hex, after)) = rest.split_once(" - ") {
+            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                func = after;
+            }
+        }
+    }
+    crate_dir(func)?;
+    let file = file.map_or_else(|| file_of_path(func), |f| own_file(f.rsplitn(3, ':').last().unwrap_or(f), func));
+    Some(format!("{file}::{}", fn_name(func)))
 }
 
 /// A frame's file when the function names no file: from its module path
 /// (`bko_holt::probe::ext::probe` is `holt/src/probe/ext`).
-fn file_of_path(func: &str) -> String {
+pub fn file_of_path(func: &str) -> String {
     let f = func.trim_start_matches('<');
     let f = f.split(" as ").next().unwrap_or(f);
     let mut parts: Vec<&str> = f.split("::").collect();
@@ -229,16 +289,10 @@ fn frames(log: &str) -> Vec<String> {
     let lines: Vec<&str> = log.lines().collect();
     let mut out: Vec<String> = Vec::new();
     let mut push = |func: &str, file: Option<&str>| {
-        if !own(func) {
-            return;
-        }
-        let file = file.map_or_else(|| file_of_path(func), |f| {
-            let f = f.rsplitn(3, ':').last().unwrap_or(f);
-            repo_path(f)
-        });
-        let fr = format!("{file}::{}", fn_name(func));
-        if out.last() != Some(&fr) {
-            out.push(fr);
+        if let Some(fr) = frame_of(func, file) {
+            if out.last() != Some(&fr) {
+                out.push(fr);
+            }
         }
     };
     for (i, l) in lines.iter().enumerate() {

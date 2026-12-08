@@ -307,9 +307,11 @@ SYSROOT=$(cat "$sysroot/.digest")
 KIND=cross:$TC:$VM@${SYSROOT:0:12}
 
 # --- clang and lld (stick/dragonfly/build-rustic.sh's way) ----------------------------------
+# (HOLT_CROSS_LLVM_ROOT: another dir than /usr/lib to look in, for the tests, whose fake clang and
+# ld.lld on PATH a controller's own /usr/lib/llvm-N would otherwise beat; no '-' in it)
 newest() {  # TOOL: the newest /usr/lib/llvm-N/bin/TOOL, or TOOL from PATH
     local d
-    for d in $(ls -d /usr/lib/llvm-[0-9]* 2>/dev/null | sort -t- -k2 -rn); do
+    for d in $(ls -d "${HOLT_CROSS_LLVM_ROOT:-/usr/lib}"/llvm-[0-9]* 2>/dev/null | sort -t- -k2 -rn); do
         [[ -x $d/bin/$1 ]] && { echo "$d/bin/$1"; return; }
     done
     command -v "$1" || true

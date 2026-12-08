@@ -224,8 +224,17 @@ class RoundSums(unittest.TestCase):
         r = self.host_part("chopin", "--host", "chopin", "r1")
         self.assertEqual(r.returncode, 2)
         self.assertIn("--host chopin: --units LIST says what to build here", r.stderr)
-        r = self.host_part("chopin", "--host", "bigfoot", "--units", "linux-arm64", "--arch", "arm64", "r1")
-        self.assertEqual(r.returncode, 2)   # this Mac isn't an aarch64 Linux
+        # Not an aarch64 Linux: a uname -m that says what the Mac's says, so this holds on Bigfoot
+        # (an aarch64 Linux, the second controller) too.
+        fake = os.path.join(self.w.bin, "uname")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\n[ "$1" = -m ] && { echo arm64; exit 0; }\nexec %s "$@"\n' % shutil.which("uname"))
+        os.chmod(fake, 0o755)
+        try:
+            r = self.host_part("chopin", "--host", "bigfoot", "--units", "linux-arm64", "--arch", "arm64", "r1")
+        finally:
+            os.unlink(fake)
+        self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("--host bigfoot: this is a", r.stderr)
         r = self.host_part("chopin", "--arch", "sparc", "--sums", "r1")
         self.assertEqual(r.returncode, 2)

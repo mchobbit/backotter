@@ -763,15 +763,21 @@ GUIX_REMADE = ["etc/*", "bin/sh", "usr/bin/env"]
 # leases; root's sh history (sh is root's shell since 14.0); mountd's
 # mounttab; the pool cache where an older install keeps it; ntpd's drift.
 # rc.d/random's /entropy is written at each boot and shutdown too, and pkg's
-# SQLite shared-memory index by any pkg query (seen on freebsd15, F5).
-# [the rest inferred: settled by the F7 rehearsal]
+# SQLite shared-memory index by any pkg query (seen on freebsd15, F5); a UFS
+# file system's soft-updates journal, .sujournal at its root (newfs -j, the
+# installer's), at every mount.  Settled by the F7 rehearsal (bs1-qemu-bsd.py,
+# zfs, ufs and zfs-geli, three restores each): every verify saw entropy,
+# boot/entropy, var/run/*, the dhclient leases and pkg's -shm, zpool.cache
+# on ZFS, .sujournal on UFS, var/db/entropy/* on `zfs`; root's and users' sh
+# history, mounttab and ntpd's drift none (no login shell, no NFS, no ntpd
+# there), and they stay for the A100, where a person logs in.
 # FREEBSD_REMADE: written again at every boot, the same but for its mtime:
 # rc.d/zfs's `zfs share -a`.
 FREEBSD_SOURCE = "boot/kernel/kernel"
 FREEBSD_REMADE = ["etc/zfs/exports"]
 FREEBSD_EXPECTED = ["entropy", "boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
                     "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift",
-                    "var/db/pkg/local.sqlite-shm"]
+                    "var/db/pkg/local.sqlite-shm", ".sujournal", "*/.sujournal"]
 
 # A store system's lists, by what compare() finds in the baseline.
 STORE_EXPECTED = {"nixos": NIXOS_EXPECTED, "guix": GUIX_EXPECTED}

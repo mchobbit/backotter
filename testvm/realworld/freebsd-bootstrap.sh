@@ -110,6 +110,20 @@ entries_on() {
             }
         }'
 }
+# clear_part P: what the last install left on its partition P, before the
+# new layout's partitions are laid over it: ZFS labels and GELI metadata
+# (zfsboot trips on them), then P's first 2 MiB, where FAT's boot sector,
+# UFS's superblock and ZFS's first labels are.  A stale one under a new
+# partition that holds no file system still reads as one (fstyp -u): `ufs`
+# lays its swap at sector 40, over `zfs`'s ESP, and the preflight's coverage
+# check then stopped on an unmounted msdosfs there (F7).
+clear_part() {
+    case $(fstyp -u "/dev/$1" 2>/dev/null || true) in
+    zfs) zpool labelclear -f "/dev/$1" && echo "  $1: ZFS labels cleared" ;;
+    geli) geli clear "/dev/$1" && echo "  $1: GELI metadata cleared" ;;
+    esac
+    if dd if=/dev/zero of="/dev/$1" bs=1m count=2 2>/dev/null; then echo "  $1: its first 2 MiB zeroed"; else echo "  $1: its first 2 MiB not all zeroed (smaller?)"; fi
+}
 part_guids() { gpart list "$1" 2>/dev/null | awk '$1 == "rawuuid:" { print tolower($2) }'; }
 
 # ---------------------------------------------------------------------------
@@ -123,11 +137,7 @@ if [ "${1:-}" = --run ]; then
     stty rows 40 columns 120 2>/dev/null || true
     step "clearing what the last install left on $DISK"
     for p in $(providers "$DISK"); do
-        [ "$p" != "$DISK" ] || continue
-        case $(fstyp -u "/dev/$p" 2>/dev/null || true) in
-        zfs) zpool labelclear -f "/dev/$p" && echo "  $p: ZFS labels cleared" ;;
-        geli) geli clear "/dev/$p" && echo "  $p: GELI metadata cleared" ;;
-        esac
+        [ "$p" = "$DISK" ] || clear_part "$p"
     done
     export BSDINSTALL_CHROOT=$CHROOT
     [ "$LAYOUT" != zfs-geli ] || PATH=$W/bin:$PATH

@@ -108,6 +108,48 @@ Unreferenced Variables:
         self.assertEqual(r.stdout.split(), ["0003", "0007"], r.stderr)
 
 
+class ClearPart(unittest.TestCase):
+    """clear_part: the last install's ZFS labels and GELI metadata go, and
+    every old partition's first 2 MiB is zeroed, so a stale FAT or UFS can't
+    read through a new partition laid over it (F7: `ufs`'s swap at sector 40
+    over `zfs`'s ESP read as msdosfs, and the preflight stopped)."""
+
+    def run_it(self, kind, dd_rc=0):
+        t = Path(tempfile.mkdtemp(prefix="bs1-clr-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        log = t / "calls"
+        for tool in ("zpool", "geli"):
+            exe(t / "bin" / tool, f'#!/bin/sh\necho "{tool} $*" >>"{log}"\n')
+        exe(t / "bin/dd", f'#!/bin/sh\necho "dd $*" >>"{log}"\nexit {dd_rc}\n')
+        exe(t / "bin/fstyp", f'#!/bin/sh\n[ "$1" = -u ] || exit 9\necho "fstyp $*" >>"{log}"\n'
+                             + (f"echo {kind}\n" if kind else "exit 1\n"))
+        text = (RW / "freebsd-bootstrap.sh").read_text()
+        start = text.index("clear_part() {")
+        fn = text[start:text.index("\n}\n", start) + 3]
+        r = subprocess.run(["sh", "-c", f'set -eu\n{fn}\nclear_part nda0p1; echo rc=$?'], capture_output=True, text=True,
+                           timeout=10, env={"PATH": f"{t}/bin:{os.environ['PATH']}"})
+        return r, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_fat_under_a_new_swap_is_zeroed(self):
+        r, calls = self.run_it("msdosfs")
+        self.assertEqual(calls, ["fstyp -u /dev/nda0p1", "dd if=/dev/zero of=/dev/nda0p1 bs=1m count=2"])
+        self.assertIn("nda0p1: its first 2 MiB zeroed", r.stdout)
+        self.assertIn("rc=0", r.stdout)
+
+    def test_zfs_and_geli_cleared_first(self):
+        _, calls = self.run_it("zfs")
+        self.assertEqual(calls[1:], ["zpool labelclear -f /dev/nda0p1", "dd if=/dev/zero of=/dev/nda0p1 bs=1m count=2"])
+        _, calls = self.run_it("geli")
+        self.assertEqual(calls[1:], ["geli clear /dev/nda0p1", "dd if=/dev/zero of=/dev/nda0p1 bs=1m count=2"])
+
+    def test_nothing_known_still_zeroed_and_dd_error_not_fatal(self):
+        r, calls = self.run_it("", dd_rc=1)
+        self.assertEqual(calls[-1], "dd if=/dev/zero of=/dev/nda0p1 bs=1m count=2")
+        self.assertIn("not all zeroed", r.stdout)
+        self.assertIn("rc=0", r.stdout)
+
+
 @unittest.skipUnless(BASH and BSDTAR, "needs bash and bsdtar")
 class StageRescue(unittest.TestCase):
     """stage --rescue's tar stream has backshot1/freebsd/'s bootstrap and shim."""

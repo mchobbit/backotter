@@ -291,7 +291,9 @@ as root (mdo) on the stick over SSH, like `pika-bootstrap.sh`
   provider and destroys a pool named zroot before it partitions, so the
   bootstrap refuses while any pool is imported or provider attached; it
   clears old ZFS labels and GELI metadata on the disk's partitions first,
-  and detaches the new pool's provider after the install.
+  and zeroes each old partition's first 2 MiB (F7: a stale FAT under a new
+  swap reads as msdosfs), and detaches the new pool's provider after the
+  install.
 
 Layouts:
 
@@ -677,6 +679,70 @@ of the installed `/etc`, `/boot`, `/root` or `/var/log`). What it found:
   unit test (test_bs1_bootstrap_bsd.py) of `efibootmgr -v`'s FreeBSD form,
   and meets real NVRAM in F7's to-stick rounds and on the A100. The new
   entry took the freed number (Boot0003) each time.
+
+**F7 done 2026-12-08: the whole cycle, rehearsed.** `bs1-qemu-bsd.py
+[--layouts all] [--rounds 3] TEST_IMG MEDIA_DIR WORK_DIR` in backshot1/
+(test_bs1_qemu_bsd.py for its parsing and sorting). It runs
+`freebsd-bootstrap-qemu.sh` for the first layout, then keeps one QEMU up
+with the NVMe, the stick and the lane drive all plugged in and **no
+bootindex**, so every boot after is OVMF's own choice by its NVRAM
+(BootOrder's FreeBSD entry, or BootNext), as on the A100; the driver runs
+on the controller with `find-rescue`'s arp and ping stubbed to the
+forwarded port. Each later layout is installed over the last from the
+stick that `to-stick` booted. The stand-in mybig512 is hot-plugged through
+QEMU's monitor for the refusals. Chopin (pick-host's choice), `all`, three
+rounds each, from f85b4113 with this change, the 20261207 `--test` image,
+bko-holt and rustic-bko as in F6:
+PASS, 173 checks (the F6 part's 30 as one), 43 min, WORK_DIR 12 GiB at
+the end; Cinqcent, `zfs-geli` alone (before the two fixes below, which
+don't touch it), PASS, 69 checks, 20 min. What held:
+
+- Refusals: with the stand-in plugged in, adopt, stage, preflight, phase1,
+  unlock, list, to-stick and cycle on the installed system, plan, phase2
+  and list on the stick, and verify on the restored system each stopped,
+  naming its ident, its XFS and its GUID; the NVRAM and `runs/` were
+  unchanged after, the NVMe's ends and table too, and the stand-in's image
+  kept its SHA-256. A wrong `--erase-serial` was refused; `plan` changed
+  nothing on the NVMe.
+- NVRAM: every `to-stick` boot was the stick's by BootNext (BootCurrent
+  "BKO rescue", no BootNext left, the entry out of BootOrder, BootOrder as
+  before); every restored boot was the restored ESP's FreeBSD entry, the
+  same number as the source's (bs1-restore found the entry by the ESP's
+  GUID, which the restore keeps), no BootNext left, BootOrder as before.
+  11 entries after round 1 and after each later round, in every layout:
+  no growth. The bootstrap's deletion of the last install's FreeBSD entry
+  met real NVRAM for `ufs` and `zfs-geli` (Boot0003 deleted, the new entry
+  took the number again).
+- GELI: one prompt at the `zfs-geli` source's boot and two a round (the
+  stick's loader probing the NVMe, then the restored system's), typed by
+  console-boot.py: 7 in all; none for `zfs` and `ufs`. `cycle` refuses the
+  attended run, so its rounds 2 and 3 ran step by step.
+- D5's tool root: `pkg --rootdir` on the installed system (it has the
+  network), bash and python3.12, 421 MB, 125-135 s; the relocated python3
+  found its library on the stick. The ports now pull in gcc12 and binutils
+  (lib/gcc12 86 MB, libbfd and libopcodes about 90 MB), not gcc13, so the
+  `gcc13` exclusion F5 found leaves those in; harmless, and trimmable.
+
+Two fixes it needed:
+
+- `ufs` over `zfs`: zfsboot's ESP starts at sector 40, and scriptedpart's
+  8 GiB swap starts there now: the old FAT boot sector survived under the swap,
+  `fstyp -u` read nda0p1 as msdosfs, and the preflight's coverage check
+  stopped ("isn't mounted, so it wouldn't be backed up"). The bootstrap
+  now zeroes each old partition's first 2 MiB too (`clear_part`). F6
+  passed only because it never ran a preflight. The same can happen on the
+  A100 at F9 (`ufs` over F8's `zfs`): the fixed bootstrap covers it.
+- The churn list: UFS's soft-updates journal, `.sujournal` at the root of
+  each SU+J file system, differs after every restore and boot; it joins
+  FREEBSD_EXPECTED. Settled otherwise as bs1-manifest says: all nine
+  verifies saw entropy, boot/entropy, var/run/* (PID files, the cron
+  hold's files), the dhclient leases and pkg's -shm, the ZFS ones
+  zpool.cache and etc/zfs/exports's mtime, the `zfs` ones
+  var/db/entropy/* too; root's and users' sh history,
+  mounttab and ntpd's drift never (no login shell, NFS or ntpd here), and
+  they stay for the A100. The general lists took var/log/*,
+  var/spool/lock/clean_var and a tmp/sh-np.* of sh's. Nothing outside the
+  lists.
 
 F1 and F4 are independent and can run side by side; F2 needs F1; F5 needs
 F4; F6 needs F1 and F5; F7 needs F6; F3 needs F6; F8 needs F2, F3 and F7.

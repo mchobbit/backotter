@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""Rehearse BackShot1's FreeBSD lane in QEMU: the whole cycle the A100 will run.
+
+Usage: bs1-qemu-bsd.py [--layouts L[,L...]|all] [--rounds N] [--port N]
+                       [--tool-root DIR] [--no-bootstrap] TEST_IMG MEDIA_DIR WORK_DIR
+
+docs/design/freebsd-bs1.md, "The rehearsal" and F7.  TEST_IMG is a FreeBSD
+rescue image from "make-img-bsd.sh --test freebsd", MEDIA_DIR the memstick and
+its signed announcement, as for freebsd-bootstrap-qemu.sh, which runs first
+(for the first layout) and leaves in WORK_DIR BackShot1's keys, the conf, the
+stick's copy, the NVMe disk (BKOBSDNVME01) with that layout installed, the
+lane drive (BKOBSDLANE01) formatted and staged with the memstick's
+repository, the stand-in mybig512 (012345678921: GPT, XFS, its GUID in
+NEVER_PARTUUIDS), and OVMF's variables with the install's FreeBSD entry.
+--no-bootstrap: WORK_DIR holds that already.
+
+Then one QEMU, the A100 in small: the NVMe, the stick and the lane drive on
+EHCI all plugged in, no bootindex, so OVMF boots by its NVRAM alone (with a
+bootindex it deletes the entries QEMU's boot order doesn't name, as F6 saw),
+and every boot from here on is the firmware's choice: BootOrder's FreeBSD
+entry, or BootNext.  The driver (backshot1, BS1_CONF=WORK_DIR/bs1.conf) runs
+here as on the Mac: ssh through WORK_DIR/bin/ssh (the forwarded port), and
+`find-rescue` with an arp that answers 127.0.0.1 for the A100's MAC.  For
+each layout (zfs, ufs, zfs-geli in turn, by default; each but the first
+installed over the last from the stick, which `to-stick` boots, by
+freebsd-bootstrap.sh, whose deletion of the last install's FreeBSD entry
+then meets real NVRAM):
+
+  source    adopt; the tool root for the stick (bash and python3 by `pkg
+            --rootdir`, built on the installed system the first time, D5)
+            and stage; preflight; with the stand-in plugged in (QEMU's
+            monitor, hot), adopt, stage, preflight, phase1, unlock, list,
+            to-stick and cycle are each refused naming it, and nothing
+            changes (NVRAM, runs/); phase1
+  round 1   to-stick: BootNext honoured once (BootCurrent "BKO rescue", no
+            BootNext, BootOrder as before); on the stick, plan, phase2 and
+            list refused with the stand-in; a wrong --erase-serial refused;
+            plan changes nothing on the NVMe; phase2; reboot; wait-host: the
+            restored ESP's entry booted, BootOrder as before, no BootNext;
+            verify refused with the stand-in, then verify PASS
+  rounds    2..N: `cycle RUN N-1` (zfs-geli: the same steps one by one, as
+            cycle refuses an attended run, which is checked); after each,
+            BootOrder as after round 1 and no more boot entries
+
+GELI (zfs-geli): the loader's prompts are typed by testvm/console-boot.py
+and counted on the console: one at the source's boot, two a round (the
+stick's loader probes the NVMe too, then the restored system's), none for
+the other layouts.  After each verify, what the manifests show changed is
+sorted by bs1-manifest's FreeBSD churn list (churn.txt), to settle it.
+The stand-in's image keeps its SHA-256 through all of it.
+
+Everything is written in WORK_DIR (the stage's temporary copy too).  On any
+amd64 KVM host, under `cmp-run.sh --reserve 14 6` from /mnt/bko-ram with a
+--port of its own: `all` with 3 rounds on Chopin, 2026-12-08, took 43 min
+and left WORK_DIR at 12 GiB (the lane drive with three layouts' runs, the
+NVMe, the stick's copy, the tool root); `zfs-geli` alone, 20 min, 7.4 GiB.
+Exits 0 and prints PASS if all of that held.
+"""
+
+import argparse
+import fnmatch
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RW = os.path.dirname(HERE)
+CONSOLE_BOOT = os.path.join(RW, "..", "console-boot.py")
+BOOTSTRAP_QEMU = os.path.join(RW, "freebsd-bootstrap-qemu.sh")
+DRIVER = os.path.join(HERE, "backshot1")
+OVMF = "/usr/share/OVMF"
+# freebsd-bootstrap-qemu.sh's: the serials, the A100's MAC (one of the
+# driver's MACS), the installer's label.
+SERIAL, LANE, STICK, NEVER = "BKOBSDNVME01", "BKOBSDLANE01", "BKOBSDSTICK1", "012345678921"
+MAC = "00:e0:4c:68:23:c3"
+LAYOUTS = ("zfs", "ufs", "zfs-geli")
+B = "/mnt/bs1-backup/backshot1"
+RESCUE_LABEL, OS_LABEL = "BKO rescue", "FreeBSD"
+PROMPT = re.compile(rb"GELI Passphrase for", re.I)
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+# FreeBSD's efibootmgr: "+Boot0004* FreeBSD HD(...)/File(...)" ("+" the
+# current one, "*" active), then a line of the device's name.
+ENTRY = re.compile(r"^([+ ]?)Boot([0-9A-Fa-f]{4})([* ]) (.*)$")
+# The stick's DRIVE and tool root, as the driver's run_on_drive has them.
+TOOLS = f"t={B}/freebsd/tools/usr/local; export LD_LIBRARY_PATH=$t/lib"
+# The tool root (D5): pkg's bash and python3 under a root of their own, on
+# the installed system, which has the network; gcc13 left out (F5: not
+# needed, 575 MB).  The tar goes to stdout.
+TOOL_ROOT_BUILD = r'''set -e
+r=/var/tmp/bs1-tools
+rm -rf $r
+mkdir -p $r/usr/share $r/etc
+cp -R /usr/share/keys $r/usr/share/
+cp -R /etc/pkg $r/etc/
+if ! env ASSUME_ALWAYS_YES=yes pkg --rootdir $r install -y -r FreeBSD-ports bash python3 >/var/tmp/bs1-tools.log 2>&1; then
+    tail -n 20 /var/tmp/bs1-tools.log >&2; exit 1
+fi
+cd $r
+tar -cf - --exclude usr/local/lib/gcc13 usr/local/bin/bash usr/local/bin/python3* usr/local/lib
+rm -rf $r'''
+# The disk whose ident is %s (diskinfo -v, which needs root: %s is mdo or
+# nothing), as freebsd-bootstrap-qemu.sh's print_disk: its first 8 MiB, its
+# last 1 MiB and its partition table, hashed.
+DISK_OF = r'''d=$(for x in $(sysctl -n kern.disks); do %(su)sdiskinfo -v $x 2>/dev/null | grep -q "^[[:space:]]*%(id)s[[:space:]]*# Disk ident" && echo $x; done)'''
+FINGERPRINT = DISK_OF + r'''; [ -n "$d" ] || exit 1
+s=$(%(su)sdiskinfo $d | awk '{ print $3 }'); { %(su)sdd if=/dev/$d bs=1m count=8 2>/dev/null; %(su)sdd if=/dev/$d bs=1m skip=$((s / 1048576 - 1)) count=1 2>/dev/null; %(su)sgpart backup $d 2>/dev/null; } | sha256'''
+fails = []
+
+
+def check(ok, what):
+    print(f"  {'ok  ' if ok else 'FAIL'}  {what}", flush=True)
+    if not ok:
+        fails.append(what)
+    return ok
+
+
+def parse_efibootmgr(text):
+    """FreeBSD's `efibootmgr -v`: {"current", "next" (numbers, upper case, or
+    None), "order" (a list), "entries" ({number: (active, description)})}."""
+    nv = {"current": None, "next": None, "order": [], "entries": {}}
+    for line in text.splitlines():
+        m = re.match(r"^(BootCurrent|BootNext|BootOrder)\s*:\s*(.*)$", line)
+        if m:
+            v = [x.strip().upper() for x in m.group(2).split(",") if x.strip()]
+            if m.group(1) == "BootOrder":
+                nv["order"] = v
+            else:
+                nv["current" if m.group(1) == "BootCurrent" else "next"] = v[0] if v else None
+            continue
+        m = ENTRY.match(line)
+        if m:
+            nv["entries"][m.group(2).upper()] = (m.group(3) == "*", m.group(4).strip())
+    return nv
+
+
+def label_of(description):
+    """An entry's label: its description up to the device path ("FreeBSD
+    HD(1,GPT,...)/File(...)" is FreeBSD's; "UEFI QEMU NVMe Ctrl 1 PciRoot(...)")."""
+    m = re.match(r"^(.*?)(?:\s+[A-Za-z][A-Za-z0-9]*\(.*)?$", description)
+    return m.group(1).strip() if m else description.strip()
+
+
+def labelled(nv, label):
+    """The entries labelled LABEL, sorted."""
+    return sorted(n for n, (_, d) in nv["entries"].items() if label_of(d) == label)
+
+
+def prompts(log, start, end=None):
+    """The GELI passphrase prompts on the console between two offsets."""
+    return len(PROMPT.findall(ANSI.sub(b"", log[start:end])))
+
+
+def names_standin(out, never, guid):
+    """A refusal names the stand-in three ways (bs1-lane's guard): its ident,
+    its partition's XFS and its GUID."""
+    return (f"ident {never} is mybig512's" in out and "holds XFS" in out
+            and f"guid {guid.lower()} is mybig512's" in out.lower())
+
+
+def conf_value(conf_text, key):
+    """KEY's value in a plain-assignment conf (bs1.conf), unquoted."""
+    val = None
+    for line in conf_text.splitlines():
+        m = re.match(rf"^{key}=(.*)$", line.strip())
+        if m:
+            val = m.group(1).strip().strip("\"'")
+    return val
+
+
+def cycle_entries(out):
+    """`backshot1 cycle`'s per-round count of the firmware's boot entries:
+    {round: count}."""
+    return {int(m.group(1)): int(m.group(2))
+            for m in re.finditer(r"^=== round ([0-9]+) of [0-9]+: ([0-9]+) firmware boot entries", out, re.M)}
+
+
+def manifest_module(path=None):
+    """bs1-manifest, beside this script, as a module."""
+    path = path or os.path.join(HERE, "bs1-manifest")
+    loader = importlib.machinery.SourceFileLoader("bs1_manifest", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+def churn(mf, old, new):
+    """What differs between two manifests' rows (bs1-manifest's read()),
+    sorted the way the comparison sees it: {key: [paths]}, KEY a pattern of
+    FREEBSD_EXPECTED or "remade:" one of FREEBSD_REMADE (the mtime alone),
+    "general" (the general lists: EXPECTED, ADDED), or "unexpected"."""
+    out = {}
+    bsd = mf.FREEBSD_EXPECTED if mf.FREEBSD_SOURCE in old else []
+    remade = mf.FREEBSD_REMADE if bsd else []
+
+    def put(key, p):
+        out.setdefault(key, []).append(p)
+
+    def diff(p):
+        if p not in old or p not in new:
+            return True
+        return not mf.same(p, old[p], new[p], None, None, None, remade)
+
+    for p in sorted(set(old) | set(new)):
+        if not diff(p):
+            r = next((f"remade:{pat}" for pat in remade if p in old and p in new
+                      and old[p] != new[p] and fnmatch.fnmatch(p, pat)), None)
+            if r:
+                put(r, p)
+            continue
+        pat = next((pat for pat in bsd if fnmatch.fnmatch(p, pat)), None)
+        if pat:
+            put(pat, p)
+        elif mf.expected(p, None, None, p not in old):
+            put("general", p)
+        else:
+            put("unexpected", p)
+    return out
+
+
+def churn_lines(seen, mf):
+    """The churn report: each FREEBSD_EXPECTED pattern with how many
+    paths it took in how many verifies, those it never took, and the rest."""
+    lines = []
+    for pat in list(mf.FREEBSD_EXPECTED) + [f"remade:{p}" for p in mf.FREEBSD_REMADE] + ["general", "unexpected"]:
+        hits = seen.get(pat, [])
+        paths = sorted({p for _, ps in hits for p in ps})
+        n = sum(1 for _, ps in hits if ps)
+        shown = " ".join(paths[:8]) + (f" ... {len(paths) - 8} more" if len(paths) > 8 else "")
+        lines.append(f"{pat}\t{n} verifies\t{len(paths)} paths\t{shown or '-'}")
+    return lines
+
+
+class Ssh:
+    def __init__(self, keys, port):
+        self.base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
+                     "-i", os.path.join(keys, "id_ed25519"), "-o", "IdentitiesOnly=yes", "-o", "HostKeyAlias=bs1-thinkpad",
+                     "-o", f"UserKnownHostsFile={os.path.join(keys, 'known_hosts')}", "-o", "StrictHostKeyChecking=yes",
+                     "-p", str(port)]
+
+    def run(self, user, command, timeout=600, input=None, binary=False):
+        """(rc, stdout+stderr), or (rc, stdout bytes) with BINARY."""
+        r = subprocess.run(["timeout", str(timeout), *self.base, f"{user}@127.0.0.1", command],
+                           input=input, capture_output=True, stdin=None if input is not None else subprocess.DEVNULL)
+        if binary:
+            return r.returncode, r.stdout
+        return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
+
+
+class Monitor:
+    """QEMU's human monitor on a unix socket."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def cmd(self, line, timeout=30):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(timeout)
+        s.connect(self.path)
+        try:
+            buf = b""
+
+            def prompt():
+                nonlocal buf
+                while not ANSI.sub(b"", buf).rstrip().endswith(b"(qemu)"):
+                    c = s.recv(4096)
+                    if not c:
+                        break
+                    buf += c
+            prompt()
+            buf = b""
+            s.sendall(line.encode() + b"\n")
+            prompt()
+            return ANSI.sub(b"", buf).decode(errors="replace")
+        finally:
+            s.close()
+
+
+class Rehearsal:
+    def __init__(self, a):
+        self.a = a
+        self.w = os.path.abspath(a.work)
+        self.k = os.path.join(self.w, "keys")
+        self.pw = os.path.join(self.k, "disk-passphrase")
+        self.ssh = Ssh(self.k, a.port)
+        self.log_path = os.path.join(self.w, "console-lane.log")
+        self.mon = Monitor(os.path.join(self.w, "mon.sock"))
+        self.vm = None
+        self.standin_n = 0
+        self.mf = manifest_module()
+        self.churn_seen = {}
+        self.churned = set()
+        os.makedirs(os.path.join(self.w, "tmp"), exist_ok=True)
+        self.env = dict(os.environ, BS1_CONF=os.path.join(self.w, "bs1.conf"), BS1_KEYS=self.k,
+                        BS1_STATE=os.path.join(self.w, "state"), BS1_HOST="127.0.0.1", BS1_PREFIX="127.0.0",
+                        TMPDIR=os.path.join(self.w, "tmp"), PATH=f"{self.w}/bin:{os.environ['PATH']}")
+
+    # ---- the driver, ssh, the console
+    def drv(self, *args, timeout=1800, quiet=False):
+        r = subprocess.run(["timeout", str(timeout), "bash", DRIVER, *args], env=self.env, stdin=subprocess.DEVNULL,
+                           capture_output=True)
+        out = (r.stdout + r.stderr).decode(errors="replace")
+        with open(os.path.join(self.w, "driver.log"), "a") as f:
+            f.write(f"##### backshot1 {' '.join(args)}  (exit {r.returncode}, {time.strftime('%H:%M:%S')})\n{out}\n")
+        if not quiet:
+            tail = [ln for ln in out.splitlines() if ln.strip()][-3:]
+            print(f"  backshot1 {' '.join(args)}: exit {r.returncode}" + "".join(f"\n      | {ln[:200]}" for ln in tail), flush=True)
+        return r.returncode, out
+
+    def on(self, user, command, timeout=600, **kw):
+        return self.ssh.run(user, command, timeout, **kw)
+
+    def console(self):
+        try:
+            with open(self.log_path, "rb") as f:
+                return f.read()
+        except OSError:
+            return b""
+
+    def offset(self):
+        return len(self.console())
+
+    def prompts_since(self, at):
+        return prompts(self.console(), at)
+
+    def wait_user(self, user, timeout=600):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.vm is not None and self.vm.poll() is not None:
+                return False
+            if self.on(user, "true", 30)[0] == 0:
+                return True
+            time.sleep(5)
+        return False
+
+    def nv(self, user):
+        su = "mdo " if user == "backotter" else ""
+        rc, out = self.on(user, f"{su}efibootmgr -v", 60)
+        return parse_efibootmgr(out) if rc == 0 else None
+
+    # ---- the lane VM: every device plugged in, no bootindex
+    def start(self):
+        internal = os.path.join(os.environ.get("DISK_DIR") or self.w, "internal.qcow2")
+        sock = os.path.join(self.w, "mon.sock")
+        if os.path.exists(sock):
+            os.remove(sock)
+        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "4096", "-display", "none",
+               "-machine", "q35", "-monitor", f"unix:{sock},server=on,wait=off",
+               "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
+               "-drive", f"if=pflash,format=raw,unit=1,file={self.w}/vars.fd",
+               "-device", "usb-ehci,id=ehci", "-device", "virtio-rng-pci",
+               "-drive", f"if=none,id=internal,format=qcow2,file={internal},discard=unmap",
+               "-device", f"nvme,drive=internal,serial={SERIAL}",
+               "-drive", f"if=none,id=stick,format=qcow2,file={self.w}/stick.qcow2",
+               "-device", f"usb-storage,bus=ehci.0,drive=stick,serial={STICK}",
+               "-drive", f"if=none,id=lane,format=raw,file={self.w}/lane.raw,discard=unmap",
+               "-device", f"usb-storage,bus=ehci.0,drive=lane,serial={LANE}",
+               "-nic", f"user,model=virtio-net-pci,mac={MAC},hostfwd=tcp:127.0.0.1:{self.a.port}-:22",
+               "-serial", "stdio"]
+        self.qlog = open(os.path.join(self.w, "qemu-lane.log"), "ab")
+        self.vm = subprocess.Popen(["python3", CONSOLE_BOOT, self.log_path, self.pw, "--", *cmd],
+                                   stdin=subprocess.DEVNULL, stdout=self.qlog, stderr=subprocess.STDOUT)
+        for _ in range(30):
+            if os.path.exists(sock):
+                break
+            time.sleep(1)
+
+    def stop(self):
+        if self.vm is None:
+            return
+        for user, c in (("root", "shutdown -p now"), ("backotter", "mdo shutdown -p now")):
+            self.on(user, c, 30)
+        try:
+            self.vm.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            # TERM: console-boot.py passes it on to its QEMU.
+            self.vm.terminate()
+            try:
+                self.vm.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                self.vm.kill()
+                self.vm.wait()
+        self.vm = None
+        self.qlog.close()
+
+    # ---- the stand-in mybig512, plugged in and out through the monitor
+    def standin_count(self, user):
+        su = "mdo " if user == "backotter" else ""
+        rc, out = self.on(user, f"for x in $(sysctl -n kern.disks); do {su}diskinfo -v $x 2>/dev/null; done | "
+                                f"grep -c '^[[:space:]]*{NEVER}[[:space:]]*# Disk ident' || true", 60)
+        return int(out.split()[-1]) if rc == 0 and out.split() and out.split()[-1].isdigit() else -1
+
+    def standin(self, user, plug):
+        if plug:
+            self.standin_n += 1
+            n = self.standin_n
+            self.mon.cmd(f"drive_add 0 if=none,id=never{n},format=raw,file={self.w}/never.raw")
+            self.mon.cmd(f"device_add usb-storage,bus=ehci.0,drive=never{n},serial={NEVER},id=neverdev{n}")
+        else:
+            self.mon.cmd(f"device_del neverdev{self.standin_n}")
+        want = 1 if plug else 0
+        for _ in range(30):
+            if self.standin_count(user) == want:
+                time.sleep(3)       # GPT and the XFS tasted too
+                return check(True, f"the stand-in mybig512 {'plugged in' if plug else 'unplugged'} ({user}'s side)")
+            time.sleep(2)
+        return check(False, f"the stand-in mybig512 {'plugged in' if plug else 'unplugged'} ({user}'s side): the system doesn't see it so")
+
+    def refused(self, what, *args):
+        rc, out = self.drv(*args, timeout=900, quiet=True)
+        return check(rc != 0 and names_standin(out, NEVER, self.never_uuid),
+                     f"{what}: refused (exit {rc}), naming the stand-in's ident, XFS and GUID")
+
+    # ---- the pieces of a layout
+    def bootstrap_from_stick(self, layout):
+        """On the stick (to-stick'ed from the last layout's system): install
+        LAYOUT over it, then boot it by the bootstrap's BootNext."""
+        before = self.nv("backotter")
+        old = labelled(before, OS_LABEL) if before else []
+        rc, _ = self.drv("list")
+        check(rc == 0, f"{layout}: the stick mounts the lane drive (list)")
+        t0 = time.monotonic()
+        rc, out = self.on("backotter", f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {SERIAL} {layout} {B}/freebsd/media {B}/keys thinkpad", 300)
+        with open(os.path.join(self.w, f"bootstrap-{layout}.start"), "w") as f:
+            f.write(out)
+        if not check(rc == 0, f"{layout}: freebsd-bootstrap.sh started, detached"):
+            return False
+        st, misses = "", 0
+        while not st and time.monotonic() - t0 < 2400:
+            time.sleep(15)
+            rc, out = self.on("backotter", "mdo cat /var/run/backotter/freebsd-install.exit 2>/dev/null; true", 30)
+            if rc == 0:
+                st, misses = out.strip(), 0
+            else:
+                misses += 1
+                if misses >= 20:
+                    break
+        _, log = self.on("backotter", "mdo cat /var/run/backotter/freebsd-install.out", 60)
+        log = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.replace("\r", ""))
+        with open(os.path.join(self.w, f"bootstrap-{layout}.log"), "w") as f:
+            f.write(log)
+        print(f"  freebsd-bootstrap.sh: exit {st or 'none'} after {int(time.monotonic() - t0)} s (bootstrap-{layout}.log)", flush=True)
+        if not check(st == "0" and re.search(r"^BKO-FREEBSD-INSTALL-OK$", log, re.M) is not None,
+                     f"{layout}: the install ran to the end (exit 0, BKO-FREEBSD-INSTALL-OK)"):
+            return False
+        m = re.search(r"^NVRAM: Boot([0-9A-F]{4}) FreeBSD, BootNext$", log, re.M)
+        entry = m.group(1) if m else None
+        deleted = re.findall(r"deleting Boot([0-9A-F]{4}), the last install's FreeBSD entry on nda0", log)
+        check(bool(old) and sorted(deleted) == old,
+              f"{layout}: the bootstrap deleted the last install's FreeBSD entry, in real NVRAM: had {old or 'none'}, deleted {deleted or 'none'}")
+        after = self.nv("backotter")
+        check(after is not None and entry is not None and labelled(after, OS_LABEL) == [entry] and after["next"] == entry,
+              f"{layout}: one FreeBSD entry now, Boot{entry}, BootNext: {labelled(after, OS_LABEL) if after else '?'}, BootNext {after['next'] if after else '?'}")
+        at = self.offset()
+        self.drv("reboot")
+        time.sleep(20)
+        if not check(self.wait_user("root", 900), f"{layout}: the new install boots by its BootNext and answers root's SSH"):
+            return False
+        nv = self.nv("root")
+        check(nv is not None and nv["current"] == entry and nv["next"] is None,
+              f"{layout}: BootCurrent the bootstrap's Boot{entry}, no BootNext left: {nv['current'] if nv else '?'}, {nv['next'] if nv else '?'}")
+        want = 1 if layout == "zfs-geli" else 0
+        n = self.prompts_since(at)
+        check(n == want, f"{layout}: {n} GELI prompt(s) at the new install's boot (want {want})")
+        return True
+
+    def tool_root(self):
+        """WORK_DIR/stage-tools: bko-holt, rustic-bko and freebsd/tools, the
+        tool root the stick runs bs1-restore with (D5)."""
+        st = os.path.join(self.w, "stage-tools")
+        tr = os.path.join(st, "freebsd", "tools")
+        if not os.path.isfile(os.path.join(tr, "usr/local/bin/bash")):
+            shutil.rmtree(st, ignore_errors=True)
+        os.makedirs(tr, exist_ok=True)
+        for b in ("bko-holt", "rustic-bko"):
+            shutil.copy2(os.path.join(self.w, "tools", b), os.path.join(st, b))
+        if os.path.isfile(os.path.join(tr, "usr/local/bin/bash")):
+            return True
+        if self.a.tool_root:
+            subprocess.run(["cp", "-a", f"{self.a.tool_root}/.", tr], check=True)
+            return check(os.path.isfile(os.path.join(tr, "usr/local/bin/bash")), f"the tool root, from {self.a.tool_root}")
+        t0 = time.monotonic()
+        rc, data = self.on("root", TOOL_ROOT_BUILD, 2400, binary=True)
+        if rc == 0:
+            r = subprocess.run(["tar", "-xf", "-", "-C", tr], input=data, capture_output=True)
+            rc = r.returncode
+        size = subprocess.run(["du", "-sm", tr], capture_output=True, text=True).stdout.split()[:1]
+        return check(rc == 0 and os.path.isfile(os.path.join(tr, "usr/local/bin/bash")),
+                     f"the tool root: pkg --rootdir's bash and python3, without gcc13, {size[0] if size else '?'} MB, "
+                     f"{int(time.monotonic() - t0)} s (exit {rc})")
+
+    def source(self, layout):
+        """adopt, the tool root, stage, preflight, the stand-in's refusals,
+        phase1.  The run's name, or None."""
+        rc, out = self.drv("adopt", timeout=2400)
+        if not check(rc == 0, f"{layout}: adopt"):
+            return None
+        if not self.tool_root():
+            return None
+        rc, out = self.drv("stage", os.path.join(self.w, "stage-tools"), timeout=1200)
+        if not check(rc == 0 and "bko-holt" in out, f"{layout}: stage"):
+            return None
+        rc, out = self.drv("preflight", timeout=1800)
+        unlock = re.findall(r"^UNLOCK=(\S+)", out, re.M)
+        want = "attended" if layout == "zfs-geli" else "none"
+        if not check(rc == 0 and unlock[-1:] == [want], f"{layout}: preflight passes, UNLOCK={unlock[-1] if unlock else '?'} (want {want})"):
+            return None
+
+        # The stand-in, plugged in: every step refuses, and nothing changes.
+        nv0 = self.nv("root")
+        _, runs0 = self.on("root", f"ls {B}/runs", 60)
+        if self.standin("root", True):
+            for what, args in (("adopt", ("adopt",)), ("stage", ("stage", os.path.join(self.w, "stage-tools"))),
+                               ("preflight", ("preflight",)), ("phase1", ("phase1",)), ("unlock", ("unlock",)),
+                               ("list", ("list",)), ("to-stick", ("to-stick",)),
+                               ("cycle", ("cycle", "freebsd", "1", "--erase-serial", SERIAL))):
+                self.refused(f"{layout}: {what}", *args)
+            time.sleep(5)
+            check(self.wait_user("root", 60), f"{layout}: the installed system is still up (to-stick didn't reboot it)")
+            self.standin("root", False)
+        nv1 = self.nv("root")
+        _, runs1 = self.on("root", f"ls {B}/runs", 60)
+        check(nv0 is not None and nv0 == nv1, f"{layout}: the NVRAM is as it was after the refusals (no BootNext, no new entry)")
+        check(runs0 == runs1, f"{layout}: no new run on the lane drive after the refusals")
+
+        rc, out = self.drv("phase1", timeout=3600)
+        m = re.findall(r"^RUN=(\S+)$", out, re.M)
+        if not check(rc == 0 and bool(m), f"{layout}: phase1, {m[-1] if m else 'no RUN='}"):
+            return None
+        return m[-1]
+
+    def fingerprint(self):
+        rc, out = self.on("backotter", FINGERPRINT % {"su": "mdo ", "id": SERIAL}, 600)
+        return out.strip() if rc == 0 else f"? ({rc})"
+
+    def churn_of(self, layout, run):
+        """Each verified restore of RUN not sorted yet: its manifest against
+        the baseline's, sorted by the churn list (WORK_DIR/manifests/)."""
+        r = f"{B}/runs/{run}"
+        _, out = self.on("root", f"for a in {r}/restores/*[0-9]; do [ -s $a/manifest-after.tsv ] && basename $a; done; true", 60)
+        attempts = [x for x in out.split() if re.fullmatch(r"[0-9]{8}-[0-9]{6}", x) and (run, x) not in self.churned]
+        if not attempts:
+            print(f"  (no new verified restore of {run} to sort)", flush=True)
+            return
+        d = os.path.join(self.w, "manifests", run)
+        os.makedirs(d, exist_ok=True)
+        before = os.path.join(d, "baseline.tsv")
+        if not os.path.exists(before):
+            rc, data = self.on("root", f"cat {r}/baseline/manifest.tsv", 300, binary=True)
+            if rc:
+                print(f"  (can't read {run}'s baseline manifest)", flush=True)
+                return
+            with open(before, "wb") as f:
+                f.write(data)
+        o, _ = self.mf.read(before)
+        for x in attempts:
+            rc, data = self.on("root", f"cat {r}/restores/{x}/manifest-after.tsv", 300, binary=True)
+            if rc:
+                continue
+            after = os.path.join(d, f"{x}.tsv")
+            with open(after, "wb") as f:
+                f.write(data)
+            n, _ = self.mf.read(after)
+            got = churn(self.mf, o, n)
+            self.churned.add((run, x))
+            for k, ps in got.items():
+                self.churn_seen.setdefault(k, []).append((f"{layout}-{x}", ps))
+            print(f"  churn ({layout}, restore {x}): " + ", ".join(f"{k} {len(v)}" for k, v in sorted(got.items())), flush=True)
+
+    def step_round(self, layout, run, i, detailed):
+        """One round step by step: to-stick, (the checks), plan, phase2,
+        reboot, wait-host, verify.  The restored system's NVRAM, or None."""
+        geli = layout == "zfs-geli"
+        nv0 = self.nv("root")
+        if not check(nv0 is not None, f"{layout} round {i}: efibootmgr -v on the installed system"):
+            return None
+        at = self.offset()
+        rc, out = self.drv("to-stick", timeout=900)
+        if not check(rc == 0 and "RESCUE=127.0.0.1" in out, f"{layout} round {i}: to-stick, the stick found"):
+            return None
+        nv = self.nv("backotter")
+        rescue = labelled(nv, RESCUE_LABEL) if nv else []
+        check(nv is not None and len(rescue) == 1 and nv["current"] == rescue[0] and nv["next"] is None
+              and rescue[0] not in nv["order"] and nv["order"] == nv0["order"],
+              f"{layout} round {i}: BootNext honoured once: BootCurrent {nv['current'] if nv else '?'} ({RESCUE_LABEL} {rescue}), "
+              f"BootNext {nv['next'] if nv else '?'}, BootOrder as before ({','.join(nv['order']) if nv else '?'})")
+        n = self.prompts_since(at)
+        check(n == (1 if geli else 0), f"{layout} round {i}: {n} GELI prompt(s) at the stick's boot (want {1 if geli else 0})")
+        at = self.offset()
+        if detailed:
+            fp0 = self.fingerprint()
+            if self.standin("backotter", True):
+                for what in ("plan", "phase2"):
+                    self.refused(f"{layout} round {i}: {what} on the stick", what, run)
+                self.refused(f"{layout} round {i}: list on the stick", "list")
+                self.standin("backotter", False)
+            rc, out = self.drv("list")
+            check(rc == 0 and run in out, f"{layout} round {i}: list on the stick shows {run}")
+            rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; $t/bin/python3 -c \"import json, ctypes, subprocess, sys; print(sys.prefix)\"'", 120)
+            check(rc == 0 and f"{B}/freebsd/tools/usr/local" in out,
+                  f"{layout} round {i}: the relocated python3 finds its standard library ({out.strip()[-80:]})")
+            rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; exec $t/bin/bash {B}/bs1-restore --erase-serial WRONGSERIAL01 {run}'", 300)
+            check(rc != 0 and "--erase-serial isn't this machine's internal disk" in out, f"{layout} round {i}: a wrong --erase-serial is refused")
+            rc, out = self.drv("plan", run, timeout=1800)
+            check(rc == 0, f"{layout} round {i}: plan")
+            fp1 = self.fingerprint()
+            check(fp0 == fp1 and not fp0.startswith("?"), f"{layout} round {i}: the refusals and plan changed nothing on the NVMe (its ends and table)")
+        else:
+            rc, out = self.drv("plan", run, timeout=1800)
+            check(rc == 0, f"{layout} round {i}: plan")
+        rc, out = self.drv("phase2", run, timeout=4 * 3600)
+        if not check(rc == 0 and "RESULT: PASS" in out, f"{layout} round {i}: phase2"):
+            return None
+        self.drv("reboot")
+        rc, out = self.drv("wait-host", timeout=900)
+        if not check(rc == 0, f"{layout} round {i}: wait-host: the restored system answers"):
+            return None
+        nv = self.nv("root")
+        os_entries = labelled(nv, OS_LABEL) if nv else []
+        check(nv is not None and nv["current"] in os_entries and nv["next"] is None and nv["order"] == nv0["order"]
+              and nv["current"] == nv0["current"],
+              f"{layout} round {i}: the restored ESP's entry booted (Boot{nv['current'] if nv else '?'}, as the source's "
+              f"Boot{nv0['current']}), no BootNext left, BootOrder as before")
+        n = self.prompts_since(at)
+        check(n == (1 if geli else 0), f"{layout} round {i}: {n} GELI prompt(s) at the restored system's boot (want {1 if geli else 0})")
+        if detailed and self.standin("root", True):
+            self.refused(f"{layout} round {i}: verify", "verify", run)
+            self.standin("root", False)
+        rc, out = self.drv("verify", run, timeout=1800)
+        if not check(rc == 0 and "RESULT: PASS" in out, f"{layout} round {i}: verify"):
+            return None
+        self.churn_of(layout, run)
+        return nv
+
+    def layout(self, layout, first):
+        print(f"== {layout}", flush=True)
+        geli = layout == "zfs-geli"
+        if first:
+            at = 0
+            if not check(self.wait_user("root", 900), f"{layout}: the install boots by BootOrder (no bootindex) and answers root's SSH"):
+                return False
+            nv = self.nv("root")
+            check(nv is not None and nv["order"][:1] == labelled(nv, OS_LABEL)[:1] and nv["current"] == nv["order"][0],
+                  f"{layout}: BootCurrent Boot{nv['current'] if nv else '?'}, BootOrder's first, FreeBSD's")
+            want = 1 if geli else 0
+            n = self.prompts_since(at)
+            check(n == want, f"{layout}: {n} GELI prompt(s) at its boot (want {want})")
+        else:
+            rc, out = self.drv("to-stick", timeout=900)
+            if not check(rc == 0 and "RESCUE=127.0.0.1" in out, f"{layout}: to-stick from the last layout's system, to install over it"):
+                return False
+            if not self.bootstrap_from_stick(layout):
+                return False
+        run = self.source(layout)
+        if run is None:
+            return False
+        if geli:
+            rc, out = self.drv("cycle", run, "1", "--erase-serial", SERIAL, timeout=300)
+            check(rc != 0 and "is attended" in out, f"{layout}: cycle refuses an attended run, before anything changes")
+        base = self.step_round(layout, run, 1, detailed=True)
+        if base is None:
+            return False
+        count = len(base["entries"])
+        print(f"  {count} boot entries after round 1: BootOrder {','.join(base['order'])}", flush=True)
+        if self.a.rounds > 1 and not geli:
+            at = self.offset()
+            rc, out = self.drv("cycle", run, str(self.a.rounds - 1), "--erase-serial", SERIAL, timeout=(self.a.rounds - 1) * 4 * 3600)
+            passed = re.findall(r"^=== round ([0-9]+) of [0-9]+: PASS", out, re.M)
+            check(rc == 0 and len(passed) == self.a.rounds - 1, f"{layout}: cycle {run} {self.a.rounds - 1}: rounds 2-{self.a.rounds} PASS")
+            got = cycle_entries(out)
+            check(bool(got) and all(v == count for v in got.values()),
+                  f"{layout}: cycle's count of boot entries each round: {got} (round 1: {count})")
+            n = self.prompts_since(at)
+            check(n == 0, f"{layout}: {n} GELI prompt(s) in the cycle (want 0)")
+            nv = self.nv("root")
+            check(nv is not None and nv["order"] == base["order"] and len(nv["entries"]) == count and nv["next"] is None
+                  and nv["current"] == base["current"],
+                  f"{layout}: after the cycle, BootOrder as after round 1, {len(nv['entries']) if nv else '?'} entries (round 1: {count}), "
+                  f"Boot{nv['current'] if nv else '?'} booted")
+            self.churn_of(layout, run)
+        else:
+            for i in range(2, self.a.rounds + 1):
+                nv = self.step_round(layout, run, i, detailed=False)
+                if nv is None:
+                    return False
+                check(nv["order"] == base["order"] and len(nv["entries"]) == count,
+                      f"{layout} round {i}: BootOrder as after round 1, {len(nv['entries'])} entries (round 1: {count})")
+        return True
+
+    def main(self):
+        a = self.a
+        w = self.w
+        os.makedirs(w, exist_ok=True)
+        if not a.no_bootstrap:
+            print(f"== freebsd-bootstrap-qemu.sh {a.layouts[0]}: the stick, the lane drive, the first install", flush=True)
+            with open(os.path.join(w, "bootstrap-qemu.log"), "w") as f:
+                r = subprocess.run(["bash", BOOTSTRAP_QEMU, a.layouts[0], a.img, a.media, w, str(a.port)],
+                                   stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+            with open(os.path.join(w, "bootstrap-qemu.log")) as f:
+                lines = f.read().splitlines()
+            print("\n".join(f"  | {ln}" for ln in lines if ln.startswith(("  FAIL", "FAILED", "PASS", "freebsd-bootstrap-qemu:"))), flush=True)
+            if not check(r.returncode == 0, f"freebsd-bootstrap-qemu.sh {a.layouts[0]} PASS (bootstrap-qemu.log: "
+                                            f"{sum(1 for ln in lines if ln.startswith('  ok'))} checks ok)"):
+                return 1
+        with open(os.path.join(w, "bs1.conf")) as f:
+            conf = f.read()
+        self.never_uuid = conf_value(conf, "NEVER_PARTUUIDS") or ""
+        for p in ("bs1.conf", "keys/id_ed25519", "keys/known_hosts", "keys/disk-passphrase", "stick.qcow2", "lane.raw", "never.raw", "vars.fd", "tools/bko-holt", "bin/ssh"):
+            if not os.path.exists(os.path.join(w, p)):
+                sys.exit(f"bs1-qemu-bsd: no {w}/{p} (freebsd-bootstrap-qemu.sh's)")
+        # find-rescue, as the Mac runs it: a ping sweep and the ARP cache; here
+        # the stick is the forwarded port's.
+        with open(os.path.join(w, "bin", "arp"), "w") as f:
+            f.write(f"#!/bin/sh\necho '? (127.0.0.1) at {MAC} on lo0 ifscope [ethernet]'\n")
+        with open(os.path.join(w, "bin", "ping"), "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        for b in ("arp", "ping"):
+            os.chmod(os.path.join(w, "bin", b), 0o755)
+        never0 = subprocess.run(["sha256sum", os.path.join(w, "never.raw")], capture_output=True, text=True).stdout.split()[0]
+        open(os.path.join(w, "driver.log"), "a").close()
+        if os.path.exists(self.log_path):
+            os.remove(self.log_path)
+        print("== the lane: the NVMe, the stick and the lane drive, booted by NVRAM alone", flush=True)
+        self.start()
+        try:
+            for i, layout in enumerate(a.layouts):
+                if not self.layout(layout, i == 0):
+                    break
+        finally:
+            self.stop()
+        never1 = subprocess.run(["sha256sum", os.path.join(w, "never.raw")], capture_output=True, text=True).stdout.split()[0]
+        check(never0 == never1, "the stand-in's image is unchanged")
+        total = self.prompts_since(0)
+        print(f"  {total} GELI prompt(s) on the lane's console in all", flush=True)
+        lines = churn_lines(self.churn_seen, self.mf)
+        with open(os.path.join(w, "churn.txt"), "w") as f:
+            f.write("".join(ln + "\n" for ln in lines))
+        print("== the FreeBSD churn list, by what the verifies saw (churn.txt)", flush=True)
+        for ln in lines:
+            print(f"  {ln[:220]}", flush=True)
+        check(not any(ps for _, ps in self.churn_seen.get("unexpected", [])), "no change outside the churn lists")
+        if fails:
+            print(f"FAILED: {len(fails)}: " + "; ".join(fails))
+            return 1
+        print("PASS")
+        return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("img")
+    ap.add_argument("media")
+    ap.add_argument("work")
+    ap.add_argument("--layouts", default="all", help="zfs, ufs, zfs-geli, a comma list, or all (zfs,ufs,zfs-geli)")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--port", type=int, default=22890)
+    ap.add_argument("--tool-root", help="a built tool root (an earlier run's WORK_DIR/stage-tools/freebsd/tools), not built anew")
+    ap.add_argument("--no-bootstrap", action="store_true", help="WORK_DIR holds freebsd-bootstrap-qemu.sh's output for the first layout")
+    a = ap.parse_args()
+    a.layouts = list(LAYOUTS) if a.layouts == "all" else a.layouts.split(",")
+    for lay in a.layouts:
+        if lay not in LAYOUTS:
+            sys.exit(f"bs1-qemu-bsd: no layout \"{lay}\" ({', '.join(LAYOUTS)})")
+    if a.rounds < 1:
+        sys.exit("bs1-qemu-bsd: --rounds is 1 or more")
+    a.img, a.media = os.path.abspath(a.img), os.path.abspath(a.media)
+    return Rehearsal(a).main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -442,6 +442,21 @@ class FreeBsdChurn(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/zfs/exports", out)
 
+    def test_ufs_sujournal_at_each_mount(self):
+        # F7: the restored ufs layout's root .sujournal (newfs -j) differed;
+        # a separate UFS mount's (home/) too.  Elsewhere a file of that name
+        # is held.
+        for rel in (".sujournal", "home/.sujournal", "etc/.sujournal"):
+            put(self.root, rel, "journal\n")
+
+        def mount():
+            put(self.root, ".sujournal", "replayed\n")
+            put(self.root, "home/.sujournal", "replayed\n")
+        rc, out = self.compare(mount)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(lambda: put(self.root, "etc/x/.sujournalx", "x\n"))
+        self.assertEqual(rc, 1, out)
+
     def test_not_freebsd(self):
         (self.root / "boot/kernel/kernel").unlink()
         rc, out = self.compare(self.boot)

@@ -33,12 +33,16 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
     match step {
         Step::SetRo { dev } => run(&["blockdev", "--setrw", dev]),
         Step::BtrfsScan => run(&["btrfs", "device", "scan", "--forget"]),
-        Step::Md { dev } => {
+        Step::Md { dev, members } => {
             if h.lexists(dev) {
-                run(&["mdadm", "--stop", dev])
-            } else {
-                Ok(())
+                run(&["mdadm", "--stop", dev])?;
             }
+            // An array its link doesn't show (left inactive by a failed
+            // assembly, or the link gone): by its members' holders.
+            for md in md_holders(h, members) {
+                run(&["mdadm", "--stop", &format!("/dev/{md}")])?;
+            }
+            Ok(())
         }
         Step::Luks { name } | Step::Dm { name } => {
             if !h.lexists(&format!("/dev/mapper/{name}")) {
@@ -83,6 +87,28 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             }
         }
     }
+}
+
+/// The md arrays (kernel names, `md127`) holding any of MEMBERS, from
+/// sysfs: the internal disks had no holder when the open began, so any
+/// array on a member is one this open assembled.
+pub fn md_holders(h: &dyn Host, members: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in members {
+        let real = h.realpath(m).unwrap_or_else(|| m.clone());
+        let Some(k) = real.rsplit('/').next().filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        for x in h.list(&format!("/sys/class/block/{k}/holders")) {
+            let md = x
+                .strip_prefix("md")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if md && !out.contains(&x) {
+                out.push(x);
+            }
+        }
+    }
+    out
 }
 
 /// Takes each of ROOTS (and what is under it) out of every other mount

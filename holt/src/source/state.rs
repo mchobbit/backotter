@@ -14,8 +14,10 @@ pub enum Step {
     /// `btrfs device scan --forget`, then the internal members scanned;
     /// undone by forgetting again.
     BtrfsScan,
-    /// An md array assembled read-only; `mdadm --stop`.
-    Md { dev: String },
+    /// An md array assembled read-only; `mdadm --stop`.  MEMBERS (the
+    /// devices given to `--assemble`) find it when DEV's link isn't there:
+    /// udev makes no `/dev/md/NAME` for an array left inactive.
+    Md { dev: String, members: Vec<String> },
     /// A LUKS mapping opened read-only; `cryptsetup close`.
     Luks { name: String },
     /// A volume group's LVs activated read-only; `vgchange -an` with the
@@ -35,7 +37,10 @@ impl Step {
         match self {
             Self::SetRo { dev } => Obj::new().set("kind", "set_ro").set("dev", dev.as_str()),
             Self::BtrfsScan => Obj::new().set("kind", "btrfs_scan"),
-            Self::Md { dev } => Obj::new().set("kind", "md").set("dev", dev.as_str()),
+            Self::Md { dev, members } => Obj::new()
+                .set("kind", "md")
+                .set("dev", dev.as_str())
+                .set("members", members.clone()),
             Self::Luks { name } => Obj::new().set("kind", "luks").set("name", name.as_str()),
             Self::Vg { vg, config } => Obj::new()
                 .set("kind", "vg")
@@ -55,7 +60,17 @@ impl Step {
         Some(match v.get_str("kind")? {
             "set_ro" => Self::SetRo { dev: s("dev")? },
             "btrfs_scan" => Self::BtrfsScan,
-            "md" => Self::Md { dev: s("dev")? },
+            "md" => Self::Md {
+                dev: s("dev")?,
+                members: v
+                    .get_arr("members")
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|m| m.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
             "luks" => Self::Luks { name: s("name")? },
             "vg" => Self::Vg {
                 vg: s("vg")?,
@@ -75,7 +90,7 @@ impl Step {
         match self {
             Self::SetRo { dev } => format!("blockdev --setrw {dev}"),
             Self::BtrfsScan => "btrfs device scan --forget".into(),
-            Self::Md { dev } => format!("mdadm --stop {dev}"),
+            Self::Md { dev, .. } => format!("mdadm --stop {dev}"),
             Self::Luks { name } => format!("cryptsetup close {name}"),
             Self::Vg { vg, .. } => format!("vgchange -an {vg}"),
             Self::Dm { name } => format!("dmsetup remove {name}"),

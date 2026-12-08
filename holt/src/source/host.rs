@@ -92,6 +92,14 @@ pub trait Host {
     /// Why it couldn't be written (NEW and something there: `File exists`).
     fn write_private(&self, path: &str, text: &str, new: bool) -> Result<(), String>;
     fn remove(&self, path: &str);
+    /// An exclusive lock on PATH (a file of our own, made 0600), held until
+    /// the guard is dropped: one `source open` or `close` at a time.
+    /// Ok(None): another process holds it.
+    ///
+    /// # Errors
+    ///
+    /// Why PATH can't be opened or locked.
+    fn lock(&self, path: &str) -> Result<Option<Box<dyn std::any::Any>>, String>;
     /// Why the key file PATH can't be taken (`load`'s key-file checks), or
     /// None.  It never reads the key.
     fn key_problem(&self, path: &str) -> Option<String>;
@@ -274,6 +282,34 @@ impl Host for RealHost {
 
     fn remove(&self, path: &str) {
         let _ = std::fs::remove_file(path);
+    }
+
+    fn lock(&self, path: &str) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        unsafe extern "C" {
+            safe fn flock(fd: i32, op: i32) -> i32;
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("{path}: {e}"))?;
+        // flock(2) on a descriptor this File owns; the lock goes with it.
+        if flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 {
+            return Ok(Some(Box::new(f)));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(format!("{path}: {e}"))
+        }
     }
 
     fn key_problem(&self, path: &str) -> Option<String> {

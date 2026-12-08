@@ -67,7 +67,9 @@ fn walk(v: &Value, out: &mut Vec<Dev>) {
     };
     let d = Dev {
         name: field(v, "name"),
-        kname: field(v, "kname"),
+        // `lsblk -p` prints KNAME as a path too (/dev/sda, /dev/dm-0);
+        // the kernel name is the bare word sysfs uses.
+        kname: bare_kname(&field(v, "kname")),
         ty: field(v, "type"),
         fstype: field(v, "fstype"),
         fsver: field(v, "fsver"),
@@ -94,6 +96,11 @@ fn walk(v: &Value, out: &mut Vec<Dev>) {
     for k in kids {
         walk(k, out);
     }
+}
+
+/// A kernel name without lsblk -p's `/dev/` in front.
+fn bare_kname(k: &str) -> String {
+    k.strip_prefix("/dev/").unwrap_or(k).to_string()
 }
 
 /// The kernel names of the whole disks under a device, from `lsblk -J -s`'s
@@ -153,6 +160,22 @@ pub struct Keyslots {
 }
 
 /// LUKS2's `cryptsetup luksDump --dump-json-metadata`.
+/// Whether a LUKS2 volume (`luksDump --dump-json-metadata`) has a segment
+/// with integrity (dm-integrity under the crypt: S1 never opened one, and
+/// its journal is replayed when it loads).
+pub fn luks2_integrity(text: &str) -> bool {
+    let Ok(v) = crate::json::parse(text) else {
+        return false;
+    };
+    let Some(Value::Obj(segs)) = v.get("segments") else {
+        return false;
+    };
+    segs.iter().any(|(_, s)| {
+        s.get("integrity")
+            .is_some_and(|i| !matches!(i, Value::Null))
+    })
+}
+
 pub fn luks2_keyslots(text: &str) -> Option<Keyslots> {
     let v = crate::json::parse(text).ok()?;
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -600,6 +623,18 @@ pub fn regex_exact(path: &str) -> String {
     s
 }
 
+/// A thin pool's metadata superblock (its first block): whether the
+/// kernel's `needs_check` flag is set; None when it isn't one (the magic,
+/// 27022010, at byte 32; the flags, bit 0 `needs_check`, at byte 4).
+pub fn thin_needs_check(sb: &[u8]) -> Option<bool> {
+    let magic = u64::from_le_bytes(sb.get(32..40)?.try_into().ok()?);
+    if magic != 27_022_010 {
+        return None;
+    }
+    let flags = u32::from_le_bytes(sb.get(4..8)?.try_into().ok()?);
+    Some(flags & 1 != 0)
+}
+
 /// LVM's device-mapper name of VG/LV (each `-` doubled).
 pub fn dm_name(vg: &str, lv: &str) -> String {
     format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
@@ -634,6 +669,69 @@ mod tests {
         assert_eq!(d[2].mountpoints, ["/mnt/x"]);
         assert_eq!(d[0].mountpoints, Vec::<String>::new());
         assert_eq!(d[1].children, ["/dev/md127"]);
+    }
+
+    /// Real `lsblk -J -p -o NAME,KNAME,TYPE` (util-linux 2.41): KNAME is a
+    /// path too, and the kernel name is kept bare.
+    #[test]
+    fn lsblk_p_knames_are_bare() {
+        let t = r#"{
+   "blockdevices": [
+      {
+         "name": "/dev/sda",
+         "kname": "/dev/sda",
+         "type": "disk",
+         "children": [
+            {
+               "name": "/dev/sda3",
+               "kname": "/dev/sda3",
+               "type": "part",
+               "children": [
+                  {
+                     "name": "/dev/mapper/luks-x",
+                     "kname": "/dev/dm-0",
+                     "type": "crypt"
+                  }
+               ]
+            }
+         ]
+      },{
+         "name": "/dev/nvme0n1",
+         "kname": "/dev/nvme0n1",
+         "type": "disk"
+      }
+   ]
+}"#;
+        let d = lsblk(t).unwrap();
+        let k: Vec<&str> = d.iter().map(|x| x.kname.as_str()).collect();
+        assert_eq!(k, ["sda", "sda3", "dm-0", "nvme0n1"]);
+        assert_eq!(d[2].name, "/dev/mapper/luks-x");
+        // lsblk -s's inverse tree: the disks by kernel name.
+        let s = r#"{"blockdevices":[{"name":"/dev/mapper/vg0-root","kname":"/dev/dm-1","type":"lvm",
+          "children":[{"name":"/dev/sda3","kname":"/dev/sda3","type":"part",
+          "children":[{"name":"/dev/sda","kname":"/dev/sda","type":"disk"}]}]}]}"#;
+        assert_eq!(disks_under(s).unwrap(), ["sda"]);
+    }
+
+    #[test]
+    fn luks2_integrity_segments() {
+        assert!(!luks2_integrity(
+            r#"{"segments":{"0":{"type":"crypt","encryption":"aes-xts-plain64"}}}"#
+        ));
+        assert!(luks2_integrity(
+            r#"{"segments":{"0":{"type":"crypt","integrity":{"type":"hmac(sha256)","journal_encryption":"none"}}}}"#
+        ));
+    }
+
+    #[test]
+    fn thin_superblock_flags() {
+        let mut sb = vec![0u8; 4096];
+        assert_eq!(thin_needs_check(&sb), None);
+        sb[32..40].copy_from_slice(&27_022_010u64.to_le_bytes());
+        assert_eq!(thin_needs_check(&sb), Some(false));
+        sb[4] = 1;
+        assert_eq!(thin_needs_check(&sb), Some(true));
+        assert_eq!(thin_needs_check(&sb[..20]), None);
     }
 
     #[test]

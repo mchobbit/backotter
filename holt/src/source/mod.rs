@@ -26,7 +26,7 @@ mod tests;
 use crate::json::{Obj, Value};
 use crate::load::jsonout::{self, ErrorCode as E};
 use host::Host;
-use open::{Opener, Opts};
+use open::{Opener, Opts, Refusal};
 use state::State;
 use std::fmt::Write as _;
 
@@ -109,6 +109,11 @@ pub fn shell_words(argv: &[&str]) -> String {
         .join(" ")
 }
 
+/// The lock beside the state file that one open or close holds at a time.
+fn lock_path(state_path: &str) -> String {
+    format!("{state_path}.lock")
+}
+
 fn problems_json(p: &[(String, String)]) -> Vec<Value> {
     p.iter()
         .map(|(s, w)| {
@@ -124,7 +129,27 @@ fn problems_json(p: &[(String, String)]) -> Vec<Value> {
 #[allow(clippy::many_single_char_names)]
 pub fn open(h: &dyn Host, o: &Opts) -> (u8, Value) {
     let mut op = Opener::new(h, o);
-    let r = op.run();
+    // Held until this open's document is made: a close started meanwhile
+    // (a screen's Cancel) can't lift the guard under it.
+    let (_lock, r) = match h.lock(&lock_path(&o.state_path)) {
+        Ok(Some(l)) => (Some(l), op.run()),
+        Ok(None) => (
+            None,
+            Err(Refusal {
+                code: "busy",
+                text: "another bko-holt source open or close is running".into(),
+                dev: None,
+            }),
+        ),
+        Err(e) => (
+            None,
+            Err(Refusal {
+                code: "state_unwritable",
+                text: format!("the lock can't be taken: {e}"),
+                dev: None,
+            }),
+        ),
+    };
     let (code, refused, closed) = match r {
         Ok(()) => (0u8, Vec::new(), close::Closed::default()),
         Err(f) => {
@@ -168,6 +193,28 @@ pub fn close(h: &dyn Host, state_path: &str) -> (u8, Value) {
     let base = jsonout::header(DOC)
         .set("action", "close")
         .set("state_file", state_path);
+    // No lock file (no run directory): no open made a state file either.
+    let lock = h.lock(&lock_path(state_path));
+    if matches!(lock, Ok(None)) {
+        let r = Obj::new()
+            .set("code", "busy")
+            .set(
+                "text",
+                "a bko-holt source open or close is running: wait for it, then close",
+            )
+            .set("dev", Value::Null)
+            .build();
+        return (
+            1,
+            base.set("ok", false)
+                .set("nothing_open", false)
+                .set("refused", vec![r])
+                .set("closed", Vec::<String>::new())
+                .set("close_problems", Vec::<Value>::new())
+                .set("left", Vec::<Value>::new())
+                .build(),
+        );
+    }
     match State::load(h, state_path) {
         Err(e) => {
             let r = Obj::new()

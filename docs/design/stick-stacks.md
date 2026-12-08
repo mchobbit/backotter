@@ -414,6 +414,40 @@ Where it departs from the plan:
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 
+Review fixes (2026-12-08, after f676ca61's two reviews):
+
+- lsblk `-p` prints KNAME as a path: kernel names are kept bare (every
+  `--disk` form panicked or missed on a real host; the fakes now print
+  what lsblk prints).
+- md: `--run` always (spares made the member count wrong); `missing` from
+  the kernel's `md/degraded`; an array a failed assembly left inactive
+  (no `/dev/md/NAME`: udev skips inactive arrays) is stopped through its
+  members' sysfs holders before the guard lifts, and close finds an array
+  the same way when its link is gone.  Members one event behind are still
+  left out as stale (S1's rule; mdadm would take them).
+- LVM: any LV, hidden ones included, other than linear, striped, thin and
+  a thin pool's own parts stops the run (`lvm_unhandled`): LVM keeps RAID
+  and mirror sub-LVs, snapshot COW, VDO and pvmove writable whatever
+  `read_only_volume_list` says.  `--poll n` on every activation and
+  `use_lvmpolld=0`.  LVs LVM skips at activation (thin snapshots, `k`)
+  stay closed and are listed (`lv`).  A thin pool's health is read off
+  its metadata superblock (`needs_check`) and `thin_check -q` on the
+  read-only `_tmeta`: LVM's health columns are blank offline.
+- LUKS2 with integrity (dm-integrity) is refused (`luks_unhandled`).
+- Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
+  type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
+  `--allow-uncovered`.
+- `source open` and `close` hold a lock (`source.json.lock`) for their
+  whole run; one meeting the other's is `busy`.
+- Names: when the root names no mapping, the installed system's /boot,
+  /efi and /boot/efi are probed for loader entries and grub.cfg.
+- Roots: a btrfs root inside another (nspawn, containers) is content; with
+  several ZFS boot environments at `/` and no bootfs, the canmount=on one;
+  other boot environments' children are left unmounted and listed.
+- fstab `noauto` lines whose device is away are listed like nofail ones.
+- Coverage exception decided here (reversible): ABRoot's other root is
+  listed in `unmounted`, like another boot environment, not refused.
+
 ## Steps
 
 | | What | Done when | est. |

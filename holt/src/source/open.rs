@@ -62,6 +62,13 @@ fn refuse_dev<T>(code: &'static str, dev: &str, text: impl Into<String>) -> R<T>
 /// The filesystem types a root is looked for on, besides btrfs and ZFS.
 const ROOT_TYPES: &[&str] = &["ext2", "ext3", "ext4", "xfs"];
 
+/// The filesystem types mounted from a device: those S1 proved write
+/// nothing with `parse::clean_options` (ext `noload`, XFS `norecovery`,
+/// btrfs `rescue=nologreplay`, vfat `ro`).  Any other (bcachefs's `ro`
+/// still replays its journal, f2fs's rolls forward) stops the run, or with
+/// --allow-uncovered is listed in `unmounted`.
+const MOUNTABLE: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "vfat"];
+
 /// Types that are a layer's member, not a filesystem: covered by opening
 /// the layer.
 const CONTAINERS: &[&str] = &[
@@ -223,12 +230,12 @@ impl<'a> Opener<'a> {
         self.open_layers()?;
         let mut root = self.find_root()?;
         self.mount_root(&root)?;
-        if self.read_names() {
+        if self.read_names()? {
             self.note("names differ from the installed system's: closing and opening again under its names");
             self.reopen()?;
             root = self.find_root()?;
             self.mount_root(&root)?;
-            if self.read_names() {
+            if self.read_names()? {
                 return refuse(
                     "names_differ",
                     "after opening again under the installed system's names, they still differ",
@@ -486,7 +493,13 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            let d = tree[0];
+            let Some(d) = tree.first() else {
+                return refuse_dev(
+                    "no_such_disk",
+                    &name,
+                    format!("{name} isn't in lsblk's list"),
+                );
+            };
             self.disk_info.push(
                 Obj::new()
                     .set("name", k.as_str())
@@ -679,16 +692,25 @@ impl<'a> Opener<'a> {
                 .collect();
             let taken: Vec<String> = self.md_open.iter().map(|m| m.dev.clone()).collect();
             let dev = self.md_dev(&uuid, &mdname, &taken);
-            let short = good.len() < ndev;
             let uuid_arg = format!("--uuid={}", ex.get("MD_UUID").cloned().unwrap_or_default());
-            let mut argv: Vec<&str> = vec!["mdadm", "--assemble", "--readonly", "--config=none"];
-            if short {
-                argv.push("--run");
-            }
+            // --run always: a member count can't tell spares from active
+            // members, and --readonly keeps a degraded start from writing
+            // (D2); what can't start without --force still doesn't.
+            let mut argv: Vec<&str> = vec![
+                "mdadm",
+                "--assemble",
+                "--readonly",
+                "--config=none",
+                "--run",
+            ];
             argv.push(&dev);
             argv.push(&uuid_arg);
             argv.extend(good.iter().map(String::as_str));
-            if let Err(o) = self.act(Step::Md { dev: dev.clone() }, &argv)? {
+            let step = Step::Md {
+                dev: dev.clone(),
+                members: good.clone(),
+            };
+            if let Err(o) = self.act(step, &argv)? {
                 return refuse_dev(
                     "needs_force",
                     &names.join(" "),
@@ -718,6 +740,14 @@ impl<'a> Opener<'a> {
                     format!("md {dev} came up {:?}, not readonly", st.trim()),
                 );
             }
+            // The kernel's count of missing members (raid1/4/5/6/10), else
+            // the members found against raid_devices (spares count there).
+            let missing = self
+                .h
+                .read(&format!("/sys/block/{kname}/md/degraded"))
+                .and_then(|t| t.trim().parse::<usize>().ok())
+                .unwrap_or_else(|| ndev.saturating_sub(good.len()));
+            let short = missing > 0;
             self.md_open.push(MdOpen {
                 dev: dev.clone(),
                 uuid: uuid.clone(),
@@ -741,13 +771,13 @@ impl<'a> Opener<'a> {
                         .set("level", level.as_str())
                         .set("raid_devices", ndev)
                         .set("present", good.clone())
-                        .set("missing", ndev.saturating_sub(good.len()))
+                        .set("missing", missing)
                         .set("stale", stale.clone())
                         .build(),
                 );
                 self.note(format!(
-                    "md {dev} is degraded: {} of {ndev} members ({}), assembled read-only from those (D2){}",
-                    good.len(),
+                    "md {dev} is degraded: {} of {ndev} members missing, assembled read-only from {} (D2){}",
+                    missing,
                     good.join(" "),
                     if stale.is_empty() {
                         String::new()
@@ -768,6 +798,15 @@ impl<'a> Opener<'a> {
             None
         } else {
             let o = self.cmd(&["cryptsetup", "luksDump", "--dump-json-metadata", dev]);
+            if o.ok() && parse::luks2_integrity(&o.stdout) {
+                return refuse_dev(
+                    "luks_unhandled",
+                    dev,
+                    format!(
+                        "{dev} is LUKS2 with integrity (dm-integrity under it, which replays its journal when it loads): not opened yet"
+                    ),
+                );
+            }
             if o.ok() {
                 parse::luks2_keyslots(&o.stdout)
             } else {
@@ -946,7 +985,7 @@ impl<'a> Opener<'a> {
             s
         });
         format!(
-            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" }} global {{ metadata_read_only=1 use_lvmlockd=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
+            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" }} global {{ metadata_read_only=1 use_lvmlockd=0 use_lvmpolld=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
         )
     }
 
@@ -1059,6 +1098,7 @@ impl<'a> Opener<'a> {
                 .collect();
             let field =
                 |l: &BTreeMap<String, String>, k: &str| l.get(k).cloned().unwrap_or_default();
+            Self::lvm_unhandled(&name, &mine)?;
             let visible: Vec<&&BTreeMap<String, String>> = mine
                 .iter()
                 .filter(|l| !field(l, "lv_name").starts_with('['))
@@ -1075,7 +1115,24 @@ impl<'a> Opener<'a> {
                         format!("LV {name}/{lv:?} isn't a name LVM makes"),
                     );
                 }
-                match field(l, "segtype").as_str() {
+                let seg = field(l, "segtype");
+                // LVM's activation-skip flag (`lvcreate -s` of a thin LV
+                // sets it): the installed system never activates these, and
+                // a snapshot would bring a second copy of its origin's UUID.
+                if seg != "thin-pool" && field(l, "lv_attr").chars().nth(9) == Some('k') {
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "lv")
+                            .set("name", format!("{name}/{lv}"))
+                            .set(
+                                "why",
+                                "activation skipped (a snapshot): the installed system doesn't activate it, not backed up",
+                            )
+                            .build(),
+                    );
+                    continue;
+                }
+                match seg.as_str() {
                     "thin-pool" => pools.push(**l),
                     "thin" => thins.push(**l),
                     _ => plain.push(lv),
@@ -1121,7 +1178,10 @@ impl<'a> Opener<'a> {
                 }
             } else {
                 for lv in &ro {
-                    self.lvm_must(&cfg, &["lvchange", "-ay", "--ignoremonitoring", lv])?;
+                    self.lvm_must(
+                        &cfg,
+                        &["lvchange", "-ay", "--ignoremonitoring", "--poll", "n", lv],
+                    )?;
                 }
                 self.thin_pools(&name, &vguuid, &base, &pools, &thins)?;
             }
@@ -1166,6 +1226,85 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
+    /// A thin pool's metadata, read off its read-only `_tmeta` before the
+    /// pool is made: LVM's health columns are blank for a pool that isn't
+    /// active, so the superblock's `needs_check` flag (set by the kernel on
+    /// a metadata error) is read here, and `thin_check` (read-only without
+    /// `--clear-needs-check-flag`; the device is read-only besides) checks
+    /// the rest where the stick has it.
+    fn thin_meta_healthy(&mut self, vg: &str, pool: &str, meta: &str) -> R<()> {
+        let at = format!("{vg}/{pool}");
+        let sb = self.h.read_dev(meta, 4096);
+        match sb.as_deref().and_then(parse::thin_needs_check) {
+            Some(false) => {}
+            Some(true) => {
+                return refuse_dev(
+                    "thin_pool_unhealthy",
+                    &at,
+                    format!(
+                        "thin pool {at}'s metadata has needs_check set (the kernel found an error): it needs repair (thin_check, lvconvert --repair) on the installed system first"
+                    ),
+                );
+            }
+            None => {
+                return refuse_dev(
+                    "thin_pool_unhealthy",
+                    &at,
+                    format!("thin pool {at}'s metadata superblock can't be read from {meta}"),
+                );
+            }
+        }
+        let o = self.cmd(&["thin_check", "-q", meta]);
+        if o.ok() {
+            return Ok(());
+        }
+        if o.code.is_none() && o.stderr.contains("can't be run") {
+            self.note(format!(
+                "thin_check isn't on this stick: thin pool {at} checked by its needs_check flag only"
+            ));
+            return Ok(());
+        }
+        refuse_dev(
+            "thin_pool_unhealthy",
+            &at,
+            format!(
+                "thin_check finds thin pool {at}'s metadata damaged: {}",
+                o.why()
+            ),
+        )
+    }
+
+    /// Every LV of VG (hidden ones too, `lvs -a`) is a kind S1 opened
+    /// read-only: linear, striped, thin and thin pools (with their own
+    /// `_tmeta`, `_tdata` and the metadata spare).  LVM keeps RAID and
+    /// mirror sub-LVs, snapshot COW volumes and VDO pools writable whatever
+    /// `read_only_volume_list` says, and the kernel then writes them (a
+    /// RAID superblock or resync, a mirror log, a pending snapshot merge, a
+    /// pvmove's copy), so any other kind stops the run.
+    fn lvm_unhandled(vg: &str, lvs: &[&BTreeMap<String, String>]) -> R<()> {
+        let field = |l: &BTreeMap<String, String>, k: &str| l.get(k).cloned().unwrap_or_default();
+        for l in lvs {
+            let lv = field(l, "lv_name");
+            let seg = field(l, "segtype");
+            let attr = field(l, "lv_attr");
+            let kind = attr.chars().next().unwrap_or('-');
+            let seg_ok = matches!(seg.as_str(), "linear" | "striped" | "thin" | "thin-pool");
+            // (-) plain, thin (V)olume, (t)hin pool, (T)hin pool data,
+            // pool m(e)tadata or its spare.
+            let kind_ok = matches!(kind, '-' | 'V' | 't' | 'T' | 'e');
+            if !seg_ok || !kind_ok {
+                return refuse_dev(
+                    "lvm_unhandled",
+                    &format!("{vg}/{}", lv.trim_matches(['[', ']'])),
+                    format!(
+                        "LV {vg}/{lv} is {seg} (attr {attr}): only linear, striped and thin LVs are opened read-only yet; RAID, mirror, snapshot, cache, VDO, integrity and pvmove LVs would be written"
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// S1's THIN=dm: each pool's `_tmeta` and `_tdata` activated as
     /// components (LVM makes them read-only), a thin-pool table with the
     /// `read_only` feature over them and a read-only `thin` table per thin
@@ -1191,6 +1330,8 @@ impl<'a> Opener<'a> {
                         "-ay",
                         "-y",
                         "--ignoremonitoring",
+                        "--poll",
+                        "n",
                         &format!("{vg}/{pool}{part}"),
                     ],
                 )?;
@@ -1203,6 +1344,7 @@ impl<'a> Opener<'a> {
                 "/dev/mapper/{}",
                 parse::dm_name(vg, &format!("{pool}_tdata"))
             );
+            self.thin_meta_healthy(vg, &pool, &meta)?;
             let dsz = self
                 .must("lvm_failed", &["blockdev", "--getsz", &data])?
                 .trim()
@@ -1760,15 +1902,21 @@ impl<'a> Opener<'a> {
             "filesystem",
         ];
         argv.extend(self.pools.iter().map(String::as_str));
+        let mut on = Vec::new();
         for r in parse::tab_rows(&self.cmd(&argv).stdout) {
             let [ds, mp, cm, act] = r.as_slice() else {
                 continue;
             };
             if (*mp == self.o.altroot || mp == "/") && cm != "off" && act != "off" {
                 c.push(ds.clone());
+                if cm == "on" {
+                    on.push(ds.clone());
+                }
             }
         }
-        c
+        // Several boot environments and no bootfs: the one that mounts at
+        // boot (canmount=on), the others being noauto.
+        if on.is_empty() { c } else { on }
     }
 
     fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
@@ -1878,21 +2026,30 @@ impl<'a> Opener<'a> {
                 ));
                 continue;
             }
-            for s in list.iter().filter(|s| s.parent_uuid == "-") {
-                if self.is_root(&at(&s.path)) {
-                    cands.push((
-                        Root {
-                            at: RootAt::Btrfs {
-                                dev: dev.clone(),
-                                uuid: uuid.clone(),
-                                id: s.id,
-                                path: s.path.clone(),
-                            },
-                            abroot: None,
+            let found: Vec<&parse::Subvol> = list
+                .iter()
+                .filter(|s| s.parent_uuid == "-" && self.is_root(&at(&s.path)))
+                .collect();
+            // A root inside another (an nspawn machine under
+            // @/var/lib/machines, a container's base layer) is that
+            // system's content, not a second installed system.
+            for s in found.iter().filter(|s| {
+                !found
+                    .iter()
+                    .any(|o| o.path != s.path && s.path.starts_with(&format!("{}/", o.path)))
+            }) {
+                cands.push((
+                    Root {
+                        at: RootAt::Btrfs {
+                            dev: dev.clone(),
+                            uuid: uuid.clone(),
+                            id: s.id,
+                            path: s.path.clone(),
                         },
-                        String::new(),
-                    ));
-                }
+                        abroot: None,
+                    },
+                    String::new(),
+                ));
             }
         }
         let probe = self.probe_dir();
@@ -2123,6 +2280,16 @@ impl<'a> Opener<'a> {
         if let Some(l) = root.abroot.clone() {
             self.note(format!("ABRoot: the present root is {l}"));
             if let Some(var) = self.devs.iter().find(|d| d.label == "vos-var").cloned() {
+                if !MOUNTABLE.contains(&var.fstype.as_str()) {
+                    return refuse_dev(
+                        "fs_unhandled",
+                        &var.name,
+                        format!(
+                            "{} (vos-var) is {}, which isn't mounted read-only here yet",
+                            var.name, var.fstype
+                        ),
+                    );
+                }
                 let target = format!("{alt}/var");
                 let opts = parse::clean_options(&var.fstype);
                 self.mount_at(
@@ -2169,7 +2336,7 @@ impl<'a> Opener<'a> {
     /// The installed system's own names (mdadm.conf's arrays, crypttab's
     /// mappings, else the kernel command line's), read off the mounted
     /// root; whether any opened array or mapping has another.
-    fn read_names(&mut self) -> bool {
+    fn read_names(&mut self) -> R<bool> {
         let alt = self.o.altroot.clone();
         let conf = self
             .read_in(&alt, "etc/mdadm/mdadm.conf")
@@ -2230,18 +2397,30 @@ impl<'a> Opener<'a> {
                 }
             }
         }
-        for l in self.luks_open.clone() {
-            if self.names_luks.contains_key(&l.uuid) || l.name.starts_with("keystore-") {
-                continue;
+        let mut texts: Vec<String> = files.iter().filter_map(|f| self.read_in(&alt, f)).collect();
+        let unnamed = |s: &Self| {
+            s.luks_open
+                .iter()
+                .any(|l| !s.names_luks.contains_key(&l.uuid) && !l.name.starts_with("keystore-"))
+        };
+        for pass in 0..2 {
+            if pass == 1 {
+                if !unnamed(self) {
+                    break;
+                }
+                // systemd-boot's entries are on the ESP or XBOOTLDR, grub's
+                // config on /boot: separate filesystems, not mounted yet.
+                texts = self.boot_texts()?;
             }
-            for f in &files {
-                if let Some(n) = self
-                    .read_in(&alt, f)
-                    .and_then(|t| parse::cmdline_luks_name(&t, &l.uuid))
-                    .filter(|n| safe_dev_name(n))
+            for l in self.luks_open.clone() {
+                if self.names_luks.contains_key(&l.uuid) || l.name.starts_with("keystore-") {
+                    continue;
+                }
+                if let Some(n) = texts
+                    .iter()
+                    .find_map(|t| parse::cmdline_luks_name(t, &l.uuid).filter(|n| safe_dev_name(n)))
                 {
                     self.names_luks.insert(l.uuid.clone(), n);
-                    break;
                 }
             }
         }
@@ -2253,7 +2432,61 @@ impl<'a> Opener<'a> {
             .luks_open
             .iter()
             .any(|l| self.names_luks.get(&l.uuid).is_some_and(|n| *n != l.name));
-        md || luks
+        Ok(md || luks)
+    }
+
+    /// The kernel command lines on the installed system's /boot, /efi and
+    /// /boot/efi filesystems (loader entries, grub.cfg), each mounted
+    /// read-only at the probe directory for the look.
+    fn boot_texts(&mut self) -> R<Vec<String>> {
+        let alt = self.o.altroot.clone();
+        let fstab = self.read_in(&alt, "etc/fstab").unwrap_or_default();
+        let probe = self.probe_dir();
+        let mut out = Vec::new();
+        for e in crate::mounts::parse_fstab(&fstab) {
+            if !matches!(e.file.as_str(), "/boot" | "/efi" | "/boot/efi") {
+                continue;
+            }
+            let Some(d) = self.resolve_spec(&e.spec) else {
+                continue;
+            };
+            let mounted = self
+                .mounts
+                .iter()
+                .any(|m| m.get_str("source") == Some(&d.name));
+            if mounted || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs") {
+                continue;
+            }
+            self.h.mkdir(&probe).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+            let opts = parse::clean_options(&d.fstype);
+            let got = self.probe(
+                &["mount", "-t", &d.fstype, "-o", opts, &d.name, &probe],
+                &probe,
+                |s| {
+                    let mut t: Vec<String> = ["grub/grub.cfg", "grub2/grub.cfg"]
+                        .iter()
+                        .filter_map(|f| s.read_in(&probe, f))
+                        .collect();
+                    if let Some(dir) = s.in_root(&probe, "loader/entries") {
+                        for f in s.h.list(&dir) {
+                            if std::path::Path::new(&f)
+                                .extension()
+                                .is_some_and(|x| x == "conf")
+                            {
+                                t.extend(s.read_in(&probe, &format!("loader/entries/{f}")));
+                            }
+                        }
+                    }
+                    t
+                },
+            )?;
+            out.extend(got.unwrap_or_default());
+        }
+        Ok(out)
     }
 
     /// The device of ours an fstab or crypttab SPEC names.
@@ -2332,6 +2565,7 @@ impl<'a> Opener<'a> {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     fn mount_datasets(&mut self, root: &Root) -> R<()> {
         if self.pools.is_empty() {
             return Ok(());
@@ -2355,6 +2589,17 @@ impl<'a> Opener<'a> {
         argv.extend(pools.iter().map(String::as_str));
         let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
         rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
+        // The other boot environments (another dataset at /): neither they
+        // nor their children (the HOWTO layout's ROOT/ubuntu_X/var/lib) are
+        // the installed system's.
+        let other_bes: Vec<String> = rows
+            .iter()
+            .filter(|r| {
+                r.first().is_some_and(|d| *d != root_ds)
+                    && r.get(2).is_some_and(|m| *m == alt || m == "/")
+            })
+            .filter_map(|r| r.first().cloned())
+            .collect();
         for r in rows {
             let [ds, cm, mp, ks, mounted] = r.as_slice() else {
                 continue;
@@ -2363,6 +2608,28 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let real_mp = !matches!(mp.as_str(), "none" | "legacy" | "-");
+            if let Some(be) = other_bes
+                .iter()
+                .find(|b| *b == ds || ds.starts_with(&format!("{b}/")))
+            {
+                if real_mp {
+                    let why = if be == ds {
+                        format!(
+                            "canmount={cm}, mountpoint /: another boot environment, not backed up"
+                        )
+                    } else {
+                        format!("inside another boot environment ({be}): not backed up")
+                    };
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "dataset")
+                            .set("name", ds.as_str())
+                            .set("why", why)
+                            .build(),
+                    );
+                }
+                continue;
+            }
             if cm == "off" || cm == "noauto" {
                 if real_mp {
                     let why = if *mp == alt {
@@ -2486,15 +2753,14 @@ impl<'a> Opener<'a> {
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
                 let why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
-                if opts.contains(&"nofail") {
+                // nofail, or noauto (never mounted at boot: an external
+                // disk's line): its device away is no fault.
+                if let Some(o) = ["nofail", "noauto"].into_iter().find(|o| opts.contains(o)) {
                     self.unmounted.push(
                         Obj::new()
                             .set("kind", "missing")
                             .set("name", e.file.as_str())
-                            .set(
-                                "why",
-                                format!("{} isn't here; nofail, so not mounted", e.spec),
-                            )
+                            .set("why", format!("{} isn't here; {o}, so not mounted", e.spec))
                             .build(),
                     );
                     continue;
@@ -2538,6 +2804,24 @@ impl<'a> Opener<'a> {
             } else {
                 e.vfstype.clone()
             };
+            if !MOUNTABLE.contains(&fstype.as_str()) {
+                let why = format!(
+                    "fstab mounts it at {} as {fstype}, which isn't mounted read-only here yet (no write-free mount of it proved)",
+                    e.file
+                );
+                if !self.o.allow_uncovered {
+                    return refuse_dev("fs_unhandled", &d.name, format!("{}: {why}", d.name));
+                }
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "filesystem")
+                        .set("name", d.name.as_str())
+                        .set("fstype", fstype.as_str())
+                        .set("why", format!("{why}: not backed up"))
+                        .build(),
+                );
+                continue;
+            }
             if !self.safe_target(&e.file) {
                 return refuse_dev(
                     "target_unsafe",
@@ -2645,9 +2929,41 @@ impl<'a> Opener<'a> {
             .iter()
             .filter(|m| m.target == alt || m.target.starts_with(&format!("{alt}/")))
             .collect();
+        let abroot = self
+            .root
+            .as_ref()
+            .and_then(|r| r.get_str("abroot"))
+            .map(str::to_string);
         let mut missing = Vec::new();
         for d in self.devs.clone() {
             if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {
+                continue;
+            }
+            // ABRoot's other root: the next update's, written over then;
+            // listed like another boot environment (stick-stacks.md's
+            // coverage exceptions).
+            if let Some(present) = &abroot {
+                if matches!(d.label.as_str(), "vos-a" | "vos-b") && d.label != *present {
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "filesystem")
+                            .set("name", d.name.as_str())
+                            .set("fstype", d.fstype.as_str())
+                            .set(
+                                "why",
+                                format!(
+                                    "ABRoot's other root ({}; the present one is {present}): not backed up",
+                                    d.label
+                                ),
+                            )
+                            .build(),
+                    );
+                    continue;
+                }
+            }
+            if self.unmounted.iter().any(|u| {
+                u.get_str("kind") == Some("filesystem") && u.get_str("name") == Some(&d.name)
+            }) {
                 continue;
             }
             if d.fstype == "swap" {

@@ -334,6 +334,20 @@ class Prove(PlantCase):
         with self.assertRaises(Og2Error):
             PL.make_copy(spec, cp, overlay=ov, dest=os.path.join(self.tmp, "plant-again"))   # planted already
 
+    def test_a_bare_copy_goes_through_apply_sh(self):
+        """A tree without the overlay: overlay/apply.sh COPY --plant NAME (OG2-4's) does overlay and plant."""
+        ov = os.path.join(self.tmp, "overlay")                            # beside self.pdir (tmp/plants)
+        self.write("apply.sh", '#!/bin/sh\nset -eu\nd=$1\nn=$3\necho "$*" >"$d/../apply-args"\n'
+                   'echo "pub mod fuzz_api; // OG2-OVERLAY" >>"$d/holt/src/lib.rs"\n'
+                   'patch -p1 -s --forward -d "$d" <"$(dirname "$0")/../plants/$n.diff"\necho "apply.sh: done"\n', ov)
+        bare = self.fake_wt(os.path.join(self.tmp, "bare"), overlaid=False)
+        spec = PL.load("selftest-patch", self.pdir)
+        c = PL.make_copy(spec, bare, overlay=ov, dest=os.path.join(self.tmp, "cp", "plant-selftest-patch"))
+        with open(os.path.join(self.tmp, "cp", "apply-args")) as f:
+            self.assertIn("--plant selftest-patch", f.read())
+        self.assertEqual(c["overlay"], {"apply.sh": "apply.sh: done"})
+        self.assertTrue(G.tree_plants(c["path"]))
+
     def test_patch_plant_found_recorded_and_cleaned(self):
         rc, out, err = self.prove("selftest-patch", "--from", self.tree, "--run", "prove-t1")
         self.assertEqual(rc, 0, out + err)

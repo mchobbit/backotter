@@ -16,7 +16,8 @@ Checks:
   og2:root        OG2_ROOT (~/backotter-work/og2) and its prove/, findings/, fork-items/, runs/
                   are writable dirs (WARN when not made yet: og2 makes them on first use)
   og2:wt          OG2_WT's parent is writable; an og2-wt there holds no OG2-PLANT
-  og2:leaks       no OG2-OVERLAY or OG2-PLANT in the checkout's holt/ or rescue/ (§4.1)
+  og2:leaks       no OG2-OVERLAY or OG2-PLANT in the checkout's holt/ or rescue/ (§4.1):
+                  overlay/apply.sh --guard (OG2-4's) when it is there, else og2lib's leak_check
   og2:plants      every testvm/og2/plants/*.diff adds OG2-PLANT to holt/ or rescue/ only, every
                   *.wrap is a marked #!/bin/sh wrapper that runs @OG2_REAL@ (§10); a plant
                   without NAME.json is WARN (not provable yet)
@@ -97,6 +98,14 @@ def check_wt(a):
 
 def check_leaks(a):
     hits = WT.leak_check(a.checkout)
+    script = os.path.join(a.checkout, "testvm", "og2", "overlay", "apply.sh")
+    if os.path.isfile(script):              # OG2-4's guard decides; leak_check names the hits
+        r = subprocess.run(["sh", script, "--guard", a.checkout], capture_output=True, text=True)
+        if r.returncode and not hits:
+            hits = [(ln.strip(), "apply.sh --guard") for ln in r.stderr.splitlines()[1:] if ln.strip()] or \
+                   [("-", f"apply.sh --guard exit {r.returncode}")]
+        elif not r.returncode:
+            hits = []
     if hits:
         report("FAIL", "og2:leaks", f"{len(hits)} hit(s) in holt/ or rescue/: "
                                     + ", ".join(f"{p} ({m})" for p, m in hits[:4]) + "; overlays and plants are "

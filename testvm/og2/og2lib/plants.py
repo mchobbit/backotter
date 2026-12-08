@@ -230,9 +230,28 @@ def make_copy(spec, src, overlay=None, dest=None):
         return [n for n in ns if n in WT.EXCLUDES]
     shutil.copytree(src, dest, symlinks=True, ignore=ignore)
     applied = None
-    if not any(m == G.OVERLAY_MARK for _, m in WT.leak_check(dest)):
-        applied = WT.apply_overlay(dest, overlay)
-    apply_patch(dest, spec["file"])
+    overlaid = any(m == G.OVERLAY_MARK for _, m in WT.leak_check(dest))
+    ov = overlay or os.path.join(OG2_DIR, "overlay")
+    script = os.path.join(ov, "apply.sh")
+    if not overlaid and os.path.isfile(script) and \
+            os.path.realpath(os.path.dirname(spec["file"])) == os.path.realpath(os.path.join(os.path.dirname(ov),
+                                                                                            "plants")):
+        # OG2-4's apply.sh does both: the overlay, then plants/NAME.diff (it refuses a git work tree,
+        # an overlaid copy and a plant without its marker)
+        why = G.patch_refusal(spec["file"])
+        if why:
+            raise Og2Error(f"plant: {why}")
+        r = subprocess.run(["sh", script, dest, "--plant", spec["name"]], capture_output=True, text=True)
+        if r.returncode:
+            raise Og2Error(f"overlay/apply.sh {dest} --plant {spec['name']}: exit {r.returncode}: "
+                           f"{(r.stderr or r.stdout).strip()[-300:]}")
+        applied = {"apply.sh": (r.stdout.strip().splitlines() or [""])[-1]}
+    else:
+        # og2-wt is overlaid already (wt.make ran apply.sh), and apply.sh refuses an overlaid copy:
+        # the patch alone, with apply.sh's checks (marker, holt/ or rescue/ only, applies cleanly)
+        if not overlaid:
+            applied = WT.apply_overlay(dest, overlay)
+        apply_patch(dest, spec["file"])
     if not G.tree_plants(dest):
         raise Og2Error(f"plant {spec['name']}: the patched copy holds no {G.PLANT_MARK}")
     return {"path": dest, "versions": suffix_versions(dest), "overlay": applied}

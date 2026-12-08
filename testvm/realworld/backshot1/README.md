@@ -1917,7 +1917,8 @@ the drive's key and the initrd with the cpio's, nothing typed
 drive GRUB asked once.  On 2026-11-27, the first on a small host: `alpine324-uefi`
 (`--virtio`) on Cage, placed by `pick-host --reserve 4 6 --guest
 alpine324-uefi --class small`, run `alpine-3.24.4-20261127-012714`, 25
-checks ok.
+checks ok.  On 2026-12-02, `chimera` (`--bios --virtio`, SeaBIOS and
+i386-pc GRUB) on Cage PASS, run `chimera-20261202-044115`.
 
 Every rehearsal also runs the preflight, and checks that the snapshot is named
 `/mnt/bs1-src` and keeps a file's real access time.  On an ostree guest

@@ -6,7 +6,7 @@ three guests, root on ZFS for the Thinkpad, HoltTest1Obscure, and a supported
 system. C1 (the `chimera` guest) was built the same day, and its *checks* are
 settled below: see "What C1 found".
 
-## Status (2026-12-02)
+## Status (2026-12-07)
 
 All of C1-C7 are done, with the fixes after them:
 - **File capabilities** (1691e62): see "Fix after C7".
@@ -48,14 +48,16 @@ All of C1-C7 are done, with the fixes after them:
   On that generation: GuestTest2 PASS (chimera-zfs t2v-20261201T2156-4766,
   S-apk's first verdict; chimera-uefi t2v-20261202T0352-833a; chimera
   t2v-20261202T0400-ca8e, after one more accepted turnstiled line),
-  SticTest2 PASS x3 on round rel16 (t2s-20261202T0315-559a, cage + chopin; not
-  the fork heads since, whose unit-test gate hasn't run), HoltTest2 PASS x3
-  (t2h-20261201T2312-b0eb, chopin).
+  SticTest2 PASS x3 on round rel16 (t2s-20261202T0315-559a, cage + chopin;
+  the fork heads since passed their unit-test gate in t2s-20261203T0719-47b1),
+  HoltTest2 PASS x3 (t2h-20261201T2312-b0eb, chopin; again 2026-12-07 in
+  t2h-20261207T2017-448a on cinqcent + cage, gate:holt PASS on rustc 1.85.1).
 - **BackShot2:** case `chimera-9a97bb8400fa2f3e` replays PASS at tier 1. Case
   `chimera-uefi-7a5946a2e154e816` still FAILs on the dm device's
   physical_sector_size (4096 expected, 512 found): the case file holds the
   expectation of a generator older than 687b859a (GENERATOR 11); a case made
-  fresh replaces it. Not a bko-holt bug.
+  fresh replaces it. Not a bko-holt bug. Case `chimera-uefi-aceaefe152ccb7f6`
+  (G3-clamp) replays PASS at tier 1 (replay-20261207-2121, cinqcent).
 - **BackShot1All** (docs/design/bs1-all.md) has Chimera back as row 36,
   the A100 backup `chimera-20261118-040321`.
 - **BIOS rehearsal, 2026-12-02:** `bs1-qemu.py --bios --virtio` of `chimera`
@@ -72,10 +74,10 @@ Still open:
   0.2.4 (2026-11-07), which doesn't know Chimera. That binary has been 0.2.6
   (holt-bin's) on every host since 2026-12-02 05:59 (openindiana.md FO2);
   the next update round should write them (the user, 2026-12-03: wait for it).
-- Not Chimera's, but they block its runs on some hosts: `holt/src/bugreport.rs`
-  calls `std::io::pipe` (Rust 1.87+), so HoltTest2's gate fails on hosts
-  with rustc 1.85.1 (cinqcent, cage, czerny, choubox); the rustic-bko
-  DragonFly unit of build round t2r-f707056-f1aac8c-2883756 fails on czerny.
+- Resolved 2026-12-07: the `std::io::pipe` gate failure on rustc 1.85.1 hosts
+  (fixed by 2e6e7d5c), and the rustic-bko DragonFly unit on czerny (a dangling
+  `~/backotter-work/dragonfly-cross` link; its target was made and a build
+  passed).
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the docs don't
 state, to be settled on the first guest before the code that depends on it.

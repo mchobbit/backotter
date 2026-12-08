@@ -42,7 +42,8 @@ Haiku; Redox and Sculpt OS from Linux):
   one that leaves no room for the machine's restore logs warns (open
   question 13; stick-config.md, "Room on the partition").
   `stick::stick_write` is what the backup tool calls: the whole file; else
-  the whole file once the machine's older copies are removed (open
+  the whole file once only the machine's `system.prev.json` is removed
+  (open question 44); else once both older copies are removed (open
   questions 19 and 24); else one without its layout (`layout_left_out`
   says why), so the stick still finds the backup, beside the older
   copies, else once they are removed; else nothing, the older copies

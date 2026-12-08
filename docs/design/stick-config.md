@@ -875,7 +875,7 @@ that's there but different means "repartitioned or reformatted since writing".
    `system.prev.json` (with its `.sha256`), rename `.new` into place, write the
    new `.sha256`, fsync the directory.  bko-holt's `write_steps` gives these
    steps for each answer of `stick_write` (below), in order (holt-json.md's
-   open question 24).
+   open questions 24 and 44).  Some answers remove older copies first.
 3. Unmount, mount again read-only, check the sha256, unmount.
 
 ### Room on the partition
@@ -914,12 +914,19 @@ len, room)` in bko-holt's `src/stick.rs` (holt-json.md's open question
   `stick_write(marker, system, len, room)` (holt-json.md's open question
   16, approved 2026-11-26), `system` the machine's system.json as it
   wrote it into the backup and `len` its size as printed.  The answer is
-  one of three.  It tries, in order (holt-json.md's open question 24,
-  approved 2026-12-07): the whole file beside the machine's older copies,
-  the whole file once they are gone, `body` beside them, `body` once they
-  are gone, then nothing.
+  one of three.  It tries, in order (holt-json.md's open questions 24
+  and 44, approved 2026-12-07 and 2026-12-08): the whole file beside the
+  machine's older copies, the whole file once only its
+  `system.prev.json` is gone, the whole file once both are gone, `body`
+  beside them, `body` once they are gone, then nothing.
   - `Whole`: `room_check` took the file.  Write it as "How it writes"
-    says, and say its warnings.  With `remove_old` (holt-json.md's open
+    says, and say its warnings.  With `remove_prev` (holt-json.md's open
+    question 44, approved 2026-12-08): it fits only once the machine's
+    `system.prev.json` is gone, and the machine has both copies.  Remove
+    `system.prev.json` and its `.sha256` first, fsync the directory, then
+    write the whole file as above while the old `system.json` stands: it
+    becomes `system.prev.json` as usual.  Say `text`.  Not for `body`:
+    it is a few KiB.  With `remove_old` (holt-json.md's open
     questions 19 and 24, approved 2026-11-26 and 2026-12-07): it fits
     only once the machine's older copies are gone (`body` may fit beside
     them; the layout comes first).  Remove them first, as for
@@ -950,7 +957,8 @@ len, room)` in bko-holt's `src/stick.rs` (holt-json.md's open question
     then unmount.
   Without `remove_old`, the old `system.json` stands until the new file
   is written and fsynced: a write cut off before then leaves the stick
-  as it was.  Only the two renames and the small `.sha256` come after,
+  choosing it (with `remove_prev`, the old `system.prev.json` is already
+  gone).  Only the two renames and the small `.sha256` come after,
   when the stick can choose no copy for the machine.  With `remove_old`,
   it can choose none from the removal until the new `.sha256` is
   written, the whole write of the new file included; if the power goes
@@ -1168,10 +1176,11 @@ feature means the stick can't import the pool at all.
 - What the stick holds after a refused write is built as far as it can be
   before the backup tool: `stick.rs`'s `stick_write` and `without_layout`
   (the decision and the layout-less copy, with their words, in the order
-  of open questions 19 and 24: the whole file beside the older copies,
-  the whole file once they are gone, `body` beside them, `body` once
-  they are gone, then nothing), `write_steps` (the steps the backup tool
-  takes for each answer, in order), `stick --copy`'s words for a
+  of open questions 19, 24 and 44: the whole file beside the older
+  copies, the whole file once only `system.prev.json` is gone, the whole
+  file once both are gone, `body` beside them, `body` once they are
+  gone, then nothing), `write_steps` (the steps the backup tool takes
+  for each answer, in order), `stick --copy`'s words for a
   `layout_left_out`, each `stick --json` row's `layout` (open question
   18), and bko-rescue's words for a system.json with no layout: on
   Machine before the password, and on Disks, each with the advice for its

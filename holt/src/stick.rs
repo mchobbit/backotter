@@ -1826,24 +1826,30 @@ pub fn room_check(
 pub const LAYOUT_LEFT_OUT_KEY: &str = "layout_left_out";
 
 /// What the backup tool writes to the stick for one machine (holt-json.md's
-/// open questions 16, 19 and 24), in `stick_write`'s order: the whole
-/// system.json beside the machine's older copies; the whole file once they
-/// are gone; else one without its layout (beside them, else once they are
-/// gone), so the stick still finds the backup and never plans onto an
-/// older layout; else nothing, the older copies removed.  `write_steps`
-/// gives each answer's steps.
+/// open questions 16, 19, 24 and 44), in `stick_write`'s order: the whole
+/// system.json beside the machine's older copies; the whole file once only
+/// its `system.prev.json` is gone; the whole file once both are gone; else
+/// one without its layout (beside them, else once they are gone), so the
+/// stick still finds the backup and never plans onto an older layout; else
+/// nothing, the older copies removed.  `write_steps` gives each answer's
+/// steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StickWrite {
     /// The whole system.json, as "How it writes" does it.  WARNINGS
     /// (`stick_room_short`) are said, as the schema warnings are.  With
-    /// `REMOVE_OLD` (holt-json.md's open questions 19 and 24), it fits only
-    /// once the machine's older copies are gone (BODY may fit beside them):
-    /// the tool removes them first, as for `WithoutLayout`'s `remove_old`,
-    /// then writes the whole file (nothing becomes system.prev.json), and
-    /// says TEXT.  TEXT is empty without it.
+    /// `REMOVE_PREV` (holt-json.md's open question 44), it fits only once
+    /// the machine's `system.prev.json` is gone: the tool removes it and
+    /// its `.sha256` first, then writes the whole file while the old
+    /// system.json stands, which becomes system.prev.json as usual.  With
+    /// `REMOVE_OLD` (open questions 19 and 24), it fits only once both
+    /// older copies are gone (BODY may fit beside them): the tool removes
+    /// them first, as for `WithoutLayout`'s `remove_old`, then writes the
+    /// whole file (nothing becomes system.prev.json).  Never both.  With
+    /// either, the tool says TEXT; TEXT is empty without them.
     Whole {
         warnings: Vec<StickWarning>,
         remove_old: bool,
+        remove_prev: bool,
         text: String,
     },
     /// BODY, written in its place as "How it writes" does it (and its
@@ -1890,17 +1896,18 @@ pub fn without_layout(system: &Value, code: &str, bytes: u64) -> Value {
 }
 
 /// The whole write-time decision for one machine (holt-json.md's open
-/// questions 13, 16, 19 and 24), for the backup tool before step 2 of "How
-/// it writes": SYSTEM is the machine's system.json (the one it wrote into
-/// the backup), LEN the size of its bytes as the tool prints them, M the
-/// stick's marker, R its config partition.  It tries, in order: the whole
-/// file beside the machine's older copies; the whole file once they are
-/// gone (`remove_old`), which keeps the layout on the stick; SYSTEM
-/// `without_layout` (BODY, printed as `Value::pretty` prints it) beside
-/// them; BODY once they are gone; else nothing, and the older copies go.
-/// Only the first and third leave the old system.json in place until the
-/// new file is written (`write_steps`): the second takes that risk to keep
-/// the layout (restore fidelity first).  A refusal is never a failed
+/// questions 13, 16, 19, 24 and 44), for the backup tool before step 2 of
+/// "How it writes": SYSTEM is the machine's system.json (the one it wrote
+/// into the backup), LEN the size of its bytes as the tool prints them, M
+/// the stick's marker, R its config partition.  It tries, in order: the
+/// whole file beside the machine's older copies; the whole file once only
+/// its `system.prev.json` is gone (`remove_prev`, when it has both); the
+/// whole file once both are gone (`remove_old`), which keeps the layout on
+/// the stick; SYSTEM `without_layout` (BODY, printed as `Value::pretty`
+/// prints it) beside them; BODY once they are gone; else nothing, and the
+/// older copies go.  Only the first three leave the old system.json in
+/// place until the new file is written (`write_steps`): the third takes
+/// that risk to keep the layout (restore fidelity first).  A refusal is never a failed
 /// backup.  The schema warnings are the tool's to add: `schema_warnings`
 /// of SYSTEM for `Whole`, of BODY for `WithoutLayout` (it has no dump to
 /// check), none for `RemoveOld`.
@@ -1910,11 +1917,15 @@ pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite
             return StickWrite::Whole {
                 warnings,
                 remove_old: false,
+                remove_prev: false,
                 text: String::new(),
             };
         }
         Err(e) => e,
     };
+    if let Some(w) = whole_without_prev(m, len, r, &refused) {
+        return w;
+    }
     let copies = old_copies(r);
     let after = without_old(r);
     // Open question 24: the whole file once the older copies are gone
@@ -1929,6 +1940,7 @@ pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite
             return StickWrite::Whole {
                 warnings,
                 remove_old: true,
+                remove_prev: false,
                 text,
             };
         }
@@ -2001,12 +2013,40 @@ pub fn stick_write(m: &Marker, system: &Value, len: u64, r: &Room) -> StickWrite
     }
 }
 
+/// `stick_write`'s second answer (holt-json.md's open question 44): the
+/// whole file of LEN once only the machine's `system.prev.json` is gone,
+/// when R has both copies and that makes room.  The old system.json
+/// stands while the new one is written.  REFUSED is why it didn't fit
+/// beside both.
+fn whole_without_prev(
+    m: &Marker,
+    len: u64,
+    r: &Room,
+    refused: &StickRefusal,
+) -> Option<StickWrite> {
+    let warnings = room_check(m, len, &without_prev(r)?).ok()?;
+    let text = format!(
+        "{}. So this machine's oldest copy (system.prev.json) is removed from the stick first. Then the whole system.json is written, and the old one becomes system.prev.json: the stick keeps this machine's disk layout.",
+        refused.text
+    );
+    Some(StickWrite::Whole {
+        warnings,
+        remove_old: false,
+        remove_prev: true,
+        text,
+    })
+}
+
 /// One step of the backup tool's write of one machine's files to the
 /// stick's config partition (stick-config.md's "How it writes";
 /// holt-json.md's open question 24), in `write_steps`' order.  Each step
 /// is done before the next begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteStep {
+    /// Remove the machine's `system.prev.json` and its `.sha256`
+    /// (holt-json.md's open question 44).  Its `system.json` and that
+    /// file's `.sha256` stay.
+    RemovePrev,
     /// Remove the machine's `system.json`, `system.prev.json`, their
     /// `.sha256` files and a `system.json.new`.  The folder stays.
     RemoveOld,
@@ -2032,15 +2072,26 @@ pub enum WriteStep {
 }
 
 /// The steps the backup tool takes for W, in order (holt-json.md's open
-/// question 24).  Without `remove_old`, the old `system.json` stands until
-/// the new file is written and fsynced: a write cut off before that leaves
-/// the stick as it was, and only the two renames and the small `.sha256`
-/// come between.  With it, the older copies go first: a write cut off any
-/// time before `WriteSum` leaves no `system.json` the stick can choose,
-/// until the next backup writes one.
+/// questions 24 and 44).  Without `remove_old`, the old `system.json`
+/// stands until the new file is written and fsynced: a write cut off
+/// before that leaves the stick choosing it, and only the two renames and
+/// the small `.sha256` come between.  With `remove_prev`, only
+/// `system.prev.json` and its `.sha256` go first (and the folder is
+/// fsynced), then the same.  With `remove_old`, the older copies go first:
+/// a write cut off any time before `WriteSum` leaves no `system.json` the
+/// stick can choose, until the next backup writes one.
 pub fn write_steps(w: &StickWrite) -> &'static [WriteStep] {
-    use WriteStep::{NewInPlace, PrevAside, RemoveFolder, RemoveOld, SyncDir, WriteNew, WriteSum};
+    use WriteStep::{
+        NewInPlace, PrevAside, RemoveFolder, RemoveOld, RemovePrev, SyncDir, WriteNew, WriteSum,
+    };
     match w {
+        StickWrite::Whole {
+            remove_old: false,
+            remove_prev: true,
+            ..
+        } => &[
+            RemovePrev, SyncDir, WriteNew, PrevAside, NewInPlace, WriteSum, SyncDir,
+        ],
         StickWrite::Whole {
             remove_old: false, ..
         }
@@ -2066,6 +2117,24 @@ fn old_copies(r: &Room) -> Option<&'static str> {
         (false, true) => Some("this machine's older copy (system.prev.json) is"),
         (false, false) => None,
     }
+}
+
+/// The partition R once only the machine's `system.prev.json` and its
+/// `.sha256` are removed: their clusters free, `system.json` kept.  None
+/// unless it has both copies (with one, removing it is `without_old`).
+fn without_prev(r: &Room) -> Option<Room> {
+    let (Some(_), Some(p)) = (r.current, r.prev) else {
+        return None;
+    };
+    let cl = u128::from(r.cluster.max(1));
+    let freed = u128::from(p).div_ceil(cl) * cl + if r.prev_sum { cl } else { 0 };
+    let free = u64::try_from(u128::from(r.free) + freed).unwrap_or(u64::MAX);
+    Some(Room {
+        free,
+        prev: None,
+        prev_sum: false,
+        ..r.clone()
+    })
 }
 
 /// The partition R once the machine's older copies are removed: their
@@ -4113,6 +4182,7 @@ mod tests {
             StickWrite::Whole {
                 warnings: vec![],
                 remove_old: false,
+                remove_prev: false,
                 text: String::new()
             }
         );
@@ -4269,6 +4339,7 @@ mod tests {
         let StickWrite::Whole {
             warnings,
             remove_old,
+            remove_prev: false,
             text,
         } = w
         else {
@@ -4465,10 +4536,12 @@ mod tests {
 
     #[test]
     fn write_time_order() {
-        // holt-json.md's open question 24: the whole file beside the older
-        // copies, the whole file once they are gone, BODY beside them, BODY
-        // once they are gone, then nothing.
-        type Kind = (&'static str, bool);
+        // holt-json.md's open questions 24 and 44: the whole file beside the
+        // older copies, the whole file once only system.prev.json is gone,
+        // the whole file once both are gone, BODY beside them, BODY once
+        // they are gone, then nothing.  Kind's second half is what goes
+        // first: "keep" nothing, "prev" system.prev.json, "old" both.
+        type Kind = (&'static str, &'static str);
         const MIB: u64 = 1 << 20;
         let big =
             parse_marker(&marker(3).replace("\"sectors\": 32768", "\"sectors\": 524288")).unwrap();
@@ -4516,31 +4589,122 @@ mod tests {
             .is_ok(),
             "BODY would have fit beside it: the order is what chose"
         );
-        // The same with a system.prev.json of 10 MiB too.
+        // Open question 44's own case: the same with a system.prev.json of
+        // 10 MiB too.  Removing it alone frees 10 MiB + 4096 (its .sha256):
+        // 11 MiB + 4096 free takes the new file and its .sha256 while the
+        // old system.json stands.
+        let w = stick_write(
+            &big,
+            &sys,
+            10 * MIB,
+            &room(MIB, Some(10 * MIB), Some(10 * MIB)),
+        );
+        let StickWrite::Whole {
+            remove_old: false,
+            remove_prev: true,
+            warnings,
+            text,
+        } = &w
+        else {
+            panic!("{w:?}")
+        };
+        assert_eq!(
+            text,
+            "this machine's system.json needs 10.0 MiB while the stick still holds its two older copies, and the stick's config partition has 1.0 MiB free. So this machine's oldest copy (system.prev.json) is removed from the stick first. Then the whole system.json is written, and the old one becomes system.prev.json: the stick keeps this machine's disk layout."
+        );
+        assert_eq!(
+            warnings.iter().map(|w| w.code).collect::<Vec<_>>(),
+            ["stick_room_short"],
+            "the whole file's own write, in the room once the prev is gone"
+        );
+        assert_eq!(
+            write_steps(&w),
+            [
+                WriteStep::RemovePrev,
+                WriteStep::SyncDir,
+                WriteStep::WriteNew,
+                WriteStep::PrevAside,
+                WriteStep::NewInPlace,
+                WriteStep::WriteSum,
+                WriteStep::SyncDir
+            ]
+        );
+        // The edge: with none free, the prev's room and its .sha256's are
+        // exactly the new file's and its .sha256's.  A prev one cluster
+        // smaller takes both copies.
+        let edge = |prev: u64| room(0, Some(10 * MIB), Some(prev));
+        assert!(matches!(
+            stick_write(&big, &sys, 10 * MIB, &edge(10 * MIB)),
+            StickWrite::Whole {
+                remove_prev: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            stick_write(&big, &sys, 10 * MIB, &edge(10 * MIB - 4096)),
+            StickWrite::Whole {
+                remove_old: true,
+                remove_prev: false,
+                ..
+            }
+        ));
+        // Without its .sha256, the prev frees one cluster less.
         assert!(matches!(
             stick_write(
                 &big,
                 &sys,
                 10 * MIB,
-                &room(MIB, Some(10 * MIB), Some(10 * MIB))
+                &Room {
+                    prev_sum: false,
+                    ..edge(10 * MIB)
+                }
             ),
             StickWrite::Whole {
                 remove_old: true,
                 ..
             }
         ));
-        // Every answer over a grid of rooms is the first of the five that
+        // Not for BODY: room for BODY once only the prev is gone, but not
+        // beside both, removes both.
+        let body = without_layout(&sys, "stick_full", 20 * MIB).pretty().len() as u64;
+        let r = room(0, Some(MIB), Some(body));
+        let w = stick_write(&big, &sys, 20 * MIB, &r);
+        assert!(
+            room_check(&big, body, &without_prev(&r).unwrap()).is_ok(),
+            "BODY would fit once only the prev is gone"
+        );
+        assert!(
+            matches!(
+                w,
+                StickWrite::WithoutLayout {
+                    remove_old: true,
+                    ..
+                }
+            ),
+            "{w:?}"
+        );
+        // Every answer over a grid of rooms is the first of the six that
         // room_check takes.
         let kind = |w: &StickWrite| -> Kind {
             match w {
-                StickWrite::Whole { remove_old, .. } => ("whole", *remove_old),
-                StickWrite::WithoutLayout { remove_old, .. } => ("body", *remove_old),
-                StickWrite::RemoveOld { .. } => ("none", true),
+                StickWrite::Whole {
+                    remove_old: true, ..
+                } => ("whole", "old"),
+                StickWrite::Whole {
+                    remove_prev: true, ..
+                } => ("whole", "prev"),
+                StickWrite::Whole { .. } => ("whole", "keep"),
+                StickWrite::WithoutLayout {
+                    remove_old: true, ..
+                } => ("body", "old"),
+                StickWrite::WithoutLayout { .. } => ("body", "keep"),
+                StickWrite::RemoveOld { .. } => ("none", "old"),
             }
         };
         let sizes = [None, Some(1), Some(4096), Some(3 * MIB), Some(10 * MIB)];
         let mut seen = std::collections::BTreeMap::<Kind, u32>::new();
         let mut moved = 0;
+        let mut kept = 0;
         for len in [MIB, 3 * MIB, 10 * MIB, 20 * MIB, SYSTEM_MAX + 1] {
             for free in [
                 0,
@@ -4556,25 +4720,32 @@ mod tests {
                     for prev in sizes {
                         let r = room(free, current, prev);
                         let got = kind(&stick_write(&big, &sys, len, &r));
+                        let prev_gone = without_prev(&r);
                         let after = without_old(&r);
                         let fits = |n: u64, r: Option<&Room>| {
                             r.is_some_and(|r| room_check(&big, n, r).is_ok())
                         };
                         let want: Kind = match room_check(&big, len, &r) {
-                            Ok(_) => ("whole", false),
+                            Ok(_) => ("whole", "keep"),
                             Err(e) => {
                                 let body = without_layout(&sys, e.code, len).pretty().len() as u64;
-                                if fits(len, after.as_ref()) {
+                                if fits(len, prev_gone.as_ref()) {
+                                    // Removing both would have fit too.
+                                    if fits(len, after.as_ref()) {
+                                        kept += 1;
+                                    }
+                                    ("whole", "prev")
+                                } else if fits(len, after.as_ref()) {
                                     if fits(body, Some(&r)) {
                                         moved += 1;
                                     }
-                                    ("whole", true)
+                                    ("whole", "old")
                                 } else if fits(body, Some(&r)) {
-                                    ("body", false)
+                                    ("body", "keep")
                                 } else if fits(body, after.as_ref()) {
-                                    ("body", true)
+                                    ("body", "old")
                                 } else {
-                                    ("none", true)
+                                    ("none", "old")
                                 }
                             }
                         };
@@ -4584,18 +4755,22 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 5, "all five answers met: {seen:?}");
+        assert_eq!(seen.len(), 6, "all six answers met: {seen:?}");
         assert!(
             moved > 0,
             "cases where BODY beside them lost to the whole file"
+        );
+        assert!(
+            kept > 0 && kept == seen[&("whole", "prev")],
+            "removing only the prev always came before removing both"
         );
     }
 
     #[test]
     fn write_time_crash_safety() {
-        // holt-json.md's open question 24: only the answers that keep the
-        // older copies leave the old system.json in place until the new
-        // file is written.  Each step of write_steps is applied in turn to
+        // holt-json.md's open questions 24 and 44: only the answers that
+        // keep the old system.json (removing at most system.prev.json
+        // first) leave it in place until the new file is written.  Each step of write_steps is applied in turn to
         // the machine's folder, and the stick is read at each point a write
         // could be cut off (and half-way through writing system.json.new),
         // as bko-holt reads a stick.
@@ -4623,6 +4798,7 @@ mod tests {
         // without restore-logs/.
         let rooms = [
             (3 * MIB, room(250 * MIB, Some(MIB), Some(MIB))),
+            (10 * MIB, room(MIB, Some(10 * MIB), Some(10 * MIB))),
             (10 * MIB, room(MIB, Some(10 * MIB), None)),
             (20 * MIB, room(MIB, Some(5 * MIB), Some(5 * MIB))),
             (20 * MIB, room(4095, Some(5 * MIB), Some(5 * MIB))),
@@ -4639,23 +4815,34 @@ mod tests {
             .iter()
             .map(|(len, r)| stick_write(&big, &sys, *len, r))
             .collect();
-        let kinds: Vec<(&str, bool)> = answers
+        // The second half is what goes first, as in write_time_order.
+        let kinds: Vec<(&str, &str)> = answers
             .iter()
             .map(|w| match w {
-                StickWrite::Whole { remove_old, .. } => ("whole", *remove_old),
-                StickWrite::WithoutLayout { remove_old, .. } => ("body", *remove_old),
-                StickWrite::RemoveOld { .. } => ("none", true),
+                StickWrite::Whole {
+                    remove_old: true, ..
+                } => ("whole", "old"),
+                StickWrite::Whole {
+                    remove_prev: true, ..
+                } => ("whole", "prev"),
+                StickWrite::Whole { .. } => ("whole", "keep"),
+                StickWrite::WithoutLayout {
+                    remove_old: true, ..
+                } => ("body", "old"),
+                StickWrite::WithoutLayout { .. } => ("body", "keep"),
+                StickWrite::RemoveOld { .. } => ("none", "old"),
             })
             .collect();
         assert_eq!(
             kinds,
             [
-                ("whole", false),
-                ("whole", true),
-                ("body", false),
-                ("body", true),
-                ("none", true),
-                ("none", true)
+                ("whole", "keep"),
+                ("whole", "prev"),
+                ("whole", "old"),
+                ("body", "keep"),
+                ("body", "old"),
+                ("none", "old"),
+                ("none", "old")
             ]
         );
         // Small stand-ins for the old and new files: the steps don't
@@ -4682,6 +4869,11 @@ mod tests {
             Some(m)
         };
         let apply = |f: &mut Folder, step: WriteStep| match step {
+            WriteStep::RemovePrev => {
+                let m = f.as_mut().unwrap();
+                m.remove("system.prev.json");
+                m.remove("system.prev.json.sha256");
+            }
             WriteStep::RemoveOld => {
                 if let Some(m) = f {
                     for n in [
@@ -4781,7 +4973,14 @@ mod tests {
             };
             assert_eq!(at("start"), Some("lovelace-old"), "{kind:?}");
             match kind {
-                ("whole" | "body", false) => {
+                ("whole" | "body", "keep" | "prev") => {
+                    if kind.1 == "prev" {
+                        // Only the prev goes first: the old file stands.
+                        assert_eq!(at("after RemovePrev"), Some("lovelace-old"), "{kind:?}");
+                        let m = f.as_ref().unwrap();
+                        assert!(!m.values().any(|b| b == &prev), "the old prev is gone");
+                        assert!(!m.values().any(|b| b == &sum(&prev)), "and its .sha256");
+                    }
                     // The old file stands while the new one is written.
                     assert_eq!(at("during WriteNew"), Some("lovelace-old"), "{kind:?}");
                     assert_eq!(at("after WriteNew"), Some("lovelace-old"), "{kind:?}");
@@ -4797,8 +4996,13 @@ mod tests {
                     assert_eq!(gaps, ["after PrevAside", "after NewInPlace"], "{kind:?}");
                     let prevf = f.as_ref().unwrap();
                     assert_eq!(prevf["system.prev.json"], old, "the old one became prev");
+                    assert_eq!(
+                        prevf["system.prev.json.sha256"],
+                        sum(&old),
+                        "with its .sha256"
+                    );
                 }
-                ("whole" | "body", true) => {
+                ("whole" | "body", _) => {
                     // The older copies go first: no copy to choose while
                     // the new file is written.
                     assert_eq!(at("after RemoveOld"), None, "{kind:?}");

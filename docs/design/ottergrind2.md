@@ -1,14 +1,18 @@
 # Spec: OtterGrind2, a find-and-fix loop that grinds for obscure bugs
 
-Status: **APPROVED by the user 2026-12-08, rev 4**: after three adversarial
+Status: **rev 5, approved rev 4 + build corrections**. Rev 4 was
+APPROVED by the user 2026-12-08: after three adversarial
 reviews and the user's decisions of 2026-12-08 (no fork work; the fault
 guest is debian13-stack; `og2/<YYYYMMDD>` branches on Bigfoot; the `[bb]`
 checks kept; fork items handed off by a prompt the user pastes). The
 approval covers the decisions in §13 as recommended and what §12 lists
 under "Covered by the approval"; §14's open items are checks made during
-the build, none needing the user. Nothing built, no
-host touched (OtterGrind1 holds the farm); facts come from the tree and the
-controller's host facts; *unverified* ones get a check in OG2-1.
+the build, none needing the user. Rev 5 (2026-12-08) brings the text in
+line with what OG2-2, OG2-3 and OG2-4 built (the SIG text, the overlay's
+shims, the plant copies, the held Phase 2 files, ledger and rebalance
+rules); no policy changes. No host touched (OtterGrind1 holds the farm);
+facts come from the tree and the controller's host facts; *unverified*
+ones get a check in OG2-1.
 
 ## 0. Goal
 
@@ -148,31 +152,43 @@ before the first call (§10's guard).
 nightly)*. A target's body is a plain function in og2-targets: it
 unit-tests on stable and replays fixtures without nightly (§5.4). Fuzz
 builds keep debug assertions. json and layout run with `-max_len=1048576`
-(libFuzzer otherwise guesses from the seeds).
+(libFuzzer otherwise guesses from the seeds); their seeds over 1 MiB are
+dropped (libFuzzer would cut them). og2-targets is edition 2024.
 
 **Known panics.** libFuzzer ends a job at the first crash (§2.28), and D9's
 five KNOWN overflows are one bit flip away in common superblocks. Each
 target's init stacks a hook over libfuzzer-sys's: a panic matching a
 `known.tsv` row (file:line, message) unwinds, is caught by `catch_unwind`
 and counted in `JOB/known-hits.tsv` (first input kept); any other panic
-aborts. If the hooks cannot stack (OG2-4): `-fork=N -ignore_crashes=1`,
-crashes deduplicated by SIG. D9 still asserts KNOWN, a changed message or
-frame is a new SIG, and §10's KNOWN row proves a hit does not end a job.
+aborts. If the hooks cannot stack, or cargo-fuzz builds with
+`panic=abort` (nothing to catch; OG2-1 checks it): `OG2_FORK=N`
+(og2-fuzz's `-fork=N -ignore_crashes=1`), crashes deduplicated by SIG.
+D9 still asserts KNOWN, a changed message or frame is a new SIG, and §10's
+KNOWN row proves a hit does not end a job. `probe` runs each input three
+times (MemSource, FileSource, FileSource claiming 2 TiB), so a KNOWN site
+an input reaches counts 3 hits.
 
 **Private parsers: an overlay, never a commit.** `testvm/og2/overlay/holt/
 fuzz_api.rs` wraps the `pub(crate)` parsers (§2.10), `overlay/rescue/`
-reaches `scan_tail`; og2-host copies them into its own copies (og2-wt,
-plant copies, the controller's build copy) and appends `#[doc(hidden)] pub
-mod fuzz_api; // OG2-OVERLAY` to the copy's lib.rs. Nothing committed
+reaches `scan_tail`; `overlay/apply.sh` copies them into og2's own
+copies (og2-wt, the controller's build copy; a plant copy keeps og2-wt's,
+§10) and appends the marked lines of `overlay/APPEND`: `#[doc(hidden)] pub
+mod fuzz_api; // OG2-OVERLAY` to each lib.rs, and a one-line `og2_*` shim
+in each module whose private fns fuzz_api needs (six: restore's
+`scan_tail`, keyboard's `dconf` and `cosmic`, qubes' `parse_all_status`,
+sys's `parse_df_pk`, rawlist's `Listing::parse`). Nothing committed
 changes, no holt cell re-keys (§2.5); preflight `--og2` and `og2 dispatch`
 refuse when `OG2-OVERLAY` or `OG2-PLANT` is in holt/ or rescue/. An overlay
 broken by a fix is HARNESS, fixed in the overlay.
 
 **Inventory.** `testvm/og2/inventory.tsv`: one row per parser of untrusted
 bytes or text in holt/src and rescue/src: its target, `d9`, or a `waiver`
-(FFI-bound readers in sys.rs, term/ffi.rs; `mdsb::main`). og2's self-test
-greps `fn (parse|decode|unpack|read_|from_json|scan_|scrub_)` over both and
-fails on a function the table lacks.
+(FFI-bound readers in sys.rs, term/ffi.rs; `mdsb::main`). The check lives
+in og2-targets (`og2-replay inventory`; `--draft` prints missing rows) and
+`og2 self-test` runs it after the unit tests: it greps `fn
+(parse|decode|unpack|read_|from_json|scan_|scrub_)` over both, less test
+code, and fails on a function the table lacks, a row the grep does not
+find, a map that is no target, a waiver without a note.
 
 **Targets, holt** (`testvm/og2/fuzz/holt`; `*` = through the overlay):
 
@@ -190,7 +206,7 @@ fails on a function the table lacks.
 | `jsonin` | `stick::parse_marker`, `luksheader::kept`/`check_file`, the snaplayout reader | fixtures stick*, snapshot-layout |
 | `secrets` | recovery key and word parsing (recovery.rs, bko-recovery-words); `redact::scrub_passwords`/`scrub_recovery_keys`: a secret planted in random text never survives | fixtures/recovery |
 | `squashfs`, `grubenv`, `softraid`, `atimes` | `tinyhat::parse_squashfs_super`, `snapcore::parse_grubenv`, `other::softraid::kdf_hint`, `load::atimesback::parse_record` | none (empty start) |
-| `text` | one target dispatching on the first byte: `mounts::parse_*`, `osrel::parse`, `other::{bsdlabel,dfly,geli,freebsd,labelled,softraid,illumos,haiku}` parsers, `blockdev::parse_udev`*, `rolog`, `xfslog`, report's zfs/btrfs parsers, `load::target::parse_zpool_status`, `efidedupe::parse_verbose`, `load::fatset::parse_*`, boot.rs parsers*, boot/packages.rs* (dpkg, apk, xbps, debconf), slackware*, abroot*, ostree*, transactional*, sysupdate*, steamos*, store*, qubes*, tinyhat, snapcore, zfs_be*, zfsbootmenu*, truenas* | real command output and config files from corpus dumps |
+| `text` | one target dispatching on the first byte: `mounts::parse_*`, `osrel::parse`, `other::{bsdlabel,dfly,geli,freebsd,labelled,softraid,illumos,haiku}` parsers, `blockdev::parse_udev`*, `rolog`, `xfslog`, report's zfs/btrfs parsers, `load::target::parse_zpool_status`, `efidedupe::parse_verbose`, `load::fatset::parse_*`, boot.rs parsers*, boot/packages.rs* (dpkg, apk, xbps, debconf), slackware*, abroot*, ostree*, transactional*, sysupdate*, steamos*, store*, qubes*, tinyhat, snapcore, zfs_be*, zfsbootmenu*, truenas*, tz*, arch*, keyboard* | real command output and config files from corpus dumps |
 | `layout` | `load::run` on a `Sys` over a fake tree with `FakeRunner` (load/mod.rs:894-897), plan and `--json` plan | the 108 corpus src.json |
 
 `layout` drives a JSON mutator over a corpus dump (boundary numbers, keys
@@ -201,8 +217,8 @@ keeps the five golden-plan invariants and the quoting invariant
 (golden_plans.rs:1-48, tests/common/invariants.rs, included by `#[path]`).
 
 **Targets, rescue** (`testvm/og2/fuzz/rescue`; its ≈17 entries grouped
-into 5 targets that dispatch on the first byte, like `text`: plan and
-stick, repo and restore, time, keys and term, text and secrets):
+into 5 targets that dispatch on the first byte, like `text`: `plan_stick`,
+`repo_restore`* (the overlay's), `time`, `keys_term`, `text_secrets`):
 `app::plan::read_plan`,
 `read_status`, `app::stick::read`, `app::repo::config_id`/`snapshots`,
 `app::restore::scan_tail`* /`read_lock`, `app::time::parse_rfc3339`/
@@ -442,22 +458,42 @@ janitor rows (OG2-2, Phase 2), above the general rules:
 ```
 /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
 /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
-/bkoscratch/og2/plant-*	leftover	hours=12	delete	-	*	og2 prove's throwaway copies
+/bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
 /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
 /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
 /bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
 {HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
 ```
 
-`fails` is BackShot2's today (janitor-rules.tsv:7-9, :65); OG2-2 adds og2's.
+`plant-*` is kind `cache`: the janitor refuses `delete` on any other kind.
+`fails` is BackShot2's today (janitor-rules.tsv:7-9, :65); og2's (an og2
+job dir's `verdict.json`: FAIL kept 14 days) is held as
+`testvm/og2/phase2/janitor-fails.diff`, applied with these rows in Phase 2
+(§18; `testvm/og2/phase2/README.md`).
 
 ### 5.2 Signatures and dedup
 
-A finding's signature `SIG` is a 16-hex sha256 of:
+A finding's signature `SIG` is the first 16 hex of the sha256 of a
+canonical text: the kind (`crash`, `oracle`, `fault`, `guest`, `layout`,
+`weak-test`, `ub`), then its inputs below in that order, one a line (UTF-8,
+`\n` between, none at the end; a missing input an empty line; a list one
+line an item: frames top first, layout's ops sorted); a fork SIG adds
+`fork`, the tool and its version. Crash: `crash\nCLASS\nMSG\nF1\nF2\nF3`;
+oracle: `oracle\nID\nPATH\nCLASS\nMODULE`. MSG: `0x` numbers and digit
+runs not inside a word become `N` (`u64`, `sha256`, `x86_64` stay), blanks
+collapsed, at most 300 bytes. PATH: every digit run `N`. A frame is
+`FILE::FN`, FILE from the repo root (`holt/src/...`; a crate-relative
+`src/...` gets its crate's dir, so S1's and S5's runs of one panic agree),
+FN the function's last name (no generics, hash or closure); with no stack,
+the panic's file (`FILE::?`). One definition: og2lib/sig.py computes every
+kind, og2-targets' sig.rs the crash and oracle kinds it parses from fuzz
+logs; `testvm/og2/sig-golden.tsv`'s vectors (normalizing, frames, logs,
+SIGs) are checked by both sides' tests, and a SIG og2-replay prints must
+equal og2lib's.
 
 | Kind | Signature inputs |
 |---|---|
-| crash (panic, abort, ASan, OOM, timeout) | class (panic/oom/timeout/asan-KIND), the panic message with numbers and addresses replaced by `N`, the top 3 frames inside our crates (`file::fn`, no line numbers). Not the source or target: S1 and S5 hitting one panic share a SIG; the sources are recorded on it |
+| crash (panic, abort, ASan, OOM, timeout) | class (panic/abort/stack-overflow/oom/timeout/leak/asan-KIND), the panic message with numbers and addresses replaced by `N`, the top 3 frames inside our crates (`file::fn`, no line numbers). Not the source or target: S1 and S5 hitting one panic share a SIG; the sources are recorded on it |
 | oracle (round trip, differential, invariant) | property or oracle id, the first differing field's path pattern (indices replaced), the value class (empty, max, negative, non-UTF-8, ...), the module the oracle names |
 | fault | fault kind, program (bko-holt `dump`/`load`, or a tool), operation, outcome class (`silent-wrong`, `repo-broken`, `uncoded-failure`, `rerestore-differs`), the error class or code, the first differing entry's kind and fsmeta kind |
 | guest/tree | OS, fs, tool direction, fsmeta kind, entry kind (file, dir, link, fifo, dev), attribute name or namespace (`user.*`, `system.posix_acl_access`, an NFSv4 flag), value class |
@@ -465,7 +501,7 @@ A finding's signature `SIG` is a 16-hex sha256 of:
 | weak-test | file, function, mutation operator |
 | UB/race | tool, report kind, top 3 own frames |
 
-A fork SIG adds the tool and version; once written up it is
+A fork SIG, once written up, is
 `fork-reported` in `known.tsv` (counted, replayed, not re-filed). A known
 SIG is counted, not reported; an open SIG seen again adds a count and an
 example. A fixed SIG seen again replays its minimized case on the head:
@@ -540,10 +576,16 @@ gate:selftest, and a fuzz job has no stable cell for t2's key. A sidecar
 CLI, as BackShot2, needs one FAMILIES line (__init__.py:40, §2.7).
 
 **Recommendation: the sidecar** (decision 4). og2 writes one `og2` row per
-source and target per cycle (`og2:SOURCE/TARGET`; PASS: budget ran, nothing
-new; FAIL: a new signature, a fork SIG included; HARNESS: the job broke)
-into the controller's `MAC_ROOT/ledger/mac.jsonl` (t2lib/__init__.py:256)
-by t2's ledger writer, only from the workflow or a named `og2 grind`. Key
+source and target per cycle (`og2:SOURCE/TARGET`; FAIL: a SIG new to the
+store this cycle, a fork SIG included, also when a job broke too; else
+HARNESS: a job ended HARNESS, or FAIL with no new SIG; else PASS: the
+budget ran, nothing new; no row when every job was STOPPED, nor for a
+plant job) into the controller's `MAC_ROOT/ledger/mac.jsonl`
+(t2lib/__init__.py:256) by t2's ledger writer, only from the workflow or a
+named `og2 grind`. Until Phase 2 puts `og2` in FAMILIES t2 refuses the
+family: og2 validates the rows as if it were there, holds them in
+`OG2_ROOT/runs/RUN/ledger-held.jsonl`, and `og2 ledger-flush RUN` writes
+them after (a second flush adds nothing). Key
 inputs: `harness` (og2lib, og2-host, targets, overlay), `bin` (holt code
 digest, the round's tool versions), `host` (toolchains). Test2 stays the
 net, started first; in-tree tests reach it by `gate:holt` (§2.30), the rest
@@ -554,7 +596,9 @@ by `og2 replay` (§5.4), after the first run also by OG2-16's layers.
 fix and weak-test commits are batched. The FAMILIES line and og2's
 self-test re-key gate:selftest only. og2 never edits `cmp-run.sh`,
 `fsmeta.py`, `judge.py`, `hosts.json`, `stic/limits.json`, bs2lib or
-`testvm/compare/*`, and `layers.json` only in OG2-16; an oracle that needs
+`testvm/compare/*`, and adds gate layers to `layers.json` only in OG2-16
+(gate:selftest's harness lines for og2's tests and og2lib go in with Phase
+2's FAMILIES commit, both held in `testvm/og2/phase2/`); an oracle that needs
 a change there gets its own commit naming the cells it makes due, or a user
 item. With no fork change, `bin` moves only with holt or a new round.
 
@@ -591,7 +635,10 @@ Farm-wide: 4 slots with the net live, 32 idle (≈30 after packing). Test2
 wins with the tools as they are. Small hosts get no grind while the net is
 live (t2's small class budgets their whole 9 GiB disk and 12.1 GiB pool,
 hosts.json notes). The net starts first: `og2 dispatch --after-net 20m`
-waits until each t2 run has its first host job (or 20 min). Walls are at
+waits until each t2 run has its first host job (or 20 min): a run has one
+when its run dir holds a `cells-HOST.json` (t2 writes them as the hosts'
+jobs start), the nearest signal the tree gives; the smoke checks it against
+the hosts' cmp-run.sh lines. Walls are at
 most 60 min; when the net goes live mid-window, dispatch refills only the
 narrow lane, so a t2 reservation waits at most `BACKFILL_MAX` (30 min) plus
 one wall (§2.24), and waiting grind jobs leave by their
@@ -608,7 +655,8 @@ og2-targets and cargo-mutants, holt via holt-warm's pin;
 on each finding. Go (go1.26.10 on every build host, §2.18) only
 cross-builds og2-plant on one build host; no cgo, no `-race`. No fork is
 built. holt and rescue keep `[dependencies]` and `[dev-dependencies]` empty
-(a dev-dependency breaks `cargo test --offline`); og2-targets has none. The
+(a dev-dependency breaks `cargo test --offline`); og2-targets has none
+(edition 2024, rust-version 1.85). The
 fuzz workspace (libfuzzer-sys only) is never in holt's or rescue's build,
 `stick/` or `make-img.sh`, never shipped; the overlay goes to copies only.
 
@@ -637,8 +685,14 @@ The user approves the list; then one host at a time, no t2 run live on it:
    not written (size, mtime).
 5. Ports 3600-3619 unused on every grind host (`ss -ltn`); a HOSTS.md line.
 
-`testvm/og2/host-check` (read-only) prints these, `sudo -n true` and
-`/mnt/bko-ram` size per host; a host gets only the sources it passed.
+`testvm/og2/host-check` (read-only on the hosts) prints these, `sudo -n
+true` and `/mnt/bko-ram` size per host, and writes each host's result to
+`~/backotter-work/og2/host-check/HOST.json` as `{t, ok, fails}`, which
+preflight `--og2` reads (not older than 7 days); a host gets only the
+sources it passed. OG2-1 also checks whether cargo-fuzz builds with
+`panic=abort` (then known panics need `OG2_FORK=N`, §4.1) and
+`fuzz_mutator!`'s signature in the vendored libfuzzer-sys (the layout
+wrapper's).
 
 ## 8. The loop
 
@@ -656,7 +710,7 @@ matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2).
 | Piece | Change |
 |---|---|
 | `testvm/ottergrind/ottergrind2.js` | a copy of ottergrind1.js's skeleton with the phases below and OG2's args; shared helpers stay duplicated (no edit to ottergrind1.js while OG1 may run). `FORK_FIXES = false` hard-wired, with no arg; the `ON_MAIN` grants of `vm-store publish` and new guests dropped. Its RULES say, on either branch: "No fork commits on either controller. A t2 row or og2 finding whose cause is in restic-bko or rustic-bko is Classify kind `user-fork` → `og2 fork-item`. No new guests, no vm-store publish." (§15 tests it) |
-| `testvm/ottergrind/preflight` | `--og2` (Phase 2): og2's controller dirs, `host-check` results not older than 7 days, no `OG2-PLANT` or `OG2-OVERLAY` in holt/ or rescue/ |
+| `testvm/ottergrind/preflight` | `--og2` (Phase 2) runs OG2-3's `testvm/og2/preflight-og2` (also `og2 preflight`): og2's controller dirs, `host-check` results not older than 7 days, no `OG2-PLANT` or `OG2-OVERLAY` in holt/ or rescue/ (nor og2-wt), the plants' and overlay's markers, no stray `*.wrap`. The preflight edit is held as `testvm/og2/phase2/preflight-og2.diff`, applied with Phase 2; OG2-12 only calls it |
 | `testvm/og2/og2` | `dispatch`, `status`, `stop`, `collect`, `dedup`, `regress`, `replay`, `fork-item`, `fork-prompt`, `check-weak`, `prove`, `grind`, `merge-findings`, `self-test`; host job classes `fuzz`, `prop`, `guest`, `fault`, `faultguest`, `rescuer`, `layout`, `san`, `mutants`, `minimize`, `replay`, `build` |
 | CLS, FIX schemas | CLS adds kinds `weak-test`, `output-change`, `known`, `regressed`, `unminimized`, `user-fork` (any restic-bko or rustic-bko finding, og2's or a t2 row's), and `sig`, `source`; FIX adds `regress_test` (the failing test written first) and `sig` |
 
@@ -700,9 +754,13 @@ Planning figure: the net live 6 of 10 hours, 6 × 4 + 4 × 30 = 144 (§7.1:
 | replay and minimize | 14 | 10 % | §5.3, §5.4; VM replay 4 of it (2 guest-hours) |
 | **Total** | **144** | 100 % | `[bb]` 26 (18 %) |
 
-Rebalance (on): a source with nothing new for 3 cycles gives half its
-share to the one with the most new SIGs, never below 25 % of its own;
-`[bb]` only give; the VM replay sub-budget never gives.
+Rebalance (on), per budget item (og2lib/budgets.py): the rows above
+split where their rules differ: S1 52, S2 12 and S2bb 6, S3bb 10, S4a 16
+and S4bbb 10, S5 14, S6 10, replay and minimize RM 10 and its VM
+sub-budget RMvm 4. An item with no new SIG (dedup's `new`) in each of its
+last 3 cycles gives half its share, never going below 25 % of its base,
+to the item with the most new SIGs in the last cycle (a tie: the earlier
+row); `[bb]` items only give; RM and RMvm never receive; RMvm never gives.
 
 **Reservations.** fuzz `0.5 2.5`; property and host fault `3 2`; mutants
 `3 3` (2 slots); an S3 guest `2 4.5` and a fault guest `5 3` (2 slots
@@ -763,10 +821,17 @@ runs the real tool by its absolute path and then does the planted wrong
 thing (no PATH lookup, so it works under `sudo -n` and in guests). A
 wrapper never changes a fork, its tree or its binary (decision 3); it is
 how a `[bb]` harness proves itself. `NAME.json` holds `kind,
-harness, target, budget_slot_min, expect`. `og2 prove NAME` makes a
-throwaway copy in `/bkoscratch/og2/plant-NAME` (rsync of og2-wt), applies
-the overlay and the patch, builds with suffix `+og2plant` (a wrapper: no
-build, the job's `plant` field set), runs the harness with the plant's
+harness, target, budget_slot_min, expect` (harness: a budget item, `S1`,
+`S2bb`, ..., or a job class, `fuzz`, `prop`, ...). `og2 prove NAME` makes
+a throwaway copy in `/bkoscratch/og2/plant-NAME` of og2-wt, which is
+always overlaid: the copy keeps that overlay and gets the patch only, by
+`overlay/apply.sh --plant-only NAME COPY` (it refuses a copy without the
+overlay or with a plant, and a patch without the marker or outside holt/
+and rescue/); holt's and rescue's versions get the suffix `+og2plant` in
+the copy's Cargo.toml and every Cargo.lock, so a `--locked` build agrees
+and says it is a plant build (a wrapper: no copy, no build, the job's
+`plant` field set). Until Phase 2's janitor rows land, `og2 prove` runs
+only with `--host`, not `--local` on the controller. It runs the harness with the plant's
 budget, passes when a finding matches `expect`, records it in
 `~/backotter-work/og2/proofs.jsonl` (never the t2 ledger), deletes the copy.
 
@@ -787,9 +852,9 @@ not the round's. Each plant is dry-run in its build step before OG2-13.
 | S1 holt `probe` (differential) | FileSource `read_at` returns a short read at end of file without zero fill | Mem vs File result differs |
 | S1 KNOWN survival | the probe plant above, run with seeds that hit two KNOWN sites | the job runs its whole wall, `known-hits.tsv` counts both, the FileSource plant is still found |
 | S1 holt `layout`, S2 P3 | `shell_quote` leaves a `'` unescaped when the name ends with it | quoting invariant; `sh` prints a different string |
-| S1 holt `text` | `parse_mountinfo` reads the byte after a `\\` octal escape without a length check | panic |
+| S1 holt `text` | `mounts::unescape` (mounts.rs:7-28, reached by `parse_mountinfo`, :44) reads the byte after a `\\` octal escape without a length check | panic |
 | S1 holt overlay | `blockdev::parse_udev` (`pub(crate)`) reads the first byte of an `S:` value without checking it is there | panic (proves the overlay reaches `pub(crate)`) |
-| S1 holt `secrets` | `scrub_passwords` (redact/scrub.rs:56) skips a password that ends the text with no newline | a planted secret survives |
+| S1 holt `secrets` | `scrub_passwords`' bare-word branch (redact/scrub.rs:130-137) skips a password that ends the text with no newline | a planted secret survives |
 | S1 rescue | `Clean::text` passes ESC through when followed by `]` | rescue oracle (no ESC) |
 | S1 rescue overlay | `restore::scan_tail` (private) indexes one past the buffer when the tail has no newline | panic |
 | S2 P1 | the JSON printer writes U+007F unescaped and the parser rejects it | round trip |
@@ -877,7 +942,7 @@ hand-off (17; Open 2 closed). None of the rest needs the user:
 
 | # | Open | Recommend |
 |---|---|---|
-| 1 | Checked in the build: dm-flakey, dm-dust, dm-delay on debian13-stack, `snapshot=off` across a QMP quit, QEMU's temp file and the overlay allowance (OG2-1, a booted `--snapshot` run after OtterGrind1 frees the farm); how `dump` reports a read failure, the rescuer case time, whether ht1-bs2.sh takes a blkdebug target (OG2-7); the tools' exit codes (OG2-8); Chopin's miri (§2.16); TSan's value on holt's few threads (OG2-10); how noisy `weak-refusal` is | as written; a failed check drops its rows (a missing dm target its cases, no blkdebug: the zram target) and the report says so |
+| 1 | Checked in the build: dm-flakey, dm-dust, dm-delay on debian13-stack, `snapshot=off` across a QMP quit, QEMU's temp file and the overlay allowance (OG2-1, a booted `--snapshot` run after OtterGrind1 frees the farm); how `dump` reports a read failure, the rescuer case time, whether ht1-bs2.sh takes a blkdebug target (OG2-7); the tools' exit codes (OG2-8); whether cargo-fuzz builds with `panic=abort` and `fuzz_mutator!`'s signature (OG2-1, §7.3); `net_started`'s `cells-*.json` signal (OG2-14); Chopin's miri (§2.16); TSan's value on holt's few threads (OG2-10); how noisy `weak-refusal` is | as written; a failed check drops its rows (a missing dm target its cases, no blkdebug: the zram target) and the report says so |
 | 2 | The lanes under real load: the smoke's cmp-run.sh waits and wear-report.py `--mem` say whether the big hosts' narrow lanes cost t2 anything, the packing loss and how long the net is live (the 144 figure) | narrow lanes to 0 if a t2 cell waits; `lanes` and `budgets` set from the second smoke before OG2-15 |
 
 ## 15. Tests for og2 itself
@@ -906,10 +971,10 @@ code, CLAUDE.md:21-23). "Plant": §10's plant found within budget.
 
 | Step | Deliverable | Proof | Est. |
 |---|---|---|---|
-| **OG2-1** | §7.3 installs, the one fetch, the fault-guest check (debian13-stack booted `--snapshot` via console-boot.py: dm modules, `dmsetup targets`, mdadm, lvm, python3, a `snapshot=off` scratch disk across a QMP quit, QEMU's temp file and the measured overlay allowance), ports (user-approved, after OG1); `testvm/og2/host-check`; HOSTS.md lines | host-check green per grind host; `cargo +nightly-2026-10-31 fuzz --version`, `cargo miri --version` on Chopin and Cinqcent; an offline build of the fuzz workspace on one host; the pinned vm-store object unchanged | 1 d |
-| **OG2-2** | og2 skeleton: CLI, og2lib (jobs, lanes, dispatcher over pick-host and cmp-run.sh with stop files, og2-wt rsync and overlay, host runner, collect, findings store, signatures, dedup, fork-item writer, ledger rows), self-tests; FAMILIES line and janitor rows written, committed in Phase 2 | §15 unit tests; `og2 dispatch --dry` plans a cycle under both lane states; dedup plant (two inputs, one SIG) | 3 d |
-| **OG2-3** | plant framework: `og2 prove` on copies, patch and wrapper plants, its own store, the job JSON's absolute tool paths and their sha256 check (§4), plant, wrapper and overlay guards in og2 and preflight `--og2`, proofs.jsonl | a test plant of each kind found and cleaned up, a wrapper one run under `sudo -n`; a leaked `OG2-PLANT` or `OG2-OVERLAY`, a `.wrap` path or a non-round sha256 in a non-plant job, is refused; a plant SIG never reaches findings.jsonl or a fork item | 2 d |
-| **OG2-4** | S1: og2-targets and the fuzz workspace: 20 holt and 5 rescue targets, the holt and rescue overlays, inventory.tsv and its check, seeds from d9/corpus/fixtures, Mem/File differential, layout target with invariants, the known-panic hook (or `-fork` fallback), crash signature parsing, `cmin`/`tmin` wrappers, known.tsv | plants: GPT entry size, JSON depth, FileSource short read, KNOWN survival, shell_quote, mountinfo, holt overlay, secrets, rescue ESC, rescue overlay | 3.5 d |
+| **OG2-1** | §7.3 installs, the one fetch, the fault-guest check (debian13-stack booted `--snapshot` via console-boot.py: dm modules, `dmsetup targets`, mdadm, lvm, python3, a `snapshot=off` scratch disk across a QMP quit, QEMU's temp file and the measured overlay allowance), ports (user-approved, after OG1); `testvm/og2/host-check`; HOSTS.md lines | host-check green per grind host; `cargo +nightly-2026-10-31 fuzz --version`, `cargo miri --version` on Chopin and Cinqcent; an offline build of the fuzz workspace on one host; the pinned vm-store object unchanged; host-check's `HOST.json` per host; cargo-fuzz's `panic=abort` and `fuzz_mutator!` checked (§7.3) | 1 d |
+| **OG2-2** | og2 skeleton: CLI, og2lib (jobs, lanes, dispatcher over pick-host and cmp-run.sh with stop files, og2-wt rsync and overlay, host runner, collect, findings store, signatures, dedup, fork-item writer, ledger rows), self-tests; the FAMILIES line with gate:selftest's og2 lines, the janitor rows and its `fails` diff written and held in `testvm/og2/phase2/`, committed in Phase 2 | §15 unit tests; `og2 dispatch --dry` plans a cycle under both lane states; dedup plant (two inputs, one SIG) | 3 d |
+| **OG2-3** | plant framework: `og2 prove` on copies, patch and wrapper plants, its own store, the job JSON's absolute tool paths and their sha256 check (§4), plant, wrapper and overlay guards in og2 and preflight `--og2` (`testvm/og2/preflight-og2`, and the preflight edit held as `phase2/preflight-og2.diff`), proofs.jsonl | a test plant of each kind found and cleaned up, a wrapper one run under `sudo -n`; a leaked `OG2-PLANT` or `OG2-OVERLAY`, a `.wrap` path or a non-round sha256 in a non-plant job, is refused; a plant SIG never reaches findings.jsonl or a fork item | 2 d |
+| **OG2-4** | S1: og2-targets and the fuzz workspace: 20 holt and 5 rescue targets, the holt and rescue overlays (`overlay/apply.sh`, `--plant-only`, `--guard`), inventory.tsv and its check (`og2-replay inventory`), seeds from d9/corpus/fixtures, Mem/File differential, layout target with invariants, the known-panic hook (or `-fork` fallback), crash signature parsing, `cmin`/`tmin` wrappers, known.tsv | plants: GPT entry size, JSON depth, FileSource short read, KNOWN survival, shell_quote, mountinfo, holt overlay, secrets, rescue ESC, rescue overlay | 3.5 d |
 | **OG2-5** | S2: property targets P1-P5, host properties P6-P7 (files only, no root), tree generator and the `[bb]` P8/P9 parity runner on loop images | plants: §10's S2 rows but P7 md/LVM (OG2-7) | 3 d |
 | **OG2-6** | S3 `[bb]`: `og2-guest-rt.sh`, port claims, `og2-plant` per OS, per-OS capability tables and listing oracles | plants: FreeBSD extattr, omnios ACL, Linux ACL wrappers (one per listing oracle) | 3 d |
 | **OG2-7** | S4a: faults.py's dm and guest parts; `og2-fault-guest` (debian13-stack `--snapshot`, pinned object, console-boot.py, binaries copied in, scratch disks, dm tables, fail-only stack cases, resyncs on scratch arrays, the `du`+fd+`df` watch, cleanup), the dump oracle, P7's md/LVM, S4a's plain bko-holt build; `og2-loadkill` (power cut, archiver kill, damaged repo, failing target by blkdebug or zram) with judge and fsmeta; the rescuer case time measured | plants: EIO zero-fill, md `raid_disks`, LVM extent size, restore marked done early, any-exit-is-success, failed mkfs ignored; a forced overlay past D ends the guest by QMP `quit`; no dm device, og2 QEMU or scratch disk left after 100 jobs | 5 d |
@@ -917,7 +982,7 @@ code, CLAUDE.md:21-23). "Plant": §10's plant found within budget.
 | **OG2-9** | S5: tier 0 over bs2's built sources, plan-only runs of the other dumps, rule-breaking edit set, tier 1 on Alpine sources, og2 cases and shrink through bs2lib | plants: unaligned start, ext4 `-b` dropped, fit by under 1 MiB | 1.5 d |
 | **OG2-10** | S6: TSan and Miri runners for holt, report parsers into findings, cargo-mutants slices and shards (mutants counted per slice), `check-weak`, mutants-skip.tsv | plants: lzma `get_unchecked`, racy counter, luksfetch weak test, weak-commit | 2 d |
 | **OG2-11** | `og2 regress` per finding kind (§5.4), `og2 replay` per kind with its per-window VM sub-budget and the freeze's, `og2 fork-item` (self-contained dirs, t2-row items) and `og2 fork-prompt` (§5.5), minimize and replay host jobs, the fixer hand-off files | on two plant findings in plant copies: the written test fails with the plant and passes without; a wrapper plant's fork item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each milestone-1 kind once (fuzz fixture, holt and rescue tests, fault-guest and rescuer cases, fork case); OG2-6, 9 and 10 prove their own kinds' replay | 2.5 d |
-| **OG2-12** | `ottergrind2.js` (lanes, smoke mode, OG2 RULES with fork fixes, publish and guests off, t2 fork rows to `user-fork`, the `og2/` branch flow), `docs/ottergrind2.md` (with §12 and §8.8), preflight `--og2`, CLS/FIX schema changes | dry workflow run on a fake world, on both branch settings; `node --check`; preflight self-test | 2.5 d |
+| **OG2-12** | `ottergrind2.js` (lanes, smoke mode, OG2 RULES with fork fixes, publish and guests off, t2 fork rows to `user-fork`, the `og2/` branch flow), `docs/ottergrind2.md` (with §12 and §8.8), calls to OG2-3's preflight `--og2`, CLS/FIX schema changes | dry workflow run on a fake world, on both branch settings; `node --check`; preflight self-test | 2.5 d |
 | **OG2-13** | every plant proven on the farm, results in proofs.jsonl and NOTES | every row of §10 found within budget | 1 d (+≈16 farm h) |
 | **OG2-14** | smoke runs (§17): one after milestone 1, one after milestone 2 | §17's exit criteria | 1 d (+2 × 6 farm h) |
 | **OG2-15** | first multi-day OtterGrind2 and its REPORT.md | the report's verdict | 1 d (+3 farm days) |
@@ -958,7 +1023,7 @@ Exit criteria, all of them:
 | Phase | What |
 |---|---|
 | 1 Build, no farm | now, while OtterGrind1 holds it: the code of OG2-2..12; og2-targets tested on stable; fuzz wrappers written, not compiled. No ssh, t2, install or fetch. Files OtterGrind1 syncs and uses (t2lib FAMILIES, preflight, janitor-rules.tsv) wait for Phase 2. Commits (CLAUDE.md:8-16): on the Mac, `main`; on Bigfoot, one `og2/<YYYYMMDD>` branch for the whole build, cut from `origin/main`, merged from it at each work session (clean merges only), pushed after each commit (decision 8), merged back by the Mac; each run (OG2-13..15) cuts a new dated branch once the Mac has merged the build branch |
-| 2 Prepare | after OtterGrind1 releases the claim, user's OK: OG2-1 with the fault-guest check; the FAMILIES, preflight and janitor commits. They are on `main` (merged by the Mac) before any sync of main reaches hosts holding og2 dirs, else `janitor` finds those /bkoscratch dirs unclassified |
+| 2 Prepare | after OtterGrind1 releases the claim, user's OK: OG2-1 with the fault-guest check; the FAMILIES (with gate:selftest's og2 lines), preflight and janitor commits, as held in `testvm/og2/phase2/` (its README.md), then `og2 ledger-flush` for held rows. They are on `main` (merged by the Mac) before any sync of main reaches hosts holding og2 dirs, else `janitor` finds those /bkoscratch dirs unclassified |
 | 3 Prove, smoke | OG2-13 and OG2-14, milestone 1 first; a failed criterion is fixed and the smoke rerun |
 | 4 Grind | OG2-15 on the controller of decision 8; then OG2-16 |
 

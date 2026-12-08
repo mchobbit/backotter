@@ -1900,6 +1900,36 @@ EOF
                 END { exit !f }'; then
             pacman -Rdd --noconfirm plasma-x11-session || exit 1
         fi
+        # The downloads in RAM when the cache's file system hasn't room for
+        # them beside what the upgrade unpacks: pacman keeps every package
+        # it fetched until the transaction ends, and the cache is usually on
+        # the file system it unpacks to.  omarchy's 14 GiB btrfs root (3.3
+        # GiB free, 4 GiB of it the hibernation swapfile) took 2026-12-08's
+        # 2.6 GiB download and had 0.8 GiB left for a 0.55 GiB net upgrade,
+        # which copy-on-write unpacking outgrew: "could not extract
+        # /usr/bin/qemu-x86_64-static (Write failed)", both attempts at the
+        # same package (GuestTest2 t2v-20261208T0611-2f86, czerny).  So when
+        # the downloads (pacman -Sup's sizes) would leave the cache's file
+        # system under 2 GiB free, and the guest has RAM for them with 1.5
+        # GiB to spare (spec.json gives omarchy 6 GiB), they go to a tmpfs
+        # of their own, gone at the reboot; else the cache stays where it is
+        # and a warning says the upgrade may run out of room.
+        pkgcache=
+        dl=$(pacman -Sup --noconfirm --print-format '%s' 2>/dev/null | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { printf "%d", s / 1024 }')
+        cache=$(pacman-conf CacheDir 2>/dev/null | awk 'NR == 1')
+        cache=${cache%/}
+        cache=${cache:-/var/cache/pacman/pkg}
+        room=$(df -Pk "$cache" 2>/dev/null | awk 'NR == 2 { print $4 }')
+        avail=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)
+        if [ "${dl:-0}" -gt 0 ] && [ -n "$room" ] && [ $((room - dl)) -lt 2097152 ]; then
+            if [ -n "$avail" ] && [ $((avail - dl)) -ge 1572864 ]; then
+                pkgcache=/run/bko-pkgcache
+                mkdir -p $pkgcache && mount -t tmpfs -o size=$((dl + dl / 10 + 262144))k,mode=0755 bko-pkgcache $pkgcache || exit 1
+                step "pacman's downloads ($((dl / 1024)) MiB) in a tmpfs at $pkgcache: $cache's file system has $((room / 1024)) MiB free"
+            else
+                say "warning: pacman's downloads ($((dl / 1024)) MiB) would leave $cache's file system $(((room - dl) / 1024)) MiB free, and $((${avail:-0} / 1024)) MiB of RAM can't hold them: the upgrade may run out of room"
+            fi
+        fi
         # TRIM while pacman unpacks: vm-update's overlay (vm-run --ram
         # --discard, in the host's RAM disk) keeps every block the guest
         # writes until a TRIM hands it back, and trim.sh's comes only after
@@ -1916,8 +1946,10 @@ EOF
             ( while sleep 30 && kill -0 $$ 2>/dev/null; do fstrim -a >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
             trimmer=$!
         fi
-        { [ -z "$up" ] || fetched pacman -S --noconfirm --needed $up; } && fetched pacman -Su --noconfirm || exit 1
+        { [ -z "$up" ] || fetched pacman -S --noconfirm --needed ${pkgcache:+--cachedir=$pkgcache} $up; } &&
+            fetched pacman -Su --noconfirm ${pkgcache:+--cachedir=$pkgcache} || exit 1
         [ -z "$trimmer" ] || { kill $trimmer; wait $trimmer; } 2>/dev/null
+        [ -z "$pkgcache" ] || umount $pkgcache || exit 1
         # A new grub: install it again where the old one was (read above),
         # and its grub.cfg.
         grub_now=$(grubv)

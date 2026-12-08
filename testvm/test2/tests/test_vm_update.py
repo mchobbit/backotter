@@ -459,7 +459,8 @@ class TestInGuest(unittest.TestCase):
         self.assertIn("fetched $apt dist-upgrade", apt)
         pac = self.sections()["Linux.pacman"]
         self.assertIn("fetched pacman -Sy --noconfirm || exit 1", pac)
-        self.assertIn("fetched pacman -S --noconfirm --needed $up; } && fetched pacman -Su --noconfirm", pac)
+        self.assertIn("fetched pacman -S --noconfirm --needed ${pkgcache:+--cachedir=$pkgcache} $up; } &&\n"
+                      "            fetched pacman -Su --noconfirm ${pkgcache:+--cachedir=$pkgcache} || exit 1", pac)
 
     def test_xbps_downloads_are_tried_again(self):
         """xbps-install that failed at a download (void-zbm, t2v-20261119T0157-c8c7: Input/output
@@ -1894,9 +1895,79 @@ esac
         r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
         self.assertEqual((r.returncode, "fell-through" in r.stdout.splitlines()), (rc, rc == 0), r.stdout + r.stderr)
         self.assertEqual(r.stderr, "")
-        return (d / "calls").read_text().splitlines()
+        # (less the downloads' sizing, -Sup: test_big_downloads_go_to_a_tmpfs_when_the_cache_has_no_room's)
+        return [c for c in (d / "calls").read_text().splitlines() if not c.startswith("-Sup ")]
 
     X11 = "-Qq plasma-x11-session"
+
+    def run_cache(self, sizes, room_kib, avail_kib):
+        """Linux.pacman from the downloads' sizing to the upgrade's end, under a stub pacman whose
+        -Sup prints SIZES (bytes; None: it fails), a df whose cache file system has ROOM_KIB free
+        and a meminfo with AVAIL_KIB available; mkdir, mount and umount only log.  (calls, stdout)."""
+        d = Path(tempfile.mkdtemp(prefix="t2-pkgcache-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        sup = "exit 1" if sizes is None else "".join(f"echo {s}; " for s in sizes) + "exit 0"
+        stubs = {"pacman": f'echo "pacman $*" >>{d}/calls\n'
+                           f'case $1 in -Sup) echo ":: Replace foo with extra/bar? [Y/n]"; {sup} ;; esac\n',
+                 "pacman-conf": "echo /var/cache/pacman/pkg/\n",
+                 "df": f'echo "df $*" >>{d}/calls\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                       f'echo "/dev/mapper/root 14661632 10703220 {room_kib} 76% /"\n'}
+        for name in ("mkdir", "mount", "umount"):
+            stubs[name] = f'echo "{name} $*" >>{d}/calls\n'
+        for name, body in stubs.items():
+            (d / "bin" / name).write_text("#!/bin/sh\n" + body)
+            (d / "bin" / name).chmod(0o755)
+        os.symlink(shutil.which("awk"), d / "bin" / "awk")
+        (d / "meminfo").write_text(f"MemTotal:        6000000 kB\nMemAvailable:    {avail_kib} kB\n")
+        sec = self.sections()["Linux.pacman"]
+        start = sec.index("        pkgcache=\n")
+        end = sec.index("\n", sec.index('[ -z "$pkgcache" ] || umount', start)) + 1
+        code = ('up=\nfetched() { "$@"; }\nhas() { return 1; }\nsay() { echo "in-guest: $*"; }\n'
+                'step() { echo "in-guest: step: $*"; }\n' + textwrap.dedent(sec[start:end]).replace("/proc/meminfo", str(d / "meminfo"))
+                + "echo fell-through\n")
+        r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout + r.stderr)
+        self.assertIn("fell-through", r.stdout.splitlines())
+        return (d / "calls").read_text().splitlines(), r.stdout
+
+    def test_big_downloads_go_to_a_tmpfs_when_the_cache_has_no_room(self):
+        """pacman keeps what it fetched until the transaction ends, on the file system it unpacks
+        to: omarchy's 14 GiB btrfs (3487852 KiB free) took 2026-12-08's 2607.30 MiB download and
+        then failed, "could not extract /usr/bin/qemu-x86_64-static (Write failed)", both attempts
+        (GuestTest2 t2v-20261208T0611-2f86, czerny).  Downloads that would leave under 2 GiB free
+        go to a tmpfs when RAM holds them with 1.5 GiB to spare; else they stay, with a warning."""
+        sup = "pacman -Sup --noconfirm --print-format %s"
+        df = "df -Pk /var/cache/pacman/pkg"
+        dl = 2733951795   # 2607.30 MiB, in two packages below
+        calls, out = self.run_cache([dl - 1000000, 1000000], 3487852, 5500000)
+        kib = dl // 1024
+        self.assertEqual(calls, [sup, df, "mkdir -p /run/bko-pkgcache",
+                                 f"mount -t tmpfs -o size={kib + kib // 10 + 262144}k,mode=0755 bko-pkgcache /run/bko-pkgcache",
+                                 "pacman -Su --noconfirm --cachedir=/run/bko-pkgcache", "umount /run/bko-pkgcache"])
+        self.assertIn("in-guest: step: pacman's downloads (2607 MiB) in a tmpfs at /run/bko-pkgcache: "
+                      "/var/cache/pacman/pkg's file system has 3406 MiB free", out.splitlines())
+        # Room enough (2 GiB left after them): the cache stays.
+        calls, out = self.run_cache([dl], 3487852 + 2 * 1048576, 5500000)
+        self.assertEqual(calls, [sup, df, "pacman -Su --noconfirm"])
+        self.assertNotIn("in-guest:", out)
+        # No RAM for them (1.5 GiB left after them, less 1 KiB): a warning, and the cache stays.
+        calls, out = self.run_cache([dl], 3487852, kib + 1572863)
+        self.assertEqual(calls, [sup, df, "pacman -Su --noconfirm"])
+        self.assertIn("in-guest: warning: pacman's downloads (2607 MiB) would leave /var/cache/pacman/pkg's file system "
+                      "798 MiB free, and 4143 MiB of RAM can't hold them: the upgrade may run out of room", out.splitlines())
+        # Nothing to download, or -Sup failed: no sizing at all.
+        for sizes in ([], None):
+            with self.subTest(sizes=sizes):
+                calls, out = self.run_cache(sizes, 1024, 5500000)
+                self.assertEqual(calls, [sup, df, "pacman -Su --noconfirm"])
+                self.assertNotIn("in-guest:", out)
+        # The known-lines sweep drops the step line, never the warning.
+        pats = json.loads((REPO / "testvm/test2/guest/known-lines.json").read_text())["pacman"]
+        step = "in-guest: step: pacman's downloads (N MiB) in a tmpfs at /run/bko-pkgcache: /var/cache/pacman/pkg's file system has N MiB free"
+        self.assertTrue(any(re.search(p, step) for p in pats))
+        self.assertFalse(any(re.search(p, "in-guest: warning: pacman's downloads (N MiB) would leave /var/cache/pacman/pkg's "
+                                          "file system N MiB free, and N MiB of RAM can't hold them") for p in pats))
 
     def test_only_newer_keyrings_are_installed(self):
         """pacman -S of a keyring the repositories have older downgrades it, --needed or not

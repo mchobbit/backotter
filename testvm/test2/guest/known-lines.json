@@ -174,7 +174,8 @@
   "^(Warning: os-prober will not be executed to detect other bootable partitions\\.|Systems on them will not be added to the GRUB boot configuration\\.|Check GRUB_DISABLE_OS_PROBER documentation entry\\.)$",
   "^error: failed retrieving file '[^'/ ]+' from [A-Za-z0-9.-]+ : Operation too slow\\. Less than N bytes/sec transferred the last N seconds$",
   "^in-guest: a download failed: pacman again in N s \\(N of N\\): ",
-  "^(\\S+ login: )?\\[STOPPD\\] \\S+$"
+  "^(\\S+ login: )?\\[STOPPD\\] \\S+$",
+  "^in-guest: step: pacman's downloads \\(N MiB\\) in a tmpfs at /run/bko-pkgcache: /\\S*'s file system has N MiB free$"
  ],
  "zypper": [
   "^Retrieving: (?!.*[Ee]rror)",

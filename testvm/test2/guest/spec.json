@@ -1840,6 +1840,8 @@
   "omarchy": {
    "kind": "ssh",
    "plat": "linux",
+   "memory": 6144,
+   "notes": "memory 6144 (make-omarchy.sh installs it with 2048): room in RAM for a big update's downloads, which in-guest.sh's Linux.pacman puts in a tmpfs when they would leave the 14 GiB btrfs root under 2 GiB free (2026-12-08: 2.6 GiB downloaded, 3.3 GiB free, 'could not extract ... (Write failed)' in both attempts, GuestTest2 t2v-20261208T0611-2f86 on czerny), so M is 7",
    "harness": [
     "testvm/make-omarchy.sh",
     "testvm/omarchy/**",

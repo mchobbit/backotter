@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""farm-claim: an advisory claim on the whole BackOtter test farm, so that only
+one controller (a Mac, a Linux box, one Claude account or another) runs a
+farm-wide loop such as OtterGrind1 at a time (docs/ottergrind1.md, "Two
+controllers").
+
+    farm-claim take    --owner LABEL [--purpose TEXT] [--hours H] [--force]
+    farm-claim refresh --owner LABEL [--hours H]
+    farm-claim release --owner LABEL [--force]
+    farm-claim check   [--owner LABEL]    exit 0: free, expired or ours; 2: another owner's,
+                                          or claim.json is broken.  Without an owner
+                                          (and no FARM_CLAIM_OWNER): ours = taken by
+                                          this machine, any label (sync-hosts.sh)
+    farm-claim show                       the claim as it stands
+    (every command: [--json] [--quiet])
+
+The claim is one JSON file on Chopin, /bkoscratch/test2/farm-claim/claim.json:
+owner, machine, user, purpose, started, refreshed, expires (UTC, Chopin's
+clock, so every controller reads the same time).  /bkoscratch/test2 is t2's
+HOST_ROOT: it exists on every farm host, it is on the host's own disk, it is
+written by the farm user m, and neither sync-hosts.sh (which writes only
+~/backotter-work/testvm and stick) nor a controller's own state touches it;
+testvm/janitor-rules.tsv keeps it.  Chopin, because it is the fleet host
+every OtterGrind1 names and already the one that holds vm-update's fleet lock.
+
+take:    makes the claim; refused (exit 2) while another owner's claim is
+         unexpired.  Taking your own live claim again refreshes it (idempotent).
+refresh: moves `expires` to now + H hours; refused when the claim is not yours.
+         An expired claim of yours is taken again (if nobody took it meanwhile).
+         Exit 0 therefore means "the claim is ours now": it is the gate the
+         OtterGrind1 script uses before sync-hosts.sh and t2 runs (`check`
+         also exits 0 when the claim is free, so it is no proof of holding it).
+release: removes your claim; nothing to release is exit 0; another owner's is
+         refused.
+--force: take or release over another owner's claim.  Only for the user,
+         never in an unattended run; the history records it.
+
+Every change is done on Chopin under flock(2) on farm-claim/.lock (held for
+the few milliseconds of one ssh call), written to a temporary file and
+renamed, and appended to farm-claim/history.log.
+
+The claim is advisory: t2 and the hosts do not read it.  The OtterGrind1
+script and testvm/ottergrind/preflight check it before a run, and
+testvm/sync-hosts.sh refuses to sync while it is another owner's.
+
+Owner: --owner, else FARM_CLAIM_OWNER.  A short stable label per controller,
+such as mac-main or linux-og (the account and machine, no secrets).
+Identity is the label AND this machine's claim id: a random id made once in
+~/.config/backotter/farm-claim-id (FARM_CLAIM_ID overrides it; tests).  A
+claim is "ours" only when both match, so two machines that use the same label
+by mistake do not both pass: the second is refused (exit 2, "label in use by
+another machine").  A claim written before ids existed matches on the label.
+Where:  FARM_CLAIM_HOST (default chopin: its ssh destination from
+testvm/hosts.json), FARM_CLAIM_SSH (an ssh destination that wins, e.g. an
+alias from ~/.ssh/config), FARM_CLAIM_DIR (default /bkoscratch/test2/farm-claim).
+FARM_CLAIM_HOST=local runs on this machine (tests).
+Exit: 0 done; 2 refused (another owner's claim, not yours, or a broken
+claim.json); 3 error (ssh failed, bad arguments).  Linux and macOS, Python
+3.8+, stdlib only.
+"""
+
+import argparse
+import getpass
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import uuid
+
+DEFAULT_DIR = "/bkoscratch/test2/farm-claim"
+DEFAULT_HOURS = 8.0
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15"]
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Runs on the claim host: python3 -I -B - REQUEST_JSON, this text on stdin.
+REMOTE = r'''
+import fcntl, json, os, sys, time
+req = json.loads(sys.argv[1])
+d = req["dir"]
+os.makedirs(d, exist_ok=True)
+fd = os.open(os.path.join(d, ".lock"), os.O_RDWR | os.O_CREAT, 0o664)
+fcntl.flock(fd, fcntl.LOCK_EX)
+path = os.path.join(d, "claim.json")
+now = int(time.time())
+iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+cur, bad = None, None
+try:
+    with open(path) as f:
+        cur = json.load(f)
+    if not isinstance(cur, dict):
+        bad, cur = "not an object", None
+except FileNotFoundError:
+    pass
+except ValueError as e:
+    bad = "unreadable claim.json: %s" % e
+exp = None
+if cur is not None:
+    try:
+        exp = int(cur.get("expires_epoch", 0))
+        if not isinstance(cur.get("owner"), str):
+            raise ValueError("owner is not a string")
+    except (TypeError, ValueError) as e:
+        bad = "bad field in claim.json: %s" % e
+live = bool(cur) and not bad and exp > now
+same_label = bool(cur) and not bad and cur.get("owner") == req["owner"]
+# Ours: the label and the machine's claim id (a claim without an id: the label alone).
+clash = same_label and bool(cur.get("machine_id")) and cur.get("machine_id") != req.get("machine_id")
+mine = same_label and not clash
+# check with no owner: any claim this machine took (its sessions share one checkout)
+this_machine = bool(cur) and not bad and bool(cur.get("machine_id")) and cur.get("machine_id") == req.get("machine_id")
+op, force = req["op"], req.get("force")
+out = {"now": iso(now), "claim": cur, "live": live, "mine": mine, "rc": 0, "said": ""}
+
+def hist(what, c):
+    with open(os.path.join(d, "history.log"), "a") as f:
+        f.write("%s %s by %s@%s: %s\n" % (iso(now), what, req["owner"], req.get("machine", "?"), json.dumps(c, sort_keys=True)))
+
+def write(c):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(c, f, indent=1, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def held():
+    h = "held by %s (%s) until %s: %s" % (cur.get("owner"), cur.get("machine"), cur.get("expires"), cur.get("purpose"))
+    if clash:
+        h += " [the label %s is in use by another machine (%s): each controller needs its own label]" % (
+            req["owner"], cur.get("machine"))
+    return h
+
+def claim(keep):
+    h = float(req.get("hours") or 8)
+    c = {"v": 1, "owner": req["owner"], "machine": req.get("machine"), "machine_id": req.get("machine_id"),
+         "user": req.get("user"),
+         "purpose": req.get("purpose") or (keep or {}).get("purpose") or "",
+         "started": (keep or {}).get("started") or iso(now),
+         "started_epoch": (keep or {}).get("started_epoch") or now,
+         "refreshed": iso(now), "hours": h,
+         "expires_epoch": now + int(h * 3600), "expires": iso(now + int(h * 3600))}
+    write(c)
+    return c
+
+if bad and op in ("take", "refresh", "release") and not force:
+    out.update(rc=2, said="claim.json is broken (%s); the user decides (--force)" % bad)
+elif op == "show":
+    out["said"] = ("claim.json is broken (%s)" % bad) if bad else (held() if live else ("expired: " + held()) if cur else "free")
+elif op == "check":
+    if bad:
+        out.update(rc=2, said="claim.json is broken (%s); the user decides (release --force)" % bad)
+    elif live and not (mine or (not req["owner"] and this_machine)):
+        out.update(rc=2, said=held())
+    else:
+        out["said"] = "free" if not live else "ours" if mine else "taken by this machine"
+elif op == "take":
+    if live and not mine and not force:
+        out.update(rc=2, said=held())
+    else:
+        c = claim(cur if (live and mine) else None)
+        hist("FORCED take over %s" % (cur or {}).get("owner") if (live and not mine) else ("refresh" if (live and mine) else "take"), c)
+        out.update(claim=c, live=True, mine=True, said="taken until %s" % c["expires"])
+elif op == "refresh":
+    if not mine:
+        out.update(rc=2, said=(held() if (live or clash) else "no claim of %s to refresh" % req["owner"]))
+    else:
+        c = claim(cur if live else None)
+        hist("refresh" if live else "retake", c)
+        out.update(claim=c, live=True, mine=True, said="refreshed until %s" % c["expires"])
+elif op == "release":
+    if cur is None and not bad:
+        out["said"] = "nothing to release"
+    elif mine or force or bad:
+        os.unlink(path)
+        hist("FORCED release" if (cur and not mine) else "release", cur)
+        out.update(claim=None, live=False, mine=False, said="released")
+    else:
+        out.update(rc=2, said="not yours: " + held())
+print(json.dumps(out, sort_keys=True))
+'''
+
+
+def claim_dest(host):
+    """The ssh destination of HOST: its testvm/hosts.json row's ssh, else m@HOST.local."""
+    try:
+        with open(os.path.join(HERE, "..", "hosts.json"), encoding="utf-8") as f:
+            for row in json.load(f).get("hosts", []):
+                if row.get("name") == host and row.get("ssh"):
+                    return row["ssh"]
+    except (OSError, ValueError):
+        pass
+    return host if "@" in host else "m@%s.local" % host
+
+
+def machine_id():
+    """This machine's claim id: FARM_CLAIM_ID, else ~/.config/backotter/farm-claim-id (made once)."""
+    v = os.environ.get("FARM_CLAIM_ID")
+    if v:
+        return v
+    p = os.path.join(os.path.expanduser("~"), ".config", "backotter", "farm-claim-id")
+    try:
+        with open(p, encoding="utf-8") as f:
+            v = f.read().strip()
+        if v:
+            return v
+    except OSError:
+        pass
+    v = uuid.uuid4().hex[:16]
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = "%s.tmp.%d" % (p, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(v + "\n")
+        os.replace(tmp, p)
+    except OSError as e:
+        print("farm-claim: cannot keep the machine id in %s: %s" % (p, e), file=sys.stderr)
+    return v
+
+
+class Parser(argparse.ArgumentParser):
+    """Bad arguments exit 3 (an error), never argparse's 2, which means "refused" here."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print("%s: error: %s" % (self.prog, message), file=sys.stderr)
+        sys.exit(3)
+
+
+def call(req, timeout=60):
+    host = os.environ.get("FARM_CLAIM_HOST") or "chopin"
+    if host == "local":
+        cmd = [sys.executable, "-I", "-B", "-", json.dumps(req)]
+    else:
+        dest = os.environ.get("FARM_CLAIM_SSH") or claim_dest(host)
+        cmd = ["ssh"] + SSH_OPTS + [dest, "python3 -I -B - " + shlex.quote(json.dumps(req))]
+    try:
+        p = subprocess.run(cmd, input=REMOTE.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timed out after %d s" % timeout
+    except OSError as e:
+        return None, str(e)
+    if p.returncode != 0:
+        return None, "rc %d: %s" % (p.returncode, p.stderr.decode("utf-8", "replace").strip()[-400:])
+    try:
+        return json.loads(p.stdout.decode("utf-8").strip().splitlines()[-1]), None
+    except (ValueError, IndexError):
+        return None, "unreadable answer: %r" % p.stdout[-200:]
+
+
+def main(argv=None):
+    ap = Parser(prog="farm-claim", description="An advisory claim on the BackOtter test farm (one JSON file on Chopin).")
+    ap.add_argument("op", choices=("take", "refresh", "release", "check", "show"))
+    ap.add_argument("--owner", default=os.environ.get("FARM_CLAIM_OWNER"), help="this controller's label (FARM_CLAIM_OWNER)")
+    ap.add_argument("--purpose", default="", help="what the claim is for (take)")
+    ap.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="lifetime from now (take, refresh; default %(default)s)")
+    ap.add_argument("--force", action="store_true", help="the user only: over another owner's claim")
+    ap.add_argument("--json", action="store_true", help="print the answer as JSON")
+    ap.add_argument("--quiet", action="store_true", help="print nothing; the exit code says it")
+    a = ap.parse_args(argv)
+    if a.op not in ("show", "check") and not a.owner:
+        print("farm-claim: --owner (or FARM_CLAIM_OWNER) is needed for %s" % a.op, file=sys.stderr)
+        return 3
+    if not (0 < a.hours <= 72):
+        print("farm-claim: --hours must be over 0 and at most 72", file=sys.stderr)
+        return 3
+    req = {"op": a.op, "owner": a.owner or "", "purpose": a.purpose, "hours": a.hours, "force": a.force,
+           "machine": socket.gethostname().split(".")[0], "machine_id": machine_id(), "user": getpass.getuser(),
+           "dir": os.environ.get("FARM_CLAIM_DIR") or DEFAULT_DIR}
+    out, err = call(req)
+    if out is None:
+        if not a.quiet:
+            print("farm-claim: %s failed: %s" % (a.op, err), file=sys.stderr)
+        return 3
+    if a.json:
+        print(json.dumps(out, indent=1, sort_keys=True))
+    elif not a.quiet:
+        print("farm-claim %s: %s (now %s)" % (a.op, out.get("said"), out.get("now")))
+    return int(out.get("rc", 3))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

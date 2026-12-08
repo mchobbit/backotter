@@ -25,6 +25,16 @@
 # images' names).  --dry-run lists what would change.  BKO_WORK_REMOTE names the
 # directory on the hosts instead (relative to the login's home, or absolute).
 #
+# The farm claim (testvm/ottergrind/farm-claim; CLAUDE.md "Two controllers"):
+# while another owner holds it, a real sync is refused (exit 1), since the
+# holder's runs need the hosts at its own head.  Ours: FARM_CLAIM_OWNER's on
+# this machine, or (FARM_CLAIM_OWNER unset) any claim this machine took, since
+# its sessions share one checkout.  If Chopin cannot be asked, it says so and syncs anyway (whoever
+# cannot reach Chopin cannot hold the claim either).  --dry-run does not ask.
+# SYNC_HOSTS_IGNORE_CLAIM=1 skips the check: for the user only, never in an
+# unattended run.  Always name the hosts: with none it also syncs bigfoot,
+# which a second controller must not reach.
+#
 # Needs: rsync (or macOS's openrsync) and ssh, here and on the hosts; bash
 # 3.2 will do.
 
@@ -70,6 +80,26 @@ stamp() {
 }
 dry=no
 for f in ${flags[@]+"${flags[@]}"}; do [[ $f == --dry-run ]] && dry=yes; done
+
+claim_ok() {  # the farm claim lets this machine sync: free, expired or ours
+    local fc=$repo/testvm/ottergrind/farm-claim out rc
+    if [[ ${SYNC_HOSTS_IGNORE_CLAIM:-} == 1 ]]; then
+        echo "sync-hosts: SYNC_HOSTS_IGNORE_CLAIM=1: the farm claim is not checked" >&2
+        return 0
+    fi
+    [[ -x $fc ]] || return 0
+    rc=0
+    out=$("$fc" check ${FARM_CLAIM_OWNER:+--owner "$FARM_CLAIM_OWNER"} 2>&1) || rc=$?
+    case $rc in
+        0) return 0 ;;
+        2) echo "sync-hosts: refused, the farm claim is not ours: $out" >&2
+           echo "sync-hosts: (FARM_CLAIM_OWNER=${FARM_CLAIM_OWNER:-unset}; the holder syncs; testvm/ottergrind/farm-claim show)" >&2
+           return 1 ;;
+        *) echo "sync-hosts: the farm claim could not be checked, syncing anyway: $out" >&2
+           return 0 ;;
+    esac
+}
+[[ $dry == yes ]] || claim_ok || exit 1
 
 failed=()
 for host in "${hosts[@]}"; do

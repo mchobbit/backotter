@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""merge-controller-state: bring another controller's t2 state into this one's,
+without losing anything either side accepted (docs/ottergrind1-setup.md, step 4).
+
+    testvm/ottergrind/merge-controller-state FROM [--into MAC_ROOT] [--dry-run] [--force]
+
+FROM is a copy of the other controller's t2 root (its ~/backotter-work/test2,
+or just its guest-baselines/ and ledger/mac.jsonl, e.g. rsynced into
+~/backotter-work/from-OTHER/test2).  MAC_ROOT defaults to T2_MAC_ROOT, else
+~/backotter-work/test2.
+
+  guest-baselines/GUEST.json  the union of both sides' accepted lines per guest
+              (t2 guest-lines --accept only ever adds lines, so the union is
+              right); the builder is the newer file's.  Written to a temporary
+              file and renamed.  A file the other side lacks is copied.
+  ledger/mac.jsonl  the other side's rows appended through t2's own ledger
+              writer (its lock; a row whose origin is already here is left
+              out), so nothing is ever overwritten.
+
+Refused (exit 2) while a t2 family lock in MAC_ROOT/runs is held here (a live
+run), unless --force.  Run it in both directions (each controller with a copy
+of the other's state) to bring both up to date.  Exit 0 done (or nothing to
+do), 2 refused, 3 error.  Linux and macOS, Python 3.10+, stdlib + t2lib.
+"""
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "test2"))
+
+
+def live_locks(mac):
+    """Names of MAC_ROOT/runs/.lock-* flock files someone holds now."""
+    held = []
+    for p in glob.glob(os.path.join(mac, "runs", ".lock-*")):
+        if p.endswith(".json") or os.path.isdir(p):
+            continue
+        try:
+            fd = os.open(p, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            held.append(os.path.basename(p))
+        finally:
+            os.close(fd)
+    return held
+
+
+def read_json(p):
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(p, obj):
+    tmp = "%s.tmp.%d" % (p, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, p)
+
+
+def merge_baselines(src_dir, dst_dir, dry):
+    """(copied, grown, lines added) over src_dir/*.json into dst_dir."""
+    copied = grown = added = 0
+    if not os.path.isdir(src_dir):
+        return copied, grown, added
+    os.makedirs(dst_dir, exist_ok=True)
+    for sp in sorted(glob.glob(os.path.join(src_dir, "*.json"))):
+        name = os.path.basename(sp)
+        dp = os.path.join(dst_dir, name)
+        s = read_json(sp)
+        if not os.path.exists(dp):
+            copied += 1
+            added += len(s.get("lines") or [])
+            if not dry:
+                write_json(dp, s)
+            continue
+        d = read_json(dp)
+        have = set(d.get("lines") or [])
+        new = set(s.get("lines") or []) - have
+        if not new:
+            continue
+        grown += 1
+        added += len(new)
+        if not dry:
+            newer = s if os.path.getmtime(sp) > os.path.getmtime(dp) else d
+            write_json(dp, {"v": d.get("v", 1), "guest": d.get("guest") or s.get("guest"),
+                            "builder": newer.get("builder"), "lines": sorted(have | new)})
+    return copied, grown, added
+
+
+def merge_ledger(src, dst, dry):
+    """(rows offered, rows appended) from SRC's mac.jsonl into DST's."""
+    from t2lib import ledger
+    if not os.path.isfile(src):
+        return 0, 0
+    rows = ledger.read(src).rows
+    if dry:
+        have = {r.get("origin") for r in ledger.read(dst).rows}
+        return len(rows), sum(1 for r in rows if r.get("origin") not in have)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    out = ledger.Ledger(dst).append_rows(rows) if rows else []
+    return len(rows), sum(1 for _, appended in out if appended)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="merge-controller-state", description=__doc__.split("\n")[0])
+    ap.add_argument("src", metavar="FROM", help="a copy of the other controller's t2 root")
+    ap.add_argument("--into", default=os.path.expanduser(os.environ.get("T2_MAC_ROOT") or "~/backotter-work/test2"))
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="even while a t2 run of this controller is live")
+    a = ap.parse_args(argv)
+    src, dst = os.path.abspath(os.path.expanduser(a.src)), os.path.abspath(os.path.expanduser(a.into))
+    if src == dst:
+        print("merge-controller-state: FROM and --into are the same directory", file=sys.stderr)
+        return 3
+    if not os.path.isdir(src):
+        print("merge-controller-state: %s is not a directory" % src, file=sys.stderr)
+        return 3
+    held = live_locks(dst)
+    if held and not a.force and not a.dry_run:
+        print("merge-controller-state: a t2 run is live here (%s); wait for it, or --force" % ", ".join(held), file=sys.stderr)
+        return 2
+    try:
+        c, g, n = merge_baselines(os.path.join(src, "guest-baselines"), os.path.join(dst, "guest-baselines"), a.dry_run)
+        offered, appended = merge_ledger(os.path.join(src, "ledger", "mac.jsonl"),
+                                         os.path.join(dst, "ledger", "mac.jsonl"), a.dry_run)
+    except Exception as e:   # noqa: BLE001  any failure is exit 3 with its reason
+        print("merge-controller-state: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+        return 3
+    print("%sguest-baselines: %d copied, %d grown, %d lines added; mac.jsonl: %d of %d rows appended"
+          % ("(dry run) " if a.dry_run else "", c, g, n, appended, offered))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -450,6 +450,22 @@ class HostRun(unittest.TestCase):
             self.assertEqual(hostrun.host_path(os.path.expanduser("~/backotter-work/x")), "~/backotter-work/x")
         self.assertEqual(hostrun.host_path("/bkoscratch/test2"), "/bkoscratch/test2")
 
+    def test_paths_linux_controller(self):
+        """A Linux controller whose home is not the hosts' /home/m sends ~, not its own home;
+        one whose home is /home/m (or a host itself) sends the path unchanged."""
+        from unittest import mock
+        from t2lib import hostrun
+        if os.geteuid() == 0:
+            self.skipTest("root keeps its paths")
+        with mock.patch.object(hostrun.sys, "platform", "linux"):
+            with mock.patch.object(hostrun.os.path, "expanduser", lambda p: "/home/alice" if p == "~" else p):
+                self.assertEqual(hostrun.host_path("/home/alice/backotter-work/x"), "~/backotter-work/x")
+                self.assertEqual(hostrun.host_path("/home/alice"), "~")
+                self.assertEqual(hostrun.host_path("/home/alicex/y"), "/home/alicex/y")
+                self.assertEqual(hostrun.host_path("/bkoscratch/test2"), "/bkoscratch/test2")
+            with mock.patch.object(hostrun.os.path, "expanduser", lambda p: "/home/m" if p == "~" else p):
+                self.assertEqual(hostrun.host_path("/home/m/backotter-work/x"), "/home/m/backotter-work/x")
+
 
 class Committed(unittest.TestCase):
     """U1.8: the committed rule."""

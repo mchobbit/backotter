@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""preflight: is this controller ready to run OtterGrind1 (or another farm-wide
+t2 loop) against the farm?  Checks only; it fixes, syncs and starts nothing.
+
+    testvm/ottergrind/preflight [--owner LABEL] [--branch B] [--hosts H,H,...]
+                                [--round R] [--no-fetch] [--allow-dirty]
+                                [--allow-ahead] [--no-forks] [--json]
+
+Prints one line per check, PASS, WARN or FAIL, and exits 1 when any check
+FAILs (0 otherwise; WARN does not fail).  docs/ottergrind1-setup.md says what
+to do about each.  Linux and macOS, Python 3.8+ (it checks for 3.10), stdlib.
+
+Checks:
+  git       this checkout is not a linked worktree, is clean, is on BRANCH
+            (default: the current branch), and is at REMOTE/BRANCH's tip
+            (after `git fetch`, unless --no-fetch); a branch not on the remote
+            yet must sit at REMOTE/main.  --allow-dirty and --allow-ahead turn
+            those two into WARN (the main Mac's shared checkout).  The
+            OtterGrind1 files (testvm/ottergrind/, docs/ottergrind1*.md,
+            CLAUDE.md) must be committed: a branch cut from origin/main
+            without them has no procedure.
+  tools     python3 >= 3.10, bash, git, ssh, rsync, tar, sha256sum or
+            shasum; jq, flock, timeout, xz as WARN (agents' one-liners and
+            some unit tests); the repo's t2 and testvm/ottergrind helpers.
+  work      BKO_WORK (default ~/backotter-work) writable; t2's controller
+            root (T2_MAC_ROOT, default BKO_WORK/test2): guest-baselines/*.json
+            and ledger/mac.jsonl (copied from the main Mac), holt-ref/ (WARN).
+  forks     BKO_GIT (default ~/git): restic, rustic, rustic_core clones on
+            branch backotter (GateTest2's fork layers), fetched (unless
+            --no-fetch): behind origin/backotter FAILs (pull first); ahead
+            WARNs (unpushed fork commits: another controller cannot have
+            them, so fork-keyed gate rows differ).  --no-forks: WARN.
+  notify    pushover.sh found, or T2_NOTIFY=0 / T2_PUSHOVER=none (WARN only).
+  ssh       every host of --hosts (default OtterGrind1's seven) answers ssh
+            BatchMode as its testvm/hosts.json ssh destination.  A host that
+            is down or not on the farm yet: leave it out of --hosts here and
+            of the workflow's hosts arg.
+  batch     no host has /bkoscratch/test2/batch-running.json (a live t2
+            batch of some controller holds whole pools; FAIL: ask the user).
+  bins      on each host: ~/backotter-work/{bko-bin,holt-bin} non-empty,
+            cmp-bin (WARN), and with --round R ~/backotter-work/roundR/bin.
+  sync      each host's ~/backotter-work/testvm/.backotter-commit against this
+            checkout's HEAD (WARN when it differs: the claim holder syncs).
+  claim     the farm claim (testvm/ottergrind/farm-claim) is free, expired or
+            --owner's (FARM_CLAIM_OWNER).
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+OG_HOSTS = "chopin,cinqcent,cage,czerny,choubox,copland,clementi"
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15"]
+results = []
+
+
+def report(status, name, detail):
+    results.append({"status": status, "check": name, "detail": detail})
+
+
+def sh(cmd, cwd=REPO, timeout=60):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", "replace").strip(), p.stderr.decode("utf-8", "replace").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out after %d s" % timeout
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def git(*args, cwd=REPO, timeout=60):
+    return sh(["git", "-C", cwd] + list(args), timeout=timeout)
+
+
+def check_git(a):
+    rc, gd, _ = git("rev-parse", "--absolute-git-dir")
+    rc2, cd, _ = git("rev-parse", "--git-common-dir")
+    if not rc2 and not os.path.isabs(cd):
+        cd = os.path.join(REPO, cd)
+    if rc or rc2:
+        report("FAIL", "git:repo", "%s is not a git checkout" % REPO)
+        return
+    if os.path.realpath(gd) != os.path.realpath(cd):
+        report("FAIL", "git:worktree", "%s is a linked worktree: sync-hosts.sh and the loop run from the main checkout" % REPO)
+    else:
+        report("PASS", "git:worktree", REPO)
+    _, branch, _ = git("rev-parse", "--abbrev-ref", "HEAD")
+    want = a.branch or branch
+    if branch != want:
+        report("FAIL", "git:branch", "on %s, expected %s" % (branch, want))
+    else:
+        report("PASS", "git:branch", branch)
+    _, dirty, _ = git("status", "--porcelain")
+    if dirty:
+        n = len(dirty.splitlines())
+        report("WARN" if a.allow_dirty else "FAIL", "git:clean",
+               "%d uncommitted path(s); first: %s" % (n, dirty.splitlines()[0].strip()))
+    else:
+        report("PASS", "git:clean", "nothing uncommitted")
+    if not a.no_fetch:
+        rc, _, err = git("fetch", "--quiet", a.remote, timeout=120)
+        if rc:
+            report("FAIL", "git:fetch", "git fetch %s: %s" % (a.remote, err[-200:]))
+            return
+    _, head, _ = git("rev-parse", "HEAD")
+    rc, tip, _ = git("rev-parse", "--verify", "--quiet", "%s/%s" % (a.remote, want))
+    base = "%s/%s" % (a.remote, want)
+    if rc:
+        rc, tip, _ = git("rev-parse", "--verify", "--quiet", "%s/main" % a.remote)
+        base = "%s/main (%s not on %s yet)" % (a.remote, want, a.remote)
+        if rc:
+            report("FAIL", "git:tip", "neither %s/%s nor %s/main exists" % (a.remote, want, a.remote))
+            return
+    if head == tip:
+        report("PASS", "git:tip", "HEAD %s = %s" % (head[:8], base))
+        return
+    _, ahead, _ = git("rev-list", "--count", "%s..HEAD" % tip)
+    _, behind, _ = git("rev-list", "--count", "HEAD..%s" % tip)
+    msg = "HEAD %s is %s ahead, %s behind %s" % (head[:8], ahead, behind, base)
+    if behind != "0":
+        report("FAIL", "git:tip", msg + " (pull first)")
+    else:
+        report("WARN" if a.allow_ahead else "FAIL", "git:tip", msg + " (unpushed commits)")
+
+
+OG_FILES = ("CLAUDE.md", "docs/ottergrind1.md", "docs/ottergrind1-setup.md", "testvm/ottergrind/ottergrind1.js",
+            "testvm/ottergrind/preflight", "testvm/ottergrind/farm-claim", "testvm/ottergrind/t2-wait.sh",
+            "testvm/ottergrind/t2-detached.py", "testvm/ottergrind/run-after.sh",
+            "testvm/ottergrind/merge-controller-state")
+
+
+def check_tracked(a):
+    missing = [f for f in OG_FILES if git("ls-files", "--error-unmatch", f)[0]]
+    if missing:
+        report("FAIL", "git:og-files", "not committed: %s (commit them on main and push before another controller clones)"
+               % ", ".join(missing))
+    else:
+        report("PASS", "git:og-files", "the OtterGrind1 files are committed")
+
+
+def check_tools(a):
+    v = sys.version_info
+    report("PASS" if v >= (3, 10) else "FAIL", "tool:python3", "%d.%d.%d (3.10 or newer wanted)" % v[:3])
+    for t in ("bash", "git", "ssh", "rsync", "tar"):
+        p = shutil.which(t)
+        report("PASS" if p else "FAIL", "tool:" + t, p or "not on PATH")
+    s = shutil.which("sha256sum") or shutil.which("shasum")
+    report("PASS" if s else "FAIL", "tool:sha256", s or "neither sha256sum nor shasum on PATH")
+    for t, why in (("jq", "agents' JSON one-liners (python3 -c works too)"),
+                   ("flock", "a few unit tests skip without it"),
+                   ("timeout", "a few unit tests skip without it (GNU coreutils)"),
+                   ("xz", "test_img_publish")):
+        p = shutil.which(t)
+        report("PASS" if p else "WARN", "tool:" + t, p or "not on PATH: " + why)
+    for rel in ("testvm/test2/t2", "testvm/sync-hosts.sh", "testvm/pick-host", "testvm/compare/wfwatch.sh",
+                "testvm/ottergrind/t2-wait.sh", "testvm/ottergrind/t2-detached.py",
+                "testvm/ottergrind/farm-claim", "testvm/ottergrind/ottergrind1.js"):
+        p = os.path.join(REPO, rel)
+        ok = os.path.isfile(p) and (rel.endswith(".js") or os.access(p, os.X_OK))
+        report("PASS" if ok else "FAIL", "repo:" + rel, "present" if ok else "missing or not executable")
+
+
+def check_work(a):
+    work = os.path.expanduser(os.environ.get("BKO_WORK") or "~/backotter-work")
+    if os.path.isdir(work) and os.access(work, os.W_OK):
+        report("PASS", "work:dir", work)
+    else:
+        report("FAIL", "work:dir", "%s missing or not writable (mkdir -p it)" % work)
+    mac = os.path.expanduser(os.environ.get("T2_MAC_ROOT") or os.path.join(work, "test2"))
+    gb = os.path.join(mac, "guest-baselines")
+    n = len([f for f in os.listdir(gb) if f.endswith(".json")]) if os.path.isdir(gb) else 0
+    report("PASS" if n else "FAIL", "work:guest-baselines",
+           "%d guest baselines in %s" % (n, gb) if n else "none in %s: copy them from the main Mac" % gb)
+    led = os.path.join(mac, "ledger", "mac.jsonl")
+    ok = os.path.isfile(led) and os.path.getsize(led) > 0
+    report("PASS" if ok else "FAIL", "work:ledger-mac", led if ok else "%s missing: copy it from the main Mac" % led)
+    href = os.path.join(mac, "holt-ref")
+    ok = os.path.isdir(href) and bool(os.listdir(href))
+    report("PASS" if ok else "WARN", "work:holt-ref", href if ok else "%s empty: cross builds show as due" % href)
+    other = [f for f in os.listdir(os.path.join(mac, "ledger")) if f.endswith(".jsonl") and f != "mac.jsonl"] \
+        if os.path.isdir(os.path.join(mac, "ledger")) else []
+    report("PASS" if other else "WARN", "work:ledger-mirrors",
+           "%d host ledgers mirrored" % len(other) if other else "no host ledgers yet: run `testvm/test2/t2 pull`")
+
+
+def check_forks(a):
+    gitroot = os.path.expanduser(os.environ.get("BKO_GIT") or "~/git")
+    bad = "WARN" if a.no_forks else "FAIL"
+    for name in ("restic", "rustic", "rustic_core"):
+        d = os.path.join(gitroot, name)
+        if not os.path.isdir(os.path.join(d, ".git")) and not os.path.isfile(os.path.join(d, ".git")):
+            report(bad, "fork:" + name, "%s is not a clone (GateTest2's fork layers need it)" % d)
+            continue
+        _, br, _ = git("rev-parse", "--abbrev-ref", "HEAD", cwd=d)
+        _, head, _ = git("rev-parse", "--short=8", "HEAD", cwd=d)
+        if br != "backotter":
+            report(bad, "fork:" + name, "%s is on %s, not backotter" % (d, br))
+            continue
+        if not a.no_fetch:
+            rc, _, err = git("fetch", "--quiet", "origin", "backotter", cwd=d, timeout=120)
+            if rc:
+                report("WARN", "fork:" + name, "%s: git fetch origin backotter failed: %s" % (d, err[-160:]))
+        rc, ab, _ = git("rev-list", "--left-right", "--count", "origin/backotter...HEAD", cwd=d)
+        try:
+            behind, ahead = (int(x) for x in ab.split())
+        except ValueError:
+            report("WARN", "fork:" + name, "%s backotter %s: no origin/backotter to compare with" % (d, head))
+            continue
+        msg = "%s backotter %s (vs origin/backotter: %d behind, %d ahead)" % (d, head, behind, ahead)
+        if behind:
+            report(bad, "fork:" + name, msg + ": pull first (GateTest2 builds from this clone)")
+        elif ahead:
+            report("WARN", "fork:" + name, msg + ": unpushed fork commits; another controller cannot have them,"
+                   " so fork-keyed gate rows differ (the user decides whether to push)")
+        else:
+            report("PASS", "fork:" + name, msg)
+
+
+def check_notify(a):
+    off = os.environ.get("T2_NOTIFY") == "0" or os.environ.get("T2_PUSHOVER") == "none"
+    p = shutil.which("pushover.sh") or next((f for f in ("/usr/local/bin/pushover.sh", "/opt/local/bin/pushover.sh")
+                                             if os.access(f, os.X_OK)), None)
+    if off:
+        report("PASS", "notify", "off (T2_NOTIFY=0 or T2_PUSHOVER=none)")
+    else:
+        report("PASS" if p else "WARN", "notify", p or "no pushover.sh: set T2_NOTIFY=0 (t2 prints one stderr line per run otherwise)")
+
+
+def host_rows():
+    with open(os.path.join(REPO, "testvm", "hosts.json"), encoding="utf-8") as f:
+        return {r["name"]: r for r in json.load(f).get("hosts", [])}
+
+
+PROBE = r'''
+cd "$HOME" 2>/dev/null || exit 9
+echo "stamp=$(cat backotter-work/testvm/.backotter-commit 2>/dev/null || echo none)"
+if [ -f /bkoscratch/test2/batch-running.json ]; then echo "batch=$(head -c 200 /bkoscratch/test2/batch-running.json | tr -d '\n')"; else echo "batch=none"; fi
+for d in bko-bin holt-bin cmp-bin %s; do
+  if [ -d "backotter-work/$d" ] && [ -n "$(ls -A "backotter-work/$d" 2>/dev/null)" ]; then echo "bin:$d=ok"; else echo "bin:$d=missing"; fi
+done
+'''
+
+
+def check_hosts(a):
+    try:
+        rows = host_rows()
+    except (OSError, ValueError) as e:
+        report("FAIL", "hosts.json", str(e))
+        return
+    _, head, _ = git("rev-parse", "--short=7", "HEAD")
+    names = [h for h in a.hosts.split(",") if h]
+    extra = ("round%s/bin" % a.round) if a.round else ""
+    probe = PROBE % extra
+    out = {}
+
+    def one(h):
+        try:
+            row = rows.get(h)
+            if not row or not row.get("enabled", True):
+                out[h] = ("nohost", "", "")
+                return
+            dest = row.get("ssh") or "m@%s.local" % h
+            out[h] = (dest,) + sh(["ssh"] + SSH_OPTS + [dest, probe], timeout=40)[0:2]
+        except Exception as e:   # one host's error is that host's FAIL, not every host's
+            out[h] = ("error", 1, "%s: %s" % (type(e).__name__, e))
+
+    ts = [threading.Thread(target=one, args=(h,)) for h in names]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    for h in names:
+        dest, rc, text = out.get(h, ("error", 1, "no result"))
+        if dest == "nohost":
+            report("FAIL", "ssh:" + h, "not an enabled host in testvm/hosts.json")
+            continue
+        if dest == "error":
+            report("FAIL", "ssh:" + h, "the check broke: %s" % text)
+            continue
+        if rc != 0:
+            report("FAIL", "ssh:" + h, "%s: ssh BatchMode failed (rc %s): key, agent, known_hosts or mDNS; "
+                   "a host that is down or not on the farm yet: leave it out (--hosts, the workflow's hosts arg)" % (dest, rc))
+            continue
+        report("PASS", "ssh:" + h, dest)
+        kv = dict(l.split("=", 1) for l in text.splitlines() if "=" in l)
+        b = kv.get("batch", "none")
+        report("PASS" if b == "none" else "FAIL", "batch:" + h,
+               "no t2 batch beacon" if b == "none" else
+               "a t2 batch beacon (some controller's batch is live, or one left it behind; ask the user): " + b[:160])
+        for d in ("bko-bin", "holt-bin", "cmp-bin") + ((extra,) if extra else ()):
+            got = kv.get("bin:" + d, "missing")
+            st = "PASS" if got == "ok" else ("WARN" if d == "cmp-bin" else "FAIL")
+            report(st, "bins:%s:%s" % (h, d), "~/backotter-work/%s %s" % (d, "present" if got == "ok" else "missing or empty"))
+        stamp = kv.get("stamp", "none")
+        if stamp == head:
+            report("PASS", "sync:" + h, "synced at %s" % stamp)
+        else:
+            report("WARN", "sync:" + h, "host tree at %s, checkout at %s: the farm-claim holder runs testvm/sync-hosts.sh"
+                   % (stamp, head))
+
+
+def check_claim(a):
+    cmd = [sys.executable, os.path.join(HERE, "farm-claim"), "check" if a.owner else "show", "--json"]
+    if a.owner:
+        cmd += ["--owner", a.owner]
+    rc, out, err = sh(cmd, timeout=90)
+    try:
+        j = json.loads(out)
+    except ValueError:
+        report("FAIL", "claim", "farm-claim failed (rc %s): %s" % (rc, err[-300:]))
+        return
+    if a.owner:
+        report("PASS" if rc == 0 else "FAIL", "claim", "%s (owner %s)" % (j.get("said"), a.owner))
+    else:
+        report("FAIL" if j.get("live") else "WARN", "claim",
+               "%s; no --owner/FARM_CLAIM_OWNER given, so it cannot be ours" % j.get("said"))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="preflight", description="Is this controller ready for OtterGrind1? Checks only.")
+    ap.add_argument("--owner", default=os.environ.get("FARM_CLAIM_OWNER"), help="this controller's farm-claim label")
+    ap.add_argument("--branch", help="the branch the run uses (default: the current one)")
+    ap.add_argument("--remote", default="origin")
+    ap.add_argument("--hosts", default=OG_HOSTS, help="comma-separated (default %(default)s)")
+    ap.add_argument("--round", help="the bin round the run uses, e.g. rel16 (checks ~/backotter-work/roundR/bin)")
+    ap.add_argument("--no-fetch", action="store_true")
+    ap.add_argument("--allow-dirty", action="store_true", help="uncommitted files are WARN, not FAIL")
+    ap.add_argument("--allow-ahead", action="store_true", help="unpushed commits are WARN, not FAIL")
+    ap.add_argument("--no-forks", action="store_true", help="missing fork clones are WARN, not FAIL")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    for f in (check_git, check_tracked, check_tools, check_work, check_forks, check_notify, check_hosts, check_claim):
+        try:
+            f(a)
+        except Exception as e:   # a check that breaks is a FAIL, never a crash
+            report("FAIL", f.__name__, "%s: %s" % (type(e).__name__, e))
+    if a.json:
+        print(json.dumps(results, indent=1))
+    else:
+        for r in results:
+            print("%-4s %-28s %s" % (r["status"], r["check"], r["detail"]))
+    fails = sum(r["status"] == "FAIL" for r in results)
+    warns = sum(r["status"] == "WARN" for r in results)
+    print("preflight: %s (%d FAIL, %d WARN, %d checks)" % ("FAIL" if fails else "PASS", fails, warns, len(results)),
+          file=sys.stderr if a.json else sys.stdout)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

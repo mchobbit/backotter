@@ -1,0 +1,142 @@
+# BackOtter: rules for Claude sessions
+
+These rules apply to every Claude account and every machine that works on this
+repo or drives the test farm. Named procedures are in docs/ (OtterGrind1:
+docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
+
+## Repo and git
+- The main machine is the user's Mac (farm-claim label `mac-main`). There,
+  work on `main` and commit there; do not create your own branches or
+  worktree branches. Any other machine, for any work, works on a branch and
+  never commits to `main` (see "Two controllers"); if you cannot tell which
+  machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
+  their branch `backotter` (main machine only).
+- Never push unless the user asks. Exception, once the user has agreed to the
+  branch flow: a second controller pushes its own `og1/<YYYYMMDD>` branch
+  (never `main`, never `--force`).
+- The checkout is shared with other sessions. Run `git status` first, stage only
+  your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
+  and never revert, stash, reset or commit another session's uncommitted work.
+  Commit under the lock: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; git commit ...; rmdir /tmp/bko-commit.lock`.
+- Source-code changes (bko-holt, the forks, scripts, test tools) are made by
+  High-effort subagents or workflow agents; reviews run at High too. Never use
+  max, xhigh or ultra effort.
+- Restore fidelity comes first. Whatever a restore writes must keep exactly what
+  the source had: mode, owner, SELinux label, xattrs, ACLs, inodes and links,
+  symlinks, timestamps. Hardening (private modes, temp-then-rename, refusing
+  symlinks) applies only to bko-holt's own files. A fix that changes restore
+  output needs the user's approval and an fsmeta/judge comparison.
+- Forks: rebase `backotter` onto each upstream release tag, never merge. Builds
+  carry the `+backotter.N` version, keep self-update disabled, and keep
+  repositories readable by stock restic. After a rustic_core change, run
+  `cargo update -p rustic_core` in rustic.
+- restic-bko and rustic-bko compatibility is a courtesy: keep node-value parity
+  and cross-restores working; byte-level or dedup differences are not bugs.
+- One rescue image per platform (Linux, illumos, FreeBSD) with the newest ZFS.
+  Never a per-distro image; compatibility work goes into restore.
+- Do not edit stic digest inputs (`cmp-run.sh`, `stic/limits.json` and the like)
+  casually: every edit re-keys the PASS cells.
+
+## Farm etiquette
+- The hosts (testvm/hosts.json) are shared by many sessions and accounts. Never
+  `pkill`, `killall` or `pgrep` by name or user, and never `pkill -f` a pattern
+  that matches your own ssh line. Signal only PIDs you started. Do not touch
+  another session's VMs, ports, pools or `/mnt/bko-ram` dirs.
+- Stop a t2 run only by TERM/Ctrl-C to its controller-side t2 process, on the
+  machine that started it, after proving it is yours: the pid in
+  `~/backotter-work/test2/runs/.lock-<family>.json` and `run.log`'s first line
+  must match. A `plan.json` listing your cell proves nothing. Never kill a run's
+  host processes or `rm -rf` its dirs.
+- `testvm/sync-hosts.sh` runs only from the primary checkout on `main` (a
+  second controller: on its `og1/` branch), never from a worktree, never with
+  testvm/ or stick/ dirty, only while no t2 run of yours is live, and, while a
+  farm claim is live, only by its holder: it asks the claim itself and refuses
+  otherwise (`SYNC_HOSTS_IGNORE_CLAIM=1` is the user's override only). Always
+  name the hosts; a bare `sync-hosts.sh` also syncs bigfoot. The last sync
+  wins: a controller that takes the claim syncs its own head before it runs.
+  To test other work, rsync it to `~/backotter-work/<name>-wt` on a host and run
+  from there.
+- Spread jobs with `testvm/pick-host --reserve D M --guest G`; never default to
+  chopin+cinqcent and never route around the small hosts' ceilings. Choubox has
+  no build role.
+- Heavy test work goes in `/mnt/bko-ram` under `cmp-run.sh --reserve D M` (as
+  `m`, not root), with `WEAR_TAG=FAMILY:RUN[:CELL]`. A pass deletes the bulk; a
+  failure's state moves to `/bkoscratch`.
+- No admission overcommit or memory-risky tuning in unattended or scheduled
+  runs; only live with the user.
+- Every `apt-get install` gets `-y`.
+- Refresh guests by updating them (`vm-update --ship GUEST` on a cache host;
+  Chopin commits and publishes), never by copying images. sculpt2610 uses
+  `testvm/sculpt-update`, never vm-update. Do not vm-update redox. Leave
+  haiku6*, freebsd15-builder, iso and old alone.
+- Only Chopin talks to Bigfoot (the image store). Never run guests from Bigfoot,
+  never put a farm cache there, never touch its pools or the vm-store master.
+  A controller machine needs no access to Bigfoot.
+- Choubox also holds the user's own projects; never touch anything of theirs.
+- Never attach images with raw `qemu-nbd`: take `/run/lock/backotter-nbd.lock`
+  or use `vm-mount`. One compare.py at a time. Wrap ssh to a slirp guest in
+  `timeout`. Wait on exit files, not `pgrep -f`.
+- Never bind the host's `/dev` into a chroot that upgrades systemd.
+- Choose disks by serial; NVMe names swap at boot.
+- Bulky leftovers must fall under `testvm/janitor-rules.tsv`; add new record
+  dirs there.
+
+## Testing
+- Test loops exist to debug: every FAIL, HARNESS or flake gets a High-effort
+  fixer at once, grouped by cause. Not fixed: bugs in another session's
+  uncommitted work, and items needing the user (report those).
+- Token cuts: never read a whole log, console or report (grep, tail, jq);
+  fixers commit after unit and local checks and never start or wait for farm
+  reruns; adversarial review only for changes to `holt/src`, the forks or
+  restore output; light models for start, classify and lines-review agents.
+- Pass `--harness-stop 4` on loop runs and resumes; a freeze uses the policy
+  value (no flag). Name every host with `--hosts` when a non-default host
+  (clementi) should take part.
+- Use `testvm/holt-warm test TAG` for holt cargo tests (one tag per concurrent
+  user). Run the test suite once (the fixer, not the reviewer). Keep
+  `t2 self-test` green.
+- Long workflows: watch them with `testvm/compare/wfwatch.sh RUN_DIR 20` and
+  resume on STALL; an interrupt kills the session's workflows, so check and
+  resume them afterwards. Retest only the affected cells.
+- Never SendMessage a running workflow agent (it forks a duplicate); steer it
+  through files or its next prompt.
+- In a series of restore tests, runs that need a typed passphrase or a console
+  go first.
+
+## Two controllers
+- A controller is the machine whose t2 drives the farm. t2's locks and run dirs
+  (`~/backotter-work/test2/runs`) are local to it, so two controllers cannot see
+  each other's runs.
+- Only one OtterGrind1, or any other farm-wide run (BkoTest2All, SweepTest2,
+  HoltTest2All, a `t2 batch`, a sync-hosts round), at a time, on either
+  machine, scheduled tasks included. The farm claim enforces it:
+  `testvm/ottergrind/farm-claim take|refresh|release|show --owner LABEL`
+  (one JSON file on Chopin). Take it before such a run, refresh it while the
+  run lives, release it after. Never `--force` another owner's claim; that is
+  the user's call. Each machine has its own label (the claim also records a
+  per-machine id, so a copied label is refused) and exports it as
+  `FARM_CLAIM_OWNER` in the shell that starts Claude Code.
+- The claim is advisory: plain t2 words do not read it; sync-hosts.sh does.
+  Before a second controller's run, the user makes sure the main machine has
+  no farm-wide run or scheduled farm task in the window (the second account
+  cannot see the main machine's schedule).
+- The main machine's sessions keep committing on `main`. The second machine
+  works on a branch `og1/<YYYYMMDD>` cut from `origin/main`, merges
+  `origin/main` into it at each cycle start (clean merges only), pushes that
+  branch to origin after each commit, and the main machine merges it back
+  (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
+  commits, no `vm-store publish` and adds no guests; those go to the report.
+- holt-warm tags start with the claim label (warm dirs live on the hosts).
+- Accepted guest lines and controller ledger rows move between controllers
+  only with `testvm/ottergrind/merge-controller-state` (a union, never a copy
+  over), with the user's OK.
+- Before a run on any controller: `testvm/ottergrind/preflight --owner LABEL`.
+- Procedure: docs/ottergrind1.md. Setup of a new controller:
+  docs/ottergrind1-setup.md.
+
+## Naming
+- BackOtter abbreviates to `bko`/`BKO` (restic-bko, BKO-CHECK), never `bo`/`BO`.
+- Rescue images are IMG (`.img`, `backotter-live-<platform>-<version>-<arch>.img`,
+  built by `stick/make-img.sh`). "ISO" means only real ISOs.
+- Named procedures (OtterGrind1, BkoTest2All, SticTest1, GuestTest1, HoltTest1*,
+  CarpetBeater, BackShot*) mean their defined runs. Do not widen SweepTest2.

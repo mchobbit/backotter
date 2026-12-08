@@ -80,12 +80,15 @@ def ssh_base():
 
 
 def host_path(p):
-    """A path the way a host should read it: the Mac's own home becomes ~ (the
-    hosts' home is /home/m, the Mac's isn't)."""
+    """A path the way a host should read it: the controller's own home becomes ~
+    when it is not the hosts' (/home/m): a Mac's, or a Linux controller's of
+    another user.  Where the homes are the same (a host itself, a Linux
+    controller logged in as m) the path stays as it is."""
     if p is None:
         return None
     home = os.path.expanduser("~")
-    if not is_root() and (p == home or p.startswith(home + "/")) and sys.platform == "darwin":
+    if (not is_root() and home != "/home/" + USER
+            and (p == home or p.startswith(home + "/"))):
         return "~" + p[len(home):]
     return p
 

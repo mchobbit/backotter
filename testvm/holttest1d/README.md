@@ -44,6 +44,12 @@ guests.  A guest passes only when every check passes.  Status is as of
 | 1I | illumos | `omnios60`, `omnios60-mirror`, `oi2610`, `oi2610-bios` | all pass, and restore the inactive boot environments as full copies (FO3, 2026-12-03: `omnios60` and `omnios60-mirror` runs `fo3b` Chopin and `fo3c` Cage, `oi2610` `fo3e` Chopin and Cage, `oi2610-bios` `fo3e` Cage and Cinqcent; before, with `omnios58` for `omnios60`: `omnios58-mirror`: run `raid6`, the restored `rpool` ONLINE on both disks; OpenIndiana's two: runs `o5d` on chopin, `o5e`/`o5f` on cinqcent; updated, with two boot environments, `o6a` (`oi2610`) and `o6c-oi` (`oi2610-bios`) on chopin, and `oi2610+img` from the 2026-11-16 illumos image, `o6img2` on chopin and `o7img-oi` on cinqcent; docs/design/openindiana.md) |
 | 1BSD | FreeBSD, OpenBSD, NetBSD, GhostBSD, HardenedBSD, DragonFly BSD, AlpineBSD | `freebsd15`, `freebsd15-ufs`, `freebsd15-mirror`, `freebsd15-geli`, `freebsd15-geli-bios`, `freebsd15-geli-ufs`, `openbsd8`, `netbsd11`, `ghostbsd26`, `ghostbsd26-zfs`, `hardenedbsd15`, `hardenedbsd15-zfs`, `dragonfly6`, `alpinebsd` | passes; `freebsd15-geli` (root pool on GELI, docs/design/geli.md) passes since G5 (`geli3`); `freebsd15-geli-bios` (bsdinstall's BIOS GELI default, onetime swap) and `freebsd15-geli-ufs` (UFS root on GELI with key slot 1, an authenticated key-file `/data`; docs/design/geli2.md) pass on cinqcent (`geli2a`, `geli2b`), cage and copland (`geli2c`), 2026-11-17; `hardenedbsd15-zfs` (ZFS root, `hardenedbsd15`'s twin, 2026-11-15) not run yet |
 
+**SteamOS 3** (`steamos3`, docs/design/steamos.md) is to join 1Obscure and
+HoltTest1All, but isn't in either yet: ht1.sh has no SteamOS source or
+verify step (S7, pending) and Test2 doesn't list the guest (S8), so it has
+no place in the table above and no run.  The guest is in Chopin's and
+Cinqcent's caches only, not in the vm-store (Decision 13: Valve's EULA).
+
 **Cinqcent's old runs.** On 2026-11-13 every run dir and run log in
 Cinqcent's `/bkoscratch/holttest1d` moved to
 `chopin:/bkoscratch/archive/cinqcent-20261113/holttest1d/`, among them

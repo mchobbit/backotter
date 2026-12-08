@@ -10,6 +10,14 @@ system). It borrows Ubuntu Core's fixed partition roles
 decision** (the last section), and put it on hold: nothing is built until
 the user says to proceed.
 
+**Status, 2026-12-08.** Built: S1-S5 (the guest `steamos3`, dump, the
+generic top-level `ro` and `compress-force=zstd`, load, the guest tools;
+"What S1 found", "What S5 found"). On the branch `og1/20261208`: S9
+(BackShot1's code) in progress, S11 (the docs) done. Not run yet: S6-S8
+(SticTest1, HoltTest1, the golden plan and Test2 registration) and S10
+(BackShot1 on the A100). The guest is in Chopin's and Cinqcent's caches,
+not in the vm-store (Decision 13).
+
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 don't settle. Each one is settled on the first guest (S1) or on the A100
 (S10), before any code that depends on it.

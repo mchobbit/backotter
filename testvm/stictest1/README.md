@@ -48,6 +48,10 @@ extra(s).sh, guest.sh, nracl.py and others. Shared helpers come from
 testvm/compare (fsmeta.py, rt-common.sh, guest-slot.sh, cmp-run.sh). arch keeps
 its own older fsmeta.py, so its verdicts stay as they were.
 
+`steamos3` (SteamOS 3, docs/design/steamos.md) has no directory here yet:
+its check (both archivers, ext4 `+F` and the overlay's xattrs, the rootfs
+top level's `ro` and compressed sizes) is the spec's S6, not yet run.
+
 The apk guests (alpine324, alpine324-arm64, alpine325, chimera, chimera-uefi,
 chimera-zfs) install their test tools with `apk-add.sh`: the image's own index, a package
 cache on the host (`~/backotter-work/stictest1/GUEST/apk-cache`, refilled after

@@ -519,13 +519,122 @@ S1's "S3 must" list (running-system fields, the stick showing through,
 ZFS altroot in mountpoints, degraded members).  ubuntu26-zfs's dump now
 holds every dataset of the root, which S1's never had by this command.
 
+## S3 results (2026-12-08)
+
+**Runner:** for each S1 guest, the running dump (`stacks-running.sh`:
+the guest booted with `vm-run --snapshot`, disk serials BKOS1D<N>,
+`bko-holt dump --only-disk`) against the offline dump (`stacks-spike.py
+--bus virtio [--bios]` with `stacks-spike/source.sh`: `bko-holt source
+open`, `dump --only-disk` in a chroot of the opened root, `source close`),
+compared by `stacks-dumpdiff.py`, whose normalizer takes out the
+booted-environment fields (`--rules` lists each with its reason).  BIOS
+guests' sticks boot under SeaBIOS (`--bios`); rocky10-lvm also once under
+OVMF.  Stick image dev.20261207.3bf42c7; bko-holt static linux-amd64
+(holt-warm's tree on cinqcent, Rust 1.94.1, `+crt-static`).  Hosts by
+pick-host: cinqcent, chopin.
+
+**Rounds:** Compare (0716dfa3, d02bf24b's build) found six offline-only
+bugs (A-F below); fixed in 1f34befb, reviewed, review fixes a2da6f63;
+rerun of every guest on a2da6f63's build; two more fixes 04e4507f and two
+normalizer rules fd59807a; rerun of the ten guests with a vfat mount plus
+rocky10-raid5 as the control on 04e4507f's build (sha256 e8f6c412...).
+The running dumps were not made again: every change is in `source open`
+or behind the offline test (`Sys::source`), so the running dump is
+unchanged (unit tests dump the same trees both ways).
+
+**Every run held:** disks hashed the same before and after, the script
+exited 0, clean poweroff (15 runs on a2da6f63, 11 on 04e4507f).
+
+| Guest | Stick | Compare | Now | Normalized beyond run_time, kernel, cmdline |
+|---|---|---|---|---|
+| ubuntu26-luks | UEFI | 1 | 0 | nvram, loader_evidence, firmware_live, rig_machine, runtime_devices, swaps, read_only, mount_state, fs_live, udev_links, kernel_names, devno, dm_discard, zone_alias |
+| alpine324-luks | UEFI | 4 | 0 | as ubuntu26-luks, bar fs_live and zone_alias |
+| debian13-hostile | UEFI | 3 | 0 | as ubuntu26-luks |
+| rocky10-lvm | BIOS | 1 | 0 | nvram, loader_evidence, rig_machine, runtime_devices, swaps, read_only, mount_state, udev_links, kernel_names, devno, dm_discard |
+| rocky10-lvm | UEFI | 1 | 0 | as with the BIOS stick (firmware.mode bios, loader grub from the disks) |
+| alpine324-lvm | UEFI | 4 | 0 | as alpine324-luks |
+| vanilla3 | UEFI | 12 | 0 | as ubuntu26-luks, plus thin_pool_dev |
+| fedora44 | BIOS | 1 | 0 | nvram, loader_evidence, rig_machine, runtime_devices, swaps, read_only, mount_state, fs_live, udev_links, devno |
+| leap16 | UEFI | 2 | 0 | as fedora44, plus firmware_live |
+| ubuntu26-raid | UEFI | 1 | 0 | as ubuntu26-luks |
+| rocky10-raid5 | BIOS | 1 | 0 | as rocky10-lvm, plus fs_live (md events) |
+| ubuntu26-zfs | UEFI | 36 | 0 | as ubuntu26-luks bar kernel_names and dm_discard, plus zfs_live, zfs_alloc |
+| ubuntu26-zfsmirror | BIOS | 9 | 0 | as rocky10-raid5, plus zfs_live, zfs_alloc, zone_alias |
+| void-zbm-enc | UEFI | 18 | 0 | as ubuntu26-zfs bar zone_alias |
+| debian13-stack | UEFI | 5 | **1** | as ubuntu26-luks; left: `boot.esps` order (class 3 below) |
+
+**Bugs fixed (offline only, each with unit tests):**
+- A hostname: the stick kernel's "backotter"; now the installed system's
+  (/etc/hostname, Slackware's /etc/HOSTNAME, OpenRC's conf.d/hostname).
+- B loader and firmware: BootCurrent, LoaderInfo and shim's MOK
+  variables were the stick's boot (via_shim true on Alpine and Void, a
+  BIOS machine reported UEFI from a UEFI stick).  Now NVRAM's first entry
+  for the system's own ESPs (Windows Boot Manager's passed over), else the
+  ESP's files, shim beside GRUB (shimx64.efi, SUSE's shim.efi) meaning
+  shim; UEFI vs BIOS from the disks (`efi::machine_is_uefi`: an NVRAM
+  entry for a system ESP, else MBR boot code without an ESP is BIOS, an
+  ESP without it UEFI, else as the stick booted); the stick's volatile
+  variables are dropped from `boot.efi` (`efi::offline_boot`).
+- C fstab options: `source open` mounted non-btrfs filesystems with the
+  clean options alone (vfat lost umask/fmask/dmask and utf8, ext4 errors=
+  and noatime).  Now fstab's options that shape the tree or the mount
+  (`parse::fs_options_fat`), never noacl, nouser_xattr or errors=panic;
+  a vfat line silent on utf8 and iocharset gets the installed kernel's
+  defaults from its config (`parse::fat_defaults`: Ubuntu's no utf8 and
+  iso8859-1, Debian's and Vanilla's utf8 and ascii; utf8 without a
+  config); a refused mount falls back to the clean options, keeping utf8.
+- D ZFS altroot: dataset mountpoints carried /mnt/bko-src, hiding the boot
+  environments (ZFSBootMenu bes, inactive-BE backup_sources); stripped.
+- E ZFS read-only import: allocated 0; now the root dataset's used
+  (within 1% of the running value; raidz parity and thick zvols' reservations
+  make it rougher; normalized as zfs_alloc, load's one-disk fit reads it).
+- F ABRoot: the dump read the lower /etc (empty fstab, no machine-id, no
+  abroot.json); `source open` records the overlay upper and the offline
+  dump reads /etc through it (upper wins, whiteouts and opaque directories
+  hide, links resolved from their place in /etc).  Nothing is mounted over
+  the tree: the backup still reads the lower /etc.
+
+**Normalizer rules added in the reprove** (`stacks-dumpdiff.py`):
+`loader_evidence` (the reasons name the running system's own boot or the
+disks; name, package and via_shim still compared) and `zfs_alloc`.
+
+**For the user:**
+- Class 3, the running dump: debian13-stack lists `boot.esps` in mount
+  order (systemd mounted /boot/efi2 first), and load runs grub-install on
+  `esps[0]`.  Ordering by fstab or by BootOrder's ESP changes the running
+  dump, so it waits for your approval.  It is S3's only open difference.
+- C changes what a stick backup reads (vfat modes and names, as the
+  running system has them).  No production path uses `source open` yet;
+  before S4 wires it into `bko-stick-backup`, it needs your approval and
+  an fsmeta/judge comparison.
+- Fields load reads that an offline dump cannot have: `os.kernel_release`
+  (reformat's oldest kernel), `boot.cmdline` (resume_offset, LILO's root),
+  `storage.swaps` (a swap file not in fstab is lost offline), devno
+  (LILO's numbers).
+- A UEFI machine read from a BIOS-booted stick records no firmware
+  variables (a warning says so).
+
+**S4 and S5 need:**
+- `bko-stick-backup` on `bko-holt source open`: the offline fixes key on
+  its state file (/run/bko-holt/source.json); the stick's own
+  `mount_installed` path writes none, so A, B, D, E and F do nothing
+  there yet, and C lives only in the opener.
+- ESPs not in fstab (systemd's gpt-auto /efi, clr-boot-manager's /boot,
+  proxmox-boot-tool's) are not mounted by the opener, so the offline dump
+  has no inventory of them and falls back to how the stick booted.
+- A dual-boot ESP whose first NVRAM entry is another distribution's loader
+  names that loader offline.
+- TrueNAS data pools (altroot /mnt on the running system) would still
+  differ after the strip (unchecked).
+- S2's coverage exceptions (ubuntu26-raid's ESP copies, vanilla3's init).
+
 ## Steps
 
 | | What | Done when | est. |
 |---|---|---|---|
 | S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
 | S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **done 2026-12-08**: every S1 guest held through the command (S2 results) | 2 d |
-| S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields | 1 d |
+| S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields; 2026-12-08: 13 of 14 guests match (15 runs, S3 results); debian13-stack's `boot.esps` order waits for the user | 1 d |
 | S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below | 1 d |
 | S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below | 1 d |
 | S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts | 1.5 d |

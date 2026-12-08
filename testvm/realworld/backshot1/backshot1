@@ -206,10 +206,23 @@ stage_tree() {
     chmod 755 "$t"/bs1-* "$t"/bin/*
     chmod 600 "$t/keys/ssh_host_ed25519_key"
     if [[ -d $tools/freebsd ]]; then cp -R "$tools/freebsd" "$t/"; fi
+    # The FreeBSD install (freebsd-bootstrap.sh and its passphrase shim), run
+    # from the drive on the stick: backshot1/freebsd/.
+    if [[ -n $BSD ]]; then
+        mkdir -p "$t/freebsd"
+        cp "$here/../freebsd-bootstrap.sh" "$here/../bsddialog-bs1" "$t/freebsd/"
+        chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1"
+    fi
 }
 # tar_tree DIR: DIR as a tar stream, owned by root, without macOS's metadata.
+# libarchive's tar (macOS's tar, bsdtar on Linux): GNU tar has none of these
+# options.
 tar_tree() {
-    COPYFILE_DISABLE=1 tar -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
+    local t=tar
+    if ! tar --version 2>/dev/null | grep -q bsdtar; then
+        t=$(command -v bsdtar) || die "stage needs libarchive's tar: on Linux, install bsdtar (libarchive-tools)"
+    fi
+    COPYFILE_DISABLE=1 "$t" -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
 }
 rescue_up() { "$0" find-rescue </dev/null; }
 

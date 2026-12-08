@@ -1,0 +1,20 @@
+#!/bin/sh
+# For freebsd-bootstrap.sh's zfs-geli layout (docs/design/freebsd-bs1.md):
+# put first in the installer's PATH as "bsddialog", this answers zfsboot's
+# GELI passphrase boxes (f_dialog_input_password runs "bsddialog
+# --passwordbox", twice, and reads the answer from stderr) with the bytes of
+# the bootstrap's mode-600 copy of KEYS_DIR/disk-passphrase in the stick's
+# /tmp (BackShot1 keeps it without a final newline), and runs the real
+# bsddialog for every other box.  As testvm/freebsd/bsddialog-geli does for
+# the guests, but from a file, so the passphrase is in no script or command
+# line.  With no passphrase there it cancels the box, saying nothing on
+# stderr (which zfsboot would take for the answer), so the install stops.
+f=${BS1_GELI_PASSFILE:-/tmp/bko-bs1-install/geli/disk-passphrase}
+for a; do
+	if [ "$a" = --passwordbox ]; then
+		[ -s "$f" ] || exit 1
+		cat "$f" >&2
+		exit 0
+	fi
+done
+exec /usr/bin/bsddialog "$@"

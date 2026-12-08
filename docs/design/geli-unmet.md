@@ -1,7 +1,7 @@
 # GELI's unmet goals
 
 2026-12-03. The user asked for this plan and for a session to carry it out
-on Tuesday 2026-12-08 at 06:00. It adds no design: the two goals are milestones
+once; that scheduled task was deleted on 2026-12-07. It adds no design: the two goals are milestones
 of docs/design/freebsd-bs1.md (approved 2026-11-27), whose rules and
 decisions hold here. est. marks an estimate.
 
@@ -18,9 +18,7 @@ HoltTest2 at af6f59b on 2026-12-01.
 ## What can be done without the user
 
 "Prepare FreeBSD bare-metal support" (local_0916fddf-8399-411a-8f65-01a1e38ad364)
-owns F6, F7 and F11's QEMU half. It set a timer of its own for 05:59 on Monday
-2026-12-07, the day before, which lives only while that session is open. freebsd-bs1-support's
-memory also says a Dec 7 timer is cancelled. So P1 decides who works.
+owns F6, F7 and F11's QEMU half (see "State, 2026-12-07").
 
 | | What | Done when | est. |
 |---|---|---|---|
@@ -49,6 +47,46 @@ means the boot-pool layout.
 
 ## Done
 
-- **Tuesday's session:** P1-P6 done or reported blocked with the reason, and
+- **The run:** P1-P6 done or reported blocked with the reason, and
   one list of what the user must supply.
 - **The goals:** F10 PASS (1) and F11's hands-free A100 cycle PASS (2).
+
+## State, 2026-12-07 (read-only survey; nothing built or run)
+
+**Who runs it.** The user chose the FreeBSD session for P2-P4 (2026-12-07).
+Its timer for Dec 13 23:30 is still listed (its own CronList, after the app
+restart), and its F6, F7 and F11 briefs now point here and at the new image
+directory. `geli-unmet-20261207` was deleted on 2026-12-07 16:50, so nothing
+starts P5. Since 0d0b3dde the lane's own FreeBSD files are unchanged, but
+shared scripts in the
+`backshot1/` folder have changed (617b2fc5, a0f7a231; bs1-restore among them).
+
+**P2, P3.** Prerequisites are in place (F1, F4, F5; `--test` image
+`/bkoscratch/work/images/freebsd/test/` sha 6c69ec9c, and the 15.1 memstick,
+on chopin and cinqcent). None of `freebsd-bootstrap.sh`, `bsddialog-bs1`,
+`freebsd-bootstrap-qemu.sh`, `bs1-qemu-bsd.py` exists. Also needed: the
+bootstrap placed where `stage_tree` copies it, the pkgbase repository taken
+from the memstick, the bash/python3 tool root rebuilt, a rehearsal conf, a
+stand-in mybig512. F7 wants 12 GiB: chopin or cinqcent only.
+
+**P4.** About 1.5-2 d, not 1 d. Not built: `--bootpool-geli`, family F,
+`local.lua`. Found by reading code, none run:
+- the boot-pool loader prompts `GELI Passphrase:`, which `console-boot.py`
+  and `vm-update` don't match;
+- `local.lua` must also set `geom_eli_passphrase_prompt` to NO, or the
+  prompt overwrites its passphrase;
+- `ht1-bsd.sh` can't mount the layout (the key file is on bootpool) and
+  would FAIL it for having no fstab mount on the provider;
+- `geli_key_test` (bs1-common-freebsd) passes no key file;
+- load rewrites `/var/backups/*.eli` only, so `/boot/<prov>.eli` stays stale.
+
+The saved lane workflow (wf_3f046da3-61b) has been pointed at these.
+
+**P5.** At 5bbfead3 all four cells are due: the three plain ones on holt
+code, new guest images and harness; `+img` on harness only. About 11 min of
+runs. Run it last, from a clean checkout (an uncommitted holt test edit in
+the main one changes the code key). The user chose to rerun them after the
+FreeBSD work (2026-12-07); the FreeBSD session was asked to do it as its last
+step.
+
+**P6.** Done: [geli-a100.md](geli-a100.md).

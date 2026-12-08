@@ -1,7 +1,8 @@
 # Stick backup and restore beyond plain disks
 
 Status: approved 2026-12-08 with every recommendation (D1-D8; Q1: ahead of
-the rest of the Clonezilla plan, CL8's opener first as S2).  Q2, the
+the rest of the Clonezilla plan, CL8's opener first as S2); D2 changed the
+same day by the user: a degraded array or pool is backed up, not refused.  Q2, the
 installs for the hardware runs, is settled at S7.  Nothing is built.
 
 `bko-stick-backup` and `bko-stick-restore` (stick-backup.md,
@@ -52,8 +53,13 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   passphrase opens (TPM2, FIDO2 or clevis only) stops the run, naming it
   (D5).  Plain dm-crypt swap with a random key is left closed and noted.
 - **md:** `mdadm --assemble --readonly` per array, by its superblock UUID,
-  only from internal members.  A degraded or resyncing array stops the
-  run (D2).
+  only from internal members.  A degraded array is backed up (D2): it is
+  assembled read-only from the members it has (`--run`), never with
+  `--force`, never with a stale or kicked member, and no resync or
+  recovery is started.  An array mid-resync or mid-reshape is assembled
+  read-only the same way and nothing resumes it.  An array that won't
+  start without `--force` (too few members, members that disagree)
+  stops the run, naming its disks.
 - **LVM:** `vgchange -ay` with `--devicesfile ""`, a `--config` that makes
   every LV read-only (`activation/read_only_volume_list`) and turns off
   metadata archiving and backup, only on internal PVs.  A thin pool that
@@ -64,7 +70,9 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   writes nothing [check]), `zfs load-key` for each encryption root with
   a typed passphrase, then each `canmount=on` dataset mounted by its
   `mountpoint`, parents first.  The root dataset is the pool's `bootfs`,
-  or ZFSBootMenu's `org.zfsbootmenu` properties.
+  or ZFSBootMenu's `org.zfsbootmenu` properties.  A DEGRADED pool is
+  imported the same way and backed up (D2); no resilver, scrub, `clear`
+  or `replace` runs.  A pool that won't import read-only stops the run.
 - **btrfs:** `btrfs device scan` of internal devices only, then mounts by
   fstab's own options plus `ro,nologreplay` (so `subvol=` lines mount the
   right subvolume).  Subvolumes nothing mounts (snapper's snapshots, for
@@ -85,6 +93,13 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   trap): unmount, export pools, deactivate VGs, stop arrays, close LUKS.
   Nothing stays active, so the restore's own arrays and pools never meet
   stale ones.
+
+- **Degraded, as built (D2):** the run goes on with a warning on screen
+  and in run.log naming the array or pool and its missing members; the
+  snapshot is tagged `degraded:<name>` and `layouts/<stamp>.json` keeps
+  the full member list.  A file that can't be read (a failing member) is
+  skipped and listed in run.log and on the result screen, and the run
+  ends PARTIAL, not PASS; the backup is kept.
 
 ### 2. The dump
 
@@ -119,6 +134,11 @@ used bytes, and `--exclude` works as before.
   volumes.
 - The restored system's first boot asks for its passphrase as it always
   did (attended), unless the install unlocks some other way.
+- A backup made from a degraded array or pool (D2) restores the healthy
+  layout, every member from the layout.  With fewer target disks than
+  members, the restore says so and asks before building it degraded.
+  The menu marks such backups "degraded source"; PARTIAL backups say
+  how many files are missing.
 - Several internal disks: `--map` by serial for each, as v1 already does
   for one disk, and `--fit-largest` for a smaller target.
 - D8's compare (`meta_compare`) is unchanged: it compares trees.
@@ -135,9 +155,9 @@ backup password's prompt.
 - **D1. Where the opener lives.** A bko-holt subcommand, shared with CL8,
   the rescue TUI and CL10 (*recommended*).  Or bash in bko-stick-lib:
   quicker to ship, but a second implementation to keep right.
-- **D2. A degraded md array or ZFS mirror.** Stop the run
-  (*recommended*: a backup should start from a healthy machine).  Or back
-  it up read-only with a warning, which belongs with CL10's rescue mode.
+- **D2. A degraded md array or ZFS mirror.** Back it up read-only with a
+  warning, as in section 1 (*decided by the user, 2026-12-08*: a degraded
+  machine is the one that most needs a backup).  Was: stop the run.
 - **D3. Logs that need replaying.** Stop the run, as v1 does for ext
   (*recommended*).  Or back up without the replay, with a warning.
 - **D4. LUKS on restore.** Keep the headers: same UUIDs, keyslots and
@@ -184,8 +204,13 @@ About 8 days est., in D6's order, one layer at a time.
   `testvm/console-boot.py`.
 - **Writes nothing:** every round trip hashes the internal disks before
   the backup and after it (sha256): identical.
-- **Refusals**, each with the disks and the stick unchanged: a degraded
-  array, a dirty XFS log, a btrfs with a log tree, a TPM-only LUKS volume
+- **Degraded:** `ubuntu26-raid` and `ubuntu26-zfsmirror` with one disk
+  detached: the backup PASSes with the warning and the tag, the disks
+  hash unchanged, and the restore to two disks builds a healthy array or
+  mirror.  One case with a member that returns read errors (a QEMU
+  `blkdebug` disk) ends PARTIAL, listing the files.
+- **Refusals**, each with the disks and the stick unchanged: an array
+  that won't start without `--force`, a dirty XFS log, a btrfs with a log tree, a TPM-only LUKS volume
   (`uc24-fde` or a swtpm-enrolled `ubuntu26-luks`), three wrong
   passphrases, a filesystem nothing mounts.
 - **Regression:** Q1-Q33 and R on plain guests, unchanged.

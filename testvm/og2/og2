@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""og2: OtterGrind2's controller CLI (docs/design/ottergrind2.md; §8.2's words).
+
+  og2 dispatch CYCLE [--wall 10h] [--hosts H,H] [--after-net 20m] [--run RUN] [--dry [--net both|live|idle]]
+        fill the grind lanes for a window (og2lib/dispatch.py).  --dry plans the whole window on
+        paper, the net live (narrow lanes) and idle (wide), and asks no host; --json for its JSON.
+        Live: the lock (OG2_ROOT/.lock-dispatch.json), the leak guard, og2-wt made and pushed
+        (--no-sync: as it is; --worktree: the working tree, not HEAD), --after-net, then the loop
+        until the window ends and its jobs are done; TERM stops it (stop files on every host)
+  og2 status [RUN]                  the dispatcher's lock and a run's jobs (--probe: ask the hosts)
+  og2 stop [--run RUN --hosts H,H]  TERM to the dispatcher proven by its lock; with --run and
+                                    --hosts, the stop files on those hosts instead
+  og2 collect RUN [--hosts H,H]     the run's small results from the hosts, indexed
+  og2 dedup RUN [--out PATH]        SIGs for the collected findings, the store's events, the TSV
+  og2 fork-item SIG [...]           a fork item dir (og2lib/forkitem.py)
+  og2 fork-prompt --notes DIR --label L --round R [--restic-ver V --rustic-ver V]
+                  [--controller linux-og|mac-main] [--handoff-ssh DEST]   PROMPT.md (§5.5)
+  og2 grind CYCLE --wall W --hosts H,H   by hand (§8.8): dispatch, collect, dedup, ledger rows
+  og2 merge-findings DIR            union another controller's store into ours (the user's OK)
+  og2 ledger-flush RUN              write a run's held ledger rows once t2 knows family og2
+  og2 self-test                     og2's unit tests (testvm/og2/tests)
+  og2 regress | replay | check-weak | prove   built in later steps (each says which)
+
+Roots: OG2_ROOT (~/backotter-work/og2), T2_MAC_ROOT (t2's, for its locks and ledger).
+Exit: 0 fine, 1 failed, 2 usage or a refusal, 3 a word built in a later step, 5 stopped.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from og2lib import (Og2Error, budgets as B, collect as C, dedup as D, dispatch as DP, findings as F,  # noqa: E402
+                    forkitem as FI, jobs as J, lanes as L, ledger as LG, mac_root, og2_root, parse_duration,
+                    parse_utc, pid_alive, read_json, read_jsonl, remote as R, wt as WT)
+
+LATER = {"regress": "OG2-11", "replay": "OG2-11", "check-weak": "OG2-10", "prove": "OG2-3"}
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def hosts_arg(s, default=L.GRIND_HOSTS):
+    hs = [h.strip() for h in (s or "").split(",") if h.strip()] if s else list(default)
+    return hs
+
+
+def load_budgets(path):
+    if not path:
+        return B.base()
+    return B.check({k: float(v) for k, v in (read_json(path) or {}).items()})
+
+
+def tools_arg(s):
+    out = {}
+    for part in (s or "").split(","):
+        if part.strip():
+            k, _, v = part.partition("=")
+            if not os.path.isabs(v):
+                raise Og2Error(f"--tools {k}: an absolute path (§4)")
+            out[k.strip()] = v
+    return out
+
+
+def net_fn_of(mode, hosts, window_s, start):
+    if mode == "live":
+        return lambda t: {h: True for h in hosts}
+    if mode == "idle":
+        return lambda t: {h: False for h in hosts}
+    if mode == "live-then-idle":     # the planning figure's shape: live 6 of 10 h
+        return lambda t: {h: (t - start) < 0.6 * window_s for h in hosts}
+    raise Og2Error(f"--net {mode!r}: live, idle, live-then-idle or both")
+
+
+def dry(a, table, hosts, shares, run):
+    start = parse_utc(a.start) if a.start else time.time()
+    window_s = parse_duration(a.wall)
+    cut = parse_utc(a.cutoff) if a.cutoff else None
+    modes = ("live", "idle") if a.net == "both" else (a.net,)
+    out = {"run": run, "cycle": a.cycle, "hosts": hosts, "window_s": int(window_s), "states": {}}
+    for m in modes:
+        sim = DP.simulate(table, hosts, shares, run, a.cycle, start, window_s, net_fn_of(m, hosts, window_s, start),
+                          cutoff=cut)
+        live0 = net_fn_of(m, hosts, window_s, start)(start)
+        out["states"][m] = {
+            "lanes": {h: list(table.lane(h, live0[h])) for h in hosts},
+            "farm_slots": sum(table.lane(h, live0[h])[0] for h in hosts),
+            "first_fill": sim["first_fill"], "items": sim["items"], "slot_hours": sim["slot_hours"],
+            "jobs": len(sim["starts"]),
+            "starts": [{k: j[k] for k in ("job", "host", "item", "cls", "wall_s", "reserve", "slots", "at_s")}
+                       for j in sim["starts"]]}
+    if a.json:
+        print(json.dumps(out, indent=1, sort_keys=True))
+        return 0
+    say(f"og2 dispatch {a.cycle} --dry: run {run}, window {window_s / 3600:g} h, hosts {','.join(hosts)}"
+        " (no host asked)")
+    for m, st in out["states"].items():
+        say(f"\n== net {m} ({'narrow' if m == 'live' else 'wide'} lanes at the start) ==")
+        say("lanes: " + "  ".join(f"{h} {s}/{d:g}/{mm:g}" for h, (s, d, mm) in st["lanes"].items())
+            + f"   farm slots {st['farm_slots']}")
+        say("first fill:")
+        byjob = {j["job"]: j for j in st["starts"]}
+        for h in hosts:
+            js = st["first_fill"].get(h, [])
+            u = L.used([byjob[x] for x in js if x in byjob])
+            ls, ld, lm = st["lanes"][h]
+            say(f"  {h:9} slots {u[0]}/{ls}  D {u[1]:g}/{ld:g}  M {u[2]:g}/{lm:g}  " + (" ".join(js) or "-"))
+        say(f"window: {st['jobs']} jobs, {st['slot_hours']:g} slot-hours")
+        say(f"  {'item':6} {'budget':>7} {'used':>7} {'jobs':>5}")
+        for k, v in st["items"].items():
+            say(f"  {k:6} {v['budget']:7g} {v['used']:7.1f} {v['jobs']:5}")
+    return 0
+
+
+def cmd_dispatch(a):
+    table = L.Table.load(a.lanes) if a.lanes else L.Table()
+    hosts = hosts_arg(a.hosts)
+    known = set(table.lanes)
+    bad = [h for h in hosts if h not in known]
+    if bad:
+        raise Og2Error(f"--hosts: {', '.join(bad)} not in the lane table ({', '.join(sorted(known))})")
+    shares = load_budgets(a.budgets)
+    if a.sources:
+        keep = {s.strip() for s in a.sources.split(",")}
+        shares = {k: v for k, v in shares.items() if k in keep or B.source_of(k) in keep}
+    run = a.run or (f"og2-dry-c{a.cycle}" if a.dry else f"og2-{time.strftime('%Y%m%d')}-c{a.cycle}")
+    if a.dry:
+        return dry(a, table, hosts, shares, run)
+    WT.refuse_leaks()
+    built = [c for c in J.BUILT if c != "noop"]
+    if not built and not a.classes:
+        raise Og2Error("no grind class is built yet (fuzz OG2-4, prop OG2-5, guest OG2-6, faultguest/rescuer OG2-7, "
+                       "fault OG2-8, layout OG2-9, san/mutants OG2-10, replay/minimize OG2-11): nothing to dispatch")
+    classes = [c.strip() for c in a.classes.split(",")] if a.classes else built
+    lock = DP.DispatchLock()
+    lock.acquire(run, a.cycle)
+    try:
+        rem = R.Remote()
+        if not a.no_sync:
+            rec = WT.make(WT_DIR(), worktree=a.worktree)
+            say(f"og2: og2-wt at {rec['commit'] or 'the working tree'}; overlay {rec['overlay'] or 'none yet'}")
+            for h, (rc, err) in WT.push(rem, hosts, WT_DIR()).items():
+                if rc:
+                    raise Og2Error(f"{h}: og2-wt push failed: {err}")
+        if a.after_net:
+            ok = DP.after_net(mac_root(), parse_duration(a.after_net))
+            say("og2: the net's runs have their first host jobs" if ok else "og2: --after-net: waited it out")
+        now = time.time()
+        window_s = parse_duration(a.wall)
+        cut = parse_utc(a.cutoff) if a.cutoff else now + window_s + B.CUTOFF_MARGIN_S
+        shares = B.scaled(shares, B.PLAN_SLOT_HOURS * window_s / (B.GRIND_HOURS * B.HOUR))
+
+        def prefer(ok, u):
+            needs = "rescuer" if u["cls"] == "rescuer" else None
+            return rem.pick_host(ok, J.reserve_of(u), u.get("guest"), needs)
+
+        p = DP.Planner(table, hosts, shares, run, a.cycle, cut, now + window_s, classes=classes,
+                       tools=tools_arg(a.tools), prefer=prefer)
+        return DP.Dispatcher(p, rem, hosts, run, mac_root()).run_loop()
+    finally:
+        lock.release()
+
+
+def WT_DIR():
+    from og2lib import wt_dir
+    return wt_dir()
+
+
+def cmd_status(a):
+    info = read_json(os.path.join(og2_root(), ".lock-dispatch.json"))
+    if info and pid_alive(info.get("pid")):
+        say(f"dispatch: pid {info['pid']}, run {info.get('run')}, cycle {info.get('cycle')}, since {info.get('start')}")
+    else:
+        say("dispatch: not running")
+    run = a.run or (info or {}).get("run")
+    if not run:
+        return 0
+    st = read_json(os.path.join(og2_root(), "runs", run, "dispatch.json")) or {}
+    jobs = st.get("jobs") or {}
+    by = {}
+    for j, d in jobs.items():
+        by.setdefault(d.get("host"), []).append(j)
+    say(f"run {run}: {len(jobs)} job(s) started" + (f", as of {st.get('t')}" if st else ""))
+    for h, js in sorted(by.items()):
+        say(f"  {h}: {len(js)}")
+    if a.probe:
+        rem = R.Remote()
+        for h in hosts_arg(a.hosts, st.get("hosts") or L.GRIND_HOSTS):
+            pr = rem.probe(h, run)
+            if pr.get("error"):
+                say(f"  {h}: probe: {pr['error']}")
+                continue
+            cnt = {}
+            for pj in pr.get("jobs") or ():
+                cnt[pj["status"]] = cnt.get(pj["status"], 0) + 1
+            say(f"  {h}: " + (", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) or "no jobs")
+                + ("  [stop file]" if pr.get("stop") else "") + ("  [t2 batch beacon]" if pr.get("beacon") else ""))
+    return 0
+
+
+def is_dispatch(pid):
+    """The proof a pid is og2's dispatcher: its argv has .../og2 followed by dispatch or grind."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            argv = [x.decode(errors="replace") for x in f.read().split(b"\0")]
+    except OSError:
+        return False
+    return any(os.path.basename(x) == "og2" and argv[i + 1] in ("dispatch", "grind")
+               for i, x in enumerate(argv[:-1]))
+
+
+def cmd_stop(a):
+    if a.run and a.hosts:
+        rem = R.Remote()
+        for h in hosts_arg(a.hosts):
+            rc, out, err = rem.run(h, f"python3 {R.HOST_OG2} stop {a.run}")
+            say(f"{h}: {'stop files touched' if rc == 0 else 'failed: ' + (err or out).strip()[-200:]}")
+        return 0
+    info = read_json(os.path.join(og2_root(), ".lock-dispatch.json"))
+    if not info or not pid_alive(info.get("pid")):
+        raise Og2Error("no live og2 dispatch (OG2_ROOT/.lock-dispatch.json); --run RUN --hosts H,H touches the "
+                       "hosts' stop files")
+    pid = int(info["pid"])
+    if not is_dispatch(pid):
+        raise Og2Error(f"pid {pid} is not og2 dispatch or grind (its /proc cmdline): not signalled")
+    os.kill(pid, 15)
+    say(f"TERM sent to og2 dispatch pid {pid} (run {info.get('run')}); its jobs end within 10 min")
+    return 0
+
+
+def cmd_collect(a):
+    st = read_json(os.path.join(og2_root(), "runs", a.run, "dispatch.json")) or {}
+    hosts = hosts_arg(a.hosts, st.get("hosts") or L.GRIND_HOSTS)
+    if not a.no_pull:
+        for h, (rc, err) in C.pull(R.Remote(), a.run, hosts).items():
+            if rc:
+                say(f"og2: {h}: collect: rsync exit {rc}: {err}")
+    found, results = C.index(a.run)
+    say(f"og2: collected {len(results)} job result(s), {len(found)} raw finding(s) for {a.run}")
+    return 0
+
+
+def cmd_dedup(a):
+    found = read_jsonl(os.path.join(C.run_dir(a.run), "collected.jsonl"))
+    rows, newby, probs, plants = D.run(found)
+    out = a.out or os.path.join(C.run_dir(a.run), "findings.tsv")
+    D.write_tsv(rows, out)
+    from og2lib import write_json
+    write_json(os.path.join(C.run_dir(a.run), "new-sigs.json"),
+               {f"{s}/{t}": v for (s, t), v in newby.items()})
+    n = sum(1 for r in rows if r["verdict"] == "new")
+    say(f"og2: {len(rows)} SIG(s), {n} new; {out}" + (f"; {plants} plant finding(s) left out" if plants else ""))
+    for p in probs:
+        say(f"og2: harness: {p}")
+    return 1 if probs else 0
+
+
+def cmd_fork_item(a):
+    meta = {k: getattr(a, k) for k in ("round", "host", "os", "fs", "summary") if getattr(a, k)}
+    d = FI.write(a.sig, meta, evidence=a.evidence or (), inputs=a.input or (), replay=a.replay)
+    say(d)
+    return 0
+
+
+def cmd_fork_prompt(a):
+    dest = FI.dest_for(a.controller, a.handoff_ssh)
+    p = FI.prompt(a.notes, a.label, a.round, {"restic": a.restic_ver, "rustic": a.rustic_ver}, dest)
+    probs = FI.check_prompt(p)
+    for x in probs:
+        say(f"og2: PROMPT.md: {x}")
+    say(p)
+    return 1 if probs else 0
+
+
+def cmd_grind(a):
+    os.environ.setdefault(LG.WORD_ENV, "og2-grind")
+    a.dry = False
+    a.run = run = a.run or f"og2-{time.strftime('%Y%m%d')}-c{a.cycle}"
+    rc = cmd_dispatch(a)
+    if rc not in (0, 5):
+        return rc
+    a2 = argparse.Namespace(run=run, hosts=a.hosts, no_pull=False, out=None)
+    cmd_collect(a2)
+    cmd_dedup(a2)
+    results = read_jsonl(os.path.join(C.run_dir(run), "results.jsonl"))
+    newby = {tuple(k.split("/", 1)): v for k, v in (read_json(os.path.join(C.run_dir(run), "new-sigs.json")) or {}).items()}
+    ok, why = LG.recording()
+    if ok:
+        bins = dict(p.split("=", 1) for p in (a.tool_versions or "").split(",") if "=" in p)
+        wtrec = read_json(os.path.join(WT_DIR(), ".og2-wt.json")) or {}
+        bins["holt"] = "code:" + (wtrec.get("holt_code") or LG.holt_code())
+        rs = LG.rows(run, results, newby, LG.inputs(bins), os.environ[LG.WORD_ENV], wtrec.get("commit"))
+        LG.write_rows(run, rs)
+    else:
+        say(f"og2: no ledger rows: {why}")
+    return rc
+
+
+def cmd_merge(a):
+    n, c = F.merge(a.dir)
+    say(f"og2: {n} event(s) and {c} dir(s) merged from {a.dir}")
+    return 0
+
+
+def cmd_flush(a):
+    LG.flush(a.run)
+    return 0
+
+
+def cmd_self_test(a):
+    tests = os.path.join(HERE, "tests")
+    r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", tests, "-t", tests] +
+                       (["-v"] if a.verbose else []), cwd=tests)
+    return r.returncode
+
+
+def later(word):
+    def f(_a):
+        print(f"og2 {word}: built in {LATER[word]} (docs/design/ottergrind2.md §16); not in this og2 yet",
+              file=sys.stderr)
+        return 3
+    return f
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="og2", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="word", required=True)
+
+    def disp_args(p, dry=True):
+        p.add_argument("cycle", type=int)
+        p.add_argument("--wall", default="10h")
+        p.add_argument("--hosts")
+        p.add_argument("--run")
+        p.add_argument("--after-net")
+        p.add_argument("--lanes", help="a lanes JSON (workflow arg lanes)")
+        p.add_argument("--budgets", help="a budgets JSON {item: slot-hours} (workflow arg budgets)")
+        p.add_argument("--sources", help="items or sources to grind (S1,S2bb,...)")
+        p.add_argument("--classes", help="job classes to plan (live default: the built ones)")
+        p.add_argument("--cutoff", help="UTC ISO: no job's wall past cutoff - 30 min")
+        p.add_argument("--tools", help="restic=ABS,rustic=ABS: the round's binaries")
+        p.add_argument("--no-sync", action="store_true")
+        p.add_argument("--worktree", action="store_true")
+        if dry:
+            p.add_argument("--dry", action="store_true")
+            p.add_argument("--net", default="both")
+            p.add_argument("--start", help="UTC ISO start for --dry (default now)")
+            p.add_argument("--json", action="store_true")
+
+    p = sp.add_parser("dispatch")
+    disp_args(p)
+    p.set_defaults(fn=cmd_dispatch)
+    p = sp.add_parser("grind")
+    disp_args(p, dry=False)
+    p.add_argument("--tool-versions", help="restic-bko=ver:...,rustic-bko=ver:... for the rows' bin group")
+    p.set_defaults(fn=cmd_grind)
+    p = sp.add_parser("status")
+    p.add_argument("run", nargs="?")
+    p.add_argument("--probe", action="store_true")
+    p.add_argument("--hosts")
+    p.set_defaults(fn=cmd_status)
+    p = sp.add_parser("stop")
+    p.add_argument("--run")
+    p.add_argument("--hosts")
+    p.set_defaults(fn=cmd_stop)
+    p = sp.add_parser("collect")
+    p.add_argument("run")
+    p.add_argument("--hosts")
+    p.add_argument("--no-pull", action="store_true", help="index what is collected already")
+    p.set_defaults(fn=cmd_collect)
+    p = sp.add_parser("dedup")
+    p.add_argument("run")
+    p.add_argument("--out")
+    p.set_defaults(fn=cmd_dedup)
+    p = sp.add_parser("fork-item")
+    p.add_argument("sig")
+    for k in ("round", "host", "os", "fs", "summary", "replay"):
+        p.add_argument(f"--{k}")
+    p.add_argument("--evidence", action="append")
+    p.add_argument("--input", action="append")
+    p.set_defaults(fn=cmd_fork_item)
+    p = sp.add_parser("fork-prompt")
+    p.add_argument("--notes", required=True)
+    p.add_argument("--label", required=True)
+    p.add_argument("--round", required=True)
+    p.add_argument("--restic-ver", default="?")
+    p.add_argument("--rustic-ver", default="?")
+    p.add_argument("--controller", choices=("linux-og", "mac-main"))
+    p.add_argument("--handoff-ssh")
+    p.set_defaults(fn=cmd_fork_prompt)
+    p = sp.add_parser("merge-findings")
+    p.add_argument("dir")
+    p.set_defaults(fn=cmd_merge)
+    p = sp.add_parser("ledger-flush")
+    p.add_argument("run")
+    p.set_defaults(fn=cmd_flush)
+    p = sp.add_parser("self-test")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.set_defaults(fn=cmd_self_test)
+    for w in LATER:
+        p = sp.add_parser(w)
+        p.add_argument("rest", nargs=argparse.REMAINDER)
+        p.set_defaults(fn=later(w))
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        return a.fn(a)
+    except Og2Error as e:
+        print(f"og2: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

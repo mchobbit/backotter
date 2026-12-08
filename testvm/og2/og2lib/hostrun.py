@@ -1,0 +1,305 @@
+"""og2-host's side (ottergrind2.md §3, §5.1, §11): run one job, answer the probe, stop.
+
+A job, as dispatch starts it on a host (from ~/backotter-work):
+
+  sh -c 'echo $$ >KEEP/launcher.pid; WEAR_TAG=og2:RUN:JOB CMP_RESERVE_STOP=KEEP/stop \
+         ./cmp-run.sh --reserve D M nice -n 19 python3 og2-wt/testvm/og2/og2-host run KEEP/job.json; \
+         echo $? >KEEP/launcher.exit'
+
+KEEP is /bkoscratch/og2/runs/RUN/JOB (kept: job.json, state.json, pids, result.json,
+verdict.json, findings.jsonl, artifacts/), RAM /mnt/bko-ram/og2-RUN-JOB (the live work; a
+PASS deletes it, otherwise its artifacts/ move to KEEP first).
+
+run_job(): refuses a bad job JSON; ends at once (STOPPED) when RUN/stop or KEEP/stop is there;
+starts the class's handler as a child in a session of its own, records it in KEEP/pids
+("PID proc"; a handler adds "PID root" for a root child and "PID qmp SOCKET" for a guest), and
+polls every POLL_S (30 s) for the stop files and its wall: on a stop, or past wall + 10 min, it
+ends only the pids in KEEP/pids: fuzzers (proc) SIGINT, then SIGKILL after GRACE_S (30 s);
+root children `sudo -n kill`; guests QMP quit.  The verdict: PASS (exit 0, no finding), FAIL
+(raw findings in KEEP/findings.jsonl), HARNESS (another exit, a class not built yet, the
+overrun), STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT); today only og2's
+test class `noop` (sleep; params: seconds, exit, finding, ignore_int).
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+from . import (Og2Error, canonical, host_root, jobs, pid_alive, ram_root, read_json, read_jsonl, short_host,
+               utc_now, write_json)
+
+POLL_S = float(os.environ.get("OG2_POLL_S") or 30)
+GRACE_S = float(os.environ.get("OG2_GRACE_S") or 30)
+T2_HOST_ROOT = os.environ.get("T2_HOST_ROOT") or "/bkoscratch/test2"
+VERDICTS = ("PASS", "FAIL", "HARNESS", "STOPPED")
+
+
+def keep_of(job):
+    return jobs.keep_dir(host_root(), job["run"], job["job"])
+
+
+def ram_of(job):
+    return jobs.ram_dir(ram_root(), job["run"], job["job"])
+
+
+def run_stop_path(run):
+    return os.path.join(host_root(), "runs", run, "stop")
+
+
+def stopped(job):
+    return os.path.exists(run_stop_path(job["run"])) or os.path.exists(os.path.join(keep_of(job), "stop"))
+
+
+# --- handlers -----------------------------------------------------------------------------
+
+NOOP = r"""
+import json, os, signal, sys, time
+p = json.loads(os.environ["OG2_PARAMS"])
+if p.get("ignore_int"):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+if p.get("finding"):
+    with open(os.path.join(os.environ["OG2_KEEP"], "findings.jsonl"), "a") as f:
+        for r in (p["finding"] if isinstance(p["finding"], list) else [p["finding"]]):
+            f.write(json.dumps(r) + "\n")
+end = time.time() + float(p.get("seconds", 0))
+while time.time() < end:
+    time.sleep(0.05)
+sys.exit(int(p.get("exit", 0)))
+"""
+
+
+def handler_argv(job):
+    """(argv, None) for a built class, (None, why) for one built in a later step."""
+    if job["cls"] == "noop":
+        return [sys.executable, "-c", NOOP], None
+    return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
+
+
+# --- pids and ending them -------------------------------------------------------------------
+
+def read_pids(keep):
+    out = []
+    try:
+        with open(os.path.join(keep, "pids"), encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].isdigit():
+                    out.append((int(parts[0]), parts[1], parts[2] if len(parts) > 2 else None))
+    except OSError:
+        pass
+    return out
+
+
+def add_pid(keep, pid, kind="proc", arg=None):
+    with open(os.path.join(keep, "pids"), "a", encoding="utf-8") as f:
+        f.write(f"{pid} {kind}{' ' + arg if arg else ''}\n")
+
+
+def qmp_quit(sock_path, timeout=10):
+    """QMP: capabilities, then quit.  True when the monitor took it."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        with s.makefile("rwb") as f:
+            f.readline()                                   # the greeting
+            for cmd in ({"execute": "qmp_capabilities"}, {"execute": "quit"}):
+                f.write((json.dumps(cmd) + "\n").encode())
+                f.flush()
+                f.readline()
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _child_signals():
+    """In the handler (before exec): SIGINT and SIGTERM back to their defaults.  A dispatcher started
+    under nohup hands its children SIGINT ignored, and an ignored signal stays ignored across exec:
+    a fuzzer would never see the stop's SIGINT."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def _signal(pid, kind, sig):
+    if kind == "root":
+        subprocess.run(["sudo", "-n", "kill", f"-{sig.name[3:]}", str(pid)], capture_output=True)
+        return
+    try:
+        os.killpg(pid, sig)          # the handler's own session (it leads it: start_new_session)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def running(pid):
+    """pid_alive, a zombie (exited, not reaped yet: our own child) counting as gone."""
+    if not pid_alive(pid):
+        return False
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
+            return f.read().rsplit(")", 1)[-1].split()[0] != "Z"
+    except (OSError, IndexError, ValueError):
+        return True
+
+
+def end_pids(keep, grace=None, sleep=time.sleep):
+    """Ends only KEEP/pids' processes: guests by QMP quit, the rest SIGINT, then SIGKILL after GRACE."""
+    grace = GRACE_S if grace is None else grace
+    ps = read_pids(keep)
+    for pid, kind, arg in ps:
+        if kind == "qmp" and arg:
+            qmp_quit(arg)
+        elif running(pid):
+            _signal(pid, kind, signal.SIGINT)
+    end = time.time() + grace
+    while time.time() < end and any(running(p) for p, k, _ in ps if k != "qmp"):
+        sleep(0.1)
+    for pid, kind, _ in ps:
+        if running(pid):
+            _signal(pid, kind, signal.SIGKILL)
+
+
+# --- the job ---------------------------------------------------------------------------------
+
+def _result(job, keep, verdict, rc, reason, start, ram):
+    n = len(read_jsonl(os.path.join(keep, "findings.jsonl")))
+    end = time.time()
+    res = {"job": job["job"], "run": job["run"], "cls": job["cls"], "source": job.get("source"),
+           "target": job.get("target"), "host": short_host(), "verdict": verdict, "exit": rc, "reason": reason,
+           "findings": n, "start": utc_now(start), "end": utc_now(end), "wall_s": int(end - start)}
+    write_json(os.path.join(keep, "result.json"), res)
+    write_json(os.path.join(keep, "verdict.json"), {"case": job["job"], "verdict": verdict, "t": utc_now(end)})
+    write_json(os.path.join(keep, "state.json"), {"status": "done", "pid": os.getpid(), "verdict": verdict,
+                                                  "start": utc_now(start), "end": utc_now(end)})
+    if os.path.isdir(ram):
+        if verdict != "PASS" and os.path.isdir(os.path.join(ram, "artifacts")):
+            shutil.move(os.path.join(ram, "artifacts"), os.path.join(keep, "artifacts"))
+        shutil.rmtree(ram, ignore_errors=True)
+    return res
+
+
+def run_job(path, poll=None, now=time.time):
+    """og2-host run JOB.json: the job's result (also KEEP/result.json)."""
+    poll = POLL_S if poll is None else poll
+    job = read_json(path)
+    errs = jobs.validate(job)
+    if errs:
+        raise Og2Error(f"{path}: bad job: {'; '.join(errs[:5])}")
+    if job.get("cls") not in jobs.CLASSES:
+        raise Og2Error(f"{path}: class {job.get('cls')!r}")
+    keep, ram = keep_of(job), ram_of(job)
+    os.makedirs(keep, exist_ok=True)
+    start = now()
+    if not os.path.exists(os.path.join(keep, "job.json")):
+        write_json(os.path.join(keep, "job.json"), job)
+    if stopped(job):
+        return _result(job, keep, "STOPPED", None, "a stop file was there before the job started", start, ram)
+    argv, why = handler_argv(job)
+    if argv is None:
+        return _result(job, keep, "HARNESS", None, why, start, ram)
+    os.makedirs(os.path.join(ram, "artifacts"), exist_ok=True)
+    env = dict(os.environ, OG2_JOB=os.path.join(keep, "job.json"), OG2_KEEP=keep, OG2_RAM=ram,
+               OG2_WALL_S=str(job["wall_s"]), OG2_PARAMS=canonical(job.get("params") or {}), TMPDIR=ram)
+    with open(os.path.join(keep, "handler.log"), "ab") as log:
+        p = subprocess.Popen(argv, cwd=ram, env=env, stdout=log, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=_child_signals)
+    add_pid(keep, p.pid, "proc")
+    write_json(os.path.join(keep, "state.json"), {"status": "running", "pid": os.getpid(), "child": p.pid,
+                                                  "start": utc_now(start)})
+    limit = start + job["wall_s"] + jobs.OVERRUN_S
+    verdict = reason = None
+    while True:
+        try:
+            rc = p.wait(timeout=poll)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if stopped(job):
+            verdict, reason = "STOPPED", "a stop file"
+        elif now() > limit:
+            verdict, reason = "HARNESS", f"past its wall + {jobs.OVERRUN_S // 60} min"
+        if verdict:
+            end_pids(keep)
+            try:
+                rc = p.wait(timeout=GRACE_S + 5)
+            except subprocess.TimeoutExpired:
+                rc = None
+            break
+    if verdict is None:
+        n = len(read_jsonl(os.path.join(keep, "findings.jsonl")))
+        if n:
+            verdict, reason = "FAIL", f"{n} raw finding{'s' if n != 1 else ''}"
+        elif rc == 0:
+            verdict = "PASS"
+        else:
+            verdict, reason = "HARNESS", f"handler exit {rc}"
+    return _result(job, keep, verdict, rc, reason, start, ram)
+
+
+# --- the probe and stop -----------------------------------------------------------------------
+
+def job_status(keep):
+    st = read_json(os.path.join(keep, "state.json")) or {}
+    if st.get("status") == "done":
+        return "done"
+    if st.get("status") == "running":
+        return "running" if pid_alive(st.get("pid")) else "dead"
+    try:
+        with open(os.path.join(keep, "launcher.exit")) as f:
+            ex = f.read().strip()
+        return "left" if ex == "75" else "dead"
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(keep, "launcher.pid")) as f:
+            lp = f.read().strip()
+        return "waiting" if pid_alive(lp) else "dead"
+    except OSError:
+        return "dead"
+
+
+def probe(run):
+    """{host, run, stop, beacon, jobs: [{job, status, cls, reserve, slots, vm, verdict}]}."""
+    base = os.path.join(host_root(), "runs", run)
+    out = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    for n in names:
+        keep = os.path.join(base, n)
+        j = read_json(os.path.join(keep, "job.json"))
+        if not isinstance(j, dict):
+            continue
+        res = read_json(os.path.join(keep, "result.json")) or {}
+        out.append({"job": n, "status": job_status(keep), "cls": j.get("cls"), "reserve": j.get("reserve"),
+                    "slots": j.get("slots"), "vm": j.get("vm"), "item": j.get("item"), "verdict": res.get("verdict")})
+    return {"host": short_host(), "run": run, "stop": os.path.exists(run_stop_path(run)),
+            "beacon": os.path.exists(os.path.join(T2_HOST_ROOT, "batch-running.json")), "jobs": out}
+
+
+def stop(run, job_ids=()):
+    """Touch RUN/stop (no JOB: the whole run) and each job's KEEP/stop (so a waiting --reserve
+    leaves by CMP_RESERVE_STOP, exit 75)."""
+    base = os.path.join(host_root(), "runs", run)
+    os.makedirs(base, exist_ok=True)
+    touched = []
+    if not job_ids:
+        open(run_stop_path(run), "a").close()
+        touched.append(run_stop_path(run))
+        job_ids = [n for n in sorted(os.listdir(base)) if os.path.isdir(os.path.join(base, n))]
+    for j in job_ids:
+        d = os.path.join(base, j)
+        if os.path.isdir(d):
+            open(os.path.join(d, "stop"), "a").close()
+            touched.append(os.path.join(d, "stop"))
+    return touched

@@ -473,18 +473,78 @@ impl Sys {
     }
 
     pub fn p(&self, abs: &str) -> PathBuf {
-        if let Some((upper, rel)) = self.etc_upper_of(abs) {
-            // The overlay's upper layer wins; a whiteout (a 0:0 character
-            // device) hides the lower file: a path that isn't there.
-            match upper.symlink_metadata() {
-                Ok(m) if is_whiteout(&m) => {
-                    return self.root.join(".bko-holt-whiteout").join(rel);
+        self.p_at(abs, true, 0)
+    }
+
+    /// `p` without following a link that is the path's last part in /etc's
+    /// overlay upper: what `readlink` and `exists` look at.
+    fn p_nofollow(&self, abs: &str) -> PathBuf {
+        self.p_at(abs, false, 0)
+    }
+
+    /// `p`, through /etc's overlay (`SourceChroot::etc_upper`, `etc_overlay`).
+    /// A link in the upper layer is followed here, as the running system's
+    /// kernel would (the last part only when FOLLOW): its target is taken
+    /// from the link's directory in /etc, not the upper directory's, and
+    /// read through the overlay again; DEPTH counts the links followed.
+    fn p_at(&self, abs: &str, follow: bool, depth: u32) -> PathBuf {
+        let plain = || self.root.join(abs.trim_start_matches('/'));
+        match self.etc_overlay(abs) {
+            None | Some(Layer::Lower) => plain(),
+            Some(Layer::Hidden(rel)) => self.root.join(".bko-holt-whiteout").join(rel),
+            Some(Layer::Via(next)) if depth < 8 => self.p_at(&next, follow, depth + 1),
+            Some(Layer::Via(_)) => plain(),
+            Some(Layer::Upper(p)) => match std::fs::read_link(&p) {
+                Ok(t) if follow && depth < 8 => {
+                    let dir = abs.rsplit_once('/').map_or("", |(d, _)| d);
+                    self.p_at(&link_target(dir, &t.to_string_lossy()), true, depth + 1)
                 }
-                Ok(_) => return upper,
-                Err(_) => {}
+                _ => p,
+            },
+        }
+    }
+
+    /// Which layer of /etc's overlay ABS (in /etc) is read from, as the
+    /// kernel's overlay would: the upper's file when it has one; hidden
+    /// when the upper has a whiteout (a 0:0 character device) for it or a
+    /// directory above it, a file above it, or an opaque directory above it
+    /// and not it; through a link the upper has for a directory above it,
+    /// the path that names (`Layer::Via`); else the lower's.  None when /etc
+    /// isn't read through an overlay.
+    fn etc_overlay(&self, abs: &str) -> Option<Layer> {
+        let (upper, rel) = self.etc_upper_of(abs)?;
+        let up = self.source.as_ref()?.etc_upper.as_deref()?;
+        let base = self.root.join(up.trim_start_matches('/'));
+        let comps: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        if comps.is_empty() {
+            return Some(if base.is_dir() {
+                Layer::Upper(base)
+            } else {
+                Layer::Lower
+            });
+        }
+        let mut at = base;
+        let mut opaque = false;
+        for (i, c) in comps.iter().enumerate() {
+            at = at.join(c);
+            let last = i + 1 == comps.len();
+            match at.symlink_metadata() {
+                Ok(m) if is_whiteout(&m) => return Some(Layer::Hidden(rel)),
+                Ok(_) if last => return Some(Layer::Upper(upper)),
+                Ok(m) if m.file_type().is_symlink() => {
+                    let t = std::fs::read_link(&at).ok()?;
+                    let dir = format!("/etc/{}", comps[..i].join("/"));
+                    let rest = comps[i + 1..].join("/");
+                    let to = link_target(dir.trim_end_matches('/'), &t.to_string_lossy());
+                    return Some(Layer::Via(format!("{}/{rest}", to.trim_end_matches('/'))));
+                }
+                Ok(m) if m.is_dir() => opaque = opaque || is_opaque(&at),
+                Ok(_) => return Some(Layer::Hidden(rel)),
+                Err(_) if opaque => return Some(Layer::Hidden(rel)),
+                Err(_) => return Some(Layer::Lower),
             }
         }
-        self.root.join(abs.trim_start_matches('/'))
+        Some(Layer::Lower)
     }
 
     /// For a path in /etc when /etc is read through an overlay
@@ -584,43 +644,53 @@ impl Sys {
     /// In /etc read through an overlay (`SourceChroot::etc_upper`): the
     /// lower directory's and the upper's, less the upper's whiteouts.
     pub fn list(&self, abs: &str) -> Vec<String> {
-        let names = |p: &Path| -> Vec<(String, bool)> {
+        // (name, whether a whiteout): only looked at in an overlay's upper.
+        let names = |p: &Path, wh: bool| -> Vec<(String, bool)> {
             std::fs::read_dir(p)
                 .map(|rd| {
                     rd.filter_map(Result::ok)
                         .map(|e| {
-                            let wh = e.metadata().is_ok_and(|m| is_whiteout(&m));
-                            (e.file_name().to_string_lossy().into_owned(), wh)
+                            let w = wh && e.metadata().is_ok_and(|m| is_whiteout(&m));
+                            (e.file_name().to_string_lossy().into_owned(), w)
                         })
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        let mut v: Vec<String> = if let Some((upper, _)) = self.etc_upper_of(abs) {
-            let lower = self.root.join(abs.trim_start_matches('/'));
-            let up = names(&upper);
-            let mut all: Vec<String> = names(&lower)
+        let mut v: Vec<String> = match self.etc_overlay(abs) {
+            Some(Layer::Upper(upper)) if upper.is_dir() => {
+                let up = names(&upper, true);
+                let mut all: Vec<String> = if is_opaque(&upper) {
+                    Vec::new()
+                } else {
+                    let lower = self.root.join(abs.trim_start_matches('/'));
+                    names(&lower, false)
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .filter(|n| !up.iter().any(|(u, _)| u == n))
+                        .collect()
+                };
+                all.extend(up.into_iter().filter(|(_, wh)| !wh).map(|(n, _)| n));
+                all
+            }
+            Some(Layer::Hidden(_)) => Vec::new(),
+            _ => names(&self.p(abs), false)
                 .into_iter()
                 .map(|(n, _)| n)
-                .filter(|n| !up.iter().any(|(u, _)| u == n))
-                .collect();
-            all.extend(up.into_iter().filter(|(_, wh)| !wh).map(|(n, _)| n));
-            all
-        } else {
-            names(&self.p(abs)).into_iter().map(|(n, _)| n).collect()
+                .collect(),
         };
         v.sort_by(|a, b| natural_cmp(a, b));
         v
     }
 
     pub fn readlink(&self, abs: &str) -> Option<String> {
-        std::fs::read_link(self.p(abs))
+        std::fs::read_link(self.p_nofollow(abs))
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     }
 
     pub fn exists(&self, abs: &str) -> bool {
-        self.p(abs).symlink_metadata().is_ok()
+        self.p_nofollow(abs).symlink_metadata().is_ok()
     }
 
     pub fn is_dir(&self, abs: &str) -> bool {
@@ -851,13 +921,96 @@ const fn nofollow_nonblock() -> Option<i32> {
     }
 }
 
-/// Compares names with runs of digits as numbers: "sda2" < "sda10".
 /// An overlayfs whiteout: a character device numbered 0:0.
 fn is_whiteout(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     m.file_type().is_char_device() && m.rdev() == 0
 }
 
+/// The layer of /etc's overlay a path is read from (`Sys::etc_overlay`).
+enum Layer {
+    /// The upper directory's file (its path).
+    Upper(PathBuf),
+    /// Through a link the upper has for a directory above it: this path
+    /// (absolute, in the source) instead.
+    Via(String),
+    /// Not there: whited out, or below an opaque directory (the path below
+    /// /etc).
+    Hidden(String),
+    /// The lower /etc's.
+    Lower,
+}
+
+/// Whether the directory at P is an overlayfs opaque directory (its
+/// `trusted.overlay.opaque` or, for an overlay mounted with userxattr,
+/// `user.overlay.opaque` xattr is "y"): the lower layer shows nothing
+/// through it.  Off Linux, never.
+fn is_opaque(p: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn lgetxattr(
+                path: *const std::os::raw::c_char,
+                name: *const std::os::raw::c_char,
+                value: *mut std::os::raw::c_void,
+                size: usize,
+            ) -> isize;
+        }
+        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+            return false;
+        };
+        for name in [c"trusted.overlay.opaque", c"user.overlay.opaque"] {
+            let mut buf = [0u8; 4];
+            // SAFETY: C and NAME are NUL-terminated; BUF is writable for
+            // its length, which is passed.
+            let n = unsafe {
+                lgetxattr(
+                    c.as_ptr(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n >= 1 && buf[0] == b'y' {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// Where a link in directory DIR (absolute) with target T points: T if
+/// absolute, else T from DIR; `.` and `..` taken out (`lexical_normal`).
+fn link_target(dir: &str, t: &str) -> String {
+    if t.starts_with('/') {
+        lexical_normal(t)
+    } else {
+        lexical_normal(&format!("{dir}/{t}"))
+    }
+}
+
+/// ABS with `.` and `..` taken out lexically (`..` above / stays at /).
+fn lexical_normal(abs: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for c in abs.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// Compares names with runs of digits as numbers: "sda2" < "sda10".
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
@@ -2071,5 +2224,41 @@ mod tests {
         // Only /etc: /etcetera and the rest read as they are.
         assert_eq!(off.read("/var/lib/other").as_deref(), Some("v"));
         assert_eq!(off.p("/etcetera"), run.p("/etcetera"));
+        // A link in the upper reads from its place in /etc, not from the
+        // upper directory (os-release -> ../usr/lib/os-release); readlink
+        // gives its target as it is.
+        t.file("/usr/lib/os-release", "ID=vanilla\n")
+            .file("/usr/share/zoneinfo/Europe/Rome", "TZif")
+            .symlink(&format!("{up}/os-release"), "../usr/lib/os-release")
+            .symlink(
+                &format!("{up}/localtime"),
+                "/usr/share/zoneinfo/Europe/Rome",
+            )
+            .file(&format!("{up}/real/d/f"), "upper f")
+            .symlink(&format!("{up}/alias"), "real")
+            .file("/etc/real/d/g", "lower g");
+        assert_eq!(off.read("/etc/os-release").as_deref(), Some("ID=vanilla\n"));
+        assert_eq!(
+            off.readlink("/etc/os-release").as_deref(),
+            Some("../usr/lib/os-release")
+        );
+        assert_eq!(
+            off.readlink("/etc/localtime").as_deref(),
+            Some("/usr/share/zoneinfo/Europe/Rome")
+        );
+        assert_eq!(off.read("/etc/localtime").as_deref(), Some("TZif"));
+        assert!(off.exists("/etc/os-release"));
+        // A directory link in the upper: the path below it through the
+        // overlay again (upper's f, the lower's g shows through).
+        assert_eq!(off.read("/etc/alias/d/f").as_deref(), Some("upper f"));
+        assert_eq!(off.read("/etc/alias/d/g").as_deref(), Some("lower g"));
+        assert_eq!(
+            off.list("/etc/real/d"),
+            vec!["f".to_string(), "g".to_string()]
+        );
+        // A file in the upper where the path goes on: nothing below it.
+        assert_eq!(off.read("/etc/machine-id/x"), None);
+        // The running system: no overlay read (the kernel's does).
+        assert_eq!(run.read("/etc/os-release"), None);
     }
 }

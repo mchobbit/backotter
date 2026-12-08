@@ -2467,7 +2467,13 @@ pub fn build_with(
     // and a BIOS machine's dump then has no boot entries, the stick's.
     let esp_devs: Vec<String> = esps.iter().map(|(d, _)| d.clone()).collect();
     let uefi = crate::efi::machine_is_uefi(sys, &efi_boot, &mbr_codes, &esp_devs);
-    let efi_boot = if uefi { efi_boot } else { Value::Null };
+    // And a UEFI machine's keeps NVRAM's, not what the stick's boot set
+    // (efi::offline_boot).
+    let efi_boot = if uefi {
+        crate::efi::offline_boot(sys, efi_boot)
+    } else {
+        Value::Null
+    };
 
     let known: Vec<Record> = abroot
         .iter()

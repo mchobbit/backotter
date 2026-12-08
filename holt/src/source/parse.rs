@@ -535,7 +535,9 @@ fn keep_for(fstype: &str) -> &'static [&'static str] {
             "check",
             "errors",
         ],
-        "ext2" | "ext3" | "ext4" => &["errors", "acl", "noacl", "user_xattr", "nouser_xattr"],
+        // Not noacl or nouser_xattr: on the read-only mount they would
+        // hide ACLs and user xattrs the disk holds from the backup.
+        "ext2" | "ext3" | "ext4" => &["errors", "acl", "user_xattr"],
         "xfs" => &["logdev", "rtdev", "nouuid"],
         _ => &[],
     }
@@ -546,7 +548,9 @@ fn keep_for(fstype: &str) -> &'static [&'static str] {
 /// plus those of its own that shape what is read or how the mount shows
 /// (`KEEP_ANY`, `keep_for`), so the tree and the dump read as on the
 /// running system (S3: vfat's umask and utf8, ext4's errors= and noatime).
-/// Whatever writes, repairs or only matters read-write is left out.  A
+/// Whatever writes, repairs or only matters read-write is left out, and
+/// so are what would hide what the disk holds (`noacl`, `nouser_xattr`)
+/// or panic the stick (`errors=panic`).  A
 /// vfat line that doesn't say gets `utf8`, as the distributions' kernels
 /// default to (CONFIG_FAT_DEFAULT_UTF8) and the stick's doesn't: without
 /// it a name outside ASCII reads in the stick's iocharset, not as the
@@ -560,7 +564,10 @@ pub fn fs_options(fstype: &str, fstab: &str) -> String {
     let keep = keep_for(fstype);
     for o in fstab.split(',').map(str::trim).filter(|o| !o.is_empty()) {
         let k = o.split('=').next().unwrap_or(o);
-        if (KEEP_ANY.contains(&o) || keep.contains(&k)) && !out.contains(&o) {
+        // errors=panic would panic the stick on a damaged filesystem in
+        // the middle of the backup; its read-only mount returns the error.
+        if (KEEP_ANY.contains(&o) || keep.contains(&k)) && o != "errors=panic" && !out.contains(&o)
+        {
             out.push(o);
         }
     }
@@ -572,6 +579,24 @@ pub fn fs_options(fstype: &str, fstab: &str) -> String {
         out.push("utf8");
     }
     out.join(",")
+}
+
+/// The options a FSTYPE mount falls back to when the stick's kernel
+/// refuses fstab's (OPTS, `fs_options`'): `clean_options`, and for vfat
+/// the `utf8` OPTS asked for, so names outside ASCII still read as on the
+/// running system (a codepage the stick lacks is what's dropped).
+pub fn fallback_options(fstype: &str, opts: &str) -> String {
+    let clean = clean_options(fstype);
+    let utf8 = fstype == "vfat"
+        && opts.split(',').map(str::trim).any(|o| {
+            o == "utf8"
+                || (o.starts_with("utf8=") && !matches!(o, "utf8=0" | "utf8=no" | "utf8=false"))
+        });
+    if utf8 {
+        format!("{clean},utf8")
+    } else {
+        clean.to_string()
+    }
 }
 
 /// The options of a read-only mount that replays no log (S1): ext3/4

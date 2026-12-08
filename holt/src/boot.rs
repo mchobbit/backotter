@@ -1365,11 +1365,13 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
             } else if lc.iter().any(|f| f.ends_with(&format!("/{}", n.grub))) {
                 name = Some("grub");
                 why.push(format!("an ESP holds {}", n.grub));
-                // Offline, with no boot entry to tell by: shim in the same
+                // Offline, with no boot entry that names the loader: shim in the same
                 // directory loads it (EFI/ubuntu/shimx64.efi beside
                 // EFI/ubuntu/grubx64.efi); the running system's MOK
                 // variables would have said so.
-                if e.offline && e.current_file.is_none() && !shim {
+                // Also when NVRAM's entry named nothing known (a shared
+                // ESP's Windows Boot Manager, the fallback path).
+                if e.offline && !shim {
                     let beside = lc.iter().find_map(|f| {
                         let dir = f.strip_suffix(&format!("/{}", n.grub))?;
                         let s = format!("{dir}/{}", n.shim);
@@ -1491,7 +1493,9 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
 /// The file of the first boot entry in NVRAM's `BootOrder` (EFI_BOOT,
 /// `crate::efi::boot_json`) whose partition is one of ESP_DEVS, the
 /// system's own ESPs: in a source the stick opened, what the firmware
-/// boots when the stick is gone.
+/// boots when the stick is gone.  Windows Boot Manager's entry on a
+/// shared ESP (`\EFI\Microsoft\`) is never the Linux system's loader,
+/// so passed over.
 pub(crate) fn offline_boot_file(efi_boot: &Value, esp_devs: &[String]) -> Option<String> {
     let mut entries: Vec<(u64, String)> = efi_boot
         .get("entries")
@@ -1507,6 +1511,11 @@ pub(crate) fn offline_boot_file(efi_boot: &Value, esp_devs: &[String]) -> Option
                 e.get("in_boot_order").and_then(Value::as_u64)?,
                 e.get("file").and_then(Value::as_str)?.to_string(),
             ))
+        })
+        .filter(|(_, f)| {
+            !f.to_ascii_uppercase()
+                .replace('/', "\\")
+                .contains("\\EFI\\MICROSOFT\\")
         })
         .collect();
     entries.sort();
@@ -2091,6 +2100,58 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             v.get("evidence").and_then(Value::as_array).map(Vec::len),
             Some(4)
         );
+    }
+
+    #[test]
+    fn offline_loader_past_a_shared_esps_other_entries() {
+        // NVRAM's first entry for the system's ESP is Windows Boot
+        // Manager's: passed over for the system's own.
+        let entry = |n: u64, dev: &str, file: &str| {
+            Obj::new()
+                .set("in_boot_order", n)
+                .set("file", file)
+                .set("partition", Obj::new().set("device", dev).build())
+                .build()
+        };
+        let nv = Obj::new()
+            .set(
+                "entries",
+                vec![
+                    entry(0, "nvme0n1p1", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
+                    entry(1, "sdz1", "\\EFI\\stick\\BOOTX64.EFI"),
+                    entry(2, "nvme0n1p1", "\\EFI\\ubuntu\\shimx64.efi"),
+                ],
+            )
+            .build();
+        assert_eq!(
+            offline_boot_file(&nv, &["nvme0n1p1".into()]).as_deref(),
+            Some("\\EFI\\ubuntu\\shimx64.efi")
+        );
+        // An entry that names nothing known (the fallback path, not a copy
+        // of shim): shim beside grubx64.efi on the ESP still tells.
+        let p = pk(&["grub-efi-amd64-signed", "shim-signed"]);
+        let ev = |offline: bool| Evidence {
+            uefi: true,
+            current_file: Some("\\EFI\\BOOT\\BOOTX64.EFI".into()),
+            loader_info: None,
+            shim_variables: false,
+            mbr_codes: vec![],
+            packages: &p,
+            esp_files: vec![
+                "EFI/BOOT/BOOTX64.EFI".into(),
+                "EFI/ubuntu/grubx64.efi".into(),
+                "EFI/ubuntu/shimx64.efi".into(),
+            ],
+            fallback_copy_of: None,
+            zbm_images: vec![],
+            offline,
+        };
+        let v = detect_loader(&ev(true));
+        assert_eq!(v.get("name").and_then(Value::as_str), Some("grub"));
+        assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
+        // The running system: as before (its MOK variables tell).
+        let v = detect_loader(&ev(false));
+        assert_eq!(v.get("via_shim"), Some(&Value::Bool(false)));
     }
 
     #[test]

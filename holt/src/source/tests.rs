@@ -2238,12 +2238,16 @@ fn fstab_options_the_stick_kernel_refuses_fall_back_to_the_clean_ones() {
     let o = opts(&["QM001"], &[("any", "/run/k")]);
     let (c, v) = open(&f, &o);
     ok_or_show(c, &v, &f);
-    assert!(f.called(&format!("mount -t vfat -o ro /dev/vda1 {ALT}/boot/efi")));
+    // The clean options, and the utf8 fstab's line got (names outside
+    // ASCII read as on the running system).
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,utf8 /dev/vda1 {ALT}/boot/efi"
+    )));
     let notes = v.get_arr("notes").unwrap();
     assert!(
         notes
             .iter()
-            .any(|n| n.as_str().is_some_and(|n| n.contains("with ro alone"))),
+            .any(|n| n.as_str().is_some_and(|n| n.contains("with ro,utf8 alone"))),
         "{notes:?}"
     );
     let (c, _) = super::close(&f, STATE);
@@ -2355,4 +2359,32 @@ fn fs_options_keep_what_shapes_the_tree_and_its_mount() {
     );
     // A type with nothing of its own kept: the clean options and flags.
     assert_eq!(fs_options("ext3", "noatime,barrier=1"), "ro,noload,noatime");
+    // Never what would hide the disk's ACLs or user xattrs from the
+    // backup, nor errors=panic on the stick.
+    assert_eq!(
+        fs_options("ext4", "noacl,nouser_xattr,errors=panic,acl"),
+        "ro,noload,acl"
+    );
+    assert_eq!(fs_options("ext2", "nouser_xattr"), "ro");
+    assert_eq!(
+        fs_options("vfat", "errors=panic,umask=022"),
+        "ro,umask=022,utf8"
+    );
+}
+
+#[test]
+fn fallback_options_keep_vfat_utf8() {
+    use super::parse::fallback_options;
+    // A codepage the stick's kernel lacks: dropped, utf8 kept.
+    assert_eq!(fallback_options("vfat", "ro,codepage=850,utf8"), "ro,utf8");
+    assert_eq!(fallback_options("vfat", "ro,utf8=1"), "ro,utf8");
+    assert_eq!(fallback_options("vfat", "ro,utf8=0,iocharset=koi8-r"), "ro");
+    assert_eq!(
+        fallback_options("ext4", "ro,noload,errors=remount-ro"),
+        "ro,noload"
+    );
+    assert_eq!(
+        fallback_options("xfs", "ro,norecovery,logdev=/dev/x"),
+        "ro,norecovery"
+    );
 }

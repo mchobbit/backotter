@@ -2232,8 +2232,9 @@ impl<'a> Opener<'a> {
                 // fstab's own options for / (errors=remount-ro, noatime),
                 // read from the root itself: mounted again with them, as
                 // the running system has it, when they add any.
+                let fstab_rel = self.fstab_path(root);
                 let own = self
-                    .read_in(&alt, "etc/fstab")
+                    .read_in(&alt, &fstab_rel)
                     .map(|t| crate::mounts::parse_fstab(&t))
                     .unwrap_or_default()
                     .into_iter()
@@ -2918,10 +2919,11 @@ impl<'a> Opener<'a> {
 
     /// SRC mounted at TARGET with OPTS, fstab's options for it
     /// (`parse::fs_options`); when that mount fails and OPTS aren't
-    /// `parse::clean_options`' alone (an option the stick's kernel doesn't
+    /// `parse::fallback_options`' (an option the stick's kernel doesn't
     /// take), with those, and a note.  btrfs's are its own either way.
     fn mount_with_fstab(&mut self, src: &str, target: &str, fstype: &str, opts: &str) -> R<()> {
-        let clean = parse::clean_options(fstype);
+        let clean = parse::fallback_options(fstype, opts);
+        let clean = clean.as_str();
         let first = self.mount_at(
             "mount_failed",
             src,

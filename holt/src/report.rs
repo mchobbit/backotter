@@ -501,6 +501,37 @@ impl Ctx<'_> {
         }
     }
 
+    /// The device an fstab UUID= or LABEL= names when no probe's superblock
+    /// holds it: one read with nothing recognised on it (`ReiserFS`, UDF,
+    /// GEFS), by udev's record of it.  For load/unrecognised.rs, which
+    /// refuses such a mount.  None where two have it, or udev runs none.
+    fn resolve_unprobed(&self, spec: &str) -> Option<String> {
+        let (key, val) = spec.split_once('=')?;
+        let (blkid, systemd) = tag_value(val);
+        let holds = |d: &Dev| {
+            let have = match key {
+                "UUID" => d.b.udev.get("ID_FS_UUID").map(str::to_string),
+                "LABEL" => d.b.udev.get("ID_FS_LABEL_ENC").map(udev_decode),
+                _ => None,
+            };
+            have.is_some_and(|h| {
+                [blkid, Some(systemd)]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| h == v || key == "UUID" && h.eq_ignore_ascii_case(v))
+            })
+        };
+        let mut found = self.devs.iter().filter(|d| {
+            d.read_ok
+                && d.contents.is_empty()
+                && d.table.is_none()
+                && d.b.holders.is_empty()
+                && holds(d)
+        });
+        let first = found.next()?;
+        found.next().is_none().then(|| first.b.name.clone())
+    }
+
     /// The device the tag KEY=VAL (its value unquoted) names, and why, if
     /// more than one holds it.  AT: the fstab entry's mount point.
     ///
@@ -2121,6 +2152,7 @@ pub fn build_with(
         .flatten()
         .map(|e| {
             let (to, why) = ctx.resolve_noted(sys, &e.spec, Some(&e.file));
+            let to = to.or_else(|| ctx.resolve_unprobed(&e.spec));
             (e, to, why)
         })
         .collect();
@@ -2516,7 +2548,7 @@ pub fn build_with(
     );
     let time = crate::tz::json(sys, None, generated);
 
-    let mut out = Obj::new()
+    let out = Obj::new()
         .set("format", FORMAT)
         .set("schema", SCHEMA)
         .set(
@@ -2535,8 +2567,12 @@ pub fn build_with(
         .set("keyboard", keyboard)
         .set("time", time);
     drop(activated); // deactivated before the warnings are taken
+    let mut out = out.build();
+    for w in crate::load::unrecognised::dump_warnings(&out) {
+        sys.warn(w);
+    }
     out.put("warnings", sys.warnings());
-    out.build()
+    out
 }
 
 #[cfg(test)]
@@ -3663,6 +3699,48 @@ mod tests {
         }
     }
 
+    /// fstab's UUID= and LABEL= of a filesystem no probe knows (`ReiserFS`
+    /// here) resolve by udev's record, mounted or not, so the dump warns of
+    /// them as fstab's (load/unrecognised.rs).  Two with one name: neither.
+    #[test]
+    fn unprobed_tags_resolve_by_udev() {
+        let t = crate::testutil::Tree::new("unprobed-tags");
+        t.disk("sda", "8:0", &[0u8; 8192], 512)
+            .partition("sda", "sda1", "8:1", 1, 2, 8, &[0u8; 8192])
+            .partition("sda", "sda2", "8:2", 2, 10, 8, &[0u8; 8192])
+            .partition("sda", "sda3", "8:3", 3, 18, 8, &[0u8; 8192])
+            .partition("sda", "sda4", "8:4", 4, 26, 8, &[0u8; 8192])
+            .file("/run/udev/data/b8:1", "E:ID_FS_TYPE=reiserfs\nE:ID_FS_UUID=aaaa-01\n")
+            .file("/run/udev/data/b8:2", "E:ID_FS_TYPE=udf\nE:ID_FS_LABEL_ENC=old\\x20data\n")
+            .file("/run/udev/data/b8:3", "E:ID_FS_UUID=bbbb-02\n")
+            .file("/run/udev/data/b8:4", "E:ID_FS_UUID=bbbb-02\n")
+            .file(
+                "/etc/fstab",
+                "UUID=AAAA-01 /data reiserfs noauto 0 0\nLABEL=old\\040data /old udf noauto 0 0\nUUID=bbbb-02 /two reiserfs noauto 0 0\n",
+            );
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build_only(&s, None, "2026-12-07T00:00:00Z", &[]);
+        assert_eq!(
+            [0, 1, 2].map(|i| resolved(&v, "fstab", i).0),
+            [Some("sda1".to_string()), Some("sda2".to_string()), None],
+            "{}",
+            v.pretty()
+        );
+        let w: Vec<&str> = v
+            .get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|w| w.contains("nothing bko-holt recognises"))
+            .collect();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].starts_with("sda1: ") && w[0].contains("fstab mounts /data (reiserfs)"),
+            "{w:?}"
+        );
+    }
+
     /// A laptop dumped from itself with a backup drive (sda, mounted at
     /// /mnt/backup) and a stick (sdb, serial STICK1, active swap on it)
     /// plugged in.  --exclude-disk of either, by any form of its name, is
@@ -3721,6 +3799,19 @@ mod tests {
         let all = report(&[]);
         assert_eq!(names(&all, "disks", "name"), ["nvme0n1", "sda", "sdb"]);
         assert!(names(&all, "backup_sources", "path").contains(&"/mnt/backup".to_string()));
+        // These partitions hold nothing: each mounted one is warned of, by
+        // the report that has its disk (load/unrecognised.rs).
+        let warns = |v: &Value, dev: &str| {
+            let start = format!("{dev}: nothing bko-holt recognises is on it");
+            v.get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with(&start))
+        };
+        assert!(warns(&all, "sda1") && warns(&all, "nvme0n1p1"));
+        assert!(!warns(&by_only, "sda1") && warns(&by_only, "nvme0n1p1"));
         // The swap is the stick's: --exclude-disk refuses it, --only-disk
         // leaves it out without a word, as before.
         assert_eq!(

@@ -812,18 +812,32 @@ impl Builder<'_> {
             );
             self.coded(unread_problem(text, &full, l.bytes));
         }
+    }
+
+    /// A problem for each --accept-empty that answers nothing: neither an LV
+    /// of `unread` nor one of the devices with nothing recognised on them
+    /// (load/unrecognised.rs: their names NAMED and source names DEVS).
+    pub(crate) fn accept_empty_unknown(&mut self, named: &[&str], devs: &[&str]) {
+        let found = self.unread();
         for full in &self.opts.accept_empty {
-            if self.accepted.contains(full) {
+            if self.accepted.contains(full)
+                || named.contains(&full.as_str())
+                || devs.contains(&full.as_str())
+            {
                 continue;
             }
             let names: Vec<String> = found.iter().map(|l| format!("{}/{}", l.vg, l.lv)).collect();
+            let mut also = if names.is_empty() {
+                "this layout has none".to_string()
+            } else {
+                format!("those are {}", names.join(", "))
+            };
+            if !named.is_empty() {
+                let list = named.join(", ");
+                also = format!("{also}; nor a mounted device with nothing recognised on it ({list})");
+            }
             self.problems.push(format!(
-                "--accept-empty {full}: not an LV whose content the dump couldn't read; {}",
-                if names.is_empty() {
-                    "this layout has none".to_string()
-                } else {
-                    format!("those are {}", names.join(", "))
-                }
+                "--accept-empty {full}: not an LV whose content the dump couldn't read; {also}"
             ));
         }
     }

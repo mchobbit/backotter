@@ -558,6 +558,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         key_asks: vec![],
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
+        unmade: BTreeSet::new(),
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -620,6 +621,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.steamos_unrecognised();
     let partition = b.partition();
     let assemble = b.assemble();
+    b.unrecognised_problems();
     let format = b.format();
     let mount = b.mount();
     let restore = b.restore();
@@ -689,8 +691,11 @@ pub(crate) struct Builder<'a> {
     /// sits on: its item's inputs', walked down (`disks_under`).
     pub(crate) under: BTreeMap<String, Vec<String>>,
     /// --accept-empty's LVs (`VG/LV`) whose content the dump didn't read
-    /// (load/rawvol.rs).
+    /// (load/rawvol.rs), and its devices with nothing recognised on them.
     pub(crate) accepted: BTreeSet<String>,
+    /// Those devices (source names), which nothing mounts
+    /// (load/unrecognised.rs).
+    pub(crate) unmade: BTreeSet<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -6014,6 +6019,11 @@ impl Builder<'_> {
                 continue;
             };
             let src = crate::other::geli::fstab_src(self.layout, e, src);
+            // Nothing recognised there and --accept-empty given: no
+            // filesystem to mount (load/unrecognised.rs, which says so).
+            if self.unmade.contains(&src) {
+                continue;
+            }
             let Some(dev) = self.names.dev(&src) else {
                 self.notes
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));

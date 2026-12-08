@@ -50,6 +50,7 @@ pub mod transactional;
 pub mod truenas;
 pub mod umounttree;
 pub mod unflag;
+pub(crate) mod unrecognised;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
@@ -202,8 +203,10 @@ pub struct Options {
     /// planned; the layout's other pools are left untouched
     /// (layout.rs `only_pools`).  Empty: every pool.
     pub pools: Vec<String>,
-    /// --accept-empty VG/LV: an LV whose content the dump couldn't read
-    /// (inactive then) may come back empty (load/rawvol.rs).
+    /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
+    /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
+    /// device with nothing recognised on it may be left empty and unmounted
+    /// (load/unrecognised.rs).
     pub accept_empty: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
@@ -344,7 +347,7 @@ pub const USAGE: &str =
                      [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
                      [--fit SRC=PCT|SRC=fill]...
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
-                     [--reformat MOUNT=TYPE]... [--accept-empty VG/LV]...
+                     [--reformat MOUNT=TYPE]... [--accept-empty VG/LV|DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
@@ -399,7 +402,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     being a problem: a thin LV with nothing in it, a linear
                     or striped one with its old signatures cleared, a thin
                     snapshot as an empty thin LV of its own; plan says which.
-                    An LV whose content was read can't be named
+                    An LV whose content was read can't be named, but for:
+  --accept-empty DEV
+                    a partition, volume or disk (sda3, sd0d, vg/data) that
+                    the system mounts and that bko-holt recognised nothing on
+                    (GEFS, ReiserFS) gets no filesystem and isn't mounted,
+                    rather than being a problem.  Not /
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -669,14 +677,21 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" => {
                 let v = value(&mut it, a)?;
-                match v.split_once('/') {
-                    Some((vg, lv))
-                        if crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv) => {}
-                    _ => {
-                        return Err(format!(
-                            "--accept-empty {v}: give an LV as VG/LV, as the plan names it"
-                        ));
+                let ok = match v.split_once('/') {
+                    Some((vg, lv)) => {
+                        crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv)
                     }
+                    None => {
+                        !v.is_empty()
+                            && !v.starts_with('-')
+                            && v.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    }
+                };
+                if !ok {
+                    return Err(format!(
+                        "--accept-empty {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                    ));
                 }
                 if !o.accept_empty.contains(&v) {
                     o.accept_empty.push(v);
@@ -1430,7 +1445,16 @@ mod tests {
             "vg/x",
         ]);
         assert_eq!(o.accept_empty, vec!["pve/vm-100-disk-0", "vg/x"]);
-        for bad in ["x", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
+        // A device by its name in the layout (load/unrecognised.rs).
+        let o = opts(&[
+            "l",
+            "--accept-empty",
+            "sd0d",
+            "--accept-empty",
+            "vtbd0p4.eli",
+        ]);
+        assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
+        for bad in ["", "-x", "a b", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }

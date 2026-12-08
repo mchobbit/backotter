@@ -402,6 +402,16 @@ GELI provider and softraid volume, read back first as the layout's, so a
 resume goes on with `--only mount`, `restore`, `boot` and `close`
 (docs/design/holt-json.md, J14).
 
+A partition, volume or whole disk that fstab, the mounts or `backup_sources`
+name, with nothing on it that the dump recognised (GEFS, ReiserFS, UDF:
+`content` is null), can't be made again: `dump` warns of it and `plan`
+refuses the layout before anything is written.  `--accept-empty DEV` (sda3, sd0d, or VG/LV;
+never `/`) restores without it: it gets no filesystem and isn't mounted, and
+what the backup has under its mount point goes to the filesystem above.  A
+data partition, LV or md array nothing names only gets a note: it comes back
+empty.  Floppy, CD, loop and memory devices, and a whole disk only a `noauto`
+fstab line names, aren't judged (`src/load/unrecognised.rs`).
+
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and
 /var beneath it (the mount stage leaves out fstab's `ro`, on every system).

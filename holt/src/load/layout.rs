@@ -195,6 +195,45 @@ pub fn find_device<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
     all_devices(v).find(|d| d.get("name").and_then(Value::as_str) == Some(name))
 }
 
+/// Every block device's entry of layout V by its kernel name on the source:
+/// disks, their partitions, md arrays, device-mapper devices and OpenBSD's
+/// softraid volumes.
+pub(crate) fn device_in<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
+        for d in v
+            .at(&["storage", sect])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if d.get("name").and_then(Value::as_str) == Some(name) {
+                return Some(d);
+            }
+            // A BSD disklabel's partitions (other/) are the disk's too.
+            for k in ["partitions", "label_partitions"] {
+                for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    if p.get("name").and_then(Value::as_str) == Some(name) {
+                        return Some(p);
+                    }
+                }
+            }
+            // A GELI provider (FreeBSD's vtbd0p3.eli): its record, whose
+            // content is what's inside it.
+            for p in std::iter::once(d).chain(
+                d.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            ) {
+                if p.at(&["geli", "provider"]).and_then(Value::as_str) == Some(name) {
+                    return p.get("geli");
+                }
+            }
+        }
+    }
+    None
+}
+
 /// F on each of `all_devices(V)`, in the same order, for writing: a device
 /// before its partitions (which F may have changed).
 pub fn for_each_device_mut(v: &mut Value, mut f: impl FnMut(&mut Value)) {
@@ -379,38 +418,10 @@ impl Layout {
         }
     }
 
-    /// Every block device's entry by its kernel name on the source: disks,
-    /// their partitions, md arrays, device-mapper devices and OpenBSD's
-    /// softraid volumes.
+    /// Every block device's entry by its kernel name on the source
+    /// (`device_in`).
     pub fn device(&self, name: &str) -> Option<&Value> {
-        for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
-            for d in self.arr(&["storage", sect]) {
-                if d.get("name").and_then(Value::as_str) == Some(name) {
-                    return Some(d);
-                }
-                // A BSD disklabel's partitions (other/) are the disk's too.
-                for k in ["partitions", "label_partitions"] {
-                    for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
-                        if p.get("name").and_then(Value::as_str) == Some(name) {
-                            return Some(p);
-                        }
-                    }
-                }
-                // A GELI provider (FreeBSD's vtbd0p3.eli): its record, whose
-                // content is what's inside it.
-                for p in std::iter::once(d).chain(
-                    d.get("partitions")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten(),
-                ) {
-                    if p.at(&["geli", "provider"]).and_then(Value::as_str) == Some(name) {
-                        return p.get("geli");
-                    }
-                }
-            }
-        }
-        None
+        device_in(&self.v, name)
     }
 
     /// The content (filesystem, container, member signature) of a source device.

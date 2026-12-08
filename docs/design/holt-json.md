@@ -410,7 +410,10 @@ keeps today's behaviour.
   problem of a name that isn't such an LV are coded `other`, and it changes
   `plan_sha256` only where it changes a command (a linear or striped LV's
   wipe, a thin snapshot made as a thin LV).  bko-rescue passes it for each
-  LV the user agreed to on Review.
+  LV the user agreed to on Review.  `--accept-empty DEV` (2026-12-07,
+  unrecognised.rs) names a device, or an LV by `VG/LV`, that `fs_unrecognised`
+  refuses (its `dev`): it gets no filesystem and no mount.  bko-rescue doesn't
+  pass it yet.
 - `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
   coded `other`, not passed by bko-rescue yet, named by the problem's text.
 - `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
@@ -1556,6 +1559,7 @@ lists every one.
 | `kernel_cannot_mount` | kernelfs.rs `problems` (the running kernel can't mount what format would make) | `dev`, `type`, `mount`, `features` (empty: the kernel has no `type` at all; "the V4 format": an XFS without crc), `kernel`, `needs` (a text) | a newer image |
 | `reformat_refused` | reformat.rs | `mount`, `type`, `reason` (`not_linux`, `own_tools`, `grub_reads`, `not_convertible`, `same_type`, `multi_device`, `mounted_elsewhere`, `no_fsck`, `old_kernel`, `hibernation`, `no_uuid`, `twice`, `edited`, `other`: the mount isn't one --reformat finds, never offered by bko-rescue) | Advanced |
 | `lv_unread` | rawvol.rs `unread_problems`, `thin_problems`: an LV that wasn't active when the dump was made, so its content isn't in the backup | `lv` (`VG/LV`), `bytes` | Review: `--accept-empty` with that LV, on an explicit yes |
+| `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target) | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`; bko-rescue offers no button) |
 | `raw_image_missing` | rawlist.rs `check`: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, `size`, `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes` | another snapshot, or report |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |

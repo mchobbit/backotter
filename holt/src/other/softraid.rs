@@ -855,6 +855,41 @@ mod tests {
         v.at(path).and_then(Value::as_str)
     }
 
+    /// A volume's partition with nothing recognised on it that fstab mounts
+    /// is warned of; the chunk, which has none either, isn't
+    /// (load/unrecognised.rs).
+    #[test]
+    fn dump_warns_of_an_unrecognised_filesystem() {
+        let warned = |v: &Value| -> Vec<String> {
+            v.get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|w| w.contains("nothing bko-holt recognises"))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(warned(&dump()), Vec::<String>::new());
+        let (t, r) = guest();
+        let mut sd1 = vec![0u8; 64 * 512 + 131_072];
+        crate::parttable::build::mbr_entry(&mut sd1[..512], 3, 0x80, 0xa6, 64, 33_553_776);
+        t.file("/dev/rsd1c", &sd1);
+        let os = crate::osrel::parse("ID=openbsd\nVERSION_ID=\"8.0\"\n");
+        let v = super::super::labelled::report(
+            &Sys::new(t.root(), Box::new(r), true),
+            Family::OpenBsd,
+            Some(&os),
+            "x",
+        );
+        let w = warned(&v);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("sd1a: ") && w[0].contains("fstab mounts / (ffs)"),
+            "{w:?}"
+        );
+    }
+
     #[test]
     fn dump_reports_the_volume_as_a_virtual_disk() {
         let v = dump();

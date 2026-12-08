@@ -105,6 +105,7 @@ codes! {
         KernelCannotMount => "kernel_cannot_mount",
         ReformatRefused => "reformat_refused",
         LvUnread => "lv_unread",
+        FsUnrecognised => "fs_unrecognised",
         RawImageMissing => "raw_image_missing",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",

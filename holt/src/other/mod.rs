@@ -645,9 +645,13 @@ pub fn frame(
         .set("storage", storage)
         .set("boot", boot)
         .set("keyboard", keyboard)
-        .set("time", time);
+        .set("time", time)
+        .build();
+    for w in crate::load::unrecognised::dump_warnings(&out) {
+        sys.warn(w);
+    }
     out.put("warnings", sys.warnings());
-    out.build()
+    out
 }
 
 #[cfg(test)]

@@ -2273,7 +2273,9 @@ class Planner:
             for h in v.hosts:
                 im = ((self.ctx.facts.get(h) or {}).get("images") or {}).get(v.name) or {}
                 for name, hexd in sorted((im.get("bins") or {}).items()):
-                    if (name, hexd) in bins:
+                    # (bko-rescue: no family writes rows for it until rescue-tui.md's RT13; the
+                    # image's own bko-rescue, rescue-tty and rescue-profile checks vouch for it)
+                    if (name, hexd) in bins or name == "bko-rescue":
                         continue
                     res = bins[(name, hexd)] = self.judge_binary(v.name, name, hexd, im)
                     if res["state"] in ("none", "carried-other"):

@@ -146,12 +146,18 @@ fi
 # holt-bin and rescue-bin SHA256SUMS, as its facts took them; "none" for a
 # rescue-bin the plan's host had none of) refuse a host whose sets moved since
 # (a promotion, an img-refresh-holt.sh or img-refresh-rescue.sh): exit 5,
-# nothing moved, no done.exit written.
+# nothing moved, no done.exit written.  "none" with a rescue-bin/P/bko-rescue
+# and no SHA256SUMS (a refresh cut short) is refused the same way.
 for v in BKO_PLAN_BKO_BIN:$B BKO_PLAN_HOLT_BIN:$H BKO_PLAN_RESCUE_BIN:$RB; do
     k=${v%%:*} want=${!k:-} f=${v#*:}/SHA256SUMS
     [[ -n $want ]] || continue
     got=$(sha256sum <"$f" 2>/dev/null | cut -d' ' -f1)
-    [[ $want == none && ! -e $f ]] && continue
+    if [[ $want == none && ! -e $f ]]; then
+        # (bko-rescue there with no sums is a refresh cut short, not "none": unsealed, unchecked)
+        [[ $k == BKO_PLAN_RESCUE_BIN && -e $RB/$P/bko-rescue ]] || continue
+        echo "img-one: $RB/$P/bko-rescue is there and $f isn't (a refresh cut short): rerun stick/img-refresh-rescue.sh; not built" >&2
+        exit 5
+    fi
     if [[ $got != "$want" ]]; then
         g=${got:0:12}; [[ -n $g ]] || g=missing
         echo "img-one: $f is $g, the plan's is ${want:0:12}: the host's sets changed since the plan (C10); not built" >&2

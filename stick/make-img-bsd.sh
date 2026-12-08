@@ -250,7 +250,8 @@ else
     echo "make-img-bsd: no rustic-bko for $PLATFORM; the image will have restic-bko only" >&2
 fi
 cp "$BKO_HOLT_BIN/$PLATFORM/bko-holt" "$work/in/"
-if [[ -x $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]]; then
+# (-f, as img-one.sh's bko-bin.sha256 takes it; build.sh installs it at the full build's mode)
+if [[ -f $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]]; then
     cp "$BKO_RESCUE_BIN/$PLATFORM/bko-rescue" "$work/in/"
 else
     echo "make-img-bsd: warning: no $BKO_RESCUE_BIN/$PLATFORM/bko-rescue; the image will have no bko-rescue (optional until RT13)" >&2

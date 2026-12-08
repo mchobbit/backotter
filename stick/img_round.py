@@ -19,7 +19,8 @@ platform's action, deals the build units and writes RUN/plan.json.
    (a trial from a private copy); --facts-dir reads HOST.facts instead (tests).
 2. The round's sets.  Every reached builder's bko-bin, holt-bin and rescue-bin SHA256SUMS must be
    the reference's (rescue-bin's: none on each, or the same), or the plan is refused and names the
-   host (C1, C7, C10).  A host that isn't reached, or whose stick/ can't give facts, is named and
+   host (C1, C7, C10); a rescue-bin with a bko-rescue and no SHA256SUMS (a refresh cut short) is
+   refused too, not taken for none.  A host that isn't reached, or whose stick/ can't give facts, is named and
    gets nothing.  And bko-rescue goes with bko-holt (docs/design/rescue-tui.md, "The set and the
    images", RT9: rescue_check): for each platform the plan builds, the reference's holt-bin/P/COMMIT
    must be its rescue-bin/P/COMMIT or an ancestor of it (`git merge-base --is-ancestor` in this
@@ -473,6 +474,14 @@ def rescue_check(commits, plats, ancestor=is_ancestor):
     return bad, warn
 
 
+def unsealed_rescue(facts):
+    """True when FACTS (a host's) give a bko-rescue in rescue-bin and no rescue-bin SHA256SUMS:
+    img-refresh-rescue.sh removes the sums before its first copy and writes them last."""
+    if not facts or facts.get("errors") or (facts.get("sets") or {}).get("rescue-bin"):
+        return False
+    return any((c or {}).get("rescue_bin") for c in (facts.get("commits") or {}).values())
+
+
 def plan_round(gathered, builders, ref, rows, opts, today, table=None, ancestor=is_ancestor):
     """The whole decision, touching nothing: GATHERED {host: {"probe", "facts", "error"?}} (the
     builders and REF), BUILDERS in tie order, ROWS the ledger.  ANCESTOR is rescue_check's (tests).
@@ -520,6 +529,14 @@ def plan_round(gathered, builders, ref, rows, opts, today, table=None, ancestor=
     if bad_sets:
         plan["refused"] = ("the builders' sets differ (C1, C7): " + "; ".join(bad_sets)
                            + " -- promote the same sets everywhere, or leave the host out with --hosts")
+        return plan
+    # (A rescue-bin with a bko-rescue and no SHA256SUMS is a refresh cut short, not "no set": its
+    # binaries are unsealed, and builders could differ in them while their None sets compare equal.)
+    unsealed = [h for h in dict.fromkeys([ref] + list(builders))
+                if unsealed_rescue((gathered.get(h) or {}).get("facts"))]
+    if unsealed:
+        plan["refused"] = (f"rescue-bin has binaries and no SHA256SUMS on {', '.join(unsealed)} (a refresh cut short): "
+                           "rerun stick/img-refresh-rescue.sh")
         return plan
     refresh_ready = rf.get("refresh") or {}
     usable = [h for h in builders if plan["hosts"][h]["why"] is None]

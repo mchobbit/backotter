@@ -207,7 +207,9 @@ check_bin_files() {
         [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
     done
     f=$BKO_RESCUE_BIN/$BIN_OS/bko-rescue
-    if [[ -x $f ]]; then
+    # (-f, as img-one.sh's bko-bin.sha256 and img_inputs.py take it: there is there, its mode
+    # aside; install_bins gives it 755, and the ELF check or --version fails a bad one loudly)
+    if [[ -f $f ]]; then
         [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
     else
         echo "build-backotter-layer: warning: no $f; the layer will have no bko-rescue (optional until RT13)" >&2

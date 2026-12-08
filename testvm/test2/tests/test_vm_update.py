@@ -2544,12 +2544,14 @@ esac"""
         self.assertNotIn("apt", code)
         self.assertNotIn("--unhold", code)
 
-    def run_snapcore(self, changes, up_to_date=False, scheduled_at=None, fails=None):
+    def run_snapcore(self, changes, up_to_date=False, scheduled_at=None, fails=None, stopped_at=None):
         """The Linux.snapcore section under a stub snap: CHANGES, the line `snap changes` gives
         at each call (none: no change), the last repeated; SCHEDULED_AT, the call from which a
         shutdown is scheduled; FAILS, {"list" or "no-wait": (K, TEXT)}: that `snap refresh
-        --ARG` prints TEXT and exits 1 its first K times.  (exit status, output, the snap
-        calls)"""
+        --ARG` prints TEXT and exits 1 its first K times; STOPPED_AT, the `snap changes` call
+        from which snapd has stopped for its reboot (a shutdown scheduled): that call and every
+        snap call after it hangs, its socket taking the connection and no snapd answering.
+        timeout(1) is the real one, cut to 1 s.  (exit status, output, the snap calls)"""
         d = Path(tempfile.mkdtemp(prefix="t2-snapcore-"))
         self.addCleanup(shutil.rmtree, d, True)
         (d / "bin").mkdir()
@@ -2566,14 +2568,18 @@ esac"""
             (d / f"{arg}.err").write_text(text)
         fail = ('a=${2#--}; i=$(cat $d/$a.i 2>/dev/null || echo 0); echo $((i + 1)) >$d/$a.i\n'
                 '    if [ $i -lt $(cat $d/$a.k) ]; then cat $d/$a.err; exit 1; fi\n    ')
+        hang = f"exec {shutil.which('sleep')} 8"       # longer than the run's own timeout below
         stubs = {
             "uname": "echo Linux", "sleep": "true",
+            "timeout": f'shift\nexec {shutil.which("timeout")} 1 "$@"',
             "snap": f"""d={d}
 echo "$*" >>$d/calls
+[ ! -e $d/stopped ] || {hang}
 case "$1 $2" in
 "changes "*)
     n=$(cat $d/n 2>/dev/null || echo 0); n=$((n + 1)); echo $n >$d/n
     {f'[ $n -lt {scheduled_at} ] || : >{sched}' if scheduled_at else ':'}
+    {f'[ $n -lt {stopped_at} ] || {{ : >{sched}; : >$d/stopped; {hang}; }}' if stopped_at else ':'}
     echo "ID   Status  Spawn               Ready  Summary"
     line=$(sed -n "${{n}}p" $d/changes); [ -n "$line" ] || line=$(tail -n 1 $d/changes)
     [ "$line" = none ] || echo "$line" ;;
@@ -2593,7 +2599,7 @@ esac""",
         code = ('has() { command -v "$1" >/dev/null 2>&1; }\nsay() { echo "in-guest: $*"; }\n'
                 'step() { echo "in-guest: step: $*"; }\n' + sec + "\necho fell-through\n")
         env = dict(os.environ, PATH=f"{d / 'bin'}:{os.environ['PATH']}")
-        r = subprocess.run(["sh", "-c", code], capture_output=True, text=True, env=env)
+        r = subprocess.run(["sh", "-c", code], capture_output=True, text=True, env=env, timeout=6)
         calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
         return r.returncode, r.stdout, calls
 
@@ -2697,6 +2703,19 @@ esac""",
         # a shutdown snapd scheduled says the same
         rc, out, _ = self.run_snapcore(["none", "7  Doing  today at 12:00 UTC  -  Refresh snaps"], scheduled_at=2)
         self.assertEqual((rc, VU.SNAP_PENDING.search(out)[1]), (0, "7"), out)
+
+    def test_snapcore_restart_pending_while_snapd_stops(self):
+        """uc24 (t2v-20261208T1625-150b, both tries): snapd, its refresh linked, schedules the
+        reboot and stops; a `snap changes` asked meanwhile never returns (the socket takes the
+        connection, no snapd answers), so the wait never saw the shutdown, and the reboot
+        dropped its SSH (255).  Each turn looks for the shutdown first, and every snap call
+        there is bounded: the restart is pending, said before the reboot."""
+        doing = "7  Doing  today at 12:00 UTC  -  Refresh snaps"
+        for scheduled_at, stopped_at in ((3, 3), (2, 3), (None, 4)):
+            with self.subTest(scheduled_at=scheduled_at, stopped_at=stopped_at):
+                rc, out, calls = self.run_snapcore(["none", doing], scheduled_at=scheduled_at, stopped_at=stopped_at)
+                self.assertEqual((rc, VU.SNAP_PENDING.search(out)[1]), (0, "7"), out)
+                self.assertNotIn("fell-through", out)
 
     def test_snapcore_done_and_nothing_to_do(self):
         rc, out, calls = self.run_snapcore(["none", "7  Doing  today  -  Refresh", "7  Done  today  today  Refresh"])

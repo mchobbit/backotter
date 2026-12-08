@@ -170,14 +170,56 @@ is_ostree() { [[ -e /run/ostree-booted ]]; }
 # with an overlay on /etc whose upper is in /var/lib/abroot/etc/LABEL; the
 # other root and the init LV (both roots' kernels) are mounted by nothing.
 is_abroot() { [[ -e /usr/share/abroot/abroot.json || -e /etc/abroot/abroot.json ]]; }
+# A SteamOS 3 system (docs/design/steamos.md), as bko-holt dump finds it (its
+# boot.steamos): os-release's ID=steamos, and / on a GPT partition named
+# rootfs-A or rootfs-B.  Eight partitions by partlabel: the booted slot's
+# rootfs, var and efi at /, /var and /efi, the ESP at /esp, home at /home,
+# and the other slot's three mounted by nothing (mount hints, as ABRoot's,
+# at /var/mnt, /var/mnt/var and /var/mnt/efi in the tree).
+is_steamos() {
+    local id
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == steamos ]] || return 1
+    [[ $(lsblk -no PARTLABEL "$(findmnt -vno SOURCE /)" 2>/dev/null) == rootfs-[AB] ]]
+}
+# steamos_automounts: SteamOS's /efi and /esp are automounts that let go
+# after a minute idle (fstab's x-systemd.idle-timeout=1min).  Untriggered,
+# each is autofs and its partition shows as unmounted, which stops
+# check_coverage; a stat of SteamOS/ in each mounts it again.  So it runs
+# right before each check_coverage, not only before the dump.  Nothing
+# elsewhere.
+steamos_automounts() {
+    is_steamos || return 0
+    stat /efi/SteamOS /esp/SteamOS >/dev/null 2>&1 || true
+}
+# SteamOS's update daemons, for a BackShot1 run: masked for this boot only
+# (--runtime: in /run, nothing written to the /etc upper; a mask blocks
+# D-Bus activation too, so the Steam client can't start one), each stopped
+# first if it runs.  The person's step stays: no Steam login in Game Mode
+# during a run (README.md).
+steamos_hold_updates() {
+    local u
+    is_steamos || return 0
+    for u in atomupd rauc; do
+        if systemctl is-active -q "$u.service"; then systemctl stop "$u.service"; say "stopped $u.service for this boot"; fi
+    done
+    if systemctl mask --runtime atomupd.service rauc.service >/dev/null 2>&1; then
+        say "masked atomupd.service and rauc.service for this boot (--runtime, in /run)"
+    else
+        say "WARNING: couldn't mask atomupd.service and rauc.service: an update could start under this"
+    fi
+}
 root_mount() { if is_ostree; then echo /sysroot; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
 # others Fedora's own; and an ABRoot one: Vanilla OS's vanilla-updates (vso
-# upgrade, then abroot upgrade, into the other root).  bs1-backup and
-# bs1-verify hold them off for the boot they run in; the person disables them
-# for longer (README.md).
-UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates"
+# upgrade, then abroot upgrade, into the other root); and SteamOS's two:
+# atomupd (the daemon the Steam client asks, through D-Bus) and rauc (what
+# writes the other slot), which no timer starts (docs/design/steamos.md,
+# "Updates, and holding them during a run").  bs1-backup and bs1-verify hold
+# them off for the boot they run in; the person disables them for longer
+# (README.md).
+UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates atomupd rauc"
 # Where bs1-backup and bs1-verify mount, read-only, the filesystems an ABRoot
 # system mounts nowhere (backup_sources' "from": null), as each one's mount
 # hint says: RO_MOUNTS/boot/init and RO_MOUNTS/part-future.  The tree binds
@@ -260,11 +302,14 @@ on_disk() {
 # ABRoot's are read from the layout too: / (the present root, whose bind
 # shows the raw lower /etc), /boot, the ESP and /var as mounted, and the
 # init LV at /boot/init and the other root at /part-future from RO_MOUNTS,
-# where mount_hints mounts them.
+# where mount_hints mounts them.  SteamOS's too: the booted slot at /, /var
+# and /efi, the ESP at /esp and home at /home as mounted, and the other
+# slot's rootfs, var and efi at /var/mnt, /var/mnt/var and /var/mnt/efi from
+# RO_MOUNTS.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree and ABRoot the tree is read from a layout, and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout, and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
@@ -395,11 +440,15 @@ check_coverage() {
         devnos+=$'\n'$(dmsetup table "${src#/dev/mapper/}" | awk '$3 == "snapshot" { print $4 }')
     done < <(findmnt -rno TARGET,SOURCE)
     if [[ -n ${2:-} ]]; then
+        # The device as the hint names it, and the node it leads to:
+        # SteamOS's hints name /dev/disk/by-partlabel/LABEL, which lsblk
+        # doesn't.
         mounted+=$'\n'$(python3 -c '
-import json, sys
+import json, os, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
     if s.get("from") is None and isinstance(s.get("mount"), dict) and s["mount"].get("device"):
-        print(s["mount"]["device"])' "$2") || die "can't read the mount hints in $2"
+        print(s["mount"]["device"])
+        print(os.path.realpath(s["mount"]["device"]))' "$2") || die "can't read the mount hints in $2"
     fi
     # FSTYPE last: the one column that can be empty.
     while read -r name kname devno fs; do
@@ -460,11 +509,11 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so
 # /proc, /sys, /run and the backup drive aren't in it.  LAYOUT: internal_mounts';
-# on ABRoot, its mount hints are mounted first (mount_hints).
+# on ABRoot and SteamOS, its mount hints are mounted first (mount_hints).
 make_tree() {
     local path from dst list
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
-    if is_abroot; then mount_hints "$@"; fi
+    if is_abroot || is_steamos; then mount_hints "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
     mkdir -p "$TREE"
     while IFS=$'\t' read -r path from _; do

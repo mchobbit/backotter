@@ -48,6 +48,15 @@ present root ("/abroot-present"), and only its /etc upper
 (var/lib/abroot/etc/LABEL) is matched against the lists as etc/; the master
 grub.cfg, grub.cfg.future, EFI/vanilla and EFI/BOOT must come back byte for
 byte (ABROOT_KEPT and the comment above it).
+
+On SteamOS 3 (ROOT is the booted slot's rootfs with its var, efi, the ESP and
+home, and the other slot's three at var/mnt: docs/design/steamos.md), the
+first rows carry the ESP's boot records (/steamos-conf), so that only their
+boot keys may change; both rootfs must come back as they were with no
+exception, the slot's /etc upper (var/lib/overlays/etc/upper) is matched as
+etc/, home's offload (home/.steamos/offload) as the paths it is bound at,
+and GRUB, the partsets and steamcl are held byte for byte (STEAMOS_* and
+the comment above them).
 """
 
 import base64
@@ -533,8 +542,172 @@ def abroot_logical(rel, present):
     return ABROOT_HELD + rel
 
 
-def logical(rel, ostree=None, abroot=None):
-    return abroot_logical(ostree_paths.logical(rel, ostree), abroot)
+def logical(rel, ostree=None, abroot=None, steamos=False):
+    return abroot_logical(ostree_paths.logical(steamos_logical(rel) if steamos else rel, ostree), abroot)
+
+# SteamOS 3 (docs/design/steamos.md, "Per-boot churn and bs1-manifest's
+# rules"): the tree is the booted slot's rootfs at / (raw: its image's
+# /etc), its var at var, its efi at efi, the ESP at esp, home at home, and
+# the other slot's rootfs, var and efi at var/mnt, var/mnt/var and
+# var/mnt/efi.  Marked by the rootfs's atomupd client config (its Makefile
+# installs it there, /etc's is a link to it), as ABRoot's is by abroot.json.
+#   - Both rootfs are images nothing writes: every path outside var/, home/,
+#     efi/ and esp/, and under var/mnt/ outside var/mnt/var/ and
+#     var/mnt/efi/, must come back as it was, with no list's exception
+#     (steamos_strict).  Only btrfs's own compression property may differ
+#     (compress_property): load writes the rootfs with compress-force=zstd.
+#   - The booted slot's /etc changes are the overlay upper in its var,
+#     matched against the lists as etc/ (machine-id is REMADE: the same
+#     bytes); its work dir is overlayfs's own, emptied at every mount, and
+#     var/lib/*'s.  The other slot's var gets no exceptions but its own
+#     boot's churn (STEAMOS_EXPECTED), seen only after an other-slot boot.
+#   - home's offload (home/.steamos/offload/X) is bound at /X (/var/log,
+#     /var/lib/..., /root, /opt, /srv, ...): matched as X, so the journal,
+#     root's history and the like are what they are elsewhere.
+#   - load regenerates nothing on SteamOS: each slot's GRUB and partsets, and
+#     steamcl, its fallback copy, its version and its flag files on the ESP,
+#     are held to the baseline's bytes (STEAMOS_KEPT), as HoltTest1's judge
+#     holds them; matched without regard to case, as vfat names them.
+#   - The ESP's boot records (SteamOS/conf/A.conf, B.conf) are written at
+#     every boot: only their STEAMOS_CONF_KEYS may change, which the
+#     manifest's /steamos-conf rows (their bytes, base64) let it see.
+STEAMOS_SOURCE = "usr/lib/steamos-atomupd/client.conf"
+STEAMOS_CONF = "/steamos-conf"
+STEAMOS_CONF_DIR = "SteamOS/conf"
+STEAMOS_OFFLOAD = "home/.steamos/offload/"
+STEAMOS_UPPER = "var/lib/overlays/etc/upper/"
+STEAMOS_UNDER = ("var", "home", "efi", "esp")
+STEAMOS_OTHER = "var/mnt"
+STEAMOS_OTHER_UNDER = ("var/mnt/var", "var/mnt/efi")
+# A boot rewrites these keys of its records: the attempts, the count, the
+# time and the comment; an other-slot boot (holo-reboot --reboot-other) also
+# boot-other, boot-requested-at and image-invalid (=0).
+STEAMOS_CONF_KEYS = ("boot-attempts", "boot-count", "boot-time", "comment", "boot-other", "boot-requested-at", "image-invalid")
+# Held byte for byte, under efi/, var/mnt/efi/ and esp/ (vfat: case aside).
+STEAMOS_KEPT = ["efi/EFI/steamos/grubx64.efi", "efi/EFI/steamos/grub.cfg", "efi/SteamOS/partsets/*",
+                "var/mnt/efi/EFI/steamos/grubx64.efi", "var/mnt/efi/EFI/steamos/grub.cfg", "var/mnt/efi/SteamOS/partsets/*",
+                "esp/efi/steamos/steamcl.efi", "esp/efi/boot/bootx64.efi", "esp/efi/steamos/steamcl-version",
+                "esp/efi/steamos/steamcl-restricted", "esp/efi/steamos/steamcl-verbose", "esp/efi/steamos/steamcl-menu",
+                "esp/efi/steamos/steamcl-nvram-debug"]
+# Per-boot churn the general lists don't name, by logical path (the upper
+# as etc/, the offload as its mount point).  var/lib/* (the booted slot's
+# random-seed, timers, NetworkManager, bluetooth, sddm, iwd, steamos-atomupd,
+# the overlay's work dir) and var/log/* (the journal, 50M, persistent) are
+# EXPECTED already.  An update check writes remote-info.conf into the upper
+# (by a rename, so its directory changes too, or is made).
+# The swap files are home's.  3.9.5's kdumpst-init builds its initramfs
+# under the offload at every boot (What S1 found).  The Steam client's own
+# churn under home/USER/.local/share/Steam is home/*/.local/share/*'s; its
+# ~/.steam is here, and the rest of it is listed from the A100's first run
+# (S10).  The other slot's var: its own boot's churn, after an other-slot
+# boot.
+STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf",
+                    "home/swapfile", "home/hibernation.swapfile", "home/.hibernation.metadata",
+                    "var/kdumpst/*", "home/*/.steam/*",
+                    "var/mnt/var/lib/overlays/etc/work/*",
+                    "var/mnt/var/lib/systemd/random-seed", "var/mnt/var/lib/systemd/timesync/clock",
+                    "var/mnt/var/lib/systemd/timers/*", "var/mnt/var/lib/NetworkManager/*",
+                    "var/mnt/var/lib/bluetooth/*", "var/mnt/var/lib/sddm/*", "var/mnt/var/lib/iwd/*"]
+# Added by the restore: load's log, in home's offload (as var/log/bko-holt).
+STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/*"]
+
+
+def steamos_logical(rel):
+    """REL as the lists name it on SteamOS: the booted slot's upper as etc/,
+    home's offload as the path it is bound at."""
+    if rel.startswith(STEAMOS_UPPER):
+        return "etc/" + rel[len(STEAMOS_UPPER):]
+    if rel == STEAMOS_UPPER.rstrip("/"):
+        return "etc"
+    if rel.startswith(STEAMOS_OFFLOAD):
+        return rel[len(STEAMOS_OFFLOAD):]
+    return rel
+
+
+def under(rel, top):
+    return rel == top or rel.startswith(top + "/")
+
+
+def steamos_strict(rel):
+    """Whether REL is on one of the two rootfs (no list's exceptions): not
+    under var/, home/, efi/ or esp/ (the mount points themselves are those
+    filesystems' roots), or under var/mnt/ (the other rootfs, var/mnt its
+    root) but not var/mnt/var/ or var/mnt/efi/."""
+    if under(rel, STEAMOS_OTHER):
+        return not any(under(rel, t) for t in STEAMOS_OTHER_UNDER)
+    return not any(under(rel, t) for t in STEAMOS_UNDER)
+
+
+def ci_pattern(pat):
+    """PAT matching without regard to case past its top directory (vfat's
+    names): esp/efi/boot/bootx64.efi matches esp/EFI/BOOT/BOOTX64.EFI."""
+    parts = pat.split("/")
+    n = 3 if pat.startswith(STEAMOS_OTHER + "/") else 1        # var/mnt/efi, or efi or esp
+    rest = "/".join(parts[n:])
+    return "/".join(parts[:n] + ["".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in rest)])
+
+
+def steamos_confs(root):
+    """The ESP's boot records under ROOT: {rel: bytes}."""
+    found = {}
+    d = os.path.join(root, "esp")
+    try:
+        top = [n for n in os.listdir(d) if n.lower() == "steamos"]
+    except OSError:
+        return found
+    for t in top:
+        try:
+            sub = [n for n in os.listdir(os.path.join(d, t)) if n.lower() == "conf"]
+        except OSError:
+            continue
+        for c in sub:
+            cd = os.path.join(d, t, c)
+            for n in sorted(os.listdir(cd)):
+                p = os.path.join(cd, n)
+                if n.lower().endswith(".conf") and os.path.isfile(p) and not os.path.islink(p):
+                    with open(p, "rb") as f:
+                        found[os.path.relpath(p, root)] = f.read()
+    return found
+
+
+def read_confs(path):
+    """The manifest's /steamos-conf rows: {rel: bytes}."""
+    found = {}
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            rel, _, rest = line.rstrip("\n").partition("\t")
+            if rel != STEAMOS_CONF:
+                if not rel.startswith("/"):
+                    break
+                continue
+            name, _, b64 = rest.partition("\t")
+            found[name] = base64.b64decode(b64)
+    return found
+
+
+def conf_keys(b):
+    """A boot record's lines as {key: value} (holt/src/steamos.rs parse_conf)."""
+    res = {}
+    for line in b.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        i = min((line.find(c) for c in ":=" if c in line), default=-1)
+        if i >= 0:
+            res[line[:i].strip()] = line[i + 1:].strip()
+    return res
+
+
+def conf_ok(rel, old, new, oc, nc):
+    """Whether a boot record changed only in STEAMOS_CONF_KEYS, still a
+    regular file of the same mode and owner."""
+    a, b = old[rel], new[rel]
+    if not (stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8)) and a[:3] == b[:3]):
+        return False
+    if rel not in oc or rel not in nc:
+        return False
+    x, y = conf_keys(oc[rel]), conf_keys(nc[rel])
+    return all(x.get(k) == y.get(k) for k in set(x) | set(y) if k not in STEAMOS_CONF_KEYS)
 
 # Expected only as added: BackShot1's own mountpoint.  The dispatcher's
 # DRIVE mounts the backup drive with "mkdir -p /mnt/bs1-backup" when nothing
@@ -849,6 +1022,9 @@ def write(root, out):
         present = abroot_present(root)
         if present:
             f.write(f"{ABROOT_PRESENT}\t{present}\n")
+        if os.path.isfile(os.path.join(root, STEAMOS_SOURCE)):
+            for rel, b in steamos_confs(root).items():
+                f.write(f"{STEAMOS_CONF}\t{rel}\t{base64.b64encode(b).decode()}\n")
         for d, dirs, files in os.walk(root):
             again = []
             for name in dirs + files:
@@ -895,7 +1071,7 @@ def read(path):
             if rel == OSTREE_DEFAULT:
                 default = rest[0]
                 continue
-            if rel == ABROOT_PRESENT:
+            if rel in (ABROOT_PRESENT, STEAMOS_CONF):
                 continue
             # A socket belongs to the process that made it, and isn't backed up.
             if not stat.S_ISSOCK(int(rest[0], 8)):
@@ -946,14 +1122,15 @@ def linked(row):
     return len(row) > 8 and row[7] != "-"
 
 
-def same(rel, a, b, store, ostree=None, abroot=None, remade_also=()):
+def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False):
     # A directory's size only says how big it has ever been, and its mtime
     # moves whenever something inside it does.
     if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
         return a[:3] == b[:3]
     remade = (REMADE + STORE_REMADE.get(store, []) + (ostree_paths.REMADE if ostree else []) + (ABROOT_REMADE if abroot else [])
               + list(remade_also))
-    if any(fnmatch.fnmatch(logical(rel, ostree, abroot), pat) for pat in remade):
+    # SteamOS's rootfs: nothing is remade there.
+    if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos), pat) for pat in remade):
         # Written again by the running system, so its flags are its kernel's.
         return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
     return a[:6] == b[:6] and links_same(a, b)
@@ -975,17 +1152,25 @@ def xattr_diff(a, b):
     return "; ".join(f"{k}: {show(x.get(k))} -> {show(y.get(k))}" for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k))
 
 
-def expected(rel, store, ostree=None, added=False, abroot=None):
+def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False):
     """Whether a difference at REL is one a boot or the restore makes.  STORE:
     "nixos" or "guix" for a store system, else None.  OSTREE:
     the default deployment (its etc is etc), or "-" (an ostree system's whose
     default couldn't be told: no mapping, but its lists).  ADDED: REL is
     new, so the ADDED lists apply too.  ABROOT: the present root's label
-    (abroot_logical)."""
+    (abroot_logical).  STEAMOS: a SteamOS baseline: steamos_strict's paths
+    get nothing, the rest is matched as steamos_logical has it, and
+    STEAMOS_EXPECTED (and, added, STEAMOS_ADDED) by that or by REL itself."""
+    if steamos and steamos_strict(rel):
+        return False
     pats = EXPECTED + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
     if added:
         pats = pats + ADDED + (ostree_paths.ADDED if ostree else [])
-    return any(fnmatch.fnmatch(logical(rel, ostree, abroot), pat) for pat in pats)
+    lrel = logical(rel, ostree, abroot, steamos)
+    if any(fnmatch.fnmatch(lrel, pat) for pat in pats):
+        return True
+    own = (STEAMOS_EXPECTED + (STEAMOS_ADDED if added else [])) if steamos else []
+    return any(fnmatch.fnmatch(p, pat) for p in (lrel, rel) for pat in own)
 
 
 SNAPSHOT = re.compile(r"(.*?)\.snapshots/([0-9]+)(?:/|$)")
@@ -1133,6 +1318,16 @@ def compare(old_path, new_path, reformatted=False):
     abroot_expected = ABROOT_EXPECTED if apre else []
     if abroot_expected:
         print(f"ABRoot: added or changed by the session's tooling: {' '.join(abroot_expected)}")
+    steamos = STEAMOS_SOURCE in old
+    oc = nc = {}
+    if steamos:
+        held = held + [ci_pattern(p) for p in STEAMOS_KEPT]
+        oc, nc = read_confs(old_path), read_confs(new_path)
+        n = sum(1 for p in old if kept(p, [ci_pattern(x) for x in STEAMOS_KEPT]))
+        strict = sum(1 for p in old if steamos_strict(p))
+        print(f"SteamOS: {strict} paths of the two rootfs compared with no exception; {n} paths of GRUB, the partsets and steamcl "
+              f"held to the baseline's bytes; the slot's /etc upper matched as etc/, home's offload as where it is bound; "
+              f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -1164,7 +1359,8 @@ def compare(old_path, new_path, reformatted=False):
     bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade))
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
+                                                                steamos))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -1180,7 +1376,9 @@ def compare(old_path, new_path, reformatted=False):
     bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
         unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present)]
-        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label]) and p not in snapper
+        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos)
+                       and p not in snapper
+                       and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd)
                        and not (pclos and pclos_run_ok(label, p, old))

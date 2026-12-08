@@ -27,7 +27,11 @@
 #   backshot1 wait-host           wait for the restored system to answer SSH
 #   backshot1 verify NAME         on the restored system: check it
 #   backshot1 check-boot NAME     ostree: check the deployment this boot started;
-#                                 ABRoot: the root this boot started
+#                                 ABRoot: the root this boot started;
+#                                 SteamOS: the slot this boot started
+#   backshot1 reboot-other        SteamOS: boot the other slot (holo-reboot
+#                                 --reboot-other: its flag is sticky, so a
+#                                 second one comes back), then wait-host
 #
 # Hands-free (README.md, "The hands-free cycle"):
 #
@@ -198,7 +202,7 @@ stage_tree() {
     local tools=$1 t=$2
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
-    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,adopt,luks,unlock-key,list,to-stick,efi} "$here/../../ostree_paths.py" "$t/"
+    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,adopt,luks,unlock-key,list,to-stick,efi} "$here/../../ostree_paths.py" "$t/"
     cp "$conf" "$t/bs1.conf"
     cp "$tools/bko-holt" "$tools/rustic-bko" "$t/bin/"
     cp "$KEYS/id_ed25519.pub" "$t/keys/authorized_keys"
@@ -257,7 +261,7 @@ stage)
     fi
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
-    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
@@ -479,8 +483,22 @@ check-boot)
     lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
+reboot-other)
+    # SteamOS's own tool (docs/design/steamos.md, Decision 7): it sets
+    # boot-other on this slot's boot record and asks for the other one, on
+    # the ESP only.  3.8.14 has only steamos-reboot.  The drive is let go
+    # first, as before any reboot.
+    # shellcheck disable=SC2016  # expanded on the host
+    on_host 'grep -qx "ID=steamos" /etc/os-release && { command -v holo-reboot || command -v steamos-reboot; } >/dev/null' </dev/null ||
+        die "$HOST isn't SteamOS, or has neither holo-reboot nor steamos-reboot"
+    # shellcheck disable=SC2016  # expanded on the host
+    on_host 'r=$(command -v holo-reboot || command -v steamos-reboot)
+             d=$(findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | head -n 1); [ -z "$d" ] || umount "$d"
+             sync; "$r" --reboot-other' </dev/null || true
+    "$0" wait-host
+    ;;
 *)
-    sed -n '2,42p' "$0"
+    sed -n '2,46p' "$0"
     exit 2
     ;;
 esac

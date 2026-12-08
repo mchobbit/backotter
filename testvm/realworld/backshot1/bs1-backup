@@ -31,6 +31,20 @@
 # (abroot.txt); and fails if the master grub.cfg, grub.cfg.future or the lock
 # moved while it ran.
 #
+# On SteamOS 3 (docs/design/steamos.md) the tree is the layout's eight-path
+# one: the booted slot's rootfs at / (raw: its image's /etc, whose changes
+# are the upper in its var), its var at /var and efi at /efi, the ESP at
+# /esp, home at /home, and the other slot's rootfs, var and efi at /var/mnt,
+# /var/mnt/var and /var/mnt/efi, which nothing mounts: phase 1 mounts those
+# three read-only under RO_MOUNTS as the layout's mount hints say.  /efi and
+# /esp are automounts, triggered before each coverage check.  It stops if
+# an update waits for its reboot or runs, steamcl boots another slot next,
+# both slots hold one build, or the layout isn't the one load restores
+# (bs1-steamos preflight); masks atomupd and rauc for this boot; records
+# both slots in the baseline (slots.txt); and fails if the running and
+# chosen slot, the boot records' choosing keys or the update marks moved
+# while it ran.
+#
 # On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
 # /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
 # the coverage check names them, and the dump's boot.proxmox_boot must list
@@ -90,6 +104,7 @@ disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
 on_disk "$(root_source)" "$disk" || die "$(root_mount) isn't on $disk"
 # An ESP on an automount appears only when something looks at it.
 ls /boot/efi /efi /boot >/dev/null 2>&1
+steamos_automounts
 # Solus's ESP, out of fstab, at /boot by clr-boot-manager mount-boot, for the
 # coverage check, the dump and the tree (bs1-common).
 esp=$(mount_cbm_esp "$disk") || die "Solus's ESP: $esp"
@@ -113,9 +128,10 @@ bsd_be_check() {
 if [[ $OSTYPE == freebsd* ]]; then
     why=$(bsd_be_check) || die "$why"
 fi
-# ABRoot's other root and init LV are mounted by nothing: checked once the
-# dump has named them (its backup_sources' mount hints), below.
-is_abroot || check_coverage "$disk"
+# ABRoot's other root and init LV, and SteamOS's other slot, are mounted by
+# nothing: checked once the dump has named them (its backup_sources' mount
+# hints), below.
+is_abroot || is_steamos || check_coverage "$disk"
 drive=$(backup_disk "$disk") || die "LABEL=$BACKUP_LABEL isn't a USB drive apart from $disk"
 for b in bko-holt rustic-bko; do [[ -x $BIN/$b ]] || die "no $BIN/$b"; done
 "$BIN/bko-holt" dump --help 2>&1 | grep -q -- --only-disk || die "this bko-holt has no --only-disk"
@@ -144,7 +160,20 @@ abroot_preflight() {
 # The master grub.cfg and grub.cfg.future, which only an upgrade or a
 # rollback writes, and ABRoot's lock, now; again after the backup.
 abroot_moved() { python3 "$HERE/bs1-abroot" state; }
-if is_ostree || is_abroot; then
+# The same for SteamOS (docs/design/steamos.md): bs1-steamos's refusals.
+steamos_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-steamos" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-steamos preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The running slot and the one steamcl boots next, the boot records'
+# choosing keys and the update marks, which only an update, a reboot-other
+# or set-mode changes; now, and again after the backup.
+steamos_moved() { python3 "$HERE/bs1-steamos" state; }
+if is_ostree || is_abroot || is_steamos; then
     for u in $UPDATERS; do
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
     done
@@ -306,12 +335,12 @@ PY
 }
 # unhinted_check LAYOUT: the dump's backup_sources that nothing mounts
 # ("from": null: inactive ZFS boot environments, TrueNAS's or ZFSBootMenu's)
-# have to be in the tree, but only ABRoot's are mounted for it (mount_hints):
-# elsewhere the backup wouldn't hold them, and load would make them empty.
-# So it stops, naming them; ABRoot passes.
+# have to be in the tree, but only ABRoot's and SteamOS's are mounted for it
+# (mount_hints): elsewhere the backup wouldn't hold them, and load would make
+# them empty.  So it stops, naming them; ABRoot and SteamOS pass.
 # FreeBSD's dump has no backup_sources: bsd_be_check, above, is its check.
 unhinted_check() {
-    if is_abroot || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
+    if is_abroot || is_steamos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
     python3 - "$1" <<'PY'
 import json, sys
 left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None]
@@ -365,6 +394,13 @@ if [[ ${1:-} == --preflight ]]; then
         done
         say "phase 1 mounts these read-only under $RO_MOUNTS, as the layout's mount hints say: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
     fi
+    if is_steamos; then
+        why=$(steamos_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        steamos_automounts
+        (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
+        say "SteamOS: slot $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["boot"]["steamos"]["self"])' "$tmp") is running; phase 1 masks atomupd.service and rauc.service for this boot (--runtime)"
+        say "phase 1 mounts the other slot read-only under $RO_MOUNTS, as the layout's mount hints say: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
+    fi
     say "would back up (path in the backup, from):"
     internal_mounts "$disk" "$tmp" | awk -F'\t' '{ print "  " $1 "  <-  " $2 " (" $3 ")" }'
     unlock=$(unlock_check "$tmp") || { rm -f "$tmp"; die "$unlock"; }
@@ -397,6 +433,10 @@ if is_abroot; then
         if systemctl is-active -q "$u.timer"; then must systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
     done
     abroot_moved >"$RUN/baseline/abroot-before.txt" 2>&1
+fi
+if is_steamos; then
+    steamos_hold_updates
+    steamos_moved >"$RUN/baseline/steamos-before.txt" 2>&1
 fi
 hold_snapshotters
 
@@ -434,6 +474,16 @@ if is_abroot; then
     step "ABRoot's unmounted filesystems, read-only"
     mount_hints "$disk" "$RUN/layout.json"
     findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    check_coverage "$disk"
+fi
+if is_steamos; then
+    why=$(steamos_preflight "$RUN/layout.json") || die "$why"
+    # The other slot's rootfs, var and efi, read-only, for the room count
+    # and the tree; then nothing on the disk may be left unmounted.
+    step "SteamOS's other slot, read-only"
+    mount_hints "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    steamos_automounts
     check_coverage "$disk"
 fi
 
@@ -499,6 +549,14 @@ if is_abroot; then
     python3 "$HERE/bs1-abroot" record "$RUN/layout.json" "$TREE" >"$B/abroot.txt" || die "can't record the two roots"
     say "ABRoot: present $(sed -n 's/^present //p' "$B/abroot.txt"), the master grub.cfg's default $(sed -n 's/^default //p' "$B/abroot.txt")"
 fi
+if is_steamos; then
+    python3 "$HERE/bs1-steamos" record "$RUN/layout.json" "$TREE" >"$B/slots.txt" || die "can't record the two slots"
+    say "SteamOS: slot $(sed -n 's/^self //p' "$B/slots.txt") running, $(sed -n 's/^selected-image //p' "$B/slots.txt") next; builds: $(sed -n 's/^build \([AB]\) buildid=\([^ ]*\) version=\([^ ]*\).*/\1 \3 (\2)/p' "$B/slots.txt" | paste -sd ',' -)"
+    # What the record doesn't hold: the mounts as they were, and home's
+    # casefolded (+F) directories, which the restore must keep.
+    findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS >"$B/steamos-findmnt.txt" 2>&1
+    find /home -xdev -maxdepth 6 -type d -exec lsattr -d {} + 2>/dev/null | awk '$1 ~ /F/' >"$B/steamos-casefold.txt"
+fi
 
 step "backing up"
 pw=$RUN/repo-password
@@ -538,6 +596,12 @@ if is_abroot; then
     cmp -s "$RUN/baseline/abroot-before.txt" "$RUN/baseline/abroot-after.txt" ||
         die "the master grub.cfg, grub.cfg.future or ABRoot's lock moved during the backup: $(diff "$RUN/baseline/abroot-before.txt" "$RUN/baseline/abroot-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
     say "the master grub.cfg and grub.cfg.future didn't move during the backup, and no ABRoot operation ran"
+fi
+if is_steamos; then
+    steamos_moved >"$RUN/baseline/steamos-after.txt" 2>&1
+    cmp -s "$RUN/baseline/steamos-before.txt" "$RUN/baseline/steamos-after.txt" ||
+        die "the running or chosen slot, the boot records' choosing keys or the update marks moved during the backup: $(diff "$RUN/baseline/steamos-before.txt" "$RUN/baseline/steamos-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "SteamOS: the slots, the boot records' choosing keys and the update marks didn't move during the backup"
 fi
 
 step "checking the backup (reading all of its data)"

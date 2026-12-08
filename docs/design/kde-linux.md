@@ -1150,3 +1150,20 @@ Built and run 2026-12-03: `testvm/stictest1/kdelinux`, rel16's archivers
   memory's including the RAM disk). Registered in SticTest2 (`manifests.json`,
   `limits.json`, `estimates.tsv`); the guest is not in GuestTest2's spec until K8,
   so the p2 goldens say "not in any spec: kdelinux".
+
+## Before K7 (2026-12-08, stopped for the farm pause)
+
+- **The two-version builder after K5's edits:** `rebuild-one.sh kdelinux` from the
+  mirror into scratch (`chopin:/bkoscratch/kdl-pre7/rebuild`), exit 0, boot check
+  `running`; V2 by sysupdate, V2 the default, V1 by `set-oneshot`, the fallback
+  loader. Its `first-boot.txt` differs from the base's only in dates and the order
+  of the trace lines (`fbn.diff`). The base guest was not replaced.
+- **restic-bko compare on `kdelinux`:** backup 138 s, 9.7 GB, restore 187 s, boots
+  `running`, nothing new in boot; differences as rustic-bko's (3 sockets missing, 1
+  directory mtime) (`cmp-kdelinux.log`).
+- **Not run:** restic-bko's compare on `kdelinux-luks` (stopped by the farm pause
+  until 2026-12-09 06:00; run it first when K7 starts).
+- **K-uki and GNOME OS's partitions:** `check-image.sh` now prints `part TYPE PATH`
+  (blkid's type) for each partition of a version, and the judge wants an image
+  partition, not only a verity hash one (tests: a pair passes, either half alone
+  fails). Not yet tried on a GNOME OS guest; reviewed by nobody but its tests.

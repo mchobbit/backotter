@@ -355,7 +355,9 @@ if ! has_rule K-none; then
     # ESP, OSREL the IMAGE_VERSION its .osrel section has ("-": none; the section is plain text,
     # before the kernel and the initrd, which are compressed), and "version JSON" for each version
     # systemd-sysupdate lists as installed, JSON its own account of it (contents: each transfer's
-    # file or partition of that version).
+    # file or partition of that version), then "part TYPE PATH" for each of its partitions, TYPE
+    # what blkid finds in it ("-": nothing): the JSON doesn't say which is a verity hash partition
+    # (DM_verity_hash, GNOME OS's usr-verity) and which the image (erofs, its usr).
     if has_rule K-uki; then
         for d in /boot/efi /efi /boot; do
             [ -d "$d/EFI/Linux" ] || continue
@@ -371,6 +373,12 @@ if ! has_rule K-none; then
         for v in $($s --offline --json=short list 2>/dev/null </dev/null | sed -n 's/.*"all":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr , ' '); do
             j=$($s --offline --json=short list "$v" 2>/dev/null </dev/null | grep '^{' | head -n 1)
             echo "version $j"
+            printf '%s\n' "$j" | tr '{' '\n' | grep '^[^}]*"type":"partition"' |
+                sed -n 's/^[^}]*"path":"\([^"]*\)".*/\1/p' | while read -r p; do
+                    t=$(blkid -p -o value -s TYPE "$p" 2>/dev/null </dev/null)
+                    [ -n "$t" ] || t=$(lsblk -dno FSTYPE "$p" 2>/dev/null </dev/null)
+                    echo "part ${t:--} $p"
+                done
         done
     fi
     # Slackware (slackware.md): each /boot/vmlinuz-TYPE-VERSION (the links vmlinuz and

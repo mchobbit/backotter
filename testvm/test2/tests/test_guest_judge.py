@@ -3,6 +3,7 @@ case; #18, #19 and #20 are replays of what those defects looked like.  Mount lis
 corpus (holt/tests/corpus/*/src.json), the rest from tests/fixtures/guest/ and hand-made hook output in
 the scripts' format."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -1464,10 +1465,40 @@ class Uki(unittest.TestCase):
         self.assertEqual(self.img(*one, *old, *counted, kernels_max=3).v, "PASS")
         self.assertEqual(J.KERNELS_MAX["K-uki"], 2)
 
+    @staticmethod
+    def gver(v, parts=(("usr-verity", "DM_verity_hash"), ("usr", "erofs")), uki="gnomeos_%s.efi", **kw):
+        """GNOME OS's version V: its partitions (the usr-verity and usr transfers'), each named by a
+        by-partuuid path that says nothing of what it is, and the UKI.  Returns the version line and
+        the collector's "part TYPE PATH" for each (TYPE None: no part line)."""
+        paths = [("/dev/disk/by-partuuid/" + hashlib.md5(f"{v}/{i}/{n}".encode()).hexdigest(), typ)
+                 for i, (n, typ) in enumerate(parts)]
+        contents = [{"type": "partition", "path": p} for p, _ in paths]
+        if uki:
+            contents.append({"type": "regular-file", "path": "/efi/EFI/Linux/" + uki % v})
+        line = "version " + json.dumps({"version": v, "installed": True, "partial": False, "pending": False,
+                                         "contents": contents, **kw}, separators=(",", ":"))
+        return (line, *(f"part {typ} {p}" for p, typ in paths if typ is not None))
+
     def test_image_partitions(self):
-        """GNOME OS: the version's image is a partition, whatever its path."""
-        g = ("uki gnomeos_51.2.efi 51.2", self.ver("51.2", uki="gnomeos_%s.efi", image="/dev/disk/by-partuuid/x", typ="partition"))
-        self.assertEqual(self.img(*g).v, "PASS")
+        """GNOME OS: the version's image is its usr partition with its usr-verity, whatever their paths."""
+        g = ("uki gnomeos_51.2.efi 51.2", *self.gver("51.2"))
+        ok = self.img(*g)
+        self.assertEqual((ok.v, ok.why), ("PASS", "1 UKI, each with its image"))      # a single-version guest
+        both = ("uki gnomeos_51.1.efi 51.1", *self.gver("51.1", parts=(("usr", "erofs"), ("usr-verity", "DM_verity_hash"))))
+        self.assertEqual((self.img(*g, *both).v, self.img(*g, *both).why), ("PASS", "2 UKIs, each with its image"))
+
+    def test_image_partitions_half_a_pair(self):
+        """A verity hash partition isn't an OS image, nor a usr partition without its verity."""
+        verity, usr = ("usr-verity", "DM_verity_hash"), ("usr", "erofs")
+        for parts in ((verity,), (usr,), (verity, verity), (verity, ("usr", "-")), (verity, ("usr", None)), ()):
+            one = ("uki gnomeos_51.2.efi 51.2", *self.gver("51.2", parts=parts))
+            self.assertEqual(self.img(*one).lines, [J.UKI_NO_IMAGE], parts)               # a single-version guest
+            two = (*one, "uki gnomeos_51.1.efi 51.1", *self.gver("51.1"))
+            self.assertEqual(self.img(*two).lines, [J.UKI_NO_IMAGE], parts)               # the other version whole
+        # the part lines go by path: one version's usr doesn't make up for another's
+        a, b = self.gver("51.2", parts=(verity,)), self.gver("51.1")
+        self.assertEqual(self.img("uki gnomeos_51.2.efi 51.2", "uki gnomeos_51.1.efi 51.1", a[0], b[0], *a[1:], *b[1:]).lines,
+                         [J.UKI_NO_IMAGE])
 
     def test_image_failures(self):
         one = ("uki kde-linux_2.efi 2", self.ver("2"))
@@ -1527,7 +1558,7 @@ class Uki(unittest.TestCase):
 
     # --- the shell blocks, on a fake tree: /boot (the ESP) and a stub systemd-sysupdate -----------
 
-    def run_block(self, script, start, end, vs=("2", "1")):
+    def run_block(self, script, start, end, vs=("2", "1"), versions=None, path=None):
         with tempfile.TemporaryDirectory() as d:
             esp = os.path.join(d, "boot/EFI/Linux")
             os.makedirs(os.path.join(esp, "kde-linux_0.efi.extra.d"))     # a removed version's leftover
@@ -1541,7 +1572,7 @@ class Uki(unittest.TestCase):
                 f.write("#!/bin/sh\necho note >&2\ncase $4 in\n"
                         "'') echo '{\"current+pending\":\"3\",\"all\":[\"3\",\"2\",\"1\"]}' ;;\n"
                         "3) echo '{\"version\":\"3\",\"installed\":true,\"partial\":true,\"pending\":true,\"contents\":[]}' ;;\n"
-                        + "".join(f"{v}) echo '{self.ver(v)[8:]}' ;;\n" for v in "21") + "esac\n")
+                        + "".join(f"{v}) echo '{(versions or {}).get(v) or self.ver(v)[8:]}' ;;\n" for v in "21") + "esac\n")
             os.chmod(su, 0o755)
             with open(os.path.join(REPO, "testvm/test2/guest", script), encoding="utf-8") as f:
                 text = f.read()
@@ -1550,7 +1581,8 @@ class Uki(unittest.TestCase):
             block = (block.replace("/usr/lib/systemd/systemd-sysupdate", su).replace("/etc/os-release", d + "/os-release")
                      .replace("/boot/efi /efi /boot", f"{d}/boot/efi {d}/efi {d}/boot"))
             code = "has_rule() { return 0; }\nr=7.2.11\n" + block.lstrip().removeprefix("el") + "\nfi\n"
-            return subprocess.run(["sh", "-c", code], capture_output=True, text=True, check=True).stdout.splitlines()
+            env = dict(os.environ, PATH=path + os.pathsep + os.environ["PATH"]) if path else None
+            return subprocess.run(["sh", "-c", code], capture_output=True, text=True, check=True, env=env).stdout.splitlines()
 
     def test_check_image_block(self):
         out = self.run_block("check-image.sh", "    if has_rule K-uki; then\n        for d in /boot/efi /efi /boot; do\n            [ -d \"$d/EFI/Linux\" ] || continue\n            for f in \"$d\"/EFI/Linux/*.efi; do\n                [ -f", "\n    fi\n")
@@ -1558,6 +1590,25 @@ class Uki(unittest.TestCase):
         self.assertEqual([x.split(None, 1)[0] for x in out[2:]], ["version"] * 3)
         self.assertEqual(self.img(*out).lines, [J.UKI_UNFINISHED])
         self.assertEqual(self.img(*out[:2], *out[3:]).v, "PASS")
+
+    def test_check_image_block_partitions(self):
+        """GNOME OS's versions: a "part TYPE PATH" line for each partition, TYPE blkid's (a stub here)."""
+        start = "    if has_rule K-uki; then\n        for d in /boot/efi /efi /boot; do\n            [ -d \"$d/EFI/Linux\" ] || continue\n            for f in \"$d\"/EFI/Linux/*.efi; do\n                [ -f"
+        two = self.gver("2", uki="kde-linux_%s.efi")
+        one = self.gver("1", uki="kde-linux_%s.efi", parts=(("usr-verity", "DM_verity_hash"), ("usr", "-")))
+        types = {x.split()[2]: x.split()[1] for x in two[1:] + one[1:] if x.split()[1] != "-"}
+        with tempfile.TemporaryDirectory() as b:
+            with open(os.path.join(b, "blkid"), "w", encoding="utf-8") as f:     # blkid -p -o value -s TYPE PATH
+                f.write("#!/bin/sh\ncase $6 in\n" + "".join(f"{p}) echo {t} ;;\n" for p, t in types.items()) + "*) exit 2 ;;\nesac\n")
+            with open(os.path.join(b, "lsblk"), "w", encoding="utf-8") as f:     # an empty partition: no FSTYPE
+                f.write("#!/bin/sh\necho\n")
+            for x in ("blkid", "lsblk"):
+                os.chmod(os.path.join(b, x), 0o755)
+            out = self.run_block("check-image.sh", start, "\n    fi\n", versions={"2": two[0][8:], "1": one[0][8:]}, path=b)
+        self.assertEqual([x for x in out if x.startswith("part ")], [*two[1:], *one[1:]])
+        done = [x for x in out if not x.startswith('version {"version":"3"')]
+        self.assertEqual(self.img(*done).lines, [J.UKI_NO_IMAGE])                          # 1: its usr holds nothing
+        self.assertEqual(self.img(*[x.replace("part - ", "part erofs ") for x in done]).v, "PASS")
 
     def test_check_after_block(self):
         out = self.run_block("check-after.sh", "    elif has_rule K-uki; then", "\n    elif ")

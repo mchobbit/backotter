@@ -88,11 +88,14 @@ SNAPCORE_NOT_CURRENT = "the booted kernel snap isn't one of modeenv's current_ke
 SNAPCORE_TRYING = "a kernel refresh hasn't settled: two current kernels, or the run grubenv's kernel_status set"
 # K-uki (KDE Linux, kde-linux.md; GNOME OS, gnome-os.md): systemd-sysupdate's versions, each an OS
 # image and the UKI on the ESP (EFI/Linux) that boots it.  check-image.sh lists "uki NAME OSREL"
-# (OSREL: its .osrel's IMAGE_VERSION) and "version JSON" (systemd-sysupdate's own: its "contents"
-# are the version's files and partitions, whatever the transfers make them).  Each UKI must be a
-# version's, with that version in its .osrel, and each version must have its UKI and its image: a
-# partition, or a file that is neither the UKI nor a chunk index (.caibx) nor a system or
-# configuration extension.  No more than InstancesMax (2: the guests' own sysupdate.d).
+# (OSREL: its .osrel's IMAGE_VERSION), "version JSON" (systemd-sysupdate's own: its "contents"
+# are the version's files and partitions, whatever the transfers make them) and "part TYPE PATH"
+# (blkid's TYPE of each of those partitions, "-" for none).  Each UKI must be a version's, with
+# that version in its .osrel, and each version must have its UKI and its image: a file that is
+# neither the UKI nor a chunk index (.caibx) nor a system or configuration extension (KDE Linux),
+# or a pair of partitions, a dm-verity hash partition (UKI_VERITY) and the filesystem it hashes
+# (GNOME OS: usr-verity and usr; either alone, or one blkid finds nothing in, is no image).  No
+# more than InstancesMax (2: the guests' own sysupdate.d).
 # check-after.sh lists "booted V", "installed V" and "uki-of-V NAME": the newest is booted, its
 # UKI blessed (no boot counter in the name).
 UKI_NO_IMAGE = "a UKI whose version has no OS image"
@@ -103,6 +106,7 @@ UKI_UNFINISHED = "an update cut off: a version only partly downloaded or not ins
 UKI_NOT_NEWEST = "the booted version isn't the newest installed"
 UKI_UNBLESSED = "the booted version's UKI still has a boot counter"
 UKI_COUNTER = re.compile(r"\+\d+(-\d+)?\.efi\Z")
+UKI_VERITY = "DM_verity_hash"      # libblkid's name for a dm-verity hash partition's superblock
 UKI_EXTENSION = re.compile(r"/(extensions|confexts|portables)/")
 # K-tinyhat (Tiny Hat, tinyhat.md): one kernel, TINYHAT's boot/vmlinuz (p2: the image's, no package
 # of the root's), with boot/initramfs.img beside it, and its modules only in the squashfs
@@ -1583,13 +1587,16 @@ def _tinyhat_kernel_lines(kv, installed):
 
 
 def _uki_kernels(ks, limit):
-    """K-uki's image check: check-image.sh's "uki NAME OSREL" and "version JSON" lines."""
-    ukis, versions, bad, unfinished = {}, {}, False, False
+    """K-uki's image check: check-image.sh's "uki NAME OSREL", "version JSON" and "part TYPE PATH" lines."""
+    ukis, versions, parts, bad, unfinished = {}, {}, {}, False, False
     for x in ks:
         f = x.split(None, 1)
         if f[0] == "uki" and len(f) == 2 and len(f[1].split()) == 2:
             name, osrel = f[1].split()
             ukis[name] = osrel
+        elif f[0] == "part" and len(f) == 2 and len(f[1].split(None, 1)) == 2:
+            typ, path = f[1].split(None, 1)
+            parts[path] = typ
         elif f[0] == "version":
             try:
                 j = json.loads(f[1])
@@ -1610,9 +1617,11 @@ def _uki_kernels(ks, limit):
         owner.update(dict.fromkeys(mine, v))
         if not any(n in ukis for n in mine):
             lines.add(UKI_MISSING)
-        elif not any(t == "partition" or (not re.search(r"\.(efi|caibx)\Z", p) and not UKI_EXTENSION.search(p))
+        elif not any(t != "partition" and not re.search(r"\.(efi|caibx)\Z", p) and not UKI_EXTENSION.search(p)
                      for t, p in contents):
-            lines.add(UKI_NO_IMAGE)
+            kinds = [parts.get(p, "-") for t, p in contents if t == "partition"]
+            if UKI_VERITY not in kinds or not any(k not in ("-", UKI_VERITY) for k in kinds):
+                lines.add(UKI_NO_IMAGE)
     for name, osrel in ukis.items():
         if name not in owner:
             lines.add(UKI_STRAY)

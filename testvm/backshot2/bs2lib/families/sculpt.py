@@ -31,9 +31,11 @@ Not drawn, and why:
   choice on a layout of another OS); --no-nvram, --removable: BIOS;
 - 128-byte inodes: what the disk and the recipe hold has nanoseconds, which
   they don't;
-- tier 2: BIOS.  Tier 0 is the plan and its invariants ("plan"): the dry
-  runs need the source's own tools in a chroot, and Sculpt has no Linux
-  userland.
+- tier 2: the guest boots by BIOS, with no NVRAM of its own to keep.  Tier
+  1 boots the restored disk both ways, as HoltTest1's ht1-offline.sh: under
+  SeaBIOS and under OVMF (sculpt-check.sh --uefi; the source by BIOS only).
+  Tier 0 is the plan and its invariants ("plan"): the dry runs need the
+  source's own tools in a chroot, and Sculpt has no Linux userland.
 """
 
 from .. import dumpx, edits as E

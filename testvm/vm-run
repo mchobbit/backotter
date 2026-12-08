@@ -65,8 +65,9 @@
 #                 --guest-vars store has
 #   --q35         SeaBIOS on QEMU's q35 machine (ICH9, PCIe; --uefi has it
 #                 too) instead of its PC machine (i440FX, from 1996), for a
-#                 guest that needs newer hardware but can't boot with OVMF
-#                 (Sculpt OS)
+#                 BIOS guest that needs newer hardware (Sculpt OS; it boots
+#                 with OVMF too, given -- -global ICH9-LPC.disable_s3=1:
+#                 sculpt-check.sh --uefi)
 #   --snapshot    throw away every disk write when QEMU exits (QEMU keeps them
 #                 in a temporary file in $TMPDIR: by default /var/tmp, or
 #                 /mnt/bko-ram where that tmpfs of its own is mounted with

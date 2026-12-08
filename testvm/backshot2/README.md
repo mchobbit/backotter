@@ -481,7 +481,8 @@ into the source or the restored system.  The source is dumped by `bko-holt
 dump --disk` in the rescuer and checked by `sculpt-check.sh`; the case
 always backs up its own tree (37 MB; `prep_shared()` is None), from a raw
 copy of the disk that the content drift is planted in; the restored disk's
-files, its boot (`sculpt-check.sh`) and its dump are judged.  There is no
+files, its boot (`sculpt-check.sh` under BIOS, then `--uefi` under OVMF; the
+source's check boot is BIOS only) and its dump are judged.  There is no
 saved rescuer state and no zram target.  What it draws, what it pins and why
 are the module's docstring; `docs/design/bs2-all.md` "Sculpt OS, built" has
 the boots behind the pins.

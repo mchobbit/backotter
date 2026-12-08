@@ -460,7 +460,9 @@ tier 2; tier 0 the plan and its invariants).  Haiku and Redox stay PLANNED.
   runs bko-holt): ht1-offline.sh's round trip on a case, with a backup of
   its own per case (37 MB) from a raw copy the content is planted in.
   Verdict: fsmeta, the deep tree, the restored disk's boot by
-  sculpt-check.sh, its dump against the drifted layout.
+  sculpt-check.sh under BIOS and, since 2026-12-08, under UEFI too
+  (`--uefi`, OVMF with S3 off, as ht1-offline.sh; the source's check boot
+  stays BIOS only), its dump against the drifted layout.
 - **Measured** (Czerny, 2026-12-03, bs2-sculpt-20261203): tier 0
   1,000 of 1,000 PASS (43.5 s, all distinct); tier 1 20 of 20 PASS on the
   first attempt, 84 to 103 s each (mean 90), RAM disk and memory peaks at

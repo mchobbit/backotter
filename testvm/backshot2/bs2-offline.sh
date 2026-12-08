@@ -18,9 +18,10 @@
 #   rebuild  load of the drifted layout in the rescuer, stage by stage, on a
 #            target of the case's size, beside a decoy disk
 #   verify   the restored files against the record (fsmeta, judge.py fs, the
-#            deep tree), a boot of the restored disk (sculpt-check.sh: the
-#            Leitzentrale on its screen, GENODE* mounted and left sound), and
-#            its dump against the drifted layout (judge.py --expect)
+#            deep tree), two boots of the restored disk, under SeaBIOS and
+#            OVMF (sculpt-check.sh, and its --uefi: the Leitzentrale on its
+#            screen, GENODE* mounted and left sound), and its dump against
+#            the drifted layout (judge.py --expect)
 #
 # The write path is ht1-lib.sh's.  Env: bs2-host tier1's, as ht1-bs2.sh's
 # (HT_VARIANT=bs2, BS2_CASE, BS2_NAME, BS2_TIER=1, BS2_HOST; BS2_PREPARE;
@@ -151,11 +152,19 @@ raw_umount() { # RAW MP
 
 # Whether IMAGE boots: its Leitzentrale on the screen, GENODE* mounted, and
 # sound after the stop.  On an overlay (sculpt-check.sh's, in TMPDIR: R/tmp).
-boot_check() { # IMAGE NAME
-    local d=$R/check-$2
-    rm -rf "${d:?}"; mkdir -p "$d"
-    ln -s "$1" "$d/sculpt-check.qcow2"; cp "$gdir/vm-run-options" "$d/"
-    "$T/sculpt-check.sh" "$d" > "$R/logs/$2-check.log" 2>&1
+# Under SeaBIOS (vm-run-options): logs/NAME-check.log, check-NAME/
+# check-screen.png; with --uefi under OVMF (S3 off, sculpt-check.sh --uefi):
+# logs/NAME-check-uefi.log, check-NAME/check-screen-uefi.png.
+boot_check() { # IMAGE NAME [--uefi]
+    local d=$R/check-$2 log=$R/logs/$2-check.log uefi=()
+    if [[ ${3:-} == --uefi ]]; then
+        log=$R/logs/$2-check-uefi.log uefi=(--uefi --screen "$d/check-screen-uefi.png")
+    else
+        rm -rf "${d:?}"
+    fi
+    mkdir -p "$d"
+    ln -sfn "$1" "$d/sculpt-check.qcow2"; cp "$gdir/vm-run-options" "$d/"
+    "$T/sculpt-check.sh" ${uefi[@]+"${uefi[@]}"} "$d" > "$log" 2>&1
 }
 
 # The preparation's overlay, dump and check stand in for the case's own.
@@ -184,8 +193,10 @@ phase_source() {
     share_tools
     if ! source_reuse; then
         rm -f "$SRC"; qemu-img create -q -f qcow2 -b "$gimg" -F qcow2 "$SRC"
-        if boot_check "$SRC" source; then ok "source boots (sculpt-check: screen and partition)"
-        else bad "source boots: $(tail -n 1 "$R/logs/source-check.log") (logs/source-check.log)"; return; fi
+        # BIOS only, as the guest boots: the restored disk's UEFI boot (verify)
+        # is what a restore can break; the source's is the guest's own.
+        if boot_check "$SRC" source; then ok "source boots under BIOS (sculpt-check: screen and partition)"
+        else bad "source boots under BIOS: $(tail -n 1 "$R/logs/source-check.log") (logs/source-check.log, check-source/check-screen.png)"; return; fi
         offline_dump "$SRC" "$R/dumps/src.json" src
         case $? in
             0) ok "dump of the source's disks (bko-holt dump --disk, in the rescuer)" ;;
@@ -335,8 +346,12 @@ phase_verify() {
         bad "mount the restored root here (logs/verify-mount.log)"
     fi
     rm -f "$raw"
-    if boot_check "$DST" restored; then ok "the restored disk boots by itself ($(tail -n 1 "$R/logs/restored-check.log" | cut -c1-120))"
-    else bad "the restored disk boots by itself: $(tail -n 1 "$R/logs/restored-check.log") (logs/restored-check.log, check-restored/)"; fi
+    # Both ways its image boots, as ht1-offline.sh's: SeaBIOS, then OVMF.
+    # Each its own verdict: one failing doesn't skip the other.
+    if boot_check "$DST" restored; then ok "the restored disk boots by itself under BIOS ($(tail -n 1 "$R/logs/restored-check.log" | cut -c1-120))"
+    else bad "the restored disk boots by itself under BIOS: $(tail -n 1 "$R/logs/restored-check.log") (logs/restored-check.log, check-restored/check-screen.png)"; fi
+    if boot_check "$DST" restored --uefi; then ok "the restored disk boots by itself under UEFI ($(tail -n 1 "$R/logs/restored-check-uefi.log" | cut -c1-120))"
+    else bad "the restored disk boots by itself under UEFI: $(tail -n 1 "$R/logs/restored-check-uefi.log") (logs/restored-check-uefi.log, check-restored/check-screen-uefi.png)"; fi
     offline_dump "$DST" "$R/dumps/dst.json" dst
     case $? in
         0)  if python3 "$HERE/judge.py" "${BS2_JUDGE[@]}" "$R/dumps/drifted.json" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then

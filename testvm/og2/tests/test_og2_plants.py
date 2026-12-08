@@ -348,6 +348,36 @@ class Prove(PlantCase):
         self.assertEqual(c["overlay"], {"apply.sh": "apply.sh: done"})
         self.assertTrue(G.tree_plants(c["path"]))
 
+    def test_apply_sh_plant_only(self):
+        """og2-wt is always overlaid: apply.sh --plant-only puts the patch alone on such a copy."""
+        script = os.path.join(og2test.OG2_DIR, "overlay", "apply.sh")
+        diff = os.path.join(self.pdir, "selftest-patch.diff")
+
+        def sh(*a):
+            return subprocess.run(["sh", script, *a], capture_output=True, text=True)
+        bare = self.fake_wt(os.path.join(self.tmp, "bare"), overlaid=False)
+        r = sh("--plant-only", diff, bare)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not overlaid", r.stderr)
+        cp = self.fake_wt(os.path.join(self.tmp, "cp"))
+        r = sh("--plant-only", diff, cp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(cp, "holt", "src", "lib.rs")) as f:
+            self.assertEqual(f.read().count("OG2-OVERLAY"), 1)                # the overlay kept, not redone
+        self.assertTrue(G.tree_plants(cp))
+        self.assertEqual(sh("--guard", cp).returncode, 1)
+        r = sh("--plant-only", diff, cp)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("holds a plant already", r.stderr)
+        out = os.path.join(self.pdir, "outside.diff")
+        with open(diff) as f, open(out, "w") as g:
+            g.write(f.read().replace("holt/check.py", "testvm/check.py"))
+        cp2 = self.fake_wt(os.path.join(self.tmp, "cp2"))
+        r = sh("--plant-only", out, cp2)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("outside holt/ and rescue/", r.stderr)
+        self.assertEqual(sh("--plant-only", "no-such-plant", cp2).returncode, 2)
+
     def test_patch_plant_found_recorded_and_cleaned(self):
         rc, out, err = self.prove("selftest-patch", "--from", self.tree, "--run", "prove-t1")
         self.assertEqual(rc, 0, out + err)

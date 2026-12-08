@@ -22,7 +22,8 @@ least N rows (known sites survived, §4.1); "whole_wall" true: the job ran to it
 hit did not end it; a minute's slack).
 
 prove_here() runs on the host (og2-host prove; `og2 prove --local` in-process): a patch plant's
-copy host_root()/plant-NAME (a copy of og2-wt, overlaid when it is not yet, the patch applied,
+copy host_root()/plant-NAME (a copy of og2-wt keeping its overlay, overlaid when it is not yet;
+the patch alone applied by overlay/apply.sh --plant-only NAME COPY, with its checks;
 holt's and rescue's versions given the suffix +og2plant in Cargo.toml and every Cargo.lock, so
 whatever the harness builds there says it is a plant build); a wrapper plant needs no copy and
 no build.  The plant job (job.json `plant` NAME, `plant_kind`, `wt` the copy, `plant_real` the
@@ -202,15 +203,23 @@ def suffix_versions(tree, suffix=SUFFIX):
     return out
 
 
-def apply_patch(tree, diff):
-    why = G.patch_refusal(diff)
+def apply_sh(overlay=None):
+    return os.path.join(overlay or os.path.join(OG2_DIR, "overlay"), "apply.sh")
+
+
+def plant_only(tree, spec):
+    """SPEC's patch alone into TREE (a copy overlaid already): overlay/apply.sh --plant-only (its
+    checks: TREE overlaid, no plant yet, the marker, holt/ and rescue/ only, applies cleanly)."""
+    why = G.patch_refusal(spec["file"])
     if why:
         raise Og2Error(f"plant: {why}")
-    with open(diff, "rb") as f:
-        r = subprocess.run(["patch", "-p1", "-s", "--forward", "-d", tree], stdin=f, capture_output=True)
+    in_tree = os.path.realpath(os.path.dirname(spec["file"])) == os.path.realpath(os.path.join(OG2_DIR, "plants"))
+    r = subprocess.run(["sh", apply_sh(), "--plant-only", spec["name"] if in_tree else spec["file"], tree],
+                       capture_output=True, text=True)
     if r.returncode:
-        raise Og2Error(f"plant {os.path.basename(diff)} does not apply: "
-                       f"{(r.stdout + r.stderr).decode(errors='replace').strip()[-300:]}")
+        raise Og2Error(f"overlay/apply.sh --plant-only {spec['name']} {tree}: exit {r.returncode}: "
+                       f"{(r.stderr or r.stdout).strip()[-300:]}")
+    return (r.stdout.strip().splitlines() or [""])[-1]
 
 
 def make_copy(spec, src, overlay=None, dest=None):
@@ -232,12 +241,12 @@ def make_copy(spec, src, overlay=None, dest=None):
     applied = None
     overlaid = any(m == G.OVERLAY_MARK for _, m in WT.leak_check(dest))
     ov = overlay or os.path.join(OG2_DIR, "overlay")
-    script = os.path.join(ov, "apply.sh")
+    script = apply_sh(ov)
     if not overlaid and os.path.isfile(script) and \
             os.path.realpath(os.path.dirname(spec["file"])) == os.path.realpath(os.path.join(os.path.dirname(ov),
                                                                                             "plants")):
-        # OG2-4's apply.sh does both: the overlay, then plants/NAME.diff (it refuses a git work tree,
-        # an overlaid copy and a plant without its marker)
+        # a bare copy: apply.sh does both, the overlay and then plants/NAME.diff (it refuses a git
+        # work tree, an overlaid copy and a plant without its marker)
         why = G.patch_refusal(spec["file"])
         if why:
             raise Og2Error(f"plant: {why}")
@@ -247,11 +256,11 @@ def make_copy(spec, src, overlay=None, dest=None):
                            f"{(r.stderr or r.stdout).strip()[-300:]}")
         applied = {"apply.sh": (r.stdout.strip().splitlines() or [""])[-1]}
     else:
-        # og2-wt is overlaid already (wt.make ran apply.sh), and apply.sh refuses an overlaid copy:
-        # the patch alone, with apply.sh's checks (marker, holt/ or rescue/ only, applies cleanly)
+        # og2-wt is overlaid already (wt.make ran apply.sh): the copy keeps that overlay and gets
+        # the patch only, through apply.sh --plant-only
         if not overlaid:
             applied = WT.apply_overlay(dest, overlay)
-        apply_patch(dest, spec["file"])
+        plant_only(dest, spec)
     if not G.tree_plants(dest):
         raise Og2Error(f"plant {spec['name']}: the patched copy holds no {G.PLANT_MARK}")
     return {"path": dest, "versions": suffix_versions(dest), "overlay": applied}

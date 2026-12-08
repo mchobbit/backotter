@@ -2034,6 +2034,28 @@ class Identity(unittest.TestCase):
             i["qemu"]["a"][field] = val
             self.assertIs(guest.identity_compare({"chopin": i})["ok"], False, field)
 
+    # 2026-12-08: make-ubuntu-core.sh takes no fresh-install snapshot (uc24 boots on fresh copies of
+    # its variables, never the disk's own state), and vm-update retakes the snapshot only on an image
+    # that had it; once vm-update started uc24's image-state on Chopin, every identity step failed
+    # it, "no fresh-install snapshot".  A guest whose spec entry says fresh_install false is judged
+    # on everything else.
+    def test_a_guest_built_without_a_snapshot(self):
+        i = self.info()
+        i["qemu"]["a"]["snapshots"] = []
+        self.assertIn("no fresh-install snapshot", guest.identity_compare({"chopin": i})["why"])
+        self.assertTrue(guest.identity_compare({"chopin": i}, snapshot=False)["ok"])
+        for field, val in (("format", "raw"), ("backing", "x"), ("dirty", True), ("corrupt", True)):
+            j = self.info()
+            j["qemu"]["a"].update(snapshots=[], **{field: val})
+            self.assertIs(guest.identity_compare({"chopin": j}, snapshot=False)["ok"], False, field)
+        t = self.thin(qemu={"snapshots": []})
+        self.assertTrue(guest.identity_compare({"chopin": t}, hashed=True, snapshot=False)["ok"])
+
+    def test_the_spec_says_which_guests_have_no_snapshot(self):
+        self.assertIs(guest.wants_snapshot(Ctx(RS(Word())), "uc24"), False)
+        self.assertIs(guest.wants_snapshot(Ctx(RS(Word())), "debian13"), True)
+        self.assertIs(guest.wants_snapshot(Ctx(RS(Word())), "no-such-guest"), True)
+
     def thin(self, **base):
         """A world's thin disk (contract 4) over the fleet's, no image-state in the world."""
         bq = dict({"ok": True, "format": "qcow2", "backing": None, "dirty": False, "corrupt": False, "snapshots": ["fresh-install"]},
@@ -2157,6 +2179,23 @@ class Identity(unittest.TestCase):
         r = guest.identity_check(ctx, ["g1"], io=io)
         self.assertEqual(r, {"g1": {"ok": True, "why": None}})
         self.assertEqual(ctx.facts["chopin"]["guests"]["g1"]["stat"]["disks"]["a"], d)
+
+    def test_identity_check_a_guest_built_without_a_snapshot(self):
+        """uc24 on 2026-12-08 (t2v-20261208T0611-2f86): its spec entry's fresh_install false
+        reaches the compare; a guest without it still fails on a missing snapshot."""
+        def identity(host, g, args):
+            r = FakeIO.identity(io, host, g, args)
+            r["qemu"]["a.qcow2"]["snapshots"] = []
+            return r
+        for g, ok in (("uc24", True), ("debian13", False)):
+            io = FakeIO()
+            io.identity = identity
+            ctx = Ctx(RS(Word()))
+            ctx.facts = {h: {"guests": {g: {}}} for h in ctx.hosts}
+            r = guest.identity_check(ctx, [g], io=io)
+            self.assertIs(r[g]["ok"], ok, (g, r))
+            if not ok:
+                self.assertIn("no fresh-install snapshot", r[g]["why"])
 
     # 2026-11-18: every GuestTest2 rehashed each guest with no image-state (no merge record) on
     # every host, one host after another, though t2-host imgsum had their sums cached

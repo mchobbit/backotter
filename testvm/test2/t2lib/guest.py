@@ -250,7 +250,20 @@ def is_stale(how):
     return str(how or "").startswith(STALE)
 
 
-def identity_compare(per_host, hashed=False, optional=()):
+def wants_snapshot(ctx, guest):
+    """False when GUEST's entry in the guest spec says fresh_install false: its builder takes no
+    fresh-install snapshot (make-ubuntu-core.sh's uc24), and vm-update retakes one only on an image
+    that had it.  True for every other guest, and for one the spec doesn't name."""
+    from . import keys
+    try:
+        specs = getattr(ctx, "specs", None) or keys.Specs(_src_of(ctx))
+        sf = specs.get("guest")
+        return sf is None or sf.entry(guest).get("fresh_install", True) is not False
+    except (KeyError, OSError, ValueError, AttributeError):
+        return True
+
+
+def identity_compare(per_host, hashed=False, optional=(), snapshot=True):
     """Step 1 on what the hosts answered ({host: tool_guest.identity_of's dict}).
     {"ok": True|False|None, "why", "rehash": [hosts]}; ok None: hash on the hosts in rehash first.
     A host marked no_answer vouches for nothing and condemns nothing: ok False, harness True.
@@ -263,7 +276,9 @@ def identity_compare(per_host, hashed=False, optional=()):
     state-less guest, once HASHED, one whose disks' sums differ from the fleet's, with
     "stale:img:" and its first disk's sum.
     A disk with a backing file fails, but for a world's thin disk over the fleet's same disk
-    (contract 4), whose backing disk passes the fleet's checks, at one generation on every host."""
+    (contract 4), whose backing disk passes the fleet's checks, at one generation on every host.
+    snapshot False (wants_snapshot: a guest built without one): no disk needs the fresh-install
+    snapshot; the rest is judged as for any guest."""
     dropped = {}
     if optional:
         lacks = {h for h, i in per_host.items() if h in optional and (not i or i.get("missing"))}
@@ -274,7 +289,7 @@ def identity_compare(per_host, hashed=False, optional=()):
         if stale:
             dropped.update({h: STALE + (str(gen) if gen else "") for h, gen in sorted(stale.items())})
             per_host = {h: i for h, i in per_host.items() if h not in stale}
-    res = _identity_compare(per_host, hashed)
+    res = _identity_compare(per_host, hashed, snapshot)
     if dropped:
         res["dropped"] = dropped
     return res
@@ -334,7 +349,7 @@ def _stale_bytes(per_host, optional):
             for h, s in sorted(sums.items()) if h in optional and s != want}
 
 
-def _identity_compare(per_host, hashed):
+def _identity_compare(per_host, hashed, snapshot=True):
     silent = sorted(h for h, i in per_host.items() if i and i.get("no_answer"))
     if silent:
         return {"ok": False, "harness": True, "why": ", ".join(silent) + ": no answer to the identity step", "rehash": []}
@@ -376,7 +391,7 @@ def _identity_compare(per_host, hashed):
                     why = "dirty flag set"
                 elif q.get("corrupt"):
                     why = "marked corrupt"
-                elif (has_state or q.get("backing")) and "fresh-install" not in snaps:
+                elif snapshot and (has_state or q.get("backing")) and "fresh-install" not in snaps:
                     why = "no fresh-install snapshot"
             if why:
                 return {"ok": False, "why": f"{h}: {n}: {why}", "rehash": []}
@@ -550,6 +565,7 @@ def identity_check(ctx, guests, sha256=False, run=None, io=None, log=None):
         return [h for h in hosts if h not in optional or has(h)] or hosts
 
     asked = {g: holders(g) for g in guests}
+    snap = {g: wants_snapshot(ctx, g) for g in guests}
     first = ask_each({h: ([g for g in guests if h in asked[g]], sha256, sha256) for h in hosts
                       if any(h in asked[g] for g in guests)})
     for h in hosts:
@@ -560,7 +576,7 @@ def identity_check(ctx, guests, sha256=False, run=None, io=None, log=None):
         per = info.setdefault(g, {})
         for h in asked[g]:
             per.setdefault(h, {"no_answer": True})
-        seen[g] = identity_compare(per, hashed=sha256, optional=optional)
+        seen[g] = identity_compare(per, hashed=sha256, optional=optional, snapshot=snap[g])
     rehash = {}
     for g in guests:
         if seen[g]["ok"] is None:
@@ -581,7 +597,7 @@ def identity_check(ctx, guests, sha256=False, run=None, io=None, log=None):
                 else:
                     per[h] = {"no_answer": True}
             only = {h: per[h] for h in res["rehash"]} if len(res["rehash"]) < len(per) else per
-            res = identity_compare(only, hashed=True, optional=optional)
+            res = identity_compare(only, hashed=True, optional=optional, snapshot=snap[g])
             dropped.update(res.get("dropped") or {})
         if res.get("harness"):
             log(f"guest:{g}: identity unknown: {res.get('why')}")

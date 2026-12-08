@@ -269,6 +269,21 @@ pub(super) fn generic_qube(q: &str) -> bool {
 /// `USERDATA/root_ID`.
 pub(super) const GENERIC_USERS: [&str; 3] = ["root", "home", "lost+found"];
 
+/// A systemd-sysupdate slot's GPT name, which names a version, not anyone:
+/// GNOME OS's `gnomeos_usr_<version>` and `gnomeos_usr_v_<version>`
+/// (51.1-66, or "empty", its installer's empty pair), and sysupdate's own
+/// `_empty` (crate::sysupdate::gnomeos).  LOW is lower case.
+pub(super) fn sysupdate_slot_label(low: &str) -> bool {
+    low == "_empty"
+        || ["gnomeos_usr_v_", "gnomeos_usr_"].iter().any(|p| {
+            low.strip_prefix(p).is_some_and(|v| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".,_-+".contains(&c))
+            })
+        })
+}
+
 /// The shortest string `Collector::learn_strip` takes.
 pub const STRIP_MIN: usize = 3;
 

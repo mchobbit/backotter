@@ -3,32 +3,40 @@ use super::spans::is_alnum;
 /// What a recovery key is replaced by.
 pub const RECOVERY_KEY_MARK: &str = "<recovery-key>";
 
-/// S with every recovery-key-shaped string (Ubuntu Core's: eight groups of
-/// five digits joined by '-', `crate::snapcore`) replaced by
-/// `RECOVERY_KEY_MARK`: it never reaches a plan, a dump or a bug report.
+/// S with every recovery-key-shaped string replaced by
+/// `RECOVERY_KEY_MARK`: Ubuntu Core's (eight groups of five digits joined
+/// by '-', `crate::snapcore`) and systemd's, which GNOME OS's installer
+/// enrolls (eight groups of eight modhex letters, `cbdefghijklnrtuv`,
+/// joined by '-': systemd-cryptenroll --recovery-key;
+/// docs/design/gnome-os.md).  It never reaches a plan, a dump or a bug
+/// report.
 #[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
 pub fn scrub_recovery_keys(s: &str) -> std::borrow::Cow<'_, str> {
-    const LEN: usize = 8 * 5 + 7;
+    // (group length, whether a byte belongs in a group)
+    const SHAPES: [(usize, fn(u8) -> bool); 2] = [
+        (5, |c| c.is_ascii_digit()),
+        (8, |c| b"cbdefghijklnrtuv".contains(&c)),
+    ];
     let b = s.as_bytes();
-    let is_key = |w: &[u8]| {
-        w.len() == LEN
-            && w.iter().enumerate().all(|(i, c)| {
-                if i % 6 == 5 {
-                    *c == b'-'
-                } else {
-                    c.is_ascii_digit()
-                }
-            })
+    let key_at = |i: usize| -> Option<usize> {
+        SHAPES.iter().find_map(|&(g, ok)| {
+            let len = 8 * g + 7;
+            let w = b.get(i..i.checked_add(len)?)?;
+            w.iter()
+                .enumerate()
+                .all(|(k, &c)| if k % (g + 1) == g { c == b'-' } else { ok(c) })
+                .then_some(len)
+        })
     };
-    if b.len() < LEN || !b.windows(LEN).any(is_key) {
+    if !(0..b.len()).any(|i| key_at(i).is_some()) {
         return std::borrow::Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < b.len() {
-        if i + LEN <= b.len() && is_key(&b[i..i + LEN]) {
+        if let Some(len) = key_at(i) {
             out.push_str(RECOVERY_KEY_MARK);
-            i += LEN;
+            i += len;
         } else {
             let c = s[i..].chars().next().unwrap_or(' ');
             out.push(c);

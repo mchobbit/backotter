@@ -193,6 +193,7 @@ fn kde_input_read(t: &Tree, mountinfo: &str, esp: bool) -> Option<Dump> {
             device: &device,
             image_file: &backing,
             entry_selected: Some(format!("kde-linux_{V2}.efi")),
+            gnome: gnomeos::Facts::default(),
         },
     )
 }
@@ -786,6 +787,7 @@ fn partition_targets_and_usrhash() {
             device: &none,
             image_file: &none,
             entry_selected: None,
+            gnome: gnomeos::Facts::default(),
         },
     )
     .unwrap();
@@ -812,15 +814,16 @@ fn partition_targets_and_usrhash() {
         .collect();
     assert_eq!(got, [("vda2", Some("51.1"), false), ("vda4", None, true)]);
     assert_eq!(st(&tr[0], &["target", "partition_type_guid"]), Some(ver_t));
-    // usr: vda3 (51.1); the installer's gnomeos_usr_empty matches as
-    // version "empty", as sysupdate's pattern does (gnome-os.md: how
-    // sysupdate ranks it is unconfirmed).
+    // usr: vda3 (51.1); the installer's gnomeos_usr_empty, which
+    // sysupdate's pattern takes as version "empty" (and ranks below every
+    // real one: seen on gnomeos51, GN2), is an empty slot on GNOME OS.
     let u = inst(1);
     let got: Vec<(&str, Option<&str>)> = u
         .iter()
         .map(|x| (st(x, &["device"]).unwrap(), st(x, &["version"])))
         .collect();
-    assert_eq!(got, [("vda3", Some("51.1")), ("vda5", Some("empty"))]);
+    assert_eq!(got, [("vda3", Some("51.1")), ("vda5", None)]);
+    assert_eq!(u[1].get("empty"), Some(&Value::Bool(true)));
     assert_eq!(u[0].get("read_only"), Some(&Value::Bool(true)));
     assert_eq!(
         st(&u[0], &["partuuid"]),
@@ -883,4 +886,567 @@ fn add_to_boot_marks_prebuilt_and_type2() {
     assert!(b.get("sysupdate").is_some());
     let plain = Obj::new().set("x", 1u64).build();
     assert_eq!(add_to_boot(plain.clone(), None), plain);
+}
+
+// --- GNOME OS (gnomeos, GN2) ---------------------------------------------------
+
+/// GNOME OS 51.1-66's os-release, transfers and command line as gnomeos51-tpm
+/// has them ([seen] GN2's probe, 2026-12-08).
+pub(crate) const GNOME_OSREL: &str = "NAME=\"GNOME OS\"\nVERSION=\"51\"\nVERSION_ID=\"51\"\nID=\"org.gnome.os\"\nID_LIKE=\"org.freedesktop.platform\"\nPRETTY_NAME=\"GNOME OS 51\"\nVARIANT=\"User (sysupdate)\"\nVARIANT_ID=\"su-user\"\nIMAGE_VERSION=\"51.1-66\"\nSYSEXT_LEVEL=\"51.1-66\"\nCONFEXT_LEVEL=\"51.1-66\"\nIMAGE_ID=\"user\"\nDEFAULT_HOSTNAME=\"gnomeos-????-????\"\nGNOMEOS_COMMIT=\"db69d872ba90a7bb96b53bbcc8a88ea8e9c6c9f0\"\n";
+pub(crate) const GNOME_VERITY_T: &str = "[Transfer]\nProtectVersion=%A\n[Source]\nType=url-file\nPath=https://1270333429.rsc.cdn77.org/gnome-51/sysupdate/\nMatchPattern=usr-%a_@v_@u.verity usr-%a_@v_@u.verity.xz\n[Target]\nType=partition\nPath=/\nMatchPattern=gnomeos_usr_v_@v\nMatchPartitionType=usr-verity\nReadOnly=true\nPartitionFlags=0\n";
+pub(crate) const GNOME_USR_T: &str = "[Transfer]\nProtectVersion=%A\n[Source]\nType=url-file\nPath=https://1270333429.rsc.cdn77.org/gnome-51/sysupdate/\nMatchPattern=usr-%a_@v_@u.raw \\\n             usr-%a_@v_@u.raw.xz \\\n             usr-%a_@v_@u.raw.zst\n[Target]\nType=partition\nPath=/\nMatchPattern=gnomeos_usr_@v\nMatchPartitionType=usr\nReadOnly=true\nPartitionFlags=0\n";
+pub(crate) const GNOME_KERNEL_T: &str = "[Transfer]\nProtectVersion=%A\n[Source]\nType=url-file\nPath=https://1270333429.rsc.cdn77.org/gnome-51/sysupdate/\nMatchPattern=gnomeos-%a_@v.efi gnomeos-%a_@v.efi.xz\n[Target]\nType=regular-file\nPath=/EFI/Linux\nPathRelativeTo=boot\nMatchPattern=gnomeos_@v+@l-@d.efi \\\n             gnomeos_@v+@l.efi \\\n             gnomeos_@v.efi\nMode=0600\nTriesLeft=3\nTriesDone=0\nInstancesMax=2\n";
+/// The slots' PARTUUIDs ([seen]): B (51.1-66, booted) on vda4/vda5, A
+/// (51.1) on vda2/vda3.
+pub(crate) const GN_B_VER: &str = "81db9ca5-8ced-edc3-1cca-883807e047e5";
+pub(crate) const GN_B_USR: &str = "86464952-06f3-fb47-0a57-84bcb1447aed";
+pub(crate) const GN_A_VER: &str = "976e05c4-9e6c-9bb6-e7fa-cb7c584578a6";
+pub(crate) const GN_A_USR: &str = "0c46e2ae-0894-8a4a-37e0-0748047f983b";
+pub(crate) const GN_B_HASH: &str =
+    "8646495206f3fb470a5784bcb1447aed81db9ca58cededc31cca883807e047e5";
+pub(crate) const GN_A_HASH: &str =
+    "0c46e2ae08948a4a37e00748047f983b976e05c49e6c9bb6e7facb7c584578a6";
+
+/// A GNOME OS UKI of version V booting HASH: its main profile and the
+/// "Safe mode" one, each with its own `.cmdline`.
+pub(crate) fn gnome_uki(v: &str, hash: &str) -> Vec<u8> {
+    let c = format!(
+        "rw quiet splash mount.usrflags=ro mount.usrfstype=erofs systemd.verity_usr_options=panic-on-corruption lockdown=integrity usrhash={hash}"
+    );
+    pe(&[
+        (
+            ".sdmagic",
+            b"#### LoaderInfo: systemd-stub 262.2 ####\0".to_vec(),
+        ),
+        (
+            ".osrel",
+            format!("ID=\"org.gnome.os\"\nVERSION_ID=\"51\"\nIMAGE_VERSION=\"{v}\"\n").into_bytes(),
+        ),
+        (".linux", vec![0u8; 0x400]),
+        (".initrd", vec![0x28, 0xb5, 0x2f, 0xfd]),
+        (".profile", b"ID=main\n".to_vec()),
+        (".cmdline", c.clone().into_bytes()),
+        (".profile", b"TITLE=Safe mode\n".to_vec()),
+        (".cmdline", format!("{c} nomodeset").into_bytes()),
+    ])
+}
+
+/// The files of gnomeos51-tpm: both slots in use, B booted, the ESP at
+/// /boot (gpt-auto's automount) with shim, systemd-boot and two UKIs.
+pub(crate) fn gnome_files(t: &Tree) {
+    t.file("/usr/lib/os-release", GNOME_OSREL)
+        .file("/usr/lib/sysupdate.d/80-gnomeos-usr-verity.transfer", GNOME_VERITY_T)
+        .file("/usr/lib/sysupdate.d/81-gnomeos-usr.transfer", GNOME_USR_T)
+        .file("/usr/lib/sysupdate.d/90-gnomeos-kernel.transfer", GNOME_KERNEL_T)
+        .file(
+            "/usr/lib/sysupdate.d/40-gnomeos-debug.transfer",
+            "[Source]\nType=url-file\nPath=x\nMatchPattern=debug_@v.raw\n[Target]\nType=regular-file\nPath=/var/lib/extensions\nMatchPattern=debug_@v.raw\n",
+        )
+        .file("/etc/machine-id", "a8bf53f39a4e45168859225ec0b7da17\n")
+        .file(
+            "/proc/cmdline",
+            format!("rw quiet splash mount.usrflags=ro mount.usrfstype=erofs usrhash={GN_B_HASH} console=tty0\n"),
+        )
+        .file(
+            "/proc/swaps",
+            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/loop0                              partition\t32148988\t0\t\t-1\n",
+        )
+        .file("/proc/1/cmdline", "/usr/lib/systemd/systemd\0--switched-root\0")
+        .file("/proc/812/cmdline", "/usr/lib/systemd/systemd-sysupdated\0")
+        .file("/boot/EFI/Linux/gnomeos_51.1-66.efi", gnome_uki("51.1-66", GN_B_HASH))
+        .file("/boot/EFI/Linux/gnomeos_51.1.efi", gnome_uki("51.1", GN_A_HASH))
+        .file("/boot/EFI/org.gnome.os/shimx64.efi", vec![1u8; 64])
+        .file("/boot/EFI/BOOT/BOOTX64.EFI", vec![1u8; 64])
+        .file("/boot/EFI/systemd/systemd-bootx64.efi", vec![2u8; 64])
+        .file("/boot/loader/random-seed", vec![3u8; 32]);
+}
+
+/// gnomeos51-tpm's mount table ([seen]): / the btrfs top level on the
+/// LUKS2 root, /usr the erofs on dm-verity, /etc the confext overlay whose
+/// upper is the root's own etc, the ESP at /boot behind its automount.
+pub(crate) const GNOME_MOUNTINFO: &str = "\
+48 1 0:38 / / rw,nodev,relatime shared:1 - btrfs /dev/mapper/root rw,space_cache=v2,subvolid=5,subvol=/
+50 48 252:0 / /usr ro,relatime shared:2 - erofs /dev/mapper/usr ro,user_xattr,acl,cache_strategy=readaround
+99 48 0:41 / /etc rw,nosuid,nodev,noexec,noatime shared:3 - overlay confext rw,lowerdir=/run/systemd/sysext/meta/etc:/run/systemd/sysext/confexts/gnomeos-base-config/etc,upperdir=/sysroot/etc,workdir=/sysroot/.systemd-etc-workdir,redirect_dir=on
+46 48 0:59 / /boot rw,relatime shared:206 - autofs systemd-1 rw,fd=113,pgrp=1,timeout=120,minproto=5,maxproto=5,direct,pipe_ino=5831
+78 46 253:1 / /boot rw,nosuid,nodev,noexec,relatime,nosymfollow shared:269 - vfat /dev/vda1 rw,fmask=0177,dmask=0077
+";
+
+pub(crate) fn gnome_part(dev: &str, label: &str, ty: &str, uuid: &str) -> Part {
+    Part {
+        device: dev.into(),
+        partuuid: Some(uuid.into()),
+        partlabel: label.into(),
+        type_guid: ty.into(),
+        size_bytes: Some(4 << 30),
+        read_only: false,
+    }
+}
+
+const USR_TY: &str = "8484680c-9521-48c6-9c11-b0720656f69e";
+const VER_TY: &str = "77ff5f63-e7b6-4633-acf4-1565b864c0e6";
+const ROOT_TY: &str = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
+
+/// gnomeos51-tpm's partitions: the ESP, A, B, the root.
+pub(crate) fn gnome_parts() -> Vec<Part> {
+    vec![
+        gnome_part(
+            "vda1",
+            "esp",
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "bac8f1cf-bf29-446a-a3bb-36f102bc2c5a",
+        ),
+        gnome_part("vda2", "gnomeos_usr_v_51.1", VER_TY, GN_A_VER),
+        gnome_part("vda3", "gnomeos_usr_51.1", USR_TY, GN_A_USR),
+        gnome_part("vda4", "gnomeos_usr_v_51.1-66", VER_TY, GN_B_VER),
+        gnome_part("vda5", "gnomeos_usr_51.1-66", USR_TY, GN_B_USR),
+        gnome_part(
+            "vda6",
+            "root",
+            ROOT_TY,
+            "6968bddf-9f64-4038-a67c-4f296395d7ad",
+        ),
+    ]
+}
+
+/// The dump's disks JSON for PARTS, the root LUKS2 with its two tokens.
+pub(crate) fn gnome_disks(parts: &[Part], disk: &str) -> Value {
+    let ps: Vec<Value> = parts
+        .iter()
+        .map(|p| {
+            let content = match (p.partlabel.as_str(), p.type_guid.as_str()) {
+                ("root", _) => crate::json::parse(r#"{"type": "crypto_LUKS", "version": "2", "tokens": [{"id": "1", "type": "systemd-recovery"}, {"id": "2", "type": "systemd-tpm2"}]}"#).unwrap(),
+                (l, _) if l.ends_with("empty") => Value::Null,
+                (_, VER_TY) => Obj::new().set("type", "DM_verity_hash").build(),
+                (_, USR_TY) => Obj::new().set("type", "erofs").build(),
+                _ => Obj::new().set("type", "vfat").build(),
+            };
+            Obj::new()
+                .set("name", p.device.as_str())
+                .set("partlabel", p.partlabel.as_str())
+                .set("uuid", p.partuuid.clone())
+                .set("type", p.type_guid.as_str())
+                .set("content", content)
+                .build()
+        })
+        .collect();
+    Obj::new().set("name", disk).set("partitions", ps).build()
+}
+
+fn gnome_dm(slaves: &[&str], uuid: &str) -> Vec<Value> {
+    vec![
+        Obj::new()
+            .set("name", "dm-0")
+            .set("slaves", slaves.to_vec())
+            .set(
+                "dm",
+                Obj::new()
+                    .set("dm_name", "usr")
+                    .set("dm_uuid", uuid)
+                    .set("target", "verity"),
+            )
+            .build(),
+        Obj::new()
+            .set("name", "dm-1")
+            .set("slaves", vec!["vda6"])
+            .set(
+                "dm",
+                Obj::new()
+                    .set("dm_name", "root")
+                    .set(
+                        "dm_uuid",
+                        "CRYPT-LUKS2-f3bae2cd47a14aeca4e3557a017727f0-root",
+                    )
+                    .set("target", "crypt"),
+            )
+            .build(),
+    ]
+}
+
+pub(crate) const GN_VERITY_UUID: &str = "CRYPT-VERITY-297938942aad409eb3aa2266c08dbe73-usr";
+
+/// What the GNOME OS input reads besides the tree.
+struct GnomeCase {
+    mountinfo: String,
+    parts: Vec<Part>,
+    disks: Vec<Value>,
+    dm: Vec<Value>,
+    loops: Vec<Value>,
+}
+
+impl GnomeCase {
+    fn tpm() -> Self {
+        let parts = gnome_parts();
+        Self {
+            mountinfo: GNOME_MOUNTINFO.into(),
+            disks: vec![gnome_disks(&parts, "vda")],
+            parts,
+            dm: gnome_dm(&["vda4", "vda5"], GN_VERITY_UUID),
+            loops: vec![
+                Obj::new()
+                    .set("name", "loop0")
+                    .set("backing_file", "/swap/default-swap")
+                    .build(),
+            ],
+        }
+    }
+
+    fn read(&self, t: &Tree) -> Option<Dump> {
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let os = crate::osrel::read(&sys);
+        let mounts = parse_mountinfo(&self.mountinfo);
+        let esps: Vec<(String, String)> = if self.mountinfo.contains(" - vfat ") {
+            vec![("vda1".into(), "/boot".into())]
+        } else {
+            Vec::new()
+        };
+        let device = |m: &Mount| match m.source.as_str() {
+            "/dev/mapper/root" => Some("dm-1".to_string()),
+            "/dev/mapper/usr" => Some("dm-0".to_string()),
+            s => s.strip_prefix("/dev/").map(str::to_string),
+        };
+        let none = |_: &Mount| None;
+        read(
+            &sys,
+            &Input {
+                os: os.as_ref(),
+                arch: "x86_64",
+                mounts: &mounts,
+                esps: &esps,
+                xbootldr: None,
+                parts: self.parts.clone(),
+                device: &device,
+                image_file: &none,
+                entry_selected: Some("gnomeos_51.1-66.efi".into()),
+                gnome: gnomeos::Facts {
+                    disks: &self.disks,
+                    dm: &self.dm,
+                    loops: &self.loops,
+                },
+            },
+        )
+    }
+}
+
+fn gn(d: &Dump) -> &Value {
+    d.json.get("gnomeos").unwrap()
+}
+
+fn gn_refusals(d: &Dump) -> Vec<String> {
+    d.gnomeos.as_ref().unwrap().refusals.clone()
+}
+
+/// gnomeos51-tpm as dumped (GN2): both slots, B booted by its PARTUUIDs and
+/// the command line's usrhash, each UKI (and its Safe mode profile) leading
+/// to its own slot, shim named, the root's LUKS2 kept, the swap file
+/// noted, no refusal.
+#[test]
+fn gnomeos_running_system() {
+    let t = Tree::new("gnomeos-running");
+    gnome_files(&t);
+    let d = GnomeCase::tpm().read(&t).unwrap();
+    assert!(d.kdelinux.is_none());
+    let g = d.gnomeos.as_ref().unwrap();
+    assert!(g.refusals.is_empty(), "{:?}", g.refusals);
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    let j = gn(&d);
+    assert_eq!(st(j, &["layout"]), Some("gnomeos-usr-ab"));
+    assert_eq!(st(j, &["booted_version"]), Some("51.1-66"));
+    assert_eq!(st(j, &["usrhash"]), Some(GN_B_HASH));
+    assert_eq!(j.at(&["usr", "verity"]), Some(&Value::Bool(true)));
+    let slots = j.get("slots").and_then(Value::as_array).unwrap();
+    let got: Vec<(Option<&str>, Option<&str>, Option<&str>, bool)> = slots
+        .iter()
+        .map(|s| {
+            (
+                st(s, &["version"]),
+                st(s, &["usr", "device"]),
+                st(s, &["roothash"]),
+                s.get("booted") == Some(&Value::Bool(true)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Some("51.1"), Some("vda3"), Some(GN_A_HASH), false),
+            (Some("51.1-66"), Some("vda5"), Some(GN_B_HASH), true),
+        ]
+    );
+    let ukis = j.get("ukis").and_then(Value::as_array).unwrap();
+    for u in ukis {
+        let v = st(u, &["version"]).unwrap();
+        assert_eq!(st(u, &["slots", "0"]), Some(v), "{u:?}");
+        assert_eq!(
+            u.at(&["usrhashes"]).and_then(Value::as_array).map(Vec::len),
+            Some(1)
+        );
+    }
+    assert_eq!(g.shim.as_deref(), Some(gnomeos::SHIM));
+    assert_eq!(j.at(&["esp", "automount"]), Some(&Value::Bool(true)));
+    assert_eq!(j.at(&["esp", "fstab"]), Some(&Value::Bool(false)));
+    assert_eq!(g.luks, ["vda6"]);
+    assert_eq!(
+        j.at(&["root", "luks_tokens"])
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        st(j, &["swap_files", "0", "file"]),
+        Some("/swap/default-swap")
+    );
+    // Versions: the generic list, newest the booted one.
+    assert_eq!(st(&d.json, &["newest_version"]), Some("51.1-66"));
+    // systemd-sysupdated (the idle service) is no job.
+    assert!(!g.refusals.iter().any(|r| r.contains("running")));
+    // The loader named by the ESP's shim, whatever BootCurrent said.
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new().set("name", "grub").set("via_shim", true).set(
+                "evidence",
+                vec!["firmware booted \\EFI\\org.gnome.os\\shimx64.efi"],
+            ),
+        )
+        .set("initramfs", Obj::new().set("generator", Value::Null))
+        .build();
+    let b = add_to_boot(boot, Some(&d));
+    assert_eq!(st(&b, &["loader", "name"]), Some("systemd-boot"));
+    assert_eq!(st(&b, &["loader", "shim"]), Some(gnomeos::SHIM));
+    assert_eq!(
+        st(&b, &["loader", "loader_path"]),
+        Some(gnomeos::SYSTEMD_BOOT)
+    );
+    assert_eq!(b.at(&["loader", "type2"]), Some(&Value::Bool(true)));
+    assert_eq!(st(&b, &["initramfs", "generator"]), Some("prebuilt"));
+    assert!(
+        st(&b, &["loader", "evidence", "1"]).is_some_and(|e| e.contains("not grub")),
+        "{b:?}"
+    );
+    assert!(refusal(&Obj::new().set("boot", b).build()).is_none());
+}
+
+/// The installer's empty pair (gnomeos_usr_empty, gnomeos_usr_v_empty), as
+/// gnomeos51's initrd repart remade it after A was deleted (GN2): an empty
+/// slot, never a version, so it never ranks; 51.1's UKI, whose /usr is
+/// gone, a half version warned about.  The raw rule takes the pair as an
+/// empty slot.
+#[test]
+fn gnomeos_installer_empty_slot() {
+    let t = Tree::new("gnomeos-empty");
+    gnome_files(&t);
+    let mut c = GnomeCase::tpm();
+    c.parts.retain(|p| !p.partlabel.ends_with("_51.1"));
+    c.parts.push(gnome_part(
+        "vda7",
+        "gnomeos_usr_v_empty",
+        VER_TY,
+        "10d507c2-6540-4ac1-b362-f368e11b4bd1",
+    ));
+    c.parts.push(gnome_part(
+        "vda8",
+        "gnomeos_usr_empty",
+        USR_TY,
+        "cc5d9a4c-663a-43e4-ac75-1b5f575c2328",
+    ));
+    c.disks = vec![gnome_disks(&c.parts, "vda")];
+    let d = c.read(&t).unwrap();
+    let vs: Vec<&str> = d
+        .json
+        .get("versions")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|v| st(v, &["version"]))
+        .collect();
+    assert_eq!(vs, ["51.1-66", "51.1"]);
+    assert_eq!(st(&d.json, &["newest_version"]), Some("51.1-66"));
+    let j = gn(&d);
+    let slots = j.get("slots").and_then(Value::as_array).unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[1].get("empty"), Some(&Value::Bool(true)));
+    assert_eq!(st(&slots[1], &["usr", "device"]), Some("vda8"));
+    assert_eq!(st(&slots[1], &["verity", "device"]), Some("vda7"));
+    let g = d.gnomeos.as_ref().unwrap();
+    assert!(g.refusals.is_empty(), "{:?}", g.refusals);
+    assert!(
+        g.warnings
+            .iter()
+            .any(|w| w.contains("gnomeos_51.1.efi") && w.contains("half version")),
+        "{:?}",
+        g.warnings
+    );
+    // rawpart: GNOME OS's rule takes both names as empty slots.
+    let rule = crate::rawpart::rule_for(Some(gnomeos::OS_ID));
+    for (label, ty) in [
+        ("gnomeos_usr_empty", USR_TY),
+        ("gnomeos_usr_v_empty", VER_TY),
+    ] {
+        let p = Obj::new()
+            .set("type", ty)
+            .set("partlabel", label)
+            .set("content", Value::Null)
+            .build();
+        assert!(
+            matches!(
+                rule.decide(&p, crate::rawpart::Use::default()),
+                Some(crate::rawpart::Pick::Empty(_))
+            ),
+            "{label}"
+        );
+        assert!(matches!(
+            crate::rawpart::Rule::GENERIC.decide(&p, crate::rawpart::Use::default()),
+            Some(crate::rawpart::Pick::Image(_))
+        ));
+    }
+    // ... and an erofs nothing mounts, of no DPS type, as an image.
+    let p = Obj::new()
+        .set("type", "0fc63daf-8483-4772-8e79-3d69d8477de4")
+        .set("partlabel", "x")
+        .set("content", Obj::new().set("type", "erofs"))
+        .build();
+    assert!(matches!(
+        rule.decide(&p, crate::rawpart::Use::default()),
+        Some(crate::rawpart::Pick::Image(_))
+    ));
+}
+
+/// v1's refusals: a newer UKI not yet blessed, a slot sysupdate is
+/// writing, a sysupdate job, an active homed home, a second GNOME OS disk,
+/// /usr not on dm-verity, no ESP; and a transfer that says GNOME OS on
+/// another system.
+#[test]
+fn gnomeos_refusals() {
+    let has = |r: &[String], s: &str| r.iter().any(|x| x.contains(s));
+    // A newer UKI still counting its tries.
+    let t = Tree::new("gnomeos-unblessed");
+    gnome_files(&t);
+    t.file(
+        "/boot/EFI/Linux/gnomeos_51.1-70+3-0.efi",
+        gnome_uki("51.1-70", GN_A_HASH),
+    );
+    let r = gn_refusals(&GnomeCase::tpm().read(&t).unwrap());
+    assert!(has(&r, "51.1-70") && has(&r, "not yet blessed"), "{r:?}");
+    // The booted version's own counting UKI is only warned about.
+    let t = Tree::new("gnomeos-booted-counting");
+    gnome_files(&t);
+    std::fs::rename(
+        t.p("/boot/EFI/Linux/gnomeos_51.1-66.efi"),
+        t.p("/boot/EFI/Linux/gnomeos_51.1-66+2-1.efi"),
+    )
+    .unwrap();
+    let d = GnomeCase::tpm().read(&t).unwrap();
+    assert!(gn_refusals(&d).is_empty(), "{:?}", gn_refusals(&d));
+    assert!(has(
+        &d.gnomeos.as_ref().unwrap().warnings,
+        "still counts its tries"
+    ));
+    // A partition of sysupdate's pending type, and a job running.
+    let t = Tree::new("gnomeos-pending");
+    gnome_files(&t);
+    t.file(
+        "/proc/4242/cmdline",
+        "/usr/lib/systemd/systemd-sysupdate\0update\0",
+    );
+    let mut c = GnomeCase::tpm();
+    c.parts[2].type_guid = "ac8558b5-455e-4869-8c5e-d8272455c06a".into();
+    let d = c.read(&t).unwrap();
+    let r = gn_refusals(&d);
+    assert!(has(&r, "vda3") && has(&r, "usr, pending"), "{r:?}");
+    assert!(has(&r, "pid 4242"), "{r:?}");
+    assert_eq!(st(gn(&d), &["pending", "0", "state"]), Some("usr, pending"));
+    assert!(gn(&d).get("layout") == Some(&Value::Null));
+    assert!(
+        refusal(
+            &Obj::new()
+                .set("boot", Obj::new().set("sysupdate", d.json.clone()))
+                .build()
+        )
+        .is_some()
+    );
+    // An active homed home, a second GNOME OS disk.
+    let t = Tree::new("gnomeos-homed");
+    gnome_files(&t);
+    let mut c = GnomeCase::tpm();
+    c.loops.push(
+        Obj::new()
+            .set("name", "loop1")
+            .set("backing_file", "/home/tester.home")
+            .build(),
+    );
+    let other: Vec<Part> = gnome_parts()
+        .into_iter()
+        .map(|mut p| {
+            p.device = p.device.replace("vda", "vdb");
+            p
+        })
+        .collect();
+    c.disks.push(gnome_disks(&other, "vdb"));
+    let r = gn_refusals(&c.read(&t).unwrap());
+    assert!(
+        has(&r, "systemd-homed") && has(&r, "/home/tester.home"),
+        "{r:?}"
+    );
+    assert!(has(&r, "vda and vdb"), "{r:?}");
+    // /usr not on dm-verity, and no ESP mounted.
+    let t = Tree::new("gnomeos-noverity");
+    gnome_files(&t);
+    let mut c = GnomeCase::tpm();
+    c.dm = gnome_dm(&["vda5"], "CRYPT-PLAIN-usr");
+    c.mountinfo = GNOME_MOUNTINFO
+        .lines()
+        .filter(|l| !l.contains(" vfat "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let r = gn_refusals(&c.read(&t).unwrap());
+    assert!(has(&r, "not an erofs on dm-verity"), "{r:?}");
+    assert!(has(&r, "no ESP is mounted"), "{r:?}");
+    // GNOME OS's transfers under another ID.
+    let t = Tree::new("gnomeos-otherid");
+    gnome_files(&t);
+    t.file("/usr/lib/os-release", "ID=debian\nVERSION_ID=13\n");
+    let r = gn_refusals(&GnomeCase::tpm().read(&t).unwrap());
+    assert!(has(&r, "ID=debian"), "{r:?}");
+    // No GNOME OS at all: no part.
+    let t = Tree::new("gnomeos-none");
+    kde_files(&t);
+    assert!(
+        kde_input_read(&t, KDE_MOUNTINFO, true)
+            .unwrap()
+            .gnomeos
+            .is_none()
+    );
+}
+
+/// The root's LUKS2 header is required: one dump couldn't keep is a
+/// refusal of GNOME OS's own.
+#[test]
+fn gnomeos_requires_the_root_header() {
+    let t = Tree::new("gnomeos-header");
+    gnome_files(&t);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let mut g = GnomeCase::tpm().read(&t).unwrap().gnomeos.unwrap();
+    g.require_headers(&sys, &[], "/run/x");
+    assert!(
+        g.refusals.iter().any(|r| r.contains("vda6")),
+        "{:?}",
+        g.refusals
+    );
+    assert_eq!(
+        g.json
+            .at(&["refusals"])
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    let mut g = GnomeCase::tpm().read(&t).unwrap().gnomeos.unwrap();
+    let h = vec![Obj::new().set("device", "vda6").build()];
+    g.require_headers(&sys, &h, crate::luksheader::DEFAULT_DIR);
+    assert!(g.refusals.is_empty());
+    assert!(
+        sys.warnings()
+            .iter()
+            .any(|w| w.contains("(RAM, gone at the next boot)"))
+    );
 }

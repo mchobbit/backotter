@@ -1,7 +1,7 @@
 use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
-use super::tables::{GENERIC_LABELS, release_label};
+use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
 use super::{Edge, Kind, Sub};
 use crate::report::udev_encode;
 
@@ -71,6 +71,7 @@ impl Sealer {
             || GENERIC_LABELS.contains(&low.as_str())
             || self.c.os_words.contains(stem)
             || release_label(&low)
+            || sysupdate_slot_label(&low)
         {
             self.kept(Kind::Label, l, "a default name");
             return;

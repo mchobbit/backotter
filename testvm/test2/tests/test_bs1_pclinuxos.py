@@ -437,14 +437,16 @@ class Stopped(Base):
         exe(self.bin / "setsid", f"#!{sys.executable}\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n")
         for tool in ("findmnt", "losetup", "umount"):
             exe(self.bin / tool, "#!/bin/sh\nexit 1\n")
+        # (on_exit's sync: the Mac's own took over 4 s while a full test suite ran)
+        exe(self.bin / "sync", "#!/bin/sh\nexit 0\n")
         p = subprocess.Popen([BASH, "-c", "set -euo pipefail\n" + self.script()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              start_new_session=True, env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": str(self.t)})
         self.addCleanup(p.stdout.close)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         return p
 
-    def wait_for(self, name):
-        for _ in range(100):
+    def wait_for(self, name, secs=10):
+        for _ in range(secs * 10):
             if (self.t / name).exists():
                 return
             time.sleep(0.1)
@@ -478,7 +480,9 @@ class Stopped(Base):
         p = self.start(f"trap 'sleep 2; echo cleanup >>\"{self.t}/order\"' EXIT\ntouch \"{self.t}/up\"\nsleep 300 & wait\n")
         self.wait_for("up")
         p.terminate()
-        self.wait_for("state/exit")
+        # (install.sh's 2 s cleanup, stop_installer's 1 s polls, then on_exit's own: a loaded
+        # Mac has taken over 10 s; 30 s, as test_signals' communicate)
+        self.wait_for("state/exit", 30)
         self.assertEqual((self.t / "order").read_text(), "cleanup\n")
         self.assertEqual(p.wait(timeout=30), 143)
 

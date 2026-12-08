@@ -768,6 +768,119 @@ mod tests {
             .replace(&exe, "BKO-HOLT")
     }
 
+    /// T dumped on the running system (OFF false) or chrooted into a source
+    /// the rescue stick opened (`Sys::source`, stick-stacks S3).
+    fn dump_src(t: &Tree, off: bool) -> Value {
+        let sys =
+            Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(off.then(|| {
+                crate::sys::SourceChroot {
+                    altroot: "/mnt/bko-src".into(),
+                    etc_upper: None,
+                }
+            }));
+        let os = crate::osrel::read(&sys);
+        crate::report::build(&sys, os.as_ref(), "2026-11-14T00:00:00Z")
+    }
+
+    fn evidence(v: &Value) -> Vec<String> {
+        v.at(&["boot", "loader", "evidence"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Offline (a source the stick opened), the loader is read from the
+    /// disks and NVRAM's entries for the system's ESPs: never from what the
+    /// stick's own boot left (`BootCurrent`, `LoaderInfo`, shim's MOK
+    /// variables), which on the running system say how it booted, as before.
+    #[test]
+    fn offline_loader_from_the_disks_not_the_sticks_boot() {
+        // The machine's NVRAM holds its own entry for the ESP.
+        let t = arm64_grub_shim();
+        t.file("/proc/sys/kernel/hostname", "backotter\n")
+            .file("/etc/hostname", "deb13\n");
+        let run = dump_src(&t, false);
+        let off = dump_src(&t, true);
+        assert_eq!(str_at(&run, &["host", "hostname"]), "backotter");
+        assert_eq!(str_at(&off, &["host", "hostname"]), "deb13");
+        assert_eq!(
+            evidence(&run),
+            [
+                "firmware booted \\EFI\\debian\\shimaa64.efi",
+                "LoaderInfo says \"GRUB 2.12-9\"",
+                "shim's MOK variables are set",
+                "package grub-efi-arm64-signed is installed"
+            ]
+        );
+        assert_eq!(
+            evidence(&off),
+            [
+                "NVRAM's first boot entry for the system's ESPs boots \\EFI\\debian\\shimaa64.efi",
+                "package grub-efi-arm64-signed is installed"
+            ]
+        );
+        for k in ["name", "firmware", "via_shim", "package", "shim_package"] {
+            assert_eq!(
+                run.at(&["boot", "loader", k]),
+                off.at(&["boot", "loader", k]),
+                "{k}"
+            );
+        }
+        assert_eq!(run.get("firmware"), off.get("firmware"));
+
+        // QEMU's fresh NVRAM under the stick (S3): no entry of the
+        // system's; the stick booted GRUB through shim, which set the MOK
+        // variables and LoaderInfo.
+        let stick = |tag: &str, shim: bool| {
+            let t = arm64_debian(tag, "/boot/efi");
+            t.file(&format!("/sys/firmware/efi/efivars/LoaderInfo-{LOADER}"), utf16_var("GRUB 2.12-1"))
+                .file(&format!("/sys/firmware/efi/efivars/MokListRT-{SHIM}"), [0u8; 8])
+                .file("/boot/efi/EFI/debian/grubaa64.efi", vec![2u8; 400])
+                .file("/boot/grub/grub.cfg", "menuentry 'Debian GNU/Linux' {\n\tlinux /boot/vmlinuz-6.12.57+deb13-arm64 root=UUID=10111213-1415-1617-1819-1a1b1c1d1e1f ro\n}\n");
+            if shim {
+                t.file("/boot/efi/EFI/debian/shimaa64.efi", vec![1u8; 300]);
+            }
+            t
+        };
+        let t = stick("arch-arm64-stick-shim", true);
+        let (run, off) = (dump_src(&t, false), dump_src(&t, true));
+        assert_eq!(
+            evidence(&run),
+            [
+                "LoaderInfo says \"GRUB 2.12-1\"",
+                "shim's MOK variables are set"
+            ]
+        );
+        assert_eq!(
+            evidence(&off),
+            [
+                "an ESP holds grubaa64.efi",
+                "shim (EFI/debian/shimaa64.efi) is beside it"
+            ]
+        );
+        assert_eq!(str_at(&off, &["boot", "loader", "name"]), "grub");
+        assert_eq!(
+            off.at(&["boot", "loader", "via_shim"]),
+            Some(&Value::Bool(true))
+        );
+        // GRUB alone on the ESP (Alpine): not through shim, whatever the
+        // stick's boot set.
+        let t = stick("arch-arm64-stick-noshim", false);
+        let (run, off) = (dump_src(&t, false), dump_src(&t, true));
+        assert_eq!(
+            run.at(&["boot", "loader", "via_shim"]),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            off.at(&["boot", "loader", "via_shim"]),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(evidence(&off), ["an ESP holds grubaa64.efi"]);
+        assert_eq!(str_at(&off, &["firmware", "mode"]), "uefi");
+    }
+
     #[test]
     fn arm64_grub_shim_dump_and_plan() {
         let v = dump(&arm64_grub_shim());

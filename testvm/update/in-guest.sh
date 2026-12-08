@@ -1618,38 +1618,27 @@ print(d[0]["checksum"] if d else "")' "$1"
                 step "GRUB's default entry is kernel $v's"
             fi
         fi
-        # The pclinuxos guest's copy of GRUB at the removable-media path
-        # (pclinuxos/install.sh --no-nvram: EFI/BOOT/BOOTX64.EFI, for vm-run's
-        # fresh variable store, which has no PCLinuxOS entry): grub2's and
-        # grub2-efi's %posttrans run grub2-install, which rewrites only
-        # EFI/pclinuxos/grubx64.efi (and writes an NVRAM entry) and
-        # /boot/grub2's modules, so the copy stayed the install's GRUB 2.14
-        # core under 2.16's modules (the 2026-12-06 update): "symbol
-        # `grub_parser_execute' not found" and grub rescue at every fresh boot
-        # (GuestTest2 t2v-20261208T0611-2f86, HoltTest2 t2h-20261208T0552-b6e0).
-        # vm-update's reboot didn't see it: that boot keeps the run's variable
-        # store, and went through the entry grub2-install had just written
-        # (Boot0008 "PCLinuxOS").  So the copy follows the binary, as Guix's
-        # does; one binary to copy, else it's named and left (pclinuxos-bios
-        # has no ESP).  The ESP is vfat: its names' case is as written.
-        efi=/boot/EFI/EFI fb='' gn=0 g=''
-        for f in "$efi"/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt][Xx]64.[Ee][Ff][Ii]; do
-            if [ -f "$f" ]; then fb=$f; fi
-        done
-        if [ -n "$fb" ]; then
-            for f in "$efi"/*/grubx64.efi; do
-                [ -f "$f" ] || continue
-                case ${f%/*} in */[Bb][Oo][Oo][Tt]) continue ;; esac
-                gn=$((gn + 1)) g=$f
-            done
-            if [ $gn -ne 1 ]; then
-                say "EFI/${fb#"$efi"/} left as it is: $gn EFI/*/grubx64.efi beside it in the ESP"
-            elif ! cmp -s "$g" "$fb"; then
-                cp "$g" "$fb.new" && mv -f "$fb.new" "$fb" && sync || exit 1
-                cmp -s "$g" "$fb" || exit 1
-                step "EFI/${fb#"$efi"/} is EFI/${g#"$efi"/} again"
+        # The UEFI guest's copy of GRUB at the fallback path (install.sh's
+        # grub2-install --removable: EFI/BOOT/BOOTX64.EFI, which vm-run's
+        # fresh variable store boots, having no pclinuxos entry): grub2-efi's
+        # update rewrites only EFI/pclinuxos/grubx64.efi and /boot/grub2's
+        # modules, so the copy stayed the install's core under the new
+        # modules (pclinuxos's 2026-12-06 update; the trap that broke
+        # guix15-lvm and guix15-zfs, see Guix above).  So the copy follows the
+        # binary, after everything here that installs GRUB.  The ESP is at
+        # /boot/EFI (mylive-install's), the others in case; pclinuxos-bios
+        # has none.  Its names are found case-blind (vfat) and kept.
+        for e in /boot/EFI /boot/efi /efi; do
+            g=$(find "$e" -maxdepth 3 -ipath "$e/EFI/pclinuxos/grubx64.efi" -type f 2>/dev/null | head -n 1)
+            b=$(find "$e" -maxdepth 3 -ipath "$e/EFI/BOOT/BOOTX64.EFI" -type f 2>/dev/null | head -n 1)
+            [ -n "$g" ] && [ -n "$b" ] || continue
+            if ! cmp -s "$g" "$b"; then
+                cp "$g" "$b.new" && mv -f "$b.new" "$b" && sync || exit 1
+                cmp -s "$g" "$b" || exit 1
+                step "${b#"$e"/} is ${g#"$e"/} again"
             fi
-        fi
+            break
+        done
         dnf clean all || exit 1
     # t2-section: Linux.dnf
     # Not BigLinux's dnf (and yum), a script that only execs pamac.

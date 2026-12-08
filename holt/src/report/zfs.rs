@@ -43,7 +43,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
             Value::Null
         };
     };
-    let mut pools = Vec::new();
+    let mut pools: Vec<Value> = Vec::new();
     for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut props = Obj::new();
         let mut local = Obj::new();
@@ -217,7 +217,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
                 .put(&prop, Obj::new().set("value", value).set("source", source));
         }
     }
-    let datasets: Vec<Value> = datasets
+    let mut datasets: Vec<Value> = datasets
         .into_iter()
         .map(|mut d| {
             let name = d
@@ -236,11 +236,91 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
             d
         })
         .collect();
+    if let Some(src) = sys.source() {
+        offline_pools(&mut pools, &mut datasets, &src.altroot);
+    }
     Obj::new()
         .set("imported_pools", pools)
         .set("datasets", datasets)
         .set_some("error", error)
         .build()
+}
+
+/// In a source the rescue stick opened (`Sys::source`) the opener imported
+/// each pool read-only under its altroot ALTROOT (`zpool import -R ALTROOT
+/// -o readonly=on`), which the running system's import doesn't have: the
+/// datasets' mountpoints (the column and a set `mountpoint` property) are
+/// given back without it, as load and the boot environments
+/// (`crate::zfs_be`) read them, and a read-only pool's `allocated`, which
+/// the import reports as 0 (its space maps aren't loaded), is taken from
+/// its root dataset's `used`, `free` from that.  Only the pools whose
+/// altroot is ALTROOT; never on the running system.
+fn offline_pools(pools: &mut [Value], datasets: &mut [Value], altroot: &str) {
+    let alt = altroot.trim_end_matches('/');
+    if alt.is_empty() {
+        return;
+    }
+    let ours: Vec<String> = pools
+        .iter()
+        .filter(|p| {
+            p.at(&["properties", "altroot"])
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.trim_end_matches('/') == alt)
+        })
+        .filter_map(|p| p.get_str("name").map(str::to_string))
+        .collect();
+    let strip = |v: &mut Value| {
+        let Some(mp) = v.as_str() else {
+            return;
+        };
+        if let Some(rest) = mp.strip_prefix(alt) {
+            if rest.is_empty() {
+                *v = Value::from("/");
+            } else if rest.starts_with('/') {
+                *v = Value::from(rest);
+            }
+        }
+    };
+    for d in datasets.iter_mut() {
+        let pool = d
+            .get_str("name")
+            .and_then(|n| n.split('/').next())
+            .unwrap_or("")
+            .to_string();
+        if !ours.contains(&pool) {
+            continue;
+        }
+        if let Some(v) = d.get_mut("mountpoint") {
+            strip(v);
+        }
+        if let Some(v) = d
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("mountpoint"))
+            .and_then(|m| m.get_mut("value"))
+        {
+            strip(v);
+        }
+    }
+    for p in pools.iter_mut() {
+        let Some(name) = p.get_str("name").map(str::to_string) else {
+            continue;
+        };
+        if !ours.contains(&name)
+            || p.at(&["properties", "readonly"]).and_then(Value::as_str) != Some("on")
+            || p.get("allocated").and_then(Value::as_u64) != Some(0)
+        {
+            continue;
+        }
+        let used = datasets
+            .iter()
+            .find(|d| d.get_str("name") == Some(name.as_str()))
+            .and_then(|d| d.get("used"))
+            .and_then(Value::as_u64);
+        if let (Some(used), Some(size)) = (used, p.get("size").and_then(Value::as_u64)) {
+            p.put("allocated", used);
+            p.put("free", size.saturating_sub(used));
+        }
+    }
 }
 
 /// `zfs get -H -o name,property,value,source` lines.
@@ -497,4 +577,124 @@ pub fn zfs_section(
         .set("zpool_cache", cache)
         .set("tools", zfs_tools_json(sys, zfs_mounted))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::{FakeRunner, SourceChroot};
+
+    const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
+
+    /// rpool as `zfs` shows it imported with ALT as its altroot (none: as
+    /// the running system imports it), read-only or not.
+    fn runner(alt: Option<&str>, readonly: bool) -> FakeRunner {
+        let a = alt.unwrap_or("");
+        let row = |name: &str, used: u64, mp: &str, canmount: &str| {
+            format!(
+                "{name}\tfilesystem\t{used}\t1000\t96\t{mp}\t{canmount}\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n"
+            )
+        };
+        let root_mp = if a.is_empty() {
+            "/".to_string()
+        } else {
+            a.to_string()
+        };
+        let list = row("rpool", 2_590_957_568, &root_mp, "off")
+            + &row("rpool/ROOT", 2_500_000_000, "none", "off")
+            + &row("rpool/ROOT/ubuntu", 2_400_000_000, &root_mp, "noauto")
+            + &row(
+                "rpool/ROOT/ubuntu/var",
+                400_000_000,
+                &format!("{a}/var"),
+                "on",
+            )
+            + &row("rpool/data", 1, "legacy", "on");
+        let (alloc, free) = if readonly {
+            (0, 11_811_160_064u64)
+        } else {
+            (2_603_696_128u64, 9_207_463_936)
+        };
+        let get = format!(
+            "size\t11811160064\t-\nallocated\t{alloc}\t-\nfree\t{free}\t-\naltroot\t{}\t{}\nreadonly\t{}\t-\nashift\t12\tlocal\n",
+            if a.is_empty() { "-" } else { a },
+            if a.is_empty() { "default" } else { "local" },
+            if readonly { "on" } else { "off" }
+        );
+        FakeRunner::default()
+            .with("zpool list -H -o name", "rpool\n")
+            .with("zpool get -H -p -o property,value,source all rpool", &get)
+            .with(COLS, &list)
+            .with(
+                "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+                &format!("rpool\tmountpoint\t{root_mp}\tlocal\nrpool/ROOT/ubuntu\tmountpoint\t{root_mp}\tlocal\nrpool/data\tmountpoint\tlegacy\tlocal\n"),
+            )
+    }
+
+    fn tools(r: FakeRunner, source: Option<SourceChroot>) -> Value {
+        let t = crate::testutil::Tree::new("zfs-offline");
+        let s = Sys::new(t.root(), Box::new(r), true).with_source(source);
+        zfs_tools_json(&s, true)
+    }
+
+    fn src() -> Option<SourceChroot> {
+        Some(SourceChroot {
+            altroot: "/mnt/bko-src".into(),
+            etc_upper: None,
+        })
+    }
+
+    fn mountpoints(v: &Value) -> Vec<(String, String, Option<String>)> {
+        v.get("datasets")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d.get_str("name").unwrap().to_string(),
+                    d.get_str("mountpoint").unwrap_or("-").to_string(),
+                    d.at(&["properties", "mountpoint", "value"])
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// stick-stacks S3: the opener's read-only import under its altroot,
+    /// dumped from the chroot, gives the running system's mountpoints, boot
+    /// environments and space in use; the running system's dump, a pool
+    /// with an altroot of its own included, is as before.
+    #[test]
+    fn offline_import_reads_as_the_running_pool() {
+        let running = tools(runner(None, false), None);
+        let offline = tools(runner(Some("/mnt/bko-src"), true), src());
+        assert_eq!(mountpoints(&offline), mountpoints(&running));
+        assert_eq!(
+            mountpoints(&running)[2],
+            ("rpool/ROOT/ubuntu".into(), "/".into(), Some("/".into()))
+        );
+        let names = |v: &Value| -> Vec<String> {
+            crate::zfs_be::list(v)
+                .iter()
+                .map(|b| b.dataset.clone())
+                .collect()
+        };
+        assert_eq!(names(&running), vec!["rpool/ROOT/ubuntu".to_string()]);
+        assert_eq!(names(&offline), names(&running));
+        // allocated: the root dataset's used, not the import's 0.
+        let pool = |v: &Value, k: &str| v.at(&["imported_pools", "0", k]).and_then(Value::as_u64);
+        assert_eq!(pool(&offline, "allocated"), Some(2_590_957_568));
+        assert_eq!(pool(&offline, "free"), Some(11_811_160_064 - 2_590_957_568));
+        assert_eq!(pool(&running, "allocated"), Some(2_603_696_128));
+        // The same import read on the running system (no source): as
+        // `zfs` says, altroot and all.
+        let mine = tools(runner(Some("/mnt/bko-src"), true), None);
+        assert_eq!(mountpoints(&mine)[0].1, "/mnt/bko-src");
+        assert_eq!(pool(&mine, "allocated"), Some(0));
+        // Another altroot than the opener's: left as it is.
+        let other = tools(runner(Some("/mnt/x"), true), src());
+        assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
+        assert_eq!(pool(&other, "allocated"), Some(0));
+    }
 }

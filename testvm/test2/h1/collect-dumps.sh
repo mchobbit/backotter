@@ -51,8 +51,10 @@
 # .stopped and the like are other dirs, and the RUNs debug and debug-state
 # are left out): the newest report.txt whose RESULT is PASS; else, flagged
 # result=FAIL-after-source, the newest whose report has "== backup" and no
-# FAIL line before it.  "Newest" is report.txt's mtime (the run's end), then
-# the dump's.  A dump that isn't a whole bko-holt dump (a copy in progress)
+# FAIL line before it.  A run by hand with HT_BE_MODE (its report's "note:
+# HT_BE_MODE=" line, ht1-illumos-be.sh) is never chosen: its dump is atypical
+# on purpose.  "Newest" is report.txt's mtime (the run's end), then the
+# dump's.  A dump that isn't a whole bko-holt dump (a copy in progress)
 # is passed over for the next.  provenance.tsv's image is "same" when the
 # run's logs/manifest.txt image line (size, mtime, inode) still matches the
 # guest's qcow2 on that host, "changed" when not, "unknown" without one.
@@ -248,6 +250,9 @@ for run in runs:
                 lines = f.read().splitlines()
         except OSError:
             pass
+        # A by-hand HT_BE_MODE run's dump is atypical on purpose (ht1-illumos-be.sh).
+        if any(l.startswith("note: HT_BE_MODE=") for l in lines):
+            continue
         results = [l for l in lines if l.startswith("RESULT:")]
         result = "none" if not results else ("PASS" if results[-1].strip() == "RESULT: PASS" else "FAIL")
         source_ok = False

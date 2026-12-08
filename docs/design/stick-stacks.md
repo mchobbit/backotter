@@ -1,6 +1,8 @@
 # Stick backup and restore beyond plain disks
 
-Status: proposed 2026-12-07, not approved.  Nothing is built.
+Status: approved 2026-12-08 with every recommendation (D1-D8; Q1: ahead of
+the rest of the Clonezilla plan, CL8's opener first as S2).  Q2, the
+installs for the hardware runs, is settled at S7.  Nothing is built.
 
 `bko-stick-backup` and `bko-stick-restore` (stick-backup.md,
 stick-restore-boot.md) handle plain partitions only: ext2/3/4, XFS, vfat and

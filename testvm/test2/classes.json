@@ -45,17 +45,19 @@
       "G": ["gentoo", "gentoo-systemd"],
       "Obscure": ["pop24", "nixos2605", "omarchy", "sculpt2610", "redox", "tumbleweed", "debian12", "chimera",
                   "chimera-uefi", "chimera-zfs", "vanilla3", "pikaos4", "pikaos4-luks", "microos",
-                  "solus49", "slackware15", "slackware15-uefi", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16", "pclinuxos", "pclinuxos-bios", "mageia10"],
+                  "solus49", "slackware15", "slackware15-uefi", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16", "pclinuxos", "pclinuxos-bios", "mageia10", "tinyhat64"],
       "BSD": ["freebsd15", "freebsd15-mirror", "freebsd15-geli", "freebsd15-geli-bios", "freebsd15-geli-ufs", "freebsd14", "ghostbsd26", "ghostbsd26-zfs", "hardenedbsd15",
               "hardenedbsd15-zfs", "netbsd11", "alpinebsd", "openbsd8", "dragonfly6"]
     },
     "no_family": ["devuan6"],
     "family_variants": {
       "D": ["debian13-stack+bigger", "debian13+oneshot"],
+      "Obscure": ["tinyhat64+bigger", "tinyhat64+smaller"],
       "U": ["ubuntu26-raid+degraded"]
     },
     "variants": {
-      "bigger": ["debian13-stack", "aerynos", "mint22"],
+      "bigger": ["debian13-stack", "aerynos", "mint22", "tinyhat64"],
+      "smaller": ["tinyhat64"],
       "oneshot": ["debian13", "mint22", "arch", "alpine324"],
       "degraded": ["debian13-stack", "ubuntu26-raid"],
       "reformat-ext4": ["debian13", "leap16", "anduinos2", "biglinux", "pclinuxos-bios"],
@@ -66,7 +68,7 @@
     "pins": {},
     "pins_why": "{guest: host}: a source that runs on that host only (README Queues ONLY_ELSEWHERE). None since 2026-11-26 (docs/design/img-speed.md F11): redox's tools are on every host; openbsd8 and dragonfly6 (and the illumos sources) go by a file instead, plan.py holt_prep: their cells key only on the hosts whose facts list their one-time rescuer prep (holt/spec.json's NAME.qcow2: openbsd8-newduid on chopin, copland and cage; dragonfly6-newfsid copied from cinqcent to every host), anywhere when no host has it (ht1-bsd.sh makes it)",
     "uefi": ["aerynos", "anduinos2", "biglinux", "cachyos-zfs", "chimera-uefi", "chimera-zfs", "debian13-4kn", "debian13-hostile", "debian13-stack", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub", "fedora44-raid",
-             "fedora44-uefi", "garuda", "gentoo", "gentoo-systemd", "guix15", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "kinoite44", "leap16", "mageia10", "manjaro", "microos", "neon24", "omarchy", "pclinuxos", "pikaos4", "pikaos4-luks", "pop24", "proxmox9", "proxmox9-mirror", "slackware15-uefi", "solus49", "truenas25", "ubuntu24-luks", "ubuntu24-uefi", "ubuntu26-luks", "ubuntu26-raid",
+             "fedora44-uefi", "garuda", "gentoo", "gentoo-systemd", "guix15", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "kinoite44", "leap16", "mageia10", "manjaro", "microos", "neon24", "omarchy", "pclinuxos", "pikaos4", "pikaos4-luks", "pop24", "proxmox9", "proxmox9-mirror", "slackware15-uefi", "solus49", "tinyhat64", "truenas25", "ubuntu24-luks", "ubuntu24-uefi", "ubuntu26-luks", "ubuntu26-raid",
              "ubuntu26-uefi", "ubuntu26-zfs", "uc24", "vanilla3", "void-zbm", "void-zbm-enc"],
     "uefi_why": "the Linux sources with --uefi in vm-run-options (both hosts, 2026-11-08); ht1.sh rebuilds them from rescuer-uefi.qcow2 when the host has it (ht1.sh:138-139, R17). alpinebsd is UEFI too, but netbsd11 rescues it",
     "canaries": ["debian13", "ubuntu26-uefi", "freebsd15", "redox"],

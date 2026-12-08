@@ -156,6 +156,9 @@ holt	holt:slackware15-uefi	6.00	360	0.00	14.60	slackware.md S4: as holt:slackwar
 holt	holt:pclinuxos	6.75	405	0.00	17.19	pclinuxos.md PC6: chopin pc6a PASS 2026-12-02, HoltTest1 by hand in RAM, 405 s (cage pc6b 314 s); gb_disk its RAM-disk peak there (cage pc6b: 17,186,267,136 bytes)
 holt	holt:pclinuxos-bios	6.82	409	0.00	17.10	pclinuxos.md PC6: chopin pc6a PASS 2026-12-02, HoltTest1 by hand in RAM, 409 s (cage pc6b 314 s); gb_disk its RAM-disk peak (cage pc6b: 17,097,965,568 bytes)
 holt	holt:mageia10	6.47	388	0.00	5.05	mageia.md F15: cinqcent mga5a PASS 2026-12-03, HoltTest1 by hand on the SSD, 388 s (cage mga5b PASS in RAM, 204 s); gb_disk its peak there (cinqcent mga5a: 4.7 GiB)
+holt	holt:tinyhat64	4.00	240	0.00	2.20	tinyhat.md TH6/TH7: est. (no timed plain run yet; tinyhat32's cell b took 156-159 s, tinyhat64 adds a SeaBIOS boot and the full dump); gb_disk the RAM-disk peak TH6 measured (1.6-2.2 GiB)
+holt	holt:tinyhat64+bigger	5.00	300	0.00	2.20	tinyhat.md TH6/TH7: est., cell c (+4 GiB, THDATA grown at the first boot): the plain cell + ~1 min of growth and a second boot; gb_disk as the plain cell's (ram-sizes.tsv reserves 8)
+holt	holt:tinyhat64+smaller	4.50	270	0.00	2.20	tinyhat.md TH6/TH7: est., cell d (-2 GiB, FIT_PCT 30): the plain cell + the fitted rebuild
 holt	holt:debian13-stack+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:aerynos+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:mint22+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
@@ -256,6 +259,7 @@ guest	guest:guix15-zfs	36.00	2160	0.00	-	as guest:guix15 (guix.md guix15-lvm and
 guest	guest:kali	3.20	192	0.00	-	kali.md K1: vm-update --try ~70 s on chopin (1.17) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:leap16	4.28	257	0.00	-	leap16.md L1: vm-update --try 137 s on cinqcent (2.28) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:openbsd8-crypt	3.30	198	0.00	-	openbsd-crypto.md: guest:openbsd8's 1.8 + 1.5 for a new guest's smoke backup (no GuestTest2 run yet)
+guest	guest:tinyhat64	2.50	150	0.00	-	tinyhat.md TH7: est.: --probe only (update false: no --try, no smoke backup, vm-update refuses it by name), a boot (SSH in ~20 s, TH6) + ~0.5 for checks
 guest	guest:truenas25	2.50	150	0.00	-	est.: --probe only (update false: no --try, no smoke backup), a boot to the middleware (~85 s, tn6-8's source phase) + ~0.5 for checks
 guest	guest:truenas25-mirror	2.50	150	0.00	-	est.: --probe only (update false: no --try, no smoke backup), a boot to the middleware (~85 s, tn6-6's source phase) + ~0.5 for checks
 guest	guest:uc24	4.50	270	0.00	-	ubuntu-core.md: no vm-update --try timed yet (est.): test2.md 1.8 + 1.5 for a new guest's smoke backup, + ~1.2 for snapd's delayed refresh reboots

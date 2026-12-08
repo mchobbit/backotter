@@ -1725,8 +1725,8 @@ class ClassTable(unittest.TestCase):
         self.assertEqual(plan.check_classes(ctx, holt_names=world.GUESTS), [])
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
-        self.assertEqual(len(src), 96)
-        self.assertEqual(sum(len(v) for k, v in h["variants"].items() if not k.startswith("reformat-")), 9)
+        self.assertEqual(len(src), 97)
+        self.assertEqual(sum(len(v) for k, v in h["variants"].items() if not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
         self.assertEqual(sorted(set(world.GUESTS) - src), sorted(["aeon", "freebsd15-builder", "freebsd15-ufs"] + list(world.GUEST_ONLY)))
 

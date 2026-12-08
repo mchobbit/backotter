@@ -7,6 +7,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
                 [--grow BYTES | --fit BYTES [--fit-pct PCT] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
+               [--kdelinux VERSION|newest]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -75,6 +76,11 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                ESP must have in the source's record (TINYHAT_LOADER: the
                32-bit image's EFI/BOOT/BOOTIA32.EFI for i686); without it, or
                with no arch there, x86_64's BOOTX64.EFI
+--kdelinux VERSION|newest
+               (fs form) the records are of a KDE Linux btrfs top level (kdelinux_path): the
+               booted VERSION's etc_VERSION.mstack/rw/data is judged as etc/, @system/boot as
+               boot/, other @system/X as X, a UKI without its counter; KDELINUX_KEPT's files
+               must be the source's bytes
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -454,6 +460,95 @@ OPENSUSE_SOURCE = r"^boot/efi/EFI/opensuse/shim\.efi$"
 OPENSUSE_KEPT = r"^boot/efi/EFI/(opensuse/(?!grub\.cfg$)|boot/)[^/]+$"
 OPENSUSE_REQUIRED = ("boot/efi/EFI/opensuse/shim.efi", "boot/efi/EFI/opensuse/grub.efi", "boot/efi/EFI/opensuse/MokManager.efi",
                      "boot/efi/EFI/boot/bootx64.efi")
+# A KDE Linux source (docs/design/kde-linux.md, K7): vm-mount's tree is the
+# btrfs top level, not a system root: kde-linux_V.erofs and .caibx, the
+# /etc layers in etc.mstack.v/, @system (the installer's root: etc, .etc.EPOCH,
+# the ESP at @system/boot) and nothing else at the top.  `judge.py fs
+# --kdelinux V` (V the booted version, or "newest") maps those paths to a
+# system root's first (kdelinux_path: etc.mstack.v/etc_V.mstack/rw/data/X is
+# etc/X, @system/boot/X is boot/X, @system/X is X; the other layers,
+# @system/etc and @system/.etc.EPOCH keep their top-level names), and
+# strips the counter of each UKI and of its addon directory (a boot's rename:
+# kde-linux_V+3.efi is kde-linux_V.efi), so the bytes are still judged.
+# Load runs no bootctl, no mkinitcpio and no ukify, so the loaders, every UKI
+# and addon, the images, every /etc layer's data (the booted one is etc/
+# here), origin-for_* and @system/etc must be byte for byte the source's;
+# no BOOT_STAGE rule (Omarchy's EFI/Linux, Chimera's ESP at /boot, bootctl's
+# random seed) excuses them.  The booted version's UKI and image, the
+# loaders and loader.conf, and @system/etc/machine-id (the marker; nothing
+# regenerates it) must be in the source's record.
+KDELINUX_UKI = re.compile(r"^(boot/EFI/Linux/kde-linux_\d+)\+\d+(?:-\d+)?(\.efi(?:\.extra\.d(?:/.*)?)?)$")
+KDELINUX_DATA = re.compile(r"^etc\.mstack\.v/etc_(\d+)\.mstack/rw/data(/.*)?$")
+KDELINUX_KEPT = (r"^(boot/(EFI/(BOOT/BOOTX64\.EFI|systemd/systemd-bootx64\.efi)|loader/(loader\.conf|addons(/[^/]+)?)"
+                 r"|EFI/Linux/kde-linux_\d+\.efi(\.extra\.d(/.*)?)?)"
+                 r"|kde-linux_\d+\.erofs(\.caibx)?"
+                 r"|etc\.mstack\.v/(origin-for_[^/]+|etc_\d+\.mstack/rw/data(/.*)?)"
+                 r"|@system/(etc|\.etc\.\d+)(/.*)?"
+                 r"|etc(/.*)?)$")
+KDELINUX_STAGE = [
+    (r"^boot/EFI/Linux$", {"mtime (dirs)", "atime (dirs)"}, "a boot's counter renames (systemd-boot, systemd-bless-boot) move the UKIs' directory's times"),
+    (r"^boot/loader$", {"mtime (dirs)", "atime (dirs)"}, "systemd-boot makes the random seed again (temp file, then rename)"),
+    (r"^(boot/loader|var/lib/systemd)/random-seed$", {"content", "mtime", "atime"}, "systemd-boot and systemd-random-seed.service write a new random seed each boot (presence only is judged)"),
+    (r"^var/lib/systemd$", {"mtime (dirs)", "atime (dirs)"}, "systemd-random-seed.service replaces random-seed"),
+    (r"^var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the boot stage"),
+    (r"^var/log/journal(/.*)?$", _WRITTEN, "the journal: each boot appends to it and rotates it"),
+    (r"^var/log$", {"mtime (dirs)", "atime (dirs)"}, "var/log/bko-holt and the journal made"),
+]
+KDELINUX_REQUIRED = ("boot/EFI/BOOT/BOOTX64.EFI", "boot/EFI/systemd/systemd-bootx64.efi", "boot/loader/loader.conf", "@system/etc/machine-id")
+
+
+def kdelinux_path(p, booted, strip=True):
+    """The path a KDE Linux tree's P (relative to the btrfs top level) is
+    judged as (see KDELINUX_KEPT's comment), BOOTED the booted version.  The
+    counter is taken off a UKI's name and its addon directory's only with
+    STRIP.  Pure, for judge.py fs and bs1-manifest."""
+    m = KDELINUX_DATA.match(p)
+    if m and m.group(1) == booted:
+        return "etc" + (m.group(2) or "")
+    if p.startswith("@system/") and not re.match(r"^@system/(etc|\.etc\.\d+)(/|$)", p):
+        p = p[len("@system/"):]
+    if strip:
+        m = KDELINUX_UKI.match(p)
+        if m:
+            p = m.group(1) + m.group(2)
+    return p
+
+
+def kdelinux_booted(rec):
+    """The newest version in the tree RECORD with an image file and an /etc layer's data, or None."""
+    vs = [m.group(1) for p in rec if (m := re.match(r"^etc\.mstack\.v/etc_(\d+)\.mstack/rw/data$", p))
+          and f"kde-linux_{m.group(1)}.erofs" in rec]
+    return max(vs, key=int) if vs else None
+
+
+def kdelinux_record(rec, booted):
+    """RECORD (a fsmeta record of a KDE Linux top level) with its paths
+    mapped by kdelinux_path, and its hard-link groups.  Where two UKIs (or
+    addon directories) would lose the same name to the counter's removal,
+    they keep their own.  ValueError if two paths still map to one."""
+    mapped = {p: kdelinux_path(p, booted) for p in rec}
+    taken = {}
+    for p, q in mapped.items():
+        taken.setdefault(q, []).append(p)
+    names = {p: (kdelinux_path(p, booted, strip=False) if len(taken[q]) > 1 else q) for p, q in mapped.items()}
+    seen = {}
+    for p, q in names.items():
+        if seen.setdefault(q, p) != p:
+            raise ValueError(f"{seen[q]} and {p} are both judged as {q}")
+    out = {}
+    for p, e in rec.items():
+        if e.get("links"):
+            e = dict(e, links=sorted(names.get(x) or kdelinux_path(x, booted) for x in e["links"]))
+        out[names[p]] = e
+    return out
+
+
+def kdelinux_missing(before, booted):
+    """What the source's (mapped) record BEFORE lacks that a KDE Linux restore is judged on."""
+    want = list(KDELINUX_REQUIRED) + [f"boot/EFI/Linux/kde-linux_{booted}.efi", f"kde-linux_{booted}.erofs"]
+    return [p for p in want if before.get(p, {}).get("type") != "file"]
+
+
 # A Mageia source booting GRUB 2 without shim from its ESP at /boot/EFI
 # (mageia10: docs/design/mageia.md, F6): load runs grub2-install, dracut and
 # grub2-mkconfig, so on the ESP EFI/mageia/grubx64.efi is written again, and
@@ -1371,13 +1466,24 @@ def root_alias_live(kind, p, before, after, diff, slots):
     return live
 
 
-def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64"):
+def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fsmeta)
     before = load_json(src_path)
     after = load_json(dst_path)
+    if kdelinux:
+        if "@system" not in before or "etc.mstack.v" not in before:
+            sys.exit(f"judge.py fs: --kdelinux is for a KDE Linux btrfs top level, and {src_path} has no @system and etc.mstack.v")
+        if kdelinux == "newest":
+            kdelinux = kdelinux_booted(before)
+        if not kdelinux or f"etc.mstack.v/etc_{kdelinux}.mstack/rw/data" not in before:
+            sys.exit(f"judge.py fs: --kdelinux: {src_path} has no etc.mstack.v/etc_{kdelinux}.mstack/rw/data")
+        try:
+            before, after = kdelinux_record(before, kdelinux), kdelinux_record(after, kdelinux)
+        except ValueError as e:
+            sys.exit(f"judge.py fs: --kdelinux: {e}")
     diff = fsmeta.differences(before, after)
     # rEFInd (PikaOS) is kept, not reinstalled: on a source that has it, its
     # ESP files and refind_linux.conf get no boot-stage excuse.
@@ -1398,7 +1504,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     slack = before.get("etc/slackware-version", {}).get("type") == "file"
     elilo = any(re.search(ELILO_SOURCE, p) for p in before)
     copies = elilo_initrd_copies(before) if elilo else set()
-    own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else []) + (MAGEIA_STAGE if mageia else [])
+    own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else []) + (MAGEIA_STAGE if mageia else []) + (KDELINUX_STAGE if kdelinux else [])
     if tinyhat:
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
     real, allowed = {}, {}
@@ -1458,6 +1564,9 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if solus:
         for p in solus_missing(before):
             real.setdefault("not in the source's record (Solus's ESP at /boot)", []).append(p)
+    if kdelinux:
+        for p in kdelinux_missing(before, kdelinux):
+            real.setdefault("not in the source's record (KDE Linux's loaders, booted version and marker)", []).append(p)
     if opensuse:
         for p in OPENSUSE_REQUIRED:
             if before.get(p, {}).get("type") != "file":
@@ -1470,7 +1579,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             real.setdefault("not in the source's record (Tiny Hat's ESP, TINYHAT and THDATA)", []).append(p)
     def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
-            or (solus and re.search(SOLUS_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
+            or (solus and re.search(SOLUS_KEPT, q)) or (kdelinux and re.search(KDELINUX_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
             or (elilo and re.search(ELILO_KEPT, q) and q not in copies) \
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
@@ -1554,6 +1663,10 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if solus:
         held = [p for p in before if re.search(SOLUS_KEPT, p)]
         print(f"Solus's ESP at /boot kept: {len(held)} paths of EFI/com.solus-project, EFI/BOOT, loader/ and solus-enroll-me.cer held to the source's bytes")
+    if kdelinux:
+        held = [p for p in before if re.search(KDELINUX_KEPT, p)]
+        print(f"kdelinux kept: {len(held)} paths of the ESP's loaders, UKIs and addons, the image files, the /etc layers (the booted {kdelinux} as etc/), "
+              f"@system/etc and its snapshots held to the source's bytes; a UKI's counter rename is allowed, its bytes are not")
     if opensuse:
         held = sorted(p for p in before if re.search(OPENSUSE_KEPT, p))
         print(f"openSUSE's shim and signed GRUB kept: {len(held)} paths of EFI/opensuse and EFI/boot held to the source's bytes: {', '.join(p.removeprefix('boot/efi/EFI/') for p in held)}")
@@ -3261,7 +3374,8 @@ def main():
         th_dump = rest[rest.index("--tinyhat-dump") + 1] if "--tinyhat-dump" in rest[:-1] else None
         judge_fs(*sys.argv[2:5], no_atime="--no-atime" in rest, new_uuids="--new-uuids" in rest,
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
-                 th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump))
+                 th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
+                 kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []

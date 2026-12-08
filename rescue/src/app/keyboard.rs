@@ -231,6 +231,87 @@ pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[S
     }
 }
 
+/// The main keys' first two levels (plain, Shift), for the layouts whose
+/// keys this stick knows against US (holt-json.md's open question 47; the
+/// same pairs as `strings::layout_moves`).  In US's key order: the number
+/// row from the key left of 1 (13), the top row with the key above Enter
+/// (13), the home row (11), the bottom row (10), space, then the key left
+/// of the bottom row on ISO keyboards.  `\0`: no character there (a dead
+/// key, or no key).  Only where each character sits matters, and only
+/// against US, so a character US can't type is always told; AltGr's level
+/// isn't here, so a character only AltGr gives is told too.
+type Keys = [&'static str; 2];
+const KEYS_US: Keys = ["`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ \0", "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>? \0"];
+/// German and Austrian (XKB's `at` is `de`'s keys).
+const KEYS_DE: Keys = ["\01234567890ß\0qwertzuiopü+#asdfghjklöäyxcvbnm,.- <", "°!\"§$%&/()=?\0QWERTZUIOPÜ*'ASDFGHJKLÖÄYXCVBNM;:_ >"];
+/// Swiss German and Swiss French (the same keys for every character US
+/// has).
+const KEYS_CH: Keys = ["§1234567890'\0qwertzuiopü\0$asdfghjklöäyxcvbnm,.- <", "°+\"*ç%&/()=?\0QWERTZUIOPè!£ASDFGHJKLéàYXCVBNM;:_ >"];
+
+/// The keys of a layout this stick knows against US: plain US, and the
+/// variants of de, at and ch that move no key a US character is on.
+fn keys_of(x: &Xkb) -> Option<&'static Keys> {
+    let v = x.variant.as_deref();
+    match x.layout.as_str() {
+        "us" if v.is_none() => Some(&KEYS_US),
+        "de" | "at" if matches!(v, None | Some("nodeadkeys" | "deadacute" | "deadgraveacute" | "sundeadkeys")) => Some(&KEYS_DE),
+        "ch" if matches!(v, None | Some("de_nodeadkeys" | "de_sundeadkeys" | "fr" | "fr_nodeadkeys" | "fr_sundeadkeys")) => Some(&KEYS_CH),
+        _ => None,
+    }
+}
+
+/// Where C is on KEYS: each level and key that gives it.
+fn spots(keys: &Keys, c: char) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    if c == '\0' {
+        return v;
+    }
+    for (level, row) in keys.iter().enumerate() {
+        v.extend(row.chars().enumerate().filter(|(_, k)| *k == c).map(|(i, _)| (level, i)));
+    }
+    v
+}
+
+/// The characters of PASS whose keys differ between the start-up prompts'
+/// layouts THERE (holt-json.md's open question 47): for each pair this
+/// stick knows (US against de, at or ch), a character on other keys in the
+/// two, or that one of them can't type with a key and Shift.  Each once,
+/// in Unicode's order, not the passphrase's.  Bytes that aren't UTF-8 are
+/// told as U+FFFD.  Empty when no pair is known or nothing moves.  Nothing
+/// of PASS is kept but what is returned.
+pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Vec<char> {
+    let mut pairs: Vec<(&Keys, &Keys)> = Vec::new();
+    for (i, a) in there.iter().enumerate() {
+        for b in &there[i + 1..] {
+            let (Some(ka), Some(kb)) = (keys_of(a), keys_of(b)) else { continue };
+            // US against another: the pairs this stick knows.
+            if (ka == &KEYS_US) != (kb == &KEYS_US) {
+                pairs.push((ka, kb));
+            }
+        }
+    }
+    let mut out: Vec<char> = Vec::new();
+    if pairs.is_empty() {
+        return out;
+    }
+    let mut look = |c: char| {
+        if !out.contains(&c) && pairs.iter().any(|(a, b)| {
+            let sa = spots(a, c);
+            sa.is_empty() || sa != spots(b, c)
+        }) {
+            out.push(c);
+        }
+    };
+    for chunk in pass.utf8_chunks() {
+        chunk.valid().chars().for_each(&mut look);
+        if !chunk.invalid().is_empty() {
+            look(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// The keyboard as it is now.
 #[derive(Clone, Debug)]
 pub struct Keyboard {
@@ -335,6 +416,46 @@ mod tests {
         // A layout that isn't XKB's form is no answer.
         let bad = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": null, "native": null, "xkb": {"layout": "de; reboot", "variant": null}}}"#);
         assert_eq!(boot_prompt(Some(&bad)), None);
+    }
+
+    /// Open question 47: the characters on other keys at two prompts.
+    #[test]
+    fn the_characters_that_move() {
+        let x = |l: &str, v: Option<&str>| Xkb { layout: l.into(), variant: v.map(str::to_string) };
+        let us = Xkb::of(&US);
+        let de = x("de", None);
+        for k in [&KEYS_US, &KEYS_DE, &KEYS_CH] {
+            assert!(k.iter().all(|r| r.chars().count() == 49), "49 keys a level: {k:?}");
+        }
+        // Letters but Y and Z, digits, space, comma and full stop stay;
+        // so do ! $ and % against German.
+        let same = b"abcdefghijklmnopqrstuvwxABCDEFGHIJKLMNOPQRSTUVWX0123456789 ,.!$%";
+        assert_eq!(moved_chars(&[us.clone(), de.clone()], same), Vec::<char>::new());
+        assert_eq!(moved_chars(&[de.clone(), us.clone()], b"Zebra@home"), vec!['@', 'Z']);
+        let all_us: Vec<u8> = (0x21u8..0x7f).collect();
+        let moved: String = moved_chars(&[us.clone(), de.clone()], &all_us).into_iter().collect();
+        assert_eq!(moved, "\"#&'()*+-/:;<=>?@YZ[\\]^_`yz{|}~");
+        // Swiss German moves ! and $ too; Austrian is German's.
+        let ch: String = moved_chars(&[us.clone(), x("ch", None)], b"!$%yz").into_iter().collect();
+        assert_eq!(ch, "!$yz");
+        assert_eq!(moved_chars(&[us.clone(), x("at", Some("nodeadkeys"))], b"!y"), vec!['y']);
+        // A character US can't type, and bytes that aren't text.
+        assert_eq!(moved_chars(&[us.clone(), de.clone()], "\u{e4}a".as_bytes()), vec!['\u{e4}']);
+        assert_eq!(moved_chars(&[us.clone(), de.clone()], b"a\xffb"), vec![char::REPLACEMENT_CHARACTER]);
+        // Each once, in Unicode's order.
+        assert_eq!(moved_chars(&[us.clone(), de.clone()], b"zzyZ"), vec!['Z', 'y', 'z']);
+        // Pairs this stick doesn't know: nothing said.
+        assert!(moved_chars(&[us.clone(), x("fr", None)], b"azerty").is_empty());
+        assert!(moved_chars(&[us.clone(), x("de", Some("neo"))], b"yz").is_empty());
+        assert!(moved_chars(&[x("us", Some("intl")), de.clone()], b"yz").is_empty());
+        assert!(moved_chars(&[de.clone(), x("ch", None)], b"yz").is_empty());
+        assert!(moved_chars(&[us.clone()], b"yz").is_empty());
+        // Three prompts: each known pair with US.
+        assert_eq!(moved_chars(&[us.clone(), x("fr", None), de.clone()], b"ya"), vec!['y']);
+        // The same pairs as the start-up keyboard's screen names.
+        for l in LAYOUTS.iter().filter(|l| l.layout != "us") {
+            assert_eq!(keys_of(&Xkb::of(l)).is_some(), crate::app::strings::layout_moves(l.layout).is_some(), "{l:?}");
+        }
     }
 
     /// Open question 34: each key's layout from `prompts`.

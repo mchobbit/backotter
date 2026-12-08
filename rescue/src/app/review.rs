@@ -270,6 +270,33 @@ impl App {
         }
     }
 
+    /// A new passphrase asked at start-up prompts whose layouts put some of
+    /// its characters on other keys (holt-json.md's open question 47: GRUB's
+    /// US, then the initramfs's German): warn, naming them, never refuse.
+    /// Only the pairs this stick knows (`keyboard::moved_chars`: US against
+    /// de, at or ch).  None: go on (nothing moves, or Keep this one).
+    /// Go::Stay: type another.  The characters are on the screen only; the
+    /// passphrase itself is never shown, logged or kept.
+    fn keys_differ(&self, ui: &mut dyn Ui, k: &Key, pass: &Secret) -> Option<Go> {
+        let m = self.chosen()?;
+        let keyboard::At::Differ(there) = keyboard::key_prompt(m.keyboard.as_ref(), &k.kind, &k.names, &k.devices) else { return None };
+        let moved = keyboard::moved_chars(&there, pass.expose());
+        if moved.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = there.iter().take(4).map(keyboard::Xkb::name).collect();
+        let text = s::keys_differ(&self.host_name(), &names, &s::moved_list(&moved));
+        let mut q = Question::new(Chrome::ours(s::SCR_PASSPHRASES, s::KEYS_DIFFER_TITLE), Clean::text(&text, cap::PROBLEM));
+        q.chrome.keys = Some(o(s::KEYS_DIFFER_KEYS));
+        q.yes = o(s::BTN_TYPE_ANOTHER);
+        q.no = o(s::BTN_KEEP_THIS_ONE);
+        match ui.yes_no(&q) {
+            Answer::Ok(false) => None,
+            Answer::Ok(true) | Answer::Back | Answer::Button(_) => Some(Go::Stay),
+            a => Some(Go::of(a)),
+        }
+    }
+
     /// The keyboard line on Passphrases, for the key K.
     fn boot_keyboard_line(&self, k: &Key) -> String {
         let name = self.host_name();
@@ -338,6 +365,18 @@ impl App {
                     } else if len < k.min_bytes || len > k.max_bytes {
                         d.notice = Some(o(&s::pass_length(k.min_bytes, k.max_bytes)));
                     } else {
+                        // A new one whose characters move between its
+                        // start-up prompts' layouts: warned of, not refused.
+                        if !once {
+                            match self.keys_differ(ui, &k, first) {
+                                Some(Go::Stay) => {
+                                    d.notice = Some(o(s::PASS_TYPE_ANOTHER));
+                                    continue;
+                                }
+                                Some(g) => return g,
+                                None => {}
+                            }
+                        }
                         let i = self.plan.as_ref().and_then(|p| p.keys.iter().position(|x| x.group == k.group)).unwrap_or(n);
                         match self.session.secret_file(&format!("k{i}"), first) {
                             Ok(path) => {

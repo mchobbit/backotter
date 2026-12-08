@@ -1986,6 +1986,78 @@ fn one_passphrase_at_two_layouts_is_said_not_offered() {
     assert!(pp.contains("Keyboard: German (de).  lovelace asks for this passphrase at start-up in English (US), then in German (de): plain letters and digits that type the same in each are the safest."), "{pp}");
 }
 
+/// lovelace's stick with one container asked twice (holt-json.md's open
+/// question 47): GRUB's cryptodisk prompt in US, then the initramfs's in
+/// German.
+fn grub_twice_stick() -> String {
+    String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap().replacen(
+        r#""keyboard":null"#,
+        r#""keyboard":{"canonical":{"layout":"de","variant":null,"from":"console"},"boot_prompt":{"where":"grub","builder":"mkinitcpio","native":null,"us_fallback":null,"why":"two start-up prompts in different layouts","xkb":null},"prompts":[{"kind":"luks","name":"cryptroot","uuid":null,"device":"sda3","where":"grub","xkb":{"layout":"us","variant":null}},{"kind":"luks","name":"cryptroot","uuid":null,"device":"sda3","where":"initramfs","xkb":{"layout":"de","variant":null}}],"desktop":[]}"#,
+        1,
+    )
+}
+
+const ROOT_KEY: &str = r#"[{"group": "cryptroot", "kind": "luks", "names": ["cryptroot"], "devices": ["sda3"], "holds": ["/"], "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false}]"#;
+
+/// Open question 47: a new passphrase with characters on other keys at
+/// GRUB's US prompt and the initramfs's German one is warned of, naming
+/// them; Type another asks again, and one that types the same goes on.
+#[test]
+fn a_passphrase_whose_keys_differ_is_warned_of() {
+    let stick = grub_twice_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(ROOT_KEY);
+    });
+    let moving = "Zebra@home".as_bytes().to_vec();
+    let plain = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        // Warned; Type another; one that types the same in both.
+        &[Reply::Secrets(vec![moving.clone(), moving.clone()]), Reply::Yes],
+        &[Reply::Secrets(vec![plain.clone(), plain.clone()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let titles = ui.titles();
+    assert!(!titles.iter().any(|x| x == "Keyboard for the disk passphrase"), "{titles:?}");
+    assert_eq!(titles.iter().filter(|x| *x == "Keys that differ at start-up").count(), 1, "{titles:?}");
+    let w = ui.flat("Keys that differ at start-up", 0);
+    assert!(w.contains("lovelace asks for this passphrase at start-up in English (US), then in German (de).  These characters in it are on other keys in one than in the other: @ and Z"), "{w}");
+    assert!(w.contains("Typed with the same keys each time, it unlocks at one prompt and not at the other."), "{w}");
+    assert!(w.contains("< Type another >") && w.contains("< Keep this one >"), "{w}");
+    assert!(!w.contains("Zebra") && !w.contains("home"), "only the moved characters, never the passphrase: {w}");
+    let again = ui.flat("Passphrase 1 of 1", 1);
+    assert!(again.contains("Type another passphrase, or the same one again and then Keep this one."), "{again}");
+    assert!(again.contains("lovelace asks for this passphrase at start-up in English (US), then in German (de)"), "the line stays: {again}");
+    assert_eq!(t.app.keys.len(), 1);
+    ui.golden("Keys that differ at start-up", 0, "passphrase-keys-differ");
+}
+
+/// Open question 47: warned, not refused: Keep this one takes it.
+#[test]
+fn a_passphrase_whose_keys_differ_may_be_kept() {
+    let stick = grub_twice_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(ROOT_KEY);
+    });
+    let moving = b"yes (really)".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Reply::Secrets(vec![moving.clone(), moving.clone()]), Reply::No, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(ui.flat("Keys that differ at start-up", 0).contains("on other keys in one than in the other: (, ) and y."));
+    assert_eq!(ui.titles().last().map(String::as_str), Some("Keys that differ at start-up"), "on, not asked again");
+    assert_eq!(t.app.keys.len(), 1, "kept");
+}
+
 /// Review of open question 34: a key `prompts` doesn't name isn't asked at
 /// start-up (here /srv's, opened later), even though `boot_prompt` says US:
 /// no offer for it, and its line says so.

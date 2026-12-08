@@ -12,5 +12,18 @@
       "Bash(git branch -D*)",
       "Bash(git branch * -D*)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/require-opus.sh"
+          }
+        ]
+      }
+    ]
   }
 }

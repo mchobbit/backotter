@@ -2058,6 +2058,77 @@ fn a_passphrase_whose_keys_differ_may_be_kept() {
     assert_eq!(t.app.keys.len(), 1, "kept");
 }
 
+/// Review of open question 47: characters US has no key for are named
+/// apart, by their codes too, and Type another is urged for them.
+#[test]
+fn a_passphrase_us_cant_type_is_told_apart() {
+    let stick = grub_twice_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(ROOT_KEY);
+    });
+    let gruss = "Gr\u{fc}\u{df}e y".as_bytes().to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Reply::Secrets(vec![gruss.clone(), gruss.clone()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let w = ui.flat("Keys that differ at start-up", 0);
+    assert!(w.contains("These characters in it have no key in English (US): \u{df} (U+00DF) and \u{fc} (U+00FC).  These others are on other keys in one than in the other: y."), "{w}");
+    assert!(w.contains("At the English (US) prompt it can't be typed at all, so it never unlocks there: type another without them."), "{w}");
+    assert!(!w.contains("Gr") && !w.contains("may be more"), "{w}");
+}
+
+/// Review of open question 47: Quit on the warning writes no key file.
+#[test]
+fn quit_on_the_keys_warning_keeps_no_key() {
+    let stick = grub_twice_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(ROOT_KEY);
+    });
+    let moving = b"Zebra@home".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Reply::Secrets(vec![moving.clone(), moving.clone()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles().last().map(String::as_str), Some("Keys that differ at start-up"));
+    assert!(t.app.keys.is_empty());
+    assert!(!t.app.session.dir.join("k0").exists(), "no key file");
+}
+
+/// Review of open question 47: only a new passphrase is warned of; one a
+/// kept header asks (typed once, the disk's own) is taken as typed.
+#[test]
+fn a_kept_headers_passphrase_is_not_warned_of() {
+    let stick = grub_twice_stick();
+    const KEPT: &str = r#"[{"group": "cryptroot", "kind": "luks_kept_header", "names": ["cryptroot"], "devices": ["sda3"], "holds": ["/"], "unlock": "passphrase", "given": false, "new_ok": false, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false}]"#;
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.stick = Some(stick);
+        f.keys = Some(KEPT);
+    });
+    let moving = b"Zebra@home".to_vec();
+    let mut ui = Shots::new(script(&[
+        &start(),
+        &[Pick(0), Reply::Yes, Sec(PASSWORD.to_vec()), P, P, Pick(0), P],
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Reply::Secrets(vec![moving.clone()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let titles = ui.titles();
+    assert!(!titles.iter().any(|x| x == "Keys that differ at start-up"), "{titles:?}");
+    assert!(ui.flat("Passphrase 1 of 1", 0).contains("only the passphrase it had opens it"));
+    assert_eq!(fs::read(t.app.session.dir.join("k0")).unwrap(), moving, "taken");
+}
+
 /// Review of open question 34: a key `prompts` doesn't name isn't asked at
 /// start-up (here /srv's, opened later), even though `boot_prompt` says US:
 /// no offer for it, and its line says so.

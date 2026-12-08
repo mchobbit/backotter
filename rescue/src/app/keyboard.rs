@@ -236,9 +236,10 @@ pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[S
 /// same pairs as `strings::layout_moves`).  In US's key order: the number
 /// row from the key left of 1 (13), the top row with the key above Enter
 /// (13), the home row (11), the bottom row (10), space, then the key left
-/// of the bottom row on ISO keyboards.  `\0`: no character there (a dead
-/// key, or no key).  Only where each character sits matters, and only
-/// against US, so a character US can't type is always told; AltGr's level
+/// of the bottom row on ISO keyboards.  `\0`: no character counted there
+/// (a dead key; or US's ISO key, whose `< >` are on other keys in de and
+/// ch anyway).  Only where each character sits matters, and only against
+/// US, so a character US can't type is always told; AltGr's level
 /// isn't here, so a character only AltGr gives is told too.
 type Keys = [&'static str; 2];
 const KEYS_US: Keys = ["`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ \0", "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>? \0"];
@@ -272,34 +273,54 @@ fn spots(keys: &Keys, c: char) -> Vec<(usize, usize)> {
     v
 }
 
+/// What `moved_chars` found in a passphrase.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    /// On other keys (or levels, or AltGr's) in the two layouts.
+    pub moved: Vec<char>,
+    /// US has no key for them: at a US prompt it can't be typed (review
+    /// of open question 47).  Bytes that aren't UTF-8 are here as U+FFFD.
+    pub untyped: Vec<char>,
+    /// Some pair of THERE's layouts isn't one this stick knows, so there
+    /// may be more (a layout whose keys it doesn't know, or no US among
+    /// them).
+    pub partial: bool,
+}
+
+impl Moved {
+    pub fn is_empty(&self) -> bool {
+        self.moved.is_empty() && self.untyped.is_empty()
+    }
+}
+
 /// The characters of PASS whose keys differ between the start-up prompts'
 /// layouts THERE (holt-json.md's open question 47): for each pair this
-/// stick knows (US against de, at or ch), a character on other keys in the
-/// two, or that one of them can't type with a key and Shift.  Each once,
-/// in Unicode's order, not the passphrase's.  Bytes that aren't UTF-8 are
-/// told as U+FFFD.  Empty when no pair is known or nothing moves.  Nothing
-/// of PASS is kept but what is returned.
-pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Vec<char> {
-    let mut pairs: Vec<(&Keys, &Keys)> = Vec::new();
-    for (i, a) in there.iter().enumerate() {
-        for b in &there[i + 1..] {
-            let (Some(ka), Some(kb)) = (keys_of(a), keys_of(b)) else { continue };
-            // US against another: the pairs this stick knows.
-            if (ka == &KEYS_US) != (kb == &KEYS_US) {
-                pairs.push((ka, kb));
-            }
-        }
-    }
-    let mut out: Vec<char> = Vec::new();
+/// stick knows (US against de, at or ch), a character US has no key for,
+/// else one on other keys in the two (or that the other gives only with
+/// AltGr).  Each once, in Unicode's order, not the passphrase's, in one
+/// list.  Empty when no pair is known or nothing moves.  Nothing of PASS
+/// is kept but what is returned.
+pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Moved {
+    // US against each other layout this stick knows: the pairs it knows.
+    // A character on the same keys as in US in each of them is on the same
+    // keys in all, so with US there every pair of known layouts is told.
+    let known: Vec<&Keys> = there.iter().filter_map(keys_of).collect();
+    let has_us = known.iter().any(|k| *k == &KEYS_US);
+    let pairs: Vec<&Keys> = if has_us { known.iter().copied().filter(|k| *k != &KEYS_US).collect() } else { Vec::new() };
+    let partial = there.len() > 1 && (known.len() < there.len() || !has_us);
+    let mut out = Moved { partial, ..Moved::default() };
     if pairs.is_empty() {
         return out;
     }
     let mut look = |c: char| {
-        if !out.contains(&c) && pairs.iter().any(|(a, b)| {
-            let sa = spots(a, c);
-            sa.is_empty() || sa != spots(b, c)
-        }) {
-            out.push(c);
+        if out.moved.contains(&c) || out.untyped.contains(&c) {
+            return;
+        }
+        let us = spots(&KEYS_US, c);
+        if us.is_empty() {
+            out.untyped.push(c);
+        } else if pairs.iter().any(|k| spots(k, c) != us) {
+            out.moved.push(c);
         }
     };
     for chunk in pass.utf8_chunks() {
@@ -308,7 +329,8 @@ pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Vec<char> {
             look(char::REPLACEMENT_CHARACTER);
         }
     }
-    out.sort_unstable();
+    out.moved.sort_unstable();
+    out.untyped.sort_unstable();
     out
 }
 
@@ -427,31 +449,39 @@ mod tests {
         for k in [&KEYS_US, &KEYS_DE, &KEYS_CH] {
             assert!(k.iter().all(|r| r.chars().count() == 49), "49 keys a level: {k:?}");
         }
+        let m = |there: &[Xkb], p: &[u8]| moved_chars(there, p).moved.into_iter().collect::<String>();
+        let u = |there: &[Xkb], p: &[u8]| moved_chars(there, p).untyped.into_iter().collect::<String>();
         // Letters but Y and Z, digits, space, comma and full stop stay;
         // so do ! $ and % against German.
         let same = b"abcdefghijklmnopqrstuvwxABCDEFGHIJKLMNOPQRSTUVWX0123456789 ,.!$%";
-        assert_eq!(moved_chars(&[us.clone(), de.clone()], same), Vec::<char>::new());
-        assert_eq!(moved_chars(&[de.clone(), us.clone()], b"Zebra@home"), vec!['@', 'Z']);
+        assert!(moved_chars(&[us.clone(), de.clone()], same).is_empty());
+        assert_eq!(moved_chars(&[de.clone(), us.clone()], b"Zebra@home"), Moved { moved: vec!['@', 'Z'], untyped: vec![], partial: false });
         let all_us: Vec<u8> = (0x21u8..0x7f).collect();
-        let moved: String = moved_chars(&[us.clone(), de.clone()], &all_us).into_iter().collect();
-        assert_eq!(moved, "\"#&'()*+-/:;<=>?@YZ[\\]^_`yz{|}~");
+        assert_eq!(m(&[us.clone(), de.clone()], &all_us), "\"#&'()*+-/:;<=>?@YZ[\\]^_`yz{|}~");
+        assert_eq!(u(&[us.clone(), de.clone()], &all_us), "");
         // Swiss German moves ! and $ too; Austrian is German's.
-        let ch: String = moved_chars(&[us.clone(), x("ch", None)], b"!$%yz").into_iter().collect();
-        assert_eq!(ch, "!$yz");
-        assert_eq!(moved_chars(&[us.clone(), x("at", Some("nodeadkeys"))], b"!y"), vec!['y']);
-        // A character US can't type, and bytes that aren't text.
-        assert_eq!(moved_chars(&[us.clone(), de.clone()], "\u{e4}a".as_bytes()), vec!['\u{e4}']);
-        assert_eq!(moved_chars(&[us.clone(), de.clone()], b"a\xffb"), vec![char::REPLACEMENT_CHARACTER]);
+        assert_eq!(m(&[us.clone(), x("ch", None)], b"!$%yz"), "!$yz");
+        assert_eq!(m(&[us.clone(), x("at", Some("nodeadkeys"))], b"!y"), "y");
+        // Characters US has no key for, and bytes that aren't text: apart
+        // from those only on other keys (review of open question 47).
+        let g = moved_chars(&[us.clone(), de.clone()], "Gr\u{fc}\u{df}e y\u{20ac}".as_bytes());
+        assert_eq!((g.moved, g.untyped), (vec!['y'], vec!['\u{df}', '\u{fc}', '\u{20ac}']));
+        assert_eq!(u(&[us.clone(), de.clone()], b"a\xffb"), "\u{fffd}");
         // Each once, in Unicode's order.
-        assert_eq!(moved_chars(&[us.clone(), de.clone()], b"zzyZ"), vec!['Z', 'y', 'z']);
+        assert_eq!(m(&[us.clone(), de.clone()], b"zzyZ"), "Zyz");
         // Pairs this stick doesn't know: nothing said.
-        assert!(moved_chars(&[us.clone(), x("fr", None)], b"azerty").is_empty());
-        assert!(moved_chars(&[us.clone(), x("de", Some("neo"))], b"yz").is_empty());
-        assert!(moved_chars(&[x("us", Some("intl")), de.clone()], b"yz").is_empty());
-        assert!(moved_chars(&[de.clone(), x("ch", None)], b"yz").is_empty());
-        assert!(moved_chars(&[us.clone()], b"yz").is_empty());
-        // Three prompts: each known pair with US.
-        assert_eq!(moved_chars(&[us.clone(), x("fr", None), de.clone()], b"ya"), vec!['y']);
+        for there in [vec![us.clone(), x("fr", None)], vec![us.clone(), x("de", Some("neo"))], vec![x("us", Some("intl")), de.clone()], vec![de.clone(), x("ch", None)]] {
+            let w = moved_chars(&there, b"azerty\xc3\xa4");
+            assert!(w.is_empty() && w.partial, "{there:?}: {w:?}");
+        }
+        assert_eq!(moved_chars(&[us.clone()], b"yz"), Moved::default());
+        // Three prompts: each known pair with US, and told that there may
+        // be more.
+        let three = moved_chars(&[us.clone(), x("fr", None), de.clone()], b"ya");
+        assert_eq!((three.moved, three.partial), (vec!['y'], true));
+        // Each known layout against US tells every pair of them.
+        let known = moved_chars(&[us.clone(), de.clone(), x("ch", None)], b"y$");
+        assert_eq!((known.moved, known.partial), (vec!['$', 'y'], false));
         // The same pairs as the start-up keyboard's screen names.
         for l in LAYOUTS.iter().filter(|l| l.layout != "us") {
             assert_eq!(keys_of(&Xkb::of(l)).is_some(), crate::app::strings::layout_moves(l.layout).is_some(), "{l:?}");

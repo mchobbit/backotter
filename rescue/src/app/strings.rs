@@ -735,26 +735,55 @@ pub fn kb_start_differs(set: &str, host: &str, there: &[String]) -> String {
 /// A new passphrase with characters on other keys at its start-up prompts
 /// (holt-json.md's open question 47): warned of, never refused.
 pub const KEYS_DIFFER_TITLE: &str = "Keys that differ at start-up";
-/// THERE as in `kb_start_differs`; CHARS from `moved_list`.
-pub fn keys_differ(host: &str, there: &[String], chars: &str) -> String {
-    format!(
-        "{host} asks for this passphrase at start-up in {}.  These characters in it are on other keys in one than in the other: {chars}\n\nTyped with the same keys each time, it unlocks at one prompt and not at the other.  Keep it only if you know where each is at every prompt.",
-        there.join(", then in ")
-    )
+/// THERE as in `kb_start_differs`; MOVED and UNTYPED from `moved_list`
+/// (either may be empty, not both); US the name of US's layout, which has
+/// no key for UNTYPED's; PARTIAL: a layout there whose keys this stick
+/// doesn't know (review of open question 47).
+pub fn keys_differ(host: &str, there: &[String], us: &str, moved: &str, untyped: &str, partial: bool) -> String {
+    let other = if there.len() > 2 { "another" } else { "the other" };
+    let mut t = format!("{host} asks for this passphrase at start-up in {}.", there.join(", then in "));
+    if !untyped.is_empty() {
+        t.push_str(&format!("  These characters in it have no key in {us}: {untyped}"));
+    }
+    if !moved.is_empty() {
+        let these = if untyped.is_empty() { "These characters in it" } else { "These others" };
+        t.push_str(&format!("  {these} are on other keys in one than in {other}: {moved}"));
+    }
+    if partial {
+        t.push_str("  This stick doesn't know the keys of every layout here, so there may be more.");
+    }
+    t.push_str("\n\n");
+    if !untyped.is_empty() {
+        t.push_str(&format!("At the {us} prompt it can't be typed at all, so it never unlocks there: type another without them."));
+    }
+    if !moved.is_empty() {
+        if !untyped.is_empty() {
+            t.push_str("  ");
+        }
+        t.push_str(&format!("Typed with the same keys each time, it unlocks at one prompt and not at {other}.  Keep it only if you know where each is at every prompt."));
+    }
+    t
 }
 pub const KEYS_DIFFER_KEYS: &str = "Tab: buttons | Enter: press";
 pub const BTN_TYPE_ANOTHER: &str = "Type another";
 pub const BTN_KEEP_THIS_ONE: &str = "Keep this one";
 pub const PASS_TYPE_ANOTHER: &str = "Type another passphrase, or the same one again and then Keep this one.";
-/// The most characters `keys_differ` names; the rest are counted.
+/// The most characters `moved_list` names; the rest are counted.
 pub const MOVED_MAX: usize = 12;
-/// `y, z, @ and (`: each as itself, one with no glyph of its own (a
-/// control character, U+FFFD for bytes that aren't text) by its code.
+/// `y, z, @ and \u{e4} (U+00E4)`: printable ASCII as itself, which every
+/// console draws; any other character by its code, after its glyph where
+/// a UTF-8 screen may draw it (`text::allowed`), so that a DEC or ASCII
+/// screen's `?` still names it (review of open question 47).  U+FFFD
+/// stands for bytes that aren't text.
 pub fn moved_list(chars: &[char]) -> String {
     let named: Vec<String> = chars
         .iter()
         .take(MOVED_MAX)
-        .map(|&c| if c.is_control() || c == char::REPLACEMENT_CHARACTER || c.is_whitespace() { format!("U+{:04X}", c as u32) } else { c.to_string() })
+        .map(|&c| match c {
+            '!'..='~' => c.to_string(),
+            _ if crate::text::allowed(c) && !c.is_whitespace() => format!("{c} (U+{:04X})", c as u32),
+            _ => format!("U+{:04X}", c as u32),
+        })
         .collect();
     let more = chars.len().saturating_sub(MOVED_MAX);
     match named.split_last() {
@@ -1411,7 +1440,7 @@ mod tests {
             boot_kb("lovelace", "English (US)", "German", None, None, Some("the passphrase for /home")),
             kb_start_differs("English (US)", "lovelace", &["English (US)".to_string(), "German".to_string()]),
             passphrase_for(&["cryptroot".to_string()], &[]),
-            keys_differ("lovelace", &["English (US)".to_string(), "German".to_string()], &moved_list(&['#', '@', 'y', '\u{e4}'])),
+            keys_differ("lovelace", &["English (US)".to_string(), "German".to_string()], "English (US)", &moved_list(&['#', '@', 'y']), &moved_list(&['\u{e4}', '\u{20ac}']), true),
             by_size_text("12.9 GB vdb"),
             by_size_tail("12.9 GB vdb", true),
             review_unshown("sdq"),
@@ -1446,8 +1475,29 @@ mod tests {
         assert_eq!(moved_list(&['y']), "y.");
         assert_eq!(moved_list(&['@', 'y', 'z']), "@, y and z.");
         assert_eq!(moved_list(&['\u{7}', '\u{a0}', char::REPLACEMENT_CHARACTER]), "U+0007, U+00A0 and U+FFFD.");
+        // Review: what a screen can't draw, or draws as `?` in DEC or
+        // ASCII, is named by its code too.
+        assert_eq!(moved_list(&['\u{df}', '\u{e4}', '\u{ad}', '\u{200b}', '\u{20ac}']), "\u{df} (U+00DF), \u{e4} (U+00E4), U+00AD, U+200B and U+20AC.");
+        let text = Clean::text(&moved_list(&['\u{e4}', '\u{20ac}']), usize::MAX);
+        let dec: String = text.as_str().chars().map(|c| crate::text::shown(c, crate::term::out::Lines::Dec)).collect();
+        assert_eq!(dec, "? (U+00E4) and U+20AC.");
         let many: Vec<char> = "!\"#&'()*+-/:;<=>".chars().collect();
         assert_eq!(moved_list(&many), "!, \", #, &, ', (, ), *, +, -, /, :, and 4 more.");
+    }
+
+    /// Review of open question 47: characters US has no key for are told
+    /// apart from those only on other keys; three layouts aren't "the
+    /// other"; a layout this stick doesn't know is said.
+    #[test]
+    fn the_keys_differ_words() {
+        let two = ["English (US)".to_string(), "German (de)".to_string()];
+        let moved = keys_differ("lovelace", &two, "English (US)", "@ and Z.", "", false);
+        assert_eq!(moved, "lovelace asks for this passphrase at start-up in English (US), then in German (de).  These characters in it are on other keys in one than in the other: @ and Z.\n\nTyped with the same keys each time, it unlocks at one prompt and not at the other.  Keep it only if you know where each is at every prompt.");
+        let none = keys_differ("lovelace", &two, "English (US)", "", "\u{fc} (U+00FC).", false);
+        assert_eq!(none, "lovelace asks for this passphrase at start-up in English (US), then in German (de).  These characters in it have no key in English (US): \u{fc} (U+00FC).\n\nAt the English (US) prompt it can't be typed at all, so it never unlocks there: type another without them.");
+        let three = ["English (US)".to_string(), "French (fr)".to_string(), "German (de)".to_string()];
+        let both = keys_differ("lovelace", &three, "English (US)", "y.", "\u{fc} (U+00FC).", true);
+        assert!(both.contains("have no key in English (US): \u{fc} (U+00FC).  These others are on other keys in one than in another: y.  This stick doesn't know the keys of every layout here, so there may be more.\n\nAt the English (US) prompt it can't be typed at all, so it never unlocks there: type another without them.  Typed with the same keys each time, it unlocks at one prompt and not at another."), "{both}");
     }
 
     /// The grow's words: never "fills the disk" where an MBR entry's reach

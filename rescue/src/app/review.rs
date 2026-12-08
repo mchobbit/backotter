@@ -274,18 +274,20 @@ impl App {
     /// its characters on other keys (holt-json.md's open question 47: GRUB's
     /// US, then the initramfs's German): warn, naming them, never refuse.
     /// Only the pairs this stick knows (`keyboard::moved_chars`: US against
-    /// de, at or ch).  None: go on (nothing moves, or Keep this one).
-    /// Go::Stay: type another.  The characters are on the screen only; the
-    /// passphrase itself is never shown, logged or kept.
+    /// de, at or ch); characters US has no key for are named apart.  None:
+    /// go on (nothing moves, or Keep this one).  Go::Stay: type another.
+    /// The characters are on the screen only; the passphrase itself is
+    /// never shown, logged or kept.
     fn keys_differ(&self, ui: &mut dyn Ui, k: &Key, pass: &Secret) -> Option<Go> {
         let m = self.chosen()?;
         let keyboard::At::Differ(there) = keyboard::key_prompt(m.keyboard.as_ref(), &k.kind, &k.names, &k.devices) else { return None };
-        let moved = keyboard::moved_chars(&there, pass.expose());
-        if moved.is_empty() {
+        let found = keyboard::moved_chars(&there, pass.expose());
+        if found.is_empty() {
             return None;
         }
         let names: Vec<String> = there.iter().take(4).map(keyboard::Xkb::name).collect();
-        let text = s::keys_differ(&self.host_name(), &names, &s::moved_list(&moved));
+        let us = keyboard::Xkb::of(&keyboard::US).name();
+        let text = s::keys_differ(&self.host_name(), &names, &us, &s::moved_list(&found.moved), &s::moved_list(&found.untyped), found.partial);
         let mut q = Question::new(Chrome::ours(s::SCR_PASSPHRASES, s::KEYS_DIFFER_TITLE), Clean::text(&text, cap::PROBLEM));
         q.chrome.keys = Some(o(s::KEYS_DIFFER_KEYS));
         q.yes = o(s::BTN_TYPE_ANOTHER);

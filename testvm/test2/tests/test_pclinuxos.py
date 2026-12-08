@@ -45,14 +45,19 @@ def entry_id(k):
 class InGuest(unittest.TestCase):
     """The Linux.pclos section over stand-ins for dnf, rpm, uname and grub2-*."""
 
-    def run_section(self, kernels, latest, running, saved=None, no_initrd=(), no_entry=(), default="GRUB_DEFAULT=saved", fail=""):
+    def run_section(self, kernels, latest, running, saved=None, no_initrd=(), no_entry=(), default="GRUB_DEFAULT=saved", fail="",
+                    esp=None):
         """(exit status, output, dnf's calls, the kernels left, grubenv's saved_entry).  KERNELS are
         installed, LATEST is what kernel-latest requires ("": nothing), SAVED is the kernel of
-        grubenv's entry."""
+        grubenv's entry.  ESP: the files under /boot/EFI/EFI (path: bytes), made before and read
+        back into it after."""
         with tempfile.TemporaryDirectory() as d:
             d = Path(os.path.realpath(d))
             for x in ("boot/grub2", "etc/default", "bin"):
                 (d / x).mkdir(parents=True)
+            for n, b in (esp or {}).items():
+                (d / "boot/EFI/EFI" / n).parent.mkdir(parents=True, exist_ok=True)
+                (d / "boot/EFI/EFI" / n).write_bytes(b)
             (d / "kernels").write_text("".join(k + "\n" for k in kernels))
             (d / "saved").write_text(entry_id(saved or running) + "\n")
             (d / "etc/default/grub").write_text(default + "\n")
@@ -104,6 +109,10 @@ class InGuest(unittest.TestCase):
                     + '\n); echo "rc=$?"\n')
             r = subprocess.run(["sh", "-c", code], capture_output=True, text=True)
             self.assertNotIn("not found", r.stderr)
+            if esp is not None:
+                esp.clear()
+                top = d / "boot/EFI/EFI"
+                esp.update({str(f.relative_to(top)): f.read_bytes() for f in top.rglob("*") if f.is_file()} if top.is_dir() else {})
             return (int(re.search(r"rc=(\d+)", r.stdout)[1]), r.stdout, (d / "calls").read_text().splitlines(),
                     (d / "kernels").read_text().split(), (d / "saved").read_text().strip())
 
@@ -159,6 +168,41 @@ class InGuest(unittest.TestCase):
             self.assertNotIn("clean all", calls)
         rc, out, *_ = self.run_section(one, "", one[0])
         self.assertEqual((rc, "kernel-latest names no kernel" in out), (1, True))
+
+    FALLBACK = "in-guest: step: EFI/BOOT/BOOTX64.EFI is EFI/pclinuxos/grubx64.efi again"
+
+    def test_the_fallback_grub_follows_the_installed_one(self):
+        """pclinuxos/install.sh --no-nvram's copy of GRUB at EFI/BOOT/BOOTX64.EFI, the one vm-run's
+        fresh variable store boots: grub2's and grub2-efi's %posttrans grub2-install rewrites only
+        EFI/pclinuxos/grubx64.efi and /boot/grub2's modules (pclinuxos, 2026-12-06 update to grub2
+        2.16: 2.14's core under 2.16's modules, "symbol `grub_parser_execute' not found" and grub
+        rescue at every fresh boot, GuestTest2 t2v-20261208T0611-2f86, HoltTest2
+        t2h-20261208T0552-b6e0).  An update leaves it the binary's bytes, a step when it changed it."""
+        one = ["6.18.66-pclos1"]
+        esp = {"pclinuxos/grubx64.efi": b"grub 2.16", "BOOT/BOOTX64.EFI": b"grub 2.14"}
+        rc, out, calls, _, _ = self.run_section(one, one[0], one[0], esp=esp)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(esp, {"pclinuxos/grubx64.efi": b"grub 2.16", "BOOT/BOOTX64.EFI": b"grub 2.16"})
+        self.assertEqual([x for x in out.splitlines() if x.startswith("in-guest: step:")], [self.FALLBACK], out)
+        self.assertEqual(calls[-1], "clean all")
+        # the same bytes already: no step, so no merge on its account
+        rc, out, *_ = self.run_section(one, one[0], one[0], esp=esp)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("step:", out)
+        # pclinuxos-bios (no ESP), an ESP without the copy: nothing made
+        for e in ({}, {"pclinuxos/grubx64.efi": b"grub 2.16"}):
+            before = dict(e)
+            rc, out, *_ = self.run_section(one, one[0], one[0], esp=e)
+            self.assertEqual((rc, e), (0, before), out)
+            self.assertNotIn("step:", out)
+        # no one binary to copy (none, or two): named, left as it is, not guessed
+        for e, why in (({"BOOT/BOOTX64.EFI": b"grub 2.14"}, "0 EFI/*/grubx64.efi"),
+                       ({"pclinuxos/grubx64.efi": b"a", "other/grubx64.efi": b"b", "BOOT/BOOTX64.EFI": b"c"}, "2 EFI/*/grubx64.efi")):
+            before = dict(e)
+            rc, out, *_ = self.run_section(one, one[0], one[0], esp=e)
+            self.assertEqual((rc, e), (0, before), out)
+            self.assertIn(f"in-guest: EFI/BOOT/BOOTX64.EFI left as it is: {why} beside it in the ESP", out)
+            self.assertNotIn("step:", out)
 
     def test_a_grub_that_boots_the_first_entry_is_left(self):
         rc, out, _, _, saved = self.run_section(["6.18.64-pclos1"], "6.18.66-pclos1", "6.18.64-pclos1", default="GRUB_DEFAULT=0")
@@ -305,7 +349,8 @@ class KnownLines(unittest.TestCase):
         "Warning: skipped OpenPGP checks for 43 packages from repository: x86_64", "Complete!", "Nothing to do.",
         "Last metadata expiration check: 0:01:44 ago on 2026-12-02 05:39:07.",
         "Removed 12 files, 13 directories (total of 12 MiB). 0 errors occurred.",
-        "in-guest: step: GRUB's default entry is kernel 6.18.66-pclos1's"]
+        "in-guest: step: GRUB's default entry is kernel 6.18.66-pclos1's",
+        "in-guest: step: EFI/BOOT/BOOTX64.EFI is EFI/pclinuxos/grubx64.efi again"]
 
     def test_chatter_goes(self):
         self.assertEqual(self.left("dnf-pclos", *self.CHATTER), [])
@@ -316,6 +361,7 @@ class KnownLines(unittest.TestCase):
                   "Removed 12 files, 13 directories (total of 12 MiB). 2 errors occurred.",
                   "Warning: skipped OpenPGP checks for 43 packages from repository: elsewhere",
                   "in-guest: kernel-latest names no kernel", "in-guest: /boot/vmlinuz-6.18.66-pclos1 has no initrd-6.18.66-pclos1.img",
+                  "in-guest: EFI/BOOT/BOOTX64.EFI left as it is: 2 EFI/*/grubx64.efi beside it in the ESP",
                   ">>> [RPM] %post(kernel-6.18.66-pclos1-1-1pclos2026.x86_64) scriptlet failed, exit status 1"):
             self.assertEqual(len(self.left("dnf-pclos", x)), 1, x)
         self.assertEqual(self.left("dnf", "in-guest: step: GRUB's default entry is kernel 6.18.66-pclos1's"),

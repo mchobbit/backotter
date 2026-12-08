@@ -2233,11 +2233,16 @@ start-up prompts in different layouts.
   whose `device` is one of its `devices` (`plan::Key` reads `devices`
   now).  `At::Layout` when they agree, `At::Differ` (in the prompts'
   order) when they don't, `At::Unknown` when one has no layout.  No
-  entry, or no `prompts` (a dump before it), gives `boot_prompt`'s one
-  answer, as before.
+  `prompts` (a dump before it, or null) gives `boot_prompt`'s one
+  answer, as before.  A list that names the key nowhere gives
+  `At::NotAtStart` (review fixes, 08fe790f): no start-up prompt asks it, so
+  no offer, and the line says it is typed later, in the layout set then
+  (`strings::kb_not_asked_at_start`).  First it took `boot_prompt`'s
+  answer.
 - The offer (`boot_keyboard` in `review.rs`) moved from `after_disks`
   into `passphrase`: before each passphrase, once for each key
-  (`App::boot_offered` is the plan groups now, cleared as before).  Back
+  (`App::boot_offered` is the keys' kind and group, as bko-holt groups
+  them, since the review fixes; cleared as before).  Back
   from it goes to the step before, as before.  With more than one
   passphrase its text names what this one opens
   (`strings::passphrase_for`: "the passphrase for /srv").  `At::Differ`
@@ -2250,6 +2255,12 @@ start-up prompts in different layouts.
   `app-boot-keyboard-second` new), abi/check.sh ok (54 facts, 10
   symbols), pty-test.py, demo-test.py and app-test.py 0 failed,
   holt_schema.py 575 checked, 0 problems.  No other screen golden
+  changed.
+- Review fixes (08fe790f): `a_key_no_prompt_asks_gets_no_offer` and
+  `same_group_other_kind_is_offered_again` new, `each_key_from_the_prompts`
+  changed.  On czerny: cargo build without warnings, cargo test 340 + 15
+  passed, abi/check.sh ok, pty-test.py, demo-test.py and app-test.py 0
+  failed, holt_schema.py 588 checked, 0 problems.  No screen golden
   changed.
 - Waits on an image round: rescue-bin and holt-bin with it on the
   sticks, and backups whose dump has `prompts` (a holt-bin release).

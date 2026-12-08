@@ -1106,7 +1106,9 @@ has already partitioned (see "Resume offer").
   start-up prompt uses isn't known; plain letters and digits are the
   safest".  When one passphrase is asked at two prompts in different
   layouts (GRUB's US, then the initramfs's German), the line names both
-  in order (holt-json.md's open question 34).
+  in order (holt-json.md's open question 34).  When no start-up prompt
+  asks it (a `noauto` container, a ZFS key loaded later), the line says
+  it is typed later, in whichever layout is set then.
 - Back goes to the previous passphrase, then to Disks.
 
 ### The keyboard at start-up
@@ -1149,12 +1151,14 @@ that the same keys give the same characters there.
 ```
 
 - Focus starts on < Switch to English (US) >, the choice that makes the
-  start-up prompt take what is typed here.  Esc is Back (to Disks), not
-  Keep, since keeping is the choice that can lock the disks.
+  start-up prompt take what is typed here.  Esc is Back (to Disks
+  before the first passphrase, to the previous passphrase before a later
+  one), not Keep, since keeping is the choice that can lock the disks.
 - Fed by `keyboard.prompts` (open question 34): the entries of this
   passphrase's containers, by name or device, give where it is typed at
-  start and with which map; a dump without `prompts`, or one that names
-  none of them, by `keyboard.boot_prompt`, the machine's one answer.  lovelace is Debian: initramfs-tools loads the
+  start and with which map; a dump without `prompts` (or with null) by
+  `keyboard.boot_prompt`, the machine's one answer.  A list that names
+  none of them: no start-up prompt asks it, so no offer.  lovelace is Debian: initramfs-tools loads the
   console map only with `KEYMAP=y` in `initramfs.conf` (initramfs.conf(5)),
   and it has the default, `n`, so the prompt is US (`us_fallback`).  On a
   system whose prompt loads the map (dracut's i18n module, mkinitcpio's

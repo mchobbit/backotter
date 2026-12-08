@@ -396,7 +396,8 @@ chosen (restic or borg).
   layout; open question 34, built 2026-12-08) comes with the section as
   it is: the tool adds nothing to it.  Each section stays under 16 KiB
   (bko-holt's `SECTION_MAX`).  The dump keeps them well under it
-  (`desktop` at most 16 lists of 8 layouts, `prompts` at most 32 entries,
+  (`desktop` at most 16 lists of 8 layouts, `prompts` at most 32 entries
+  and null rather than past the limit,
   each value in `why` at most 64 bytes; the review of RT10l); should one still be bigger, the tool leaves that section out of
   system.json: one of system.json's own over the limit makes the
   machine's row unreadable.  Until the tool writes them, `stick --json`

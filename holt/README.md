@@ -315,8 +315,10 @@ hand, then `--only boot`.
   where a disk passphrase is typed at start-up and in which layout
   (`boot_prompt`: the initramfs builder's keymap rule for a container
   under / or /usr, GRUB's own prompt for one under /boot, the console's
-  map for one the running system opens (`system`), FreeBSD's loader,
-  OpenBSD's boot; a key file, random keys or `noauto` ask nothing), each
+  map for one the running system opens (`system`), FreeBSD's loader
+  (GELIBOOT), OpenBSD's boot (/'s volume); a key file (crypttab's, or
+  for / `cryptkey=`, `rd.luks.key=`, mkinitcpio's /crypto_keyfile.bin),
+  random keys or `noauto` ask nothing), each
   container at each prompt that asks it (`prompts`: its kind, name, UUID
   and device, the prompt and its layout, so two prompts in different
   layouts are told apart; holt-json.md's open question 34), and

@@ -640,9 +640,41 @@ pub fn dm_name(vg: &str, lv: &str) -> String {
     format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
 }
 
+/// A /dev/disk/by-* link's name decoded: udev writes each byte outside its
+/// safe set as `\xNN` (a space `\x20`, a quote `\x22`, a slash `\x2f`).
+pub fn unhex_udev(name: &str) -> String {
+    let b = name.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'x') {
+            if let Some(v) = b
+                .get(i + 2..i + 4)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udev_link_names_decode() {
+        assert_eq!(unhex_udev("data,\\x20\\x22x\\x22"), "data, \"x\"");
+        assert_eq!(unhex_udev("a\\x2fb"), "a/b");
+        assert_eq!(unhex_udev("plain-name_1"), "plain-name_1");
+        assert_eq!(unhex_udev("odd\\xZZ\\"), "odd\\xZZ\\");
+    }
 
     #[test]
     fn lsblk_tree_flattens_once_each() {

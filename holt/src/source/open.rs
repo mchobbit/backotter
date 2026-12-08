@@ -227,10 +227,14 @@ impl<'a> Opener<'a> {
         self.start()?;
         self.created = true;
         self.guard()?;
+        let before = self.notes.len();
         self.open_layers()?;
         let mut root = self.find_root()?;
         self.mount_root(&root)?;
         if self.read_names()? {
+            // The first pass's notes name its own names (/dev/md/0 for the
+            // installed /dev/md0); the second pass makes them again.
+            self.notes.truncate(before);
             self.note("names differ from the installed system's: closing and opening again under its names");
             self.reopen()?;
             root = self.find_root()?;
@@ -1995,6 +1999,14 @@ impl<'a> Opener<'a> {
                     .stdout,
             )
             .unwrap_or(5);
+            // The filesystem's label: ABRoot's two roots (vos-a, vos-b) are
+            // btrfs on Vanilla OS's thin LVs (vanilla3).
+            let label = self
+                .devs
+                .iter()
+                .find(|d| d.name == dev)
+                .map(|d| d.label.clone())
+                .unwrap_or_default();
             let list =
                 parse::subvol_list(&self.cmd(&["btrfs", "subvolume", "list", "-q", &top]).stdout);
             self.btrfs[i].top = Some(top.clone());
@@ -2022,7 +2034,7 @@ impl<'a> Opener<'a> {
                         },
                         abroot: None,
                     },
-                    String::new(),
+                    label.clone(),
                 ));
                 continue;
             }
@@ -2048,7 +2060,7 @@ impl<'a> Opener<'a> {
                         },
                         abroot: None,
                     },
-                    String::new(),
+                    label.clone(),
                 ));
             }
         }
@@ -2316,11 +2328,15 @@ impl<'a> Opener<'a> {
             dev: None,
         })?;
         self.unrecord(&step);
-        let rel = target
+        // Only a mount in the tree is in `mounts`: our own (a btrfs top
+        // level in WORK) isn't, and must not take the root's "/" with it.
+        let Some(rel) = target
             .strip_prefix(&self.o.altroot)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("/")
-            .to_string();
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        else {
+            return Ok(());
+        };
+        let rel = if rel.is_empty() { "/" } else { rel }.to_string();
         if let Some(i) = self
             .mounts
             .iter()
@@ -2491,9 +2507,15 @@ impl<'a> Opener<'a> {
 
     /// The device of ours an fstab or crypttab SPEC names.
     fn resolve_spec(&self, spec: &str) -> Option<Dev> {
+        // KEY=VALUE, or KEY="VALUE" (libblkid takes off a pair of quotes
+        // only: a GPT name may end in a quote, debian13-hostile's `data, "x"`).
         let tag = |key: &str| -> Option<(String, String)> {
             let v = spec.strip_prefix(&format!("{key}="))?;
-            Some((key.to_string(), v.trim_matches('"').to_string()))
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .unwrap_or(v);
+            Some((key.to_string(), v.to_string()))
         };
         let by = |k: &str, v: &str| -> Option<Dev> {
             self.devs
@@ -2521,7 +2543,7 @@ impl<'a> Opener<'a> {
             ("/dev/disk/by-partlabel/", "PARTLABEL"),
         ] {
             if let Some(v) = spec.strip_prefix(dir) {
-                return by(k, &v.replace("\\x2f", "/").replace("\\x20", " "));
+                return by(k, &parse::unhex_udev(v));
             }
         }
         if !spec.starts_with("/dev/") {
@@ -2589,13 +2611,20 @@ impl<'a> Opener<'a> {
         argv.extend(pools.iter().map(String::as_str));
         let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
         rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
-        // The other boot environments (another dataset at /): neither they
-        // nor their children (the HOWTO layout's ROOT/ubuntu_X/var/lib) are
-        // the installed system's.
+        // The other boot environments (another dataset at / that can be
+        // mounted): neither they nor their children (the HOWTO layout's
+        // ROOT/ubuntu_X/var/lib) are the installed system's.  A canmount=off
+        // dataset at / is a container, never mounted itself (Ubuntu's rpool
+        // and rpool/USERDATA), and the root's own ancestors are none: their
+        // children (the root's var, USERDATA's home) are the installed
+        // system's.
+        let inside = |ds: &str, b: &str| ds == b || ds.starts_with(&format!("{b}/"));
         let other_bes: Vec<String> = rows
             .iter()
             .filter(|r| {
-                r.first().is_some_and(|d| *d != root_ds)
+                r.first()
+                    .is_some_and(|d| *d != root_ds && !(root_ds.starts_with(&format!("{d}/"))))
+                    && r.get(1).is_some_and(|c| c != "off")
                     && r.get(2).is_some_and(|m| *m == alt || m == "/")
             })
             .filter_map(|r| r.first().cloned())
@@ -2608,9 +2637,13 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let real_mp = !matches!(mp.as_str(), "none" | "legacy" | "-");
+            // The nearest boot environment above DS, the root's own children
+            // being the root's (a BE nested in the root wins, being nearer).
             if let Some(be) = other_bes
                 .iter()
-                .find(|b| *b == ds || ds.starts_with(&format!("{b}/")))
+                .filter(|b| inside(ds, b))
+                .max_by_key(|b| b.len())
+                .filter(|b| root_ds.is_empty() || !inside(ds, &root_ds) || b.len() > root_ds.len())
             {
                 if real_mp {
                     let why = if be == ds {
@@ -2632,7 +2665,7 @@ impl<'a> Opener<'a> {
             }
             if cm == "off" || cm == "noauto" {
                 if real_mp {
-                    let why = if *mp == alt {
+                    let why = if cm == "noauto" && *mp == alt {
                         format!(
                             "canmount={cm}, mountpoint /: another boot environment, not backed up"
                         )

@@ -1203,6 +1203,34 @@ fn mdadm_conf_names_the_array() {
     assert_eq!(v.get_arr("degraded").unwrap().len(), 0);
 }
 
+#[test]
+fn a_degraded_array_renamed_by_mdadm_conf_is_noted_once_by_its_name() {
+    // ubuntu26-raid drop 1 (S2's QEMU check): the first pass's degraded
+    // note named /dev/md/root, the second pass's /dev/md0; only the latter.
+    let f = md_fake(&[("/dev/vda1", 40)], 2, Out::text(""));
+    let f = f
+        .content(
+            "/dev/md127",
+            &[(
+                "etc/mdadm/mdadm.conf",
+                "ARRAY /dev/md0 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n",
+            )],
+        )
+        .real("/dev/md0", "/dev/md127");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let notes: Vec<&str> = v
+        .get_arr("notes")
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let deg: Vec<&&str> = notes.iter().filter(|n| n.contains("degraded")).collect();
+    assert_eq!(deg.len(), 1, "{notes:?}");
+    assert!(deg[0].contains("/dev/md0"), "{notes:?}");
+    assert_eq!(v.get_arr("degraded").unwrap().len(), 1);
+}
+
 // ---- thin LVM ---------------------------------------------------------------
 
 fn thin_sb(needs_check: bool) -> Vec<u8> {
@@ -1510,6 +1538,15 @@ fn btrfs_subvolumes_mount_by_fstab_and_unmounted_ones_are_named() {
         .collect();
     assert_eq!(un, ["snap"]);
     assert_eq!(v.str_at(&["root", "subvol"]), Some("root"));
+    // The top level's unmount (our own, in WORK) leaves the root's "/" in
+    // the document (S2's QEMU check: fedora44 and leap16 had lost it).
+    let targets: Vec<&str> = v
+        .get_arr("mounts")
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get_str("target"))
+        .collect();
+    assert_eq!(targets.first(), Some(&"/"), "{targets:?}");
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
@@ -1862,6 +1899,110 @@ fn other_boot_environments_and_their_children_stay_unmounted() {
 }
 
 #[test]
+fn ubuntus_zfs_containers_at_slash_are_no_boot_environments() {
+    // ubuntu26-zfs (S2's QEMU check): rpool and rpool/USERDATA are
+    // canmount=off at /, containers of the root and of the homes; the root's
+    // own children and USERDATA's are the installed system's, mounted.
+    let a = "rpool/ROOT/ubuntu_a";
+    let home = "rpool/USERDATA/home_a";
+    let files = [
+        ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\n"),
+        ("etc/os-release", "ID=ubuntu\n"),
+        ("boot/efi/.k", ""),
+        ("home/.k", ""),
+        ("var/.k", ""),
+    ];
+    let mut f = zfs_fake("ONLINE")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+            &format!("rpool\t{ALT}\toff\t-\nrpool/ROOT\tnone\toff\t-\n{a}\t{ALT}\ton\t-\n{a}/var\t{ALT}/var\ton\t-\nrpool/USERDATA\t{ALT}\toff\t-\n{home}\t{ALT}/home\ton\t-\n"),
+        )
+        .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", a], "/\n")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!("rpool\toff\t{ALT}\t-\tno\nrpool/ROOT\toff\tnone\t-\tno\n{a}\ton\t{ALT}\tavailable\tyes\n{a}/var\ton\t{ALT}/var\tavailable\tno\nrpool/USERDATA\toff\t{ALT}\t-\tno\n{home}\ton\t{ALT}/home\tavailable\tno\n"),
+        )
+        .content(a, &files);
+    f.zfs_mp.insert(a.into(), ALT.into());
+    f.zfs_mp.insert(format!("{a}/var"), format!("{ALT}/var"));
+    f.zfs_mp.insert(home.into(), format!("{ALT}/home"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some(a));
+    assert!(f.called(&format!("zfs mount {a}/var")));
+    assert!(f.called(&format!("zfs mount {home}")));
+    let un: Vec<(&str, &str)> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| Some((u.get_str("name")?, u.get_str("why")?)))
+        .collect();
+    for (name, why) in &un {
+        assert!(
+            !why.contains("boot environment"),
+            "{name} taken for a boot environment: {un:?}"
+        );
+    }
+    assert!(un.iter().any(|(n, _)| *n == "rpool"), "{un:?}");
+    assert!(
+        !un.iter().any(|(n, _)| n.starts_with(a) || *n == home),
+        "{un:?}"
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_gpt_name_ending_in_a_quote_is_found() {
+    // debian13-hostile (S2's QEMU check): /data by PARTLABEL=data,\040"x"
+    // in fstab, the GPT name `data, "x"`; only a pair of quotes is taken off.
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("R"))
+        .kid(
+            n("/dev/vda2", "part", "ext4")
+                .uuid("D")
+                .set("partlabel", "data, \"x\""),
+        )
+        .kid(
+            n("/dev/vda3", "part", "ext4")
+                .uuid("Q")
+                .set("partlabel", "q"),
+        )]);
+    let root = [
+        (
+            "etc/fstab",
+            "UUID=R / ext4 defaults 0 1\nPARTLABEL=data,\\040\"x\" /data ext4 defaults 0 2\nPARTLABEL=\"q\" /q ext4 defaults 0 2\n",
+        ),
+        ("etc/os-release", "ID=debian\n"),
+        ("data/.k", ""),
+        ("q/.k", ""),
+    ];
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda1", &root)
+        .content("/dev/vda2", &[("partition-name.txt", "")])
+        .content("/dev/vda3", &[("x", "")]);
+    for d in ["/dev/vda1", "/dev/vda2", "/dev/vda3"] {
+        f = f.text(
+            &["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", d],
+            &tree(&[n(d, "part", "").kid(n("/dev/vda", "disk", ""))]),
+        );
+    }
+    let f = clean_ext(f, &["/dev/vda1", "/dev/vda2", "/dev/vda3"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        f.mounted(),
+        [ALT.to_string(), format!("{ALT}/data"), format!("{ALT}/q")]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
 fn abroot_mounts_the_present_root_and_lists_the_other() {
     let t = tree(&[n("/dev/vda", "disk", "")
         .kid(
@@ -1914,6 +2055,87 @@ fn abroot_mounts_the_present_root_and_lists_the_other() {
             &tree(&[n("/dev/vda2", "part", "").kid(n("/dev/vda", "disk", ""))]),
         );
     let f = clean_ext(f, &["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda4"));
+    assert_eq!(v.str_at(&["root", "abroot"]), Some("vos-b"));
+    assert_eq!(
+        f.mounted(),
+        [ALT.to_string(), format!("{ALT}/var"), format!("{ALT}/boot")]
+    );
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("name") == Some("/dev/vda3"))
+        .unwrap();
+    assert!(u.get_str("why").unwrap().contains("ABRoot"));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
+    // vanilla3 (S2's QEMU check): ABRoot's roots are btrfs, labelled vos-a
+    // and vos-b, each with the installed system in its top level.
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(
+            n("/dev/vda2", "part", "ext4")
+                .set("label", "vos-boot")
+                .uuid("VBOOT"),
+        )
+        .kid(
+            n("/dev/vda3", "part", "btrfs")
+                .set("label", "vos-a")
+                .uuid("FA"),
+        )
+        .kid(
+            n("/dev/vda4", "part", "btrfs")
+                .set("label", "vos-b")
+                .uuid("FB"),
+        )
+        .kid(
+            n("/dev/vda5", "part", "ext4")
+                .set("label", "vos-var")
+                .uuid("VV"),
+        )]);
+    let grub =
+        "set default=0\nmenuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\n";
+    let root = [
+        ("etc/fstab", "LABEL=vos-boot /boot ext4 defaults 0 2\n"),
+        ("etc/os-release", "ID=vanilla\n"),
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda2", &[("grub/grub.cfg", grub)])
+        .content("/dev/vda3", &root)
+        .content("/dev/vda4", &root)
+        .content("/dev/vda5", &[("lib/x", "")])
+        .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n");
+    for (d, u) in [("/dev/vda3", "FA"), ("/dev/vda4", "FB")] {
+        let top = format!("{WORK}/top-{u}");
+        f = f
+            .text(
+                &["btrfs", "inspect-internal", "dump-super", d],
+                &format!("magic\t\t_BHRfS_M [match]\nfsid\t\t{u}\nlog_root\t0\nnum_devices\t1\n"),
+            )
+            .text(
+                &["btrfs", "subvolume", "get-default", &top],
+                "ID 5 (FS_TREE)\n",
+            )
+            .text(&["btrfs", "subvolume", "list", "-q", &top], "");
+    }
+    for d in ["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5"] {
+        f = f.text(
+            &["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", d],
+            &tree(&[n(d, "part", "").kid(n("/dev/vda", "disk", ""))]),
+        );
+    }
+    let f = clean_ext(f, &["/dev/vda2", "/dev/vda5"]);
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda4"));

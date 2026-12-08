@@ -1154,7 +1154,16 @@ keys at both prompts, it unlocks at one and not the other.
   then Keep this one."  < Keep this one > takes it.  Esc does nothing
   here.
 - Only the characters that move are named, each once, in Unicode's
-  order, at most 12; the passphrase itself is never shown.
+  order, at most 12; the passphrase itself is never shown.  Any
+  character but printable ASCII is named by its code too, `ä (U+00E4)`,
+  or by its code alone where a screen can't draw it (`U+20AC`).
+- A character US has no key for (ä, ß, €) is named apart, first: "These
+  characters in it have no key in English (US): ...  These others are
+  on other keys ...", then "At the English (US) prompt it can't be typed
+  at all, so it never unlocks there: type another without them."  Still
+  a warning: Keep this one stays.
+- With three or more layouts it says "another" for "the other", and
+  "there may be more" when one of them isn't a layout this stick knows.
 - Only the pairs this stick knows: US against German, Austrian and
   Swiss (the start-up keyboard's "Y and Z are swapped" pairs).  Against
   German, Y, Z and every symbol but `! $ % , .` move; against Swiss

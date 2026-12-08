@@ -3876,8 +3876,8 @@ backup tool.
 - **Privacy:** the passphrase is never shown, logged or kept.  Only the
   characters that move are named, on the screen only, each once, in
   Unicode's order (not the passphrase's), at most 12, then "and N more".
-  Bytes that aren't UTF-8 show as U+FFFD, a control or space-like
-  character by its code.  That screen text is an ordinary string, not
+  Bytes that aren't UTF-8 show as U+FFFD.  Any character but printable
+  ASCII is named by its code too (review fixes, below).  That screen text is an ordinary string, not
   wiped as a `Secret` is.
 - **Defaults chosen** (each in one place): only a new passphrase is
   checked, not an old one (a kept header, a resume: it was typed at
@@ -3904,6 +3904,21 @@ backup tool.
 - **Waits for:** an image round (rescue-bin on the sticks) and backups
   whose dump has `prompts` (a holt-bin release, as for open question
   34).  Not the backup tool.
+- **Review fixes** (2026-12-08, 3e0819eb): a character US has no key for
+  (ä, ß, €, bytes that aren't text) is named apart: "These characters in
+  it have no key in English (US)".  The screen then says it can't be
+  typed at the US prompt, so it never unlocks there: type another
+  without them.  Still a warning, never refused.  Any character but
+  printable ASCII is named by its code as well, `ä (U+00E4)`, so a DEC
+  or ASCII screen's `?` still says which; one a screen can't draw (€, a
+  zero-width character, the soft hyphen) by its code alone.  With three
+  or more layouts the words say "another", not "the other".  A layout
+  whose keys this stick doesn't know adds "there may be more".  New
+  tests `the_keys_differ_words`, `a_passphrase_us_cant_type_is_told_apart`,
+  `quit_on_the_keys_warning_keeps_no_key` and
+  `a_kept_headers_passphrase_is_not_warned_of`; cargo test 348 + 15
+  passed, no golden changed; abi/check.sh, pty-test.py, demo-test.py,
+  app-test.py and holt_schema.py as before.
 
 ### What open question 44 built
 
@@ -6249,8 +6264,8 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
 47. **One passphrase typed in two layouts** (from open question 34's
     build, 2026-12-08; approved by the user 2026-12-08 as recommended;
     built 2026-12-08, db8ebd35 and "holt-json, rescue-tui,
-    rescue-screens: open question 47 built": "What open question 47
-    built").  A container GRUB opens
+    rescue-screens: open question 47 built", review fixes 3e0819eb: "What
+    open question 47 built").  A container GRUB opens
     (`GRUB_ENABLE_CRYPTODISK=y`) is asked again by the initramfs unless
     the initramfs has a key for it: crypttab's key file, or since the
     review of open question 34 `cryptkey=` or `rd.luks.key=` on the

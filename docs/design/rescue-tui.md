@@ -2249,6 +2249,11 @@ whole of it.
   changed.
 - Waits on an image round: rescue-bin with it on the sticks, and
   backups whose dump has `prompts` (a holt-bin release).
+- Review fixes (3e0819eb): `moved_chars` returns a `Moved`: the
+  characters on other keys, those US has no key for (`untyped`), and
+  `partial` when a layout's keys aren't known.  `keys_differ` names the
+  two groups apart; `moved_list` names any character but printable
+  ASCII by its code too.  Four new tests; cargo test 348 + 15 passed.
 
 ## What open question 34 built
 

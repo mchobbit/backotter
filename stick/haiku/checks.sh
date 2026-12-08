@@ -79,6 +79,15 @@ holt-features)
   m=$(g holt_features <$f); h=$(bko-holt --version --json | g features)
   echo "marker ${m:-none}, bko-holt ${h:-none}"
   { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; } || exit 1 ;;
+rescue-profile)
+  # bko-rescue's profile on this serial console (rescue-tui.md, RT9): a serial
+  # console's rule, drawing ASCII; optional until RT13, so none is a warning.
+  command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }
+  p=$(bko-rescue --profile) || exit 1
+  r=$(echo "$p" | sed -n 's/^rule //p'); l=$(echo "$p" | sed -n 's/^lines //p')
+  echo "rule $r; lines $l"
+  case $r in *"serial console"*) ;; *) exit 1 ;; esac
+  case $l in "ascii "*) ;; *) exit 1 ;; esac ;;
 esac
 EOF
 check kernel 'bash /tmp/bko-checks.sh kernel'
@@ -89,6 +98,12 @@ check tools 'for c in mkfs mount unmount diskimage makebootable writembr copyatt
 check filesystems 'cd /boot/system/add-ons/kernel/file_systems && for fs in bfs fat exfat ext2 btrfs ntfs; do test -e $fs || { echo no $fs; exit 1; }; done; ls | tr "\n" " "'
 check binaries 'rustic-bko --version | grep backotter && ! command -v restic-bko >/dev/null'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
+# without it passes with a warning; its own checks on this serial console: the raw-mode
+# round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --check-tty'
+check rescue-profile 'bash /tmp/bko-checks.sh rescue-profile'
 check dump-schemas 'bash /tmp/bko-checks.sh dump-schemas'
 check holt-features 'bash /tmp/bko-checks.sh holt-features'
 check network 'i=0; until a=$(ifconfig | awk "\$1 == \"inet\" && \$2 == \"addr:\" && \$3 !~ /^127\./ { sub(\",\", \"\", \$3); print \$3 }"); test -n "$a"; do i=$((i + 1)); test $i -lt 30 || exit 1; sleep 1; done; echo $a'

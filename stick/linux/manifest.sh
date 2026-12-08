@@ -8,6 +8,7 @@ mf image_id 'sed -n "s/.*\"image_id\": \"\([^\"]*\)\".*/\1/p" /cdrom/.disk/backo
 mf bin:restic-bko 'f=$(command -v restic-bko) && sha256sum "$f" | cut -d" " -f1'
 mf bin:rustic-bko 'f=$(command -v rustic-bko) && sha256sum "$f" | cut -d" " -f1'
 mf bin:bko-holt 'f=$(command -v bko-holt) && sha256sum "$f" | cut -d" " -f1'
+mf bin:bko-rescue 'f=$(command -v bko-rescue) && sha256sum "$f" | cut -d" " -f1'
 mf tool:mdadm 'f=$(command -v mdadm) && sha256sum "$f" | cut -d" " -f1'
 mf tool:cryptsetup 'f=$(command -v cryptsetup) && sha256sum "$f" | cut -d" " -f1'
 mf tool:lvm 'f=$(command -v lvm) && sha256sum "$f" | cut -d" " -f1'

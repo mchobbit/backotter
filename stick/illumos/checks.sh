@@ -103,6 +103,15 @@ holt-features)
   m=$(g holt_features <$f); h=$(bko-holt --version --json | g features)
   echo "marker ${m:-none}, bko-holt ${h:-none}"
   { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; } || exit 1 ;;
+rescue-profile)
+  # bko-rescue's profile on this serial console (rescue-tui.md, RT9): a serial
+  # console's rule, drawing ASCII; optional until RT13, so none is a warning.
+  command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }
+  p=$(bko-rescue --profile) || exit 1
+  r=$(echo "$p" | sed -n 's/^rule //p'); l=$(echo "$p" | sed -n 's/^lines //p')
+  echo "rule $r; lines $l"
+  case $r in *"serial console"*) ;; *) exit 1 ;; esac
+  case $l in "ascii "*) ;; *) exit 1 ;; esac ;;
 esac
 EOF
 check kernel 'sh /tmp/bko-checks.sh kernel'
@@ -114,6 +123,12 @@ check installer-gone 'test ! -e /.initialboot && test ! -d /kayak && grep -q "^r
 check tools 'sh /tmp/bko-checks.sh tools'
 check binaries 'restic-bko version | head -n 1 | grep backotter && rustic-bko --version | grep backotter'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
+# without it passes with a warning; its own checks on this serial console: the raw-mode
+# round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --check-tty'
+check rescue-profile 'sh /tmp/bko-checks.sh rescue-profile'
 check dump-schemas 'sh /tmp/bko-checks.sh dump-schemas'
 check holt-features 'sh /tmp/bko-checks.sh holt-features'
 check network 'i=0; until a=$(ifconfig -a | awk "\$1 == \"inet\" && \$2 !~ /^127\./ { print \$2 }"); test -n "$a"; do i=$((i + 1)); test $i -lt 60 || exit 1; sleep 1; done; echo $a'

@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 # GateTest2's binary checks, the layers gate:bin:abi, gate:bin:static and
 # gate:bin:version (testvm/test2/gate/layers.json), on a set of BackOtter's
-# binaries: a round's bin/ or bko-bin (OS/restic-bko, OS/rustic-bko), and
-# bko-holt's (HOLT/bko-holt for Linux, HOLT/PLAT/bko-holt).
+# binaries: a round's bin/ or bko-bin (OS/restic-bko, OS/rustic-bko),
+# bko-holt's (HOLT/bko-holt for Linux, HOLT/PLAT/bko-holt), and bko-rescue's
+# (RESCUE/PLAT/bko-rescue, linux/ and linux-arm64/ too: a rescue-bin set, or
+# build-holt.sh HOLT_CRATE=rescue's output; docs/design/rescue-tui.md, RT9).
 #
 # Usage (on a KVM test host; anywhere with GNU readelf, grep and python3):
-#   bincheck.sh abi     [--set DIR] [--holt DIR] [--ref FILE] [FILE...]
-#   bincheck.sh static  [--set DIR] [FILE...]
-#   bincheck.sh version [--set DIR] [--holt DIR] [--expect FILE] [--holt-version V] [FILE...]
+#   bincheck.sh abi     [--set DIR] [--holt DIR] [--rescue DIR] [--ref FILE] [FILE...]
+#   bincheck.sh static  [--set DIR] [--rescue DIR] [FILE...]
+#   bincheck.sh version [--set DIR] [--holt DIR] [--rescue DIR] [--expect FILE] [--holt-version V] [--rescue-version V] [FILE...]
 #
-# Without FILEs each checks its binaries of --set (and --holt): abi
-# freebsd/restic-bko, freebsd/rustic-bko and HOLT/freebsd/bko-holt; static
-# linux/restic-bko and linux/rustic-bko; version every OS's restic-bko and
-# rustic-bko (and those of any other directory of the set, such as
-# haiku.rel4/, and links such as omnios -> illumos, each by its own name)
-# and every bko-holt.
+# Without FILEs each checks its binaries of --set (and --holt, --rescue): abi
+# freebsd/restic-bko, freebsd/rustic-bko, HOLT/freebsd/bko-holt and
+# RESCUE/freebsd/bko-rescue; static linux/restic-bko, linux/rustic-bko and
+# RESCUE/linux/bko-rescue and RESCUE/linux-arm64/bko-rescue; version every
+# OS's restic-bko and rustic-bko (and those of any other directory of the
+# set, such as haiku.rel4/, and links such as omnios -> illumos, each by its
+# own name), every bko-holt and every bko-rescue.
 # A set's binary that isn't there is a FAIL,
-# a holt one a SKIP (that CODE isn't built yet); a FILE named that isn't
-# there is a FAIL.
+# a holt or rescue one a SKIP (not built yet; bko-rescue is optional until
+# RT13); a FILE named that isn't there is a FAIL.
 #
 #   abi      readelf's NEEDED libraries, version needs and undefined
 #            symbols (readelf -dW, -V --wide, --dyn-syms -W) against FILE
@@ -43,13 +46,16 @@
 #            NAME<TAB>VERSION[<TAB>CORE_VERSION] (NAME as OS/restic-bko;
 #            CORE_VERSION: bko_core's, which rustic-bko holds too).
 #            bko-holt: "bko-holt V" (--holt-version V; GateTest2 passes
-#            holt/Cargo.toml's [package] version).  A binary with no
+#            holt/Cargo.toml's [package] version).  bko-rescue: "bko-rescue
+#            V" (--rescue-version V: rescue/Cargo.toml's), the same way
+#            (run on Linux for rescue/linux/, else what it holds).  A binary with no
 #            expectation is a SKIP that still prints what it holds; with
 #            --expect, a set's binary missing from FILE is a FAIL (it can't
 #            be checked: GateTest2 never passes an unchecked binary).
 #
 # Output, one line per binary:  VERDICT CHECK NAME [VALUE]: DETAIL
-# (VERDICT PASS, FAIL or SKIP; NAME as OS/FILE, holt/PLAT/bko-holt, or the
+# (VERDICT PASS, FAIL or SKIP; NAME as OS/FILE, holt/PLAT/bko-holt,
+# rescue/PLAT/bko-rescue, or the
 # FILE as given; VALUE, for version, what it prints or holds).  Exit 0 if
 # nothing failed, 1 if something did, 2 on a usage error.
 
@@ -57,16 +63,18 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 export LC_ALL=C
 die() { echo "bincheck: $*" >&2; exit 2; }
-usage() { sed -n '6,9p' "$0" >&2; exit 2; }
+usage() { sed -n '9,12p' "$0" >&2; exit 2; }
 
 [[ $# -ge 1 ]] || usage
 check=$1; shift
 case $check in abi|static|version) ;; *) usage ;; esac
-set_dir="" holt="" ref=$here/freebsd-14.5.abi expect="" holt_version="" files=()
+set_dir="" holt="" rescue="" ref=$here/freebsd-14.5.abi expect="" holt_version="" rescue_version="" files=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --set) set_dir=${2:-}; shift 2 ;;
         --holt) holt=${2:-}; shift 2 ;;
+        --rescue) rescue=${2:-}; shift 2 ;;
+        --rescue-version) rescue_version=${2:-}; shift 2 ;;
         --ref) ref=${2:-}; shift 2 ;;
         --expect) expect=${2:-}; shift 2 ;;
         --holt-version) holt_version=${2:-}; shift 2 ;;
@@ -77,9 +85,11 @@ done
 command -v readelf >/dev/null || die "no readelf (binutils)"
 [[ -z $set_dir || -d $set_dir ]] || die "no set directory $set_dir"
 [[ -z $holt || -d $holt ]] || die "no holt directory $holt"
+[[ -z $rescue || -d $rescue ]] || die "no rescue directory $rescue"
 
 OSES="linux freebsd netbsd openbsd dragonfly illumos haiku"
 PLATS="freebsd netbsd openbsd dragonfly illumos haiku"
+RESCUE_PLATS="linux linux-arm64 $PLATS"
 # NAME<TAB>PATH<TAB>MISSING (what a missing default is: FAIL or SKIP)<TAB>ORIGIN
 # (set: a binary of --set; else holt or file)
 targets=()
@@ -87,14 +97,18 @@ add() { targets+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"${4:-file}"); }
 if [[ ${#files[@]} -gt 0 ]]; then
     for f in "${files[@]}"; do add "$f" "$f" FAIL; done
 else
-    [[ -n $set_dir || -n $holt ]] || die "no FILE, --set or --holt"
+    [[ -n $set_dir || -n $holt || -n $rescue ]] || die "no FILE, --set, --holt or --rescue"
     case $check in
         abi)
             if [[ -n $set_dir ]]; then for t in restic rustic; do add "freebsd/$t-bko" "$set_dir/freebsd/$t-bko" FAIL; done; fi
-            [[ -z $holt ]] || add holt/freebsd/bko-holt "$holt/freebsd/bko-holt" SKIP ;;
+            [[ -z $holt ]] || add holt/freebsd/bko-holt "$holt/freebsd/bko-holt" SKIP
+            [[ -z $rescue ]] || add rescue/freebsd/bko-rescue "$rescue/freebsd/bko-rescue" SKIP ;;
         static)
-            [[ -n $set_dir ]] || die "static needs --set or FILEs"
-            for t in restic rustic; do add "linux/$t-bko" "$set_dir/linux/$t-bko" FAIL; done ;;
+            [[ -n $set_dir || -n $rescue ]] || die "static needs --set, --rescue or FILEs"
+            if [[ -n $set_dir ]]; then for t in restic rustic; do add "linux/$t-bko" "$set_dir/linux/$t-bko" FAIL; done; fi
+            if [[ -n $rescue ]]; then
+                for p in linux linux-arm64; do add "rescue/$p/bko-rescue" "$rescue/$p/bko-rescue" SKIP; done
+            fi ;;
         version)
             if [[ -n $set_dir ]]; then
                 for os in $OSES; do
@@ -118,6 +132,9 @@ else
             if [[ -n $holt ]]; then
                 add holt/bko-holt "$holt/bko-holt" SKIP
                 for p in $PLATS; do add "holt/$p/bko-holt" "$holt/$p/bko-holt" SKIP; done
+            fi
+            if [[ -n $rescue ]]; then
+                for p in $RESCUE_PLATS; do add "rescue/$p/bko-rescue" "$rescue/$p/bko-rescue" SKIP; done
             fi ;;
     esac
 fi
@@ -327,24 +344,26 @@ expect_of() {  # NAME -> "VERSION CORE" from --expect
     [[ -n $expect && -f $expect ]] || return 0
     awk -F'\t' -v n="$1" '$1 == n { print $2, $3; exit }' "$expect"
 }
-runs_here() {  # NAME PATH: a Linux binary, run to ask (on Linux only)
+runs_here() {  # NAME PATH: a Linux binary of this machine, run to ask (on Linux only)
     [[ $(uname -s) == Linux ]] || return 1
-    [[ $1 == holt/bko-holt || $1 == linux/* || $2 == */linux/* ]]
+    [[ $1 == rescue/linux-arm64/* ]] && { [[ $(uname -m) == aarch64 ]]; return; }
+    [[ $1 == holt/bko-holt || $1 == linux/* || $1 == rescue/linux/* || $2 == */linux/* ]]
 }
 version_one() {  # NAME PATH
-    local n=$1 p=$2 want core found how out
-    if [[ $n == holt/* || ${p##*/} == bko-holt ]]; then
-        want=$holt_version
+    local n=$1 p=$2 want core found how out b
+    if [[ $n == holt/* || $n == rescue/* || ${p##*/} == bko-holt || ${p##*/} == bko-rescue ]]; then
+        b=bko-holt want=$holt_version
+        [[ $n == rescue/* || ${p##*/} == bko-rescue ]] && b=bko-rescue want=$rescue_version
         if runs_here "$n" "$p"; then
             out=$("$p" --version 2>&1 | head -n 1); how="prints"
-            found=$(sed -n 's/^bko-holt \([0-9][0-9.]*\).*/\1/p' <<<"$out")
+            found=$(sed -n "s/^$b \([0-9][0-9.]*\).*/\1/p" <<<"$out")
         else
-            found=$(grep -aoE 'bko-holt [0-9]+\.[0-9]+\.[0-9]+' "$p" | sed 's/^bko-holt //' | sort -u | tr '\n' ' ' | sed 's/ $//')
+            found=$(grep -aoE "$b [0-9]+\.[0-9]+\.[0-9]+" "$p" | sed "s/^$b //" | sort -u | tr '\n' ' ' | sed 's/ $//')
             how="holds"
         fi
-        if [[ -z $want ]]; then say SKIP "$n" "$found" "$how bko-holt ${found:-nothing}; no expected version"
-        elif [[ " $found " == *" $want "* ]]; then say PASS "$n" "$want" "$how bko-holt $want"
-        else say FAIL "$n" "$found" "$how bko-holt ${found:-no version}, not $want"; fi
+        if [[ -z $want ]]; then say SKIP "$n" "$found" "$how $b ${found:-nothing}; no expected version"
+        elif [[ " $found " == *" $want "* ]]; then say PASS "$n" "$want" "$how $b $want"
+        else say FAIL "$n" "$found" "$how $b ${found:-no version}, not $want"; fi
         return
     fi
     read -r want core <<<"$(expect_of "$n")"

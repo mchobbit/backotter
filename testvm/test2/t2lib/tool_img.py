@@ -8,8 +8,10 @@ its inode; rescuer.img.sha256; source.json ({path, size, mtime_ns, inode, sha256
 image it was pinned from, plus release_same on Linux); restic-bko, rustic-bko and
 bko-holt, the binaries images/PLATFORM/bko-bin.sha256 records; bins-stale, only when
 they no longer can be had: a line for each, "NAME: " and where it was looked for, what was
-there, what the image records and what brings them in line.  Nothing under images/,
-bko-bin/ or holt-bin/ is written.
+there, what the image records and what brings them in line.  bko-rescue (from rescue-bin/)
+is pinned when it can be had and never makes the pin stale: it is optional until
+docs/design/rescue-tui.md's RT13, and no test runs it from the pin.  Nothing under
+images/, bko-bin/, holt-bin/ or rescue-bin/ is written.
 
 Prints one JSON object {PLATFORM: result}:
     ok        true, or false with why (a refusal: a build under way, no image, an error)
@@ -233,14 +235,19 @@ def pin_bins(pdir, plat, want, work, idir=None):
         pinned = os.path.join(pdir, name)
         if os.path.isfile(pinned) and sha256_file(pinned) == sha:
             continue
-        src = (os.path.join(work, "holt-bin", plat, "bko-holt") if name == "bko-holt"
-               else os.path.join(work, "bko-bin", plat, name))
+        src = {"bko-holt": os.path.join(work, "holt-bin", plat, "bko-holt"),
+               "bko-rescue": os.path.join(work, "rescue-bin", plat, "bko-rescue")}.get(
+                   name, os.path.join(work, "bko-bin", plat, name))
         try:
             got = sha256_file(src)
         except OSError:
             got = None
         if got != sha:
-            stale[name] = stale_note(name, plat, src, got, sha, idir or "")
+            if name != "bko-rescue":   # (optional until RT13: never stale)
+                stale[name] = stale_note(name, plat, src, got, sha, idir or "")
+            elif os.path.lexists(pinned):
+                # (nor kept: an earlier image's bko-rescue, at another sha256, isn't this image's)
+                os.remove(pinned)
             continue
         tmp = f"{pinned}.tmp.{os.getpid()}"
         with open(src, "rb") as a, open(tmp, "wb") as b:

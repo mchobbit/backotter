@@ -47,7 +47,7 @@ CONFIG_SECTORS=524288           # marker.py's config.img, 256 MiB
 ROOM_MB=256                     # free space in the BFS
 lib=system/non-packaged/lib/backotter
 BINDIR=/system/non-packaged/bin
-BINS="rustic-bko bko-holt"      # in BINDIR (Haiku has no restic-bko)
+BINS="rustic-bko bko-holt bko-rescue"   # in BINDIR (Haiku has no restic-bko); bko-rescue optional until RT13
 
 disks=() mounts=()
 cleanup() {
@@ -185,6 +185,7 @@ assemble() {
     esp_start=$(entry 2 8) esp_sectors=$(entry 2 12)
     used_kb=$(du -sk src/system src/home | awk '{ n += $1 } END { print n }')
     ours_kb=$(du -skL in/rustic-bko in/bko-holt | awk '{ n += $1 } END { print n }')
+    [ ! -f in/bko-rescue ] || ours_kb=$((ours_kb + $(du -skL in/bko-rescue | cut -f1)))
     # BFS keeps small attributes in the inodes, which du doesn't count: 10%
     # for those, the journal and the indices.
     bfs_sectors=$(( ((used_kb + ours_kb) * 11 / 10 + ROOM_MB * 1024) * 2 ))
@@ -307,6 +308,7 @@ EOF
     mkdir -p "$lib" system/non-packaged/bin .disk
     install -m 755 ../in/console ../in/remote-access ../in/boot ../in/on-serial.py "$lib/"
     install -m 755 ../in/rustic-bko ../in/bko-holt system/non-packaged/bin/
+    [ ! -f ../in/bko-rescue ] || install -m 755 ../in/bko-rescue system/non-packaged/bin/
     install -m 444 ../in/backotter.json .disk/
 }
 
@@ -393,8 +395,9 @@ refresh() {
     # shellcheck disable=SC2086
     bko_fit "$PWD/rf" "$BINDIR" "$(kib_of rf %a)" $BINS || rc=$?
     [ $rc -eq 0 ] || exit $rc
+    # (A binary new to the parent, bko-rescue, gets the full build's mode, 755.)
     # shellcheck disable=SC2086
-    bko_swap "$PWD/rf" "$BINDIR" $BINS || die "the swap failed"
+    BKO_BIN_MODE=755 bko_swap "$PWD/rf" "$BINDIR" $BINS || die "the swap failed"
     unmount rf
     mounts=("${mounts[@]:1}")
     fsck_clean "$rf_dev/0" after

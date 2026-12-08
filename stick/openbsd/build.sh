@@ -39,7 +39,7 @@ ESP_START=2048 ESP_SIZE=32768           # 1 MiB in, 16 MiB
 CFG_START=34816 CFG_SIZE=524288         # marker.py's 256 MiB
 ROOT_START=$((CFG_START + CFG_SIZE))    # 559104, 1 MiB aligned; to the end of the image
 LIB=/usr/local/lib/backotter
-BINS="restic-bko rustic-bko bko-holt"   # in /usr/local/bin
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; bko-rescue optional until RT13
 HEADROOM_MIN_KIB=65536                  # the root's free space: at least this (img-speed.md §4.2)
 in=$PWD/in                              # (stick/bsd/refresh-lib.sh's)
 
@@ -481,6 +481,7 @@ install -m 755 in/console in/remote-access "$root$LIB/"
 install -m 755 in/restic-bko "$root/usr/local/bin/"
 [ ! -f in/rustic-bko ] || install -m 755 in/rustic-bko "$root/usr/local/bin/"
 install -m 755 in/bko-holt "$root/usr/local/bin/"
+[ ! -f in/bko-rescue ] || install -m 755 in/bko-rescue "$root/usr/local/bin/"
 install -m 644 in/backotter.json "$root/.disk/"
 
 cat >"$root$LIB/boot-setup" <<'EOF'

@@ -36,7 +36,7 @@ ESP_MIB=64                      # FAT32 needs 65525 clusters: 33 MiB of 512 byte
 CONFIG_PART=3                   # as platform.conf says
 CONFIG_SECTORS=524288           # marker.py's, 256 MiB
 RW=/.backotter-rw               # the tmpfs behind /etc, /var, /root and /home
-BINS="restic-bko rustic-bko bko-holt"   # in /usr/local/bin
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; bko-rescue optional until RT13
 HEADROOM_MIN_KIB=65536          # the root's free space: at least this (img-speed.md §4.2)
 
 # kernel_release KERNEL: "11.1" from "NetBSD 11.1 (GENERIC) #0: ..." in its
@@ -289,6 +289,7 @@ EOF
     install -m 555 "$in/restic-bko" "$r/usr/local/bin/"
     [ ! -f "$in/rustic-bko" ] || install -m 555 "$in/rustic-bko" "$r/usr/local/bin/"
     install -m 555 "$in/bko-holt" "$r/usr/local/bin/"
+    [ ! -f "$in/bko-rescue" ] || install -m 555 "$in/bko-rescue" "$r/usr/local/bin/"
     install -m 444 "$in/backotter.json" "$r/.disk/backotter.json"
 
     # BIOS boot's second stage, and the boot menu (for UEFI too).

@@ -329,10 +329,10 @@ class BootCheck(unittest.TestCase):
     def test_typed_lines_stay_short(self):
         # The lines boot-test.py types (review of oq11): FreeBSD's uart(4)
         # keeps 300 characters; DragonFly, illumos and Haiku stay at their
-        # old longest, under a 256-byte canonical line.
+        # old longest, under a 256-byte canonical line.  (Review of RT9: bko-rescue's three too.)
         limit = {"freebsd": 299, "dragonfly": 250, "illumos": 250, "haiku": 250}
         for p in PLATFORMS:
-            for name in ("dump-schemas", "holt-features"):
+            for name in ("dump-schemas", "holt-features", "bko-rescue", "rescue-tty", "rescue-profile"):
                 with open(os.path.join(STICK, p, "checks.sh")) as f:
                     (line,) = [l for l in f.read().splitlines() if l.startswith("check %s " % name)]
                 with self.subTest(platform=p, check=name):

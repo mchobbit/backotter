@@ -19,7 +19,7 @@ default BKO_WORK/.img-digest-cache.json, by temp name and rename; best effort).
 
 From outside, as img-one.sh has them: BKO_WORK (default /home/m/backotter-work),
 S (the stick/ to read, default BKO_WORK/stick; its parent holds testvm/),
-BKO_BIN, BKO_HOLT_BIN, SL and ISO (Linux's slim and source ISO).  For tests:
+BKO_BIN, BKO_HOLT_BIN, BKO_RESCUE_BIN, SL and ISO (Linux's slim and source ISO).  For tests:
 BKO_IMG_HOST_TOOLS (a JSON object that replaces dpkg's versions).
 
 The input list is stick/img-inputs.tsv: PLATFORMS GLOB KIND [REASON], where
@@ -434,13 +434,22 @@ def modes_of(root):
     return out
 
 
-def bins_of(platform):
+def bin_paths(platform):
+    """((name, path)...) of the binaries an image of PLATFORM is built with: bko-bin's two archivers,
+    holt-bin's bko-holt and rescue-bin's bko-rescue (BKO_RESCUE_BIN; optional until
+    docs/design/rescue-tui.md's RT13: absent, it is left out, as an absent rustic-bko is)."""
     b = env("BKO_BIN", os.path.join(work(), "bko-bin"))
     h = env("BKO_HOLT_BIN", os.path.join(work(), "holt-bin"))
+    r = env("BKO_RESCUE_BIN", os.path.join(work(), "rescue-bin"))
+    return (("restic-bko", os.path.join(b, platform, "restic-bko")),
+            ("rustic-bko", os.path.join(b, platform, "rustic-bko")),
+            ("bko-holt", os.path.join(h, platform, "bko-holt")),
+            ("bko-rescue", os.path.join(r, platform, "bko-rescue")))
+
+
+def bins_of(platform):
     out = {}
-    for name, path in (("restic-bko", os.path.join(b, platform, "restic-bko")),
-                       ("rustic-bko", os.path.join(b, platform, "rustic-bko")),
-                       ("bko-holt", os.path.join(h, platform, "bko-holt"))):
+    for name, path in bin_paths(platform):
         if os.path.isfile(path):
             out[name] = sha256_file(path)
     return out
@@ -865,11 +874,7 @@ def kib(n):
 
 def bin_sizes(platform):
     """The sizes of the binaries this build would swap in ({name: bytes}), as bins_of finds them."""
-    b = env("BKO_BIN", os.path.join(work(), "bko-bin"))
-    h = env("BKO_HOLT_BIN", os.path.join(work(), "holt-bin"))
-    return {n: os.path.getsize(x) for n, x in (
-        ("restic-bko", os.path.join(b, platform, "restic-bko")), ("rustic-bko", os.path.join(b, platform, "rustic-bko")),
-        ("bko-holt", os.path.join(h, platform, "bko-holt"))) if os.path.isfile(x)}
+    return {n: os.path.getsize(x) for n, x in bin_paths(platform) if os.path.isfile(x)}
 
 
 def room_why(pv, sizes):
@@ -1072,6 +1077,16 @@ def provenance(a):
     except OSError:
         pass
     hbuild, hcode = holt_build_of(a.platform, now["bins"].get("bko-holt"))
+    # bko-rescue's commit, when the image has one (rescue-bin/P/COMMIT; optional until RT13).
+    rescue = {}
+    if "bko-rescue" in now["bins"]:
+        rescue["rescue_commit"] = None
+        try:
+            c = open(os.path.join(env("BKO_RESCUE_BIN", os.path.join(work(), "rescue-bin")), a.platform, "COMMIT"),
+                     encoding="utf-8").readline().strip()
+            rescue["rescue_commit"] = c if re.fullmatch(r"[0-9a-f]{40}", c) else None
+        except OSError:
+            pass
     rnd = None
     try:
         m = re.search(r"round ([^\s,]+)", open(os.path.join(bb, "BUILD-INFO"), encoding="utf-8").readline())
@@ -1112,7 +1127,7 @@ def provenance(a):
                  "os_epoch": epoch, "os_manifest": manifest,
                  "trees": trees},
         "bins": dict(now["bins"], bko_bin_round=rnd, holt_commit=holt_commit, holt_code=holt_code or hcode,
-                     holt_build=hbuild),
+                     holt_build=hbuild, **rescue),
         "tests": dict(now["tests"], boot=boot, tools=dpkg_versions(TEST_TOOLS)),
         "parent": parent,
         "room": room,

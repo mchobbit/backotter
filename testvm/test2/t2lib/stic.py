@@ -53,8 +53,9 @@ The flow (2.2):
      2 h, or 10 min once the run stops); 2 harness results
      (known flakes aside), a failed slow gate (a host-lost slow layer fails
      the run but stops nothing: run_layers' go), or this run's own jobs
-     (their wear tags in jobs.log, R22) writing over 2 x the run budget start
-     nothing more (--stop-file), as does a run-wide stop of the composite this
+     (their wear tags in jobs.log, R22; less a job's SSD scratch, scratch=ssd,
+     and a failed run's kept state, keep=, as HoltTest2's rule) writing over
+     2 x the run budget start nothing more (--stop-file), as does a run-wide stop of the composite this
      run is a child of (run.py's RunGuards, checked each poll: another family's
      results can trip it; tripped before a round, no drive.py and no slow gate
      start).  A
@@ -243,15 +244,24 @@ class Stops:
     def host_notes(self):
         return (self.watch.notes() if self.watch is not None else []) + list(self.lost_said)
 
-    def feed_host(self, host, swap_out_bytes=None, ours_bytes=None):
+    def feed_host(self, host, swap_out_bytes=None, ours_bytes=None, kept=None):
+        """KEPT: the part of OURS_BYTES the write rule leaves out (host_load's kept: the jobs'
+        SSD scratch, scratch=ssd, img-speed F9, and failed runs' kept state), as run.py's
+        StopEngine.feed_host does."""
         why = self.holds.feed("stic", host, swap_out_bytes) if self.holds is not None else None
         if why and not self.stop_starts:
             self.stop_starts = True
             self.stops.append(f"stop-starts: {why}")
             return "stop-starts"
-        if ours_bytes is not None and ours_bytes > self.write_max and not self.stop_starts:
+        if ours_bytes is None:
+            return "ok"
+        kb = min(kept, ours_bytes) if isinstance(kept, (int, float)) and kept > 0 else 0
+        counted = ours_bytes - kb
+        if counted > self.write_max and not self.stop_starts:
             self.stop_starts = True
-            self.stops.append(f"stop-starts: {host}: this run's jobs wrote {ours_bytes / 1e9:.2f} GB, "
+            note = (f" ({kb / 1e9:.2f} GB of it a failed run's kept state or a job's SSD scratch on /bkoscratch, "
+                    f"not counted; {counted / 1e9:.2f} GB counted)") if kb else ""
+            self.stops.append(f"stop-starts: {host}: this run's jobs wrote {ours_bytes / 1e9:.2f} GB{note}, "
                               f"over {self.write_max / 1e9:g} GB")
             return "stop-starts"
         return "ok"
@@ -266,11 +276,12 @@ HOST_LOAD = r'''
 _d = json.loads(_T2_DATA)
 _run, _lo = _d["run"], _d.get("lo")
 _jobs = read_jobs(_d.get("log") or DEFAULT_LOG) or []
-_ours = 0
+_ours = _kept = 0
 for _j in _jobs:
     _p = (_j.tag or "").split(":")
     if (_run in _p or _run + "-r2" in _p) and (_lo is None or (_j.t or 0) >= _lo):
         _ours += _j.physical_bytes()
+        _kept += _j.kept_bytes()   # a job's SSD scratch (scratch=ssd) and a failed run's kept state (keep=)
 _sw = None
 try:
     with open("/proc/vmstat") as _f:
@@ -288,7 +299,7 @@ try:
         _up = float(_f.read().split()[0])
 except (OSError, ValueError, IndexError):
     pass
-sys.stdout.write(json.dumps({"ours": _ours, "pswpout": _sw, "page": _os.sysconf("SC_PAGE_SIZE"),
+sys.stdout.write(json.dumps({"ours": _ours, "kept": _kept, "pswpout": _sw, "page": _os.sysconf("SC_PAGE_SIZE"),
                              "boot": _boot, "up_s": _up}) + "\n")
 '''
 
@@ -445,7 +456,9 @@ class Env:
         return r.rc == 0, r.errtext.strip()[-300:]
 
     def host_load(self, host, run, lo):
-        """{ours, pswpout, page, boot, up_s} on HOST (R22's inputs, and the host rule's look),
+        """{ours, kept, pswpout, page, boot, up_s} on HOST (R22's inputs, and the host rule's look;
+        kept: the part of ours the write rule leaves out, wear.Job.kept_bytes: the jobs' SSD
+        scratch, scratch=ssd, and failed runs' kept state, keep=),
         {"answer": False} when HOST didn't answer (the ssh failed or timed out), or None."""
         from . import hostrun, wear
         try:
@@ -1110,11 +1123,13 @@ class SticRun:
             sw = got.get("pswpout")
             base = self.swap0(h, sw) if isinstance(sw, int) else None
             swap = (sw - base) * int(got.get("page") or 4096) if isinstance(sw, int) and isinstance(base, int) else None
-            ours = got.get("ours")
+            ours, kept = got.get("ours"), got.get("kept")
+            kept = kept if isinstance(kept, (int, float)) and kept > 0 else 0
             with self.mu:
                 self.state.setdefault("host_load", {})[h] = {"swap_out_bytes": swap, "ours_bytes": ours,
-                                                             "t": utc_now()}
-            ans = feed(h, swap_out_bytes=swap, ours_bytes=ours)
+                                                             "kept_bytes": kept, "t": utc_now()}
+            # (kept only when there is some: a feed_host of an older signature takes the rest)
+            ans = feed(h, swap_out_bytes=swap, ours_bytes=ours, **({"kept": kept} if kept else {}))
             if ans and ans != "ok":
                 said = [s for s in (getattr(self.engine, "stops", None) or []) if s.startswith(ans)]
                 why = said[-1][len(ans):].lstrip(": ") if said else f"{h}: swap-out {swap}, ours {ours}"

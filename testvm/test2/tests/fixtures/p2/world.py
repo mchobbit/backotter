@@ -117,6 +117,13 @@ NEW_GUESTS.add("mageia10")
 PM["urpmi"] = "mageia10"
 PM_OF["mageia10"] = "urpmi"
 LINUX_PMS += ("urpmi",)
+# tinyhat64 (2026-12-08, docs/design/tinyhat.md TH7): SticTest2's, GuestTest2's (a probe) and a
+# HoltTest2 source, with its +bigger and +smaller cells.
+GUESTS.append("tinyhat64")
+UEFI.add("tinyhat64")
+PM["tinyhat"] = "tinyhat64"
+PM_OF["tinyhat64"] = "tinyhat"
+LINUX_PMS += ("tinyhat",)
 # debian13-hostile and debian13-4kn (2026-12-04, OtterGrind1 r4 C-GUESTS): HoltTest2 sources
 # only (HOLT_ONLY): no SticTest2 or GuestTest2 cell (vm-mount's 4Kn and PARTLABEL handling is
 # HoltTest2's).

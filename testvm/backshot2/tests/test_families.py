@@ -287,7 +287,10 @@ class TestSmoke(unittest.TestCase):
 
     def test_every_linux_dump(self):
         from bs2lib import generate as G
-        for g in K.linux_guests():
+        # tinyhat64's TINYHAT (vda2, XFS) is 97 % full by design (docs/design/tinyhat.md), so the
+        # rules' 1.1 x used + metadata margin refuses even the source's own size: no BackShot2
+        # lane for Tiny Hat yet (bs2lib/sources.py EXCLUDE)
+        for g in (g for g in K.linux_guests() if g != "tinyhat64"):
             d = K.dump(g)
             h = F.hooks(g, d)
             cs = K.cases(g)

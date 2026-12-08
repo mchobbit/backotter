@@ -1084,6 +1084,21 @@ with 133 of its 138, copland, cage and czerny with 127 of their 132, choubox
 with 105 of its 109, the Mac with the git e-mail, 0 findings (its plans
 scanned on the Mac too); the same sha256 from both
 builds (src.json `7fcf313e...`, the row's index.tsv `806c3dab...`).
+So did tinyhat64 (2026-12-08; Tiny Hat 1.0.9, docs/design/tinyhat.md TH7),
+collected from HoltTest1 run `th9reg` on chopin (PASS, bko-holt 0.2.6, the
+image the same as the run recorded) and built twice from a private directory
+on chopin (/bkoscratch/th7-raw, the holt build in its RAM disk): chopin with
+133 of its 138 strings and the raw dump's identifiers, cinqcent with 133 of
+its 138, copland, cage and czerny with 127 of their 132, choubox with 106 of
+its 110, the Mac with the git e-mail, 0 findings; the same sha256 from both
+builds (src.json `580d5c5e...`, index.tsv `944a831b...`).  Its `fill_plan`
+differs (the MBR code's filler, 440 bytes, is no GRUB boot code, which load's
+Tiny Hat arm checks).  Its golden plan has `+bigger` (1 GiB, as every
+`+bigger` here; HoltTest1's cell c is 4 GiB) and no `+smaller` plan
+(golden_plans.rs has none; the plan.json is `bko-holt load --json`'s).  The
+`/ mounted` invariant (holt/tests/common/invariants.rs) knows Tiny Hat: no
+`/` of its own, THDATA at /persist, TINYHAT at /run/tinyhat/boot, the ESP at
+/run/tinyhat/esp.
 
 ## The golden plans
 

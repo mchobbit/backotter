@@ -889,14 +889,20 @@ registered (see "Left").
 - Counts: 97 sources, 103 guests (`plan.check_classes`, README, tests).
 - stic was registered already (TH5; check.sh reserves 3 4).
 
-**Left:** the corpus `holt/tests/corpus/tinyhat64` (a live dump of the guest
-and its blessed golden plan: needs a farm host and `bko-holt dump` on the
-running guest, so not made here; until it exists a plan-visible holt change
-carries tinyhat64's cells (no golden plan of its own to show a change), and any
-other holt code change still makes them due; tinyhat32's
-registration (offline-only, needs the squashfs-tools deb in the rescuer,
-no 1All cell in the user's definition yet); the TH6 re-bless of 6 other
-guests' golden plans needs their HoltTest2 cells rerun (OtterGrind1's cycle).
+- **Corpus** `holt/tests/corpus/tinyhat64` (`src.json`, `plan.txt`,
+  `plan.json`, `plan+bigger.txt`; `index.tsv`, `variants.txt`): the dump of
+  HoltTest1 run `th9reg` (chopin, PASS), built twice with the same sha256s,
+  leakscan 0 findings on all six hosts and the Mac, blessed on chopin
+  (125 plans of 109 dumps, only the two new ones differ, no invariant
+  broken). `holt/tests/common/invariants.rs`: the `/ mounted` invariant
+  accepts Tiny Hat's three mounts (THDATA, TINYHAT, the ESP) as it does
+  Ubuntu Core's four. No `+smaller` golden (golden_plans.rs has none).
+
+**Left:** tinyhat32's registration (offline-only, needs the squashfs-tools deb
+in the rescuer, no 1All cell in the user's definition yet; not plainly in
+scope); the estimates are guesses until a timed run; the six guests whose
+golden plans TH6 re-blessed owe a HoltTest2 rerun (OtterGrind1's cycle);
+no HoltTest2 or GuestTest2 run of tinyhat64 yet.
 
 ## What TH8 did
 

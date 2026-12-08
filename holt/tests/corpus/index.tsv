@@ -85,6 +85,7 @@ sculpt2610	chopin	t2h-20261203T1152-78be	PASS	2026-12-03T12:04:12Z	2026-12-03T12
 slackware15	chopin	s4	dump	-	2026-11-15T02:56:02Z	0.2.6	-	same	7	ok:7:146	0	0	0	same	ok:6	-
 slackware15-uefi	chopin	s4	dump	-	2026-11-15T02:56:50Z	0.2.6	-	same	15	ok:15:140	0	0	0	same	ok:14	-
 solus49	chopin	s3	dump	-	2026-11-14T17:41:34Z	0.2.6	-	same	13	ok:13:107	0	0	0	same	ok:13	-
+tinyhat64	chopin	th9reg	PASS	2026-12-07T08:25:10Z	2026-12-07T08:22:54Z	0.2.6	-	same	11	ok:11:115	0	1	440	differs:8:problem:header+trailer	ok:11	boot.tinyhat.boot_areas.mbr_code_b64=440/29882981
 truenas25	chopin	t3	dump	-	2026-11-14T15:01:15Z	0.2.6	-	same	13	ok:13:362	0	0	0	same	ok:13	-
 tumbleweed	chopin	r4all	PASS	2026-11-08T02:22:00Z	2026-11-08T02:19:01Z	0.2.4	e19ee806417344236417ede6dd162d6ef9212a49b424c2b3eb455cee044db5aa	changed	18	ok:18:132	0	0	0	same	ok:18	-
 ubuntu24	cinqcent	r4all	PASS	2026-11-08T02:27:22Z	2026-11-08T02:23:40Z	0.2.4	772a51240b7581a2442849ac0c9bb74e0b25b90aee5dd4be60a27f48fb4ac1aa	changed	11	ok:11:92	0	0	0	same	ok:11	-

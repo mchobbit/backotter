@@ -434,6 +434,17 @@ pub(crate) fn root_mounted_by(dump: &Value, sec: &Sections<'_>) -> Result<&'stat
     {
         return Ok("snapcore");
     }
+    // Tiny Hat has no / of its own either (docs/design/tinyhat.md): its
+    // root is an overlay of TINYHAT's squashfs and THDATA's upper, made at
+    // boot, so the restored tree is THDATA at /persist, TINYHAT at
+    // /run/tinyhat/boot and the ESP at /run/tinyhat/esp.
+    if dump.at(&["boot", "tinyhat"]).is_some()
+        && ["persist", "run/tinyhat/boot", "run/tinyhat/esp"]
+            .iter()
+            .all(|r| mount.iter().any(|s| mounts_at(s, &format!("{TARGET}/{r}"))))
+    {
+        return Ok("tinyhat");
+    }
     // zfs mount of the / dataset, in a pool under -R TARGET.
     let ds = datasets(dump);
     let assemble = sec.steps("assemble");

@@ -448,12 +448,83 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - Coverage exception decided here (reversible): ABRoot's other root is
   listed in `unmounted`, like another boot environment, not refused.
 
+## S2 results (2026-12-08)
+
+**Runner:** S1's `stacks-spike.py`, image dev.20261207.3bf42c7, with
+`--holt` a static linux-amd64 build of this head (holt-warm's tree on
+cinqcent, Rust 1.94.1, `+crt-static`) and `stacks-spike/source.sh`
+(73725279), which does only `bko-holt source open --disk SERIAL...
+--key-file NAME=FILE... --json`, `bko-holt dump --only-disk` in a chroot
+of the opened root, and `bko-holt source close --json`; then it checks no
+state file, md, dm, pool or mount is left and every disk is read-write
+again.  Strict coverage first; when `uncovered` is the only refusal, the
+open is run again with `--allow-uncovered`.  Hosts by pick-host:
+cinqcent, chopin.  First pass with f676ca61+dcad6125's build; five bugs
+found, fixed in d02bf24b, and the affected guests run again with its build
+(sha256 a2a9b2aa...).
+
+**Every guest held:** every attached disk hashed the same, clean poweroff,
+nothing left open after close or after a refused open.
+
+| Guest | Run | Same | Open | What the document says |
+|---|---|---|---|---|
+| ubuntu26-luks | whole | yes | ok | luks, vg; reopened under crypttab's name |
+| alpine324-luks | whole | yes | ok | luks (luks-keyfile), vg |
+| debian13-hostile | whole | yes | ok (2nd) | LUKS1 `vda2_crypt`; /data by `PARTLABEL=data,\040"x"` (1st: fstab_device_missing, bug) |
+| rocky10-lvm | whole | yes | ok | vg; XFS `ro,norecovery` |
+| alpine324-lvm | whole | yes | ok | vg; swap listed |
+| vanilla3 | whole | yes | ok (2nd), allow-uncovered | thin by hand; root vos-b (btrfs), vos-a listed as ABRoot's other root; `init` LV uncovered (1st: two_roots, bug) |
+| fedora44 | whole | yes | ok | btrfs subvol root, /home; "/" in `mounts` (1st: missing, bug) |
+| leap16 | whole | yes | ok | btrfs `@/.snapshots/1/snapshot`, 10 subvolume mounts; `@` listed (D8) |
+| ubuntu26-raid | whole | yes | ok, allow-uncovered | md0 (mdadm.conf's name), vg; 3 ESP copies uncovered |
+| ubuntu26-raid | drop 1 | yes | ok, allow-uncovered | `degraded` md0 raid10 3 of 4, `missing` 1; note once (1st: twice, bug) |
+| rocky10-raid5 | whole | yes | ok | md boot + pv00, vg |
+| rocky10-raid5 | drop 0, drop 2 | yes | ok | both arrays in `degraded`, 2 of 3 |
+| rocky10-raid5 | drop 0+1 | yes | refused, as meant | `needs_force` (pv00, 1 of 3); boot listed degraded; everything closed |
+| ubuntu26-zfs | whole | yes | ok (2nd) | bpool, rpool; /home, /root, /srv, /usr/local, /var/* mounted (1st: all "inside another boot environment", bug) |
+| ubuntu26-zfsmirror | whole | yes | ok | md /boot, pool, keystore, zfs_key |
+| ubuntu26-zfsmirror | drop 1 | yes | ok | `degraded` md0 and rpool (DEGRADED, vdev UNAVAIL) |
+| void-zbm-enc | whole | yes | ok | zfs_key; `void-6.18` listed as another boot environment |
+| debian13-stack | whole | yes | ok | md 0/1, LUKS, vg; /boot/efi and /boot/efi2 |
+| debian13-stack | drop 0 | yes | ok | both md degraded; /boot/efi `missing` with the WARNING (D2 gap: listed, not refused) |
+| debian13-stack | drop 1 | yes | ok | both md degraded; /boot/efi2 `missing` (nofail) |
+
+**Bugs found and fixed (d02bf24b, each with a unit test):**
+- ZFS: Ubuntu's `rpool` and `rpool/USERDATA` (canmount=off, mountpoint /)
+  were taken for other boot environments, so the root's own /var, /srv,
+  /usr/local and the homes were left unmounted: a backup would have
+  missed them.  A canmount=off dataset or an ancestor of the root is no
+  boot environment; a dataset goes with its nearest one.
+- fstab `KEY="VALUE"`: only a pair of quotes is taken off (the GPT name
+  `data, "x"` lost its last quote); by-* link names decode udev's `\xNN`.
+- btrfs: unmounting our own top level dropped the root's "/" from
+  `mounts`.
+- ABRoot on btrfs (vanilla3's thin LVs): the candidates now carry the
+  filesystem label (was `two_roots`).
+- The second pass's notes replace the first's (degraded md noted twice).
+
+**Departures and harness notes:**
+- Two zfsmirror runs never booted: the run name (`--tag` repeating the
+  guest) made QMP's socket path longer than 108 bytes.  Use short tags;
+  the runner could cap the name.  Their saved copies were removed.
+- Strict coverage refuses stock ubuntu26-raid (three unmounted ESP copies)
+  and vanilla3 (`init`): S4's coverage exceptions, still to decide; the
+  rest of each run is with `--allow-uncovered`.
+- Not rerun on d02bf24b (paths unchanged): ubuntu26-luks, alpine324-luks,
+  rocky10-lvm, alpine324-lvm, rocky10-raid5 (4 runs).
+
+**S3 needs:** the dumps above come through the command now (layout.json
+per run in the logs); compare them with the running guests' dumps, with
+S1's "S3 must" list (running-system fields, the stick showing through,
+ZFS altroot in mountpoints, degraded members).  ubuntu26-zfs's dump now
+holds every dataset of the root, which S1's never had by this command.
+
 ## Steps
 
 | | What | Done when | est. |
 |---|---|---|---|
 | S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
-| S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **built 2026-12-08** (unit tests pass; the hash check in QEMU not run yet) | 2 d |
+| S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **done 2026-12-08**: every S1 guest held through the command (S2 results) | 2 d |
 | S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields | 1 d |
 | S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below | 1 d |
 | S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below | 1 d |

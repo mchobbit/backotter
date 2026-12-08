@@ -106,6 +106,10 @@ def r_nvram(d, o):
     _pop(d, "boot", "efi")
 
 
+def r_loader_evidence(d, o):
+    _pop(d, "boot", "loader", "evidence")
+
+
 def r_firmware_live(d, o):
     _pop(d, "firmware", "secure_boot")
     _pop(d, "firmware", "setup_mode")
@@ -347,6 +351,41 @@ def r_zfs_live(d, o):
                 x[k] = "~"
 
 
+def r_zfs_alloc(d, o):
+    zfs = _storage(d).get("zfs")
+    if not isinstance(zfs, dict) or not isinstance(zfs.get("tools"), dict):
+        return
+    op = {x.get("name"): x for x in ((_storage(o).get("zfs") or {}).get("tools") or {}).get("imported_pools", [])
+          or [] if isinstance(x, dict)}
+
+    def no_alloc(v):
+        if isinstance(v, dict):
+            v.pop("alloc_space", None)
+            for c in v.values():
+                no_alloc(c)
+        elif isinstance(v, list):
+            for c in v:
+                no_alloc(c)
+
+    for p in zfs["tools"].get("imported_pools", []) or []:
+        if not isinstance(p, dict):
+            continue
+        no_alloc(p.get("vdevs"))
+        other = op.get(p.get("name")) or {}
+        for src, dst in ((p, other), (p.get("properties"), other.get("properties"))):
+            if not isinstance(src, dict) or not isinstance(dst, dict):
+                continue
+            for k in ("allocated", "free"):
+                a, b = src.get(k), dst.get(k)
+                if isinstance(a, str) and a.isdigit():
+                    a = int(a)
+                if isinstance(b, str) and b.isdigit():
+                    b = int(b)
+                if isinstance(a, int) and isinstance(b, int) and \
+                        abs(a - b) <= max(USED_SLACK_BYTES, USED_SLACK_FRACTION * max(a, b)):
+                    src[k] = "~"
+
+
 def r_zone_alias(d, o):
     t = d.get("time")
     if isinstance(t, dict) and isinstance(t.get("zone"), str):
@@ -362,6 +401,10 @@ RULES = [
     ("nvram", r_nvram, "boot.efi: the firmware's NVRAM (BootCurrent, BootOrder, entries, shim's and "
      "the loader's runtime variables).  On a machine both dumps read the same NVRAM bar BootCurrent "
      "and the stick's own boot; in the rig each VM gets a fresh variable store"),
+    ("loader_evidence", r_loader_evidence, "boot.loader.evidence: the reasons given for the loader, "
+     "which on the running system name what its own boot left (BootCurrent, LoaderInfo, shim's MOK "
+     "variables) and offline what the disks hold (NVRAM's entries, the ESP's files); the loader's "
+     "name, package and via_shim are compared"),
     ("firmware_live", r_firmware_live, "firmware.secure_boot, setup_mode: the firmware's live state "
      "(the rig's stick VM runs OVMF without Secure Boot keys); firmware.mode is compared"),
     ("rig_machine", r_rig_machine, "host.dmi: the rig's QEMU machine and firmware build (a BIOS guest "
@@ -403,6 +446,11 @@ RULES = [
      "the pools' altroot, cachefile and readonly (the opener's import -R ... -o readonly=on; "
      "load's zpool create never takes them), datasets' available, and their used and "
      "referenced within 1% or 256 MiB (what the running system wrote while up)"),
+    ("zfs_alloc", r_zfs_alloc, "ZFS pools' allocated and free within 1% or 256 MiB, and the vdevs' "
+     "alloc_space: a read-only import loads no space maps, so it reports allocated 0 and no "
+     "alloc_space; the offline dump takes allocated from the root dataset's used (bko-holt "
+     "report/zfs.rs), which leaves out what only the pool counts.  load reads allocated for a "
+     "one-disk pool's fit only, alloc_space nowhere"),
     ("zone_alias", r_zone_alias, "time.zone UTC and Etc/UTC (and GMT's aliases): one zone in tzdata; "
      "ubuntu26-luks relinks /etc/localtime at boot"),
 ]

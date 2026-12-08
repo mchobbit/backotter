@@ -28,7 +28,8 @@ def running() -> dict:
         "boot": {"cmdline": {"raw": "root=/dev/mapper/rl-root ro"},
                  "efi": {"boot_current": "0001", "boot_order": ["0006", "0001"]},
                  "kernels": {"installed": [{"version": "6.12.0-1", "running": True}]},
-                 "loader": {"name": "grub", "via_shim": True}},
+                 "loader": {"name": "grub", "via_shim": True,
+                            "evidence": ["shim's MOK variables are set", "an ESP holds grubx64.efi"]}},
         "time": {"zone": "UTC", "measured_at": "2026-12-08T12:47:01Z"},
         "storage": {
             "disks": [{"name": "vda", "devno": "254:0", "read_only": False, "links": ["/dev/disk/by-diskseq/9"],
@@ -57,7 +58,8 @@ def running() -> dict:
             "fstab": [{"spec": "/dev/mapper/rl-root", "file": "/", "type": "xfs", "options": "defaults",
                        "resolves_to": "dm-0"}],
             "zfs": {"pools_from_labels": [{"name": "tank", "txg": 588}],
-                    "tools": {"imported_pools": [{"name": "tank", "allocated": 100,
+                    "tools": {"imported_pools": [{"name": "tank", "allocated": 2 << 30, "free": 8 << 30,
+                                                  "vdevs": {"vdevs": {"tank": {"alloc_space": 2 << 30}}},
                                                   "properties": {"altroot": "-", "cachefile": "-", "readonly": "off"},
                                                   "local_properties": {}}],
                               "datasets": [{"name": "tank/data", "used": 5 << 30, "available": 9 << 30,
@@ -77,6 +79,7 @@ def offline_from(r: dict) -> dict:
     o["boot"]["cmdline"] = {"raw": "BOOT_IMAGE=/casper/vmlinuz hostname=backotter"}
     o["boot"]["efi"] = {"boot_current": "0001", "boot_order": ["0001"]}
     o["boot"]["kernels"]["installed"][0]["running"] = False
+    o["boot"]["loader"]["evidence"] = ["an ESP holds grubx64.efi", "shim (EFI/rocky/shimx64.efi) is beside it"]
     o["time"].update(zone="Etc/UTC", measured_at="2026-12-08T12:48:00Z")
     s = o["storage"]
     s["disks"][0].update(devno="253:0", read_only=True, links=["/dev/disk/by-diskseq/3", "/dev/disk/by-id/x"])
@@ -106,6 +109,8 @@ def offline_from(r: dict) -> dict:
     s["zfs"]["pools_from_labels"][0]["txg"] = 489
     pool = s["zfs"]["tools"]["imported_pools"][0]
     pool["properties"].update(altroot="/mnt/bko-src", cachefile="none", readonly="on")
+    pool.update(allocated=(2 << 30) - (12 << 20), free=(8 << 30) + (12 << 20))
+    pool["vdevs"]["vdevs"]["tank"].pop("alloc_space")
     pool["local_properties"].update(altroot="/mnt/bko-src", cachefile="none")
     s["zfs"]["tools"]["datasets"][0].update(used=(5 << 30) - (1 << 20), available=10 << 30)
     return o
@@ -117,9 +122,9 @@ class Normalizer(unittest.TestCase):
         out = dd.compare(r, offline_from(r))
         self.assertEqual(out["differences"], [])
         applied = {n["rule"] for n in out["normalized"] if n["applied"]}
-        for rule in ("run_time", "kernel", "cmdline", "nvram", "firmware_live", "rig_machine",
+        for rule in ("run_time", "kernel", "cmdline", "nvram", "loader_evidence", "firmware_live", "rig_machine",
                      "runtime_devices", "swaps", "read_only", "mount_state", "fs_live", "udev_links",
-                     "kernel_names", "devno", "dm_discard", "zfs_live", "zone_alias"):
+                     "kernel_names", "devno", "dm_discard", "zfs_live", "zfs_alloc", "zone_alias"):
             self.assertIn(rule, applied)
 
     def test_every_rule_has_a_reason(self):
@@ -149,7 +154,7 @@ class Normalizer(unittest.TestCase):
         # The altroot in a mountpoint, a read-only import's allocated 0: kept.
         self.assertEqual(paths["storage.zfs.tools.datasets[name=tank/data].mountpoint"],
                          ("/data", "/mnt/bko-src/data"))
-        self.assertEqual(paths["storage.zfs.tools.imported_pools[name=tank].allocated"], (100, 0))
+        self.assertEqual(paths["storage.zfs.tools.imported_pools[name=tank].allocated"], (2 << 30, 0))
         self.assertEqual(len(paths), 8, paths)
 
     def test_used_bytes_beyond_the_slack_stay(self):

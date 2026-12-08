@@ -71,7 +71,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   haiku6*, freebsd15-builder, iso and old alone.
 - Only Chopin talks to Bigfoot (the image store). Never run guests from Bigfoot,
   never put a farm cache there, never touch its pools or the vm-store master.
-  A controller machine needs no access to Bigfoot.
+  A controller machine needs no access to Bigfoot. Exception (user, 2026-12-08):
+  Bigfoot itself may be the second controller (`linux-og`). As a controller it
+  only drives the farm over ssh; the rules above still hold for it.
 - Choubox also holds the user's own projects; never touch anything of theirs.
 - Never attach images with raw `qemu-nbd`: take `/run/lock/backotter-nbd.lock`
   or use `vm-mount`. One compare.py at a time. Wrap ssh to a slirp guest in
@@ -107,6 +109,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - A controller is the machine whose t2 drives the farm. t2's locks and run dirs
   (`~/backotter-work/test2/runs`) are local to it, so two controllers cannot see
   each other's runs.
+- Controllers so far: the user's Mac (`mac-main`, commits on main) and Bigfoot
+  (`linux-og`, user m, works on `og1/<YYYYMMDD>` branches).
 - Only one OtterGrind1, or any other farm-wide run (BkoTest2All, SweepTest2,
   HoltTest2All, a `t2 batch`, a sync-hosts round), at a time, on either
   machine, scheduled tasks included. The farm claim enforces it:

@@ -130,10 +130,10 @@ class Collect(unittest.TestCase):
     def p(self, h, *rest):
         return os.path.join(self.t, "hosts", h, *rest)
 
-    def record(self, h, run, guest, result="PASS", age_s=0):
+    def record(self, h, run, guest, result="PASS", age_s=0, notes=""):
         k = self.p(h, "R", run, guest)
         wr(os.path.join(k, "dumps", "src.json"), json.dumps(dict(DUMP, run=run, host=h)))
-        wr(os.path.join(k, "report.txt"), "== backup\nRESULT: %s\n" % result)
+        wr(os.path.join(k, "report.txt"), notes + "== backup\nRESULT: %s\n" % result)
         t = time.time() - 1000 + age_s
         for n in ("report.txt", "dumps/src.json"):
             os.utime(os.path.join(k, n), (t, t))
@@ -179,6 +179,23 @@ class Collect(unittest.TestCase):
         # The inventory runs on every host with records, not on cage.
         inv = [l for l in log.splitlines() if "python3 -I -" in l]
         self.assertEqual(sorted(l.split()[1] for l in inv), sorted(f"m@{h}.local" for h in self.amd64 if h not in ("chopin", "cage")))
+
+    def test_ht_be_mode_run_is_never_chosen(self):
+        """A by-hand HT_BE_MODE run (ht1-illumos-be.sh), newer than a plain one, is passed over,
+        as PASS and as FAIL-after-source alike."""
+        note = "note: HT_BE_MODE=%s: be1 activated on the source, and not rebooted into\n"
+        self.record("copland", "r1", "g1", age_s=10)
+        self.record("chopin", "fo3-pending", "g1", age_s=900, notes=note % "pending")
+        self.record("chopin", "r1", "g2", age_s=10)
+        self.record("copland", "r2", "g3", age_s=10, result="FAIL")
+        self.record("chopin", "fo3-pending-bare", "g3", age_s=900, result="FAIL", notes=note % "pending-bare")
+        out = self.p("chopin", "out")
+        r = self.run_it("--out", out, "--hosts", "chopin,copland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pv = self.prov(out)
+        self.assertEqual((pv["g1"]["host"], pv["g1"]["run"], pv["g1"]["result"]), ("copland", "r1", "PASS"))
+        self.assertEqual((pv["g3"]["host"], pv["g3"]["run"], pv["g3"]["result"]), ("copland", "r2", "FAIL-after-source"))
+        self.assertNotIn("fo3-", rd(os.path.join(out, "provenance.tsv")))
 
     def test_non_default_host_is_not_asked(self):
         self.standard()

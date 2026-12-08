@@ -554,7 +554,8 @@ services the source has in it, and `judge.py bes` must agree.  With
 `HT_BE_MODE=pending-bare` the backup is made without the BEs' mounts: the
 restored disk must boot the BE that was booted, and load must have warned that
 the other came back empty.  Both replace the checks that compare with the
-booted source's dump.  The two runs FO3 wants of them:
+booted source's dump.  HoltTest2's corpus (testvm/test2/h1/collect-dumps.sh)
+never takes such a run's dump.  The two runs FO3 wants of them:
 
     cd ~/backotter-work && for m in pending pending-bare; do
       HT_BE_MODE=$m ./cmp-run.sh --reserve 11 4 sudo -E testvm/holttest1d/ht1.sh oi2610 fo3-$m

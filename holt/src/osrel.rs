@@ -153,7 +153,12 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// (Debian sid) runs `ABRoot` v2 (`crate::abroot)`: two roots on LVM thin LVs
 /// and an init LV with their kernels, all restored as they were, with no
 /// initramfs, grub-install or update-grub (docs/design/vanillaos.md); its
-/// test is `vanilla3` in `HoltTest1Obscure`.  Ubuntu Core 24 (all-snap, its
+/// test is `vanilla3` in `HoltTest1Obscure`.  `SteamOS` 3 (Arch underneath,
+/// `ID_LIKE=arch`) keeps two A/B slots on eight GPT partitions found by
+/// partlabel (`crate::steamos`), all restored as they were, every PARTUUID
+/// and fsid kept, with no mkinitcpio, grub-install or steamcl-install
+/// (docs/design/steamos.md); its test is to be `steamos3` in
+/// `HoltTest1Obscure`, not yet run.  Ubuntu Core 24 (all-snap, its
 /// `/` the core24 base snap) is the files on the pc gadget's four
 /// partitions (`crate::snapcore`), restored as they were with every LUKS2
 /// header kept (`crate::luksheader`), and nothing regenerated

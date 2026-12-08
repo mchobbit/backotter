@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "holt/layout",
+ "budget_slot_min": 60,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "invariant",
+  "path_prefix": "quoting"
+ },
+ "local_test": "plants::s1_shell_quote",
+ "local_expect": "quoting"
+}

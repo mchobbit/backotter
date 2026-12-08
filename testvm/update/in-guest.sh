@@ -621,7 +621,11 @@ fi
 # snapcore: restart pending ID" and stop: vm-update reboots the guest
 # itself, waits across whatever reboots more the change takes until snapd
 # has no change in progress, and holds the auto-refreshes again
-# (snapcore_settle there).  The auto-refreshes stay held all along
+# (snapcore_settle there).  The scheduled shutdown is looked for first, and
+# every snap call in the wait is bounded (timeout 20): snapd, the reboot
+# scheduled, stops, and a snap call made then never returns (snapd.socket
+# takes the connection, no snapd answers) until the reboot drops the SSH
+# (uc24, t2v-20261208T1625-150b).  The auto-refreshes stay held all along
 # (make-ubuntu-core.sh held them: one of snapd's own would race this one,
 # or change a guest between updates); `snap refresh --hold` with no names
 # holds them all for good, and a refresh asked for still runs.  Root's:
@@ -629,10 +633,10 @@ fi
 # t2-section: prologue
 if [ "$(uname)" = Linux ] && [ -f /var/lib/snapd/modeenv ] && grep -qs '^ID=ubuntu-core$' /etc/os-release && has snap; then
     # t2-section: Linux.snapcore
-    busy() { snap changes 2>/dev/null | awk 'NR > 1 && $2 ~ /^(Do|Doing|Undo|Undoing|Wait|Hold)$/ { printf "%s:%s ", $1, $2 }'; }
+    busy() { timeout 20 snap changes 2>/dev/null | awk 'NR > 1 && $2 ~ /^(Do|Doing|Undo|Undoing|Wait|Hold)$/ { printf "%s:%s ", $1, $2 }'; }
     restart_due() { [ -e /run/systemd/shutdown/scheduled ]; }
     pending() {  # CHANGE: stop here, for vm-update's reboot
-        snap refresh --hold >/dev/null 2>&1 || true
+        timeout 20 snap refresh --hold >/dev/null 2>&1 || true
         say "snapcore: restart pending $1"
         exit 0
     }
@@ -673,13 +677,13 @@ if [ "$(uname)" = Linux ] && [ -f /var/lib/snapd/modeenv ] && grep -qs '^ID=ubun
     say "snapcore: refresh change $id"
     t0=$(date +%s)
     while :; do
-        st=$(snap changes 2>/dev/null | awk -v id="$id" '$1 == id { print $2 }')
+        if restart_due; then pending "$id"; fi
+        st=$(timeout 20 snap changes 2>/dev/null | awk -v id="$id" '$1 == id { print $2 }')
         case $st in
         Done) break ;;
         Error | Undone | Abort) snap tasks "$id" 2>&1 | tail -n 20; say "the refresh (change $id) ended $st"; exit 1 ;;
         Wait) pending "$id" ;;
         esac
-        if restart_due; then pending "$id"; fi
         [ $(($(date +%s) - t0)) -lt 7200 ] || { snap tasks "$id" 2>&1 | tail -n 20; say "the refresh (change $id) is still ${st:-unlisted} after 2 h"; exit 1; }
         sleep 10
     done

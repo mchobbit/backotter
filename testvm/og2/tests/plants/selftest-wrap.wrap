@@ -1,0 +1,8 @@
+#!/bin/sh
+# OG2-PLANT: og2's self-test wrapper plant (docs/design/ottergrind2.md §10).  og2 prove copies it
+# to JOB/plant/selftest-wrap.wrap with the real tool's absolute path in place of the slot below,
+# so nothing is looked up in PATH (it works under `sudo -n sh -c`).  It runs the real tool, then
+# does the planted wrong thing: the last argument's mtime set to second 1 of the epoch.
+@OG2_REAL@ "$@" || exit $?
+for last in "$@"; do :; done
+touch -m -d @1 "$last"

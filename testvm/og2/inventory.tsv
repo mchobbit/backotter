@@ -1,0 +1,162 @@
+# OtterGrind2's parser inventory (docs/design/ottergrind2.md §4.1): every function the grep
+# `fn (parse|decode|unpack|read_|from_json|scan_|scrub_)` finds in holt/src and rescue/src (test code
+# left out), and what grinds it: a target (testvm/og2/targets/src/registry.rs), d9, or a waiver.
+# Checked by og2-targets' test the_inventory_holds and `og2-replay inventory` (a new parser fails it).
+# Parsers the grep does not name are in the targets too (rescue's bip39, keyboard, repo, stick; holt's
+# luksfetch, luksheader, snaplayout): see each target's doc.
+# FILE	FN	MAP	NOTE
+holt/src/abroot.rs	parse_abroot_cfg	text	
+holt/src/abroot.rs	parse_master	text	
+holt/src/arch.rs	parse	text	
+holt/src/blockdev.rs	parse_udev	text	
+holt/src/blockdev.rs	read_dev	waiver	reads sysfs and udev files through Sys; the udev text goes to parse_udev (text)
+holt/src/boot.rs	parse_flat_yaml	text	
+holt/src/boot.rs	parse_grub_cfg	text	
+holt/src/boot.rs	parse_grubenv	text	
+holt/src/boot.rs	parse_shell_assignments	text	
+holt/src/boot.rs	read_unmounted_esp	fatfs	reads an unmounted ESP through fatfs::Volume
+holt/src/boot/packages.rs	parse_apk_installed	text	
+holt/src/boot/packages.rs	parse_debconf	text	
+holt/src/boot/packages.rs	parse_dpkg_status	text	
+holt/src/boot/packages.rs	parse_xbps_pkgdb	text	
+holt/src/boot/slackware.rs	parse	text	
+holt/src/bugreport.rs	parse_args	waiver	a command line's arguments, not untrusted bytes
+holt/src/bugreport.rs	read_any	waiver	a bounded file reader; its text goes to the dump/redact parsers
+holt/src/bytes.rs	read_at	probe	the ByteSource readers: MemSource/FileSource/OffsetSource (probe's Mem/File differential; D9)
+holt/src/bytes.rs	read_bounded	waiver	a bounded file reader; no parsing
+holt/src/bytes.rs	read_exact_at	probe	ByteSource's read_exact_at over read_at
+holt/src/bytes.rs	read_tail	waiver	a bounded file reader; no parsing
+holt/src/bytes.rs	read_to_string_bounded	waiver	a bounded file reader; no parsing
+holt/src/efi.rs	parse_device_paths	efi	
+holt/src/efi.rs	parse_load_option	efi	
+holt/src/fatfs.rs	read_chain	fatfs	
+holt/src/fatfs.rs	read_dir	fatfs	
+holt/src/fatfs.rs	read_file	fatfs	
+holt/src/json.rs	parse	json	
+holt/src/keyboard.rs	read_off	text	GVariant offsets of dconf's database (text arm keyboard::dconf+cosmic*, overlay shim)
+holt/src/load/atimesback.rs	parse_record	atimes	
+holt/src/load/atimesback.rs	parse_time	atimes	
+holt/src/load/codes.rs	from_json	jsonin	arm 4: Problem/Note::from_json, round trip
+holt/src/load/codes.rs	parse	jsonin	a code's name, through from_json (arm 4)
+holt/src/load/commands.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
+holt/src/load/efidedupe.rs	parse_verbose	text	
+holt/src/load/fatset.rs	parse	text	
+holt/src/load/fatset.rs	parse_id	text	
+holt/src/load/fatset.rs	parse_oem	text	
+holt/src/load/fit.rs	read_lvs	layout	a VG's LVs from the dump's JSON while load fits
+holt/src/load/layout.rs	from_json	layout	the dump load reads (load::run)
+holt/src/load/luks1digest.rs	read_key	waiver	reads a key file of at most 1024 bytes; no parsing
+holt/src/load/mod.rs	parse	waiver	a --stage name from the command line
+holt/src/load/mod.rs	parse_args	waiver	load's command line
+holt/src/load/rawlist.rs	parse	text	the archiver's ls output (text arm load::rawlist*, overlay shim)
+holt/src/load/rewrite.rs	read_confined	waiver	reads a restored file inside the target during a writing run; no parsing here
+holt/src/load/rewrite.rs	read_dir	waiver	a directory listing during a writing run
+holt/src/load/status.rs	read_path	waiver	a device path through Sys (sysfs); no parsing
+holt/src/load/target.rs	parse_zpool_status	text	
+holt/src/load/zfsmount.rs	parse_args	waiver	a command line's arguments
+holt/src/luksfetch.rs	read_capped	waiver	the archiver's pipe, capped; its bytes go to check_bytes (luksfetch)
+holt/src/lzma.rs	decode	lzma	
+holt/src/mounts.rs	parse_crypttab	text	
+holt/src/mounts.rs	parse_fstab	text	
+holt/src/mounts.rs	parse_mdadm_conf	text	
+holt/src/mounts.rs	parse_mountinfo	text	
+holt/src/mounts.rs	parse_swaps	text	
+holt/src/osrel.rs	parse	text	
+holt/src/ostree.rs	parse_deployment	text	
+holt/src/ostree.rs	parse_ini	text	
+holt/src/other/bsdlabel.rs	parse	text	
+holt/src/other/bsdlabel.rs	parse_mount_line	text	
+holt/src/other/dfly.rs	parse_diskinfo	text	
+holt/src/other/dfly.rs	parse_disklabel64	text	
+holt/src/other/freebsd.rs	parse_tunefs_p	text	
+holt/src/other/freebsd.rs	read_named	waiver	opens named disks through Sys; their bytes go to parttable and probe
+holt/src/other/geli.rs	parse_conf	text	
+holt/src/other/geli.rs	parse_list	text	
+holt/src/other/haiku.rs	parse_df	text	
+holt/src/other/haiku.rs	parse_df_volume	text	
+holt/src/other/illumos.rs	parse_diskinfo	text	
+holt/src/other/illumos.rs	parse_iostat_en	text	
+holt/src/other/illumos.rs	parse_mnttab	text	
+holt/src/other/labelled.rs	parse_wedges	text	
+holt/src/other/mod.rs	parse_diskinfo_v	text	
+holt/src/other/mod.rs	read_disk	parttable	read_table on a BSD's disk, then probe_all per partition (probe)
+holt/src/other/softraid.rs	parse_bioctl	text	
+holt/src/parttable.rs	parse_header	parttable	
+holt/src/parttable.rs	parse_mbr	parttable	
+holt/src/parttable.rs	read_entries	parttable	
+holt/src/parttable.rs	read_gpt	parttable	
+holt/src/parttable.rs	read_mbr	parttable	
+holt/src/parttable.rs	read_table	parttable	
+holt/src/probe/geli.rs	decode	geli	
+holt/src/probe/geli.rs	from_json	geli	
+holt/src/probe/lvm.rs	parse_config	lvmtext	
+holt/src/probe/lvm.rs	read_metadata	probe	an LVM PV's metadata area (probe_all; D9)
+holt/src/probe/zfs.rs	unpack	nvlist	
+holt/src/qubes.rs	parse_all_status	text	dmsetup status (text arm qubes::parse_all_status*, overlay shim)
+holt/src/qubes.rs	parse_pool_status	text	
+holt/src/qubes.rs	parse_thin_status	text	
+holt/src/qubes.rs	parse_xml	text	
+holt/src/recovery.rs	decode	secrets	words to entropy, under recovery::check (arms 2, 3)
+holt/src/redact/scrub.rs	scrub_passwords	secrets	
+holt/src/redact/scrub.rs	scrub_passwords_as	secrets	under scrub_passwords (arm 0)
+holt/src/redact/scrub.rs	scrub_recovery_keys	secrets	
+holt/src/report/btrfs.rs	parse_btrfs_qgroups	text	
+holt/src/report/btrfs.rs	parse_btrfs_subvol_line	text	
+holt/src/report/zfs.rs	parse_zfs_get	text	
+holt/src/report/zfs.rs	parse_zpool_status_text	text	
+holt/src/rolog.rs	parse_args	waiver	a command line's arguments
+holt/src/rolog.rs	parse_dump_super	text	
+holt/src/rolog.rs	parse_dumpe2fs	text	
+holt/src/snapcore.rs	parse	text	
+holt/src/snapcore.rs	parse_grubenv	grubenv	
+holt/src/snapcore.rs	parse_model	text	
+holt/src/steamos.rs	parse_compsize	text	
+holt/src/steamos.rs	parse_conf	text	
+holt/src/steamos.rs	parse_grub_cfg	text	
+holt/src/steamos.rs	parse_partsets	text	
+holt/src/steamos.rs	read_slot	waiver	reads a slot's files through Sys; their text goes to the steamos parsers (text)
+holt/src/stick.rs	parse_marker	jsonin	arm 0
+holt/src/stick.rs	read_config	waiver	stick's reader over its FAT store: the FAT to fatfs, the JSON to json and jsonin
+holt/src/stick.rs	read_dir	waiver	stick's Store trait over fatfs (fatfs) or a directory
+holt/src/stick.rs	read_file	waiver	stick's Store trait over fatfs (fatfs) or a directory
+holt/src/stick.rs	read_ram_copy	waiver	reads the stick's RAM copy through Sys; its JSON to json and jsonin
+holt/src/stick.rs	read_stick	waiver	opens the stick through Sys; its FAT to fatfs
+holt/src/store.rs	parse_manifest	text	
+holt/src/store.rs	parse_sexps	text	
+holt/src/sys.rs	parse_df_pk	text	df -Pk output (text arm sys::parse_df_pk*, overlay shim)
+holt/src/sys.rs	read_bytes	waiver	FFI-bound: Sys's file reader (sysroot or the host)
+holt/src/sys.rs	read_trim	waiver	FFI-bound: Sys's file reader
+holt/src/sys.rs	read_u64	waiver	FFI-bound: Sys's file reader, one number
+holt/src/sys.rs	read_user_file	waiver	FFI-bound: Sys's bounded reader of a user's file
+holt/src/sysupdate.rs	parse	text	
+holt/src/sysupdate.rs	parse_ini	text	
+holt/src/sysupdate.rs	read_addon	waiver	reads an add-on through Sys; its PE head to the UKI parsers
+holt/src/sysupdate.rs	read_transfers	waiver	reads *.transfer files through Sys; their text to Transfer::parse (text)
+holt/src/sysupdate.rs	read_uki_file	waiver	reads a UKI through Sys; its PE head to the UKI parsers
+holt/src/tinyhat.rs	parse_arch_cfg	text	
+holt/src/tinyhat.rs	parse_squashfs_super	squashfs	
+holt/src/tinyhat.rs	read_boot	waiver	reads the boot files through Sys; their text to the tinyhat parsers (text)
+holt/src/tinyhat.rs	read_super	waiver	reads a squashfs head through Sys; parsed by parse_squashfs_super (squashfs)
+holt/src/transactional.rs	parse_state	text	
+holt/src/tz.rs	parse	text	
+holt/src/tz.rs	parse_utc	text	
+holt/src/xfslog.rs	parse_args	waiver	a command line's arguments
+holt/src/xfslog.rs	parse_logprint	text	
+holt/src/zfsbootmenu.rs	read_at	waiver	a positioned file read; the PE head goes to pe_sections (text, zfsbootmenu*)
+holt/src/zfsbootmenu.rs	read_uki	waiver	reads a UKI through Sys; its PE head to pe_sections (text, zfsbootmenu*)
+rescue/src/app/plan.rs	read_plan	plan_stick	
+rescue/src/app/plan.rs	read_status	plan_stick	
+rescue/src/app/restore.rs	read_lock	repo_restore	
+rescue/src/app/restore.rs	scan_tail	repo_restore	
+rescue/src/app/sys.rs	read_capped	waiver	a bounded file reader; its bytes to the plan, status and events parsers
+rescue/src/app/sys.rs	read_tail	waiver	a file's tail; its bytes to scan_tail (repo_restore)
+rescue/src/app/time.rs	parse	time	
+rescue/src/app/time.rs	parse_rfc3339	time	
+rescue/src/demo.rs	read_events	waiver	--demo's own terminal events, through term::event (FFI-bound)
+rescue/src/main.rs	parse	waiver	bko-rescue's command line
+rescue/src/plain.rs	read_byte	waiver	FFI-bound: fd 0 a byte at a time (term/ffi.rs); the bytes go to read_line (text_secrets)
+rescue/src/plain.rs	read_line	text_secrets	arm 3: plain mode over a byte script
+rescue/src/plain.rs	read_polled	waiver	FFI-bound: poll(2) on fd 0
+rescue/src/plain.rs	read_secret	text_secrets	arm 3: a password dialog over a byte script
+rescue/src/term/out.rs	parse	keys_term	
+rescue/src/term/profile.rs	parse_colour	keys_term	

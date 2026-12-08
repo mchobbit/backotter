@@ -1,0 +1,11 @@
+--- a/rescue/src/text.rs
++++ b/rescue/src/text.rs
+@@ -116,6 +116,8 @@
+                 break;
+             }
+             out.push(match c {
++                // OG2-PLANT: ESC passes through when ] follows it
++                '\u{1b}' if it.peek() == Some(&']') => '\u{1b}',
+                 '\t' => ' ',
+                 '\n' if newlines => '\n',
+                 c if allowed(c) => c,

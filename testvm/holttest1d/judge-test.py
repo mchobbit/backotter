@@ -2339,6 +2339,250 @@ class FsSolus(unittest.TestCase):
         self.assertNotIn("Solus", out)
 
 
+KDE_V1, KDE_V2 = "202601010254", "202601020254"
+ESP_ = "@system/boot"
+
+
+class FsKdeLinux(unittest.TestCase):
+    """judge.py fs --kdelinux over a KDE Linux restore (K7, docs/design/
+    kde-linux.md): the records are of the btrfs top level (@system, the
+    ESP at @system/boot, etc.mstack.v, the images), judged by the paths a
+    system root has.  Every loader, UKI, addon, image, /etc layer and
+    @system/etc must be the source's bytes; a UKI's counter rename and a
+    boot's own churn are allowed."""
+
+    @staticmethod
+    def tree():
+        t = {"@system": meta("dir"), ESP_: meta("dir"), f"{ESP_}/EFI": meta("dir"), f"{ESP_}/EFI/BOOT": meta("dir"),
+             f"{ESP_}/EFI/BOOT/BOOTX64.EFI": meta("file"), f"{ESP_}/EFI/systemd": meta("dir"),
+             f"{ESP_}/EFI/systemd/systemd-bootx64.efi": meta("file"), f"{ESP_}/EFI/Linux": meta("dir"),
+             f"{ESP_}/loader": meta("dir"), f"{ESP_}/loader/loader.conf": meta("file"), f"{ESP_}/loader/random-seed": meta("file"),
+             f"{ESP_}/loader/addons": meta("dir"), f"{ESP_}/loader/addons/bko-console.addon.efi": meta("file"),
+             f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi": meta("file"),
+             f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi": meta("file"),
+             f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi.extra.d": meta("dir"),
+             f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi.extra.d/bko.addon.efi": meta("file"),
+             "@system/etc": meta("dir"), "@system/etc/machine-id": meta("file", mode=0o444),
+             "@system/.etc.1767225600": meta("dir"), "@system/.etc.1767225600/hostname": meta("file"),
+             "@system/usr": meta("dir"), "@system/var": meta("dir"), "@system/var/log": meta("dir"),
+             "@system/var/lib": meta("dir"), "@system/var/lib/systemd": meta("dir"), "@system/var/lib/systemd/random-seed": meta("file"),
+             "@system/home": meta("dir"), "@system/home/tester": meta("dir"), "@system/home/tester/f": meta("file"),
+             "etc.mstack.v": meta("dir"), f"etc.mstack.v/origin-for_{KDE_V2}.os-release": meta("file"),
+             f"kde-linux_{KDE_V1}.erofs": meta("file"), f"kde-linux_{KDE_V2}.erofs": meta("file"), f"kde-linux_{KDE_V2}.erofs.caibx": meta("file")}
+        for v in (KDE_V1, KDE_V2):
+            m = f"etc.mstack.v/etc_{v}.mstack"
+            t.update({m: meta("dir"), f"{m}/layer@0": meta("symlink", target="/sysusr/usr/share/factory/etc"), f"{m}/rw": meta("dir"),
+                      f"{m}/rw/work": meta("dir"), f"{m}/rw/data": meta("dir"), f"{m}/rw/data/hostname": meta("file"),
+                      f"{m}/rw/data/ssh": meta("dir"), f"{m}/rw/data/ssh/ssh_host_key": meta("file", mode=0o600)})
+        return t
+
+    def judge(self, before, after, version=KDE_V2, extra=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t = os.path.join(tmp, "src-meta.json"), os.path.join(tmp, "dst-meta.json")
+            for path, d in ((s, before), (t, after)):
+                with open(path, "w") as f:
+                    json.dump(d, f)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "fs", FSMETA, s, t, "--kdelinux", version, *extra], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def changed(self, changes, src=None, **kw):
+        src = src or self.tree()
+        a = copy.deepcopy(src)
+        for p, c in changes.items():
+            a[p].update(c)
+        return self.judge(src, a, **kw)
+
+    @staticmethod
+    def judge_mod():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("judge_under_test", JUDGE)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def test_the_mapping(self):
+        k = self.judge_mod().kdelinux_path
+        m = f"etc.mstack.v/etc_{KDE_V2}.mstack"
+        for p, want in [(f"{m}/rw/data", "etc"), (f"{m}/rw/data/ssh/ssh_host_key", "etc/ssh/ssh_host_key"),
+                        (f"etc.mstack.v/etc_{KDE_V1}.mstack/rw/data/hostname", f"etc.mstack.v/etc_{KDE_V1}.mstack/rw/data/hostname"),
+                        (f"{m}/rw/work", f"{m}/rw/work"), (f"{m}/layer@0", f"{m}/layer@0"),
+                        (f"etc.mstack.v/origin-for_{KDE_V2}.os-release", f"etc.mstack.v/origin-for_{KDE_V2}.os-release"),
+                        ("@system/boot", "boot"), ("@system/boot/EFI/BOOT/BOOTX64.EFI", "boot/EFI/BOOT/BOOTX64.EFI"),
+                        ("@system/boot/loader/loader.conf", "boot/loader/loader.conf"),
+                        ("@system/usr", "usr"), ("@system/var/log/journal/ab/system.journal", "var/log/journal/ab/system.journal"),
+                        ("@system/home/tester/.snapshots/1/snapshot/f", "home/tester/.snapshots/1/snapshot/f"),
+                        ("@system/etc", "@system/etc"), ("@system/etc/machine-id", "@system/etc/machine-id"),
+                        ("@system/.etc.1767225600", "@system/.etc.1767225600"), ("@system/.etc.1767225600/x", "@system/.etc.1767225600/x"),
+                        ("@system/etcetera", "etcetera"), ("@system", "@system"), (".", "."),
+                        (f"kde-linux_{KDE_V2}.erofs", f"kde-linux_{KDE_V2}.erofs"), (f"kde-linux_{KDE_V2}.erofs.caibx", f"kde-linux_{KDE_V2}.erofs.caibx"),
+                        (f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}+3.efi", f"boot/EFI/Linux/kde-linux_{KDE_V2}.efi"),
+                        (f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}+2-0.efi", f"boot/EFI/Linux/kde-linux_{KDE_V2}.efi"),
+                        (f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}.efi", f"boot/EFI/Linux/kde-linux_{KDE_V2}.efi"),
+                        (f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}+1-2.efi.extra.d/a.addon.efi", f"boot/EFI/Linux/kde-linux_{KDE_V2}.efi.extra.d/a.addon.efi"),
+                        ("@system/boot/loader/addons/x+1.addon.efi", "boot/loader/addons/x+1.addon.efi")]:
+            self.assertEqual(k(p, KDE_V2), want, p)
+        self.assertEqual(k(f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}+3.efi", KDE_V2, strip=False), f"boot/EFI/Linux/kde-linux_{KDE_V2}+3.efi")
+        # The other version's layer is the booted one when V1 boots.
+        self.assertEqual(k(f"etc.mstack.v/etc_{KDE_V1}.mstack/rw/data/hostname", KDE_V1), "etc/hostname")
+
+    def test_the_record_keeps_colliding_counters_and_maps_links(self):
+        j = self.judge_mod()
+        rec = {f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}.efi.extra.d": meta("dir"),
+               f"@system/boot/EFI/Linux/kde-linux_{KDE_V2}+2-0.efi.extra.d": meta("dir"),
+               f"@system/boot/EFI/Linux/kde-linux_{KDE_V1}+3.efi": meta("file", links=["@system/home/a", f"@system/boot/EFI/Linux/kde-linux_{KDE_V1}+3.efi"]),
+               "@system/home/a": meta("file", links=["@system/home/a", f"@system/boot/EFI/Linux/kde-linux_{KDE_V1}+3.efi"])}
+        out = j.kdelinux_record(rec, KDE_V2)
+        self.assertEqual(sorted(out), sorted([f"boot/EFI/Linux/kde-linux_{KDE_V2}.efi.extra.d", f"boot/EFI/Linux/kde-linux_{KDE_V2}+2-0.efi.extra.d",
+                                              f"boot/EFI/Linux/kde-linux_{KDE_V1}.efi", "home/a"]))
+        self.assertEqual(out["home/a"]["links"], [f"boot/EFI/Linux/kde-linux_{KDE_V1}.efi", "home/a"])
+        self.assertEqual(rec["@system/home/a"]["links"][0], "@system/home/a")   # (the input isn't changed)
+
+    def test_an_untouched_tree_passes_and_is_held(self):
+        rc, out = self.judge(self.tree(), self.tree())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertRegex(out, r"kdelinux kept: \d+ paths")
+        held = int(re.search(r"kdelinux kept: (\d+) paths", out)[1])
+        j = self.judge_mod()
+        want = sum(1 for p in j.kdelinux_record(self.tree(), KDE_V2) if re.search(j.KDELINUX_KEPT, p))
+        self.assertEqual(held, want)
+        self.assertGreater(held, 20)
+        self.assertIn("0 differences", out)
+
+    def test_newest_is_the_version_with_an_image_and_a_layer(self):
+        rc, out = self.judge(self.tree(), self.tree(), version="newest")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"the booted {KDE_V2} as etc/", out)
+
+    def test_each_kept_class_holds_to_a_changed_byte(self):
+        m1, m2 = (f"etc.mstack.v/etc_{v}.mstack/rw/data" for v in (KDE_V1, KDE_V2))
+        for p, shown in [(f"{ESP_}/EFI/BOOT/BOOTX64.EFI", "boot/EFI/BOOT/BOOTX64.EFI"),
+                         (f"{ESP_}/EFI/systemd/systemd-bootx64.efi", "boot/EFI/systemd/systemd-bootx64.efi"),
+                         (f"{ESP_}/loader/loader.conf", "boot/loader/loader.conf"),
+                         (f"{ESP_}/loader/addons/bko-console.addon.efi", "boot/loader/addons/bko-console.addon.efi"),
+                         (f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi", f"boot/EFI/Linux/kde-linux_{KDE_V1}.efi"),
+                         (f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi", f"boot/EFI/Linux/kde-linux_{KDE_V2}.efi"),
+                         (f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi.extra.d/bko.addon.efi", f"boot/EFI/Linux/kde-linux_{KDE_V1}.efi.extra.d/bko.addon.efi"),
+                         (f"kde-linux_{KDE_V1}.erofs", f"kde-linux_{KDE_V1}.erofs"),
+                         (f"kde-linux_{KDE_V2}.erofs", f"kde-linux_{KDE_V2}.erofs"),
+                         (f"kde-linux_{KDE_V2}.erofs.caibx", f"kde-linux_{KDE_V2}.erofs.caibx"),
+                         (f"{m1}/hostname", f"{m1}/hostname"), (f"{m1}/ssh/ssh_host_key", f"{m1}/ssh/ssh_host_key"),
+                         (f"{m2}/hostname", "etc/hostname"), (f"{m2}/ssh/ssh_host_key", "etc/ssh/ssh_host_key"),
+                         (f"etc.mstack.v/origin-for_{KDE_V2}.os-release", f"etc.mstack.v/origin-for_{KDE_V2}.os-release"),
+                         ("@system/etc/machine-id", "@system/etc/machine-id"),
+                         ("@system/.etc.1767225600/hostname", "@system/.etc.1767225600/hostname")]:
+            for c, kind in (({"sha256": "cd"}, "content"), ({"mtime": 2}, "mtime"), ({"mode": 0o640}, "mode")):
+                rc, out = self.changed({p: c})
+                self.assertEqual(rc, 1, f"{p} {c}: {out}")
+                self.assertIn(f"DIFF {kind}: 1: {shown}", out)
+                self.assertIn(" 0 from the boot stage", out)
+
+    def test_the_marker_and_data_dirs_still_count(self):
+        rc, out = self.changed({"@system/etc": {"mtime": 2}, f"etc.mstack.v/etc_{KDE_V2}.mstack/rw/data": {"mtime": 2}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF mtime (dirs): 2: @system/etc, etc", out)
+
+    def test_a_uki_counter_rename_passes(self):
+        """+3 to +2-1, +2-1 to +1-2, and the counter gone at a blessed boot:
+        the names change, the bytes don't."""
+        for new in ("+2-1", "+1-2", "+0-3", ""):
+            a = self.tree()
+            old = f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi"
+            a[f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}{new}.efi"] = a.pop(old)
+            a[f"{ESP_}/EFI/Linux"] = dict(a[f"{ESP_}/EFI/Linux"], mtime=2)
+            rc, out = self.judge(self.tree(), a)
+            self.assertEqual(rc, 0, f"{new}: {out}")
+            self.assertIn("0 differences, 1 from the boot stage", out)
+        # An addon directory renamed with its UKI, and the other way.
+        a = self.tree()
+        for p in [p for p in a if p.startswith(f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi")]:
+            a[p.replace(f"{KDE_V1}.efi", f"{KDE_V1}+2-0.efi")] = a.pop(p)
+        rc, out = self.judge(self.tree(), a)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_uki_byte_flip_fails_with_or_without_the_rename(self):
+        src = self.tree()
+        a = copy.deepcopy(src)
+        a[f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+2-1.efi"] = dict(a.pop(f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi"), sha256="cd")
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: boot/EFI/Linux/kde-linux_{KDE_V2}.efi", out)
+        self.assertIn(" 0 from the boot stage", out)
+
+    def test_a_uki_or_addon_lost_or_added_fails(self):
+        a = self.tree()
+        del a[f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi"], a[f"{ESP_}/EFI/Linux/kde-linux_{KDE_V1}.efi.extra.d/bko.addon.efi"]
+        a[f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi.extra.d"] = meta("dir")
+        rc, out = self.judge(self.tree(), a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 2: boot/EFI/Linux/kde-linux_{KDE_V1}.efi, boot/EFI/Linux/kde-linux_{KDE_V1}.efi.extra.d/bko.addon.efi", out)
+        self.assertIn(f"DIFF extra: 1: boot/EFI/Linux/kde-linux_{KDE_V2}.efi.extra.d", out)
+
+    def test_what_a_boot_churns_is_allowed(self):
+        a = self.tree()
+        a[f"{ESP_}/loader/random-seed"].update(sha256="cd", mtime=2)
+        a[f"{ESP_}/loader"]["mtime"] = 2
+        a["@system/var/lib/systemd/random-seed"].update(sha256="cd", mtime=2)
+        a["@system/var/lib/systemd"]["mtime"] = 2
+        a["@system/var/log"]["mtime"] = 2
+        for p, k in (("@system/var/log/bko-holt", "dir"), ("@system/var/log/bko-holt/load.log", "file"),
+                     ("@system/var/log/journal", "dir"), ("@system/var/log/journal/abc", "dir"), ("@system/var/log/journal/abc/system.journal", "file")):
+            a[p] = meta(k)
+        rc, out = self.judge(self.tree(), a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("boot stage (", out)
+        # ... and only that: the same churn elsewhere is not.
+        a["@system/home/tester/f"]["sha256"] = "cd"
+        rc, out = self.judge(self.tree(), a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 1: home/tester/f", out)
+
+    def test_the_source_must_have_its_loaders_booted_uki_image_and_marker(self):
+        src = self.tree()
+        for p in (f"{ESP_}/EFI/BOOT/BOOTX64.EFI", f"{ESP_}/loader/loader.conf", "@system/etc/machine-id", f"kde-linux_{KDE_V2}.erofs",
+                  f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi"):
+            del src[p]
+        rc, out = self.judge(src, copy.deepcopy(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF not in the source's record (KDE Linux's loaders, booted version and marker): 5: boot/EFI/BOOT/BOOTX64.EFI", out)
+
+    def test_not_a_kde_linux_tree_or_version_is_refused(self):
+        rc, out = self.judge({"etc": meta("dir")}, {"etc": meta("dir")})
+        self.assertEqual(rc, 1)
+        self.assertIn("--kdelinux is for a KDE Linux btrfs top level", out)
+        rc, out = self.judge(self.tree(), self.tree(), version="199901010000")
+        self.assertEqual(rc, 1)
+        self.assertIn("has no etc.mstack.v/etc_199901010000.mstack/rw/data", out)
+
+    def test_the_booted_version_decides_which_layer_is_etc(self):
+        """With V1 booted its layer is etc/ (and judged so); V2's is held under its own name."""
+        rc, out = self.changed({f"etc.mstack.v/etc_{KDE_V1}.mstack/rw/data/hostname": {"sha256": "cd"}}, version=KDE_V1)
+        self.assertIn("DIFF content: 1: etc/hostname", out)
+        rc, out = self.changed({f"etc.mstack.v/etc_{KDE_V2}.mstack/rw/data/hostname": {"sha256": "cd"}}, version=KDE_V1)
+        self.assertIn(f"DIFF content: 1: etc.mstack.v/etc_{KDE_V2}.mstack/rw/data/hostname", out)
+
+    def test_other_guests_are_judged_as_before(self):
+        """Without --kdelinux the same paths are judged as they are: no mapping,
+        no counter rename, no KDE Linux line, and an Omarchy-style EFI/Linux
+        rewrite or a Chimera ESP rule still excuses what it did."""
+        src = self.tree()
+        a = copy.deepcopy(src)
+        a[f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+2-1.efi"] = a.pop(f"{ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi")
+        rc, out = Fs.judge(self, src, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {ESP_}/EFI/Linux/kde-linux_{KDE_V2}+3.efi", out)
+        self.assertNotIn("kdelinux", out)
+        # A system root with the ESP at /boot, as Omarchy's: its excuse for EFI/Linux holds.
+        src = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/Linux": meta("dir"), "boot/EFI/Linux/omarchy.efi": meta("file"),
+               "boot/loader": meta("dir"), "boot/loader/random-seed": meta("file")}
+        a = copy.deepcopy(src)
+        a["boot/EFI/Linux/omarchy.efi"].update(sha256="cd", mtime=2)
+        a["boot/loader/random-seed"].update(sha256="cd")
+        rc, out = Fs.judge(self, src, a)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("kdelinux", out)
+
+
 SLACK_K = "5.15.193"
 SLACK_ESP = "boot/efi/EFI"
 

@@ -1,0 +1,12 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "holt/json",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "crash",
+  "class": "stack-overflow"
+ },
+ "local_test": "plants::s1_json_depth",
+ "local_expect": "has overflowed its stack"
+}

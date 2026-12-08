@@ -811,6 +811,22 @@ class RamSizePeaks(unittest.TestCase):
         got = self.size(bios + img, "oi2610-bios", "oi2610+img", table=real)
         self.assertEqual({k: v.split()[0] for k, v in got.items()}, {"oi2610-bios": "11", "oi2610+img": "17"})
 
+    def test_a_passing_overrun_counts_like_a_failed_one(self):
+        # a PASS over its reservation is a whole pass: D 1.10 x its peak + 0.25, alone or with others
+        old = [r.replace("\tg1\t", "\tg2\t") for r in PK_OLD]
+        ov = pkrow("2026-12-08T17:32:19Z", "g2", 0, "PASS", 5, 5.6)
+        self.assertEqual(self.size(old + [ov], "g2"), {"g2": "7 3.6 peaks:3"})
+        self.assertEqual(self.size([ov], "g2"), {"g2": "7 4 table+peaks:1"})   # M: the table's 4
+
+    def test_omnios60_off_the_hosts_that_ran_it(self):
+        # r151060.5 (g49b86255, 2026-12-06) peaks 5.6-5.8 GiB (PASS over 5 on cinqcent, chopin,
+        # copland); a host with no newer pass sizes it from the table, not its 4.5 GiB passes
+        real = os.path.join(TESTVM, "holttest1d", "ram-sizes.tsv")
+        old = [pkrow(f"2026-12-0{i}T07:30:22Z", "omnios60", 0, "PASS", 6, 4.5) for i in (3, 4)]
+        for rows in ([], old):
+            got = self.size(rows, "omnios60", "omnios60+img", table=real, host="cage")
+            self.assertEqual({k: v.split()[0] for k, v in got.items()}, {"omnios60": "7", "omnios60+img": "7"})
+
     def test_illumos_floor(self):
         tiny = [pkrow(f"2026-12-0{i}T10:00:00Z", "oi9", 0, "PASS", 3, 0.5) for i in (4, 5)]
         self.assertEqual(self.size(tiny, "oi9")["oi9"].split()[0], "3")   # oi* is illumos, as ht1.sh says

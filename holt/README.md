@@ -143,8 +143,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
-  docs/design/kde-linux.md), SteamOS 3 (its two A/B slots, `src/steamos.rs`; dump only until load's
-  SteamOS path lands, docs/design/steamos.md), Fedora 44 and 45, Bazzite 44, Rocky Linux 10, Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
+  docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
+  docs/design/steamos.md), Fedora 44 and 45, Bazzite 44, Rocky Linux 10, Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
@@ -168,6 +168,23 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   `lvcreate` and regenerates nothing at boot.  It refuses ABRoot v1, layouts
   without thin provisioning, BIOS boot and a dump taken during an upgrade
   (docs/design/vanillaos.md);
+- SteamOS 3 (`src/steamos.rs`, `src/load/steamos.rs`): two A/B slots on
+  eight GPT partitions found by partlabel (the ESP, and per slot an efi
+  partition with its GRUB and partsets, a btrfs rootfs read-only by the
+  top level's `ro` property, and a var), and home.  `dump` reads the other
+  slot through its own read-only mounts and lists all eight in
+  `storage.backup_sources`, the other slot at `/var/mnt` with the mount a
+  backup must make (`from: null`; `bko-holt ro-mount` for its btrfs and
+  ext4); `load` mounts the same tree, writes each rootfs through
+  `compress-force=zstd`, regenerates nothing at boot (every PARTUUID and
+  fsid is kept), checks that the partsets, each slot's GRUB and the boot
+  records agree in the restored tree, and sets each rootfs's `ro` back as
+  it was.  It refuses dm-verity, a pending factory reset, dirlock
+  (fscrypt) policies, two rootfs of one fsid, a dump taken while an update
+  was written, BIOS boot, `--new-uuids`, `--fit`, `--fit-largest` and
+  `--new-machine`, and another used disk unless `--leave-out-disk` names
+  it.  Not yet farm-tested: its guest `steamos3` has no SticTest1 check or
+  HoltTest1 run yet (docs/design/steamos.md, S6-S8);
 - FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26 (`src/other/freebsd.rs`),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;

@@ -1292,6 +1292,49 @@ for a HoltTest1 PASS dump, as `aeon` and `uc24-fde` do
 sha256, leak scans are 0 on both hosts and the Mac, no other plan changes,
 and Test2's own tests pass.
 
+**What GN8 built** (2026-12-09, `og1/20261208`, Bigfoot as controller).
+- **The corpus:** `holt/tests/corpus/gnomeos51/` and `gnomeos51-tpm/`
+  (`src.json`, `plan.txt`, `plan.json`) and their `index.tsv` rows (run
+  `gn8`, result `dump`), from dumps of the live guests on Cinqcent (`vm-run
+  --ram` overlays, the images unchanged; this tree's bko-holt; `-tpm` with
+  `--keep-luks-header vda6`, the header deleted in the guest). Two
+  corpus_build runs gave the same sha256 (src.json `64322185...`,
+  `205dcbc2...`); leak scans 0 on chopin, cinqcent, copland, cage, czerny,
+  choubox and Bigfoot (git e-mail), plans included, and no trace of the
+  recovery key. Both plan with 0 problems; report's `differ` named only
+  the two (`"new": true`), no invariant broke, no other plan or plan.json
+  changed. Provenance: holt/tests/corpus/README.md.
+- **Fixes the corpus test needed** (High fixers, the load change reviewed):
+  - `golden_backup_sources_are_loads_mounts` took the raw slots'
+    `backup_sources` (`/.bko-holt/rawpart/UUID.img`, fstype `raw`) for
+    mounts; now such an entry must be written back by a restore-stage
+    `raw-write` instead (golden_plans.rs, with synthetic cases).
+  - `load --json` left out the "raw images weren't looked for" note (no
+    listing cell without `--password-file`), so plan.json's `text` wasn't
+    plan.txt's (holt/src/load/rawlist.rs; plain plans unchanged;
+    holt-json.md's `raw_images_unchecked`).
+  - corpus_build's e-mail scrub and leakscan.py both took sysupdate's match
+    patterns (`gnomeos_@v` and a suffix) for addresses (56 a dump); both now leave a
+    `boot.sysupdate.transfers[].{source,target}.match_pattern[]` string
+    whose every `@` is a sysupdate specifier alone.
+- **Test2 registration, as far as the pattern allows:** none yet. Both are
+  corpus dumps but not HoltTest2 sources (golden_plans.rs notes them, as
+  it did pikaos4 and does uc24-fde): a source runs HoltTest1's cells, which
+  need GN7's ht1.sh (the raw staging step, the same-TPM and `uefi-vars.fd`
+  boots, judge.py's rules), and `holds.json` would hold the guest's stic and
+  guest cells too. GN5 and GN6 register the GuestTest2 and SticTest2 sides.
+
+**Waits for F7 (GN7's HoltTest1 PASS):** the HoltTest2 registration of
+both guests in the batched pass: `classes.json` (holt family Obscure,
+`uefi`), holt/spec.json, `estimates.tsv` and `ram-sizes.tsv` from the PASS
+runs, holttest1all.batch's 1Obscure entry, plan.py counts, world.py
+`GUESTS`, README counts, re-blessed p2 goldens; then the PASS run's source
+dumps replace these (`collect-dumps.sh --sources`, corpus_build twice, the
+scans, `report` naming only the two), and the plans are compared with
+these. Also `holt/src/scenarios/gnomeos.rs` belongs in `holt.plan_visible`
+with the other scenario files (it isn't listed; left for the registration
+pass, which re-blesses gate-nothing-due anyway).
+
 **BackShot2:** a `sysupdate` trait module in
 `testvm/backshot2/bs2lib/families/` (auto-collected), fixed partitions with
 only root resizable, drift planted on the root's `/srv`. Later, with
@@ -1458,7 +1501,7 @@ Order (S = serial, P = runs in parallel with the line above):
 | F5 (P) | **Done 2026-12-09** ("What GN5 built"; KDE's K4 had built most shared pieces). GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
 | F6 (P) | GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
 | F7 (S) | GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
-| F8 (P) | GN8 golden plan, corpus, Test2 registration | F4 | 0.4 d |
+| F8 (P) | **Corpus done 2026-12-09** ("What GN8 built"). GN8 golden plan, corpus, Test2 registration; the HoltTest2 registration and the PASS dumps wait for F7 | F4 | 0.4 d |
 | F9 (S) | GN10 BackShot1 plumbing, including the shared `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename rule. QEMU rehearsal on both guests | F7 | 2 d |
 | F10 (P) | GN9 docs and memory | F7 | 0.2 d |
 | F11 | GN11 on the A100: the user's hand install (Secure Boot stays off), adopt, cycle, verify, older-slot boot. **Waits for the user** | F9 | 0.75 d + install |
@@ -1476,7 +1519,7 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 | GN5 | **Done 2026-12-09** ("What GN5 built"). Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
 | GN6 | SticTest1 `gnomeos51`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | GN7 | HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |
-| GN8 | Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass | 0.4 d |
+| GN8 | **Corpus done 2026-12-09** ("What GN8 built"; from live dumps, not yet HoltTest2 sources). Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass (waits for GN7) | 0.4 d |
 | GN9 | Docs: holt/README.md's list, layload.md (raw partitions, the sysupdate boot stage), HoltTest1's row, SticTest1's README, memory | 0.2 d |
 | GN10 | BackShot1 fixes: the adopt guard (avahi skipped), the drive's key (the recovery key as `keys/disk-passphrase`, R12), "own via TPM token", the TPM evidence, `is_sysupdate` and its gates, `bs1-sysupdate`, `UPDATERS` (fwupd too), the raw staging step and `unhinted_check`'s exception in bs1-backup, the manifest rules, `package_list`; `bs1-qemu.py` swtpm and vars pass-through (from vm-run's `--guest-tpm`), the new own case; rehearsal on both guests, both PASS | 1.5 d |
 | GN11 | BackShot1 on the A100 (R9): the user's install, adopt, the cycle, verify, the older-slot boot | 0.75 d + the user's install |

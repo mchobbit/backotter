@@ -770,6 +770,32 @@ OpenRC; linux-lts 7.3), built on 2026-12-07, was added the next day from its
 HoltTest2 run `t2h-20261207T2305-5977` on chopin, PASS, dumped by the
 bko-holt 0.2.6 that run built.  Its golden plan differs from alpine324's only
 in its header's source line.
+gnomeos51 and gnomeos51-tpm (`make-gnomeos.sh`: GNOME OS 51.1 by its own
+installer, updated once into slot B; UEFI, systemd-boot through shim in
+EFI/org.gnome.os, the ESP at /boot by gpt-auto's automount, two /usr slots
+of erofs on dm-verity as raw partitions, / on btrfs at its top level;
+gnomeos51 without Secure Boot, gnomeos51-tpm with Secure Boot and its root
+in LUKS2 sealed to its swtpm by pcrlock; docs/design/gnome-os.md), built on
+2026-12-02, were added on 2026-12-09 from dumps of the live guests on
+cinqcent (run `gn8`, GN8 of gnome-os.md: the debug bko-holt 0.2.6 built
+from this tree at bf8e0929, each guest under `vm-run --ram` with its own
+vm-run-options, gnomeos51-tpm unlocked by its TPM on a copy of its swtpm
+state and variables; gnomeos51-tpm's with `--keep-luks-header vda6
+--luks-header-dir /run/bko-gn8-hdr`, the header deleted in the guest after
+the dump, which its warning and `written_to` name; the images' size, mtime
+and inode the same before and after; their provenance.tsv written by hand,
+generation `-`).  They are the first with `boot.sysupdate` and with raw
+partitions in `storage.backup_sources` (`/.bko-holt/rawpart/UUID.img`, not
+mounts: golden_plans.rs checks that the restore stage writes each back).
+They are not HoltTest2 sources until GN7's HoltTest1 PASS (gnome-os.md,
+"What GN8 built"), so golden_plans.rs notes them until they are.  Their
+golden plans make the GPT exact with the empty slot's entry kept, write the
+four slot partitions back from the snapshot's images with `bko-holt
+raw-write`, mount the btrfs top level at / (on gnomeos51-tpm, the header
+put back with `luksHeaderRestore` and opened as `root` with `--key-file`)
+and the ESP at /boot, and at boot run `bko-holt gnomeos-check` and make the
+`org.gnome.os` NVRAM entry for `\EFI\org.gnome.os\shimx64.efi`: no chroot,
+no bootctl, no initramfs.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -1084,6 +1110,22 @@ with 133 of its 138, copland, cage and czerny with 127 of their 132, choubox
 with 105 of its 109, the Mac with the git e-mail, 0 findings (its plans
 scanned on the Mac too); the same sha256 from both
 builds (src.json `7fcf313e...`, the row's index.tsv `806c3dab...`).
+So did gnomeos51 and gnomeos51-tpm (2026-12-09), built twice from a
+private directory on cinqcent (/bkoscratch/linux-og-gn8, its warm holt
+build at /bkoscratch/holt-warm/linux-og-gn8): chopin and cinqcent with 133
+of their 138 strings (cinqcent with the raw dumps' identifiers too),
+copland, cage and czerny with 127 of their 132, choubox with 106 of its
+110, Bigfoot (the controller) with the git e-mail, 0 findings (their plans
+scanned too), and a check on cinqcent of the src.json files and plans for
+gnomeos51-tpm's recovery key (as typed, without its dashes, in capitals,
+each of its eight groups, and as UTF-16LE) and for any modhex
+recovery-key-shaped string (eight dashed groups of eight): none; the same
+sha256 from both builds (src.json `64322185...` and `205dcbc2...`, the
+rows' index.tsv `caf6897f...`).  Their first scans had 112 findings, all
+of one kind: sysupdate's match patterns (`gnomeos_@v` with an `.efi` suffix and the like)
+taken for e-mail addresses; leakscan.py and corpus_build's step 3 now
+leave a match pattern whose every `@` is a sysupdate specifier alone, at
+that JSON path only (`boot.sysupdate.transfers[].{source,target}.match_pattern[]`).
 
 ## The golden plans
 

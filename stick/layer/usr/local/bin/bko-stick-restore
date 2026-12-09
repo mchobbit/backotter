@@ -618,21 +618,28 @@ done
 # layout's) by its ID alone.
 SNAPARG=$SNAP_ID
 [[ $SNAP_PATH == / ]] || SNAPARG=$SNAP_ID:$SNAP_PATH
-# Its layout: its own, in its /.bko-holt/system.json (backup-store.md).  A
-# snapshot from before they carried one (an old stick's): the layout of the
-# run that made it, the newest in layouts/ saved no later than the snapshot (a
-# run that failed after saving its layout made no snapshot).
+# Its layout: its own, in its /.bko-holt/system.json (backup-store.md), for
+# a snapshot of / (the one layout's).  A snapshot from before they carried
+# one (an old stick's, of /mnt/bko-src): the layout of the run that made it,
+# the newest in layouts/ saved no later than the snapshot (a run that failed
+# after saving its layout made no snapshot).  Never an old snapshot's
+# /mnt/bko-src/.bko-holt/system.json: that is the installed system's own
+# file, if it has one, not this snapshot's layout.
 rm -f "$WORK/system.json" "$WORK/layout.json"
-if "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
-    dump "$SNAP_ID:${SNAP_PATH%/}/.bko-holt/system.json" >"$WORK/system.json" 2>"$WORK/system.err"; then
+if [[ $SNAP_PATH == / ]] && "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
+    dump "$SNAP_ID:/.bko-holt/system.json" >"$WORK/system.json" 2>"$WORK/system.err"; then
     "$STOREPY" layout-of "$WORK/system.json" "$WORK/layout.json" 2>>"$LOG" ||
         die "snapshot $SNAP_ID's /.bko-holt/system.json carries no layout this can read"
     LAYOUT=$WORK/layout.json
     say "its layout: its own, from its /.bko-holt/system.json"
 else
-    cat "$WORK/system.err" >>"$LOG"
-    grep -qi 'not found' "$WORK/system.err" ||
-        die "snapshot $SNAP_ID's /.bko-holt/system.json can't be read: $(grep -v '^\[' "$WORK/system.err" | grep . | head -n 2 | tr '\n' ' ')"
+    if [[ $SNAP_PATH == / ]]; then
+        # Only rustic-bko's words for a node that isn't there mean "none";
+        # anything else (a damaged repository) stops the restore.
+        cat "$WORK/system.err" >>"$LOG"
+        grep -qE '^[[:space:]]*Node `(\.bko-holt|system\.json)` not found in tree\.[[:space:]]*$' "$WORK/system.err" ||
+            die "snapshot $SNAP_ID's /.bko-holt/system.json can't be read: $(grep -v '^\[' "$WORK/system.err" | grep . | head -n 2 | tr '\n' ' ')"
+    fi
     [[ $NEWLAYOUT == no || -d $MDIR/layouts ]] ||
         die "snapshot $SNAP_ID carries no layout of its own (/.bko-holt/system.json), and this folder has no older layouts"
     LAYOUT=$MDIR/layout.json

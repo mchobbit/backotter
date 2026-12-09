@@ -225,7 +225,7 @@ The one layout of backup-store.md (built 2026-12-09; before it, the
 /backotter/README.txt                     what this is, how to restore by hand
 /backotter/machines/<install-id>/repo/      the rustic-bko repository
 /backotter/machines/<install-id>/backups.txt  one line per snapshot, checked or unchecked
-/backotter/machines/<install-id>/layout.json  newest dump (bko-stick-restore's fallback)
+/backotter/machines/<install-id>/layout.json  moved folders only: the old layout's newest dump (bko-stick-restore's fallback)
 /backotter/machines/<install-id>/logs/<UTC stamp>/      run.log, rustic logs, RESULT, layout.json
 /backotter/machines/<install-id>/README.txt   hostname, OS, disks, how to restore
 /backotter/machines/<install-id>/excluded.txt what the last run left out, if anything
@@ -242,7 +242,47 @@ README.txt doesn't name as checked are tagged `bko-unchecked` (holt-json.md
 open question 46), then a reflink copy to `backotter/machines/.<id>.moving`
 (btrfs can't rename between subvolumes), compared by listing, renamed, and
 the old folder removed.  `layouts/` is no longer written; a moved folder
-keeps its old one.
+keeps its old one.  The tagging fails closed: when `bko-store q46` can't
+say which snapshots to tag (it fails, or names something that isn't a
+snapshot ID), the run stops before anything moves.  A
+`backups/machines/<install-id>/` found beside a moved
+`backotter/machines/<install-id>/` (a move that stopped before the removal
+finished) is removed only when it is the moved one's old copy: its
+repository, if it still has one, has the same `config`, and it holds no
+snapshot file and no `logs/` folder the moved one hasn't; the confirm
+screen says it will be removed.  Otherwise (an older image's run since the
+move, a folder that never held a repository) it is left as it is, and the
+run and the confirm screen say why (review of 2026-12-09).
+
+Before partition 4's first mount, any mount of it under `/run/bko-store`
+(bko-rescue's look for backups, `bko-store scan`, read-only) is unmounted:
+btrfs shares one superblock between a device's mounts, so this run's
+read-write mount would make that one writable too.
+
+An installed system's own `/.bko-holt` (a folder or file of that name in
+its root) is always left out of the snapshot, with a note in the log: the
+name is the backup tool's, and the snapshot's `/.bko-holt/system.json` is
+added in its place.  A system load restored from a layout with raw volumes
+can carry one (load keeps `/.bko-holt` then, load/commands.rs); its next
+stick backup drops it.  This changes what a restore gives back and wasn't
+put to the user (review of 2026-12-09): open.
+
+The root directory's own metadata (owner, mode, times, extended
+attributes, its SELinux label) isn't in a snapshot of `/`: rustic-bko's
+archiver gives the backed-up directory no node where `--as-path /` makes it
+the snapshot's root (rustic_core archiver.rs), and `restore
+--target-metadata` leaves a destination as it is for a whole snapshot
+(rustic's restore.rs).  The old layout's snapshots (`/mnt/bko-src`) kept it
+as that node, and bko-stick-restore's `SNAP:/mnt/bko-src` restore gave it
+back.  So since the one layout a stick restore leaves the restored root as
+mkfs and the restore made it.  Checked 2026-12-09 on czerny with rustic-bko
+0.12.0+backotter.7: a directory of mode 0751 and an old mtime, backed up
+with `--as-path /` and restored whole with `--target-metadata` into an
+empty directory, came back 0775 with the time of the restore; backed up by
+its path and restored as `SNAP:PATH`, 0751 and its own mtime.  Open: the user decides
+(keep the root's metadata in system.json and apply it at load, or accept
+it), after an fsmeta comparison of `/` (old layout against new) on an
+SELinux guest (review of 2026-12-09).
 
 Until partition 4 is mounted read-write the log is in RAM only
 (`/run/backotter/stick-backup/<stamp>`), so a refused run writes nothing;

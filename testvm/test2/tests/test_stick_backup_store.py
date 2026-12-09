@@ -325,6 +325,42 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         calls = (self.t / "calls").read_text().splitlines()
         self.assertEqual([c.split()[0] for c in calls], ["mount", "umount", "mount", "umount"])
 
+    def test_a_btrfs_on_two_devices_is_listed_once(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(None)
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        member = {"name": "/dev/sdc1", "kname": "/dev/sdc1", "type": "part", "fstype": "btrfs", "label": "pool",
+                  "uuid": "1111-2222", "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [None]}
+        parts[:] = [dict(member), dict(member, name="/dev/sdc2", kname="/dev/sdc2", mountpoints=[str(mnt)])]
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual([(s["device"], s["top"], s["mounted_here"]) for s in out["stores"]],
+                         [("/dev/sdc1", str(mnt), False)], "once, at the member's mount; nothing mounted again")
+        self.assertFalse((self.t / "calls").exists())
+
+    def test_release_unmounts_the_scans_mounts_but_the_chosen_one(self):
+        base = self.t / "base"
+        for n in ("sdb2", "sdc4"):
+            (base / n).mkdir(parents=True)
+        calls = []
+
+        def run(argv, **k):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        tops = [str(base / "sdb2"), str(base / "sdc4"), str(self.t / "elsewhere"), str(base / "sdb2" / "deeper")]
+        old = store.mountinfo_targets, store.subprocess.run
+        store.mountinfo_targets, store.subprocess.run = (lambda: tops), run
+        try:
+            res = store.release(str(base), str(base / "sdc4" / "backotter" / "machines" / UUID / "repo"))
+        finally:
+            store.mountinfo_targets, store.subprocess.run = old
+        self.assertEqual(sorted((w, os.path.basename(t)) for w, t, _ in res), [("kept", "sdc4"), ("released", "sdb2")])
+        self.assertEqual(calls, [["umount", str(base / "sdb2")]], "only the scan's own mounts")
+        self.assertFalse((base / "sdb2").exists())
+        self.assertTrue((base / "sdc4").exists())
+
 
 class Scripts(unittest.TestCase):
     """What the scripts say of the layout, read off their text."""
@@ -340,6 +376,16 @@ class Scripts(unittest.TestCase):
         # The tag comes off only after both read-backs.
         self.assertLess(t.index("check --read-data"), t.index("tag --remove bko-unchecked"))
         self.assertLess(t.index('dump "$SNAP_ID:/.bko-holt/system.json"'), t.index("tag --remove bko-unchecked"))
+
+    def test_open_question_46_fails_closed(self):
+        t = SCRIPT.read_text()
+        self.assertNotIn('mapfile -t TAGQ < <("$STOREPY" q46', t, "a process substitution's exit is lost")
+        self.assertIn('q46 "$OLD_MDIR/README.txt" "$WORK/snapshots-before.json" >"$WORK/q46.ids" 2>"$WORK/q46.why" ||', t)
+        self.assertIn("[[ $i =~ ^[0-9a-f]{64}$ ]] ||", t)
+
+    def test_the_scans_mounts_of_partition_4_go_before_its_mounts(self):
+        t = SCRIPT.read_text()
+        self.assertLess(t.index('release_store_mounts "$P4"'), t.index('mount -t btrfs -o ro,rescue=nologreplay "$P4" "$BK"'))
 
     def test_restore_and_console_read_both_layouts(self):
         r = RESTORE.read_text()
@@ -370,7 +416,12 @@ class Move(Base):
         self.assertTrue(m, "bko-stick-backup's move block moved")
         return m.group(0)
 
-    def run_move(self, old_files, new=False, leftover=False, readme=None):
+    def func(self, name):
+        m = re.search(r"^%s\(\) \{\n.*?^\}\n" % name, SCRIPT.read_text(), re.M | re.S)
+        self.assertTrue(m, name)
+        return m.group(0)
+
+    def run_move(self, old_files, new=False, leftover=False, readme=None, moved=None, only_old=None):
         t, mid = self.t, UUID
         bk = t / "bk"
         old = bk / "backups" / "machines" / mid
@@ -388,6 +439,10 @@ class Move(Base):
             (store_dir / "machines" / (".%s.moving" % mid) / "junk").write_text("half")
         if new:
             shutil.copytree(old, store_dir / "machines" / mid)
+            for d, files in ((store_dir / "machines" / mid, moved), (old, only_old)):
+                for n, body in (files or {}).items():
+                    (d / n).parent.mkdir(parents=True, exist_ok=True)
+                    (d / n).write_text(body)
         b = t / "fbin"
         b.mkdir()
         exe(b / "rustic", "#!/bin/sh\necho \"rustic $*\" >>%s/calls\n" % t)
@@ -406,6 +461,7 @@ btrfs() {{ {b}/btrfs "$@"; }}
 # The stick's partition 4 is btrfs, where --reflink=always shares the data;
 # this temp folder may not be: there, a plain copy.
 cp() {{ if [[ $1 == -a && $2 == --reflink=always ]]; then shift 2; command cp -a "$@"; else command cp "$@"; fi; }}
+{self.func("old_is_moved")}
 {self.block()}
 echo "MOVED REPO=$REPO"
 """
@@ -438,6 +494,25 @@ echo "MOVED REPO=$REPO"
         self.assertIn("MOVED", r.stdout, r.stdout + r.stderr)
         self.assertFalse(old.exists())
         self.assertFalse(any(" tag " in c for c in calls), "tagged before, in the run that copied")
+
+    def test_a_half_removed_old_folder_is_removed(self):
+        r, _, old, new = self.run_move({"repo/data/ab": "pack", "repo/snapshots/" + sid(3): "s"}, new=True)
+        self.assertIn("MOVED", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(old.exists())
+
+    def test_an_old_folder_that_isnt_the_moved_one_is_kept(self):
+        # An older image's run since the move: a repository of its own.
+        r, _, old, new = self.run_move({"repo/data/ab": "pack"}, new=True, moved={"repo/config": "other"})
+        self.assertNotIn("MOVED", r.stdout)
+        self.assertIn("isn't only the moved copy", r.stdout + r.stderr + (self.t / "work" / "run.log").read_text())
+        self.assertTrue((old / "repo" / "config").exists())
+        # The same repository, but a snapshot or a log the moved one hasn't.
+        for extra in ("repo/snapshots/" + sid(5), "logs/20261210-010101/run.log"):
+            shutil.rmtree(self.t)
+            self.t.mkdir()
+            r, _, old, new = self.run_move({"repo/data/ab": "pack"}, new=True, only_old={extra: "x"})
+            self.assertNotIn("MOVED", r.stdout, extra)
+            self.assertTrue((old / extra).exists(), extra)
 
 
 if __name__ == "__main__":

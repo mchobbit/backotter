@@ -47,6 +47,10 @@ read-only mounts):
   scan [--base DIR] [--no-mount]
       every disk's backotter/ store (and old sticks' backups/), as JSON
       (bko-rescue's "Backups found on this computer's disks")
+  release [--base DIR] [--keep PATH]
+      unmount what scan left mounted under DIR (/run/bko-store), but the
+      one holding PATH (the repository chosen); one line each, "released",
+      "kept" or "busy" and the mount point; exit 1 if one stays mounted
 """
 
 import calendar
@@ -464,7 +468,7 @@ KINDS = {"part", "disk", "md", "lvm", "crypt", "raid0", "raid1", "raid4", "raid5
 
 def lsblk():
     p = subprocess.run(["lsblk", "-J", "-b", "-p", "-o",
-                        "NAME,KNAME,TYPE,FSTYPE,LABEL,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS"],
+                        "NAME,KNAME,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode != 0:
         die("lsblk failed: %s" % p.stderr.strip())
@@ -482,13 +486,29 @@ def scan(base, do_mount=True):
 
     if do_mount:
         os.makedirs(base, mode=0o700, exist_ok=True)
-    seen = set()
-    for n, disk in walk(lsblk(), None):
+    nodes = list(walk(lsblk(), None))
+    # A btrfs on more than one device is one filesystem: listed once, by
+    # its UUID, at a member's mount where one is mounted.
+    btrfs_at = {}
+    for n, _ in nodes:
+        u = n.get("uuid")
+        mps = [m for m in (n.get("mountpoints") or []) if m]
+        if n.get("fstype") == "btrfs" and u and mps:
+            btrfs_at.setdefault(u, mps[0])
+    seen, seen_fs = set(), set()
+    for n, disk in nodes:
         dev, fs = n.get("name"), n.get("fstype")
         if not dev or dev in seen or n.get("type") not in KINDS or fs not in RO_OPTS:
             continue
         seen.add(dev)
+        u = n.get("uuid") if fs == "btrfs" else None
+        if u:
+            if u in seen_fs:
+                continue
+            seen_fs.add(u)
         mps = [m for m in (n.get("mountpoints") or []) if m]
+        if not mps and u in btrfs_at:
+            mps = [btrfs_at[u]]
         mnt, ours = (mps[0], False) if mps else (None, False)
         if mnt is None:
             if not do_mount:
@@ -530,6 +550,40 @@ def scan(base, do_mount=True):
             "machines": machines,
         })
     return {"format": FORMAT_SCAN, "schema": SCHEMA, "stores": stores, "skipped": skipped}
+
+
+def mountinfo_targets():
+    """Every mount point in /proc/self/mountinfo, its escapes undone."""
+    out = []
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            w = line.split()
+            if len(w) > 4:
+                out.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), w[4]))
+    return out
+
+
+def release(base, keep=None):
+    """Unmount the scan's mounts (direct children of BASE), but the one KEEP
+    is in; each one's mount point removed.  [(what, top, why)]."""
+    base = os.path.abspath(base)
+    keep = os.path.abspath(keep) if keep else None
+    done = []
+    tops = sorted({t for t in mountinfo_targets() if os.path.dirname(t) == base}, reverse=True)
+    for top in tops:
+        if keep and (keep == top or keep.startswith(top + "/")):
+            done.append(("kept", top, ""))
+            continue
+        r = subprocess.run(["umount", top], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode != 0:
+            done.append(("busy", top, clean(r.stdout, 200) or "umount failed"))
+            continue
+        try:
+            os.rmdir(top)
+        except OSError:
+            pass
+        done.append(("released", top, ""))
+    return done
 
 
 # ---- the command line ---------------------------------------------------------------------
@@ -599,6 +653,15 @@ def main(argv):
         ap.add_argument("--json", action="store_true")
         a = ap.parse_args(rest)
         print(json.dumps(scan(a.base, not a.no_mount), indent=1))
+    elif cmd == "release":
+        ap = argparse.ArgumentParser(prog="bko-store release")
+        ap.add_argument("--base", default="/run/bko-store")
+        ap.add_argument("--keep")
+        a = ap.parse_args(rest)
+        res = release(a.base, a.keep)
+        for what, top, why in res:
+            print("%s %s%s" % (what, top, ": " + why if why else ""))
+        return 1 if any(w == "busy" for w, _, _ in res) else 0
     else:
         die("unknown command or arguments: %s (bko-store --help)" % " ".join(argv), 2)
     return 0

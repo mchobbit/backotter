@@ -92,7 +92,7 @@ SRC_SNAP=/mnt/bko-src               # the path the snapshots hold, as bko-realwo
 PW= PW_OURS=no DRY=no POWEROFF=no WROTE=no NEW_PART=no NEW_REPO=no ON_STICK=no
 TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no OLD_SB= OLD_USED= S0_PENDING=no SAVED=
 STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
-REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
+REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
 GIB=1073741824
 EXCL=() PREV=() CAND_DONE=no
 KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0   # stick-stacks.md: the opener's run
@@ -179,6 +179,47 @@ estimate() {
     else
         echo $((b + b / 10 + 4 * GIB))
     fi
+}
+
+# release_store_mounts DEV: bko-rescue's scan (bko-store scan) leaves a
+# filesystem holding a store mounted read-only under /run/bko-store, the
+# stick's partition 4 among them.  btrfs shares one superblock between a
+# device's mounts, so this run's read-write mount would make that one
+# writable too (or, with a tree log pending, fail): DEV's mounts there are
+# unmounted first.  Any other mount of DEV is left as it is.
+release_store_mounts() {
+    local t
+    while read -r t; do
+        t=$(printf '%b' "$t")
+        [[ $t == /run/bko-store/* ]] || continue
+        say "$1 is mounted at $t (bko-rescue's look for backups): unmounting it first"
+        umount "$t" 2>&1 | tee -a "$LOG"
+        ! findmnt -rn --mountpoint "$t" >/dev/null || die "$1 is in use at $t: close what uses it (bko-rescue?), then run this again"
+        rmdir "$t" 2>/dev/null
+    done < <(findmnt -rno TARGET --source "$1" 2>/dev/null)
+}
+
+# old_is_moved: backups/machines/<id> beside a moved backotter/machines/<id>
+# is the moved folder's old copy, safe to remove: its repository, if it has
+# one, is the moved one (the same config; a removal that stopped may have
+# taken that first) and holds no snapshot the moved one hasn't, and it has
+# no log folder the moved one hasn't.  Otherwise (an older image's run since
+# the move, a folder that never held a repository) OLD_WHY says why not.
+old_is_moved() {
+    local f
+    OLD_WHY=
+    if [[ -e $OLD_MDIR/repo/config ]] && ! cmp -s "$OLD_MDIR/repo/config" "$MDIR/repo/config"; then
+        OLD_WHY="its repository isn't the moved one (another config: an older image's backup since the move?)"
+        return 1
+    fi
+    for f in "$OLD_MDIR"/repo/snapshots/* "$OLD_MDIR"/logs/*; do
+        [[ -e $f || -L $f ]] || continue
+        if [[ ! -e $MDIR/${f#"$OLD_MDIR"/} ]]; then
+            OLD_WHY="it holds ${f#"$OLD_MDIR"/}, which backotter/machines/$mid hasn't"
+            return 1
+        fi
+    done
+    return 0
 }
 
 # unreadable_list LOG: what rustic-bko's backup log (rlog's, debug) says it
@@ -610,6 +651,7 @@ else
     else
         [[ $p4_type == btrfs && $p4_label == "$NAME" ]] ||
             die "$P4 holds ${p4_type:-no filesystem} labelled '$p4_label', not a btrfs labelled $NAME: this leaves it alone"
+        release_store_mounts "$P4"
         # Read-only, and no log replay: this writes nothing yet.
         run mount -t btrfs -o ro,rescue=nologreplay "$P4" "$BK" || die "can't mount $P4"
         if [[ ! -e $BK/$MARK ]]; then
@@ -723,8 +765,13 @@ SNAPHOST=$host
 if [[ $NEW_PART == no && -z $HALF ]]; then
     if [[ -e $MDIR/repo/config ]]; then
         if [[ -e $OLD_MDIR ]]; then
-            OLD_LEFT=yes
-            say "backups/machines/$mid is still there beside its moved copy (a move stopped before removing it): this run removes it"
+            if old_is_moved; then
+                OLD_LEFT=yes
+                say "backups/machines/$mid is still there beside its moved copy (a move stopped before removing it): this run removes it"
+            else
+                OLD_KEPT=yes
+                say "backups/machines/$mid is still there beside backotter/machines/$mid, and isn't only its moved copy: $OLD_WHY.  It is left as it is (remove it by hand once it holds nothing to keep)"
+            fi
         fi
     elif [[ -e $OLD_MDIR/repo/config ]]; then
         MIGRATE=yes REPO=$OLD_MDIR/repo
@@ -849,7 +896,12 @@ if [[ $MIGRATE == yes ]]; then
     # Open question 46 (holt-json.md): on an old stick a failed read-back
     # left its snapshot untagged, so before the move every snapshot whose
     # check can't be shown to have passed is tagged bko-unchecked.
-    mapfile -t TAGQ < <("$STOREPY" q46 "$OLD_MDIR/README.txt" "$WORK/snapshots-before.json" 2>"$WORK/q46.why")
+    "$STOREPY" q46 "$OLD_MDIR/README.txt" "$WORK/snapshots-before.json" >"$WORK/q46.ids" 2>"$WORK/q46.why" ||
+        die "can't tell which snapshots to mark unchecked before the move ($(tail -n 1 "$WORK/q46.why")); nothing was moved"
+    mapfile -t TAGQ <"$WORK/q46.ids"
+    for i in "${TAGQ[@]}"; do
+        [[ $i =~ ^[0-9a-f]{64}$ ]] || die "bko-store q46 named '$i', not a snapshot ID; nothing was moved"
+    done
     say "the move tags ${#TAGQ[@]} snapshot(s) bko-unchecked first: $(head -n 1 "$WORK/q46.why")${TAGQ[*]:+ (${TAGQ[*]})}"
 fi
 
@@ -890,6 +942,8 @@ STEP="waiting for confirmation"
     if [[ $MIGRATE == yes ]]; then
         echo "This machine's backups move to the stick's new layout (backotter/machines/$mid), the same repository$([[ ${#TAGQ[@]} -eq 0 ]] || echo "; ${#TAGQ[@]} backup(s) whose read-back check can't be shown to have passed are marked unchecked first")."
     fi
+    [[ $OLD_LEFT == no ]] || echo "backups/machines/$mid, the old copy a stopped move left beside backotter/machines/$mid, will be REMOVED."
+    [[ $OLD_KEPT == no ]] || echo "backups/machines/$mid is left as it is: $OLD_WHY."
     [[ -n $STICK_ID ]] || echo "BACKOTTER's stick.json gets this stick's ID."
     [[ ${#EXTERNALS[@]} -eq 0 ]] || echo "Left alone: ${EXTERNALS[*]}."
     if [[ ${#EXCL[@]} -gt 0 ]]; then
@@ -1099,6 +1153,7 @@ if [[ $MIGRATE == yes ]]; then
 fi
 if [[ $OLD_LEFT == yes ]]; then
     [[ -e $MDIR/repo/config ]] || die "backotter/machines/$mid has no repository: the old folder is left as it is"
+    old_is_moved || die "backups/machines/$mid isn't only the moved copy ($OLD_WHY): the old folder is left as it is"
     must rm -rf --one-file-system "$OLD_MDIR"
     must btrfs filesystem sync "$BK"
     say "moved: backups/machines/$mid is now backotter/machines/$mid"
@@ -1137,9 +1192,16 @@ if [[ -s $WORK/snapshots-before.json ]]; then
     # When this machine's backups began to carry their own system.json
     # (layouts_since, stick-config.md "A snapshot whose read-back failed"):
     # the newest checked snapshot's own says, or is the first.
-    if cid=$("$STOREPY" checked "$WORK/snapshots-before.json") &&
-        "${RUSTIC[@]}" dump "$cid:/.bko-holt/system.json" >"$WORK/prev-system.json" 2>>"$LOG"; then
-        prev_sys=$WORK/prev-system.json
+    # One with none (from before they carried one) is the same as none; a
+    # dump that fails otherwise would restart layouts_since: it stops here.
+    if cid=$("$STOREPY" checked "$WORK/snapshots-before.json"); then
+        if "${RUSTIC[@]}" dump "$cid:/.bko-holt/system.json" >"$WORK/prev-system.json" 2>"$WORK/prev-system.err"; then
+            prev_sys=$WORK/prev-system.json
+        else
+            cat "$WORK/prev-system.err" >>"$LOG"
+            grep -qE '^[[:space:]]*Node `(\.bko-holt|system\.json)` not found in tree\.[[:space:]]*$' "$WORK/prev-system.err" ||
+                die "the checked snapshot $cid's /.bko-holt/system.json can't be read: $(grep -v '^\[' "$WORK/prev-system.err" | grep . | head -n 2 | tr '\n' ' ')"
+        fi
     fi
 fi
 since=$("$STOREPY" layouts-since "$WORK/snapshots-before.json" "$prev_sys" "${cid:-none}" 2>>"$LOG") || since=

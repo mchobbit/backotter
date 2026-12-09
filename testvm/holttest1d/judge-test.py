@@ -2616,6 +2616,246 @@ class FsKdeLinux(unittest.TestCase):
         self.assertNotIn("kdelinux", out)
 
 
+class KdeLinuxBoot(unittest.TestCase):
+    """ht1.sh's two-version boot of a KDE Linux source and its restored disk
+    (K7, docs/design/kde-linux.md "Tests"): judge.py's kdelinux-* forms pick
+    the versions to boot by set-oneshot after the default, make the command,
+    and hold each boot (IMAGE_VERSION, /usr's image file, /etc/bko-version,
+    /proc/cmdline, the versions) to the source's boot of that version; and
+    ht1.sh's KDELINUX_STATE, run over a fake system, prints what they read."""
+
+    CMDLINE = "rw splash plymouth.ignore-serial-consoles console=ttyS0,115200n8 plymouth.enable=0"
+
+    @classmethod
+    def state(cls, v=KDE_V2, versions=(KDE_V1, KDE_V2), **kw):
+        s = {"image_version": v, "usr": f"erofs /sysroot/system/kde-linux_{v}.erofs", "bko-version": f"bko {v}",
+             "cmdline": cls.CMDLINE, "versions": " ".join(versions)}
+        s.update(kw)
+        return "".join(f"{k} {x}\n" for k, x in s.items() if x is not None)
+
+    def run_judge(self, *args, files=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            subst = {}
+            for name, text in (files or {}).items():
+                subst[name] = os.path.join(tmp, name)
+                with open(subst[name], "w") as f:
+                    f.write(text)
+            argv = []
+            for a in args:
+                for name, path in subst.items():
+                    a = a.replace("@" + name, path)
+                argv.append(a)
+            r = subprocess.run([sys.executable, "-I", JUDGE, *argv], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_others_newest_first_without_the_booted(self):
+        rc, out = self.run_judge("kdelinux-others", "@s", files={"s": self.state()})
+        self.assertEqual((rc, out), (0, f"{KDE_V1}\n"))
+        # V1 booted: V2 is the other.  Three versions: newest first, the booted left out.
+        rc, out = self.run_judge("kdelinux-others", "@s", files={"s": self.state(KDE_V1)})
+        self.assertEqual((rc, out), (0, f"{KDE_V2}\n"))
+        v3 = "202601030254"
+        rc, out = self.run_judge("kdelinux-others", "@s", files={"s": self.state(KDE_V1, versions=(KDE_V1, KDE_V2, v3))})
+        self.assertEqual((rc, out), (0, f"{v3}\n{KDE_V2}\n"))
+        # One version (kdelinux-luks): nothing to boot by set-oneshot.
+        rc, out = self.run_judge("kdelinux-others", "@s", files={"s": self.state(versions=(KDE_V2,))})
+        self.assertEqual((rc, out), (0, ""))
+
+    def test_others_refused(self):
+        for st, why in ((self.state("none"), "no IMAGE_VERSION"), (self.state(image_version=None), "no IMAGE_VERSION"),
+                        (self.state(versions=(KDE_V1,)), f"the booted {KDE_V2} isn't among"),
+                        (self.state(versions=()), f"the booted {KDE_V2} isn't among"),
+                        (self.state(versions=(KDE_V1, KDE_V2, "1;reboot")), "versions that aren't")):
+            rc, out = self.run_judge("kdelinux-others", "@s", files={"s": st})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(why, out)
+
+    def test_oneshot(self):
+        rc, out = self.run_judge("kdelinux-oneshot", KDE_V1)
+        self.assertEqual((rc, out), (0, f"bootctl set-oneshot kde-linux_{KDE_V1}.efi\n"))
+        for bad in ("", "V1", f"{KDE_V1}; reboot", f"{KDE_V1}+3", "../x"):
+            rc, out = self.run_judge("kdelinux-oneshot", bad)
+            self.assertEqual(rc, 1, (bad, out))
+            self.assertIn("not a KDE Linux version", out)
+        j = FsKdeLinux.judge_mod()
+        self.assertEqual(j.kdelinux_oneshot(KDE_V2), f"bootctl set-oneshot kde-linux_{KDE_V2}.efi")
+
+    def test_boot_the_same(self):
+        for v in (KDE_V2, KDE_V1):
+            rc, out = self.run_judge("kdelinux-boot", "@s", "@d", v, files={"s": self.state(v), "d": self.state(v)})
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"0 differences; {v}", out)
+
+    def test_boot_differs(self):
+        cases = [({"image_version": KDE_V1}, "image_version"),
+                 ({"usr": f"erofs /sysroot/system/kde-linux_{KDE_V1}.erofs"}, "usr"),
+                 ({"usr": "ext4 /dev/loop0"}, "usr"),
+                 ({"bko-version": f"bko {KDE_V1}"}, "bko-version"),
+                 ({"cmdline": self.CMDLINE + " root=UUID=x"}, "cmdline"),
+                 ({"versions": KDE_V2}, "versions"),
+                 ({"bko-version": None}, "bko-version: missing on the restored boot")]
+        for change, want in cases:
+            rc, out = self.run_judge("kdelinux-boot", "@s", "@d", KDE_V2, files={"s": self.state(), "d": self.state(**change)})
+            self.assertEqual(rc, 1, (change, out))
+            self.assertRegex(out, r"(?m)^DIFF " + re.escape(want), change)
+
+    def test_boot_wrong_baseline(self):
+        """The source's state must be that version's boot: a set-oneshot that
+        booted the default again is caught, even when the restored disk did the same."""
+        s = self.state(KDE_V2)
+        rc, out = self.run_judge("kdelinux-boot", "@s", "@d", KDE_V1, files={"s": s, "d": s})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF the source's boot of {KDE_V1} says IMAGE_VERSION {KDE_V2}", out)
+        self.assertIn(f"not kde-linux_{KDE_V1}.erofs", out)
+
+    def test_baseline(self):
+        files = {"a": self.state(KDE_V2), "b": self.state(KDE_V1)}
+        rc, out = self.run_judge("kdelinux-baseline", f"{KDE_V2}=@a", f"{KDE_V1}=@b", files=files)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 problems; 2 boots", out)
+        rc, out = self.run_judge("kdelinux-baseline", f"{KDE_V2}=@a", files=files)
+        self.assertEqual(rc, 0, out)
+        # V1's boot with V2's /etc layer; another version list; V1 booted the default.
+        for b, want in ((self.state(KDE_V1, **{"bko-version": f"bko {KDE_V2}"}), "both have /etc/bko-version"),
+                        (self.state(KDE_V1, versions=(KDE_V1,)), "the boots list different versions"),
+                        (self.state(KDE_V2), f"the source's boot of {KDE_V1} says IMAGE_VERSION {KDE_V2}")):
+            rc, out = self.run_judge("kdelinux-baseline", f"{KDE_V2}=@a", f"{KDE_V1}=@b", files={"a": files["a"], "b": b})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(want, out)
+
+    def test_state_snippet(self):
+        """ht1.sh's KDELINUX_STATE over a fake system (its paths moved into a
+        directory): the keys judge.py reads, the versions with an image and a
+        UKI (counted or not; an image alone, a sysupdate leftover and an addon
+        directory are no version), /usr's erofs source, a two-line bko-version."""
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            m = re.search(r"^KDELINUX_STATE='(.*?)'$", f.read(), re.S | re.M)
+        self.assertIsNotNone(m, "ht1.sh has no KDELINUX_STATE")
+        v3 = "202601030254"
+        with tempfile.TemporaryDirectory() as t:
+            for d in ("system", "boot/EFI/Linux/kde-linux_%s.efi.extra.d" % KDE_V1, "etc"):
+                os.makedirs(os.path.join(t, d))
+            for p in (f"system/kde-linux_{KDE_V1}.erofs", f"system/kde-linux_{KDE_V2}.erofs", f"system/kde-linux_{v3}.erofs",
+                      f"system/.sysupdate.partial.kde-linux_{v3}.erofs", f"boot/EFI/Linux/kde-linux_{KDE_V1}.efi",
+                      f"boot/EFI/Linux/kde-linux_{KDE_V2}+2-1.efi"):
+                open(os.path.join(t, p), "w").close()
+            with open(os.path.join(t, "etc/os-release"), "w") as f:
+                f.write(f'NAME="KDE Linux"\nIMAGE_VERSION={KDE_V2}\n')
+            with open(os.path.join(t, "etc/bko-version"), "w") as f:
+                f.write(f"{KDE_V2}\nbuilt\n")
+            with open(os.path.join(t, "cmdline"), "w") as f:
+                f.write(self.CMDLINE + "\n")
+            with open(os.path.join(t, "mountinfo"), "w") as f:
+                f.write("40 1 0:35 /@system / rw,relatime shared:1 - btrfs /dev/vda2 rw\n"
+                        f"44 40 0:37 /usr /usr ro,relatime shared:3 - erofs /sysroot/system/kde-linux_{KDE_V2}.erofs ro,user_xattr\n")
+            script = m[1]
+            for a, b in (("/system/", f"{t}/system/"), ("/boot/", f"{t}/boot/"), ("/etc/", f"{t}/etc/"),
+                         ("/proc/self/mountinfo", f"{t}/mountinfo"), ("/proc/cmdline", f"{t}/cmdline")):
+                script = script.replace(a, b)
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), [f"image_version {KDE_V2}", f"usr erofs /sysroot/system/kde-linux_{KDE_V2}.erofs",
+                                                     f"bko-version {KDE_V2} built", f"cmdline {self.CMDLINE}",
+                                                     f"versions {KDE_V1} {KDE_V2}"])
+            st = FsKdeLinux.judge_mod().kdelinux_state(r.stdout)
+            self.assertEqual(FsKdeLinux.judge_mod().kdelinux_others(st), [KDE_V1])
+            # Nothing on /usr: "none", which no source's boot passes.
+            with open(os.path.join(t, "mountinfo"), "w") as f:
+                f.write("40 1 0:35 /@system / rw,relatime shared:1 - btrfs /dev/vda2 rw\n")
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            self.assertIn("usr none", r.stdout.splitlines())
+
+    # ht1.sh's KDE Linux functions, taken out of it, with a fake guest: sshk
+    # answers KDELINUX_STATE with the state of the version booted, takes a
+    # set-oneshot command, and vm_reboot boots that version (or, with
+    # IGNORE_ONESHOT, the default again); vm_down and vm_up boot the default.
+    FAKE = r'''
+set -uo pipefail
+R=$1 HERE=$2 gkey=key ckey="" fails=0 src=(src.qcow2) fw=() extra_src=() VFW=()
+mkdir -p "$R/logs"
+say() { echo "$*" >> "$R/report.txt"; }; ok() { say "PASS $*"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }
+KDELINUX_STATE=STATE
+sshk() { shift; echo "ssh $*" >> "$R/calls"
+    case $1 in
+        STATE) cat "$R/state-$(cat "$R/booted")" ;;
+        "bootctl set-oneshot "*) v=${1#bootctl set-oneshot kde-linux_}; echo "${v%.efi}" > "$R/next" ;;
+    esac; }
+vm_reboot() { echo reboot >> "$R/calls"; [[ -n ${IGNORE_ONESHOT:-} || ! -f $R/next ]] || mv "$R/next" "$R/booted"; }
+vm_down() { echo down >> "$R/calls"; }
+vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
+vm_wait() { :; }
+gvars() { VFW=(); }
+bootstate() { echo running; }
+eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+"$3"; echo "rc $? fails $fails" >> "$R/report.txt"
+'''
+
+    def fake(self, fn, states, default=KDE_V2, source=None, **env):
+        """FN (kdelinux_source or kdelinux_verify) over the fake guest whose
+        boots show STATES (version -> state); SOURCE: the logs a source phase
+        left.  The report's lines and the calls made."""
+        with tempfile.TemporaryDirectory() as t:
+            r = os.path.join(t, "r")
+            os.makedirs(os.path.join(r, "logs"))
+            for v, s in states.items():
+                with open(os.path.join(r, f"state-{v}"), "w") as f:
+                    f.write(s)
+            for name in ("default", "booted"):
+                with open(os.path.join(r, name), "w") as f:
+                    f.write(default + "\n")
+            for name, text in (source or {}).items():
+                with open(os.path.join(r, "logs", name), "w") as f:
+                    f.write(text)
+            p = subprocess.run(["bash", "-c", self.FAKE, "fake", r, HERE, fn], capture_output=True, text=True,
+                               env=dict(os.environ, **env))
+            self.assertEqual(p.stderr, "")
+            def rd(n):
+                if not os.path.exists(os.path.join(r, n)):
+                    return []
+                with open(os.path.join(r, n)) as f:
+                    return f.read().splitlines()
+            return rd("report.txt"), rd("calls"), {n: rd(os.path.join("logs", n)) for n in os.listdir(os.path.join(r, "logs"))}
+
+    def test_source_boots_each_version(self):
+        states = {KDE_V2: self.state(KDE_V2), KDE_V1: self.state(KDE_V1)}
+        rep, calls, logs = self.fake("kdelinux_source", states)
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertRegex(rep[0], rf"^PASS kdelinux: the source booted its default {KDE_V2}, {KDE_V1} by bootctl set-oneshot and {KDE_V2} again")
+        self.assertEqual(calls, ["ssh STATE", f"ssh bootctl set-oneshot kde-linux_{KDE_V1}.efi", "reboot", "ssh STATE", "down", "up", "ssh STATE"])
+        self.assertEqual(logs["source-kdelinux-versions.txt"], [KDE_V2, KDE_V1])
+        self.assertEqual(logs[f"source-kdelinux-{KDE_V1}.txt"], self.state(KDE_V1).splitlines())
+        self.assertEqual(logs[f"source-kdelinux-{KDE_V2}.txt"], self.state(KDE_V2).splitlines())
+        # One version (kdelinux-luks): no oneshot, no second QEMU.
+        rep, calls, logs = self.fake("kdelinux_source", {KDE_V2: self.state(versions=(KDE_V2,))})
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertEqual(calls, ["ssh STATE"])
+        self.assertEqual(logs["source-kdelinux-versions.txt"], [KDE_V2])
+
+    def test_source_oneshot_ignored_fails(self):
+        states = {KDE_V2: self.state(KDE_V2), KDE_V1: self.state(KDE_V1)}
+        rep, calls, logs = self.fake("kdelinux_source", states, IGNORE_ONESHOT="1")
+        self.assertEqual(rep[-1], "rc 1 fails 1", rep)
+        self.assertRegex(rep[0], rf"^FAIL kdelinux: the source's boots: DIFF the source's boot of {KDE_V1} says IMAGE_VERSION {KDE_V2}")
+        self.assertNotIn("source-kdelinux-versions.txt", logs)
+
+    def test_restored_boots_each_version(self):
+        src = {f"source-kdelinux-{KDE_V2}.txt": self.state(KDE_V2), f"source-kdelinux-{KDE_V1}.txt": self.state(KDE_V1),
+               "source-kdelinux-versions.txt": f"{KDE_V2}\n{KDE_V1}\n", f"source-kdelinux-{KDE_V1}-bootstate.txt": "running\n"}
+        states = {KDE_V2: self.state(KDE_V2), KDE_V1: self.state(KDE_V1)}
+        rep, calls, logs = self.fake("kdelinux_verify", states, source=src)
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertEqual(calls, ["ssh STATE", f"ssh bootctl set-oneshot kde-linux_{KDE_V1}.efi", "reboot", "ssh STATE"])
+        self.assertRegex(rep[0], rf"^PASS kdelinux: the restored default boot of {KDE_V2} is the source's")
+        self.assertRegex(rep[1], rf"^PASS kdelinux: the restored set-oneshot boot of {KDE_V1} is the source's")
+        self.assertRegex(rep[2], rf"^PASS kdelinux: {KDE_V1}'s boot state as the source's")
+        # The restored V1 boot with V2's /etc layer, or the oneshot not taken.
+        bad = dict(states, **{KDE_V1: self.state(KDE_V1, **{"bko-version": f"bko {KDE_V2}"})})
+        rep, _, _ = self.fake("kdelinux_verify", bad, source=src)
+        self.assertRegex(rep[1], rf"^FAIL kdelinux: the restored set-oneshot boot of {KDE_V1} isn't the source's: DIFF bko-version")
+        rep, _, _ = self.fake("kdelinux_verify", states, source=src, IGNORE_ONESHOT="1")
+        self.assertRegex(rep[1], rf"^FAIL kdelinux: the restored set-oneshot boot of {KDE_V1} isn't the source's: DIFF image_version")
+
+
 SLACK_K = "5.15.193"
 SLACK_ESP = "boot/efi/EFI"
 

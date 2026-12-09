@@ -53,7 +53,12 @@
 #            serial menu, on the source after its dump and on the restored
 #            disk after its dump, each held to the source's (zbm_source,
 #            zbm_verify), and judge.py zbm holds its images, BEs and pool
-#            properties (docs/design/zfsbootmenu.md, "HoltTest1 1V")
+#            properties (docs/design/zfsbootmenu.md, "HoltTest1 1V").  A
+#            KDE Linux source (kdelinux) has each other version booted too,
+#            by `bootctl set-oneshot` over SSH, on the source before its dump
+#            and on the restored disk after its dump, each held to the
+#            source's (kdelinux_source, kdelinux_verify; README "The KDE
+#            Linux guests"), and judge.py fs gets --kdelinux
 #
 # Where it works (ht1-lib.sh): with HT_RAM unset, in RAM when the run holds
 # a reservation of at least 1 GiB, else on /bkoscratch (a note: line says
@@ -1963,6 +1968,98 @@ abroot_verify() {
         bad "abroot: \"$ABROOT_OTHER\"'s boot state: source $(tr '\n' ' ' < "$L/source-other-bootstate.txt"), restored $(tr '\n' ' ' < "$L/restored-other-bootstate.txt")"
     fi
 }
+# A KDE Linux guest (kdelinux, kdelinux-luks; docs/design/kde-linux.md, K7)
+# keeps a version per image file (/system/kde-linux_V.erofs, /usr's erofs,
+# no loop device) and UKI (/boot/EFI/Linux/kde-linux_V[+counter].efi), with
+# an /etc layer each: kdelinux two (V2 the default, V1 by `bootctl
+# set-oneshot`), kdelinux-luks one.  The source boots its default, each
+# other version by set-oneshot (a reboot in the same QEMU: no console), and
+# its default again in a new QEMU (a fresh NVRAM, as the restored disk's
+# first boot), for the baseline; the restored disk boots its default (and is
+# dumped), then each other version the same way.  KDELINUX_STATE is what a
+# boot shows (judge.py's KDELINUX_BOOT_KEYS): IMAGE_VERSION, /usr's type and
+# source (the image file), /etc/bko-version, /proc/cmdline and the versions
+# with both an image file and a UKI.  judge.py's kdelinux-* forms pick the
+# versions, make the set-oneshot command and judge the boots.
+KDELINUX_STATE='( . /etc/os-release 2>/dev/null; echo "image_version ${IMAGE_VERSION:-none}" )
+awk "\$5 == \"/usr\" { for (i = 7; i < NF; i++) if (\$i == \"-\") { u = \$(i + 1) \" \" \$(i + 2); break } } END { print \"usr \" (u == \"\" ? \"none\" : u) }" /proc/self/mountinfo
+b=$(cat /etc/bko-version 2>/dev/null | tr "\n" " " | sed "s/ *\$//"); echo "bko-version ${b:-none}"
+echo "cmdline $(cat /proc/cmdline)"
+echo "versions $(for f in /system/kde-linux_*.erofs; do [ -f "$f" ] || continue; v=${f##*/kde-linux_}; v=${v%.erofs}
+    for u in /boot/EFI/Linux/kde-linux_"$v".efi /boot/EFI/Linux/kde-linux_"$v"+*.efi; do [ -f "$u" ] && { echo "$v"; break; }; done; done | sort -n | paste -sd " " -)"'
+# WHO VERSION: the running guest's next boot is VERSION's UKI (judge.py
+# kdelinux-oneshot's bootctl set-oneshot), a reboot in the same QEMU.  Exit 1
+# (a FAIL said) when it doesn't boot.
+kdelinux_oneshot() {
+    local who=$1 v=$2 cmd f=$R/logs/$1-kdelinux-oneshot-$2.txt
+    cmd=$(python3 "$HERE/judge.py" kdelinux-oneshot "$v" 2>&1) || { bad "kdelinux: $who: $cmd"; return 1; }
+    sshk "$gkey" "$cmd" > "$f" 2>&1 || { bad "kdelinux: $who: $cmd: $(tail -n 1 "$f") (logs/${f##*/})"; return 1; }
+    vm_reboot "$gkey" || { bad "kdelinux: $who: version $v by $cmd boots (no SSH; logs/$who-serial.log)"; return 1; }
+}
+# The source's baseline (logs/source-kdelinux-V.txt, one a version; the other
+# versions' boot states; source-kdelinux-versions.txt, the default first).
+# Exit 1 when the run can go no further.
+kdelinux_source() {
+    local L=$R/logs v out booted others=() args=()
+    sshk "$gkey" "$KDELINUX_STATE" > "$L/source-kdelinux-first.txt" 2>&1
+    out=$(python3 "$HERE/judge.py" kdelinux-others "$L/source-kdelinux-first.txt" 2>&1) ||
+        { bad "kdelinux: the source's versions: $out (logs/source-kdelinux-first.txt)"; return 1; }
+    read -ra others <<<"${out//$'\n'/ }"
+    booted=$(sed -n 's/^image_version //p' "$L/source-kdelinux-first.txt")
+    args=("$booted=$L/source-kdelinux-$booted.txt")
+    for v in "${others[@]}"; do
+        kdelinux_oneshot source "$v" || return 1
+        sshk "$gkey" "$KDELINUX_STATE" > "$L/source-kdelinux-$v.txt" 2>&1
+        bootstate "$gkey" > "$L/source-kdelinux-$v-bootstate.txt"
+        args+=("$v=$L/source-kdelinux-$v.txt")
+    done
+    if ((${#others[@]})); then
+        vm_down "$gkey"
+        gvars source; local vfw=("${VFW[@]}")
+        CONSOLE_KEY=$ckey vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${vfw[@]}" "${extra_src[@]}"
+        vm_wait "$gkey" || { bad "kdelinux: the source boots its default $booted again (no SSH; logs/source-serial-3.log)"; return 1; }
+        sshk "$gkey" "$KDELINUX_STATE" > "$L/source-kdelinux-$booted.txt" 2>&1
+        cmp -s "$L/source-kdelinux-first.txt" "$L/source-kdelinux-$booted.txt" ||
+            { bad "kdelinux: the source's default boot after ${others[*]} isn't its first: $(diff "$L/source-kdelinux-first.txt" "$L/source-kdelinux-$booted.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"; return 1; }
+    else
+        cp "$L/source-kdelinux-first.txt" "$L/source-kdelinux-$booted.txt"
+    fi
+    python3 "$HERE/judge.py" kdelinux-baseline "${args[@]}" > "$L/source-kdelinux-baseline.txt" 2>&1 ||
+        { bad "kdelinux: the source's boots: $(grep '^DIFF' "$L/source-kdelinux-baseline.txt" | head -3 | tr '\n' ' ')(logs/source-kdelinux-baseline.txt)"; return 1; }
+    printf '%s\n' "$booted" "${others[@]}" > "$L/source-kdelinux-versions.txt"
+    ok "kdelinux: the source booted its default $booted$( ((${#others[@]})) && echo ", ${others[*]} by bootctl set-oneshot and $booted again"), each with its own IMAGE_VERSION, image file on /usr and /etc/bko-version"
+}
+# VERSION: the restored boot's state (logs/restored-kdelinux-VERSION.txt)
+# held to the source's boot of VERSION.
+kdelinux_judge_boot() {
+    local L=$R/logs v=$1 how=$2
+    sshk "$gkey" "$KDELINUX_STATE" > "$L/restored-kdelinux-$v.txt" 2>&1
+    if python3 "$HERE/judge.py" kdelinux-boot "$L/source-kdelinux-$v.txt" "$L/restored-kdelinux-$v.txt" "$v" > "$L/restored-kdelinux-$v-judge.txt" 2>&1; then
+        ok "kdelinux: the restored $how boot of $v is the source's: IMAGE_VERSION, /usr on kde-linux_$v.erofs, /etc/bko-version, the command line and the versions"
+    else
+        bad "kdelinux: the restored $how boot of $v isn't the source's: $(grep '^DIFF' "$L/restored-kdelinux-$v-judge.txt" | head -4 | tr '\n' ' ')(logs/restored-kdelinux-$v-judge.txt)"
+    fi
+}
+# The restored disk's boots against the baseline: the default (booted
+# already, and dumped), then each other version by set-oneshot in the same
+# (--snapshot) QEMU; each other version's boot state may have no line the
+# source's lacked.
+kdelinux_verify() {
+    local L=$R/logs v booted others=()
+    { read -r booted; mapfile -t others; } < "$L/source-kdelinux-versions.txt"
+    kdelinux_judge_boot "$booted" default
+    for v in "${others[@]}"; do
+        kdelinux_oneshot restored "$v" || return
+        kdelinux_judge_boot "$v" set-oneshot
+        bootstate "$gkey" > "$L/restored-kdelinux-$v-bootstate.txt"
+        if diff -q <(head -1 "$L/source-kdelinux-$v-bootstate.txt") <(head -1 "$L/restored-kdelinux-$v-bootstate.txt") >/dev/null \
+            && [[ -z $(comm -13 <(tail -n +2 "$L/source-kdelinux-$v-bootstate.txt") <(tail -n +2 "$L/restored-kdelinux-$v-bootstate.txt")) ]]; then
+            ok "kdelinux: $v's boot state as the source's ($(head -1 "$L/restored-kdelinux-$v-bootstate.txt"))"
+        else
+            bad "kdelinux: $v's boot state: source $(tr '\n' ' ' < "$L/source-kdelinux-$v-bootstate.txt"), restored $(tr '\n' ' ' < "$L/restored-kdelinux-$v-bootstate.txt")"
+        fi
+    done
+}
 
 # t2-only: rolog
 # HT_ROLOG's checks (above).  The two targets, by the names dirty-guest.sh and
@@ -2661,12 +2758,15 @@ phase_source() {
     rm -f "$R/logs/source-truenas.txt"
     # And a ZFSBootMenu source each BE's boot, after its dump (zbm_source).
     rm -f "$R/logs/source-zbm"*
-    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; else echo plain; fi') in
+    # And a KDE Linux source each version's boot (kdelinux_source).
+    rm -f "$R/logs/source-kdelinux"*
+    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
         tu) tu_source || { vm_down "$gkey"; return; } ;;
         truenas) truenas_source || { vm_down "$gkey"; return; } ;;
+        kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
@@ -3281,7 +3381,10 @@ phase_verify() {
         swapsof=(); [[ ${#REFORMAT[@]} -eq 0 || ! -f $R/dumps/src.json ]] || swapsof=(--swap-files-of "$R/dumps/src.json")
         # (Tiny Hat: the source's dump says its architecture, and so the ESP's loader.)
         local thdump=(); ((tinyhat)) && thdump=(--tinyhat-dump "$R/dumps/src.json")
-        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
+        # (KDE Linux: the records are of its btrfs top level, judged with the
+        # source's booted version's /etc layer as etc/: kdelinux_source.)
+        local kdl=(); [[ ! -s $R/logs/source-kdelinux-versions.txt ]] || kdl=(--kdelinux "$(head -n 1 "$R/logs/source-kdelinux-versions.txt")")
+        if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" "${kdl[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
             bad "fsmeta: $(grep '^DIFF' "$R/logs/fsjudge.txt" | head -5 | tr '\n' ' ')"
@@ -3381,6 +3484,8 @@ phase_verify() {
     [[ ! -f $R/logs/source-truenas.txt ]] || truenas_verify
     # And a ZFSBootMenu source's other BEs, picked from ZBM's menu.
     [[ ! -f $R/logs/source-zbm.tsv ]] || zbm_verify
+    # And a KDE Linux source's other versions, by bootctl set-oneshot.
+    [[ ! -f $R/logs/source-kdelinux-versions.txt ]] || kdelinux_verify
     if [[ $VARIANT == bs2 ]]; then bs2_restored_down; else vm_down "$gkey"; fi
     # Each disk alone (the spec's --boot-each-disk): a source with an ESP on each disk, or asked for.
     local nb=$((n - ${#KEEP[@]}))   # (HT_POOLS's kept disks aren't booted alone)

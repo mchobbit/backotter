@@ -14,6 +14,9 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py zbm-boot STATE.txt SERIAL.log DATASET KVER PROMPTS
        judge.py qubes SRC.json DST.json SRC-RAW.txt DST-RAW.txt
        judge.py qubes-check SRC-CHECK.log DST-CHECK.log
+       judge.py kdelinux-others STATE.txt | kdelinux-oneshot VERSION
+       judge.py kdelinux-baseline VERSION=STATE.txt...
+       judge.py kdelinux-boot SRC-STATE.txt DST-STATE.txt VERSION
        judge.py --fit-plan BYTES [--fit-pct PCT] LAYOUT.json
 
 The fs form judges fsmeta.py's records of the source and the restored disk:
@@ -26,7 +29,11 @@ the passphrase prompts of one boot of a BE (judge_zbm_boot).  The qubes
 form judges a Qubes OS source's thin snapshots, pools and raw volumes
 (judge_qubes), the qubes-check form the restored disk's bko-qubes-check.service
 lines against the source's (judge_qubes_check): ht1-offline.sh's, Q7 of
-docs/design/qubes.md.
+docs/design/qubes.md.  The kdelinux-* forms are ht1.sh's for a KDE Linux
+source's two-version boot (judge_kdelinux, KDELINUX_BOOT_KEYS): the versions to
+boot by set-oneshot after the default (others, newest first), the command
+(oneshot), the source's boots of each (baseline), and a restored boot held to
+the source's boot of that version (boot).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -547,6 +554,123 @@ def kdelinux_missing(before, booted):
     """What the source's (mapped) record BEFORE lacks that a KDE Linux restore is judged on."""
     want = list(KDELINUX_REQUIRED) + [f"boot/EFI/Linux/kde-linux_{booted}.efi", f"kde-linux_{booted}.erofs"]
     return [p for p in want if before.get(p, {}).get("type") != "file"]
+
+
+# A KDE Linux boot's state, as ht1.sh's KDELINUX_STATE prints it: one
+# "KEY VALUE" line each, IMAGE_VERSION (os-release), /usr's mount (type and
+# source: the erofs file, no loop device), /etc/bko-version (the build's,
+# one per version's /etc layer), /proc/cmdline and the versions that have
+# both an image file and a UKI.  ht1.sh boots the source's default and each
+# other version (bootctl set-oneshot), then the restored disk alone the same
+# way; `judge.py kdelinux-boot` holds each restored boot to the source's
+# boot of that version (K7, docs/design/kde-linux.md "Tests").
+KDELINUX_BOOT_KEYS = ("image_version", "usr", "bko-version", "cmdline", "versions")
+KDELINUX_VERSION = re.compile(r"^\d+$")
+
+
+def kdelinux_state(text):
+    """A KDE Linux boot's state (KDELINUX_STATE's lines) as KEY -> VALUE; the first of a key wins."""
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition(" ")
+        if k in KDELINUX_BOOT_KEYS:
+            out.setdefault(k, v.strip())
+    return out
+
+
+def kdelinux_others(state):
+    """The versions other than the booted one that STATE lists as bootable,
+    newest first: the order ht1.sh boots them in by set-oneshot.
+    ValueError when STATE has no booted version or doesn't list it."""
+    booted = state.get("image_version", "")
+    vs = state.get("versions", "").split()
+    if not KDELINUX_VERSION.match(booted):
+        raise ValueError(f"no IMAGE_VERSION in the boot's state ({booted or 'none'})")
+    bad = [v for v in vs if not KDELINUX_VERSION.match(v)]
+    if bad:
+        raise ValueError(f"versions that aren't a KDE Linux version: {' '.join(bad)}")
+    if booted not in vs:
+        raise ValueError(f"the booted {booted} isn't among the versions with an image and a UKI ({' '.join(vs) or 'none'})")
+    return sorted((v for v in set(vs) if v != booted), key=int, reverse=True)
+
+
+def kdelinux_oneshot(version):
+    """The command that boots VERSION's UKI once (systemd-boot's entry ID is
+    the UKI's file name without its boot counter).  ValueError for anything
+    but a version's digits: it goes into a shell over SSH."""
+    if not KDELINUX_VERSION.match(str(version)):
+        raise ValueError(f"not a KDE Linux version: {version!r}")
+    return f"bootctl set-oneshot kde-linux_{version}.efi"
+
+
+def kdelinux_boot_diffs(src, dst, version):
+    """What makes the restored boot DST (a state) not the source's boot SRC
+    of VERSION: SRC itself must be VERSION's boot (its IMAGE_VERSION, /usr
+    on kde-linux_VERSION.erofs), and every KDELINUX_BOOT_KEYS value the same."""
+    out = []
+    if src.get("image_version") != version:
+        out.append(f"the source's boot of {version} says IMAGE_VERSION {src.get('image_version') or 'none'}")
+    if not src.get("usr", "").endswith(f"/kde-linux_{version}.erofs"):
+        out.append(f"the source's boot of {version} has /usr on {src.get('usr') or 'nothing'}, not kde-linux_{version}.erofs")
+    for k in KDELINUX_BOOT_KEYS:
+        if k not in src:
+            out.append(f"{k}: missing on the source's boot")
+        elif k not in dst:
+            out.append(f"{k}: missing on the restored boot")
+        elif src[k] != dst[k]:
+            out.append(f"{k}: {src[k]!r} -> {dst[k]!r}")
+    return out
+
+
+def kdelinux_baseline(states):
+    """What is wrong with the source's boots STATES (version -> state, the
+    default's and each one set-oneshot booted): each must be its version's
+    (kdelinux_boot_diffs against itself), list the same versions, and have an
+    /etc/bko-version of its own (each version's /etc layer, not another's)."""
+    out = []
+    for v, s in sorted(states.items()):
+        out += kdelinux_boot_diffs(s, s, v)
+    if len({s.get("versions") for s in states.values()}) > 1:
+        out.append("the boots list different versions: " + "; ".join(f"{v}: {s.get('versions')}" for v, s in sorted(states.items())))
+    seen = {}
+    for v, s in sorted(states.items()):
+        b = s.get("bko-version")
+        if b in seen:
+            out.append(f"{seen[b]} and {v} both have /etc/bko-version {b!r}")
+        seen.setdefault(b, v)
+    return out
+
+
+def judge_kdelinux(args):
+    """judge.py kdelinux-others STATE | kdelinux-oneshot VERSION |
+    kdelinux-baseline VERSION=STATE... | kdelinux-boot SOURCE_STATE RESTORED_STATE VERSION."""
+    def read(p):
+        with open(p) as f:
+            return kdelinux_state(f.read())
+    what = args[0]
+    try:
+        if what == "kdelinux-others":
+            for v in kdelinux_others(read(args[1])):
+                print(v)
+            sys.exit(0)
+        if what == "kdelinux-oneshot":
+            print(kdelinux_oneshot(args[1]))
+            sys.exit(0)
+    except ValueError as e:
+        sys.exit(f"judge.py {what}: {e}")
+    if what == "kdelinux-baseline":
+        bad = kdelinux_baseline({a.split("=", 1)[0]: read(a.split("=", 1)[1]) for a in args[1:]})
+        for b in bad:
+            print(f"DIFF {b}")
+        print(f"{len(bad)} problems; {len(args) - 1} boots: " + ", ".join(a.split("=", 1)[0] for a in args[1:]))
+        sys.exit(1 if bad else 0)
+    if what == "kdelinux-boot":
+        bad = kdelinux_boot_diffs(read(args[1]), read(args[2]), args[3])
+        for b in bad:
+            print(f"DIFF {b}")
+        print(f"{len(bad)} differences; {args[3]}: " + ", ".join(KDELINUX_BOOT_KEYS))
+        sys.exit(1 if bad else 0)
+    sys.exit(f"judge.py: no such form {what}")
 
 
 # A Mageia source booting GRUB 2 without shim from its ESP at /boot/EFI
@@ -3450,6 +3574,8 @@ def main():
         judge_qubes(*sys.argv[2:6])
     if sys.argv[1] == "qubes-check":
         judge_qubes_check(*sys.argv[2:4])
+    if sys.argv[1].startswith("kdelinux-"):
+        judge_kdelinux(sys.argv[1:])
     if sys.argv[1] == "fs":
         rest = sys.argv[5:]
         swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None

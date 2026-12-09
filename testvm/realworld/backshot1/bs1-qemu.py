@@ -134,6 +134,12 @@ STEAMOS_OTHER = 'r=$(command -v holo-reboot || command -v steamos-reboot) && "$r
 # A file whose access time the backup must keep (rustic-bko's --set-atime yes,
 # with --as-path): written before bs1-backup, found in the snapshot after.
 PROBE, PROBE_ATIME = "var/tmp/bs1-atime-probe", "2001-02-03 04:05:06"     # UTC
+# In the guest, after PROBE_DIR=$d: when $d's mount is a bind of a
+# subdirectory (FSROOT r) of a filesystem that is also mounted whole (FSROOT /)
+# at m, the probe's directory under m, as PROBE_ALT.
+PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE --target "$d"); r=$(findmnt -no FSROOT --target "$d"); '
+             'm=$(findmnt -rvno TARGET,FSROOT -S "$s" | awk -v r="$r" \'$2 == "/" && r != "/" { print $1; exit }\'); '
+             '[ -z "$m" ] || echo "PROBE_ALT=${m%/}$r${d#"${t%/}"}"; true; }')
 # Points GRUB at the one BLS entry whose ostree= leads to a deployment other
 # than the booted one, by grubenv's `default`, and prints the entry's ID
 # (ht1.sh's OSTREE_OTHER, docs/design/bazzite.md B6).
@@ -952,9 +958,15 @@ def main():
     steamos = "steamos-system" in steamos
     # Not on a /var/tmp in RAM, which isn't in the backup.
     # By its real directory: PCLinuxOS's /var/tmp is a link to /tmp, on /.
+    # A directory bound from a subdirectory of a filesystem mounted elsewhere
+    # whole (SteamOS: /var/tmp from home's .steamos/offload/var/tmp) is an
+    # empty mount point in the tree, which binds each filesystem alone: the
+    # probe is then also looked for at that path (PROBE_ALT), under the whole
+    # filesystem's mount point.
     rc, out = root.run(f"d=$(readlink -f /{os.path.dirname(PROBE)}) && p=$d/{os.path.basename(PROBE)} && findmnt -no FSTYPE --target $d | grep -qvx tmpfs && "
-                       f"echo probe >$p && TZ=UTC touch -a -d '{PROBE_ATIME}' $p && echo PROBE_DIR=$d", 30)
+                       f"echo probe >$p && TZ=UTC touch -a -d '{PROBE_ATIME}' $p && echo PROBE_DIR=$d && " + PROBE_ALT, 30)
     probe_dir = next((ln[10:].strip().strip("/") for ln in out.splitlines() if ln.startswith("PROBE_DIR=")), None)
+    probe_alt = next((ln[10:].strip().strip("/") for ln in out.splitlines() if ln.startswith("PROBE_ALT=")), None)
     probe = rc == 0 and probe_dir is not None
     loops = None
     if dirty:
@@ -989,19 +1001,24 @@ def main():
             paths = out.strip().splitlines()[-3:]
         check(paths == ["/mnt/bs1-src"], f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
         if probe:
-            rc, out = root.run(f"{rustic} cat tree latest:/mnt/bs1-src/{probe_dir} 2>/dev/null", 300)
-            try:
-                node = next(n for n in json.loads(out)["nodes"] if n["name"] == os.path.basename(PROBE))
-                atime = node.get("atime") or ""
-            except (ValueError, StopIteration, KeyError, TypeError):
-                atime = f"(no node: {out.strip()[-200:]})"
+            where = ""
+            for d in [probe_dir] + ([probe_alt] if probe_alt and probe_alt != probe_dir else []):
+                rc, out = root.run(f"{rustic} cat tree latest:/mnt/bs1-src/{d} 2>/dev/null", 300)
+                try:
+                    node = next(n for n in json.loads(out)["nodes"] if n["name"] == os.path.basename(PROBE))
+                    atime = node.get("atime") or ""
+                    if d != probe_dir:
+                        where = f" (at /{d}: /{probe_dir} is bound from there)"
+                    break
+                except (ValueError, StopIteration, KeyError, TypeError):
+                    atime = f"(no node at /{d}: {out.strip()[-200:]})"
             want = datetime.datetime.fromisoformat(PROBE_ATIME).replace(tzinfo=datetime.timezone.utc)
             try:
                 # Whole seconds: the fraction may have more digits than Python reads.
                 kept = datetime.datetime.fromisoformat(re.sub(r"\.[0-9]+", "", atime).replace("Z", "+00:00")) == want
             except ValueError:
                 kept = False
-            check(kept, f"the backup keeps a file's real access time (--set-atime yes): {atime}")
+            check(kept, f"the backup keeps a file's real access time (--set-atime yes): {atime}{where}")
         else:
             print("  (no access-time probe: /var/tmp is in RAM)", flush=True)
         if dirty:

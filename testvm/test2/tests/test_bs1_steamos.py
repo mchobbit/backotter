@@ -765,6 +765,39 @@ class TestWiring(unittest.TestCase):
             self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
         self.assertEqual(len(re.findall(r"\n *steamos_automounts\n", t)), 3)
 
+    def probe_alt(self, mounts, d):
+        """PROBE_ALT in sh, with findmnt faked from MOUNTS: (target, source, fsroot)."""
+        q = load("bs1_qemu_probe_alt", BS1 / "bs1-qemu.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "mounts"
+            table.write_text("".join(f"{a} {b} {c}\n" for a, b, c in mounts))
+            fake = Path(tmp) / "findmnt"
+            # --target D: the longest target that is D or a parent of it; -S SRC: TARGET FSROOT rows.
+            fake.write_text(f"""#!/bin/sh
+case " $* " in
+*" -S "*) s=$(echo "$*" | sed 's/.*-S //'); s=${{s%\\"}}; s=${{s#\\"}}
+          awk -v s="$s" '$2 == s {{ print $1, $3 }}' {table} ;;
+*) d=$(echo "$*" | sed 's/.*--target //'); col=1
+   case "$*" in *SOURCE*) col=2 ;; *FSROOT*) col=3 ;; esac
+   awk -v d="$d" -v c=$col '{{ t = $1; if (d == t || index(d, (t == "/" ? "" : t) "/") == 1) if (length(t) > n) {{ n = length(t); v = $c }} }} END {{ print v }}' {table} ;;
+esac
+""")
+            fake.chmod(0o755)
+            r = subprocess.run(["sh", "-c", f"d={d}; {q.PROBE_ALT}"], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+    def test_probe_alt(self):
+        # SteamOS: /var/tmp is bound from home's offload; the tree has it under /home.
+        steamos = [("/", "/dev/nvme0n1p5", "/"), ("/var", "/dev/nvme0n1p7", "/"), ("/home", "/dev/nvme0n1p8", "/"),
+                   ("/var/tmp", "/dev/nvme0n1p8", "/.steamos/offload/var/tmp")]
+        self.assertEqual(self.probe_alt(steamos, "/var/tmp"), "PROBE_ALT=/home/.steamos/offload/var/tmp")
+        self.assertEqual(self.probe_alt(steamos, "/var/lib"), "")
+        # A plain /var, and a btrfs root subvolume with nothing mounted whole: no other place.
+        self.assertEqual(self.probe_alt([("/", "/dev/vda2", "/"), ("/var", "/dev/vda3", "/")], "/var/tmp"), "")
+        self.assertEqual(self.probe_alt([("/", "/dev/vda2", "/@"), ("/home", "/dev/vda2", "/@home")], "/var/tmp"), "")
+
     def test_tree_binds_private(self):
         # make_tree: each bind private before anything is mounted under it,
         # so nothing propagates to the live system (SteamOS: the other slot

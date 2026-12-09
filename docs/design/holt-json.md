@@ -1915,6 +1915,149 @@ fit's own (one rule, fit's, so the stick never does its own sums):
   wrote it, so a resume passes the same one.
 - Built (RT10n, ef6b1f6d: "What RT10n built").
 
+### Fill that grows one LV too (open question 37's later step)
+
+Phase A text, written 2026-12-09 (B5): the approved answer made concrete.
+Not built; nothing below is in bko-holt or bko-rescue until the user
+approves this text.  Open points, each with a recommendation, are at the
+end (37a to 37g).
+
+- **The flag.**  `--fit SRC=fill` keeps its meaning: the largest partition
+  grows, an LVM physical volume's new extents stay free (or go to its
+  thin pool), and `grow.mount_stays` says so.  The new spelling is
+  `--fit SRC=fill-lv`: the same partition geometry, and the new extents
+  go to one logical volume, whose filesystem grows with it.  In fit,
+  `By::FillLv`: `pct()` none, `flag()` `--fit vda=fill-lv`, `to_json()`
+  `"fill-lv"` (the plan's `fit[].pct`), and the partition record's last
+  line `fit --fit vda=fill-lv` (`records`), so `recorded_fit` hands a
+  resume the same flag.  mod.rs's parser takes `fill-lv` beside `fill`
+  (no `%`, once per SRC, the usual message gains "or SRC=fill-lv").
+  `fill-lv` only grows: on a smaller disk, or where the largest
+  partition holds no LVM, the plan refuses it (`fit_refused`, "--fit
+  vda=fill-lv: vda3 holds ext4, not LVM: --fit vda=fill grows it"), so
+  the flag never means two things.  `--fit-largest` never grows an LV.
+- **Telling fill from fill-lv on a resume.**  Their tables are the same,
+  so `fit::wrote` still tries 1 to 99 and `fill` only, and gives `fill`
+  for either; `fitted_already` keeps preferring the record's flag.  Two
+  new guards, since the table can't tell them apart:
+  - the record: where this session's record names `fill-lv` and the run
+    gives another flag for that disk (or the record names another flag
+    and the run gives `fill-lv`), the plan gives `fitted_other_pct`
+    with `flag` the recorded one, the text adding "which also grew
+    vg/root" (or "which left vg/root its size");
+  - status, for a record lost to a reboot (it lives in `RUN_DIR`): for
+    the one LV `fill-lv` grows on that disk, assemble's row compares the
+    LV's size on the target (its node's size) with the plan's; a
+    mismatch is "differs: vg/root is 965 GB there, this plan makes it
+    465 GB (--fit vda=fill-lv made it)", assemble isn't done, and plan
+    gives the same `fitted_other_pct`.  Only that LV, and only where the
+    run fits the disk with `fill` or `fill-lv`: the usual runs read
+    nothing new.
+- **Which LV.**  The volume group on the largest partition, on one
+  physical volume (several are `multi_device` already, for any fit).  In
+  it, the LV whose filesystem is mounted at `/` (on the LV, or on LUKS on
+  the LV); where none is, the largest LV by extents, by `largest_lv`'s
+  rule (a pool's `_tmeta` and `_pmspare` left out, a tie refused).  Then:
+  - a thin LV (`/` on a thin volume: Qubes, Fedora's thin installs): not
+    grown, its size is virtual; `fill-lv` is refused ("/ is on thin LV
+    qubes_dom0/root; the new room goes to its pool with --fit
+    vda=fill"), and `fill` grows the pool as today;
+  - a linear LV (every segment `striped`, one stripe): grows;
+  - RAID or mirror, striped over more than one stripe, cache, writecache,
+    VDO, integrity, a classic snapshot or the origin of one: refused
+    ("version 1 grows a linear LV"), `fill` still offered;
+  - LUKS on the LV: grows; the header stays where it is (as
+    `resize_inside` does for a partition, a kept LUKS2 header's `dynamic`
+    segment rule included), the opened device gains what the LV gained,
+    the filesystem inside with it;
+  - swap, a raw volume (`raw_volume`), a filesystem fit doesn't resize:
+    refused, no fall back to the next largest.
+  No other LV changes.  Where the group also has a thin pool and `/` is
+  linear, `/`'s LV takes the new extents and the pool keeps its size.
+- **Where the extents go.**  The PV's new extents, `old pe_count` to
+  `new pe_count - 1`, all go to the chosen LV and only they: its last
+  segment (by `start_extent`) is lengthened when it ends at the PV's old
+  last extent, else a segment is added (`start_extent` the LV's extents,
+  `extent_count` the gain, `striped`, one stripe, `[pv, old pe_count]`).
+  The extents the group had free at the backup stay free where they
+  were, and nothing moves, so no compaction: the mirror of the shrink's
+  largest-LV path in `resize_vg` without `rewrite_lvs`' renumbering.  The
+  tail both share (the LV's `size_bytes`, its dm device's `size_bytes`
+  and `size`, LUKS, then `resize_fs`) becomes one helper.  vgcfgrestore
+  makes the group from the fitted metadata as it does for a shrink;
+  commands.rs needs nothing new (lvcreate is only for thin pools, which
+  `fill-lv` leaves alone).
+- **The filesystem.**  Load makes it anew (mkfs) at the plan's size.  One
+  that filled its LV at the backup (its size the LV's, or one whose mkfs
+  fills its device: btrfs on one device, f2fs, JFS, NILFS2) takes the
+  whole new LV: ext2/3/4 by `ext_resized`'s groups, XFS by its blocks
+  (the last allocation group rule).  One that didn't fill its LV keeps its
+  size (`resize_fs`'s rule, restore fidelity), so growing the LV would
+  only add room inside it: `fill-lv` is refused for it ("the ext4 on
+  vg/root was 40 GB in a 50 GB LV at the backup, so it keeps its size")
+  and the screen doesn't offer it.  Nothing shrinks, so no data check.
+- **What the plan says.**  `sizes[].grow` gains `lv`: null where `fill`
+  already grows what is mounted (`mount_stays` null), where the largest
+  partition holds no LVM, or where `grow.possible` is false; else
+  `{"possible", "name", "mount", "old_bytes", "to_bytes", "why"}`, fit's
+  own outcome of `fill-lv` for the pair: `name` `vg/root`, `mount` its
+  filesystem's mount (`/`, or `/home` for the largest), the LV's size now
+  and with `fill-lv`, or `possible` false and fit's sentence.  The outer
+  fields keep describing `fill`, so an older bko-rescue reads them as
+  today.  The plan document's `fit[]` entry gains `lv` (`{"name",
+  "mount", "what", "old_bytes", "new_bytes"}`, `what` as the report names
+  it: "ext4", "xfs on LUKS"), null for any other flag, with the note
+  "vg/root grows by 500 GB (all 119209 new extents), and its ext4 with
+  it" in place of "which stay free in it"; the report's line "  vg/root
+  (ext4) grows by 500 GB: 465 GB -> 965 GB".  `plan_sha256` covers it
+  without a new field: the vgcfgrestore metadata and the mkfs size
+  differ, and both are hashed.  `features` gains `fit_fill_lv` (the api
+  document's and the image marker's `holt_features`), and bko-rescue
+  offers the third row only where it is there.
+- **Tests (phase B).**  fit: `fill_lv_grows_the_roots_lv_and_its_fs`
+  (ext4 and XFS root LVs, a swap LV beside, the last segment lengthened
+  and the added-segment case, the free extents of the backup kept where
+  they were, the dm device's and the filesystem's new sizes),
+  `fill_lv_takes_the_largest_without_root` (/home), LUKS on the LV,
+  linear root beside a thin pool (the pool keeps its size), and the
+  refusals: thin root, raid1, a snapshot's origin, swap largest, a tie,
+  a filesystem that didn't fill its LV, no LVM, a smaller disk, two PVs.
+  `wrote` on a `fill-lv` table (gives `fill`), the record guard and the
+  status size check (target.rs, status.rs with a fake node size).  mod.rs
+  `fit_per_disk_arguments` (`vda=fill-lv`; `vda=fill-lv%` and twice
+  refused).  jsonout: `grow.lv`, `fit[].lv`, `fit_fill_lv`, and
+  `plan_sha256` differing between `fill` and `fill-lv`.  bko-rescue: see
+  rescue-screens.md's "A much bigger disk: grow an LV too".  HoltTest1:
+  ht1.sh's `HT_FIT=fill-lv` with `HT_VARIANT=bigger` (a guest whose root
+  is a linear LV: rocky10-lvm first; the guest list is the user's call),
+  judged with
+  `judge.py --fit` and the fsmeta comparison CLAUDE.md asks of a change to
+  restore output: every file's metadata as the source's, only the grown
+  LV's and its filesystem's sizes differ; then the same guest with
+  `HT_FIT=fill` to show `fill` unchanged.  The farm runs are the user's.
+
+Open points (the user's, each with a recommendation):
+
+- **37a** The spelling.  *Recommended:* `fill-lv`.  Or `fill+lv`, or a
+  separate `--fit-lv SRC`.
+- **37b** No `/` in the group.  *Recommended:* the largest LV, named on
+  the screen by its mount (`/home`), as approved.  Or offer it only for
+  `/`.
+- **37c** Thin root.  *Recommended:* refused (the pool takes the room
+  with `fill`, as today).  Or grow the pool and the thin LV's virtual
+  size with it (lvcreate -V at the new size: a commands.rs change).
+- **37d** A filesystem that didn't fill its LV.  *Recommended:* refused,
+  fidelity keeping its size.  Or grow the LV only (the room inside it).
+- **37e** The little bigger offer (10 % or less).  *Recommended:* stays
+  partition-only, as built; the much bigger screen alone has the third
+  row.  Or the offer grows the LV where `grow.lv.possible`.
+- **37f** The status size check after a reboot.  *Recommended:* as above
+  (one LV, only with `fill`/`fill-lv`).  Or the record guard alone,
+  accepting that a resume after a reboot with the other flag isn't
+  caught.
+- **37g** Estimate.  About 1.5 d (fit and the guards 0.75 d, bko-rescue
+  0.5 d, docs and ht1.sh 0.25 d), plus the user's farm runs.
+
 ## Stopping, resuming, the copy marks and the erase gate
 
 ### Stop (J7)
@@ -6505,7 +6648,10 @@ Built 2026-12-07 (RT10N_FIX).
     choice: the later step, fill also grows one LV (the root's, or the
     largest) and its filesystem into the new extents, a choice on the much
     bigger screen, about 1 d with HoltTest1 `bigger`+fill on an LVM guest;
-    not built yet, and until it is version 1 keeps today's behaviour).  `--fit SRC=fill` grows the largest
+    not built yet, and until it is version 1 keeps today's behaviour; the
+    concrete text, `--fit SRC=fill-lv`, is "Fill that grows one LV too"
+    under "Disks of another size", written 2026-12-09, waiting for the
+    user's OK with its open points 37a to 37g).  `--fit SRC=fill` grows the largest
     partition.  A filesystem that filled it grows with it.  But where the
     partition holds LVM, the new extents stay free in the volume group
     (no LV grows); a thin pool takes them, its thin volumes keeping their

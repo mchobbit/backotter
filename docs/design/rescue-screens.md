@@ -1071,9 +1071,10 @@ Old disk 1 put on the CT1000P3PSSD8, 500 GB bigger.
   system partition (/) keeps its size: bko-holt says ...", the row "Grow
   sda3 to 965 GB, to fill the disk", and Review "sda3 grows from 465 GB
   to 965 GB, to fill the disk, as you chose.  / keeps its size: the new
-  room is left inside sda3."  (holt-json.md's open question 37: whether
-  a later step grows the LV too.)  The little bigger offer is worded the
-  same way.
+  room is left inside sda3."  (holt-json.md's open question 37: the
+  later step that grows the LV too is "A much bigger disk: grow an LV
+  too" below, not built.)  The little bigger offer is worded the same
+  way.
 - Where an MBR entry's reach stops the grow short of the disk's end
   (`grow.unused_bytes`), the body says "can grow as far as an MBR
   partition reaches, leaving N unused:", the row "Grow / to N, as far as
@@ -1086,6 +1087,76 @@ Old disk 1 put on the CT1000P3PSSD8, 500 GB bigger.
 - A disk 10 % bigger or less gets the offer instead, worded for growing.
 - OK takes the choice and goes back to the overview, as Enter on the disk
   list does.  Esc and Back go to the disk's list with nothing changed.
+
+### A much bigger disk: grow an LV too
+
+Phase A text, 2026-12-09 (holt-json.md's open question 37, "Fill that
+grows one LV too"): not built, waiting for the user's OK.  The same
+screen as above, where sda3 holds LVM and `/` is the linear LV vg/root,
+450 GB at the backup:
+
+```text
+ BackOtter rescue                                                          Disks
+
+
+  ┌──────────────────────── This disk is much bigger ────────────────────────┐
+  │                                                                          │
+  │ Old disk 1 (Samsung SSD 870 EVO 500GB) was 500 GB.  The disk you chose,  │
+  │ CT1000P3PSSD8, is 1.00 TB: 500 GB bigger.                                │
+  │                                                                          │
+  │ The partitions can stay as they were, with the extra 500 GB left free at │
+  │ the end of the disk.  Or the largest partition (sda3) can grow to fill   │
+  │ it, and the system partition (/, LVM's vg/root inside sda3) with it:     │
+  │   sda3:  465 GB -> 965 GB                                                │
+  │   /:     450 GB -> 950 GB                                                │
+  │ Grown alone, sda3 leaves / its size: the new room stays free in vg.      │
+  │ The other partitions stay as they were either way.                       │
+  │                                                                          │
+  │  ┌────────────────────────────────────────────────────────────────────┐  │
+  │  │ (*) Keep the old sizes, and leave 500 GB free                      │  │
+  │  │ ( ) Grow sda3 to 965 GB, to fill the disk                          │  │
+  │  │ ( ) Grow sda3 and / (vg/root) to fill the disk: / to 950 GB        │  │
+  │  └────────────────────────────────────────────────────────────────────┘  │
+  │                                                                          │
+  │                  <  OK  >    < Raw output >    < Back >                  │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+ Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back
+```
+
+- The third row is there only where `sizes[].grow.lv.possible` is true
+  and the stick's bko-holt has `fit_fill_lv`; its new size is
+  `grow.lv.to_bytes`, the mount and LV `grow.lv.mount` and
+  `grow.lv.name` (`/home (vg/home)` where the group holds no `/` and
+  bko-holt took the largest).  Without it the screen is the one above,
+  word for word.  Where `grow.lv.possible` is false, the body adds
+  bko-holt's `grow.lv.why` after "keeps its size" ("/ is on thin LV
+  ...", "the ext4 on vg/root was 40 GB in a 50 GB LV ...").
+- Keep is still chosen at first; the partition-only row keeps its text.
+  The body's two "old -> new" lines replace "Old size / New size" when
+  the third row is there; "Grown alone, ..." is `grow.mount_stays` put
+  short.
+- Choosing it runs the second `plan --json` with `--fit SRC=fill-lv`
+  and keeps the mapping with that flag (`Fit::FillLv` beside
+  `Fit::Fill`); refused there, that row goes, the body says why, and the
+  screen is shown again with Keep and partition-only Grow.
+- Review: "sda3 grows from 465 GB to 965 GB, to fill the disk, and /
+  (vg/root) from 450 GB to 950 GB with it, as you chose."  Where an MBR
+  entry's reach stops it: "as far as an MBR partition reaches" in place
+  of "to fill the disk", and the row "Grow sda3 and / (vg/root) as far as
+  it reaches: / to N".
+- The list row, once chosen or while open: "500 GB bigger: left free, or
+  / grows (you choose)", as where the partition's filesystem grows; with
+  `mount_stays` and no third row it stays "or sda3 grows".
+- The little bigger offer (10 % or less) stays partition-only
+  (holt-json.md's 37e).
+- Tests (phase B): strings' `a_grow_says_how_far_and_what_stays` gains the
+  LV sentences; disks' branches: the third row offered, refused by its
+  second plan, `grow.lv` absent (an older bko-holt), `fit_fill_lv`
+  absent, `grow.lv.possible` false with its why; app-test.py's screens
+  with a new fixture app-lovelace-lv (its goldens), pty-test.py and
+  demo-test.py as they stand; the czerny build (cargo 1.85.1).
 
 ## 6. Passphrases
 

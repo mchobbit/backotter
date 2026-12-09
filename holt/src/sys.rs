@@ -399,6 +399,8 @@ pub struct Sys {
     /// dump's --keyboard-desktop: the keyboard section reads the users'
     /// own desktop layouts under their homes (`crate::keyboard`).
     keyboard_desktop: bool,
+    /// `tree_handle`'s answers for a --sysroot or a test, by path.
+    handles: HashMap<String, crate::ovlorigin::Handle>,
 }
 
 impl Sys {
@@ -411,6 +413,7 @@ impl Sys {
             warnings: RefCell::new(Vec::new()),
             sys_tz: None,
             keyboard_desktop: false,
+            handles: HashMap::new(),
         }
     }
 
@@ -437,6 +440,29 @@ impl Sys {
     pub fn with_keyboard_desktop(mut self, on: bool) -> Self {
         self.keyboard_desktop = on;
         self
+    }
+
+    /// As though `tree_handle` found H at ABS (tests).
+    pub fn with_handle(mut self, abs: &str, h: crate::ovlorigin::Handle) -> Self {
+        self.handles.insert(abs.to_string(), h);
+        self
+    }
+
+    /// The file handle (`name_to_handle_at(2)`) of REL in the filesystem
+    /// mounted at BASE, as that filesystem alone has it: what is mounted
+    /// over BASE/REL on the running system isn't what is named
+    /// (`crate::ovlorigin::handle_beneath`).  None unprivileged, where the
+    /// kernel can't say, and for a --sysroot or a test (unless
+    /// `with_handle` gave one).
+    pub fn tree_handle(&self, base: &str, rel: &str) -> Option<crate::ovlorigin::Handle> {
+        if self.root != Path::new("/") {
+            let abs = format!("{}/{rel}", base.trim_end_matches('/'));
+            return self.handles.get(&abs).cloned();
+        }
+        if !self.privileged {
+            return None;
+        }
+        crate::ovlorigin::handle_beneath(Path::new(base), rel).ok()
     }
 
     /// Whether the users' desktop layouts are read (--keyboard-desktop).

@@ -339,6 +339,34 @@ def fallback_boot(src, dst):
             "(BootCurrent and the loader's evidence not compared)")
 
 
+
+# GRUB 2.16's 31_efi_bootnext: a top-level menu entry "DESCRIPTION (EFI
+# BootNext)" for each Boot#### entry in the NVRAM of the machine grub-mkconfig
+# runs on.  The restored grub.cfg is load's boot stage's, in the rescue
+# session: the rescue VM's NVRAM, its disks and its own entries
+# (holt:gentoo-systemd, t2h-20261209T1130-42b0 on chopin: "UEFI Misc Device
+# 2", "Ubuntu").  A title in a submenu (">") isn't one.
+GRUB_BOOTNEXT = re.compile(r"^[^>]* \(EFI BootNext\)$")
+
+
+def grub_bootnext(src, dst):
+    """GRUB's EFI BootNext entries left out of both dumps' grub_cfg.entries
+    (the NVRAM's own entries are boot.efi's, compared as ever); the note
+    saying so when the two differed in them, else None."""
+    left = []
+    for d in (src, dst):
+        g = ((d.get("boot") or {}).get("grub") or {}).get("grub_cfg")
+        ents = g.get("entries") if isinstance(g, dict) else None
+        if not isinstance(ents, list):
+            left.append([])
+            continue
+        left.append([e for e in ents if isinstance(e, str) and GRUB_BOOTNEXT.match(e)])
+        g["entries"] = [e for e in ents if not (isinstance(e, str) and GRUB_BOOTNEXT.match(e))]
+    if left[0] == left[1]:
+        return None
+    return (f"GRUB's EFI BootNext entries (31_efi_bootnext) not compared ({len(left[0])} on the source, {len(left[1])} restored): "
+            "grub-mkconfig makes one for each boot entry in the NVRAM it runs on, the restored one in load's boot stage, in the rescue session")
+
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.
 # An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
 # bko-holt lacks it; properties.size, compared, says the same.
@@ -4154,6 +4182,9 @@ def main():
     fb = fallback_boot(src, dst)
     if fb:
         print(fb)
+    gb = grub_bootnext(src, dst)
+    if gb:
+        print(gb)
     # Lists whose order is the boot's, not the layout's: ZFS mounts its
     # datasets in parallel.
     for d in (src, dst):

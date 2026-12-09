@@ -6,7 +6,9 @@
 #   - the contents, identical (size and a digest of every non-zero 4 KiB
 #     block with its offset; holes are read as zeros, not read);
 #   - unix.sparse as the backing tool marked it, against S3's rule (sizes,
-#     st_blocks and the SEEK_HOLE probe of the source);
+#     st_blocks, the SEEK_HOLE probe of the source and, where its blocks
+#     cover its size, on Linux, FIEMAP: s3 below, the tools' rule and
+#     fsmeta's);
 #   - st_blocks of the source and the restored file, against SPEC3 3 (as
 #     revised for round 9) for a file S3 marks: where the source's holes are
 #     B-aligned (B: the destination's f_bsize, at least 512, 4096 if not
@@ -19,7 +21,8 @@
 #     told from the data, one sector per copy of an indirect block more
 #     (zslack below: 8 KiB with ashift 12), reported where it is taken.  A
 #     file S3 doesn't mark must come back dense (S5): not sparse by S3's own
-#     rule (its st_blocks cover its size, or SEEK_HOLE finds no hole).
+#     rule (SEEK_HOLE finds no hole, or its st_blocks cover its size and,
+#     where rule 3 probes, FIEMAP finds no gap).
 #     Without SEEK_DATA maps (OpenBSD, NetBSD, DragonFly) there is neither
 #     alignment nor metadata to go by: the bound with one block per blob
 #     alone;
@@ -215,6 +218,10 @@ cat >$H.c <<'C'
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#endif
 
 static const char *ename(int e) {
 	switch (e) {
@@ -229,6 +236,65 @@ static const char *ename(int e) {
 	}
 }
 
+#if defined(__linux__)
+/* <linux/fiemap.h>'s structs and FS_IOC_FIEMAP (the same number on every
+ * architecture), spelled out as the tools do: no kernel headers needed. */
+struct bko_fiemap_extent {
+	uint64_t logical, physical, length, reserved64[2];
+	uint32_t flags, reserved[3];
+};
+struct bko_fiemap {
+	uint64_t start, length;
+	uint32_t flags, mapped, count, reserved;
+	struct bko_fiemap_extent ext[64];
+};
+#define BKO_FS_IOC_FIEMAP 0xc020660bUL
+#define BKO_FIEMAP_EXTENT_LAST 0x1
+
+/* Whether the extents FIEMAP maps over [0, size) leave a gap, the tail past
+ * the last extent included (S3's rule 3, as restic-bko's fiemapExtentsGap
+ * and rustic_core's has_gap): every extent counts as allocated whatever its
+ * flags (unwritten, delayed allocation, ...).  0: none, 1: a gap, -errno:
+ * FIEMAP failed (-EAGAIN: a page that didn't move past its start). */
+static int fiemap_gap(int fd, off_t size) {
+	static struct bko_fiemap fm;
+	uint64_t end = (uint64_t)size, covered = 0, from;
+	uint32_t i;
+
+	if (size <= 0)
+		return 0;
+	while (covered < end) {
+		memset(&fm, 0, sizeof(fm));
+		fm.start = covered;
+		fm.length = end - covered;
+		fm.count = 64;
+		while (ioctl(fd, BKO_FS_IOC_FIEMAP, &fm) != 0)
+			if (errno != EINTR)
+				return -errno;
+		if (fm.mapped == 0)
+			return 1;
+		from = covered;
+		for (i = 0; i < fm.mapped && i < 64; i++) {
+			struct bko_fiemap_extent *e = &fm.ext[i];
+
+			if (e->logical > covered)
+				return 1;
+			if (e->logical + e->length < e->logical)
+				covered = end;
+			else if (e->logical + e->length > covered)
+				covered = e->logical + e->length;
+			if (covered >= end)
+				return 0;
+			if (e->flags & BKO_FIEMAP_EXTENT_LAST)
+				return 1;
+		}
+		if (covered == from)
+			return -EAGAIN;
+	}
+	return 0;
+}
+#endif
+
 static int openr(const char *p, struct stat *st) {
 	int fd = open(p, O_RDONLY);
 
@@ -239,8 +305,9 @@ static int openr(const char *p, struct stat *st) {
 	return fd;
 }
 
-/* size, st_blocks, st_blksize, f_bsize, the SEEK_HOLE probe at 0, and the
- * data extents ("start-end" byte ranges, end exclusive). */
+/* size, st_blocks, st_blksize, f_bsize, the SEEK_HOLE probe at 0, on Linux
+ * statfs's f_type and whether FIEMAP finds a gap (S3's rule 3), and the data
+ * extents ("start-end" byte ranges, end exclusive). */
 static int map(const char *p) {
 	struct stat st;
 	struct statvfs sv;
@@ -249,6 +316,19 @@ static int map(const char *p) {
 
 	printf("size=%lld blocks=%lld blksize=%ld fsbsize=%lu", (long long)st.st_size,
 	    (long long)st.st_blocks, (long)st.st_blksize, fsb);
+#if defined(__linux__)
+	{
+		struct statfs sf;
+		int g = fiemap_gap(fd, st.st_size);
+
+		if (fstatfs(fd, &sf) == 0)
+			printf(" fstype=0x%lx", (unsigned long)sf.f_type & 0xffffffffUL);
+		if (g < 0)
+			printf(" gap=err:%s", ename(-g));
+		else
+			printf(" gap=%s", g ? "yes" : "no");
+	}
+#endif
 #if defined(SEEK_HOLE) && defined(SEEK_DATA)
 	{
 		off_t h = lseek(fd, 0, SEEK_HOLE), off, d, e;
@@ -458,7 +538,7 @@ C
 # no gcc): the digests are SHA-256 rather than FNV-1a, and are compared only
 # with each other.
 cat >$H.py <<'PY'
-import errno, hashlib, os, resource, subprocess, sys, time
+import errno, fcntl, hashlib, os, resource, struct, subprocess, sys, time
 
 NAMES = {errno.EINVAL: "EINVAL", errno.ENXIO: "ENXIO", errno.EOPNOTSUPP: "EOPNOTSUPP", errno.ENOTTY: "ENOTTY"}
 if getattr(errno, "ENOTSUP", errno.EOPNOTSUPP) != errno.EOPNOTSUPP:
@@ -485,6 +565,59 @@ def extents(fd, size):
     return out, None
 
 
+FIEMAP_HDR = struct.Struct("=QQIIII")       # struct fiemap (32 bytes)
+FIEMAP_EXT = struct.Struct("=QQQQQIIII")    # struct fiemap_extent (56 bytes)
+FIEMAP_PAGE = 64
+
+
+def fiemap_gap(fd, size):
+    """As the C helper's fiemap_gap (S3's rule 3): whether the extents FIEMAP
+    maps over [0, size) leave a gap; every extent counts as allocated.  True,
+    False, or the name of the error."""
+    if size <= 0:
+        return False
+    covered = 0
+    while covered < size:
+        buf = bytearray(FIEMAP_HDR.size + FIEMAP_PAGE * FIEMAP_EXT.size)
+        FIEMAP_HDR.pack_into(buf, 0, covered, size - covered, 0, 0, FIEMAP_PAGE, 0)
+        while True:
+            try:
+                fcntl.ioctl(fd, 0xC020660B, buf, True)
+                break
+            except InterruptedError:
+                continue
+            except OSError as e:
+                return ename(e.errno)
+        mapped = FIEMAP_HDR.unpack_from(buf, 0)[3]
+        if mapped == 0:
+            return True
+        frm = covered
+        for i in range(min(mapped, FIEMAP_PAGE)):
+            logical, _, length, _, _, flags, _, _, _ = FIEMAP_EXT.unpack_from(buf, FIEMAP_HDR.size + i * FIEMAP_EXT.size)
+            if logical > covered:
+                return True
+            covered = max(covered, logical + length)
+            if covered >= size:
+                return False
+            if flags & 1:  # FIEMAP_EXTENT_LAST
+                return True
+        if covered == frm:
+            return ename(errno.EAGAIN)
+    return False
+
+
+def fstype(fd):
+    """statfs(2)'s f_type (the first field of struct statfs), or None."""
+    try:
+        import ctypes
+        buf = ctypes.create_string_buffer(512)
+        if ctypes.CDLL(None, use_errno=True).fstatfs(fd, buf) != 0:
+            return None
+        return ctypes.c_ulong.from_buffer(buf).value & 0xffffffff
+    except Exception:
+        return None
+
+
 def fmap(p):
     fd = os.open(p, os.O_RDONLY)
     st = os.fstat(fd)
@@ -493,6 +626,12 @@ def fmap(p):
     except OSError:
         fsb = 0
     line = "size=%d blocks=%d blksize=%d fsbsize=%d" % (st.st_size, st.st_blocks, st.st_blksize, fsb)
+    if sys.platform.startswith("linux"):
+        ft = fstype(fd)
+        if ft is not None:
+            line += " fstype=0x%x" % ft
+        g = fiemap_gap(fd, st.st_size)
+        line += " gap=" + (("yes" if g else "no") if isinstance(g, bool) else "err:" + g)
     if hasattr(os, "SEEK_DATA"):
         try:
             line += " hole0=%d" % os.lseek(fd, 0, os.SEEK_HOLE)
@@ -708,7 +847,10 @@ put hole-end 0 $M; truncate -s 8388608 hole-end
 # A hole and then 100 bytes of data at EOF, in a block of their own.
 truncate -s 8388708 tail-at-eof
 dd if=/dev/urandom of=tail-at-eof bs=1 seek=8388608 count=100 conv=notrunc 2>/dev/null
-# 4 KiB data and 4 KiB holes, 256 of each; the same with 64 KiB.
+# 4 KiB data and 4 KiB holes, 256 of each; the same with 64 KiB.  On XFS
+# holes-4k's 256 writes, each its own open and close, keep XFS's speculative
+# preallocation past EOF, and its st_blocks cover its size (2088 KiB of 2
+# MiB): S3's rule 3 (FIEMAP) finds its holes all the same.
 i=0; while [ $i -lt 256 ]; do put holes-4k $((2 * i)) 1; i=$((i + 1)); done
 truncate -s $((512 * 4096)) holes-4k
 i=0; while [ $i -lt 32 ]; do put holes-64k $((32 * i)) 16; i=$((i + 1)); done
@@ -719,8 +861,8 @@ put mixed 5003 7; put mixed 9000 256; truncate -s $((48 * 1048576)) mixed
 # Data inside one blob, holes on both sides.
 truncate -s 4194304 one-blob; put one-blob 384 2
 # All hole; all data; written zeros; preallocated (posix_fallocate: on Linux
-# unwritten extents, which SEEK_HOLE takes for holes but st_blocks counts:
-# not marked, S3 1).
+# unwritten extents, which SEEK_HOLE takes for holes but st_blocks and FIEMAP
+# count: not marked, S3 1 and rule 3).
 truncate -s 67108864 all-hole
 put full 0 $((8 * M))
 dd if=/dev/zero of=zeros-written bs=4096 count=$((8 * M)) 2>/dev/null
@@ -748,27 +890,57 @@ for f in $files; do
     $H map "$SRC/$f" >"$OUT/map.src.$f"
     $H digest "$SRC/$f" >"$OUT/digest.src.$f"
 done
-# S3's mark for each source file, from its lstat and probe; s3 for any
+# S3's mark for each source file, from its lstat and probes; s3 for any
 # helper map line (a restored file's too: dense is what S3 doesn't mark).
+# The tools' rule, the one fsmeta keeps too (d60381d0): restic-bko's
+# internal/fs hasHoles (0.20.0+backotter.4), rustic_core's osattrs/sparse.rs
+# decide (0.14.0+backotter.7).
+#   rule 2, fewer blocks than the size: holes where SEEK_HOLE finds one
+#     before the size; where it can't answer (EINVAL, ENOTSUP, EOPNOTSUPP,
+#     ENOTTY; on Linux JFS and nilfs2, whose generic SEEK_HOLE never finds
+#     one; an OS without it), holes; any other error, none.
+#   rule 3, blocks enough for the size (ext4 and XFS count extent-tree
+#     blocks and XFS its preallocation past EOF in st_blocks, which can hide
+#     real holes): on Linux only, and not on a file system without FIEMAP
+#     (nofiemap_fs: ZFS, tmpfs, NFS, FUSE, ceph, JFS, nilfs2, the tools'
+#     noFiemapFS/NO_FIEMAP_FS), holes where SEEK_HOLE finds one before the
+#     size and FIEMAP finds a gap in [0, size) (every extent, unwritten
+#     too, counts as allocated: a preallocated file has none); else none.
 case $os in Linux|FreeBSD|Darwin|SunOS) probe=1 ;; *) probe="" ;; esac
+nofiemap_fs="0x2fc12fc1 0x1021994 0x6969 0x65735546 0xc36400 0x3153464a 0x3434"
 expect_mark() { s3 "$(cat "$OUT/map.src.$1")"; }  # FILE
 s3() {  # MAP-LINE
     m=$1
-    sz=$(field size "$m") bl=$(field blocks "$m") h=$(field hole0 "$m")
-    [ "$sz" -gt 0 ] && [ $((bl * 512)) -lt "$sz" ] || { echo no; return; }
+    sz=$(field size "$m") bl=$(field blocks "$m") h=$(field hole0 "$m") ft=$(field fstype "$m")
+    [ "$sz" -gt 0 ] || { echo no; return; }
+    if [ $((bl * 512)) -ge "$sz" ]; then
+        [ "$os" = Linux ] || { echo no; return; }
+        if [ -n "$ft" ]; then
+            case " $nofiemap_fs " in *" $ft "*) echo no; return ;; esac
+        else
+            # A helper that couldn't read f_type (Python without ctypes):
+            # the file system this run made.
+            case $FS in zfs|tmpfs) echo no; return ;; esac
+        fi
+        case $h in ''|err:*|none) echo no; return ;; esac
+        [ "$h" -lt "$sz" ] && [ "$(field gap "$m")" = yes ] && echo yes || echo no
+        return
+    fi
     [ -n "$probe" ] || { echo yes; return; }
+    if [ "$os" = Linux ]; then case $ft in 0x3153464a|0x3434) h=err:EOPNOTSUPP ;; esac; fi
     case $h in
         err:EINVAL|err:ENOTSUP|err:EOPNOTSUPP|err:ENOTTY) echo yes ;;
         err:*|none) echo no ;;
         *) [ "$h" -lt "$sz" ] && echo yes || echo no ;;
     esac
 }
-echo "== the source (KiB allocated, size; extents by SEEK_DATA/SEEK_HOLE)"
+echo "== the source (KiB allocated, size; extents by SEEK_DATA/SEEK_HOLE; FIEMAP gap, Linux)"
 for f in $files; do
     m=$(cat "$OUT/map.src.$f")
-    printf '  %-14s %9s KiB of %12s  hole0 %-12s %5s extents, %s data bytes; S3 mark: %s\n' "$f" \
+    g=$(field gap "$m")
+    printf '  %-14s %9s KiB of %12s  hole0 %-12s %5s extents, %s data bytes%s; S3 mark: %s\n' "$f" \
         $(($(field blocks "$m") / 2)) "$(field size "$m")" "$(field hole0 "$m")" "$(field nextents "$m")" \
-        "$(field data "$m")" "$(expect_mark $f)"
+        "$(field data "$m")" "${g:+, gap $g}" "$(expect_mark $f)"
 done
 
 failed=""

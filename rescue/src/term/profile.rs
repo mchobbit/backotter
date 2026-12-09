@@ -41,6 +41,9 @@ pub enum Os {
     DragonFly,
     Illumos,
     Haiku,
+    /// Development only (the tests, the pty runs and `--demo` on the
+    /// Mac): never a rescue platform, so no row of the table is its.
+    MacOs,
 }
 
 impl Os {
@@ -52,6 +55,7 @@ impl Os {
             "openbsd" => Os::OpenBsd,
             "dragonfly" => Os::DragonFly,
             "illumos" => Os::Illumos,
+            "macos" => Os::MacOs,
             _ => Os::Haiku,
         }
     }
@@ -65,6 +69,7 @@ impl Os {
             Os::DragonFly => "dragonfly",
             Os::Illumos => "illumos",
             Os::Haiku => "haiku",
+            Os::MacOs => "macos",
         }
     }
 }
@@ -174,11 +179,14 @@ fn locale_utf8(f: &Facts) -> bool {
     })
 }
 
-/// A pseudo-terminal: `pts/N` everywhere, and the old `ttyp0`-style names
-/// on NetBSD and OpenBSD (OpenBSD has only those).
+/// A pseudo-terminal: `pts/N` everywhere, the old `ttyp0`-style names
+/// on NetBSD and OpenBSD (OpenBSD has only those), and macOS's `ttysNNN`.
 pub fn is_pty(os: Os, tty: &str) -> bool {
     if tty.starts_with("pts/") {
         return true;
+    }
+    if os == Os::MacOs {
+        return tty.strip_prefix("ttys").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
     }
     let b = tty.as_bytes();
     matches!(os, Os::NetBsd | Os::OpenBsd)

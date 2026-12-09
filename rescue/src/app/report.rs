@@ -91,6 +91,7 @@ pub fn mount_argv(os: Os, dev: &str, dir: &Path) -> (Vec<String>, Vec<String>) {
         Os::NetBsd | Os::OpenBsd => vec!["mount_msdos", dev, &d],
         Os::Illumos => vec!["mount", "-F", "pcfs", dev, &d],
         Os::Haiku => vec!["mount", "-t", "fat", dev, &d],
+        Os::MacOs => vec!["mount", "-t", "msdos", dev, &d],
     };
     let umount = match os {
         Os::Haiku => vec!["unmount", d.as_str()],

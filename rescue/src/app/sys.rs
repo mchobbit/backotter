@@ -1025,8 +1025,14 @@ mod tests {
     fn a_dry_runs_load_is_a_child_in_a_session_of_its_own() {
         let base = scratch("load");
         let mut sys = RealSys::new(base.clone(), base.clone());
-        // Its session id (/proc/self/stat's field 6) is its own pid.
-        let script = "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3";
+        // Its session id (/proc/self/stat's field 6) is its own pid.  No
+        // /proc on macOS (development only), whose ps gives no session id:
+        // its process group there, which setsid made its own too.
+        let script = if cfg!(target_os = "linux") {
+            "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else {
+            "set -- $(ps -o pgid= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        };
         let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
         let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
         let mut j = sys.start_load(c, How::Child, &ev, &er).unwrap();

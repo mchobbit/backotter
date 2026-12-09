@@ -218,9 +218,9 @@ strip = true
 - `src/json.rs` is `#[path = "../../holt/src/json.rs"] mod json;`.  The
   build scripts ship the tree from the repo root, `rescue/` plus
   `holt/src/json.rs`, so the relative path holds in a guest.
-- An unsupported `target_os` is a `compile_error!`, not a silent stub.  The
-  Mac can't build it (it has no Rust, and macOS isn't a family); tests run
-  on the farm.
+- An unsupported `target_os` is a `compile_error!`, not a silent stub.
+  macOS builds too, for development only ("Testing", 2026-12-09): never a
+  family of the images.
 - Rust features used are all older than 1.85: `offset_of!` (1.77, for the
   header test), `IsTerminal` (1.70), `OnceLock` (1.70).
 
@@ -910,6 +910,22 @@ Where they run: `cargo test` and the pty runs on a Linux farm host, in RAM,
 as `gate:holt` does; a `gate:rescue` layer for GateTest2 is open question 5.
 The fixtures for RT8 are written by hand from ui.md's examples, and recorded
 again from real runs once RT10 lands.
+
+On the Mac, for development only (approved 2026-12-09): ffi.rs has a
+`target_os = "macos"` family (aarch64 and x86_64) from the macOS SDK's
+headers: 4.4BSD's termios with `unsigned long` flags and speeds (72
+bytes, c_cc at 32), TIOCGWINSZ and PENDIN as the BSDs', `nfds_t` an
+`unsigned int`, and statvfs's `f_bavail` a 4-byte `fsblkcnt_t` at 24.
+The header test runs there and agrees (54 facts, 10 symbols; check.sh
+drops Mach-O's leading `_`), and the x86_64 SDK gives the same facts.
+`Os::MacOs` has no row in the profile table: its `ttysNNN` ptys take the
+ssh rule.  `cargo test`, the goldens, the byte streams, the fuzz-style
+tests and the three pty runs pass there; the pty tools allow, on darwin
+only, for a pty revoked when its session leader exits, a typed ^D echoed
+as `^D` and two backspaces, and output in 1 KiB pieces.  Nothing ships
+for macOS (images, build-holt.sh, img-refresh-rescue.sh and bincheck have
+no macOS entry), and the Linux farm run stays the reference
+(rescue/README.md, "On the Mac").
 
 ## Dry run
 

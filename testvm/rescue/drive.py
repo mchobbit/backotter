@@ -109,9 +109,23 @@ class Pty:
         if not r:
             return b""
         try:
-            return os.read(self.master, 65536)
+            b = os.read(self.master, 65536)
         except OSError:
             return None
+        if sys.platform == "darwin":
+            # macOS's pty (development only) passes 1 KiB at a time, so a
+            # frame comes in pieces a fraction of a millisecond apart,
+            # where Linux's comes whole: take the pieces that follow at
+            # once, so a frame isn't judged half drawn.
+            while b and select.select([self.master], [], [], 0.02)[0]:
+                try:
+                    more = os.read(self.master, 65536)
+                except OSError:
+                    break
+                if not more:
+                    break
+                b += more
+        return b
 
     def hang_up(self):
         """Close the master: the kernel hangs the terminal up, and the
@@ -171,6 +185,11 @@ class PlainCheck:
         self.dec = codecs.getincrementaldecoder("utf-8")("strict")
 
     def feed(self, data):
+        if sys.platform == "darwin":
+            # macOS's tty (development only) echoes a typed ^D as "^D" and
+            # two backspaces, as 4.4BSD's does; Linux's echoes nothing.
+            # The kernel's bytes, not bko-rescue's.
+            data = data.replace(b"^D\x08\x08", b"")
         for i, b in enumerate(data):
             if b == 0x1b or (b < 0x20 and b not in (0x09, 0x0a, 0x0d)) or b == 0x7f:
                 raise screen.Fault("plain mode, byte %d: 0x%02x" % (self.n + i, b))
@@ -372,7 +391,15 @@ class Drive:
         return self.code
 
     def attrs(self):
-        return termios.tcgetattr(self.t.slave)
+        try:
+            return termios.tcgetattr(self.t.slave)
+        except termios.error:
+            # macOS (development only) revokes the pty once its session's
+            # leader exits, so our slave fd is dead; its master shares the
+            # one termios and still reads it.
+            if sys.platform != "darwin":
+                raise
+            return termios.tcgetattr(self.t.master)
 
     def settings_back(self):
         return self.attrs() == self.t.before

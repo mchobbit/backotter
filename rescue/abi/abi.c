@@ -8,6 +8,8 @@
  * below is a conflicting type, and so a failed build, if ours is wrong.
  * And with -DBKO_STATVFS_BUF=<bytes>, ffi.rs's statvfs buffer: the "room"
  * line says whether this system's struct statvfs fits in it.
+ *
+ * It runs on macOS too (__APPLE__), bko-rescue's development-only platform.
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -84,7 +86,7 @@ int main(int argc, char **argv)
 	CONST(ECHONL);
 	CONST(ISIG);
 	CONST(IEXTEN);
-#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
 	CONST(PENDIN);
 #endif
 	CONST(VMIN);

@@ -47,7 +47,8 @@ bko-rescue started, followed again (`run.json`).
 
 ## Building and testing
 
-The Mac has no Rust.  On a farm host, from the repo root:
+On a farm host, from the repo root (the reference run; the Mac runs the
+same, "On the Mac" below):
 
 ```sh
 rsync -aR --delete --exclude target rescue holt/src/json.rs holt/src/bip39-english.txt \
@@ -87,6 +88,36 @@ same `BKO_RESCUE_GOLDEN`.
 - `BKO_RESCUE_FUZZ=N`: cases for each fuzz-style test (default 100,000;
   `cargo test --release` for long runs, as
   `BKO_RESCUE_FUZZ=5000000 cargo test --release --locked --offline`).
+
+### On the Mac (development only)
+
+macOS (aarch64 and x86_64) builds for development only: `cargo test`,
+the goldens, the byte streams, the fuzz-style tests, the header test, the
+three pty runs and `--demo` run there.  It is never a rescue platform:
+no image, `build-holt.sh`, `img-refresh-rescue.sh` or bincheck names it,
+and what only a rescue system does (mounting the stick, a restore's
+`bko-holt load`) isn't ported.  From `rescue/`, with rustup's cargo (the
+1.85 floor too: `rustup toolchain install 1.85 --profile minimal`, then
+`cargo +1.85 test`), a target directory of your own so `target/` stays
+the farm's:
+
+```sh
+export CARGO_TARGET_DIR=$TMPDIR/bko-rescue-target B=$TMPDIR/bko-rescue-target/debug/bko-rescue
+cargo build --locked --offline && cargo test --locked --offline &&
+  sh abi/check.sh $B &&
+  python3 ../testvm/rescue/pty-test.py $B &&
+  python3 ../testvm/rescue/demo-test.py $B &&
+  python3 ../testvm/rescue/app-test.py $B
+```
+
+The app's tests make their files under `/tmp` there, not macOS's long
+`$TMPDIR`, so the screens' paths wrap as on Linux.  The pty tools allow
+for three habits of macOS's ptys, on darwin only: the pty is revoked when
+its session's leader exits (the settings are read through the master),
+a typed ^D is echoed as `^D` and two backspaces (the kernel's, dropped
+from plain mode's check), and output comes 1 KiB at a time (the pieces
+that follow at once are read as one).  The farm's Linux run stays the
+reference: a change is tested there before it is committed.
 
 ## Building for a platform, and the spike (RT3)
 

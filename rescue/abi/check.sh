@@ -2,7 +2,8 @@
 # The header test: bko-rescue's view of the C ABI (`bko-rescue --abi`)
 # against this system's headers (abi.c), then the symbol each function
 # links to on both sides.  POSIX sh, cc and nm only, so it runs in every
-# build guest, the BSDs and illumos included.
+# build guest, the BSDs and illumos included, and on the Mac (macOS is a
+# development-only platform).
 #
 #   abi/check.sh PATH/TO/bko-rescue [CC]
 #
@@ -55,9 +56,15 @@ fi
 facts=$(wc -l <"$work/c.txt" | tr -d ' ')
 
 # Symbols: the name the C program imports for each function, from nm's
-# portable format (name first), without any @VERSION suffix.
+# portable format (name first), without any @VERSION suffix.  Mach-O
+# (macOS, development only) puts a '_' before every C name, on both
+# sides; that one goes, so the names compare as the ELF systems' do.
+case $(uname -s) in
+Darwin) strip_us=1 ;;
+*) strip_us=0 ;;
+esac
 syms() {
-    nm -P "$@" 2>/dev/null | awk '{ sub(/@.*/, "", $1); print $1 }' | sort -u
+    nm -P "$@" 2>/dev/null | awk -v us="$strip_us" '{ sub(/@.*/, "", $1); if (us) sub(/^_/, "", $1); print $1 }' | sort -u
 }
 syms -u "$work/abi" >"$work/c.syms"
 syms "$bin" >"$work/rs.syms"

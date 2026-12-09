@@ -83,7 +83,15 @@ class Pty:
         return code, err
 
     def attrs(self):
-        return termios.tcgetattr(self.slave)
+        try:
+            return termios.tcgetattr(self.slave)
+        except termios.error:
+            # macOS (development only) revokes the pty once its session's
+            # leader exits, so our slave fd is dead; its master shares the
+            # one termios and still reads it.
+            if sys.platform != "darwin":
+                raise
+            return termios.tcgetattr(self.master)
 
     def close(self):
         os.close(self.master)
@@ -157,7 +165,9 @@ def profile(env, rows=24, cols=80, args=()):
 
 def test_profile():
     code, d = profile({})
-    check(code == 0 and d.get("tty", "").startswith("pts/"), "--profile names the pty: %r" % d.get("tty"))
+    # macOS (development only) names its ptys ttysNNN.
+    check(code == 0 and d.get("tty", "").startswith("ttys" if sys.platform == "darwin" else "pts/"),
+          "--profile names the pty: %r" % d.get("tty"))
     check(d.get("lines", "").startswith("utf8") and d.get("colour", "").startswith("on"),
           "ssh-style pty, C.UTF-8: utf8, colour")
     check(d.get("size") == "80x24", "size 80x24: %r" % d.get("size"))
@@ -286,7 +296,10 @@ def test_spike_panic_and_signals():
     t = Pty(["--spike"])
     t.read(0.5)
     t.p.send_signal(signal.SIGTERM)
-    time.sleep(0.01)
+    # Reading the master meanwhile: on macOS (development only) the
+    # cleanup's TCSADRAIN waits for it, so a sleep would hold the second
+    # TERM until after the handlers are given back.
+    t.read(0.01)
     t.p.send_signal(signal.SIGTERM)
     code, err = t.wait(3)
     check(code == 128 + signal.SIGTERM, "SIGTERM twice: exit %d (%d)" % (128 + signal.SIGTERM, code))

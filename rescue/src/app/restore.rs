@@ -125,6 +125,7 @@ pub fn power_off_argv(os: Os) -> &'static [&'static str] {
         Os::Linux | Os::Illumos => &["poweroff"],
         Os::Haiku => &["shutdown"],
         Os::OpenBsd => &["shutdown", "-hp", "now"],
+        Os::MacOs => &["shutdown", "-h", "now"],
         _ => &["shutdown", "-p", "now"],
     }
 }

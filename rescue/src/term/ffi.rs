@@ -4,6 +4,11 @@
 //! The header test (`bko-rescue --abi` and `abi/check.sh`) compares every
 //! one of them with the C headers of the system it runs on.
 //!
+//! And macOS, for development only (the tests, the pty runs and `--demo`
+//! on the Mac): never a rescue platform, never built for an image.  Its
+//! values are the macOS SDK's (sys/termios.h, sys/ttycom.h, sys/poll.h,
+//! sys/statvfs.h), checked by the same header test on the Mac.
+//!
 //! All of bko-rescue's unsafe code is in this file, in small safe wrappers.
 
 use std::ffi::{c_char, c_int, c_short, CStr};
@@ -20,10 +25,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
     target_os = "openbsd",
     target_os = "dragonfly",
     target_os = "illumos",
-    target_os = "haiku"
+    target_os = "haiku",
+    target_os = "macos"
 )))]
 compile_error!(
-    "bko-rescue builds for Linux, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos and Haiku only"
+    "bko-rescue builds for Linux, FreeBSD, NetBSD, OpenBSD, DragonFly, illumos and Haiku only (and macOS, for development only: never a rescue platform)"
 );
 
 /// Linux, glibc's layout (the same on x86_64 and aarch64; musl's agrees).
@@ -130,6 +136,51 @@ mod sys {
     pub const WSDISPLAY_TYPE_ISAVGA: u32 = 7;
     #[cfg(target_os = "openbsd")]
     pub const WSDISPLAY_TYPE_PCIVGA: u32 = 8;
+    pub type Nfds = c_uint;
+}
+
+/// macOS (development only): 4.4BSD's termios, as the BSDs', but with
+/// `unsigned long` flags and speeds, so 8 bytes each and the struct 72
+/// (c_cc at 32, 4 bytes of padding after it); nfds_t is `unsigned int`.
+#[cfg(target_os = "macos")]
+mod sys {
+    use std::ffi::{c_int, c_uint, c_ulong};
+    pub const OS: &str = "macos";
+    pub type Tcflag = c_ulong;
+    pub type Speed = c_ulong;
+    pub const NCCS: usize = 20;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Termios {
+        pub c_iflag: Tcflag,
+        pub c_oflag: Tcflag,
+        pub c_cflag: Tcflag,
+        pub c_lflag: Tcflag,
+        pub c_cc: [u8; NCCS],
+        pub c_ispeed: Speed,
+        pub c_ospeed: Speed,
+    }
+    pub const TCSANOW: c_int = 0;
+    pub const TCSADRAIN: c_int = 1;
+    pub const BRKINT: Tcflag = 0x2;
+    pub const INPCK: Tcflag = 0x10;
+    pub const ISTRIP: Tcflag = 0x20;
+    pub const INLCR: Tcflag = 0x40;
+    pub const IGNCR: Tcflag = 0x80;
+    pub const ICRNL: Tcflag = 0x100;
+    pub const IXON: Tcflag = 0x200;
+    pub const ECHO: Tcflag = 0x8;
+    pub const ECHONL: Tcflag = 0x10;
+    pub const ISIG: Tcflag = 0x80;
+    pub const ICANON: Tcflag = 0x100;
+    pub const IEXTEN: Tcflag = 0x400;
+    /// As on the BSDs: XNU's tty code sets it when ICANON comes back on.
+    pub const PENDIN: Tcflag = 0x2000_0000;
+    pub const VMIN: usize = 16;
+    pub const VTIME: usize = 17;
+    pub type Req = c_ulong;
+    pub const REQ_C: &str = "unsigned long";
+    pub const TIOCGWINSZ: Req = 0x40087468;
     pub type Nfds = c_uint;
 }
 
@@ -252,8 +303,9 @@ const SIG_DFL: usize = 0;
 /// `f_bavail` are read, at each family's offsets, from a buffer bigger than
 /// any family's struct (NetBSD's, with its three path names, is the
 /// biggest, over 3 KiB).  Both fields are 8 bytes in every family (an
-/// unsigned long and fsblkcnt_t, on 64-bit systems); the header test checks
-/// the offsets, the sizes and that the struct fits.
+/// unsigned long and fsblkcnt_t, on 64-bit systems) but macOS, whose
+/// fsblkcnt_t is 4 (STATVFS_BAVAIL_LEN); the header test checks the
+/// offsets, the sizes and that the struct fits.
 #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "dragonfly", target_os = "illumos", target_os = "haiku"))]
 const STATVFS_AT: (usize, usize) = (8, 32);
 /// FreeBSD's struct starts with the counts: f_bavail first, f_frsize after
@@ -264,6 +316,15 @@ const STATVFS_AT: (usize, usize) = (64, 0);
 /// f_blocks and f_bfree come before f_bavail.
 #[cfg(target_os = "netbsd")]
 const STATVFS_AT: (usize, usize) = (16, 48);
+/// macOS: f_bsize, f_frsize, then the 4-byte counts f_blocks, f_bfree,
+/// f_bavail.
+#[cfg(target_os = "macos")]
+const STATVFS_AT: (usize, usize) = (8, 24);
+/// The bytes of `f_bavail`: fsblkcnt_t, an `unsigned int` on macOS.
+#[cfg(target_os = "macos")]
+const STATVFS_BAVAIL_LEN: usize = 4;
+#[cfg(not(target_os = "macos"))]
+const STATVFS_BAVAIL_LEN: usize = 8;
 const STATVFS_BUF: usize = 8192;
 
 /// What statvfs writes into: STATVFS_BUF bytes, 8-aligned.
@@ -336,6 +397,8 @@ impl TermiosBuf {
     }
 
     /// Every field by name, for comparing two settings.
+    // tcflag_t and speed_t are u64 on macOS, so u64::from is no conversion there.
+    #[cfg_attr(target_os = "macos", allow(clippy::useless_conversion))]
     pub fn fields(&self) -> Vec<(String, u64)> {
         let t = &self.t;
         let mut v = vec![
@@ -415,10 +478,23 @@ fn winsize_ioctl(fd: c_int, ws: &mut WinSize) -> c_int {
 }
 
 /// The lflag bits the kernel sets by itself, which a check of settings
-/// put back has to leave out: PENDIN on the BSDs, nothing elsewhere.
-#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+/// put back has to leave out: PENDIN on the BSDs (and macOS), nothing
+/// elsewhere.
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "macos"
+))]
 pub const KERNEL_LFLAG: Tcflag = PENDIN;
-#[cfg(not(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")))]
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "macos"
+)))]
 pub const KERNEL_LFLAG: Tcflag = 0;
 
 /// Whether `fd` is a screen in VGA text mode (true) or on a framebuffer
@@ -614,7 +690,12 @@ pub fn free_room(path: &std::path::Path) -> io::Result<(u64, u64)> {
     check(unsafe { statvfs(c.as_ptr(), &mut *b) })?;
     let (fr, av) = STATVFS_AT;
     let word = |at: usize| u64::from_ne_bytes(b.0[at..at + 8].try_into().unwrap_or([0; 8]));
-    room_of(word(fr), word(av))
+    let bavail = if STATVFS_BAVAIL_LEN == 4 {
+        u64::from(u32::from_ne_bytes(b.0[av..av + 4].try_into().unwrap_or([0; 4])))
+    } else {
+        word(av)
+    };
+    room_of(word(fr), bavail)
 }
 
 /// The room from statvfs's `f_frsize` and `f_bavail`.  A 0 fragment size
@@ -640,6 +721,8 @@ pub fn stdin_file() -> ManuallyDrop<File> {
 /// `bko-rescue --abi`: our view of the C ABI, one fact a line, in the order
 /// abi/abi.c prints the system's.  `sym` lines come last; the C side has
 /// none (abi/check.sh finds them with nm).
+// tcflag_t and speed_t are u64 on macOS, so u64::from is no conversion there.
+#[cfg_attr(target_os = "macos", allow(clippy::useless_conversion))]
 pub fn abi_lines() -> Vec<String> {
     let mut v = Vec::new();
     let mut size = |name: &str, n: usize| v.push(format!("size {name} {n}"));
@@ -686,7 +769,13 @@ pub fn abi_lines() -> Vec<String> {
     ] {
         konst(n, u64::from(f));
     }
-    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
     konst("PENDIN", u64::from(PENDIN));
     konst("VMIN", VMIN as u64);
     konst("VTIME", VTIME as u64);
@@ -718,7 +807,7 @@ pub fn abi_lines() -> Vec<String> {
     v.push(format!("offset statvfs.f_frsize {}", STATVFS_AT.0));
     v.push(format!("offset statvfs.f_bavail {}", STATVFS_AT.1));
     v.push("size statvfs.f_frsize 8".to_string());
-    v.push("size statvfs.f_bavail 8".to_string());
+    v.push(format!("size statvfs.f_bavail {STATVFS_BAVAIL_LEN}"));
     v.push(format!("room statvfs {STATVFS_BUF}"));
     for (f, link) in SYMS {
         v.push(format!("sym {f} {link}"));
@@ -754,6 +843,24 @@ mod tests {
             "size nfds_t 8",
             "size pollfd 8",
             "type ioctl.request unsigned long",
+        ] {
+            assert!(v.iter().any(|l| l == want), "{want}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_values_as_the_sdk_has_them() {
+        let v = abi_lines();
+        for want in [
+            "size tcflag_t 8",
+            "size termios 72",
+            "offset termios.c_cc 32",
+            "offset termios.c_ispeed 56",
+            "const TIOCGWINSZ 0x40087468",
+            "size nfds_t 4",
+            "offset statvfs.f_bavail 24",
+            "size statvfs.f_bavail 4",
         ] {
             assert!(v.iter().any(|l| l == want), "{want}");
         }

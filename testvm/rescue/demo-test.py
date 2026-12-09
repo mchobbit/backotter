@@ -217,7 +217,10 @@ def walk_full(tag, args, extra_env=None, goldens=True):
         d.keys("Left")
         check("\x1b" not in d.screen.text() and "?[31m(an escape, cleaned)" in d.screen.text(),
               name + ": an escape in the text is shown cleaned")
-        d.keys("Enter")
+        # Not keys(): its settling reads up to 3 s while the gauge, 3 s
+        # long, keeps drawing, and could see it end (macOS, where the
+        # ticks come at 150 ms on the dot).
+        d.send(drive.KEYS["Enter"], settle=False)
         # 6: the gauge, by itself.
         d.wait("Restoring lovelace")
         d.wait("100 %", 8)

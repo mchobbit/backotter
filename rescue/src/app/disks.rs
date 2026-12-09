@@ -13,8 +13,8 @@
 //!   to fill (`--fit SRC=fill`) where `sizes[].grow` says it can.  The
 //!   BSDs', illumos's and Haiku's layouts (and any pool)
 //!   are bko-holt's `cant_resize` for a smaller disk; since RT10m their
-//!   `used_bytes` is in the plan, but no row here shows it yet
-//!   (holt-json.md's open question 36).
+//!   `used_bytes` is in the plan, and its row and text say "N GB in use
+//!   at the backup" where it is given (holt-json.md's open question 36).
 //! - Nothing here writes: a plan never does.
 
 use crate::text::{cap, Clean};
@@ -156,7 +156,8 @@ fn size_line(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>
             }
             "cant_resize" => {
                 let why = z.why.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string()).unwrap_or_else(|| s::CANT_RESIZE_WHY.to_string());
-                (Some(s::row_cant_resize(&m)), Some(s::cant_resize(&why)))
+                let used = z.used_bytes.map(gb);
+                (Some(s::row_cant_resize(&m, used.as_deref())), Some(s::cant_resize(&why, &m, used.as_deref())))
             }
             v => {
                 let v = Clean::line(v, 32).as_str().to_string();

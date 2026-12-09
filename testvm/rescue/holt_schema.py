@@ -276,6 +276,8 @@ PLAN = header(
     fit=List(Obj({"disk": STR, "target": STR, "pct": Opt(Or(INT, Const("fill"))), "flag": Opt(Re(r"^--fit(-largest \d+| \S+=(\d+|fill))$", "a fit flag"))})),
     problems=List(CODED), notes=List(CODED),
     stages=List(Obj({"name": Enum(*STAGES), "commands": List(PLAN_CMD)})),
+    # open question 38: what --only open would run (Opt: older recordings).
+    open=Opt(List(PLAN_CMD)),
     text=STR)
 
 STATUS = header(
@@ -431,12 +433,16 @@ EVENTS = {
     "skip": Obj({"stage": STR, "state": Enum("done", "nothing"), "why": STR}),
     "cmd": Obj({"stage": STR, "n": INT, "of": INT, "kind": Enum(*KINDS), "argv": List(STR), "env": List(List(STR)),
                 "why": S_, "path": S_, "dev": S_, "stdin_bytes": I_, "private": BOOL,
-                "archiver": Or(NULL, Obj({"part": INT, "parts": INT})), "would": BOOL}),
+                "archiver": Or(NULL, Obj({"part": INT, "parts": INT})), "would": BOOL,
+                # open question 5: the dry run's archiver, run read-only.
+                "runs_dry": Opt(BOOL)}),
     "progress": Obj({"stage": STR, "n": INT, "part": INT, "parts": INT, "bytes": I_, "total_bytes": I_, "secs": NUM,
                      "errors": INT}),
     "warning": Obj({"stage": STR, "n": INT, "source": Enum("archiver", "cmd"), "text": STR, "item": S_}),
     "cmd_done": Obj({"stage": STR, "n": INT, "status": I_, "signal": I_, "secs": NUM}),
-    "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL}),
+    "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL,
+                       # open question 5: the dry run's restore, its figures.
+                       "would_restore": Opt(Obj({"files": I_, "dirs": I_, "bytes": I_, "size": S_, "ran": INT, "not_run": INT}))}),
     "stopping": Obj({"signal": STR}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
                    "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_}),

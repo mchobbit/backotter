@@ -575,8 +575,13 @@ pub fn row_much_bigger_grow(diff: &str, m: &str) -> String {
 pub fn row_wont_fit(m: &str, used: &str, most: &str) -> String {
     format!("too small: {m} uses {used}; the most it could get is {most}")
 }
-pub fn row_cant_resize(m: &str) -> String {
-    format!("too small: {m} can't be made smaller here")
+/// With the space used at the backup where the plan gives it (holt-json.md's
+/// open question 36): `; 41.7 GB in use at the backup`.
+pub fn row_cant_resize(m: &str, used: Option<&str>) -> String {
+    match used {
+        Some(u) => format!("too small: {m} can't be made smaller here; {u} in use at the backup"),
+        None => format!("too small: {m} can't be made smaller here"),
+    }
 }
 pub fn row_unknown(verdict: &str) -> String {
     format!("can't be used: bko-holt says {verdict}")
@@ -584,8 +589,11 @@ pub fn row_unknown(verdict: &str) -> String {
 pub fn wont_fit(m: &str, used: &str, most: &str, need: &str) -> String {
     format!("{m} holds {used}; the most it could get on this disk is {most}.  It needs {need}, with room to spare.  Choose another disk.")
 }
-pub fn cant_resize(why: &str) -> String {
-    format!("{why}  Choose another disk.")
+pub fn cant_resize(why: &str, m: &str, used: Option<&str>) -> String {
+    match used {
+        Some(u) => format!("{why}  {m}: {u} in use at the backup.  Choose another disk."),
+        None => format!("{why}  Choose another disk."),
+    }
 }
 pub const CANT_RESIZE_WHY: &str = "bko-holt can't make this layout smaller.";
 pub fn unknown_verdict(verdict: &str) -> String {
@@ -1009,6 +1017,18 @@ pub const BTN_LEAVE_EMPTY: &str = "Yes, empty";
 pub const BTN_DONT: &str = "No";
 pub const BTN_TO_DISKS: &str = "Go back and change it";
 pub const COMMANDS_TITLE: &str = "Every command, in order";
+/// Commands on a Go on that opens first (holt-json.md's open question 38):
+/// open's own heading, as the plan's text heads a stage.
+pub const OPEN_HEAD: &str = "# ---- open: Go on runs it first (bko-holt load --only open) ----";
+pub const OPEN_NOTHING: &str = "# nothing to open";
+pub const OPEN_UNLISTED: &str = "# Go on opens the disks first (bko-holt load --only open), but\n# this stick's bko-holt doesn't list those commands in its plan.";
+pub const OPEN_THEN: &str = "# ---- then the plan: Go on runs only the stages not done yet ----";
+pub fn open_check(dev: &str) -> String {
+    format!("# check: {dev}, read back before it is opened")
+}
+pub fn open_stdin(n: u64) -> String {
+    format!("# (with {n} bytes on its standard input)")
+}
 pub const ADVANCED_FS_TITLE: &str = "Advanced: restore onto another filesystem";
 pub const ADVANCED_FS_TEXT: &str = "A filesystem can be made as ext4, XFS or btrfs instead.  Files, owners and permissions stay the same; fstab and the boot setup follow.";
 pub const ADVANCED_FS_AFTER: &str = "Changing a filesystem clears the serials typed on Review, since what will be written has changed.";
@@ -1025,12 +1045,13 @@ pub fn dry_title(name: &str) -> String {
     format!("What restoring {name} would do")
 }
 pub const RESTORE_AFTER: &str = "Leave the computer on, with the stick and the network cable in, until this says Done.  You can walk away.";
-pub const DRY_AFTER: &str = "Nothing is written: each command is shown, not run.";
+/// The archiver runs read-only since open question 5: it reads the backup.
+pub const DRY_AFTER: &str = "Nothing is written: commands are shown, and the backup is only read.";
 pub fn restoring_plain(name: &str) -> String {
     format!("Restoring {name}.  Leave the computer on, with the stick and the network cable in, until this says Done.")
 }
 pub fn dry_plain(name: &str) -> String {
-    format!("Showing what restoring {name} would do.  Nothing is written: each command is shown, not run.")
+    format!("Showing what restoring {name} would do.  Nothing is written: commands are shown, and the backup is only read.")
 }
 pub const RESTORE_KEYS: &str = "l: log | Tab: to Cancel | Enter on Cancel: stop (asks first) | Esc: nothing";
 pub const BTN_CANCEL: &str = "Cancel";
@@ -1060,9 +1081,6 @@ pub fn done_in(label: &str, d: &str) -> String {
 pub fn plain_started(label: &str) -> String {
     format!("{label}: started")
 }
-pub fn plain_would(label: &str, n: usize) -> String {
-    format!("{label}: {}", would_run(n))
-}
 pub fn minutes_left(n: u64) -> String {
     format!("about {n} min left")
 }
@@ -1074,7 +1092,7 @@ pub fn stop_text(name: &str, copying: bool) -> String {
     } else {
         "Stop lets the command running now finish, then stops.  The copy of your files, if it is running, is interrupted at once."
     };
-    format!("{first}\n\nThe disks are then half written: {name} won't start from them.  The next screen can go on from where it stopped while this computer stays on; after a restart, the restore starts again from the beginning.\n\n{BACKUP_SAFE}")
+    format!("{first}\n\nThe disks are then half written: {name} won't start from them.  The next screen can go on from where it stopped while this computer stays on; after a restart, the restore may have to start again from the beginning.\n\n{BACKUP_SAFE}")
 }
 pub const DRY_STOP_TITLE: &str = "Stop the dry run?";
 pub const DRY_STOP_TEXT: &str = "Nothing has been written, and nothing will be: stopping only ends the list of commands early.";
@@ -1149,8 +1167,16 @@ pub const LOG_NOT_READ: &str = "bko-holt's log couldn't be read";
 pub fn remove_stick(name: &str) -> String {
     format!("Remove the stick, then press Enter to restart into {name}.")
 }
-pub fn dry_done(n: usize) -> String {
-    format!("Nothing was written: {n} command{} would have run, and none did.  Your disks are as they were.\n\nShow the commands lists them, in order.  They are in this computer's memory only, until you leave: nothing goes to the stick either.", if n == 1 { "" } else { "s" })
+/// FIGURES: the restore's, where its archiver ran read-only ("would
+/// restore 184,233 files, 41.7 GB": `184,233 files, 41.7 GB`), and the archiver commands not run
+/// (their files not counted); None from a bko-holt before open question 5.
+pub fn dry_done(n: usize, figures: Option<(&str, u64)>) -> String {
+    let fig = match figures {
+        Some((f, 0)) => format!("  Read from the backup, it would restore {f}."),
+        Some((f, k)) => format!("  Read from the backup, it would restore {f}, not counting {k} more copy command{} the dry run didn't run.", if k == 1 { "" } else { "s" }),
+        None => String::new(),
+    };
+    format!("Nothing was written: {n} command{} would have run, and none did.  Your disks are as they were.{fig}\n\nShow the commands lists them, in order.  They are in this computer's memory only, until you leave: nothing goes to the stick either.", if n == 1 { "" } else { "s" })
 }
 pub const BTN_RESTART: &str = "Restart";
 pub const BTN_POWER_OFF: &str = "Power off";
@@ -1188,7 +1214,7 @@ pub fn error_more(n: usize) -> String {
 pub const BTN_HELP: &str = "Help";
 pub const FAILURE_KEYS: &str = "Tab: buttons | Enter: press | h: help | r: report | s: shell";
 pub const POWER_OFF_TITLE: &str = "Turn the computer off?";
-pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart the restore can only start again from the beginning: what this session knows of them goes with the power.";
+pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart, the restore may have to start again from the beginning: what this session knows of them goes with the power.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
 pub const BAD_EVENTS: &str = "bko-holt's events didn't make sense";
 pub const NO_END: &str = "bko-holt ended without its end event";
@@ -1464,6 +1490,9 @@ pub const YES: &str = "yes";
 
 // ---- Leaving ----
 pub const SESSION_FAILED: &str = "bko-rescue can't make its directory in memory";
+/// Haiku (ui.md's open question 4): the RAM file system for the passwords
+/// couldn't be had, so none is written and bko-rescue doesn't go on.
+pub const NO_RAM_FOR_SECRETS: &str = "no file system in memory for the passwords, so none is written to the stick's disk and bko-rescue stops";
 
 /// Every constant above, for the test that they're clean.
 pub const ALL: &[&str] = &[
@@ -1485,8 +1514,8 @@ pub const ALL: &[&str] = &[
     MISMATCH_TODO, MISMATCH_TITLE, ERROR_WHY, ERROR_TODO, ERROR_TITLE, UNREADABLE_LIST, MAKING_REPORT_TITLE, MAKING_REPORT,
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
-    TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED,
-    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_DONT, BTN_TO_DISKS, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
+    TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED, NO_RAM_FOR_SECRETS,
+    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_DONT, BTN_TO_DISKS, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
     STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, ATTACHED_NO_RETRY,
@@ -1512,7 +1541,13 @@ mod tests {
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),
             stop_text("lovelace", true),
-            dry_done(92),
+            open_check("/dev/md/1"),
+            open_stdin(412),
+            row_cant_resize("/", Some("41.7 GB")),
+            cant_resize(CANT_RESIZE_WHY, "/", Some("41.7 GB")),
+            dry_done(92, None),
+            dry_done(92, Some(("184,233 files, 41.7 GB", 0))),
+            dry_done(92, Some(("184,233 files, 41.7 GB", 1))),
             token_tpm2("cryptroot"),
             log_on_stick_at("lovelace", "backotter/machines/x", "20261123T141812Z.log.gz"),
             logs_clock("2000-01-01 00:03:12", "2026-11-23 14:18:12"),

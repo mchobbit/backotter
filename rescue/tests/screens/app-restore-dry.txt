@@ -1,0 +1,78 @@
+ BackOtter rescue                                                        Restore
+                                                                                
+  ┌──────────────────── What restoring lovelace would do ────────────────────┐  
+  │                                                                          │  
+  │   [~] Make partitions           would run 1 command                      │  
+  │   [~] Set up encryption         would run 1 command                      │  
+  │   [~] Make filesystems          would run 1 command                      │  
+  │   [~] Ready the filesystems     would run 1 command                      │  
+  │   [>] Copy your files back      running for 21 s                         │  
+  │   [ ] Make it bootable                                                   │  
+  │   [ ] Finish                                                             │  
+  │                                                                          │  
+  │ Now: reading the backup for what would be copied back.                   │  
+  │                                                                          │  
+  │ [                                        ]  62 %                         │  
+  │ 38.2 GB of 61.2 GB                                                  0:00 │  
+  │                                                                          │  
+  │ Nothing is written: commands are shown, and the backup is only read.     │  
+  │                                                                          │  
+  │                               <  Cancel  >                               │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+ l: log | Tab: to Cancel | Enter on Cancel: stop (asks first) | Esc: nothing    
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddrrrrrrrrrrrrrrrrrrrrrrrrdddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+b 0;37;44
+d 0;30;47
+r 0;7;30;47
+s 0;40
+ BackOtter rescue                                                        Restore
+                                                                                
+  +-------------------- What restoring lovelace would do --------------------+  
+  |                                                                          |  
+  |   [~] Make partitions           would run 1 command                      |  
+  |   [~] Set up encryption         would run 1 command                      |  
+  |   [~] Make filesystems          would run 1 command                      |  
+  |   [~] Ready the filesystems     would run 1 command                      |  
+  |   [>] Copy your files back      running for 21 s                         |  
+  |   [ ] Make it bootable                                                   |  
+  |   [ ] Finish                                                             |  
+  |                                                                          |  
+  | Now: reading the backup for what would be copied back.                   |  
+  |                                                                          |  
+  | [                                        ]  62 %                         |  
+  | 38.2 GB of 61.2 GB                                                  0:00 |  
+  |                                                                          |  
+  | Nothing is written: commands are shown, and the backup is only read.     |  
+  |                                                                          |  
+  |                               <  Cancel  >                               |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+ l: log | Tab: to Cancel | Enter on Cancel: stop (asks first) | Esc: nothing    

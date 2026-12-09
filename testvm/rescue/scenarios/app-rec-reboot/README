@@ -1,3 +1,4 @@
 Built by ../../make-disk-fixtures.py: app-rec-debian13 after a reboot mid-copy (RT10o): its
 status hand-edited (nothing recorded, Go on opens first), Review's plan with erase_required
-for both disks, and Go on's runs: open (built), then the recorded mount to close, each alone.
+for both disks and open's commands (open question 38), and Go on's runs: open (built), then
+the recorded mount to close, each alone.

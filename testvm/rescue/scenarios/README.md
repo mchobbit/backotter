@@ -219,7 +219,8 @@ only, and checks a copy by its exit, schema, version, install ID and
 | `app-lovelace-nosince` | app-lovelace-unchecked's bko-holt as recorded, its api listing `snapshot_layout` but not `layouts_since` (from before open question 32): with `../rustic/lovelace`, a backup that holds no layout of its own is planned from `03-copy`, and Disks says it can't tell whether that backup's check failed (open question 32).  The other app-lovelace scenarios that list `snapshot_layout` list `layouts_since` too (`since_feature`) |
 | `app-lovelace-small` | hand-written: a WDC 320 GB (38.7 % smaller: the user decides) and a Transcend 64 GB (the data doesn't fit) |
 | `app-rec-restore` | built from rec-debian13-stack: a fresh status, then the Restore's one `--through close --commit` run, its stream the recorded stages' under one start and end, the copy's progress a second apart: Done |
-| `app-rec-dry` | the same with app-dry's api, its run the recorded dry run (05-dry) as it is: the dry run's Done |
+| `app-rec-dry` | the same with app-dry's api, its run the recorded dry run (05-dry) with open question 5's additions (the restore's archiver `runs_dry`, `stage_done`'s `would_restore`): the dry run's Done with its figures |
+| `app-rec-dry-older` | the same, the recorded dry run as it is (a bko-holt before open question 5): Done says nothing of figures |
 | `app-rec-notdry` | a dry run answered by a stream that commits (wrong on purpose): stopped at once |
 | `app-rec-fail` | the run fails in boot (the mock's grub-install, `cmd_failed`, `end` 1); Try again's status, boot and close alone; Install without an entry's plan and runs |
 | `app-rec-stop` | the copy waits 30 s, for Cancel and Stop; `stopped.events` is the stream the fake writes then |

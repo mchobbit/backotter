@@ -239,8 +239,9 @@ pub fn ram_dir(dir: &Path) -> io::Result<()> {
     check_dir(dir)
 }
 
-/// Where key files go on this platform (the RAM directory); Haiku's is
-/// ui.md's open question 4.
+/// Where key files go on this platform (the RAM directory).  On Haiku
+/// `/var/run` is on the stick's BFS, so bko-rescue mounts a RAM file
+/// system there first (`ram_step`, ui.md's open question 4).
 pub fn default_dir() -> &'static str {
     if cfg!(target_os = "linux") {
         "/run/bko-rescue"
@@ -249,10 +250,61 @@ pub fn default_dir() -> &'static str {
     }
 }
 
+/// The file bko-rescue leaves at the root of the RAM file system it
+/// mounted on Haiku, so a later bko-rescue knows the mount for its own.
+pub const RAMFS_MARK: &str = ".bko-rescue-ramfs";
+
+/// What Haiku's base directory needs before any secret is written there
+/// (holt-json.md, "Secrets" step 1; its open question 1).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RamStep {
+    /// A RAM file system bko-rescue mounted is there already (its mark):
+    /// used as it is.
+    Ours,
+    /// Nothing is mounted there: mount a RAM file system (`ramfs_argv`).
+    Mount,
+    /// Something else is mounted there, or it can't be told: no secret
+    /// goes there (fail closed).
+    Refuse(String),
+}
+
+/// The step for DIR from its device and its parent's (a mount point's
+/// differ from its parent's) and whether bko-rescue's mark is at its root
+/// (a regular file, the directory's owner's).
+pub fn ram_step(dir: &Path, dev: Option<u64>, parent_dev: Option<u64>, marked: bool) -> RamStep {
+    match (dev, parent_dev) {
+        (Some(d), Some(p)) if d == p => RamStep::Mount,
+        (Some(_), Some(_)) if marked => RamStep::Ours,
+        (Some(_), Some(_)) => RamStep::Refuse(format!("another file system is mounted on {}, not bko-rescue's own RAM file system", dir.display())),
+        _ => RamStep::Refuse(format!("{} or the directory it is in can't be read", dir.display())),
+    }
+}
+
+/// `mount`'s arguments for Haiku's RAM file system on DIR.
+pub fn ramfs_argv(dir: &Path) -> Vec<String> {
+    vec!["-t".to_string(), "ramfs".to_string(), dir.display().to_string()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::marker::PhantomData;
+
+    #[test]
+    fn haikus_ram_file_system_is_mounted_once_and_only_ours_is_taken() {
+        let d = Path::new("/var/run/bko-rescue");
+        // On the stick's BFS, as its parent: a RAM file system goes on it.
+        assert_eq!(ram_step(d, Some(3), Some(3), false), RamStep::Mount);
+        // A mark left on the disk's own file system is no mount: mounted.
+        assert_eq!(ram_step(d, Some(3), Some(3), true), RamStep::Mount);
+        // Ours, from an earlier bko-rescue (a detached load may use it).
+        assert_eq!(ram_step(d, Some(9), Some(3), true), RamStep::Ours);
+        // Another mount there, or nothing to tell by: refused.
+        assert!(matches!(ram_step(d, Some(9), Some(3), false), RamStep::Refuse(w) if w.contains("another file system")));
+        assert!(matches!(ram_step(d, None, Some(3), true), RamStep::Refuse(_)));
+        assert!(matches!(ram_step(d, Some(3), None, false), RamStep::Refuse(_)));
+        assert_eq!(ramfs_argv(d), ["-t", "ramfs", "/var/run/bko-rescue"]);
+    }
 
     fn last_drop() -> Option<(usize, bool)> {
         LAST_DROP.with(|d| d.take())

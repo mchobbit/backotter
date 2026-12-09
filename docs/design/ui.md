@@ -578,7 +578,11 @@ Whichever it is, it drives the backup tool through a protocol like
    wpa_supplicant on Linux, wpa_supplicant and ifconfig on the BSDs, nothing
    much on illumos).  Version 1 could support wired networks only, and say
    so on the Network screen.
-4. **The repository password on Haiku**: a RAM file system made by
+4. **The repository password on Haiku** (answered: approved 2026-12-09 by
+   the user with holt-json.md's open question 1: a RAM file system
+   bko-rescue mounts, Haiku's `ramfs`; built 2026-12-09, rescue-tui.md's
+   open question 3; *Check* on the next Haiku image that `ramfs` mounts
+   there): a RAM file system made by
    `bko-rescue`, or a way to pass it to rustic-bko other than a file?
    rustic's options for that need checking against our fork.
 

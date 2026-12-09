@@ -1694,6 +1694,22 @@ fn a_grow_that_leaves_the_mount_its_size_names_the_partition() {
     assert!(!review.contains("/ grows"), "{review}");
 }
 
+/// A disk bko-holt can't resize onto (holt-json.md's open question 36):
+/// its row and text give the space used at the backup where the plan has
+/// it (`sizes[].used_bytes`), and nothing more where it is null.
+#[test]
+fn cant_resize_says_the_space_used_where_the_plan_gives_it() {
+    let src = plan::Pair { source: plan::Source { name: "sda".into(), size_bytes: 500_107_862_016, ..Default::default() }, target: None };
+    let size = |used: Option<u64>| plan::Size { source: "sda".into(), verdict: "cant_resize".into(), mount: Some("/".into()), used_bytes: used, why: Some("bko-holt doesn't resize a pool.".into()), ..Default::default() };
+    let disk = |z: plan::Size| plan::Disk { node: "sde".into(), size_bytes: 400_088_457_216, sizes: vec![z], ..Default::default() };
+    let (row, why) = super::disks::size_line_for_test(&src, &disk(size(Some(41_700_000_000))), true);
+    assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here; 41.7 GB in use at the backup"));
+    assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  /: 41.7 GB in use at the backup.  Choose another disk."));
+    let (row, why) = super::disks::size_line_for_test(&src, &disk(size(None)), true);
+    assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here"));
+    assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  Choose another disk."));
+}
+
 /// The size branches a hand-set plan reaches (app-lovelace-edge): a Grow
 /// the second plan refuses (the row goes, bko-holt's reason said), a
 /// grow bko-holt says isn't possible (Keep alone), a shrink past 99 %
@@ -2332,7 +2348,7 @@ fn the_size_screens_other_rows() {
         let one = ui.flat("Old disk 1 of 2: where does it go?", 1);
         assert!(one.contains("KINGSTON SA400S37200G    200 GB  serial 50026B7682B05D11") && one.contains("much smaller: / would shrink from 465 GB to 165 GB, 64.5 %"), "{one}");
         let one = ui.flat("Old disk 1 of 2: where does it go?", 2);
-        assert!(one.contains("too small: / can't be made smaller here"), "{one}");
+        assert!(one.contains("too small: / can't be made smaller here; 41.7 GB in use at the backup"), "{one}");
         // Since RT10n, a shrink past 50 % whose data fits is the user's
         // decision, not "can't yet".
         let decide = ui.flat("This disk is much smaller: you decide", 0);
@@ -2840,6 +2856,8 @@ fn a_dry_run_runs_every_command_as_would_and_writes_nothing() {
     assert!(env.contains(&("BKO_HOLT_NO_COMMIT".to_string(), "1".to_string())) && *how == sys::How::Child, "lock 2, a direct child");
     let done = ui.flat("The dry run of lovelace is done", 0);
     assert!(done.contains("Nothing was written: 92 commands would have run, and none did."), "{done}");
+    // The archiver ran read-only (open question 5): its figures.
+    assert!(done.contains("Read from the backup, it would restore 31,904 files, 710 MB."), "{done}");
     let screen = ui.text("The dry run of lovelace is done", 0);
     assert!(screen.contains("DRY RUN: nothing will be written") && screen.contains("[~] Make it bootable") && screen.contains("[~] Finish"), "boot and close too (J11): {screen}");
     assert!(!screen.contains("Restart") && !screen.contains("Power off"), "{screen}");
@@ -2850,6 +2868,19 @@ fn a_dry_run_runs_every_command_as_would_and_writes_nothing() {
     assert!(!t.base.0.join("stick").exists() && !t.base.0.join("restore-logs").exists());
     drop(seen);
     ui.golden("The dry run of lovelace is done", 0, "dry-done");
+}
+
+/// A stick's bko-holt before open question 5: its dry run gives no
+/// figures, and Done says nothing of them.
+#[test]
+fn an_older_dry_run_says_no_figures() {
+    let mut t = restore_t("app-rec-dry-older", true);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_SHOW), P, B(B_LEAVE)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    let done = ui.flat("The dry run of lovelace is done", 0);
+    assert!(done.contains("Nothing was written: 92 commands would have run, and none did.  Your disks are as they were. Show the commands"), "{done}");
+    assert!(!done.contains("would restore"), "{done}");
 }
 
 #[test]
@@ -3144,11 +3175,22 @@ fn go_on_after_a_reboot_opens_first() {
     let mut ui = Shots::new(script(&[
         &to_disks(),
         &[B(B_DONE), P, P, Secrets(vec![pass.clone()]), P],
-        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+        &[B(B_GO_ON), P, B(B_COMMANDS), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
     ]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
     assert!(!ui.text("Passphrase 1 of 1", 0).contains("Type it again"), "the resume's: once");
+    // Commands (open question 38): open's commands first, under their
+    // own heading, from the plan's `open`; then the plan's text.
+    let cmds = ui.text("Every command, in order", 0);
+    assert!(cmds.contains("# ---- open: Go on runs it first (bko-holt load --only open) ----"), "{cmds}");
+    assert!(cmds.contains("# check: /dev/vdb2, read back before it is opened"), "{cmds}");
+    let all = super::review::commands_text(t.app.plan.as_ref().unwrap(), true).join("\n");
+    let at = |x: &str| all.find(x).unwrap_or_else(|| panic!("{x:?} in {all}"));
+    assert!(at("# ---- open: Go on") < at("mdadm --assemble /dev/md/0") && at("mdadm --assemble /dev/md/0") < at("cryptsetup open") && at("cryptsetup open") < at("vgchange --devicesfile ''"), "{all}");
+    assert!(at("vgchange --devicesfile ''") < at("# ---- then the plan") && at("# ---- then the plan") < at("# bko-holt load plan for"), "{all}");
+    assert!(!all.contains("doesn't list"), "{all}");
+    ui.golden("Every command, in order", 0, "commands-go-on");
     let r = ui.flat("A restore was started here before", 0);
     assert!(r.contains("< Go on >") && r.contains("< Start again >"), "{r}");
     let review = ui.flat("Ready to restore", 0);
@@ -3178,10 +3220,15 @@ fn go_on_after_a_close_opens_first() {
     let mut ui = Shots::new(script(&[
         &to_disks(),
         &[B(B_DONE), P, P, Secrets(vec![pass.clone()]), P],
-        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+        &[B(B_GO_ON), P, B(B_COMMANDS), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
     ]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
+    // A plan without `open` (a bko-holt before open question 38): one line
+    // says so, then the plan's text.
+    let all = super::review::commands_text(t.app.plan.as_ref().unwrap(), true).join("\n");
+    assert!(all.starts_with(s::OPEN_UNLISTED) && !all.contains("mdadm --assemble") && all.contains("# ---- then the plan"), "{all}");
+    assert!(ui.text("Every command, in order", 0).contains("# this stick's bko-holt doesn't list those commands in its plan."), "{}", ui.text("Every command, in order", 0));
     let review = ui.flat("Ready to restore", 0);
     assert!(review.contains("No problems found.") && review.contains("Open the disks"), "{review}");
     let seen = t.seen.borrow();
@@ -4068,3 +4115,6 @@ fn a_stick_read_at_start_without_a_label_is_checked_by_its_serial() {
 
 // Backups found on this computer's disks: tests/found.rs.
 mod found;
+
+// Haiku's RAM file system for the secrets: tests/haiku.rs.
+mod haiku;

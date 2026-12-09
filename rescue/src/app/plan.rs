@@ -218,6 +218,18 @@ pub struct Fitted {
     pub new_sectors: Option<u64>,
 }
 
+/// A command of the plan's `open` list (holt-json.md's open question 38):
+/// what `--only open` would run, as a stage's commands are given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlanCmd {
+    pub kind: String,
+    pub argv: Vec<String>,
+    pub why: Option<String>,
+    pub path: Option<String>,
+    pub dev: Option<String>,
+    pub stdin_bytes: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Problem {
     pub code: String,
@@ -255,6 +267,10 @@ pub struct Plan {
     pub problems: Vec<Problem>,
     pub notes: Vec<Problem>,
     pub text: String,
+    /// The plan document's `open` (open question 38): what Go on's open
+    /// stage runs.  None from a bko-holt before it, which doesn't list
+    /// them: not known, which isn't the same as none (an empty list).
+    pub open: Option<Vec<PlanCmd>>,
 }
 
 impl Plan {
@@ -435,6 +451,21 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         problems: coded("problems"),
         notes: coded("notes"),
         text: st(v, "text").unwrap_or_default(),
+        open: match v.get("open") {
+            Some(Value::Arr(a)) => Some(
+                a.iter()
+                    .map(|c| PlanCmd {
+                        kind: st(c, "kind").unwrap_or_default(),
+                        argv: strs(c, "argv"),
+                        why: st(c, "why"),
+                        path: st(c, "path"),
+                        dev: st(c, "dev"),
+                        stdin_bytes: c.get_u64("stdin_bytes"),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        },
     })
 }
 

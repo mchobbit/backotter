@@ -1970,12 +1970,93 @@ pub fn run_base() -> PathBuf {
     }
 }
 
+/// The session's base directory, ready for secrets: on Haiku, whose
+/// `/var/run` is on the stick's BFS, a RAM file system bko-rescue mounts
+/// there first (`haiku_ram`; holt-json.md, "Secrets" step 1, its open
+/// question 1); `BKO_RESCUE_RUN_DIR`'s as it is.  Err: why no secret can
+/// be written, so the session isn't started.
+pub fn session_base() -> Result<PathBuf, String> {
+    let base = run_base();
+    if cfg!(target_os = "haiku") && base == Path::new(crate::secret::default_dir()) {
+        haiku_ram(&base, &dev_of, &mut mount_now)?;
+    }
+    Ok(base)
+}
+
+/// A path's device, its own (not a link's).
+fn dev_of(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(p).ok().map(|m| m.dev())
+}
+
+/// `mount ARGV`, in the small environment: Err with its first line of
+/// error when it fails.
+fn mount_now(argv: &[String]) -> Result<(), String> {
+    let prog = sys::which("mount").unwrap_or_else(|| PathBuf::from("/bin/mount"));
+    let out = std::process::Command::new(&prog)
+        .args(argv)
+        .env_clear()
+        .envs(sys::small_env(&[]))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{} couldn't be started: {e}", prog.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no message");
+    Err(format!("mount {} failed ({}): {}", argv.join(" "), out.status, Clean::line(first, cap::LOG_LINE).as_str()))
+}
+
+/// Haiku's RAM file system on BASE (ui.md's open question 4): BASE made
+/// (0700) where it isn't there, then, unless a RAM file system of
+/// bko-rescue's is mounted on it already (its mark), `mount -t ramfs
+/// BASE` run by RUN; the mount checked to have taken (BASE's device no
+/// longer its parent's), made 0700 and marked.  Any failure is Err: no
+/// secret goes on the disk's file system.  The mount stays when the
+/// session ends; the session's files are wiped as anywhere.
+pub(crate) fn haiku_ram(base: &Path, dev: &dyn Fn(&Path) -> Option<u64>, run: &mut dyn FnMut(&[String]) -> Result<(), String>) -> Result<(), String> {
+    use crate::secret::{ram_step, ramfs_argv, RamStep, RAMFS_MARK};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let shown = base.display();
+    match std::fs::DirBuilder::new().mode(0o700).create(base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{shown}: {e}")),
+    }
+    let parent = base.parent().unwrap_or(Path::new("/"));
+    let own = std::fs::symlink_metadata(base).map_err(|e| format!("{shown}: {e}"))?;
+    if !own.is_dir() {
+        return Err(format!("{shown} is not a directory"));
+    }
+    let marked = std::fs::symlink_metadata(base.join(RAMFS_MARK)).is_ok_and(|m| m.is_file() && m.uid() == own.uid());
+    match ram_step(base, dev(base), dev(parent), marked) {
+        RamStep::Ours => Ok(()),
+        RamStep::Refuse(why) => Err(why),
+        RamStep::Mount => {
+            run(&ramfs_argv(base))?;
+            if dev(base).is_none() || dev(base) == dev(parent) {
+                return Err(format!("mount -t ramfs {shown} ended well, but {shown} is still on the disk's file system"));
+            }
+            std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{shown}: {e}"))?;
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(base.join(RAMFS_MARK)).map_err(|e| format!("{shown}/{RAMFS_MARK}: {e}"))?;
+            Ok(())
+        }
+    }
+}
+
 /// `bko-rescue --save-pending` (pending.rs): the files waiting for the
 /// stick saved on it when it is plugged in, without asking; one line each
 /// on standard output.  The exit status: 0 when nothing waits or all were
 /// saved.
 pub fn save_pending_now() -> i32 {
-    let base = run_base();
+    let base = match session_base() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("bko-rescue: {}: {}", s::NO_RAM_FOR_SECRETS, crate::text::ascii(&e));
+            return 1;
+        }
+    };
     let session = match Session::new(&base) {
         Ok(s) => s,
         Err(e) => {
@@ -1997,7 +2078,13 @@ pub fn save_pending_now() -> i32 {
 /// `bko-rescue` with no hidden option: the screens, full screen or plain
 /// as the profile says.  The exit status.
 pub fn run(p: &Profile, f: &Facts, opts: Opts) -> i32 {
-    let base = run_base();
+    let base = match session_base() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("bko-rescue: {}: {}", s::NO_RAM_FOR_SECRETS, crate::text::ascii(&e));
+            return 1;
+        }
+    };
     let session = match Session::new(&base) {
         Ok(s) => s,
         Err(e) => {

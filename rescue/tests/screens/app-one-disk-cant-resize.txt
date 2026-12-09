@@ -11,8 +11,8 @@
   │  │ ^ more above                                                       │  │  
   │  │ (*) TOSHIBA DT01ACA040       400 GB  serial Z4K7PL0AS              │  │  
   │  │       blank: nothing on it                                         │  │  
-  │  │       too small: / can't be made smaller here                      │  │  
-  │  │                                                                    │  │  
+  │  │       too small: / can't be made smaller here; 41.7 GB in use at   │  │  
+  │  │       the backup                                                   │  │  
   │  │                                                                    │  │  
   │  └────────────────────────────────────────────────────────────────────┘  │  
   │                                                                          │  
@@ -37,7 +37,7 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
 bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
 bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
-bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -65,8 +65,8 @@ s 0;40
   |  | ^ more above                                                       |  |  
   |  | (*) TOSHIBA DT01ACA040       400 GB  serial Z4K7PL0AS              |  |  
   |  |       blank: nothing on it                                         |  |  
-  |  |       too small: / can't be made smaller here                      |  |  
-  |  |                                                                    |  |  
+  |  |       too small: / can't be made smaller here; 41.7 GB in use at   |  |  
+  |  |       the backup                                                   |  |  
   |  |                                                                    |  |  
   |  +--------------------------------------------------------------------+  |  
   |                                                                          |  

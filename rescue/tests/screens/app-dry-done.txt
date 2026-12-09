@@ -10,14 +10,14 @@
   │   [~] Finish                                                             │  
   │                                                                          │  
   │ Nothing was written: 92 commands would have run, and none did.  Your     │  
-  │ disks are as they were.                                                  │  
+  │ disks are as they were.  Read from the backup, it would restore 31,904   │  
+  │ files, 710 MB.                                                           │  
   │                                                                          │  
   │ Show the commands lists them, in order.  They are in this computer's     │  
   │ memory only, until you leave: nothing goes to the stick either.          │  
   │                                                                          │  
   │        < Show the commands >    < Leave bko-rescue >    < Shell >        │  
   └──────────────────────────────────────────────────────────────────────────┘  
-                                                                                
                                                                                 
                                                                                 
                                                                                 
@@ -40,10 +40,10 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbdddddddddDDDDDDDDDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -64,14 +64,14 @@ s 0;40
   |   [~] Finish                                                             |  
   |                                                                          |  
   | Nothing was written: 92 commands would have run, and none did.  Your     |  
-  | disks are as they were.                                                  |  
+  | disks are as they were.  Read from the backup, it would restore 31,904   |  
+  | files, 710 MB.                                                           |  
   |                                                                          |  
   | Show the commands lists them, in order.  They are in this computer's     |  
   | memory only, until you leave: nothing goes to the stick either.          |  
   |                                                                          |  
   |        < Show the commands >    < Leave bko-rescue >    < Shell >        |  
   +--------------------------------------------------------------------------+  
-                                                                                
                                                                                 
                                                                                 
                                                                                 

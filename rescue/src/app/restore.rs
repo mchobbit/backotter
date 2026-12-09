@@ -150,6 +150,9 @@ pub struct Row {
     pub took_ms: Option<u64>,
     /// A dry run's commands that would run.
     pub would: usize,
+    /// A dry run's restore stage: what its archiver, run read-only, says
+    /// a restore would copy (holt-json.md's open question 5).
+    pub would_restore: Option<demo::WouldRestore>,
 }
 
 /// How the runs ended.
@@ -270,7 +273,7 @@ impl Restore {
     pub fn new(runs: Vec<Load>, before: &[(String, Mark)]) -> Restore {
         let rows = STAGES
             .iter()
-            .map(|n| Row { name: n.to_string(), mark: before.iter().find(|(d, _)| d == n).map_or(Mark::Waiting, |x| x.1), took_ms: None, would: 0 })
+            .map(|n| Row { name: n.to_string(), mark: before.iter().find(|(d, _)| d == n).map_or(Mark::Waiting, |x| x.1), took_ms: None, would: 0, would_restore: None })
             .collect();
         Restore {
             runs,
@@ -352,6 +355,9 @@ fn merge(rows: &mut [Row], f: &Follow, ms: u64) {
         };
         r.mark = mark;
         r.would = st.would;
+        if st.would_restore.is_some() {
+            r.would_restore = st.would_restore.clone();
+        }
         r.took_ms = match mark {
             Mark::Running => Some(ms.saturating_sub(st.from_ms)),
             _ => st.took_ms,
@@ -504,6 +510,13 @@ fn mark_word(m: Mark) -> &'static str {
     }
 }
 
+/// A dry run's stage: "would run 12 commands", or the restore's figures
+/// where its archiver ran read-only ("would restore 184,233 files, 41.7
+/// GB").
+fn would_words(r: &Row) -> String {
+    r.would_restore.as_ref().and_then(demo::WouldRestore::words).unwrap_or_else(|| s::would_run(r.would))
+}
+
 /// The stages, a row each, as the Restore mock draws them.
 fn rows_text(rows: &[Row], assemble: &[String]) -> String {
     let mut t = String::new();
@@ -512,7 +525,7 @@ fn rows_text(rows: &[Row], assemble: &[String]) -> String {
             Mark::Waiting => String::new(),
             Mark::Running => s::running_for(&dur(r.took_ms.unwrap_or(0))),
             Mark::Done => r.took_ms.map(dur).unwrap_or_default(),
-            Mark::Would => s::would_run(r.would),
+            Mark::Would => would_words(r),
             Mark::Skipped => s::NOTHING_TO_DO.to_string(),
             Mark::Failed => s::FAILED_WORD.to_string(),
             Mark::Stopped => s::STOPPED_WORD.to_string(),
@@ -533,7 +546,7 @@ fn rows_plain(rows: &[Row], assemble: &[String]) -> String {
             Mark::Waiting => continue,
             Mark::Running => s::plain_started(&l),
             Mark::Done => r.took_ms.map_or_else(|| l.clone(), |ms| s::done_in(&l, &dur(ms))),
-            Mark::Would => s::plain_would(&l, r.would),
+            Mark::Would => format!("{l}: {}", would_words(r)),
             Mark::Skipped => format!("{l}: {}", s::NOTHING_TO_DO),
             Mark::Failed => format!("{l}: {}", s::FAILED_WORD),
             Mark::Stopped => format!("{l}: {}", s::STOPPED_WORD),
@@ -1121,7 +1134,10 @@ impl App {
         let assemble = self.assemble();
         let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
         text.push('\n');
-        text.push_str(&s::dry_done(r.would));
+        // The figures where the archiver ran read-only (open question 5);
+        // nothing from a stick's bko-holt before it.
+        let figures = r.rows.iter().find_map(|x| x.would_restore.as_ref()).and_then(|w| w.figures().map(|x| (x, w.not_run)));
+        text.push_str(&s::dry_done(r.would, figures.as_ref().map(|(x, n)| (x.as_str(), *n))));
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::dry_done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM));
         m.buttons = vec![Button::other(s::BTN_SHOW_COMMANDS, Some('l'), B_COMMANDS), Button::other(s::BTN_LEAVE, None, B_LEAVE), Button::shell()];
         if DRY_RUN_RESTARTS {
@@ -1807,7 +1823,7 @@ mod tests {
 
     #[test]
     fn two_a_row_with_the_time() {
-        let rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Done, took_ms: None, would: 0 }).collect();
+        let rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Done, took_ms: None, would: 0, would_restore: None }).collect();
         let t = rows_two(&rows, &["cryptsetup".into()], Some("36 min"));
         let l: Vec<&str> = t.lines().collect();
         assert_eq!(l[0], "  [x] Make partitions           [x] Set up encryption");
@@ -1872,12 +1888,12 @@ mod tests {
 
     #[test]
     fn a_skip_doesnt_untick_an_earlier_runs_stage() {
-        let mut rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: if *n == "partition" { Mark::Done } else { Mark::Waiting }, took_ms: Some(2000), would: 0 }).collect();
+        let mut rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: if *n == "partition" { Mark::Done } else { Mark::Waiting }, took_ms: Some(2000), would: 0, would_restore: None }).collect();
         let skip = r#"{"event":"skip","stage":"partition","state":"done","why":""}"#;
         let r = run_of(&[(START, 0), (skip, 0)], None, 0);
         merge(&mut rows, &r.follow, 0);
         assert_eq!(rows[0].mark, Mark::Done, "Start again's partition, then --through close skipping it");
-        let mut fresh: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Waiting, took_ms: None, would: 0 }).collect();
+        let mut fresh: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Waiting, took_ms: None, would: 0, would_restore: None }).collect();
         merge(&mut fresh, &r.follow, 0);
         assert_eq!(fresh[0].mark, Mark::Skipped, "a skip alone is never a tick");
     }
@@ -1966,6 +1982,58 @@ mod tests {
         text.push_str(&c.dump(crate::term::out::Lines::Ascii, false).lines().take(24).collect::<Vec<_>>().join("\n"));
         text.push('\n');
         crate::testkit::golden("tests/screens/app-restore.txt", &text);
+    }
+
+    /// A dry run's Restore since open question 5: the dry-run title kept,
+    /// the archiver's progress under the gauge while it reads the backup,
+    /// then its figures on the restore's row.
+    #[test]
+    fn a_dry_runs_restore_screen_shows_the_archivers_figures() {
+        let start = START.replace(r#""commit":true,"dry_run":false"#, r#""commit":false,"dry_run":true"#).replace(r#""log":"/run/bko-holt/log/load.log""#, r#""log":null"#);
+        let mut lines: Vec<(String, u64)> = vec![(start, 0)];
+        let mut at = 0;
+        for st in ["partition", "assemble", "format", "mount"] {
+            lines.push((format!(r#"{{"event":"stage","stage":"{st}","commands":1}}"#), at));
+            lines.push((format!(r#"{{"event":"cmd","stage":"{st}","n":1,"of":1,"kind":"run","argv":["true"],"would":true}}"#), at));
+            lines.push((format!(r#"{{"event":"stage_done","stage":"{st}","secs":0.0,"checked":false}}"#), at));
+            at += 100;
+        }
+        lines.push((r#"{"event":"stage","stage":"restore","commands":2}"#.to_string(), at));
+        lines.push((r#"{"event":"cmd","stage":"restore","n":1,"of":2,"kind":"run","argv":["/usr/bin/rustic-bko","restore","latest","/mnt/bko-target"],"why":"","archiver":{"part":1,"parts":1},"would":true,"runs_dry":true}"#.to_string(), at));
+        lines.push((r#"{"event":"progress","stage":"restore","n":1,"part":1,"parts":1,"bytes":38200000000,"total_bytes":61200000000,"secs":20,"errors":0}"#.to_string(), at + 20_000));
+        let l: Vec<(&str, u64)> = lines.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        let mut r = Restore::new(Vec::new(), &[]);
+        r.run = Some(run_of(&l, None, at + 21_000));
+        let mut p = progress_of(true, true, "lovelace");
+        p.text = screen_text(&r, &["cryptsetup".to_string()], true, "lovelace", true);
+        let f = &r.run.as_ref().unwrap().follow;
+        assert!(f.not_dry().is_none(), "a dry archiver is no command that ran");
+        let mut d = crate::widgets::Dialog::progress(&p);
+        d.set_progress(None, f.pct(), f.figures());
+        let c = d.canvas();
+        let mut text = c.dump(crate::term::out::Lines::Utf8, true);
+        let screen: Vec<&str> = text.lines().take(24).collect();
+        for want in [
+            "  │   [~] Make partitions           would run 1 command                      │",
+            "  │   [>] Copy your files back      running for 21 s                         │",
+            "  │ Now: reading the backup for what would be copied back.                   │",
+        ] {
+            assert!(screen.iter().any(|x| x.trim_end() == want.trim_end()), "{want}\n{}", screen.join("\n"));
+        }
+        assert!(screen.iter().any(|x| x.contains("What restoring lovelace would do")), "the dry-run title kept: {}", screen.join("\n"));
+        assert!(screen.iter().any(|x| x.contains("62 %")) && screen.iter().any(|x| x.contains("38.2 GB of 61.2 GB")), "{}", screen.join("\n"));
+        text.push_str(&c.dump(crate::term::out::Lines::Ascii, false).lines().take(24).collect::<Vec<_>>().join("\n"));
+        text.push('\n');
+        crate::testkit::golden("tests/screens/app-restore-dry.txt", &text);
+        // The stage done: its figures on its row, as Done reads them.
+        lines.push((r#"{"event":"cmd","stage":"restore","n":2,"of":2,"kind":"run","argv":["sh","-c","x"],"would":true}"#.to_string(), at + 21_000));
+        lines.push((r#"{"event":"stage_done","stage":"restore","secs":21.0,"checked":false,"would_restore":{"files":184233,"dirs":20114,"bytes":61200000000,"size":"57.0 GiB","ran":1,"not_run":0}}"#.to_string(), at + 21_000));
+        let l: Vec<(&str, u64)> = lines.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        r.run = Some(run_of(&l, None, at + 22_000));
+        let t = screen_text(&r, &["cryptsetup".to_string()], true, "lovelace", true);
+        assert!(t.as_str().contains("  [~] Copy your files back      would restore 184,233 files, 61.2 GB"), "{}", t.as_str());
+        let plain = screen_text(&r, &["cryptsetup".to_string()], false, "lovelace", true);
+        assert!(plain.as_str().contains("[~] Copy your files back: would restore 184,233 files, 61.2 GB"), "{}", plain.as_str());
     }
 
     #[test]

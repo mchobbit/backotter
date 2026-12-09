@@ -1621,7 +1621,10 @@ in the environment, in a document or in an event.  Only their paths do.
 
 1. bko-rescue makes a new directory in RAM for the run, mode 0700, its
    own (`/run/bko-rescue/k/` on Linux, `/var/run/bko-rescue/k/` on the
-   BSDs and illumos; Haiku: a RAM file system it mounts, open question 1),
+   BSDs and illumos; Haiku: a `ramfs` it mounts on `/var/run/bko-rescue`
+   before its session, unless one of its own is there already, and with
+   none it writes no secret and stops, saying why: open question 1, built
+   2026-12-09),
    checking the directory is new and its own, not one already there
    (RT8's finding on `secret::ram_dir`).
 2. Each secret goes to a file there: created with `O_CREAT|O_EXCL`, mode
@@ -6006,8 +6009,11 @@ Built 2026-12-07 (RT10N_FIX).
 ## Open questions
 
 1. **Secrets on Haiku** (answered: approved 2026-12-09 by the user: a RAM file system
-   bko-rescue mounts for the secrets, Haiku's `ramfs`; *Check* that it
-   works on the Haiku image; not built yet): `/var/run` isn't in RAM there (ui.md's open
+   bko-rescue mounts for the secrets, Haiku's `ramfs`; built 2026-12-09:
+   "Secrets" step 1, rescue-tui.md's open question 3 (`mount -t ramfs
+   /var/run/bko-rescue` before the session, its own mount marked and
+   reused, fail closed); *Check* that it works on the Haiku image, left
+   for the next Haiku image round): `/var/run` isn't in RAM there (ui.md's open
    question 4).  A RAM file system bko-rescue mounts (*Check* Haiku has
    one: `ramfs`), or the repository password passed another way?  Haiku
    has no LUKS or ZFS keys, only that password.
@@ -6034,7 +6040,10 @@ Built 2026-12-07 (RT10N_FIX).
    the dry run's `restore` stage runs `rustic-bko restore --dry-run`
    (read-only), so its Restore screen shows real figures; holt side built
    2026-12-09, 808c7215: "The dry run, end to end" step 6, `stage_done`'s
-   `would_restore`; bko-rescue's Restore screen doesn't show it yet):
+   `would_restore`; bko-rescue side built 2026-12-09: the Restore screen
+   shows the dry archiver's progress and "would restore N files, X GB" on
+   the restore's row, Done the same, nothing from an older bko-holt;
+   rescue-screens.md "9. Restore" and "10a. Done"):
    run `rustic-bko restore --dry-run` in the dry
    run's `restore` stage, so the dry run shows the real file count and
    size (it reads the repository only)?  Not specified; it would make the
@@ -6477,7 +6486,8 @@ Built 2026-12-07 (RT10N_FIX).
 36. **The space used on a disk that can't be resized** (from the review of
     RT10m, 2026-12-07; answered: approved 2026-12-09 by the user, the
     recommendation: `cant_resize`'s row and text show "N GB in use at the
-    backup"; not built yet).  Since RT10m, `sizes[].used_bytes` and the
+    backup"; built 2026-12-09: rescue/src/app/disks.rs and strings.rs,
+    rescue-screens.md's "Too small for the data").  Since RT10m, `sizes[].used_bytes` and the
     plan's `largest.used_bytes` have a figure on the other systems and
     for a pool on one partition.  But bko-rescue shows `used_bytes` only
     for `data_wont_fit` and the shrink text; `cant_resize`'s row ("too
@@ -6515,8 +6525,10 @@ Built 2026-12-07 (RT10N_FIX).
     answered: approved 2026-12-09 by the user, the recommendation: open's commands
     listed in the plan document, an `open` stage list, and on the Commands
     screen for Go on, not in `plan_sha256`; holt side built 2026-12-09: the
-    plan document's `open`, outside the hash; bko-rescue's Commands screen
-    listing it isn't built yet).  `--only open`'s commands are in no plan: not the text plan,
+    plan document's `open`, outside the hash; bko-rescue side built
+    2026-12-09: Commands on a Go on that opens lists open's commands first
+    under their own heading, or says this stick's bko-holt doesn't list
+    them; rescue-screens.md's "Commands").  `--only open`'s commands are in no plan: not the text plan,
     the plan document or `plan_sha256`.  So the Commands screen doesn't
     show what Go on's open runs, and `--expect-plan` doesn't cover them
     (they come from the same layout and arguments as assemble's, which it
@@ -6546,7 +6558,8 @@ Built 2026-12-07 (RT10N_FIX).
 40. **What Cancel? and Power off say of a restart** (from RT10o's
     build, 2026-12-07; answered: approved 2026-12-09 by the user, the
     recommendation: "after a restart, the restore may have to start again
-    from the beginning", the goldens made again; not built yet).  Both say a restart means starting again from
+    from the beginning", the goldens made again; built 2026-12-09:
+    strings.rs's `stop_text` and `POWER_OFF_TEXT`, app-stop's goldens).  Both said a restart means starting again from
     the beginning (strings.rs).  Since RT10o that holds only on the
     machine's own disk or with a lost temporary key; elsewhere Go on
     opens and copies again.

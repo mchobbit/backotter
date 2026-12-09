@@ -58,7 +58,11 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      stages' under one start and end (RT12's flow isn't
                      recorded), the copy's progress a second apart
   app-rec-dry        the same with app-dry's api (no_commit), its run the
-                     recorded dry run (05-dry) as it is
+                     recorded dry run (05-dry) with open question 5's figures:
+                     the restore's archiver run read-only (runs_dry) and
+                     stage_done's would_restore
+  app-rec-dry-older  the same, the recorded dry run as it is (a bko-holt
+                     before open question 5: no figures)
   app-rec-fail       the same, the run failing in boot (the mock's grub-install,
                      cmd_failed, end 1); Try again's status (boot next) and
                      boot and close alone; Install without an entry's plan,
@@ -75,10 +79,12 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
                      runs status's resume.stages, open (built) then mount to
                      close, each alone; Review's plan's erase_required passed
-                     over
+                     over, and its `open` lists open's commands (open
+                     question 38) for Commands
   app-rec-closed     app-rec-reboot in the same session after close, the copy
                      begun: records and marks kept, Review's plan's
-                     remake_after_restore passed over
+                     remake_after_restore passed over; its plan has no
+                     `open` (a bko-holt before open question 38)
 
 The hand-written documents are what bko-holt would write for those disks,
 by fit's own rules (a margin of max(1 GiB, 5 % of the space used), the most
@@ -417,10 +423,15 @@ def restores():
     open(os.path.join(SC, scen, "README"), "w").write(readme + "Restore to Done.\n")
     scen = "app-rec-dry"
     restore_base(scen, "app-dry")
-    shutil.copy(os.path.join(REC, "05-dry", "events"), os.path.join(SC, scen, "_dry-events"))
+    write(scen, "20-dry", load("close", KEY, MAPS, 2),
+          events=stream(dry_figures(), "Built: the recorded dry run's stream (05-dry), its restore stage's archiver run read-only\n"
+                                       "as bko-holt has run it since open question 5 (runs_dry, stage_done's would_restore)."))
+    open(os.path.join(SC, scen, "README"), "w").write(readme + "A dry run: the recorded dry run's stream (05-dry), with open question 5's figures.\n")
+    scen = "app-rec-dry-older"
+    restore_base(scen, "app-dry")
     write(scen, "20-dry", load("close", KEY, MAPS, 2), events=open(os.path.join(REC, "05-dry", "events")).read())
-    os.remove(os.path.join(SC, scen, "_dry-events"))
-    open(os.path.join(SC, scen, "README"), "w").write(readme + "A dry run: the recorded dry run's stream (05-dry), as it is.\n")
+    open(os.path.join(SC, scen, "README"), "w").write(readme + "A dry run: the recorded dry run's stream (05-dry), as it is (a bko-holt before open\n"
+                                                      "question 5: no figures).\n")
     scen = "app-rec-notdry"
     restore_base(scen, "app-dry")
     write(scen, "20-dry", load("close", KEY, MAPS, 2),
@@ -453,6 +464,23 @@ def restores():
     with open(os.path.join(SC, scen, "stopped.events"), "w") as f:
         f.write("\n".join(json.dumps(e, separators=(",", ":")) for e in stopped_copy()) + "\n")
     open(os.path.join(SC, scen, "README"), "w").write(readme + "Stopped in the copy; stopped.events is the stream as the fake ends it then.\n")
+
+
+def dry_figures():
+    """The recorded dry run (05-dry) as bko-holt runs it since open question
+    5 (holt-json.md, "The flow" 6): the restore's archiver command runs
+    read-only (`runs_dry`, still no cmd_done), and the stage's `stage_done`
+    has `would_restore`: the recorded copy's 710088947 bytes, rustic-bko's
+    rounded size for them, and file and directory counts as its Files: and
+    Dirs: lines would give them (built: the recording's run printed none)."""
+    ev = rec_events("05-dry")
+    for e in ev:
+        if e["event"] == "cmd" and e["stage"] == "restore" and e.get("archiver"):
+            e["runs_dry"] = True
+        if e["event"] == "stage_done" and e["stage"] == "restore":
+            e["secs"] = 2.41
+            e["would_restore"] = {"files": 31904, "dirs": 3612, "bytes": 710088947, "size": "677.2 MiB", "ran": 1, "not_run": 0}
+    return ev
 
 
 def moved_plan():
@@ -506,11 +534,12 @@ def goon():
         "runs, each recorded stage from assemble to close alone, to Done.\n")
 
 
-def open_events():
+def open_cmds():
     """The open stage of rec-debian13-stack's disks after a reboot (RT10o),
     as bko-holt plans it: each member read back, then md's arrays
     assembled, the LUKS container opened, the volume group activated;
-    built, not recorded (the names and UUIDs the recorded assemble's)."""
+    built, not recorded (the names and UUIDs the recorded assemble's).
+    (kind, argv, dev, why) each."""
     made = {}
     for e in rec_events(STAGE_CALLS["assemble"]):
         if e["event"] == "cmd" and e["argv"][:2] == ["mdadm", "--create"]:
@@ -529,6 +558,20 @@ def open_events():
     cmds.append(("check", [], "/dev/mapper/md1_crypt", None))
     cmds.append(("run", ["vgchange", "--devicesfile", "", "--devices", "/dev/mapper/md1_crypt", "--activate", "y", "--ignoreactivationskip",
                          "debian13-stack-vg"], None, "volume group debian13-stack-vg: activated as it is, nothing made"))
+    return cmds
+
+
+def open_plan():
+    """The plan document's `open` (open question 38): open_cmds() as a
+    stage's commands are given (PLAN_CMD)."""
+    return [{"kind": kind, "argv": argv, "env": [["LC_ALL", "C"]] if argv else [], "why": why, "path": None, "dev": dev,
+             "stdin": None, "stdin_bytes": None, "stdin_sha256": None, "private": False, "archiver": False}
+            for kind, argv, dev, why in open_cmds()]
+
+
+def open_events():
+    """The open stage's run (open_cmds()), each command and its end."""
+    cmds = open_cmds()
     st = dict(start_of(["partition"]))
     st.update(stages=["open"], stage_commands={"open": len(cmds)})
     ev = [st, {"event": "stage", "stage": "open", "commands": len(cmds)}]
@@ -579,6 +622,7 @@ def reboot():
                          "disk": s, "target": t, "ours": True, "same_identity": False} for s, t in (("vda", "vdb"), ("vdb", "vdc"))]
     plan["ok"] = False
     plan["exit"] = 4
+    plan["open"] = open_plan()
     write(scen, "13-plan", load("plan", KEY, MAPS, 0), plan, exit=4)
     write(scen, "21-open", load("only-open", KEY, MAPS, 0, commit=True),
           events=stream(open_events(), "Built: the open stage after a reboot (RT10o)."))
@@ -588,7 +632,8 @@ def reboot():
     open(os.path.join(SC, scen, "README"), "w").write(
         "Built by ../../make-disk-fixtures.py: app-rec-debian13 after a reboot mid-copy (RT10o): its\n"
         "status hand-edited (nothing recorded, Go on opens first), Review's plan with erase_required\n"
-        "for both disks, and Go on's runs: open (built), then the recorded mount to close, each alone.\n")
+        "for both disks and open's commands (open question 38), and Go on's runs: open (built), then\n"
+        "the recorded mount to close, each alone.\n")
 
 
 def closed():
@@ -620,7 +665,8 @@ def closed():
     open(os.path.join(SC, scen, "README"), "w").write(
         "Built by ../../make-disk-fixtures.py: app-rec-reboot in the same session after close, the copy\n"
         "begun (RT10o's review): status with the records and marks, Go on opening first, Review's plan\n"
-        "with remake_after_restore for both disks, and Go on's runs as app-rec-reboot's.\n")
+        "with remake_after_restore for both disks and no `open` (a bko-holt before open question 38),\n"
+        "and Go on's runs as app-rec-reboot's.\n")
 
 
 # ---- lovelace: hand-written by fit's rules ---------------------------------

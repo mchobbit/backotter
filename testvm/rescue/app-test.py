@@ -774,9 +774,10 @@ def test_restore_dry_run():
     check(r.says("< Show what would happen >"), "dry run: Review's button")
     d.keys("Enter")
     d.wait("What restoring lovelace would do")
-    check(r.says("DRY RUN: nothing will be written") and r.says("Nothing is written: each command is shown, not run."), "dry run: the banner and the line under the gauge")
+    check(r.says("DRY RUN: nothing will be written") and r.says("Nothing is written: commands are shown, and the backup is only read."), "dry run: the banner and the line under the gauge")
     d.wait("The dry run of lovelace is done", 30)
     check(r.says("Nothing was written: 92 commands would have run, and none did."), "dry run: every command would run")
+    check(r.says("Read from the backup, it would restore 31,904"), "dry run: the archiver's figures (open question 5)")
     check(r.says("[~] Make it bootable") and r.says("[~] Finish"), "dry run: boot and close too (J11)")
     check(not r.says("< Restart >") and not r.says("< Power off >"), "dry run: no Restart, no Power off")
     golden("app-dry-done.utf8-colour", d.dump())
@@ -791,6 +792,38 @@ def test_restore_dry_run():
     check(all(c["no_commit_env"] == "1" for c in calls if c["argv"][:1] in (["load"], ["--version"], ["stick"])), "dry run: every bko-holt call under the lock")
     dry = [c for c in load_calls(r) if c["argv"][3:5] == ["--through", "close"]]
     check(len(dry) == 1 and dry[0]["argv"].count("--erase") == 2, "dry run: the run, --erase but no --commit (J6)")
+
+
+def test_go_on_commands():
+    """Go on after a reboot (app-rec-reboot): Commands lists open's commands
+    first, from the plan's `open` (holt-json.md's open question 38)."""
+    r = Run("go-on-commands", holt="app-rec-reboot", fake_mount=True, state=True)
+    d = r.d
+    to_password(r)
+    password(r, PASSWORD, "Which backup?")
+    d.keys("Enter")
+    d.wait("Where each disk goes")
+    d.keys("Enter")
+    d.wait("Passphrase 1 of 1")
+    d.type("for md1")
+    d.keys("Enter")
+    d.wait("A restore was started here before")
+    d.keys("Enter")
+    d.wait("Ready to restore")
+    d.type("12.9GBvdb")
+    d.keys("Enter")
+    d.type("12.9GBvdc")
+    d.keys("Enter")
+    d.keys("c")
+    d.wait("Every command, in order")
+    check(r.says("# ---- open: Go on runs it first (bko-holt load --only open) ----") and r.says("# check: /dev/vdb2, read back before it is opened"),
+          "go on: open's commands first, under their heading")
+    golden("app-commands-go-on.utf8-colour", d.dump())
+    d.keys("Esc")
+    d.wait("Ready to restore")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    r.secrets_checked(None)
 
 
 def test_restore_fail_help_try_again():
@@ -888,7 +921,7 @@ def test_restore_plain():
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
          test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
          test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
-         test_restore_to_done, test_restore_dry_run, test_restore_fail_help_try_again, test_restore_stop, test_restore_plain]
+         test_restore_to_done, test_restore_dry_run, test_go_on_commands, test_restore_fail_help_try_again, test_restore_stop, test_restore_plain]
 
 
 def main():

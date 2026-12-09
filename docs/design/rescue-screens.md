@@ -2,7 +2,10 @@
 
 Status: Approved 2026-12-09 by the user as it stands, with that day's answers
 (holt-json.md's open questions 36, 37's later step, 38 and 40, and open
-question 5's dry-run figures) to be folded in as they are built.  Draft
+question 5's dry-run figures) to be folded in as they are built.  36, 38,
+40 and 5's figures are built and folded in (2026-12-09: "Too small for the
+data", "Commands", "9. Restore", "Cancel?", "10a. Done", "10b. Failure");
+37's later step is not built yet.  Draft
 2026-11-24, revised after review on 2026-11-23 and after the user's decisions
 of 2026-11-24.
 Mock-ups for RT11 and RT12 of rescue-tui.md.
@@ -969,8 +972,14 @@ WDC WD3200AAKX 320 GB and a Transcend 64 GB SSD.
   screens need from bko-holt"), not from the stick's own sums, so the
   stick and bko-holt can't disagree.
 - A disk bko-holt can't resize at all (a ZFS pool, another system's
-  layout, a partition type fit doesn't know) says so instead, in words:
-  "too small: / is on a ZFS pool, which isn't resized".
+  layout, a partition type fit doesn't know) says so instead
+  (`cant_resize`), with the space used at the backup where the plan gives
+  it (`sizes[].used_bytes`, holt-json.md's open question 36, built
+  2026-12-09): the row "too small: / can't be made smaller here; 41.7 GB
+  in use at the backup" (wrapped, never cut), and, with the focus on it,
+  bko-holt's why and "/: 41.7 GB in use at the backup.  Choose another
+  disk."  Where `used_bytes` is null nothing is added.  The much bigger
+  row stays as it is.
 
 ### Where the space used comes from
 
@@ -1002,8 +1011,9 @@ not the file system's overhead, so it is never used without the margin.
   disklabel gives the space used on its label's mounts, added up.
   bko-holt doesn't resize their layouts: a smaller disk is refused ("a
   smaller target is still refused"), a bigger one keeps the old sizes
-  (holt-json.md's open question 35).  No row shows that space used yet
-  (open question 36).
+  (holt-json.md's open question 35).  Their `cant_resize` row and text
+  show that space used (open question 36, built 2026-12-09: "Too small for
+  the data").
 
 ### A much bigger disk: keep or grow
 
@@ -1490,6 +1500,26 @@ heredoc.
 - A text view; focus on the text.  Lines are cut with `>` and scroll
   sideways (Conventions).  `^ more above` shows once the text has scrolled.
 - Close and Esc go back to Review with its fields as they were.
+- On a Go on that opens first (status's `resume.stages` begin with `open`,
+  after a reboot or a close), open's commands come first, under their own
+  heading, from the plan document's `open` (holt-json.md's open question
+  38, built 2026-12-09), each as a stage's are shown (its `why` as `#`
+  lines, a read-back as a `# check:` line); then a line, and the plan's
+  text as above (Go on runs only the stages not done yet):
+
+  ```text
+  │ # ---- open: Go on runs it first (bko-holt load --only open) ----        │
+  │ # check: /dev/vdb2, read back before it is opened                        │
+  │ # check: /dev/vdc2, read back before it is opened                        │
+  │ # md array 0: assembled from its members as they are, nothing made (unl> │
+  │ sh -c '[ -e /dev/md/0 ] || { for m in /dev/vdb2 /dev/vdc2; do b=$(basen> │
+  │ ...                                                                      │
+  │ # ---- then the plan: Go on runs only the stages not done yet ----       │
+  ```
+
+  A plan from a bko-holt before it has no `open`: two `#` lines say Go on
+  opens the disks first and this stick's bko-holt doesn't list those
+  commands.  A fresh restore's and Start again's Commands are as above.
 
 ### Advanced: another filesystem
 
@@ -1595,6 +1625,17 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - `end` with exit 0 goes to Done; `failed`, or `end` with any other exit,
   goes to Failure.  If bko-rescue restarts, it finds load still running
   and carries on here.
+- A dry run keeps its title ("What restoring lovelace would do"); each
+  stage shows `[~]` and "would run N commands" once through.  Since
+  holt-json.md's open question 5 (built 2026-12-09) its restore stage's
+  archiver runs read-only (`runs_dry`): the "Now" line reads "reading the
+  backup for what would be copied back", any `progress` fills the bar and
+  figures as in a restore, and at `stage_done` its row shows
+  `would_restore`'s figures, "would restore 184,233 files, 61.2 GB" (a
+  figure the archiver didn't print is left out).  The line under the
+  gauge reads "Nothing is written: commands are shown, and the backup is
+  only read."  A stick's bko-holt before it gives no figures: the row says
+  "would run 2 commands" as before.
 
 ### Cancel?
 
@@ -1610,8 +1651,10 @@ reverse-video space: the bar is reverse-video spaces in every profile
   │ Your files are being copied back.  Stop interrupts the copy now; at      │
   │ any other step, the command running is let finish first.                 │
   │                                                                          │
-  │ The disks are then half written: lovelace won't start from them.  Start  │
-  │ the stick again and choose lovelace: it offers to go on.                 │
+  │ The disks are then half written: lovelace won't start from them.  The    │
+  │ next screen can go on from where it stopped while this computer stays    │
+  │ on; after a restart, the restore may have to start again from the        │
+  │ beginning.                                                               │
   │                                                                          │
   │ Your backup is safe: nothing in it has been changed.                     │
   │                                                                          │
@@ -1633,6 +1676,13 @@ reverse-video space: the bar is reverse-video spaces in every profile
   "Stopping..." until `end`, and Failure then says "Stopped by you"
   instead of an error.
 - The copy runs again in full on a resume (see "Resume offer").
+- "May have to" (holt-json.md's open question 40, built 2026-12-09):
+  after a restart, Go on opens and copies again where it can (RT10o);
+  only on the machine's own disk, or with a temporary key lost with the
+  power, does the restore start again from the beginning.  Power off's
+  question on Failure says the same: "After a restart, the restore may
+  have to start again from the beginning: what this session knows of them
+  goes with the power."
 
 ## 10a. Done
 
@@ -1684,6 +1734,13 @@ reverse-video space: the bar is reverse-video spaces in every profile
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.
 - No Back: nothing is left to go back to.
+- A dry run's Done ("The dry run of lovelace is done") says "Nothing was
+  written: 92 commands would have run, and none did.  Your disks are as
+  they were.", then, where the archiver ran read-only (open question 5),
+  "Read from the backup, it would restore 31,904 files, 710 MB." (and the
+  archiver commands not run, `not_run`, whose files aren't counted).  From
+  a stick's bko-holt before it, nothing about figures.  Its buttons are <
+  Show the commands >, < Leave bko-rescue > and < Shell >.
 
 ## 10b. Failure
 
@@ -1721,6 +1778,9 @@ reverse-video space: the bar is reverse-video spaces in every profile
   stage from `next` to `close`.  < Shell > leaves the disks as they are,
   mounted at `/mnt/bko-target`, for a look or `bko-holt load` by hand.
   < Report > runs the bug report (below).
+- < Power off > asks first: "The disks stay as they are, half written.
+  After a restart, the restore may have to start again from the beginning:
+  what this session knows of them goes with the power." (open question 40).
 - No Back.
 
 ## Problems and their help
@@ -2471,8 +2531,9 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      illumos, `df MOUNT` on Haiku) and each imported pool's `size`,
      `allocated` and `free`.  A file system not mounted at the backup
      still has none but ext's free blocks.  Fit resizing those layouts is
-     later work (holt-json.md's open question 35), and so is showing the
-     figure on a disk that can't be resized (open question 36).
+     later work (holt-json.md's open question 35); the figure on a disk
+     that can't be resized is shown since open question 36 (built
+     2026-12-09, "Too small for the data").
 
 The mapping from XKB names to each rescue platform's names belongs on the
 stick, not in the dump, so it can be fixed without a new backup.

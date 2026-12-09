@@ -967,7 +967,13 @@ with its matching, refusals, size offers and problems.  It never writes:
   a dry run may pass `--erase`.)
 - **The archiver isn't run to restore,** since there's nothing to restore
   into.  `rustic-bko snapshots --json` and the repository checks are, since
-  they only read.
+  they only read.  Since holt-json.md's open question 5 (built 2026-12-09,
+  holt side 808c7215) the restore stage's archiver runs read-only as
+  `restore --dry-run` into an empty directory of load's own, never a
+  disk: the Restore screen shows its progress and, at the stage's end,
+  "would restore N files, X GB", and Done says the same; a stick's
+  bko-holt before it gives no figures and nothing is said of them
+  (rescue-screens.md, "9. Restore" and "10a. Done").
 - **Where it runs:** on the stick, from a "BackOtter rescue (dry run)" GRUB
   entry on Linux (RT13), or `--dry-run` from the first screen's shell
   elsewhere; or on an installed Linux system with `sudo bko-rescue
@@ -1551,7 +1557,8 @@ holt_schema.py over the scenarios.  No holt change.
   (and for a pool) a smaller disk is `cant_resize`, whose row and text
   say only why (holt-json.md's open question 35), and a bigger one keeps
   its sizes.  Whether those rows show the space used is open question
-  36.
+  36 (answered 2026-12-09: yes; built the same day, rescue-screens.md's
+  "Too small for the data").
 - **The keyboard:** `keyboard.canonical` comes the same way (RT10l; a
   layout's section over 16 KiB is passed as null, the machine still
   choosable, since the review of RT10l); a
@@ -2548,8 +2555,9 @@ built"):
   `app-rec-reboot` (make-disk-fixtures.py's `reboot()`: app-rec-debian13
   after a reboot, the open stage's events built, not recorded);
   holt_schema.py knows `resume.stages`.
-- Not changed: Cancel?'s and Power off's words still say a restart means
-  starting again (holt-json.md's open question 40).
+- Not changed then: Cancel?'s and Power off's words still said a restart
+  means starting again (holt-json.md's open question 40; since 2026-12-09
+  they say it "may have to start again from the beginning").
 - RT10o's review (holt-json.md's "RT10o's review fixes"): `earlier`
   needs status's `resumable` true (known to be another disk than the
   source's own; a bko-holt without the field gives none), so a disk
@@ -2746,8 +2754,19 @@ All approved by the user on 2026-11-19 as recommended.
    *Check* why the image chose 9600 (its sio console default, or more).
 3. **ui.md's open question 4** (answered: approved 2026-12-09 by the user with
    holt-json.md's open question 1: a RAM file system bko-rescue mounts,
-   Haiku's `ramfs`; not built yet), the repository password on Haiku, where
-   `/var/run` isn't in RAM: needed by RT11, not by the layer.
+   Haiku's `ramfs`; built 2026-12-09: before its session, bko-rescue on
+   Haiku makes `/var/run/bko-rescue` (0700) and runs `mount -t ramfs` on
+   it unless a RAM file system of its own is mounted there already (its
+   mark, `.bko-rescue-ramfs`, at the root of a file system other than its
+   parent's); the mount is checked to have taken, made 0700 and marked.
+   Any failure stops bko-rescue before a secret is written, saying why
+   (fail closed: no password file on the stick's BFS).  The session's
+   files are wiped as anywhere; the mount stays.  `app::haiku_ram`,
+   `secret::ram_step`; unit-tested with the fake system's `mount`, never
+   mounted on the Mac.  *Check* left for the next Haiku image round: that
+   Haiku's `ramfs` exists and mounts there on the image, as root, and
+   that `mount -t ramfs DIR` is its syntax), the repository password on
+   Haiku, where `/var/run` isn't in RAM: needed by RT11, not by the layer.
 4. **`settings.toml`** (answered: approved 2026-12-09 by the user with holt-json.md's
    open question 4: the settings move to JSON, `settings.json`; built
    2026-12-09: `bko-holt stick` reads it, stick-config.md's "settings.json,

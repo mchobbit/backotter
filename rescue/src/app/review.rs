@@ -706,7 +706,7 @@ impl App {
                     return Go::To(Step::Restore);
                 }
                 Answer::Button(B_COMMANDS) => {
-                    if let Some(g) = self.commands(ui, &p) {
+                    if let Some(g) = self.commands(ui, &p, opens) {
                         self.serials = typed;
                         return g;
                     }
@@ -873,9 +873,10 @@ impl App {
         }
     }
 
-    /// Commands: the plan's text, as text mode prints it (J18).
-    fn commands(&mut self, ui: &mut dyn Ui, p: &Plan) -> Option<Go> {
-        let lines: Vec<Clean> = p.text.lines().take(COMMANDS_MAX).map(|l| Clean::line(l, cap::LOG_LINE)).collect();
+    /// Commands: the plan's text, as text mode prints it (J18); on a Go
+    /// on that opens first, open's commands before it (`commands_text`).
+    fn commands(&mut self, ui: &mut dyn Ui, p: &Plan, opens: bool) -> Option<Go> {
+        let lines: Vec<Clean> = commands_text(p, opens).iter().take(COMMANDS_MAX).map(|l| Clean::line(l, cap::LOG_LINE)).collect();
         let v = TextView::new(Chrome::ours(s::SCR_REVIEW, s::COMMANDS_TITLE), lines);
         match ui.view(&v) {
             Answer::Ok(()) | Answer::Back => None,
@@ -947,9 +948,105 @@ impl App {
     }
 }
 
+/// A word for a shell line, quoted when it needs to be (bko-holt's
+/// `shell_quote`, so open's commands read as the plan's text does).
+fn shell_word(w: &str) -> String {
+    if !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=,+@%^".contains(&b)) {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
+/// One command of the plan's `open` as the plan's text shows a stage's:
+/// its why as comments, then the line a person would type (a read-back,
+/// which bko-holt makes itself, as a comment).
+fn open_lines(c: &plan::PlanCmd) -> Vec<String> {
+    let mut v: Vec<String> = c.why.iter().flat_map(|w| w.lines().map(|l| format!("# {l}")).collect::<Vec<_>>()).collect();
+    match c.kind.as_str() {
+        "check" => v.push(s::open_check(c.dev.as_deref().unwrap_or("?"))),
+        "write" => v.push(format!("cat > {}", shell_word(c.path.as_deref().unwrap_or("?")))),
+        "note" => {}
+        // A kind this doesn't know: its argv as given, never left out.
+        _ => v.push(c.argv.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ")),
+    }
+    if let Some(n) = c.stdin_bytes.filter(|_| c.kind != "write") {
+        v.push(s::open_stdin(n));
+    }
+    v
+}
+
+/// Commands' lines (holt-json.md's open question 38): on a Go on that
+/// opens first (status's `resume.stages` begin with `open`), open's
+/// commands under their own heading, from the plan's `open`, or one line
+/// saying this stick's bko-holt doesn't list them; then the plan's text
+/// as text mode prints it (J18), as for any restore.
+pub fn commands_text(p: &Plan, opens: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if opens {
+        match &p.open {
+            Some(cmds) => {
+                v.push(s::OPEN_HEAD.to_string());
+                if cmds.is_empty() {
+                    v.push(s::OPEN_NOTHING.to_string());
+                }
+                for c in cmds {
+                    v.extend(open_lines(c));
+                }
+            }
+            None => v.extend(s::OPEN_UNLISTED.lines().map(str::to_string)),
+        }
+        v.push(String::new());
+        v.push(s::OPEN_THEN.to_string());
+        v.push(String::new());
+    }
+    v.extend(p.text.lines().map(str::to_string));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commands (holt-json.md's open question 38): open's commands first
+    /// on a Go on that opens, under their own heading; one line where the
+    /// plan doesn't list them; a fresh restore's as it was.
+    #[test]
+    fn commands_list_opens_commands_first_on_a_go_on_that_opens() {
+        let cmd = |kind: &str, argv: &[&str], dev: Option<&str>, why: Option<&str>| plan::PlanCmd {
+            kind: kind.into(),
+            argv: argv.iter().map(|x| x.to_string()).collect(),
+            dev: dev.map(str::to_string),
+            why: why.map(str::to_string),
+            ..plan::PlanCmd::default()
+        };
+        let mut p = Plan { text: "# bko-holt load plan for /run/bko-rescue/layout.json\n# ---- partition ----\nwipefs --all /dev/vdb".into(), ..Plan::default() };
+        let plain: Vec<String> = p.text.lines().map(str::to_string).collect();
+        assert_eq!(commands_text(&p, false), plain, "a fresh restore's: the plan's text alone");
+        assert_eq!(commands_text(&p, true), s::OPEN_UNLISTED.lines().chain(["", s::OPEN_THEN, ""]).map(str::to_string).chain(plain.clone()).collect::<Vec<_>>(), "no `open`: not known, said");
+        p.open = Some(vec![
+            cmd("check", &[], Some("/dev/vdb3"), None),
+            cmd("run", &["sh", "-c", "[ -e /dev/mapper/cryptroot ] || cryptsetup open /dev/vdb3 cryptroot"], None, Some("LUKS on /dev/vdb3: opened as cryptroot, nothing made")),
+            cmd("run", &["vgchange", "--devicesfile", "", "--activate", "y", "vg"], None, None),
+        ]);
+        let v = commands_text(&p, true);
+        assert_eq!(
+            v[..7],
+            [
+                s::OPEN_HEAD,
+                "# check: /dev/vdb3, read back before it is opened",
+                "# LUKS on /dev/vdb3: opened as cryptroot, nothing made",
+                "sh -c '[ -e /dev/mapper/cryptroot ] || cryptsetup open /dev/vdb3 cryptroot'",
+                "vgchange --devicesfile '' --activate y vg",
+                "",
+                s::OPEN_THEN,
+            ]
+        );
+        assert_eq!(v[8..], plain[..]);
+        assert_eq!(commands_text(&p, false), plain, "Go on that doesn't open: as before");
+        p.open = Some(Vec::new());
+        assert_eq!(commands_text(&p, true)[..2], [s::OPEN_HEAD, s::OPEN_NOTHING]);
+    }
 
     #[test]
     fn a_serial_is_confirmed_by_its_last_six() {

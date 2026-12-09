@@ -907,11 +907,50 @@ pub struct Stage {
     pub would: usize,
     /// Its commands, as `start.stage_commands` counts them.
     pub commands: Option<u64>,
+    /// A dry run's restore stage: what its archiver, run read-only, says
+    /// a restore would copy (`stage_done.would_restore`, holt-json.md's
+    /// open question 5).  None from a bko-holt before it.
+    pub would_restore: Option<WouldRestore>,
 }
 
 impl Stage {
     fn new(name: &str) -> Stage {
-        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, commands: None }
+        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, commands: None, would_restore: None }
+    }
+}
+
+/// `stage_done.would_restore` (holt-json.md, the events' table): the
+/// files and bytes a restore would copy, by the archiver's own dry run;
+/// `not_run`, the stage's archiver commands left as `would`, whose files
+/// aren't counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WouldRestore {
+    pub files: Option<u64>,
+    pub bytes: Option<u64>,
+    pub not_run: u64,
+}
+
+impl WouldRestore {
+    fn of(v: &Value) -> Option<WouldRestore> {
+        let w = v.get("would_restore").filter(|w| matches!(w, Value::Obj(_)))?;
+        Some(WouldRestore { files: w.get_u64("files"), bytes: w.get_u64("bytes"), not_run: w.get_u64("not_run").unwrap_or(0) })
+    }
+
+    /// "184,233 files, 41.7 GB"; None when the archiver gave neither
+    /// figure.
+    pub fn figures(&self) -> Option<String> {
+        let files = self.files.map(|n| format!("{} file{}", thousands(n), if n == 1 { "" } else { "s" }));
+        let what = match (files, self.bytes.map(crate::app::plan::gb)) {
+            (Some(f), Some(b)) => format!("{f}, {b}"),
+            (Some(x), None) | (None, Some(x)) => x,
+            (None, None) => return None,
+        };
+        Some(what)
+    }
+
+    /// "would restore 184,233 files, 41.7 GB", a stage's row.
+    pub fn words(&self) -> Option<String> {
+        self.figures().map(|f| format!("would restore {f}"))
     }
 }
 
@@ -1312,8 +1351,12 @@ impl Follow {
                 }
                 let first = v.get_arr("argv").and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("?");
                 let field = |k: &str| Clean::line(v.get_str(k).unwrap_or("?"), 128).as_str().to_string();
+                // The dry run's archiver, run read-only (holt-json.md's
+                // open question 5): it reads the backup, nothing more.
+                let runs_dry = would && v.get_bool("runs_dry") == Some(true);
                 // A kind it doesn't know is shown as its text.
                 let what = match v.get_str("kind") {
+                    _ if runs_dry => "reading the backup for what would be copied back".to_string(),
                     None | Some("run") => doing(first),
                     Some("write") => format!("writing {}", field("path")),
                     Some("check") => format!("checking {}", field("dev")),
@@ -1332,7 +1375,7 @@ impl Follow {
                     }
                     self.cmds.push(Clean::line(&format!("{st}{at}: {}", words.join(" ")), cap::LOG_LINE));
                 }
-                let mut t = if would { format!("would run: {what}") } else { what };
+                let mut t = if would && !runs_dry { format!("would run: {what}") } else { what };
                 self.doing = Some(Clean::line(&t, cap::LINE));
                 if let (Some(n), Some(of)) = (v.get_u64("n"), v.get_u64("of")) {
                     t.push_str(&format!(" (command {n} of {of} in this stage)"));
@@ -1371,9 +1414,11 @@ impl Follow {
             }
             "stage_done" => {
                 let checked = v.get_bool("checked");
+                let would_restore = WouldRestore::of(&v);
                 if let Some(s) = self.stage_mut(&v) {
                     s.state = if checked == Some(false) { State::Would } else { State::Done };
                     s.took_ms = Some(ms.saturating_sub(s.from_ms));
+                    s.would_restore = would_restore;
                 }
                 self.now = None;
                 self.doing = None;
@@ -1419,7 +1464,7 @@ impl Follow {
                 State::Waiting => ("[ ]", String::new()),
                 State::Running => ("[>]", format!("running for {}", secs(ms.saturating_sub(st.from_ms)))),
                 State::Done => ("[x]", st.took_ms.map(secs).unwrap_or_default()),
-                State::Would => ("[~]", format!("would run {} command{}", st.would, if st.would == 1 { "" } else { "s" })),
+                State::Would => ("[~]", st.would_restore.as_ref().and_then(WouldRestore::words).unwrap_or_else(|| format!("would run {} command{}", st.would, if st.would == 1 { "" } else { "s" }))),
                 State::Skipped => ("[-]", "nothing to do".to_string()),
                 State::SkippedWhy => ("[-]", "skipped, why unknown".to_string()),
                 State::Failed => ("[!]", "FAILED".to_string()),
@@ -1473,6 +1518,41 @@ mod tests {
     use super::*;
     use crate::testkit::{fuzz_cases, Rng};
     use crate::ui::{Reply, Scripted};
+
+    /// A dry run's restore stage since open question 5: its archiver runs
+    /// read-only (`runs_dry`, no `cmd_done`), its progress shows as a
+    /// copy's does, and `stage_done.would_restore` gives the figures; a
+    /// bko-holt before it gives none.
+    #[test]
+    fn a_dry_runs_archiver_shows_its_progress_and_figures() {
+        let start = r#"{"event":"start","format":"bko-holt-events","schema":1,"version":"0.3.0","pid":7,"commit":false,"dry_run":true,"stages":["restore"],"stage_commands":{"restore":2}}"#;
+        let lines = [
+            start,
+            r#"{"event":"stage","stage":"restore","commands":2}"#,
+            r#"{"event":"cmd","stage":"restore","n":1,"of":2,"kind":"run","argv":["rustic-bko","restore"],"archiver":{"part":1,"parts":1},"would":true,"runs_dry":true}"#,
+            r#"{"event":"progress","stage":"restore","n":1,"part":1,"parts":1,"bytes":300000000,"total_bytes":710088947,"secs":1,"errors":0}"#,
+        ];
+        let mut f = Follow::new();
+        f.feed((lines.join("\n") + "\n").as_bytes(), 1000);
+        assert_eq!(f.doing.as_ref().map(Clean::as_str), Some("reading the backup for what would be copied back"));
+        assert_eq!((f.pct(), f.figures().as_str()), (Some(42), "0.30 GB of 0.71 GB"));
+        let done = r#"{"event":"cmd","stage":"restore","n":2,"of":2,"kind":"run","argv":["sh","-c","x"],"would":true}
+{"event":"stage_done","stage":"restore","secs":2.4,"checked":false,"would_restore":{"files":31904,"dirs":3612,"bytes":710088947,"size":"677.2 MiB","ran":1,"not_run":0}}
+{"event":"end","exit":0,"stopped":false,"secs":3.0}
+"#;
+        f.feed(done.as_bytes(), 3000);
+        assert!(f.not_dry().is_none() && f.error.is_none(), "{:?}", f.error);
+        let st = &f.stages[0];
+        assert_eq!(st.state, State::Would);
+        assert_eq!(st.would_restore.as_ref().and_then(WouldRestore::words).as_deref(), Some("would restore 31,904 files, 710 MB"));
+        assert!(f.text(3000).as_str().contains("[~] Copy your files back      would restore 31,904 files, 710 MB"), "{}", f.text(3000).as_str());
+        // Only one figure, or none, or an older bko-holt.
+        assert_eq!(WouldRestore { files: Some(1), bytes: None, not_run: 0 }.words().as_deref(), Some("would restore 1 file"));
+        assert_eq!(WouldRestore { files: None, bytes: None, not_run: 1 }.words(), None);
+        let mut old = Follow::new();
+        old.feed(format!("{start}\n{}\n", r#"{"event":"stage_done","stage":"restore","secs":0.0,"checked":false}"#).as_bytes(), 10);
+        assert!(old.stages[0].would_restore.is_none());
+    }
 
     fn tour_replies(n_back: bool) -> Vec<Reply> {
         let mut v = vec![Reply::Pick(1), Reply::Text("sftp://x".into())];

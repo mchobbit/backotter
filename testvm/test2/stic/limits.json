@@ -230,6 +230,12 @@
   "Linux-only metadata (SELinux, capabilities, inode flags, POSIX ACL default on ZFS)": "not on FreeBSD/ZFS: NFSv4 ACLs instead, no security.* namespace (MAC labels off: security.mac.labeled=0)",
   "Whole-disk needs (zpool.cache, boot)": "out of scope: whole-disk"
  },
+ "gnomeos51": {
+  "backups on the guest's own mounts (relatime) leave the source's atimes alone": "only symlinks' atimes move: readlink(2) has no O_NOATIME (both BACKOTTER.md)",
+  "birth times (statx btime on btrfs and vfat)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",
+  "project IDs": "btrfs and FAT take no project ID (chattr -p refused)",
+  "whole-disk needs (GPT, the A/B usr and usr-verity raw partitions under /usr's dm-verity, NVRAM, the subvolumes' IDs, the boot)": "out of scope: whole-disk (HoltTest1 1Obscure, GN7, writes the raw slot partitions back byte for byte and boots both versions); here inner.sh makes the targets' subvolumes as load's plan does"
+ },
  "guix15": {
   "Birth times": "ext4 keeps them, Linux can't set them (BACKOTTER.md)",
   "Extended attributes, POSIX ACLs and file capabilities": "Guix System 1.5.0's base system has no attr, acl or libcap tools (no getfattr, setfattr, setfacl, setcap), so the fixture sets none and the manifest reads none; the store has none",

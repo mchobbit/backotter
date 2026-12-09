@@ -10,8 +10,8 @@
 //! name, the addons in the UKI's `.extra.d/` and `loader/addons/`).  KDE Linux
 //! (`kdelinux`) sits on top: its erofs image files on the btrfs top level,
 //! its etc-mstack `/etc` layers, the half versions, and the refusals of a
-//! layout bko-holt hasn't seen.  GNOME OS's own part (its raw verity
-//! partitions, TPM) is not here.
+//! layout bko-holt hasn't seen.  GNOME OS's own part (its A/B verity
+//! slots, the ESP's shim, the LUKS2 root, v1's refusals) is `gnomeos`.
 //!
 //! Everything the design marks *check* (settled on the K1 guest, not yet
 //! seen) is in `checks` below, in one place.
@@ -476,6 +476,8 @@ pub(crate) struct Input<'a> {
     pub image_file: &'a dyn Fn(&Mount) -> Option<String>,
     /// `LoaderEntrySelected`, the entry systemd-boot booted.
     pub entry_selected: Option<String>,
+    /// The dump's disks, dm and loop devices, for GNOME OS's part.
+    pub gnome: gnomeos::Facts<'a>,
 }
 
 impl Input<'_> {
@@ -581,7 +583,14 @@ fn instances(sys: &Sys, inp: &Input<'_>, t: &Transfer, dir: Option<&str>) -> Vec
                 .iter()
                 .filter(|p| want.as_ref().is_none_or(|w| *w == p.type_guid))
                 .filter_map(|p| {
-                    let m = match_any(&pats, &p.partlabel);
+                    // An empty slot is no version, though a pattern takes
+                    // its name (GNOME OS's gnomeos_usr_empty, which
+                    // sysupdate matches as version "empty": gnomeos::EMPTY_LABELS).
+                    let m = if gnomeos::empty_label(inp.os, &p.partlabel) {
+                        None
+                    } else {
+                        match_any(&pats, &p.partlabel)
+                    };
                     // Only the partitions of the type: without a type, only
                     // those a pattern takes, and sysupdate's empty label.
                     if m.is_none() && want.is_none() && p.partlabel != "_empty" {
@@ -890,6 +899,7 @@ pub(crate) struct Dump {
     pub json: Value,
     pub ukis: Vec<UkiFile>,
     pub kdelinux: Option<KdeLinux>,
+    pub gnomeos: Option<gnomeos::GnomeOs>,
 }
 
 /// One transfer as dump read it.
@@ -1072,10 +1082,15 @@ pub(crate) fn read(sys: &Sys, inp: &Input<'_>) -> Option<Dump> {
     if let Some(k) = &kdelinux {
         o.put("kdelinux", k.json.clone());
     }
+    let gnomeos = gnomeos::read(sys, inp, &reads, &ukis, booted.as_deref());
+    if let Some(g) = &gnomeos {
+        o.put("gnomeos", g.json.clone());
+    }
     Some(Dump {
         json: o.build(),
         ukis,
         kdelinux,
+        gnomeos,
     })
 }
 
@@ -1428,12 +1443,14 @@ fn kdelinux_read(
     })
 }
 
-/// Why a dump can't be used, when it's KDE Linux's and refused.
+/// Why a dump can't be used, when it's KDE Linux's or GNOME OS's and
+/// refused.
 pub(crate) fn refusal(v: &Value) -> Option<String> {
-    let r: Vec<&str> = v
-        .at(&["boot", "sysupdate", "kdelinux", "refusals"])
-        .and_then(Value::as_array)?
+    let r: Vec<&str> = ["kdelinux", "gnomeos"]
         .iter()
+        .filter_map(|k| v.at(&["boot", "sysupdate", k, "refusals"]))
+        .filter_map(Value::as_array)
+        .flatten()
         .filter_map(Value::as_str)
         .collect();
     (!r.is_empty()).then(|| r.join("; "))
@@ -1451,6 +1468,29 @@ pub(crate) fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
             i.put("in", "uki");
             i.put("ukis", paths.clone());
         }
+        // GNOME OS's loader by name, whatever BootCurrent points at (a
+        // firmware entry for the disk names no file): shim in
+        // EFI/org.gnome.os, which loads systemd-boot.
+        if let (Some(l), Some(shim)) = (
+            boot.get_mut("loader"),
+            d.gnomeos.as_ref().and_then(|g| g.shim.as_deref()),
+        ) {
+            let was = l.get("name").and_then(Value::as_str).map(str::to_string);
+            l.put("name", "systemd-boot");
+            l.put("via_shim", true);
+            l.put("shim", shim);
+            l.put("loader_path", gnomeos::SYSTEMD_BOOT);
+            if let Some(Value::Arr(e)) = l.get_mut("evidence") {
+                e.push(Value::from(format!(
+                    "GNOME OS: shim at {shim} (GNOME's own key) loads systemd-boot ({}){}",
+                    gnomeos::SYSTEMD_BOOT,
+                    match was.as_deref() {
+                        Some("systemd-boot") | None => String::new(),
+                        Some(w) => format!(", not {w}"),
+                    }
+                )));
+            }
+        }
         if let Some(l) = boot.get_mut("loader") {
             if l.get("name").and_then(Value::as_str) == Some("systemd-boot") {
                 l.put("type2", true);
@@ -1461,6 +1501,8 @@ pub(crate) fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
     boot.put("sysupdate", d.json.clone());
     boot
 }
+
+pub(crate) mod gnomeos;
 
 #[cfg(test)]
 pub(crate) mod tests;

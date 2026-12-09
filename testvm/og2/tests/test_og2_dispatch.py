@@ -1,0 +1,271 @@
+"""`og2 dispatch`: the planner, --dry under both lane states, the live loop over a fake Remote
+(ottergrind2.md §7.1, §8.3-§8.5, §11).  No host is asked."""
+
+import json
+import os
+import unittest
+
+import og2test
+from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json
+
+START = parse_utc("2026-12-15T14:00:00Z")
+
+
+def lane_ok_at(starts, table, net_fn, t):
+    per = {}
+    for j in starts:
+        st = START + j["at_s"]
+        if st <= t < st + j["wall_s"]:
+            per.setdefault(j["host"], []).append(j)
+    for h, lst in per.items():
+        s, d, m = L.used(lst)
+        ls, ld, lm = table.lane(h, net_fn(t)[h])
+        if s > ls or d > ld + 1e-6 or m > lm + 1e-6:
+            return False
+    return True
+
+
+class Simulate(unittest.TestCase):
+    def setUp(self):
+        self.t = L.Table()
+        self.hosts = list(L.GRIND_HOSTS)
+
+    def sim(self, live, window_h=10, cutoff=None, shares=None):
+        return DP.simulate(self.t, self.hosts, shares or B.base(), "og2-test-c1", 1, START, window_h * 3600,
+                           lambda t: {h: live for h in self.hosts}, cutoff=cutoff)
+
+    def test_idle_spends_the_plan(self):
+        s = self.sim(False)
+        self.assertAlmostEqual(s["slot_hours"], 144.0, places=3)
+        for k, v in s["items"].items():
+            self.assertAlmostEqual(v["used"], v["budget"], places=3, msg=k)
+
+    def test_lanes_never_exceeded_walls_within_limits(self):
+        for live in (True, False):
+            s = self.sim(live)
+            ends = sorted({START + j["at_s"] for j in s["starts"]})
+            for t in ends:
+                self.assertTrue(lane_ok_at(s["starts"], self.t, lambda _t: {h: live for h in self.hosts}, t),
+                                (live, t))
+            for j in s["starts"]:
+                self.assertLessEqual(j["wall_s"], J.MAX_WALL_S)
+                self.assertGreaterEqual(j["wall_s"], J.MIN_WALL_S)
+                self.assertLessEqual(j["at_s"] + j["wall_s"], 10 * 3600)
+                self.assertNotIn(j["host"], ("choubox", "bigfoot"))
+                self.assertEqual(J.validate(j), [], j["job"])
+
+    def test_live_uses_only_the_big_hosts_narrow_lanes(self):
+        s = self.sim(True)
+        self.assertEqual({j["host"] for j in s["starts"]}, {"chopin", "cinqcent"})
+        self.assertFalse(any(j["vm"] for j in s["starts"] if j["host"] == "chopin"))
+        self.assertLessEqual(s["slot_hours"], 4 * 10 + 1e-6)
+
+    def test_window_opens_with_replay_and_minimize_and_console_jobs(self):
+        s = self.sim(False)
+        first = [j for j in s["starts"] if j["at_s"] == 0]
+        self.assertEqual({first[0]["item"], first[1]["item"]}, {"RM", "RMvm"})
+        vm = [j for j in first if j["vm"]]
+        self.assertTrue(vm and vm[0]["console"])
+
+    def test_no_wall_past_the_cutoff(self):
+        cut = START + 3 * 3600             # cutoff 3 h in: walls end by cutoff - 30 min
+        s = self.sim(False, cutoff=cut)
+        self.assertTrue(s["starts"])
+        for j in s["starts"]:
+            self.assertLessEqual(START + j["at_s"] + j["wall_s"], cut - B.CUTOFF_MARGIN_S)
+
+    def test_sources_filter_and_classes(self):
+        p = DP.Planner(self.t, self.hosts, {"S1": 2.0}, "r", 1, START + 86400, START + 3600, classes=["fuzz"])
+        live = {}
+        got = p.fill(START, {h: False for h in self.hosts}, live)
+        self.assertEqual(sum(j["wall_s"] for j in got) / 3600, 2.0)
+        self.assertTrue(all(j["cls"] == "fuzz" for j in got))
+        p = DP.Planner(self.t, self.hosts, {"S4a": 5.0}, "r", 1, START + 86400, START + 3600, classes=["fuzz"])
+        self.assertEqual(p.fill(START, {h: False for h in self.hosts}, {}), [])
+
+
+class DryCli(og2test.Og2Case):
+    def test_dry_both_lane_states_json(self):
+        rc, out, err = og2test.run_cli(["dispatch", "1", "--dry", "--json", "--start", "2026-12-15T14:00:00Z"])
+        self.assertEqual(rc, 0, err)
+        d = json.loads(out)
+        self.assertEqual(set(d["states"]), {"live", "idle"})
+        self.assertEqual(d["states"]["live"]["farm_slots"], 4)
+        self.assertEqual(d["states"]["idle"]["farm_slots"], 32)
+        self.assertAlmostEqual(d["states"]["idle"]["slot_hours"], 144.0, places=3)
+        self.assertEqual(d["states"]["live"]["first_fill"]["copland"], [])
+        self.assertFalse(os.listdir(self.root))          # a dry run writes nothing
+
+    def test_dry_text_and_fake_table(self):
+        p = self.write("lanes.json", json.dumps({
+            "chopin": {"narrow": [1, 1, 3], "wide": [2, 2, 6]},
+            "choubox": {"narrow": [0, 0, 0], "wide": [0, 0, 0]}}))
+        rc, out, err = og2test.run_cli(["dispatch", "2", "--dry", "--lanes", p, "--hosts", "chopin,choubox",
+                                        "--wall", "2h", "--start", "2026-12-15T14:00:00Z"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("== net live", out)
+        self.assertIn("== net idle", out)
+        self.assertIn("choubox   slots 0/0", out)
+        rc, out, err = og2test.run_cli(["dispatch", "2", "--dry", "--hosts", "nosuch"])
+        self.assertEqual(rc, 2)
+        self.assertIn("not in the lane table", err)
+
+    def test_live_dispatch_refuses_with_nothing_built(self):
+        rc, out, err = og2test.run_cli(["dispatch", "1", "--no-sync"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no grind class is built yet", err)
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class Live(og2test.Og2Case):
+    def make(self, shares, hosts=("copland", "cage"), window_s=7200, probes=None, alive=lambda p: False,
+             start_rc=0):
+        self.clock = Clock(START)
+        self.hosts = list(hosts)
+        p = DP.Planner(L.Table(), self.hosts, shares, "og2-t-c1", 1, START + 86400, START + window_s,
+                       classes=["fuzz", "rescuer"], prefer=lambda ok, u: list(ok))
+        self.rem = og2test.FakeRemote(probes=probes, start_rc=start_rc)
+        d = DP.Dispatcher(p, self.rem, self.hosts, "og2-t-c1", self.mac, poll=600, clock=self.clock,
+                          sleep=self.clock.sleep, say=lambda *a: None, alive=alive)
+        return d
+
+    def running_probe(self, d):
+        def probe(run):
+            jobs = []
+            for j in d.started.values():
+                st = "running" if self.clock() < j["end_by"] else "done"
+                jobs.append({"job": j["job"], "status": st, "cls": j["cls"], "reserve": j["reserve"],
+                             "slots": j["slots"], "vm": j["vm"]})
+            return {"jobs": jobs, "beacon": False}
+        return probe
+
+    def test_loop_starts_jobs_under_cmp_run_and_ends(self):
+        d = self.make({"S1": 4.0})
+        for h in self.hosts:
+            self.rem.probes[h] = self.running_probe(d)
+        rc = d.run_loop()
+        self.assertEqual(rc, 0)
+        starts = [c for c in self.rem.calls if c[0] == "start"]
+        self.assertEqual(len(starts), 4)
+        for _, host, line, log in starts:
+            self.assertIn("./cmp-run.sh --reserve 0.5 2.5 nice -n 19 python3 og2-wt/testvm/og2/og2-host run", line)
+            self.assertIn("WEAR_TAG=og2:og2-t-c1:fuzz-", line)
+            self.assertIn("CMP_RESERVE_STOP=/bkoscratch/og2/runs/og2-t-c1/", line)
+            self.assertTrue(log.startswith("/bkoscratch/og2/runs/og2-t-c1/"))
+        st = read_json(os.path.join(self.root, "runs", "og2-t-c1", "dispatch.json"))
+        self.assertEqual(len(st["jobs"]), 4)
+        self.assertGreaterEqual(self.clock(), START + 3600)
+
+    def test_start_line_carries_the_job(self):
+        u = J.CATALOG["S1"][0]
+        j = J.make_job("og2-t-c1", 1, "S1", "S1", u, 1, "copland", 3600)
+        keep, line = DP.start_line(j)
+        import base64
+        import re
+        b64 = re.search(r"printf %s (\S+) \| base64 -d", line).group(1)
+        self.assertEqual(json.loads(base64.b64decode(b64))["job"], j["job"])
+        self.assertTrue(line.startswith("cd ~/backotter-work && mkdir -p /bkoscratch/og2/runs/og2-t-c1/"))
+        self.assertIn("echo $? >/bkoscratch/og2/runs/og2-t-c1/fuzz-holt.json-001/launcher.exit", line)
+
+    def test_net_goes_live_waiting_jobs_leave_and_are_requeued(self):
+        state = {"phase": "wait"}
+        d = self.make({"S1": 2.0}, hosts=("copland",))
+
+        def probe(run):
+            out = []
+            for j in d.started.values():
+                if state["phase"] == "wait":
+                    out.append({"job": j["job"], "status": "waiting", "cls": "fuzz", "reserve": j["reserve"],
+                                "slots": 1, "vm": False})
+                else:
+                    out.append({"job": j["job"], "status": "left"})
+            return {"jobs": out}
+        self.rem.probes["copland"] = probe
+        lock = self.write(".lock-holt.json", {"pid": 1, "run": "t2-x"}, base=os.path.join(self.mac, "runs"))
+        alive = {"v": False}
+        d.alive = lambda p: alive["v"]
+        d.poll = 60
+        orig_sleep = self.clock.sleep
+
+        def sleep(s):
+            orig_sleep(s)
+            if len(d.started) and not alive["v"]:
+                alive["v"] = True               # the net went live after the first fill
+            elif alive["v"] and state["phase"] == "wait":
+                state["phase"] = "left"
+            elif state["phase"] == "left":
+                d.stop_flag = True
+        d.sleep = sleep
+        rc = d.run_loop()
+        self.assertEqual(rc, 5)
+        stops = [c for c in self.rem.calls if c[0] == "run" and " stop og2-t-c1 fuzz-" in c[2]]
+        self.assertEqual(len(stops), 2)          # both waiting jobs told to leave the line
+        self.assertAlmostEqual(d.p.left["S1"], 2.0, places=3)    # their share back
+        self.assertTrue(os.path.exists(lock))
+
+    def test_stop_file_touches_every_host(self):
+        d = self.make({"S1": 1.0})
+        os.makedirs(os.path.join(self.root, "runs", "og2-t-c1"), exist_ok=True)
+        open(os.path.join(self.root, "runs", "og2-t-c1", "stop"), "w").close()
+        self.assertEqual(d.run_loop(), 5)
+        stops = [c for c in self.rem.calls if c[0] == "run" and c[2].endswith("og2-host stop og2-t-c1")]
+        self.assertEqual(sorted(c[1] for c in stops), ["cage", "copland"])
+        self.assertFalse([c for c in self.rem.calls if c[0] == "start"])
+
+    def test_failed_start_refunds(self):
+        d = self.make({"S1": 1.0}, start_rc=1)
+        d.stop_flag = False
+        n = {"i": 0}
+
+        def sleep(s):
+            n["i"] += 1
+            d.stop_flag = n["i"] >= 2
+        d.sleep = sleep
+        d.run_loop()
+        self.assertEqual(d.started, {})
+        self.assertAlmostEqual(d.p.left["S1"], 1.0, places=3)
+
+    def test_vm_jobs_go_through_pick_host(self):
+        d = self.make({"RMvm": 2.0})
+        d.p.prefer = lambda ok, u: [h for h in reversed(ok)]
+        placed = d.p.fill(START, {"copland": False, "cage": False}, {})
+        self.assertEqual(placed[0]["host"], "cage")
+        d.p.prefer = lambda ok, u: []
+        self.assertEqual(d.p.fill(START, {"copland": False, "cage": False}, {}), [])
+
+
+class Lock(og2test.Og2Case):
+    def test_one_dispatcher(self):
+        a = DP.DispatchLock()
+        a.acquire("r1", 1)
+        info = read_json(os.path.join(self.root, ".lock-dispatch.json"))
+        self.assertEqual((info["pid"], info["run"], info["family"]), (os.getpid(), "r1", "og2"))
+        b = DP.DispatchLock()
+        with self.assertRaises(Og2Error):
+            b.acquire("r2", 1)
+        a.release()
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".lock-dispatch.json")))
+        b.acquire("r2", 1)
+        b.release()
+
+    def test_after_net(self):
+        c = Clock(START)
+        self.write(".lock-gate.json", {"pid": 1, "run": "t2g"}, base=os.path.join(self.mac, "runs"))
+        self.assertFalse(DP.after_net(self.mac, 1200, clock=c, sleep=c.sleep, alive=lambda p: True))
+        self.assertGreaterEqual(c(), START + 1200)
+        self.write("runs/t2g/cells-cage.json", "{}", base=self.mac)
+        self.assertTrue(DP.after_net(self.mac, 1200, clock=c, sleep=c.sleep, alive=lambda p: True))
+
+
+if __name__ == "__main__":
+    unittest.main()

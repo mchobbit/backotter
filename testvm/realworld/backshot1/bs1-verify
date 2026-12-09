@@ -30,6 +30,21 @@
 # boot-check).  --boot checks a boot of the other root (its GRUB entry picked
 # by hand), or of the default again, against the baseline's record of it.
 #
+# On SteamOS 3 (docs/design/steamos.md) it masks atomupd and rauc for this
+# boot and fails if rauc ran since it started or an update waits for its
+# reboot, compares the eight-path tree's files (bs1-manifest's SteamOS
+# rules: both rootfs byte for byte, the slot's /etc upper as /etc, the
+# other slot's var as it was, GRUB, the partsets and steamcl held, the boot
+# records' boot keys only), then both slots with the baseline's slots.txt
+# (bs1-steamos): the eight partitions' PARTUUIDs and filesystems, each
+# slot's build, ro, /etc/bko-slot mark, partsets and GRUB, steamcl, the
+# running and chosen slot and the command line; then this boot (bs1-steamos
+# boot-check: the slot, its build and mark, / read-only, boot-attempts 0
+# after holo-boot), steamcl's NVRAM entry and load's log in home's offload.
+# --boot checks a boot of the other slot (holo-reboot --reboot-other), or of
+# the default again (a second --reboot-other, since its flag is sticky),
+# against the baseline's record of it.
+#
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
 # boot too, not typed (unlock_mode in bs1-common).  --unlock prints that
@@ -73,7 +88,7 @@ RUN=$RUNS/${1:?usage: bs1-verify [--boot] RUN}
 ATTEMPT=$(ls -d "$RUN"/restores/*[0-9] 2>/dev/null | tail -n 1)
 [[ -n $ATTEMPT && -f $ATTEMPT/RESTORED ]] || { echo "$RUN's newest restore (${ATTEMPT:-none}) didn't finish" >&2; exit 2; }
 if [[ $BOOT_CHECK == yes ]]; then
-    is_ostree || is_abroot || { echo "--boot is for an ostree system's deployments or an ABRoot system's roots" >&2; exit 2; }
+    is_ostree || is_abroot || is_steamos || { echo "--boot is for an ostree system's deployments, an ABRoot system's roots or a SteamOS system's slots" >&2; exit 2; }
     [[ -s $ATTEMPT/RESULT ]] || { echo "bs1-verify $1 hasn't checked this restore yet" >&2; exit 2; }
     LOG=$ATTEMPT/boot-$(date -u +%Y%m%d-%H%M%S).log
 else
@@ -98,7 +113,8 @@ check() {       # check WHAT COMMAND...
 }
 trap drop_tree EXIT
 
-# The updaters stopped for this boot, then: did one run since it started?
+# The updaters stopped for this boot (SteamOS's also masked, in /run), then:
+# did one run since it started?
 hold_updates() {
     local u t
     for u in $UPDATERS; do
@@ -106,10 +122,18 @@ hold_updates() {
             if systemctl is-active -q "$u.$t"; then systemctl stop "$u.$t"; say "stopped $u.$t for this boot"; fi
         done
     done
+    steamos_hold_updates
 }
 updaters_quiet() {
     local u j ran=
     for u in $UPDATERS; do
+        # SteamOS: the Steam client asks atomupd for updates at its start,
+        # before verify can mask it, and a check writes only
+        # var/lib/steamos-atomupd and remote-info.conf (bs1-manifest's
+        # STEAMOS_EXPECTED).  An update writes the other slot through rauc
+        # (checked here) and leaves /run/steamos-atomupd/reboot_for_update
+        # (checked apart): so atomupd's journal alone fails nothing.
+        if [[ $u == atomupd ]] && is_steamos; then continue; fi
         j=$(journalctl -b -q --no-pager -u "$u.service" 2>/dev/null)
         # Vanilla OS starts vso upgrade at boot (vanilla-updates.service,
         # before verify can hold it): a run that found nothing to update
@@ -124,6 +148,25 @@ updaters_quiet() {
 }
 OSTREE_TOOL=$HERE/bs1-ostree
 ABROOT_TOOL=$HERE/bs1-abroot
+STEAMOS_TOOL=$HERE/bs1-steamos
+# SteamOS: no update written and waiting for its reboot, nor the shutdown's
+# sync of /etc into the other slot's var that follows one.
+steamos_no_pending() {
+    local f
+    for f in /run/steamos-atomupd/reboot_for_update /run/steamos-atomupd/holo-booted-slot-sync-trigger; do
+        [[ ! -e $f ]] || { echo "$f is there"; return 1; }
+    done
+}
+# SteamOS: an NVRAM entry for steamcl (\EFI\steamos\steamcl.efi) on the
+# disk's ESP, the partition named esp, as load's boot stage makes it.
+steamos_nvram() {
+    local u ev
+    u=$(lsblk -lnpo NAME,PARTLABEL,PARTUUID "/dev/$disk" | awk '$2 == "esp" { print tolower($3); exit }')
+    [[ -n $u ]] || { echo "no partition named esp on $disk"; return 1; }
+    ev=$(efibootmgr -v) || return 1
+    printf '%s\n' "$ev" | grep -E '^Boot[0-9A-Fa-f]{4}'
+    printf '%s\n' "$ev" | tr 'A-F' 'a-f' | grep -E '^boot[0-9a-f]{4}' | grep -F "$u" | grep -qF 'steamcl.efi'
+}
 rpm_ostree_same() {
     diff <(grep '^rpm-ostree ' "$RUN/baseline/deployments.txt") <(python3 "$OSTREE_TOOL" rpm-ostree)
 }
@@ -256,6 +299,11 @@ if [[ $BOOT_CHECK == yes ]]; then
         # Which root this boot started, the default or the other (its GRUB
         # entry picked by hand), against the baseline's record of it.
         python3 "$ABROOT_TOOL" boot-check "$RUN/baseline/abroot.txt" >"$LOG.check" 2>&1
+    elif is_steamos; then
+        # Which slot this boot started, the default or the other
+        # (holo-reboot --reboot-other), against the baseline's record of it.
+        check "no update waits for its reboot" steamos_no_pending
+        python3 "$STEAMOS_TOOL" boot-check "$RUN/baseline/slots.txt" >"$LOG.check" 2>&1
     else
         python3 "$OSTREE_TOOL" boot-check "$RUN/baseline/deployments.txt" >"$LOG.check" 2>&1
     fi
@@ -292,6 +340,12 @@ elif is_abroot; then
     hold_updates
     check "no updater ran since this boot" updaters_quiet
     check "no ABRoot operation is running (/run/abroot/operation.lock)" test ! -e /run/abroot/operation.lock
+elif is_steamos; then
+    # First, so no update writes the other slot while the rest is compared.
+    hold_updates
+    check "no updater ran since this boot (rauc)" updaters_quiet
+    check "no update waits for its reboot" steamos_no_pending
+    steamos_automounts
 fi
 check "hostname is $SOURCE_HOST" test "$(this_host)" == "$SOURCE_HOST"
 check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
@@ -439,6 +493,35 @@ if is_abroot; then
     check "this boot is the baseline's default root, as bs1-abroot boot-check sees it (abroot/boot-check.txt)" \
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default root $(sed -n 's/^default [^ ]* //p' "$B/abroot.txt" 2>/dev/null)"
     check "abroot status works" sh -c 'abroot status >/dev/null'
+fi
+
+if is_steamos; then
+    step "the two slots, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/steamos
+    mkdir -p "$O"
+    python3 "$STEAMOS_TOOL" record "$tree_layout" "$TREE" >"$O/slots.txt" 2>>"$LOG"
+    # ssame 'KEY|KEY': those lines of the record, before and after.
+    ssame() { [[ -s $B/slots.txt ]] && diff <(grep -E "^($1) " "$B/slots.txt") <(grep -E "^($1) " "$O/slots.txt"); }
+    check "the baseline has its SteamOS record (slots.txt)" test -s "$B/slots.txt"
+    check "the booted slot is the baseline's: $(sed -n 's/^self //p' "$O/slots.txt"), the other $(sed -n 's/^other //p' "$O/slots.txt")" ssame 'self|other'
+    check "steamcl boots the baseline's slot next: $(sed -n 's/^selected //p' "$O/slots.txt") (holo-bootconf: this $(sed -n 's/^this-image //p' "$O/slots.txt"), next $(sed -n 's/^selected-image //p' "$O/slots.txt"))" \
+        ssame 'selected|this-image|selected-image'
+    check "the eight partitions are the baseline's: PARTUUID, filesystem UUID, type and label" ssame 'part'
+    check "each slot's build is the baseline's: $(sed -n 's/^build \([AB]\) buildid=\([^ ]*\).*/\1 \2/p' "$O/slots.txt" | paste -sd ',' -)" ssame 'build'
+    check "each rootfs's top level is read-only, as before" ssame 'ro'
+    check "each slot's /etc/bko-slot is the baseline's" ssame 'bko-slot'
+    check "each slot's partsets are the baseline's bytes" ssame 'partsets'
+    check "each slot's GRUB (EFI/steamos/grub.cfg, grubx64.efi) is the baseline's bytes" ssame 'efi'
+    check "steamcl on the ESP (steamcl.efi, bootx64.efi, steamcl-version) is the baseline's bytes" ssame 'esp'
+    check "the kernel command line is the baseline's" ssame 'cmdline'
+    drop_tree
+    python3 "$STEAMOS_TOOL" boot-check "$B/slots.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default slot, as bs1-steamos boot-check sees it (steamos/boot-check.txt): its build and mark, / read-only, boot-attempts 0" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^self //p' "$B/slots.txt" 2>/dev/null)"
+    check "NVRAM has steamcl's entry (\\EFI\\steamos\\steamcl.efi) on the ESP" steamos_nvram
+    check "the restore's log is in home's offload (/home/.steamos/offload/var/log/bko-holt)" test -d /home/.steamos/offload/var/log/bko-holt
 fi
 
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi

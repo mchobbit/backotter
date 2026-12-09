@@ -253,11 +253,20 @@ pub enum Pick {
     Empty(String),
 }
 
-/// The rule for the system os-release's ID names.  GN2 gives GNOME OS its
-/// own (`unmade` on, and the installer's empty labels); every other system
-/// takes `Rule::GENERIC`.
-pub fn rule_for(_os_id: Option<&str>) -> Rule {
-    Rule::GENERIC
+/// The rule for the system os-release's ID names: GNOME OS's (GN2) has
+/// `unmade` on, and its installer's empty slots (`gnomeos_usr_empty`,
+/// `gnomeos_usr_v_empty`, which sysupdate itself matches as version
+/// "empty": seen on gnomeos51, docs/design/gnome-os.md "What GN2 found");
+/// every other system takes `Rule::GENERIC`.
+pub fn rule_for(os_id: Option<&str>) -> Rule {
+    match os_id {
+        Some(crate::sysupdate::gnomeos::OS_ID) => Rule {
+            unmade: true,
+            empty_labels: &crate::sysupdate::gnomeos::EMPTY_LABELS,
+            ..Rule::GENERIC
+        },
+        _ => Rule::GENERIC,
+    }
 }
 
 /// The image path of the partition PARTUUID in the backup's tree.

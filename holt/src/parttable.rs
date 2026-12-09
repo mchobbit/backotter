@@ -629,6 +629,24 @@ const GPT_TYPES: &[(&str, &str)] = &[
         "b0e01050-ee5f-4390-949a-9101b17104e9",
         "Linux /usr (ARM-64)",
     ),
+    // The DPS's /usr verity and signature partitions (GNOME OS's A/B
+    // slots: docs/design/gnome-os.md).
+    (
+        "77ff5f63-e7b6-4633-acf4-1565b864c0e6",
+        "Linux /usr verity (x86-64)",
+    ),
+    (
+        "e7bb33fb-06cf-4e81-8273-e543b413e2e2",
+        "Linux /usr verity signature (x86-64)",
+    ),
+    (
+        "6e11a4e7-fbca-4ded-b9e9-e1a512bb664e",
+        "Linux /usr verity (ARM-64)",
+    ),
+    (
+        "c23ce4ff-44bd-4b00-b2d4-b41b3419e02a",
+        "Linux /usr verity signature (ARM-64)",
+    ),
     ("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", "Linux swap"),
     ("e6d6d379-f507-44c2-a23c-238f2a3df928", "Linux LVM"),
     ("a19d880f-05fc-4d3b-a006-743f0f84911e", "Linux RAID"),

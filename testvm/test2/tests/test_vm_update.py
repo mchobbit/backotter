@@ -459,7 +459,8 @@ class TestInGuest(unittest.TestCase):
         self.assertIn("fetched $apt dist-upgrade", apt)
         pac = self.sections()["Linux.pacman"]
         self.assertIn("fetched pacman -Sy --noconfirm || exit 1", pac)
-        self.assertIn("fetched pacman -S --noconfirm --needed $up; } && fetched pacman -Su --noconfirm", pac)
+        self.assertIn("fetched pacman -S --noconfirm --needed ${pkgcache:+--cachedir=$pkgcache} $up; } &&\n"
+                      "            fetched pacman -Su --noconfirm ${pkgcache:+--cachedir=$pkgcache} || exit 1", pac)
 
     def test_xbps_downloads_are_tried_again(self):
         """xbps-install that failed at a download (void-zbm, t2v-20261119T0157-c8c7: Input/output
@@ -1383,6 +1384,68 @@ class TestInGuest(unittest.TestCase):
         rc, out, calls, after, cfg = self.run_kho(grub=False)
         self.assertEqual((rc, out, calls, cfg), (4, [self.KHO_PBT, self.KHO_REBOOT], ["proxmox-boot-tool refresh"], False))
 
+    APT_JOBS_BLOCK = r"^( *)if \[ -d /run/systemd/system \]; then\n\1    systemctl mask --runtime --now packagekit\.service.*?\n\1fi\n"
+
+    def run_apt_jobs(self, states):
+        """Linux.apt's block that holds the guest's own apt jobs, with systemctl and sleep
+        stand-ins: STATES are what `systemctl is-active apt-daily.service
+        apt-daily-upgrade.service` prints at each ask (the last one again after them).
+        Returns (stdout, systemctl's calls, sleeps)."""
+        m = re.search(self.APT_JOBS_BLOCK, self.sections()["Linux.apt"], re.M | re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "run/systemd/system").mkdir(parents=True)
+            Path(d, "states").write_text("".join(s.replace(" ", "\\n") + "\n" for s in states))
+            block = textwrap.dedent(m[0]).replace("/run/systemd/system", d + "/run/systemd/system")
+            script = textwrap.dedent(f"""\
+                say() {{ echo "in-guest: $*"; }}
+                has() {{ return 1; }}
+                sleep() {{ echo "$*" >>{d}/sleeps; }}
+                systemctl() {{
+                    echo "$*" >>{d}/calls
+                    case "$1" in
+                    is-active)
+                        s=$(head -n 1 {d}/states)
+                        [ "$(wc -l <{d}/states)" -gt 1 ] && sed -i 1d {d}/states
+                        printf "$s\\n"
+                        case $s in active*) return 0 ;; *) return 3 ;; esac ;;
+                    esac
+                }}
+                """) + block
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            read = lambda f: Path(d, f).read_text().splitlines() if Path(d, f).exists() else []
+            return r.stdout.splitlines(), read("calls"), read("sleeps")
+
+    def test_apt_jobs_running_are_waited_for_not_killed(self):
+        """A boot's apt-daily.service (a oneshot the timer's catch-up starts at boot) that
+        systemctl stop kills fails "with result 'signal'" (Main process exited,
+        code=killed, status=15/TERM) in the guest's journal: ubuntu24-luks, GuestTest2
+        t2v-20261208T0611-2f86, killed the second in-guest.sh started.  So the timers are
+        stopped first, a run they started is waited for (5 s apart, 15 min at most), and
+        only then are the services stopped: a no-op once they ended, or a queued start
+        cancelled.  Nothing is printed and no step is taken."""
+        timers = "stop apt-daily.timer apt-daily-upgrade.timer"
+        ask = "is-active apt-daily.service apt-daily-upgrade.service"
+        services = "stop apt-daily.service apt-daily-upgrade.service"
+        mask = "mask --runtime --now packagekit.service"
+        # nothing running: no wait
+        self.assertEqual(self.run_apt_jobs(["inactive inactive"]), ([], [mask, timers, ask, services], []))
+        self.assertEqual(self.run_apt_jobs(["failed inactive"]), ([], [mask, timers, ask, services], []))
+        # apt-daily running (a oneshot is "activating" while it runs), then apt-daily-upgrade
+        # after it (After=apt-daily.service): waited out, the services stopped only then
+        out, calls, sleeps = self.run_apt_jobs(["activating inactive", "activating inactive",
+                                                "inactive activating", "deactivating inactive",
+                                                "inactive inactive"])
+        self.assertEqual((out, calls, sleeps), ([], [mask, timers] + [ask] * 5 + [services], ["5"] * 4))
+        # one still running after 15 min: stopped as before
+        out, calls, sleeps = self.run_apt_jobs(["inactive active"])
+        self.assertEqual((out, calls[:2], calls[-1], sleeps), ([], [mask, timers], services, ["5"] * 180))
+        self.assertEqual(calls.count(ask), 180)
+        apt = re.search(self.APT_JOBS_BLOCK, self.sections()["Linux.apt"], re.M | re.S)[0]
+        self.assertNotRegex(apt, r"\bstep ")
+        self.assertNotRegex(apt, r"systemctl stop [^\n]*timer[^\n]*\.service")
+
     WATCHDOG_BLOCK = r"^( *)if \[ -d /run/systemd/system \] && \[ -x /usr/sbin/watchdog-mux \].*?\n\1fi\n"
 
     def run_watchdog(self, mux=True, active=True, client=False, states=("inactive",), systemd=True):
@@ -1756,6 +1819,60 @@ sed 1d {d}/ftp$i >&2; exit $(head -n1 {d}/ftp$i)
         self.assertEqual(out, f"in-guest: {self.PKGS}/pkg_summary.bz2 didn't download ({flake[1]}): "
                               f"pkgin stays on {self.OLD}\nfell-through\n")
 
+    DAILY = "https://nycdn.netbsd.org/pub/NetBSD-daily/netbsd-11/latest/amd64"
+
+    def run_daily_sums(self, answers):
+        """NetBSD's fetch of the daily's SHA512 files under a stub ftp.  ANSWERS: what each ftp
+        says in turn, (exit status, stderr), the last one again when they run out; one that
+        succeeds writes "sum of URL" to its -o file.  sleep does nothing; /var/db is a scratch
+        folder.  (exit status, output, ftp's URLs, the files left in /var/db {name: text})"""
+        d = Path(tempfile.mkdtemp(prefix="t2-daily-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        (d / "db").mkdir()
+        for i, (rc, text) in enumerate(answers):
+            (d / f"ftp{i}").write_text(f"{rc}\n{text}\n")
+        (d / "bin" / "ftp").write_text(f"""#!/bin/sh
+[ "$1" = -V ] && [ "$2" = -o ] || exit 99
+echo "$4" >>{d}/calls
+i=$(($(wc -l <{d}/calls) - 1)); [ -f {d}/ftp$i ] || i={len(answers) - 1}
+rc=$(head -n1 {d}/ftp$i)
+[ "$rc" = 0 ] && echo "sum of $4" >"$3"
+sed 1d {d}/ftp$i >&2; exit $rc
+""")
+        (d / "bin" / "ftp").chmod(0o755)
+        for name in ("cat", "sed", "head", "wc", "rm"):
+            os.symlink(shutil.which(name), d / "bin" / name)
+        m = re.search(r'^( *)sums=/var/db/bko-netbsd-daily\.sha512\n.*?^\1rm -f \$sums\.sets \$sums\.kernel\n',
+                      self.sections()["NetBSD"], re.M | re.S)
+        self.assertIsNotNone(m)
+        block = textwrap.dedent(m[0]).replace("/var/db/", f"{d}/db/")
+        code = (f'releasedir={self.DAILY}\nsay() {{ echo "in-guest: $*"; }}\nstep() {{ echo "in-guest: step: $*"; }}\n'
+                'sleep() { :; }\n' + block + "echo fell-through\n")
+        r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
+        calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        left = {p.name: p.read_text() for p in (d / "db").iterdir()}
+        return r.returncode, r.stdout + r.stderr, calls, left
+
+    def test_netbsd_daily_sums_download(self):
+        rc, out, calls, left = self.run_daily_sums([(0, "")])
+        sets, kernel = f"{self.DAILY}/binary/sets/SHA512", f"{self.DAILY}/binary/kernel/SHA512"
+        self.assertEqual((rc, out, calls), (0, "fell-through\n", [sets, kernel]))
+        self.assertEqual(left, {"bko-netbsd-daily.sha512.new": f"sum of {sets}\nsum of {kernel}\n"})
+
+    def test_netbsd_daily_sums_failure_is_tried_again_and_said(self):
+        """t2v-20261209T0015-4bb8 (clementi): both attempts of netbsd11's update ended here, within
+        seconds, exit 1 with nothing said: ftp's output went to /dev/null and one try was all."""
+        flake = (1, "ftp: Error retrieving file `503 Service Unavailable'")
+        rc, out, calls, left = self.run_daily_sums([(0, ""), flake, (0, "")])
+        self.assertEqual((rc, out, len(calls)), (0, "fell-through\n", 3))
+        self.assertEqual(set(left), {"bko-netbsd-daily.sha512.new"})
+        rc, out, calls, left = self.run_daily_sums([flake])
+        sets = f"{self.DAILY}/binary/sets/SHA512"
+        self.assertEqual((rc, left), (1, {}), out)
+        self.assertEqual(calls, [sets] * 5)
+        self.assertEqual(out, f"in-guest: {sets} didn't download ({flake[1]})\n")
+
     def run_mirrors(self, statuses, os_id="manjaro", mirrors=True, fasttrack_rc=0):
         """Linux.pacman's Manjaro mirror block under a stub pacman-mirrors.  STATUSES: what each
         `--status` says in turn, (exit status, text), the last one again when they run out;
@@ -1894,9 +2011,79 @@ esac
         r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
         self.assertEqual((r.returncode, "fell-through" in r.stdout.splitlines()), (rc, rc == 0), r.stdout + r.stderr)
         self.assertEqual(r.stderr, "")
-        return (d / "calls").read_text().splitlines()
+        # (less the downloads' sizing, -Sup: test_big_downloads_go_to_a_tmpfs_when_the_cache_has_no_room's)
+        return [c for c in (d / "calls").read_text().splitlines() if not c.startswith("-Sup ")]
 
     X11 = "-Qq plasma-x11-session"
+
+    def run_cache(self, sizes, room_kib, avail_kib):
+        """Linux.pacman from the downloads' sizing to the upgrade's end, under a stub pacman whose
+        -Sup prints SIZES (bytes; None: it fails), a df whose cache file system has ROOM_KIB free
+        and a meminfo with AVAIL_KIB available; mkdir, mount and umount only log.  (calls, stdout)."""
+        d = Path(tempfile.mkdtemp(prefix="t2-pkgcache-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        sup = "exit 1" if sizes is None else "".join(f"echo {s}; " for s in sizes) + "exit 0"
+        stubs = {"pacman": f'echo "pacman $*" >>{d}/calls\n'
+                           f'case $1 in -Sup) echo ":: Replace foo with extra/bar? [Y/n]"; {sup} ;; esac\n',
+                 "pacman-conf": "echo /var/cache/pacman/pkg/\n",
+                 "df": f'echo "df $*" >>{d}/calls\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                       f'echo "/dev/mapper/root 14661632 10703220 {room_kib} 76% /"\n'}
+        for name in ("mkdir", "mount", "umount"):
+            stubs[name] = f'echo "{name} $*" >>{d}/calls\n'
+        for name, body in stubs.items():
+            (d / "bin" / name).write_text("#!/bin/sh\n" + body)
+            (d / "bin" / name).chmod(0o755)
+        os.symlink(shutil.which("awk"), d / "bin" / "awk")
+        (d / "meminfo").write_text(f"MemTotal:        6000000 kB\nMemAvailable:    {avail_kib} kB\n")
+        sec = self.sections()["Linux.pacman"]
+        start = sec.index("        pkgcache=\n")
+        end = sec.index("\n", sec.index('[ -z "$pkgcache" ] || umount', start)) + 1
+        code = ('up=\nfetched() { "$@"; }\nhas() { return 1; }\nsay() { echo "in-guest: $*"; }\n'
+                'step() { echo "in-guest: step: $*"; }\n' + textwrap.dedent(sec[start:end]).replace("/proc/meminfo", str(d / "meminfo"))
+                + "echo fell-through\n")
+        r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout + r.stderr)
+        self.assertIn("fell-through", r.stdout.splitlines())
+        return (d / "calls").read_text().splitlines(), r.stdout
+
+    def test_big_downloads_go_to_a_tmpfs_when_the_cache_has_no_room(self):
+        """pacman keeps what it fetched until the transaction ends, on the file system it unpacks
+        to: omarchy's 14 GiB btrfs (3487852 KiB free) took 2026-12-08's 2607.30 MiB download and
+        then failed, "could not extract /usr/bin/qemu-x86_64-static (Write failed)", both attempts
+        (GuestTest2 t2v-20261208T0611-2f86, czerny).  Downloads that would leave under 2 GiB free
+        go to a tmpfs when RAM holds them with 1.5 GiB to spare; else they stay, with a warning."""
+        sup = "pacman -Sup --noconfirm --print-format %s"
+        df = "df -Pk /var/cache/pacman/pkg"
+        dl = 2733951795   # 2607.30 MiB, in two packages below
+        calls, out = self.run_cache([dl - 1000000, 1000000], 3487852, 5500000)
+        kib = dl // 1024
+        self.assertEqual(calls, [sup, df, "mkdir -p /run/bko-pkgcache",
+                                 f"mount -t tmpfs -o size={kib + kib // 10 + 262144}k,mode=0755 bko-pkgcache /run/bko-pkgcache",
+                                 "pacman -Su --noconfirm --cachedir=/run/bko-pkgcache", "umount /run/bko-pkgcache"])
+        self.assertIn("in-guest: step: pacman's downloads (2607 MiB) in a tmpfs at /run/bko-pkgcache: "
+                      "/var/cache/pacman/pkg's file system has 3406 MiB free", out.splitlines())
+        # Room enough (2 GiB left after them): the cache stays.
+        calls, out = self.run_cache([dl], 3487852 + 2 * 1048576, 5500000)
+        self.assertEqual(calls, [sup, df, "pacman -Su --noconfirm"])
+        self.assertNotIn("in-guest:", out)
+        # No RAM for them (1.5 GiB left after them, less 1 KiB): a warning, and the cache stays.
+        calls, out = self.run_cache([dl], 3487852, kib + 1572863)
+        self.assertEqual(calls, [sup, df, "pacman -Su --noconfirm"])
+        self.assertIn("in-guest: warning: pacman's downloads (2607 MiB) would leave /var/cache/pacman/pkg's file system "
+                      "798 MiB free, and 4143 MiB of RAM can't hold them: the upgrade may run out of room", out.splitlines())
+        # Nothing to download, or -Sup failed: no sizing at all.
+        for sizes in ([], None):
+            with self.subTest(sizes=sizes):
+                calls, out = self.run_cache(sizes, 1024, 5500000)
+                self.assertEqual(calls, [sup, df, "pacman -Su --noconfirm"])
+                self.assertNotIn("in-guest:", out)
+        # The known-lines sweep drops the step line, never the warning.
+        pats = json.loads((REPO / "testvm/test2/guest/known-lines.json").read_text())["pacman"]
+        step = "in-guest: step: pacman's downloads (N MiB) in a tmpfs at /run/bko-pkgcache: /var/cache/pacman/pkg's file system has N MiB free"
+        self.assertTrue(any(re.search(p, step) for p in pats))
+        self.assertFalse(any(re.search(p, "in-guest: warning: pacman's downloads (N MiB) would leave /var/cache/pacman/pkg's "
+                                          "file system N MiB free, and N MiB of RAM can't hold them") for p in pats))
 
     def test_only_newer_keyrings_are_installed(self):
         """pacman -S of a keyring the repositories have older downgrades it, --needed or not
@@ -2411,12 +2598,14 @@ esac"""
         self.assertNotIn("apt", code)
         self.assertNotIn("--unhold", code)
 
-    def run_snapcore(self, changes, up_to_date=False, scheduled_at=None, fails=None):
+    def run_snapcore(self, changes, up_to_date=False, scheduled_at=None, fails=None, stopped_at=None):
         """The Linux.snapcore section under a stub snap: CHANGES, the line `snap changes` gives
         at each call (none: no change), the last repeated; SCHEDULED_AT, the call from which a
         shutdown is scheduled; FAILS, {"list" or "no-wait": (K, TEXT)}: that `snap refresh
-        --ARG` prints TEXT and exits 1 its first K times.  (exit status, output, the snap
-        calls)"""
+        --ARG` prints TEXT and exits 1 its first K times; STOPPED_AT, the `snap changes` call
+        from which snapd has stopped for its reboot (a shutdown scheduled): that call and every
+        snap call after it hangs, its socket taking the connection and no snapd answering.
+        timeout(1) is the real one, cut to 1 s.  (exit status, output, the snap calls)"""
         d = Path(tempfile.mkdtemp(prefix="t2-snapcore-"))
         self.addCleanup(shutil.rmtree, d, True)
         (d / "bin").mkdir()
@@ -2433,14 +2622,18 @@ esac"""
             (d / f"{arg}.err").write_text(text)
         fail = ('a=${2#--}; i=$(cat $d/$a.i 2>/dev/null || echo 0); echo $((i + 1)) >$d/$a.i\n'
                 '    if [ $i -lt $(cat $d/$a.k) ]; then cat $d/$a.err; exit 1; fi\n    ')
+        hang = f"exec {shutil.which('sleep')} 8"       # longer than the run's own timeout below
         stubs = {
             "uname": "echo Linux", "sleep": "true",
+            "timeout": f'shift\nexec {shutil.which("timeout")} 1 "$@"',
             "snap": f"""d={d}
 echo "$*" >>$d/calls
+[ ! -e $d/stopped ] || {hang}
 case "$1 $2" in
 "changes "*)
     n=$(cat $d/n 2>/dev/null || echo 0); n=$((n + 1)); echo $n >$d/n
     {f'[ $n -lt {scheduled_at} ] || : >{sched}' if scheduled_at else ':'}
+    {f'[ $n -lt {stopped_at} ] || {{ : >{sched}; : >$d/stopped; {hang}; }}' if stopped_at else ':'}
     echo "ID   Status  Spawn               Ready  Summary"
     line=$(sed -n "${{n}}p" $d/changes); [ -n "$line" ] || line=$(tail -n 1 $d/changes)
     [ "$line" = none ] || echo "$line" ;;
@@ -2460,7 +2653,7 @@ esac""",
         code = ('has() { command -v "$1" >/dev/null 2>&1; }\nsay() { echo "in-guest: $*"; }\n'
                 'step() { echo "in-guest: step: $*"; }\n' + sec + "\necho fell-through\n")
         env = dict(os.environ, PATH=f"{d / 'bin'}:{os.environ['PATH']}")
-        r = subprocess.run(["sh", "-c", code], capture_output=True, text=True, env=env)
+        r = subprocess.run(["sh", "-c", code], capture_output=True, text=True, env=env, timeout=6)
         calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
         return r.returncode, r.stdout, calls
 
@@ -2564,6 +2757,19 @@ esac""",
         # a shutdown snapd scheduled says the same
         rc, out, _ = self.run_snapcore(["none", "7  Doing  today at 12:00 UTC  -  Refresh snaps"], scheduled_at=2)
         self.assertEqual((rc, VU.SNAP_PENDING.search(out)[1]), (0, "7"), out)
+
+    def test_snapcore_restart_pending_while_snapd_stops(self):
+        """uc24 (t2v-20261208T1625-150b, both tries): snapd, its refresh linked, schedules the
+        reboot and stops; a `snap changes` asked meanwhile never returns (the socket takes the
+        connection, no snapd answers), so the wait never saw the shutdown, and the reboot
+        dropped its SSH (255).  Each turn looks for the shutdown first, and every snap call
+        there is bounded: the restart is pending, said before the reboot."""
+        doing = "7  Doing  today at 12:00 UTC  -  Refresh snaps"
+        for scheduled_at, stopped_at in ((3, 3), (2, 3), (None, 4)):
+            with self.subTest(scheduled_at=scheduled_at, stopped_at=stopped_at):
+                rc, out, calls = self.run_snapcore(["none", doing], scheduled_at=scheduled_at, stopped_at=stopped_at)
+                self.assertEqual((rc, VU.SNAP_PENDING.search(out)[1]), (0, "7"), out)
+                self.assertNotIn("fell-through", out)
 
     def test_snapcore_done_and_nothing_to_do(self):
         rc, out, calls = self.run_snapcore(["none", "7  Doing  today  -  Refresh", "7  Done  today  today  Refresh"])

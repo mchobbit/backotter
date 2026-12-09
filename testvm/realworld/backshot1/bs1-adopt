@@ -13,7 +13,10 @@
 # On FreeBSD (docs/design/freebsd-bs1.md, from the lane drive) it runs the
 # lane's disk guard first (bs1-lane, D3), puts the hostname and services in
 # rc.conf (sysrc), installs bash, python3 and avahi-app from pkg, and checks
-# that a UEFI boot's ESP is mounted from fstab at /boot/efi.
+# that a UEFI boot's ESP is mounted from fstab at /boot/efi.  On an image
+# system (SteamOS: image_system, below) it installs nothing: it never runs
+# the package manager nor makes the root writable, and stops naming what is
+# missing; its /etc files go into the update keep list (steamos_keep).
 #
 # Then, on an install with LUKS, sets its initramfs to unlock with the
 # passphrase in keys/disk-passphrase on this drive, falling back to the prompt
@@ -181,7 +184,21 @@ no_sleep
 # Artix packages each service's init script apart, per init system.
 with_script() { if [[ $distro == artix ]]; then echo "$1 $1-$init"; else echo "$1"; fi; }
 
+# image_system: the name of an image system this is, whose root is its
+# image's, read-only, with no package manager to run on it (Decision 8 of
+# docs/design/steamos.md; KDE Linux and GNOME OS add their detection here):
+# SteamOS 3, which `holo-readonly disable` and pacman could change, but the
+# next update would throw that away and the KEPT rule forbids it.  False
+# elsewhere.
+image_system() {
+    case $distro in
+        steamos) echo "SteamOS" ;;
+        *) return 1 ;;
+    esac
+}
+
 pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CHIMERA GENTOO SOLUS SLACKWARE MAGEIA, each one or more names
+    local img
     # An ostree system's /usr is its image's, read-only: nothing is installed
     # here.  Everything this installs is something BackShot1 needs, so it
     # stops and names it (Fedora's names: Bazzite, Silverblue and Kinoite
@@ -190,6 +207,13 @@ pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CH
     if [[ -e /run/ostree-booted ]]; then
         echo "bs1-adopt: this image-mode (ostree) system lacks $2, and its /usr is read-only." >&2
         echo "bs1-adopt: layer it with \"rpm-ostree install $2\", reboot, and run bs1-adopt again." >&2
+        return 1
+    fi
+    # An image system (SteamOS: Arch's names) gets nothing installed: its
+    # image has to carry what BackShot1 uses.
+    if img=$(image_system); then
+        echo "bs1-adopt: this $img system lacks $4, and its root is its image's, read-only." >&2
+        echo "bs1-adopt: BackShot1 installs nothing on an image system (no package manager, no writable root): it needs an image that has $4." >&2
         return 1
     fi
     # Gentoo first, by os-release: dpkg, rpm or apk may be emerged there as
@@ -980,6 +1004,40 @@ shorewall_open() {
     echo "$n: 22/tcp and 5353/udp allowed from $zones to $fw ($d/rules.backshot1)"
 }
 
+# SteamOS: an update gives the new slot a fresh /etc upper, into which
+# atomupd copies only the keep list's files (/etc/atomic-update.conf, and
+# /etc/atomic-update.conf.d/*.conf, its extension point).  The default list
+# keeps the host keys and little else, so adopt's own /etc files are added
+# to bko.conf there (the test guest's seed and steamos-bootstrap.sh's write
+# that file too: lines are added, none removed).  Never /etc/bko-slot: each
+# slot has its own letter.  Root's keys are in /root, home's offload, which
+# updates don't touch.
+STEAMOS_KEEP=/etc/atomic-update.conf.d/bko.conf
+STEAMOS_KEEP_LINES="/etc/hostname
+/etc/ssh/ssh_host_ed25519_key
+/etc/ssh/ssh_host_ed25519_key.pub
+/etc/ssh/sshd_config.d/*
+/etc/systemd/system/multi-user.target.wants/sshd.service
+/etc/systemd/system/multi-user.target.wants/avahi-daemon.service
+/etc/systemd/system/sockets.target.wants/avahi-daemon.socket
+/etc/systemd/system/dbus-org.freedesktop.Avahi.service
+/etc/systemd/sleep.conf.d/90-backshot1.conf
+/etc/firewalld/zones/*"
+steamos_keep() {
+    local line added=0 lines=$STEAMOS_KEEP_LINES
+    # sshd_config itself only when allow_root_key_login wrote into it (an
+    # image whose sshd_config has no Include): otherwise the image's own.
+    if grep -q '^# BackShot1' /etc/ssh/sshd_config 2>/dev/null; then lines+=$'\n/etc/ssh/sshd_config'; fi
+    mkdir -p "${STEAMOS_KEEP%/*}"
+    [[ -f $STEAMOS_KEEP ]] || printf '# BackShot1 (bs1-adopt) and the seed: kept across SteamOS updates\n' >"$STEAMOS_KEEP"
+    while IFS= read -r line; do
+        grep -qxF -- "$line" "$STEAMOS_KEEP" && continue
+        printf '%s\n' "$line" >>"$STEAMOS_KEEP"
+        added=$((added + 1))
+    done <<<"$lines"
+    if [[ $added -eq 0 ]]; then echo "unchanged: $STEAMOS_KEEP"; else echo "$STEAMOS_KEEP: $added lines added"; fi
+}
+
 # NixOS builds /etc from its configuration, so all of that goes in there.
 # On a LUKS install the LUKS step (bs1-luks, family N) then writes
 # backshot1-luks.nix, which this module imports while it exists, and
@@ -1155,6 +1213,10 @@ else
     start_mdns
     echo "== the firewall, if one is on"
     open_firewall
+fi
+if [[ $distro == steamos ]]; then
+    echo "== SteamOS: adopt's /etc files on the update keep list"
+    steamos_keep
 fi
 # After start_mdns, whose avahi install is the last eopkg transaction.
 if [[ $distro == solus ]]; then

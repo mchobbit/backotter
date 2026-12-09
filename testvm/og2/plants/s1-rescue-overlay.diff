@@ -1,0 +1,12 @@
+--- a/rescue/src/app/restore.rs
++++ b/rescue/src/app/restore.rs
+@@ -418,6 +418,9 @@
+     let (mut pid, mut ended) = (None, false);
+     let mut lines = b.split(|&c| c == b'\n');
+     if !whole {
++        // OG2-PLANT: the cut line's end, indexed one past the buffer when the tail has no newline
++        let cut = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
++        let _ = b[cut];
+         lines.next();
+     }
+     for l in lines {

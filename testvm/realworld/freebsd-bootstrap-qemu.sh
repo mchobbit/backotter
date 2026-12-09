@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# Rehearse freebsd-bootstrap.sh end to end in QEMU (docs/design/freebsd-bs1.md,
+# "The rehearsal", F6): the FreeBSD rescue stick formats and stages a lane
+# drive through BackShot1's driver, installs FreeBSD 15.1 onto a blank NVMe
+# disk with FreeBSD's own installer, detached, from the memstick's pkgbase
+# repository on that drive, and then the disk alone boots by the NVRAM entry
+# the bootstrap made, answering SSH as thinkpad.  On any amd64 KVM host:
+#
+#   freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]
+#
+# LAYOUTS is zfs (the default), ufs, zfs-geli, or several, comma-separated,
+# or all (zfs,ufs,zfs-geli): each installs over the last on the same disk
+# and NVRAM, as on the A100.  TEST_IMG is a FreeBSD rescue image from
+# "make-img-bsd.sh --test freebsd" (copied, never written); MEDIA_DIR holds
+# FreeBSD-15.1-RELEASE-amd64-memstick.img and announce-15.1.asc (the
+# memstick's SHA-256 is checked against the signed announcement's), as
+# ~/backotter-work/img-media/freebsd/ does.  bko-holt and rustic-bko come from
+# ~/backotter-work/holt-bin/freebsd/ and bko-bin/freebsd/ (HOLT=, RUSTIC=
+# override).  Everything is written in WORK_DIR: BackShot1's keys (make-keys),
+# the conf (thinkpad-bsd.conf with this rehearsal's serials), the stick's copy
+# (the keys added by add-ssh-key.sh --host-key), a 24 GiB NVMe disk (serial
+# BKOBSDNVME01), an 8 GiB lane drive (BKOBSDLANE01), the stand-in mybig512
+# (012345678921, GPT, its partition XFS, its GUID in NEVER_PARTUUIDS),
+# OVMF's variables, TOOLS_DIR (tools/: bko-holt, rustic-bko and
+# freebsd/media, the memstick's usr/freebsd-packages), consoles and logs.
+# The USB devices are on EHCI (FreeBSD 15.1 can't read QEMU's xHCI sticks:
+# stick/freebsd/README.md), 4 GiB of RAM.  The boots:
+#
+#   refuse   the stick, the NVMe, the blank lane drive, the stand-in and the
+#            memstick (read-only): the memstick's repository is copied out
+#            to tools/freebsd/media; then format-lane, format-lane --yes and
+#            stage --rescue must each refuse, naming the stand-in, and the
+#            lane drive's and the stand-in's images keep their SHA-256
+#   rescue   the stick, the NVMe and the lane drive: format-lane shows and
+#            writes nothing; format-lane of the NVMe's serial is refused;
+#            format-lane --yes makes /dev/ufs/BS1BSD, and the NVMe and the
+#            stick are as they were; stage --rescue, then the passphrase into
+#            keys/; then freebsd-bootstrap.sh, detached, polled by its exit
+#            file: BKO-FREEBSD-INSTALL-OK, nothing of the disk mounted or
+#            attached, the lane drive still at /mnt/bs1-backup, the keys and
+#            the passphrase gone from the stick's /tmp, BootNext set
+#   LAYOUT   the disk alone, from NVRAM: root's SSH with the fixed host key,
+#            host name thinkpad, BootCurrent the bootstrap's entry, FreeBSD
+#            15.1, root's password locked, one host key, the layout's file
+#            systems and swap; zfs-geli: the loader's passphrase prompt typed
+#            by console-boot.py, once
+#
+# (a rescue boot again before each further layout).  Every boot runs under
+# testvm/console-boot.py, which types the passphrase at any GELI prompt; the
+# prompts are counted: one at each zfs-geli boot, none elsewhere.  Prints
+# PASS and exits 0 if all of that held.
+#
+# `all` on Chopin, 2026-12-08: 7 min, WORK_DIR's peak 4.8 GiB (the stick's
+# copy 1.2, the NVMe 2.1, the lane drive 0.9, tools/ 0.8), so under
+# `cmp-run.sh --reserve 6 6` from /mnt/bko-ram, with a --port of its own.
+
+set -euo pipefail
+LAYOUTS=zfs
+case ${1:-} in
+zfs | ufs | zfs-geli | *,* ) LAYOUTS=$1; shift ;;
+all) LAYOUTS=zfs,ufs,zfs-geli; shift ;;
+esac
+USAGE="usage: freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]"
+IMG=${1:?$USAGE}
+MEDIA=${2:?$USAGE}
+W=${3:?$USAGE}
+PORT=${4:-22880}
+HERE=$(cd "$(dirname "$0")" && pwd)
+OVMF=/usr/share/OVMF
+SERIAL=BKOBSDNVME01 LANE=BKOBSDLANE01 STICK=BKOBSDSTICK1 NEVER=012345678921 MSTICK=BKOMEMSTICK1
+HOSTNAME_=thinkpad
+MEMSTICK=FreeBSD-15.1-RELEASE-amd64-memstick.img
+HOLT=${HOLT:-$HOME/backotter-work/holt-bin/freebsd/bko-holt}
+RUSTIC=${RUSTIC:-$HOME/backotter-work/bko-bin/freebsd/rustic-bko}
+export PATH=$PATH:/usr/sbin:/sbin
+fails=()
+die() { echo "freebsd-bootstrap-qemu: $*" >&2; exit 1; }
+check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+IFS=, read -r -a layouts <<<"$LAYOUTS"
+for l in "${layouts[@]}"; do
+    case $l in zfs | ufs | zfs-geli) ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli)" ;; esac
+done
+
+mkdir -p "$W"
+W=$(cd "$W" && pwd)
+rm -f "$W"/console-*.log "$W"/qemu-*.log
+[[ -s $IMG ]] || die "no $IMG"
+[[ -s $MEDIA/$MEMSTICK && -s $MEDIA/announce-15.1.asc ]] || die "no $MEDIA/$MEMSTICK or announce-15.1.asc"
+[[ -x $HOLT && -x $RUSTIC ]] || die "no $HOLT or $RUSTIC (HOLT=, RUSTIC=)"
+command -v bsdtar >/dev/null || die "needs bsdtar (stage's tar)"
+for t in qemu-system-x86_64 qemu-img sfdisk mcopy ssh-keygen; do command -v $t >/dev/null || die "needs $t"; done
+want=$(sed -n "s/^[[:space:]]*SHA256 ($MEMSTICK) = \([0-9a-f]\{64\}\)[[:space:]]*\$/\1/p" "$MEDIA/announce-15.1.asc" | head -n 1)
+[[ -n $want ]] || die "announce-15.1.asc has no SHA256 line for $MEMSTICK"
+echo "== the memstick's SHA-256 against the announcement"
+[[ $(sha256sum <"$MEDIA/$MEMSTICK" | cut -d' ' -f1) == "$want" ]] || die "$MEMSTICK's SHA-256 isn't the announcement's"
+
+# BackShot1's keys, a passphrase (lower-case letters and digits, no final
+# newline, as BackShot1 keeps it), the conf.
+K=$W/keys
+rm -rf "$K"
+BS1_KEYS=$K "$HERE/backshot1/make-keys" >/dev/null
+(umask 077; openssl rand -base64 64 | tr -dc 'a-z0-9' | head -c 24 >"$K/disk-passphrase")
+[[ $(wc -c <"$K/disk-passphrase") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
+PASS=$K/disk-passphrase
+
+# The stand-in mybig512: GPT, one partition at 1 MiB holding XFS, its GUID
+# one of NEVER_PARTUUIDS.
+NEVER_UUID=$(cat /proc/sys/kernel/random/uuid)
+rm -f "$W/never.raw" "$W/never.part"
+truncate -s 320M "$W/never.part"
+if command -v mkfs.xfs >/dev/null; then mkfs.xfs -q -L mybig512 "$W/never.part"; else printf XFSB | dd of="$W/never.part" conv=notrunc status=none; fi
+truncate -s 330M "$W/never.raw"
+sfdisk -q --label gpt "$W/never.raw" <<<"start=2048, size=655360, type=L, uuid=$NEVER_UUID"
+dd if="$W/never.part" of="$W/never.raw" bs=1M seek=1 conv=notrunc,sparse status=none
+rm -f "$W/never.part"
+
+{
+    cat "$HERE/backshot1/thinkpad-bsd.conf"
+    echo "# freebsd-bootstrap-qemu.sh's serials (QEMU's serial= is da(4)'s and nda(4)'s ident)"
+    echo "INTERNAL_SERIAL=$SERIAL"
+    echo "LANE_SERIAL=$LANE"
+    echo "STICK_SERIAL=$STICK"
+    echo "NEVER_SERIAL=$NEVER"
+    echo "NEVER_PARTUUIDS=\"$NEVER_UUID\""
+} >"$W/bs1.conf"
+
+# The driver, run here as on the Mac: ssh through a wrapper that adds the
+# forwarded port; the stick's address is known, not found by ARP.
+mkdir -p "$W/bin" "$W/state"
+printf '#!/bin/sh\nexec /usr/bin/ssh -p %s "$@"\n' "$PORT" >"$W/bin/ssh"
+chmod 755 "$W/bin/ssh"
+echo 127.0.0.1 >"$W/state/rescue-ip"
+b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
+
+T=$W/tools
+rm -rf "$T"
+mkdir -p "$T/freebsd/media"
+cp "$HOLT" "$RUSTIC" "$T/"
+
+cp "$IMG" "$W/stick.img"
+"$HERE/../../stick/add-ssh-key.sh" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
+rm -f "$W/stick.qcow2"
+qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
+D=${DISK_DIR:-$W}
+mkdir -p "$D"
+INTERNAL=$(cd "$D" && pwd)/internal.qcow2
+rm -f "$INTERNAL" "$W/lane.raw"
+qemu-img create -q -f qcow2 "$INTERNAL" 24G
+truncate -s 8G "$W/lane.raw"
+cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
+
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
+      -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
+on() { local who=$1; shift; timeout "${ON_T:-600}" ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
+
+qemu_pid=
+vm() {      # vm NAME refuse|rescue|disk: starts QEMU in the background, under console-boot.py
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL,discard=unmap" -device "nvme,drive=internal,serial=$SERIAL")
+    case $2 in
+    refuse|rescue)
+        d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=ehci.0,drive=stick,serial=$STICK,bootindex=1"
+            -drive "if=none,id=lane,format=raw,file=$W/lane.raw,discard=unmap" -device "usb-storage,bus=ehci.0,drive=lane,serial=$LANE") ;;
+    esac
+    if [[ $2 == refuse ]]; then
+        d+=(-drive "if=none,id=never,format=raw,file=$W/never.raw" -device "usb-storage,bus=ehci.0,drive=never,serial=$NEVER"
+            -drive "if=none,id=ms,format=raw,readonly=on,file=$MEDIA/$MEMSTICK" -device "usb-storage,bus=ehci.0,drive=ms,serial=$MSTICK")
+    fi
+    python3 "$HERE/../console-boot.py" "$W/console-$1.log" "$PASS" -- \
+        qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -monitor none -machine q35 \
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd" \
+        -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        -device usb-ehci,id=ehci -device virtio-rng-pci "${d[@]}" \
+        -nic "user,model=virtio-net-pci,mac=00:e0:4c:68:23:c3,hostfwd=tcp:127.0.0.1:$PORT-:22" \
+        -serial stdio </dev/null >"$W/qemu-$1.log" 2>&1 &
+    qemu_pid=$!
+}
+wait_ssh() {     # wait_ssh USER SECONDS
+    local end=$((SECONDS + $2))
+    while ((SECONDS < end)); do
+        kill -0 "$qemu_pid" 2>/dev/null || return 1
+        ON_T=30 on "$1" true 2>/dev/null </dev/null && return 0
+        sleep 5
+    done
+    return 1
+}
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+    ON_T=30 on "$1" "$2" >/dev/null 2>&1 </dev/null || true
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { qemu_pid=; return 0; }; sleep 1; done
+    kill "$qemu_pid" 2>/dev/null; sleep 5; kill -9 "$qemu_pid" 2>/dev/null || true
+    qemu_pid=
+}
+prompts() { { grep -aoi 'GELI Passphrase for' "$W/console-$1.log" 2>/dev/null || true; } | wc -l; }
+trap '[[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
+sha() { sha256sum <"$1" | cut -d' ' -f1; }
+# The first 8 MiB and the last 1 MiB of a disk on the stick, and its
+# partition table if any: what a format would change.
+print_disk() { on backotter "d=\$(for x in \$(sysctl -n kern.disks); do mdo diskinfo -v \$x 2>/dev/null | grep -q '^[[:space:]]*$1[[:space:]]*# Disk ident' && echo \$x; done); [ -n \"\$d\" ] || exit 1
+    s=\$(mdo diskinfo \$d | awk '{ print \$3 }'); { mdo dd if=/dev/\$d bs=1m count=8 2>/dev/null; mdo dd if=/dev/\$d bs=1m skip=\$((s / 1048576 - 1)) count=1 2>/dev/null; mdo gpart backup \$d 2>/dev/null; } | sha256" </dev/null; }
+
+echo "== refuse: the stick, $SERIAL, the blank lane drive, the stand-in mybig512 and the memstick"
+lane0=$(sha "$W/lane.raw") never0=$(sha "$W/never.raw")
+vm refuse refuse
+wait_ssh backotter 400 || die "the stick never answered on SSH (console-refuse.log)"
+check "it is the FreeBSD rescue stick" on backotter 'test -f /.disk/backotter.json && mdo true' </dev/null
+echo "  the memstick's repository, out to tools/freebsd/media"
+# shellcheck disable=SC2016
+on backotter "for x in \$(sysctl -n kern.disks); do mdo diskinfo -v \$x 2>/dev/null | grep -q '^[[:space:]]*${MSTICK}[[:space:]]*# Disk ident' && d=\$x; done
+    l=\$(glabel status -s | awk '\$1 == \"ufs/FreeBSD_Install\" { print \$3; exit }')
+    case \$l in \$d*) ;; *) echo \"the memstick (\$d) has no ufs/FreeBSD_Install\" >&2; exit 1 ;; esac
+    mdo mkdir -p /mnt/bko-ms && mdo mount -r -t ufs /dev/\$l /mnt/bko-ms && mdo tar -cf - -C /mnt/bko-ms/usr/freebsd-packages . ; r=\$?; mdo umount /mnt/bko-ms; exit \$r" </dev/null |
+    tar -xf - -C "$T/freebsd/media"
+check "the repository came out (offline/packagesite.pkg, $(find "$T/freebsd/media/offline" -name '*.pkg' 2>/dev/null | wc -l) packages)" test -s "$T/freebsd/media/offline/packagesite.pkg"
+refused() {   # refused NAME CMD...: the driver's CMD fails, naming the stand-in
+    local out rc=0
+    out=$(b "${@:2}" 2>&1) || rc=$?
+    printf '%s\n' "$out" >>"$W/refuse.log"
+    check "$1 is refused, naming the stand-in's ident, XFS and GUID" \
+        sh -c "test $rc -ne 0 && printf '%s' \"\$0\" | grep -q \"ident $NEVER is mybig512's\" && printf '%s' \"\$0\" | grep -q 'holds XFS' &&
+               printf '%s' \"\$0\" | grep -qi \"GUID $NEVER_UUID is mybig512's\"" "$out"
+}
+: >"$W/refuse.log"
+refused "format-lane $LANE" format-lane "$LANE"
+refused "format-lane $LANE --yes" format-lane "$LANE" --yes
+refused "stage --rescue" stage --rescue "$T"
+vm_off backotter 'mdo shutdown -p now'
+check "the lane drive's image is unchanged" test "$(sha "$W/lane.raw")" = "$lane0"
+check "the stand-in's image is unchanged" test "$(sha "$W/never.raw")" = "$never0"
+
+rescue() {
+    echo "== rescue: the stick, $SERIAL and the lane drive"
+    vm "$1" rescue
+    wait_ssh backotter 400 || { fails+=("$1: the stick never answered"); return 1; }
+}
+rescue rescue || die "the stick never answered on SSH (console-rescue.log)"
+nvme0=$(print_disk "$SERIAL") stick0=$(print_disk "$STICK")
+out=$(b format-lane "$LANE" 2>&1) || true
+printf '%s\n' "$out" >"$W/format.log"
+check "format-lane $LANE shows the drive and writes nothing" sh -c "printf '%s' \"\$0\" | grep -q 'nothing written' && printf '%s' \"\$0\" | grep -q 'no partition table'" "$out"
+out=$(b format-lane "$SERIAL" --yes 2>&1) && rc=0 || rc=$?
+printf '%s\n' "$out" >>"$W/format.log"
+check "format-lane $SERIAL --yes (the NVMe's) is refused" sh -c "test $rc -ne 0 && printf '%s' \"\$0\" | grep -q \"LANE_SERIAL is $LANE\"" "$out"
+out=$(b format-lane "$LANE" --yes 2>&1) && rc=0 || rc=$?
+printf '%s\n' "$out" >>"$W/format.log"
+check "format-lane $LANE --yes makes /dev/ufs/BS1BSD" sh -c "test $rc -eq 0 && printf '%s' \"\$0\" | grep -q 'LANE-FORMATTED /dev/ufs/BS1BSD'" "$out"
+check "the NVMe is as it was" test "$(print_disk "$SERIAL")" = "$nvme0"
+check "the stick is as it was" test "$(print_disk "$STICK")" = "$stick0"
+out=$(b stage --rescue "$T" 2>&1) && rc=0 || rc=$?
+printf '%s\n' "$out" >"$W/stage.log"
+check "stage --rescue stages backshot1/ (bko-holt --version)" sh -c "test $rc -eq 0 && printf '%s' \"\$0\" | grep -qi 'bko-holt'" "$out"
+B=/mnt/bs1-backup/backshot1
+on backotter "mdo sh -c 'umask 077; cat >$B/keys/disk-passphrase'" <"$PASS"
+# (backshot1/ is root's alone, mode 700, as stage makes it.)
+check "the bootstrap, its shim and the media are on the drive" on backotter "mdo test -x $B/freebsd/freebsd-bootstrap.sh -a -x $B/freebsd/bsddialog-bs1 -a -s $B/freebsd/media/offline/packagesite.pkg" </dev/null
+
+first=1 prev=
+for L in "${layouts[@]}"; do
+    if [[ -z $first ]]; then
+        rescue "rescue-$L" || break
+        # The lane drive, as the driver's DRIVE mounts it, behind the guard.
+        { cat "$W/bs1.conf"; cat "$HERE/backshot1/bs1-lane"; } | on backotter 'mdo sh -s -- guard --lane' >/dev/null ||
+            { fails+=("rescue-$L: the guard refused"); break; }
+        on backotter "mdo sh -c 'mkdir -p /mnt/bs1-backup; mount -p | grep -q \"[[:space:]]/mnt/bs1-backup[[:space:]]\" || { fsck -p -t ufs /dev/ufs/BS1BSD && mount -t ufs /dev/ufs/BS1BSD /mnt/bs1-backup; }'" </dev/null >/dev/null
+    fi
+    first=
+    c=rescue; [[ $L == "${layouts[0]}" ]] || c=rescue-$L
+    echo "== $c: freebsd-bootstrap.sh $SERIAL $L (detached)"
+    t0=$SECONDS
+    set +e
+    on backotter "mdo sh $B/freebsd/freebsd-bootstrap.sh $SERIAL $L $B/freebsd/media $B/keys $HOSTNAME_" </dev/null >"$W/bootstrap-$L.start" 2>&1
+    rc=$?
+    set -e
+    tail -n 3 "$W/bootstrap-$L.start"
+    if [[ $rc -ne 0 ]]; then fails+=("$L: freebsd-bootstrap.sh didn't start ($rc)"); vm_off backotter 'mdo shutdown -p now'; continue; fi
+    st='' misses=0
+    while [[ -z $st ]] && ((SECONDS - t0 < 2400)); do
+        sleep 15
+        if out=$(ON_T=30 on backotter 'mdo cat /var/run/backotter/freebsd-install.exit 2>/dev/null; true' </dev/null 2>/dev/null); then st=$out misses=0
+        elif ((++misses >= 20)); then break; fi
+    done
+    on backotter 'mdo cat /var/run/backotter/freebsd-install.out' </dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' >"$W/bootstrap-$L.log" 2>&1 || true
+    echo "  freebsd-bootstrap.sh: exit ${st:-none} after $((SECONDS - t0)) s (bootstrap-$L.log)"
+    grep -E '^== |^NVRAM|BootNext' "$W/bootstrap-$L.log" | tail -n 8 || true
+    check "$L: the install ran to the end (exit 0, BKO-FREEBSD-INSTALL-OK)" sh -c "test '$st' = 0 && grep -qx BKO-FREEBSD-INSTALL-OK '$W/bootstrap-$L.log'"
+    entry=$(sed -n 's/^NVRAM: Boot\([0-9A-F]\{4\}\) FreeBSD, BootNext$/\1/p' "$W/bootstrap-$L.log")
+    on backotter 'mdo efibootmgr -v' </dev/null >"$W/efibootmgr-$L.txt" 2>&1 || true
+    # (ufs: scriptedpart puts the ESP after the swap, nda0p2.)
+    check "$L: BootNext is the new FreeBSD entry Boot${entry:-?}, on the ESP's \\efi\\freebsd\\loader.efi" \
+        sh -c "test -n '$entry' && grep -qx 'BootNext *: *$entry' '$W/efibootmgr-$L.txt' && grep -A1 -E '^[+ ]?Boot${entry}[* ] FreeBSD ' '$W/efibootmgr-$L.txt' | grep -qiE '(nda0p[0-9]+|gpt/efiboot0):/efi/freebsd/loader.efi'"
+    check "$L: nothing of nda0 mounted, no pool imported, no GELI attached, /mnt/bko-install gone" \
+        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install" </dev/null
+    check "$L: the lane drive is still at /mnt/bs1-backup, its media readable" \
+        on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $B/freebsd/media/offline/packagesite.pkg" </dev/null
+    check "$L: the keys and the passphrase are gone from the stick's /tmp" on backotter 'mdo sh -c "test ! -e /tmp/bko-bs1-install/keys -a ! -e /tmp/bko-bs1-install/geli"' </dev/null
+    if [[ $L == zfs-geli ]]; then
+        on backotter "mdo sh -c 'cat >/tmp/bko-pw; grep -laF -f /tmp/bko-pw /var/run/backotter/freebsd-install.out /tmp/bsdinstall_log /tmp/bko-bs1-install/installerconfig; rm -f /tmp/bko-pw'" <"$PASS" >"$W/pw-stick-$L.txt" 2>&1 || true
+        check "$L: the passphrase is in no install log or the installerconfig: $(tr '\n' ' ' <"$W/pw-stick-$L.txt")" test ! -s "$W/pw-stick-$L.txt"
+    fi
+    # The stick's loader asks too over a GELIBOOT disk (the last install's).
+    n=$(prompts "$c") want=0
+    [[ $prev != zfs-geli ]] || want=1
+    check "$L: $n GELI prompt(s) at the stick's boot (want $want)" test "$n" -eq "$want"
+    prev=$L
+    vm_off backotter 'mdo shutdown -p now'
+    ((${#fails[@]} == 0)) || break
+
+    echo "== $L: the disk alone, from NVRAM"
+    t0=$SECONDS
+    vm "$L" disk
+    if ! wait_ssh root 600; then
+        fails+=("$L: the installed disk never answered on SSH (console-$L.log)")
+        echo "  FAIL  the installed disk never answered on SSH (console-$L.log)"
+        vm_off root 'shutdown -p now'
+        break
+    fi
+    echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
+    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf' </dev/null >"$W/$L-facts.txt" 2>&1 || true
+    check "$L: host name thinkpad" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
+    cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
+    check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
+    check "$L: FreeBSD 15.1" grep -q '^15\.1-RELEASE' "$W/$L-facts.txt"
+    check "$L: root's password locked" sh -c "grep -q '^root:\\*:' '$W/$L-facts.txt'"
+    check "$L: one host key, the fixed one" sh -c "test \"\$(grep -c '^/etc/ssh/ssh_host_.*_key\$' '$W/$L-facts.txt')\" = 1 && grep -q '^/etc/ssh/ssh_host_ed25519_key\$' '$W/$L-facts.txt'"
+    check "$L: PermitRootLogin prohibit-password, sshd enabled, DHCP" sh -c "grep -q '^PermitRootLogin prohibit-password' '$W/$L-facts.txt' && grep -q '^sshd_enable=\"YES\"' '$W/$L-facts.txt' && grep -q '^ifconfig_DEFAULT=\"DHCP\"' '$W/$L-facts.txt'"
+    # (zfsboot mounts it by its GPT label, /dev/gpt/efiboot0.)
+    check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
+    case $L in
+    zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
+        check "zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p2" \
+            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p2[[:space:]]' '$W/$L-facts.txt' && test '$bes' = 1" ;;
+    ufs) check "ufs: / is UFS on nda0, swap on nda0" \
+            sh -c "grep -qE '^/dev/nda0p[0-9]+[[:space:]]+/[[:space:]]+ufs' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p[0-9]+[[:space:]]' '$W/$L-facts.txt'" ;;
+    zfs-geli) check "zfs-geli: / is zroot/ROOT/default on a GELI provider, the swap onetime (.eli)" \
+            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^[[:space:]]+nda0p[0-9]+\\.eli' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p2\\.eli[[:space:]]' '$W/$L-facts.txt'"
+        on root "cat >/tmp/bko-pw; grep -rlaF -f /tmp/bko-pw /etc /boot /root /var/log 2>/dev/null; rm -f /tmp/bko-pw" <"$PASS" >"$W/pw-installed.txt" 2>&1 || true
+        check "zfs-geli: the passphrase is in no file of the installed /etc, /boot, /root or /var/log: $(tr '\n' ' ' <"$W/pw-installed.txt")" test ! -s "$W/pw-installed.txt" ;;
+    esac
+    n=$(prompts "$L") want=0
+    [[ $L != zfs-geli ]] || want=1
+    check "$L: $n GELI prompt(s) at the loader (want $want)" test "$n" -eq "$want"
+    vm_off root 'shutdown -p now'
+done
+
+if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+echo PASS

@@ -235,8 +235,11 @@ as root (mdo) on the stick over SSH, like `pika-bootstrap.sh`
 (testvm/realworld/pika-bootstrap.sh:1-30):
 
 - It takes the disk by serial only (`sysctl kern.disks`, `diskinfo -s`
-  [*check* that it prints the ident on nda0]), and refuses a umass disk, a
-  mounted disk, and runs only behind D3's guard.
+  [checked in F6: it prints the ident on nda0, `BKOBSDNVME01` for QEMU's
+  NVMe `serial=`; the script reads `diskinfo -v`'s "Disk ident." as
+  bs1-lane does]), and refuses a umass disk, a mounted disk, and runs only
+  behind D3's guard (bs1-lane's `guard --lane`, by the drive's bs1.conf,
+  whose `INTERNAL_SERIAL` SERIAL must be).
 - It runs detached: `daemon -o LOG` around `script -q /dev/null` with
   `TERM` set (bsdinstall's bsddialog gauges want a terminal [inferred]),
   writing an exit file, which the controller polls as phase2 does
@@ -247,22 +250,50 @@ as root (mdo) on the stick over SSH, like `pika-bootstrap.sh`
   naming that disk, `nonInteractive=YES`, `COMPONENTS=base`,
   `BSDINSTALL_CHROOT=/mnt/bko-install` (the lane drive) and
   `BSDINSTALL_PKG_REPOS_DIR` pointing at a repo conf for
-  `file:///mnt/bs1-backup/backshot1/freebsd/media/...` (the guests use the
-  media's own, installerconfig:61-64). It keeps the guests' `bsdinstall()`
-  wrapper for 15.1's ZFS `umount -F` failure (:30-43).
+  `file:///mnt/bs1-backup/backshot1/freebsd/media/offline` (the guests use
+  the media's own, installerconfig:61-64). It keeps the guests' `bsdinstall()`
+  wrapper for 15.1's ZFS `umount -F` failure (:30-43). [Checked in F6:
+  zfsboot takes `BSDINSTALL_CHROOT` for the pool's altroot and its
+  `/boot/zfs/zpool.cache`, and scriptedpart's file systems are mounted by
+  `bsdinstall mount`, which prefixes the fstab's mount points with it; the
+  drive stayed mounted and readable at `/mnt/bs1-backup` through each
+  install.]
 - The setup part, chrooted: `sysrc hostname=thinkpad ifconfig_DEFAULT=DHCP
   sshd_enable=YES`, root's `authorized_keys`, the fixed host key,
-  `PermitRootLogin prohibit-password`. Root's password stays locked. The
-  keys come from `KEYS_DIR`, copied into the stick's `/tmp` before the
-  install starts and from there into the chroot's `/tmp`, removed after.
+  `PermitRootLogin prohibit-password`. Root's password is locked (`pw
+  usermod root -h -`: a scripted install leaves it empty, not locked), and
+  `sshd_rsa_enable=NO sshd_ecdsa_enable=NO` keep the fixed key the only one,
+  as adopt would. The keys come from `KEYS_DIR`, copied into the stick's
+  `/tmp` before the install starts and from there into the chroot's `/tmp`
+  (by the preamble's `bsdinstall()` wrapper, after the config step), removed
+  after.
 - It runs `bsdinstall script`, prints `BKO-FREEBSD-INSTALL-OK`, and sets
-  BootNext to the "FreeBSD" entry bootconfig made [inferred: bootconfig
-  makes one when the installer booted by UEFI; *check*].
-- *Check:* that `/usr/libexec/bsdinstall` is still on the image (build.sh:280
+  BootNext to a "FreeBSD" entry. [Checked in F6: bootconfig makes no entry
+  under `bsdinstall script`: only with `BSDINSTALL_CONFIGCURRENT`, which
+  startbsdinstall sets for the interactive installer, and with an entry
+  labelled FreeBSD already there it asks in a dialog. So the bootstrap
+  makes it: `efibootmgr --create --activate --label FreeBSD` on the new
+  ESP's `\efi\freebsd\loader.efi` (mounted read-only for that), which puts
+  it first in BootOrder as the installer does, after deleting the entries
+  labelled FreeBSD whose `HD()` named this disk's partitions before the
+  wipe (the last install's); then `efibootmgr -n -b`.]
+- Checked in F6: `/usr/libexec/bsdinstall` is on the image (build.sh:280
   removes only `etc/rc.local`, `usr/freebsd-dist` and
-  `usr/freebsd-packages`), and that pkgbase's install can bootstrap `pkg`
-  offline from the staged repo (pkgbase.in runs `pkg bootstrap` when pkg is
-  missing [read in the survey, not here]).
+  `usr/freebsd-packages`), with zfsboot, scriptedpart, pkgbase and
+  bootconfig. pkgbase's install needs no network for `pkg`: the image keeps
+  the memstick's `/usr/local/sbin/pkg` (2.6.2), so `pkg -N` fails only for
+  the empty package database and pkgbase.in's `pkg bootstrap -y` answers
+  "pkg already bootstrapped" and exits 0. The staged repository is the
+  memstick's `usr/freebsd-packages` (`offline/`, 328 packages, 751 MB,
+  unsigned, as the memstick's own `repos/FreeBSD-base.conf` has it);
+  `COMPONENTS=base` installs 214 of them.
+- Also found: zfsboot exports every imported pool, detaches every GELI
+  provider and destroys a pool named zroot before it partitions, so the
+  bootstrap refuses while any pool is imported or provider attached; it
+  clears old ZFS labels and GELI metadata on the disk's partitions first,
+  and zeroes each old partition's first 2 MiB (F7: a stale FAT under a new
+  swap reads as msdosfs), and detaches the new pool's provider after the
+  install.
 
 Layouts:
 
@@ -329,7 +360,8 @@ option 3 (the stick's slice) or family F in QEMU only.
 
 ## The rehearsal
 
-- `freebsd-bootstrap-qemu.sh [LAYOUT] TEST_IMG MEDIA_DIR WORK_DIR [PORT]`,
+- `freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]`
+  (LAYOUTS: one, a comma list, or `all`, installed one over the other),
   modelled on pika-bootstrap-qemu.sh (:1-40): the FreeBSD `--test` image
   (stick/make-img-bsd.sh:7), with F1's keys, on EHCI, a blank emulated NVMe
   with a test serial, a lane drive (below) mounted at `/mnt/bs1-backup` as
@@ -604,6 +636,170 @@ review changed:
   enough (87 MB). The relocated python3 finds its library.
 - Over a GELIBOOT provider the stick's loader does ask (disk0p4), and goes
   on after three empty answers, as "The FreeBSD rescue stick" says.
+
+**F6 done 2026-12-08: the install, rehearsed.** `freebsd-bootstrap.sh`,
+`bsddialog-bs1` and `freebsd-bootstrap-qemu.sh` in testvm/realworld/
+("The install" has the checks it settled). `stage --rescue` (and `stage`)
+put the bootstrap and its shim in the drive's `backshot1/freebsd/`, beside
+`TOOLS_DIR/freebsd/`'s media. Rehearsed on Chopin (pick-host's choice) with `freebsd-bootstrap-qemu.sh
+all`, the 20261207 `--test` image, bko-holt 590a15e and rustic-bko rel16:
+PASS, 64 checks, 7 min, peak 4.8 GiB. `format-lane`, `format-lane --yes`
+and `stage --rescue` each refused the stand-in mybig512 (its ident, its
+partition's XFS and its GUID named) with the lane drive's and the
+stand-in's images unchanged; `format-lane` of the NVMe's serial was
+refused, and `--yes` on the lane drive's left the NVMe and the stick as
+they were. Then `zfs`, `ufs` and `zfs-geli` each installed detached over
+the last on the same NVMe and NVRAM (the bootstrap 16-31 s after its
+start, bsdinstall 7-20 s of it), and the disk alone booted by the new
+entry (BootCurrent the bootstrap's), answering SSH as thinkpad with the
+fixed host key in 27-35 s: root's password locked, one host key, the
+layout's file systems and swap (`zfs-geli`: zroot on `nda0p3.eli`, swap
+`nda0p2.eli`, the loader's one prompt, "GELI Passphrase for disk0p3:",
+typed by console-boot.py; the passphrase in no log on the stick and no file
+of the installed `/etc`, `/boot`, `/root` or `/var/log`). What it found:
+
+- The media: the memstick is UFS, which Linux can't read as a user and macOS
+  not at all, so the rehearsal attaches the memstick image read-only to the
+  stick (at its first boot, before the guard runs) and copies its
+  `/usr/freebsd-packages` out over SSH into `TOOLS_DIR/freebsd/media`
+  (`offline/` and `repos/`); its SHA-256 is checked against the signed
+  announcement first. The A100's `TOOLS_DIR/freebsd/media` (F3) can be a
+  rehearsal's `WORK_DIR/tools/freebsd/media`, from the same memstick.
+- The driver's `tar_tree` used macOS's tar options, which GNU tar lacks:
+  on Linux it now takes `bsdtar` (libarchive-tools), so a Linux controller
+  (Bigfoot) can stage. `backshot1/` on the drive is root's alone (mode
+  700, stage's temp directory), so checks over `backotter@` read it by mdo.
+- `ufs`: scriptedpart puts the ESP after the swap (nda0p2), as
+  `PARTITIONS` orders them; `zfs`: zfsboot mounts the ESP by its GPT label
+  (`/dev/gpt/efiboot0`), and the `HD()` of the entry is what the bootstrap
+  matches, not a device name.
+- OVMF deletes boot entries outside QEMU's boot order at a boot with a
+  `bootindex` (the stick's), so the last install's FreeBSD entry is gone
+  before the next bootstrap runs in QEMU: the deletion is covered by a
+  unit test (test_bs1_bootstrap_bsd.py) of `efibootmgr -v`'s FreeBSD form,
+  and meets real NVRAM in F7's to-stick rounds and on the A100. The new
+  entry took the freed number (Boot0003) each time.
+
+**F7 done 2026-12-08: the whole cycle, rehearsed.** `bs1-qemu-bsd.py
+[--layouts all] [--rounds 3] TEST_IMG MEDIA_DIR WORK_DIR` in backshot1/
+(test_bs1_qemu_bsd.py for its parsing and sorting). It runs
+`freebsd-bootstrap-qemu.sh` for the first layout, then keeps one QEMU up
+with the NVMe, the stick and the lane drive all plugged in and **no
+bootindex**, so every boot after is OVMF's own choice by its NVRAM
+(BootOrder's FreeBSD entry, or BootNext), as on the A100; the driver runs
+on the controller with `find-rescue`'s arp and ping stubbed to the
+forwarded port. Each later layout is installed over the last from the
+stick that `to-stick` booted. The stand-in mybig512 is hot-plugged through
+QEMU's monitor for the refusals. Chopin (pick-host's choice), `all`, three
+rounds each, from f85b4113 with this change, the 20261207 `--test` image,
+bko-holt and rustic-bko as in F6:
+PASS, 173 checks (the F6 part's 30 as one), 43 min, WORK_DIR 12 GiB at
+the end; Cinqcent, `zfs-geli` alone (before the two fixes below, which
+don't touch it), PASS, 69 checks, 20 min. What held:
+
+- Refusals: with the stand-in plugged in, adopt, stage, preflight, phase1,
+  unlock, list, to-stick and cycle on the installed system, plan, phase2
+  and list on the stick, and verify on the restored system each stopped,
+  naming its ident, its XFS and its GUID; the NVRAM and `runs/` were
+  unchanged after, the NVMe's ends and table too, and the stand-in's image
+  kept its SHA-256. A wrong `--erase-serial` was refused; `plan` changed
+  nothing on the NVMe.
+- NVRAM: every `to-stick` boot was the stick's by BootNext (BootCurrent
+  "BKO rescue", no BootNext left, the entry out of BootOrder, BootOrder as
+  before); every restored boot was the restored ESP's FreeBSD entry, the
+  same number as the source's (bs1-restore found the entry by the ESP's
+  GUID, which the restore keeps), no BootNext left, BootOrder as before.
+  11 entries after round 1 and after each later round, in every layout:
+  no growth. The bootstrap's deletion of the last install's FreeBSD entry
+  met real NVRAM for `ufs` and `zfs-geli` (Boot0003 deleted, the new entry
+  took the number again).
+- GELI: one prompt at the `zfs-geli` source's boot and two a round (the
+  stick's loader probing the NVMe, then the restored system's), typed by
+  console-boot.py: 7 in all; none for `zfs` and `ufs`. `cycle` refuses the
+  attended run, so its rounds 2 and 3 ran step by step.
+- D5's tool root: `pkg --rootdir` on the installed system (it has the
+  network), bash and python3.12, 421 MB, 125-135 s; the relocated python3
+  found its library on the stick. The ports now pull in gcc12 and binutils
+  (lib/gcc12 86 MB, libbfd and libopcodes about 90 MB), not gcc13, so the
+  `gcc13` exclusion F5 found leaves those in; harmless, and trimmable.
+
+Two fixes it needed:
+
+- `ufs` over `zfs`: zfsboot's ESP starts at sector 40, and scriptedpart's
+  8 GiB swap starts there now: the old FAT boot sector survived under the swap,
+  `fstyp -u` read nda0p1 as msdosfs, and the preflight's coverage check
+  stopped ("isn't mounted, so it wouldn't be backed up"). The bootstrap
+  now zeroes each old partition's first 2 MiB too (`clear_part`). F6
+  passed only because it never ran a preflight. The same can happen on the
+  A100 at F9 (`ufs` over F8's `zfs`): the fixed bootstrap covers it.
+- The churn list: UFS's soft-updates journal, `.sujournal` at the root of
+  each SU+J file system, differs after every restore and boot; it joins
+  FREEBSD_EXPECTED. Settled otherwise as bs1-manifest says: all nine
+  verifies saw entropy, boot/entropy, var/run/* (PID files, the cron
+  hold's files), the dhclient leases and pkg's -shm, the ZFS ones
+  zpool.cache and etc/zfs/exports's mtime, the `zfs` ones
+  var/db/entropy/* too; root's and users' sh history,
+  mounttab and ntpd's drift never (no login shell, NFS or ntpd here), and
+  they stay for the A100. The general lists took var/log/*,
+  var/spool/lock/clean_var and a tmp/sh-np.* of sh's. Nothing outside the
+  lists.
+
+**D5's tool root, repo-owned, 2026-12-09 (before F8).** F7 built it ad hoc
+in bs1-qemu-bsd.py, and nothing would have built it for the A100's drive.
+Now `backshot1 tools [--rebuild | --from DIR]` (FreeBSD lane, on the
+installed system) puts the controller's `bs1-tools` and `bs1-tools-check`
+on the drive and runs `bs1-tools ensure` there, which builds
+`backshot1/freebsd/tools` unless it is whole, of this system's `pkg config
+ABI` and runs; FreeBSD's `stage` runs the same ensure at its end, so F8's
+`stage` makes it and a separate `tools` is only for `--rebuild`/`--from`.
+A subcommand rather than a step hidden in stage alone because it needs the
+network and two minutes, and a root from elsewhere (`--from`) must go
+through the same trim, check and swap; the stick's own steps can't build
+it (no pkg, no network). What it does:
+
+- `pkg --rootdir` in /var/tmp: bash and python3 from FreeBSD-ports
+  (`BS1_TOOLS_REPO`), then `pyXY-sqlite3`, which FreeBSD packages apart
+  (bs1-adopt says the same; bs1-manifest imports it). Its module is a link
+  from lib-dynload into site-packages.
+- Trim by rule, not package name (`Planner`): bash, python3 and python's
+  library, without test, idlelib, tkinter, turtledemo, ensurepip, lib2to3,
+  config-*, site-packages, the -O pycs and lib-dynload's test modules;
+  then the closure of DT_NEEDED (read from the ELF files, not `ldd`, whose
+  answer the installed system's /usr/local would colour), resolved as the
+  stick's loader does: the root's usr/local/lib (LD_LIBRARY_PATH), then
+  /lib and /usr/lib; an absolute RUNPATH is ignored (the stick has no
+  /usr/local). A module whose library is nowhere (_tkinter) is dropped;
+  base libraries are listed, not copied.
+- The manifest `BS1-TOOLS` (format 1, abi, pkgs, `base PATH`, `f SIZE
+  PATH`, `l TARGET PATH`, `end N`) written last, `bs1-tools-check` run on
+  it, then bash and python3 run in a chroot of base alone (read-only
+  nullfs /lib, /libexec, /usr/lib, devfs, the new root) importing what the
+  staged scripts import (test_bs1_tools.py holds the list to them), then
+  installed by rename (`tools.new-PID` beside it, the old one renamed away
+  and removed).
+- `bs1-tools-check` (POSIX sh, as the stick has no bash) refuses a root
+  with no or a cut-short manifest, another format, a listed file missing or
+  of another size, a link changed, or a base library this system lacks; its
+  message names `backshot1 tools`. The driver runs it before the stick's
+  bash in every on-stick step, and on the installed system before
+  `to-stick` (the stick can't mend it); bs1-common-freebsd runs it on the
+  stick too. `stage` no longer copies `TOOLS_DIR/freebsd/tools`.
+
+Rehearsed on Cinqcent (pick-host's choice), `bs1-qemu-bsd.py --layouts zfs
+--rounds 1` under `cmp-run.sh --reserve 14 6`, the 20261207 `--test`
+image, bko-holt 590a15e, rustic-bko rel16: the root came out at **35 MB**
+(of 1002 MB that pkg installed: gcc12 and its libexec, binutils'
+x86_64-portbld-freebsd15.1, pkg's repos and cache, python's tests),
+bash 5.3.20, Python 3.12.16, 14 base libraries, 179 s; the next `stage`
+found it current. The chroot caught two misses before the stick could:
+no `_sqlite3` (hence pyXY-sqlite3), then libsqlite3 left out because the
+module is a link (the closure now follows it).
+The run that passed (its install from the first run's bootstrap, 30
+checks, by `--no-bootstrap`): PASS, 48 checks, 0 FAIL; on the stick, a
+root with one file moved aside stopped `list` naming bs1-tools-check and
+`backshot1 tools`, and `list` ran again with it back; phase 2 and verify
+PASS with the new root. `--from` is unit-tested only. For F8: `stage`
+(or `backshot1 tools`) after adopt, on the A100's installed system.
 
 F1 and F4 are independent and can run side by side; F2 needs F1; F5 needs
 F4; F6 needs F1 and F5; F7 needs F6; F3 needs F6; F8 needs F2, F3 and F7.

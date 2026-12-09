@@ -1262,6 +1262,126 @@ What a Thinkpad run still lacks (not built):
   bs1-adopt records it as family A, attended (2026-11-17, Thinkpad:
   adopt and preflight PASS, `UNLOCK=attended`); no `vanilla3-luks` guest.
 
+## SteamOS 3: two slots on GPT partlabels, from the stick
+
+SteamOS 3 (docs/design/steamos.md) has eight partitions, named and fixed:
+`esp`, `efi-A`/`efi-B`, `rootfs-A`/`rootfs-B` (btrfs, read-only images),
+`var-A`/`var-B` and `home`.  The booted slot S is at `/`, `/var` and `/efi`;
+the ESP at `/esp` and S's efi at `/efi` are automounts that let go after a
+minute idle; home's offload (`/home/.steamos/offload/X`) is bound at `/X`
+(`/var/log`, `/root`, ...).  `/etc` is an overlay whose upper is
+`var/lib/overlays/etc/upper` in S's var.  steamcl on the ESP picks the slot
+from the boot records `SteamOS/conf/A.conf` and `B.conf`.  BackShot1 knows it
+by os-release's `ID=steamos` and `/` on a partition named `rootfs-A` or
+`rootfs-B` (`is_steamos` in bs1-common).  Plumbed on 2026-12-08 (S9); no run
+yet, and `steamos-bootstrap-qemu.sh` not yet run.
+
+**Installing it (Decision 9).**  The drive's `backshot1/steamos/` holds
+`steamos-bootstrap.sh` (`testvm/realworld/`) and Valve's system image
+`steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst`, copied from Chopin's
+`/bkoscratch/rebuild-inputs/steamos3/` (the script pins its SHA-256).  On the
+stick, with Secure Boot off in the firmware (steamcl isn't signed):
+
+    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+
+It refuses a serial that isn't exactly one internal disk (or is the drive's
+or the stick's), a stick not booted by UEFI or with Secure Boot on, and an
+image whose SHA-256 differs.  It wipes the disk's old signatures, writes the
+image onto the disk by its `/dev/disk/by-id` name, moves the backup GPT to
+the disk's end (`sgdisk -e`, so home grows at the first boot), and seeds
+var-A's `/etc` upper offline: sshd on, root by key (`sshd_config.d/50-bko.conf`
+and `/etc/ssh/bko_authorized_keys/root` from `backshot1/keys/authorized_keys`:
+root's home is an offload bind made at the first boot), the fixed host key,
+the hostname, the image user's password if `keys/deck-password-hash` is there
+(`openssl passwd -6`), the keep file `atomic-update.conf.d/bko.conf` (so the
+seed survives updates) and `/etc/bko-slot` `a`.  Then A.conf's
+`boot-requested-at`, so the first boot is A, and steamcl's NVRAM entry
+(`efibootmgr -c -d DISK -p 1 -L SteamOS -l '\EFI\steamos\steamcl.efi'`,
+first in BootOrder, after deleting entries labelled SteamOS or naming the
+old partitions).  The log is `/run/bko-steamos/install.log`, copied to
+`backshot1/steamos/install-DATE-exitRC.log`; the last line is
+`BKO-STEAMOS-INSTALL-OK`.  The system image's rootfs-B has no filesystem: no
+backup before the first update.
+
+**Then, in this order:**
+
+1. **The first boot, attended** (it goes first: [Attended runs go first, in
+   one block](#attended-runs-go-first-in-one-block)).  The OOBE may ask for
+   the language, the network and a Steam login, and may update by itself;
+   switch to desktop mode if it lets you.  A Steam login is the user's call.
+2. `backshot1 wait-host`: the seed has sshd on.
+3. **One update into B**, over SSH from desktop mode: `steamos-update check`,
+   then `steamos-update` (`holo-update` on 3.9), and a reboot: B comes up on
+   3.9.x with its own rootfs fsid and its own GRUB.  Then `echo b
+   >/etc/bko-slot` in B (an update gives the new slot a fresh upper, without
+   the mark; the mark is never on the keep list).
+4. **`adopt`, after the update, not before**: an update keeps only the keep
+   list's `/etc` files, so bs1-adopt adds its own (its sshd drop-in, avahi's
+   links, firewalld's zones, the sleep drop-in) to `bko.conf`.  It installs
+   nothing: on an image system (`image_system`) a missing tool stops it with
+   its Arch name.  A's upper keeps only the seed, which is enough for SSH on
+   the other-slot boots.
+5. **The run** as on any system.  The drive mounts at `/mnt/bs1-backup`, which
+   is `/var/mnt/bs1-backup` (`/mnt` is a link to `var/mnt` on SteamOS), on
+   the running slot's var and out of the tree.  **No Steam login in Game Mode
+   during a run**: Steam's update check could start an update.
+
+- **The tree is the layout's eight paths** (`storage.backup_sources`): `/`
+  (S's rootfs, raw: its image's `/etc`), `/efi`, `/esp`, `/home` and `/var` as
+  mounted, and the other slot O's rootfs, var and efi at `/var/mnt`,
+  `/var/mnt/var` and `/var/mnt/efi`, which phase 1 mounts read-only under
+  `/run/bs1-ro` as their mount hints say (`/dev/disk/by-partlabel/LABEL`,
+  `bko-holt ro-mount` for the btrfs and ext4) and binds in.  `/efi` and
+  `/esp` are looked at right before each coverage check, so the automounts
+  are mounted then.
+- **Preflight refuses** (`bs1-steamos preflight`, in phase 1 too) a layout
+  without all eight partitions, a rootfs without a filesystem or both with one
+  fsid, an update written and waiting for its reboot
+  (`/run/steamos-atomupd/reboot_for_update`) or the shutdown's `/etc` sync
+  (`holo-booted-slot-sync-trigger`), atomupd or rauc running, steamcl
+  choosing another slot than the running one next, a factory reset
+  requested, dm-verity partitions or roothashes, dirlock, a writable rootfs
+  (`holo-readonly status` not enabled), and a `backup_sources` without the
+  eight paths or a hint.  Phase 1 and `verify` mask `atomupd.service` and
+  `rauc.service` for their boot (`systemctl mask --runtime`: nothing written
+  to `/etc`).  Phase 1 fails if the running or chosen slot, the boot
+  records' choosing keys or the update marks moved while it ran
+  (`bs1-steamos state`, before and after).
+- **The baseline gains `slots.txt`** (`bs1-steamos record`): S and O, the slot
+  steamcl picks next, `holo-bootconf this-image` and `selected-image`, the
+  eight partitions' PARTUUIDs, UUIDs, types and labels, each slot's build
+  (its `manifest.json`), its rootfs's `ro`, its `/etc/bko-slot`, its
+  partsets and GRUB by sha256, steamcl on the ESP by sha256, the boot
+  records' lines and the command line; also `steamos-findmnt.txt` and home's
+  casefold (`+F`) directories.
+- **What verify adds:** the manifest compares both rootfs with no exception
+  (only btrfs's compression property may differ), matches S's upper as
+  `/etc` and home's offload as the paths it is bound at, gives O's var only
+  its own boot's churn, holds each slot's GRUB and partsets and steamcl (its
+  fallback copy, version and flag files) byte for byte without regard to
+  case, and lets the boot records change only in their per-boot keys.  Then
+  `slots.txt` again against the baseline's, and `bs1-steamos boot-check`:
+  the default slot booted, `this-image`, its PARTUUID, build and mark, `/`
+  read-only, `holo-boot` (3.8: `steamos-boot`) marked the boot good and
+  `boot-attempts` is 0, the command line, GRUB, partsets and steamcl as
+  recorded.  Then steamcl's NVRAM entry on the ESP, and load's log in home's
+  offload.
+- **The other slot boots too** (Decision 7).  After `verify` passes,
+  `backshot1 reboot-other` (the host's own `holo-reboot --reboot-other`; it
+  lets the drive go first and waits for the host), then `backshot1
+  check-boot NAME`: `BOOT: other`.  The flag is sticky, so the way back is a
+  second `backshot1 reboot-other`, then `check-boot` again: `BOOT: default`.
+  `bs1-qemu.py` does both on a guest.  `backshot1 cycle` works as for any
+  system without LUKS once the first run has passed.
+
+`testvm/realworld/steamos-bootstrap-qemu.sh TEST_IMG SYSTEM_IMAGE TOOLS_DIR
+WORK_DIR` rehearses all of it in QEMU: the bootstrap (`--detach`, plus
+`--desktop-session`, since Game Mode's screen is black under QEMU) onto a
+blank NVMe with the A100's serial, the first boot into A, the update into B,
+then `bs1-qemu.py` on that disk (adopt, the run, both other-slot boots).
+It needs Valve's update servers (~1-2 GB).  Written 2026-12-08, not yet run;
+S9 is done when it passes on two hosts.
+
 ## Proxmox VE: proxmox-boot-tool's ESPs
 
 Proxmox VE 9 installed on ZFS (docs/design/proxmox.md) boots systemd-boot

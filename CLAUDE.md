@@ -20,7 +20,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   Commit under the lock: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; git commit ...; rmdir /tmp/bko-commit.lock`.
 - Source-code changes (bko-holt, the forks, scripts, test tools) are made by
   High-effort subagents or workflow agents; reviews run at High too. Never use
-  max, xhigh or ultra effort.
+  max, xhigh or ultra effort. Every High-effort subagent runs on Opus: pass
+  `model: "opus"` on the Agent call (and in workflow agent definitions), never
+  inherit the parent's model.
 - Restore fidelity comes first. Whatever a restore writes must keep exactly what
   the source had: mode, owner, SELinux label, xattrs, ACLs, inodes and links,
   symlinks, timestamps. Hardening (private modes, temp-then-rename, refusing

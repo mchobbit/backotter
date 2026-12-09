@@ -33,6 +33,42 @@ fn ubuntu_core_labels_and_recovery_keys() {
     }
 }
 
+/// GNOME OS: its slots' versioned GPT names are kept, and a systemd
+/// recovery key (eight groups of eight modhex letters, as
+/// systemd-cryptenroll --recovery-key prints it) never gets through.
+#[test]
+fn gnome_os_slot_labels_and_modhex_keys() {
+    let key = "fjbkuilc-vutjlrhk-ndgfkdin-ehetvvvb-jlhnbgkl-gbdrjnvd-eiucgjif-rkijrdbt";
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "org.gnome.os"}}, "storage": {{"disks": [{{"name": "vda", "partitions": [{{"name": "vda2", "partlabel": "gnomeos_usr_v_51.1-66"}}, {{"name": "vda3", "partlabel": "gnomeos_usr_51.1-66"}}, {{"name": "vda4", "partlabel": "gnomeos_usr_v_empty"}}, {{"name": "vda5", "partlabel": "gnomeos_usr_empty"}}, {{"name": "vda6", "partlabel": "_empty"}}, {{"name": "vda7", "partlabel": "root"}}]}}]}}, "note": "typed {key} at the prompt"}}"#
+    ))
+    .unwrap();
+    let (r, _) = redact(&d);
+    let c = r.compact();
+    for l in [
+        "gnomeos_usr_v_51.1-66",
+        "gnomeos_usr_51.1-66",
+        "gnomeos_usr_v_empty",
+        "gnomeos_usr_empty",
+        "\"_empty\"",
+    ] {
+        assert!(c.contains(l), "{l}: {c}");
+    }
+    assert!(
+        !c.contains(key) && c.contains("typed <recovery-key> at the prompt"),
+        "{c}"
+    );
+    assert_eq!(scrub_recovery_keys(&format!("{key}\n")), "<recovery-key>\n");
+    // Not a key: a letter outside modhex, seven groups, a group of seven.
+    for not in [
+        "fjbkuilc-vutjlrhk-ndgfkdin-ehetvvvb-jlhnbgkl-gbdrjnvd-eiucgjif-rkijrdba",
+        "fjbkuilc-vutjlrhk-ndgfkdin-ehetvvvb-jlhnbgkl-gbdrjnvd-eiucgjif",
+        "fjbkuil-vutjlrhk-ndgfkdin-ehetvvvb-jlhnbgkl-gbdrjnvd-eiucgjif-rkijrdbt",
+    ] {
+        assert_eq!(scrub_recovery_keys(not), not);
+    }
+}
+
 /// password= items' values, in the forms they take: lilo.conf's (and
 /// load's copy of it), a JSON string of boot.lilo's options, one inside
 /// a JSON string, a command line's; what isn't one stays (`RustAudit1`

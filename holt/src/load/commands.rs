@@ -2988,8 +2988,13 @@ impl Builder<'_> {
         });
         let Some(key) = key else {
             let name = label.clone().unwrap_or_else(|| open_as.to_string());
+            let how = if super::gnomeos::of(&self.layout.v).is_some() {
+                "GNOME OS: its recovery key as text, the dashed groups exactly with no newline, as `printf %s KEY > FILE` writes them"
+            } else {
+                "Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`"
+            };
             let text = format!(
-                "{under}: its LUKS2 header is kept, so it opens only with a key it already has: give --key-file {name}=FILE (Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`)"
+                "{under}: its LUKS2 header is kept, so it opens only with a key it already has: give --key-file {name}=FILE ({how})"
             );
             self.coded(Problem::new(ProblemCode::KeptHeaderKeyNeeded, text).with("name", &name));
             return;
@@ -4526,6 +4531,22 @@ impl Builder<'_> {
             if self.is_raw_volume(&src) {
                 continue;
             }
+            // On GNOME OS, a dm-verity device (its /usr): nothing to make; the
+            // raw partitions under it come back byte for byte, and the
+            // restored system opens it at boot (load/gnomeos.rs; one over
+            // anything else is a problem there).
+            if let Some((_, under)) = super::gnomeos::of(&self.layout.v)
+                .map(|_| super::gnomeos::verity_devices(self.layout))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(n, _)| *n == src)
+            {
+                self.notes.push(format!(
+                    "{src} ({ty}) is a dm-verity device on {}: nothing is made on it; the restored system opens it at boot over the partitions the restore stage writes back byte for byte",
+                    under.join(" and ")
+                ));
+                continue;
+            }
             // crypttab makes it, and what's on it, at boot (items()).
             if self.layout.random_key_crypt(&src).is_some() {
                 continue;
@@ -5495,6 +5516,11 @@ impl Builder<'_> {
             if !kde.is_empty() {
                 mounts = kde;
             }
+            // GNOME OS: the root's top level at / (load/gnomeos.rs).
+            let gn = self.gnomeos_btrfs_mounts(&devs);
+            if !gn.is_empty() {
+                mounts = gn;
+            }
             // Timeshift's snapshots: not in the backup, so neither made by
             // format nor planned as shared snapshots.  Their IDs are burnt
             // by format's placeholders when a later subvolume needs its own.
@@ -5936,6 +5962,8 @@ impl Builder<'_> {
         // them the backup's tree (load/snapcore.rs mounts that).
         let own_tree = if super::kdelinux::of(&self.layout.v).is_some() {
             Some(("KDE Linux", "the btrfs top level and the ESP"))
+        } else if super::gnomeos::of(&self.layout.v).is_some() {
+            Some(("GNOME OS", "the root's btrfs top level and the ESP"))
         } else if super::steamos::of(&self.layout.v).is_some() {
             Some(("SteamOS", "its eight partitions"))
         } else {
@@ -6241,6 +6269,12 @@ impl Builder<'_> {
         // and the ESP at @system/boot, the backup's tree.
         if let Some(k) = super::kdelinux::of(&self.layout.v) {
             let extra = self.kdelinux_mounts(&k.clone());
+            ms.extend(extra);
+        }
+        // GNOME OS (load/gnomeos.rs): no fstab; the root's btrfs top level
+        // at / and the ESP where gpt-auto had it, the backup's tree.
+        if let Some(g) = super::gnomeos::of(&self.layout.v) {
+            let extra = self.gnomeos_mounts(&g.clone());
             ms.extend(extra);
         }
         // SteamOS (load/steamos.rs): not fstab's; its eight partitions, the
@@ -6965,6 +6999,9 @@ impl Builder<'_> {
         if let Some(k) = super::kdelinux::of(&self.layout.v) {
             return self.kdelinux_boot(&k.clone());
         }
+        if let Some(g) = super::gnomeos::of(&self.layout.v) {
+            return self.gnomeos_boot(&g.clone());
+        }
         if let Some(st) = super::steamos::of(&self.layout.v) {
             return self.steamos_boot(&st.clone());
         }
@@ -7322,7 +7359,7 @@ impl Builder<'_> {
             ("grub", true) => {
                 let esp = self
                     .layout
-                    .str_at(&["boot", "esps", "0", "mounted_at"])
+                    .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                     .filter(|m| safe_target_subpath(m))
                     .unwrap_or("/boot/efi")
                     .to_string();
@@ -8768,12 +8805,27 @@ impl Builder<'_> {
         crate::arch::names_of_dump(&self.layout.v)
     }
 
-    /// The path on the first ESP, as the dump listed it, of the file whose
-    /// name ends in `suffix` (any case), outside EFI/BOOT.
+    /// The index in boot.esps of the ESP GRUB's boot stage installs on:
+    /// the one at /boot/efi when the source mounted one there (its
+    /// grub-install's default --efi-directory, which the distribution's
+    /// package hooks run it with), else the first.  The dump lists ESPs in
+    /// the source's mount order, which its boot decides: a second ESP (a
+    /// copy at /boot/efi2, for the other disk) may come first.
+    fn grub_esp(&self) -> String {
+        self.layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .position(|e| s(e, "mounted_at").as_deref() == Some("/boot/efi"))
+            .unwrap_or(0)
+            .to_string()
+    }
+
+    /// The path on GRUB's ESP (`grub_esp`), as the dump listed it, of the
+    /// file whose name ends in `suffix` (any case), outside EFI/BOOT.
     fn esp_file(&self, suffix: &str) -> Option<String> {
         let files = self
             .layout
-            .arr(&["boot", "esps", "0", "contents", "files"])
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
             .to_vec();
         files.iter().filter_map(|f| s(f, "path")).find(|p| {
             p.to_ascii_lowercase().ends_with(suffix)
@@ -8805,11 +8857,13 @@ impl Builder<'_> {
         self.esp_files_same(n.fallback, &format!("EFI/{id}/{}", n.grub))
     }
 
-    /// Whether the source's ESP held A and B (paths on it, any case) as
-    /// byte copies of each other, as the dump's ESP inventory says (its
-    /// `same_as`: either way round, or both naming a third).
+    /// Whether the source's ESP (GRUB's, `grub_esp`) held A and B (paths on
+    /// it, any case) as byte copies of each other, as the dump's ESP
+    /// inventory says (its `same_as`: either way round, or both naming a
+    /// third).
     fn esp_files_same(&self, a: &str, b: &str) -> bool {
-        let files = self.layout.arr(&["boot", "esps", "0", "contents", "files"]);
+        let esp = self.grub_esp();
+        let files = self.layout.arr(&["boot", "esps", &esp, "contents", "files"]);
         let find = |p: &str| {
             files
                 .iter()
@@ -8933,7 +8987,7 @@ impl Builder<'_> {
         let Some(dev) = dev else { return Vec::new() };
         let esp_dev = self
             .layout
-            .str_at(&["boot", "esps", "0", "device"])
+            .str_at(&["boot", "esps", &self.grub_esp(), "device"])
             .map(str::to_string);
         let found = self
             .layout
@@ -8955,7 +9009,7 @@ impl Builder<'_> {
             "{}{}",
             self.opts.target,
             self.layout
-                .str_at(&["boot", "esps", "0", "mounted_at"])
+                .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                 .filter(|m| safe_target_subpath(m))
                 .unwrap_or("/boot")
                 .trim_end_matches('/')
@@ -9030,7 +9084,7 @@ impl Builder<'_> {
             "{}{}",
             self.opts.target,
             self.layout
-                .str_at(&["boot", "esps", "0", "mounted_at"])
+                .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                 .filter(|m| safe_target_subpath(m))
                 .unwrap_or("/boot")
                 .trim_end_matches('/')
@@ -9122,7 +9176,8 @@ impl Builder<'_> {
     /// an entry on the layout's own disks can say: NVRAM outlives reinstalls,
     /// and can list other disks' loaders and long-gone systems'.  The entry
     /// that booted comes first, then `BootOrder`, then the rest; with none of
-    /// those, what's on the ESP.
+    /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
+    /// --efi-directory names) first.
     fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
@@ -9178,7 +9233,15 @@ impl Builder<'_> {
         }
         let n = self.boot_names();
         let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
-        for esp in self.layout.arr(&["boot", "esps"]) {
+        let esps = self.layout.arr(&["boot", "esps"]);
+        let first = self.grub_esp().parse().unwrap_or(0);
+        let ordered = esps.get(first).into_iter().chain(
+            esps.iter()
+                .enumerate()
+                .filter(|&(i, _)| i != first)
+                .map(|(_, e)| e),
+        );
+        for esp in ordered {
             let files = esp
                 .at(&["contents", "files"])
                 .and_then(Value::as_array)

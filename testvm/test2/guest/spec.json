@@ -1,7 +1,7 @@
 {
  "v": 1,
  "family": "guest",
- "about": "What a GuestTest2 cell's key covers (contract 1.4, 2.1). keys.py reads it: entries[GUEST] merges over kinds[its kind], lists adding up. A kind says how the guest is reached: ssh (vm-update --try), probe (no --try: vm-update --probe), redox, sculpt and qubes (no SSH: a console probe). checks is what the judge reads, and keyed as a judge input; the rest (ram_gib, cpus, memory, timeout_s, update) is the runner's. S-*, L-*, K-*, B-* and M-* are guest_judge.py's rule codes. Not in guest: keys: update/trim.sh, update/pkgset.sh, update/fingerprint.py, holttest1d/judge.py (contract D2). sculpt2610 has no SSH: its no-ssh file (written by make-sculpt.sh) makes vm-update refuse it, and testvm/sculpt-update updates it offline, recording image-state, so its generation keys its cells as any guest's does; an update round runs sculpt-update for it (guest/update-sculpt.sh, mode console-update), which boots the update before it merges, so no --try PASS gates it in a bare round. vm-update keys as pycode: (keys.python_code: less its comments and docstrings, which only --help reads), so a comment or help-text change re-tests no guest; vm-mount and vm-umount key only the Linux guests (plats), since vm-update runs them only on a guest whose uname -s is Linux (its host mount check).",
+ "about": "What a GuestTest2 cell's key covers (contract 1.4, 2.1). keys.py reads it: entries[GUEST] merges over kinds[its kind], lists adding up. A kind says how the guest is reached: ssh (vm-update --try), probe (no --try: vm-update --probe), redox, sculpt and qubes (no SSH: a console probe). checks is what the judge reads, and keyed as a judge input; the rest (ram_gib, cpus, memory, timeout_s, update) is the runner's. S-*, L-*, K-*, B-* and M-* are guest_judge.py's rule codes. Not in guest: keys: update/trim.sh, update/pkgset.sh, update/fingerprint.py, holttest1d/judge.py (contract D2). sculpt2610 has no SSH: its no-ssh file (written by make-sculpt.sh) makes vm-update refuse it, and testvm/sculpt-update updates it offline, recording image-state, so its generation keys its cells as any guest's does; an update round runs sculpt-update for it (guest/update-sculpt.sh, mode console-update), which boots the update before it merges, so no --try PASS gates it in a bare round. vm-update keys as pycode: (keys.python_code: less its comments and docstrings, which only --help reads), so a comment or help-text change re-tests no guest; vm-mount and vm-umount key only the Linux guests (plats), since vm-update runs them only on a guest whose uname -s is Linux (its host mount check). fresh_install false: the guest's builder takes no fresh-install snapshot (make-ubuntu-core.sh), and vm-update retakes one only on an image that had it, so the identity step (guest.wants_snapshot) asks for none; not keyed, it changes no cell's key.",
  "plumbing": [
   "testvm/vm-run",
   "testvm/vm-lib.sh",
@@ -1840,6 +1840,8 @@
   "omarchy": {
    "kind": "ssh",
    "plat": "linux",
+   "memory": 6144,
+   "notes": "memory 6144 (make-omarchy.sh installs it with 2048): room in RAM for a big update's downloads, which in-guest.sh's Linux.pacman puts in a tmpfs when they would leave the 14 GiB btrfs root under 2 GiB free (2026-12-08: 2.6 GiB downloaded, 3.3 GiB free, 'could not extract ... (Write failed)' in both attempts, GuestTest2 t2v-20261208T0611-2f86 on czerny), so M is 7",
    "harness": [
     "testvm/make-omarchy.sh",
     "testvm/omarchy/**",
@@ -2777,6 +2779,7 @@
   "uc24": {
    "kind": "ssh",
    "plat": "linux",
+   "fresh_install": false,
    "harness": [
     "testvm/make-ubuntu-core.sh",
     "testvm/ubuntu-core/**",

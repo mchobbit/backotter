@@ -48,6 +48,10 @@ extra(s).sh, guest.sh, nracl.py and others. Shared helpers come from
 testvm/compare (fsmeta.py, rt-common.sh, guest-slot.sh, cmp-run.sh). arch keeps
 its own older fsmeta.py, so its verdicts stay as they were.
 
+`steamos3` (SteamOS 3, docs/design/steamos.md) has no directory here yet:
+its check (both archivers, ext4 `+F` and the overlay's xattrs, the rootfs
+top level's `ro` and compressed sizes) is the spec's S6, not yet run.
+
 The apk guests (alpine324, alpine324-arm64, alpine325, chimera, chimera-uefi,
 chimera-zfs) install their test tools with `apk-add.sh`: the image's own index, a package
 cache on the host (`~/backotter-work/stictest1/GUEST/apk-cache`, refilled after
@@ -71,7 +75,7 @@ testvm/HOSTS.md has every host and what stays on the big ones):
 
 | Host | Guests |
 |---|---|
-| Chopin | aeon, anduinos2, nixos2605, chimera, garuda, biglinux, gentoo, guix15, guix15-luks, guix15-lvm, kali, kdelinux, mageia10, microos, pclinuxos, pikaos4, proxmox9, truenas25, dragonfly6, ghostbsd26, ghostbsd26-zfs, hardenedbsd15, hardenedbsd15-zfs, kinoite44, ubuntu26-zfs, ubuntu26-uefi, ubuntu26-zfsmirror, ubuntu24, ubuntu24-uefi, ubuntu24-luks, debian12, devuan6, elementary8, zorin18, mint22, debian13, pop24, mx25, sculpt2610, slackware15, qubes43 |
+| Chopin | aeon, anduinos2, nixos2605, chimera, garuda, biglinux, gentoo, guix15, guix15-luks, guix15-lvm, kali, kdelinux, tinyhat64, mageia10, microos, pclinuxos, pikaos4, proxmox9, truenas25, dragonfly6, ghostbsd26, ghostbsd26-zfs, hardenedbsd15, hardenedbsd15-zfs, kinoite44, ubuntu26-zfs, ubuntu26-uefi, ubuntu26-zfsmirror, ubuntu24, ubuntu24-uefi, ubuntu24-luks, debian12, devuan6, elementary8, zorin18, mint22, debian13, pop24, mx25, sculpt2610, slackware15, qubes43 |
 | Cinqcent | aerynos, alpine324, alpine325, alpinebsd, freebsd14, freebsd15-geli, arch, artix-dinit, artix-s6, cachyos, chimera-uefi, chimera-zfs, debian13-stack, debian13-zfs, elementary8-luks, fedora44, fedora44-uefi, freebsd15, freebsd15-ufs, garuda, gentoo-systemd, haiku6, netbsd11, omarchy, omnios60, openbsd8, openbsd8-crypt, guix15-bios, guix15-zfs, leap16, pclinuxos-bios, pikaos4-luks, proxmox9-mirror, rocky10, rocky10-lvm, slackware15-uefi, solus49, tumbleweed, uc24, vanilla3, void-musl, void-zbm |
 
 ## Running one

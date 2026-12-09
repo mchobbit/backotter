@@ -6,6 +6,12 @@
 #   backshot1 stage --rescue TOOLS_DIR
 #                                 FreeBSD lane: the same, through the stick, before
 #                                 any install exists
+#   backshot1 tools [--rebuild | --from DIR]
+#                                 FreeBSD lane, on the installed system: build the
+#                                 stick's tool root (bash, python3) on the drive
+#                                 if it is missing, partial or stale (bs1-tools);
+#                                 --from DIR: from a root built before.  stage
+#                                 runs it too
 #   backshot1 format-lane SERIAL [--yes]
 #                                 FreeBSD lane, on the stick: show the disk SERIAL
 #                                 names; --yes: WIPE it, make it the lane drive
@@ -27,7 +33,11 @@
 #   backshot1 wait-host           wait for the restored system to answer SSH
 #   backshot1 verify NAME         on the restored system: check it
 #   backshot1 check-boot NAME     ostree: check the deployment this boot started;
-#                                 ABRoot: the root this boot started
+#                                 ABRoot: the root this boot started;
+#                                 SteamOS: the slot this boot started
+#   backshot1 reboot-other        SteamOS: boot the other slot (holo-reboot
+#                                 --reboot-other: its flag is sticky, so a
+#                                 second one comes back), then wait-host
 #
 # Hands-free (README.md, "The hands-free cycle"):
 #
@@ -130,7 +140,9 @@ run_on_drive() {
     if [[ -n $BSD ]]; then
         if on_host true 2>/dev/null </dev/null; then lane_guard host; on_host "$cmd"; return; fi
         lane_guard rescue
-        cmd="$DRIVE; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
+        # The tool root, whole, before its bash runs (bs1-tools-check says
+        # what is wrong, and that `tools` on the installed system mends it).
+        cmd="$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\" || exit 3; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
         on_rescue "mdo sh -c '$cmd'"
         return
     fi
@@ -192,24 +204,47 @@ lane() {
 }
 
 # stage_tree TOOLS_DIR DIR: what stage sends, laid out in DIR as it lands in
-# the drive's backshot1/.  TOOLS_DIR/freebsd/ (the tool root, the media)
-# goes to backshot1/freebsd/.
+# the drive's backshot1/.  TOOLS_DIR/freebsd/ (the media) goes to
+# backshot1/freebsd/, but its tools/: the drive's tool root is bs1-tools's
+# alone, built and put in place whole (`backshot1 tools`).
 stage_tree() {
     local tools=$1 t=$2
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
-    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,adopt,luks,unlock-key,list,to-stick,efi} "$here/../../ostree_paths.py" "$t/"
+    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,adopt,luks,unlock-key,list,to-stick,efi,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
     cp "$conf" "$t/bs1.conf"
     cp "$tools/bko-holt" "$tools/rustic-bko" "$t/bin/"
     cp "$KEYS/id_ed25519.pub" "$t/keys/authorized_keys"
     cp "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub" "$t/keys/"
     chmod 755 "$t"/bs1-* "$t"/bin/*
     chmod 600 "$t/keys/ssh_host_ed25519_key"
-    if [[ -d $tools/freebsd ]]; then cp -R "$tools/freebsd" "$t/"; fi
+    if [[ -d $tools/freebsd ]]; then
+        mkdir -p "$t/freebsd"
+        for x in "$tools"/freebsd/*; do
+            if [[ ${x##*/} == tools ]]; then
+                echo "backshot1: not staging $x: the drive's tool root is built there by \`backshot1 tools\` (--from DIR takes a root built before)" >&2
+            elif [[ -e $x ]]; then
+                cp -R "$x" "$t/freebsd/"
+            fi
+        done
+    fi
+    # The FreeBSD install (freebsd-bootstrap.sh and its passphrase shim), run
+    # from the drive on the stick: backshot1/freebsd/.
+    if [[ -n $BSD ]]; then
+        mkdir -p "$t/freebsd"
+        cp "$here/../freebsd-bootstrap.sh" "$here/../bsddialog-bs1" "$t/freebsd/"
+        chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1"
+    fi
 }
 # tar_tree DIR: DIR as a tar stream, owned by root, without macOS's metadata.
+# libarchive's tar (macOS's tar, bsdtar on Linux): GNU tar has none of these
+# options.
 tar_tree() {
-    COPYFILE_DISABLE=1 tar -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
+    local t=tar
+    if ! tar --version 2>/dev/null | grep -q bsdtar; then
+        t=$(command -v bsdtar) || die "stage needs libarchive's tar: on Linux, install bsdtar (libarchive-tools)"
+    fi
+    COPYFILE_DISABLE=1 "$t" -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
 }
 rescue_up() { "$0" find-rescue </dev/null; }
 
@@ -240,11 +275,15 @@ stage)
         stage_tree "$tools" "$t"
         tar_tree "$t" | on_host "$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1 && cd \$d/backshot1 && { [ ! -e keys/disk-passphrase ] || chmod 600 keys/disk-passphrase; } && bin/bko-holt --version && bin/rustic-bko --version && ls -la" ||
             die "staging failed"
+        # The stick's tool root: built if missing, partial or stale; quick
+        # if not.
+        on_host "$DRIVE; exec $PY3 \"\$d/backshot1/bs1-tools\" ensure \"\$d/backshot1/freebsd/tools\"" </dev/null ||
+            die "staged, but the stick's tool root isn't ready (bs1-tools said why above): backshot1 tools"
         exit 0
     fi
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
-    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
@@ -258,6 +297,27 @@ adopt)
     old_login_if_new
     lane_guard host
     on_host "$DRIVE; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
+    ;;
+tools)
+    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
+    case ${2:-} in
+    '') how=ensure ;;
+    --rebuild) how="ensure --rebuild" ;;
+    --from) from=${3:?usage: backshot1 tools [--rebuild | --from DIR]}
+        [[ -x $from/usr/local/bin/bash && -e $from/usr/local/bin/python3 ]] || die "$from isn't a tool root (no usr/local/bin/bash and python3)"
+        how="ensure --from-tar" ;;
+    *) die "usage: backshot1 tools [--rebuild | --from DIR]" ;;
+    esac
+    lane_guard host
+    # This bs1-tools and its check, not whatever an earlier stage left on
+    # the drive.
+    t=$(mktemp -d "${TMPDIR:-/tmp}/bs1-tools.XXXXXX")
+    trap 'rm -rf "$t"' EXIT
+    cp "$here/bs1-tools" "$here/bs1-tools-check" "$t/"
+    chmod 755 "$t"/bs1-tools*
+    tar_tree "$t" | on_host "$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1" || die "can't put bs1-tools on the drive"
+    cmd="$DRIVE; exec $PY3 \"\$d/backshot1/bs1-tools\" $how \"\$d/backshot1/freebsd/tools\""
+    if [[ -n ${from:-} ]]; then tar_tree "$from" | on_host "$cmd"; else on_host "$cmd" </dev/null; fi
     ;;
 format-lane)
     [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
@@ -279,6 +339,10 @@ preflight)
     ;;
 to-stick)
     lane_guard host
+    # FreeBSD: the stick can't build its tool root, so it must be whole
+    # before the stick boots.
+    [[ -z $BSD ]] || on_host "$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\"" </dev/null ||
+        die "not booting the stick: its tool root isn't ready (above): backshot1 tools"
     net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
     sleep 30
@@ -466,8 +530,22 @@ check-boot)
     lane_guard host
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
+reboot-other)
+    # SteamOS's own tool (docs/design/steamos.md, Decision 7): it sets
+    # boot-other on this slot's boot record and asks for the other one, on
+    # the ESP only.  3.8.14 has only steamos-reboot.  The drive is let go
+    # first, as before any reboot.
+    # shellcheck disable=SC2016  # expanded on the host
+    on_host 'grep -qx "ID=steamos" /etc/os-release && { command -v holo-reboot || command -v steamos-reboot; } >/dev/null' </dev/null ||
+        die "$HOST isn't SteamOS, or has neither holo-reboot nor steamos-reboot"
+    # shellcheck disable=SC2016  # expanded on the host
+    on_host 'r=$(command -v holo-reboot || command -v steamos-reboot)
+             d=$(findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | head -n 1); [ -z "$d" ] || umount "$d"
+             sync; "$r" --reboot-other' </dev/null || true
+    "$0" wait-host
+    ;;
 *)
-    sed -n '2,42p' "$0"
+    sed -n '2,52p' "$0"
     exit 2
     ;;
 esac

@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""BackShot1's SteamOS 3 records and checks (docs/design/steamos.md).
+As root, on the running SteamOS system.
+
+bs1-steamos preflight LAYOUT      the layout load restores (all eight
+                                  partitions, the two rootfs with fsids of
+                                  their own), no update written and waiting
+                                  for its reboot, none running, steamcl
+                                  booting the running slot next, no factory
+                                  reset, dm-verity or dirlock, the rootfs
+                                  read-only, and every filesystem in the
+                                  layout's backup_sources; prints each
+                                  problem, exit 1 if any; exit 2 (and says
+                                  why) if it couldn't tell
+bs1-steamos record LAYOUT TREE    slots.txt: both slots' partitions, builds,
+                                  marks, partsets and GRUB, steamcl, the boot
+                                  records, this boot's command line (one
+                                  "KEY VALUE" a line)
+bs1-steamos state                 which slot runs and which boots next, the
+                                  boot records' choosing keys and the update
+                                  marks: before and after the backup
+bs1-steamos boot-check BASELINE   which of the baseline's slots this boot
+                                  started, checked against its record; exit
+                                  1 if wrong
+
+LAYOUT is bko-holt dump's (its boot.steamos and storage.backup_sources).
+TREE is BackShot1's tree (bs1-common's make_tree): the booted slot's rootfs
+at / (raw: its image's /etc; the slot's /etc changes are the overlay upper
+in its var, lib/overlays/etc/upper), its var at var, its efi at efi, the ESP
+at esp, home at home, and the other slot's rootfs, var and efi at var/mnt,
+var/mnt/var and var/mnt/efi.  BASELINE is a run's baseline/slots.txt.  The
+record's keys:
+
+  self S / other O              the booted slot, and the other
+  selected X                    the slot steamcl boots next, by the dump
+  this-image X                  holo-bootconf's (3.8: steamos-bootconf's) word
+  selected-image X              for the running slot and the one it boots next
+  part LABEL partuuid=P uuid=U fstype=T label=L   each of the eight
+  build X buildid=B version=V variant=W   the slot's manifest.json
+  ro X true|false|-             its rootfs top level's ro property, by the dump
+  bko-slot X M                  its /etc/bko-slot (the test guest's and the
+                                A100's mark), or -
+  partsets X NAME SHA256        each file of its efi's SteamOS/partsets
+  efi X grub.cfg|grubx64.efi SHA256   its GRUB (EFI/steamos), or -
+  esp steamcl.efi|bootx64.efi|steamcl-version SHA256   on the ESP, or -
+  conf X KEY VALUE              its boot record (SteamOS/conf/X.conf), each
+                                line (they change at every boot: recorded,
+                                not compared)
+  cmdline CMDLINE               this boot's /proc/cmdline
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+SLOTS = ("A", "B")
+LABELS = ("esp", "efi-A", "efi-B", "rootfs-A", "rootfs-B", "var-A", "var-B", "home")
+# Each slot's three, by role: where the tree has the booted slot's and the
+# other's (holt/src/steamos.rs tree_path).
+SELF_AT = {"rootfs": "", "var": "var", "efi": "efi"}
+OTHER_AT = {"rootfs": "var/mnt", "var": "var/mnt/var", "efi": "var/mnt/efi"}
+PATHS = ("/", "/efi", "/esp", "/home", "/var", "/var/mnt", "/var/mnt/efi", "/var/mnt/var")
+MANIFEST = "etc/steamos-atomupd/manifest.json"
+UPPER = "lib/overlays/etc/upper"            # in a slot's var
+GRUB = ("EFI/steamos/grub.cfg", "EFI/steamos/grubx64.efi")
+PARTSETS = "SteamOS/partsets"
+CONF_DIR = "SteamOS/conf"
+ESP_FILES = ("efi/steamos/steamcl.efi", "efi/boot/bootx64.efi", "efi/steamos/steamcl-version")
+REBOOT_FOR_UPDATE = "run/steamos-atomupd/reboot_for_update"
+SYNC_TRIGGER = "run/steamos-atomupd/holo-booted-slot-sync-trigger"
+# What holo-boot (3.8: steamos-boot) does at a boot that reached its target:
+# marks it good, boot-attempts back to 0.
+BOOT_UNITS = ("holo-boot.service", "steamos-boot.service")
+# The boot record's keys steamcl chooses by: what only an update, a
+# reboot-other or set-mode changes.
+CHOOSING = ("boot-requested-at", "boot-other", "image-invalid")
+
+
+class MissingTool(Exception):
+    """A tool the checks need isn't installed."""
+
+
+def out(cmd):
+    """CMD's output, or None if it fails; a CMD not installed raises MissingTool."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    except FileNotFoundError:
+        raise MissingTool(f"{cmd[0]} is not installed: bs1-steamos needs it ({' '.join(cmd)})")
+    except OSError:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def first_tool(*names):
+    """The first of NAMES on PATH (3.9 has holo-*, 3.8.14 only steamos-*), or None."""
+    return next((n for n in names if shutil.which(n)), None)
+
+
+def ci(base, rel):
+    """BASE/REL with each part of REL matched without regard to case, as
+    vfat looks names up (the ESP and the efi partitions): the path as it is
+    on disk, or BASE/REL as given when some part isn't there."""
+    p = base
+    for part in rel.split("/"):
+        try:
+            names = os.listdir(p)
+        except OSError:
+            return os.path.join(base, rel)
+        hit = part if part in names else next((n for n in names if n.lower() == part.lower()), None)
+        if hit is None:
+            return os.path.join(base, rel)
+        p = os.path.join(p, hit)
+    return p
+
+
+def sha256(path):
+    """PATH's sha256, or "-" if it isn't a readable file."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return "-"
+    return h.hexdigest()
+
+
+def text(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def first_line(path):
+    t = text(path)
+    return t.strip().splitlines()[0].strip() if t and t.strip() else None
+
+
+def parse_conf(t):
+    """A boot record's lines, as holo-bootconf writes them ("key: value";
+    "key=value" read too), in order (holt/src/steamos.rs parse_conf)."""
+    res = []
+    for line in (t or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        i = min((line.find(c) for c in ":=" if c in line), default=-1)
+        if i < 0:
+            continue
+        res.append((line[:i].strip(), line[i + 1:].strip()))
+    return res
+
+
+def steamos_of(layout):
+    """The dump's boot.steamos, or None."""
+    s = (layout.get("boot") or {}).get("steamos") if isinstance(layout, dict) else None
+    return s if isinstance(s, dict) else None
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def roles_of(s):
+    return {r.get("partlabel"): r for r in s.get("roles") or [] if isinstance(r, dict)}
+
+
+def slots_of(s):
+    return {x.get("slot"): x for x in s.get("slots") or [] if isinstance(x, dict)}
+
+
+def preflight(layout, root="/", live=None):
+    """The reasons not to back up now, each a line.  ROOT: where the running
+    system's / is (for tests).  LIVE: what the running system says of
+    itself, {"readonly": holo-readonly status's output or None}; read here
+    when not given."""
+    d = load(layout) if isinstance(layout, str) else layout
+    s = steamos_of(d)
+    if s is None:
+        return ["bko-holt dump found no SteamOS (no boot.steamos): this bko-holt can't back it up as SteamOS"]
+    if live is None:
+        live = observe_preflight()
+    problems = []
+    if s.get("missing_roles"):
+        problems.append(f"the disk holding / has no partition named {', '.join(s['missing_roles'])}: bko-holt load refuses this layout")
+    slf, oth = s.get("self"), s.get("other")
+    if slf not in SLOTS:
+        problems.append("bko-holt dump couldn't tell the booted slot")
+    roles = roles_of(s)
+    fsid = {x: (roles.get(f"rootfs-{x}") or {}).get("uuid") for x in SLOTS}
+    for x in SLOTS:
+        if not fsid[x]:
+            problems.append(f"rootfs-{x} holds no filesystem (Valve's system image, never updated, leaves rootfs-B empty): update once, "
+                            f"so that each slot has a build, then back up")
+    if fsid["A"] and fsid["A"] == fsid["B"]:
+        problems.append(f"both rootfs have the fsid {fsid['A']} (one build in both slots): bko-holt load refuses equal fsids; "
+                        f"update so that the slots hold different builds")
+    if s.get("mounts_skipped"):
+        problems.append("bko-holt dump didn't read the other slot (rauc.service was active: an update was being written)")
+    p = s.get("pending") or {}
+    if p.get("reboot_for_update") or os.path.exists(os.path.join(root, REBOOT_FOR_UPDATE)):
+        problems.append(f"an update was written and waits for its reboot (/{REBOOT_FOR_UPDATE}): reboot into it first")
+    if p.get("sync_trigger") or os.path.exists(os.path.join(root, SYNC_TRIGGER)):
+        problems.append(f"the shutdown will still sync this slot's /etc into the other's var (/{SYNC_TRIGGER}): reboot first")
+    if p.get("rauc_active"):
+        problems.append("rauc.service was active: an update is being written; wait for it to finish")
+    if p.get("atomupd_active"):
+        problems.append("atomupd.service was active: an update check or an update may be under way; wait for it "
+                        "(or, with no update running, systemctl stop atomupd.service)")
+    esp = s.get("esp")
+    if not isinstance(esp, dict):
+        problems.append("bko-holt dump couldn't read the ESP")
+        esp = {}
+    if esp.get("factory_reset"):
+        problems.append(f"a factory reset is requested ({', '.join(esp.get('factory_reset_files') or []) or 'efi/steamos/factory-reset/*.cfg'} "
+                        f"on the ESP): it would run at the next boot")
+    sel = esp.get("selected")
+    if esp and slf in SLOTS and sel != slf:
+        problems.append(f"steamcl boots slot {sel or 'none'} next, not the running {slf}: an update or a reboot-other waits for a reboot; "
+                        f"reboot into the slot to back up first")
+    verity = [x for x in s.get("other_partitions") or [] if isinstance(x, str) and x.startswith("verity-")]
+    if verity:
+        problems.append(f"the disk has dm-verity partitions ({', '.join(verity)}), which bko-holt load doesn't restore")
+    slots = slots_of(s)
+    for x in SLOTS:
+        sl = slots.get(x)
+        if sl is None:
+            problems.append(f"bko-holt dump has no record of slot {x}")
+            continue
+        unread = [k for k in ("efi", "rootfs", "var") if (sl.get("read") or {}).get(k) is not True]
+        if unread:
+            problems.append(f"bko-holt dump couldn't read slot {x}'s {', '.join(unread)}")
+        if sl.get("roothash"):
+            problems.append(f"slot {x}'s efi has SteamOS/roothash (dm-verity), which bko-holt load doesn't restore")
+        if sl.get("dirlock"):
+            problems.append(f"slot {x}'s var has dirlock policies (lib/dirlock/policies): a directory encrypted by dirlock, "
+                            f"which BackShot1 can't back up readable; remove its encryption first")
+        if sl.get("rootfs_rw_marker"):
+            problems.append(f"slot {x}'s rootfs is writable (holo-readonly disable's .ROOTFS_RW): holo-readonly enable, reboot, then back up")
+        elif sl.get("ro") is False:
+            problems.append(f"slot {x}'s rootfs top level isn't read-only (btrfs property ro=false)")
+    ro = live.get("readonly")
+    if ro is None:
+        problems.append("neither holo-readonly nor steamos-readonly answered status: can't tell that the rootfs is read-only")
+    elif "enabled" not in ro.split():
+        problems.append(f"the rootfs isn't read-only (holo-readonly status: {ro.strip() or 'nothing'}): holo-readonly enable, reboot, then back up")
+    sources = (d.get("storage") or {}).get("backup_sources") or []
+    have = {x.get("path") for x in sources}
+    gone = [x for x in PATHS if x not in have]
+    if gone:
+        problems.append(f"the layout's storage.backup_sources lacks {' '.join(gone)}, so those wouldn't be backed up")
+    hinted = [x.get("path") for x in sources if x.get("from") is None]
+    for x in sources:
+        if x.get("from") is not None:
+            continue
+        m = x.get("mount")
+        if not isinstance(m, dict) or not m.get("device"):
+            problems.append(f"backup_sources' {x.get('path')} isn't mounted and has no mount hint")
+            continue
+        # A mount point inside another hinted source (/var/mnt/var in the
+        # other rootfs) is made by mounting that one first.
+        under = any(h != x["path"] and x["path"].startswith(h.rstrip("/") + "/") for h in hinted)
+        if not under and not os.path.isdir(os.path.join(root, x["path"].lstrip("/"))):
+            problems.append(f"{x['path']} isn't a directory on this system, so {m['device']} can't be mounted there in the tree")
+    return problems
+
+
+def observe_preflight():
+    tool = first_tool("holo-readonly", "steamos-readonly")
+    return {"readonly": out([tool, "status"]) if tool else None}
+
+
+def slot_dirs(tree, s, x):
+    """Where TREE has slot X's rootfs, var and efi (S the dump's boot.steamos)."""
+    at = SELF_AT if x == s.get("self") else OTHER_AT
+    return {k: os.path.join(tree, v) if v else tree for k, v in at.items()}
+
+
+def bootconf(word):
+    tool = first_tool("holo-bootconf", "steamos-bootconf")
+    if tool is None:
+        return None
+    o = out([tool, word])
+    return o.strip() if o and o.strip() else None
+
+
+def manifest(path):
+    try:
+        m = json.loads(text(path) or "")
+    except ValueError:
+        return {}
+    return m if isinstance(m, dict) else {}
+
+
+def record(layout, tree, cmdline=None, live=None):
+    d = load(layout) if isinstance(layout, str) else layout
+    s = steamos_of(d)
+    if s is None:
+        raise ValueError("the layout has no boot.steamos")
+    if cmdline is None:
+        cmdline = (text("/proc/cmdline") or "").strip()
+    if live is None:
+        live = {"this-image": bootconf("this-image"), "selected-image": bootconf("selected-image")}
+    esp = s.get("esp") if isinstance(s.get("esp"), dict) else {}
+    lines = [f"self {s.get('self') or '-'}", f"other {s.get('other') or '-'}", f"selected {esp.get('selected') or '-'}",
+             f"this-image {live.get('this-image') or '-'}", f"selected-image {live.get('selected-image') or '-'}"]
+    roles = roles_of(s)
+    for lab in LABELS:
+        r = roles.get(lab) or {}
+        lines.append(f"part {lab} partuuid={(r.get('partuuid') or '-').lower()} uuid={r.get('uuid') or '-'} "
+                     f"fstype={r.get('fstype') or '-'} label={r.get('label') or '-'}")
+    slots = slots_of(s)
+    for x in SLOTS:
+        dirs = slot_dirs(tree, s, x)
+        m = manifest(os.path.join(dirs["rootfs"], MANIFEST))
+        lines.append(f"build {x} buildid={m.get('buildid') or '-'} version={m.get('version') or '-'} variant={m.get('variant') or '-'}")
+        ro = (slots.get(x) or {}).get("ro")
+        lines.append(f"ro {x} {'-' if ro is None else 'true' if ro else 'false'}")
+        lines.append(f"bko-slot {x} {first_line(os.path.join(dirs['var'], UPPER, 'bko-slot')) or '-'}")
+        ps = ci(dirs["efi"], PARTSETS)
+        try:
+            names = sorted(n for n in os.listdir(ps) if os.path.isfile(os.path.join(ps, n)))
+        except OSError:
+            names = []
+        if not names:
+            lines.append(f"partsets {x} - -")
+        for n in names:
+            lines.append(f"partsets {x} {n} {sha256(os.path.join(ps, n))}")
+        for rel in GRUB:
+            lines.append(f"efi {x} {rel.rsplit('/', 1)[1]} {sha256(ci(dirs['efi'], rel))}")
+    espdir = os.path.join(tree, "esp")
+    for rel in ESP_FILES:
+        lines.append(f"esp {rel.rsplit('/', 1)[1]} {sha256(ci(espdir, rel))}")
+    for x in SLOTS:
+        for k, v in parse_conf(text(ci(espdir, f"{CONF_DIR}/{x}.conf"))):
+            lines.append(f"conf {x} {k} {v}".rstrip())
+    lines.append(f"cmdline {cmdline}")
+    return lines
+
+
+def state(root="/", live=None):
+    """What only an update, a reboot-other or set-mode changes."""
+    if live is None:
+        live = {"this-image": bootconf("this-image"), "selected-image": bootconf("selected-image")}
+    lines = [f"this-image {live.get('this-image') or '-'}", f"selected-image {live.get('selected-image') or '-'}"]
+    espdir = os.path.join(root, "esp")
+    for x in SLOTS:
+        c = dict(parse_conf(text(ci(espdir, f"{CONF_DIR}/{x}.conf"))))
+        lines.append(f"conf {x} " + " ".join(f"{k}={c.get(k, '-')}" for k in CHOOSING))
+    for rel in (REBOOT_FOR_UPDATE, SYNC_TRIGGER):
+        lines.append(f"{rel.rsplit('/', 1)[1]} {'yes' if os.path.exists(os.path.join(root, rel)) else 'no'}")
+    return lines
+
+
+def parse(path):
+    keyed = {}
+    with open(path) as f:
+        for line in f:
+            k, _, v = line.rstrip("\n").partition(" ")
+            keyed.setdefault(k, []).append(v)
+    return keyed
+
+
+def fields(value):
+    """"X a=1 b=2" as (X, {a: 1, b: 2})."""
+    head, *rest = value.split(" ")
+    return head, dict(w.split("=", 1) for w in rest if "=" in w)
+
+
+def boot_unit(wait=120):
+    """(unit, state, result) of holo-boot (3.8: steamos-boot) once it has
+    run, waiting up to WAIT s for it; (None, None, None) without either."""
+    unit = next((u for u in BOOT_UNITS if (out(["systemctl", "list-unit-files", "--no-legend", u]) or "").strip()), None)
+    if unit is None:
+        return None, None, None
+    end = time.monotonic() + wait
+    while True:
+        o = out(["systemctl", "show", "-p", "ActiveState", "-p", "Result", "-p", "ActiveEnterTimestampMonotonic",
+                 "-p", "ExecMainExitTimestampMonotonic", unit]) or ""
+        v = dict(ln.split("=", 1) for ln in o.splitlines() if "=" in ln)
+        ran = v.get("ActiveEnterTimestampMonotonic", "0") != "0" or v.get("ExecMainExitTimestampMonotonic", "0") != "0"
+        if (ran and v.get("ActiveState") in ("active", "inactive", "failed")) or v.get("ActiveState") == "failed" or time.monotonic() > end:
+            return unit, v.get("ActiveState") or "-", v.get("Result") or "-"
+        time.sleep(2)
+
+
+def observe(root="/"):
+    """This boot, as boot_check reads it."""
+    src = (out(["findmnt", "-vno", "SOURCE", "/"]) or "").strip()
+    label = partuuid = ""
+    if src:
+        o = (out(["lsblk", "-dno", "PARTLABEL,PARTUUID", src]) or "").split()
+        label, partuuid = (o + ["", ""])[:2]
+    slot = label[len("rootfs-"):] if label.startswith("rootfs-") else ""
+    unit, ustate, result = boot_unit()
+    # The automounts: a stat of each mounts it.
+    for p in ("efi/SteamOS", "esp/SteamOS"):
+        try:
+            os.stat(os.path.join(root, p))
+        except OSError:
+            pass
+    conf = dict(parse_conf(text(ci(os.path.join(root, "esp"), f"{CONF_DIR}/{slot}.conf")))) if slot else {}
+    rop = out(["btrfs", "property", "get", "-ts", root, "ro"]) or ""
+    ps = ci(os.path.join(root, "efi"), PARTSETS)
+    try:
+        partsets = {n: sha256(os.path.join(ps, n)) for n in os.listdir(ps) if os.path.isfile(os.path.join(ps, n))}
+    except OSError:
+        partsets = {}
+    return {
+        "slot": slot or None,
+        "partuuid": partuuid.lower() or None,
+        "this-image": bootconf("this-image"),
+        "buildid": manifest(os.path.join(root, MANIFEST)).get("buildid"),
+        "bko_slot": first_line(os.path.join(root, "etc/bko-slot")),
+        "ro": next((ln.strip()[3:] for ln in rop.splitlines() if ln.strip().startswith("ro=")), None),
+        "cmdline": (text("/proc/cmdline") or "").strip(),
+        "boot_unit": (unit, ustate, result),
+        "boot_attempts": conf.get("boot-attempts"),
+        "efi": {rel.rsplit("/", 1)[1]: sha256(ci(os.path.join(root, "efi"), rel)) for rel in GRUB},
+        "partsets": partsets,
+        "esp": {rel.rsplit("/", 1)[1]: sha256(ci(os.path.join(root, "esp"), rel)) for rel in ESP_FILES},
+    }
+
+
+def boot_check(baseline, now=None):
+    """(kind, slot, lines, ok): which of the baseline's slots this boot
+    started ("default": the one the baseline ran and steamcl chose, or
+    "other"), and the checks of it against the baseline's record of it."""
+    base = parse(baseline)
+    now = now if now is not None else observe()
+    slot = now.get("slot") or "-"
+    one = lambda k: (base.get(k) or ["-"])[0]           # noqa: E731
+    default, other = one("self"), one("other")
+    kind = "default" if slot == default else "other" if slot == other else "unknown"
+    res = []
+
+    def check(ok, what):
+        res.append(("  ok    " if ok else "  FAIL  ") + what)
+
+    def per_slot(key):
+        """KEY's lines for this slot: {rest-after-slot: ...} as "X REST"."""
+        return [v.split(" ", 1)[1] for v in base.get(key, []) if v.split(" ", 1)[0] == slot and " " in v]
+
+    check(slot in SLOTS and slot in (default, other), f"/ is rootfs-{slot}, one of the baseline's slots ({default} booted, {other} the other)")
+    check(now.get("this-image") == slot, f"holo-bootconf this-image says {now.get('this-image') or 'nothing'}")
+    parts = dict(fields(v) for v in base.get("part", []))
+    want = parts.get(f"rootfs-{slot}", {}).get("partuuid", "-")
+    check(now.get("partuuid") is not None and now.get("partuuid") == want,
+          f"/'s PARTUUID is the baseline's rootfs-{slot}'s ({want}): {now.get('partuuid') or 'none'}")
+    builds = dict(fields(v) for v in base.get("build", []))
+    want = builds.get(slot, {}).get("buildid", "-")
+    check(want != "-" and now.get("buildid") == want, f"its build is the baseline's for {slot} ({want}): {now.get('buildid') or 'none'}")
+    mark = dict(v.split(" ", 1) for v in base.get("bko-slot", []) if " " in v).get(slot, "-")
+    if mark != "-":
+        check(now.get("bko_slot") == mark, f"/etc/bko-slot is its own from the baseline ({mark}): {now.get('bko_slot') or 'none'}")
+    check(now.get("ro") == "true", f"/ is read-only (its btrfs ro property): {now.get('ro') or 'unknown'}")
+    unit, ustate, result = now.get("boot_unit") or (None, None, None)
+    check(unit is not None and ustate in ("active", "inactive") and result == "success",
+          f"the boot was marked good: {unit or 'holo-boot.service'} {ustate or 'not there'} {result or ''}".rstrip())
+    check(now.get("boot_attempts") == "0", f"boot-attempts is 0 for slot {slot} after it: {now.get('boot_attempts') or 'none'}")
+    if kind == "default":
+        want = one("cmdline")
+        check(now.get("cmdline") == want, f"the kernel command line is the baseline's: {now.get('cmdline')}")
+    efi = {v.split(" ")[0]: v.split(" ")[1] for v in per_slot("efi") if len(v.split(" ")) == 2}
+    check(bool(efi) and all((now.get("efi") or {}).get(k) == v for k, v in efi.items()),
+          f"slot {slot}'s GRUB (EFI/steamos/grub.cfg, grubx64.efi) is the baseline's bytes")
+    ps = {v.split(" ")[0]: v.split(" ")[1] for v in per_slot("partsets") if len(v.split(" ")) == 2 and v.split(" ")[0] != "-"}
+    check(bool(ps) and ps == (now.get("partsets") or {}), f"slot {slot}'s partsets are the baseline's bytes")
+    esp = {v.split(" ")[0]: v.split(" ")[1] for v in base.get("esp", []) if len(v.split(" ")) == 2}
+    check(bool(esp) and all((now.get("esp") or {}).get(k) == v for k, v in esp.items()), "steamcl on the ESP is the baseline's bytes")
+    return kind, slot, res, all(r.startswith("  ok") for r in res)
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "preflight":
+        # A refusal skipped because something broke would let the backup
+        # through, so a crash is a failure of its own (exit 2).
+        try:
+            problems = preflight(argv[1])
+        except Exception as e:  # noqa: BLE001
+            print(f"bs1-steamos preflight couldn't tell: {type(e).__name__}: {e}")
+            return 2
+        for p in problems:
+            print(p)
+        return 1 if problems else 0
+    try:
+        if len(argv) == 3 and argv[0] == "record":
+            for line in record(argv[1], argv[2]):
+                print(line)
+            return 0
+        if len(argv) == 1 and argv[0] == "state":
+            for line in state():
+                print(line)
+            return 0
+        if len(argv) == 2 and argv[0] == "boot-check":
+            kind, slot, lines, ok = boot_check(argv[1])
+            print(f"booted: the {kind} slot {slot}")
+            for line in lines:
+                print(line)
+            return 0 if ok else 1
+    except MissingTool as e:
+        print(f"bs1-steamos {argv[0]}: {e}", file=sys.stderr)
+        return 2
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

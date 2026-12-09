@@ -340,7 +340,10 @@ class Scripts(unittest.TestCase):
             os.makedirs(os.path.join(t, "bin"))
 
         def here(x):
-            return x.replace("/usr/local/bin", os.path.join(t, "bin")).replace("/tmp/", os.path.join(t, "tmp") + "/")
+            # one pass: T itself may sit under /tmp/ (Linux; a Mac's is /var/folders/...), and
+            # /usr/local/bin's replacement must not be rewritten again by /tmp/'s.
+            to = {"/usr/local/bin": os.path.join(t, "bin"), "/tmp/": os.path.join(t, "tmp") + "/"}
+            return re.sub(r"/usr/local/bin|/tmp/", lambda m: to[m[0]], x)
 
         text = rd(os.path.join(STICK, plat, "checks.sh"))
         for name, body in heredocs(text).items():

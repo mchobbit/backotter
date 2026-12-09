@@ -83,6 +83,9 @@ layout $GTOP >$LB/guest.layout
 ROPTS=$(findmnt -n -o OPTIONS / | tr , '\n' | grep -vE '^(rw|ro|relatime|noatime|strictatime|seclabel|subvol=.*|subvolid=.*)$' | paste -s -d , -)
 echo "$ROPTS" >$LB/root-opts.txt
 btrfs_layout() {  # TOP: the guest's subvolumes again, in the guest's order (by ID: each after its parent); the default
+    # The ro property last, once all are made: a read-only subvolume (an
+    # updated guest's snapper pre/post pair, @/.snapshots/N/snapshot) takes
+    # no new child or metadata change.
     local top=$1 p d id
     for p in $GSUBS; do
         d=$(dirname "$p")
@@ -91,6 +94,10 @@ btrfs_layout() {  # TOP: the guest's subvolumes again, in the guest's order (by 
         btrfs -q subvolume create "$top/$p" >/dev/null || return 1
         [[ $(lsattr -d "$GTOP/$p" | cut -d' ' -f1) == *C* ]] && { chattr +C "$top/$p" || return 1; }
         chown --reference="$GTOP/$p" "$top/$p"; chmod --reference="$GTOP/$p" "$top/$p"; chcon --reference="$GTOP/$p" "$top/$p" 2>/dev/null
+    done
+    for p in $GSUBS; do
+        [[ $(btrfs property get -ts "$GTOP/$p" ro) == ro=true ]] || continue
+        btrfs property set -ts "$top/$p" ro true || return 1
     done
     id=$(btrfs subvolume list $top | awk -v p="$GDEF" '$NF == p { print $2 }')
     [[ -n $id ]] && btrfs -q subvolume set-default "$id" $top || return 1

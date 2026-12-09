@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""BackShot1's FreeBSD lane (docs/design/freebsd-bs1.md, D5 and F7's note):
+the stick's tool root, bash and python3 for a stick whose image has neither.
+As root, on the installed FreeBSD system, which has pkg and the network.
+
+  bs1-tools ensure [--rebuild | --from-tar] DEST
+        DEST is the lane drive's backshot1/freebsd/tools.  Unless DEST is
+        whole (bs1-tools-check), of this system's ABI and runs in a chroot
+        of base alone, build it again: pkg's bash and python3 under a root
+        of their own (`pkg --rootdir`, in /var/tmp; and pyXY-sqlite3, which
+        FreeBSD packages apart and bs1-manifest imports), trimmed by the rule
+        below, its manifest (DEST/BS1-TOOLS) written last, checked, run, and
+        put at DEST by rename.  --rebuild: build it even so.  --from-tar: the
+        root is a tar on stdin (a root built before, trimmed or not), not
+        pkg's.  Prints TOOLS_MB=N, the root's size, last.
+  bs1-tools plan ROOT
+        what the rule keeps of ROOT and what it drops; changes nothing
+  bs1-tools verify DIR
+        run DIR's bash and python3 in a chroot of base alone
+
+The rule (`Planner`), by what the two programs load rather than by package
+name: the ports' dependencies change (F5 saw gcc13 come along, F7 gcc12 and
+binutils, 421 MB), and none of them is wanted unless bash or python3 loads
+it.  Kept:
+
+- usr/local/bin/bash and usr/local/bin/python3, the links followed;
+- python's library, usr/local/lib/pythonX.Y, but its tests, IDLE, tkinter,
+  turtledemo, ensurepip, lib2to3, config-* (the static libpython and the
+  build's Makefile), site-packages (pip and the like) and the -O/-OO .pyc;
+  lib-dynload's modules too, but the test ones (_test*, *_test, xx*), and
+  any that needs a library neither the root nor base has (say _tkinter);
+- the shared libraries those ELF files need (DT_NEEDED), and theirs, found
+  as the stick's loader finds them: LD_LIBRARY_PATH (the root's
+  usr/local/lib) first, then base (/lib, /usr/lib), and no DT_RUNPATH but
+  $ORIGIN's (an absolute one names /usr/local, which the stick hasn't).  A
+  base library is not copied; its path goes in the manifest, for the
+  stick's check that its base has it.
+
+Everything else goes: compilers, binutils, headers, docs, man pages, static
+libraries, pkg's database and caches, the keys.  The plain .pyc stay: they
+are the stdlib's own, and PYTHONDONTWRITEBYTECODE (bs1-common) keeps
+python from writing more.
+"""
+
+import argparse
+import fcntl
+import fnmatch
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHECK = os.path.join(HERE, "bs1-tools-check")
+# The manifest's format: bs1-tools-check's FORMAT (test_bs1_tools.py holds
+# them equal).  Raise both when what a root holds changes.
+FORMAT = 1
+MANIFEST = "BS1-TOOLS"
+LIB = "usr/local/lib"
+BINS = ("usr/local/bin/bash", "usr/local/bin/python3")
+BASE_DIRS = ("/lib", "/usr/lib")
+# Python's library: whole directories it doesn't need on the stick.
+PY_DROP_DIRS = {"test", "tests", "idle_test", "idlelib", "tkinter", "turtledemo",
+                "ensurepip", "lib2to3", "site-packages", "__phello__"}
+PY_DROP_DIR_GLOBS = ("config-*",)
+PY_DROP_FILES = ("*.opt-1.pyc", "*.opt-2.pyc", "*.a", "*.exe")
+DYNLOAD_DROP = ("_test*", "*_test.*", "*_test_*", "xx*", "_xx*")
+# What the bs1 scripts that run on the stick import (bs1-restore's helpers,
+# bs1-efi, bs1-list, bs1-manifest, ostree_paths.py), and ssl: test_bs1_tools.py
+# checks this covers them.  verify imports each in the chroot.
+VERIFY_IMPORTS = ("argparse", "base64", "binascii", "collections", "ctypes", "datetime", "difflib",
+                  "fcntl", "fnmatch", "glob", "hashlib", "importlib.machinery", "importlib.util", "json",
+                  "os", "random", "re", "shutil", "socket", "sqlite3", "ssl", "stat", "string", "struct",
+                  "subprocess", "sys", "tempfile", "time", "urllib.parse", "uuid", "zlib")
+# pkg's repository for bash and python3: FreeBSD 15's ports one (F5).
+REPO = os.environ.get("BS1_TOOLS_REPO", "FreeBSD-ports")
+
+
+class Trouble(Exception):
+    pass
+
+
+class Missing(Exception):
+    def __init__(self, name, of):
+        super().__init__(f"{of} needs {name}, which neither the root nor base has")
+        self.name, self.of = name, of
+
+
+# --- ELF: DT_NEEDED and DT_RUNPATH, from the section headers -----------------
+
+DT_NEEDED, DT_RPATH, DT_RUNPATH = 1, 15, 29
+SHT_DYNAMIC = 6
+
+
+def elf_dynamic(path):
+    """(needed, runpath) of the ELF file PATH, or None if it isn't ELF.  A
+    static one: ([], [])."""
+    with open(path, "rb") as f:
+        head = f.read(64)
+        if head[:4] != b"\x7fELF" or len(head) < 52:
+            return None
+        cls, data = head[4], head[5]
+        e = "<" if data == 1 else ">"
+        if cls == 2:
+            shoff, = struct.unpack_from(e + "Q", head, 0x28)
+            shentsize, shnum, _ = struct.unpack_from(e + "HHH", head, 0x3A)
+            shdr, dyn = e + "IIQQQQIIQQ", e + "qQ"
+        elif cls == 1:
+            shoff, = struct.unpack_from(e + "I", head, 0x20)
+            shentsize, shnum, _ = struct.unpack_from(e + "HHH", head, 0x2E)
+            shdr, dyn = e + "IIIIIIIIII", e + "iI"
+        else:
+            return None
+        if not shoff or not shnum:
+            return [], []
+        f.seek(shoff)
+        raw = f.read(shentsize * shnum)
+        secs = []
+        for i in range(shnum):
+            s = struct.unpack_from(shdr, raw, i * shentsize)
+            secs.append({"type": s[1], "offset": s[4], "size": s[5], "link": s[6]})
+        dsec = next((s for s in secs if s["type"] == SHT_DYNAMIC), None)
+        if dsec is None or dsec["link"] >= len(secs):
+            return [], []
+        strtab = secs[dsec["link"]]
+        f.seek(strtab["offset"])
+        strs = f.read(strtab["size"])
+        f.seek(dsec["offset"])
+        draw = f.read(dsec["size"])
+
+    def string(off):
+        end = strs.find(b"\0", off)
+        return strs[off:end if end >= 0 else len(strs)].decode("utf-8", "replace")
+
+    needed, runpath = [], []
+    step = struct.calcsize(dyn)
+    for i in range(0, len(draw) - step + 1, step):
+        tag, val = struct.unpack_from(dyn, draw, i)
+        if tag == 0:
+            break
+        if tag == DT_NEEDED:
+            needed.append(string(val))
+        elif tag in (DT_RPATH, DT_RUNPATH):
+            runpath.extend(x for x in string(val).split(":") if x)
+    return needed, runpath
+
+
+# --- The rule ------------------------------------------------------------------
+
+def _match(name, globs):
+    return any(fnmatch.fnmatchcase(name, g) for g in globs)
+
+
+class Planner:
+    """What of the root ROOT the stick needs.  plan() fills keep
+    ({relpath: ("f", None) | ("l", target)}, target relative), base (the
+    base libraries' paths, as on the stick) and dropped ([(relpath, why)],
+    for lib-dynload's modules and python's directories)."""
+
+    def __init__(self, root, base_dirs=BASE_DIRS, sysroot=""):
+        self.root = os.path.abspath(root)
+        self.base_dirs, self.sysroot = base_dirs, sysroot
+        self.keep, self.base, self.dropped = {}, set(), []
+        self.memo = {}
+
+    def _p(self, rel):
+        return os.path.join(self.root, rel)
+
+    def chain(self, rel):
+        """REL and the links from it to a file, inside the root: [(rel,
+        kind, target)], the file last.  An absolute link is made relative."""
+        out = []
+        for _ in range(40):
+            p = self._p(rel)
+            if os.path.islink(p):
+                t = os.readlink(p)
+                nxt = os.path.normpath(t.lstrip("/") if t.startswith("/") else os.path.join(os.path.dirname(rel), t))
+                if nxt == ".." or nxt.startswith("../"):
+                    raise Trouble(f"{rel} points out of the root ({t})")
+                out.append((rel, "l", os.path.relpath(nxt, os.path.dirname(rel) or ".")))
+                rel = nxt
+                continue
+            if not os.path.isfile(p):
+                raise FileNotFoundError(rel)
+            out.append((rel, "f", None))
+            return out
+        raise Trouble(f"{rel}: a loop of links")
+
+    def find_lib(self, name, origin):
+        """Where the stick's loader finds NAME for an ELF whose $ORIGIN
+        runpath dirs (in the root) are ORIGIN: ("root", rel) or ("base",
+        path) or None."""
+        if "/" in name:
+            return None
+        for d in (LIB, *origin):
+            rel = os.path.normpath(os.path.join(d, name))
+            if os.path.lexists(self._p(rel)):
+                return "root", rel
+        for b in self.base_dirs:
+            if os.path.exists(self.sysroot + os.path.join(b, name)):
+                return "base", os.path.join(b, name)
+        return None
+
+    def closure(self, rel):
+        """The root's entries and the base paths the ELF file REL loads, by
+        DT_NEEDED, recursively.  Raises Missing."""
+        if rel in self.memo:
+            got = self.memo[rel]
+            if isinstance(got, Missing):
+                raise got
+            return got
+        info = elf_dynamic(self._p(rel))
+        if info is None:
+            raise Trouble(f"{rel} isn't an ELF file")
+        needed, runpath = info
+        keep, base = {}, set()
+        self.memo[rel] = (keep, base)   # a cycle sees this, filled below
+        origin = [os.path.normpath(r.replace("${ORIGIN}", "$ORIGIN").replace("$ORIGIN", os.path.dirname(rel)))
+                  for r in runpath if "ORIGIN" in r]
+        try:
+            for name in needed:
+                hit = self.find_lib(name, origin)
+                if hit is None:
+                    raise Missing(name, rel)
+                if hit[0] == "base":
+                    base.add(hit[1])
+                    continue
+                ch = self.chain(hit[1])
+                for e in ch:
+                    keep[e[0]] = (e[1], e[2])
+                k2, b2 = self.closure(ch[-1][0])
+                keep.update(k2)
+                base |= b2
+        except Missing as m:
+            self.memo[rel] = m
+            raise
+        return keep, base
+
+    def add(self, entries):
+        for rel, kind, t in entries:
+            self.keep[rel] = (kind, t)
+
+    def add_elf(self, rel):
+        k, b = self.closure(rel)
+        self.keep.update(k)
+        self.base |= b
+
+    def plan(self):
+        pyname = None
+        for b in BINS:
+            try:
+                ch = self.chain(b)
+            except FileNotFoundError:
+                raise Trouble(f"the root has no {b}: did pkg install it?") from None
+            self.add(ch)
+            try:
+                self.add_elf(ch[-1][0])
+            except Missing as m:
+                raise Trouble(str(m)) from None
+            if b.endswith("python3"):
+                pyname = os.path.basename(ch[-1][0])
+        pylib = os.path.join(LIB, pyname)
+        if not os.path.isfile(self._p(os.path.join(pylib, "os.py"))):
+            raise Trouble(f"the root has no {pylib}/os.py: {pyname}'s library isn't where python looks")
+        for dirpath, dirnames, filenames in os.walk(self._p(pylib)):
+            reld = os.path.relpath(dirpath, self.root)
+            for d in list(dirnames):
+                if d in PY_DROP_DIRS or _match(d, PY_DROP_DIR_GLOBS):
+                    dirnames.remove(d)
+                    self.dropped.append((os.path.join(reld, d), "not needed on the stick"))
+                elif os.path.islink(os.path.join(dirpath, d)):
+                    dirnames.remove(d)
+                    self.dropped.append((os.path.join(reld, d), "a link to a directory"))
+            dynload = os.path.basename(reld) == "lib-dynload"
+            for n in sorted(filenames):
+                rel = os.path.join(reld, n)
+                if _match(n, PY_DROP_FILES):
+                    continue
+                if os.path.islink(self._p(rel)):
+                    # py312-sqlite3's module is a link into site-packages,
+                    # and loads what the file it names needs.
+                    try:
+                        ch = self.chain(rel)
+                    except FileNotFoundError:
+                        self.dropped.append((rel, "a link to nothing"))
+                        continue
+                    if dynload and n.endswith(".so"):
+                        if _match(n, DYNLOAD_DROP):
+                            self.dropped.append((rel, "a test module"))
+                            continue
+                        try:
+                            self.add_elf(ch[-1][0])
+                        except Missing as m:
+                            self.dropped.append((rel, f"needs {m.name}"))
+                            continue
+                    self.add(ch)
+                    continue
+                if not os.path.isfile(self._p(rel)):
+                    continue
+                if dynload and n.endswith(".so"):
+                    if _match(n, DYNLOAD_DROP):
+                        self.dropped.append((rel, "a test module"))
+                        continue
+                    try:
+                        self.add_elf(rel)
+                    except Missing as m:
+                        self.dropped.append((rel, f"needs {m.name}"))
+                        continue
+                self.keep[rel] = ("f", None)
+        bad = [r for r in self.keep if any(c.isspace() for c in r) or r.startswith(MANIFEST)]
+        if bad:
+            raise Trouble(f"can't list {bad[0]!r} in the manifest (a blank in its name)")
+        return self
+
+
+def write_tree(root, keep, out):
+    """Copy what KEEP names from ROOT to OUT (new), links as links."""
+    os.makedirs(out)
+    for rel in sorted(keep):
+        kind, t = keep[rel]
+        dst = os.path.join(out, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if kind == "l":
+            os.symlink(t, dst)
+        else:
+            shutil.copy2(os.path.join(root, rel), dst)
+
+
+def manifest_text(out, keep, base, head):
+    """The manifest of OUT as written: HEAD's lines, base's, then each
+    entry with the size it has in OUT, then "end N"."""
+    lines = [f"bs1-tools {FORMAT}", *head]
+    lines += [f"base {p}" for p in sorted(base)]
+    n = 0
+    for rel in sorted(keep):
+        kind, t = keep[rel]
+        if kind == "l":
+            lines.append(f"l {t} {rel}")
+        else:
+            lines.append(f"f {os.path.getsize(os.path.join(out, rel))} {rel}")
+        n += 1
+    lines.append(f"end {n}")
+    return "\n".join(lines) + "\n"
+
+
+def write_manifest(out, keep, base, head):
+    tmp = os.path.join(out, MANIFEST + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(manifest_text(out, keep, base, head))
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, os.path.join(out, MANIFEST))
+
+
+def read_manifest(d):
+    """{"abi": ..., "mb": ...} from D's manifest, or {}."""
+    got, size = {}, 0
+    try:
+        with open(os.path.join(d, MANIFEST)) as f:
+            for line in f:
+                w = line.split()
+                if len(w) >= 2 and w[0] in ("abi", "built", "from"):
+                    got[w[0]] = w[1]
+                elif len(w) == 3 and w[0] == "f":
+                    size += int(w[1])
+    except (OSError, ValueError):
+        return {}
+    got["mb"] = (size + (1 << 20) - 1) >> 20
+    return got
+
+
+def check(d):
+    """bs1-tools-check's word on D: None if whole, else why not."""
+    r = subprocess.run(["sh", CHECK, d], capture_output=True, text=True)
+    if r.returncode == 0:
+        return None
+    why = (r.stderr.strip().splitlines() or ["?"])[-1]
+    return why.split(": on the installed system, ")[0].replace("bs1-tools-check: the stick's tool root ", "")
+
+
+# --- On FreeBSD, as root -----------------------------------------------------
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def verify(d):
+    """Run D's bash and python3 in a chroot of base alone (/lib, /libexec,
+    /usr/lib, devfs; read-only nullfs), so nothing of this system's
+    /usr/local can stand in for what the root lacks, as nothing does on the
+    stick.  (bash's version, python's) or raises Trouble."""
+    v = tempfile.mkdtemp(prefix="bs1-tools-verify.", dir="/var/tmp")
+    made, mounted = [v], []
+    try:
+        for src in ("/lib", "/libexec", "/usr/lib", "/dev", "/t"):
+            dst = v + src
+            for p in (os.path.dirname(dst), dst):
+                if not os.path.isdir(p):
+                    os.mkdir(p)
+                    made.append(p)
+            cmd = (["mount", "-t", "devfs", "devfs", dst] if src == "/dev" else
+                   ["mount_nullfs", "-o", "ro", d if src == "/t" else src, dst])
+            r = run(cmd)
+            if r.returncode:
+                raise Trouble(f"{' '.join(cmd)}: {r.stderr.strip()}")
+            mounted.append(dst)
+        env = {"PATH": "/t/usr/local/bin", "LD_LIBRARY_PATH": "/t/usr/local/lib", "LC_ALL": "C",
+               "PYTHONDONTWRITEBYTECODE": "1", "HOME": "/"}
+        r = run(["/usr/sbin/chroot", v, "/t/usr/local/bin/bash", "-c", 'echo "$BASH_VERSION"'], env=env, timeout=60)
+        if r.returncode or not r.stdout.strip():
+            raise Trouble(f"its bash doesn't run in base alone: {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+        bash = r.stdout.split()[0]
+        code = ("import " + ", ".join(VERIFY_IMPORTS) + "\n"
+                "sqlite3.connect(':memory:').execute('select 1')\n"
+                "hashlib.sha256(b'').hexdigest(); ctypes.CDLL(None); ssl.create_default_context\n"
+                "print(sys.prefix, sys.version.split()[0])\n")
+        r = run(["/usr/sbin/chroot", v, "/t/usr/local/bin/python3", "-c", code], env=env, timeout=120)
+        if r.returncode or r.stdout.split()[:1] != ["/t/usr/local"]:
+            raise Trouble(f"its python3 doesn't run in base alone: {(r.stderr.strip().splitlines() or [r.stdout.strip() or '?'])[-1]}")
+        return bash, r.stdout.split()[1]
+    finally:
+        stuck = False
+        for m in reversed(mounted):
+            if run(["umount", m]).returncode and run(["umount", "-f", m]).returncode:
+                stuck = True
+                print(f"bs1-tools: can't unmount {m}: left as it is", file=sys.stderr)
+        if not stuck:
+            # Never rmtree: a mount still there would take base with it.
+            for p in reversed(made):
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    pass
+
+
+def pkg_root(root, log):
+    """pkg's bash and python3 under ROOT."""
+    os.makedirs(os.path.join(root, "usr/share"))
+    os.makedirs(os.path.join(root, "etc"))
+    shutil.copytree("/usr/share/keys", os.path.join(root, "usr/share/keys"), symlinks=True)
+    shutil.copytree("/etc/pkg", os.path.join(root, "etc/pkg"), symlinks=True)
+    if os.path.isdir("/usr/local/etc/pkg"):
+        shutil.copytree("/usr/local/etc/pkg", os.path.join(root, "usr/local/etc/pkg"), symlinks=True)
+    cmd = ["pkg", "--rootdir", root, "install", "-y", *(["-r", REPO] if REPO else []), "bash", "python3"]
+    with open(log, "w") as f:
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           env={**os.environ, "ASSUME_ALWAYS_YES": "yes"})
+    if r.returncode:
+        with open(log) as f:
+            tail = f.read().splitlines()[-20:]
+        raise Trouble(f"{' '.join(cmd)} failed (exit {r.returncode}):\n  " + "\n  ".join(tail))
+    # FreeBSD packages python's sqlite3 module apart (pyXY-sqlite3, as
+    # bs1-adopt says), and bs1-manifest imports it.
+    q = run(["pkg", "--rootdir", root, "query", "%n"])
+    vs = sorted({n[len("python"):] for n in q.stdout.split() if re.fullmatch(r"python3[0-9]+", n)})
+    if len(vs) != 1:
+        raise Trouble(f"can't tell python3's package among {q.stdout.split()}")
+    cmd = cmd[:-2] + [f"py{vs[0]}-sqlite3"]
+    with open(log, "a") as f:
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           env={**os.environ, "ASSUME_ALWAYS_YES": "yes"})
+    if r.returncode:
+        raise Trouble(f"{' '.join(cmd)} failed (exit {r.returncode}): {log}")
+    q = run(["pkg", "--rootdir", root, "query", "%n-%v"])
+    return ",".join(sorted(q.stdout.split())) if q.returncode == 0 else "unknown"
+
+
+def du_top(root, keep, depth=4):
+    """The biggest dropped subtrees of ROOT, at DEPTH: [(rel, bytes)]."""
+    sizes = {}
+    for dirpath, _, filenames in os.walk(root):
+        for n in filenames:
+            p = os.path.join(dirpath, n)
+            rel = os.path.relpath(p, root)
+            if rel in keep or os.path.islink(p):
+                continue
+            k = "/".join(rel.split("/")[:depth])
+            sizes[k] = sizes.get(k, 0) + os.path.getsize(p)
+    return sorted(sizes.items(), key=lambda x: -x[1])
+
+
+def tree_bytes(root):
+    return sum(os.path.getsize(os.path.join(dp, n)) for dp, _, fs in os.walk(root) for n in fs
+               if not os.path.islink(os.path.join(dp, n)))
+
+
+def pkg_abi():
+    r = run(["pkg", "config", "ABI"])
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "unknown"
+
+
+def ensure(dest, rebuild=False, from_tar=False):
+    dest = os.path.abspath(dest.rstrip("/"))
+    parent, name = os.path.split(dest)
+    os.makedirs(parent, exist_ok=True)
+    lock = open(os.path.join(parent, f".{name}.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # An earlier run's leftovers, by our own names.
+    for x in os.listdir(parent):
+        if x.startswith((f"{name}.new-", f"{name}.old-")):
+            shutil.rmtree(os.path.join(parent, x))
+    abi = pkg_abi()
+    why = "--rebuild" if rebuild else "--from-tar" if from_tar else None
+    if why is None:
+        why = check(dest)
+        have = read_manifest(dest) if why is None else {}
+        if why is None and have.get("abi") != abi:
+            why = f"built for {have.get('abi', '?')}, and this system is {abi}"
+        if why is None:
+            try:
+                bash, py = verify(dest)
+                print(f"bs1-tools: the tool root at {dest} is current: {have['mb']} MB, bash {bash}, Python {py}, built {have.get('built', '?')}")
+                print(f"TOOLS_MB={have['mb']}")
+                return 0
+            except Trouble as e:
+                why = str(e)
+    print(f"bs1-tools: building the tool root at {dest}: {why}", flush=True)
+    t0 = time.monotonic()
+    work = tempfile.mkdtemp(prefix="bs1-tools.", dir="/var/tmp")
+    try:
+        root = os.path.join(work, "root")
+        if from_tar:
+            os.mkdir(root)
+            r = subprocess.run(["tar", "-xpf", "-", "-C", root], stdin=sys.stdin.buffer, capture_output=True, text=False)
+            if r.returncode:
+                raise Trouble(f"the tar on stdin: {r.stderr.decode(errors='replace').strip()}")
+            pkgs, how = "unknown", "tar"
+            if os.path.exists(os.path.join(root, MANIFEST)):
+                os.unlink(os.path.join(root, MANIFEST))
+        else:
+            pkgs, how = pkg_root(root, os.path.join(work, "pkg.log")), "pkg"
+        whole = tree_bytes(root)
+        p = Planner(root).plan()
+        new = f"{dest}.new-{os.getpid()}"
+        write_tree(root, p.keep, new)
+        head = [f"abi {abi}", f"built {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}", f"from {how}", f"pkgs {pkgs}"]
+        write_manifest(new, p.keep, p.base, head)
+        bad = check(new)
+        if bad:
+            raise Trouble(f"the new root fails its own check: {bad}")
+        try:
+            bash, py = verify(new)
+        except Trouble as e:
+            # What the rule made of a library the loader didn't find.
+            for by in re.findall(r'required by "([^"]+)"', str(e)):
+                for r in [r for r in p.keep if os.path.basename(r) == by] + [r for r, _ in p.dropped if os.path.basename(r) == by]:
+                    print(f"bs1-tools: {r}: kept {r in p.keep}, ELF {elf_dynamic(os.path.join(root, r))}, memo {p.memo.get(r)!r:.300}", file=sys.stderr)
+                for dp, _, fs in os.walk(root):
+                    if by in fs:
+                        print(f"bs1-tools: {by} is at {os.path.relpath(os.path.join(dp, by), root)}", file=sys.stderr)
+            for lib in re.findall(r'Shared object "([^"]+)" not found', str(e)):
+                hits = sorted(x for x in os.listdir(os.path.join(root, LIB)) if x.startswith(lib.split(".so")[0]))
+                print(f"bs1-tools: {lib}: the rule found it at {p.find_lib(lib, [])}; kept "
+                      f"{sorted(r for r in p.keep if os.path.basename(r).startswith(lib.split('.so')[0]))}; "
+                      f"the root's lib has {hits}", file=sys.stderr)
+            raise
+        old = f"{dest}.old-{os.getpid()}"
+        if os.path.lexists(dest):
+            os.rename(dest, old)
+        os.rename(new, dest)
+        os.sync()
+        shutil.rmtree(old, ignore_errors=True)
+        mb = read_manifest(dest)["mb"]
+        drop = ", ".join(f"{k} {(v + (1 << 19)) >> 20} MB" for k, v in du_top(root, p.keep)[:6])
+        print(f"bs1-tools: {mb} MB kept of {(whole + (1 << 19)) >> 20} MB (dropped most: {drop}); "
+              f"bash {bash}, Python {py}; {len(p.base)} base libraries; {int(time.monotonic() - t0)} s")
+        for rel, w in p.dropped:
+            if "lib-dynload" in rel and w != "a test module":
+                print(f"bs1-tools: dropped {rel}: {w}")
+        print(f"TOOLS_MB={mb}")
+        return 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        for x in os.listdir(parent):
+            if x.startswith(f"{name}.new-{os.getpid()}"):
+                shutil.rmtree(os.path.join(parent, x), ignore_errors=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="bs1-tools", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("ensure")
+    g = e.add_mutually_exclusive_group()
+    g.add_argument("--rebuild", action="store_true")
+    g.add_argument("--from-tar", action="store_true")
+    e.add_argument("dest")
+    sub.add_parser("plan").add_argument("root")
+    sub.add_parser("verify").add_argument("dir")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "plan":
+            p = Planner(a.root).plan()
+            kept = sum(os.path.getsize(os.path.join(p.root, r)) for r, (k, _) in p.keep.items() if k == "f")
+            for r in sorted(p.keep):
+                print(f"keep {r}")
+            for p_ in sorted(p.base):
+                print(f"base {p_}")
+            for r, w in p.dropped:
+                print(f"drop {r}: {w}")
+            print(f"KEPT_MB={(kept + (1 << 20) - 1) >> 20}")
+            return 0
+        if os.uname().sysname != "FreeBSD" or os.geteuid() != 0:
+            raise Trouble("ensure and verify run as root on FreeBSD")
+        if a.cmd == "verify":
+            bash, py = verify(os.path.abspath(a.dir))
+            print(f"bash {bash}, Python {py}")
+            return 0
+        return ensure(a.dest, a.rebuild, a.from_tar)
+    except Trouble as e:
+        print(f"bs1-tools: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -408,8 +408,9 @@ class MountRefs(unittest.TestCase):
             "40 22 0:50 /@ /srv rw shared:5 - btrfs /dev/sdb rw\n"
             "41 30 0:50 /@/a\\040b /mnt/bko-ram/x rw shared:5 - btrfs /dev/sdb rw\n")
         refs = H.mount_refs(p)
-        self.assertIn("/bkoscratch/backshot2/sources/pop24/preps/p-1/backup/repo", refs)
-        self.assertIn("/srv/a b", refs)
+        # (real paths, as mount_refs gives them: on Bigfoot /bkoscratch is a link to ~/bko-arm64/scratch)
+        self.assertIn(os.path.realpath("/bkoscratch/backshot2/sources/pop24/preps/p-1/backup/repo"), refs)
+        self.assertIn(os.path.realpath("/srv/a b"), refs)
         self.assertNotIn("/", refs)
         self.assertEqual(H.mount_refs(f"{self.t}/none"), set())
 

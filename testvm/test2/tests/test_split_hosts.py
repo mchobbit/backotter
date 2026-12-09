@@ -724,6 +724,114 @@ class RamSizeClass(unittest.TestCase):
         self.assertEqual(s.count('"$HERE/ram-size.sh" --host "$H"'), 3)
 
 
+# --- ram-size.sh: overruns and peaks_since (OtterGrind1 20261208 c1-holt-oi-ram) -------------
+# oi2610-bios was sized 5 from three pre-FO3 passes (4.2 GiB) and stopped over it in rebuild
+# on 12-05 (Czerny) and 12-08 (Chopin), oi2610+img 7 on 12-07 and 12-08: the table's rows
+# (11, 17) had the FO3 figures, but two passes replace a row and an overrun counted for nothing.
+
+PK_HDR = ("end_utc\thost\tdriver\trun\tgv\tphases\tseeded\trc\tresult\tmode\treserved_gib\tpeak_disk_kib"
+             "\tpeak_anon_kib\twall_s\n")
+PK_GIB = 1048576   # KiB
+
+
+def pkrow(end, gv, rc, result, reserved, disk_gib, mode="ram", anon_kib=3 * PK_GIB):
+    return (f"{end}\tchopin\tht1-bsd.sh\tr\t{gv}\tsource,backup,rebuild,verify\t0\t{rc}\t{result}\t{mode}"
+            f"\t{reserved}\t{int(disk_gib * PK_GIB)}\t{anon_kib}\t500\n")
+
+
+PK_TSV = ("guest\tvariant\thost\tleft_bytes\tproposed_D_GiB\tproposed_MEM_GiB\tsource\tpeaks_since\n"
+        "g1\t-\tchopin\t0\t11\t4\tx\n"
+        "g2\t-\tchopin\t0\t3\t4\tx\n"
+        "g3\t-\tchopin\t0\t11\t4\tx\t2026-12-03T10:33:50Z\n"
+        "g3\t-\tcinqcent\t0\t9\t4\tx\n")
+PK_OLD = [pkrow(f"2026-11-2{i}T10:00:00Z", "g1", 0, "PASS", 5, 4) for i in range(7, 10)]   # 4 GiB: D 5
+
+
+class RamSizePeaks(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.t = os.path.join(self.d, "t.tsv")
+        with open(self.t, "w") as f:
+            f.write(PK_TSV)
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def size(self, rows, *names, table=None, host="chopin"):
+        p = os.path.join(self.d, "peaks.tsv")
+        with open(p, "w") as f:
+            f.write(PK_HDR + "".join(rows))
+        e = dict(os.environ)
+        e[H.ENV] = FARM_HOSTS
+        r = subprocess.run(["bash", RAM_SIZE, "--table", table or self.t, "--peaks", p, "--host", host, *names],
+                           capture_output=True, text=True, env=e, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {x.split()[0]: " ".join(x.split()[1:]) for x in r.stdout.splitlines()}
+
+    def test_passes_replace_the_row(self):
+        self.assertEqual(self.size(PK_OLD, "g1"), {"g1": "5 3.6 peaks:3"})
+
+    def test_an_overrun_voids_the_passes_before_it(self):
+        ov = pkrow("2026-12-08T06:51:32Z", "g1", 143, "FAIL", 5, 6.4)
+        self.assertEqual(self.size(PK_OLD + [ov], "g1"), {"g1": "11 4 table+overrun"})   # the table's 11 > 8
+        ov2 = pkrow("2026-12-08T06:51:32Z", "g2", 143, "FAIL", 5, 6.4)
+        old2 = [r.replace("\tg1\t", "\tg2\t") for r in PK_OLD]
+        self.assertEqual(self.size(old2 + [ov2], "g2"), {"g2": "8 4 table+overrun"})   # 1.1 x 6.4 + 0.25
+
+    def test_passes_after_an_overrun_size_it_again(self):
+        ov = pkrow("2026-12-08T06:51:32Z", "g1", 143, "FAIL", 5, 6.4)
+        new = [pkrow(f"2026-12-0{i}T10:00:00Z", "g1", 0, "PASS", 11, 9) for i in (8, 9)]   # D up(10.15)
+        self.assertEqual(self.size(PK_OLD + [ov] + new, "g1"), {"g1": "11 3.6 peaks:2"})
+        self.assertEqual(self.size(PK_OLD + [ov] + new[:1], "g1"), {"g1": "11 4 table+peaks:1+overrun"})
+
+    def test_what_is_not_an_overrun(self):
+        under = pkrow("2026-12-08T06:51:32Z", "g1", 1, "FAIL", 5, 4.5)   # failed under its reservation
+        disk = pkrow("2026-12-08T07:51:32Z", "g1", 1, "FAIL", 0, 9, mode="disk")   # no RAM-disk reservation
+        self.assertEqual(self.size(PK_OLD + [under, disk], "g1"), {"g1": "5 3.6 peaks:3"})
+
+    def test_a_variant_overrun(self):
+        old = [r.replace("\tg2\t", "\tg2-img\t") for r in (x.replace("\tg1\t", "\tg2\t") for x in PK_OLD)]
+        ov = pkrow("2026-12-08T11:07:45Z", "g2-img", 143, "FAIL", 7, 8.8)
+        got = self.size(old + [ov], "g2+img", "g2")
+        self.assertEqual(got, {"g2+img": "10 4 table+overrun", "g2": "3 4 table"})
+
+    def test_peaks_since_drops_the_older_runs(self):
+        old = [r.replace("\tg1\t", "\tg3\t") for r in PK_OLD]
+        oldimg = [r.replace("\tg1\t", "\tg3-img\t") for r in PK_OLD]
+        # every host's: the since of any row of the name, a variant its guest's
+        self.assertEqual(self.size(old + oldimg, "g3", "g3+img"), {"g3": "11 4 table", "g3+img": "11 4 table"})
+        self.assertEqual(self.size(old, "g3", host="cinqcent"), {"g3": "9 4 table"})
+        new = [pkrow(f"2026-12-0{i}T10:00:00Z", "g3", 0, "PASS", 11, 9) for i in (4, 5)]
+        self.assertEqual(self.size(old + new, "g3"), {"g3": "11 3.6 peaks:2"})
+
+    def test_oi2610_on_its_stale_passes(self):
+        real = os.path.join(TESTVM, "holttest1d", "ram-sizes.tsv")
+        bios = [r.replace("\tg1\t", "\toi2610-bios\t") for r in PK_OLD]
+        img = [r.replace("\tg1\t", "\toi2610-img\t") for r in PK_OLD]
+        got = self.size(bios + img, "oi2610-bios", "oi2610+img", table=real)
+        self.assertEqual({k: v.split()[0] for k, v in got.items()}, {"oi2610-bios": "11", "oi2610+img": "17"})
+
+    def test_a_passing_overrun_counts_like_a_failed_one(self):
+        # a PASS over its reservation is a whole pass: D 1.10 x its peak + 0.25, alone or with others
+        old = [r.replace("\tg1\t", "\tg2\t") for r in PK_OLD]
+        ov = pkrow("2026-12-08T17:32:19Z", "g2", 0, "PASS", 5, 5.6)
+        self.assertEqual(self.size(old + [ov], "g2"), {"g2": "7 3.6 peaks:3"})
+        self.assertEqual(self.size([ov], "g2"), {"g2": "7 4 table+peaks:1"})   # M: the table's 4
+
+    def test_omnios60_off_the_hosts_that_ran_it(self):
+        # r151060.5 (g49b86255, 2026-12-06) peaks 5.6-5.8 GiB (PASS over 5 on cinqcent, chopin,
+        # copland); a host with no newer pass sizes it from the table, not its 4.5 GiB passes
+        real = os.path.join(TESTVM, "holttest1d", "ram-sizes.tsv")
+        old = [pkrow(f"2026-12-0{i}T07:30:22Z", "omnios60", 0, "PASS", 6, 4.5) for i in (3, 4)]
+        for rows in ([], old):
+            got = self.size(rows, "omnios60", "omnios60+img", table=real, host="cage")
+            self.assertEqual({k: v.split()[0] for k, v in got.items()}, {"omnios60": "7", "omnios60+img": "7"})
+
+    def test_illumos_floor(self):
+        tiny = [pkrow(f"2026-12-0{i}T10:00:00Z", "oi9", 0, "PASS", 3, 0.5) for i in (4, 5)]
+        self.assertEqual(self.size(tiny, "oi9")["oi9"].split()[0], "3")   # oi* is illumos, as ht1.sh says
+
+
 # --- drive.py: ssh by ip, the temperature (P24) --------------------------------------------
 
 FAKE_SSH = """#!/bin/sh

@@ -36,7 +36,9 @@ docs/design/vanillaos.md) boots its restored other root the same way, its
 master grub.cfg entry picked on GRUB's serial menu by console-keys.py (as
 ht1.sh's GRUB_PICK: that grub.cfg reads `set default=N` literally), then its
 default again; skipped when the baseline's other root is empty (a fresh
-install never upgraded).
+install never upgraded).  A SteamOS guest (steamos3: docs/design/steamos.md)
+boots its restored other slot by its own holo-reboot --reboot-other, then
+its default by a second one, each checked by "bs1-verify --boot".
 
 A LUKS guest's passphrase (the first of GUEST_DIR's luks-keyfile,
 console-passphrase, luks-passphrase and zfs-passphrase, without a final
@@ -126,6 +128,9 @@ SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
 # and halt, which powers off.
 REBOOT = "if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi"
 POWEROFF = "if command -v poweroff >/dev/null; then poweroff; else halt; fi"
+# SteamOS: the other slot's boot, by its own tool (holo-reboot on 3.9,
+# steamos-reboot on 3.8), which marks the conf and reboots.
+STEAMOS_OTHER = 'r=$(command -v holo-reboot || command -v steamos-reboot) && "$r" --reboot-other'
 # A file whose access time the backup must keep (rustic-bko's --set-atime yes,
 # with --as-path): written before bs1-backup, found in the snapshot after.
 PROBE, PROBE_ATIME = "var/tmp/bs1-atime-probe", "2001-02-03 04:05:06"     # UTC
@@ -522,13 +527,13 @@ class Ssh:
         print(out[-6000:], flush=True)
         return rc, out
 
-    def reboot(self, proc, timeout=420):
-        """Reboots the guest and waits for its next boot: a new boot ID, since
-        sshd answers for a while after `systemctl reboot`."""
+    def reboot(self, proc, timeout=420, command=REBOOT):
+        """Reboots the guest (by COMMAND) and waits for its next boot: a new
+        boot ID, since sshd answers for a while after `systemctl reboot`."""
         rc, old = self.run("cat /proc/sys/kernel/random/boot_id", 30)
         if rc != 0:
             return False
-        self.run(REBOOT, 30)
+        self.run(command, 30)
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if proc.poll() is not None:
@@ -571,6 +576,26 @@ def rollback_boots(root, vm, run, restores, host_key_is_pinned):
         return False
     rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS")
     check(rc == 0 and "BOOT: default: PASS" in out, "bs1-verify --boot: then the default is the source's again")
+    return True
+
+
+def steamos_boots(root, vm, run, restores):
+    """The restored SteamOS system's other slot booted once, by its own
+    holo-reboot --reboot-other (steamos-reboot on 3.8), then its default
+    again by a second one (the flag is sticky: docs/design/steamos.md,
+    "Both slots bootable after a restore"), each checked by bs1-verify
+    --boot against the baseline's slots.txt.  False if the guest stopped
+    answering."""
+    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    for which, said in (("other", "the restored other slot"), ("default", "then the restored default slot")):
+        root.run("umount /mnt/bs1-backup", 60)
+        up = root.reboot(vm.proc, command=STEAMOS_OTHER)
+        check(up, f"{said} boots by reboot-other and answers")
+        if not up:
+            return False
+        rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}"
+                            + (f"; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS" if which == "default" else ""))
+        check(rc == 0 and f"BOOT: {which}: PASS" in out, f"bs1-verify --boot: {said} is the source's")
     return True
 
 
@@ -810,7 +835,7 @@ def main():
     with open(conf, "w") as f:
         f.write(f"SOURCE_HOST={host}\nINTERNAL_SERIAL={SERIAL}\nBACKUP_LABEL={LABEL}\n")
     scp = ["scp", "-q", *SSH, "-i", key, "-P", str(a.port)]
-    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "adopt", "luks", "unlock-key", "list", "efi")]
+    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "adopt", "luks", "unlock-key", "list", "efi")]
     names.append(os.path.join(HERE, "..", "..", "ostree_paths.py"))      # bs1-manifest's and bs1-ostree's
     subprocess.run([*scp, *names, conf, f"root@127.0.0.1:/mnt/bs1-backup/backshot1/"], check=True)
     subprocess.run([*scp, f"{a.tools}/bko-holt", f"{a.tools}/rustic-bko", "root@127.0.0.1:/mnt/bs1-backup/backshot1/bin/"], check=True)
@@ -923,6 +948,8 @@ def main():
     ostree = "ostree-booted" in ostree
     _, abroot = root.run("test -e /usr/share/abroot/abroot.json && echo abroot-system", 30)
     abroot = "abroot-system" in abroot
+    _, steamos = root.run("grep -qx ID=steamos /etc/os-release && echo steamos-system", 30)
+    steamos = "steamos-system" in steamos
     # Not on a /var/tmp in RAM, which isn't in the backup.
     # By its real directory: PCLinuxOS's /var/tmp is a link to /tmp, on /.
     rc, out = root.run(f"d=$(readlink -f /{os.path.dirname(PROBE)}) && p=$d/{os.path.basename(PROBE)} && findmnt -no FSTYPE --target $d | grep -qvx tmpfs && "
@@ -1099,6 +1126,8 @@ def main():
                 up = rollback_boots(root, vm, run, restores, host_key_is_pinned)
             if rc == 0 and abroot and attempt == a.restores:
                 vm, up = abroot_boots(vm, [internal_disk(internal, a.bios or by_firmware), usb_drive], run, restores, typed_restore)
+            if rc == 0 and steamos and attempt == a.restores:
+                up = steamos_boots(root, vm, run, restores)
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")

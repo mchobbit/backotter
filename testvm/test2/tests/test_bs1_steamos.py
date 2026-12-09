@@ -1,0 +1,812 @@
+"""SteamOS 3 S9: BackShot1 on SteamOS's A/B slots (docs/design/steamos.md)
+on a fake dump: bs1-steamos's preflight refusals, its record of the two
+slots and its boot check; bs1-manifest's STEAMOS rules (strict rootfs, the
+/etc upper as etc/, home's offload, steamcl and GRUB held without regard to
+case, the boot records' keys); bs1-common's eight-path tree from
+backup_sources' by-partlabel mount hints; bs1-adopt's image-system guard and
+keep list; the wiring in bs1-backup, bs1-verify and bs1-qemu.py.
+No VM, no root, no SteamOS: fake findmnt, lsblk, mount and systemctl."""
+
+import base64
+import contextlib
+import functools
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+if os.geteuid() == 0:
+    # These run BackShot1's scripts against fakes.  As root, on a real
+    # machine, one slip reaches its disks, its firmware or its reboot
+    # (test_bs1_abroot.py's note, 2026-11-22).
+    raise unittest.SkipTest("BackShot1's tests don't run as root")
+
+TESTS = Path(__file__).resolve().parent
+TESTVM = TESTS.parent.parent
+REALWORLD = TESTVM / "realworld"
+BS1 = REALWORLD / "backshot1"
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+S = load("bs1_steamos_under_test", BS1 / "bs1-steamos")
+M = load("bs1_manifest_steamos_under_test", BS1 / "bs1-manifest")
+
+NUM = {"esp": 1, "efi-A": 2, "efi-B": 3, "rootfs-A": 4, "rootfs-B": 5, "var-A": 6, "var-B": 7, "home": 8}
+FSTYPE = {"esp": "vfat", "efi-A": "vfat", "efi-B": "vfat", "rootfs-A": "btrfs", "rootfs-B": "btrfs",
+          "var-A": "ext4", "var-B": "ext4", "home": "ext4"}
+HINTED = ("/var/mnt", "/var/mnt/efi", "/var/mnt/var")
+
+
+def at(slf):
+    oth = "A" if slf == "B" else "B"
+    return {"esp": "/esp", "home": "/home", f"rootfs-{slf}": "/", f"var-{slf}": "/var", f"efi-{slf}": "/efi",
+            f"rootfs-{oth}": "/var/mnt", f"var-{oth}": "/var/mnt/var", f"efi-{oth}": "/var/mnt/efi"}
+
+
+def layout(slf="B"):
+    """A dump of a SteamOS disk, booted from SLF, as holt/src/steamos.rs
+    writes boot.steamos and the eight backup_sources."""
+    oth = "A" if slf == "B" else "B"
+    paths = at(slf)
+    roles, sources = [], []
+    for lab, n in NUM.items():
+        dev = f"/dev/nvme0n1p{n}"
+        path = paths[lab]
+        mounted = path if path not in HINTED else None
+        roles.append({"partlabel": lab, "device": dev, "partuuid": f"0000000{n}-AAAA-4BBB-8CCC-DDDDDDDDDDD{n}",
+                      "type": "x", "fstype": FSTYPE[lab], "uuid": f"uuid-{lab}", "label": lab, "mounted_at": mounted})
+        hint = {"device": f"/dev/disk/by-partlabel/{lab}", "fstype": FSTYPE[lab], "options": "ro,nodev,nosuid,noexec",
+                "command": ["bko-holt", "ro-mount", f"/dev/disk/by-partlabel/{lab}", path] if FSTYPE[lab] != "vfat" else None}
+        sources.append({"path": path, "subvol": "/" if FSTYPE[lab] == "btrfs" else None, "from": mounted, "device": dev,
+                        "fstype": FSTYPE[lab], "source": dev, "mount": None if mounted else hint, "note": "x"})
+    sources.sort(key=lambda s: s["path"])
+    slots = [{"slot": x, "booted": x == slf, "read": {"efi": True, "rootfs": True, "var": True}, "ro": True,
+              "roothash": False, "dirlock": False, "rootfs_rw_marker": False} for x in S.SLOTS]
+    return {"boot": {"steamos": {
+        "self": slf, "other": oth, "roles": roles, "missing_roles": [], "other_partitions": [],
+        "esp": {"selected": slf, "selected_fallback": False, "boot_other": None, "factory_reset": False, "factory_reset_files": []},
+        "slots": slots,
+        "pending": {"reboot_for_update": False, "sync_trigger": False, "sync_trigger_slot": None, "rauc_active": False, "atomupd_active": False},
+        "mounts_skipped": False, "warnings": [], "warning_codes": []}},
+        "storage": {"backup_sources": sources}}
+
+
+def put(root, rel, content=""):
+    p = Path(root) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        p.write_bytes(content)
+    else:
+        p.write_text(content)
+    return p
+
+
+CONF = "boot-requested-at: {req}\nboot-other: {other}\nboot-attempts: {att}\nboot-count: 7\nimage-invalid: 0\ntitle: SteamOS-{x}\ncomment: x\n"
+
+
+def steamos_tree(root, slf="B"):
+    """BackShot1's tree of a SteamOS disk booted from SLF: that slot at /,
+    var, efi; the other at var/mnt, var/mnt/var, var/mnt/efi; esp; home."""
+    oth = "A" if slf == "B" else "B"
+    builds = {"A": ("20260707.10", "3.8.14", "steamdeck-oobe"), "B": ("20261023.100", "3.9.5", "steamdeck")}
+    for x, top in ((slf, ""), (oth, "var/mnt/")):
+        b, v, w = builds[x]
+        put(root, f"{top}usr/lib/steamos-atomupd/client.conf", "[Server]\n")
+        put(root, f"{top}etc/steamos-atomupd/manifest.json", json.dumps({"buildid": b, "version": v, "variant": w}))
+        put(root, f"{top}usr/bin/bash", f"bash {x}")
+        put(root, f"{top}etc/hostname", "steamdeck\n")
+        put(root, f"{top}var/lib/overlays/etc/upper/bko-slot", x.lower() + "\n")
+        put(root, f"{top}var/lib/overlays/etc/upper/hostname", "thinkpad\n")
+        put(root, f"{top}var/lib/systemd/random-seed", "seed")
+        put(root, f"{top}efi/EFI/steamos/grub.cfg", f"grub.cfg {x}")
+        put(root, f"{top}efi/EFI/steamos/grubx64.efi", f"grub {x}")
+        for p in ("self", "other", "A", "B"):
+            put(root, f"{top}efi/SteamOS/partsets/{p}", f"partset {p} of {x}")
+    # The other slot's var is at var/mnt/var: its upper and seed there.
+    put(root, "var/mnt/var/lib/overlays/etc/upper/bko-slot", oth.lower() + "\n")
+    put(root, "var/mnt/var/lib/systemd/random-seed", "seed")
+    # The ESP, named as vfat has them (the system image's upper case).
+    put(root, "esp/EFI/steamos/steamcl.efi", "steamcl")
+    put(root, "esp/EFI/BOOT/BOOTX64.EFI", "steamcl")
+    put(root, "esp/EFI/steamos/steamcl-version", "20251023.1\n")
+    put(root, "esp/SteamOS/conf/A.conf", CONF.format(req=20261201000000 if slf == "A" else 20261101000000, other=0, att=0, x="A"))
+    put(root, "esp/SteamOS/conf/B.conf", CONF.format(req=20261201000000 if slf == "B" else 20261101000000, other=0, att=0, x="B"))
+    put(root, "home/deck/.bashrc", "# deck\n")
+    put(root, "home/.steamos/offload/var/log/journal/x.journal", "j")
+    put(root, "home/.steamos/offload/root/.bash_history", "ls\n")
+
+
+class TestPreflight(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        (self.t / "var" / "mnt").mkdir(parents=True)
+        self.d = layout()
+        self.s = self.d["boot"]["steamos"]
+        self.live = {"readonly": "enabled\n"}
+
+    def problems(self):
+        return S.preflight(self.d, root=str(self.t), live=self.live)
+
+    def one(self, text):
+        p = self.problems()
+        self.assertTrue(any(text in x for x in p), p)
+
+    def test_clean(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_not_steamos(self):
+        del self.d["boot"]["steamos"]
+        self.assertEqual(len(self.problems()), 1)
+        self.one("no boot.steamos")
+
+    def test_missing_roles(self):
+        self.s["missing_roles"] = ["home"]
+        self.one("no partition named home")
+
+    def test_booted_slot_unknown(self):
+        self.s["self"] = None
+        self.one("couldn't tell the booted slot")
+
+    def test_rootfs_b_empty(self):
+        # Valve's system image before its first update.
+        for r in self.s["roles"]:
+            if r["partlabel"] == "rootfs-B":
+                r["uuid"] = None
+        self.one("rootfs-B holds no filesystem")
+
+    def test_equal_fsids(self):
+        for r in self.s["roles"]:
+            if r["partlabel"].startswith("rootfs-"):
+                r["uuid"] = "59e52dc5-2947-408c-b57b-1428a5f4b2e6"
+        self.one("both rootfs have the fsid 59e52dc5")
+
+    def test_mounts_skipped(self):
+        self.s["mounts_skipped"] = True
+        self.one("didn't read the other slot")
+
+    def test_pending_update(self):
+        self.s["pending"]["reboot_for_update"] = True
+        self.one("waits for its reboot")
+
+    def test_pending_update_seen_live(self):
+        # Written after the dump: the file itself counts too.
+        put(self.t, S.REBOOT_FOR_UPDATE, "20261023.100")
+        self.one("waits for its reboot")
+        put(self.t, S.SYNC_TRIGGER, "B")
+        self.one("sync this slot's /etc")
+
+    def test_updaters_active(self):
+        self.s["pending"]["rauc_active"] = True
+        self.s["pending"]["atomupd_active"] = True
+        p = self.problems()
+        self.assertTrue(any("rauc.service was active" in x for x in p), p)
+        self.assertTrue(any("atomupd.service was active" in x for x in p), p)
+
+    def test_esp_unread(self):
+        self.s["esp"] = None
+        self.one("couldn't read the ESP")
+
+    def test_factory_reset(self):
+        self.s["esp"]["factory_reset"] = True
+        self.s["esp"]["factory_reset_files"] = ["efi/steamos/factory-reset/all.cfg"]
+        self.one("a factory reset is requested (efi/steamos/factory-reset/all.cfg")
+
+    def test_other_slot_selected(self):
+        self.s["esp"]["selected"] = "A"
+        self.one("steamcl boots slot A next, not the running B")
+
+    def test_verity(self):
+        self.s["other_partitions"] = ["verity-A", "verity-B"]
+        self.one("dm-verity partitions (verity-A, verity-B)")
+
+    def test_slot_records(self):
+        a, b = self.s["slots"]
+        a["read"]["var"] = False
+        b["roothash"] = True
+        a["dirlock"] = True
+        b["ro"] = False
+        p = self.problems()
+        for text in ("couldn't read slot A's var", "slot B's efi has SteamOS/roothash", "slot A's var has dirlock",
+                     "slot B's rootfs top level isn't read-only"):
+            self.assertTrue(any(text in x for x in p), (text, p))
+        b["rootfs_rw_marker"] = True
+        self.one("slot B's rootfs is writable (holo-readonly disable's .ROOTFS_RW)")
+
+    def test_slot_missing(self):
+        self.s["slots"] = self.s["slots"][:1]
+        self.one("no record of slot B")
+
+    def test_readonly_status(self):
+        self.live = {"readonly": None}
+        self.one("neither holo-readonly nor steamos-readonly answered")
+        self.live = {"readonly": "disabled\n"}
+        self.one("the rootfs isn't read-only (holo-readonly status: disabled)")
+
+    def test_backup_sources(self):
+        src = self.d["storage"]["backup_sources"]
+        self.d["storage"]["backup_sources"] = [s for s in src if s["path"] != "/var/mnt/efi"]
+        self.one("lacks /var/mnt/efi")
+
+    def test_hint_missing(self):
+        for s in self.d["storage"]["backup_sources"]:
+            if s["path"] == "/var/mnt/var":
+                s["mount"] = None
+        self.one("/var/mnt/var isn't mounted and has no mount hint")
+
+    def test_mount_point_missing(self):
+        # /var/mnt must be there (tmpfiles makes it); /var/mnt/var and
+        # /var/mnt/efi are in the other rootfs, mounted first.
+        (self.t / "var" / "mnt").rmdir()
+        p = self.problems()
+        self.assertEqual([x for x in p if "isn't a directory" in x],
+                         ["/var/mnt isn't a directory on this system, so /dev/disk/by-partlabel/rootfs-A can't be mounted there in the tree"])
+
+    def main(self, d, live):
+        path = self.t / "layout.json"
+        path.write_text(json.dumps(d))
+        buf = io.StringIO()
+        # Its live files read under this test's root, not this machine's /.
+        pre = functools.partial(S.preflight, root=str(self.t))
+        with mock.patch.object(S, "observe_preflight", lambda: live), mock.patch.object(S, "preflight", pre), contextlib.redirect_stdout(buf):
+            rc = S.main(["preflight", str(path)])
+        return rc, buf.getvalue()
+
+    def test_main_exit_codes(self):
+        rc, out = self.main(self.d, {"readonly": "enabled"})
+        self.assertEqual((rc, out), (0, ""))
+        self.s["esp"]["selected"] = "A"
+        rc, out = self.main(self.d, {"readonly": "enabled"})
+        self.assertEqual(rc, 1)
+        self.assertIn("steamcl boots slot A next", out)
+        # A crash is a refusal of its own.
+        self.s["roles"] = 5
+        rc, out = self.main(self.d, {"readonly": "enabled"})
+        self.assertEqual(rc, 2)
+        self.assertIn("couldn't tell", out)
+
+
+class TestRecord(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.tree = self.t / "tree"
+        steamos_tree(self.tree)
+        self.lines = S.record(layout(), str(self.tree), cmdline="BOOT_IMAGE=/boot/vmlinuz-linux-neptune-72 rw",
+                              live={"this-image": "B", "selected-image": "B"})
+        self.keyed = {}
+        for ln in self.lines:
+            k, _, v = ln.partition(" ")
+            self.keyed.setdefault(k, []).append(v)
+
+    def test_slots_and_choice(self):
+        self.assertEqual(self.lines[:5], ["self B", "other A", "selected B", "this-image B", "selected-image B"])
+
+    def test_parts(self):
+        self.assertEqual(len(self.keyed["part"]), 8)
+        self.assertIn("rootfs-B partuuid=00000005-aaaa-4bbb-8ccc-ddddddddddd5 uuid=uuid-rootfs-B fstype=btrfs label=rootfs-B", self.keyed["part"])
+
+    def test_builds_marks_ro(self):
+        self.assertEqual(self.keyed["build"], ["A buildid=20260707.10 version=3.8.14 variant=steamdeck-oobe",
+                                               "B buildid=20261023.100 version=3.9.5 variant=steamdeck"])
+        self.assertEqual(self.keyed["bko-slot"], ["A a", "B b"])
+        self.assertEqual(self.keyed["ro"], ["A true", "B true"])
+
+    def test_files_by_their_bytes(self):
+        import hashlib
+        h = lambda s: hashlib.sha256(s.encode()).hexdigest()       # noqa: E731
+        self.assertIn(f"A grub.cfg {h('grub.cfg A')}", self.keyed["efi"])
+        self.assertIn(f"B grubx64.efi {h('grub B')}", self.keyed["efi"])
+        self.assertIn(f"A self {h('partset self of A')}", self.keyed["partsets"])
+        self.assertEqual(len(self.keyed["partsets"]), 8)
+        # The ESP in upper case, as the system image names it.
+        self.assertEqual(self.keyed["esp"], [f"steamcl.efi {h('steamcl')}", f"bootx64.efi {h('steamcl')}",
+                                             f"steamcl-version {h('20251023.1' + chr(10))}"])
+
+    def test_confs_and_cmdline(self):
+        self.assertIn("A boot-attempts 0", self.keyed["conf"])
+        self.assertIn("B title SteamOS-B", self.keyed["conf"])
+        self.assertEqual(self.keyed["cmdline"], ["BOOT_IMAGE=/boot/vmlinuz-linux-neptune-72 rw"])
+
+    def test_missing_files(self):
+        shutil.rmtree(self.tree / "var/mnt/efi")
+        lines = S.record(layout(), str(self.tree), cmdline="x", live={})
+        self.assertIn("partsets A - -", lines)
+        self.assertIn("efi A grub.cfg -", lines)
+        self.assertIn("this-image -", lines)
+
+    def test_not_steamos(self):
+        with self.assertRaises(ValueError):
+            S.record({"boot": {}}, str(self.tree), cmdline="x", live={})
+
+    def test_state(self):
+        self.assertEqual(S.state(str(self.tree), live={"this-image": "B", "selected-image": "B"}), [
+            "this-image B", "selected-image B",
+            "conf A boot-requested-at=20261101000000 boot-other=0 image-invalid=0",
+            "conf B boot-requested-at=20261201000000 boot-other=0 image-invalid=0",
+            "reboot_for_update no", "holo-booted-slot-sync-trigger no"])
+        put(self.tree, S.REBOOT_FOR_UPDATE, "x")
+        self.assertIn("reboot_for_update yes", S.state(str(self.tree), live={}))
+
+
+class TestBootCheck(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        tree = self.t / "tree"
+        steamos_tree(tree)
+        self.tree = tree
+        self.base = self.t / "slots.txt"
+        self.base.write_text("\n".join(S.record(layout(), str(tree), cmdline="quiet B", live={"this-image": "B", "selected-image": "B"})) + "\n")
+
+    def now(self, slot="B", **kw):
+        import hashlib
+        h = lambda s: hashlib.sha256(s.encode()).hexdigest()       # noqa: E731
+        n = NUM[f"rootfs-{slot}"]
+        d = {"slot": slot, "partuuid": f"0000000{n}-aaaa-4bbb-8ccc-ddddddddddd{n}", "this-image": slot,
+             "buildid": {"A": "20260707.10", "B": "20261023.100"}[slot], "bko_slot": slot.lower(), "ro": "true",
+             "cmdline": "quiet B", "boot_unit": ("holo-boot.service", "active", "success"), "boot_attempts": "0",
+             "efi": {"grub.cfg": h(f"grub.cfg {slot}"), "grubx64.efi": h(f"grub {slot}")},
+             "partsets": {p: h(f"partset {p} of {slot}") for p in ("self", "other", "A", "B")},
+             "esp": {"steamcl.efi": h("steamcl"), "bootx64.efi": h("steamcl"), "steamcl-version": h("20251023.1\n")}}
+        d.update(kw)
+        return d
+
+    def check(self, **kw):
+        return S.boot_check(str(self.base), self.now(**kw))
+
+    def test_default(self):
+        kind, slot, lines, ok = self.check()
+        self.assertEqual((kind, slot, ok), ("default", "B", True), lines)
+
+    def test_other(self):
+        # Its own command line (its own grub.cfg): not compared.
+        kind, slot, lines, ok = self.check(slot="A", cmdline="quiet A")
+        self.assertEqual((kind, slot, ok), ("other", "A", True), lines)
+
+    def test_unknown(self):
+        n = self.now()
+        n["slot"] = None
+        kind, slot, lines, ok = S.boot_check(str(self.base), n)
+        self.assertEqual((kind, slot, ok), ("unknown", "-", False))
+
+    def failed(self, **kw):
+        kind, slot, lines, ok = self.check(**kw)
+        self.assertFalse(ok)
+        return [x for x in lines if x.startswith("  FAIL")]
+
+    def test_each_check(self):
+        for kw, text in ((dict(partuuid="ffffffff-0000-0000-0000-000000000000"), "PARTUUID"),
+                         (dict(buildid="20261111.1"), "its build"),
+                         (dict(bko_slot="a"), "/etc/bko-slot"),
+                         (dict(ro="false"), "read-only"),
+                         (dict(boot_unit=("holo-boot.service", "failed", "exit-code")), "marked good"),
+                         (dict(boot_unit=(None, None, None)), "marked good"),
+                         (dict(boot_attempts="1"), "boot-attempts"),
+                         (dict(cmdline="quiet B crashkernel=256M"), "command line"),
+                         (dict(this_image=None), "this-image"),
+                         (dict(partsets={}), "partsets"),
+                         (dict(esp={}), "steamcl")):
+            if "this_image" in kw:
+                kw = {"this-image": "A"}
+            with self.subTest(kw=kw):
+                f = self.failed(**kw)
+                self.assertEqual(len(f), 1, f)
+                self.assertIn(text, f[0])
+
+    def test_grub_written(self):
+        n = self.now()
+        n["efi"]["grub.cfg"] = "0" * 64
+        kind, slot, lines, ok = S.boot_check(str(self.base), n)
+        self.assertFalse(ok)
+        self.assertTrue(any("GRUB" in x and x.startswith("  FAIL") for x in lines))
+
+    def test_main_first_line(self):
+        buf = io.StringIO()
+        with mock.patch.object(S, "observe", lambda: self.now(slot="A", cmdline="x")), contextlib.redirect_stdout(buf):
+            rc = S.main(["boot-check", str(self.base)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(buf.getvalue().splitlines()[0], "booted: the other slot A")
+
+
+class TestManifest(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        steamos_tree(self.root)
+
+    def manifest(self, name):
+        out = self.t / name
+        if hasattr(os, "listxattr"):
+            M.write(str(self.root), str(out))
+        else:
+            with mock.patch.object(M, "xattrs", lambda p: "-"):
+                M.write(str(self.root), str(out))
+        return out
+
+    def compare(self, a, b):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def touch(self, rel, content=None):
+        p = self.root / rel
+        if content is not None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def after(self, *changes):
+        a = self.manifest("a.tsv")
+        for c in changes:
+            self.touch(*c) if isinstance(c, tuple) else self.touch(c)
+        return self.compare(a, self.manifest("b.tsv"))
+
+    def unexpected(self, out):
+        return [ln for ln in out.splitlines() if re.match(r"^(missing|added|changed|xattrs): ", ln) and ", of which unexpected: " not in ln]
+
+    def test_conf_rows(self):
+        a = self.manifest("a.tsv")
+        rows = [ln for ln in a.read_text().splitlines() if ln.startswith(M.STEAMOS_CONF + "\t")]
+        self.assertEqual(len(rows), 2)
+        rel, b64 = rows[0].split("\t")[1:]
+        self.assertEqual(rel, "esp/SteamOS/conf/A.conf")
+        self.assertIn(b"boot-attempts: 0", base64.b64decode(b64))
+        self.assertEqual(set(M.read_confs(str(a))), {"esp/SteamOS/conf/A.conf", "esp/SteamOS/conf/B.conf"})
+
+    def test_unchanged(self):
+        rc, out = self.after()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SteamOS: ", out)
+
+    def test_rootfs_is_strict(self):
+        # A path every distro's lists would excuse (var/lib/*) on the other
+        # rootfs, and a binary on either: no exception.
+        for rel in ("usr/bin/bash", "var/mnt/usr/bin/bash", "var/mnt/etc/hostname"):
+            with self.subTest(rel=rel):
+                rc, out = self.after((rel, "changed"))
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+
+    def test_strict_paths(self):
+        for rel, strict in (("usr", True), ("var/mnt/usr", True), ("var/mnt", True), ("etc/hostname", True),
+                            ("var/mnt/var/lib", False), ("var/mnt/efi/EFI", False), ("var", False), ("var/lib/x", False),
+                            ("home/deck", False), ("esp/EFI", False), ("efi", False), ("varx/y", True)):
+            with self.subTest(rel=rel):
+                self.assertEqual(M.steamos_strict(rel), strict)
+
+    def test_booted_var_churn_expected(self):
+        rc, out = self.after(("var/lib/systemd/random-seed", "new"), ("home/.steamos/offload/var/log/journal/x.journal", "more"),
+                             ("var/lib/overlays/etc/upper/steamos-atomupd/remote-info.conf", "checked"))
+        self.assertEqual(rc, 0, out)
+
+    def test_other_var_only_its_boot_churn(self):
+        rc, out = self.after(("var/mnt/var/lib/systemd/random-seed", "new"))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.after(("var/mnt/var/lib/overlays/etc/upper/hostname", "other"))
+        self.assertEqual(self.unexpected(out), ["changed: var/mnt/var/lib/overlays/etc/upper/hostname"])
+
+    def test_logical(self):
+        self.assertEqual(M.steamos_logical("var/lib/overlays/etc/upper/ssh/sshd_config.d/50-bko.conf"), "etc/ssh/sshd_config.d/50-bko.conf")
+        self.assertEqual(M.steamos_logical("var/lib/overlays/etc/upper"), "etc")
+        self.assertEqual(M.steamos_logical("home/.steamos/offload/var/log/journal/x"), "var/log/journal/x")
+        self.assertEqual(M.steamos_logical("var/mnt/var/lib/overlays/etc/upper/hostname"), "var/mnt/var/lib/overlays/etc/upper/hostname")
+        self.assertEqual(M.logical("home/.steamos/offload/root/.bash_history", steamos=True), "root/.bash_history")
+        self.assertEqual(M.logical("home/.steamos/offload/root/.bash_history"), "home/.steamos/offload/root/.bash_history")
+
+    def test_held_without_regard_to_case(self):
+        pat = M.ci_pattern("esp/efi/boot/bootx64.efi")
+        import fnmatch
+        self.assertTrue(fnmatch.fnmatchcase("esp/EFI/BOOT/BOOTX64.EFI", pat))
+        self.assertFalse(fnmatch.fnmatchcase("ESP/EFI/BOOT/BOOTX64.EFI", pat))
+        self.assertTrue(fnmatch.fnmatchcase("var/mnt/efi/EFI/STEAMOS/grub.cfg", M.ci_pattern("var/mnt/efi/EFI/steamos/grub.cfg")))
+        for rel in ("esp/EFI/BOOT/BOOTX64.EFI", "efi/EFI/steamos/grub.cfg", "var/mnt/efi/SteamOS/partsets/self"):
+            with self.subTest(rel=rel):
+                rc, out = self.after((rel, "rewritten"))
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+
+    def test_boot_records(self):
+        conf = self.root / "esp/SteamOS/conf/B.conf"
+        t = conf.read_text()
+        rc, out = self.after(("esp/SteamOS/conf/B.conf", t.replace("boot-attempts: 0", "boot-attempts: 1").replace("boot-count: 7", "boot-count: 8")))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("the boot records (esp/SteamOS/conf/A.conf esp/SteamOS/conf/B.conf) may change only in", out)
+        conf.write_text(t)
+        rc, out = self.after(("esp/SteamOS/conf/B.conf", t.replace("title: SteamOS-B", "title: SteamOS-B-3.9.6")))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.unexpected(out), ["changed: esp/SteamOS/conf/B.conf"])
+
+    def test_restore_log_added(self):
+        rc, out = self.after(("home/.steamos/offload/var/log/bko-holt/load.log", "load"))
+        self.assertEqual(rc, 0, out)
+
+    def test_not_steamos(self):
+        (self.root / M.STEAMOS_SOURCE).unlink()
+        (self.root / "var/mnt" / M.STEAMOS_SOURCE).unlink()
+        a = self.manifest("a.tsv")
+        self.assertFalse(any(ln.startswith(M.STEAMOS_CONF + "\t") for ln in a.read_text().splitlines()))
+        rc, out = self.after(("usr/bin/bash", "changed"))
+        self.assertNotIn("SteamOS: ", out)
+        # Its lists only where the baseline is SteamOS's.
+        self.assertTrue(M.expected("var/mnt/var/lib/systemd/random-seed", None, steamos=True))
+        self.assertFalse(M.expected("var/mnt/var/lib/systemd/random-seed", None))
+        self.assertTrue(M.expected("var/lib/systemd/random-seed", None))
+        self.assertFalse(M.expected("var/mnt/usr/lib/x", None, steamos=True))
+
+
+def bash_functions(path, *names):
+    text = Path(path).read_text()
+    out = []
+    for n in names:
+        m = re.search(rf"^{re.escape(n)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S)
+        assert m, f"no function {n} in {path}"
+        out.append(m.group(0))
+    return "\n".join(out)
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+
+class TestCommon(unittest.TestCase):
+    """bs1-common's is_steamos, internal_mounts, check_coverage,
+    mount_hints, steamos_automounts and steamos_hold_updates on the fake
+    dump, with fake findmnt, lsblk, mount and systemctl."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.ro = self.t / "ro"
+        self.log = self.t / "mount.log"
+        # The hints' by-partlabel links, here, leading to the disk's nodes.
+        links = self.t / "by-partlabel"
+        links.mkdir()
+        d = layout()
+        for s in d["storage"]["backup_sources"]:
+            m = s.get("mount")
+            if m:
+                lab = m["device"].rsplit("/", 1)[1]
+                os.symlink(f"/dev/nvme0n1p{NUM[lab]}", links / lab)
+                m["device"] = str(links / lab)
+                if m.get("command"):
+                    m["command"][2] = m["device"]
+        self.layout = self.t / "layout.json"
+        self.layout.write_text(json.dumps(d))
+        exe(self.bin / "mount", f'#!/bin/sh\necho "$*" >>"{self.log}"\n')
+        # Mounted: the booted slot's three, the ESP and home (by name).
+        exe(self.bin / "findmnt", '#!/bin/sh\ncase "$*" in\n-rno\\ SOURCE) printf "%s\\n" /dev/nvme0n1p5 /dev/nvme0n1p7 /dev/nvme0n1p3 /dev/nvme0n1p1 /dev/nvme0n1p8 ;;\n'
+                                  '-rno\\ MAJ:MIN) printf "%s\\n" 0:40 259:7 259:3 259:1 259:8 ;;\n-vno\\ SOURCE\\ /) echo /dev/nvme0n1p5 ;;\n*) exit 1 ;;\nesac\n')
+        rows = " ".join(f'"/dev/nvme0n1p{n} /dev/nvme0n1p{n} 259:{n} {FSTYPE[lab]}"' for lab, n in NUM.items())
+        exe(self.bin / "lsblk", '#!/bin/sh\ncase "$*" in\n-no\\ PARTLABEL\\ /dev/nvme0n1p5) echo rootfs-B ;;\n'
+                                f'*) printf "%s\\n" "/dev/nvme0n1 /dev/nvme0n1 259:0" {rows} ;;\nesac\n')
+
+    def sh(self, body, on_disk="return 0", steamos="return 0", lib_names=("internal_mounts", "check_coverage", "mount_hints")):
+        lib = bash_functions(BS1 / "bs1-common", *lib_names)
+        script = (f'set -uo pipefail\nREAL_FS="ext2|ext3|ext4|xfs|btrfs|vfat"\nRO_MOUNTS="{self.ro}"\n'
+                  f'is_ostree() {{ return 1; }}\nis_abroot() {{ return 1; }}\nis_steamos() {{ {steamos}; }}\n'
+                  f'on_disk() {{ {on_disk}; }}\ndie() {{ echo "DIE: $*"; exit 1; }}\nsay() {{ echo "SAY: $*"; }}\n'
+                  f'must() {{ "$@" || die "this failed: $*"; }}\n{lib}\n{body}\n')
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"})
+
+    def test_is_steamos(self):
+        osrel = self.t / "os-release"
+        lib = bash_functions(BS1 / "bs1-common", "is_steamos").replace("/etc/os-release", str(osrel))
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}
+
+        def run():
+            return subprocess.run(["bash", "-c", f"{lib}\nis_steamos"], env=env).returncode
+
+        osrel.write_text("NAME=\"SteamOS\"\nID=steamos\nID_LIKE=arch\n")
+        self.assertEqual(run(), 0)
+        osrel.write_text("ID=arch\n")
+        self.assertEqual(run(), 1)
+        # SteamOS's ID with / on no rootfs-A/B partition: not this layout.
+        osrel.write_text("ID=steamos\n")
+        exe(self.bin / "lsblk", "#!/bin/sh\necho root\n")
+        self.assertEqual(run(), 1)
+
+    def test_eight_paths(self):
+        r = self.sh(f'internal_mounts nvme0n1 "{self.layout}"')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "/\t/\tbtrfs", "/efi\t/efi\tvfat", "/esp\t/esp\tvfat", "/home\t/home\text4", "/var\t/var\text4",
+            f"/var/mnt\t{self.ro}/var/mnt\tbtrfs", f"/var/mnt/efi\t{self.ro}/var/mnt/efi\tvfat", f"/var/mnt/var\t{self.ro}/var/mnt/var\text4"])
+
+    def test_no_layout(self):
+        r = self.sh('internal_mounts nvme0n1 ""; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout)
+        self.assertIn("ABRoot and SteamOS the tree is read from a layout", r.stderr)
+
+    def test_coverage_by_partlabel_hints(self):
+        # Without the layout, the other slot's three are unmounted: a stop.
+        r = self.sh('check_coverage nvme0n1; echo passed')
+        self.assertIn("DIE: /dev/nvme0n1p2 (vfat) isn't mounted", r.stdout)
+        # With it, its hints name by-partlabel links, which lead to them.
+        r = self.sh(f'check_coverage nvme0n1 "{self.layout}"; echo passed')
+        self.assertEqual(r.stdout.strip(), "passed", r.stdout + r.stderr)
+
+    def test_mount_hints(self):
+        hb = self.t / "hb"
+        hb.mkdir()
+        exe(hb / "bko-holt", f'#!/bin/sh\necho "bko-holt $*" >>"{self.log}"\n')
+        r = self.sh(f'BIN="{hb}"\nmount_hints nvme0n1 "{self.layout}"; echo done')
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "done", r.stdout + r.stderr)
+        links = self.t / "by-partlabel"
+        # In path order: the other rootfs first, its efi and var under it.
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"bko-holt ro-mount {links}/rootfs-A {self.ro}/var/mnt",
+            f"-t vfat -o ro,nodev,nosuid,noexec {links}/efi-A {self.ro}/var/mnt/efi",
+            f"bko-holt ro-mount {links}/var-A {self.ro}/var/mnt/var"])
+
+    def test_automounts_and_hold(self):
+        calls = self.t / "systemctl.log"
+        exe(self.bin / "systemctl", f'#!/bin/sh\necho "$*" >>"{calls}"\ncase "$1" in is-active) [ "$3" = atomupd.service ] ;; esac\n')
+        names = ("steamos_automounts", "steamos_hold_updates")
+        r = self.sh("steamos_automounts; steamos_hold_updates", lib_names=names)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "is-active -q atomupd.service", "stop atomupd.service", "is-active -q rauc.service",
+            "mask --runtime atomupd.service rauc.service"])
+        self.assertIn("SAY: stopped atomupd.service for this boot", r.stdout)
+        self.assertIn("SAY: masked atomupd.service and rauc.service for this boot", r.stdout)
+        # Elsewhere: nothing.
+        calls.unlink()
+        r = self.sh("steamos_automounts; steamos_hold_updates; echo done", steamos="return 1", lib_names=names)
+        self.assertEqual(r.stdout.strip(), "done")
+        self.assertFalse(calls.exists())
+
+    def test_updaters_and_gates(self):
+        common = (BS1 / "bs1-common").read_text()
+        self.assertRegex(common, r'(?m)^UPDATERS="[^"]*\batomupd rauc\b')
+        self.assertIn("if is_ostree || is_abroot || is_steamos; then", common)
+        self.assertIn("if is_abroot || is_steamos; then mount_hints", common)
+
+
+class TestAdopt(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.text = (BS1 / "bs1-adopt").read_text()
+
+    def run_sh(self, body, distro="steamos"):
+        lib = bash_functions(BS1 / "bs1-adopt", "image_system", "pkg_install")
+        r = subprocess.run(["bash", "-c", f"distro={distro}\n{lib}\n{body}"], capture_output=True, text=True)
+        return r
+
+    def test_image_system(self):
+        r = self.run_sh('image_system; echo "rc=$?"')
+        self.assertEqual(r.stdout.split(), ["SteamOS", "rc=0"])
+        r = self.run_sh('image_system; echo "rc=$?"', distro="arch")
+        self.assertEqual(r.stdout.split(), ["rc=1"])
+
+    def test_installs_nothing(self):
+        if os.path.exists("/run/ostree-booted"):
+            self.skipTest("an ostree machine: pkg_install's own guard comes first")
+        r = self.run_sh('pkg_install openssh-server openssh-server openssh openssh x x x x x x x x; echo "rc=$?"')
+        self.assertIn("rc=1", r.stdout)
+        self.assertIn("this SteamOS system lacks openssh", r.stderr)
+        self.assertIn("installs nothing on an image system", r.stderr)
+
+    def keep_sh(self, sshd_config):
+        lib = bash_functions(BS1 / "bs1-adopt", "steamos_keep").replace("/etc/ssh/sshd_config 2>", f"{sshd_config} 2>")
+        m = re.search(r'^STEAMOS_KEEP_LINES="[^"]*"\n', self.text, re.M)
+        self.assertIsNotNone(m)
+        keep = self.t / "atomic-update.conf.d" / "bko.conf"
+        r = subprocess.run(["bash", "-c", f'STEAMOS_KEEP="{keep}"\n{m.group(0)}{lib}\nsteamos_keep'], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return keep, r.stdout
+
+    def test_keep_list(self):
+        cfg = self.t / "sshd_config"
+        cfg.write_text("Include /etc/ssh/sshd_config.d/*.conf\n")
+        keep = self.t / "atomic-update.conf.d" / "bko.conf"
+        keep.parent.mkdir()
+        # The seed's file (steamos-bootstrap.sh): lines added, none removed.
+        keep.write_text("# seed\n/etc/hostname\n/etc/ssh/bko_authorized_keys/*\n")
+        _, out = self.keep_sh(cfg)
+        lines = keep.read_text().splitlines()
+        self.assertEqual(lines[:3], ["# seed", "/etc/hostname", "/etc/ssh/bko_authorized_keys/*"])
+        self.assertEqual(lines.count("/etc/hostname"), 1)
+        for want in ("/etc/ssh/sshd_config.d/*", "/etc/systemd/system/multi-user.target.wants/sshd.service",
+                     "/etc/systemd/system/multi-user.target.wants/avahi-daemon.service", "/etc/firewalld/zones/*"):
+            self.assertIn(want, lines)
+        self.assertNotIn("/etc/ssh/sshd_config", lines)
+        self.assertFalse(any("bko-slot" in x for x in lines))
+        self.assertIn("lines added", out)
+        _, out = self.keep_sh(cfg)
+        self.assertEqual(out.strip(), f"unchanged: {keep}")
+        # sshd_config itself only when BackShot1 wrote into it.
+        cfg.write_text("# BackShot1: root by key\nPermitRootLogin prohibit-password\n")
+        _, out = self.keep_sh(cfg)
+        self.assertIn("/etc/ssh/sshd_config", keep.read_text().splitlines())
+
+    def test_wired(self):
+        self.assertRegex(self.text, r'(?m)^if \[\[ \$distro == steamos \]\]; then\n.*\n    steamos_keep\nfi')
+
+
+class TestWiring(unittest.TestCase):
+    """bs1-backup, bs1-verify, backshot1 and bs1-qemu.py call the SteamOS
+    pieces where the spec puts them."""
+
+    def test_backup(self):
+        t = (BS1 / "bs1-backup").read_text()
+        self.assertIn("is_abroot || is_steamos || check_coverage", t)
+        self.assertRegex(t, r"is_ostree \|\| is_abroot \|\| is_steamos")
+        # Held and recorded before the dump; refused if they moved.
+        self.assertLess(t.index("steamos_hold_updates"), t.index("steamos-after.txt"))
+        self.assertIn("bs1-steamos", t)
+        self.assertIn("slots.txt", t)
+        # The automounts triggered before each coverage check on SteamOS.
+        for m in re.finditer(r"\n *steamos_automounts\n", t):
+            self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
+        self.assertEqual(len(re.findall(r"\n *steamos_automounts\n", t)), 3)
+
+    def test_verify(self):
+        t = (BS1 / "bs1-verify").read_text()
+        self.assertIn("is_ostree || is_abroot || is_steamos ||", t)
+        self.assertIn('python3 "$STEAMOS_TOOL" boot-check "$RUN/baseline/slots.txt"', t)
+        self.assertIn('python3 "$STEAMOS_TOOL" record "$tree_layout" "$TREE"', t)
+        self.assertIn("check \"NVRAM has steamcl's entry", t)
+        for key in ("self|other", "part", "build", "bko-slot", "partsets", "efi", "esp", "cmdline"):
+            self.assertIn(f"ssame '{key}'", t)
+
+    def test_dispatcher_and_qemu(self):
+        t = (BS1 / "backshot1").read_text()
+        self.assertIn("reboot-other)", t)
+        self.assertRegex(t, r"bs1-\{[^}]*\bsteamos\b")
+        q = (BS1 / "bs1-qemu.py").read_text()
+        self.assertIn('"abroot", "steamos", "adopt"', q)
+        self.assertIn("up = steamos_boots(root, vm, run, restores)", q)
+
+    def test_bootstrap_scripts(self):
+        for name in ("steamos-bootstrap.sh", "steamos-bootstrap-qemu.sh"):
+            with self.subTest(name=name):
+                p = REALWORLD / name
+                self.assertTrue(os.access(p, os.X_OK))
+                r = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+        t = (REALWORLD / "steamos-bootstrap.sh").read_text()
+        # The image and its pin, as docs/design/steamos.md has them.
+        self.assertIn("IMAGE=steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst", t)
+        self.assertIn("IMAGE_SHA256=e55d074791398954a22193013028fdf3aa00b44c87a373a1608aa6b577af81d3", t)
+        self.assertIn("efibootmgr -q -c -d \"$DEV\" -p 1 -L SteamOS -l '\\EFI\\steamos\\steamcl.efi'", t)
+        self.assertIn('echo a >"$U/bko-slot"', t)
+        keep = t[t.index("keep=("):t.index(")", t.index("keep=("))]
+        self.assertNotIn("bko-slot", keep)
+
+    def test_bootstrap_refuses(self):
+        # Not the rescue stick, or not root: it stops before anything else.
+        r = subprocess.run(["bash", str(REALWORLD / "steamos-bootstrap.sh"), "--inputs", tempfile.gettempdir(), "S7XMNF0Y787118"],
+                           capture_output=True, text=True, env={**os.environ, "PATH": "/usr/bin:/bin"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"must run as root|isn't the BackOtter rescue stick")
+        r = subprocess.run(["bash", str(REALWORLD / "steamos-bootstrap.sh"), "bad serial!"], capture_output=True, text=True)
+        self.assertIn("isn't a plain serial number", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

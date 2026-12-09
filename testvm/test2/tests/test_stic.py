@@ -1400,6 +1400,56 @@ class TestSticRunHosts(unittest.TestCase):
         res, env = self.run_with([None, {"pswpout": None, "ours": None}])
         self.assertEqual((res["stops"], res["exit"]), ([], 0))
 
+    def test_write_budget_leaves_out_ssd_scratch(self):
+        """A check whose scratch went to the SSD (stic_scratch's --reserve-ssd, the jobs.log
+        line's scratch=ssd: img-speed F9) wrote there on purpose; the write rule leaves it
+        out, as HoltTest2's does.  debian13-zfs on choubox (t2s-20261208T1133-0a63) wrote
+        33.13 GB that way and stopped the round's starts and its reruns."""
+        res, env = self.run_with([{"pswpout": 0, "ours": 33.13e9, "kept": 33.13e9, "page": 4096},
+                                  {"pswpout": 0, "ours": 33.15e9, "kept": 33.13e9, "page": 4096}])
+        self.assertEqual((res["stops"], res["exit"]), ([], 0))
+        res, env = self.run_with([{"pswpout": 0, "ours": 37.2e9, "kept": 33.0e9, "page": 4096}])
+        self.assertEqual(res["stops"], ["stop-starts: chopin: this run's jobs wrote 37.20 GB (33.00 GB of it a failed "
+                                        "run's kept state or a job's SSD scratch on /bkoscratch, not counted; 4.20 GB "
+                                        "counted), over 4 GB"])
+
+    def test_ssd_scratch_under_run_pys_stop_engine(self):
+        from t2lib import run as runmod
+        eng = runmod.StopEngine("stic", RunCtx(self.tmp).classes.get("policy"))
+        sr = stic.SticRun(RunCtx(self.tmp), Plan([]), FakeEnv({}))
+        sr.engine = eng
+        sr.setup()
+        sr.env.loads = [{"pswpout": 0, "ours": 33.13e9, "kept": 33.13e9, "page": 4096}]
+        sr.check_hosts()
+        self.assertEqual((sr.stops, eng.stops), ([], []))
+        self.assertEqual(sr.state["host_load"]["chopin"]["kept_bytes"], 33.13e9)
+
+    def test_host_load_reads_ssd_scratch_and_kept_bytes(self):
+        """Env.host_load's script on a host: this run's bytes, and the part of them on the SSD
+        scratch (scratch=ssd) or a failed run's kept state (keep=), wear.Job.kept_bytes."""
+        from t2lib import hostrun
+        log = os.path.join(self.tmp, "jobs.log")
+        run = "t2s-20261208T1133-0a63"
+        with open(log, "w") as f:
+            f.write("\t".join(["2026-12-08T11:54:01Z", "choubox", "run-p1-i2.scope", "1", "1003",
+                               "zram0=98590720,sda=33129136128", "reserve x/debian13-zfs/check.sh",
+                               f"tag=stic:{run}:debian13-zfs", "scratch=ssd"]) + "\n")
+            f.write("\t".join(["2026-12-08T11:55:01Z", "choubox", "run-p3-i4.scope", "1", "75",
+                               "sda=3000000", "reserve x/leap16/check.sh", f"tag=stic:{run}:leap16",
+                               "scratch=ram", "keep=sda=1000000"]) + "\n")
+            f.write("\t".join(["2026-12-08T11:56:01Z", "choubox", "run-p5-i6.scope", "0", "75",
+                               "sda=7000000", "reserve x/arch/check.sh", "tag=stic:t2s-other:arch",
+                               "scratch=ssd"]) + "\n")
+
+        def local(host, cmd=None, script=None, data=None, timeout=60, **kw):
+            p = subprocess.run([sys.executable, "-I", "-B", "-"], input=hostrun._script_input(script, data),
+                               capture_output=True, timeout=timeout)
+            return hostrun.Result(p.returncode, p.stdout, p.stderr)
+
+        with mock.patch.object(hostrun, "ssh", local), mock.patch.dict(os.environ, {"T2_WEAR_LOG": log}):
+            got = stic.Env(RunCtx(self.tmp)).host_load("choubox", run, None)
+        self.assertEqual((got["ours"], got["kept"]), (33129136128 + 3000000, 33129136128 + 1000000), got)
+
 
 class TestSticRunResume(unittest.TestCase):
     def setUp(self):
@@ -1730,8 +1780,12 @@ class TestFsrtInGuest(unittest.TestCase):
     file system's run finds the root's room again.  ubuntu26-zfs on Choubox
     (t2s-20261204T0706-0abd): zfs-ds ran past vm_ssh's T=420, which only cut
     the ssh; fs_roundtrip.py ran on in the guest, its repositories stayed, and
-    zfs, ext4, real.sh and the non-root run all ended on a full rpool."""
-    GUESTS = ("ubuntu26-zfs",)
+    zfs, ext4, real.sh and the non-root run all ended on a full rpool.
+    debian13-zfs on a loaded Chopin (t2s-20261208T0552-6a22, 3.17 GiB swapped
+    out in 10 min): zfs ran past T=420 (passes take 250-280 s), went on in the
+    guest, and ext4, run beside it, timed out too.  ubuntu24 and
+    debian13-zfs-arm64 have the same loop."""
+    GUESTS = ("ubuntu26-zfs", "debian13-zfs", "debian13-zfs-arm64", "ubuntu24")
 
     def test_stopped_in_the_guest_and_cleared(self):
         import re

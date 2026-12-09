@@ -124,6 +124,7 @@
   "^>>> (Preparing kernel \\S+ for module build:|\\(This is not compiling a kernel, just preparing kernel symbols\\)|Storing current \\.config to be restored when complete|Running Generic preparation routine|using /boot/config-\\S+|make (oldconfig|prepare)\\.\\.\\.|Building module:|cleaning build area\\.\\.\\.|'make' -jN -C /lib/modules/\\S+/build M=\\$\\(pwd\\)\\.\\.\\.|DKMS: (build|install) Completed\\.|\\S+\\.ko(\\.gz)?:|- Installation|- Installing to /lib/modules/\\S+)$",
   "^>>> (make clean|cleaning kernel tree \\(make clean\\)|depmod)\\.\\.\\.\\(bad exit status: N\\)$",
   "^in-guest: step: GRUB's default entry is kernel \\S+'s$",
+  "^in-guest: step: EFI/BOOT/BOOTXN\\.EFI is EFI/pclinuxos/grubxN\\.efi again$",
   "^Warning: skipped OpenPGP checks for N packages? from repository: (xN_N|kdeN|mate|xfceN)$",
   "^Removed N files, N directories \\(total of N(\\.N)? [KMG]?i?B\\)\\. ZERO errors occurred\\.$"
  ],
@@ -173,7 +174,8 @@
   "^(Warning: os-prober will not be executed to detect other bootable partitions\\.|Systems on them will not be added to the GRUB boot configuration\\.|Check GRUB_DISABLE_OS_PROBER documentation entry\\.)$",
   "^error: failed retrieving file '[^'/ ]+' from [A-Za-z0-9.-]+ : Operation too slow\\. Less than N bytes/sec transferred the last N seconds$",
   "^in-guest: a download failed: pacman again in N s \\(N of N\\): ",
-  "^(\\S+ login: )?\\[STOPPD\\] \\S+$"
+  "^(\\S+ login: )?\\[STOPPD\\] \\S+$",
+  "^in-guest: step: pacman's downloads \\(N MiB\\) in a tmpfs at /run/bko-pkgcache: /\\S*'s file system has N MiB free$"
  ],
  "zypper": [
   "^Retrieving: (?!.*[Ee]rror)",

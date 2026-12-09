@@ -1,0 +1,7 @@
+/bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
+/bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
+/bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
+/bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
+/bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
+/bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
+{HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy

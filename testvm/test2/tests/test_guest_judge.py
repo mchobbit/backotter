@@ -1873,7 +1873,27 @@ class Slackware(unittest.TestCase):
                               "after:shadow": "LIMIT", "after:newest-kernel": "PASS"}, name)
             for need, lines in self.STANDING.items():
                 self.assertEqual(after[need].lines, lines, (name, need))
-                self.assertEqual(limits[name][need]["lines"], lines, (name, need))
+                self.assertLessEqual(set(lines), set(limits[name][need]["lines"]), (name, need))
+
+    def test_util_linux_2_42_findmnt_wording(self):
+        # Slackware 15.0's util-linux patch (2.37.3 to 2.42.4) adds strerror to findmnt's [E] line
+        # for the stock /dev/fd0 line: ENXIO on slackware15 (i440FX has a floppy controller, no
+        # disk), ENOENT on slackware15-uefi (no /dev/fd0).  Run t2v-20261208T0611-2f86 on Chopin:
+        # after:fstab FAILed on it.  Still the standing fd0 line, so limits.json classes it.
+        with open(os.path.join(REPO, "testvm", "test2", "guest", "limits.json"), encoding="utf-8") as f:
+            limits = json.load(f)
+        old = "findmnt: [E] cannot detect on-disk filesystem type\n"
+        for name, text, checks, err in (("slackware15", self.bios, self.BIOS, "No such device or address"),
+                                        ("slackware15-uefi", self.uefi, self.UEFI, "No such file or directory")):
+            new = old.replace("type", f"type ({err})")
+            before, after = J.parse_sections(text), J.parse_sections(self.edit(text, old, new))
+            res = J.judge_after(before, after, checks, limits[name])
+            self.assertEqual(res["after:fstab"].v, "LIMIT", name)
+            self.assertEqual(res["after:fstab"].lines, ["findmnt --verify failed", new.strip()], name)
+            self.assertEqual(J.apply_limits({n: v.v for n, v in res.items()}, res, limits[name])["after:fstab"], "LIMIT", name)
+            # and once the update merges, the new wording is standing in both
+            res = J.judge_after(after, after, checks, limits[name])
+            self.assertEqual(J.apply_limits({n: v.v for n, v in res.items()}, res, limits[name])["after:fstab"], "LIMIT", name)
 
     def test_slackpkg_mirror(self):
         def lines(text):

@@ -978,6 +978,13 @@ fn dm_json(d: &Dev) -> Value {
                     .map(|s| s.trim_start_matches('-').to_string()),
             );
         }
+    } else if uuid.starts_with("CRYPT-VERITY-") {
+        // libcryptsetup names a dm-verity device CRYPT-VERITY-<the hash
+        // device's superblock UUID>-<name> (GNOME OS's /usr, seen on
+        // gnomeos51 in GN2): not a crypt mapping, nothing load opens or
+        // makes; its data and hash devices are `verity_roles`'.
+        o.put("target", "verity");
+        o.put("crypt_type", "VERITY");
     } else if let Some(rest) = uuid.strip_prefix("CRYPT-") {
         o.put("target", "crypt");
         let (kind, tail) = rest.split_once('-').unwrap_or((rest, ""));
@@ -995,6 +1002,60 @@ fn dm_json(d: &Dev) -> Value {
         o.put("target", if uuid.is_empty() { "unknown" } else { "other" });
     }
     o.build()
+}
+
+/// Each dm-verity device's (`dm_json`'s target `verity`) data and hash
+/// devices, by what its two slaves hold: the hash device has the
+/// `DM_verity_hash` superblock (GNOME OS's usr-verity partition, the data
+/// device its usr partition holding the erofs).  SECTIONS: the disks (their
+/// partitions too), md arrays and dm devices, where the slaves are.
+fn verity_roles(dm: &mut [Value], sections: &[&[Value]]) {
+    let mut kinds: Vec<(String, Option<String>)> = Vec::new();
+    for v in sections.iter().flat_map(|s| s.iter()) {
+        let parts = v.get("partitions").and_then(Value::as_array);
+        for x in std::iter::once(v).chain(parts.into_iter().flatten()) {
+            if let Some(n) = x.get("name").and_then(Value::as_str) {
+                kinds.push((
+                    n.to_string(),
+                    x.str_at(&["content", "type"]).map(str::to_string),
+                ));
+            }
+        }
+    }
+    let kind = |n: &str| {
+        kinds
+            .iter()
+            .find(|(x, _)| x == n)
+            .and_then(|(_, k)| k.clone())
+    };
+    for d in dm.iter_mut() {
+        if d.str_at(&["dm", "target"]) != Some("verity") {
+            continue;
+        }
+        let slaves: Vec<String> = d
+            .get("slaves")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hash = slaves
+            .iter()
+            .find(|s| kind(s).as_deref() == Some("DM_verity_hash"))
+            .cloned();
+        let data = slaves
+            .iter()
+            .find(|s| Some(*s) != hash.as_ref())
+            .filter(|_| slaves.len() == 2 && hash.is_some())
+            .cloned();
+        if let Some(o) = d.get_mut("dm") {
+            o.put("data_device", data);
+            o.put("hash_device", hash);
+        }
+    }
 }
 
 /// The LUKS uuid, dashed, from the hex that follows `CRYPT-LUKSn-` in a dm
@@ -2109,6 +2170,10 @@ pub fn build_with(
     let mut disks = section(&[Kind::Disk, Kind::Nbd, Kind::Ram], &|_| None);
     let md = section(&[Kind::Md], &|d| Some(("md", md_json(sys, d))));
     let mut dm = section(&[Kind::Dm], &|d| Some(("dm", dm_json(d))));
+    {
+        let others = dm.clone();
+        verity_roles(&mut dm, &[&disks, &md, &others]);
+    }
     // Thin usage, Qubes's volumes and the raw volumes (crate::qubes).
     let mut lvm = lvm_json(&ctx);
     crate::qubes::thin_usage(sys, &mut lvm, &dm);
@@ -2340,7 +2405,7 @@ pub fn build_with(
     // systemd-sysupdate (crate::sysupdate): its transfers, versions and
     // UKIs; on KDE Linux the backup tree is the btrfs top level and the
     // ESP, replacing the generic sources.
-    let sysupdate = {
+    let mut sysupdate = {
         let parts = crate::sysupdate::partitions(&disks);
         let xbootldr = mountinfo
             .iter()
@@ -2370,6 +2435,11 @@ pub fn build_with(
                 device: &mount_dev,
                 image_file: &image,
                 entry_selected: crate::efi::loader_entry_selected(sys),
+                gnome: crate::sysupdate::gnomeos::Facts {
+                    disks: &disks,
+                    dm: &dm,
+                    loops: &loops,
+                },
             },
         )
     };
@@ -2393,12 +2463,40 @@ pub fn build_with(
             sources = tree.clone();
         }
     }
-    let luks_headers = crate::luksheader::capture(
-        sys,
-        &[&disks, &md, &dm],
-        snapcore.as_ref().map_or(&[], |sc| sc.luks.as_slice()),
-        luks,
-    );
+    // GNOME OS (crate::sysupdate::gnomeos): the physical btrfs root, its
+    // LUKS2 header kept by default.
+    let mut gnomeos = sysupdate.as_mut().and_then(|d| d.gnomeos.take());
+    if let Some(g) = &gnomeos {
+        for w in &g.warnings {
+            sys.warn(w.clone());
+        }
+        for s in sources.iter_mut().filter(|s| s.path == "/") {
+            s.note = Some(crate::sysupdate::gnomeos::ROOT_NOTE.to_string());
+        }
+    }
+    let want_luks: Vec<String> = snapcore
+        .as_ref()
+        .map(|sc| sc.luks.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(gnomeos.iter().flat_map(|g| g.luks.clone()))
+        .collect();
+    let luks_headers = crate::luksheader::capture(sys, &[&disks, &md, &dm], &want_luks, luks);
+    if let Some(g) = gnomeos.as_mut() {
+        g.require_headers(
+            sys,
+            &luks_headers,
+            luks.dir
+                .as_deref()
+                .unwrap_or(crate::luksheader::DEFAULT_DIR),
+        );
+    }
+    if let (Some(d), Some(g)) = (sysupdate.as_mut(), gnomeos) {
+        if let Some(j) = d.json.get_mut("gnomeos") {
+            *j = g.json.clone();
+        }
+        d.gnomeos = Some(g);
+    }
     if let Some(sc) = snapcore.as_mut() {
         sc.require_headers(
             sys,
@@ -4259,6 +4357,27 @@ mod tests {
         let v = mk("swap", "CRYPT-PLAIN-swap");
         assert_eq!(v.get("crypt_type").and_then(Value::as_str), Some("PLAIN"));
         assert!(v.get("luks_uuid").is_none());
+        // GNOME OS's /usr (gnomeos51, GN2): dm-verity, no crypt mapping.
+        let v = mk("usr", "CRYPT-VERITY-297938942aad409eb3aa2266c08dbe73-usr");
+        assert_eq!(v.get("target").and_then(Value::as_str), Some("verity"));
+        assert_eq!(v.get("crypt_type").and_then(Value::as_str), Some("VERITY"));
+        let mut dm = vec![
+            crate::json::parse(
+                r#"{"name": "dm-0", "slaves": ["vda4", "vda5"], "dm": {"target": "verity"}}"#,
+            )
+            .unwrap(),
+        ];
+        let disks = vec![
+            crate::json::parse(
+                r#"{"name": "vda", "partitions": [
+                    {"name": "vda4", "content": {"type": "DM_verity_hash"}},
+                    {"name": "vda5", "content": {"type": "erofs"}}]}"#,
+            )
+            .unwrap(),
+        ];
+        verity_roles(&mut dm, &[&disks]);
+        assert_eq!(dm[0].str_at(&["dm", "data_device"]), Some("vda5"));
+        assert_eq!(dm[0].str_at(&["dm", "hash_device"]), Some("vda4"));
         assert_eq!(
             mk("mpatha", "mpath-3600")
                 .get("target")

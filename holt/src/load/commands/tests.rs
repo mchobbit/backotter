@@ -5883,3 +5883,73 @@ fn shell_heredoc_and_hostile_targets_are_quoted() {
     assert!(!safe_target_subpath("relative/path"));
     assert!(safe_target_subpath("/boot/efi"));
 }
+
+/// c1-holt-d13stack-esp (OtterGrind1 20261208): a source with two ESPs,
+/// /boot/efi and a copy at /boot/efi2 (debian13-stack), lists them in the
+/// dump in its mount order, which its boot decides: /boot/efi2 first
+/// there.  The boot stage's grub-install goes on /boot/efi all the same,
+/// the ESP the source's own grub-install uses (its default
+/// --efi-directory, and what Debian's grub-efi package hook runs), so the
+/// restore leaves /boot/efi2 as the source had it, not half renewed
+/// (EFI/debian/grubx64.efi the installed package's, EFI/BOOT's the old).
+#[test]
+fn grub_install_goes_on_boot_efi_whatever_the_mount_order() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-stack/src.json"
+    ))
+    .unwrap();
+    let boot_of = |json: &str| text(built_from(json, &[]).stage(Stage::Boot));
+    let want = "grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --no-nvram\n";
+    let t = boot_of(&j);
+    assert!(t.contains(want), "{t}");
+    let mut v = crate::json::parse(&j).unwrap();
+    let Some(Value::Arr(esps)) = v.at_mut(&["boot", "esps"]) else {
+        panic!("no boot.esps")
+    };
+    assert_eq!(esps.len(), 2);
+    esps.reverse();
+    let t = boot_of(&v.compact());
+    assert!(t.contains(want), "{t}");
+    assert!(!t.contains("--efi-directory=/boot/efi2"), "{t}");
+}
+
+/// Review D1 of c1-holt-d13stack-esp: with no NVRAM entry naming a file,
+/// --bootloader-id is read off GRUB's own ESP (`grub_esp`, /boot/efi), the
+/// one --efi-directory names, not off whichever ESP the dump lists first:
+/// else a /boot/efi2 listed first, its loader in EFI/other, would have the
+/// plan write EFI/other onto /boot/efi, which the source never had there.
+#[test]
+fn bootloader_id_comes_from_grub_esp_whatever_the_mount_order() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-stack/src.json"
+    ))
+    .unwrap();
+    let mut v = crate::json::parse(&j).unwrap();
+    let Some(Value::Arr(esps)) = v.at_mut(&["boot", "esps"]) else {
+        panic!("no boot.esps")
+    };
+    assert_eq!(esps.len(), 2);
+    esps.reverse();
+    assert_eq!(s(&esps[0], "mounted_at").as_deref(), Some("/boot/efi2"));
+    let Some(Value::Arr(files)) = esps[0].at_mut(&["contents", "files"]) else {
+        panic!("no files on /boot/efi2")
+    };
+    let mut renamed = 0;
+    for f in files {
+        if let Some(Value::Str(p)) = f.get_mut("path") {
+            if let Some(rest) = p.strip_prefix("EFI/debian/") {
+                *p = format!("EFI/other/{rest}");
+                renamed += 1;
+            }
+        }
+    }
+    assert!(renamed > 0);
+    let t = text(built_from(&v.compact(), &[]).stage(Stage::Boot));
+    assert!(
+        t.contains("grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --no-nvram\n"),
+        "{t}"
+    );
+    assert!(!t.contains("--bootloader-id=other"), "{t}");
+}

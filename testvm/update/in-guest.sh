@@ -621,7 +621,11 @@ fi
 # snapcore: restart pending ID" and stop: vm-update reboots the guest
 # itself, waits across whatever reboots more the change takes until snapd
 # has no change in progress, and holds the auto-refreshes again
-# (snapcore_settle there).  The auto-refreshes stay held all along
+# (snapcore_settle there).  The scheduled shutdown is looked for first, and
+# every snap call in the wait is bounded (timeout 20): snapd, the reboot
+# scheduled, stops, and a snap call made then never returns (snapd.socket
+# takes the connection, no snapd answers) until the reboot drops the SSH
+# (uc24, t2v-20261208T1625-150b).  The auto-refreshes stay held all along
 # (make-ubuntu-core.sh held them: one of snapd's own would race this one,
 # or change a guest between updates); `snap refresh --hold` with no names
 # holds them all for good, and a refresh asked for still runs.  Root's:
@@ -629,10 +633,10 @@ fi
 # t2-section: prologue
 if [ "$(uname)" = Linux ] && [ -f /var/lib/snapd/modeenv ] && grep -qs '^ID=ubuntu-core$' /etc/os-release && has snap; then
     # t2-section: Linux.snapcore
-    busy() { snap changes 2>/dev/null | awk 'NR > 1 && $2 ~ /^(Do|Doing|Undo|Undoing|Wait|Hold)$/ { printf "%s:%s ", $1, $2 }'; }
+    busy() { timeout 20 snap changes 2>/dev/null | awk 'NR > 1 && $2 ~ /^(Do|Doing|Undo|Undoing|Wait|Hold)$/ { printf "%s:%s ", $1, $2 }'; }
     restart_due() { [ -e /run/systemd/shutdown/scheduled ]; }
     pending() {  # CHANGE: stop here, for vm-update's reboot
-        snap refresh --hold >/dev/null 2>&1 || true
+        timeout 20 snap refresh --hold >/dev/null 2>&1 || true
         say "snapcore: restart pending $1"
         exit 0
     }
@@ -673,13 +677,13 @@ if [ "$(uname)" = Linux ] && [ -f /var/lib/snapd/modeenv ] && grep -qs '^ID=ubun
     say "snapcore: refresh change $id"
     t0=$(date +%s)
     while :; do
-        st=$(snap changes 2>/dev/null | awk -v id="$id" '$1 == id { print $2 }')
+        if restart_due; then pending "$id"; fi
+        st=$(timeout 20 snap changes 2>/dev/null | awk -v id="$id" '$1 == id { print $2 }')
         case $st in
         Done) break ;;
         Error | Undone | Abort) snap tasks "$id" 2>&1 | tail -n 20; say "the refresh (change $id) ended $st"; exit 1 ;;
         Wait) pending "$id" ;;
         esac
-        if restart_due; then pending "$id"; fi
         [ $(($(date +%s) - t0)) -lt 7200 ] || { snap tasks "$id" 2>&1 | tail -n 20; say "the refresh (change $id) is still ${st:-unlisted} after 2 h"; exit 1; }
         sleep 10
     done
@@ -1011,8 +1015,21 @@ Linux)
             if has pop-system-updater || has pop-upgrade; then
                 systemctl mask --runtime --now com.system76.SystemUpdater.service pop-upgrade.service >/dev/null 2>&1
             fi
-            systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service \
-                >/dev/null 2>&1
+            # apt's timers first; a run they already started is left to end,
+            # 15 min at most: both services are oneshots, and one stop kills
+            # fails "with result 'signal'" in the guest's journal (apt-daily,
+            # the timer's catch-up at boot, killed the second this script
+            # started: ubuntu24-luks, GuestTest2 t2v-20261208T0611-2f86).  A
+            # oneshot is "activating" while it runs.  Then the services are
+            # stopped: a no-op once they ended (a queued start is cancelled),
+            # and as before for one still running.
+            systemctl stop apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+            w=0
+            while [ $w -lt 900 ] && systemctl is-active apt-daily.service apt-daily-upgrade.service 2>/dev/null |
+                grep -qxE 'active|activating|deactivating|reloading'; do
+                sleep 5; w=$((w + 5))
+            done
+            systemctl stop apt-daily.service apt-daily-upgrade.service >/dev/null 2>&1
         fi
         # Pop!_OS: systemd-boot's menu has kernelstub's two entries, the
         # newest kernel (Pop_OS-current) and the one before (Pop_OS-oldkern),
@@ -1889,6 +1906,36 @@ EOF
                 END { exit !f }'; then
             pacman -Rdd --noconfirm plasma-x11-session || exit 1
         fi
+        # The downloads in RAM when the cache's file system hasn't room for
+        # them beside what the upgrade unpacks: pacman keeps every package
+        # it fetched until the transaction ends, and the cache is usually on
+        # the file system it unpacks to.  omarchy's 14 GiB btrfs root (3.3
+        # GiB free, 4 GiB of it the hibernation swapfile) took 2026-12-08's
+        # 2.6 GiB download and had 0.8 GiB left for a 0.55 GiB net upgrade,
+        # which copy-on-write unpacking outgrew: "could not extract
+        # /usr/bin/qemu-x86_64-static (Write failed)", both attempts at the
+        # same package (GuestTest2 t2v-20261208T0611-2f86, czerny).  So when
+        # the downloads (pacman -Sup's sizes) would leave the cache's file
+        # system under 2 GiB free, and the guest has RAM for them with 1.5
+        # GiB to spare (spec.json gives omarchy 6 GiB), they go to a tmpfs
+        # of their own, gone at the reboot; else the cache stays where it is
+        # and a warning says the upgrade may run out of room.
+        pkgcache=
+        dl=$(pacman -Sup --noconfirm --print-format '%s' 2>/dev/null | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { printf "%d", s / 1024 }')
+        cache=$(pacman-conf CacheDir 2>/dev/null | awk 'NR == 1')
+        cache=${cache%/}
+        cache=${cache:-/var/cache/pacman/pkg}
+        room=$(df -Pk "$cache" 2>/dev/null | awk 'NR == 2 { print $4 }')
+        avail=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)
+        if [ "${dl:-0}" -gt 0 ] && [ -n "$room" ] && [ $((room - dl)) -lt 2097152 ]; then
+            if [ -n "$avail" ] && [ $((avail - dl)) -ge 1572864 ]; then
+                pkgcache=/run/bko-pkgcache
+                mkdir -p $pkgcache && mount -t tmpfs -o size=$((dl + dl / 10 + 262144))k,mode=0755 bko-pkgcache $pkgcache || exit 1
+                step "pacman's downloads ($((dl / 1024)) MiB) in a tmpfs at $pkgcache: $cache's file system has $((room / 1024)) MiB free"
+            else
+                say "warning: pacman's downloads ($((dl / 1024)) MiB) would leave $cache's file system $(((room - dl) / 1024)) MiB free, and $((${avail:-0} / 1024)) MiB of RAM can't hold them: the upgrade may run out of room"
+            fi
+        fi
         # TRIM while pacman unpacks: vm-update's overlay (vm-run --ram
         # --discard, in the host's RAM disk) keeps every block the guest
         # writes until a TRIM hands it back, and trim.sh's comes only after
@@ -1905,8 +1952,10 @@ EOF
             ( while sleep 30 && kill -0 $$ 2>/dev/null; do fstrim -a >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
             trimmer=$!
         fi
-        { [ -z "$up" ] || fetched pacman -S --noconfirm --needed $up; } && fetched pacman -Su --noconfirm || exit 1
+        { [ -z "$up" ] || fetched pacman -S --noconfirm --needed ${pkgcache:+--cachedir=$pkgcache} $up; } &&
+            fetched pacman -Su --noconfirm ${pkgcache:+--cachedir=$pkgcache} || exit 1
         [ -z "$trimmer" ] || { kill $trimmer; wait $trimmer; } 2>/dev/null
+        [ -z "$pkgcache" ] || umount $pkgcache || exit 1
         # A new grub: install it again where the old one was (read above),
         # and its grub.cfg.
         grub_now=$(grubv)
@@ -2393,10 +2442,22 @@ EOF
         fi
         # The build's checksums, sets' and kernels': the same as at the last
         # sysupgrade, and there's nothing new to install (sysupgrade would
-        # fetch and extract every set again, some 500 MiB of writes).
+        # fetch and extract every set again, some 500 MiB of writes).  Each
+        # is tried five times, 30 s apart, and the last failure is said with
+        # ftp's own words: both attempts of t2v-20261209T0015-4bb8 (clementi)
+        # failed here within seconds, with ftp's output thrown away and
+        # nothing said.  (ftp follows "latest"'s redirect to the dated build,
+        # the same relative 302 as cdn.netbsd.org's amd64 -> x86_64.)
         sums=/var/db/bko-netbsd-daily.sha512
-        ftp -V -o $sums.sets "$releasedir/binary/sets/SHA512" >/dev/null 2>&1 &&
-            ftp -V -o $sums.kernel "$releasedir/binary/kernel/SHA512" >/dev/null 2>&1 &&
+        daily_sum() {
+            n=0
+            until err=$(ftp -V -o "$sums.$1" "$releasedir/binary/$1/SHA512" 2>&1); do
+                n=$((n + 1))
+                [ $n -lt 5 ] || { say "$releasedir/binary/$1/SHA512 didn't download ($(echo $err))"; return 1; }
+                sleep 30
+            done
+        }
+        daily_sum sets && daily_sum kernel &&
             cat $sums.sets $sums.kernel >$sums.new || { rm -f $sums.sets $sums.kernel $sums.new; exit 1; }
         rm -f $sums.sets $sums.kernel
         if cmp -s $sums.new $sums; then

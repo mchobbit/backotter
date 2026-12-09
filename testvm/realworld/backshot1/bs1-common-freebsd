@@ -1,7 +1,8 @@
 # BackShot1 on FreeBSD (docs/design/freebsd-bs1.md): bs1-common's Linux
 # functions, again for FreeBSD.  Sourced by bs1-common, after everything it
 # defines, when bash says the system is FreeBSD; the Linux paths never read
-# this file.  Nothing here runs anything when sourced but the PATH below.
+# this file.  Nothing here runs anything when sourced but the tool root's
+# check and PATH below.
 #
 # What changes: no /proc, /sys, /run, lsblk, findmnt, blkid or systemd.
 # Disks by `sysctl kern.disks` and their ident (`diskinfo -v`, "Disk ident."),
@@ -10,13 +11,17 @@
 # instead (geli list, geli dump).
 
 # The tool root on the lane drive (D5): pkg's bash and python3 for the stick,
-# whose image carries neither.  Ahead of bs1-common's PATH, which dropped
-# whatever the caller put first.  On the installed system they come from pkg
-# in /usr/local, already on bs1-common's PATH.  BS1_TOOLS moves it.
+# whose image carries neither, built by bs1-tools on the installed system.
+# Ahead of bs1-common's PATH, which dropped whatever the caller put first.
+# On the installed system they come from pkg in /usr/local, already on
+# bs1-common's PATH.  BS1_TOOLS moves it.  On the stick a root that isn't
+# whole (bs1-tools-check: a build or copy cut short, or one for another
+# base) stops everything here, before python3 is missed halfway through.
 BSD_MARKER=/.disk/backotter.json
 BSD_TOOLS=${BS1_TOOLS:-}
-if [[ -z $BSD_TOOLS && -e $BSD_MARKER && -x $HERE/freebsd/tools/usr/local/bin/bash ]]; then
+if [[ -z $BSD_TOOLS && -e $BSD_MARKER ]]; then
     BSD_TOOLS=$HERE/freebsd/tools
+    sh "$HERE/bs1-tools-check" "$BSD_TOOLS" || exit 2
 fi
 if [[ -n $BSD_TOOLS ]]; then
     PATH=$BSD_TOOLS/usr/local/bin:$PATH

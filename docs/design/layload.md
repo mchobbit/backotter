@@ -312,7 +312,11 @@ live on.
   (an empty one would only be deleted by Timeshift as incomplete); the
   plan says so in a note.  A source whose default is the top level but
   whose superblock has the `default_subvol` flag gets `set-default` of the
-  top level, so the flag comes back too.
+  top level, so the flag comes back too.  The top level's own `ro`
+  (subvolume 5, which `btrfs subvolume list` never shows: dump's
+  `top_level.readonly`, true on SteamOS's two rootfs; docs/design/steamos.md,
+  S3) is set last, in the boot stage's tail after the atimes are put back,
+  since nothing can be written to the filesystem after it.
 - An LV that was active but mounted nowhere, holding a filesystem load can
   make, is made and stays empty (a running container's root filesystem is
   mounted in the container alone); the plan has a note for each.
@@ -336,6 +340,15 @@ names; not ZFS, not a bind), of the line's type, and no other fstab line
 there resolves: the backup's files under it are that file system's, and
 restored into the one below they'd be hidden by the restored system's own
 mount.  A Note says so.  Otherwise the line isn't mounted, with a Note.
+
+A btrfs whose superblock has `compress_zstd` while no compression property
+and no fstab `compress` option says so is mounted with
+`compress-force=zstd` added, so its files come back compressed as they
+were; SteamOS's two rootfs always are, whatever their property says
+(docs/design/steamos.md, S3).  The plan has a problem, before anything is
+partitioned, for a btrfs whose top level's files can't fit as the restore
+writes them: uncompressed (dump's `top_level.uncompressed_bytes`) where
+nothing compresses them, else at the source's ratio.
 
 It ends by printing the mount tree and the archiver's target directory.  The
 restore's job is to fill exactly that tree.
@@ -575,6 +588,35 @@ plan refuses an ABRoot dump with `operation.lock` (an upgrade was
 running), BIOS boot, ABRoot v1's `/.system` or a layout without thin
 provisioning and two roots, no grub.cfg default, a default leading to an
 empty root, and `--new-uuids`.
+
+On SteamOS 3 (`boot.steamos`: docs/design/steamos.md) the stage likewise
+runs none of 1 to 4 and no chroot: no mkinitcpio, `grub-install`,
+`update-grub` or `steamcl-install`.  The ESP (steamcl and the boot records
+`SteamOS/conf/A.conf` and `B.conf`), both efi partitions (each slot's
+GRUB, grub.cfg and partsets) and both rootfs (their kernels and initramfs
+in `/boot`) come back with the restore, every PARTUUID, partition name and
+type, btrfs fsid, ext4 UUID and vfat volume ID kept.  The mount stage has
+already mounted the eight partitions by partlabel beyond fstab's: the slot
+the dump ran from (`boot.steamos.self`, never the boot records) at `/`,
+`/var` and `/efi`, the ESP at `/esp`, home at `/home`, and the other slot
+at `/var/mnt`, `/var/mnt/var` and `/var/mnt/efi`, each rootfs through
+`compress-force=zstd`.  The gate is the restored rootfs's
+`etc/steamos-atomupd/manifest.json`.  Then: the atimes; a check script
+that the target's GPT matches every partsets file on both efi partitions,
+each slot's grub.cfg searches for its own rootfs (fsid or PARTUUID) and
+names a kernel and initramfs in that rootfs's `/boot`, steamcl and
+`efi/boot/bootx64.efi` are on the ESP, the boot records select the dump's
+slot by steamcl's own rule, no factory reset is asked for and the two
+rootfs fsids differ (a mismatch fails the stage); the UEFI entries the
+dump recorded (steamcl's `\EFI\steamos\steamcl.efi`; none for a source
+booted by the fallback path); the log in
+`home/.steamos/offload/var/log/bko-holt`, which the restored system binds
+at /var/log; and the tail, which sets each rootfs's top-level `ro` back as
+the dump recorded it.  The plan refuses dm-verity, a pending factory
+reset, dirlock policies, two rootfs of one fsid, a missing role or one
+holding another filesystem, a dump taken while an update was written, BIOS
+boot, `--new-uuids`, `--fit`, `--fit-largest` and `--new-machine`, and
+another used disk unless `--leave-out-disk` names it.
 
 A transactional-update system (openSUSE MicroOS and Aeon; dump's
 `boot.transactional`: `/` read-only in fstab, a read-only snapper slot at

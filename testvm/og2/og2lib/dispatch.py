@@ -1,0 +1,322 @@
+"""`og2 dispatch CYCLE`: fill the grind lanes for a window (ottergrind2.md §3, §7.1, §8.3-§8.5, §11).
+
+Planner: each budget item's share (budgets.py) goes out as host jobs of at most 60 min
+(budgets.job_wall: no job past the cutoff or the window's end), its catalog's units (jobs.py)
+in rotation.  A pass offers each item with share left its next unit that fits a lane
+(lanes.place; for VM units pick-host ranks the fitting hosts); replay and minimize go first
+(the window opens with them), then console VM jobs, then other VM jobs, then host jobs, so
+VM jobs get the idle lanes' VM room and fuzz fills the rest.  Passes repeat until one places
+nothing.
+
+simulate() (`--dry`) plays a whole window on paper, the net live or idle throughout (or
+switching), and says per host what starts where and per item what share it used: no host is
+asked.  Dispatcher.run() is the live loop: lock, og2-wt, --after-net, then every POLL_S the
+hosts' probes, the net's state, waiting jobs over a lane that narrowed told to leave
+(CMP_RESERVE_STOP, exit 75, their share re-queued), a fill, starts; a TERM (or OG2_ROOT/
+runs/RUN/stop) touches the stop files on every host and waits up to 10 min for the jobs.
+Before each start the wrapper guard (guard.dispatch_refusals, §10): no plant job, no `*.wrap` or
+non-round tool path; og2-host checks the tools' sha256 and the job dir again on the host.
+"""
+
+import base64
+import fcntl
+import os
+import shlex
+import signal
+import time
+
+from . import Og2Error, budgets as B, canonical, guard, jobs, lanes as L, og2_root, read_json, utc_now, write_json
+
+POLL_S = 60
+STOP_WAIT_S = 600
+HOST_ROOT_REMOTE = "/bkoscratch/og2"
+HOST_OG2 = "og2-wt/testvm/og2/og2-host"
+FIRST = ("RM", "RMvm")
+
+
+class Planner:
+    def __init__(self, table, hosts, shares, run, cycle, cutoff, window_end, catalog=None, classes=None,
+                 tools=None, prefer=None, round_bin=None):
+        self.table, self.hosts = table, list(hosts)
+        self.left = {k: float(v) for k, v in shares.items()}
+        self.run, self.cycle = run, cycle
+        self.cutoff, self.window_end = cutoff, window_end
+        cat = catalog or jobs.CATALOG
+        allowed = set(classes if classes is not None else jobs.GRIND_CLASSES)
+        self.units = {k: [u for u in cat.get(k, []) if u["cls"] in allowed] for k in self.left}
+        self.ptr = {k: 0 for k in self.left}
+        self.n = 0
+        self.tools = dict(tools or {})
+        self.round_bin = round_bin
+        self.prefer = prefer          # (hosts, unit) -> ranked hosts (pick-host), or None
+        self.used = {k: 0.0 for k in self.left}
+
+    def _order(self):
+        def rank(k):
+            us = self.units[k]
+            u = us[self.ptr[k] % len(us)] if us else None
+            first = 0 if k in FIRST else 1
+            kind = 0 if u and jobs.is_console(u) else 1 if u and jobs.is_vm(u) else 2
+            share = -(self.left[k] / max(1e-9, self.left[k] + self.used[k]))
+            return (first, kind, share, list(B.ITEMS).index(k) if k in B.ITEMS else 99)
+        return sorted((k for k in self.left if self.left[k] > 1e-9 and self.units.get(k)), key=rank)
+
+    def wall(self, now, item, u):
+        w = B.job_wall(now, self.left[item], jobs.slots_of(u), self.cutoff)
+        return int(max(0, min(w, self.window_end - now)))
+
+    def fill(self, now, net, live_by_host):
+        """Jobs placed now ([job JSON]); LIVE_BY_HOST gains them."""
+        placed = []
+        while True:
+            got = False
+            for item in self._order():
+                us = self.units[item]
+                for i in range(len(us)):
+                    u = us[(self.ptr[item] + i) % len(us)]
+                    w = self.wall(now, item, u)
+                    if w < jobs.MIN_WALL_S:
+                        continue
+                    pref = None
+                    if self.prefer and jobs.is_vm(u):
+                        ok = [h for h in self.hosts if L.fits(self.table, h, net.get(h, False),
+                                                              live_by_host.get(h, []), u)[0]]
+                        pref = self.prefer(ok, u) if ok else []
+                        if not pref:
+                            continue
+                    host, _ = L.place(self.table, self.hosts, net, live_by_host, u, prefer=pref)
+                    if not host:
+                        continue
+                    self.n += 1
+                    j = jobs.make_job(self.run, self.cycle, item, B.source_of(item) if item in B.ITEMS else item,
+                                      u, self.n, host, w, tools=self.tools, now=now)
+                    if self.round_bin:
+                        j["round_bin"] = self.round_bin
+                    j["end_by"] = now + w
+                    live_by_host.setdefault(host, []).append(j)
+                    sh = jobs.slots_of(u) * w / B.HOUR
+                    self.left[item] = max(0.0, self.left[item] - sh)
+                    self.used[item] += sh
+                    self.ptr[item] = (self.ptr[item] + i + 1) % len(us)
+                    placed.append(j)
+                    got = True
+                    break
+            if not got:
+                return placed
+
+    def refund(self, job):
+        """A job that left the line before it ran (exit 75): its share back."""
+        sh = job["slots"] * job["wall_s"] / B.HOUR
+        self.left[job["item"]] = self.left.get(job["item"], 0.0) + sh
+        self.used[job["item"]] = max(0.0, self.used.get(job["item"], 0.0) - sh)
+
+
+def simulate(table, hosts, shares, run, cycle, start, window_s, net_fn, cutoff=None, classes=None):
+    """A window on paper: {"starts": [job...], "items": {item: {budget, used, jobs}}, "first_fill":
+    {host: [jobs]}, "slot_hours": farm total}.  NET_FN(t) -> {host: live}."""
+    cutoff = cutoff if cutoff is not None else start + window_s + B.CUTOFF_MARGIN_S
+    p = Planner(table, hosts, shares, run, cycle, cutoff, start + window_s, classes=classes)
+    live = {h: [] for h in hosts}
+    starts, first, t = [], None, start
+    while t < start + window_s:
+        for h in hosts:
+            live[h] = [j for j in live[h] if j["end_by"] > t]
+        placed = p.fill(t, net_fn(t), live)
+        for j in placed:
+            j["at_s"] = int(t - start)
+        starts += placed
+        if first is None:
+            first = {h: [j["job"] for j in live[h]] for h in hosts}
+        ends = [j["end_by"] for h in hosts for j in live[h] if j["end_by"] > t]
+        nxt = min(ends) if ends else None
+        if nxt is None:
+            break
+        t = nxt
+    items = {k: {"budget": round(float(shares[k]), 3), "used": round(p.used[k], 3),
+                 "jobs": sum(1 for j in starts if j["item"] == k)} for k in shares}
+    return {"starts": starts, "items": items, "first_fill": first or {},
+            "slot_hours": round(sum(p.used.values()), 3)}
+
+
+# --- the live dispatcher -------------------------------------------------------------------
+
+class DispatchLock:
+    """flock on OG2_ROOT/.lock-dispatch for the dispatcher's life; .lock-dispatch.json names it
+    (pid, run, cycle, start): `og2 stop` and ottergrind2.js's TERM prove the pid by it."""
+
+    def __init__(self, root=None):
+        self.root = root or og2_root()
+        self.path = os.path.join(self.root, ".lock-dispatch")
+        self.info = self.path + ".json"
+        self.fd = None
+
+    def acquire(self, run, cycle):
+        os.makedirs(self.root, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            h = read_json(self.info) or {}
+            raise Og2Error(f"og2 dispatch is running already (pid {h.get('pid')}, run {h.get('run')})")
+        self.fd = fd
+        write_json(self.info, {"pid": os.getpid(), "run": run, "cycle": cycle, "start": utc_now(),
+                               "family": "og2"})
+
+    def release(self):
+        if self.fd is not None:
+            try:
+                os.remove(self.info)
+            except OSError:
+                pass
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+
+
+def start_line(job):
+    """The shell line that starts JOB on its host (from anywhere; it cds to ~/backotter-work)."""
+    keep = f"{HOST_ROOT_REMOTE}/runs/{job['run']}/{job['job']}"
+    q = shlex.quote
+    b64 = base64.b64encode(canonical(job).encode()).decode()
+    d, m = job["reserve"]
+    inner = (f"echo $$ >{q(keep)}/launcher.pid; WEAR_TAG={q(job['wear_tag'])} CMP_RESERVE_STOP={q(keep + '/stop')} "
+             f"./cmp-run.sh --reserve {d:g} {m:g} nice -n 19 python3 {HOST_OG2} run {q(keep + '/job.json')}; "
+             f"echo $? >{q(keep)}/launcher.exit")
+    return keep, (f"cd ~/backotter-work && mkdir -p {q(keep)} && printf %s {b64} | base64 -d >{q(keep)}/job.json "
+                  f"&& {inner}")
+
+
+class Dispatcher:
+    def __init__(self, planner, remote, hosts, run, mac_root, root=None, poll=POLL_S, clock=time.time,
+                 sleep=time.sleep, say=print, alive=None):
+        self.p, self.remote, self.hosts, self.run = planner, remote, list(hosts), run
+        self.mac_root, self.root = mac_root, root or og2_root()
+        self.poll, self.clock, self.sleep, self.say = poll, clock, sleep, say
+        self.alive = alive
+        self.started = {}          # job id -> job JSON
+        self.refunded = set()
+        self.stop_flag = False
+        self.state_path = os.path.join(self.root, "runs", run, "dispatch.json")
+
+    def _term(self, *_):
+        self.stop_flag = True
+
+    def _stop_requested(self):
+        return self.stop_flag or os.path.exists(os.path.join(self.root, "runs", self.run, "stop"))
+
+    def _live_by_host(self, probes):
+        out = {h: [] for h in self.hosts}
+        for h in self.hosts:
+            seen = set()
+            for pj in (probes.get(h) or {}).get("jobs") or ():
+                seen.add(pj["job"])
+                if pj["status"] in ("running", "waiting") and pj["job"] in self.started:
+                    out[h].append(dict(self.started[pj["job"]], status=pj["status"]))
+                elif pj["status"] in ("running", "waiting"):
+                    out[h].append({"job": pj["job"], "cls": pj.get("cls"), "reserve": pj.get("reserve"),
+                                   "slots": pj.get("slots"), "vm": pj.get("vm"), "status": pj["status"]})
+            for j in self.started.values():       # started, not in the probe yet
+                if j["host"] == h and j["job"] not in seen and j.get("end_by", 0) > self.clock():
+                    out[h].append(dict(j, status="starting"))
+        return out
+
+    def _requeue(self, probes):
+        for h in self.hosts:
+            for pj in (probes.get(h) or {}).get("jobs") or ():
+                j = self.started.get(pj["job"])
+                if pj["status"] == "left" and j and pj["job"] not in self.refunded:
+                    self.p.refund(j)
+                    self.refunded.add(pj["job"])
+
+    def _narrowed(self, net, live_by_host):
+        """Waiting jobs over a lane that narrowed: told to leave (their KEEP/stop)."""
+        for h in self.hosts:
+            if not net.get(h):
+                continue
+            ls, ld, lm = self.p.table.lane(h, True)
+            lst = live_by_host.get(h, [])
+            waiting = [j for j in lst if j.get("status") == "waiting"]
+            while waiting and not _within(L.used(lst), (ls, ld, lm)):
+                j = waiting.pop()
+                self.remote.run(h, f"python3 ~/backotter-work/{HOST_OG2} stop "
+                                   f"{shlex.quote(self.run)} {shlex.quote(j['job'])}")
+                lst.remove(j)
+                self.say(f"og2: {h}: {j['job']} told to leave the line (the net went live)")
+
+    def _save(self):
+        write_json(self.state_path, {"run": self.run, "hosts": self.hosts, "t": utc_now(),
+                                     "left": self.p.left, "used": self.p.used,
+                                     "jobs": {k: {x: v.get(x) for x in ("host", "item", "cls", "target", "wall_s",
+                                                                        "reserve", "slots", "created")}
+                                              for k, v in self.started.items()}})
+
+    def stop_hosts(self):
+        for h in self.hosts:
+            self.remote.run(h, f"python3 ~/backotter-work/{HOST_OG2} stop {shlex.quote(self.run)}")
+
+    def run_loop(self):
+        old = signal.signal(signal.SIGTERM, self._term)
+        try:
+            while True:
+                if self._stop_requested():
+                    self.say("og2: stop: touching the stop files on every host")
+                    self.stop_hosts()
+                    end = self.clock() + STOP_WAIT_S
+                    while self.clock() < end:
+                        probes = {h: self.remote.probe(h, self.run) for h in self.hosts}
+                        if not any(pj["status"] in ("running", "waiting")
+                                   for pr in probes.values() for pj in pr.get("jobs") or ()):
+                            break
+                        self.sleep(min(self.poll, 30))
+                    self._save()
+                    return 5
+                now = self.clock()
+                probes = {h: self.remote.probe(h, self.run) for h in self.hosts}
+                for h, pr in probes.items():
+                    if pr.get("error"):
+                        self.say(f"og2: {h}: probe: {pr['error']}")
+                kw = {"alive": self.alive} if self.alive else {}
+                net = L.net_state(self.hosts, self.mac_root, probes, **kw)
+                live = self._live_by_host(probes)
+                self._requeue(probes)
+                self._narrowed(net, live)
+                if now < self.p.window_end:
+                    for j in self.p.fill(now, net, live):
+                        refused = guard.dispatch_refusals(j)
+                        if refused:
+                            self.say(f"og2: {j['job']} refused, not started: {'; '.join(refused[:3])}")
+                            self.p.refund(j)
+                            continue
+                        keep, line = start_line(j)
+                        rc, _, err = self.remote.start(j["host"], line, keep + "/launcher.log")
+                        if rc:
+                            self.say(f"og2: {j['host']}: {j['job']} not started: {err.strip()[-200:]}")
+                            self.p.refund(j)
+                            continue
+                        self.started[j["job"]] = j
+                        self.say(f"og2: {j['host']}: {j['job']} ({j['wall_s'] // 60} min, "
+                                 f"{'narrow' if net.get(j['host']) else 'wide'} lane)")
+                    self._save()
+                elif not any(j.get("status") in ("running", "waiting") for lst in live.values() for j in lst):
+                    self._save()
+                    return 0
+                self.sleep(self.poll)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+
+
+def _within(u, lane):
+    return u[0] <= lane[0] and u[1] <= lane[1] + L.EPS and u[2] <= lane[2] + L.EPS
+
+
+def after_net(mac_root, wait_s, clock=time.time, sleep=time.sleep, poll=30, alive=None):
+    """--after-net: until every live t2 run has its first host job, or WAIT_S; True when they had."""
+    end = clock() + wait_s
+    kw = {"alive": alive} if alive else {}
+    while True:
+        if L.net_started(mac_root, **kw):
+            return True
+        if clock() >= end:
+            return False
+        sleep(min(poll, max(0.0, end - clock())))

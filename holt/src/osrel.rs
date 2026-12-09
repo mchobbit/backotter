@@ -153,7 +153,12 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// (Debian sid) runs `ABRoot` v2 (`crate::abroot)`: two roots on LVM thin LVs
 /// and an init LV with their kernels, all restored as they were, with no
 /// initramfs, grub-install or update-grub (docs/design/vanillaos.md); its
-/// test is `vanilla3` in `HoltTest1Obscure`.  Ubuntu Core 24 (all-snap, its
+/// test is `vanilla3` in `HoltTest1Obscure`.  `SteamOS` 3 (Arch underneath,
+/// `ID_LIKE=arch`) keeps two A/B slots on eight GPT partitions found by
+/// partlabel (`crate::steamos`), all restored as they were, every PARTUUID
+/// and fsid kept, with no mkinitcpio, grub-install or steamcl-install
+/// (docs/design/steamos.md); its test is to be `steamos3` in
+/// `HoltTest1Obscure`, not yet run.  Ubuntu Core 24 (all-snap, its
 /// `/` the core24 base snap) is the files on the pc gadget's four
 /// partitions (`crate::snapcore`), restored as they were with every LUKS2
 /// header kept (`crate::luksheader`), and nothing regenerated
@@ -299,6 +304,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // taken by its major, so 3.8, 3.9 and 3.10 alike (docs/design/steamos.md,
     // decision 1).  Not by ID_LIKE=arch: Arch's row doesn't take it.
     ("steamos", "3", "SteamOS 3"),
+    // GNOME OS (systemd-sysupdate: /usr an erofs under dm-verity in A/B GPT
+    // slots, taken raw by crate::rawpart; the btrfs root, TPM2-sealed LUKS2
+    // where a TPM2 is): VERSION_ID is the GNOME major (51), IMAGE_VERSION the
+    // build (51.1-66).  By the major, each its own row, since forward
+    // compatibility isn't promised; the nightly (VERSION_ID master) isn't
+    // claimed (docs/design/gnome-os.md, R1).
+    ("org.gnome.os", "51", "GNOME OS 51"),
     // Not Linux (other/): os-release, or uname for those without one.
     ("freebsd", "14", "FreeBSD 14"),
     ("freebsd", "15", "FreeBSD 15"),
@@ -528,7 +540,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -574,6 +586,17 @@ pub(crate) mod tests {
         let kde = "NAME=\"KDE Linux\"\nPRETTY_NAME=\"KDE Linux\"\nID=kde-linux\nDEFAULT_HOSTNAME=\"$-????\"\nVERSION=\"2026-11-27 02:55\"\nVERSION_ID=202611270255\nBUILD_ID=unknownSHA\nIMAGE_ID=\"kde-linux\"\nIMAGE_VERSION=\"202611270255\"\nVARIANT=\"testing\"\nVARIANT_ID=\"testing\"\nKDE_LINUX_SYSUPDATE_ENDPOINT=sysupdate/v2\n";
         assert!(check_supported(Some(&parse(kde))).is_ok());
         assert!(check_supported(Some(&parse("ID=kde-linux\nVERSION_ID=202701010255\n"))).is_ok());
+        // GNOME OS 51's os-release as gnomeos51 has it ([seen] GN2): every
+        // 51.x build; not the nightly (VERSION_ID master), nor 52 or 50.
+        let gnome = "NAME=\"GNOME OS\"\nVERSION=\"51\"\nVERSION_ID=\"51\"\nID=\"org.gnome.os\"\nID_LIKE=\"org.freedesktop.platform\"\nPRETTY_NAME=\"GNOME OS 51\"\nVARIANT_ID=\"su-user\"\nIMAGE_VERSION=\"51.1-66\"\nIMAGE_ID=\"user\"\n";
+        assert!(check_supported(Some(&parse(gnome))).is_ok());
+        for v in ["master", "52", "50"] {
+            assert!(
+                check_supported(Some(&parse(&format!("ID=org.gnome.os\nVERSION_ID={v}\n"))))
+                    .is_err(),
+                "{v}"
+            );
+        }
         // Not KDE neon, nor a derivative by its ID_LIKE.
         assert!(
             check_supported(Some(&parse("ID=kdeos\nID_LIKE=kde-linux\nVERSION_ID=1\n"))).is_err()
@@ -820,7 +843,8 @@ pub(crate) mod tests {
         assert_eq!(o.get("ANSI_COLOR"), Some("1;31"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(
-            supported_names().contains("AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, FreeBSD 14")
+            supported_names()
+                .contains("AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14")
         );
         // Rolling (decision 2): every snapshot, the next year's too, and
         // one with no VERSION_ID at all.
@@ -1014,7 +1038,7 @@ pub(crate) mod tests {
         // 3.8 (the install images) and 3.10 (preview) by the major.
         assert!(supported("steamos", "3.8.14"));
         assert!(supported("steamos", "3.10.1"));
-        assert!(supported_names().contains("KDE Linux, SteamOS 3, FreeBSD 14"));
+        assert!(supported_names().contains("KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14"));
         // Not SteamOS 2 (Debian) or a 4 until a guest shows it.
         for v in ["2.195", "4.0"] {
             let e = check_supported(Some(&parse(&STEAMOS.replace("3.9.5", v)))).unwrap_err();

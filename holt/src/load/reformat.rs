@@ -561,6 +561,8 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("an ABRoot system".to_string())
     } else if crate::load::kdelinux::of(v).is_some() {
         Some("KDE Linux".to_string())
+    } else if crate::load::gnomeos::of(v).is_some() {
+        Some("GNOME OS".to_string())
     } else if id == Some(crate::steamos::OS_ID) {
         Some("SteamOS".to_string())
     } else if crate::load::tinyhat::of(v).is_some() {

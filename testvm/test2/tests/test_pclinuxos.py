@@ -333,7 +333,8 @@ class KnownLines(unittest.TestCase):
         "Warning: skipped OpenPGP checks for 43 packages from repository: x86_64", "Complete!", "Nothing to do.",
         "Last metadata expiration check: 0:01:44 ago on 2026-12-02 05:39:07.",
         "Removed 12 files, 13 directories (total of 12 MiB). 0 errors occurred.",
-        "in-guest: step: GRUB's default entry is kernel 6.18.66-pclos1's"]
+        "in-guest: step: GRUB's default entry is kernel 6.18.66-pclos1's",
+        "in-guest: step: EFI/BOOT/BOOTX64.EFI is EFI/pclinuxos/grubx64.efi again"]
 
     def test_chatter_goes(self):
         self.assertEqual(self.left("dnf-pclos", *self.CHATTER), [])

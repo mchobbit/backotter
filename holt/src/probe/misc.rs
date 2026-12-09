@@ -136,6 +136,35 @@ pub fn jfs(src: &dyn ByteSource) -> Option<Content> {
 
 #[cfg(test)]
 pub mod sample {
+    /// An erofs superblock (at 1024) of BLOCKS blocks of `1 << BITS` bytes,
+    /// UUID bytes from ID (padded with zeros).
+    pub fn erofs(blocks: u32, bits: u8, id: &str) -> Vec<u8> {
+        let mut img = vec![0u8; 8192];
+        img[1024..1028].copy_from_slice(&0xe0f5_e1e2_u32.to_le_bytes());
+        img[1036] = bits;
+        img[1060..1064].copy_from_slice(&blocks.to_le_bytes());
+        let n = id.len().min(16);
+        img[1072..1072 + n].copy_from_slice(&id.as_bytes()[..n]);
+        img
+    }
+
+    /// A dm-verity hash device's superblock as `veritysetup format` writes
+    /// it (version 1, sha256, 4 KiB blocks).
+    pub fn verity_hash() -> Vec<u8> {
+        let mut img = vec![0u8; 8192];
+        img[0..8].copy_from_slice(b"verity\0\0");
+        img[8..12].copy_from_slice(&1u32.to_le_bytes());
+        img[12..16].copy_from_slice(&1u32.to_le_bytes());
+        for (i, b) in img[16..32].iter_mut().enumerate() {
+            *b = 0x29 + i as u8;
+        }
+        img[32..38].copy_from_slice(b"sha256");
+        img[64..68].copy_from_slice(&4096u32.to_le_bytes());
+        img[68..72].copy_from_slice(&4096u32.to_le_bytes());
+        img[72..80].copy_from_slice(&848_648_u64.to_le_bytes());
+        img
+    }
+
     pub fn swap(pages: u32, label: &str) -> Vec<u8> {
         let mut img = vec![0u8; pages as usize * 4096];
         img[1024..1028].copy_from_slice(&1u32.to_le_bytes());
@@ -168,10 +197,97 @@ pub mod sample {
     }
 }
 
+/// erofs (blkid's `erofs`): its superblock at 1024, magic 0xE0F5E1E2.
+/// Read-only images, never made by load: GNOME OS's /usr slots, KDE Linux's
+/// image files (docs/design/gnome-os.md, "dump" 3).  The block size is
+/// `1 << blkszbits` (9..=16 here, as the kernel takes), the size `blocks`
+/// of it.
+pub fn erofs(src: &dyn ByteSource) -> Option<Content> {
+    let b = src.read_exact_at(1024, 128)?;
+    if le32(&b, 0) != 0xe0f5_e1e2 {
+        return None;
+    }
+    let bits = crate::bytes::u8_at(&b, 12);
+    if !(9..=16).contains(&bits) {
+        return None;
+    }
+    let bs = 1u64 << bits;
+    let d = Obj::new()
+        .set("block_size", bs)
+        .set("size_bytes", u64::from(le32(&b, 36)).saturating_mul(bs));
+    let u = sub(&b, 48, 16);
+    Some(Content {
+        kind: "erofs".into(),
+        usage: "filesystem",
+        uuid: u.iter().any(|&x| x != 0).then(|| uuid(u)),
+        label: crate::bytes::label(sub(&b, 64, 16)),
+        version: None,
+        details: d,
+        extra: None,
+    })
+}
+
+/// A dm-verity hash device's superblock (veritysetup format, blkid's
+/// `DM_verity_hash`, USAGE crypto): "verity\0\0" at 0, its version, the
+/// UUID, the hash algorithm and the block sizes.  The root hash isn't in
+/// it.  GNOME OS's usr-verity partitions hold one.
+pub fn verity_hash(src: &dyn ByteSource) -> Option<Content> {
+    let b = src.read_exact_at(0, 512)?;
+    if sub(&b, 0, 8) != b"verity\0\0" {
+        return None;
+    }
+    let version = le32(&b, 8);
+    let d = Obj::new()
+        .set("hash_type", le32(&b, 12))
+        .set("algorithm", crate::bytes::label(sub(&b, 32, 32)))
+        .set("data_block_size", le32(&b, 64))
+        .set("hash_block_size", le32(&b, 68))
+        .set("data_blocks", le64(&b, 72));
+    let u = sub(&b, 16, 16);
+    Some(Content {
+        kind: "DM_verity_hash".into(),
+        usage: "crypto",
+        uuid: u.iter().any(|&x| x != 0).then(|| uuid(u)),
+        label: None,
+        version: Some(version.to_string()),
+        details: d,
+        extra: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bytes::MemSource;
+
+    /// GNOME OS 51.1-66's /usr and its hash partition, as blkid read them
+    /// on gnomeos51 (GN2): erofs, UUID 693ad15f-..., FSSIZE 3476062208 at
+    /// 4 KiB blocks; DM_verity_hash, UUID 29793894-..., VERSION 1.
+    #[test]
+    fn erofs_and_verity_hash() {
+        let e = erofs(&MemSource(sample::erofs(848_648, 12, "693ad15f06754e64"))).unwrap();
+        assert_eq!(e.kind, "erofs");
+        assert_eq!(e.usage, "filesystem");
+        let j = e.to_json();
+        assert_eq!(
+            j.get("size_bytes").and_then(Value::as_u64),
+            Some(3_476_062_208)
+        );
+        assert_eq!(j.get("block_size").and_then(Value::as_u64), Some(4096));
+        assert!(erofs(&MemSource(vec![0u8; 4096])).is_none());
+        // A block size the kernel doesn't take isn't one.
+        assert!(erofs(&MemSource(sample::erofs(1, 30, "x"))).is_none());
+        let v = verity_hash(&MemSource(sample::verity_hash())).unwrap();
+        assert_eq!(
+            (v.kind.as_str(), v.usage, v.version.as_deref()),
+            ("DM_verity_hash", "crypto", Some("1"))
+        );
+        assert_eq!(
+            v.to_json().get("algorithm").and_then(Value::as_str),
+            Some("sha256")
+        );
+        assert!(verity_hash(&MemSource(vec![0u8; 4096])).is_none());
+    }
     use crate::json::Value;
 
     #[test]

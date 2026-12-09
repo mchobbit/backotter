@@ -8,7 +8,7 @@ sealed to the TPM2 whenever a TPM2 is present. It is written the way
 Vanilla OS (docs/design/vanillaos.md, A/B), Bazzite (docs/design/bazzite.md,
 immutable) and Ubuntu Core (docs/design/ubuntu-core.md, TPM-sealed FDE)
 were, and borrows Aeon's TPM notes (docs/design/aeon.md).
-**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02). The
+**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"). The
 recommendations (R1..R12) and the open questions (Q1..Q11) are at the end.
 Revised the same day after a code review and a fact review: the GNOME OS
 facts are now GNOME 51's own branch, not master's (below).
@@ -629,6 +629,80 @@ partition mounted read-only, the other refusals and the globs.
   repart derives the LUKS2 UUID from the root's PARTUUID); a target
   smaller than the fixed partitions; a raw image missing.
 
+### What GN4 built (load on GNOME OS)
+
+`holt/src/load/gnomeos.rs` (new; tests in `load/gnomeos/tests.rs`,
+`scenarios/gnomeos.rs`), with hooks in `load/commands.rs`, `other/mod.rs`,
+`load/status.rs`, `load/reformat.rs` and `main.rs`. Plans were made from
+GN4's re-dumps of `gnomeos51` and `gnomeos51-tpm` (on Cinqcent, through
+`tests/bs2_plan.rs`; the CLI refuses an x86-64 layout on arm64 Bigfoot).
+
+- **Mounts:** the root, `mount -t btrfs -o subvol=/` (its top level, as the
+  backup has it), from the partition or, on `-tpm`, from `/dev/mapper/root`;
+  the ESP at **`/boot`**, not `/efi`: where the dump's `backup_sources` has it
+  (gpt-auto's automount, "What GN1 found"), with tz=UTC from the dump. No
+  fstab is read (GNOME OS joins the "own tree" list), and `/usr` is not
+  mounted. In format's btrfs step, the subvolumes (home, srv,
+  var/lib/portables, var/lib/machines, var/tmp) are made at the top level.
+- **dm target `verity`:** format makes nothing on a dm-verity device; it
+  notes "dm-0 (erofs) is a dm-verity device on vda4 and vda5". A verity dm
+  over a partition that isn't raw is a problem. GN3's restore stage writes
+  the four slot partitions back byte for byte.
+- **Boot arm** (`gnomeos_boot`, early return in `boot_stage` after KDE
+  Linux's): the marker gate, the atimes, `bko-holt gnomeos-check LAYOUT
+  ESP DISK`, then `efi-dedupe` and `efibootmgr` for `org.gnome.os`
+  (`\EFI\org.gnome.os\shimx64.efi`), then `log-copy` and the atimes back.
+  There is no fstab gate, no chroot, no bootctl and no initramfs.
+  `--no-nvram` and `--removable` get a note.
+- **`gnomeos-check`** (hidden helper; it writes nothing, so it is not in
+  `WRITING_HELPERS`). It reads the restored GPT off the target disk. Each
+  slot's PARTUUIDs, GPT names and types must be the dump's, and their DPS
+  root hash must be the dump's. Then every `EFI/Linux/gnomeos_*.efi`'s
+  `.cmdline` is checked, in section order (the base, then each profile:
+  "main" and "Safe mode"), along with `<uki>.extra.d/*.addon.efi` and
+  `loader/addons/*.addon.efi`. Each `usrhash=` must be a slot's root hash
+  and not the empty slot's; a usrhash that the dump flagged as a half
+  version stays a warning. The booted version's UKI must be there and boot
+  the booted slot. shim and systemd-boot must be there, and the dump's
+  `EFI/` file sizes must match (a `bootctl install` fails it); other
+  `loader/` sizes are warnings. A `loader/addons` addon whose usrhash=
+  leads nowhere is a warning: the dump does not list those addons, and
+  the slots' hashes are already checked against the dump's. Exit 0, 1 on
+  a mismatch, 2 on usage, 3 when it couldn't check.
+- **Marker and status:** `etc/machine-id` (`restored_marker`); `status`
+  skips the fstab check for GNOME OS.
+- **LUKS:** the kept header is restored and opened as `root` with
+  `--key-file luks-root=FILE`. `KeptHeaderKeyNeeded` gets a GNOME OS
+  wording: the recovery key as text, the dashed groups exactly, with no
+  newline (`printf %s KEY > FILE`).
+- **Notes:** TPM2 (same machine: unattended if every PCR predicts as
+  before, unconfirmed on a real machine), with 51's re-seal: `run0
+  /usr/lib/systemd/systemd-pcrlock remove-policy`; `run0
+  /usr/lib/systemd/systemd-pcrlock make-policy --location=770
+  --pcr=0+1+2+3+4+5+7+11+14+15`; `run0 systemd-cryptenroll
+  --wipe-slot=tpm2 --tpm2-device=auto /dev/disk/by-partlabel/root` (no
+  `--tpm2-public-key-policyref`). Also notes for Secure Boot's
+  `loader/keys` (bko-holt enrols none), for `--fit-largest` (the root
+  alone grows; GN1's PCR 5 finding) and for the unencrypted case.
+- **v1 problems:** `--new-uuids`; the dump's refusals; a layout other than
+  `gnomeos-usr-ab`; no marker; BIOS; a slot partition that isn't raw, or a
+  non-empty one without an image; an encrypted root without a kept header;
+  `--reformat`; a backup source other than `/`, the ESP and the raw
+  partitions (a DPS `home`, an fstab line: its files would land in the
+  root and be covered at boot); a `/` that isn't the btrfs top level, or a
+  default subvolume other than 5. format skips dm-verity devices on GNOME
+  OS only.
+- **Plans from the re-dumps** (target `vdb`): `gnomeos51` and
+  `gnomeos51-tpm` plan with 0 problems and 0 violations. `-tpm` with
+  `--fit-largest 20` grows vda6 alone (84854744 -> 95340504 sectors).
+  `--new-uuids` is refused (2 problems).
+
+**Left for GN7:** the raw staging step in ht1.sh (the images under
+`/.bko-holt/rawpart/` before the backup); restored boots on the same TPM
+and on the source's `uefi-vars.fd`, and the fresh setup-mode store (cells
+c, d); the re-seal step; judge.py's rules (the raw partitions, the ESP at
+`/boot`); and the swap file (GN6/GN7, untouched here).
+
 ### TPM2: what a restore promises
 
 GNOME OS seals the root's key in **one** `systemd-tpm2` LUKS token
@@ -950,6 +1024,102 @@ in `-tpm`:
 - **Not tried:** a homed user (R7's refusal stands), the installer's own
   layout (path 2), a real TPM.
 
+### What GN2 found
+
+Built 2026-12-08 on the `og1/20261208` branch (Bigfoot as controller), from
+dumps of overlays (`vm-run --ram`) of `gnomeos51` and `gnomeos51-tpm` on
+Cinqcent under `cmp-run.sh --reserve 3 9`, first with the old dump, then with
+GN2's: in each guest a plain dump, one after `umount /boot` (the automount
+left), and on `gnomeos51` one after the inactive pair was deleted and the
+guest rebooted (the initrd's repart remade it as p7/p8). Every dump exits 0
+with no refusal; the new ones have `layout: gnomeos-usr-ab`.
+
+**The two open checks.**
+1. *erofs on verity is told by `CRYPT-VERITY-`*: yes. `/usr` is
+   `/dev/mapper/usr` (dm-0), dm uuid
+   `CRYPT-VERITY-297938942aad409eb3aa2266c08dbe73-usr`, table `verity 1
+   <data> <hash> 4096 4096 ... sha256 <roothash> <salt> 1
+   panic_on_corruption`, slaves the booted usr and usr-verity partitions. The
+   UUID in it is the hash superblock's, **the same in both slots** (as GN1
+   saw), so a slot is found by its slaves and PARTUUIDs, never by it. The
+   old dump gave it `target: crypt, crypt_type: VERITY`; now `target:
+   verity` with `data_device` and `hash_device` (by the slaves' content).
+2. *`gnomeos_usr_empty` never ranks newest*: it doesn't. With the empty pair
+   remade, `updatectl list host` shows `empty installed+incomplete` and
+   `systemd-sysupdate list` makes 51.1-70 (the feed's newest) the candidate;
+   the old dump listed a version "empty" (in usr and usr-verity, missing from
+   the kernel transfer) ranked last by vercmp ("51.1-66", "51.1", "empty"),
+   never newest. GN2 makes it no version at all: on `org.gnome.os` the
+   installer's pair is an empty slot like sysupdate's `_empty`
+   (`sysupdate::gnomeos::EMPTY_LABELS`), and GNOME OS's `rawpart` rule
+   takes it as `Pick::Empty` (its entry kept, zeros written, no backup
+   source). The old dump took it as an image (GENERIC knows only `_empty`).
+   (`updatectl`'s own list order is not a ranking: it put 51.rc-2 above
+   51.1-70.)
+
+**What the old dump got wrong, and GN2 fixed** (holt/src/sysupdate/gnomeos.rs,
+on top of the generic sysupdate.rs; report.rs, rawpart.rs, probe/misc.rs,
+osrel.rs, redact/):
+- refused outright: no `org.gnome.os` row (now `("org.gnome.os", "51",
+  "GNOME OS 51")`; `master`, 50 and 52 refused);
+- every usr and usr-verity partition and the verity device had `content:
+  null`: blkid's `erofs` and `DM_verity_hash` are now probed (the erofs
+  superblock at 1024, the verity one at 0) and named; the GPT type names
+  `Linux /usr verity (x86-64)` (and signature, ARM-64) added;
+- no LUKS header kept unless asked: the root's (`vda6`, label `luks-root`,
+  tokens `systemd-recovery` and `systemd-tpm2`, keyslots 2 and 0, pbkdf2)
+  is now kept by default, as on Ubuntu Core, and a header dump couldn't keep
+  is a GNOME OS refusal (`GnomeOs::require_headers`). luksHeaderBackup ran in
+  the guest (16 MiB, the data offset);
+- the loader was right only by the side door (BootCurrent `\EFI\org.gnome.os\shimx64.efi`
+  on `-tpm`; no File node on `gnomeos51`'s fresh store): now named by the ESP's `EFI/org.gnome.os/shimx64.efi`
+  (`boot.loader.shim`, `loader_path` `EFI/systemd/systemd-bootx64.efi`,
+  `via_shim`), whatever BootCurrent says.
+
+**What was right already** (and is kept): `/` the btrfs top level
+(`subvol=/`, subvolid 5), a backup source `/` from `/` with `/etc`'s
+confext overlay and `/usr`'s erofs no layout mounts, so the backup's
+non-recursive bind sees the root's own `etc` (the upper); the root's source
+now carries GNOME OS's note. The ESP is a source at `/boot` (gpt-auto,
+`timeout=120`); with `/boot` unmounted, dump's automount trigger mounted it
+again, and the dump was the same. `generator: prebuilt, in: uki`, two UKIs
+(`gnomeos_51.1-66.efi`, `gnomeos_51.1.efi`), each with profiles `ID=main`
+and `TITLE=Safe mode`, no `.extra.d`, blessed. The four slot partitions
+are raw images by the DPS types (B 51.1-66 on vda4/vda5, booted; A 51.1 on
+vda2/vda3).
+
+**`boot.sysupdate.gnomeos`** (new): the slots (version or empty, usr and
+verity partitions, the DPS root hash from their PARTUUIDs, booted by
+`/usr`'s slaves); each UKI's `usrhash=`es (main, every profile, every addon)
+and the slot each leads to (51.1-66 → B, 51.1 → A, both matching, and the
+command line's usrhash is B's); `pending` partitions; `usr` (dm-0, verity,
+slaves); `root` (device, encrypted, token types, `etc/machine-id` present);
+`esp` (`/boot`, automount, no fstab, shim, systemd-boot); `swap_files`.
+Refusals: os-release not GNOME OS with its transfers, a missing usr or
+usr-verity transfer, `/usr` not an erofs on dm-verity, `/usr`'s slaves no
+slot, `/` not the btrfs top level, no `root` partition, no ESP mounted, a
+partition of sysupdate's partial or pending type, a running
+`systemd-sysupdate` (by argv[0]; the idle `systemd-sysupdated` isn't one), a
+newer UKI not yet blessed (`+L-D`), an active homed home (a loop device of a
+`*.home` file), a second disk with GNOME OS slots, the root's header not
+kept. Warnings: a UKI whose usrhash no slot holds (after the pair was
+deleted, 51.1's UKI: "a half version, kept as is"), a half slot, the booted
+version's UKI still counting.
+
+**Seen besides.** The swap: 51.1-66 swaps on `/dev/loop0` backed by
+`/swap/default-swap` (on the root, 33255370752 bytes, about 31 GiB); `storage.swaps` lists `/dev/loop0`
+(device `loop0`), and `gnomeos.swap_files` names the file; the archivers
+still have to keep it sparse or leave it out (GN6/GN7). The verity
+partitions of an empty slot have no content and no type flag but
+`GUID:60` (usr `GUID:59`). On both guests the restore marker
+`etc/machine-id` is there. `updatectl`/`systemd-sysupdate list` reach the
+CDN from the guest (51.1-70 offered).
+
+**Not done here** (later pieces): the scenario fake tree (the unit tests use
+the guests' own transfers, os-release, mount table and PARTUUIDs); load's
+side of `target: verity` (GN4: today's load plans were not run on these
+dumps); the `sysupdate_mounts`, boot arm and markers (GN4).
+
 ## Tests
 
 **SticTest1** (`testvm/stictest1/gnomeos51`): the root btrfs fixture as
@@ -1160,8 +1330,8 @@ Order (S = serial, P = runs in parallel with the line above):
 |---|---|---|---|
 | F1 | **Done 2026-12-02.** GN1 rest: find the real cause of the failed update and fix it. Rebuild `gnomeos51` and update into B. Build `-tpm` (swtpm, pcrlock, unattended twice). Boot both slots. Copy to a second host. Settle every *check*. Write "What GN1 found". Commit. Delete `.failed1-3` and `dbg.*` | — | 1 d |
 | F2 (P) | GN3 review at High, then the fix. Diff a14c3e3 + 06a9a59 | — | 0.3 d |
-| F3 (S) | GN2 dump from F1's real dumps. Settle the two open checks: erofs-on-verity by `CRYPT-VERITY-`, and that `gnomeos_usr_empty` does not rank as newest | F1 | 1.5 d |
-| F4 (S) | GN4 load | F2, F3 | 1.25 d |
+| F3 (S) | **Done 2026-12-08** ("What GN2 found"). GN2 dump from F1's real dumps. Settle the two open checks: erofs-on-verity by `CRYPT-VERITY-` (yes), and that `gnomeos_usr_empty` does not rank as newest (it doesn't; it is an empty slot now) | F1 | 1.5 d |
+| F4 (S) | **Done 2026-12-09** ("What GN4 built"). GN4 load | F2, F3 | 1.25 d |
 | F5 (P) | GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
 | F6 (P) | GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
 | F7 (S) | GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
@@ -1177,9 +1347,9 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 | # | Piece | Effort |
 |---|---|---|
 | GN1 | **Done 2026-12-02** ("What GN1 found"). Fetch the 51.1 ISO from its versioned URL into rebuild-inputs (the user's OK first), pin our SHA-256. `make-gnomeos.sh` by R2's path, both guests on Chopin, `-tpm` re-enrolled with pcrlock, the one update into B pinned as `host@51.1-NN`, copied to a second host (same sha256), `rebuild-one.sh` lines. Settle every *check*: os-release (VERSION_ID, IMAGE_VERSION), the partition numbers, the verity hash partitions' blkid type, the `/etc` upper's whiteouts, the pcrlock PCR set (`systemd-pcrlock predict`, `pcrlock.json`), the recovery key as `--key-file`, the B slot's content, `loader/keys` on the ESP, which NVRAM entry the guest boots (fbx64's?), the `/efi` automount's idle timeout, `cryptsetup` and avahi in the image, `gnome.initial-setup=0`, sshd by SMBIOS credentials under Secure Boot, a restore marker file, room. Write "What GN1 found" here. Done when both boot alone to SSH, `-tpm` unattended twice, and both slots boot | 1.5 d |
-| GN2 | dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (generic, R11) and the GNOME OS part; `boot.sysupdate`; verity by `crypt_type` in `dm_json`; erofs detection; the prebuilt-in-UKI initramfs; `backup_sources` (the physical root); the `/efi` automount triggered so the ESP is a source; the loader named explicitly (shim at `EFI/org.gnome.os`), not from BootCurrent; LUKS headers kept by default with a GNOME OS `require_headers` refusal; the v1 refusals; `redact.rs` (a pattern for versioned labels, `_empty`, the modhex key); a scenario fake tree; unit tests | 1.5 d |
+| GN2 | **Done 2026-12-08** ("What GN2 found"; the scenario fake tree not built: unit tests on the guests' own values, and real dumps). dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (generic, R11) and the GNOME OS part; `boot.sysupdate`; verity by `crypt_type` in `dm_json`; erofs detection; the prebuilt-in-UKI initramfs; `backup_sources` (the physical root); the `/efi` automount triggered so the ESP is a source; the loader named explicitly (shim at `EFI/org.gnome.os`), not from BootCurrent; LUKS headers kept by default with a GNOME OS `require_headers` refusal; the v1 refusals; `redact.rs` (a pattern for versioned labels, `_empty`, the modhex key); a scenario fake tree; unit tests | 1.5 d |
 | GN3 | Raw GPT partitions (generic, High): dump's raw sources for partitions (usr, usr-verity and verity hash) under `/.bko-holt/rawpart/`, `rawvol.rs` partition targets, format's skip, exact sizes, the image checks, an empty slot's GPT entry kept and zeros written (R6); the online staging step's shared helper (used by ht1.sh in GN7 and bs1-backup in GN10); scenario and unit tests | 1.25 d |
-| GN4 | load (High): the `sysupdate_mounts` set (root by type and label, ESP at `/efi`, no `/usr`); the early-return `sysupdate_boot` arm (no fstab check, no chroot, the log, `efi_entries`) and its check script (usrhash against PARTUUIDs, every profile and addon); a `restored_marker` entry and `status`; the GNOME OS `KeptHeaderKeyNeeded` hint (recovery key as text); the TPM note and 51's re-seal commands in the plan; the v1 plan problems; `--fit-largest` on root only with GN1's PCR 5 finding; tests | 1.25 d |
+| GN4 | **Done 2026-12-09** ("What GN4 built"; the ESP at `/boot`, where the backup has it). load (High): the `sysupdate_mounts` set (root by type and label, ESP at `/efi`, no `/usr`); the early-return `sysupdate_boot` arm (no fstab check, no chroot, the log, `efi_entries`) and its check script (usrhash against PARTUUIDs, every profile and addon); a `restored_marker` entry and `status`; the GNOME OS `KeptHeaderKeyNeeded` hint (recovery key as text); the TPM note and 51's re-seal commands in the plan; the v1 plan problems; `--fit-largest` on root only with GN1's PCR 5 finding; tests | 1.25 d |
 | GN5 | Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
 | GN6 | SticTest1 `gnomeos51`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | GN7 | HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |

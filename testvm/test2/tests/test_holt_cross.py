@@ -412,7 +412,8 @@ class HoltCrossSysrootLock(unittest.TestCase):
         out, info = os.path.join(d, "t2", "CODE", "cross", "freebsd"), os.path.join(d, "info.json")
         env = dict(os.environ, HOME=home, BKO_WORK=work, HOLT_CROSS_CACHE=cache, HOLT_SRC=src, HOLT_OUT=out,
                    HOLT_LOGS=os.path.join(d, "logs"), HOLT_INFO=info, TMPDIR=os.path.join(d, "tmp"),
-                   PATH=bind + os.pathsep + os.environ["PATH"], LOCKF=lockf, PROBE=probe)
+                   PATH=bind + os.pathsep + os.environ["PATH"], LOCKF=lockf, PROBE=probe,
+                   HOLT_CROSS_LLVM_ROOT=os.path.join(d, "nollvm"))
         r = subprocess.run([BASH, os.path.join(H1D, "holt-cross.sh"), "freebsd"], capture_output=True, text=True,
                            env=env, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -468,6 +469,8 @@ class HoltCrossTier3(unittest.TestCase):
         env = dict(os.environ, HOME=home, BKO_WORK=work, HOLT_CROSS_CACHE=cache, HOLT_SRC=src, HOLT_OUT=out,
                    HOLT_LOGS=os.path.join(d, "logs"), HOLT_INFO=info, TMPDIR=tmp,
                    PATH=bind + os.pathsep + os.environ["PATH"], PROBE=probe,
+                   # (the fake clang and ld.lld, not a /usr/lib/llvm-N's: Bigfoot has one)
+                   HOLT_CROSS_LLVM_ROOT=os.path.join(d, "nollvm"),
                    FAKE_ELF=elf(os.path.join(d, "fake-elf"), note_flags=6, interp="/usr/libexec/ld.so", osabi=12))
         r = subprocess.run([BASH, os.path.join(H1D, "holt-cross.sh"), plat], capture_output=True, text=True,
                            env=env, timeout=120)

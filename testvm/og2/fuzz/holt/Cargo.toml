@@ -1,0 +1,158 @@
+# OtterGrind2's holt fuzz targets (docs/design/ottergrind2.md §4.1): each
+# a 3-line libFuzzer wrapper over og2-targets' body of the same name.
+# Built only by cargo-fuzz on nightly, on an overlaid copy (overlay/apply.sh;
+# og2-targets' feature `overlay`), after OG2-1 vendors libfuzzer-sys and
+# commits this workspace's Cargo.lock.  Never part of a stable local build.
+[package]
+name = "og2-fuzz-holt"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+og2-targets = { path = "../../targets", features = ["overlay"] }
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parttable"
+path = "fuzz_targets/parttable.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "probe"
+path = "fuzz_targets/probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nvlist"
+path = "fuzz_targets/nvlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lvmtext"
+path = "fuzz_targets/lvmtext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lzma"
+path = "fuzz_targets/lzma.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fatfs"
+path = "fuzz_targets/fatfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grubprefix"
+path = "fuzz_targets/grubprefix.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "efi"
+path = "fuzz_targets/efi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "geli"
+path = "fuzz_targets/geli.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "luks"
+path = "fuzz_targets/luks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "luksfetch"
+path = "fuzz_targets/luksfetch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonin"
+path = "fuzz_targets/jsonin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secrets"
+path = "fuzz_targets/secrets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "squashfs"
+path = "fuzz_targets/squashfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grubenv"
+path = "fuzz_targets/grubenv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "softraid"
+path = "fuzz_targets/softraid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "atimes"
+path = "fuzz_targets/atimes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout"
+path = "fuzz_targets/layout.rs"
+test = false
+doc = false
+bench = false

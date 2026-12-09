@@ -1173,16 +1173,20 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 /// write again.  Each read of the magic drops the disk's cache first, so it
 /// is the disk's and not the zeros the partition stage wrote there through
 /// it (which, cached, hid the superblock from GRUB too, until the restore's
-/// reads pushed them out), nor a copy older than what NILFS2 wrote since;
-/// when NILFS2 put the magic back itself, its superblock is left as it
-/// wrote it.
+/// reads pushed them out), nor a copy older than what NILFS2 wrote since.
+/// Each write of it does too: dd's 2 bytes are a read-modify-write of the
+/// whole disk's cached block, and NILFS2 writes through the partition,
+/// whose cache is another, so a block cached by the last read (the `sync`
+/// that follows it commits a superblock) would put an older superblock
+/// back over NILFS2's.  When NILFS2 put the magic back itself, its
+/// superblock is left as it wrote it.
 pub(crate) const GRUB_BIOS_NILFS2: &str = "d=$1; shift; n=$(blockdev --getsize64 \"$d\") || exit; o=$(( (n / 4096 - 1) * 4096 + 6 )); \
 get() { blockdev --flushbufs \"$d\" && m=$(dd if=\"$d\" bs=1 skip=\"$o\" count=2 status=none | od -An -tx1 | tr -d ' \\n'); }; get || exit; [ \"$m\" = 3434 ] || exec \"$@\"; \
-put() { printf \"$1\" | dd of=\"$d\" bs=1 seek=\"$o\" count=2 conv=notrunc,fsync status=none; }; back() { get && [ \"$m\" = 3434 ] || put 44; }; \
+put() { blockdev --flushbufs \"$d\" && printf \"$1\" | dd of=\"$d\" bs=1 seek=\"$o\" count=2 conv=notrunc,fsync status=none; }; back() { get && [ \"$m\" = 3434 ] || put 44; }; \
 echo \"$d: its last 4 KiB is a NILFS2 superblock (the last partition's, which ends at the disk's end): its magic cleared while GRUB looks at the whole disk\"; \
 i=1; while :; do sync; put '\\000\\000' || exit; trap 'back; exit 1' HUP INT TERM; \"$@\"; r=$?; trap - HUP INT TERM; \
 get || { put 44; exit 1; }; [ \"$m\" = 3434 ] || { put 44 || r=1; break; }; [ \"$r\" -ne 0 ] && [ \"$i\" -lt 3 ] || break; i=$((i + 1)); \
-echo \"$d: NILFS2 wrote that superblock back while GRUB ran: its magic cleared again, run $i of 3\"; done; exit \"$r\"";
+echo \"$d: GRUB exited $r with that superblock back on the disk (NILFS2 wrote it while GRUB ran): its magic cleared again, run $i of 3\"; done; exit \"$r\"";
 
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
 /// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by

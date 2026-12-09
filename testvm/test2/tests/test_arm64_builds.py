@@ -224,9 +224,16 @@ class RoundSums(unittest.TestCase):
         r = self.host_part("chopin", "--host", "chopin", "r1")
         self.assertEqual(r.returncode, 2)
         self.assertIn("--host chopin: --units LIST says what to build here", r.stderr)
+        # An x86_64 machine isn't the arm64 host: a uname that says so, whatever runs the test
+        # (on Bigfoot, an aarch64 Linux, the part would go on to build).
+        un = os.path.join(self.w.bin, "uname")
+        with open(un, "w") as f:
+            f.write(f'#!/bin/sh\n[ "$1" = -m ] && {{ echo x86_64; exit 0; }}\nexec {shutil.which("uname")} "$@"\n')
+        os.chmod(un, 0o755)
         r = self.host_part("chopin", "--host", "bigfoot", "--units", "linux-arm64", "--arch", "arm64", "r1")
-        self.assertEqual(r.returncode, 2)   # this Mac isn't an aarch64 Linux
-        self.assertIn("--host bigfoot: this is a", r.stderr)
+        os.unlink(un)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--host bigfoot: this is a x86_64 machine, not aarch64", r.stderr)
         r = self.host_part("chopin", "--arch", "sparc", "--sums", "r1")
         self.assertEqual(r.returncode, 2)
         self.assertIn("--arch: amd64, arm64, amd64,arm64 or all, not sparc", r.stderr)

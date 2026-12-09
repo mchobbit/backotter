@@ -73,6 +73,9 @@ class Janitor(unittest.TestCase):
                         BKO_JANITOR_MOUNTS_FILE=self.mountf, BKO_JANITOR_TOPS=self.b,
                         BKO_JANITOR_DISKS=self.t, BKO_JANITOR_BWLIMIT="1000000",
                         BKO_JANITOR_STAGE_FLOOR_GIB="0", BKO_JANITOR_PROTECT="",
+                        # the disk alarm is test_report_alarm's: not the test machine's free space
+                        # (a small /tmp, as Bigfoot's 31 GiB tmpfs, is under the 80 GiB floor)
+                        BKO_JANITOR_ALARM_PCT="101", BKO_JANITOR_FLOOR_GIB="0",
                         # a test can't age a ctime; the ctime tests turn it back on
                         BKO_JANITOR_CTIME="0", BKO_JANITOR_REQUIRE_MOUNT="0")
         # macOS's sync takes no files and flushes every disk (seconds): a stub that logs its

@@ -468,6 +468,7 @@ class HoltCrossTier3(unittest.TestCase):
         env = dict(os.environ, HOME=home, BKO_WORK=work, HOLT_CROSS_CACHE=cache, HOLT_SRC=src, HOLT_OUT=out,
                    HOLT_LOGS=os.path.join(d, "logs"), HOLT_INFO=info, TMPDIR=tmp,
                    PATH=bind + os.pathsep + os.environ["PATH"], PROBE=probe,
+                   HOLT_LLVM_DIR=os.path.join(d, "no-llvm"),   # (not a Linux host's /usr/lib/llvm-N: bind's stubs)
                    FAKE_ELF=elf(os.path.join(d, "fake-elf"), note_flags=6, interp="/usr/libexec/ld.so", osabi=12))
         r = subprocess.run([BASH, os.path.join(H1D, "holt-cross.sh"), plat], capture_output=True, text=True,
                            env=env, timeout=120)

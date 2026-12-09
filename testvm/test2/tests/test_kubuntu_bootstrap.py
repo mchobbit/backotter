@@ -7,14 +7,20 @@ module's NVMe slip), mount options, /etc/fstab and /etc/crypttab to the
 byte as the fstab module's Python formats them, GRUB's command line and the
 grubcfg module's rewrite of /etc/default/grub, localecfg's locale.gen and
 locale.conf, the users module's /etc/hosts, the passphrase file's shape.
-No root, no disk: the script stops at its root check.  Nothing here needs
-more than bash 3.2."""
+The rehearsal's BackShot1 phase: what it stages (`backshot1 stage`'s
+scripts), and bs1-luks's family D on the installer's own crypttab (its
+"luks-UUID UUID=UUID none " line, no options and a trailing space) in a fake
+root, against what the rehearsal then checks on the guest (want_crypttab,
+want_record).  No root, no disk: the script stops at its root check.  Only
+that bs1-luks run needs bash 4 (it is skipped without one); the rest runs
+on bash 3.2."""
 
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -25,8 +31,10 @@ if os.geteuid() == 0:
 TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "kubuntu-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "kubuntu-bootstrap-qemu.sh"
+BS1 = TESTVM / "realworld" / "backshot1"
 BASH = shutil.which("bash")
 TEXT = SCRIPT.read_text()
+QTEXT = QEMU.read_text()
 UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
 MAP = "luks-" + UUID
 
@@ -404,6 +412,190 @@ class Scripts(unittest.TestCase):
         self.assertIn("kubuntu-bootstrap.sh $SERIAL", q)
         self.assertIn("BKO-KUBUNTU-INSTALL-OK", q)
         self.assertIn("BKO-KUBUNTU-INSTALL-OK", TEXT)
+
+
+class RehearsalBs1(unittest.TestCase):
+    """The rehearsal's BackShot1 phases, as text: the fake mybig512, the
+    scripts `backshot1 stage` puts on the drive, the four boots."""
+
+    def test_stages_what_backshot1_stage_does(self):
+        stage = (BS1 / "backshot1").read_text()
+        m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', stage, re.M)
+        self.assertTrue(m, "no stage scp line in backshot1")
+        ours = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M)
+        self.assertTrue(ours)
+        self.assertEqual(ours.group(1).split(), m.group(1).split(","))
+        for x in ours.group(1).split():
+            self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
+        self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_the_drive_is_a_fake_mybig512(self):
+        self.assertIn("BIG=mybig512", QTEXT)
+        self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
+        self.assertNotIn("mkfs.ext4", QTEXT)
+        # thinkpad.conf's label, which bs1-luks puts in crypttab's key spec.
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+
+    def test_four_boots(self):
+        for want in ("vm rescue rescue", "vm kubuntu drive", "vm kubuntu-drive drive", "vm kubuntu-nodrive\n",
+                     "adopt kubuntu\n", "bs1-verify --unlock", "UNLOCK=drive", "UNLOCK=attended",
+                     "no_leak /etc /root /var/log /boot"):
+            self.assertIn(want, QTEXT)
+        # The drive boot types nothing; the nodrive one waits out the keyscript first.
+        drive = QTEXT[QTEXT.index("vm kubuntu-drive drive"):QTEXT.index("vm kubuntu-nodrive")]
+        self.assertNotIn("typer ", drive)
+        delays = re.search(r"^    typer kubuntu-nodrive ((?:\d+ ?)+)$", QTEXT, re.M)
+        self.assertTrue(delays)
+        self.assertGreaterEqual(min(int(d) for d in delays.group(1).split()), 60)
+
+    def test_record_fields(self):
+        r = subprocess.run([BASH, "-c", f"BIG=mybig512\n{function('want_record', QTEXT)}want_record {UUID}"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout, f"family=D generator=initramfs-tools volumes={MAP}:{UUID}:D label=mybig512 "
+                                   "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
+
+
+def modern_bash():
+    for b in ("bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"):
+        try:
+            out = subprocess.run([b, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0 and out.stdout.strip().isdigit() and int(out.stdout.strip()) >= 4:
+            return b
+    return None
+
+
+BASH4 = modern_bash()
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o755)
+
+
+@unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+class AdoptFamilyD(unittest.TestCase):
+    """bs1-luks's luks_adopt, rerun and luks_off on a fake Kubuntu 26.04.1 as
+    kubuntu-bootstrap.sh leaves it: systemd, initramfs-tools, the root's
+    LUKS2 volume luks-UUID opened by cryptroot, and the installer's crypttab
+    (crypttab_text: its comments, then "luks-UUID UUID=UUID none " with no
+    options).  Family D: BackShot1's keyscript as the line's only option,
+    the key field none kept; the rehearsal's want_crypttab and want_record
+    are what this writes."""
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="kub-adopt-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        self.bin = t / "bin"
+        self.bin.mkdir()
+        self.here = t / "drive/backshot1"
+        (self.here / "keys").mkdir(parents=True)
+        shutil.copy(BS1 / "bs1-unlock-key", self.here / "bs1-unlock-key")
+        (self.here / "keys/disk-passphrase").write_text("s3cretpassphrase")
+        for d in ("boot", "etc/initramfs-tools/hooks"):
+            (t / d).mkdir(parents=True)
+        (t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz-7.0.0-28-generic root=/dev/mapper/{MAP} ro quiet "
+                                        f"cryptdevice=UUID={UUID}:{MAP} splash\n")
+        r = subprocess.run([BASH, "-c", function("crypttab_line") + function("crypttab_text") + f"crypttab_text {MAP} {UUID}"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.tab = r.stdout
+        self.assertTrue(self.tab.endswith(" none \n"))
+        (t / "crypttab").write_text(self.tab)
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$3" = -T ]; then echo /; exit 0; fi
+            case "$2" in TARGET) echo "{t}/drive" ;; SOURCE) echo /dev/sdb1 ;; FSTYPE) echo xfs ;; esac
+            """))
+        exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
+        exe(self.bin / "cryptsetup", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "modinfo", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # The remade image: the keyscript and the record when the line in
+        # crypttab gives cryptroot the keyscript (its hook copies it).
+        rel = str(t).lstrip("/")
+        exe(self.bin / "lsinitramfs", textwrap.dedent(f"""\
+            #!/bin/sh
+            echo usr/lib/modules/7.0.0-28-generic/kernel/drivers/usb/storage/usb-storage.ko.zst
+            if grep -q "keyscript={t}/usr/local/lib/backshot1/unlock-key" "{t}/crypttab"; then
+                echo "{rel}/usr/local/lib/backshot1/unlock-key"
+                echo "{rel}/etc/backshot1/luks-unlock"
+            fi
+            """))
+
+    def adopt(self, what="luks_adopt"):
+        t = self.t
+        script = textwrap.dedent(f"""\
+            set -uo pipefail
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
+            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
+            LK_ITH_HOOK="{t}/etc/initramfs-tools/hooks/backshot1" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
+            here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=BKOKUBTEST
+            internal_disk() {{ echo nvme0n1; }}
+            is_abroot() {{ false; }}
+            lk_generator() {{ echo initramfs-tools; }}
+            lk_luks_volumes() {{ echo "/dev/nvme0n1p3 {UUID} {MAP}"; }}
+            lk_early() {{ [[ $1 == {MAP} ]]; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; date >"{t}/boot/initrd.img-7.0.0-28-generic"; }}
+            {what}
+            """)
+        r = subprocess.run([BASH4, "-c", script], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("command not found", r.stderr)
+        return r.stdout + r.stderr
+
+    def remakes(self):
+        p = self.t / "remakes"
+        return len(p.read_text().splitlines()) if p.exists() else 0
+
+    def rehearsal(self, body):
+        r = subprocess.run([BASH, "-c", "BIG=mybig512\n" + function("want_crypttab", QTEXT) +
+                            function("want_record", QTEXT) + body], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_adopt_rerun_and_off(self):
+        t = self.t
+        ks = f"{t}/usr/local/lib/backshot1/unlock-key"
+        out = self.adopt()
+        self.assertIn(f"family D (initramfs: initramfs-tools): {MAP}:{UUID}:D", out)
+        # crypttab: the comments as they were, the line as the rehearsal
+        # wants it (but the fake root's keyscript path).
+        want = self.rehearsal(f"want_crypttab {UUID}").replace("/usr/local/lib/backshot1/unlock-key", ks)
+        self.assertEqual(want, f"{MAP}\tUUID={UUID}\tnone\tkeyscript={ks}\n")
+        self.assertEqual((t / "crypttab").read_text(), CRYPTTAB_HEADER + "\n" + want)
+        self.assertEqual((t / f"etc/backshot1/orig/{str(t / 'crypttab').replace('/', '%')}").read_text(), self.tab)
+        # The record, read as the rehearsal reads it on the guest.
+        fields = re.search(r"^REC_FIELDS='(.*)'$", QTEXT, re.M).group(1)
+        r = subprocess.run([BASH, "-c", f'. "{t}/etc/backshot1/luks-unlock" && {fields}'], capture_output=True, text=True)
+        self.assertEqual(r.stdout, self.rehearsal(f"want_record {UUID}"))
+        self.assertEqual(Path(ks).read_text(), (BS1 / "bs1-unlock-key").read_text())
+        hook = (t / "etc/initramfs-tools/hooks/backshot1").read_text()
+        self.assertIn("manual_add_modules", hook)
+        self.assertRegex(hook, r"for m in [^;]*\bxfs\b")
+        self.assertEqual(self.remakes(), 1)
+
+        out = self.adopt()
+        self.assertIn(f"{MAP}:{UUID}:D", out)
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual(self.remakes(), 1)
+        self.assertEqual((t / "crypttab").read_text(), CRYPTTAB_HEADER + "\n" + want)
+
+        self.adopt("luks_off")
+        self.assertEqual((t / "crypttab").read_text(), self.tab, "--luks-off brings the installer's line back, its space too")
+        self.assertFalse(Path(ks).exists())
+        self.assertFalse((t / "etc/initramfs-tools/hooks/backshot1").exists())
+        self.assertFalse((t / "etc/backshot1").exists())
+        self.assertEqual(self.remakes(), 2)
+
+    def test_crypttab_line_as_bs1_luks_reads_it(self):
+        # The installer's line has three fields: key none, options none.
+        script = f'. "{BS1}/bs1-luks"; lk_tab_line "$1" {MAP} /dev/nvme0n1p3 {UUID}'
+        r = subprocess.run([BASH4, "-c", script, "x", str(self.t / "crypttab")], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, "none -\n"), r.stderr)
 
 
 if __name__ == "__main__":

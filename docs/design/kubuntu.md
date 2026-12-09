@@ -6,7 +6,8 @@ stick. It lays out the disk the way Kubuntu's own installer does when a person
 picks "Erase disk", "Encrypt system" and btrfs. The installer is Calamares
 3.3.14-0ubuntu25 with kpmcore 25.12.3. The result is a stock installer-made
 system for BackShot1. bs1-adopt adds family D's unlock afterwards.
-`kubuntu-bootstrap-qemu.sh` rehearses the install in QEMU. Unit tests are in
+`kubuntu-bootstrap-qemu.sh` rehearses the install and BackShot1's adopt and
+unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_kubuntu_bootstrap.py`.
 
 ## How the script replays the installer
@@ -148,12 +149,39 @@ testvm/realworld/kubuntu-bootstrap-qemu.sh TEST_IMG \
 
 `TEST_IMG` comes from `stick/make-img.sh --test`. The rehearsal runs in
 QEMU with an 8 GiB guest, a 40 GiB NVMe disk with serial BKOKUBTEST, and
-OVMF with Secure Boot supported but off. It has two boots:
+OVMF with Secure Boot supported but off. The drive is a fake mybig512: one
+12 GiB XFS partition labelled `mybig512`, as the A100's is. The rescue
+stick stages it over SSH the way mybig512 is staged: the script and the
+ISO in `backshot1/kubuntu/`, the keys in `backshot1/keys/`. It has four
+boots:
 
-1. **The rescue run and teardown checks.**
-2. **The disk alone, from NVRAM.** The passphrase is typed through the
-   QEMU monitor. Then the layout, crypttab, GRUB, ESP and package checks
-   run, as listed in the script's header.
+1. **rescue.** The install, then the teardown checks.
+2. **kubuntu.** The disk and the drive, from NVRAM. The passphrase is typed
+   through the QEMU monitor. Then the layout, crypttab, GRUB, ESP and
+   package checks run, as listed in the script's header. Then BackShot1's
+   scripts are put on the drive as `backshot1 stage` does, and bs1-adopt
+   runs twice:
+   - The first run must pick family D. The record says `family=D`,
+     `generator=initramfs-tools`, the volume `luks-<UUID>:<UUID>:D` and
+     the key on mybig512's XFS.
+   - crypttab's line becomes
+     `luks-<UUID> UUID=<UUID> none keyscript=/usr/local/lib/backshot1/unlock-key`,
+     tab-separated. The key field stays `none`, and the keyscript is the
+     only option. The installer's file is kept in `/etc/backshot1/orig/`
+     for `--luks-off`.
+   - The remade initrd has the keyscript, the record and xfs, and its
+     `cryptroot/crypttab` names the keyscript.
+   - The second run changes nothing and remakes nothing.
+3. **kubuntu-drive.** The disk and the drive, nothing typed.
+   `bs1-verify --unlock` must say `UNLOCK=drive`.
+4. **kubuntu-nodrive.** The disk alone. The passphrase is typed after the
+   keyscript's 30 s wait, and `bs1-verify --unlock` must say it was typed.
+   The passphrase must be in no file of /etc, /root, /var/log or /boot.
+
+bs1-luks reads the installer's crypttab line (three fields: no options, a
+trailing space) as key `none` and no options, and family D adds the
+keyscript to it. `test_kubuntu_bootstrap.py` runs bs1-luks on that exact
+file in a fake root (bash 4 or later).
 
 `DISK_DIR=DIR` puts the NVMe image on a cool disk.
 
@@ -174,6 +202,9 @@ bash /mnt/bs1-backup/backshot1/kubuntu/kubuntu-bootstrap.sh S7XMNF0Y787118 \
 ```
 
 It ends with `BKO-KUBUNTU-INSTALL-OK`. The first boot asks for the passphrase
-at the screen. Then run BackShot1's adopt step (family D, bs1-luks: the
-keyscript in crypttab reads the passphrase from the drive) and the cycle, as
-for the other Ubuntu-family runs (testvm/realworld/backshot1/README.md).
+at the screen. Then run `backshot1 stage` and BackShot1's adopt step
+(family D, bs1-luks: the keyscript in crypttab reads the passphrase from the
+drive), reboot once with the drive and nothing typed, and run the cycle, as
+for the other Ubuntu-family runs (testvm/realworld/backshot1/README.md). The
+rehearsal's kubuntu, kubuntu-drive and kubuntu-nodrive boots cover these
+steps.

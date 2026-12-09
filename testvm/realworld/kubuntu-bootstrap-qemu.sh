@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Rehearse kubuntu-bootstrap.sh end to end in QEMU: the rescue stick installs
 # Kubuntu 26.04.1 onto a blank NVMe disk the way Kubuntu's Calamares does
-# "Erase disk" with "Encrypt system" and btrfs, from the ISO on a USB drive,
-# then that disk alone boots shim by the NVRAM entry grub-install made, its
-# passphrase typed on the keyboard.  On a KVM host with a route to the Ubuntu
+# "Erase disk" with "Encrypt system" and btrfs, from the ISO on a fake
+# mybig512, then that disk boots shim by the NVRAM entry grub-install made,
+# its passphrase typed on the keyboard; then BackShot1's bs1-adopt, whose
+# family D (bs1-luks: initramfs-tools' cryptroot, BackShot1's keyscript)
+# makes it unlock from that drive.  On a KVM host with a route to the Ubuntu
 # archive (the installer's apt-get update, openssh-server), through QEMU's
 # user network:
 #
@@ -14,14 +16,15 @@
 # /bkoscratch/rebuild-inputs/kubuntu2604/ on Chopin; its sha256 is checked by
 # kubuntu-bootstrap.sh).  Everything is written in WORK_DIR: the stick's copy
 # (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB NVMe disk
-# (serial BKOKUBTEST), a USB drive (ext4, label BKOKUBDRIVE) holding the ISO,
-# the script and the keys in backshot1/'s places (the ISO beside the script
+# (serial BKOKUBTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
+# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, console
+# logs.  The drive is staged over SSH as mybig512 is: the ISO and the script
 # in backshot1/kubuntu/, the keys in backshot1/keys/ with a fresh
-# disk-passphrase: 24 lower-case letters and digits, which QEMU's sendkey
-# names as themselves), OVMF's variables, keys, console logs.  The firmware
-# is OVMF's Secure Boot build with an empty store, so Secure Boot is off but
-# supported, as on the Thinkpad.  8 GiB of RAM, as the Thinkpad has.  Two
-# boots:
+# disk-passphrase (24 lower-case letters and digits, which QEMU's sendkey
+# names as themselves; no final newline, as BackShot1 keeps it).  The
+# firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
+# off but supported, as on the Thinkpad.  8 GiB of RAM, as the Thinkpad has.
+# Four boots:
 #
 #   rescue   the stick, the blank disk and the drive: kubuntu-bootstrap.sh;
 #            then the teardown: nothing of the disk or /run/bko-kubuntu
@@ -29,7 +32,7 @@
 #            mapping left open, no loop device left on the ISO or its
 #            squashfs, an NVRAM entry for \EFI\ubuntu\shimx64.efi, and the
 #            drive unmounts
-#   kubuntu  the disk alone, from NVRAM, the passphrase typed blind
+#   kubuntu  the disk and the drive, from NVRAM, the passphrase typed blind
 #            (omarchy/type-luks-passphrase.py: initramfs-tools' cryptroot
 #            asks behind Plymouth's splash) until root's SSH answers with the
 #            fixed host key; then the boot finished with no failed unit, the
@@ -43,10 +46,29 @@
 #            command line with cryptdevice= and no GRUB_ENABLE_CRYPTODISK;
 #            EFI/ubuntu's shim and GRUB, EFI/BOOT/BOOTX64.EFI GRUB; no
 #            installer package, no /cdrom, automirror's ubuntu.sources; the
-#            user tester; sshd and avahi enabled; the os-prober drop-in gone
+#            user tester; sshd and avahi enabled; the os-prober drop-in gone.
+#            Then BackShot1's scripts staged on the drive as `backshot1
+#            stage` does (bs1.conf: kubtest, BKOKUBTEST, mybig512); bs1-adopt
+#            (sshd -T lets root in by key; the record family D,
+#            initramfs-tools, luks-<UUID>:<UUID>:D, the key on mybig512's
+#            XFS; crypttab's line the installer's with BackShot1's keyscript
+#            as its only option, the installer's file kept for --luks-off;
+#            the keyscript and the initramfs-tools hook; the remade initrd
+#            has the keyscript and the record, and its cryptroot/crypttab
+#            names the keyscript); bs1-adopt again (nothing changed or
+#            remade); the passphrase in neither log
+#   kubuntu-drive    the disk and the drive, nothing typed: it answers, and
+#                    bs1-verify --unlock says UNLOCK=drive
+#   kubuntu-nodrive  the disk alone: the passphrase typed after the
+#                    keyscript's 30 s wait, bs1-verify --unlock (from a copy
+#                    in /run) says it was typed; the passphrase in no file of
+#                    /etc, /root, /var/log or /boot
 #
-# Keys typed after the volume opened land in SDDM's password field (a
-# failed login for tester, logged without the text).
+# The drive and nodrive boots check again that the boot finished with no
+# failed unit, / on /dev/mapper/luks-<UUID>, and the firmware booted
+# \EFI\ubuntu\shimx64.efi.  Keys typed after the volume opened land in
+# SDDM's password field (a failed login for tester, logged without the
+# text).
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
@@ -54,6 +76,7 @@
 #
 # Prints PASS and exits 0 if all of that held.
 
+# shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
 IMG=${1:?usage: kubuntu-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]}
 ISO=${2:?}
@@ -61,11 +84,28 @@ W=${3:?}
 PORT=${4:-2991}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
-SERIAL=BKOKUBTEST LABEL=BKOKUBDRIVE HOST=kubtest
+SERIAL=BKOKUBTEST HOST=kubtest
+BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
+P=$B/backshot1/kubuntu
+KD=$B/backshot1/keys
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "kubuntu-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+# What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
+# but the binaries: bs1-adopt and bs1-verify --unlock need none).
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+# The record's fields as the rehearsal prints them (REC_FIELDS, run on the
+# guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
+# have written for UUID (want_record): family D, initramfs-tools, the key on
+# the drive's XFS.
+REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype"'
+want_record() { echo "family=D generator=initramfs-tools volumes=luks-$1:$1:D label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs"; }
+# want_crypttab UUID: crypttab's line after bs1-adopt: the installer's
+# "luks-UUID UUID=UUID none " with BackShot1's keyscript as its only option,
+# tab-separated as bs1-luks's lk_tab_edit writes it.
+want_crypttab() { printf 'luks-%s\tUUID=%s\tnone\tkeyscript=/usr/local/lib/backshot1/unlock-key\n' "$1" "$1"; }
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -89,29 +129,38 @@ INTERNAL=$(cd "$D" && pwd)/internal.qcow2
 rm -f "$INTERNAL"
 qemu-img create -q -f qcow2 "$INTERNAL" 40G
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
-# The drive: one ext4 partition with the ISO, the script and the keys in
-# backshot1/'s places.
-rm -rf "$W/drive.d" "$W/drive.raw"
-mkdir -p "$W/drive.d/backshot1/kubuntu" "$W/drive.d/backshot1/keys"
-cp "$ISO" "$HERE/kubuntu-bootstrap.sh" "$W/drive.d/backshot1/kubuntu/"
-cp "$K/authorized_keys" "$K/ssh_host_ed25519_key" "$K/ssh_host_ed25519_key.pub" "$PASS" "$W/drive.d/backshot1/keys/"
-truncate -s 12G "$W/drive.raw"
-sfdisk -q --label gpt "$W/drive.raw" <<<",,L"
-mkfs.ext4 -q -F -L "$LABEL" -E offset=1048576 -d "$W/drive.d" "$W/drive.raw" 12000M
-rm -rf "$W/drive.d"
+# The fake mybig512: GPT, one 12 GiB XFS partition labelled mybig512 at 1
+# MiB (made apart and copied in: mkfs.xfs has no offset), empty until staged
+# over SSH (the rescue boot, below).  An earlier version's ext4 drive goes.
+rm -rf "$W/drive.d" "$W/drive.raw" "$W/$BIG.raw" "$W/$BIG.part"
+truncate -s 12G "$W/$BIG.part"
+mkfs.xfs -q -L "$BIG" "$W/$BIG.part"
+truncate -s 12290M "$W/$BIG.raw"
+sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=25165824,type=L"
+dd if="$W/$BIG.part" of="$W/$BIG.raw" bs=1M seek=1 conv=notrunc,sparse status=none
+rm -f "$W/$BIG.part"
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
       -o HostKeyAlias=kubuntu-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
+SCP_OPTS=(-q -o BatchMode=yes -i "$K/id_ed25519" -o IdentitiesOnly=yes
+          -o HostKeyAlias=kubuntu-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -P "$PORT")
 on() { local who=$1; shift; ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
+# put FILE PATH MODE: FILE onto the stick at PATH (root's), through ssh's stdin.
+put() { on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
-vm() {      # vm NAME [rescue]: starts QEMU in the background
+vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
-    [[ ${2:-} != rescue ]] || d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1"
-                                  -drive "if=none,id=drive,format=raw,file=$W/drive.raw" -device "usb-storage,bus=usb.0,drive=drive,serial=$LABEL")
-    rm -f "$W/monitor-$1.sock"
+    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    case ${2:-} in
+    rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
+    drive) d+=("${big[@]}") ;;
+    esac
+    # The monitor, for the keyboard (type-luks-passphrase.py), and QMP, for
+    # screendumps.
+    rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
-        -monitor "unix:$W/monitor-$1.sock,server,nowait" \
+        -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
         -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
         -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
@@ -142,24 +191,58 @@ typer() {
     typer_pid=$!
 }
 typer_stop() { [[ -z $typer_pid ]] || kill "$typer_pid" 2>/dev/null || true; typer_pid=; }
-# no_leak: the passphrase (sent on ssh's stdin, never a command line) in no
-# file of the installed system's /etc, /root or /boot.
+# shot NAME TAG: the screen as WORK_DIR/screen-NAME-TAG.png, through QMP;
+# shots NAME SECONDS...: one after each (in the background).  Kubuntu's
+# kernel and Plymouth say nothing on the serial port.
+shot() {
+    python3 - "$W/qmp-$1.sock" "$W/screen-$1-$2.png" <<'PY' >/dev/null 2>&1 || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(20)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+def cmd(c, **a):
+    f.write(json.dumps({"execute": c, **({"arguments": a} if a else {})}) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            return r
+f.readline()
+cmd("qmp_capabilities")
+r = cmd("screendump", filename=sys.argv[2], format="png")
+sys.exit("error" in r)
+PY
+}
+shots() { local n=$1 t0=$SECONDS t; shift; ( for t in "$@"; do sleep $((t0 + t - SECONDS > 0 ? t0 + t - SECONDS : 0)); shot "$n" "${t}s"; done ) & }
+# no_leak DIR...: the passphrase (sent on ssh's stdin, never a command
+# line) in no file under the installed system's DIRs.
 no_leak() {
     local out
-    out=$(on root 'grep -rlaF -f /dev/stdin /etc /root /boot 2>/dev/null' <"$PASS" || true)
+    out=$(on root "grep -rlaF -f /dev/stdin $* 2>/dev/null" <"$PASS" || true)
     [[ -z $out ]] || echo "        in: $out"
     [[ -z $out ]]
 }
 trap 'typer_stop; [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
 
-echo "== rescue: the stick, a blank $SERIAL and the drive"
+echo "== rescue: the stick, a blank $SERIAL and $BIG"
 vm rescue rescue
 wait_ssh backotter 400 || die "the stick never answered on SSH (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue stick"
-B=/mnt/bs1-backup P=/mnt/bs1-backup/backshot1/kubuntu
+# The drive staged as mybig512 is (backshot1/README.md; docs/design/kubuntu.md,
+# "Real run"): the script and the ISO in backshot1/kubuntu/, the keys in
+# backshot1/keys/.
+on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
+    die "couldn't mount the fake $BIG on the stick"
+t0=$SECONDS
+put "$HERE/kubuntu-bootstrap.sh" "$P/kubuntu-bootstrap.sh" 755
+put "$ISO" "$P/$(basename "$ISO")" 644
+for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
+on backotter 'sudo -n sync'
+echo "  staged in $((SECONDS - t0)) s"
 t0=$SECONDS
 set +e
-on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$LABEL $B && cd / && bash $P/kubuntu-bootstrap.sh $SERIAL $P/$(basename "$ISO") $B/backshot1/keys $HOST'" >"$W/bootstrap.log" 2>&1
+on backotter "sudo -n bash -c 'cd / && bash $P/kubuntu-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
 rc=$?
 set -e
 echo "  kubuntu-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
@@ -180,10 +263,81 @@ for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
 kill "$qemu_pid" 2>/dev/null || true
 qemu_pid=
 
+BS1=$B/backshot1
+MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
+ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys 2>&1'
+LUKS_FILES='sha256sum /etc/crypttab /etc/initramfs-tools/hooks/backshot1 /boot/initrd.img-* /etc/backshot1/luks-unlock /etc/backshot1/orig/* /usr/local/lib/backshot1/* 2>&1'
+uuid=
+# adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
+# mybig512 (the keys are there already, from the rescue boot), then
+# bs1-adopt twice.  Sets uuid, the root volume's LUKS UUID.
+adopt() {
+    local n=$1 names=() rc x f0=${#fails[@]}
+    uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p3' || true)
+    check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
+    printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
+    for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
+    check "BackShot1's scripts staged on the drive" scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
+    ((${#fails[@]} == f0)) || return 0
+    on root "chmod 755 $BS1/bs1-*; chmod 700 $BS1/keys; chmod 600 $BS1/keys/*"
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt.log" 2>&1
+    rc=$?
+    set -e
+    echo "  bs1-adopt: exit $rc (adopt.log)"
+    grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
+    check "bs1-adopt passes" test "$rc" = 0
+    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
+    check "sshd -T: permitrootlogin without-password (root by key only)" grep -qx 'permitrootlogin without-password' "$W/$n-sshd.txt"
+    on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
+    cat "$W/luks-record.txt"
+    check "the record: $(want_record "$uuid")" grep -qxF "$(want_record "$uuid")" "$W/luks-record.txt"
+    on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
+    check "crypttab: luks-<UUID>'s line, its only one, the installer's with BackShot1's keyscript as its only option" \
+        sh -c 'test "$(grep -cv "^#" "$1")" = 1 && grep -qxF "$2" "$1"' sh "$W/crypttab.adopted" "$(want_crypttab "$uuid")"
+    check "the installer's crypttab (its comments, luks-<UUID> UUID=<UUID> none and a space) kept for --luks-off" \
+        on root "o=/etc/backshot1/orig/%etc%crypttab; grep -v '^#' \$o | grep -qxE 'luks-$uuid +UUID=$uuid +none ' &&
+                 test \"\$(grep -c . \$o)\" = \"\$(grep -c . /etc/crypttab)\" && test \"\$(grep '^#' \$o)\" = \"\$(grep '^#' /etc/crypttab)\""
+    check "the keyscript is the drive's bs1-unlock-key; the initramfs-tools hook backshot1 adds the drive's modules (xfs)" \
+        on root "test -x /usr/local/lib/backshot1/unlock-key && cmp -s /usr/local/lib/backshot1/unlock-key $BS1/bs1-unlock-key &&
+                 test -x /etc/initramfs-tools/hooks/backshot1 && grep -q 'manual_add_modules' /etc/initramfs-tools/hooks/backshot1 &&
+                 grep -qw xfs /etc/initramfs-tools/hooks/backshot1"
+    on root 'lsinitramfs "/boot/initrd.img-$(uname -r)" | sed "s|^\./||"' >"$W/initrd-list.txt" 2>&1 || true
+    check "the remade initrd has the keyscript, the record and xfs" \
+        sh -c "grep -qx usr/local/lib/backshot1/unlock-key '$W/initrd-list.txt' && grep -qx etc/backshot1/luks-unlock '$W/initrd-list.txt' &&
+               grep -qE '/xfs\\.ko(\\.[a-z]+)?\$' '$W/initrd-list.txt'"
+    on root 'd=$(mktemp -d /tmp/bko-initrd.XXXXXX) && unmkinitramfs "/boot/initrd.img-$(uname -r)" "$d" &&
+             find "$d" -path "*/cryptroot/crypttab" -exec cat {} +; rc=$?; rm -rf "$d"; exit $rc' >"$W/initrd-crypttab.txt" 2>&1 || true
+    check "the initrd's cryptroot/crypttab gives luks-<UUID> BackShot1's keyscript" \
+        grep -qE "^luks-$uuid[[:space:]].*keyscript=/usr/local/lib/backshot1/unlock-key" "$W/initrd-crypttab.txt"
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
+    rc=$?
+    set -e
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files-2.txt" || true
+    check "a second bs1-adopt changes nothing and remakes nothing" \
+        sh -c "test $rc = 0 && grep -q \"unchanged; the initramfs isn't remade\" '$W/adopt-2.log' && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
+    check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
+}
+
+# booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
+booted() {
+    local n=$1 cur
+    on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
+    on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
+    on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
+    check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
+    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    check "/ is on /dev/mapper/luks-$uuid" on root "findmnt -no SOURCE / | grep -qE '^/dev/mapper/luks-$uuid\\['"
+    cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
+    check "the firmware booted Boot$cur, \\EFI\\ubuntu\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi 'EFI.ubuntu.shimx64.efi'"
+}
+
 if ((${#fails[@]} == 0)); then
-    echo "== kubuntu: the disk alone, from NVRAM, the passphrase typed"
+    echo "== kubuntu: the disk and $BIG, from NVRAM, the passphrase typed"
     t0=$SECONDS
-    vm kubuntu
+    vm kubuntu drive
     typer kubuntu 30 45 60 80 100 130 160 200 240
     if wait_ssh root 500; then
         typer_stop
@@ -238,14 +392,63 @@ if ((${#fails[@]} == 0)); then
         check "the user tester (sudo, sambashare), its password in /root/tester-password (600)" \
             on root 'id -nG tester | tr " " "\n" | grep -qx sudo && id -nG tester | tr " " "\n" | grep -qx sambashare &&
                      test "$(stat -c %a /root/tester-password)" = 600'
-        check "the passphrase is in no file of /etc, /root or /boot" no_leak
+        check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'")
         check "the firmware booted Boot$cur, \\EFI\\ubuntu\\shimx64.efi" sh -c "grep -E '^Boot$cur' '$W/kubuntu-facts.txt' | grep -qi 'EFI.ubuntu.shimx64.efi'"
+        echo "== kubuntu: BackShot1's bs1-adopt, twice"
+        adopt kubuntu
+        on root "umount $B" || true
         vm_off root 'systemctl poweroff'
     else
         typer_stop
         echo "  FAIL  the installed disk never answered on SSH (console-kubuntu.log, typer-kubuntu.log)"
         fails+=(kubuntu-boot)
+    fi
+    qemu_pid=
+fi
+
+if ((${#fails[@]} == 0)); then
+    echo "== kubuntu-drive: the disk and $BIG, nothing typed"
+    t0=$SECONDS
+    vm kubuntu-drive drive
+    shots kubuntu-drive 20 35 50 80 120
+    if wait_ssh root 300; then
+        echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, nothing typed"
+        booted kubuntu-drive
+        on root "$MOUNT_BIG && bash $BS1/bs1-verify --unlock" >"$W/unlock-drive.txt" 2>&1 || true
+        cat "$W/unlock-drive.txt"
+        check "bs1-verify --unlock: UNLOCK=drive, luks-<UUID> drive" sh -c "grep -qx UNLOCK=drive '$W/unlock-drive.txt' && grep -qx '  luks-$uuid drive' '$W/unlock-drive.txt'"
+        on root "umount $B" || true
+        vm_off root 'systemctl poweroff'
+    else
+        echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (screen-kubuntu-drive-*.png)"
+        fails+=(kubuntu-drive-boot)
+    fi
+    qemu_pid=
+fi
+
+if ((${#fails[@]} == 0)); then
+    echo "== kubuntu-nodrive: the disk alone, the passphrase typed after the keyscript's 30 s wait"
+    t0=$SECONDS
+    vm kubuntu-nodrive
+    typer kubuntu-nodrive 60 75 90 110 140 170 210 250
+    shots kubuntu-nodrive 20 45 70 100
+    if wait_ssh root 500; then
+        typer_stop
+        echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
+        booted kubuntu-nodrive
+        on root 'mkdir -p -m 700 /run/bs1-check' || true
+        scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+        on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
+        cat "$W/unlock-nodrive.txt"
+        check "bs1-verify --unlock: typed, not the drive (UNLOCK=attended, luks-<UUID> typed)" \
+            sh -c "grep -qx UNLOCK=attended '$W/unlock-nodrive.txt' && grep -qx '  luks-$uuid typed' '$W/unlock-nodrive.txt'"
+        check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
+        vm_off root 'systemctl poweroff'
+    else
+        typer_stop
+        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (screen-kubuntu-nodrive-*.png, typer-kubuntu-nodrive.log)"
+        fails+=(kubuntu-nodrive-boot)
     fi
     qemu_pid=
 fi

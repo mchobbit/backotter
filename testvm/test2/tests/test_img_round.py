@@ -535,7 +535,7 @@ class ReserveGib(unittest.TestCase):
     def test_two_stick_modes_add_a_copy_each_as_many_as_run_at_once(self):
         d = os.path.join(self.t, "linux")
         os.makedirs(os.path.join(d, "test"))
-        modes = ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-2stick", "bios-2stick"]
+        modes = ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-2stick", "bios-2stick", "uefi-toram", "uefi-toram-repo"]
         # No test image yet: counted as 1.6 GB, 3 x 1.49 + 0.5 = 4.97.
         self.assertEqual(self.F.reserve_gib(d, "linux", modes), 5.0)
         with open(os.path.join(d, "test", "t.img"), "wb") as f:

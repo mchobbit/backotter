@@ -4,7 +4,8 @@
   "about": "What an ImgTest2 cell's key covers (contract 1.4). img:PLAT is entries[PLAT] merged over kinds.image; {plat} in a path is the entry's plat. bins_from_image: the bin group is facts.images[PLAT]: restic-bko (not on Haiku), rustic-bko and bko-holt from images/P/bko-bin.sha256, test-image (the pin's sha256, else img:unknown) and release-image (SHA256SUMS' .img line).",
   "notes": [
     "A harness or host change alone leaves a cell soft-stale, not due: ImgTest2 tests images built since their last PASS (plan.py's img:new, on the bin group).",
-    "img.py's parsing of boot-*.out is the runner, not an input of the cell: a check's own wording is keyed by the checks.sh that prints it."
+    "img.py's parsing of boot-*.out is the runner, not an input of the cell: a check's own wording is keyed by the checks.sh that prints it.",
+    "Linux's uefi-toram and uefi-toram-repo (docs/design/rescue-ram.md, L5) boot the run-from-RAM entry; their check scripts, and uefi's and theirs swapdisk-checks.sh, are the linux entry's own harness inputs."
   ],
   "plumbing": ["shared:cmp-run.sh", "shared:testvm/compare/iolog.sh"],
   "soft": ["qemu", "ovmf"],
@@ -25,7 +26,10 @@
     }
   },
   "entries": {
-    "linux": {"kind": "image", "plat": "linux", "bins": ["{plat}/restic-bko"], "modes": ["bios", "uefi", "uefi-secureboot", "cdrom"]},
+    "linux": {"kind": "image", "plat": "linux", "bins": ["{plat}/restic-bko"],
+              "modes": ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo"],
+              "harness": ["stick/linux/swapdisk-checks.sh", "stick/linux/toram-checks.sh", "stick/linux/toram-pulled-checks.sh",
+                          "stick/linux/ramcopy-checks.sh", "stick/linux/toram-repo-checks.sh", "stick/linux/replug-checks.sh"]},
     "freebsd": {"kind": "image", "plat": "freebsd", "bins": ["{plat}/restic-bko"], "modes": ["bios", "uefi"]},
     "netbsd": {"kind": "image", "plat": "netbsd", "bins": ["{plat}/restic-bko"], "modes": ["bios", "uefi"]},
     "openbsd": {"kind": "image", "plat": "openbsd", "bins": ["{plat}/restic-bko"], "modes": ["bios", "uefi"]},

@@ -2111,7 +2111,7 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
 
     def test_the_round_tests_the_two_stick_modes(self):
-        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick"$')
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo"$')
         self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
 
     def test_two_stick_copies_on_the_current_numbers(self):
@@ -2276,7 +2276,7 @@ class Spec(unittest.TestCase):
         with open(os.path.join(T2, "img", "spec.json"), encoding="utf-8") as f:
             d = json.load(f)
         self.assertEqual(sorted(d["entries"]), sorted(tool_img.PLATFORMS))
-        self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom"])
+        self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo"])
         self.assertEqual(d["entries"]["netbsd"]["modes"], ["bios", "uefi"])
         self.assertEqual(d["soft"], ["qemu", "ovmf"])
         self.assertTrue(d["kinds"]["image"]["bins_from_image"])
@@ -2300,6 +2300,27 @@ class Spec(unittest.TestCase):
         self.assertEqual(r.inputs["bin"]["netbsd/restic-bko"], "sha256:" + "1" * 64)
         self.assertEqual(r.inputs["bin"]["netbsd/test-image"], "sha256:" + "5" * 64)
         self.assertEqual(r.inputs["soft"], {"ovmf": "ver:O", "qemu": "ver:Q"})
+
+    def test_linux_keys_the_toram_modes_checks(self):
+        """L5 (docs/design/rescue-ram.md): uefi-toram and uefi-toram-repo's check scripts, and
+        swapdisk-checks.sh (uefi's and theirs), are img:linux's harness, beside the kind's."""
+        from t2lib import keys
+        src = keys.TreeSource(WT)
+        specs = keys.Specs(src)
+        base = {"bins": {"restic-bko": "1" * 64, "rustic-bko": "2" * 64, "bko-holt": "3" * 64},
+                "release": {"name": "x.img", "sha256": "4" * 64},
+                "pin": {"sha256": "5" * 64, "current": True, "bins_stale": False}, "done_exit": 0}
+        facts = {"host": "chopin", "versions": {"qemu": "Q", "ovmf": "O"}, "images": {"linux": base, "netbsd": base},
+                 "plumbing": {"shared:cmp-run.sh": "a" * 64, "shared:testvm/compare/iolog.sh": "b" * 64}}
+        own = ["stick/linux/" + n for n in ("swapdisk-checks.sh", "toram-checks.sh", "toram-pulled-checks.sh",
+                                            "ramcopy-checks.sh", "toram-repo-checks.sh", "replug-checks.sh")]
+        r = keys.resolve("img:linux", src, facts, specs)
+        for f in own + ["stick/linux/checks.sh", "stick/boot-test.py", "testvm/test2/img/boot.sh"]:
+            self.assertTrue(os.path.exists(os.path.join(WT, f)), f)
+            self.assertIn(f, r.inputs["harness"])
+        self.assertEqual(r.unknown, [])
+        r = keys.resolve("img:netbsd", src, facts, specs)
+        self.assertFalse([f for f in r.inputs["harness"] if "toram" in f or "swapdisk" in f])
 
     def test_flakes_start_empty(self):
         with open(os.path.join(T2, "img", "flakes.json"), encoding="utf-8") as f:

@@ -1408,7 +1408,13 @@ backup before the first update.
   read-only, `holo-boot` (3.8: `steamos-boot`) marked the boot good and
   `boot-attempts` is 0, the command line, GRUB, partsets and steamcl as
   recorded.  Then steamcl's NVRAM entry on the ESP, and load's log in home's
-  offload.
+  offload.  Each slot's `/etc` upper root carries a made-up
+  `bko.overlay-origin` attribute in the manifest (what its
+  `trusted.overlay.origin` names: `lower`, `lower-null`, `other`, `none`);
+  load rewrites that origin, which may change only between two `lower` or
+  two `lower-null`.  A baseline recorded before 2026-12-09 has no such
+  attribute, so `verify` FAILs on both upper roots
+  (`bko.overlay-origin: (none) -> ...`): record the baseline again.
 - **The other slot boots too** (Decision 7).  After `verify` passes,
   `backshot1 reboot-other` (the host's own `holo-reboot --reboot-other`; it
   lets the drive go first and waits for the host), then `backshot1

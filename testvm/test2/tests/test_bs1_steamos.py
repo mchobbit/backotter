@@ -568,6 +568,17 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("each /etc upper root's trusted.overlay.origin only", out)
 
+    def test_origin_rewritten_null_uuid(self):
+        # uuid=off: zeros for the UUID before and after.
+        def null(v):
+            return v[:5] + bytes(16) + v[21:]
+        rc, out = self.origins(null(self.ORIGIN), null(self.REWRITTEN), marks=("lower-null", "lower-null"))
+        self.assertEqual(rc, 0, out)
+        # Zeros to the lower's UUID: the kind changed, so a FAIL.
+        rc, out = self.origins(null(self.ORIGIN), self.REWRITTEN, marks=("lower-null", "lower"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{M.OVL_MARK}: b'lower-null' -> b'lower'", out)
+
     def test_origin_not_naming_the_lower(self):
         # r8: the bytes kept, but the restored lower is another inode.
         rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("lower", "other"))
@@ -592,6 +603,17 @@ class TestManifest(unittest.TestCase):
         self.assertTrue(M.steamos_origin_rewritten("var/mnt/" + self.UPPER, a, b))
         self.assertFalse(M.steamos_origin_rewritten(self.UPPER + "/ssh", a, b))
         self.assertFalse(M.steamos_origin_rewritten(self.UPPER, a, a[:6]))
+        # uuid=off's zeros on both sides; but not one kind to the other.
+        null = base64.b64encode(b"lower-null").decode()
+        an = a[:6] + [f"{M.OVL_MARK}={null},{M.OVL_ORIGIN}=AA=="]
+        bn = a[:6] + [f"{M.OVL_MARK}={null},{M.OVL_ORIGIN}=AQ=="]
+        self.assertTrue(M.steamos_origin_rewritten(self.UPPER, an, bn))
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, an, b))
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, a, bn))
+        other = base64.b64encode(b"other").decode()
+        ao = a[:6] + [f"{M.OVL_MARK}={other},{M.OVL_ORIGIN}=AA=="]
+        bo = a[:6] + [f"{M.OVL_MARK}={other},{M.OVL_ORIGIN}=AQ=="]
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, ao, bo))
 
     def test_origin_mark(self):
         fid = self.REWRITTEN[21:]
@@ -608,7 +630,9 @@ class TestManifest(unittest.TestCase):
                 return M.ovl_origin_mark("/u", "/l")
         self.assertEqual(mark(self.REWRITTEN), "lower")
         self.assertEqual(mark(self.ORIGIN), "other")
-        self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid), "lower")        # uuid=off
+        self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid), "lower-null")   # uuid=off
+        self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid, fsuuid=None), "lower-null")
+        self.assertEqual(mark(self.REWRITTEN, fsuuid=None), "other")
         self.assertEqual(mark(self.REWRITTEN, fsuuid=bytes(range(16))), "other")
         self.assertEqual(mark(self.REWRITTEN, handle=(0x4E, fid)), "other")
         self.assertEqual(mark(self.REWRITTEN, handle=None), "other")

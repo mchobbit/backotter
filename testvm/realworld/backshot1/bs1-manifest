@@ -58,10 +58,14 @@ etc/, home's offload (home/.steamos/offload) as the paths it is bound at,
 and GRUB, the partsets and steamcl are held byte for byte (STEAMOS_* and
 the comment above them).  Each slot's /etc upper root gets a made-up
 attribute, bko.overlay-origin: whether its trusted.overlay.origin names
-that tree's own lower /etc as overlayfs would write it ("lower"), something
-else ("other"), or is absent ("none"); load rewrites that origin after the
+that tree's own lower /etc as overlayfs would write it, with the lower's
+UUID ("lower") or uuid=off's zeros ("lower-null"), something else
+("other"), or is absent ("none"); load rewrites that origin after the
 restore (holt/src/ovlorigin.rs), so its bytes may differ only when both
-sides say "lower" (steamos_origin_rewritten).
+sides say "lower", or both "lower-null" (steamos_origin_rewritten).  A
+baseline from before the mark (2026-12-09) has none, so a new manifest's
+upper roots differ from it in bko.overlay-origin: record the baseline
+again.
 
 On a systemd-sysupdate image (GNOME OS: ROOT is the physical btrfs root and
 the ESP at boot: docs/design/gnome-os.md), shim, systemd-boot, the UKIs,
@@ -743,9 +747,9 @@ def fs_uuid(path):
 def ovl_origin_mark(upper, lower):
     """What UPPER's trusted.overlay.origin names: "lower" when it is LOWER's
     handle as overlayfs encodes it (version 0, magic 0xfb, len, a lower
-    handle's flags on this CPU, the handle's type, its filesystem's s_uuid
-    or zeros under uuid=off, the handle), "other" for anything else, "none"
-    when it has none."""
+    handle's flags on this CPU, the handle's type, its filesystem's s_uuid,
+    the handle), "lower-null" when it is that with zeros for the UUID
+    (uuid=off), "other" for anything else, "none" when it has none."""
     try:
         v = os.getxattr(upper, OVL_ORIGIN, follow_symlinks=False)
     except OSError:
@@ -756,8 +760,11 @@ def ovl_origin_mark(upper, lower):
     flags = 1 if sys.byteorder == "big" else 0
     head = bytes([0, 0xFB, 21 + len(h[1]), flags, h[0]])
     uuid = v[5:21]
-    ok = len(v) == 21 + len(h[1]) and v[:5] == head and v[21:] == h[1] and (uuid == bytes(16) or uuid == fs_uuid(lower))
-    return "lower" if ok else "other"
+    if not (len(v) == 21 + len(h[1]) and v[:5] == head and v[21:] == h[1]):
+        return "other"
+    if uuid == bytes(16):
+        return "lower-null"
+    return "lower" if uuid == fs_uuid(lower) else "other"
 
 
 def with_mark(field, mark):
@@ -772,12 +779,14 @@ def with_mark(field, mark):
 def steamos_origin_rewritten(rel, a, b):
     """Whether REL, a slot's /etc upper root, differs in its attributes only
     in trusted.overlay.origin, which named its own tree's lower /etc on both
-    sides (OVL_MARK "lower"): load's rewrite of the restored origin."""
+    sides, the same kind each time (OVL_MARK "lower" with the lower's UUID,
+    or "lower-null" with uuid=off's zeros): load's rewrite of the restored
+    origin."""
     if rel not in STEAMOS_UPPER_ROOTS or len(a) <= 6 or len(b) <= 6:
         return False
     x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
-    lower = base64.b64encode(b"lower").decode()
-    return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {OVL_ORIGIN} and x.get(OVL_MARK) == y.get(OVL_MARK) == lower
+    lower = {base64.b64encode(m).decode() for m in (b"lower", b"lower-null")}
+    return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {OVL_ORIGIN} and x.get(OVL_MARK) == y.get(OVL_MARK) in lower
 
 
 def steamos_strict(rel):

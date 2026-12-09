@@ -2988,8 +2988,13 @@ impl Builder<'_> {
         });
         let Some(key) = key else {
             let name = label.clone().unwrap_or_else(|| open_as.to_string());
+            let how = if super::gnomeos::of(&self.layout.v).is_some() {
+                "GNOME OS: its recovery key as text, the dashed groups exactly with no newline, as `printf %s KEY > FILE` writes them"
+            } else {
+                "Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`"
+            };
             let text = format!(
-                "{under}: its LUKS2 header is kept, so it opens only with a key it already has: give --key-file {name}=FILE (Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`)"
+                "{under}: its LUKS2 header is kept, so it opens only with a key it already has: give --key-file {name}=FILE ({how})"
             );
             self.coded(Problem::new(ProblemCode::KeptHeaderKeyNeeded, text).with("name", &name));
             return;
@@ -4526,6 +4531,20 @@ impl Builder<'_> {
             if self.is_raw_volume(&src) {
                 continue;
             }
+            // A dm-verity device (GNOME OS's /usr): nothing to make; the
+            // raw partitions under it come back byte for byte, and the
+            // restored system opens it at boot (load/gnomeos.rs; one over
+            // anything else is a problem there).
+            if let Some((_, under)) = super::gnomeos::verity_devices(self.layout)
+                .into_iter()
+                .find(|(n, _)| *n == src)
+            {
+                self.notes.push(format!(
+                    "{src} ({ty}) is a dm-verity device on {}: nothing is made on it; the restored system opens it at boot over the partitions the restore stage writes back byte for byte",
+                    under.join(" and ")
+                ));
+                continue;
+            }
             // crypttab makes it, and what's on it, at boot (items()).
             if self.layout.random_key_crypt(&src).is_some() {
                 continue;
@@ -5495,6 +5514,11 @@ impl Builder<'_> {
             if !kde.is_empty() {
                 mounts = kde;
             }
+            // GNOME OS: the root's top level at / (load/gnomeos.rs).
+            let gn = self.gnomeos_btrfs_mounts(&devs);
+            if !gn.is_empty() {
+                mounts = gn;
+            }
             // Timeshift's snapshots: not in the backup, so neither made by
             // format nor planned as shared snapshots.  Their IDs are burnt
             // by format's placeholders when a later subvolume needs its own.
@@ -5936,6 +5960,8 @@ impl Builder<'_> {
         // them the backup's tree (load/snapcore.rs mounts that).
         let own_tree = if super::kdelinux::of(&self.layout.v).is_some() {
             Some(("KDE Linux", "the btrfs top level and the ESP"))
+        } else if super::gnomeos::of(&self.layout.v).is_some() {
+            Some(("GNOME OS", "the root's btrfs top level and the ESP"))
         } else if super::steamos::of(&self.layout.v).is_some() {
             Some(("SteamOS", "its eight partitions"))
         } else {
@@ -6241,6 +6267,12 @@ impl Builder<'_> {
         // and the ESP at @system/boot, the backup's tree.
         if let Some(k) = super::kdelinux::of(&self.layout.v) {
             let extra = self.kdelinux_mounts(&k.clone());
+            ms.extend(extra);
+        }
+        // GNOME OS (load/gnomeos.rs): no fstab; the root's btrfs top level
+        // at / and the ESP where gpt-auto had it, the backup's tree.
+        if let Some(g) = super::gnomeos::of(&self.layout.v) {
+            let extra = self.gnomeos_mounts(&g.clone());
             ms.extend(extra);
         }
         // SteamOS (load/steamos.rs): not fstab's; its eight partitions, the
@@ -6964,6 +6996,9 @@ impl Builder<'_> {
         }
         if let Some(k) = super::kdelinux::of(&self.layout.v) {
             return self.kdelinux_boot(&k.clone());
+        }
+        if let Some(g) = super::gnomeos::of(&self.layout.v) {
+            return self.gnomeos_boot(&g.clone());
         }
         if let Some(st) = super::steamos::of(&self.layout.v) {
             return self.steamos_boot(&st.clone());

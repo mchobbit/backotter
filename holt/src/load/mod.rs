@@ -20,6 +20,7 @@ pub mod efidedupe;
 pub mod exec;
 pub mod fatset;
 pub mod fit;
+pub mod gnomeos;
 pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;

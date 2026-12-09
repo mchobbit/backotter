@@ -194,6 +194,9 @@ fn main() -> ExitCode {
         Some("grub-prefix") => ExitCode::from(bko_holt::load::grubprefix::main(&args[1..])),
         Some("luks1-digest") => ExitCode::from(bko_holt::load::luks1digest::main(&args[1..])),
         Some("raw-write") => ExitCode::from(bko_holt::load::rawvol::main(&args[1..])),
+        // Reads and writes nothing but its report: load's boot stage on
+        // GNOME OS (load/gnomeos.rs).
+        Some("gnomeos-check") => ExitCode::from(bko_holt::load::gnomeos::main(&args[1..])),
         Some("rawpart-stage") => ExitCode::from(bko_holt::rawpart::main(&args[1..])),
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),

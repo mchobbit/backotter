@@ -19,5 +19,9 @@ sdb=*WDC_WD20EFRX*
 *
 --erase
 *
+--only-disk
+*nvme-CT1000P3PSSD8*
+--only-disk
+*WDC_WD20EFRX*
 --snapshot
 *

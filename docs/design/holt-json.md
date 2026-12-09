@@ -431,8 +431,9 @@ keeps today's behaviour.
   bystander: never a target (the identity default passes it by), never
   written.  Their problems are `target_bystander`, `erase_bystander` and
   `bystander_touched`, their note `bystanders` (the plan document's
-  `notes`; the status document's own `bystanders` field); bko-rescue
-  doesn't pass them yet.
+  `notes`; the status document's own `bystanders` field).  bko-rescue
+  passes `--only-disk` for each disk confirmed on Review, on Review's plan
+  and every load after it, never `--exclude-disk` (open question 48).
 - `dump --keyboard-desktop` (RT10l): the `keyboard` section's `desktop`
   too (open questions 3 and 33).  Refused with `--disk` (exit 2): the
   systems it describes get no `keyboard` section.
@@ -6898,3 +6899,29 @@ Built 2026-12-07 (RT10N_FIX).
     layouts, for the pairs the stick knows (US against de, at, ch: the
     `layout_moves` table), naming the characters; about 0.5 d.  Or keep
     it as built: the line alone.
+48. **bko-rescue's disk guard** (approved 2026-12-09 by the user; built
+    2026-12-10, "bko-rescue: --only-disk for each disk confirmed on
+    Review").  Since 2026-12-05 load takes `--only-disk` and
+    `--exclude-disk` (Commands and flags), but bko-rescue passed neither,
+    so a disk attached and not chosen (a backup drive, an old disk, the
+    stick) was kept safe only by the `--map`s and `--erase`s it gives.
+    *Answer:* Review's plan and every load run after it pass
+    `--only-disk` for each disk confirmed on Review (each `--map`
+    target), so every other attached disk is untouchable, as
+    bko-stick-restore already does per target; and a `bystander_touched`
+    refusal (and `target_bystander`, `erase_bystander`) blocks the
+    restore and shows bko-holt's why on screen, the user able to go back
+    (disconnect the disk and try again).  *Built:* holt_args.rs's
+    `Load::only_disk` (after the `--erase`s); `App::review_load` gives it
+    to Review's plan (whose runs inherit it through `run_of`), Try
+    again's status and plan and Install without an entry's plan; Disks'
+    plans and the status before Review name none, since every disk there
+    is a candidate.  plan.rs's `BYSTANDER_CODES`: Review's help "a disk
+    left alone is in the way" names the disk (the plan's candidate for
+    the problem's `target`), quotes bko-holt's text, and offers Go back
+    and change it (Disks), Try again (plans again) and Back.  A refusal
+    at run time (the run's `problems`) is Failure's "checks stopped the
+    run", as any.  bko-holt needed no change.  The fixtures' argv carry
+    it (make-disk-fixtures.py, whose hand-written plans for those calls
+    list the bystanders as bko-holt does), and app-lovelace-bystander is
+    the refusal; goldens app-review-bystander and app-help-bystander.

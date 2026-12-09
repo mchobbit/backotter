@@ -810,7 +810,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   /dev/disk/by-* link or the disk's serial; a partition, no such disk, a
   serial of none or of two, or one disk in both lists is refused (exit 2).
   `plan` and `status` list the bystanders.  `dump` takes both flags too.
-  Each stage needs the same.
+  Each stage needs the same.  bko-rescue passes `--only-disk` for each
+  disk confirmed on Review, from Review's plan on (holt-json.md's open
+  question 48, approved 2026-12-09 by the user), as bko-stick-restore
+  does per target.
 - `--no-inactive-bes` (illumos layouts only; at every stage): the boot
   environments that weren't booted come back empty, not as full copies, and
   the booted one is the bootfs (openindiana.md, FO3).

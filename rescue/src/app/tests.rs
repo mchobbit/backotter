@@ -1573,6 +1573,12 @@ fn lovelace_from_disks_to_review() {
     assert!(review_plan.contains("--map sda=/dev/disk/by-id/nvme-CT1000P3PSSD8_2318E6F3A9C1 --map sdb=/dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL"), "{review_plan}");
     assert!(review_plan.contains("--erase /dev/disk/by-id/nvme-CT1000P3PSSD8_2318E6F3A9C1 --erase /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL"), "{review_plan}");
     assert!(review_plan.contains(" --through plan "), "{review_plan}");
+    // Review's plan names each disk to confirm --only-disk, so bko-holt
+    // leaves every other disk alone (approved 2026-12-09 by the user);
+    // Disks' plans and the status before Review name none.
+    let only = "--erase /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL --only-disk /dev/disk/by-id/nvme-CT1000P3PSSD8_2318E6F3A9C1 --only-disk /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL --snapshot ";
+    assert!(review_plan.contains(only), "{review_plan}");
+    assert!(lines[..lines.len() - 1].iter().all(|(l, _)| !l.contains("--only-disk")), "{lines:#?}");
     // The run Review confirmed: its arguments, --through close, the
     // plan's hash, --commit.
     let run = only_run(&t);
@@ -1580,6 +1586,7 @@ fn lovelace_from_disks_to_review() {
     let w = words.join(" ");
     let sha = t.app.plan.as_ref().unwrap().plan_sha256.clone();
     assert!(w.contains("--through close") && w.ends_with("--commit") && w.contains(&format!("--expect-plan {sha}")), "{w}");
+    assert!(w.contains(only), "the run names the same disks: {w}");
     let dry: Vec<String> = holt_args::argv(&HoltCmd::Load(&run), true).iter().map(|x| x.to_string_lossy().to_string()).collect();
     assert!(!dry.iter().any(|x| x == "--commit") && dry.iter().any(|x| x == "--erase"), "a dry run: --erase, never --commit");
     // The layout: bko-holt's copy off the stick, the session's own file,
@@ -2625,6 +2632,54 @@ fn a_plan_problem_at_review_has_its_help_and_fix() {
 }
 
 #[test]
+fn a_disk_left_alone_in_the_way_blocks_the_restore_with_bko_holts_why() {
+    // Review's plan names both targets --only-disk; bko-holt refuses it:
+    // the Kingston, left alone, has cryptsrv open on it (bystander_touched,
+    // approved 2026-12-09 by the user).  Restore is blocked, bko-holt's
+    // words are shown, Try again plans again (still there), and the fix
+    // goes back to Disks.  Nothing is ever run.
+    let mut t = disks_t("app-lovelace-bystander", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Restore: the help; Try again: Review plans again, still blocked.
+        &[serials(), B(B_TRY), P],
+        // Back on the help: Review again; then the fix: Disks.
+        &[serials(), Back, P, serials(), B(B_FIX), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Problem: /dev/mapper/cryptsrv (sdb1 of the layout) is here already"), "{review}");
+    assert!(review.contains("Not touched: the KINGSTON SA400S37480G, this stick."), "{review}");
+    let title = "Problem: a disk left alone is in the way";
+    let help = ui.flat(title, 0);
+    assert!(help.contains("The restore would still touch the KINGSTON SA400S37480G, which it leaves alone.  bko-holt says: /dev/mapper/cryptsrv (sdb1 of the layout) is here already, as dm-0 on /dev/sda, which is left alone (--only-disk)"), "{help}");
+    assert!(help.contains("disconnect that disk, then plan again") && help.contains("Disconnect that disk, then Try again."), "{help}");
+    let h = ui.text(title, 0);
+    assert!(h.contains("< Go back and change it >") && h.contains("< Try again >") && h.contains("< Back >"), "{h}");
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 3, "{:?}", ui.titles());
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Ready to restore").count(), 3, "planned again each time: {:?}", ui.titles());
+    assert_eq!(ui.titles().last().map(String::as_str), Some("Where each disk goes"));
+    assert_eq!(t.app.step, Step::Disks);
+    assert!(t.app.reviewed.is_empty() && t.app.serials.is_empty() && t.app.restore.is_none());
+    let lines = holt_lines(&t);
+    assert!(t.seen.borrow().started.is_empty(), "nothing run");
+    let reviews: Vec<&String> = lines.iter().map(|(l, _)| l).filter(|l| l.contains("--only-disk")).collect();
+    assert_eq!(reviews.len(), 3, "{lines:#?}");
+    assert!(
+        reviews.iter().all(|l| l.contains("--only-disk /dev/disk/by-id/nvme-CT1000P3PSSD8_2318E6F3A9C1 --only-disk /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL ")),
+        "{reviews:#?}"
+    );
+    // Disks again plans without it: every disk there is a candidate.
+    assert!(!lines.last().unwrap().0.contains("--only-disk"), "{lines:#?}");
+    ui.golden("Ready to restore", 0, "review-bystander");
+    ui.golden(title, 0, "help-bystander");
+}
+
+#[test]
 fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     let mut t = disks_t("app-lovelace-empty", false);
     let pass = b"two words".to_vec();
@@ -2924,6 +2979,9 @@ fn a_failed_boot_has_its_help_raw_output_and_try_again() {
     let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
     assert_eq!(runs.len(), 3, "{runs:#?}");
     assert!(runs[1].contains(" --only boot ") && runs[2].contains(" --only close ") && !runs[1].contains("--erase"), "{runs:#?}");
+    // Every run names the disks confirmed on Review --only-disk (Try
+    // again's status and plan too: the fixtures' argv).
+    assert!(runs.iter().all(|r| r.matches(" --only-disk ").count() == 2), "{runs:#?}");
     assert!(seen.loads.ends_with(&["30-status".to_string(), "13-plan".into(), "31-boot".into(), "32-close".into()]), "{:?}", seen.loads);
     drop(seen);
     ui.golden(title, 0, "failure");

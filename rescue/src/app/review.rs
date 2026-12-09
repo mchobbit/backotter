@@ -18,7 +18,10 @@
 //!   open runs) and `remake_after_restore` (the plan runs every stage,
 //!   assemble and format too), and Go on passes both over.
 //! - Review: `plan --json` with the full argument list (holt_args.rs,
-//!   `full_load`), `--erase` for every target but on Go on.  The ERASED
+//!   `review_load`: `full_load` with `--only-disk` for every target, so
+//!   bko-holt leaves every other disk alone), `--erase` for every target
+//!   but on Go on.  A plan that would touch a disk left alone
+//!   (`plan::BYSTANDER_CODES`) blocks, with bko-holt's why.  The ERASED
 //!   list is the plan's `will_erase` (and every target the run writes);
 //!   each is confirmed by the last six characters of its serial, typed
 //!   (case aside), or, with no serial of its own, by its size and kernel
@@ -518,7 +521,7 @@ impl App {
         // its targets aren't `will_erase`; Start again's runs wipe them
         // all (`--only partition`, every target in --erase), so each is
         // shown ERASED here (J14).
-        let Some(l) = self.full_load(Stage::Plan, !go_on) else { return Go::Back };
+        let Some(l) = self.review_load(Stage::Plan, !go_on) else { return Go::Back };
         let p = match self.plan_run(ui, &l, s::PLANNING_REVIEW) {
             Ok(p) => p,
             Err(g) => return g,
@@ -823,6 +826,9 @@ impl App {
         let first_key = Step::Passphrase(0);
         // One LV at a time, its own words, and its own yes or no.
         let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
+        if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
+            return self.bystander_problem(ui, x);
+        }
         let fixes = match x.code.as_str() {
             "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
@@ -848,6 +854,31 @@ impl App {
             (Go::Swap(Step::Review), Some(lv)) => self.accept_empty(ui, lv),
             (g, _) => g,
         }
+    }
+
+    /// A disk `--only-disk` leaves alone that the plan would still touch
+    /// (`plan::BYSTANDER_CODES`): the restore is blocked, bko-holt's why
+    /// shown with the disk's name; Try again (or Back) plans again, once
+    /// that disk is disconnected, and the fix goes back to Disks.
+    fn bystander_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
+        let disk = self
+            .plan
+            .as_ref()
+            .zip(x.target.as_deref())
+            .and_then(|(p, t)| p.candidate(t).map(|c| format!("the {}", disk_name(c.model.as_deref(), &c.node))).or_else(|| Some(format!("/dev/{}", Clean::line(t, NODE_MAX).as_str()))))
+            .unwrap_or_else(|| s::A_DISK_LEFT_ALONE.to_string());
+        let p = super::Problem {
+            code: "plan_problem",
+            screen: s::SCR_REVIEW,
+            title: s::BYSTANDER_TITLE.to_string(),
+            what: s::bystander_what(&disk, Clean::line(&x.text, cap::PROBLEM).as_str()),
+            why: s::BYSTANDER_WHY.to_string(),
+            todo: s::BYSTANDER_TODO.to_string(),
+            fixes: vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
+            again: true,
+            back: None,
+        };
+        self.problem(ui, p)
     }
 
     /// Whether LV, whose content isn't in the backup, may come back empty:

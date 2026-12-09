@@ -19,6 +19,10 @@ sdb=*WDC_WD20EFRX*
 *
 --erase
 *
+--only-disk
+*WD3200AAKX*
+--only-disk
+*WDC_WD20EFRX*
 --snapshot
 *
 --fit

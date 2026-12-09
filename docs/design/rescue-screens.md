@@ -1478,6 +1478,15 @@ confirmation before anything is written.
   disk aren't a change: Review says nothing of the space left free.
 - The typed confirmation is the only one: bko-rescue passes each erased
   disk as `--erase` with `--commit`, and load doesn't ask again.
+- Every disk listed here is passed `--only-disk` too, from Review's plan
+  on (approved 2026-12-09 by the user, holt-json.md's open question 48):
+  every other disk attached ("Not touched") is one bko-holt never writes.
+  A plan that would still touch one (`bystander_touched`: an md array, a
+  LUKS container or a VG of the layout's names already open on it;
+  `target_bystander`, `erase_bystander`) blocks < Restore >; its help,
+  "a disk left alone is in the way", names the disk, quotes bko-holt's
+  why, and offers Go back and change it (Disks), Try again (Review plans
+  again, once the disk is disconnected) and Back.
 - On a resume the first line says "Nothing is erased: the restore goes on
   from ..." and the list's ERASED becomes "goes on"; the serials are still
   asked for.
@@ -1537,6 +1546,8 @@ bko-holt load /run/bko-rescue/layout.json
   --map sdb=/dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL
   --erase /dev/disk/by-id/nvme-CT1000P3PSSD8_2318E6F3A9C1
   --erase /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL
+  --only-disk /dev/disk/by-id/nvme-CT1000P3PSSD8_2318E6F3A9C1
+  --only-disk /dev/disk/by-id/ata-WDC_WD20EFRX-68EUZN0_WD-WCC4M5XK7HPL
   --key-file cryptroot=/run/bko-rescue/k/0
   --key-file cryptsrv=/run/bko-rescue/k/0
   [--fit SRC=PCT|SRC=fill ...] [--reformat MOUNT=TYPE ...] [--removable --no-nvram]
@@ -1545,6 +1556,9 @@ bko-holt load /run/bko-rescue/layout.json
 
 - Review adds `--through plan`; Restore adds `--through close --commit`;
   a resume or a retry adds `--only STAGE --commit`, one stage at a time.
+- `--only-disk` (approved 2026-12-09 by the user): each disk Review lists,
+  on Review's plan and every load after it (a retry's status and plan
+  too); Disks' plans name none, every disk there being a candidate.
 - `--snapshot` is the ID chosen on Snapshot.  Without it load restores
   `latest`, which may not be the backup the user picked.
 - The layout file is the dump the chosen backup's `system.json` carries,
@@ -1909,6 +1923,11 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   containers, so it can't know).  Fix: ask for the passphrase again.
 - `stage_failed`: any other `failed` event.  Fix: per program where one
   is known (below), else Try again, Shell, Report.
+- `bystander_touched`, `target_bystander`, `erase_bystander` (approved
+  2026-12-09 by the user): plan problems of a disk `--only-disk` leaves
+  alone.  The restore is blocked; the help names the disk and shows
+  bko-holt's why.  Fix: Go back and change it (Disks); or disconnect the
+  disk and Try again.
 - A code bko-rescue doesn't know: its text is shown and the restore is
   blocked.  Try again, Shell, Report.
 

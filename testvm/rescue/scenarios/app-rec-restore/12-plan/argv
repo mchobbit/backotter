@@ -17,5 +17,9 @@ vdb=*
 *
 --erase
 *
+--only-disk
+*
+--only-disk
+*
 --snapshot
 *

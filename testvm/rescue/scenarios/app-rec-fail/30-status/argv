@@ -13,5 +13,9 @@ md1_crypt=*
 vda=*
 --map
 vdb=*
+--only-disk
+*
+--only-disk
+*
 --snapshot
 *

@@ -59,6 +59,14 @@ pub const DISK_CODES: &[&str] = &[
 /// J19).  They never stop the Disks screen.
 pub const ERASE_CODES: &[&str] = &["held", "not_blank", "erase_required"];
 
+/// The problems of a disk `--only-disk` leaves alone (holt-json.md,
+/// "Plan problems"): a plan that would touch one (`bystander_touched`: a
+/// node the layout makes already there on it), map it (`target_bystander`)
+/// or erase it (`erase_bystander`).  Review blocks on them with bko-holt's
+/// words; the way on is to disconnect that disk and try again, or go back
+/// (approved 2026-12-09 by the user).
+pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", "erase_bystander"];
+
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
 
@@ -237,6 +245,9 @@ pub struct Problem {
     pub disk: Option<String>,
     /// `lv_unread`'s: the LV, as `VG/LV`, that `--accept-empty` takes.
     pub lv: Option<String>,
+    /// The target disk it names (kernel name): a bystander's, for
+    /// `BYSTANDER_CODES`.
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -422,7 +433,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         })
         .collect();
     let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv") }).collect()
+        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target") }).collect()
     };
     let source = v.get("source");
     Ok(Plan {
@@ -618,7 +629,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
-        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv") }).collect(),
+        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target") }).collect(),
     })
 }
 

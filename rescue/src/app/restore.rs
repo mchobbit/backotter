@@ -1293,7 +1293,7 @@ impl App {
     /// the same disk (`same_disks`): else Disks, never a run.  `--erase`
     /// only when that Review erased them (not Go on's).
     fn try_again(&mut self, ui: &mut dyn Ui) -> Go {
-        let Some(l) = self.full_load(Stage::Status, false) else { return Go::Stay };
+        let Some(l) = self.review_load(Stage::Status, false) else { return Go::Stay };
         let st = match self.status_run(ui, &l) {
             Ok(st) => st,
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
@@ -1333,7 +1333,7 @@ impl App {
             let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
             (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
         };
-        let Some(mut pl) = self.full_load(Stage::Plan, erase) else { return Go::Stay };
+        let Some(mut pl) = self.review_load(Stage::Plan, erase) else { return Go::Stay };
         if let Some(rm) = self.restore.as_ref().and_then(|r| r.runs.last()) {
             pl.removable = rm.removable;
         }
@@ -1519,7 +1519,7 @@ impl App {
     /// The new plan must write only the disks confirmed on Review, as Try
     /// again's.
     fn no_entry(&mut self, ui: &mut dyn Ui) -> Go {
-        let Some(mut pl) = self.full_load(Stage::Plan, false) else { return Go::Stay };
+        let Some(mut pl) = self.review_load(Stage::Plan, false) else { return Go::Stay };
         pl.removable = true;
         let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
             Ok(p) => p,

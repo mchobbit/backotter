@@ -31,6 +31,10 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      Kingston's second plan (plan_failed)
   app-lovelace-changed  app-lovelace, its Review plan with a problem
                      (plan_changed: the help screen and its fix)
+  app-lovelace-bystander  app-lovelace, its Review plan (--only-disk for both
+                     targets) refused: the Kingston, left alone, has cryptsrv
+                     open on it (bystander_touched: blocked, bko-holt's why
+                     shown, Try again or back)
   app-lovelace-empty  app-lovelace, its Review plan with two LVs the dump
                      couldn't read (lv_unread), each gone once
                      --accept-empty names it
@@ -97,8 +101,15 @@ none is recorded.  Every one passes holt_schema.py, as bko-holt's own do.
 Each call's argv is the shape bko-rescue builds (src/app/holt_args.rs):
 
     load LAYOUT --json STAGE --repo R --password-file F [--key-file N=F]...
-         [--map S=T]... [--erase T]... --snapshot ID [--fit sda=P|fill]
-         [--reformat M=T]...
+         [--map S=T]... [--erase T]... [--only-disk T]... --snapshot ID
+         [--fit sda=P|fill] [--reformat M=T]...
+
+(--only-disk: each mapped target, from Review's plan on: Review's, every
+run, Try again's status and plan, Install without an entry's plan; Disks'
+plans and the status before Review name none.  Approved 2026-12-09 by the
+user.  The hand-written plans for those calls list the other disks as
+bko-holt does: the `bystanders` note, each candidate not a target and not
+the stick refused `bystander`)
 
 (every fit here is old disk 1's, sda: bko-rescue gives each disk its own
 --fit, RT10n)
@@ -129,10 +140,14 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=()):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
-    COMMIT adds --expect-plan and --commit, as Load::run_of does."""
+    COMMIT adds --expect-plan and --commit, as Load::run_of does.  ONLY:
+    --only-disk for each mapped target (review_load, from Review's plan
+    on); by default a run's and no plan's or status's."""
+    if only is None:
+        only = stage not in ("plan", "status")
     a = ["load", "*", "--json"]
     if stage.startswith("only-"):
         a += ["--only", stage[5:]]
@@ -145,6 +160,9 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
     for s, t in maps:
         a += ["--map", "%s=%s" % (s, t)]
     a += ["--erase", "*"] * erase
+    if only:
+        for s, t in maps:
+            a += ["--only-disk", t]
     a += ["--snapshot", "*"]
     if stage not in ("plan", "status"):
         a += ["--expect-plan", "*"]
@@ -208,15 +226,18 @@ def rec():
     status = open(os.path.join(SC, "rec-debian13-stack", "08-status-after-partition", "stdout")).read()
     maps = [("vda", "*"), ("vdb", "*")]
     n = 10
-    for stage, keys, m, erase in [
-        ("plan", (), (), 0),
-        ("plan", (), maps, 2),
-        ("plan", ("md1_crypt",), maps, 2),
-        ("plan", ("md1_crypt",), maps, 0),
-        ("status", (), maps, 0),
-        ("status", ("md1_crypt",), maps, 0),
+    # Review's plans (Start again's, Go on's) name the targets --only-disk.
+    for stage, keys, m, erase, only in [
+        ("plan", (), (), 0, False),
+        ("plan", (), maps, 2, False),
+        ("plan", ("md1_crypt",), maps, 2, True),
+        ("plan", ("md1_crypt",), maps, 0, True),
+        ("status", (), maps, 0, False),
+        ("status", ("md1_crypt",), maps, 0, False),
+        # Disks again after the keys (a problem's fix): no --only-disk.
+        ("plan", ("md1_crypt",), maps, 2, False),
     ]:
-        write(scen, "%02d-%s" % (n, stage), load(stage, keys, m, erase), raw=plan if stage == "plan" else status)
+        write(scen, "%02d-%s" % (n, stage), load(stage, keys, m, erase, only=only), raw=plan if stage == "plan" else status)
         n += 1
     with open(os.path.join(SC, scen, "README"), "w") as f:
         f.write("Recorded documents (rec-debian13-stack's 04-plan and 08-status-after-partition)\n"
@@ -252,7 +273,7 @@ def rec_again():
     again["problems"] = [{"code": "ours_busy", "text": "vda -> /dev/vdb: the partition stage would wipe it, but load's own is on it, from an earlier stage (mounted under /mnt/bko-target, or a pool of the layout's imported there); `--only close` first lets go of it", "disk": "vda", "target": "vdb"}]
     again["ok"] = False
     again["exit"] = 4
-    write(scen, "12-plan", load("plan", ("md1_crypt",), maps, 2), again, exit=4)
+    write(scen, "12-plan", load("plan", ("md1_crypt",), maps, 2, only=True), again, exit=4)
     with open(os.path.join(SC, scen, "README"), "w") as f:
         f.write("app-rec-debian13 after a stopped copy, hand-edited from rec-debian13-stack's\n"
                 "documents; see ../../make-disk-fixtures.py.\n")
@@ -409,10 +430,12 @@ def restore_base(scen, version="stick-three"):
     plan = open(os.path.join(REC, "04-plan", "stdout")).read()
     write(scen, "10-plan", load("plan"), raw=plan)
     write(scen, "11-plan", load("plan", (), MAPS, 2), raw=plan)
-    write(scen, "12-plan", load("plan", KEY, MAPS, 2), raw=plan)
-    write(scen, "13-plan", load("plan", KEY, MAPS, 0), raw=plan)
+    write(scen, "12-plan", load("plan", KEY, MAPS, 2, only=True), raw=plan)
+    write(scen, "13-plan", load("plan", KEY, MAPS, 0, only=True), raw=plan)
     write(scen, "14-status", load("status", (), MAPS, 0), fresh_status())
     write(scen, "15-status", load("status", KEY, MAPS, 0), fresh_status())
+    # Disks again after the keys (a problem's fix): no --only-disk.
+    write(scen, "16-plan", load("plan", KEY, MAPS, 2), raw=plan)
 
 
 def restores():
@@ -446,12 +469,12 @@ def restores():
           events=stream(failed_boot(), "Built: the recorded stages through the copy, then grub-install fails in boot (cmd_failed), end 1."),
           stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
     # Try again: status (boot next), a plan, boot and close alone.
-    write(scen, "30-status", load("status", KEY, MAPS, 0), status_after_restore())
+    write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), status_after_restore())
     write(scen, "31-boot", load("only-boot", KEY, MAPS, 0, commit=True), events=stream(one_stage("boot"), "Built: the recorded boot stage alone."))
     write(scen, "32-close", load("only-close", KEY, MAPS, 0, commit=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
     # Install without an entry: its plan, then boot with --removable --no-nvram, and close.
     plan = open(os.path.join(REC, "04-plan", "stdout")).read()
-    write(scen, "33-plan", load("plan", KEY, MAPS, 0, removable=True), raw=plan)
+    write(scen, "33-plan", load("plan", KEY, MAPS, 0, removable=True, only=True), raw=plan)
     write(scen, "34-boot", load("only-boot", KEY, MAPS, 0, commit=True, removable=True),
           events=stream(one_stage("boot", removable=True), "Built: the recorded boot stage, grub-install with --removable."))
     write(scen, "35-close", load("only-close", KEY, MAPS, 0, commit=True, removable=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
@@ -512,9 +535,9 @@ def moved():
     write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
           events=stream(failed_boot(), "Built: the recorded stages through the copy, then grub-install fails in boot (cmd_failed), end 1."),
           stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
-    write(scen, "13-plan", load("plan", KEY, MAPS, 0), moved_plan())
-    write(scen, "30-status", load("status", KEY, MAPS, 0), status_after_restore())
-    write(scen, "33-plan", load("plan", KEY, MAPS, 0, removable=True), moved_plan())
+    write(scen, "13-plan", load("plan", KEY, MAPS, 0, only=True), moved_plan())
+    write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), status_after_restore())
+    write(scen, "33-plan", load("plan", KEY, MAPS, 0, removable=True, only=True), moved_plan())
     open(os.path.join(SC, scen, "README"), "w").write(readme)
 
 
@@ -531,7 +554,7 @@ def nonext():
     st = status_after_restore()
     st.update(next=None, all_done=False)
     st["resume"] = {"go_on": False, "why": ["/dev/vdb: it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system, and this session has no record that load's partition stage wrote it (a reboot forgets them)"]}
-    write(scen, "30-status", load("status", KEY, MAPS, 0), st)
+    write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), st)
     open(os.path.join(SC, scen, "README"), "w").write(readme)
 
 
@@ -643,7 +666,7 @@ def reboot():
     plan["ok"] = False
     plan["exit"] = 4
     plan["open"] = open_plan()
-    write(scen, "13-plan", load("plan", KEY, MAPS, 0), plan, exit=4)
+    write(scen, "13-plan", load("plan", KEY, MAPS, 0, only=True), plan, exit=4)
     write(scen, "21-open", load("only-open", KEY, MAPS, 0, commit=True),
           events=stream(open_events(), "Built: the open stage after a reboot (RT10o)."))
     for n, st_ in enumerate(STAGES[3:], 22):
@@ -681,7 +704,7 @@ def closed():
                          "disk": s, "target": t, "stage": "assemble"} for s, t in (("vda", "vdb"), ("vdb", "vdc"))]
     plan["ok"] = False
     plan["exit"] = 4
-    write(scen, "13-plan", load("plan", KEY, MAPS, 0), plan, exit=4)
+    write(scen, "13-plan", load("plan", KEY, MAPS, 0, only=True), plan, exit=4)
     open(os.path.join(SC, scen, "README"), "w").write(
         "Built by ../../make-disk-fixtures.py: app-rec-reboot in the same session after close, the copy\n"
         "begun (RT10o's review): status with the records and marks, Go on opening first, Review's plan\n"
@@ -807,8 +830,34 @@ mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,dir_index,filetype,extent,64bi
 """
 
 
-def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra_problems=()):
-    """A plan document: CANDS here, TARGETS {source: (cand, matched_by)}."""
+def human(n):
+    """report.rs's `human`: binary units, one decimal under 100."""
+    units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    v, i = float(n), 0
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    if i == 0:
+        return "%d B" % n
+    if v >= 100 or abs(v - round(v)) < 0.05:
+        return "%d %s" % (round(v), units[i])
+    return "%.1f %s" % (v, units[i])
+
+
+def describe(c):
+    """target.rs's `TargetDisk::describe` of candidate C."""
+    s = "%s (%s" % (c["path"], human(c["size_bytes"]))
+    if c["model"]:
+        s += ", " + c["model"]
+    if c["serial"]:
+        s += ", serial " + c["serial"]
+    return s + ")"
+
+
+def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra_problems=(), only=False):
+    """A plan document: CANDS here, TARGETS {source: (cand, matched_by)}.
+    ONLY: given --only-disk for each target, so every other disk is a
+    bystander (target.rs's `refusal` and `map_disks`)."""
     cands = json.loads(json.dumps(cands))
     disks, problems, notes, fits = [], [], [], []
     for src in SOURCES:
@@ -857,6 +906,15 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
     for m in reformat:
         mount, to = m.split("=")
         notes.append({"code": "reformat", "text": "%s is made as %s" % (mount, to), "mount": mount, "from": "ext4", "to": to})
+    if only:
+        nodes = [t[0]["node"] for t in targets.values()]
+        alone = [c for c in cands if c["node"] not in nodes]
+        for c in alone:
+            if c["refused"] is None:
+                c["refused"] = {"code": "bystander", "text": "%s is left alone (--only-disk); never a target" % c["path"]}
+        if alone:
+            notes.append({"code": "bystanders", "text": "left alone (--only-disk, --exclude-disk): %s; never a target, never written"
+                          % "; ".join(describe(c) for c in alone), "disks": [c["node"] for c in alone]})
     tg = {s: (targets[s][0]["path"] if s in targets else "/dev/" + s) for s in ("sda", "sdb")}
     return {
         "format": "bko-holt-plan", "schema": 1, "version": "0.2.6", "generated": GEN, "dry_run": False,
@@ -917,27 +975,30 @@ def lovelace(scen="app-lovelace", version="stick-three", review=None, tweak=None
     w(load("plan", maps=[("sda", CT), ("sdb", WD)], erase=2), plan(cands, {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}, maps=[1, 2]))
     keys = ("cryptroot", "cryptsrv")
     both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
-    doc = plan(cands, both, maps=[1, 2], keys_given=True)
+    doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
     if review is not None:
         review(doc)
-    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2), doc)
-    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, reformat=["/srv=xfs"]), plan(cands, both, maps=[1, 2], keys_given=True, reformat=["/srv=xfs"]))
+    # Review's plans: --only-disk for both targets (review_load).
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, only=True), doc)
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, reformat=["/srv=xfs"], only=True), plan(cands, both, maps=[1, 2], keys_given=True, reformat=["/srv=xfs"], only=True))
     # The Kingston: the offer's second plan, then on.
     kg = {"sda": (KINGSTON, "map"), "sdb": (WDRED_HERE, "serial")}
     w(load("plan", maps=[("sda", KG)], erase=1, fit=5), plan(cands, kg, maps=[1], fit=5))
     kg2 = {"sda": (KINGSTON, "map"), "sdb": (WDRED_HERE, "map")}
     w(load("plan", maps=[("sda", KG), ("sdb", WD)], erase=2, fit=5), plan(cands, kg2, maps=[1, 2], fit=5))
-    w(load("plan", keys, [("sda", KG), ("sdb", WD)], 2, fit=5), plan(cands, kg2, maps=[1, 2], keys_given=True, fit=5))
+    w(load("plan", keys, [("sda", KG), ("sdb", WD)], 2, fit=5, only=True), plan(cands, kg2, maps=[1, 2], keys_given=True, fit=5, only=True))
     # The Crucial grown to fill (--fit sda=fill): the much bigger disk's
     # second plan, then on to Review.
     ct = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "serial")}
     w(load("plan", maps=[("sda", CT)], erase=1, fit="fill"), plan(cands, ct, maps=[1], fit="fill"))
     w(load("plan", maps=[("sda", CT), ("sdb", WD)], erase=2, fit="fill"), plan(cands, both, maps=[1, 2], fit="fill"))
-    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, fit="fill"), plan(cands, both, maps=[1, 2], keys_given=True, fit="fill"))
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, fit="fill", only=True), plan(cands, both, maps=[1, 2], keys_given=True, fit="fill", only=True))
     for k in ((), keys):
         w(load("status", k, [("sda", CT), ("sdb", WD)]), STATUS_FRESH)
         w(load("status", k, [("sda", KG), ("sdb", WD)], fit=5), STATUS_FRESH)
         w(load("status", k, [("sda", CT), ("sdb", WD)], fit="fill"), STATUS_FRESH)
+    # Disks again after the keys (a problem's fix): no --only-disk.
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2), plan(cands, both, maps=[1, 2], keys_given=True))
     with open(os.path.join(SC, scen, "README"), "w") as f:
         f.write("Hand-written by ../../make-disk-fixtures.py: rescue-screens.md's lovelace.\n")
 
@@ -956,8 +1017,8 @@ def lovelace_small():
     pct = size("sda", WD320["size_bytes"])["fit_pct"]
     w(load("plan", maps=[("sda", W3)], erase=1, fit=pct), plan(cands, {"sda": (WD320, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], fit=pct))
     w(load("plan", maps=[("sda", W3), ("sdb", WD)], erase=2, fit=pct), plan(cands, {"sda": (WD320, "map"), "sdb": (WDRED_HERE, "map")}, maps=[1, 2], fit=pct))
-    w(load("plan", ("cryptroot", "cryptsrv"), [("sda", W3), ("sdb", WD)], 2, fit=pct),
-      plan(cands, {"sda": (WD320, "map"), "sdb": (WDRED_HERE, "map")}, maps=[1, 2], keys_given=True, fit=pct))
+    w(load("plan", ("cryptroot", "cryptsrv"), [("sda", W3), ("sdb", WD)], 2, fit=pct, only=True),
+      plan(cands, {"sda": (WD320, "map"), "sdb": (WDRED_HERE, "map")}, maps=[1, 2], keys_given=True, fit=pct, only=True))
     for k in ((), ("cryptroot", "cryptsrv")):
         w(load("status", k, [("sda", W3), ("sdb", WD)], fit=pct), STATUS_FRESH)
     with open(os.path.join(SC, scen, "README"), "w") as f:
@@ -1195,6 +1256,15 @@ def plan_changed(doc):
     doc["ok"], doc["exit"] = False, 4
 
 
+def bystander_touched(doc):
+    """Review's plan with --only-disk: the Kingston, left alone, has
+    cryptsrv open on it (target.rs's `bystander_problems`, its text)."""
+    doc["problems"].append({"code": "bystander_touched",
+                            "text": "/dev/mapper/cryptsrv (sdb1 of the layout) is here already, as dm-0 on /dev/sda, which is left alone (--only-disk): assemble would find the name taken, and format, mount and close would act on that one; stop it (mdadm --stop, cryptsetup close, vgchange -an) or disconnect that disk, then plan again",
+                            "target": "sda", "flag": "--only-disk", "dev": "/dev/mapper/cryptsrv"})
+    doc["ok"], doc["exit"] = False, 4
+
+
 def lovelace_empty():
     scen = "app-lovelace-empty"
     lovelace(scen, review=unread(EMPTY))
@@ -1202,9 +1272,9 @@ def lovelace_empty():
     cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
     both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
     for i, n in enumerate((1, 2)):
-        doc = plan(cands, both, maps=[1, 2], keys_given=True)
+        doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
         unread(EMPTY[n:])(doc)
-        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=EMPTY[:n]), doc)
+        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=EMPTY[:n], only=True), doc)
 
 
 EMPTY = ["vg0/vm-101-disk-0", "vg0/scratch"]
@@ -1303,6 +1373,7 @@ if __name__ == "__main__":
     lovelace_sizes()
     lovelace_trouble()
     lovelace("app-lovelace-changed", review=plan_changed)
+    lovelace("app-lovelace-bystander", review=bystander_touched)
     lovelace_empty()
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)

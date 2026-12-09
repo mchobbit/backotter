@@ -17,7 +17,10 @@
 //! Passphrases, Resume and Review, and builds Restore's run from Review's
 //! (rescue-screens.md, "The full argument list": the plan reviewed is the
 //! run made, with `--through close --commit --expect-plan` in its stage's
-//! place).
+//! place).  From Review's plan on, every load names each disk confirmed
+//! there with `--only-disk` (approved 2026-12-09 by the user), so bko-holt
+//! leaves every other disk attached alone and refuses a plan that would
+//! touch one (`bystander_touched`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -67,6 +70,10 @@ pub struct Load {
     pub key_files: Vec<(String, PathBuf)>,
     pub map: Vec<(String, String)>,
     pub erase: Vec<String>,
+    /// `--only-disk DISK`: from Review's plan on, each disk confirmed
+    /// there (its `--map` target), so every other disk attached is a
+    /// bystander bko-holt never writes (holt-json.md, `bystander_touched`).
+    pub only_disk: Vec<String>,
     pub snapshot: Option<String>,
     /// `--luks-header-dir DIR`: the LUKS2 headers the dump kept, fetched
     /// from the backup into the session's directory (layout.rs).
@@ -94,6 +101,7 @@ impl Load {
             key_files: Vec::new(),
             map: Vec::new(),
             erase: Vec::new(),
+            only_disk: Vec::new(),
             snapshot: None,
             luks_header_dir: None,
             expect_plan: None,
@@ -223,6 +231,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             for e in &l.erase {
                 v.extend([os("--erase"), os(e)]);
             }
+            for d in &l.only_disk {
+                v.extend([os("--only-disk"), os(d)]);
+            }
             if let Some(s) = &l.snapshot {
                 v.extend([os("--snapshot"), os(s)]);
             }
@@ -292,6 +303,7 @@ mod tests {
             l.key_files.push(("cryptroot".into(), "/run/bko-rescue/s-1-0/k0".into()));
             l.map.push(("sda".into(), "nvme0n1".into()));
             l.erase.push("nvme0n1".into());
+            l.only_disk.push("nvme0n1".into());
             l.snapshot = Some("1a2b3c4d".into());
             l.luks_header_dir = Some("/run/bko-rescue/s-1-0/h".into());
             l.expect_plan = Some("ab".repeat(32));
@@ -326,6 +338,7 @@ mod tests {
         let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
         review.map.push(("sda".into(), "/dev/disk/by-id/nvme-X".into()));
         review.erase.push("/dev/disk/by-id/nvme-X".into());
+        review.only_disk.push("/dev/disk/by-id/nvme-X".into());
         review.fit.push(("sda".into(), Fit::Pct(39)));
         let words = |l: &Load, dry: bool| argv(&HoltCmd::Load(l), dry).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>();
         let r = words(&review, false);
@@ -359,7 +372,7 @@ mod tests {
             format!(
                 "load /run/bko-rescue/layout.json --json --through close --repo sftp://nas.local/backotter/lovelace \
                  --password-file /run/bko-rescue/s-1-0/password --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
-                 --map sda=nvme0n1 --erase nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
+                 --map sda=nvme0n1 --erase nvme0n1 --only-disk nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
                  --expect-plan {} --fit sda=5 --fit sdb=fill --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --removable --no-nvram",
                 "ab".repeat(32)
             )

@@ -208,6 +208,23 @@ impl App {
         Some(l)
     }
 
+    /// `full_load` from Review's plan on (Review, Restore's runs, Try
+    /// again's status and plan, Install without an entry's plan): each
+    /// disk to be confirmed on Review, every mapped target, named with
+    /// `--only-disk`, so bko-holt leaves every other disk attached alone
+    /// (the stick, a backup drive, an old disk) and refuses a plan that
+    /// would touch one (`bystander_touched`, approved 2026-12-09 by the
+    /// user).  Disks' plans pass none: every disk there is a candidate.
+    pub(crate) fn review_load(&self, stage: Stage, erase: bool) -> Option<Load> {
+        let mut l = self.full_load(stage, erase)?;
+        for (_, _, arg) in &self.map {
+            if !l.only_disk.contains(arg) {
+                l.only_disk.push(arg.clone());
+            }
+        }
+        Some(l)
+    }
+
     /// Run a load that writes one document (a plan, a status): its
     /// document, read; else where to go, its problem screen shown.
     pub(crate) fn holt_doc(&mut self, ui: &mut dyn Ui, l: &Load, format: &str, title: &str, text: &str) -> Result<crate::json::Value, Go> {

@@ -9,20 +9,23 @@
 # from the same disk; tinyhat32 one under SeaBIOS.
 #
 # Usage: ./make-tinyhat.sh [--port N] FLAVOR IMG WORK_DIR
-#   e.g. TMPDIR=/mnt/bko-ram ./make-tinyhat.sh tinyhat64 /bkoscratch/rebuild-inputs/tinyhat/tinyhat64-1.0.8.img.gz vms/tinyhat64
+#   e.g. TMPDIR=/mnt/bko-ram ./make-tinyhat.sh tinyhat64 /bkoscratch/rebuild-inputs/tinyhat/1.0.9/tinyhat-x86_64-1.0.9.img.gz vms/tinyhat64
 #
 # FLAVOR is the guest:
-#   tinyhat64  the x86_64 image; boots under UEFI and SeaBIOS
-#   tinyhat32  the i686 image (docs/design/tinyhat.md, "The i686, aarch64 and
+#   tinyhat64  the x86_64 image (tinyhat-x86_64-V.img.gz since 1.0.9, tinyhat64-V
+#              before); boots under UEFI and SeaBIOS
+#   tinyhat32  the i686 image (tinyhat-i686-V.img.gz since 1.0.9, tinyhat32-V
+#              before; docs/design/tinyhat.md, "The i686, aarch64 and
 #              rpi4 images", TH9): its kernel has CONFIG_EFI=n and its ESP
 #              holds BOOTIA32.EFI only, so every boot of it is SeaBIOS (a
 #              64-bit KVM runs the 32-bit kernel)
 #
-# IMG is FLAVOR's tinyhat64-1.0.8.img.gz or tinyhat32-1.0.8.img.gz, checked
-# against the SHA-256 pinned below (and against the SHA256SUMS beside it, if
-# there is one; that file's SHA256SUMS.asc was checked once, when it was
-# fetched, with the signer's key from Arch Linux's keyring:
-# docs/design/tinyhat.md, "What TH1 found").  Nothing is downloaded here but
+# IMG is FLAVOR's tinyhat-x86_64-1.0.9.img.gz or tinyhat-i686-1.0.9.img.gz
+# (in rebuild-inputs/tinyhat/1.0.9/, beside that release's SHA256SUMS),
+# checked against the SHA-256 pinned below (and against the SHA256SUMS beside
+# it, if there is one; that file's SHA256SUMS.asc was checked once, when it
+# was fetched, with the signer's key from Arch Linux's keyring:
+# docs/design/tinyhat.md, "What TH1 found" and "The 1.0.9 re-pin").  Nothing is downloaded here but
 # what the guest's pacman fetches from its mirrors itself (pacman -Sy and one
 # small package: Arch's for tinyhat64, archlinux32's for tinyhat32).
 #
@@ -88,12 +91,9 @@
 
 set -euo pipefail
 
-# tinyhat64's image (tinyhat-update --check reads IMG_NAME= and VERSION_ID= here);
-# tinyhat32's in the flavor table below.
-IMG_NAME=tinyhat64-1.0.8.img.gz
-IMG_SHA256=f0b4c4377357bee63a9db3cc2ccb5855e5da2d9136ac7dd08847db24e9213f69
-IMG_BYTES=768606208            # gunzipped
-VERSION_ID=1.0.8
+# The release (tinyhat-update --check reads VERSION_ID= here and each flavor's
+# IMG_NAME= in the flavor table below); both images are of it.
+VERSION_ID=1.0.9
 DISK_ID=0x7417a700
 DISK_SIZE=8G
 MEMORY=2048
@@ -121,12 +121,15 @@ flavor=$1
 # options and a name) and the check boots ("NAME LABEL" with that firmware).
 case $flavor in
 tinyhat64)
+    IMG_NAME=tinyhat-x86_64-1.0.9.img.gz
+    IMG_SHA256=08cdf6e9c03c32d3d27085204002d2c881578f4bb6ba41c517e9b2ad05e787df
+    IMG_BYTES=801112064        # gunzipped
     FIRMWARE=(--uefi --no-secure-boot) FW_NAME=UEFI
     CHECKS=(uefi bios) ;;
 tinyhat32)
-    IMG_NAME=tinyhat32-1.0.8.img.gz
-    IMG_SHA256=3accbaf73df1076fcc19480072d1b0dd9bbf2fefb0019eda06bd4392f475562e
-    IMG_BYTES=665845760        # gunzipped
+    IMG_NAME=tinyhat-i686-1.0.9.img.gz
+    IMG_SHA256=b1cb93c5a5286daf08d9ddcd4d39a08e226290a55b40374fe6ef4661e453f493
+    IMG_BYTES=653262848        # gunzipped
     FIRMWARE=() FW_NAME=SeaBIOS
     CHECKS=(bios) ;;
 *) die "FLAVOR is tinyhat64 or tinyhat32, not '$flavor'" ;;

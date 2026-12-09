@@ -4,8 +4,9 @@
 # file systems mounted in it (run/tinyhat/esp, run/tinyhat/boot, persist).
 # Four steps:
 #   fixture.sh T esp     the ESP: the guest's own p1 files, FAT attributes
-#   fixture.sh T boot    TINYHAT: the guest's own boot files (owned 1014:984,
-#                        mtime 2146, grub.cfg 0640), and tinyhat/root.sfs, one
+#   fixture.sh T boot    TINYHAT: the guest's own boot files (owned by the
+#                        image builder's ids: 1014:984 in 1.0.8, 1001:1001
+#                        in 1.0.9; mtime 2146, grub.cfg 0640), and tinyhat/root.sfs, one
 #                        incompressible file filling it to the image's slack
 #                        (25 MiB free of 716: SLACK_NUM/SLACK_DEN)
 #   fixture.sh T data    THDATA: the guest's own /persist but its roots, an

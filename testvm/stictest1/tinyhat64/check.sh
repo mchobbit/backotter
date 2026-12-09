@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SticTest1's targeted check for tinyhat64 (Tiny Hat 1.0.8; docs/design/tinyhat.md,
+# SticTest1's targeted check for tinyhat64 (Tiny Hat as make-tinyhat.sh pins it; docs/design/tinyhat.md,
 # "Tests"): never the guest's own disk but a scratch one laid out like it.
 # Boots a throwaway overlay (vm-run --snapshot) with two spare disks: vdb, an
 # MBR disk with the image's id (0x7417a700): p1 FAT16 as the image's ESP, p2

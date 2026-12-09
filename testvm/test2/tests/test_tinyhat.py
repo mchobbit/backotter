@@ -279,41 +279,66 @@ class TestUpdate(unittest.TestCase):
         return r.returncode, r.stdout, r.stderr
 
     def test_the_pin(self):
-        version, img = self.U.pinned()
+        version, imgs = self.U.pinned()
         self.assertRegex(version, r"^\d+\.\d+\.\d+$")
-        self.assertEqual(img, f"tinyhat64-{version}.img.gz")
+        self.assertEqual(sorted(imgs), ["tinyhat32", "tinyhat64"])
+        self.assertIn(imgs["tinyhat64"], (f"tinyhat64-{version}.img.gz", f"tinyhat-x86_64-{version}.img.gz"))
+        self.assertIn(imgs["tinyhat32"], (f"tinyhat32-{version}.img.gz", f"tinyhat-i686-{version}.img.gz"))
+
+    def newer(self, v="99.0.0"):
+        """A release past any pin, with 1.0.9's asset names."""
+        names = [f"tinyhat-x86_64-{v}.img.gz", f"tinyhat-x86_64_v3-{v}.img.gz", f"tinyhat-i686-{v}.img.gz",
+                 f"tinyhat-i486-{v}.img.gz", f"tinyhat-x86_64-{v}.iso", f"tinyhat-aarch64-{v}.img.gz", "SHA256SUMS"]
+        return self.answer(tag_name=f"v{v}", name=f"v{v}", assets=[{"name": n, "size": 1000 + i} for i, n in enumerate(names)])
 
     def test_behind(self):
-        rc, out, err = self.run_check("--release-json", self.answer(), str(self.tmp / "no-guest"))
         version, _ = self.U.pinned()
-        if self.U.version_key(version) >= (1, 0, 9):
-            self.skipTest("pinned past 1.0.9 already")
+        rc, out, err = self.run_check("--release-json", self.newer(), str(self.tmp / "no-guest"))
         self.assertEqual(rc, 2)                             # (the WORK_DIR has no build.txt)
-        self.assertIn(f"pinned {version}", out)
-        self.assertIn("Tiny Hat 1.0.9 is out (tag v1.0.9, 2026-12-07T00:45:07Z): re-pin", out)
-        self.assertIn("its x86_64 image: tinyhat-x86_64-1.0.9.img.gz (741655686 bytes)", out)
-        self.assertIn("its x86_64 image: tinyhat-x86_64_v3-1.0.9.img.gz", out)
-        self.assertNotIn("i686", out)
-        self.assertNotIn(".iso", out)
+        for g in ("tinyhat64", "tinyhat32"):
+            self.assertIn(f"{g}: pinned {version}", out)
+        self.assertEqual(out.count("Tiny Hat 99.0.0 is out (tag v99.0.0, 2026-12-07T00:45:07Z): re-pin"), 2)
+        self.assertIn("its x86_64 image: tinyhat-x86_64-99.0.0.img.gz (1000 bytes)", out)
+        self.assertIn("its x86_64 image: tinyhat-x86_64_v3-99.0.0.img.gz", out)
+        self.assertIn("its i686 image: tinyhat-i686-99.0.0.img.gz (1002 bytes)", out)
+        for n in ("i486", ".iso", "aarch64"):
+            self.assertNotIn(n, out)
         g = self.tmp / "guest"
         g.mkdir()
         (g / "build.txt").write_text(f"BKO version_id={version}\n")
-        rc, out, err = self.run_check("--release-json", self.answer(), str(g))
+        rc, out, err = self.run_check("--release-json", self.newer(), str(g))
         self.assertEqual(rc, 1)
         self.assertIn(f"{g}: built from {version}", out)
 
+    def test_names_old_and_new(self):
+        """1.0.8's names (tinyhat64-V, tinyhat32-V) and 1.0.9's both match their guest's, and no other's."""
+        x86, i686 = self.U.IMAGES["tinyhat64"][1], self.U.IMAGES["tinyhat32"][1]
+        for n in ("tinyhat64-1.0.8.img.gz", "tinyhat-x86_64-1.0.9.img.gz", "tinyhat-x86_64_v3-1.0.9.img.gz"):
+            self.assertTrue(x86.match(n), n)
+            self.assertFalse(i686.match(n), n)
+        for n in ("tinyhat32-1.0.8.img.gz", "tinyhat-i686-1.0.9.img.gz"):
+            self.assertTrue(i686.match(n), n)
+            self.assertFalse(x86.match(n), n)
+        for n in ("tinyhat-i486-1.0.9.img.gz", "tinyhat-aarch64-1.0.9.img.gz", "tinyhat-rpi4-1.0.8.img.gz",
+                  "tinyhat-x86_64-1.0.9.iso", "tinyhat-x86_64-1.0.9.ova", "tinyhat-i686-1.0.9-linux-x86_64"):
+            self.assertFalse(x86.match(n) or i686.match(n), n)
+
     def test_current(self):
         version, _ = self.U.pinned()
-        g = self.tmp / "guest"
+        g, g2 = self.tmp / "tinyhat64", self.tmp / "tinyhat32"
         g.mkdir()
+        g2.mkdir()
         (g / "build.txt").write_text(f"BKO version_id=1.0.7\nBKO version_id={version}\n")
-        rc, out, err = self.run_check("--release-json", self.answer(tag_name=f"v{version}"), str(g))
+        (g2 / "build.txt").write_text(f"BKO version_id={version}\n")
+        rc, out, err = self.run_check("--release-json", self.answer(tag_name=f"v{version}"), str(g), str(g2))
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn(f"pinned {version}, the newest release", out)
-        (g / "build.txt").write_text("BKO version_id=1.0.7\n")
-        rc, out, err = self.run_check("--release-json", self.answer(tag_name=f"v{version}"), str(g))
+        self.assertIn(f"tinyhat64: pinned {version}", out)
+        self.assertIn(f"tinyhat32: pinned {version}", out)
+        self.assertEqual(out.count(", the newest release"), 2)
+        (g2 / "build.txt").write_text("BKO version_id=1.0.7\n")
+        rc, out, err = self.run_check("--release-json", self.answer(tag_name=f"v{version}"), str(g), str(g2))
         self.assertEqual(rc, 1)
-        self.assertIn(f"built from 1.0.7, the pin is {version}", out)
+        self.assertIn(f"{g2}: built from 1.0.7, the pin is {version}: rebuild-one.sh tinyhat32", out)
 
     def test_cant_tell(self):
         self.assertEqual(self.run_check("--release-json", self.answer(tag_name=None, name=None))[0], 2)
@@ -326,16 +351,27 @@ class TestUpdate(unittest.TestCase):
         self.assertLess(k("1.0.9"), k("v1.0.10"))
         self.assertEqual(k("v1.0.9"), (1, 0, 9))
 
+    BUILDER = ("set -e\nVERSION_ID={v}\ncase $flavor in\ntinyhat64)\n    IMG_NAME={n64}\n    IMG_SHA256=00\n"
+               "    FIRMWARE=(--uefi) ;;\ntinyhat32)\n    IMG_NAME={n32}\n    FIRMWARE=() ;;\n*) die ;;\nesac\n")
+
     def test_pin_disagreement(self):
         b, r = self.tmp / "make-tinyhat.sh", self.tmp / "rebuild-one.sh"
-        b.write_text("IMG_NAME=tinyhat64-1.0.9.img.gz\nVERSION_ID=1.0.9\n")
-        r.write_text("tinyhat64)  cmd=(asm $T/make-tinyhat.sh tinyhat64 $IN/tinyhat/tinyhat64-1.0.8.img.gz \"$W\") ;;\n")
-        with self.assertRaisesRegex(self.U.CantTell, "rebuild-one.sh names tinyhat64-1.0.8.img.gz"):
+        b.write_text(self.BUILDER.format(v="1.0.9", n64="tinyhat-x86_64-1.0.9.img.gz", n32="tinyhat-i686-1.0.9.img.gz"))
+        r.write_text("tinyhat64)  cmd=(asm $T/make-tinyhat.sh tinyhat64 $IN/tinyhat/1.0.9/tinyhat-x86_64-1.0.9.img.gz \"$W\") ;;\n"
+                     "tinyhat32)  cmd=(asm $T/make-tinyhat.sh tinyhat32 $IN/tinyhat/tinyhat32-1.0.8.img.gz \"$W\") ;;\n"
+                     "tinyhat64) ISO=$IN/tinyhat/1.0.9/tinyhat-x86_64-1.0.9.img.gz what=image ;;\n"
+                     "tinyhat32) ISO=$IN/tinyhat/1.0.9/tinyhat-i686-1.0.9.img.gz what=image ;;\n")
+        with self.assertRaisesRegex(self.U.CantTell, "rebuild-one.sh names tinyhat-i686-1.0.9.img.gz, tinyhat32-1.0.8.img.gz for tinyhat32"):
             self.U.pinned(b, r)
-        r.write_text(r.read_text().replace("1.0.8", "1.0.9") + "tinyhat64) ISO=$IN/tinyhat/tinyhat64-1.0.9.img.gz what=image ;;\n")
-        self.assertEqual(self.U.pinned(b, r), ("1.0.9", "tinyhat64-1.0.9.img.gz"))
-        b.write_text("IMG_NAME=tinyhat64-1.0.9.img.gz\nVERSION_ID=1.0.8\n")
-        with self.assertRaisesRegex(self.U.CantTell, "isn't of its VERSION_ID"):
+        r.write_text(r.read_text().replace("tinyhat/tinyhat32-1.0.8.img.gz", "tinyhat/1.0.9/tinyhat-i686-1.0.9.img.gz"))
+        self.assertEqual(self.U.pinned(b, r),
+                         ("1.0.9", {"tinyhat64": "tinyhat-x86_64-1.0.9.img.gz", "tinyhat32": "tinyhat-i686-1.0.9.img.gz"}))
+        b.write_text(self.BUILDER.format(v="1.0.8", n64="tinyhat-x86_64-1.0.9.img.gz", n32="tinyhat-i686-1.0.9.img.gz"))
+        with self.assertRaisesRegex(self.U.CantTell, "tinyhat64 IMG_NAME tinyhat-x86_64-1.0.9.img.gz isn't of its VERSION_ID 1.0.8"):
+            self.U.pinned(b, r)
+        b.write_text(self.BUILDER.format(v="1.0.9", n64="tinyhat-x86_64-1.0.9.img.gz", n32="tinyhat-i686-1.0.9.img.gz")
+                     .replace("tinyhat32)\n", "tinyhat32|other)\n"))
+        with self.assertRaisesRegex(self.U.CantTell, "has no tinyhat32 arm"):
             self.U.pinned(b, r)
 
     def test_no_download(self):

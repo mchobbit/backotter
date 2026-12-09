@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
-"""Whether the Tiny Hat test guest's pinned release is still Tiny Hat's newest
+"""Whether the Tiny Hat test guests' pinned release is still Tiny Hat's newest
 (docs/design/tinyhat.md, "What 'update the guest' means"; TH4).
 
 Usage: tinyhat-update --check [--release-json FILE] [WORK_DIR...]
-  e.g. tinyhat-update --check            (and vms/tinyhat64, where there is one)
-       tinyhat-update --check vms/tinyhat64
+  e.g. tinyhat-update --check            (and vms/tinyhat64, vms/tinyhat32, where they are)
+       tinyhat-update --check vms/tinyhat64 vms/tinyhat32
 
 Tiny Hat has no updates between releases: pacman -Syu leaves its own
 packages, kernel and squashfs alone (and upstream warns that it breaks
 things), and a release is a new image written over the disk.  So vm-update
-refuses tinyhat64 by name (its NOT_UPDATED), and the guest takes a new release
-by a rebuild: fetch the new image (the user's OK first), check its
-SHA256SUMS.asc with the signer's key from Arch Linux's keyring, pin the image's
-name, SHA-256, size and VERSION_ID in make-tinyhat.sh and its name in
-rebuild-one.sh's two tinyhat64 lines, then testvm/rebuild-one.sh tinyhat64
-(and a HoltTest1 run on it; decision 3).
+refuses tinyhat64 and tinyhat32 by name (its NOT_UPDATED), and the guests take
+a new release by a rebuild: fetch the new images (the user's OK first), check
+SHA256SUMS.asc with the signer's key from Arch Linux's keyring, pin VERSION_ID
+and each image's name, SHA-256 and size in make-tinyhat.sh and its path in
+rebuild-one.sh's two lines per guest, then testvm/rebuild-one.sh tinyhat64 and
+tinyhat32 (and a HoltTest1 run on them; decision 3).
 
---check reads the pinned release from make-tinyhat.sh (VERSION_ID, IMG_NAME),
-checks that rebuild-one.sh names the same image, and asks GitHub for Tiny Hat's
-newest release: one read-only call to
+--check reads the pinned release from make-tinyhat.sh (VERSION_ID, and
+IMG_NAME= in each guest's arm of its flavor table), checks that each image is
+of that release and that rebuild-one.sh names the same image for that guest,
+and asks GitHub for Tiny Hat's newest release: one read-only call to
 api.github.com/repos/xyproto/tinyhat/releases/latest, with a generic
 User-Agent and nothing else (no token, no name), or --release-json FILE, a
-saved copy of that answer.  It lists the release's x86_64 image assets by
-name and size from that answer and never downloads one.  For each WORK_DIR
-(default: vms/tinyhat64 beside this testvm/, if there is one) it also says
-which release the guest was built from (make-tinyhat.sh's
-"BKO version_id=" lines in WORK_DIR/build.txt), so a pin not rebuilt yet
-shows.  It writes nothing.
+saved copy of that answer.  It lists the release's x86_64 and i686 image
+assets by name and size from that answer (1.0.8's tinyhat64-V/tinyhat32-V
+names and 1.0.9's tinyhat-x86_64[_v3]-V/tinyhat-i686-V ones) and never
+downloads one.  For each WORK_DIR (default: vms/tinyhat64 and vms/tinyhat32
+beside this testvm/, those that are there) it also says which release the guest
+was built from (make-tinyhat.sh's "BKO version_id=" lines in
+WORK_DIR/build.txt), so a pin not rebuilt yet shows.  It writes nothing.
 
 Exit status: 0 the pin is the newest release (and every WORK_DIR is built
 from it), 1 behind (re-pin, or rebuild), 2 can't tell.
@@ -45,9 +47,13 @@ API = "https://api.github.com/repos/xyproto/tinyhat/releases/latest"
 USER_AGENT = "tinyhat-update-check"
 BUILDER = TESTVM / "make-tinyhat.sh"
 REBUILD = TESTVM / "rebuild-one.sh"
-GUEST = "tinyhat64"
-# A release's x86_64 image: 1.0.8's tinyhat64-V.img.gz, 1.0.9's tinyhat-x86_64[_v3]-V.img.gz.
-X86_IMAGE = re.compile(r"^tinyhat(?:64|-x86_64(?:_v\d+)?)-.*\.img(?:\.gz|\.xz|\.zst)?$")
+GUESTS = ("tinyhat64", "tinyhat32")
+# Each guest's images in a release: 1.0.8's tinyhat64-V.img.gz and tinyhat32-V.img.gz,
+# 1.0.9's tinyhat-x86_64[_v3]-V.img.gz and tinyhat-i686-V.img.gz.
+IMAGES = {
+    "tinyhat64": ("x86_64", re.compile(r"^tinyhat(?:64|-x86_64(?:_v\d+)?)-.*\.img(?:\.gz|\.xz|\.zst)?$")),
+    "tinyhat32": ("i686", re.compile(r"^tinyhat(?:32|-i686)-.*\.img(?:\.gz|\.xz|\.zst)?$")),
+}
 
 
 class CantTell(Exception):
@@ -62,31 +68,44 @@ def version_key(v):
     return tuple(int(x) for x in m.group(1).split("."))
 
 
+def _arm(text, guest):
+    """GUEST's arm of make-tinyhat.sh's flavor table ("GUEST)" up to its ";;")."""
+    m = re.search(rf"^\s*{guest}\)\s*$(.*?);;", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
 def pinned(builder=BUILDER, rebuild=REBUILD):
-    """(VERSION_ID, IMG_NAME) as make-tinyhat.sh pins them, checked against rebuild-one.sh's lines."""
+    """(VERSION_ID, {GUEST: IMG_NAME}) as make-tinyhat.sh pins them, checked against rebuild-one.sh's lines."""
     try:
         text = builder.read_text()
     except OSError as e:
         raise CantTell(f"can't read {builder}: {e}")
-    vals = {}
-    for k in ("VERSION_ID", "IMG_NAME"):
-        m = re.search(rf"^{k}=(\S+)", text, re.M)
-        if not m:
-            raise CantTell(f"no {k}= in {builder.name}")
-        vals[k] = m.group(1).strip("\"'")
-    version, img = vals["VERSION_ID"], vals["IMG_NAME"]
-    if version not in img:
-        raise CantTell(f"{builder.name}'s IMG_NAME {img} isn't of its VERSION_ID {version}")
+    m = re.search(r"^VERSION_ID=(\S+)", text, re.M)
+    if not m:
+        raise CantTell(f"no VERSION_ID= in {builder.name}")
+    version = m.group(1).strip("\"'")
     try:
         rb = rebuild.read_text()
     except OSError as e:
         raise CantTell(f"can't read {rebuild}: {e}")
-    named = {m.group(1) for m in re.finditer(rf"^\s*{GUEST}\)[^\n]*?([\w.+-]+\.img(?:\.gz|\.xz|\.zst)?)\b", rb, re.M)}
-    if not named:
-        raise CantTell(f"{rebuild.name} names no image for {GUEST}")
-    if named != {img}:
-        raise CantTell(f"{rebuild.name} names {', '.join(sorted(named))} for {GUEST}, {builder.name} pins {img}")
-    return version, img
+    imgs = {}
+    for guest in GUESTS:
+        arm = _arm(text, guest)
+        if arm is None:
+            raise CantTell(f"{builder.name}'s flavor table has no {guest} arm")
+        m = re.search(r"^\s*IMG_NAME=(\S+)", arm, re.M)
+        if not m:
+            raise CantTell(f"no IMG_NAME= in {builder.name}'s {guest} arm")
+        img = m.group(1).strip("\"'")
+        if not re.search(rf"-{re.escape(version)}\.img\b", img):
+            raise CantTell(f"{builder.name}'s {guest} IMG_NAME {img} isn't of its VERSION_ID {version}")
+        named = {m.group(1) for m in re.finditer(rf"^\s*{guest}\)[^\n]*?([\w.+-]+\.img(?:\.gz|\.xz|\.zst)?)\b", rb, re.M)}
+        if not named:
+            raise CantTell(f"{rebuild.name} names no image for {guest}")
+        if named != {img}:
+            raise CantTell(f"{rebuild.name} names {', '.join(sorted(named))} for {guest}, {builder.name} pins {img}")
+        imgs[guest] = img
+    return version, imgs
 
 
 def latest(release_json=None):
@@ -114,35 +133,37 @@ def built_from(work):
     return found[-1] if found else None
 
 
-def check(release, version, img, works):
-    """The report's lines and the exit status."""
+def check(release, version, imgs, works):
+    """The report's lines and the exit status; IMGS: {GUEST: pinned image name}."""
     tag = release.get("tag_name") or release.get("name")
     if not tag or release.get("draft") or release.get("prerelease"):
         raise CantTell("GitHub's answer names no published release")
     newest = tag.lstrip("v")
     when = release.get("published_at") or "?"
-    images = [(a.get("name"), a.get("size")) for a in release.get("assets") or () if X86_IMAGE.match(a.get("name") or "")]
     lines, status = [], 0
-    if version_key(newest) > version_key(version):
-        status = 1
-        lines.append(f"{GUEST}: pinned {version} ({img}); Tiny Hat {newest} is out (tag {tag}, {when}): re-pin")
-        lines += [f"  its x86_64 image: {n} ({s} bytes)" for n, s in images] or \
-                 ["  its release lists no x86_64 image by a name this script knows (1.0.9 renamed them): look at the release page"]
-        lines.append("  re-pin by hand (this script downloads nothing): the download needs the user's OK; then check "
-                     "SHA256SUMS.asc, pin the new image in make-tinyhat.sh and rebuild-one.sh, rebuild-one.sh "
-                     f"{GUEST}, and HoltTest1 on it (docs/design/tinyhat.md, decision 3)")
-    elif version_key(newest) < version_key(version):
-        status = 2
-        lines.append(f"{GUEST}: pinned {version}, but GitHub's latest release is {newest} ({when}): can't tell")
-    else:
-        lines.append(f"{GUEST}: pinned {version}, the newest release ({tag}, {when})")
+    for guest, img in imgs.items():
+        arch, pattern = IMAGES[guest]
+        if version_key(newest) > version_key(version):
+            status = 1
+            images = [(a.get("name"), a.get("size")) for a in release.get("assets") or () if pattern.match(a.get("name") or "")]
+            lines.append(f"{guest}: pinned {version} ({img}); Tiny Hat {newest} is out (tag {tag}, {when}): re-pin")
+            lines += [f"  its {arch} image: {n} ({s} bytes)" for n, s in images] or \
+                     [f"  its release lists no {arch} image by a name this script knows (1.0.9 renamed them): look at the release page"]
+            lines.append("  re-pin by hand (this script downloads nothing): the download needs the user's OK; then check "
+                         "SHA256SUMS.asc, pin the new image in make-tinyhat.sh and rebuild-one.sh, rebuild-one.sh "
+                         f"{guest}, and HoltTest1 on it (docs/design/tinyhat.md, decision 3)")
+        elif version_key(newest) < version_key(version):
+            status = max(status, 2)
+            lines.append(f"{guest}: pinned {version}, but GitHub's latest release is {newest} ({when}): can't tell")
+        else:
+            lines.append(f"{guest}: pinned {version} ({img}), the newest release ({tag}, {when})")
     for w in works:
         b = built_from(w)
         if b is None:
             lines.append(f"{w}: can't tell what it was built from (no BKO version_id= in {w}/build.txt)")
             status = max(status, 2)
         elif b != version:
-            lines.append(f"{w}: built from {b}, the pin is {version}: rebuild-one.sh {GUEST}")
+            lines.append(f"{w}: built from {b}, the pin is {version}: rebuild-one.sh {Path(w).name}")
             status = max(status, 1)
         else:
             lines.append(f"{w}: built from {b}")
@@ -157,11 +178,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     works = a.work
     if not works:
-        d = TESTVM.parent / "vms" / GUEST
-        works = [str(d)] if d.is_dir() else []
+        works = [str(d) for d in (TESTVM.parent / "vms" / g for g in GUESTS) if d.is_dir()]
     try:
-        version, img = pinned()
-        lines, status = check(latest(a.release_json), version, img, works)
+        version, imgs = pinned()
+        lines, status = check(latest(a.release_json), version, imgs, works)
     except CantTell as e:
         print(f"tinyhat-update: can't tell: {e}", file=sys.stderr)
         return 2

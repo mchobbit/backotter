@@ -24,7 +24,7 @@ DIRS = ["rr", "uu", "ru", "ur"]
 OVER = ["over-restic", "over-rustic"]
 NAMES = {"rr": "restic->restic", "uu": "rustic->rustic", "ru": "restic->rustic", "ur": "rustic->restic",
          "over-restic": "restic over existing", "over-rustic": "rustic over existing", "bad": "broken restore"}
-Y2146 = 5364662400 * 10**9      # 2140-01-01: TINYHAT's fixed time is 2146-05-04
+Y2146 = 5364662400 * 10**9      # 2140-01-01: TINYHAT's fixed time is 2146-05-04 (1.0.8), 2146-06-21 (1.0.9)
 src = js("src.json") or {}
 full = {d: js(d + ".json") for d in DIRS + OVER + ["bad"]}
 out = []
@@ -125,8 +125,10 @@ NEEDS = [
         and rd("src.fatgeom") == rd("guest.fat"), f"source's p2 {js('src.p2.json')}, p3 log {(js('src.p3.json') or {}).get('log.blocks')}, FAT {rd('src.fatgeom').strip()} (guest {rd('guest.fat').strip()})"),
      f"p2 log 1024 x 4 KiB, features as the guest's TINYHAT; p3 log 4096 x 4 KiB, upstream's mkfs line; {rd('src.fatgeom').strip()}; mkfs.xfs's test variables under its minimums",
      [r"^p2 log\.blocks 1024 -> ", r"^fat "]),
-    ("TINYHAT's files: owned 1014:984, mtime 2146, grub.cfg 0640, the squashfs's bytes", n_boot,
-     s_(len(bootp) >= 15 and all(src[p]["uid"] == 1014 and src[p]["gid"] == 984 and src[p]["mtime"] > Y2146 for p in bootp if p != BOOT or True)
+    ("TINYHAT's files: one builder's owner (not root), mtime 2146, grub.cfg 0640, the squashfs's bytes", n_boot,
+     # The image builder's own ids, the same on every file: 1014:984 in 1.0.8, 1001:1001 in 1.0.9.
+     s_(len(bootp) >= 15 and len({(src[p]["uid"], src[p]["gid"]) for p in bootp}) == 1
+        and all(src[p]["uid"] != 0 and src[p]["mtime"] > Y2146 for p in bootp)
         and src.get(GRUB, {}).get("mode") == 0o640 and src.get(SFS, {}).get("size", 0) >= 256 << 20,
         f"source's TINYHAT: {len(bootp)} paths, grub.cfg {mode(src, GRUB)}, root.sfs {src.get(SFS, {}).get('size')}, owners {sorted({(src[p]['uid'], src[p]['gid']) for p in bootp})}"),
      f"{len(bootp)} paths, root.sfs {src.get(SFS, {}).get('size', 0) >> 20} MiB sha256 {src.get(SFS, {}).get('sha256', '?')[:16]}...",

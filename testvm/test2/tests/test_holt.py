@@ -2187,5 +2187,44 @@ vm_boot() {
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
 
 
+class Ht1BootState(unittest.TestCase):
+    """ht1.sh's bootstate_same: the restored boot state no worse than the source's."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+
+    def same(self, source, restored):
+        m = re.search(r"^bootstate_same\(\) \{.*?^\}$", self.HT1, re.M | re.S)
+        self.assertIsNotNone(m, "ht1.sh defines bootstate_same")
+        with tempfile.TemporaryDirectory() as d:
+            s, r = os.path.join(d, "s"), os.path.join(d, "r")
+            with open(s, "w") as f:
+                f.write("".join(x + "\n" for x in source))
+            with open(r, "w") as f:
+                f.write("".join(x + "\n" for x in restored))
+            p = subprocess.run(["bash", "-c", m.group(0) + '\nbootstate_same "$1" "$2"', "x", s, r], capture_output=True, text=True)
+            self.assertEqual(p.stderr, "")
+            return p.returncode == 0
+
+    def test_as_the_source(self):
+        self.assertTrue(self.same(["running"], ["running"]))
+        self.assertTrue(self.same(["degraded", "a.service", "b.service"], ["degraded", "a.service"]))
+        self.assertTrue(self.same(["openrc", "down x"], ["openrc"]))
+
+    def test_a_unit_failed_on_the_source_only(self):
+        # elementary8's own check-for-firmware-updates failed on the source's boot (run t2h-20261209T0427-7ba7)
+        self.assertTrue(self.same(["degraded", "io.elementary.settings-daemon.check-for-firmware-updates.service"], ["running"]))
+
+    def test_worse(self):
+        self.assertFalse(self.same(["running"], ["degraded", "a.service"]))
+        self.assertFalse(self.same(["degraded", "a.service"], ["degraded", "b.service"]))
+        self.assertFalse(self.same(["degraded", "a.service"], ["starting"]))
+        self.assertFalse(self.same(["degraded", "a.service"], ["maintenance"]))
+        self.assertFalse(self.same(["running"], ["starting"]))
+        self.assertFalse(self.same(["openrc"], ["openrc", "down x"]))
+
+    def test_the_restored_disks_check_uses_it(self):
+        self.assertIn('bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"', self.HT1)
+
+
 if __name__ == "__main__":
     unittest.main()

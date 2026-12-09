@@ -503,6 +503,15 @@ class Ht1Boot(unittest.TestCase):
         self.assertIn("no GRUB with a prefix on the ESP", self.check([x for x in self.UEFI if not x.startswith("prefix ")], self.old(self.UEFI)))
         self.assertIn("no prefix in EFI/pclinuxos/grubx64.efi", self.check([x for x in self.UEFI if "grubx64" not in x], self.old(self.UEFI)))
 
+    def test_a_printf_template_is_no_prefix(self):
+        # GRUB 2.16's loaders hold the format "(%s)/" beside the real prefix (run t2h-20261209T0427-7ba7):
+        # not a prefix; the real ones still count, and still fail elsewhere
+        tpl = self.UEFI + ["prefix /boot/EFI/EFI/BOOT/BOOTX64.EFI (%s)/", "prefix /boot/EFI/EFI/pclinuxos/grubx64.efi (%s)/"]
+        self.assertTrue(self.check(tpl, self.old(tpl)).endswith("2 GRUB on the ESP with the prefix (,gpt3)/boot/grub2, where /boot/grub2 is"))
+        bad = [x.replace("(,gpt3)", "(,gpt2)") if "grubx64" in x else x for x in tpl]
+        self.assertIn("grubx64.efi's prefix is (,gpt2)/boot/grub2", self.check(bad, self.old(tpl)))
+        self.assertIn("no prefix in EFI/pclinuxos/grubx64.efi", self.check([x for x in tpl if not ("grubx64" in x and "%s" not in x)], self.old(tpl)))
+
     def test_an_image_not_remade(self):
         same = [x.replace(" 200 new", " 50 old") for x in self.UEFI]
         self.assertIn(f"/boot/initrd-{self.K}.img wasn't remade", self.check(same, same))

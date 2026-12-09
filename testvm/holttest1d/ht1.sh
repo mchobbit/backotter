@@ -910,6 +910,15 @@ bootstate() {
     printf '%s\n' "$o" | awk -v f=" $FLAKY_UNITS " 'NR == 1 { first = $0; next } index(f, " " $1 " ") { d = 1; next } { rest[++n] = $0 }
         END { if (first == "degraded" && n == 0 && d) first = "running"; print first; for (i = 1; i <= n; i++) print rest[i] }'
 }
+# bootstate_same SOURCE RESTORED (two bootstate files): the restored boot
+# state is no worse than the source's: no line the source lacked, and the
+# first line the source's, or "running" where the source's was "degraded"
+# (a unit that failed on the source's boot only, as elementary's own
+# check-for-firmware-updates, run t2h-20261209T0427-7ba7).
+bootstate_same() {
+    local s r; s=$(head -1 "$1"); r=$(head -1 "$2")
+    [[ $s == "$r" || ($s == degraded && $r == running) ]] && [[ -z $(comm -13 <(tail -n +2 "$1") <(tail -n +2 "$2")) ]]
+}
 # GRUB's core image names its prefix by (lvmid/VG-UUID/LV-UUID) when
 # /boot/grub is on an LV (Gentoo: grub-install re-embeds it on load).  One
 # EMBED line per EFI binary on a mounted vfat file system per id it embeds,
@@ -1269,7 +1278,7 @@ done
 echo "cmdline $(cat /proc/cmdline)"'
 pclos_boot_check() {  # KEY: the restored guest booted a remade nash image of /'s type, through a GRUB whose prefix is /boot/grub2's partition
     ((pclos)) || return 0
-    local f=$R/logs/restored-pclos-boot.txt s=$R/logs/source-pclos-boot.txt x path mtime sha ctime ssha how="" rf="" t want at npre=0 bad_=()
+    local f=$R/logs/restored-pclos-boot.txt s=$R/logs/source-pclos-boot.txt x path mtime sha ctime ssha how="" rf="" t want at pre npre=0 bad_=()
     sshk "$1" "$PCLOS_BOOT" > "$f" 2>&1
     read -r x path mtime sha < <(grep '^initrd ' "$f")
     ctime=$(sed -n 's/^kernel-ctime //p' "$f")
@@ -1288,11 +1297,13 @@ pclos_boot_check() {  # KEY: the restored guest booted a remade nash image of /'
     ! grep -q '^module WANT ' "$f" || grep -q '^module HAVE ' "$f" || bad_+=("$t is a module of the kernel and isn't in $path")
     if ((uefi)); then
         at=$(sed -n 's/^grub-at //p' "$f")
+        # (GRUB 2.16's loaders also hold the printf format "(%s)/": not a prefix)
+        pre=$(grep '^prefix ' "$f" | grep -v '^prefix [^ ]* ([^()]*%[^()]*)/')
         while read -r x path x; do
             npre=$((npre + 1)); [[ $x == "$at" ]] || bad_+=("$path's prefix is $x, /boot/grub2 is at ${at:-nowhere}")
-        done < <(grep '^prefix ' "$f")
+        done < <(printf '%s' "${pre:+$pre$'\n'}")
         ((npre)) || bad_+=("no GRUB with a prefix on the ESP")
-        grep -q '^prefix [^ ]*/EFI/pclinuxos/grubx64\.efi ' "$f" || bad_+=("no prefix in EFI/pclinuxos/grubx64.efi")
+        grep -q '^prefix [^ ]*/EFI/pclinuxos/grubx64\.efi ' <<<"$pre" || bad_+=("no prefix in EFI/pclinuxos/grubx64.efi")
     fi
     if ((${#bad_[@]})); then
         x=$(printf '%s; ' "${bad_[@]}")
@@ -3840,11 +3851,12 @@ phase_verify() {
         fi
     fi
     bootstate "$gkey" > "$R/logs/restored-bootstate.txt"
-    if diff -q <(head -1 "$R/logs/source-bootstate.txt") <(head -1 "$R/logs/restored-bootstate.txt") >/dev/null \
-        && [[ -z $(comm -13 <(tail -n +2 "$R/logs/source-bootstate.txt") <(tail -n +2 "$R/logs/restored-bootstate.txt")) ]]; then
+    if ! bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"; then
+        bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
+    elif cmp -s <(head -1 "$R/logs/source-bootstate.txt") <(head -1 "$R/logs/restored-bootstate.txt"); then
         ok "boot state as the source's ($(head -1 "$R/logs/restored-bootstate.txt"))"
     else
-        bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
+        ok "boot state no worse than the source's (running; the source's $(tr '\n' ' ' < "$R/logs/source-bootstate.txt" | sed 's/ $//'))"
     fi
     tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
     lvmid_check "$gkey"

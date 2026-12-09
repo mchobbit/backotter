@@ -1225,6 +1225,31 @@ for aeon. The verity `/usr` is a whole-disk-out-of-scope row in
 `limits.json`, as `uc24`'s. Linux guests run alone in SticTest2
 (`testvm/test2/classes.json:11`). Both archivers, two hosts, 0 FAIL.
 
+**What GN6 found** (2026-12-09, `og1/20261208`, round `roundmx25holes1`:
+restic-bko 0.20.0+backotter.4, rustic-bko 0.12.0+backotter.7). The check
+is kdelinux's shape (source and targets take turns on one scratch btrfs made
+with the guest root's node size and features, the ESP at `boot/` in it, one
+restore broken on purpose: 23 planted faults, each caught). Its tree is the
+guest's physical root, read through a non-recursive bind of `/`: /etc's upper
+with its 21 `trusted.overlay.origin` marks, the builder's whiteout and the
+three opaque directories (plus planted ones), `.systemd-etc-workdir/work`
+(mode 0), the five subvolumes, /var, /root, and the swap file. Chopin and
+Cinqcent: 38 PASS, 0 FAIL, 4 LIMIT each (project IDs, symlink atimes, birth
+times, whole-disk), 383-388 s, RAM disk peak 2.1 GiB (`--reserve 3 5`).
+- **The swap file stays in the backup.** `/swap/default-swap` is remade at
+  each boot, sized from RAM (15.2 GiB on a 4 GiB boot, 31 GiB on 8), nocow,
+  0600, 4 KiB written (the `SWAPSPACE2` header); GNOME OS swaps on it through
+  `/dev/loop0`, so it may have holes (a btrfs swapfile may not). Both tools
+  mark it `unix.sparse` (S3 rule 3), read past its holes (backups 6-9 s for
+  the whole tree), and restore it with 8 blocks allocated; a restore over an
+  existing unchanged copy reads it (restic-bko 35 s) and writes nothing. So
+  nothing is left out: the check carries it at the 8 GiB guest's 33255370752
+  bytes with the live header page.
+- One harness fix: the marks' source check wanted 6 whiteouts where the
+  fixture plants 5 (the first Cinqcent run's one FAIL).
+- Its mounts are under `/run`: GNOME OS's root has no `/mnt`, and one made
+  there would show in the physical root the fixture copies.
+
 **HoltTest1** (R8: **1Obscure**). Cells:
 
 | Cell | Guest | Target TPM | Must show |

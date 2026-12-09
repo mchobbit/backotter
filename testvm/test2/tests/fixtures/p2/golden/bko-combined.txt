@@ -17,7 +17,7 @@ current: 0   not runnable: gate:loop:linux@copland (copland is not in --hosts); 
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 SticTest2 plan: round rel4 (~/backotter-work/roundrel4/bin), base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 85 of 85 checks, est. 589.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 86 of 86 checks, est. 595.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:aeon                any      new       no PASS yet  5.0 gm  tsv
   stic:aerynos             any      new       no PASS yet  2.2 gm  tsv
   stic:alpine324           any      new       no PASS yet  2.6 gm  tsv
@@ -51,6 +51,7 @@ due: 85 of 85 checks, est. 589.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:gentoo-systemd      any      new       no PASS yet  3.8 gm  README
   stic:ghostbsd26          any      new       no PASS yet  6.5 gm  tsv
   stic:ghostbsd26-zfs      any      new       no PASS yet  12.5 gm  tsv
+  stic:gnomeos51           any      new       no PASS yet  6.5 gm  tsv
   stic:guix15              any      new       no PASS yet  7.8 gm  README
   stic:guix15-bios         any      new       no PASS yet  7.9 gm  README
   stic:guix15-luks         any      new       no PASS yet  7.9 gm  README
@@ -328,7 +329,7 @@ due: 102 of 102 guests, est. 550.3 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:void-zbm-enc         any      new       no PASS yet  1.6 gm  tsv
   guest:zorin18              any      new       no PASS yet  1.8 gm  tsv
 current: 0
-note: not in any spec: kdelinux, tinyhat64
+note: not in any spec: gnomeos51, kdelinux, tinyhat64
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 ImgTest2: nothing due (7 not-runnable); base BASE
@@ -340,4 +341,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 312 due, 1756.9 gm, 18858 s wall, 30.6 GB, ['gate:selftest'] left over
+combined: 313 due, 1763.4 gm, 18939 s wall, 30.6 GB, ['gate:selftest'] left over

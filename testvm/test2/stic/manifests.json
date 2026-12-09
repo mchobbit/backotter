@@ -928,6 +928,25 @@
     "entry:testvm/test2/stic/limits.json#kdelinux"
    ]
   },
+  "gnomeos51": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gnomeos51/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gnomeos51/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gnomeos51"
+   ]
+  },
   "kinoite44": {
    "os": "linux",
    "bins": [

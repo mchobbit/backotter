@@ -162,9 +162,12 @@ class Words(LibBase):
 class Stacked(LibBase):
 
     def lsblk(self, by_disk):
-        cases = "".join(f'"-lnro FSTYPE /dev/{d}") printf "%s\\n" {" ".join(repr(f) for f in fs)} ;;\n'
+        # util-linux 2.41 (trixie) refuses --list with --raw, as the image's does.
+        cases = "".join(f'"-nro FSTYPE /dev/{d}") printf "%s\\n" {" ".join(repr(f) for f in fs)} ;;\n'
                         for d, fs in by_disk.items())
-        exe(self.t / "bin" / "lsblk", f'#!/bin/bash\ncase "$*" in\n{cases}*) exit 1 ;;\nesac\n')
+        exe(self.t / "bin" / "lsblk", '#!/bin/bash\ncase " $* " in *" -"*l*r*" "* | *" -"*r*l*" "*) '
+            'echo "lsblk: options --list and --raw cannot be combined" >&2; exit 1 ;; esac\n'
+            f'case "$*" in\n{cases}*) exit 1 ;;\nesac\n')
 
     def test_plain_disks_keep_v1(self):
         self.lsblk({"nvme0n1": ["", "vfat", "ext4", "swap"]})

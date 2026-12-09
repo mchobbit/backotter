@@ -543,7 +543,7 @@ stacked_disks() {
                 *) continue ;;
             esac
             [[ ", $what, " == *", $w, "* ]] || what+="${what:+, }$w"
-        done < <(lsblk -lnro FSTYPE "/dev/$d")
+        done < <(lsblk -nro FSTYPE "/dev/$d")
     done
     STACK_WHAT=$what
     [[ -n $what ]]

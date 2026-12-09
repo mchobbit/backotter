@@ -2296,11 +2296,20 @@ fn live_media_linux(sys: &Sys) -> Option<String> {
 /// `live_media_linux` takes it; None without one, or a UUID that isn't
 /// hex digits and dashes.
 fn pinned_partuuid(sys: &Sys) -> Option<String> {
+    pinned_partuuids(sys).map(|(_, mapped)| mapped)
+}
+
+/// The command line's pin as it is (lower case) and through
+/// /run/backotter/moved-partuuids, as `one_stick` takes it: the raw pin
+/// first, so a partition whose PARTUUID udev hasn't seen change yet still
+/// matches it.  None as `pinned_partuuid`.
+fn pinned_partuuids(sys: &Sys) -> Option<(String, String)> {
     let cmdline = sys.read("/proc/cmdline")?;
-    let mut uuid = cmdline
+    let raw = cmdline
         .split_whitespace()
         .find_map(|w| w.strip_prefix("live-media=/dev/disk/by-partuuid/"))?
         .to_ascii_lowercase();
+    let mut uuid = raw.clone();
     for line in sys
         .read("/run/backotter/moved-partuuids")
         .unwrap_or_default()
@@ -2313,10 +2322,11 @@ fn pinned_partuuid(sys: &Sys) -> Option<String> {
             }
         }
     }
-    if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    let good = |u: &str| !u.is_empty() && u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    if !good(&raw) || !good(&uuid) {
         return None;
     }
-    Some(uuid)
+    Some((raw, uuid))
 }
 
 /// Linux: the disk casper mounted at /cdrom, and its partition N, as the
@@ -2420,7 +2430,7 @@ fn two_sticks_linux(sys: &Sys, loc: &Located) -> Option<NotOk> {
             "a stick tool's earlier run in this boot stopped because of another BackOtter stick, and unplugging one doesn't change which stick this system came up from; start the computer again from the stick to use, with no other BackOtter stick plugged in (it said: {t})"
         ));
     }
-    let pin = pinned_partuuid(sys);
+    let pins = pinned_partuuids(sys);
     // The partition this system runs from, by its kernel name.
     let live = if loc.found_by == "live_media" {
         live_media_linux(sys).map(|p| p.trim_start_matches("/dev/").to_string())
@@ -2472,12 +2482,18 @@ fn two_sticks_linux(sys: &Sys, loc: &Located) -> Option<NotOk> {
         }
     }
     if loc.found_by == "cdrom_mount" {
-        if let Some(pin) = &pin {
-            let linked = sys
-                .readlink(&format!("/dev/disk/by-partuuid/{pin}"))
-                .and_then(|t| t.rsplit('/').next().map(str::to_string));
-            let ok = mine.as_deref() == Some(pin.as_str())
-                || (live.is_some() && linked.is_some() && linked == live);
+        if let Some((raw, pin)) = &pins {
+            // As one_stick: the raw pin, or the pin through
+            // moved-partuuids (udev may hold either PARTUUID until its
+            // change trigger lands), or a link of either to /cdrom's
+            // partition.
+            let linked = |u: &str| {
+                sys.readlink(&format!("/dev/disk/by-partuuid/{u}"))
+                    .and_then(|t| t.rsplit('/').next().map(str::to_string))
+            };
+            let ok = mine.as_deref() == Some(raw.as_str())
+                || mine.as_deref() == Some(pin.as_str())
+                || (live.is_some() && [raw, pin].iter().any(|u| linked(u.as_str()) == live));
             if !ok {
                 return two(format!(
                     "this system came up from another stick than the one the computer started (it started partition {pin}; /cdrom is {} on {}): unplug every BackOtter stick but the one to use, and start the computer from it again",
@@ -3198,6 +3214,13 @@ mod tests {
         t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"))
             .file("/run/backotter/moved-partuuids", format!("{PIN} 0a1b2c3d-0000-4000-8000-0000000000ff\n"));
         udev(&t, "8:33", "E:ID_PART_ENTRY_UUID=0a1b2c3d-0000-4000-8000-0000000000ff\n");
+        assert_eq!(doc(&t).1, 0);
+        // udev still holds the old PARTUUID (its change trigger hasn't
+        // landed), and no by-partuuid link of either: the raw pin matches.
+        let t = linux_tree(&config(three()), None);
+        t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"))
+            .file("/run/backotter/moved-partuuids", format!("{PIN} 0a1b2c3d-0000-4000-8000-0000000000ff\n"));
+        udev(&t, "8:33", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
         assert_eq!(doc(&t).1, 0);
         // An identical copy: another disk's partition has /cdrom's PARTUUID,
         // pinned or not, read from the stick or run from RAM.

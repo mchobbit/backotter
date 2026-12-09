@@ -699,7 +699,8 @@ def expected_versions(env, commits):
 def rescue_versions(env, commits):
     """{rescue/PLAT/bko-rescue: (version, "")}: what each of the host's rescue-bin binaries must say,
     rescue/Cargo.toml's [package] version at its COMMIT (facts.rescue_bin.commits) in the run's
-    checkout; a platform whose COMMIT git can't show has none (version_unchecked fails it)."""
+    checkout; a platform whose COMMIT git can't show has none (version_unchecked: a SKIP
+    with a note until RT13)."""
     out, cache = {}, {}
     for plat, c in sorted((commits or {}).items()):
         if not c:

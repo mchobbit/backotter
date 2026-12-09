@@ -638,8 +638,10 @@ def version_unchecked(o, commits, exp, rescue=None, rescue_exp=None):
     name must have a PASS or FAIL line, and no set binary may SKIP (no expected version):
     an unchecked binary fails, never a SKIP.  bko-holt (holt/*) may SKIP: not built yet.
     bko-rescue (rescue/*, RT9) may SKIP only where the host's rescue-bin has none (RESCUE,
-    {PLAT: COMMIT}: the platforms it has; optional until RT13); one it has must be checked
-    against RESCUE_EXP's version, from its COMMIT."""
+    {PLAT: COMMIT}: the platforms it has; optional until RT13), or where its COMMIT isn't in
+    the run's checkout (a second controller's branch, cut from origin/main, before main's
+    commits are pushed): a SKIP with a note until RT13; one it has with a known COMMIT must be
+    checked against RESCUE_EXP's version, from its COMMIT."""
     if o.verdict == "HARNESS":
         return o
     for plat, c in sorted((rescue or {}).items()):
@@ -649,7 +651,9 @@ def version_unchecked(o, commits, exp, rescue=None, rescue_exp=None):
             if n in (rescue_exp or {}):
                 o.fails.append(cut(f"{n}: bincheck.sh gave it no checked result line"))
             elif c:
-                o.fails.append(cut(f"{n}: no expected version: its COMMIT {str(c)[:12]} isn't in the run's checkout"))
+                o.needs[n] = "SKIP"
+                why = f"{n}: not checked: its COMMIT {str(c)[:12]} isn't in the run's checkout (optional until RT13)"
+                o.note = cut(f"{o.note}; {why}" if o.note else why)
             else:
                 o.fails.append(cut(f"{n}: no expected version: rescue-bin/{plat} has no COMMIT"))
     for n in sorted(set(commits or {}) | set(exp or {})):

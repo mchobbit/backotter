@@ -1138,12 +1138,15 @@ class GateRun(GateEnv):
         self.assertEqual(o.verdict, "FAIL")
         self.assertEqual(o.needs["rescue/freebsd/bko-rescue"], "FAIL")
 
-    def test_a_bko_rescue_whose_commit_isnt_known_is_unchecked_and_fails(self):
+    def test_a_bko_rescue_whose_commit_isnt_known_is_a_skip_with_a_note(self):
+        # (A second controller's checkout before main is pushed: optional until RT13.)
         o, _ = self.run_version(rfacts(), self.lines(freebsd="UNEXP"), versions={R40: "0.1.0"})
-        self.assertEqual(o.verdict, "FAIL")
-        self.assertIn("rescue/freebsd/bko-rescue: no expected version: its COMMIT aaaaaaaaaaaa isn't in the run's checkout",
-                      o.fails)
+        self.assertEqual(o.verdict, "PASS", o.fails)
+        self.assertEqual(o.needs["rescue/freebsd/bko-rescue"], "SKIP")
+        self.assertIn("rescue/freebsd/bko-rescue: not checked: its COMMIT aaaaaaaaaaaa isn't in the run's checkout", o.note)
+        # No COMMIT at all is still unchecked, and fails.
         o, _ = self.run_version(rfacts(commits={**RCOMMITS, "freebsd": None}), self.lines(freebsd="UNEXP"))
+        self.assertEqual(o.verdict, "FAIL")
         self.assertIn("rescue/freebsd/bko-rescue: no expected version: rescue-bin/freebsd has no COMMIT", o.fails)
 
     def test_a_present_bko_rescue_without_a_line_fails(self):

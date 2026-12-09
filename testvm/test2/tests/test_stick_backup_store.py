@@ -143,6 +143,130 @@ class SystemJson(Base):
         self.assertEqual(json.loads(lay.read_text())["format"], "bko-holt")
         self.assertEqual(stat.S_IMODE(lay.stat().st_mode), 0o600)
 
+    @unittest.skipUnless(hasattr(os, "listxattr"), "needs Linux's xattr calls")
+    def test_system_json_keeps_the_roots_own_metadata(self):
+        """--root: the root a snapshot of / has no node for (stick-backup.md, B1),
+        in the layout as snapshot_root, the shape bko-holt's load/rootmeta.rs reads."""
+        root = self.t / "root"
+        root.mkdir()
+        (root / "etc").mkdir()
+        os.chmod(root, 0o751)
+        os.utime(root, ns=(1_600_000_000_123_456_789, 1_500_000_000_000_000_001))
+        try:
+            os.setxattr(root, "user.bko.test", b"\x00kept")
+            xattr = True
+        except OSError:
+            xattr = False
+        out = self.t / "s.json"
+        self.cli("system-json", "--dump", self.dump(), "--install-id", UUID, "--out", out, "--root", root)
+        r = json.loads(out.read_text())["layout"]["snapshot_root"]
+        st = os.lstat(root)
+        self.assertEqual((r["schema"], r["mode"], r["uid"], r["gid"]), (1, 0o751, st.st_uid, st.st_gid))
+        self.assertEqual((r["atime_ns"], r["mtime_ns"]), (1_600_000_000_123_456_789, 1_500_000_000_000_000_001))
+        self.assertEqual(r["ctime_ns"], st.st_ctime_ns)
+        if xattr:
+            self.assertIn({"name": "user.bko.test", "hex": "006b657074"}, r["xattrs"])
+        self.assertTrue(r["flags"] is None or r["flags"] & ~store.INODE_FLAGS == 0)
+        self.assertTrue(r["projid"] is None or isinstance(r["projid"], int))
+        # Reading it moved nothing.
+        self.assertEqual(os.lstat(root).st_atime_ns, 1_600_000_000_123_456_789)
+        # The layout carries it out again (layout-of, as bko-stick-restore reads it).
+        lay = self.t / "lay.json"
+        self.cli("layout-of", out, lay)
+        self.assertEqual(json.loads(lay.read_text())["snapshot_root"], r)
+        # Without --root, none.
+        out2 = self.t / "s2.json"
+        self.cli("system-json", "--dump", self.dump(), "--install-id", UUID, "--out", out2)
+        self.assertNotIn("snapshot_root", json.loads(out2.read_text())["layout"])
+        # root-compare: the same; a mode, an mtime, an xattr that differ; none kept.
+        r = self.cli("root-compare", lay, root)
+        self.assertIn("is the backup's", r.stdout)
+        os.chmod(root, 0o775)
+        os.utime(root, ns=(1, 2))
+        if xattr:
+            os.setxattr(root, "user.bko.test", b"other")
+            os.setxattr(root, "user.stale", b"x")
+        r = self.cli("root-compare", lay, root, check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("root: DIFFERS: mode: 0775, the backup's 0751", r.stdout)
+        self.assertIn("root: DIFFERS: mtime_ns: 2, the backup's 1500000000000000001", r.stdout)
+        self.assertNotIn("atime", r.stdout, "reads move the atime until load's boot stage puts it back")
+        if xattr:
+            self.assertIn("root: DIFFERS: xattr user.bko.test: 6f74686572, the backup's 006b657074", r.stdout)
+            self.assertIn("root: DIFFERS: xattr user.stale: 78, the backup's none", r.stdout)
+        plain = self.t / "plain.json"
+        plain.write_text(json.dumps({"format": "bko-holt"}))
+        self.assertEqual(self.cli("root-compare", plain, root, check=False).returncode, 3)
+        # root-meta prints what --root keeps.
+        self.assertEqual(json.loads(self.cli("root-meta", root).stdout)["mode"], 0o775)
+
+    def test_raw_of_tells_raw_volumes_and_partitions(self):
+        """B6: a stick backup keeps the system's own /.bko-holt exactly when load
+        would restore it, when the layout has raw volumes (load/rawvol.rs)."""
+        def raw(**storage):
+            return self.cli("raw-of", self.dump(storage=storage)).stdout.strip()
+        self.assertEqual(raw(disks=[]), "raw_volumes=no raw_partitions=no")
+        self.assertEqual(raw(dm_devices=[{"name": "dm-3", "raw_volume": None}]), "raw_volumes=no raw_partitions=no")
+        self.assertEqual(raw(dm_devices=[{"name": "dm-3", "raw_volume": {"image": "/.bko-holt/raw/vg/lv.img"}}]),
+                         "raw_volumes=yes raw_partitions=no")
+        self.assertEqual(raw(disks=[{"name": "vda", "partitions": [{"name": "vda4", "raw_partition": {"size_bytes": 1}}]}]),
+                         "raw_volumes=no raw_partitions=yes")
+
+
+class BkoHoltDir(unittest.TestCase):
+    """B6, bko-stick-backup's block for an installed system's own /.bko-holt, run
+    alone: kept (less what load never restores and the paths the snapshot adds
+    its own at) exactly when the layout has raw volumes, else left out."""
+
+    def run_block(self, src_entries, raw_volumes, stacked="no"):
+        t = Path(tempfile.mkdtemp(prefix="bko-holt-dir-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        src = t / "src [x]"
+        src.mkdir()
+        for e in src_entries:
+            p = src / e
+            if e.endswith("/"):
+                p.mkdir(parents=True, exist_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x")
+        dm = [{"name": "dm-1", "raw_volume": {"image": "/.bko-holt/raw/vg/lv.img"} if raw_volumes else None}]
+        (t / "layout.json").write_text(json.dumps({"format": "bko-holt", "storage": {"dm_devices": dm}}))
+        text = SCRIPT.read_text()
+        m = re.search(r"^# /\.bko-holt is the backup tool's own name\..*?(?=^# The snapshot's paths are /)", text, re.M | re.S)
+        self.assertTrue(m, "bko-stick-backup's /.bko-holt block moved")
+        sh = ("set -u\nsay() { echo \"SAY $*\"; }\ndie() { echo \"DIE $*\"; exit 1; }\n"
+              "SRC=$1 WORK=$2 STOREPY=$3 STACKED=$4 LOG=/dev/null\nopts=()\n" + m.group(0)
+              + "\nprintf 'OPT %s\\n' \"${opts[@]}\"\n")
+        r = subprocess.run(["bash", "-c", sh, "bash", str(src), str(t), str(STOREPY), stacked],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        opts = [l[4:] for l in r.stdout.splitlines() if l.startswith("OPT ")]
+        return opts, r.stdout, src
+
+    def test_left_out_without_raw_volumes(self):
+        opts, out, src = self.run_block([".bko-holt/raw/", ".bko-holt/notes"], raw_volumes=False)
+        self.assertEqual(opts, ["--glob", "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")])
+        self.assertIn("left out, as bko-holt load leaves it out of a layout without raw volumes", out)
+
+    def test_kept_with_raw_volumes_less_what_load_never_restores(self):
+        opts, out, src = self.run_block([".bko-holt/raw/vg/", ".bko-holt/notes", ".bko-holt/system.json"], raw_volumes=True)
+        g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")
+        globs = [o for o in opts if o != "--glob"]
+        self.assertEqual(globs, [g + "/system.json", g + "/luks-headers", g + "/raw/*"])
+        self.assertNotIn(g, globs, "the folder itself is kept")
+        self.assertIn("kept, as bko-holt load keeps it then", out)
+        # Stacked: this run adds its own source-open.json there too.
+        opts, out, src = self.run_block([".bko-holt/source-open.json"], raw_volumes=True, stacked="yes")
+        g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")
+        self.assertIn(g + "/source-open.json", opts)
+        self.assertIn("WARNING: the installed system's own /.bko-holt/source-open.json is left out", out)
+
+    def test_a_bko_holt_that_isnt_a_directory_is_left_out(self):
+        opts, out, src = self.run_block([".bko-holt"], raw_volumes=True)
+        self.assertEqual(opts[-1], "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]"))
+        self.assertIn("(it isn't a directory)", out)
+
 
 class Snapshots(Base):
     def test_backups_txt_is_one_line_per_snapshot_oldest_first(self):
@@ -376,6 +500,20 @@ class Scripts(unittest.TestCase):
         # The tag comes off only after both read-backs.
         self.assertLess(t.index("check --read-data"), t.index("tag --remove bko-unchecked"))
         self.assertLess(t.index('dump "$SNAP_ID:/.bko-holt/system.json"'), t.index("tag --remove bko-unchecked"))
+
+    def test_the_roots_own_metadata_is_kept_and_checked(self):
+        """B1: the backup keeps the root's own metadata in system.json; the
+        restore checks the restored root against it (load puts it back)."""
+        t = SCRIPT.read_text()
+        self.assertIn('--written-by "bko-stick-backup ($IMAGE_ID)" \\\n    --root "$SRC"', t)
+        # Before the backup walks the tree.
+        self.assertLess(t.index('--root "$SRC"'), t.index('step "backing up"'))
+        r = RESTORE.read_text()
+        self.assertIn('"$STOREPY" root-compare "$LAYOUT" "$TGT"', r)
+        self.assertLess(r.index('run "${LOAD[@]}" --through restore --commit'), r.index('root-compare "$LAYOUT" "$TGT"'))
+        self.assertLess(r.index('root-compare "$LAYOUT" "$TGT"'), r.index('run "${LOAD[@]}" --through close --commit'))
+        self.assertIn("the restored root directory's own metadata differs from the backup's", r)
+        self.assertIn('[[ $SNAP_PATH == / ]] && python3 -c', r, "only a snapshot of / (the old layout's has its root's node)")
 
     def test_open_question_46_fails_closed(self):
         t = SCRIPT.read_text()

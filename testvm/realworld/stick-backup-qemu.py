@@ -153,7 +153,11 @@ guest's id_ed25519; boot D opens them read-only on the stick again:
       bko-holt source open) and of the restored system after its first boot (boot D),
       --compare finds nothing unexpected; the restore PASSes with D8's compare 0
       unexpected, partition 4 hashes the same, nothing is left open, no passphrase
-      printed, logged or left in RAM (the run's keys and luks-headers dirs gone)
+      printed, logged or left in RAM (the run's keys and luks-headers dirs gone); the
+      root directory's own metadata (B1: mode, owner, atime, mtime, every xattr with the
+      SELinux label and ACLs, flags, project ID; bko-store root-meta, boot A) is the
+      restored /'s exactly, read in boot B before it boots, and the restore's own
+      root-compare says so (rocky10-lvm and fedora44: SELinux enforcing)
   Q41 D2's restore: ubuntu26-raid and ubuntu26-zfsmirror backed up with disk 1 left out;
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
       restored whole, booted with every member (/proc/mdstat, zpool status); onto the
@@ -468,13 +472,14 @@ class VM:
         """This checkout's stick scripts into /usr/local/bin (SCRIPTS; not while one of them
         runs: bash reads a script as it goes), the --holt bko-holt, and the password files."""
         if scripts:
+            # bko-store too: the scripts call the one beside them (system.json, root-compare).
             files = [os.path.join(STICK_BIN, f) for f in ("bko-stick-lib", "bko-stick-backup", "bko-stick-restore",
-                                                          "bko-stick-stacks")]
+                                                          "bko-stick-stacks", "bko-store")]
             subprocess.run(["timeout", "60", "scp", *SSH_OPTS, "-i", self.a.key, "-P", str(self.port), *files,
                             "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
             self.root("install -m 644 /tmp/bko-stick-lib /usr/local/bin/ && "
-                      "install -m 755 /tmp/bko-stick-backup /tmp/bko-stick-restore /tmp/bko-stick-stacks /usr/local/bin/",
-                      check=True)
+                      "install -m 755 /tmp/bko-stick-backup /tmp/bko-stick-restore /tmp/bko-stick-stacks /tmp/bko-store "
+                      "/usr/local/bin/", check=True)
         if self.a.holt:
             subprocess.run(["timeout", "120", "scp", *SSH_OPTS, "-i", self.a.key, "-P", str(self.port), self.a.holt,
                             "backotter@127.0.0.1:/tmp/bko-holt"], check=True, capture_output=True)
@@ -3211,6 +3216,65 @@ else
 fi
 bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
 """
+# The root directory's own metadata (stick-backup.md, B1) of the installed system on the
+# BKOS disks, opened read-only as MANIFEST opens it (no atime moves), by the stick's
+# bko-store (this checkout's: inject), to /run/bs1m/OUT.json.
+ROOTMETA = r"""set -u
+mkdir -p -m 700 /run/bs1m
+disks=; for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks="$disks --disk /dev/$n"; done
+keys=; for k in /run/sbk-keys/*; do [ -f "$k" ] && keys="$keys --key-file ${k##*/}=$k"; done
+bko-holt source open $disks $keys --altroot /mnt/bko-src --json >/run/bs1m/open.json; rc=$?
+echo "open=$rc"
+if [ $rc -eq 0 ]; then
+    /usr/local/bin/bko-store root-meta /mnt/bko-src >/run/bs1m/OUT.json 2>/run/bs1m/OUT.err; echo "rootmeta=$?"
+    head -c 2000 /run/bs1m/OUT.err
+else
+    head -c 3000 /run/bs1m/open.json
+fi
+bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
+"""
+# What fsmeta.py compares for a directory, of / (its "." entry): all of it, the atime too
+# (load's boot stage puts the restore's back; the restored disks are read before they boot).
+ROOT_FIELDS = ("mode", "uid", "gid", "atime_ns", "mtime_ns", "xattrs", "flags", "projid")
+# What of a root rustic-bko's restore of a whole snapshot leaves (no node for it): a
+# record without the check here would pass with 0775 and the restore's time.
+
+
+def root_record(vm: VM, res: Results, case: str, who: str, dest: str) -> dict | None:
+    """The installed system's / on the BKOS disks: its own metadata (bko-store root-meta,
+    as the backup keeps it) to DEST on the host, everything closed again."""
+    stem = os.path.basename(dest).removesuffix(".json")
+    r = vm.root(ROOTMETA.replace("OUT", stem), 600)
+    save_out(vm.a, case, f"{who}: the root's own metadata {stem}.json", r.stdout + r.stderr)
+    ok = all(f"{s}=0" in r.stdout for s in ("open", "rootmeta", "close"))
+    if not res.check(case, ok, f"{who}: / opened read-only, its own metadata read ({stem}.json), closed again"):
+        return None
+    if not res.check(case, fetch(vm, f"/run/bs1m/{stem}.json", dest), f"{who}: {stem}.json fetched"):
+        return None
+    with open(dest) as f:
+        return json.load(f)
+
+
+def root_differences(before: dict, after: dict) -> list[str]:
+    """ROOT_FIELDS of / that differ between the source's record and the restored one's."""
+    out = []
+    for k in ROOT_FIELDS:
+        b, a = before.get(k), after.get(k)
+        if k == "xattrs":
+            b = {x["name"]: x["hex"] for x in b or []}
+            a = {x["name"]: x["hex"] for x in a or []}
+            for n in sorted(set(a) | set(b)):
+                if a.get(n) != b.get(n):
+                    out.append(f"xattr {n}: {a.get(n, 'none')}, the source's {b.get(n, 'none')}")
+            continue
+        if k == "flags":
+            b, a = b or 0, a or 0
+        if b != a:
+            out.append(f"mode: {a:04o}, the source's {b:04o}" if k == "mode" and isinstance(a, int) and isinstance(b, int)
+                       else f"{k}: {a}, the source's {b}")
+    return out
+
+
 # What the restored guest says about itself (boot C).
 BOOTED = ("findmnt -no SOURCE /; cat /proc/mdstat 2>/dev/null; zpool status 2>/dev/null; "
           "lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINT 2>/dev/null; systemctl is-system-running 2>/dev/null; true")
@@ -3254,14 +3318,17 @@ def manifest(vm: VM, res: Results, case: str, who: str, dest: str) -> bool:
 
 def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: tuple[int, ...] = (),
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
-               booted=None, before_tsv: str | None = None) -> str:
+               booted=None, before_tsv: str | None = None, before_root: str | None = None) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
     answers before ERASE (a disk menu's, DEGRADED); WANT: words the restore must print.
     The restored disks booted, their passphrase typed by console-boot.py; BOOTED(text)
     checks what BOOTED printed there.  BEFORE_TSV: boot A's manifest, compared with the
-    restored system's after its first boot.  Returns the restore's output."""
+    restored system's after its first boot.  BEFORE_ROOT: boot A's record of the source's /
+    own metadata (root_record), compared field by field (ROOT_FIELDS) with the restored /,
+    read in boot B once the restore has passed, before anything boots the restored disks
+    (stick-backup.md, B1).  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3309,6 +3376,18 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
         res.check(case, p4 != "" and sha_of(vm.root(P4_SHA, 3600).stdout) == p4,
                   f"{rwho}: partition 4 hashes the same before and after (sha256)")
         save_out(a, case, f"{rwho}: RESULT", vm.root(RESULT_FILE).stdout)
+        if rc == 0:
+            res.check(case, "root: its own metadata (mode, owner, mtime, extended attributes, flags, project ID) "
+                      "is the backup's" in out, f"{rwho}: the restore's own check finds the restored / as the backup kept it")
+        if rc == 0 and before_root is not None and os.path.exists(before_root):
+            with open(before_root) as f:
+                src_root = json.load(f)
+            got = root_record(vm, res, case, f"{rwho} restored", f"{rtag}-root-after.json")
+            if got is not None:
+                diffs = root_differences(src_root, got)
+                save_out(a, case, f"{rwho}: / against the source's", "\n".join(diffs) or "the same")
+                res.check(case, not diffs, f"{rwho}: the restored / has the source's own metadata exactly "
+                          f"({', '.join(ROOT_FIELDS)})" + (f": {'; '.join(diffs)}" if diffs else ""))
     finally:
         vm.stop()
     if rc != 0:
@@ -3371,6 +3450,7 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
     if baseline:
         def during(vm: VM, names: list[str]) -> None:
             manifest(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-before.tsv")
+            root_record(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-root-before.json")
     return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2")
 
 
@@ -3389,8 +3469,9 @@ def q40(a: argparse.Namespace, res: Results) -> None:
         facts, _ = rt_backup(a, res, case, g, baseline=True)
         before = f"{w}/q40-{g}-before.tsv"
         if facts.get("id"):
-            rt_restore(a, res, case, g, before_tsv=before if os.path.exists(before) else None)
-        JANITOR.done((case,), f"q40-{g}-*.qcow2", f"q40-{g}-*.fd", f"q40-{g}-*.tsv")
+            rt_restore(a, res, case, g, before_tsv=before if os.path.exists(before) else None,
+                       before_root=f"{w}/q40-{g}-root-before.json")
+        JANITOR.done((case,), f"q40-{g}-*.qcow2", f"q40-{g}-*.fd", f"q40-{g}-*.tsv", f"q40-{g}-root-*.json")
 
 
 def q41(a: argparse.Namespace, res: Results) -> None:

@@ -6369,6 +6369,7 @@ impl Builder<'_> {
             v.extend(self.be_by_hand_note());
             v.extend(self.thin_by_hand_note());
             v.extend(self.rawpart_by_hand_note());
+            v.extend(self.root_meta_by_hand_note());
             return v;
         };
         let mut a = vec![
@@ -6572,6 +6573,7 @@ impl Builder<'_> {
                 archiver: true,
                 ..Cmd::default()
             }));
+            out.extend(self.root_meta_cmds());
             return out;
         }
         let mut out = pre;
@@ -6588,6 +6590,10 @@ impl Builder<'_> {
         self.thin_restore(&dump_prefix, &mut out);
         // Raw GPT partitions (load/rawvol.rs, crate::rawpart).
         self.rawpart_restore(&dump_prefix, &mut out);
+        // The root's own metadata, which a snapshot of / has no node for
+        // (load/rootmeta.rs), before the atimes are listed: the boot
+        // stage's reads of / move its atime back too.
+        out.extend(self.root_meta_cmds());
         out.push(
             Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
                 .why("the atimes the restore set, for boot to put back after its reads"),

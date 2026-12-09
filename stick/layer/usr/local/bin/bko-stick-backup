@@ -1242,10 +1242,21 @@ mkdir -p -m 700 "$WORK/bko" || die "can't make $WORK/bko"
 rm -f "$WORK/bko/system.json"
 # os-release as the installed system reads it: a symlink followed inside it.
 osrel=$(printf '%s\n' /etc/os-release /usr/lib/os-release | resolve_in_src | while read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done)
+# --root: the root directory's own metadata (owner, mode, times, xattrs and
+# SELinux label, ACLs, flags, project ID), which a snapshot of / taken with
+# --as-path / has no node for; bko-holt load's restore stage puts it back
+# (stick-backup.md, "The root directory's own metadata"; load/rootmeta.rs).
+# Read here, before the backup walks the tree (read-only: no atime moves).
 must "$STOREPY" system-json --dump "$WORK/layout.json" --install-id "$mid" --out "$WORK/bko/system.json" \
     --hostname "$host" ${osrel:+--os-release "$osrel"} --repo-url "/mnt/bko-stick-backup/backotter/machines/$mid/repo" \
-    --repo-id "$repo_id" --sequence "$seq" ${since:+--layouts-since "$since"} --written-by "bko-stick-backup ($IMAGE_ID)"
+    --repo-id "$repo_id" --sequence "$seq" ${since:+--layouts-since "$since"} --written-by "bko-stick-backup ($IMAGE_ID)" \
+    --root "$SRC"
 say "system.json: machine $SYSID, sequence $seq${since:+, layouts_since $since}, $(wc -c <"$WORK/bko/system.json") bytes"
+say "the root directory's own metadata, kept in it: $(python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))["layout"]["snapshot_root"]
+print("mode %04o, owner %d:%d, %d xattr(s)%s" % (r["mode"], r["uid"], r["gid"], len(r["xattrs"]),
+      " (SELinux label %s)" % bytes.fromhex(x["hex"]).rstrip(b"\0").decode(errors="replace")
+      if (x := next((x for x in r["xattrs"] if x["name"] == "security.selinux"), None)) else ""))' "$WORK/bko/system.json" 2>>"$LOG")"
 
 step "backing up"
 # A folder left out keeps itself, its owner, mode and times; for /home, each
@@ -1258,11 +1269,32 @@ for p in "${EXCL[@]}"; do
     opts+=(--tag "excluded:$p")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
 done
-# /.bko-holt is the backup tool's own name (load never restores it): one the
-# installed system has itself is left out.
+# /.bko-holt is the backup tool's own name.  bko-holt load restores an
+# installed system's own /.bko-holt exactly when the layout has raw volumes
+# (load/commands.rs restore, has_raw_volumes), all of it but what it never
+# restores from any snapshot: its system.json, luks-headers/ and what is in
+# raw/ (and rawpart/, with raw partitions).  So the backup keeps it then,
+# less those (the snapshot's own system.json and LUKS2 headers go in at
+# those paths, --add-file, and an image in raw/ would be taken for a raw
+# volume's), and less source-open.json when this run adds its own there;
+# otherwise, and when it isn't a directory (--add-file puts files under
+# it), it is left out whole, as load leaves it out (stick-backup.md, B6).
 if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
-    say "/.bko-holt is the installed system's own (one an older backup left?): left out, the name is the backup tool's"
-    opts+=(--glob "!$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC")/.bko-holt")
+    bh=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC")/.bko-holt
+    raw=$("$STOREPY" raw-of "$WORK/layout.json" 2>>"$LOG") || die "can't tell whether the layout has raw volumes (bko-store raw-of)"
+    if [[ $raw == *raw_volumes=yes* && -d $SRC/.bko-holt && ! -L $SRC/.bko-holt ]]; then
+        opts+=(--glob "!$bh/system.json" --glob "!$bh/luks-headers" --glob "!$bh/raw/*")
+        [[ $raw != *raw_partitions=yes* ]] || opts+=(--glob "!$bh/rawpart/*")
+        if [[ $STACKED == yes ]]; then
+            opts+=(--glob "!$bh/source-open.json")
+            [[ ! -e $SRC/.bko-holt/source-open.json && ! -L $SRC/.bko-holt/source-open.json ]] ||
+                say "WARNING: the installed system's own /.bko-holt/source-open.json is left out: this backup's own goes there, and a restore puts that one back in its place"
+        fi
+        say "/.bko-holt is the installed system's own, and its layout has raw volumes: kept, as bko-holt load keeps it then, less its system.json, luks-headers/ and raw/'s images, which load never restores"
+    else
+        say "/.bko-holt is the installed system's own (one an older backup left?): left out, as bko-holt load leaves it out$([[ $raw == *raw_volumes=yes* ]] && echo " (it isn't a directory)" || echo " of a layout without raw volumes")"
+        opts+=(--glob "!$bh")
+    fi
 fi
 # The snapshot's paths are / (--as-path), as bko-rescue and load read them,
 # its host the installed system's, and it is unchecked until the read-back.

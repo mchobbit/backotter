@@ -259,30 +259,100 @@ Before partition 4's first mount, any mount of it under `/run/bko-store`
 btrfs shares one superblock between a device's mounts, so this run's
 read-write mount would make that one writable too.
 
-An installed system's own `/.bko-holt` (a folder or file of that name in
-its root) is always left out of the snapshot, with a note in the log: the
-name is the backup tool's, and the snapshot's `/.bko-holt/system.json` is
-added in its place.  A system load restored from a layout with raw volumes
-can carry one (load keeps `/.bko-holt` then, load/commands.rs); its next
-stick backup drops it.  This changes what a restore gives back and wasn't
-put to the user (review of 2026-12-09): open.
+An installed system's own `/.bko-holt` (B6; approved 2026-12-09 by the
+user: keep it exactly when bko-holt load would keep it, so the restore
+matches the source).  Load restores a snapshot's `/.bko-holt` only when
+the layout has raw volumes (`storage.dm_devices[].raw_volume`,
+load/commands.rs `restore`, `has_raw_volumes`), and then all of it but
+what it never restores from any snapshot: `system.json`, `luks-headers/`
+and the images in `raw/` (with raw partitions, in `rawpart/` too).  Load
+tells the backup tool's files from the system's by those paths alone.  So
+the backup keeps the system's own `/.bko-holt` exactly then (`bko-store
+raw-of` reads the layout as load does), less those paths: the snapshot's
+own `system.json` and kept LUKS2 headers go in at them (`--add-file`
+refuses a path the backup already has, and merges into a directory it
+has, which keeps the system's own folder's metadata), and an image left in
+`raw/` would be taken for a raw volume's.  The restore gives back the same
+`/.bko-holt` either way.  One path is shared and can't be told apart: a
+stacked run adds its own `/.bko-holt/source-open.json`, which load (with
+raw volumes) restores into the system; a system's own file of that name
+(only a restore of such a backup leaves one) is left out with a WARNING,
+and the restore gives back the run's instead.  Otherwise (no raw volumes,
+or a `/.bko-holt` that isn't a directory, under which `--add-file` can't
+put files) it is left out whole, with a note in the log, as load leaves it
+out.  Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
+test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  A stick
+backup takes no raw volume's image itself, so a layout with raw volumes
+(Qubes, an LV holding a partition table) doesn't restore from it yet.
 
-The root directory's own metadata (owner, mode, times, extended
-attributes, its SELinux label) isn't in a snapshot of `/`: rustic-bko's
-archiver gives the backed-up directory no node where `--as-path /` makes it
-the snapshot's root (rustic_core archiver.rs), and `restore
---target-metadata` leaves a destination as it is for a whole snapshot
-(rustic's restore.rs).  The old layout's snapshots (`/mnt/bko-src`) kept it
-as that node, and bko-stick-restore's `SNAP:/mnt/bko-src` restore gave it
-back.  So since the one layout a stick restore leaves the restored root as
-mkfs and the restore made it.  Checked 2026-12-09 on czerny with rustic-bko
-0.12.0+backotter.7: a directory of mode 0751 and an old mtime, backed up
-with `--as-path /` and restored whole with `--target-metadata` into an
-empty directory, came back 0775 with the time of the restore; backed up by
-its path and restored as `SNAP:PATH`, 0751 and its own mtime.  Open: the user decides
-(keep the root's metadata in system.json and apply it at load, or accept
-it), after an fsmeta comparison of `/` (old layout against new) on an
-SELinux guest (review of 2026-12-09).
+**The root directory's own metadata** (B1; approved 2026-12-09 by the
+user: keep it in system.json at backup time and put it back at restore).
+A snapshot of `/` has no node for its root: rustic-bko's archiver gives
+the backed-up directory none where `--as-path /` makes it the snapshot's
+root (rustic_core archiver.rs), and `restore --target-metadata` leaves a
+destination as it is for a whole snapshot (rustic's restore.rs).  Checked
+2026-12-09 on czerny with rustic-bko 0.12.0+backotter.7: a directory of
+mode 0751 and an old mtime, backed up with `--as-path /` and restored whole
+into an empty directory, came back 0775 with the time of the restore;
+backed up by its path and restored as `SNAP:PATH`, 0751 and its own mtime.
+The old layout's snapshots (`/mnt/bko-src`) keep it as that node, and
+their `SNAP:/mnt/bko-src` restore gives it back.
+
+Built 2026-12-09:
+
+- **Backup.**  `bko-store system-json --root "$SRC"`, before the backup
+  step, reads the root's own metadata (an lstat, its xattrs, two ioctls on
+  a read-only descriptor: no atime moves) into the system.json's layout as
+  `snapshot_root`: `schema` 1, `mode` (permission bits), `uid`, `gid`,
+  `atime_ns`, `mtime_ns`, `ctime_ns` (recorded only: nothing sets it),
+  `xattrs` (each `name` and `hex` value: the SELinux label, POSIX ACLs and
+  every other one), `flags` (the inode flags rustic-bko keeps, its
+  `INODE_FLAGS`) and `projid`, each `null` where the file system has none.
+  The run's log names the mode, owner, xattr count and SELinux label.
+- **Restore.**  Both `bko-store layout-of` (bko-stick-restore) and
+  `bko-holt snapshot-layout` (bko-rescue, the README) hand load the whole
+  layout, `snapshot_root` with it.  Load's restore stage, after the
+  archiver (and the shared snapshots, thin volumes and raw partitions) and
+  before it lists the atimes for the boot stage to put back, runs `bko-holt
+  root-meta TARGET --mode ... --owner ... --atime ... --mtime ... [--xattr
+  NAME=HEX]... [--flags 0x...] [--projid N]` (holt/src/load/rootmeta.rs):
+  a restricting flag on the target's root taken off for the moment, then
+  owner, every xattr (one in `user.`, `trusted.`, `security.` or the POSIX
+  ACLs that the source hadn't removed; a file system's own, as ext4's
+  `system.data`, left alone), mode after the ACLs, project ID, atime and
+  mtime, and the inode flags last as rustic-bko sets them (casefolding only
+  warns: a file system changes it only on an empty directory).  Any
+  failure fails the step (exit 1), as the archiver's strict exit does.  A
+  rerun (Go on, Try again) does the same.  Not for a snapshot named
+  `ID:PATH` (the old layout's: its root has its node; a note instead), nor
+  on a system that isn't Linux (a note); without `--repo` the plan's note
+  gives the command to run by hand.  A `snapshot_root` this bko-holt can't
+  read (another schema, a bad value) refuses the plan.
+- **Check.**  bko-stick-restore, right after `--through restore`, runs
+  `bko-store root-compare LAYOUT TARGET` beside D8's compare: mode, owner,
+  mtime, xattrs, flags and project ID against `snapshot_root` (not the
+  atime, which reads of `/` move until the boot stage puts it back); a
+  difference fails the restore's check (exit 3).  A stick whose bko-holt
+  has no `root-meta` (an older image's) gets a WARNING before the confirm
+  screen, and that check then fails.
+- **Tests.**  holt: load/rootmeta.rs (the layout's form and the command
+  line, refusals, the order of the calls on a fake, an immutable root,
+  file systems without flags or project IDs, the plan's step between the
+  archiver and the atimes, the old layout's note, the by-hand note, and a
+  fake archiver's restore into a real directory followed by `root-meta`).
+  test_stick_backup_store.py: `--root`'s record, `layout-of` carrying it,
+  `root-compare`, and the scripts' order.  stick-backup-qemu.py Q40 (each
+  ROUNDTRIP guest; rocky10-lvm and fedora44 run SELinux enforcing): the
+  source's `/` recorded in boot A (`bko-store root-meta`, the disks opened
+  read-only), the restored `/` in boot B once the restore passed, before
+  anything boots it, and every field (mode, owner, atime, mtime, xattrs
+  with the label, flags, project ID) must match; and the restore's own
+  root-compare line must say it matches.  testvm/compare/fsmeta.py already
+  records and compares `/` (its `.` entry) for every other round trip.
+- **Not kept:** ZFS's DOS attributes on the root (fsmeta's `dosflags`,
+  ZFS only), which rustic-bko keeps for other nodes; seldom set on a Linux
+  root.  A ZFS round trip (ubuntu26-zfs in Q40) whose fsmeta shows one is
+  the reason to add them.
 
 Until partition 4 is mounted read-write the log is in RAM only
 (`/run/backotter/stick-backup/<stamp>`), so a refused run writes nothing;

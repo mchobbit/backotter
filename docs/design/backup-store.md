@@ -72,7 +72,12 @@ against well over 100.
 - **Each snapshot describes itself.** `/.bko-holt/system.json`, the layout
   dump, LUKS headers and the keyboard layouts (Q33) go inside the snapshot
   with `--add-file` (holt-json.md open question 23). A snapshot can never be
-  separated from its own layout.
+  separated from its own layout.  The layout also keeps the root
+  directory's own metadata (`snapshot_root`), which a snapshot of `/` has
+  no node for, and load puts it back after the restore (stick-backup.md,
+  B1, approved 2026-12-09 by the user; built 2026-12-09).  An installed
+  system's own `/.bko-holt` is kept exactly when load would restore it
+  (stick-backup.md, B6, approved 2026-12-09 by the user; built 2026-12-09).
 - **"Checked" is the snapshot's tag**: `bko-unchecked` until the run's
   read-back passes, then removed. No separate `restorable.json`.
 - **`backups.txt` is for people**, one line per snapshot, e.g.

@@ -100,7 +100,7 @@ Read from the code, so the protocol is built on what's there.
   `--license`, and hidden helpers the stages run (`snapcore-boot-areas`
   and its alias `boot-areas`, which Tiny Hat's boot stage runs, `md-lbs`, `umount-tree`, `efi-dedupe`, `grub-prefix`, `luks1-digest`,
   `raw-write`, `write-table`, `rewrite`, `fat-set`, `clear-restricting-flags`,
-  `log-copy`, `atimes-back`).  It dispatches on the first argument alone
+  `log-copy`, `atimes-back`, `root-meta`).  It dispatches on the first argument alone
   (`-V|--version` included).  `dump` already writes JSON (`format`
   `bko-holt`, `schema` 1, `report.rs`); its exit 3 means unsupported.
 - `load/mod.rs`: `Options`, `parse_args`, `Stage` (plan, status, partition,
@@ -2336,7 +2336,7 @@ their `size` is compared.)
   helpers that write (`raw-write`, `write-table`, `rewrite`, `md-lbs`,
   `snapcore-boot-areas`, `boot-areas`, `umount-tree`, `efi-dedupe`,
   `grub-prefix`, `luks1-digest`, `fat-set`, `clear-restricting-flags`, `log-copy`,
-  `atimes-back`) refuse to run at all under it, exit 2, `bko-holt HELPER:
+  `atimes-back`, `root-meta`) refuse to run at all under it, exit 2, `bko-holt HELPER:
   BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written`: load
   never runs them without `--commit`, so only a bug or a hand would.
 - **What it narrows:** `recovery-key-file OUT` and `report-bug -o OUT`

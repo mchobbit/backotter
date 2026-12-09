@@ -1095,6 +1095,18 @@ fi
 [[ $FIT == no ]] || LOAD+=(--fit-largest "$FIT_PCT")
 LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAPARG" --archiver "$BIN/rustic-bko")
 [[ -z $HDRS ]] || LOAD+=(--luks-header-dir "$HDRS")
+# The root directory's own metadata (stick-backup.md, "The root directory's
+# own metadata"): a snapshot of / keeps it in its layout (snapshot_root),
+# and load's restore stage puts it back with `bko-holt root-meta`; a
+# bko-holt from before that leaves the root as mkfs made it, which the
+# check after the restore then finds.
+ROOTMETA=no
+if [[ $SNAP_PATH == / ]] && python3 -c 'import json, sys
+sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("snapshot_root"), dict) else 1)' "$LAYOUT" 2>>"$LOG"; then
+    ROOTMETA=yes
+    [[ $(env -u BKO_HOLT_NO_COMMIT "$BIN/bko-holt" root-meta 2>&1) == *"usage: bko-holt root-meta"* ]] ||
+        say "WARNING: this backup keeps the root directory's own metadata (owner, mode, times, SELinux label), and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't put it back: the restored root keeps what the restore gave it, and the check after the restore fails on it; write a newer image to the stick"
+fi
 for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
 
 # ---- 4b. The encrypted volumes' keys, before the confirm screen ---------------------------
@@ -1225,6 +1237,14 @@ run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through rest
 step "checking the restored files against the backup (their metadata)"
 meta_compare "$REPO" "$PW" "$SNAPARG" "$TGT" "$WORK" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
 crc=${PIPESTATUS[0]}
+# And the root directory's own, which a snapshot of / has no node for: the
+# restored root against the layout's snapshot_root (not its atime, which
+# reads of it move until the boot stage puts it back).
+rrc=0
+if [[ $ROOTMETA == yes ]]; then
+    "$STOREPY" root-compare "$LAYOUT" "$TGT" 2>&1 | tee -p -a "$LOG" "$WORK/root-compare.txt"
+    rrc=${PIPESTATUS[0]}
+fi
 
 step "setting up the boot loader"
 run "${LOAD[@]}" --through close --commit || die "bko-holt load --through close failed (exit $?)"
@@ -1243,6 +1263,11 @@ case $crc in
     0) ;;
     1) die "the restored files differ from the backup: $(sed -n 's/^compared [0-9]* entries: \([0-9]*\) unexpected.*/\1/p' "$WORK/compare.txt") unexpected differences (compare-unexpected.txt)" ;;
     *) die "the restored files couldn't be compared with the backup: $(grep -m 1 'could not run' "$WORK/compare.txt")" ;;
+esac
+case $rrc in
+    0) ;;
+    1) die "the restored root directory's own metadata differs from the backup's: $(grep -m 1 '^root: DIFFERS: ' "$WORK/root-compare.txt" | sed 's/^root: DIFFERS: //') (root-compare.txt)" ;;
+    *) die "the restored root directory's own metadata couldn't be compared with the backup's (bko-store root-compare, exit $rrc)" ;;
 esac
 
 STEP=done RESULT=PASS REASON=

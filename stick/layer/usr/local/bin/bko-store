@@ -22,8 +22,11 @@ read-only mounts):
 
   system-json --dump F --install-id ID --out F [--hostname H] [--os-release F]
               [--kernel K] [--boot-mode M] [--repo-url U] [--repo-id ID]
-              [--sequence N] [--layouts-since T] [--written-by W]
-      the machine's system.json (stick-config.md, "system.json"), a new 0600 file
+              [--sequence N] [--layouts-since T] [--written-by W] [--root DIR]
+      the machine's system.json (stick-config.md, "system.json"), a new 0600 file;
+      with --root, its layout carries DIR's own metadata as snapshot_root (the
+      root a snapshot of / taken with --as-path / has no node for: bko-holt
+      load's restore stage puts it back, load/rootmeta.rs)
   system-id ID
       the UUID system.json names the machine by, for a folder named ID
   store-init DIR
@@ -42,6 +45,18 @@ read-only mounts):
       (SYSTEM: the newest checked snapshot ID's own system.json, or - for none)
   layout-of SYSTEM OUT
       SYSTEM's layout (the bko-holt dump), to a new 0600 file OUT
+  root-meta DIR
+      DIR's own metadata as system-json --root keeps it (snapshot_root), as JSON
+  root-compare LAYOUT DIR
+      DIR (a restored root, mounted) against LAYOUT's snapshot_root: mode, owner,
+      mtime, extended attributes (the SELinux label, ACLs), inode flags and
+      project ID; not the atime, which reads of DIR move until load's boot stage
+      puts it back.  One line each; exit 0 the same, 1 a difference, 3 none
+      kept (a layout without snapshot_root)
+  raw-of LAYOUT
+      whether LAYOUT (a bko-holt dump) has raw volumes and raw partitions, as
+      bko-holt load tells (load/rawvol.rs has_raw_volumes, rawpart.rs
+      of_layout): "raw_volumes=yes|no raw_partitions=yes|no"
   machine-info DIR
       a machine folder (either layout), as JSON
   scan [--base DIR] [--no-mount]
@@ -54,9 +69,11 @@ read-only mounts):
 """
 
 import calendar
+import fcntl
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -217,12 +234,73 @@ def section(dump, key):
     return v
 
 
+# FS_IOC_GETFLAGS and FS_IOC_FSGETXATTR (linux/fs.h), as testvm/compare/fsmeta.py
+# reads them; the flags rustic-bko keeps (rustic_core osattrs/linux.rs INODE_FLAGS,
+# bko-holt's load/rootmeta.rs).
+FS_IOC_GETFLAGS = 0x80086601
+FS_IOC_FSGETXATTR = 0x801C581F
+INODE_FLAGS = (0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400 | 0x4000 | 0x8000
+               | 0x10000 | 0x20000 | 0x800000 | 0x20000000 | 0x40000000)
+ROOT_SCHEMA = 1
+
+
+def _dir_ioctl(path, req, size):
+    """REQ's answer for directory PATH (not followed), SIZE bytes; None where
+    its file system has none (ENOTTY, EINVAL, EOPNOTSUPP)."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        buf = bytearray(size)
+        try:
+            fcntl.ioctl(fd, req, buf)
+        except OSError as e:
+            if e.errno in (25, 22, 95):
+                return None
+            raise
+        return bytes(buf)
+    finally:
+        os.close(fd)
+
+
+def root_meta(path):
+    """Directory PATH's own metadata, as the layout's snapshot_root carries it
+    (bko-holt's load/rootmeta.rs reads it): mode (permission bits), owner,
+    atime/mtime/ctime in nanoseconds (ctime only recorded: nothing sets it),
+    every extended attribute (SELinux label, POSIX ACLs and the rest; values
+    hex, in the order listed), the inode flags rustic-bko keeps and the
+    project ID, each null where PATH's file system has none.  Read-only: an
+    lstat, the xattrs, two ioctls on a read-only descriptor (no atime moves)."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        die("%s isn't a directory" % path)
+    xattrs = []
+    for n in os.listxattr(path, follow_symlinks=False):
+        if not re.fullmatch(r"[\x20-\x7e]{1,255}", n) or n.startswith(".") or "." not in n:
+            die("%s's extended attribute %r has a name system.json can't carry" % (path, n))
+        xattrs.append({"name": n, "hex": os.getxattr(path, n, follow_symlinks=False).hex()})
+    f = _dir_ioctl(path, FS_IOC_GETFLAGS, 8)
+    p = _dir_ioctl(path, FS_IOC_FSGETXATTR, 28)
+    return {
+        "schema": ROOT_SCHEMA,
+        "mode": stat.S_IMODE(st.st_mode),
+        "uid": st.st_uid,
+        "gid": st.st_gid,
+        "atime_ns": st.st_atime_ns,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "xattrs": xattrs,
+        "flags": None if f is None else int.from_bytes(f[:4], "little") & INODE_FLAGS,
+        "projid": None if p is None else int.from_bytes(p[12:16], "little"),
+    }
+
+
 def system_json(a):
     with open(a.dump) as f:
         dump = json.load(f)
     if not isinstance(dump, dict) or dump.get("format") != "bko-holt":
         die("%s isn't a bko-holt dump" % a.dump)
     rel = os_release(a.os_release) if a.os_release else {}
+    if a.root:
+        dump["snapshot_root"] = root_meta(a.root)
     doc = {
         "format": "backotter-system",
         "schema": SYSTEM_SCHEMA,
@@ -365,6 +443,64 @@ def layout_of(system_path, out):
     if not isinstance(lay, dict):
         die("%s carries no layout" % system_path)
     write_new(out, json.dumps(lay, indent=2) + "\n")
+
+
+# The xattr namespaces bko-holt root-meta makes the source's exactly
+# (load/rootmeta.rs managed): a file system's own (ext4's system.data) aren't.
+def _managed(name):
+    return (name.startswith(("user.", "trusted.", "security."))
+            or name in ("system.posix_acl_access", "system.posix_acl_default"))
+
+
+# rustic-bko's KEPT_LATE: its INODE_FLAGS but casefolding, which a file system
+# changes only on an empty directory.
+KEPT_LATE = INODE_FLAGS & ~0x40000000
+
+
+def root_compare(layout_path, path):
+    """The differences between PATH's own metadata and LAYOUT's snapshot_root
+    (None: the layout keeps none), as lines."""
+    with open(layout_path) as f:
+        want = (json.load(f) or {}).get("snapshot_root")
+    if not isinstance(want, dict):
+        return None
+    got = root_meta(path)
+    out = []
+    for k, fmt in (("mode", "%04o"), ("uid", "%d"), ("gid", "%d"), ("mtime_ns", "%d")):
+        if got[k] != want.get(k):
+            out.append("%s: %s, the backup's %s" % (k, fmt % got[k], want.get(k) if want.get(k) is None
+                                                     else fmt % want[k]))
+    wx = {x["name"]: x["hex"] for x in want.get("xattrs") or []}
+    gx = {x["name"]: x["hex"] for x in got["xattrs"] if _managed(x["name"]) or x["name"] in wx}
+    for n in sorted(set(wx) | set(gx)):
+        if wx.get(n) != gx.get(n):
+            out.append("xattr %s: %s, the backup's %s" % (n, gx.get(n, "none"), wx.get(n, "none")))
+    wf, gf = (want.get("flags") or 0) & KEPT_LATE, (got["flags"] or 0) & KEPT_LATE
+    if wf != gf:
+        out.append("inode flags: 0x%08x, the backup's 0x%08x" % (gf, wf))
+    wp, gp = want.get("projid"), got["projid"]
+    if (wp or 0) != (gp or 0):
+        out.append("project ID: %s, the backup's %s" % (gp, wp))
+    return out
+
+
+def raw_of(layout_path):
+    """(raw volumes, raw partitions) of a bko-holt dump: a storage.dm_devices
+    entry with a raw_volume, a partition of storage.disks with a raw_partition
+    (bko-holt load keeps an installed system's own /.bko-holt exactly when
+    there are raw volumes: load/commands.rs restore).  A disk of an unmapped
+    kind (rawpart.rs unmapped_kind) is counted too: this only decides what of
+    /.bko-holt a stick backup keeps."""
+    with open(layout_path) as f:
+        d = json.load(f)
+    st = d.get("storage") if isinstance(d, dict) else None
+    st = st if isinstance(st, dict) else {}
+    vols = any(isinstance(x, dict) and x.get("raw_volume") is not None
+               for x in st.get("dm_devices") or [])
+    parts = any(isinstance(p, dict) and p.get("raw_partition") is not None
+                for disk in st.get("disks") or [] if isinstance(disk, dict)
+                for p in disk.get("partitions") or [])
+    return vols, parts
 
 
 # ---- reading a store --------------------------------------------------------------------
@@ -608,10 +744,26 @@ def main(argv):
         ap.add_argument("--sequence", type=int, default=1)
         ap.add_argument("--layouts-since")
         ap.add_argument("--written-by", default="bko-stick-backup")
+        ap.add_argument("--root")
         a = ap.parse_args(rest)
         if not ID_RE.match(a.install_id):
             die("--install-id %s isn't a folder name" % a.install_id, 2)
         system_json(a)
+    elif cmd == "root-meta" and len(rest) == 1:
+        print(json.dumps(root_meta(rest[0]), indent=2))
+    elif cmd == "root-compare" and len(rest) == 2:
+        diffs = root_compare(rest[0], rest[1])
+        if diffs is None:
+            print("root: the layout keeps no metadata of its own for it (snapshot_root), so it isn't compared")
+            return 3
+        for d in diffs:
+            print("root: DIFFERS: " + d)
+        if diffs:
+            return 1
+        print("root: its own metadata (mode, owner, mtime, extended attributes, flags, project ID) is the backup's")
+    elif cmd == "raw-of" and len(rest) == 1:
+        v, p = raw_of(rest[0])
+        print("raw_volumes=%s raw_partitions=%s" % ("yes" if v else "no", "yes" if p else "no"))
     elif cmd == "system-id" and len(rest) == 1:
         print(system_id(rest[0]))
     elif cmd == "store-init" and len(rest) == 1:

@@ -126,7 +126,7 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 15] = [
+const WRITING_HELPERS: [&str; 16] = [
     "snapcore-boot-areas",
     "boot-areas",
     "md-lbs",
@@ -142,6 +142,7 @@ const WRITING_HELPERS: [&str; 15] = [
     "log-copy",
     "atimes-back",
     "ovl-origin",
+    "root-meta",
 ];
 
 /// The flags dump takes a value after, for `--json`'s first pass.
@@ -206,6 +207,9 @@ fn main() -> ExitCode {
         Some("clear-restricting-flags") => ExitCode::from(bko_holt::load::unflag::main(&args[1..])),
         Some("log-copy") => ExitCode::from(bko_holt::load::logcopy::main(&args[1..])),
         Some("atimes-back") => ExitCode::from(bko_holt::load::atimesback::main(&args[1..])),
+        // The snapshot's root directory's own metadata, after the restore
+        // (load/rootmeta.rs): load's restore stage.
+        Some("root-meta") => ExitCode::from(bko_holt::load::rootmeta::main(&args[1..])),
         // An overlay upper root's trusted.overlay.origin, after a restore
         // (ovlorigin.rs): load's boot stage on SteamOS.
         Some("ovl-origin") => ExitCode::from(bko_holt::ovlorigin::main(&args[1..])),

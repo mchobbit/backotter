@@ -2631,23 +2631,34 @@ All approved by the user on 2026-11-19 as recommended.
 
 ## Open questions
 
-1. **CP437 box glyphs** for DragonFly's syscons and illumos's VGA text
+1. **CP437 box glyphs** (answered: approved 2026-12-09 by the user: keep ASCII,
+   no CP437 line style) for DragonFly's syscons and illumos's VGA text
    (bytes 0xB3-0xDA, outside C1) would give real boxes where ASCII is
    planned.  Try it as a fifth spike card (~10 lines), and adopt it only if
    you want a fourth line style?
-2. **DragonFly's serial console at 9600 baud** (gettytab `bko.9600`): raise
+2. **DragonFly's serial console at 9600 baud** (answered: approved 2026-12-09 by the user:
+   raise it to 115200 as the other images have, after checking why 9600 was
+   chosen; it takes effect at the next image round; not built yet)
+   (gettytab `bko.9600`): raise
    it to 115200 as the other images have, or make plain mode its default?
    *Check* why the image chose 9600 (its sio console default, or more).
-3. **ui.md's open question 4,** the repository password on Haiku, where
+3. **ui.md's open question 4** (answered: approved 2026-12-09 by the user with
+   holt-json.md's open question 1: a RAM file system bko-rescue mounts,
+   Haiku's `ramfs`; not built yet), the repository password on Haiku, where
    `/var/run` isn't in RAM: needed by RT11, not by the layer.
-4. **`settings.toml`:** stick-config.md says it's read with Python's
+4. **`settings.toml`** (answered: approved 2026-12-09 by the user with holt-json.md's
+   open question 4: the settings move to JSON, `settings.json`; not built
+   yet): stick-config.md says it's read with Python's
    `tomllib`, but bko-rescue is Rust with no crates, and Python is only on
    the Linux and Haiku images.  So whoever reads it (D11) needs a small
    TOML-subset reader of its own (~150 lines, with its own limits and
    fuzz-style tests).  Or the stick's settings move to JSON.  Until it's
    decided, `bko-holt stick --json` (RT10k) ignores the file and says so
    (holt-json.md, "bko-holt-stick").
-5. **A GateTest2 layer** (`gate:rescue`: the cargo tests and the pty runs),
+5. **A GateTest2 layer** (answered: decided by CLAUDE.md, the user,
+   2026-12-08: OtterGrind2's `rescue` gate layer joins GateTest2 after
+   OtterGrind2's first run) (`gate:rescue`: the cargo tests and the pty runs),
    in Test2's plan, which other sessions are changing?
-6. **The palette:** Whiptail's (as above), or something of our own?  RT3
+6. **The palette** (answered: approved 2026-12-09 by the user: Whiptail's palette):
+   Whiptail's (as above), or something of our own?  RT3
    settles what each console can show, not what looks best.

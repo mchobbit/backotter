@@ -131,6 +131,21 @@ Haiku runs it in a Terminal window.  What changed on 2026-11-19 is the
 default: as an opt-in boot entry, the black screen costs a reboot rather
 than the restore.
 
+#### The 2026-12-06 decisions
+
+Decided by the user 2026-12-06, not built; they replace the cage and cog
+HTML plan above for the Linux stick's graphical UI:
+
+- **Safe graphics only:** the firmware's framebuffer (simpledrm), no GPU
+  drivers or blobs.  Whoever picks the graphical entry has a keyboard and a
+  mouse attached.
+- **`bko-rescue-gui`:** a QtQuick program (software renderer) that cage runs
+  full-screen.  It starts `bko-rescue --ui=pipe` and draws the dialogs
+  bko-rescue asks for: a skin over bko-rescue, with all the logic staying
+  in bko-rescue.  Linux only for now.
+- **Order:** it waits until bko-rescue works; the user will say when to
+  start it.  Meanwhile `--ui=pipe`'s protocol is kept fit for the GUI.
+
 ## bko-holt stays a CLI; the UI is a separate program
 
 The UI is a separate binary that runs `bko-holt` and `rustic-bko` the way

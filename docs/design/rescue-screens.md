@@ -1,7 +1,10 @@
 # bko-rescue: the restore screens (mock-ups)
 
-Status: Draft, 2026-11-24, revised after review on 2026-11-23 and after the
-user's decisions of 2026-11-24, not approved.
+Status: Approved 2026-12-09 by the user as it stands, with that day's answers
+(holt-json.md's open questions 36, 37's later step, 38 and 40, and open
+question 5's dry-run figures) to be folded in as they are built.  Draft
+2026-11-24, revised after review on 2026-11-23 and after the user's decisions
+of 2026-11-24.
 Mock-ups for RT11 and RT12 of rescue-tui.md.
 
 Every screen of the stick's restore program, drawn at 80x24 with the

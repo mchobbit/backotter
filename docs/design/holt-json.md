@@ -307,6 +307,9 @@ RUN_DIR.
    bug in bko-rescue can't turn into a wiped disk, not to stop a front end
    that means harm.
 8. **A hostile backup owns the rescue host (known, open question 25).**
+   A first step was decided 2026-12-09 by the user (open question 25; not
+   built yet): every key and password file, bko-rescue's and bko-holt's
+   `RUN_DIR/keys`, is wiped before the boot stage starts.
    For most families the boot stage chroots into the restored system,
    with the rescue host's `/dev`, `/proc`, `/sys` and `/run` bind-mounted
    into it, and runs the restored system's own programs there as root
@@ -5860,11 +5863,14 @@ Built 2026-12-07 (RT10N_FIX).
 
 ## Open questions
 
-1. **Secrets on Haiku:** `/var/run` isn't in RAM there (ui.md's open
+1. **Secrets on Haiku** (answered: approved 2026-12-09 by the user: a RAM file system
+   bko-rescue mounts for the secrets, Haiku's `ramfs`; *Check* that it
+   works on the Haiku image; not built yet): `/var/run` isn't in RAM there (ui.md's open
    question 4).  A RAM file system bko-rescue mounts (*Check* Haiku has
    one: `ramfs`), or the repository password passed another way?  Haiku
    has no LUKS or ZFS keys, only that password.
-2. **Stable disk names off Linux** for `--map`/`--erase`: `by_id` is null
+2. **Stable disk names off Linux** (answered: approved 2026-12-09 by the user:
+   nothing more, J20's plan hash covers it) for `--map`/`--erase`: `by_id` is null
    there and `path` is used.  J20's plan hash covers it (a kernel name
    that moved changes the hash's serials and sizes, and the run is
    `plan_changed`); open only if J20 isn't taken.
@@ -5873,17 +5879,25 @@ Built 2026-12-07 (RT10N_FIX).
    (Answered with J15, approved with the RT10 steps: behind a flag.
    Built at RT10l: `dump --keyboard-desktop`; whether the backup tool
    passes it is open question 33.)
-4. **`stick --json` and `settings.toml`:** a TOML-subset reader in
+4. **`stick --json` and `settings.toml`** (answered: approved 2026-12-09 by the user:
+   the settings move to JSON, `settings.json`, with no TOML-subset reader;
+   stick-config.md says so; not built yet): a TOML-subset reader in
    bko-holt (rescue-tui's open question 4), or settings in JSON?  Until
    then (RT10k, as specified): ignored, with the note `settings_ignored`;
    the stick's name is null and no `repository_url` override applies.
-5. **A dry run's archiver:** run `rustic-bko restore --dry-run` in the dry
+5. **A dry run's archiver** (answered: approved 2026-12-09 by the user: yes,
+   the dry run's `restore` stage runs `rustic-bko restore --dry-run`
+   (read-only), so its Restore screen shows real figures; not built yet):
+   run `rustic-bko restore --dry-run` in the dry
    run's `restore` stage, so the dry run shows the real file count and
    size (it reads the repository only)?  Not specified; it would make the
    dry run's Restore screen show figures.
-6. **Signals other than SIGTERM** under `--json`: SIGHUP (a detached load
+6. **Signals other than SIGTERM** under `--json` (answered: approved 2026-12-09 by the user:
+   SIGHUP and SIGINT are handled as SIGTERM is; not built yet): SIGHUP (a detached load
    has no terminal to lose) and SIGINT left at their defaults?
-7. **The events file's size** on a 20-hour copy (~14 MiB): rotate, or
+7. **The events file's size** (answered: approved 2026-12-09 by the user:
+   progress slows to one event every 5 s after the first hour; one file,
+   no rotation; not built yet) on a 20-hour copy (~14 MiB): rotate, or
    keep progress to one event every 5 s past an hour?
 8. **The layout's copy for load** (answered: approved 2026-11-26 by the
    user: stick --copy; built, "What stick --copy found"; was: blocks RT12,
@@ -6128,7 +6142,10 @@ Built 2026-12-07 (RT10N_FIX).
     keep today's order (open question 19's, as approved): the older
     copies stay whenever `body` fits beside them.
 25. **Isolating the boot stage** (from the external audit of
-    2026-12-01; open, no design yet).  Principle 8: the boot stage's
+    2026-12-01; a first step answered: approved 2026-12-09 by the user: every key
+    and password file, bko-rescue's and bko-holt's `RUN_DIR/keys`, is wiped
+    before the boot stage starts; not built yet; full isolation stays open,
+    no design yet).  Principle 8: the boot stage's
     chroot, with the host's `/dev` and `/run` in it, gives a hostile
     backup root on the rescue host.  To decide: whether the restored
     system's programs could run in something narrower (a mount namespace
@@ -6289,7 +6306,9 @@ Built 2026-12-07 (RT10N_FIX).
     bko-rescue offers the layout before each passphrase from it.  Or keep
     one answer: the Passphrases line says the layout isn't known.
 35. **Fit for the other systems and for ZFS** (from RT10m's build,
-    2026-12-07; open).  The dumps now say how much is used on the BSDs,
+    2026-12-07; answered: approved 2026-12-09 by the user, the recommendation: not
+    in version 1; a smaller disk stays refused off Linux and for pools, and
+    the screens say why).  The dumps now say how much is used on the BSDs,
     illumos and Haiku, and in each pool.  But fit still refuses a smaller
     disk there: it rewrites sfdisk's script, and load writes those tables
     itself (`other_family`, a pool there included); and on Linux it never
@@ -6307,7 +6326,9 @@ Built 2026-12-07 (RT10N_FIX).
     space used beside it if open question 36 is approved).  Or build it
     for FreeBSD UFS on GPT first (the most common case), the rest later.
 36. **The space used on a disk that can't be resized** (from the review of
-    RT10m, 2026-12-07; open).  Since RT10m, `sizes[].used_bytes` and the
+    RT10m, 2026-12-07; answered: approved 2026-12-09 by the user, the
+    recommendation: `cant_resize`'s row and text show "N GB in use at the
+    backup"; not built yet).  Since RT10m, `sizes[].used_bytes` and the
     plan's `largest.used_bytes` have a figure on the other systems and
     for a pool on one partition.  But bko-rescue shows `used_bytes` only
     for `data_wont_fit` and the shrink text; `cant_resize`'s row ("too
@@ -6321,7 +6342,11 @@ Built 2026-12-07 (RT10N_FIX).
     and app-test.py's screens: about 0.25 d.  Or leave the screens as
     they are: the figure stays for the plan's readers only.
 37. **Growing what is inside the largest partition** (from the review of
-    RT10n, 2026-12-07; open).  `--fit SRC=fill` grows the largest
+    RT10n, 2026-12-07; answered: approved 2026-12-09 by the user, the other
+    choice: the later step, fill also grows one LV (the root's, or the
+    largest) and its filesystem into the new extents, a choice on the much
+    bigger screen, about 1 d with HoltTest1 `bigger`+fill on an LVM guest;
+    not built yet, and until it is version 1 keeps today's behaviour).  `--fit SRC=fill` grows the largest
     partition.  A filesystem that filled it grows with it.  But where the
     partition holds LVM, the new extents stay free in the volume group
     (no LV grows); a thin pool takes them, its thin volumes keeping their
@@ -6338,7 +6363,9 @@ Built 2026-12-07 (RT10N_FIX).
     1 d.
 
 38. **Open's commands in the plan** (from RT10o's build, 2026-12-07;
-    open).  `--only open`'s commands are in no plan: not the text plan,
+    answered: approved 2026-12-09 by the user, the recommendation: open's commands
+    listed in the plan document, an `open` stage list, and on the Commands
+    screen for Go on, not in `plan_sha256`; not built yet).  `--only open`'s commands are in no plan: not the text plan,
     the plan document or `plan_sha256`.  So the Commands screen doesn't
     show what Go on's open runs, and `--expect-plan` doesn't cover them
     (they come from the same layout and arguments as assemble's, which it
@@ -6349,7 +6376,8 @@ Built 2026-12-07 (RT10N_FIX).
     them too: every golden plan and recorded hash changes once.
 
 39. **Go on on the machine's own disk after a reboot** (from RT10o's
-    build, 2026-12-07; open).  J14 never takes a disk whose serial or WWID
+    build, 2026-12-07; answered: approved 2026-12-09 by the user, the
+    recommendation: keep Start again on the machine's own disk).  J14 never takes a disk whose serial or WWID
     is the dump's: after a reboot its old system and load's work can't be
     told apart.  So the commonest bare-metal restore, onto the machine's
     own disk, that reboots part way gets Start again alone, and copies
@@ -6365,7 +6393,9 @@ Built 2026-12-07 (RT10N_FIX).
     screen, about 0.5 d, the risk the user's.
 
 40. **What Cancel? and Power off say of a restart** (from RT10o's
-    build, 2026-12-07; open).  Both say a restart means starting again from
+    build, 2026-12-07; answered: approved 2026-12-09 by the user, the
+    recommendation: "after a restart, the restore may have to start again
+    from the beginning", the goldens made again; not built yet).  Both say a restart means starting again from
     the beginning (strings.rs).  Since RT10o that holds only on the
     machine's own disk or with a lost temporary key; elsewhere Go on
     opens and copies again.
@@ -6374,7 +6404,9 @@ Built 2026-12-07 (RT10N_FIX).
     Or leave them: they promise less than there is.
 
 41. **`all_done` after a reboot** (from RT10o's build, 2026-12-07;
-    open).  After any reboot, status's close row reads done (nothing is
+    answered: approved 2026-12-09 by the user, the recommendation: under `--json`,
+    `all_done` false while an unrecorded target is resumable and there is no
+    boot mark, text mode unchanged; not built yet).  After any reboot, status's close row reads done (nothing is
     open), so `next` is null and `all_done` true, though the marks are
     gone and the copy may not have finished.  `resume.stages` don't use
     it, and bko-rescue's Try again doesn't take it as Done while a target
@@ -6388,7 +6420,8 @@ Built 2026-12-07 (RT10N_FIX).
     it opens.)
 
 42. **Go on after a reboot on OpenBSD** (from RT10o's build, 2026-12-07;
-    open).  An OpenBSD target never carries the layout's identifiers as
+    answered: approved 2026-12-09 by the user, the recommendation: keep Start again
+    on OpenBSD).  An OpenBSD target never carries the layout's identifiers as
     J19 reads them: its MBR's signature is 0 and there is no GPT, so
     `ours` is false and Go on isn't offered after a reboot (Start again).
     The disk's disklabel DUID could be the one identifier left, but the
@@ -6402,7 +6435,10 @@ Built 2026-12-07 (RT10N_FIX).
     again is safe.  Or take a DUID equal to the dump's disk's as `ours`,
     the risk the user's on Resume: about 0.5 d with tests.
 
-43. **No virtio disk's serial** (from RT10o's review, 2026-12-07; open).
+43. **No virtio disk's serial** (from RT10o's review, 2026-12-07; answered:
+    approved 2026-12-09 by the user, the recommendation: read
+    `/sys/block/NAME/serial` for a whole disk when the others give none,
+    and `HT_RESUME`'s guests get serials; not built yet).
     bko-holt's disks get their serial from `device/serial` and udev's
     `ID_SERIAL_SHORT`.  A virtio-blk disk has its serial in
     `/sys/block/NAME/serial` (udev's `ID_SERIAL`), which only disksel.rs

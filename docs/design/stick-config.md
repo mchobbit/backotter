@@ -236,6 +236,13 @@ which stick it last updated for each machine.
 
 ## settings.toml, and editing by hand
 
+Decided 2026-12-09 by the user (holt-json.md's open question 4, rescue-tui.md's
+open question 4), not built yet: the stick's settings move to JSON, in
+`settings.json`, instead of a TOML-subset reader in bko-holt (bko-rescue is
+Rust with no crates, and Python is only on the Linux and Haiku images).  The
+text below still describes `settings.toml`; it is rewritten for
+`settings.json` when that is built.
+
 The stick is meant to be written once and reused for years: the backup tool
 replaces files on the config partition in place, and a person can open the
 partition from Linux, macOS or Windows and edit it with any text editor.  The

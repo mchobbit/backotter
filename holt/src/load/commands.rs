@@ -1160,17 +1160,29 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 /// first 1 MiB a clean MBR, that superblock in the disk's last 4 KiB).  The
 /// source's own grub-install is as lucky.  So the superblock's magic
 /// (0x3434, at byte 6) is cleared through the whole disk while COMMAND
-/// runs, then put back: NILFS2 reads its superblocks only at mount, and
-/// what it writes is its own copy, through the partition; the magic it
-/// writes is the same two bytes.  The disk's cache is dropped first, so the
-/// check reads the disk and not the zeros the partition stage wrote there
-/// through it (which, cached, hid the superblock from GRUB too, until the
-/// restore's reads pushed them out).
-pub(crate) const GRUB_BIOS_NILFS2: &str = "d=$1; shift; blockdev --flushbufs \"$d\" && n=$(blockdev --getsize64 \"$d\") || exit; o=$(( (n / 4096 - 1) * 4096 + 6 )); \
-m=$(dd if=\"$d\" bs=1 skip=\"$o\" count=2 status=none | od -An -tx1 | tr -d ' \\n'); [ \"$m\" = 3434 ] || exec \"$@\"; \
-put() { printf \"$1\" | dd of=\"$d\" bs=1 seek=\"$o\" count=2 conv=notrunc,fsync status=none; }; \
+/// runs, then put back.  The mounted NILFS2 keeps its superblocks in
+/// memory, magic and all, and writes them through the partition, the two
+/// in turn: a commit (`sync`, or its periodic one once the last is 10 s
+/// old) can write the secondary one back while COMMAND runs, and GRUB,
+/// which flushes the whole disk's cache before it reads, sees it again
+/// (holt:zorin18 on clementi, t2h-20261209T0427-7ba7: cleared, and refused
+/// all the same).  So a `sync` goes first, leaving NILFS2 nothing to commit
+/// for a while, and when COMMAND fails with the magic back on the disk, it
+/// is cleared and COMMAND run again, three runs at most; a failed
+/// grub-install that refused blocklists wrote nothing a later run doesn't
+/// write again.  Each read of the magic drops the disk's cache first, so it
+/// is the disk's and not the zeros the partition stage wrote there through
+/// it (which, cached, hid the superblock from GRUB too, until the restore's
+/// reads pushed them out), nor a copy older than what NILFS2 wrote since;
+/// when NILFS2 put the magic back itself, its superblock is left as it
+/// wrote it.
+pub(crate) const GRUB_BIOS_NILFS2: &str = "d=$1; shift; n=$(blockdev --getsize64 \"$d\") || exit; o=$(( (n / 4096 - 1) * 4096 + 6 )); \
+get() { blockdev --flushbufs \"$d\" && m=$(dd if=\"$d\" bs=1 skip=\"$o\" count=2 status=none | od -An -tx1 | tr -d ' \\n'); }; get || exit; [ \"$m\" = 3434 ] || exec \"$@\"; \
+put() { printf \"$1\" | dd of=\"$d\" bs=1 seek=\"$o\" count=2 conv=notrunc,fsync status=none; }; back() { get && [ \"$m\" = 3434 ] || put 44; }; \
 echo \"$d: its last 4 KiB is a NILFS2 superblock (the last partition's, which ends at the disk's end): its magic cleared while GRUB looks at the whole disk\"; \
-put '\\000\\000' || exit; trap 'put 44; exit 1' HUP INT TERM; \"$@\"; r=$?; trap - HUP INT TERM; put 44 || r=1; exit \"$r\"";
+i=1; while :; do sync; put '\\000\\000' || exit; trap 'back; exit 1' HUP INT TERM; \"$@\"; r=$?; trap - HUP INT TERM; \
+get || { put 44; exit 1; }; [ \"$m\" = 3434 ] || { put 44 || r=1; break; }; [ \"$r\" -ne 0 ] && [ \"$i\" -lt 3 ] || break; i=$((i + 1)); \
+echo \"$d: NILFS2 wrote that superblock back while GRUB ran: its magic cleared again, run $i of 3\"; done; exit \"$r\"";
 
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
 /// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by

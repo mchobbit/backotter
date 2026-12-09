@@ -58,7 +58,13 @@
 #            by `bootctl set-oneshot` over SSH, on the source before its dump
 #            and on the restored disk after its dump, each held to the
 #            source's (kdelinux_source, kdelinux_verify; README "The KDE
-#            Linux guests"), and judge.py fs gets --kdelinux
+#            Linux guests"), and judge.py fs gets --kdelinux.  So does a
+#            GNOME OS source (gnomeos51, gnomeos51-tpm: gnomeos_source,
+#            gnomeos_verify), whose raw /usr slots are staged for the
+#            backup (rawpart_stage) and judged on the dumps (judge.py
+#            rawparts), with judge.py fs --gnomeos; gnomeos51-tpm's restored
+#            disk boots on the source's TPM (cell c) and on a new one
+#            (cell d: gnomeos_cell_d; README "The GNOME OS guests")
 #
 # Where it works (ht1-lib.sh): with HT_RAM unset, in RAM when the run holds
 # a reservation of at least 1 GiB, else on /bkoscratch (a note: line says
@@ -537,6 +543,10 @@ ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
 HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
+# (GNOME OS: the raw partitions' images for the backup, rawpart_stage; the
+# restored boots' TPMs and variable stores of cells c and d, gnomeos_cell_c
+# and gnomeos_cell_d.)
+HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-vars.fd)
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
@@ -545,7 +555,7 @@ HT_ZIP=(src-meta.json dst-meta.json)
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
-dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
+dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -568,8 +578,68 @@ ht_rustic_take "$PLAT"
 # bko-holt as the run starts (bin/'s may be replaced while it runs): the
 # dumps and the load are one build's.
 cp --remove-destination "$HOLT" "$S/bko-holt"
+# The raw partitions' images (docs/design/gnome-os.md, GN3's "Staging"): a
+# dump whose partitions have a raw_partition (GNOME OS's /usr slots: their
+# bytes, not their files) backs each non-empty one up as the file
+# /.bko-holt/rawpart/PARTUUID.img, which load writes back onto its
+# partition.  Here the dump runs in the guest and the backup on the host,
+# from the read-only vm-mount: rawpart_stage MOUNTPOINT runs bko-holt
+# rawpart-stage there, as root, from the partitions of vm-mount's own nbd
+# device (--dev-dir RAWDEV: a link PARTUUID -> /dev/nbdNpK each, never the
+# host's /dev/disk/by-partuuid, where another run's disk or a restored copy
+# of the same PARTUUIDs could be), into RAWSTAGE (R's, HT_BULK), each image
+# checked against the dump's size and SHA-256; the lines it prints must name
+# every non-empty raw partition of the dump.  The stage is bound read-only
+# at the tree's .bko-holt/rawpart (the source made the directory:
+# gnomeos_source) for the backup and fsmeta's record.  rawpart_unstage
+# unbinds and removes it, after the backup and from ht_release after a cut.
+# Exit 1 (a FAIL said) when a dump with raw partitions can't be staged.
+RAWSTAGE=$R/rawpart-stage RAWDEV=$R/tmp/rawpart-dev
+RAWPARTS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+for disk in (d.get("storage") or {}).get("disks") or []:
+    for p in disk.get("partitions") or []:
+        r = p.get("raw_partition")
+        if isinstance(r, dict) and r.get("empty") is not True:
+            print(str(p.get("uuid") or "?").lower(), r.get("size_bytes"), str(r.get("sha256") or "?").lower())'
+rawpart_stage() {
+    local mp=$1 want got st nbd p u
+    # (No dump, or a broken one: the source phase said so already.)
+    [[ -s $R/dumps/src.json ]] || return 0
+    want=$(python3 -I -c "$RAWPARTS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: rawpart: dumps/src.json unreadable: no raw partition staged"; return 0; }
+    [[ -n $want ]] || return 0
+    want=$(sort <<<"$want")
+    st=/run/vm-mount/$(systemd-escape --path "$(realpath "$mp")")
+    nbd=$(head -n 1 "$st" 2>/dev/null)
+    [[ $nbd == /dev/nbd* && -b $nbd ]] || { bad "rawpart: no nbd device on vm-mount's state's first line ($st)"; return 1; }
+    rm -rf "$RAWDEV" "$RAWSTAGE"; mkdir -p "$RAWDEV"
+    for p in "$nbd"p*; do
+        [[ -b $p ]] || continue
+        u=$(blkid -p -s PART_ENTRY_UUID -o value "$p" 2>/dev/null) || continue
+        [[ $u =~ ^[0-9A-Fa-f-]+$ ]] && ln -s "$p" "$RAWDEV/${u,,}"
+    done
+    if ! "$S/bko-holt" rawpart-stage --dev-dir "$RAWDEV" "$R/dumps/src.json" "$RAWSTAGE" > "$R/logs/rawpart-stage.txt" 2> "$R/logs/rawpart-stage.err"; then
+        bad "bko-holt rawpart-stage: $(tail -n 1 "$R/logs/rawpart-stage.err") (logs/rawpart-stage.err)"; rawpart_unstage; return 1
+    fi
+    rm -rf "$RAWDEV"
+    got=$(tr 'A-F' 'a-f' < "$R/logs/rawpart-stage.txt" | sort)
+    if [[ $got != "$want" ]]; then
+        bad "bko-holt rawpart-stage staged $(grep -c . <<<"$got") images, not the dump's $(grep -c . <<<"$want") raw partitions: $(diff <(echo "$want") <(echo "$got") | grep '^[<>]' | head -3 | tr '\n' ' ')(logs/rawpart-stage.txt)"
+        rawpart_unstage; return 1
+    fi
+    [[ -d $mp/.bko-holt/rawpart ]] || { bad "rawpart: the source's tree has no .bko-holt/rawpart to bind the images at (gnomeos_source makes it)"; rawpart_unstage; return 1; }
+    if ! mount --bind "$RAWSTAGE" "$mp/.bko-holt/rawpart" || ! mount -o remount,bind,ro,noatime "$mp/.bko-holt/rawpart"; then
+        bad "rawpart: bind the staged images read-only at $mp/.bko-holt/rawpart"; rawpart_unstage; return 1
+    fi
+    ok "rawpart: $(grep -c . <<<"$got") raw partitions staged from the source's disk (bko-holt rawpart-stage, each its dump's size and SHA-256: $(du -sh "$RAWSTAGE" | cut -f1) on disk) and bound read-only at .bko-holt/rawpart for the backup"
+}
+rawpart_unstage() {
+    local b=$SRC_MP/.bko-holt/rawpart
+    if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
+    rm -rf "$RAWDEV" "$RAWSTAGE"
+}
 HT_MOUNTED=""
-ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
+ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
 
 # ConnectTimeout is SSH_CTO (ht1-lib.sh, 30 s: a rescuer's sshd busy after a
 # big write can take longer than 5 s to answer); vm_wait's polls keep their
@@ -2060,6 +2130,315 @@ kdelinux_verify() {
         fi
     done
 }
+# A GNOME OS guest (gnomeos51; gnomeos51-tpm, its root in LUKS2 with the key
+# sealed to its TPM; docs/design/gnome-os.md, GN7): two versions, each a
+# /usr slot (the raw partitions gnomeos_usr_V, its erofs, and
+# gnomeos_usr_v_V, its dm-verity hashes) and a UKI on the ESP at /boot
+# (EFI/Linux/gnomeos_V.efi); the root is a btrfs top level.  Its boots are
+# KDE Linux's (above): the source's default, each other version by
+# `bootctl set-oneshot` (a reboot in the same QEMU) and its default again in
+# a new QEMU, for the baseline; the restored disk's default (and its dump),
+# then each other version the same way (cells a and b).  GNOMEOS_STATE is
+# what a boot shows (judge.py's GNOMEOS_BOOT_KEYS): IMAGE_VERSION, /usr's
+# slot (its dm-verity device's slaves, GPTNAME=PARTUUID each), the command
+# line's usrhash=, systemd-boot's LoaderEntrySelected, the UKIs (their
+# names without a boot counter) and /proc/cmdline.  judge.py's gnomeos-*
+# forms pick the versions, make the set-oneshot command and judge the boots.
+GNOMEOS_STATE='( . /usr/lib/os-release 2>/dev/null; echo "image_version ${IMAGE_VERSION:-none}" )
+d=$(readlink -f "$(findmnt -nvo SOURCE /usr 2>/dev/null)" 2>/dev/null); d=${d##*/}
+echo "usr $(for s in /sys/class/block/"${d:-none}"/slaves/*; do [ -e "$s" ] && lsblk -dno PARTLABEL,PARTUUID "/dev/${s##*/}" | tr -s " " "="; done | LC_ALL=C sort | paste -sd " " -)"
+echo "usrhash $(tr " " "\n" < /proc/cmdline | sed -n "s/^usrhash=//p" | head -n 1)"
+f=/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+echo "entry $([ -r "$f" ] && tail -c +5 "$f" | tr -d "\0")"
+echo "ukis $(ls /boot/EFI/Linux 2>/dev/null | grep -E "^gnomeos_.*[.]efi\$" | sed -E "s/[+][0-9]+(-[0-9]+)?[.]efi\$/.efi/" | LC_ALL=C sort | paste -sd " " -)"
+echo "cmdline $(cat /proc/cmdline)"'
+# The firmware's Secure Boot and setup mode (efivarfs: the value is the
+# byte after the 4-byte attributes), the source's and each restored boot's.
+GNOMEOS_SB='for v in SecureBoot SetupMode; do echo "$v $(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d " ")"; done'
+# The console's prompt for the root's key (systemd-cryptsetup's, through
+# ask-password; console-boot.py types the recovery key at it).
+GNOMEOS_PROMPT='please enter (recovery key|passphrase) for disk'
+# A TPM policy's record (gnomeos51-tpm; GN7's cells c and d): the root's
+# LUKS2 header's JSON (systemd-cryptenroll's list of its slots as well,
+# should cryptsetup be missing), pcrlock.json, the ESP's credentials (the
+# copy the initrd reads) and systemd-pcrlock predict, for judge.py
+# gnomeos-tpm, which keeps only the token's policy fields, the PCRs and
+# SHA-256es (never the sealed blob nor pcrlock.json's encrypted PIN).
+GNOMEOS_TPM='ls /boot/loader >/dev/null 2>&1; r=/dev/disk/by-partlabel/root
+echo "== luks"; cryptsetup luksDump --dump-json-metadata "$r" 2>&1
+echo "== enroll"; systemd-cryptenroll "$r" 2>&1
+echo "== pcrlock-json"; cat /var/lib/systemd/pcrlock.json 2>&1; echo
+echo "== credentials"; sha256sum /boot/loader/credentials/* 2>&1
+echo "== predict"; timeout 120 /usr/lib/systemd/systemd-pcrlock predict --json=short 2>/dev/null || echo "(systemd-pcrlock predict --json=short: exit $?)"'
+# Exit 0 for a GNOME OS source (gnomeos_source's record).
+gnomeos_is() { [[ -s $R/logs/source-gnomeos-versions.txt ]]; }
+# For every vm-mount of a GNOME OS disk here (backup, verify, the restored
+# journal): VM_MOUNT_GNOMEOS_USR=no, the tree the dump backs up as files
+# (/usr's slots are raw partitions, staged by rawpart_stage); and the ESP
+# mounted with the FAT time option load gives it (VM_MOUNT_GNOMEOS_ESP_OPTS,
+# from the source's dump as load's fat_time_option works it out: the /boot
+# mount's tz= or time_offset=, else its sys_tz_minuteswest: 0 is tz=UTC),
+# so FAT's local times are read here as load wrote them, whatever this
+# host's own sys_tz.  (Modes and owners come from the mount options alone,
+# the same on both sides.)  Exit 1 (a FAIL said) when the dump can't say.
+gnomeos_env() {
+    [[ -f $R/dumps/src.json ]] || return 0
+    local o rc
+    o=$(python3 -I - "$R/dumps/src.json" 2> "$R/logs/gnomeos-env.err" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+parts = [p for disk in st.get("disks") or [] for p in disk.get("partitions") or []]
+if not any(str(p.get("partlabel") or "").startswith("gnomeos_usr_") for p in parts):
+    sys.exit(3)
+m = next((m for m in st.get("mounts") or [] if m.get("target") == "/boot" and m.get("fstype") == "vfat"), None)
+if m is None:
+    sys.exit("no vfat mount at /boot in the dump")
+named = [o for o in (str(m.get("options") or "") + "," + str(m.get("super_options") or "")).split(",") if o.startswith(("tz=", "time_offset="))]
+tz = st.get("sys_tz_minuteswest")
+if named:
+    print(named[0])
+elif isinstance(tz, int) and not isinstance(tz, bool) and abs(tz) <= 24 * 60:
+    print("tz=UTC" if tz == 0 else f"time_offset={-tz}")
+else:
+    print("")
+PY
+    ); rc=$?
+    ((rc == 0 || rc == 3)) && rm -f "$R/logs/gnomeos-env.err"
+    ((rc != 3)) || return 0
+    ((rc == 0)) || { bad "gnomeos: the ESP's time option from the source's dump (dumps/src.json): $(tail -n 1 "$R/logs/gnomeos-env.err")"; return 1; }
+    export VM_MOUNT_GNOMEOS_USR=no VM_MOUNT_GNOMEOS_ESP_OPTS=$o
+    say "note: gnomeos: vm-mount here without /usr (VM_MOUNT_GNOMEOS_USR=no) and the ESP with -o ${o:-nothing more} (the source dump's FAT time, as load mounts it)"
+}
+# WHO VERSION: the running guest's next boot is VERSION's UKI (judge.py
+# gnomeos-oneshot's bootctl set-oneshot, the entry ID `bootctl list` gives
+# its first profile), a reboot in the same QEMU.  Exit 1 (a FAIL said) when
+# it doesn't boot.
+gnomeos_oneshot() {
+    local who=$1 v=$2 cmd f=$R/logs/$1-gnomeos-oneshot-$2.txt l=$R/tmp/gnomeos-bootctl-list.json lj=()
+    sshk "$gkey" 'bootctl list --json=short' > "$l" 2>/dev/null && lj=("$l")
+    cmd=$(python3 "$HERE/judge.py" gnomeos-oneshot "$v" "${lj[@]}" 2>&1) || { bad "gnomeos: $who: $cmd"; return 1; }
+    rm -f "$l"
+    sshk "$gkey" "$cmd" > "$f" 2>&1 || { bad "gnomeos: $who: $cmd: $(tail -n 1 "$f") (logs/${f##*/})"; return 1; }
+    vm_reboot "$gkey" || { bad "gnomeos: $who: version $v by $cmd boots (no SSH; logs/$who-serial.log)"; return 1; }
+}
+# WHO (source, restored, restored-d-before, restored-d-after): the TPM
+# policy's record (GNOMEOS_TPM) in logs/WHO-tpm-policy.txt, and a note of
+# its PCRs: whether PCR 5 (the GPT) is in it.
+gnomeos_tpm() {
+    local raw=$R/tmp/$1-tpm-raw.txt f=$R/logs/$1-tpm-policy.txt
+    TMO=300 sshk "$gkey" "$GNOMEOS_TPM" > "$raw" 2>&1
+    python3 "$HERE/judge.py" gnomeos-tpm "$raw" > "$f" 2>&1; rm -f "$raw"
+    say "note: gnomeos: $1's TPM policy: $(python3 "$HERE/judge.py" gnomeos-policy "$f" 2>&1 | head -n 1) (logs/${f##*/})"
+}
+# The source's baseline (logs/source-gnomeos-V.txt, one a version, and the
+# other versions' boot states; source-gnomeos-versions.txt, the default
+# first), its Secure Boot state, with GTPM its TPM policy (the kept LUKS2
+# header's tokens among it), and /.bko-holt/rawpart made in its root, the
+# mount point the raw images are bound at for the backup.  Exit 1 when the
+# run can go no further.
+gnomeos_source() {
+    local L=$R/logs v out booted others=() args=()
+    sshk "$gkey" "$GNOMEOS_STATE" > "$L/source-gnomeos-first.txt" 2>&1
+    out=$(python3 "$HERE/judge.py" gnomeos-others "$L/source-gnomeos-first.txt" 2>&1) ||
+        { bad "gnomeos: the source's versions: $out (logs/source-gnomeos-first.txt)"; return 1; }
+    read -ra others <<<"${out//$'\n'/ }"
+    booted=$(sed -n 's/^image_version //p' "$L/source-gnomeos-first.txt")
+    args=("$booted=$L/source-gnomeos-$booted.txt")
+    for v in "${others[@]}"; do
+        gnomeos_oneshot source "$v" || return 1
+        sshk "$gkey" "$GNOMEOS_STATE" > "$L/source-gnomeos-$v.txt" 2>&1
+        bootstate "$gkey" > "$L/source-gnomeos-$v-bootstate.txt"
+        args+=("$v=$L/source-gnomeos-$v.txt")
+    done
+    if ((${#others[@]})); then
+        vm_down "$gkey"
+        gvars source; local vfw=("${VFW[@]}")
+        CONSOLE_KEY=$ckey vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${vfw[@]}" "${extra_src[@]}"
+        vm_wait "$gkey" || { bad "gnomeos: the source boots its default $booted again (no SSH; logs/source-serial-3.log)"; return 1; }
+        sshk "$gkey" "$GNOMEOS_STATE" > "$L/source-gnomeos-$booted.txt" 2>&1
+        cmp -s "$L/source-gnomeos-first.txt" "$L/source-gnomeos-$booted.txt" ||
+            { bad "gnomeos: the source's default boot after ${others[*]} isn't its first: $(diff "$L/source-gnomeos-first.txt" "$L/source-gnomeos-$booted.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"; return 1; }
+    else
+        cp "$L/source-gnomeos-first.txt" "$L/source-gnomeos-$booted.txt"
+    fi
+    python3 "$HERE/judge.py" gnomeos-baseline "${args[@]}" > "$L/source-gnomeos-baseline.txt" 2>&1 ||
+        { bad "gnomeos: the source's boots: $(grep '^DIFF' "$L/source-gnomeos-baseline.txt" | head -3 | tr '\n' ' ')(logs/source-gnomeos-baseline.txt)"; return 1; }
+    sshk "$gkey" "$GNOMEOS_SB" > "$L/source-gnomeos-sb.txt" 2>&1
+    [[ -z $GTPM ]] || gnomeos_tpm source
+    sshk "$gkey" 'mkdir -p /.bko-holt/rawpart' ||
+        { bad "gnomeos: make /.bko-holt/rawpart in the source's root (the raw images' mount point for the backup)"; return 1; }
+    printf '%s\n' "$booted" "${others[@]}" > "$L/source-gnomeos-versions.txt"
+    ok "gnomeos: the source booted its default $booted$( ((${#others[@]})) && echo ", ${others[*]} by bootctl set-oneshot and $booted again"), each with its own IMAGE_VERSION, /usr slot (its usrhash= halves) and UKI ($(tr '\n' ' ' < "$L/source-gnomeos-sb.txt" | sed 's/ $//'))"
+}
+# VERSION HOW: the restored boot's state (logs/restored-gnomeos-VERSION.txt)
+# held to the source's boot of VERSION.
+gnomeos_judge_boot() {
+    local L=$R/logs v=$1 how=$2
+    sshk "$gkey" "$GNOMEOS_STATE" > "$L/restored-gnomeos-$v.txt" 2>&1
+    if python3 "$HERE/judge.py" gnomeos-boot "$L/source-gnomeos-$v.txt" "$L/restored-gnomeos-$v.txt" "$v" > "$L/restored-gnomeos-$v-judge.txt" 2>&1; then
+        ok "gnomeos: the restored $how boot of $v is the source's: IMAGE_VERSION, /usr on gnomeos_usr_$v and gnomeos_usr_v_$v (the same PARTUUIDs and usrhash=), the entry, the UKIs and the command line"
+    else
+        bad "gnomeos: the restored $how boot of $v isn't the source's: $(grep '^DIFF' "$L/restored-gnomeos-$v-judge.txt" | head -4 | tr '\n' ' ')(logs/restored-gnomeos-$v-judge.txt)"
+    fi
+}
+# The restored disk's first boot (verify's), right after it answers SSH:
+# its Secure Boot state as the source's and, with GTPM, cell c: it booted
+# on a copy of the source's TPM and uefi-vars.fd (phase_verify's dvfw), the
+# same machine, and must unlock unattended (no prompt on its console),
+# with the kept LUKS2 header's tokens the source's.
+gnomeos_cell_c() {
+    local L=$R/logs n
+    sshk "$gkey" "$GNOMEOS_SB" > "$L/restored-gnomeos-sb.txt" 2>&1
+    if cmp -s "$L/source-gnomeos-sb.txt" "$L/restored-gnomeos-sb.txt"; then
+        ok "gnomeos: the restored disk's Secure Boot state is the source's ($(tr '\n' ' ' < "$L/restored-gnomeos-sb.txt" | sed 's/ $//'))"
+    else
+        bad "gnomeos: the restored disk's Secure Boot state: $(tr '\n' ' ' < "$L/restored-gnomeos-sb.txt"), the source's $(tr '\n' ' ' < "$L/source-gnomeos-sb.txt" 2>/dev/null)"
+    fi
+    [[ -n $GTPM ]] || return 0
+    n=$(grep -aciE "$GNOMEOS_PROMPT" "$L/restored-serial.log")
+    sshk "$gkey" 'journalctl -b -o cat --no-pager -u "systemd-cryptsetup@*" 2>/dev/null | grep -i tpm2 | head -n 20' > "$L/restored-cryptsetup-journal.txt" 2>&1
+    if ((n == 0)); then
+        ok "cell c: the restored disk unlocked unattended on a copy of the source's TPM and uefi-vars.fd: no recovery key prompt on its console ($(head -n 1 "$L/restored-cryptsetup-journal.txt" | grep . || echo "no TPM2 line in systemd-cryptsetup's journal"))"
+    else
+        bad "cell c: the recovery key was asked for ($n prompts on the console, logs/restored-serial.log), on a copy of the source's TPM and uefi-vars.fd"
+    fi
+    gnomeos_tpm restored
+    local a b
+    a=$(grep '^tokens ' "$L/source-tpm-policy.txt" 2>/dev/null) b=$(grep '^tokens ' "$L/restored-tpm-policy.txt")
+    if [[ -n $a && $a == "$b" && $a != *unread* ]]; then
+        ok "cell c: the kept LUKS2 header's tokens are the source's: ${a#tokens }"
+    else
+        bad "cell c: the LUKS2 header's tokens: ${b#tokens } (the source's: ${a#tokens })"
+    fi
+}
+# bko-holt gnomeos-check in the restored guest (load runs it in its boot
+# stage too: gnomeos_load_check): every UKI's usrhash= a restored slot's root
+# hash, read off the restored GPT, and the ESP's files the dump's.
+gnomeos_check() {
+    local f=$R/logs/restored-gnomeos-check.txt
+    gput "$gkey" "$S/layout.json" /root/layout.json
+    if sshk "$gkey" 'ls /boot/loader >/dev/null 2>&1; /root/bko-holt gnomeos-check /root/layout.json /boot /dev/vda; r=$?; rm -f /root/layout.json; exit $r' > "$f" 2>&1; then
+        ok "gnomeos: bko-holt gnomeos-check in the restored guest: $(grep '^gnomeos: [0-9]' "$f" | head -n 1)"
+    else
+        bad "gnomeos: bko-holt gnomeos-check in the restored guest: $(grep -v warning "$f" | tail -n 2 | tr '\n' ' ')(logs/${f##*/})"
+    fi
+}
+# The rescuer's load log: its boot stage's gnomeos-check (which only warns,
+# so the load goes on) must have passed.
+gnomeos_load_check() {
+    local f=$R/logs/rebuild-load.log line
+    line=$(grep -a 'gnomeos: [0-9][0-9]* UKIs, each usrhash=' "$f" | tail -n 1)
+    if grep -aq 'gnomeos: [0-9][0-9]* mismatches between' "$f"; then
+        bad "load's gnomeos-check: $(grep -a 'gnomeos: [0-9][0-9]* mismatches between' "$f" | tail -n 1) (logs/rebuild-load.log)"
+    elif [[ -n $line ]]; then
+        ok "load's gnomeos-check passed: ${line#*gnomeos: }"
+    else
+        bad "load's log has no gnomeos-check result (logs/rebuild-load.log)"
+    fi
+}
+# The restored disk's boots against the baseline: the default (booted
+# already, and dumped), then each other version by set-oneshot in the same
+# (--snapshot) QEMU; each other version's boot state may have no line the
+# source's lacked.
+gnomeos_verify() {
+    local L=$R/logs v booted others=()
+    { read -r booted; mapfile -t others; } < "$L/source-gnomeos-versions.txt"
+    gnomeos_judge_boot "$booted" default
+    for v in "${others[@]}"; do
+        gnomeos_oneshot restored "$v" || return
+        gnomeos_judge_boot "$v" set-oneshot
+        bootstate "$gkey" > "$L/restored-gnomeos-$v-bootstate.txt"
+        if diff -q <(head -1 "$L/source-gnomeos-$v-bootstate.txt") <(head -1 "$L/restored-gnomeos-$v-bootstate.txt") >/dev/null \
+            && [[ -z $(comm -13 <(tail -n +2 "$L/source-gnomeos-$v-bootstate.txt") <(tail -n +2 "$L/restored-gnomeos-$v-bootstate.txt")) ]]; then
+            ok "gnomeos: $v's boot state as the source's ($(head -1 "$L/restored-gnomeos-$v-bootstate.txt"))"
+        else
+            bad "gnomeos: $v's boot state: source $(tr '\n' ' ' < "$L/source-gnomeos-$v-bootstate.txt"), restored $(tr '\n' ' ' < "$L/restored-gnomeos-$v-bootstate.txt")"
+        fi
+    done
+}
+# Cell d (GTPM): the restored disk on a new machine, after verify's boots:
+# an empty TPM (R/restored.tpm) and a fresh variable store in setup mode
+# (R/restored-setup-vars.fd, OVMF_VARS_4M.fd: no PK) with Secure Boot's
+# firmware, where systemd-boot enrolls the ESP's loader/keys/auto by itself
+# (secure-boot-enroll=if-safe, in a VM) and resets.  The TPM2 token can't
+# unseal there: the recovery key is asked for and console-boot.py types it.
+# Then GNOME's three re-seal commands (51's form, gnome-os.md "TPM2") over
+# SSH, systemd-cryptenroll unlocking with the recovery key (as typed, from
+# a file in the guest's /run, removed after), and a reboot in the same QEMU
+# that must unlock unattended.  HT_GNOMEOS_D_NOSB=1 (the fallback should
+# the enrolment not run unattended): the same with Secure Boot off.
+gnomeos_cell_d() {
+    [[ -n $GTPM ]] && gnomeos_is || return 0
+    local L=$R/logs log=$R/logs/restored-d-serial.log nosb=() n sb sm size rc f=$R/logs/restored-d-reseal.txt
+    say "== cell d: the restored disk on a new machine (an empty TPM, a fresh variable store in setup mode$([[ ${HT_GNOMEOS_D_NOSB:-} == 1 ]] && echo ", Secure Boot off: HT_GNOMEOS_D_NOSB=1"))"
+    rm -rf "$R/restored.tpm"; mkdir -m 700 "$R/restored.tpm"
+    rm -f "$R/restored-setup-vars.fd"
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$R/restored-setup-vars.fd" || { bad "cell d: a variable store in setup mode (/usr/share/OVMF/OVMF_VARS_4M.fd)"; return; }
+    [[ ${HT_GNOMEOS_D_NOSB:-} != 1 ]] || nosb=(--no-secure-boot)
+    CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$log" --snapshot "${fw[@]}" "${nosb[@]}" --tpm "$R/restored.tpm" --uefi-vars "$R/restored-setup-vars.fd" "${extra_dst[@]}"
+    if ! vm_wait "$gkey"; then
+        bad "cell d: the restored disk boots on a new TPM and a setup-mode store, the recovery key typed (no SSH; logs/restored-d-serial.log)"; vm_down "$gkey"; return
+    fi
+    n=$(grep -aciE "$GNOMEOS_PROMPT" "$log")
+    if ((n > 0)); then
+        ok "cell d: on a new TPM the recovery key was asked for, typed by console-boot.py ($n prompts), and the restored disk booted"
+    else
+        bad "cell d: no recovery key prompt on a new TPM (logs/restored-d-serial.log): what unlocked the root?"
+    fi
+    sshk "$gkey" "$GNOMEOS_SB" > "$L/restored-d-sb.txt" 2>&1
+    sb=$(sed -n 's/^SecureBoot //p' "$L/restored-d-sb.txt") sm=$(sed -n 's/^SetupMode //p' "$L/restored-d-sb.txt")
+    if [[ ${HT_GNOMEOS_D_NOSB:-} == 1 ]]; then
+        if [[ $sb == 0 ]]; then ok "cell d: Secure Boot off (HT_GNOMEOS_D_NOSB=1; SetupMode ${sm:-unread})"; else bad "cell d: SecureBoot ${sb:-unread} with --no-secure-boot (HT_GNOMEOS_D_NOSB=1)"; fi
+    elif [[ $sb == 1 && $sm == 0 ]]; then
+        ok "cell d: Secure Boot on, out of setup mode: systemd-boot enrolled the ESP's loader/keys/auto (SecureBoot 1, SetupMode 0)"
+    else
+        bad "cell d: SecureBoot ${sb:-unread}, SetupMode ${sm:-unread}, not 1 and 0: systemd-boot didn't enroll loader/keys/auto from setup mode (logs/restored-d-serial.log; HT_GNOMEOS_D_NOSB=1 runs the cell with Secure Boot off)"
+    fi
+    gnomeos_tpm restored-d-before
+    : > "$f"
+    printf '%s' "$(cat "$gpass")" | sshk "$gkey" 'umask 077; cat > /run/bko-ht1-rk' ||
+        { bad "cell d: the recovery key's file in the guest's /run"; vm_down "$gkey"; return; }
+    local c cmds=('/usr/lib/systemd/systemd-pcrlock remove-policy'
+        '/usr/lib/systemd/systemd-pcrlock make-policy --location=770 --pcr=0+1+2+3+4+5+7+11+14+15'
+        'systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --unlock-key-file=/run/bko-ht1-rk /dev/disk/by-partlabel/root')
+    rc=0
+    for c in "${cmds[@]}"; do
+        echo "== $c" >> "$f"
+        TMO=600 sshk "$gkey" "ls /boot/loader >/dev/null 2>&1; $c" >> "$f" 2>&1; rc=$?
+        echo "== exit $rc" >> "$f"
+        if ((rc != 0)) && [[ $c == *remove-policy ]]; then
+            say "note: cell d: $c: exit $rc (no policy to remove on a new TPM?): $(grep -v '^==' "$f" | tail -n 1) (logs/${f##*/})"; rc=0
+        elif ((rc != 0)); then
+            bad "cell d: the re-seal: $c: exit $rc: $(grep -v '^==' "$f" | tail -n 1) (logs/${f##*/})"; break
+        fi
+    done
+    sshk "$gkey" 'rm -f /run/bko-ht1-rk'
+    ((rc == 0)) || { vm_down "$gkey"; return; }
+    gnomeos_tpm restored-d-after
+    local cred; cred=$(grep -E '^credential [^ ]*pcrlock' "$L/restored-d-after-tpm-policy.txt" | head -n 1)
+    if [[ -z $cred ]]; then
+        bad "cell d: no pcrlock credential on the ESP's loader/credentials after the re-seal (logs/restored-d-after-tpm-policy.txt)"
+    elif grep -qxF "$cred" "$L/restored-d-before-tpm-policy.txt"; then
+        say "note: cell d: the ESP's pcrlock credential is as before the re-seal: ${cred#credential }"
+    fi
+    if cmp -s <(grep '^pcrlock-json-sha256 ' "$L/restored-d-before-tpm-policy.txt") <(grep '^pcrlock-json-sha256 ' "$L/restored-d-after-tpm-policy.txt"); then
+        say "note: cell d: /var/lib/systemd/pcrlock.json is as before the re-seal"
+    fi
+    ok "cell d: re-sealed by GNOME's three commands (logs/${f##*/}): $(grep '^tokens ' "$L/restored-d-after-tpm-policy.txt" | sed 's/^tokens //')"
+    size=$(stat -c %s "$log")
+    if ! vm_reboot "$gkey"; then
+        bad "cell d: the restored disk boots again after the re-seal (no SSH; logs/restored-d-serial.log)"; vm_down "$gkey"; return
+    fi
+    n=$(tail -c +$((size + 1)) "$log" | grep -aciE "$GNOMEOS_PROMPT")
+    sshk "$gkey" 'journalctl -b -o cat --no-pager -u "systemd-cryptsetup@*" 2>/dev/null | grep -i tpm2 | head -n 20' > "$L/restored-d-cryptsetup-journal.txt" 2>&1
+    if ((n == 0)); then
+        ok "cell d: after the re-seal the restored disk boots unattended: no recovery key prompt, SSH ($(head -n 1 "$L/restored-d-cryptsetup-journal.txt" | grep . || echo "no TPM2 line in systemd-cryptsetup's journal"))"
+    else
+        bad "cell d: the boot after the re-seal asked for the recovery key again ($n prompts; logs/restored-d-serial.log)"
+    fi
+    vm_down "$gkey"
+}
 
 # t2-only: rolog
 # HT_ROLOG's checks (above).  The two targets, by the names dirty-guest.sh and
@@ -2760,13 +3139,16 @@ phase_source() {
     rm -f "$R/logs/source-zbm"*
     # And a KDE Linux source each version's boot (kdelinux_source).
     rm -f "$R/logs/source-kdelinux"*
-    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
+    # And a GNOME OS source each version's boot, and its TPM policy (gnomeos_source).
+    rm -f "$R/logs/source-gnomeos"* "$R/logs/source-tpm-policy.txt"
+    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
         tu) tu_source || { vm_down "$gkey"; return; } ;;
         truenas) truenas_source || { vm_down "$gkey"; return; } ;;
         kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
+        gnomeos) gnomeos_source || { vm_down "$gkey"; return; } ;;
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
@@ -2844,6 +3226,7 @@ phase_backup() {
     [[ $VARIANT != bs2 ]] || { phase_backup_bs2; return; }
     say "== backup"
     tinyhat_env || return
+    gnomeos_env || return
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -2854,6 +3237,10 @@ phase_backup() {
     # runs once it returns.
     (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_src[@]}" "${key[@]}" "${src[0]}" "$SRC_MP") > "$R/logs/backup-mount.log" 2>&1 || { bad "mount the source read-only"; return; }
     HT_MOUNTED=$SRC_MP
+    if ! rawpart_stage "$SRC_MP"; then
+        (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
+        return
+    fi
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_backup_mounts || return
 # t2-only-end
@@ -2866,6 +3253,7 @@ phase_backup() {
     python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
+    rawpart_unstage
     (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_backup_left
@@ -3247,6 +3635,7 @@ PY
     # The decoy was never a target: it still holds its filesystem.
     [[ $(sshk "$rkey" "blkid -o value -s LABEL $decoy") == ht1decoy ]] || bad "the decoy lost its filesystem"
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
+    ! gnomeos_is || gnomeos_load_check
     [[ ${HT_NVRAM:-} != 1 ]] || sshk "$rkey" 'efibootmgr -v' > "$R/logs/rescuer-nvram.txt" 2>&1
     [[ $VARIANT != bs2 ]] || bs2_after_load
     [[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }
@@ -3355,6 +3744,7 @@ restored_journal() {
 phase_verify() {
     say "== verify"
     tinyhat_env || return
+    gnomeos_env || return
     pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
     [[ $VARIANT != bs2 ]] || bs2_verify_begin
     # A rescuer HT_KEEP left up has the targets open.
@@ -3384,6 +3774,8 @@ phase_verify() {
         # (KDE Linux: the records are of its btrfs top level, judged with the
         # source's booted version's /etc layer as etc/: kdelinux_source.)
         local kdl=(); [[ ! -s $R/logs/source-kdelinux-versions.txt ]] || kdl=(--kdelinux "$(head -n 1 "$R/logs/source-kdelinux-versions.txt")")
+        # (GNOME OS: the ESP held to the source's bytes, the staged raw images left out: judge.py's GNOMEOS_SOURCE.)
+        ! gnomeos_is || kdl+=(--gnomeos)
         if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" "${kdl[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
@@ -3405,12 +3797,26 @@ phase_verify() {
     # A --guest-tpm guest's restored disk boots on a new machine's TPM (gvars).
     [[ -z $GTPM ]] || { rm -rf "$R/restored.tpm"; mkdir -m 700 "$R/restored.tpm"; }
     gvars restored; local dvfw=("${VFW[@]}")
+    # GNOME OS with GTPM: cell c, the same machine: the restored disk boots
+    # on a copy of the source's TPM (as its boots left it) and of its
+    # uefi-vars.fd (GNOME's enrolled db: with a fresh Microsoft-only store
+    # GNOME's shim is refused and PCR 7 moves).  A new machine is cell d's
+    # (gnomeos_cell_d, after these boots).
+    if [[ -n $GTPM && -n $GVFROM ]] && gnomeos_is; then
+        rm -rf "$R/restored-same.tpm" "$R/restored-same-vars.fd"
+        if cp -a "$R/source.tpm" "$R/restored-same.tpm" && chmod -R u+w "$R/restored-same.tpm" && cp "$GVFROM" "$R/restored-same-vars.fd" && chmod u+w "$R/restored-same-vars.fd"; then
+            dvfw=(--tpm "$R/restored-same.tpm" --uefi-vars "$R/restored-same-vars.fd")
+        else
+            bad "cell c: copy the source's TPM (R/source.tpm) and uefi-vars.fd for the restored boot: on a new machine's instead"
+        fi
+    fi
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
         snap_hold "$R"; vm_down "$gkey"; restored_journal
         bad "the restored disk boots by itself (no SSH; logs/restored-serial.log; $RJ_NOTE)"; return
     fi
     ok "the restored disk boots by itself, SSH with the guest's key"
+    ! gnomeos_is || gnomeos_cell_c
     # GRUB's environment block (grubenv's env_block=512+1, in btrfs's
     # reserved area, which mkfs.btrfs zeroes): load's format stage writes
     # it again.  GRUB says so on the console when it can't read it.
@@ -3468,6 +3874,7 @@ phase_verify() {
     # t2-only-end
     if ! th_offline; then   # (Tiny Hat's 32-bit image: dumped offline by tinyhat_verify)
     gput "$gkey" "$S/bko-holt" /root/bko-holt
+    ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"
     sshk "$gkey" '/root/bko-holt dump; rm -f /root/bko-holt' > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
     fi
@@ -3486,7 +3893,11 @@ phase_verify() {
     [[ ! -f $R/logs/source-zbm.tsv ]] || zbm_verify
     # And a KDE Linux source's other versions, by bootctl set-oneshot.
     [[ ! -f $R/logs/source-kdelinux-versions.txt ]] || kdelinux_verify
+    # And a GNOME OS source's other versions, by bootctl set-oneshot.
+    ! gnomeos_is || gnomeos_verify
     if [[ $VARIANT == bs2 ]]; then bs2_restored_down; else vm_down "$gkey"; fi
+    # A GNOME OS source with GTPM: cell d, the restored disk on a new machine.
+    gnomeos_cell_d
     # Each disk alone (the spec's --boot-each-disk): a source with an ESP on each disk, or asked for.
     local nb=$((n - ${#KEEP[@]}))   # (HT_POOLS's kept disks aren't booted alone)
     case ${HT_BOOT_EACH_DISK:-auto} in
@@ -3510,6 +3921,15 @@ phase_verify() {
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"
+    fi
+    # Raw GPT partitions (GNOME OS's /usr slots: GN3): each one's bytes the
+    # source's (the dumps' SHA-256 and size), an empty slot its GPT entry only.
+    if [[ -n $(python3 -I -c "$RAWPARTS_PY" "$jsrc" 2>/dev/null) ]]; then
+        if python3 "$HERE/judge.py" rawparts "$jsrc" "$R/dumps/dst.json" > "$R/logs/rawpartjudge.txt" 2>&1; then
+            ok "raw partitions: $(tail -n 1 "$R/logs/rawpartjudge.txt")"
+        else
+            bad "raw partitions: $(grep '^DIFF' "$R/logs/rawpartjudge.txt" | head -4 | tr '\n' ' ')(logs/rawpartjudge.txt)"
+        fi
     fi
     # ZFSBootMenu: its images, every BE, the pool's properties and the key settings.
     if [[ -f $R/logs/source-zbm.tsv ]]; then

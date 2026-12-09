@@ -82,6 +82,10 @@
 # /etc is its overlay's upper alone (the changes, with the whiteouts).
 # VM_MOUNT_GNOMEOS_USR=no leaves /usr out: the tree bko-holt dump backs up as
 # files (its /usr slots are raw partitions), which compare.py takes.
+# VM_MOUNT_GNOMEOS_ESP_OPTS: more mount options for the ESP (HoltTest1's
+# ht1.sh: the FAT time option load mounts it with, tz=UTC or time_offset=,
+# so its local times read here as load wrote them, whatever this host's
+# sys_tz; letters, digits and _=,.:- only).
 # vm-chroot puts /etc together.
 # Tiny Hat (docs/design/tinyhat.md: tinyhat64), found by its MBR disk id
 # 0x7417a700 and an XFS labelled TINYHAT as partition 2: there is no root
@@ -1312,7 +1316,7 @@ mount_kdelinux() {
 # Sets gnomeos_root, and gnomeos_usr to the version at /usr.
 gnomeos_root="" gnomeos_usr=""
 mount_gnomeos() {
-    local p n t found="" rootpart="" dev disk q esps=() slot v udev hdev hash name
+    local p n t found="" rootpart="" dev disk q esps=() slot v udev hdev hash name o=${VM_MOUNT_GNOMEOS_ESP_OPTS:-}
     for p in "${parts[@]}"; do
         n=$(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null || true)
         [[ $n == gnomeos_usr_* ]] && found=yes
@@ -1339,7 +1343,8 @@ mount_gnomeos() {
     [[ ${#esps[@]} -eq 1 ]] || { undo; die "GNOME OS: ${#esps[@]} ESPs on the root's disk ($disk), not one"; }
     mount_fs "$dev" "$mp" subvolid=5 || { undo; die "GNOME OS: could not mount $dev's top level"; }
     [[ -d $mp/boot ]] || { undo; die "GNOME OS: the root has no /boot to mount the ESP at"; }
-    mount_fs "${esps[0]}" "$mp/boot" "" || { undo; die "GNOME OS: could not mount the ESP (${esps[0]})"; }
+    [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "GNOME OS: VM_MOUNT_GNOMEOS_ESP_OPTS: not mount options: $o"; }
+    mount_fs "${esps[0]}" "$mp/boot" "$o" || { undo; die "GNOME OS: could not mount the ESP (${esps[0]}${o:+ with -o $o})"; }
     gnomeos_root=$dev
     [[ ${VM_MOUNT_GNOMEOS_USR:-yes} != no ]] || return 0
     slot=$(for q in "${parts[@]}"; do

@@ -2856,6 +2856,663 @@ eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /
         self.assertRegex(rep[1], rf"^FAIL kdelinux: the restored set-oneshot boot of {KDE_V1} isn't the source's: DIFF image_version")
 
 
+GN_V1, GN_V2 = "51.1", "51.1-66"
+GN_IMGS = [f".bko-holt/rawpart/bc000000-0000-4000-8000-00000000000{i}.img" for i in (3, 5, 7, 8)]
+
+
+def gnomeos_hash(v):
+    import hashlib
+    return hashlib.sha256(v.encode()).hexdigest()
+
+
+class FsGnomeOs(unittest.TestCase):
+    """judge.py fs over a GNOME OS restore (GN7, docs/design/gnome-os.md):
+    the root's btrfs top level with the ESP at boot/ and /usr not mounted.
+    The whole ESP must be the source's bytes (no boot stage rule excuses
+    it), the staged raw images and /.bko-holt may be missing, a UKI's boot
+    counter rename is allowed, and nothing else may differ."""
+
+    @staticmethod
+    def tree():
+        t = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/BOOT": meta("dir"), "boot/EFI/BOOT/BOOTX64.EFI": meta("file"),
+             "boot/EFI/org.gnome.os": meta("dir"), "boot/EFI/org.gnome.os/shimx64.efi": meta("file"),
+             "boot/EFI/org.gnome.os/mmx64.efi": meta("file"), "boot/EFI/systemd": meta("dir"),
+             "boot/EFI/systemd/systemd-bootx64.efi": meta("file"), "boot/EFI/Linux": meta("dir"),
+             f"boot/EFI/Linux/gnomeos_{GN_V1}.efi": meta("file"), f"boot/EFI/Linux/gnomeos_{GN_V2}.efi": meta("file", sha256="cd"),
+             "boot/loader": meta("dir"), "boot/loader/loader.conf": meta("file"), "boot/loader/random-seed": meta("file"),
+             "boot/loader/entries.srel": meta("file"), "boot/loader/keys": meta("dir"), "boot/loader/keys/auto": meta("dir"),
+             "boot/loader/keys/auto/db.auth": meta("file"), "boot/loader/credentials": meta("dir"),
+             "boot/loader/credentials/pcrlock.x.cred": meta("file"),
+             "etc": meta("dir"), "etc/machine-id": meta("file", mode=0o444), "etc/hostname": meta("file"),
+             "usr": meta("dir"), "var": meta("dir"), "var/log": meta("dir"), "home": meta("dir"), "home/u": meta("dir"),
+             "home/u/f": meta("file"), "swap": meta("dir"), "swap/default-swap": meta("file", mode=0o600),
+             ".bko-holt": meta("dir"), ".bko-holt/rawpart": meta("dir", mode=0o700)}
+        for p in GN_IMGS:
+            t[p] = meta("file", mode=0o600)
+        return t
+
+    @classmethod
+    def restored(cls, src=None):
+        a = copy.deepcopy(src or cls.tree())
+        for p in [p for p in a if p == ".bko-holt" or p.startswith(".bko-holt/")]:
+            del a[p]
+        a.update({"var/log/bko-holt": meta("dir"), "var/log/bko-holt/load.log": meta("file")})
+        a["var/log"] = dict(a["var/log"], mtime=5)
+        return a
+
+    def judge(self, before, after, extra=("--gnomeos",)):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t = os.path.join(tmp, "src-meta.json"), os.path.join(tmp, "dst-meta.json")
+            for path, d in ((s, before), (t, after)):
+                with open(path, "w") as f:
+                    json.dump(d, f)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "fs", FSMETA, s, t, *extra], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_restore_passes(self):
+        for extra in (("--gnomeos",), ()):
+            rc, out = self.judge(self.tree(), self.restored(), extra)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("GNOME OS kept: 21 paths of the ESP at boot/", out)
+            self.assertIn("4 staged raw images left out by load", out)
+
+    def test_the_esp_is_held_to_the_source(self):
+        """random-seed, a credential, the keys, a UKI, loader.conf: each is the
+        source's bytes and times (generic boot stage rules excuse none)."""
+        for p, change in (("boot/loader/random-seed", {"sha256": "ff"}), ("boot/loader/credentials/pcrlock.x.cred", {"sha256": "ff"}),
+                          ("boot/loader/keys/auto/db.auth", {"sha256": "ff"}), (f"boot/EFI/Linux/gnomeos_{GN_V1}.efi", {"sha256": "ff"}),
+                          ("boot/loader/loader.conf", {"mtime": 9}), ("boot/EFI/BOOT/BOOTX64.EFI", {"sha256": "ff"}),
+                          ("boot/EFI/systemd/systemd-bootx64.efi", {"sha256": "ff"}), ("boot/loader/entries.srel", {"mtime": 9}),
+                          ("boot/EFI/Linux", {"mtime": 9})):
+            a = self.restored()
+            a[p] = dict(a[p], **change)
+            rc, out = self.judge(self.tree(), a)
+            self.assertEqual(rc, 1, (p, out))
+            self.assertIn(p, out)
+        a = self.restored()
+        del a["boot/loader/credentials/pcrlock.x.cred"]
+        rc, out = self.judge(self.tree(), a)
+        self.assertEqual(rc, 1, out)
+
+    def test_nothing_else_extra_or_missing(self):
+        for change in ({"boot/EFI/Linux/gnomeos_52.efi": meta("file")}, {".bko-holt/x": meta("file")},
+                       {".bko-holt/rawpart/other.img": meta("file")}, {"home/u/new": meta("file")}):
+            a = self.restored()
+            a.update(change)
+            rc, out = self.judge(self.tree(), a)
+            self.assertEqual(rc, 1, (change, out))
+        for gone in ("etc/hostname", "home/u/f", "swap/default-swap"):
+            a = self.restored()
+            del a[gone]
+            rc, out = self.judge(self.tree(), a)
+            self.assertEqual(rc, 1, (gone, out))
+            self.assertIn(gone, out)
+
+    def test_the_counter_rename(self):
+        """A UKI that lost its boot counter (systemd-bless-boot) or gained one
+        is the same file: its bytes are still judged, and only then may the
+        UKIs' directory's times move."""
+        src = self.tree()
+        src[f"boot/EFI/Linux/gnomeos_{GN_V2}+3-0.efi"] = src.pop(f"boot/EFI/Linux/gnomeos_{GN_V2}.efi")
+        a = self.restored(self.tree())
+        a["boot/EFI/Linux"] = dict(a["boot/EFI/Linux"], mtime=9)
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"UKIs renamed by their boot counters: boot/EFI/Linux/gnomeos_{GN_V2}+3-0.efi\n", out)
+        a[f"boot/EFI/Linux/gnomeos_{GN_V2}.efi"] = dict(a[f"boot/EFI/Linux/gnomeos_{GN_V2}.efi"], sha256="ff")
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"boot/EFI/Linux/gnomeos_{GN_V2}.efi", out)
+
+    def test_the_source_must_have_what_is_judged(self):
+        src = self.tree()
+        for p in GN_IMGS:
+            del src[p]
+        rc, out = self.judge(src, self.restored(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(".bko-holt/rawpart/*.img", out)
+        src = self.tree()
+        del src["boot/EFI/systemd/systemd-bootx64.efi"]
+        rc, out = self.judge(src, self.restored(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("boot/EFI/systemd/systemd-bootx64.efi", out)
+
+    def test_gnomeos_wants_a_gnome_os_tree(self):
+        src = {p: e for p, e in self.tree().items() if "org.gnome.os" not in p and "gnomeos_" not in p}
+        rc, out = self.judge(src, src)
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("--gnomeos is for a GNOME OS tree", out)
+        rc, out = self.judge(src, src, ())
+        self.assertNotIn("GNOME OS kept", out)
+
+    def test_renamed_record(self):
+        j = FsKdeLinux.judge_mod()
+        self.assertEqual(j.gnomeos_path(f"boot/EFI/Linux/gnomeos_{GN_V2}+2-1.efi"), f"boot/EFI/Linux/gnomeos_{GN_V2}.efi")
+        self.assertEqual(j.gnomeos_path(f"boot/EFI/Linux/gnomeos_{GN_V1}+3.efi.extra.d/a.addon.efi"),
+                         f"boot/EFI/Linux/gnomeos_{GN_V1}.efi.extra.d/a.addon.efi")
+        self.assertEqual(j.gnomeos_path("boot/loader/addons/x+1.addon.efi"), "boot/loader/addons/x+1.addon.efi")
+        self.assertEqual(j.gnomeos_path(f"home/gnomeos_{GN_V1}+3.efi"), f"home/gnomeos_{GN_V1}+3.efi")
+        rec = {f"boot/EFI/Linux/gnomeos_{GN_V1}.efi": meta("file"), f"boot/EFI/Linux/gnomeos_{GN_V1}+3.efi": meta("file"),
+               f"boot/EFI/Linux/gnomeos_{GN_V2}+3.efi": meta("file", links=["home/a", f"boot/EFI/Linux/gnomeos_{GN_V2}+3.efi"]),
+               "home/a": meta("file", links=["home/a", f"boot/EFI/Linux/gnomeos_{GN_V2}+3.efi"])}
+        out = j.renamed_record(rec, j.gnomeos_path)
+        self.assertEqual(sorted(out), sorted([f"boot/EFI/Linux/gnomeos_{GN_V1}.efi", f"boot/EFI/Linux/gnomeos_{GN_V1}+3.efi",
+                                              f"boot/EFI/Linux/gnomeos_{GN_V2}.efi", "home/a"]))
+        self.assertEqual(out["home/a"]["links"], [f"boot/EFI/Linux/gnomeos_{GN_V2}.efi", "home/a"])
+
+
+class GnomeOsBoot(unittest.TestCase):
+    """ht1.sh's boots of a GNOME OS source and its restored disk (GN7 cells
+    a and b): judge.py's gnomeos-* forms pick the versions, make the
+    set-oneshot command (from `bootctl list`'s entry IDs when it has them),
+    and hold each boot (IMAGE_VERSION, /usr's slot and usrhash=, the entry,
+    the UKIs, /proc/cmdline) to the source's boot of that version; ht1.sh's
+    GNOMEOS_STATE, run over a fake system, prints what they read."""
+
+    CMDLINE = "rw console=ttyS0,115200n8 quiet"
+
+    @staticmethod
+    def uu(v):
+        h = gnomeos_hash(v)
+        f = lambda x: f"{x[:8]}-{x[8:12]}-{x[12:16]}-{x[16:20]}-{x[20:32]}"
+        return f(h[:32]), f(h[32:])
+
+    @classmethod
+    def state(cls, v=GN_V2, ukis=(f"gnomeos_{GN_V2}.efi", f"gnomeos_{GN_V1}.efi"), **kw):
+        a, b = cls.uu(v)
+        s = {"image_version": v, "usr": f"gnomeos_usr_{v}={a} gnomeos_usr_v_{v}={b}", "usrhash": gnomeos_hash(v),
+             "entry": f"gnomeos_{v}.efi", "ukis": " ".join(ukis), "cmdline": f"{cls.CMDLINE} usrhash={gnomeos_hash(v)}"}
+        s.update(kw)
+        return "".join(f"{k} {x}\n" for k, x in s.items() if x is not None)
+
+    run_judge = KdeLinuxBoot.run_judge
+
+    def test_others(self):
+        rc, out = self.run_judge("gnomeos-others", "@s", files={"s": self.state()})
+        self.assertEqual((rc, out), (0, f"{GN_V1}\n"))
+        rc, out = self.run_judge("gnomeos-others", "@s", files={"s": self.state(GN_V1)})
+        self.assertEqual((rc, out), (0, f"{GN_V2}\n"))
+        # Newest first (51.2 > 51.1-66 > 51.1), counters dropped, the booted left out.
+        rc, out = self.run_judge("gnomeos-others", "@s", files={"s": self.state(GN_V1, ukis=(f"gnomeos_{GN_V1}.efi", f"gnomeos_{GN_V2}+3-0.efi", "gnomeos_51.2.efi"))})
+        self.assertEqual((rc, out), (0, f"51.2\n{GN_V2}\n"))
+        rc, out = self.run_judge("gnomeos-others", "@s", files={"s": self.state(ukis=(f"gnomeos_{GN_V2}.efi",))})
+        self.assertEqual((rc, out), (0, ""))
+        for st, why in ((self.state("none"), "no IMAGE_VERSION"), (self.state(image_version=None), "no IMAGE_VERSION"),
+                        (self.state(ukis=(f"gnomeos_{GN_V1}.efi",)), f"the booted {GN_V2} has no UKI"),
+                        (self.state(ukis=(f"gnomeos_{GN_V2}.efi", "gnomeos_1;reboot.efi")), "a UKI that isn't")):
+            rc, out = self.run_judge("gnomeos-others", "@s", files={"s": st})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(why, out)
+
+    def test_oneshot(self):
+        rc, out = self.run_judge("gnomeos-oneshot", GN_V1)
+        self.assertEqual((rc, out), (0, f"bootctl set-oneshot gnomeos_{GN_V1}.efi\n"))
+        for bad in ("", f"{GN_V1}; reboot", "../x", "$(x)"):
+            rc, out = self.run_judge("gnomeos-oneshot", bad)
+            self.assertEqual(rc, 1, (bad, out))
+            self.assertIn("not a GNOME OS version", out)
+        # bootctl list's IDs: the first profile's, a counter kept as listed.
+        ents = [{"id": f"gnomeos_{GN_V2}.efi"}, {"id": f"gnomeos_{GN_V2}.efi@1"}, {"id": f"gnomeos_{GN_V1}+2-1.efi@1"},
+                {"id": f"gnomeos_{GN_V1}+2-1.efi"}, {"id": "auto-reboot-to-firmware-setup"}]
+        rc, out = self.run_judge("gnomeos-oneshot", GN_V1, "@l", files={"l": json.dumps(ents)})
+        self.assertEqual((rc, out), (0, f"bootctl set-oneshot gnomeos_{GN_V1}+2-1.efi\n"))
+        rc, out = self.run_judge("gnomeos-oneshot", GN_V1, "@l", files={"l": json.dumps([{"id": f"gnomeos_{GN_V1}.efi@0"}, {"id": f"gnomeos_{GN_V1}.efi@1"}])})
+        self.assertEqual((rc, out), (0, f"bootctl set-oneshot gnomeos_{GN_V1}.efi@0\n"))
+        for ents, why in (([{"id": f"gnomeos_{GN_V2}.efi"}], "no entry of"), ([{"id": f"gnomeos_{GN_V1}.efi;x"}], "no entry of"),
+                          ({"id": "x"}, "not bootctl list"), ("[", "judge.py gnomeos-oneshot")):
+            rc, out = self.run_judge("gnomeos-oneshot", GN_V1, "@l", files={"l": ents if isinstance(ents, str) else json.dumps(ents)})
+            self.assertEqual(rc, 1, (ents, out))
+            self.assertIn(why, out)
+
+    def test_boot(self):
+        for v in (GN_V2, GN_V1):
+            rc, out = self.run_judge("gnomeos-boot", "@s", "@d", v, files={"s": self.state(v), "d": self.state(v)})
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"0 differences; {v}", out)
+        a, b = self.uu(GN_V1)
+        cases = [({"image_version": GN_V1}, "image_version"), ({"usr": f"gnomeos_usr_{GN_V1}={a} gnomeos_usr_v_{GN_V1}={b}"}, "usr"),
+                 ({"usrhash": gnomeos_hash(GN_V1)}, "usrhash"), ({"entry": f"gnomeos_{GN_V1}.efi"}, "entry"),
+                 ({"ukis": f"gnomeos_{GN_V2}.efi"}, "ukis"), ({"cmdline": self.CMDLINE}, "cmdline"),
+                 ({"usr": None}, "usr: missing on the restored boot")]
+        for change, want in cases:
+            rc, out = self.run_judge("gnomeos-boot", "@s", "@d", GN_V2, files={"s": self.state(), "d": self.state(**change)})
+            self.assertEqual(rc, 1, (change, out))
+            self.assertRegex(out, r"(?m)^DIFF " + re.escape(want), change)
+
+    def test_boot_wrong_baseline(self):
+        s = self.state(GN_V2)
+        rc, out = self.run_judge("gnomeos-boot", "@s", "@d", GN_V1, files={"s": s, "d": s})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF the source's boot of {GN_V1} says IMAGE_VERSION {GN_V2}", out)
+        self.assertIn(f"not gnomeos_{GN_V1}.efi", out)
+        # /usr on the slot whose PARTUUIDs aren't its usrhash='s halves; no usrhash=.
+        a, b = self.uu(GN_V1)
+        for st, why in ((self.state(usr=f"gnomeos_usr_{GN_V2}={b} gnomeos_usr_v_{GN_V2}={a}"), "(its usrhash= halves)"),
+                        (self.state(usrhash=""), "has no usrhash= on its command line"),
+                        (self.state(usr=f"gnomeos_usr_{GN_V2}={self.uu(GN_V2)[0]}"), "(its usrhash= halves)")):
+            rc, out = self.run_judge("gnomeos-boot", "@s", "@d", GN_V2, files={"s": st, "d": st})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(why, out)
+        # The entry of a later profile or with a counter is still that version's UKI.
+        st = self.state(entry=f"gnomeos_{GN_V2}+2-1.efi@1")
+        rc, out = self.run_judge("gnomeos-boot", "@s", "@d", GN_V2, files={"s": st, "d": st})
+        self.assertEqual(rc, 0, out)
+
+    def test_baseline(self):
+        files = {"a": self.state(GN_V2), "b": self.state(GN_V1)}
+        rc, out = self.run_judge("gnomeos-baseline", f"{GN_V2}=@a", f"{GN_V1}=@b", files=files)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 problems; 2 boots", out)
+        for b, want in ((self.state(GN_V1, ukis=(f"gnomeos_{GN_V1}.efi",)), "the boots list different UKIs"),
+                        (self.state(GN_V2), f"the source's boot of {GN_V1} says IMAGE_VERSION {GN_V2}")):
+            rc, out = self.run_judge("gnomeos-baseline", f"{GN_V2}=@a", f"{GN_V1}=@b", files={"a": files["a"], "b": b})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(want, out)
+        # Two versions with one usrhash=: the same slot twice.
+        same = self.state(GN_V1, usrhash=gnomeos_hash(GN_V2))
+        rc, out = self.run_judge("gnomeos-baseline", f"{GN_V2}=@a", f"{GN_V1}=@b", files={"a": files["a"], "b": same})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"both booted usrhash={gnomeos_hash(GN_V2)}", out)
+
+    def test_state_snippet(self):
+        """ht1.sh's GNOMEOS_STATE over a fake system: /usr's dm device's
+        slaves by GPT name and PARTUUID, usrhash= off the command line,
+        LoaderEntrySelected (UTF-16), the UKIs without counters."""
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            m = re.search(r"^GNOMEOS_STATE='(.*?)'$", f.read(), re.S | re.M)
+        self.assertIsNotNone(m, "ht1.sh has no GNOMEOS_STATE")
+        a, b = self.uu(GN_V2)
+        with tempfile.TemporaryDirectory() as t:
+            for d in ("usr/lib", "sys/class/block/dm-0/slaves/vda4", "sys/class/block/dm-0/slaves/vda5", "sys/firmware/efi/efivars",
+                      "boot/EFI/Linux", "bin", "dev"):
+                os.makedirs(os.path.join(t, d))
+            for p in (f"boot/EFI/Linux/gnomeos_{GN_V1}.efi", f"boot/EFI/Linux/gnomeos_{GN_V2}+3-0.efi", "boot/EFI/Linux/other.efi", "dev/dm-0"):
+                open(os.path.join(t, p), "w").close()
+            with open(os.path.join(t, "usr/lib/os-release"), "w") as f:
+                f.write(f'ID=org.gnome.os\nIMAGE_VERSION="{GN_V2}"\n')
+            with open(os.path.join(t, "cmdline"), "w") as f:
+                f.write(f"{self.CMDLINE} usrhash={gnomeos_hash(GN_V2)}\n")
+            with open(os.path.join(t, "sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"), "wb") as f:
+                f.write(b"\x06\x00\x00\x00" + f"gnomeos_{GN_V2}.efi".encode("utf-16-le") + b"\x00\x00")
+            for name, body in (("findmnt", f'echo "{t}/dev/dm-0"'),
+                               ("lsblk", f'case $3 in */vda4) echo "gnomeos_usr_v_{GN_V2}  {b}" ;; */vda5) echo "gnomeos_usr_{GN_V2} {a}" ;; esac')):
+                with open(os.path.join(t, "bin", name), "w") as f:
+                    f.write("#!/bin/sh\n" + body + "\n")
+                os.chmod(os.path.join(t, "bin", name), 0o755)
+            script = m[1]
+            for x, y in (("/usr/lib/os-release", f"{t}/usr/lib/os-release"), ("/sys/", f"{t}/sys/"), ("/boot/", f"{t}/boot/"),
+                         ("/proc/cmdline", f"{t}/cmdline")):
+                script = script.replace(x, y)
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                               env=dict(os.environ, PATH=f"{t}/bin:" + os.environ["PATH"]))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, self.state(), r.stderr)
+            st = FsKdeLinux.judge_mod().gnomeos_state(r.stdout)
+            self.assertEqual(FsKdeLinux.judge_mod().gnomeos_others(st), [GN_V1])
+
+    # ht1.sh's GNOME OS functions, taken out of it, with a fake guest: sshk
+    # answers GNOMEOS_STATE with the state of the version booted, bootctl
+    # list (NOLIST: fails), a set-oneshot command, the Secure Boot state,
+    # the TPM record and the journal; vm_reboot boots the one-shot version
+    # (or, with IGNORE_ONESHOT, the default again); vm_down and vm_up the default.
+    FAKE = r'''
+set -uo pipefail
+R=$1 HERE=$2 gkey=key ckey="" fails=0 src=(src.qcow2) fw=() extra_src=() VFW=() GTPM=${GTPM:-}
+mkdir -p "$R/logs" "$R/tmp"
+say() { echo "$*" >> "$R/report.txt"; }; ok() { say "PASS $*"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }
+GNOMEOS_STATE=STATE GNOMEOS_SB=SB GNOMEOS_TPM=TPM
+sshk() { shift; echo "ssh $*" >> "$R/calls"
+    case $1 in
+        STATE) cat "$R/state-$(cat "$R/booted")" ;;
+        SB) printf 'SecureBoot %s\nSetupMode 0\n' "${SB:-0}" ;;
+        TPM) cat "$R/tpm-raw" ;;
+        "bootctl list --json=short") [[ -z ${NOLIST:-} ]] || return 1; echo '[{"id": "gnomeos_51.1-66.efi"}, {"id": "gnomeos_51.1.efi"}, {"id": "gnomeos_51.1.efi@1"}]' ;;
+        "bootctl set-oneshot "*) v=${1#bootctl set-oneshot gnomeos_}; echo "${v%.efi}" > "$R/next" ;;
+        journalctl*) echo "${JOURNAL:-}" ;;
+    esac; }
+vm_reboot() { echo reboot >> "$R/calls"; [[ -n ${IGNORE_ONESHOT:-} || ! -f $R/next ]] || mv "$R/next" "$R/booted"; }
+vm_down() { echo down >> "$R/calls"; }
+vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
+vm_wait() { :; }
+gvars() { VFW=(); }
+bootstate() { echo running; }
+eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+"$3"; echo "rc $? fails $fails" >> "$R/report.txt"
+'''
+
+    def fake(self, fn, states, default=GN_V2, source=None, **env):
+        """FN over the fake guest whose boots show STATES (version -> state);
+        SOURCE: the logs and files under R a run left.  The report's lines,
+        the calls made and the logs."""
+        with tempfile.TemporaryDirectory() as t:
+            r = os.path.join(t, "r")
+            os.makedirs(os.path.join(r, "logs"))
+            for v, s in states.items():
+                with open(os.path.join(r, f"state-{v}"), "w") as f:
+                    f.write(s)
+            for name in ("default", "booted"):
+                with open(os.path.join(r, name), "w") as f:
+                    f.write(default + "\n")
+            for name, text in (source or {}).items():
+                with open(os.path.join(r, name if name == "tpm-raw" else os.path.join("logs", name)), "w") as f:
+                    f.write(text)
+            p = subprocess.run(["bash", "-c", self.FAKE, "fake", r, HERE, fn], capture_output=True, text=True,
+                               env=dict(os.environ, **env))
+            self.assertEqual(p.stderr, "")
+            def rd(n):
+                if not os.path.exists(os.path.join(r, n)):
+                    return []
+                with open(os.path.join(r, n)) as f:
+                    return f.read().splitlines()
+            return rd("report.txt"), rd("calls"), {n: rd(os.path.join("logs", n)) for n in os.listdir(os.path.join(r, "logs"))}
+
+    def test_source_boots_each_version(self):
+        states = {GN_V2: self.state(GN_V2), GN_V1: self.state(GN_V1)}
+        rep, calls, logs = self.fake("gnomeos_source", states)
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertRegex(rep[0], rf"^PASS gnomeos: the source booted its default {GN_V2}, {GN_V1} by bootctl set-oneshot and {GN_V2} again.*\(SecureBoot 0 SetupMode 0\)$")
+        self.assertEqual(calls, ["ssh STATE", "ssh bootctl list --json=short", f"ssh bootctl set-oneshot gnomeos_{GN_V1}.efi", "reboot", "ssh STATE",
+                                 "down", "up", "ssh STATE", "ssh SB", "ssh mkdir -p /.bko-holt/rawpart"])
+        self.assertEqual(logs["source-gnomeos-versions.txt"], [GN_V2, GN_V1])
+        self.assertEqual(logs[f"source-gnomeos-{GN_V1}.txt"], self.state(GN_V1).splitlines())
+        # Without bootctl list: the file name.
+        rep, calls, _ = self.fake("gnomeos_source", states, NOLIST="1")
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertIn(f"ssh bootctl set-oneshot gnomeos_{GN_V1}.efi", calls)
+
+    def test_source_oneshot_ignored_fails(self):
+        states = {GN_V2: self.state(GN_V2), GN_V1: self.state(GN_V1)}
+        rep, calls, logs = self.fake("gnomeos_source", states, IGNORE_ONESHOT="1")
+        self.assertEqual(rep[-1], "rc 1 fails 1", rep)
+        self.assertRegex(rep[0], rf"^FAIL gnomeos: the source's boots: DIFF the source's boot of {GN_V1} says IMAGE_VERSION {GN_V2}")
+        self.assertNotIn("source-gnomeos-versions.txt", logs)
+        self.assertNotIn("ssh mkdir -p /.bko-holt/rawpart", calls)
+
+    def test_restored_boots_each_version(self):
+        src = {f"source-gnomeos-{GN_V2}.txt": self.state(GN_V2), f"source-gnomeos-{GN_V1}.txt": self.state(GN_V1),
+               "source-gnomeos-versions.txt": f"{GN_V2}\n{GN_V1}\n", f"source-gnomeos-{GN_V1}-bootstate.txt": "running\n"}
+        states = {GN_V2: self.state(GN_V2), GN_V1: self.state(GN_V1)}
+        rep, calls, logs = self.fake("gnomeos_verify", states, source=src)
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertRegex(rep[0], rf"^PASS gnomeos: the restored default boot of {GN_V2} is the source's")
+        self.assertRegex(rep[1], rf"^PASS gnomeos: the restored set-oneshot boot of {GN_V1} is the source's")
+        self.assertRegex(rep[2], rf"^PASS gnomeos: {GN_V1}'s boot state as the source's")
+        rep, _, _ = self.fake("gnomeos_verify", states, source=src, IGNORE_ONESHOT="1")
+        self.assertRegex(rep[1], rf"^FAIL gnomeos: the restored set-oneshot boot of {GN_V1} isn't the source's: DIFF image_version")
+
+    TPM_RAW = ("== luks\n" + json.dumps({"tokens": {"0": {"type": "systemd-recovery", "keyslots": ["0"]},
+                                                     "1": {"type": "systemd-tpm2", "keyslots": ["1"], "tpm2-blob": "c2VjcmV0",
+                                                           "tpm2-pcrs": [7], "tpm2_pubkey_pcrs": [11], "tpm2_pcrlock": True,
+                                                           "tpm2-pcr-bank": "sha256", "tpm2_srk": "x"}}}) +
+               "\n== enroll\nSLOT TYPE\n   0 recovery\n   1 tpm2\n== pcrlock-json\n" +
+               json.dumps({"pcrBank": "sha256", "pcrValues": [{"pcr": 0, "values": ["a"]}, {"pcr": 4, "values": ["b"]}, {"pcr": 5, "values": []}],
+                           "nvIndex": 25165824, "pinSealed": "secretblob"}) +
+               "\n\n== credentials\n" + "ab" * 32 + "  /boot/loader/credentials/pcrlock.ff.cred\n== predict\n(systemd-pcrlock predict --json=short: exit 1)\n")
+
+    def test_tpm_record_and_policy(self):
+        j = FsKdeLinux.judge_mod()
+        rec = j.gnomeos_tpm_record(self.TPM_RAW)
+        self.assertEqual(rec[0], "tokens systemd-recovery systemd-tpm2")
+        self.assertEqual(rec[1], 'tpm2-token {"keyslots": ["1"], "tpm2-pcr-bank": "sha256", "tpm2-pcrs": [7], "tpm2_pcrlock": true, "tpm2_pubkey_pcrs": [11], "type": "systemd-tpm2"}')
+        self.assertEqual(rec[2], "pcrlock-json-pcrs [0, 4, 5]")
+        self.assertRegex(rec[3], r"^pcrlock-json-sha256 [0-9a-f]{64}$")
+        self.assertEqual(rec[4], "credential pcrlock.ff.cred " + "ab" * 32)
+        self.assertTrue(rec[5].startswith("predict-pcrs not read"), rec)
+        self.assertNotIn("c2VjcmV0", "\n".join(rec))
+        self.assertNotIn("secretblob", "\n".join(rec))
+        self.assertEqual(j.gnomeos_policy("\n".join(rec)),
+                         "PCR 5 is in the policy: the token binds PCRs 7, a signed policy over 11, pcrlock true with pcrlock.json's PCRs 0 4 5; "
+                         "systemd-pcrlock predict: not read")
+        rec2 = j.gnomeos_tpm_record(self.TPM_RAW.replace('{"pcr": 5, "values": []}', '{"pcr": 7, "values": []}'))
+        self.assertIn("PCR 5 is not in the policy", j.gnomeos_policy("\n".join(rec2)))
+        # Without cryptsetup: the types from systemd-cryptenroll's list.
+        raw = re.sub(r"== luks\n.*?\n== enroll", "== luks\nsh: cryptsetup: not found\n== enroll", self.TPM_RAW, flags=re.S)
+        rec3 = j.gnomeos_tpm_record(raw)
+        self.assertEqual(rec3[0], "tokens systemd-recovery systemd-tpm2")
+        self.assertEqual(j.gnomeos_policy("\n".join(rec3)), "no systemd-tpm2 token recorded")
+        self.assertEqual(j.gnomeos_tpm_record("")[0], "tokens unread (no LUKS2 JSON from cryptsetup luksDump --dump-json-metadata, nor systemd-cryptenroll's list)")
+
+    def test_cell_c(self):
+        src = {"source-gnomeos-sb.txt": "SecureBoot 1\nSetupMode 0\n", "restored-serial.log": "boot\nlogin:\n", "tpm-raw": self.TPM_RAW,
+               "source-tpm-policy.txt": "tokens systemd-recovery systemd-tpm2\n"}
+        rep, calls, logs = self.fake("gnomeos_cell_c", {}, source=src, GTPM="tpm", SB="1", JOURNAL="Unlocked with TPM2 token")
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertRegex(rep[0], r"^PASS gnomeos: the restored disk's Secure Boot state is the source's \(SecureBoot 1 SetupMode 0\)")
+        self.assertRegex(rep[1], r"^PASS cell c: the restored disk unlocked unattended .*\(Unlocked with TPM2 token\)$")
+        self.assertRegex(rep[2], r"^note: gnomeos: restored's TPM policy: PCR 5 is in the policy")
+        self.assertEqual(rep[3], "PASS cell c: the kept LUKS2 header's tokens are the source's: systemd-recovery systemd-tpm2")
+        bad = dict(src, **{"restored-serial.log": "\x1b[0m\xf0\x9f\x94\x90 Please enter recovery key for disk root: (press TAB for no echo)\n",
+                           "source-tpm-policy.txt": "tokens systemd-tpm2\n"})
+        rep, _, _ = self.fake("gnomeos_cell_c", {}, source=bad, GTPM="tpm", SB="0")
+        self.assertEqual(rep[-1], "rc 0 fails 3", rep)
+        self.assertRegex(rep[0], r"^FAIL gnomeos: the restored disk's Secure Boot state")
+        self.assertRegex(rep[1], r"^FAIL cell c: the recovery key was asked for \(1 prompts")
+        self.assertRegex(rep[3], r"^FAIL cell c: the LUKS2 header's tokens: systemd-recovery systemd-tpm2 \(the source's: systemd-tpm2\)")
+        # gnomeos51 (no GTPM): the Secure Boot state alone.
+        rep, calls, _ = self.fake("gnomeos_cell_c", {}, source=src, SB="1")
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertEqual(calls, ["ssh SB"])
+
+    # gnomeos_cell_d over a fake guest: vm_up's console asks for the
+    # recovery key (NOPROMPT: doesn't), the Secure Boot state is SB/SM, the
+    # re-seal's commands exit FAILCMD's status when they match it, the TPM
+    # record after the re-seal has CRED_AFTER, and the reboot's console
+    # asks again with REPROMPT.
+    FAKE_D = r'''
+set -uo pipefail
+R=$1 HERE=$2 gkey=key ckey=/k gpass=$R/recovery-key fails=0 dst=(dst.qcow2) fw=(--uefi --memory 8192) extra_dst=() GTPM=tpm
+mkdir -p "$R/logs" "$R/tmp"; printf 'aaaa-bbbb\n' > "$gpass"; echo v > "$R/logs/source-gnomeos-versions.txt"
+say() { echo "$*" >> "$R/report.txt"; }; ok() { say "PASS $*"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }
+GNOMEOS_SB=SB GNOMEOS_TPM=TPM
+cp() { if [[ $1 == /usr/share/OVMF/OVMF_VARS_4M.fd ]]; then echo setup > "$2"; else command cp "$@"; fi; }
+sshk() { shift; echo "ssh $*" >> "$R/calls"
+    case $1 in
+        SB) printf 'SecureBoot %s\nSetupMode %s\n' "${SB:-1}" "${SM:-0}" ;;
+        TPM) if [[ -f $R/resealed ]]; then printf '== credentials\n%s  /boot/loader/credentials/%s\n' "$(printf 'cd%.0s' {1..32})" "${CRED_AFTER:-pcrlock.x.cred}"; else printf '== credentials\n%s  /boot/loader/credentials/pcrlock.x.cred\n' "$(printf 'ab%.0s' {1..32})"; fi ;;
+        "umask 077; cat > /run/bko-ht1-rk") cat > "$R/key-sent" ;;
+        *systemd-cryptenroll*) touch "$R/resealed"; [[ ${FAILCMD:-} != cryptenroll ]] || return 3 ;;
+        *make-policy*) [[ ${FAILCMD:-} != make-policy ]] || return 1 ;;
+        *remove-policy*) [[ ${FAILCMD:-} != remove-policy ]] || { echo "no policy"; return 1; } ;;
+        journalctl*) echo "TPM2 token unlocked" ;;
+    esac; }
+vm_up() { echo "up $*" >> "$R/calls"; [[ -n ${NOPROMPT:-} ]] || printf 'Please enter recovery key for disk root: \n' >> "$2"; printf 'login:\n' >> "$2"; }
+vm_wait() { :; }
+vm_reboot() { echo reboot >> "$R/calls"; [[ -z ${REPROMPT:-} ]] || printf 'Please enter recovery key for disk root: \n' >> "$R/logs/restored-d-serial.log"; }
+vm_down() { echo down >> "$R/calls"; }
+eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_cell_d() {/,/^}$/p' "$HERE/ht1.sh")"
+gnomeos_cell_d; echo "rc $? fails $fails" >> "$R/report.txt"
+'''
+
+    def fake_d(self, **env):
+        with tempfile.TemporaryDirectory() as t:
+            r = os.path.join(t, "r")
+            os.makedirs(r)
+            p = subprocess.run(["bash", "-c", self.FAKE_D, "fake", r, HERE], capture_output=True, text=True, env=dict(os.environ, **env))
+            self.assertEqual(p.stderr, "")
+            def rd(n):
+                if not os.path.exists(os.path.join(r, n)):
+                    return []
+                with open(os.path.join(r, n)) as f:
+                    return f.read().splitlines()
+            return rd("report.txt"), rd("calls"), rd("key-sent"), os.path.exists(os.path.join(r, "restored.tpm"))
+
+    def test_cell_d(self):
+        rep, calls, key, tpm = self.fake_d()
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        fails = [x for x in rep if x.startswith("FAIL")]
+        self.assertEqual(fails, [])
+        self.assertTrue(tpm)
+        self.assertRegex(calls[0], r"^up dst.qcow2 .*/restored-d-serial.log --snapshot --uefi --memory 8192 --tpm .*/restored.tpm --uefi-vars .*/restored-setup-vars.fd$")
+        self.assertEqual(key, ["aaaa-bbbb"])   # (no newline: read back as one line, and the file had none)
+        self.assertIn("ssh ls /boot/loader >/dev/null 2>&1; /usr/lib/systemd/systemd-pcrlock make-policy --location=770 --pcr=0+1+2+3+4+5+7+11+14+15", calls)
+        self.assertIn("ssh ls /boot/loader >/dev/null 2>&1; systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --unlock-key-file=/run/bko-ht1-rk /dev/disk/by-partlabel/root", calls)
+        self.assertLess(calls.index("ssh rm -f /run/bko-ht1-rk"), calls.index("reboot"))
+        self.assertEqual(calls[-1], "down")
+        self.assertTrue(any(x.startswith("PASS cell d: on a new TPM the recovery key was asked for") for x in rep), rep)
+        self.assertTrue(any(x.startswith("PASS cell d: Secure Boot on, out of setup mode") for x in rep), rep)
+        self.assertTrue(any(x.startswith("PASS cell d: after the re-seal the restored disk boots unattended") for x in rep), rep)
+        self.assertFalse(any("pcrlock credential is as before" in x for x in rep), rep)   # (its SHA-256 changed)
+        for env, want in (({"NOPROMPT": "1"}, "FAIL cell d: no recovery key prompt on a new TPM"),
+                          ({"SB": "0", "SM": "1"}, "FAIL cell d: SecureBoot 0, SetupMode 1, not 1 and 0"),
+                          ({"REPROMPT": "1"}, "FAIL cell d: the boot after the re-seal asked for the recovery key again (1 prompts"),
+                          ({"CRED_AFTER": "other.cred"}, "FAIL cell d: no pcrlock credential on the ESP's loader/credentials after the re-seal"),
+                          ({"FAILCMD": "cryptenroll"}, "FAIL cell d: the re-seal: systemd-cryptenroll"),
+                          ({"FAILCMD": "make-policy"}, "FAIL cell d: the re-seal: /usr/lib/systemd/systemd-pcrlock make-policy")):
+            rep, calls, _, _ = self.fake_d(**env)
+            self.assertTrue(any(x.startswith(want) for x in rep), (env, rep))
+            self.assertIn("ssh rm -f /run/bko-ht1-rk", calls)
+            self.assertEqual(calls[-1], "down", (env, calls))
+        rep, calls, _, _ = self.fake_d(FAILCMD="remove-policy")
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertTrue(any(x.startswith("note: cell d: /usr/lib/systemd/systemd-pcrlock remove-policy: exit 1") for x in rep), rep)
+        rep, calls, _, _ = self.fake_d(HT_GNOMEOS_D_NOSB="1", SB="0", SM="1")
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertIn("--no-secure-boot --tpm", calls[0])
+        self.assertTrue(any(x.startswith("PASS cell d: Secure Boot off (HT_GNOMEOS_D_NOSB=1; SetupMode 1)") for x in rep), rep)
+
+    def test_load_check(self):
+        for log, want in (("x\ngnomeos: 2 UKIs, each usrhash= a restored slot's root hash (slots A, B); the booted version 51.1-66's UKI is there\n",
+                           "PASS load's gnomeos-check passed: 2 UKIs"),
+                          ("gnomeos: 2 UKIs, each usrhash= ...\ngnomeos: 1 mismatches between the dump, the restored GPT and the restored ESP\n",
+                           "FAIL load's gnomeos-check: gnomeos: 1 mismatches"),
+                          ("nothing\n", "FAIL load's log has no gnomeos-check result")):
+            rep, _, _ = self.fake("gnomeos_load_check", {}, source={"rebuild-load.log": log})
+            self.assertTrue(rep[0].startswith(want), rep)
+
+
+class RawParts(unittest.TestCase):
+    """judge.py rawparts (GN3, GN7): the restored dump's raw GPT partitions
+    held to the source's, by PARTUUID: each one's SHA-256, size, image and
+    GPT entry; an empty slot its GPT entry only.  And ht1.sh's RAWPARTS_PY,
+    the list rawpart_stage holds bko-holt rawpart-stage's lines to."""
+
+    SRC = os.path.join(os.path.dirname(os.path.dirname(HERE)), "holt", "tests", "corpus", "gnomeos51-tpm", "src.json")
+
+    def dump(self):
+        with open(self.SRC) as f:
+            return json.load(f)
+
+    def run_judge(self, src, dst):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, d = os.path.join(tmp, "s.json"), os.path.join(tmp, "d.json")
+            for p, x in ((s, src), (d, dst)):
+                with open(p, "w") as f:
+                    json.dump(x, f)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "rawparts", s, d], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    @staticmethod
+    def part(d, label):
+        return next(p for disk in d["storage"]["disks"] for p in disk["partitions"] if p.get("partlabel") == label)
+
+    def test_same(self):
+        rc, out = self.run_judge(self.dump(), self.dump())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 differences; 4 raw partitions byte for byte the source's (SHA-256 and size)", out)
+        self.assertIn("0 empty slots", out)
+
+    def test_differs(self):
+        cases = [(lambda d: self.part(d, f"gnomeos_usr_{GN_V1}")["raw_partition"].update(sha256="0" * 64), "raw_partition.sha256"),
+                 (lambda d: self.part(d, f"gnomeos_usr_v_{GN_V2}")["raw_partition"].update(size_bytes=1), "raw_partition.size_bytes"),
+                 (lambda d: self.part(d, f"gnomeos_usr_{GN_V2}").update(partlabel="gnomeos_usr_x"), "its GPT name"),
+                 (lambda d: self.part(d, f"gnomeos_usr_{GN_V2}").update(uuid="bc000000-0000-4000-8000-0000000000ff"), "no raw partition of that PARTUUID"),
+                 (lambda d: self.part(d, f"gnomeos_usr_{GN_V2}").pop("raw_partition"), "no raw partition of that PARTUUID"),
+                 (lambda d: self.part(d, f"gnomeos_usr_{GN_V2}").update(type="0fc63daf-8483-4772-8e79-3d69d8477de4"), "its type")]
+        for change, want in cases:
+            d = self.dump()
+            change(d)
+            rc, out = self.run_judge(self.dump(), d)
+            self.assertEqual(rc, 1, (want, out))
+            self.assertRegex(out, r"(?m)^DIFF .*" + re.escape(want), want)
+
+    def test_empty_slot(self):
+        s = self.dump()
+        for label in (f"gnomeos_usr_{GN_V1}", f"gnomeos_usr_v_{GN_V1}"):
+            self.part(s, label)["raw_partition"].update(empty=True, image=None, sha256=None)
+        rc, out = self.run_judge(s, copy.deepcopy(s))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 raw partitions byte for byte", out)
+        self.assertIn(f"2 empty slots, their GPT entries only: gnomeos_usr_v_{GN_V1}, gnomeos_usr_{GN_V1}", out)
+        d = copy.deepcopy(s)
+        self.part(d, f"gnomeos_usr_{GN_V1}")["raw_partition"].update(empty=False, sha256="0" * 64)
+        rc, out = self.run_judge(s, d)
+        self.assertEqual(rc, 1, out)
+        bad = copy.deepcopy(s)
+        self.part(bad, f"gnomeos_usr_{GN_V1}")["raw_partition"].update(sha256="0" * 64)
+        rc, out = self.run_judge(bad, bad)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("an empty slot with an image or a SHA-256", out)
+
+    def test_no_raw_partition(self):
+        s = self.dump()
+        for disk in s["storage"]["disks"]:
+            for p in disk["partitions"]:
+                p.pop("raw_partition", None)
+        rc, out = self.run_judge(s, s)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF the source's dump has no raw partition", out)
+
+    def test_rawparts_py(self):
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            m = re.search(r"^RAWPARTS_PY='(.*?)'$", f.read(), re.S | re.M)
+        self.assertIsNotNone(m)
+        s = self.dump()
+        self.part(s, f"gnomeos_usr_{GN_V1}")["raw_partition"].update(empty=True, image=None, sha256=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "s.json")
+            with open(p, "w") as f:
+                json.dump(s, f)
+            r = subprocess.run([sys.executable, "-I", "-c", m[1], p], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = sorted(r.stdout.splitlines())
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("bc000000-0000-4000-8000-000000000003 288358400 4469d4bdeab5fee23a2dcf01c761f94ee6c098947edca7c2794e798b7ef8beb4", lines)
+
+    def test_gnomeos_env(self):
+        """ht1.sh's gnomeos_env: the ESP's FAT time option from the dump, as
+        load works it out; nothing for a dump that isn't GNOME OS."""
+        fake = r'''
+set -uo pipefail
+R=$1 fails=0
+say() { echo "$*" >> "$R/report.txt"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }
+eval "$(sed -n '/^gnomeos_env() {/,/^}$/p' "$2/ht1.sh")"
+gnomeos_env; echo "rc $? fails $fails usr ${VM_MOUNT_GNOMEOS_USR:-unset} opts ${VM_MOUNT_GNOMEOS_ESP_OPTS-unset}" >> "$R/report.txt"
+'''
+        def run(d):
+            with tempfile.TemporaryDirectory() as r:
+                os.makedirs(os.path.join(r, "dumps"))
+                os.makedirs(os.path.join(r, "logs"))
+                if d is not None:
+                    with open(os.path.join(r, "dumps", "src.json"), "w") as f:
+                        json.dump(d, f)
+                p = subprocess.run(["bash", "-c", fake, "fake", r, HERE], capture_output=True, text=True)
+                self.assertEqual(p.stderr, "")
+                with open(os.path.join(r, "report.txt")) as f:
+                    return f.read().splitlines()
+        rep = run(self.dump())
+        self.assertEqual(rep[-1], "rc 0 fails 0 usr no opts tz=UTC", rep)
+        self.assertIn("the ESP with -o tz=UTC", rep[0])
+        d = self.dump()
+        d["storage"]["sys_tz_minuteswest"] = -60
+        self.assertEqual(run(d)[-1], "rc 0 fails 0 usr no opts time_offset=60")
+        m = next(m for m in d["storage"]["mounts"] if m["target"] == "/boot")
+        m["super_options"] += ",tz=UTC"
+        self.assertEqual(run(d)[-1], "rc 0 fails 0 usr no opts tz=UTC")
+        del d["storage"]["sys_tz_minuteswest"]
+        m["super_options"] = "rw"
+        self.assertEqual(run(d)[-1], "rc 0 fails 0 usr no opts ")
+        d["storage"]["mounts"] = [x for x in d["storage"]["mounts"] if x["target"] != "/boot"]
+        rep = run(d)
+        self.assertEqual(rep[-1], "rc 1 fails 1 usr unset opts unset")
+        self.assertIn("(dumps/src.json): no vfat mount at /boot in the dump", rep[0])
+        other = self.dump()
+        for disk in other["storage"]["disks"]:
+            for p in disk["partitions"]:
+                p["partlabel"] = "x"
+        self.assertEqual(run(other), ["rc 0 fails 0 usr unset opts unset"])
+        self.assertEqual(run(None), ["rc 0 fails 0 usr unset opts unset"])
+
+
 SLACK_K = "5.15.193"
 SLACK_ESP = "boot/efi/EFI"
 

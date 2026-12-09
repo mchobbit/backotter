@@ -1597,7 +1597,12 @@ mount that refuses every mount).
     the disk" where `sizes[].grow` says it can (`--fit SRC=fill`, run as
     a second plan only when chosen); Review says "/ grows from X to Y, to
     fill the disk, as you chose" (open question 16: shown every time, as
-    drawn).
+    drawn).  Since RT10n's review fixes: where `grow.mount_stays` says
+    what is mounted keeps its size, each line names the partition and
+    says the mount stays; an MBR's reach (`grow.unused_bytes`) is never
+    "to fill the disk"; a shrink past 99 % (`fill`) is decided like any
+    other and passes `--fit SRC=fill`; and a bko-holt whose api lacks
+    `fit_per_disk` gets no size change at all (`App::fit_per_disk`).
   - A disk a little bigger: the offer has < Keep the old sizes > beside
     < Grow the system partition >, the focus on Keep (the mock's offer
     worded for growing had no way to take the disk as it is), and no <
@@ -1668,7 +1673,7 @@ mount that refuses every mount).
   - Review blocks (and says why) a target the plan writes that isn't
     among its candidates, and a plan with nothing to confirm.
   - No Advanced once a shrink or grow is agreed (bko-holt refuses
-    `--reformat` with `--fit-largest`; a fit agreed later drops the
+    `--reformat` with `--fit`; a fit agreed later drops the
     choice), nor on Go on.  So the mock's fullest Review (a shrink and
     XFS) can't happen: its golden has the shrink without XFS.
   - status's `next` must be a stage of `plan::STAGES`; status is read
@@ -1680,8 +1685,7 @@ mount that refuses every mount).
 - **Not built here:** Restore, Done and Failure (RT12's second part), so
   the dry run's walk through the commands too; the layout from the
   backup itself (needs the backup tool); the Snapshot line "this
-  backup's disk layout differs"; grow to fill (RT10n) and per-disk fit;
-  Resume after a reboot (RT10o's `open`); Failure's install without an
+  backup's disk layout differs"; Resume after a reboot (RT10o's `open`); Failure's install without an
   entry (`--removable --no-nvram` is in holt_args.rs, unused).
 
 ## What RT12 part 2 found

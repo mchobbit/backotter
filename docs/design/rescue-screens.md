@@ -1045,6 +1045,27 @@ Old disk 1 put on the CT1000P3PSSD8, 500 GB bigger.
 - When bko-holt can't grow the layout (`sizes[].grow.why`: a ZFS pool,
   another system's layout, an MBR entry's limit), the grow row isn't
   there and the body gives the reason in words.
+- Where only the partition grows and what is mounted keeps its size
+  (`sizes[].grow.mount_stays`: LVM, whose new extents stay free in the
+  volume group; a thin pool; a filesystem that didn't fill its
+  partition), every line names the partition, not the mount: the list
+  row "500 GB bigger: left free, or sda3 grows (you choose)", the body
+  "Or the largest partition (sda3) can grow to fill it:" then "The
+  system partition (/) keeps its size: bko-holt says ...", the row "Grow
+  sda3 to 965 GB, to fill the disk", and Review "sda3 grows from 465 GB
+  to 965 GB, to fill the disk, as you chose.  / keeps its size: the new
+  room is left inside sda3."  (holt-json.md's open question 37: whether
+  a later step grows the LV too.)  The little bigger offer is worded the
+  same way.
+- Where an MBR entry's reach stops the grow short of the disk's end
+  (`grow.unused_bytes`), the body says "can grow as far as an MBR
+  partition reaches, leaving N unused:", the row "Grow / to N, as far as
+  it reaches", and Review "as far as an MBR partition reaches"; never "to
+  fill the disk".
+- A stick whose bko-holt lacks `fit_per_disk` (no `--fit`) offers Keep
+  alone, the body saying "this stick's bko-holt can't change partition
+  sizes (it has no --fit).  A newer stick image can."; a little bigger
+  disk gets this screen too, under its own title.
 - A disk 10 % bigger or less gets the offer instead, worded for growing.
 - OK takes the choice and goes back to the overview, as Enter on the disk
   list does.  Esc and Back go to the disk's list with nothing changed.
@@ -1788,8 +1809,11 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   Beyond 10 % the decision screen below is shown instead, when the data
   fits with the margin.  When it doesn't fit, the disk can't be chosen,
   however small the shrink ("Too small for the data").  `--fit` takes up
-  to 99 % (`FIT_PCT_MAX`, `load/mod.rs`, since RT10n), so the data
-  decides.  When bko-holt can't fit the layout at all (fit's
+  to 99 % (`FIT_PCT_MAX`, `load/mod.rs`, since RT10n) and `--fit SRC=fill`
+  any shrink past it, so the data decides.  A stick whose bko-holt lacks
+  `fit_per_disk` changes no size: a smaller disk's row can't be taken,
+  and says "This stick's bko-holt can't change partition sizes (it has no
+  --fit) ...".  When bko-holt can't fit the layout at all (fit's
   notes give the reason, for the layouts it doesn't resize), there's no
   shrink button, and the text gives that reason in words.
 - `--fit SRC=PCT` fits that disk only, so no other disk grows with it
@@ -1846,10 +1870,14 @@ system partition would lose 38.7 %, more than the offer's 10 %, and the
   38.7 %, from 465 GB to 285 GB, as you chose".  Choose another disk,
   Back and Esc go to the disk's list.
 - A shrink of 51 to 99 % whose data fits gets this screen like any other
-  (since RT10n).  Only past 99 % (`beyond_limit`, a shrink the data would
-  allow but `--fit` can't take) does the row say "much smaller", and this
-  screen states the sizes and the space used, says the disk can't be
-  used, and has only the Choose another disk row.
+  (since RT10n), and so does one past 99 % whose data fits (since its
+  review fixes): bko-holt says `smaller` with `fill`, and Shrink passes
+  `--fit SRC=fill`.  Only an older bko-holt's `beyond_limit` (a shrink
+  the data would allow but its `--fit` couldn't take) still gets the
+  screen with the sizes and the space used, "This stick's bko-holt can't
+  shrink a partition this far, though the data would fit: this disk
+  can't be used here.  A newer stick image can.", and only the Choose
+  another disk row.
 
 ### A stage's command failed
 

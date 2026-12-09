@@ -519,7 +519,11 @@ Unchanged, plus one under `--json` only:
 
 - `features` names what this bko-holt has of the later steps, so a screen
   that needs `fit_per_disk` or `open_stage` can say "not on this stick"
-  instead of failing.  `no_commit` is whether `BKO_HOLT_NO_COMMIT` is in
+  instead of failing.  `fit_per_disk` (`--fit SRC=PCT|fill`, `fill` and
+  `grow` in the verdicts) is listed since the RT10n review fixes;
+  bko-rescue reads it and, without it, changes no size (a smaller disk
+  can't be taken, a bigger one keeps the old sizes, each screen saying
+  why).  `no_commit` is whether `BKO_HOLT_NO_COMMIT` is in
   force for this process.  An image build copies `features` into the
   stick's marker as `holt_features` (open question 21), so the backup
   tool can warn when a stick's bko-holt lacks `snapshot_layout` or
@@ -1642,7 +1646,7 @@ lists every one.
 | `not_blank` | target.rs `check_target` | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |
 | `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first (Try again offers it) |
-| `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage, or with `fill`) | `disk`, `target`, `partition`, `bytes`, `flag` (the flag that wrote it: from the record's `fit` line, else every form that gives that table, `--fit-largest 8 or --fit vda=8`) | the same fit as before, or `--erase` to start again |
+| `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage, or with `fill`) | `disk`, `target`, `partition`, `bytes`, `flag` (the flag that wrote it, always one flag a client can pass back: the record's `fit` line, else the least `--fit SRC=PCT` or `--fit SRC=fill` that gives that table; the text adds "or --fit-largest 8 on this disk" where that writes the same) | the same fit as before, or `--erase` to start again |
 | `erase_not_target` | target.rs `map_disks` | `target` | internal |
 | `duplicate_vg` | target.rs `map_disks` | `vg`, `dev`, `disks` | disconnect that disk, or the shell |
 | `target_bystander` | target.rs `map_disks`: `--map SRC=DST` with DST a disk `--exclude-disk` names or `--only-disk` doesn't (a bystander, never a target) | `disk`, `target`, `flag` (`--exclude-disk` or `--only-disk`) | another disk, or other flags |
@@ -1687,8 +1691,10 @@ lists every one.
 ### Notes
 
 `target_bigger` (`disk`, `target`, `bytes`), `fit_change` (with `fit`'s
-figures), `fit_grow_elsewhere` (a shrink's percentage growing another
-disk: the screens' extra line), `pool_renamed` (`pool`, `as`),
+figures; also a `--fit SRC=...` whose SRC has no target here, `disk`:
+nothing is fitted for it), `fit_grow_elsewhere` (reserved: no bko-holt
+writes it, as since RT10n each disk has its own `--fit` and a shrink
+never grows another disk), `pool_renamed` (`pool`, `as`),
 `partition_runs` (`--erase` and no record: the disk is let go of and
 wiped), `release` (what holds a target is stopped first), `source_empty`
 (`disk`), `luks_pbkdf`, `reformat` (`mount`, `from`, `to`), `token`
@@ -1744,7 +1750,8 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 
 | Field | Meaning |
 |---|---|
-| `verdict` | `same`; `smaller_slack` (only unused space is lost: `--fit-largest 1` suffices, no partition changes); `smaller` (the largest partition shrinks, data fits); `bigger` (the extra stays free without a flag); `data_wont_fit`; `cant_resize` (fit can't change this layout: `reason` and `why` say, from `fit_refused`'s); `beyond_limit` (fits by the data, but the shrink is over 99 %, what `--fit` takes: `FIT_PCT_MAX`.  Since RT10n a shrink over 50 % is `smaller`, with `fit_pct` 51 to 99) |
+| `verdict` | `same`; `smaller_slack` (only unused space is lost: `--fit-largest 1` suffices, no partition changes); `smaller` (the largest partition shrinks, data fits); `bigger` (the extra stays free without a flag); `data_wont_fit`; `cant_resize` (fit can't change this layout: `reason` and `why` say, from `fit_refused`'s).  Since RT10n a shrink over 50 % is `smaller`, with `fit_pct` 51 to 99; since its review fixes a shrink past 99 % whose data fits is `smaller` too, with `fit_pct` null and `fill` true (the data decides).  `beyond_limit` (the data fits, the shrink is past what `--fit` takes) is no longer written; a client still reads it from an older bko-holt |
+| `fill` | true for a smaller disk only `--fit SRC=fill` takes (past 99 %, the data fitting; `fit_pct` null), else false |
 | `fit_pct` | the smallest whole percentage `--fit-largest` (or `--fit SRC=PCT`) that makes the fit succeed, for a smaller disk; for a bigger one, the percentage that would use the whole extra; null where none does |
 | `change_pct` | how much the largest partition changes, as a percentage of its size (one decimal): the figure the screens show ("/ by 4.3 %") and compare with 10 % |
 | `partition`, `mount` | the largest partition and what's mounted on it (or on the file system inside it) |
@@ -1753,10 +1760,10 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 | `margin_bytes` | the room fit wants beside the data (today max(1 GiB, 5 % of the space used): `SPARE_BYTES`, `SPARE_PCT`) |
 | `needed_bytes` | the least size fit lets the file system shrink to, in fit's own terms: fit passes a shrink when its `free` (the mount's statvfs size less used, else the superblock's free blocks) is at least the shrink plus the margin, and the shrink is taken from the file system's own size, so this is that size less `free`, plus `margin_bytes`.  statvfs's size leaves out the file system's metadata, so it comes out a little above `used_bytes` + `margin_bytes`; it is the figure that decides |
 | `most_bytes` | the most the file system could get on this disk: the disk less the other partitions as they are, rounded down to fit's MiB, less what its container takes (LUKS header, LVM metadata) |
-| `data_fits` | fit's own data test (the `data_fits` fit::one calls) on the shrink this disk needs, whatever the percentage: so `beyond_limit` has it true and `data_wont_fit` false.  Null when fit has no usage (`reason` `no_usage`).  A unit test holds it equal to `needed_bytes <= most_bytes` over the corpus |
+| `data_fits` | fit's own data test (the `data_fits` fit::one calls) on the shrink this disk needs, whatever the percentage: so `smaller` with `fill` has it true and `data_wont_fit` false.  Null when fit has no usage (`reason` `no_usage`).  A unit test holds it equal to `needed_bytes <= most_bytes` over the corpus |
 | `reason` | for `cant_resize` and `data_wont_fit`, `fit_refused`'s reason code (or `data`), else null |
-| `grow` | for a bigger disk, `{"possible", "to_bytes", "why"}`: `possible` true and `to_bytes` the largest partition's size with `--fit SRC=fill` (J16), or `possible` false and `why`, fit's sentence (ZFS, another family, an MBR entry's reach, no room past a whole MiB).  Null for any other disk (built RT10n) |
-| `why` | a sentence, bko-holt's, for `cant_resize`, `data_wont_fit` and `beyond_limit` |
+| `grow` | for a bigger disk, `{"possible", "to_bytes", "why", "mount_stays", "unused_bytes"}`: `possible` true and `to_bytes` the largest partition's size with `--fit SRC=fill` (J16), or `possible` false and `why`, fit's sentence (ZFS, another family, a partition at an MBR entry's limit, no room past a whole MiB).  Null for any other disk (built RT10n).  `mount_stays` (since its review fixes): fit's sentence where what is mounted on the largest keeps its size and only the partition grows (an LVM physical volume: the new extents stay free in the volume group; a thin pool, which takes them; a filesystem that didn't fill its partition), else null; so a screen names the partition, not `mount`, as what grows.  `unused_bytes`: what fill still leaves unused past the last partition (an MBR entry's reach), 0 where the largest takes the whole disk |
+| `why` | a sentence, bko-holt's, for `cant_resize`, `data_wont_fit` (and an older bko-holt's `beyond_limit`) |
 
 - Worked out by calling `fit::one` (private today: made `pub(crate)`)
   for the single pair at increasing percentages, 1 to `FIT_PCT_MAX` (99,
@@ -2125,8 +2132,8 @@ once.
 | One disk | per pair: a little smaller or bigger, much smaller, too small, much bigger | `candidates[].sizes` | RT10d |
 | Too small for the data | used, needed, most | `sizes`' figures; `data_wont_fit` | RT10d |
 | Where the space used comes from | mount sizes on every platform, pool figures | dump mounts, `imported_pools[]` `allocated`; `sizes[].used_bytes` | RT10m (built) |
-| A much bigger disk: grow | grow to fill | `--fit SRC=fill`, `sizes[].grow` | RT10n |
-| With a fix: a little smaller | the new sizes, another disk growing too | second plan's `fit`, note `fit_grow_elsewhere`; per disk with `--fit` | RT10d, RT10n |
+| A much bigger disk: grow | grow to fill, what keeps its size, how far an MBR reaches | `--fit SRC=fill`, `sizes[].grow` (`mount_stays`, `unused_bytes`) | RT10n (built) |
+| With a fix: a little smaller | the new sizes, no other disk changing | second plan's `fit`; per disk with `--fit` | RT10d, RT10n (built) |
 | 6. Passphrases | groups, shared names, kept header, temporary keys, limits | plan `keys`, `tokens`; `key_needed` | RT10c |
 | The keyboard at start-up | the boot prompt's layout, per passphrase | dump `keyboard.prompts`, else `keyboard.boot_prompt` | RT10l; open question 34 |
 | 7. Resume offer | whether Go on is safe and why not, what's open, the copy marks | status `resume`, `targets`, `temporary_keys`, `open`, `marks`; the `open` stage | RT10e, RT10o |
@@ -2341,7 +2348,7 @@ need; `compact()` gives one line per event.
 | RT10k | `stick --json` (D11) | stick.rs, main.rs | fake config partitions; one image boot-test | 1 d | RT10a; the TOML question |
 | RT10l | dump `keyboard` and `time`, every platform; judge.py's `IGNORED` (built aa54ac78, review fixes d7bffdb1: "What RT10l built", "What the review of RT10l changed") | report.rs, other/*.rs, judge.py | fixtures per platform; HoltTest1 on one guest per family | 1.5 d | after OtterGrind1's freeze |
 | RT10m | mount sizes on the BSDs, illumos, Haiku; pool figures; judge.py's `IGNORED` for them (built e1e32776, review fixes 2d497576: "What RT10m built") | other/*.rs, report.rs, judge.py | fixtures; guests | 0.75 d | as RT10l |
-| RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section (built ef6b1f6d: "What RT10n built") | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
+| RT10n | `--fit SRC=PCT\|fill`, up to 99, data deciding; `fit::wrote` and the record for them; `sizes[].grow`; layload.md's fit section (built ef6b1f6d: "What RT10n built"; review fixes RT10N_FIX) | fit.rs, target.rs, mod.rs, layload.md | fit's tests, `fitted_already` at 51-99 % and fill; HoltTest1 `HT_VARIANT=bigger` with fill | 1.75 d | RT10d; J16 |
 | RT10o | the `open` stage: new opening builders for md, LVM, ZFS, GELI, softraid, each with its read-back (built 2ed75ba4: "What RT10o built") | commands.rs, other/*.rs, status.rs | unit tests; a resume after a reboot in a guest per family | 2.5 d | RT10e; J14 |
 | RT10p | `recovery-words OUT --json` (J21) | recovery.rs, recoverycmd.rs, main.rs | unit tests on recovery.rs's vectors; NO_COMMIT | 0.5 d | RT10a; J21; needed by RT11's Repository screen |
 | | *All of RT10 ≈ 16 d* | | | | |
@@ -5612,6 +5619,62 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
   `keyboard` and `time` sections the debug setup's older dump lacks.
   Not run: HoltTest2, Haiku and +img, the other guests.
 
+#### RT10n's review fixes
+
+Built 2026-12-07 (RT10N_FIX).
+
+- **What grows is named** (the review's important finding): fit records
+  why what is mounted keeps its size where only the partition grows
+  (`DiskFit.stays`: an LVM physical volume, whose new extents stay free; a
+  thin pool; a filesystem that didn't fill its partition), and the verdict
+  gives it as `grow.mount_stays`.  bko-rescue then names the partition,
+  not `/`, in the list row, the much bigger screen ("Or the largest
+  partition (sda3) can grow ...", then "The system partition (/) keeps
+  its size: bko-holt says ..."), the little bigger offer and Review
+  ("sda3 grows from X to Y, to fill the disk, as you chose.  / keeps its
+  size: the new room is left inside sda3.").  Whether a later step should
+  grow the root LV or filesystem too is open question 37.
+- **A shrink past 99 %:** the verdict tries `--fit SRC=fill` once no
+  percentage reaches it; where the data fits it is `smaller` with `fill`
+  true and `fit_pct` null, so bko-rescue's decision screen offers the
+  shrink and passes `--fit SRC=fill`.  `beyond_limit` is no longer
+  written; bko-rescue still reads an older bko-holt's (another disk only,
+  "This stick's bko-holt can't shrink a partition this far").
+- **`fit_per_disk`** is in the api document's `features`, and bko-rescue
+  reads it (`Api.fit_per_disk`).  Without it no size changes and no
+  `--fit` is ever passed: a smaller disk's row is refused with why, a
+  bigger one offers Keep alone, saying the stick's bko-holt has no
+  `--fit`.  The image marker's `holt_features` follows FEATURES.
+- **An MBR's reach:** `grow.unused_bytes` is what fill leaves unused; the
+  screens then say "as far as an MBR partition reaches, leaving N unused"
+  and "Grow / to N, as far as it reaches", never "to fill the disk".
+- **`fitted_other_pct.flag`** is always one flag (`--fit vda=8`); the text
+  adds ", or --fit-largest 8 on this disk".
+- **Smaller:** `--fit SRC=...` for a disk with no target here gets a
+  `fit_change` note (nothing is fitted for it); the read-back and KDE
+  Linux texts name the flag given (`Options::fit_flags`).
+- **Tests:** fit's `a_shrink_past_every_percentage_is_fills`,
+  `the_grow_says_what_an_mbr_leaves_unused`, `mount_stays` in the LVM
+  and slack-filesystem growth tests; mod.rs's `fit_per_disk_arguments`
+  (1, 99 %, fill; 0, 100, `fill%`, no `=`, empty, twice); target.rs's
+  `fit_for_a_disk_not_restored`; commands' `reformat_refuses_either_fit`;
+  status.rs's single `flag`.  bko-rescue's
+  `a_grow_that_leaves_the_mount_its_size_names_the_partition`,
+  `the_size_branches_past_the_usual` (a Grow refused by its second plan,
+  `grow.possible` false, a fill shrink, an older `beyond_limit`),
+  `a_bko_holt_without_fit_keeps_the_sizes`, the strings'
+  `a_grow_says_how_far_and_what_stays`.  Fixtures: app-lovelace-stays,
+  app-lovelace-edge, `fit_per_disk` in the app-lovelace* api documents;
+  holt_schema.py checks `fill`, `grow`'s new fields and `fit[]`'s `pct`
+  and `flag`.  The corpus plan.json goldens gain `"fill": false` (blessed
+  on Chopin); the stick goldens gain `fit_per_disk`.  No SteamOS layout is
+  in the tests, so its `--fit` refusal (one table row beside
+  `--fit-largest`'s) has no test of its own.
+- **Waits for a release round,** as before: holt-bin and rescue-bin go
+  out together, then the images.  A later round may add `fit_per_disk` to
+  stick/marker.py's `REQUIRED_FEATURES`; it isn't added now, as it would
+  stop every image build until holt-bin is refreshed.
+
 ## Decisions
 
 - **J1. How bko-rescue finds bko-holt's protocol.**  `bko-holt --version
@@ -6242,6 +6305,22 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     rescue/src/app/disks.rs and strings.rs, with rescue-screens.md's text
     and app-test.py's screens: about 0.25 d.  Or leave the screens as
     they are: the figure stays for the plan's readers only.
+37. **Growing what is inside the largest partition** (from the review of
+    RT10n, 2026-12-07; open).  `--fit SRC=fill` grows the largest
+    partition.  A filesystem that filled it grows with it.  But where the
+    partition holds LVM, the new extents stay free in the volume group
+    (no LV grows); a thin pool takes them, its thin volumes keeping their
+    sizes; and a filesystem that didn't fill its partition keeps its size.
+    So on most LVM machines (Fedora, Mint, Pop, Kali, Rocky) "grow to
+    fill" leaves / as it was.  Since the review fixes the screens say so
+    (`grow.mount_stays`), so nothing is claimed that doesn't happen.
+    *Recommended:* keep it so in version 1: restore fidelity first, the
+    LVs as the backup had them, the free extents there for `lvextend`
+    later.  Or a later step: fill also grows one LV (the root's, or the
+    largest) into the new extents and its filesystem with it, a choice on
+    the much bigger screen: fit's sums for the LV and its filesystem, the
+    plan and status checks, HoltTest1 `bigger`+fill on an LVM guest; about
+    1 d.
 
 38. **Open's commands in the plan** (from RT10o's build, 2026-12-07;
     open).  `--only open`'s commands are in no plan: not the text plan,

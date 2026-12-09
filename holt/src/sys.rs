@@ -401,6 +401,8 @@ pub struct Sys {
     keyboard_desktop: bool,
     /// `tree_handle`'s answers for a --sysroot or a test, by path.
     handles: HashMap<String, crate::ovlorigin::Handle>,
+    /// `overlay_upper`'s xattrs for a test, by path and name.
+    xattrs: HashMap<String, Vec<(String, Vec<u8>)>>,
 }
 
 impl Sys {
@@ -414,6 +416,7 @@ impl Sys {
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),
+            xattrs: HashMap::new(),
         }
     }
 
@@ -474,6 +477,106 @@ impl Sys {
             return None;
         }
         crate::ovlorigin::handle_beneath(Path::new(base), rel).ok()
+    }
+
+    /// As though the file at ABS had the xattr NAME, V (tests: a test
+    /// can't set trusted.*).
+    pub fn with_xattr(mut self, abs: &str, name: &str, v: &[u8]) -> Self {
+        self.xattrs
+            .entry(abs.to_string())
+            .or_default()
+            .push((name.to_string(), v.to_vec()));
+        self
+    }
+
+    /// The entries below the overlay upper directory UPPER that carry a
+    /// `trusted.overlay.origin`, with their lower paths
+    /// (`crate::ovlorigin::read_upper`; under a --sysroot, UPPER there).
+    /// None unprivileged (trusted.* can't be read) or where UPPER isn't a
+    /// directory; a test reads `with_xattr`'s, when it gave some.  The
+    /// walk's errors are a warning.
+    pub fn overlay_upper(&self, upper: &str) -> Option<Vec<crate::ovlorigin::Entry>> {
+        let path = if self.root == Path::new("/") {
+            PathBuf::from(upper)
+        } else {
+            self.root.join(upper.trim_start_matches('/'))
+        };
+        let (es, errs) = if self.root != Path::new("/") && !self.xattrs.is_empty() {
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+            let get = |p: &Path, n: &std::ffi::CStr| -> std::io::Result<Option<Vec<u8>>> {
+                let abs = format!("/{}", p.strip_prefix(&self.root).unwrap_or(p).display());
+                let n = n.to_string_lossy();
+                Ok(self
+                    .xattrs
+                    .get(&abs)
+                    .and_then(|v| v.iter().find(|(k, _)| *k == n))
+                    .map(|(_, v)| v.clone()))
+            };
+            crate::ovlorigin::upper_entries_with(&path, &get)
+        } else if self.privileged {
+            crate::ovlorigin::read_upper(&path).ok()?
+        } else {
+            return None;
+        };
+        if let Some(first) = errs.first() {
+            self.warn(format!(
+                "{} entries below {upper} couldn't be read for their trusted.overlay.origin (first: {first}): load leaves those as they are",
+                errs.len()
+            ));
+        }
+        Some(es)
+    }
+
+    /// Of ENTRIES (`overlay_upper`), those whose origin is the handle of
+    /// the lower file at their lower path below REL in the filesystem
+    /// mounted at BASE, as that filesystem alone has it
+    /// (`crate::ovlorigin::pair_lower`; UUID: its partition's), with the
+    /// number left unpaired.  None where the handles can't be read, as
+    /// `tree_handle`; a test pairs with `with_handle`'s (by the lower
+    /// file's path), when it gave some.
+    pub fn overlay_pair(
+        &self,
+        entries: &[crate::ovlorigin::Entry],
+        base: &str,
+        rel: &str,
+        uuid: Option<[u8; 16]>,
+    ) -> Option<(Vec<crate::ovlorigin::Paired>, usize)> {
+        let dir = format!("{}/{rel}", base.trim_end_matches('/'));
+        let (p, n, errs) = if self.root == Path::new("/") {
+            if !self.privileged {
+                return None;
+            }
+            crate::ovlorigin::pair_lower(entries, Path::new(base), rel, uuid).ok()?
+        } else if !self.handles.is_empty() {
+            let look = |lp: &Path| -> std::io::Result<crate::ovlorigin::Found> {
+                let abs = format!("{dir}/{}", lp.display());
+                let Some(h) = self.handles.get(&abs) else {
+                    return Ok(None);
+                };
+                let md = std::fs::symlink_metadata(self.root.join(abs.trim_start_matches('/')))?;
+                Ok(Some((
+                    h.clone(),
+                    crate::ovlorigin::Kind::of(md.file_type()),
+                    (0, 0),
+                )))
+            };
+            crate::ovlorigin::pair(entries, &look, &uuid.into_iter().collect::<Vec<_>>())
+        } else {
+            let joined = self.root.join(base.trim_start_matches('/'));
+            if !self.privileged || !mounted_at(&joined) {
+                return None;
+            }
+            crate::ovlorigin::pair_lower(entries, &joined, rel, uuid).ok()?
+        };
+        if let Some(first) = errs.first() {
+            self.warn(format!(
+                "{} lower files below {dir} couldn't be looked up to pair the /etc upper's copied-up entries (first: {first}): load leaves those as they are",
+                errs.len()
+            ));
+        }
+        Some((p, n))
     }
 
     /// Whether the users' desktop layouts are read (--keyboard-desktop).

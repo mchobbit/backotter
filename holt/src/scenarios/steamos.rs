@@ -503,8 +503,27 @@ fn steamos_dump_with(st: Steam, r: FakeRunner) -> (Value, Vec<String>) {
 
 /// `steamos_dump_with`, the file handles `Sys::tree_handle` finds being
 /// HANDLES (path, `TYPE:HEX`).
-fn steamos_dump_handles(st: Steam, r: FakeRunner, handles: &[(&str, &str)]) -> (Value, Vec<String>) {
+fn steamos_dump_handles(
+    st: Steam,
+    r: FakeRunner,
+    handles: &[(&str, &str)],
+) -> (Value, Vec<String>) {
+    steamos_dump_fakes(st, r, handles, &[], &[])
+}
+
+/// `steamos_dump_handles`, with FILES more in the tree (path, contents) and
+/// the xattrs `Sys::overlay_upper` finds being XATTRS (path, name, value).
+fn steamos_dump_fakes(
+    st: Steam,
+    r: FakeRunner,
+    handles: &[(&str, &str)],
+    files: &[(&str, &str)],
+    xattrs: &[(&str, &str, &[u8])],
+) -> (Value, Vec<String>) {
     let t = steamos_tree(st);
+    for (p, c) in files {
+        t.file(p, c);
+    }
     let o = 1 - st.booted();
     let mut sys = Sys::new(
         t.root(),
@@ -517,6 +536,9 @@ fn steamos_dump_handles(st: Steam, r: FakeRunner, handles: &[(&str, &str)]) -> (
     );
     for (p, h) in handles {
         sys = sys.with_handle(p, crate::ovlorigin::Handle::parse_text(h).unwrap());
+    }
+    for (p, n, v) in xattrs {
+        sys = sys.with_xattr(p, n, v);
     }
     let os = crate::osrel::read(&sys);
     crate::osrel::check_supported(os.as_ref()).unwrap();
@@ -1441,6 +1463,138 @@ fn steamos_etc_handles() {
             assert_eq!(a[n - 2], format!("{var}/lib/overlays/etc/upper"));
             assert_eq!(a[n - 1], format!("{root}/etc"));
         }
+    }
+}
+
+/// The copied-up entries in each slot's /etc upper whose origins name
+/// their own lower files: dump pairs them (`etc_origins`), and load's
+/// ovl-origin gets them on its standard input.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn steamos_etc_origins() {
+    use crate::load::Stage;
+    const HA: &str = "77:0701000000000000050000000000000009000000";
+    const HB: &str = "77:0501000000000000050000000000000009000000";
+    const HOST: &str = "0901000000000000050000000000000009000000";
+    const MID: &str = "0a01000000000000050000000000000009000000";
+    let st = Steam::default();
+    let (slf, o) = (st.booted(), 1 - st.booted());
+    let fb = |slot: usize, fid: &str| {
+        let fsid = crate::ovlorigin::uuid_bytes(st.fsid(slot)).unwrap();
+        crate::ovlorigin::unhex(&format!("00fb29004d{}{fid}", crate::bytes::hex(&fsid))).unwrap()
+    };
+    let h = [HA, HB];
+    let (host, mid, stray) = (fb(slf, HOST), fb(o, MID), fb(slf, MID));
+    let upper_o = format!("{MNT}var-{}/lib/overlays/etc/upper", SLOT[o]);
+    let rootfs_o = format!("{MNT}rootfs-{}", SLOT[o]);
+    let (mnt_etc, mnt_mid) = (
+        format!("{rootfs_o}/etc"),
+        format!("{rootfs_o}/etc/machine-id"),
+    );
+    let (up_mid, up_ssh) = (format!("{upper_o}/machine-id"), format!("{upper_o}/ssh"));
+    let (host_h, mid_h) = (format!("77:{HOST}"), format!("77:{MID}"));
+    let (v, w) = steamos_dump_fakes(
+        st,
+        steamos_runner(st),
+        &[
+            ("/etc", h[slf]),
+            (mnt_etc.as_str(), h[o]),
+            ("/etc/hostname", host_h.as_str()),
+            (mnt_mid.as_str(), mid_h.as_str()),
+        ],
+        &[
+            ("/etc/hostname", "steamdeck\n"),
+            (mnt_mid.as_str(), "0\n"),
+            (up_mid.as_str(), "1\n"),
+            (&format!("{up_ssh}/sshd_config"), "x\n"),
+        ],
+        &[
+            // Its own lower file's handle: paired.
+            (
+                "/var/lib/overlays/etc/upper/hostname",
+                crate::ovlorigin::XATTR,
+                &host,
+            ),
+            // The other slot's machine-id: not this file's.
+            (
+                "/var/lib/overlays/etc/upper/bko-slot",
+                crate::ovlorigin::XATTR,
+                &stray,
+            ),
+            (up_mid.as_str(), crate::ovlorigin::XATTR, &mid),
+            // A directory the lower doesn't have.
+            (up_ssh.as_str(), crate::ovlorigin::XATTR, &mid),
+        ],
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let slots = arr(&v, &["boot", "steamos", "slots"]);
+    let sl = |i: usize| {
+        slots
+            .iter()
+            .find(|v| v.get("slot").and_then(Value::as_str) == Some(SLOT[i]))
+            .unwrap()
+    };
+    let pairs = |i: usize| sl(i).get("etc_origins").unwrap().compact();
+    let one = |p: &str, b: &[u8]| {
+        format!(
+            r#"[{{"path":"{p}","lower":"{p}","origin":"{}"}}]"#,
+            crate::bytes::hex(b)
+        )
+    };
+    assert_eq!(pairs(slf), one("hostname", &host));
+    assert_eq!(
+        sl(slf).get("etc_origins_unpaired").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(pairs(o), one("machine-id", &mid));
+    assert_eq!(
+        sl(o).get("etc_origins_unpaired").and_then(Value::as_u64),
+        Some(1)
+    );
+    // The var fields still follow the rootfs's.
+    let keys: Vec<&str> = sl(o)
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+    assert!(
+        at("etc_handle") < at("etc_origins") && at("etc_origins") < at("modules"),
+        "{keys:?}"
+    );
+
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    for (i, x) in SLOT.iter().enumerate() {
+        let c = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| has(&c.argv, &format!("SteamOS slot {x}'s /etc overlay")))
+            .unwrap();
+        let n = c.argv.len();
+        assert_eq!(
+            c.argv[n - 4..n - 2],
+            ["--entries".to_string(), "-".into()],
+            "{:?}",
+            c.argv
+        );
+        assert_eq!(c.stdin.as_deref(), Some(format!("{}\n", pairs(i)).as_str()));
+        assert!(c.shell().contains(&pairs(i)));
+    }
+    // A dump without them: no --entries, nothing on stdin.
+    let (w, _) = steamos_dump(st);
+    let b = plan(&w, &[]);
+    for c in b
+        .stage(Stage::Boot)
+        .iter()
+        .filter(|c| has(&c.argv, "/etc overlay"))
+    {
+        assert!(
+            !has(&c.argv, "--entries") && c.stdin.is_none(),
+            "{:?}",
+            c.argv
+        );
     }
 }
 

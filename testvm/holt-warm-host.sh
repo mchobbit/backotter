@@ -57,11 +57,8 @@ do_test() {
 # Every path some process of ours has open or as its cwd, one a line (lsof: those under $1).
 open_paths() {
     if [[ -d /proc/self/fd ]]; then
-        local p
-        for p in /proc/[0-9]*; do
-            readlink "$p/cwd" 2>/dev/null
-            find "$p/fd" -mindepth 1 -maxdepth 1 -exec readlink {} \; 2>/dev/null
-        done
+        # One find, readlink batched: a readlink per fd took 40 s for 8393 fds.
+        find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -type l -exec readlink {} + 2>/dev/null
     elif command -v lsof >/dev/null; then
         lsof -w -Fn +D "$1" 2>/dev/null | sed -n 's/^n//p'
     fi

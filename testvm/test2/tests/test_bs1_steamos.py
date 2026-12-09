@@ -547,18 +547,23 @@ class TestManifest(unittest.TestCase):
     REWRITTEN = bytes.fromhex("00fb29004d651004c475094853b71ccacc991d8c8d0c0100000000000005000000000000000a000000")
     UPPER = "var/lib/overlays/etc/upper"
 
-    def origins(self, before, after, marks=("lower", "lower"), extra=None):
-        """compare's result where the booted slot's upper root has origin BEFORE
-        then AFTER (EXTRA more attributes after), marked MARKS."""
+    def origins(self, before, after, marks=("lower", "lower"), extra=None, rel=None):
+        """compare's result where the booted slot's upper root (or REL, an
+        entry below it) has origin BEFORE then AFTER (EXTRA more attributes
+        after), marked MARKS."""
+        rel = rel or self.UPPER
+
         def run(name, origin, mark, more):
             def xa(p):
-                if os.path.relpath(p, self.root) != self.UPPER:
+                if os.path.relpath(p, self.root) != rel:
                     return "-"
                 pairs = {M.OVL_ORIGIN: origin, **(more or {})}
                 return ",".join(f"{k}={base64.b64encode(v).decode()}" for k, v in sorted(pairs.items()))
-            marked = lambda u, lower: mark if os.path.relpath(u, self.root) == self.UPPER else "none"  # noqa: E731
+            marked = lambda u, lower: mark if os.path.relpath(u, self.root) == rel else "none"  # noqa: E731
+            entry = lambda root, r: mark if r == rel else None  # noqa: E731
             out = self.t / name
-            with mock.patch.object(M, "xattrs", xa), mock.patch.object(M, "ovl_origin_mark", marked):
+            with mock.patch.object(M, "xattrs", xa), mock.patch.object(M, "ovl_origin_mark", marked), \
+                    mock.patch.object(M, "ovl_entry_mark", entry):
                 M.write(str(self.root), str(out))
             return out
         return self.compare(run("a.tsv", before, marks[0], None), run("b.tsv", after, marks[1], extra))
@@ -601,7 +606,12 @@ class TestManifest(unittest.TestCase):
         b = a[:6] + [f"{M.OVL_MARK}=bG93ZXI=,{M.OVL_ORIGIN}=AQ=="]
         self.assertTrue(M.steamos_origin_rewritten(self.UPPER, a, b))
         self.assertTrue(M.steamos_origin_rewritten("var/mnt/" + self.UPPER, a, b))
-        self.assertFalse(M.steamos_origin_rewritten(self.UPPER + "/ssh", a, b))
+        # The entries below them too (load rewrites the paired ones).
+        self.assertTrue(M.steamos_origin_rewritten(self.UPPER + "/ssh", a, b))
+        self.assertTrue(M.steamos_origin_rewritten("var/mnt/" + self.UPPER + "/cups/printers.conf", a, b))
+        # Nowhere else.
+        for rel in ("etc/ssh", "var/lib/overlays/etc/upperx", "var/lib/overlays/etc", "var/mnt/var/lib/overlays/etc/work/x"):
+            self.assertFalse(M.steamos_origin_rewritten(rel, a, b), rel)
         self.assertFalse(M.steamos_origin_rewritten(self.UPPER, a, a[:6]))
         # uuid=off's zeros on both sides; but not one kind to the other.
         null = base64.b64encode(b"lower-null").decode()
@@ -649,6 +659,119 @@ class TestManifest(unittest.TestCase):
         for rel in M.STEAMOS_UPPER_ROOTS:
             self.assertIn(f"{M.OVL_MARK}=", rows[rel][7], rel)
         self.assertNotIn(M.OVL_MARK, rows[self.UPPER + "/hostname"][7])
+        # An entry with an origin is marked (ovl_entry_mark); one without isn't.
+        host = self.UPPER + "/hostname"
+
+        def xa(p):
+            return f"{M.OVL_ORIGIN}=AA==" if os.path.relpath(p, self.root) == host else "-"
+        seen = []
+
+        def entry(root, rel):
+            seen.append(rel)
+            return "lower"
+        out = self.t / "m.tsv"
+        with mock.patch.object(M, "xattrs", xa), mock.patch.object(M, "ovl_entry_mark", entry):
+            M.write(str(self.root), str(out))
+        rows = {ln.split("\t")[0]: ln.split("\t") for ln in out.read_text().splitlines()}
+        self.assertEqual(seen, [host])
+        self.assertEqual(M.parse_xattrs(rows[host][7])[M.OVL_MARK], base64.b64encode(b"lower").decode())
+
+    ENTRY = UPPER + "/hostname"
+
+    def test_entry_origin_rewritten_expected(self):
+        # A copied-up entry's origin, rewritten to its restored lower file.
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, rel=self.ENTRY)
+        self.assertEqual(rc, 0, out)
+        null = lambda v: v[:5] + bytes(16) + v[21:]  # noqa: E731
+        rc, out = self.origins(null(self.ORIGIN), null(self.REWRITTEN), marks=("lower-null", "lower-null"), rel=self.ENTRY)
+        self.assertEqual(rc, 0, out)
+
+    def test_entry_origin_not_its_lower(self):
+        # Kept bytes now naming another inode: FAIL.
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("lower", "other"), rel=self.ENTRY)
+        self.assertEqual(rc, 1, out)
+        bad = self.unexpected(out)
+        self.assertEqual(len(bad), 1, out)
+        self.assertTrue(bad[0].startswith(f"xattrs: {self.ENTRY} ({M.OVL_MARK}: b'lower' -> b'other')"), bad)
+        # Rewritten though the source's named something else (an entry renamed
+        # after its copy-up, or whose lower file went): FAIL.
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, marks=("other", "other"), rel=self.ENTRY)
+        self.assertEqual(rc, 1, out)
+        # One kind to the other, or another attribute changed too: FAIL.
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, marks=("lower-null", "lower"), rel=self.ENTRY)
+        self.assertEqual(rc, 1, out)
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, extra={"trusted.overlay.metacopy": b""}, rel=self.ENTRY)
+        self.assertEqual(rc, 1, out)
+        # Left as the source had it: nothing to say.
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("other", "other"), rel=self.ENTRY)
+        self.assertEqual(rc, 0, out)
+
+    def xattr_fake(self, values):
+        """os.getxattr reading VALUES ({(rel, name): bytes}) for paths below
+        the tree, ENODATA otherwise."""
+        def getxattr(p, n, follow_symlinks=True):
+            self.assertFalse(follow_symlinks)
+            v = values.get((os.path.relpath(p, self.root), n))
+            if v is None:
+                raise OSError(61, "No data available")
+            return v
+        return getxattr
+
+    def test_entry_lower_paths(self):
+        up = self.root / self.UPPER
+        for d in ("mv", "op", "a/b", "rel"):
+            (up / d).mkdir(parents=True, exist_ok=True)
+        for f in ("mv/g", "op/f", "a/b/c", "rel/x", "plain"):
+            (up / f).write_text("x")
+        u = self.UPPER
+        values = {
+            (f"{u}/mv", M.OVL_REDIRECT): b"/orig/dir",
+            (f"{u}/rel", M.OVL_REDIRECT): b"old",
+            (f"{u}/op", M.OVL_OPAQUE): b"y",
+            (f"{u}/a", M.OVL_OPAQUE): b"x",               # xwhiteouts' mark, not opaque
+            (f"{u}/a/b", M.OVL_REDIRECT): b"bad/rel",     # refused by the kernel
+            (f"{u}/plain", M.OVL_REDIRECT): b"/abs/file",
+        }
+        with mock.patch.object(M.os, "getxattr", self.xattr_fake(values)):
+            got = {r: M.ovl_lower_rel(str(self.root), u, f"{u}/{r}")
+                   for r in ("mv", "mv/g", "rel", "rel/x", "op", "op/f", "a", "a/b", "a/b/c", "plain")}
+        self.assertEqual(got, {"mv": "orig/dir", "mv/g": "orig/dir/g", "rel": "old", "rel/x": "old/x",
+                               "op": None, "op/f": None, "a": "a", "a/b": None, "a/b/c": None, "plain": "abs/file"})
+
+    def test_entry_mark(self):
+        u, fid, uuid = self.UPPER, self.REWRITTEN[21:], self.REWRITTEN[5:21]
+        etc = self.root / "etc"
+        (etc / "ssh").mkdir(parents=True, exist_ok=True)
+        (etc / "ssh/sshd_config").write_text("x")
+        (etc / "machine-id").write_text("x")
+        (etc / "lnk").symlink_to("ssh")
+        up = self.root / u
+        (up / "ssh").mkdir(parents=True, exist_ok=True)
+        (up / "lnk").mkdir(parents=True, exist_ok=True)
+        for f in ("ssh/sshd_config", "machine-id", "gone", "lnk/sshd_config"):
+            (up / f).write_text("y")
+        handles = {}
+
+        def mark(rel, origin, extra=None):
+            values = {(f"{u}/{rel}", M.OVL_ORIGIN): origin, **(extra or {})}
+            with mock.patch.object(M.os, "getxattr", self.xattr_fake(values)), \
+                    mock.patch.object(M, "file_handle", lambda p: handles.setdefault(p, (0x4D, fid))), \
+                    mock.patch.object(M, "fs_uuid", lambda p: uuid):
+                return M.ovl_entry_mark(str(self.root), f"{u}/{rel}")
+        self.assertEqual(mark("ssh/sshd_config", self.REWRITTEN), "lower")
+        self.assertEqual(mark("ssh", self.REWRITTEN), "lower")
+        self.assertEqual(mark("machine-id", self.REWRITTEN[:5] + bytes(16) + fid), "lower-null")
+        self.assertEqual(mark("machine-id", self.ORIGIN), "other")
+        # No lower file there; a link on the lower's way (overlayfs stops at
+        # it); a renamed entry's redirect to another file type.
+        self.assertEqual(mark("gone", self.REWRITTEN), "other")
+        self.assertEqual(mark("lnk/sshd_config", self.REWRITTEN), "other")
+        self.assertEqual(mark("machine-id", self.REWRITTEN, {(f"{u}/machine-id", M.OVL_REDIRECT): b"/ssh"}), "other")
+        self.assertEqual(mark("machine-id", self.REWRITTEN, {(f"{u}/machine-id", M.OVL_REDIRECT): b"/ssh/sshd_config"}), "lower")
+        # No origin, an empty one, or not below an upper root: no mark.
+        self.assertIsNone(mark("machine-id", None))
+        self.assertIsNone(mark("machine-id", b""))
+        self.assertIsNone(M.ovl_entry_mark(str(self.root), "etc/machine-id"))
 
     def test_not_steamos(self):
         (self.root / M.STEAMOS_SOURCE).unlink()

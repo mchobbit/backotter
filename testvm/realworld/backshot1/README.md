@@ -1410,11 +1410,15 @@ backup before the first update.
   recorded.  Then steamcl's NVRAM entry on the ESP, and load's log in home's
   offload.  Each slot's `/etc` upper root carries a made-up
   `bko.overlay-origin` attribute in the manifest (what its
-  `trusted.overlay.origin` names: `lower`, `lower-null`, `other`, `none`);
-  load rewrites that origin, which may change only between two `lower` or
-  two `lower-null`.  A baseline recorded before 2026-12-09 has no such
-  attribute, so `verify` FAILs on both upper roots
-  (`bko.overlay-origin: (none) -> ...`): record the baseline again.
+  `trusted.overlay.origin` names: `lower`, `lower-null`, `other`, `none`),
+  and so does each entry below an upper root that has an origin (against
+  the lower file at its own path, or its `trusted.overlay.redirect`'s:
+  `lower`, `lower-null`, `other`); load rewrites those origins, which may
+  change only between two `lower` or two `lower-null`.  A baseline
+  recorded before these marks (the upper roots': 2026-12-09; the copied-up
+  entries': from the commit that added them, the same day) lacks them, so
+  `verify` FAILs on those rows (`bko.overlay-origin: (none) -> ...`):
+  record the baseline again.
 - **The other slot boots too** (Decision 7).  After `verify` passes,
   `backshot1 reboot-other` (the host's own `holo-reboot --reboot-other`; it
   lets the drive go first and waits for the host), then `backshot1

@@ -961,7 +961,10 @@ fn read_ram_copy(sys: &Sys, m: &Marker, d: &mut Doc, gone: &NotOk) -> Option<Res
     }
     let copied = field("copied").filter(|t| is_utc_stamp(t));
     let partuuid = field("partuuid").filter(|u| is_uuid(u));
-    let complete = v.get_bool("complete") != Some(false);
+    // Only a `complete` that says true is complete (rescue-ram.md, L4):
+    // missing or not a boolean, files may be missing.
+    let complete = v.get_bool("complete") == Some(true);
+    let (not_ids, over) = ram_copy_left_out(&v);
     if let Err(n) = read_config(&RamDir::new(sys, RAM_COPY), m, d) {
         return Some(Err(not_ok(
             n.state,
@@ -970,6 +973,14 @@ fn read_ram_copy(sys: &Sys, m: &Marker, d: &mut Doc, gone: &NotOk) -> Option<Res
                 gone.why, n.why
             ),
         )));
+    }
+    // The notes the stick itself gives for the folders the copy left out.
+    if not_ids > 0 {
+        d.notes.push(not_install_ids_note(not_ids));
+    }
+    if over > 0 {
+        d.notes
+            .push(over_limit_note(d.machines.len() + d.others + over));
     }
     d.from = Some("ram_copy");
     d.ram_copy = Obj::new()
@@ -1221,17 +1232,11 @@ fn read_config(vol: &dyn Store, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
         .filter(|e| e.dir)
         .partition(|e| is_uuid(&e.name));
     if !others.is_empty() {
-        d.notes.push(note("machines_not_install_ids", format!("{} directories in {MACHINES}/ aren't named by an install ID (a UUID) and are left out", others.len())));
+        d.notes.push(not_install_ids_note(others.len()));
     }
     kids.sort_by(|a, b| a.name.cmp(&b.name));
     if kids.len() > MACHINES_MAX {
-        d.notes.push(note(
-            "machines_over_limit",
-            format!(
-                "{MACHINES}/ has {} machines: the first {MACHINES_MAX} by name are listed",
-                kids.len()
-            ),
-        ));
+        d.notes.push(over_limit_note(kids.len()));
     }
     ids.extend(kids.into_iter().take(MACHINES_MAX));
     for e in ids {
@@ -1246,6 +1251,43 @@ fn read_config(vol: &dyn Store, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
         }
     }
     Ok(())
+}
+
+/// The note for N directories of `backotter/machines/` that aren't named
+/// by an install ID, left out (read_config's, and the copy's `left_out`).
+fn not_install_ids_note(n: usize) -> Value {
+    note(
+        "machines_not_install_ids",
+        format!(
+            "{n} directories in {MACHINES}/ aren't named by an install ID (a UUID) and are left out"
+        ),
+    )
+}
+
+/// The note for `backotter/machines/` holding N install IDs, more than
+/// MACHINES_MAX (read_config's, and the copy's `left_out`).
+fn over_limit_note(n: usize) -> Value {
+    note(
+        "machines_over_limit",
+        format!("{MACHINES}/ has {n} machines: the first {MACHINES_MAX} by name are listed"),
+    )
+}
+
+/// The machine folders the copy made at boot left out, by source.json's
+/// `left_out` (rescue-ram.md, L4): how many weren't named by an install ID
+/// (`not_install_id`) and how many were past the first MACHINES_MAX
+/// (`over_limit`).  Entries that aren't one of these are not counted; no
+/// `left_out` (a key-access before L4) counts none.
+fn ram_copy_left_out(v: &Value) -> (usize, usize) {
+    let Some(Value::Arr(list)) = v.get("left_out") else {
+        return (0, 0);
+    };
+    let why = |code: &str| {
+        list.iter()
+            .filter(|x| x.get_str("name").is_some() && x.get_str("why") == Some(code))
+            .count()
+    };
+    (why("not_install_id"), why("over_limit"))
 }
 
 /// One machine's entry, from its directory E, and the system.json bytes it
@@ -3034,12 +3076,134 @@ mod tests {
             v.arr_at(&["notes"])[1].get_str("code"),
             Some("ram_copy_incomplete")
         );
+        // So does one whose complete is missing or isn't a boolean
+        // (rescue-ram.md, L4): only true is complete.
+        for bad in [
+            "",
+            "\"complete\": \"true\", ",
+            "\"complete\": 1, ",
+            "\"complete\": null, ",
+        ] {
+            let t = linux_tree(&config(three()), None);
+            toram(&t, false);
+            ram_copy(
+                &t,
+                &source(IMAGE_ID, "3F2A-9C71")
+                    .replace("\"complete\": true", &format!("{bad}\"bytes\": 1")),
+            );
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{bad}: {}", v.pretty());
+            assert_eq!(
+                v.at(&["ram_copy", "complete"]).and_then(Value::as_bool),
+                Some(false),
+                "{bad}"
+            );
+            let notes: Vec<&str> = v
+                .arr_at(&["notes"])
+                .iter()
+                .filter_map(|n| n.get_str("code"))
+                .collect();
+            assert_eq!(
+                notes,
+                [
+                    "config_from_ram_copy",
+                    "ram_copy_incomplete",
+                    "settings_ignored"
+                ],
+                "{bad}"
+            );
+        }
         // The machine's copy (--copy) reads it the same way.
         let d = private_dir();
         let out = d.path().join("layout.json");
         let r = copy_layout(&sys_of(&t), None, LOVELACE, &out);
         let (code, _) = r.expect_err("lovelace's copy has no layout");
         assert_eq!(code, jsonout::ErrorCode::NoLayout);
+    }
+
+    #[test]
+    fn the_copy_names_the_machine_folders_it_left_out() {
+        // key-access records the folders it left out (rescue-ram.md, L4):
+        // read from the copy, they give the notes the stick itself would,
+        // with the same words.  Entries with another why, or no name, count
+        // for nothing.
+        let left = |entries: &str| {
+            let t = linux_tree(&config(three()), None);
+            toram(&t, false);
+            ram_copy(
+                &t,
+                &source(IMAGE_ID, "3F2A-9C71").replace(
+                    "\"complete\": true",
+                    &format!("\"complete\": true, \"left_out\": {entries}"),
+                ),
+            );
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{entries}: {}", v.pretty());
+            v
+        };
+        let codes = |v: &Value| -> Vec<(String, String)> {
+            v.arr_at(&["notes"])
+                .iter()
+                .map(|n| {
+                    (
+                        n.get_str("code").unwrap_or("").to_string(),
+                        n.get_str("text").unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        };
+        let v = left(
+            "[{\"name\": \"old stuff\", \"why\": \"not_install_id\"}, {\"name\": \"../../etc\", \"why\": \"not_install_id\"}, \
+             {\"name\": \"ffffffff-0000-4000-8000-000000000001\", \"why\": \"over_limit\"}, \
+             {\"name\": \"x\", \"why\": \"something_else\"}, {\"why\": \"over_limit\"}, 7]",
+        );
+        let n = codes(&v);
+        assert_eq!(
+            n.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+            [
+                "config_from_ram_copy",
+                "settings_ignored",
+                "machines_not_install_ids",
+                "machines_over_limit"
+            ]
+        );
+        // The stick's own words: 2 folders, and the 3 install IDs in the
+        // copy with the 1 past them.
+        assert_eq!(n[2].1, not_install_ids_note(2).get_str("text").unwrap());
+        assert_eq!(
+            n[2].1,
+            "2 directories in backotter/machines/ aren't named by an install ID (a UUID) and are left out"
+        );
+        assert_eq!(
+            n[3].1,
+            "backotter/machines/ has 4 machines: the first 64 by name are listed"
+        );
+        // No names ever reach a path or a row.
+        assert_eq!(v.arr_at(&["machines"]).len(), 3);
+        assert!(!v.pretty().contains("../../etc") && !v.pretty().contains("old stuff"));
+        // Empty, not a list, or missing: no notes.
+        for none in ["[]", "{}", "\"x\"", "null"] {
+            let v = left(none);
+            assert_eq!(
+                codes(&v)
+                    .iter()
+                    .map(|(c, _)| c.as_str())
+                    .collect::<Vec<_>>(),
+                ["config_from_ram_copy", "settings_ignored"],
+                "{none}"
+            );
+        }
+        // The stick itself, with the same folders, gives the same notes.
+        let mut ms = three();
+        let body = system(LOVELACE, "lovelace", "", "");
+        ms.push(machine_dir("old stuff", &body, Some(&sum(&body))));
+        let t = linux_tree(&config(ms), None);
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert!(codes(&v).contains(&(
+            "machines_not_install_ids".to_string(),
+            "1 directories in backotter/machines/ aren't named by an install ID (a UUID) and are left out".to_string()
+        )));
     }
 
     #[test]

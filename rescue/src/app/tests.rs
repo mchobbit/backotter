@@ -84,6 +84,17 @@ struct Seen {
     /// 1 GiB in 4 KiB clusters; with `room_unread`, none can be read.
     room: Option<(u64, u64)>,
     room_unread: bool,
+    /// The partitions the kernel lists, with their FAT identity
+    /// (pending.rs; docs/design/rescue-ram.md, L2).
+    parts: Vec<(PathBuf, pending::FatId)>,
+    /// The copy made at boot's source.json, when there is one.
+    source: Option<String>,
+    /// mount, or umount, fails.
+    mount_fails: bool,
+    umount_fails: bool,
+    /// The partitions as they are once mount runs (a stick swapped
+    /// between the check and the mount).
+    parts_on_mount: Option<Vec<(PathBuf, pending::FatId)>>,
 }
 
 struct Fake {
@@ -403,6 +414,8 @@ impl Fake {
                 ok(b"keymaps 0-127\n".to_vec())
             }
             "mount" if a.iter().any(|x| x.starts_with("ro")) => panic!("a read-only mount of the stick: bko-holt stick --copy gives the layout"),
+            "mount" if self.seen.borrow().mount_fails => Output { code: Some(32), stderr: b"mount: /x: can't read superblock on /dev/sdd3.\n".to_vec(), ..Output::default() },
+            "umount" if self.seen.borrow().umount_fails => Output { code: Some(32), stderr: b"umount: /x: target is busy.\n".to_vec(), ..Output::default() },
             "umount" => {
                 // What was written there (a restore log) is on the stick.
                 let m = PathBuf::from(a.last().unwrap());
@@ -413,7 +426,14 @@ impl Fake {
                 let _ = fs::remove_dir(PathBuf::from(a.last().unwrap()).join("backotter"));
                 ok(Vec::new())
             }
-            "loadkeys" | "mount" => ok(Vec::new()),
+            "mount" => {
+                let swap = self.seen.borrow_mut().parts_on_mount.take();
+                if let Some(p) = swap {
+                    self.seen.borrow_mut().parts = p;
+                }
+                ok(Vec::new())
+            }
+            "loadkeys" => ok(Vec::new()),
             "gzip" => {
                 let f = PathBuf::from(a.last().unwrap());
                 let mut gz = b"gzip:".to_vec();
@@ -518,6 +538,9 @@ impl Sys for Fake {
             let s = self.seen.borrow();
             return s.lock.clone().or_else(|| s.load_pid.map(|p| format!(r#"{{"pid": {p}, "start": null}}"#))).map(String::into_bytes);
         }
+        if path == Path::new(sys::RAM_COPY_SOURCE) {
+            return self.seen.borrow().source.clone().map(String::into_bytes).filter(|b| b.len() <= max);
+        }
         fs::read(path).ok().filter(|b| b.len() <= max)
     }
     fn which(&self, name: &str) -> Option<PathBuf> {
@@ -549,6 +572,12 @@ impl Sys for Fake {
     fn room(&self, _: &Path) -> Option<(u64, u64)> {
         let s = self.seen.borrow();
         (!s.room_unread).then(|| s.room.unwrap_or((1 << 30, 4096)))
+    }
+    fn partitions(&self) -> Vec<PathBuf> {
+        self.seen.borrow().parts.iter().map(|(p, _)| p.clone()).collect()
+    }
+    fn fat_id(&self, dev: &Path) -> Option<pending::FatId> {
+        self.seen.borrow().parts.iter().find(|(p, _)| p == dev).map(|(_, id)| id.clone())
     }
 }
 
@@ -3737,4 +3766,279 @@ fn full_load_gives_each_key_name_once() {
         l.key_files,
         vec![("ubuntu-data-enc".to_string(), a.clone()), ("cryptroot".to_string(), a), ("cryptsrv".to_string(), b)]
     );
+}
+
+// ---- Files waiting for the stick (docs/design/rescue-ram.md, L2, L4) ----
+
+const LOG_REL: &str = "backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/restore-logs/20261123T142630Z.log.gz";
+const REPORT_REL: &str = "backotter/reports/bko-report-20261123-142630.txt";
+
+/// The copy made at boot's source.json: the stick's serial 3F2A-9C71.
+const SOURCE_JSON: &str = r#"{"format": "backotter-config-copy", "schema": 1, "partuuid": "0a1b2c3d-0000-4000-8000-000000000003", "fat_serial": "3F2A-9C71", "label": "BACKOTTER", "image_id": "6f1c2c1e-5b0e-4a51-9d8e-2a3c8f4e7b10", "copied": "2026-12-07T09:00:00Z", "complete": true, "left_out": []}"#;
+
+fn the_stick(serial: &str) -> pending::FatId {
+    pending::FatId { serial: serial.into(), labels: vec!["BACKOTTER".into()] }
+}
+
+/// A Linux app run from RAM with its stick pulled: the copy made at boot
+/// (serial 3F2A-9C71), a restore log and a report waiting for the stick,
+/// and the partitions PARTS plugged in.
+fn waiting_t(parts: Vec<(&str, pending::FatId)>) -> T {
+    let t = tt("stick-three", "lovelace");
+    {
+        let mut s = t.seen.borrow_mut();
+        s.source = Some(SOURCE_JSON.into());
+        s.parts = parts.into_iter().map(|(d, id)| (PathBuf::from(d), id)).collect();
+    }
+    // As keep_pending makes them: folders of ours, 0700.
+    for (rel, body) in [(LOG_REL, "gzip:the log"), (REPORT_REL, "the report")] {
+        let p = t.base.0.join("pending").join(rel);
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+    }
+    t
+}
+
+fn mounts(t: &T) -> Vec<String> {
+    ran(t).into_iter().filter(|l| l.starts_with("/fake/bin/mount ") || l.starts_with("/fake/bin/umount ")).collect()
+}
+
+#[test]
+fn the_stick_back_saves_the_files_waiting_for_it() {
+    // The stick comes back as sdd: offered once, saved on yes, each at its
+    // own path; a report of the same name already there is kept, the new
+    // one beside it as -1.  The waiting copies go once it is unmounted.
+    let mut t = waiting_t(vec![("/dev/sda1", pending::FatId { serial: "AAAA-BBBB".into(), labels: vec!["EFI".into()] }), ("/dev/sdd3", the_stick("3F2A-9C71"))]);
+    let mnt = t.app.session.path("pending-mnt");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(mnt.join("backotter/reports")).unwrap();
+    fs::write(mnt.join(REPORT_REL), "an older report").unwrap();
+    let mut ui = Shots::new(script(&[&start(), &[Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let ask = ui.flat("The stick is back", 0);
+    assert!(ask.contains("plugged in again (/dev/sdd3)") && ask.contains("2 files made while it was out"), "{ask}");
+    assert!(ask.contains("Save 2 files to the stick") && ask.contains("Not now"), "{ask}");
+    let stick = t.base.0.join("stick");
+    assert_eq!(fs::read_to_string(stick.join(LOG_REL)).unwrap(), "gzip:the log");
+    assert_eq!(fs::read_to_string(stick.join(REPORT_REL)).unwrap(), "an older report");
+    assert_eq!(fs::read_to_string(stick.join("backotter/reports/bko-report-20261123-142630-1.txt")).unwrap(), "the report");
+    let saved = ui.flat("Saved on the stick", 0);
+    assert!(saved.contains("2 files saved on the stick") && saved.contains("-1.txt"), "{saved}");
+    // Mounted read-write, the one partition, then unmounted; nothing waits.
+    let m = mounts(&t);
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert!(m[0].starts_with("/fake/bin/mount -t vfat -o rw,nosuid,nodev,noexec /dev/sdd3 "), "{m:?}");
+    assert!(m[1].starts_with("/fake/bin/umount "), "{m:?}");
+    assert!(pending::waiting(&t.base.0.join("pending")).is_empty());
+    assert!(!t.base.0.join("pending/backotter").exists());
+    // No temporary file left on the stick.
+    assert!(!fs::read_dir(stick.join("backotter/reports")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('.')));
+}
+
+#[test]
+fn another_stick_is_never_written() {
+    // A BACKOTTER partition with another serial: a notice, once while it is
+    // in, nothing mounted, the files still waiting.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("1111-2222"))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let n = ui.flat("Another stick", 0);
+    assert!(n.contains("(/dev/sdd3)") && n.contains("its serial is 1111-2222, and that one's is 3F2A-9C71") && n.contains("Nothing is written to it"), "{n}");
+    assert!(mounts(&t).is_empty());
+    assert_eq!(pending::waiting(&t.base.0.join("pending")).len(), 2);
+    // Looked for again: not told again while it stays in.
+    t.app.watch.last = None;
+    let mut s = Scripted::new(Vec::new());
+    assert!(t.app.stick_back(&mut s).is_none());
+    assert!(s.asked.is_empty());
+    // Two partitions with the stick's serial: neither is written.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71")), ("/dev/sde3", the_stick("3f2a-9c71"))]);
+    t.app.step = Step::Machine;
+    let mut s = Scripted::new(vec![P]);
+    assert!(t.app.stick_back(&mut s).is_none());
+    assert_eq!(s.asked, [("message", "Two sticks alike".to_string())]);
+    assert!(mounts(&t).is_empty());
+}
+
+#[test]
+fn a_mount_or_unmount_that_fails_keeps_the_files() {
+    for umount in [false, true] {
+        let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71"))]);
+        if umount {
+            t.seen.borrow_mut().umount_fails = true;
+        } else {
+            t.seen.borrow_mut().mount_fails = true;
+        }
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Yes, P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let text = ui.flat("Not all saved on the stick", 0);
+        if umount {
+            assert!(text.contains("couldn't be unmounted: umount: /x: target is busy.") && text.contains("are kept"), "{text}");
+        } else {
+            assert!(text.contains("couldn't be mounted: mount: /x: can't read superblock") && text.contains("Nothing was saved"), "{text}");
+        }
+        // Every waiting copy kept, as it was.
+        let w: Vec<String> = pending::waiting(&t.base.0.join("pending")).into_iter().map(|w| w.rel).collect();
+        assert_eq!(w, [LOG_REL, REPORT_REL], "umount fails: {umount}");
+        assert_eq!(fs::read_to_string(t.base.0.join("pending").join(REPORT_REL)).unwrap(), "the report");
+    }
+}
+
+#[test]
+fn offered_once_each_time_the_stick_is_plugged_in() {
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71"))]);
+    t.app.step = Step::Machine;
+    // Not now: not asked again while it stays in, nor within 5 s.
+    let mut s = Scripted::new(vec![Reply::No]);
+    assert!(t.app.stick_back(&mut s).is_none());
+    assert_eq!(s.asked, [("yes_no", "The stick is back".to_string())]);
+    let mut s = Scripted::new(Vec::new());
+    assert!(t.app.stick_back(&mut s).is_none(), "within 5 s: not looked for");
+    t.app.watch.last = None;
+    assert!(t.app.stick_back(&mut s).is_none());
+    assert!(s.asked.is_empty());
+    // Pulled, then plugged in again: asked again, and saved.
+    t.seen.borrow_mut().parts.clear();
+    t.app.watch.last = None;
+    assert!(t.app.stick_back(&mut s).is_none());
+    t.seen.borrow_mut().parts.push((PathBuf::from("/dev/sdf3"), the_stick("3F2A-9C71")));
+    t.app.watch.last = None;
+    let mut s = Scripted::new(vec![Reply::Yes, P]);
+    assert!(t.app.stick_back(&mut s).is_none());
+    assert_eq!(s.asked.len(), 2);
+    assert!(pending::waiting(&t.base.0.join("pending")).is_empty());
+    assert!(mounts(&t)[0].contains(" /dev/sdf3 "));
+    // A Shell answered there is the app's to act on.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71"))]);
+    t.app.step = Step::Machine;
+    let mut s = Scripted::new(vec![Reply::Shell]);
+    assert_eq!(t.app.stick_back(&mut s), Some(Go::Shell));
+    // A dry run, or no record of the stick: nothing asked.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71"))]);
+    t.seen.borrow_mut().source = None;
+    let mut s = Scripted::new(Vec::new());
+    assert!(t.app.stick_back(&mut s).is_none());
+    let mut t = t_with("stick-three", "lovelace", LINUX, true, |_| {});
+    t.seen.borrow_mut().parts.push((PathBuf::from("/dev/sdd3"), the_stick("3F2A-9C71")));
+    t.seen.borrow_mut().source = Some(SOURCE_JSON.into());
+    let p = t.base.0.join("pending").join(REPORT_REL);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, "r").unwrap();
+    assert!(t.app.stick_back(&mut s).is_none());
+    assert!(s.asked.is_empty());
+}
+
+#[test]
+fn save_pending_without_asking() {
+    // bko-rescue --save-pending, the boot test's way in.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71"))]);
+    let (lines, code) = t.app.save_now();
+    assert_eq!(code, 0, "{lines:?}");
+    assert_eq!(lines, [format!("saved {LOG_REL} on /dev/sdd3"), format!("saved {REPORT_REL} on /dev/sdd3")]);
+    assert_eq!(t.app.save_now(), (vec![format!("nothing waits in {}", t.base.0.join("pending").display())], 0));
+    // Not plugged in, another stick only: 1, nothing written.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("1111-2222"))]);
+    let (lines, code) = t.app.save_now();
+    assert_eq!(code, 1);
+    assert!(lines[0].contains("isn't plugged in") && lines[1].contains("/dev/sdd3, serial 1111-2222: never written"), "{lines:?}");
+    assert!(mounts(&t).is_empty());
+}
+
+#[test]
+fn a_name_already_waiting_is_kept() {
+    // The stick gone, two reports of one name: the second waits as -1
+    // beside the first (L2; keep_pending's create_new failed before).
+    let mut t = waiting_t(Vec::new());
+    t.app.stick = Some(stick::Stick { state: "ok".into(), why: None, dev: None, from_ram_copy: true, fat_id: None, machines: Vec::new() });
+    let f = t.base.0.join("bko-report-20261123-142630.txt");
+    fs::write(&f, "the second").unwrap();
+    let r = t.app.save_to_stick(&f);
+    let why = r.unwrap_err();
+    assert!(why.contains("a copy for it waits in") && why.ends_with("bko-report-20261123-142630-1.txt"), "{why}");
+    assert_eq!(fs::read_to_string(t.base.0.join("pending").join(REPORT_REL)).unwrap(), "the report");
+    assert_eq!(fs::read_to_string(t.base.0.join("pending/backotter/reports/bko-report-20261123-142630-1.txt")).unwrap(), "the second");
+    // ... and the stick is looked for again before the next screen.
+    assert!(t.app.watch.last.is_none());
+}
+
+#[test]
+fn a_stale_partition_is_never_written() {
+    // L4: read at start off /dev/sdc3 (serial 3F2A-9C71).  The stick
+    // pulled and another disk named sdc since, with no copy made at boot:
+    // nothing is mounted, the report waits for the stick.
+    let mut t = tt("stick-three", "lovelace");
+    t.seen.borrow_mut().parts.push((PathBuf::from("/dev/sdc3"), the_stick("3F2A-9C71")));
+    t.seen.borrow_mut().exists.push(PathBuf::from("/dev/sdc3"));
+    let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(t.app.stick.as_ref().and_then(|s| s.fat_id.clone()), Some(the_stick("3F2A-9C71")));
+    let f = t.base.0.join("bko-report-20261123-142630.txt");
+    fs::write(&f, "a report").unwrap();
+    for other in [Some(pending::FatId { serial: "0123-4567".into(), labels: vec!["DATA".into()] }), None] {
+        t.seen.borrow_mut().parts = other.into_iter().map(|id| (PathBuf::from("/dev/sdc3"), id)).collect();
+        let why = t.app.save_to_stick(&f).unwrap_err();
+        assert!(why.contains("isn't plugged in"), "{why}");
+        assert!(mounts(&t).is_empty());
+    }
+    assert!(t.base.0.join("pending").join(REPORT_REL).is_file());
+    // The same partition: written, as before.
+    t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdc3"), the_stick("3F2A-9C71"))];
+    let (on, _) = t.app.save_to_stick(&f).unwrap();
+    assert_eq!(on, REPORT_REL);
+    assert!(mounts(&t)[0].contains(" /dev/sdc3 "));
+}
+
+#[test]
+fn a_stick_swapped_before_the_save_is_never_written() {
+    // Offered for /dev/sdd3, then, while the question was up, another
+    // stick took that name: checked again before the mount, nothing
+    // mounted, every file still waiting.
+    let mut t = waiting_t(vec![("/dev/sdd3", the_stick("3F2A-9C71"))]);
+    t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdd3"), the_stick("1111-2222"))];
+    let r = t.app.save_pending("/dev/sdd3");
+    assert!(r.refused.as_deref().is_some_and(|w| w.contains("isn't the stick this system was started from")), "{r:?}");
+    assert!(r.saved.is_empty() && !r.all());
+    assert!(mounts(&t).is_empty());
+    assert_eq!(pending::waiting(&t.base.0.join("pending")).len(), 2);
+    // A copy of the stick plugged in beside it: neither written.
+    t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdd3"), the_stick("3F2A-9C71")), (PathBuf::from("/dev/sde3"), the_stick("3F2A-9C71"))];
+    assert!(t.app.save_pending("/dev/sdd3").refused.is_some());
+    assert!(mounts(&t).is_empty());
+    // Swapped between that check and the mount: what is mounted is read
+    // again, unmounted unwritten.
+    t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdd3"), the_stick("3F2A-9C71"))];
+    t.seen.borrow_mut().parts_on_mount = Some(vec![(PathBuf::from("/dev/sdd3"), the_stick("1111-2222"))]);
+    let r = t.app.save_pending("/dev/sdd3");
+    assert!(r.refused.is_some() && r.unmount.is_none() && r.saved.is_empty(), "{r:?}");
+    let m = mounts(&t);
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert!(m[0].starts_with("/fake/bin/mount ") && m[1].starts_with("/fake/bin/umount "), "{m:?}");
+    assert!(!t.base.0.join("stick/backotter/reports").exists());
+    assert_eq!(pending::waiting(&t.base.0.join("pending")).len(), 2);
+    // --save-pending says so, and fails.
+    t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdd3"), the_stick("3F2A-9C71"))];
+    t.seen.borrow_mut().parts_on_mount = Some(vec![(PathBuf::from("/dev/sdd3"), the_stick("1111-2222"))]);
+    let (lines, code) = t.app.save_now();
+    assert_eq!(code, 1);
+    assert!(lines.iter().any(|l| l.starts_with("/dev/sdd3 not written: ")), "{lines:?}");
+}
+
+#[test]
+fn a_stick_read_at_start_without_a_label_is_checked_by_its_serial() {
+    // L4's stale check with no label read at start: the serial alone.
+    let mut t = tt("stick-three", "lovelace");
+    let bare = pending::FatId { serial: "3F2A-9C71".into(), labels: Vec::new() };
+    t.seen.borrow_mut().parts.push((PathBuf::from("/dev/sdc3"), bare.clone()));
+    t.seen.borrow_mut().exists.push(PathBuf::from("/dev/sdc3"));
+    let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(t.app.stick.as_ref().and_then(|s| s.fat_id.clone()), Some(bare));
+    let f = t.base.0.join("bko-report-20261123-142630.txt");
+    fs::write(&f, "a report").unwrap();
+    let (on, _) = t.app.save_to_stick(&f).unwrap();
+    assert_eq!(on, REPORT_REL);
+    t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdc3"), pending::FatId { serial: "0123-4567".into(), labels: Vec::new() })];
+    assert!(t.app.save_to_stick(&f).unwrap_err().contains("isn't plugged in"));
 }

@@ -57,6 +57,12 @@ check cloud-init-off 'test -e /etc/cloud/cloud-init.disabled'
 check cdrom-source-gone 'test ! -e /etc/apt/sources.list.d/cdrom.sources'
 check network 'ip -brief -4 address show scope global | grep .'
 check tty1-console 'systemctl cat getty@tty1.service | grep -q "login-program /usr/lib/backotter/console"'
+# key-access (the keys, then the copy of the stick's settings in RAM) ends before
+# a console starts, so bko-rescue never starts without that copy
+# (docs/design/rescue-ram.md, L3): by PID 1's journal entries, key-access's start
+# job done before the first entry of getty@tty1, serial-getty@ttyS0 or
+# serial-getty@ttyAMA0 (arm64).
+check key-access-before-console 'journalctl -b -o json --no-pager _PID=1 UNIT=backotter-key-access.service UNIT=getty@tty1.service UNIT=serial-getty@ttyS0.service UNIT=serial-getty@ttyAMA0.service | python3 -c "import json, sys; es = [json.loads(l) for l in sys.stdin if l.strip()]; t = lambda e: int(e[\"__MONOTONIC_TIMESTAMP\"]); ka = \"backotter-key-access.service\"; done = [t(e) for e in es if e.get(\"UNIT\") == ka and (e.get(\"JOB_TYPE\") == \"start\" and e.get(\"JOB_RESULT\") or e.get(\"MESSAGE_ID\") == \"39f53479d3a045ac8e11786248231fbf\")]; k = min(done) if done else None; f = {u: min(t(e) for e in es if e.get(\"UNIT\") == u) for u in (\"getty@tty1.service\", \"serial-getty@ttyS0.service\", \"serial-getty@ttyAMA0.service\") if any(e.get(\"UNIT\") == u for e in es)}; s = lambda x: \"none\" if x is None else \"%.3f s\" % (x / 1e6); print(\"key-access done at \" + s(k) + \"; \" + (\"; \".join(\"%s first at %s\" % (u, s(x)) for u, x in sorted(f.items())) or \"no console entries\")); sys.exit(0 if k is not None and f and all(x > k for x in f.values()) else 1)"'
 # The backup at boot (docs/design/stick-backup-boot.md): item 5 of the console's
 # menu (on tty1's screen when it shows the menu), and no bko.stick-backup on a
 # normal boot, so no run started.

@@ -100,8 +100,22 @@ pub fn mount_argv(os: Os, dev: &str, dir: &Path) -> (Vec<String>, Vec<String>) {
 }
 
 /// A device path bko-holt named, as a mount takes it.
-fn plain_dev(d: &str) -> bool {
+pub(crate) fn plain_dev(d: &str) -> bool {
     d.starts_with("/dev/") && !d.contains("..") && d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b','))
+}
+
+/// Run ARGV (a mount or an unmount), at most a minute: its first line of
+/// standard error when it fails.
+pub(crate) fn run_argv(app: &mut App, argv: &[String]) -> Result<(), String> {
+    let Some(prog) = app.sys.which(&argv[0]) else { return Err(format!("{} isn't here", argv[0])) };
+    let mut c = Cmd::new(&prog, argv[1..].iter().map(OsString::from).collect());
+    c.timeout_ms = 60_000;
+    let out = wait(app.sys.start(c), &mut *app.sys);
+    if out.code == Some(0) {
+        Ok(())
+    } else {
+        Err(Clean::line(out.stderr_text().lines().next().unwrap_or("it failed"), cap::LOG_LINE).as_str().to_string())
+    }
 }
 
 impl App {
@@ -196,17 +210,7 @@ impl App {
         let mnt = self.session.path("mnt");
         sys::own_dir(&mnt, None).map_err(|e| e.to_string())?;
         let (mount, umount) = mount_argv(self.wh.os, &dev, &mnt);
-        let run = |app: &mut App, argv: &[String]| {
-            let Some(prog) = app.sys.which(&argv[0]) else { return Err(format!("{} isn't here", argv[0])) };
-            let mut c = Cmd::new(&prog, argv[1..].iter().map(OsString::from).collect());
-            c.timeout_ms = 60_000;
-            let out = wait(app.sys.start(c), &mut *app.sys);
-            if out.code == Some(0) {
-                Ok(())
-            } else {
-                Err(Clean::line(out.stderr_text().lines().next().unwrap_or("it failed"), cap::LOG_LINE).as_str().to_string())
-            }
-        };
+        let run = run_argv;
         run(self, &mount)?;
         let dir = mnt.join(rel);
         let copied = match after {
@@ -231,23 +235,43 @@ impl App {
     /// read from the copy made at boot, or, read from the stick when
     /// bko-rescue started (it starts at boot, the stick in), the stick's
     /// partition is gone since, on the Linux image that made that copy
-    /// (run from RAM, the stick pulled).
+    /// (run from RAM, the stick pulled).  Or, on Linux, the partition now
+    /// at `dev` hasn't the FAT serial and label read off it at start (L4):
+    /// the stick was pulled and another disk took its name, which is
+    /// never written, copy made at boot or not.
     fn stick_gone(&self) -> bool {
         self.stick.as_ref().is_some_and(|st| {
             st.from_ram_copy
                 || (self.wh.os == Os::Linux
                     && st.dev.as_deref().is_some_and(|d| !self.sys.exists(Path::new(d)))
                     && self.sys.exists(Path::new(sys::RAM_COPY_SOURCE)))
+                || (self.wh.os == Os::Linux && self.stale_dev(st))
+        })
+    }
+
+    /// The partition at ST's `dev` isn't the one read at start: its FAT
+    /// serial or label differ now, or can't be read (`Stick::fat_id`; none
+    /// recorded, nothing to check).  A partition read at start with no
+    /// label is checked by its serial alone.
+    fn stale_dev(&self, st: &super::stick::Stick) -> bool {
+        let (Some(want), Some(d)) = (st.fat_id.as_ref(), st.dev.as_deref()) else { return false };
+        if !self.sys.exists(Path::new(d)) {
+            return false;
+        }
+        !self.sys.fat_id(Path::new(d)).is_some_and(|now| {
+            now.serial.eq_ignore_ascii_case(&want.serial) && (want.labels.is_empty() || want.labels.iter().any(|l| now.has_label(l)))
         })
     }
 
     /// The stick is gone (`stick_gone`, docs/design/rescue-ram.md, R5c):
-    /// a copy of FILE waits under
-    /// `pending_base` at REL, as on the partition, for the user to copy
-    /// onto the stick (nothing saves it there by itself yet).  Why it isn't
-    /// on the stick, and where it is.
+    /// a copy of FILE waits under `pending_base` at REL, as on the
+    /// partition, until the stick is back and the user saves it there
+    /// (pending.rs, L2), or copies it.  Why it isn't on the stick, and
+    /// where it is.
     fn keep_pending(&mut self, file: &Path, rel: &str) -> String {
         let base = self.sys.pending_base();
+        // The stick is looked for again before the next screen (pending.rs).
+        self.watch.last = None;
         let kept = (|| -> std::io::Result<PathBuf> {
             let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::other("no name"))?;
             sys::own_dir(&base, None)?;
@@ -259,7 +283,10 @@ impl App {
                 dir.push(part);
                 sys::own_dir(&dir, None)?;
             }
-            copy_in(file, &dir, name)?;
+            // One of that name already waiting is kept: this one gets a -N
+            // name beside it (rescue-ram.md, L2), as on the stick.
+            let name = super::pending::free_name(&dir, name).ok_or_else(|| std::io::Error::other("every free name is taken"))?;
+            copy_in(file, &dir, &name)?;
             Ok(dir.join(name))
         })();
         match kept {

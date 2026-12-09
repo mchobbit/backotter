@@ -180,6 +180,18 @@ pub trait Sys {
     /// The room on the file system `dir` is on (statvfs): bytes free and
     /// the fragment size (FAT's cluster); None when it can't be read.
     fn room(&self, dir: &Path) -> Option<(u64, u64)>;
+    /// The partitions the kernel lists (Linux: `/sys/block/*/*/partition`),
+    /// as devices, for the stick that comes back (pending.rs); none
+    /// elsewhere.
+    fn partitions(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// The FAT file system on DEV: its serial and labels, read off the
+    /// device, nothing mounted (pending.rs); None when it isn't one or
+    /// can't be read.
+    fn fat_id(&self, _dev: &Path) -> Option<super::pending::FatId> {
+        None
+    }
 }
 
 /// Where files for the stick wait while it is gone: the restore log and
@@ -692,6 +704,18 @@ impl Sys for RealSys {
 
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn partitions(&self) -> Vec<PathBuf> {
+        if cfg!(target_os = "linux") {
+            super::pending::partitions_in(Path::new("/sys/block"))
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn fat_id(&self, dev: &Path) -> Option<super::pending::FatId> {
+        super::pending::read_fat_id(dev)
     }
 
     fn room(&self, dir: &Path) -> Option<(u64, u64)> {

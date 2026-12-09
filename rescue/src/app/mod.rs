@@ -31,6 +31,7 @@ pub mod disks;
 pub mod holt_args;
 pub mod keyboard;
 pub mod layout;
+pub mod pending;
 pub mod plan;
 pub mod repo;
 pub mod report;
@@ -314,6 +315,8 @@ pub struct App {
     pub(crate) restore: Option<restore::Restore>,
     /// Files a bug report attaches (a failed run's events).
     pub(crate) attach: Vec<PathBuf>,
+    /// The stick looked for while files wait for it (pending.rs).
+    pub(crate) watch: pending::Watch,
 }
 
 impl App {
@@ -380,6 +383,7 @@ impl App {
             holt_since: false,
             restore: None,
             attach: Vec::new(),
+            watch: pending::Watch::default(),
         }
     }
 
@@ -395,20 +399,27 @@ impl App {
 
     fn steps(&mut self, ui: &mut dyn Ui) -> Exit {
         loop {
-            let g = match self.step {
-                Step::Start => self.start(ui),
-                Step::Machine => self.machine_screen(ui),
-                Step::Location => self.location_screen(ui),
-                Step::Network => self.network(ui),
-                Step::Repository => self.repository(ui),
-                Step::Recovery => self.recovery(ui),
-                Step::Which => self.which(ui),
-                Step::Snapshot => self.snapshot(ui),
-                Step::Disks => self.disks(ui),
-                Step::Passphrase(n) => self.passphrase(ui, n),
-                Step::Resume => self.resume_screen(ui),
-                Step::Review => self.review_screen(ui),
-                Step::Restore => self.restore_screen(ui),
+            // Files waiting for the stick, and the stick back (pending.rs):
+            // looked for before each screen but the first.
+            let back = if self.step == Step::Start { None } else { self.stick_back(ui) };
+            let g = if let Some(g) = back {
+                g
+            } else {
+                match self.step {
+                    Step::Start => self.start(ui),
+                    Step::Machine => self.machine_screen(ui),
+                    Step::Location => self.location_screen(ui),
+                    Step::Network => self.network(ui),
+                    Step::Repository => self.repository(ui),
+                    Step::Recovery => self.recovery(ui),
+                    Step::Which => self.which(ui),
+                    Step::Snapshot => self.snapshot(ui),
+                    Step::Disks => self.disks(ui),
+                    Step::Passphrase(n) => self.passphrase(ui, n),
+                    Step::Resume => self.resume_screen(ui),
+                    Step::Review => self.review_screen(ui),
+                    Step::Restore => self.restore_screen(ui),
+                }
             };
             match g {
                 Go::To(s) => {
@@ -535,6 +546,12 @@ impl App {
             // `damaged`, and any state this doesn't know.
             _ => Some(s::LOCATION_DAMAGED),
         };
+        let mut st = st;
+        // What partition N is now, for the check before a write there
+        // (report.rs's stale_dev; rescue-ram.md, L4).
+        if self.wh.os == Os::Linux && !st.from_ram_copy {
+            st.fat_id = st.dev.as_deref().filter(|d| report::plain_dev(d)).and_then(|d| self.sys.fat_id(Path::new(d)));
+        }
         self.stick = Some(st);
         match why {
             None => {
@@ -1804,6 +1821,30 @@ pub fn run_base() -> PathBuf {
         Ok(d) if d.starts_with('/') => PathBuf::from(d),
         _ => PathBuf::from(crate::secret::default_dir()),
     }
+}
+
+/// `bko-rescue --save-pending` (pending.rs): the files waiting for the
+/// stick saved on it when it is plugged in, without asking; one line each
+/// on standard output.  The exit status: 0 when nothing waits or all were
+/// saved.
+pub fn save_pending_now() -> i32 {
+    let base = run_base();
+    let session = match Session::new(&base) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bko-rescue: {}: {}: {}", s::SESSION_FAILED, base.display(), crate::text::ascii(&e.to_string()));
+            return 1;
+        }
+    };
+    let scratch = session.dir.clone();
+    let sys = sys::RealSys::new(base, scratch);
+    let wh = Where { os: Os::this(), ssh: false, serial: false };
+    let mut app = App::new(Box::new(sys), session, Opts { holt: None, rustic: "rustic-bko".to_string(), dry_run: false }, wh);
+    let (lines, code) = app.save_now();
+    for l in lines {
+        println!("{}", crate::text::ascii(&l));
+    }
+    code
 }
 
 /// `bko-rescue` with no hidden option: the screens, full screen or plain

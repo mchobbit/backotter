@@ -15,8 +15,14 @@
 # a run from RAM: backotter/stick.json, settings.toml, and each machine's
 # system.json, system.prev.json and their .sha256, nothing else (no keys, no
 # reports, no logs), each within the size bko-holt stick reads, and
-# source.json, which partition the copy came from.  bko-holt stick reads the
-# copy only once that stick is gone (R5b); nothing writes it back.
+# source.json, which partition the copy came from and which machine folders
+# it left out.  bko-holt stick reads the copy only once that stick is gone
+# (R5b); nothing writes it back.
+#
+# The keys come first and sshd is started without waiting for it, then the
+# copy is made; the unit ends once both are done, and the consoles, where
+# bko-rescue runs, wait for it (backotter-key-access.service's Before=;
+# rescue-ram.md, L3).
 
 set -euo pipefail
 
@@ -45,6 +51,7 @@ done < <(lsblk -lnpo NAME,TYPE "/dev/$disk")
 small_max=$((64 << 10))
 system_max=$((64 << 20))
 machines_max=64
+left_out_max=100
 uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
 # ci_find DIR NAME: DIR's entry named NAME, case aside (FAT may show a short
@@ -84,9 +91,14 @@ copy_one() {
 # copy_config MNT DEV: the copy in RAM of the config partition DEV, mounted
 # at MNT (docs/design/rescue-ram.md, R5a), made in a new directory and put in
 # place whole.  Its memory budget is a quarter of the memory available.
+# source.json's left_out names the machine folders the copy leaves out, as
+# bko-holt stick leaves them out of the stick (L4): not_install_id (a folder
+# not named by an install ID) and over_limit (past the first MACHINES_MAX
+# install IDs by name); at most left_out_max of them, each name cut to 64
+# characters, so that source.json stays well inside bko-holt's 64 KiB.
 copy_config() {
-    local from=$1 dev=$2 new top m d id ids=() avail partuuid serial label image_id
-    local copied=0 complete=true budget
+    local from=$1 dev=$2 new top m d id ids=() others=() avail partuuid serial label image_id
+    local copied=0 complete=true budget over=()
     top=$(ci_find "$from" backotter) && [[ -d $top && ! -L $top ]] || return 0
     avail=$(awk '/^MemAvailable:/ { print $2 * 1024; exit }' /proc/meminfo)
     budget=$((${avail:-0} / 4))
@@ -98,13 +110,23 @@ copy_config() {
         return 1
     fi
     if m=$(ci_find "$top" machines) && [[ -d $m && ! -L $m ]]; then
-        # Install IDs only (stick.rs's is_uuid), the first MACHINES_MAX by name.
+        # Install IDs only (stick.rs's is_uuid), the first MACHINES_MAX by
+        # name; the other folders are recorded as left out.
         for d in "$m"/*; do
             id=${d##*/}
-            [[ -d $d && ! -L $d && $id =~ $uuid_re ]] && ids+=("$id")
+            [[ -d $d && ! -L $d ]] || continue
+            if [[ $id =~ $uuid_re ]]; then
+                ids+=("$id")
+            else
+                others+=("$id")
+            fi
         done
         if ((${#ids[@]})); then
-            mapfile -t ids < <(printf '%s\n' "${ids[@]}" | LC_ALL=C sort | head -n "$machines_max")
+            mapfile -t ids < <(printf '%s\n' "${ids[@]}" | LC_ALL=C sort)
+            if ((${#ids[@]} > machines_max)); then
+                over=("${ids[@]:machines_max}")
+                ids=("${ids[@]:0:machines_max}")
+            fi
         fi
         # Every machine's system.json before any machine's previous one.
         for id in "${ids[@]}"; do
@@ -128,17 +150,25 @@ copy_config() {
     label=$(blkid -p -o value -s LABEL "$dev" 2>/dev/null) || label=
     image_id=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("image_id") or "")' \
         /cdrom/.disk/backotter.json 2>/dev/null) || image_id=
-    python3 -c 'import json, sys, time
+    # The folders left out, NAME NUL WHY NUL each, sorted by name.
+    {
+        for d in "${others[@]}"; do printf '%s\0not_install_id\0' "$d"; done
+        for d in "${over[@]}"; do printf '%s\0over_limit\0' "$d"; done
+    } | python3 -c 'import json, sys, time
 keys = ("partuuid", "fat_serial", "label", "image_id")
 d = {"format": "backotter-config-copy", "schema": 1}
 d.update({k: (v or None) for k, v in zip(keys, sys.argv[2:6])})
 d["copied"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 d["complete"] = sys.argv[6] == "true"
 d["bytes"] = int(sys.argv[7])
-with open(sys.argv[1], "x") as f:
-    json.dump(d, f, indent=2)
-    f.write("\n")' "$new/source.json" "$partuuid" "$serial" "$label" "$image_id" "$complete" "$copied" ||
-        { rm -rf "$new"; return 1; }
+raw = sys.stdin.buffer.read().split(b"\0")
+pairs = sorted(zip(raw[0:-1:2], raw[1::2]))
+d["left_out"] = [{"name": n.decode("utf-8", "replace")[:64], "why": w.decode()}
+                 for n, w in pairs[:int(sys.argv[8])]]
+with open(sys.argv[1], "x", encoding="utf-8") as f:
+    json.dump(d, f, indent=2, ensure_ascii=False)
+    f.write("\n")' "$new/source.json" "$partuuid" "$serial" "$label" "$image_id" "$complete" "$copied" \
+        "$left_out_max" || { rm -rf "$new"; return 1; }
     chmod 600 "$new/source.json"
     rm -rf "$run/config"
     mv -T "$new" "$run/config" || { rm -rf "$new"; return 1; }
@@ -146,12 +176,35 @@ with open(sys.argv[1], "x") as f:
         echo "key-access: the copy of the stick's settings in RAM left files out: over a quarter of the memory available" >&2
 }
 
+# remote_access: the keys read into $keys (and $hostkey) let in: the host key
+# put in place, the user and its sudo made, and sshd's start queued without
+# waiting for it, so that the copy of the settings below doesn't hold sshd
+# back.  Fails at the first step that fails.
+remote_access() {
+    if [[ -s $hostkey ]]; then
+        install -m 600 "$hostkey" /etc/ssh/ssh_host_ed25519_key || return 1
+        ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key >/etc/ssh/ssh_host_ed25519_key.pub || return 1
+        rm -f "$hostkey"
+    fi
+    if ! id "$user" >/dev/null 2>&1; then
+        useradd --create-home --shell /bin/bash --comment "BackOtter remote access" "$user" || return 1
+    fi
+    install -d -m 700 -o "$user" -g "$user" "/home/$user/.ssh" || return 1
+    install -m 600 -o "$user" -g "$user" "$keys" "/home/$user/.ssh/authorized_keys" || return 1
+    # The account has no password to give sudo.
+    local sudoers=/etc/sudoers.d/backotter-keys
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" >"$sudoers.new" || return 1
+    chmod 440 "$sudoers.new" || return 1
+    visudo -cq -f "$sudoers.new" || return 1
+    mv "$sudoers.new" "$sudoers" || return 1
+    systemctl start --no-block ssh.service
+}
+
 mkdir -p -m 700 "$run"
 mnt=$(mktemp -d "$run/config.XXXXXX")
 trap 'umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true' EXIT
 mount -t vfat -o ro,nosuid,nodev,noexec "$config" "$mnt"
-(umask 077; copy_config "$mnt" "$config") ||
-    echo "key-access: no copy of the stick's settings in RAM: bko-holt stick reads the stick only" >&2
+# The keys first (rescue-ram.md, L3).
 keys=$run/authorized_keys
 : >"$keys"
 chmod 600 "$keys"
@@ -166,30 +219,27 @@ hostkey=$run/ssh_host_ed25519_key
 if grep -qs 'BEGIN OPENSSH PRIVATE KEY' "$mnt/backotter/ssh_host_ed25519_key"; then
     (umask 077; tr -d '\r' <"$mnt/backotter/ssh_host_ed25519_key" >"$hostkey")
 fi
-umount "$mnt"
-if [[ ! -s $keys ]]; then
+access=off
+if [[ -s $keys ]]; then
+    if remote_access; then
+        access=on
+    else
+        access=failed
+        echo "key-access: remote access couldn't be turned on" >&2
+    fi
+else
     rm -f "$keys" "$hostkey"
-    exit 0
 fi
-if [[ -s $hostkey ]]; then
-    install -m 600 "$hostkey" /etc/ssh/ssh_host_ed25519_key
-    ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key >/etc/ssh/ssh_host_ed25519_key.pub
-    rm -f "$hostkey"
-fi
+# Then the copy of the settings, while the partition is still mounted, once.
+(umask 077; copy_config "$mnt" "$config") ||
+    echo "key-access: no copy of the stick's settings in RAM: bko-holt stick reads the stick only" >&2
+umount "$mnt"
+case $access in
+    off) exit 0 ;;
+    failed) rm -f "$hostkey"; exit 1 ;;
+esac
 
-if ! id "$user" >/dev/null 2>&1; then
-    useradd --create-home --shell /bin/bash --comment "BackOtter remote access" "$user"
-fi
-install -d -m 700 -o "$user" -g "$user" "/home/$user/.ssh"
-install -m 600 -o "$user" -g "$user" "$keys" "/home/$user/.ssh/authorized_keys"
-
-# The account has no password to give sudo.
-sudoers=/etc/sudoers.d/backotter-keys
-printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$user" >"$sudoers.new"
-chmod 440 "$sudoers.new"
-visudo -cq -f "$sudoers.new"
-mv "$sudoers.new" "$sudoers"
-
+# Waits for the start queued above.
 systemctl start ssh.service
 
 {

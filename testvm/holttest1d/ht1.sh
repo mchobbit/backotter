@@ -2166,6 +2166,16 @@ echo "cmdline $(cat /proc/cmdline)"'
 # The firmware's Secure Boot and setup mode (efivarfs: the value is the
 # byte after the 4-byte attributes), the source's and each restored boot's.
 GNOMEOS_SB='for v in SecureBoot SetupMode; do echo "$v $(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d " ")"; done'
+# FILE, a GNOMEOS_SB record, in words for the report: "SecureBoot 1
+# SetupMode 0"; a variable it couldn't read "absent" (firmware without Secure
+# Boot has neither: gnomeos51's OVMF), and Secure Boot then off.  The records
+# themselves are compared as they are.
+gnomeos_sb_words() {
+    local w
+    w=$(sed -E 's/^([A-Za-z]+) *$/\1 absent/' "$1" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+    [[ $w != "SecureBoot absent"* ]] || w+=": Secure Boot off (no SecureBoot variable)"
+    echo "${w:-unread}"
+}
 # The console's prompt for the root's key (systemd-cryptsetup's, through
 # ask-password; console-boot.py types the recovery key at it).
 GNOMEOS_PROMPT='please enter (recovery key|passphrase) for disk'
@@ -2175,8 +2185,10 @@ GNOMEOS_PROMPT='please enter (recovery key|passphrase) for disk'
 # copy the initrd reads) and systemd-pcrlock predict, for judge.py
 # gnomeos-tpm, which keeps only the token's policy fields, the PCRs and
 # SHA-256es (never the sealed blob nor pcrlock.json's encrypted PIN).
+# luksDump --dump-json-metadata ends its JSON without a newline (gn7a's
+# record read "}== enroll"), hence the echo after it.
 GNOMEOS_TPM='ls /boot/loader >/dev/null 2>&1; r=/dev/disk/by-partlabel/root
-echo "== luks"; cryptsetup luksDump --dump-json-metadata "$r" 2>&1
+echo "== luks"; cryptsetup luksDump --dump-json-metadata "$r" 2>&1; echo
 echo "== enroll"; systemd-cryptenroll "$r" 2>&1
 echo "== pcrlock-json"; cat /var/lib/systemd/pcrlock.json 2>&1; echo
 echo "== credentials"; sha256sum /boot/loader/credentials/* 2>&1
@@ -2280,7 +2292,7 @@ gnomeos_source() {
     sshk "$gkey" 'mkdir -p /.bko-holt/rawpart' ||
         { bad "gnomeos: make /.bko-holt/rawpart in the source's root (the raw images' mount point for the backup)"; return 1; }
     printf '%s\n' "$booted" "${others[@]}" > "$L/source-gnomeos-versions.txt"
-    ok "gnomeos: the source booted its default $booted$( ((${#others[@]})) && echo ", ${others[*]} by bootctl set-oneshot and $booted again"), each with its own IMAGE_VERSION, /usr slot (its usrhash= halves) and UKI ($(tr '\n' ' ' < "$L/source-gnomeos-sb.txt" | sed 's/ $//'))"
+    ok "gnomeos: the source booted its default $booted$( ((${#others[@]})) && echo ", ${others[*]} by bootctl set-oneshot and $booted again"), each with its own IMAGE_VERSION, /usr slot (its usrhash= halves) and UKI ($(gnomeos_sb_words "$L/source-gnomeos-sb.txt"))"
 }
 # VERSION HOW: the restored boot's state (logs/restored-gnomeos-VERSION.txt)
 # held to the source's boot of VERSION.
@@ -2302,9 +2314,9 @@ gnomeos_cell_c() {
     local L=$R/logs n
     sshk "$gkey" "$GNOMEOS_SB" > "$L/restored-gnomeos-sb.txt" 2>&1
     if cmp -s "$L/source-gnomeos-sb.txt" "$L/restored-gnomeos-sb.txt"; then
-        ok "gnomeos: the restored disk's Secure Boot state is the source's ($(tr '\n' ' ' < "$L/restored-gnomeos-sb.txt" | sed 's/ $//'))"
+        ok "gnomeos: the restored disk's Secure Boot state is the source's ($(gnomeos_sb_words "$L/restored-gnomeos-sb.txt"))"
     else
-        bad "gnomeos: the restored disk's Secure Boot state: $(tr '\n' ' ' < "$L/restored-gnomeos-sb.txt"), the source's $(tr '\n' ' ' < "$L/source-gnomeos-sb.txt" 2>/dev/null)"
+        bad "gnomeos: the restored disk's Secure Boot state: $(gnomeos_sb_words "$L/restored-gnomeos-sb.txt"), the source's $(gnomeos_sb_words "$L/source-gnomeos-sb.txt")"
     fi
     [[ -n $GTPM ]] || return 0
     n=$(grep -aciE "$GNOMEOS_PROMPT" "$L/restored-serial.log")

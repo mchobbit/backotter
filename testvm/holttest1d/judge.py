@@ -756,6 +756,50 @@ def gnomeos_missing(before):
     return out
 
 
+GNOMEOS_SWAP_SIZE = re.compile(r"^(boot\.sysupdate\.gnomeos\.swap_files\.\d+|storage\.swaps\.\d+)\.size_bytes$")
+
+
+def gnomeos_swap_files(d):
+    """{loop device: backing file} of a flattened dump's
+    boot.sysupdate.gnomeos.swap_files ({} for a dump that isn't GNOME OS's)."""
+    out, i = {}, 0
+    while f"boot.sysupdate.gnomeos.swap_files.{i}.device" in d:
+        dev, f = d[f"boot.sysupdate.gnomeos.swap_files.{i}.device"], d.get(f"boot.sysupdate.gnomeos.swap_files.{i}.file")
+        if isinstance(dev, str) and dev and isinstance(f, str) and f:
+            out[dev] = f
+        i += 1
+    return out
+
+
+def gnomeos_swap_why(k, a, b):
+    """The dumps' form: why field K of the flattened dumps A (source) and B
+    (restored) may differ, when it is the size of GNOME OS's swap file; None
+    for any other field.  51.1-66 remakes /swap/default-swap at every boot,
+    sized from that boot's RAM, and swaps on it through a loop device
+    (gnome-os.md "What GN6 found"), so each live dump sees the size its own
+    boot made (gn7a gnomeos51: 32768 bytes more on the restored boot of the
+    same 8 GiB guest).  Only size_bytes, of a swap both dumps'
+    boot.sysupdate.gnomeos.swap_files name as the same loop device and
+    backing file: that entry's, and storage.swaps' entry for that loop
+    device.  The rest of the swap is compared as ever; the file's bytes are
+    judge.py fs's, the loop devices IGNORED's."""
+    m = GNOMEOS_SWAP_SIZE.match(k)
+    if not m or not all(isinstance(d.get(k), int) and not isinstance(d.get(k), bool) for d in (a, b)):
+        return None
+    files = gnomeos_swap_files(a)
+    if not files or files != gnomeos_swap_files(b):
+        return None
+    p, dev = m.group(1), a.get(m.group(1) + ".device")
+    if dev not in files or any(d.get(p + ".device") != dev for d in (a, b)):
+        return None
+    if p.startswith("storage.") and any(d.get(p + ".file") != f"/dev/{dev}" for d in (a, b)):
+        return None
+    if p.startswith("boot.") and any(d.get(p + ".file") != files[dev] for d in (a, b)):
+        return None
+    return ("GNOME OS remakes its swap file at every boot, sized from that boot's RAM (/swap/default-swap on a loop device: "
+            "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
+
+
 # A GNOME OS boot's state, as ht1.sh's GNOMEOS_STATE prints it: one "KEY
 # VALUE" line each, IMAGE_VERSION (/usr/lib/os-release), /usr's slot (its
 # dm-verity device's slaves, "GPTNAME=PARTUUID" each, sorted), the command
@@ -924,13 +968,18 @@ def gnomeos_tpm_record(raw):
     (GNOMEOS_TPM_KEYS, never its sealed blob); the PCRs pcrlock.json names
     and its SHA-256 (not its contents: an NV index's PIN, encrypted); the
     ESP's credentials, SHA-256 each; the PCRs systemd-pcrlock predict
-    names.  Lines "KEY VALUE", as gnomeos_policy reads them."""
+    names.  Lines "KEY VALUE", as gnomeos_policy reads them.  A header may
+    follow the last section's text on its line: a command whose output lacks
+    a final newline (cryptsetup luksDump --dump-json-metadata's JSON, gn7a's
+    "}== enroll"); that text stays the last section's."""
     import hashlib
     sec, cur = {}, None
     for line in raw.splitlines(keepends=True):
-        m = re.match(r"^== (luks|enroll|pcrlock-json|credentials|predict)\s*$", line)
+        m = re.match(r"^(.*?)== (luks|enroll|pcrlock-json|credentials|predict)\s*$", line)
         if m:
-            cur = m.group(1)
+            if cur and m.group(1):
+                sec[cur] += m.group(1) + "\n"
+            cur = m.group(2)
             sec.setdefault(cur, "")
             continue
         if cur:
@@ -4209,6 +4258,8 @@ def main():
                 and a.get(m.group(1) + ".file") == b.get(m.group(1) + ".file") \
                 and isinstance(va, int) and isinstance(vb, int) and 0 < va - vb <= va // 1024:
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
+        if not why:
+            why = gnomeos_swap_why(k, a, b)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")

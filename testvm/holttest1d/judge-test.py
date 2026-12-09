@@ -1672,6 +1672,62 @@ class SwapFileExtents(unittest.TestCase):
         self.assertIn("DIFF storage.swaps.0.size_bytes", out)
 
 
+class GnomeOsSwapFile(unittest.TestCase):
+    """HoltTest1 gn7a gnomeos51 (Cinqcent): GNOME OS 51.1-66 remakes
+    /swap/default-swap at every boot, sized from the boot's RAM, and swaps on
+    it through /dev/loop0; the restored boot's dump saw 32768 bytes more than
+    the source's last boot.  Only that swap's size_bytes, in a GNOME OS dump."""
+
+    judge = Geli.judge
+    SRC, DST = 33255370752, 33255337984
+
+    def gnomeos(self, size, swap_files=True, file="/swap/default-swap", priority=-1):
+        d = dump([disk("vda", 64 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB), gpt=True)], gpt=True)],
+                 swaps=[{"file": "/dev/loop0", "type": "partition", "size_bytes": size, "used_bytes": 0, "priority": priority, "device": "loop0"}])
+        gn = {"layout": "gnomeos", "booted_version": GN_V2}
+        if swap_files:
+            gn["swap_files"] = [{"device": "loop0", "file": file, "size_bytes": size}]
+        d["boot"] = dict(d.get("boot") or {}, sysupdate={"booted_version": GN_V2, "gnomeos": gn})
+        return d
+
+    def test_gnome_os_swap_files_size_is_each_boots(self):
+        rc, out = self.judge(self.gnomeos(self.SRC), self.gnomeos(self.DST))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("GNOME OS remakes its swap file at every boot", out)
+        self.assertIn("2: boot.sysupdate.gnomeos.swap_files.0.size_bytes, storage.swaps.0.size_bytes", out)
+        self.assertIn("0 differences, 2 ignored", out)
+
+    def test_not_gnome_os_still_counts(self):
+        src, dst = self.gnomeos(self.SRC), self.gnomeos(self.DST)
+        for d in (src, dst):
+            del d["boot"]["sysupdate"]
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.0.size_bytes", out)
+        rc, out = self.judge(self.gnomeos(self.SRC, swap_files=False), self.gnomeos(self.DST, swap_files=False))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.0.size_bytes", out)
+
+    def test_the_rest_of_the_swap_still_counts(self):
+        # Another backing file: neither size excused, the file a DIFF.
+        rc, out = self.judge(self.gnomeos(self.SRC), self.gnomeos(self.DST, file="/swap/other"))
+        self.assertEqual(rc, 1, out)
+        for k in ("boot.sysupdate.gnomeos.swap_files.0.file", "boot.sysupdate.gnomeos.swap_files.0.size_bytes", "storage.swaps.0.size_bytes"):
+            self.assertIn(f"DIFF {k}", out)
+        rc, out = self.judge(self.gnomeos(self.SRC), self.gnomeos(self.DST, priority=5))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.0.priority", out)
+        self.assertIn("1 differences, 2 ignored", out)
+        # A partition's swap beside it: its size still counts.
+        src, dst = self.gnomeos(self.SRC), self.gnomeos(self.DST)
+        for d, n in ((src, 2147479552), (dst, 2147291136)):
+            d["storage"]["swaps"].append({"file": "/dev/vda2", "type": "partition", "size_bytes": n, "used_bytes": 0, "priority": -2, "device": "vda2"})
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.swaps.1.size_bytes", out)
+        self.assertIn("1 differences, 2 ignored", out)
+
+
 class QemuMachineVersion(unittest.TestCase):
     """HoltTest2 ubuntu24-luks, ubuntu24-uefi, truenas25 on cinqcent
     (2026-11-14): the farm's QEMU went 10.0 to 11.1 between the source's dump
@@ -3164,7 +3220,7 @@ GNOMEOS_STATE=STATE GNOMEOS_SB=SB GNOMEOS_TPM=TPM
 sshk() { shift; echo "ssh $*" >> "$R/calls"
     case $1 in
         STATE) cat "$R/state-$(cat "$R/booted")" ;;
-        SB) printf 'SecureBoot %s\nSetupMode 0\n' "${SB:-0}" ;;
+        SB) if [[ ${SB:-0} == absent ]]; then printf 'SecureBoot \nSetupMode \n'; else printf 'SecureBoot %s\nSetupMode 0\n' "${SB:-0}"; fi ;;
         TPM) cat "$R/tpm-raw" ;;
         "bootctl list --json=short") [[ -z ${NOLIST:-} ]] || return 1; echo '[{"id": "gnomeos_51.1-66.efi"}, {"id": "gnomeos_51.1.efi"}, {"id": "gnomeos_51.1.efi@1"}]' ;;
         "bootctl set-oneshot "*) v=${1#bootctl set-oneshot gnomeos_}; echo "${v%.efi}" > "$R/next" ;;
@@ -3176,7 +3232,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -3215,6 +3271,8 @@ eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_oneshot() {/,
                                  "down", "up", "ssh STATE", "ssh SB", "ssh mkdir -p /.bko-holt/rawpart"])
         self.assertEqual(logs["source-gnomeos-versions.txt"], [GN_V2, GN_V1])
         self.assertEqual(logs[f"source-gnomeos-{GN_V1}.txt"], self.state(GN_V1).splitlines())
+        rep, _, _ = self.fake("gnomeos_source", states, SB="absent")
+        self.assertRegex(rep[0], r"UKI \(SecureBoot absent SetupMode absent: Secure Boot off \(no SecureBoot variable\)\)$")
         # Without bootctl list: the file name.
         rep, calls, _ = self.fake("gnomeos_source", states, NOLIST="1")
         self.assertEqual(rep[-1], "rc 0 fails 0", rep)
@@ -3272,6 +3330,83 @@ eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_oneshot() {/,
         self.assertEqual(j.gnomeos_policy("\n".join(rec3)), "no systemd-tpm2 token recorded")
         self.assertEqual(j.gnomeos_tpm_record("")[0], "tokens unread (no LUKS2 JSON from cryptsetup luksDump --dump-json-metadata, nor systemd-cryptenroll's list)")
 
+    @staticmethod
+    def tpm_raw_gn7a():
+        """GNOMEOS_TPM's output on gn7a's restored gnomeos51-tpm, its secrets
+        and hashes swapped for dummies: luksDump's JSON as cryptsetup prints
+        it (json-c's indent of 2, no space after the colon) with no final
+        newline, so "== enroll" followed it on its line; a pcrlock-only
+        token (tpm2-pcrs [], pcrlock.json's PCR 3, a signed policy over 11);
+        systemd-pcrlock predict's PCRs 3 and 13."""
+        def slot(salt, offset):
+            return {"type": "luks2", "key_size": 64, "af": {"type": "luks1", "stripes": 4000, "hash": "sha512"},
+                    "area": {"type": "raw", "offset": offset, "size": "258048", "encryption": "aes-xts-plain64", "key_size": 64},
+                    "kdf": {"type": "pbkdf2", "hash": "sha512", "iterations": 1000, "salt": salt}}
+        luks = {"keyslots": {"2": slot("dummy-salt-2", "548864"), "0": slot("dummy-salt-0", "32768")},
+                "tokens": {"1": {"type": "systemd-recovery", "keyslots": ["2"]},
+                           "2": {"type": "systemd-tpm2", "keyslots": ["0"], "tpm2-blob": ["dummy-blob-1", "dummy-blob-2"],
+                                 "tpm2-pcrs": [], "tpm2-pcr-bank": "sha256", "tpm2-primary-alg": "ecc",
+                                 "tpm2-policy-hash": ["dummy-policy-hash-1", "dummy-policy-hash-2"], "tpm2_pcrlock": True,
+                                 "tpm2_pubkey_pcrs": [11], "tpm2_pubkey": "dummy-pubkey", "tpm2_srk": "dummy-srk",
+                                 "tpm2_pcrlock_nv": "dummy-nv"}},
+                "segments": {"0": {"type": "crypt", "offset": "16777216", "size": "dynamic", "iv_tweak": "0",
+                                   "encryption": "aes-xts-plain64", "sector_size": 512}},
+                "digests": {"0": {"type": "pbkdf2", "keyslots": ["2", "0"], "segments": ["0"], "hash": "sha256",
+                                  "iterations": 375027, "salt": "dummy-digest-salt", "digest": "dummy-digest"}},
+                "config": {"json_size": "12288", "keyslots_size": "16744448"}}
+        lock = {"pcrBank": "sha256", "pcrValues": [{"pcr": 3, "values": ["11" * 32, "22" * 32]}], "nvIndex": 25379136,
+                "nvHandle": "dummy-nv-handle", "nvPublic": "dummy-nv-public", "srkHandle": "dummy-srk-handle",
+                "pinPublic": "dummy-pin-public", "pinPrivate": "dummy-pin-private"}
+        pred = {bank: [{"pcr": 3, "values": ["33", "44"]}, {"pcr": 13, "values": ["55"]}] for bank in ("sha1", "sha256", "sha384", "sha512")}
+        return ("== luks\n" + json.dumps(luks, indent=2, separators=(",", ":")) + "== enroll\nSLOT TYPE\n   0 tpm2\n   2 recovery\n"
+                "== pcrlock-json\n" + json.dumps(lock, separators=(",", ":")) + "\n\n== credentials\n" + "cd" * 32 +
+                "  /boot/loader/credentials/pcrlock.00000000000000000000000000000000.cred\n== predict\n" +
+                json.dumps(pred, separators=(",", ":")) + "\n")
+
+    def test_tpm_record_gn7a(self):
+        """gn7a's record: "}== enroll" lost both sections ("tokens unread");
+        the header is read after other text on its line now, and ht1.sh ends
+        luksDump's output with a newline.  PCR 5 is judged on the policy
+        (pcrlock.json's PCRs, the token's, the signed policy's), never on
+        systemd-pcrlock predict's list."""
+        j = FsKdeLinux.judge_mod()
+        raw = self.tpm_raw_gn7a()
+        self.assertIn("\n}== enroll\n", raw)
+        rec = j.gnomeos_tpm_record(raw)
+        self.assertEqual(rec[0], "tokens systemd-recovery systemd-tpm2")
+        self.assertEqual(rec[1], 'tpm2-token {"keyslots": ["0"], "tpm2-pcr-bank": "sha256", "tpm2-pcrs": [], '
+                                 '"tpm2-policy-hash": ["dummy-policy-hash-1", "dummy-policy-hash-2"], "tpm2-primary-alg": "ecc", '
+                                 '"tpm2_pcrlock": true, "tpm2_pubkey_pcrs": [11], "type": "systemd-tpm2"}')
+        self.assertEqual(rec[2], "pcrlock-json-pcrs [3]")
+        self.assertRegex(rec[3], r"^pcrlock-json-sha256 [0-9a-f]{64}$")
+        self.assertEqual(rec[4], "credential pcrlock.00000000000000000000000000000000.cred " + "cd" * 32)
+        self.assertEqual(rec[5], "predict-pcrs [3, 13]")
+        self.assertEqual(len(rec), 6, rec)
+        for secret in ("dummy-blob", "dummy-srk", "dummy-pubkey", "dummy-nv", "dummy-pin", "dummy-salt", "dummy-digest"):
+            self.assertNotIn(secret, "\n".join(rec))
+        self.assertEqual(j.gnomeos_policy("\n".join(rec)),
+                         "PCR 5 is not in the policy: the token binds PCRs none, a signed policy over 11, pcrlock true with pcrlock.json's PCRs 3; "
+                         "systemd-pcrlock predict: 3 13")
+        # With ht1.sh's echo after luksDump: the same record.
+        self.assertEqual(j.gnomeos_tpm_record(raw.replace("}== enroll\n", "}\n== enroll\n")), rec)
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            self.assertRegex(f.read(), r'(?m)^echo "== luks"; cryptsetup luksDump --dump-json-metadata "\$r" 2>&1; echo$')
+        # PCR 5 in predict's list alone isn't in the policy.
+        rec2 = j.gnomeos_tpm_record(raw.replace('{"pcr":13,', '{"pcr":5,'))
+        self.assertEqual(rec2[5], "predict-pcrs [3, 5]")
+        self.assertTrue(j.gnomeos_policy("\n".join(rec2)).startswith("PCR 5 is not in the policy"))
+        # Through the command line, as gnomeos_tpm runs it.
+        with tempfile.TemporaryDirectory() as t:
+            p, q = os.path.join(t, "raw.txt"), os.path.join(t, "rec.txt")
+            with open(p, "w") as f:
+                f.write(raw)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "gnomeos-tpm", p], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (0, "\n".join(rec) + "\n"), r.stderr)
+            with open(q, "w") as f:
+                f.write(r.stdout)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "gnomeos-policy", q], capture_output=True, text=True)
+            self.assertTrue(r.stdout.startswith("PCR 5 is not in the policy"), r.stdout + r.stderr)
+
     def test_cell_c(self):
         src = {"source-gnomeos-sb.txt": "SecureBoot 1\nSetupMode 0\n", "restored-serial.log": "boot\nlogin:\n", "tpm-raw": self.TPM_RAW,
                "source-tpm-policy.txt": "tokens systemd-recovery systemd-tpm2\n"}
@@ -3292,6 +3427,15 @@ eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_oneshot() {/,
         rep, calls, _ = self.fake("gnomeos_cell_c", {}, source=src, SB="1")
         self.assertEqual(rep[-1], "rc 0 fails 0", rep)
         self.assertEqual(calls, ["ssh SB"])
+        # gnomeos51's OVMF without Secure Boot: no SecureBoot nor SetupMode
+        # variable, said so; the records are still compared as they are.
+        nosb = dict(src, **{"source-gnomeos-sb.txt": "SecureBoot \nSetupMode \n"})
+        rep, _, _ = self.fake("gnomeos_cell_c", {}, source=nosb, SB="absent")
+        self.assertEqual(rep, ["PASS gnomeos: the restored disk's Secure Boot state is the source's (SecureBoot absent SetupMode absent: "
+                               "Secure Boot off (no SecureBoot variable))", "rc 0 fails 0"])
+        rep, _, _ = self.fake("gnomeos_cell_c", {}, source=nosb, SB="0")
+        self.assertEqual(rep, ["FAIL gnomeos: the restored disk's Secure Boot state: SecureBoot 0 SetupMode 0, the source's SecureBoot absent "
+                               "SetupMode absent: Secure Boot off (no SecureBoot variable)", "rc 0 fails 1"])
 
     # gnomeos_cell_d over a fake guest: vm_up's console asks for the
     # recovery key (NOPROMPT: doesn't), the Secure Boot state is SB/SM, the

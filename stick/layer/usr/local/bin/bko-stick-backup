@@ -7,10 +7,18 @@
 #
 # On its first run it adds a fourth partition, BKOBACKUP, on the stick's free
 # space and formats it btrfs; later runs reuse it.  Then it backs the installed
-# system up with rustic-bko into backups/machines/<install-id>/repo on that
-# partition, with its disk layout (bko-holt dump), and reads the whole backup
-# back (check --read-data).  It prints "Done" only once everything is on the
-# stick and flushed.
+# system up with rustic-bko into backotter/machines/<install-id>/repo on that
+# partition (the one layout every backup location uses,
+# docs/design/backup-store.md), each snapshot carrying the machine's
+# system.json, its disk layout (bko-holt dump) inside, at /.bko-holt/system.json
+# (--add-file), and reads the whole backup back (check --read-data, and the
+# system.json).  A snapshot is tagged bko-unchecked until that read-back
+# passes.  It prints "Done" only once everything is on the stick and flushed.
+#
+# A machine's folder in the old layout (backups/machines/<install-id>, before
+# 2026-12) moves to the new one at its next run, the same repository: first
+# every snapshot whose check can't be shown to have passed is tagged
+# bko-unchecked (holt-json.md's open question 46), then the folder moves.
 #
 #   --password-file FILE  the repository's password, from a file in RAM (tmpfs):
 #                         for test benches.  Without it the password is typed:
@@ -35,9 +43,10 @@
 # backotter/stick-backup/.  Every check that can refuse comes before the first
 # write, so a refused run leaves the stick and the disks as they were.  Its log stays in RAM (/run/backotter/stick-backup)
 # until partition 4 is mounted, then goes to
-# backups/machines/<install-id>/logs/<UTC stamp>/ there.  After a PASS it
+# backotter/machines/<install-id>/logs/<UTC stamp>/ there.  After a PASS it
 # writes restorable.json at partition 4's top: the stick holds a finished
-# backup, which bko-stick-restore can restore.
+# backup, which GRUB's restore entries test for (the backup's own "checked"
+# is its tag alone).
 #
 # Handles plain partitions holding ext2/3/4, XFS, vfat and swap.  It stops at
 # LUKS, LVM, md RAID, btrfs, ZFS or anything else on the internal disks; at
@@ -64,6 +73,7 @@ SRC_SNAP=/mnt/bko-src               # the path the snapshots hold, as bko-realwo
 PW= PW_OURS=no DRY=no POWEROFF=no WROTE=no NEW_PART=no NEW_REPO=no ON_STICK=no
 TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no OLD_SB= OLD_USED= S0_PENDING=no SAVED=
 STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
+REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
 GIB=1073741824
 EXCL=() PREV=() CAND_DONE=no
 declare -A CAND=()                  # folder it may leave out -> its bytes
@@ -88,6 +98,10 @@ done
 
 # shellcheck source=bko-stick-lib
 . "$(dirname "$(readlink -f "$0")")/bko-stick-lib" || { echo "bko-stick-backup: no bko-stick-lib beside it" >&2; exit 2; }
+# The store's helper (docs/design/backup-store.md): system.json, backups.txt,
+# open question 46's tags.
+STOREPY=$(dirname "$(readlink -f "$0")")/bko-store
+[[ -x $STOREPY ]] || { echo "bko-stick-backup: no bko-store beside it" >&2; exit 2; }
 
 # The stick's GPT as sfdisk reads it off the disk: "N START SIZE NAME TYPE
 # UUID" a line, NAME "-" when empty.  Fails on anything but a GPT.
@@ -309,11 +323,19 @@ finish() {
         # Not sudo's lines: they carry whole command lines, a password among them.
         journalctl -b --no-pager 2>/dev/null | grep -vE ' sudo(\[[0-9]+\])?: ' | gzip -c >"$LOGDIR/journal.txt.gz"
         [[ -d /run/bko-holt/log ]] && cp -r /run/bko-holt/log "$LOGDIR/bko-holt-log" 2>&1 | tee -a "$LOG"
+        # backups.txt follows the repository whatever happened (it can
+        # always be rebuilt from it: backup-store.md).
+        if [[ -n ${RUSTIC[0]+x} && -e $REPO/config && $REPO == "$MDIR/repo" ]] &&
+            "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-end.json" 2>>"$LOG"; then
+            "$STOREPY" backups-txt "$WORK/snapshots-end.json" "$MDIR/backups.txt" --hostname "$host" 2>>"$LOG" ||
+                say "backups.txt couldn't be written"
+        fi
         {
             echo "$RESULT"
             [[ -z $REASON ]] || echo "$REASON"
             echo "step: $STEP"
             echo "repository: ${MDIR:-none}/repo"
+            [[ -z $SNAP_ID ]] || echo "snapshot: $SNAP_ID$([[ $SNAP_CHECKED == yes ]] || echo ", tagged bko-unchecked")"
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
         } >"$LOGDIR/RESULT"
     fi
@@ -326,6 +348,9 @@ finish() {
         DRY) say "Dry run: nothing was written." ;;
         *)
             say "RESULT: FAIL: $REASON"
+            if [[ -n $SNAP_ID && $SNAP_CHECKED == no ]]; then
+                say "The backup failed: its snapshot $SNAP_ID stays in the repository, tagged bko-unchecked (its files may still be good; a restore doesn't choose it for you)."
+            fi
             if [[ $WROTE == no ]]; then
                 say "Nothing was written: the stick and the internal disks are as they were."
             else
@@ -334,7 +359,7 @@ finish() {
             ;;
     esac
     if [[ $ON_STICK == yes ]]; then
-        say "Logs: backups/machines/${MDIR##*/}/logs/$STAMP on the stick's $NAME partition."
+        say "Logs: backotter/machines/${MDIR##*/}/logs/$STAMP on the stick's $NAME partition."
     else
         say "Logs: $WORK (in RAM: gone at shutdown)."
     fi
@@ -373,7 +398,7 @@ trap finish EXIT
 trap 'die "interrupted during: $STEP"' INT TERM HUP
 LOG=$WORK/run.log
 : >"$LOG" || die "can't write $LOG"
-rm -f "$RUN"/log/{init,open,backup,snapshots,check}.log
+rm -f "$RUN"/log/{init,open,backup,snapshots,check,tag,tag-q46}.log
 [[ $DRY == yes ]] && say "dry run: nothing will be written"
 
 if [[ -n $PW ]]; then
@@ -410,6 +435,14 @@ for c in sgdisk sfdisk partx blkid mkfs.btrfs btrfs dumpe2fs du flock; do
     command -v "$c" >/dev/null || die "this stick has no $c"
 done
 copy_tools "$CFG"
+# Each snapshot carries the machine's system.json (backup-store.md): a
+# rustic-bko without --add-file (before 0.12.0+backotter.5) can't.
+[[ $("$BIN/rustic-bko" backup --help 2>&1) == *--add-file* ]] ||
+    die "this stick's rustic-bko ($("$BIN/rustic-bko" --version 2>/dev/null | head -n 1)) has no --add-file, which each backup needs to carry its own layout: write a newer image to the stick"
+# The users' desktop keyboard layouts too, where this bko-holt reads them
+# (holt-json.md's open question 33).
+DUMP_EXTRA=()
+[[ $("$BIN/bko-holt" dump --help 2>&1) != *--keyboard-desktop* ]] || DUMP_EXTRA=(--keyboard-desktop)
 run cat "$marker"
 run uname -a
 run lsblk -o NAME,SIZE,TYPE,TRAN,RM,RO,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINT,MODEL,SERIAL
@@ -534,13 +567,31 @@ say "machine: ${host:-no hostname}, $os, folder $mid"
 step "reading the layout"
 chroot_dump "$WORK/layout.json" || die "$DUMP_WHY"
 
-MDIR=$BK/backups/machines/$mid
+# The one layout (backup-store.md): backotter/machines/<install-id>.  An old
+# stick's folder, backups/machines/<install-id>, moves there in this run
+# (after the confirm screen); until then its repository is read where it is.
+STORE=$BK/backotter
+MDIR=$STORE/machines/$mid
+OLD_MDIR=$BK/backups/machines/$mid
 REPO=$MDIR/repo
+SYSID=$("$STOREPY" system-id "$mid") || die "can't name machine $mid by a UUID"
+SNAPHOST=$host
+if [[ $NEW_PART == no && -z $HALF ]]; then
+    if [[ -e $MDIR/repo/config ]]; then
+        if [[ -e $OLD_MDIR ]]; then
+            OLD_LEFT=yes
+            say "backups/machines/$mid is still there beside its moved copy (a move stopped before removing it): this run removes it"
+        fi
+    elif [[ -e $OLD_MDIR/repo/config ]]; then
+        MIGRATE=yes REPO=$OLD_MDIR/repo
+        say "this machine's folder is in the old layout (backups/machines/$mid): this run moves it to backotter/machines/$mid, the same repository"
+    fi
+fi
 [[ $NEW_PART == no && -z $HALF && -e $REPO/config ]] || NEW_REPO=yes
 say "repository: $([[ $NEW_REPO == yes ]] && echo new || echo "this machine's, on partition $PARTNO")"
 used=$(src_used_bytes)
-if [[ $NEW_REPO == no && -s $MDIR/excluded.txt ]]; then
-    while IFS=$'\t' read -r _ p; do [[ -n $p ]] && PREV+=("$p"); done <"$MDIR/excluded.txt"
+if [[ $NEW_REPO == no && -s ${REPO%/repo}/excluded.txt ]]; then
+    while IFS=$'\t' read -r _ p; do [[ -n $p ]] && PREV+=("$p"); done <"${REPO%/repo}/excluded.txt"
     [[ ${#PREV[@]} -eq 0 ]] || say "the last backup left out: ${PREV[*]}"
 fi
 if [[ ${#EXCL[@]} -gt 0 ]]; then
@@ -649,6 +700,14 @@ print(best["summary"].get("total_bytes_processed", "") if best else "")' "$WORK/
     step "checking the stick's room"
     check_room
 fi
+TAGQ=()
+if [[ $MIGRATE == yes ]]; then
+    # Open question 46 (holt-json.md): on an old stick a failed read-back
+    # left its snapshot untagged, so before the move every snapshot whose
+    # check can't be shown to have passed is tagged bko-unchecked.
+    mapfile -t TAGQ < <("$STOREPY" q46 "$OLD_MDIR/README.txt" "$WORK/snapshots-before.json" 2>"$WORK/q46.why")
+    say "the move tags ${#TAGQ[@]} snapshot(s) bko-unchecked first: $(head -n 1 "$WORK/q46.why")${TAGQ[*]:+ (${TAGQ[*]})}"
+fi
 
 # ---- 4. Confirm ---------------------------------------------------------------------
 
@@ -671,6 +730,9 @@ STEP="waiting for confirmation"
         echo "Partition $PARTNO ($P4) is there, unfinished: this will finish the partition a stopped run left ($([[ $HALF == nofs ]] && echo "format it btrfs" || echo "mark its empty btrfs as this stick's"))."
     else
         echo "Partition $PARTNO is there already ($P4, $((room / GIB)) GiB free); this adds a snapshot."
+    fi
+    if [[ $MIGRATE == yes ]]; then
+        echo "This machine's backups move to the stick's new layout (backotter/machines/$mid), the same repository$([[ ${#TAGQ[@]} -eq 0 ]] || echo "; ${#TAGQ[@]} backup(s) whose read-back check can't be shown to have passed are marked unchecked first")."
     fi
     [[ -n $STICK_ID ]] || echo "BACKOTTER's stick.json gets this stick's ID."
     [[ ${#EXTERNALS[@]} -eq 0 ]] || echo "Left alone: ${EXTERNALS[*]}."
@@ -849,28 +911,92 @@ else
     [[ $(json_get "$BK/$MARK" stick_id) == "$STICK_ID" ]] || die "$P4 changed under us"
 fi
 findmnt -nro OPTIONS "$BK" | grep -qE '(^|,)rw(,|$)' || die "$P4 mounted read-only"
-[[ -d $BK/backups ]] || must btrfs subvolume create "$BK/backups"
+# The one layout's top: a subvolume (as backups/ was), its README.txt and
+# store.json (backup-store.md).
+[[ -d $STORE ]] || must btrfs subvolume create "$STORE"
+must "$STOREPY" store-init "$STORE"
+
+# ---- An old stick's folder: to the one layout ------------------------------------------
+
+# rsync-free and space-free: btrfs can't rename across subvolumes (backups/ is
+# one, backotter/ another), so the folder is copied with reflinks (its data
+# shared, not written again), checked to be whole, and only then is the old
+# one removed.  A run stopped half-way leaves the old folder whole: the next
+# run starts the copy again, or, once the copy has its name, removes the old.
+tree_list() { (cd "$1" && find . -printf '%y %m %U %G %s %T@ %p\n' | LC_ALL=C sort); }
+if [[ $MIGRATE == yes ]]; then
+    step "moving this machine's folder to the new layout"
+    if [[ ${#TAGQ[@]} -gt 0 ]]; then
+        # Open question 46: each tag saves the snapshot anew, under a new ID.
+        must "${RUSTIC[@]}" $(rlog tag-q46) tag --add bko-unchecked "${TAGQ[@]}"
+        save_rustic_log tag-q46
+    fi
+    tmp=$STORE/machines/.$mid.moving
+    [[ ! -e $tmp ]] || must rm -rf --one-file-system "$tmp"
+    must cp -a --reflink=always "$OLD_MDIR" "$tmp"
+    tree_list "$OLD_MDIR" >"$WORK/move-old.txt" && tree_list "$tmp" >"$WORK/move-new.txt" &&
+        cmp -s "$WORK/move-old.txt" "$WORK/move-new.txt" ||
+        die "the copy of backups/machines/$mid isn't whole (see the log); the old folder is untouched"
+    must mv -T "$tmp" "$MDIR"
+    must btrfs filesystem sync "$BK"
+    OLD_LEFT=yes
+fi
+if [[ $OLD_LEFT == yes ]]; then
+    [[ -e $MDIR/repo/config ]] || die "backotter/machines/$mid has no repository: the old folder is left as it is"
+    must rm -rf --one-file-system "$OLD_MDIR"
+    must btrfs filesystem sync "$BK"
+    say "moved: backups/machines/$mid is now backotter/machines/$mid"
+fi
+REPO=$MDIR/repo
+RUSTIC=("$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache)
+if [[ $MIGRATE == yes ]]; then
+    "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-before.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the move"
+fi
 
 # The log moves to the stick.
-must mkdir -p "$MDIR/layouts" "$MDIR/logs/$STAMP"
+must mkdir -p "$MDIR/logs/$STAMP"
 cp "$LOG" "$MDIR/logs/$STAMP/run.log" || die "can't write the log to the stick"
 LOGDIR=$MDIR/logs/$STAMP LOG=$MDIR/logs/$STAMP/run.log ON_STICK=yes
 cp "$WORK"/table-*.txt "$WORK"/gpt-before.sgdisk "$WORK"/sector0 "$WORK"/layout.json "$LOGDIR/" 2>/dev/null
 cp "$0" "$LOGDIR/bko-stick-backup.script" 2>/dev/null
 cp "$LIB" "$LOGDIR/bko-stick-lib.script" 2>/dev/null
+cp "$STOREPY" "$LOGDIR/bko-store.script" 2>/dev/null
+cp "$WORK"/rustic-tag-q46.log.gz "$WORK"/q46.why "$WORK"/move-*.txt "$LOGDIR/" 2>/dev/null
 
 # ---- 6. Back up ---------------------------------------------------------------------
 
-step "saving the layout"
-must cp "$WORK/layout.json" "$MDIR/layouts/$STAMP.json"
-must cp "$WORK/layout.json" "$MDIR/layout.json.new"
-must mv "$MDIR/layout.json.new" "$MDIR/layout.json"
-
-step "backing up"
 if [[ $NEW_REPO == yes ]]; then
+    step "making the repository"
     must "${RUSTIC[@]}" $(rlog init) init
     save_rustic_log init
 fi
+step "the machine's system.json"
+# It goes into the snapshot at /.bko-holt/system.json (--add-file), from RAM:
+# not a file system the backup walks.
+"${RUSTIC[@]}" cat config >"$WORK/repo-config.json" 2>>"$LOG" || die "rustic-bko can't read the repository's config"
+repo_id=$(json_get "$WORK/repo-config.json" id) && [[ $repo_id =~ ^[0-9a-f]{8,64}$ ]] || die "the repository's config names no ID"
+seq=1 prev_sys=- cid=
+if [[ -s $WORK/snapshots-before.json ]]; then
+    seq=$(( $(snapshot_ids "$WORK/snapshots-before.json" | wc -l) + 1 ))
+    # When this machine's backups began to carry their own system.json
+    # (layouts_since, stick-config.md "A snapshot whose read-back failed"):
+    # the newest checked snapshot's own says, or is the first.
+    if cid=$("$STOREPY" checked "$WORK/snapshots-before.json") &&
+        "${RUSTIC[@]}" dump "$cid:/.bko-holt/system.json" >"$WORK/prev-system.json" 2>>"$LOG"; then
+        prev_sys=$WORK/prev-system.json
+    fi
+fi
+since=$("$STOREPY" layouts-since "$WORK/snapshots-before.json" "$prev_sys" "${cid:-none}" 2>>"$LOG") || since=
+mkdir -p -m 700 "$WORK/bko" || die "can't make $WORK/bko"
+rm -f "$WORK/bko/system.json"
+# os-release as the installed system reads it: a symlink followed inside it.
+osrel=$(printf '%s\n' /etc/os-release /usr/lib/os-release | resolve_in_src | while read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done)
+must "$STOREPY" system-json --dump "$WORK/layout.json" --install-id "$mid" --out "$WORK/bko/system.json" \
+    --hostname "$host" ${osrel:+--os-release "$osrel"} --repo-url "/mnt/bko-stick-backup/backotter/machines/$mid/repo" \
+    --repo-id "$repo_id" --sequence "$seq" ${since:+--layouts-since "$since"} --written-by "bko-stick-backup ($IMAGE_ID)"
+say "system.json: machine $SYSID, sequence $seq${since:+, layouts_since $since}, $(wc -c <"$WORK/bko/system.json") bytes"
+
+step "backing up"
 # A folder left out keeps itself, its owner, mode and times; for /home, each
 # /home/<user> too, so the users' logins still work after a restore.  The
 # globs are anchored at the backed-up tree, by the folders' real paths.
@@ -881,24 +1007,56 @@ for p in "${EXCL[@]}"; do
     opts+=(--tag "excluded:$p")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
 done
-must "${RUSTIC[@]}" $(rlog backup) backup --set-atime yes "${opts[@]}" "$SRC"
+# /.bko-holt is the backup tool's own name (load never restores it): one the
+# installed system has itself is left out.
+if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
+    say "/.bko-holt is the installed system's own (one an older backup left?): left out, the name is the backup tool's"
+    opts+=(--glob "!$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC")/.bko-holt")
+fi
+# The snapshot's paths are / (--as-path), as bko-rescue and load read them,
+# its host the installed system's, and it is unchecked until the read-back.
+[[ -z $SNAPHOST ]] || opts+=(--host "$SNAPHOST")
+must "${RUSTIC[@]}" $(rlog backup) backup --set-atime yes --as-path / --tag bko-unchecked "${opts[@]}" \
+    --add-file "/.bko-holt/system.json=$WORK/bko/system.json" "$SRC"
 save_rustic_log backup
 must "${RUSTIC[@]}" snapshots
-# This run's snapshot: the one ID that wasn't there before.  README.txt and
-# restorable.json name it once the check below passes, and bko-stick-restore
-# restores no newer snapshot by default: one saved by a run whose check
-# failed, or whose stick was pulled, stays in the repository unchecked.
+# This run's snapshot: the one ID that wasn't there before.
 "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-after.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup"
 mapfile -t NEW_SNAPS < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2>/dev/null | sort) \
     <(snapshot_ids "$WORK/snapshots-after.json" | sort))
 [[ ${#NEW_SNAPS[@]} -eq 1 && ${NEW_SNAPS[0]} =~ ^[0-9a-f]{64}$ ]] ||
     die "can't tell this run's snapshot: ${#NEW_SNAPS[@]} new snapshot IDs (${NEW_SNAPS[*]})"
 SNAP_ID=${NEW_SNAPS[0]}
-say "this run's snapshot: $SNAP_ID"
+say "this run's snapshot: $SNAP_ID (tagged bko-unchecked until its read-back passes)"
 
 step "checking the backup (reading all of its data)"
 must "${RUSTIC[@]}" $(rlog check) check --read-data
 save_rustic_log check
+
+step "reading back its system.json"
+# The snapshot's own copy, byte for byte; and, where this bko-holt reads it,
+# as a restore reads it (snapshot-layout: a layout load takes).
+"${RUSTIC[@]}" dump "$SNAP_ID:/.bko-holt/system.json" >"$WORK/readback-system.json" 2>>"$LOG" ||
+    die "the snapshot's /.bko-holt/system.json can't be read back"
+cmp -s "$WORK/bko/system.json" "$WORK/readback-system.json" ||
+    die "the snapshot's /.bko-holt/system.json isn't the one backed up"
+if [[ $("$BIN/bko-holt" snapshot-layout --help 2>&1) == *--install-id* ]]; then
+    rb=$WORK/readback
+    rm -rf "$rb" && mkdir -m 700 "$rb" || die "can't make $rb"
+    must "$BIN/bko-holt" snapshot-layout "$rb/layout.json" --repo "$REPO" --password-file "$PW" \
+        --snapshot "$SNAP_ID" --install-id "$SYSID" --archiver "$BIN/rustic-bko" --json
+else
+    say "this stick's bko-holt has no snapshot-layout: the byte compare only"
+fi
+
+step "marking the backup checked"
+must "${RUSTIC[@]}" $(rlog tag) tag --remove bko-unchecked "$SNAP_ID"
+save_rustic_log tag
+"${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-after.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the tag"
+new_id=$("$STOREPY" renamed "$WORK/snapshots-after.json" "$SNAP_ID") && [[ $new_id =~ ^[0-9a-f]{64}$ ]] ||
+    die "can't find snapshot $SNAP_ID after its tag was removed"
+say "checked: snapshot $SNAP_ID is now $new_id, with no bko-unchecked tag"
+SNAP_ID=$new_id SNAP_CHECKED=yes
 
 step "the README"
 # The README's command is run later with this stick's bko-holt, the one in
@@ -928,17 +1086,23 @@ fi
     echo
     echo "repo/ is a rustic repository, encrypted with the password typed when it was"
     echo "made.  That password is stored nowhere, on the stick or anywhere else: without"
-    echo "it, nobody (BackOtter included) can read this backup."
+    echo "it, nobody (BackOtter included) can read this backup.  backups.txt lists its"
+    echo "backups; one marked \"unchecked\" didn't pass its read-back check."
+    echo
+    echo "Each backup carries this machine's disk layout, at /.bko-holt/system.json."
+    [[ ! -d $MDIR/layouts ]] || echo "Backups made before 2026-12 carry none: layouts/ has theirs, by the run's time."
     echo
     echo "To restore this machine (it ERASES the disks it restores onto):"
     echo "  1. Boot the machine from this stick and choose 'Restore this PC from this"
     echo "     stick' (in the boot menu, or item 6 of the stick's menu).  Or, by hand,"
-    echo "     with a stick whose image predates that entry: open the stick's shell, then"
-    echo "  2. mkdir -p /mnt/bko-stick-backup; mount LABEL=$NAME /mnt/bko-stick-backup"
+    echo "     from the stick's shell:"
+    echo "  2. mkdir -p /mnt/bko-stick-backup; mount -o ro LABEL=$NAME /mnt/bko-stick-backup"
     echo "     (the stick's partition $PARTNO; unplug any other disk labelled $NAME first)"
-    echo "  3. M=/mnt/bko-stick-backup/backups/machines/$mid"
+    echo "  3. M=/mnt/bko-stick-backup/backotter/machines/$mid"
     echo "     put the password in a file in RAM, e.g. /run/pw, then"
-    load="     bko-holt load \$M/layout.json"
+    echo "     mkdir -m 700 /run/bko; bko-holt snapshot-layout /run/bko/layout.json \\"
+    echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID"
+    load="     bko-holt load /run/bko/layout.json"
     for d in "${INTERNAL[@]}"; do load+=" --map $d=/dev/$d --erase /dev/$d"; done
     echo "$load \\"
     if [[ $ONLY_DISK == yes ]]; then
@@ -946,14 +1110,15 @@ fi
         for d in "${INTERNAL[@]}"; do only+=" --only-disk $d"; done
         echo "$only \\"
     fi
-    echo "       --repo \$M/repo --password-file /run/pw --snapshot latest:$SRC_SNAP \\"
+    echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID \\"
     echo "       --archiver rustic-bko"
     echo "     prints the plan; check the disks it names, then run it again with"
     echo "     --through restore --commit, then --through close --commit."
     [[ $ONLY_DISK != yes ]] ||
         echo "     (--only-disk: it writes to no other disk, this stick included.)"
-    echo "logs/ has each run's log, layouts/ each run's disk layout."
+    echo "logs/ has each run's log and its disk layout (layout.json)."
 } >"$MDIR/README.txt.new" && mv "$MDIR/README.txt.new" "$MDIR/README.txt" || die "can't write README.txt"
+must "$STOREPY" backups-txt "$WORK/snapshots-after.json" "$MDIR/backups.txt" --hostname "$host"
 
 # ---- 7. Finish ----------------------------------------------------------------------
 
@@ -962,7 +1127,8 @@ must umount --recursive "$SRC"
 release_src
 # The flag that this stick holds a finished backup, at one fixed path GRUB
 # can test (stick-restore-boot.md, "Offered only when the stick holds a
-# backup"): this run's stamp, machine folder and checked snapshot.
+# backup"): this run's stamp, machine folder and checked snapshot.  What is
+# checked is the snapshot's tag; nothing reads this file for that.
 must python3 -c 'import json, os, sys, time
 p = sys.argv[1]
 with open(p + ".new", "w") as f:
@@ -976,7 +1142,7 @@ with open(p + ".new", "w") as f:
 os.replace(p + ".new", p)
 d = os.open(os.path.dirname(p), os.O_RDONLY)
 os.fsync(d)
-os.close(d)' "$BK/restorable.json" "$STAMP" "backups/machines/$mid" "$SNAP_ID"
+os.close(d)' "$BK/restorable.json" "$STAMP" "backotter/machines/$mid" "$SNAP_ID"
 must btrfs filesystem sync "$BK"
 STEP=done RESULT=PASS REASON=
 exit 0

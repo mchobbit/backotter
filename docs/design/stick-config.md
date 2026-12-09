@@ -836,20 +836,25 @@ read-back passed (README.txt's "Checked snapshot:", restorable.json),
 marking newer ones "not checked".  A tag would be one more write to a
 repository whose check just failed, for nothing that reads it.
 
-That holds only for today's stick layout.  backup-store.md (approved
-2026-12-07, not built) changes it: in the one layout every backup
-location will use, "checked" is the `bko-unchecked` tag alone, with no
-restorable.json, and bko-rescue reads bko-stick-backup's repository.
+That held for the old stick layout.  backup-store.md (approved
+2026-12-07, built 2026-12-09) changes it: in the one layout every backup
+location uses, "checked" is the `bko-unchecked` tag alone (bko-stick-backup
+now saves each snapshot tagged and removes the tag once its read-back
+passes; restorable.json stays only as GRUB's flag), and bko-rescue reads
+bko-stick-backup's repository.
 Until an old stick's folder has moved (backup-store.md, open question
 2), bko-rescue reads the old layout read-only.  That reader must keep
 open question 28's row right: it treats every snapshot of a machine
 newer than the machine's README.txt "Checked snapshot: ID" as tagged
 `bko-unchecked` (bko-stick-restore's own rule, "not checked").  So an
 old stick whose newest run failed its read-back gets the "(none: choose
-a backup)" row.  Two cases are the user's to decide (holt-json.md, open
-question 46): what the move does with such snapshots, since a rename
-alone would make them count as checked, and a machine folder that names
-no checked snapshot.
+a backup)" row.  holt-json.md open question 46 (approved 2026-12-08,
+built 2026-12-09): before the move, bko-stick-backup tags such snapshots
+`bko-unchecked` (all of them with no README.txt; the newest only with a
+README.txt that names no usable ID).  As built, bko-rescue's scan lists an
+old stick's folder that hasn't moved but doesn't open it (its snapshots
+are of `/mnt/bko-src` and carry no layout): its next backup moves it, and
+bko-stick-restore reads it meanwhile.
 
 ## Finding the stick at backup time
 

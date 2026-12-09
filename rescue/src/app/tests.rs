@@ -4042,3 +4042,6 @@ fn a_stick_read_at_start_without_a_label_is_checked_by_its_serial() {
     t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdc3"), pending::FatId { serial: "0123-4567".into(), labels: Vec::new() })];
     assert!(t.app.save_to_stick(&f).unwrap_err().contains("isn't plugged in"));
 }
+
+// Backups found on this computer's disks: tests/found.rs.
+mod found;

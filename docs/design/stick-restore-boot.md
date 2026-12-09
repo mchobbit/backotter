@@ -178,7 +178,10 @@ gains a restore screen (rescue-tui.md).
 - **The flag file:** `bko-stick-backup` writes `restorable.json` at the top
   of partition 4 after each PASS (atomically: `.new`, fsync, rename). It
   holds the stamp and the machine folder. GRUB can test for one fixed
-  path; it can't walk folders.
+  path; it can't walk folders. Since the one layout (backup-store.md,
+  built 2026-12-09) it is GRUB's flag only, its folder
+  `backotter/machines/<id>`: which snapshot passed is the `bko-unchecked`
+  tag's to say, and bko-stick-restore reads the tag there.
 - **GRUB:** the restore entries sit inside
   `if [ -e (STICK,gpt4)/restorable.json ]`. STICK is the booted stick's
   disk, as the ESP menu already finds it for `live-media=` (ro-boot.md,

@@ -16,8 +16,9 @@
 #   --password-file FILE  the backup's password, from a file in RAM (tmpfs):
 #                         for test benches.  Without it the password is typed,
 #                         3 tries
-#   --machine ID          restore the folder backups/machines/ID, instead of
-#                         the one made on this PC's disks (or the list)
+#   --machine ID          restore the folder backotter/machines/ID (or an old
+#                         stick's backups/machines/ID), instead of the one made
+#                         on this PC's disks (or the list)
 #   --snapshot ID         restore this snapshot (its ID, or the start of it),
 #                         instead of the newest (or the question)
 #   --map SRC=DEV         the backup's disk SRC (its name in layout.json) goes
@@ -39,6 +40,13 @@
 # plan.txt, the compare's lists, RESULT), and on the restored system where
 # bko-holt load writes it (/var/log/bko-holt).
 #
+# The stick's backups are in the one layout (docs/design/backup-store.md,
+# backotter/machines/<install-id>), where a backup is checked unless it is
+# tagged bko-unchecked and carries its own layout (/.bko-holt/system.json);
+# a folder bko-stick-backup hasn't moved yet (backups/machines/<install-id>)
+# is read as before: README.txt says which snapshot was checked, layouts/
+# holds each run's layout.
+#
 # Exit status: 0 PASS (or a dry run's end); 1 refused or stopped before
 # anything was written; 2 failed after erasing began: the disks may have been
 # erased and won't start as they are; 3 restored, boot loader set up, but a
@@ -55,7 +63,7 @@ LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-rest
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json FIT_PCT=50
 PW= PW_OURS=no DRY=no ERASING=no BK_MNT=no LOADED=no OWN_MNT=no
 OPT_MACHINE= OPT_SNAP=
-MID= MDIR= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
+MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
 SRCS=() TARGETS=() OTHER=() LOAD=()
 declare -A OPT_MAP=()
@@ -79,6 +87,8 @@ done
 
 # shellcheck source=bko-stick-lib
 . "$(dirname "$(readlink -f "$0")")/bko-stick-lib" || { echo "bko-stick-restore: no bko-stick-lib beside it" >&2; exit 1; }
+STOREPY=$(dirname "$(readlink -f "$0")")/bko-store
+[[ -x $STOREPY ]] || { echo "bko-stick-restore: no bko-store beside it" >&2; exit 1; }
 
 # The lib's say and run, with tee -p: once erasing has begun, a terminal that
 # goes away (a hangup, an SSH drop) must not take the log, or load, with it.
@@ -155,12 +165,30 @@ src_words() {
     echo "$t)"
 }
 
+# machine_layout DIR: the layout a machine folder's disks are told by before
+# the password: its last passing run's (logs/STAMP/layout.json, RESULT PASS),
+# else an old folder's layout.json.  The restore itself uses the snapshot's own.
+machine_layout() {
+    local f best=
+    for f in "$1"/logs/*/layout.json; do
+        [[ -s $f && $(head -n 1 "${f%/layout.json}/RESULT" 2>/dev/null) == PASS ]] && best=$f
+    done
+    [[ -n $best ]] || best=$1/layout.json
+    echo "$best"
+}
+
+# machine_dir ID: the machine's folder, the one layout's first.
+machine_dir() {
+    if [[ -e $BK/backotter/machines/$1/repo/config ]]; then echo "$BK/backotter/machines/$1"; else echo "$BK/backups/machines/$1"; fi
+}
+
 # machine_rest ID: "newest backup DATE; disks: ..."
 machine_rest() {
-    local d=$BK/backups/machines/$1 last disks= name bytes serial model
+    local d last disks= name bytes serial model
+    d=$(machine_dir "$1")
     while IFS=$'\t' read -r name bytes serial model; do
         disks+="${disks:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
-    done < <(layout_info "$d/layout.json" | tail -n +2)
+    done < <(layout_info "$(machine_layout "$d")" | tail -n +2)
     last=$(sed -n 's/^Last backup: *\([0-9-]*\).*/\1/p' "$d/README.txt" | head -n 1)
     if [[ -n $last ]]; then last=$(stamp_text "$last"); else last=unknown; fi
     echo "newest backup $last; disks: ${disks:-none}"
@@ -171,14 +199,15 @@ machine_rest() {
 # /etc/hostname and os-release; the layout's own (the dump's host is the
 # system the dump ran on: the stick) only when README.txt has none.
 machine_id() {
-    local d=$BK/backups/machines/$1 m host os
+    local d m host os
+    d=$(machine_dir "$1")
     m=$(sed -n 's/^Machine: *//p' "$d/README.txt" 2>/dev/null | head -n 1)
     if [[ $m == *", "* ]]; then
         host=${m%%, *} os=${m#*, }
         [[ $host != "no hostname" ]] || host=-
         printf '%s\t%s\n' "$host" "$os"
     else
-        layout_info "$d/layout.json" | head -n 1
+        layout_info "$(machine_layout "$d")" | head -n 1
     fi
 }
 
@@ -333,7 +362,7 @@ finish() {
             elif [[ $LOADED == yes ]]; then
                 say "The disks ($(targets_text)) were erased and restored, and their boot loader set up, but the check after failed: read compare-unexpected.txt and the log in $WORK before trusting them."
             else
-                say "The disks ($(targets_text)) may have been erased, and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in backups/machines/$MID on the stick's partition $PARTNO."
+                say "The disks ($(targets_text)) may have been erased, and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in ${MREL:-backotter/machines/$MID} on the stick's partition $PARTNO."
             fi
             ;;
     esac
@@ -397,9 +426,9 @@ say "partition $PARTNO is stick $(json_get "$BK/$MARK" stick_id 2>/dev/null)'s; 
 # A machine's folder counts once its backup was read back and checked:
 # README.txt is written only then.
 MACHINES=()
-for f in "$BK"/backups/machines/*/README.txt; do
+for f in "$BK"/backotter/machines/*/README.txt "$BK"/backups/machines/*/README.txt; do
     d=${f%/README.txt}
-    [[ -f $d/layout.json && -f $d/repo/config ]] && MACHINES+=("${d##*/}")
+    [[ -f $(machine_layout "$d") && -f $d/repo/config && " ${MACHINES[*]} " != *" ${d##*/} "* ]] && MACHINES+=("${d##*/}")
 done
 [[ ${#MACHINES[@]} -gt 0 ]] || nobackup "partition $PARTNO has no finished backup"
 say "finished backups: ${MACHINES[*]}"
@@ -424,7 +453,7 @@ if [[ -n $OPT_MACHINE ]]; then
 else
     found=()
     for m in "${MACHINES[@]}"; do
-        matches "$BK/backups/machines/$m/layout.json" && found+=("$m")
+        matches "$(machine_layout "$(machine_dir "$m")")" && found+=("$m")
     done
     say "made on this PC's disks, by their serials: ${found[*]:-none}"
     if [[ ${#found[@]} -eq 1 ]]; then
@@ -444,7 +473,9 @@ else
         MID=${MACHINES[$PICK]}
     fi
 fi
-MDIR=$BK/backups/machines/$MID
+MDIR=$(machine_dir "$MID")
+MREL=${MDIR#"$BK"/}
+[[ $MREL != backotter/* ]] || NEWLAYOUT=yes
 REPO=$MDIR/repo
 IFS=$'\t' read -r HOST OS < <(machine_id "$MID")
 [[ $HOST != - ]] || HOST=
@@ -485,13 +516,28 @@ for s in "${SNAPS[@]}"; do say "snapshot: ${s//$'\t'/ }"; done
 # snapshot newer than it was saved by a run whose check failed or that was
 # stopped: never the default, and marked "not checked".  A stick backed up
 # before bko-stick-backup recorded it has neither: the newest is the default.
-CHECKED=$(sed -n 's/^Checked snapshot: *\([0-9a-f]\{64\}\)$/\1/p' "$MDIR/README.txt" | tail -n 1)
-if [[ -z $CHECKED && -f $BK/restorable.json && $(json_get "$BK/restorable.json" machine 2>/dev/null) == "backups/machines/$MID" ]]; then
-    CHECKED=$(json_get "$BK/restorable.json" snapshot 2>/dev/null)
-    [[ $CHECKED =~ ^[0-9a-f]{64}$ ]] || CHECKED=
+# In the one layout (backup-store.md) the tag alone says: a snapshot tagged
+# bko-unchecked is "not checked", wherever it is in the list, and the newest
+# without it is the default.
+declare -A UNCHK=()
+CHECKED=
+if [[ $NEWLAYOUT == yes ]]; then
+    for i in "${!SNAPS[@]}"; do
+        IFS=$'\t' read -r _ _ _ _ t _ <<<"${SNAPS[$i]}"
+        if [[ ,$t, == *,bko-unchecked,* ]]; then UNCHK[$i]=yes; elif [[ -z $CHECKED ]]; then CHECKED=${SNAPS[$i]%%$'\t'*}; fi
+    done
+else
+    CHECKED=$(sed -n 's/^Checked snapshot: *\([0-9a-f]\{64\}\)$/\1/p' "$MDIR/README.txt" | tail -n 1)
+    if [[ -z $CHECKED && -f $BK/restorable.json && $(json_get "$BK/restorable.json" machine 2>/dev/null) == "$MREL" ]]; then
+        CHECKED=$(json_get "$BK/restorable.json" snapshot 2>/dev/null)
+        [[ $CHECKED =~ ^[0-9a-f]{64}$ ]] || CHECKED=
+    fi
 fi
 def=0 UNCONFIRMED=no
-if [[ -n $CHECKED ]]; then
+if [[ $NEWLAYOUT == yes && -z $CHECKED ]]; then
+    say "no snapshot of this machine passed its read-back check: every one is tagged bko-unchecked"
+    UNCONFIRMED=yes
+elif [[ -n $CHECKED ]]; then
     def=
     for i in "${!SNAPS[@]}"; do [[ ${SNAPS[$i]} == "$CHECKED"$'\t'* ]] && def=$i; done
     if [[ -n $def ]]; then
@@ -508,7 +554,11 @@ fi
 snap_line() {
     local when bytes tags
     IFS=$'\t' read -r _ when _ bytes tags _ <<<"${SNAPS[$1]}"
-    echo "$when$(snap_text "$bytes" "$tags")$([[ $1 -lt $def ]] && echo ", not checked")"
+    if [[ $NEWLAYOUT == yes ]]; then
+        echo "$when$(snap_text "$bytes" "$tags")$([[ -n ${UNCHK[$1]+x} ]] && echo ", not checked")"
+    else
+        echo "$when$(snap_text "$bytes" "$tags")$([[ $1 -lt $def ]] && echo ", not checked")"
+    fi
 }
 pick=$def
 if [[ -n $OPT_SNAP ]]; then
@@ -520,7 +570,7 @@ if [[ -n $OPT_SNAP ]]; then
         fi
     done
     [[ -n $pick ]] || die "--snapshot $OPT_SNAP: no such snapshot in this backup"
-    [[ $pick -ge $def ]] || say "--snapshot $OPT_SNAP: this snapshot's read-back check didn't pass (or didn't finish)"
+    [[ $pick -ge $def && -z ${UNCHK[$pick]+x} ]] || say "--snapshot $OPT_SNAP: this snapshot's read-back check didn't pass (or didn't finish)"
 else
     echo
     if [[ $def -eq 0 ]]; then
@@ -529,8 +579,11 @@ else
         echo "The newest checked backup: $(snap_line "$def")."
         echo "$def newer backup(s) didn't pass their read-back check (or it didn't finish): only under o."
     fi
-    [[ $UNCONFIRMED == no ]] ||
+    if [[ $UNCONFIRMED == yes && $NEWLAYOUT == yes ]]; then
+        echo "None of this machine's backups passed its read-back check (each is marked unchecked): its files may still be good."
+    elif [[ $UNCONFIRMED == yes ]]; then
         echo "This backup's read-back check can't be confirmed: the stick doesn't record which backup passed it."
+    fi
     if [[ ${#SNAPS[@]} -gt 1 ]]; then
         read -r -p "Enter: restore it   o: another one " a || die "no answer"
         say "answer: $a"
@@ -549,7 +602,7 @@ else
         esac
     fi
 fi
-[[ $pick -ge $def ]] || say "restoring a snapshot newer than the last checked one: its read-back check didn't pass"
+[[ $pick -ge $def && -z ${UNCHK[$pick]+x} ]] || say "restoring a snapshot whose read-back check didn't pass (or didn't finish)"
 IFS=$'\t' read -r SNAP_ID SNAP_WHEN snap_stamp SNAP_BYTES SNAP_TAGS SNAP_PATH <<<"${SNAPS[$pick]}"
 [[ $SNAP_PATH == /* ]] || die "snapshot $SNAP_ID holds no path to restore from"
 say "restoring snapshot $SNAP_ID of $SNAP_WHEN, $SNAP_PATH"
@@ -561,15 +614,36 @@ for p in "${EXCLUDED[@]}"; do
     say "This backup left out the contents of $p: it comes back as an empty folder."
 done
 
-# The layout of the run that made it: the newest saved no later than the
-# snapshot (a run that failed after saving its layout made no snapshot).
-LAYOUT=$MDIR/layout.json
-for f in "$MDIR"/layouts/*.json; do
-    s=${f##*/}
-    s=${s%.json}
-    [[ $s =~ ^[0-9]{8}-[0-9]{6}$ && ! $s > $snap_stamp ]] && LAYOUT=$f
-done
-say "its layout: ${LAYOUT#"$BK"/}"
+# The snapshot as load and the compare name it: a snapshot of / (the one
+# layout's) by its ID alone.
+SNAPARG=$SNAP_ID
+[[ $SNAP_PATH == / ]] || SNAPARG=$SNAP_ID:$SNAP_PATH
+# Its layout: its own, in its /.bko-holt/system.json (backup-store.md).  A
+# snapshot from before they carried one (an old stick's): the layout of the
+# run that made it, the newest in layouts/ saved no later than the snapshot (a
+# run that failed after saving its layout made no snapshot).
+rm -f "$WORK/system.json" "$WORK/layout.json"
+if "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
+    dump "$SNAP_ID:${SNAP_PATH%/}/.bko-holt/system.json" >"$WORK/system.json" 2>"$WORK/system.err"; then
+    "$STOREPY" layout-of "$WORK/system.json" "$WORK/layout.json" 2>>"$LOG" ||
+        die "snapshot $SNAP_ID's /.bko-holt/system.json carries no layout this can read"
+    LAYOUT=$WORK/layout.json
+    say "its layout: its own, from its /.bko-holt/system.json"
+else
+    cat "$WORK/system.err" >>"$LOG"
+    grep -qi 'not found' "$WORK/system.err" ||
+        die "snapshot $SNAP_ID's /.bko-holt/system.json can't be read: $(grep -v '^\[' "$WORK/system.err" | grep . | head -n 2 | tr '\n' ' ')"
+    [[ $NEWLAYOUT == no || -d $MDIR/layouts ]] ||
+        die "snapshot $SNAP_ID carries no layout of its own (/.bko-holt/system.json), and this folder has no older layouts"
+    LAYOUT=$MDIR/layout.json
+    for f in "$MDIR"/layouts/*.json; do
+        s=${f##*/}
+        s=${s%.json}
+        [[ $s =~ ^[0-9]{8}-[0-9]{6}$ && ! $s > $snap_stamp ]] && LAYOUT=$f
+    done
+    say "its layout (it carries none of its own, a backup from before they did): ${LAYOUT#"$BK"/}"
+fi
+rm -f "$WORK/system.json"
 
 # ---- 4. Onto which disks -------------------------------------------------------------
 
@@ -628,7 +702,7 @@ fi
 # Another size: the largest partition takes the difference (layload.md,
 # "Fitting a disk of another size"), and load refuses if the data won't fit.
 [[ $FIT == no ]] || LOAD+=(--fit-largest "$FIT_PCT")
-LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAP_ID:$SNAP_PATH" --archiver "$BIN/rustic-bko")
+LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAPARG" --archiver "$BIN/rustic-bko")
 
 # ---- 5. The plan and the confirm screen ---------------------------------------------
 
@@ -718,7 +792,7 @@ run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through rest
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.
 step "checking the restored files against the backup (their metadata)"
-meta_compare "$REPO" "$PW" "$SNAP_ID:$SNAP_PATH" "$TGT" "$WORK" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
+meta_compare "$REPO" "$PW" "$SNAPARG" "$TGT" "$WORK" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
 crc=${PIPESTATUS[0]}
 
 step "setting up the boot loader"

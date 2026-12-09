@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""BackOtter's backup store: the one layout every backup location uses
+(docs/design/backup-store.md), for bko-stick-backup, bko-stick-restore and
+bko-rescue.
+
+    <top of the filesystem>/backotter/
+      README.txt                plain text: what this is, how to restore by hand
+      store.json                {"format": "backotter-store", "schema": 1, ...}
+      machines/<install-id>/
+        repo/                   the restic/rustic repository
+        backups.txt             plain text, one line per snapshot
+        README.txt              hostname, OS, disks, how to restore this machine
+        logs/<UTC stamp>/       each run's logs
+
+Each snapshot carries its own /.bko-holt/system.json (the layout inside),
+added with the archiver's --add-file.  "Checked" is the snapshot's tag: a
+snapshot is checked unless it is tagged bko-unchecked.
+
+Commands (each reads and writes only what it names; none writes a disk but
+`store-init`'s, `backups-txt`'s and `system-json`'s files, and `scan`'s
+read-only mounts):
+
+  system-json --dump F --install-id ID --out F [--hostname H] [--os-release F]
+              [--kernel K] [--boot-mode M] [--repo-url U] [--repo-id ID]
+              [--sequence N] [--layouts-since T] [--written-by W]
+      the machine's system.json (stick-config.md, "system.json"), a new 0600 file
+  system-id ID
+      the UUID system.json names the machine by, for a folder named ID
+  store-init DIR
+      DIR/README.txt and DIR/store.json, where missing (DIR is .../backotter)
+  backups-txt SNAPSHOTS OUT [--hostname H]
+      backups.txt from `snapshots --json`, newest last (written to OUT.new, renamed)
+  q46 README SNAPSHOTS
+      the snapshots an old stick's move must tag bko-unchecked first
+      (holt-json.md's open question 46), one ID a line; why, on stderr
+  renamed SNAPSHOTS ID
+      the ID a snapshot first saved as ID has now (a tag change saves it anew)
+  checked SNAPSHOTS
+      the newest snapshot not tagged bko-unchecked, if any
+  layouts-since SNAPSHOTS SYSTEM ID
+      the layouts_since a new system.json carries: SYSTEM's own, else ID's time
+      (SYSTEM: the newest checked snapshot ID's own system.json, or - for none)
+  layout-of SYSTEM OUT
+      SYSTEM's layout (the bko-holt dump), to a new 0600 file OUT
+  machine-info DIR
+      a machine folder (either layout), as JSON
+  scan [--base DIR] [--no-mount]
+      every disk's backotter/ store (and old sticks' backups/), as JSON
+      (bko-rescue's "Backups found on this computer's disks")
+"""
+
+import calendar
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+FORMAT_STORE = "backotter-store"
+FORMAT_SCAN = "bko-store-scan"
+SCHEMA = 1
+UNCHECKED = "bko-unchecked"
+SECTION_MAX = 16384          # bko-holt's SECTION_MAX: keyboard, time
+SYSTEM_SCHEMA = 1
+ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SNAP_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+TS = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+# A machine's ID derived from a folder name that isn't a UUID: one fixed
+# namespace, so the same name always gives the same UUID.
+NS = uuid.UUID("5f0e6b9c-7d0a-4a52-9b38-6b6f74746572")
+STORE_README = """BackOtter backups.
+
+This folder holds the backups BackOtter made of one or more computers, one
+folder per computer under machines/, named by the computer's install ID
+(/var/lib/backotter/install-id on it, or root-<UUID> for a computer that never
+ran BackOtter: its root filesystem's UUID).
+
+Each machines/<ID>/ has:
+  repo/         a rustic repository (restic reads it too), encrypted with the
+                password set when it was made.  The password is stored nowhere:
+                without it, nobody can read these backups.
+  README.txt    the computer's name, its system and disks, and how to restore it
+  backups.txt   one line per backup: its name, whether its read-back check
+                passed ("checked"), the computer's name, the snapshot's ID
+  logs/         each backup run's logs
+
+Each backup (snapshot) carries the computer's disk layout in
+/.bko-holt/system.json, so it can be restored onto empty disks by itself.
+
+To restore: boot the computer from a BackOtter rescue stick and choose the
+restore; it finds this folder on the disks it can see.  By hand, see the
+computer's README.txt.
+"""
+
+
+def die(msg, code=1):
+    sys.stderr.write("bko-store: %s\n" % msg)
+    sys.exit(code)
+
+
+def utc(s):
+    """An RFC 3339 time as seconds since 1970 (UTC); None if it isn't one."""
+    m = TS.match(s or "")
+    if not m:
+        return None
+    *f, tz = m.groups()
+    t = calendar.timegm(tuple(int(x) for x in f))
+    if tz and tz != "Z":
+        z = tz[1:].replace(":", "")
+        t -= (1 if tz[0] == "+" else -1) * (int(z[:2]) * 3600 + int(z[2:]) * 60)
+    return t
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def snapshots(path):
+    """The snapshots in `snapshots --json`'s output (grouped or not), oldest
+    first (by time, then ID)."""
+    out = []
+
+    def walk(v):
+        if isinstance(v, dict):
+            if "time" in v and "tree" in v and "id" in v:
+                out.append(v)
+                return
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    with open(path) as f:
+        walk(json.load(f))
+    return sorted(out, key=lambda s: (utc(s.get("time")) or 0, s["id"]))
+
+
+def tags(s):
+    return [t for t in (s.get("tags") or []) if isinstance(t, str)]
+
+
+def unchecked(s):
+    return UNCHECKED in tags(s)
+
+
+def write_atomic(path, text, mode=0o644):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    d = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def write_new(path, text, mode=0o600):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+# ---- system.json ----------------------------------------------------------------------
+
+def system_id(folder):
+    """The UUID system.json names a machine by: its install ID when that is a
+    UUID; for root-<UUID> (a machine that never ran BackOtter), that UUID;
+    else one derived from the name (always the same for the same name)."""
+    if UUID_RE.match(folder):
+        return folder.lower()
+    if folder.startswith("root-") and UUID_RE.match(folder[5:]):
+        return folder[5:].lower()
+    return str(uuid.uuid5(NS, folder))
+
+
+def os_release(path):
+    d = {}
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = re.match(r'^([A-Z_]+)=(.*)$', line.strip())
+                if m:
+                    v = m.group(2)
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    d[m.group(1)] = v
+    except OSError:
+        pass
+    return d
+
+
+def section(dump, key):
+    """The dump's own KEY section, as system.json's top level carries it;
+    None when it has none or it is over SECTION_MAX."""
+    v = dump.get(key)
+    if not isinstance(v, dict):
+        return None
+    v = dict(v)
+    if key == "keyboard":
+        v.setdefault("at_setup", None)
+    if len(json.dumps(v, separators=(",", ":"))) > SECTION_MAX:
+        return None
+    return v
+
+
+def system_json(a):
+    with open(a.dump) as f:
+        dump = json.load(f)
+    if not isinstance(dump, dict) or dump.get("format") != "bko-holt":
+        die("%s isn't a bko-holt dump" % a.dump)
+    rel = os_release(a.os_release) if a.os_release else {}
+    doc = {
+        "format": "backotter-system",
+        "schema": SYSTEM_SCHEMA,
+        "sequence": a.sequence,
+        "written": iso(int(time.time())),
+        "written_by": a.written_by,
+        "machine": {"install_id": system_id(a.install_id), "folder": a.install_id,
+                    "hostname": a.hostname or None},
+        "os": {"id": rel.get("ID") or None, "version_id": rel.get("VERSION_ID") or None,
+               "pretty_name": rel.get("PRETTY_NAME") or None, "kernel": a.kernel or None,
+               "boot_mode": a.boot_mode or None},
+        "backup": {
+            "engine": "rustic",
+            "repository": {"kind": "local", "url": a.repo_url},
+            "repository_id": a.repo_id or None,
+            "credential": {"kind": "prompt"},
+        },
+        "requirements": {"zfs_features": [], "kernel_modules": []},
+        "layout": dump,
+    }
+    for k in ("keyboard", "time"):
+        s = section(dump, k)
+        if s is not None:
+            doc[k] = s
+    if a.layouts_since:
+        if utc(a.layouts_since) is None:
+            die("--layouts-since %s isn't a time" % a.layouts_since, 2)
+        doc["layouts_since"] = iso(utc(a.layouts_since))
+    write_new(a.out, json.dumps(doc, indent=2) + "\n")
+
+
+# ---- the store's own files --------------------------------------------------------------
+
+def store_init(top):
+    if not os.path.isdir(top):
+        die("%s isn't a directory" % top)
+    p = os.path.join(top, "store.json")
+    if not os.path.exists(p):
+        write_atomic(p, json.dumps({"format": FORMAT_STORE, "schema": SCHEMA,
+                                    "created": iso(int(time.time()))}, indent=2) + "\n")
+    r = os.path.join(top, "README.txt")
+    if not os.path.exists(r):
+        write_atomic(r, STORE_README)
+    os.makedirs(os.path.join(top, "machines"), exist_ok=True)
+
+
+def backup_name(s):
+    t = utc(s.get("time"))
+    return "bko" + time.strftime("%y%m%d%H%M", time.gmtime(t)) if t is not None else "bko-unknown"
+
+
+def backups_txt(snaps_path, out, hostname=None):
+    lines = ["# BackOtter: this computer's backups, oldest first.  \"checked\": its",
+             "# read-back check passed.  The repository wins where this file differs.",
+             "# name  check  computer  snapshot  [what it left out]"]
+    for s in snapshots(snaps_path):
+        host = hostname or s.get("hostname") or "-"
+        row = [backup_name(s), "unchecked" if unchecked(s) else "checked",
+               re.sub(r"\s+", "_", host), s["id"][:8]]
+        row += [t for t in tags(s) if t.startswith("excluded:")]
+        lines.append("  ".join(row))
+    write_atomic(out, "\n".join(lines) + "\n")
+
+
+# ---- old sticks: open question 46 ----------------------------------------------------------
+
+def readme_checked(readme):
+    """README.txt's "Checked snapshot:" ID: (present, ID or None).  present
+    is False when there is no README.txt at all."""
+    try:
+        with open(readme, errors="replace") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return False, None
+    ids = re.findall(r"^Checked snapshot: *([0-9a-f]{64})\s*$", text, re.M)
+    return True, (ids[-1] if ids else None)
+
+
+def q46(readme, snaps_path):
+    """The snapshots to tag bko-unchecked before an old folder moves: every
+    snapshot newer than README.txt's checked one; with no README.txt, every
+    snapshot; with a README.txt but no usable ID (none, or one the repository
+    hasn't), the newest only.  Ones already tagged are left out."""
+    snaps = snapshots(snaps_path)
+    present, cid = readme_checked(readme)
+    if not snaps:
+        return [], "no snapshots"
+    if not present:
+        pick, why = snaps, "no README.txt: no check ever passed, so every snapshot"
+    else:
+        hit = [s for s in snaps if s["id"] == cid or s.get("original") == cid] if cid else []
+        if hit:
+            t = utc(hit[-1].get("time")) or 0
+            pick = [s for s in snaps if (utc(s.get("time")) or 0) > t]
+            why = "every snapshot newer than README.txt's checked %s" % cid[:8]
+        else:
+            pick = snaps[-1:]
+            why = ("README.txt names no checked snapshot" if not cid else
+                   "README.txt's checked %s isn't in the repository" % cid[:8]) + ": the newest only"
+    return [s["id"] for s in pick if not unchecked(s)], why
+
+
+def renamed(snaps_path, sid):
+    for s in snapshots(snaps_path):
+        if s["id"] == sid:
+            return sid
+    hits = [s["id"] for s in snapshots(snaps_path) if s.get("original") == sid]
+    return hits[-1] if hits else None
+
+
+def newest_checked(snaps_path):
+    c = [s for s in snapshots(snaps_path) if not unchecked(s)]
+    return c[-1]["id"] if c else None
+
+
+def layouts_since(snaps_path, system_path, sid):
+    """SYSTEM's own layouts_since; else, when SYSTEM is a system.json (the
+    snapshot SID held one, and its read-back passed: it isn't tagged), SID's
+    own time, the first such; else none (stick-config.md, "A snapshot whose
+    read-back failed", step 4)."""
+    if system_path == "-":
+        return None
+    with open(system_path) as f:
+        doc = json.load(f)
+    t = doc.get("layouts_since") if isinstance(doc, dict) else None
+    if isinstance(t, str) and utc(t) is not None:
+        return iso(utc(t))
+    if not isinstance(doc, dict) or doc.get("format") != "backotter-system":
+        return None
+    for s in snapshots(snaps_path):
+        if s["id"] == sid and utc(s.get("time")) is not None:
+            return iso(utc(s["time"]))
+    return None
+
+
+def layout_of(system_path, out):
+    with open(system_path) as f:
+        doc = json.load(f)
+    lay = doc.get("layout") if isinstance(doc, dict) else None
+    if not isinstance(lay, dict):
+        die("%s carries no layout" % system_path)
+    write_new(out, json.dumps(lay, indent=2) + "\n")
+
+
+# ---- reading a store --------------------------------------------------------------------
+
+def read_text(path, cap=1 << 20):
+    try:
+        with open(path, "rb") as f:
+            return f.read(cap).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def clean(s, n=80):
+    s = "".join(c if c.isprintable() else " " for c in (s or ""))
+    return " ".join(s.split())[:n] or None
+
+
+def machine_info(d, layout="store"):
+    """What a machine folder says before any password: its README.txt's
+    "Machine:" line, and backups.txt's lines (the old layout has none: its
+    snapshot files are counted)."""
+    mid = os.path.basename(d.rstrip("/"))
+    info = {"id": mid, "layout": layout, "repo": os.path.join(d, "repo"),
+            "hostname": None, "os": None, "finished": False,
+            "backups": None, "checked": None, "newest": None, "newest_checked": None}
+    readme = read_text(os.path.join(d, "README.txt"))
+    if readme is not None:
+        info["finished"] = True
+        m = re.search(r"^Machine: *(.*)$", readme, re.M)
+        if m:
+            host, _, osname = m.group(1).partition(", ")
+            info["hostname"] = None if host.strip() in ("", "no hostname") else clean(host, 64)
+            info["os"] = clean(osname, 64)
+    if layout == "store":
+        txt = read_text(os.path.join(d, "backups.txt"))
+        if txt is not None:
+            rows = [l.split() for l in txt.splitlines() if l.strip() and not l.startswith("#")]
+            rows = [r for r in rows if len(r) >= 4 and re.match(r"^bko\d{10}$", r[0])]
+            info["backups"] = len(rows)
+            info["checked"] = sum(1 for r in rows if r[1] == "checked")
+
+            def when(r):
+                t = time.strptime(r[0][3:], "%y%m%d%H%M")
+                return iso(calendar.timegm(t))
+            if rows:
+                info["newest"] = when(rows[-1])
+                ok = [r for r in rows if r[1] == "checked"]
+                info["newest_checked"] = when(ok[-1]) if ok else None
+            if not info["hostname"] and rows and rows[-1][2] != "-":
+                info["hostname"] = clean(rows[-1][2], 64)
+    else:
+        try:
+            info["backups"] = sum(1 for n in os.listdir(os.path.join(d, "repo", "snapshots"))
+                                  if re.match(r"^[0-9a-f]{64}$", n))
+        except OSError:
+            pass
+        if readme is not None:
+            m = re.search(r"^Last backup: *(\d{8})-(\d{6})", readme, re.M)
+            if m:
+                info["newest"] = iso(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+    return info
+
+
+def store_machines(top):
+    """The machines a filesystem mounted at TOP holds: its backotter/ store's,
+    and an old stick's backups/machines/ (bko-stick-backup before the one
+    layout; read-only, until its next run moves each)."""
+    found = []
+    new = os.path.join(top, "backotter")
+    store = None
+    try:
+        with open(os.path.join(new, "store.json")) as f:
+            store = json.load(f)
+    except (OSError, ValueError):
+        store = None
+    if isinstance(store, dict) and store.get("format") == FORMAT_STORE:
+        mdir = os.path.join(new, "machines")
+        for n in sorted(os.listdir(mdir)) if os.path.isdir(mdir) else []:
+            d = os.path.join(mdir, n)
+            if ID_RE.match(n) and not n.startswith(".") and os.path.isfile(os.path.join(d, "repo", "config")):
+                found.append(machine_info(d, "store"))
+    old = os.path.join(top, "backups", "machines")
+    if os.path.isfile(os.path.join(top, "backotter-backup.json")) and os.path.isdir(old):
+        for n in sorted(os.listdir(old)):
+            d = os.path.join(old, n)
+            if ID_RE.match(n) and not n.startswith(".") and os.path.isfile(os.path.join(d, "repo", "config")):
+                found.append(machine_info(d, "old-stick"))
+    return store, found
+
+
+# Read-only, and nothing a mount could write: no journal or log replayed.
+RO_OPTS = {
+    "btrfs": "ro,rescue=nologreplay",
+    "ext2": "ro", "ext3": "ro,noload", "ext4": "ro,noload",
+    "xfs": "ro,norecovery",
+    "vfat": "ro", "exfat": "ro", "ntfs": "ro", "ntfs3": "ro",
+    "f2fs": "ro,norecovery",
+}
+KINDS = {"part", "disk", "md", "lvm", "crypt", "raid0", "raid1", "raid4", "raid5", "raid6", "raid10", "dm"}
+
+
+def lsblk():
+    p = subprocess.run(["lsblk", "-J", "-b", "-p", "-o",
+                        "NAME,KNAME,TYPE,FSTYPE,LABEL,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0:
+        die("lsblk failed: %s" % p.stderr.strip())
+    return json.loads(p.stdout).get("blockdevices") or []
+
+
+def scan(base, do_mount=True):
+    stores, skipped = [], []
+
+    def walk(nodes, disk):
+        for n in nodes:
+            d = disk if disk is not None else n
+            yield n, d
+            yield from walk(n.get("children") or [], d)
+
+    if do_mount:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+    seen = set()
+    for n, disk in walk(lsblk(), None):
+        dev, fs = n.get("name"), n.get("fstype")
+        if not dev or dev in seen or n.get("type") not in KINDS or fs not in RO_OPTS:
+            continue
+        seen.add(dev)
+        mps = [m for m in (n.get("mountpoints") or []) if m]
+        mnt, ours = (mps[0], False) if mps else (None, False)
+        if mnt is None:
+            if not do_mount:
+                continue
+            mnt = os.path.join(base, os.path.basename(dev))
+            os.makedirs(mnt, mode=0o700, exist_ok=True)
+            opts = RO_OPTS[fs] + ",nodev,nosuid,noexec"
+            r = subprocess.run(["mount", "-t", fs, "-o", opts, dev, mnt],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            # A kernel without the no-replay option refuses it: then the
+            # filesystem isn't looked at, rather than mounted with a replay.
+            if r.returncode != 0:
+                skipped.append({"device": dev, "why": clean(r.stdout, 200) or "mount failed"})
+                try:
+                    os.rmdir(mnt)
+                except OSError:
+                    pass
+                continue
+            ours = True
+        try:
+            store, machines = store_machines(mnt)
+        except OSError as e:
+            store, machines = None, []
+            skipped.append({"device": dev, "why": clean(str(e), 200)})
+        if not machines and store is None:
+            if ours:
+                subprocess.run(["umount", mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    os.rmdir(mnt)
+                except OSError:
+                    pass
+            continue
+        stores.append({
+            "device": dev, "fstype": fs, "label": clean(n.get("label"), 64), "top": mnt,
+            "mounted_here": ours,
+            "disk": {"name": disk.get("name"), "model": clean(disk.get("model"), 48),
+                     "serial": clean(disk.get("serial"), 64), "size_bytes": disk.get("size"),
+                     "tran": disk.get("tran")},
+            "machines": machines,
+        })
+    return {"format": FORMAT_SCAN, "schema": SCHEMA, "stores": stores, "skipped": skipped}
+
+
+# ---- the command line ---------------------------------------------------------------------
+
+def main(argv):
+    import argparse
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "system-json":
+        ap = argparse.ArgumentParser(prog="bko-store system-json")
+        ap.add_argument("--dump", required=True)
+        ap.add_argument("--install-id", required=True)
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--hostname")
+        ap.add_argument("--os-release")
+        ap.add_argument("--kernel")
+        ap.add_argument("--boot-mode")
+        ap.add_argument("--repo-url")
+        ap.add_argument("--repo-id")
+        ap.add_argument("--sequence", type=int, default=1)
+        ap.add_argument("--layouts-since")
+        ap.add_argument("--written-by", default="bko-stick-backup")
+        a = ap.parse_args(rest)
+        if not ID_RE.match(a.install_id):
+            die("--install-id %s isn't a folder name" % a.install_id, 2)
+        system_json(a)
+    elif cmd == "system-id" and len(rest) == 1:
+        print(system_id(rest[0]))
+    elif cmd == "store-init" and len(rest) == 1:
+        store_init(rest[0])
+    elif cmd == "backups-txt" and len(rest) in (2, 4):
+        host = None
+        if len(rest) == 4:
+            if rest[2] != "--hostname":
+                die("usage: backups-txt SNAPSHOTS OUT [--hostname H]", 2)
+            host = rest[3] or None
+        backups_txt(rest[0], rest[1], host)
+    elif cmd == "q46" and len(rest) == 2:
+        ids, why = q46(rest[0], rest[1])
+        sys.stderr.write(why + "\n")
+        for i in ids:
+            print(i)
+    elif cmd == "renamed" and len(rest) == 2:
+        r = renamed(rest[0], rest[1])
+        if r is None:
+            return 1
+        print(r)
+    elif cmd == "checked" and len(rest) == 1:
+        r = newest_checked(rest[0])
+        if r is None:
+            return 1
+        print(r)
+    elif cmd == "layouts-since" and len(rest) == 3:
+        r = layouts_since(*rest)
+        if r is not None:
+            print(r)
+    elif cmd == "layout-of" and len(rest) == 2:
+        layout_of(*rest)
+    elif cmd == "machine-info" and len(rest) in (1, 2):
+        print(json.dumps(machine_info(*rest)))
+    elif cmd == "scan":
+        ap = argparse.ArgumentParser(prog="bko-store scan")
+        ap.add_argument("--base", default="/run/bko-store")
+        ap.add_argument("--no-mount", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(rest)
+        print(json.dumps(scan(a.base, not a.no_mount), indent=1))
+    else:
+        die("unknown command or arguments: %s (bko-store --help)" % " ".join(argv), 2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

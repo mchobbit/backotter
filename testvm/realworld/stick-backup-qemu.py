@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q33 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q34 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed]
@@ -99,6 +99,9 @@ copy of the image (r-stick0) and a first run's backup of the plain guest on it
       empty; the restored /home/<user> is empty, owner and mode kept
   Q33 a later backup frozen in its read-back check and killed: the default is
       still the checked snapshot, the newer only under o, marked "not checked"
+  Q34 an old stick's folder (backups/machines/ID, its README.txt naming no checked
+      snapshot) moves to the one layout at the next run (docs/design/backup-store.md):
+      the newest old snapshot tagged bko-unchecked first, no old or .moving folder left
 
 In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
 "set bko_entry=ID" and "export bko_entry" at the top of the stick copy's EFI
@@ -161,7 +164,7 @@ SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
-ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27", "Q28", "Q29", "Q30", "Q31", "Q33", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3",
+ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27", "Q28", "Q29", "Q30", "Q31", "Q33", "Q34", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3",
        "Q14", "Q9", "Q4", "Q11", "Q12", "Q20", "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
@@ -571,7 +574,7 @@ def snapshots(vm: VM, booted: bool = False) -> int:
     """Snapshots on partition 4, by its label; BOOTED: the booted stick's (two sticks may
     both have a BKOBACKUP)."""
     dev = STICK_DEV + "; mount -o ro ${s}4" if booted else "mount -o ro LABEL=BKOBACKUP"
-    r = vm.root(f"mkdir -p /mnt/sc && {dev} /mnt/sc && ls /mnt/sc/backups/machines/*/repo/snapshots | grep -c '^[0-9a-f]'; umount /mnt/sc")
+    r = vm.root(f"mkdir -p /mnt/sc && {dev} /mnt/sc && ls /mnt/sc/backotter/machines/*/repo/snapshots | grep -c '^[0-9a-f]'; umount /mnt/sc")
     try:
         return int(r.stdout.strip().splitlines()[0])
     except (ValueError, IndexError):
@@ -601,7 +604,10 @@ def refused_case(a: argparse.Namespace, res: Results, case: str, stick: str, int
 
 # Q4's compare: the unexpected changes in a `rustic-bko diff` of the snapshot with the
 # restored tree, its output in the file named after this.
+# The snapshot's /.bko-holt (system.json; LUKS headers) is never restored
+# (backup-store.md): its "-" lines are taken off again.
 CHANGES = r"""awk '
+    /^-    "\/?\.bko-holt(\/[^"]*)?"$/ { n-- }
     /^(Files|Dirs|Symlinks|Others) *:/ {
         n += $7
         if ($1 == "Dirs") { n += ($5 > 1 ? $5 - 1 : 0) } else { n += $5 }
@@ -616,16 +622,20 @@ def restore(vm: VM, res: Results, case: str, home_check: str | None = None) -> N
     script = r"""
 set -u
 mkdir -p /mnt/q4 && mount -o ro LABEL=BKOBACKUP /mnt/q4 || exit 9
-M=$(ls -d /mnt/q4/backups/machines/*/ | head -n 1); M=${M%/}
-L=(bko-holt load "$M/layout.json" --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1 --repo "$M/repo"
-   --password-file /run/sbk-pw --snapshot latest:/mnt/bko-src --archiver /usr/local/bin/rustic-bko)
+M=$(ls -d /mnt/q4/backotter/machines/*/ | head -n 1); M=${M%/}
+# As README.txt has it (backup-store.md): the layout from the snapshot's own system.json.
+mkdir -p -m 700 /run/q4l
+bko-holt snapshot-layout /run/q4l/layout.json --repo "$M/repo" --password-file /run/sbk-pw --snapshot latest \
+    --archiver /usr/local/bin/rustic-bko >/run/q4-snaplayout.txt 2>&1; echo "snaplayout=$?"; tail -n 5 /run/q4-snaplayout.txt
+L=(bko-holt load /run/q4l/layout.json --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1 --repo "$M/repo"
+   --password-file /run/sbk-pw --snapshot latest --archiver /usr/local/bin/rustic-bko)
 # As README.txt has it: --only-disk when this bko-holt's load takes it.
 h=$(bko-holt load --help 2>&1)
 if grep -qE '^ +--only-disk[ =]' <<<"$h"; then L+=(--only-disk nvme0n1); echo "only-disk=yes"; else echo "only-disk=no"; fi
 export RUSTIC_STRICT_EXIT=true
 "${L[@]}" >/run/q4-plan.txt 2>&1; echo "plan=$?"; tail -n 30 /run/q4-plan.txt
 "${L[@]}" --through restore --commit >/run/q4-restore.txt 2>&1; echo "restore=$?"; tail -n 30 /run/q4-restore.txt
-rustic-bko -r "$M/repo" --password-file /run/sbk-pw --no-cache --no-progress diff latest:/mnt/bko-src /mnt/bko-target >/run/q4-diff.txt 2>&1
+rustic-bko -r "$M/repo" --password-file /run/sbk-pw --no-cache --no-progress diff latest:/ /mnt/bko-target >/run/q4-diff.txt 2>&1
 echo "diff=$?"; tail -n 12 /run/q4-diff.txt
 echo "changes=$(CHANGES /run/q4-diff.txt)"
 HOMECHECK
@@ -637,7 +647,7 @@ umount /mnt/q4
     out = r.stdout + r.stderr
     with open(f"{vm.a.work}/{case}.out", "a") as f:
         f.write("### restore\n" + out + "\n")
-    for step in ("plan", "restore", "diff", "close"):
+    for step in ("snaplayout", "plan", "restore", "diff", "close"):
         res.check(case, f"{step}=0" in out, f"bko-holt load / rustic {step} exit 0")
     if vm.a.holt:
         res.check(case, f"only-disk={'yes' if vm.a.holt_only_disk else 'no'}" in out,
@@ -813,7 +823,7 @@ def main() -> int:
         jan.case = "R"
         if make_rbase(a, res, guest):
             for c, fn in (("Q32", q32), ("Q25", q25), ("Q26", q26), ("Q27", q27), ("Q28", q28), ("Q29", q29),
-                          ("Q30", q30), ("Q31", q31), ("Q33", q33)):
+                          ("Q30", q30), ("Q31", q31), ("Q33", q33), ("Q34", q34)):
                 if case(c):
                     fn(a, res)
                     jan.done((c,), f"{c.lower()}-*.qcow2")
@@ -917,7 +927,7 @@ def main() -> int:
         try:
             vm.wait_ssh()
             vm.inject()
-            r = vm.root("mkdir -p /mnt/p && mount LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backups/machines/*/ | head -n 1) && "
+            r = vm.root("mkdir -p /mnt/p && mount LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backotter/machines/*/ | head -n 1) && "
                         "rustic-bko -r $M/repo --password-file /run/sbk-pw --no-cache --no-progress check; echo check=$?; umount /mnt/p", 1800)
             with open(f"{w}/Q9.out", "a") as f:
                 f.write("### rustic-bko check after the kill\n" + r.stdout + r.stderr)
@@ -1011,7 +1021,7 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
         res.check("Q10", rc == 0 and "RESULT: PASS" in out, f"--exclude /home: PASS, exit {rc}")
         res.check("Q10", re.search(r"Done, but /home \([^)]*\) was NOT backed up\.  Back it up separately\.", out) is not None,
                   "the final message names /home")
-        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backups/machines/*/ | head -n 1) && "
+        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backotter/machines/*/ | head -n 1) && "
                     "grep -i 'not backed up' $M/README.txt; rustic-bko -r $M/repo --password-file /run/sbk-pw --no-cache --no-progress snapshots; umount /mnt/p", 300)
         res.check("Q10", "excluded:/home" in r.stdout, "snapshot tagged excluded:/home")
         res.check("Q10", re.search(r"NOT BACKED UP.*/home", r.stdout) is not None, "README.txt says so")
@@ -1042,8 +1052,14 @@ def first_run_checks(vm: VM, res: Results, case: str, out: str) -> None:
                 "cp /mnt/c/backotter/bin/bko-holt /root/q1-holt; umount /mnt/c; chmod 700 /root/q1-holt; "
                 "h=$(/root/q1-holt load --help 2>&1); rm -f /root/q1-holt; echo \"holt-only-disk=$(grep -cE '^ +--only-disk[ =]' <<<\"$h\")\"; "
                 "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && cat /mnt/p/backotter-backup.json && "
-                "btrfs subvolume list /mnt/p && find /mnt/p/backups -maxdepth 4 | head -n 40 && "
-                "cat /mnt/p/backups/machines/*/README.txt && cat /mnt/p/backups/machines/*/logs/*/RESULT; "
+                "btrfs subvolume list /mnt/p && find /mnt/p/backotter -maxdepth 4 | head -n 40 && "
+                "cat /mnt/p/backotter/store.json /mnt/p/backotter/README.txt && "
+                "cat /mnt/p/backotter/machines/*/README.txt && cat /mnt/p/backotter/machines/*/backups.txt && "
+                "cat /mnt/p/backotter/machines/*/logs/*/RESULT; "
+                "echo old-folder=$(ls -d /mnt/p/backups/machines/*/ 2>/dev/null | wc -l); "
+                "M=$(ls -d /mnt/p/backotter/machines/*/ | head -n 1) && "
+                "rustic-bko -r ${M}repo --password-file /run/sbk-pw --no-cache --no-progress dump latest:/.bko-holt/system.json "
+                "| python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"system-json=\" + d[\"format\"], bool(d.get(\"layout\")))'; "
                 "btrfs filesystem df /mnt/p; umount /mnt/p")
     log(r.stdout)
     sec0 = subprocess.run(["sha256sum", f"{w}/image-sector0"], capture_output=True, text=True).stdout.split()[0]
@@ -1053,6 +1069,11 @@ def first_run_checks(vm: VM, res: Results, case: str, out: str) -> None:
     sid = re.search(r'"stick_id": "([0-9a-f-]{36})"', r.stdout)
     res.check(case, sid is not None and r.stdout.count(sid.group(1)) >= 2, "stick_id in stick.json and backotter-backup.json")
     res.check(case, re.search(r"^PASS", r.stdout, re.M) is not None, "RESULT PASS saved on partition 4")
+    # The one layout (backup-store.md): store.json, backups.txt, and the snapshot's own system.json.
+    res.check(case, '"backotter-store"' in r.stdout and "old-folder=0" in r.stdout,
+              "backotter/store.json at partition 4's top; no backups/machines folder")
+    res.check(case, re.search(r"^bko\d{10}\s+checked\s", r.stdout, re.M) is not None, "backups.txt lists a checked backup")
+    res.check(case, "system-json=backotter-system True" in r.stdout, "the snapshot carries /.bko-holt/system.json with its layout")
     # README.txt's restore command: --only-disk exactly when the stick's bko-holt load takes it.
     m = re.search(r"^holt-only-disk=(\d+)$", r.stdout, re.M)
     takes = m is not None and m.group(1) != "0"
@@ -1192,7 +1213,7 @@ def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
             r = vm.root("set -u; d=/dev/$(lsblk -dnro SERIAL,NAME | awk '$1 == \"BKODATA\" { print $2 }'); "
                         "mkfs.ext4 -q $d && mkdir -p /mnt/q20 && mount $d /mnt/q20 || exit 9; "
                         + re.sub(r"\bDIR\b", "/mnt/q20/copy", m.group(1)) + " /mnt/q20/copy; echo restore=$?; losetup -d $l; "
-                        "M=$(ls -d /mnt/q20/copy/backups/machines/*/repo | head -n 1); du -sh $M; "
+                        "M=$(ls -d /mnt/q20/copy/backotter/machines/*/repo /mnt/q20/copy/backups/machines/*/repo 2>/dev/null | head -n 1); du -sh $M; "
                         "rustic-bko -r $M --password-file /run/sbk-pw --no-cache --no-progress snapshots; "
                         "rustic-bko -r $M --password-file /run/sbk-pw --no-cache --no-progress check --read-data; echo check=$?; "
                         "umount /mnt/q20", 3600)
@@ -1498,7 +1519,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
                     "echo tty1=$(systemctl is-active getty@tty1.service); "
                     "grep -aqF 'The backup is running on ttyS0.' /dev/vcs1 && echo tty1-says-running; "
                     "mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && "
-                    "echo logdirs=$(ls -d /mnt/p/backups/machines/*/logs/*/ | wc -l); umount /mnt/p")
+                    "echo logdirs=$(ls -d /mnt/p/backotter/machines/*/logs/*/ | wc -l); umount /mnt/p")
         log(r.stdout.strip())
         res.check("Q21", "bko.stick-backup" in r.stdout and "active=tty0 ttyS0" in r.stdout,
                   "bko.stick-backup on the command line; the primary console ttyS0")
@@ -1650,7 +1671,7 @@ def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
 
 # ---- The restore from the stick (docs/design/stick-restore-boot.md) ---------------
 
-RCASES = ("Q32", "Q25", "Q26", "Q27", "Q28", "Q29", "Q30", "Q31", "Q33")
+RCASES = ("Q32", "Q25", "Q26", "Q27", "Q28", "Q29", "Q30", "Q31", "Q33", "Q34")
 # bko-stick-restore's screens and lines (stick/layer/usr/local/bin/bko-stick-restore, console).
 RPASS_SCREEN = r"p: power off   m: menu "
 ERASE_PROMPT = r"Type ERASE to go on: "
@@ -1721,7 +1742,7 @@ def make_rbase(a: argparse.Namespace, res: Results, guest: str) -> bool:
             vm.inject()
             first_run(vm, res, "R", "the restore cases' first run")
             r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && cat /mnt/p/restorable.json; "
-                        "ls /mnt/p/backups/machines; grep '^Checked snapshot:' /mnt/p/backups/machines/*/README.txt; "
+                        "ls /mnt/p/backotter/machines; grep '^Checked snapshot:' /mnt/p/backotter/machines/*/README.txt; "
                         "umount /mnt/p")
             log(r.stdout.strip())
             ok = res.check("R", '"backotter-stick-restorable"' in r.stdout,
@@ -1824,18 +1845,22 @@ def q32(a: argparse.Namespace, res: Results) -> None:
         res.check("Q32", rc == 1 and "This stick holds no backups" in out and NOTHING in out,
                   f"bko-stick-restore refuses: \"This stick holds no backups\", nothing changed, exit {rc}")
     menu_boot(a, res, "Q32", "Q32-half-uefi", overlay(f"{w}/q32-half2.qcow2", half), True, False, False, refused)
-    # 4. A stick backed up before restorable.json and the checked snapshot's ID:
+    # 4. A stick whose backups none passed its read-back check: in the one layout
+    #    (backup-store.md) the tag says, so the snapshot is tagged bko-unchecked;
     #    restorable.json deleted, README.txt's "Checked snapshot:" line too.
     old = overlay(f"{w}/q32-old.qcow2", f"{w}/r-base.qcow2")
     internal = overlay(f"{w}/q32-internal.qcow2", a.guest)
     vm = VM(a, "Q32-rm", [usb("stick", old), nvme(internal)])
     try:
         vm.wait_ssh()
+        vm.inject()
         r = vm.root(STICK_DEV + "; mkdir -p /mnt/p && mount ${s}4 /mnt/p && rm -v /mnt/p/restorable.json && "
-                    "sed -i '/^Checked snapshot:/d' /mnt/p/backups/machines/*/README.txt && "
-                    "! grep -q '^Checked snapshot:' /mnt/p/backups/machines/*/README.txt && "
-                    "ls /mnt/p/backups/machines/*/README.txt; umount /mnt/p && sync && echo removed")
-        res.check("Q32", "removed" in r.stdout, "restorable.json deleted, and README.txt's checked snapshot (README.txt kept)")
+                    "sed -i '/^Checked snapshot:/d' /mnt/p/backotter/machines/*/README.txt && "
+                    "! grep -q '^Checked snapshot:' /mnt/p/backotter/machines/*/README.txt && "
+                    "M=$(ls -d /mnt/p/backotter/machines/*/ | head -n 1) && "
+                    "rustic-bko -r ${M}repo --password-file /run/sbk-pw --no-cache --no-progress tag --add bko-unchecked latest && "
+                    "ls /mnt/p/backotter/machines/*/README.txt; umount /mnt/p && sync && echo removed")
+        res.check("Q32", "removed" in r.stdout, "restorable.json deleted, README.txt's checked snapshot too (README.txt kept), the snapshot tagged bko-unchecked")
     finally:
         vm.stop()
     os.remove(internal)
@@ -1843,8 +1868,8 @@ def q32(a: argparse.Namespace, res: Results) -> None:
     def unconfirmed(vm: VM) -> None:
         vm.inject()
         rc, out = vm.restore_tool("Q32", "--password-file /run/sbk-pw --dry-run")
-        res.check("Q32", rc == 0 and "The newest backup:" in out and "can't be confirmed" in out,
-                  f"no checked snapshot recorded: the newest is the default, its check \"can't be confirmed\", exit {rc}")
+        res.check("Q32", rc == 0 and "The newest backup:" in out and "None of this machine's backups passed its read-back check" in out,
+                  f"no checked snapshot: the newest is the default, \"None of this machine's backups passed\", exit {rc}")
     menu_boot(a, res, "Q32", "Q32-old-uefi", overlay(f"{w}/q32-old2.qcow2", old), True, False, True, unconfirmed)
 
 
@@ -1867,9 +1892,9 @@ echo "stopped: $pids"
 if grep -q '==== setting up the boot loader' "$L"; then
     echo "too late: the boot loader stage had begun"
 else
-    M=$(ls -d /run/backotter/stick-restore/bk/backups/machines/*/ | head -n 1)
+    M=$(ls -d /run/backotter/stick-restore/bk/backotter/machines/*/ | head -n 1)
     findmnt -R /mnt/bko-target
-    rustic-bko -r "${M}repo" --password-file /run/sbk-pw --no-cache --no-progress diff latest:/mnt/bko-src /mnt/bko-target >/run/q4w-diff.txt 2>&1
+    rustic-bko -r "${M}repo" --password-file /run/sbk-pw --no-cache --no-progress diff latest:/ /mnt/bko-target >/run/q4w-diff.txt 2>&1
     echo "diff=$?"; tail -n 12 /run/q4w-diff.txt
     echo "changes=$(CHANGES /run/q4w-diff.txt)"
 fi
@@ -2065,7 +2090,7 @@ def q27(a: argparse.Namespace, res: Results) -> None:
         vm.wait_ssh()
         vm.inject()
         first_run(vm, res, "Q27", "the second guest's backup")
-        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && ls /mnt/p/backups/machines; umount /mnt/p")
+        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && ls /mnt/p/backotter/machines; umount /mnt/p")
         res.check("Q27", "q27-second" in r.stdout and len(r.stdout.split()) == 2, f"two machines on the stick: {r.stdout.split()}")
     finally:
         vm.stop()
@@ -2092,6 +2117,56 @@ def q27(a: argparse.Namespace, res: Results) -> None:
         finally:
             vm.stop()
         os.remove(blank)
+
+
+def q34(a: argparse.Namespace, res: Results) -> None:
+    """An old stick's folder moves to the one layout at its next run (backup-store.md, open
+    questions 2 and 46): R's folder put back at backups/machines/ID, its README.txt with no
+    "Checked snapshot:" (so the newest is tagged bko-unchecked first); the rerun moves it,
+    tags, backs up, and leaves no old folder."""
+    w = a.work
+    stick = overlay(f"{w}/q34-stick.qcow2", f"{w}/r-base.qcow2")
+    internal = overlay(f"{w}/q34-internal.qcow2", a.guest)
+    vm = VM(a, "Q34", [usb("stick", stick), nvme(internal)])
+    try:
+        if not res.check("Q34", vm.wait_ssh(), "the stick boots and answers over SSH"):
+            return
+        vm.inject()
+        r = vm.root(STICK_DEV + "; set -e; mkdir -p /mnt/p && mount ${s}4 /mnt/p; M=$(ls -d /mnt/p/backotter/machines/*/ | head -n 1); "
+                    "M=${M%/}; id=${M##*/}; btrfs subvolume create /mnt/p/backups >/dev/null; mkdir -p /mnt/p/backups/machines; "
+                    "cp -a --reflink=always $M /mnt/p/backups/machines/; rm -rf /mnt/p/backotter; "
+                    "rm -f /mnt/p/backups/machines/$id/backups.txt; "
+                    "sed -i '/^Checked snapshot:/d' /mnt/p/backups/machines/$id/README.txt; "
+                    "ls /mnt/p/backups/machines/$id/repo/snapshots | wc -l; umount /mnt/p; sync; echo old-layout=$id")
+        m = re.search(r"^old-layout=(\S+)$", r.stdout, re.M)
+        if not res.check("Q34", m is not None, "R's folder put back at backups/machines (no backotter/ store)"):
+            return
+        mid = m.group(1)
+        rc, out = vm.tool("Q34", "--password-file /run/sbk-pw")
+        res.check("Q34", rc == 0 and "RESULT: PASS" in out and DONE in out, f"the run after the old layout PASSes, exit {rc}")
+        res.check("Q34", "old layout" in out and "moving this machine's folder to the new layout" in out, "the run says it moves the folder")
+        r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && "
+                    f"echo old=$(ls -d /mnt/p/backups/machines/{mid} 2>/dev/null | wc -l); "
+                    "echo moving=$(ls -a /mnt/p/backotter/machines | grep -c '^\\.'); "
+                    f"cat /mnt/p/backotter/store.json; cat /mnt/p/backotter/machines/{mid}/backups.txt; "
+                    f"ls /mnt/p/backotter/machines/{mid}/logs/*/; "
+                    f"rustic-bko -r /mnt/p/backotter/machines/{mid}/repo --password-file /run/sbk-pw --no-cache --no-progress "
+                    "snapshots --json | python3 -c 'import json,sys; s=[x for g in json.load(sys.stdin) for x in g[\"snapshots\"]]; "
+                    "s.sort(key=lambda x: x[\"time\"]); print(\"tags=\" + \"|\".join(\",\".join(x.get(\"tags\") or []) for x in s))'; "
+                    "umount /mnt/p", 600)
+        with open(f"{w}/Q34.out", "a") as f:
+            f.write("### the stick after the move\n" + r.stdout + r.stderr + "\n")
+        res.check("Q34", "old=0" in r.stdout and "moving=2" in r.stdout and '"backotter-store"' in r.stdout,
+                  "the folder is at backotter/machines/ID; no old folder, no .moving folder left")
+        t = re.search(r"^tags=(.*)$", r.stdout, re.M)
+        tags = t.group(1).split("|") if t else []
+        res.check("Q34", len(tags) == 2 and "bko-unchecked" in tags[0].split(",") and "bko-unchecked" not in tags[1].split(","),
+                  f"the old snapshot tagged bko-unchecked (README.txt named none), the new one checked: {tags}")
+        res.check("Q34", re.search(r"^bko\d{10}\s+unchecked\s", r.stdout, re.M) is not None
+                  and re.search(r"^bko\d{10}\s+checked\s", r.stdout, re.M) is not None, "backups.txt lists both, one unchecked")
+    finally:
+        vm.stop()
+    os.remove(internal)
 
 
 def q28(a: argparse.Namespace, res: Results) -> None:

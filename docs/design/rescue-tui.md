@@ -790,8 +790,7 @@ RT9, the binary on the images:
 | `stick/img-one.sh` | `bins()` hashes it; `bko-rescue.commit` beside `bko-holt.commit` |
 | `stick/*/checks.sh` (seven) | `bko-rescue --version`, `--check-tty`, `--profile` expecting serial and ASCII |
 | `stick/*/manifest.sh` | `mf bin:bko-rescue` |
-| `testvm/test2/gate/bincheck.sh` | bko-rescue in the static, ABI and version checks; GateTest2's bin layers pass it (2026-12-09, below) |
-| `testvm/promote-bins.sh`, `stick/img-xcopy.sh` | rescue-bin promoted and fanned out as holt-bin is (2026-12-09, below) |
+| `testvm/test2/gate/bincheck.sh` | bko-rescue in the static, ABI and version checks (*Check* with Test2's owners) |
 
 ### What RT9 built
 
@@ -831,52 +830,8 @@ boot tests on every image (BIOS and UEFI).
   `mf bin:bko-rescue` in every manifest.
 - `bincheck.sh --rescue DIR [--rescue-version V]`: abi of
   `freebsd/bko-rescue`, static of `linux/` and `linux-arm64/`, version of
-  all eight; a missing one is a SKIP.  GateTest2 passes it since
-  2026-12-09 (below).
-
-RT9's gaps closed 2026-12-09 (code and unit tests; still no rescue-bin
-filled and no image round):
-
-- **Promotion.** `testvm/promote-bins.sh` carries `rescue-bin` among its
-  sets (default all four): sha256 manifest, the image locks
-  (`images/.lock-PLATFORM`, linux-arm64 among them), the round's refusal
-  (`images/.round.lock`), `--dry-run`, `--sets`, and an arm64 host gets
-  `linux-arm64/` alone, as holt-bin.  A source with no
-  `PLATFORM/bko-rescue` promotes nothing and says so (not a failure); a
-  source whose `SHA256SUMS` is missing or lacks a bko-rescue's line (a
-  refresh cut short) goes nowhere, as `img_round.py` would refuse it.
-- **Fan-out.** `stick/img-xcopy.sh` brings DEST's `rescue-bin/P` in line
-  with an image that has a bko-rescue (bko-bin.sha256's line,
-  `bko-rescue.commit`), as it brings `holt-bin/P`: this host's binary,
-  refused when it is no longer the image's, checked on DEST under
-  `images/.lock-P` and the set's flock, renamed in with its `COMMIT`, and
-  DEST's `rescue-bin/SHA256SUMS` rewritten over the eight platforms.  An
-  image without one leaves DEST's alone.  A bko-rescue that can't be
-  brought along is a WARNING, never a failed platform (optional until
-  RT13).  `img_round.py`'s `DEST_PY` reports DEST's rescue-bin, and
-  `rescue_held` names a DEST whose `rescue-bin/P` is neither the plan's set
-  nor the image's: it still takes the image, without its bko-rescue
-  (`BKO_XCOPY_NO_RESCUE`, said in the round's output), so the copy can't
-  roll it back.  The fan-out still never refuses a host for bko-rescue,
-  and ImgTest2's pin stays never stale for it: with the fan-out carrying
-  it, holders' pins now find it; being stale for it waits for RT13.
-- **GateTest2.** `gate:bin:abi`, `gate:bin:static` and `gate:bin:version`
-  pass `--rescue` with the host's `~/backotter-work/rescue-bin` when it is
-  a directory there.  facts_host.py's `rescue_bin` part gives its
-  binaries by sha256 and their `COMMIT`s; layers.json's bins name
-  `freebsd/bko-rescue` (abi), `linux/` and `linux-arm64/` (static) and all
-  eight (version), keyed by that sha256 or `absent`, so a refreshed or
-  promoted rescue-bin makes the three layers due.  version's expectation
-  for each platform is `rescue/Cargo.toml`'s at its `COMMIT` in the run's
-  checkout, written into `expect.tsv` (bincheck.sh reads a
-  `rescue/PLAT/bko-rescue` line before `--rescue-version`); a missing
-  bko-rescue is a SKIP, one the host has must PASS (no expected version,
-  no `COMMIT` or no result line FAIL).  No agreement rule across
-  platforms: each is held to its own commit.  OtterGrind2's `rescue`
-  layer (OG2-16: `cargo test` in rescue) is a different check and doesn't
-  cover this; nothing of it was touched.
-- Tests: `test_rescue_bin.py`'s PromoteRescue, XcopyRescue, FanoutRescue,
-  GateFacts, GateKeys, GateRun and BinCheckExpect.
+  all eight; a missing one is a SKIP.  GateTest2 doesn't pass `--rescue`
+  yet (*Check* with Test2's owners).
 - Tests: `testvm/test2/tests/test_rescue_bin.py`.
 
 RT13, bko-rescue as the console:
@@ -1555,14 +1510,21 @@ holt_schema.py over the scenarios.  No holt change.
   stick keeps the 5 newest reports (open question 9; holt-json.md's open
   question 17, "What bug reports on the stick changed" below); no step count in plain mode
   (open question 10); times as above (open question 6).
-- **Not built here:** the scan of this computer's disks for backups (Type
-  a location's list), the host-key and login screens for sftp (rustic-bko
+- **Not built here:** the host-key and login screens for sftp (rustic-bko
   refuses an unknown host key, so it is `repo_login_failed`), setting the
   network by hand (the button says to use the shell), DHCP from Try again
   (it waits 30 s for a route), the layout's "differs from the stick's
   copy" line on Snapshot (needs the backup's system.json, RT12),
   "this computer" off Linux (`here.dmi_uuid` is Linux's), and `--demo`
   starting from these screens.
+- **Built since (2026-12-09, backup-store.md):** the scan of this computer's
+  disks for backups.  `bko-store scan --json` (the stick's helper) runs once
+  a session before Type a location; what it finds is a list ("Backups on
+  this computer's disks", `< Type an address >` to the field, `< Found
+  backups >` back); a choice opens its `repo/` as a typed folder, its
+  hostname taken so Which machine? is skipped.  No helper, nothing found,
+  or an answer it can't read: the field alone, as before.  An old stick's
+  folder is listed and can't be chosen.  Linux only.
 - **Found in the mocks:** the Machine row "backed up from this computer"
   doesn't fit 66 columns with the date, so that row drops the date (the
   first line has it); XKB's UK layout is `gb`, not `uk`; `candle`, on the

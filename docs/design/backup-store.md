@@ -1,7 +1,33 @@
 # One layout for every backup location
 
 Status: approved by the user 2026-12-07, open questions 1-3 as recommended.
-Nothing is built.
+Steps 2-4 built 2026-12-09 (step 1 was built before); not yet run on real
+hardware or in QEMU: that waits for the image round that promotes rel17
+(rustic-bko with `--add-file`).
+
+As built, beside the spec:
+- `restorable.json` stays at partition 4's top as GRUB's flag only
+  (stick-restore-boot.md), its machine `backotter/machines/<id>`; nothing
+  reads its snapshot any more.
+- `store.json` carries `"format": "backotter-store"`.  `backups.txt` lines
+  are `bkoYYMMDDHHMM  checked|unchecked  HOST  ID8  [excluded:...]`, oldest
+  first, rewritten from the repository at each run's end.
+- `<install-id>` folders keep their names; system.json's
+  `machine.install_id` is a UUID (holt reads only UUIDs): the folder's own
+  when it is one, `root-<uuid>`'s uuid, else a uuid5 of the folder name
+  (`bko-store system-id`).
+- The helper is `stick/layer/usr/local/bin/bko-store` (python3): system.json,
+  store.json, backups.txt, open question 46's IDs, and `scan --json` for
+  bko-rescue.
+- The scan (bko-rescue, Type a location): `bko-store scan --json` mounts each
+  filesystem read-only with no log replayed, lists `backotter/` stores (and
+  an old stick's `backups/machines/`), and leaves mounted only those that
+  hold one.  bko-rescue lists the machines first; a choice opens its
+  `repo/` like a typed folder.  An old stick's folder is listed but can't
+  be chosen (its snapshots are of `/mnt/bko-src`, with no layout of their
+  own): its next backup moves it, and bko-stick-restore still reads it.
+  A typed `.../backotter/machines/<id>` is taken as its `repo/` (open
+  question 3).
 
 ## Decision
 
@@ -88,10 +114,15 @@ beside `backshot1/`.
 ## Order
 
 1. Fork release round with `--add-file` (rustic_core fabc1069, rustic
-   74f17fb, restic 297d0581b), holt-json.md open question 23.
+   74f17fb, restic 297d0581b), holt-json.md open question 23.  Built.
 2. bko-stick-backup writes the new layout (stick-backup.md "On the new
-   partition" changes).
-3. bko-rescue's scan and store reader.
+   partition" changes).  Built 2026-12-09, with the move of an old
+   stick's folder (open questions 2 and 46).
+3. bko-rescue's scan and store reader.  Built 2026-12-09 (rescue/src/app/scan.rs).
 4. Tests: stick-backup-qemu.py's Q cases on the new layout, a migration
    case from an old stick, a bko-rescue restore from p4 and from a second
-   disk.
+   disk.  Written 2026-12-09: the Q cases moved to the new layout and Q34
+   (the move) added; not run (they need the rel17 image).  Unit tests:
+   testvm/test2/tests/test_stick_backup_store.py, bko-rescue's
+   app/scan.rs and app/tests/found.rs.  Not written yet: a QEMU restore by
+   bko-rescue from p4 and from a second disk.

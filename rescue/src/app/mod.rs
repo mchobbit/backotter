@@ -37,6 +37,7 @@ pub mod repo;
 pub mod report;
 pub mod restore;
 pub mod review;
+pub mod scan;
 pub mod stick;
 pub mod strings;
 pub mod sys;
@@ -192,6 +193,8 @@ const B_RAW: usize = 8;
 const B_KEPT: usize = 9;
 const B_FIX: usize = 20;
 const B_GO_ON_ANYWAY: usize = 10;
+const B_TYPE_ADDRESS: usize = 11;
+const B_FOUND: usize = 12;
 
 /// The repository a machine (or a typed address) names.
 #[derive(Clone, Debug)]
@@ -223,6 +226,14 @@ pub struct App {
     pub(crate) location_why: Option<&'static str>,
     pub(crate) typed: String,
     pub(crate) typed_bad: bool,
+    /// The backups found on this computer's disks (scan.rs): None until
+    /// looked for, once a session.
+    pub(crate) found: Option<Vec<scan::Found>>,
+    /// The row of `found` chosen, while its repository is the target.
+    pub(crate) found_pick: Option<usize>,
+    /// Type a location shows its field, not the list found (Type an
+    /// address was pressed).
+    pub(crate) typing: bool,
     pub(crate) location: Option<Place>,
     /// The hostname picked on "Which machine?".
     pub(crate) host: Option<String>,
@@ -345,6 +356,9 @@ impl App {
             location_why: None,
             typed: String::new(),
             typed_bad: false,
+            found: None,
+            found_pick: None,
+            typing: false,
             location: None,
             host: None,
             keyboard: Keyboard::new(can),
@@ -651,6 +665,7 @@ impl App {
                 self.machine = Some(i);
                 self.location = None;
                 self.host = None;
+                self.found_pick = None;
                 self.on_to_repository()
             }
             Answer::Ok(_) => Go::Stay,
@@ -763,8 +778,99 @@ impl App {
 
     // ---- Type a location ----
 
+    /// The backups on this computer's disks, looked for once (scan.rs):
+    /// none when the helper isn't on this stick or its answer can't be
+    /// read.
+    fn scan(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        if self.found.is_some() {
+            return None;
+        }
+        let Some(prog) = self.sys.which(scan::PROGRAM) else {
+            self.found = Some(Vec::new());
+            return None;
+        };
+        let raw = std::mem::take(&mut self.raw);
+        let r = self.run_job(ui, s::SCR_MACHINE, s::SCAN_TITLE, o(s::SCANNING), scan::cmd(&prog));
+        self.raw = raw;
+        let out = match r {
+            Ok(x) => x,
+            Err(g) => return Some(g),
+        };
+        self.found = Some(document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default());
+        None
+    }
+
+    /// The list of what was found: a choice is its repository, as if
+    /// typed (no machine of the stick's, its hostname the one to show).
+    fn found_screen(&mut self, ui: &mut dyn Ui, by_itself: bool) -> Go {
+        let found = self.found.clone().unwrap_or_default();
+        let mut text = Clean::default();
+        if let Some(w) = self.location_why.filter(|_| by_itself) {
+            text = o(w).join("\n\n", &Clean::default());
+        }
+        text = text.join("", &o(s::FOUND_TEXT));
+        let mut items = Vec::new();
+        let mut blocked = Vec::new();
+        for (i, f) in found.iter().enumerate() {
+            if f.old {
+                items.push(o(&s::found_old_row(f.name().as_str(), Clean::line(&f.disk, 32).as_str())));
+                blocked.push((i, o(s::FOUND_OLD_WHY)));
+                continue;
+            }
+            items.push(Clean::line(&scan::row(f), cap::LINE));
+        }
+        let chosen = self.found_pick.filter(|&i| i < found.len());
+        let mut chrome = Chrome::ours(s::SCR_MACHINE, s::FOUND_TITLE);
+        if by_itself {
+            chrome = chrome.first();
+        }
+        let mut r = Radio::new(chrome, text, items, chosen);
+        r.none = o(s::FOUND_PICK_FIRST);
+        r.blocked = blocked;
+        r.after = o(s::FOUND_AFTER);
+        r.buttons = vec![Button::ok(), Button::other(s::BTN_TYPE_ADDRESS, None, B_TYPE_ADDRESS)];
+        if self.keyboard.can_change {
+            r.buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
+        }
+        r.buttons.push(Button::shell());
+        if !by_itself {
+            r.buttons.push(Button::back());
+        }
+        match ui.radio(&r) {
+            Answer::Ok(i) => match found.get(i).filter(|f| !f.old) {
+                Some(f) => {
+                    let Some(p) = repo::place(&f.repo) else { return Go::Stay };
+                    if self.location.as_ref() != Some(&p) || self.machine.is_some() {
+                        self.forget_repository();
+                    }
+                    self.location = Some(p);
+                    self.machine = None;
+                    self.host = f.hostname.clone();
+                    self.found_pick = Some(i);
+                    self.on_to_repository()
+                }
+                None => Go::Stay,
+            },
+            Answer::Button(B_TYPE_ADDRESS) => {
+                self.typing = true;
+                Go::Stay
+            }
+            Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
+            Answer::Back if by_itself => Go::Stay,
+            Answer::Button(_) => Go::Stay,
+            a => Go::of(a),
+        }
+    }
+
     fn location_screen(&mut self, ui: &mut dyn Ui) -> Go {
         let by_itself = self.first == Step::Location;
+        if let Some(g) = self.scan(ui) {
+            return g;
+        }
+        let any_found = self.found.as_ref().is_some_and(|f| !f.is_empty());
+        if any_found && !self.typing {
+            return self.found_screen(ui, by_itself);
+        }
         let mut text = Clean::default();
         if let Some(w) = self.location_why.filter(|_| by_itself) {
             text = o(w).join("\n\n", &Clean::default());
@@ -783,6 +889,9 @@ impl App {
         }
         d.after = after;
         d.buttons = vec![Button::ok()];
+        if any_found {
+            d.buttons.push(Button::other(s::BTN_FOUND, None, B_FOUND));
+        }
         if self.keyboard.can_change {
             d.buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
         }
@@ -793,7 +902,8 @@ impl App {
         match ui.input(&d) {
             Answer::Ok(t) => {
                 self.typed = t.trim().to_string();
-                match repo::place(&self.typed) {
+                // A machine's folder in a store is its repo/ (backup-store.md).
+                match repo::place(&scan::machine_repo(&self.typed)) {
                     Some(p) => {
                         self.typed_bad = false;
                         if self.location.as_ref() != Some(&p) || self.machine.is_some() {
@@ -802,6 +912,7 @@ impl App {
                         self.location = Some(p);
                         self.machine = None;
                         self.host = None;
+                        self.found_pick = None;
                         self.on_to_repository()
                     }
                     None => {
@@ -809,6 +920,10 @@ impl App {
                         Go::Stay
                     }
                 }
+            }
+            Answer::Button(B_FOUND) => {
+                self.typing = false;
+                Go::Stay
             }
             Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             Answer::Back if by_itself => Go::Stay,

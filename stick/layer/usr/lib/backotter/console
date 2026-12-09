@@ -221,7 +221,9 @@ stick_has_backup() {
     trap 'umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null; rmdir "$mnt" 2>/dev/null; exit 0' INT HUP TERM
     if mount -t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec "$p4" "$mnt" 2>/dev/null; then
         if [[ -f $mnt/backotter-backup.json ]]; then
-            for f in "$mnt"/backups/machines/*/README.txt; do
+            # The one layout's folders (backup-store.md), and an old stick's
+            # not moved yet: README.txt is written only after a PASS.
+            for f in "$mnt"/backotter/machines/*/README.txt "$mnt"/backups/machines/*/README.txt; do
                 [[ -f $f ]] && { found=yes; break; }
             done
         fi

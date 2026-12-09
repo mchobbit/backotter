@@ -214,16 +214,35 @@ backup header sits at the end of the image, not of the stick.
 
 ## On the new partition
 
+The one layout of backup-store.md (built 2026-12-09; before it, the
+`/backups/machines/<install-id>/` folder below):
+
 ```
 /backotter-backup.json
-/backups/                                 subvolume
-/backups/machines/<install-id>/repo/      the rustic-bko repository
-/backups/machines/<install-id>/layout.json            newest dump
-/backups/machines/<install-id>/layouts/<UTC stamp>.json   each run's dump
-/backups/machines/<install-id>/logs/<UTC stamp>/      run.log, rustic logs, RESULT
-/backups/machines/<install-id>/README.txt   hostname, OS, disks, how to restore
-/backups/machines/<install-id>/excluded.txt what the last run left out, if anything
+/restorable.json                          GRUB's flag only: a finished backup is on the stick
+/backotter/                               subvolume
+/backotter/store.json                     {"format": "backotter-store", "schema": 1, "created": ...}
+/backotter/README.txt                     what this is, how to restore by hand
+/backotter/machines/<install-id>/repo/      the rustic-bko repository
+/backotter/machines/<install-id>/backups.txt  one line per snapshot, checked or unchecked
+/backotter/machines/<install-id>/layout.json  newest dump (bko-stick-restore's fallback)
+/backotter/machines/<install-id>/logs/<UTC stamp>/      run.log, rustic logs, RESULT, layout.json
+/backotter/machines/<install-id>/README.txt   hostname, OS, disks, how to restore
+/backotter/machines/<install-id>/excluded.txt what the last run left out, if anything
 ```
+
+Each snapshot is of `/` (`--as-path /`) and carries
+`/.bko-holt/system.json` (`--add-file`): the layout dump, keyboard and time
+settings, `layouts_since`.  A snapshot is saved tagged `bko-unchecked`; the
+tag comes off when its read-back passes (check --read-data, a dump of the
+system.json compared byte for byte, and `bko-holt snapshot-layout` reading
+it as a restore does).  An old stick's `/backups/machines/<install-id>/`
+moves at its next run, after the confirm screen: first the snapshots
+README.txt doesn't name as checked are tagged `bko-unchecked` (holt-json.md
+open question 46), then a reflink copy to `backotter/machines/.<id>.moving`
+(btrfs can't rename between subvolumes), compared by listing, renamed, and
+the old folder removed.  `layouts/` is no longer written; a moved folder
+keeps its old one.
 
 Until partition 4 is mounted read-write the log is in RAM only
 (`/run/backotter/stick-backup/<stamp>`), so a refused run writes nothing;

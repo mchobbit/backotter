@@ -61,6 +61,32 @@ pub const LOCATION_EMPTY_FIELD: &str = "Type the address first.";
 pub const LOCATION_BAD: &str = "That isn't an address bko-rescue can use.  It starts sftp://, rest:http:// or rest:https://, or it is a folder's path from /; a password goes in the next screen, never in the address.";
 pub const KEYBOARD_BEFORE_TYPING: &str = "  Change it before typing: < Keyboard >.";
 
+// ---- Backups found on this computer's disks (scan.rs) ----
+pub const SCAN_TITLE: &str = "Looking for backups";
+pub const SCANNING: &str = "Looking for backups on this computer's disks.  Each one is read without being changed.";
+pub const FOUND_TITLE: &str = "Backups on this computer's disks";
+pub const FOUND_TEXT: &str = "Backups found on this computer's disks:";
+pub const FOUND_AFTER: &str = "Or type the address of your backup: < Type an address >.";
+pub const FOUND_PICK_FIRST: &str = "Pick one first: move to it with the arrows, or type an address.";
+pub const FOUND_NEWEST: &str = "newest";
+pub const FOUND_OLD_WHY: &str = "This machine's folder is in the old layout of a stick's backups, which bko-rescue doesn't restore from.  Use the stick's own restore (Restore this PC from this stick), or back the machine up to the stick once more: that moves its folder.";
+pub const BTN_TYPE_ADDRESS: &str = "Type an address";
+pub const BTN_FOUND: &str = "Found backups";
+
+/// How many backups a machine found on a disk has.
+pub fn found_count(backups: Option<u64>) -> String {
+    match backups {
+        Some(1) => "1 backup".to_string(),
+        Some(n) => format!("{n} backups"),
+        None => "backups".to_string(),
+    }
+}
+
+/// An old stick's folder on the list: not chosen here.
+pub fn found_old_row(name: &str, disk: &str) -> String {
+    format!("{name}: in a stick's old layout; {disk}")
+}
+
 // ---- Two sticks (illumos) ----
 pub const TWO_STICKS_TITLE: &str = "Two BackOtter sticks";
 pub const TWO_STICKS: &str = "Two BackOtter sticks made from the same image are plugged in, and this one can't tell which it was started from.  Take out the one you didn't start from, then press Retry.";
@@ -1438,6 +1464,7 @@ pub const SESSION_FAILED: &str = "bko-rescue can't make its directory in memory"
 pub const ALL: &[&str] = &[
     SCR_MACHINE, SCR_NETWORK, SCR_REPOSITORY, SCR_KEYBOARD, SCR_SNAPSHOT, SCR_REPORT, SCR_DISKS, SCR_START, START_TITLE, CHECK_HOLT_TITLE, CHECKING_HOLT, MACHINE_TITLE,
     MACHINE_NONE_HERE, MACHINE_AFTER, MACHINE_PICK_FIRST, NO_NAME, BTN_TYPE_LOCATION, BTN_KEYBOARD, STATE_CHECKSUM_BAD,
+    SCAN_TITLE, SCANNING, FOUND_TITLE, FOUND_TEXT, FOUND_AFTER, FOUND_PICK_FIRST, FOUND_NEWEST, FOUND_OLD_WHY, BTN_TYPE_ADDRESS, BTN_FOUND,
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
@@ -1474,6 +1501,8 @@ mod tests {
         }
         for s in [
             machine_here("x", "y"),
+            found_count(Some(3)),
+            found_old_row("lovelace", "4.00 TB WD Elements 25A3"),
             network_text("x", "y"),
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),

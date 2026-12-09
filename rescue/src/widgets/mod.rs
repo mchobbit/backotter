@@ -288,6 +288,34 @@ impl Dialog {
         Dialog::new(r.chrome.clone(), parts, r.buttons.clone())
     }
 
+    /// The list right under the text (no gap: the text names it), then
+    /// `between`, the field and `after`.  The focus starts on the list,
+    /// or in the field with `focus_field`.
+    pub fn choose(c: &ui::Choose) -> Dialog {
+        let mut parts = Vec::new();
+        if !c.text.is_empty() {
+            parts.push(Part::Text(c.text.clone()));
+        }
+        parts.push(Part::List(List::radio(&c.items, c.chosen)));
+        parts.push(Part::Gap(1));
+        text_part(&mut parts, &c.between);
+        parts.push(Part::Field(Field::text(&c.value, ui::INPUT_MAX)));
+        parts.push(Part::Gap(1));
+        text_part(&mut parts, &c.after);
+        let mut d = Dialog::new(c.chrome.clone(), parts, c.buttons.clone());
+        if c.focus_field {
+            if let Some(i) = d.parts.iter().position(|p| matches!(p, Part::Field(_))) {
+                d.focus = Focus::Part(i);
+            }
+        }
+        d
+    }
+
+    /// Whether the focus is on a list.
+    pub fn on_list(&self) -> bool {
+        matches!(self.focus, Focus::Part(i) if matches!(self.parts.get(i), Some(Part::List(_))))
+    }
+
     pub fn input(i: &ui::Input) -> Dialog {
         let mut parts = Vec::new();
         text_part(&mut parts, &i.text);

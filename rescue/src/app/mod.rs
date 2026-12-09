@@ -54,7 +54,7 @@ use crate::plain::{Plain, StdLine};
 use crate::term::ffi;
 use crate::term::profile::{self, Facts, Os, Profile};
 use crate::text::{cap, Clean};
-use crate::ui::{Answer, Button, Chrome, Input, Message, Password, Progress, Question, Radio, TextView, Tick, Ui, Words};
+use crate::ui::{Answer, Button, Choose, Chosen, Chrome, Input, Message, Password, Progress, Question, Radio, TextView, Tick, Ui, Words};
 use crate::widgets::FullScreen;
 
 use holt_args::HoltCmd;
@@ -193,8 +193,6 @@ const B_RAW: usize = 8;
 const B_KEPT: usize = 9;
 const B_FIX: usize = 20;
 const B_GO_ON_ANYWAY: usize = 10;
-const B_TYPE_ADDRESS: usize = 11;
-const B_FOUND: usize = 12;
 
 /// The repository a machine (or a typed address) names.
 #[derive(Clone, Debug)]
@@ -226,17 +224,23 @@ pub struct App {
     pub(crate) location_why: Option<&'static str>,
     pub(crate) typed: String,
     pub(crate) typed_bad: bool,
-    /// The backups found on this computer's disks (scan.rs): None until
-    /// looked for, once a session.
-    pub(crate) found: Option<Vec<scan::Found>>,
-    /// The row of `found` chosen, while its repository is the target.
+    /// The backups found on this computer's disks (scan.rs), a store
+    /// each: None until looked for, once a session (again after
+    /// `release_stores`).
+    pub(crate) found: Option<Vec<scan::Store>>,
+    /// The row of `found` chosen.
     pub(crate) found_pick: Option<usize>,
-    /// The repository of the row chosen when the stores were released
+    /// The store chosen there, while it is the target (kept when the
+    /// list is released).
+    pub(crate) store: Option<scan::Store>,
+    /// Its machine the password opened and Which machine? chose.
+    pub(crate) store_machine: Option<usize>,
+    /// The store's machines the password opened: each one's index, its
+    /// backups and how many of them couldn't be read.
+    pub(crate) opened: Vec<(usize, Vec<Snap>, usize)>,
+    /// The device of the store chosen when the stores were released
     /// (`release_stores`): chosen again in the list looked for anew.
     pub(crate) rescan_pick: Option<String>,
-    /// Type a location shows its field, not the list found (Type an
-    /// address was pressed).
-    pub(crate) typing: bool,
     pub(crate) location: Option<Place>,
     /// The hostname picked on "Which machine?".
     pub(crate) host: Option<String>,
@@ -361,8 +365,10 @@ impl App {
             typed_bad: false,
             found: None,
             found_pick: None,
+            store: None,
+            store_machine: None,
+            opened: Vec::new(),
             rescan_pick: None,
-            typing: false,
             location: None,
             host: None,
             keyboard: Keyboard::new(can),
@@ -676,6 +682,7 @@ impl App {
                 self.location = None;
                 self.host = None;
                 self.found_pick = None;
+                self.forget_store();
                 self.on_to_repository()
             }
             Answer::Ok(_) => Go::Stay,
@@ -763,15 +770,45 @@ impl App {
         self.machine.and_then(|i| self.machines().get(i))
     }
 
-    /// The repository to open: the machine's, or the typed address's.
+    /// The repository to open: the machine's, the typed address's, or
+    /// that of the store's machine the password opened.  A store whose
+    /// machine isn't known yet is its folder (only named, never opened).
     pub(crate) fn target(&self) -> Option<Target> {
         if let Some(p) = &self.location {
             let name = self.host.as_deref().map_or_else(|| Clean::ours("this machine"), |h| Clean::line(h, cap::HOSTNAME));
             return Some(Target { name, place: p.clone(), repository_id: None });
         }
+        if let Some(st) = &self.store {
+            return Some(Target { name: Clean::line(&st.disk, cap::LINE), place: repo::place(&st.top)?, repository_id: None });
+        }
         let m = self.chosen()?;
         let place = repo::place(m.repo_url.as_deref()?)?;
         Some(Target { name: m.name(), place, repository_id: m.repository_id.clone() })
+    }
+
+    /// The store's machine chosen, if one is.
+    pub(crate) fn store_found(&self) -> Option<&scan::Found> {
+        self.store.as_ref()?.machines.get(self.store_machine?)
+    }
+
+    /// The chosen snapshot as load takes it: its ID, or `ID:PATH` for an
+    /// old stick's snapshot, which is of `/mnt/bko-src`, not of `/`
+    /// (bko-stick-restore's SNAPARG).
+    pub(crate) fn snap_arg(&self) -> Option<String> {
+        let id = self.snap.clone()?;
+        if self.store_found().is_some_and(|f| f.old) {
+            if let Some(p) = self.snaps.iter().find(|x| x.id == id).and_then(|x| x.path.as_deref()).filter(|p| *p != "/") {
+                return Some(format!("{id}:{p}"));
+            }
+        }
+        Some(id)
+    }
+
+    /// No store is the target any more.
+    fn forget_store(&mut self) {
+        self.store = None;
+        self.store_machine = None;
+        self.opened.clear();
     }
 
     /// To Repository, or to Network first when the server can't be
@@ -808,7 +845,7 @@ impl App {
         };
         let found = document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default();
         if let Some(r) = self.rescan_pick.take() {
-            self.found_pick = found.iter().position(|f| f.repo == r);
+            self.found_pick = found.iter().position(|f| f.device == r);
         }
         self.found = Some(found);
         None
@@ -821,10 +858,12 @@ impl App {
     /// list is looked for again if Type a location comes back.  Nothing
     /// when this session didn't look.
     pub(crate) fn release_stores(&mut self) {
-        let Some(found) = &self.found else { return };
+        if self.found.is_none() {
+            return;
+        }
         let Some(prog) = self.sys.which(scan::PROGRAM) else { return };
-        let picked = self.found_pick.and_then(|i| found.get(i)).map(|f| f.repo.clone());
-        let keep = self.location.as_ref().filter(|p| p.host.is_none() && p.url.starts_with('/')).map(|p| p.url.clone());
+        let picked = self.store.as_ref().map(|st| st.device.clone());
+        let keep = self.target().map(|t| t.place).filter(|p| p.host.is_none() && p.url.starts_with('/')).map(|p| p.url);
         // What it couldn't unmount stays as it was: a target's partition
         // then says it is in use, as it would for any other mount.
         let _ = wait(self.sys.start(scan::release_cmd(&prog, keep.as_deref())), &mut *self.sys);
@@ -832,131 +871,105 @@ impl App {
         self.rescan_pick = picked;
     }
 
-    /// The list of what was found: a choice is its repository, as if
-    /// typed (no machine of the stick's, its hostname the one to show).
-    fn found_screen(&mut self, ui: &mut dyn Ui, by_itself: bool) -> Go {
-        let found = self.found.clone().unwrap_or_default();
-        let mut text = Clean::default();
-        if let Some(w) = self.location_why.filter(|_| by_itself) {
-            text = o(w).join("\n\n", &Clean::default());
+    /// A row of the found list chosen: its store is the target, the
+    /// password next (tried on each machine's repository there), then
+    /// Which machine? (rescue-screens.md, "Type a location").
+    fn pick_store(&mut self, i: usize) -> Go {
+        let Some(st) = self.found.as_ref().and_then(|f| f.get(i)).cloned() else { return Go::Stay };
+        let same = self.store.as_ref().is_some_and(|x| x.device == st.device && x.top == st.top);
+        if !same || self.machine.is_some() {
+            self.forget_repository();
+            self.forget_store();
         }
-        text = text.join("", &o(s::FOUND_TEXT));
-        let mut items = Vec::new();
-        let mut blocked = Vec::new();
-        for (i, f) in found.iter().enumerate() {
-            if f.old {
-                items.push(o(&s::found_old_row(f.name().as_str(), Clean::line(&f.disk, 32).as_str())));
-                blocked.push((i, o(s::FOUND_OLD_WHY)));
-                continue;
-            }
-            items.push(Clean::line(&scan::row(f), cap::LINE));
-        }
-        let chosen = self.found_pick.filter(|&i| i < found.len());
-        let mut chrome = Chrome::ours(s::SCR_MACHINE, s::FOUND_TITLE);
-        if by_itself {
-            chrome = chrome.first();
-        }
-        let mut r = Radio::new(chrome, text, items, chosen);
-        r.none = o(s::FOUND_PICK_FIRST);
-        r.blocked = blocked;
-        r.after = o(s::FOUND_AFTER);
-        r.buttons = vec![Button::ok(), Button::other(s::BTN_TYPE_ADDRESS, None, B_TYPE_ADDRESS)];
-        if self.keyboard.can_change {
-            r.buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
-        }
-        r.buttons.push(Button::shell());
-        if !by_itself {
-            r.buttons.push(Button::back());
-        }
-        match ui.radio(&r) {
-            Answer::Ok(i) => match found.get(i).filter(|f| !f.old) {
-                Some(f) => {
-                    let Some(p) = repo::place(&f.repo) else { return Go::Stay };
-                    if self.location.as_ref() != Some(&p) || self.machine.is_some() {
-                        self.forget_repository();
-                    }
-                    self.location = Some(p);
-                    self.machine = None;
-                    self.host = f.hostname.clone();
-                    self.found_pick = Some(i);
-                    self.on_to_repository()
-                }
-                None => Go::Stay,
-            },
-            Answer::Button(B_TYPE_ADDRESS) => {
-                self.typing = true;
-                Go::Stay
-            }
-            Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
-            Answer::Back if by_itself => Go::Stay,
-            Answer::Button(_) => Go::Stay,
-            a => Go::of(a),
-        }
+        self.store = Some(st);
+        self.found_pick = Some(i);
+        self.typed_bad = false;
+        self.machine = None;
+        self.location = None;
+        self.host = None;
+        Go::To(Step::Repository)
     }
 
+    /// An address typed: its repository is the target.
+    fn typed_address(&mut self, t: &str) -> Go {
+        self.typed = t.trim().to_string();
+        // A machine's folder in a store is its repo/ (backup-store.md).
+        let Some(p) = repo::place(&scan::machine_repo(&self.typed)) else {
+            self.typed_bad = true;
+            return Go::Stay;
+        };
+        self.typed_bad = false;
+        if self.location.as_ref() != Some(&p) || self.machine.is_some() || self.store.is_some() {
+            self.forget_repository();
+        }
+        self.forget_store();
+        self.location = Some(p);
+        self.machine = None;
+        self.host = None;
+        self.found_pick = None;
+        self.on_to_repository()
+    }
+
+    /// Type a location: with backups found, one dialog with their list
+    /// (a row per disk, the first chosen) and the field; else the field
+    /// alone.
     fn location_screen(&mut self, ui: &mut dyn Ui) -> Go {
         let by_itself = self.first == Step::Location;
         if let Some(g) = self.scan(ui) {
             return g;
         }
-        let any_found = self.found.as_ref().is_some_and(|f| !f.is_empty());
-        if any_found && !self.typing {
-            return self.found_screen(ui, by_itself);
-        }
+        let stores = self.found.clone().unwrap_or_default();
         let mut text = Clean::default();
         if let Some(w) = self.location_why.filter(|_| by_itself) {
             text = o(w).join("\n\n", &Clean::default());
         }
-        let ask = if self.typed_bad { o(s::LOCATION_BAD) } else { o(s::LOCATION_ASK) };
-        text = text.join("", &ask);
+        let ask = o(if self.typed_bad {
+            s::LOCATION_BAD
+        } else if stores.is_empty() {
+            s::LOCATION_ASK
+        } else {
+            s::FOUND_TYPE
+        });
         let mut chrome = Chrome::ours(s::SCR_MACHINE, s::LOCATION_TITLE);
         if by_itself {
             chrome = chrome.first();
         }
-        let mut d = Input::new(chrome, text);
-        d.value = self.typed.clone();
         let mut after = o(s::LOCATION_EXAMPLES);
         if self.keyboard.can_change {
             after = after.join("\n", &o(&s::keyboard_set(&self.keyboard.set.name(), "")).join(s::KEYBOARD_BEFORE_TYPING, &Clean::default()));
         }
-        d.after = after;
-        d.buttons = vec![Button::ok()];
-        if any_found {
-            d.buttons.push(Button::other(s::BTN_FOUND, None, B_FOUND));
-        }
+        let mut buttons = vec![Button::ok()];
         if self.keyboard.can_change {
-            d.buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
+            buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
         }
-        d.buttons.push(Button::shell());
+        buttons.push(Button::shell());
         if !by_itself {
-            d.buttons.push(Button::back());
+            buttons.push(Button::back());
         }
-        match ui.input(&d) {
-            Answer::Ok(t) => {
-                self.typed = t.trim().to_string();
-                // A machine's folder in a store is its repo/ (backup-store.md).
-                match repo::place(&scan::machine_repo(&self.typed)) {
-                    Some(p) => {
-                        self.typed_bad = false;
-                        if self.location.as_ref() != Some(&p) || self.machine.is_some() {
-                            self.forget_repository();
-                        }
-                        self.location = Some(p);
-                        self.machine = None;
-                        self.host = None;
-                        self.found_pick = None;
-                        self.on_to_repository()
-                    }
-                    None => {
-                        self.typed_bad = true;
-                        Go::Stay
-                    }
-                }
-            }
-            Answer::Button(B_FOUND) => {
-                self.typing = false;
-                Go::Stay
-            }
+        if stores.is_empty() {
+            let mut d = Input::new(chrome, text.join("", &ask));
+            d.value = self.typed.clone();
+            d.after = after;
+            d.buttons = buttons;
+            return match ui.input(&d) {
+                Answer::Ok(t) => self.typed_address(&t),
+                Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
+                Answer::Back if by_itself => Go::Stay,
+                a => Go::of(a),
+            };
+        }
+        let items: Vec<Clean> = stores.iter().map(|st| Clean::line(&st.row(), cap::LINE)).collect();
+        let chosen = self.found_pick.filter(|&i| i < stores.len()).unwrap_or(0);
+        let mut c = Choose::new(chrome, text.join("", &o(s::FOUND_TEXT)), items, Some(chosen));
+        c.none = o(s::FOUND_PICK_FIRST);
+        c.between = ask;
+        c.value = self.typed.clone();
+        c.focus_field = self.typed_bad;
+        c.after = after;
+        c.buttons = buttons;
+        match ui.choose(&c) {
+            Answer::Ok(Chosen::Row(i)) => self.pick_store(i),
+            Answer::Ok(Chosen::Typed(t)) => self.typed_address(&t),
             Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             Answer::Back if by_itself => Go::Stay,
             a => Go::of(a),
@@ -1142,6 +1155,8 @@ impl App {
         }
         let url = Clean::line(&t.place.url, cap::LINE);
         let mut text = match &t.place.host {
+            // A store found on a disk, its machine not known yet.
+            None if self.store.is_some() && self.location.is_none() => s::store_kept(t.name.as_str(), url.as_str()),
             Some(h) => s::kept_at(t.name.as_str(), Clean::line(h, cap::HOSTNAME).as_str(), url.as_str()),
             None => s::kept_in(t.name.as_str(), url.as_str()),
         };
@@ -1224,8 +1239,12 @@ impl App {
     }
 
     /// Open the repository with the password file: its ID, then its
-    /// backups.  A wrong password counts a try and asks again.
+    /// backups.  A wrong password counts a try and asks again.  A store
+    /// found on a disk: each of its machines' (open_store).
     fn open(&mut self, ui: &mut dyn Ui, t: &Target) -> Go {
+        if self.store.is_some() {
+            return self.open_store(ui, t);
+        }
         if self.rustic.is_none() {
             self.rustic = self.sys.which(&self.opts.rustic);
         }
@@ -1268,14 +1287,7 @@ impl App {
         self.snaps = snaps;
         self.unread = unread;
         self.snap = None;
-        // Back from Snapshot comes to the password screen, not the
-        // recovery key's.
-        if self.step == Step::Recovery {
-            self.step = Step::Repository;
-            if self.history.last() == Some(&Step::Repository) {
-                self.history.pop();
-            }
-        }
+        self.opened_from_recovery();
         if self.location.is_some() && self.host.is_none() {
             let hosts = hostnames(&self.snaps);
             if hosts.len() == 1 {
@@ -1285,6 +1297,108 @@ impl App {
             }
         }
         Go::To(Step::Snapshot)
+    }
+
+    /// Back from Snapshot comes to the password screen, not the
+    /// recovery key's.
+    fn opened_from_recovery(&mut self) {
+        if self.step == Step::Recovery {
+            self.step = Step::Repository;
+            if self.history.last() == Some(&Step::Repository) {
+                self.history.pop();
+            }
+        }
+    }
+
+    /// The password tried on each machine's repository in the store
+    /// chosen (each has its own: backup-store.md's open question 1).
+    /// Which machine? lists those it opens, unless it opens one only.
+    /// It opens none: a wrong password (a try counted) when every one
+    /// said so, else the first other failure's help.  An old stick's
+    /// folder's backups are marked as its README.txt says (scan.rs).
+    fn open_store(&mut self, ui: &mut dyn Ui, t: &Target) -> Go {
+        let Some(st) = self.store.clone() else { return Go::Stay };
+        if self.rustic.is_none() {
+            self.rustic = self.sys.which(&self.opts.rustic);
+        }
+        let Some(rustic) = self.rustic.clone() else {
+            let why = s::rustic_missing(&self.opts.rustic);
+            return self.problem(ui, Problem::repo(Code::Error, t, Some(why)));
+        };
+        let Some(pw) = self.password.clone() else { return Go::Stay };
+        // The store is the target again until a machine is chosen.
+        self.location = None;
+        self.host = None;
+        self.opened.clear();
+        let disk = Clean::line(&st.disk, cap::LINE);
+        let mut failed: Option<(Code, Target, Option<String>)> = None;
+        for (j, f) in st.machines.iter().enumerate() {
+            let Some(place) = repo::place(&f.repo) else { continue };
+            let mt = Target { name: f.name(), place, repository_id: None };
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX);
+            let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening_store(mt.name.as_str(), disk.as_str())), c) {
+                Ok(x) => x,
+                Err(g) => return g,
+            };
+            match repo::classify(&out) {
+                Some(Code::WrongPassword) => continue,
+                Some(code) => {
+                    failed.get_or_insert((code, mt, None));
+                    continue;
+                }
+                None => {}
+            }
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX);
+            let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(mt.name.as_str())), c) {
+                Ok(x) => x,
+                Err(g) => return g,
+            };
+            if let Some(code) = repo::classify(&out) {
+                failed.get_or_insert((code, mt, None));
+                continue;
+            }
+            let (mut snaps, unread) = match repo::snapshots(&out.stdout) {
+                Ok(x) => x,
+                Err(_) => {
+                    failed.get_or_insert((Code::Error, mt, Some(s::UNREADABLE_LIST.to_string())));
+                    continue;
+                }
+            };
+            if f.old {
+                scan::old_unchecked(f, &mut snaps);
+            }
+            self.opened.push((j, snaps, unread));
+        }
+        if self.opened.is_empty() {
+            return match failed {
+                Some((code, mt, why)) if code != Code::WrongPassword => self.problem(ui, Problem::repo(code, &mt, why)),
+                _ => self.repo_failed(ui, Code::WrongPassword, t),
+            };
+        }
+        self.tries = 0;
+        self.snap = None;
+        self.opened_from_recovery();
+        if self.opened.len() == 1 {
+            self.take_opened(0);
+            return Go::To(Step::Snapshot);
+        }
+        Go::To(Step::Which)
+    }
+
+    /// The store's machine the password opened, row K of `opened`: its
+    /// repository is the target from here on, its hostname the name.
+    fn take_opened(&mut self, k: usize) {
+        let Some((j, snaps, unread)) = self.opened.get(k).cloned() else { return };
+        let Some(f) = self.store.as_ref().and_then(|st| st.machines.get(j)).cloned() else { return };
+        if self.store_machine != Some(j) {
+            self.snap = None;
+            self.forget_disks();
+        }
+        self.store_machine = Some(j);
+        self.location = repo::place(&f.repo);
+        self.host = Some(f.name().as_str().to_string());
+        self.snaps = snaps;
+        self.unread = unread;
     }
 
     fn repo_failed(&mut self, ui: &mut dyn Ui, code: Code, t: &Target) -> Go {
@@ -1361,6 +1475,9 @@ impl App {
     // ---- Which machine? ----
 
     fn which(&mut self, ui: &mut dyn Ui) -> Go {
+        if self.store.is_some() {
+            return self.which_store(ui);
+        }
         let hosts = hostnames(&self.snaps);
         let names: Vec<Clean> = hosts.iter().map(|(h, _)| Clean::line(h, cap::HOSTNAME)).collect();
         let w = names.iter().map(Clean::width).max().unwrap_or(0) + 3;
@@ -1387,12 +1504,42 @@ impl App {
         }
     }
 
+    /// Which machine? for a store: the machines whose backups the
+    /// password opened, by their hostnames (an old stick's backups carry
+    /// the stick's own, so README.txt's is the one to show).
+    fn which_store(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(st) = self.store.clone() else { return Go::Back };
+        let names: Vec<Clean> = self.opened.iter().map(|(j, _, _)| st.machines.get(*j).map(scan::Found::name).unwrap_or_default()).collect();
+        let w = names.iter().map(Clean::width).max().unwrap_or(0) + 3;
+        let items: Vec<Clean> = self
+            .opened
+            .iter()
+            .zip(&names)
+            .map(|((_, snaps, _), c)| {
+                let newest = snaps.first().map(|x| Zone::Offset.show(x.time, x.offset)).unwrap_or_default();
+                let padded = c.join(&" ".repeat(w - c.width()), &Clean::default());
+                o(&s::which_row(padded.as_str(), snaps.len(), &newest))
+            })
+            .collect();
+        let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::WHICH_TITLE), o(&s::which_store_text(self.opened.len())), items, None);
+        r.none = o(s::WHICH_PICK_FIRST);
+        match ui.radio(&r) {
+            Answer::Ok(i) if i < self.opened.len() => {
+                self.take_opened(i);
+                Go::To(Step::Snapshot)
+            }
+            Answer::Ok(_) => Go::Stay,
+            a => Go::of(a),
+        }
+    }
+
     // ---- 4. Snapshot ----
 
     fn snapshot(&mut self, ui: &mut dyn Ui) -> Go {
         let (name, host, zone) = match self.chosen() {
             Some(m) => (m.name(), m.hostname.clone(), self.zone_of(m)),
-            None => (self.host.as_deref().map_or_else(|| o("this machine"), |h| Clean::line(h, cap::HOSTNAME)), self.host.clone(), Zone::Offset),
+            // A store's machine: its own repository, every backup in it.
+            None => (self.host.as_deref().map_or_else(|| o("this machine"), |h| Clean::line(h, cap::HOSTNAME)), self.host.clone().filter(|_| self.store.is_none()), Zone::Offset),
         };
         let list: Vec<Snap> = self.snaps.iter().filter(|x| host.as_ref().is_none_or(|h| &x.hostname == h)).cloned().collect();
         if list.is_empty() {
@@ -1668,6 +1815,10 @@ impl Ui for Banner<'_> {
     fn cycle(&mut self, d: &crate::ui::Cycle) -> Answer<Vec<usize>> {
         let d = self.on(d, |d| &mut d.chrome);
         self.ui.cycle(&d)
+    }
+    fn choose(&mut self, d: &crate::ui::Choose) -> Answer<crate::ui::Chosen> {
+        let d = self.on(d, |d| &mut d.chrome);
+        self.ui.choose(&d)
     }
 }
 

@@ -1,29 +1,138 @@
-//! Backups found on this computer's disks (scan.rs; docs/design/backup-store.md):
-//! the list before Type a location's field, a choice of it opened as its
-//! repository, an old stick's folder that can't be chosen, Type an address
-//! and back to the list, and a typed machine folder taken as its repo/.
+//! Backups found on this computer's disks (scan.rs; docs/design/backup-store.md;
+//! rescue-screens.md, "Type a location"): one dialog with a row per disk
+//! (the first chosen) and the field, the password tried on each machine
+//! there, Which machine? when it opens more than one, a typed address
+//! instead, a typed machine folder taken as its repo/, and an old stick's
+//! folder read read-only as bko-stick-restore reads it.
 
 use super::*;
 
 const ID: &str = "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90";
+const OLD_ID: &str = "root-6c1f0a2e-77b4-4e0b-9d55-1f2e3a4b5c6d";
+const S1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const S2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const S3: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
-fn scan_doc() -> String {
-    format!(
-        r#"{{"format":"bko-store-scan","schema":1,"stores":[{{"device":"/dev/sdb4","fstype":"btrfs","label":"BKOBACKUP","top":"/run/bko-store/sdb4","mounted_here":true,
-"disk":{{"name":"/dev/sdb","model":"WD Elements 25A3","serial":"WX12","size_bytes":4000787030016,"tran":"usb"}},
-"machines":[{{"id":"{ID}","layout":"store","repo":"/run/bko-store/sdb4/backotter/machines/{ID}/repo","hostname":"lovelace","os":"Debian GNU/Linux 13 (trixie)","finished":true,"backups":2,"checked":1,"newest":"2026-11-22T01:00:00Z","newest_checked":"2026-11-21T01:00:00Z"}},
-{{"id":"root-1234","layout":"old-stick","repo":"/run/bko-store/sdb4/backups/machines/root-1234/repo","hostname":"babbage","os":"Fedora 45","finished":true,"backups":3,"checked":null,"newest":null}}]}}],"skipped":[]}}"#
-    )
+/// An old stick's folder on disk, shaped as the Gigastone's
+/// (`backups/machines/root-UUID/` with `layouts/` and `layout.json`): its
+/// directory, the layouts' paths.
+struct OldFolder {
+    dir: PathBuf,
 }
 
-/// The fake system, with bko-store on PATH answering DOC.
-struct Scanning(Fake, String);
+impl Drop for OldFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl OldFolder {
+    fn new(n: &str) -> OldFolder {
+        let dir = std::env::temp_dir().join(format!("bko-rescue-old-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let m = dir.join("backups/machines").join(OLD_ID);
+        fs::create_dir_all(m.join("layouts")).unwrap();
+        fs::create_dir_all(m.join("repo")).unwrap();
+        fs::write(dir.join("backotter-backup.json"), "{}").unwrap();
+        fs::write(m.join("repo/config"), "x").unwrap();
+        fs::write(m.join("layouts/20261120-005900.json"), r#"{"saved":"A","storage":{"luks_headers":[]}}"#).unwrap();
+        fs::write(m.join("layouts/20261121-005900.json"), r#"{"saved":"B","storage":{"luks_headers":[]}}"#).unwrap();
+        fs::write(m.join("layout.json"), r#"{"saved":"C"}"#).unwrap();
+        fs::write(m.join("README.txt"), format!("Machine:     thinkpad, Void Linux\nChecked snapshot: {S2}\n")).unwrap();
+        OldFolder { dir }
+    }
+
+    fn machine(&self) -> PathBuf {
+        self.dir.join("backups/machines").join(OLD_ID)
+    }
+
+    /// Every file under it: its path, bytes and mtime.
+    fn files(&self) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        fn walk(d: &Path, out: &mut Vec<(PathBuf, Vec<u8>, std::time::SystemTime)>) {
+            let mut es: Vec<_> = fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).collect();
+            es.sort();
+            for p in es {
+                let m = fs::symlink_metadata(&p).unwrap();
+                if m.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push((p.clone(), fs::read(&p).unwrap(), m.modified().unwrap()));
+                }
+            }
+        }
+        let mut v = Vec::new();
+        walk(&self.dir, &mut v);
+        v
+    }
+
+    /// Its machine as bko-store scan lists it.
+    fn json(&self) -> String {
+        let m = self.machine();
+        let m = m.display();
+        format!(
+            r#"{{"id":"{OLD_ID}","layout":"old-stick","repo":"{m}/repo","hostname":"thinkpad","os":"Void Linux","finished":true,"backups":3,"checked":null,"newest":"2026-11-22T01:00:00Z",
+"checked_snapshot":"{S2}","layout_json":"{m}/layout.json","layouts":[{{"stamp":"20261120-005900","path":"{m}/layouts/20261120-005900.json"}},{{"stamp":"20261121-005900","path":"{m}/layouts/20261121-005900.json"}}]}}"#
+        )
+    }
+}
+
+/// An old stick's snapshots: of /mnt/bko-src, with the stick's own
+/// hostname, the newest not checked by README.txt.
+fn old_snapshots() -> Vec<u8> {
+    let one = |id: &str, t: &str| format!(r#"{{"time":"{t}","tree":"ee","paths":["/mnt/bko-src"],"hostname":"bko-stick","tags":[],"summary":{{"total_bytes_processed":61000000000}},"id":"{id}"}}"#);
+    format!("[{},{},{}]", one(S1, "2026-11-20T01:00:00Z"), one(S2, "2026-11-21T01:00:00Z"), one(S3, "2026-11-22T01:00:00Z")).into_bytes()
+}
+
+/// Two stores: lovelace and babbage on a WD disk, and OLD (an old
+/// stick's folder) on a Gigastone, when given.
+fn scan_doc(old: Option<&OldFolder>) -> String {
+    let wd = format!(
+        r#"{{"device":"/dev/sdb4","fstype":"btrfs","label":"BKOBACKUP","top":"/run/bko-store/sdb4","mounted_here":true,
+"disk":{{"name":"/dev/sdb","model":"WD Elements 25A3","serial":"WX12","size_bytes":4000787030016,"tran":"usb"}},
+"machines":[{{"id":"{ID}","layout":"store","repo":"/run/bko-store/sdb4/backotter/machines/{ID}/repo","hostname":"lovelace","os":"Debian GNU/Linux 13 (trixie)","finished":true,"backups":2,"checked":1,"newest":"2026-11-22T01:00:00Z","newest_checked":"2026-11-21T01:00:00Z"}},
+{{"id":"babbage-1","layout":"store","repo":"/run/bko-store/sdb4/backotter/machines/babbage-1/repo","hostname":"babbage","os":"Fedora 45","finished":true,"backups":2,"checked":2,"newest":null}}]}}"#
+    );
+    let gs = old.map(|o| {
+        format!(
+            r#",{{"device":"/dev/sdc4","fstype":"btrfs","label":"BKOBACKUP","top":"{}","mounted_here":true,
+"disk":{{"name":"/dev/sdc","model":"Gigastone","serial":"GS1","size_bytes":512110190592,"tran":"usb"}},"machines":[{}]}}"#,
+            o.dir.display(),
+            o.json()
+        )
+    });
+    format!(r#"{{"format":"bko-store-scan","schema":1,"stores":[{wd}{}],"skipped":[]}}"#, gs.unwrap_or_default())
+}
+
+/// The fake system, with bko-store on PATH answering its DOC, and
+/// rustic-bko answering a repository whose path holds a key of REPOS as
+/// its value says: None, a wrong password; Some, that `snapshots --json`
+/// (anything else as the fixture's).
+struct Scanning(Fake, String, Vec<(String, Option<Vec<u8>>)>);
 
 impl Sys for Scanning {
     fn start(&mut self, c: Cmd) -> Box<dyn sys::Job> {
         if c.prog.ends_with(scan::PROGRAM) {
             self.0.seen.borrow_mut().ran.push((c.line(), c.env.clone(), None));
             return Box::new(Ready(ok(self.1.clone().into_bytes())));
+        }
+        if c.prog.ends_with("rustic-bko") {
+            let line = c.line();
+            for (k, a) in &self.2 {
+                if !line.contains(k.as_str()) {
+                    continue;
+                }
+                match a {
+                    None => {
+                        self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
+                        return Box::new(Ready(Output { code: Some(1), stderr: fixture("rustic/shared/09-wrong-config/stderr"), ..Output::default() }));
+                    }
+                    Some(b) if line.ends_with("snapshots --json") => {
+                        self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
+                        return Box::new(Ready(ok(b.clone())));
+                    }
+                    Some(_) => {}
+                }
+            }
         }
         self.0.start(c)
     }
@@ -79,9 +188,9 @@ impl Sys for Scanning {
 }
 
 /// A stick with no settings (Type a location by itself), its scan
-/// answering DOC, rustic-bko answering the `shared` fixture (lovelace and
-/// babbage).
-fn scanning(doc: String) -> T {
+/// answering DOC, rustic-bko the `shared` fixture (lovelace and babbage)
+/// but where REPOS says.
+fn scanning(doc: String, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
     let t = tt("stick-missing", "shared");
     let base = t.base.0.clone();
     let fake = Fake {
@@ -103,57 +212,102 @@ fn scanning(doc: String) -> T {
         tokens: None,
         keys: None,
     };
-    let app = App::new(Box::new(Scanning(fake, doc)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
+    let app = App::new(Box::new(Scanning(fake, doc, repos)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
     T { app, seen: t.seen, base: t.base }
 }
 
-#[test]
-fn a_backup_found_on_a_disk_is_opened_as_its_repository() {
-    let mut t = scanning(scan_doc());
-    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
-    assert_eq!(t.app.run(&mut ui), Exit::Quit);
-    ui.done();
-    let found = ui.text(s::FOUND_TITLE, 0);
-    let flat = ui.flat(s::FOUND_TITLE, 0);
-    assert!(flat.contains("its BACKOTTER partition, which holds its settings, is missing."), "{found}");
-    assert!(flat.contains("Backups found on this computer's disks:"), "{found}");
-    assert!(found.contains("lovelace: 2 backups, newest 22 Nov 2026; 4.00 TB WD"), "{found}");
-    assert!(found.contains("babbage: in a stick's old layout"), "{found}");
-    assert!(found.contains("< Type an address >") && !found.contains("< Back >"), "the first screen: no Back");
-    let r = ran(&t);
-    assert!(r.iter().any(|l| l.ends_with("bko-store scan --json")), "{r:?}");
-    let repo = format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo");
-    assert!(r.iter().any(|l| l.contains("rustic-bko") && l.contains(&repo)), "the machine's repository is opened: {r:?}");
-    assert_eq!(t.app.host.as_deref(), Some("lovelace"), "its hostname, so no Which machine? (the repository has two)");
-    assert!(!ui.titles().iter().any(|x| x == "Which machine?"), "{:?}", ui.titles());
-    let snap = ui.text("Which backup?", 0);
-    assert!(snap.contains("lovelace's backups, newest first:"), "{snap}");
-    ui.golden(s::FOUND_TITLE, 0, "found");
+/// lovelace's own backups, babbage's password another.
+fn lovelace_only() -> Vec<(String, Option<Vec<u8>>)> {
+    vec![(format!("machines/{ID}/repo"), Some(fixture("rustic/lovelace/02-snapshots/stdout"))), ("machines/babbage-1/repo".into(), None)]
 }
 
 #[test]
-fn an_old_sticks_folder_is_listed_but_not_chosen_and_typing_comes_back_to_the_list() {
-    let mut t = scanning(scan_doc());
-    let mut ui = Shots::new(script(&[&start(), &[P, Pick(1), B(B_TYPE_ADDRESS), B(B_FOUND), Reply::Quit]]));
+fn a_disk_found_is_one_row_chosen_and_the_password_finds_its_machine() {
+    let mut t = scanning(scan_doc(None), lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
-    let n = ui.notice(s::FOUND_TITLE, 0);
-    assert!(n.contains("old layout"), "{n}");
-    let input = ui.text(s::LOCATION_TITLE, 0);
-    assert!(input.contains("< Found backups >") && input.contains("[      "), "{input}");
-    assert_eq!(ui.titles().iter().filter(|x| *x == s::FOUND_TITLE).count(), 3, "{:?}", ui.titles());
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, "Which backup?"], "one dialog, the password, no Which machine?");
+    let found = ui.text(s::LOCATION_TITLE, 0);
+    let flat = ui.flat(s::LOCATION_TITLE, 0);
+    assert!(flat.contains("its BACKOTTER partition, which holds its settings, is missing."), "{found}");
+    assert!(found.contains("(*) WD Elements 25A3, 4.00 TB: backups of lovelace and babbage"), "a row per disk, the first chosen: {found}");
+    assert!(flat.contains("Or type the address of your backup, as written on the sheet from when the backups were set up:"), "{found}");
+    assert!(found.contains("For example:  sftp://nas.local/backotter/lovelace"), "{found}");
+    assert!(!found.contains("< Back >"), "the first screen: no Back");
+    let pw = ui.flat(s::PASSWORD_TITLE, 0);
+    assert!(pw.contains("The backups on WD Elements 25A3, 4.00 TB are kept in this folder: /run/bko-store/sdb4"), "{pw}");
+    let r = ran(&t);
+    assert!(r.iter().any(|l| l.ends_with("bko-store scan --json")), "{r:?}");
+    for m in [ID, "babbage-1"] {
+        let repo = format!("/run/bko-store/sdb4/backotter/machines/{m}/repo");
+        assert!(r.iter().any(|l| l.contains("rustic-bko") && l.contains(&repo) && l.ends_with("cat config")), "the password tried on {m}: {r:?}");
+    }
+    assert!(!r.iter().any(|l| l.contains("babbage-1/repo") && l.ends_with("snapshots --json")), "{r:?}");
+    let loc = t.app.target().unwrap();
+    assert_eq!(loc.place.url, format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo"));
+    assert_eq!(t.app.host.as_deref(), Some("lovelace"));
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("lovelace's backups, newest first:"), "{snap}");
+    ui.golden(s::LOCATION_TITLE, 0, "found");
+}
+
+/// babbage's backups alone, from the `shared` fixture.
+fn babbage_snapshots() -> Vec<u8> {
+    let v = crate::json::parse(&String::from_utf8(fixture("rustic/shared/02-snapshots/stdout")).unwrap()).unwrap();
+    let only: Vec<crate::json::Value> = v.as_array().unwrap().iter().filter(|x| x.get_str("hostname") == Some("babbage")).cloned().collect();
+    crate::json::Value::Arr(only).compact().into_bytes()
+}
+
+#[test]
+fn a_password_that_opens_two_machines_asks_which() {
+    let mut t = scanning(scan_doc(None), vec![(format!("machines/{ID}/repo"), Some(fixture("rustic/lovelace/02-snapshots/stdout"))), ("machines/babbage-1/repo".into(), Some(babbage_snapshots()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, P, Pick(1), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, "Which backup?"]);
+    let w = ui.text(s::WHICH_TITLE, 0);
+    assert!(w.contains("The password opens the backups of 2 machines on this disk."), "{w}");
+    assert!(w.contains("lovelace ") && w.contains("babbage "), "{w}");
+    assert_eq!(t.app.target().unwrap().place.url, "/run/bko-store/sdb4/backotter/machines/babbage-1/repo");
+    assert_eq!(t.app.host.as_deref(), Some("babbage"));
+    ui.golden(s::WHICH_TITLE, 0, "found-which");
+}
+
+#[test]
+fn a_password_no_machine_takes_is_asked_again() {
+    let mut t = scanning(scan_doc(None), vec![(format!("machines/{ID}/repo"), None), ("machines/babbage-1/repo".into(), None)]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(b"nope".to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::PASSWORD_TITLE]);
+    assert_eq!(t.app.tries, 1);
+    assert!(t.app.location.is_none() && t.app.store.is_some());
+}
+
+#[test]
+fn an_address_typed_beside_the_list_is_taken() {
+    let mut t = scanning(scan_doc(None), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Text("nas.local:x".into()), Reply::Text(format!("sftp://nas.local/srv/backotter/machines/{ID}/")), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let again = ui.flat(s::LOCATION_TITLE, 1);
+    assert!(again.contains("That isn't an address bko-rescue can use."), "{again}");
+    assert!(again.contains("[nas.local:x"), "what was typed stays: {again}");
+    let loc = t.app.location.clone().expect("taken");
+    assert_eq!(loc.url, format!("sftp://nas.local/srv/backotter/machines/{ID}/repo"));
+    assert!(t.app.store.is_none());
     assert_eq!(ran(&t).iter().filter(|l| l.contains("bko-store")).count(), 1, "looked for once a session");
-    assert!(t.app.location.is_none());
 }
 
 #[test]
 fn nothing_found_or_an_answer_it_cant_read_is_the_field_alone() {
     for doc in [r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string(), "not json".to_string(), r#"{"format":"bko-store-scan","schema":9}"#.to_string()] {
-        let mut t = scanning(doc.clone());
+        let mut t = scanning(doc.clone(), vec![]);
         let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit);
         assert_eq!(ui.titles(), [s::LOCATION_TITLE], "{doc}");
-        assert!(!ui.text(s::LOCATION_TITLE, 0).contains("Found backups"), "{doc}");
+        assert!(!ui.text(s::LOCATION_TITLE, 0).contains("found"), "{doc}");
     }
 }
 
@@ -169,15 +323,16 @@ fn a_typed_machine_folder_is_its_repository() {
 
 #[test]
 fn the_scans_mounts_but_the_chosen_ones_are_released_and_looked_for_again() {
-    let mut t = scanning(scan_doc());
-    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    let mut t = scanning(scan_doc(None), lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     let repo = format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo");
     t.app.release_stores();
     let r = ran(&t);
     assert!(r.iter().any(|l| l.ends_with(&format!("bko-store release --keep {repo}"))), "{r:?}");
     assert!(t.app.found.is_none(), "looked for again if Type a location comes back");
-    assert_eq!(t.app.rescan_pick.as_deref(), Some(repo.as_str()));
+    assert_eq!(t.app.rescan_pick.as_deref(), Some("/dev/sdb4"));
+    assert_eq!(t.app.target().unwrap().place.url, repo, "the repository stays the target");
     // Looked for again: the row chosen is chosen again.
     t.app.found_pick = None;
     let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
@@ -186,10 +341,68 @@ fn the_scans_mounts_but_the_chosen_ones_are_released_and_looked_for_again() {
     assert_eq!(t.app.found_pick, Some(0));
     assert_eq!(ran(&t).iter().filter(|l| l.ends_with("bko-store scan --json")).count(), 2);
     // A typed address: nothing kept.  A session that didn't look: nothing run.
+    t.app.store = None;
     t.app.location = repo::place("sftp://nas.local/srv/backotter/machines/x/repo");
     t.app.release_stores();
     assert!(ran(&t).last().is_some_and(|l| l.ends_with("bko-store release")), "{:?}", ran(&t));
     let n = ran(&t).len();
     t.app.release_stores();
     assert_eq!(ran(&t).len(), n);
+}
+
+/// The Gigastone's case: an old stick's folder, read read-only as
+/// bko-stick-restore reads it (backup-store.md's open question 2).
+#[test]
+fn an_old_sticks_folder_is_read_without_a_write() {
+    let old = OldFolder::new("read");
+    let before = old.files();
+    let repo = format!("{}/repo", old.machine().display());
+    let mut t = scanning(scan_doc(Some(&old)), vec![(repo.clone(), Some(old_snapshots()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(1), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let found = ui.text(s::LOCATION_TITLE, 0);
+    assert!(found.contains("Gigastone, 512 GB: backups of thinkpad"), "{found}");
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, "Which backup?"]);
+    // Every snapshot of thinkpad's, whatever hostname the stick gave
+    // them; the one newer than README.txt's checked one is unchecked
+    // (holt-json.md's open question 46), so nothing is chosen first.
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("thinkpad's backups, newest first:"), "{snap}");
+    assert!(snap.contains(s::NONE_ROW), "{snap}");
+    assert_eq!(t.app.snaps.iter().map(|x| x.unchecked()).collect::<Vec<_>>(), [true, false, false]);
+    // Its layout: the one saved no later than the snapshot, copied into
+    // the session; load names the snapshot ID:/mnt/bko-src.
+    let mut none = Shots::new([]);
+    for (id, want) in [(S2, "B"), (S3, "B"), (S1, "A")] {
+        t.app.snap = Some(id.to_string());
+        let p = t.app.layout_file(&mut none).expect("a layout");
+        assert!(p.starts_with(&t.base.0), "in the session's directory: {}", p.display());
+        let v = crate::json::parse(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v.get_str("saved"), Some(want), "{id}");
+        assert!(t.app.layout_note.as_deref().is_some_and(|n| n.contains("old layout")), "{:?}", t.app.layout_note);
+        let l = t.app.full_load(holt_args::Stage::Plan, false).unwrap();
+        assert_eq!(l.snapshot.as_deref(), Some(format!("{id}:/mnt/bko-src").as_str()));
+        assert_eq!(l.repo.as_deref(), Some(repo.as_str()));
+    }
+    // Not one bko-holt snapshot-layout (the snapshot's system.json is the
+    // installed system's), and nothing but reads on the repository.
+    let r = ran(&t);
+    assert!(!r.iter().any(|l| l.contains("snapshot-layout")), "{r:?}");
+    for l in r.iter().filter(|l| l.contains(&repo)) {
+        assert!(l.ends_with("cat config") || l.ends_with("snapshots --json"), "{l}");
+    }
+    assert_eq!(old.files(), before, "the old folder is never written");
+    // No layout saved at all: said, nothing else.
+    fs::remove_dir_all(old.machine().join("layouts")).unwrap();
+    fs::remove_file(old.machine().join("layout.json")).unwrap();
+    t.app.forget_layout();
+    if let Some(st) = t.app.store.as_mut() {
+        st.machines[0].layouts.clear();
+        st.machines[0].layout = None;
+    }
+    match t.app.layout_file(&mut none) {
+        Err(layout::LayoutErr::None(n)) => assert_eq!(n.what, s::LAYOUT_OLD_NONE),
+        x => panic!("{x:?}"),
+    }
 }

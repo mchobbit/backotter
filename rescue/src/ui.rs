@@ -205,6 +205,54 @@ impl Radio {
     }
 }
 
+/// A list of one choice and a field to type instead, in one dialog (Type
+/// a location with backups found: rescue-screens.md, "Type a location").
+/// The list is a radio list as `Radio`'s; `between` comes after it, then
+/// the field, then `after`.  The focus starts on the list (in the field
+/// with `focus_field`).  OK, or Enter
+/// on the field, answers what was typed when the field holds something
+/// and the focus isn't on the list; else the row chosen (`none` when
+/// there is none).
+#[derive(Clone, Debug)]
+pub struct Choose {
+    pub chrome: Chrome,
+    pub text: Clean,
+    pub items: Vec<Clean>,
+    pub chosen: Option<usize>,
+    pub none: Clean,
+    pub between: Clean,
+    /// What the field starts with.
+    pub value: String,
+    /// The focus starts in the field (what was typed wasn't taken).
+    pub focus_field: bool,
+    pub after: Clean,
+    pub buttons: Vec<Button>,
+}
+
+impl Choose {
+    pub fn new(chrome: Chrome, text: Clean, items: Vec<Clean>, chosen: Option<usize>) -> Choose {
+        Choose {
+            chrome,
+            text,
+            items,
+            chosen,
+            none: Clean::ours("Pick one first: move to it with the arrows."),
+            between: Clean::default(),
+            value: String::new(),
+            focus_field: false,
+            after: Clean::default(),
+            buttons: vec![Button::ok(), Button::back()],
+        }
+    }
+}
+
+/// What a `Choose` answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chosen {
+    Row(usize),
+    Typed(String),
+}
+
 /// The most a text box takes, in characters.
 pub const INPUT_MAX: usize = 256;
 
@@ -506,6 +554,12 @@ pub trait Ui {
         let _ = d;
         Answer::Quit
     }
+
+    /// A row of the list, or what was typed in the field.
+    fn choose(&mut self, d: &Choose) -> Answer<Chosen> {
+        let _ = d;
+        Answer::Quit
+    }
 }
 
 /// A reply the scripted Ui gives.  Its Debug never shows a secret's
@@ -701,6 +755,16 @@ impl Ui for Scripted {
         let n = d.rows.len();
         self.next("cycle", &d.chrome, |r| match r {
             Reply::Choices(v) if v.len() == n => Some(v),
+            _ => None,
+        })
+    }
+
+    /// `Pick` a row, or `Text` typed in the field.
+    fn choose(&mut self, d: &Choose) -> Answer<Chosen> {
+        let n = d.items.len();
+        self.next("choose", &d.chrome, |r| match r {
+            Reply::Pick(i) if i < n => Some(Chosen::Row(i)),
+            Reply::Text(s) if s.chars().count() <= INPUT_MAX => Some(Chosen::Typed(s)),
             _ => None,
         })
     }

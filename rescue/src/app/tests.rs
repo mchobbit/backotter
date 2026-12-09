@@ -772,6 +772,10 @@ impl Ui for Shots {
         self.shot(d.chrome.title.as_str(), Dialog::cycle(d));
         self.inner.cycle(d)
     }
+    fn choose(&mut self, d: &crate::ui::Choose) -> Answer<crate::ui::Chosen> {
+        self.shot(d.chrome.title.as_str(), Dialog::choose(d));
+        self.inner.choose(d)
+    }
 }
 
 use Reply::{Back, Button as B, Ok as P, Pick, Secret as Sec};

@@ -6844,10 +6844,10 @@ Built 2026-12-07 (RT10N_FIX).
     review, 2026-12-08; approved by the user 2026-12-08 as recommended;
     built 2026-12-09 with backup-store.md's steps 2-4: `bko-store q46`
     picks the IDs, bko-stick-backup tags them before the move; the QEMU
-    case is Q34, a README.txt naming no ID, not run yet.  bko-rescue
-    builds no old-layout reader: its scan lists an old stick's folder but
-    doesn't open it, so its next backup moves it, and bko-stick-restore
-    reads it meanwhile).  On a stick of today's layout
+    case is Q34, a README.txt naming no ID, not run yet.  bko-rescue's
+    old-layout reader, approved 2026-12-09 by the user (backup-store.md's
+    open question 2), built 2026-12-10: the same snapshots shown
+    unchecked, in memory, nothing written; app/scan.rs `old_unchecked`).  On a stick of today's layout
     (bko-stick-backup's BKOBACKUP, e.g. the Gigastone) no snapshot is
     tagged `bko-unchecked`.  A run whose read-back failed leaves its
     snapshot untagged; only the machine's README.txt "Checked snapshot:

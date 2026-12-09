@@ -26,20 +26,29 @@ As built, beside the spec:
   planned, and at the session's end, bko-rescue has `bko-store release`
   unmount them all but the chosen repository's, so a store on a target
   disk doesn't make its partition in use; the list is looked for again if
-  Type a location comes back.  bko-rescue lists the machines first; a
-  choice opens its `repo/` like a typed folder.  An old stick's folder is
-  listed but can't be chosen (its snapshots are of `/mnt/bko-src`, with no
-  layout of their own): its next backup moves it, and bko-stick-restore
-  still reads it.  A typed `.../backotter/machines/<id>` is taken as its
-  `repo/` (open question 3).
-- Not yet the user's (review of 2026-12-09): an old stick's folder that
-  bko-rescue lists but won't open differs from open question 2's approved
-  answer (bko-rescue reads the old layout read-only until the image round
-  after next); and the found list (two screens, a row per machine, no row
-  chosen first, Which machine? skipped) differs from rescue-screens.md's
-  approved "Type a location" (one dialog, a row per disk, the first row
-  chosen, Which machine? after the password).  Both wait for the user's
-  answer; rescue-screens.md stays as approved until then.
+  Type a location comes back.  A typed `.../backotter/machines/<id>` is
+  taken as its `repo/` (open question 3).
+- The found list (review of 2026-12-09; approved 2026-12-09 by the user;
+  built 2026-12-10): rescue-screens.md's "Type a location" as approved,
+  one dialog, a row per disk (store), the first row chosen.  The password
+  is tried on each machine's repository there, and Which machine? lists
+  those it opens (skipped when it opens one).  The first build's two
+  screens, a row per machine and no row chosen, are gone.
+- An old stick's folder (open question 2's answer, approved 2026-12-09
+  by the user: bko-rescue reads it read-only until the image round after
+  next; built 2026-12-10): bko-rescue reads it as bko-stick-restore does.
+  `bko-store scan` gives an old folder's README.txt "Checked snapshot:"
+  ID, its `layouts/STAMP.json` and its `layout.json` (regular files, not
+  symlinks).  Its snapshots, of `/mnt/bko-src`, go to load as
+  `ID:/mnt/bko-src`; the layout is the newest `layouts/` one saved no
+  later than the snapshot, else `layout.json`, copied into the session's
+  directory (never the snapshot's `/mnt/bko-src/.bko-holt/system.json`,
+  the installed system's own); the snapshots open question 46 would tag
+  are shown unchecked, in memory.  Nothing in the folder is moved, tagged
+  or written.  A layout that kept LUKS2 headers is refused there, as
+  bko-stick-restore refuses it.  Tests: bko-rescue's app/tests/found.rs
+  (a Gigastone-shaped folder, its files compared before and after),
+  app/scan.rs, and test_stick_backup_store.py.
 
 ## Decision
 
@@ -107,7 +116,10 @@ against well over 100.
    `/backups/machines/<install-id>/` with `layouts/` and `restorable.json`.
    Approved 2026-12-07: bko-stick-backup moves a machine's folder to the new layout
    at its next run (same repository, rename only); bko-rescue reads the old
-   layout read-only until the next image round after that.
+   layout read-only until the next image round after that.  The user kept
+   this answer on 2026-12-09 (approved 2026-12-09 by the user: read them
+   read-only until the image round after next); bko-rescue's reader built
+   2026-12-10.
    On an old stick a failed read-back leaves its snapshot untagged; only
    README.txt's "Checked snapshot:" says which passed.  The old-layout
    reader treats newer snapshots as `bko-unchecked` (stick-config.md).
@@ -135,7 +147,9 @@ beside `backshot1/`.
 2. bko-stick-backup writes the new layout (stick-backup.md "On the new
    partition" changes).  Built 2026-12-09, with the move of an old
    stick's folder (open questions 2 and 46).
-3. bko-rescue's scan and store reader.  Built 2026-12-09 (rescue/src/app/scan.rs).
+3. bko-rescue's scan and store reader.  Built 2026-12-09 (rescue/src/app/scan.rs);
+   the found list as rescue-screens.md has it, and the old-layout reader,
+   built 2026-12-10.
 4. Tests: stick-backup-qemu.py's Q cases on the new layout, a migration
    case from an old stick, a bko-rescue restore from p4 and from a second
    disk.  Written 2026-12-09: the Q cases moved to the new layout and Q34

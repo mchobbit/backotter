@@ -303,6 +303,27 @@ impl<I: Io> Ui for FullScreen<I> {
         }
     }
 
+    fn choose(&mut self, c: &ui::Choose) -> Answer<ui::Chosen> {
+        let mut d = Dialog::choose(c);
+        let mut fresh = true;
+        loop {
+            match self.run(&mut d, None, fresh) {
+                Ran::Act(Act::Ok) => {
+                    let typed = d.field().map(|f| f.value_text()).unwrap_or_default();
+                    if !d.on_list() && !typed.trim().is_empty() {
+                        return Answer::Ok(ui::Chosen::Typed(typed));
+                    }
+                    match d.list().and_then(|l| l.cur) {
+                        Some(i) => return Answer::Ok(ui::Chosen::Row(i)),
+                        None => d.notice = Some(c.none.clone()),
+                    }
+                }
+                x => return x.answer(),
+            }
+            fresh = false;
+        }
+    }
+
     fn input(&mut self, i: &ui::Input) -> Answer<String> {
         let mut d = Dialog::input(i);
         match self.run(&mut d, None, true) {
@@ -596,6 +617,34 @@ pub(crate) mod tests {
         let shown = String::from_utf8_lossy(&f.io.frames.concat()).to_string();
         assert!(shown.contains("Pick one first"), "the notice");
         checked(&f);
+    }
+
+    /// Type a location with backups found: Enter on the list takes the
+    /// row; typing in the field and Enter takes the address; Enter on a
+    /// row with something typed still takes the row; OK with an empty
+    /// field takes the row.
+    #[test]
+    fn a_list_and_a_field_answer_a_row_or_what_was_typed() {
+        let mut c = crate::ui::Choose::new(Chrome::ours("Machine", "Where is the backup?"), o("Found:"), vec![o("disk a"), o("disk b")], Some(0));
+        c.between = o("Or type:");
+        c.buttons = vec![Button::ok(), Button::shell()];
+        let mut f = ui(&keys(&[Key::Down, Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(1)));
+        assert!(checked(&f).contains("(*) disk b"), "the choice follows the focus");
+        let mut f = ui(&keys(&[Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(0)), "the first row chosen at the start");
+        let mut f = ui(&keys(&[Key::Tab, Key::Char('/'), Key::Char('s'), Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Typed("/s".into())), "s is typed in the field, not Shell");
+        let mut f = ui(&keys(&[Key::Tab, Key::Char('/'), Key::Tab, Key::Tab, Key::Tab, Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(0)), "the list again: its row");
+        let mut f = ui(&keys(&[Key::Tab, Key::Tab, Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(0)), "OK, the field empty");
+        let mut f = ui(&keys(&[Key::Tab, Key::Char('/'), Key::Char('x'), Key::Tab, Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Typed("/x".into())), "OK with an address typed");
+        c.focus_field = true;
+        c.value = "/y".into();
+        let mut f = ui(&keys(&[Key::Enter]));
+        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Typed("/y".into())), "the focus in the field");
     }
 
     #[test]

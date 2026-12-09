@@ -1596,12 +1596,16 @@ holt_schema.py over the scenarios.  No holt change.
   starting from these screens.
 - **Built since (2026-12-09, backup-store.md):** the scan of this computer's
   disks for backups.  `bko-store scan --json` (the stick's helper) runs once
-  a session before Type a location; what it finds is a list ("Backups on
-  this computer's disks", `< Type an address >` to the field, `< Found
-  backups >` back); a choice opens its `repo/` as a typed folder, its
-  hostname taken so Which machine? is skipped.  No helper, nothing found,
-  or an answer it can't read: the field alone, as before.  An old stick's
-  folder is listed and can't be chosen.  Linux only.  Its mounts
+  a session before Type a location; what it finds is listed in Type a
+  location itself, a row per disk, the first chosen, above the field
+  (rescue-screens.md's design; approved 2026-12-09 by the user, built
+  2026-12-10: the first build's two screens, a row per machine, are
+  gone).  A row's password is tried on each machine's repository on that
+  disk; Which machine? lists those it opens, skipped when it opens one.
+  No helper, nothing found, or an answer it can't read: the field alone,
+  as before.  An old stick's folder is read read-only as
+  bko-stick-restore reads it (backup-store.md's open question 2, approved
+  2026-12-09 by the user, built 2026-12-10).  Linux only.  Its mounts
   (read-only, under /run/bko-store) are released by `bko-store release
   --keep REPO` when Disks is reached and at the session's end, but the
   chosen repository's (App::release_stores); the list is looked for again

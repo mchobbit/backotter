@@ -343,6 +343,22 @@ rustic-bko repository), so typing is the fallback.
   come out wrong.  The keyboard line asks for the layout first.  After
   the password, "Which machine?" makes the machine known, and the keyboard
   offer before the passphrases still applies.
+- **Built 2026-12-10** (backup-store.md's review of 2026-12-09, approved
+  2026-12-09 by the user: this design, not the two screens first built).
+  One dialog, one row per disk that holds a store, the first row chosen
+  (`ui::Choose`).  OK, or Enter, takes the address when the field holds
+  one and the focus isn't on the list, else the row; a malformed address
+  comes back with the focus in the field.  The disk's password screen
+  says "The backups on WD Elements 25A3, 4.00 TB are kept in this
+  folder", and that each machine there has its own password: the one
+  typed is tried on each machine's repository (backup-store.md's open
+  question 1), and "Which machine?" ("The password opens the backups of
+  2 machines on this disk") lists those it opens, by README.txt's
+  hostname, skipped when it opens one only.  It opens none: a wrong
+  password, tried again as on any repository.  Plain mode numbers the
+  rows (Enter takes the one chosen) and `t` asks for the address.  An
+  old stick's folder is read read-only (backup-store.md's open question
+  2; built 2026-12-10).
 
 ## 2. Network
 

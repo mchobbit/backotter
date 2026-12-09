@@ -1,35 +1,37 @@
  BackOtter rescue                                                        Machine
-                                                                                
-                                                                                
-                                                                                
-  ┌──────────────────── Backups on this computer's disks ────────────────────┐  
+  ┌────────────────────────── Where is the backup? ──────────────────────────┐  
   │                                                                          │  
   │ This stick can't tell which machine to restore: its BACKOTTER partition, │  
   │ which holds its settings, is missing.                                    │  
   │                                                                          │  
   │ Backups found on this computer's disks:                                  │  
-  │                                                                          │  
   │  ┌────────────────────────────────────────────────────────────────────┐  │  
-  │  │ ( ) lovelace: 2 backups, newest 22 Nov 2026; 4.00 TB WD Elements > │  │  
-  │  │ ( ) babbage: in a stick's old layout; 4.00 TB WD Elements 25A3     │  │  
+  │  │ (*) WD Elements 25A3, 4.00 TB: backups of lovelace and babbage     │  │  
   │  └────────────────────────────────────────────────────────────────────┘  │  
   │                                                                          │  
-  │ Or type the address of your backup: < Type an address >.                 │  
+  │ Or type the address of your backup, as written on the sheet from when    │  
+  │ the backups were set up:                                                 │  
   │                                                                          │  
-  │       <  OK  >    < Type an address >    < Keyboard >    < Shell >       │  
+  │ [                                                                  ]     │  
+  │                                                                          │  
+  │ For example:  sftp://nas.local/backotter/lovelace                        │  
+  │               rest:http://10.0.0.5:8000/lovelace                         │  
+  │ Keyboard: English (US).  Change it before typing: < Keyboard >.          │  
+  │                                                                          │  
+  │                  <  OK  >    < Keyboard >    < Shell >                   │  
   └──────────────────────────────────────────────────────────────────────────┘  
-                                                                                
-                                                                                
                                                                                 
  Arrows | Enter: OK | k: keyboard | s: shell | L: lines | C: colour | P: plain  
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -45,33 +47,32 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
+D 0;1;7;30;47
 b 0;37;44
 d 0;30;47
 s 0;40
  BackOtter rescue                                                        Machine
-                                                                                
-                                                                                
-                                                                                
-  +-------------------- Backups on this computer's disks --------------------+  
+  +-------------------------- Where is the backup? --------------------------+  
   |                                                                          |  
   | This stick can't tell which machine to restore: its BACKOTTER partition, |  
   | which holds its settings, is missing.                                    |  
   |                                                                          |  
   | Backups found on this computer's disks:                                  |  
-  |                                                                          |  
   |  +--------------------------------------------------------------------+  |  
-  |  | ( ) lovelace: 2 backups, newest 22 Nov 2026; 4.00 TB WD Elements > |  |  
-  |  | ( ) babbage: in a stick's old layout; 4.00 TB WD Elements 25A3     |  |  
+  |  | (*) WD Elements 25A3, 4.00 TB: backups of lovelace and babbage     |  |  
   |  +--------------------------------------------------------------------+  |  
   |                                                                          |  
-  | Or type the address of your backup: < Type an address >.                 |  
+  | Or type the address of your backup, as written on the sheet from when    |  
+  | the backups were set up:                                                 |  
   |                                                                          |  
-  |       <  OK  >    < Type an address >    < Keyboard >    < Shell >       |  
+  | [                                                                  ]     |  
+  |                                                                          |  
+  | For example:  sftp://nas.local/backotter/lovelace                        |  
+  |               rest:http://10.0.0.5:8000/lovelace                         |  
+  | Keyboard: English (US).  Change it before typing: < Keyboard >.          |  
+  |                                                                          |  
+  |                  <  OK  >    < Keyboard >    < Shell >                   |  
   +--------------------------------------------------------------------------+  
-                                                                                
-                                                                                
                                                                                 
  Arrows | Enter: OK | k: keyboard | s: shell | L: lines | C: colour | P: plain  

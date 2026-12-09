@@ -596,6 +596,40 @@ impl<L: Line> Plain<L> {
         })
     }
 
+    /// A list and a field in one (`Choose`): the rows numbered, `t` to
+    /// type instead, the other buttons' letters.  An empty line takes the
+    /// row chosen; after `t`, an empty line asks again.
+    fn choose_inner(&mut self, d: &ui::Choose) -> io::Result<Answer<ui::Chosen>> {
+        const TYPE: usize = usize::MAX - 1;
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        let mut s = String::new();
+        for (i, r) in d.items.iter().enumerate() {
+            s.push_str(&format!("  {}) {}\n", i + 1, self.shown(r)));
+        }
+        self.out(&s)?;
+        self.say(&d.between)?;
+        self.say(&d.after)?;
+        let others: Vec<Button> = d.buttons.iter().filter(|b| b.act != Act::Ok).cloned().collect();
+        let mut opts = vec![Opt { key: 't', label: Clean::ours("type the address"), act: Act::Other(TYPE) }];
+        opts.extend(letters(&others, &['t']));
+        loop {
+            match self.choose_flow(&[], d.items.len(), &opts, d.chosen.filter(|&i| i < d.items.len()))? {
+                Pick::Num(i) => return Ok(Answer::Ok(ui::Chosen::Row(i))),
+                Pick::Choice(i) if opts[i].act == Act::Other(TYPE) => {
+                    self.out("> ")?;
+                    match self.read_line(None)? {
+                        Read::Eof => return Ok(Answer::Quit),
+                        Read::Line(t) if !t.trim().is_empty() && t.chars().count() <= ui::INPUT_MAX => return Ok(Answer::Ok(ui::Chosen::Typed(t))),
+                        _ => {}
+                    }
+                }
+                Pick::Choice(i) => return Ok(Plain::<L>::act(opts[i].act)),
+                Pick::Quit => return Ok(Answer::Quit),
+            }
+        }
+    }
+
     fn input_inner(&mut self, d: &ui::Input) -> io::Result<Answer<String>> {
         self.header(&d.chrome)?;
         self.say(&d.text)?;
@@ -1008,6 +1042,11 @@ impl<L: Line> Ui for Plain<L> {
         self.done(r)
     }
 
+    fn choose(&mut self, d: &ui::Choose) -> Answer<ui::Chosen> {
+        let r = self.choose_inner(d);
+        self.done(r)
+    }
+
     fn words(&mut self, d: &ui::Words) -> Answer<Secret> {
         let r = self.words_inner(d);
         self.done(r)
@@ -1141,6 +1180,22 @@ pub(crate) mod tests {
              \x20 b) back   s) shell\n\
              Choose [1-2, b, s]: "
         );
+    }
+
+    /// Type a location with backups found: a row's number, Enter for the
+    /// row chosen, or `t` and the address.
+    #[test]
+    fn a_list_and_a_field_take_a_number_or_t_and_an_address() {
+        let mut c = ui::Choose::new(Chrome::ours("Machine", "Where is the backup?"), Clean::ours("Found:"), vec![Clean::ours("disk a"), Clean::ours("disk b")], Some(0));
+        c.between = Clean::ours("Or type:");
+        c.buttons = vec![Button::ok(), Button::shell()];
+        assert_eq!(ui::Ui::choose(&mut plain("2\n"), &c), Answer::Ok(ui::Chosen::Row(1)));
+        assert_eq!(ui::Ui::choose(&mut plain("\n"), &c), Answer::Ok(ui::Chosen::Row(0)));
+        let mut p = plain("t\n\nt\n/srv/x\n");
+        assert_eq!(ui::Ui::choose(&mut p, &c), Answer::Ok(ui::Chosen::Typed("/srv/x".into())));
+        let s = out(p);
+        assert!(s.contains("  1) disk a\n  2) disk b\n") && s.contains("t) type the address") && s.contains("Choose [1-2, t, s]: "), "{s}");
+        assert_eq!(ui::Ui::choose(&mut plain("s\n"), &c), Answer::Shell);
     }
 
     #[test]

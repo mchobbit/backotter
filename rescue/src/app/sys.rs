@@ -896,6 +896,19 @@ impl Session {
         }
         Ok(p)
     }
+
+    /// BYTES in a new 0600 file `name`, one of ours there wiped first
+    /// (an old stick's layout, copied off its read-only folder).
+    pub fn bytes_file(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        let p = self.path(name);
+        wipe_file(&p);
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
+        if let Err(e) = f.write_all(bytes) {
+            wipe_file(&p);
+            return Err(e);
+        }
+        Ok(p)
+    }
 }
 
 /// Every file in a session's directory wiped, then the directory gone.

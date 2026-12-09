@@ -561,6 +561,22 @@ def machine_info(d, layout="store"):
             m = re.search(r"^Last backup: *(\d{8})-(\d{6})", readme, re.M)
             if m:
                 info["newest"] = iso(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+        # What bko-rescue needs to read it as bko-stick-restore does
+        # (backup-store.md's open question 2: read-only until the image
+        # round after next): README.txt's checked snapshot (open question
+        # 46 marks the newer ones unchecked), each run's saved layout and
+        # the newest one.  Regular files only, never a symlink.
+        info["checked_snapshot"] = readme_checked(os.path.join(d, "README.txt"))[1]
+        layouts = []
+        ldir = os.path.join(d, "layouts")
+        for n in sorted(os.listdir(ldir)) if os.path.isdir(ldir) and not os.path.islink(ldir) else []:
+            p = os.path.join(ldir, n)
+            m = re.match(r"^(\d{8}-\d{6})\.json$", n)
+            if m and os.path.isfile(p) and not os.path.islink(p):
+                layouts.append({"stamp": m.group(1), "path": p})
+        info["layouts"] = layouts
+        lj = os.path.join(d, "layout.json")
+        info["layout_json"] = lj if os.path.isfile(lj) and not os.path.islink(lj) else None
     return info
 
 

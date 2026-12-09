@@ -184,7 +184,7 @@ impl App {
         let mut l = Load::new(&layout, stage);
         l.repo = self.target().map(|t| t.place.url);
         l.password_file = self.password.clone();
-        l.snapshot = self.snap.clone();
+        l.snapshot = self.snap_arg();
         l.luks_header_dir = self.headers.as_ref().filter(|(_, from)| *from == self.snap).map(|(d, _)| d.clone());
         // Each NAME once: bko-holt refuses a NAME given again with another
         // file (ext-audit 013).  A name in two groups takes the first

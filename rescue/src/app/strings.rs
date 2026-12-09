@@ -64,28 +64,48 @@ pub const KEYBOARD_BEFORE_TYPING: &str = "  Change it before typing: < Keyboard 
 // ---- Backups found on this computer's disks (scan.rs) ----
 pub const SCAN_TITLE: &str = "Looking for backups";
 pub const SCANNING: &str = "Looking for backups on this computer's disks.  Each one is read without being changed.";
-pub const FOUND_TITLE: &str = "Backups on this computer's disks";
 pub const FOUND_TEXT: &str = "Backups found on this computer's disks:";
-pub const FOUND_AFTER: &str = "Or type the address of your backup: < Type an address >.";
+pub const FOUND_TYPE: &str = "Or type the address of your backup, as written on the sheet from when the backups were set up:";
 pub const FOUND_PICK_FIRST: &str = "Pick one first: move to it with the arrows, or type an address.";
-pub const FOUND_NEWEST: &str = "newest";
-pub const FOUND_OLD_WHY: &str = "This machine's folder is in the old layout of a stick's backups, which bko-rescue doesn't restore from.  Use the stick's own restore (Restore this PC from this stick), or back the machine up to the stick once more: that moves its folder.";
-pub const BTN_TYPE_ADDRESS: &str = "Type an address";
-pub const BTN_FOUND: &str = "Found backups";
 
-/// How many backups a machine found on a disk has.
-pub fn found_count(backups: Option<u64>) -> String {
-    match backups {
-        Some(1) => "1 backup".to_string(),
-        Some(n) => format!("{n} backups"),
-        None => "backups".to_string(),
+/// A store's machines on its row: "backups of lovelace and babbage", at
+/// most three named.
+pub fn found_of(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+    let more = names.len().saturating_sub(3);
+    let list = match (shown.as_slice(), more) {
+        ([], _) => return "backups".to_string(),
+        ([a], 0) => (*a).to_string(),
+        (s, 0) => format!("{} and {}", s[..s.len() - 1].join(", "), s[s.len() - 1]),
+        (s, n) => format!("{} and {n} more", s.join(", ")),
+    };
+    format!("backups of {list}")
+}
+
+/// The password screen for a store, before its machine is known.
+pub fn store_kept(disk: &str, top: &str) -> String {
+    format!("The backups on {disk} are kept in this folder:\n  {top}\n\nEach machine's backups there have a password of their own: type the one of the machine you are restoring.")
+}
+pub fn opening_store(name: &str, disk: &str) -> String {
+    format!("Trying the password on {name}'s backups on {disk}.")
+}
+/// Which machine? for a store: the password opened N machines' backups.
+pub fn which_store_text(n: usize) -> String {
+    format!("The password opens the backups of {n} machines on this disk.  Pick the one you are restoring.")
+}
+
+// ---- An old stick's folder (scan.rs) ----
+/// Disks says where the layout came from: when it was saved, if its
+/// name says (layouts/STAMP.json), else its folder's layout.json.
+pub fn layout_from_old(when: Option<&str>) -> String {
+    match when {
+        Some(w) => format!("This backup is in a stick's old layout and carries no disk layout of its own: the one saved with it on {w} is used."),
+        None => "This backup is in a stick's old layout and carries no disk layout of its own: the one its folder keeps (layout.json, its newest backup's) is used.".to_string(),
     }
 }
-
-/// An old stick's folder on the list: not chosen here.
-pub fn found_old_row(name: &str, disk: &str) -> String {
-    format!("{name}: in a stick's old layout; {disk}")
-}
+pub const LAYOUT_OLD_NONE: &str = "This backup is in a stick's old layout, and its folder holds no disk layout saved with it (layouts/ or layout.json).";
+pub const LAYOUT_OLD_UNREADABLE: &str = "This backup is in a stick's old layout, and the disk layout saved with it couldn't be read.";
+pub const LAYOUT_OLD_HEADERS: &str = "the backup's layout keeps LUKS2 headers, which only a backup of / carries, and this one, in a stick's old layout, is of /mnt/bko-src";
 
 // ---- Two sticks (illumos) ----
 pub const TWO_STICKS_TITLE: &str = "Two BackOtter sticks";
@@ -1503,7 +1523,7 @@ pub const NO_RAM_FOR_SECRETS: &str = "no file system in memory for the passwords
 pub const ALL: &[&str] = &[
     SCR_MACHINE, SCR_NETWORK, SCR_REPOSITORY, SCR_KEYBOARD, SCR_SNAPSHOT, SCR_REPORT, SCR_DISKS, SCR_START, START_TITLE, CHECK_HOLT_TITLE, CHECKING_HOLT, MACHINE_TITLE,
     MACHINE_NONE_HERE, MACHINE_AFTER, MACHINE_PICK_FIRST, NO_NAME, BTN_TYPE_LOCATION, BTN_KEYBOARD, STATE_CHECKSUM_BAD,
-    SCAN_TITLE, SCANNING, FOUND_TITLE, FOUND_TEXT, FOUND_AFTER, FOUND_PICK_FIRST, FOUND_NEWEST, FOUND_OLD_WHY, BTN_TYPE_ADDRESS, BTN_FOUND,
+    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
@@ -1540,8 +1560,12 @@ mod tests {
         }
         for s in [
             machine_here("x", "y"),
-            found_count(Some(3)),
-            found_old_row("lovelace", "4.00 TB WD Elements 25A3"),
+            found_of(&["lovelace".to_string(), "babbage".to_string()]),
+            store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
+            opening_store("lovelace", "WD Elements 25A3, 4.00 TB"),
+            which_store_text(2),
+            layout_from_old(Some("22 Nov 2026 01:00 UTC")),
+            layout_from_old(None),
             network_text("x", "y"),
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),

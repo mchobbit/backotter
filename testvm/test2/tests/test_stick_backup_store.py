@@ -392,6 +392,28 @@ class Store(Base):
         self.assertEqual((o["layout"], o["hostname"], o["backups"], o["newest"]),
                          ("old-stick", "babbage", 3, "2026-12-05T10:11:12Z"))
 
+    def test_an_old_folder_says_what_bko_rescue_reads_it_by(self):
+        # backup-store.md's open question 2: bko-rescue reads the old
+        # layout read-only, as bko-stick-restore does.
+        self.make_old(self.t)
+        m = self.t / "backups" / "machines" / ("root-" + UUID)
+        (m / "layouts").mkdir()
+        for n in ("20261205-101112.json", "20261201-090000.json", "notes.txt", "2026120-1.json"):
+            (m / "layouts" / n).write_text("{}")
+        os.symlink("/etc/hostname", str(m / "layouts" / "20261206-000000.json"))
+        (m / "layout.json").write_text("{}")
+        o = store.store_machines(str(self.t))[1][0]
+        self.assertEqual([x["stamp"] for x in o["layouts"]], ["20261201-090000", "20261205-101112"],
+                         "oldest first; other names and a symlink left out")
+        self.assertEqual(o["layouts"][0]["path"], str(m / "layouts" / "20261201-090000.json"))
+        self.assertEqual(o["layout_json"], str(m / "layout.json"))
+        self.assertIsNone(o["checked_snapshot"])
+        (m / "README.txt").write_text("Machine:     babbage, Fedora 45\nChecked snapshot: %s\n" % sid(2))
+        (m / "layout.json").unlink()
+        os.symlink("/etc/hostname", str(m / "layout.json"))
+        o = store.store_machines(str(self.t))[1][0]
+        self.assertEqual((o["checked_snapshot"], o["layout_json"]), (sid(2), None))
+
     def test_no_store(self):
         self.assertEqual(store.store_machines(str(self.t)), (None, []))
 

@@ -95,6 +95,21 @@ pub const SNAP_SCHEMA: u64 = 1;
 /// has no cap).  The gauge's Back stops it before then.
 pub const SNAP_MS: u64 = 1_800_000;
 
+/// The most an old stick's saved layout may be (a dump of many disks is
+/// well under 1 MiB).
+pub const OLD_LAYOUT_MAX: usize = 16 * 1024 * 1024;
+
+/// `YYYYMMDD-HHMMSS` (UTC) as seconds since 1970.
+fn stamp_time(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
+    let (y, mo, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
+    let (h, mi, se) = (n(9..11)?, n(11..13)?, n(13..15)?);
+    if s.len() != 15 || !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    Some(super::time::days_from_civil(y, u32::try_from(mo).ok()?, u32::try_from(d).ok()?) * 86_400 + h * 3600 + mi * 60 + se)
+}
+
 /// The stick's copy's file in the session's directory, compared with the
 /// snapshot's own and wiped.
 const STICK_NAME: &str = "stick-layout.json";
@@ -187,6 +202,10 @@ impl App {
         }
         self.forget_headers();
         self.forget_layout();
+        // An old stick's folder: the layout saved with the snapshot.
+        if self.store_found().is_some_and(|f| f.old) {
+            return self.old_layout().map_err(LayoutErr::None);
+        }
         // The snapshot's own first, then the stick's copy.
         let asked = match self.snapshot_layout(ui).map_err(LayoutErr::Go)? {
             Own::Written(p) => {
@@ -215,6 +234,32 @@ impl App {
             }
         }
         Ok(p)
+    }
+
+    /// An old stick's folder's layout for the chosen snapshot (scan.rs;
+    /// bko-stick-restore's choice): the newest of its `layouts/STAMP.json`
+    /// saved no later than the snapshot, else its `layout.json`.  Its
+    /// snapshots are of `/mnt/bko-src` and carry none of their own, and
+    /// their `/mnt/bko-src/.bko-holt/system.json` is the installed
+    /// system's, never asked.  Copied into the session's directory: the
+    /// folder is only read.  Err is why there is none.
+    fn old_layout(&mut self) -> Result<PathBuf, NoLayout> {
+        let f = self.store_found().cloned().ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_NONE))?;
+        let snap = self.snap.as_ref().and_then(|id| self.snaps.iter().find(|x| &x.id == id)).cloned().ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_NONE))?;
+        let stamp = super::time::stamp(snap.time);
+        let src = f.old_layout_for(&stamp).ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_NONE))?.to_string();
+        let saved = f.layouts.iter().find(|l| l.path == src).map(|l| l.stamp.clone());
+        let bytes = self.sys.read(Path::new(&src), OLD_LAYOUT_MAX).ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_UNREADABLE))?;
+        let v = std::str::from_utf8(&bytes).ok().and_then(|t| crate::json::parse(t).ok()).ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_UNREADABLE))?;
+        let headers = v.at(&["storage", "luks_headers"]).and_then(crate::json::Value::as_array).map_or(0, Vec::len);
+        let out = self.session.bytes_file(NAME, &bytes).map_err(|_| NoLayout::said(s::LAYOUT_OLD_UNREADABLE))?;
+        self.layout = Some(out.clone());
+        self.layout_headers = headers as u64;
+        self.layout_for = self.snap.clone();
+        self.layout_own = false;
+        let when = saved.as_deref().and_then(stamp_time).map(|t| super::time::Zone::Utc.show(t, 0));
+        self.layout_note = Some(s::layout_from_old(when.as_deref()));
+        Ok(out)
     }
 
     /// Whether the stick holds a copy of the chosen machine's layout, and
@@ -437,6 +482,11 @@ impl App {
     pub(crate) fn header_dir(&mut self, ui: &mut dyn Ui) -> Result<Option<PathBuf>, Go> {
         if self.layout_headers == 0 {
             return Ok(None);
+        }
+        // An old stick's snapshot is of /mnt/bko-src: no headers in it
+        // (bko-stick-restore refuses the same).
+        if self.store_found().is_some_and(|f| f.old) {
+            return Err(self.headers_failed(ui, s::LAYOUT_OLD_HEADERS));
         }
         if let Some((d, from)) = &self.headers {
             if *from == self.snap && d.is_dir() {

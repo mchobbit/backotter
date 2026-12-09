@@ -212,6 +212,10 @@ pub struct Snap {
     pub tags: Vec<String>,
     /// The bytes the backup read (`summary.total_bytes_processed`).
     pub bytes: Option<u64>,
+    /// Its one path, when it has one (an old stick's: `/mnt/bko-src`).
+    pub path: Option<String>,
+    /// The snapshot it replaced, when a tag change rewrote it.
+    pub original: Option<String>,
 }
 
 /// The tag the backup tool gives a snapshot whose read-back after the
@@ -247,6 +251,11 @@ fn snap(v: &Value) -> Option<Snap> {
         hostname: v.get_str("hostname").unwrap_or("").to_string(),
         tags,
         bytes: v.at(&["summary", "total_bytes_processed"]).and_then(Value::as_u64),
+        path: match v.get_arr("paths").map(Vec::as_slice) {
+            Some([p]) => p.as_str().filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)).map(str::to_string),
+            _ => None,
+        },
+        original: v.get_str("original").map(str::to_string),
     })
 }
 

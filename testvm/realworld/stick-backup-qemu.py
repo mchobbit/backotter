@@ -133,7 +133,9 @@ never printed) nor in what the run printed, and that each run overlay holds no w
       same after an fsync), every keyslot bound to a TPM2 token (LUKS_GUEST_DIR; a
       stand-in token imported by a preparing boot), three wrong passphrases
       (LUKS_GUEST_DIR), an md RAID5 that won't start without --force (rocky10-raid5,
-      disks 0 and 1 left out), an ext4 nothing mounts (an extra disk beside LUKS_GUEST_DIR)
+      disks 0 and 1 left out), an ext4 nothing mounts (an extra disk beside LUKS_GUEST_DIR),
+      ESP copies over a root whose own /run holds a file (ubuntu26-raid, written by a
+      preparing boot: no tmpfs over it, the copies left to coverage)
   Q39 the passphrase on the serial console: menu item 5 (this checkout's scripts put in
       first), the passphrase asked before the password with no keyboard note on ttyS0,
       PASS; then a --dry-run on tty3: the keyboard note right before the passphrase
@@ -3043,6 +3045,24 @@ lr=$(btrfs inspect-internal dump-super "$d" | awk '$1 == "log_root" { print $2 }
 echo "log_root ${lr:-?}"
 [ "${lr:-0}" != 0 ] && echo "logtree $d"
 """
+# A file in the root filesystem's own /run (under the tmpfs a running system mounts
+# there): ubuntu26-raid's root LV mounted read-write on a stick, a file written, unmounted
+# cleanly.  source open won't put its tmpfs for the ESP copies over it (it would hide the
+# file from the backup), so the copies are left to coverage: refused, nothing written.
+ROOT_RUN_FILE = r"""mdadm --assemble --scan >/dev/null 2>&1
+vgchange -ay --devicesfile "" >/dev/null 2>&1
+r=
+mkdir -p /mnt/q38
+for lv in $(lsblk -lnpo NAME,FSTYPE,TYPE | awk '$2 == "ext4" && $3 == "lvm" { print $1 }'); do
+    mount -t ext4 "$lv" /mnt/q38 || continue
+    if [ -f /mnt/q38/etc/fstab ] && [ -d /mnt/q38/run ]; then r=$lv; break; fi
+    umount /mnt/q38
+done
+[ -n "$r" ] || { echo "no root LV"; lsblk -f; exit 1; }
+echo bko-q38 >/mnt/q38/run/bko-q38-onrun && sync && umount /mnt/q38 || exit 1
+vgchange -an --devicesfile "" >/dev/null 2>&1; mdadm --stop --scan >/dev/null 2>&1
+echo "onrun $r"
+"""
 # D5: every keyslot bound to a TPM2 token (systemd-cryptenroll's kind), the passphrase
 # keyslots too: no keyslot a passphrase may open, by the opener's rule.  The token is a
 # stand-in (no TPM sealed it); imported with the external token plugins off, so that
@@ -3066,7 +3086,8 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     tree (fedora44, the same after an fsync); every keyslot TPM-bound (LUKS_GUEST_DIR); three
     wrong passphrases (LUKS_GUEST_DIR); an md RAID5 that won't start without --force
     (rocky10-raid5, disks 0 and 1 left out); a filesystem nothing mounts (LUKS_GUEST_DIR with
-    an ext4 disk beside it)."""
+    an ext4 disk beside it); ESP copies whose tmpfs would hide a file in the root's own /run
+    (ubuntu26-raid)."""
     case, w = "Q38", a.work
     luks = os.path.abspath(a.luks_dir)
     lg = os.path.basename(luks.rstrip("/"))
@@ -3101,6 +3122,10 @@ def q38(a: argparse.Namespace, res: Results) -> None:
               extra=[bkos(9, ext, "raw")])
     res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
     JANITOR.done((case,), "q38-*.raw")
+    stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-onrun", expect="REFUSED",
+              refusal=r"the installed system doesn't mount /dev/.*?, so it wouldn't be backed up; "
+                      r"bko-stick-backup backs up only what the installed system mounts",
+              prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-onrun", b, ROOT_RUN_FILE, "onrun", cut=False))
 
 
 def q39(a: argparse.Namespace, res: Results) -> None:

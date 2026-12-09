@@ -88,7 +88,8 @@ pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_BAD_ARGS: u8 = 2;
 pub const EXIT_UNSUPPORTED: u8 = 3;
 pub const EXIT_PLAN_PROBLEMS: u8 = 4;
-/// Under --json only: a writing run stopped on request (SIGTERM, J7).
+/// Under --json only: a writing run stopped on request (SIGTERM, SIGHUP or
+/// SIGINT, J7).
 pub const EXIT_STOPPED: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -901,7 +902,8 @@ fn main_inner(args: &[String]) -> (u8, String) {
     };
     if opts.json {
         // No core dumps (cryptsetup and the archiver hold keys), and for a
-        // writing run, SIGTERM's stop and the panic hook (exec::arm).
+        // writing run, the stop signals' handler and the panic hook
+        // (exec::arm).
         crate::sys::no_core_dumps();
         if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
             exec::arm();

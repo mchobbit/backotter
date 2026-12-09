@@ -10,10 +10,12 @@
 //! output is read as it comes (`run_cmd_json`), its standard input is
 //! /dev/null when the step gives none, it runs in a process group of its
 //! own, the archiver's status lines become `progress` and its `[WARN]`
-//! lines `warning`; SIGTERM stops the run between commands (the archiver's
-//! group gets SIGINT), and a --commit run holds `RUN_DIR/load.lock`.  The
-//! text the run would print is built all the same (the tests read it), but
-//! only standard error is printed.
+//! lines `warning`; SIGTERM, SIGHUP or SIGINT stops the run between
+//! commands (the archiver's group gets SIGINT), and a --commit run holds
+//! `RUN_DIR/load.lock`.  The text the run would print is built all the
+//! same (the tests read it), but only standard error is printed.  A dry
+//! run under `BKO_HOLT_NO_COMMIT` runs the restore's archiver read-only
+//! (`dry_stage`).
 
 use super::codes::FailureCode;
 use super::commands::Cmd;
@@ -153,6 +155,12 @@ pub(crate) struct At {
 pub struct Events<'a> {
     sink: Option<&'a mut dyn FnMut(&str)>,
     stop: &'a dyn Fn() -> bool,
+    /// The name of the signal that asked for the stop, for `stopping`, the
+    /// log and standard error.
+    signal: fn() -> &'static str,
+    /// A dry run under `BKO_HOLT_NO_COMMIT` (open question 5): the
+    /// restore stage's archiver runs as `restore --dry-run` (`dry_archiver`).
+    dry_archiver: bool,
     stopping: bool,
     /// The run's lock, let go just before `end`, so a reader acting on
     /// `end` finds it gone.
@@ -165,6 +173,8 @@ impl<'a> Events<'a> {
         Events {
             sink: None,
             stop,
+            signal: || "SIGTERM",
+            dry_archiver: false,
             stopping: false,
             lock: None,
         }
@@ -175,8 +185,26 @@ impl<'a> Events<'a> {
         Events {
             sink: Some(sink),
             stop,
+            signal: || "SIGTERM",
+            dry_archiver: false,
             stopping: false,
             lock: None,
+        }
+    }
+
+    /// The same, the stop's signal named by SIGNAL (SIGTERM unless told).
+    #[must_use]
+    pub fn named(self, signal: fn() -> &'static str) -> Self {
+        Events { signal, ..self }
+    }
+
+    /// The same, the dry run's restore stage running the archiver as
+    /// `restore --dry-run` when ON (`dry_archiver`).
+    #[must_use]
+    pub fn dry_archiver(self, on: bool) -> Self {
+        Events {
+            dry_archiver: on,
+            ..self
         }
     }
 
@@ -191,7 +219,11 @@ impl<'a> Events<'a> {
     fn stop_asked(&mut self) -> bool {
         if !self.stopping && (self.stop)() {
             self.stopping = true;
-            self.emit(jsonout::event("stopping").set("signal", "SIGTERM").build());
+            self.emit(
+                jsonout::event("stopping")
+                    .set("signal", (self.signal)())
+                    .build(),
+            );
         }
         self.stopping
     }
@@ -297,9 +329,10 @@ fn fed_error(
 /// `run_cmd` under --json: the same command, the same log (but the
 /// archiver's progress lines, of which the last is kept, and a private
 /// write's text), the same result; its standard input /dev/null when the
-/// step gives none, in a process group of its own with SIGINT at its
-/// default, its output read as it comes: the archiver's status lines as
-/// `progress` (at most one a second, and the last), its `[WARN]` lines as
+/// step gives none, in a process group of its own with SIGINT and SIGHUP
+/// at their defaults, its output read as it comes: the archiver's status lines as
+/// `progress` (at most one a second, one every 5 s once the command has run
+/// an hour: `progress_every`; and the last), its `[WARN]` lines as
 /// `warning`.  When a stop is asked for while it runs the archiver, its
 /// group gets SIGINT, and the step is stopped whatever its exit.
 fn run_cmd_json(
@@ -309,19 +342,35 @@ fn run_cmd_json(
     ev: &mut Events<'_>,
     at: &At,
 ) -> Result<Vec<String>, StepFail> {
+    run_cmd_json_out(c, log, sys, ev, at).map(|(w, _)| w)
+}
+
+/// What a command printed, for the dry run's archiver (`DryRestore`): its
+/// standard output as logged (the archiver's status lines but the last
+/// left out) and its standard error.
+type Printed = (String, String);
+
+/// `run_cmd_json`, with what the command printed.
+fn run_cmd_json_out(
+    c: &Cmd,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+    ev: &mut Events<'_>,
+    at: &At,
+) -> Result<(Vec<String>, Printed), StepFail> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     log_line(log, &logged_shell(c));
     if c.is_note() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Printed::default()));
     }
     if let Some((dev, content)) = &c.check {
         super::readback::check(sys, dev, content).map_err(StepFail::of_text)?;
         log_line(log, &format!("{dev}: read back as the source's"));
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Printed::default()));
     }
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private)
-            .map(|()| Vec::new())
+            .map(|()| (Vec::new(), Printed::default()))
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
@@ -340,6 +389,9 @@ fn run_cmd_json(
     // A group of its own (its pgid its pid), so the stop's SIGINT reaches
     // the archiver inside an `sh -c` too (J7).
     cmd.process_group(0);
+    // SIGINT and SIGHUP at their defaults in the child (an ignored one,
+    // from nohup or a script's background job, would be inherited; the
+    // caught ones go back to their defaults at exec).
     // SAFETY: the closure runs in the child between fork and exec and only
     // calls signal(2), which is async-signal-safe; it touches no memory of
     // the parent's and takes no lock.
@@ -435,12 +487,14 @@ fn run_cmd_json(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if let Some(p) = pending {
-            if sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            if sent.is_none_or(|t| t.elapsed() >= progress_every(t0.elapsed())) {
                 progress(ev, p, warnings);
                 pending = None;
                 sent = Some(Instant::now());
             }
         }
+        // To the archiver's own process group, never load's: load, which
+        // takes SIGINT as a stop under --json, never gets this one.
         if ev.stop_asked() && c.archiver && !signalled && pgid > 0 {
             signalled = crate::sys::send_signal(-pgid, crate::sys::SIGINT);
             log_line(
@@ -467,7 +521,8 @@ fn run_cmd_json(
             kept.extend_from_slice(l);
         }
     }
-    log_line(log, &String::from_utf8_lossy(&kept));
+    let kept = String::from_utf8_lossy(&kept).into_owned();
+    log_line(log, &kept);
     log_line(log, &String::from_utf8_lossy(&stderr));
     let err = String::from_utf8_lossy(&stderr);
     let tail: Vec<&str> = err
@@ -499,14 +554,15 @@ fn run_cmd_json(
                 stopped: false,
             });
         }
-        Ok(if c.warns {
+        let warned = if c.warns {
             err.lines()
                 .filter(|l| l.contains("warning:"))
                 .map(str::to_string)
                 .collect()
         } else {
             Vec::new()
-        })
+        };
+        Ok((warned, (kept, err.into_owned())))
     } else {
         let text = format!(
             "{prog} failed ({status}){}",
@@ -522,6 +578,193 @@ fn run_cmd_json(
             stopped: false,
         })
     }
+}
+
+/// How long `progress` events wait after the last one, ELAPSED into the
+/// command (from its own start): a second for the first hour, then 5 s, so
+/// a 20-hour copy writes ~3.3 MiB of them (holt-json.md, open question 7).
+/// The last status line is sent whatever the wait.
+fn progress_every(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_secs(3600) {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+// ---- the dry run's archiver (holt-json.md, open question 5) --------------
+
+/// Where the dry run's archiver restores to: an empty directory of load's
+/// own, made for it and removed after.  rustic-bko's `restore --dry-run`
+/// makes its destination when it isn't there (`LocalDestination::new`,
+/// 0.12.0+backotter.7) and compares it with the snapshot, so it is never
+/// given the target: in RAM, it compares with nothing, and gives the
+/// figures of a restore into new file systems.
+fn dry_dest() -> String {
+    format!("{RUN_DIR}/dry-restore")
+}
+
+/// The dry run's form of step C, a command of the restore stage STAGE
+/// whose archiver is ARCHIVER: for the restore's own archiver command (C
+/// tagged `archiver`, its argv ARCHIVER's own, or the msdosfs wrapper's
+/// `sh -c SCRIPT sh ARCHIVER ...`), that archiver alone, read-only:
+/// `--dry-run --no-cache` before `restore`; the wrapper's script left out
+/// (it writes `RUN_DIR/restore.err`, and a dry run sets no metadata for it
+/// to excuse); a `--glob-file` the stage would write given as its
+/// `--glob`s, after the others as the archiver reads them; the destination
+/// DEST.  None for every other step, the `restore --help` check and a
+/// shared snapshot's script (its btrfs commands write) included.  The plan
+/// (its text, its document, `plan_sha256`) is unchanged.
+fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Option<Cmd> {
+    if !c.archiver || asks_restore_help(c) || c.write.is_some() || c.check.is_some() {
+        return None;
+    }
+    let argv: &[String] = match c.argv.as_slice() {
+        [a, ..] if a == archiver => &c.argv,
+        [sh, dash_c, _, zero, a, ..]
+            if sh == "sh" && dash_c == "-c" && zero == "sh" && a == archiver =>
+        {
+            &c.argv[4..]
+        }
+        _ => return None,
+    };
+    let at = argv.iter().skip(1).position(|w| w == "restore")? + 1;
+    // The snapshot and the destination, last.
+    if argv.len() < at + 3 {
+        return None;
+    }
+    let mut out: Vec<String> = argv[..at].to_vec();
+    out.extend(["--dry-run".into(), "--no-cache".into()]);
+    let mut opts: Vec<String> = Vec::new();
+    let mut from_files: Vec<String> = Vec::new();
+    let mut words = argv[at..argv.len() - 2].iter();
+    while let Some(w) = words.next() {
+        if w == "--glob-file" {
+            let file = words.next()?;
+            let text = stage
+                .iter()
+                .find(|x| x.write.as_deref() == Some(file.as_str()))
+                .and_then(|x| x.stdin.as_deref())?;
+            for g in text.lines() {
+                from_files.extend(["--glob".into(), g.to_string()]);
+            }
+        } else {
+            opts.push(w.clone());
+        }
+    }
+    out.extend(opts);
+    out.extend(from_files);
+    out.push(argv[argv.len() - 2].clone());
+    out.push(dest.to_string());
+    Some(Cmd {
+        argv: out,
+        env: c.env.clone(),
+        why: c.why.clone(),
+        archiver: true,
+        ..Cmd::default()
+    })
+}
+
+/// What the dry run's archiver said it would restore (holt-json.md,
+/// `stage_done`'s `would_restore`): its `Files:  N to restore` and `Dirs:
+/// N to restore` lines on standard output, and its `total restore size:
+/// SIZE` on standard error (rounded as rustic-bko prints it, to a tenth
+/// of its unit), summed over the runs.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct DryRestore {
+    files: Option<u64>,
+    dirs: Option<u64>,
+    bytes: Option<u64>,
+    size: Vec<String>,
+    /// The archiver commands run, and those left as `would`.
+    ran: usize,
+    not_run: usize,
+}
+
+impl DryRestore {
+    /// One run's PRINTED output added.
+    fn add(&mut self, (out, err): &Printed) {
+        let count = |text: &str, head: &str| {
+            text.lines().find_map(|l| {
+                let rest = l.trim().strip_prefix(head)?.trim_start();
+                let (n, tail) = rest.split_once(' ')?;
+                tail.starts_with("to restore")
+                    .then(|| n.parse::<u64>().ok())?
+            })
+        };
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, None) => a,
+            (None, b) => b,
+        };
+        self.ran += 1;
+        self.files = sum(self.files, count(out, "Files:"));
+        self.dirs = sum(self.dirs, count(out, "Dirs:"));
+        let size = err.lines().find_map(|l| {
+            let l = jsonout::strip_ansi(l);
+            l.split_once("total restore size: ")
+                .map(|(_, s)| s.trim().to_string())
+        });
+        if let Some(sz) = size {
+            self.bytes = sum(self.bytes, size_bytes(&sz));
+            self.size.push(sz);
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        Obj::new()
+            .set("files", self.files)
+            .set("dirs", self.dirs)
+            .set("bytes", self.bytes)
+            .set(
+                "size",
+                (!self.size.is_empty()).then(|| self.size.join(" + ")),
+            )
+            .set("ran", self.ran)
+            .set("not_run", self.not_run)
+            .build()
+    }
+}
+
+/// A size as rustic-bko prints it (`bytesize`: `293.0 KiB`, `12 B`) in
+/// bytes; None for anything else.
+fn size_bytes(text: &str) -> Option<u64> {
+    let (n, unit) = text.trim().split_once(' ')?;
+    let mult: u64 = match unit {
+        "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        "PiB" => 1 << 50,
+        "EiB" => 1 << 60,
+        "kB" | "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        "PB" => 1_000_000_000_000_000,
+        _ => return None,
+    };
+    // Tenths, in integers: no float's rounding.
+    let (whole, frac) = n.split_once('.').unwrap_or((n, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac.len() > 3
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let scale = 10u64.pow(u32::try_from(frac.len()).ok()?);
+    let fixed = whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(scale)?
+        .checked_add(if frac.is_empty() {
+            0
+        } else {
+            frac.parse::<u64>().ok()?
+        })?;
+    u64::try_from(u128::from(fixed) * u128::from(mult) / u128::from(scale)).ok()
 }
 
 /// The failure code of step C in stage S, failed as F.
@@ -633,7 +876,8 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys, stages: &[Stage]) -> (u8,
 
 /// `load ... --json` with a writing stage (holt-json.md, "bko-holt-events"):
 /// run, each event written to SINK as it happens, stopped between commands
-/// once SIGTERM has come (`crate::sys::catch_sigterm`).  Standard output is
+/// once SIGTERM, SIGHUP or SIGINT has come (`crate::sys::catch_stop_signals`,
+/// the first one's name in `stopping`).  Standard output is
 /// the events alone: the text is dropped.
 pub fn json_run(
     layout: &Layout,
@@ -642,8 +886,13 @@ pub fn json_run(
     stages: &[Stage],
     sink: &mut dyn FnMut(&str),
 ) -> (u8, String, String) {
-    let stop = crate::sys::sigterm_taken;
-    let mut ev = Events::to(sink, &stop);
+    let stop = crate::sys::stop_taken;
+    // A dry run under the lock, on the host itself: its restore stage
+    // runs the archiver read-only (holt-json.md, open question 5).
+    let dry = !opts.commit && opts.sysroot.is_none() && jsonout::no_commit().is_some();
+    let mut ev = Events::to(sink, &stop)
+        .named(crate::sys::stop_signal_name)
+        .dry_archiver(dry);
     let (code, _, err) = run_core(layout, opts, sys, stages, &run_cmd_json, &mut ev);
     (code, String::new(), err)
 }
@@ -818,9 +1067,13 @@ fn run_core(
                    log: &mut Option<std::fs::File>,
                    out: String,
                    mut err: String| {
-        log_line(log, "STOPPED: on request (SIGTERM); nothing after this ran");
+        let sig = (ev.signal)();
+        log_line(
+            log,
+            &format!("STOPPED: on request ({sig}); nothing after this ran"),
+        );
         err += &format!(
-            "bko-holt load: stopped on request (SIGTERM): nothing after the command then running ran; the log is {RUN_DIR}/log/load.log\n"
+            "bko-holt load: stopped on request ({sig}): nothing after the command then running ran; the log is {RUN_DIR}/log/load.log\n"
         );
         ev.end(EXIT_STOPPED, true, t0);
         (EXIT_STOPPED, out, err)
@@ -910,28 +1163,22 @@ fn run_core(
             })
         };
         if !opts.commit {
-            for (i, c) in cmds.iter().enumerate() {
-                if ev.stop_asked() {
-                    return stopped(ev, &mut log, out, err);
-                }
-                out += &c.shell();
-                ev.emit(jsonout::cmd_event(
-                    s.name(),
-                    i + 1,
-                    cmds.len(),
-                    c,
-                    true,
-                    part_of(c),
-                ));
+            match dry_stage(
+                s,
+                cmds,
+                opts,
+                sys,
+                ev,
+                &mut log,
+                &mut out,
+                &mut part_of,
+                t0,
+                log_at,
+            ) {
+                DryEnd::Done => continue,
+                DryEnd::Stopped => return stopped(ev, &mut log, out, err),
+                DryEnd::Failed(e) => return (EXIT_FAILED, out, err + &e),
             }
-            ev.emit(
-                jsonout::event("stage_done")
-                    .set("stage", s.name())
-                    .set("secs", jsonout::secs(stage_t0.elapsed()))
-                    .set("checked", false)
-                    .build(),
-            );
-            continue;
         }
         log_line(&mut log, &format!("==== stage {}", s.name()));
         // A new tree needs its own boot stage.
@@ -1278,6 +1525,122 @@ fn run_core(
     (EXIT_OK, out, err)
 }
 
+/// How a dry run's stage ended (`dry_stage`): done; stopped on request;
+/// failed, with standard error's lines (its `failed` and `end` written).
+enum DryEnd {
+    Done,
+    Stopped,
+    Failed(String),
+}
+
+/// Stage S of a run without --commit, its commands CMDS: each printed (to
+/// OUT) and sent as `would`; then `stage_done`, unchecked.  In a dry run
+/// under `BKO_HOLT_NO_COMMIT` (open question 5) the restore's archiver runs
+/// read-only (`dry_archiver_cmd`) into an empty directory of load's own,
+/// and `stage_done` says what it would restore (`would_restore`).  T0 is
+/// the run's start, `log_at` the log's path for `failed`.
+#[allow(clippy::too_many_arguments)]
+fn dry_stage(
+    s: Stage,
+    cmds: &[Cmd],
+    opts: &Options,
+    sys: &Sys,
+    ev: &mut Events<'_>,
+    log: &mut Option<std::fs::File>,
+    out: &mut String,
+    part_of: &mut dyn FnMut(&Cmd) -> Option<(usize, usize)>,
+    t0: Instant,
+    log_at: Option<&str>,
+) -> DryEnd {
+    let stage_t0 = Instant::now();
+    let dry_restore = ev.dry_archiver && s == Stage::Restore;
+    let dest = sys.p(&dry_dest());
+    let dest_text = dest.to_string_lossy().into_owned();
+    let mut dry = DryRestore::default();
+    let mut made = false;
+    // The stage's `failed` (code CODE, step N's C) and `end`.
+    let fail = |ev: &mut Events<'_>, n: Option<usize>, code, c: Option<&Cmd>, f: &StepFail| {
+        ev.fail(
+            jsonout::failed_event(Some(s.name()), n, code, c, &f.facts, &f.text, log_at),
+            t0,
+        );
+        DryEnd::Failed(format!("bko-holt load: {}: {}\n", s.name(), f.text))
+    };
+    for (i, c) in cmds.iter().enumerate() {
+        if ev.stop_asked() {
+            if made {
+                let _ = std::fs::remove_dir(&dest);
+            }
+            return DryEnd::Stopped;
+        }
+        *out += &c.shell();
+        let part = part_of(c);
+        let runs = if dry_restore {
+            dry_archiver_cmd(c, &opts.archiver, cmds, &dest_text)
+        } else {
+            None
+        };
+        let mut v = jsonout::cmd_event(s.name(), i + 1, cmds.len(), c, true, part);
+        if runs.is_some() {
+            v.put("runs_dry", true);
+        } else if dry_restore && c.archiver && !asks_restore_help(c) {
+            dry.not_run += 1;
+        }
+        ev.emit(v);
+        let Some(dc) = runs else {
+            continue;
+        };
+        let at = At {
+            stage: s,
+            n: i + 1,
+            part,
+        };
+        if !made {
+            // A leftover of a run that was killed goes only when it is
+            // empty; then a new one, never through a link.
+            let _ = std::fs::remove_dir(&dest);
+            let made_now = mkdir_private(&sys.p(RUN_DIR)).and_then(|()| {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dest)
+            });
+            if let Err(e) = made_now {
+                let f = StepFail::of_text(format!("{dest_text}: {e}"));
+                return fail(ev, Some(at.n), FailureCode::WriteFailed, None, &f);
+            }
+            made = true;
+        }
+        match run_cmd_json_out(&dc, log, sys, ev, &at) {
+            Ok((_, printed)) => dry.add(&printed),
+            Err(f) => {
+                let _ = std::fs::remove_dir(&dest);
+                if f.stopped || ev.stop_asked() {
+                    return DryEnd::Stopped;
+                }
+                let code = failure_code(&dc, s, &f, sys);
+                return fail(ev, Some(at.n), code, Some(&dc), &f);
+            }
+        }
+    }
+    // Empty still, or the archiver wrote where it shouldn't have.
+    if made {
+        if let Err(e) = std::fs::remove_dir(&dest) {
+            let f = StepFail::of_text(format!(
+                "{dest_text}: the dry run's archiver left something in its empty destination: {e}"
+            ));
+            return fail(ev, None, FailureCode::WriteFailed, None, &f);
+        }
+    }
+    let mut done = jsonout::event("stage_done")
+        .set("stage", s.name())
+        .set("secs", jsonout::secs(stage_t0.elapsed()))
+        .set("checked", false);
+    if dry.ran > 0 {
+        done = done.set("would_restore", dry.to_json());
+    }
+    ev.emit(done.build());
+    DryEnd::Done
+}
+
 // ---- one load at a time (J8) ---------------------------------------------
 
 /// The lock a --json --commit run holds for as long as it runs: a line of
@@ -1490,13 +1853,14 @@ fn release(path: &std::path::Path) {
 
 // ---- the panic hook under --json -----------------------------------------
 
-/// `load --json` with a writing stage, before it runs: SIGTERM stops it
-/// between commands instead of ending it (J7), no core dumps for it or its
+/// `load --json` with a writing stage, before it runs: SIGTERM, SIGHUP or
+/// SIGINT stops it between commands instead of ending it (J7, open question
+/// 6), no core dumps for it or its
 /// children, and a panic ends the stream with `failed` (`internal`) and
 /// `end` 101 and lets the lock go.  The real program only: a test would
 /// change the whole test process's.
 pub fn arm() {
-    crate::sys::catch_sigterm();
+    crate::sys::catch_stop_signals();
     hook::arm();
 }
 
@@ -2832,6 +3196,22 @@ mod tests {
         step: Step<'_>,
         stop: &dyn Fn() -> bool,
     ) -> (u8, Vec<Value>, String) {
+        events_of(lay, a, s, stages, step, stop, || "SIGTERM", false)
+    }
+
+    /// `events_with`, the stop's signal named by SIGNAL, and with DRY the
+    /// dry run's archiver run (`Events::dry_archiver`).
+    #[allow(clippy::too_many_arguments)]
+    fn events_of(
+        lay: &Layout,
+        a: &[&str],
+        s: &Sys,
+        stages: &[Stage],
+        step: Step<'_>,
+        stop: &dyn Fn() -> bool,
+        signal: fn() -> &'static str,
+        dry: bool,
+    ) -> (u8, Vec<Value>, String) {
         let lines = RefCell::new(Vec::new());
         let (code, err) = {
             let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
@@ -2841,7 +3221,7 @@ mod tests {
                 s,
                 stages,
                 step,
-                &mut Events::to(&mut sink, stop),
+                &mut Events::to(&mut sink, stop).named(signal).dry_archiver(dry),
             );
             (code, err)
         };
@@ -2902,21 +3282,27 @@ mod tests {
         );
         assert_eq!(start.get_u64("pid"), Some(u64::from(std::process::id())));
         let mut in_cmd = false;
+        // A dry run's archiver runs, as `would` with no `cmd_done` (open
+        // question 5): its progress is its own, and it ends at the next
+        // event that isn't.
+        let mut dry = false;
         for e in &evs[1..evs.len() - 1] {
             match e.get_str("event").unwrap() {
                 "cmd" => {
-                    assert!(!in_cmd, "{n:?}");
-                    in_cmd = e.get_bool("would") != Some(true);
+                    assert!(!in_cmd || dry, "{n:?}");
+                    dry = e.get_bool("runs_dry") == Some(true);
+                    in_cmd = e.get_bool("would") != Some(true) || dry;
                 }
                 // Each the running command's.
                 "progress" | "warning" => assert!(in_cmd, "{n:?}"),
                 "stopping" => {}
                 "cmd_done" => {
-                    assert!(in_cmd, "{n:?}");
+                    assert!(in_cmd && !dry, "{n:?}");
                     in_cmd = false;
                 }
                 "stage" | "skip" | "stage_done" | "failed" | "problems" => {
-                    assert!(!in_cmd, "{n:?}");
+                    assert!(!in_cmd || dry, "{n:?}");
+                    (in_cmd, dry) = (false, false);
                 }
                 other => panic!("{other}: {n:?}"),
             }
@@ -4197,5 +4583,393 @@ mod tests {
                 (Some(101), Some(false))
             );
         }
+    }
+
+    /// The progress events' wait: a second for the command's first hour,
+    /// then 5 s (open question 7).
+    #[test]
+    fn progress_slows_after_an_hour() {
+        for (secs, every) in [(0, 1), (3599, 1), (3600, 5), (7200, 5)] {
+            assert_eq!(
+                progress_every(Duration::from_secs(secs)),
+                Duration::from_secs(every),
+                "{secs}"
+            );
+        }
+    }
+
+    /// A stop asked for by SIGHUP (open question 6): `stopping` names it,
+    /// and the log and standard error too; end with stopped, exit 5.
+    #[test]
+    fn a_stop_by_sighup_names_it() {
+        let (t, s, l) = restored("load-exec-ev-hup", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "restore",
+            "--commit",
+            "--json",
+        ];
+        let asked = Cell::new(false);
+        let stop = || asked.get();
+        let (code, evs, err) = events_of(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Restore],
+            &|_, _, _, _, _| {
+                asked.set(true);
+                Ok(Vec::new())
+            },
+            &stop,
+            || "SIGHUP",
+            false,
+        );
+        assert_eq!(code, EXIT_STOPPED, "{err}");
+        assert_order(&evs);
+        assert_eq!(
+            of_kind(&evs, "stopping")[0].get_str("signal"),
+            Some("SIGHUP")
+        );
+        let end = evs.last().unwrap();
+        assert_eq!(
+            (end.get_u64("exit"), end.get_bool("stopped")),
+            (Some(5), Some(true))
+        );
+        assert!(err.contains("stopped on request (SIGHUP)"), "{err}");
+        let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+        assert!(log.contains("STOPPED: on request (SIGHUP)"), "{log}");
+    }
+
+    /// The dry run's form of the restore's archiver command: `--dry-run
+    /// --no-cache` before `restore`, the destination given, a glob file the
+    /// stage writes as `--glob`s, the msdosfs wrapper left out; nothing for
+    /// the `restore --help` check, a shared snapshot's script or any other.
+    #[test]
+    fn the_dry_archivers_command() {
+        let arch = "/usr/bin/rustic-bko";
+        let restore = Cmd {
+            argv: [
+                arch,
+                "--repository",
+                "/srv/r",
+                "--json-progress",
+                "--progress-interval",
+                "1s",
+                "restore",
+                "--numeric-id",
+                "--target-metadata",
+                "--glob",
+                "!/a",
+                "--glob-file",
+                "/run/bko-holt/restore.globs",
+                "latest",
+                "/mnt/bko-target",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            env: vec![("RUSTIC_STRICT_EXIT".into(), "true".into())],
+            archiver: true,
+            ..Cmd::default()
+        };
+        let globs = Cmd::write_file("/run/bko-holt/restore.globs", "!/b\n!/c/**\n".into());
+        let stage = [globs.clone(), restore.clone()];
+        let dc = dry_archiver_cmd(&restore, arch, &stage, "/run/bko-holt/dry-restore").unwrap();
+        assert_eq!(
+            dc.argv,
+            [
+                arch,
+                "--repository",
+                "/srv/r",
+                "--json-progress",
+                "--progress-interval",
+                "1s",
+                "--dry-run",
+                "--no-cache",
+                "restore",
+                "--numeric-id",
+                "--target-metadata",
+                "--glob",
+                "!/a",
+                "--glob",
+                "!/b",
+                "--glob",
+                "!/c/**",
+                "latest",
+                "/run/bko-holt/dry-restore",
+            ]
+        );
+        assert!(dc.archiver && dc.env == restore.env);
+        // The glob file not among the stage's writes: not run.
+        assert!(dry_archiver_cmd(&restore, arch, &[restore.clone()], "/d").is_none());
+        // Another archiver's name: not run.
+        assert!(dry_archiver_cmd(&restore, "/other/rustic-bko", &stage, "/d").is_none());
+        // The msdosfs wrapper: the archiver alone.
+        let mut wrapped = vec![
+            "sh".to_string(),
+            "-c".into(),
+            "\"$@\" 2>x".into(),
+            "sh".into(),
+        ];
+        wrapped.extend(restore.argv.iter().cloned());
+        let w = Cmd {
+            argv: wrapped,
+            ..restore.clone()
+        };
+        assert_eq!(
+            dry_archiver_cmd(&w, arch, &stage, "/run/bko-holt/dry-restore").map(|c| c.argv),
+            Some(dc.argv.clone())
+        );
+        // The help check, a shared snapshot's script, an untagged command.
+        let help = Cmd::new(&[
+            "sh",
+            "-c",
+            "rustic-bko restore --help > /run/bko-holt/restore.help 2>&1",
+        ])
+        .archiver();
+        let shared = Cmd::new(&[
+            "sh",
+            "-c",
+            "btrfs subvolume snapshot a b && rustic-bko restore x y",
+        ])
+        .archiver();
+        let plain = Cmd {
+            archiver: false,
+            ..restore.clone()
+        };
+        for c in [help, shared, plain, globs] {
+            assert!(
+                dry_archiver_cmd(&c, arch, &stage, "/d").is_none(),
+                "{:?}",
+                c.argv
+            );
+        }
+    }
+
+    /// rustic-bko's sizes in bytes, as rounded as it prints them.
+    #[test]
+    fn sizes_as_the_archiver_prints_them() {
+        for (t, b) in [
+            ("12 B", Some(12)),
+            ("293.0 KiB", Some(300_032)),
+            ("1.5 GiB", Some(1_610_612_736)),
+            ("61.2 GiB", Some(65_712_999_628)),
+            ("2.0 kB", Some(2_000)),
+            ("1.2 XiB", None),
+            ("-1 B", None),
+            ("1.2.3 KiB", None),
+            ("", None),
+        ] {
+            assert_eq!(size_bytes(t), b, "{t}");
+        }
+    }
+
+    /// A fake rustic-bko for the dry run at T's /fake-dry: it records its
+    /// argv in /dry-argv, checks its destination (the last argument) is an
+    /// empty directory, prints a status line and what it would restore as
+    /// rustic-bko 0.12.0+backotter.7 does, and exits EXIT.
+    fn fake_dry_archiver(t: &Tree, exit: i32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let rec = t.p("/dry-argv").to_string_lossy().into_owned();
+        let sh = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {rec}\n\
+             for d in \"$@\"; do :; done\n\
+             [ -d \"$d\" ] && [ -z \"$(ls -A \"$d\")\" ] || {{ echo 'not an empty directory' >&2; exit 9; }}\n\
+             echo '{{\"message_type\":\"status\",\"seconds_elapsed\":1,\"total_bytes\":300,\"bytes_done\":0,\"error_count\":0}}'\n\
+             echo 'Files:  2 to restore, 0 unchanged, 0 verified, 0 to modify, 0 additional'\n\
+             echo 'Dirs:   3 to restore, 0 to modify, 0 additional'\n\
+             printf '\\033[32m[INFO]\\033[0m total restore size: 293.0 KiB\\n' >&2\n\
+             exit {exit}\n"
+        );
+        t.file("/fake-dry", sh);
+        std::fs::set_permissions(t.p("/fake-dry"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        t.p("/fake-dry").to_string_lossy().into_owned()
+    }
+
+    /// A dry run under `BKO_HOLT_NO_COMMIT` (open question 5): the
+    /// restore's archiver runs with `--dry-run --no-cache` into an empty
+    /// directory of load's own, its progress as a real restore's, and
+    /// `stage_done` says what it would restore; nothing else runs, and the
+    /// directory is gone after.  A failing one is the stage's failure.
+    #[test]
+    fn a_dry_run_runs_the_archiver_dry() {
+        let t0 = Tree::new("load-exec-dry-arch");
+        let archiver = fake_dry_archiver(&t0, 0);
+        let (t, s, l) = restored("load-exec-dry", &archiver);
+        t.file(&archiver, "");
+        let lay = layout_of(&l);
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--archiver",
+            archiver.as_str(),
+            "--only",
+            "restore",
+            "--json",
+        ];
+        let never = || false;
+        let nothing_else: Step<'_> = &|c, _, _, _, _| panic!("nothing else runs: {:?}", c.argv);
+        let (code, evs, err) = events_of(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Restore],
+            nothing_else,
+            &never,
+            || "SIGTERM",
+            true,
+        );
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_order(&evs);
+        let cmds = of_kind(&evs, "cmd");
+        assert!(cmds.iter().all(|c| c.get_bool("would") == Some(true)));
+        assert!(of_kind(&evs, "cmd_done").is_empty());
+        let dry: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.get_bool("runs_dry") == Some(true))
+            .collect();
+        assert_eq!(dry.len(), 1, "{cmds:?}");
+        // The event's argv is the plan's.
+        let planned: Vec<&str> = dry[0]
+            .get_arr("argv")
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!planned.contains(&"--dry-run") && planned.last() == Some(&"/mnt/bko-target"));
+        // What ran: the archiver, --dry-run --no-cache before restore, into
+        // load's empty directory.
+        let ran = std::fs::read_to_string(t0.p("/dry-argv")).unwrap();
+        let ran: Vec<&str> = ran.lines().collect();
+        let at = ran.iter().position(|w| *w == "restore").unwrap();
+        assert_eq!(&ran[at - 2..at], ["--dry-run", "--no-cache"], "{ran:?}");
+        let dest = t.p(&dry_dest()).to_string_lossy().into_owned();
+        assert_eq!(ran.last(), Some(&dest.as_str()));
+        assert!(!t.p(&dry_dest()).exists());
+        let prog = of_kind(&evs, "progress");
+        assert_eq!(prog.len(), 1, "{evs:?}");
+        assert_eq!(prog[0].get_u64("total_bytes"), Some(300));
+        let sd = of_kind(&evs, "stage_done");
+        assert_eq!(sd[0].get_bool("checked"), Some(false));
+        let w = sd[0].get("would_restore").unwrap();
+        assert_eq!(
+            (
+                w.get_u64("files"),
+                w.get_u64("dirs"),
+                w.get_u64("bytes"),
+                w.get_str("size"),
+                w.get_u64("ran"),
+            ),
+            (Some(2), Some(3), Some(300_032), Some("293.0 KiB"), Some(1))
+        );
+        // Without the lock's flag: as before, nothing runs, no summary.
+        let _ = std::fs::remove_file(t0.p("/dry-argv"));
+        let (code, evs, err) = events_with(&lay, &a, &s, &[Stage::Restore], nothing_else, &never);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(!t0.p("/dry-argv").exists());
+        assert!(
+            of_kind(&evs, "cmd")
+                .iter()
+                .all(|c| c.get("runs_dry").is_none())
+        );
+        assert!(
+            of_kind(&evs, "stage_done")[0]
+                .get("would_restore")
+                .is_none()
+        );
+        // A failing one: the stage fails with its code, the directory gone.
+        fake_dry_archiver(&t0, 3);
+        let (code, evs, err) = events_of(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Restore],
+            nothing_else,
+            &never,
+            || "SIGTERM",
+            true,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert_order(&evs);
+        let f = of_kind(&evs, "failed");
+        assert_eq!(
+            (f[0].get_str("code"), f[0].get_u64("status")),
+            (Some("archiver_failed"), Some(3)),
+            "{f:?}"
+        );
+        assert!(of_kind(&evs, "stage_done").is_empty());
+        assert!(!t.p(&dry_dest()).exists());
+        assert!(err.contains("restore: "), "{err}");
+    }
+
+    /// A --commit run is unchanged by the dry run's flag: the archiver's
+    /// argv is the plan's, with no --dry-run.
+    #[test]
+    fn a_commit_run_runs_the_archiver_as_planned() {
+        let (t, s, l) = restored("load-exec-commit-arch", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "restore",
+            "--commit",
+            "--json",
+        ];
+        let o = opts_of(&a);
+        let planned: Vec<Vec<String>> = plan::check(&lay, &o, &s)
+            .built
+            .stage(Stage::Restore)
+            .iter()
+            .filter(|c| c.archiver)
+            .map(|c| c.argv.clone())
+            .collect();
+        assert!(!planned.is_empty());
+        let seen = RefCell::new(Vec::new());
+        let never = || false;
+        let (code, evs, err) = events_of(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Restore],
+            &|c, _, _, _, _| {
+                if c.archiver {
+                    seen.borrow_mut().push(c.argv.clone());
+                }
+                Ok(Vec::new())
+            },
+            &never,
+            || "SIGTERM",
+            true,
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(*seen.borrow(), planned);
+        assert!(seen.borrow().iter().flatten().all(|w| w != "--dry-run"));
+        assert!(
+            of_kind(&evs, "cmd")
+                .iter()
+                .all(|c| c.get("runs_dry").is_none())
+        );
+        assert!(
+            of_kind(&evs, "stage_done")[0]
+                .get("would_restore")
+                .is_none()
+        );
     }
 }

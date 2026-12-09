@@ -1369,19 +1369,27 @@ fn parse_df_pk(text: &str) -> Option<(u64, u64, u64)> {
 
 // ---- signals and limits, for --json's stop (holt-json.md, J7) -------------
 
-/// SIGINT's, SIGKILL's and SIGTERM's numbers: the same on every target
-/// holt builds for (Linux, the BSDs, illumos; Haiku's are 2 and 15 too, as
-/// rescue-tui.md's RT1 read them from its headers, and its signal.h's
-/// SIGKILL is 9).
+/// SIGHUP's, SIGINT's, SIGKILL's and SIGTERM's numbers: the same on every
+/// target holt builds for (Linux, the BSDs, illumos; Haiku's are 1, 2 and
+/// 15 too, as rescue-tui.md's RT1 read them from its headers, and its
+/// signal.h's SIGKILL is 9).
+pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
 
+/// The signals that stop a `load --json` (holt-json.md, J7 and open
+/// question 6): SIGTERM, and SIGHUP and SIGINT taken the same way.
+const STOP_SIGNALS: [i32; 3] = [SIGTERM, SIGHUP, SIGINT];
+
 /// `RLIMIT_CORE`'s number: 4 on Linux, the BSDs and illumos, 0 on Haiku.
 const RLIMIT_CORE: std::os::raw::c_int = if cfg!(target_os = "haiku") { 0 } else { 4 };
 
-/// Set by the SIGTERM handler `catch_sigterm` installs.
-static SIGTERM_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by the handler `catch_stop_signals` installs.
+static STOP_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first of `STOP_SIGNALS` the handler took (0: none yet).
+static STOP_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 // SAFETY: signal(2), kill(2) and setrlimit(2) have these signatures on
 // every target holt builds for: a handler is pointer-sized (SIG_DFL is 0,
@@ -1393,50 +1401,82 @@ unsafe extern "C" {
     fn setrlimit(resource: std::os::raw::c_int, rlim: *const [u64; 2]) -> std::os::raw::c_int;
 }
 
-/// The SIGTERM handler: it only sets the flag, and puts itself back for a
-/// platform whose signal(2) resets the handler on delivery (illumos's), so
-/// a second SIGTERM is taken the same way.
-extern "C" fn on_sigterm(_sig: std::os::raw::c_int) {
-    SIGTERM_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    // SAFETY: signal(2) is async-signal-safe, and on_sigterm is a valid
+/// The stop signals' handler: it only records the first signal and sets
+/// the flag, and puts itself back for a platform whose signal(2) resets
+/// the handler on delivery (illumos's), so a second one is taken the same
+/// way.
+extern "C" fn on_stop_signal(sig: std::os::raw::c_int) {
+    let _ = STOP_SIGNAL.compare_exchange(
+        0,
+        sig,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    STOP_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: signal(2) is async-signal-safe, and on_stop_signal is a valid
     // handler for as long as the program runs.
     unsafe {
         signal(
-            SIGTERM,
-            on_sigterm as extern "C" fn(std::os::raw::c_int) as usize,
+            sig,
+            on_stop_signal as extern "C" fn(std::os::raw::c_int) as usize,
         );
     }
 }
 
-/// Under --json: SIGTERM sets a flag (`sigterm_taken`) instead of ending the
-/// process, so a writing run stops between commands.  Whether the handler
-/// went in.
-pub fn catch_sigterm() -> bool {
-    // SAFETY: on_sigterm only stores to an atomic and calls signal(2), both
-    // async-signal-safe; it lives for the whole program.
-    let old = unsafe {
-        signal(
-            SIGTERM,
-            on_sigterm as extern "C" fn(std::os::raw::c_int) as usize,
-        )
-    };
-    old != usize::MAX
+/// Under --json: SIGTERM, SIGHUP and SIGINT each set a flag
+/// (`stop_taken`) instead of ending the process, so a writing run stops
+/// between commands (open question 6: a detached load has no terminal to
+/// lose, and a Ctrl-C meant for it stops it as SIGTERM does).  The stop's
+/// own SIGINT goes to the archiver's process group, never load's (each
+/// child has a group of its own under --json), so load never takes its own
+/// stop for a second one.  Whether every handler went in.
+pub fn catch_stop_signals() -> bool {
+    STOP_SIGNALS.iter().fold(true, |all, &sig| {
+        // SAFETY: on_stop_signal only stores to atomics and calls
+        // signal(2), all async-signal-safe; it lives for the whole program.
+        let old = unsafe {
+            signal(
+                sig,
+                on_stop_signal as extern "C" fn(std::os::raw::c_int) as usize,
+            )
+        };
+        all && old != usize::MAX
+    })
 }
 
-/// Whether SIGTERM has come since `catch_sigterm`.
-pub fn sigterm_taken() -> bool {
-    SIGTERM_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
+/// Whether a stop signal has come since `catch_stop_signals`.
+pub fn stop_taken() -> bool {
+    STOP_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// SIGINT back to its default action, for a child about to exec (load's
-/// `pre_exec` under --json): a load started where SIGINT is ignored (a
-/// background job of a script) would otherwise pass that on, and the
-/// stop's SIGINT would never reach the archiver.  Async-signal-safe.
+/// The name of the first stop signal taken (`SIGTERM` when none has been,
+/// or it isn't one of the three).
+pub fn stop_signal_name() -> &'static str {
+    signal_name(STOP_SIGNAL.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// SIG's name, for the stop signals; `SIGTERM` for any other.
+pub fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        SIGHUP => "SIGHUP",
+        SIGINT => "SIGINT",
+        _ => "SIGTERM",
+    }
+}
+
+/// SIGINT and SIGHUP back to their default actions, for a child about to
+/// exec (load's `pre_exec` under --json): a load started where they are
+/// ignored (a background job of a script, `nohup`) would otherwise pass
+/// that on, and the stop's SIGINT would never reach the archiver.  (A
+/// caught signal goes back to its default at exec by itself.)
+/// Async-signal-safe.
 pub fn sigint_to_default() {
-    // SAFETY: signal(2) with SIG_DFL (0) is async-signal-safe and has no
-    // other precondition.
-    unsafe {
-        signal(SIGINT, 0);
+    for sig in [SIGINT, SIGHUP] {
+        // SAFETY: signal(2) with SIG_DFL (0) is async-signal-safe and has
+        // no other precondition.
+        unsafe {
+            signal(sig, 0);
+        }
     }
 }
 
@@ -2263,60 +2303,79 @@ mod tests {
         );
     }
 
-    /// The environment variable `sigterm_child` runs under: only then does it
-    /// install the handler and signal itself (in a process of its own, so
-    /// the flag never reaches the other tests).
+    /// The environment variable `sigterm_child` runs under, the number of
+    /// the signal it sends first: only then does it install the handlers
+    /// and signal itself (in a process of its own, so the flag never
+    /// reaches the other tests).
     const SIGTERM_CHILD: &str = "BKO_HOLT_TEST_SIGTERM_CHILD";
 
-    /// In a child of its own (`catch_sigterm_in_a_child`'s): the handler is
-    /// installed, a SIGTERM to this process only sets the flag, twice, and
-    /// the core limit goes to 0.
+    /// In a child of its own (`catch_sigterm_in_a_child`'s): the handlers
+    /// are installed, the signal named by `SIGTERM_CHILD` to this process
+    /// only sets the flag and is recorded as the first; then each stop
+    /// signal twice still only sets it (illumos's re-arm), the first one's
+    /// name kept; and the core limit goes to 0.
     #[test]
     fn sigterm_child() {
-        if std::env::var_os(SIGTERM_CHILD).is_none() {
+        let Some(first) = std::env::var(SIGTERM_CHILD)
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+        else {
             return;
-        }
-        assert!(!sigterm_taken());
-        assert!(catch_sigterm());
+        };
+        assert!(!stop_taken());
+        assert_eq!(stop_signal_name(), "SIGTERM");
+        assert!(catch_stop_signals());
         let me = std::process::id() as i32;
-        for _ in 0..2 {
-            assert!(send_signal(me, SIGTERM));
+        let wait = || {
             let t0 = Instant::now();
-            while !sigterm_taken() && t0.elapsed() < Duration::from_secs(5) {
+            while !stop_taken() && t0.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(sigterm_taken());
+            assert!(stop_taken());
+        };
+        assert!(send_signal(me, first));
+        wait();
+        assert_eq!(stop_signal_name(), signal_name(first));
+        for sig in [SIGTERM, SIGHUP, SIGINT, SIGTERM, SIGHUP, SIGINT] {
+            assert!(send_signal(me, sig));
+            // Taken and not fatal: the next line still runs.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(stop_taken());
         }
+        assert_eq!(stop_signal_name(), signal_name(first));
         assert!(no_core_dumps());
-        println!("SIGTERM-CHILD-OK");
+        println!("SIGTERM-CHILD-OK {}", stop_signal_name());
     }
 
-    /// `sigterm_child`, run in a new process of this test binary.
+    /// `sigterm_child`, run in a new process of this test binary, once for
+    /// each stop signal sent first.
     #[test]
     fn catch_sigterm_in_a_child() {
         let exe = std::env::current_exe().unwrap();
-        let out = Command::new(exe)
-            .args([
-                "--exact",
-                "sys::tests::sigterm_child",
-                "--nocapture",
-                "--test-threads",
-                "1",
-            ])
-            .env(SIGTERM_CHILD, "1")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            out.status.success() && text.contains("SIGTERM-CHILD-OK"),
-            "{:?}: {text}",
-            out.status
-        );
+        for (sig, name) in [(SIGTERM, "SIGTERM"), (SIGHUP, "SIGHUP"), (SIGINT, "SIGINT")] {
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "sys::tests::sigterm_child",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(SIGTERM_CHILD, sig.to_string())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success() && text.contains(&format!("SIGTERM-CHILD-OK {name}")),
+                "{name}: {:?}: {text}",
+                out.status
+            );
+        }
     }
 
     #[test]

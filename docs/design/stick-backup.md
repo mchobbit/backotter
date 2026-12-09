@@ -363,11 +363,65 @@ updated; in short:
   Q19 again, with the refusal that stands and the wider Q19, in run
   20261205-233217.
 - No unit test against `testvm/rescue/fake-bin`: the refusals are tested
-  for real in QEMU (Q5-Q8), which fake commands for lsblk, sfdisk, sgdisk,
+  for real in QEMU (Q6-Q8, Q38), which fake commands for lsblk, sfdisk, sgdisk,
   blkid and mount would only imitate.
 - The rehearsal's stick is a sparse qcow2 (an overlay per case), and its
   guest is `ubuntu26-uefi` (ext4 root, vfat ESP, swap): no plain guest with
   an XFS /srv exists.
+
+## Stacked disks (2026-12-09, stick-stacks.md S4)
+
+Built on the Mac, unit-tested there; nothing has run on the farm yet.
+
+- **Which path.** Disks holding LUKS, LVM, md RAID, btrfs or ZFS
+  (`stacked_disks`, from lsblk's FSTYPEs) go through `bko-holt source
+  open` (`open_source` in bko-stick-lib); plain partitions keep v1's path
+  exactly (`refuse_unhandled`, `find_roots`, `mount_installed`,
+  `refuse_unmounted`).  An image whose bko-holt has no `source open` stops
+  with "write a newer image to the stick".
+- **Opening.** `bko-holt source open --altroot /mnt/bko-src --disk
+  /dev/D... [--key-file NAME=FILE]... --json`.  The tree it mounts, D9's
+  filesystems included, is what is backed up.  Its document goes into the
+  snapshot at `/.bko-holt/source-open.json`, and into the run's log dir
+  with `source-close.json` and its log.
+- **Passphrases.** A LUKS volume or ZFS encryption root no key file opens
+  (`no_key`) is asked for: on a VT after the US-keyboard note, never
+  echoed, three tries a volume.  Each answer goes to a file in
+  `$WORK/keys` (RAM, mode 600, no final newline), named for its volume,
+  and is passed only by path; a refused open closes what it opened, so
+  each try is a new open.  bko-holt tries the file typed last first on the
+  next volume, so one passphrase used everywhere is typed once.  Ubuntu's
+  ZFS keystore (a LUKS zvol) is asked for as any LUKS volume is, and the
+  pool's key comes from it.  `--key-file NAME=FILE`
+  (FILE in RAM) gives them for test benches.  `$WORK/keys` is removed on
+  every exit.
+- **Refusals** in v1's words (`source_refusal`): a journal or log that
+  needs replaying (D3: ext3/4, XFS, btrfs), a volume only a TPM2, FIDO2,
+  PKCS#11 or clevis key opens (D5), an array that won't start without
+  `--force`, a filesystem nothing mounts, two installed systems or none,
+  three wrong passphrases.
+- **LUKS2 headers (D4).** `dump --keep-luks-header all --luks-header-dir
+  $WORK/luks-headers`; each header is added to the main snapshot at
+  `/.bko-holt/luks-headers/FILE` (`--add-file`, as system.json is) and read
+  back byte for byte.  The Holt phase suggested a second snapshot; one
+  snapshot is simpler, and `bko-holt luks-headers --snapshot` reads the
+  main one.  README.txt gives the by-hand commands.
+- **Degraded (D2).** A degraded md array or ZFS pool is backed up as it
+  is, with a warning before the backup and after the result, the snapshot
+  tagged `degraded:NAME`, which RESULT, README.txt and restorable.json's
+  `degraded` repeat.
+- **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
+  RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the
+  run lists them (`unreadable.txt` in its log dir, the first 20 on the
+  result screen), tags the snapshot `partial:N` before the check tag comes
+  off, writes restorable.json with `partial`, and ends `RESULT: PARTIAL`,
+  exit 3, the backup kept and checked.  The console shows its failure
+  screen for exit 3.
+- **Closing.** `bko-holt source close --json` at the finishing step and in
+  the EXIT trap (whatever stopped the run, after a refused open too); a
+  close that fails says so and asks for a reboot of the stick.
+- The machine's folder: by install-id as before, else `root-UUID` of the
+  root filesystem (a ZFS root: its dataset's GUID).
 
 ## Tests
 
@@ -383,7 +437,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q2 | Boot the grown stick again, UEFI and BIOS | both reach the stick's shell (the grow didn't break booting) |
 | Q3 | Second run | same repository, second snapshot, check exit 0 |
 | Q4 | Restore from partition 4 with `bko-holt load --erase`, boot the guest | guest boots, compare finds 0 unexpected differences |
-| Q5 | LUKS or LVM guest | refused; stick and guest disks byte-identical to before (sha256) |
+| Q5 | The LUKS guest (`ubuntu26-luks`, LVM on LUKS), its passphrase typed at the prompt (stdin piped from its file in the stick's RAM) | PASS; every disk hashes the same in the stick before and after, its overlay empty; nothing left open, the disks read-write again; no passphrase in the output, the stick's logs or RAM files; the LUKS2 header in the snapshot, the disk's byte for byte (since 2026-12-09: stacked disks are backed up, stick-stacks.md; until then Q5 was a refusal) |
 | Q6 | Image on a 4 GiB stick | refused for room, nothing written |
 | Q7 | Foreign partition 4 already on the stick | refused, nothing written |
 | Q8 | Wrong password on a later run | refused before any backup |
@@ -411,9 +465,20 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q30 | Refusals: an identical copy of the stick plugged in; a stick with no partition 4; a 2 GiB target; three wrong passwords | each refused, exit 1, "Nothing was changed", no shell error; every overlay empty |
 | Q31 | A backup with `--exclude /home` | the confirm screen says /home comes back empty; PASS; /home/<user> restored empty, owner and mode kept |
 | Q33 | A later backup frozen in its read-back check, then QEMU killed (review finding 1) | two snapshots; the default is the checked one ("The newest checked backup"), the newer only under `o`, marked "not checked"; Enter restores the older, PASS |
+| Q35 | A first backup of each stacks guest (`ubuntu26-luks`, `alpine324-luks`, `rocky10-lvm`, `alpine324-lvm`, `fedora44`, `leap16`, `ubuntu26-raid`, `rocky10-raid5`, `debian13-stack`, `ubuntu26-zfs`, `ubuntu26-zfsmirror`, `void-zbm-enc`, and D9's `vanilla3`, `solus`, `proxmox9`), each passphrase file given with `--key-file` | each PASS, checked; Q5's disk, closing and leak checks; the opener's document (`/.bko-holt/source-open.json`), one LUKS2 header per LUKS2 volume (each the disk's byte for byte, where its device exists after the close) and each filesystem D9 mounted in the snapshot (`esp_copy` on ubuntu26-raid and proxmox9, `abroot_init` on vanilla3, `esp_cbm` on solus) |
+| Q36 | D2: `ubuntu26-raid` and `ubuntu26-zfsmirror` with disk 1 left out | PASS with the warning before the backup and after the result, the snapshot tagged `degraded:NAME`, in RESULT and restorable.json; the disks unchanged |
+| Q37 | D2: `rocky10-lvm`'s disks as raw copies, the one holding a file's data under QEMU's `blkdebug` (EIO on one sector of the file, found by a preparing boot: filefrag, the LV's mapping, the partition's start) | exit 3, `RESULT: PARTIAL` listing the file, unreadable.txt on partition 4; the backup checked, tagged `partial:N`, in restorable.json; the file not in the snapshot; the copies hash the same on the host |
+| Q38 | Refusals: a dirty XFS log (`rocky10-lvm` mounted read-write by a preparing boot, QEMU killed after an fsync); a btrfs log tree (`fedora44`, the same); every keyslot bound to a TPM2 token (`ubuntu26-luks`, a stand-in token imported with the token plugins off); three wrong passphrases; an md RAID5 that won't start without `--force` (`rocky10-raid5`, disks 0 and 1 left out); an ext4 nothing mounts (an extra disk beside `ubuntu26-luks`) | each refused, exit 1, in v1's words, "Nothing was written"; disks and stick unchanged (sha256 in the stick, overlays empty); nothing left open; no passphrase in any log |
+| Q39 | The passphrase on the serial console: menu item 5 over `ubuntu26-luks` (this checkout's scripts put in first) | the passphrase asked before the password, no keyboard note on ttyS0, PASS; a `--dry-run` on tty3 shows the keyboard note right before the passphrase prompt; stopped there (TERM), nothing is left open |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
-`testvm/realworld/stick-backup-qemu.py` runs them.  Q9 kills QEMU 8 s into
+`testvm/realworld/stick-backup-qemu.py` runs them; Q35-Q39 only when named
+in `--cases`, with the stacks guests in `--vms` (default
+~/backotter-work/vms) and a bko-holt that has `source open` (the image's or
+`--holt`'s); `--stack-guests` narrows Q35, `--save-repos DIR` keeps each
+PASS's machine folder for stick-stacks D11's comparison.  Each guest disk is
+an overlay attached as NVMe with serial BKOS1D<N> (stacks-spike.py's).
+Written 2026-12-09, not run yet (no farm use that day).  Q9 kills QEMU 8 s into
 the backup step (the boot medium can't really be pulled from a live system
 that reads its squashfs from it).  `--holt BKO_HOLT` runs them with that
 bko-holt on the stick (BACKOTTER's backotter/bin and /usr/local/bin) in
@@ -450,7 +515,7 @@ BackShot1's standing permission, so it waits for the user's go-ahead.
 
 1. Move `bko-realworld-1a`'s shared parts into `bko-stick-lib`; realworld-1a
    unchanged in behaviour.
-2. Write `bko-stick-backup` (the refusals are tested in QEMU, Q5-Q8).
+2. Write `bko-stick-backup` (the refusals are tested in QEMU, Q6-Q8).
 3. Rehearse Q1-Q9 with the script copied onto a test image's layer
    (`stick/add-ssh-key.sh` for the SSH key).
 4. Ship it in the next image round, so the stock image has it, then R.
@@ -458,7 +523,8 @@ BackShot1's standing permission, so it waits for the user's go-ahead.
 ## Later (not v1)
 
 - Every stack bko-holt dumps (LUKS, LVM, md RAID, btrfs, ZFS and the rest):
-  planned in stick-stacks.md.
+  planned in stick-stacks.md; the backup side built 2026-12-09 ("Stacked
+  disks" above), the restore side is S5.
 - A bko-rescue screen for it, and `system.json` on BACKOTTER so bko-rescue
   restores from the stick's own partition.
 - Read-only btrfs snapshots of `backups` after each run, and pruning.

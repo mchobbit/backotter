@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q34 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q39 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed]
+                            [--vms DIR] [--stack-guests G1,G2,...]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
 guest (vms/ubuntu26-uefi), LUKS_GUEST_DIR one with LUKS or LVM
@@ -17,7 +18,10 @@ stick's RAM, or typed on the serial console (Q21-Q26).
 
   Q6  a 4 GiB stick: refused for room, nothing written
   Q7  a foreign partition 4 on the stick: refused, nothing written
-  Q5  the LUKS guest: refused; stick and guest disk byte-identical
+  Q5  the LUKS guest (LUKS_GUEST_DIR, its disks as stacks-spike.py attaches them): its
+      passphrase typed at the prompt (stdin piped from its file in the stick's RAM),
+      PASS; the disks hash the same, everything closed, no passphrase in any log, the
+      LUKS2 header in the snapshot, the disk's byte for byte (docs/design/stick-stacks.md)
   Q1  first run (after a --dry-run and a "no"): partition 4 made, PASS, "Done"
   Q2  the grown stick boots under SeaBIOS, and (with Q3) under OVMF
   Q8  a wrong password on a later run: refused before any backup
@@ -103,6 +107,37 @@ copy of the image (r-stick0) and a first run's backup of the plain guest on it
       snapshot) moves to the one layout at the next run (docs/design/backup-store.md):
       the newest old snapshot tagged bko-unchecked first, no old or .moving folder left
 
+Stacked disks (docs/design/stick-stacks.md, S4), run only when named in --cases (each
+needs its guests in --vms, ~/backotter-work/vms by default, and a bko-holt with
+`source open`: the image's, or --holt's).  Each guest disk is an overlay attached as NVMe
+with serial BKOS1D<N> (stacks-spike.py's order and serials); the guest's passphrase files
+(console-, zfs-, luks-passphrase, luks-keyfile) go into the stick's /run/sbk-keys through
+ssh's stdin.  Every run hashes the attached disks in the stick before and after, checks
+that nothing stays open, that each disk's read-only flag is back as it was, that no
+passphrase is in the stick's logs or RAM files (by grep -F -f on the stick: the text is
+never printed) nor in what the run printed, and that each run overlay holds no writes:
+  Q35 a first backup of each stacks guest (STACKS, or --stack-guests), each passphrase
+      file given with --key-file: PASS; checked, the opener's document, the LUKS2
+      headers (each the disk's byte for byte) and D9's filesystems in the snapshot
+      (ubuntu26-raid and proxmox9: esp_copy, vanilla3: abroot_init, solus: esp_cbm)
+  Q36 D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with disk 1 left out: PASS,
+      the warning before and after, tagged degraded:NAME, in RESULT and restorable.json
+  Q37 D2, PARTIAL: rocky10-lvm's disks as raw copies, the one holding a file's data under
+      QEMU's blkdebug (EIO on one sector of the file, found by a preparing boot: filefrag,
+      the LV's mapping, the partition's start): exit 3, RESULT PARTIAL listing the file,
+      the backup checked and tagged partial:N, the file not in it; the copies hash the
+      same on the host
+  Q38 refusals, the disks and the stick unchanged: a dirty XFS log (rocky10-lvm, mounted
+      read-write by a preparing boot and QEMU killed), a btrfs log tree (fedora44, the
+      same after an fsync), every keyslot bound to a TPM2 token (LUKS_GUEST_DIR; a
+      stand-in token imported by a preparing boot), three wrong passphrases
+      (LUKS_GUEST_DIR), an md RAID5 that won't start without --force (rocky10-raid5,
+      disks 0 and 1 left out), an ext4 nothing mounts (an extra disk beside LUKS_GUEST_DIR)
+  Q39 the passphrase on the serial console: menu item 5 (this checkout's scripts put in
+      first), the passphrase asked before the password with no keyboard note on ttyS0,
+      PASS; then a --dry-run on tty3: the keyboard note right before the passphrase
+      prompt; stopped there, it leaves nothing open
+
 In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
 "set bko_entry=ID" and "export bko_entry" at the top of the stick copy's EFI
 partition boot/grub/grub.cfg (partition 2, through qemu-img convert, mtools and
@@ -118,7 +153,7 @@ when their image is given; without it a default run says SKIP for them.
 
 "Nothing written" is checked twice: in the guest, by sha256 of the stick's
 first 2 MiB, BACKOTTER, its last 2 MiB and the 1 GiB after the image (and of
-the whole internal disk for Q5); on the host, by the overlays holding no data
+every internal disk in Q5 and Q35-Q38); on the host, by the overlays holding no data
 of their own after the boot.  Nothing outside WORK_DIR is written.  Exits 0 if
 every case asked for passed.
 
@@ -588,14 +623,10 @@ def refused_case(a: argparse.Namespace, res: Results, case: str, stick: str, int
             return
         vm.inject()
         before = vm.root(FINGERPRINT).stdout
-        disk_before = vm.root("sha256sum /dev/nvme0n1", 900).stdout.split()[:1] if case == "Q5" else None
         rc, out = vm.tool(case, "--password-file /run/sbk-pw")
         res.check(case, rc == 1 and re.search(expect, out) is not None, f"refused ({expect!r}), exit {rc}")
         res.check(case, "Nothing was written" in out, "says nothing was written")
         res.check(case, vm.root(FINGERPRINT).stdout == before, "stick regions byte-identical (sha256 in the guest)")
-        if disk_before is not None:
-            after = vm.root("sha256sum /dev/nvme0n1", 900).stdout.split()[:1]
-            res.check(case, after == disk_before and bool(after), f"internal disk byte-identical (sha256 {after})")
     finally:
         vm.stop()
     res.check(case, own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
@@ -688,6 +719,11 @@ def main() -> int:
     ap.add_argument("--other-img", help="another make-img.sh --test build, for Q18")
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     ap.add_argument("--holt", help="a bko-holt for the stick, in place of the image's")
+    ap.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"),
+                    help="the guests' directories, for Q35-Q38 (default ~/backotter-work/vms)")
+    ap.add_argument("--stack-guests", help="Q35's guests, comma-separated (default: every one in STACKS)")
+    ap.add_argument("--save-repos", help="after each PASS or PARTIAL of Q5 and Q35-Q37, copy the machine folder "
+                    "(its repo) and the test password to SAVE_REPOS/<guest> (stacks-d11-compare.py's --stick)")
     ap.add_argument("--keep-failed", action="store_true",
                     help="keep a failed case's disk images and overlays (and the bases) for debugging")
     a = ap.parse_args()
@@ -720,7 +756,10 @@ def main() -> int:
         if len(g) != 1:
             sys.exit(f"want one qcow2 in {d}, found {g}")
         return g[0]
-    guest, luks = disk_of(a.guest_dir), disk_of(a.luks_dir)
+    guest = disk_of(a.guest_dir)
+    a.vms = os.path.abspath(a.vms)
+    if a.save_repos:
+        a.save_repos = os.path.abspath(a.save_repos)
     a.guest = guest
     a.guest_key = os.path.join(a.guest_dir, "id_ed25519")
     a.key = f"{a.work}/stick_key"
@@ -805,10 +844,14 @@ def main() -> int:
                      overlay(f"{w}/q7-internal.qcow2", guest), r"partition 4 is named 'DATA'")
         jan.done(("Q7",), "q7-*.qcow2")
     jan.bases_done("foreign-base.qcow2")
+    # ---- Stacked disks (docs/design/stick-stacks.md) ------------------------------
     if case("Q5"):
-        refused_case(a, res, "Q5", overlay(f"{w}/q5-stick.qcow2", f"{w}/stick-base.qcow2"),
-                     overlay(f"{w}/q5-internal.qcow2", luks), r"holds (crypto_LUKS|LVM2_member)")
+        q5(a, res)
         jan.done(("Q5",), "q5-*.qcow2")
+    for c, fn in (("Q35", q35), ("Q36", q36), ("Q37", q37), ("Q38", q38), ("Q39", q39)):
+        if case(c):
+            fn(a, res)
+            jan.done((c,), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw")
 
     # ---- The backup at boot (docs/design/stick-backup-boot.md) --------------------
     if case("Q21"):
@@ -2412,6 +2455,643 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
         res.check("Q15", "hasn't room" not in out and "estimate: 4 GiB + what grew" in out, "no menu, the later-run estimate in the log")
     finally:
         vm.stop()
+
+
+# ---- Stacked disks (docs/design/stick-stacks.md, S4) ------------------------------
+# The guests are the stacks guests in --vms (stacks-spike.py's: their disks in
+# order, the passphrase files their builders left), each disk an overlay in
+# WORK_DIR attached as NVMe with serial BKOS1D<N>, as stacks-spike.py does.
+# Every run hashes the attached disks in the stick before and after (sha256),
+# and on the host each run overlay must hold no data of its own.
+
+STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("alpine324-lvm", ()),
+          ("fedora44", ()), ("leap16", ()), ("ubuntu26-raid", ("esp_copy",)), ("rocky10-raid5", ()),
+          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ()),
+          ("vanilla3", ("abroot_init",)), ("solus", ("esp_cbm",)), ("proxmox9", ("esp_copy",)))
+STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39")
+_SPIKE = None
+
+
+def spike():
+    """stacks-spike.py (guest_disks, KEY_FILES, hash_all), loaded as it loads this file."""
+    global _SPIKE
+    if _SPIKE is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("stacks_spike", os.path.join(HERE, "stacks-spike.py"))
+        _SPIKE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_SPIKE)
+    return _SPIKE
+
+
+def bkos(i: int, path: str, fmt: str = "qcow2") -> list[str]:
+    """Guest disk I as an NVMe disk with serial BKOS1D<I> (stacks-spike.py's)."""
+    return ["-drive", f"if=none,id=d{i},format={fmt},file={path}", "-device", f"nvme,drive=d{i},serial=BKOS1D{i}"]
+
+
+def put_secret(vm: VM, data: bytes, dest: str) -> None:
+    """DATA into the stick's DEST (mode 600, /run: RAM) through ssh's stdin: never on a
+    command line, never logged."""
+    r = subprocess.run(["timeout", "30", "ssh", *SSH_OPTS, "-i", vm.a.key, "-p", str(vm.port), "backotter@127.0.0.1",
+                        f"sudo sh -c 'umask 077; mkdir -p {os.path.dirname(dest)}; cat >{dest}'"],
+                       input=data, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{vm.name}: can't put {dest} on the stick: exit {r.returncode}")
+
+
+def guest_secrets(gdir: str) -> list[tuple[str, bytes]]:
+    """The guest's passphrase files (stacks-spike.py's KEY_FILES), as the stick gets them:
+    the *-passphrase ones without their final newline, luks-keyfile byte for byte."""
+    out = []
+    for k in spike().KEY_FILES:
+        p = os.path.join(gdir, k)
+        if os.path.exists(p):
+            data = open(p, "rb").read()
+            out.append((k, data if k == "luks-keyfile" else data.rstrip(b"\n")))
+    return out
+
+
+def put_keys(vm: VM, gdir: str) -> list[str]:
+    """The guest's passphrase files into the stick's /run/sbk-keys/NAME; their NAMEs."""
+    names = []
+    for k, data in guest_secrets(gdir):
+        put_secret(vm, data, f"/run/sbk-keys/{k}")
+        names.append(k)
+    return names
+
+
+def typed_secret(gdir: str) -> tuple[str, str] | None:
+    """The guest's first typable passphrase file (console-, zfs-, luks-passphrase): NAME, text."""
+    for k, data in guest_secrets(gdir):
+        if k != "luks-keyfile":
+            return k, data.decode()
+    return None
+
+
+def feed_tool(vm: VM, case: str, who: str, args: str, feed: str, timeout: int = 7200) -> tuple[int, str]:
+    """FEED (a shell command: its output is bko-stick-backup's stdin; file paths only, never
+    a passphrase) | bko-stick-backup ARGS, as root over SSH; its exit status and output."""
+    r = vm.root(f"{feed} | bko-stick-backup {args}; echo rc=$?", timeout)
+    out = r.stdout + r.stderr
+    with open(f"{vm.a.work}/{case}.out", "a") as f:
+        f.write(f"### {who}: {feed} | bko-stick-backup {args}\n{out}\n")
+    m = re.search(r"^rc=(\d+)\s*$", r.stdout, re.M)
+    return (int(m.group(1)) if m else -1), out
+
+
+# The BKOS disks' hashes, by serial.
+HASHES = ("lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/' | sort -k2 | "
+          "while read -r n s; do echo \"$s $(sha256sum </dev/$n | cut -d' ' -f1)\"; done")
+# What the stick has open on the BKOS disks ("open ..."), each disk's read-only flag
+# ("ro NAME 0|1"), and the passphrase files' contents found anywhere in the stick's logs or
+# RAM files ("leak NAME FILE": names, never the text), and the run's RAM copies of typed
+# passphrases and LUKS2 headers left behind ("left DIR").
+CLOSED = r"""for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do
+    echo "ro $n $(blockdev --getro /dev/$n)"
+    lsblk -nro NAME,TYPE /dev/$n | awk '$2 != "disk" && $2 != "part" { print "open " $1 " " $2 }'
+done
+[ ! -e /run/bko-holt/source.json ] || echo "open /run/bko-holt/source.json"
+zpool list -H -o name 2>/dev/null | sed 's/^/open pool /'
+findmnt -rno TARGET | grep -E '^/mnt/bko-src(/|$)' | sed 's/^/open mount /'
+mkdir -p /mnt/pl; mounted=; mount -o ro LABEL=BKOBACKUP /mnt/pl 2>/dev/null && mounted=1
+for k in /run/sbk-keys/*; do
+    case ${k##*/} in luks-keyfile) continue ;; esac
+    [ -s "$k" ] || continue
+    for d in /run/backotter /run/bko-holt /run/log /var/log /mnt/pl/backotter; do
+        [ -d "$d" ] || continue
+        find "$d" -type f ! -path '*/repo/*' 2>/dev/null | while read -r f; do
+            case $f in
+                *.gz) zcat "$f" 2>/dev/null | grep -qaF -f "$k" ;;
+                *) grep -qaF -f "$k" "$f" ;;
+            esac && echo "leak ${k##*/} $f"
+        done
+    done
+done
+ls -d /run/backotter/stick-backup/*/keys /run/backotter/stick-backup/*/luks-headers 2>/dev/null | sed 's/^/left /'
+[ -z "$mounted" ] || umount /mnt/pl"""
+# Partition 4's newest backup, as one JSON line FACTS={...}: its tags, the opener's
+# document in the snapshot, the kept LUKS2 headers (each against the bytes at the start of
+# the device of its UUID, where that device exists now), D9's filesystems in the snapshot,
+# the run's RESULT and unreadable.txt, restorable.json, backups.txt; ABSENT: whether that
+# path is missing from the snapshot.
+FACTS = r"""mkdir -p /mnt/pf && mount -o ro LABEL=BKOBACKUP /mnt/pf || { echo 'FACTS={}'; exit 0; }
+python3 - "$(ls -d /mnt/pf/backotter/machines/*/ | head -n 1)" $ABSENT <<'EOF'
+import glob, json, os, subprocess, sys
+m, absent = sys.argv[1], sys.argv[2]
+r = ["rustic-bko", "-r", m + "repo", "--password-file", "/run/sbk-pw", "--no-cache", "--no-progress"]
+def run(*a):
+    p = subprocess.run(r + list(a), capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+def rd(p):
+    try:
+        return open(p).read()
+    except OSError:
+        return None
+snaps = []
+def walk(v):
+    if isinstance(v, dict):
+        if "time" in v and "tree" in v and "id" in v:
+            snaps.append(v)
+            return
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(json.loads(run("snapshots", "--json") or "[]"))
+f = {"snapshots": len(snaps)}
+if snaps:
+    s = max(snaps, key=lambda x: x["time"])
+    sid = f["id"] = s["id"]
+    f["tags"] = s.get("tags") or []
+    doc = run("dump", sid + ":/.bko-holt/source-open.json")
+    try:
+        f["source"] = json.loads(doc) if doc else None
+    except ValueError:
+        f["source"] = None
+    names = sorted({os.path.basename(l.strip()) for l in (run("ls", sid + ":/.bko-holt/luks-headers") or "").splitlines()
+                    if l.strip().endswith(".img")})
+    f["headers"] = []
+    for h in names:
+        data = subprocess.run(r + ["dump", sid + ":/.bko-holt/luks-headers/" + h], capture_output=True).stdout
+        uuid = h[len("luks2-header-"):-len(".img")]
+        dev = subprocess.run(["blkid", "-U", uuid], capture_output=True, text=True).stdout.strip()
+        same = None
+        if dev:
+            with open(dev, "rb") as d:
+                same = len(data) > 0 and d.read(len(data)) == data
+        f["headers"].append({"file": h, "bytes": len(data), "dev": dev, "same": same})
+    f["extra"] = {}
+    for e in (f["source"] or {}).get("extra") or []:
+        t = e.get("target") or ""
+        f["extra"][t] = len((run("ls", sid + ":" + t) or "").splitlines())
+    if absent:
+        f["absent"] = not (run("ls", sid + ":" + absent) or "").strip()
+logs = sorted(glob.glob(m + "logs/*/"))
+if logs:
+    f["result"] = rd(logs[-1] + "RESULT")
+    f["unreadable"] = rd(logs[-1] + "unreadable.txt")
+    f["logfiles"] = sorted(os.listdir(logs[-1]))
+f["restorable"] = json.loads(rd("/mnt/pf/restorable.json") or "null")
+f["backups"] = rd(m + "backups.txt")
+print("FACTS=" + json.dumps(f))
+EOF
+umount /mnt/pf"""
+# A --dry-run on tty3 (a VT: no one logs in there), its screen read from /dev/vcs3 once it
+# asks for a passphrase, then stopped (TERM: its trap closes what it opened).
+VT_DRY = ("setsid bash -c 'exec </dev/tty3 >/dev/tty3 2>&1; exec bko-stick-backup --dry-run' & p=$!; "
+          "for i in $(seq 600); do grep -aqF 'Passphrase for' /dev/vcs3 2>/dev/null && break; sleep 1; done; "
+          "tr -s ' ' </dev/vcs3; echo; kill $p; wait $p; echo stopped=$?")
+
+
+def save_repo(vm: VM, who: str) -> None:
+    """--save-repos: partition 4's machine folder (repo, README.txt, logs) to SAVE_REPOS/WHO,
+    a tar through ssh's stdout, and the test password beside it (mode 600)."""
+    if not vm.a.save_repos:
+        return
+    dest = os.path.join(vm.a.save_repos, who)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(dest, mode=0o700)
+    tar = subprocess.run(["timeout", "3600", "ssh", *SSH_OPTS, "-i", vm.a.key, "-p", str(vm.port), "backotter@127.0.0.1",
+                          "sudo sh -c 'mkdir -p /mnt/ps && mount -o ro LABEL=BKOBACKUP /mnt/ps && "
+                          "cd /mnt/ps/backotter/machines/* && tar -cf - .; rc=$?; cd /; umount /mnt/ps; exit $rc'"],
+                         capture_output=True)
+    x = subprocess.run(["tar", "-x", "-C", dest], input=tar.stdout, capture_output=True)
+    fd = os.open(os.path.join(dest, "password"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(PW)
+    log(f"   --save-repos: {who}'s machine folder to {dest} (tar exit {tar.returncode}, {x.returncode})")
+
+
+def closed_state(vm: VM) -> list[str]:
+    return vm.root(CLOSED, 3600).stdout.splitlines()
+
+
+def closed_checks(vm: VM, res: Results, case: str, who: str, before: list[str] | None = None) -> None:
+    """Everything bko-holt opened is closed (no dm, md, LVM or pool on the BKOS disks, no state
+    file, no mount), each disk's read-only flag as BEFORE had it (else 0); no passphrase in
+    the stick's logs or RAM files; the run's RAM copies gone."""
+    lines = closed_state(vm)
+    opened = [ln for ln in lines if ln.startswith("open ")]
+    ro = sorted(ln for ln in lines if ln.startswith("ro "))
+    ro0 = sorted(ln for ln in before if ln.startswith("ro ")) if before is not None else \
+        [" ".join(ln.split()[:2] + ["0"]) for ln in ro]
+    res.check(case, bool(ro) and not opened and ro == ro0,
+              f"{who}: everything closed, each disk's read-only flag as it was ({'; '.join(opened) or 'nothing open'}; "
+              f"{', '.join(ro)})")
+    leaks = [ln for ln in lines if ln.startswith("leak ")]
+    res.check(case, not leaks, f"{who}: no passphrase in the stick's logs or RAM files"
+              + (f" (FOUND in: {'; '.join(ln.split(' ', 2)[2] for ln in leaks)})" if leaks else ""))
+    left = [ln for ln in lines if ln.startswith("left ")]
+    res.check(case, not left, f"{who}: the typed passphrases and the headers' copies gone from RAM ({' '.join(left) or 'none left'})")
+
+
+def expect_checks(res: Results, case: str, who: str, rc: int, out: str, expect: str, refusal: str | None,
+                  secrets: list[tuple[str, bytes]]) -> None:
+    if expect == "PASS":
+        res.check(case, rc == 0 and "RESULT: PASS" in out and DONE in out, f"{who}: PASS, \"Done\", exit {rc}")
+    elif expect == "PARTIAL":
+        res.check(case, rc == 3 and "RESULT: PARTIAL" in out and "Done, but" in out and DONE not in out,
+                  f"{who}: PARTIAL, exit {rc} (3)")
+    else:
+        res.check(case, rc == 1 and refusal is not None and re.search(refusal, out) is not None,
+                  f"{who}: refused ({refusal!r}), exit {rc}")
+        res.check(case, "Nothing was written" in out, f"{who}: says nothing was written")
+    raw = out.encode(errors="replace")
+    leaked = [k for k, s in secrets if len(s) >= 4 and s in raw]
+    res.check(case, not leaked, f"{who}: no passphrase in what the run printed" + (f" (FOUND: {', '.join(leaked)})" if leaked else ""))
+
+
+def get_facts(vm: VM, case: str, who: str, absent: str = "") -> dict:
+    r = vm.root(FACTS.replace("$ABSENT", sh_quote(absent)), 3600)
+    m = re.search(r"^FACTS=(.*)$", r.stdout, re.M)
+    facts = json.loads(m.group(1)) if m else {}
+    with open(f"{vm.a.work}/{case}.facts.json", "a") as f:
+        f.write(json.dumps({"who": who, **facts}) + "\n")
+    return facts
+
+
+def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_extra: tuple[str, ...] = ()) -> None:
+    """Partition 4's newest backup after a PASS or PARTIAL run (FACTS)."""
+    if not res.check(case, f.get("snapshots", 0) >= 1 and "id" in f, f"{who}: partition 4 holds the backup"):
+        return
+    tags, doc = f.get("tags") or [], f.get("source") or {}
+    rest = f.get("restorable") or {}
+    res.check(case, doc.get("format") == "bko-holt-source" and doc.get("ok") is True,
+              f"{who}: the snapshot carries the opener's document, /.bko-holt/source-open.json")
+    res.check(case, "bko-unchecked" not in tags and re.search(r"^bko\d{10}\s+checked\s", f.get("backups") or "", re.M) is not None,
+              f"{who}: checked (no bko-unchecked tag; backups.txt says checked)")
+    first = (f.get("result") or "").split("\n", 1)[0]
+    res.check(case, first == expect, f"{who}: RESULT {first!r} on partition 4")
+    res.check(case, rest.get("snapshot") == f.get("id"), f"{who}: restorable.json names this backup")
+    deg = sorted(t for t in tags if t.startswith("degraded:"))
+    res.check(case, len(deg) == len(doc.get("degraded") or []) and sorted(rest.get("degraded") or []) == deg
+              and all(t in (f.get("result") or "") for t in deg),
+              f"{who}: one degraded:NAME tag per degraded array or pool ({deg or 'none'}), in restorable.json and RESULT")
+    part = [t for t in tags if t.startswith("partial:")]
+    if expect == "PARTIAL":
+        n = int(part[0].split(":", 1)[1]) if len(part) == 1 and part[0].split(":", 1)[1].isdigit() else -1
+        res.check(case, n >= 1 and rest.get("partial") == n and bool(f.get("unreadable")),
+                  f"{who}: tagged {part}, restorable.json's partial {rest.get('partial')}, unreadable.txt in the log dir")
+    else:
+        res.check(case, not part and "partial" not in rest, f"{who}: no partial tag")
+    luks2 = [o for o in doc.get("opened") or [] if o.get("kind") == "luks" and str(o.get("version")) == "2"]
+    hs = f.get("headers") or []
+    res.check(case, len(hs) == len(luks2), f"{who}: {len(hs)} LUKS2 header(s) in the snapshot for {len(luks2)} LUKS2 volume(s) (D4)")
+    bad = [h["file"] for h in hs if h.get("same") is False]
+    res.check(case, not bad, f"{who}: each kept header is the disk's, byte for byte "
+              f"({sum(h.get('same') is True for h in hs)} compared, {sum(h.get('same') is None for h in hs)} on a closed md: not compared)")
+    ex = f.get("extra") or {}
+    res.check(case, all(n > 0 for n in ex.values()), f"{who}: each filesystem D9 mounted is in the snapshot ({ex or 'none'})")
+    kinds = {e.get("kind") for e in doc.get("extra") or []}
+    for k in want_extra:
+        res.check(case, k in kinds, f"{who}: source open mounted a {k} (D9)")
+
+
+def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: dict[int, str], script: str,
+              ok: str, cut: bool) -> bool:
+    """A boot of a fresh stick with BASE (overlays of the guest's disks, written to here) and
+    SCRIPT run as root; then QEMU killed at once (CUT: a power cut, the guest's own fsync
+    having flushed what it wrote) or powered off.  True when SCRIPT printed a line starting OK."""
+    stick = overlay(f"{a.work}/{case.lower()}-{who}-prep-stick.qcow2", f"{a.work}/stick-base.qcow2")
+    vm = VM(a, f"{case}-{who}-prep", [usb("stick", stick)] + [bkos(i, p) for i, p in base.items()])
+    done = False
+    try:
+        if res.check(case, vm.wait_ssh(), f"{who}: the preparing boot answers over SSH"):
+            vm.inject()
+            r = vm.root(script, 1800)
+            save_out(a, case, f"{who}: the preparing boot", r.stdout + r.stderr)
+            done = re.search(rf"^{re.escape(ok)}\b", r.stdout, re.M) is not None
+            res.check(case, done, f"{who}: prepared ({ok!r} in its output)")
+    finally:
+        if cut:
+            vm.kill()
+            vm.console.close()
+        else:
+            vm.stop()
+    return done
+
+
+def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdir: str | None = None,
+              drop: tuple[int, ...] = (), keys: str = "file", feed: str = "printf 'YES\\n'", expect: str = "PASS",
+              refusal: str | None = None, prep=None, extra: list[list[str]] | None = None, label: str | None = None,
+              want_extra: tuple[str, ...] = (), secrets: list[tuple[str, bytes]] | None = None) -> tuple[dict, str]:
+    """One bko-stick-backup run (a first run, on a fresh stick) over GUEST's disks (DROP: left
+    out of the VM), its expected end EXPECT (PASS, PARTIAL or REFUSED, then REFUSAL's regex in
+    what it printed).  KEYS: "file" (each passphrase file as --key-file NAME=/run/sbk-keys/NAME),
+    "put" (the files in /run/sbk-keys, not named: FEED types one) or "none".  PREP(base) may
+    write to the disks' base overlays first; the run's own overlays are over those.  EXTRA:
+    more QEMU devices.  SECRETS: more (NAME, bytes) for /run/sbk-keys/NAME, looked for in
+    the logs as the guest's passphrases are.  Returns partition 4's FACTS (empty after a refusal) and the output."""
+    w = a.work
+    gdir = gdir or os.path.join(a.vms, guest)
+    who = (label or guest) + (f"-drop{''.join(map(str, drop))}" if drop else "")
+    if not res.check(case, os.path.isdir(gdir), f"{who}: the guest is there ({gdir})"):
+        return {}, ""
+    disks = spike().guest_disks(gdir, guest)
+    tag = f"{w}/{case.lower()}-{who}"
+    base = {i: overlay(f"{tag}-d{i}.qcow2", d) for i, d in enumerate(disks) if i not in drop}
+    if prep is not None and not prep(base):
+        return {}, ""
+    run = {i: overlay(f"{tag}-d{i}-run.qcow2", p) for i, p in base.items()}
+    stick = overlay(f"{tag}-stick.qcow2", f"{w}/stick-base.qcow2")
+    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []))
+    facts, out = {}, ""
+    try:
+        if not res.check(case, vm.wait_ssh(), f"{who}: the stick boots and answers over SSH"):
+            return {}, ""
+        vm.inject()
+        names = put_keys(vm, gdir) if keys != "none" else []
+        for k, data in secrets or []:
+            put_secret(vm, data, f"/run/sbk-keys/{k}")
+        before = vm.root(HASHES, 3600).stdout
+        state = closed_state(vm)
+        args = "--password-file /run/sbk-pw" + ("".join(f" --key-file {k}=/run/sbk-keys/{k}" for k in names)
+                                                if keys == "file" else "")
+        rc, out = feed_tool(vm, case, who, args, feed)
+        expect_checks(res, case, who, rc, out, expect, refusal, guest_secrets(gdir) + (secrets or []))
+        after = vm.root(HASHES, 3600).stdout
+        res.check(case, before.count("BKOS1D") == len(run) + sum(" serial=BKOS1D" in " ".join(d) for d in extra or [])
+                  and after == before, f"{who}: every attached disk hashes the same before and after (sha256 in the stick)")
+        closed_checks(vm, res, case, who, state)
+        if expect != "REFUSED":
+            facts = get_facts(vm, case, who)
+            facts_checks(res, case, who, facts, expect, want_extra)
+            save_repo(vm, who)
+    finally:
+        vm.stop()
+    for i, p in run.items():
+        n = own_data(p)
+        res.check(case, n == 0, f"{who}: disk {i}'s overlay holds no writes ({n} bytes)")
+    if expect == "REFUSED":
+        n = own_data(stick)
+        res.check(case, n == 0, f"{who}: the stick's overlay holds no writes ({n} bytes)")
+    return facts, out
+
+
+def q5(a: argparse.Namespace, res: Results) -> None:
+    """Q5: the LUKS guest (LUKS_GUEST_DIR) backed up: its passphrase typed at the prompt, the
+    stdin piped from its file in the stick's RAM; PASS, the disk unchanged, the LUKS2
+    header kept in the snapshot, byte for byte."""
+    gdir = os.path.abspath(a.luks_dir)
+    guest = os.path.basename(gdir.rstrip("/"))
+    t = typed_secret(gdir)
+    if not res.check("Q5", t is not None, f"{guest}: a passphrase file in {gdir}"):
+        return
+    facts, out = stack_run(a, res, "Q5", guest, gdir=gdir, keys="put",
+                           feed=f"{{ cat /run/sbk-keys/{t[0]}; echo; echo YES; }}")
+    # (read -p prints no prompt when stdin isn't a terminal: ask_passphrase's line says it.)
+    res.check("Q5", re.search(r"The encrypted volume /dev/\S+ \(LUKS\) is locked", out) is not None,
+              "the LUKS volume's passphrase asked for")
+    res.check("Q5", KEYBOARD not in out, "no keyboard note over SSH")
+    res.check("Q5", len(facts.get("headers") or []) >= 1 and all(h.get("same") for h in facts.get("headers") or []),
+              "the LUKS2 header in the snapshot, the disk's byte for byte")
+
+
+def q35(a: argparse.Namespace, res: Results) -> None:
+    """Q35: a first backup of each stacks guest (--stack-guests, else STACKS), each key file
+    given with --key-file: PASS, the disks unchanged, everything closed, the opener's
+    document, LUKS2 headers and D9's filesystems in the snapshot."""
+    want = dict(STACKS)
+    for g in (a.stack_guests.split(",") if a.stack_guests else [g for g, _ in STACKS]):
+        stack_run(a, res, "Q35", g, want_extra=want.get(g, ()))
+        JANITOR.done(("Q35",), f"q35-{g}-*.qcow2")
+
+
+def q36(a: argparse.Namespace, res: Results) -> None:
+    """Q36: D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with their second disk left
+    out: PASS with the warning, the degraded:NAME tag, the disks unchanged."""
+    for g, words in (("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded"),
+                     ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)")):
+        facts, out = stack_run(a, res, "Q36", g, drop=(1,))
+        who = f"{g}-drop1"
+        res.check("Q36", re.search(words, out) is not None, f"{who}: the warning before the backup ({words!r})")
+        res.check("Q36", "backed up from a DEGRADED array or pool" in out, f"{who}: the warning again after the result")
+        res.check("Q36", any(t.startswith("degraded:") for t in facts.get("tags") or []), f"{who}: tagged degraded:NAME")
+        JANITOR.done(("Q36",), f"q36-{g}-*.qcow2")
+
+
+# Q37: which disk sector holds a file's data.  The opener mounts rocky10-lvm's root; the
+# first file over 2 MiB under /usr, its first extent (filefrag, 512-byte units) through its
+# LV's linear mapping (dmsetup table) and its partition's start, 8 sectors in.
+Q37_FIND = r"""set -u
+disks=; for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks="$disks --disk /dev/$n"; done
+bko-holt source open $disks --altroot /mnt/bko-src --json >/run/q37-open.json || { echo "open failed"; head -c 4000 /run/q37-open.json; exit 1; }
+f=$(find /mnt/bko-src/usr -xdev -type f -size +2M -size -64M 2>/dev/null | sort | head -n 1)
+src=$(findmnt -nro SOURCE --target "$f")
+mm=$(lsblk -dno MAJ:MIN "$src" | tr -d ' ')
+ext=$(filefrag -v -b512 "$f" | awk '$1 == "0:" { sub(/\.\.$/, "", $4); sub(/:$/, "", $6); print $4 + 0, $6 + 0; exit }')
+read -r phys len <<<"$ext"
+echo "file $f on $src ($mm): first extent at $phys, $len sectors"
+fs=$((phys + 8))
+read -r dev off < <(dmsetup table -j "${mm%:*}" -m "${mm#*:}" | awk -v s="$fs" '$3 == "linear" && s >= $1 && s < $1 + $2 { print $4, $5 + (s - $1); exit }')
+if [ -n "${dev:-}" ] && [ "${len:-0}" -gt 16 ]; then
+    if [ -e /sys/dev/block/$dev/partition ]; then
+        start=$(cat /sys/dev/block/$dev/start); disk=$(basename "$(readlink -f /sys/dev/block/$dev/..)")
+    else
+        start=0; disk=$(basename "$(readlink -f /sys/dev/block/$dev)")
+    fi
+    echo "Q37 disk=$(lsblk -dno SERIAL /dev/$disk) sector=$((start + off)) file=${f#/mnt/bko-src}"
+else
+    dmsetup table -j "${mm%:*}" -m "${mm#*:}"
+fi
+bko-holt source close --json >/run/q37-close.json || echo "close failed"
+"""
+
+
+def q37(a: argparse.Namespace, res: Results) -> None:
+    """Q37: D2, PARTIAL: rocky10-lvm's disks as raw copies, the one holding a file's data under
+    QEMU's blkdebug driver, which fails every read of one of its sectors (EIO): rustic-bko
+    leaves the file out (exit 3), the run ends PARTIAL (exit 3) listing it, the backup kept,
+    checked and tagged partial:N.  The copies hash the same on the host before and after."""
+    case, g, w = "Q37", "rocky10-lvm", a.work
+    gdir = os.path.join(a.vms, g)
+    if not res.check(case, os.path.isdir(gdir), f"{g}: the guest is there ({gdir})"):
+        return
+    disks = spike().guest_disks(gdir, g)
+    raws = [f"{w}/q37-d{i}.raw" for i in range(len(disks))]
+    for d, r in zip(disks, raws):
+        subprocess.run(["qemu-img", "convert", "-O", "raw", d, r], check=True, capture_output=True)
+    before = spike().hash_all(raws)
+    stick = overlay(f"{w}/q37-prep-stick.qcow2", f"{w}/stick-base.qcow2")
+    vm = VM(a, "Q37-prep", [usb("stick", stick)] + [bkos(i, r, "raw") for i, r in enumerate(raws)])
+    m = None
+    try:
+        if res.check(case, vm.wait_ssh(), f"{g}: the preparing boot answers over SSH"):
+            vm.inject()
+            r = vm.root(Q37_FIND, 1800)
+            save_out(a, case, f"{g}: finding a file's sector", r.stdout + r.stderr)
+            m = re.search(r"^Q37 disk=BKOS1D(\d+) sector=(\d+) file=(/\S+)$", r.stdout, re.M)
+    finally:
+        vm.stop()
+    if not res.check(case, m is not None, f"{g}: a file's data sector found ({m.group(0) if m else 'none'})"):
+        return
+    n, sector, path = int(m.group(1)), int(m.group(2)), m.group(3)
+    conf = f"{w}/q37-blkdebug.conf"
+    with open(conf, "w") as f:
+        f.write(f'[inject-error]\nevent = "read_aio"\nerrno = "5"\nsector = "{sector}"\nonce = "off"\n')
+    devs = []
+    for i, r in enumerate(raws):
+        if i == n:
+            devs.append(["-drive", f"if=none,id=d{i},driver=raw,file.driver=blkdebug,file.config={conf},"
+                                   f"file.image.driver=file,file.image.filename={r}",
+                         "-device", f"nvme,drive=d{i},serial=BKOS1D{i}"])
+        else:
+            devs.append(bkos(i, r, "raw"))
+    stick = overlay(f"{w}/q37-stick.qcow2", f"{w}/stick-base.qcow2")
+    vm = VM(a, "Q37", [usb("stick", stick)] + devs)
+    try:
+        if not res.check(case, vm.wait_ssh(), f"{g}: the stick boots and answers over SSH"):
+            return
+        vm.inject()
+        # No sha256 in the stick: a whole-disk read meets the error too.
+        state = closed_state(vm)
+        rc, out = feed_tool(vm, case, g, "--password-file /run/sbk-pw", "printf 'YES\\n'")
+        expect_checks(res, case, g, rc, out, "PARTIAL", None, [])
+        res.check(case, f"  {path}: left out" in out, f"{g}: the result lists {path}")
+        closed_checks(vm, res, case, g, state)
+        facts = get_facts(vm, case, g, absent=path)
+        facts_checks(res, case, g, facts, "PARTIAL")
+        res.check(case, path in (facts.get("unreadable") or ""), f"{g}: unreadable.txt on partition 4 lists {path}")
+        res.check(case, facts.get("absent") is True, f"{g}: {path} isn't in the snapshot")
+        save_repo(vm, g)
+    finally:
+        vm.stop()
+    after = spike().hash_all(raws)
+    res.check(case, after == before, f"{g}: the raw copies hash the same on the host before and after")
+
+
+DIRTY_XFS = r"""vgchange -ay --devicesfile "" >/dev/null 2>&1
+lv=$(lsblk -lnpo NAME,FSTYPE,TYPE | awk '$2 == "xfs" && $3 == "lvm" { print $1; exit }')
+[ -n "$lv" ] || { echo "no XFS LV"; lsblk -f; exit 1; }
+mkdir -p /mnt/q38 && mount -t xfs "$lv" /mnt/q38 || exit 1
+dd if=/dev/urandom of=/mnt/q38/bko-q38-dirty bs=64K count=16 conv=fsync status=none && echo "dirty $lv"
+"""
+BTRFS_LOGTREE = r"""d=
+for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do
+    d=$(lsblk -lnpo NAME,FSTYPE /dev/$n | awk '$2 == "btrfs" { print $1; exit }'); [ -z "$d" ] || break
+done
+[ -n "$d" ] || { echo "no btrfs"; lsblk -f; exit 1; }
+mkdir -p /mnt/q38 && mount -o commit=300 "$d" /mnt/q38 || exit 1
+sync
+dd if=/dev/urandom of=/mnt/q38/bko-q38-logtree bs=64K count=4 conv=fsync status=none
+blockdev --flushbufs "$d"; echo 3 >/proc/sys/vm/drop_caches
+lr=$(btrfs inspect-internal dump-super "$d" | awk '$1 == "log_root" { print $2 }')
+echo "log_root ${lr:-?}"
+[ "${lr:-0}" != 0 ] && echo "logtree $d"
+"""
+# D5: every keyslot bound to a TPM2 token (systemd-cryptenroll's kind), the passphrase
+# keyslots too: no keyslot a passphrase may open, by the opener's rule.  The token is a
+# stand-in (no TPM sealed it); imported with the external token plugins off, so that
+# nothing validates it.
+TPM_ONLY = r"""n=0
+for k in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do
+    for d in $(lsblk -lnpo NAME,FSTYPE /dev/$k | awk '$2 == "crypto_LUKS" { print $1 }'); do
+        ks=$(cryptsetup luksDump --dump-json-metadata "$d" | python3 -c 'import json, sys; print(json.dumps(sorted(json.load(sys.stdin)["keyslots"])))') || exit 1
+        printf '{"type":"systemd-tpm2","keyslots":%s,"tpm2-blob":"","tpm2-pcrs":[7],"tpm2-pcr-bank":"sha256","tpm2-primary-alg":"ecc","tpm2-pin":false}' "$ks" |
+            cryptsetup token import --disable-external-tokens "$d" && n=$((n + 1)) && echo "token on $d for keyslots $ks"
+    done
+done
+sync
+[ $n -gt 0 ] && echo "tpm-only $n"
+"""
+
+
+def q38(a: argparse.Namespace, res: Results) -> None:
+    """Q38: refusals, each with the disks and the stick unchanged (D3, D5, D8): a dirty XFS
+    log (rocky10-lvm, its root mounted read-write on a stick and QEMU killed); a btrfs log
+    tree (fedora44, the same after an fsync); every keyslot TPM-bound (LUKS_GUEST_DIR); three
+    wrong passphrases (LUKS_GUEST_DIR); an md RAID5 that won't start without --force
+    (rocky10-raid5, disks 0 and 1 left out); a filesystem nothing mounts (LUKS_GUEST_DIR with
+    an ext4 disk beside it)."""
+    case, w = "Q38", a.work
+    luks = os.path.abspath(a.luks_dir)
+    lg = os.path.basename(luks.rstrip("/"))
+    stack_run(a, res, case, "rocky10-lvm", label="rocky10-lvm-dirtylog", expect="REFUSED",
+              refusal=r"wasn't shut down cleanly \(its journal or log needs replaying\)",
+              prep=lambda b: prep_boot(a, res, case, "rocky10-lvm-dirtylog", b, DIRTY_XFS, "dirty", cut=True))
+    stack_run(a, res, case, "fedora44", label="fedora44-logtree", expect="REFUSED",
+              refusal=r"wasn't shut down cleanly \(its journal or log needs replaying\)",
+              prep=lambda b: prep_boot(a, res, case, "fedora44-logtree", b, BTRFS_LOGTREE, "logtree", cut=True))
+    stack_run(a, res, case, lg, gdir=luks, label=f"{lg}-tpmonly", expect="REFUSED",
+              refusal=r"opens only with this machine's own key",
+              prep=lambda b: prep_boot(a, res, case, f"{lg}-tpmonly", b, TPM_ONLY, "tpm-only", cut=False))
+    # Three wrong passphrases, typed from files in the stick's RAM (the leak check looks
+    # for them too); the guest's own passphrase isn't on the stick.
+    wrong = [(f"wrong-{i}", f"not the passphrase {i} {os.getpid()}".encode()) for i in (1, 2, 3)]
+    stack_run(a, res, case, lg, gdir=luks, label=f"{lg}-wrong3", keys="none", secrets=wrong, expect="REFUSED",
+              feed="{ " + " ".join(f"cat /run/sbk-keys/{k}; echo;" for k, _ in wrong) + " echo YES; }",
+              refusal=r"three passphrases were typed for /dev/\S+, and none of them opens it")
+    stack_run(a, res, case, "rocky10-raid5", drop=(0, 1), expect="REFUSED", refusal=r"won't start without forcing it")
+    # An ext4 that nothing mounts: a GPT disk of its own, serial BKOS1D9.
+    ext = f"{w}/q38-uncovered.raw"
+    if os.path.exists(ext):
+        os.remove(ext)
+    os.truncate(ext, 256 << 20)
+    subprocess.run([SGDISK, "-n", "1:2048:0", "-t", "1:8300", ext], check=True, capture_output=True)
+    subprocess.run([shutil.which("mkfs.ext4") or "/sbin/mkfs.ext4", "-q", "-F", "-L", "bko-q38", "-E",
+                    "offset=1048576", ext, "200M"], check=True, capture_output=True)
+    ext_before = spike().sha256(ext)
+    stack_run(a, res, case, lg, gdir=luks, label=f"{lg}-uncovered", expect="REFUSED",
+              refusal=r"isn't mounted by the installed system, so it wouldn't be backed up",
+              extra=[bkos(9, ext, "raw")])
+    res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
+    JANITOR.done((case,), "q38-*.raw")
+
+
+def q39(a: argparse.Namespace, res: Results) -> None:
+    """Q39: the passphrase typed on the serial console: LUKS_GUEST_DIR's disks, the stick
+    booted from its rescue entry (serial), this checkout's scripts put in, menu item 5: the
+    passphrase asked first (no keyboard note on ttyS0), then the password twice and YES,
+    PASS; then a --dry-run on tty3 (a VT): the keyboard note is the line right before the
+    passphrase prompt; stopped there, it leaves nothing open."""
+    case, w = "Q39", a.work
+    gdir = os.path.abspath(a.luks_dir)
+    g = os.path.basename(gdir.rstrip("/"))
+    t = typed_secret(gdir)
+    if not res.check(case, t is not None, f"{g}: a passphrase file in {gdir}"):
+        return
+    run = {i: overlay(f"{w}/q39-d{i}.qcow2", d) for i, d in enumerate(spike().guest_disks(gdir, g))}
+    base = overlay(f"{w}/q39-base.qcow2", f"{w}/stick-base.qcow2")
+    set_entry(a, base, "bko-rescue-serial")
+    stick = overlay(f"{w}/q39-stick.qcow2", base)
+    vm = VM(a, case, [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()], serial=True)
+    try:
+        i, _ = vm.expect(MENU, r"New password: |The backup's password: |Passphrase for ", timeout=900)
+        if not res.check(case, i == 0, "the rescue entry shows the menu and starts no run"):
+            return
+        if not res.check(case, vm.wait_ssh(), "the stick answers over SSH"):
+            return
+        vm.inject()
+        state = closed_state(vm)
+        mark = vm.seen
+        vm.type("5\n")
+        i, _ = vm.expect(r"Passphrase for /dev/\S+: ", r"New password: ", FAIL_SCREEN, timeout=1800)
+        if not res.check(case, i == 0, "item 5 asks for the LUKS volume's passphrase first, on ttyS0"):
+            save_out(a, case, "the serial console", vm.since(mark))
+            return
+        res.check(case, KEYBOARD not in vm.since(mark), "no keyboard note on ttyS0")
+        vm.type(t[1] + "\n")
+        type_password(vm, twice=True)
+        vm.expect(r"Type YES to go ahead: ", timeout=1800)
+        vm.type("YES\n")
+        i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=7200)
+        out = vm.since(mark)
+        save_out(a, case, "the serial console, item 5 to the result screen", out)
+        res.check(case, i == 0 and "RESULT: PASS" in out and DONE in out, "PASS, \"Done\", the result screen")
+        res.check(case, t[1] not in out, "the passphrase isn't echoed or printed")
+        closed_checks(vm, res, case, g, state)
+        facts_checks(res, case, g, get_facts(vm, case, g), "PASS")
+        r = vm.root(VT_DRY, 900)
+        screen = r.stdout
+        k, p = screen.find(KEYBOARD), screen.find("Passphrase for ")
+        res.check(case, 0 <= k < p and not screen[k + len(KEYBOARD):p].strip(),
+                  "on tty3 (a VT) the keyboard note is the line right before the passphrase prompt")
+        closed_checks(vm, res, case, f"{g} (the --dry-run stopped at its prompt)", state)
+    finally:
+        vm.stop()
+    for i, p in run.items():
+        n = own_data(p)
+        res.check(case, n == 0, f"{g}: disk {i}'s overlay holds no writes ({n} bytes)")
 
 
 if __name__ == "__main__":

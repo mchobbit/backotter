@@ -10,17 +10,23 @@
 #   THIS     how refusals name the command: "this test", "bko-stick-backup"
 #   STEP REASON, and an EXIT trap that reports them (die exits)
 # and gets STICK, CONFIG_DEV (find_stick), INTERNAL and EXTERNALS (find_disks),
-# ROOTS (find_roots).
+# ROOTS (find_roots); for open_source, also WORK (a private directory in RAM)
+# and KEYS (NAME=FILE key files given), and gets SRC_ROOT, SRC_DOC, KEYS.
 #
 # The tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
 # stick_lock first, before any mount, and holds it until it exits; its EXIT
 # trap unmounts them only once it has checked they were free (OWN_MNT=yes).
 #
-# Handles plain partitions holding ext2/3/4, XFS, vfat and swap, nothing else.
+# find_roots, mount_installed and refuse_unmounted handle plain partitions
+# holding ext2/3/4, XFS, vfat and swap, nothing else.  Disks that hold LUKS,
+# LVM, md RAID, btrfs or ZFS (stacked_disks) are opened by bko-holt source
+# open instead (open_source, close_source: docs/design/stick-stacks.md).
 # Every function here only reads the internal disks, and mounts them read-only.
 
 INTERNAL=() EXTERNALS=() ROOTS=()
-STICK= CONFIG_DEV= OWN_MNT=no
+STICK= CONFIG_DEV= OWN_MNT=no BOUND=no
+SRC_OPEN=no OPEN_STARTED=no SRC_ROOT= SRC_DOC= STACK_WHAT=
+[[ -n ${KEYS+x} ]] || KEYS=()      # the caller's key files, if it set any
 LIB=$(readlink -f "${BASH_SOURCE[0]}")
 
 # stick_lock NAME [STATUS]: one lock for bko-realworld-1a, bko-stick-backup
@@ -59,11 +65,17 @@ save_rustic_log() {     # save_rustic_log NAME
     sync
 }
 
+# unbind: chroot_dump's binds of /dev, /proc, /sys and /run off $SRC again.
+# (Over a tree bko-holt source open mounted, $SRC/run may be a tmpfs of its
+# own under the bind, holding ESPs: umount --recursive takes the bind on top
+# and what is mounted on it, not the tmpfs beneath.  BOUND says whether the
+# binds are there, for a caller that must not run it twice.)
 unbind() {
     local b
     for b in run sys proc dev; do
         findmnt -rn "$SRC/$b" >/dev/null && umount --recursive "$SRC/$b" 2>&1 | tee -a "$LOG"
     done
+    BOUND=no
 }
 
 # live_medium: the partition the live medium came from (the stick's partition
@@ -426,12 +438,17 @@ refuse_unmounted() {
     done
 }
 
-# The bytes the filesystems mounted at $SRC use, together.
+# The bytes the filesystems mounted at $SRC use, together: each filesystem
+# once, by df's source (btrfs subvolumes mounted apart are one filesystem;
+# on plain partitions every mount has a source of its own).
 src_used_bytes() {
-    local used=0 t n
+    local used=0 t n src seen=" "
     while read -r t; do
-        n=$(df -B1 --output=used "$t" | tail -n 1 | tr -dc 0-9)
-        used=$((used + n))
+        read -r src n < <(df -B1 --output=source,used "$t" | tail -n 1)
+        n=$(tr -dc 0-9 <<<"$n")
+        [[ $seen != *" $src "* ]] || continue
+        seen+="$src "
+        used=$((used + ${n:-0}))
     done < <(findmnt -R -nro TARGET "$SRC")
     echo "$used"
 }
@@ -479,6 +496,7 @@ chroot_dump() {     # chroot_dump OUTPUT
     DUMP_WHY="bko-holt dump failed"
     for d in "${INTERNAL[@]}"; do args+=(--only-disk "$d"); done
     [[ -z ${DUMP_EXTRA[0]+x} ]] || args+=("${DUMP_EXTRA[@]}")
+    BOUND=yes
     for b in dev proc sys run; do
         mount --rbind --make-rslave "/$b" "$SRC/$b" || { unbind; return 1; }
     done
@@ -499,6 +517,225 @@ chroot_dump() {     # chroot_dump OUTPUT
     fi
     rm -f "$err"
     return "$rc"
+}
+
+# ---- Stacked disks: bko-holt source open (docs/design/stick-stacks.md) ------
+
+# stacked_disks: true when an internal disk holds, whole or in a partition,
+# LUKS, LVM, md RAID, btrfs or ZFS, which find_roots and mount_installed don't
+# open: bko-holt source open opens those disks (open_source).  STACK_WHAT
+# names what it found ("LUKS, LVM").  Plain partitions alone (ext2/3/4, XFS,
+# vfat, swap) keep v1's path, and anything else on them refuse_unhandled's.
+stacked_disks() {
+    local d fs w what=
+    for d in "${INTERNAL[@]}"; do
+        while read -r fs; do
+            case $fs in
+                crypto_LUKS) w=LUKS ;;
+                LVM2_member) w=LVM ;;
+                linux_raid_member) w="md RAID" ;;
+                btrfs) w=btrfs ;;
+                zfs_member) w=ZFS ;;
+                *) continue ;;
+            esac
+            [[ ", $what, " == *", $w, "* ]] || what+="${what:+, }$w"
+        done < <(lsblk -lnro FSTYPE "/dev/$d")
+    done
+    STACK_WHAT=$what
+    [[ -n $what ]]
+}
+
+# source_doc FILE PART: a part of bko-holt source's document FILE
+# (holt-json.md, bko-holt-source), a line each, its fields by tabs:
+#   refused    CODE DEV TEXT              the first refusal
+#   root       DEV-OR-DATASET KIND UUID   UUID: a btrfs root's, else empty
+#   degraded   TAG TEXT                   TAG the snapshot's: degraded:NAME
+#   extra      TARGET DEV KIND            D9's: nothing mounts them, backed up
+#   unmounted  TEXT                       not backed up, and why
+#   notes      TEXT
+#   opened     TEXT                       one line: what was opened
+#   luks       N                          LUKS volumes and keystores opened
+#   problems   TEXT                       close_problems, a line each
+source_doc() {
+    python3 -c '
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+part = sys.argv[2]
+def one(s):
+    return " ".join(str("" if s is None else s).split())
+def tag(name):
+    n = re.sub(r"^/dev/(md/)?", "", str(name or ""))
+    return "degraded:" + (re.sub(r"[^A-Za-z0-9._:+-]", "_", n) or "_")
+if part == "refused":
+    for r in d.get("refused") or []:
+        print("\t".join(one(x) for x in (r.get("code"), r.get("dev") or "", r.get("text"))))
+        break
+elif part == "root":
+    r = d.get("root") or {}
+    print("\t".join(one(x) for x in (r.get("dataset") or r.get("dev"), r.get("kind"), r.get("uuid"))))
+elif part == "degraded":
+    for g in d.get("degraded") or []:
+        if g.get("kind") == "md":
+            present = g.get("present") or []
+            text = "the RAID array %s (%s) is degraded: %d of its %s disks are here (%s)" % (
+                g.get("name"), g.get("level") or "md", len(present), g.get("raid_devices", "?"),
+                ", ".join(present) or "none")
+            if g.get("stale"):
+                text += "; left out as stale: " + ", ".join(g["stale"])
+        else:
+            bad = ["%s %s" % (v.get("vdev"), v.get("state")) for v in g.get("vdevs") or []
+                   if v.get("state") not in (None, "ONLINE")]
+            text = "the ZFS pool %s is %s%s" % (g.get("name"), g.get("health"), (": " + ", ".join(bad)) if bad else "")
+        print(tag(g.get("name")) + "\t" + one(text))
+elif part == "extra":
+    for e in d.get("extra") or []:
+        print("\t".join(one(x) for x in (e.get("target"), e.get("dev"), e.get("kind"))))
+elif part == "unmounted":
+    for u in d.get("unmounted") or []:
+        print(one("%s (%s): %s" % (u.get("name"), u.get("kind"), u.get("why"))))
+elif part == "notes":
+    for n in d.get("notes") or []:
+        print(one(n))
+elif part == "opened":
+    words = {"md": ("md RAID", "name"), "luks": ("LUKS", "name"), "vg": ("LVM", "vg"), "pool": ("ZFS pool", "pool"),
+             "keystore": ("ZFS keystore", "pool"), "zfs_key": ("ZFS key", "dataset")}
+    seen = {}
+    for o in d.get("opened") or []:
+        w = words.get(o.get("kind"))
+        if w:
+            seen.setdefault(w[0], []).append(str(o.get(w[1]) or "?"))
+    print("; ".join("%s %s" % (k, ", ".join(v)) for k, v in seen.items()) or "nothing but the disks")
+elif part == "luks":
+    print(sum(1 for o in d.get("opened") or [] if o.get("kind") in ("luks", "keystore")))
+elif part == "problems":
+    for p in d.get("close_problems") or []:
+        print(one("%s: %s" % (p.get("step"), p.get("why"))))
+' "$1" "$2"
+}
+
+# source_refusal CODE DEV TEXT: bko-holt source open's refusal, in v1's words
+# where v1 had them (refuse_dirty, refuse_unmounted, find_roots's), with
+# bko-holt's own words after.
+source_refusal() {
+    local code=$1 dev=${2:-the internal disks} text=$3
+    case $code in
+        log_replay) echo "$dev wasn't shut down cleanly (its journal or log needs replaying); boot the installed system and shut it down properly first ($text)" ;;
+        luks_machine_only) echo "$dev opens only with this machine's own key (TPM2, FIDO2 or clevis): no passphrase opens it.  Add a passphrase or a recovery key on the installed system first, then run $THIS again ($text)" ;;
+        needs_force) echo "a RAID array on the internal disks won't start without forcing it, which $THIS never does: too few of its disks are here, or they disagree ($text)" ;;
+        uncovered) echo "$dev isn't mounted by the installed system, so it wouldn't be backed up; $THIS backs up only what the installed system mounts ($text)" ;;
+        fs_unhandled) echo "$dev holds a filesystem $THIS can't read without writing to it yet ($text)" ;;
+        no_root) echo "no installed system on the internal disks ($text)" ;;
+        two_roots) echo "more than one installed system ($text); $THIS handles one" ;;
+        no_key) echo "$dev can't be opened: $text" ;;
+        md_unhandled | lvm_unhandled | luks_unhandled | vg_partial | btrfs_missing_device | thin_pool_unhealthy | log_unknown)
+            echo "$THIS doesn't handle what is on $dev yet: $text" ;;
+        *) echo "bko-holt source open refused ($code): $text" ;;
+    esac
+}
+
+# ask_passphrase DEV FILE TRY: DEV's passphrase, typed, into FILE (mode 600,
+# in RAM, no final newline: bko-holt's --key-file).  TRY: how many were typed
+# for DEV before it, each of them wrong.  It is read with echo off, never
+# logged, never in a command's arguments (printf is bash's own).
+ask_passphrase() {
+    local what pp
+    if [[ $1 == /dev/* ]]; then what="The encrypted volume $1 (LUKS)"; else what="The encrypted ZFS dataset $1"; fi
+    [[ $3 -eq 0 ]] || say "that passphrase doesn't open $1 (try $(($3 + 1)) of 3 next)"
+    say "$what is locked: the passphrase this machine asks for when it starts opens it, read-only.  It stays in RAM, for this run only."
+    keyboard_note
+    IFS= read -r -s -p "Passphrase for $1: " pp || die "no passphrase was given for $1; nothing was backed up"
+    echo >&2
+    [[ -n $pp ]] || die "no passphrase was given for $1; nothing was backed up"
+    (umask 077 && printf '%s' "$pp" >"$2") || die "can't write $2"
+    unset pp
+}
+
+# open_source: the internal disks opened read-only, layer by layer, by
+# bko-holt source open (stick-stacks.md section 1), and the installed system
+# mounted read-only at $SRC by its own fstab and ZFS properties, with the
+# boot filesystems it never mounts (D9).  A LUKS volume or ZFS encryption
+# root that no key file opens is asked for (ask_passphrase), three tries a
+# volume; the one typed last is tried first on the next volume (bko-holt's
+# order), so one passphrase everywhere is typed once.  Each try is a new open:
+# a refused open closed everything it had opened.  Any other refusal stops
+# the run (source_refusal).  Sets SRC_OPEN, SRC_DOC (the document), SRC_ROOT
+# (the root's device or dataset) and KEYS (NAME=FILE: the caller's, then the
+# typed ones, in $WORK/keys).
+open_source() {
+    # Per volume asked for (parallel arrays: bash 3's too, for the Mac's tests):
+    # its name in bko-holt's refusal, its key file, how many were typed.
+    local vols=() files=() tries=()
+    local args d k i rc code dev text n f name round=0 problems err=$WORK/source-open.err
+    SRC_DOC=$WORK/source-open.json
+    [[ $("$BIN/bko-holt" source --help 2>&1) == *"source open --disk"* ]] ||
+        die "the internal disks hold $STACK_WHAT, and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't open them read-only: write a newer image to the stick"
+    mkdir -p -m 700 "$WORK/keys" || die "can't make $WORK/keys"
+    while :; do
+        round=$((round + 1))
+        [[ $round -le 30 ]] || die "bko-holt source open was refused $((round - 1)) times; stopping"
+        args=(source open --altroot "$SRC")
+        for d in "${INTERNAL[@]}"; do args+=(--disk "/dev/$d"); done
+        for k in ${KEYS[@]+"${KEYS[@]}"}; do args+=(--key-file "$k"); done
+        args+=(--json)
+        OPEN_STARTED=yes
+        # The key files by their paths only: what is in them is never here.
+        say "\$ $BIN/bko-holt ${args[*]}"
+        "$BIN/bko-holt" "${args[@]}" >"$SRC_DOC" 2>"$err"
+        rc=$?
+        tee -a "$LOG" <"$err"
+        say "  exit $rc"
+        [[ $rc -ne 0 ]] || break
+        [[ $rc -eq 1 && -s $SRC_DOC ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
+        IFS=$'\t' read -r code dev text < <(source_doc "$SRC_DOC" refused)
+        # Another open's state file: not ours to close.
+        [[ $code != already_open ]] || OPEN_STARTED=no
+        problems=$(source_doc "$SRC_DOC" problems | tr '\n' ';')
+        [[ -z $problems ]] || die "bko-holt source open was refused ($code: $text), and then couldn't close everything it had opened ($problems): reboot the stick before using these disks"
+        # A key from Ubuntu's keystore that doesn't load isn't a passphrase's.
+        if [[ $code == no_key && -n $dev && $text != *"/run/keystore/"* ]]; then
+            i=0
+            while [[ $i -lt ${#vols[@]} && ${vols[$i]} != "$dev" ]]; do i=$((i + 1)); done
+            if [[ $i -eq ${#vols[@]} ]]; then
+                f=$WORK/keys/key-$((i + 1))
+                vols+=("$dev") files+=("$f") tries+=(0)
+                # Named for the volume, so bko-holt tries it there first;
+                # else (a name the caller gave already) only by its order.
+                name=$dev
+                for k in ${KEYS[@]+"${KEYS[@]}"}; do [[ ${k%%=*} != "$name" ]] || name=typed-$((i + 1)); done
+                KEYS+=("$name=$f")
+            fi
+            n=${tries[$i]}
+            [[ $n -lt 3 ]] || die "three passphrases were typed for $dev, and none of them opens it; nothing was backed up"
+            ask_passphrase "$dev" "${files[$i]}" "$n"
+            tries[$i]=$((n + 1))
+            continue
+        fi
+        die "$(source_refusal "$code" "$dev" "$text")"
+    done
+    SRC_OPEN=yes
+    IFS=$'\t' read -r SRC_ROOT _ _ < <(source_doc "$SRC_DOC" root)
+    [[ -n $SRC_ROOT ]] || die "bko-holt source open names no root"
+}
+
+# close_source: bko-holt source close (unmount, export, deactivate, stop,
+# close, the disks read-write again), after chroot_dump's binds are off and
+# the tree's mounts are gone from other mount namespaces.  True when
+# everything closed (or nothing of ours was open).
+close_source() {
+    local rc
+    [[ $OPEN_STARTED == yes || $SRC_OPEN == yes ]] || return 0
+    [[ $BOUND == no ]] || unbind
+    release_src
+    say "\$ $BIN/bko-holt source close --json"
+    "$BIN/bko-holt" source close --json >"$WORK/source-close.json" 2>>"$LOG"
+    rc=$?
+    say "  exit $rc"
+    if [[ $rc -eq 0 ]]; then
+        SRC_OPEN=no OPEN_STARTED=no
+        return 0
+    fi
+    say "bko-holt source close didn't close everything: $(source_doc "$WORK/source-close.json" problems 2>/dev/null | tr '\n' ';')"
+    return 1
 }
 
 # rustic-bko exits as restic-bko does (--strict-exit, 0.11.4+backotter.8): 3

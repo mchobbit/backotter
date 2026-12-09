@@ -738,6 +738,30 @@ user's instruction, 2026-12-09).
   - D11: a stick backup and a running backup of the same guest.
   - Restored /run's mode, owner, xattrs and mtime against the source.
 
+## S4 built (2026-12-09)
+
+Built and unit-tested on the Mac only (the user's instruction: no farm use).
+`bko-stick-backup` and `bko-stick-lib` take stacked disks through `source
+open`/`close`; stick-backup.md, "Stacked disks", says how.  One departure
+from "What S4 calls": the kept LUKS2 headers go into the main snapshot
+(`--add-file /.bko-holt/luks-headers/FILE=...`, as system.json does), not a
+second snapshot, so `bko-holt luks-headers --snapshot` takes the backup's own
+ID.  Unit tests: testvm/test2/tests/test_stick_backup_stacks.py (a fake
+bko-holt and lsblk).
+
+Written, to run later (farm, then the user's OK):
+- stick-backup-qemu.py: Q5 (now a backup), Q35 (each stacks guest), Q36
+  (degraded), Q37 (PARTIAL by blkdebug), Q38 (refusals), Q39 (the serial
+  console and the VT's keyboard note).
+- D10: `testvm/realworld/stacks-d10-compare.py` (two ht1.sh runs of
+  debian13-stack, bko-holt c5b5bc06 and 9ea3cd99).
+- D11: `testvm/realworld/stacks-d11-running.sh` (the running guest's backup
+  of its vfat mounts) and `stacks-d11-compare.py` (against Q35's
+  `--save-repos`).
+- Open: a plain-disk guest whose ESP nothing mounts (solus, if its disks are
+  plain) still takes v1's path, which refuses that ESP; D9's `esp_cbm` is
+  reached only on stacked disks.
+
 ## Steps
 
 | | What | Done when | est. |

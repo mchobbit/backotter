@@ -264,6 +264,7 @@ fn schema(v: &Value) -> Vec<String> {
             ("problems", T::Arr),
             ("notes", T::Arr),
             ("stages", T::Arr),
+            ("open", T::Arr),
             ("text", T::Str),
         ],
         &mut e,
@@ -449,30 +450,39 @@ fn schema(v: &Value) -> Vec<String> {
             &mut e,
         );
         for (j, c) in s.arr_at(&["commands"]).iter().enumerate() {
-            fields(
-                &format!("stages[{i}].commands[{j}]"),
-                c,
-                &[
-                    ("kind", T::Str),
-                    ("argv", T::Arr),
-                    ("env", T::Arr),
-                    ("why", T::OptStr),
-                    ("path", T::OptStr),
-                    ("dev", T::OptStr),
-                    ("stdin", T::OptStr),
-                    ("stdin_bytes", T::OptU64),
-                    ("stdin_sha256", T::OptStr),
-                    ("private", T::Bool),
-                    ("archiver", T::Bool),
-                ],
-                &mut e,
-            );
-            if c.get_bool("private") == Some(true) && !c.get("stdin").is_some_and(Value::is_null) {
-                e.push(format!("stages[{i}].commands[{j}]: a private write's text"));
-            }
+            command(&format!("stages[{i}].commands[{j}]"), c, &mut e);
         }
     }
+    // What `--only open` would run (open question 38): a stage's commands.
+    for (j, c) in v.arr_at(&["open"]).iter().enumerate() {
+        command(&format!("open[{j}]"), c, &mut e);
+    }
     e
+}
+
+/// One command of a stage's, or of `open`'s.
+fn command(at: &str, c: &Value, e: &mut Vec<String>) {
+    fields(
+        at,
+        c,
+        &[
+            ("kind", T::Str),
+            ("argv", T::Arr),
+            ("env", T::Arr),
+            ("why", T::OptStr),
+            ("path", T::OptStr),
+            ("dev", T::OptStr),
+            ("stdin", T::OptStr),
+            ("stdin_bytes", T::OptU64),
+            ("stdin_sha256", T::OptStr),
+            ("private", T::Bool),
+            ("archiver", T::Bool),
+        ],
+        e,
+    );
+    if c.get_bool("private") == Some(true) && !c.get("stdin").is_some_and(Value::is_null) {
+        e.push(format!("{at}: a private write's text"));
+    }
 }
 
 /// Every corpus plan.json: as kept, its text the plan.txt's, its schema,

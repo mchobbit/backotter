@@ -389,7 +389,8 @@ mod tests {
         assert_eq!(companion_of("mmcblk0boot0", &disks), Some("mmcblk0"));
         assert_eq!(companion_of("sdaboot0", &disks), None);
         // virtio: the serial is in /sys/block/vdb/serial and udev's
-        // ID_SERIAL, not device/serial or ID_SERIAL_SHORT.
+        // ID_SERIAL, not device/serial or ID_SERIAL_SHORT.  BlockDev takes
+        // the first (holt-json.md open question 43).
         t.disk("vdb", "254:16", &[0u8; 4096], 512)
             .file("/sys/block/vdb/serial", "BKO-STICK\n")
             .file("/run/udev/data/b254:16", "E:ID_SERIAL=BKO-STICK2\n");
@@ -397,7 +398,7 @@ mod tests {
             .into_iter()
             .find(|b| b.name == "vdb")
             .unwrap();
-        assert_eq!(b.serial, None);
+        assert_eq!(b.serial.as_deref(), Some("BKO-STICK"));
         assert_eq!(linux_serials(&s, &b), ["BKO-STICK", "BKO-STICK2"]);
     }
 

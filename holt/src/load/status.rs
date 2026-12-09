@@ -903,7 +903,17 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
                 .unwrap_or(Stage::Close),
         );
     }
-    let all_done = ok && next.is_none();
+    // After a reboot the marks are gone and close's row reads done
+    // (nothing is open), so `next` is null though the copy may not have
+    // finished: while a target this session has no record of holds an
+    // earlier restore open could take (`target::resumable`, as Go on's
+    // opening reads it) and no boot mark says this session's boot ran,
+    // it isn't all done (holt-json.md open question 41).  `next` stays as
+    // the rows give it; text mode has no `all_done`.
+    let earlier_restore = pairs.iter().any(|(d, t)| {
+        !recorded.contains(&t.b.name.as_str()) && target::resumable(layout, d, t).is_ok()
+    });
+    let all_done = ok && next.is_none() && !(earlier_restore && !booted);
     let marks = Obj::new()
         .set("partitioned", recorded.clone())
         .set("restore_started", started)
@@ -1954,25 +1964,7 @@ mod tests {
     /// unlocked with a key file the restore brings back: load makes it a
     /// temporary key.
     fn luks_keyfile() -> String {
-        sample::bios_mbr()
-            .replacen(
-                r#""content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
-                r#""content": {"type": "crypto_LUKS", "usage": "crypto", "uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "version": "2"}, "x": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
-                1,
-            )
-            .replace(
-                r#""dm_devices": []"#,
-                r#""dm_devices": [
-                  {"name": "dm-1", "kind": "dm", "size_bytes": 14178844672, "slaves": ["vda3"], "holders": [],
-                   "content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []},
-                   "dm": {"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2"}}]"#,
-            )
-            .replace(r#""devices": ["vda3"]"#, r#""devices": ["dm-1"]"#)
-            .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "dm-1""#)
-            .replace(
-                r#""crypttab": null"#,
-                r#""crypttab": [{"name": "cryptroot", "device": "UUID=a3a3a3a3-0000-4000-8000-000000000003", "key_file": "/etc/keys/root.key", "options": ["luks"], "resolves_to": "vda3"}]"#,
-            )
+        sample::luks_keyfile()
     }
 
     /// The containers whose only key is load's temporary one, and whether
@@ -2319,6 +2311,18 @@ mod tests {
             v.at(&["resume"]).unwrap().compact(),
             r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
         );
+        // Close's row reads done (nothing is open), so `next` is null as
+        // before; but the marks are gone and the disk holds an earlier
+        // restore open could take: not all done (open question 41).
+        assert_eq!(v.get("next"), Some(&Value::Null));
+        assert_eq!(v.get_bool("all_done"), Some(false));
+        // A boot mark (this session's boot ran) ends it.
+        t.file(&boot_marker(), "");
+        assert_eq!(doc_of(&l, &a, &s).1.get_bool("all_done"), Some(true));
+        std::fs::remove_file(t.p(&boot_marker())).unwrap();
+        // Text mode has no `all_done`; its rows and next are as they were.
+        let (_, text, _) = crate::load::run(&opts_j(&[&base[..], &["--only", "status"]].concat()), &l, &s);
+        assert!(text.starts_with("# bko-holt load status") && !text.contains("all_done"), "{text}");
         // Without the dump's serial, or the target's, the disk can't be
         // told from the source's own (a VM's virtio disk, a bridge that
         // hides it): no Go on, and open refuses it.
@@ -2329,6 +2333,8 @@ mod tests {
             let v = doc_of(&lay, &a, &s).1;
             assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false));
             assert_eq!(v.bool_at(&["targets", "0", "resumable"]), Some(false));
+            // Nothing open could take: all done as status sees it.
+            assert_eq!(v.get_bool("all_done"), Some(true));
             assert!(
                 strs(&v, &["resume", "why"])[0].contains("can't be told from the source machine's own disk"),
                 "{:?}",

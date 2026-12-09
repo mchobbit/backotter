@@ -895,6 +895,30 @@ pub mod sample {
         )
     }
 
+    /// `bios_mbr` with / in a LUKS2 container (cryptroot, its key file in
+    /// crypttab): assemble opens it, and so does the open stage.
+    pub fn luks_keyfile() -> String {
+        bios_mbr()
+            .replacen(
+                r#""content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
+                r#""content": {"type": "crypto_LUKS", "usage": "crypto", "uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "version": "2"}, "x": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
+                1,
+            )
+            .replace(
+                r#""dm_devices": []"#,
+                r#""dm_devices": [
+                  {"name": "dm-1", "kind": "dm", "size_bytes": 14178844672, "slaves": ["vda3"], "holders": [],
+                   "content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []},
+                   "dm": {"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2"}}]"#,
+            )
+            .replace(r#""devices": ["vda3"]"#, r#""devices": ["dm-1"]"#)
+            .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "dm-1""#)
+            .replace(
+                r#""crypttab": null"#,
+                r#""crypttab": [{"name": "cryptroot", "device": "UUID=a3a3a3a3-0000-4000-8000-000000000003", "key_file": "/etc/keys/root.key", "options": ["luks"], "resolves_to": "vda3"}]"#,
+            )
+    }
+
     /// A minimal dump: Debian 13, one BIOS + MBR disk with /boot, swap and /.
     pub fn bios_mbr() -> String {
         r#"{

@@ -1145,6 +1145,11 @@ pub fn plan_doc(
                 .build()
         })
         .collect();
+    // What `--only open` would run (load/open.rs, J14; open question 38):
+    // from the same layout, mapping and keys as assemble's, for Go on's
+    // Commands screen.  Outside `plan_sha256`, which is the writing
+    // stages' (J20); empty when there is nothing to open.
+    let open: Vec<Value> = p.built.open.iter().map(cmd_json).collect();
     let mut args = vec!["load".to_string()];
     args.extend(opts.argv.iter().cloned());
     let doc = header("bko-holt-plan")
@@ -1170,6 +1175,7 @@ pub fn plan_doc(
         .set("problems", p.problems.to_json())
         .set("notes", p.notes.to_json())
         .set("stages", stages)
+        .set("open", open)
         .set("text", text)
         .build();
     line(&doc)
@@ -1828,6 +1834,7 @@ mod tests {
                 "problems",
                 "notes",
                 "stages",
+                "open",
                 "text"
             ]
         );
@@ -2381,6 +2388,45 @@ mod tests {
                 .unwrap_err()
                 .contains("is for --json runs")
         );
+    }
+
+    /// `open` (open question 38): what `--only open` would run, a stage's
+    /// commands, listed beside the stages and outside `plan_sha256`: the
+    /// hash is the same with them as without.  Empty with nothing to open.
+    #[test]
+    fn open_is_listed_not_hashed() {
+        let t = rescue("json-plan-open");
+        let s = sys_of(&t);
+        let l = sample::luks_keyfile();
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
+        let (_, v, _) = plan(&l, &a, &s);
+        let open = v.arr_at(&["open"]);
+        // The container read back, then opened with load's temporary key.
+        assert_eq!(open.len(), 2, "{}", v.get("open").unwrap().compact());
+        assert_eq!(open[0].get_str("kind"), Some("check"));
+        assert_eq!(open[0].get_str("dev"), Some("/dev/vdb3"));
+        let argv: Vec<&str> = open[1].arr_at(&["argv"]).iter().filter_map(Value::as_str).collect();
+        assert!(
+            argv[0] == "sh" && argv[2].contains("|| cryptsetup open --key-file="),
+            "{argv:?}"
+        );
+        // As `--only open` plans them.
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts(&["--map", "vda=vdb", "--repo", "/srv/r", "--only", "open"]);
+        let p = super::super::plan::check(&lay, &o, &s);
+        let want: Vec<Value> = p.built.stage(crate::load::Stage::Open).iter().map(cmd_json).collect();
+        assert_eq!(v.get("open").unwrap().compact(), Value::Arr(want).compact());
+        // Not hashed: the same hash with open's commands gone.
+        let o = opts(&a);
+        let mut p = super::super::plan::check(&lay, &o, &s);
+        let with = plan_sha256(&p.built, &p.mapping, &p.system, &s);
+        assert_eq!(v.get_str("plan_sha256"), Some(with.as_str()));
+        assert!(!p.built.open.is_empty());
+        p.built.open.clear();
+        assert_eq!(plan_sha256(&p.built, &p.mapping, &p.system, &s), with);
+        // Nothing to open: an empty list.
+        let (_, v, _) = plan(&sample::bios_mbr(), &a, &s);
+        assert_eq!(v.get("open").unwrap().compact(), "[]");
     }
 
     /// The erase gate (J19) under --json: the source's own disk as found

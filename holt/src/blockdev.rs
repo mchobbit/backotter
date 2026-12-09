@@ -219,8 +219,19 @@ fn read_dev(sys: &Sys, sysfs: &str, name: &str, kind: Kind, parent: Option<&str>
         discard_max_bytes: sys.read_u64(&format!("{queue}/discard_max_bytes")),
         model: if whole { attr("model") } else { None },
         vendor: if whole { attr("vendor") } else { None },
+        // A whole disk's serial: its driver's (device/serial: SCSI, SATA,
+        // NVMe), else udev's ID_SERIAL_SHORT, else the block device's own
+        // (/sys/block/NAME/serial: virtio-blk, which has no device/serial;
+        // holt-json.md open question 43).  Trimmed; empty is none.
         serial: if whole {
-            attr("serial").or_else(|| udev.get("ID_SERIAL_SHORT").map(str::to_string))
+            attr("serial")
+                .or_else(|| {
+                    udev.get("ID_SERIAL_SHORT")
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| sys.read_trim(&format!("{sysfs}/serial")))
         } else {
             None
         },
@@ -426,6 +437,38 @@ mod tests {
         assert_eq!(dm.dm_uuid.as_deref(), Some("LVM-abc"));
         assert_eq!(dm.slaves, vec!["vda2"]);
         assert_eq!(dm.sysfs(), "/sys/block/dm-0");
+    }
+
+    /// Open question 43: a virtio-blk disk's serial is in the block
+    /// device's own `serial` (no device/serial, no udev record); a disk
+    /// with none, or an empty one, has none; a partition never has one.
+    #[test]
+    fn a_virtio_disks_own_serial() {
+        let t = Tree::new("blockdev-virtio-serial");
+        let img = vec![0u8; 1 << 20];
+        t.disk("vda", "254:0", &img, 512)
+            .partition("vda", "vda1", "254:1", 1, 2048, 1024, &img)
+            .file("/sys/block/vda/serial", "  BKO-SRC-1 \n")
+            .disk("vdb", "254:16", &img, 512)
+            .disk("vdc", "254:32", &img, 512)
+            .file("/sys/block/vdc/serial", "\n")
+            .disk("sda", "8:0", &img, 512)
+            .file("/sys/block/sda/device/serial", "DRIVER-SN\n")
+            .file("/sys/block/sda/serial", "OWN-SN\n")
+            .file("/run/udev/data/b8:0", "E:ID_SERIAL_SHORT=UDEV-SN\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let devs = scan(&s);
+        let serial = |n: &str| {
+            devs.iter()
+                .find(|d| d.name == n)
+                .and_then(|d| d.serial.clone())
+        };
+        assert_eq!(serial("vda").as_deref(), Some("BKO-SRC-1"));
+        assert_eq!(serial("vda1"), None);
+        assert_eq!(serial("vdb"), None);
+        assert_eq!(serial("vdc"), None);
+        // The driver's comes first.
+        assert_eq!(serial("sda").as_deref(), Some("DRIVER-SN"));
     }
 
     #[test]

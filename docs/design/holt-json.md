@@ -691,6 +691,11 @@ same checks as `plan::check`, in one document.
    ]},
    {"name": "assemble", "commands": []}
  ],
+ "open": [
+   {"kind": "check", "argv": [], "env": [], "why": "…", "dev": "/dev/nvme0n1p3"},
+   {"kind": "run", "argv": ["sh", "-c", "[ -e /dev/mapper/cryptroot ] || cryptsetup open … || exit; …"],
+    "env": [["LC_ALL", "C"]], "why": "LUKS on /dev/nvme0n1p3: opened as cryptroot, nothing made (…)"}
+ ],
  "text": "# bko-holt load plan for /run/bko-rescue/layout.json\n…"}
 ```
 
@@ -827,6 +832,13 @@ Field by field:
   `archiver`: true on each command that runs the archiver, directly or
   inside a script.  The argv is the `--json` run's (`--json-progress` in
   the archiver's).
+- `open` (open question 38, built 2026-12-09): what `--only open` would run
+  (the open stage, J14), commands of the same shape as a stage's, from the
+  same layout, mapping and keys as assemble's (`Built.open`): each
+  container's read-back (`check`), then its guarded opening.  Listed for
+  Go on's Commands screen; not hashed (`plan_sha256` is the writing
+  stages'), so no recorded hash changed with it.  Empty when nothing would
+  be opened (no container, pool or array that assemble makes).
 - `text` (J18): what text mode's `bko-holt load` prints for these same
   arguments without `--json`, byte for byte, so Commands (`c`) shows what
   an administrator's plan would print, without a second run.  So it has
@@ -865,7 +877,13 @@ names resolve): `status::rows`, structured.
 - `state`: `done`, `partly`, `not_done`, `nothing`, `unknown` (the words
   of `State::word`, snake case).  `why` as text mode prints it.
 - `next`: the stage text mode names after `next:`, or null with
-  `all_done` true ("nothing; every stage is done").
+  `all_done` true ("nothing; every stage is done").  Except after a
+  reboot (open question 41, built 2026-12-09): close's row then reads done
+  (nothing is open) and `next` is null, though the copy may not have
+  finished, so `all_done` is false while a target this session has no
+  record of is `resumable` (J14: it holds an earlier restore open could
+  take) and there is no boot mark.  `next` stays as the rows give it, and
+  text mode is unchanged (it has no `all_done`).
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -2065,6 +2083,20 @@ from the `zpool get -p` dump already runs ("What RT10m built").
 dump activated it (read-only, let go at the end); absent otherwise.  Whoever
 makes the backup activates it then too, to copy its bytes to
 `raw_volume.image`.  load doesn't read it.
+
+### A virtio disk's `serial` (open question 43, built 2026-12-09)
+
+A whole disk's `serial` is its driver's (`device/serial`: SCSI, SATA,
+NVMe), else udev's `ID_SERIAL_SHORT`, else the block device's own
+`/sys/block/NAME/serial` (virtio-blk, which has neither), trimmed, an
+empty one none (blockdev.rs).  Partitions have none.  So a VM's disk
+given a serial (QEMU's `serial=`, vm-run's `--disk-serials`, Proxmox's)
+has one in the dump, the plan's `disks`/`candidates` and status, and J14
+can tell it from the source's own: Go on after a reboot is offered on
+it.  Dumps of guests that have serials (aeon, truenas25-mirror) gain them
+once.  The partition record and `plan_sha256` still name a target by
+`device/serial` alone (`kernel_identity`), as before.  Redaction is by
+key (`serial`), so the new source is pseudonymised as the others are.
 
 ### Schema
 
@@ -5571,7 +5603,8 @@ every plan, so every golden plan was blessed again for that one flag.
   `open_stage` (stick-config.md's `holt_features`), holt_schema.py's
   `resume.stages`.
 - **Defaults chosen here:** open's commands aren't in the text plan, the
-  plan document or `plan_sha256` (open question 38); a target is
+  plan document or `plan_sha256` (open question 38; since its build,
+  2026-12-09, the plan document lists them as `open`); a target is
   taken only by `resumable`, never the source's own disk, so the
   commonest bare-metal case (the machine's own disk, rebooted) gets Start
   again alone (open question 39); Go on after a reboot never runs
@@ -5638,7 +5671,8 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
   none).  Open question 39 covers this case too.  So Go on after a
   reboot needs disks with a serial or WWID that bko-holt reads.
   Bare-metal SATA, SAS and NVMe disks have them; QEMU's virtio disks
-  don't, since bko-holt reads no virtio serial (open question 43).
+  didn't, since bko-holt read no virtio serial (open question 43; since
+  its build, 2026-12-09, it reads `/sys/block/NAME/serial`).
 - **An md or LUKS node there already must be on the members** (open.rs
   `on_members`).  Open skipped an opening when the layout's node was
   there, without asking what it was.  An old disk's array that udev
@@ -6451,7 +6485,9 @@ Built 2026-12-07 (RT10N_FIX).
 38. **Open's commands in the plan** (from RT10o's build, 2026-12-07;
     answered: approved 2026-12-09 by the user, the recommendation: open's commands
     listed in the plan document, an `open` stage list, and on the Commands
-    screen for Go on, not in `plan_sha256`; not built yet).  `--only open`'s commands are in no plan: not the text plan,
+    screen for Go on, not in `plan_sha256`; holt side built 2026-12-09: the
+    plan document's `open`, outside the hash; bko-rescue's Commands screen
+    listing it isn't built yet).  `--only open`'s commands are in no plan: not the text plan,
     the plan document or `plan_sha256`.  So the Commands screen doesn't
     show what Go on's open runs, and `--expect-plan` doesn't cover them
     (they come from the same layout and arguments as assemble's, which it
@@ -6492,7 +6528,8 @@ Built 2026-12-07 (RT10N_FIX).
 41. **`all_done` after a reboot** (from RT10o's build, 2026-12-07;
     answered: approved 2026-12-09 by the user, the recommendation: under `--json`,
     `all_done` false while an unrecorded target is resumable and there is no
-    boot mark, text mode unchanged; not built yet).  After any reboot, status's close row reads done (nothing is
+    boot mark, text mode unchanged; built 2026-12-09: status.rs, the
+    `bko-holt-status` document's `next`).  After any reboot, status's close row reads done (nothing is
     open), so `next` is null and `all_done` true, though the marks are
     gone and the copy may not have finished.  `resume.stages` don't use
     it, and bko-rescue's Try again doesn't take it as Done while a target
@@ -6524,7 +6561,11 @@ Built 2026-12-07 (RT10N_FIX).
 43. **No virtio disk's serial** (from RT10o's review, 2026-12-07; answered:
     approved 2026-12-09 by the user, the recommendation: read
     `/sys/block/NAME/serial` for a whole disk when the others give none,
-    and `HT_RESUME`'s guests get serials; not built yet).
+    and `HT_RESUME`'s guests get serials; built 2026-12-09: blockdev.rs,
+    "A virtio disk's `serial`"; ht1.sh's `HT_RESUME` gives the source's
+    and the rescuer's disks distinct serials and expects Go on after the
+    reboot; its HoltTest1 round, and aeon's and truenas25-mirror's
+    references, wait for the next HoltTest1 run).
     bko-holt's disks get their serial from `device/serial` and udev's
     `ID_SERIAL_SHORT`.  A virtio-blk disk has its serial in
     `/sys/block/NAME/serial` (udev's `ID_SERIAL`), which only disksel.rs

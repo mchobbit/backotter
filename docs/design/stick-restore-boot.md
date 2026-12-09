@@ -375,7 +375,7 @@ stick-stacks.md) restores through the same screens, with these additions.
 The stick-stacks.md "S5 built" section has the details.
 
 - **The list** marks a backup made from a degraded array or pool
-  "degraded source: NAME" and a PARTIAL one "PARTIAL: N file(s) missing".
+  "degraded source: NAME" and a PARTIAL one "PARTIAL: N path(s) not backed up whole".
 - **A degraded source** is restored whole when the PC has a disk for each
   missing member.  Each such disk is asked for in the disk menu ("missing
   when the backup was made"), and its partitions are copied from a member's.

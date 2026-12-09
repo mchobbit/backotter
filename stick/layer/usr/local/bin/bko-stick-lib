@@ -24,7 +24,7 @@
 # Every function here only reads the internal disks, and mounts them read-only.
 
 INTERNAL=() EXTERNALS=() ROOTS=()
-STICK= CONFIG_DEV= OWN_MNT=no BOUND=no
+STICK= CONFIG_DEV= OWN_MNT=no BOUND=no BOUND_DIRS=()
 SRC_OPEN=no OPEN_STARTED=no SRC_ROOT= SRC_DOC= STACK_WHAT=
 [[ -n ${KEYS+x} ]] || KEYS=()      # the caller's key files, if it set any
 LIB=$(readlink -f "${BASH_SOURCE[0]}")
@@ -69,13 +69,16 @@ save_rustic_log() {     # save_rustic_log NAME
 # (Over a tree bko-holt source open mounted, $SRC/run may be a tmpfs of its
 # own under the bind, holding ESPs: umount --recursive takes the bind on top
 # and what is mounted on it, not the tmpfs beneath.  BOUND says whether the
-# binds are there, for a caller that must not run it twice.)
+# binds are there, for a caller that must not run it twice.)  Only the binds
+# chroot_dump made (BOUND_DIRS), last first: a bind that failed leaves what
+# is under it alone (the opener's tmpfs at $SRC/run).
 unbind() {
-    local b
-    for b in run sys proc dev; do
+    local i b
+    for ((i = ${#BOUND_DIRS[@]} - 1; i >= 0; i--)); do
+        b=${BOUND_DIRS[$i]}
         findmnt -rn "$SRC/$b" >/dev/null && umount --recursive "$SRC/$b" 2>&1 | tee -a "$LOG"
     done
-    BOUND=no
+    BOUND_DIRS=() BOUND=no
 }
 
 # live_medium: the partition the live medium came from (the stick's partition
@@ -499,6 +502,7 @@ chroot_dump() {     # chroot_dump OUTPUT
     BOUND=yes
     for b in dev proc sys run; do
         mount --rbind --make-rslave "/$b" "$SRC/$b" || { unbind; return 1; }
+        BOUND_DIRS+=("$b")
     done
     err=$RUN/dump.err
     say "\$ chroot $SRC $BIN/bko-holt dump ${args[*]} > $1"
@@ -547,7 +551,8 @@ stacked_disks() {
 
 # source_doc FILE PART: a part of bko-holt source's document FILE
 # (holt-json.md, bko-holt-source), a line each, its fields by tabs:
-#   refused    CODE DEV TEXT              the first refusal
+#   refused    CODE DEV TEXT              the first refusal; - for an empty
+#                                         field (bash's read merges two tabs)
 #   root       DEV-OR-DATASET KIND UUID   UUID: a btrfs root's, else empty
 #   degraded   TAG TEXT                   TAG the snapshot's: degraded:NAME
 #   extra      TARGET DEV KIND            D9's: nothing mounts them, backed up
@@ -568,7 +573,7 @@ def tag(name):
     return "degraded:" + (re.sub(r"[^A-Za-z0-9._:+-]", "_", n) or "_")
 if part == "refused":
     for r in d.get("refused") or []:
-        print("\t".join(one(x) for x in (r.get("code"), r.get("dev") or "", r.get("text"))))
+        print("\t".join(one(x) or "-" for x in (r.get("code"), r.get("dev"), r.get("text"))))
         break
 elif part == "root":
     r = d.get("root") or {}
@@ -615,9 +620,16 @@ elif part == "problems":
 
 # source_refusal CODE DEV TEXT: bko-holt source open's refusal, in v1's words
 # where v1 had them (refuse_dirty, refuse_unmounted, find_roots's), with
-# bko-holt's own words after.
+# bko-holt's own words after.  DEV empty or -: the refusal names no device.
 source_refusal() {
-    local code=$1 dev=${2:-the internal disks} text=$3
+    local code=$1 dev=$2 text=$3
+    [[ $text != - ]] || text=
+    if [[ -z $dev || $dev == - ]]; then
+        dev="the internal disks"
+        # holt's own words name what nothing mounts: they stand alone.
+        [[ $code != uncovered || -z $text ]] ||
+            { echo "${text%% (--allow-uncovered*}; $THIS backs up only what the installed system mounts"; return; }
+    fi
     case $code in
         log_replay) echo "$dev wasn't shut down cleanly (its journal or log needs replaying); boot the installed system and shut it down properly first ($text)" ;;
         luks_machine_only) echo "$dev opens only with this machine's own key (TPM2, FIDO2 or clevis): no passphrase opens it.  Add a passphrase or a recovery key on the installed system first, then run $THIS again ($text)" ;;
@@ -687,6 +699,8 @@ open_source() {
         [[ $rc -ne 0 ]] || break
         [[ $rc -eq 1 && -s $SRC_DOC ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
         IFS=$'\t' read -r code dev text < <(source_doc "$SRC_DOC" refused)
+        [[ $dev != - ]] || dev=
+        [[ $text != - ]] || text=
         # Another open's state file: not ours to close.
         [[ $code != already_open ]] || OPEN_STARTED=no
         problems=$(source_doc "$SRC_DOC" problems | tr '\n' ';')

@@ -344,7 +344,7 @@ for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
 
 # snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"; a backup of a degraded
 # array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
-# a PARTIAL one (partial:N) "PARTIAL: N file(s) missing".
+# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole".
 snap_text() {
     local t= p
     [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
@@ -352,7 +352,7 @@ snap_text() {
         case $p in
             excluded:*) t+="${t:+, }left out: ${p#excluded:}" ;;
             degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
-            partial:*) t+="${t:+, }PARTIAL: ${p#partial:} file(s) missing" ;;
+            partial:*) t+="${t:+, }PARTIAL: ${p#partial:} path(s) not backed up whole" ;;
         esac
     done
     [[ -z $t ]] || echo " ($t)"
@@ -426,6 +426,24 @@ key_old() {
     die "three passphrases were typed for $1, and none opens its kept LUKS2 header; nothing was changed"
 }
 
+# key_given WORDS HEADER NAMES: every --key-file given for one of NAMES
+# (load's names for a kept-header volume) opens the kept header HEADER, or
+# the run stops before anything is changed.
+key_given() {
+    local k n f=0
+    [[ $2 != - && -s $2 ]] || die "$1: its kept LUKS2 header isn't in ${HDRS:-RAM}; nothing was changed"
+    command -v cryptsetup >/dev/null || die "this stick has no cryptsetup, which checks the key given for $1 against its kept header; nothing was changed"
+    for k in ${KEYS[@]+"${KEYS[@]}"}; do
+        for n in $3; do
+            [[ ${k%%=*} == "$n" ]] || continue
+            f=$((f + 1))
+            key_test "${k#*=}" "$2" ||
+                die "$1: the key given with --key-file $n=... doesn't open its kept LUKS2 header (the passphrase it had when the backup was made); nothing was changed"
+        done
+    done
+    [[ $f -gt 0 ]] || die "$1: bko-holt load says its key is given, but no --key-file names it ($3); nothing was changed"
+}
+
 # key_new GROUP WORDS KIND MIN MAX: KEYFILE, the passphrase a volume made
 # anew gets (LUKS1, LUKS2 without a kept header, a ZFS encryption root):
 # the first --passphrase-file of MIN to MAX bytes, else typed twice; Enter
@@ -496,8 +514,16 @@ ask_keys() {
         words=$group
         [[ $holds == - ]] || words+=" (it holds ${holds//,/, })"
         if [[ $given == yes ]]; then
-            say "$words: its key is given (--key-file)"
-            KEYSAID+=("$words: the key given with --key-file.")
+            # A kept header opens only with the passphrase it had: a given
+            # key is checked against it before ERASE, as a typed one is.
+            if [[ $unlock == old_passphrase ]]; then
+                key_given "$words" "$hdr" "$names"
+                say "$words: its key is given (--key-file), and opens its kept LUKS2 header"
+                KEYSAID+=("$words: its kept LUKS2 header, opened with the key given with --key-file (checked).")
+            else
+                say "$words: its key is given (--key-file)"
+                KEYSAID+=("$words: the key given with --key-file.")
+            fi
             continue
         fi
         case $unlock in
@@ -532,6 +558,10 @@ token_words() {
         systemd-pkcs11) how="systemd-cryptenroll --pkcs11-token-uri=auto" ;;
         systemd-recovery) how="systemd-cryptenroll --recovery-key" ;;
         clevis*) how="clevis luks bind" ;;
+        luks1-keyslots:*)
+            echo "$1: made anew (LUKS1 keeps no header), with only the passphrase given for it: its ${2#luks1-keyslots:} other keyslot(s) (another passphrase, a key file, a clevis binding) are gone: add them again on the restored system (cryptsetup luksAddKey, clevis luks bind)."
+            return 0
+            ;;
         *) how="the tool that made it" ;;
     esac
     if [[ $3 == yes ]]; then
@@ -582,7 +612,7 @@ finish() {
         PASS)
             say "RESULT: PASS"
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
-            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N file(s) couldn't be read when it was made, and aren't on the disks."
+            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
             for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
@@ -636,6 +666,13 @@ if [[ -n $PW ]]; then
     fst=$(findmnt -no FSTYPE -T "$PW")
     [[ $fst == tmpfs || $fst == ramfs ]] || die "--password-file must be in RAM (tmpfs), never on a disk: $PW is on ${fst:-?}"
 fi
+# Keys and passphrases as the password: in RAM, never on a disk.
+for k in ${KEYS[@]+"${KEYS[@]}"} ${PPF[@]+"${PPF[@]}"}; do
+    f=${k#*=}
+    [[ -s $f ]] || die "--key-file or --passphrase-file $f is empty or missing"
+    fst=$(findmnt -no FSTYPE -T "$f")
+    [[ $fst == tmpfs || $fst == ramfs ]] || die "--key-file and --passphrase-file must be in RAM (tmpfs), never on a disk: $f is on ${fst:-?}"
+done
 
 # ---- 1. The stick, and its backups ------------------------------------------------
 
@@ -894,7 +931,7 @@ step "what the backup needs"
 for t in ${SNAP_TAGS//,/ }; do
     [[ $t =~ ^partial:([0-9]+)$ ]] && PARTIAL_N=${BASH_REMATCH[1]}
 done
-[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N file(s) couldn't be read when it was made (a failing disk?); they aren't in it."
+[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without their metadata."
 # The opener's document (bko-stick-backup puts it in the snapshot): the
 # arrays' and pools' full member lists, for a degraded source.
 if [[ $SNAP_PATH == / ]]; then
@@ -1121,7 +1158,7 @@ STEP="waiting for confirmation"
     for p in "${EXCLUDED[@]}"; do
         echo "This backup left out the contents of $p: it comes back as an empty folder."
     done
-    [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N file(s) couldn't be read when it was made; they don't come back."
+    [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made; they don't come back as they were."
     for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
     [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
     [[ $BUILT_DEGRADED == no ]] || echo "It is restored DEGRADED, from the members the backup has: add disks to it later."

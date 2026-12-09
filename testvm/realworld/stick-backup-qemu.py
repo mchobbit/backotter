@@ -2914,11 +2914,15 @@ def q35(a: argparse.Namespace, res: Results) -> None:
 
 def q36(a: argparse.Namespace, res: Results) -> None:
     """Q36: D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with their second disk left
-    out: PASS with the warning, the degraded:NAME tag, the disks unchanged."""
-    for g, words in (("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded"),
-                     ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)")):
-        facts, out = stack_run(a, res, "Q36", g, drop=(1,))
-        who = f"{g}-drop1"
+    out, then with their first (the one fstab's /boot/efi is on): PASS with the warning, the
+    degraded:NAME tag, the disks unchanged."""
+    for g, words, drop in (
+            ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (1,)),
+            ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (1,)),
+            ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (0,)),
+            ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (0,))):
+        facts, out = stack_run(a, res, "Q36", g, drop=drop)
+        who = f"{g}-drop{drop[0]}"
         res.check("Q36", re.search(words, out) is not None, f"{who}: the warning before the backup ({words!r})")
         res.check("Q36", "backed up from a DEGRADED array or pool" in out, f"{who}: the warning again after the result")
         res.check("Q36", any(t.startswith("degraded:") for t in facts.get("tags") or []), f"{who}: tagged degraded:NAME")
@@ -3010,7 +3014,7 @@ def q37(a: argparse.Namespace, res: Results) -> None:
         res.check(case, facts.get("absent") is True, f"{g}: {path} isn't in the snapshot")
         # S5: the restore marks it PARTIAL, in its list and on its confirm screen (a dry run).
         rc, rout = vm.restore_tool(case, "--password-file /run/sbk-pw --dry-run")
-        res.check(case, rc == 0 and re.search(r"^The newest backup: .*PARTIAL: \d+ file\(s\) missing", rout, re.M) is not None
+        res.check(case, rc == 0 and re.search(r"^The newest backup: .*PARTIAL: \d+ path\(s\) not backed up whole", rout, re.M) is not None
                   and "This backup is PARTIAL:" in rout and "Dry run: nothing was written." in rout,
                   f"{g}: a restore's dry run marks the backup PARTIAL (the newest backup's line, the confirm screen), exit {rc}")
         save_repo(vm, g)
@@ -3092,7 +3096,8 @@ def q38(a: argparse.Namespace, res: Results) -> None:
                     "offset=1048576", ext, "200M"], check=True, capture_output=True)
     ext_before = spike().sha256(ext)
     stack_run(a, res, case, lg, gdir=luks, label=f"{lg}-uncovered", expect="REFUSED",
-              refusal=r"isn't mounted by the installed system, so it wouldn't be backed up",
+              refusal=r"the installed system doesn't mount /dev/.*?, so it wouldn't be backed up; "
+                      r"bko-stick-backup backs up only what the installed system mounts",
               extra=[bkos(9, ext, "raw")])
     res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
     JANITOR.done((case,), "q38-*.raw")
@@ -3395,6 +3400,14 @@ def q41(a: argparse.Namespace, res: Results) -> None:
         rt_restore(a, res, case, g, drop=(1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
                    want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED"),
                    booted=checks(part, True, f"{g} degraded"))
+        # Disk 0 left out, the one fstab's /boot/efi is on: restored whole, the added
+        # disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
+        # boots with /boot/efi mounted.
+        facts, _ = rt_backup(a, res, case, g, drop=(0,))
+        if facts.get("id"):
+            rt_restore(a, res, case, g, drop=(0,), pre="1\n",
+                       want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                       booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"))
         JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd")
 
 

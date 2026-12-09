@@ -10,6 +10,7 @@ python3."""
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -125,12 +126,17 @@ class Doc(LibBase):
         self.assertEqual(self.part(d, "refused"), ["log_replay\t/dev/vda2\tdirty log"])
         self.assertEqual(self.part(d, "problems"), ["md /dev/md/0: busy"])
 
+    def test_refusal_without_a_dev_keeps_its_text(self):
+        # bash's read merges the tabs around an empty field: - stands in.
+        d = doc(ok=False, refused=[{"code": "two_roots", "dev": None, "text": "want one, found 2: a, b"}])
+        self.assertEqual(self.part(d, "refused"), ["two_roots\t-\twant one, found 2: a, b"])
+
 
 @unittest.skipUnless(BASH, "needs bash")
 class Words(LibBase):
 
     def say(self, code, dev, text):
-        r = self.run_bash(f"source_refusal {code} {dev} '{text}'")
+        r = self.run_bash(f"source_refusal {shlex.quote(code)} {shlex.quote(dev)} {shlex.quote(text)}")
         return r.stdout.split("REASON=")[0].strip()
 
     def test_v1_words(self):
@@ -142,6 +148,14 @@ class Words(LibBase):
         self.assertIn("opens only with this machine's own key", self.say("luks_machine_only", "/dev/vda3", "x"))
         self.assertIn("won't start without forcing it", self.say("needs_force", "/dev/md127", "x"))
         self.assertIn("refused (zfs_failed): boom", self.say("zfs_failed", "rpool", "boom"))
+
+    def test_no_dev(self):
+        self.assertEqual(self.say("uncovered", "-", "the installed system doesn't mount /dev/vdb1, so it wouldn't be "
+                                                   "backed up (--allow-uncovered lists it instead)"),
+                         "the installed system doesn't mount /dev/vdb1, so it wouldn't be backed up; "
+                         "bko-stick-backup backs up only what the installed system mounts")
+        self.assertEqual(self.say("no_root", "", "none here"), "no installed system on the internal disks (none here)")
+        self.assertIn("the internal disks wasn't shut down cleanly", self.say("log_replay", "-", "x"))
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -187,6 +201,63 @@ class Unreadable(LibBase):
         self.assertEqual(lines, ["/srv/big.bin\tleft out: Input/output error (os error 5)",
                                  "/var/lib/x y\tleft out: Input/output error",
                                  "/etc/odd\tsaved without its metadata: getxattr failed"])
+
+    def test_other_forms_and_colons_in_paths(self):
+        src = self.t / "src"
+        (src / "srv").mkdir(parents=True)
+        (src / "srv" / "a: b").write_text("x")
+        log = self.t / "backup.log"
+        log.write_text(textwrap.dedent(f"""\
+            2026-12-09T10:00:01 [WARN] - error: archival {src}/srv/a: b: Input/output error (os error 5)
+            2026-12-09T10:00:02 [WARN] - {src}/home is not a directory, saved without its metadata
+            2026-12-09T10:00:03 [WARN] - error: scan {src}/gone: x: No such file or directory
+            """))
+        fn = function(SCRIPT.read_text(), "unreadable_list")
+        r = self.run_bash(fn + f"unreadable_list {log}")
+        lines = r.stdout.split("REASON=")[0].strip().split("\n")
+        self.assertEqual(lines, ["/srv/a: b\tleft out: Input/output error (os error 5)",
+                                 "/home\tsaved without its metadata: not a directory",
+                                 "/gone\tleft out: x: No such file or directory"])
+
+    def words(self, partial, left):
+        fn = function(SCRIPT.read_text(), "partial_words")
+        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left}; partial_words")
+        return r.stdout.split("REASON=")[0].strip()
+
+    def test_partial_words(self):
+        self.assertEqual(self.words(2, 2), "2 path(s) couldn't be read whole, and are NOT in the backup")
+        self.assertEqual(self.words(1, 0), "1 path(s) couldn't be read whole: they are in the backup WITHOUT "
+                                           "their metadata (owner, mode, times, attributes)")
+        self.assertEqual(self.words(3, 1), "3 path(s) couldn't be read whole: 1 are NOT in the backup, "
+                                           "2 are in it WITHOUT their metadata")
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Binds(LibBase):
+
+    def test_a_failed_bind_leaves_the_openers_tmpfs(self):
+        # mount fails on sys; findmnt says everything is mounted (the
+        # opener's tmpfs is at $SRC/run): only dev and proc come off.
+        calls = self.t / "mounts"
+        exe(self.t / "bin" / "mount", f'#!/bin/bash\necho "mount $*" >>{calls}\n[[ $3 != /sys ]]\n')
+        exe(self.t / "bin" / "umount", f'#!/bin/bash\necho "umount $*" >>{calls}\n')
+        exe(self.t / "bin" / "findmnt", "#!/bin/bash\nexit 0\n")
+        r = self.run_bash('INTERNAL=(vda); DUMP_EXTRA=(); chroot_dump {}/out; echo "rc=$? BOUND=$BOUND"'.format(self.t))
+        self.assertIn("rc=1 BOUND=no", r.stdout, r.stdout + r.stderr)
+        um = [x for x in calls.read_text().splitlines() if x.startswith("umount")]
+        self.assertEqual(um, [f"umount --recursive {self.t}/src/proc", f"umount --recursive {self.t}/src/dev"])
+
+    def test_unbind_after_a_dump_takes_all_four(self):
+        calls = self.t / "mounts"
+        exe(self.t / "bin" / "mount", f'#!/bin/bash\necho "mount $*" >>{calls}\n')
+        exe(self.t / "bin" / "umount", f'#!/bin/bash\necho "umount $*" >>{calls}\n')
+        exe(self.t / "bin" / "findmnt", "#!/bin/bash\nexit 0\n")
+        exe(self.t / "bin" / "chroot", "#!/bin/bash\necho '{}'\n")
+        exe(self.t / "bin" / "env", '#!/bin/bash\nwhile [[ $1 == -i || $1 == *=* ]]; do shift; done\nexec "$@"\n')
+        r = self.run_bash('INTERNAL=(vda); DUMP_EXTRA=(); chroot_dump {}/out; echo "rc=$? BOUND=$BOUND"'.format(self.t))
+        self.assertIn("rc=0 BOUND=no", r.stdout, r.stdout + r.stderr)
+        um = [x.split("/src/")[1] for x in calls.read_text().splitlines() if x.startswith("umount")]
+        self.assertEqual(um, ["run", "sys", "proc", "dev"])
 
 
 FAKE_HOLT = r'''#!/usr/bin/env python3
@@ -294,6 +365,12 @@ class Open(LibBase):
         self.assertIn("REASON=/dev/vda2 wasn't shut down cleanly (its journal or log needs replaying); "
                       "boot the installed system and shut it down properly first", r.stdout)
 
+    def test_refusal_without_a_dev(self):
+        self.scenario(refuse={"code": "two_roots", "dev": None, "text": "want one installed system, found 2: a, b"})
+        r = self.open_it("")
+        self.assertIn("REASON=more than one installed system (want one installed system, found 2: a, b); "
+                      "bko-stick-backup handles one", r.stdout)
+
     def test_close_after_open(self):
         self.scenario(need={})
         r = self.run_bash('INTERNAL=(vda); release_src() { :; }; open_source; close_source && echo "CLOSED $SRC_OPEN"')
@@ -324,6 +401,27 @@ class Script(unittest.TestCase):
         self.assertLess(t.index('tag --add "partial:$PARTIAL"'), t.index('tag --remove bko-unchecked "$SNAP_ID"'))
         # Plain disks: a backup's exit 3 still stops the run, as v1's must did.
         self.assertIn('if [[ $STACKED == no ]]; then\n    must "${bk[@]}"', t)
+
+    def test_each_retag_looked_up_by_the_first_id(self):
+        # rustic's tag --add and --remove can't go in one call, and every
+        # rewrite keeps the first ID as "original": a PARTIAL run's second
+        # lookup must ask for the backup's own ID, not the first retag's.
+        t = SCRIPT.read_text()
+        self.assertIn("FIRST_ID=$SNAP_ID\nif [[ $PARTIAL -gt 0 ]]", t)
+        self.assertEqual(t.count('renamed "$WORK/snapshots-after.json" "$FIRST_ID"'), 2)
+        self.assertNotIn('renamed "$WORK/snapshots-after.json" "$SNAP_ID"', t)
+        a, b, c = "a" * 64, "b" * 64, "c" * 64
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "snaps.json"
+            # A tagged partial (B, original A), then B untagged (C, original A):
+            # A and B are forgotten.
+            p.write_text(json.dumps([{"id": c, "time": "2026-12-09T10:00:00Z", "tree": "t", "original": a}]))
+            r = subprocess.run(["python3", str(BIN / "bko-store"), "renamed", str(p), a],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.stdout.strip(), c, r.stderr)
+            r = subprocess.run(["python3", str(BIN / "bko-store"), "renamed", str(p), b],
+                               capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.stdout.strip(), c, "B's own ID finds nothing: the bug the first ID avoids")
 
     def test_close_on_every_exit_path(self):
         t = SCRIPT.read_text()

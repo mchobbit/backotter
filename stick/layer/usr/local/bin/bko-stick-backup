@@ -95,7 +95,7 @@ STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
 REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
 GIB=1073741824
 EXCL=() PREV=() CAND_DONE=no
-KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0   # stick-stacks.md: the opener's run
+KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0   # stick-stacks.md: the opener's run
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
 usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
@@ -225,31 +225,64 @@ old_is_moved() {
 # unreadable_list LOG: what rustic-bko's backup log (rlog's, debug) says it
 # couldn't read, "PATH<tab>WHY" a line, PATH in the installed system (from
 # /), each once: entries it left out ("error: scan|archival PATH: ...", the
-# archiver's) and those saved without their metadata (the source's
-# "PATH: ..., saved without its metadata").  stick-stacks D2's PARTIAL.
+# archiver's; WHY "left out: ...") and those saved without their metadata
+# (the source's "PATH: ..., saved without its metadata" and "PATH is not a
+# directory, saved without its metadata"; WHY "saved without its metadata:
+# ...": they are in the backup).  A path holding ": " is split where what is
+# before it exists, else at the first.  stick-stacks D2's PARTIAL.
 unreadable_list() {
     python3 -c '
-import re, sys
+import os, re, sys
 src = sys.argv[2].rstrip("/")
-left = re.compile(r"\[WARN\] - error: (?:scan|archival) (.*?): (.*)$")
-meta = re.compile(r"\[WARN\] - (/.*?): (.*), saved without its metadata$")
+left = re.compile(r"\[WARN\] - error: (?:scan|archival) (.*)$")
+meta = re.compile(r"\[WARN\] - (/.*), saved without its metadata$")
+notdir = re.compile(r"\[WARN\] - (/.*) is not a directory, saved without its metadata$")
+def split(rest):
+    cuts = [m.start() for m in re.finditer(": ", rest)]
+    if not cuts:
+        return None
+    for c in reversed(cuts):
+        if os.path.lexists(rest[:c]):
+            return rest[:c], rest[c + 2:]
+    return rest[:cuts[0]], rest[cuts[0] + 2:]
 seen = set()
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     line = line.rstrip("\n")
     m = left.search(line)
     if m:
-        path, why = m.group(1), "left out: " + m.group(2)
+        pw = split(m.group(1))
+        if not pw:
+            continue
+        path, why = pw[0], "left out: " + pw[1]
+    elif notdir.search(line):
+        path, why = notdir.search(line).group(1), "saved without its metadata: not a directory"
     else:
         m = meta.search(line)
-        if not m:
+        pw = split(m.group(1)) if m else None
+        if not pw:
             continue
-        path, why = m.group(1), "saved without its metadata: " + m.group(2)
+        path, why = pw[0], "saved without its metadata: " + pw[1]
     if path == src or path.startswith(src + "/"):
         path = path[len(src):] or "/"
     if path in seen:
         continue
     seen.add(path)
     print("%s\t%s" % (path, " ".join(why.split())))' "$1" "$SRC"
+}
+
+# partial_words: what a PARTIAL backup lacks, in words: of the $PARTIAL
+# paths not read whole, those left out aren't in it; the rest are, without
+# their metadata (unreadable_list).
+partial_words() {
+    local meta=$((PARTIAL - LEFT_OUT)) w
+    w="$PARTIAL path(s) couldn't be read whole"
+    if [[ $meta -eq 0 ]]; then
+        echo "$w, and are NOT in the backup"
+    elif [[ $LEFT_OUT -eq 0 ]]; then
+        echo "$w: they are in the backup WITHOUT their metadata (owner, mode, times, attributes)"
+    else
+        echo "$w: $LEFT_OUT are NOT in the backup, $meta are in it WITHOUT their metadata"
+    fi
 }
 
 # Paths in the installed system, one a line, as they really are inside $SRC:
@@ -447,7 +480,7 @@ finish() {
             echo "repository: ${MDIR:-none}/repo"
             [[ -z $SNAP_ID ]] || echo "snapshot: $SNAP_ID$([[ $SNAP_CHECKED == yes ]] || echo ", tagged bko-unchecked")"
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
-            [[ $PARTIAL -eq 0 ]] || echo "unreadable, not backed up: $PARTIAL (unreadable.txt)"
+            [[ $PARTIAL -eq 0 ]] || echo "not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT)) without their metadata (unreadable.txt)"
             for tg in "${DEGRADED[@]}"; do echo "$tg"; done
         } >"$LOGDIR/RESULT"
     fi
@@ -459,7 +492,7 @@ finish() {
             ;;
         PARTIAL)
             # D2: the backup is kept, and checked; what it lacks is listed.
-            say "RESULT: PARTIAL: $PARTIAL file(s) couldn't be read, and are NOT in the backup:"
+            say "RESULT: PARTIAL: $(partial_words):"
             unr=$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt
             head -n 20 "$WORK/unreadable.txt" | while IFS=$'\t' read -r path why; do say "  $path: $why"; done
             n=$(wc -l <"$WORK/unreadable.txt")
@@ -514,7 +547,7 @@ finish() {
             ;;
         PARTIAL)
             # No --poweroff: the list above is to be read.
-            echo "Done, but $PARTIAL file(s) couldn't be read and are NOT in the backup (listed above and in the log).  The rest is checked."
+            echo "Done, but $(partial_words) (listed above and in the log).  The rest is checked."
             exit 3
             ;;
         DRY) exit 0 ;;
@@ -1257,7 +1290,9 @@ else
         say "rustic-bko couldn't read everything (exit 3): $(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without their metadata; the backup goes on, and ends PARTIAL"
         cat "$WORK/unreadable.txt" >>"$LOG"
         PARTIAL=$(wc -l <"$WORK/unreadable.txt")
-        [[ $PARTIAL -gt 0 ]] || PARTIAL=1
+        LEFT_OUT=$(grep -c $'\tleft out: ' "$WORK/unreadable.txt")
+        # Exit 3 with nothing the list knows: one path, said as left out.
+        [[ $PARTIAL -gt 0 ]] || PARTIAL=1 LEFT_OUT=1
     elif [[ $rc -ne 0 ]]; then
         die "$STEP: this failed: ${bk[*]}"
     fi
@@ -1298,6 +1333,10 @@ else
     say "this stick's bko-holt has no snapshot-layout: the byte compare only"
 fi
 
+# A tag change saves the snapshot anew, and every later copy keeps the first
+# ID as its "original" (rustic's tag --add and --remove can't go in one call):
+# each lookup is by the ID the backup saved.
+FIRST_ID=$SNAP_ID
 if [[ $PARTIAL -gt 0 ]]; then
     # What couldn't be read is said in the snapshot's tags, before it counts
     # as checked: the restore's menu shows it.
@@ -1305,7 +1344,7 @@ if [[ $PARTIAL -gt 0 ]]; then
     must "${RUSTIC[@]}" $(rlog tag-partial) tag --add "partial:$PARTIAL" "$SNAP_ID"
     save_rustic_log tag-partial
     "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-after.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the tag"
-    new_id=$("$STOREPY" renamed "$WORK/snapshots-after.json" "$SNAP_ID") && [[ $new_id =~ ^[0-9a-f]{64}$ ]] ||
+    new_id=$("$STOREPY" renamed "$WORK/snapshots-after.json" "$FIRST_ID") && [[ $new_id =~ ^[0-9a-f]{64}$ ]] ||
         die "can't find snapshot $SNAP_ID after it was tagged partial:$PARTIAL"
     say "tagged partial:$PARTIAL: snapshot $SNAP_ID is now $new_id"
     SNAP_ID=$new_id
@@ -1315,7 +1354,7 @@ step "marking the backup checked"
 must "${RUSTIC[@]}" $(rlog tag) tag --remove bko-unchecked "$SNAP_ID"
 save_rustic_log tag
 "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-after.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the tag"
-new_id=$("$STOREPY" renamed "$WORK/snapshots-after.json" "$SNAP_ID") && [[ $new_id =~ ^[0-9a-f]{64}$ ]] ||
+new_id=$("$STOREPY" renamed "$WORK/snapshots-after.json" "$FIRST_ID") && [[ $new_id =~ ^[0-9a-f]{64}$ ]] ||
     die "can't find snapshot $SNAP_ID after its tag was removed"
 say "checked: snapshot $SNAP_ID is now $new_id, with no bko-unchecked tag"
 SNAP_ID=$new_id SNAP_CHECKED=yes
@@ -1349,7 +1388,7 @@ fi
         echo "They hold $STACK_WHAT, opened read-only for the backup."
         for tg in "${DEGRADED[@]}"; do echo "The last backup was made from a DEGRADED array or pool ($tg)."; done
         [[ $PARTIAL -eq 0 ]] ||
-            echo "The last backup is PARTIAL: $PARTIAL file(s) couldn't be read and are NOT in it (logs/$STAMP/unreadable.txt)."
+            echo "The last backup is PARTIAL: $(partial_words) (logs/$STAMP/unreadable.txt)."
     fi
     echo
     echo "repo/ is a rustic repository, encrypted with the password typed when it was"

@@ -182,10 +182,44 @@ class Clone:
 
     def finish(self, notes):
         for old, p in self.parts.items():
+            p.pop("_bko_fstab", None)
             was = p.pop("_bko_was", None)
             if was and p["name"] not in self.assigned:
                 notes.append(f"{p['name']} (a copy of {old}'s place) is left blank: {old} holds {was}, which "
                              f"nothing missing from the backup is known to have had there")
+
+
+def fstab_uuid(spec):
+    """The UUID an fstab spec names (UUID=X, /dev/disk/by-uuid/X), or None."""
+    m = re.fullmatch(r'(?:UUID=|/dev/disk/by-uuid/)"?([^"]+)"?', str(spec or ""))
+    return m.group(1) if m else None
+
+
+def fstab_ids(d, clones, notes):
+    """A vfat or swap fstab line whose UUID no filesystem of the layout has (it
+    was on a disk missing from the backup: the ESP fstab mounts at /boot/efi,
+    on a RAID's first disk) names an added disk's filesystem of that type, the
+    first not named yet: the restored system finds it where its fstab says."""
+    have = set()
+    for k, p in devices(d).values():
+        u = ((p if p is not None else k).get("content") or {}).get("uuid")
+        if u:
+            have.add(str(u).lower())
+    for e in storage(d).get("fstab") or []:
+        t, u = e.get("type"), fstab_uuid(e.get("spec"))
+        if t not in ("vfat", "swap") or not u or u.lower() in have:
+            continue
+        for c in clones.values():
+            p = next((p for p in c.parts.values() if not p.get("_bko_fstab")
+                      and ((p.get("content") or {}).get("type") == t)), None)
+            if p is None:
+                continue
+            p["content"]["uuid"] = u
+            p["_bko_fstab"] = True
+            have.add(u.lower())
+            notes.append(f"{p['name']} gets the {t} UUID {u} that fstab names for {e.get('file')}: it was on "
+                         f"the disk missing when the backup was made")
+            break
 
 
 def md_missing(md):
@@ -400,6 +434,7 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
 
     if not found:
         return 3
+    fstab_ids(d, clones, notes)
     for c in clones.values():
         c.finish(notes)
         storage(healed).setdefault("disks", []).append(c.disk)
@@ -469,6 +504,21 @@ def tokens(plan_path, layout_path):
                 if key not in seen:
                     seen.add(key)
                     print("\t".join(one(x) for x in (name, kind, "yes")))
+    # LUKS1 has no kept header (D4): it is made anew with one passphrase, and
+    # whatever else opened it (a second passphrase, a key file, a clevis
+    # binding through luksmeta) is gone: said, with how many there were.
+    kept = {h.get("device") for h in kept_headers(d)}
+    for dev, (k, part) in sorted(devices(d).items(), key=lambda x: str(x[0])):
+        c = ((part if part is not None else k) or {}).get("content") or {}
+        if c.get("type") != "crypto_LUKS" or str(c.get("version")) != "1" or dev in kept:
+            continue
+        try:
+            n = int(c.get("keyslots_active") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 1:
+            name = crypt_names.get(dev) or dev
+            print("\t".join(one(x) for x in (name, "luks1-keyslots:%d" % (n - 1), "no")))
     return 0
 
 

@@ -84,7 +84,12 @@ is mounted; after toram-pulled-checks.sh the repository disk is plugged in (QMP
 blockdev-add and device_add, a USB disk, serial BKOREPO), and
 linux/toram-repo-checks.sh checks that bko-holt stick reads the copy
 (config_from ram_copy) with that machine, that nothing of the config partition
-is mounted, and that the backup restores from that disk with no stick.
+is mounted, and that the backup restores from that disk with no stick; then it
+puts a restore log and a bug report to wait for the stick in
+/run/backotter/pending, as bko-rescue leaves them.  Last, the stick is plugged
+in again (QMP device_add, replug_stick) and linux/replug-checks.sh checks that
+bko-rescue --save-pending writes them to the config partition and empties
+pending/ (rescue-ram.md, L2).
 
 --swap-disk (Linux) attaches a 64 MiB virtio disk (serial BKOSWAP) whose GPT
 partition 1 is a Linux swap partition, and linux/swapdisk-checks.sh checks that
@@ -647,6 +652,20 @@ def qmp(sock: str, command: str, arguments: dict | None = None, timeout: float =
         return r["return"]
 
 
+def replug_stick(sock: str, tmp: str) -> str:
+    """The stick plugged in again after its device_del (--repo-disk; rescue-ram.md, L2): its
+    drive, if QEMU kept it, else its overlay in TMP (usb_sticks' stick.qcow2) opened again as
+    node stick2; a USB disk on usb.0 with the device id stickdev2.  The drive's name."""
+    names = {b.get("device") for b in qmp(sock, "query-block")}
+    drive = "stick"
+    if drive not in names:
+        drive = "stick2"
+        qmp(sock, "blockdev-add", {"driver": "qcow2", "node-name": drive,
+                                   "file": {"driver": "file", "filename": os.path.join(tmp, "stick.qcow2")}})
+    qmp(sock, "device_add", {"driver": "usb-storage", "id": "stickdev2", "bus": "usb.0", "drive": drive})
+    return drive
+
+
 def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
                        other: str | None = None, patches: list[tuple[int, bytes]] = ()) -> list[str]:
     """arm64's QEMU: the virt machine with the host's GIC and CPU, AAVMF in flash (its code
@@ -852,6 +871,13 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     raise EOFError(f"can't plug the repository disk in: {e}") from e
                 print(f"{mode}: the repository disk plugged in (QMP device_add repodev)")
                 type_script(repo_vars(named_script(platform, "toram-repo-checks.sh"), repo_sha) + DONE_LINE)
+                # Plug the stick in again (rescue-ram.md, L2): the files waiting for it go to it.
+                try:
+                    drive = replug_stick(sock, tmp)
+                except (OSError, RuntimeError, ValueError) as e:
+                    raise EOFError(f"can't plug the stick in again: {e}") from e
+                print(f"{mode}: the stick plugged in again (QMP device_add stickdev2, drive {drive})")
+                type_script(repo_vars(named_script(platform, "replug-checks.sh")) + DONE_LINE)
             results = re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n",
                                  log_contents(log_path))
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
@@ -1053,6 +1079,11 @@ def main() -> int:
         ap.error("--toram and --low-memory are for the Linux image as one USB stick")
     if args.repo_disk and not args.toram:
         ap.error("--repo-disk goes with --toram")
+    if args.repo_disk and args.arch != host_arch():
+        # repo_setup runs the image's own rustic-bko here to make the backup
+        # (docs/design/rescue-ram.md, L4).
+        ap.error(f"--repo-disk makes its backup with the image's own rustic-bko, on this host: "
+                 f"an {args.arch} image needs an {args.arch} host, and this one is {host_arch()}")
     if args.swap_disk and args.platform != "linux":
         ap.error("--swap-disk is for the Linux image")
     ok = run(args.img, args.platform, args.mode, args.media,

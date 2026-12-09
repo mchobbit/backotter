@@ -1,0 +1,10 @@
+# Typed after toram-repo-checks.sh when boot-test.py --toram --repo-disk has
+# plugged the stick in again (QMP device_add stickdev2), with a restore log and
+# a bug report waiting for it in /run/backotter/pending (toram-repo-checks.sh's
+# pending-seeded; docs/design/rescue-ram.md, L2): the stick is back, with the
+# FAT serial the copy made at boot records; bko-rescue --save-pending writes
+# each file to its own path on the BACKOTTER partition, unmounts it, and only
+# then empties pending/; nothing of the partition stays mounted.
+check stick-back 'i=0; while ! test -e /dev/disk/by-label/BACKOTTER && test $i -lt 30; do sleep 1; i=$((i + 1)); done; p=$(readlink -f /dev/disk/by-label/BACKOTTER); s=$(blkid -p -o value -s UUID "$p" 2>/dev/null); w=$(python3 -c "import json; print(json.load(open(\"/run/backotter/config/source.json\"))[\"fat_serial\"])"); echo "${p:-no partition} after $i s, serial ${s:-none}, source.json says $w"; test -b "$p" && test "$s" = "$w"'
+check save-pending 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; o=$(bko-rescue --save-pending 2>&1); r=$?; echo "exit $r: $o"; test $r = 0 && test "$(echo "$o" | grep -c "^saved backotter/")" = 2'
+check pending-on-stick 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; p=$(readlink -f /dev/disk/by-label/BACKOTTER); m=$(mktemp -d); mount -t vfat -o ro "$p" "$m" || { rmdir "$m"; exit 1; }; a=$(cat "$m/backotter/reports/bko-report-20261209-000000.txt" 2>/dev/null); b=$(cat "$m/backotter/machines/@REPO_ID@/restore-logs/20261209T000000Z.log.gz" 2>/dev/null); t=$(find "$m/backotter" -name ".*.tmp*" | wc -l); umount "$m"; rmdir "$m"; n=$(find /run/backotter/pending -type f 2>/dev/null | wc -l); v=$(findmnt -rn -S "$p" -o TARGET | tr "\n" " "); echo "report: ${a:-missing}; log: ${b:-missing}; $t temporary files; $n files pending; $p mounted at: ${v:-nothing}"; test "$a" = "BKO-L2 report" && test "$b" = "BKO-L2 log" && test "$t" = 0 && test "$n" = 0 && test -z "$v"'

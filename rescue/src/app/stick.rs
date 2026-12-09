@@ -189,6 +189,11 @@ pub struct Stick {
     /// from gone (`config_from` `ram_copy`, docs/design/rescue-ram.md, R5b):
     /// nothing can be saved to the stick (R5c).
     pub from_ram_copy: bool,
+    /// Partition N's FAT serial and labels, read off `dev` when bko-rescue
+    /// read this document (Linux, from the stick): before it writes there,
+    /// `dev` must still have them (docs/design/rescue-ram.md, L4).  None:
+    /// not read, nothing to check.
+    pub fat_id: Option<super::pending::FatId>,
     pub machines: Vec<Machine>,
 }
 
@@ -264,7 +269,7 @@ pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
         }
     }
     let from_ram_copy = v.get_str("config_from") == Some("ram_copy");
-    Ok(Stick { state, why: opt_str(config, "why"), dev: opt_str(config, "dev"), from_ram_copy, machines })
+    Ok(Stick { state, why: opt_str(config, "why"), dev: opt_str(config, "dev"), from_ram_copy, fat_id: None, machines })
 }
 
 #[cfg(test)]

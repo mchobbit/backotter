@@ -13,7 +13,8 @@
 # --plan-only).
 #
 # On Linux any disk besides the internal disk, the drive and the stick is a
-# bystander: logged (name, size, model, serial), never a target of load
+# bystander (a made-up block device such as the stick's zram0 is no disk:
+# real_disk): logged (name, size, model, serial), never a target of load
 # (--only-disk), and outside every step here, which acts on the internal
 # disk's own stack alone.  That needs a bko-holt whose load has --only-disk;
 # with an older one, and on FreeBSD (D3, below), the three-disk guard.
@@ -206,6 +207,21 @@ fi
 # When the stick is the drive, the filters and the plan's checks below name
 # that one disk twice, which changes nothing.
 bystanders=
+# real_disk NAME: whether the kernel's disk NAME (sda) has hardware behind it,
+# /sys/block/NAME/device, as bko-stick-lib's real_disk.  lsblk calls some
+# made-up block devices TYPE disk too: the stick's own swap, zram0
+# (docs/design/rescue-ram.md), ram* (brd), nbd*, ublk.  None is a bystander,
+# nor one of the unexpected disks below: zram0 was logged as one (2026-12-07).
+real_disk() { [[ -e /sys/block/$1/device ]]; }
+# other_disks: the disks here, with hardware behind them, besides the
+# internal disk, the drive and the stick.
+other_disks() {
+    local o
+    for o in $(lsblk -dnro NAME,TYPE | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }'); do
+        real_disk "$o" && echo "$o"
+    done
+    return 0
+}
 # Linux: bystanders need a bko-holt whose load has --only-disk (0.2.6 from
 # 2026-12-05 on); with an older one staged, the three-disk guard as before.
 ONLY_DISK=no
@@ -220,7 +236,8 @@ if [[ -n $FREEBSD ]]; then
     others=${others//$'\n'/ }
     [[ -z $others ]] || die "unexpected disks here: $others"
 elif [[ $ONLY_DISK == no ]]; then
-    others=$(lsblk -dnro NAME,TYPE,TRAN | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }')
+    others=$(other_disks)
+    others=${others//$'\n'/ }
     [[ -z $others ]] || die "unexpected disks here: $others (this bko-holt has no load --only-disk; unplug them, or stage a newer bko-holt)"
 else
     # Linux: any other disk (a second USB stick, a card reader) is a
@@ -228,7 +245,7 @@ else
     # target nor written, and every step below is scoped to $disk.  One with
     # the internal disk's serial is no bystander (internal_disk refuses two
     # by lsblk; this catches one that only sysfs names so).
-    bystanders=$(lsblk -dnro NAME,TYPE | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }')
+    bystanders=$(other_disks)
     for o in $bystanders; do
         serial=$(lsblk -dno SERIAL "/dev/$o" | tr -d ' ')
         [[ -n $serial ]] || serial=$(cat "/sys/block/$o/serial" "/sys/block/$o/device/serial" 2>/dev/null | tr -d ' \n')

@@ -1,10 +1,18 @@
 [Unit]
 Description=BackOtter remote access by the SSH keys on the stick, if it has any
 After=local-fs.target network.target
+# The consoles (and so bko-rescue) start only once the copy of the stick's
+# settings in RAM is made (docs/design/rescue-ram.md, L3).
+# ttyAMA0: the arm64 image's serial console (make-img.sh).
+Before=getty@tty1.service serial-getty@ttyS0.service serial-getty@ttyAMA0.service
 ConditionPathIsMountPoint=/cdrom
 
 [Service]
 Type=oneshot
+# A oneshot's start has no time limit by default, and the consoles wait for
+# it (Before= above): a stick that hangs the mount or the copy fails the unit
+# after this, and the consoles start without the copy.
+TimeoutStartSec=180
 RemainAfterExit=yes
 ExecStart=/usr/lib/backotter/key-access
 

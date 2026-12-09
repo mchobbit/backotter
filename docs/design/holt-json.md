@@ -1034,7 +1034,11 @@ reads boot sectors only, the *Check* settled at RT10k).
   their `.sha256` into `/run/backotter/config/` (`stick.rs`'s
   `RAM_COPY`, root only), each within the limit below, with
   `source.json` (format `backotter-config-copy`: `partuuid`,
-  `fat_serial`, `label`, `image_id`, `copied`, `complete`, `bytes`).
+  `fat_serial`, `label`, `image_id`, `copied`, `complete`, `bytes`,
+  and `left_out`: the folders of `backotter/machines/` it didn't copy,
+  `[{name, why}]`, `why` `not_install_id` or `over_limit` (past the
+  first 64 install IDs by name), at most 100 of them, each name cut to
+  64 characters; rescue-ram.md, L4).
   The stick is read whenever it is there: `config_from` `stick`.  When
   the stick this system was started from isn't there (none where /cdrom
   or `live-media=` says, or, found by `live_media`, a partition there
@@ -1045,7 +1049,13 @@ reads boot sectors only, the *Check* settled at RT10k).
   source.json must match, with the serial and label, or the copy is
   `damaged`), `copied` (UTC, null when not one) and `complete` (false:
   the copy left files out for this computer's memory, with the note
-  `ram_copy_incomplete`); `boot_disk` and `config.dev` are null (there
+  `ram_copy_incomplete`; a source.json whose `complete` is missing or
+  isn't a boolean counts as false); the folders in `left_out` give the
+  notes the stick itself would, with the same words
+  (`machines_not_install_ids` by the count of `not_install_id`, and
+  `machines_over_limit` by the install IDs copied plus the count of
+  `over_limit`; an entry with another `why` counts for nothing, and no
+  name is used); `boot_disk` and `config.dev` are null (there
   is nothing to write to), and the first note, `config_from_ram_copy`,
   says why the stick wasn't read.  The copy is taken only from a
   directory of this user's that no one else may write, and no file in

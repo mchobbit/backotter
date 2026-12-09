@@ -161,9 +161,27 @@ def parse_redact(text):
 
 def holt_outcome(steps, logs, diff, raw_tsv=None, info=None):
     """gate:holt from holt-test.sh's steps.tsv, its logs and plans/diff.json.  PASS when
-    cargo-test, invariants and redact-dumps pass and golden-plans is PASS or DIFF (R23);
-    an invariant violation fails."""
+    msrv, cargo-test, invariants and redact-dumps pass and golden-plans is PASS or DIFF
+    (R23); an invariant violation fails.  msrv: the library and binaries build on the
+    MSRV toolchain (info.txt's msrv_toolchain, holt/Cargo.toml's rust-version); a FAIL
+    is "holt no longer builds on its declared rust-version"."""
     needs, fails, extra = {}, [], {}
+    info = info or {}
+    ms = steps.get("msrv")
+    rv = info.get("rust_version") or "?"
+    if ms is None or ms["rc"] == "skip":
+        needs["msrv"] = "FAIL"
+        fails.append("msrv: " + (f"skipped: {ms['note']}" if ms is not None and ms["note"] else "didn't run"))
+    elif ms["rc"] == 0:
+        needs["msrv"] = "PASS"
+    else:
+        needs["msrv"] = "FAIL"
+        mc = parse_cargo(logs.get("msrv.log", ""))
+        fails.append(f"msrv: holt no longer builds on its rust-version {rv} "
+                     f"({info.get('msrv_rustc') or info.get('msrv_toolchain') or 'the MSRV toolchain'}): " +
+                     (mc["errors"][0] if mc["errors"] else f"exit {ms['rc']}"))
+    if info.get("msrv_toolchain") or info.get("toolchain"):
+        extra["toolchains"] = {k: info[k] for k in ("toolchain", "msrv_toolchain", "rust_version") if info.get(k)}
     st = steps.get("cargo-test")
     c = parse_cargo(logs.get("cargo-test.log", ""))
     extra["cargo"] = {k: c[k] for k in ("results", "passed", "failed", "ignored", "filtered")}
@@ -248,7 +266,7 @@ def holt_outcome(steps, logs, diff, raw_tsv=None, info=None):
             (["unproven golden plans (no raw check_plan, or no plan): " + ", ".join(odd)] if odd else [])
         note = "; ".join(bits)
     peak = None
-    if info and str(info.get("ram_peak_kib", "")).isdigit():
+    if str(info.get("ram_peak_kib", "")).isdigit():
         peak = int(info["ram_peak_kib"])
     return Outcome(needs, fails, extra, note=cut(note, 1000) if note else None, ram_peak_kib=peak)
 

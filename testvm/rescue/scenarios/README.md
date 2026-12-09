@@ -95,7 +95,7 @@ session).
 | `stick-reformatted` | another FAT serial: `damaged`, exit 1 |
 | `stick-layouts` | lovelace's system.json carrying holt/tests/corpus/debian13-stack's dump as its `layout`, babbage's none, hopper's a wrong checksum: `03-copy` writes lovelace's layout (the corpus dump, byte for byte), `04-copy-no-layout` `no_layout`, `05-copy-checksum-bad` `machine_not_ok`, `06-copy-no-machine` `no_such_machine` (each exit 1) |
 | `stick-left-out` | each row's `layout` (holt-json.md's open question 18): lovelace's present (the corpus dump), babbage's left out for the stick's room (`stick_full`, 20 MiB with it), hopper's too big for any stick (`system_too_big`, 70 MiB), turing's none; `03-copy-stick-full`, `04-copy-too-big` and `05-copy-none` are each one's `no_layout` (exit 1) |
-| `stick-invalid` | hand-written, wrong on purpose (`invalid`): a missing config with machines, a recovery verdict `ok` with a problem, two rows `this_computer`, a machine named `../../etc`, a layout `present` with a code, a `system_too_big` whose size isn't over 64 MiB |
+| `stick-invalid` | hand-written, wrong on purpose (`invalid`): a missing config with machines, a recovery verdict `ok` with a problem, two rows `this_computer`, a machine named `../../etc`, a layout `present` with a code, a `system_too_big` whose size isn't over 64 MiB, a copy made at boot that left files out without its note |
 
 `luks-headers` is recorded by `../record-luks.py` from a real bko-holt and
 a real rustic-bko (holt-json.md's open question 12): a repository whose two

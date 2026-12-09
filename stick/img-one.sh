@@ -64,6 +64,10 @@
 # the image in TMPDIR (docs/design/ro-boot.md, "Two sticks"), which must fit in
 # what BKO_BOOT_RAM has left of BKO_BOOT_RAM_GIB when TMPDIR is that directory
 # (img-lanes.sh's D holds it), else the mode fails.
+# Linux's uefi-toram and uefi-toram-repo boot the "run from RAM" entry and
+# pull the stick out (docs/design/rescue-ram.md, L5); uefi-toram-repo's
+# repository disk, a 256 MiB ext4 file made from the image's own rustic-bko,
+# is in TMPDIR too, for the length of the mode.
 #
 # Provenance (docs/design/img-speed.md §3, C7): the inputs' digests are taken
 # when the build starts (img_inputs.py digest; for FreeBSD once its builder is
@@ -89,7 +93,7 @@
 # build's own lock); BKO_IMG_RETAIN=0 skips it.
 set -u
 # The boot modes each image is tested in (img_inputs.py's tests digest reads these two lines).
-MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick"
+MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo"
 MODES_other="bios uefi"
 REFRESH=""
 if [[ ${1:-} == --refresh-from ]]; then REFRESH=${2:-}; shift 2 || exit 2; fi

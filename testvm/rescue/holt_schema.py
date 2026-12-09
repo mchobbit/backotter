@@ -482,6 +482,16 @@ def check_document(v, where):
             if src == "ram_copy" and (v["config"]["dev"] is not None or v["boot_disk"] is not None):
                 errs.append("%s: read from the copy made at boot, yet dev %s, boot_disk %s" % (
                     where, json.dumps(v["config"]["dev"]), json.dumps(v["boot_disk"])))
+            # Read from the copy: its note first, and ram_copy_incomplete exactly
+            # when the copy isn't complete (a source.json whose complete is missing
+            # or not true counts as not: rescue-ram.md, L4).
+            if src == "ram_copy" and v.get("ram_copy") is not None:
+                codes = [n["code"] for n in v["notes"]]
+                if codes[:1] != ["config_from_ram_copy"]:
+                    errs.append("%s: read from the copy made at boot, yet notes %s" % (where, json.dumps(codes)))
+                if (v["ram_copy"]["complete"] is not True) != ("ram_copy_incomplete" in codes):
+                    errs.append("%s: ram_copy complete %s, notes %s" % (
+                        where, json.dumps(v["ram_copy"]["complete"]), json.dumps(codes)))
         for i, m in enumerate(v["machines"]):
             if (m["state"] == "ok") != (m["why"] is None) or (m["state"] == "ok" and not m["known_schema"]):
                 errs.append("%s: machines[%d]: state %s, why %s, known_schema %s" % (where, i, m["state"], json.dumps(m["why"]), m["known_schema"]))

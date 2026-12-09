@@ -9,6 +9,7 @@ Linux's xorriso, mksquashfs, cpio, initramfs-tools, mtools, dosfstools and bash 
 runs on the farm hosts, and is skipped elsewhere).  No VM."""
 
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -184,7 +185,15 @@ class RepoDisk(unittest.TestCase):
         self.assertIn(f"backotter/machines/{BT.REPO_ID};", repo)
         after = BT.repo_vars(BT.named_script("linux", "toram-repo-checks.sh"), "ab" * 32)
         self.assertEqual(self.names(after), ["stick-json-ram-copy", "no-config-mount", "repo-disk",
-                                             "restore-without-stick", "repo-unmounted"])
+                                             "restore-without-stick", "repo-unmounted", "pending-seeded",
+                                             "pending-waits"])
+        # L2: the stick plugged in again, the files waiting for it saved there.
+        replug = BT.repo_vars(BT.named_script("linux", "replug-checks.sh"))
+        self.assertEqual(self.names(replug), ["stick-back", "save-pending", "pending-on-stick"])
+        self.assertNotIn("@REPO", replug)
+        self.assertIn(f"backotter/machines/{BT.REPO_ID}/restore-logs/20261209T000000Z.log.gz", replug)
+        self.assertIn(f"$d/machines/{BT.REPO_ID}/restore-logs/20261209T000000Z.log.gz", after)
+        after += replug
         self.assertNotIn("@REPO", after)
         self.assertIn(f"r5d-repo,ok,{BT.REPO_ID},{BT.REPO_URL}", after)
         self.assertIn('test "$s" = ' + "ab" * 32, after)
@@ -205,6 +214,51 @@ class RepoDisk(unittest.TestCase):
                 mock.patch.object(BT, "run", return_value=True) as run:
             self.assertEqual(BT.main(), 0)
         self.assertEqual((run.call_args.kwargs["ram"], run.call_args.kwargs["repo"]), ("toram", True))
+
+    def test_replug_stick(self):
+        # The stick's drive kept by QEMU: plugged in again as it is; else its overlay opened
+        # again as a new node.
+        for kept in (True, False):
+            calls = []
+
+            def qmp(sock, command, arguments=None, timeout=30):
+                calls.append((command, arguments))
+                if command == "query-block":
+                    return [{"device": "stick" if kept else "", "qdev": "x"}, {"device": "", "qdev": "repodev"}]
+                return {}
+            with mock.patch.object(BT, "qmp", qmp):
+                drive = BT.replug_stick("/t/qmp.sock", "/t")
+            self.assertEqual(drive, "stick" if kept else "stick2")
+            add = ("device_add", {"driver": "usb-storage", "id": "stickdev2", "bus": "usb.0", "drive": drive})
+            if kept:
+                self.assertEqual(calls, [("query-block", None), add])
+            else:
+                self.assertEqual(calls, [("query-block", None),
+                                         ("blockdev-add", {"driver": "qcow2", "node-name": "stick2",
+                                                           "file": {"driver": "file",
+                                                                    "filename": "/t/stick.qcow2"}}),
+                                         add])
+
+    def test_main_refuses_another_arch(self):
+        # rescue-ram.md, L4: the backup is made by the image's own rustic-bko on this host,
+        # so an arm64 image's --repo-disk can't run on an amd64 host, nor the other way.
+        for host, arch in (("amd64", "arm64"), ("arm64", "amd64")):
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi", "--toram", "--repo-disk",
+                                                 "--arch", arch]), \
+                    mock.patch.object(BT, "host_arch", return_value=host), \
+                    mock.patch.object(BT, "run") as run, mock.patch("sys.stderr", err), \
+                    self.assertRaises(SystemExit) as e:
+                BT.main()
+            self.assertEqual(e.exception.code, 2)
+            run.assert_not_called()
+            self.assertIn(f"an {arch} image needs an {arch} host, and this one is {host}", err.getvalue())
+        with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi", "--toram", "--repo-disk",
+                                             "--arch", "arm64"]), \
+                mock.patch.object(BT, "host_arch", return_value="arm64"), \
+                mock.patch.object(BT, "run", return_value=True) as run:
+            self.assertEqual(BT.main(), 0)
+        self.assertEqual(run.call_args.args[8], "arm64")   # run(img, platform, mode, media, log, timeout, user, manifest, arch)
 
     def test_the_system_json(self):
         d = json.loads(BT.repo_system_json())

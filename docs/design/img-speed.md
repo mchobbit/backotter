@@ -1500,6 +1500,20 @@ whenever a guest is updated.
   moment can both pass; D holds both. Not yet measured: the round's boot
   time with six Linux modes at width 2 (deal-units.py's 8.5 minutes is the
   four-mode figure), and the real peak with the copies.
+- **Run from RAM in the round (2026-12-09, rescue-ram.md L5).**
+  `MODES_linux` gains `uefi-toram uefi-toram-repo` (8 modes), and ImgTest2's
+  `img:linux` the same two (6). Their check scripts (`toram-checks.sh`,
+  `toram-pulled-checks.sh`, `ramcopy-checks.sh`, `toram-repo-checks.sh`)
+  are Linux `tests` inputs in `img-inputs.tsv` now, and, with
+  `swapdisk-checks.sh`, the `linux` entry's own harness in ImgTest2's
+  spec. img-one.sh is a `base` input of every platform, so the edit makes
+  the next round build all seven again. Neither mode copies the image:
+  `uefi-toram-repo`'s repository disk (a 256 MiB ext4 file, tens of MiB
+  written) and its config-partition copy sit in TMPDIR for the length of
+  the mode, inside the 0.5 GiB the floor already holds for overlays, so
+  `size()` and `reserve_gib` are unchanged; the peak rule measures them
+  from the next round on. `deal-units.py`'s 8.5 minutes is still the
+  six-mode figure (about 2 minutes more each, rescue-ram.md).
 
 ## 10. Speedup 7: proof cells on all six amd64 hosts
 

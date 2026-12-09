@@ -21,8 +21,14 @@
 #   backshot1 preflight           check everything phase1 needs; changes nothing
 #   backshot1 phase1              back up the running system; prints RUN=...
 #   backshot1 list                the backups on the drive, and how each last restored
-#   backshot1 to-stick            reboot the machine into the rescue stick, once,
-#                                 then wait for it and find-rescue
+#   backshot1 to-stick [--no-drive]
+#                                 reboot the machine into the rescue stick, once,
+#                                 then wait for it and find-rescue; --no-drive:
+#                                 the drive is unplugged, so the scripts go over
+#                                 SSH (Linux, UEFI)
+#   backshot1 release-drive       unmount every mount of the drive on the machine
+#                                 (installed system or stick) and say when it is
+#                                 safe to pull; before any "unplug the drive"
 #   backshot1 find-rescue         find the booted rescue stick; prints its address
 #   backshot1 plan NAME [--reformat MOUNT=TYPE]...
 #                                 on the stick: read the backup, plan the restore
@@ -338,6 +344,41 @@ preflight)
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
     ;;
 to-stick)
+    case ${2:-} in
+    '') ;;
+    --no-drive)
+        # The drive is unplugged, so the drive's bs1-to-stick can't run:
+        # this checkout's goes over SSH into a directory of its own on the
+        # machine, with bs1-common, bs1-efi, the conf and the controller's
+        # keys (what stage puts in backshot1/keys/), so the stick's keys are
+        # checked against those.  Linux only: the FreeBSD lane's guard needs
+        # the drive.
+        [[ -z $BSD ]] || die "to-stick --no-drive is the Linux lane's: the FreeBSD lane's guard (bs1-lane) needs the drive"
+        for k in id_ed25519.pub ssh_host_ed25519_key.pub; do [[ -s $KEYS/$k ]] || die "no $KEYS/$k: run make-keys"; done
+        net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
+        lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX")
+        trap 'rm -rf "$lt"' EXIT
+        mkdir "$lt/keys"
+        cp "$here/bs1-common" "$here/bs1-to-stick" "$here/bs1-efi" "$lt/"
+        cp "$conf" "$lt/bs1.conf"
+        cp "$KEYS/id_ed25519.pub" "$lt/keys/authorized_keys"
+        cp "$KEYS/ssh_host_ed25519_key.pub" "$lt/keys/"
+        # shellcheck disable=SC2016  # expanded on the machine
+        t=$(on_host 'mktemp -d /run/bs1-nodrive.XXXXXX 2>/dev/null || mktemp -d /tmp/bs1-nodrive.XXXXXX' </dev/null) ||
+            die "can't make a directory on $HOST for the scripts"
+        [[ $t =~ ^/(run|tmp)/bs1-nodrive\.[A-Za-z0-9]+$ ]] || die "mktemp on $HOST said \"$t\""
+        scp -qr "${OPTS[@]}" "$lt"/bs1-* "$lt/bs1.conf" "$lt/keys" "root@$HOST:$t/" || {
+            on_host "rm -rf '$t'" </dev/null || true
+            die "can't copy the scripts to $HOST:$t"
+        }
+        on_host "chmod 700 '$t'; bash '$t/bs1-to-stick'; rc=\$?; rm -rf '$t'; exit \$rc" </dev/null ||
+            die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
+        sleep 30
+        wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
+        exit 0
+        ;;
+    *) die "usage: backshot1 to-stick [--no-drive]" ;;
+    esac
     lane_guard host
     # FreeBSD: the stick can't build its tool root, so it must be whole
     # before the stick boots.
@@ -347,6 +388,21 @@ to-stick)
     on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
     sleep 30
     wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
+    ;;
+release-drive)
+    [[ $# -le 1 ]] || die "usage: backshot1 release-drive"
+    # bs1-release over SSH, on stdin: a script on the drive would hold it.
+    # Wherever the drive is: the installed system, else the stick.
+    wait=${BS1_RELEASE_WAIT:-60}
+    [[ $wait =~ ^[0-9]+$ ]] || die "BS1_RELEASE_WAIT is seconds, not \"$wait\""
+    if on_host true 2>/dev/null </dev/null; then
+        on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release"
+    elif [[ -s $STATE/rescue-ip ]] && on_rescue true 2>/dev/null </dev/null; then
+        if [[ -n $BSD ]]; then root=mdo; else root="sudo -n"; fi
+        on_rescue "$root sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release"
+    else
+        die "neither $HOST nor the stick (find-rescue's address) answers: nothing released, and nothing says it is safe to pull"
+    fi
     ;;
 find-rescue)
     command -v arp >/dev/null || die "needs arp"
@@ -545,7 +601,7 @@ reboot-other)
     "$0" wait-host
     ;;
 *)
-    sed -n '2,52p' "$0"
+    sed -n '2,58p' "$0"
     exit 2
     ;;
 esac

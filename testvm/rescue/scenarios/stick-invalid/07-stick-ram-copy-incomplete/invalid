@@ -1,0 +1,2 @@
+ram_copy complete false
+A copy made at boot that left files out, yet without the note ram_copy_incomplete (rescue-ram.md, L4).

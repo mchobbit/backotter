@@ -1318,6 +1318,57 @@ pub const STICK_GONE: &str = "the stick this system was started from isn't plugg
 pub fn stick_gone_pending(path: &str) -> String {
     format!("{STICK_GONE}; a copy for it waits in {path}")
 }
+
+// ---- Files waiting for the stick (docs/design/rescue-ram.md, L2) ----
+pub const SCR_STICK: &str = "Stick";
+pub const STICK_BACK_TITLE: &str = "The stick is back";
+/// FILES: "1 file", "3 files".
+pub fn stick_back(dev: &str, files: &str, dir: &str) -> String {
+    format!(
+        "The BackOtter stick this system was started from is plugged in again ({dev}).\n\n{files} made while it was out (restore logs, bug reports) wait for it in {dir}.  Saved, each goes to its own folder on the stick's BACKOTTER partition, which is mounted for this only; a file of the same name there is kept."
+    )
+}
+pub fn btn_save_files(files: &str) -> String {
+    format!("Save {files} to the stick")
+}
+pub const BTN_NOT_NOW: &str = "Not now";
+pub const PENDING_SAVED_TITLE: &str = "Saved on the stick";
+pub const PENDING_NOT_SAVED_TITLE: &str = "Not all saved on the stick";
+pub fn pending_saved(files: &str, list: &str) -> String {
+    format!("{files} saved on the stick, in its BACKOTTER partition:\n  {list}")
+}
+pub fn pending_failed(path: &str, why: &str, dir: &str) -> String {
+    format!("{path} couldn't be saved ({}): it still waits in {dir}.", why.trim_end_matches('.'))
+}
+pub fn pending_mount_failed(why: &str, dir: &str) -> String {
+    format!("The stick's BACKOTTER partition couldn't be mounted: {}.\n\nNothing was saved: the files still wait in {dir}.", why.trim_end_matches('.'))
+}
+pub fn pending_unmount_failed(why: &str, dir: &str) -> String {
+    format!(
+        "The stick's BACKOTTER partition couldn't be unmounted: {}.  So the copies in {dir} are kept, as the stick's may not all be written yet: don't pull the stick until the partition is unmounted.",
+        why.trim_end_matches('.')
+    )
+}
+pub fn pending_refused(why: &str, dir: &str) -> String {
+    format!("Nothing was written to the stick: {}.\n\nThe files still wait in {dir}.", why.trim_end_matches('.'))
+}
+pub fn pending_not_the_stick(dev: &str) -> String {
+    format!("{dev} isn't the stick this system was started from any more (its serial or label differ, or another partition has them too)")
+}
+pub const PENDING_STICK_TOOL: &str =
+    "bko-stick-backup, bko-stick-restore or bko-realworld-1a is running and uses the stick; try again once it ends";
+pub const OTHER_STICK_TITLE: &str = "Another stick";
+pub fn other_stick(dev: &str, serial: &str, want: &str, files: &str, dir: &str) -> String {
+    format!(
+        "A BackOtter stick is plugged in ({dev}), but it isn't the one this system was started from: its serial is {serial}, and that one's is {want}.\n\nNothing is written to it.  {files} wait in {dir} for the stick this system was started from."
+    )
+}
+pub const PENDING_TWO_TITLE: &str = "Two sticks alike";
+pub fn pending_two(devs: &str, files: &str, dir: &str) -> String {
+    format!(
+        "More than one partition has the serial of the stick this system was started from ({devs}): a copy of the stick, perhaps.  Nothing is written to either.\n\nUnplug all but that stick, and the {files} waiting in {dir} are offered to it."
+    )
+}
 pub fn report_why_ram(why: &str) -> String {
     format!("It couldn't be saved on the stick: {why}.")
 }

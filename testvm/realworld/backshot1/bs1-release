@@ -1,0 +1,181 @@
+#!/bin/sh
+# BackShot1: let go of the backup drive, so that it can be pulled.  As root,
+# on the installed system or the stick, whichever is up.  `backshot1
+# release-drive` sends it over SSH (sh -s), never from the drive itself:
+# a script read from the drive would hold it.
+#
+# Usage: bs1-release LABEL [WAIT]
+#
+# Unmounts every mount of the file system labelled LABEL (a drive mounted
+# twice, by phase 1 at /mnt/bs1-backup and by a desktop at /run/media/...,
+# has two), the deepest first.  Each gets plain umount, three times, two
+# seconds apart, and the processes that hold it are named; only when that
+# fails, umount -l (Linux; umount -f on FreeBSD), as the last resort.  Then
+# it waits up to WAIT seconds (default 60) until the kernel has let go of the
+# file system: a lazy unmount only hides it while something still holds it
+# open, and pulling the drive then is what shut XFS down on 2026-12-07
+# (phase 1 still had it mounted at /mnt/bs1-backup).  Last, it checks that
+# nothing else on the same disk is mounted or open (mybig512 is also a
+# rescue disk: a system booted from it, not from RAM, has /cdrom there).
+#
+# Prints "SAFE TO PULL: ..." and exits 0 when the drive may be pulled (or
+# isn't here); else says why not and exits 1.  2 on bad usage.
+#
+# Linux: findmnt, blkid and lsblk; the file system is let go when its
+# partition opens with O_EXCL (python3; EBUSY while any file system or
+# holder has it) and no /sys/fs/TYPE/NAME is left for it.  FreeBSD: the
+# lane drive /dev/ufs/LABEL, by mount -p (whatever name it was mounted by).
+
+L=${1:-}
+WAIT=${2:-60}
+case $L in ''|*[!A-Za-z0-9._-]*) echo "bs1-release: usage: bs1-release LABEL [WAIT] (LABEL: letters, digits, . _ -)" >&2; exit 2 ;; esac
+case $WAIT in ''|*[!0-9]*) echo "bs1-release: WAIT is seconds, not '$WAIT'" >&2; exit 2 ;; esac
+SYS=/sys
+# Root's PATH over ssh may lack the sbin directories; NixOS's and Guix's last.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/run/current-system/profile/sbin:/run/current-system/profile/bin:$PATH
+export PATH
+
+say() { echo "release-drive: $*"; }
+
+if [ "$(uname -s)" = FreeBSD ]; then
+    lane=/dev/ufs/$L
+    # The provider behind the label (da1p1), from glabel; the drive may have
+    # been mounted by either name.
+    prov=$(glabel status -s 2>/dev/null | awk -v l="ufs/$L" '$1 == l { print "/dev/" $3; exit }')
+    mounts() {
+        mount -p | awk -v a="$lane" -v b="${prov:-/nonexistent}" '$1 == a || $1 == b { print $2 }' | sort -r
+    }
+    holders() { fstat -f "$1" 2>/dev/null | sed -n '2,6p'; }
+    lazy() { umount -f "$1"; }
+    lazy_word="umount -f"
+    released() { [ -z "$(mounts)" ]; }
+    unesc() { printf '%b' "$1"; }
+    if [ ! -e "$lane" ] && [ -z "$(mounts)" ]; then
+        say "no $lane here: nothing to release"
+        say "SAFE TO PULL: the drive labelled $L isn't here"
+        exit 0
+    fi
+    disk_note=
+else
+    devs=$(blkid -c /dev/null -o device -t "LABEL=$L" 2>/dev/null)
+    mounts() {
+        # findmnt -r writes a space as \x20.  Every mount of the label's
+        # devices, by device: findmnt -S LABEL= stops at the first device.
+        {
+            findmnt -rno TARGET -S "LABEL=$L" 2>/dev/null
+            for d in $devs; do findmnt -rno TARGET -S "$d" 2>/dev/null; done
+        } | sort -ru
+    }
+    holders() {
+        if command -v fuser >/dev/null 2>&1; then
+            fuser -vm "$1" 2>&1 | sed -n '2,6p'
+        else
+            # No psmisc: the processes whose cwd, root or open files are
+            # under the mount.
+            for p in /proc/[0-9]*; do
+                for f in "$p/cwd" "$p/root" "$p"/fd/*; do
+                    case $(readlink "$f" 2>/dev/null) in
+                    "$1"|"$1"/*) echo "  pid ${p#/proc/} ($(cat "$p/comm" 2>/dev/null))"; break ;;
+                    esac
+                done
+            done 2>/dev/null | head -n 5
+        fi
+    }
+    lazy() { umount -l "$1"; }
+    lazy_word="umount -l"
+    # busy DEV: the kernel still has the file system on DEV (or something
+    # else holds DEV exclusively).
+    busy() {
+        n=$(readlink -f "$1" 2>/dev/null) || n=$1
+        n=${n##*/}
+        for t in xfs ext4 f2fs; do [ ! -e "$SYS/fs/$t/$n" ] || return 0; done
+        command -v python3 >/dev/null 2>&1 || return 1
+        python3 -c 'import errno, os, sys
+try:
+    os.close(os.open(sys.argv[1], os.O_RDONLY | os.O_EXCL))
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EBUSY else 1)
+sys.exit(1)' "$1"
+    }
+    released() {
+        [ -z "$(mounts)" ] || return 1
+        for d in $devs; do ! busy "$d" || return 1; done
+        return 0
+    }
+    # findmnt -r's escapes: a space is \x20, a backslash \x5c.
+    unesc() { printf '%s\n' "$1" | sed 's/\\x20/ /g; s/\\x5c/\\/g'; }
+    if [ -z "$devs" ] && [ -z "$(mounts)" ]; then
+        say "no file system labelled $L here: nothing to release"
+        say "SAFE TO PULL: the drive labelled $L isn't here"
+        exit 0
+    fi
+fi
+
+sync
+lazied=
+# (A here-document, not a pipe: the loop's exit and lazied are this shell's.)
+while read -r m; do
+    [ -n "$m" ] || continue
+    t=$(unesc "$m")
+    ok=
+    for try in 1 2 3; do
+        if umount "$t" 2>/dev/null; then ok=1; break; fi
+        say "$t is busy (umount, try $try of 3)"
+        holders "$t" | sed 's/^/release-drive:   /'
+        [ "$try" = 3 ] || sleep 2
+    done
+    if [ -n "$ok" ]; then
+        say "unmounted $t"
+        continue
+    fi
+    say "the last resort: $lazy_word $t"
+    if lazy "$t"; then
+        lazied="$lazied $t"
+    else
+        say "NOT SAFE TO PULL: $t is still mounted ($lazy_word failed too)"
+        exit 1
+    fi
+done <<EOF
+$(mounts)
+EOF
+
+# Let go for good: a lazily unmounted file system stays live until the
+# last process that holds it lets go.
+waited=0
+until released; do
+    if [ "$waited" -ge "$WAIT" ]; then
+        say "NOT SAFE TO PULL: after $WAIT s the kernel still has the file system labelled $L${lazied:+ (unmounted lazily:$lazied; something still holds it open)}"
+        mounts | while read -r m; do say "still mounted: $(unesc "$m")"; done
+        exit 1
+    fi
+    [ "$waited" -gt 0 ] || say "waiting up to $WAIT s for the kernel to let go of it"
+    sleep 2
+    waited=$((waited + 2))
+done
+sync
+
+# Nothing else on the drive's disk: another partition mounted (the rescue
+# disk's /cdrom), swap, or a mapped or opened volume.
+if [ "$(uname -s)" != FreeBSD ]; then
+    for d in $devs; do
+        # The disk under it, through any mapping (lsblk -s: its parents).
+        disk=$(lsblk -nrso NAME,TYPE "$d" 2>/dev/null | awk '$2 == "disk" { print $1; exit }')
+        [ -n "$disk" ] || continue
+        others=$(lsblk -nrpo NAME,MOUNTPOINT "/dev/$disk" 2>/dev/null | awk 'NF >= 2 { print $1 " at " $2 }')
+        if [ -n "$others" ]; then
+            say "the file system labelled $L is let go, but /dev/$disk holds more that is in use:"
+            printf '%s\n' "$others" | sed 's/^/release-drive:   /'
+            say "NOT SAFE TO PULL /dev/$disk"
+            exit 1
+        fi
+        for h in "$SYS/block/$disk"/*/holders/* "$SYS/block/$disk/holders"/*; do
+            [ -e "$h" ] || continue
+            say "the file system labelled $L is let go, but /dev/$disk is held by ${h##*/} (a mapped or opened volume)"
+            say "NOT SAFE TO PULL /dev/$disk"
+            exit 1
+        done
+        disk_note=" (/dev/$disk, $(lsblk -dno MODEL "/dev/$disk" 2>/dev/null | sed 's/ *$//'), serial $(lsblk -dno SERIAL "/dev/$disk" 2>/dev/null | tr -d ' '))"
+    done
+fi
+say "SAFE TO PULL: nothing has the drive labelled $L mounted or open$disk_note"
+exit 0

@@ -118,6 +118,45 @@ there's no `efibootmgr` (AerynOS packages none), `bs1-efi` writes the same
 entry, byte for byte, and BootNext through efivarfs; `BS1_EFI=efivarfs`
 takes that way where `efibootmgr` is there too.
 
+### Pulling the drive
+
+Before any step that says to unplug the backup drive, run
+
+    backshot1 release-drive       unmounts every mount of the drive on the
+                                  machine, and says SAFE TO PULL, or why not
+
+and pull it only once it says `SAFE TO PULL`.  On 2026-12-07 the drive was
+pulled while phase 1's mount at `/mnt/bs1-backup` was still there, and XFS
+shut down.  It works on the installed system, else on the stick (after
+`find-rescue`), as root; `bs1-release` goes over SSH on stdin, never from
+the drive, which it would hold.  Every mount of the drive's label goes,
+the deepest first: plain `umount`, three tries 2 s apart, naming the
+processes that hold it (`fuser -vm`, else from `/proc`); only then `umount
+-l` (FreeBSD: `umount -f`), as the last resort.  It then waits up to
+`BS1_RELEASE_WAIT` seconds (default 60) until the kernel has let go of the
+file system (no `/sys/fs/xfs/NAME`, and the partition opens with
+`O_EXCL`), since a lazy unmount only hides a file system something still
+holds.  It says `NOT SAFE TO PULL` and exits 1 when that time runs out, or
+when anything else on the drive's disk is mounted, swap or mapped: mybig512
+is a rescue disk too, and a stick booted from it (not from RAM) has
+`/cdrom` there.  With no drive there it says so, and that it is safe.
+
+With the drive unplugged (a run from RAM, say), the drive's `bs1-to-stick`
+can't run, so:
+
+    backshot1 to-stick --no-drive reboots into the stick, once, by BootNext,
+                                  as to-stick does, the drive not needed
+
+It copies this checkout's `bs1-to-stick`, `bs1-common`, `bs1-efi`, the conf
+and the controller's two public keys (what `stage` puts in
+`backshot1/keys/`) into a new directory under `/run` on the installed
+system, runs it as root and removes it.  So the same checks hold: one
+BackOtter stick (or `STICK_SERIAL`'s), its own BACKOTTER partition's keys
+against the controller's, a "BKO rescue" entry out of BootOrder, and
+BootNext.  Then it waits for the stick and runs `find-rescue`, as
+`to-stick` does.  Linux only (the FreeBSD lane's guard needs the drive).
+This is what was done by hand on 2026-12-07.
+
     backshot1 find-rescue         by the laptop's MAC addresses; hostname is backotter
     backshot1 plan NAME           reads the whole backup, plans; erases nothing
     backshot1 phase2 NAME         wipes, restores, compares, redoes the boot loader
@@ -1896,7 +1935,11 @@ The same order holds for BackShot2's runs on the Thinkpad (its tier 3).
   that rest on the internal disk (by `on_disk`), never with `vgchange -an`,
   `mdadm --stop --scan` or `zpool export -a` of everything.  A bystander
   with the internal disk's serial still stops it.  `bs1-qemu.py
-  --bystander` proves it.  This needs a staged `bko-holt` whose `load
+  --bystander` proves it.  A made-up block device, one with no
+  `/sys/block/NAME/device` (the stick's own zram0 swap, ram*, nbd*), is
+  no disk at all: neither a bystander nor an unexpected disk, as
+  `real_disk` in the stick's `bko-stick-lib` (zram0 was logged as a
+  bystander on 2026-12-07).  This needs a staged `bko-holt` whose `load
   --help` lists `--only-disk`; with an older one the three-disk guard
   holds as before ("unexpected disks here: ... (this bko-holt has no load
   --only-disk; unplug them, or stage a newer bko-holt)"), and so does the

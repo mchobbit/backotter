@@ -34,6 +34,8 @@ enum Mode {
     Demo,
     Version,
     Help,
+    /// The files waiting for the stick saved on it (docs/design/rescue-ram.md, L2).
+    SavePending,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,7 +52,7 @@ struct Opts {
 
 /// The options that take no value: `--plain=no` is an error, not plain.
 const NO_VALUE: &[&str] =
-    &["--plain", "--dry-run", "--abi", "--check-tty", "--profile", "--demo", "--version", "--help"];
+    &["--plain", "--dry-run", "--abi", "--check-tty", "--profile", "--demo", "--version", "--help", "--save-pending"];
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
@@ -101,6 +103,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--demo" => mode(Mode::Demo, &mut o),
             "--version" => mode(Mode::Version, &mut o),
             "--help" | "-h" => mode(Mode::Help, &mut o),
+            "--save-pending" => mode(Mode::SavePending, &mut o),
             "--spike" => {
                 let word = |w: &str| match w {
                     "panic" => Some(spike::End::Panic),
@@ -181,6 +184,7 @@ fn main() {
             let f = Facts::gather(o.plain, o.lines, o.colour);
             demo::run(&profile::decide(&f), o.holt.as_deref())
         }
+        Mode::SavePending => app::save_pending_now(),
         Mode::App => {
             let f = Facts::gather(o.plain, o.lines, o.colour);
             let p = profile::decide(&f);
@@ -209,6 +213,9 @@ mod tests {
         assert_eq!(p(&["--spike", "linger"]).unwrap().mode, Mode::Spike(spike::End::Linger));
         assert_eq!(p(&["--spike", "--lines=ascii"]).unwrap().mode, Mode::Spike(spike::End::Quit));
         assert_eq!(p(&["--check-tty"]).unwrap().mode, Mode::CheckTty);
+        assert_eq!(p(&["--save-pending"]).unwrap().mode, Mode::SavePending);
+        assert!(p(&["--save-pending=yes"]).is_err());
+        assert!(p(&["--save-pending", "--abi"]).is_err());
         assert_eq!(p(&["--rustic=/r"]).unwrap().rustic, "/r");
     }
 

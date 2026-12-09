@@ -1,6 +1,6 @@
 # Linux rescue image: less RAM
 
-Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open. R5 (a RAM copy of the config partition) added 2026-12-07 at the user's request; S6 (R5) built and tested 2026-12-07 ("What S6 built" below): a --test image on Chopin with this key-access and bko-holt passed all 18 Linux boot modes, including the 3 new toram-repo modes (bios-toram-repo, uefi-toram-repo, uefi-secureboot-toram-repo: config copied to RAM at boot, read with the stick pulled, rustic-bko restore from a second disk with no stick). Open: whole-machine restore with no stick, saving pending files when the stick returns, ordering key-access before tty1. A100 hardware check PASS 2026-12-07: round-20261207a's Linux image (3bf42c7) on a Gigastone stick booted run from RAM (toram, /cdrom tmpfs), R5's config copy complete, zram the only swap; the stick was pulled and mybig512 plugged in, `bko-holt stick` reported ram_copy, and BackShot1 restored Alpine 3.24 from mybig512 with no stick (bs1-restore: "stick: unplugged (run from RAM)"), verify PASS (9,427 files, 0 unexpected). S5 and S6 are done; ImgTest2All PASS on all 7 boots and the Linux panel 11/11 (illumos owes oi2610+img, a harness error).
+Status: spec, approved by the user 2026-12-06 with both recommendations (Q1, Q2). S1-S4 built 2026-12-06; a --test image on Chopin passed all 15 boot modes, including the 3 toram and 3 low-memory modes (RAM copy 849 MiB). S5 (image round, ImgTest2All, A100) is open. R5 (a RAM copy of the config partition) added 2026-12-07 at the user's request; S6 (R5) built and tested 2026-12-07 ("What S6 built" below): a --test image on Chopin with this key-access and bko-holt passed all 18 Linux boot modes, including the 3 new toram-repo modes (bios-toram-repo, uefi-toram-repo, uefi-secureboot-toram-repo: config copied to RAM at boot, read with the stick pulled, rustic-bko restore from a second disk with no stick). Leftovers L2-L6 built and tested 2026-12-09 ("What L3, L4 and L2 built"; an image with them booted all 18 Linux modes, nothing on hardware yet). Open: L1 (Gigastone, needs the user), L9 (no QEMU whole-machine restore without the stick), the image round and bko-holt promotion. A100 hardware check PASS 2026-12-07: round-20261207a's Linux image (3bf42c7) on a Gigastone stick booted run from RAM (toram, /cdrom tmpfs), R5's config copy complete, zram the only swap; the stick was pulled and mybig512 plugged in, `bko-holt stick` reported ram_copy, and BackShot1 restored Alpine 3.24 from mybig512 with no stick (bs1-restore: "stick: unplugged (run from RAM)"), verify PASS (9,427 files, 0 unexpected). S5 and S6 are done; ImgTest2All PASS on all 7 boots and the Linux panel 11/11 (illumos owes oi2610+img, a harness error).
 
 S5 (2026-12-07): bko-holt 8c288a63 (3bf42c7) promoted to the 7 amd64 hosts; image round round-20261207a built all 7 platforms (Linux `backotter-live-linux-dev.20261207.3bf42c7-amd64.img`, sha256 1e3972dc..., its 6 round boot modes PASS). The HoltTest2 cells gating img:linux passed (debian13-zfs, guix15-lvm, guix15-zfs: t2h-20261207T1203-0fb0). ImgTest2All (run t2i-20261207T1213-384e, stopped, resumable): freebsd, netbsd, openbsd, dragonfly, illumos and haiku PASS; img:linux not run yet, its job on cinqcent never got room in cmp-run.sh's line (two waiters left by ended runs ahead of it and another session's reservations), and the panel not run. The round's Linux test image passed the 9 toram, toram-lowmem and toram-repo (R5d) modes on Chopin, 0 FAIL (RAM copy 848 MiB). Open: img:linux and the panel (`t2 resume t2i-20261207T1213-384e`), the A100 hardware check (BackShot1 from the new image, then a toram boot with the stick pulled).
 
@@ -286,6 +286,182 @@ High effort.
   copy onto a disk) with no stick isn't in it: it needs a dumped machine
   and its backup on the second disk, which no harness piece makes yet.
 
+## Leftovers plan (2026-12-09, approved by the user 2026-12-09; L2-L6 done 2026-12-09, L7 and L8 checked)
+
+What S1-S6 left behind, as steps L1-L9. Code changes are made by High-effort Opus agents.
+Only L2's bko-rescue change gets an adversarial review: it is the only one that writes to the
+stick. Restore output is untouched throughout. No step needs the farm claim: each runs single
+cells or `--test` images under `cmp-run.sh` reservations, spread with `pick-host`.
+
+### L1. The Gigastone stick's test line (needs the user)
+
+On 2026-12-07 the A100 run added `set bko_entry=bko-rescue-toram` to the first line of the
+stick's ESP `boot/grub/grub.cfg`, so that GRUB would boot "run from RAM" by itself.
+
+- The user plugs the stick into the Thinkpad.
+- Over SSH: mount p2 read-write, delete that one line, and check the file matches the same file
+  in round-20261207a's image (`cmp`). Then unmount.
+- Alternative: re-flash the stick with the next round's image.
+
+### L2. Pending files go to the stick when it comes back (R5c)
+
+Today, with the stick gone, bko-rescue keeps restore logs and bug reports in
+`/run/backotter/pending/`, and nothing offers them back.
+
+- bko-rescue checks for the stick on each screen redraw and at most every 5 s. It looks for a
+  BACKOTTER partition whose FAT serial and label match `/run/backotter/config/source.json`.
+  It checks `/sys/block` only and mounts nothing.
+- When it finds one and pending files exist, it offers "Save N files to the stick". On yes, it:
+  - mounts the partition read-write for that write only;
+  - writes each file to its own path under `backotter/`, by temp-then-rename;
+  - unmounts;
+  - deletes the pending copies only after the unmount succeeds.
+- If a file of the same name already exists on the stick, it is kept and the new file gets a
+  `-N` suffix. This also fixes the low finding about `keep_pending`'s `create_new`.
+- A stick with another serial is never written. Its notice says so.
+- **Tests:**
+  - rescue unit tests for: same stick, other stick, a name clash, a failed mount (pending files
+    kept), and a failed unmount (pending files kept);
+  - boot-test: the toram-repo modes plug the stick back in via QMP and check that the files
+    land on p3 and `pending/` empties.
+
+### L3. Order key-access before the console
+
+- `backotter-key-access.service` gets `Before=getty@tty1.service serial-getty@ttyS0.service`.
+  bko-rescue never starts before the RAM copy exists.
+- To keep sshd from waiting on the copy (a low finding from the review), the unit installs the
+  keys first and copies the config second. The copy is still capped at MemAvailable/4 and in
+  practice takes under 1 s.
+- **Test:** a boot-test check compares the journal times: key-access finishes before
+  getty@tty1 starts.
+
+### L4. The review's other low findings
+
+- **`complete` in source.json:**
+  - `stick.rs` treats a missing or non-boolean `complete` as false, and adds the
+    `ram_copy_incomplete` note;
+  - key-access writes the boolean as it does now.
+- **Notes for machines left out of the copy:**
+  - key-access records them in source.json (`left_out: [{name, why}]`);
+  - `bko-holt stick` turns them into the same `machines_over_limit` and
+    `machines_not_install_ids` notes the stick itself would give;
+  - holt-json.md and holt_schema.py are updated to match.
+- **`boot-test.py`:** refuse `--repo-disk` with `--arch arm64` on an amd64 host, with a clear
+  message.
+- **The stale `dev` from before R3:** bko-rescue checks that the partition at `dev` has the
+  FAT serial it recorded before it mounts. This covers the case where the RAM copy is
+  missing.
+
+### L5. The round and ImgTest2 boot the run-from-RAM modes
+
+- The image round's Linux boot check and ImgTest2's `img:linux` cell gain `uefi-toram` and
+  `uefi-toram-repo`, about 2 minutes more each. The other toram modes stay in `boot-modes.sh`
+  for by-hand runs.
+- This re-keys `img:linux`, so its next run is fresh. It does not change `stic` digest inputs.
+
+### L6. BackShot1 harness
+
+- **`bs1-restore`:** skip made-up block devices, as `real_disk` does in bko-stick-lib, so
+  zram0 is no longer logged as a bystander.
+- **`backshot1 release-drive`:** unmounts every mount of mybig512 on the machine and says
+  when it is safe to pull. The 2026-12-07 run pulled the drive while phase1 still had it
+  mounted at `/mnt/bs1-backup`, and XFS shut down. The README tells you to run it before any
+  "unplug the drive" step.
+- **`backshot1 to-stick --no-drive`:** reboots into the stick by efibootmgr when the drive
+  is unplugged, as was done by hand on 2026-12-07.
+
+### L7. illumos: the owed `oi2610+img` cell
+
+- In run t2i-20261207T1213-384e on chopin, the cell ended as HARNESS (exit 1) after 18.6 gm.
+- First, check whether the OpenIndiana session already reran or fixed it (b14a7e18 touched
+  oi2610's RAM sizes after that run).
+- If not, a High-effort fixer finds the cause from the cell's records, fixes the harness, and
+  reruns that one cell with `--harness-stop 4`.
+
+### L8. The HoltTest2 run set aside on 2026-12-07
+
+- Run t2h-20261207T0929-b8bc (HoltTest2, 20 cells due, copy c9e1d6e) had been stopped by
+  SIGTERM. To let its own run start, the S5 workflow wrote a `report.txt` into its folder.
+- Find the session that started it (from its copy commit c9e1d6e and the session list) and
+  tell it.
+- If no live session owns it, leave it as it is: the report claims no result, and the
+  cells will come due again in a later HoltTest2.
+
+### L9. No QEMU whole-machine restore without the stick
+
+R5d restores files from a second disk in QEMU. The whole-machine restore with no stick passed
+on the A100 (2026-12-07). Recommend: nothing more; BackShot1 covers it.
+
+### Order
+
+- **One agent:** L3, then L4, then L2. They share key-access, `stick.rs` and rescue/, so they
+  run one after another, and a `--test` image's boot-modes run proves all three.
+- **In parallel:** L5 and L6 (stick/ and testvm/), and the L7 and L8 checks.
+- **Then:** commit, sync the hosts (only with no farm claim held by another owner, naming the
+  hosts), promote bko-holt (L4 changes `stick.rs`) and run one image round. L1 can go any time
+  the user is at the Thinkpad.
+
+### What L3, L4 and L2 built (2026-12-09)
+
+- **L3:** `backotter-key-access.service` has `Before=getty@tty1.service
+  serial-getty@ttyS0.service serial-getty@ttyAMA0.service` (ttyAMA0: the
+  arm64 image's serial console) and `TimeoutStartSec=180` (a oneshot has
+  no start limit by default: a hung mount or copy would keep the consoles
+  from starting).  `key-access` reads the keys and host key
+  first, puts the user, its sudo and the host key in place and queues
+  sshd's start (`--no-block`), then makes the copy, unmounts, and only
+  then waits for sshd and writes `remote-access`.  A failed key step no
+  longer skips the copy (the unit still fails).  `checks.sh`'s
+  `key-access-before-console` (every Linux mode) compares PID 1's journal
+  entries: key-access's start job done before the first entry of
+  getty@tty1, serial-getty@ttyS0 and serial-getty@ttyAMA0 (at least one
+  of them seen).
+- **L4:** `stick.rs` reads only `"complete": true` as complete (missing or
+  not a boolean: `ram_copy_incomplete`).  `key-access` writes `left_out`
+  (`[{name, why}]`, `not_install_id` or `over_limit`, at most 100, names
+  cut to 64 characters, UTF-8), and `bko-holt stick` turns it into the
+  stick's own `machines_not_install_ids` and `machines_over_limit` notes,
+  same words; holt-json.md says so, and holt_schema.py checks that a
+  document read from the copy has `config_from_ram_copy` first and
+  `ram_copy_incomplete` exactly when `complete` isn't true (fixture
+  `stick-invalid/07`).  `boot-test.py --repo-disk` refuses an image of
+  another architecture than the host (both ways, not only arm64 on
+  amd64: either way the image's rustic-bko can't run here).  bko-rescue
+  reads partition N's FAT serial and labels off `dev` when it reads the
+  stick's document (Linux, not from the copy); before a write there it
+  reads them again, and a partition that differs, or can't be read, is
+  treated as the stick gone: the file waits in pending/, nothing mounted
+  (a partition read at start with no label: its serial alone).
+  None read at start (other platforms, or nothing readable): no check,
+  as before.
+- **L2:** `rescue/src/app/pending.rs`.  Before each screen but the first,
+  at most every 5 s, while files wait (not in a dry run, nor while a
+  restore runs), bko-rescue lists the partitions in `/sys/block` and
+  reads each one's FAT boot sector and root directory label off the
+  device (no mount).  The stick is the partition whose serial and label
+  are source.json's (else the ones read at start).  It asks "Save N files
+  to the stick" once each time that stick is plugged in; a BACKOTTER
+  partition with another serial gets a notice (once while it is in) and
+  is never written; two with the stick's serial, neither.  The save
+  checks the partition again right before the mount (the stick may have
+  been swapped while the question was up) and right after it (by reading
+  the mounted device's serial and label; a mismatch is unmounted
+  unwritten), and isn't made, nor offered, while a stick tool holds
+  `stick_lock` (`/run/backotter/stick.lock` in /proc/locks, as the
+  console checks it).  It mounts read-write for it only, writes each file by a temporary
+  `.NAME.tmp` renamed into place, a name already there kept (the new one
+  `-1`, `-2`, ... before its first dot, at most 99), unmounts, and deletes
+  the waiting copies only after the unmount succeeded; a failed mount or
+  unmount keeps them all.  It prunes nothing on the stick (a default
+  taken).  `keep_pending` gives a name already waiting the same `-N`.
+  `bko-rescue --save-pending` does the same without asking (exit 0: all
+  saved, or nothing waits).  boot-test's toram-repo modes seed a log and
+  a report in pending/ (`pending-seeded`, `pending-waits`: exit 1 with
+  the stick out), plug the stick in again by QMP (`replug_stick`: its
+  drive if QEMU kept it, else its overlay as a new node, `stickdev2`),
+  and `linux/replug-checks.sh` checks the serial, the save, the files on
+  p3, no temporary file, pending/ empty and nothing mounted.
+
 ## Open questions (recommendations first)
 
 - **Q1.** Is "run from RAM" the default entry? **No:** it adds the copy time (10-60 s,
@@ -297,3 +473,17 @@ High effort.
 - **Restore memory use** (rustic-bko's index, bko-holt). It is likely the real peak on a big
   restore, and is worth measuring separately.
 - **Cutting firmware, drivers, packages or kernel modules.** Decided against (see above).
+
+### Outcome of L2-L8 (2026-12-09)
+
+- **L2-L6 done:** committed 2026-12-09 (code 83796e3f, harness 2e0b373b). A --test image
+  (bko-holt and bko-rescue built from the clean tree) passed all 18 Linux boot modes, including
+  key-access-before-console, pending-waits, stick-back, save-pending and pending-on-stick.
+  Not yet run on hardware; the next image round carries them.
+- **L7:** `holt:oi2610+img` already PASSed after the fix (b14a7e18): run t2h-20261208T1654-b25b-img
+  on Chopin, 17 GiB reserved, peak 14.7 GiB, RESULT PASS. The Mac's ledger lacks the row (linux-og
+  ran it); bringing it over needs `merge-controller-state` and the user's OK. No rerun needed.
+- **L8:** run t2h-20261207T0929-b8bc was stopped on purpose by its own session
+  (4ea2766e-84b4-41bb-baa0-2204e942ae91, idle since 2026-12-08); its scheduled resume task is gone.
+  The run folder is left as it is; for the user to decide.
+

@@ -103,6 +103,9 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let text = std::fs::read_to_string(STATE).ok()?;
     let (altroot, etc_upper) = state_source(&text)?;
+    let tree_esps = crate::json::parse(&text)
+        .map(|v| state::tree_esps_of(&v))
+        .unwrap_or_default();
     chroot_source_of(
         id("/")?,
         id("/proc/1/root"),
@@ -110,6 +113,7 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
         altroot,
         etc_upper,
     )
+    .map(|s| crate::sys::SourceChroot { tree_esps, ..s })
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one
@@ -143,7 +147,11 @@ fn chroot_source_of(
     etc_upper: Option<String>,
 ) -> Option<crate::sys::SourceChroot> {
     (!altroot.is_empty() && init != Some(me) && alt == Some(me))
-        .then_some(crate::sys::SourceChroot { altroot, etc_upper })
+        .then_some(crate::sys::SourceChroot {
+            altroot,
+            etc_upper,
+            tree_esps: Vec::new(),
+        })
 }
 
 /// ARGV as one line for people (the log, the documents): a word with
@@ -233,6 +241,7 @@ pub fn open(h: &dyn Host, o: &Opts) -> (u8, Value) {
         .set("opened", op.opened.clone())
         .set("root", op.root.clone())
         .set("mounts", op.mounts.clone())
+        .set("extra", op.extra.clone())
         .set("degraded", op.degraded.clone())
         .set("unmounted", op.unmounted.clone())
         .set("notes", op.notes.clone())

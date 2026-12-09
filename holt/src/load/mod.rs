@@ -17,6 +17,7 @@ pub mod atimesback;
 pub mod codes;
 pub mod commands;
 pub mod efidedupe;
+pub mod espdir;
 pub mod exec;
 pub mod fatset;
 pub mod fit;

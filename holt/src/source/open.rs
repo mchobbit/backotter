@@ -13,6 +13,9 @@ use crate::sys::safe_dev_name;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+#[path = "extra.rs"]
+mod extra;
+
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
@@ -175,6 +178,9 @@ pub struct Opener<'a> {
     pub unmounted: Vec<Value>,
     pub notes: Vec<String>,
     pub mounts: Vec<Value>,
+    /// D9's mounts: what the installed system never mounts but boots
+    /// from, mounted in the tree too (`extra`).
+    pub extra: Vec<Value>,
     pub root: Option<Value>,
     /// Whether this open made the state file (else it closes nothing).
     pub created: bool,
@@ -189,6 +195,7 @@ impl<'a> Opener<'a> {
                 path: o.state_path.clone(),
                 altroot: o.altroot.clone(),
                 etc_upper: None,
+                tree_esps: Vec::new(),
                 steps: Vec::new(),
             },
             disks: Vec::new(),
@@ -207,6 +214,7 @@ impl<'a> Opener<'a> {
             unmounted: Vec::new(),
             notes: Vec::new(),
             mounts: Vec::new(),
+            extra: Vec::new(),
             root: None,
             created: false,
         }
@@ -248,6 +256,7 @@ impl<'a> Opener<'a> {
             }
         }
         self.mount_rest(&root)?;
+        self.extra_filesystems(&root)?;
         self.subvolumes_and_tops()?;
         self.coverage()?;
         self.final_checks()

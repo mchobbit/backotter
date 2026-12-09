@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// The columns of every lsblk run (`lsblk -J -b -p -o COLUMNS`).
 pub const LSBLK_COLUMNS: &str =
-    "NAME,KNAME,TYPE,FSTYPE,FSVER,UUID,LABEL,PARTUUID,PARTLABEL,SERIAL,RO,MAJ:MIN,MOUNTPOINTS";
+    "NAME,KNAME,TYPE,FSTYPE,FSVER,UUID,LABEL,PARTUUID,PARTLABEL,PARTTYPE,SERIAL,RO,MAJ:MIN,MOUNTPOINTS";
 
 /// One block device as lsblk shows it.  Strings lsblk gives as null are
 /// empty.
@@ -25,6 +25,8 @@ pub struct Dev {
     pub label: String,
     pub partuuid: String,
     pub partlabel: String,
+    /// The partition's type: a GPT type GUID, or an MBR type (`0xef`).
+    pub parttype: String,
     pub serial: String,
     pub ro: bool,
     pub majmin: String,
@@ -77,6 +79,7 @@ fn walk(v: &Value, out: &mut Vec<Dev>) {
         label: field(v, "label"),
         partuuid: field(v, "partuuid"),
         partlabel: field(v, "partlabel"),
+        parttype: field(v, "parttype").to_ascii_lowercase(),
         serial: field(v, "serial").trim().to_string(),
         ro: matches!(field(v, "ro").as_str(), "1" | "true"),
         majmin: field(v, "maj:min"),
@@ -95,6 +98,16 @@ fn walk(v: &Value, out: &mut Vec<Dev>) {
     }
     for k in kids {
         walk(k, out);
+    }
+}
+
+impl Dev {
+    /// An EFI system partition: a partition of the ESP type (GPT's, or
+    /// MBR's 0xef) holding vfat.
+    pub fn is_esp(&self) -> bool {
+        self.ty == "part"
+            && self.fstype == "vfat"
+            && (self.parttype == crate::parttable::ESP || self.parttype == "0xef")
     }
 }
 

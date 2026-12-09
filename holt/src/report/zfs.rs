@@ -641,6 +641,7 @@ mod tests {
         Some(SourceChroot {
             altroot: "/mnt/bko-src".into(),
             etc_upper: None,
+            ..Default::default()
         })
     }
 

@@ -2434,3 +2434,318 @@ fn fallback_options_keep_vfat_utf8() {
         "ro,norecovery"
     );
 }
+
+// ---- D9: what the installed system never mounts but boots from ---------------------
+
+const ESP_TYPE: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const PU_B: &str = "0b0b0b0b-0000-4000-8000-000000000001";
+const PU_C: &str = "0c0c0c0c-0000-4000-8000-000000000001";
+
+fn lsblk_s(dev: &str, disk: &str) -> (Vec<String>, String) {
+    (
+        [
+            "lsblk",
+            "-J",
+            "-s",
+            "-p",
+            "-o",
+            "NAME,KNAME,TYPE",
+            dev,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect(),
+        tree(&[n(dev, "part", "").kid(n(disk, "disk", ""))]),
+    )
+}
+
+/// A plain machine (ext4 root vda2, the ESP vda1) with, when COPIES,
+/// ubuntu26-raid's ESP copies on vdb1 and vdc1 that nothing mounts.  ROOT
+/// is the root's files beside etc/os-release.
+fn esp_machine(root: &[(&str, &str)], copies: bool, esp_label: &str) -> Fake {
+    let esp = |name: &str, pu: &str| {
+        n(name, "part", "vfat")
+            .set("parttype", ESP_TYPE.to_ascii_uppercase())
+            .set("partuuid", pu)
+            .set("partlabel", esp_label)
+    };
+    let mut disks = vec![
+        n("/dev/vda", "disk", "")
+            .set("serial", "QM001")
+            .kid(esp("/dev/vda1", "0a0a0a0a-0000-4000-8000-000000000001").uuid("E1"))
+            .kid(n("/dev/vda2", "part", "ext4").uuid("R1")),
+    ];
+    if copies {
+        disks.push(n("/dev/vdb", "disk", "").kid(esp("/dev/vdb1", PU_B).uuid("E2")));
+        disks.push(n("/dev/vdc", "disk", "").kid(esp("/dev/vdc1", PU_C).uuid("E3")));
+    }
+    let t = tree(&disks);
+    let mut all = vec![stick()];
+    all.extend(disks.iter().cloned());
+    let mut files = vec![("etc/os-release", "ID=ubuntu\n")];
+    files.extend_from_slice(root);
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&tree(&all)))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb", "/dev/vdc"]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda2", &files)
+        .content("/dev/vda1", &[("EFI/ubuntu/grubx64.efi", "")])
+        .content("/dev/vdb1", &[("EFI/ubuntu/grubx64.efi", "")])
+        .content("/dev/vdc1", &[("EFI/ubuntu/grubx64.efi", "")])
+        .content("bko-tree-run", &[])
+        .text(
+            &["stat", "-c", "%a %u %g %.9X %.9Y", &format!("{ALT}/run")],
+            "755 0 0 1765000000.100000000 1765000001.200000000\n",
+        )
+        .words(&["getfattr"], Out::text("# file: /mnt/bko-src/run\nuser.bko=0x6869\n"))
+        .words(&["setfattr"], Out::text(""))
+        .words(&["touch"], Out::text(""));
+    for (d, k) in [
+        ("/dev/vda1", "/dev/vda"),
+        ("/dev/vda2", "/dev/vda"),
+        ("/dev/vdb1", "/dev/vdb"),
+        ("/dev/vdc1", "/dev/vdc"),
+    ] {
+        let (argv, out) = lsblk_s(d, k);
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    clean_ext(f, &["/dev/vda2"])
+}
+
+fn extra_kinds(v: &Value) -> Vec<(String, String)> {
+    v.get_arr("extra")
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.get_str("kind").unwrap().to_string(),
+                e.get_str("target").unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// ubuntu26-raid: the ESP copies grub-multi-install keeps go in the tree
+/// at /run/bko-esp/PARTUUID, on a tmpfs over the root's /run carrying its
+/// mode, owner, xattrs and times; the state lists them for the dump; no
+/// --allow-uncovered needed; close takes it all away.
+#[test]
+fn esp_copies_are_mounted_under_run_and_backed_up_d9() {
+    let f = esp_machine(
+        &[
+            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"),
+            ("boot/efi/.k", ""),
+            ("run/.k", ""),
+        ],
+        true,
+        "",
+    );
+    let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+    ok_or_show(c, &v, &f);
+    let run = format!("{ALT}/run");
+    let b = format!("{ALT}/run/bko-esp/{PU_B}");
+    let cc = format!("{ALT}/run/bko-esp/{PU_C}");
+    assert_eq!(
+        f.mounted(),
+        [ALT.to_string(), format!("{ALT}/boot/efi"), run.clone(), b.clone(), cc.clone()]
+    );
+    assert_eq!(
+        extra_kinds(&v),
+        [
+            ("esp_copy".to_string(), format!("/run/bko-esp/{PU_B}")),
+            ("esp_copy".to_string(), format!("/run/bko-esp/{PU_C}"))
+        ]
+    );
+    // The root's /run read before the tmpfs, which takes its mode and
+    // owner; the copies read as fstab's ESP; xattrs and times after.
+    let tmpfs = f.index(&format!(
+        "mount -t tmpfs -o size=1m,nr_inodes=4096,mode=755,uid=0,gid=0 bko-tree-run {run}"
+    ));
+    assert!(f.index("stat -c") < tmpfs && f.index("getfattr") < tmpfs);
+    let last = f.index(&format!("mount -t vfat -o ro,umask=0077,utf8 /dev/vdc1 {cc}"));
+    assert!(tmpfs < f.index(&format!("/dev/vdb1 {b}")));
+    assert!(f.index(&format!("setfattr -h -n user.bko -v 0x6869 {run}")) > last);
+    assert!(f.index(&format!("touch -h -c -a -d @1765000000.100000000 {run}")) > last);
+    assert!(f.index(&format!("touch -h -c -m -d @1765000001.200000000 {run}")) > last);
+    // The state names them for a dump in the tree.
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_esps.iter().map(|e| (e.dev.as_str(), e.path.as_str())).collect::<Vec<_>>(),
+        [
+            ("vdb1", format!("/run/bko-esp/{PU_B}").as_str()),
+            ("vdc1", format!("/run/bko-esp/{PU_C}").as_str())
+        ]
+    );
+    assert_eq!(st.tree_esps[0].options, "ro,umask=0077,utf8");
+    assert!(v.get_arr("unmounted").unwrap().is_empty(), "{}", v.pretty());
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
+    // The ESPs off before the tmpfs.
+    let calls = f.calls.borrow();
+    let off = |t: &str| calls.iter().rposition(|c| *c == format!("umount {t}")).unwrap();
+    assert!(off(&b) < off(&run) && off(&cc) < off(&run));
+}
+
+/// Without getfattr the tree's /run still gets the root's mode, owner and
+/// times, and a warning says its xattrs aren't there; a root without /run
+/// leaves the copies to coverage (refused, or listed).
+#[test]
+fn esp_copies_without_getfattr_or_without_run() {
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat defaults 0 1\n";
+    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", ""), ("run/.k", "")], true, "")
+        .words(&["getfattr"], Out::default());
+    let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(!f.called("setfattr"));
+    assert!(f.called("touch -h -c -m"));
+    assert!(
+        v.get_arr("notes")
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().is_some_and(|s| s.contains("WARNING: getfattr")))
+    );
+    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", "")], true, "");
+    let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "uncovered"), "{}", v.pretty());
+    assert!(text.contains("/dev/vdb1 (vfat)") && text.contains("/dev/vdc1 (vfat)"), "{text}");
+    assert!(!f.called("bko-tree-run"));
+    all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
+}
+
+/// gpt-auto: no fstab line for the ESP; the root has the generator and a
+/// /boot that isn't empty, so the ESP goes where gpt-auto puts it then:
+/// /efi, with gpt-auto's umask.
+#[test]
+fn a_gpt_auto_esp_is_mounted_where_systemd_would() {
+    let f = esp_machine(
+        &[
+            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+            ("boot/vmlinuz-7.0", ""),
+            ("usr/lib/systemd/system-generators/systemd-gpt-auto-generator", ""),
+        ],
+        false,
+        "",
+    );
+    f.dirs.borrow_mut().insert(format!("{ALT}/efi"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(extra_kinds(&v), [("esp_gpt_auto".to_string(), "/efi".to_string())]);
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,umask=0077,noexec,nosuid,nodev,utf8 /dev/vda1 {ALT}/efi"
+    )));
+    // No generator: it isn't gpt-auto's, and nothing else claims it.
+    let f = esp_machine(
+        &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"), ("boot/vmlinuz-7.0", ""), ("run/.k", "")],
+        false,
+        "",
+    );
+    f.dirs.borrow_mut().insert(format!("{ALT}/efi"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        extra_kinds(&v),
+        [(
+            "esp_copy".to_string(),
+            "/run/bko-esp/0a0a0a0a-0000-4000-8000-000000000001".to_string()
+        )]
+    );
+}
+
+/// Solus: clr-boot-manager's ESP (its GPT name ESP) at /boot, which
+/// nothing else mounts.
+#[test]
+fn clr_boot_managers_esp_is_mounted_at_boot() {
+    let f = esp_machine(
+        &[
+            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+            ("boot/.k", ""),
+            ("usr/bin/clr-boot-manager", ""),
+        ],
+        false,
+        "ESP",
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(extra_kinds(&v), [("esp_cbm".to_string(), "/boot".to_string())]);
+    assert!(f.mounted().contains(&format!("{ALT}/boot")));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// vanilla3: ABRoot's init LV (abroot.json's thinInitVolume) at
+/// /boot/init; the other root still listed, not mounted.
+#[test]
+fn abroot_init_is_mounted_at_boot_init_d9() {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda2", "part", "ext4").set("label", "vos-boot").uuid("VBOOT"))
+        .kid(n("/dev/vda3", "part", "ext4").set("label", "vos-a").uuid("VA"))
+        .kid(n("/dev/vda4", "part", "ext4").set("label", "vos-b").uuid("VB"))
+        .kid(n("/dev/vda5", "part", "ext4").set("label", "vos-var").uuid("VV"))
+        .kid(n("/dev/vda6", "part", "ext4").set("label", "vos-init").uuid("VI"))]);
+    let grub = "set default=0\nmenuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\nmenuentry 'Previous' {\n  configfile \"/abroot/vos-a/grub.cfg\"\n}\n";
+    let root = [
+        (
+            "etc/fstab",
+            "LABEL=vos-boot /boot ext4 defaults 0 2\nLABEL=vos-var /var ext4 defaults 0 2\n",
+        ),
+        ("etc/os-release", "ID=vanilla\n"),
+        (
+            "usr/share/abroot/abroot.json",
+            "{\"thinProvisioning\": true, \"thinInitVolume\": \"vos-init\"}",
+        ),
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda2", &[("grub/grub.cfg", grub), ("init/.k", "")])
+        .content("/dev/vda3", &root)
+        .content("/dev/vda4", &root)
+        .content("/dev/vda5", &[("lib/x", "")])
+        .content("/dev/vda6", &[("vos-b/abroot.cfg", "")]);
+    let (argv, out) = lsblk_s("/dev/vda2", "/dev/vda");
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let f = f.text(&a, &out);
+    let f = clean_ext(
+        f,
+        &["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5", "/dev/vda6"],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        extra_kinds(&v),
+        [("abroot_init".to_string(), "/boot/init".to_string())]
+    );
+    assert!(f.called(&format!("mount -t ext4 -o ro,noload /dev/vda6 {ALT}/boot/init")));
+    assert!(
+        v.get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .any(|u| u.get_str("name") == Some("/dev/vda3"))
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The state's tree_esps: only plain kernel names and paths right under
+/// /run/bko-esp; an older state without them reads as none.
+#[test]
+fn state_tree_esps_are_checked_when_read() {
+    let v = crate::json::parse(
+        r#"{"tree_esps": [{"dev": "vdb1", "path": "/run/bko-esp/0b0b", "options": "ro,utf8"},
+            {"dev": "../sda", "path": "/run/bko-esp/x"},
+            {"dev": "vdc1", "path": "/run/bko-esp/../../etc"},
+            {"dev": "vdd1", "path": "/boot/efi"}]}"#,
+    )
+    .unwrap();
+    let e = super::state::tree_esps_of(&v);
+    assert_eq!(e.len(), 1);
+    assert_eq!((e[0].dev.as_str(), e[0].options.as_str()), ("vdb1", "ro,utf8"));
+    assert!(super::state::tree_esps_of(&crate::json::parse("{}").unwrap()).is_empty());
+}

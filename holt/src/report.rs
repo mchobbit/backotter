@@ -2058,6 +2058,64 @@ fn erofs_view(sys: &Sys, ctx: &Ctx<'_>, m: &Mount, layout: &[&Mount]) -> bool {
 
 /// The mounted ESPs, as (device, mount point): vfat mounts of an ESP
 /// partition, or at /boot/efi or /efi.
+/// MOUNTINFO without what a dump in an opened source can't read: the
+/// tree's mounts under `crate::boot::TREE_ESP_DIR` (D9), which the
+/// stick's /run, bound over the tree's for the dump, hides.  `tree_esps`
+/// lists them from the state file instead.
+fn without_tree_esps(sys: &Sys, mountinfo: Vec<Mount>) -> Vec<Mount> {
+    if sys.source().is_none_or(|s| s.tree_esps.is_empty()) {
+        return mountinfo;
+    }
+    let dir = format!("{}/", crate::boot::TREE_ESP_DIR);
+    mountinfo
+        .into_iter()
+        .filter(|m| !m.target.starts_with(&dir))
+        .collect()
+}
+
+/// The ESPs source open mounted in the tree (D9) that are partitions of
+/// this dump's disks, of the ESP type, holding vfat.
+fn tree_esps(sys: &Sys, ctx: &Ctx<'_>) -> Vec<crate::sys::TreeEsp> {
+    let Some(src) = sys.source() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in &src.tree_esps {
+        match ctx.dev(&e.dev) {
+            Some(d) if ctx.is_esp_partition(d) => out.push(e.clone()),
+            _ => sys.warn(format!(
+                "source open mounted {} at {} as an ESP the installed system never mounts, but this dump has no ESP partition {}: left out",
+                e.dev, e.path, e.dev
+            )),
+        }
+    }
+    out
+}
+
+/// An ESP of `tree_esps` as a backup source: nothing in the installed
+/// system mounts it, so a backup mounts it read-only at its path.
+fn tree_esp_source(e: &crate::sys::TreeEsp) -> BackupSource {
+    let dev = format!("/dev/{}", e.dev);
+    BackupSource {
+        path: e.path.clone(),
+        from: None,
+        device: Some(e.dev.clone()),
+        fstype: "vfat".into(),
+        source: dev.clone(),
+        subvol: None,
+        mount: Some(MountHint {
+            device: dev,
+            fstype: "vfat".into(),
+            options: "ro".into(),
+            command: None,
+        }),
+        note: Some(format!(
+            "an ESP the installed system never mounts (a RAID's ESP copy, proxmox-boot-tool's): in the backup's tree at {}, which load mounts it at for the restore and removes after (docs/design/stick-stacks.md, D9)",
+            crate::boot::TREE_ESP_DIR
+        )),
+    }
+}
+
 fn mounted_esps(ctx: &Ctx<'_>) -> Vec<(String, String)> {
     ctx.mounts
         .iter()
@@ -2177,7 +2235,7 @@ pub fn build_with(
     let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
     let activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
     let devs = devices(sys, only, exclude);
-    let mountinfo = trigger_automounts(sys, &devs);
+    let mountinfo = without_tree_esps(sys, trigger_automounts(sys, &devs));
     let ctx = Ctx {
         devs: &devs,
         mounts: &mountinfo,
@@ -2347,6 +2405,18 @@ pub fn build_with(
         .collect();
     if !be_sources.is_empty() {
         sources.extend(be_sources);
+        sources.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    // The ESPs the installed system never mounts, which source open
+    // mounted in the tree (D9): sources with the mount a backup makes.
+    let tree_esps = tree_esps(sys, &ctx);
+    let tree_sources: Vec<BackupSource> = tree_esps
+        .iter()
+        .map(tree_esp_source)
+        .filter(|x| !sources.iter().any(|s| s.path == x.path))
+        .collect();
+    if !tree_sources.is_empty() {
+        sources.extend(tree_sources);
         sources.sort_by(|a, b| a.path.cmp(&b.path));
     }
     // ABRoot (crate::abroot): its filesystems by label, as ABRoot finds
@@ -2693,11 +2763,25 @@ pub fn build_with(
         };
         crate::truenas::read(sys, &zfs_tools, &bes, truenas_esps(&ctx), &read_esp)
     });
-    let unmounted: Vec<(String, Value)> = truenas
+    let mut unmounted: Vec<(String, Option<String>, Value)> = truenas
         .iter()
         .flat_map(|t| &t.esps)
-        .map(|e| (e.device.clone(), e.contents.clone()))
+        .map(|e| (e.device.clone(), None, e.contents.clone()))
         .collect();
+    // D9's ESPs in the tree, each read on a private mount (the tree's
+    // copy is under the stick's /run, bound over the tree's for the dump).
+    for e in &tree_esps {
+        let inv = crate::boot::read_unmounted_esp(
+            sys,
+            &e.dev,
+            &e.dev,
+            &format!("{}/esp-{}", crate::boot::UNMOUNTED_ESP_MOUNTS, e.dev),
+            "its files",
+            |at| crate::boot::esp_inventory(sys, at),
+        )
+        .unwrap_or(Value::Null);
+        unmounted.push((e.dev.clone(), Some(e.path.clone()), inv));
+    }
     let boot = crate::boot::boot_json(
         sys,
         &packages,
@@ -2799,6 +2883,7 @@ mod tests {
             Some(crate::sys::SourceChroot {
                 altroot: "/mnt/bko-src".into(),
                 etc_upper: None,
+                ..Default::default()
             })
         };
         let host = |t: &crate::testutil::Tree, off: bool| {

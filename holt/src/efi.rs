@@ -871,6 +871,7 @@ mod tests {
             Some(crate::sys::SourceChroot {
                 altroot: "/mnt/bko-src".into(),
                 etc_upper: None,
+                ..Default::default()
             })
         };
         let lookup = |u: &str| {
@@ -950,6 +951,7 @@ mod tests {
             crate::sys::SourceChroot {
                 altroot: "/mnt/bko-src".into(),
                 etc_upper: None,
+                ..Default::default()
             },
         ));
         let o = offline_boot(&off, b.clone());

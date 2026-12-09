@@ -6319,6 +6319,17 @@ impl Builder<'_> {
             let extra = self.solus_esp_mount();
             ms.extend(extra);
         }
+        // The ESPs the installed system never mounts (load/espdir.rs,
+        // docs/design/stick-stacks.md D9): those a stick backup has under
+        // /run/bko-esp, and gpt-auto's at /efi or /boot, which no fstab
+        // line mounts.  Not where the system's own module has the tree.
+        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() {
+            let extra = self.tree_esp_mounts();
+            ms.extend(extra);
+            let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
+            let extra = self.gpt_auto_esp_mounts(&have);
+            ms.extend(extra);
+        }
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
@@ -6988,6 +6999,7 @@ impl Builder<'_> {
         let at = usize::from(out.first().is_some_and(Cmd::is_note));
         let mut first = self.be_activate_cmds();
         first.extend(self.be_unmount_cmds());
+        first.extend(self.tree_esp_unmount_cmds());
         out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out

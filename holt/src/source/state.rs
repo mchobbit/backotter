@@ -108,7 +108,53 @@ pub struct State {
     /// its root (`ABRoot`'s var/lib/abroot/etc/LABEL): a dump chrooted into
     /// the altroot reads /etc through it (`crate::sys::SourceChroot`).
     pub etc_upper: Option<String>,
+    /// The ESPs the installed system never mounts, mounted in the tree
+    /// under `crate::boot::TREE_ESP_DIR` (D9): what a dump chrooted into
+    /// the altroot lists there (`crate::sys::SourceChroot::tree_esps`).
+    pub tree_esps: Vec<crate::sys::TreeEsp>,
     pub steps: Vec<Step>,
+}
+
+/// The state's `tree_esps` as JSON.
+pub fn tree_esps_json(e: &[crate::sys::TreeEsp]) -> Vec<Value> {
+    e.iter()
+        .map(|x| {
+            Obj::new()
+                .set("dev", x.dev.as_str())
+                .set("path", x.path.as_str())
+                .set("options", x.options.as_str())
+                .build()
+        })
+        .collect()
+}
+
+/// A state document's `tree_esps`: the entries with a device that is a
+/// plain kernel name and a path right under `crate::boot::TREE_ESP_DIR`;
+/// anything else is left out.
+pub fn tree_esps_of(v: &Value) -> Vec<crate::sys::TreeEsp> {
+    let dir = format!("{}/", crate::boot::TREE_ESP_DIR);
+    v.get_arr("tree_esps")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| {
+            let dev = x.get_str("dev")?;
+            let path = x.get_str("path")?;
+            let key = path.strip_prefix(&dir)?;
+            let ok = |s: &str| {
+                !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            };
+            (ok(dev) && ok(key)).then(|| crate::sys::TreeEsp {
+                dev: dev.to_string(),
+                path: path.to_string(),
+                options: x.get_str("options").unwrap_or("ro").to_string(),
+            })
+        })
+        .collect()
 }
 
 impl State {
@@ -119,6 +165,10 @@ impl State {
             .set("version", env!("CARGO_PKG_VERSION"))
             .set("altroot", self.altroot.as_str())
             .set_some("etc_upper", self.etc_upper.as_deref())
+            .set_some(
+                "tree_esps",
+                (!self.tree_esps.is_empty()).then(|| tree_esps_json(&self.tree_esps)),
+            )
             .set(
                 "steps",
                 self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
@@ -160,6 +210,7 @@ impl State {
             path: path.to_string(),
             altroot,
             etc_upper: v.get_str("etc_upper").map(str::to_string),
+            tree_esps: tree_esps_of(&v),
             steps,
         }))
     }

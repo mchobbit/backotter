@@ -524,6 +524,15 @@ pub(crate) const PROXMOX_BOOT_UUIDS: &str = "/etc/kernel/proxmox-boot-uuids";
 /// Where dump mounts each of those ESPs, read-only, while it reads it.
 pub(crate) const UNMOUNTED_ESP_MOUNTS: &str = crate::sys::RUN_DIR;
 
+/// Where a backup's tree has the ESPs the installed system never mounts
+/// (an ESP copy beside a RAID's, proxmox-boot-tool's), one per directory
+/// named by its PARTUUID (docs/design/stick-stacks.md, D9): `bko-holt
+/// source open` mounts them there read-only, the dump lists them in
+/// boot.esps and backup_sources at that path, and load mounts each
+/// restored one there for the restore, then unmounts it and removes the
+/// directories (`crate::load::espdir`), as it does `/run/bko-be`.
+pub(crate) const TREE_ESP_DIR: &str = "/run/bko-esp";
+
 /// One ESP proxmox-boot-tool keeps: its volume ID, the partition it is
 /// (None: nothing has that ID), and what a read of it found (`mode` is
 /// proxmox-boot-tool's: "systemd-boot", "grub-efi" or "grub-bios").
@@ -1636,8 +1645,9 @@ fn with_solus_kernels(
 /// ostree system (`crate::ostree::json`); `proxmox` is `boot.proxmox_boot`
 /// (`proxmox_boot_json`), whose ESPs that aren't mounted join boot.esps with
 /// `mounted_at` null; `unmounted` are other ESPs nothing mounts, read
-/// elsewhere (device, contents: `TrueNAS`'s, `crate::truenas`), which join it
-/// the same way after them; `zfs_tools` is storage.zfs.tools, whose boot
+/// elsewhere (device, where the backup's tree has it, contents: `TrueNAS`'s,
+/// `crate::truenas`, at none; those `bko-holt source open` mounted under
+/// `TREE_ESP_DIR`, at theirs), which join it the same way after them; `zfs_tools` is storage.zfs.tools, whose boot
 /// environments boot.zfsbootmenu lists when a mounted ESP holds a
 /// `ZFSBootMenu` image (`crate::zfsbootmenu`).
 #[allow(clippy::too_many_arguments)]
@@ -1649,7 +1659,7 @@ pub(crate) fn boot_json(
     mbr_codes: Vec<(String, String)>,
     ostree: Option<Value>,
     proxmox: Option<ProxmoxBoot>,
-    unmounted: &[(String, Value)],
+    unmounted: &[(String, Option<String>, Value)],
     zfs_tools: &Value,
 ) -> Value {
     let running = sys.read_trim("/proc/sys/kernel/osrelease");
@@ -1685,16 +1695,16 @@ pub(crate) fn boot_json(
             ));
         }
     }
-    read.extend(
-        unmounted
-            .iter()
-            .map(|(dev, inv)| (dev.clone(), None, inv.clone(), None)),
-    );
     // ZFSBootMenu's images, on the mounted ESPs.
     let mounted_esps: Vec<(String, String, Value)> = read
         .iter()
         .filter_map(|(d, m, inv, _)| m.as_ref().map(|m| (d.clone(), m.clone(), inv.clone())))
         .collect();
+    read.extend(
+        unmounted
+            .iter()
+            .map(|(dev, at, inv)| (dev.clone(), at.clone(), inv.clone(), None)),
+    );
     let zbm_images = crate::zfsbootmenu::find_images(
         sys,
         &mounted_esps,

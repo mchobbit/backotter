@@ -1,0 +1,211 @@
+//! D9 (docs/design/stick-stacks.md): a dump made in a tree `bko-holt source
+//! open` opened, where an ESP copy the installed system never mounts is in
+//! the tree at /run/bko-esp/PARTUUID; and load's side of it.
+
+use super::*;
+use crate::sys::{SourceChroot, TreeEsp};
+
+const COPY_PU: &str = "0c0c0c0c-0000-4000-8000-000000000001";
+
+/// Chopin's layout (`uefi_shim`) and a second disk holding a copy of its
+/// ESP, which source open mounted in the tree (the line in mountinfo, under
+/// the stick's /run bound over the tree's for the dump).
+fn with_copy() -> Tree {
+    let t = uefi_shim();
+    let mut img = vec![0u8; 48 * MIB];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "6f1c2c3d-0000-4000-8000-00000000bbbb",
+            parts: vec![(ESP, COPY_PU, 2048, 73727, 0, "")],
+        },
+    );
+    put(&mut img, 2048, &fat::sample::fat32(71680, 0x5678_abcd, ""));
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.disk("nvme2n1", "259:3", &img, 512)
+        .partition("nvme2n1", "nvme2n1p1", "259:4", 1, 2048, 71680, &img)
+        .file("/sys/block/nvme2n1/device/model", "CT2000P3SSD8\n")
+        .file("/sys/block/nvme2n1/device/serial", "2240E6789ABD\n")
+        .file(
+            "/proc/self/mountinfo",
+            format!("{mi}40 26 0:40 / /run rw,nosuid,nodev shared:9 - tmpfs bko-tree-run rw,size=1024k,mode=755\n41 40 259:4 / /run/bko-esp/{COPY_PU} ro,relatime shared:10 - vfat /dev/nvme2n1p1 ro,fmask=0077\n42 26 0:41 / /run rw,nosuid,nodev shared:11 - tmpfs tmpfs rw,mode=755\n"),
+        )
+        // What the dump's own read-only mount of the copy shows.
+        .file(&format!("{}/esp-nvme2n1p1/EFI/debian/shimx64.efi", crate::sys::RUN_DIR), vec![1u8; 300])
+        .file(&format!("{}/esp-nvme2n1p1/EFI/debian/grubx64.efi", crate::sys::RUN_DIR), vec![2u8; 400]);
+    t
+}
+
+fn dump(t: &Tree) -> Value {
+    let runner = FakeRunner::default()
+        .with(
+            &format!(
+                "mount -t vfat -o ro,noexec,nodev,nosuid /dev/nvme2n1p1 {}/esp-nvme2n1p1",
+                crate::sys::RUN_DIR
+            ),
+            "",
+        )
+        .with(&format!("umount {}/esp-nvme2n1p1", crate::sys::RUN_DIR), "");
+    let sys = Sys::new(t.root(), Box::new(runner), true).with_source(Some(SourceChroot {
+        altroot: "/mnt/bko-src".into(),
+        etc_upper: None,
+        tree_esps: vec![TreeEsp {
+            dev: "nvme2n1p1".into(),
+            path: format!("/run/bko-esp/{COPY_PU}"),
+            options: "ro,umask=0077,utf8".into(),
+        }],
+    }));
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
+        panic!("redaction: {e}");
+    }
+    v
+}
+
+#[test]
+fn an_esp_copy_in_the_tree_is_in_boot_esps_and_backup_sources() {
+    let t = with_copy();
+    let v = dump(&t);
+    let path = format!("/run/bko-esp/{COPY_PU}");
+    // boot.esps: fstab's first (D10), the copy after it, read on its own
+    // mount, at its path in the tree.
+    let esps = arr(&v, &["boot", "esps"]);
+    assert_eq!(
+        esps.len(),
+        2,
+        "{}",
+        v.at(&["boot", "esps"]).unwrap().pretty()
+    );
+    assert_eq!(s(&esps[0], &["device"]), "nvme1n1p1");
+    assert_eq!(s(&esps[0], &["mounted_at"]), "/boot/efi");
+    assert_eq!(s(&esps[1], &["device"]), "nvme2n1p1");
+    assert_eq!(s(&esps[1], &["mounted_at"]), path);
+    assert_eq!(arr(&esps[1], &["contents", "files"]).len(), 2);
+    // backup_sources: the copy, with the mount a backup makes; not as a
+    // mount the running system has.
+    let src = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .find(|b| b.get("path").and_then(Value::as_str) == Some(path.as_str()))
+        .unwrap_or_else(|| panic!("{}", v.at(&["storage", "backup_sources"]).unwrap().pretty()));
+    assert!(src.get("from").unwrap().is_null());
+    assert_eq!(s(src, &["device"]), "nvme2n1p1");
+    assert_eq!(s(src, &["mount", "fstype"]), "vfat");
+    assert_eq!(s(src, &["mount", "options"]), "ro");
+    assert!(
+        !arr(&v, &["storage", "mounts"])
+            .iter()
+            .any(|m| m.get("target").and_then(Value::as_str) == Some(path.as_str()))
+    );
+}
+
+#[test]
+fn load_fills_the_copy_and_takes_its_directories_away() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let t = with_copy();
+    let v = dump(&t);
+    let layout = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let plan = commands::build(
+        &layout,
+        &opts,
+        &Mapping {
+            pairs: vec![
+                ("nvme1n1".into(), "vda".into()),
+                ("nvme2n1".into(), "vdb".into()),
+            ],
+            ..Mapping::default()
+        },
+    );
+    let tgt = opts.target.clone();
+    let line = |c: &commands::Cmd| c.argv.join(" ");
+    let mount: Vec<String> = plan.stage(Stage::Mount).iter().map(line).collect();
+    let copy = format!("{tgt}/run/bko-esp/{COPY_PU}");
+    let at = mount
+        .iter()
+        .position(|c| {
+            c.starts_with("mount -t vfat -o ") && c.ends_with(&format!("/dev/vdb1 {copy}"))
+        })
+        .unwrap_or_else(|| panic!("{mount:#?}"));
+    assert!(
+        mount[..at].contains(&format!("mkdir -p {copy}")),
+        "{mount:#?}"
+    );
+    let boot: Vec<String> = plan.stage(Stage::Boot).iter().map(line).collect();
+    let off = boot
+        .iter()
+        .position(|c| c == &format!("sh -c ! mountpoint -q {copy} || umount {copy}"))
+        .unwrap_or_else(|| panic!("{boot:#?}"));
+    let rm = &boot[off + 1];
+    assert!(
+        rm.contains(&format!("rmdir {copy}")) && rm.contains(&format!("rmdir {tgt}/run/bko-esp")),
+        "{rm}"
+    );
+    assert!(
+        rm.contains(&format!("touch -r {tgt}/run"))
+            && rm.contains(&format!("touch -c -r \"$r\" {tgt}/run")),
+        "{rm}"
+    );
+    // Before anything the boot stage does in the tree.
+    assert!(off <= 2, "{boot:#?}");
+    assert!(
+        !plan.problems.iter().any(|p| p.contains("bko-esp")),
+        "{:?}",
+        plan.problems
+    );
+}
+
+/// gpt-auto: an ESP at /efi that no fstab line mounts, which the backup
+/// has there, is mounted there for the restore.
+#[test]
+fn load_mounts_a_gpt_auto_esp_where_the_dump_had_it() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let t = uefi_shim();
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo"))
+        .unwrap()
+        .replace("/boot/efi", "/efi");
+    t.file("/proc/self/mountinfo", mi).file(
+        "/etc/fstab",
+        "UUID=10111213-1415-1617-1819-1a1b1c1d1e1f / ext4 errors=remount-ro 0 1\n",
+    );
+    for f in ["shimx64.efi", "grubx64.efi", "mmx64.efi", "grub.cfg"] {
+        let from = format!("/boot/efi/EFI/debian/{f}");
+        let data = std::fs::read(t.p(&from)).unwrap();
+        t.file(&format!("/efi/EFI/debian/{f}"), data);
+    }
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
+    let layout = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let plan = commands::build(
+        &layout,
+        &opts,
+        &Mapping {
+            pairs: vec![("nvme1n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    let tgt = opts.target.clone();
+    let mount: Vec<String> = plan
+        .stage(Stage::Mount)
+        .iter()
+        .map(|c| c.argv.join(" "))
+        .collect();
+    assert!(
+        mount
+            .iter()
+            .any(|c| c.starts_with("mount -t vfat -o ")
+                && c.ends_with(&format!("/dev/vda1 {tgt}/efi"))),
+        "{mount:#?}"
+    );
+    assert!(
+        plan.notes.iter().any(|n| n.contains("gpt-auto")),
+        "{:?}",
+        plan.notes
+    );
+}

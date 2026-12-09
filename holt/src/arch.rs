@@ -776,6 +776,7 @@ mod tests {
                 crate::sys::SourceChroot {
                     altroot: "/mnt/bko-src".into(),
                     etc_upper: None,
+                    ..Default::default()
                 }
             }));
         let os = crate::osrel::read(&sys);

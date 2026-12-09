@@ -381,6 +381,22 @@ pub struct SourceChroot {
     /// system mounts over /etc and the opener doesn't: the dump reads /etc
     /// through it as the running system would (`Sys::p`).
     pub etc_upper: Option<String>,
+    /// The ESPs the installed system never mounts that the opener mounted
+    /// in the tree under `crate::boot::TREE_ESP_DIR` for the backup
+    /// (docs/design/stick-stacks.md, D9): the dump lists each in boot.esps
+    /// and backup_sources at its path, reading it on its own mount (the
+    /// stick's /run, bound over the tree's for the dump, hides the tree's).
+    pub tree_esps: Vec<TreeEsp>,
+}
+
+/// An ESP in the opened tree that the installed system never mounts: its
+/// kernel name (vdb1), its path in the tree (/run/bko-esp/PARTUUID) and
+/// the options the opener mounted it with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeEsp {
+    pub dev: String,
+    pub path: String,
+    pub options: String,
 }
 
 pub struct Sys {
@@ -2371,6 +2387,7 @@ mod tests {
             SourceChroot {
                 altroot: "/mnt/bko-src".into(),
                 etc_upper: Some(up.trim_start_matches('/').into()),
+                ..Default::default()
             },
         ));
         assert_eq!(run.read("/etc/fstab").as_deref(), Some(""));

@@ -695,7 +695,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   cap, so the largest partition takes all a bigger disk's room, or shrinks
   as far as the data lets it.  Once per disk; a disk's own `--fit` wins over
   `--fit-largest`.  An SRC that isn't a disk of the layout is refused, and so
-  is `--fit` with `--reformat`.
+  is `--fit` with `--reformat`; an SRC of the layout with no target here
+  gets a note that nothing is fitted for it.
 - `--target DIR`: where `mount` builds the tree, default `/mnt/bko-target`.
 - `--new-uuids`: give every layer new identifiers, and have `boot` rewrite
   everything that names them.  Off by default.
@@ -994,7 +995,10 @@ except that the "target is smaller" problem now names the flag.
   logical volume changes, except that a group with thin pools gives them
   all to its largest one.  A thin pool may shrink to the data its source had
   in use and no further (a dump without that figure is refused); its thin
-  LVs keep their virtual sizes.
+  LVs keep their virtual sizes.  So growing never grows what is mounted
+  there: the size verdicts say so (`sizes[].grow.mount_stays`, as for a
+  filesystem that didn't fill its device), and the screens name the
+  partition, not `/` (holt-json.md's open question 37).
 - **Does the data still fit.** For every filesystem that would shrink, the
   dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else
   the superblock's free blocks) must leave `shrink + max(1 GiB, 5% of what's
@@ -1012,8 +1016,10 @@ except that the "target is smaller" problem now names the flag.
   refusal, since the table is then wiped anyway.  The partition record
   (`target::records`) keeps a `fit FLAG` line for each fitted disk, so the
   refusal names the very flag that wrote it; without that line (a table one
-  of the forms writes the same) it names every form that gives that table,
-  e.g. `--fit-largest 8 or --fit vda=8`.  The fit line is left out when a
+  of the forms writes the same) it names the least `--fit` that gives that
+  table, one flag a client can pass back, and the text adds the
+  `--fit-largest` that writes the same on this disk: `--fit vda=8, or
+  --fit-largest 8 on this disk`.  The fit line is left out when a
   stage compares the record, so a run with the same fit by the other form
   goes on.
 

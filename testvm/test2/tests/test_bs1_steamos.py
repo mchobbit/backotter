@@ -797,6 +797,26 @@ class TestWiring(unittest.TestCase):
         self.assertIn('echo a >"$U/bko-slot"', t)
         keep = t[t.index("keep=("):t.index(")", t.index("keep=("))]
         self.assertNotIn("bko-slot", keep)
+        # The keep list's directory opaque in var-A's upper, with the lower's
+        # entries: a merged one made offline hangs 3.8's post-install (S9).
+        self.assertIn('cp -a "$L/atomic-update.conf.d/." "$d/"', t)
+        self.assertIn('os.setxattr(sys.argv[1], "trusted.overlay.opaque", b"y")', t)
+        self.assertLess(t.index('"trusted.overlay.opaque", b"y"'), t.index('>"$U/atomic-update.conf.d/bko.conf"'))
+
+    def test_bootstrap_qemu_bounded(self):
+        # The rehearsal: no SSH command without a bound, the update detached
+        # and polled, a dead guest's QEMU killed by its pid only.
+        t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()
+        self.assertNotIn("timeout 4000", t)
+        self.assertIn('on() { on_t 120 "$@"; }', t)
+        self.assertIn("systemd-run --quiet --collect --unit=bko-update", t)
+        self.assertIn("update_wait 3600", t)
+        self.assertNotRegex(t, r"\b(pkill|killall|pgrep)\b")
+        self.assertRegex(t, r'kill "\$qemu_pid"')
+        self.assertIn("ForwardToConsole=yes", t)
+        # A failing assignment from a dead guest doesn't end the script (set -e).
+        for v in ("cur", "fa", "fb"):
+            self.assertRegex(t, rf"{v}=\$\(on root [^\n]*\) \|\| {v}=\"\"")
 
     def test_bootstrap_refuses(self):
         # Not the rescue stick, or not root: it stops before anything else.

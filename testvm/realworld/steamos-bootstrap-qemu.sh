@@ -34,13 +34,25 @@
 #   first    the disk alone, from NVRAM: SSH as root with the fixed host
 #            key, ID=steamos, slot A (rootfs-A) with /etc/bko-slot "a", the
 #            hostname, A.conf's boot-attempts back to 0 after the boot unit
-#   update   steamos-update check, then steamos-update over SSH (holo-update
-#            on 3.9), reboot_for_update set; a reboot comes up in slot B on a
+#   update   steamos-update check, then steamos-update (holo-update on
+#            3.9), detached in the guest (systemd-run, its exit status in
+#            /run/bko-update.exit, polled: an hour at most, and the guest
+#            silent on SSH for 10 min fails it), reboot_for_update set; the
+#            serial console in B's grub.cfg; a reboot comes up in slot B on a
 #            newer build with its own rootfs fsid, its boot-attempts 0, and
 #            gets /etc/bko-slot "b"; nothing waits for a reboot or a sync
 #   bs1      the disk as a guest dir (WORK_DIR/guest: the disk, root's key,
 #            the NVRAM with SteamOS's entry, --no-secure-boot) for
 #            bs1-qemu.py, whose own checks must PASS
+#
+# Every boot of the installed disk has its journal on the serial console
+# (console-NAME.log; a /run drop-in for journald, made once SSH answers), and
+# each slot's grub.cfg gets console=ttyS0 once the slot has booted (3.8.14's
+# first boot of a slot rewrites it: kdumpst-init) or been written (the
+# update), so the kernel's lines are there too from the next boot on.  Every
+# SSH command has a bound (on: 120 s; on_t: its own), and a guest that stops
+# answering fails its step, its QEMU (only this script's, by its pid) killed,
+# and the steps after it are skipped.
 #
 # DISK_DIR=DIR puts the NVMe disk's image in DIR instead (a cool disk).
 #
@@ -98,7 +110,8 @@ rm -rf "$W/drive.d"
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
       -o HostKeyAlias=steamos-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
-on() { local who=$1; shift; timeout 4000 ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
+on_t() { local t=$1 who=$2; shift 2; timeout "$t" ssh "${OPTS[@]}" "$who@127.0.0.1" "$@" </dev/null; }   # on_t SECONDS USER CMD
+on() { on_t 120 "$@"; }
 
 qemu_pid=
 vm() {      # vm NAME [rescue]: starts QEMU in the background
@@ -122,15 +135,25 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
-    on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 180); do kill -0 "$qemu_pid" 2>/dev/null || { qemu_pid=; return 0; }; sleep 1; done
-    kill "$qemu_pid" 2>/dev/null; sleep 3; kill -9 "$qemu_pid" 2>/dev/null || true
+vm_kill() {     # this script's QEMU (by its pid) killed, if it still runs
+    [[ -n $qemu_pid ]] || return 0
+    if kill "$qemu_pid" 2>/dev/null; then
+        sleep 3; kill -9 "$qemu_pid" 2>/dev/null || true
+    fi
+    wait "$qemu_pid" 2>/dev/null || true
     qemu_pid=
+}
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+    [[ -n $qemu_pid ]] || return 0
+    on "$1" "$2" >/dev/null 2>&1 || true
+    for _ in $(seq 180); do kill -0 "$qemu_pid" 2>/dev/null || { wait "$qemu_pid" 2>/dev/null || true; qemu_pid=; return 0; }; sleep 1; done
+    echo "  (QEMU didn't power off in 180 s: killed)"
+    vm_kill
 }
 reboot_wait() {     # reboot_wait CMD: CMD reboots; then waits for a new boot ID
     local old new end
     old=$(on root cat /proc/sys/kernel/random/boot_id) || return 1
+    [[ -n $old ]] || return 1
     on root "$1" >/dev/null 2>&1 || true
     end=$((SECONDS + 900))
     while ((SECONDS < end)); do
@@ -142,6 +165,32 @@ reboot_wait() {     # reboot_wait CMD: CMD reboots; then waits for a new boot ID
     return 1
 }
 trap '[[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
+dead() {        # dead NAME WHAT: a guest that stopped answering: its console's last word, FAIL, its QEMU killed
+    echo "  FAIL  $2 (console-$1.log)"
+    fails+=("$2")
+    grep -a -E 'blocked for more than|post-install|rauc|atomupd|fsfreeze|Kernel panic|Out of memory' "$W/console-$1.log" 2>/dev/null |
+        grep -av Assembling | tail -n 12 | sed 's/^/        /' || true
+    vm_kill
+}
+update_rc=""
+update_wait() {     # update_wait SECONDS: polls the detached update; update_rc its exit status
+    local end=$((SECONDS + $1)) heard=$SECONDS said=$SECONDS out
+    update_rc=""
+    while ((SECONDS < end)); do
+        kill -0 "$qemu_pid" 2>/dev/null || { echo "  QEMU is gone"; return 1; }
+        if out=$(on_t 60 root "$UPDATE_POLL" 2>/dev/null); then
+            heard=$SECONDS
+            if [[ $out == exit\ * ]]; then update_rc=${out#exit }; return 0; fi
+            if ((SECONDS - said >= 120)); then echo "  ($((SECONDS - t1)) s: ${out#running })"; said=$SECONDS; fi
+        elif ((SECONDS - heard >= 600)); then
+            echo "  the guest hasn't answered on SSH for $((SECONDS - heard)) s"
+            return 1
+        fi
+        sleep 20
+    done
+    echo "  no exit status after $1 s"
+    return 1
+}
 
 # The running slot, its conf's boot-attempts back to 0 once the boot unit
 # (holo-boot on 3.9, steamos-boot on 3.8) marked the boot good, and nothing
@@ -154,6 +203,28 @@ for i in $(seq 90); do
     sleep 5
 done
 head -n 8 /esp/SteamOS/conf/$s.conf; ls -la /run/steamos-atomupd; exit 1'
+# The journal onto the serial console for this boot, from /run only (S9's
+# first run hung with no kernel console and no SSH login: its story was in
+# the disk's journal alone).
+JOURNAL_SERIAL='mkdir -p /run/systemd/journald.conf.d &&
+printf "[Journal]\nForwardToConsole=yes\nTTYPath=/dev/ttyS0\nMaxLevelConsole=info\n" >/run/systemd/journald.conf.d/50-bko-serial.conf &&
+systemctl restart systemd-journald'
+# grub_serial GRUB_CFG: the serial console on its kernel lines (make-steamos.sh's, vm-update's).
+GRUB_SERIAL='grub_serial() {
+    grep -q console=ttyS0 "$1" || sed -i -E "/^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]/ s/\$/ console=ttyS0,115200/" "$1"
+    grep -q console=ttyS0 "$1" && sync
+}'
+# steamos-update, detached from the SSH session (atomupd reads stdin: none):
+# its output in /run/bko-update.log, its exit status in /run/bko-update.exit.
+UPDATE_START='rm -f /run/bko-update.exit /run/bko-update.log
+cat >/run/bko-update.sh <<"EOS"
+u=$(command -v holo-update || command -v steamos-update)
+"$u" </dev/null >/run/bko-update.log 2>&1
+echo $? >/run/bko-update.exit
+EOS
+systemd-run --quiet --collect --unit=bko-update /bin/sh /run/bko-update.sh'
+UPDATE_POLL='if [ -e /run/bko-update.exit ]; then echo "exit $(cat /run/bko-update.exit)"
+else echo "running $(tail -c 400 /run/bko-update.log 2>/dev/null | tr "\r" "\n" | grep -a "%" | tail -n 1 | tr -cd "[:print:]")"; fi'
 
 echo "== rescue: the stick, a blank $SERIAL and the drive"
 vm rescue rescue
@@ -191,39 +262,70 @@ if ((${#fails[@]} == 0)); then
     # The first boot grows home and makes the offload binds: slow.
     if wait_ssh root 900; then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
+        on root "$JOURNAL_SERIAL" || echo "  (the journal isn't on the serial console)"
         on root 'cat /etc/os-release; cat /etc/steamos-atomupd/manifest.json; echo; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,UUID,PARTUUID;
                  findmnt; efibootmgr -v | grep -Ev "^ +(dp|data):"; systemctl --failed --no-legend --plain' >"$W/first-facts.txt" 2>&1 || true
         check "os-release says ID=steamos" grep -qx 'ID=steamos' "$W/first-facts.txt"
         check "slot A booted" test "$(on root "$SLOT")" = A
         check "/etc/bko-slot is a" test "$(on root cat /etc/bko-slot)" = a
         check "the hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
-        check "the boot settled: A.conf's boot-attempts 0, nothing pending" on root "$SETTLED"
-        cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'")
+        check "the boot settled: A.conf's boot-attempts 0, nothing pending" on_t 900 root "$SETTLED"
+        cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'") || cur=""
         check "the firmware booted Boot$cur, SteamOS's entry" test "$cur" = "$entry"
-        fa=$(on root 'lsblk -no UUID /dev/disk/by-partlabel/rootfs-A')
+        fa=$(on root 'lsblk -no UUID /dev/disk/by-partlabel/rootfs-A') || fa=""
+        # After the boot settled: kdumpst-init's grub.cfg is written by then.
+        check "the serial console in A's grub.cfg" on root "$GRUB_SERIAL"'; ls /efi/EFI >/dev/null; grub_serial /efi/EFI/steamos/grub.cfg'
+        # The keep list's directory isn't merged (steamos-bootstrap.sh): 3.8's
+        # post-install would hang on its first lookup, with /var frozen.
+        check "/etc/atomic-update.conf.d is opaque in A's upper" on root \
+            'python3 -c "import os, sys; sys.exit(os.getxattr(sys.argv[1], \"trusted.overlay.opaque\") != b\"y\")" /var/lib/overlays/etc/upper/atomic-update.conf.d'
 
         echo "== update: into slot B"
-        on root 'u=$(command -v holo-update || command -v steamos-update); "$u" check' >"$W/update-check.log" 2>&1 && urc=0 || urc=$?
+        on_t 600 root 'u=$(command -v holo-update || command -v steamos-update); "$u" check' >"$W/update-check.log" 2>&1 && urc=0 || urc=$?
         check "an update is offered (steamos-update check: exit $urc)" test "$urc" = 0
         t1=$SECONDS
-        on root 'u=$(command -v holo-update || command -v steamos-update); "$u"' >"$W/update.log" 2>&1 && urc=0 || urc=$?
-        echo "  steamos-update: exit $urc after $((SECONDS - t1)) s (update.log)"
-        check "steamos-update wrote slot B and waits for its reboot" on root 'test -e /run/steamos-atomupd/reboot_for_update'
-        check "the reboot comes up" reboot_wait 'systemctl reboot'
-        check "slot B booted" test "$(on root "$SLOT")" = B
-        check "the boot settled: B.conf's boot-attempts 0, nothing pending" on root "$SETTLED"
-        fb=$(on root 'lsblk -no UUID /dev/disk/by-partlabel/rootfs-B')
-        check "rootfs-B has its own fsid ($fb, A's $fa)" test -n "$fb" -a "$fb" != "$fa"
-        on root 'cat /etc/os-release; cat /etc/steamos-atomupd/manifest.json; echo; systemctl --failed --no-legend --plain;
-                 cat /etc/atomic-update.conf.d/bko.conf' >"$W/b-facts.txt" 2>&1 || true
-        check "B is another build than A's 20260707.10" sh -c "! grep -q 'BUILD_ID=20260707.10' '$W/b-facts.txt'"
-        check "B keeps the seed: sshd on, the keep file" on root 'systemctl is-enabled -q sshd.service && test -s /etc/atomic-update.conf.d/bko.conf'
-        check "/etc/bko-slot b, in B's upper" on root 'echo b >/etc/bko-slot && sync && test "$(cat /etc/bko-slot)" = b'
+        if ! on root "$UPDATE_START"; then
+            dead first "steamos-update starts (systemd-run)"
+        elif ! update_wait 3600; then
+            on_t 60 root 'cat /run/bko-update.log' >"$W/update.log" 2>&1 || true
+            dead first "steamos-update ends, within the hour and with the guest answering ($((SECONDS - t1)) s; update.log)"
+        else
+            on_t 60 root 'cat /run/bko-update.log' >"$W/update.log" 2>&1 || true
+            echo "  steamos-update: exit $update_rc after $((SECONDS - t1)) s (update.log)"
+            nf=${#fails[@]}
+            check "steamos-update exits 0" test "$update_rc" = 0
+            check "steamos-update wrote slot B and waits for its reboot" on root 'test -e /run/steamos-atomupd/reboot_for_update'
+            upd_ok=yes; ((${#fails[@]} == nf)) || upd_ok=no
+            if [[ $upd_ok == no ]]; then
+                on root 'journalctl -b -q --no-pager -n 60 -u atomupd.service -u rauc.service' >"$W/update-journal.txt" 2>&1 || true
+                echo "  (no reboot into B: the update didn't finish; update-journal.txt)"
+            else
+                # The update wrote B's grub.cfg afresh: the console goes in before its first boot.
+                check "the serial console in B's grub.cfg" on root "$GRUB_SERIAL"'
+                    d=$(mktemp -d) && mount /dev/disk/by-partlabel/efi-B "$d" || exit 1
+                    grub_serial "$d/EFI/steamos/grub.cfg"; r=$?
+                    umount "$d" 2>/dev/null || { sync; umount -l "$d"; }
+                    rmdir "$d"; exit $r'
+            fi
+            if [[ $upd_ok == yes ]] && reboot_wait 'systemctl reboot'; then
+                echo "  ok    the reboot comes up"
+                on root "$JOURNAL_SERIAL" || echo "  (the journal isn't on the serial console)"
+                check "slot B booted" test "$(on root "$SLOT")" = B
+                check "the boot settled: B.conf's boot-attempts 0, nothing pending" on_t 900 root "$SETTLED"
+                fb=$(on root 'lsblk -no UUID /dev/disk/by-partlabel/rootfs-B') || fb=""
+                check "rootfs-B has its own fsid ($fb, A's $fa)" test -n "$fb" -a "$fb" != "$fa"
+                on root 'cat /etc/os-release; cat /etc/steamos-atomupd/manifest.json; echo; systemctl --failed --no-legend --plain;
+                         cat /etc/atomic-update.conf.d/bko.conf' >"$W/b-facts.txt" 2>&1 || true
+                check "B is another build than A's 20260707.10" sh -c "grep -q '^BUILD_ID=' '$W/b-facts.txt' && ! grep -q 'BUILD_ID=20260707.10' '$W/b-facts.txt'"
+                check "B keeps the seed: sshd on, the keep file" on root 'systemctl is-enabled -q sshd.service && test -s /etc/atomic-update.conf.d/bko.conf'
+                check "/etc/bko-slot b, in B's upper" on root 'echo b >/etc/bko-slot && sync && test "$(cat /etc/bko-slot)" = b'
+            elif [[ $upd_ok == yes ]]; then
+                dead first "the reboot into B comes up on SSH"
+            fi
+        fi
         vm_off root 'systemctl poweroff'
     else
-        echo "  FAIL  the installed disk never answered on SSH (console-first.log)"
-        fails+=(first-boot)
-        vm_off root 'systemctl poweroff'
+        dead first "the installed disk never answered on SSH"
     fi
 fi
 

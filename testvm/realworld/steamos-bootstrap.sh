@@ -45,7 +45,8 @@
 #     also read from /etc/ssh/bko_authorized_keys/%u: root's home is an
 #     offload bind made at the first boot); the fixed host key; the hostname;
 #     the image user's password hash (if given); the keep file
-#     atomic-update.conf.d/bko.conf, so all of it survives updates; and
+#     atomic-update.conf.d/bko.conf, so all of it survives updates (its
+#     directory opaque, with the lower's entries: see there); and
 #     bko-slot "a" (never keep-listed: each slot has its own letter).
 #     A.conf's boot-requested-at on the ESP, so the first boot is A, as the
 #     guest's install.sh does (B has no GRUB in the system image, so steamcl
@@ -152,7 +153,7 @@ if [[ -f $SB_VAR && $(od -An -t u1 -j 4 -N 1 "$SB_VAR" | tr -d ' ') == 1 ]]; the
     die "Secure Boot is on: steamcl isn't signed; turn it off in the firmware's setup first"
 fi
 for t in sgdisk wipefs blkid lsblk findmnt efibootmgr sha256sum dd udevadm blockdev partx install \
-    mountpoint ssh-keygen od awk; do
+    mountpoint ssh-keygen od awk python3; do
     command -v "$t" >/dev/null || die "the stick has no $t"
 done
 # The image's decompressor: zstd, or Python's own (3.14's compression.zstd).
@@ -323,7 +324,26 @@ EOF
 fi
 # The keep list's own extension point: post-install copies these into the
 # updated slot's upper.  bs1-adopt adds its own lines to the same file.
-install -d -m 755 "$U/atomic-update.conf.d"
+# The directory is in the lower too (Valve's example list), so overlayfs
+# would merge the two, and a merged directory made offline has no
+# trusted.overlay.origin: overlayfs writes one onto the upper (var-A) at the
+# directory's first lookup.  Nothing looks this one up at boot; 3.8's
+# post-install.sh does first, in its glob over /etc/atomic-update.conf.d/
+# *.conf, while it holds /var frozen (fsfreeze -f /var around its var sync).
+# That lookup then waits for a thaw its own script holds: the update never
+# ends, and every writer of /var (an SSH login's pam_lastlog2, logind) hangs
+# with it until a power-off (S9's rehearsal, 2026-12-09).  So the upper's
+# directory is opaque (trusted.overlay.opaque y: nothing merged, nothing
+# written at a lookup) and holds the lower's entries itself: /etc lists the
+# same files.  Only var-A's: an update's var sync copies no xattrs, and 3.9's
+# post-install freezes nothing.
+d=$U/atomic-update.conf.d
+install -d -m 755 "$d"
+[[ ! -d $L/atomic-update.conf.d ]] || cp -a "$L/atomic-update.conf.d/." "$d/"
+python3 -c 'import os, sys; os.setxattr(sys.argv[1], "trusted.overlay.opaque", b"y")' "$d" ||
+    die "can't make $d opaque (trusted.overlay.opaque)"
+[[ $(python3 -c 'import os, sys; print(os.getxattr(sys.argv[1], "trusted.overlay.opaque").decode())' "$d") == y ]] ||
+    die "$d isn't opaque"
 {
     echo "# BackShot1 (steamos-bootstrap.sh): the seed, kept across updates."
     printf '%s\n' "${keep[@]}"

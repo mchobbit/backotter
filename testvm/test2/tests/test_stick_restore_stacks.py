@@ -1,0 +1,411 @@
+"""bko-stick-restore on stacked backups (docs/design/stick-stacks.md, step S5):
+bko-stick-stacks (heal, keys, tokens, needs-keys) on the corpus's dumps, and
+bko-stick-restore's key questions (key_old, key_new, ask_keys), snap_text and
+token_words, run alone against fakes.
+
+cryptsetup is a fake (a key opens a "header" when its bytes are the ones in
+HEADER.pass); nothing here can reach a disk.  Runs anywhere with bash (3.2
+too) and python3."""
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    raise unittest.SkipTest("bko-stick-restore's tests don't run as root")
+
+TESTS = Path(__file__).resolve().parent
+REPO = TESTS.parent.parent.parent
+BIN = REPO / "stick" / "layer" / "usr" / "local" / "bin"
+SCRIPT = BIN / "bko-stick-restore"
+LIB = BIN / "bko-stick-lib"
+STACKS = BIN / "bko-stick-stacks"
+CORPUS = REPO / "holt" / "tests" / "corpus"
+BASH = shutil.which("bash")
+OLD = "old horse 7"
+NEW = "new battery staple"
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def function(text, name):
+    m = re.search(rf"^{name}\(\) \{{.*?^\}}\n", text, re.M | re.S)
+    assert m, f"no {name}() in bko-stick-restore"
+    return m.group(0)
+
+
+def corpus(guest):
+    return json.loads((CORPUS / guest / "src.json").read_text())
+
+
+def drop_disk(d, disk):
+    """D: as the stick dumps a source with DISK missing (S3): no disk, no member."""
+    s = d["storage"]
+    s["disks"] = [k for k in s["disks"] if k["name"] != disk]
+    for m in s.get("md_arrays") or []:
+        m["md"]["members"] = [x for x in m["md"]["members"] if not x["device"].startswith(disk)]
+        if isinstance(m.get("slaves"), list):
+            m["slaves"] = [x for x in m["slaves"] if not x.startswith(disk)]
+    for p in ((s.get("zfs") or {}).get("tools") or {}).get("imported_pools") or []:
+        def walk(v):
+            if isinstance(v, dict):
+                if v.get("vdev_type") == "disk" and str(v.get("path", "")).startswith("/dev/" + disk):
+                    v["state"] = "UNAVAIL"
+                for x in v.values():
+                    walk(x)
+        walk(p.get("vdevs"))
+    return d
+
+
+def stacks(*args):
+    return subprocess.run(["python3", str(STACKS), *map(str, args)], capture_output=True, text=True, timeout=60)
+
+
+@unittest.skipUnless((CORPUS / "ubuntu26-raid" / "src.json").exists(), "needs the holt corpus")
+class Heal(unittest.TestCase):
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bko-s5-heal-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def heal(self, d, doc=None):
+        (self.t / "in.json").write_text(json.dumps(d))
+        docp = "-"
+        if doc is not None:
+            docp = self.t / "doc.json"
+            docp.write_text(json.dumps(doc))
+        r = stacks("heal", self.t / "in.json", docp, self.t / "h.json", self.t / "d.json")
+        lines = [ln.split("\t") for ln in r.stdout.splitlines()]
+        h = json.loads((self.t / "h.json").read_text()) if r.returncode == 0 else None
+        dg = json.loads((self.t / "d.json").read_text()) if r.returncode == 0 else None
+        return r, lines, h, dg
+
+    def test_raid10_missing_member_gets_a_disk(self):
+        src = corpus("ubuntu26-raid")
+        r, lines, h, dg = self.heal(drop_disk(src, "vdb"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        groups = [x for x in lines if x[0] == "group"]
+        self.assertEqual(groups, [["group", "md", "md0", "3", "4", "yes", "yes",
+                                   "the RAID array md0 (raid10) was degraded when the backup was made: 3 of its 4 disks"]])
+        disks = [x for x in lines if x[0] == "disk"]
+        self.assertEqual([x[1:4] for x in disks], [["vdb", "17179869184", "vda"]])
+        self.assertIn("md md0's member 1", disks[0][4])
+        new = [k for k in h["storage"]["disks"] if k["name"] == "vdb"][0]
+        tmpl = [k for k in h["storage"]["disks"] if k["name"] == "vda"][0]
+        self.assertIsNone(new["serial"])
+        self.assertNotEqual(new["partition_table"]["disk_guid"], tmpl["partition_table"]["disk_guid"])
+        self.assertEqual([p["name"] for p in new["partitions"]], ["vdb1", "vdb2"])
+        for a, b in zip(new["partitions"], tmpl["partitions"]):
+            self.assertNotEqual(a["uuid"], b["uuid"], "new partition GUIDs")
+            self.assertEqual((a["start_lba"], a["sectors"], a["type"]), (b["start_lba"], b["sectors"], b["type"]))
+        esp = new["partitions"][0]["content"]
+        self.assertEqual(esp["type"], "vfat")
+        self.assertNotEqual(esp["uuid"], tmpl["partitions"][0]["content"]["uuid"], "a new vfat serial")
+        self.assertRegex(esp["uuid"], r"^[0-9A-F]{4}-[0-9A-F]{4}$")
+        member = new["partitions"][1]["content"]
+        self.assertEqual((member["type"], member["device_number"]), ("linux_raid_member", 1))
+        md = h["storage"]["md_arrays"][0]["md"]
+        self.assertEqual(sorted((m["slot"], m["device"]) for m in md["members"]),
+                         [("0", "vda2"), ("1", "vdb2"), ("2", "vdc2"), ("3", "vdd2")])
+        self.assertEqual(md["degraded"], 0)
+        # Degraded: as the dump has it (load leaves the slot missing).
+        self.assertEqual(dg, drop_disk(corpus("ubuntu26-raid"), "vdb"))
+
+    def test_zfs_mirror_and_md_share_the_added_disk(self):
+        r, lines, h, dg = self.heal(drop_disk(corpus("ubuntu26-zfsmirror"), "vdb"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kinds = sorted((x[1], x[2], x[3], x[4], x[5], x[6]) for x in lines if x[0] == "group")
+        self.assertEqual(kinds, [("md", "md0", "1", "2", "yes", "yes"), ("zfs", "rpool", "1", "2", "yes", "yes")])
+        disks = [x for x in lines if x[0] == "disk"]
+        self.assertEqual(len(disks), 1, "one disk for the pool's leaf and the array's member")
+        self.assertEqual(disks[0][1], "vdb", "named after the missing leaf's path")
+        new = [k for k in h["storage"]["disks"] if k["name"] == "vdb"][0]
+        types = [(p["name"], (p.get("content") or {}).get("type")) for p in new["partitions"]]
+        self.assertEqual(types, [("vdb1", "linux_raid_member"), ("vdb2", "swap"), ("vdb3", "zfs_member")])
+        mirror = h["storage"]["zfs"]["tools"]["imported_pools"][0]["vdevs"]["vdevs"]["rpool"]["vdevs"]["mirror-0"]["vdevs"]
+        self.assertEqual(sorted(v["path"] for v in mirror.values()), ["/dev/vda3", "/dev/vdb3"])
+        self.assertTrue(all(v["state"] == "ONLINE" for v in mirror.values()))
+        # Degraded: a mirror of one can't be made: its leaf alone.
+        root = dg["storage"]["zfs"]["tools"]["imported_pools"][0]["vdevs"]["vdevs"]["rpool"]["vdevs"]
+        self.assertEqual(list(root), ["/dev/vda3"])
+        self.assertEqual(root["/dev/vda3"]["vdev_type"], "disk")
+
+    def test_source_doc_words(self):
+        doc = {"degraded": [{"kind": "zfs", "name": "rpool", "health": "DEGRADED", "vdevs": []}]}
+        r, lines, _, _ = self.heal(drop_disk(corpus("ubuntu26-zfsmirror"), "vdb"), doc)
+        self.assertIn("the ZFS pool rpool was DEGRADED when the backup was made: 1 of its 2 disks",
+                      [x[7] for x in lines if x[0] == "group"])
+
+    def test_healthy_layout_is_left_alone(self):
+        r, lines, h, _ = self.heal(corpus("ubuntu26-raid"))
+        self.assertEqual((r.returncode, lines), (3, []))
+        self.assertFalse((self.t / "h.json").exists())
+
+    def test_nvme_names(self):
+        d = drop_disk(corpus("ubuntu26-raid"), "vdb")
+        text = json.dumps(d)
+        for old, new in (("vda", "nvme0n1"), ("vdc", "nvme1n1"), ("vdd", "nvme2n1")):
+            text = re.sub(rf"\b{old}(\d)", rf"{new}p\1", text)
+            text = re.sub(rf"\b{old}\b", new, text)
+        r, lines, h, _ = self.heal(json.loads(text))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        disk = [x for x in lines if x[0] == "disk"][0]
+        self.assertEqual(disk[1], "nvme3n1")
+        new = [k for k in h["storage"]["disks"] if k["name"] == "nvme3n1"][0]
+        self.assertEqual([p["name"] for p in new["partitions"]], ["nvme3n1p1", "nvme3n1p2"])
+
+    def test_raidz_cant_be_built_degraded(self):
+        d = drop_disk(corpus("ubuntu26-zfsmirror"), "vdb")
+        m = d["storage"]["zfs"]["tools"]["imported_pools"][0]["vdevs"]["vdevs"]["rpool"]["vdevs"]
+        m["raidz1-0"] = dict(m.pop("mirror-0"), vdev_type="raidz", name="raidz1-0")
+        r, lines, _, _ = self.heal(d)
+        z = [x for x in lines if x[0] == "group" and x[1] == "zfs"][0]
+        self.assertEqual((z[5], z[6]), ("yes", "no"))
+
+    def test_every_corpus_layout_is_whole(self):
+        """No healthy dump reads as degraded (FreeBSD's GELI leaves, ada0p3.eli, name no
+        device of the dump, but are ONLINE)."""
+        for src in sorted(CORPUS.glob("*/src.json")):
+            r = stacks("heal", src, "-", self.t / "h.json", self.t / "d.json")
+            self.assertEqual((r.returncode, r.stdout), (3, ""), f"{src.parent.name}: {r.stderr[-300:]}")
+
+    def test_unreadable_layout(self):
+        (self.t / "in.json").write_text("{")
+        r = stacks("heal", self.t / "in.json", "-", self.t / "h.json", self.t / "d.json")
+        self.assertEqual(r.returncode, 1)
+
+
+class KeysTokens(unittest.TestCase):
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bko-s5-keys-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def test_keys_lines(self):
+        plan = {"keys": [
+            {"group": "cryptroot", "kind": "luks_kept_header", "names": ["cryptroot", "vda3"], "devices": ["vda3"],
+             "holds": ["/", "/home"], "unlock": "old_passphrase", "given": False, "min_bytes": 1, "max_bytes": 512},
+            {"group": "rpool", "kind": "zfs", "names": ["rpool"], "devices": ["vdb3"], "holds": [],
+             "unlock": "passphrase", "given": True, "min_bytes": 8, "max_bytes": 512}]}
+        layout = {"storage": {"luks_headers": [{"device": "vda3", "file": "luks2-header-u1.img"}]}}
+        (self.t / "p.json").write_text(json.dumps(plan))
+        (self.t / "l.json").write_text(json.dumps(layout))
+        r = stacks("keys", self.t / "p.json", self.t / "l.json", "/run/x/hdrs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([ln.split("\t") for ln in r.stdout.splitlines()], [
+            ["cryptroot", "luks_kept_header", "old_passphrase", "no", "1", "512", "cryptroot vda3", "vda3", "/,/home",
+             "/run/x/hdrs/luks2-header-u1.img"],
+            ["rpool", "zfs", "passphrase", "yes", "8", "512", "rpool", "vdb3", "-", "-"]])
+
+    def test_tokens(self):
+        plan = {"tokens": [{"container": "cryptsrv", "kind": "systemd-fido2"}]}
+        layout = {"storage": {
+            "luks_headers": [{"device": "vda3", "file": "h.img", "label": None}],
+            "disks": [{"name": "vda", "partitions": [{"name": "vda3", "content": {
+                "type": "crypto_LUKS", "tokens": [{"type": "systemd-tpm2"}, {"type": "systemd-recovery"}]}}]}],
+            "dm_devices": [{"name": "dm-0", "slaves": ["vda3"], "dm": {"target": "crypt", "dm_name": "cryptroot"}}]}}
+        (self.t / "p.json").write_text(json.dumps(plan))
+        (self.t / "l.json").write_text(json.dumps(layout))
+        r = stacks("tokens", self.t / "p.json", self.t / "l.json")
+        self.assertEqual(r.stdout.splitlines(), ["cryptsrv\tsystemd-fido2\tno", "cryptroot\tsystemd-tpm2\tyes"],
+                         "a kept header's recovery key still works: not listed")
+
+    @unittest.skipUnless((CORPUS / "ubuntu26-luks" / "src.json").exists(), "needs the holt corpus")
+    def test_needs_keys(self):
+        for guest, want in (("ubuntu26-luks", 0), ("ubuntu26-raid", 1), ("void-zbm-enc", 0), ("rocky10-lvm", 1)):
+            r = stacks("needs-keys", CORPUS / guest / "src.json")
+            self.assertEqual(r.returncode, want, guest)
+
+
+FAKE_CRYPTSETUP = r"""#!/bin/bash
+# open --test-passphrase --key-file FILE HEADER: 0 when FILE's bytes are HEADER.pass's, else 2.
+echo "$*" >>"$FAKE_T/calls"
+[ "$1 $2 $3" = "open --test-passphrase --key-file" ] || exit 1
+cmp -s "$4" "$5.pass" && exit 0
+exit 2
+"""
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Ask(unittest.TestCase):
+    """bko-stick-restore's key questions, its functions alone with bko-stick-lib's
+    keyboard_note, a say that logs, and a die that exits."""
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-s5-ask-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "work").mkdir(mode=0o700)
+        exe(t / "bin" / "cryptsetup", FAKE_CRYPTSETUP)
+        os.environ["FAKE_T"] = str(t)
+        text = SCRIPT.read_text()
+        self.funcs = "".join(function(text, n) for n in (
+            "key_test", "new_keyfile", "key_note", "key_bytes", "key_old", "key_new", "ask_keys",
+            "token_words", "snap_text"))
+        for h in ("h1", "h2"):
+            (t / f"{h}.img").write_text("header")
+            (t / f"{h}.img.pass").write_text(OLD)
+
+    def run_bash(self, snippet, stdin=""):
+        t = self.t
+        script = f"""set -uo pipefail
+export LC_ALL=C PATH={t}/bin:$PATH
+. {LIB}
+WORK={t}/work LOG={t}/work/run.log STACKSPY={STACKS} NK=0 NOTED=no HDRS={t}
+TYPED=() PPF=() KEYSAID=() LOAD=(bko-holt load)
+say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
+die() {{ echo "DIED: $*"; exit 1; }}
+hsize() {{ echo "$1 B"; }}
+{self.funcs}
+{snippet}
+"""
+        exe(t / "s.sh", script)
+        return subprocess.run([BASH, str(t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
+
+    def secrets_absent(self, r):
+        calls = (self.t / "calls").read_text() if (self.t / "calls").exists() else ""
+        log = (self.t / "work" / "run.log").read_text() if (self.t / "work" / "run.log").exists() else ""
+        for text in (calls, log, r.stdout, r.stderr):
+            for s in (OLD, NEW, "wrong one"):
+                self.assertNotIn(s, text)
+
+    def keyfiles(self):
+        d = self.t / "work" / "keys"
+        return {p.name: (p.read_text(), oct(p.stat().st_mode & 0o777)) for p in sorted(d.iterdir())} if d.exists() else {}
+
+    def test_old_wrong_then_right_then_reused(self):
+        r = self.run_bash(f'key_old cryptroot cryptroot {self.t}/h1.img; echo "K1=$KEYFILE"; '
+                          f'key_old other other {self.t}/h2.img; echo "K2=$KEYFILE"', f"wrong one\n{OLD}\n")
+        self.assertIn(f"K1={self.t}/work/keys/key-2", r.stdout, r.stdout + r.stderr)
+        self.assertIn(f"K2={self.t}/work/keys/key-2", r.stdout, "the second header opens with the one typed: no question")
+        self.assertEqual(self.keyfiles(), {"key-2": (OLD, "0o600")}, "the wrong one's file removed; no final newline")
+        self.assertIn("that passphrase doesn't open cryptroot's kept LUKS2 header (try 1 of 3)",
+                      (self.t / "work" / "run.log").read_text())
+        self.secrets_absent(r)
+
+    def test_old_three_wrong(self):
+        r = self.run_bash(f'key_old cryptroot cryptroot {self.t}/h1.img', "a\nb\nc\n" + OLD + "\n")
+        self.assertIn("DIED: three passphrases were typed for cryptroot, and none opens its kept LUKS2 header", r.stdout)
+
+    def test_old_passphrase_file_first(self):
+        (self.t / "pp").write_text(OLD)
+        r = self.run_bash(f'PPF=({self.t}/pp); key_old cryptroot cryptroot {self.t}/h1.img; echo "K=$KEYFILE"')
+        self.assertIn(f"K={self.t}/pp", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.keyfiles(), {})
+
+    def test_old_cryptsetup_cant_tell(self):
+        exe(self.t / "bin" / "cryptsetup", "#!/bin/sh\nexit 4\n")
+        r = self.run_bash(f'key_old cryptroot cryptroot {self.t}/h1.img', OLD + "\n")
+        self.assertIn("DIED: can't check a passphrase against the kept LUKS2 header h1.img (cryptsetup exit 4)", r.stdout)
+
+    def test_new_twice_mismatch_then_match_then_enter(self):
+        r = self.run_bash('key_new root_crypt root_crypt luks 1 512; echo "K1=$KEYFILE"; '
+                          'key_new rpool rpool zfs 8 512; echo "K2=$KEYFILE"', f"{NEW}\nother\n{NEW}\n{NEW}\n\n")
+        self.assertIn(f"K1={self.t}/work/keys/key-1", r.stdout, r.stdout + r.stderr)
+        self.assertIn(f"K2={self.t}/work/keys/key-1", r.stdout, "Enter: the one typed last")
+        self.assertEqual(self.keyfiles(), {"key-1": (NEW, "0o600")})
+        self.assertIn("aren't the same (try 1 of 3)", (self.t / "work" / "run.log").read_text())
+        self.secrets_absent(r)
+
+    def test_new_too_short_for_zfs(self):
+        r = self.run_bash('key_new rpool rpool zfs 8 512; echo "K=$KEYFILE"', "short\nlonger one\nlonger one\n")
+        self.assertIn(f"K={self.t}/work/keys/key-1", r.stdout, r.stdout + r.stderr)
+        self.assertIn("rpool's passphrase must be 8 to 512 characters (try 1 of 3)", (self.t / "work" / "run.log").read_text())
+
+    def test_new_no_answer(self):
+        r = self.run_bash('key_new rpool rpool zfs 8 512', "")
+        self.assertIn("DIED: no passphrase was given for rpool; nothing was changed", r.stdout)
+
+    def plan(self, keys):
+        (self.t / "plan.json").write_text(json.dumps({"keys": keys}))
+        (self.t / "layout.json").write_text(json.dumps({"storage": {"luks_headers": [
+            {"device": "vda3", "file": "h1.img"}]}}))
+
+    def test_ask_keys(self):
+        self.plan([
+            {"group": "cryptroot", "kind": "luks_kept_header", "names": ["cryptroot", "vda3"], "devices": ["vda3"],
+             "holds": ["/"], "unlock": "old_passphrase", "given": False, "min_bytes": 1, "max_bytes": 512},
+            {"group": "cryptswap", "kind": "luks", "names": ["cryptswap"], "devices": ["vdb1"], "holds": [],
+             "unlock": "temporary", "given": False, "min_bytes": 1, "max_bytes": 512},
+            {"group": "old1", "kind": "luks", "names": ["old1"], "devices": ["vdc1"], "holds": ["/srv"],
+             "unlock": "passphrase", "given": False, "min_bytes": 1, "max_bytes": 512},
+            {"group": "rpool", "kind": "zfs", "names": ["rpool"], "devices": ["vdd1"], "holds": [],
+             "unlock": "passphrase", "given": True, "min_bytes": 8, "max_bytes": 512}])
+        r = self.run_bash(f'LAYOUT={self.t}/layout.json; ask_keys {self.t}/plan.json; printf "%s\\n" "${{LOAD[@]}}"; '
+                          'printf "SAID %s\\n" "${KEYSAID[@]}"', f"{OLD}\n\n")
+        k = f"{self.t}/work/keys/key-1"
+        self.assertIn(f"--key-file\ncryptroot={k}\n--key-file\nvda3={k}\n--key-file\nold1={k}\n", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("cryptswap=", r.stdout)
+        self.assertNotIn("rpool=", r.stdout, "given: load has it already")
+        self.assertIn("SAID cryptroot (it holds /): its kept LUKS2 header, opened with the passphrase it had (checked).", r.stdout)
+        self.assertIn("SAID rpool: the key given with --key-file.", r.stdout)
+        self.secrets_absent(r)
+
+    def test_ask_keys_fails_closed(self):
+        for unlock, words in (("key_file_elsewhere", "DIED: k (it holds /data): the installed system opens it with a key file"),
+                              ("something_new", "DIED: k (it holds /data): bko-holt load asks for a key in a way this script doesn't know")):
+            self.plan([{"group": "k", "kind": "luks", "names": ["k"], "devices": ["vda1"], "holds": ["/data"],
+                        "unlock": unlock, "given": False, "min_bytes": 1, "max_bytes": 512}])
+            r = self.run_bash(f'LAYOUT={self.t}/layout.json; ask_keys {self.t}/plan.json')
+            self.assertIn(words, r.stdout)
+
+    def test_snap_text_marks(self):
+        r = self.run_bash('snap_text 100 "bko-unchecked,degraded:md0,partial:3,excluded:/home"')
+        self.assertEqual(r.stdout.strip(), "(100 B, degraded source: md0, PARTIAL: 3 file(s) missing, left out: /home)")
+
+    def test_token_words(self):
+        r = self.run_bash('token_words cryptroot systemd-tpm2 yes; token_words cryptsrv systemd-fido2 no')
+        lines = r.stdout.splitlines()
+        self.assertIn("cryptroot: its systemd-tpm2 enrolment came back with its kept header", lines[0])
+        self.assertIn("--wipe-slot=tpm2", lines[0])
+        self.assertIn("cryptsrv: made anew, so its systemd-fido2 enrolment is gone: enrol it again on the restored "
+                      "system (systemd-cryptenroll --fido2-device=auto).", lines[1])
+
+
+class Script(unittest.TestCase):
+    """What bko-stick-restore does with a stacked backup, read off its text."""
+
+    def setUp(self):
+        self.t = SCRIPT.read_text()
+
+    def test_order(self):
+        t = self.t
+        heal = t.index('"$STACKSPY" heal "$LAYOUT"')
+        headers = t.index('run "$BIN/bko-holt" luks-headers "$LAYOUT" "$HDRS"')
+        mapping = t.index('step "the disks to restore onto"')
+        keys = t.index('ask_keys "$WORK/plan-keys.json"')
+        plan = t.index('step "planning the restore"')
+        erase = t.index('confirm_word "Everything on the disks above will be erased.')
+        self.assertLess(heal, headers)
+        self.assertLess(headers, mapping)
+        self.assertLess(mapping, keys)
+        self.assertLess(keys, plan)
+        self.assertLess(plan, erase)
+        self.assertIn('LOAD+=(--luks-header-dir "$HDRS")', t)
+        self.assertIn('confirm_word "Type DEGRADED to build it degraded', t)
+
+    def test_key_material_gone_at_the_end(self):
+        fin = function(self.t, "finish")
+        self.assertIn('rm -rf "$WORK/keys" "$WORK/luks-headers"', fin)
+        self.assertLess(fin.index('rm -rf "$WORK/keys"'), fin.index("exit 0"))
+
+    def test_passphrases_never_logged(self):
+        for name in ("key_old", "key_new"):
+            f = function(self.t, name)
+            self.assertIn("read -r -s -p", f)
+            self.assertIn("printf '%s' \"$pp\" >\"$KEYFILE\"", f)
+            self.assertNotRegex(f, r"say [^\n]*\$pp")
+            self.assertNotRegex(f, r"echo [^\n]*\$pp")
+
+
+if __name__ == "__main__":
+    unittest.main()

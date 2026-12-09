@@ -367,3 +367,37 @@ was the boot stage putting back ~28,000 atimes with one `touch` each (every
 directory: relatime bumps an old restored atime on the first readdir).
 b54f719e moved that into `bko-holt atimes-back` (one utimensat a path):
 Q25's close 38 s, PASS. It ships with the next bko-holt promotion.
+
+## Stacked backups (2026-12-09)
+
+A backup of stacked disks (LUKS, LVM, md, btrfs, ZFS; docs/design/
+stick-stacks.md) restores through the same screens, with these additions.
+The stick-stacks.md "S5 built" section has the details.
+
+- **The list** marks a backup made from a degraded array or pool
+  "degraded source: NAME" and a PARTIAL one "PARTIAL: N file(s) missing".
+- **A degraded source** is restored whole when the PC has a disk for each
+  missing member.  Each such disk is asked for in the disk menu ("missing
+  when the backup was made"), and its partitions are copied from a member's.
+  With too few disks, the restore says so and asks for `DEGRADED` before it
+  builds the array or pool degraded.
+- **Passphrases** are asked before the plan and the `ERASE` screen:
+  - A volume whose LUKS2 header the backup kept: the passphrase it had,
+    checked against the header (three tries).  It keeps its UUID, keyslots
+    and passphrases.
+  - Any volume made anew (LUKS1, a ZFS encryption root): the passphrase it
+    will have, typed twice.  Enter reuses the one typed last.
+
+  They are held in RAM files (mode 600), given to load by path, and deleted
+  at the end.  On a VT the US-keyboard note comes first, once.
+- **The confirm screen** lists the encrypted volumes and how each is
+  opened.
+- **The result screen** names each TPM2, FIDO2, PKCS#11 or clevis enrolment
+  to make again, with the command.
+- **New options:** `--key-file NAME=FILE` and `--passphrase-file FILE`.
+  The second is for test benches: it is tried before asking.
+- **Unchanged:** the GRUB and console entries still show only when the stick
+  holds a finished backup.
+
+QEMU cases written, not yet run: Q37's dry run, Q40 (round trips), Q41
+(degraded), Q42 (TPM2 re-enrol).

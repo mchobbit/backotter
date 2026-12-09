@@ -2,7 +2,8 @@
 # BackOtter rescue stick: restore this machine from the backup on the stick.
 #
 # Usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID]
-#                          [--map SRC=DEV]... [--dry-run]
+#                          [--map SRC=DEV]... [--key-file NAME=FILE]...
+#                          [--passphrase-file FILE]... [--dry-run]
 #        (as root: from the stick's shell, menu item 6 or the GRUB entry;
 #        docs/design/stick-restore-boot.md)
 #
@@ -25,13 +26,38 @@
 #                         onto the internal disk DEV (sdb or /dev/sdb), instead
 #                         of the disk with its serial (or the question): for a
 #                         new disk.  One for each such disk
+#   --key-file NAME=FILE  an encrypted volume's key, from a file in RAM (no
+#                         final newline), as bko-holt load's --key-file: NAME
+#                         its crypttab name, LUKS label or ZFS dataset
+#   --passphrase-file FILE  a passphrase, from a file in RAM (no final
+#                         newline), tried for every encrypted volume before
+#                         asking: for test benches.  One or more, in order
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
 # The questions, each a line read from standard input, in this order, and
 # only when needed: which machine (several backups, or none made on this
-# PC's disks); the password; the newest backup or an older one (o); for each
-# disk of the backup that isn't here, which disk takes it; ERASE.
+# PC's disks); the password; the newest backup or an older one (o);
+# DEGRADED, for a backup of a degraded array or pool with too few disks here
+# to make it whole; for each disk of the backup that isn't here, which disk
+# takes it; each encrypted volume's passphrase; ERASE.
+#
+# A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
+# stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
+# header the backup kept (in the snapshot, /.bko-holt/luks-headers) is
+# fetched into RAM and written back, so the volume keeps its UUID, keyslots
+# and passphrases: its old passphrase is asked for once and checked against
+# the header (three tries).  A volume made anew (LUKS1, or LUKS2 with no kept
+# header) and a ZFS encryption root ask for the passphrase it will have, typed
+# twice; Enter takes the one typed last.  Every passphrase goes into a file
+# in RAM (mode 600), named to load by its path only, and is deleted at the
+# end.  A backup made from a degraded md array or ZFS pool (tagged
+# degraded:NAME) is restored whole when this PC has a disk for each missing
+# member (asked for like a disk that isn't here; its partitions copied from a
+# member's), else, after DEGRADED, with the members the backup has.  The list
+# of backups marks those "degraded source" and PARTIAL ones (files missing).
+# After the restore the result names each TPM2, FIDO2, PKCS#11, clevis or
+# recovery-key enrolment to make again.
 #
 # Nothing is written to any disk before ERASE.  Before it the internal disks
 # are only read: a partition whose OS it names is mounted read-only, without
@@ -63,12 +89,15 @@ LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-rest
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json FIT_PCT=50
 PW= PW_OURS=no DRY=no ERASING=no BK_MNT=no LOADED=no OWN_MNT=no
 OPT_MACHINE= OPT_SNAP=
+KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no HDRS=
+SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
+declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
 SRCS=() TARGETS=() OTHER=() LOAD=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
@@ -79,6 +108,8 @@ while [[ $# -gt 0 ]]; do
             OPT_MAP[${2%%=*}]=${2#*=}
             shift 2
             ;;
+        --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
+        --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --dry-run) DRY=yes; shift ;;
         -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) usage ;;
@@ -89,6 +120,8 @@ done
 . "$(dirname "$(readlink -f "$0")")/bko-stick-lib" || { echo "bko-stick-restore: no bko-stick-lib beside it" >&2; exit 1; }
 STOREPY=$(dirname "$(readlink -f "$0")")/bko-store
 [[ -x $STOREPY ]] || { echo "bko-stick-restore: no bko-store beside it" >&2; exit 1; }
+STACKSPY=$(dirname "$(readlink -f "$0")")/bko-stick-stacks
+[[ -x $STACKSPY ]] || { echo "bko-stick-restore: no bko-stick-stacks beside it" >&2; exit 1; }
 
 # The lib's say and run, with tee -p: once erasing has begun, a terminal that
 # goes away (a hangup, an SSH drop) must not take the log, or load, with it.
@@ -309,14 +342,203 @@ for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
                      ",".join(s.get("tags") or []) or "-", (s.get("paths") or ["-"])[0]]))' "$1"
 }
 
-# snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"
+# snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"; a backup of a degraded
+# array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
+# a PARTIAL one (partial:N) "PARTIAL: N file(s) missing".
 snap_text() {
     local t= p
     [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
     for p in ${2//,/ }; do
-        [[ $p == excluded:* ]] && t+="${t:+, }left out: ${p#excluded:}"
+        case $p in
+            excluded:*) t+="${t:+, }left out: ${p#excluded:}" ;;
+            degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
+            partial:*) t+="${t:+, }PARTIAL: ${p#partial:} file(s) missing" ;;
+        esac
     done
     [[ -z $t ]] || echo " ($t)"
+}
+
+# ---- Stacked backups (docs/design/stick-stacks.md, S5) -------------------------
+
+# key_test FILE HEADER: whether the key in FILE opens the kept LUKS2 header
+# HEADER (a header backup file: cryptsetup reads it as a device, activating
+# nothing).  Stops when cryptsetup can't tell: a wrong old passphrase found
+# only after ERASE would leave the volume unopenable.
+key_test() {
+    local rc
+    cryptsetup open --test-passphrase --key-file "$1" "$2" >>"$LOG" 2>&1
+    rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    [[ $rc -eq 2 ]] && return 1
+    die "can't check a passphrase against the kept LUKS2 header ${2##*/} (cryptsetup exit $rc); nothing was changed"
+}
+
+# new_keyfile: KEYFILE, a new empty file in $WORK/keys (RAM, mode 600).
+new_keyfile() {
+    NK=$((NK + 1))
+    KEYFILE=$WORK/keys/key-$NK
+    (umask 077 && mkdir -p "$WORK/keys" && : >"$KEYFILE") || die "can't write $KEYFILE"
+}
+
+# key_note: the keyboard note, once, before the first passphrase typed.
+key_note() {
+    [[ $NOTED == yes ]] && return 0
+    NOTED=yes
+    keyboard_note
+}
+
+# key_bytes FILE: its size in bytes.
+key_bytes() { wc -c <"$1" | tr -d ' '; }
+
+# key_old GROUP WORDS HEADER: KEYFILE, a key that opens the kept header
+# HEADER: a --passphrase-file or a passphrase typed already (the last one
+# first), else typed, three tries.  The restored volume keeps it.
+key_old() {
+    local f i pp try
+    [[ $3 != - && -s $3 ]] || die "$2: its kept LUKS2 header isn't in ${HDRS:-RAM}; nothing was changed"
+    command -v cryptsetup >/dev/null || die "this stick has no cryptsetup, which checks $1's passphrase against its kept header; nothing was changed"
+    for f in ${PPF[@]+"${PPF[@]}"}; do
+        key_test "$f" "$3" && { KEYFILE=$f; say "$2: its kept LUKS2 header opens with a --passphrase-file"; return 0; }
+    done
+    i=${#TYPED[@]}
+    while [[ $i -gt 0 ]]; do
+        i=$((i - 1))
+        f=${TYPED[$i]}
+        key_test "$f" "$3" && { KEYFILE=$f; say "$2: its kept LUKS2 header opens with a passphrase typed already"; return 0; }
+    done
+    say "$2: its LUKS2 header is kept, so the restored volume keeps its UUID, keyslots and passphrases.  Type the passphrase it had when the backup was made: it is checked against the kept header, and stays in RAM."
+    key_note
+    for try in 1 2 3; do
+        IFS= read -r -s -p "Passphrase $1 had: " pp || die "no passphrase was given for $1; nothing was changed"
+        echo >&2
+        [[ -n $pp ]] || die "no passphrase was given for $1; nothing was changed"
+        new_keyfile
+        printf '%s' "$pp" >"$KEYFILE" || die "can't write $KEYFILE"
+        unset pp
+        if key_test "$KEYFILE" "$3"; then
+            TYPED+=("$KEYFILE")
+            say "$2: the passphrase opens its kept header"
+            return 0
+        fi
+        rm -f "$KEYFILE"
+        say "that passphrase doesn't open $1's kept LUKS2 header (try $try of 3)"
+    done
+    die "three passphrases were typed for $1, and none opens its kept LUKS2 header; nothing was changed"
+}
+
+# key_new GROUP WORDS KIND MIN MAX: KEYFILE, the passphrase a volume made
+# anew gets (LUKS1, LUKS2 without a kept header, a ZFS encryption root):
+# the first --passphrase-file of MIN to MAX bytes, else typed twice; Enter
+# takes the one typed last.
+key_new() {
+    local f pp p2 try n what prompt
+    if [[ $3 == zfs ]]; then what="The encrypted ZFS dataset $2"; else what="The encrypted volume $2 (LUKS)"; fi
+    for f in ${PPF[@]+"${PPF[@]}"}; do
+        n=$(key_bytes "$f")
+        [[ $n -ge $4 && $n -le $5 ]] || continue
+        KEYFILE=$f
+        say "$what is made anew, with a --passphrase-file's passphrase"
+        return 0
+    done
+    say "$what is made anew: type the passphrase it will ask for when it starts (the one it had keeps it as it was), $4 to $5 characters.  It stays in RAM."
+    key_note
+    for try in 1 2 3; do
+        prompt="Passphrase for $1: "
+        [[ ${#TYPED[@]} -eq 0 ]] || prompt="Passphrase for $1 (Enter: the one typed last): "
+        IFS= read -r -s -p "$prompt" pp || die "no passphrase was given for $1; nothing was changed"
+        echo >&2
+        if [[ -z $pp && ${#TYPED[@]} -gt 0 ]]; then
+            f=${TYPED[$((${#TYPED[@]} - 1))]}
+            n=$(key_bytes "$f")
+            if [[ $n -ge $4 && $n -le $5 ]]; then
+                KEYFILE=$f
+                say "$1: the passphrase typed last"
+                return 0
+            fi
+            say "the passphrase typed last isn't $4 to $5 characters, which $1 needs (try $try of 3)"
+            continue
+        fi
+        [[ -n $pp ]] || die "no passphrase was given for $1; nothing was changed"
+        n=${#pp}     # bytes: LC_ALL=C
+        if [[ $n -lt $4 || $n -gt $5 ]]; then
+            unset pp
+            say "$1's passphrase must be $4 to $5 characters (try $try of 3)"
+            continue
+        fi
+        IFS= read -r -s -p "The same again: " p2 || die "no passphrase was given for $1; nothing was changed"
+        echo >&2
+        if [[ $pp != "$p2" ]]; then
+            unset pp p2
+            say "the two passphrases for $1 aren't the same (try $try of 3)"
+            continue
+        fi
+        unset p2
+        new_keyfile
+        printf '%s' "$pp" >"$KEYFILE" || die "can't write $KEYFILE"
+        unset pp
+        TYPED+=("$KEYFILE")
+        return 0
+    done
+    die "no passphrase for $1 after three tries; nothing was changed"
+}
+
+# ask_keys PLAN: each question of load's JSON plan's keys (holt-json.md),
+# answered into a key file, and load given it as --key-file NAME=FILE for
+# each of its names.  Every question is read before any is asked: the
+# answers come from standard input.
+ask_keys() {
+    local asks=() line group kind unlock given min max names devs holds hdr n words
+    "$STACKSPY" keys "$1" "$LAYOUT" "${HDRS:-/run/backotter/none}" >"$WORK/keys.txt" 2>>"$LOG" ||
+        die "can't read bko-holt load's key questions from its JSON plan (bko-stick-stacks keys); nothing was changed"
+    while IFS= read -r line; do asks+=("$line"); done <"$WORK/keys.txt"
+    for line in ${asks[@]+"${asks[@]}"}; do
+        IFS=$'\t' read -r group kind unlock given min max names devs holds hdr <<<"$line"
+        words=$group
+        [[ $holds == - ]] || words+=" (it holds ${holds//,/, })"
+        if [[ $given == yes ]]; then
+            say "$words: its key is given (--key-file)"
+            KEYSAID+=("$words: the key given with --key-file.")
+            continue
+        fi
+        case $unlock in
+            temporary)
+                say "$words: the key file it opens with comes back with the restore; load opens it with a key of its own until then"
+                continue
+                ;;
+            key_file_elsewhere)
+                die "$words: the installed system opens it with a key file on another device, or outside the backup, which this stick can't give it: restore it with --key-file NAME=FILE (NAME one of: $names); nothing was changed"
+                ;;
+            old_passphrase)
+                key_old "$group" "$words" "$hdr"
+                KEYSAID+=("$words: its kept LUKS2 header, opened with the passphrase it had (checked).")
+                ;;
+            passphrase)
+                key_new "$group" "$words" "$kind" "$min" "$max"
+                KEYSAID+=("$words: made anew, with the passphrase typed (or given) for it.")
+                ;;
+            *) die "$words: bko-holt load asks for a key in a way this script doesn't know ($unlock): restore it by hand (README.txt); nothing was changed" ;;
+        esac
+        for n in $names; do LOAD+=(--key-file "$n=$KEYFILE"); done
+    done
+}
+
+# token_words CONTAINER KIND KEPT: what to do about an enrolment the restore
+# can't make for the person.
+token_words() {
+    local how
+    case $2 in
+        systemd-tpm2) how="systemd-cryptenroll --tpm2-device=auto" ;;
+        systemd-fido2) how="systemd-cryptenroll --fido2-device=auto" ;;
+        systemd-pkcs11) how="systemd-cryptenroll --pkcs11-token-uri=auto" ;;
+        systemd-recovery) how="systemd-cryptenroll --recovery-key" ;;
+        clevis*) how="clevis luks bind" ;;
+        *) how="the tool that made it" ;;
+    esac
+    if [[ $3 == yes ]]; then
+        echo "$1: its $2 enrolment came back with its kept header, but it was made for the old machine (a TPM2 is sealed to its firmware and boot state); if it doesn't unlock the volume, remove it and enrol again ($how, after --wipe-slot=${2#systemd-})."
+    else
+        echo "$1: made anew, so its $2 enrolment is gone: enrol it again on the restored system ($how)."
+    fi
 }
 
 finish() {
@@ -346,13 +568,27 @@ finish() {
             echo "snapshot: ${SNAP_ID:-none}${SNAP_WHEN:+ ($SNAP_WHEN)}"
             echo "targets: ${TARGETS[*]:-none}"
             echo "loaded: $LOADED"
+            [[ -z $PARTIAL_N ]] || echo "partial: $PARTIAL_N"
+            for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "degraded: $x"; done
+            [[ $HEALED == no ]] || echo "degraded: restored whole"
+            [[ $BUILT_DEGRADED == no ]] || echo "degraded: built degraded"
+            for x in ${TOKENS[@]+"${TOKENS[@]}"}; do echo "re-enrol: ${x//$'\t'/ }"; done
         } >"$WORK/RESULT"
     fi
+    # The passphrases typed and the kept headers: key material, gone from RAM.
+    rm -rf "$WORK/keys" "$WORK/luks-headers"
     printf '\n' | tee -p -a "$LOG"
     case $RESULT in
         PASS)
             say "RESULT: PASS"
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
+            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N file(s) couldn't be read when it was made, and aren't on the disks."
+            [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
+            [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
+            for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
+                IFS=$'\t' read -r a b c <<<"$x"
+                say "Enrol again: $(token_words "$a" "$b" "$c")"
+            done
             ;;
         DRY) say "Dry run: nothing was written." ;;
         *)
@@ -652,6 +888,101 @@ else
 fi
 rm -f "$WORK/system.json"
 
+# ---- 3b. A stacked backup (docs/design/stick-stacks.md, S5) -------------------------
+
+step "what the backup needs"
+for t in ${SNAP_TAGS//,/ }; do
+    [[ $t =~ ^partial:([0-9]+)$ ]] && PARTIAL_N=${BASH_REMATCH[1]}
+done
+[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N file(s) couldn't be read when it was made (a failing disk?); they aren't in it."
+# The opener's document (bko-stick-backup puts it in the snapshot): the
+# arrays' and pools' full member lists, for a degraded source.
+if [[ $SNAP_PATH == / ]]; then
+    if "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
+        dump "$SNAP_ID:/.bko-holt/source-open.json" >"$WORK/source-open.json" 2>"$WORK/source-open.err"; then
+        SRCDOC=$WORK/source-open.json
+        say "made through bko-holt source open (stacked disks): its document, from the snapshot's /.bko-holt/source-open.json"
+    else
+        cat "$WORK/source-open.err" >>"$LOG"
+        grep -qE '^[[:space:]]*Node `(\.bko-holt|source-open\.json)` not found in tree\.[[:space:]]*$' "$WORK/source-open.err" ||
+            die "snapshot $SNAP_ID's /.bko-holt/source-open.json can't be read: $(grep -v '^\[' "$WORK/source-open.err" | grep . | head -n 2 | tr '\n' ' ')"
+        rm -f "$WORK/source-open.json"
+    fi
+fi
+# D2: a degraded array or pool.  The layout names the members that were
+# there; bko-stick-stacks adds a disk for each missing one (the healthy
+# layout), or leaves them out (built degraded).
+"$STACKSPY" heal "$LAYOUT" "$SRCDOC" "$WORK/layout-healed.json" "$WORK/layout-degraded.json" >"$WORK/heal.txt" 2>>"$LOG"
+hrc=$?
+case $hrc in
+    0)
+        heal_ok=yes degrade_ok=yes nsyn=0 ngroups=0
+        while IFS=$'\t' read -r what a b c d e f g; do
+            case $what in
+                group)
+                    # KIND NAME HAVE NEED HEAL DEGRADE TEXT
+                    ngroups=$((ngroups + 1))
+                    DEG_LINES+=("$g")
+                    say "WARNING: $g."
+                    [[ $e == yes ]] || heal_ok=no
+                    [[ $f == yes ]] || degrade_ok=no
+                    ;;
+                disk)
+                    # NAME BYTES TEMPLATE WHAT
+                    nsyn=$((nsyn + 1))
+                    NEWDISK[$a]=$d
+                    say "the healthy layout adds $a ($(hsize "$b"), its partitions as $c's) for $d"
+                    ;;
+                note) say "note: $a" ;;
+            esac
+        done <"$WORK/heal.txt"
+        nlayout=$(layout_info "$LAYOUT" | tail -n +2 | wc -l | tr -d ' ')
+        need=$((nlayout + nsyn))
+        if [[ $heal_ok == yes && ${#INTERNAL[@]} -ge $need ]]; then
+            LAYOUT=$WORK/layout-healed.json HEALED=yes
+            say "restored whole: this PC has ${#INTERNAL[@]} internal disk(s), and the healthy layout needs $need"
+        else
+            NEWDISK=()
+            echo
+            for x in "${DEG_LINES[@]}"; do echo "${x^}."; done
+            if [[ $heal_ok == yes ]]; then
+                echo "Made whole it needs $need internal disks, and this PC has ${#INTERNAL[@]}."
+            else
+                echo "It can't be made whole from what the backup has: a missing member's disk has no member in the backup to copy."
+            fi
+            [[ $degrade_ok == yes ]] ||
+                die "the backup's degraded array or pool can't be built degraded either (a ZFS raidz, or a pool disk that isn't part of a mirror, is missing from it); nothing was changed"
+            echo "Restored from what the backup has, it is built DEGRADED: as it was when the backup was made."
+            confirm_word "Type DEGRADED to build it degraded (anything else stops, nothing changed): " DEGRADED
+            LAYOUT=$WORK/layout-degraded.json BUILT_DEGRADED=yes
+            say "built degraded, from the members the backup has"
+        fi
+        ;;
+    3) [[ $SNAP_TAGS != *degraded:* ]] || say "tagged degraded, but its layout names every member: restored as it is" ;;
+    *)
+        # Only a degraded backup needs heal's answer; any other is restored as it is.
+        [[ $SNAP_TAGS != *degraded:* ]] ||
+            die "can't read the backup's layout for its degraded arrays and pools (bko-stick-stacks exit $hrc); nothing was changed"
+        say "WARNING: bko-stick-stacks heal exit $hrc on the backup's layout (see run.log); it isn't tagged degraded, so it is restored as it is"
+        ;;
+esac
+# D4: the LUKS2 headers the backup kept (bko-stick-backup's /.bko-holt/
+# luks-headers), into RAM, for load's --luks-header-dir.
+nh=$(python3 -c 'import json, sys
+print(len((json.load(open(sys.argv[1])).get("storage") or {}).get("luks_headers") or []))' "$LAYOUT") ||
+    die "can't read the backup's layout for its kept LUKS2 headers"
+if [[ $nh -gt 0 ]]; then
+    [[ $SNAP_PATH == / ]] || die "the backup's layout keeps LUKS2 headers, which only a snapshot of / carries; nothing was changed"
+    [[ $("$BIN/bko-holt" luks-headers --help 2>&1) == *"luks-headers LAYOUT DIR"* ]] ||
+        die "this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't fetch the LUKS2 headers the backup kept: write a newer image to the stick; nothing was changed"
+    HDRS=$WORK/luks-headers
+    rm -rf "$HDRS"
+    run "$BIN/bko-holt" luks-headers "$LAYOUT" "$HDRS" --repo "$REPO" --password-file "$PW" \
+        --snapshot "$SNAP_ID" --archiver "$BIN/rustic-bko" ||
+        die "the LUKS2 headers the backup kept can't be fetched from it (bko-holt luks-headers); nothing was changed"
+    say "the $nh kept LUKS2 header(s) are in RAM ($HDRS): load writes each back, so its volume keeps its UUID, keyslots and passphrases"
+fi
+
 # ---- 4. Onto which disks -------------------------------------------------------------
 
 step "the disks to restore onto"
@@ -661,8 +992,18 @@ for k in "${!OPT_MAP[@]}"; do
     printf '%s\n' "${DISKS[@]}" | cut -f1 | grep -qxF -- "$k" ||
         die "--map $k=${OPT_MAP[$k]}: the backup has no disk $k (it has: $(printf '%s\n' "${DISKS[@]}" | cut -f1 | tr '\n' ' '))"
 done
-declare -A USED=()
+declare -A USED=() TAKEN=()
 is_internal() { local i; for i in "${INTERNAL[@]}"; do [[ $i == "$1" ]] && return 0; done; return 1; }
+# The disks a --map or a serial gives one of the backup's: never offered for
+# another (a disk the healed layout adds comes last, after them).
+for line in "${DISKS[@]}"; do
+    IFS=$'\t' read -r name bytes serial model <<<"$line"
+    if [[ -n ${OPT_MAP[$name]+x} ]]; then
+        TAKEN[${OPT_MAP[$name]#/dev/}]=1
+    elif [[ $serial != - ]] && t=$(serial_disk "$serial"); then
+        TAKEN[$t]=1
+    fi
+done
 for line in "${DISKS[@]}"; do
     IFS=$'\t' read -r name bytes serial model <<<"$line"
     t=
@@ -674,10 +1015,14 @@ for line in "${DISKS[@]}"; do
     fi
     if [[ -z $t ]]; then
         free=()
-        for d in "${INTERNAL[@]}"; do [[ -n ${USED[$d]+x} ]] || free+=("$d"); done
+        for d in "${INTERNAL[@]}"; do [[ -n ${USED[$d]+x} || -n ${TAKEN[$d]+x} ]] || free+=("$d"); done
         [[ ${#free[@]} -gt 0 ]] || die "no internal disk is left to restore the backup's $name onto"
         echo
-        echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") isn't in this PC."
+        if [[ -n ${NEWDISK[$name]+x} ]]; then
+            echo "The disk $name ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
+        else
+            echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") isn't in this PC."
+        fi
         echo "Restore it onto which disk?  (Everything on it will be erased.)"
         opts=()
         for d in "${free[@]}"; do opts+=("$(disk_words "/dev/$d")"); done
@@ -688,7 +1033,9 @@ for line in "${DISKS[@]}"; do
     USED[$t]=1
     tbytes=$(blockdev --getsize64 "/dev/$t") || die "can't read /dev/$t's size"
     SRCS+=("$name") TARGETS+=("$t")
-    if [[ $serial == - ]] || ! serials_of "$t" | grep -qxF -- "$serial"; then
+    if [[ -n ${NEWDISK[$name]+x} ]]; then
+        OTHER+=("$t NEW:${NEWDISK[$name]}")
+    elif [[ $serial == - ]] || ! serials_of "$t" | grep -qxF -- "$serial"; then
         OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
     fi
     [[ $tbytes -eq $bytes ]] || FIT=yes
@@ -710,6 +1057,30 @@ fi
 # "Fitting a disk of another size"), and load refuses if the data won't fit.
 [[ $FIT == no ]] || LOAD+=(--fit-largest "$FIT_PCT")
 LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAPARG" --archiver "$BIN/rustic-bko")
+[[ -z $HDRS ]] || LOAD+=(--luks-header-dir "$HDRS")
+for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
+
+# ---- 4b. The encrypted volumes' keys, before the confirm screen ---------------------------
+
+if "$STACKSPY" needs-keys "$LAYOUT"; then
+    step "the encrypted volumes' keys"
+    [[ $("$BIN/bko-holt" load --help 2>&1) == *"--json"* ]] ||
+        die "the backup holds encrypted volumes, and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't say which keys its restore needs (load --json): write a newer image to the stick; nothing was changed"
+    # load's own questions, from its JSON plan (holt-json.md, the plan's keys).
+    "${LOAD[@]}" --json >"$WORK/plan-keys.json" 2>"$WORK/plan-keys.err"
+    rc=$?
+    cat "$WORK/plan-keys.err" >>"$LOG"
+    [[ ($rc -eq 0 || $rc -eq 4) && -s $WORK/plan-keys.json ]] ||
+        die "bko-holt load can't plan the restore (exit $rc): $(grep . "$WORK/plan-keys.err" | tail -n 2 | tr '\n' ' '); nothing was changed"
+    ask_keys "$WORK/plan-keys.json"
+    "$STACKSPY" tokens "$WORK/plan-keys.json" "$LAYOUT" >"$WORK/tokens.txt" 2>>"$LOG" ||
+        say "WARNING: can't read which enrolments (TPM2, FIDO2, ...) the restore loses; check each encrypted volume's after it"
+    while IFS= read -r line; do TOKENS+=("$line"); done <"$WORK/tokens.txt"
+    for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
+        IFS=$'\t' read -r a b c <<<"$x"
+        say "after the restore: $(token_words "$a" "$b" "$c")"
+    done
+fi
 
 # ---- 5. The plan and the confirm screen ---------------------------------------------
 
@@ -750,6 +1121,18 @@ STEP="waiting for confirmation"
     for p in "${EXCLUDED[@]}"; do
         echo "This backup left out the contents of $p: it comes back as an empty folder."
     done
+    [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N file(s) couldn't be read when it was made; they don't come back."
+    for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
+    [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
+    [[ $BUILT_DEGRADED == no ]] || echo "It is restored DEGRADED, from the members the backup has: add disks to it later."
+    if [[ ${#KEYSAID[@]} -gt 0 ]]; then
+        echo "Encrypted volumes:"
+        for x in "${KEYSAID[@]}"; do echo "  $x"; done
+    fi
+    for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
+        IFS=$'\t' read -r a b c <<<"$x"
+        echo "After the restore: $(token_words "$a" "$b" "$c")"
+    done
     echo
     echo "THESE DISKS WILL BE ERASED, and the backup restored onto them:"
     for t in "${TARGETS[@]}"; do
@@ -761,8 +1144,12 @@ STEP="waiting for confirmation"
             [[ $type == part ]] || continue
             o=$(os_of "$p") && echo "  $p holds $o."
         done < <(lsblk -lnpo NAME,TYPE "/dev/$t")
-        for x in "${OTHER[@]}"; do
-            [[ ${x%% *} == "$t" ]] && echo "  This backup was made on another disk: ${x#* }."
+        for x in ${OTHER[@]+"${OTHER[@]}"}; do
+            [[ ${x%% *} == "$t" ]] || continue
+            case ${x#* } in
+                NEW:*) x=${x#* }; echo "  It takes ${x#NEW:}: missing when the backup was made, made new here." ;;
+                *) echo "  This backup was made on another disk: ${x#* }." ;;
+            esac
         done
     done
     echo

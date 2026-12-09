@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""bko-stick-restore's helper for stacked backups (docs/design/stick-stacks.md, S5).
+
+Reads a backup's layout (a `bko-holt dump`) and load's JSON plan; writes
+nothing but the files it is told to.  Every line it prints is tab-separated,
+for bash's `read`.
+
+  bko-stick-stacks heal LAYOUT SOURCE_DOC HEALED DEGRADED
+      A layout dumped from a degraded md array or ZFS pool (D2) names only
+      the members that were there.  HEALED: LAYOUT with a disk added for each
+      missing one, cloned from a member's disk that was there, so that load
+      makes the healthy layout.  DEGRADED: LAYOUT as load can build it with
+      the members it names (md as it is: load leaves the missing slots out;
+      a ZFS mirror without its missing leaves).  SOURCE_DOC (bko-holt
+      source open's document, from the snapshot) may be "-".  Prints
+        group KIND NAME HAVE NEED HEAL DEGRADE TEXT
+        disk NAME BYTES TEMPLATE WHAT
+        note TEXT
+      HEAL and DEGRADE: yes or no.  Exit 0 with something degraded, 3 with
+      nothing degraded (no file written), 1 when LAYOUT can't be read.
+  bko-stick-stacks keys PLAN LAYOUT HDRDIR
+      Each question of the plan's `keys` (holt-json.md, bko-holt-plan):
+        GROUP KIND UNLOCK GIVEN MIN MAX NAMES DEVICES HOLDS HEADER
+      NAMES and DEVICES space-separated, HOLDS comma-separated ("-" for
+      none), HEADER the kept LUKS2 header's file in HDRDIR for a kept one
+      ("-" otherwise).
+  bko-stick-stacks tokens PLAN LAYOUT
+      The enrolments to make again after the restore: the plan's `tokens`
+      (containers made anew), and each kept LUKS2 header's TPM2, FIDO2,
+      PKCS#11 or clevis token (sealed to the old machine, or to a key it may
+      not have):  CONTAINER KIND KEPT
+  bko-stick-stacks needs-keys LAYOUT
+      Exit 0 when the layout holds a LUKS container or an encrypted ZFS
+      dataset (load may need keys), 1 otherwise.
+"""
+
+import copy
+import json
+import random
+import re
+import sys
+import uuid
+
+RAID_LEVELS = ("raid1", "raid4", "raid5", "raid6", "raid10")
+HW_TOKENS = ("systemd-tpm2", "systemd-fido2", "systemd-pkcs11")
+
+
+def one(s):
+    """A field for a tab-separated line: no tabs or newlines, never empty."""
+    s = " ".join(str("" if s is None else s).split())
+    return s or "-"
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def storage(d):
+    return d.get("storage") or {}
+
+
+def devices(d):
+    """Every disk and partition of the layout: name -> (disk, partition or None)."""
+    out = {}
+    for k in storage(d).get("disks") or []:
+        out[k.get("name")] = (k, None)
+        for p in k.get("partitions") or []:
+            out[p.get("name")] = (k, p)
+    return out
+
+
+def resolves(d, path):
+    """The layout's device a path names (as load's src_of_path), or None."""
+    if not path:
+        return None
+    tail = path[5:] if path.startswith("/dev/") else path
+    devs = devices(d)
+    if tail in devs:
+        return tail
+    for sect in ("disks", "md_arrays", "dm_devices"):
+        for x in storage(d).get(sect) or []:
+            for y in [x] + list(x.get("partitions") or []):
+                if path in (y.get("links") or []):
+                    return y.get("name")
+    return None
+
+
+def taken_names(d):
+    names = set(devices(d))
+    for sect in ("md_arrays", "dm_devices", "loop_devices", "other_devices"):
+        for x in storage(d).get(sect) or []:
+            names.add(x.get("name"))
+    return names
+
+
+def next_name(template, taken):
+    """A disk name the layout doesn't use, in the template's kind: nvmeXn1, sdX, vdX."""
+    m = re.fullmatch(r"nvme(\d+)(n\d+)", template)
+    if m:
+        for i in range(64):
+            n = f"nvme{i}{m.group(2)}"
+            if n not in taken:
+                return n
+    m = re.fullmatch(r"(sd|vd|hd|xvd)([a-z])", template)
+    if m:
+        for c in "abcdefghijklmnopqrstuvwxyz":
+            n = m.group(1) + c
+            if n not in taken:
+                return n
+    i = 1
+    while f"bkomissing{i}" in taken:
+        i += 1
+    return f"bkomissing{i}"
+
+
+def part_name(disk, number):
+    """A partition's name on DISK, as the kernel names them: vdb2, nvme3n1p2."""
+    return disk + ("p" if disk[-1:].isdigit() else "") + str(number)
+
+
+def vfat_serial():
+    return "%04X-%04X" % (random.getrandbits(16), random.getrandbits(16))
+
+
+class Clone:
+    """A disk added to the layout for missing members, a copy of a member's
+    disk that was there: the same table and partitions, new identifiers,
+    nothing on it but what a member is given (assign)."""
+
+    def __init__(self, d, template, name, notes):
+        self.template, self.name, self.what = template, name, []
+        k = copy.deepcopy(template)
+        tname = template.get("name")
+        k.update({"name": name, "path": "/dev/" + name, "devno": None, "model": None, "vendor": None,
+                  "serial": None, "wwid": None, "firmware_revision": None, "links": [], "holders": [],
+                  "slaves": [], "mounted_at": [] if isinstance(template.get("mounted_at"), list) else None,
+                  "read_only": False, "content": None})
+        pt = k.get("partition_table") or {}
+        kind = pt.get("type")
+        if kind == "gpt":
+            pt["disk_guid"] = str(uuid.uuid4())
+        elif kind == "dos":
+            pt["disk_signature"] = "%08x" % random.getrandbits(32)
+        self.parts = {}
+        for p in k.get("partitions") or []:
+            num = p.get("number")
+            old = p.get("name")
+            p["name"] = part_name(name, num)
+            p["path"] = "/dev/" + p["name"]
+            p["devno"] = None
+            p["links"] = []
+            p["holders"] = []
+            if isinstance(p.get("mounted_at"), list):
+                p["mounted_at"] = []
+            if kind == "gpt":
+                p["uuid"] = str(uuid.uuid4())
+            elif kind == "dos" and num is not None:
+                p["uuid"] = "%s-%02x" % (pt["disk_signature"], num)
+            c = p.get("content") or {}
+            t = c.get("type")
+            if t == "vfat":
+                c = copy.deepcopy(c)
+                c["uuid"] = vfat_serial()
+                p["content"] = c
+            elif t == "swap":
+                c = copy.deepcopy(c)
+                c["uuid"] = str(uuid.uuid4())
+                p["content"] = c
+            else:
+                # A member is given its content when assigned; anything
+                # else can't be cloned (its UUID would be the template's).
+                p["content"] = None
+                if t:
+                    p["_bko_was"] = t
+            self.parts[old] = p
+        self.disk = k
+        self.assigned = set()
+
+    def part_for(self, template_part):
+        return self.parts.get(template_part)
+
+    def finish(self, notes):
+        for old, p in self.parts.items():
+            was = p.pop("_bko_was", None)
+            if was and p["name"] not in self.assigned:
+                notes.append(f"{p['name']} (a copy of {old}'s place) is left blank: {old} holds {was}, which "
+                             f"nothing missing from the backup is known to have had there")
+
+
+def md_missing(md):
+    """(raid_disks, the slots its members fill)."""
+    m = md.get("md") or {}
+    n = m.get("raid_disks") or 0
+    have = set()
+    for x in m.get("members") or []:
+        try:
+            have.add(int(x.get("slot")))
+        except (TypeError, ValueError):
+            pass
+    return int(n), have
+
+
+def zfs_root(p):
+    v = (p.get("vdevs") or {}).get("vdevs") or {}
+    if not isinstance(v, dict) or not v:
+        return None
+    first = next(iter(v.values()))
+    return first.get("vdevs") if isinstance(first, dict) else None
+
+
+def leaf_missing(d, leaf, name):
+    """Whether a ZFS leaf of the dump's vdev tree is a device the dump doesn't
+    have: not ONLINE or DEGRADED (UNAVAIL, REMOVED, FAULTED), and its path
+    names none of the dump's devices, or one that isn't that leaf (another
+    disk took the name it had).  An ONLINE leaf whose path the dump doesn't
+    name (FreeBSD's GELI ada0p3.eli) was there."""
+    path = leaf.get("path") or name
+    src = resolves(d, path)
+    if str(leaf.get("state") or "ONLINE") in ("ONLINE", "DEGRADED"):
+        return False
+    if src is None:
+        return True
+    k, p = devices(d).get(src, (None, None))
+    c = ((p or k) or {}).get("content") or {}
+    return str(c.get("vdev_guid") or "") != str(leaf.get("guid") or "")
+
+
+def heal(layout_path, doc_path, healed_path, degraded_path):
+    d = load(layout_path)
+    doc = load(doc_path) if doc_path not in ("-", "") else {}
+    words = {}
+    for g in doc.get("degraded") or []:
+        n = re.sub(r"^/dev/(md/)?", "", str(g.get("name") or ""))
+        words[n] = g
+    healed = copy.deepcopy(d)
+    degraded = copy.deepcopy(d)
+    taken = taken_names(d)
+    clones = {}          # name -> Clone
+    lines, notes = [], []
+    found = False
+
+    def new_clone(template, name=None):
+        if name is None or name in taken:
+            name = next_name(template.get("name") or "", taken)
+        taken.add(name)
+        c = Clone(healed, template, name, notes)
+        clones[name] = c
+        return c
+
+    # ZFS first: a missing leaf names its device (/dev/vdb3), so the disk
+    # added for it can take that name, and an md member that was on the
+    # same disk (ubuntu26-zfsmirror's /boot) goes with it.
+    pools_h = (((healed.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("imported_pools") or []
+    pools_d = (((degraded.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("imported_pools") or []
+    for ph, pd in zip(pools_h, pools_d):
+        pool = ph.get("name")
+        rh, rd = zfs_root(ph), zfs_root(pd)
+        if not isinstance(rh, dict):
+            continue
+        have = need = 0
+        can_heal = can_degrade = True
+        any_missing = False
+        for top in list(rh):
+            vh, vd = rh[top], rd[top]
+            ty = vh.get("vdev_type") or "disk"
+            if ty not in ("mirror", "raidz", "raidz1", "raidz2", "raidz3"):
+                if ty == "disk" and leaf_missing(d, vh, top):
+                    any_missing = True
+                    can_heal = can_degrade = False
+                    need += 1
+                elif ty == "disk":
+                    have += 1
+                    need += 1
+                continue
+            kids_h = vh.get("vdevs") or {}
+            kids_d = vd.get("vdevs") or {}
+            present = [k for k, v in kids_h.items() if not leaf_missing(d, v, k)]
+            missing = [k for k in kids_h if k not in present]
+            have += len(present)
+            need += len(kids_h)
+            if not missing:
+                continue
+            any_missing = True
+            if not present:
+                can_heal = can_degrade = False
+                continue
+            tleaf = kids_h[present[0]]
+            tsrc = resolves(d, tleaf.get("path") or present[0])
+            tdisk, tpart = devices(d).get(tsrc, (None, None))
+            for k in missing:
+                leaf = kids_h[k]
+                path = leaf.get("path") or k
+                tail = path[5:] if path.startswith("/dev/") else path
+                m = re.fullmatch(r"(.*?[a-z])(p?)(\d+)", tail) if tpart is not None else None
+                guess = None
+                if m and re.fullmatch(r"(sd|vd|hd|xvd)[a-z]|nvme\d+n\d+", m.group(1)):
+                    guess = m.group(1)
+                if tdisk is None:
+                    can_heal = False
+                    continue
+                c = clones.get(guess) if guess else None
+                if c is None or c.template is not tdisk:
+                    c = new_clone(tdisk, guess)
+                if tpart is None:
+                    cont = copy.deepcopy(tdisk.get("content") or {})
+                    cont["vdev_guid"] = str(leaf.get("guid") or cont.get("vdev_guid") or "")
+                    c.disk["content"] = cont
+                    target = c.name
+                else:
+                    np = c.part_for(tpart.get("name"))
+                    cont = copy.deepcopy(tpart.get("content") or {})
+                    if leaf.get("guid") is not None:
+                        cont["vdev_guid"] = str(leaf.get("guid"))
+                    np["content"] = cont
+                    target = np["name"]
+                c.assigned.add(target)
+                c.what.append(f"ZFS pool {pool}'s {top}")
+                leaf["path"] = "/dev/" + target
+                leaf["state"] = "ONLINE"
+            # Degraded: the mirror without its missing leaves; one left is a
+            # plain disk vdev (zpool can't make a mirror of one).
+            if ty == "mirror":
+                left = {k: v for k, v in kids_d.items() if k in present}
+                if len(left) == 1:
+                    (lk, lv), = left.items()
+                    rebuilt = {}
+                    for kk, vv in rd.items():
+                        if kk == top:
+                            rebuilt[lk] = lv
+                        else:
+                            rebuilt[kk] = vv
+                    rd.clear()
+                    rd.update(rebuilt)
+                else:
+                    vd["vdevs"] = left
+            else:
+                can_degrade = False
+        if any_missing:
+            found = True
+            g = words.get(pool) or {}
+            text = f"the ZFS pool {pool} was {g.get('health') or 'DEGRADED'} when the backup was made: {have} of its {need} disks"
+            lines.append(["group", "zfs", pool, have, need, "yes" if can_heal else "no",
+                          "yes" if can_degrade else "no", text])
+
+    # md: each missing slot gets a member on a disk added for it (or on one
+    # added for a missing ZFS leaf that has that member's place free).
+    for mh in storage(healed).get("md_arrays") or []:
+        n, have = md_missing(mh)
+        m = mh.get("md") or {}
+        level = m.get("level") or ""
+        name = mh.get("name")
+        if n <= 0 or len(have) >= n:
+            continue
+        found = True
+        missing = sorted(set(range(n)) - have)
+        members = m.get("members") or []
+        can_heal = level in RAID_LEVELS and bool(members)
+        can_degrade = level in RAID_LEVELS and bool(members)
+        tmember = None
+        if members:
+            tmember = sorted(members, key=lambda x: int(x.get("slot")) if str(x.get("slot")).isdigit() else 99)[0]
+        tdisk, tpart = devices(d).get((tmember or {}).get("device"), (None, None))
+        if tdisk is None:
+            can_heal = False
+        if can_heal:
+            for slot in missing:
+                c = None
+                for cl in clones.values():
+                    if cl.template is tdisk and tpart is not None:
+                        np = cl.part_for(tpart.get("name"))
+                        if np is not None and np["name"] not in cl.assigned:
+                            c = cl
+                            break
+                if c is None:
+                    c = new_clone(tdisk)
+                cont = copy.deepcopy((tpart or tdisk).get("content") or {})
+                cont["device_number"] = slot
+                cont["device_role"] = f"active {slot}"
+                cont["device_uuid"] = str(uuid.uuid4())
+                if tpart is None:
+                    c.disk["content"] = cont
+                    target = c.name
+                else:
+                    np = c.part_for(tpart.get("name"))
+                    np["content"] = cont
+                    np["holders"] = [name]
+                    target = np["name"]
+                c.assigned.add(target)
+                c.what.append(f"md {name}'s member {slot}")
+                members.append({"device": target, "slot": str(slot), "state": "in_sync"})
+                if isinstance(mh.get("slaves"), list):
+                    mh["slaves"].append(target)
+            m["degraded"] = 0
+        g = words.get(name) or words.get(str(m.get("devname") or "")) or {}
+        text = (f"the RAID array {g.get('name') or name} ({level or 'md'}) was degraded when the backup was made: "
+                f"{len(have)} of its {n} disks")
+        lines.append(["group", "md", name if not g else re.sub(r"^/dev/(md/)?", "", str(g.get("name"))),
+                      len(have), n, "yes" if can_heal else "no", "yes" if can_degrade else "no", text])
+
+    if not found:
+        return 3
+    for c in clones.values():
+        c.finish(notes)
+        storage(healed).setdefault("disks", []).append(c.disk)
+        lines.append(["disk", c.name, c.disk.get("size_bytes") or 0, c.template.get("name"), "; ".join(c.what)])
+    for n in notes:
+        lines.append(["note", n])
+    with open(healed_path, "w") as f:
+        json.dump(healed, f)
+    with open(degraded_path, "w") as f:
+        json.dump(degraded, f)
+    for ln in lines:
+        print("\t".join(one(x) for x in ln))
+    return 0
+
+
+def kept_headers(layout):
+    return [h for h in storage(layout).get("luks_headers") or [] if isinstance(h, dict)]
+
+
+def keys(plan_path, layout_path, hdrdir):
+    p = load(plan_path)
+    d = load(layout_path)
+    hdrs = {h.get("device"): h.get("file") for h in kept_headers(d)}
+    for k in p.get("keys") or []:
+        devs = [str(x) for x in k.get("devices") or []]
+        hdr = "-"
+        if k.get("kind") == "luks_kept_header":
+            for dv in devs:
+                if hdrs.get(dv):
+                    hdr = hdrdir.rstrip("/") + "/" + hdrs[dv]
+                    break
+        print("\t".join(one(x) for x in (
+            k.get("group"), k.get("kind"), k.get("unlock"), "yes" if k.get("given") else "no",
+            k.get("min_bytes") or 1, k.get("max_bytes") or 512,
+            " ".join(str(x) for x in k.get("names") or []), " ".join(devs),
+            ",".join(str(x) for x in k.get("holds") or []), hdr)))
+    return 0
+
+
+def tokens(plan_path, layout_path):
+    p = load(plan_path)
+    d = load(layout_path)
+    seen = set()
+    for t in p.get("tokens") or []:
+        key = (str(t.get("container")), str(t.get("kind")))
+        if key not in seen:
+            seen.add(key)
+            print("\t".join(one(x) for x in (t.get("container"), t.get("kind"), "no")))
+    devs = devices(d)
+    for sect in ("md_arrays", "dm_devices"):
+        for x in storage(d).get(sect) or []:
+            devs.setdefault(x.get("name"), (x, None))
+    crypt_names = {}
+    for x in storage(d).get("dm_devices") or []:
+        if (x.get("dm") or {}).get("target") == "crypt":
+            for s in x.get("slaves") or []:
+                crypt_names[s] = (x.get("dm") or {}).get("dm_name") or x.get("name")
+    for h in kept_headers(d):
+        dev = h.get("device")
+        k, part = devs.get(dev, (None, None))
+        c = ((part or k) or {}).get("content") or {}
+        for t in c.get("tokens") or []:
+            kind = str(t.get("type") or "")
+            if kind in HW_TOKENS or kind.startswith("clevis"):
+                name = crypt_names.get(dev) or h.get("label") or dev
+                key = (str(name), kind)
+                if key not in seen:
+                    seen.add(key)
+                    print("\t".join(one(x) for x in (name, kind, "yes")))
+    return 0
+
+
+def needs_keys(layout_path):
+    d = load(layout_path)
+
+    def walk(v):
+        if isinstance(v, dict):
+            if v.get("type") == "crypto_LUKS":
+                return True
+            enc = v.get("encryption")
+            if isinstance(enc, str) and enc not in ("off", "-", ""):
+                return True
+            props = v.get("properties")
+            if isinstance(props, dict):
+                e = props.get("encryption")
+                if isinstance(e, str) and e not in ("off", "-", ""):
+                    return True
+            return any(walk(x) for x in v.values())
+        if isinstance(v, list):
+            return any(walk(x) for x in v)
+        return False
+    return 0 if walk(storage(d)) else 1
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__.strip().splitlines()[0])
+    cmd, args = argv[1], argv[2:]
+    try:
+        if cmd == "heal" and len(args) == 4:
+            return heal(*args)
+        if cmd == "keys" and len(args) == 3:
+            return keys(*args)
+        if cmd == "tokens" and len(args) == 2:
+            return tokens(*args)
+        if cmd == "needs-keys" and len(args) == 1:
+            return needs_keys(*args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"bko-stick-stacks {cmd}: {e}", file=sys.stderr)
+        return 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -762,6 +762,94 @@ Written, to run later (farm, then the user's OK):
   plain) still takes v1's path, which refuses that ESP; D9's `esp_cbm` is
   reached only on stacked disks.
 
+## S5 built (2026-12-09)
+
+Built and unit-tested on the Mac only (no farm use).  `bko-stick-restore`
+restores a stacked backup as section 4 says; `bko-stick-stacks` (new, beside
+it, python) does the layout work.  In the order the restore runs:
+
+- **PARTIAL and degraded marks.**  The list and the newest backup's line say
+  "degraded source: NAME" for a `degraded:NAME` tag and "PARTIAL: N file(s)
+  missing" for `partial:N`; the confirm screen and RESULT say it again.
+- **D2, a degraded source.**  The opener's document comes from the snapshot
+  (/.bko-holt/source-open.json; absent is fine).  `bko-stick-stacks heal`
+  writes two layouts.  The healthy one adds a disk for each missing member: a
+  copy of a member's disk that was there (same table and partitions, new
+  disk and partition GUIDs, a new vfat serial and swap UUID, nothing else on
+  it).  A missing ZFS mirror leaf's path names the new disk (/dev/vdb3: vdb),
+  so a missing disk that held both an md member and a pool leaf comes back
+  as one disk.  The degraded one is the dump as it is for md (load builds the
+  array with `missing` slots) and the pool without its missing leaves (a
+  one-leaf mirror becomes a plain disk vdev).  A raidz short a member can't
+  be built degraded: refused.  When every group heals and the PC has enough
+  internal disks, the healthy layout is used, and each added disk is asked
+  for in the disk menu ("missing when the backup was made").  Otherwise the
+  restore says why and asks for `DEGRADED`.
+- **D4, kept headers.**  A layout with `storage.luks_headers` has them
+  fetched into RAM (`bko-holt luks-headers ... --snapshot ID`, the backup's
+  own snapshot, as S4 put them there) and given to load with
+  `--luks-header-dir`.
+- **The keys, before the plan and ERASE.**  Only when the layout has LUKS or
+  ZFS encryption (`needs-keys`), and only with a bko-holt whose load has
+  `--json` (else: "write a newer image").  load's JSON plan gives the
+  questions (`keys[]`):
+  - `old_passphrase` (a kept header): tried against the header file with
+    `cryptsetup open --test-passphrase` (a --passphrase-file, then a
+    passphrase typed already, then typed: three tries).  cryptsetup's
+    "can't tell" stops it.
+  - `passphrase` (LUKS1, LUKS2 without a kept header, a ZFS root): typed
+    twice, MIN to MAX bytes; Enter takes the one typed last.
+  - `temporary`: nothing asked.
+  - `key_file_elsewhere` and any value the script doesn't know: refused,
+    nothing changed.
+
+  Each answer is a file in the run's dir under /run (umask 077, no final
+  newline, read with `read -s`), named to load by path only, as
+  `--key-file NAME=FILE` for each of the group's names.  The run's `keys`
+  and `luks-headers` dirs are deleted on every exit.  `--key-file` and
+  `--passphrase-file` (repeatable, for test benches) are new options.
+- **Several disks.**  Unchanged, except that a disk a serial or `--map`
+  gives is never offered for another one in the menu.
+- **Re-enrol.**  `bko-stick-stacks tokens` lists the plan's `tokens[]`
+  (containers made anew) and each kept header's systemd-tpm2, -fido2,
+  -pkcs11 and clevis tokens (kept, but sealed to the old machine).  The
+  confirm screen, the result screen ("Enrol again: ...", with the
+  systemd-cryptenroll or clevis command) and RESULT (`re-enrol:`) name them.
+
+Local checks: testvm/test2/tests/test_stick_restore_stacks.py (heal on the
+corpus's ubuntu26-raid and ubuntu26-zfsmirror with a disk dropped, NVMe
+names, raidz; keys, tokens, needs-keys; the key questions against a fake
+cryptsetup, no passphrase in argv or logs; the order of the steps).  The
+healed and degraded layouts of both guests were also planned by a scratch
+copy of golden_plans.rs's planner (`common::plan`, fake rescue system):
+exit 0 for all four.  The healthy raid10 plans `mdadm --create
+--raid-devices=4` over four disks, and the zfsmirror's pool is a two-leaf
+mirror again.
+
+Written, to run later (farm, then the user's OK), in stick-backup-qemu.py:
+- Q37 gains a restore `--dry-run` that must mark the backup PARTIAL.
+- Q40: the round trips (Tests, below), ROUNDTRIP's 12 guests, each:
+  - backup;
+  - restore onto blank disks of the same serials and sizes under the
+    guest's own firmware, after a `--dry-run` that leaves them hashing the
+    same;
+  - first boot with the passphrase typed by console-boot.py;
+  - `bs1-manifest --compare` against the source's manifest: nothing
+    unexpected.
+- Q41: degraded ubuntu26-raid and ubuntu26-zfsmirror, restored whole (and
+  booted healthy), then built degraded after `DEGRADED`.
+- Q42: a stand-in TPM2 token beside the passphrase.  The backup passes, and
+  the restore names the enrolment.
+
+Open, for the farm runs to show:
+- A clone's ESP comes back as an empty vfat: a mirrored-ESP setup copies
+  it at the next update.
+- A clone's swap gets a new UUID, which an fstab naming the missing disk's
+  swap by UUID won't find.
+- The healthy md layout is built `--assume-clean`, as every load-built
+  array is.
+- The restored guests boot on NVMe disks (the stick sees them so).
+
 ## Steps
 
 | | What | Done when | est. |
@@ -769,9 +857,9 @@ Written, to run later (farm, then the user's OK):
 | S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
 | S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **done 2026-12-08**: every S1 guest held through the command (S2 results) | 2 d |
 | S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields; 2026-12-08: 13 of 14 guests match (15 runs, S3 results); debian13-stack's `boot.esps` order: D10 (fstab's ESP first), approved 2026-12-08 | 1 d |
-| S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below | 1 d |
-| S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below | 1 d |
-| S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts | 1.5 d |
+| S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below; **code written 2026-12-09** (S4 built), farm runs pending | 1 d |
+| S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below; **code written 2026-12-09** (S5 built), farm runs pending | 1 d |
+| S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts; **cases written 2026-12-09** (Q5, Q35-Q42), farm runs pending | 1.5 d |
 | S7 | Docs, an image round, the Thinkpad runs (D7) | stick-backup.md and stick-restore-boot.md updated; each hardware run PASS | 1 d + your time |
 
 About 8 days est., in D6's order, one layer at a time.

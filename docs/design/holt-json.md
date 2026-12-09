@@ -65,9 +65,9 @@ at d001100 plus the uncommitted tree, read 2026-11-24.  "The screens" is
   `--commit` stops at `boot` (no restored tree), and a writing run on a
   used disk stops at `not_blank` because `--erase` is never passed (J6,
   J11).
-- **Stopping:** under `--json`, SIGTERM is honoured between commands and
-  passed to the archiver's process group as SIGINT; `end` says `stopped`,
-  exit 5 (J7).
+- **Stopping:** under `--json`, SIGTERM (and SIGHUP and SIGINT, open
+  question 6) is honoured between commands and passed to the archiver's
+  process group as SIGINT; `end` says `stopped`, exit 5 (J7).
 - **The copy and resume:** today `restore` counts as done once `/etc/fstab`
   exists, so a stopped copy would be skipped by `--through` and booted.
   Under `--json`, restore is done only with a mark written after the
@@ -373,7 +373,8 @@ keeps today's behaviour.
    `private` write's text is logged as its size and SHA-256 only.
 8. **The run records:** plan and status runs don't overwrite
    `RUN_DIR/last-load.json`; writing runs do, as now.
-9. **SIGTERM is caught** (J7), and the core-dump limit is 0.
+9. **SIGTERM, SIGHUP and SIGINT are caught** (J7, open question 6), and
+   the core-dump limit is 0.
 10. **The lock** `RUN_DIR/load.lock` is taken by writing runs (J8).
 
 ## Commands and flags
@@ -467,7 +468,7 @@ Unchanged, plus one under `--json` only:
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
 | 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
-| 5 | stopped on request (SIGTERM, J7) | `end` with `stopped: true` |
+| 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
 | 101 | bko-holt panicked (Rust's own status) | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
 
 ## Versions and schemas
@@ -958,12 +959,12 @@ Every event has `event`.  The rest:
 | `problems` | `problems` (as the plan's), `exit` 4 | Only when the checks found problems: nothing ran.  Then `end`. |
 | `stage` | `stage`, `commands` | A stage begins. |
 | `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
-| `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  Long argv elements as in "Common rules". |
-| `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second (the last one always).  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
+| `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
+| `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
-| `stage_done` | `stage`, `secs`, `checked` | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back. |
-| `stopping` | `signal` | SIGTERM was taken; the run ends after the command now running (J7). |
+| `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
+| `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
 | `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now), `log` | Then `end`.  Codes below. |
 | `end` | `exit`, `stopped`, `secs` | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
@@ -971,9 +972,12 @@ Every event has `event`.  The rest:
   without `end`; bko-rescue then reads the exit status (Linux:
   `systemctl show -p ExecMainStatus`; elsewhere the wait or the run's lock)
   and says "bko-holt ended without its end event", as the demo does.
-- A `progress` event is at most ~200 bytes, at most one a second: a
-  20-hour copy writes ~14 MiB of events.  *Check* at RT10f against the
-  stick's RAM (rescue-tui's follower reads 4 MiB a tick).
+- A `progress` event is at most ~200 bytes, at most one a second for the
+  command's first hour and one every 5 s after (open question 7, measured
+  from the archiver command's own start): one events file, no rotation; a
+  20-hour copy writes ~17,300 of them, ~3.3 MiB (~14 MiB at one a second).
+  *Check* at RT10f against the stick's RAM (rescue-tui's follower reads 4
+  MiB a tick).
 - `n`/`of` count within the stage, not the run: the stages a `--through`
   run skips are known only when reached (status is read per stage).  The
   fake's run-wide `n`/`of` change with it (a meaning change at schema 1,
@@ -1871,7 +1875,15 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 - Under `--json`, load installs a SIGTERM handler (`signal(2)` through
   FFI, setting an atomic flag; *Check* SIGTERM's number on every platform
   against rescue's FFI header test, Haiku's especially).  Text mode keeps
-  the default action.
+  the default action.  Since open question 6 the same handler takes
+  SIGHUP and SIGINT (`sys::catch_stop_signals`; 1, 2 and 15 on every
+  target, Haiku's too), and the first one taken is named in `stopping`,
+  in load.log's `STOPPED: on request (SIG...)` and on standard error.
+  Each child gets SIGINT and SIGHUP back at their defaults before its
+  exec (one ignored by `nohup` or a script's background job would be
+  inherited; a caught one goes back by itself).  Load sends its SIGINT
+  to the archiver's process group, never its own, so it never takes its
+  own stop for a second one.
 - Under `--json` each command runs in a process group of its own
   (`CommandExt::process_group(0)`, so its pgid is its pid).  Text mode
   keeps them in load's, so a terminal's Ctrl-C still reaches them.
@@ -2096,7 +2108,8 @@ their `size` is compared.)
   write only a new file under it (`O_EXCL`; an OUT that exists, a device
   included, is refused, exit 2), so neither can reach a disk.
 - **What it doesn't refuse:** `plan`, `status`, the writing stages without
-  `--commit` (which print), `dump`, `report-bug` to a new file or stdout,
+  `--commit` (which print; under `--json` the restore stage's archiver
+  runs read-only, "The flow" step 6), `dump`, `report-bug` to a new file or stdout,
   `recovery-key-file` and `recovery-words` to a new file, `stick --json`.
   `--erase` is allowed without `--commit`, since it writes nothing then
   (J6; D14's lock 1 is the other half of that decision).
@@ -2126,7 +2139,31 @@ their `size` is compared.)
    stops at once unless `start.dry_run` is true and `start.commit` false.
    The events are `cmd` with `would: true` per command, `stage_done` with
    `checked: false` per stage, `boot` and `close` included (J11), and `end`
-   0.  The archiver isn't run.
+   0.  The `restore` stage's archiver runs read-only (open question 5):
+   its command (the restore itself, or the archiver inside the msdosfs
+   wrapper; not the `restore --help` check, nor a shared btrfs snapshot's
+   script, whose btrfs commands write) runs with `--dry-run --no-cache`
+   added before `restore` at execution time, in exec.rs, not in the plan
+   (the text plan, the plan document, `plan_sha256` and the goldens are
+   unchanged); a glob file the stage would write is passed as its
+   `--glob`s; and its destination is an empty directory of load's own,
+   `RUN_DIR/dry-restore` (0700, in RAM, removed after; the stage fails if
+   it isn't empty then), never the target: rustic-bko 0.12.0+backotter.7's
+   `restore --dry-run` makes a missing destination (`LocalDestination::
+   new`) and compares one that exists, so it gives the figures of a
+   restore into new file systems and writes nothing.  Checked 2026-12-09
+   with the fork's build: into an existing empty directory it changes
+   nothing (mode, times), with `--no-cache` it writes no cache, it prints
+   no `status` lines (no `progress` then, though any that come are sent as
+   for a real restore), and it prints `Files:  N to restore, ...` and
+   `Dirs:   N to restore, ...` on standard output and `[INFO] total
+   restore size: 293.0 KiB` on standard error.  Its `cmd` has `runs_dry:
+   true` and no `cmd_done` (bko-rescue's demo takes a `cmd_done` in a
+   dry run as a command that wrote); `stage_done` has `would_restore`.  A
+   dry archiver that fails is the stage's `failed` with its code
+   (`archiver_failed`), exit 1; a stop while it runs sends it SIGINT as in
+   a real restore.  Every other command stays `would: true`, and the
+   hidden write helpers stay refused.
 7. Done says nothing was written.
 
 D14 counted on "`--erase` is never passed" to keep used disks safe; the
@@ -5932,17 +5969,21 @@ Built 2026-12-07 (RT10N_FIX).
    the stick's name is null and no `repository_url` override applies.
 5. **A dry run's archiver** (answered: approved 2026-12-09 by the user: yes,
    the dry run's `restore` stage runs `rustic-bko restore --dry-run`
-   (read-only), so its Restore screen shows real figures; not built yet):
+   (read-only), so its Restore screen shows real figures; holt side built
+   2026-12-09, 808c7215: "The dry run, end to end" step 6, `stage_done`'s
+   `would_restore`; bko-rescue's Restore screen doesn't show it yet):
    run `rustic-bko restore --dry-run` in the dry
    run's `restore` stage, so the dry run shows the real file count and
    size (it reads the repository only)?  Not specified; it would make the
    dry run's Restore screen show figures.
 6. **Signals other than SIGTERM** under `--json` (answered: approved 2026-12-09 by the user:
-   SIGHUP and SIGINT are handled as SIGTERM is; not built yet): SIGHUP (a detached load
+   SIGHUP and SIGINT are handled as SIGTERM is; built 2026-12-09,
+   808c7215: "Stop (J7)"): SIGHUP (a detached load
    has no terminal to lose) and SIGINT left at their defaults?
 7. **The events file's size** (answered: approved 2026-12-09 by the user:
    progress slows to one event every 5 s after the first hour; one file,
-   no rotation; not built yet) on a 20-hour copy (~14 MiB): rotate, or
+   no rotation; built 2026-12-09, 808c7215: the `progress` row, ~3.3 MiB
+   for 20 hours) on a 20-hour copy (~14 MiB): rotate, or
    keep progress to one event every 5 s past an hour?
 8. **The layout's copy for load** (answered: approved 2026-11-26 by the
    user: stick --copy; built, "What stick --copy found"; was: blocks RT12,

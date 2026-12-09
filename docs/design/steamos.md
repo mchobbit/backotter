@@ -299,6 +299,7 @@ A SteamOS block in bs1-manifest, gated by the marker `STEAMOS_SOURCE = "usr/lib/
 - `var/lib/steamos-atomupd/**` and `var/lib/overlays/etc/upper/steamos-atomupd/remote-info.conf` (written by update checks).
 - The Steam client's churn under `home/<user>/.local/share/Steam/` (`logs/**`, `appcache/**`, `config/*.vdf`, `shadercache/**`) and `home/<user>/.steam/**`. Listed in S10 from the A100's first run, as Bazzite's were.
 - `var/lib/overlays/etc/upper/machine-id` must **not** change. It's on the keep list and is the system's identity.
+- **Remade at every Plasma login (the generic `REMADE`: the same bytes, mode and owner, a new mtime):** `home/*/.var/app/*/plasma-browser-integration-host` and each flatpak browser's `NativeMessagingHosts/` or `native-messaging-hosts/org.kde.plasma.browser_integration.json`. Plasma's kded module `browserintegrationflatpakintegrator.so` (plasma-browser-integration) writes them in place. S9 saw this on r5's restore: 14 files (7 browsers, none installed) changed only in mtime, with the source's mtimes at its own last login. On two boots of one overlay, the inode, bytes and mode stayed the same, the mtime was each login's, and the directories kept theirs. The rule is in the generic list because the module is Plasma's, not SteamOS's.
 
 **STEAMOS_KEPT** (byte for byte):
 

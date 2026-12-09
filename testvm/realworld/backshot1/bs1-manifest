@@ -199,7 +199,15 @@ REMADE = ["etc/machine-id", "usr/share/applications/mimeinfo.cache", "etc/kernel
           "boot/vmlinuz-*",
           "etc/tuned/active_profile", "etc/tuned/post_loaded_profile", "etc/tuned/ppd_base_profile", "etc/tuned/profile_mode",
           "etc/modprobe.d/tuned.conf", "etc/supergfxd.conf", "etc/modprobe.d/supergfxd.conf", "usr/bin/steamdeps",
-          "etc/kernelstub/configuration"] + [f"{d}/modules/*/{m}" for d in ("usr/lib", "lib") for m in DEPMOD]
+          "etc/kernelstub/configuration"] + [f"{d}/modules/*/{m}" for d in ("usr/lib", "lib") for m in DEPMOD] + [
+          # Plasma's kded module browserintegrationflatpakintegrator
+          # (plasma-browser-integration) writes its host and the browsers'
+          # manifests into each flatpak browser's ~/.var/app/ID at every
+          # login: in place, the same bytes (steamos3, S9: 14 files, seen
+          # rewritten at two boots in a row of one disk).
+          "home/*/.var/app/*/plasma-browser-integration-host",
+          "home/*/.var/app/*/NativeMessagingHosts/org.kde.plasma.browser_integration.json",
+          "home/*/.var/app/*/native-messaging-hosts/org.kde.plasma.browser_integration.json"]
 
 # Kept, not remade, though EXPECTED has boot/efi/*: bko-holt load leaves
 # rEFInd as the ESP brought it back and installs nothing (PikaOS,

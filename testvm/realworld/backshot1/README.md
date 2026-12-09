@@ -1333,7 +1333,11 @@ backup before the first update.
   `/run/bs1-ro` as their mount hints say (`/dev/disk/by-partlabel/LABEL`,
   `bko-holt ro-mount` for the btrfs and ext4) and binds in.  `/efi` and
   `/esp` are looked at right before each coverage check, so the automounts
-  are mounted then.
+  are mounted then.  Each of the tree's binds is made private before
+  anything goes under it (`make_tree`). Otherwise the bind at
+  `/run/bs1-src/var/mnt` would propagate to the live `/var/mnt` and hide the
+  drive, which is mounted at `/mnt/bs1-backup` = `/var/mnt/bs1-backup` here
+  (S9's fourth rehearsal).
 - **Preflight refuses** (`bs1-steamos preflight`, in phase 1 too) a layout
   without all eight partitions, a rootfs without a filesystem or both with one
   fsid, an update written and waiting for its reboot

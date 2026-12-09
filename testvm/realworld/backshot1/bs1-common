@@ -510,6 +510,12 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so
 # /proc, /sys, /run and the backup drive aren't in it.  LAYOUT: internal_mounts';
 # on ABRoot and SteamOS, its mount hints are mounted first (mount_hints).
+# Each bind is made private before anything is mounted under it: a bind of a
+# shared mount (systemd makes / and the rest shared) joins its source's peer
+# group, so a mount under it propagated to the live system.  On SteamOS the
+# other slot's bind at $TREE/var/mnt landed on the live /var/mnt too, over the
+# backup drive (/mnt/bs1-backup is var/mnt/bs1-backup there): the run's
+# scripts and its run dir were gone (S9, 2026-12-09).
 make_tree() {
     local path from dst list
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
@@ -520,6 +526,7 @@ make_tree() {
         [[ -n $path ]] || continue
         dst=$TREE${path%/}
         must mount --bind "$from" "$dst"
+        must mount --make-private "$dst"
         must mount -o remount,bind,ro "$dst"
     done <<<"$list"
     findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"

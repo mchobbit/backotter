@@ -765,6 +765,15 @@ class TestWiring(unittest.TestCase):
             self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
         self.assertEqual(len(re.findall(r"\n *steamos_automounts\n", t)), 3)
 
+    def test_tree_binds_private(self):
+        # make_tree: each bind private before anything is mounted under it,
+        # so nothing propagates to the live system (SteamOS: the other slot
+        # over /var/mnt, which holds the drive at /var/mnt/bs1-backup).
+        t = (BS1 / "bs1-common").read_text()
+        body = t[t.index("\nmake_tree() {"):t.index("\n}\n", t.index("\nmake_tree() {"))]
+        self.assertRegex(body, r'must mount --bind "\$from" "\$dst"\n *must mount --make-private "\$dst"\n *must mount -o remount,bind,ro "\$dst"')
+        self.assertEqual(body.count("mount --bind"), 1)
+
     def test_verify(self):
         t = (BS1 / "bs1-verify").read_text()
         self.assertIn("is_ostree || is_abroot || is_steamos ||", t)

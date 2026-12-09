@@ -1570,6 +1570,10 @@ holt_schema.py over the scenarios.  No holt change.
   hostname taken so Which machine? is skipped.  No helper, nothing found,
   or an answer it can't read: the field alone, as before.  An old stick's
   folder is listed and can't be chosen.  Linux only.
+- **Built since (2026-12-09, ro-boot.md "Two sticks"):** `bko-holt stick`'s
+  two-stick guard on Linux.  Its `two_sticks` shows the Two BackOtter
+  sticks box with bko-holt's reason (`strings::two_sticks_linux`), Retry
+  and Shell; illumos keeps its own words.
 - **Found in the mocks:** the Machine row "backed up from this computer"
   doesn't fit 66 columns with the date, so that row drops the date (the
   first line has it); XKB's UK layout is `gb`, not `uk`; `candle`, on the

@@ -378,9 +378,16 @@ partition (or picks bs1.conf's `STICK_SERIAL`).
   refuses (Q17).
 - Two sticks written from one IMG, both before their first run: the guard
   refuses ("identical copy") until one is unplugged.
-- `bko-holt stick` and bko-rescue still take /cdrom at its word.  They
-  read the config there and never write a stick's partition table.  The
-  guard is in the shell tools only.
+- `bko-holt stick` and bko-rescue took /cdrom at its word until
+  2026-12-09.  Since then `bko-holt stick --json` holds the stick it found
+  to the same guard (`two_sticks_linux` in holt/src/stick.rs: the state
+  `two_sticks`, holt-json.md), read from udev's records with no mount, so
+  bko-rescue reads no config and writes no restore log or report to a stick
+  it can't be sure of; its Two BackOtter sticks message gives bko-holt's
+  reason, Retry and Shell.  It honours a shell tool's refusal in this boot
+  but writes none of its own (it writes nothing), and the shell's look
+  inside an ISO 9660 for `.disk/backotter.json` (a BackOtter CD beside the
+  stick, no `live-media=`) isn't made there.
 - A CD (or El Torito boot of a stick) beside a second stick: no GPT, so no
   `live-media=`; casper's own UUID search still keeps other builds out,
   but two copies of one build aren't told apart, and the guard refuses.

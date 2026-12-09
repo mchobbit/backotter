@@ -7,7 +7,10 @@
 //! on Haiku), never by a scan for the label; on illumos, whose root is a RAM
 //! disk on no disk, the disk whose partition of the marker's number has the
 //! marker's size, FAT label and volume serial, and two such disks are
-//! `two_sticks`.  It is read through that disk's own device by fatfs.rs,
+//! `two_sticks`.  On Linux the disk found is held to bko-stick-lib's
+//! two-stick guard (`two_sticks_linux`; ro-boot.md, "Two sticks"): another
+//! stick that could be the one this system came from is `two_sticks` too.
+//! It is read through that disk's own device by fatfs.rs,
 //! mounted nowhere, and nothing on it is trusted: each file has its limit,
 //! each machine's system.json its checksum.
 //!
@@ -843,7 +846,13 @@ fn read_stick(
     d: &mut Doc,
 ) -> Result<(), (NotOk, bool)> {
     let loc = match fam {
-        None => locate_linux(sys, m).map_err(|n| (n, true))?,
+        None => {
+            let loc = locate_linux(sys, m).map_err(|n| (n, true))?;
+            if let Some(n) = two_sticks_linux(sys, &loc) {
+                return Err((n, false));
+            }
+            loc
+        }
         Some(Family::Illumos) => locate_by_marker(sys, m).map_err(|n| (n, false))?,
         Some(f) => locate_by_root(sys, f, m).map_err(|n| (n, false))?,
     };
@@ -2276,6 +2285,17 @@ fn disk_of_linux(sys: &Sys, src: &str) -> Option<String> {
 /// Once bko-stick-backup gave the stick new GUIDs (sgdisk -G), the UUID is
 /// the new one its /run/backotter/moved-partuuids maps it to ("OLD NEW" a line).
 fn live_media_linux(sys: &Sys) -> Option<String> {
+    let uuid = pinned_partuuid(sys)?;
+    let target = sys.readlink(&format!("/dev/disk/by-partuuid/{uuid}"))?;
+    let name = target.rsplit('/').next().unwrap_or("");
+    (!name.is_empty()).then(|| format!("/dev/{name}"))
+}
+
+/// The PARTUUID the command line's live-media=/dev/disk/by-partuuid/UUID
+/// names (lower case), through /run/backotter/moved-partuuids, as
+/// `live_media_linux` takes it; None without one, or a UUID that isn't
+/// hex digits and dashes.
+fn pinned_partuuid(sys: &Sys) -> Option<String> {
     let cmdline = sys.read("/proc/cmdline")?;
     let mut uuid = cmdline
         .split_whitespace()
@@ -2296,9 +2316,7 @@ fn live_media_linux(sys: &Sys) -> Option<String> {
     if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return None;
     }
-    let target = sys.readlink(&format!("/dev/disk/by-partuuid/{uuid}"))?;
-    let name = target.rsplit('/').next().unwrap_or("");
-    (!name.is_empty()).then(|| format!("/dev/{name}"))
+    Some(uuid)
 }
 
 /// Linux: the disk casper mounted at /cdrom, and its partition N, as the
@@ -2365,6 +2383,170 @@ fn locate_linux(sys: &Sys, m: &Marker) -> Result<Located, NotOk> {
         size,
         dev: Some(format!("/dev/{part}")),
     })
+}
+
+/// Where bko-stick-lib's `one_stick` notes a refusal for the rest of the
+/// boot (ro-boot.md, "The guard").
+const REFUSED_TWO_STICKS: &str = "/run/backotter/refused-two-sticks";
+
+/// Linux: the two-stick guard of bko-stick-lib's `one_stick` (ro-boot.md,
+/// "Two sticks"), read-only, for the stick LOC found: `two_sticks` when this
+/// system can't be sure it came up from the stick the computer started.
+/// What udev recorded is read (`/run/udev/data`, as lsblk reads it), never
+/// a disk, and nothing is written.  In its order:
+///   - a stick tool refused in this boot already (`REFUSED_TWO_STICKS`):
+///     unplugging a stick doesn't change which one the system came up from;
+///   - another disk has a partition with the PARTUUID of the one this system
+///     runs from (/cdrom's; run from RAM, the one live-media= names): an
+///     identical copy, and which of the two this is can't be told;
+///   - live-media= names a partition, and /cdrom's isn't it (nor its new
+///     name since `sgdisk -G`): the system came up from another stick;
+///   - there's no live-media= (an older image, or its menu couldn't tell),
+///     and another disk carries a `BackOtter` image (an ISO 9660 and a
+///     partition labelled BACKOTTER; the shell's look inside an ISO 9660
+///     for `.disk/backotter.json` needs a mount, so isn't made here).
+///
+/// Only disks with hardware behind them count (`/sys/block/NAME/device`,
+/// as bko-stick-lib's `real_disk`).
+fn two_sticks_linux(sys: &Sys, loc: &Located) -> Option<NotOk> {
+    let two = |why: String| Some(not_ok("two_sticks", why));
+    if let Some(t) = sys
+        .read(REFUSED_TWO_STICKS)
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty())
+    {
+        let t: String = t.chars().take(400).collect();
+        return two(format!(
+            "a stick tool's earlier run in this boot stopped because of another BackOtter stick, and unplugging one doesn't change which stick this system came up from; start the computer again from the stick to use, with no other BackOtter stick plugged in (it said: {t})"
+        ));
+    }
+    let pin = pinned_partuuid(sys);
+    // The partition this system runs from, by its kernel name.
+    let live = if loc.found_by == "live_media" {
+        live_media_linux(sys).map(|p| p.trim_start_matches("/dev/").to_string())
+    } else {
+        let mounts = crate::mounts::parse_mountinfo(
+            &sys.read("/proc/self/mountinfo").unwrap_or_default(),
+        );
+        mounts
+            .iter()
+            .find(|x| x.target == "/cdrom")
+            .map(|x| x.source.trim_start_matches("/dev/").to_string())
+            .filter(|p| sys.is_dir(&format!("/sys/block/{}/{p}", loc.node)))
+    };
+    let mine = live
+        .as_deref()
+        .and_then(|p| udev_prop(sys, &format!("/sys/block/{}/{p}", loc.node), "ID_PART_ENTRY_UUID"))
+        .map(|u| u.to_ascii_lowercase());
+    let others: Vec<String> = sys
+        .list("/sys/block")
+        .into_iter()
+        .filter(|d| *d != loc.node && sys.exists(&format!("/sys/block/{d}/device")))
+        .collect();
+    let parts_of = |d: &str| -> Vec<String> {
+        let b = format!("/sys/block/{d}");
+        sys.list(&b)
+            .into_iter()
+            .filter(|c| sys.exists(&format!("{b}/{c}/partition")))
+            .map(|c| format!("{b}/{c}"))
+            .collect()
+    };
+    let words = |d: &str| disk_words_linux(sys, d);
+    if let Some(mine) = &mine {
+        let copies: Vec<&String> = others
+            .iter()
+            .filter(|d| {
+                parts_of(d).iter().any(|p| {
+                    udev_prop(sys, p, "ID_PART_ENTRY_UUID")
+                        .is_some_and(|u| u.eq_ignore_ascii_case(mine))
+                })
+            })
+            .collect();
+        if !copies.is_empty() {
+            let list: Vec<String> = copies.iter().map(|d| words(d)).collect();
+            return two(format!(
+                "an identical copy of this stick is plugged in: {}, beside {}; which of them this system came from can't be told: unplug all but the one to use, and start the computer from it again",
+                list.join(", "),
+                words(&loc.node)
+            ));
+        }
+    }
+    if loc.found_by == "cdrom_mount" {
+        if let Some(pin) = &pin {
+            let linked = sys
+                .readlink(&format!("/dev/disk/by-partuuid/{pin}"))
+                .and_then(|t| t.rsplit('/').next().map(str::to_string));
+            let ok = mine.as_deref() == Some(pin.as_str())
+                || (live.is_some() && linked.is_some() && linked == live);
+            if !ok {
+                return two(format!(
+                    "this system came up from another stick than the one the computer started (it started partition {pin}; /cdrom is {} on {}): unplug every BackOtter stick but the one to use, and start the computer from it again",
+                    live.as_deref().map_or_else(|| "not a partition".to_string(), |p| format!("/dev/{p}")),
+                    words(&loc.node)
+                ));
+            }
+        } else {
+            let images: Vec<&String> = others
+                .iter()
+                .filter(|d| {
+                    let mut nodes = parts_of(d);
+                    nodes.push(format!("/sys/block/{d}"));
+                    nodes.iter().any(|n| udev_prop(sys, n, "ID_FS_TYPE").as_deref() == Some("iso9660"))
+                        && nodes.iter().any(|n| udev_prop(sys, n, "ID_FS_LABEL").as_deref() == Some("BACKOTTER"))
+                })
+                .collect();
+            if !images.is_empty() {
+                let list: Vec<String> = images.iter().map(|d| words(d)).collect();
+                return two(format!(
+                    "another BackOtter stick is plugged in: {}; this stick's start didn't say which stick it came from (an older image, or its boot menu couldn't tell), so this system may be running from either: unplug the other one, and start the computer from this stick, {}, again",
+                    list.join(", "),
+                    words(&loc.node)
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// KEY's value in udev's record of the block device whose sysfs directory
+/// is NODE (`/run/udev/data/bMAJOR:MINOR`, its `E:KEY=VALUE` lines).
+fn udev_prop(sys: &Sys, node: &str, key: &str) -> Option<String> {
+    let devno = sys.read_trim(&format!("{node}/dev"))?;
+    if devno.is_empty() || !devno.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let data = sys.read(&format!("/run/udev/data/b{devno}"))?;
+    let want = format!("E:{key}=");
+    data.lines()
+        .find_map(|l| l.strip_prefix(&want))
+        .map(str::to_string)
+        .filter(|v| !v.is_empty())
+}
+
+/// "/dev/sdd (29 GiB, Ultra Fit, serial 4C530001)": the disk D for a
+/// person, from sysfs (its size and model) and udev (its serial).
+fn disk_words_linux(sys: &Sys, d: &str) -> String {
+    let b = format!("/sys/block/{d}");
+    let model = sys
+        .read_trim(&format!("{b}/device/model"))
+        .filter(|m| !m.is_empty());
+    let serial = udev_prop(sys, &b, "ID_SERIAL_SHORT");
+    let size = sys.read_u64(&format!("{b}/size")).map(|s| s.saturating_mul(512));
+    let mut about = Vec::new();
+    if let Some(s) = size {
+        about.push(crate::report::human(s));
+    }
+    if let Some(m) = model {
+        about.push(m);
+    }
+    if let Some(s) = serial {
+        about.push(format!("serial {s}"));
+    }
+    if about.is_empty() {
+        format!("/dev/{d}")
+    } else {
+        format!("/dev/{d} ({})", about.join(", "))
+    }
 }
 
 /// Partition N of disk D through its table: offset and size in bytes.
@@ -2908,7 +3090,8 @@ mod tests {
         let (v, code) = doc(&t);
         assert_eq!(code, 0, "{}", v.pretty());
         assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("live_media"));
-        // A /cdrom on a disk is taken as before: live-media= isn't asked.
+        // A /cdrom on a disk is taken as before: live-media= only has to
+        // name it (the two-stick guard, `two_sticks_linux`).
         let t = linux_tree(&config(three()), None);
         t.file(
             "/proc/cmdline",
@@ -2916,7 +3099,7 @@ mod tests {
         )
         .symlink(
             "/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-000000000001",
-            "../../nvme0n1",
+            "../../sdc1",
         );
         let (v, code) = doc(&t);
         assert_eq!(code, 0, "{}", v.pretty());
@@ -2964,6 +3147,115 @@ mod tests {
         let (v, code) = doc(&t);
         assert_eq!((code, v.str_at(&["config", "state"])), (1, Some("damaged")));
         assert_eq!(v.str_at(&["boot_disk", "found_by"]), Some("live_media"));
+    }
+
+    /// The partition udev recorded at DEVNO has PARTUUID U (and more E:
+    /// lines, MORE).
+    fn udev(t: &Tree, devno: &str, more: &str) {
+        t.file(&format!("/run/udev/data/b{devno}"), format!("S:disk/by-x\n{more}"));
+    }
+
+    const PIN: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+
+    /// linux_tree with another disk, sdd (8:48), hardware behind it when
+    /// REAL, and its partition sdd1 (8:49).
+    fn with_sdd(t: &Tree, real: bool) {
+        let img = vec![0u8; 1 << 20];
+        t.disk("sdd", "8:48", &img, 512)
+            .partition("sdd", "sdd1", "8:49", 1, 64, 1024, &img);
+        if real {
+            t.dir("/sys/block/sdd/device")
+                .file("/sys/block/sdd/device/model", "Ultra Fit       \n");
+            udev(t, "8:48", "E:ID_SERIAL_SHORT=4C530001\n");
+        }
+    }
+
+    #[test]
+    fn two_sticks_on_linux() {
+        let state = |v: &Value| v.str_at(&["config", "state"]).map(str::to_string);
+        let why = |v: &Value| v.str_at(&["config", "why"]).unwrap_or("").to_string();
+        // The pin names /cdrom's partition by udev's record alone (no link).
+        let t = linux_tree(&config(three()), None);
+        t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"));
+        udev(&t, "8:33", &format!("E:ID_PART_ENTRY_UUID={}\n", PIN.to_uppercase()));
+        let (v, code) = doc(&t);
+        assert_eq!((code, state(&v).as_deref()), (0, Some("ok")), "{}", v.pretty());
+        // The pin names another disk's partition: another stick came up.
+        let t = linux_tree(&config(three()), None);
+        with_sdd(&t, true);
+        t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"))
+            .symlink(&format!("/dev/disk/by-partuuid/{PIN}"), "../../sdd1");
+        let (v, code) = doc(&t);
+        assert_eq!((code, state(&v).as_deref()), (1, Some("two_sticks")), "{}", v.pretty());
+        assert!(why(&v).contains("came up from another stick") && why(&v).contains(PIN) && why(&v).contains("/cdrom is /dev/sdc1"), "{}", why(&v));
+        assert!(v.get("boot_disk").is_some_and(Value::is_null) && v.arr_at(&["machines"]).is_empty());
+        // Nothing has the pin's PARTUUID: the started stick isn't here.
+        let t = linux_tree(&config(three()), None);
+        t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"));
+        assert_eq!(state(&doc(&t).0).as_deref(), Some("two_sticks"));
+        // The pin through moved-partuuids, as one_stick takes it.
+        let t = linux_tree(&config(three()), None);
+        t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"))
+            .file("/run/backotter/moved-partuuids", format!("{PIN} 0a1b2c3d-0000-4000-8000-0000000000ff\n"));
+        udev(&t, "8:33", "E:ID_PART_ENTRY_UUID=0a1b2c3d-0000-4000-8000-0000000000ff\n");
+        assert_eq!(doc(&t).1, 0);
+        // An identical copy: another disk's partition has /cdrom's PARTUUID,
+        // pinned or not, read from the stick or run from RAM.
+        for pinned in [false, true] {
+            let t = linux_tree(&config(three()), None);
+            with_sdd(&t, true);
+            udev(&t, "8:33", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
+            udev(&t, "8:49", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
+            if pinned {
+                t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"))
+                    .symlink(&format!("/dev/disk/by-partuuid/{PIN}"), "../../sdc1");
+            }
+            let (v, code) = doc(&t);
+            assert_eq!((code, state(&v).as_deref()), (1, Some("two_sticks")), "{}", v.pretty());
+            assert!(why(&v).contains("identical copy") && why(&v).contains("/dev/sdd (1 MiB, Ultra Fit, serial 4C530001)"), "{}", why(&v));
+        }
+        let t = linux_tree(&config(three()), None);
+        with_sdd(&t, true);
+        toram(&t, true);
+        udev(&t, "8:33", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
+        udev(&t, "8:49", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
+        ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+        let (v, code) = doc(&t);
+        assert_eq!((code, state(&v).as_deref()), (1, Some("two_sticks")), "{}", v.pretty());
+        assert!(v.get("config_from").is_none_or(Value::is_null), "never the copy: {}", v.pretty());
+        // A copy on a made-up block device (no hardware: zram, a loop) isn't
+        // a stick.
+        let t = linux_tree(&config(three()), None);
+        with_sdd(&t, false);
+        udev(&t, "8:33", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
+        udev(&t, "8:49", &format!("E:ID_PART_ENTRY_UUID={PIN}\n"));
+        assert_eq!(doc(&t).1, 0);
+        // No pin, and another disk carries a BackOtter image.
+        let image = |t: &Tree| {
+            udev(t, "8:48", "E:ID_SERIAL_SHORT=4C530001\nE:ID_FS_TYPE=iso9660\n");
+            udev(t, "8:49", "E:ID_FS_TYPE=vfat\nE:ID_FS_LABEL=BACKOTTER\n");
+        };
+        let t = linux_tree(&config(three()), None);
+        with_sdd(&t, true);
+        image(&t);
+        let (v, code) = doc(&t);
+        assert_eq!((code, state(&v).as_deref()), (1, Some("two_sticks")), "{}", v.pretty());
+        assert!(why(&v).contains("another BackOtter stick is plugged in: /dev/sdd"), "{}", why(&v));
+        // ... but with the pin on /cdrom, a stick of another build is fine.
+        t.file("/proc/cmdline", format!("live-media=/dev/disk/by-partuuid/{PIN}\n"))
+            .symlink(&format!("/dev/disk/by-partuuid/{PIN}"), "../../sdc1");
+        assert_eq!(doc(&t).1, 0);
+        // An ISO 9660 with no BACKOTTER partition (a stock installer) is not.
+        let t = linux_tree(&config(three()), None);
+        with_sdd(&t, true);
+        udev(&t, "8:48", "E:ID_FS_TYPE=iso9660\n");
+        assert_eq!(doc(&t).1, 0);
+        // A stick tool refused in this boot: that stands.
+        let t = linux_tree(&config(three()), None);
+        t.file(REFUSED_TWO_STICKS, "an identical copy of this stick is plugged in: /dev/sdd\n");
+        let (v, code) = doc(&t);
+        assert_eq!((code, state(&v).as_deref()), (1, Some("two_sticks")), "{}", v.pretty());
+        assert!(why(&v).contains("it said: an identical copy of this stick is plugged in: /dev/sdd)"), "{}", why(&v));
     }
 
     /// The copy key-access makes at boot (docs/design/rescue-ram.md, R5a)

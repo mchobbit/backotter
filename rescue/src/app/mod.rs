@@ -550,7 +550,13 @@ impl App {
             "missing" => Some(s::LOCATION_MISSING),
             "unreadable" => Some(s::LOCATION_UNREADABLE),
             "two_sticks" => {
-                let mut m = Message::new(Chrome::ours(s::SCR_MACHINE, s::TWO_STICKS_TITLE).first(), o(s::TWO_STICKS));
+                // Linux's guard has more than one reason (ro-boot.md, "Two
+                // sticks"): bko-holt's words say which.
+                let text = match st.why.as_deref().filter(|w| self.wh.os == Os::Linux && !w.is_empty()) {
+                    Some(w) => Clean::text(&s::two_sticks_linux(w), cap::PROBLEM),
+                    None => o(s::TWO_STICKS),
+                };
+                let mut m = Message::new(Chrome::ours(s::SCR_MACHINE, s::TWO_STICKS_TITLE).first(), text);
                 m.buttons = vec![Button::other(s::BTN_RETRY, None, B_TRY), Button::shell()];
                 return match ui.message(&m) {
                     Answer::Button(_) | Answer::Ok(()) => Go::Stay,

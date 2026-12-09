@@ -1208,6 +1208,26 @@ fn bko_holt_missing_too_old_or_two_sticks() {
     let mut ui = Shots::new(script(&[&start(), &[B(B_TRY), P, P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     assert!(ui.text("Two BackOtter sticks", 0).contains("< Retry >"));
+    // Linux's guard (bko-holt stick's two_sticks_linux) says which reason;
+    // illumos' one reason keeps its own words.
+    let doc = String::from_utf8(fixture("scenarios/stick-missing/02-stick/stdout")).unwrap();
+    let why = "sdc (where /cdrom is) has no partition 3: the image was copied by a tool that copies files (Rufus in ISO mode, Ventoy), not written raw, or it was started from a CD";
+    let copy = "an identical copy of this stick is plugged in: /dev/sdd (29 GiB, Ultra Fit, serial 4C530001), beside /dev/sdc (32 GiB, Cruzer Blade); which of them this system came from can't be told: unplug all but the one to use, and start the computer from it again";
+    let two = doc.replace(r#""state":"missing""#, r#""state":"two_sticks""#).replace(why, copy);
+    assert!(two.contains(copy) && two.contains("two_sticks"));
+    for (wh, linux) in [(LINUX, true), (Where { os: Os::Illumos, ssh: false, serial: false }, false)] {
+        let two = two.clone();
+        let mut t = t_with("stick-missing", "lovelace", wh, false, |f| f.stick = Some(two));
+        let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let m = ui.flat("Two BackOtter sticks", 0);
+        assert_eq!(m.contains("bko-holt says: an identical copy of this stick is plugged in: /dev/sdd"), linux, "{m}");
+        assert_eq!(m.contains("made from the same image"), !linux, "{m}");
+        if linux {
+            assert!(m.contains("start the computer again from that stick"), "{m}");
+            ui.golden("Two BackOtter sticks", 0, "two-sticks-linux");
+        }
+    }
 }
 
 #[test]

@@ -91,6 +91,11 @@ pub fn found_old_row(name: &str, disk: &str) -> String {
 pub const TWO_STICKS_TITLE: &str = "Two BackOtter sticks";
 pub const TWO_STICKS: &str = "Two BackOtter sticks made from the same image are plugged in, and this one can't tell which it was started from.  Take out the one you didn't start from, then press Retry.";
 pub const BTN_RETRY: &str = "Retry";
+/// Linux's two-stick guard (bko-holt stick's `two_sticks`, ro-boot.md "Two
+/// sticks"): WHY is bko-holt's.
+pub fn two_sticks_linux(why: &str) -> String {
+    format!("Another BackOtter stick is plugged in, and this system can't be sure it is running from the stick the computer was started from.  bko-holt says: {why}.\n\nTake out every BackOtter stick but the one to use, then press Retry.  If it still says so, start the computer again from that stick.")
+}
 
 // ---- bko-holt itself ----
 pub const HOLT_TITLE: &str = "Problem: this stick's bko-holt";

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                        Machine
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  ┌────────────────────────── Two BackOtter sticks ──────────────────────────┐  
+  │                                                                          │  
+  │ Another BackOtter stick is plugged in, and this system can't be sure it  │  
+  │ is running from the stick the computer was started from.  bko-holt says: │  
+  │ an identical copy of this stick is plugged in: /dev/sdd (29 GiB, Ultra   │  
+  │ Fit, serial 4C530001), beside /dev/sdc (32 GiB, Cruzer Blade); which of  │  
+  │ them this system came from can't be told: unplug all but the one to use, │  
+  │ and start the computer from it again.                                    │  
+  │                                                                          │  
+  │ Take out every BackOtter stick but the one to use, then press Retry.  If │  
+  │ it still says so, start the computer again from that stick.              │  
+  │                                                                          │  
+  │                          < Retry >    < Shell >                          │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Retry | s: shell | L: lines | C: colour | P: plain 
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddDDDDDDDDDddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                        Machine
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  +-------------------------- Two BackOtter sticks --------------------------+  
+  |                                                                          |  
+  | Another BackOtter stick is plugged in, and this system can't be sure it  |  
+  | is running from the stick the computer was started from.  bko-holt says: |  
+  | an identical copy of this stick is plugged in: /dev/sdd (29 GiB, Ultra   |  
+  | Fit, serial 4C530001), beside /dev/sdc (32 GiB, Cruzer Blade); which of  |  
+  | them this system came from can't be told: unplug all but the one to use, |  
+  | and start the computer from it again.                                    |  
+  |                                                                          |  
+  | Take out every BackOtter stick but the one to use, then press Retry.  If |  
+  | it still says so, start the computer again from that stick.              |  
+  |                                                                          |  
+  |                          < Retry >    < Shell >                          |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Retry | s: shell | L: lines | C: colour | P: plain 

@@ -227,6 +227,10 @@ layout can be offered then (see "The keyboard offer").  This changes
   drawn (see "Keyboard layout").
 - Two sticks from one image on illumos: a message box asks for the other
   one to be removed (`stick-config.md`, step 1), with Retry and Shell.
+  On Linux (since 2026-12-09) the same box for `bko-holt stick`'s
+  two-stick guard (ro-boot.md, "Two sticks"), with bko-holt's reason, and
+  a restart from the stick to use when Retry doesn't clear it
+  (`strings::two_sticks_linux`, golden `app-two-sticks-linux.txt`).
 
 ### No disk layout on this stick
 

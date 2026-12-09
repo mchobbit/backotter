@@ -1040,7 +1040,8 @@ On the stick, the restore code looks only at the disk it booted from:
    UUID, GRUB passes casper `live-media=` with its own stick's partition 1,
    and `bko-stick-backup`'s first run gives the stick its own GUIDs
    (ro-boot.md, "Two sticks").  `bko-stick-backup` and `bko-realworld-1a`
-   also refuse when that can't be trusted.  The BSD
+   also refuse when that can't be trusted, and since 2026-12-09 so does
+   `bko-holt stick` (`two_sticks`, the same rules, read-only).  The BSD
    images find the boot disk from the device their root is mounted from, the
    Haiku image from the device of `/boot` (its marker is
    `/boot/.disk/backotter.json`).

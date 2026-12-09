@@ -1028,6 +1028,18 @@ reads boot sectors only, the *Check* settled at RT10k).
   Haiku, /boot's (`boot_mount`); illumos, whose root is in RAM, the disk
   whose partition N has the marker's size and, in its first sector, its
   label and serial (`marker_scan`), and two such disks are `two_sticks`.
+  On Linux the stick found is held to bko-stick-lib's two-stick guard
+  (ro-boot.md, "Two sticks"; `two_sticks_linux`, 2026-12-09), read from
+  udev's records (`/run/udev/data`, as lsblk reads them), no disk read,
+  nothing written: `two_sticks` when a stick tool refused in this boot
+  (`/run/backotter/refused-two-sticks`), when another disk with hardware
+  behind it has a partition with the PARTUUID of the one this system runs
+  from (an identical copy), when `live-media=` (through
+  `moved-partuuids`) names a partition /cdrom's isn't, or, with no
+  `live-media=`, when another such disk carries an ISO 9660 and a partition
+  labelled BACKOTTER (the shell's look inside an ISO 9660 for
+  `.disk/backotter.json` needs a mount, so isn't made).  `why` says which
+  and names the disks; the copy made at boot never stands in.
   Partition N is the table's entry N (MBR slot N-1).  The marker is
   `/cdrom/.disk/backotter.json` on Linux, `/boot/.disk/…` on Haiku,
   `/.disk/…` elsewhere.
@@ -1071,7 +1083,8 @@ reads boot sectors only, the *Check* settled at RT10k).
   no partition N: a file-copying writer, or a CD); `damaged` (partition N
   of another size, not FAT, another FAT serial or label, stick.json
   missing, not JSON or for another image: repartitioned, reformatted or
-  damaged); `two_sticks` (illumos: two disks match the marker);
+  damaged); `two_sticks` (illumos: two disks match the marker; Linux: the
+  two-stick guard above);
   `unreadable` (not root, or the disk can't be opened).  `why` says which,
   in words, null with `ok`.  Not `ok`: `stick` is null and `machines`
   empty.  `dev` is partition N's own device where the system names one

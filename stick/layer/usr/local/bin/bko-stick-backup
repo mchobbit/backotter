@@ -535,6 +535,7 @@ finish() {
     sync
     [[ -n $STICK ]] && blockdev --flushbufs "/dev/$STICK" 2>/dev/null
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
+    rm -f -- "$WORK/readback/password"
     case $RESULT in
         PASS)
             if [[ ${#EXCL[@]} -gt 0 ]]; then
@@ -1359,8 +1360,13 @@ done
 if [[ $("$BIN/bko-holt" snapshot-layout --help 2>&1) == *--install-id* ]]; then
     rb=$WORK/readback
     rm -rf "$rb" && mkdir -m 700 "$rb" || die "can't make $rb"
-    must "$BIN/bko-holt" snapshot-layout "$rb/layout.json" --repo "$REPO" --password-file "$PW" \
+    # Under --json bko-holt takes only a private file in a private
+    # directory (holt-json.md, "Secrets" 4); a --password-file given in,
+    # say, /run (mode 755) is copied into $rb (mode 700, in RAM) for it.
+    (umask 077 && cp -- "$PW" "$rb/password") || die "can't copy the password file into $rb"
+    must "$BIN/bko-holt" snapshot-layout "$rb/layout.json" --repo "$REPO" --password-file "$rb/password" \
         --snapshot "$SNAP_ID" --install-id "$SYSID" --archiver "$BIN/rustic-bko" --json
+    rm -f -- "$rb/password"
 else
     say "this stick's bko-holt has no snapshot-layout: the byte compare only"
 fi

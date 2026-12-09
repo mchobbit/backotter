@@ -1320,7 +1320,11 @@ impl App {
                     self.restore = Some(r);
                     return Go::Stay;
                 }
-                let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), o(s::NO_NEXT));
+                // Go on refused (a target after a reboot that open can't
+                // take back): bko-holt's reasons, not only the generic text.
+                let why: Vec<String> = if st.go_on { Vec::new() } else { st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect() };
+                let text = if why.is_empty() { o(s::NO_NEXT) } else { Clean::text(&s::no_next(&why.join("; ")), cap::PROBLEM) };
+                let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), text);
                 return match ui.message(&m) {
                     Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
                     a => Go::of(a),

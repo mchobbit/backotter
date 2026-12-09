@@ -3126,6 +3126,22 @@ fn try_again_writes_only_the_disks_confirmed() {
 }
 
 #[test]
+fn try_again_with_go_on_refused_and_no_next_says_why() {
+    // Try again's status after a reboot (open question 41): one target
+    // open can't take back, so go_on false, next null and all_done false.
+    // The screen gives bko-holt's reason, and nothing more runs.
+    let mut t = restore_t("app-rec-nonext", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("names no stage to run next") && m.contains("Go on can't run: /dev/vdb: it can't be told from the source machine's own disk"), "{m}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
+}
+
+#[test]
 fn install_without_an_entry_writes_only_the_disks_confirmed() {
     let mut t = restore_t("app-rec-moved", false);
     let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_HELP), B(R_FIX), Reply::Yes, P, B(B_FIX), P, Reply::Quit]]));

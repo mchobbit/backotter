@@ -494,7 +494,8 @@ fn baud_of(t: &Termios) -> Option<u32> {
 
 /// Linux: the kernel's code in c_cflag (glibc's c_ospeed held the code
 /// until 2.42, and the speed since); BOTHER, or no code there, is
-/// c_ospeed's speed.
+/// c_ospeed's speed, unknown when c_ospeed is BOTHER itself (a glibc
+/// before 2.42: the code, not the speed).
 #[cfg(target_os = "linux")]
 fn baud_of(t: &Termios) -> Option<u32> {
     const HIGH: [u32; 15] = [
@@ -504,7 +505,7 @@ fn baud_of(t: &Termios) -> Option<u32> {
     let code = t.c_cflag & CBAUD;
     match code {
         1..=15 => Some(BAUD_CODES[code as usize]),
-        0 | BOTHER => Some(t.c_ospeed).filter(|&s| s > 15),
+        0 | BOTHER => Some(t.c_ospeed).filter(|&s| s > 15 && s != BOTHER),
         _ => HIGH.get((code - BOTHER - 1) as usize).copied(),
     }
 }
@@ -899,6 +900,18 @@ pub fn abi_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A BOTHER line: c_ospeed's speed (glibc 2.42 on), unknown when it
+    /// holds the code BOTHER itself (glibc before 2.42), never 4096 baud.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bother_line_without_its_speed_is_unknown() {
+        let t = |cflag, ospeed| Termios { c_cflag: cflag, c_ospeed: ospeed, ..Termios::default() };
+        assert_eq!(baud_of(&t(BOTHER, BOTHER)), None);
+        assert_eq!(baud_of(&t(BOTHER, 250000)), Some(250000));
+        assert_eq!(baud_of(&t(0o15, 0o15)), Some(9600));
+        assert_eq!(baud_of(&t(0o10002, 0o10002)), Some(115200));
+    }
 
     #[test]
     fn abi_lines_are_unique_and_end_in_syms() {

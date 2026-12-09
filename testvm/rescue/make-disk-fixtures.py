@@ -74,6 +74,9 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-rec-moved      app-rec-fail, its Try again's and Install without an
                      entry's plans with vdb another disk (16.1 GB, not the
                      12.9 GB confirmed): bko-rescue writes nothing more
+  app-rec-nonext     app-rec-moved's failure, its Try again's status with Go on
+                     refused and no next stage (open question 41): bko-holt's
+                     reason shown, nothing run
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
   app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
@@ -512,6 +515,23 @@ def moved():
     write(scen, "13-plan", load("plan", KEY, MAPS, 0), moved_plan())
     write(scen, "30-status", load("status", KEY, MAPS, 0), status_after_restore())
     write(scen, "33-plan", load("plan", KEY, MAPS, 0, removable=True), moved_plan())
+    open(os.path.join(SC, scen, "README"), "w").write(readme)
+
+
+def nonext():
+    readme = ("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:\n"
+              "app-rec-moved's failed boot, its Try again's status after a reboot with one\n"
+              "target open can't take back: go_on false with resume.why, next null, all_done\n"
+              "false (open question 41).  bko-rescue shows bko-holt's reason and runs nothing.\n")
+    scen = "app-rec-nonext"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(failed_boot(), "Built: the recorded stages through the copy, then grub-install fails in boot (cmd_failed), end 1."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    st = status_after_restore()
+    st.update(next=None, all_done=False)
+    st["resume"] = {"go_on": False, "why": ["/dev/vdb: it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system, and this session has no record that load's partition stage wrote it (a reboot forgets them)"]}
+    write(scen, "30-status", load("status", KEY, MAPS, 0), st)
     open(os.path.join(SC, scen, "README"), "w").write(readme)
 
 
@@ -1296,6 +1316,7 @@ if __name__ == "__main__":
     rec_again()
     restores()
     moved()
+    nonext()
     goon()
     reboot()
     closed()

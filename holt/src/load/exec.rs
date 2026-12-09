@@ -342,7 +342,7 @@ fn run_cmd_json(
     ev: &mut Events<'_>,
     at: &At,
 ) -> Result<Vec<String>, StepFail> {
-    run_cmd_json_out(c, log, sys, ev, at).map(|(w, _)| w)
+    run_cmd_json_out(c, log, sys, ev, at, true).map(|(w, _)| w)
 }
 
 /// What a command printed, for the dry run's archiver (`DryRestore`): its
@@ -350,13 +350,17 @@ fn run_cmd_json(
 /// left out) and its standard error.
 type Printed = (String, String);
 
-/// `run_cmd_json`, with what the command printed.
+/// `run_cmd_json`, with what the command printed.  OWN_GROUP: the command
+/// in a process group of its own (J7); without it, in load's, as the dry
+/// run's bare archiver is (`dry_stage`): a kill of load's group (bko-rescue
+/// quitting a dry run) takes it too, and the stop's SIGINT goes to its pid.
 fn run_cmd_json_out(
     c: &Cmd,
     log: &mut Option<std::fs::File>,
     sys: &Sys,
     ev: &mut Events<'_>,
     at: &At,
+    own_group: bool,
 ) -> Result<(Vec<String>, Printed), StepFail> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     log_line(log, &logged_shell(c));
@@ -388,7 +392,9 @@ fn run_cmd_json_out(
     });
     // A group of its own (its pgid its pid), so the stop's SIGINT reaches
     // the archiver inside an `sh -c` too (J7).
-    cmd.process_group(0);
+    if own_group {
+        cmd.process_group(0);
+    }
     // SIGINT and SIGHUP at their defaults in the child (an ignored one,
     // from nohup or a script's background job, would be inherited; the
     // caught ones go back to their defaults at exec).
@@ -405,7 +411,10 @@ fn run_cmd_json_out(
         .spawn()
         .map_err(|e| StepFail::of_text(format!("{prog}: {e}")))?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    hook::note(|h| h.child = (pgid > 0).then_some(pgid));
+    // What the stop's SIGINT and a panic's SIGKILL go to: the child's
+    // group, or the child alone when it is in load's.
+    let target = if own_group { -pgid } else { pgid };
+    hook::note(|h| h.child = (pgid > 0).then_some(target));
     let feeder = feed(c, &mut child);
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let mut readers = Vec::new();
@@ -493,14 +502,17 @@ fn run_cmd_json_out(
                 sent = Some(Instant::now());
             }
         }
-        // To the archiver's own process group, never load's: load, which
-        // takes SIGINT as a stop under --json, never gets this one.
+        // To the archiver's own process group (or the archiver alone, in
+        // load's group), never load's: load, which takes SIGINT as a stop
+        // under --json, never gets this one.
         if ev.stop_asked() && c.archiver && !signalled && pgid > 0 {
-            signalled = crate::sys::send_signal(-pgid, crate::sys::SIGINT);
-            log_line(
-                log,
-                &format!("STOPPING: SIGINT to the archiver's process group {pgid}"),
-            );
+            signalled = crate::sys::send_signal(target, crate::sys::SIGINT);
+            let whom = if own_group {
+                "the archiver's process group"
+            } else {
+                "the archiver"
+            };
+            log_line(log, &format!("STOPPING: SIGINT to {whom} {pgid}"));
         }
     }
     for r in readers {
@@ -599,9 +611,36 @@ fn progress_every(elapsed: Duration) -> Duration {
 /// makes its destination when it isn't there (`LocalDestination::new`,
 /// 0.12.0+backotter.7) and compares it with the snapshot, so it is never
 /// given the target: in RAM, it compares with nothing, and gives the
-/// figures of a restore into new file systems.
+/// figures of a restore into new file systems.  One per run
+/// (`dry-restore.PID`): two dry runs at once never share it.
 fn dry_dest() -> String {
-    format!("{RUN_DIR}/dry-restore")
+    format!("{RUN_DIR}/{DRY_DEST_PREFIX}{}", std::process::id())
+}
+
+/// `dry_dest`'s name but its pid.
+const DRY_DEST_PREFIX: &str = "dry-restore.";
+
+/// The empty destinations of dry runs that were killed (their pid gone),
+/// and the fixed `dry-restore` of older bko-holts, removed from RUN (load's
+/// RUN_DIR): only an empty one goes (remove_dir), never through a link.
+fn clear_dead_dry_dests(run: &std::path::Path) {
+    let _ = std::fs::remove_dir(run.join("dry-restore"));
+    let Ok(rd) = std::fs::read_dir(run) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(DRY_DEST_PREFIX))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !crate::sys::process_alive(pid) {
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
 }
 
 /// The dry run's form of step C, a command of the restore stage STAGE
@@ -628,7 +667,7 @@ fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Optio
         }
         _ => return None,
     };
-    let at = argv.iter().skip(1).position(|w| w == "restore")? + 1;
+    let at = restore_at(argv)?;
     // The snapshot and the destination, last.
     if argv.len() < at + 3 {
         return None;
@@ -663,6 +702,25 @@ fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Optio
         archiver: true,
         ..Cmd::default()
     })
+}
+
+/// Where ARGV's `restore` subcommand is: after the archiver and the
+/// global options commands.rs puts before it (`--repository REPO`,
+/// `--password-file FILE`, `--json-progress`, `--progress-interval I`,
+/// `--no-progress`), so a repository or password file named `restore`
+/// is never taken for it.  None when the word there isn't `restore`, or
+/// an option is one load never gives.
+fn restore_at(argv: &[String]) -> Option<usize> {
+    let mut i = 1;
+    while let Some(w) = argv.get(i) {
+        match w.as_str() {
+            "--repository" | "--password-file" | "--progress-interval" => i += 2,
+            "--json-progress" | "--no-progress" => i += 1,
+            "restore" => return Some(i),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// What the dry run's archiver said it would restore (holt-json.md,
@@ -1596,8 +1654,9 @@ fn dry_stage(
             part,
         };
         if !made {
-            // A leftover of a run that was killed goes only when it is
+            // Leftovers of runs that were killed go only when they are
             // empty; then a new one, never through a link.
+            clear_dead_dry_dests(&sys.p(RUN_DIR));
             let _ = std::fs::remove_dir(&dest);
             let made_now = mkdir_private(&sys.p(RUN_DIR)).and_then(|()| {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1609,7 +1668,8 @@ fn dry_stage(
             }
             made = true;
         }
-        match run_cmd_json_out(&dc, log, sys, ev, &at) {
+        // In load's group: a kill of load's group ends it too.
+        match run_cmd_json_out(&dc, log, sys, ev, &at, false) {
             Ok((_, printed)) => dry.add(&printed),
             Err(f) => {
                 let _ = std::fs::remove_dir(&dest);
@@ -1623,7 +1683,11 @@ fn dry_stage(
     }
     // Empty still, or the archiver wrote where it shouldn't have.
     if made {
-        if let Err(e) = std::fs::remove_dir(&dest) {
+        let gone = std::fs::remove_dir(&dest).or_else(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        });
+        if let Err(e) = gone {
             let f = StepFail::of_text(format!(
                 "{dest_text}: the dry run's archiver left something in its empty destination: {e}"
             ));
@@ -1874,8 +1938,9 @@ mod hook {
 
     /// What the hook needs of the run: whether `start` and `end` have been
     /// written, the run's --commit and layout (host name, dump time) for a
-    /// `start` of its own, where it is, the process group of the command
-    /// running now, and the lock it holds.
+    /// `start` of its own, where it is, what to signal for the command
+    /// running now (its process group as a negative pid, or its pid when it
+    /// runs in load's group), and the lock it holds.
     pub(super) struct State {
         pub started: bool,
         pub ended: bool,
@@ -1938,12 +2003,12 @@ mod hook {
                 .map(|l| format!(" at {}:{}", l.file(), l.line()))
                 .unwrap_or_default();
             let text = format!("bko-holt panicked{at}: {msg}");
-            // The command running now (in a group of its own, which only
-            // load signals) dies with the run, and the lock goes, before
+            // The command running now (its own group, or itself in load's)
+            // dies with the run, and the lock goes, before
             // `end`: a Try again mustn't meet a second archiver on the
             // tree, nor the lock.
             if let Some(g) = s.child.take() {
-                crate::sys::send_signal(-g, crate::sys::SIGKILL);
+                crate::sys::send_signal(g, crate::sys::SIGKILL);
             }
             if let Some(p) = s.lock.take() {
                 super::release(&p);
@@ -4496,7 +4561,7 @@ mod tests {
             ));
             h.stage = Some("restore");
             h.n = Some(3);
-            h.child = (!early).then_some(pgid);
+            h.child = (!early).then_some(-pgid);
             h.lock = Some(lock.clone());
         });
         let r = std::thread::Builder::new()
@@ -4711,6 +4776,34 @@ mod tests {
         assert!(dry_archiver_cmd(&restore, arch, &[restore.clone()], "/d").is_none());
         // Another archiver's name: not run.
         assert!(dry_archiver_cmd(&restore, "/other/rustic-bko", &stage, "/d").is_none());
+        // A repository and a password file named `restore`: the flags go
+        // before the subcommand, never between an option and its value.
+        let mut named = restore.clone();
+        named.argv[2] = "restore".into();
+        named
+            .argv
+            .splice(3..3, ["--password-file".to_string(), "restore".into()]);
+        let dn = dry_archiver_cmd(&named, arch, &[globs.clone(), named.clone()], "/d").unwrap();
+        assert_eq!(
+            dn.argv[..11],
+            [
+                arch,
+                "--repository",
+                "restore",
+                "--password-file",
+                "restore",
+                "--json-progress",
+                "--progress-interval",
+                "1s",
+                "--dry-run",
+                "--no-cache",
+                "restore",
+            ]
+        );
+        // An option load never gives before the subcommand: not run.
+        let mut odd = restore.clone();
+        odd.argv.insert(1, "--odd".into());
+        assert!(dry_archiver_cmd(&odd, arch, &stage, "/d").is_none());
         // The msdosfs wrapper: the archiver alone.
         let mut wrapped = vec![
             "sh".to_string(),

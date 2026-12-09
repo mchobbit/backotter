@@ -1231,6 +1231,11 @@ pub fn ended_with(what: &str, status: &str) -> String {
 }
 pub const NO_NEXT_TITLE: &str = "Nothing to try again";
 pub const NO_NEXT: &str = "bko-holt's status names no stage to run next, and doesn't say the restore is done.  The shell has the disks as they are; a report says what bko-holt found.";
+/// NO_NEXT with bko-holt's reasons Go on can't run (status's `resume.why`),
+/// when it gives them: after a reboot, a target it can't take back.
+pub fn no_next(why: &str) -> String {
+    format!("{NO_NEXT}\n\nGo on can't run: {why}.")
+}
 // Try again's and Install without an entry's new plan, against the disks
 // confirmed on Review.
 pub const MOVED_TITLE: &str = "the disks changed";

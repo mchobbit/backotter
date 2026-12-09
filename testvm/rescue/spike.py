@@ -110,8 +110,9 @@ OPTIONS_GUEST = {"freebsd": "freebsd15-ufs", "netbsd": "netbsd11", "openbsd": "o
 # (BIOS), ASCII on a framebuffer (UEFI).
 EXPECT_SCREEN = {"linux": "utf8", "freebsd": "utf8", "netbsd": "dec", "openbsd": "dec or ascii",
                  "dragonfly": "ascii", "illumos": "utf8", "haiku": "utf8"}
-# Serial lines slower than QEMU makes them (it doesn't pace its UART).
-SERIAL_BAUD = {"dragonfly": 9600}
+# Serial lines slower than QEMU makes them (it doesn't pace its UART):
+# the image's console speed (DragonFly's 115200 since rescue-tui Q2).
+SERIAL_BAUD = {"dragonfly": 115200}
 GUEST_DIR = "/tmp/bko-spike"
 MARK = re.compile(rb"BKO-SPIKE-42-([A-Z-]+)\r?\n")
 DONE_TEXT = b"bko-rescue --spike: done"

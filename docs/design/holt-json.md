@@ -1183,7 +1183,8 @@ only when it is a UUID), a string field over 4 KiB
   with no `repository` gets one.  The URL is passed on as a system.json's
   is (at most `FIELD_MAX`), and refused, with the note
   `settings_url_refused` naming the machine (never the URL), when it is
-  empty, has a blank or a control character, or holds a password (load's
+  empty, has a blank or a control character, starts with `-` (it would
+  read as an option), or holds a password (load's
   `repo_has_password`); that machine's own URL stands and the rest of the
   file applies.  Keys starting with `_` are ignored without a word; any
   other key this bko-holt doesn't read is the note
@@ -1933,7 +1934,8 @@ end (37a to 37g).
   resume the same flag.  mod.rs's parser takes `fill-lv` beside `fill`
   (no `%`, once per SRC, the usual message gains "or SRC=fill-lv").
   `fill-lv` only grows: on a smaller disk, or where the largest
-  partition holds no LVM, the plan refuses it (`fit_refused`, "--fit
+  partition holds no LVM (on it, or inside LUKS on it), the plan refuses
+  it (`fit_refused`, "--fit
   vda=fill-lv: vda3 holds ext4, not LVM: --fit vda=fill grows it"), so
   the flag never means two things.  `--fit-largest` never grows an LV.
 - **Telling fill from fill-lv on a resume.**  Their tables are the same,
@@ -1947,14 +1949,31 @@ end (37a to 37g).
     vg/root" (or "which left vg/root its size");
   - status, for a record lost to a reboot (it lives in `RUN_DIR`): for
     the one LV `fill-lv` grows on that disk, assemble's row compares the
-    LV's size on the target (its node's size) with the plan's; a
-    mismatch is "differs: vg/root is 965 GB there, this plan makes it
-    465 GB (--fit vda=fill-lv made it)", assemble isn't done, and plan
+    LV's size on the target with the plan's.  After a reboot status runs
+    before `open`, so no LV is active and there is no node to read: the
+    size comes from the PV's LVM metadata, without activating anything
+    (`lvs --devicesfile '' --devices PV -o lv_size --units b`, the LV's
+    extents times the group's extent size).  Where the PV is inside LUKS,
+    status can't read it before `open` unlocks it; then the check moves
+    to `--only open`'s gate, after the unlock and before the group is
+    activated, and open refuses with the same text (Go on then offers
+    only Start again).  A size it can't read either way is unknown, never
+    a mismatch and never a match: the row says so and assemble isn't
+    done.  A
+    mismatch is "differs: vg/root is 950 GB there, this plan makes it
+    450 GB (--fit vda=fill-lv made it)", assemble isn't done, and plan
     gives the same `fitted_other_pct`.  Only that LV, and only where the
     run fits the disk with `fill` or `fill-lv`: the usual runs read
     nothing new.
 - **Which LV.**  The volume group on the largest partition, on one
-  physical volume (several are `multi_device` already, for any fit).  In
+  physical volume (several are `multi_device` already, for any fit): the
+  PV on the partition itself, or inside LUKS on it (partition, LUKS, PV:
+  the encrypted Mint, Pop!_OS, Kali and Fedora installs this question
+  was asked for), the partition's LUKS header kept where it is as
+  `resize_inside` keeps it today for `fill` (a kept LUKS2 header's
+  `dynamic` segment rule included), so the opened device and then the
+  PV gain what the partition gained.  The screen names it "LVM's vg/root
+  inside LUKS on sda3".  In
   it, the LV whose filesystem is mounted at `/` (on the LV, or on LUKS on
   the LV); where none is, the largest LV by extents, by `largest_lv`'s
   rule (a pool's `_tmeta` and `_pmspare` left out, a tie refused).  Then:
@@ -2009,7 +2028,7 @@ end (37a to 37g).
   it: "ext4", "xfs on LUKS"), null for any other flag, with the note
   "vg/root grows by 500 GB (all 119209 new extents), and its ext4 with
   it" in place of "which stay free in it"; the report's line "  vg/root
-  (ext4) grows by 500 GB: 465 GB -> 965 GB".  `plan_sha256` covers it
+  (ext4) grows by 500 GB: 450 GB -> 950 GB".  `plan_sha256` covers it
   without a new field: the vgcfgrestore metadata and the mkfs size
   differ, and both are hashed.  `features` gains `fit_fill_lv` (the api
   document's and the image marker's `holt_features`), and bko-rescue
@@ -2019,11 +2038,15 @@ end (37a to 37g).
   and the added-segment case, the free extents of the backup kept where
   they were, the dm device's and the filesystem's new sizes),
   `fill_lv_takes_the_largest_without_root` (/home), LUKS on the LV,
+  LVM inside LUKS on the partition (partition, LUKS, PV: the header
+  kept, the opened device, the PV and the root LV grown),
   linear root beside a thin pool (the pool keeps its size), and the
   refusals: thin root, raid1, a snapshot's origin, swap largest, a tie,
   a filesystem that didn't fill its LV, no LVM, a smaller disk, two PVs.
   `wrote` on a `fill-lv` table (gives `fill`), the record guard and the
-  status size check (target.rs, status.rs with a fake node size).  mod.rs
+  status size check (target.rs, status.rs with a fake `lvs` reply from
+  an inactive group; a PV inside a closed LUKS: unknown in status, the
+  check in open's gate).  mod.rs
   `fit_per_disk_arguments` (`vda=fill-lv`; `vda=fill-lv%` and twice
   refused).  jsonout: `grow.lv`, `fit[].lv`, `fit_fill_lv`, and
   `plan_sha256` differing between `fill` and `fill-lv`.  bko-rescue: see
@@ -2071,12 +2094,19 @@ Open points (the user's, each with a recommendation):
   in load.log's `STOPPED: on request (SIG...)` and on standard error.
   Each child gets SIGINT and SIGHUP back at their defaults before its
   exec (one ignored by `nohup` or a script's background job would be
-  inherited; a caught one goes back by itself).  Load sends its SIGINT
+  inherited; a caught one goes back by itself).  A SIGHUP ignored when
+  load starts (`nohup bko-holt load --json --commit ... &`, then a
+  logout) stays ignored, for load and its children: the user ran nohup
+  so that a hangup wouldn't stop it.  Load sends its SIGINT
   to the archiver's process group, never its own, so it never takes its
   own stop for a second one.
 - Under `--json` each command runs in a process group of its own
   (`CommandExt::process_group(0)`, so its pgid is its pid).  Text mode
-  keeps them in load's, so a terminal's Ctrl-C still reaches them.
+  keeps them in load's, so a terminal's Ctrl-C still reaches them.  The
+  dry run's archiver (open question 5) is the exception: always the bare
+  archiver, never an `sh -c`, it runs in load's group, so bko-rescue's
+  SIGKILL to load's group (quitting a dry run) ends it too, and the
+  stop's SIGINT goes to its pid.
 - `Cmd` gains an `archiver` tag, set by the builders on each command that
   runs the archiver: the restore itself, the msdosfs wrapper, and each
   shared snapshot's `sh -c` script.
@@ -2195,7 +2225,8 @@ what exists" needs a stage that only opens:
   can't be opened, and Resume offers only Start again.  Nor on a target
   with no record that is the source's own disk (`same_identity`), or
   can't be told from it (no WWID or serial on either side to compare: a
-  VM's virtio disk, a USB bridge that hides it; RT10o's review): the old
+  VM's virtio disk without a serial, a USB bridge that hides it; RT10o's
+  review): the old
   system's own disk and load's work can't be told apart (`resume.go_on`
   false).
 - Checked at RT10o: softraid's volume has no probe, so its opening reads
@@ -2351,11 +2382,20 @@ their `size` is compared.)
    (the text plan, the plan document, `plan_sha256` and the goldens are
    unchanged); a glob file the stage would write is passed as its
    `--glob`s; and its destination is an empty directory of load's own,
-   `RUN_DIR/dry-restore` (0700, in RAM, removed after; the stage fails if
-   it isn't empty then), never the target: rustic-bko 0.12.0+backotter.7's
+   `RUN_DIR/dry-restore.PID` (load's pid: two dry runs at once never
+   share one; 0700, in RAM, removed after, the stage failing if it isn't
+   empty then, and a killed run's empty one removed by the next dry run
+   once its pid is gone), never the target: rustic-bko 0.12.0+backotter.7's
    `restore --dry-run` makes a missing destination (`LocalDestination::
    new`) and compares one that exists, so it gives the figures of a
-   restore into new file systems and writes nothing.  Checked 2026-12-09
+   restore into new file systems and writes nothing.  Not covered: like
+   a real restore, it still reads rustic-bko's profiles
+   (`/etc/rustic/rustic.toml`, root's own) and runs their `[global.hooks]`
+   (`run-before`, `run-after`); a rescue image has none, but `sudo
+   bko-rescue --dry-run` on an installed system with its own rustic
+   profile would run that profile's hooks (the user's call, 2026-12-09
+   review: whether load passes the archiver an empty profile, for the dry
+   run or for every run).  Checked 2026-12-09
    with the fork's build: into an existing empty directory it changes
    nothing (mode, times), with `--no-cache` it writes no cache, it prints
    no `status` lines (no `progress` then, though any that come are sent as

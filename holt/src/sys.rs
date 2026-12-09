@@ -1391,6 +1391,13 @@ static STOP_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// The first of `STOP_SIGNALS` the handler took (0: none yet).
 static STOP_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// SIGHUP was ignored when load started (`nohup`): `catch_stop_signals`
+/// leaves it ignored, and `sigint_to_default` passes that on.
+static HUP_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// signal(2)'s SIG_IGN.
+const SIG_IGN: usize = 1;
+
 // SAFETY: signal(2), kill(2) and setrlimit(2) have these signatures on
 // every target holt builds for: a handler is pointer-sized (SIG_DFL is 0,
 // SIG_ERR all ones), pid_t is a C int, and setrlimit reads one struct
@@ -1429,7 +1436,9 @@ extern "C" fn on_stop_signal(sig: std::os::raw::c_int) {
 /// lose, and a Ctrl-C meant for it stops it as SIGTERM does).  The stop's
 /// own SIGINT goes to the archiver's process group, never load's (each
 /// child has a group of its own under --json), so load never takes its own
-/// stop for a second one.  Whether every handler went in.
+/// stop for a second one.  A SIGHUP ignored when load started stays
+/// ignored (`nohup bko-holt load ... &`, then a logout: the run goes on),
+/// for load and the commands it runs.  Whether every handler went in.
 pub fn catch_stop_signals() -> bool {
     STOP_SIGNALS.iter().fold(true, |all, &sig| {
         // SAFETY: on_stop_signal only stores to atomics and calls
@@ -1440,6 +1449,14 @@ pub fn catch_stop_signals() -> bool {
                 on_stop_signal as extern "C" fn(std::os::raw::c_int) as usize,
             )
         };
+        if sig == SIGHUP && old == SIG_IGN {
+            HUP_IGNORED.store(true, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: as above; SIG_IGN has no other precondition.  (A
+            // SIGHUP in the instant between is taken as a stop.)
+            unsafe {
+                signal(sig, SIG_IGN);
+            }
+        }
         all && old != usize::MAX
     })
 }
@@ -1468,10 +1485,14 @@ pub fn signal_name(sig: i32) -> &'static str {
 /// exec (load's `pre_exec` under --json): a load started where they are
 /// ignored (a background job of a script, `nohup`) would otherwise pass
 /// that on, and the stop's SIGINT would never reach the archiver.  (A
-/// caught signal goes back to its default at exec by itself.)
+/// caught signal goes back to its default at exec by itself.)  SIGHUP
+/// stays ignored when load's is (`HUP_IGNORED`, `nohup`).
 /// Async-signal-safe.
 pub fn sigint_to_default() {
     for sig in [SIGINT, SIGHUP] {
+        if sig == SIGHUP && HUP_IGNORED.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
         // SAFETY: signal(2) with SIG_DFL (0) is async-signal-safe and has
         // no other precondition.
         unsafe {
@@ -2376,6 +2397,71 @@ mod tests {
                 out.status
             );
         }
+    }
+
+    /// Set (to anything) in `nohup_child`'s process.
+    const NOHUP_CHILD: &str = "BKO_HOLT_TEST_NOHUP_CHILD";
+
+    /// In a child started with SIGHUP ignored (`a_nohup_load_ignores_sighup`'s):
+    /// after `catch_stop_signals`, a SIGHUP is no stop, and a command run as
+    /// load runs them (`sigint_to_default` in its pre_exec) ignores it too.
+    #[test]
+    fn nohup_child() {
+        if std::env::var_os(NOHUP_CHILD).is_none() {
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        assert!(catch_stop_signals());
+        assert!(send_signal(std::process::id() as i32, SIGHUP));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!stop_taken());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -HUP $$; echo alive"]);
+        // SAFETY: as load's own pre_exec: only signal(2).
+        unsafe {
+            cmd.pre_exec(|| {
+                sigint_to_default();
+                Ok(())
+            });
+        }
+        let out = cmd.stdin(Stdio::null()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "alive\n");
+        println!("NOHUP-CHILD-OK");
+    }
+
+    /// `nohup_child`, run in a new process of this test binary with SIGHUP
+    /// ignored, as `nohup bko-holt load --json ...` starts it.
+    #[test]
+    fn a_nohup_load_ignores_sighup() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "sys::tests::nohup_child",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(NOHUP_CHILD, "1")
+        .stdin(Stdio::null());
+        // SAFETY: only signal(2), async-signal-safe, between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                signal(SIGHUP, SIG_IGN);
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("NOHUP-CHILD-OK"),
+            "{:?}: {text}",
+            out.status
+        );
     }
 
     #[test]

@@ -1129,7 +1129,10 @@ screen as above, where sda3 holds LVM and `/` is the linear LV vg/root,
   and the stick's bko-holt has `fit_fill_lv`; its new size is
   `grow.lv.to_bytes`, the mount and LV `grow.lv.mount` and
   `grow.lv.name` (`/home (vg/home)` where the group holds no `/` and
-  bko-holt took the largest).  Without it the screen is the one above,
+  bko-holt took the largest).  Where the PV is inside LUKS on the
+  partition (encrypted Mint, Pop!_OS, Kali, Fedora), the body's
+  "(/, LVM's vg/root inside sda3)" reads "(/, LVM's vg/root inside LUKS
+  on sda3)".  Without it the screen is the one above,
   word for word.  Where `grow.lv.possible` is false, the body adds
   bko-holt's `grow.lv.why` after "keeps its size" ("/ is on thin LV
   ...", "the ext4 on vg/root was 40 GB in a 50 GB LV ...").

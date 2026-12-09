@@ -1503,6 +1503,8 @@ fn url_refused(url: &str) -> Option<String> {
         Some(format!("is longer than {FIELD_MAX} bytes"))
     } else if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         Some("has a blank or a control character in it".into())
+    } else if url.starts_with('-') {
+        Some("starts with a hyphen, as an option does".into())
     } else if crate::load::plan::repo_has_password(url) {
         Some("holds a password, which never goes in a URL (the stick asks for it)".into())
     } else {
@@ -3532,6 +3534,10 @@ mod tests {
         assert!(texts[1].contains(LOVELACE) && texts[1].contains("holds a password"), "{}", texts[1]);
         assert!(texts[2].contains(BABBAGE) && texts[2].contains("a blank or a control character"), "{}", texts[2]);
         assert!(texts[3].contains("is empty"), "{}", texts[3]);
+        // One that would read as an option: refused (bko-rescue passes it
+        // as a word of its own after --repository).
+        assert!(url_refused("-Pevil").is_some_and(|w| w.contains("hyphen")));
+        assert!(url_refused("sftp://nas2/-x").is_none());
         // The rest stands: the name is taken, the refused URLs aren't, and
         // the password is nowhere in the document.
         assert_eq!(v.str_at(&["stick", "name"]), Some("n"));

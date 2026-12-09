@@ -454,7 +454,8 @@ impl Running for ChildLoad {
             // setsid made it its group's leader: the group goes.  Under
             // --json bko-holt puts each command in a group of its own (J7),
             // so what it started is left to end by itself: a dry run's are
-            // read-only probes.
+            // read-only probes, and its read-only archiver (open question
+            // 5) runs in load's group, so it goes too.
             crate::term::ffi::kill_group(self.pid, crate::term::ffi::SIGKILL);
             let _ = c.kill();
             self.status = Some(c.wait().ok().and_then(|s| s.code()));

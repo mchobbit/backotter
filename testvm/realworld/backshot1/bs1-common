@@ -209,6 +209,52 @@ steamos_hold_updates() {
         say "WARNING: couldn't mask atomupd.service and rauc.service: an update could start under this"
     fi
 }
+# A systemd-sysupdate image system (GNOME OS: docs/design/gnome-os.md; KDE
+# Linux later, docs/design/kde-linux.md), as bko-holt dump finds it (its
+# boot.sysupdate): os-release has an IMAGE_VERSION, and sysupdate's
+# transfers are in /usr/lib/sysupdate.d.  No package manager; the tree is
+# the layout's (internal_mounts): on GNOME OS the physical btrfs root at /
+# (its /etc the confext overlay's upper) and the ESP at /boot, with /usr's
+# A/B slots taken raw, staged by bko-holt rawpart-stage (rawpart_stage) and
+# bound at .bko-holt/rawpart for the backup.  SYSUPDATE_D moves for the
+# unit tests.
+SYSUPDATE_D=/usr/lib/sysupdate.d
+is_sysupdate() {
+    local v
+    v=$(. /etc/os-release 2>/dev/null && echo "${IMAGE_VERSION:-}") || return 1
+    [[ -n $v ]] || return 1
+    compgen -G "$SYSUPDATE_D/*.transfer" >/dev/null
+}
+# sysupdate's daemons, which run on any desktop (GNOME Software asks them)
+# without an update under way: systemd-sysupdated (updatectl's jobs, each a
+# systemd-sysupdate worker) and fwupd (firmware, whose update moves the
+# TPM's PCRs: docs/design/gnome-os.md, "Updates held").  Not in UPDATERS,
+# whose units bs1-backup refuses while active and bs1-verify judges by their
+# journal (fwupd runs on Kinoite too): bs1-sysupdate busy says whether one
+# is at work, and sysupdate_hold_updates stops and masks them for the boot.
+UPDATER_DAEMONS="systemd-sysupdated fwupd"
+# What a sysupdate system's hold masks for this boot (--runtime: in /run,
+# nothing in /etc's upper): the update and reboot timers and services, the
+# daemons, and the socket-activated systemd-sysupdate@.service.
+SYSUPDATE_MASK="systemd-sysupdate-update.timer systemd-sysupdate-update.service systemd-sysupdate-reboot.timer systemd-sysupdate-reboot.service systemd-sysupdated.service systemd-sysupdate@.service fwupd.service"
+# sysupdate_hold_updates: on a sysupdate system, its timers and daemons
+# stopped and masked for this boot only, as steamos_hold_updates does
+# SteamOS's.  The caller first checks that none is at work (bs1-sysupdate
+# busy): a stop would cut a firmware flash short.  The person keeps GNOME
+# Software's automatic updates off for the whole run (README.md).
+sysupdate_hold_updates() {
+    local u
+    is_sysupdate || return 0
+    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service; do
+        if systemctl is-active -q "$u"; then systemctl stop "$u"; say "stopped $u for this boot"; fi
+    done
+    # shellcheck disable=SC2086
+    if systemctl mask --runtime $SYSUPDATE_MASK >/dev/null 2>&1; then
+        say "masked for this boot (--runtime, in /run): $SYSUPDATE_MASK"
+    else
+        say "WARNING: couldn't mask $SYSUPDATE_MASK: an update could start under this"
+    fi
+}
 root_mount() { if is_ostree; then echo /sysroot; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
@@ -216,10 +262,12 @@ root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # upgrade, then abroot upgrade, into the other root); and SteamOS's two:
 # atomupd (the daemon the Steam client asks, through D-Bus) and rauc (what
 # writes the other slot), which no timer starts (docs/design/steamos.md,
-# "Updates, and holding them during a run").  bs1-backup and bs1-verify hold
-# them off for the boot they run in; the person disables them for longer
-# (README.md).
-UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates atomupd rauc"
+# "Updates, and holding them during a run"); and a sysupdate system's update
+# and reboot units (GNOME OS's preset names them:
+# GBM51:files/gnomeos/systemd-presets/50-sysupdate.preset), whose daemons are
+# UPDATER_DAEMONS.  bs1-backup and bs1-verify hold them off for the boot they
+# run in; the person disables them for longer (README.md).
+UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates atomupd rauc systemd-sysupdate-update systemd-sysupdate-reboot"
 # Where bs1-backup and bs1-verify mount, read-only, the filesystems an ABRoot
 # system mounts nowhere (backup_sources' "from": null), as each one's mount
 # hint says: RO_MOUNTS/boot/init and RO_MOUNTS/part-future.  The tree binds
@@ -305,14 +353,19 @@ on_disk() {
 # where mount_hints mounts them.  SteamOS's too: the booted slot at /, /var
 # and /efi, the ESP at /esp and home at /home as mounted, and the other
 # slot's rootfs, var and efi at /var/mnt, /var/mnt/var and /var/mnt/efi from
-# RO_MOUNTS.
+# RO_MOUNTS.  A sysupdate system's too (is_sysupdate): GNOME OS's physical
+# root at / and its ESP at /boot, as mounted.  A raw partition's source
+# (fstype raw: GNOME OS's /usr slots, an image at /.bko-holt/rawpart/) is no
+# mount: rawpart_stage stages it, and the tree binds the stage there.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot || is_steamos; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout, and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos || is_sysupdate; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system too), and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
+    if s.get("fstype") == "raw":
+        continue
     # A source the running system doesn't mount (ABRoot's init LV and other
     # root) has no "from", only the read-only "mount" a backup makes there:
     # mount_hints makes it under RO_MOUNTS.
@@ -540,6 +593,68 @@ drop_tree() {
     sync
 }
 
+# Raw partitions (docs/design/gnome-os.md, "Raw GPT partitions in load": a
+# backup_source of fstype raw, GNOME OS's /usr slots and their verity hash
+# partitions).  bko-holt dump lists each with its size and SHA-256 and the
+# image path load writes it back from, /.bko-holt/rawpart/PARTUUID.img; no
+# mount has it.  rawpart_stage LAYOUT STAGE, with the tree up: bko-holt
+# rawpart-stage copies each non-empty one sparse into STAGE (on the backup
+# drive), checked against the dump's size and SHA-256 (a slot written since
+# the dump fails it), and STAGE is bound read-only at TREE/.bko-holt/rawpart
+# for the backup, as ht1.sh's rawpart_stage does (GN7).  The mount point is
+# made in the running root, which the tree's bind of / shows; RAWPART_MADE
+# names what this made, and rawpart_unstage takes it away again with the
+# stage (the restore leaves /.bko-holt out, and the baseline's manifest is
+# written before it is made).  Says how many, or why not and false; nothing
+# when the layout lists none.
+RAWPART=.bko-holt/rawpart
+RAWPART_STAGE='' RAWPART_MADE=''
+RAWPARTS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+for disk in (d.get("storage") or {}).get("disks") or []:
+    for p in disk.get("partitions") or []:
+        r = p.get("raw_partition")
+        if isinstance(r, dict) and r.get("empty") is not True:
+            print(str(p.get("uuid") or "?").lower(), r.get("size_bytes"), str(r.get("sha256") or "?").lower())'
+# rawpart_bytes LAYOUT: what the non-empty raw partitions hold, in bytes (0: none).
+rawpart_bytes() {
+    python3 -c "$RAWPARTS_PY" "$1" | awk '{ n += $2 } END { print n + 0 }'
+}
+rawpart_stage() {
+    local layout=$1 stage=$2 want got d err
+    want=$(python3 -c "$RAWPARTS_PY" "$layout") || { echo "can't read the raw partitions in $layout"; return 1; }
+    [[ -n $want ]] || return 0
+    want=$(LC_ALL=C sort <<<"$want")
+    RAWPART_STAGE=$stage
+    err=$(mktemp) || return 1
+    if ! got=$("$BIN/bko-holt" rawpart-stage "$layout" "$stage" 2>"$err"); then
+        echo "bko-holt rawpart-stage: $(tail -n 1 "$err")"
+        rm -f "$err"
+        return 1
+    fi
+    rm -f "$err"
+    got=$(tr 'A-F' 'a-f' <<<"$got" | LC_ALL=C sort)
+    [[ $got == "$want" ]] ||
+        { echo "bko-holt rawpart-stage staged $(grep -c . <<<"$got") images, not the dump's $(grep -c . <<<"$want") raw partitions: $(diff <(echo "$want") <(echo "$got") | grep '^[<>]' | head -n 3 | tr '\n' ' ')"; return 1; }
+    for d in /.bko-holt "/$RAWPART"; do
+        [[ -d $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || { echo "$d is there and isn't a directory"; return 1; }
+        mkdir -m 700 "$d" || { echo "can't make $d"; return 1; }
+        RAWPART_MADE="$d $RAWPART_MADE"
+    done
+    [[ -d $TREE/$RAWPART ]] || { echo "the tree has no $RAWPART to bind the images at"; return 1; }
+    mount --bind "$stage" "$TREE/$RAWPART" && mount --make-private "$TREE/$RAWPART" &&
+        mount -o remount,bind,ro "$TREE/$RAWPART" || { echo "can't bind $stage read-only at $TREE/$RAWPART"; return 1; }
+    echo "$(grep -c . <<<"$got") raw partitions staged ($(du -sh "$stage" | cut -f1) on the drive), each its dump's size and SHA-256, and bound read-only at $RAWPART: $(awk '{ printf "%s%s (%s bytes)", (n++ ? ", " : ""), $1, $2 }' <<<"$got")"
+}
+rawpart_unstage() {
+    local d
+    if findmnt -rn "$TREE/$RAWPART" >/dev/null 2>&1; then umount "$TREE/$RAWPART" 2>/dev/null || umount -l "$TREE/$RAWPART"; fi
+    [[ -z $RAWPART_STAGE ]] || rm -rf "$RAWPART_STAGE"
+    for d in $RAWPART_MADE; do rmdir "$d" 2>/dev/null; done
+    RAWPART_STAGE='' RAWPART_MADE=''
+}
+
 # This system's name for its backup's folder: ubuntu-26.10, debian-13, arch.
 distro_name() {
     local f name=linux
@@ -551,10 +666,34 @@ distro_name() {
     printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_'
 }
 
+# A sysupdate system has no package manager: its "packages" are the image
+# (os-release's IMAGE_ID and IMAGE_VERSION), the versions sysupdate has
+# installed, its optional features, the system and configuration
+# extensions merged now, and the extension images' bytes
+# (docs/design/gnome-os.md, "Verify").  systemd-sysupdate itself, offline,
+# not updatectl: its daemon is masked while BackShot1 runs, and a list from
+# the network would grow with every build GNOME publishes.  Its progress
+# lines ("Automatically discovered ...") go to stderr.
+SYSUPDATE_BIN=/usr/lib/systemd/systemd-sysupdate
+sysupdate_packages() {
+    local f
+    (. /etc/os-release && echo "image ${IMAGE_ID:-?} ${IMAGE_VERSION:-?}")
+    "$SYSUPDATE_BIN" --offline list 2>/dev/null | sed 's/^/sysupdate /'
+    "$SYSUPDATE_BIN" --offline features 2>/dev/null | sed 's/^/feature /'
+    systemd-sysext list 2>/dev/null | sed 's/^/sysext /'
+    systemd-confext list 2>/dev/null | sed 's/^/confext /'
+    for f in /var/lib/extensions/* /var/lib/confexts/*; do
+        [[ ! -f $f ]] || echo "image-file $f $(sha256sum <"$f" | cut -d' ' -f1)"
+    done
+}
+
 package_list() {
+    # A sysupdate system first, by its own marks (GNOME OS 51 has none of the
+    # package managers below; an image could carry one as a tool).
+    if is_sysupdate; then sysupdate_packages
     # Gentoo first: Portage keeps no list but its database's directories, and
     # dpkg or rpm may be emerged there as tools.  CATEGORY/PF, one a line.
-    if [[ -e /etc/gentoo-release ]]; then (cd /var/db/pkg && printf '%s\n' */*)
+    elif [[ -e /etc/gentoo-release ]]; then (cd /var/db/pkg && printf '%s\n' */*)
     # Solus's eopkg: its database's directories, NAME-VERSION-RELEASE, one a
     # line (docs/design/solus.md, What S1 found), as bko-holt reads them.
     elif [[ -d /var/lib/eopkg/package ]]; then (cd /var/lib/eopkg/package && printf '%s\n' *)
@@ -844,7 +983,8 @@ unlock_klog() {
 # unlock_how NAME HOW: how this boot opened the volume the record names, HOW
 # being the record's S, D, E, N, B, Z, G, P or K (family S's Ubuntu ZFS keystore):
 # drive (the backup drive's key), typed, or fetched (E, K: the key was
-# copied, but couldn't be tested).
+# copied, but couldn't be tested); or T, an own volume by its TPM2 token
+# (the record's own NAME:UUID:tpm2): own (the token opened it) or typed.
 unlock_how() {
     local name=$1 j
     case $2 in
@@ -912,6 +1052,18 @@ unlock_how() {
             unlock_how "$name" D
         else
             unlock_how "$name" S
+        fi
+        ;;
+    T)
+        # Own by its LUKS2 header's systemd-tpm2 token (bs1-luks, a sysupdate
+        # system: GNOME OS's root, R12): this boot's systemd-cryptsetup@NAME
+        # (in the initrd; its journal is this boot's) says the token opened
+        # it.  Without that line the TPM didn't unseal, and the recovery key
+        # or a passphrase was typed at the console's prompt ("Please enter
+        # recovery key for disk NAME:"): typed.  No word of the drive here.
+        j=$(journalctl -b -o cat --no-pager -u "systemd-cryptsetup@$(systemd-escape "$name").service" 2>/dev/null)
+        if grep -qE 'TPM2 token unlocks volume' <<<"$j"; then echo own
+        else echo typed
         fi
         ;;
     *) echo unknown ;;
@@ -986,7 +1138,7 @@ grub_luks_reason() {
 # so does GRUB opening /boot's LUKS volume (grub_luks_boot), whatever the
 # record says: that volume is typed.
 unlock_mode() {
-    local disk=$1 layout=${2:-} names n v how fam vols own mode=own why='' lines='' zfs='' grub=''
+    local disk=$1 layout=${2:-} names n v how fam vols own mode=own why='' lines='' zfs='' grub='' tpm=''
     names=$(luks_names "$disk")
     # shellcheck disable=SC2086
     [[ -z $names ]] || grub=$(grub_luks_boot $names)
@@ -1023,6 +1175,15 @@ unlock_mode() {
     fi
     vols=" $(luks_rec volumes) " own=" $(luks_rec own) "
     for n in $names; do
+        # Own by a TPM2 token (NAME:UUID:tpm2): only if this boot's journal
+        # shows the token opened it (unlock_how T); else it was typed.
+        if [[ $own =~ [[:space:]]"$n":[^[:space:]]*:tpm2[[:space:]] ]]; then
+            how=$(unlock_how "$n" T)
+            lines+="  $n $how"$'\n'
+            tpm+=" $n"
+            [[ $how == own ]] || mode=attended why="$n wasn't opened by its TPM2 token at this boot (no \"TPM2 token unlocks volume\" from systemd-cryptsetup@$n): the TPM didn't unseal, and its recovery key or a passphrase was typed"
+            continue
+        fi
         if [[ $own == *" $n:"* ]]; then lines+="  $n own"$'\n'; continue; fi
         v=$(tr ' ' '\n' <<<"$vols" | awk -F: -v n="$n" '$1 == n { print $3; exit }')
         if [[ -z $v ]]; then
@@ -1040,7 +1201,7 @@ unlock_mode() {
     done
     case $mode in
     drive) why="the backup drive's key opened every typed volume at this boot (family $fam)" ;;
-    own) why="every volume opens with no one typing" ;;
+    own) why="every volume opens with no one typing${tpm:+ (by its TPM2 token at this boot:$tpm)}" ;;
     esac
     echo "$mode: $why"
     printf '%s' "$lines"

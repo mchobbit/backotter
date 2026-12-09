@@ -38,11 +38,26 @@ ht1.sh's GRUB_PICK: that grub.cfg reads `set default=N` literally), then its
 default again; skipped when the baseline's other root is empty (a fresh
 install never upgraded).  A SteamOS guest (steamos3: docs/design/steamos.md)
 boots its restored other slot by its own holo-reboot --reboot-other, then
-its default by a second one, each checked by "bs1-verify --boot".
+its default by a second one, each checked by "bs1-verify --boot".  A
+systemd-sysupdate guest (gnomeos51, gnomeos51-tpm: docs/design/gnome-os.md)
+boots its restored other /usr slot by `bootctl set-oneshot` (its UKI, from
+the baseline's sysupdate.txt), then its default by a plain reboot, each
+checked the same way.
+
+The firmware as vm-run would give the guest (its vm-run-options): a guest
+with --guest-vars FILE and Secure Boot on (no --no-secure-boot) boots with
+OVMF's Secure Boot code (OVMF_CODE_4M.secboot.fd, q35 with SMM) on a copy
+of its own store, the one its keys are enrolled in; and a guest with
+--guest-tpm DIR gets a TPM 2.0, an swtpm on a copy of GUEST_DIR/DIR in
+WORK_DIR, started for every boot (source, rescue, restored: one machine's
+TPM, as the laptop's) and stopped by its PID.  A guest whose LUKS root
+unlocks by that TPM (gnomeos51-tpm: bs1-adopt records it own by its TPM2
+token, R12) must say UNLOCK=own at the preflight and at the restored boot,
+with no recovery key prompt on the console.
 
 A LUKS guest's passphrase (the first of GUEST_DIR's luks-keyfile,
-console-passphrase, luks-passphrase and zfs-passphrase, without a final
-newline) goes into keys/disk-passphrase.  When bs1-adopt sets the guest to
+console-passphrase, luks-passphrase, zfs-passphrase and recovery-key (GNOME
+OS's), without a final newline) goes into keys/disk-passphrase.  When bs1-adopt sets the guest to
 unlock from the drive (docs/design/bs1-luks-unattended.md: families S, D, E
 and B; Z, ZFSBootMenu's hooks for ZFS native encryption: void-zbm-enc; S's
 Ubuntu ZFS keystore, dracut hooks around the zfs module's: ubuntu2610-zfsenc;
@@ -124,6 +139,8 @@ rw1a = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rw1a)
 
 SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
+# vm-run's Secure Boot code (secure_boot).
+SECBOOT_CODE = "OVMF_CODE_4M.secboot.fd"
 # Guix System (Shepherd) has neither systemctl nor poweroff: its own reboot,
 # and halt, which powers off.
 REBOOT = "if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi"
@@ -605,17 +622,63 @@ def steamos_boots(root, vm, run, restores):
     return True
 
 
-def own_nvram(guest_dir):
-    """The store the source starts on: the guest's own (uefi-vars.fd) when it
-    has one and boots with Secure Boot off (vm-run-options' --no-secure-boot:
-    the store is OVMF_CODE_4M.fd's, as this one boots), else a fresh one."""
-    own, opts = os.path.join(guest_dir, "uefi-vars.fd"), os.path.join(guest_dir, "vm-run-options")
+def sysupdate_boots(root, vm, run, restores):
+    """The restored sysupdate image's other /usr slot booted once, by
+    `bootctl set-oneshot` of its UKI (the baseline's other uki line), then
+    its default again by a plain reboot (the one-shot is spent), each
+    checked by bs1-verify --boot against the baseline's sysupdate.txt.
+    False if the guest stopped answering."""
+    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    rec = f"/mnt/bs1-backup/backshot1/runs/{run}/baseline/sysupdate.txt"
+    _, out = root.run(f"awk '$1 == \"uki\" && / selected=no/ {{ for (i = 3; i <= NF; i++) if ($i ~ /^base=/) print substr($i, 6) }}' {rec}", 60)
+    other = [x for x in out.split() if x.endswith(".efi")]
+    check(len(other) == 1, f"the baseline names one other slot's UKI: {other}")
+    if len(other) != 1:
+        return True
+    for which, said, cmd in (("other", f"the restored other slot ({other[0]}, by bootctl set-oneshot)", f"bootctl set-oneshot {other[0]} && {REBOOT}"),
+                             ("default", "then the restored default slot", REBOOT)):
+        root.run("umount /mnt/bs1-backup", 60)
+        up = root.reboot(vm.proc, command=cmd)
+        check(up, f"{said} boots and answers")
+        if not up:
+            return False
+        rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}"
+                            + (f"; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS" if which == "default" else ""))
+        check(rc == 0 and f"BOOT: {which}: PASS" in out, f"bs1-verify --boot: {said} is the source's")
+    return True
+
+
+def vm_run_options(guest_dir):
+    """The guest's vm-run-options, as words."""
     try:
-        with open(opts) as f:
-            insecure = "--no-secure-boot" in f.read().split()
+        with open(os.path.join(guest_dir, "vm-run-options")) as f:
+            return f.read().split()
     except OSError:
-        insecure = False
-    return own if insecure and os.path.isfile(own) else f"{rw1a.OVMF}/{rw1a.VARS}"
+        return []
+
+
+def option(opts, name):
+    """The value of NAME in OPTS (vm-run's --guest-vars FILE), or None."""
+    return opts[opts.index(name) + 1] if name in opts and opts.index(name) + 1 < len(opts) else None
+
+
+def secure_boot(guest_dir):
+    """Whether the guest boots with Secure Boot on its own store, as vm-run
+    gives it: --guest-vars FILE, and no --no-secure-boot.  Other guests keep
+    the plain code, as they always did here."""
+    opts = vm_run_options(guest_dir)
+    return "--uefi" in opts and "--no-secure-boot" not in opts and option(opts, "--guest-vars") is not None
+
+
+def own_nvram(guest_dir):
+    """The store the source starts on: the guest's own (uefi-vars.fd, or
+    --guest-vars' FILE) when it has one and boots with Secure Boot off
+    (vm-run-options' --no-secure-boot: the store is OVMF_CODE_4M.fd's, as
+    this one boots) or on its own store (secure_boot), else a fresh one."""
+    opts = vm_run_options(guest_dir)
+    own = os.path.join(guest_dir, option(opts, "--guest-vars") or "uefi-vars.fd")
+    insecure = "--no-secure-boot" in opts
+    return own if (insecure or secure_boot(guest_dir)) and os.path.isfile(own) else f"{rw1a.OVMF}/{rw1a.VARS}"
 
 
 def main():
@@ -665,6 +728,15 @@ def main():
             disks = [[x + ",bootindex=9" if x.startswith("usb-storage,") and f"serial={LABEL}" in x and "bootindex=" not in x else x for x in d]
                      for d in disks]
         cmd = rw1a.qemu(a.work, name, f"{a.work}/vars.fd", disks, a.port)
+        if sb and not a.bios:
+            # vm-run's Secure Boot: the secboot code, which needs SMM and
+            # its flash marked secure.
+            i = cmd.index("-machine")
+            cmd[i + 1] = "q35,smm=on"
+            cmd = [x.replace(f"file={rw1a.OVMF}/{rw1a.CODE}", f"file={rw1a.OVMF}/{SECBOOT_CODE}") for x in cmd]
+            cmd[i + 2:i + 2] = ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+        if tpm_dir:
+            cmd += tpm_start(name)
         if a.nic_slot2:
             # The card in slot 2, ahead of the USB controller, as vm-run has
             # it (enp0s2, not enp0s4): mageia10's shorewall names its card
@@ -685,6 +757,44 @@ def main():
             out.append(cmd[i])
             i += 1
         return out
+
+    # vm-run's firmware for the guest: Secure Boot on its own store, a TPM.
+    sb = secure_boot(a.guest_dir)
+    tpm_dir = None
+    swtpm = {"pid": None}
+    if option(vm_run_options(a.guest_dir), "--guest-tpm"):
+        src = os.path.join(a.guest_dir, option(vm_run_options(a.guest_dir), "--guest-tpm"))
+        if not os.path.isdir(src):
+            sys.exit(f"{a.guest_dir}'s vm-run-options names the TPM state {src}, and it isn't there")
+        tpm_dir = os.path.join(a.work, "tpm")
+        shutil.rmtree(tpm_dir, ignore_errors=True)
+        shutil.copytree(src, tpm_dir)
+        print(f"  (a TPM 2.0: swtpm on a copy of {src})" + ("; Secure Boot on the guest's own store" if sb else ""), flush=True)
+    elif sb:
+        print("  (Secure Boot on the guest's own store)", flush=True)
+
+    def tpm_stop():
+        """The swtpm this started, by its PID (--terminate ends it when its
+        QEMU disconnects; this is for one that didn't)."""
+        pid, swtpm["pid"] = swtpm["pid"], None
+        if pid:
+            try:
+                os.kill(pid, 15)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def tpm_start(name):
+        """An swtpm for the next QEMU, as vm-run starts it, and its options."""
+        tpm_stop()
+        sock, pidf = os.path.join(a.work, "swtpm.sock"), os.path.join(a.work, "swtpm.pid")
+        for f in (sock, pidf):
+            if os.path.exists(f):
+                os.remove(f)
+        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={tpm_dir}", "--ctrl", f"type=unixio,path={sock}",
+                        "--terminate", "--daemon", "--pid", f"file={pidf}", "--log", f"file={a.work}/swtpm-{name}.log"], check=True)
+        with open(pidf) as f:
+            swtpm["pid"] = int(f.read().strip())
+        return ["-chardev", f"socket,id=chrtpm,path={sock}", "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0"]
 
     guest = [g for g in glob.glob(os.path.join(a.guest_dir, "*.qcow2")) if "overlay" not in os.path.basename(g)]
     if len(guest) != 1:
@@ -728,7 +838,7 @@ def main():
 
     # The guest's LUKS passphrase, as the person writes theirs: no final newline.
     passfile = None
-    for n in ("luks-keyfile", "console-passphrase", "luks-passphrase", "zfs-passphrase"):
+    for n in ("luks-keyfile", "console-passphrase", "luks-passphrase", "zfs-passphrase", "recovery-key"):
         src = os.path.join(a.guest_dir, n)
         if os.path.isfile(src):
             passfile = f"{w}/disk-passphrase"
@@ -737,7 +847,7 @@ def main():
             os.chmod(passfile, 0o600)
             break
     if (a.luks_typed or a.strip_embedded_key) and not passfile:
-        sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase or zfs-passphrase")
+        sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
     mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 
     def boot(name, disks, typed=False, delays=(25, 50, 80), pick=None):
@@ -765,8 +875,19 @@ def main():
 
     def failed(vm):
         vm.stop()
+        tpm_stop()
         print("FAILED: " + "; ".join(fails), flush=True)
         return 1
+
+    def recovery_prompted(name):
+        """Whether a boot's console shows systemd's LUKS prompt (GNOME OS:
+        "Please enter recovery key for disk root:"; a passphrase's too)."""
+        try:
+            with open(f"{w}/console-{name}.log", "rb") as f:
+                t = f.read().decode(errors="replace")
+        except OSError:
+            return False
+        return re.search(r"Please enter (recovery key|passphrase) for disk", t) is not None
 
     def abroot_boots(vm, disks, run, restores, typed):
         """The restored ABRoot system's other root, its master grub.cfg
@@ -841,7 +962,7 @@ def main():
     with open(conf, "w") as f:
         f.write(f"SOURCE_HOST={host}\nINTERNAL_SERIAL={SERIAL}\nBACKUP_LABEL={LABEL}\n")
     scp = ["scp", "-q", *SSH, "-i", key, "-P", str(a.port)]
-    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "adopt", "luks", "unlock-key", "list", "efi")]
+    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi")]
     names.append(os.path.join(HERE, "..", "..", "ostree_paths.py"))      # bs1-manifest's and bs1-ostree's
     subprocess.run([*scp, *names, conf, f"root@127.0.0.1:/mnt/bs1-backup/backshot1/"], check=True)
     subprocess.run([*scp, f"{a.tools}/bko-holt", f"{a.tools}/rustic-bko", "root@127.0.0.1:/mnt/bs1-backup/backshot1/bin/"], check=True)
@@ -956,6 +1077,8 @@ def main():
     abroot = "abroot-system" in abroot
     _, steamos = root.run("grep -qx ID=steamos /etc/os-release && echo steamos-system", 30)
     steamos = "steamos-system" in steamos
+    _, sysupdate = root.run("grep -q '^IMAGE_VERSION=' /etc/os-release && ls /usr/lib/sysupdate.d/*.transfer >/dev/null 2>&1 && echo sysupdate-system", 30)
+    sysupdate = "sysupdate-system" in sysupdate
     # Not on a /var/tmp in RAM, which isn't in the backup.
     # By its real directory: PCLinuxOS's /var/tmp is a link to /tmp, on /.
     # A directory bound from a subdirectory of a filesystem mounted elsewhere
@@ -983,6 +1106,13 @@ def main():
         check(mode == "drive", f"the preflight says UNLOCK=drive: {mode}")
     elif family == "own":
         check(mode == "own", f"the preflight says UNLOCK=own: {mode}")
+    # Own by a TPM2 token: this boot's journal said so (unlock_mode), and
+    # nothing asked on the console.
+    _, own_rec = root.run(". /etc/backshot1/luks-unlock 2>/dev/null && echo \"$own\"", 30)
+    tpm_own = ":tpm2" in own_rec
+    if tpm_own:
+        check("TPM2 token at this boot" in out, "the preflight's unlock line says the TPM2 token opened the root at this boot")
+        check(not recovery_prompted("source"), "no recovery key prompt on the source's console: the TPM unsealed")
     # An attended run's restored boots need the passphrase typed.
     typed_restore = mode == "attended" and a.luks_typed
     rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup")
@@ -1139,12 +1269,19 @@ def main():
             if mode == "drive":
                 rc, out = unlock(root)
                 check(rc == 0 and "UNLOCK=drive" in out, "the restored system was unlocked by the drive's key, nothing typed: UNLOCK=drive")
+            if tpm_own:
+                rc_u, out = unlock(root)
+                check(rc_u == 0 and "UNLOCK=own" in out and "TPM2 token at this boot" in out,
+                      "the restored system was unlocked by its TPM2 token, nothing typed: UNLOCK=own (systemd-cryptsetup's journal)")
+                check(not recovery_prompted(f"restored{attempt}"), "no recovery key prompt on the restored system's console")
             if rc == 0 and ostree and attempt == a.restores:
                 up = rollback_boots(root, vm, run, restores, host_key_is_pinned)
             if rc == 0 and abroot and attempt == a.restores:
                 vm, up = abroot_boots(vm, [internal_disk(internal, a.bios or by_firmware), usb_drive], run, restores, typed_restore)
             if rc == 0 and steamos and attempt == a.restores:
                 up = steamos_boots(root, vm, run, restores)
+            if rc == 0 and sysupdate and attempt == a.restores:
+                up = sysupdate_boots(root, vm, run, restores)
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")
@@ -1168,6 +1305,7 @@ def main():
                 check("UNLOCK=attended" in out and v and "drive" not in v.values(), f"bs1-verify --unlock: typed, not the drive: {v}")
                 root.run(POWEROFF, 60)
             vm.wait_off()
+    tpm_stop()
     print("FAILED: " + "; ".join(fails) if fails else "PASS", flush=True)
     if a.discard_on_pass and not fails:
         for f in (internal, drive, drive_raw, stick, stick_raw, vars_file) + ((bystander,) if a.bystander else ()):

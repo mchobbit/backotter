@@ -57,6 +57,12 @@ exception, the slot's /etc upper (var/lib/overlays/etc/upper) is matched as
 etc/, home's offload (home/.steamos/offload) as the paths it is bound at,
 and GRUB, the partsets and steamcl are held byte for byte (STEAMOS_* and
 the comment above them).
+
+On a systemd-sysupdate image (GNOME OS: ROOT is the physical btrfs root and
+the ESP at boot: docs/design/gnome-os.md), shim, systemd-boot, the UKIs,
+Secure Boot's keys and the extension images are held byte for byte, each
+UKI by its name without a boot counter (SYSUPDATE_* and the comment above
+them).
 """
 
 import base64
@@ -459,6 +465,48 @@ def kept_same(a, b):
     file the same size and content (or link target)."""
     ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
     return ta == tb and (ta == stat.S_IFDIR or (a[3] == b[3] and a[5] == b[5]))
+
+# A systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md, "BackShot1
+# on the A100" 7; bs1-common's is_sysupdate).  The tree is the physical btrfs
+# root (its etc the confext overlay's upper) and the ESP at boot; /usr is
+# erofs on dm-verity, raw partitions the tree doesn't hold (bs1-verify
+# compares them by the dumps' SHA-256).  load regenerates nothing on the
+# ESP: shim, systemd-boot, the UKIs and Secure Boot's keys come back byte
+# for byte (SYSUPDATE_KEPT), as do the sysext and confext images, though
+# EXPECTED excuses var/lib/* and boot/EFI/*.  The KEPT-rename rule: a UKI's
+# boot counter (systemd-boot's NAME+LEFT[-DONE].efi), which a boot moves
+# and systemd-bless-boot drops, isn't part of its name here: each UKI is
+# compared by its name without it (SYSUPDATE_UKIS), and must have the
+# baseline's bytes.  Detected by the image's own shim on the ESP; KDE Linux
+# adds its own (docs/design/kde-linux.md).
+SYSUPDATE_SOURCE = ["boot/EFI/org.gnome.os/shimx64.efi"]
+SYSUPDATE_UKIS = ["boot/EFI/Linux/*.efi", "efi/EFI/Linux/*.efi", "boot/efi/EFI/Linux/*.efi"]
+SYSUPDATE_KEPT = ["boot/EFI/org.gnome.os", "boot/EFI/org.gnome.os/*", "boot/EFI/BOOT", "boot/EFI/BOOT/*",
+                  "boot/EFI/systemd", "boot/EFI/systemd/*", "boot/EFI/Linux", "boot/EFI/Linux/*",
+                  "boot/loader/keys", "boot/loader/keys/*", "boot/loader/entries.srel", "boot/loader/loader.conf",
+                  "var/lib/extensions/*", "var/lib/confexts/*"]
+# What a GNOME OS boot or the restore writes outside EXPECTED (measured on
+# the rehearsals' compare.txt, gnome-os.md "What GN10 built").
+SYSUPDATE_EXPECTED = []
+UKI_COUNTER = re.compile(r"\+\d+(?:-\d+)?(\.efi)$", re.I)
+
+
+def sysupdate_system(rows):
+    return any(p in rows for p in SYSUPDATE_SOURCE)
+
+
+def uki_uncounted(rows):
+    """ROWS with each UKI's boot counter left out of its path (the
+    KEPT-rename rule), and the renames ("OLD -> NEW")."""
+    out, renamed = {}, []
+    for rel, r in rows.items():
+        if any(fnmatch.fnmatch(rel, g) for g in SYSUPDATE_UKIS):
+            n = UKI_COUNTER.sub(r"\1", rel)
+            if n != rel:
+                renamed.append(f"{rel} -> {n}")
+                rel = n
+        out[rel] = r
+    return out, renamed
 
 # ABRoot (Vanilla OS: docs/design/vanillaos.md): the tree is the present
 # root, raw (its image's /etc), with the other root at part-future and the
@@ -1295,6 +1343,14 @@ def compare(old_path, new_path, reformatted=False):
         if apre != apost:
             print("ABRoot: the present root moved")
     amapping = {"missing": apre, "added": apost, "changed": apre, "xattrs": apre}
+    sysupdate = sysupdate_system(old)
+    if sysupdate:
+        old, oren = uki_uncounted(old)
+        new, nren = uki_uncounted(new)
+        n = sum(1 for p in old if kept(p, SYSUPDATE_KEPT))
+        print(f"sysupdate image: {n} paths of shim, systemd-boot, the UKIs, Secure Boot's keys and the extension images "
+              f"held to the baseline's bytes; UKIs compared by their names without a boot counter"
+              + (f" (before: {'; '.join(oren)})" if oren else "") + (f" (after: {'; '.join(nren)})" if nren else ""))
     missing = sorted(set(old) - set(new))
     added = sorted(set(new) - set(old))
     # A snapshot snapper or the Disk Snapshots Manager took after the backup,
@@ -1364,6 +1420,11 @@ def compare(old_path, new_path, reformatted=False):
     if pclos:
         print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
               f"other bytes expected: {' '.join(pclos_expected)} and var/run/* but its directories")
+    if sysupdate:
+        held = held + SYSUPDATE_KEPT
+    su_expected = SYSUPDATE_EXPECTED if sysupdate else []
+    if su_expected:
+        print(f"sysupdate image: other bytes expected: {' '.join(su_expected)}")
     tn = all(p in old for p in TRUENAS_SOURCE)
     tn_remade, tn_changed, tn_expected = (TRUENAS_REMADE, TRUENAS_CHANGED, TRUENAS_EXPECTED) if tn else ([], [], [])
     if tn:
@@ -1394,7 +1455,7 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in snapper
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol
-                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd)
+                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))

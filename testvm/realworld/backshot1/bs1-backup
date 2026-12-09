@@ -45,6 +45,23 @@
 # chosen slot, the boot records' choosing keys or the update marks moved
 # while it ran.
 #
+# On a systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md; bs1-common's
+# is_sysupdate) the tree is the layout's: the physical btrfs root at / (its
+# /etc the confext overlay's upper) and the ESP at /boot.  /usr's A/B slots
+# and their verity hash partitions are raw partitions the dump lists (fstype
+# raw, from null, at /.bko-holt/rawpart/PARTUUID.img): after the baseline's
+# manifest, bko-holt rawpart-stage copies them onto the drive, each checked
+# against its dump's size and SHA-256, and the stage is bound read-only at
+# that path in the tree (rawpart_stage in bs1-common), and taken away after
+# the backup.  The dump keeps the root's LUKS2 header (its TPM2 token and
+# recovery key) beside the layout (--luks-header-dir), where load reads it.
+# It stops if an update waits for its reboot or runs, a slot is half
+# written, a newer UKI waits for its first good boot, or fwupd is at work
+# (bs1-sysupdate preflight and busy); stops and masks sysupdate's and
+# fwupd's units for this boot; records the slots, UKIs and boot entries in
+# the baseline (sysupdate.txt); and fails if a slot's label, a UKI or a
+# boot entry variable moved while it ran.
+#
 # On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
 # /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
 # the coverage check names them, and the dump's boot.proxmox_boot must list
@@ -90,7 +107,7 @@
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
-trap drop_tree EXIT
+trap 'rawpart_unstage; drop_tree' EXIT
 trap 'die "interrupted"' INT TERM HUP
 hold_awake "bs1-backup${1:+ $1}: a suspend would cut the controller's SSH"
 
@@ -173,7 +190,31 @@ steamos_preflight() {
 # choosing keys and the update marks, which only an update, a reboot-other
 # or set-mode changes; now, and again after the backup.
 steamos_moved() { python3 "$HERE/bs1-steamos" state; }
-if is_ostree || is_abroot || is_steamos; then
+# The same for a sysupdate image: bs1-sysupdate's refusals.
+sysupdate_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-sysupdate" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-sysupdate preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# A sysupdate worker or fwupd at work, which a stop would cut short.
+sysupdate_busy() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-sysupdate" busy)
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-sysupdate busy failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The slots' labels, the UKIs' names and the boot entry variables, which
+# only an update or a bootctl changes; now, and again after the backup.
+sysupdate_moved() { python3 "$HERE/bs1-sysupdate" state; }
+# bko-holt dump's flags here: a sysupdate image's LUKS2 headers (GNOME OS's
+# root: dump keeps it always) go to DIR, beside the layout, for load.
+dump_flags() { if is_sysupdate; then echo "--luks-header-dir $1"; fi; }
+if is_ostree || is_abroot || is_steamos || is_sysupdate; then
     for u in $UPDATERS; do
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
     done
@@ -339,11 +380,15 @@ PY
 # (mount_hints): elsewhere the backup wouldn't hold them, and load would make
 # them empty.  So it stops, naming them; ABRoot and SteamOS pass.
 # FreeBSD's dump has no backup_sources: bsd_be_check, above, is its check.
+#
+# A raw partition's source (fstype raw: GNOME OS's /usr slots, an image at
+# /.bko-holt/rawpart/) passes everywhere: rawpart_stage puts it in the tree.
 unhinted_check() {
     if is_abroot || is_steamos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
     python3 - "$1" <<'PY'
 import json, sys
-left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None]
+left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []
+        if s.get("from") is None and not (s.get("fstype") == "raw" and str(s.get("path") or "").startswith("/.bko-holt/rawpart/"))]
 if left:
     print(f"bko-holt dump lists sources nothing mounts, which this BackShot1 doesn't mount for the backup, so they'd come back empty: {' '.join(left)}")
     sys.exit(1)
@@ -367,8 +412,13 @@ truenas_db_moved() { local f; for f in "$TRUENAS_DB" "$TRUENAS_DB-wal" "$TRUENAS
 if [[ ${1:-} == --preflight ]]; then
     say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive"
     tmp=$(mktemp)
+    # A sysupdate image's kept LUKS2 headers: in a directory of their own,
+    # gone with the preflight.
+    hdr=$(mktemp -d) || die "can't make a directory for the LUKS2 headers"
+    trap 'rm -rf "$hdr"; drop_tree' EXIT
     # dump refuses a system it doesn't support: a Bazzite that moved to 45 stops here.
-    "$BIN/bko-holt" dump --only-disk "$disk" >"$tmp" || { rm -f "$tmp"; die "bko-holt dump failed"; }
+    # shellcheck disable=SC2046
+    "$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr") >"$tmp" || { rm -f "$tmp"; die "bko-holt dump failed"; }
     why=$(proxmox_check "$tmp") || { rm -f "$tmp"; die "$why"; }
     [[ -z $why ]] || say "$why"
     why=$(truenas_check "$tmp") || { rm -f "$tmp"; die "$why"; }
@@ -401,6 +451,14 @@ if [[ ${1:-} == --preflight ]]; then
         say "SteamOS: slot $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["boot"]["steamos"]["self"])' "$tmp") is running; phase 1 masks atomupd.service and rauc.service for this boot (--runtime)"
         say "phase 1 mounts the other slot read-only under $RO_MOUNTS, as the layout's mount hints say: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
     fi
+    if is_sysupdate; then
+        why=$(sysupdate_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        say "sysupdate image $(. /etc/os-release && echo "${IMAGE_ID:-?} ${IMAGE_VERSION:-?}"): phase 1 stops and masks $SYSUPDATE_MASK for this boot (--runtime)"
+        h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
+        [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
+    fi
+    raw=$(rawpart_bytes "$tmp") || { rm -f "$tmp"; die "can't read the raw partitions in the layout"; }
+    [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
     say "would back up (path in the backup, from):"
     internal_mounts "$disk" "$tmp" | awk -F'\t' '{ print "  " $1 "  <-  " $2 " (" $3 ")" }'
     unlock=$(unlock_check "$tmp") || { rm -f "$tmp"; die "$unlock"; }
@@ -438,11 +496,19 @@ if is_steamos; then
     steamos_hold_updates
     steamos_moved >"$RUN/baseline/steamos-before.txt" 2>&1
 fi
+if is_sysupdate; then
+    # Not while an update or a firmware flash is at work: a stop would cut
+    # it short.
+    why=$(sysupdate_busy) || die "$why"
+    sysupdate_hold_updates
+    sysupdate_moved >"$RUN/baseline/sysupdate-before.txt" 2>&1
+fi
 hold_snapshotters
 
 # Before the tree is mounted, so the layout doesn't list its binds.
 step "the layout"
-"$BIN/bko-holt" dump --only-disk "$disk" >"$RUN/layout.json" 2>>"$LOG" || die "bko-holt dump failed"
+# shellcheck disable=SC2046
+"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json" 2>>"$LOG" || die "bko-holt dump failed"
 say "layout.json: $(wc -c <"$RUN/layout.json") bytes"
 grep -q "\"$drive\"" "$RUN/layout.json" && die "the layout mentions the backup drive"
 why=$(proxmox_check "$RUN/layout.json") || die "$why"
@@ -476,6 +542,13 @@ if is_abroot; then
     findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
     check_coverage "$disk"
 fi
+if is_sysupdate; then
+    why=$(sysupdate_preflight "$RUN/layout.json") || die "$why"
+    hdrs=$(python3 -c 'import json, sys; print(" ".join(h.get("file") or "?" for h in json.load(open(sys.argv[1]))["storage"].get("luks_headers") or []))' "$RUN/layout.json") ||
+        die "can't read the layout's LUKS2 headers"
+    for h in $hdrs; do [[ -s $RUN/$h ]] || die "the dump lists the LUKS2 header $h, and it isn't beside the layout in $RUN"; done
+    [[ -z $hdrs ]] || say "LUKS2 headers kept beside the layout, for load: $hdrs"
+fi
 if is_steamos; then
     why=$(steamos_preflight "$RUN/layout.json") || die "$why"
     # The other slot's rootfs, var and efi, read-only, for the room count
@@ -488,6 +561,9 @@ if is_steamos; then
 fi
 
 need=$(space_in_use "$disk" "$RUN/layout.json")
+# Raw partitions: staged on the drive, then backed up from there.
+raw=$(rawpart_bytes "$RUN/layout.json") || die "can't read the raw partitions in the layout"
+need=$((need + 2 * raw))
 # df -Pk, not GNU's -B1 --output, which FreeBSD's df (Chimera's) lacks.
 free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
 free=$((${free:-0} * 1024))
@@ -557,6 +633,16 @@ if is_steamos; then
     findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS >"$B/steamos-findmnt.txt" 2>&1
     find /home -xdev -maxdepth 6 -type d -exec lsattr -d {} + 2>/dev/null | awk '$1 ~ /F/' >"$B/steamos-casefold.txt"
 fi
+if is_sysupdate; then
+    python3 "$HERE/bs1-sysupdate" record "$RUN/layout.json" "$TREE" >"$B/sysupdate.txt" || die "can't record the slots and UKIs"
+    say "sysupdate image: $(sed -n 's/^image //p' "$B/sysupdate.txt"), booted $(sed -n 's/^booted //p' "$B/sysupdate.txt"); slots: $(sed -n 's/^slot \([^ ]*\) .*/\1/p' "$B/sysupdate.txt" | paste -sd ' ' -); UKIs: $(sed -n 's/^uki \([^ ]*\) .*/\1/p' "$B/sysupdate.txt" | paste -sd ' ' -)"
+fi
+# Raw partitions, after the manifest (which doesn't see them), into the tree.
+if [[ $raw -gt 0 ]]; then
+    step "the raw partitions, staged on the drive"
+    why=$(rawpart_stage "$RUN/layout.json" "$RUN/rawpart-stage") || die "$why"
+    say "$why"
+fi
 
 step "backing up"
 pw=$RUN/repo-password
@@ -573,6 +659,10 @@ if [[ -s $RUN/baseline/truenas-db-before.txt ]]; then
 fi
 must "${RUSTIC[@]}" backup --set-atime yes --as-path "$SNAP" "$TREE"
 must "${RUSTIC[@]}" snapshots
+if [[ $raw -gt 0 ]]; then
+    rawpart_unstage
+    say "the staged raw partitions are in the backup at /$RAWPART; the stage and the mount point are gone again"
+fi
 if [[ -f $PVE_DB ]]; then
     pve_db_moved >"$RUN/baseline/pve-db-after.txt" 2>&1
     cmp -s "$RUN/baseline/pve-db-before.txt" "$RUN/baseline/pve-db-after.txt" ||
@@ -602,6 +692,12 @@ if is_steamos; then
     cmp -s "$RUN/baseline/steamos-before.txt" "$RUN/baseline/steamos-after.txt" ||
         die "the running or chosen slot, the boot records' choosing keys or the update marks moved during the backup: $(diff "$RUN/baseline/steamos-before.txt" "$RUN/baseline/steamos-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
     say "SteamOS: the slots, the boot records' choosing keys and the update marks didn't move during the backup"
+fi
+if is_sysupdate; then
+    sysupdate_moved >"$RUN/baseline/sysupdate-after.txt" 2>&1
+    cmp -s "$RUN/baseline/sysupdate-before.txt" "$RUN/baseline/sysupdate-after.txt" ||
+        die "a slot's label, a UKI or a boot entry variable moved during the backup, or sysupdate ran: $(diff "$RUN/baseline/sysupdate-before.txt" "$RUN/baseline/sysupdate-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "sysupdate image: the slots' labels, the UKIs and the boot entry variables didn't move during the backup"
 fi
 
 step "checking the backup (reading all of its data)"

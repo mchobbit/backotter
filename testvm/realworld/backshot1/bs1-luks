@@ -1378,6 +1378,50 @@ lk_bsd_adopt() {
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" geli ufs "" "${own_list[*]}" "$reason")"
 }
 
+# lk_tpm2_token DEV: does DEV's LUKS2 header hold a systemd-tpm2 token
+# (systemd-cryptenroll --tpm2-device's)?  Read from the header's JSON, which
+# needs no key.
+lk_tpm2_token() {
+    cryptsetup luksDump --dump-json-metadata "$1" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    tokens = json.load(sys.stdin).get("tokens") or {}
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if any(isinstance(t, dict) and t.get("type") == "systemd-tpm2" for t in tokens.values()) else 1)'
+}
+
+# lk_sysupdate VOLS FSTYPE: luks_adopt on a sysupdate image (is_sysupdate:
+# GNOME OS, docs/design/gnome-os.md R12).  Nothing here changes: there is
+# no crypttab for a key-file line, the initrd is inside the signed UKI (a
+# key path in it would need a re-sign, refused), and a key on the ESP
+# protects nothing (docs/design/bs1-luks-unattended.md).  So no family that
+# unlocks from the drive: a volume whose LUKS2 header holds a systemd-tpm2
+# token unlocks by the TPM, natively, and is own, recorded NAME:UUID:tpm2
+# so that unlock_mode asks this boot's journal whether the token opened it
+# (unlock_how T); any other volume asks, and the install is attended.  The
+# drive's key (keys/disk-passphrase: GNOME OS's recovery key, printf '%s',
+# no newline) must open each, as everywhere: the key checks and the
+# restore's kept header take it.
+lk_sysupdate() {
+    local vols=$1 fstype=$2 dev uuid name family=own reason own_list=() unhandled=()
+    while read -r dev uuid name; do
+        [[ -n $dev ]] || continue
+        if [[ $name == - ]]; then unhandled+=("$dev isn't open, so it isn't in the backup"); continue; fi
+        if lk_tpm2_token "$dev"; then own_list+=("$name:$uuid:tpm2")
+        else unhandled+=("$name has no systemd-tpm2 token, and on a sysupdate image nothing gives its initrd (inside the signed UKI, no crypttab) the drive's key: it asks at every boot")
+        fi
+    done <<<"$vols"
+    if [[ ${#unhandled[@]} -gt 0 ]]; then
+        family=A reason=$(printf '%s\n' "${unhandled[@]}" | awk '!seen[$0]++' | paste -s -d ';' - | sed 's/;/; /g')
+    else
+        reason="every LUKS volume unlocks by its TPM2 token (the LUKS2 header's systemd-tpm2), as this image's own initrd does it; each boot's journal must show it"
+    fi
+    lk_say "$family: $reason${own_list:+ (own: ${own_list[*]})}; nothing else changes"
+    mkdir -p "$LUKS_DIR" || return 1
+    lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$(lk_generator)" "$fstype" "" "${own_list[*]}" "$reason")"
+}
+
 # luks_adopt: the step itself.  False, having changed nothing, if it can't.
 luks_adopt() {
     local disk key fstype gen family='' reason='' cmdline vols dev uuid name line k o how kf
@@ -1418,6 +1462,10 @@ luks_adopt() {
     fi
     if lk_is_guix; then
         lk_guix "$vols" "$fstype"
+        return
+    fi
+    if declare -F is_sysupdate >/dev/null && is_sysupdate; then
+        lk_sysupdate "$vols" "$fstype"
         return
     fi
 

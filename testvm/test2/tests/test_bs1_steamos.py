@@ -682,7 +682,7 @@ class TestCommon(unittest.TestCase):
     def test_updaters_and_gates(self):
         common = (BS1 / "bs1-common").read_text()
         self.assertRegex(common, r'(?m)^UPDATERS="[^"]*\batomupd rauc\b')
-        self.assertIn("if is_ostree || is_abroot || is_steamos; then", common)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate; then", common)
         self.assertIn("if is_abroot || is_steamos; then mount_hints", common)
 
 
@@ -821,7 +821,7 @@ esac
         self.assertIn("reboot-other)", t)
         self.assertRegex(t, r"bs1-\{[^}]*\bsteamos\b")
         q = (BS1 / "bs1-qemu.py").read_text()
-        self.assertIn('"abroot", "steamos", "adopt"', q)
+        self.assertIn('"abroot", "steamos", "sysupdate", "adopt"', q)
         self.assertIn("up = steamos_boots(root, vm, run, restores)", q)
 
     def test_bootstrap_scripts(self):

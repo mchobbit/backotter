@@ -1425,6 +1425,51 @@ then `bs1-qemu.py` on that disk (adopt, the run, both other-slot boots).
 It needs Valve's update servers (~1-2 GB).  Written 2026-12-08, not yet run;
 S9 is done when it passes on two hosts.
 
+## GNOME OS (a systemd-sysupdate image): raw /usr slots and a TPM-sealed root
+
+GNOME OS 51 (docs/design/gnome-os.md) is an image system: `/usr` is erofs
+on dm-verity in A/B GPT slots (`gnomeos_usr_V` and its verity hash
+partition `gnomeos_usr_v_V`), written whole by systemd-sysupdate; `/` is
+btrfs (in LUKS2 when encrypted), its `/etc` the confext overlay's upper; the
+ESP (shim, systemd-boot, the UKIs `EFI/Linux/gnomeos_V.efi`) is a gpt-auto
+automount at `/boot`.  BackShot1 knows it by os-release's `IMAGE_VERSION`
+and transfers in `/usr/lib/sysupdate.d` (`is_sysupdate` in bs1-common; KDE
+Linux later).  Built 2026-12-09 (GN10):
+
+- **bs1-adopt** installs nothing (`image_system`: "GNOME OS"), and skips
+  mDNS if the image has no avahi (51 has it).
+- **The drive's key** is the install's recovery key, `keys/disk-passphrase`
+  (printf '%s', no newline): the key checks and the restore use it.  No
+  family writes anything (the initrd is in the signed UKI, and there is no
+  crypttab): a root whose LUKS2 header has a `systemd-tpm2` token is
+  recorded own (`NAME:UUID:tpm2`), and each boot must prove it: its
+  `systemd-cryptsetup@NAME` journal says "TPM2 token unlocks volume"
+  (`unlock_how T`), else the run is attended (`UNLOCK=attended`).
+- **Phase 1** refuses while an update waits for its reboot, a slot is half
+  written, a newer UKI waits for its first good boot, a one-shot entry is
+  set, or systemd-sysupdate or fwupd is at work (`bs1-sysupdate preflight`,
+  `busy`); stops and masks `systemd-sysupdate-{update,reboot}`,
+  `systemd-sysupdated`, `systemd-sysupdate@` and `fwupd` for the boot
+  (--runtime); dumps with `--luks-header-dir RUN` (load reads the kept LUKS2
+  header beside the layout); records `baseline/sysupdate.txt` (slots, raw
+  partitions' SHA-256, UKIs, boot entry variables, command line); after the
+  manifest, stages the four raw partitions on the drive with `bko-holt
+  rawpart-stage` (each checked against the dump), binds them read-only at
+  `/.bko-holt/rawpart` in the tree for the backup, and takes them away
+  again; fails if a slot label, UKI or boot entry variable moved.
+- **bs1-verify** holds the same units, compares the files with
+  bs1-manifest's sysupdate rules (shim, systemd-boot, the UKIs by their
+  names without a boot counter, Secure Boot's keys and the extension
+  images byte for byte), each raw partition by PARTUUID, label, type, size
+  and SHA-256 against the backup's dump, this boot against the baseline
+  (`bs1-sysupdate boot-check`), and the TPM2 unlock.  `bs1-verify --boot`
+  checks the other slot, booted by `bootctl set-oneshot gnomeos_V.efi` and
+  a reboot, then the default again.
+- `bs1-qemu.py` rehearses it on `gnomeos51` and `gnomeos51-tpm`: Secure
+  Boot on the guest's own store and an swtpm on a copy of its TPM state,
+  as vm-run's options give them; the recovery key from the guest's
+  `recovery-key`.
+
 ## Proxmox VE: proxmox-boot-tool's ESPs
 
 Proxmox VE 9 installed on ZFS (docs/design/proxmox.md) boots systemd-boot

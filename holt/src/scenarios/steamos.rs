@@ -1551,6 +1551,11 @@ fn steamos_etc_origins() {
         sl(o).get("etc_origins_unpaired").and_then(Value::as_u64),
         Some(1)
     );
+    // The entries it saw and left, with why (bs1-manifest tells them from
+    // ones copied up after the dump).
+    let seen = |i: usize| sl(i).get("etc_origins_seen_unpaired").unwrap().compact();
+    assert_eq!(seen(slf), r#"[{"path":"bko-slot","why":"no-lower-file"}]"#);
+    assert_eq!(seen(o), r#"[{"path":"ssh","why":"no-lower-file"}]"#);
     // The var fields still follow the rootfs's.
     let keys: Vec<&str> = sl(o)
         .as_object()

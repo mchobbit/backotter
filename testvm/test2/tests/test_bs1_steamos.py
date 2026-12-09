@@ -231,6 +231,20 @@ class TestPreflight(unittest.TestCase):
         b["rootfs_rw_marker"] = True
         self.one("slot B's rootfs is writable (holo-readonly disable's .ROOTFS_RW)")
 
+    def test_handle_without_pairs(self):
+        # A privileged dump with etc_handle but no etc_origins: its pairing
+        # failed, so load would leave every copied-up entry: a stop.
+        a, b = self.s["slots"]
+        a["etc_handle"] = b["etc_handle"] = "77:00"
+        b["etc_origins"] = []
+        p = self.problems()
+        self.assertEqual([x for x in p if "etc_origins" in x],
+                         ["bko-holt dump read slot A's /etc handle (etc_handle) but couldn't pair its /etc upper's copied-up "
+                          "entries (no etc_origins; see its warnings): load would leave their origins naming the source's inodes"])
+        # Unprivileged (neither): not this stop.
+        del a["etc_handle"], b["etc_handle"]
+        self.assertFalse(any("etc_origins" in x for x in self.problems()))
+
     def test_slot_missing(self):
         self.s["slots"] = self.s["slots"][:1]
         self.one("no record of slot B")
@@ -675,6 +689,59 @@ class TestManifest(unittest.TestCase):
                          f"{M.OVL_MARK}=bm9uZQ==,trusted.overlay.impure=eQ==,user.x=AA==")
         self.assertEqual(M.with_mark("unreadable:13", "none"), "unreadable:13")
 
+    def test_names_nothing_as_the_kernel(self):
+        # ovl_names_nothing against fs/overlayfs/namei.c: ovl_get_fh's
+        # ovl_check_fb_len (EINVAL "invalid origin" and ENODATA: no origin),
+        # ovl_decode_real_fh's UUID rule and decode (ESTALE: no origin).
+        v, uuid = self.REWRITTEN, self.REWRITTEN[5:21]
+        cpu = 1 if M.sys.byteorder == "big" else 0
+        tried = []
+
+        def nothing(value, decoded=(1, 2), fsuuid=uuid):
+            def decode(root, t, b):
+                tried.append((t, b))
+                return decoded
+            tried.clear()
+            with mock.patch.object(M, "decode_handle", decode):
+                return M.ovl_names_nothing(value, "/etc-root", fsuuid)
+        # A value the kernel decodes: what it names decides.
+        self.assertFalse(nothing(v))
+        self.assertEqual(tried, [(v[4], v[21:])])
+        self.assertTrue(nothing(v, decoded="stale"))
+        self.assertFalse(nothing(v, decoded=None))                  # can't be told: "other"
+        # EINVAL: shorter than struct ovl_fb, a len past the value, the magic.
+        self.assertTrue(nothing(v[:20]))
+        self.assertTrue(nothing(v[:2] + bytes([len(v) + 1]) + v[3:]))
+        self.assertTrue(nothing(v[:1] + b"\xfa" + v[2:]))
+        # ENODATA: a version past 0, an unknown flag, the other endianness.
+        self.assertTrue(nothing(b"\x01" + v[1:]))
+        self.assertTrue(nothing(v[:3] + bytes([8 | cpu]) + v[4:]))
+        self.assertTrue(nothing(v[:3] + bytes([1 - cpu]) + v[4:]))
+        self.assertEqual(tried, [])
+        # Any endianness is decoded; so is a PATH_UPPER handle (ESTALE is
+        # no origin, a decoded one is used).
+        self.assertFalse(nothing(v[:3] + bytes([2 | (1 - cpu)]) + v[4:]))
+        self.assertFalse(nothing(v[:3] + bytes([4 | cpu]) + v[4:]))
+        self.assertTrue(nothing(v[:3] + bytes([4 | cpu]) + v[4:], decoded="stale"))
+        # Bytes past fb.len are ignored: only v[21:len] is decoded.
+        self.assertFalse(nothing(v + b"junk"))
+        self.assertEqual(tried, [(v[4], v[21:])])
+        short = v[:2] + bytes([len(v) - 4]) + v[3:]
+        self.assertFalse(nothing(short))
+        self.assertEqual(tried, [(v[4], v[21:-4])])
+        # A handle of no bytes (len 21, or a len under 21 the length check
+        # lets by): the filesystem refuses it, ESTALE.
+        self.assertTrue(nothing(v[:2] + b"\x15" + v[3:]))
+        self.assertTrue(nothing(v[:2] + b"\x10" + v[3:]))
+        self.assertEqual(tried, [])
+        # The UUID: another filesystem's, or zeros (SteamOS's mount can't
+        # be uuid=off: two filesystems), is no origin, never decoded.
+        self.assertTrue(nothing(v[:5] + bytes(range(16)) + v[21:]))
+        self.assertTrue(nothing(v[:5] + bytes(16) + v[21:]))
+        self.assertEqual(tried, [])
+        # The lower's UUID unread: decoded, whatever it says.
+        self.assertFalse(nothing(v[:5] + bytes(16) + v[21:], fsuuid=None))
+
     def test_upper_roots_marked(self):
         rows = {ln.split("\t")[0]: ln.split("\t") for ln in self.manifest("a.tsv").read_text().splitlines()}
         for rel in M.STEAMOS_UPPER_ROOTS:
@@ -868,43 +935,84 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(got, {"h1": "lower", "h3": "lower"})
 
     def test_entry_mark_unpaired(self):
-        # With the dump's pairs: an entry it didn't pair (copied up after it
-        # read the upper) is "lower-unpaired"; one it paired, by any name of
-        # its inode, with this value and lower path, "lower".
+        # With the dump's pairs and the entries it saw: one it never saw
+        # (copied up after it read the upper) is "lower-unpaired"; one it
+        # paired, by any name of its inode, with this value and lower path,
+        # "lower"; one it saw and left, or paired otherwise, is a
+        # disagreement with its pairing and stays strict ("lower").
         self.entry_tree()
         u, name = self.UPPER, os.fsdecode(b"caf\xe9")
-        rels = ["lkabs", "fifo", name, "h1", "h3"]
+        rels = ["lkabs", "lkup", "fifo", name, "h1", "h3"]
         origins = {r: self.REWRITTEN for r in rels}
         null = self.REWRITTEN[:5] + bytes(16) + self.REWRITTEN[21:]
         origins["fifo"] = null
         layout = {"boot": {"steamos": {"self": "B", "slots": [
-            {"slot": "A", "etc_origins": [{"path": "lkabs", "lower": "lkabs", "origin": self.REWRITTEN.hex()}]},
+            {"slot": "A", "etc_origins": [{"path": "lkabs", "lower": "lkabs", "origin": self.REWRITTEN.hex()}],
+             "etc_origins_seen_unpaired": []},
             {"slot": "B", "etc_origins": [
                 {"path_hex": "636166e9", "lower_hex": "636166e9", "origin": self.REWRITTEN.hex()},
                 {"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()},
                 {"path": "lkabs", "lower": "elsewhere", "origin": self.REWRITTEN.hex()},
-                {"path": "fifo", "lower": "fifo", "origin": self.ORIGIN.hex()},
-            ]},
+            ], "etc_origins_seen_unpaired": [{"path": "fifo", "why": "other-file"}]},
         ]}}}
-        pairs = M.ovl_layout_pairs(layout)
+        pairs, seen = M.ovl_layout_pairs(layout), M.ovl_layout_seen(layout)
         self.assertEqual(set(pairs), set(M.STEAMOS_UPPER_ROOTS))
         self.assertIn((b"lkabs", b"lkabs", self.REWRITTEN), pairs["var/mnt/" + u])
-        got = self.entry_marks(rels, origins, M.OvlCtx(pairs))
-        self.assertEqual(got, {"lkabs": "lower-unpaired",          # another lower path paired
-                               "fifo": "lower-null-unpaired",      # another value paired
+        self.assertEqual(seen, {u: {b"caf\xe9", b"h1", b"lkabs", b"fifo"}, "var/mnt/" + u: {b"lkabs"}})
+        got = self.entry_marks(rels, origins, M.OvlCtx(pairs, seen))
+        self.assertEqual(got, {"lkabs": "lower",                   # paired with another lower path: strict
+                               "fifo": "lower-null",               # seen, left unpaired: strict
+                               "lkup": "lower-unpaired",           # never seen: the copy-up race
                                name: "lower", "h1": "lower", "h3": "lower"})
         # Without a layout's pairs: as before.
-        self.assertEqual(self.entry_marks(["lkabs"], origins, M.OvlCtx(None)), {"lkabs": "lower"})
-        # A slot with none (an older dump): nothing paired.
-        older = M.ovl_layout_pairs({"boot": {"steamos": {"self": "B", "slots": [{"slot": "B"}]}}})
-        self.assertEqual(self.entry_marks(["h1"], origins, M.OvlCtx(older)), {"h1": "lower-unpaired"})
+        self.assertEqual(self.entry_marks(["lkup"], origins, M.OvlCtx(None)), {"lkup": "lower"})
+        # A slot without the seen list (an older dump), or no etc_origins:
+        # strict, never "-unpaired".
+        for slot in ({"slot": "B"}, {"slot": "B", "etc_origins": [{"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()}]},
+                     {"slot": "B", "etc_origins_seen_unpaired": [{"path": "h1", "why": "other-file"}]}):
+            older = {"boot": {"steamos": {"self": "B", "slots": [slot]}}}
+            ctx = M.OvlCtx(M.ovl_layout_pairs(older), M.ovl_layout_seen(older))
+            self.assertEqual(self.entry_marks(["lkup"], origins, ctx), {"lkup": "lower"}, slot)
+        # A seen list with an item it can't read, or a dump that saw no
+        # entry at all (a walk that found nothing): strict too.
+        for left in ([{"path_hex": "6", "why": "x"}], [{"why": "x"}], ["x"]):
+            lay = {"boot": {"steamos": {"self": "B", "slots": [{"slot": "B", "etc_origins": [], "etc_origins_seen_unpaired": left}]}}}
+            self.assertEqual(M.ovl_layout_seen(lay)[u], None, left)
+        nothing = {"boot": {"steamos": {"self": "B", "slots": [{"slot": "B", "etc_origins": [], "etc_origins_seen_unpaired": []}]}}}
+        self.assertEqual(M.ovl_layout_seen(nothing)[u], None)
         # Not SteamOS's layout, or items that aren't pairs.
         self.assertIsNone(M.ovl_layout_pairs({"boot": {}}))
         self.assertIsNone(M.ovl_layout_pairs(None))
+        self.assertIsNone(M.ovl_layout_seen(None))
         bad = {"boot": {"steamos": {"self": "A", "slots": [{"slot": "A", "etc_origins": [
             {"path": "a", "path_hex": "61", "lower": "a", "origin": "00"}, {"lower": "a", "origin": "00"},
-            {"path": "a", "lower": "a", "origin": "zz"}, {"path_hex": "6", "lower": "a", "origin": "00"}, "x"]}]}}}
+            {"path": "a", "lower": "a", "origin": "zz"}, {"path_hex": "6", "lower": "a", "origin": "00"},
+            {"path_hex": "6A", "lower": "a", "origin": "00"}, {"path_hex": "61 62", "lower": "a", "origin": "00"},
+            {"path": "a", "lower": "a", "origin": "0A"}, {"path": "a", "lower": "a", "origin": ""}, "x"]}]}}}
         self.assertEqual(M.ovl_layout_pairs(bad), {t: set() for t in M.STEAMOS_UPPER_ROOTS})
+
+    def test_entry_mark_empty_pairing_fails(self):
+        # The dump saw every entry and paired none (a pairing that
+        # regressed): each stays "lower", load leaves it, and as restored it
+        # names nothing: lower -> unknown, a FAIL, not a pass.
+        self.entry_tree()
+        u = self.UPPER
+        rels = ["lkabs", "lkup", "h1", "h3"]
+        origins = {r: self.REWRITTEN for r in rels}
+        layout = {"boot": {"steamos": {"self": "B", "slots": [{"slot": "B", "etc_origins": [],
+                                                                "etc_origins_seen_unpaired": [{"path": r, "why": "other-file"} for r in rels]}]}}}
+        got = self.entry_marks(rels, origins, M.OvlCtx(M.ovl_layout_pairs(layout), M.ovl_layout_seen(layout)))
+        self.assertEqual(got, {r: "lower" for r in rels})
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=(got["lkup"], "unknown"), rel=f"{u}/lkup")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(self.unexpected(out)[0].startswith(f"xattrs: {u}/lkup ({M.OVL_MARK}: b'lower' -> b'unknown')"), out)
+        # The same entry never seen by the dump: the race, kept and naming
+        # nothing: a pass.
+        layout["boot"]["steamos"]["slots"][0]["etc_origins_seen_unpaired"] = [{"path": "h1", "why": "other-file"}]
+        got = self.entry_marks(["lkup"], origins, M.OvlCtx(M.ovl_layout_pairs(layout), M.ovl_layout_seen(layout)))
+        self.assertEqual(got, {"lkup": "lower-unpaired"})
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=(got["lkup"], "unknown"), rel=f"{u}/lkup")
+        self.assertEqual(rc, 0, out)
 
     def test_entry_mark_one_filesystem(self):
         # An entry on another filesystem than its upper root (a mount point

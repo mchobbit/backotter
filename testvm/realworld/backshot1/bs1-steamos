@@ -237,6 +237,13 @@ def preflight(layout, root="/", live=None):
         unread = [k for k in ("efi", "rootfs", "var") if (sl.get("read") or {}).get(k) is not True]
         if unread:
             problems.append(f"bko-holt dump couldn't read slot {x}'s {', '.join(unread)}")
+        # Privileged, dump reads etc_handle and pairs the /etc upper's
+        # copied-up entries in the same mount (holt/src/steamos.rs): a
+        # handle with no etc_origins is a pairing that failed (its warning
+        # is in the dump's stderr), and load would leave every entry.
+        if "etc_handle" in sl and "etc_origins" not in sl:
+            problems.append(f"bko-holt dump read slot {x}'s /etc handle (etc_handle) but couldn't pair its /etc upper's copied-up "
+                            f"entries (no etc_origins; see its warnings): load would leave their origins naming the source's inodes")
         if sl.get("roothash"):
             problems.append(f"slot {x}'s efi has SteamOS/roothash (dm-verity), which bko-holt load doesn't restore")
         if sl.get("dirlock"):

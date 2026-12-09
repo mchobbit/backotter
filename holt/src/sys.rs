@@ -533,7 +533,7 @@ impl Sys {
     /// the lower file at their lower path below REL in the filesystem
     /// mounted at BASE, as that filesystem alone has it
     /// (`crate::ovlorigin::pair_lower`; UUID: its partition's), with the
-    /// number left unpaired.  None where the handles can't be read, as
+    /// entries left unpaired and why.  None where the handles can't be read, as
     /// `tree_handle` (unprivileged, or under a --sysroot whose BASE isn't
     /// mounted there: silently), or where the lower couldn't be opened (a
     /// warning, as the walk's errors are); a test pairs with
@@ -544,7 +544,10 @@ impl Sys {
         base: &str,
         rel: &str,
         uuid: Option<[u8; 16]>,
-    ) -> Option<(Vec<crate::ovlorigin::Paired>, usize)> {
+    ) -> Option<(
+        Vec<crate::ovlorigin::Paired>,
+        Vec<crate::ovlorigin::Unpaired>,
+    )> {
         let dir = format!("{}/{rel}", base.trim_end_matches('/'));
         let (p, n, errs) = if self.root == Path::new("/") {
             if !self.privileged {
@@ -591,7 +594,11 @@ impl Sys {
         rel: &str,
         uuid: Option<[u8; 16]>,
         dir: &str,
-    ) -> Option<(Vec<crate::ovlorigin::Paired>, usize, Vec<String>)> {
+    ) -> Option<(
+        Vec<crate::ovlorigin::Paired>,
+        Vec<crate::ovlorigin::Unpaired>,
+        Vec<String>,
+    )> {
         match crate::ovlorigin::pair_lower(entries, base, rel, uuid) {
             Ok(r) => Some(r),
             Err(e) => {

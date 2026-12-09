@@ -126,21 +126,29 @@ impl Handle {
     }
 }
 
-/// HEX's bytes (lower or upper case); None for an odd length or a
-/// non-digit.
+/// HEX's bytes, as `crate::bytes::hex` writes them (the dump's and load's
+/// form): pairs of lower-case hex digits and nothing else; None for an odd
+/// length or any other character (an upper-case digit, a sign, a space:
+/// `from_str_radix` alone would take "+f").
 pub fn unhex(h: &str) -> Option<Vec<u8>> {
-    if h.len() % 2 != 0 {
+    let b = h.as_bytes();
+    if b.len() % 2 != 0 {
         return None;
     }
-    (0..h.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    b.chunks_exact(2)
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
         .collect()
 }
 
-/// A UUID's text (with or without dashes) as its 16 bytes.
+/// A UUID's text (with or without dashes, either case: blkid and sysfs
+/// write lower case, a hand-written one may not) as its 16 bytes.
 pub fn uuid_bytes(s: &str) -> Option<[u8; 16]> {
-    let v = unhex(&s.replace('-', ""))?;
+    let v = unhex(&s.replace('-', "").to_ascii_lowercase())?;
     v.try_into().ok()
 }
 
@@ -505,6 +513,10 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
                     continue;
                 }
             };
+            // Also skips a btrfs subvolume inside the upper (its own
+            // st_dev, though the same filesystem): SteamOS's upper is on
+            // var, ext4, which has none, and bs1-manifest skips the same
+            // (ovl_entry_mark, ovl_links), so the two agree.
             if md.dev() != dev {
                 continue;
             }
@@ -625,6 +637,66 @@ impl Paired {
     }
 }
 
+/// Why dump left an upper entry with an origin unpaired (`pair`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It has no lower path (`lower_path`: an opaque directory on the way,
+    /// or a redirect the kernel refuses).
+    NoLowerPath,
+    /// Its value isn't an `ovl_fb` as the kernel writes it (`parse`).
+    NotOvlFb,
+    /// Its flags aren't a lower handle's on this CPU.
+    OtherFlags,
+    /// Its UUID is neither the lower's nor `uuid=off`'s zeros.
+    OtherUuid,
+    /// The source lower has no file at its lower path.
+    NoLowerFile,
+    /// The lower file there has another handle.
+    OtherFile,
+    /// The lower file there has its handle but is of another type.
+    OtherKind,
+    /// The lower file couldn't be looked up (an error, in the dump's
+    /// warning).
+    LookupFailed,
+}
+
+impl Why {
+    /// The reason code in `etc_origins_seen_unpaired`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NoLowerPath => "no-lower-path",
+            Self::NotOvlFb => "not-ovl-fb",
+            Self::OtherFlags => "other-flags",
+            Self::OtherUuid => "other-uuid",
+            Self::NoLowerFile => "no-lower-file",
+            Self::OtherFile => "other-file",
+            Self::OtherKind => "other-type",
+            Self::LookupFailed => "lookup-failed",
+        }
+    }
+}
+
+/// An upper entry with an origin that dump saw and didn't pair (`pair`):
+/// `slots[].etc_origins_seen_unpaired`' items.  bs1-manifest tells these
+/// (the dump saw them, so load is right to leave them) from entries the
+/// dump never saw (copied up after it read the upper).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unpaired {
+    /// The entry's path below the upper root.
+    pub path: PathBuf,
+    pub why: Why,
+}
+
+impl Unpaired {
+    /// `{"path", "why"}`; a path that isn't UTF-8 as `path_hex` instead
+    /// (`path_field`), as in `Paired::json`.
+    pub fn json(&self) -> crate::json::Value {
+        path_field(crate::json::Obj::new(), "path", &self.path)
+            .set("why", self.why.code())
+            .build()
+    }
+}
+
 /// A lower file looked up at a path (`lower_lookup`): its handle, type and
 /// (`st_dev`, `st_ino`); None: there is none.
 pub type Found = Option<(Handle, Kind, (u64, u64))>;
@@ -633,19 +705,36 @@ pub type Found = Option<(Handle, Kind, (u64, u64))>;
 /// overlayfs writes it (`ovl_encode_real_fh`: a lower handle's flags on this
 /// CPU, the lower's UUID, one of UUIDS, or `uuid=off`'s zeros), the handle
 /// of the source lower's file at the entry's lower path (LOOKUP), of the
-/// entry's own type: what load may rewrite (`decide_entry`).  With the
-/// number of entries left unpaired and the lookups' errors.  A path that
-/// isn't UTF-8 is paired too (`Paired::json` writes it in hex).
+/// entry's own type: what load may rewrite (`decide_entry`).  With every
+/// other entry, and why it was left (`Unpaired`), and the lookups' errors.
+/// A path that isn't UTF-8 is paired too (`Paired::json` writes it in hex).
 pub fn pair(
     entries: &[Entry],
     lookup: &dyn Fn(&Path) -> io::Result<Found>,
     uuids: &[[u8; 16]],
-) -> (Vec<Paired>, usize, Vec<String>) {
-    let (mut out, mut errs) = (Vec::new(), Vec::new());
+) -> (Vec<Paired>, Vec<Unpaired>, Vec<String>) {
+    let (mut out, mut left, mut errs) = (Vec::new(), Vec::new(), Vec::new());
     for e in entries {
-        let Some(lp) = &e.lower else { continue };
-        let Ok(fb) = parse(&e.origin) else { continue };
-        if fb.flags != cpu_endian() || !(fb.uuid == [0u8; 16] || uuids.contains(&fb.uuid)) {
+        let mut leave = |why| {
+            left.push(Unpaired {
+                path: e.rel.clone(),
+                why,
+            });
+        };
+        let Some(lp) = &e.lower else {
+            leave(Why::NoLowerPath);
+            continue;
+        };
+        let Ok(fb) = parse(&e.origin) else {
+            leave(Why::NotOvlFb);
+            continue;
+        };
+        if fb.flags != cpu_endian() {
+            leave(Why::OtherFlags);
+            continue;
+        }
+        if !(fb.uuid == [0u8; 16] || uuids.contains(&fb.uuid)) {
+            leave(Why::OtherUuid);
             continue;
         }
         match lookup(lp) {
@@ -654,12 +743,16 @@ pub fn pair(
                 lower: lp.clone(),
                 origin: e.origin.clone(),
             }),
-            Ok(_) => {}
-            Err(err) => errs.push(format!("{}: {err}", lp.display())),
+            Ok(Some((h, _, _))) if h == fb.handle => leave(Why::OtherKind),
+            Ok(Some(_)) => leave(Why::OtherFile),
+            Ok(None) => leave(Why::NoLowerFile),
+            Err(err) => {
+                errs.push(format!("{}: {err}", lp.display()));
+                leave(Why::LookupFailed);
+            }
         }
     }
-    let unpaired = entries.len() - out.len();
-    (out, unpaired, errs)
+    (out, left, errs)
 }
 
 /// load's decision on an upper entry E that dump paired (REC), FOUND being
@@ -1805,7 +1898,7 @@ pub fn read_upper(upper: &Path) -> io::Result<(Vec<Entry>, Vec<String>)> {
 /// REL (relative) in the filesystem mounted at BASE, read beneath anything
 /// mounted over it (`open_lower`), whose filesystem's UUID is its `s_uuid`
 /// or UUID (the partition's, which a btrfs mounted with a temporary fsid
-/// doesn't have as `s_uuid`).  With the number left unpaired, and the
+/// doesn't have as `s_uuid`).  With the entries left unpaired (`pair`), and the
 /// lookups' errors.  Needs `CAP_SYS_ADMIN` (`open_tree`).
 ///
 /// # Errors
@@ -1816,7 +1909,7 @@ pub fn pair_lower(
     base: &Path,
     rel: &str,
     uuid: Option<[u8; 16]>,
-) -> io::Result<(Vec<Paired>, usize, Vec<String>)> {
+) -> io::Result<(Vec<Paired>, Vec<Unpaired>, Vec<String>)> {
     let lfd = open_lower(&base.join(rel))?;
     let uuids: Vec<[u8; 16]> = fs_uuid_fd(&lfd).ok().into_iter().chain(uuid).collect();
     Ok(pair(entries, &|lp| lower_lookup(&lfd, lp), &uuids))
@@ -1948,7 +2041,7 @@ pub fn pair_lower(
     _base: &Path,
     _rel: &str,
     _uuid: Option<[u8; 16]>,
-) -> io::Result<(Vec<Paired>, usize, Vec<String>)> {
+) -> io::Result<(Vec<Paired>, Vec<Unpaired>, Vec<String>)> {
     Err(io::Error::other("overlayfs is Linux's"))
 }
 #[cfg(not(target_os = "linux"))]
@@ -2054,6 +2147,22 @@ mod tests {
             Some(FSID_A)
         );
         assert_eq!(uuid_bytes("651004c4"), None);
+        assert_eq!(uuid_bytes(&FSID_A.to_ascii_uppercase()), uuid_bytes(FSID_A));
+    }
+
+    /// unhex takes `crate::bytes::hex`'s form only: lower-case pairs.
+    #[test]
+    fn unhex_is_strict() {
+        assert_eq!(unhex(""), Some(vec![]));
+        assert_eq!(unhex("00ff7a"), Some(vec![0, 0xff, 0x7a]));
+        assert_eq!(unhex(&hex(&[0xde, 0xad, 1])), Some(vec![0xde, 0xad, 1]));
+        for bad in [
+            "0", "+f", "-1", " f", "f ", "FF", "0A", "zz", "0x", "\u{e9}",
+        ] {
+            assert_eq!(unhex(bad), None, "{bad}");
+        }
+        assert_eq!(Handle::parse_text("77:+f"), None);
+        assert_eq!(Handle::parse_text("77:AB"), None);
     }
 
     fn facts<'a>(
@@ -2419,8 +2528,33 @@ mod tests {
             ]
         );
         assert_eq!(ps[0].origin, b);
-        assert_eq!(n, es.len() - 3);
+        // Every other entry is named, with why (the dump's
+        // etc_origins_seen_unpaired).
+        let left: Vec<(&str, &str)> = n
+            .iter()
+            .map(|u| (u.path.to_str().unwrap(), u.why.code()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("dir", "other-type"),
+                ("renamed", "other-file"),
+                ("gone", "no-lower-file"),
+                ("opaque/x", "no-lower-path"),
+                ("upper", "other-flags"),
+                ("junk", "not-ovl-fb"),
+                ("err", "lookup-failed"),
+            ]
+        );
+        assert_eq!(n.len() + ps.len(), es.len());
         assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(
+            n[0].json().compact(),
+            r#"{"path":"dir","why":"other-type"}"#
+        );
+        // Another filesystem's UUID: named too.
+        let (_, n, _) = pair(&es[..1], &look, &[[0x11; 16]]);
+        assert_eq!(n[0].why, Why::OtherUuid);
         // Another filesystem's UUID: not paired; the partition's: paired.
         let (ps, ..) = pair(&es[..1], &look, &[[0x11; 16]]);
         assert!(ps.is_empty());
@@ -2698,11 +2832,17 @@ mod tests {
         };
         let src = h("0701000000000000050000000000000009000000");
         let (ps, n, _) = pair(
-            &[e],
+            std::slice::from_ref(&e),
             &|_| Ok(Some((src.clone(), Kind::File, (2, 1)))),
             &[uuid_bytes(FSID_A).unwrap()],
         );
-        assert_eq!((ps, n), (vec![rec], 0));
+        assert_eq!((ps, n), (vec![rec], vec![]));
+        // One left unpaired goes as path_hex too.
+        let (_, n, _) = pair(&[e], &|_| Ok(None), &[uuid_bytes(FSID_A).unwrap()]);
+        assert_eq!(
+            n[0].json().compact(),
+            r#"{"path_hex":"642f636166e9","why":"no-lower-file"}"#
+        );
         for bad in [
             format!(r#"{{"path":"a","path_hex":"61","lower":"a","origin":"{SRC_A}"}}"#),
             format!(r#"{{"lower":"a","origin":"{SRC_A}"}}"#),
@@ -3340,7 +3480,25 @@ mod tests {
             .iter()
             .map(|p| (lossy(&p.path), lossy(&p.lower)))
             .collect();
-        eprintln!("paired: {paired:?}; {unpaired} unpaired");
+        let left: Vec<(String, &str)> = unpaired
+            .iter()
+            .map(|u| (lossy(&u.path), u.why.code()))
+            .collect();
+        eprintln!("paired: {paired:?}; unpaired: {left:?}");
+        // Each entry is paired or named as seen and left, never both
+        // (bs1-manifest's etc_origins_seen_unpaired).
+        assert_eq!(pairs.len() + unpaired.len(), entries.len());
+        for e in &entries {
+            let (is_paired, is_left) = (
+                pairs.iter().any(|x| x.path == e.rel),
+                unpaired.iter().any(|x| x.path == e.rel),
+            );
+            assert!(
+                is_paired != is_left,
+                "{}: paired {is_paired}, seen unpaired {is_left}",
+                e.rel.display()
+            );
+        }
         let non_utf8 = {
             use std::os::unix::ffi::OsStrExt;
             PathBuf::from(OsStr::from_bytes(NON_UTF8))
@@ -3379,6 +3537,16 @@ mod tests {
         for p in ["af2", "gone", "hl3"] {
             assert!(entries.iter().any(|e| e.rel == Path::new(p)), "{p}");
             assert!(!paired.iter().any(|(x, _)| *x == p), "{p}");
+        }
+        for want in [
+            ("af2", "no-lower-file"),
+            ("gone", "no-lower-file"),
+            ("hl3", "no-lower-file"),
+        ] {
+            assert!(
+                left.contains(&(want.0.to_string(), want.1)),
+                "{want:?} not in {left:?}"
+            );
         }
         let source_reads = {
             m.mount(

@@ -166,3 +166,30 @@ fn a_typed_machine_folder_is_its_repository() {
     assert_eq!(loc.url, format!("sftp://nas.local/srv/backotter/machines/{ID}/repo"));
     assert_eq!(loc.host.as_deref(), Some("nas.local"));
 }
+
+#[test]
+fn the_scans_mounts_but_the_chosen_ones_are_released_and_looked_for_again() {
+    let mut t = scanning(scan_doc());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let repo = format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo");
+    t.app.release_stores();
+    let r = ran(&t);
+    assert!(r.iter().any(|l| l.ends_with(&format!("bko-store release --keep {repo}"))), "{r:?}");
+    assert!(t.app.found.is_none(), "looked for again if Type a location comes back");
+    assert_eq!(t.app.rescan_pick.as_deref(), Some(repo.as_str()));
+    // Looked for again: the row chosen is chosen again.
+    t.app.found_pick = None;
+    let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
+    t.app.step = Step::Location;
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(t.app.found_pick, Some(0));
+    assert_eq!(ran(&t).iter().filter(|l| l.ends_with("bko-store scan --json")).count(), 2);
+    // A typed address: nothing kept.  A session that didn't look: nothing run.
+    t.app.location = repo::place("sftp://nas.local/srv/backotter/machines/x/repo");
+    t.app.release_stores();
+    assert!(ran(&t).last().is_some_and(|l| l.ends_with("bko-store release")), "{:?}", ran(&t));
+    let n = ran(&t).len();
+    t.app.release_stores();
+    assert_eq!(ran(&t).len(), n);
+}

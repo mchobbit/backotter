@@ -5,8 +5,10 @@
 //! journal or log replayed, the stick's own partition 4 included, and lists
 //! each `backotter/` store's machines, from what they say without a
 //! password: README.txt's "Machine:" line and backups.txt's lines.  A
-//! filesystem that holds a store stays mounted (read-only) for the restore;
-//! the others are unmounted again.  An old stick's folder that
+//! filesystem that holds a store stays mounted (read-only) until the disks
+//! are planned (`bko-store release`, App::release_stores): then only the
+//! chosen repository's stays, for the restore; the others are unmounted at
+//! once.  An old stick's folder that
 //! bko-stick-backup hasn't moved yet (`backups/machines/ID`) is listed but
 //! can't be chosen here: its snapshots carry no layout of their own and are
 //! of `/mnt/bko-src`, which bko-rescue doesn't restore from; its next
@@ -71,6 +73,19 @@ pub fn cmd(prog: &Path) -> Cmd {
     let mut c = Cmd::new(prog, vec!["scan".into(), "--json".into()]);
     c.stdout_max = super::DOC_MAX;
     c.timeout_ms = SCAN_MS;
+    c
+}
+
+/// `bko-store release [--keep PATH]`: the scan's mounts unmounted, but
+/// the one PATH (the chosen repository, a local path) is in.
+pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
+    let mut args: Vec<std::ffi::OsString> = vec!["release".into()];
+    if let Some(k) = keep {
+        args.push("--keep".into());
+        args.push(k.into());
+    }
+    let mut c = Cmd::new(prog, args);
+    c.timeout_ms = 60_000;
     c
 }
 
@@ -143,7 +158,9 @@ pub fn machine_repo(url: &str) -> String {
     let mut parts = t.rsplitn(3, '/');
     let (id, machines, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let id_ok = !id.is_empty() && id.len() <= 64 && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if machines == "machines" && rest.ends_with("backotter") && id_ok {
+    // `backotter` as the whole last folder of REST, not `xbackotter`.
+    let store_ok = rest.rsplit('/').next() == Some("backotter");
+    if machines == "machines" && store_ok && id_ok {
         return format!("{t}/repo");
     }
     url.to_string()
@@ -200,5 +217,7 @@ mod tests {
         assert_eq!(machine_repo("/mnt/x/backotter/machines/a/repo"), "/mnt/x/backotter/machines/a/repo");
         assert_eq!(machine_repo("/mnt/x/backotter/machines/.a.moving"), "/mnt/x/backotter/machines/.a.moving");
         assert_eq!(machine_repo("/mnt/x/other/machines/a"), "/mnt/x/other/machines/a");
+        assert_eq!(machine_repo("/mnt/x/xbackotter/machines/a"), "/mnt/x/xbackotter/machines/a");
+        assert_eq!(machine_repo("/backotter/machines/a"), "/backotter/machines/a/repo");
     }
 }

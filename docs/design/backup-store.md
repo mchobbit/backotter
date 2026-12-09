@@ -22,12 +22,24 @@ As built, beside the spec:
 - The scan (bko-rescue, Type a location): `bko-store scan --json` mounts each
   filesystem read-only with no log replayed, lists `backotter/` stores (and
   an old stick's `backups/machines/`), and leaves mounted only those that
-  hold one.  bko-rescue lists the machines first; a choice opens its
-  `repo/` like a typed folder.  An old stick's folder is listed but can't
-  be chosen (its snapshots are of `/mnt/bko-src`, with no layout of their
-  own): its next backup moves it, and bko-stick-restore still reads it.
-  A typed `.../backotter/machines/<id>` is taken as its `repo/` (open
-  question 3).
+  hold one (a btrfs on several devices once).  Before the disks are
+  planned, and at the session's end, bko-rescue has `bko-store release`
+  unmount them all but the chosen repository's, so a store on a target
+  disk doesn't make its partition in use; the list is looked for again if
+  Type a location comes back.  bko-rescue lists the machines first; a
+  choice opens its `repo/` like a typed folder.  An old stick's folder is
+  listed but can't be chosen (its snapshots are of `/mnt/bko-src`, with no
+  layout of their own): its next backup moves it, and bko-stick-restore
+  still reads it.  A typed `.../backotter/machines/<id>` is taken as its
+  `repo/` (open question 3).
+- Not yet the user's (review of 2026-12-09): an old stick's folder that
+  bko-rescue lists but won't open differs from open question 2's approved
+  answer (bko-rescue reads the old layout read-only until the image round
+  after next); and the found list (two screens, a row per machine, no row
+  chosen first, Which machine? skipped) differs from rescue-screens.md's
+  approved "Type a location" (one dialog, a row per disk, the first row
+  chosen, Which machine? after the password).  Both wait for the user's
+  answer; rescue-screens.md stays as approved until then.
 
 ## Decision
 

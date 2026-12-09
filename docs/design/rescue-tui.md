@@ -1585,7 +1585,14 @@ holt_schema.py over the scenarios.  No holt change.
   backups >` back); a choice opens its `repo/` as a typed folder, its
   hostname taken so Which machine? is skipped.  No helper, nothing found,
   or an answer it can't read: the field alone, as before.  An old stick's
-  folder is listed and can't be chosen.  Linux only.
+  folder is listed and can't be chosen.  Linux only.  Its mounts
+  (read-only, under /run/bko-store) are released by `bko-store release
+  --keep REPO` when Disks is reached and at the session's end, but the
+  chosen repository's (App::release_stores); the list is looked for again
+  if Type a location comes back, its row chosen again (review of
+  2026-12-09).  The two-stick box opens "This system can't be sure it is
+  running from the stick ...", not "Another BackOtter stick is plugged
+  in": two of bko-holt's reasons involve no second stick now.
 - **Built since (2026-12-09, ro-boot.md "Two sticks"):** `bko-holt stick`'s
   two-stick guard on Linux.  Its `two_sticks` shows the Two BackOtter
   sticks box with bko-holt's reason (`strings::two_sticks_linux`), Retry

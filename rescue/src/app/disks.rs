@@ -330,6 +330,9 @@ impl App {
     // ---- The overview ----
 
     pub(crate) fn disks(&mut self, ui: &mut dyn Ui) -> Go {
+        // The stores the scan mounted, but the chosen one's, unmounted
+        // first: one on a target disk would make its partition in use.
+        self.release_stores();
         match self.layout_file(ui) {
             Ok(_) => {}
             Err(super::layout::LayoutErr::None(n)) => return self.no_layout(ui, &n),

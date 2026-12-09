@@ -231,6 +231,9 @@ pub struct App {
     pub(crate) found: Option<Vec<scan::Found>>,
     /// The row of `found` chosen, while its repository is the target.
     pub(crate) found_pick: Option<usize>,
+    /// The repository of the row chosen when the stores were released
+    /// (`release_stores`): chosen again in the list looked for anew.
+    pub(crate) rescan_pick: Option<String>,
     /// Type a location shows its field, not the list found (Type an
     /// address was pressed).
     pub(crate) typing: bool,
@@ -358,6 +361,7 @@ impl App {
             typed_bad: false,
             found: None,
             found_pick: None,
+            rescan_pick: None,
             typing: false,
             location: None,
             host: None,
@@ -802,8 +806,30 @@ impl App {
             Ok(x) => x,
             Err(g) => return Some(g),
         };
-        self.found = Some(document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default());
+        let found = document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default();
+        if let Some(r) = self.rescan_pick.take() {
+            self.found_pick = found.iter().position(|f| f.repo == r);
+        }
+        self.found = Some(found);
         None
+    }
+
+    /// The filesystems the scan left mounted (read-only, under
+    /// /run/bko-store) unmounted, but the one the chosen repository is in
+    /// (`bko-store release --keep`): before the disks are planned, so no
+    /// target's partition is in use for it, and at the session's end.  The
+    /// list is looked for again if Type a location comes back.  Nothing
+    /// when this session didn't look.
+    pub(crate) fn release_stores(&mut self) {
+        let Some(found) = &self.found else { return };
+        let Some(prog) = self.sys.which(scan::PROGRAM) else { return };
+        let picked = self.found_pick.and_then(|i| found.get(i)).map(|f| f.repo.clone());
+        let keep = self.location.as_ref().filter(|p| p.host.is_none() && p.url.starts_with('/')).map(|p| p.url.clone());
+        // What it couldn't unmount stays as it was: a target's partition
+        // then says it is in use, as it would for any other mount.
+        let _ = wait(self.sys.start(scan::release_cmd(&prog, keep.as_deref())), &mut *self.sys);
+        self.found = None;
+        self.rescan_pick = picked;
     }
 
     /// The list of what was found: a choice is its repository, as if
@@ -2043,7 +2069,10 @@ pub fn run(p: &Profile, f: &Facts, opts: Opts) -> i32 {
             Exit::Quit => unreachable!("handled above"),
         }
     }
-    // The session's files are wiped here, before a signal ends it.
+    // The scan's mounts but the chosen repository's (a restore left
+    // running reads it), then the session's files, wiped here, before a
+    // signal ends it.
+    app.release_stores();
     drop(app);
     crate::term::tty::keep_signals_caught(false);
     ffi::default(SIGS);

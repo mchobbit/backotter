@@ -26,18 +26,23 @@ installed over the last from the stick, which `to-stick` boots, by
 freebsd-bootstrap.sh, whose deletion of the last install's FreeBSD entry
 then meets real NVRAM):
 
-  source    adopt; the tool root for the stick (bash and python3 by `pkg
-            --rootdir`, built on the installed system the first time, D5)
-            and stage; preflight; with the stand-in plugged in (QEMU's
-            monitor, hot), adopt, stage, preflight, phase1, unlock, list,
-            to-stick and cycle are each refused naming it, and nothing
-            changes (NVRAM, runs/); phase1
+  source    adopt; the tool root for the stick (D5): `backshot1 tools`,
+            which builds it on the installed system the first time
+            (bs1-tools: pkg --rootdir's bash and python3, trimmed to what
+            they load; --tool-root sends one built before) and finds it
+            current after; stage, whose own `bs1-tools ensure` finds it
+            current; preflight; with the stand-in plugged in (QEMU's
+            monitor, hot), adopt, stage, tools, preflight, phase1, unlock,
+            list, to-stick and cycle are each refused naming it, and
+            nothing changes (NVRAM, runs/); phase1
   round 1   to-stick: BootNext honoured once (BootCurrent "BKO rescue", no
-            BootNext, BootOrder as before); on the stick, plan, phase2 and
-            list refused with the stand-in; a wrong --erase-serial refused;
-            plan changes nothing on the NVMe; phase2; reboot; wait-host: the
-            restored ESP's entry booted, BootOrder as before, no BootNext;
-            verify refused with the stand-in, then verify PASS
+            BootNext, BootOrder as before); on the stick, a tool root with
+            a file moved aside stops list, naming bs1-tools-check; plan,
+            phase2 and list refused with the stand-in; a wrong
+            --erase-serial refused; plan changes nothing on the NVMe;
+            phase2; reboot; wait-host: the restored ESP's entry booted,
+            BootOrder as before, no BootNext; verify refused with the
+            stand-in, then verify PASS
   rounds    2..N: `cycle RUN N-1` (zfs-geli: the same steps one by one, as
             cycle refuses an attended run, which is checked); after each,
             BootOrder as after round 1 and no more boot entries
@@ -89,21 +94,6 @@ ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 ENTRY = re.compile(r"^([+ ]?)Boot([0-9A-Fa-f]{4})([* ]) (.*)$")
 # The stick's DRIVE and tool root, as the driver's run_on_drive has them.
 TOOLS = f"t={B}/freebsd/tools/usr/local; export LD_LIBRARY_PATH=$t/lib"
-# The tool root (D5): pkg's bash and python3 under a root of their own, on
-# the installed system, which has the network; gcc13 left out (F5: not
-# needed, 575 MB).  The tar goes to stdout.
-TOOL_ROOT_BUILD = r'''set -e
-r=/var/tmp/bs1-tools
-rm -rf $r
-mkdir -p $r/usr/share $r/etc
-cp -R /usr/share/keys $r/usr/share/
-cp -R /etc/pkg $r/etc/
-if ! env ASSUME_ALWAYS_YES=yes pkg --rootdir $r install -y -r FreeBSD-ports bash python3 >/var/tmp/bs1-tools.log 2>&1; then
-    tail -n 20 /var/tmp/bs1-tools.log >&2; exit 1
-fi
-cd $r
-tar -cf - --exclude usr/local/lib/gcc13 usr/local/bin/bash usr/local/bin/python3* usr/local/lib
-rm -rf $r'''
 # The disk whose ident is %s (diskinfo -v, which needs root: %s is mdo or
 # nothing), as freebsd-bootstrap-qemu.sh's print_disk: its first 8 MiB, its
 # last 1 MiB and its partition table, hashed.
@@ -470,41 +460,48 @@ class Rehearsal:
         check(n == want, f"{layout}: {n} GELI prompt(s) at the new install's boot (want {want})")
         return True
 
-    def tool_root(self):
-        """WORK_DIR/stage-tools: bko-holt, rustic-bko and freebsd/tools, the
-        tool root the stick runs bs1-restore with (D5)."""
+    def tool_root(self, first):
+        """WORK_DIR/stage-tools for stage (bko-holt, rustic-bko), and the
+        stick's tool root on the lane drive by `backshot1 tools` (D5,
+        bs1-tools): built on the installed system, or sent from --tool-root,
+        the first time; after that the drive's is current."""
         st = os.path.join(self.w, "stage-tools")
-        tr = os.path.join(st, "freebsd", "tools")
-        if not os.path.isfile(os.path.join(tr, "usr/local/bin/bash")):
-            shutil.rmtree(st, ignore_errors=True)
-        os.makedirs(tr, exist_ok=True)
+        shutil.rmtree(os.path.join(st, "freebsd"), ignore_errors=True)   # an F7 run's ad hoc root
+        os.makedirs(st, exist_ok=True)
         for b in ("bko-holt", "rustic-bko"):
             shutil.copy2(os.path.join(self.w, "tools", b), os.path.join(st, b))
-        if os.path.isfile(os.path.join(tr, "usr/local/bin/bash")):
-            return True
-        if self.a.tool_root:
-            subprocess.run(["cp", "-a", f"{self.a.tool_root}/.", tr], check=True)
-            return check(os.path.isfile(os.path.join(tr, "usr/local/bin/bash")), f"the tool root, from {self.a.tool_root}")
+        args = ("tools", "--from", os.path.abspath(self.a.tool_root)) if first and self.a.tool_root else ("tools",)
         t0 = time.monotonic()
-        rc, data = self.on("root", TOOL_ROOT_BUILD, 2400, binary=True)
-        if rc == 0:
-            r = subprocess.run(["tar", "-xf", "-", "-C", tr], input=data, capture_output=True)
-            rc = r.returncode
-        size = subprocess.run(["du", "-sm", tr], capture_output=True, text=True).stdout.split()[:1]
-        return check(rc == 0 and os.path.isfile(os.path.join(tr, "usr/local/bin/bash")),
-                     f"the tool root: pkg --rootdir's bash and python3, without gcc13, {size[0] if size else '?'} MB, "
-                     f"{int(time.monotonic() - t0)} s (exit {rc})")
+        rc, out = self.drv(*args, timeout=2400)
+        mb = re.findall(r"^TOOLS_MB=([0-9]+)$", out, re.M)
+        built = re.search(r"^bs1-tools: building the tool root", out, re.M) is not None
+        kept = re.findall(r"^bs1-tools: ([0-9]+ MB kept of [0-9]+ MB.*)$", out, re.M)
+        if not check(rc == 0 and bool(mb), f"backshot1 {' '.join(args[:2])}: the tool root, {mb[-1] if mb else '?'} MB, "
+                                           f"{'built' if built else 'current'}, {int(time.monotonic() - t0)} s"
+                                           + (f" ({kept[-1][:160]})" if kept else "")):
+            return False
+        if not first:
+            check(not built, "the drive's tool root, built for an earlier layout, is current (not built again)")
+        keep = os.path.join(self.w, "tool-root")
+        if built and not os.path.exists(keep):
+            # A copy, for a later run's --tool-root.
+            rc, data = self.on("root", f"tar -cf - -C {B}/freebsd/tools .", 600, binary=True)
+            if rc == 0:
+                os.makedirs(keep)
+                subprocess.run(["tar", "-xf", "-", "-C", keep], input=data, capture_output=True)
+        return True
 
-    def source(self, layout):
+    def source(self, layout, first):
         """adopt, the tool root, stage, preflight, the stand-in's refusals,
         phase1.  The run's name, or None."""
         rc, out = self.drv("adopt", timeout=2400)
         if not check(rc == 0, f"{layout}: adopt"):
             return None
-        if not self.tool_root():
+        if not self.tool_root(first):
             return None
         rc, out = self.drv("stage", os.path.join(self.w, "stage-tools"), timeout=1200)
-        if not check(rc == 0 and "bko-holt" in out, f"{layout}: stage"):
+        if not check(rc == 0 and "bko-holt" in out and "is current" in out,
+                     f"{layout}: stage, and its bs1-tools ensure finds the tool root current"):
             return None
         rc, out = self.drv("preflight", timeout=1800)
         unlock = re.findall(r"^UNLOCK=(\S+)", out, re.M)
@@ -516,7 +513,7 @@ class Rehearsal:
         nv0 = self.nv("root")
         _, runs0 = self.on("root", f"ls {B}/runs", 60)
         if self.standin("root", True):
-            for what, args in (("adopt", ("adopt",)), ("stage", ("stage", os.path.join(self.w, "stage-tools"))),
+            for what, args in (("adopt", ("adopt",)), ("stage", ("stage", os.path.join(self.w, "stage-tools"))), ("tools", ("tools",)),
                                ("preflight", ("preflight",)), ("phase1", ("phase1",)), ("unlock", ("unlock",)),
                                ("list", ("list",)), ("to-stick", ("to-stick",)),
                                ("cycle", ("cycle", "freebsd", "1", "--erase-serial", SERIAL))):
@@ -605,6 +602,16 @@ class Rehearsal:
             rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; $t/bin/python3 -c \"import json, ctypes, subprocess, sys; print(sys.prefix)\"'", 120)
             check(rc == 0 and f"{B}/freebsd/tools/usr/local" in out,
                   f"{layout} round {i}: the relocated python3 finds its standard library ({out.strip()[-80:]})")
+            # A tool root cut short: every step on the stick stops, naming
+            # bs1-tools-check and `backshot1 tools`, and goes on once whole.
+            j = f"{B}/freebsd/tools/usr/local/lib/python3.*/json/__init__.py"
+            rc0, _ = self.on("backotter", f"mdo sh -c 'for f in {j}; do mv $f $f.aside; done'", 60)
+            rc, out = self.drv("list")
+            check(rc0 == 0 and rc != 0 and "bs1-tools-check" in out and "incomplete" in out and "backshot1 tools" in out,
+                  f"{layout} round {i}: a tool root missing a file stops list on the stick, naming it")
+            rc0, _ = self.on("backotter", f"mdo sh -c 'for f in {j}.aside; do mv $f ${{f%.aside}}; done'", 60)
+            rc, out = self.drv("list")
+            check(rc0 == 0 and rc == 0 and run in out, f"{layout} round {i}: list on the stick again, the file back")
             rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; exec $t/bin/bash {B}/bs1-restore --erase-serial WRONGSERIAL01 {run}'", 300)
             check(rc != 0 and "--erase-serial isn't this machine's internal disk" in out, f"{layout} round {i}: a wrong --erase-serial is refused")
             rc, out = self.drv("plan", run, timeout=1800)
@@ -657,7 +664,7 @@ class Rehearsal:
                 return False
             if not self.bootstrap_from_stick(layout):
                 return False
-        run = self.source(layout)
+        run = self.source(layout, first)
         if run is None:
             return False
         if geli:
@@ -760,7 +767,8 @@ def main():
     ap.add_argument("--layouts", default="all", help="zfs, ufs, zfs-geli, a comma list, or all (zfs,ufs,zfs-geli)")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--port", type=int, default=22890)
-    ap.add_argument("--tool-root", help="a built tool root (an earlier run's WORK_DIR/stage-tools/freebsd/tools), not built anew")
+    ap.add_argument("--tool-root", help="a tool root built before (an earlier run's WORK_DIR/tool-root), sent by `backshot1 tools --from`, "
+                    "which trims and checks it as it would pkg's, not built anew")
     ap.add_argument("--no-bootstrap", action="store_true", help="WORK_DIR holds freebsd-bootstrap-qemu.sh's output for the first layout")
     a = ap.parse_args()
     a.layouts = list(LAYOUTS) if a.layouts == "all" else a.layouts.split(",")

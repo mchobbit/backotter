@@ -744,6 +744,63 @@ Two fixes it needed:
   var/spool/lock/clean_var and a tmp/sh-np.* of sh's. Nothing outside the
   lists.
 
+**D5's tool root, repo-owned, 2026-12-09 (before F8).** F7 built it ad hoc
+in bs1-qemu-bsd.py, and nothing would have built it for the A100's drive.
+Now `backshot1 tools [--rebuild | --from DIR]` (FreeBSD lane, on the
+installed system) puts the controller's `bs1-tools` and `bs1-tools-check`
+on the drive and runs `bs1-tools ensure` there, which builds
+`backshot1/freebsd/tools` unless it is whole, of this system's `pkg config
+ABI` and runs; FreeBSD's `stage` runs the same ensure at its end, so F8's
+`stage` makes it and a separate `tools` is only for `--rebuild`/`--from`.
+A subcommand rather than a step hidden in stage alone because it needs the
+network and two minutes, and a root from elsewhere (`--from`) must go
+through the same trim, check and swap; the stick's own steps can't build
+it (no pkg, no network). What it does:
+
+- `pkg --rootdir` in /var/tmp: bash and python3 from FreeBSD-ports
+  (`BS1_TOOLS_REPO`), then `pyXY-sqlite3`, which FreeBSD packages apart
+  (bs1-adopt says the same; bs1-manifest imports it). Its module is a link
+  from lib-dynload into site-packages.
+- Trim by rule, not package name (`Planner`): bash, python3 and python's
+  library, without test, idlelib, tkinter, turtledemo, ensurepip, lib2to3,
+  config-*, site-packages, the -O pycs and lib-dynload's test modules;
+  then the closure of DT_NEEDED (read from the ELF files, not `ldd`, whose
+  answer the installed system's /usr/local would colour), resolved as the
+  stick's loader does: the root's usr/local/lib (LD_LIBRARY_PATH), then
+  /lib and /usr/lib; an absolute RUNPATH is ignored (the stick has no
+  /usr/local). A module whose library is nowhere (_tkinter) is dropped;
+  base libraries are listed, not copied.
+- The manifest `BS1-TOOLS` (format 1, abi, pkgs, `base PATH`, `f SIZE
+  PATH`, `l TARGET PATH`, `end N`) written last, `bs1-tools-check` run on
+  it, then bash and python3 run in a chroot of base alone (read-only
+  nullfs /lib, /libexec, /usr/lib, devfs, the new root) importing what the
+  staged scripts import (test_bs1_tools.py holds the list to them), then
+  installed by rename (`tools.new-PID` beside it, the old one renamed away
+  and removed).
+- `bs1-tools-check` (POSIX sh, as the stick has no bash) refuses a root
+  with no or a cut-short manifest, another format, a listed file missing or
+  of another size, a link changed, or a base library this system lacks; its
+  message names `backshot1 tools`. The driver runs it before the stick's
+  bash in every on-stick step, and on the installed system before
+  `to-stick` (the stick can't mend it); bs1-common-freebsd runs it on the
+  stick too. `stage` no longer copies `TOOLS_DIR/freebsd/tools`.
+
+Rehearsed on Cinqcent (pick-host's choice), `bs1-qemu-bsd.py --layouts zfs
+--rounds 1` under `cmp-run.sh --reserve 14 6`, the 20261207 `--test`
+image, bko-holt 590a15e, rustic-bko rel16: the root came out at **35 MB**
+(of 1002 MB that pkg installed: gcc12 and its libexec, binutils'
+x86_64-portbld-freebsd15.1, pkg's repos and cache, python's tests),
+bash 5.3.20, Python 3.12.16, 14 base libraries, 179 s; the next `stage`
+found it current. The chroot caught two misses before the stick could:
+no `_sqlite3` (hence pyXY-sqlite3), then libsqlite3 left out because the
+module is a link (the closure now follows it).
+The run that passed (its install from the first run's bootstrap, 30
+checks, by `--no-bootstrap`): PASS, 48 checks, 0 FAIL; on the stick, a
+root with one file moved aside stopped `list` naming bs1-tools-check and
+`backshot1 tools`, and `list` ran again with it back; phase 2 and verify
+PASS with the new root. `--from` is unit-tested only. For F8: `stage`
+(or `backshot1 tools`) after adopt, on the A100's installed system.
+
 F1 and F4 are independent and can run side by side; F2 needs F1; F5 needs
 F4; F6 needs F1 and F5; F7 needs F6; F3 needs F6; F8 needs F2, F3 and F7.
 Nothing writes to the A100's disks, NVRAM or a real USB drive before F3,

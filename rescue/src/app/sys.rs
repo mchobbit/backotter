@@ -1026,12 +1026,14 @@ mod tests {
         let base = scratch("load");
         let mut sys = RealSys::new(base.clone(), base.clone());
         // Its session id (/proc/self/stat's field 6) is its own pid.  No
-        // /proc on macOS (development only), whose ps gives no session id:
-        // its process group there, which setsid made its own too.
-        let script = if cfg!(target_os = "linux") {
-            "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        // /proc on macOS (development only), whose ps gives no session id
+        // (sess= is 0): its process group there, and ps's "s" (session
+        // leader) flag, which setpgid alone would not give.
+        let macos = cfg!(target_os = "macos");
+        let script = if macos {
+            "set -- $(ps -o pgid=,stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
         } else {
-            "set -- $(ps -o pgid= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+            "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
         };
         let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
         let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
@@ -1050,6 +1052,7 @@ mod tests {
         let line = String::from_utf8_lossy(&buf).to_string();
         let v = crate::json::parse(line.trim()).unwrap();
         assert_eq!(v.get_u64("sid"), v.get_u64("pid"), "{line}");
+        assert!(!macos || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
         assert_eq!(j.stderr(), b"oops\n");
         assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");

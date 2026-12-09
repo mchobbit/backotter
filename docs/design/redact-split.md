@@ -76,7 +76,7 @@ Steps 2-8 each move code verbatim, adding only `use` lines and `pub(super)`. A r
 ## Risks and rules
 
 - **Other sessions:** the holt re-land and the RustAudit1 holt half may touch `redact.rs`. Do this in one short window when nobody else is editing `holt/src/redact*`, and rebase any open holt work onto it afterwards. `git blame -C -C` follows the moved lines.
-- **Toolchain:** Rust 1.85 or newer, edition 2024, no new dependencies. It builds on the farm only, since there is no Rust on the Mac.
+- **Toolchain:** Rust 1.85 or newer, edition 2024, no new dependencies. It builds on the farm.
 - **Behaviour:** nothing changes, so no BackShot2, HoltTest or image round is needed. If a step needs more than moves, `use` lines and `pub(super)`, it stops and the change gets its own commit.
 - **Rollout:** no promotion is needed, because binaries built from it are identical in behaviour. It rides the next normal bko-holt round.
 

@@ -34,11 +34,16 @@ pub const HEADER_MAX: u64 = 256 << 20;
 /// dump's options for them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
-    /// --keep-luks-header DEV: devices (kernel names, or /dev paths).
+    /// --keep-luks-header DEV: devices (kernel names, or /dev paths), or
+    /// `ALL` (every LUKS2 container in the dump; a stick backup's,
+    /// docs/design/stick-stacks.md D4).
     pub keep: Vec<String>,
     /// --luks-header-dir DIR.
     pub dir: Option<String>,
 }
+
+/// `--keep-luks-header all`: every LUKS2 container's header.
+pub const ALL: &str = "all";
 
 /// A header file's name: by the LUKS UUID, else by the device.
 pub fn file_name(uuid: Option<&str>, dev: &str) -> String {
@@ -156,13 +161,27 @@ fn resolve_luks_arg<'a>(
         .map(|(name, _, _, _)| name.as_str())
 }
 
+/// `--keep-luks-header all`: each LUKS2 container of ALL joins NAMES.
+/// (LUKS1 has no kept header in load: it makes a new one with the dumped
+/// UUID, which needs no word here.)
+fn every_luks2(all: &[(String, String, Vec<String>, Value)], names: &mut Vec<String>) {
+    for (n, _, _, c) in all {
+        if c.get("version").and_then(Value::as_str) == Some("2") && !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+}
+
 /// Saves the headers of WANT (device names; and those --keep-luks-header
 /// names) as files, and returns `storage.luks_headers`.  SECTIONS are the
 /// dump's disks, md and dm devices.
 pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options) -> Vec<Value> {
     let all = luks_devices(sections);
     let mut names: Vec<String> = want.to_vec();
-    for k in &opts.keep {
+    if opts.keep.iter().any(|k| k == ALL) {
+        every_luks2(&all, &mut names);
+    }
+    for k in opts.keep.iter().filter(|k| *k != ALL) {
         let Some(n) = resolve_luks_arg(sys, &all, k).map(str::to_string) else {
             sys.warn(format!(
                 "--keep-luks-header {k}: no LUKS container is on {} in this dump",
@@ -546,6 +565,88 @@ mod tests {
             "{:?}",
             sys.warnings()
         );
+    }
+
+    /// `--keep-luks-header all`: every LUKS2 container's header, a LUKS1
+    /// one left to load without a word (a stick backup's, D4).
+    #[test]
+    fn keep_all_takes_every_luks2_header() {
+        let t = Tree::new("luksheader-all");
+        let img = crate::probe::luks::sample::luks2(
+            "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a",
+            "ubuntu-data-enc",
+        );
+        t.file("/dev/vda5", &img);
+        let mut c2 = crate::probe::probe_all(&crate::bytes::MemSource(img.clone()))[0].to_json();
+        if let Value::Obj(o) = &mut c2 {
+            for (k, v) in o.iter_mut() {
+                if k == "keyslots_size" {
+                    *v = Value::from("4096");
+                }
+            }
+        }
+        let mut c1 = c2.clone();
+        if let Value::Obj(o) = &mut c1 {
+            for (k, v) in o.iter_mut() {
+                if k == "version" {
+                    *v = Value::from("1");
+                }
+                if k == "uuid" {
+                    *v = Value::from("11111111-2222-4333-8444-555555555555");
+                }
+            }
+        }
+        let part = |name: &str, c: &Value| {
+            Obj::new()
+                .set("name", name)
+                .set("path", format!("/dev/{name}"))
+                .set("content", c.clone())
+                .build()
+        };
+        let disks = vec![
+            Obj::new()
+                .set("name", "vda")
+                .set("partitions", vec![part("vda5", &c2), part("vda6", &c1)])
+                .build(),
+        ];
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Backup {
+                root: t.root().to_path_buf(),
+            }),
+            true,
+        );
+        let h = capture(
+            &sys,
+            &[&disks],
+            &[],
+            &Options {
+                keep: vec![ALL.into()],
+                dir: Some("/hdr".into()),
+            },
+        );
+        assert_eq!(h.len(), 1, "{:?}", sys.warnings());
+        assert_eq!(h[0].get("device").and_then(Value::as_str), Some("vda5"));
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+        // Named, a LUKS1 container is said.
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Backup {
+                root: t.root().to_path_buf(),
+            }),
+            true,
+        );
+        let h = capture(
+            &sys,
+            &[&disks],
+            &[],
+            &Options {
+                keep: vec![ALL.into(), "vda6".into()],
+                dir: Some("/hdr".into()),
+            },
+        );
+        assert_eq!(h.len(), 1);
+        assert!(sys.warnings().iter().any(|w| w.contains("vda6: its LUKS header is LUKS1")));
     }
 
     /// A --luks-header-dir that is a link, or another user's directory:

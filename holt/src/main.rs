@@ -104,7 +104,8 @@ records and says so under \"warnings\".
                   save the LUKS2 header on DEV (vda5) byte for byte, for load
                   to write back instead of making a new one (its volume key,
                   keyslots and tokens kept); always done for Ubuntu Core's
-                  encrypted partitions
+                  encrypted partitions; `all` for every LUKS2 container
+                  (LUKS1 ones are left to load, which makes them anew)
   --luks-header-dir DIR
                   where those header files go (default /run/bko-holt/luks-headers);
                   keep them with the dump: load looks beside it, or in its

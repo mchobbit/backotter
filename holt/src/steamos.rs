@@ -70,6 +70,9 @@ pub(crate) const RW_MARKER: &str = ".ROOTFS_RW";
 /// On each var: the slot's kernel modules, dirlock's (fscrypt) policies.
 pub(crate) const MODULES: &str = "lib/modules";
 pub(crate) const DIRLOCK: &str = "lib/dirlock/policies";
+/// On each var (the slot's /var): the /etc overlay's upper directory, the
+/// initramfs hook's /var/lib/overlays/etc/upper, over the rootfs's /etc.
+pub(crate) const ETC_UPPER: &str = "lib/overlays/etc/upper";
 /// An update's marks: written, waiting for its reboot; and the booted slot's
 /// letter, which makes the shutdown change the new slot's var once more.
 pub(crate) const REBOOT_FOR_UPDATE: &str = "/run/steamos-atomupd/reboot_for_update";
@@ -895,9 +898,40 @@ fn read_slot<'a>(
     let held = rootfs
         .and_then(|r| r.uuid.as_deref())
         .is_some_and(|u| !sys.list(&format!("/sys/fs/btrfs/{u}/devices")).is_empty());
+    // var first: its /etc upper's entries with an origin, paired below
+    // with the rootfs's /etc while that is mounted (the other slot's two
+    // are dump's own mounts, one at a time).  Its fields go after the
+    // rootfs's.
+    let var = role(&format!("var-{s}"));
+    let mut vo = Obj::new();
+    let mut upper = None;
+    let var_read = var
+        .and_then(|r| {
+            with_mounted(sys, r, may_mount, said, |b| {
+                var_json(sys, b, &mut vo);
+                upper = sys.overlay_upper(&join(b, ETC_UPPER));
+            })
+        })
+        .is_some();
     let rootfs_read = rootfs.and_then(|r| {
         with_mounted(sys, r, may_mount, said, |b| {
             kernels = rootfs_json(sys, b, s, dir, &mut o);
+            // Which of the upper's copied-up entries carry an origin that
+            // names their own lower file (crate::ovlorigin::pair): load
+            // rewrites those to the restored file's handle.  Left out
+            // where it can't be told.
+            if let Some(es) = &upper {
+                let uuid = r.uuid.as_deref().and_then(crate::ovlorigin::uuid_bytes);
+                if let Some((p, n)) = sys.overlay_pair(es, b, "etc", uuid) {
+                    o.put(
+                        "etc_origins",
+                        p.iter()
+                            .map(crate::ovlorigin::Paired::json)
+                            .collect::<Vec<_>>(),
+                    );
+                    o.put("etc_origins_unpaired", n as u64);
+                }
+            }
             // The other rootfs, mounted by dump itself: its allocation
             // profiles and top level while sysfs and the mount are there.
             if r.mounted_at.is_none() && r.fstype.as_deref() == Some("btrfs") {
@@ -923,12 +957,10 @@ fn read_slot<'a>(
         })
     });
     read.put("rootfs", rootfs_read.is_some());
-    let var = role(&format!("var-{s}"));
-    read.put(
-        "var",
-        var.and_then(|r| with_mounted(sys, r, may_mount, said, |b| var_json(sys, b, &mut o)))
-            .is_some(),
-    );
+    for (k, v) in vo.0 {
+        o.put(&k, v);
+    }
+    read.put("var", var_read);
     o.put("read", read);
     SlotRead {
         json: o,

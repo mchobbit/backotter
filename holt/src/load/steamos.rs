@@ -13,7 +13,7 @@
 
 use super::commands::{Builder, Cmd, log_copy};
 use crate::json::Value;
-use crate::steamos::{LABELS, SLOTS, tree_path};
+use crate::steamos::{ETC_UPPER, LABELS, SLOTS, tree_path};
 
 /// What a restored `SteamOS` tree has once the restore is done: the image's
 /// identity on the rootfs at `/`.
@@ -21,9 +21,6 @@ pub const MARKER: &str = crate::steamos::MANIFEST;
 /// Where the boot stage's log goes: home's offload directory, which the
 /// running system binds over /var/log.
 pub const LOG: &str = "home/.steamos/offload/var/log/bko-holt";
-/// On each var filesystem (the slot's /var): the /etc overlay's upper
-/// directory, the initramfs hook's /var/lib/overlays/etc/upper.
-const ETC_UPPER: &str = "lib/overlays/etc/upper";
 
 /// The layout's boot.steamos, when the source is `SteamOS`.
 pub fn of(layout: &Value) -> Option<&Value> {
@@ -777,7 +774,9 @@ impl Builder<'_> {
     /// upper root origin").  `bko-holt ovl-origin` rewrites it to the
     /// restored /etc's handle when it named the source's (the dump's
     /// `slots[].etc_handle` and rootfs-X's UUID), and otherwise leaves it,
-    /// with a warning (`crate::ovlorigin`).
+    /// with a warning (`crate::ovlorigin`).  The copied-up entries the dump
+    /// paired with their own lower files (`slots[].etc_origins`, on its
+    /// standard input) are rewritten the same way; the others are checked.
     fn steamos_origins(&self, st: &Value) -> Vec<Cmd> {
         let t = &self.opts.target;
         let Some(slf) = self_slot(st) else {
@@ -805,12 +804,28 @@ impl Builder<'_> {
                 if let Some(u) = s(r, "uuid").filter(|u| !u.is_empty()) {
                     a.extend(["--source-uuid".into(), u]);
                 }
+                // The entries dump paired: a JSON array on stdin (none: an
+                // older dump, or nothing to pair).
+                let paired = slot(st, x)
+                    .and_then(|v| v.get("etc_origins"))
+                    .and_then(Value::as_array)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| Value::Arr(v.clone()).compact());
+                if paired.is_some() {
+                    a.extend(["--entries".into(), "-".into()]);
+                }
                 a.push(format!("{}/{ETC_UPPER}", at(var)));
                 a.push(format!("{}/etc", at(root)));
+                let entries = if paired.is_some() {
+                    "; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way"
+                } else {
+                    ""
+                };
                 Some(
                     Cmd {
                         argv: a,
-                        why: Some(format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc", crate::ovlorigin::XATTR)),
+                        stdin: paired.map(|p| p + "\n"),
+                        why: Some(format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}", crate::ovlorigin::XATTR)),
                         ..Cmd::default()
                     }
                     .warns(),

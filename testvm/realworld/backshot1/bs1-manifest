@@ -60,12 +60,15 @@ the comment above them).  Each slot's /etc upper root gets a made-up
 attribute, bko.overlay-origin: whether its trusted.overlay.origin names
 that tree's own lower /etc as overlayfs would write it, with the lower's
 UUID ("lower") or uuid=off's zeros ("lower-null"), something else
-("other"), or is absent ("none"); load rewrites that origin after the
-restore (holt/src/ovlorigin.rs), so its bytes may differ only when both
+("other"), or is absent ("none"); so does each entry below an upper root
+that has an origin, against the lower file at its own lower path (its
+path, or its trusted.overlay.redirect's; "other" too when there is none,
+or it is another type of file than the entry).  load rewrites those origins after the
+restore (holt/src/ovlorigin.rs), so their bytes may differ only when both
 sides say "lower", or both "lower-null" (steamos_origin_rewritten).  A
-baseline from before the mark (2026-12-09) has none, so a new manifest's
-upper roots differ from it in bko.overlay-origin: record the baseline
-again.
+baseline from before the marks (2026-12-09: the upper roots'; the
+entries', later that day) lacks them, so a new manifest's marked rows
+differ from it in bko.overlay-origin: record the baseline again.
 
 On a systemd-sysupdate image (GNOME OS: ROOT is the physical btrfs root and
 the ESP at boot: docs/design/gnome-os.md), shim, systemd-boot, the UKIs,
@@ -679,10 +682,16 @@ STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offloa
 # /etc).  Its trusted.overlay.origin is the lower's file handle (struct
 # ovl_fb), which the kernel checks at every mount with the inodes index on
 # (3.8's hook): a restore makes every inode anew, so load rewrites it to the
-# restored lower's (holt/src/ovlorigin.rs).  The manifest marks each with
-# OVL_MARK, what its origin names in that tree (ovl_origin_mark).
+# restored lower's (holt/src/ovlorigin.rs).  The entries copied up into the
+# upper carry origins too, each naming the lower file it was copied up from;
+# load rewrites those the dump paired with their own lower file (its path,
+# or its trusted.overlay.redirect's).  The manifest marks each upper root,
+# and each entry below one with an origin, with OVL_MARK, what its origin
+# names in that tree (ovl_origin_mark, ovl_lower_rel).
 STEAMOS_UPPER_ROOTS = {"var/lib/overlays/etc/upper": "etc", "var/mnt/var/lib/overlays/etc/upper": "var/mnt/etc"}
 OVL_ORIGIN = "trusted.overlay.origin"
+OVL_REDIRECT = "trusted.overlay.redirect"
+OVL_OPAQUE = "trusted.overlay.opaque"
 OVL_MARK = "bko.overlay-origin"
 FS_IOC_GETFSUUID = 0x80111500                       # _IOR(0x15, 0, struct fsuuid2), 17 bytes
 BTRFS_IOC_FS_INFO = 0x8400941F                      # _IOR(0x94, 31, 1 KiB), the fsid at 16
@@ -749,11 +758,14 @@ def ovl_origin_mark(upper, lower):
     handle as overlayfs encodes it (version 0, magic 0xfb, len, a lower
     handle's flags on this CPU, the handle's type, its filesystem's s_uuid,
     the handle), "lower-null" when it is that with zeros for the UUID
-    (uuid=off), "other" for anything else, "none" when it has none."""
+    (uuid=off), "other" for anything else (LOWER None: there is no lower
+    file to name), "none" when it has none."""
     try:
         v = os.getxattr(upper, OVL_ORIGIN, follow_symlinks=False)
     except OSError:
         return "none"
+    if lower is None:
+        return "other" if v else "none"
     h = file_handle(lower)
     if not v or h is None or not 0 <= h[0] < 255:
         return "other" if v else "none"
@@ -767,6 +779,83 @@ def ovl_origin_mark(upper, lower):
     return "lower" if uuid == fs_uuid(lower) else "other"
 
 
+def ovl_name_ok(c):
+    """Whether C (bytes) is a name overlayfs looks up in a redirect."""
+    return c not in (b"", b".", b"..") and b"/" not in c and b"\0" not in c
+
+
+def ovl_lower_rel(root, top, rel):
+    """The path below the lower root that overlayfs looks REL up at, an entry
+    below the upper root TOP (both relative to ROOT), as holt's lower_path
+    has it: each component's own name, or its trusted.overlay.redirect
+    (absolute: from the lower root; relative: a name in the parent's lower
+    directory), none below an opaque directory or past a redirect the kernel
+    refuses.  None when there is none."""
+    lower, cur = [], os.path.join(root, top)
+    for name in rel[len(top) + 1:].split("/"):
+        cur = os.path.join(cur, name)
+        try:
+            r = os.getxattr(cur, OVL_REDIRECT, follow_symlinks=False)
+        except OSError:
+            r = None
+        if r is None:
+            lower = None if lower is None else lower + [name]
+        elif r.startswith(b"/"):
+            parts = r[1:].split(b"/")
+            lower = [os.fsdecode(c) for c in parts] if all(ovl_name_ok(c) for c in parts) else None
+        else:
+            lower = None if lower is None or not ovl_name_ok(r) else lower + [os.fsdecode(r)]
+        try:
+            opaque = stat.S_ISDIR(os.lstat(cur).st_mode) and os.getxattr(cur, OVL_OPAQUE, follow_symlinks=False) == b"y"
+        except OSError:
+            opaque = False
+        if opaque:
+            lower = None
+    return None if lower is None else "/".join(lower)
+
+
+def ovl_lower_file(root, lower_top, lrel):
+    """LREL below the lower root LOWER_TOP (relative to ROOT), reached as
+    overlayfs looks it up, without a symbolic link on the way (the last
+    component may be one): its path, or None."""
+    cur = os.path.join(root, lower_top)
+    parts = lrel.split("/")
+    for i, name in enumerate(parts):
+        cur = os.path.join(cur, name)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if i + 1 < len(parts) and not stat.S_ISDIR(st.st_mode):
+            return None
+    return cur
+
+
+def ovl_entry_mark(root, rel):
+    """OVL_MARK for REL, an entry below a slot's /etc upper root with a
+    trusted.overlay.origin: what it names (ovl_origin_mark) against the
+    lower file at its lower path (ovl_lower_rel) in that tree; None for an
+    entry with no origin (or an empty one), or not below an upper root."""
+    top = next((t for t in STEAMOS_UPPER_ROOTS if rel.startswith(t + "/")), None)
+    if top is None:
+        return None
+    p = os.path.join(root, rel)
+    try:
+        if not os.getxattr(p, OVL_ORIGIN, follow_symlinks=False):
+            return None
+    except OSError:
+        return None
+    lrel = ovl_lower_rel(root, top, rel)
+    lower = None if lrel is None else ovl_lower_file(root, STEAMOS_UPPER_ROOTS[top], lrel)
+    try:
+        # Copy-up keeps the file's type (a metacopy file is a regular one).
+        if lower is not None and stat.S_IFMT(os.lstat(p).st_mode) != stat.S_IFMT(os.lstat(lower).st_mode):
+            lower = None
+    except OSError:
+        lower = None
+    return ovl_origin_mark(p, lower)
+
+
 def with_mark(field, mark):
     """An xattrs column (xattrs()'s) with OVL_MARK=MARK among its pairs."""
     if field.startswith("unreadable:"):
@@ -777,12 +866,13 @@ def with_mark(field, mark):
 
 
 def steamos_origin_rewritten(rel, a, b):
-    """Whether REL, a slot's /etc upper root, differs in its attributes only
-    in trusted.overlay.origin, which named its own tree's lower /etc on both
+    """Whether REL, a slot's /etc upper root or an entry below one, differs
+    in its attributes only in trusted.overlay.origin, which named its own
+    tree's lower (the lower /etc, or the entry's own lower file) on both
     sides, the same kind each time (OVL_MARK "lower" with the lower's UUID,
     or "lower-null" with uuid=off's zeros): load's rewrite of the restored
     origin."""
-    if rel not in STEAMOS_UPPER_ROOTS or len(a) <= 6 or len(b) <= 6:
+    if not any(under(rel, t) for t in STEAMOS_UPPER_ROOTS) or len(a) <= 6 or len(b) <= 6:
         return False
     x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
     lower = {base64.b64encode(m).decode() for m in (b"lower", b"lower-null")}
@@ -1229,6 +1319,10 @@ def write(root, out):
                 xa = xattrs(p)
                 if steamos and rel in STEAMOS_UPPER_ROOTS:
                     xa = with_mark(xa, ovl_origin_mark(p, os.path.join(root, STEAMOS_UPPER_ROOTS[rel])))
+                elif steamos and f"{OVL_ORIGIN}=" in xa:
+                    mark = ovl_entry_mark(root, rel)
+                    if mark is not None:
+                        xa = with_mark(xa, mark)
                 f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), str(st.st_size), str(st.st_mtime_ns), extra, xa] + (links or [])) + "\n")
             dirs[:] = [n for n in dirs if n not in again]
 

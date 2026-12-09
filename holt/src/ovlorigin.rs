@@ -33,26 +33,40 @@
 //! (a btrfs mounted with a temporary fsid has another `s_uuid` now than at
 //! boot, and `ovl_verify_fh` compares the whole value).
 //!
-//! Only the upper root's origin is rewritten (what the user approved).  The
-//! copied-up entries inside the upper carry origins too (r8: 17 a slot),
-//! naming the source's inodes.  The kernel treats a handle it can't decode
-//! (ESTALE: no inode with that number and generation) as "origin unknown"
-//! (`ovl_check_origin` returns 0), and checks no other origin at mount.  But
-//! a non-directory's origin that does decode on the restored lower (btrfs
-//! decodes on objectid and generation, and load keeps the fsid) names an
-//! unrelated inode: overlayfs takes it as the copy-up origin, and with the
-//! index on a metacopy file's lookup then compares it with the lower file at
-//! its path (`ovl_verify_origin`) and fails with ESTALE.  So each such
-//! entry is tried on the restored lower (`open_by_handle_at(2)`) and one that
-//! decodes to another inode than its own lower file is named in a warning,
-//! and left as it was (`check_entries`).  The index dir is in the work dir,
-//! which `SteamOS`'s hooks wipe at every boot.
+//! The copied-up entries inside the upper carry origins too (r8: 17 a slot:
+//! directories, `machine-id`, metacopy files), naming the source's inodes.
+//! The kernel treats a handle it can't decode (ESTALE: no inode with that
+//! number and generation) as "origin unknown" (`ovl_check_origin` returns 0),
+//! and checks no other origin at mount.  But a non-directory's origin that
+//! does decode on the restored lower (btrfs decodes on objectid and
+//! generation, and load keeps the fsid) names an unrelated inode: overlayfs
+//! takes it as the copy-up origin (its `st_ino`, `trusted.overlay.nlink`'s
+//! base), and with the index on a metacopy file's lookup then compares it
+//! with the lower file at its path (`ovl_verify_origin`) and fails with
+//! ESTALE.  So (the user's approval of 2026-12-09, "Rewrite them too") an
+//! entry's origin is rewritten too, to the handle the kernel's copy-up
+//! would have written for the restored lower file, but only where dump
+//! proved what the source's value named: dump's `slots[].etc_origins`
+//! (`pair`) lists each upper entry whose origin was, byte for byte, the
+//! source lower's handle of the file at the entry's lower path (its own
+//! path, or its `trusted.overlay.redirect`'s, `lower_path`), with the same
+//! file type and the lower's UUID or `uuid=off`'s zeros.  Load rewrites
+//! (`decide_entry`) when the restored value is still those bytes, the
+//! entry's lower path is still the one dump paired, and the restored lower
+//! has a file of the same type there; hard links of one upper inode are
+//! written once, and only when every paired name wants the same value.
+//! Anything else is left, and a non-directory still holding a source value
+//! is tried on the restored lower (`open_by_handle_at(2)`): one that decodes
+//! to another inode than its own lower file is named in a warning
+//! (`entries_step`).  The index dir (whose entries carry
+//! `trusted.overlay.upper`) is in the work dir, which `SteamOS`'s hooks
+//! wipe at every boot, so no index entry names the old inodes.
 //!
 //! The restored lower is read beneath anything mounted over it (a detached,
 //! non-recursive `open_tree(2)` clone of the mount it is in), as dump reads
 //! the source's.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +76,11 @@ pub const XATTR: &str = "trusted.overlay.origin";
 const XATTR_C: &CStr = c"trusted.overlay.origin";
 /// A metacopy file's mark (its data is still the lower file's).
 const METACOPY_C: &CStr = c"trusted.overlay.metacopy";
+/// A renamed directory's (or metacopy file's) lower path: absolute from the
+/// lower root, or relative, a name in the parent's lower directory.
+const REDIRECT_C: &CStr = c"trusted.overlay.redirect";
+/// "y" on an opaque directory: nothing below it has a lower.
+const OPAQUE_C: &CStr = c"trusted.overlay.opaque";
 /// At most this many copied-up entries are named in warnings, one line each.
 const NAMED: usize = 100;
 
@@ -345,9 +364,41 @@ pub fn judge_entry(d: &Decoded, at_path: Option<(u64, u64)>) -> EntryVerdict {
 }
 
 /// An xattr reader: PATH's NAME (None: it has none), not following a link.
-type XattrGet<'a> = dyn Fn(&Path, &CStr) -> io::Result<Option<Vec<u8>>> + 'a;
+pub type XattrGet<'a> = dyn Fn(&Path, &CStr) -> io::Result<Option<Vec<u8>>> + 'a;
 
-/// A non-directory in an upper dir with an origin of its own.
+/// A file's type, as copy-up keeps it (a metacopy file is a regular one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Dir,
+    File,
+    Link,
+    Other,
+}
+
+impl Kind {
+    pub fn of(ft: std::fs::FileType) -> Self {
+        if ft.is_dir() {
+            Self::Dir
+        } else if ft.is_file() {
+            Self::File
+        } else if ft.is_symlink() {
+            Self::Link
+        } else {
+            Self::Other
+        }
+    }
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Dir => "a directory",
+            Self::File => "a regular file",
+            Self::Link => "a symbolic link",
+            Self::Other => "a special file",
+        }
+    }
+}
+
+/// An entry in an upper dir with an origin of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// Its path below the upper root.
@@ -355,12 +406,51 @@ pub struct Entry {
     pub origin: Vec<u8>,
     /// Whether it is a metacopy file (`trusted.overlay.metacopy`).
     pub metacopy: bool,
+    pub kind: Kind,
+    /// The path below the lower root overlayfs looks it up at
+    /// (`lower_path`); None: it has none (an opaque directory on the way, or
+    /// a redirect the kernel refuses).
+    pub lower: Option<PathBuf>,
+    /// (`st_dev`, `st_ino`) of the upper inode: hard links share it.
+    pub id: (u64, u64),
 }
 
-/// The non-directories below UPPER that have a non-empty origin (read by
-/// GET, PATH and NAME), sorted, with the walk's errors: links aren't
-/// followed, and a directory on another filesystem than UPPER's isn't
-/// entered.
+/// Whether C is a name the kernel looks up in a redirect: not empty, not
+/// `.` or `..`, no `/` or NUL.
+fn valid_name(c: &[u8]) -> bool {
+    !c.is_empty() && c != b"." && c != b".." && !c.contains(&b'/') && !c.contains(&0)
+}
+
+/// The path below the lower root that overlayfs looks an upper entry named
+/// NAME up at (`ovl_lookup`), in a directory whose own is PARENT (None: it
+/// has none), the entry's `trusted.overlay.redirect` being REDIRECT (None:
+/// none): an absolute redirect is a path from the lower root (whatever the
+/// parent's), a relative one a name in the parent's lower directory, and
+/// one the kernel refuses (`ovl_get_redirect_xattr`: an empty component, a
+/// `/` in a relative one) gives none.
+pub fn lower_path(parent: Option<&Path>, name: &OsStr, redirect: Option<&[u8]>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(r) = redirect else {
+        return parent.map(|p| p.join(name));
+    };
+    if let Some(abs) = r.strip_prefix(b"/") {
+        let parts: Vec<&[u8]> = abs.split(|b| *b == b'/').collect();
+        if parts.iter().any(|c| !valid_name(c)) {
+            return None;
+        }
+        return Some(parts.iter().map(|c| OsStr::from_bytes(c)).collect());
+    }
+    if !valid_name(r) {
+        return None;
+    }
+    parent.map(|p| p.join(OsStr::from_bytes(r)))
+}
+
+/// The entries below UPPER that have a non-empty origin, directories too
+/// (read by GET, PATH and NAME), sorted, each with its lower path
+/// (`lower_path`, from the redirects and opaque marks on the way), with the
+/// walk's errors: links aren't followed, and a directory on another
+/// filesystem than UPPER's isn't entered.
 fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) {
     use std::os::unix::fs::MetadataExt;
     let (mut out, mut errs) = (Vec::new(), Vec::new());
@@ -368,8 +458,9 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
         Ok(m) => m.dev(),
         Err(e) => return (out, vec![format!("{}: {e}", upper.display())]),
     };
-    let mut todo = vec![PathBuf::new()];
-    while let Some(rel) = todo.pop() {
+    // Each directory still to read, with its lower path.
+    let mut todo = vec![(PathBuf::new(), Some(PathBuf::new()))];
+    while let Some((rel, lower)) = todo.pop() {
         let dir = upper.join(&rel);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -394,25 +485,215 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
                     continue;
                 }
             };
-            if md.is_dir() {
-                if md.dev() == dev {
-                    todo.push(r);
+            let kind = Kind::of(md.file_type());
+            let enter = kind == Kind::Dir && md.dev() == dev;
+            let origin = match get(&p, XATTR_C) {
+                Ok(v) => v.filter(|v| !v.is_empty()),
+                Err(e) => {
+                    errs.push(format!("{}: {XATTR}: {e}", p.display()));
+                    None
                 }
+            };
+            if origin.is_none() && !enter {
                 continue;
             }
-            match get(&p, XATTR_C) {
-                Ok(Some(v)) if !v.is_empty() => out.push(Entry {
-                    rel: r,
+            let mut own = match get(&p, REDIRECT_C) {
+                Ok(rd) => lower_path(lower.as_deref(), &de.file_name(), rd.as_deref()),
+                Err(e) => {
+                    errs.push(format!("{}: trusted.overlay.redirect: {e}", p.display()));
+                    None
+                }
+            };
+            if kind == Kind::Dir {
+                match get(&p, OPAQUE_C) {
+                    Ok(Some(v)) if v == b"y" => own = None,
+                    Ok(_) => {}
+                    Err(e) => {
+                        errs.push(format!("{}: trusted.overlay.opaque: {e}", p.display()));
+                        own = None;
+                    }
+                }
+            }
+            if let Some(v) = origin {
+                out.push(Entry {
+                    rel: r.clone(),
                     origin: v,
-                    metacopy: matches!(get(&p, METACOPY_C), Ok(Some(_))),
-                }),
-                Ok(_) => {}
-                Err(e) => errs.push(format!("{}: {XATTR}: {e}", p.display())),
+                    metacopy: kind != Kind::Dir && matches!(get(&p, METACOPY_C), Ok(Some(_))),
+                    kind,
+                    lower: own.clone(),
+                    id: (md.dev(), md.ino()),
+                });
+            }
+            if enter {
+                todo.push((r, own));
             }
         }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     (out, errs)
+}
+
+/// What dump records of an upper entry whose origin it paired with the
+/// source lower (`pair`): `slots[].etc_origins`' items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paired {
+    /// The entry's path below the upper root.
+    pub path: String,
+    /// Its lower path (`lower_path`), whose file's handle the origin was.
+    pub lower: String,
+    /// The origin's bytes, as the source had them.
+    pub origin: Vec<u8>,
+}
+
+impl Paired {
+    pub fn json(&self) -> crate::json::Value {
+        crate::json::Obj::new()
+            .set("path", self.path.as_str())
+            .set("lower", self.lower.as_str())
+            .set("origin", crate::bytes::hex(&self.origin))
+            .build()
+    }
+
+    /// `json`'s form back; None for anything else (a path that isn't plain
+    /// and relative too).
+    pub fn from_json(v: &crate::json::Value) -> Option<Self> {
+        let s = |k: &str| v.get(k).and_then(crate::json::Value::as_str);
+        let plain = |p: &str| {
+            !p.is_empty()
+                && Path::new(p)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+        };
+        let (path, lower) = (s("path")?, s("lower")?);
+        let origin = unhex(s("origin")?)?;
+        (plain(path) && plain(lower) && parse(&origin).is_ok()).then(|| Self {
+            path: path.into(),
+            lower: lower.into(),
+            origin,
+        })
+    }
+}
+
+/// A lower file looked up at a path (`lower_lookup`): its handle, type and
+/// (`st_dev`, `st_ino`); None: there is none.
+pub type Found = Option<(Handle, Kind, (u64, u64))>;
+
+/// dump's pairing: of ENTRIES (`upper_entries`), those whose origin is, as
+/// overlayfs writes it (`ovl_encode_real_fh`: a lower handle's flags on this
+/// CPU, the lower's UUID, one of UUIDS, or `uuid=off`'s zeros), the handle
+/// of the source lower's file at the entry's lower path (LOOKUP), of the
+/// entry's own type: what load may rewrite (`decide_entry`).  With the
+/// number of entries left unpaired and the lookups' errors.  A path that
+/// isn't UTF-8 (the dump is JSON) isn't paired.
+pub fn pair(
+    entries: &[Entry],
+    lookup: &dyn Fn(&Path) -> io::Result<Found>,
+    uuids: &[[u8; 16]],
+) -> (Vec<Paired>, usize, Vec<String>) {
+    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    for e in entries {
+        let Some(lp) = &e.lower else { continue };
+        let Ok(fb) = parse(&e.origin) else { continue };
+        if fb.flags != cpu_endian() || !(fb.uuid == [0u8; 16] || uuids.contains(&fb.uuid)) {
+            continue;
+        }
+        let (Some(path), Some(lower)) = (e.rel.to_str(), lp.to_str()) else {
+            continue;
+        };
+        match lookup(lp) {
+            Ok(Some((h, k, _))) if h == fb.handle && k == e.kind => out.push(Paired {
+                path: path.into(),
+                lower: lower.into(),
+                origin: e.origin.clone(),
+            }),
+            Ok(_) => {}
+            Err(err) => errs.push(format!("{lower}: {err}")),
+        }
+    }
+    let unpaired = entries.len() - out.len();
+    (out, unpaired, errs)
+}
+
+/// load's decision on an upper entry E that dump paired (REC), FOUND being
+/// the restored lower's file at REC's lower path and `LOWER_UUID` the
+/// restored lower's `s_uuid` (None: not read).  `Rewrite` gives the bytes
+/// the kernel's copy-up from that file writes (`ovl_encode_real_fh`): this
+/// CPU's flags, the source value's choice of UUID (zeros stay zeros, else
+/// the restored `s_uuid`, which must be the source's), the restored file's
+/// handle.  `Absent` isn't given (E has an origin).
+pub fn decide_entry(
+    e: &Entry,
+    rec: &Paired,
+    found: &Found,
+    lower_uuid: Option<[u8; 16]>,
+) -> Verdict {
+    let fb = match parse(&rec.origin) {
+        Ok(fb) if fb.flags == cpu_endian() => fb,
+        _ => {
+            return Verdict::Leave(
+                "the dump's value for it isn't a lower handle overlayfs writes on this CPU".into(),
+            );
+        }
+    };
+    if e.lower.as_deref() != Some(Path::new(&rec.lower)) {
+        return Verdict::Leave(format!(
+            "its lower path is {} as restored, not {} as the dump paired it (its trusted.overlay.redirect or an opaque directory on the way differs)",
+            e.lower
+                .as_ref()
+                .map_or_else(|| "none".into(), |p| p.display().to_string()),
+            rec.lower
+        ));
+    }
+    let Some((h, k, _)) = found else {
+        return Verdict::Leave(format!(
+            "the restored lower has no {} (reached without a symbolic link), the file the source's value named",
+            rec.lower
+        ));
+    };
+    if *k != e.kind {
+        return Verdict::Leave(format!(
+            "the restored lower's {} is {}, the entry {}",
+            rec.lower,
+            k.word(),
+            e.kind.word()
+        ));
+    }
+    let null = fb.uuid == [0u8; 16];
+    let uuid = if null {
+        [0u8; 16]
+    } else {
+        match lower_uuid {
+            Some(u) if u == fb.uuid => u,
+            Some(u) => {
+                return Verdict::Leave(format!(
+                    "the restored lower filesystem's UUID (s_uuid) is {}, not the source's {} that the origin names",
+                    crate::bytes::uuid(&u),
+                    crate::bytes::uuid(&fb.uuid)
+                ));
+            }
+            None => {
+                return Verdict::Leave(
+                    "the restored lower filesystem's UUID (s_uuid) couldn't be read".into(),
+                );
+            }
+        }
+    };
+    let Some(want) = encode(&Fb {
+        flags: cpu_endian(),
+        uuid,
+        handle: h.clone(),
+    }) else {
+        return Verdict::Leave("the restored lower file's handle is too long for overlayfs".into());
+    };
+    if e.origin == want {
+        return Verdict::Current;
+    }
+    if e.origin != rec.origin {
+        return Verdict::Leave(
+            "its value isn't the one the dump paired (it changed after the dump)".into(),
+        );
+    }
+    Verdict::Rewrite(want)
 }
 
 /// `bko-holt ovl-origin`'s arguments.
@@ -421,12 +702,14 @@ struct Args {
     source: Option<Handle>,
     source_uuid: Option<[u8; 16]>,
     what: Option<String>,
+    /// --entries: the dump's `slots[].etc_origins` (a JSON array of
+    /// `Paired::json`) in this file, `-` for stdin.
+    entries: Option<String>,
     upper: String,
     lower: String,
 }
 
-const USAGE: &str =
-    "usage: bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--what TEXT] UPPER LOWER";
+const USAGE: &str = "usage: bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--entries FILE|-] [--what TEXT] UPPER LOWER";
 
 /// ARGS read, or what is wrong with them.
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -434,7 +717,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut it = args.iter();
     while let Some(x) = it.next() {
-        if !matches!(x.as_str(), "--source" | "--source-uuid" | "--what") {
+        if !matches!(
+            x.as_str(),
+            "--source" | "--source-uuid" | "--what" | "--entries"
+        ) {
             pos.push(x.clone());
             continue;
         }
@@ -450,6 +736,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.source_uuid =
                     Some(uuid_bytes(v).ok_or_else(|| format!("--source-uuid {v:?} isn't a UUID"))?);
             }
+            "--entries" => a.entries = Some(v.clone()),
             _ => a.what = Some(v.clone()),
         }
     }
@@ -459,18 +746,44 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// `bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--what
-/// TEXT] UPPER LOWER`: UPPER's origin decided (`decide`) and, if so,
-/// rewritten to name LOWER, with `lsetxattr(2)` (`XATTR_REPLACE`): nothing
-/// else of UPPER changes but its ctime.  Then the copied-up non-directories
-/// below UPPER whose origins decode on LOWER to another inode than their own
-/// lower file are named in warnings, and left as they are (`check_entries`).
-/// UPPER and LOWER must be directories with no symbolic link on their way
-/// (the restored tree's links are never followed out of it); LOWER is read
-/// beneath anything mounted over it (`open_lower`).  Prints what it did; a
-/// value left as it was, or a write that failed, is a warning (stderr, exit
-/// status 0: the boot stage's other steps still run).  Exit status 2 for bad
-/// arguments.
+/// The dump's pairs (`Paired`) in TEXT, a JSON array, by upper path, with
+/// what of it couldn't be read (those items are left out: their entries are
+/// left as they are).
+fn read_pairs(text: &str) -> (std::collections::BTreeMap<PathBuf, Paired>, Vec<String>) {
+    let (mut out, mut bad) = (std::collections::BTreeMap::new(), Vec::new());
+    match crate::json::parse(text) {
+        Ok(v) => match v.as_array() {
+            Some(items) => {
+                for it in items {
+                    match Paired::from_json(it) {
+                        Some(p) => {
+                            out.insert(PathBuf::from(&p.path), p);
+                        }
+                        None => bad.push(it.compact()),
+                    }
+                }
+            }
+            None => bad.push("not a JSON array".into()),
+        },
+        Err(e) => bad.push(format!("not JSON: {e:?}")),
+    }
+    (out, bad)
+}
+
+/// `bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--entries
+/// FILE|-] [--what TEXT] UPPER LOWER`: UPPER's origin decided (`decide`)
+/// and, if so, rewritten to name LOWER, with `lsetxattr(2)`
+/// (`XATTR_REPLACE`); then the copied-up entries below UPPER that the dump
+/// paired (--entries, its `slots[].etc_origins`) rewritten as
+/// `decide_entry` says, and the other non-directories whose origins decode
+/// on LOWER to another inode than their own lower file named in warnings,
+/// and left as they are (`entries_step`).  Nothing else of UPPER changes
+/// but the ctimes of what is rewritten.  UPPER and LOWER must be
+/// directories with no symbolic link on their way (the restored tree's
+/// links are never followed out of it); LOWER is read beneath anything
+/// mounted over it (`open_lower`).  Prints what it did; a value left as it
+/// was, or a write that failed, is a warning (stderr, exit status 0: the
+/// boot stage's other steps still run).  Exit status 2 for bad arguments.
 pub fn main(args: &[String]) -> u8 {
     let a = match parse_args(args) {
         Ok(a) => a,
@@ -479,6 +792,38 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
+    let what = a.what.as_deref().unwrap_or("the overlay");
+    let pairs = a.entries.as_deref().and_then(|f| {
+        let text = if f == "-" {
+            let mut s = String::new();
+            io::Read::read_to_string(&mut io::stdin(), &mut s).map(|_| s)
+        } else {
+            std::fs::read_to_string(f)
+        };
+        match text {
+            Ok(t) => {
+                let (p, bad) = read_pairs(&t);
+                if let Some(first) = bad.first() {
+                    eprintln!(
+                        "bko-holt ovl-origin: warning: {what}: {} of the dump's paired entries (--entries {f}) couldn't be read (first: {first}); their {XATTR} are left as they are",
+                        bad.len()
+                    );
+                }
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!(
+                    "bko-holt ovl-origin: warning: {what}: --entries {f}: {e}: no copied-up entry's {XATTR} is rewritten, they are only checked"
+                );
+                None
+            }
+        }
+    });
+    run(&a, pairs.as_ref())
+}
+
+/// `main`'s work, the dump's pairs being PAIRS (None: none given).
+fn run(a: &Args, pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>) -> u8 {
     let (upper, lower) = (a.upper.as_str(), a.lower.as_str());
     let what = a.what.as_deref().unwrap_or("the overlay");
     let leave = |why: &str| {
@@ -505,7 +850,7 @@ pub fn main(args: &[String]) -> u8 {
     let (entries, errs) = upper_entries(Path::new(upper), &get_xattr_named);
     if let Some(first) = errs.first() {
         eprintln!(
-            "bko-holt ovl-origin: warning: {what}: {} entries below {upper} couldn't be read for their {XATTR} (first: {first}); their origins aren't checked",
+            "bko-holt ovl-origin: warning: {what}: {} entries below {upper} couldn't be read for their {XATTR} or lower path (first: {first}); those aren't rewritten or checked",
             errs.len()
         );
     }
@@ -536,7 +881,7 @@ pub fn main(args: &[String]) -> u8 {
             }
             if !entries.is_empty() {
                 eprintln!(
-                    "bko-holt ovl-origin: warning: {what}: the {XATTR} of {} copied-up entries below {upper} aren't checked: {why}",
+                    "bko-holt ovl-origin: warning: {what}: the {XATTR} of {} copied-up entries below {upper} are left as they are, unchecked: {why}",
                     entries.len()
                 );
             }
@@ -545,9 +890,19 @@ pub fn main(args: &[String]) -> u8 {
     };
     let lower_uuid = fs_uuid_fd(&lfd).ok();
     if let Some(origin) = origin {
-        root_origin(&a, what, &origin, &lfd, lower_uuid, &leave);
+        root_origin(a, what, &origin, &lfd, lower_uuid, &leave);
     }
-    check_entries(what, upper, lower, &lfd, lower_uuid, &entries);
+    entries_step(
+        &Place {
+            what,
+            upper,
+            lower,
+            lfd: &lfd,
+            lower_uuid,
+        },
+        &entries,
+        pairs,
+    );
     0
 }
 
@@ -601,40 +956,190 @@ fn root_origin(
     }
 }
 
-/// The copied-up non-directories ENTRIES below UPPER, each origin tried on
-/// the restored lower LOWER (open as LFD, its `s_uuid` `LOWER_UUID`): one
-/// that decodes to another inode than LOWER's file at its path is named in
-/// a warning (overlayfs would take that inode as its copy-up origin, and a
-/// metacopy file's lookup fails with ESTALE with the index on).  Nothing is
-/// changed: only the upper root's origin is rewritten.  A count of each
-/// verdict goes to stdout.
-fn check_entries(
-    what: &str,
-    upper: &str,
-    lower: &str,
-    lfd: &std::os::fd::OwnedFd,
+/// Where `entries_step` works: the overlay's words, the upper and lower
+/// roots, the restored lower open beneath mounts and its `s_uuid`.
+struct Place<'a> {
+    what: &'a str,
+    upper: &'a str,
+    lower: &'a str,
+    lfd: &'a std::os::fd::OwnedFd,
     lower_uuid: Option<[u8; 16]>,
+}
+
+/// The verdicts on the entries the dump paired (VERDICTS, by index into
+/// ENTRIES; None: not paired), made to agree on each upper inode: an inode
+/// is rewritten, through one name, only when every paired name of it says
+/// `Rewrite` or `Current` with one value (hard links of a copied-up file,
+/// `trusted.overlay.nlink`); otherwise each `Rewrite` among them becomes a
+/// `Leave`.  Gives, by index, whether that entry is the one to write.
+fn agree_on_inodes(entries: &[Entry], verdicts: &mut [Option<Verdict>]) -> Vec<bool> {
+    use std::collections::BTreeMap;
+    let mut by_id: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if verdicts[i].is_some() {
+            by_id.entry(e.id).or_default().push(i);
+        }
+    }
+    let mut write = vec![false; entries.len()];
+    for idx in by_id.values() {
+        let vals: Vec<Option<&[u8]>> = idx
+            .iter()
+            .map(|i| match &verdicts[*i] {
+                Some(Verdict::Rewrite(w)) => Some(w.as_slice()),
+                Some(Verdict::Current) => Some(entries[*i].origin.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let agree = vals.iter().all(|v| v.is_some() && *v == vals[0]);
+        let first = idx
+            .iter()
+            .copied()
+            .find(|i| matches!(verdicts[*i], Some(Verdict::Rewrite(_))));
+        if agree {
+            if let Some(f) = first {
+                write[f] = true;
+            }
+            continue;
+        }
+        let names: Vec<String> = idx
+            .iter()
+            .map(|i| entries[*i].rel.display().to_string())
+            .collect();
+        for i in idx {
+            if matches!(verdicts[*i], Some(Verdict::Rewrite(_))) {
+                verdicts[*i] = Some(Verdict::Leave(format!(
+                    "it is one inode with {} (hard links), and those don't all name one restored lower file as the dump paired them",
+                    names.join(", ")
+                )));
+            }
+        }
+    }
+    write
+}
+
+/// The copied-up entries ENTRIES below the upper root, against the restored
+/// lower (P): those the dump paired (PAIRS, by upper path; None: an older
+/// dump, or none given) rewritten as `decide_entry` says, each upper inode
+/// once (`agree_on_inodes`), with `lsetxattr(2)` (`XATTR_REPLACE`); every
+/// other non-directory still holding the source's value tried on the
+/// restored lower, one that decodes to another inode than the lower file at
+/// its lower path named in a warning (overlayfs would take that inode as
+/// its copy-up origin, and a metacopy file's lookup fails with ESTALE with
+/// the index on).  A directory's origin isn't decoded at lookup (only with
+/// `nfs_export`'s `verify_lower`), so an unpaired one is only counted.  A
+/// count of each outcome goes to stdout.
+#[allow(clippy::too_many_lines)]
+fn entries_step(
+    p: &Place<'_>,
     entries: &[Entry],
+    pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>,
 ) {
+    let Place {
+        what,
+        upper,
+        lower,
+        lfd,
+        lower_uuid,
+    } = *p;
     if entries.is_empty() {
         return;
     }
-    let (mut not_tried, mut unknown, mut own, mut other) = (0usize, 0usize, 0usize, 0usize);
+    let mut verdicts: Vec<Option<Verdict>> = entries
+        .iter()
+        .map(|e| {
+            let rec = pairs?.get(&e.rel)?;
+            Some(match lower_lookup(lfd, Path::new(&rec.lower)) {
+                Ok(f) => decide_entry(e, rec, &f, lower_uuid),
+                Err(err) => Verdict::Leave(format!("{lower}/{}: {err}", rec.lower)),
+            })
+        })
+        .collect();
+    let write = agree_on_inodes(entries, &mut verdicts);
+    let mut written: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
+    let (mut rewritten, mut current, mut left, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut lines = 0usize;
+    let mut say = |line: String| {
+        lines += 1;
+        if lines <= NAMED {
+            eprintln!("{line}");
+        }
+    };
+    for (i, e) in entries.iter().enumerate() {
+        let rel = e.rel.display();
+        match &verdicts[i] {
+            Some(Verdict::Rewrite(w)) if write[i] => {
+                let path = Path::new(upper).join(&e.rel);
+                match set_xattr(&path, w) {
+                    Ok(()) => {
+                        rewritten += 1;
+                        written.insert(e.id);
+                        println!(
+                            "ovl-origin: {what}: {XATTR} on {upper}/{rel} rewritten to name {lower}/{} as restored: {} -> {}",
+                            pairs
+                                .and_then(|m| m.get(&e.rel))
+                                .map_or("?", |r| r.lower.as_str()),
+                            crate::bytes::hex(&e.origin),
+                            crate::bytes::hex(w)
+                        );
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        say(format!(
+                            "bko-holt ovl-origin: warning: {what}: {upper}/{rel}: writing its {XATTR} ({}) failed: {err}; it is left as the source had it",
+                            crate::bytes::hex(w)
+                        ));
+                    }
+                }
+            }
+            // Another name of an inode written once, or already the
+            // restored file's handle.
+            Some(Verdict::Rewrite(_) | Verdict::Current) => current += 1,
+            Some(Verdict::Leave(why)) => {
+                left += 1;
+                say(format!(
+                    "bko-holt ovl-origin: warning: {what}: {upper}/{rel}: its {XATTR}, which the dump paired with the source lower's {}, is left as the source had it: {why}",
+                    pairs
+                        .and_then(|m| m.get(&e.rel))
+                        .map_or("?", |r| r.lower.as_str())
+                ));
+            }
+            Some(Verdict::Absent) | None => {}
+        }
+    }
+    // What still holds a source value: tried on the restored lower.
+    let (mut not_tried, mut unknown, mut own, mut other, mut dirs) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut unchecked: Vec<String> = Vec::new();
-    for e in entries {
+    for (i, e) in entries.iter().enumerate() {
+        if written.contains(&e.id)
+            || matches!(verdicts[i], Some(Verdict::Current | Verdict::Rewrite(_)))
+        {
+            continue;
+        }
+        if e.kind == Kind::Dir {
+            dirs += 1;
+            continue;
+        }
         let rel = e.rel.display();
         let Some(h) = tried_handle(&e.origin, lower_uuid) else {
             not_tried += 1;
             continue;
         };
         let d = decode(lfd, &h);
-        let at = match stat_beneath(lfd, &e.rel) {
-            Ok(x) => x,
-            Err(err) => {
-                unchecked.push(format!("{lower}/{rel}: {err}"));
-                continue;
-            }
+        let at = match &e.lower {
+            None => None,
+            Some(lp) => match stat_beneath(lfd, lp) {
+                Ok(x) => x,
+                Err(err) => {
+                    unchecked.push(format!("{lower}/{}: {err}", lp.display()));
+                    continue;
+                }
+            },
         };
+        let lp = e
+            .lower
+            .as_ref()
+            .map_or_else(|| "(no lower path)".into(), |p| p.display().to_string());
         match judge_entry(&d, at) {
             EntryVerdict::NotTried => not_tried += 1,
             EntryVerdict::Unknown => unknown += 1,
@@ -642,37 +1147,34 @@ fn check_entries(
             EntryVerdict::Unchecked(why) => unchecked.push(format!("{upper}/{rel}: {why}")),
             EntryVerdict::Other { .. } => {
                 other += 1;
-                if other > NAMED {
-                    continue;
-                }
                 let ino = match d {
                     Decoded::Inode(_, i) => i,
                     _ => 0,
                 };
                 let (not_own, then) = match at {
                     Some((_, li)) if e.metacopy => (
-                        format!("not {lower}/{rel} (inode {li})"),
+                        format!("not {lower}/{lp} (inode {li})"),
                         "a metacopy file: with the inodes index on, its lookup fails with ESTALE (ovl_verify_origin)",
                     ),
                     Some((_, li)) => (
-                        format!("not {lower}/{rel} (inode {li})"),
+                        format!("not {lower}/{lp} (inode {li})"),
                         "overlayfs takes that unrelated inode as its copy-up origin",
                     ),
                     None => (
-                        format!("and {lower}/{rel} doesn't exist"),
+                        format!("and {lower}/{lp} doesn't exist"),
                         "overlayfs takes that unrelated inode as its copy-up origin",
                     ),
                 };
-                eprintln!(
-                    "bko-holt ovl-origin: warning: {what}: {upper}/{rel}: its {XATTR}, kept as the source had it, names inode {ino} of the restored lower, {not_own}: {then}; only the upper root's origin is rewritten, so this one is left as it is (setfattr -x {XATTR} on it would make it \"origin unknown\")"
-                );
+                say(format!(
+                    "bko-holt ovl-origin: warning: {what}: {upper}/{rel}: its {XATTR}, kept as the source had it, names inode {ino} of the restored lower, {not_own}: {then}; the dump didn't pair it with its lower file (or it was left, above), so it is left as it is (setfattr -x {XATTR} on it would make it \"origin unknown\")"
+                ));
             }
         }
     }
-    if other > NAMED {
+    if lines > NAMED {
         eprintln!(
-            "bko-holt ovl-origin: warning: {what}: and {} more entries below {upper} like those",
-            other - NAMED
+            "bko-holt ovl-origin: warning: {what}: and {} more warnings like those below {upper}",
+            lines - NAMED
         );
     }
     if let Some(first) = unchecked.first() {
@@ -681,9 +1183,15 @@ fn check_entries(
             unchecked.len()
         );
     }
+    let paired = verdicts.iter().filter(|v| v.is_some()).count();
     println!(
-        "ovl-origin: {what}: {} copied-up non-directories below {upper} have a {XATTR}: {unknown} decode to nothing on the restored lower (\"origin unknown\" to the kernel), {own} to their own lower file, {other} to another inode (warned), {not_tried} aren't tried on it (another filesystem or encoding), {} not checked",
+        "ovl-origin: {what}: {} copied-up entries below {upper} have a {XATTR}; {}: {rewritten} rewritten to name their restored lower file, {current} already did (or share a rewritten inode), {left} left (warned), {failed} failed (warned); of the other non-directories, {unknown} decode to nothing on the restored lower (\"origin unknown\" to the kernel), {own} to their own lower file, {other} to another inode (warned), {not_tried} aren't tried on it (another filesystem or encoding), {} not checked; {dirs} other directories left as they are",
         entries.len(),
+        if pairs.is_some() {
+            format!("the dump paired {paired}")
+        } else {
+            "the dump paired none (it doesn't record them)".into()
+        },
         unchecked.len()
     );
 }
@@ -1006,17 +1514,20 @@ fn open_lower(lower: &Path) -> io::Result<std::os::fd::OwnedFd> {
     openat_fd(t.as_raw_fd(), &name, linux::O_DIRECTORY | linux::O_NOFOLLOW)
 }
 
-/// (`st_dev`, `st_ino`) of REL below the directory DIR, every component
-/// looked up from DIR without following a link (a link on the way: there
-/// is no such file); None when there is none.
+/// REL below the directory DIR, opened `O_PATH`, every component looked up
+/// from DIR without following a link (a link on the way: there is no such
+/// file; a last component that is a link: the link itself); None when
+/// there is none.
 ///
 /// # Errors
 /// The kernel's, but for a missing file.
 #[cfg(target_os = "linux")]
-pub fn stat_beneath(dir: &std::os::fd::OwnedFd, rel: &Path) -> io::Result<Option<(u64, u64)>> {
+fn open_beneath(
+    dir: &std::os::fd::OwnedFd,
+    rel: &Path,
+) -> io::Result<Option<std::os::fd::OwnedFd>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     let parts: Vec<_> = rel.components().collect();
     let mut cur: Option<std::os::fd::OwnedFd> = None;
     for (i, c) in parts.iter().enumerate() {
@@ -1044,11 +1555,84 @@ pub fn stat_beneath(dir: &std::os::fd::OwnedFd, rel: &Path) -> io::Result<Option
             Err(e) => return Err(e),
         }
     }
-    let Some(fd) = cur else {
-        return Err(io::Error::other("an empty path"));
+    cur.map(Some)
+        .ok_or_else(|| io::Error::other("an empty path"))
+}
+
+/// (`st_dev`, `st_ino`) of REL below the directory DIR (`open_beneath`);
+/// None when there is none.
+///
+/// # Errors
+/// The kernel's, but for a missing file.
+#[cfg(target_os = "linux")]
+pub fn stat_beneath(dir: &std::os::fd::OwnedFd, rel: &Path) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(fd) = open_beneath(dir, rel)? else {
+        return Ok(None);
     };
     let md = std::fs::File::from(fd).metadata()?;
     Ok(Some((md.dev(), md.ino())))
+}
+
+/// The file at REL below the directory DIR (`open_beneath`: no link
+/// followed): its handle (`name_to_handle_at(2)` on the `O_PATH`
+/// descriptor), type and (`st_dev`, `st_ino`); None when there is none.
+///
+/// # Errors
+/// The kernel's, but for a missing file.
+#[cfg(target_os = "linux")]
+pub fn lower_lookup(dir: &std::os::fd::OwnedFd, rel: &Path) -> io::Result<Found> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let Some(fd) = open_beneath(dir, rel)? else {
+        return Ok(None);
+    };
+    let h = handle_at(Some(fd.as_raw_fd()), Path::new(""), linux::AT_EMPTY_PATH)?;
+    let md = std::fs::File::from(fd).metadata()?;
+    Ok(Some((h, Kind::of(md.file_type()), (md.dev(), md.ino()))))
+}
+
+/// dump's side, first: the entries below the overlay upper UPPER with an
+/// origin (`upper_entries`, no link followed, one filesystem), and the
+/// walk's errors.  Needs `CAP_SYS_ADMIN` (trusted.* xattrs).
+///
+/// # Errors
+/// UPPER isn't a directory.
+pub fn read_upper(upper: &Path) -> io::Result<(Vec<Entry>, Vec<String>)> {
+    if !std::fs::symlink_metadata(upper)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} isn't a directory",
+            upper.display()
+        )));
+    }
+    Ok(upper_entries(upper, &get_xattr_named))
+}
+
+/// dump's side, then: ENTRIES (`read_upper`) paired (`pair`) with the lower
+/// REL (relative) in the filesystem mounted at BASE, read beneath anything
+/// mounted over it (`open_lower`), whose filesystem's UUID is its `s_uuid`
+/// or UUID (the partition's, which a btrfs mounted with a temporary fsid
+/// doesn't have as `s_uuid`).  With the number left unpaired, and the
+/// lookups' errors.  Needs `CAP_SYS_ADMIN` (`open_tree`).
+///
+/// # Errors
+/// The lower couldn't be opened.
+#[cfg(target_os = "linux")]
+pub fn pair_lower(
+    entries: &[Entry],
+    base: &Path,
+    rel: &str,
+    uuid: Option<[u8; 16]>,
+) -> io::Result<(Vec<Paired>, usize, Vec<String>)> {
+    let lfd = open_lower(&base.join(rel))?;
+    let uuids: Vec<[u8; 16]> = fs_uuid_fd(&lfd).ok().into_iter().chain(uuid).collect();
+    Ok(pair(entries, &|lp| lower_lookup(&lfd, lp), &uuids))
+}
+
+/// dump's side, from fakes: `upper_entries` with GET as the xattr reader
+/// (a test's).
+pub fn upper_entries_with(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) {
+    upper_entries(upper, get)
 }
 
 /// H tried on the filesystem LOWER is in (`open_by_handle_at(2)`, `O_PATH`:
@@ -1162,6 +1746,19 @@ fn open_lower(_lower: &Path) -> io::Result<std::os::fd::OwnedFd> {
     Err(io::Error::other("overlayfs is Linux's"))
 }
 #[cfg(not(target_os = "linux"))]
+pub fn lower_lookup(_dir: &std::os::fd::OwnedFd, _rel: &Path) -> io::Result<Found> {
+    Err(io::Error::other("overlayfs is Linux's"))
+}
+#[cfg(not(target_os = "linux"))]
+pub fn pair_lower(
+    _entries: &[Entry],
+    _base: &Path,
+    _rel: &str,
+    _uuid: Option<[u8; 16]>,
+) -> io::Result<(Vec<Paired>, usize, Vec<String>)> {
+    Err(io::Error::other("overlayfs is Linux's"))
+}
+#[cfg(not(target_os = "linux"))]
 pub fn stat_beneath(_dir: &std::os::fd::OwnedFd, _rel: &Path) -> io::Result<Option<(u64, u64)>> {
     Err(io::Error::other("overlayfs is Linux's"))
 }
@@ -1177,6 +1774,7 @@ fn fs_uuid_fd(_f: &std::os::fd::OwnedFd) -> io::Result<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytes::hex;
 
     /// r8's slot A, as the source had it: rootfs-A's fsid, /etc objectid
     /// 263, subvolume 5, generation 9 (`FILEID_BTRFS_WITHOUT_PARENT`, 0x4d).
@@ -1437,18 +2035,28 @@ mod tests {
         );
     }
 
-    /// The upper's walk: non-directories with an origin, links not
-    /// followed, empty origins skipped, metacopy said.
+    /// The upper's walk: entries with an origin (directories too), links
+    /// not followed, empty origins skipped, metacopy said, each with its
+    /// lower path from the redirects and opaque marks on the way.
     #[test]
     fn walks_the_upper() {
         let d = crate::testutil::TempDir::new("ovlorigin-walk");
         let root = std::fs::canonicalize(d.path()).unwrap();
         let (u, out) = (root.join("upper"), root.join("outside"));
-        for p in ["ssh", "a/b", "empty"] {
+        for p in ["ssh", "a/b", "empty", "op", "mv"] {
             std::fs::create_dir_all(u.join(p)).unwrap();
         }
         std::fs::create_dir_all(&out).unwrap();
-        for p in ["hostname", "ssh/sshd_config", "a/b/c", "a/plain", "empty/x"] {
+        for p in [
+            "hostname",
+            "ssh/sshd_config",
+            "a/b/c",
+            "a/plain",
+            "empty/x",
+            "op/f",
+            "mv/g",
+            "rel",
+        ] {
             std::fs::write(u.join(p), "x").unwrap();
         }
         std::fs::write(out.join("f"), "x").unwrap();
@@ -1460,29 +2068,66 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            Ok(match (r.as_str(), n == XATTR_C) {
-                ("upper/empty/x", true) | ("upper/ssh/sshd_config", false) => Some(Vec::new()),
-                ("upper/a/plain", _) | (_, false) => None,
-                (_, true) => Some(r.into_bytes()),
+            let r = r.as_str();
+            Ok(if n == XATTR_C {
+                match r {
+                    "upper/a/plain" => None,
+                    "upper/empty/x" => Some(Vec::new()),
+                    _ => Some(r.as_bytes().to_vec()),
+                }
+            } else if n == METACOPY_C {
+                (r == "upper/ssh/sshd_config").then(Vec::new)
+            } else if n == REDIRECT_C {
+                match r {
+                    "upper/mv" => Some(b"/orig/dir".to_vec()),
+                    "upper/rel" => Some(b"old".to_vec()),
+                    // The kernel refuses a relative redirect with a slash.
+                    "upper/a" => Some(b"bad/rel".to_vec()),
+                    _ => None,
+                }
+            } else {
+                match r {
+                    "upper/op" => Some(b"y".to_vec()),
+                    // xwhiteouts' mark, not opaque.
+                    "upper/ssh" => Some(b"x".to_vec()),
+                    _ => None,
+                }
             })
         };
         let (es, errs) = upper_entries(&u, &get);
         assert!(errs.is_empty(), "{errs:?}");
-        let rels: Vec<_> = es
+        let got: Vec<(String, Option<String>, Kind)> = es
             .iter()
-            .map(|e| e.rel.to_string_lossy().into_owned())
+            .map(|e| {
+                (
+                    e.rel.to_string_lossy().into_owned(),
+                    e.lower.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    e.kind,
+                )
+            })
             .collect();
+        let w = |r: &str, l: Option<&str>, k: Kind| (r.to_string(), l.map(str::to_string), k);
         assert_eq!(
-            rels,
+            got,
             [
-                "a/b/c",
-                "dirlink",
-                "hostname",
-                "localtime",
-                "ssh/sshd_config"
+                w("a", None, Kind::Dir),
+                w("a/b", None, Kind::Dir),
+                w("a/b/c", None, Kind::File),
+                w("dirlink", Some("dirlink"), Kind::Link),
+                w("empty", Some("empty"), Kind::Dir),
+                w("hostname", Some("hostname"), Kind::File),
+                w("localtime", Some("localtime"), Kind::Link),
+                w("mv", Some("orig/dir"), Kind::Dir),
+                w("mv/g", Some("orig/dir/g"), Kind::File),
+                w("op", None, Kind::Dir),
+                w("op/f", None, Kind::File),
+                w("rel", Some("old"), Kind::File),
+                w("ssh", Some("ssh"), Kind::Dir),
+                w("ssh/sshd_config", Some("ssh/sshd_config"), Kind::File),
             ]
         );
-        assert_eq!(es[2].origin, b"upper/hostname");
+        let h = es.iter().find(|e| e.rel == Path::new("hostname")).unwrap();
+        assert_eq!(h.origin, b"upper/hostname");
         let meta: Vec<_> = es
             .iter()
             .filter(|e| e.metacopy)
@@ -1492,7 +2137,239 @@ mod tests {
         // An unreadable xattr is the walk's error, not an entry.
         let (es, errs) = upper_entries(&u, &|_, _| Err(io::Error::other("no")));
         assert!(es.is_empty());
-        assert_eq!(errs.len(), 7, "{errs:?}");
+        assert!(errs.len() > 9, "{errs:?}");
+    }
+
+    #[test]
+    fn lower_paths_as_the_kernel_looks_up() {
+        let os = OsStr::new;
+        let p = Some(Path::new("a/b"));
+        assert_eq!(lower_path(p, os("c"), None), Some("a/b/c".into()));
+        assert_eq!(lower_path(None, os("c"), None), None);
+        // Relative: a name in the parent's lower directory.
+        assert_eq!(lower_path(p, os("c"), Some(b"d")), Some("a/b/d".into()));
+        assert_eq!(lower_path(None, os("c"), Some(b"d")), None);
+        // Absolute: from the lower root, whatever the parent's.
+        assert_eq!(lower_path(None, os("c"), Some(b"/x/y")), Some("x/y".into()));
+        assert_eq!(lower_path(p, os("c"), Some(b"/x")), Some("x".into()));
+        for bad in [
+            &b""[..],
+            b"/",
+            b"//x",
+            b"/x//y",
+            b"/x/",
+            b"d/e",
+            b".",
+            b"..",
+            b"/x/../y",
+            b"a\0b",
+        ] {
+            assert_eq!(lower_path(p, os("c"), Some(bad)), None, "{bad:?}");
+        }
+    }
+
+    fn entry(rel: &str, lower: Option<&str>, origin: &[u8], kind: Kind, id: u64) -> Entry {
+        Entry {
+            rel: rel.into(),
+            origin: origin.to_vec(),
+            metacopy: false,
+            kind,
+            lower: lower.map(PathBuf::from),
+            id: (1, id),
+        }
+    }
+
+    /// dump's pairing: only a lower handle on this CPU, of the lower's UUID
+    /// or zeros, that is the handle of the lower file at the entry's lower
+    /// path, of the same type.
+    #[test]
+    fn pairs_what_names_its_own_lower_file() {
+        let b = unhex(SRC_A).unwrap();
+        let fsid = uuid_bytes(FSID_A).unwrap();
+        let src = h("0701000000000000050000000000000009000000");
+        let other = h("0801000000000000050000000000000009000000");
+        let mut z = b.clone();
+        z[5..21].fill(0);
+        let mut up = b.clone();
+        up[3] = FLAG_PATH_UPPER;
+        let es = [
+            entry("machine-id", Some("machine-id"), &b, Kind::File, 1),
+            entry("moved", Some("orig"), &b, Kind::File, 2),
+            entry("null", Some("machine-id"), &z, Kind::File, 3),
+            entry("dir", Some("machine-id"), &b, Kind::Dir, 4),
+            entry("renamed", Some("renamed"), &b, Kind::File, 5),
+            entry("gone", Some("gone"), &b, Kind::File, 6),
+            entry("opaque/x", None, &b, Kind::File, 7),
+            entry("upper", Some("machine-id"), &up, Kind::File, 8),
+            entry("junk", Some("machine-id"), b"y", Kind::File, 9),
+            entry("err", Some("err"), &b, Kind::File, 10),
+        ];
+        let look = |p: &Path| -> io::Result<Found> {
+            match p.to_str().unwrap() {
+                "machine-id" | "orig" => Ok(Some((src.clone(), Kind::File, (2, 1)))),
+                "renamed" => Ok(Some((other.clone(), Kind::File, (2, 2)))),
+                "err" => Err(io::Error::other("EIO")),
+                _ => Ok(None),
+            }
+        };
+        let (ps, n, errs) = pair(&es, &look, &[fsid]);
+        let got: Vec<(&str, &str)> = ps
+            .iter()
+            .map(|p| (p.path.as_str(), p.lower.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("machine-id", "machine-id"),
+                ("moved", "orig"),
+                ("null", "machine-id")
+            ]
+        );
+        assert_eq!(ps[0].origin, b);
+        assert_eq!(n, es.len() - 3);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        // Another filesystem's UUID: not paired; the partition's: paired.
+        let (ps, ..) = pair(&es[..1], &look, &[[0x11; 16]]);
+        assert!(ps.is_empty());
+        let (ps, ..) = pair(&es[..1], &look, &[[0x11; 16], fsid]);
+        assert_eq!(ps.len(), 1);
+        // The dump's form and back.
+        let j = ps[0].json();
+        assert_eq!(
+            j.compact(),
+            format!(r#"{{"path":"machine-id","lower":"machine-id","origin":"{SRC_A}"}}"#)
+        );
+        assert_eq!(Paired::from_json(&j), Some(ps[0].clone()));
+        for bad in [
+            r#"{"path":"/abs","lower":"x","origin":"00"}"#.to_string(),
+            format!(r#"{{"path":"a/../b","lower":"x","origin":"{SRC_A}"}}"#),
+            format!(r#"{{"path":"a","lower":"","origin":"{SRC_A}"}}"#),
+            r#"{"path":"a","lower":"a","origin":"00fb"}"#.to_string(),
+            r#"{"path":"a","lower":"a"}"#.to_string(),
+        ] {
+            assert_eq!(
+                Paired::from_json(&crate::json::parse(&bad).unwrap()),
+                None,
+                "{bad}"
+            );
+        }
+        let (m, bad) = read_pairs(&format!("[{},{{\"path\":1}}]", ps[0].json().compact()));
+        assert_eq!(m.len(), 1);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(read_pairs("{}").1.len(), 1);
+        assert_eq!(read_pairs("[").1.len(), 1);
+    }
+
+    /// load's decision on a paired entry.
+    #[test]
+    fn decides_a_paired_entry() {
+        let b = unhex(SRC_A).unwrap();
+        let fsid = uuid_bytes(FSID_A);
+        let rst = h(RST_A_FID);
+        let want = unhex(&format!(
+            "00fb29004d651004c475094853b71ccacc991d8c8d{RST_A_FID}"
+        ))
+        .unwrap();
+        let rec = Paired {
+            path: "cups/printers.conf".into(),
+            lower: "cups/printers.conf".into(),
+            origin: b.clone(),
+        };
+        let e = entry(
+            "cups/printers.conf",
+            Some("cups/printers.conf"),
+            &b,
+            Kind::File,
+            1,
+        );
+        let found: Found = Some((rst.clone(), Kind::File, (2, 268)));
+        assert_eq!(
+            decide_entry(&e, &rec, &found, fsid),
+            Verdict::Rewrite(want.clone())
+        );
+        // Once rewritten: nothing to do.
+        let mut done = e.clone();
+        done.origin = want.clone();
+        assert_eq!(decide_entry(&done, &rec, &found, fsid), Verdict::Current);
+        // uuid=off's zeros stay zeros, the restored UUID not needed.
+        let mut z = b.clone();
+        z[5..21].fill(0);
+        let (mut ez, mut rz) = (e.clone(), rec.clone());
+        ez.origin.clone_from(&z);
+        rz.origin = z;
+        let Verdict::Rewrite(w) = decide_entry(&ez, &rz, &found, None) else {
+            panic!()
+        };
+        assert_eq!((&w[5..21], &w[21..]), (&[0u8; 16][..], &rst.fid[..]));
+        let leave = |e: &Entry, rec: &Paired, f: &Found, u: Option<[u8; 16]>, what: &str| {
+            match decide_entry(e, rec, f, u) {
+                Verdict::Leave(w) => assert!(w.contains(what), "{what}: {w}"),
+                v => panic!("{what}: {v:?}"),
+            }
+        };
+        // Its lower path isn't the one dump paired (another redirect).
+        let mut moved = e.clone();
+        moved.lower = Some("cups/other".into());
+        leave(
+            &moved,
+            &rec,
+            &found,
+            fsid,
+            "not cups/printers.conf as the dump paired",
+        );
+        moved.lower = None;
+        leave(&moved, &rec, &found, fsid, "is none as restored");
+        // No restored lower file there, or another type.
+        leave(&e, &rec, &None, fsid, "has no cups/printers.conf");
+        leave(
+            &e,
+            &rec,
+            &Some((rst.clone(), Kind::Dir, (2, 268))),
+            fsid,
+            "is a directory",
+        );
+        // The restored UUID isn't the source's, or wasn't read.
+        leave(&e, &rec, &found, Some([0x11; 16]), "not the source's");
+        leave(&e, &rec, &found, None, "couldn't be read");
+        // The restored value isn't what the dump paired.
+        let mut changed = e.clone();
+        changed.origin[30] ^= 1;
+        leave(&changed, &rec, &found, fsid, "changed after the dump");
+        // A dump value that isn't a lower handle.
+        let mut ru = rec.clone();
+        ru.origin[3] = FLAG_PATH_UPPER;
+        leave(&e, &ru, &found, fsid, "isn't a lower handle");
+    }
+
+    /// Hard links of one upper inode: written once, and only when every
+    /// paired name agrees.
+    #[test]
+    fn agrees_on_hard_links() {
+        let b = unhex(SRC_A).unwrap();
+        let es = [
+            entry("h1", Some("h1"), &b, Kind::File, 7),
+            entry("h2", Some("h2"), &b, Kind::File, 7),
+            entry("solo", Some("solo"), &b, Kind::File, 8),
+            entry("unpaired", Some("x"), &b, Kind::File, 9),
+        ];
+        let rw = |x: u8| Some(Verdict::Rewrite(vec![x]));
+        let mut v = vec![rw(1), rw(1), rw(2), None];
+        assert_eq!(agree_on_inodes(&es, &mut v), [true, false, true, false]);
+        // Two names wanting different files: both left.
+        let mut v = vec![rw(1), rw(3), rw(2), None];
+        assert_eq!(agree_on_inodes(&es, &mut v), [false, false, true, false]);
+        assert!(matches!(&v[0], Some(Verdict::Leave(w)) if w.contains("h1, h2")));
+        assert!(matches!(&v[1], Some(Verdict::Leave(_))));
+        // One name left: the other isn't written either.
+        let mut v = vec![Some(Verdict::Leave("x".into())), rw(1), None, None];
+        assert_eq!(agree_on_inodes(&es, &mut v), [false; 4]);
+        assert!(matches!(&v[1], Some(Verdict::Leave(_))));
+        // Already the value through one name, wanted through the other.
+        let mut cur = es.to_vec();
+        cur[0].origin = vec![1];
+        cur[1].origin = vec![1];
+        let mut v = vec![Some(Verdict::Current), rw(1), None, None];
+        assert_eq!(agree_on_inodes(&cur, &mut v), [false, true, false, false]);
     }
 
     /// The lower's file at a path, looked up from the lower's descriptor
@@ -1541,6 +2418,14 @@ mod tests {
         assert_eq!(main(&s(&["--source", "x", "/a", "/b"])), 2);
         assert_eq!(main(&s(&["--source-uuid", "x", "/a", "/b"])), 2);
         assert_eq!(main(&s(&["/a", "/b", "--what"])), 2);
+        assert_eq!(main(&s(&["/a", "/b", "--entries"])), 2);
+        assert_eq!(
+            parse_args(&s(&["--entries", "-", "/a", "/b"]))
+                .unwrap()
+                .entries
+                .as_deref(),
+            Some("-")
+        );
         let d = crate::testutil::TempDir::new("ovlorigin");
         let root = std::fs::canonicalize(d.path()).unwrap();
         let (u, l) = (root.join("upper"), root.join("lower"));
@@ -1630,5 +2515,515 @@ mod tests {
             before.text(),
             fs_uuid(&root).map(|u| crate::bytes::uuid(&u))
         );
+    }
+
+    /// Mounts made by `restored_btrfs_end_to_end`, unmounted when dropped
+    /// (last first): loop devices made by `mount -o loop` go with them.
+    #[cfg(target_os = "linux")]
+    struct Mounts(Vec<PathBuf>);
+
+    #[cfg(target_os = "linux")]
+    impl Mounts {
+        fn mount(&mut self, args: &[&str], at: &Path) {
+            std::fs::create_dir_all(at).unwrap();
+            let ok = std::process::Command::new("mount")
+                .args(args)
+                .arg(at)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "mount {args:?} {}", at.display());
+            self.0.push(at.to_path_buf());
+        }
+
+        /// A mount that may fail: whether it did.
+        fn try_mount(&mut self, args: &[&str], at: &Path) -> bool {
+            std::fs::create_dir_all(at).unwrap();
+            let ok = std::process::Command::new("mount")
+                .args(args)
+                .arg(at)
+                .status()
+                .unwrap()
+                .success();
+            if ok {
+                self.0.push(at.to_path_buf());
+            }
+            ok
+        }
+
+        fn umount(&mut self, at: &Path) {
+            let ok = std::process::Command::new("umount")
+                .arg(at)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "umount {}", at.display());
+            self.0.retain(|p| p != at);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Mounts {
+        fn drop(&mut self) {
+            for p in self.0.iter().rev() {
+                let ok = std::process::Command::new("umount")
+                    .arg(p)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    let _ = std::process::Command::new("umount")
+                        .arg("-l")
+                        .arg(p)
+                        .status();
+                }
+            }
+        }
+    }
+
+    /// `sh -c SCRIPT` in DIR, which must succeed.
+    #[cfg(target_os = "linux")]
+    fn sh(dir: &Path, script: &str) {
+        let ok = std::process::Command::new("sh")
+            .arg("-ec")
+            .arg(script)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "in {}: {script}", dir.display());
+    }
+
+    /// The lower tree both "filesystems" get: (path, contents), directories
+    /// ending in `/`, links as `->TARGET`.  Hard links: `hl2` is `hl1`.
+    #[cfg(target_os = "linux")]
+    const LOWER: &[(&str, &str)] = &[
+        ("machine-id", "src-machine-id\n"),
+        ("hostname", "steamdeck\n"),
+        ("os-release", "ID=steamos\n"),
+        ("brlapi.key", "key\n"),
+        ("mvme", "moved metacopy\n"),
+        ("af", "renamed after a data copy-up\n"),
+        ("gone", "deleted from the lower\n"),
+        ("hl1", "hard linked\n"),
+        ("lk", "->machine-id"),
+        ("cups/", ""),
+        ("cups/printers.conf", "printers\n"),
+        ("cups/classes.conf", "classes\n"),
+        ("ssh/", ""),
+        ("ssh/sshd_config", "PermitRootLogin no\n"),
+        ("dirmv/", ""),
+        ("dirmv/f", "in a renamed dir\n"),
+        ("dirmv/keep", "untouched in a renamed dir\n"),
+        ("deep/", ""),
+        ("deep/dd/", ""),
+        ("deep/dd/x", "moved across dirs\n"),
+    ];
+
+    /// LOWER made below DIR, in ORDER (its indexes; the hard link last).
+    #[cfg(target_os = "linux")]
+    fn make_lower(dir: &Path, order: &[usize]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for i in order {
+            let (p, c) = LOWER[*i];
+            let path = dir.join(p.trim_end_matches('/'));
+            if p.ends_with('/') {
+                std::fs::create_dir_all(&path).unwrap();
+            } else if let Some(t) = c.strip_prefix("->") {
+                std::os::unix::fs::symlink(t, &path).unwrap();
+            } else {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, c).unwrap();
+            }
+        }
+        std::fs::hard_link(dir.join("hl1"), dir.join("hl2")).unwrap();
+    }
+
+    /// What `read_all` read: each file's bytes and `st_ino`, by path.
+    #[cfg(target_os = "linux")]
+    type Reads = std::collections::BTreeMap<String, (Vec<u8>, u64)>;
+
+    /// Every file below DIR read (regular files' bytes, links' targets),
+    /// with its (`st_ino`) and the errors, by path.
+    #[cfg(target_os = "linux")]
+    fn read_all(dir: &Path) -> (Reads, Vec<String>) {
+        use std::os::unix::fs::MetadataExt;
+        let (mut out, mut errs) = (std::collections::BTreeMap::new(), Vec::new());
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            let rd = match std::fs::read_dir(&d) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    errs.push(format!("{}: {e}", d.display()));
+                    continue;
+                }
+            };
+            for de in rd {
+                let p = de.unwrap().path();
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+                let md = match std::fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        errs.push(format!("{rel}: stat: {e}"));
+                        continue;
+                    }
+                };
+                let body = if md.is_dir() {
+                    todo.push(p.clone());
+                    Ok(Vec::new())
+                } else if md.file_type().is_symlink() {
+                    std::fs::read_link(&p).map(|t| t.to_string_lossy().as_bytes().to_vec())
+                } else {
+                    std::fs::read(&p)
+                };
+                match body {
+                    Ok(b) => {
+                        out.insert(rel, (b, md.ino()));
+                    }
+                    Err(e) => errs.push(format!("{rel}: {e}")),
+                }
+            }
+        }
+        (out, errs)
+    }
+
+    /// As root, the main proof (`BKO_OVL_BTRFS=BLANK.img cargo test --
+    /// --ignored --nocapture restored_btrfs_end_to_end`; BLANK.img a freshly
+    /// made btrfs image, else `mkfs.btrfs` makes one): a btrfs "rootfs" with
+    /// /etc and an ext4 "var" with the upper, overlaid as `SteamOS` 3.8
+    /// does (`index=on,redirect_dir=on,metacopy=on`), entries copied up
+    /// every way (data, metacopy, a renamed metacopy file and directories,
+    /// relative and absolute redirects, hard links through the index, a
+    /// symlink, a file renamed after a data copy-up, one whose lower file
+    /// went); dump's pairing; then the "restore": the same filesystem made
+    /// anew (same fsid) with other files first, so every inode is another
+    /// (and the old handles may decode to unrelated ones), the upper copied
+    /// with its xattrs.  ovl-origin with the dump's pairs; each rewritten
+    /// value is the kernel's own (a fresh copy-up of the same files on the
+    /// restored lower), and the overlay then mounts with the index on and
+    /// every file reads.
+    #[test]
+    #[ignore = "root only: loop devices, btrfs, overlayfs"]
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    fn restored_btrfs_end_to_end() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::MetadataExt;
+        let d = crate::testutil::TempDir::new("ovlorigin-e2e");
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let mut m = Mounts(Vec::new());
+        let (src_img, rst_img, var_img) = (
+            root.join("src.img"),
+            root.join("rst.img"),
+            root.join("var.img"),
+        );
+        if let Some(b) = std::env::var_os("BKO_OVL_BTRFS") {
+            std::fs::copy(&b, &src_img).unwrap();
+        } else {
+            std::fs::File::create(&src_img)
+                .unwrap()
+                .set_len(160 << 20)
+                .unwrap();
+            let ok = std::process::Command::new("mkfs.btrfs")
+                .args(["-q", "-f"])
+                .arg(&src_img)
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(
+                ok,
+                "mkfs.btrfs failed or isn't there: give a blank btrfs image as BKO_OVL_BTRFS"
+            );
+        }
+        std::fs::copy(&src_img, &rst_img).unwrap();
+        std::fs::File::create(&var_img)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        sh(&root, "mkfs.ext4 -q -F var.img");
+        let (rootfs, var, ovl) = (root.join("rootfs"), root.join("var"), root.join("ovl"));
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        m.mount(&["-o", "loop", &s(&src_img)], &rootfs);
+        m.mount(&["-o", "loop", &s(&var_img)], &var);
+        let lower = rootfs.join("etc");
+        let n = LOWER.len();
+        make_lower(&lower, &(0..n).collect::<Vec<_>>());
+        sh(&root, "sync");
+        let (upper, work) = (var.join("upper"), var.join("work"));
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let opts = |u: &Path, w: &Path, l: &Path| {
+            format!(
+                "lowerdir={},upperdir={},workdir={},index=on,redirect_dir=on,metacopy=on",
+                l.display(),
+                u.display(),
+                w.display()
+            )
+        };
+        m.mount(
+            &[
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &opts(&upper, &work, &lower),
+            ],
+            &ovl,
+        );
+        sh(
+            &ovl,
+            "echo changed > machine-id
+             chmod 600 cups/printers.conf brlapi.key
+             echo 'PermitRootLogin yes' > ssh/sshd_config
+             chmod 600 mvme && mv mvme mvme2
+             echo changed > dirmv/f && mv dirmv dirmv2
+             mv deep/dd ddtop
+             echo more >> af && mv af af2
+             echo more >> gone
+             echo more >> hl1 && touch hl2
+             chown -h 1:1 lk
+             echo new > brand-new",
+        );
+        m.umount(&ovl);
+        // The source's lower file `gone` goes (an update would replace it).
+        std::fs::remove_file(lower.join("gone")).unwrap();
+        sh(&root, "sync");
+        let fsid = fs_uuid(&lower).unwrap();
+        let root_h = handle_beneath(&rootfs, "etc").unwrap();
+        // dump.
+        let (entries, errs) = read_upper(&upper).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let (pairs, unpaired, errs) = pair_lower(&entries, &rootfs, "etc", Some(fsid)).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        for e in &entries {
+            eprintln!(
+                "source upper: {} ({:?}{}, lower {:?}): {}",
+                e.rel.display(),
+                e.kind,
+                if e.metacopy { ", metacopy" } else { "" },
+                e.lower,
+                hex(&e.origin)
+            );
+        }
+        let paired: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|p| (p.path.as_str(), p.lower.as_str()))
+            .collect();
+        eprintln!("paired: {paired:?}; {unpaired} unpaired");
+        for want in [
+            ("machine-id", "machine-id"),
+            ("cups", "cups"),
+            ("cups/printers.conf", "cups/printers.conf"),
+            ("brlapi.key", "brlapi.key"),
+            ("ssh", "ssh"),
+            ("ssh/sshd_config", "ssh/sshd_config"),
+            ("mvme2", "mvme"),
+            ("dirmv2", "dirmv"),
+            ("dirmv2/f", "dirmv/f"),
+            ("deep", "deep"),
+            ("ddtop", "deep/dd"),
+            ("hl1", "hl1"),
+            ("hl2", "hl2"),
+            ("lk", "lk"),
+        ] {
+            assert!(paired.contains(&want), "{want:?} not in {paired:?}");
+        }
+        // Renamed after a data copy-up (no redirect: its origin names af),
+        // and one whose lower file went: not paired.
+        for p in ["af2", "gone"] {
+            assert!(entries.iter().any(|e| e.rel == Path::new(p)), "{p}");
+            assert!(!paired.iter().any(|(x, _)| *x == p), "{p}");
+        }
+        let source_reads = {
+            m.mount(
+                &[
+                    "-t",
+                    "overlay",
+                    "overlay",
+                    "-o",
+                    &format!("{},ro", opts(&upper, &work, &lower)),
+                ],
+                &ovl,
+            );
+            let r = read_all(&ovl);
+            m.umount(&ovl);
+            assert!(r.1.is_empty(), "{:?}", r.1);
+            r.0
+        };
+        m.umount(&rootfs);
+
+        // The restore: the rootfs made anew, other files first (every
+        // inode another); the upper copied with its xattrs and hard links,
+        // the work dir wiped (as SteamOS's hooks do at every boot).
+        m.mount(&["-o", "loop", &s(&rst_img)], &rootfs);
+        for i in 0..40 {
+            std::fs::write(rootfs.join(format!("fill{i:02}")), "f").unwrap();
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.reverse();
+        // Directories before what is in them.
+        order.sort_by_key(|i| LOWER[*i].0.matches('/').count());
+        make_lower(&lower, &order);
+        std::fs::remove_file(lower.join("gone")).unwrap();
+        sh(&root, "sync");
+        assert_eq!(fs_uuid(&lower).unwrap(), fsid);
+        sh(
+            &var,
+            "cp -a upper upper.new && rm -rf upper work && mv upper.new upper && mkdir work && cp -a upper upper.rootonly && mkdir work.rootonly",
+        );
+        let lfd = open_lower(&lower).unwrap();
+        let mut stale_other = Vec::new();
+        for e in entries.iter().filter(|e| e.kind != Kind::Dir) {
+            let d = decode(&lfd, &tried_handle(&e.origin, Some(fsid)).unwrap());
+            if let Decoded::Inode(..) = d {
+                stale_other.push(e.rel.display().to_string());
+            }
+        }
+        eprintln!("source origins that decode to some restored inode: {stale_other:?}");
+        // With the index on, the restored overlay doesn't mount as it is.
+        assert!(!m.try_mount(
+            &[
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &opts(&upper, &work, &lower)
+            ],
+            &ovl
+        ));
+
+        // The root alone (what ovl-origin did before): what reads.
+        let args = |u: &Path| Args {
+            source: Some(root_h.clone()),
+            source_uuid: Some(fsid),
+            what: Some("test".into()),
+            entries: None,
+            upper: s(u),
+            lower: s(&lower),
+        };
+        assert_eq!(run(&args(&var.join("upper.rootonly")), None), 0);
+        m.mount(
+            &[
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &opts(
+                    &var.join("upper.rootonly"),
+                    &var.join("work.rootonly"),
+                    &lower,
+                ),
+            ],
+            &ovl,
+        );
+        let (_, errs) = read_all(&ovl);
+        m.umount(&ovl);
+        eprintln!("with the root's origin alone rewritten, reads that fail: {errs:?}");
+
+        // ovl-origin with the dump's pairs, the JSON way.
+        let json = crate::json::Value::Arr(pairs.iter().map(Paired::json).collect()).compact();
+        let (map, bad) = read_pairs(&json);
+        assert!(bad.is_empty());
+        assert_eq!(run(&args(&upper), Some(&map)), 0);
+        let get = |p: &Path| get_xattr(p).unwrap();
+        for p in &pairs {
+            let (h, ..) = lower_lookup(&lfd, Path::new(&p.lower)).unwrap().unwrap();
+            let want = encode(&Fb {
+                flags: cpu_endian(),
+                uuid: fsid,
+                handle: h,
+            })
+            .unwrap();
+            assert_eq!(get(&upper.join(&p.path)), Some(want), "{}", p.path);
+        }
+        for p in ["af2", "gone"] {
+            let e = entries.iter().find(|e| e.rel == Path::new(p)).unwrap();
+            assert_eq!(get(&upper.join(p)), Some(e.origin.clone()), "{p} left");
+        }
+        // A second run: everything current, nothing written.
+        let before: BTreeMap<String, Option<Vec<u8>>> = pairs
+            .iter()
+            .map(|p| (p.path.clone(), get(&upper.join(&p.path))))
+            .collect();
+        assert_eq!(run(&args(&upper), Some(&map)), 0);
+        for (p, v) in &before {
+            assert_eq!(&get(&upper.join(p)), v, "{p}");
+        }
+
+        // The kernel's own values: the same files copied up afresh on the
+        // restored lower.
+        let (ku, kw) = (var.join("kupper"), var.join("kwork"));
+        std::fs::create_dir_all(&ku).unwrap();
+        std::fs::create_dir_all(&kw).unwrap();
+        m.mount(
+            &["-t", "overlay", "overlay", "-o", &opts(&ku, &kw, &lower)],
+            &ovl,
+        );
+        sh(
+            &ovl,
+            "echo changed > machine-id
+             chmod 600 cups/printers.conf brlapi.key
+             echo 'PermitRootLogin yes' > ssh/sshd_config
+             chmod 600 mvme
+             echo changed > dirmv/f
+             chmod 700 deep/dd
+             echo more >> hl1 && touch hl2
+             chown -h 1:1 lk",
+        );
+        m.umount(&ovl);
+        for (ours, kernels) in [
+            ("machine-id", "machine-id"),
+            ("cups", "cups"),
+            ("cups/printers.conf", "cups/printers.conf"),
+            ("brlapi.key", "brlapi.key"),
+            ("ssh", "ssh"),
+            ("ssh/sshd_config", "ssh/sshd_config"),
+            ("mvme2", "mvme"),
+            ("dirmv2", "dirmv"),
+            ("dirmv2/f", "dirmv/f"),
+            ("deep", "deep"),
+            ("ddtop", "deep/dd"),
+            ("hl1", "hl1"),
+            ("hl2", "hl2"),
+            ("lk", "lk"),
+        ] {
+            let k = get(&ku.join(kernels));
+            assert!(k.is_some(), "the kernel wrote no origin on {kernels}");
+            assert_eq!(
+                get(&upper.join(ours)),
+                k,
+                "{ours} vs the kernel's {kernels}"
+            );
+        }
+
+        // The restored overlay, as SteamOS 3.8 mounts it: every file reads,
+        // with the source's contents.
+        m.mount(
+            &[
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &opts(&upper, &work, &lower),
+            ],
+            &ovl,
+        );
+        let (got, errs) = read_all(&ovl);
+        assert!(errs.is_empty(), "{errs:?}");
+        let strip = |m: &Reads| -> BTreeMap<String, Vec<u8>> {
+            m.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect()
+        };
+        assert_eq!(strip(&got), strip(&source_reads));
+        assert_eq!(got["cups/printers.conf"].0, b"printers\n");
+        assert_eq!(got["mvme2"].0, b"moved metacopy\n");
+        assert_eq!(got["ddtop/x"].0, b"moved across dirs\n");
+        assert_eq!(got["dirmv2/keep"].0, b"untouched in a renamed dir\n");
+        assert_eq!(got["hl1"].1, got["hl2"].1, "hard links: one inode");
+        // A copied-up file now has its restored lower file's inode number
+        // (as after a fresh copy-up), when overlayfs maps it so.
+        let lo = std::fs::metadata(lower.join("machine-id")).unwrap().ino();
+        eprintln!(
+            "machine-id: st_ino {} through the overlay, {lo} on the restored lower",
+            got["machine-id"].1
+        );
+        m.umount(&ovl);
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Promote the shared binary sets of ~/backotter-work, bko-bin, cmp-bin and
-# holt-bin, from a build host to the other KVM test hosts, each file checked
+# Promote the shared binary sets of ~/backotter-work, bko-bin, cmp-bin,
+# holt-bin and rescue-bin, from a build host to the other KVM test hosts, each file checked
 # there by its sha256.  Run it here, on the Mac, by hand: it changes the sets
 # that every host's images (img-one.sh), comparisons (cmp-run.sh) and tests
 # take, so no test run starts it.
@@ -21,8 +21,19 @@
 # to be big).  The default is still the table's first build host (chopin):
 # a default that moved would promote another host's older set, so name the
 # host whose sets are the ones to spread.
-# --sets: comma-separated, of bko-bin cmp-bin holt-bin
-# (default all three).
+# --sets: comma-separated, of bko-bin cmp-bin holt-bin rescue-bin
+# (default all four).
+#
+# rescue-bin is bko-rescue's set (stick/img-refresh-rescue.sh writes it,
+# PLATFORM/bko-rescue and PLATFORM/COMMIT for eight platforms, linux-arm64
+# among them, and one SHA256SUMS at its top; docs/design/rescue-tui.md, RT9),
+# read by the images as holt-bin is, so it goes as holt-bin does (the image
+# locks, the round's refusal).  Two more checks before it goes: a source with
+# no PLATFORM/bko-rescue (no rescue-bin, or an empty one) promotes nothing
+# and says so, not a failure (bko-rescue is optional until RT13); and a
+# source whose SHA256SUMS is missing (a refresh cut short) or lacks a line
+# for one of its PLATFORM/bko-rescue is promoted nowhere: an unsealed set
+# would pass the sha256 checks and be refused by the next image round.
 #
 # For each set: on the source, every SHA256SUMS in the set must check
 # (sha256sum -c), and a manifest of every file's sha256 (and every symlink's
@@ -36,7 +47,7 @@
 # place with rsync --delay-updates (every changed file renamed in at the
 # end), and checked again.  While an image round holds a host
 # (images/.round.lock there, img-speed.md C10, D16: stick/img-round.sh run,
-# from its facts to the end of its fan-out), its bko-bin and holt-bin are
+# from its facts to the end of its fan-out), its bko-bin, holt-bin and rescue-bin are
 # refused and left as they were, said with the round's name: a set that moved
 # between two of the round's units would mix its images' binaries.  The
 # install holds a shared flock on that file, so no round starts meanwhile;
@@ -64,7 +75,7 @@ set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 W=${BKO_WORK_REMOTE:-backotter-work}
-ALL_SETS="bko-bin cmp-bin holt-bin"
+ALL_SETS="bko-bin cmp-bin holt-bin rescue-bin"
 PLATFORMS="linux linux-arm64 freebsd netbsd openbsd dragonfly illumos haiku"
 die() { echo "promote-bins: $*" >&2; exit 2; }
 log() { echo "$(date '+%H:%M:%S') $*"; }
@@ -157,12 +168,24 @@ LINKS
     return $bad
 }
 round_free() {  # SET [FD]: 0 unless an image round holds this host and SET is one its images read
-    case $1 in bko-bin|holt-bin) ;; *) return 0 ;; esac
+    case $1 in bko-bin|holt-bin|rescue-bin) ;; *) return 0 ;; esac
     [ -d images ] || return 0
     eval "exec ${2:-3}>>images/.round.lock" || return 0
     flock -n -s "${2:-3}" && return 0
     echo "image round $(head -n 1 images/.round.lock 2>/dev/null | cut -c1-120) holds this host (images/.round.lock): $1 left as it was; promote once the round has ended" >&2
     return 5
+}
+sealed() {  # SET: 4 when it has no PLATFORM/bko-rescue; else 0 when its SHA256SUMS has a line for each
+    local n f bad=0
+    [ -d "$1" ] || return 4
+    n=$(cd "$1" && find . -mindepth 2 -maxdepth 2 -type f -name bko-rescue | wc -l)
+    [ "$n" -gt 0 ] || return 4
+    [ -f "$1/SHA256SUMS" ] || { echo "$1 has $((n)) bko-rescue and no SHA256SUMS (a refresh cut short: rerun stick/img-refresh-rescue.sh)" >&2; return 1; }
+    for f in $(cd "$1" && find . -mindepth 2 -maxdepth 2 -type f -name bko-rescue | sed 's|^\./||' | LC_ALL=C sort); do
+        awk -v f="$f" '{ n = $2; sub(/^\*/, "", n) } n == f { ok = 1 } END { exit !ok }' "$1/SHA256SUMS" ||
+            { echo "$1/$f has no line in $1/SHA256SUMS (rerun stick/img-refresh-rescue.sh)" >&2; bad=1; }
+    done
+    return $bad
 }
 install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image builds' locks
     local set_=$1 stage=$2 n=4 p
@@ -184,6 +207,7 @@ install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image bui
 case $op in
     sums) sums "$1" ;;
     selfcheck) selfcheck "$1" ;;
+    sealed) sealed "$1" ;;
     verify) verify "$1" ;;
     stage) case $1 in .promote-*) rm -rf "$1" && mkdir -p "$1" ;; *) exit 2 ;; esac ;;
     drop) case $1 in .promote-*) rm -rf "$1" ;; *) exit 2 ;; esac ;;
@@ -223,6 +247,18 @@ trap cleanup EXIT
 failed=""
 log "promoting ${sets// /, } from $from ($src:$W) to $targets$([[ $dry == yes ]] && echo " (dry run: nothing is written)")"
 for set in $sets; do
+    if [[ $set == rescue-bin ]]; then
+        remote "$src" sealed "$set"
+        rc=$?
+        case $rc in
+            0) ;;
+            4) log "$set: none on $from (no PLATFORM/bko-rescue in $from:$W/$set): nothing to promote (bko-rescue is optional until RT13)"
+               continue ;;
+            *) log "$set: FAILED: $from:$W/$set isn't sealed (its SHA256SUMS is missing or lacks a bko-rescue; exit $rc): promoted nowhere"
+               failed+=" $set@$from"
+               continue ;;
+        esac
+    fi
     if ! remote "$src" selfcheck "$set"; then
         log "$set: FAILED: a SHA256SUMS in $from:$W/$set doesn't check (or it has no $set): promoted nowhere"
         failed+=" $set@$from"

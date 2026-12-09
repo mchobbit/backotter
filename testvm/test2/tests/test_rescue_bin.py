@@ -28,6 +28,7 @@ sys.path.insert(0, HERE)
 
 import test_img_inputs as TI  # noqa: E402
 import test_img_round as TR  # noqa: E402
+import test_round_dist as RD  # noqa: E402
 from t2lib import tool_img  # noqa: E402
 
 R = TR.R
@@ -638,6 +639,110 @@ class BinCheck(unittest.TestCase):
         r = self.bincheck("static", "--rescue", self.rb)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.stdout.count("SKIP static rescue/"), 2)
+
+
+RB_W = "backotter-work"
+
+
+@unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
+class PromoteRescue(unittest.TestCase):
+    """testvm/promote-bins.sh carries rescue-bin as it carries holt-bin: checked by a manifest,
+    under the image locks, refused while a round holds the host; none on the source is said and
+    skipped (optional until RT13); an unsealed source (no SHA256SUMS, or a bko-rescue without its
+    line) goes nowhere; an arm64 host gets linux-arm64/ alone."""
+
+    def setUp(self):
+        self.w = RD.World()
+        self.addCleanup(self.w.close)
+        self.rb = f"{RB_W}/rescue-bin"
+        for p in ("linux", "linux-arm64", "freebsd"):
+            self.w.put("chopin", f"{self.rb}/{p}/bko-rescue", f"rescue {p}\n", 0o755)
+            self.w.put("chopin", f"{self.rb}/{p}/COMMIT", R40 + "\n")
+        self.seal()
+        self.w.put("chopin", f"{RB_W}/holt-bin/linux/bko-holt", "holt linux\n", 0o755)
+        os.makedirs(os.path.join(self.w.home("chopin"), RB_W, "images"))
+        for h in ("cage", "bigfoot"):
+            os.makedirs(os.path.join(self.w.home(h), RB_W))
+
+    def seal(self, skip=()):
+        # (img-refresh-rescue.sh's SHA256SUMS: "SHA256  PLATFORM/bko-rescue", sorted)
+        self.w.put("chopin", f"{self.rb}/SHA256SUMS", "".join(
+            "%s  %s/bko-rescue\n" % (sha(f"rescue {p}\n"), p)
+            for p in sorted(("linux", "linux-arm64", "freebsd")) if p not in skip))
+
+    def pb(self, *args):
+        return self.w.run([RD.PROMOTE] + list(args))
+
+    def test_dry_run_then_promote_then_up_to_date(self):
+        r = self.pb("--dry-run", "--sets", "rescue-bin", "cage")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: would copy 7 of 7 files", r.stdout)
+        self.assertEqual(os.listdir(os.path.join(self.w.home("cage"), RB_W)), [])
+        r = self.pb("--sets", "rescue-bin", "cage")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: 7 of 7 files copied from chopin, all 7 checked by sha256", r.stdout)
+        self.assertEqual(self.w.files("cage", self.rb), self.w.files("chopin", self.rb))
+        r = self.pb("--sets", "rescue-bin", "cage")
+        self.assertIn("cage rescue-bin: up to date (7 files)", r.stdout)
+
+    def test_a_default_promotion_takes_it(self):
+        r = self.pb("--dry-run", "cage")
+        self.assertIn("promoting bko-bin, cmp-bin, holt-bin, rescue-bin from chopin", r.stdout)
+        self.assertIn("cage rescue-bin: would copy 7 of 7 files", r.stdout)
+
+    def test_none_on_the_source_is_said_and_skipped(self):
+        shutil.rmtree(os.path.join(self.w.home("chopin"), self.rb))
+        r = self.pb("--sets", "holt-bin,rescue-bin", "cage")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rescue-bin: none on chopin (no PLATFORM/bko-rescue in chopin:backotter-work/rescue-bin): "
+                      "nothing to promote (bko-rescue is optional until RT13)", r.stdout)
+        self.assertIsNotNone(self.w.read("cage", f"{RB_W}/holt-bin/linux/bko-holt"))
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
+
+    def test_a_refresh_cut_short_goes_nowhere(self):
+        os.unlink(os.path.join(self.w.home("chopin"), self.rb, "SHA256SUMS"))
+        r = self.pb("--sets", "rescue-bin,holt-bin", "cage")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("rescue-bin: FAILED: chopin:backotter-work/rescue-bin isn't sealed", r.stdout)
+        self.assertIn("has 3 bko-rescue and no SHA256SUMS", r.stderr)
+        self.assertIn("FAILED: rescue-bin@chopin", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
+        self.assertIsNotNone(self.w.read("cage", f"{RB_W}/holt-bin/linux/bko-holt"))   # the others still go
+
+    def test_a_bko_rescue_without_its_line_goes_nowhere(self):
+        self.seal(skip=("freebsd",))
+        r = self.pb("--sets", "rescue-bin", "cage")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("freebsd/bko-rescue has no line in", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
+
+    def test_a_source_whose_sums_dont_check_goes_nowhere(self):
+        self.w.put("chopin", f"{self.rb}/linux/bko-rescue", "changed\n", 0o755)
+        r = self.pb("--sets", "rescue-bin", "cage")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("rescue-bin: FAILED: a SHA256SUMS in chopin:backotter-work/rescue-bin doesn't check", r.stdout)
+
+    def test_a_round_holding_the_host_refuses_it(self):
+        self.w.put("cage", f"{RB_W}/images/.round.lock", "r9 (img-round.sh from mac, since now, pid 1)\n")
+        self.w.flag("round-held")
+        r = self.pb("--sets", "rescue-bin", "cage")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: REFUSED: image round r9", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
+
+    def test_a_held_image_lock_refuses_that_host(self):
+        os.makedirs(os.path.join(self.w.home("cage"), RB_W, "images"))
+        self.w.flag("lock-held")
+        r = self.pb("--sets", "rescue-bin", "cage")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is held (an image build of", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb, "linux")))
+
+    def test_an_arm64_host_gets_linux_arm64_alone(self):
+        r = self.pb("--sets", "rescue-bin", "bigfoot")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.w.files("bigfoot", self.rb)), ["linux-arm64/COMMIT", "linux-arm64/bko-rescue"])
+        self.assertIn("bigfoot rescue-bin: 2 of 2 files copied from chopin (its arm64 directories: linux-arm64)", r.stdout)
 
 
 if __name__ == "__main__":

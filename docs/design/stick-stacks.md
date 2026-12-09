@@ -850,6 +850,82 @@ Open, for the farm runs to show:
   array is.
 - The restored guests boot on NVMe disks (the stick sees them so).
 
+## S4-S5 code (2026-12-09)
+
+All of S4 and S5 is written and unit-tested on the Mac; nothing has run on
+the farm (the user's instruction).  Commits: Holt phase 0e1fc873, 9ea3cd99
+(D10), 93b6b73e (D9), d68ec16e (`--keep-luks-header all`), df17d65d; S4
+5461c8cc; S5 09bf8a05; review fixes 124f1901 (holt), 4464dc33 (scripts),
+544130aa (Q38's /run case).
+
+What is built:
+- `bko-holt source open` mounts D9's filesystems read-only (`abroot_init`,
+  `esp_cbm`, `esp_gpt_auto`, `esp_copy` under /run/bko-esp on a tmpfs that
+  carries the root's /run metadata), each only over an empty, unmounted
+  directory of the root: nothing the root has is hidden from the backup.
+  gpt-auto's mount options are the installed generator's (fmask=0177 or
+  umask=0077).
+- The dump (D10: fstab's ESP first) lists the tree ESPs in boot.esps once
+  (proxmox-boot-tool's and TrueNAS's own reading wins) and in
+  backup_sources with source open's options; a dump in an opened source
+  marks an ESP at /efi or /boot with no fstab line `"gpt_auto": true`.
+- load mounts the tree ESPs with those options (less ro) and removes them
+  first in the boot stage; it mounts a `gpt_auto` ESP where the dump had it.
+  A running dump's restore is unchanged (no gpt-auto mount: that would need
+  your approval); GRUB never installs onto a tree ESP.
+- `bko-stick-backup` opens stacked disks through `source open` (passphrases
+  asked into RAM, never argv), keeps every LUKS2 header in the snapshot,
+  tags degraded:NAME and partial:N (PARTIAL says which paths are left out
+  and which are in it without metadata).
+- `bko-stick-restore` heals or builds degraded (a missing disk's fstab vfat
+  or swap UUID goes to the disk added in its place), fetches kept headers,
+  checks every old passphrase (typed, `--passphrase-file` or `--key-file`,
+  all in RAM) against its header before ERASE, and lists what to enrol
+  again (TPM2/FIDO2/clevis tokens, LUKS1's other keyslots).
+- Deferred, pre-existing: load creates every md array `--assume-clean`,
+  RAID5/6 included (parity of never-written stripes stays wrong).
+
+Farm runs owed (all under `cmp-run.sh --reserve`, from a copy of this
+checkout at ~/backotter-work/stickstacks-wt, hosts by `pick-host`, then your
+OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
+
+1. holt on Linux: `testvm/holt-warm test mac-main-stacks` (expect no
+   failures; on the Mac 12 tests fail only there, and the lib tests build
+   only with ovlorigin's `open_tree_sees_beneath` gated to Linux), then
+   `testvm/test2/t2 self-test`.
+2. The QEMU cases, on two hosts (S6):
+   `python3 stickstacks-wt/testvm/realworld/stick-backup-qemu.py IMG
+   ~/backotter-work/vms/ubuntu26-uefi ~/backotter-work/vms/ubuntu26-luks
+   /mnt/bko-ram/stacks --holt BKO_HOLT --cases Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42`.
+   Each must PASS; besides each case's own checks, look at:
+   - Q35: proxmox9 lists each ESP once in boot.esps; ubuntu26-raid has its
+     `esp_copy`; vanilla3 `abroot_init`; solus `esp_cbm` (or v1's refusal on
+     plain disks, the open question in "S4 built"); a gpt-auto guest
+     `esp_gpt_auto` with its generator's options.
+   - Q36 and Q41 drop disk 1 and disk 0 (fstab's ESP); Q41's disk-0 whole
+     restore boots with /boot/efi mounted.
+   - Q37: PARTIAL ends checked (the second retag), its words and the
+     restore's dry-run mark.
+   - Q38: the new ubuntu26-raid /run case refuses, disks unchanged.
+3. fsmeta/judge comparisons, before shipping:
+   - D10 (decision 2): `stacks-d10-compare.py OLD_RUN NEW_RUN` on two
+     `ht1.sh debian13-stack` runs, bko-holt c5b5bc06 against 9ea3cd99 (the
+     steps are in the script's docstring); every difference must be in an
+     ESP.
+   - D11 (decision 3), per vfat guest G (ubuntu26-luks, debian13-stack,
+     ubuntu26-raid, fedora44, leap16): Q35 for G alone with
+     `--save-repos /mnt/bko-ram/d11-G/repos`, then
+     `stacks-d11-running.sh --guest G --rustic RUSTIC_BKO --out
+     /mnt/bko-ram/d11-G/running`, then `sudo stacks-d11-compare.py --rustic
+     RUSTIC_BKO --stick /mnt/bko-ram/d11-G/repos/G --running
+     /mnt/bko-ram/d11-G/running --work /mnt/bko-ram/d11-G/compare --json
+     ~/backotter-work/stickstacks/d11-G/compare.json` (the docstrings have
+     the rest).  No difference outside atimes.
+   - The restored /run's mode, owner, xattrs and mtime against the source:
+     Q40's ubuntu26-raid round trip (`bs1-manifest --compare`); check that
+     its manifest has /run itself, else compare `stat` and `getfattr` of
+     /run by hand.
+
 ## Steps
 
 | | What | Done when | est. |

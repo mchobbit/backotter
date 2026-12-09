@@ -72,9 +72,9 @@ class Prune(unittest.TestCase):
         self.root = os.path.join(self.t, "holt-warm")
         os.makedirs(self.root)
 
-    def prune(self, *args, days="7"):
+    def prune(self, *args, days="7", env=None):
         return subprocess.run(["bash", HOST_SH, "prune", self.root, days, *args],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60, env=env)
 
     def test_stale_tag_loses_its_target_only(self):
         t = tag(self.root, "old", target="target")
@@ -158,12 +158,28 @@ class Prune(unittest.TestCase):
 
     def test_tag_with_a_process_in_it_kept(self):
         t = tag(self.root, "running")
-        p = subprocess.Popen(["sleep", "30"], cwd=os.path.join(t, "src", "holt"))
+        p = subprocess.Popen(["sleep", "300"], cwd=os.path.join(t, "src", "holt"))
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         r = self.prune()
         self.assertTrue(os.path.isdir(os.path.join(t, "target")), r.stdout)
         self.assertIn("keep running: a process has it open", r.stdout)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd") and shutil.which("readlink"), "no /proc here")
+    def test_open_paths_scan_not_a_readlink_per_fd(self):
+        # c6 gate:selftest: one readlink per process and per fd took 40 s on the controller (523
+        # processes, 8393 fds), longer than test_tag_with_a_process_in_it_kept's sleep 30 lived.
+        t = tag(self.root, "running")
+        bin_ = os.path.join(self.t, "bin")
+        n = os.path.join(self.t, "readlink.n")
+        wr(os.path.join(bin_, "readlink"),
+           f'#!/bin/sh\necho x >>"{n}"\nexec "{shutil.which("readlink")}" "$@"\n', 0o755)
+        p = subprocess.Popen(["sleep", "300"], cwd=os.path.join(t, "src", "holt"))
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        r = self.prune(env=dict(os.environ, PATH=bin_ + os.pathsep + os.environ["PATH"]))
+        self.assertIn("keep running: a process has it open", r.stdout)
+        self.assertLessEqual(len(rd(n).splitlines()), 10)
 
     @unittest.skipUnless(shutil.which("flock"), "no flock(1) here")
     def test_held_cargo_lock_kept(self):

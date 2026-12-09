@@ -349,6 +349,18 @@ Built 2026-12-09:
   with the label, flags, project ID) must match; and the restore's own
   root-compare line must say it matches.  testvm/compare/fsmeta.py already
   records and compares `/` (its `.` entry) for every other round trip.
+- **First run, 2026-12-09 (cinqcent, image 20261209.f5c0310 with a
+  bko-holt built from ede14329 via `--holt`, Q40 rocky10-lvm alone):**
+  the source's `/` 0555 root:root `system_u:object_r:root_t:s0`; the
+  restore's root-compare said "is the backup's" (mode, owner, mtime, the
+  SELinux label, flags, project ID).  Q40 still failed, not on the root:
+  D8 found `/.bko-holt` and `/.bko-holt/source-open.json` restored (load
+  leaves out `/.bko-holt` by its own path only, so a stacked run's
+  source-open.json comes back: a load change, waiting for the user), so
+  boot B's own record of `/` didn't run.  On the way it found two bugs,
+  fixed: stacked_disks' `lsblk -lnro` (util-linux 2.41 refuses it, so every
+  stacked disk was refused, 5ae226f1) and the read-back's `--password-file`
+  in /run (261affd5).  Logs: cinqcent /bkoscratch/rootmeta-20261209.
 - **Not kept:** ZFS's DOS attributes on the root (fsmeta's `dosflags`,
   ZFS only), which rustic-bko keeps for other nodes; seldom set on a Linux
   root.  A ZFS round trip (ubuntu26-zfs in Q40) whose fsmeta shows one is

@@ -2103,10 +2103,13 @@ fn tree_esp_source(e: &crate::sys::TreeEsp) -> BackupSource {
         fstype: "vfat".into(),
         source: dev.clone(),
         subvol: None,
+        // The options source open read it with (fstab's ESP's, the
+        // installed kernel's FAT defaults: D11), read-only; load mounts the
+        // restored one with them.
         mount: Some(MountHint {
             device: dev,
             fstype: "vfat".into(),
-            options: "ro".into(),
+            options: tree_esp_options(&e.options),
             command: None,
         }),
         note: Some(format!(
@@ -2114,6 +2117,65 @@ fn tree_esp_source(e: &crate::sys::TreeEsp) -> BackupSource {
             crate::boot::TREE_ESP_DIR
         )),
     }
+}
+
+/// The tree ESPs whose devices aren't among LISTED (boot.esps entries
+/// proxmox-boot-tool's or `TrueNAS`'s reading made already), by kernel name.
+fn tree_esps_unlisted<'a>(
+    tree: &'a [crate::sys::TreeEsp],
+    listed: &[String],
+) -> Vec<&'a crate::sys::TreeEsp> {
+    let kname = |d: &str| d.trim_start_matches("/dev/").to_string();
+    let listed: Vec<String> = listed.iter().map(|d| kname(d)).collect();
+    tree.iter()
+        .filter(|e| !listed.contains(&kname(&e.dev)))
+        .collect()
+}
+
+/// A tree ESP's mount options for its backup source: source open's, with
+/// `ro` first and no `rw`.
+fn tree_esp_options(opts: &str) -> String {
+    let rest: Vec<&str> = opts
+        .split(',')
+        .filter(|o| !o.is_empty() && *o != "ro" && *o != "rw")
+        .collect();
+    std::iter::once("ro")
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// In a dump made in a source the stick opened, the ESPs at /efi or /boot
+/// that no fstab line mounts: source open mounted each there as systemd's
+/// gpt-auto would (D9's `esp_gpt_auto`), and boot.esps marks it
+/// `"gpt_auto": true`, so load mounts it there for the restore.  A running
+/// dump's are left as they were (load restores their files as before), and
+/// so is clr-boot-manager's ESP at /boot (Solus: load mounts it itself).
+fn mark_gpt_auto_esps(
+    mut boot: Value,
+    sys: &Sys,
+    packages: &[crate::boot::Package],
+    fstab: &[(&mounts::FstabEntry, Option<String>)],
+) -> Value {
+    if !sys.offline_source() || crate::boot::has_package(packages, crate::boot::CBM) {
+        return boot;
+    }
+    let in_fstab = |at: &str| {
+        fstab
+            .iter()
+            .any(|(e, _)| e.vfstype != "swap" && e.file.trim_end_matches('/') == at)
+    };
+    if let Some(esps) = boot.get_mut("esps").and_then(Value::as_array_mut) {
+        for e in esps.iter_mut() {
+            let at = e.get("mounted_at").and_then(Value::as_str).map(str::to_string);
+            if let (Some(at), Value::Obj(o)) = (at, e) {
+                if matches!(at.as_str(), "/efi" | "/boot") && !in_fstab(&at) {
+                    o.push(("gpt_auto".into(), Value::Bool(true)));
+                }
+            }
+        }
+    }
+    boot
 }
 
 fn mounted_esps(ctx: &Ctx<'_>) -> Vec<(String, String)> {
@@ -2770,7 +2832,19 @@ pub fn build_with(
         .collect();
     // D9's ESPs in the tree, each read on a private mount (the tree's
     // copy is under the stick's /run, bound over the tree's for the dump).
-    for e in &tree_esps {
+    // Those proxmox-boot-tool's or TrueNAS's list already are left to them
+    // (boot.esps has each device once).
+    let listed: Vec<String> = unmounted
+        .iter()
+        .map(|(d, _, _)| d.clone())
+        .chain(
+            proxmox
+                .iter()
+                .flat_map(|p| &p.esps)
+                .filter_map(|e| e.device.clone()),
+        )
+        .collect();
+    for e in tree_esps_unlisted(&tree_esps, &listed) {
         let inv = crate::boot::read_unmounted_esp(
             sys,
             &e.dev,
@@ -2803,6 +2877,7 @@ pub fn build_with(
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);
+    let boot = mark_gpt_auto_esps(boot, sys, &packages, &fstab_resolved);
     // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).
     let storage = Value::from(storage);
     let keyboard = crate::keyboard::json(
@@ -2873,6 +2948,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// D9's tree ESPs that proxmox-boot-tool's or `TrueNAS`'s reading lists
+    /// already aren't listed again; the options a backup reads one with
+    /// are source open's, read-only.
+    #[test]
+    fn tree_esps_once_and_their_options() {
+        let te = |d: &str| crate::sys::TreeEsp {
+            dev: d.into(),
+            path: format!("/run/bko-esp/{d}"),
+            options: "ro,umask=0077,utf8".into(),
+        };
+        let tree = [te("vda2"), te("vdb2"), te("vdc1")];
+        let got: Vec<&str> = tree_esps_unlisted(&tree, &["/dev/vda2".into(), "vdb2".into()])
+            .iter()
+            .map(|e| e.dev.as_str())
+            .collect();
+        assert_eq!(got, ["vdc1"]);
+        assert_eq!(tree_esps_unlisted(&tree, &[]).len(), 3);
+        assert_eq!(tree_esp_options("ro,umask=0077,utf8"), "ro,umask=0077,utf8");
+        assert_eq!(tree_esp_options("rw,codepage=437,ro"), "ro,codepage=437");
+        assert_eq!(tree_esp_options(""), "ro");
+    }
 
     /// In a source the stick opened, the hostname is the installed
     /// system's, from its files; on the running system the kernel's, as

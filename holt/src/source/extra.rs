@@ -158,13 +158,14 @@ impl Opener<'_> {
             )?;
         } else if let Some((i, at)) = self.gpt_auto_esp(&esps) {
             let d = esps.remove(i);
-            // gpt-auto's own options for an ESP.
+            // gpt-auto's own options for an ESP, as the installed systemd has them.
+            let opts = self.gpt_auto_options();
             self.extra_mount(
                 &d,
                 &at,
                 "esp_gpt_auto",
                 "no fstab line: systemd's gpt-auto mounts the root disk's ESP here",
-                "umask=0077,noexec,nosuid,nodev",
+                opts,
             )?;
         }
         if esps.is_empty() {
@@ -242,11 +243,9 @@ impl Opener<'_> {
     /// clr-boot-manager's ESP, as `cbm_esps` in the dump finds it: the one
     /// named ESP, else the ESP type on the root's disk (by its order).
     fn cbm_esp(&self, esps: &[Dev]) -> Option<usize> {
-        let alt = &self.o.altroot;
-        if !self.root_has(&CBM)
-            || super::close::is_mounted(self.h, &format!("{alt}/boot"))
-            || !self.safe_target("/boot")
-        {
+        // A /boot of the root that holds files keeps them: the ESP goes
+        // where it hides nothing (gpt-auto's /efi, or the tree's /run).
+        if !self.root_has(&CBM) || !self.empty_dir("/boot") {
             return None;
         }
         if let Some(i) = esps.iter().position(|d| d.partlabel == "ESP") {
@@ -299,6 +298,28 @@ impl Opener<'_> {
             return Some((i, "/boot".into()));
         }
         self.empty_dir("/efi").then(|| (i, "/efi".into()))
+    }
+
+    /// The options the installed systemd's gpt-auto generator mounts an ESP
+    /// with: newer ones `fmask=0177,dmask=0077` (files 0600, directories
+    /// 0700), older ones `umask=0077`; the generator's own text says which,
+    /// so the backup records the modes the running system shows.
+    fn gpt_auto_options(&self) -> &'static str {
+        let alt = self.o.altroot.clone();
+        let newer = GPT_AUTO.iter().any(|rel| {
+            self.in_root(&alt, rel).is_some_and(|p| {
+                self.h.lexists(&p)
+                    && self
+                        .cmd(&["grep", "-a", "-q", "-F", "fmask=0177", &p])
+                        .code
+                        == Some(0)
+            })
+        });
+        if newer {
+            "fmask=0177,dmask=0077,noexec,nosuid,nodev"
+        } else {
+            "umask=0077,noexec,nosuid,nodev"
+        }
     }
 
     /// D mounted read-only at AT (a path in the tree, a real directory),
@@ -355,9 +376,9 @@ impl Opener<'_> {
             return Ok(());
         };
         let at = crate::abroot::INIT_AT;
-        if !MOUNTABLE.contains(&d.fstype.as_str()) || !self.safe_target(at) {
+        if !MOUNTABLE.contains(&d.fstype.as_str()) || !self.empty_dir(at) {
             self.note(format!(
-                "ABRoot: its init LV {} ({}) can't be mounted at {at} here (no such directory in the tree, or a type with no proven read-only mount)",
+                "ABRoot: its init LV {} ({}) can't be mounted at {at} here (no such empty, unmounted directory in the tree: a mount would hide what the root has there; or a type with no proven read-only mount)",
                 d.name, d.fstype
             ));
             return Ok(());
@@ -396,9 +417,11 @@ impl Opener<'_> {
     fn tree_esps(&mut self, esps: &[Dev]) -> R<()> {
         let alt = self.o.altroot.clone();
         let run = format!("{alt}/run");
-        if !self.safe_target("/run") || super::close::is_mounted(self.h, &run) {
+        // The tmpfs would hide whatever the root keeps in /run, or has
+        // mounted under it, from the backup: only over an empty one.
+        if !self.empty_dir("/run") {
             self.note(format!(
-                "{}: no ESP nothing mounts can go in the tree (its /run isn't an unmounted real directory)",
+                "{}: no ESP nothing mounts can go in the tree (its /run isn't an empty, unmounted real directory: a tmpfs there would hide what the root has in it from the backup)",
                 esps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
             ));
             return Ok(());

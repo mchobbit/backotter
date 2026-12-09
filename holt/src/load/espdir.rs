@@ -8,14 +8,17 @@
 //!   from the backup; the boot stage unmounts them first and removes the
 //!   directories, and puts the restored /run's times back as the backup
 //!   had them, as `crate::load::zfs_be` does /run/bko-be.
-//! - An ESP that no fstab line mounts but the dump has in a backup source
-//!   at /efi or /boot (systemd's gpt-auto mounts it there; source open puts
-//!   it where gpt-auto would): mounted there for the restore, so its files
-//!   go back on it, not into the root's directory.  The systems with their
+//! - An ESP that no fstab line mounts but a dump made in an opened source
+//!   has at /efi or /boot, marked `gpt_auto` in boot.esps (source open put
+//!   it where systemd's gpt-auto would), with a backup source there:
+//!   mounted there for the restore, so its files go back on it, not into
+//!   the root's directory.  A running dump's ESP there is left as before
+//!   (its files restored into the root's directory): changing that needs
+//!   the user's approval and an fsmeta/judge comparison.  The systems with their
 //!   own tree (Solus, GNOME OS, KDE Linux, `SteamOS`, Ubuntu Core, Tiny Hat)
 //!   mount theirs in their own modules and are left alone here.
 
-use super::commands::{Builder, Cmd, safe_target_subpath};
+use super::commands::{Builder, Cmd, mount_options, safe_target_subpath};
 use super::shell_quote;
 use crate::json::Value;
 use std::fmt::Write as _;
@@ -40,16 +43,22 @@ pub(crate) fn is_tree_esp_path(path: &str) -> bool {
 
 impl Builder<'_> {
     /// The backup sources of ESPs under `TREE_ESP_DIR`: (path, the dump's
-    /// device), by path.
-    fn tree_esp_sources(&self) -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = self
+    /// device, the options the backup read it with), by path.
+    fn tree_esp_sources(&self) -> Vec<(String, String, String)> {
+        let mut v: Vec<(String, String, String)> = self
             .layout
             .arr(&["storage", "backup_sources"])
             .iter()
             .filter(|b| b.get("from").is_none_or(Value::is_null))
             .filter(|b| s(b, "fstype").as_deref() == Some("vfat"))
-            .filter_map(|b| Some((s(b, "path")?, s(b, "device")?)))
-            .filter(|(p, _)| is_tree_esp_path(p) && safe_target_subpath(p))
+            .filter_map(|b| {
+                let o = b
+                    .get("mount")
+                    .and_then(|m| s(m, "options"))
+                    .unwrap_or_default();
+                Some((s(b, "path")?, s(b, "device")?, o))
+            })
+            .filter(|(p, _, _)| is_tree_esp_path(p) && safe_target_subpath(p))
             .collect();
         v.sort();
         v
@@ -59,8 +68,8 @@ impl Builder<'_> {
     pub(crate) fn tree_esp_mounted(&self) -> Vec<(String, String)> {
         self.tree_esp_sources()
             .into_iter()
-            .filter(|(_, d)| !self.unmade.contains(d))
-            .filter_map(|(p, d)| self.names.dev(&d).map(|x| (p, x)))
+            .filter(|(_, d, _)| !self.unmade.contains(d))
+            .filter_map(|(p, d, _)| self.names.dev(&d).map(|x| (p, x)))
             .collect()
     }
 
@@ -71,7 +80,7 @@ impl Builder<'_> {
         }
         let t = self.opts.target.clone();
         let mut out = Vec::new();
-        for (path, dev) in self.tree_esp_sources() {
+        for (path, dev, opts) in self.tree_esp_sources() {
             if self.unmade.contains(&dev) {
                 continue;
             }
@@ -81,9 +90,12 @@ impl Builder<'_> {
                 ));
                 continue;
             };
+            // The options the backup read it with (D11's), less `ro`: the
+            // names it writes are the ones it read.
+            let o = mount_options(&opts);
             out.push((
                 path.clone(),
-                Cmd::new(&["mount", "-t", "vfat", "-o", "defaults", &to, &format!("{t}{path}")])
+                Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &format!("{t}{path}")])
                     .why(format!(
                         "{dev}: an ESP the installed system never mounts (a RAID's copy, proxmox-boot-tool's), filled from the backup's {path}; unmounted again before the boot stage"
                     )),
@@ -93,8 +105,9 @@ impl Builder<'_> {
     }
 
     /// The mount stage's mount of an ESP no fstab line mounts at /efi or
-    /// /boot (gpt-auto's), when the backup has its files there.  HAVE: the
-    /// mount points the stage has already.
+    /// /boot (gpt-auto's), when a dump made in an opened source marks it
+    /// `gpt_auto` and the backup has its files there.  HAVE: the mount
+    /// points the stage has already.
     pub(crate) fn gpt_auto_esp_mounts(&mut self, have: &[String]) -> Vec<(String, Cmd)> {
         if self.fam.is_some() {
             return Vec::new();
@@ -114,7 +127,8 @@ impl Builder<'_> {
             let (Some(at), Some(dev)) = (s(e, "mounted_at"), s(e, "device")) else {
                 continue;
             };
-            if !matches!(at.as_str(), "/efi" | "/boot")
+            if e.get("gpt_auto").and_then(Value::as_bool) != Some(true)
+                || !matches!(at.as_str(), "/efi" | "/boot")
                 || have.contains(&at)
                 || out.iter().any(|(p, _)| *p == at)
                 || fstab_files.contains(&at)
@@ -132,17 +146,25 @@ impl Builder<'_> {
             self.notes.push(format!(
                 "the ESP {dev} is mounted at {at} for the restore, though fstab has no line for it (systemd's gpt-auto mounts it there)"
             ));
+            // The options the source had it mounted with, less `ro`.
+            let o = self
+                .layout
+                .arr(&["storage", "mounts"])
+                .iter()
+                .find(|m| s(m, "target").as_deref() == Some(at.as_str()))
+                .map_or_else(
+                    || "defaults".into(),
+                    |m| {
+                        mount_options(&format!(
+                            "{},{}",
+                            s(m, "options").unwrap_or_default(),
+                            s(m, "super_options").unwrap_or_default()
+                        ))
+                    },
+                );
             out.push((
                 at.clone(),
-                Cmd::new(&[
-                    "mount",
-                    "-t",
-                    "vfat",
-                    "-o",
-                    "defaults",
-                    &to,
-                    &format!("{t}{at}"),
-                ]),
+                Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &format!("{t}{at}")]),
             ));
         }
         out
@@ -181,7 +203,7 @@ impl Builder<'_> {
             "sh",
             "-c",
             &format!(
-                "[ -d {run} ] && [ ! -L {run} ] || exit 0; r=$(mktemp) || exit 1; touch -r {run} \"$r\" && {{ {rm}; }}; s=$?; touch -c -r \"$r\" {run}; rm -f \"$r\"; exit $s"
+                "[ -d {run} ] && [ ! -L {run} ] || exit 0; r=$(mktemp) || exit 1; touch -r {run} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; {{ {rm}; }}; s=$?; touch -c -r \"$r\" {run}; rm -f \"$r\"; exit $s"
             ),
         ]));
         if let Some(c) = out.first_mut() {

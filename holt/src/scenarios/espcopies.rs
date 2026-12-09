@@ -92,7 +92,9 @@ fn an_esp_copy_in_the_tree_is_in_boot_esps_and_backup_sources() {
     assert!(src.get("from").unwrap().is_null());
     assert_eq!(s(src, &["device"]), "nvme2n1p1");
     assert_eq!(s(src, &["mount", "fstype"]), "vfat");
-    assert_eq!(s(src, &["mount", "options"]), "ro");
+    // Read with source open's options (fstab's ESP's, the kernel's FAT
+    // defaults), read-only.
+    assert_eq!(s(src, &["mount", "options"]), "ro,umask=0077,utf8");
     assert!(
         !arr(&v, &["storage", "mounts"])
             .iter()
@@ -124,10 +126,12 @@ fn load_fills_the_copy_and_takes_its_directories_away() {
     let line = |c: &commands::Cmd| c.argv.join(" ");
     let mount: Vec<String> = plan.stage(Stage::Mount).iter().map(line).collect();
     let copy = format!("{tgt}/run/bko-esp/{COPY_PU}");
+    // Written with the options the backup read it with, less ro.
     let at = mount
         .iter()
         .position(|c| {
-            c.starts_with("mount -t vfat -o ") && c.ends_with(&format!("/dev/vdb1 {copy}"))
+            c.starts_with("mount -t vfat -o umask=0077,utf8")
+                && c.ends_with(&format!("/dev/vdb1 {copy}"))
         })
         .unwrap_or_else(|| panic!("{mount:#?}"));
     assert!(
@@ -156,13 +160,82 @@ fn load_fills_the_copy_and_takes_its_directories_away() {
         "{:?}",
         plan.problems
     );
+    // If a reference for /run's times can't be had, /run is left alone.
+    assert!(
+        rm.contains("touch -r") && rm.contains("|| { rm -f \"$r\"; exit 1; }"),
+        "{rm}"
+    );
+}
+
+/// With only ESP copies in boot.esps (fstab's ESP missing, a degraded
+/// array's disk), GRUB's boot stage never names /run/bko-esp, which the
+/// boot stage's first steps took away.
+#[test]
+fn grub_never_installs_onto_a_tree_esp() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let t = with_copy();
+    let mut v = dump(&t);
+    if let Some(esps) = v.at_mut(&["boot", "esps"]).and_then(Value::as_array_mut) {
+        esps.remove(0);
+    }
+    assert!(s(&v, &["boot", "esps", "0", "mounted_at"]).starts_with("/run/bko-esp/"));
+    let layout = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let plan = commands::build(
+        &layout,
+        &opts,
+        &Mapping {
+            pairs: vec![
+                ("nvme1n1".into(), "vda".into()),
+                ("nvme2n1".into(), "vdb".into()),
+            ],
+            ..Mapping::default()
+        },
+    );
+    let boot: Vec<String> = plan
+        .stage(Stage::Boot)
+        .iter()
+        .map(|c| c.argv.join(" "))
+        .collect();
+    let rm = boot
+        .iter()
+        .position(|c| c.contains("rmdir"))
+        .unwrap_or_else(|| panic!("{boot:#?}"));
+    assert!(
+        !boot[rm + 1..].iter().any(|c| c.contains("bko-esp")),
+        "{boot:#?}"
+    );
 }
 
 /// gpt-auto: an ESP at /efi that no fstab line mounts, which the backup
-/// has there, is mounted there for the restore.
+/// has there, is mounted there for the restore when source open put it
+/// there (a dump in an opened source marks it `gpt_auto`); a running
+/// dump's restore is as before (unapproved otherwise: stick-stacks.md).
 #[test]
 fn load_mounts_a_gpt_auto_esp_where_the_dump_had_it() {
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let plan_of = |v: Value| {
+        let layout = Layout::from_json(v).unwrap();
+        let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let plan = commands::build(
+            &layout,
+            &opts,
+            &Mapping {
+                pairs: vec![("nvme1n1".into(), "vda".into())],
+                ..Mapping::default()
+            },
+        );
+        let mount: Vec<String> = plan
+            .stage(Stage::Mount)
+            .iter()
+            .map(|c| c.argv.join(" "))
+            .collect();
+        (plan, mount, opts.target.clone())
+    };
     let t = uefi_shim();
     let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo"))
         .unwrap()
@@ -176,26 +249,27 @@ fn load_mounts_a_gpt_auto_esp_where_the_dump_had_it() {
         let data = std::fs::read(t.p(&from)).unwrap();
         t.file(&format!("/efi/EFI/debian/{f}"), data);
     }
+    // The running system's dump: no mark, no mount (as before).
     let v = run(&t, true, FakeRunner::default());
     assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
-    let layout = Layout::from_json(v).unwrap();
-    let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
-        unreachable!()
-    };
-    let plan = commands::build(
-        &layout,
-        &opts,
-        &Mapping {
-            pairs: vec![("nvme1n1".into(), "vda".into())],
-            ..Mapping::default()
-        },
+    assert!(v.at(&["boot", "esps", "0", "gpt_auto"]).is_none());
+    let (_, mount, tgt) = plan_of(v);
+    assert!(
+        !mount.iter().any(|c| c.ends_with(&format!(" {tgt}/efi"))),
+        "{mount:#?}"
     );
-    let tgt = opts.target.clone();
-    let mount: Vec<String> = plan
-        .stage(Stage::Mount)
-        .iter()
-        .map(|c| c.argv.join(" "))
-        .collect();
+    // The same machine dumped in a source the stick opened.
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(Some(
+        SourceChroot {
+            altroot: "/mnt/bko-src".into(),
+            ..SourceChroot::default()
+        },
+    ));
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
+    assert_eq!(v.at(&["boot", "esps", "0", "gpt_auto"]), Some(&Value::Bool(true)));
+    let (plan, mount, tgt) = plan_of(v);
     assert!(
         mount
             .iter()

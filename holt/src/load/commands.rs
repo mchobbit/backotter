@@ -5780,7 +5780,7 @@ const SELINUX_SETFILES_GATE: &str = "[ -f /etc/selinux/config ] || exit 0; . /et
 /// fstab's options for the mount stage's own mounts: without those that
 /// only matter at the restored system's own boot, and without `ro`, since
 /// the restore writes into every mount (ostree's fstab mounts / ro).
-fn mount_options(o: &str) -> String {
+pub(crate) fn mount_options(o: &str) -> String {
     let keep: Vec<&str> = o
         .split(',')
         .filter(|x| !x.is_empty())
@@ -8836,15 +8836,23 @@ impl Builder<'_> {
     /// The index in boot.esps of the ESP GRUB's boot stage installs on:
     /// the one at /boot/efi when the source mounted one there (its
     /// grub-install's default --efi-directory, which the distribution's
-    /// package hooks run it with), else the first.  The dump lists ESPs in
+    /// package hooks run it with), else the first that isn't a D9 copy
+    /// under `TREE_ESP_DIR`.  The dump lists ESPs in
     /// the source's mount order, which its boot decides: a second ESP (a
     /// copy at /boot/efi2, for the other disk) may come first.
     fn grub_esp(&self) -> String {
-        self.layout
-            .arr(&["boot", "esps"])
-            .iter()
+        let esps = self.layout.arr(&["boot", "esps"]);
+        // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
+        // and removes those first.  With only those, none (as a running
+        // dump of the same system, which lists no ESP).
+        esps.iter()
             .position(|e| s(e, "mounted_at").as_deref() == Some("/boot/efi"))
-            .unwrap_or(0)
+            .or_else(|| {
+                esps.iter().position(|e| {
+                    !s(e, "mounted_at").is_some_and(|m| super::espdir::is_tree_esp_path(&m))
+                })
+            })
+            .unwrap_or(if esps.is_empty() { 0 } else { esps.len() })
             .to_string()
     }
 

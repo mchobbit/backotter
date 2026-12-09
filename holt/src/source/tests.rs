@@ -2536,11 +2536,11 @@ fn esp_copies_are_mounted_under_run_and_backed_up_d9() {
         &[
             ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"),
             ("boot/efi/.k", ""),
-            ("run/.k", ""),
         ],
         true,
         "",
     );
+    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
     let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
     ok_or_show(c, &v, &f);
     let run = format!("{ALT}/run");
@@ -2589,13 +2589,15 @@ fn esp_copies_are_mounted_under_run_and_backed_up_d9() {
 }
 
 /// Without getfattr the tree's /run still gets the root's mode, owner and
-/// times, and a warning says its xattrs aren't there; a root without /run
-/// leaves the copies to coverage (refused, or listed).
+/// times, and a warning says its xattrs aren't there; a root without /run,
+/// or whose /run holds files the tmpfs would hide from the backup, leaves
+/// the copies to coverage (refused, or listed).
 #[test]
 fn esp_copies_without_getfattr_or_without_run() {
     let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat defaults 0 1\n";
-    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", ""), ("run/.k", "")], true, "")
+    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", "")], true, "")
         .words(&["getfattr"], Out::default());
+    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
     let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
     ok_or_show(c, &v, &f);
     assert!(!f.called("setfattr"));
@@ -2612,6 +2614,21 @@ fn esp_copies_without_getfattr_or_without_run() {
     assert_eq!((c, code.as_str()), (1, "uncovered"), "{}", v.pretty());
     assert!(text.contains("/dev/vdb1 (vfat)") && text.contains("/dev/vdc1 (vfat)"), "{text}");
     assert!(!f.called("bko-tree-run"));
+    all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
+    // Files in the root's own /run: no tmpfs over them.
+    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", ""), ("run/left-by-installer", "x")], true, "");
+    let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+    let (code, _) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "uncovered"), "{}", v.pretty());
+    assert!(!f.called("bko-tree-run"));
+    assert!(
+        v.get_arr("notes")
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().is_some_and(|s| s.contains("would hide what the root has in it"))),
+        "{}",
+        v.pretty()
+    );
     all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
 }
 
@@ -2636,13 +2653,31 @@ fn a_gpt_auto_esp_is_mounted_where_systemd_would() {
     assert!(f.called(&format!(
         "mount -t vfat -o ro,umask=0077,noexec,nosuid,nodev,utf8 /dev/vda1 {ALT}/efi"
     )));
+    // A newer systemd's generator (its text holds fmask=0177): its options.
+    let f = esp_machine(
+        &[
+            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+            ("boot/vmlinuz-7.0", ""),
+            ("usr/lib/systemd/system-generators/systemd-gpt-auto-generator", ""),
+        ],
+        false,
+        "",
+    )
+    .words(&["grep", "fmask=0177"], Out::text(""));
+    f.dirs.borrow_mut().insert(format!("{ALT}/efi"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,fmask=0177,dmask=0077,noexec,nosuid,nodev,utf8 /dev/vda1 {ALT}/efi"
+    )));
     // No generator: it isn't gpt-auto's, and nothing else claims it.
     let f = esp_machine(
-        &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"), ("boot/vmlinuz-7.0", ""), ("run/.k", "")],
+        &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"), ("boot/vmlinuz-7.0", "")],
         false,
         "",
     );
     f.dirs.borrow_mut().insert(format!("{ALT}/efi"));
+    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert_eq!(
@@ -2655,18 +2690,19 @@ fn a_gpt_auto_esp_is_mounted_where_systemd_would() {
 }
 
 /// Solus: clr-boot-manager's ESP (its GPT name ESP) at /boot, which
-/// nothing else mounts.
+/// nothing else mounts; over a /boot of the root that holds files, it goes
+/// where it hides nothing (the tree's /run).
 #[test]
 fn clr_boot_managers_esp_is_mounted_at_boot() {
     let f = esp_machine(
         &[
             ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
-            ("boot/.k", ""),
             ("usr/bin/clr-boot-manager", ""),
         ],
         false,
         "ESP",
     );
+    f.dirs.borrow_mut().insert(format!("{ALT}/boot"));
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert_eq!(extra_kinds(&v), [("esp_cbm".to_string(), "/boot".to_string())]);
@@ -2674,6 +2710,26 @@ fn clr_boot_managers_esp_is_mounted_at_boot() {
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
+    let f = esp_machine(
+        &[
+            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+            ("boot/stray", "x"),
+            ("usr/bin/clr-boot-manager", ""),
+        ],
+        false,
+        "ESP",
+    );
+    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        extra_kinds(&v),
+        [(
+            "esp_copy".to_string(),
+            "/run/bko-esp/0a0a0a0a-0000-4000-8000-000000000001".to_string()
+        )]
+    );
+    assert!(!f.mounted().contains(&format!("{ALT}/boot")));
 }
 
 /// vanilla3: ABRoot's init LV (abroot.json's thinInitVolume) at
@@ -2703,7 +2759,7 @@ fn abroot_init_is_mounted_at_boot_init_d9() {
     let f = Fake::new()
         .exact(&lsblk_key(&[]), Out::text(&t))
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
-        .content("/dev/vda2", &[("grub/grub.cfg", grub), ("init/.k", "")])
+        .content("/dev/vda2", &[("grub/grub.cfg", grub)])
         .content("/dev/vda3", &root)
         .content("/dev/vda4", &root)
         .content("/dev/vda5", &[("lib/x", "")])
@@ -2715,6 +2771,7 @@ fn abroot_init_is_mounted_at_boot_init_d9() {
         f,
         &["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5", "/dev/vda6"],
     );
+    f.dirs.borrow_mut().insert(format!("{ALT}/boot/init"));
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert_eq!(
